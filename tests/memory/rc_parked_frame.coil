@@ -1,0 +1,83 @@
+// @skip memory-arena Checks Counting finalizer timing.
+// @skip memory-gc Checks Counting finalizer timing.
+use gc::collect;
+use tests::assert;
+
+static let drops: int = 0;
+
+static let total: int = 0;
+
+class Ticket {
+    pub id: int,
+}
+
+impl Ticket {
+    fn drop() {
+        drops += 1;
+        total += self.id;
+    }
+}
+
+gen fn inner(int base) {
+    let ticket = new Ticket(base);
+    let i = 0;
+    while i < 3 {
+        yield ticket;
+        i += 1;
+    }
+    return ticket;
+}
+
+gen fn outer(int base) {
+    let guard = new Ticket(100 + base);
+    let result = yield from inner(base);
+    if guard.id != result.id + 100 {
+        panic "generator lost its guard";
+    }
+    return result;
+}
+
+#[inline(never)]
+fn interleave() -> Ticket {
+    let first = outer(11);
+    let second = outer(23);
+    let saved = (resume first).expect_yield();
+    let i = 0;
+    while i < 2 {
+        let a = (resume second).expect_yield();
+        collect();
+        let b = (resume first).expect_yield();
+        collect();
+        if a.id != 23 || b.id != 11 || saved.id != 11 {
+            panic "wrong interleaved ticket";
+        }
+        i += 1;
+    }
+    // The first completes. The second and its child are abandoned
+    // together, but the caller still owns one word from the child.
+    let finished = (resume first).expect_return();
+    if finished.id != 11 || !done(first) {
+        panic "wrong return";
+    }
+    return (resume second).expect_yield();
+}
+
+#[inline(never)]
+fn keep_child() -> int {
+    let item = interleave();
+    collect();
+    collect();
+    if drops != 3 || total != 245 {
+        panic "wrong nested drop count";
+    }
+    return item.id;
+}
+
+test("a forwarded word outlives abandoned nested frames") {
+    drops = 0;
+    total = 0;
+    assert!(keep_child() == 23);
+    collect();
+    collect();
+    assert!(drops == 4 && total == 268);
+}

@@ -1,0 +1,16 @@
+use gc::collect;
+use string::format;
+use tests::assert;
+
+#[inline(never)]
+fn render(int n) -> string {
+    return "word " + format("%p", n);
+}
+
+test("the embedded renderer and memory hooks keep formatted words across collection") {
+    let first = render(255);
+    let both = first + render(4294967296);
+    collect();
+    assert!(first == "word 000000ff");
+    assert!(both == "word 000000ffword 100000000");
+}

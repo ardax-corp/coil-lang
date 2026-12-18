@@ -1,0 +1,65 @@
+use io::sync::print;
+use string::format;
+
+class Child {
+    pub id: int,
+}
+
+#[inline(never)]
+fn store_other_mask(Vec<(Child, int, Child)> v, Child a) {
+    v[0] = (a, 1, a);
+}
+
+#[inline(never)]
+fn read_other_mask(Vec<(Child, int, Child)> v) -> int {
+    return v[0][1];
+}
+
+#[inline(never)]
+fn other_mask(Child a) -> int {
+    let v: Vec<(Child, int, Child)> = [];
+    v.push((a, 1, a));
+    store_other_mask(v, a);
+    return read_other_mask(v);
+}
+
+#[inline(never)]
+fn store_nested(Vec<((Child, Child), int)> v, Child a) {
+    v[0] = ((a, a), 1);
+}
+
+#[inline(never)]
+fn read_nested(Vec<((Child, Child), int)> v) -> int {
+    return v[0][1];
+}
+
+#[inline(never)]
+fn nested(Child a) -> int {
+    let v: Vec<((Child, Child), int)> = [];
+    v.push(((a, a), 1));
+    store_nested(v, a);
+    return read_nested(v);
+}
+
+#[inline(never)]
+fn store_four(Vec<(Child, Child, int, int)> v, Child a) {
+    v[0] = (a, a, 1, 2);
+}
+
+#[inline(never)]
+fn read_four(Vec<(Child, Child, int, int)> v) -> int {
+    return v[0][2];
+}
+
+#[inline(never)]
+fn four(Child a) -> int {
+    let v: Vec<(Child, Child, int, int)> = [];
+    v.push((a, a, 1, 2));
+    store_four(v, a);
+    return read_four(v);
+}
+
+fn main() {
+    let a = new Child(1);
+    let _ = print(format("%i", other_mask(a) + nested(a) + four(a)));
+}

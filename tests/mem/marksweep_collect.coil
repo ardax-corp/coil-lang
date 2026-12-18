@@ -1,0 +1,196 @@
+// The tracing collector (memory strategies, steps 5b and 5c): `collect`
+// marks what the roots and every stack word reach, and frees the traced
+// objects left unmarked. What live locals name stays, also inside a loop
+// and in a suspended generator; a resource only garbage held is dropped.
+// The stack is read conservatively: a dead local of a frame that is still
+// running keeps what it named, so the functions that make garbage here are
+// not inlined into the tests.
+// @memory gc
+// @skip memory-arena checks that the tracing collector frees garbage; an Arena program frees at heap end
+// @needs fibers
+use tests::assert;
+use gc::{collect, heap_bytes, upgrade, weak, Weak};
+use thread::{join, spawn};
+
+static let closed: int = 0;
+
+class File {
+    pub fd: int,
+}
+
+impl File {
+    fn drop() {
+        closed = closed + 1;
+    }
+}
+
+class Point {
+    pub x: int,
+    pub y: int,
+}
+
+class Node {
+    pub next: Option<Node>,
+    pub n: int,
+}
+
+class Holder {
+    pub file: File,
+}
+
+// Garbage the caller never sees: once it returns, no live frame names it.
+#[inline(never)]
+fn litter(int n) -> int {
+    let total = 0;
+    let i = 0;
+    while i < n {
+        let p = new Point(i, i + 1);
+        let s = "item " + i.show();
+        total = total + p.y - p.x + s.len() - s.len();
+        i += 1;
+    }
+    return total;
+}
+
+#[inline(never)]
+fn lose_a_file(int fd) -> int {
+    let h = new Holder(new File(fd));
+    return h.file.fd;
+}
+
+gen fn counter() -> coroutine<int> {
+    let kept: Vec<string> = [];
+    let i = 0;
+    while i < 3 {
+        kept.push("n" + i.show());
+        yield kept.len();
+        i += 1;
+    }
+    let total = 0;
+    for s in kept {
+        total = total + s.len();
+    }
+    yield total;
+}
+
+test("garbage goes at a collect") {
+    collect();
+    let before = heap_bytes();
+    assert!(litter(20000) == 20000);
+    assert!(heap_bytes() > before);
+    collect();
+    assert!(heap_bytes() - before < 100000);
+}
+
+// A ring whose first node only a weak handle names.
+#[inline(never)]
+fn lost_ring(int n) -> Weak<Node> {
+    let first = new Node(Option::None, 0);
+    let last = first;
+    let i = 1;
+    while i < n {
+        let node = new Node(Option::Some(last), i);
+        last = node;
+        i += 1;
+    }
+    first.next = Option::Some(last);
+    return weak(first);
+}
+
+// A stale stack word may still name a ring or two (the stack is read
+// conservatively), but not twenty. Counted by weak handles, which the sweep
+// clears, so a collection while they are made (allocation pressure, or
+// the rc-check build's collection at every safepoint) changes nothing.
+test("rings no one names go") {
+    let rings: Vec<Weak<Node>> = [];
+    let i = 0;
+    while i < 20 {
+        rings.push(lost_ring(500));
+        i += 1;
+    }
+    collect();
+    let gone = 0;
+    for w in rings {
+        gone += match upgrade(w) {
+            Option::Some(_) => 0,
+            Option::None => 1,
+        };
+    }
+    assert!(gone >= 15);
+}
+
+test("what locals name stays") {
+    let points: Vec<Point> = [];
+    let i = 0;
+    while i < 1000 {
+        points.push(new Point(i, i * 2));
+        i += 1;
+    }
+    let name = "kept " + 42.show();
+    litter(5000);
+    collect();
+    let sum = 0;
+    for p in points {
+        sum = sum + p.y - p.x;
+    }
+    assert!(sum == 499500);
+    assert!(name == "kept 42");
+}
+
+test("a generator's frame keeps what it holds") {
+    let last = 0;
+    for v in counter() {
+        // The generator is suspended here, its vector in its frame.
+        litter(2000);
+        collect();
+        last = v;
+    }
+    assert!(last == 6);
+}
+
+test("a resource only garbage held is dropped at a collect") {
+    let before = closed;
+    assert!(lose_a_file(7) == 7);
+    collect();
+    assert!(closed == before + 1);
+}
+
+fn churn() -> int {
+    let n = 0;
+    let r = 0;
+    while r < 10 {
+        n += litter(20000);
+        r += 1;
+    }
+    return n;
+}
+
+test("allocation pressure collects without being asked") {
+    let peak = 0;
+    let r = 0;
+    while r < 20 {
+        assert!(litter(50000) == 50000);
+        if heap_bytes() > peak {
+            peak = heap_bytes();
+        }
+        r += 1;
+    }
+    // 20 rounds of garbage are some 80 MB.
+    assert!(peak < 16000000);
+}
+
+test("each thread collects its own heap") {
+    let total = 0;
+    let i = 0;
+    while i < 4 {
+        total += match spawn(churn) {
+            Ok(t) => match join(t) {
+                Ok(n) => n,
+                Err(_) => 0,
+            },
+            Err(_) => 0,
+        };
+        i += 1;
+    }
+    assert!(total == 800000);
+}

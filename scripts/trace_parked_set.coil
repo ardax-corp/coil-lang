@@ -1,0 +1,91 @@
+// Only a blocked condition wait has a complete publication here.
+use gc::{collect, Weak, weak, upgrade};
+use prelude::task::{task_scope_open, task_scope_close, task_spawn, task_join, task_yield, task_cond_new, task_cond_wait, task_cond_notify};
+use io::sync::println;
+use string::format;
+
+shared class Ring {
+    pub payload: Vec<int>,
+    pub next: Option<Ring>,
+}
+
+// Rings of two nodes, each pointing at the other, dropped on return.
+fn garbage() {
+    let i = 0;
+    while i < 200 {
+        let a = new Ring(Vec::from([i, i + 1, i + 2]), Option::None);
+        let b = new Ring(Vec::from([i]), Option::Some(a));
+        a.next = Option::Some(b);
+        i += 1;
+    }
+}
+
+static let left: Option<Weak<Vec<int>>> = Option::None;
+static let right: Option<Weak<Vec<int>>> = Option::None;
+static let source: Option<Ring> = Option::None;
+static let seen: int = 0;
+
+gen fn reader(int id, int key, int next) -> coroutine<unit, unit, int> {
+    let common = match source {
+        Option::Some(r) => r,
+        Option::None => panic "missing shared owner",
+    };
+    let held = Vec::from([id, id + 1]);
+    if id == 10 { left = Option::Some(weak(held)); }
+    else { right = Option::Some(weak(held)); }
+    let _ = task_cond_wait(key);
+    if held[1] != id + 1 || common.payload[0] != 77 { panic "first resume"; }
+    let fresh = Vec::from([id + 2, id + 3]);
+    if id == 10 { left = Option::Some(weak(fresh)); }
+    else { right = Option::Some(weak(fresh)); }
+    let _ = task_cond_wait(next);
+    if fresh[1] != id + 3 || common.payload[0] != 77 { panic "second resume"; }
+    seen += id;
+    return 0;
+}
+
+fn verify(Option<Weak<Vec<int>>> w, int expected) {
+    match w {
+        Option::Some(handle) => match upgrade(handle) {
+            Option::Some(v) => { if v[0] != expected { panic "wrong task"; } },
+            Option::None => panic "lost local",
+        },
+        Option::None => panic "missing witness",
+    };
+}
+
+fn main() {
+    let scope = task_scope_open();
+    let a = task_cond_new();
+    let b = task_cond_new();
+    let next = task_cond_new();
+    source = Option::Some(new Ring(Vec::from([77]), Option::None));
+    let first = task_spawn(scope, reader(10, a, next));
+    let second = task_spawn(scope, reader(20, b, next));
+    task_yield();
+    source = Option::None;
+    garbage();
+    let initial = collect();
+    verify(left, 10);
+    verify(right, 20);
+    task_cond_notify(a);
+    garbage();
+    let partial = collect();
+    task_yield();
+    garbage();
+    let mixed = collect();
+    verify(left, 12);
+    verify(right, 20);
+    task_cond_notify(b);
+    task_yield();
+    garbage();
+    let both = collect();
+    verify(left, 12);
+    verify(right, 22);
+    task_cond_notify(next);
+    garbage();
+    let ready = collect();
+    if task_join(first) != 0 || task_join(second) != 0 || seen != 30 { panic "joins"; }
+    let _ = task_scope_close(scope);
+    let _ = println(format("set %i %i %i %i %i", initial, partial, mixed, both, ready));
+}

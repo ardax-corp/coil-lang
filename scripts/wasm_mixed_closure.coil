@@ -1,0 +1,46 @@
+use tests::assert;
+// A captured string, its caller's accumulated result and a fresh weak
+// target across each invocation of an ordinary closure.
+use gc::{collect, get, root, unroot, upgrade, weak};
+use io::sync::println;
+use string::format;
+
+fn ephemeral_weak() {
+    let r = root([1, 2, 3]);
+    let inner = match get(r) {
+        Option::Some(v) => v,
+        Option::None => [1, 2, 3],
+    };
+    let w = weak(inner);
+    unroot(r);
+    return w;
+}
+
+fn joined(int -> string f, int n) -> string {
+    let s = "";
+    let i = 0;
+    while i < n {
+        s = s + f(i);
+        i = i + 1;
+    }
+    return s;
+}
+
+test("a closure retains the caller and its captured tag") {
+    let owner = format("held%i", 73);
+    let tag = format("t%i", 7);
+    let s = joined(
+        fn (int i) use (tag) {
+            let dead = ephemeral_weak();
+            collect();
+            let n = match upgrade(dead) {
+                Option::Some(_) => 1,
+                Option::None => 0,
+            };
+            format("%s:%i,", tag, i + n * 10)
+        },
+        3,
+    );
+    let _ = println(owner + s);
+    assert!(owner == "held73");
+}

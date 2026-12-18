@@ -38,6 +38,9 @@ Inside a corpus:
 - a `// @flags` header line adds grant and compile-time limit flags for that
   file only (`// @flags --comptime-steps 1000000 --allow-read`), on top of the
   ones the run passes;
+- a `// @memory <strategy>` header line runs the file under that memory
+  strategy (`// @memory arena`, a name `--memory` takes) unless the run
+  names one itself;
 - a `// @xfail <cell> #<issue> <why>` header line lists the file as a known
   failure of one CI configuration (`coil test --cell <cell>`, such as
   `clone-budget-0`): there it must fail, and it fails the cell once it
@@ -47,7 +50,7 @@ Inside a corpus:
   configuration altogether (a crash or hang there, or, for `auto-par`,
   output that depends on time or scheduling).
 
-Header directives (`@output`, `@expected`, `@flags`, `@needs`, `@xfail`, `@skip`) sit in the file's leading
+Header directives (`@output`, `@expected`, `@flags`, `@memory`, `@needs`, `@xfail`, `@skip`) sit in the file's leading
 comment lines; their names are case-insensitive and the colon after the name
 is optional (`// @Output: 3`). A header still using the old `// Output:`
 spelling fails, so it cannot silently stop being checked.

@@ -1,0 +1,62 @@
+// @skip memory-arena Regions can defer finalization.
+// @skip memory-gc Conservative roots can defer finalization.
+use gc::collect;
+use io::sync::print;
+use string::format;
+
+static let saved: Option<Owner> = Option::None;
+
+static let trace: int = 0;
+
+class Owner {
+    pub id: int,
+}
+
+impl Owner {
+    fn drop() {
+        trace = trace * 10 + self.id;
+        collect();
+    }
+}
+
+class Dense {
+    pub a: Owner,
+    pub b: Owner,
+    pub c: Owner,
+    pub d: Owner,
+    pub e: Owner,
+    pub f: Owner,
+    pub g: Owner,
+    pub h: Owner,
+    pub i: Owner,
+    pub j: Owner,
+    pub k: Owner,
+    pub l: Owner,
+    pub m: Owner,
+}
+
+#[inline(never)]
+fn make() -> Dense {
+    let held = match saved {
+        Option::Some(x) => x,
+        Option::None => new Owner(0),
+    };
+    let a = new Owner(1);
+    let b = new Owner(2);
+    let c = new Owner(3);
+    return new Dense(a, held, b, c, a, held, b, a, held, b, c, b, a);
+}
+
+#[inline(never)]
+fn read(Dense row) -> int {
+    return row.a.id + row.f.id + row.k.id + row.l.id + row.m.id;
+}
+
+fn main() {
+    trace = 0;
+    let held = new Owner(4);
+    saved = Option::Some(held);
+    let total = read(make());
+    collect();
+    let _ = print(format("%i %i %i", total, held.id, trace));
+}

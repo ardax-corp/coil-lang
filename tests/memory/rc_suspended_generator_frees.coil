@@ -1,3 +1,5 @@
+// @skip memory-arena a drop class held by an uncounted object drops at heap end in an Arena program
+// @skip memory-gc a generator is a counted resource: one in a cycle with garbage stays, as a cycle of counts would without the cycle collector
 // A generator suspended at a `yield` keeps its frame's objects on its own
 // stack. Once nothing can resume it, those objects go too: when its last
 // owner lets go, and when it only lives in a cycle through what it holds.

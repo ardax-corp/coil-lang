@@ -1,0 +1,79 @@
+use prelude::task::{task_scope_open, task_scope_close, task_spawn, task_join, task_yield, task_cond_new, task_cond_wait, task_cond_notify};
+use gc::{set_auto_collect, weak, upgrade, Weak};
+use io::sync::println;
+use string::format;
+
+shared class Item {
+    pub n: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+}
+
+#[inline(never)]
+fn expired(int n) -> Weak<Item> {
+    let item = new Item(n, 2, 3, 4, 5);
+    return weak(item);
+}
+
+#[inline(never)]
+fn read(Weak<Item> w) -> int {
+    return match upgrade(w) {
+        Some(v) => v.n,
+        None => 0,
+    };
+}
+
+static let saved: Option<Item> = None;
+
+// No explicit collection. Each iteration replaces the previous root.
+#[inline(never)]
+fn nested() {
+    let kept = new Item(11, 2, 3, 4, 5);
+    let live = weak(kept);
+    let dead = expired(23);
+    let i = 0;
+    while i < 500 {
+        saved = Some(new Item(i, 2, 3, 4, 5));
+        i += 1;
+    }
+    let held = match saved { Some(v) => v.n, None => 0, };
+    let _ = println(format("%i %i %i %i", read(live), read(dead), kept.n, held));
+}
+
+static let result: int = 0;
+
+gen fn wait(int key) -> coroutine<unit, unit, int> {
+    let item = new Item(42, 2, 3, 4, 5);
+    let w = weak(item);
+    let _ = task_cond_wait(key);
+    result = item.n + read(w);
+    let next = new Item(53, 2, 3, 4, 5);
+    let u = weak(next);
+    let _ = task_cond_wait(key);
+    result += next.n + read(u) + item.n + read(w);
+    return 0;
+}
+
+#[allocator(MarkSweep, gc_threshold = 8192)]
+fn main() {
+    let owner = new Item(71, 2, 3, 4, 5);
+    let w = weak(owner);
+    let scope = task_scope_open();
+    let key = task_cond_new();
+    let id = task_spawn(scope, wait(key));
+    task_yield();
+    nested();
+    task_cond_notify(key);
+    // Queued for wake. The old blocked publication is no longer valid.
+    nested();
+    task_yield();
+    nested();
+    // Isolate the three windows from any later output formatting poll.
+    let _ = set_auto_collect(false);
+    task_cond_notify(key);
+    let status = task_join(id);
+    let _ = task_scope_close(scope);
+    let _ = println(format("%i %i %i", owner.n + read(w), result, status));
+}

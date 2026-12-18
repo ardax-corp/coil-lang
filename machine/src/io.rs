@@ -1524,7 +1524,7 @@ pub fn from_bytes(heap: &mut Heap, buf: Value) -> Result<Value, crate::str_bytes
     use crate::str_bytes::StringErrorTag;
     let packed = heap.array_at(buf.bits()).and_then(|arr| {
         let b = arr.as_ref().bytes()?;
-        Some(std::str::from_utf8(b).map(|s| (s.len() >= crate::memory::SLICEABLE_MIN).then(|| StrData::shared_copy(s)).flatten().unwrap_or_else(|| StrData::copy_of(s))))
+        Some(std::str::from_utf8(b).map(StrData::decode))
     });
     let data = match packed {
         Some(Ok(data)) => data,
@@ -1553,14 +1553,14 @@ pub fn from_bytes_take(heap: &mut Heap, buf: Value) -> Result<Value, crate::str_
     let Some(bytes) = arr.take_bytes() else {
         return from_bytes(heap, buf);
     };
-    let s = match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => {
-            arr.restore_bytes(e.into_bytes());
+    let data = match StrData::take_utf8(bytes) {
+        Ok(data) => data,
+        Err(bytes) => {
+            arr.restore_bytes(bytes);
             return Err(StringErrorTag::InvalidUtf8);
         }
     };
-    let (gc, _) = heap.alloc(ObjString::from_data(StrData::sliceable(s)), Object::String);
+    let (gc, _) = heap.alloc(ObjString::from_data(data), Object::String);
     Ok(Value::from(gc.addr()))
 }
 

@@ -1,0 +1,9 @@
+// The machine build binds OLD, NEW and SAME to single-bit integer facts.
+// An existing owner can cross publication only for the same object.
+const CARRY = OLD & NEW & SAME;
+
+const ACQUIRE = NEW ^ CARRY;
+
+const RETIRE = OLD ^ CARRY;
+
+const PLAN = ACQUIRE + 2 * RETIRE + 4 * CARRY;

@@ -12,6 +12,125 @@
 
 use std::path::{Path, PathBuf};
 
+/// The compiler gives a direct-call twin a fresh label after it has frozen
+/// the source function table. Give it the usual label + 1 id in this
+/// package's MIR, so both the Wasm emitter and the runner (including
+/// stack fallback) resolve the same body. Never lend it its base's id:
+/// an owning twin changes who releases the arguments, and a wide
+/// return changes the number and ownership of the result words.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn twin_entries(bodies: &[compiler::native_mir::NativeBody], pcs: &mut std::collections::HashMap<String, u32>, trace: bool) {
+    use compiler::native_mir::{MirInst, MirTy::HeapRef, is_generator, ty_of};
+    use std::collections::{HashMap, HashSet};
+
+    let pairs = trace && bodies.iter().any(|b| b.name.ends_with(common::WORDS_TWIN_SUFFIX));
+    if !pairs && !bodies.iter().any(|b| b.name.ends_with(common::OWN_TWIN_SUFFIX)) {
+        return;
+    }
+    let mut by_name = HashMap::new();
+    let mut labels = HashSet::new();
+    for b in bodies {
+        if by_name.insert(b.name.as_str(), b).is_some() || b.entry.is_some_and(|l| !labels.insert(l)) {
+            return;
+        }
+    }
+    let mut used: HashSet<_> = pcs.values().copied().collect();
+    let pairs = pairs && used.len() == pcs.len();
+    let mut calls = HashMap::new();
+    // Count all references, including function values and cleanup pads.
+    // Every reference to a wide twin must be a checked direct pair call.
+    let mut uses = HashMap::new();
+    for b in bodies {
+        if pairs {
+            for target in b.mir.code_targets() {
+                uses.entry(target).or_insert((0usize, 0usize)).0 += 1;
+            }
+        }
+        for inst in b.mir.blocks.iter().flat_map(|block| &block.insts) {
+            if let MirInst::Call { target, args, dest, dest_hi, dest_more } = inst {
+                if let Some(hi) = dest_hi && !b.mir.opaque_words && dest != hi && args.is_empty() && dest_more.is_empty()
+                    && b.mir.ty(*dest) == HeapRef && b.mir.ty(*hi) == HeapRef
+                    && let Some((_, checked)) = uses.get_mut(target)
+                {
+                    *checked += 1;
+                }
+                let arity = calls.entry(*target).or_insert(Some(args.len()));
+                if *arity != Some(args.len()) || dest_hi.is_some() || !dest_more.is_empty() {
+                    *arity = None;
+                }
+            }
+        }
+    }
+    for b in bodies {
+        let words = pairs && b.name.ends_with(common::WORDS_TWIN_SUFFIX);
+        let suffix = if words { common::WORDS_TWIN_SUFFIX } else { common::OWN_TWIN_SUFFIX };
+        let Some(name) = b.name.strip_suffix(suffix) else { continue };
+        let Some(base) = by_name.get(name) else { continue };
+        let (Some(label), Some(parent)) = (b.entry, base.entry) else { continue };
+        let Some(pc) = label.0.checked_add(1).filter(|&id| id != u32::MAX) else { continue };
+        let (f, g) = (&b.mir, &base.mir);
+        if pcs.contains_key(&b.name) || pcs.get(name).copied() != parent.0.checked_add(1) || label.0 <= parent.0
+            || name.ends_with(common::WORDS_TWIN_SUFFIX) || name.ends_with(common::OWN_TWIN_SUFFIX)
+        {
+            continue;
+        }
+        if words {
+            if let Some(&(refs, checked)) = uses.get(&label)
+                && refs > 0 && refs == checked
+                && g.name == name && g.params.is_empty() && g.ret_ty == Some(HeapRef)
+                && g.ret_hi_ty.is_none() && g.ret_more_tys.is_empty()
+                && !g.opaque_words && !is_generator(g) && g.verify().is_ok()
+                && f.name == b.name && managed_pair(f) && used.insert(pc)
+            {
+                pcs.insert(b.name.clone(), pc);
+            }
+            continue;
+        }
+        // Direct calls of the same single-result ABI. Layout-changing
+        // wrappers, generator frames and standalone pads stay ineligible.
+        if calls.get(&label) != Some(&Some(f.params.len())) || f.name != g.name || f.ret_ty != g.ret_ty || f.ret_layout != g.ret_layout
+            || f.ret_hi_ty.is_some() || g.ret_hi_ty.is_some() || !f.ret_more_tys.is_empty() || !g.ret_more_tys.is_empty()
+            || f.home_base.is_some() || f.pair_twin.is_some() || is_generator(f)
+            || !f.params.iter().map(|&v| ty_of(f, v)).eq(g.params.iter().map(|&v| ty_of(g, v)))
+        {
+            continue;
+        }
+        // The twin can have more cleanup homes than the borrowed body.
+        // Its own pad must match the frame passed to coil_native_defer_pc.
+        if f.verify().is_err() || f.cleanup.as_deref().is_some_and(|pad| pad.homes != f.homes || pad.verify().is_err())
+            || !used.insert(pc)
+        {
+            continue;
+        }
+        pcs.insert(b.name.clone(), pc);
+    }
+}
+
+/// Require the actual two-slot ABI and both heap owners on every exit.
+/// No argument expansion, generator entry, or opaque frame is covered.
+#[cfg(not(target_family = "wasm"))]
+fn managed_pair(f: &compiler::native_mir::MirFunc) -> bool {
+    use compiler::native_mir::{MirTy::HeapRef, Terminator, is_generator};
+    if !f.params.is_empty() || f.opaque_words || f.emit_refusal.is_some()
+        || f.ret_ty != Some(HeapRef) || f.ret_hi_ty != Some(HeapRef) || !f.ret_more_tys.is_empty()
+        || f.home_base.is_some() || f.pair_twin.is_some() || f.cleanup.is_some()
+        || is_generator(f) || f.verify().is_err()
+    {
+        return false;
+    }
+    let mut returns = false;
+    for block in &f.blocks {
+        if let Some(Terminator::Return { lo, hi, more }) = &block.term {
+            let (Some(a), Some(b)) = (*lo, *hi) else { return false };
+            if f.ty(a) != HeapRef || f.ty(b) != HeapRef || !more.is_empty() {
+                return false;
+            }
+            returns = true;
+        }
+    }
+    returns
+}
+
 /// The target triple.
 pub const TRIPLE: &str = "wasm32-wasip1";
 
@@ -170,7 +289,7 @@ fn patch_slot(module: &mut [u8], magic: &[u8; 16], at: u32, len: u32) -> Result<
     let (Some(i), None) = (found.next(), found.next()) else {
         return Err("the runner has no single payload slot (not a `coil-embed` built for wasm32-wasip1)".to_string());
     };
-    let slot = &mut module[i + magic.len()..i + magic.len() + 8];
+    let slot = module.get_mut(i + magic.len()..i + magic.len() + 8).ok_or("truncated runner slot")?;
     if slot != SLOT_EMPTY {
         return Err("the runner is already a packaged program; use an unpackaged `coil-embed`".to_string());
     }
@@ -288,9 +407,135 @@ impl Reader<'_> {
     }
 }
 
+// Optional synchronous-drop proof. Keep the table's start and every code offset.
+// Old runners lack this slot and receive the original unmodified code.
+pub fn with_proof(mut runner: Vec<u8>, mut code: Vec<u8>, mir: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    if let Some(proof) = coil_mir_interp::nonpark::offer(mir, &code)
+        && let (Ok(n), Ok(m)) = (u32::try_from(code.len()), u32::try_from(proof.len()))
+        && n.checked_add(m).is_some()
+        && patch_slot(&mut runner, b"coil-wasm-npk:v1", n, m).is_ok()
+    {
+        code.extend_from_slice(&proof);
+    }
+    (runner, code)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn owning_entry_has_its_own_dispatch_id_and_the_original_source_id() {
+        use compiler::native_mir::{Label, MirFunc, MirInst, MirTy, NativeBody, Terminator, ValueId, archive};
+        use std::collections::HashMap;
+
+        let mut f = MirFunc::new("take");
+        f.params.push(ValueId(0));
+        f.types.push(MirTy::HeapRef);
+        f.ret_ty = Some(MirTy::HeapRef);
+        f.blocks[0].term = Some(Terminator::Return { lo: Some(ValueId(0)), hi: None, more: vec![] });
+        let twin = NativeBody { name: "take$own".into(), entry: Some(Label(7)), mir: f.clone() };
+        let base = NativeBody { name: "take".into(), entry: Some(Label(2)), mir: f.clone() };
+        f.types.push(MirTy::HeapRef);
+        f.blocks[0].insts.push(MirInst::Call {
+            target: Label(7), args: vec![ValueId(0)], dest: ValueId(1), dest_hi: None, dest_more: vec![],
+        });
+        f.blocks[0].term = Some(Terminator::Return { lo: Some(ValueId(1)), hi: None, more: vec![] });
+        let caller = NativeBody { name: "caller".into(), entry: Some(Label(5)), mir: f };
+        let bodies = [base, caller, twin];
+        let ids = HashMap::from([("take".into(), 3), ("caller".into(), 6)]);
+        let mut pcs = ids.clone();
+        twin_entries(&bodies, &mut pcs, false);
+        let (_, decoded) = archive::decode(&archive::encode(&bodies, &pcs, &[])).unwrap();
+        assert_eq!(decoded["take$own"], 8);
+        assert_eq!(decoded["take"], 3);
+        assert_eq!(common::site_body_id(&decoded, "take$own"), Some(3));
+
+        let refused = |b: &[NativeBody], mut entries: HashMap<String, u32>| {
+            let before = entries.clone();
+            twin_entries(b, &mut entries, false);
+            assert_eq!(entries, before);
+        };
+        let mut collision = ids.clone();
+        collision.insert("reserved".into(), 8);
+        refused(&bodies, collision);
+        refused(&bodies[1..], ids.clone());
+        let mut changed = bodies.clone();
+        changed[2].mir.types[0] = MirTy::I64;
+        refused(&changed, ids.clone());
+        let mut changed = bodies.clone();
+        changed[2].entry = Some(Label(5));
+        refused(&changed, ids.clone());
+        let mut changed = bodies.clone();
+        changed[1].mir.blocks[0].insts.clear();
+        refused(&changed, ids);
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn managed_pair_needs_an_unambiguous_entry_and_two_typed_owners() {
+        use compiler::native_mir::{self, MirInst, MirTy, NativeBody, archive};
+        use std::collections::HashMap;
+
+        comptime::install();
+        let mut p = compiler::Pipeline::new();
+        p.bind_workspace_language_roots();
+        p.grant_all();
+        p.set_memory(common::MemoryStrategy::MarkSweep);
+        p.set_call_fold(false);
+        native_mir::start_native_capture();
+        let compiled = p.compile_src(include_str!("../scripts/wasm_yield_census.coil"));
+        let bodies = native_mir::take_native_capture();
+        compiled.expect("compile generator pair");
+        let ids: HashMap<_, _> = p.program_debug_full().fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
+        let index = |name: &str| bodies.iter().position(|b| b.name == name).expect("captured body");
+        let twin = index("pair$words");
+        let label = bodies[twin].entry.unwrap();
+        let pc = label.0 + 1;
+        let mut pcs = ids.clone();
+        twin_entries(&bodies, &mut pcs, true);
+        let (_, decoded) = archive::decode(&archive::encode(&bodies, &pcs, &[])).unwrap();
+        assert_eq!(decoded["pair$words"], pc);
+        assert_ne!(pc, decoded["pair"]);
+        assert_eq!(common::site_body_id(&decoded, "pair$words"), Some(ids["pair"]));
+
+        let refused = |bs: &[NativeBody], mut entries: HashMap<String, u32>, trace| {
+            twin_entries(bs, &mut entries, trace);
+            assert!(!entries.contains_key("pair$words"));
+        };
+        refused(&bodies, ids.clone(), false);
+        let mut missing = ids.clone();
+        missing.remove("pair");
+        refused(&bodies, missing, true);
+        let mut duplicate = ids.clone();
+        duplicate.insert("ambiguous".into(), ids["pair"]);
+        refused(&bodies, duplicate, true);
+        let mut collision = ids.clone();
+        collision.insert("occupied".into(), pc);
+        refused(&bodies, collision, true);
+        let mut changed = bodies.clone();
+        changed[twin].entry = bodies[index("main")].entry;
+        refused(&changed, ids.clone(), true);
+        changed[twin] = bodies[twin].clone();
+        changed[twin].mir.ret_hi_ty = Some(MirTy::I64);
+        refused(&changed, ids.clone(), true);
+        changed[twin] = bodies[twin].clone();
+        changed[twin].mir.opaque_words = true;
+        refused(&changed, ids.clone(), true);
+        changed[twin] = bodies[twin].clone();
+        let main = index("main");
+        changed[main].mir.pair_twin = Some(label);
+        refused(&changed, ids.clone(), true);
+        changed[main] = bodies[main].clone();
+        let f = &mut changed[main].mir;
+        let hi = f.blocks.iter().flat_map(|b| &b.insts).find_map(|inst| match inst {
+            MirInst::Call { target, dest_hi, .. } if *target == label => *dest_hi,
+            _ => None,
+        }).unwrap();
+        f.types[hi.index()] = MirTy::MaybeObj;
+        refused(&changed, ids, true);
+    }
 
     fn module(memory: &[u8], data_count: Option<u32>) -> Vec<u8> {
         let mut m = WASM_MAGIC.to_vec();

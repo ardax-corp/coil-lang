@@ -54,7 +54,7 @@ it is atomic or set the same way by every thread:
 | State | How it is kept safe |
 |---|---|
 | Reference counts | atomic for a marked object (`FLAG_XHEAP`, `GcHeader::inc_shared` / `dec_shared`); its last owner on another heap goes on the owner's remote-free list |
-| Chunk directory, `published_owner` | atomics (`slab.rs`, `mod global`) |
+| Chunk directory, `published_owner` | atomics (`slab/global.rs`) |
 | `ObjString` hash | `AtomicU64`, relaxed: two threads store the same value |
 | String append in place (`alloc_concat`) | atomic claim of the shared buffer's tail (`strbuf.rs` `try_append_at`) |
 | Header flags byte (`FLAG_SHARED`) | a share sets the same bit on every thread, so a lost update loses nothing |

@@ -1,0 +1,10 @@
+// @expected E0415 — nor make a function value.
+#[no_alloc]
+fn adder(int n) -> fn(int) -> int {
+    return fn (int x) use (n) => x + n;
+}
+
+fn main() {
+    let f = adder(3);
+    let _ = f(1);
+}

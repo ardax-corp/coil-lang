@@ -1,0 +1,33 @@
+// @output 229376 344064 item7 item7 other7 7
+use io::sync::print;
+use string::format;
+
+static let seed: int = 7;
+
+static let first: (string, int, Vec<[string; 1]>) = ("", 0, [[""]]);
+
+static let second: (string, int, Vec<[string; 1]>) = ("", 0, [[""]]);
+
+fn score(int n) -> int {
+    let i = 0;
+    let sum = 0;
+    while i < 32768 {
+        sum = sum + (i % 8) * n;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() {
+    let s = format("item%i", seed);
+    let t = format("other%i", seed);
+    let inner: [string; 1] = [s];
+    first = (s, seed, [inner, inner]);
+    second = first;
+    let a = score(2);
+    first = (t, seed + 2, [inner, inner]);
+    let b = score(3);
+    let _ = print(
+        format("%i %i %s %s %s %i", a, b, second[0], second[2][1][0], first[0], second[1]),
+    );
+}

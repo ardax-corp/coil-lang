@@ -312,11 +312,11 @@ pub const WORDS_TWIN_SUFFIX: &str = "$words";
 pub const OWN_TWIN_SUFFIX: &str = "$own";
 
 /// The body id the code of body `name` reports its sites under: a
-/// `$words` or `$own` twin (or a `$words$own` one) has no entry of its own
-/// and is its function's code, so a panic in it names its line in that
-/// function.
+/// `$words` or `$own` twin (or a `$words$own` one) reports its function's
+/// source lines, even when a Wasm package gives it a private execution id.
 pub fn site_body_id(body_ids: &std::collections::HashMap<String, u32>, name: &str) -> Option<u32> {
-    let mut name = name;
+    let name = name.strip_suffix(OWN_TWIN_SUFFIX).filter(|base| body_ids.contains_key(*base)).unwrap_or(name);
+    let mut name = name.strip_suffix(WORDS_TWIN_SUFFIX).filter(|base| body_ids.contains_key(*base)).unwrap_or(name);
     loop {
         if let Some(&id) = body_ids.get(name) {
             return Some(id);
@@ -422,6 +422,10 @@ pub const MIR_SECTION_UNSIGNED_CMP_FORMAT: u8 = 31;
 /// `string_concat`, so tag 23 is reserved. A reader refuses format 31,
 /// whose bodies may hold it.
 pub const MIR_SECTION_NO_FORMAT_OP_FORMAT: u8 = 32;
+
+/// First joint section with region allocations and no Format instruction.
+/// The two format-32 lineages have different layouts and native tables.
+pub const MIR_SECTION_REGION_ALLOCS_FORMAT: u8 = 33;
 
 /// Append `scopes` as a MIR section stores them: a count, then per scope
 /// the callee's name (length, UTF-8), the call's file, start, end and

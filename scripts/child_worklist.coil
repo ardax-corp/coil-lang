@@ -1,0 +1,87 @@
+use io::sync::print;
+use string::format;
+use gc::collect;
+
+class Child {
+    pub id: int,
+}
+
+enum Cell {
+    Live(Child),
+    Number(int),
+}
+
+enum Wide {
+    Pair(Child, Child),
+    Nothing,
+}
+
+#[inline(never)]
+fn cells(Vec<Cell> xs) -> int {
+    let a = match xs[0] {
+        Cell::Live(x) => x.id,
+        Cell::Number(n) => n,
+    };
+    return a + match xs[2] {
+        Cell::Live(x) => x.id,
+        Cell::Number(n) => n,
+    };
+}
+
+#[inline(never)]
+fn wide(Vec<Wide> xs) -> int {
+    let sum = 0;
+    for x in xs {
+        sum += match x {
+            Wide::Pair(a, b) => a.id + b.id,
+            Wide::Nothing => 0,
+        };
+    }
+    return sum;
+}
+
+#[inline(never)]
+fn ordinary(Child held) -> int {
+    let xs: Vec<Cell> = [Cell::Live(held), Cell::Number(5), Cell::Live(new Child(2))];
+    let ys: Vec<Wide> = [Wide::Pair(held, new Child(3)), Wide::Pair(new Child(4), new Child(5))];
+    return cells(xs) + wide(ys);
+}
+
+class One {
+    pub a: Child,
+}
+
+class Three {
+    pub a: Child,
+    pub b: Child,
+    pub c: Child,
+}
+
+static let total: int = 0;
+
+impl One {
+    fn drop() {
+        total += self.a.id;
+    }
+}
+
+impl Three {
+    fn drop() {
+        total += self.a.id + self.b.id + self.c.id;
+    }
+}
+
+#[inline(never)]
+fn build(Child a) -> int {
+    let x = new One(a);
+    let y = new Three(a, a, a);
+    return x.a.id + y.b.id;
+}
+
+fn main() {
+    let held = new Child(1);
+    let sum = ordinary(held);
+    let resources = build(held);
+    collect();
+    let _ = print(format("%i %i %i %i", sum, resources, total, held.id));
+}

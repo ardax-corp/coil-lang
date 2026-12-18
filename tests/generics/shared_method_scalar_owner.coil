@@ -1,0 +1,32 @@
+// @flags --clone-budget 0
+// The receiver dies at the call, but the shared method's generic word
+// can be a float, a boolean or a genuine second owner.
+use tests::assert;
+use gc::collect;
+
+class Pair<A, B> {
+    pub left: A,
+    pub right: B,
+}
+
+impl Pair<A, B> {
+    pub fn with_right<C>(C right) -> Pair<A, C> {
+        return new Pair(self.left, right);
+    }
+}
+
+test("a shared method accepts scalar and managed arguments at last use") {
+    let p = new Pair(3, "a");
+    let q = p.with_right(4.5);
+    let r = new Pair(5, "b");
+    let s = r.with_right(true);
+    let t = new Pair(7, "c");
+    let u = t.with_right("kept");
+    collect();
+    assert!(q.left == 3);
+    assert!(q.right == 4.5);
+    assert!(s.left == 5);
+    assert!(s.right);
+    assert!(u.left == 7);
+    assert!(u.right == "kept");
+}

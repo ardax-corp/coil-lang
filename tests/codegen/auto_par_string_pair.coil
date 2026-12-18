@@ -1,0 +1,31 @@
+// Fork chunks read two independently counted arguments. Repeating the
+// first string in both positions must keep both transport counts alive.
+// @output 163840 327680 327680 327680
+use io::sync::print;
+use string::format;
+
+fn count_equal(string left, string right) -> int {
+    let total = 0;
+    let i = 0;
+    while i < 327680 {
+        if left[i] == right[i] {
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+fn main() {
+    let left = "abcdefghij";
+    let right = "abcde12345";
+    let k = 0;
+    while k < 15 {
+        left = left + left;
+        right = right + right;
+        k = k + 1;
+    }
+    let separate = count_equal(left, right);
+    let repeated = count_equal(left, left);
+    let _ = print(format("%i %i %i %i", separate, repeated, left.len(), right.len()));
+}

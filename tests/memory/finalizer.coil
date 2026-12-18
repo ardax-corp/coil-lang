@@ -1,5 +1,5 @@
 use tests::assert;
-use gc::{collect, get, root, weak, upgrade, Root, Weak};
+use gc::{collect, get, root, unroot, weak, upgrade, Root, Weak};
 
 class Handle {
     pub fd: int,
@@ -139,6 +139,11 @@ test("live Root is not finalized") {
     let r = root(h);
     collect();
     assert!(drops == 0);
+    let fd = match unroot(r) {
+        Option::Some(pinned) => pinned.fd,
+        Option::None => -1,
+    };
+    assert!(fd == 3);
 }
 
 test("weak stays live during drop and is None after sweep") {
@@ -228,6 +233,17 @@ test("storing self into Root from drop resurrects") {
         Option::None => -1,
     };
     assert!(fd2 == 42);
+    let taken = match kept_root {
+        Option::Some(r) => match unroot(r) {
+            Option::Some(h) => h.fd,
+            Option::None => -1,
+        },
+        Option::None => -1,
+    };
+    assert!(taken == 42);
+    kept_root = Option::None;
+    collect();
+    assert!(root_drops == 1);
 }
 
 fn setup_bag() {

@@ -1,0 +1,1505 @@
+// The slab written in Coil (docs/internals/memory-in-coil.md, step 9),
+// shared by every built-in strategy. Native code compiles its bodies as
+// entries the runtime calls (`machine::native::StrategyTable`), never in
+// place: the runtime's allocation path keeps its safepoints.
+//
+// A nursery size class's cursor (`mem::counting::bumps()`, one per class)
+// heads two lists of chunk records (the slab's table, which never moves):
+// the chunks allocated into since the last promotion, the current one
+// first, and the spare ones, reset with every slot poisoned. Records link
+// through `CHUNK_LINK`.
+use mem::raw::layout;
+use mem::raw::cas64;
+use mem::raw::copy;
+use mem::host::available;
+use mem::host::alloc as host_alloc;
+use mem::host::resize as host_resize;
+use mem::host::free as host_free;
+use mem::os::map;
+use mem::os::release;
+use mem::os::unmap;
+use mem::raw::load32;
+use mem::raw::load8;
+use mem::raw::store8;
+use mem::raw::load64;
+use mem::raw::store64;
+use mem::counting::bumps;
+use prelude::num::{wrapping_add, wrapping_mul, wrapping_sub};
+
+// Class `class`'s current chunk and freed slots are spent (slots of
+// `slot` bytes): its next spare chunk becomes the current one, at the
+// head of its used list, and the cursor bumps past its first slot, which
+// is returned. 0 when no spare chunk waits: the runtime adds one (a
+// released chunk of the class, one of the process-wide stock or a new
+// mapping) and calls again.
+#[no_alloc]
+fn refill(int class, int slot) -> int {
+    let cursor = wrapping_add(bumps(), wrapping_mul(class, LAYOUT_BUMP_BYTES));
+    let c = load64(wrapping_add(cursor, LAYOUT_BUMP_SPARE));
+    if c == 0 {
+        return 0;
+    }
+    store64(wrapping_add(cursor, LAYOUT_BUMP_SPARE), load64(wrapping_add(c, LAYOUT_CHUNK_LINK)));
+    store64(wrapping_add(c, LAYOUT_CHUNK_LINK), load64(wrapping_add(cursor, LAYOUT_BUMP_USED)));
+    store64(wrapping_add(cursor, LAYOUT_BUMP_USED), c);
+    let base = load64(wrapping_add(c, LAYOUT_CHUNK_PTR));
+    let first = wrapping_add(base, load32(wrapping_add(c, LAYOUT_CHUNK_FIRST)));
+    store64(wrapping_add(cursor, LAYOUT_BUMP_NEXT), wrapping_add(first, slot));
+    store64(
+        wrapping_add(cursor, LAYOUT_BUMP_END),
+        wrapping_add(base, load32(wrapping_add(c, LAYOUT_CHUNK_END))),
+    );
+    return first;
+}
+
+// Append one record. The sole writer publishes the initialized record
+// before its directory buckets. A reader sees either the previous table
+// or a fully written record. The request starts with a Chunk followed by
+// two words for the new directory levels the owner must reclaim.
+#[no_alloc]
+fn add_chunk(int table, int request) -> int {
+    let count = wrapping_add(table, LAYOUT_TABLE_LEN);
+    let i = load64(count);
+    let off = i;
+    let n = 64;
+    let cell = wrapping_add(table, LAYOUT_TABLE_SEGS);
+    while off >= n {
+        off = wrapping_sub(off, n);
+        n = n << 1;
+        cell = wrapping_add(cell, 8);
+    }
+    let segment = load64(cell);
+    if segment == 0 {
+        segment = map(wrapping_mul(n, LAYOUT_CHUNK_BYTES));
+        let _ = cas64(cell, 0, segment);
+    }
+    let start = load64(wrapping_add(request, LAYOUT_CHUNK_PTR));
+    if start == 0 {
+        start = map(65536);
+        store64(wrapping_add(request, LAYOUT_CHUNK_PTR), start);
+    }
+    let rec = wrapping_add(segment, wrapping_mul(off, LAYOUT_CHUNK_BYTES));
+    let word = 0;
+    while word < LAYOUT_CHUNK_BYTES {
+        store64(wrapping_add(rec, word), load64(wrapping_add(request, word)));
+        word = wrapping_add(word, 8);
+    }
+    store64(wrapping_add(rec, LAYOUT_CHUNK_INDEX), i);
+    let lo = wrapping_add(table, LAYOUT_TABLE_LO);
+    let hi = wrapping_add(table, LAYOUT_TABLE_HI);
+    let low = load64(lo);
+    let high = load64(hi);
+    let end = wrapping_add(start, 65536);
+    if low == -1 || start < low {
+        let _ = cas64(lo, low, start);
+    }
+    if high < end {
+        let _ = cas64(hi, high, end);
+    }
+    let tag = wrapping_add(i, 1);
+    let _ = cas64(count, i, tag);
+
+    let root_at = wrapping_add(table, LAYOUT_TABLE_ROOT);
+    let root = load64(root_at);
+    if root == 0 {
+        root = map(524288);
+        let _ = cas64(root_at, 0, root);
+    }
+    let made = wrapping_add(request, LAYOUT_CHUNK_BYTES);
+    let bucket = start & -65536;
+    while bucket < end {
+        let upper = bucket >> 32;
+        if upper >= 65536 {
+            return rec;
+        }
+        let at = wrapping_add(root, upper << 3);
+        let leaf = load64(at);
+        if leaf == 0 {
+            leaf = map(524288);
+            let _ = cas64(at, 0, leaf);
+            store64(made, wrapping_add(upper, 1));
+            made = wrapping_add(made, 8);
+        }
+        let entry = wrapping_add(leaf, (bucket >> 13) & 524280);
+        let old = load64(entry);
+        let packed = tag;
+        if old != 0 {
+            packed = old | (tag << 32);
+        }
+        let _ = cas64(entry, old, packed);
+        bucket = wrapping_add(bucket, 65536);
+    }
+    return rec;
+}
+
+// Return index + 1 or zero. A 64 KiB directory bucket can straddle two
+// mappings. Validate both candidates against the actual chunk bounds.
+#[no_alloc]
+fn chunk_of(int table, int addr) -> int {
+    if addr < 0 || (addr >> 32) >= 65536 {
+        return 0;
+    }
+    let root = load64(wrapping_add(table, LAYOUT_TABLE_ROOT));
+    if root == 0 {
+        return 0;
+    }
+    let leaf = load64(wrapping_add(root, (addr >> 32) << 3));
+    if leaf == 0 {
+        return 0;
+    }
+    let pair = load64(wrapping_add(leaf, (addr >> 13) & 524280));
+    let tag = pair & 4294967295;
+    let second = (pair >> 32) & 4294967295;
+    while tag != 0 {
+        let off = wrapping_sub(tag, 1);
+        let n = 64;
+        let cell = wrapping_add(table, LAYOUT_TABLE_SEGS);
+        while off >= n {
+            off = wrapping_sub(off, n);
+            n = n << 1;
+            cell = wrapping_add(cell, 8);
+        }
+        let rec = wrapping_add(load64(cell), wrapping_mul(off, LAYOUT_CHUNK_BYTES));
+        let start = load64(wrapping_add(rec, LAYOUT_CHUNK_PTR));
+        if addr >= start && addr < wrapping_add(start, 65536) {
+            return tag;
+        }
+        tag = second;
+        second = 0;
+    }
+    return 0;
+}
+
+// OldSpace is 64 one-byte class indices, a word count and up to 255
+// pairs of (packed size and alignment, free head). The small class
+// index stores a one-based position, zero when unused.
+#[no_alloc]
+fn old_class(int table, int key) -> int {
+    let count = wrapping_add(table, 64);
+    let len = load64(count);
+    let list = wrapping_add(table, 72);
+    let size = key & 4294967295;
+    let small = 0;
+    if (key >> 32) == 8 && (size & 7) == 0 && size < 512 {
+        small = wrapping_add(table, size >> 3);
+        let tag = load8(small);
+        if tag != 0 {
+            return wrapping_add(list, wrapping_sub(tag, 1) << 4);
+        }
+    } else {
+        let i = 0;
+        while i < len {
+            let at = wrapping_add(list, i << 4);
+            if load64(at) == key {
+                return at;
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    if len == 255 {
+        return 0;
+    }
+    let rec = wrapping_add(list, len << 4);
+    store64(rec, key);
+    let tag = wrapping_add(len, 1);
+    store64(count, tag);
+    if small != 0 {
+        store8(small, tag);
+    }
+    return rec;
+}
+
+// The free link follows the poisoned header. A zero result asks the
+// runtime to acquire a page and call carve.
+#[no_alloc]
+fn alloc_old(int class, int unused) -> int {
+    let head = wrapping_add(class, 8);
+    let addr = load64(head);
+    if addr != 0 {
+        store64(head, load64(wrapping_add(addr, LAYOUT_BUMP_FREE_LINK)));
+    }
+    return addr;
+}
+
+#[no_alloc]
+fn free(int class, int addr) -> int {
+    let head = wrapping_add(class, 8);
+    store64(wrapping_add(addr, LAYOUT_BUMP_FREE_LINK), load64(head));
+    store64(head, addr);
+    return 0;
+}
+
+// Prepend the slots from last to first, so that successive allocations
+// return them in address order. The caller takes the first immediately.
+#[no_alloc]
+fn carve(int class, int bounds) -> int {
+    let head = wrapping_add(class, 8);
+    let size = load64(class) & 4294967295;
+    let first = load64(bounds);
+    let at = load64(wrapping_add(bounds, 8));
+    let next = load64(head);
+    while at > first {
+        store64(wrapping_add(at, LAYOUT_BUMP_FREE_LINK), next);
+        next = at;
+        at = wrapping_sub(at, size);
+    }
+    store64(head, next);
+    return first;
+}
+
+// Initialize the shared stock once, even for heaps with no program.
+// Keep up to 16 MiB of chunks and 32 directory levels. Check for empty
+// chunks after taking over at least 64 chunks from completed jobs.
+#[no_alloc]
+fn stock_limits(int caps, int unused) -> int {
+    store64(caps, 256);
+    store64(wrapping_add(caps, 8), 32);
+    return 64;
+}
+
+// The owner samples [capacity, count] under the stock lock. This is a
+// scan budget only. Each later push checks capacity again under the lock.
+#[no_alloc]
+fn stock_budget(int snapshot, int requested) -> int {
+    let cap = load64(snapshot);
+    let count = load64(wrapping_add(snapshot, 8));
+    if count < 0 || count >= cap {
+        return 0;
+    }
+    let room = wrapping_sub(cap, count);
+    // requested is an unsigned host word, possibly larger than int::MAX.
+    if requested >= 0 && requested < room {
+        return requested;
+    }
+    return room;
+}
+
+// A bounded, process-wide list per block size. Hold the lock only while
+// changing links and counts. Mapping, zeroing and unmapping happen outside.
+// A null address takes a block. Giving returns zero when the stock is full.
+#[no_alloc]
+fn stock(int list, int addr) -> int {
+    while cas64(list, 0, 1) != 0 {}
+    let head = wrapping_add(list, 8);
+    let count = wrapping_add(list, 16);
+    let size = load64(count);
+    let first = load64(head);
+    let result = 0;
+    if addr == 0 {
+        if first != 0 {
+            store64(head, load64(first));
+            store64(first, 0);
+            store64(count, wrapping_sub(size, 1));
+            result = first;
+        }
+    } else if size < load64(wrapping_add(list, 24)) {
+        store64(addr, first);
+        store64(head, addr);
+        store64(count, wrapping_add(size, 1));
+        result = 1;
+    }
+    let _ = cas64(list, 1, 0);
+    return result;
+}
+
+// Both old-space lists belong to the receiving heap during absorption.
+#[no_alloc]
+fn absorb(int class, int first) -> int {
+    if first != 0 {
+        let link = wrapping_add(first, LAYOUT_BUMP_FREE_LINK);
+        let next = load64(link);
+        while next != 0 {
+            link = wrapping_add(next, LAYOUT_BUMP_FREE_LINK);
+            next = load64(link);
+        }
+        let head = wrapping_add(class, 8);
+        store64(link, load64(head));
+        store64(head, first);
+    }
+    return 0;
+}
+
+// A segment's free counts include unallocated tails. -1 denotes a spare
+// chunk, -2 an already released or retired chunk. Do not release pages
+// until the owner has unlinked all slots selected by this scan.
+#[no_alloc]
+fn scan(int segment, int request) -> int {
+    let count = load64(request);
+    let tally = load64(wrapping_add(request, 8));
+    let empty = load64(wrapping_add(request, 16));
+    let retired = load64(wrapping_add(request, 24));
+    let retire = load64(wrapping_add(request, 32));
+    let give = load64(wrapping_add(request, 40));
+    let total = 0;
+    let i = 0;
+    while i < count {
+        let c = wrapping_add(segment, wrapping_mul(i, LAYOUT_CHUNK_BYTES));
+        let n = load64(wrapping_add(tally, i << 3));
+        let first = load32(wrapping_add(c, LAYOUT_CHUNK_FIRST));
+        let end = load32(wrapping_add(c, LAYOUT_CHUNK_END));
+        let size = load32(wrapping_add(c, LAYOUT_CHUNK_SLOT_SIZE));
+        if n == -1 || wrapping_add(first, wrapping_mul(n, size)) == end {
+            if retire != 0 {
+                store8(wrapping_add(retired, i), 1);
+                retire = wrapping_sub(retire, 1);
+            } else if give != 0 {
+                give = wrapping_sub(give, 1);
+            } else {
+                break;
+            }
+            store8(wrapping_add(empty, i), 1);
+            total = wrapping_add(total, 65536);
+        }
+        i = wrapping_add(i, 1);
+    }
+    store64(wrapping_add(request, 32), retire);
+    store64(wrapping_add(request, 40), give);
+    return total;
+}
+
+#[no_alloc]
+fn release_pages(int ptr, int bytes) -> int {
+    release(ptr, bytes);
+    return 0;
+}
+
+// Both opening and closing exchange the active cursors with a saved
+// frame. The opening frame is zero. At outermost close discard it.
+#[no_alloc]
+fn region_switch(int active, int saved) -> int {
+    let off = 0;
+    while off < wrapping_mul(32, LAYOUT_BUMP_BYTES) {
+        let p = wrapping_add(active, off);
+        let old = load64(p);
+        if saved == 0 {
+            store64(p, 0);
+        } else {
+            let q = wrapping_add(saved, off);
+            store64(p, load64(q));
+            store64(q, old);
+        }
+        off = wrapping_add(off, 8);
+    }
+    return 0;
+}
+
+// A null record pops a spare. Otherwise link this reset record at the head.
+#[no_alloc]
+fn spare(int cursor, int rec) -> int {
+    let at = wrapping_add(cursor, LAYOUT_BUMP_SPARE);
+    let head = load64(at);
+    if rec != 0 {
+        store64(wrapping_add(rec, LAYOUT_CHUNK_LINK), head);
+        store64(at, rec);
+    } else if head != 0 {
+        store64(at, load64(wrapping_add(head, LAYOUT_CHUNK_LINK)));
+        return wrapping_add(load64(wrapping_add(head, LAYOUT_CHUNK_INDEX)), 1);
+    }
+    return 0;
+}
+
+#[no_alloc]
+fn region_refill(int cursor, int rec) -> int {
+    let base = load64(wrapping_add(rec, LAYOUT_CHUNK_PTR));
+    let first = wrapping_add(base, load32(wrapping_add(rec, LAYOUT_CHUNK_FIRST)));
+    let size = load32(wrapping_add(rec, LAYOUT_CHUNK_SLOT_SIZE));
+    store64(wrapping_add(cursor, LAYOUT_BUMP_NEXT), wrapping_add(first, size));
+    let end = wrapping_add(base, load32(wrapping_add(rec, LAYOUT_CHUNK_END)));
+    store64(wrapping_add(cursor, LAYOUT_BUMP_END), end);
+    return first;
+}
+
+// Reuse only a nonempty list of the exact size and alignment. Rows are
+// [packed class key, released count]. Return a one-based row or zero.
+// The host owns the lists and pops the newest chunk after validation.
+#[no_alloc]
+fn refill_candidate(int rows, int request) -> int {
+    let key = load64(request);
+    let count = load64(wrapping_add(request, 8));
+    let i = 0;
+    while i < count {
+        if load64(rows) == key && load64(wrapping_add(rows, 8)) != 0 {
+            return wrapping_add(i, 1);
+        }
+        rows = wrapping_add(rows, 16);
+        i = wrapping_add(i, 1);
+    }
+    return 0;
+}
+
+// Rows are [chunk index, free slot count]. Spare (-1) and previously
+// released (-2) markers follow the counts, in scan precedence order.
+#[no_alloc]
+fn count_free_slots(int rows, int request) -> int {
+    let count = load64(request);
+    let tally = load64(wrapping_add(request, 8));
+    while count != 0 {
+        let cell = wrapping_add(tally, load64(rows) << 3);
+        let value = load64(wrapping_add(rows, 8));
+        if value >= 0 {
+            value = wrapping_add(load64(cell), value);
+        }
+        store64(cell, value);
+        rows = wrapping_add(rows, 16);
+        count = wrapping_sub(count, 1);
+    }
+    return 0;
+}
+
+// Consume [slot, chunk] in list order. A missing chunk (-1) survives.
+// Compact only the changed [slot, next] links into the consumed prefix.
+// Carry the first and last survivor and any gap across old-space batches.
+// A final cut consumes a dropped row, so output never exceeds input.
+#[no_alloc]
+fn filter_free_slots(int rows, int request) -> int {
+    let count = load64(request);
+    let empty = load64(wrapping_add(request, 8));
+    let first = load64(wrapping_add(request, 16));
+    let tail = load64(wrapping_add(request, 24));
+    let gap = load64(wrapping_add(request, 32));
+    let last = load64(wrapping_add(request, 40));
+    let edits = 0;
+    let out = rows;
+    while count != 0 {
+        let slot = load64(rows);
+        let index = load64(wrapping_add(rows, 8));
+        if index != -1 && load8(wrapping_add(empty, index)) != 0 {
+            gap = 1;
+        } else {
+            if first == 0 {
+                first = slot;
+            } else if gap != 0 {
+                store64(out, tail);
+                store64(wrapping_add(out, 8), slot);
+                out = wrapping_add(out, 16);
+                edits = wrapping_add(edits, 1);
+            }
+            tail = slot;
+            gap = 0;
+        }
+        rows = wrapping_add(rows, 16);
+        count = wrapping_sub(count, 1);
+    }
+    if last != 0 && gap != 0 && tail != 0 {
+        store64(out, tail);
+        store64(wrapping_add(out, 8), 0);
+        edits = wrapping_add(edits, 1);
+    }
+    store64(wrapping_add(request, 16), first);
+    store64(wrapping_add(request, 24), tail);
+    store64(wrapping_add(request, 32), gap);
+    return edits;
+}
+
+// Keep the survivor order while removing chunks selected for return.
+// The host supplies one byte per chunk and owns every record in the list.
+#[no_alloc]
+fn prune_nursery_chunks(int rec, int empty) -> int {
+    let first = 0;
+    let tail_link = 0;
+    let tail_next = 0;
+    while rec != 0 {
+        let link = wrapping_add(rec, LAYOUT_CHUNK_LINK);
+        let next = load64(link);
+        let index = load64(wrapping_add(rec, LAYOUT_CHUNK_INDEX));
+        if load8(wrapping_add(empty, index)) == 0 {
+            if tail_link == 0 {
+                first = rec;
+            } else if tail_next != rec {
+                store64(tail_link, rec);
+            }
+            tail_link = link;
+            tail_next = next;
+        }
+        rec = next;
+    }
+    if tail_link != 0 && tail_next != 0 {
+        store64(tail_link, 0);
+    }
+    return first;
+}
+
+// A nursery walk follows the used list. Region records arrive in order
+// from the active frame. Only the current chunk has a live cursor.
+#[no_alloc]
+fn span(int rec, int out) -> int {
+    let base = load64(wrapping_add(rec, LAYOUT_CHUNK_PTR));
+    let first = wrapping_add(base, load32(wrapping_add(rec, LAYOUT_CHUNK_FIRST)));
+    let end = load64(out);
+    if end == 0 {
+        end = wrapping_add(base, load32(wrapping_add(rec, LAYOUT_CHUNK_END)));
+    }
+    store64(out, load64(wrapping_add(rec, LAYOUT_CHUNK_INDEX)));
+    store64(wrapping_add(out, 8), first);
+    store64(wrapping_add(out, 16), end);
+    store64(wrapping_add(out, 24), load32(wrapping_add(rec, LAYOUT_CHUNK_SLOT_SIZE)));
+    return load64(wrapping_add(rec, LAYOUT_CHUNK_LINK));
+}
+
+// Enter a chunk at its last whole slot. The runtime steps backwards to
+// the returned lower bound without crossing the ABI for each object.
+#[no_alloc]
+fn next_slot(int rec, int out) -> int {
+    let base = load64(wrapping_add(rec, LAYOUT_CHUNK_PTR));
+    let first = wrapping_add(base, load32(wrapping_add(rec, LAYOUT_CHUNK_FIRST)));
+    let end = wrapping_add(base, load32(wrapping_add(rec, LAYOUT_CHUNK_END)));
+    let size = load32(wrapping_add(rec, LAYOUT_CHUNK_SLOT_SIZE));
+    store64(out, first);
+    store64(wrapping_add(out, 8), size);
+    if first == end {
+        return 0;
+    }
+    return wrapping_sub(end, size);
+}
+
+// A heap id is reserved while its owner or its orphans can be reached.
+// The caller holds the process id lock. Id zero requests a new one.
+#[no_alloc]
+fn heap_id(int ids, int id) -> int {
+    if id != 0 {
+        store8(wrapping_add(ids, id), 0);
+        return 0;
+    }
+    let i = 1;
+    while i < 4096 {
+        let p = wrapping_add(ids, i);
+        if load8(p) == 0 {
+            store8(p, 1);
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+    return 0;
+}
+
+// A published 64 KiB bucket has two independent atomic entries. The
+// upper bits hold the heap id. An untagged record asks to remove it.
+#[no_alloc]
+fn publish(int pair, int word) -> int {
+    let second = wrapping_add(pair, 8);
+    if word >> 48 != 0 {
+        if cas64(pair, 0, word) == 0 {
+            return 1;
+        }
+        if cas64(second, 0, word) == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    let at = pair;
+    while at <= second {
+        let old = load64(at);
+        if (old & 281474976710655) == word {
+            let _ = cas64(at, old, 0);
+        }
+        at = wrapping_add(at, 8);
+    }
+    return 1;
+}
+
+// A locked queue of machine words. Each mapped page holds its next
+// pointer, a count and up to 510 words. No payload of a remotely freed
+// object is touched until the owning heap processes it.
+#[no_alloc]
+fn enqueue(int queue, int value) -> int {
+    let last = wrapping_add(queue, 8);
+    let tail = load64(last);
+    let n = 0;
+    if tail != 0 {
+        n = load64(wrapping_add(tail, 8));
+    }
+    if tail == 0 || n == 510 {
+        let block = map(4096);
+        if tail == 0 {
+            store64(queue, block);
+        } else {
+            store64(tail, block);
+        }
+        tail = block;
+        store64(last, tail);
+        n = 0;
+    }
+    store64(wrapping_add(tail, wrapping_add(16, n << 3)), value);
+    store64(wrapping_add(tail, 8), wrapping_add(n, 1));
+    return 0;
+}
+
+// Drain in insertion order. The caller owns the output storage.
+#[no_alloc]
+fn drain(int queue, int dest) -> int {
+    let block = load64(queue);
+    let out = dest;
+    while block != 0 {
+        let next = load64(block);
+        let n = load64(wrapping_add(block, 8));
+        let i = 0;
+        while i < n {
+            store64(out, load64(wrapping_add(block, wrapping_add(16, i << 3))));
+            out = wrapping_add(out, 8);
+            i = wrapping_add(i, 1);
+        }
+        unmap(block, 4096);
+        block = next;
+    }
+    store64(queue, 0);
+    store64(wrapping_add(queue, 8), 0);
+    return out;
+}
+
+// Buffer lengths include the word that keeps the supplying heap alive.
+// A buffer's provider serves small requests from size classes and large
+// ones from dedicated OS mappings. A failed resize keeps the old buffer.
+#[no_alloc]
+fn alloc_bytes(int size, int align) -> int {
+    if align > 8 {
+        return 0;
+    }
+    if available() {
+        return host_alloc(size);
+    }
+    return map(size);
+}
+
+#[no_alloc]
+fn realloc_bytes(int addr, int sizes) -> int {
+    let old = load64(sizes);
+    let size = load64(wrapping_add(sizes, 8));
+    if available() {
+        return host_resize(addr, old, size);
+    }
+    let n = 16;
+    while n < old && n < 32768 {
+        n = n << 1;
+    }
+    if old <= n && size <= n && (size > (n >> 1) || n == 16) {
+        return addr;
+    }
+    let fresh = map(size);
+    if fresh != 0 {
+        let count = size;
+        if old < size {
+            count = old;
+        }
+        copy(fresh, addr, count);
+        unmap(addr, old);
+    }
+    return fresh;
+}
+
+#[no_alloc]
+fn free_bytes(int addr, int size) -> int {
+    if available() {
+        host_free(addr, size);
+        return 0;
+    }
+    unmap(addr, size);
+    return 0;
+}
+
+// The stock entry declines the optional pass. Installed methods return
+// bool (0 or 1), including for the empty (0, 0) availability probe.
+#[no_alloc]
+fn cycle_keep(int owners, int incoming) -> int {
+    return -1;
+}
+
+// Borrow the mark queue before trial deletion. Count parallel edges
+// separately, using only the stopped graph's dense indices.
+#[no_alloc]
+fn cycle_incoming(int graph, int count) -> int {
+    let edges = load64(graph);
+    let queue = load64(wrapping_add(graph, 16));
+    let i = 0;
+    while i < count {
+        store64(wrapping_add(queue, i << 3), 0);
+        i = wrapping_add(i, 1);
+    }
+    // Discovery order and edge emission order can differ.
+    let stop = load64(wrapping_add(graph, 8));
+    i = 0;
+    while i < stop {
+        let child = load64(wrapping_add(edges, i << 3));
+        let slot = wrapping_add(queue, child << 3);
+        store64(slot, wrapping_add(load64(slot), 1));
+        i = wrapping_add(i, 1);
+    }
+    return count;
+}
+
+// Counting's trial deletion over a stopped heap. The runtime lends a
+// table of four-word rows (count, first edge, past last edge, live),
+// a flat list of child indices and one queue slot per row. Only the
+// side table changes. A drop can therefore discard the entire result.
+#[no_alloc]
+fn cycle_pass(int graph, int count) -> int {
+    // A valid empty graph probes for disposition rows. Older hooks return 0.
+    if count == 0 {
+        return 0x4359;
+    }
+    let rows = load64(graph);
+    let edges = load64(wrapping_add(graph, 8));
+    let queue = load64(wrapping_add(graph, 16));
+    let end = wrapping_add(rows, wrapping_mul(count, 32));
+    let row = rows;
+    while row != end {
+        let i = load64(wrapping_add(row, 8));
+        let stop = load64(wrapping_add(row, 16));
+        while i < stop {
+            let child = load64(wrapping_add(edges, wrapping_mul(i, 8)));
+            let target = wrapping_add(rows, wrapping_mul(child, 32));
+            store64(target, wrapping_sub(load64(target), 1));
+            i = wrapping_add(i, 1);
+        }
+        row = wrapping_add(row, 32);
+    }
+    // Low bits are root, frontier, pin, cross-heap, close and drop.
+    // High bits carry the header kind. Old callers supply only 0 or 1.
+    // Output 0 can reclaim, 1 is live, 2 is protected and 4 owes
+    // cleanup if it remains unreachable. Only 1 and 2 enter the queue.
+    let tail = queue;
+    row = rows;
+    while row != end {
+        let mark = wrapping_add(row, 24);
+        let facts = load64(mark);
+        let kind = facts >> 8;
+        // String, instance, enum, array, root, weak and function.
+        let plain = kind > 0 && kind <= 12 && ((1 << kind) & 0x164e) != 0;
+        let closing = kind == 7 && (facts & 16) != 0;
+        let state = 0;
+        if (facts & 14) != 0 || (facts > 1 && !plain && !closing) {
+            state = 2;
+        } else if load64(row) > 0 || (facts & 1) != 0 {
+            state = 1;
+        } else if (facts & 48) != 0 {
+            state = 4;
+        }
+        store64(mark, state);
+        if state == 1 || state == 2 {
+            store64(tail, row);
+            tail = wrapping_add(tail, 8);
+        }
+        row = wrapping_add(row, 32);
+    }
+    let head = queue;
+    while head != tail {
+        row = load64(head);
+        head = wrapping_add(head, 8);
+        let i = load64(wrapping_add(row, 8));
+        let stop = load64(wrapping_add(row, 16));
+        while i < stop {
+            let child = load64(wrapping_add(edges, wrapping_mul(i, 8)));
+            let target = wrapping_add(rows, wrapping_mul(child, 32));
+            let mark = wrapping_add(target, 24);
+            if (load64(mark) & 3) == 0 {
+                store64(mark, 1);
+                store64(tail, target);
+                tail = wrapping_add(tail, 8);
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    return wrapping_sub(tail, queue) >> 3;
+}
+
+// Type and count pairs from live instances. Compact eligible indices
+// into the start of the same buffer, preserving slab order.
+#[no_alloc]
+fn cycle_seeds(int batch, int count) -> int {
+    let bitmap = load64(batch);
+    let len = load64(wrapping_add(batch, 8));
+    let rows = load64(wrapping_add(batch, 16));
+    let i = 0;
+    let n = 0;
+    while i < count {
+        let row = wrapping_add(rows, i << 4);
+        let id = load64(row);
+        let rc = load64(wrapping_add(row, 8));
+        let word = id >> 6;
+        if rc != 0 && rc != 4294967295 && word < len {
+            let bits = load64(wrapping_add(bitmap, word << 3));
+            if (bits & (1 << (id & 63))) != 0 {
+                store64(wrapping_add(rows, n << 3), i);
+                n = wrapping_add(n, 1);
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    return n;
+}
+
+// Leave unknown slots in the result. The host checks heap membership
+// and needs the original slot index to rewrite precise roots.
+#[no_alloc]
+fn root_slots(int span, int count) -> int {
+    let words = load64(span);
+    let kinds = load64(wrapping_add(span, 8));
+    let len = load64(wrapping_add(span, 16));
+    let indices = load64(wrapping_add(span, 24));
+    let i = 0;
+    let n = 0;
+    while i < count {
+        if i >= len || load8(wrapping_add(kinds, i)) != 1 {
+            if (load64(wrapping_add(words, i << 3)) & -2) != 0 {
+                store64(wrapping_add(indices, n << 3), i);
+                n = wrapping_add(n, 1);
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    return n;
+}
+
+// The host pins the stack and excludes its own Runtime by address.
+#[no_alloc]
+fn stack_words(int span, int dst) -> int {
+    let p = wrapping_add(load64(span), 7) & -8;
+    let end = load64(wrapping_add(span, 8));
+    let low = load64(wrapping_add(span, 16));
+    let high = load64(wrapping_add(span, 24));
+    let out = dst;
+    while wrapping_add(p, 8) <= end {
+        if p < low || p >= high {
+            store64(out, load64(p));
+            out = wrapping_add(out, 8);
+        }
+        p = wrapping_add(p, 8);
+    }
+    return wrapping_sub(out, dst) >> 3;
+}
+
+// One action per garbage object. Zero means no work, one closes a
+// generator and higher values encode a drop PC plus two. A second
+// snapshot owing any action must wait until the next collection.
+#[no_alloc]
+fn cycle_drops(int actions, int count) -> int {
+    let pass = load64(actions);
+    let rows = load64(wrapping_add(actions, 8));
+    let i = 0;
+    let n = 0;
+    while i < count {
+        let row = wrapping_add(rows, i << 4);
+        let index = load64(row);
+        let action = load64(wrapping_add(row, 8));
+        // Shutdown borrows raw facts instead of actions. Low 32
+        // bits hold the type, bit 32 the previous claim. A generator
+        // has only the closeable and suspended bits (33 and 34).
+        // The second word is the registered PC or -1 when absent.
+        if pass == -1 {
+            let facts = index;
+            index = i;
+            if facts == (3 << 33) {
+                action = 1;
+            } else if (facts & 4294967295) != 0 && (facts & (1 << 32)) == 0 && action != -1 {
+                action = wrapping_add(action, 2);
+            } else {
+                action = 0;
+            }
+        } else if pass != 0 && action != 0 {
+            return -1;
+        }
+        if action != 0 {
+            let dst = wrapping_add(rows, n << 4);
+            store64(dst, index);
+            store64(wrapping_add(dst, 8), action);
+            n = wrapping_add(n, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    return n;
+}
+
+#[no_alloc]
+fn free_young(int head, int addr) -> int {
+    store64(wrapping_add(addr, LAYOUT_BUMP_FREE_LINK), load64(head));
+    store64(head, addr);
+    return 0;
+}
+
+// Runtime allocations whose count and size are accounted for by the
+// caller. Consume the cursor before reusing a poisoned slot.
+#[no_alloc]
+fn take_young(int cursor, int slot) -> int {
+    let next = wrapping_add(cursor, LAYOUT_BUMP_NEXT);
+    let at = load64(next);
+    let after = wrapping_add(at, slot);
+    if after <= load64(wrapping_add(cursor, LAYOUT_BUMP_END)) {
+        store64(next, after);
+        return at;
+    }
+    let head = wrapping_add(cursor, LAYOUT_BUMP_FREE);
+    let ptr = load64(head);
+    if ptr != 0 {
+        store64(head, load64(wrapping_add(ptr, LAYOUT_BUMP_FREE_LINK)));
+    }
+    return ptr;
+}
+
+// A zero tag clears both candidates during table teardown. Retirement
+// removes only the named mapping, keeping the other tag in the low half.
+#[no_alloc]
+fn unlink_chunk(int root, int request) -> int {
+    let start = load64(request);
+    let tag = load64(wrapping_add(request, 8));
+    let bucket = start & -65536;
+    while bucket < wrapping_add(start, 65536) {
+        let upper = bucket >> 32;
+        if upper >= 65536 || upper < 0 {
+            return 0;
+        }
+        let leaf = load64(wrapping_add(root, upper << 3));
+        if leaf != 0 {
+            let at = wrapping_add(leaf, (bucket >> 13) & 524280);
+            let pair = load64(at);
+            let low = pair & 4294967295;
+            let high = (pair >> 32) & 4294967295;
+            let left = pair;
+            if tag == 0 {
+                left = 0;
+            } else if low == tag {
+                left = high;
+            } else if high == tag {
+                left = low;
+            }
+            let _ = cas64(at, pair, left);
+        }
+        bucket = wrapping_add(bucket, 65536);
+    }
+    return 0;
+}
+
+// MarkSweep takes a stopped heap as rows of four words. The first is a
+// bitset (1 traced, 2 shared, 4 pinned, 8 explicit or conservative root).
+// Two edge indices and a scratch mark follow. A local object can go only
+// when the traced bit is the sole flag and no live edge reaches it.
+#[no_alloc]
+fn trace_pass(int graph, int count) -> int {
+    let rows = load64(graph);
+    let edges = load64(wrapping_add(graph, 8));
+    let queue = load64(wrapping_add(graph, 16));
+    let end = wrapping_add(rows, count << 5);
+    let row = rows;
+    let tail = queue;
+    while row != end {
+        if load64(row) != 1 {
+            store64(wrapping_add(row, 24), 1);
+            store64(tail, row);
+            tail = wrapping_add(tail, 8);
+        }
+        row = wrapping_add(row, 32);
+    }
+    let head = queue;
+    while head != tail {
+        row = load64(head);
+        head = wrapping_add(head, 8);
+        let i = load64(wrapping_add(row, 8));
+        let stop = load64(wrapping_add(row, 16));
+        while i < stop {
+            let child = load64(wrapping_add(edges, i << 3));
+            let target = wrapping_add(rows, child << 5);
+            let mark = wrapping_add(target, 24);
+            if load64(mark) == 0 {
+                store64(mark, 1);
+                store64(tail, target);
+                tail = wrapping_add(tail, 8);
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    // Reuse the exhausted queue. Release in slab iteration order.
+    let n = 0;
+    let i = 0;
+    while i < count {
+        row = wrapping_add(rows, i << 5);
+        if load64(wrapping_add(row, 24)) == 0 {
+            store64(wrapping_add(queue, n << 3), i);
+            n = wrapping_add(n, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    return n;
+}
+
+// Enumerate owned words. Each output is twice the slot index plus one
+// for a precise pointer. Masked-out frame homes may be uninitialized.
+#[no_alloc]
+fn owned_slots(int span, int count) -> int {
+    let words = load64(span);
+    let mode = load64(wrapping_add(span, 8));
+    let stride = load64(wrapping_add(span, 16));
+    let mask = load64(wrapping_add(span, 24));
+    let kinds = load64(wrapping_add(span, 32));
+    let len = load64(wrapping_add(span, 40));
+    let dst = load64(wrapping_add(span, 48));
+    let trailer = count;
+    let lane = 0;
+    let n = 0;
+    let i = 0;
+    while i < count {
+        let kind = 0;
+        if mode == 0 {
+            // Class rows override the two-bit construction kinds.
+            if i < len {
+                kind = load8(wrapping_add(kinds, i));
+            }
+            if kind == 4 {
+                kind = 0;
+                if wrapping_add(trailer, 10) <= len {
+                    let p = wrapping_add(kinds, trailer);
+                    let slot = load8(p) | (load8(wrapping_add(p, 1)) << 8);
+                    if slot < count {
+                        let tag = load64(wrapping_add(words, slot << 3));
+                        kind = 1;
+                        if tag >= 0 && tag < 64 && ((load64(wrapping_add(p, 2)) >> tag) & 1) != 0 {
+                            kind = 2;
+                        }
+                    }
+                    trailer = wrapping_add(trailer, 10);
+                }
+            } else if kind == 0 && i < 16 {
+                kind = (mask >> (i << 1)) & 3;
+            }
+        } else if mode == 1 {
+            // Single words, tagged pairs or product lanes.
+            kind = 1;
+            if stride == 1 {
+                kind = mask;
+            } else if stride == 2 {
+                if lane == 0 && wrapping_add(i, 1) < count {
+                    let tag = load64(wrapping_add(words, wrapping_add(i, 1) << 3));
+                    if tag >= 0 && tag < 64 && ((mask >> tag) & 1) != 0 {
+                        kind = 2;
+                    }
+                }
+            } else if ((mask >> lane) & 1) != 0 {
+                kind = 2;
+            }
+            lane = wrapping_add(lane, 1);
+            if lane == stride {
+                lane = 0;
+            }
+        } else if mode == 2 {
+            // The unmasked tail of a saved stack is ambiguous.
+            if mask != 0 && i < 64 {
+                kind = wrapping_add(1, (mask >> i) & 1);
+            }
+        } else if ((mask >> i) & 1) == 0 {
+            kind = 1;
+        }
+        if kind == 0 || kind == 2 {
+            store64(wrapping_add(dst, n << 3), (i << 1) | (kind >> 1));
+            n = wrapping_add(n, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    return n;
+}
+
+// Resolve roots against a sorted directory of live [start, end, row]
+// records. Only conservative words may point into the middle of a slot.
+#[no_alloc]
+fn discover_roots(int span, int count) -> int {
+    if count == 0 {
+        return 0;
+    }
+    let ranges = load64(span);
+    let rows = load64(wrapping_add(span, 8));
+    let input = load64(wrapping_add(span, 16));
+    let len = load64(wrapping_add(span, 24));
+    let exact = 1;
+    while exact >= 0 {
+        let i = 0;
+        while i < len {
+            let addr = load64(wrapping_add(input, i << 3));
+            if exact == 1 {
+                addr = addr & -2;
+            }
+            if addr >= load64(ranges) &&
+               addr < load64(wrapping_add(ranges, wrapping_sub(wrapping_mul(count, 24), 16))) {
+                let lo = 0;
+                let hi = count;
+                while lo < hi {
+                    let mid = wrapping_add(lo, hi) >> 1;
+                    let p = wrapping_add(ranges, wrapping_mul(mid, 24));
+                    if addr < load64(p) {
+                        hi = mid;
+                    } else if addr >= load64(wrapping_add(p, 8)) {
+                        lo = wrapping_add(mid, 1);
+                    } else {
+                        if exact == 0 || addr == load64(p) {
+                            let row = wrapping_add(rows, load64(wrapping_add(p, 16)) << 5);
+                            store64(row, load64(row) | 8);
+                        }
+                        lo = hi;
+                    }
+                }
+            }
+            i = wrapping_add(i, 1);
+        }
+        input = load64(wrapping_add(span, 32));
+        len = load64(wrapping_add(span, 40));
+        exact = wrapping_sub(exact, 1);
+    }
+    return 0;
+}
+
+// A batch owns all its members across arbitrary user callbacks. The
+// runtime performs one operation, then resumes here with the same cursor.
+// Phase 1 retains, 2 enters the callback scope, 3 invokes, 4 exits,
+// 5 releases. Releasing after the last callback preserves resurrection.
+#[no_alloc]
+fn cleanup_step(int state, int callbacks) -> int {
+    let phase = load64(state);
+    let cursor = wrapping_add(state, 8);
+    let i = load64(cursor);
+    let limit = load64(wrapping_add(state, 16));
+    if phase == 3 {
+        limit = callbacks;
+    }
+    if phase == 2 || phase == 4 {
+        limit = 1;
+    }
+    if i == limit {
+        phase = wrapping_add(phase, 1);
+        i = 0;
+        if phase == 3 && callbacks == 0 {
+            phase = 4;
+        }
+        store64(state, phase);
+    }
+    if phase > 5 {
+        return 0;
+    }
+    store64(cursor, wrapping_add(i, 1));
+    return phase;
+}
+
+// Header facts are borrowed. A finalizer or suspended generator must
+// get its turn before the slot can be reclaimed. Empty enum variants,
+// live root handles and libraries stay with their owner.
+#[no_alloc]
+fn release_action(int count, int flags) -> int {
+    if count != 0 {
+        return 0;
+    }
+    if (flags & 3) != 0 {
+        return 2;
+    }
+    if (flags & 28) != 0 {
+        return 0;
+    }
+    return 1;
+}
+
+// Select outgoing counts to return before recycling the dead set.
+// The cycle list is sorted by address. Under tracing only counted
+// children need a decrement. Repeated edges each own a count.
+#[no_alloc]
+fn release_edges(int span, int count) -> int {
+    let dead = load64(span);
+    let len = load64(wrapping_add(span, 8));
+    let edges = load64(wrapping_add(span, 16));
+    let i = 0;
+    let n = 0;
+    while i < count {
+        let addr = load64(wrapping_add(edges, i << 3));
+        let outside = (addr & 1) == 0;
+        let lo = 0;
+        let hi = len;
+        while lo < hi {
+            let mid = wrapping_add(lo, hi) >> 1;
+            let other = load64(wrapping_add(dead, mid << 3));
+            if addr < other {
+                hi = mid;
+            } else if addr > other {
+                lo = wrapping_add(mid, 1);
+            } else {
+                outside = false;
+                lo = hi;
+            }
+        }
+        if outside {
+            store64(wrapping_add(edges, n << 3), i);
+            n = wrapping_add(n, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    return n;
+}
+
+// Scan only after a material change and when resident bytes exceed
+// twice the live bytes plus slack. Subtract first to avoid overflow.
+// All inputs are nonnegative address-space sizes.
+#[no_alloc]
+fn release_due(int snapshot, int slack) -> int {
+    let resident = load64(snapshot);
+    let live = load64(wrapping_add(snapshot, 8));
+    let previous = load64(wrapping_add(snapshot, 16));
+    let before = load64(wrapping_add(snapshot, 24));
+    let excess = wrapping_sub(resident, slack);
+    if excess <= live || wrapping_sub(excess, live) <= live {
+        return 0;
+    }
+    if excess >= previous || wrapping_sub(before, live) >= slack {
+        return 1;
+    }
+    return 0;
+}
+
+// A pending finalizer or close owns one turn, even if a temporary
+// retain drops back to zero before the driver drains the batch.
+#[no_alloc]
+fn cleanup_due(int span, int candidate) -> int {
+    let entries = load64(span);
+    let count = load64(wrapping_add(span, 8));
+    let i = 0;
+    while i < count {
+        if load64(wrapping_add(entries, i << 3)) == candidate {
+            return 0;
+        }
+        i = wrapping_add(i, 1);
+    }
+    return 1;
+}
+
+// A zero initial command skips traversal, including scratch allocation.
+#[no_alloc]
+fn cycle_walk(int previous, int reply) -> int {
+    return 0;
+}
+
+// Trusted cursor over the same dense graph as cycle_pass. Only this
+// body sees the frame. The policy supplies an opcode, never an index.
+// Frame: rows, edges, stack, depth labels, count, depth, root, focus.
+// Stack frames hold a node and its next outgoing edge. Depth labels
+// are zero for unseen, positive while active and -1 when finished.
+#[no_alloc]
+fn cycle_cursor(int frame, int op) -> int {
+    let rows = load64(frame);
+    let edges = load64(wrapping_add(frame, 8));
+    let stack = load64(wrapping_add(frame, 16));
+    let labels = load64(wrapping_add(frame, 24));
+    let count = load64(wrapping_add(frame, 32));
+    let level = wrapping_add(frame, 40);
+    let depth = load64(level);
+    let root = wrapping_add(frame, 48);
+    let focus = wrapping_add(frame, 56);
+    let node = load64(focus);
+    store64(focus, count);
+    // Roots advances only at depth zero. Skip unseeded components
+    // without entering them. A skipped start may still be reached by
+    // following an edge from a later root.
+    if op == 1 || (op == 5 && depth == 0) {
+        if depth == 0 {
+            node = load64(root);
+            while node < count {
+                if load64(wrapping_add(labels, node << 3)) == 0 {
+                    let candidate = wrapping_add(rows, node << 5);
+                    if op == 1 || load64(wrapping_add(candidate, 24)) != 0 {
+                        break;
+                    }
+                }
+                node = wrapping_add(node, 1);
+            }
+            if node == count {
+                return -2;
+            }
+            store64(root, wrapping_add(node, 1));
+        } else {
+            let top = wrapping_add(stack, wrapping_sub(depth, 1) << 4);
+            let row = wrapping_add(rows, load64(top) << 5);
+            let cursor = wrapping_add(top, 8);
+            let edge = load64(cursor);
+            if edge == load64(wrapping_add(row, 16)) {
+                return -2;
+            }
+            node = load64(wrapping_add(edges, edge << 3));
+            store64(cursor, wrapping_add(edge, 1));
+        }
+        store64(focus, node);
+        return load64(wrapping_add(labels, node << 3));
+    }
+    if op == 3 && depth > 0 {
+        depth = wrapping_sub(depth, 1);
+        let done = load64(wrapping_add(stack, depth << 4));
+        store64(wrapping_add(labels, done << 3), -1);
+        store64(level, depth);
+        return depth;
+    }
+    if node == count {
+        return -3;
+    }
+    let label = wrapping_add(labels, node << 3);
+    let row = wrapping_add(rows, node << 5);
+    if op == 2 && depth < count && load64(label) == 0 {
+        let slot = wrapping_add(stack, depth << 4);
+        store64(slot, node);
+        store64(wrapping_add(slot, 8), load64(wrapping_add(row, 8)));
+        depth = wrapping_add(depth, 1);
+        store64(level, depth);
+        store64(label, depth);
+        return depth;
+    }
+    if op == 4 {
+        store64(wrapping_add(row, 24), 1);
+        return depth;
+    }
+    return -3;
+}
+
+// Normalize a validated root snapshot (docs/internals/memory.md, "Root
+// snapshots"). The host captured every root source and replaced each word
+// with an opaque object id: a dense index into its own table of live
+// objects, or -1 when the word named no object of this heap. No address
+// crosses this boundary. A record is two words: the source (low byte) and
+// its detail (next byte), then the id. Sources: 1 a host root whose detail
+// is its kind, 2 a static whose detail is its word kind, 3 a task's
+// coroutine, 4 a loaded library, 5 an in-flight FFI argument or an object
+// held across a callback, 6 an object waiting for its drop. Kind bits are
+// 1 precise, 2 ambiguous, 4 pinned. Each id appears once in the output,
+// first-seen order, as `id << 3 | kinds`. An incomplete snapshot returns -2:
+// the caller keeps every object. A malformed record returns -1.
+#[no_alloc]
+fn root_set(int span, int count) -> int {
+    let records = load64(span);
+    let objects = load64(wrapping_add(span, 8));
+    let masks = load64(wrapping_add(span, 16));
+    let out = load64(wrapping_add(span, 24));
+    if load64(wrapping_add(span, 32)) != 1 {
+        return -2;
+    }
+    let i = 0;
+    while i < objects {
+        store64(wrapping_add(masks, i << 3), 0);
+        i = wrapping_add(i, 1);
+    }
+    let n = 0;
+    let accepted = 0;
+    let unresolved = 0;
+    let scalars = 0;
+    i = 0;
+    while i < count {
+        let record = wrapping_add(records, i << 4);
+        let tag = load64(record);
+        let id = load64(wrapping_add(record, 8));
+        let source = tag & 255;
+        let detail = (tag >> 8) & 255;
+        if (tag >> 16) != 0 || source == 0 || source > 6 {
+            return -1;
+        }
+        let bit = 0;
+        if source == 1 {
+            if detail > 2 {
+                return -1;
+            }
+            bit = 1 << detail;
+        } else if source == 2 {
+            if detail == 1 {
+                scalars = wrapping_add(scalars, 1);
+            } else if detail == 2 {
+                bit = 1;
+            } else {
+                bit = 2;
+            }
+        } else if source == 3 {
+            bit = 1;
+        } else if source == 6 {
+            bit = 2;
+        } else {
+            bit = 4;
+        }
+        if bit != 0 {
+            if id < 0 || id >= objects {
+                unresolved = wrapping_add(unresolved, 1);
+            } else {
+                let mask = wrapping_add(masks, id << 3);
+                let had = load64(mask);
+                if had == 0 {
+                    store64(wrapping_add(out, n << 3), id);
+                    n = wrapping_add(n, 1);
+                }
+                store64(mask, had | bit);
+                accepted = wrapping_add(accepted, 1);
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    i = 0;
+    while i < n {
+        let slot = wrapping_add(out, i << 3);
+        let id = load64(slot);
+        store64(slot, (id << 3) | load64(wrapping_add(masks, id << 3)));
+        i = wrapping_add(i, 1);
+    }
+    store64(wrapping_add(span, 40), accepted);
+    store64(wrapping_add(span, 48), unresolved);
+    store64(wrapping_add(span, 56), scalars);
+    return n;
+}
+
+// The collection threshold after a run of either collector
+// (docs/internals/memory.md, "Collection threshold"): the live bytes times
+// the growth factor, saturating, at least the floor, at most the heap's
+// cap. The host runs it from its build-time object only, after
+// `Heap::cycles_ran` counted the run; the comparison each safepoint makes
+// against it stays in Rust. `limits` names five scalar words: the
+// program's growth factor and threshold options (0 picks the default),
+// the byte cap, then the default growth factor and threshold. Every word
+// is unsigned (a host `usize`): where two words differ in sign
+// (`(a ^ b) < 0`) the negative one is the larger, and the product
+// saturates at the largest word.
+#[no_alloc]
+fn next_threshold(int bytes, int limits) -> int {
+    let growth = load64(limits);
+    if growth == 0 {
+        growth = load64(wrapping_add(limits, 24));
+    }
+    if growth == 0 || growth == 1 {
+        growth = 2;
+    }
+    let floor = load64(wrapping_add(limits, 8));
+    if floor == 0 {
+        floor = load64(wrapping_add(limits, 32));
+    }
+    let cap = load64(wrapping_add(limits, 16));
+    // The product from 32-bit halves: it fits a word only when one factor
+    // has no high half, the cross term has none either and the low sum
+    // does not carry (end below `low`).
+    let half = 4294967295;
+    let bytes_hi = (bytes >> 32) & half;
+    let bytes_lo = bytes & half;
+    let growth_hi = (growth >> 32) & half;
+    let growth_lo = growth & half;
+    let next = -1;
+    if bytes_hi == 0 || growth_hi == 0 {
+        let cross = wrapping_add(
+            wrapping_mul(bytes_hi, growth_lo),
+            wrapping_mul(bytes_lo, growth_hi),
+        );
+        if (cross >> 32) == 0 {
+            let low = wrapping_mul(bytes_lo, growth_lo);
+            let sum = wrapping_add(wrapping_mul(cross, 4294967296), low);
+            if (sum ^ low) < 0 {
+                if sum < 0 {
+                    next = sum;
+                }
+            } else if sum >= low {
+                next = sum;
+            }
+        }
+    }
+    if (next ^ floor) < 0 {
+        if floor < 0 {
+            next = floor;
+        }
+    } else if next < floor {
+        next = floor;
+    }
+    if (cap ^ next) < 0 {
+        if next < 0 {
+            next = cap;
+        }
+    } else if cap < next {
+        next = cap;
+    }
+    return next;
+}

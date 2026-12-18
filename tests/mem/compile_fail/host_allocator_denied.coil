@@ -1,0 +1,6 @@
+// @expected E0414 — the host allocator requires an explicit memory grant.
+use mem::host::alloc;
+
+fn main() {
+    let _ = alloc(8);
+}

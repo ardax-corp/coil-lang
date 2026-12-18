@@ -1,0 +1,24 @@
+// The build supplies SMALL, LARGE and WIDE for each length class.
+// The inline representation holds 30 bytes. Shared charges use u32.
+const INLINE_BYTES = 30;
+
+const SLICEABLE_BYTES = 4096;
+
+// Each column below selects an action. Zero means inline, one owned,
+// two exact shared, three view, four try the tail, five plan growth.
+// A wide result must be owned even when the source is shared.
+const NORMAL = 1 - SMALL - WIDE;
+
+const DECODE_KIND = 1 + LARGE;
+
+const COPY = WIDE + NORMAL;
+
+const DECODE = WIDE + NORMAL * DECODE_KIND;
+
+const SLICE = WIDE + NORMAL * 2;
+
+const SHARED_SLICE = WIDE + NORMAL * 3;
+
+const JOIN = WIDE + NORMAL * 5;
+
+const SHARED_JOIN = WIDE + NORMAL * 4;

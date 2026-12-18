@@ -1,0 +1,29 @@
+// Preallocated map, including a duplicate and tombstone reuse. Run with --fold-calls off.
+use collections::map::HashMap;
+use io::sync::print;
+use string::format;
+
+class Child {
+    pub id: int,
+}
+
+fn main() {
+    let a = new Child(7);
+    let b = new Child(13);
+    let total = 0;
+    let n = 0;
+    while n < 20000 {
+        let m: HashMap<int, Child> = HashMap::with_capacity(80);
+        let i = 0;
+        while i < 64 {
+            m.insert(i, a);
+            i += 1;
+        }
+        m.insert(15, b);
+        m.remove(23);
+        m.insert(23, b);
+        total += m.len() + m.vals[15].id + m.vals[64].id;
+        n += 1;
+    }
+    let _ = print(format("%i", total));
+}

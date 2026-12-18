@@ -1,0 +1,7 @@
+// @expected E0119 — a region takes `#[memory(X)]` and nothing else.
+fn main() {
+    #[inline]
+    region {
+        let _ = [1, 2];
+    }
+}

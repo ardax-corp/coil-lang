@@ -297,3 +297,17 @@ fn a_cached_block_result_is_checked_by_this_compiler() {
     assert!(!ok, "the planted output was reused: {out}");
     assert!(err.contains("E0115"), "{err}");
 }
+
+#[test]
+fn compiling_a_macro_preserves_the_outer_memory_strategy() {
+    let p = Project::new("macro_memory");
+    p.write("gen.coil", "use macro::{Expr, Code, lit};\nmacro shout(Expr e) -> Code { return lit(e.src() + \"!\"); }\n");
+    p.write("main.coil", "use gen::shout;\nuse io::sync::print;\nfn main() { let _ = print(shout!(hey)); }\n");
+    // Force compilation of the outer program on both runs. Only the first
+    // needs to compile the macro program on the same compiler thread.
+    for pass in ["cold", "warm"] {
+        let (ok, out, err) = p.run("", &["--memory", "gc", "--no-build-cache"]);
+        assert!(ok, "{pass}: {err}");
+        assert_eq!(out, "hey!");
+    }
+}

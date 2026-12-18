@@ -159,6 +159,28 @@ macro_rules! embed_api {
             }
         }
 
+        /// Install the process-wide host byte allocator before first use.
+        ///
+        /// # Safety
+        /// See machine::host_allocator::install for callback obligations.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn coil_set_buffer_allocator(
+            alloc: Option<::machine::host_allocator::Allocate>,
+            resize: Option<::machine::host_allocator::Resize>,
+            free: Option<::machine::host_allocator::Free>,
+            user: *mut std::ffi::c_void,
+        ) -> i32 {
+            let (Some(alloc), Some(resize), Some(free)) = (alloc, resize, free) else {
+                ::machine::embed::set_last_error("coil_set_buffer_allocator needs all three callbacks");
+                return 0;
+            };
+            if !unsafe { ::machine::host_allocator::install(alloc, resize, free, user) } {
+                ::machine::embed::set_last_error("coil_set_buffer_allocator: allocator already in use");
+                return 0;
+            }
+            1
+        }
+
         /// Map Coil's heap chunks with the host's allocator: `map(len, user)`
         /// returns `len` zeroed bytes aligned to 4096 (null: out of memory),
         /// `unmap(ptr, len, user)` takes them back; both may be called from

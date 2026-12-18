@@ -169,6 +169,12 @@ impl<'c, 'a> Escape<'c, 'a> {
         }
     }
 
+    /// The bit of allocation site `id`, once a walk met it; bit
+    /// `SITE_BITS - 1` is shared by every later site.
+    pub(super) fn site_of(&self, id: HirId) -> Option<u32> {
+        self.sites.get(&id).copied()
+    }
+
     /// `s` and everything the fresh objects in it may hold.
     pub(super) fn close(&self, mut s: Src) -> Src {
         loop {

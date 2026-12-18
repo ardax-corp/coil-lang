@@ -1,0 +1,59 @@
+// @skip memory-arena reclamation is specific to Counting
+// @skip memory-gc reclamation is specific to Counting
+use gc::{collect, weak, upgrade, Weak};
+use tests::assert;
+
+class Child {
+    pub id: int,
+}
+
+class Parent {
+    pub child: Child,
+}
+
+static let order: int = 0;
+
+static let observed: Option<Weak<Child>> = Option::None;
+
+static let saved: Option<Child> = Option::None;
+
+impl Parent {
+    fn drop() {
+        order = order * 10 + 1;
+        collect();
+        order = order * 10 + self.child.id;
+    }
+}
+
+impl Child {
+    fn drop() {
+        order = order * 10 + 3;
+        saved = Option::Some(self);
+    }
+}
+
+fn leave_scope() {
+    let parent = new Parent(new Child(2));
+    observed = Option::Some(weak(parent.child));
+}
+
+fn observed_id() -> int {
+    return match observed {
+        Option::Some(w) => match upgrade(w) {
+            Option::Some(child) => child.id,
+            Option::None => 0,
+        },
+        Option::None => -1,
+    };
+}
+
+test("a parent finishes before its child, which can resurrect once") {
+    leave_scope();
+    collect();
+    assert!(order == 123);
+    assert!(observed_id() == 2);
+    saved = Option::None;
+    collect();
+    assert!(observed_id() == 0);
+    assert!(order == 123);
+}

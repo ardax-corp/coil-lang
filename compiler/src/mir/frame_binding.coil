@@ -1,0 +1,7 @@
+// A taken match can need a payload both directly and through phis.
+// An immutable borrow keeps the payload alive without a new frame owner.
+const NEEDED = LIVE | PHI;
+
+const LOCAL = BORROWED ^ 1;
+
+const ACQUIRE = NEEDED & LOCAL;

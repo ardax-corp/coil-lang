@@ -197,8 +197,9 @@ fn pair_block(f: &mut MirFunc, bi: usize, enums: &HashSet<ValueId>, read_from: &
         let mut used = vec![false; insts.len()];
         let is_dec = |i: usize| matches!(&insts[i], MirInst::RcDec { src, guard: None, .. } if enums.contains(src) && !unit.contains(&(id, *src)));
         for (j, inst) in insts.iter().enumerate() {
-            let MirInst::Alloc { kind, elems, .. } = inst else { continue };
-            if !takes_slot(*kind, elems) {
+            let MirInst::Alloc { dest, kind, elems, .. } = inst else { continue };
+            // An arena region's object takes a slot of the region's.
+            if !takes_slot(*kind, elems) || f.region_allocs.contains(dest) {
                 continue;
             }
             // The nearest unpaired decrement before it.
@@ -563,7 +564,7 @@ fn pair_across(f: &mut MirFunc, enums: &HashSet<ValueId>, unit: &HashSet<(BlockI
             if si == b || preds.get(&s).copied() != Some(1) {
                 return false;
             }
-            let first = f.blocks[si].insts.iter().position(|inst| matches!(inst, MirInst::Alloc { kind, elems, .. } if takes_slot(*kind, elems)));
+            let first = f.blocks[si].insts.iter().position(|inst| matches!(inst, MirInst::Alloc { dest, kind, elems, .. } if takes_slot(*kind, elems) && !f.region_allocs.contains(dest)));
             match first {
                 Some(j) if !taken.contains(&(si, j)) => out.push((si, j)),
                 Some(_) => return false,

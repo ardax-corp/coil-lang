@@ -1,0 +1,65 @@
+// @skip memory-arena Region lifetimes differ from Counting.
+// @skip memory-gc Conservative roots can keep a dropped value alive.
+use gc::collect;
+use tests::assert;
+
+static let drops: int = 0;
+
+static let sum: int = 0;
+
+class Token {
+    pub id: int,
+}
+
+impl Token {
+    fn drop() {
+        drops = drops + 1;
+        sum = sum + self.id;
+    }
+}
+
+class Row {
+    pub first: Token,
+    pub a: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+    pub f: int,
+    pub last: Token,
+}
+
+class Outer {
+    pub a: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub row: Row,
+}
+
+fn visit(Token kept, int i) -> int {
+    let own = new Token(i);
+    let r = new Row(own, i, 0, 0, 0, 0, 0, own);
+    let x = new Outer(0, 0, 0, 0, r);
+    let y = new Row(kept, 0, 0, 0, 0, 0, 0, kept);
+    return x.row.last.id + y.first.id;
+}
+
+fn churn() -> int {
+    let kept = new Token(7);
+    let i = 0;
+    while i < 2048 {
+        if visit(kept, i) != i + 7 {
+            return -1;
+        }
+        i = i + 1;
+    }
+    return kept.id;
+}
+
+test("wide slots return duplicate first and last owners exactly once across reuse") {
+    assert!(churn() == 7);
+    collect();
+    assert!(drops == 2049);
+    assert!(sum == 2047 * 1024 + 7);
+}

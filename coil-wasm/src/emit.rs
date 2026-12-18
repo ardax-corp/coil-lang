@@ -20,6 +20,66 @@ use crate::module::FuncType;
 mod lanes;
 mod maps;
 
+pub const POLL_CHAIN: &str = "coil_wasi_poll_chain_v1";
+pub const WIDE_SPILL: &str = "coil_wasi_wide_spill_v1";
+pub const CALL_MIR_EMPTY: &str = "coil_wasi_call_mir_empty_v1";
+pub const CALL_MIR_ARGS: &str = "coil_wasi_call_mir_v2";
+pub const MIR_ENTER_ARGS: &str = "coil_wasi_mir_enter_v2";
+pub const MIR_ENTER: &str = "coil_wasi_mir_enter_v1";
+pub const MIR_COLLECT: &str = "coil_wasi_mir_collect_v1";
+pub const MIR_CANCEL: &str = "coil_wasi_mir_cancel_v1";
+pub const CALL_MIR: &str = "coil_wasi_call_mir_v1";
+pub const APPLY: &str = "coil_wasi_apply_v1";
+pub const ROOTS_ENTER: &str = "coil_wasi_roots_enter_v1";
+pub const ROOTS_LEAVE: &str = "coil_wasi_roots_leave_v1";
+pub const ACTIVE_CHAIN: &str = "coil_wasi_collect_chain_v2";
+pub const COLLECT_CHAIN: &str = "coil_wasi_collect_chain_v1";
+
+#[derive(Clone, Copy)]
+pub struct Chain {
+    pub apply: Option<u32>,
+    pub mixed_apply: bool,
+    pub wide: Option<u32>,
+    pub enter: u32,
+    pub leave: u32,
+    pub collect: u32,
+    pub active_chain: bool,
+    pub poll: Option<u32>,
+    pub mixed: Option<u32>,
+    pub empty: Option<u32>,
+    pub arrays: Option<(u32, u32)>,
+    pub reverse: Option<(u32, u32, u32)>,
+}
+
+fn positions(f: &MirFunc) -> Vec<usize> {
+    let max_id = f.blocks.iter().map(|b| b.id.0 as usize + 1).max().unwrap_or(0);
+    let mut pos_of = vec![usize::MAX; max_id.max(f.entry.0 as usize + 1)];
+    for (i, b) in f.blocks.iter().enumerate() {
+        pos_of[b.id.0 as usize] = i;
+    }
+    pos_of
+}
+
+pub fn has_loop(f: &MirFunc) -> bool {
+    cfg::analyze(f, &positions(f), &[]).is_ok_and(|cfg| cfg.loop_header.contains(&true))
+}
+
+pub fn explicit_collect(f: &MirFunc) -> bool {
+    let id = common::host_native_id(common::GC_COLLECT_NATIVE);
+    f.blocks.iter().flat_map(|b| &b.insts).any(|op| matches!(op,
+        MirInst::HostInvoke { native_id, args, dest_hi: None, .. }
+            if args.is_empty() && Some(usize::from(*native_id)) == id))
+}
+
+pub const COLLECT_PAIR: &str = "coil_wasi_collect_pair_v1";
+pub const OFFER_DELEGATE: &str = "coil_wasi_offer_delegate_v1";
+pub const OFFER_PARK: &str = "coil_wasi_offer_park_v1";
+pub const POLL_MAIN: &str = "coil_wasi_poll_main_v1";
+pub const COLLECT_MAIN: &str = "coil_wasi_collect_main_v1";
+pub const WIDE_INDEX: &str = "coil_native_lane_index_wide";
+pub const WIDE_STORE: &str = "coil_native_lane_store_wide";
+pub const WIDE_PUSH: &str = "coil_native_lane_push_wide";
+
 /// The runner's helpers a body may call, by name, with their wasm types.
 pub const HELPERS: &[(&str, &[u8], &[u8])] = {
     use enc::{F64 as F, I32 as P, I64 as W};
@@ -28,6 +88,7 @@ pub const HELPERS: &[(&str, &[u8], &[u8])] = {
         ("coil_native_int_op", &[P, W, W, W], &[W]),
         ("coil_native_fmod", &[F, F], &[F]),
         ("coil_native_powf", &[F, F], &[F]),
+        ("coil_native_claim", &[P, W, W], &[W]),
         ("coil_native_call_pc", &[P, W, P, W], &[W]),
         ("coil_native_collect", &[P], &[]),
         ("coil_native_rc", &[P, W, W], &[W]),
@@ -90,6 +151,16 @@ const MAX_BODY_BYTES: usize = 6_000_000;
 
 /// What every body's code may refer to.
 pub struct Env {
+    /// Only built-in policies can use WASM's hard-coded nursery bump.
+    pub custom_strategy: bool,
+    /// Packaged program's main entry and optional runner helper.
+    pub collect_main: Option<(u32, u32)>,
+    pub offer_park: Option<u32>,
+    pub offer_delegate: Option<u32>,
+    pub poll_main: Option<u32>,
+    /// Total word count and optional runner helper for one direct caller.
+    pub collect_pair: Option<(usize, u32)>,
+    pub chain: Option<Chain>,
     pub helpers: HashMap<&'static str, u32>,
     pub ctx_bail: u32,
     pub ctx_ret_hi: u32,
@@ -145,6 +216,9 @@ pub struct Callee {
     pub is_drop: bool,
     /// A call of it may park ([`crate::park::may_park`]).
     pub may_park: bool,
+    pub collect_leaf: bool,
+    pub collects: bool,
+    pub mixed_call: bool,
 }
 
 /// A body's wasm type: `ctx`, then its parameters; one result per word.
@@ -189,6 +263,15 @@ pub fn refusal(f: &MirFunc) -> Option<String> {
         }
     }
     None
+}
+
+// The mask is by lane for a wide tuple. Bind the same flat shape on
+// both sides of the helper boundary, including the integer word's type.
+fn three_word_lane(f: &MirFunc, shape: &compiler::native_mir::MirLaneShape, array: ValueId, lo: ValueId, hi: ValueId, more: &[ValueId]) -> bool {
+    let [last] = more else { return false };
+    (shape.tag_mask, shape.payload_mask, shape.unit_mask) == (3, 0, 0)
+        && [array, lo, hi].into_iter().all(|v| ty_of(f, v) == MirTy::HeapRef)
+        && ty_of(f, *last) == MirTy::I64
 }
 
 fn inst_refusal(f: &MirFunc, i: &MirInst) -> Option<String> {
@@ -241,15 +324,33 @@ fn inst_refusal(f: &MirFunc, i: &MirInst) -> Option<String> {
         MirInst::CallIndirect { args, .. } => {
             return (args.len() > 64).then(|| "an indirect call of more than 64 words".to_string());
         }
-        MirInst::LaneIndex { dest_more: more, .. } | MirInst::LaneStore { more, .. } | MirInst::LanePush { more, .. } => {
-            return (!more.is_empty()).then(|| "a lane element of more than two words (not compiled yet)".to_string());
+        MirInst::LanePush { dest, array, lo, hi, more, shape } => {
+            if more.is_empty() {
+                return None;
+            }
+            let supported = ty_of(f, *dest) == MirTy::HeapRef && three_word_lane(f, shape, *array, *lo, *hi, more);
+            return (!supported).then(|| "unsupported wide lane push shape".to_string());
+        }
+        MirInst::LaneIndex { dest, dest_hi, dest_more, array, index, shape } => {
+            if dest_more.is_empty() {
+                return None;
+            }
+            let supported = ty_of(f, *index) == MirTy::I64 && three_word_lane(f, shape, *array, *dest, *dest_hi, dest_more);
+            return (!supported).then(|| "unsupported wide lane index shape".to_string());
+        }
+        MirInst::LaneStore { dest, array, index, lo, hi, more, shape } => {
+            if more.is_empty() {
+                return None;
+            }
+            let supported = ty_of(f, *dest) == MirTy::Bool && ty_of(f, *index) == MirTy::I64
+                && three_word_lane(f, shape, *array, *lo, *hi, more);
+            return (!supported).then(|| "unsupported wide lane store shape".to_string());
         }
         MirInst::Call { dest_more, .. } => {
             return (!dest_more.is_empty()).then(|| "a call of more than two result words".to_string());
         }
         other => format!("{other:?}"),
     };
-    let _ = f;
     let op = name.split([' ', '{', '(']).next().unwrap_or("op").to_string();
     Some(format!("`{op}` (not compiled yet)"))
 }
@@ -299,12 +400,17 @@ pub struct Lower<'a> {
     pub sites: &'a mut Vec<NativeSite>,
     /// The code table's data (`crate::TABLE_DATA`).
     data: &'a mut Vec<u64>,
+    /// One synchronous spill shared by the outer main's eligible sites.
+    main_scratch: Option<i32>,
     c: Code,
     /// The structured context: each open `block` / `loop` / `if`, innermost last.
     ctx: Vec<Frame>,
     park: Option<Park>,
     /// The park site of the op being lowered: a bail there may be a park.
     park_site: Option<u32>,
+    // The token is local to a fresh compiled invocation. Never save it
+    // in a park record or restore it from shared spill storage.
+    reverse: Option<(u32, u32, u32, u32)>,
     /// Locals past the parameters, by type.
     locals: Vec<u8>,
     /// The in-place host ops' locals, once one needs them.
@@ -361,6 +467,8 @@ struct Park {
     rec: u32,
     ps: u32,
     prec: u32,
+    // The incoming caller generation, never a managed word.
+    token: Option<u32>,
     /// An `i64` local: what `yield from` sends.
     send: u32,
     has_send: u32,
@@ -444,11 +552,7 @@ enum Frame {
 impl<'a> Lower<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(env: &'a Env, f: &'a MirFunc, park_sites: Option<&[BlockId]>, callees: &'a [Callee], by_label: &'a HashMap<Label, usize>, pc: Option<u32>, site_pc: Option<u32>, sites: &'a mut Vec<NativeSite>, data: &'a mut Vec<u64>) -> Result<Self, String> {
-        let max_id = f.blocks.iter().map(|b| b.id.0 as usize + 1).max().unwrap_or(0);
-        let mut pos_of = vec![usize::MAX; max_id.max(f.entry.0 as usize + 1)];
-        for (i, b) in f.blocks.iter().enumerate() {
-            pos_of[b.id.0 as usize] = i;
-        }
+        let pos_of = positions(f);
         let mut cfg = cfg::analyze(f, &pos_of, &[])?;
         // A resume's way to each park site: from the entry through the
         // header of each loop the site is in, outermost first, so each loop
@@ -536,6 +640,7 @@ impl<'a> Lower<'a> {
             rec: alloc(enc::I32, &mut locals),
             ps: alloc(enc::I32, &mut locals),
             prec: alloc(enc::I32, &mut locals),
+            token: env.chain.and_then(|c| c.poll).map(|_| alloc(enc::I64, &mut locals)),
             send: alloc(enc::I64, &mut locals),
             has_send: alloc(enc::I64, &mut locals),
             calls: alloc(enc::I32, &mut locals),
@@ -543,7 +648,18 @@ impl<'a> Lower<'a> {
             site_of,
             routes,
         });
-        Ok(Self { env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, cost: 32 + 8 * (1 + f.params.len() + locals.len()) as u32, words: ret_words(f), site_pc, pc, homes, sites, data, c: Code::default(), ctx: Vec::new(), park, park_site: None, locals, maps: None })
+        let reverse = env.chain.and_then(|chain| {
+            let (single, finish, cancel) = chain.reverse?;
+            let start = if f.params.len() == 1 { single } else { chain.arrays?.1 };
+            (park.is_some() && (1..=512).contains(&f.params.len())
+                && f.params.iter().any(|&p| ty_of(f, p) == MirTy::HeapRef)
+                && f.params.iter().all(|&p| matches!(ty_of(f, p), MirTy::HeapRef | MirTy::I64 | MirTy::Bool | MirTy::F64))
+                && f.ret_ty == Some(MirTy::I64) && ret_words(f) == 1 && f.home_base.is_none()
+                && !f.opaque_words && f.types.len() + f.homes.len() <= 512
+                && callees.iter().any(|c| c.func.is_none()) && explicit_collect(f))
+                .then(|| (alloc(enc::I64, &mut locals), start, finish, cancel))
+        });
+        Ok(Self { reverse, env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, cost: 32 + 8 * (1 + f.params.len() + locals.len()) as u32, words: ret_words(f), site_pc, pc, homes, sites, data, main_scratch: None, c: Code::default(), ctx: Vec::new(), park, park_site: None, locals, maps: None })
     }
 
     fn l(&self, v: ValueId) -> u32 {
@@ -738,6 +854,7 @@ impl<'a> Lower<'a> {
     /// Leave through the bail exit: record `code` at `site`, give the
     /// frame's depth back and return zeros.
     fn bail(&mut self, code: u64, site: u64) {
+        self.cancel_reverse();
         self.ctx();
         self.c.i64_const(code as i64).i64_const(site as i64).call(self.env.helpers["coil_native_unwind"]);
         // The armed `defer`s run on the interpreter, from the homes.
@@ -1030,7 +1147,7 @@ impl<'a> Lower<'a> {
     /// Words of this body's park record past its head: every value, then
     /// the homes.
     fn park_words(&self) -> usize {
-        self.f.types.len() + self.f.homes.len()
+        self.f.types.len().saturating_add(self.f.homes.len())
     }
 
     /// Byte offset of value `i` in the park record.
@@ -1062,6 +1179,7 @@ impl<'a> Lower<'a> {
     /// into a park record that takes its callee's state, then out with the
     /// flag still set, so its caller parks too.
     fn park_exit(&mut self, pc: u32) {
+        self.cancel_reverse();
         let Some(p) = &self.park else { return };
         let (rec, ps, prec) = (p.rec, p.ps, p.prec);
         let words = self.park_words();
@@ -1077,6 +1195,64 @@ impl<'a> Lower<'a> {
         if let Some((hp, _)) = self.homes {
             self.c.local_get(rec).i32_const(Self::park_off(self.f.types.len()) as i32).i32_add().local_get(hp);
             self.c.i32_const((self.f.homes.len() * 8) as i32).memory_copy();
+        }
+        // Only after every local and home has reached the record.
+        // Direct waits still require a fully compiled package.
+        // PARK_BELOW only describes a potential task segment.
+        if let (Some(offer), Some(p)) = (self.env.offer_park, &self.park) {
+            let direct = words <= 512 && self.callees.iter().all(|c| c.func.is_some());
+            for (i, b) in self.f.blocks.iter().enumerate() {
+                let Some(&site) = p.site_of.get(&i) else { continue };
+                let mut nested_wait = false;
+                let mut helper = offer;
+                let mut wrapper = false;
+                let kind = match b.insts.first() {
+                    Some(MirInst::ResumeCoro { handle, send: None, .. })
+                        if !self.f.opaque_words && ty_of(self.f, *handle) == MirTy::HeapRef => machine::native::PARK_BELOW,
+                    Some(MirInst::CallIndirect { args, dicts: 0, pair: None, .. })
+                        if args.is_empty() => machine::native::PARK_BELOW,
+                    Some(MirInst::Call { target, args, dest_hi, .. }) if self.by_label.get(target)
+                        .is_some_and(|&i| {
+                            let c = &self.callees[i];
+                            c.func.is_some() || (c.pc.is_some() && c.words == 2 && dest_hi.is_some()
+                                && c.params == 1 && args.len() == 1 && ty_of(self.f, args[0]) == MirTy::HeapRef)
+                        }) => {
+                        wrapper = true;
+                        machine::native::PARK_WAIT
+                    }
+                    // The direct yield record is self-contained even when an
+                    // unrelated callee needs MIR. The runner still has to
+                    // certify the active stack and every parked owner.
+                    Some(MirInst::Yield { from: false, .. }) if words <= 512 => machine::native::PARK_YIELD,
+                    Some(MirInst::Yield { from: true, value, .. })
+                        if words <= 512 && !self.f.opaque_words && ty_of(self.f, *value) == MirTy::HeapRef => {
+                        let Some(delegate) = self.env.offer_delegate else { continue };
+                        helper = delegate;
+                        value.index() as u64
+                    }
+                    Some(MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID | common::TASK_JOIN_ID, args, dest_hi: None, .. })
+                        if direct && self.f.params.len() == 1 && args.as_slice() == self.f.params.as_slice()
+                            && ty_of(self.f, self.f.params[0]) == MirTy::I64 && !self.f.opaque_words => machine::native::PARK_WAIT,
+                    Some(MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, args, dest_hi: None, .. })
+                        if args.len() == 1 && ty_of(self.f, args[0]) == MirTy::I64 && !self.f.opaque_words => {
+                        nested_wait = true;
+                        machine::native::PARK_WAIT
+                    }
+                    _ => continue,
+                };
+                self.c.local_get(ps).i32_const(site as i32).raw(enc::I32_EQ);
+                // Older runners reject these offers because they have
+                // either a linked caller or an owned child record.
+                if nested_wait {
+                    self.c.local_get(0).i64_load(self.env.ctx_calls).i64_eqz().i32_eqz().raw(enc::I32_AND);
+                }
+                if wrapper {
+                    self.c.local_get(rec).i64_load(4 * 8).i64_eqz().i32_eqz().raw(enc::I32_AND);
+                }
+                self.c.if_();
+                self.c.local_get(0).local_get(rec).i32_const(pc as i32).i32_const(site as i32);
+                self.c.i32_const(kind as i32).call(helper).end();
+            }
         }
         self.leave();
         for _ in 0..self.words {
@@ -1136,6 +1312,14 @@ impl<'a> Lower<'a> {
             self.c.end();
         }
         self.c.global_get(d).i32_const(cost).i32_sub().global_set(d);
+        // After the stack check: an interpreter fallback must not count
+        // as a compiled call of the private entry.
+        if machine::native::PUSH_ROUTE_CHECK && self.site_pc.is_some_and(|source| source != pc) {
+            self.ctx();
+            self.c.i64_const(machine::native::TWIN_ROUTE_BASE + i64::from(pc));
+            self.call_helper("coil_native_probe");
+            self.c.drop_();
+        }
         // The homes, zeroed: every `defer` starts disarmed.
         if let Some((hp, bytes)) = self.homes {
             let sp = self.env.sp;
@@ -1148,8 +1332,29 @@ impl<'a> Lower<'a> {
             let sp = self.env.sp;
             self.c.global_get(sp).i32_const(16).i32_sub().local_tee(cs).global_set(sp);
         }
+        if let (Some((token, start, _, _)), Some(record)) = (self.reverse, self.park.as_ref().map(|p| p.calls)) {
+            self.c.global_get(d).i32_const(crate::STACK_BUDGET - cost).raw(enc::I32_EQ).if_();
+            self.ctx();
+            self.c.i32_const(pc as i32).local_get(record);
+            if self.f.params.len() == 1 {
+                self.get(self.f.params[0]);
+            } else {
+                // Publish every parameter local in order, including aliases.
+                let at = self.env.data_at as i32;
+                for (i, &p) in self.f.params.iter().enumerate() {
+                    self.c.i32_const(at);
+                    self.get(p);
+                    self.c.i64_store((8 * i) as u32);
+                }
+                self.c.i32_const(at).i32_const(self.f.params.len() as i32);
+            }
+            self.c.call(start).local_set(token).end();
+        }
         let entry = self.pos_of[self.f.entry.0 as usize];
         if self.park.is_some() {
+            if let Some(token) = self.park.as_ref().and_then(|p| p.token) {
+                self.c.i32_const(self.env.data_at as i32).i64_load(512 * 8).local_set(token);
+            }
             self.restore();
             self.c.block();
             self.ctx.push(Frame::Park);
@@ -1388,6 +1593,12 @@ impl<'a> Lower<'a> {
             self.set(*d);
         }
         let back = self.cfg.rpo[to] <= self.cfg.rpo[from];
+        if back {
+            // All phi destinations now own their values. No operation
+            // scratch, call operand or temporary is live across this jump.
+            self.poll_main(from_id);
+            self.poll_chain(from_id);
+        }
         if back || self.cfg.merge[to] {
             let want = if back { Frame::Loop(to) } else { Frame::BlockBefore(to) };
             let depth = self.ctx.iter().rev().position(|&fr| fr == want).ok_or("a branch with no enclosing label")?;
@@ -1396,6 +1607,292 @@ impl<'a> Lower<'a> {
         } else {
             self.do_tree(to)
         }
+    }
+
+    fn spill_words(&mut self, at: i32) {
+        self.write_spill(Some(at));
+    }
+
+    // Both transports write the same locals followed by the same homes.
+    // A dynamic base in u0 has already passed the non-null check.
+    fn write_spill(&mut self, at: Option<i32>) {
+        let base = |c: &mut enc::Code| {
+            if let Some(addr) = at { c.i32_const(addr); } else { c.local_get(self.u0); }
+        };
+        for (i, &local) in self.loc.iter().enumerate() {
+            base(&mut self.c);
+            self.c.local_get(local).i64_store(i as u32 * 8);
+        }
+        if let Some((hp, _)) = self.homes {
+            base(&mut self.c);
+            self.c.i32_const((self.loc.len() * 8) as i32).i32_add().local_get(hp);
+            self.c.i32_const((self.f.homes.len() * 8) as i32).memory_copy();
+        }
+    }
+
+    fn active_spill_fits(&self, n: usize) -> bool {
+        n > 0 && (n <= 512 || (self.env.chain.and_then(|c| c.wide).is_some()
+            && n <= (i32::MAX as usize) / 8))
+    }
+
+    // Leave the address in u0. A failed reservation writes nothing and
+    // passes null to the normal helper, which cannot publish a prefix.
+    // The generation slot and package data stay at their v1 offsets.
+    fn spill_active(&mut self, at: i32) {
+        let n = self.park_words();
+        if n <= 512 {
+            self.spill_words(at);
+            self.c.i32_const(at).local_set(self.u0);
+            return;
+        }
+        let helper = self.env.chain.and_then(|c| c.wide).expect("checked wide spill");
+        self.ctx();
+        self.c.i32_const(self.pc.expect("compiled entry") as i32).i32_const(n as i32)
+            .call(helper).local_tee(self.u0).if_();
+        self.write_spill(None);
+        self.c.end();
+    }
+
+    // Only an ordinary, fully compiled direct edge with a linked call
+    // site can extend the chain. The outgoing operand words are copies
+    // of locals. The same scratch can be reused as soon as enter returns.
+    fn chain_site(&self) -> Option<(Chain, u32, u32, u32)> {
+        let chain = self.env.chain?;
+        let (main, _) = self.env.collect_main?;
+        self.park_site?;
+        let n = self.park_words();
+        if !self.active_spill_fits(n) || (!chain.active_chain && self.callees.iter().any(|c| c.func.is_none())) { return None }
+        Some((chain, main, self.pc?, self.park.as_ref()?.calls))
+    }
+
+    fn chain_enter(&mut self, child: u32) -> Option<Chain> {
+        let (chain, main, pc, record) = self.chain_site()?;
+        if child == main { return None }
+        self.spill_caller(chain, main, pc, record, child);
+        if chain.poll.is_some() {
+            // Publish zero on refusal, including a recursive main.
+            self.c.i32_const(self.env.data_at as i32).local_get(self.t1).i64_store(512 * 8);
+        }
+        Some(chain)
+    }
+
+    fn leave_chain(&mut self, chain: Chain) {
+        // The result stays on the operand stack. Withdraw this
+        // exact generation before unlink, bail or park handling.
+        self.ctx();
+        self.c.local_get(self.t1).call(chain.leave);
+        if let Some(token) = self.park.as_ref().and_then(|p| p.token) {
+            self.c.i32_const(self.env.data_at as i32).local_get(token).i64_store(512 * 8);
+        }
+    }
+
+    // Only direct typed arguments from main. The runner checks the
+    // source of each integer before excluding it from the root copy. A receiver
+    // without the optional helper keeps the ordinary call_pc path.
+    fn mixed_enter(&mut self, child: u32, n: usize) -> Option<u32> {
+        let chain = self.env.chain?;
+        let helper = match n { 0 => chain.empty?, 1 => chain.mixed?, _ => chain.arrays?.0 };
+        let (main, _) = self.env.collect_main?;
+        self.park_site?;
+        if self.pc != Some(main) || child == main || self.f.opaque_words
+            || self.f.home_base.is_some() || !(1..=512).contains(&self.park_words())
+        {
+            return None;
+        }
+        self.spill_caller(chain, main, main, self.park.as_ref()?.calls, child);
+        Some(helper)
+    }
+
+    fn spill_caller(&mut self, chain: Chain, main: u32, pc: u32, record: u32, child: u32) {
+        if pc == main {
+            let budget = crate::STACK_BUDGET - self.frame_cost() as i32;
+            self.c.i64_const(0).local_set(self.t1);
+            self.c.global_get(self.env.depth).i32_const(budget).raw(enc::I32_EQ);
+            self.c.local_get(record).i64_load(0).i64_eqz().raw(enc::I32_AND).if_();
+        }
+        self.spill_active(self.env.data_at as i32);
+        self.ctx();
+        let n = self.park_words() as i32;
+        self.c.i32_const(pc as i32).i32_const(child as i32).local_get(record);
+        self.c.local_get(self.u0).i32_const(n).call(chain.enter).local_set(self.t1);
+        if pc == main { self.c.end(); }
+    }
+
+    fn cancel_reverse(&mut self) {
+        if let Some((token, _, _, cancel)) = self.reverse {
+            self.c.local_get(token).i64_eqz().i32_eqz().if_();
+            self.ctx();
+            self.c.local_get(token).call(cancel).i64_const(0).local_set(token).end();
+        }
+    }
+
+    fn collect_reverse(&mut self, layout: u8, site: u64) -> bool {
+        let (Some((token, _, finish, _)), Some(p), Some(_), Some(pc)) =
+            (self.reverse, &self.park, self.park_site, self.pc) else { return false };
+        let record = p.calls;
+        self.spill_words(self.env.data_at as i32);
+        self.push_call(site);
+        self.ctx();
+        let n = self.park_words() as i32;
+        self.c.i32_const(pc as i32).i64_const(i64::from(layout)).local_get(record);
+        self.c.i32_const(self.env.data_at as i32).i32_const(n).local_get(token);
+        self.c.i64_const(0).local_set(token).call(finish).local_set(self.t0);
+        self.drop_views();
+        self.pop_call();
+        self.check(site);
+        true
+    }
+
+    fn collect_chain(&mut self, layout: u8, site: u64) -> bool {
+        let Some((chain, main, pc, record)) = self.chain_site() else { return false };
+        if pc == main { return false }
+        self.spill_active(self.env.data_at as i32);
+        self.push_call(site);
+        self.ctx();
+        let n = self.park_words() as i32;
+        self.c.i32_const(pc as i32).i64_const(i64::from(layout)).local_get(record);
+        self.c.local_get(self.u0).i32_const(n).call(chain.collect).local_set(self.t0);
+        self.drop_views();
+        self.pop_call();
+        self.check(site);
+        true
+    }
+
+    /// A normal push_call already saved the previous link. Only the
+    /// outermost main may substitute a record with a complete spill.
+    /// pop_call still restores from the original record before any bail.
+    fn publish_caller(&mut self, site: u64) {
+        let (Some((main, _)), Some((n, _)), Some(p), Some(_)) =
+            (self.env.collect_main, self.env.collect_pair, &self.park, self.park_site) else { return };
+        if self.pc != Some(main) || self.park_words() + 1 != n
+            || self.callees.iter().any(|c| c.func.is_none()) { return }
+        let at = self.env.data_at as i32;
+        let budget = crate::STACK_BUDGET - self.frame_cost() as i32;
+        self.c.global_get(self.env.depth).i32_const(budget).raw(enc::I32_EQ);
+        self.c.local_get(p.calls).i64_load(0).i64_eqz().raw(enc::I32_AND).if_();
+        self.c.i32_const(at).i64_const(0).i64_store(0);
+        self.c.i32_const(at).i64_const(site as i64).i64_store(8);
+        self.spill_words(at.wrapping_add(16));
+        self.ctx();
+        self.c.i64_const(i64::from(self.env.data_at)).i64_store(self.env.ctx_calls);
+        self.c.end();
+    }
+
+    /// Only this zero-argument, single-instruction leaf can borrow the
+    /// caller record. Its result local is still zero. The runner matches
+    /// both links before reading any published words.
+    fn collect_pair(&mut self, layout: u8, site: u64) -> bool {
+        let (Some((main, _)), Some((n, helper)), Some(pc), Some(p), Some(_)) =
+            (self.env.collect_main, self.env.collect_pair, self.pc, &self.park, self.park_site) else { return false };
+        if pc == main || !self.f.is_collect_leaf() || self.callees.iter().any(|c| c.func.is_none()) {
+            return false;
+        }
+        let record = p.calls;
+        self.push_call(site);
+        self.ctx();
+        self.c.i64_const(i64::from(main)).i64_const(i64::from(layout));
+        self.c.i32_const(self.env.data_at as i32).i32_const(n as i32).local_get(record).i64_const(i64::from(pc));
+        self.c.call(helper).local_set(self.t0);
+        self.drop_views();
+        self.pop_call();
+        self.check(site);
+        true
+    }
+
+    /// Explicit main collection and automatic back edges use the same
+    /// words. Each runner copies them synchronously before calling out.
+    fn main_spill(&mut self) -> Option<(u32, u32, usize, i32)> {
+        let (pc, helper) = self.env.collect_main?;
+        let n = self.park_words();
+        if self.pc != Some(pc) || !self.f.params.is_empty() || !self.active_spill_fits(n)
+            || (!self.env.chain.is_some_and(|c| c.active_chain) && self.callees.iter().any(|c| c.func.is_none()))
+        {
+            return None;
+        }
+        if n > 512 { return Some((pc, helper, n, 0)) }
+        if let Some(at) = self.main_scratch { return Some((pc, helper, n, at)) }
+        // Fixed, aligned scratch in this package's data, like an inline
+        // image. No shadow stack growth. Nested calls never write it.
+        let end = self.data.len().checked_add(n).and_then(|i| u32::try_from(i).ok())
+            .and_then(|i| i.checked_mul(8)).and_then(|bytes| self.env.data_at.checked_add(bytes))?;
+        let at = (end - n as u32 * 8) as i32;
+        self.data.try_reserve_exact(n).ok()?;
+        self.data.resize(self.data.len() + n, 0);
+        self.main_scratch = Some(at);
+        Some((pc, helper, n, at))
+    }
+
+    fn outer_main(&mut self) {
+        let budget = crate::STACK_BUDGET - self.frame_cost() as i32;
+        self.c.global_get(self.env.depth).i32_const(budget).raw(enc::I32_EQ);
+        self.ctx();
+        self.c.i64_load(self.env.ctx_calls).i64_eqz().raw(enc::I32_AND);
+    }
+
+    // Only frames with real linked incoming calls can participate.
+    // No synthetic host call record or live operand at this boundary.
+    fn poll_chain(&mut self, from: BlockId) {
+        let (Some(poll), Some((main, _)), Some(pc), Some(p)) =
+            (self.env.chain.and_then(|c| c.poll), self.env.collect_main, self.pc, &self.park) else { return };
+        let Some(token) = p.token else { return };
+        let n = self.park_words();
+        if pc == main || !self.active_spill_fits(n) || self.callees.iter().any(|c| c.func.is_none()) { return }
+        let at = self.env.data_at as i32;
+        let rec = p.rec;
+        self.ctx();
+        self.c.i64_load(self.env.ctx_gc_due).i64_eqz().i32_eqz();
+        self.c.local_get(rec).i32_eqz().raw(enc::I32_AND);
+        self.c.local_get(token).i64_eqz().i32_eqz().raw(enc::I32_AND).if_();
+        self.spill_active(at);
+        self.ctx();
+        self.c.i32_const(pc as i32).local_get(self.u0).i32_const(n as i32).local_get(token).call(poll);
+        self.drop_views();
+        let site = self.site(Some(self.f.term_loc(from)));
+        self.check(site);
+        self.c.end();
+    }
+
+    fn poll_main(&mut self, from: BlockId) {
+        let Some(poll) = self.env.poll_main else { return };
+        if self.callees.iter().any(|c| c.func.is_none()) { return }
+        let Some((pc, _, n, at)) = self.main_spill() else { return };
+        self.ctx();
+        self.c.i64_load(self.env.ctx_gc_due).i64_eqz().i32_eqz().if_();
+        self.outer_main();
+        if let Some(p) = &self.park {
+            // A resumed frame may have skipped the stack budget check.
+            self.c.local_get(p.rec).i32_eqz().raw(enc::I32_AND);
+        }
+        self.c.if_();
+        self.spill_active(at);
+        self.ctx();
+        self.c.i64_const(i64::from(pc)).local_get(self.u0).i32_const(n as i32).call(poll);
+        self.drop_views();
+        let site = self.site(Some(self.f.term_loc(from)));
+        self.check(site);
+        self.c.end().end();
+    }
+
+    fn collect_main(&mut self, layout: u8, site: u64) -> bool {
+        let Some((pc, helper, n, at)) = self.main_spill() else { return false };
+        self.c.i32_const(0).local_set(self.u0);
+        self.outer_main();
+        self.c.if_();
+        self.spill_active(at);
+        self.c.end();
+        self.push_call(site);
+        self.ctx();
+        self.c.i64_const(i64::from(pc)).i64_const(i64::from(layout)).local_get(self.u0).i32_const(n as i32);
+        if let (Some(p), Some(_)) = (&self.park, self.park_site) {
+            self.c.local_get(p.calls);
+        } else {
+            self.c.i32_const(0);
+        }
+        self.c.call(helper).local_set(self.t0);
+        self.drop_views();
+        self.pop_call();
+        self.check(site);
+        true
     }
 
     fn inst(&mut self, block: usize, k: usize, inst: &MirInst) -> Result<(), String> {
@@ -1713,7 +2210,12 @@ impl<'a> Lower<'a> {
                     self.map_op(op, *dest, *native_id, *layout, args, site);
                     return Ok(());
                 }
-                self.host_call(*native_id, *layout, args, site);
+                if !(args.is_empty() && dest_hi.is_none()
+                    && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id))
+                    && (self.collect_main(*layout, site) || self.collect_reverse(*layout, site) || self.collect_chain(*layout, site) || self.collect_pair(*layout, site)))
+                {
+                    self.host_call(*native_id, *layout, args, site);
+                }
                 self.c.local_get(self.t0);
                 self.set(*dest);
                 if let Some(h) = dest_hi {
@@ -1845,12 +2347,23 @@ impl<'a> Lower<'a> {
                         self.c.local_get(self.spt);
                         self.get(*value);
                         self.c.i64_store(0);
-                        if *owned != Some(*value) {
+                        let plan = machine::native::field_transfer(*value, *owned);
+                        if plan.acquire {
                             let l = self.l(*value);
                             self.rc_inline(l, false);
+                        }
+                        if plan.discharge {
                             self.release_owned(*owned);
                         }
-                        self.rc_inline(self.t1, true);
+                        if plan.retire {
+                            self.rc_inline(self.t1, true);
+                        }
+                        if machine::native::PUSH_ROUTE_CHECK {
+                            self.ctx();
+                            self.c.i64_const(machine::native::INDEX_ROUTE_BASE + plan.route());
+                            self.call_helper("coil_native_probe");
+                            self.c.drop_();
+                        }
                     }
                     self.c.else_();
                 }
@@ -1919,12 +2432,23 @@ impl<'a> Lower<'a> {
                         self.c.local_get(self.u0);
                         self.get(*value);
                         self.c.i64_store(8 * index);
-                        if *owned != Some(*value) {
+                        let plan = machine::native::field_transfer(*value, *owned);
+                        if plan.acquire {
                             let l = self.l(*value);
                             self.rc_inline(l, false);
+                        }
+                        if plan.discharge {
                             self.release_owned(*owned);
                         }
-                        self.rc_inline(self.t1, true);
+                        if plan.retire {
+                            self.rc_inline(self.t1, true);
+                        }
+                        if machine::native::FIELD_ROUTE_CHECK {
+                            self.ctx();
+                            self.c.i64_const(machine::native::FIELD_ROUTE_BASE + i64::from(*index));
+                            self.call_helper("coil_native_probe");
+                            self.c.drop_();
+                        }
                     } else {
                         self.c.local_get(self.u0);
                         self.get(*value);
@@ -1973,11 +2497,24 @@ impl<'a> Lower<'a> {
                 self.c.local_get(o).local_get(len).i32_const(1).i32_add().i32_store(l(lay::A_LEN_AT));
                 self.c.local_get(o).i32_const(1).i32_store8(l(lay::A_REFS_AT));
                 let vt = ty_of(f, *value);
-                if *owned != Some(*value) {
+                if counted_inline(vt) {
+                    let plan = machine::native::push_transfer(*value, *owned);
                     let v = self.l(*value);
-                    if counted_inline(vt) {
+                    if plan.acquire {
                         self.rc_inline(v, false);
-                    } else if !matches!(vt, MirTy::F64 | MirTy::Bool) {
+                    }
+                    if plan.discharge {
+                        self.release_owned(*owned);
+                    }
+                    if machine::native::PUSH_ROUTE_CHECK {
+                        self.ctx();
+                        self.c.i64_const(machine::native::PUSH_ROUTE_BASE + i64::from(plan.acquire));
+                        self.call_helper("coil_native_probe");
+                        self.c.drop_();
+                    }
+                } else if *owned != Some(*value) {
+                    let v = self.l(*value);
+                    if !matches!(vt, MirTy::F64 | MirTy::Bool) {
                         // A word that may name an object: the runtime counts
                         // one in the heap's span.
                         let scratch = self.u3;
@@ -2036,6 +2573,9 @@ impl<'a> Lower<'a> {
                 // A fixed-size nursery object: bumped from its class's
                 // cursor and filled from its image, as native code does.
                 let shape = match kind {
+                    // A user strategy owns the cursor. The runtime helper
+                    // invokes its program-bound alloc and take_young hooks.
+                    _ if self.env.custom_strategy => None,
                     _ if matches!(inst, MirInst::AllocAt { slot: Some(_), .. }) => None,
                     MirAllocKind::Enum { tag } if (1..=4).contains(&elems.len()) => Some((false, *tag, elems.len())),
                     MirAllocKind::Object { type_id, nfields } if elems.is_empty() && *type_id != 0 && (1..=4).contains(nfields) => Some((true, *type_id, *nfields as usize)),
@@ -2188,6 +2728,11 @@ impl<'a> Lower<'a> {
                 self.call_helper("coil_native_coro_done");
                 self.set_word(*dest);
             }
+            MirInst::LaneIndex { dest, dest_hi, dest_more, array, index, shape } if !dest_more.is_empty() => {
+                let [last] = dest_more.as_slice() else { return Err("unsupported wide lane index width".into()) };
+                let site = self.site(loc);
+                self.index_three(*array, *index, [*dest, *dest_hi, *last], shape, site)?;
+            }
             MirInst::LaneIndex { dest, dest_hi, array, index, .. } => {
                 let site = self.site(loc);
                 self.ctx();
@@ -2202,6 +2747,17 @@ impl<'a> Lower<'a> {
                 self.c.i64_load(self.env.ctx_ret_hi);
                 self.set_word(*dest_hi);
             }
+            MirInst::LaneStore { dest, array, index, lo, hi, more, shape } if !more.is_empty() => {
+                let [last] = more.as_slice() else { return Err("unsupported wide lane store width".into()) };
+                let site = self.site(loc);
+                self.write_three(*array, Some(*index), [*lo, *hi, *last], shape, site)?;
+                self.c.i64_eqz().if_();
+                self.bail(TRAP_HELPER, site);
+                self.c.end();
+                self.check(site);
+                self.c.i64_const(1);
+                self.set(*dest);
+            }
             MirInst::LaneStore { dest, array, index, lo, hi, shape, .. } => {
                 let site = self.site(loc);
                 self.ctx();
@@ -2215,14 +2771,19 @@ impl<'a> Lower<'a> {
                 self.c.i64_const(1);
                 self.set(*dest);
             }
-            MirInst::LanePush { dest, array, lo, hi, shape, .. } => {
+            MirInst::LanePush { dest, array, lo, hi, more, shape } => {
                 let site = self.site(loc);
-                self.ctx();
-                for v in [array, lo, hi] {
-                    self.get(*v);
+                if more.is_empty() {
+                    self.ctx();
+                    for v in [array, lo, hi] {
+                        self.get(*v);
+                    }
+                    self.shape(shape);
+                    self.call_helper("coil_native_lane_push");
+                } else {
+                    let [last] = more.as_slice() else { return Err("unsupported wide lane push width".into()) };
+                    self.write_three(*array, None, [*lo, *hi, *last], shape, site)?;
                 }
-                self.shape(shape);
-                self.call_helper("coil_native_lane_push");
                 self.c.local_set(self.t0);
                 self.check(site);
                 self.c.local_get(self.t0);
@@ -2288,7 +2849,22 @@ impl<'a> Lower<'a> {
                 let bytes = self.words(&ws, &[]);
                 self.c.i64_const(args.len() as i64).i64_const(i64::from(*dicts));
                 self.push_call(site);
-                self.call_helper("coil_native_call_apply");
+                // An unresolved link cannot name a real child. Only the
+                // runner's exact-arity resolver can bind this generation.
+                let helper = self.env.chain.and_then(|chain| chain.apply);
+                if pair.is_none() && *dicts == 0 && let Some(helper) = helper
+                    && (self.callees.iter().all(|c| c.func.is_some())
+                        || (self.env.chain.is_some_and(|c| c.mixed_apply)
+                            && !self.f.opaque_words && self.f.home_base.is_none()
+                            && self.env.collect_main.is_some_and(|(main, _)| self.pc != Some(main))))
+                    && let Some(chain) = self.chain_enter(u32::MAX)
+                {
+                    self.c.local_get(self.t1).call(helper);
+                    self.drop_views();
+                    self.leave_chain(chain);
+                } else {
+                    self.call_helper("coil_native_call_apply");
+                }
                 self.pop_call();
                 self.c.local_set(self.t0);
                 self.release(bytes);
@@ -2385,6 +2961,89 @@ impl<'a> Lower<'a> {
         self.c.local_get(self.t1).i64_const(site as i64);
         self.call_helper("coil_native_cow_note");
         self.c.drop_();
+    }
+
+    fn check_lane_scratch(&mut self, bytes: i32, site: u64) {
+        let sp = self.env.sp;
+        // Check before moving the shadow stack. Compare the last byte's
+        // page so that a full wasm32 memory cannot wrap the upper bound.
+        self.c.global_get(sp).i32_const(bytes).raw(enc::I32_LE_U);
+        self.c.global_get(sp).i32_const(15).raw(enc::I32_AND).raw(enc::I32_OR);
+        self.c.global_get(sp).i32_const(1).i32_sub().i32_const(16).raw(enc::I32_SHR_U);
+        self.c.memory_size().raw(enc::I32_GE_U).raw(enc::I32_OR).if_();
+        self.bail(machine::native::TRAP_STACK, site);
+        self.c.end();
+    }
+
+    /// A shaped wide read starts with the shape in the output buffer.
+    /// Only a successful call replaces it with three borrowed words.
+    fn index_three(&mut self, array: ValueId, index: ValueId, dest: [ValueId; 3], shape: &compiler::native_mir::MirLaneShape, site: u64) -> Result<(), String> {
+        if !self.env.helpers.contains_key(WIDE_INDEX) {
+            return Err("runner has no wide index helper".into());
+        }
+        let mut out = [0; 3];
+        let k = machine::native::wide_lane_k(3, shape.tag_mask, shape.payload_mask, shape.unit_mask, &mut out, 0);
+        self.check_lane_scratch(32, site);
+        if machine::native::PUSH_ROUTE_CHECK {
+            self.ctx();
+            self.c.i64_const(machine::native::THREE_INDEX_ROUTE);
+            self.call_helper("coil_native_probe");
+            self.c.drop_();
+        }
+        self.ctx();
+        self.get(array);
+        self.get(index);
+        self.c.i64_const(k as i64);
+        let bytes = self.words(&[], &out);
+        debug_assert_eq!(bytes, 32);
+        self.call_helper(WIDE_INDEX);
+        // LaneIndex is synchronous. Release scratch before unwinding the
+        // frame, and never consume the shape as output on a failed read.
+        self.c.i64_eqz();
+        self.ctx();
+        self.c.i64_load(self.env.ctx_bail).i64_eqz().i32_eqz().raw(enc::I32_OR).if_();
+        self.release(bytes);
+        self.bail(TRAP_HELPER, site);
+        self.c.end();
+        for (i, d) in dest.into_iter().enumerate() {
+            self.c.local_get(self.spt).i64_load(8 * i as u32);
+            self.set_word(d);
+        }
+        self.release(bytes);
+        Ok(())
+    }
+
+    /// One synchronous helper call. The buffer holds three element words
+    /// and the three-word trailer that wide_lane_k writes for this shape.
+    fn write_three(&mut self, array: ValueId, index: Option<ValueId>, values: [ValueId; 3], shape: &compiler::native_mir::MirLaneShape, site: u64) -> Result<(), String> {
+        let (helper, route) = match index {
+            Some(_) => (WIDE_STORE, machine::native::THREE_STORE_ROUTE),
+            None => (WIDE_PUSH, machine::native::THREE_PUSH_ROUTE),
+        };
+        if !self.env.helpers.contains_key(helper) {
+            return Err(format!("runner has no {helper} helper"));
+        }
+        let mut trailer = [0; 3];
+        let k = machine::native::wide_lane_k(3, shape.tag_mask, shape.payload_mask, shape.unit_mask, &mut trailer, 0);
+        self.check_lane_scratch(48, site);
+        if machine::native::PUSH_ROUTE_CHECK {
+            self.ctx();
+            self.c.i64_const(route);
+            self.call_helper("coil_native_probe");
+            self.c.drop_();
+        }
+        self.ctx();
+        self.get(array);
+        if let Some(i) = index {
+            self.get(i);
+        }
+        let bytes = self.words(&values.map(Some), &trailer);
+        debug_assert_eq!(bytes, 48);
+        self.c.i64_const(k as i64);
+        self.call_helper(helper);
+        // Restore even when the caller's subsequent bail check unwinds.
+        self.release(bytes);
+        Ok(())
     }
 
     fn shape(&mut self, shape: &compiler::native_mir::MirLaneShape) {
@@ -2519,7 +3178,30 @@ impl<'a> Lower<'a> {
         let &ci = self.by_label.get(&target).ok_or("a call of a body with no code")?;
         let callee = self.callees[ci].clone();
         if callee.is_drop {
-            return Err("a call of a `drop` (not compiled yet)".to_string());
+            // Resuming a parked call re-enters this op and would claim twice.
+            // Keep those callers on MIR, including any interpreted callee.
+            let (Some(pc), Some(func), [Word::Value(receiver)]) = (callee.pc, callee.func, args) else {
+                return Err("a drop without a compiled entry and receiver".to_string());
+            };
+            if pc == u32::MAX || callee.may_park || self.park_site.is_some() || callee.words != 1 || dest_hi.is_some() {
+                return Err("a drop that may park or requires a different call shape".to_string());
+            }
+            self.ctx();
+            self.c.i64_const(i64::from(pc));
+            self.get(*receiver);
+            self.call_helper("coil_native_claim");
+            self.c.i64_eqz().if_();
+            self.zero(dest);
+            self.c.else_();
+            // Keep the frame even in tail position for the normal bail exit.
+            self.ctx();
+            self.get(*receiver);
+            self.c.call(func);
+            self.drop_views();
+            self.set_word(dest);
+            self.check(site);
+            self.c.end();
+            return Ok(());
         }
         let push = |s: &mut Self, w: Option<&Word>| match w {
             Some(Word::Value(v)) => s.get(*v),
@@ -2549,8 +3231,17 @@ impl<'a> Lower<'a> {
                 let record = callee.may_park;
                 if record {
                     self.push_call(site);
+                    if callee.collect_leaf && args.is_empty() {
+                        self.publish_caller(site);
+                    }
                 }
+                let chain = if record && callee.collects && args.iter().all(|a| matches!(a, Word::Value(_))) {
+                    callee.pc.and_then(|pc| self.chain_enter(pc))
+                } else { None };
                 self.c.call(func);
+                if let Some(chain) = chain {
+                    self.leave_chain(chain);
+                }
                 if record {
                     self.pop_call();
                 }
@@ -2581,7 +3272,30 @@ impl<'a> Lower<'a> {
                 }
                 self.c.local_get(self.spt).i64_const(n as i64);
                 self.push_call(site);
-                self.call_helper("coil_native_call_pc");
+                if site != NO_SITE && callee.mixed_call && callee.params == args.len() && n <= 512
+                    && callee.words == 1 && dest_hi.is_none()
+                    && (n == 0 || args.iter().any(|w| matches!(w, Word::Value(v) if ty_of(self.f, *v) == MirTy::HeapRef)))
+                    && args.iter().all(|w| matches!(w, Word::Value(v)
+                        if matches!(ty_of(self.f, *v), MirTy::HeapRef | MirTy::I64 | MirTy::Bool | MirTy::F64)))
+                    && let Some(helper) = self.mixed_enter(pc, n)
+                {
+                    self.c.local_get(self.t1);
+                    if let [Word::Value(v)] = args {
+                        self.c.i32_const(v.index() as i32);
+                    } else if n != 0 {
+                        // enter copied the caller. Reuse its scratch for
+                        // the ordered MIR source slots, never a deduped set.
+                        let at = self.env.data_at as i32;
+                        for (i, word) in args.iter().enumerate() {
+                            let Word::Value(v) = word else { unreachable!() };
+                            self.c.i32_const(at).i32_const(v.index() as i32).i32_store((4 * i) as u32);
+                        }
+                        self.c.i32_const(at).i32_const(n as i32);
+                    }
+                    self.c.call(helper);
+                } else {
+                    self.call_helper("coil_native_call_pc");
+                }
                 self.pop_call();
                 self.set_word(dest);
                 self.release(bytes as u32);

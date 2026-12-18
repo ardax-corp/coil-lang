@@ -1,0 +1,74 @@
+// @output spill released once\n
+// @skip memory-arena Region lifetimes differ from Counting.
+// @skip memory-gc Conservative roots can retain values across collections.
+use gc::collect;
+use io::sync::println;
+
+class Token {
+    pub id: int,
+}
+
+static let dropped: int = 0;
+
+impl Token {
+    fn drop() {
+        dropped += self.id;
+    }
+}
+
+// Eight pointer lanes need all 40 bits of the cleanup plan, even on
+// wasm32. Nine lanes exercise ordinary release outside the plan limit.
+enum Batch {
+    Eight(Token, Token, Token, Token, Token, Token, Token, Token),
+    Nine(Token, Token, Token, Token, Token, Token, Token, Token, Token),
+}
+
+#[inline(never)]
+fn consume(Batch b) -> int {
+    return match b {
+        Batch::Eight(
+            a,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            z,
+        ) => a.id + z.id,
+        Batch::Nine(
+            a,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            z,
+        ) => a.id + z.id,
+    };
+}
+
+fn release_batches() -> int {
+    let t = new Token(1);
+    let first = consume(Batch::Eight(t, t, t, t, t, t, t, new Token(10)));
+    collect();
+    let second = consume(Batch::Nine(t, t, t, t, t, t, t, t, new Token(100)));
+    return first + second + t.id;
+}
+
+fn main() {
+    if release_batches() != 113 {
+        panic "lost a live spill owner";
+    }
+    collect();
+    if dropped != 111 {
+        panic "unexpected first cleanup";
+    }
+    collect();
+    if dropped != 111 {
+        panic "repeated cleanup";
+    }
+    let _ = println("spill released once");
+}

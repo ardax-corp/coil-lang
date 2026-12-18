@@ -1,0 +1,36 @@
+// Eight-field instances die in batches. The final owner of each chain
+// is a frame word. Lane seven owns the next instance.
+use io::sync::print;
+use string::format;
+
+class Row {
+    pub a: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+    pub f: int,
+    pub g: int,
+    pub next: Option<Row>,
+}
+
+fn build(int seed, int n) -> Row {
+    let head = new Row(seed, 0, 0, 0, 0, 0, 0, Option::None);
+    let i = 1;
+    while i < n {
+        head = new Row(seed + i, i, 2, 3, 4, 5, 6, Option::Some(head));
+        i = i + 1;
+    }
+    return head;
+}
+
+fn main() {
+    let total = 0;
+    let round = 0;
+    while round < 20000 {
+        let head = build(round, 128);
+        total = total + head.a;
+        round = round + 1;
+    }
+    let _ = print(format("%i", total));
+}

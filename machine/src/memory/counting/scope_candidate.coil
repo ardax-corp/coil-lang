@@ -1,0 +1,5 @@
+// The heap has already proved the scope owns this turn. Select a
+// candidate only. A parent can still claim a child's callback later.
+const UNCLAIMED = CLAIMED ^ 1;
+
+const SCHEDULE = REGISTERED & UNCLAIMED;

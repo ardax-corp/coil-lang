@@ -19,6 +19,18 @@ use crate::{Body, reg};
 /// `ctx` is the call's live context and its `entry_data` a [`Body`] of a
 /// live program; `args` holds the body's arity in words.
 pub(crate) unsafe extern "C" fn entry(ctx: *mut NativeCtx, args: *const u64) -> u64 {
+    // SAFETY: the ordinary entry has no caller handoff.
+    unsafe {
+        enter(ctx, args, #[cfg(all(target_arch = "wasm32", target_os = "wasi"))] None)
+    }
+}
+
+// SAFETY: same entry contract. Only the checked direct WASI wrapper
+// can supply a handoff, before any child instructions have executed.
+pub(crate) unsafe fn enter(
+    ctx: *mut NativeCtx, args: *const u64,
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))] mixed: Option<Box<crate::wasi_chain::Handoff>>,
+) -> u64 {
     // SAFETY: as this function's.
     unsafe {
         let body = &*((*ctx).entry_data as *const Body);
@@ -52,6 +64,8 @@ pub(crate) unsafe extern "C" fn entry(ctx: *mut NativeCtx, args: *const u64) -> 
         // Another thread may poison the limit to cancel the call.
         let limit = std::sync::atomic::AtomicU64::from_ptr(&raw mut (*ctx).stack_limit).load(std::sync::atomic::Ordering::Relaxed);
         if (std::ptr::addr_of!(marker) as u64) < limit {
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            drop(mixed);
             rt::coil_native_unwind(ctx, TRAP_STACK, u64::from(body.entry_site));
             return 0;
         }
@@ -71,10 +85,16 @@ pub(crate) unsafe extern "C" fn entry(ctx: *mut NativeCtx, args: *const u64) -> 
                     crate::debug::leave(&raw mut act);
                     out
                 } else {
+                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    {
+                        act.mixed = mixed.or_else(|| crate::wasi_chain::Handoff::applied(&act, body, &*ctx));
+                    }
                     run::<false>(&raw mut act)
                 }
             }
             false => {
+                #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                drop(mixed);
                 rt::coil_native_unwind(ctx, TRAP_STACK, u64::from(body.entry_site));
                 0
             }
@@ -84,15 +104,291 @@ pub(crate) unsafe extern "C" fn entry(ctx: *mut NativeCtx, args: *const u64) -> 
     }
 }
 
+/// Every direct frame must own at least one bit in the same window.
+/// This bounds the walk even before checking individual home offsets.
+/// Bits skip each helper's SSA words. One flag withdraws the whole set.
+fn wait_slots(act: &Activation, ctx: &NativeCtx) -> Option<(u64, u64)> {
+    let entry = act.frames.first()?;
+    if ctx.calls != 0 || act.callee.is_some() || act.rerun || act.rerun_op
+        || act.frames.len() > u64::BITS as usize || entry.base != 0 || entry.body as u64 != ctx.entry_data
+    {
+        return None;
+    }
+    let mut base = None;
+    let mut mask = 0u64;
+    for (i, frame) in act.frames.iter().enumerate() {
+        // SAFETY: the parked activation owns its frames until resume
+        // or drop. Their bodies and program outlive the activation.
+        let body = unsafe { &*frame.body };
+        let f = &body.mir;
+        let proof = f.wait_owners.as_ref()?;
+        if proof.task_entry != (i == 0) || !frame.homes.is_null()
+            || body.native.is_some() || body.ops.is_some() || reg(proof.site) >= f.types.len()
+        {
+            return None;
+        }
+        let op = f.blocks.get(frame.block as usize)?.insts.get(frame.ip as usize)?;
+        let homes = frame.base.checked_add(f.types.len())?;
+        let end = homes.checked_add(f.homes.len())?;
+        match (op, act.frames.get(i + 1)) {
+            (MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, dest, dest_hi: None, .. }, None)
+                if *dest == proof.site && end == act.regs.len() => {}
+            (MirInst::Call { target, dest, dest_hi: None, dest_more, .. }, Some(next))
+                if *dest == proof.site && dest_more.is_empty() && next.base == end
+                    && std::ptr::eq(program(body).body_at(*target)?, next.body) => {}
+            _ => return None,
+        }
+        let start = *base.get_or_insert(homes);
+        mask |= wait_mask(
+            &proof.slots, body.exec().counted_homes?, homes - start,
+            act.regs.get(frame.base..homes)?, act.regs.get(homes..end)?,
+        )?;
+    }
+    Some((act.regs.get(base?..)?.as_ptr() as u64, mask))
+}
+
+/// Check each home in frame coordinates, then place its bit in the
+/// activation. Shifting a completed frame mask could silently lose bits.
+fn wait_mask(slots: &[(ValueId, u16)], counted: u64, offset: usize, regs: &[u64], homes: &[u64]) -> Option<u64> {
+    let mut mask = 0u64;
+    for &(owner, home) in slots {
+        let slot = *homes.get(usize::from(home))?;
+        let index = offset.checked_add(usize::from(home))?;
+        let bit = 1u64.checked_shl(u32::try_from(index).ok()?)?;
+        if mask & bit != 0 || counted & 1u64.checked_shl(u32::from(home))? == 0
+            || slot == 0 || slot != *regs.get(reg(owner))?
+        {
+            return None;
+        }
+        mask |= bit;
+    }
+    (mask != 0).then_some(mask)
+}
+
+#[test]
+fn wait_mask_requires_the_whole_frame_in_the_shared_window() {
+    let pair = [(ValueId(0), 0), (ValueId(1), 1)];
+    let words = [10, 11];
+    let check = |slots: &[(ValueId, u16)], counted, offset, homes: &[u64]| {
+        wait_mask(slots, counted, offset, &words, homes)
+    };
+    assert_eq!(check(&pair, 3, 62, &words), Some(3 << 62));
+    assert_eq!(check(&pair, 3, 63, &words), None);
+    assert_eq!(check(&pair, 1, 0, &words), None);
+    assert_eq!(check(&pair, 3, 0, &words[..1]), None);
+    assert_eq!(check(&pair, 3, 0, &[10, 12]), None);
+    assert_eq!(check(&[pair[0], pair[0]], 3, 0, &words), None);
+    assert_eq!(check(&[], 3, 0, &words), None);
+}
+
+/// Validate the entire suspended register file, including all homes
+/// and the leaf scratch vector. This is conservative word coverage:
+/// opaque wrapper words are copied, never classified as scalar or
+/// used to infer an edge. Only the actual typed leaf supplies an operand.
+///
+/// # Safety
+/// The frames and their bodies belong to this live, just unlinked
+/// activation. No callback may run before the inventory is copied.
+unsafe fn parked_operand<'a>(
+    a: &'a Activation, ctx: &NativeCtx, frames: impl Iterator<Item = &'a Frame>,
+) -> Option<u64> {
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    if a.mixed.is_some() { return None }
+    if !std::ptr::eq(a.ctx, ctx) || ctx.calls != 0 || a.site_record[0] != 0
+        || !ctx.resume.is_null() || ctx.park != 0 || ctx.bail != 0
+        || ctx.gen_homes != 0 || ctx.gen_mask != 0
+        || a.callee.is_some() || a.rerun || a.rerun_op || a.send.is_some()
+        || !a.locals.is_empty() || crate::debug::active()
+        || !unsafe { ctx.pads.as_ref() }?.is_empty()
+    {
+        return None;
+    }
+    let first = a.frames.first()?;
+    if first.body as u64 != ctx.entry_data || first.parked_apply.is_some() { return None }
+    // SAFETY: the interpreter owns every body until the call returns.
+    let entry = unsafe { &*first.body };
+    let program = program(entry);
+    if program.bodies.iter().any(|b| b.native.is_some()) { return None }
+    let mut end = 0usize;
+    let mut frames = frames.enumerate().peekable();
+    while let Some((i, frame)) = frames.next() {
+        let body = unsafe { &*frame.body };
+        let f = &body.mir;
+        if frame.base != end || !frame.homes.is_null() || f.home_base.is_some()
+            || body.program != entry.program || body.is_drop || body.refused
+            || !std::ptr::eq(frame, a.frames.get(i)?)
+        {
+            return None;
+        }
+        end = end.checked_add(f.types.len())?.checked_add(f.homes.len())?;
+        if end > a.regs.len() { return None }
+        let op = f.blocks.get(frame.block as usize)?.insts.get(frame.ip as usize)?;
+        if let Some((_, next)) = frames.peek() {
+            let child = match (op, next.parked_apply) {
+                (MirInst::Call { target, .. }, None) => program.body_at(*target)?,
+                (MirInst::CallIndirect { dicts: 0, pair: None, .. }, Some((pc, block, ip)))
+                    if (block, ip) == (frame.block, frame.ip) => program.body_at_pc(pc)?,
+                _ => return None,
+            };
+            if !std::ptr::eq(child, next.body) { return None }
+            continue;
+        }
+        if i.checked_add(1)? != a.frames.len() || end != a.regs.len() || f.opaque_words { return None }
+        let word = |v| a.regs.get(frame.base.checked_add(reg(v))?).copied();
+        return match (ctx.park_kind, op, a.scratch.as_slice()) {
+            (rt::PARK_BELOW, MirInst::ResumeCoro { handle, send: None, .. }, _)
+                if ty_of(f, *handle) == MirTy::HeapRef => word(*handle),
+            (rt::PARK_WAIT, MirInst::HostInvoke {
+                native_id: common::TASK_COND_WAIT_ID, args, dest_hi: None, ..
+            }, [key]) if args.len() == 1 && ty_of(f, args[0]) == MirTy::I64
+                && word(args[0]) == Some(*key) => Some(*key),
+            _ => None,
+        };
+    }
+    None
+}
+
+// SAFETY: finish just boxed this activation. Its compiled callee
+// belongs to that box and the enclosing direct caller is still live.
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+unsafe fn offer_mir_wait(a: &Activation, c: &NativeCtx, record: u64) {
+    let [frame] = a.frames.as_slice() else { return };
+    let Some(child) = &a.callee else { return };
+    if c.park_kind != rt::PARK_WAIT || record == 0 || c.calls == 0
+        || c.calls != a.site_record[0] || a.site_record[1] != rt::SITES_SCAN
+        || frame.body as u64 != c.entry_data || frame.base != 0 || !frame.homes.is_null()
+        || !std::ptr::eq(a.ctx, c) || c.park != 0 || c.bail != 0 || !c.resume.is_null()
+        || c.gen_homes != 0 || c.gen_mask != 0 || a.rerun || a.rerun_op || a.send.is_some()
+        || !a.locals.is_empty() || !a.scratch.is_empty() || a.mixed.is_some()
+        || frame.applied.is_some() || frame.parked_apply.is_some() || !native_ok() || crate::debug::active()
+        || !unsafe { c.pads.as_ref() }.is_some_and(Vec::is_empty)
+    {
+        return;
+    }
+    // SAFETY: the parked frame and its immutable program are live.
+    let b = unsafe { &*frame.body };
+    let f = &b.mir;
+    let [param] = f.params.as_slice() else { return };
+    if b.native.is_some() || b.refused || b.is_drop || f.opaque_words || f.home_base.is_some()
+        || ty_of(f, *param) != MirTy::HeapRef || f.ret_hi_ty.is_none() || !f.ret_more_tys.is_empty()
+        || f.types.len().checked_add(f.homes.len()) != Some(a.regs.len())
+    {
+        return;
+    }
+    let Some(MirInst::Call { target, args, dest_hi: None, dest_more, .. }) =
+        f.blocks.get(frame.block as usize).and_then(|block| block.insts.get(frame.ip as usize))
+        else { return };
+    let [arg] = args.as_slice() else { return };
+    let Some(leaf) = program(b).body_at(*target) else { return };
+    if !dest_more.is_empty() || ty_of(f, *arg) != MirTy::I64 || leaf.native.is_none()
+        || leaf.program != b.program || leaf.pc == u32::MAX || b.pc == u32::MAX
+    {
+        return;
+    }
+    let Some(&key) = a.regs.get(reg(*arg)) else { return };
+    // SAFETY: one complete activation, no unrecorded scratch or
+    // outstanding result. The leaf and wrapper remain separate proofs.
+    unsafe { machine::conservative::wasi::offer_mir_wait(c, &a.regs, b.pc, record, child.identity(), leaf.pc, key) }
+}
+
 /// The activation is done with this call: gone, or parked for the host to
 /// resume.
 unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
     // SAFETY: the activation of the call `ctx` belongs to.
     unsafe {
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        let record = (*ctx).calls;
         act.unlink();
         if act.parked {
             act.parked = false;
-            (*ctx).parked = Box::into_raw(Box::new(Parked { tag: 0, act })).cast();
+            let mut state = Box::new(Parked { tag: 0, act, roots: None });
+            if !cfg!(target_family = "wasm") && matches!((*ctx).park_kind, rt::PARK_YIELD | rt::PARK_WAIT | rt::PARK_BELOW)
+                && (*ctx).heap.as_ref().is_some_and(|h| h.memory() == common::MemoryStrategy::MarkSweep)
+                && state.act.callee.is_none() && !state.act.frames.is_empty()
+                && state.act.frames.iter().all(|frame| frame.homes.is_null())
+            {
+                let key = std::ptr::from_ref(&*state) as usize;
+                let a = &state.act;
+                let operand = if matches!((*ctx).park_kind, rt::PARK_BELOW | rt::PARK_WAIT) {
+                    parked_operand(a, &*ctx, a.frames.iter())
+                } else {
+                    None
+                };
+                // Pair only a fully checked resume with its condition wait.
+                // Existing direct waits and yields still copy all words.
+                state.roots = machine::conservative::ParkedWords::publish_stop(
+                    key, &a.regs, &a.scratch, a.send, operand,
+                );
+            }
+            let parked = Box::into_raw(state);
+            (*ctx).parked = parked.cast();
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            if matches!((*ctx).park_kind, rt::PARK_YIELD | rt::PARK_WAIT) && machine::conservative::on() {
+                let a = &(*parked).act;
+                if let [frame] = a.frames.as_slice()
+                    && (*ctx).calls == 0 && (*ctx).resume.is_null()
+                    && (*ctx).pads.as_ref().is_some_and(Vec::is_empty)
+                    && frame.body as u64 == (*ctx).entry_data && frame.base == 0 && frame.homes.is_null()
+                    && a.callee.is_none() && !a.rerun && !a.rerun_op && a.send.is_none()
+                    && a.locals.is_empty() && !crate::debug::active()
+                {
+                    let body = &*frame.body;
+                    let f = &body.mir;
+                    let op = f.blocks.get(frame.block as usize).and_then(|b| b.insts.get(frame.ip as usize));
+                    if a.regs.len() == f.types.len() + f.homes.len()
+                        // Never interpret a compiled park record as an activation.
+                        && body.native.is_none()
+                    {
+                        // An archive has no counted wait proof. For tracing,
+                        // copy every word at the actual blocking instruction.
+                        match ((*ctx).park_kind, op, a.scratch.as_slice()) {
+                            (rt::PARK_YIELD, Some(MirInst::Yield { from: false, .. }), _) => {
+                                // A mixed main needs a self-contained park. Check the
+                                // actual home span, never infer roots from the count mask.
+                                let homes = if f.homes.is_empty() { rt::GEN_FRAME_EMPTY }
+                                    else { a.regs[f.types.len()..].as_ptr() as u64 };
+                                if a.mixed.is_none() && frame.applied.is_none() && frame.parked_apply.is_none()
+                                    && !body.refused && !body.is_drop && body.pc != u32::MAX
+                                    && (*ctx).gen_homes == homes && body.exec().counted_homes == Some((*ctx).gen_mask)
+                                {
+                                    machine::conservative::wasi::offer_mir_yield(&*ctx, &a.regs, &a.scratch);
+                                } else {
+                                    machine::conservative::wasi::offer(&*ctx, &a.regs, &a.scratch, None);
+                                }
+                            }
+                            (rt::PARK_WAIT, Some(MirInst::HostInvoke {
+                                native_id: common::TASK_COND_WAIT_ID | common::TASK_JOIN_ID, args, dest_hi: None, ..
+                            }), [key]) if f.params.len() == 1 && args.as_slice() == f.params.as_slice()
+                                && ty_of(f, f.params[0]) == MirTy::I64 && !f.opaque_words
+                                && a.regs.get(reg(f.params[0])) == Some(key) => {
+                                machine::conservative::wasi::offer(&*ctx, &a.regs, &a.scratch, Some(*key as i64));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            if matches!((*ctx).park_kind, rt::PARK_WAIT | rt::PARK_BELOW)
+                && machine::conservative::on()
+            {
+                let a = &(*parked).act;
+                if a.callee.is_some() {
+                    offer_mir_wait(a, &*ctx, record);
+                } else if let Some(operand) = parked_operand(a, &*ctx, a.frames.iter()) {
+                    machine::conservative::wasi::offer_inventory(&*ctx, &a.regs, &a.scratch, a.frames.len(), operand);
+                }
+            }
+            if (*ctx).park_kind == rt::PARK_WAIT {
+                // A wait yields no word. Bind the view to this exact state
+                // so a wrapping activation cannot publish its callee's map.
+                (*ctx).park_word = 0;
+                if let Some((base, mask)) = wait_slots(&(*parked).act, &*ctx) {
+                    (*ctx).gen_homes = base;
+                    (*ctx).gen_mask = mask;
+                    (*ctx).park_word = parked as u64;
+                }
+            }
             (*ctx).park_free = Some(free_parked);
             // Not a panic: a compiled caller leaves its frame with this one.
             (*ctx).bail = rt::BAIL_PARKED;
@@ -108,6 +404,7 @@ unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
 struct Parked {
     tag: u64,
     act: Activation,
+    roots: Option<machine::conservative::ParkedWords>,
 }
 
 /// Drop a parked activation that will not run again.
@@ -120,7 +417,9 @@ unsafe fn free_parked(state: *mut std::ffi::c_void) {
 unsafe fn resume(ctx: *mut NativeCtx) -> u64 {
     // SAFETY: what [`finish`] boxed, and the op it parked at.
     unsafe {
-        let mut act = Box::from_raw((*ctx).resume.cast::<Parked>()).act;
+        let mut state = Box::from_raw((*ctx).resume.cast::<Parked>());
+        drop(state.roots.take());
+        let mut act = state.act;
         (*ctx).resume = std::ptr::null_mut();
         act.ctx = ctx;
         act.link();
@@ -215,10 +514,96 @@ thread_local! {
     static NO_NATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Optional packaged-WASI helper. Use the ordinary host invocation even
+/// when the proof fails, so host dispatch, status and bail stay identical.
+///
+/// # Safety
+/// The package supplies its live mixed context, a null or complete spill
+/// of this sole frame in the package data, and its linked call record
+/// (null if the site has none). The caller has checked the Wasm budget
+/// and excluded mixed code before publishing a non-null spill.
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_wasi_collect_main_v1(
+    ctx: *mut NativeCtx, pc: u64, layout: u64, words: *const u64, n: usize, record: *const u64,
+) -> u64 {
+    // SAFETY: this entry publishes a single complete main frame.
+    unsafe { collect_wasi(ctx, pc, layout, words, n, record, None) }
+}
+
+/// # Safety
+/// As for coil_wasi_collect_main_v1, but outer is a dedicated two-word
+/// site record followed by n words. Only a direct main call to the
+/// verified leaf can link it. The leaf links record for its host call.
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_wasi_collect_pair_v1(
+    ctx: *mut NativeCtx, pc: u64, layout: u64, outer: *const u64, n: usize, record: *const u64, leaf: u64,
+) -> u64 {
+    // SAFETY: the caller supplies the reserved record, checked below.
+    unsafe { collect_wasi(ctx, pc, layout, outer, n, record, Some(leaf)) }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+unsafe fn collect_wasi(
+    ctx: *mut NativeCtx, pc: u64, layout: u64, words: *const u64, n: usize, record: *const u64, leaf: Option<u64>,
+) -> u64 {
+    let id = common::host_native_id(common::GC_COLLECT_NATIVE).expect("gc_collect is a standard native");
+    // SAFETY: the same mixed-program entry contract as coil_native_defer_pc.
+    unsafe {
+        let invoke = || rt::coil_native_host(ctx, id as u64, layout, std::ptr::NonNull::<u64>::dangling().as_ptr(), 0);
+        let Some(e) = rt::entry_of(ctx, pc) else { return invoke() };
+        let c = &*ctx;
+        if !machine::conservative::wasi::take_spill(ctx, pc, words, n) || n == 0
+            || (leaf.is_some() && n > 512) || e.data == 0 || e.data as u64 != c.entry_data
+            || c.calls != record as u64
+            || c.bail != 0 || c.park != 0 || !c.parked.is_null() || !c.resume.is_null()
+            || c.gen_homes != 0 || !c.pads.as_ref().is_some_and(Vec::is_empty)
+            || !native_ok() || crate::debug::active()
+        {
+            return invoke();
+        }
+        let body = &*(e.data as *const Body);
+        if body.native.is_none() || body.pc as u64 != pc || !body.mir.params.is_empty()
+            || n != body.mir.types.len() + body.mir.homes.len() + usize::from(leaf.is_some())
+        {
+            return invoke();
+        }
+        let (words, route) = if let Some(leaf) = leaf {
+            if record.is_null() || *record != words as u64 || *words != 0 || leaf == pc { return invoke() }
+            let Some(child) = rt::entry_of(ctx, leaf).filter(|e| e.data != 0) else { return invoke() };
+            let child = &*(child.data as *const Body);
+            if child.native.is_none() || child.pc as u64 != leaf || child.program != body.program
+                || !child.mir.is_collect_leaf() { return invoke() }
+            (words.add(2), "caller")
+        } else {
+            if !record.is_null() && *record != 0 { return invoke() }
+            (words, "main")
+        };
+        if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+            eprintln!("coil roots: wasi compiled {route} words={n}");
+        }
+        // Only the sole compiled main can admit parked snapshots.
+        if !(&*body.program).compiled_application {
+            if leaf.is_none() {
+                return machine::conservative::wasi::publish_mixed_main(
+                    ctx, e.data, std::slice::from_raw_parts(words, n), invoke,
+                );
+            }
+            let _guard = machine::conservative::wasi::publish_chain(
+                ctx, e.data, &[], std::slice::from_raw_parts(words, n), None,
+            );
+            return invoke();
+        }
+        let frames = leaf.is_none().then_some(1);
+        machine::conservative::wasi::publish(ctx, e.data, std::slice::from_raw_parts(words, n), frames, invoke)
+    }
+}
+
 /// Whether compiled code may run a call here: not past its stack budget
 /// ([`coil_native_interp_pc`]).
 #[inline(always)]
-fn native_ok() -> bool {
+pub(crate) fn native_ok() -> bool {
     !NO_NATIVE.get()
 }
 
@@ -278,9 +663,14 @@ fn push(act: &mut Activation, body: &Body, homes: *mut u64) -> bool {
         return false;
     }
     // Zeroed: homes start disarmed, and a word no path defined reads `0`.
-    act.regs.resize(base + words, 0);
+    act.resize_regs(base + words);
     let exec = body.exec();
-    act.frames.push(Frame { body, base, block: exec.entry, ip: AT_BLOCK_START, homes });
+    act.frames.push(Frame {
+        body, base, block: exec.entry, ip: AT_BLOCK_START, homes,
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        applied: None,
+        parked_apply: None,
+    });
     true
 }
 
@@ -296,7 +686,7 @@ fn packed_kinds(f: &MirFunc, words: &[ValueId]) -> common::PackedKinds {
 /// `a op b` on ints, as [`common::int_arith`] defines it (and the constant
 /// folders fold it): `Err` is the trap.
 #[inline(always)]
-fn ibin(op: MirBinOp, a: i64, b: i64) -> Result<i64, u64> {
+pub(super) fn ibin(op: MirBinOp, a: i64, b: i64) -> Result<i64, u64> {
     use common::int_arith::{self as ia, IntTrap};
     let r = match op {
         MirBinOp::Add => ia::add(a, b),
@@ -334,7 +724,7 @@ fn fbin(op: MirBinOp, a: f64, b: f64) -> f64 {
 }
 
 #[inline(always)]
-fn icmp(op: MirCmpOp, a: i64, b: i64) -> bool {
+pub(super) fn icmp(op: MirCmpOp, a: i64, b: i64) -> bool {
     match op {
         MirCmpOp::Lt => a < b,
         MirCmpOp::Le => a <= b,
@@ -379,6 +769,20 @@ enum Flow {
 unsafe fn unwind(act: *mut Activation, code: u64) -> u64 {
     // SAFETY: the running activation.
     unsafe {
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        {
+            (*act).mixed = None;
+            let park = (*(*act).ctx).park != 0 && (*(*act).ctx).parked.is_null()
+                && machine::conservative::on();
+            for frame in &mut (*act).frames {
+                if park {
+                    frame.parked_apply = frame.applied.take().or(frame.parked_apply);
+                } else {
+                    frame.parked_apply = None;
+                    frame.applied = None;
+                }
+            }
+        }
         let ctx = (*act).ctx;
         if (*ctx).park != 0 || !(*ctx).parked.is_null() {
             // No unwind: the frames stay, for a resume. Parked in compiled
@@ -491,6 +895,8 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                     return unwind(act, TRAP_STACK);
                 }
                 if (*ctx).gc_due != 0 {
+                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    { (*act).mixed = None; }
                     rt::coil_native_collect(ctx);
                 }
                 exec.blocks[block].first as usize
@@ -561,6 +967,8 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                         // A `drop` this body's last owners left due runs
                         // before it returns, at the end of its scope (#3209).
                         if (*ctx).gc_due != 0 {
+                            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                            { (*act).mixed = None; }
                             (*frame).ip = AT_BLOCK_START;
                             rt::coil_native_collect(ctx);
                         }
@@ -642,6 +1050,44 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                 ip = to.first as usize;
                 if to.header && (*ctx).gc_due != 0 {
                     (*frame).ip = AT_BLOCK_START;
+                    // Every edge move has committed. All call results
+                    // are in registers, and no host argv is outstanding.
+                    // Copy even the parallel-move scratch before polling.
+                    // Both the first incoming edge and later back edges
+                    // poll here, after the identical move commit. Each
+                    // consumes its own generation even on a runnable wait.
+                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    if let Some(mut ticket) = (*act).mixed.take()
+                        && !DEBUG && machine::conservative::on()
+                        && let Some((main, words, Some(depth))) = ticket.snapshot(&*act, body, &*ctx, true)
+                    {
+                        let ((), lease) = machine::conservative::wasi::publish_resolved(
+                            ctx, main, &words, depth, ticket.wait_lease, Some(&(*act).scratch),
+                            || rt::coil_native_collect(ctx),
+                        );
+                        if let Some(lease) = lease && (*ctx).bail == 0 && (*ctx).park == 0 && ticket.renew(lease) {
+                            (*act).mixed = Some(ticket);
+                        }
+                        regs = (*act).regs.as_mut_ptr().add((*frame).base);
+                        continue;
+                    }
+                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    let _header = if e.back && !DEBUG && machine::conservative::on()
+                        && (*ctx).has_finalizers == 0
+                    {
+                        use machine::conservative::wasi::{Pressure, header};
+                        let trigger = if (*act).complete_frames(&*ctx, body) {
+                            Some(Pressure::Interpreter)
+                        } else if (*act).applied_frames(&*ctx, body) && (*act).transparent_apply() {
+                            Some(Pressure::Applied)
+                        } else {
+                            None
+                        };
+                        trigger.and_then(|poll| header(ctx, (*ctx).entry_data as usize,
+                            &(*act).regs, &(*act).scratch, (*act).frames.len(), poll))
+                    } else {
+                        None
+                    };
                     rt::coil_native_collect(ctx);
                     regs = (*act).regs.as_mut_ptr().add((*frame).base);
                 }
@@ -671,6 +1117,38 @@ unsafe fn payload(ctx: *mut NativeCtx, f: &MirFunc, scrutinee: ValueId, s: u64, 
         let w = rt::coil_native_product_load(ctx, s, u64::from(index));
         ((*ctx).bail == 0).then_some(w)
     }
+}
+
+// A resume or an explicit collect in a single fully resident frame.
+// The running interpreter keeps the vectors linked until the host
+// returns. Never lend a partial window or infer a caller from its size.
+#[cfg(not(target_family = "wasm"))]
+unsafe fn active_call(act: *mut Activation, ctx: *mut NativeCtx, body: &Body, resume: Option<u64>, call: impl FnOnce() -> u64) -> u64 {
+    if !rt::parks() || !machine::conservative::on()
+        || !unsafe { (*ctx).heap.as_ref() }.is_some_and(|h| h.memory() == common::MemoryStrategy::MarkSweep)
+    {
+        return call();
+    }
+    // SAFETY: step owns this linked activation at the current instruction.
+    let (a, c) = unsafe { (&*act, &*ctx) };
+    let f = &body.mir;
+    let [frame] = a.frames.as_slice() else { return call() };
+    if !std::ptr::eq(frame.body, body) || frame.body as u64 != c.entry_data || a.ctx != ctx
+        || frame.base != 0 || !frame.homes.is_null() || frame.parked_apply.is_some()
+        || f.home_base.is_some() || f.opaque_words || body.native.is_some() || body.refused || body.is_drop
+        || f.types.len().checked_add(f.homes.len()) != Some(a.regs.len())
+        || a.site_record[0] != 0 || c.calls != a.site_record.as_ptr() as u64
+        || a.parked || a.rerun || a.rerun_op || a.callee.is_some() || a.send.is_some()
+        || !a.locals.is_empty() || crate::debug::active() || c.bail != 0 || c.park != 0
+        || !c.parked.is_null() || !c.resume.is_null() || c.gen_homes != 0 || c.gen_mask != 0
+        || !unsafe { c.pads.as_ref() }.is_some_and(Vec::is_empty)
+    {
+        return call();
+    }
+    let Some(words) = a.regs.len().checked_add(a.scratch.len()) else { return call() };
+    // SAFETY: the entire inline home range and scratch are registered.
+    // No execution can modify this frame during its synchronous call.
+    unsafe { machine::conservative::with_active_mir(ctx, [&raw const a.regs, &raw const a.scratch], words, resume, call) }
 }
 
 /// One op, not a terminator.
@@ -807,9 +1285,25 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
             {
                     let mut words = held.to_vec();
                     words.resize(cf.params.len().max(words.len()), 0);
+                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    let offer = if !args.is_empty() && args.len() == cf.params.len() && dest_hi.is_none() && dest_more.is_empty()
+                        && machine::conservative::on()
+                    {
+                        crate::wasi_chain::lend(&*act, body, callee, &words)
+                    } else {
+                        None
+                    };
+                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    let ancestor = if offer.is_none() && !args.is_empty() && args.len() == cf.params.len()
+                        && dest_more.is_empty() && machine::conservative::on()
+                    {
+                        crate::wasi_chain::lend_ancestor(&*act, body, callee, &words)
+                    } else { None };
                     let saved = (*ctx).entry_data;
                     (*ctx).entry_data = 0;
                     let lo = entry(ctx, words.as_ptr());
+                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    drop((ancestor, offer));
                     (*ctx).entry_data = saved;
                     if (*ctx).bail != 0 {
                         return Flow::Trap(TRAP_HELPER);
@@ -888,6 +1382,22 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                                 let w = args.get(i).map_or(0, |v| v.bits());
                                 *new.add(reg(p)) = if ty_of(cf, p) == MirTy::Bool { as_bool(w) } else { w };
                             }
+                            // apply_value resolved the closure without a driver
+                            // continuation. Every argument (including captures)
+                            // is now in the activation. Bind the edge to this
+                            // child until pop, replacement or unwind.
+                            if pair.is_none() && *dicts == 0 && args.len() == cf.params.len()
+                                && !callee.is_drop && cf.home_base.is_none()
+                                && cf.ret_hi_ty.is_none() && cf.ret_more_tys.is_empty()
+                            {
+                                let (child, callers) = (*act).frames.split_last_mut().unwrap();
+                                let parent = callers.last().unwrap();
+                                let edge = Some((pc, parent.block, parent.ip));
+                                #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                                { child.applied = edge; }
+                                #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+                                { child.parked_apply = edge; }
+                            }
                             return Flow::Entered;
                         }
                     }
@@ -902,7 +1412,12 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
             }
             MirInst::ResumeCoro { dest, handle, send } => {
                 let (s, has) = send.map_or((0, 0), |s| (get!(s), 1));
-                let w = rt::coil_native_resume(ctx, get!(*handle), s, has);
+                let h = get!(*handle);
+                let invoke = || rt::coil_native_resume(ctx, h, s, has);
+                #[cfg(not(target_family = "wasm"))]
+                let w = if send.is_none() { active_call(act, ctx, body, Some(h), invoke) } else { invoke() };
+                #[cfg(target_family = "wasm")]
+                let w = invoke();
                 check!();
                 set_word(f, regs_now(act), *dest, w);
             }
@@ -915,7 +1430,12 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 // resumer sent) and yield what it yields until it is done.
                 let mut send = (*act).send.take();
                 let result = loop {
-                    let w = rt::coil_native_resume(ctx, get!(*value), send.unwrap_or_default(), u64::from(send.is_some()));
+                    let h = get!(*value);
+                    let invoke = || rt::coil_native_resume(ctx, h, send.unwrap_or_default(), u64::from(send.is_some()));
+                    #[cfg(not(target_family = "wasm"))]
+                    let w = if send.is_none() { active_call(act, ctx, body, Some(h), invoke) } else { invoke() };
+                    #[cfg(target_family = "wasm")]
+                    let w = invoke();
                     check!();
                     if rt::coil_native_coro_done(ctx, get!(*value)) != 0 {
                         break w;
@@ -1114,7 +1634,72 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
             // A pad's end: the unwind goes on once the pad returns.
             MirInst::HostInvoke { dest, native_id, .. } if *native_id == common::UNWIND_RESUME_ID => set!(*dest, 0),
             MirInst::HostInvoke { dest, dest_hi, native_id, layout, args } => {
-                let w = rt::coil_native_host(ctx, u64::from(*native_id), u64::from(*layout), words!(args), args.len() as u64);
+                let argv = words!(args);
+                let invoke = || rt::coil_native_host(ctx, u64::from(*native_id), u64::from(*layout), argv, args.len() as u64);
+                #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                let collecting = args.is_empty() && machine::conservative::on()
+                    && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id));
+                #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                let w = if collecting && let Some(mut ticket) = (*act).mixed.take() {
+                    if let Some((main, words, depth)) = ticket.snapshot(&*act, body, &*ctx, false) {
+                        if let Some(depth) = depth {
+                            let (w, lease) = machine::conservative::wasi::publish_resolved(
+                                ctx, main, &words, depth, ticket.wait_lease, None, invoke,
+                            );
+                            if let Some(lease) = lease && (*ctx).bail == 0 && (*ctx).park == 0 && ticket.renew(lease) {
+                                (*act).mixed = Some(ticket);
+                            }
+                            w
+                        } else {
+                            machine::conservative::wasi::publish_mixed(ctx, main, &words, invoke)
+                        }
+                    } else {
+                        invoke()
+                    }
+                } else if collecting && (*act).scratch.is_empty() && (*act).complete_frames(&*ctx, body) {
+                    if (*act).frames.len() > 1 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+                        eprintln!("coil roots: wasi interp chain frames={} words={}", (*act).frames.len(), (*act).regs.len());
+                    }
+                    // SAFETY: the activation owns all registers and homes.
+                    // No arguments or external pads. Pair results have been
+                    // stored in regs. The driver verifies the outer entry.
+                    machine::conservative::wasi::publish_interpreted(ctx, (*ctx).entry_data as usize, &(*act).regs, (*act).frames.len(), invoke)
+                } else if collecting && (*act).scratch.is_empty() && (*ctx).has_finalizers == 0
+                    && (*act).applied_frames(&*ctx, body)
+                {
+                    if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+                        eprintln!("coil roots: wasi interp apply frames={} words={}", (*act).frames.len(), (*act).regs.len());
+                    }
+                    // The active depth is not a parked census. Only the
+                    // separately validated task/generator pair can use it.
+                    if (*act).transparent_apply() {
+                        machine::conservative::wasi::publish_applied(ctx, (*ctx).entry_data as usize,
+                            &(*act).regs, (*act).frames.len(), invoke)
+                    } else {
+                        machine::conservative::wasi::publish_mixed(ctx, (*ctx).entry_data as usize, &(*act).regs, invoke)
+                    }
+                } else if collecting && crate::wasi_chain::sole_mir_entry(&*act, body, &*ctx) {
+                    if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+                        eprintln!("coil roots: wasi active MIR frames=1 words={}", (*act).regs.len());
+                    }
+                    // The activation is complete. Match its linked buffers
+                    // before asking the driver to check each dormant owner.
+                    machine::conservative::wasi::publish_mir_main(
+                        ctx, (*ctx).entry_data as usize, &(*act).regs, &(*act).scratch, invoke,
+                    )
+                } else {
+                    invoke()
+                };
+                #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+                let w = invoke();
+                #[cfg(not(target_family = "wasm"))]
+                let w = if args.is_empty() && rt::parks() && machine::conservative::on()
+                    && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id))
+                {
+                    active_call(act, ctx, body, None, invoke)
+                } else {
+                    invoke()
+                };
                 check!();
                 set!(*dest, w);
                 // A two-word result's tag (`HOST_ENUM_LAYOUT_PAIR`).
@@ -1221,12 +1806,14 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 let s = get!(*src);
                 set!(*dest, rt::coil_native_rc_reuse(ctx, s, u64::from(*moved)));
             }
-            MirInst::RcInc { dest, src, guard } | MirInst::RcDec { dest, src, guard } => {
-                if guard.is_none_or(|g| get!(g) != 0) {
-                    let s = get!(*src);
-                    rt::coil_native_rc(ctx, s, u64::from(matches!(inst, MirInst::RcDec { .. })));
+            MirInst::RcInc { .. } | MirInst::RcDec { .. } => {
+                let Ok(event) = f.frame_transition(inst) else {
+                    return Flow::Trap(TRAP_HELPER);
+                };
+                if let Some(word) = event.resolve(|v| get!(v)) {
+                    rt::coil_native_rc(ctx, word, u64::from(event.releases()));
                 }
-                set!(*dest, 0);
+                set!(event.token, 0);
             }
         }
         Flow::Next
@@ -1245,7 +1832,7 @@ unsafe fn regs_now(act: *mut Activation) -> *mut u64 {
 }
 
 #[inline(always)]
-fn program(body: &Body) -> &crate::Program {
+pub(crate) fn program(body: &Body) -> &crate::Program {
     // SAFETY: a body's program outlives it.
     unsafe { &*body.program }
 }

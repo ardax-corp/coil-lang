@@ -1,0 +1,8 @@
+// @expected E0414 — `mem::os` is gated as `mem::raw`: mapping pages needs
+// `--allow-memory`.
+use mem::os::map;
+
+fn main() {
+    let p = map(4096);
+    print(p);
+}

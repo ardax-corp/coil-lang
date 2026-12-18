@@ -32,6 +32,8 @@ pub struct DissectArgs {
     pub early_free: Option<compiler::EarlyFree>,
     /// `--auto-par on|off`; `None` keeps the pipeline default.
     pub auto_par: Option<bool>,
+    /// `--memory NAME`; `None` counts.
+    pub memory: Option<String>,
     pub opt_stats: bool,
     pub opt_stats_json: bool,
     /// Compile `test("…") { … }` cases too (`__zs_test_N`), like `coil test`.
@@ -78,6 +80,9 @@ pub fn cmd_dissect(config: ReportConfig, args: DissectArgs) {
     }
     if let Some(on) = args.auto_par {
         pipeline.set_auto_par(on);
+    }
+    if let Some(memory) = args.memory.as_deref() {
+        pipeline.set_memory_name(memory);
     }
     if args.opt_stats || args.opt_stats_json {
         pipeline.set_collect_opt_stats(true);

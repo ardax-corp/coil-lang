@@ -1,0 +1,67 @@
+use env::args;
+use gc::collect;
+use io::sync::print;
+use string::format;
+
+static let first: int = 0;
+
+static let second: int = 0;
+
+class Child {
+    pub id: int,
+}
+
+impl Child {
+    fn drop() {
+        if self.id == 1 {
+            first += 1;
+        } else {
+            second += 1;
+        }
+    }
+}
+
+#[inline(never)]
+fn build() -> Vec<(Child, Child, int)> {
+    let v: Vec<(Child, Child, int)> = [];
+    let a = new Child(1);
+    let b = new Child(2);
+    v.push((a, a, 7));
+    v.push((b, a, -8));
+    return v;
+}
+
+#[inline(never)]
+fn read_at(Vec<(Child, Child, int)> v, int i) -> int {
+    defer {
+        let _ = print(".");
+    }
+    let (x, y, n) = v[i];
+    return x.id * 100 + y.id * 10 + n;
+}
+
+#[inline(never)]
+fn exercise() -> int {
+    let i = match args() {
+        Result::Ok(a) => if a.len() == 4 {
+            -1
+        } else {
+            a.len() - 1
+        },
+        Result::Err(_) => 0,
+    };
+    let v = build();
+    collect();
+    let x = read_at(v, 0);
+    let y = read_at(v, 1);
+    collect();
+    let z = read_at(v, i);
+    let t = read_at(v, 1);
+    return x + 10 * y + 100 * z + 1000 * t + 1000000 * (first + second);
+}
+
+fn main() {
+    let n = exercise();
+    collect();
+    let _ = print(format("%i %i %i", n, first, second));
+}

@@ -339,6 +339,91 @@ fn probe_string_free() -> StringFree {
     }
 }
 
+/// What a strategy's Coil release frees in place of a young enum with an
+/// inline payload (`docs/internals/memory-in-coil.md`, step 8): its class,
+/// the bytes the heap counts for it, the offsets of its type and its
+/// payload's packed kinds, and its header test (the enum kind, the nursery
+/// bit, no weak handle, not shared). The payload's other offsets are
+/// [`product_slots`]'.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EnumFree {
+    pub class: u32,
+    pub size: u32,
+    pub type_id_at: u32,
+    pub kinds_at: u32,
+    /// [`StringFree::header_mask`]'s bits of such an enum.
+    pub header_want: u64,
+}
+
+/// The [`EnumFree`] of this build.
+pub fn enum_free() -> EnumFree {
+    static PROBED: std::sync::OnceLock<EnumFree> = std::sync::OnceLock::new();
+    *PROBED.get_or_init(|| {
+        let classes = inline_class_indices();
+        let obj = ObjEnum::new(7, EnumPayload::one(Value::default()));
+        let data = std::mem::offset_of!(GcData<ObjEnum>, data);
+        let base = data + off(&obj, &obj.payload);
+        let (_, _, kinds, _, _) = payload_probe(&obj.payload);
+        let probe = GcHeader::new();
+        let at = |f: *const u8| 8 * (f as usize - std::ptr::from_ref(&probe) as usize);
+        let (kind, generation) = (at(probe.kind.as_ptr()), at(probe.generation.as_ptr()));
+        EnumFree {
+            class: classes[0] as u32,
+            size: (PACED_HEADER_BYTES + obj.size()) as u32,
+            type_id_at: (data + off(&obj, &obj.type_id)) as u32,
+            kinds_at: (base + kinds) as u32,
+            header_want: (u64::from(KIND_ENUM) << kind) | (u64::from(GEN_YOUNG) << generation),
+        }
+    })
+}
+
+/// How a strategy's Coil release frees a young instance whose fields are
+/// inline (`mem_rc::last` and `tree`): its nursery class, the bytes the
+/// heap counts for it, where its class `type_id` is, and its header word
+/// under [`StringFree::header_mask`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InstanceFree {
+    pub class: u32,
+    pub size: u32,
+    pub type_id_at: u32,
+    pub header_want: u64,
+}
+
+/// The [`InstanceFree`] of this build.
+pub fn instance_free() -> InstanceFree {
+    static PROBED: std::sync::OnceLock<InstanceFree> = std::sync::OnceLock::new();
+    *PROBED.get_or_init(|| {
+        // The release links a freed instance through the words an enum's
+        // `type_id` takes, which lie before its store.
+        assert!(enum_free().type_id_at + 4 <= product_slots().storage_at, "an enum's type word precedes its store");
+        let classes = inline_class_indices();
+        let obj = ObjInstance::with_type_id_and_fields(1, 2);
+        let data = std::mem::offset_of!(GcData<ObjInstance>, data);
+        let probe = GcHeader::new();
+        let at = |f: *const u8| 8 * (f as usize - std::ptr::from_ref(&probe) as usize);
+        let (kind, generation) = (at(probe.kind.as_ptr()), at(probe.generation.as_ptr()));
+        InstanceFree {
+            class: classes[1] as u32,
+            size: (PACED_HEADER_BYTES + obj.size()) as u32,
+            type_id_at: (data + off(&obj, &obj.type_id)) as u32,
+            header_want: (u64::from(KIND_INSTANCE) << kind) | (u64::from(GEN_YOUNG) << generation),
+        }
+    })
+}
+
+/// Capacity and kinds offsets, nursery class and accounted bytes of a
+/// trailing instance. Keep the allocation and release probes in lockstep.
+pub(super) fn wide_free() -> (usize, usize, u32, u32) {
+    static PROBED: std::sync::OnceLock<(usize, usize, u32, u32)> = std::sync::OnceLock::new();
+    *PROBED.get_or_init(|| {
+        let obj = ObjInstance::with_type_id_and_fields(1, INSTANCE_WIDE_FIELDS);
+        let base = product_slots().storage_at as usize;
+        let (_, _, _, cap, kinds) = spill_probe(&obj.storage);
+        let image = inline_object(InlineShape::Instance { type_id: 1, n: INSTANCE_WIDE_FIELDS as u8, kinds: 0 }).expect("wide instance");
+        (base + cap, base + kinds, image.class, image.size)
+    })
+}
+
 /// How native code allocates a short string inline (a slice of up to
 /// [`crate::memory::INLINE_MAX`] bytes, `string_slice_bytes`): the slot of
 /// a fresh young empty inline string from the string class's cursor, then
@@ -386,7 +471,7 @@ fn probe_string_alloc() -> StringAlloc {
         image: words(&img),
         len_at: (data + off(&obj, len)) as u32,
         bytes_at: (data + off(&obj, bytes)) as u32,
-        max: bytes.len() as u32,
+        max: crate::memory::strbuf::INLINE_LIMIT as u32,
     }
 }
 
@@ -436,6 +521,11 @@ pub fn layout_fingerprint() -> u64 {
     (super::FLAG_XHEAP, super::HEAP_PUBLISHED_SPAN_OFFSET).hash(&mut h);
     // The store view protocol: plain views only, no card table.
     (super::VIEW_PLAIN, "no cards").hash(&mut h);
+    // Every layout entry a strategy's hooks fold in (their offsets in
+    // the cursors, chunk records and headers).
+    for which in 0..common::memory_layout::ENTRIES {
+        super::layout_value(which).hash(&mut h);
+    }
     h.finish()
 }
 

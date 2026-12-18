@@ -1,0 +1,58 @@
+// The allocation hook of a `#[memory(Arena)] region { }` in a counting
+// program (docs/internals/memory-strategy.md, step 4c). Native code emits
+// it in place of the program's `alloc` for each object the region makes
+// (`MirFunc::region_allocs`); the count hooks stay the program's, which
+// leave a region object alone, as it is born with the immortal count. A
+// region object is bumped into the region's own chunks (the region cursors
+// the heap points to); a spent chunk asks `refill` for the next. A type
+// with a `drop` is a resource, counted in the heap: the helper allocates
+// it.
+use mem::raw::heap;
+use mem::raw::layout;
+use mem::raw::load64;
+use mem::raw::store64;
+use mem::counting::counters;
+use mem::region::refill;
+use prelude::num::{wrapping_add, wrapping_mul};
+
+// A region object of size class `class` (a slot of `slot` bytes, `size`
+// of them counted as allocated): its slot's address, or 0 when native
+// code's helper allocates it in the heap instead (the gate is shut, the
+// type has a `drop`, or no region is open). `type_id` is an instance's
+// type, -1 for any other object. Native code writes the object's image in
+// the slot, with the immortal count.
+#[no_alloc]
+fn alloc(int class, int slot, int size, int type_id) -> int {
+    let counts = counters();
+    if load64(wrapping_add(counts, LAYOUT_COUNTS_GATE)) == 0 {
+        return 0;
+    }
+    if type_id >= 0 {
+        let word = type_id >> 6;
+        if load64(wrapping_add(counts, LAYOUT_COUNTS_FIN_LEN)) > word {
+            let bits = load64(
+                wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_FIN_WORDS)), word << 3),
+            );
+            if bits & (1 << (type_id & 63)) != 0 {
+                return 0;
+            }
+        }
+    }
+    let bumps = load64(wrapping_add(heap(), LAYOUT_HEAP_REGION_BUMPS));
+    let cursor = wrapping_add(bumps, wrapping_mul(class, LAYOUT_BUMP_BYTES));
+    let at = load64(wrapping_add(cursor, LAYOUT_BUMP_NEXT));
+    let next = wrapping_add(at, slot);
+    if at == 0 || next > load64(wrapping_add(cursor, LAYOUT_BUMP_END)) {
+        return refill(class, size);
+    }
+    store64(wrapping_add(cursor, LAYOUT_BUMP_NEXT), next);
+    store64(
+        wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES),
+        wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES)), size),
+    );
+    store64(
+        wrapping_add(counts, LAYOUT_COUNTS_LIVE),
+        wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_LIVE)), 1),
+    );
+    return at;
+}

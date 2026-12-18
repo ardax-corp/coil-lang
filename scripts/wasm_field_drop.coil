@@ -1,0 +1,56 @@
+// Each scope creates one receiver of each type and two edges to each.
+// Collect without output between scopes, so formatting cannot drain work.
+use gc::{collect, heap_bytes};
+use io::sync::println;
+use string::format;
+
+static let tickets: int = 0;
+static let waiters: int = 0;
+static let sum: int = 0;
+
+shared class Ticket { pub batch: int, pub id: int, }
+shared class Waiter { pub id: int, }
+
+impl Ticket {
+    fn drop() {
+        tickets += 1;
+        sum += self.id;
+        sum += self.batch;
+    }
+}
+
+impl Waiter {
+    fn drop() {
+        waiters += 1;
+        sum += self.id;
+    }
+}
+
+#[inline(never)]
+fn make(int n) {
+    let a = new Ticket(7, n);
+    let b = new Waiter(11);
+    let links: Vec<(Ticket, Waiter)> = [];
+    links.push((a, b));
+    links.push((a, b));
+    links.clear();
+}
+
+fn main() {
+    let n = 0;
+    let expected = 0;
+    let exact = 0;
+    let warm = 0;
+    while n < 512 {
+        n += 1;
+        make(n);
+        collect();
+        expected += n + 18;
+        if tickets == n && waiters == n && sum == expected { exact += 1; }
+        if n == 8 { warm = heap_bytes(); }
+    }
+    collect();
+    let end = heap_bytes();
+    let _ = println(format("%i %i %i %i", tickets, waiters, sum, exact));
+    let _ = println(format("%i %i", warm, end));
+}

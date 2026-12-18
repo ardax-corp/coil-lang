@@ -25,6 +25,16 @@ impl MirBlock {
     }
 }
 
+/// Compiler-local evidence at a wait or its direct call site. Each pair
+/// names an owned SSA definition and its distinct unwind home.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitOwners {
+    /// A helper cannot attest to a task entry, or vice versa.
+    pub task_entry: bool,
+    pub site: ValueId,
+    pub slots: Vec<(ValueId, u16)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirFunc {
     pub name: String,
@@ -96,6 +106,11 @@ pub struct MirFunc {
     /// asks the runtime to prefetch the object a few elements ahead
     /// ([`super::mark_prefetch_scans`]).
     pub prefetch_loads: HashSet<ValueId>,
+    /// `Alloc`s an arena region of this body makes (`HirFlags::REGION`,
+    /// `docs/internals/memory-strategy.md` step 4c): native code bumps
+    /// them into the open region's chunks with the immortal count. An
+    /// engine that allocates them in the heap instead is right too.
+    pub region_allocs: HashSet<ValueId>,
     /// Calls of a function that never resizes an array (it may write
     /// elements and fields).
     pub steady_calls: HashSet<ValueId>,
@@ -118,6 +133,9 @@ pub struct MirFunc {
     /// lowered and read once, by the count insertion, which clears it: it
     /// is not in the archive.
     pub scalar_words: HashSet<ValueId>,
+    /// Only fresh count insertion can supply a complete set. An archive
+    /// decodes with no certificate even if the body has a cleanup pad.
+    pub wait_owners: Option<Box<WaitOwners>>,
     /// Words whose source type is `string`: a store that keeps one past the
     /// body goes through `string_keep` ([`super::string_keep`]), which copies a
     /// view that pins a much larger buffer. Filled as HIR is lowered and read
@@ -172,6 +190,17 @@ fn resolve_cycle(subst: &HashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
 }
 
 impl MirFunc {
+    /// A frame whose only operation is an explicit collection. Its one
+    /// register is the result, still undefined when the host is entered.
+    pub fn is_collect_leaf(&self) -> bool {
+        let [b] = self.blocks.as_slice() else { return false };
+        let [MirInst::HostInvoke { dest, dest_hi: None, native_id, args, .. }] = b.insts.as_slice() else { return false };
+        self.entry == b.id && self.types.len() == 1 && dest.index() == 0
+            && self.homes.is_empty() && self.params.is_empty() && self.cleanup.is_none() && self.home_base.is_none()
+            && args.is_empty() && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id))
+            && matches!(&b.term, Some(Terminator::Return { lo: Some(v), hi: None, more }) if v == dest && more.is_empty())
+    }
+
     /// Drop the spare capacity building left in this body's vectors (about
     /// half its instruction storage): it is kept until the program lowers
     /// (docs/internals/compile-memory.md). Maps keep theirs, since
@@ -349,11 +378,13 @@ impl MirFunc {
             invariant_loads: HashSet::new(),
             byte_loads: HashSet::new(),
             prefetch_loads: HashSet::new(),
+            region_allocs: HashSet::new(),
             steady_calls: HashSet::new(),
             lengths_steady: true,
             bound_words: HashSet::new(),
             local_binds: Vec::new(),
             scalar_words: HashSet::new(),
+            wait_owners: None,
             string_words: HashSet::new(),
             pair_twin: None,
         }
@@ -1227,13 +1258,8 @@ impl MirFunc {
                     return Err(format!("{dest} CowUnpin type"));
                 }
             }
-            MirInst::RcInc { dest, src, guard } | MirInst::RcDec { dest, src, guard } => {
-                if self.vty(*dest) != MirTy::Bool || !matches!(self.vty(*src), MirTy::HeapRef | MirTy::NicheOpt | MirTy::NicheRes | MirTy::I64 | MirTy::Value) {
-                    return Err(format!("{dest} reference count op type"));
-                }
-                if guard.is_some_and(|g| self.vty(g) != MirTy::Bool) {
-                    return Err(format!("{dest} reference count op guard is not bool"));
-                }
+            MirInst::RcInc { .. } | MirInst::RcDec { .. } => {
+                self.frame_transition(inst)?;
             }
             MirInst::Stringify { dest, src, .. } => {
                 if self.vty(*dest) != MirTy::HeapRef {

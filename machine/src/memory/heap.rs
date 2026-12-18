@@ -117,8 +117,13 @@ pub struct HeapCounts {
     pub fin_words: u64,
     pub fin_len: u64,
     pub alloc_bytes: usize,
+    // The strategy reads and writes whole words on wasm32 as well.
+    #[cfg(target_pointer_width = "32")]
+    alloc_high: u32,
     /// Live object count (alloc +1, sweep/dealloc −1). Not a membership set.
     pub live_count: usize,
+    #[cfg(target_pointer_width = "32")]
+    live_high: u32,
 }
 
 /// `$body` with `$r` bound to `$obj`'s handle, whatever its kind.
@@ -152,10 +157,6 @@ pub const RELEASE_SLACK: usize = 32 << 20;
 /// 1/`ADOPT_DENSITY` of its resident chunks ([`Heap::adoptable`]).
 const ADOPT_DENSITY: usize = 4;
 
-/// Chunks a heap takes over from job heaps ([`Heap::absorb`]) before it
-/// hands as many empty ones back to the process-wide stock.
-const ADOPTED_GIVE_BACK: usize = 64;
-
 /// Objects one release frees before it checks whether empty chunks are
 /// due back to the OS ([`Heap::release_chunks_if_due`]).
 pub(crate) const RELEASE_CHECK_FREES: usize = 4096;
@@ -164,17 +165,59 @@ pub(crate) const RELEASE_CHECK_FREES: usize = 4096;
 /// ([`Heap::immortal_unit_enum`]).
 pub const UNIT_ENUM_FAST: usize = 64;
 
+// Host-only metadata. Neither of the native inline / tail tables
+// may authorize recycling an independently allocated field buffer.
+struct ClassLayout(u64);
+
+impl ClassLayout {
+    // Thirteen field operations and both terminal actions occupy at
+    // most 60 bits. A checked plan starts with the first pointer's
+    // one-based field number, so it already encodes the scalar prefix.
+    // The high nibble stores the exact validated width, or zero on
+    // prefix-only entries. Class lengths fit in u32.
+    const WIDTH_SHIFT: u32 = 60;
+
+    fn new(index: usize, row: &[u8]) -> Self {
+        let plan = Heap::instance_disposal_plan(index, row);
+        if plan != 0 {
+            debug_assert_eq!(plan >> 60, 0);
+            Self(((row.len() as u64) << Self::WIDTH_SHIFT) | plan)
+        } else {
+            Self(row.iter().take_while(|&&k| matches!(k, common::WORD_SCALAR | common::WORD_BYTE)).count() as u64)
+        }
+    }
+
+    fn scalar_prefix(&self) -> usize {
+        if self.0 >> Self::WIDTH_SHIFT != 0 { (self.0 as usize & 15) - 1 } else { self.0 as usize }
+    }
+
+    fn disposal_plan(&self, width: usize) -> u64 {
+        if width != 0 && self.0 >> Self::WIDTH_SHIFT == width as u64 {
+            self.0 & ((1 << Self::WIDTH_SHIFT) - 1)
+        } else {
+            0
+        }
+    }
+}
+
+enum InternCandidate<'a> {
+    Owned(String),
+    Borrowed(&'a str),
+    Managed(RefString),
+}
+
 /// Managed heap. Objects are linked in an intrusive list for traversal.
 /// `Gc<T>` handles are copyable; the runtime controls when objects become unreachable.
 pub struct Heap {
+    /// The counting strategy's state ([`counting::CountingState`]): its
+    /// switches, release worklists, `drop`s due and cycle starts.
+    pub(crate) counting: counting::CountingState,
     counts: Box<HeapCounts>,
     gc_next_threshold: usize,
     /// Run the cycle collector on allocation pressure ([`Self::cycles_due`]);
     /// off, only an explicit collection runs it (an embedding host that
     /// collects between frames).
     auto_cycles: bool,
-    /// Cycle collections run ([`Self::cycle_runs`]).
-    cycle_runs: u64,
     /// A `#[realtime]` call is running on this heap's thread
     /// ([`crate::realtime`]): native code allocates through the runtime, so
     /// [`Self::runtime_allocs`] sees every object, and auto-par runs inline.
@@ -184,6 +227,14 @@ pub struct Heap {
     runtime_allocs: u64,
     /// Array storage grown ([`Self::account_resize`]).
     array_grows: u64,
+    /// The program's strategy's entries, compiled from Coil: its `alloc`,
+    /// which the runtime's young allocations take their slots from
+    /// (`docs/internals/memory-in-coil.md`, step 7b), and the slab's
+    /// nursery `refill` (step 9a); and the context they run on (a
+    /// [`crate::native::NativeCtx`]'s words: its counters and cursors are
+    /// this heap's). Empty without native code.
+    strategy: crate::native::StrategyTable,
+    strategy_ctx: Box<[u64]>,
     /// The live and resident bytes at the last release of empty chunks
     /// ([`Self::release_chunks_if_due`]).
     release_live: usize,
@@ -192,16 +243,27 @@ pub struct Heap {
     /// when unlimited. The collection threshold never exceeds it, so an
     /// allocation past it reaches a safepoint.
     byte_cap: usize,
-    gc_growth_factor: usize,
+    host_cap: usize,
+    options: common::MemoryOptions,
     strings: Table<()>,
     slab: Slab,
     /// Per class `type_id`: field word kinds from static types
     /// (`common::WORD_*`). Missing rows / fields are unknown.
     class_kinds: std::sync::Arc<Vec<Box<[u8]>>>,
-    /// Per row of [`Self::class_kinds`]: how many leading slots are numbers
-    /// (`WORD_SCALAR` / `WORD_BYTE`). An instance with no more slots than
-    /// that names no object ([`Self::rc_leaf`]).
-    class_leaf: Vec<u32>,
+    /// Per row of [`Self::class_kinds`]: leading scalar count and the
+    /// validated owner schedule for a plain out-of-line instance.
+    class_layout: Vec<ClassLayout>,
+    /// Per row of [`Self::class_kinds`]: its packed word kinds when every
+    /// field's kind is known, it fits an inline store and the class has no
+    /// `drop`, else `0`. A strategy's Coil release reads it through
+    /// [`Self::class_plain_at`] and [`Self::class_plain_len`]
+    /// (`common::memory_layout::HEAP_CLASS_PLAIN`).
+    class_plain: Vec<u32>,
+    class_plain_at: u64,
+    class_plain_len: u64,
+    // Same index and length as class_plain. Old hooks never see a wide plan.
+    class_wide: Vec<u32>,
+    class_wide_at: u64,
     /// Every `Weak` object, so [`Self::clear_dead_weaks`] visits the weaks
     /// instead of the heap (#1870). A superset: entries a sweep freed or a
     /// slot reuse replaced drop out when it next runs.
@@ -245,35 +307,14 @@ pub struct Heap {
     /// object may now point at a freed or reused slot, so a typed handle
     /// is looked up before it is marked ([`Self::early_freed_slot`]).
     freed_early: bool,
-    /// Reference counts are kept (always, but in tests that turn them off,
-    /// [`Self::set_rc_counting`]).
-    rc_on: bool,
-    /// A count that reaches zero frees its object ([`Self::set_rc_frees`]).
-    rc_frees: bool,
+    /// The program's memory strategy ([`Self::set_memory`]).
+    memory: common::MemoryStrategy,
     /// Non-zero while native code may free a string inline when its count
     /// reaches zero ([`super::string_free`]): counts are kept and free,
     /// inline allocation's gate is open, and no host-side zero waits in
     /// [`Self::rc_pending`] for the next runtime `RcDec`
     /// ([`Self::sync_free_gate`]).
     free_gate: Cell<u8>,
-    /// Objects a host-side diff ([`Self::rc_after`]) took to count zero:
-    /// released at the next `RcDec`, once the code has counted what the
-    /// host handed back (a popped element). A collection drops the list
-    /// (the sweep frees what is still unowned; a minor moves objects).
-    pub(crate) rc_pending: std::cell::RefCell<Vec<u64>>,
-    /// [`Heap::rc_release`]'s worklist, kept so a release allocates nothing.
-    pub(crate) rc_stack: Vec<Object>,
-    /// Objects whose count reached zero with their `drop` still owed
-    /// (reference-count plan step 7): roots until the runtime runs it
-    /// ([`Heap::take_rc_due`]) and releases them.
-    pub(crate) rc_due: Vec<u64>,
-    /// What the program's statics still hold as it ends: owned for the
-    /// program's life, so the leak report leaves them out
-    /// ([`Heap::rc_leaks_exempt`]).
-    pub(super) leak_exempt: std::collections::HashSet<u64>,
-    /// The class type ids whose objects can close a reference cycle, a
-    /// bitset ([`Heap::register_cyclic_type`]): the cycle collector's starts.
-    pub(crate) cyclic_types: Vec<u64>,
     /// Allocate movable kinds in the nursery ([`Self::set_nursery`]).
     nursery: bool,
     /// CString arena for the current FFI invoke (reset after each call).
@@ -307,18 +348,26 @@ impl Default for Heap {
             counts: Box::default(),
             gc_next_threshold: GC_NEXT_THRESHOLD,
             auto_cycles: true,
-            cycle_runs: 0,
             watch: false,
             runtime_allocs: 0,
             array_grows: 0,
+            strategy: crate::native::StrategyTable::default(),
+            strategy_ctx: Box::default(),
             release_live: 0,
             release_resident: 0,
+            counting: counting::CountingState::default(),
             byte_cap: usize::MAX,
-            gc_growth_factor: GC_GROWTH_FACTOR,
+            host_cap: usize::MAX,
+            options: Default::default(),
             strings: Table::default(),
             slab: Slab::new(),
             class_kinds: std::sync::Arc::default(),
-            class_leaf: Vec::new(),
+            class_layout: Vec::new(),
+            class_plain: Vec::new(),
+            class_plain_at: 0,
+            class_plain_len: 0,
+            class_wide: Vec::new(),
+            class_wide_at: 0,
             weaks: Vec::new(),
             finalizer_types: Vec::new(),
             early_drop_types: Vec::new(),
@@ -334,14 +383,8 @@ impl Default for Heap {
             early_freed: Vec::new(),
             early_scratch: (Vec::new(), Vec::new(), Vec::new()),
             freed_early: false,
-            rc_on: true,
-            rc_frees: true,
-            rc_pending: std::cell::RefCell::new(Vec::new()),
+            memory: common::MemoryStrategy::Counting,
             free_gate: Cell::new(0),
-            rc_stack: Vec::new(),
-            rc_due: Vec::new(),
-            leak_exempt: std::collections::HashSet::new(),
-            cyclic_types: Vec::new(),
             nursery: false,
             ffi_strings: Vec::new(),
             published_span: super::published_span(),
@@ -454,8 +497,16 @@ impl Heap {
             && self.nursery
             && (self.finalizer_types.is_empty()
                 || data.finalizer_type_id().is_none_or(|t| !self.has_finalizer(t)));
+        // A slot the strategy gave is counted live there.
+        let mut counted = false;
         let slot = match self.reuse {
-            (0, ..) if young => self.slab.alloc_young(layout),
+            (0, ..) if young => match self.strategy_young_slot(layout) {
+                Some(p) => {
+                    counted = true;
+                    p
+                }
+                None => self.slab.alloc_young(layout),
+            },
             (0, ..) => self.slab.alloc(layout),
             (addr, l, was_young) if l == layout && was_young == young => {
                 self.reuse = (0, layout, false);
@@ -471,12 +522,16 @@ impl Heap {
                 if young { self.slab.alloc_young(layout) } else { self.slab.alloc(layout) }
             }
         };
-        let (object, content) = Self::init_slot(slot.cast::<GcData<T>>(), data, map);
+        let header = if T::BORN == Born::Uncounted { self.counting.born_header } else { header_word(0) };
+        let (object, content) = Self::init_slot(slot.cast::<GcData<T>>(), data, map, header);
         // SAFETY: the slot is of `layout` and written.
         unsafe { T::settle(slot.cast::<GcData<T>>()) };
+        if T::BORN == Born::Decide && unlikely(self.counting.resources_only) {
+            self.born_in_arena(object);
+        }
         let size = object.size();
         self.counts.alloc_bytes += size;
-        self.counts.live_count += 1;
+        self.counts.live_count += usize::from(!counted);
         self.runtime_allocs += 1;
         if young {
             content.header.generation.set(GEN_YOUNG);
@@ -501,13 +556,21 @@ impl Heap {
     /// object-independent conditions of a young allocation changes.
     pub(crate) fn sync_inline_gate(&mut self) {
         let open = !cfg!(feature = "rc-check") && self.nursery && !self.watch;
+        // Only opt a fully bound synchronous program into traced boxes.
+        // Legacy code can drain counted boxes outside collection, but its
+        // callback-free sweeps cannot release the equivalent traced boxes.
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        let open = open && !(super::capabilities(self.memory).traces
+            && self.slab_code().is_some_and(|code| {
+                code.synchronous_birth && (!code.reads_drop_fields() || self.scalar_drop_layouts())
+            }));
         self.counts.inline_gate = u64::from(open);
         self.sync_free_gate();
     }
 
     /// Open or close native code's inline string free ([`Self::free_gate`]).
     pub(crate) fn sync_free_gate(&self) {
-        let open = self.counts.inline_gate != 0 && self.rc_on && self.rc_frees && self.rc_pending.borrow().is_empty();
+        let open = self.counts.inline_gate != 0 && self.counting.on && self.counting.frees && self.counting.pending.borrow().is_empty();
         self.free_gate.set(u8::from(open));
     }
 
@@ -552,6 +615,7 @@ impl Heap {
         }
         self.finalizer_types[word] |= 1 << (type_id % 64);
         self.sync_finalizer_words();
+        self.sync_class_plain();
         let existing: Vec<u64> = self
             .objects()
             .filter(|&o| Self::finalizer_type_of(o) == Some(type_id))
@@ -583,6 +647,25 @@ impl Heap {
             .is_some_and(|w| w & (1 << (type_id % 64)) != 0)
     }
 
+    // Field-reading bodies can be syntactically eligible on a class
+    // with other managed fields. Keep its existing allocation route:
+    // a non-leaf cannot be admitted by the synchronous sweep.
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    fn scalar_drop_layouts(&self) -> bool {
+        !self.finalizer_types.is_empty() && self.finalizer_types.iter().enumerate().all(|(word, &bits)| {
+            let mut rest = bits;
+            while rest != 0 {
+                let ty = (word as u32) * 64 + rest.trailing_zeros();
+                let kinds = self.class_field_kinds(ty);
+                if kinds.is_empty() || !self.class_leaf(ty, kinds.len()) {
+                    return false;
+                }
+                rest &= rest - 1;
+            }
+            true
+        })
+    }
+
     /// Point [`HeapCounts::fin_words`] at the finalizer type words.
     fn sync_finalizer_words(&mut self) {
         self.counts.fin_words = self.finalizer_types.as_ptr() as u64;
@@ -591,10 +674,11 @@ impl Heap {
 
     /// Forget every finalizer type (a runtime reset).
     pub fn clear_finalizer_types(&mut self) {
+        self.identity_types.clear();
         self.finalizer_types.clear();
         self.sync_finalizer_words();
+        self.sync_class_plain();
         self.early_drop_types.clear();
-        self.identity_types.clear();
         self.finalizable.clear();
     }
 
@@ -611,6 +695,9 @@ impl Heap {
             self.identity_types.resize(word + 1, 0);
         }
         self.identity_types[word] |= 1 << (type_id % 64);
+        if let Some(plan) = self.class_wide.get_mut(common::type_kinds_index(type_id)) {
+            *plan = 0;
+        }
     }
 
     /// Whether copy-on-write leaves objects of `type_id` as they are: a
@@ -858,6 +945,18 @@ impl Heap {
         self.cow_sites.take()
     }
 
+    // Compare addresses only. A stale side-list item must not be
+    // dereferenced or silently discarded by the WASI parked census.
+    pub(crate) fn sole_close_registration(&self, handle: u64) -> bool {
+        self.finalizable.as_slice() == [handle]
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn active_close_registrations(&self, chain: &[(u64, u64)]) -> bool {
+        self.finalizable.len() == chain.len()
+            && chain.iter().all(|(addr, _)| self.finalizable.contains(addr))
+    }
+
     /// A generator suspended with a `defer` armed: it owes a close, which
     /// the collector (or teardown) runs once nothing reaches it.
     pub fn note_closeable(&mut self, object: Object) {
@@ -868,12 +967,18 @@ impl Heap {
     pub fn note_enum_type(&mut self, object: Object, type_id: u32) {
         if self.has_finalizer(type_id) {
             self.finalizable.push(object.addr());
+            // A resource after all: born immortal under a strategy that
+            // counts only resources ([`Self::born_uncounted`]), counted from
+            // here, before anything owns it.
+            if self.counting.resources_only && object.rc_count() == COUNT_IMMORTAL {
+                object.rc_set_count(0);
+            }
         }
     }
 
     /// Write a fresh object into a slab slot and stamp its kind.
     #[inline(always)]
-    fn init_slot<T: GcSized, F>(slot: NonNull<GcData<T>>, data: T, map: F) -> (Object, Gc<T>)
+    fn init_slot<T: GcSized, F>(slot: NonNull<GcData<T>>, data: T, map: F, header: u64) -> (Object, Gc<T>)
     where
         F: Fn(Gc<T>) -> Object,
     {
@@ -883,7 +988,8 @@ impl Heap {
         // (a store-forwarding stall on every allocation).
         unsafe {
             let p = slot.as_ptr();
-            ptr::addr_of_mut!((*p).header).write(GcHeader::new());
+            // One word store ([`header_word`]).
+            ptr::addr_of_mut!((*p).header).cast::<u64>().write(header);
             ptr::addr_of_mut!((*p).data).write(data);
         }
         let content = Gc::from_slot(slot);
@@ -895,16 +1001,13 @@ impl Heap {
     /// Interns a string and returns its handle. The same reference is returned
     /// for two equal strings.
     pub fn intern(&mut self, data: String) -> RefString {
-        let hash = ObjString::hash(&data);
-        if let Some(s) = self.strings.find(&data, hash) {
-            return s;
-        }
-        self.intern_new(data, hash)
+        #[cfg(feature = "string-audit")]
+        eprintln!("intern-policy request owned");
+        self.intern_candidate(InternCandidate::Owned(data))
     }
 
-    /// Allocate a runtime string without interning it. Equality compares
-    /// content, and table keys are interned on use ([`Self::intern_ref`]),
-    /// so values built by concat / format / decoding skip the intern hash.
+    /// Allocate without interning. Content equality lets concat, format and
+    /// decoding skip the intern hash.
     pub fn alloc_string(&mut self, data: String) -> RefString {
         self.alloc(ObjString::new(data), Object::String).1
     }
@@ -919,30 +1022,83 @@ impl Heap {
 
     /// Intern a borrowed string without allocating when it is already cached.
     pub fn intern_str(&mut self, data: &str) -> RefString {
-        let hash = ObjString::hash(data);
-        if let Some(s) = self.strings.find(data, hash) {
-            return s;
+        #[cfg(feature = "string-audit")]
+        eprintln!("intern-policy request borrowed");
+        self.intern_candidate(InternCandidate::Borrowed(data))
+    }
+
+    /// Resolve a literal cache miss. The second result tells the caller
+    /// whether to update allocation accounting on this heap.
+    pub(crate) fn intern_program_string(&mut self, data: &str) -> (Object, bool) {
+        const CACHE: &[u8; 8] = include_bytes!(concat!(env!("OUT_DIR"), "/string_cache.bin"));
+        let mode = self.rc_counting() as usize
+            | ((crate::memory::capabilities(self.memory()).traces as usize) << 1)
+            | ((self.shares_objects() as usize) << 2);
+        let target = CACHE[mode];
+        #[cfg(feature = "string-audit")]
+        eprintln!("cache-policy plan {mode} {target}");
+        match target {
+            0 | 1 => {
+                let obj = Object::String(self.intern_str(data));
+                if target == 1 {
+                    obj.rc_set_immortal();
+                }
+                #[cfg(feature = "string-audit")]
+                eprintln!("intern-policy pin {mode} {target}");
+                (obj, true)
+            }
+            2 => (crate::frozen::program_string(data), false),
+            _ => unreachable!(),
         }
-        self.intern_new(data.to_owned(), hash)
     }
 
     /// Register an existing string object in the intern table when needed.
     pub fn intern_ref(&mut self, string: RefString) -> RefString {
-        let data = string.as_ref();
-        if let Some(s) = self.strings.find(&data.data, data.hash_code()) {
-            return s;
+        #[cfg(feature = "string-audit")]
+        eprintln!("intern-policy request managed");
+        self.intern_candidate(InternCandidate::Managed(string))
+    }
+
+    #[inline]
+    fn intern_candidate(&mut self, candidate: InternCandidate<'_>) -> RefString {
+        const PLANS: &[u8; 16] = include_bytes!(concat!(env!("OUT_DIR"), "/string_intern.bin"));
+        let (text, hash, flags) = match &candidate {
+            InternCandidate::Owned(s) => (s.as_str(), ObjString::hash(s), 0),
+            InternCandidate::Borrowed(s) => (*s, ObjString::hash(s), 0),
+            InternCandidate::Managed(s) => {
+                let data = s.as_ref();
+                let young = s.header.generation.get() & GEN_YOUNG != 0;
+                let foreign = s.header.flag(FLAG_XHEAP) || !self.owns_slot(Object::String(*s).addr());
+                (&*data.data, data.hash_code(), 2 | ((young as usize) << 2) | ((foreign as usize) << 3))
+            }
+        };
+        let existing = self.strings.find(text, hash);
+        let facts = flags | existing.is_some() as usize;
+        #[cfg(feature = "string-audit")]
+        eprintln!("intern-policy plan {facts} {}", PLANS[facts]);
+        match PLANS[facts] {
+            1 => {
+                #[cfg(feature = "string-audit")]
+                eprintln!("intern-policy reuse");
+                existing.expect("checked intern hit")
+            }
+            2 => {
+                let owned = match candidate {
+                    InternCandidate::Owned(s) => s,
+                    _ => text.to_owned(),
+                };
+                self.intern_new(owned, hash)
+            }
+            3 => {
+                let InternCandidate::Managed(s) = candidate else { unreachable!() };
+                s.as_ref().mark_interned();
+                self.strings.insert(s, ());
+                #[cfg(feature = "string-audit")]
+                eprintln!("intern-policy attach");
+                s
+            }
+            _ => unreachable!(),
         }
-        // A young string's slot goes back to its bump chunk's free list;
-        // the table keeps an old copy instead. So does one other threads'
-        // heaps may name: its own heap frees it, and the table must not
-        // outlive it (B2.3).
-        if string.header.generation.get() & GEN_YOUNG != 0 || string.header.flag(FLAG_XHEAP) {
-            let hash = data.hash_code();
-            return self.intern_new(data.data.to_string(), hash);
-        }
-        data.mark_interned();
-        self.strings.insert(string, ());
-        string
     }
 
     fn intern_new(&mut self, data: String, hash: u32) -> RefString {
@@ -950,6 +1106,8 @@ impl Heap {
         let (_, s) = self.alloc_unlocked_in(obj_string, Object::String, false);
         s.as_ref().mark_interned();
         self.strings.insert(s, ());
+        #[cfg(feature = "string-audit")]
+        eprintln!("intern-policy create");
         s
     }
 
@@ -1213,7 +1371,7 @@ impl Heap {
             (count != COUNT_IMMORTAL && count > owned).then(|| {
                 format!(
                     "{} at {:#x} was freed while something else owns it (count {count}, {owned} owners freed with it)",
-                    rc::kind_name(*obj),
+                    counting::rc::kind_name(*obj),
                     obj.addr()
                 )
             })
@@ -1223,6 +1381,14 @@ impl Heap {
     /// Whether `obj` is an object of a type with a `drop`.
     fn finalizer_object(&self, obj: Object) -> bool {
         !self.finalizer_types.is_empty() && Self::finalizer_type_of(obj).is_some_and(|t| self.has_finalizer(t))
+    }
+
+    /// Match the build-folded Coil key lazily. Ordinary objects need
+    /// no extra header load. Both release_action and cycle admission use it.
+    #[inline(always)]
+    pub(super) fn release_pending(&self, obj: Object) -> bool {
+        let [registered, claimed] = *include_bytes!(concat!(env!("OUT_DIR"), "/release_pending.bin"));
+        u8::from(self.finalizer_object(obj)) == registered && u8::from(obj.is_finalized()) == claimed
     }
 
     /// Whether `obj` has a `drop` that has not run yet.
@@ -1258,8 +1424,20 @@ impl Heap {
     /// itself never refuses an allocation; the runtime checks
     /// [`Self::over_byte_cap`] at its GC safepoints.
     pub fn set_byte_cap(&mut self, cap: usize) {
-        self.byte_cap = cap;
-        self.gc_next_threshold = self.gc_next_threshold.min(cap);
+        self.host_cap = cap;
+        self.byte_cap = cap.min(Self::option_or(self.options.capacity, usize::MAX));
+        self.gc_next_threshold = self.gc_next_threshold.min(self.byte_cap);
+    }
+
+    fn option_or(value: u64, default: usize) -> usize {
+        if value == 0 { default } else { usize::try_from(value).unwrap_or(usize::MAX) }
+    }
+
+    /// Apply program defaults without relaxing a host-imposed cap.
+    pub fn set_memory_options(&mut self, options: common::MemoryOptions) {
+        self.options = options;
+        self.gc_next_threshold = Self::option_or(options.gc_threshold, GC_NEXT_THRESHOLD);
+        self.set_byte_cap(self.host_cap);
     }
 
     /// Whether this heap, whose job is done, can be taken over whole by
@@ -1273,15 +1451,19 @@ impl Heap {
     /// is shared or copied instead. Call [`Self::promote_young`] first.
     pub(crate) fn adoptable(&self) -> bool {
         self.shares_objects()
+            // Under a strategy that frees nothing before its heap ends, the
+            // job's garbage would come along: its result is copied out and
+            // its heap goes.
+            && crate::memory::capabilities(self.memory).frees
             && self.xlive() == 0
             && !self.slab.remote_frees_due()
             && !self.slab.has_young_chunks()
             && self.slab.bumps_clear()
             && self.weaks.is_empty()
             && self.finalizable.is_empty()
-            && self.rc_due.is_empty()
-            && self.rc_pending.borrow().is_empty()
-            && self.leak_exempt.is_empty()
+            && self.counting.due.is_empty()
+            && self.counting.pending.borrow().is_empty()
+            && self.counting.leak_exempt.is_empty()
             && self.counts.alloc_bytes.saturating_mul(ADOPT_DENSITY) >= self.slab.resident_bytes()
     }
 
@@ -1294,7 +1476,7 @@ impl Heap {
         // What the job heaps it took over mapped goes back for new job
         // heaps once it is empty, instead of staying here while they map
         // fresh chunks.
-        if self.adopted_chunks >= ADOPTED_GIVE_BACK {
+        if self.adopted_chunks >= Slab::return_interval() {
             self.slab.give_back_empty_chunks(self.adopted_chunks);
             self.adopted_chunks = 0;
         }
@@ -1310,11 +1492,62 @@ impl Heap {
     pub(crate) fn emptied(&self) -> Self {
         let mut heap = Self::default();
         heap.set_nursery(self.nursery);
-        heap.set_byte_cap(self.byte_cap);
-        heap.rc_on = self.rc_on;
-        heap.rc_frees = self.rc_frees;
-        heap.sync_free_gate();
+        heap.set_memory_options(self.options);
+        heap.set_byte_cap(self.host_cap);
+        heap.memory = self.memory;
+        heap.counting.on = self.counting.on;
+        heap.counting.frees = self.counting.frees;
+        heap.counting.resources_only = self.counting.resources_only;
+        heap.counting.born_header = self.counting.born_header;
+        if let Some(code) = self.slab.code() {
+            heap.set_strategy(code);
+        }
+        heap.sync_inline_gate();
         heap
+    }
+
+    pub(crate) fn slab_code(&self) -> Option<&std::sync::Arc<crate::native::NativeCode>> {
+        self.slab.code()
+    }
+
+    /// Take young slots from the program's strategy's compiled entries
+    /// ([`crate::native::NativeCode::strategy`]) or the embedded Coil slab.
+    pub fn set_strategy(&mut self, code: &std::sync::Arc<crate::native::NativeCode>) {
+        self.slab.set_code(code);
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        self.sync_inline_gate();
+        let table = code.strategy();
+        self.strategy = table;
+        if (table.alloc.is_some() || table.refill.is_some()) && self.strategy_ctx.is_empty() {
+            self.strategy_ctx = vec![0u64; crate::native::STRATEGY_CTX_WORDS].into_boxed_slice();
+        }
+    }
+
+    /// The strategy context's words for a call on this heap: its counters
+    /// and cursors (the cursors move as classes are made).
+    fn strategy_ctx_ptr(&mut self) -> *mut u64 {
+        let (counts, bumps) = self.inline_alloc_ptrs();
+        let ctx = &mut self.strategy_ctx;
+        ctx[crate::native::STRATEGY_COUNTS] = counts as u64;
+        ctx[crate::native::STRATEGY_BUMPS] = bumps as u64;
+        ctx.as_mut_ptr()
+    }
+
+    /// A young slot of `layout` from the strategy's `alloc`, which counts
+    /// it as one live object; `None` when it has none to give (no strategy
+    /// code, a class native code does not bump, its gate shut or its chunk
+    /// spent).
+    #[inline]
+    fn strategy_young_slot(&mut self, layout: Layout) -> Option<NonNull<u8>> {
+        let f = self.strategy.alloc?;
+        let (slot, _) = super::slab::slot_dims(layout);
+        let class = self.slab.young_cursor(super::slab::Slab::class_of(layout))?;
+        // The hook reads the counters and cursors only.
+        let ctx = self.strategy_ctx_ptr();
+        // SAFETY: the backend's entry for this ABI; the context names this
+        // heap's counters and cursors, which outlive the call.
+        let p = unsafe { f.call(ctx, class as u64, slot as u64) };
+        NonNull::new(p as usize as *mut u8)
     }
 
     /// The cap from [`Self::set_byte_cap`].
@@ -1355,8 +1588,11 @@ impl Heap {
     pub fn release_chunks_if_due(&mut self) -> usize {
         let live = self.counts.alloc_bytes;
         let resident = self.slab.resident_bytes();
-        let moved = resident >= self.release_resident + RELEASE_SLACK || live + RELEASE_SLACK <= self.release_live;
-        if resident <= live.saturating_mul(2) + RELEASE_SLACK || !moved {
+        let snapshot = [resident as u64, live as u64, self.release_resident as u64, self.release_live as u64];
+        let due = self.strategy.release_due
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::release_due));
+        // SAFETY: the trusted hook only reads the four byte counts.
+        if unsafe { due.call(std::ptr::null(), snapshot.as_ptr() as u64, RELEASE_SLACK as u64) } == 0 {
             return 0;
         }
         let bytes = self.slab.release_empty_chunks();
@@ -1375,18 +1611,40 @@ impl Heap {
     /// A `drop` (or a generator's close) waits for the next safepoint.
     #[inline]
     pub fn drops_due(&self) -> bool {
-        !self.rc_due.is_empty()
+        !self.counting.due.is_empty()
     }
 
     pub fn safepoint_due(&self) -> bool {
-        !self.rc_due.is_empty() || self.cycles_due() || self.over_byte_cap() || self.slab.remote_frees_due() || super::orphans_due()
+        !self.counting.due.is_empty() || self.cycles_due() || self.over_byte_cap() || self.slab.remote_frees_due() || super::orphans_due()
     }
 
-    /// The heap grew past its threshold since the last cycle collection:
-    /// run the cycle collector.
+    /// The heap grew past its threshold since the last collection, under a
+    /// strategy that collects ([`common::MemoryStrategy::collects`]): run
+    /// its collector.
     #[inline]
     pub fn cycles_due(&self) -> bool {
-        cfg!(feature = "rc-check") || (self.auto_cycles && self.counts.alloc_bytes > self.gc_next_threshold)
+        // The strategy last: past the threshold is rare, so the check a
+        // safepoint makes stays one compare.
+        (self.rc_check_due() || (self.auto_cycles && self.counts.alloc_bytes > self.gc_next_threshold)) && crate::memory::capabilities(self.memory).collects
+    }
+
+    /// The `rc-check` build collects at every safepoint, and the tracing
+    /// collector once its heap has grown by [`RC_CHECK_TRACE_BYTES`] since
+    /// its last trace: each trace reads the running thread's stacks, which in
+    /// a program of many threads costs a hundred times what the cycle
+    /// collector's pass does.
+    #[inline(always)]
+    fn rc_check_due(&self) -> bool {
+        #[cfg(feature = "rc-check")]
+        {
+            if !crate::memory::capabilities(self.memory).traces {
+                return true;
+            }
+            let next = if self.counting.cycle_runs == 0 { RC_CHECK_TRACE_BYTES } else { self.gc_next_threshold };
+            self.counts.alloc_bytes > next
+        }
+        #[cfg(not(feature = "rc-check"))]
+        false
     }
 
     /// Whether allocation pressure runs the cycle collector
@@ -1403,7 +1661,7 @@ impl Heap {
 
     /// Cycle collections run on this heap.
     pub fn cycle_runs(&self) -> u64 {
-        self.cycle_runs
+        self.counting.cycle_runs
     }
 
     /// Whether a `#[realtime]` call is running on this heap's thread.
@@ -1424,7 +1682,7 @@ impl Heap {
     /// What [`crate::realtime`] compares across a call: objects allocated
     /// through the runtime, live objects, array grows, cycle collections.
     pub fn watch_counts(&self) -> (u64, usize, u64, u64) {
-        (self.runtime_allocs, self.counts.live_count, self.array_grows, self.cycle_runs)
+        (self.runtime_allocs, self.counts.live_count, self.array_grows, self.counting.cycle_runs)
     }
 
     /// Allocate instances, enums, boxes, tuples, arrays and closures in the
@@ -1443,6 +1701,30 @@ impl Heap {
     #[cfg(test)]
     pub fn set_gc_threshold_for_test(&mut self, bytes: usize) {
         self.gc_next_threshold = bytes;
+    }
+
+    /// Set what the threshold after a collection depends on (test helper).
+    #[cfg(test)]
+    pub(crate) fn set_threshold_inputs_for_test(&mut self, alloc_bytes: usize, options: common::MemoryOptions, byte_cap: usize) {
+        self.counts.alloc_bytes = alloc_bytes;
+        self.options = options;
+        self.byte_cap = byte_cap;
+    }
+
+    /// The threshold the next [`Self::cycles_due`] check compares against
+    /// (test helper).
+    #[cfg(test)]
+    pub(crate) fn gc_threshold_for_test(&self) -> usize {
+        self.gc_next_threshold
+    }
+
+    /// What `cycles_ran` computed in Rust before `mem_slab::next_threshold`
+    /// took it over: the oracle the parity tests hold the Coil hook to.
+    #[cfg(test)]
+    pub(crate) fn rust_threshold_for_test(alloc_bytes: usize, options: common::MemoryOptions, byte_cap: usize) -> usize {
+        let growth = Self::option_or(options.growth_factor, GC_GROWTH_FACTOR).max(2);
+        let floor = Self::option_or(options.gc_threshold, GC_NEXT_THRESHOLD);
+        alloc_bytes.saturating_mul(growth).max(floor).min(byte_cap)
     }
 
     /// Count an array's storage change (see [`ObjArray::take_resize`]).
@@ -1654,17 +1936,58 @@ impl Heap {
 
     /// Install the program's per-class field word kinds.
     pub fn set_class_word_kinds(&mut self, table: std::sync::Arc<Vec<Box<[u8]>>>) {
-        self.class_leaf = table
+        self.class_layout = table
             .iter()
-            .map(|row| row.iter().take_while(|&&k| matches!(k, common::WORD_SCALAR | common::WORD_BYTE)).count() as u32)
+            .enumerate()
+            .map(|(index, row)| ClassLayout::new(index, row))
             .collect();
         self.class_kinds = table;
+        self.sync_class_plain();
+    }
+
+    /// Rebuild [`Self::class_plain`] from the class rows and the finalizer
+    /// types.
+    fn sync_class_plain(&mut self) {
+        const _: () = assert!(INSTANCE_WIDE_FIELDS <= 8 && INSTANCE_INLINE_FIELDS == ENUM_INLINE_ARITY);
+        let (plain, wide): (Vec<u32>, Vec<u32>) = self
+            .class_kinds
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let type_id = if index % 2 == 1 { common::RECORD_TYPE_ID_BASE + (index / 2) as u32 } else { (index / 2) as u32 };
+                if row.is_empty() || type_id == 0 || row.len() > INSTANCE_WIDE_FIELDS || self.has_finalizer(type_id) {
+                    return (0, 0);
+                }
+                let mut packed = 0u32;
+                for (i, &k) in row.iter().enumerate() {
+                    if !matches!(k, common::WORD_SCALAR | common::WORD_BYTE | common::WORD_POINTER) {
+                        return (0, 0);
+                    }
+                    packed |= u32::from(k) << (2 * i);
+                }
+                if row.len() <= INSTANCE_INLINE_FIELDS {
+                    (packed, 0)
+                } else if self.never_copied(type_id) {
+                    (0, 0)
+                } else {
+                    (0, packed | ((row.len() as u32) << 16))
+                }
+            })
+            .unzip();
+        self.class_wide = wide;
+        self.class_wide_at = self.class_wide.as_ptr() as u64;
+        self.class_plain = plain;
+        self.class_plain_at = self.class_plain.as_ptr() as u64;
+        self.class_plain_len = self.class_plain.len() as u64;
+        // Both the registered type set and the class table refresh here.
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        self.sync_inline_gate();
     }
 
     /// True when an instance of `type_id` with `n` slots holds numbers only.
     #[inline]
     pub fn class_leaf(&self, type_id: u32, n: usize) -> bool {
-        self.class_leaf.get(common::type_kinds_index(type_id)).is_some_and(|&p| n <= p as usize)
+        self.class_layout.get(common::type_kinds_index(type_id)).is_some_and(|layout| n <= layout.scalar_prefix())
     }
 
     /// True when `type_id`'s row has a tagged slot ([`common::WORD_TAGGED`]).
@@ -1899,7 +2222,7 @@ impl Drop for Heap {
     fn drop(&mut self) {
         // Drop payloads in place; the slab (and its free lists) goes away
         // next, so slots are not returned and nothing is collected first.
-        if rc::rc_leaks_shown() {
+        if counting::rc::rc_leaks_shown() {
             self.report_leaks();
         }
         let mut cur = super::slab::SlotCursor::default();
@@ -2472,6 +2795,7 @@ impl Object {
 }
 
 impl GcSized for Object {
+    const BORN: Born = Born::Decide;
     fn size(&self) -> usize {
         each_kind!(self, r => r.size())
     }
@@ -2647,6 +2971,7 @@ impl ObjInstance {
 }
 
 impl GcSized for ObjInstance {
+    const BORN: Born = Born::Decide;
     const NURSERY: bool = true;
 
     fn finalizer_type_id(&self) -> Option<u32> {
@@ -2722,7 +3047,7 @@ impl Drop for EnumPayload {
             && cap != 0
         {
             // SAFETY: an owned spill is a `Vec`'s parts ([`Self::from_vec`]).
-            drop(unsafe { Vec::from_raw_parts(ptr.as_ptr(), len, cap) });
+            drop(unsafe { RawBuf::from_raw_parts_in(ptr.as_ptr(), len, cap, super::ByteAllocator) });
         }
     }
 }
@@ -2812,7 +3137,7 @@ impl EnumPayload {
 
     /// Own `words` as a spill.
     fn spill(words: Vec<Value>) -> Self {
-        let mut words = std::mem::ManuallyDrop::new(words);
+        let mut words = std::mem::ManuallyDrop::new(rawbuf::from_vec(words));
         let (len, cap) = (words.len(), words.capacity());
         // SAFETY: a `Vec`'s pointer is never null.
         let ptr = unsafe { NonNull::new_unchecked(words.as_mut_ptr()) };
@@ -2915,7 +3240,7 @@ impl EnumPayload {
             // SAFETY: the caller's; an owned spill is a `Vec`'s parts.
             unsafe {
                 ptr::copy_nonoverlapping(ptr.as_ptr(), tail.as_ptr(), *len);
-                drop(Vec::from_raw_parts(ptr.as_ptr(), 0, *cap));
+                drop(RawBuf::from_raw_parts_in(ptr.as_ptr(), 0, *cap, super::ByteAllocator));
             }
             *ptr = tail;
             *cap = 0;
@@ -2988,6 +3313,7 @@ impl ObjEnum {
 }
 
 impl GcSized for ObjEnum {
+    const BORN: Born = Born::fixed(RESOURCE_BIRTH[2]);
     const NURSERY: bool = true;
 
     fn finalizer_type_id(&self) -> Option<u32> {
@@ -3078,6 +3404,7 @@ impl ObjString {
 }
 
 impl GcSized for ObjString {
+    const BORN: Born = Born::fixed(RESOURCE_BIRTH[0]);
     const HOLDS_REFS: bool = false;
     /// Bump-allocated, and freed onto its class's intrusive free list,
     /// which native code pops and pushes too (an interned string is old:
@@ -3095,6 +3422,50 @@ impl From<&str> for ObjString {
     }
 }
 
+use super::{RawBuf, rawbuf};
+
+/// Size a managed vector in physical elements. The caller retains the
+/// original allocator and publishes no length change until growth succeeds.
+#[inline]
+fn growth_extra<T>(buf: &RawBuf<T>, extra: usize, word_push: bool) -> Option<usize> {
+    unsafe extern "C" {
+        fn coil_bootstrap_rc_vector_capacity(ctx: *const u64, current: u64, request: i64) -> u64;
+    }
+    let need = buf.len().checked_add(extra)?;
+    let required = i64::try_from(need).ok()?;
+    let request = if word_push { 0 } else if size_of::<T>() == 1 { -required } else { required };
+    // SAFETY: a private, pure scalar function. The capacity is bounded
+    // by the live allocation and no pointer or allocator crosses the call.
+    let cap = unsafe { coil_bootstrap_rc_vector_capacity(std::ptr::null(), buf.capacity() as u64, request) };
+    let cap = usize::try_from(cap).ok()?;
+    if cap < need || cap > isize::MAX as usize / size_of::<T>() {
+        return None;
+    }
+    Some(cap - buf.len())
+}
+
+#[cold]
+#[inline(never)]
+fn grow_elements<T>(buf: &mut RawBuf<T>, extra: usize, word_push: bool) {
+    let grow = growth_extra(buf, extra, word_push).expect("vector capacity overflow");
+    buf.reserve_exact(grow);
+}
+
+#[inline]
+pub(crate) fn reserve_elements<T>(buf: &mut RawBuf<T>, extra: usize) {
+    if extra > buf.capacity() - buf.len() {
+        grow_elements(buf, extra, false);
+    }
+}
+
+#[inline]
+fn push_element<T>(buf: &mut RawBuf<T>, value: T, word_push: bool) {
+    if let Err(value) = buf.push_within_capacity(value) {
+        grow_elements(buf, 1, word_push);
+        assert!(buf.push_within_capacity(value).is_ok(), "missing reserved vector slot");
+    }
+}
+
 /// Element storage of an [`ObjArray`].
 ///
 /// `Bytes` holds one byte per element and is lossless: it only ever holds
@@ -3105,26 +3476,23 @@ impl From<&str> for ObjString {
 /// space optimisation and never depends on the static element type.
 /// `repr(u8)`: the discriminant is the first byte, so native code tells
 /// word storage apart in place ([`array_slots`]).
-/// The element capacity a word array's first growth by a push takes.
-const SMALL_ARRAY_GROWTH: usize = 8;
-
 #[repr(u8)]
 enum ArrayData {
     /// One word per element.
-    Words(Vec<Value>),
-    Bytes(Vec<u8>),
+    Words(RawBuf<Value>),
+    Bytes(RawBuf<u8>),
     /// `k` words per element, element `i` at `words[i * k..][..k]`: a
     /// `Vec` of a two-word type (`Option<int>`, `(int, float)`) keeps
     /// both words in place (`MakeArrayK` stamps it from the element
     /// layout). One-word reads and writes refuse it: only the lane API
     /// below and code that knows the stride touch it.
     /// `k` is [`ObjArray::stride`].
-    Lanes { words: Vec<Value> },
+    Lanes { words: RawBuf<Value> },
     /// One `f32` per element (a `Vec<float32>`, stamped
     /// [`common::WORD_F32`]). Lossless like `Bytes`: it holds only words
     /// that are a double whose value an `f32` holds exactly (every
     /// `float32`), and a read widens the single back to that same word.
-    Singles(Vec<f32>),
+    Singles(RawBuf<f32>),
 }
 
 /// `coil_native_view`'s state for a view (`0`: no view): loads and
@@ -3321,11 +3689,17 @@ pub struct StringSlots {
 #[must_use]
 pub fn string_slots() -> StringSlots {
     static SLOTS: std::sync::OnceLock<StringSlots> = std::sync::OnceLock::new();
+    if let Some(slots) = SLOTS.get() {
+        return *slots;
+    }
+    // Obtain the checked byte-vector offsets before entering the string
+    // initializer. No allocator or strategy callback runs inside it.
+    let bytes = byte_array_layout();
     *SLOTS.get_or_init(|| {
         let header = GcHeader::new();
         let kind_at = (header.kind.as_ptr() as usize - std::ptr::from_ref(&header) as usize) as u32;
         let d = (std::mem::offset_of!(GcData<ObjString>, data) + std::mem::offset_of!(ObjString, data)) as u32;
-        let v = super::strbuf::view_layout();
+        let v = super::strbuf::view_layout(bytes.words);
         StringSlots {
             kind_at,
             kind: KIND_STRING,
@@ -3356,7 +3730,7 @@ pub const STRING_HASH_SET_BIT: u32 = HASH_SET.trailing_zeros();
 
 /// Where a `Vec`'s pointer, length and capacity words sit, as offsets from
 /// `base`, probed from `v` (its length differs from its capacity).
-fn vec_slots<T>(base: *const u8, v: &Vec<T>) -> [u32; 3] {
+fn vec_slots<T>(base: *const u8, v: &RawBuf<T>) -> [u32; 3] {
     // SAFETY: a `Vec` is three words, its capacity, pointer and length in
     // some order.
     let words: [usize; 3] = unsafe { std::mem::transmute_copy(v) };
@@ -3365,6 +3739,39 @@ fn vec_slots<T>(base: *const u8, v: &Vec<T>) -> [u32; 3] {
     assert!(v.len() != v.capacity() && ptr != len && ptr != cap);
     let at = std::ptr::from_ref(v) as usize - base as usize;
     [ptr, len, cap].map(|i| at as u32 + i * std::mem::size_of::<usize>() as u32)
+}
+
+/// The byte array and OwnedText contain exactly the same RawBuf<u8>.
+/// Keep the vector-relative offsets, independent of the containing tag.
+#[derive(Clone, Copy)]
+struct ByteArrayLayout {
+    tag: u8,
+    field: u32,
+    words: [u32; 3],
+}
+
+fn byte_array_layout() -> ByteArrayLayout {
+    static LAYOUT: std::sync::OnceLock<ByteArrayLayout> = std::sync::OnceLock::new();
+    if let Some(layout) = LAYOUT.get() {
+        return *layout;
+    }
+    // Publish only the facts. Do not hold an initializer lock across the
+    // existing real array probe, which can call a bound byte allocator.
+    let mut bytes = Vec::with_capacity(5);
+    bytes.push(1u8);
+    let b = ObjArray::from_bytes(bytes);
+    let ArrayData::Bytes(bv) = &b.data else { unreachable!("an array from bytes holds bytes") };
+    let base = std::ptr::from_ref(bv).cast::<u8>();
+    let layout = ByteArrayLayout {
+        // SAFETY: ArrayData is repr(u8), with the tag at byte zero.
+        tag: unsafe { *std::ptr::from_ref(&b.data).cast::<u8>() },
+        field: (base as usize - std::ptr::from_ref(&b) as usize) as u32,
+        words: vec_slots(base, bv),
+    };
+    #[cfg(feature = "string-audit")]
+    // SAFETY: bv holds a nonempty byte allocation from ByteAllocator.
+    unsafe { rawbuf::audit_string(bv.as_ptr(), "array-probe") };
+    *LAYOUT.get_or_init(|| layout)
 }
 
 /// The [`ArraySlots`] of this build.
@@ -3380,11 +3787,8 @@ pub fn array_slots() -> ArraySlots {
     let base = std::ptr::from_ref(&a).cast::<u8>();
     let ArrayData::Words(v) = &a.data else { unreachable!("a new array holds words") };
     let [ptr_at, len_at, cap_at] = vec_slots(base, v).map(|o| data + o);
-    let mut bytes = Vec::with_capacity(5);
-    bytes.push(1u8);
-    let b = ObjArray::from_bytes(bytes);
-    let ArrayData::Bytes(bv) = &b.data else { unreachable!("an array from bytes holds bytes") };
-    let [bytes_ptr_at, bytes_len_at, bytes_cap_at] = vec_slots(std::ptr::from_ref(&b).cast(), bv).map(|o| data + o);
+    let bytes = byte_array_layout();
+    let [bytes_ptr_at, bytes_len_at, bytes_cap_at] = bytes.words.map(|o| data + bytes.field + o);
     let mut singles = Vec::with_capacity(5);
     singles.push(1.0f32);
     let s = ObjArray::from_singles(singles);
@@ -3398,7 +3802,7 @@ pub fn array_slots() -> ArraySlots {
         ptr_at,
         len_at,
         cap_at,
-        bytes_tag: tag_of(&b),
+        bytes_tag: bytes.tag,
         bytes_ptr_at,
         bytes_len_at,
         bytes_cap_at,
@@ -3415,6 +3819,10 @@ pub fn array_slots() -> ArraySlots {
 impl ObjArray {
     /// Conservative: any element may be a reference.
     pub fn new(elements: Vec<Value>) -> Self {
+        Self::from_raw_words(rawbuf::from_vec(elements))
+    }
+
+    pub(crate) fn from_raw_words(elements: RawBuf<Value>) -> Self {
         let may_hold_refs = !elements.is_empty();
         Self {
             accounted: elements.capacity() * mem::size_of::<Value>(),
@@ -3431,7 +3839,7 @@ impl ObjArray {
         let may_hold_refs = elements.iter().any(|v| heap.may_be_ref(*v));
         Self {
             accounted: elements.capacity() * mem::size_of::<Value>(),
-            data: ArrayData::Words(elements),
+            data: ArrayData::Words(rawbuf::from_vec(elements)),
             may_hold_refs,
             elem_kind: common::WORD_UNKNOWN,
             stride: 1,
@@ -3449,7 +3857,7 @@ impl ObjArray {
     pub fn with_capacity(n: usize) -> Self {
         Self {
             accounted: n * mem::size_of::<Value>(),
-            data: ArrayData::Words(Vec::with_capacity(n)),
+            data: ArrayData::Words(rawbuf::with_capacity(n)),
             may_hold_refs: false,
             elem_kind: common::WORD_UNKNOWN,
             stride: 1,
@@ -3461,7 +3869,7 @@ impl ObjArray {
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self {
             accounted: bytes.capacity(),
-            data: ArrayData::Bytes(bytes),
+            data: ArrayData::Bytes(rawbuf::from_vec(bytes)),
             may_hold_refs: false,
             elem_kind: common::WORD_UNKNOWN,
             stride: 1,
@@ -3473,7 +3881,7 @@ impl ObjArray {
     pub fn from_singles(singles: Vec<f32>) -> Self {
         Self {
             accounted: singles.capacity() * mem::size_of::<f32>(),
-            data: ArrayData::Singles(singles),
+            data: ArrayData::Singles(rawbuf::from_vec(singles)),
             may_hold_refs: false,
             elem_kind: common::WORD_SCALAR,
             stride: 1,
@@ -3487,7 +3895,7 @@ impl ObjArray {
         assert!(k >= 2, "a lane array has two or more words per element");
         Self {
             accounted: n * k * mem::size_of::<Value>(),
-            data: ArrayData::Lanes { words: Vec::with_capacity(n * k) },
+            data: ArrayData::Lanes { words: rawbuf::with_capacity(n * k) },
             may_hold_refs: tag_mask != 0,
             elem_kind: common::WORD_UNKNOWN,
             stride: Self::stride_of(k),
@@ -3501,7 +3909,7 @@ impl ObjArray {
         Self {
             accounted: words.capacity() * mem::size_of::<Value>(),
             may_hold_refs: tag_mask != 0 && !words.is_empty(),
-            data: ArrayData::Lanes { words },
+            data: ArrayData::Lanes { words: rawbuf::from_vec(words) },
             elem_kind: common::WORD_UNKNOWN,
             stride: Self::stride_of(k),
             tag_mask,
@@ -3520,7 +3928,7 @@ impl ObjArray {
     pub fn lanes_into_words(&mut self, boxes: Vec<Value>) {
         debug_assert_eq!(boxes.len(), self.len(), "a box per element");
         self.may_hold_refs = !boxes.is_empty();
-        self.data = ArrayData::Words(boxes);
+        self.data = ArrayData::Words(rawbuf::from_vec(boxes));
         self.stride = 1;
         self.elem_kind = common::WORD_POINTER;
         self.tag_mask = 0;
@@ -3587,6 +3995,7 @@ impl ObjArray {
             panic!("push_lanes on an array of one-word elements");
         };
         debug_assert_eq!(lanes.len(), *k);
+        reserve_elements(words, lanes.len());
         words.extend_from_slice(lanes);
         if mask != 0 {
             self.note();
@@ -3617,6 +4026,7 @@ impl ObjArray {
             panic!("insert_lanes on an array of one-word elements");
         };
         let at = i * *k;
+        reserve_elements(words, lanes.len());
         words.splice(at..at, lanes.iter().copied());
         if mask != 0 {
             self.note();
@@ -3719,7 +4129,7 @@ impl ObjArray {
         let ArrayData::Words(words) = &self.data else {
             return;
         };
-        let mut singles = Vec::with_capacity(words.capacity());
+        let mut singles = rawbuf::with_capacity(words.capacity());
         for v in words {
             match single_of(*v) {
                 Some(s) => singles.push(s),
@@ -3742,11 +4152,21 @@ impl ObjArray {
     /// `f32` storage for in-place writes of singles (no unpack, no new
     /// references).
     #[inline]
-    pub fn singles_mut(&mut self) -> Option<&mut Vec<f32>> {
+    pub fn singles_mut(&mut self) -> Option<&mut RawBuf<f32>> {
         match &mut self.data {
             ArrayData::Singles(s) => Some(s),
             _ => None,
         }
+    }
+
+    /// Positive proof of a fixed-width scalar word layout. A negative
+    /// reference hint alone would also admit empty or untyped storage.
+    #[inline]
+    pub(crate) fn is_scalar_words(&self) -> bool {
+        matches!(self.data, ArrayData::Words(_))
+            && self.stride == 1
+            && self.tag_mask == 0
+            && self.elem_kind == common::WORD_SCALAR
     }
 
     /// True when elements are stored one byte each.
@@ -3760,7 +4180,7 @@ impl ObjArray {
         let ArrayData::Words(words) = &self.data else {
             return;
         };
-        let mut bytes = Vec::with_capacity(words.capacity());
+        let mut bytes = rawbuf::with_capacity(words.capacity());
         for v in words {
             match byte_of(*v) {
                 Some(b) => bytes.push(b),
@@ -3777,12 +4197,12 @@ impl ObjArray {
     fn unpack(&mut self) {
         match &self.data {
             ArrayData::Bytes(bytes) => {
-                let mut words = Vec::with_capacity(bytes.capacity());
+                let mut words = rawbuf::with_capacity(bytes.capacity());
                 words.extend(bytes.iter().map(|b| word_of(*b)));
                 self.data = ArrayData::Words(words);
             }
             ArrayData::Singles(singles) => {
-                let mut words = Vec::with_capacity(singles.capacity());
+                let mut words = rawbuf::with_capacity(singles.capacity());
                 words.extend(singles.iter().map(|s| word_of_single(*s)));
                 self.data = ArrayData::Words(words);
             }
@@ -3792,7 +4212,7 @@ impl ObjArray {
 
     /// Word storage, unpacking first when needed.
     #[inline]
-    fn words_vec(&mut self) -> &mut Vec<Value> {
+    fn words_vec(&mut self) -> &mut RawBuf<Value> {
         if let ArrayData::Bytes(_) | ArrayData::Singles(_) = self.data {
             self.unpack();
         }
@@ -3823,7 +4243,7 @@ impl ObjArray {
 
     /// Packed bytes for in-place byte writes (no unpack, no new references).
     #[inline]
-    pub fn bytes_mut(&mut self) -> Option<&mut Vec<u8>> {
+    pub fn bytes_mut(&mut self) -> Option<&mut RawBuf<u8>> {
         match &mut self.data {
             ArrayData::Words(..) | ArrayData::Singles(_) | ArrayData::Lanes { .. } => None,
             ArrayData::Bytes(b) => Some(b),
@@ -3845,21 +4265,24 @@ impl ObjArray {
     /// with the same element kind (the same words, so a pointer kind still
     /// holds).
     pub fn copy(&self) -> Self {
-        let k = &usize::from(self.stride);
-        let mut copy = match &self.data {
-            ArrayData::Words(w) => Self::new(w.clone()),
-            ArrayData::Bytes(b) => Self::from_bytes(b.clone()),
-            ArrayData::Singles(s) => Self::from_singles(s.clone()),
-            ArrayData::Lanes { words } => Self::from_lanes(words.clone(), *k, self.tag_mask),
+        let data = match &self.data {
+            ArrayData::Words(w) => ArrayData::Words(w.clone()),
+            ArrayData::Bytes(b) => ArrayData::Bytes(b.clone()),
+            ArrayData::Singles(s) => ArrayData::Singles(s.clone()),
+            ArrayData::Lanes { words } => ArrayData::Lanes { words: words.clone() },
         };
-        copy.elem_kind = self.elem_kind;
+        let mut copy = Self {
+            data, may_hold_refs: self.may_hold_refs, elem_kind: self.elem_kind,
+            stride: self.stride, tag_mask: self.tag_mask, accounted: 0,
+        };
+        copy.accounted = copy.storage_bytes();
         copy
     }
 
     /// Copy of the elements as words.
     pub fn to_vec(&self) -> Vec<Value> {
         match &self.data {
-            ArrayData::Words(w) => w.clone(),
+            ArrayData::Words(w) => w.to_vec(),
             ArrayData::Bytes(b) => b.iter().map(|b| word_of(*b)).collect(),
             ArrayData::Singles(s) => s.iter().map(|s| word_of_single(*s)).collect(),
             ArrayData::Lanes { .. } => lane_misuse(),
@@ -4052,13 +4475,7 @@ impl ObjArray {
             if !self.may_hold_refs {
                 self.may_hold_refs = true;
             }
-            // A first growth to 8 words rather than `Vec`'s 4: most arrays
-            // built by pushing pass 4 elements, and each growth is a
-            // `realloc` and a copy.
-            if w.len() == w.capacity() && w.capacity() < SMALL_ARRAY_GROWTH {
-                w.reserve_exact(SMALL_ARRAY_GROWTH - w.len());
-            }
-            w.push(v);
+            push_element(w, v, true);
         } else {
             self.push_packed(v);
         }
@@ -4070,17 +4487,18 @@ impl ObjArray {
         if let ArrayData::Bytes(b) = &mut self.data
             && let Some(byte) = byte_of(v)
         {
-            b.push(byte);
+            push_element(b, byte, false);
             return;
         }
         if let ArrayData::Singles(s) = &mut self.data
             && let Some(single) = single_of(v)
         {
-            s.push(single);
+            push_element(s, single, false);
             return;
         }
         self.note();
-        self.words_vec().push(v);
+        let words = self.words_vec();
+        push_element(words, v, false);
     }
 
     /// How many words the elements take: one per element, `k` per element
@@ -4212,17 +4630,21 @@ impl ObjArray {
         if let ArrayData::Bytes(b) = &mut self.data
             && let Some(byte) = byte_of(v)
         {
+            reserve_elements(b, 1);
             b.insert(i, byte);
             return;
         }
         if let ArrayData::Singles(s) = &mut self.data
             && let Some(single) = single_of(v)
         {
+            reserve_elements(s, 1);
             s.insert(i, single);
             return;
         }
         self.note();
-        self.words_vec().insert(i, v);
+        let words = self.words_vec();
+        reserve_elements(words, 1);
+        words.insert(i, v);
     }
 
     /// Remove element `i` (caller checks `i < len`).
@@ -4275,6 +4697,7 @@ impl ObjArray {
     /// Append elements `lo..hi` of `src` (caller checks bounds; `src` is
     /// another array). Packed into packed is one copy.
     pub fn extend_from(&mut self, src: &Self, lo: usize, hi: usize) {
+        self.reserve(hi - lo);
         match (&mut self.data, &src.data) {
             (ArrayData::Bytes(out), ArrayData::Bytes(inp)) => out.extend_from_slice(&inp[lo..hi]),
             (ArrayData::Singles(out), ArrayData::Singles(inp)) => out.extend_from_slice(&inp[lo..hi]),
@@ -4293,7 +4716,6 @@ impl ObjArray {
             }
             (ArrayData::Lanes { .. }, _) | (_, ArrayData::Lanes { .. }) => lane_misuse(),
             _ => {
-                self.reserve(hi - lo);
                 for i in lo..hi {
                     self.push(src.get(i).expect("in bounds"));
                 }
@@ -4303,15 +4725,17 @@ impl ObjArray {
 
     /// Append `bytes`, each as an `int` element.
     pub fn extend_bytes(&mut self, bytes: &[u8]) {
-        match &mut self.data {
-            ArrayData::Bytes(out) => out.extend_from_slice(bytes),
-            ArrayData::Words(out) => out.extend(bytes.iter().map(|&b| Value::from(i64::from(b)))),
-            ArrayData::Singles(_) => {
-                self.note();
-                self.words_vec().extend(bytes.iter().map(|&b| Value::from(i64::from(b))));
-            }
-            ArrayData::Lanes { .. } => lane_misuse(),
+        if let ArrayData::Bytes(out) = &mut self.data {
+            reserve_elements(out, bytes.len());
+            out.extend_from_slice(bytes);
+            return;
         }
+        if matches!(self.data, ArrayData::Singles(_)) {
+            self.note();
+        }
+        let out = self.words_vec();
+        reserve_elements(out, bytes.len());
+        out.extend(bytes.iter().map(|&b| Value::from(i64::from(b))));
     }
 
     /// Push `v` `n` times.
@@ -4319,49 +4743,52 @@ impl ObjArray {
         if let ArrayData::Bytes(b) = &mut self.data
             && let Some(byte) = byte_of(v)
         {
+            reserve_elements(b, n);
             b.resize(b.len() + n, byte);
             return;
         }
         if let ArrayData::Singles(s) = &mut self.data
             && let Some(single) = single_of(v)
         {
+            reserve_elements(s, n);
             s.resize(s.len() + n, single);
             return;
         }
         self.note();
         let w = self.words_vec();
+        reserve_elements(w, n);
         w.resize(w.len() + n, v);
     }
 
     pub fn reserve(&mut self, extra: usize) {
         let k = &usize::from(self.stride);
         match &mut self.data {
-            ArrayData::Words(w) => w.reserve(extra),
-            ArrayData::Bytes(b) => b.reserve(extra),
-            ArrayData::Singles(s) => s.reserve(extra),
-            ArrayData::Lanes { words } => words.reserve(extra * *k),
+            ArrayData::Words(w) => reserve_elements(w, extra),
+            ArrayData::Bytes(b) => reserve_elements(b, extra),
+            ArrayData::Singles(s) => reserve_elements(s, extra),
+            ArrayData::Lanes { words } => reserve_elements(words, extra.checked_mul(*k).expect("lane capacity overflow")),
         }
     }
 
     /// The elements narrowed to bytes (`as u8`): one copy when packed.
     /// Packed bytes moved out, leaving the array empty
     /// ([`Self::restore_bytes`] puts them back); `None` for word storage.
-    pub fn take_bytes(&mut self) -> Option<Vec<u8>> {
+    pub fn take_bytes(&mut self) -> Option<RawBuf<u8>> {
         match &mut self.data {
             ArrayData::Words(..) | ArrayData::Singles(_) | ArrayData::Lanes { .. } => None,
-            ArrayData::Bytes(b) => Some(std::mem::take(b)),
+            ArrayData::Bytes(b) => Some(std::mem::replace(b, rawbuf::with_capacity(0))),
         }
     }
 
     /// Put back the bytes [`Self::take_bytes`] took.
-    pub fn restore_bytes(&mut self, bytes: Vec<u8>) {
+    pub fn restore_bytes(&mut self, bytes: RawBuf<u8>) {
         self.data = ArrayData::Bytes(bytes);
     }
 
     pub fn to_byte_vec(&self) -> Vec<u8> {
         match &self.data {
             ArrayData::Words(w) => w.iter().map(|v| v.as_int() as u8).collect(),
-            ArrayData::Bytes(b) => b.clone(),
+            ArrayData::Bytes(b) => b.to_vec(),
             ArrayData::Singles(s) => s.iter().map(|&s| word_of_single(s).as_int() as u8).collect(),
             ArrayData::Lanes { .. } => lane_misuse(),
         }
@@ -4400,7 +4827,7 @@ impl ObjArray {
     /// byte array and marks the array as possibly holding references
     /// (always safe).
     #[inline(always)]
-    pub fn words_mut(&mut self) -> &mut Vec<Value> {
+    pub fn words_mut(&mut self) -> &mut RawBuf<Value> {
         self.may_hold_refs = true;
         if let ArrayData::Bytes(_) | ArrayData::Singles(_) = self.data {
             self.unpack();
@@ -4463,8 +4890,8 @@ pub struct ObjCoroutine {
     /// Listed for a close by the collector: it suspended with a `defer`
     /// armed ([`Heap::note_closeable`]).
     pub closeable: bool,
-    /// Its body is native code, suspended on this fiber (`gen_fiber.rs`):
-    /// `saved_stack` then holds that frame's root words.
+    /// The suspended continuation, either a fiber or a heap-parked call.
+    /// Its frame retains its counts. Resume and close take it exactly once.
     pub native: Option<Box<crate::native::GenFiber>>,
     /// While it is suspended at a yield: where its frame's homes are and
     /// which of them own a count (`NativeCtx::gen_homes`), the words its
@@ -4658,6 +5085,7 @@ impl fmt::Display for ObjRwLock {
 }
 
 impl GcSized for ObjArray {
+    const BORN: Born = Born::fixed(RESOURCE_BIRTH[1]);
     const NURSERY: bool = true;
 
     fn size(&self) -> usize {
@@ -4686,6 +5114,7 @@ impl GcSized for ObjWeak {
 }
 
 impl GcSized for ObjFn {
+    const BORN: Born = Born::fixed(RESOURCE_BIRTH[3]);
     const NURSERY: bool = true;
 
     fn size(&self) -> usize {
@@ -4983,6 +5412,30 @@ pub trait GcSized: Sized {
     fn finalizer_type_id(&self) -> Option<u32> {
         None
     }
+    /// What count an object of this kind is born with under a strategy
+    /// that counts only resource objects (the arena).
+    const BORN: Born = Born::fixed(RESOURCE_BIRTH[6]);
+}
+
+// The fixed and type-erased paths share the build-folded Coil choices.
+const RESOURCE_BIRTH: [u8; 7] = *include_bytes!(concat!(env!("OUT_DIR"), "/resource_birth.bin"));
+
+impl Born {
+    const fn fixed(uncounted: u8) -> Self {
+        if uncounted == 0 { Self::Counted } else { Self::Uncounted }
+    }
+}
+
+/// [`GcSized::BORN`]: how the count an object is born with is chosen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Born {
+    /// A resource kind (a coroutine, a stream, a handle): counted.
+    Counted,
+    /// Never a resource: [`super::counting::CountingState::born_header`].
+    Uncounted,
+    /// Decided per object ([`Heap::born_uncounted`]): an instance, whose
+    /// class may have a `drop`, or an object of any kind.
+    Decide,
 }
 
 /// [`GcHeader::kind`] of the objects native code allocates inline, and of
@@ -4997,6 +5450,39 @@ pub const KIND_ARRAY: u8 = 6;
 pub(crate) const GEN_YOUNG: u8 = 1;
 
 
+/// The bits of a fresh [`GcHeader`] whose count is `count`, as the one
+/// word an allocation stores.
+#[inline(always)]
+pub(crate) const fn header_word(count: u32) -> u64 {
+    // SAFETY: `GcHeader` is `repr(C)`, one word of plain bytes and a u32.
+    unsafe { std::mem::transmute::<GcHeader, u64>(GcHeader::with_count(count)) }
+}
+
+/// [`header_word`] of an object the tracing collector frees: the immortal
+/// count, so no count change touches it, and [`TRACED`].
+pub(crate) const fn traced_header_word() -> u64 {
+    let header = GcHeader {
+        kind: Cell::new(0),
+        flags: Cell::new(0),
+        generation: Cell::new(0),
+        traced: Cell::new(TRACED),
+        count: AtomicU32::new(COUNT_IMMORTAL),
+    };
+    // SAFETY: as in [`header_word`].
+    unsafe { std::mem::transmute::<GcHeader, u64>(header) }
+}
+
+/// The header's fourth byte on an object the tracing collector frees (a
+/// program of the `MarkSweep` strategy makes every object but a resource
+/// one so): an immortal count without it is a constant, an interned string
+/// or a frozen object, which no sweep touches.
+pub const TRACED: u8 = 1;
+
+/// Byte offset of [`TRACED`] in the header word.
+pub const TRACED_BYTE: usize = 3;
+
+const _: () = assert!(size_of::<GcHeader>() == size_of::<u64>());
+
 /// Prefix of every managed allocation. Kind reconstructs [`Object`] without
 /// a live-address HashSet (`kind == 0` is a free slot). One word: kind,
 /// flags and generation bytes, a debug byte, then the reference count.
@@ -5009,8 +5495,10 @@ struct GcHeader {
     flags: Cell<u8>,
     /// Nursery bits ([`GEN_YOUNG`], [`GEN_PINNED`]).
     generation: Cell<u8>,
-    /// Unused, always zero: the count stays 4-aligned in a one-word header.
-    spare: Cell<u8>,
+    /// [`TRACED`] on an object the tracing collector frees (memory
+    /// strategies step 5), zero otherwise. Also keeps the count 4-aligned
+    /// in a one-word header.
+    traced: Cell<u8>,
     /// Reference count: the number of places that own this object.
     /// [`COUNT_IMMORTAL`] never changes. Atomic, as threads that share the
     /// object ([`FLAG_XHEAP`]) count it with atomic changes (relaxed loads
@@ -5045,6 +5533,17 @@ pub const FLAG_XHEAP: u8 = 1 << 6;
 /// long as the program.
 pub const COUNT_IMMORTAL: u32 = u32::MAX;
 
+/// What a heap of the tracing strategy allocates between two traces in the
+/// `rc-check` build ([`Heap::cycles_due`]).
+#[cfg(feature = "rc-check")]
+pub(crate) const RC_CHECK_TRACE_BYTES: usize = 64 * 1024;
+
+/// A kind's name, as the leak report, the count check and a debugger's
+/// `info memory` print it.
+pub(crate) fn kind_name(obj: Object) -> &'static str {
+    counting::rc::kind_name(obj)
+}
+
 /// What [`Heap::cow_share`] did with a word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CowShare {
@@ -5071,6 +5570,9 @@ pub const HEAP_FREE_GATE_OFFSET: i32 = std::mem::offset_of!(Heap, free_gate) as 
 /// Byte offset of [`Heap`]'s `freed_early` flag, a byte native code's
 /// inline free sets as the runtime's does.
 pub const HEAP_FREED_EARLY_OFFSET: i32 = std::mem::offset_of!(Heap, freed_early) as i32;
+/// Byte offsets of [`Heap`]'s plain class table's address and length.
+pub const HEAP_CLASS_PLAIN_OFFSET: i32 = std::mem::offset_of!(Heap, class_plain_at) as i32;
+pub const HEAP_CLASS_PLAIN_LEN_OFFSET: i32 = std::mem::offset_of!(Heap, class_plain_len) as i32;
 
 /// Byte offset of [`Heap`]'s unit-variant table: `tag` below
 /// [`UNIT_ENUM_FAST`] reads the shared immortal variant at `8 * tag` past it,
@@ -5083,10 +5585,95 @@ pub const HEAP_PUBLISHED_SPAN_OFFSET: i32 = std::mem::offset_of!(Heap, published
 /// Offsets of the heap's chunk span `[lo, hi)`: every object lies in it.
 pub const HEAP_SLAB_LO_OFFSET: i32 = (std::mem::offset_of!(Heap, slab) + super::slab::SLAB_LO_OFFSET) as i32;
 pub const HEAP_SLAB_HI_OFFSET: i32 = (std::mem::offset_of!(Heap, slab) + super::slab::SLAB_HI_OFFSET) as i32;
+/// Offset of the pointer to the open region's cursors (step 4c).
+pub const HEAP_REGION_BUMPS_OFFSET: i32 = (std::mem::offset_of!(Heap, slab) + super::slab::SLAB_REGION_BUMPS_OFFSET) as i32;
 
 /// Byte offset of a header's reference count ([`GcHeader::count`]), a
 /// 32-bit word.
 pub const HEADER_COUNT_OFFSET: i32 = std::mem::offset_of!(GcHeader, count) as i32;
+
+/// The value of layout entry `which` (`common::memory_layout`'s indices)
+/// in this runtime: what `mem::raw::layout(which)` gives a strategy's
+/// hooks, and what native code makes of it. `-1` for no entry.
+pub fn layout_value(which: i64) -> i64 {
+    use crate::native as n;
+    use common::memory_layout as l;
+    match which {
+        l::HEADER_COUNT => HEADER_COUNT_OFFSET as i64,
+        l::HEADER_FLAGS => HEADER_FLAGS_OFFSET as i64,
+        l::FLAG_XHEAP => FLAG_XHEAP as i64,
+        l::COUNT_IMMORTAL => COUNT_IMMORTAL as i64,
+        l::HEAP_SLAB_LO => HEAP_SLAB_LO_OFFSET as i64,
+        l::HEAP_SLAB_HI => HEAP_SLAB_HI_OFFSET as i64,
+        l::HEAP_PUBLISHED_SPAN => HEAP_PUBLISHED_SPAN_OFFSET as i64,
+        l::COUNTS_GATE => n::COUNTS_INLINE_GATE as i64,
+        l::COUNTS_FIN_WORDS => n::COUNTS_FIN_WORDS as i64,
+        l::COUNTS_FIN_LEN => n::COUNTS_FIN_LEN as i64,
+        l::COUNTS_ALLOC_BYTES => n::COUNTS_ALLOC_BYTES as i64,
+        l::COUNTS_LIVE => n::COUNTS_LIVE_COUNT as i64,
+        l::BUMP_NEXT => n::BUMP_NEXT as i64,
+        l::BUMP_END => n::BUMP_END as i64,
+        l::BUMP_FREE => n::BUMP_FREE as i64,
+        l::BUMP_BYTES => n::BUMP_BYTES as i64,
+        l::BUMP_FREE_LINK => n::BUMP_FREE_LINK as i64,
+        l::HEAP_REGION_BUMPS => HEAP_REGION_BUMPS_OFFSET as i64,
+        l::HEAP_FREE_GATE => HEAP_FREE_GATE_OFFSET as i64,
+        l::HEAP_FREED_EARLY => HEAP_FREED_EARLY_OFFSET as i64,
+        l::HEADER_KEEP => inline::string_free().header_keep as i64,
+        l::STRING_HEADER_MASK => inline::string_free().header_mask as i64,
+        l::STRING_HEADER_WANT => inline::string_free().header_want as i64,
+        l::STRING_CLASS => i64::from(inline::string_free().class),
+        l::STRING_SIZE => i64::from(inline::string_free().size),
+        l::STRING_TAG_AT => i64::from(inline::string_free().tag_at),
+        l::STRING_INLINE_TAG => i64::from(inline::string_free().inline_tag),
+        l::STRING_SHARED_TAG => i64::from(inline::string_free().shared_tag),
+        l::STRING_BUF_AT => i64::from(inline::string_free().buf_at),
+        l::STRING_ACCOUNTED_AT => i64::from(inline::string_free().accounted_at),
+        l::STRING_REFS_AT => i64::from(inline::string_free().refs_at),
+        l::ENUM_HEADER_WANT => inline::enum_free().header_want as i64,
+        l::ENUM_TYPE_ID_AT => i64::from(inline::enum_free().type_id_at),
+        l::STORE_TAG_AT => i64::from(inline::product_slots().storage_at),
+        l::STORE_INLINE_TAG => i64::from(inline::product_slots().inline_tag),
+        l::STORE_LEN_AT => i64::from(inline::product_slots().inline_len_at),
+        l::STORE_KINDS_AT => i64::from(inline::enum_free().kinds_at),
+        l::STORE_SLOTS_AT => i64::from(inline::product_slots().inline_slots_at),
+        l::ENUM_CLASS => i64::from(inline::enum_free().class),
+        l::ENUM_SIZE => i64::from(inline::enum_free().size),
+        l::INSTANCE_HEADER_WANT => inline::instance_free().header_want as i64,
+        l::INSTANCE_TYPE_ID_AT => i64::from(inline::instance_free().type_id_at),
+        l::INSTANCE_CLASS => i64::from(inline::instance_free().class),
+        l::INSTANCE_SIZE => i64::from(inline::instance_free().size),
+        l::HEAP_CLASS_PLAIN => HEAP_CLASS_PLAIN_OFFSET as i64,
+        l::HEAP_CLASS_PLAIN_LEN => HEAP_CLASS_PLAIN_LEN_OFFSET as i64,
+        l::RECORD_TYPE_BASE => i64::from(common::RECORD_TYPE_ID_BASE),
+        l::RECORD_TYPE_END => i64::from(common::RECORD_TYPE_ID_END),
+        l::HEAP_CLASS_WIDE => std::mem::offset_of!(Heap, class_wide_at) as i64,
+        l::STORE_SPILL_TAG => inline::product_slots().spill_tag as i64,
+        l::STORE_SPILL_PTR_AT => inline::product_slots().spill_ptr_at as i64,
+        l::STORE_SPILL_LEN_AT => inline::product_slots().spill_len_at as i64,
+        l::STORE_SPILL_CAP_AT => inline::wide_free().0 as i64,
+        l::STORE_SPILL_KINDS_AT => inline::wide_free().1 as i64,
+        l::WIDE_TAIL_AT => size_of::<GcData<ObjInstance>>() as i64,
+        l::WIDE_EXCLUDED_FLAGS => i64::from(FLAG_SHARED | FLAG_PINNED | FLAG_FINALIZED),
+        l::WIDE_CLASS => inline::wide_free().2 as i64,
+        l::WIDE_SIZE => inline::wide_free().3 as i64,
+        l::TABLE_SEGS => super::slab::TABLE_SEGS as i64,
+        l::TABLE_LEN => super::slab::TABLE_LEN as i64,
+        l::TABLE_LO => super::slab::TABLE_LO as i64,
+        l::TABLE_HI => super::slab::TABLE_HI as i64,
+        l::TABLE_ROOT => super::slab::TABLE_ROOT as i64,
+        l::CHUNK_BYTES => super::slab::CHUNK_BYTES as i64,
+        l::CHUNK_INDEX => super::slab::CHUNK_INDEX as i64,
+        l::CHUNK_SLOT_SIZE => super::slab::CHUNK_SLOT_SIZE as i64,
+        l::BUMP_USED => std::mem::offset_of!(super::Bump, used) as i64,
+        l::BUMP_SPARE => std::mem::offset_of!(super::Bump, spare) as i64,
+        l::CHUNK_PTR => super::slab::CHUNK_PTR_OFFSET as i64,
+        l::CHUNK_LINK => super::slab::CHUNK_LINK_OFFSET as i64,
+        l::CHUNK_FIRST => super::slab::CHUNK_FIRST_OFFSET as i64,
+        l::CHUNK_END => super::slab::CHUNK_END_OFFSET as i64,
+        _ => -1,
+    }
+}
 
 // Native code reads and writes the kind and the flags as bytes.
 const _: () = assert!(std::mem::size_of::<Cell<u8>>() == 1);
@@ -5104,12 +5691,16 @@ pub struct GcData<T> {
 
 impl GcHeader {
     const fn new() -> Self {
+        Self::with_count(0)
+    }
+
+    const fn with_count(count: u32) -> Self {
         Self {
             kind: Cell::new(0),
             flags: Cell::new(0),
             generation: Cell::new(0),
-            spare: Cell::new(0),
-            count: AtomicU32::new(0),
+            traced: Cell::new(0),
+            count: AtomicU32::new(count),
         }
     }
 
@@ -5240,6 +5831,7 @@ impl<T> Gc<T> {
             // shared a byte.
             (*p).header.flags.set((*p).header.flags.get() & FLAG_FINALIZED);
             (*p).header.generation.set(0);
+            (*p).header.traced.set(0);
             (*p).header.count.store(0, Ordering::Relaxed);
         }
     }
@@ -5602,16 +6194,19 @@ struct EntryInner<V> {
 #[path = "nursery.rs"]
 mod nursery;
 
+#[path = "region.rs"]
+mod region;
+
 #[path = "inline.rs"]
 mod inline;
 pub use inline::{InlineObject, InlineShape, ProductSlots, StringAlloc, StringFree, inline_object, product_slots, layout_fingerprint, string_alloc, string_free};
 
-#[path = "rc.rs"]
-mod rc;
-pub(crate) use rc::rc_leaks_shown;
+#[path = "counting/mod.rs"]
+pub(crate) mod counting;
+pub(crate) use counting::rc::rc_leaks_shown;
 
-#[path = "cycles.rs"]
-mod cycles;
+#[path = "tracing.rs"]
+mod tracing;
 
 #[path = "snapshot.rs"]
 mod snapshot;
@@ -5620,6 +6215,32 @@ pub use snapshot::SnapRoot;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_release_plans_follow_layout_and_registration() {
+        use common::{WORD_BYTE, WORD_POINTER, WORD_SCALAR};
+        let mut heap = thread_heap();
+        let mut rows = vec![Box::<[u8]>::default(); 11];
+        rows[2] = Box::new([WORD_POINTER, WORD_BYTE, WORD_SCALAR, WORD_SCALAR, WORD_POINTER]);
+        rows[4] = Box::new([WORD_POINTER; 8]);
+        rows[6] = Box::new([WORD_POINTER; 9]);
+        rows[8] = Box::new([WORD_POINTER, WORD_BYTE, 0, WORD_SCALAR, WORD_POINTER]);
+        rows[10] = Box::new([WORD_SCALAR; 4]);
+        heap.set_class_word_kinds(rows.into());
+        assert_eq!(heap.class_wide[2], (5 << 16) | 0x25e);
+        assert_eq!(heap.class_wide[4], (8 << 16) | 0xaaaa);
+        assert!(heap.class_wide[5..].iter().all(|&plan| plan == 0));
+        assert_eq!(heap.class_plain[2], 0);
+        assert_eq!(heap.class_plain[10], 0x55);
+        heap.register_identity_type(1);
+        assert_eq!(heap.class_wide[2], 0);
+        heap.register_finalizer_type(2);
+        assert_eq!(heap.class_wide[2], 0);
+        assert_eq!(heap.class_wide[4], 0);
+        heap.clear_finalizer_types();
+        assert_ne!(heap.class_wide[2], 0);
+        assert_ne!(heap.class_wide[4], 0);
+    }
 
     /// An instance of a class with no `drop` holding `slots`.
     fn cow_instance(heap: &mut Heap, slots: Vec<Value>) -> Object {
@@ -5631,6 +6252,131 @@ mod tests {
         gc.as_ref().slot(i).expect("a slot")
     }
 
+    #[test]
+    fn program_options_follow_empty_heaps_and_respect_host_limits() {
+        let mut heap = thread_heap();
+        heap.set_byte_cap(8000);
+        heap.set_memory_options(common::MemoryOptions { capacity: 9000, gc_threshold: 100, growth_factor: 3, max_depth: 4 });
+        assert_eq!(heap.byte_cap(), 8000);
+        let mut empty = heap.emptied();
+        assert_eq!(empty.options, heap.options);
+        assert_eq!(empty.gc_next_threshold, 100);
+        empty.counts.alloc_bytes = 500;
+        empty.cycles_ran();
+        assert_eq!(empty.gc_next_threshold, 1500);
+        empty.counts.alloc_bytes = 0;
+        empty.set_byte_cap(10000);
+        assert_eq!(empty.byte_cap(), 9000);
+    }
+
+    /// Words at the edges of what `mem_slab::next_threshold` computes with:
+    /// 32-bit halves, the sign bit Coil compares by, and saturation.
+    const THRESHOLD_EDGES: [u64; 16] = [
+        0, 1, 2, 3, 4096, 1 << 20, (1 << 31) + 7, (1 << 32) - 1, 1 << 32, (1 << 32) + 1,
+        1 << 62, (1 << 63) - 1, 1 << 63, u64::MAX / 3, u64::MAX / 3 + 1, u64::MAX,
+    ];
+
+    fn threshold_options(growth_factor: u64, gc_threshold: u64) -> common::MemoryOptions {
+        common::MemoryOptions { growth_factor, gc_threshold, ..Default::default() }
+    }
+
+    /// The threshold after a collection, as Coil computes it, is what Rust
+    /// computed under both collecting strategies, across every edge of
+    /// the live bytes, the growth factor, the floor and the cap.
+    #[test]
+    fn the_coil_threshold_matches_the_rust_one() {
+        for strategy in [common::MemoryStrategy::Counting, common::MemoryStrategy::MarkSweep] {
+            let mut heap = thread_heap();
+            heap.set_memory(strategy);
+            let held = heap.size();
+            for bytes in THRESHOLD_EDGES {
+                for growth in THRESHOLD_EDGES {
+                    for floor in THRESHOLD_EDGES {
+                        for cap in THRESHOLD_EDGES {
+                            let options = threshold_options(growth, floor);
+                            let (bytes, cap) = (bytes as usize, cap as usize);
+                            heap.set_threshold_inputs_for_test(bytes, options, cap);
+                            assert_eq!(
+                                heap.next_threshold(),
+                                Heap::rust_threshold_for_test(bytes, options, cap),
+                                "{strategy:?}: {bytes} bytes, growth {growth}, floor {floor}, cap {cap}",
+                            );
+                        }
+                    }
+                }
+            }
+            // The heap's own count again, which its drop checks.
+            heap.set_threshold_inputs_for_test(held, common::MemoryOptions::default(), usize::MAX);
+        }
+    }
+
+    /// The cases the formula's order decides: a product that only just
+    /// fits, one that only just does not, a cap below the floor, and a
+    /// growth factor below two.
+    #[test]
+    fn the_coil_threshold_saturates_and_clamps() {
+        const MAX: usize = usize::MAX;
+        let unlimited = MAX;
+        // Live bytes, growth factor, floor, cap, the threshold.
+        let cases: [(usize, u64, u64, usize, usize); _] = [
+            // Near overflow: MAX is a multiple of 3, so the first fits.
+            (MAX / 3, 3, 0, unlimited, MAX),
+            (MAX / 3 + 1, 3, 0, unlimited, MAX),
+            (MAX / 2, 2, 0, unlimited, MAX - 1),
+            (MAX / 2 + 1, 2, 0, unlimited, MAX),
+            ((1 << 32) + 1, 1 << 32, 0, unlimited, MAX),
+            // Past the sign bit but within a word; then a cross term of
+            // 2^32, and a low sum that carries.
+            ((1 << 32) + 3, 1 << 31, 0, unlimited, (1 << 63) + (3 << 31)),
+            ((1 << 33) + 1, 1 << 31, 0, unlimited, MAX),
+            ((1 << 33) - 1, (1 << 31) + 1, 0, unlimited, MAX),
+            (MAX, 2, 0, 1 << 40, 1 << 40),
+            // The cap wins over the floor.
+            (0, 0, 0, 4096, 4096),
+            (100, 0, 1 << 30, 4096, 4096),
+            (0, 0, 0, 0, 0),
+            // The default floor, and an explicit one.
+            (100, 0, 0, unlimited, 1 << 20),
+            (100, 0, 5000, unlimited, 5000),
+            // A growth factor of 0 (unset) or 1 grows by two.
+            (1 << 21, 0, 0, unlimited, 1 << 22),
+            (1 << 21, 1, 0, unlimited, 1 << 22),
+            (1 << 21, 3, 0, unlimited, 3 << 21),
+        ];
+        for (bytes, growth, floor, cap, expected) in cases {
+            let options = threshold_options(growth, floor);
+            assert_eq!(Heap::rust_threshold_for_test(bytes, options, cap), expected, "the oracle: {bytes} x {growth}");
+            for strategy in [common::MemoryStrategy::Counting, common::MemoryStrategy::MarkSweep] {
+                let mut heap = thread_heap();
+                heap.set_memory(strategy);
+                let held = heap.size();
+                heap.set_threshold_inputs_for_test(bytes, options, cap);
+                assert_eq!(heap.next_threshold(), expected, "{strategy:?}: {bytes} x {growth}, floor {floor}, cap {cap}");
+                heap.set_threshold_inputs_for_test(held, common::MemoryOptions::default(), usize::MAX);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_cycle_trials_retain_the_frontier() {
+        let mut heap = thread_heap();
+        heap.register_cyclic_type(5);
+        let mut kinds: Vec<Box<[u8]>> = vec![Box::new([]); common::type_kinds_index(5) + 1];
+        kinds[common::type_kinds_index(5)] = Box::new([common::WORD_POINTER]);
+        heap.set_class_word_kinds(std::sync::Arc::new(kinds));
+        let a = cow_instance(&mut heap, vec![Value::from(0u64)]);
+        let b = cow_instance(&mut heap, vec![Value::from(a.addr())]);
+        let Object::Instance(gc) = a else { unreachable!() };
+        gc.payload_mut().set_slot(0, Value::from(b.addr()));
+        a.rc_set_count(1);
+        b.rc_set_count(1);
+        assert_eq!(heap.cycle_garbage(&[]).len(), 2);
+        heap.options.max_depth = 1;
+        assert!(heap.cycle_garbage(&[]).is_empty());
+        heap.options.max_depth = 2;
+        assert_eq!(heap.cycle_garbage(&[]).len(), 2);
+    }
+
     /// A counting heap that shares objects, as a thread's does.
     fn thread_heap() -> Heap {
         let mut heap = Heap::default();
@@ -5639,6 +6385,46 @@ mod tests {
         heap.set_nursery(true);
         heap.publish_for_threads();
         heap
+    }
+
+    #[test]
+    fn bootstrap_release_requires_both_slack_and_movement() {
+        let due = |snapshot: [u64; 4]| {
+            // SAFETY: a full four-word snapshot with a ten-byte slack.
+            unsafe { crate::native::bootstrap::release_due(std::ptr::null(), snapshot.as_ptr() as u64, 10) }
+        };
+        assert_eq!(due([30, 10, 0, 0]), 0);
+        assert_eq!(due([31, 10, 21, 0]), 1);
+        assert_eq!(due([31, 10, 22, 19]), 0);
+        assert_eq!(due([31, 10, 31, 20]), 1);
+        assert_eq!(due([31, i64::MAX as u64, 0, 0]), 0);
+    }
+
+    #[test]
+    fn bootstrap_cleanup_queues_each_address_once() {
+        let entries = [16u64, 32, 48];
+        for (len, candidate, expected) in [(0, 16, 1), (3, 16, 0), (3, 48, 0), (3, 64, 1)] {
+            let span = [entries.as_ptr() as u64, len];
+            // SAFETY: the prefix is within entries, and the compared
+            // words are opaque queue identities.
+            let add = unsafe { crate::native::bootstrap::cleanup_due(std::ptr::null(), span.as_ptr() as u64, candidate) };
+            assert_eq!(add, expected);
+        }
+    }
+
+    /// Allocation pressure runs the program's strategy's collector: the
+    /// counting strategy's cycle collector, and none under one that
+    /// collects nothing (memory strategies step 3e).
+    #[test]
+    fn only_a_collecting_strategy_has_cycles_due() {
+        let mut heap = Heap::default();
+        heap.alloc_string("pressure".to_string());
+        heap.set_gc_threshold_for_test(0);
+        assert!(heap.cycles_due());
+        heap.set_memory(common::MemoryStrategy::NoFree);
+        assert!(!heap.cycles_due());
+        heap.set_memory(common::MemoryStrategy::Counting);
+        assert!(heap.cycles_due());
     }
 
     /// A done job's heap taken over by its joiner's (#2927): the result's
@@ -5853,6 +6639,37 @@ mod tests {
     }
 
     #[test]
+    fn vector_growth_matches_each_physical_element_layout() {
+        for start in 0..=17 {
+            let mut words = ObjArray::with_capacity(start);
+            for _ in 0..=start {
+                words.push(Value::from(7i64));
+            }
+            assert_eq!(words.capacity(), if start < 8 { 8 } else { 2 * start });
+            for extra in [1, 4, 9, 37] {
+                let mut bytes = rawbuf::with_capacity::<u8>(start);
+                let mut single = rawbuf::with_capacity::<f32>(start);
+                let mut wide = rawbuf::with_capacity::<Value>(start);
+                bytes.resize(start, 0);
+                single.resize(start, 0.0);
+                wide.resize(start, Value::default());
+                reserve_elements(&mut bytes, extra);
+                reserve_elements(&mut single, extra);
+                reserve_elements(&mut wide, extra);
+                let target = (start * 2).max(start + extra);
+                assert_eq!(bytes.capacity(), target.max(8));
+                assert_eq!(single.capacity(), target.max(4));
+                assert_eq!(wide.capacity(), target.max(4));
+                assert_eq!((bytes.len(), single.len(), wide.len()), (start, start, start));
+            }
+        }
+        let mut lanes = ObjArray::from_lanes(vec![Value::default(); 6], 3, 0);
+        lanes.reserve(8);
+        assert_eq!(lanes.capacity(), 10);
+        assert_eq!(lanes.len(), 2);
+    }
+
+    #[test]
     fn enum_payload_inlines_upto_cap_and_spills_above() {
         assert!(EnumPayload::empty().is_inline());
         assert!(EnumPayload::one(Value::from(1i64)).is_inline());
@@ -6023,6 +6840,85 @@ mod tests {
 
         assert_eq!(object.addr(), resolved.as_ptr() as u64);
         assert!(Gc::ptr_eq(resolved, found));
+    }
+
+    #[test]
+    fn intern_ref_copies_young_exposed_and_unmarked_foreign_strings() {
+        let mut heap = Heap::default();
+        let mut other = Heap::default();
+        let foreign = other.alloc_string("foreign".repeat(10));
+        let exposed = heap.alloc_string("exposed".repeat(10));
+        Object::String(exposed).set_xheap();
+        heap.set_nursery(true);
+        let young = heap.alloc_string("young".repeat(10));
+        assert_ne!(young.header.generation.get() & GEN_YOUNG, 0);
+        for candidate in [foreign, exposed, young] {
+            let atom = heap.intern_ref(candidate);
+            assert!(!Gc::ptr_eq(candidate, atom));
+            assert!(!candidate.as_ref().interned());
+            assert!(atom.as_ref().interned());
+            assert!(heap.owns_slot(Object::String(atom).addr()));
+            assert_eq!(atom.header.generation.get() & GEN_YOUNG, 0);
+            assert!(Gc::ptr_eq(atom, heap.intern_ref(candidate)));
+            assert!(Gc::ptr_eq(atom, heap.intern_str(&candidate.as_ref().data)));
+        }
+        Object::String(exposed).clear_xheap();
+    }
+
+    #[test]
+    fn intern_shared_view_keeps_its_identity_after_concat() {
+        let mut heap = Heap::default();
+        let prefix = "é".repeat(30);
+        let data = crate::StrData::copy_of(&prefix).concat("A");
+        let source = heap.alloc(ObjString::from_data(data), Object::String).1;
+        let view = heap.alloc_slice(source, 0, prefix.len()).unwrap();
+        let atom = heap.intern_ref(view);
+        assert!(Gc::ptr_eq(atom, view));
+        let joined = atom.as_ref().data.concat("B");
+        assert_eq!(&*joined, format!("{prefix}B"));
+        assert_eq!(&*source.as_ref().data, format!("{prefix}A"));
+        assert!(Gc::ptr_eq(heap.intern(prefix), atom));
+    }
+
+    #[test]
+    fn intern_program_string_pins_existing_atoms_when_collected() {
+        use common::MemoryStrategy::*;
+        for strategy in [Counting, NoFree, Arena, MarkSweep] {
+            let mut heap = Heap::default();
+            heap.set_memory(strategy);
+            let s = heap.intern("atom".to_owned());
+            let obj = Object::String(s);
+            let before = obj.rc_count();
+            let (cached, local) = heap.intern_program_string("atom");
+            assert!(local);
+            assert_eq!(obj.addr(), cached.addr());
+            if matches!(strategy, Counting | MarkSweep) {
+                assert_eq!(obj.rc_count(), crate::COUNT_IMMORTAL);
+            } else {
+                assert_eq!(obj.rc_count(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn intern_published_literals_share_one_frozen_identity_across_heaps() {
+        use common::MemoryStrategy::*;
+        let text = "constant across published heaps and their lifetimes";
+        let mut previous = None;
+        for strategy in [Counting, NoFree, Arena, MarkSweep] {
+            let mut heap = Heap::default();
+            heap.set_memory(strategy);
+            heap.publish_for_threads();
+            let before = heap.size();
+            let (obj, local) = heap.intern_program_string(text);
+            assert!(!local);
+            assert_eq!(before, heap.size());
+            assert!(!heap.owns_slot(obj.addr()));
+            assert!(crate::frozen::contains(obj.addr()));
+            assert_eq!(obj.rc_count(), crate::COUNT_IMMORTAL);
+            assert!(obj.is_shared());
+            assert_eq!(previous.get_or_insert(obj.addr()), &obj.addr());
+        }
     }
 
     #[test]

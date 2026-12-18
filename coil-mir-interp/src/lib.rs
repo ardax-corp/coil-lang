@@ -26,8 +26,12 @@
 #![allow(clippy::needless_borrow)]
 
 pub mod debug;
+pub mod nonpark;
 mod exec;
+mod strategy;
 mod frame;
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+mod wasi_chain;
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -54,6 +58,10 @@ pub struct InterpProgram {
 
 /// The bodies of a program.
 pub struct Program {
+    // Match the package emitter's body set. Reserved strategy hooks
+    // stay in the runtime and never form a compiled application frame.
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    compiled_application: bool,
     bodies: Vec<Body>,
     /// By [`Label`], `u32::MAX` for a label with no body.
     by_label: Vec<u32>,
@@ -267,7 +275,10 @@ fn through_archive(bodies: Vec<NativeBody>, body_ids: &HashMap<String, u32>) -> 
     let bytes = compiler::native_mir::archive::encode(&bodies, body_ids, &[]);
     let (back, pcs) = compiler::native_mir::archive::decode(&bytes).expect("the archive format reads what it wrote");
     assert_eq!(back.len(), bodies.len(), "bodies through the archive format");
-    for (a, b) in bodies.iter().zip(&back) {
+    for (mut a, b) in bodies.into_iter().zip(&back) {
+        // A decoded body must never inherit an in-memory wait proof.
+        assert!(b.mir.wait_owners.is_none());
+        a.mir.wait_owners = None;
         assert_eq!(a.name, b.name);
         assert_eq!(a.entry, b.entry, "{}", a.name);
         assert!(a.mir == b.mir, "{} changed through the archive format", a.name);
@@ -280,18 +291,19 @@ fn through_archive(bodies: Vec<NativeBody>, body_ids: &HashMap<String, u32>) -> 
 /// the next run, as `coil_native::install_section` does with native code:
 /// the runner of a program packaged for a host with no native code
 /// (`coil package --target wasm32-wasip1`).
-pub fn install_section(bytes: &[u8]) -> Result<(), String> {
+pub fn install_section(bytes: &[u8], memory: common::MemoryStrategy) -> Result<(), String> {
     if bytes.is_empty() {
         return Err("the program carries no MIR; build it again with `coil package`".to_string());
     }
-    let (bodies, pcs) = compiler::native_mir::archive::decode(bytes)?;
+    let (bodies, pcs) = compiler::native_mir::archive::decode_executable(bytes, memory)?;
     let program = prepare(bodies, &pcs);
     if let Some((name, why)) = program.refused.first() {
         return Err(format!("`{name}` cannot run: {why}"));
     }
-    // Its entries point into it for the rest of the process.
-    std::mem::forget(program.keep);
-    machine::native::install_for_next_run(program.entries, program.sites, true);
+    // SAFETY: the package's compiler-owned memory modules supply the
+    // reserved hooks. Keep their bodies together with the other entries.
+    let code = unsafe { program.into_code(true) };
+    machine::native::install_shared_for_next_run(Arc::new(code));
     Ok(())
 }
 
@@ -300,17 +312,19 @@ pub fn install_section(bytes: &[u8]) -> Result<(), String> {
 /// entry id to its entry, and `sites` are the panic sites that code names,
 /// which come first in the program's sites. Every other body runs here, and
 /// a direct call to a compiled body enters its code.
-pub fn install_section_mixed(bytes: &[u8], compiled: &HashMap<u32, machine::native::NativeEntryFn>, sites: Vec<NativeSite>) -> Result<(), String> {
+pub fn install_section_mixed(bytes: &[u8], memory: common::MemoryStrategy, compiled: &HashMap<u32, machine::native::NativeEntryFn>, sites: Vec<NativeSite>) -> Result<(), String> {
     if bytes.is_empty() {
         return Err("the program carries no MIR; build it again with `coil package`".to_string());
     }
-    let (bodies, pcs) = compiler::native_mir::archive::decode(bytes)?;
+    let (bodies, pcs) = compiler::native_mir::archive::decode_executable(bytes, memory)?;
     let program = prepare_mixed(bodies, &pcs, compiled, sites);
     if let Some((name, why)) = program.refused.iter().find(|(name, _)| pcs.get(name).is_none_or(|pc| !compiled.contains_key(pc))) {
         return Err(format!("`{name}` cannot run: {why}"));
     }
-    std::mem::forget(program.keep);
-    machine::native::install_for_next_run(program.entries, program.sites, true);
+    // SAFETY: the package's compiler-owned memory modules supply the
+    // reserved hooks. Keep their bodies together with the other entries.
+    let code = unsafe { program.into_code(true) };
+    machine::native::install_shared_for_next_run(Arc::new(code));
     Ok(())
 }
 
@@ -356,7 +370,12 @@ fn prepare_from(
     let mut refused = Vec::new();
     let labels = bodies.iter().filter_map(|b| b.entry).map(|l| l.0 as usize + 1).max().unwrap_or(0);
     let mut by_label = vec![u32::MAX; labels];
-    let mut program = Arc::new(Program { bodies: Vec::new(), by_label: Vec::new(), by_pc: HashMap::new() });
+    let mut program = Arc::new(Program {
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        compiled_application: bodies.iter().all(|b| compiler::macros::is_memory_hook(&b.name)
+            || body_ids.get(&b.name).is_some_and(|pc| native.contains_key(pc))),
+        bodies: Vec::new(), by_label: Vec::new(), by_pc: HashMap::new(),
+    });
     let at = Arc::as_ptr(&program);
     let mut built = Vec::with_capacity(bodies.len());
     for (i, b) in bodies.into_iter().enumerate() {

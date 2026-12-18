@@ -1,3 +1,5 @@
+// @skip memory-arena a drop class held by an uncounted object drops at heap end in an Arena program (the interpreter keeps these tuples in heap objects)
+// @skip memory-gc a drop class held by an uncounted object drops at the next collection in a MarkSweep program
 // A tuple wider than four words crosses a direct call as its words too:
 // the arguments past the registers spill to the stack and the results
 // come back in a return area the caller gives, at any nesting depth, with

@@ -113,13 +113,16 @@ pub fn string_keep(heap: &mut Heap, args: &[Value]) -> Value {
     let Some(gc) = heap.str_at(v.bits()) else {
         return v;
     };
-    if !gc.as_ref().data.pins() {
+    use crate::memory::Retention;
+    let obj = Object::String(gc);
+    let exclusive = heap.rc_counting() && !obj.is_xheap() && obj.rc_count() == 1;
+    let action = gc.as_ref().data.retention(exclusive);
+    if action == Retention::Keep {
         return v;
     }
     let s = gc.as_ref().data.as_str();
-    let data = StrData::shared_copy(s).unwrap_or_else(|| StrData::copy_of(s));
-    let obj = Object::String(gc);
-    if heap.rc_counting() && !obj.is_xheap() && obj.rc_count() == 1 {
+    let data = StrData::shared_copy(s).expect("a shared view has a u32 length");
+    if action == Retention::Replace {
         let (old, new) = (gc.as_ref().data.accounted_bytes(), data.accounted_bytes());
         gc.payload_mut().data = data;
         heap.account_resize(old, new);

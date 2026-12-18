@@ -51,6 +51,13 @@ pub struct OptLevelFlags {
     /// (default) or off
     #[arg(long, value_name = "on|off", value_parser = parse_auto_par, action = clap::ArgAction::Set)]
     pub auto_par: Option<bool>,
+    /// Memory strategy the program is compiled for: rc (reference counts
+    /// and the cycle collector, default), arena (an arena per heap; only
+    /// resource objects are counted), gc (a tracing collector; only
+    /// resource objects are counted) or none (nothing is
+    /// counted or freed; experimental), or a registered name or qualified strategy type
+    #[arg(long, value_name = "NAME")]
+    pub memory: Option<String>,
 }
 
 impl OptLevelFlags {
@@ -169,6 +176,11 @@ pub struct HostGrantFlags {
     /// (not part of `--allow-all`)
     #[arg(long)]
     pub allow_libc: bool,
+    /// Allow raw memory (`mem::raw`) in every module, or with `=MODULE` in
+    /// that module and the modules under it (repeatable; not part of
+    /// `--allow-all`)
+    #[arg(long = "allow-memory", value_name = "MODULE", num_args = 0..=1, require_equals = true, default_missing_value = "", action = clap::ArgAction::Append)]
+    pub allow_memory: Vec<String>,
     /// Allow opening files for reading and inspecting the file system
     #[arg(long)]
     pub allow_read: bool,
@@ -284,6 +296,7 @@ impl HostGrantFlags {
             || self.allow_exec
             || self.allow_ffi_exec
             || self.allow_libc
+            || !self.allow_memory.is_empty()
             || self.allow_read
             || self.allow_write
             || self.allow_net
@@ -340,6 +353,7 @@ impl HostGrantFlags {
         grants.allow_exit |= extra.allow_exit;
         grants.allow_ffi_exec |= extra.allow_ffi_exec;
         grants.allow_libc |= extra.allow_libc;
+        grants.allow_memory.extend(extra.allow_memory);
         grants.allow_read |= extra.allow_read;
         grants.allow_write |= extra.allow_write;
         grants.allow_net |= extra.allow_net;
@@ -368,6 +382,7 @@ impl HostGrantFlags {
             allow_exit: self.allow_exit,
             allow_ffi_exec: self.allow_ffi_exec,
             allow_libc: self.allow_libc,
+            allow_memory: self.allow_memory,
             allow_read: self.allow_read,
             allow_write: self.allow_write,
             allow_net: self.allow_net,

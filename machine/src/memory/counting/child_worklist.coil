@@ -1,0 +1,14 @@
+// A through D are local last-owner results, in discovery order.
+// Foreign handoffs, retained edges and unused lanes contribute no entry.
+// Append a one-based lane number per terminal edge, low nibble first.
+const SECOND = 2 * B << 4 * A;
+
+const AB = A + B;
+
+const THIRD = 3 * C << 4 * AB;
+
+const ABC = AB + C;
+
+const FOURTH = 4 * D << 4 * ABC;
+
+const PLAN = A | SECOND | THIRD | FOURTH;

@@ -1169,6 +1169,16 @@ impl<'s> Formatter<'s> {
                 self.fmt_block_or_inline(body);
             }
 
+            Expression::Region { attrs, body } => {
+                for attr in attrs {
+                    self.push_str(&attr.to_string());
+                    self.newline();
+                    self.write_indent();
+                }
+                self.push_str("region ");
+                self.fmt_block_or_inline(body);
+            }
+
             Expression::Function { .. } => self.fmt_function_expr(expr, true),
 
             Expression::Loop {
@@ -3178,6 +3188,7 @@ fn stmt_needs_semicolon(expr: &Expression<'_>) -> bool {
             | Expression::IfLet { .. }
             | Expression::WhileLet { .. }
             | Expression::Defer { .. }
+            | Expression::Region { .. }
             // These print their own `;`.
             | Expression::TypeAlias { .. }
             | Expression::StaticDecl { .. }

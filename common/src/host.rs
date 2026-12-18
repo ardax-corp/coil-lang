@@ -75,6 +75,8 @@ const PARK_R: EffectFlags = fx(EffectFlags::ATTACH_PARK | R);
 const TEXT: EffectFlags = fx(EffectFlags::ALLOC);
 const TEXT_R: EffectFlags = fx(EffectFlags::ALLOC | R);
 const FFI_R: EffectFlags = fx(EffectFlags::FFI | R);
+/// A write through a raw address (`mem::raw`): it can change any object.
+const RAW_WRITE: EffectFlags = fx(EffectFlags::HOST | EffectFlags::HEAP_MUT | R);
 
 const NO_CAP: Caps = Caps::NONE;
 const OPEN: Caps = Caps::READ.union(Caps::WRITE);
@@ -300,7 +302,7 @@ host_natives! {
     145 "task_scope_close" (1) SUSPEND, NO_CAP;
     146 "task_scope_error" (1) SUSPEND, NO_CAP;
     147 "task_spawn" (2) SUSPEND, NO_CAP;
-    148 "task_join" (1) SUSPEND, NO_CAP;
+    148 "task_join" (1) SUSPEND, NO_CAP => TASK_JOIN_ID;
     149 "task_error" (1) SUSPEND, NO_CAP;
     150 "task_sleep" (1) SUSPEND, NO_CAP;
     /// Last task-scheduler native (`task_yield`).
@@ -319,7 +321,7 @@ host_natives! {
     /// [`TASK_COND_NOTIFY_ID`] (archive minor 34). `HostOp::Task`: a wait
     /// suspends the task until a notify (`task::channel`).
     156 "task_cond_new" (0) SUSPEND, NO_CAP => TASK_COND_NEW_ID;
-    157 "task_cond_wait" (1) SUSPEND, NO_CAP;
+    157 "task_cond_wait" (1) SUSPEND, NO_CAP => TASK_COND_WAIT_ID;
     /// Last wait-condition native (`task_cond_notify`).
     158 "task_cond_notify" (1) SUSPEND, NO_CAP => TASK_COND_NOTIFY_ID;
     /// A failed `requires` (archive minor 35). `HostOp::Task`: panics with the
@@ -618,6 +620,115 @@ host_natives! {
     /// `s = s + x` loop is linear. Never named in source: the compiler
     /// lowers string `+` to it.
     269 "string_concat" (2) TEXT, NO_CAP, LEAF => STRING_CONCAT_ID, STRING_CONCAT_NATIVE;
+    /// `mem::raw::load8(addr)` (archive 8.61): the byte at address `addr`,
+    /// zero-extended. Raw memory (`docs/internals/memory-strategy.md`,
+    /// step 1) is what a memory strategy written in Coil reads and writes
+    /// headers with; native code lowers each op to its instruction. A
+    /// module that names `mem::raw` needs `--allow-memory`.
+    270 "mem_load8" (1) HOST, NO_CAP, LEAF => MEM_LOAD8_ID, MEM_LOAD8_NATIVE;
+    /// `mem::raw::load16(addr)` (archive 8.61): two bytes, zero-extended.
+    271 "mem_load16" (1) HOST, NO_CAP, LEAF => MEM_LOAD16_ID, MEM_LOAD16_NATIVE;
+    /// `mem::raw::load32(addr)` (archive 8.61): four bytes, zero-extended.
+    272 "mem_load32" (1) HOST, NO_CAP, LEAF => MEM_LOAD32_ID, MEM_LOAD32_NATIVE;
+    /// `mem::raw::load64(addr)` (archive 8.61): the word at `addr`.
+    273 "mem_load64" (1) HOST, NO_CAP, LEAF => MEM_LOAD64_ID, MEM_LOAD64_NATIVE;
+    /// `mem::raw::store8(addr, v)` (archive 8.61): the low byte of `v`.
+    274 "mem_store8" (2) RAW_WRITE, NO_CAP, LEAF => MEM_STORE8_ID, MEM_STORE8_NATIVE;
+    /// `mem::raw::store16(addr, v)` (archive 8.61): the low two bytes.
+    275 "mem_store16" (2) RAW_WRITE, NO_CAP, LEAF => MEM_STORE16_ID, MEM_STORE16_NATIVE;
+    /// `mem::raw::store32(addr, v)` (archive 8.61): the low four bytes.
+    276 "mem_store32" (2) RAW_WRITE, NO_CAP, LEAF => MEM_STORE32_ID, MEM_STORE32_NATIVE;
+    /// `mem::raw::store64(addr, v)` (archive 8.61): the word.
+    277 "mem_store64" (2) RAW_WRITE, NO_CAP, LEAF => MEM_STORE64_ID, MEM_STORE64_NATIVE;
+    /// `mem::raw::cas64(addr, expected, new)` (archive 8.61): a
+    /// sequentially consistent compare-and-swap of the word at `addr`; the
+    /// word before (equal to `expected` when the swap happened).
+    278 "mem_cas64" (3) RAW_WRITE, NO_CAP, LEAF => MEM_CAS64_ID, MEM_CAS64_NATIVE;
+    /// `mem::raw::fetch_add64(addr, delta)` (archive 8.61): a sequentially
+    /// consistent add, wrapping; the word before.
+    279 "mem_fetch_add64" (2) RAW_WRITE, NO_CAP, LEAF => MEM_FETCH_ADD64_ID, MEM_FETCH_ADD64_NATIVE;
+    /// `mem::raw::copy(dst, src, n)` (archive 8.61): `n` bytes from `src`
+    /// to `dst`; the ranges may overlap (`memmove`).
+    280 "mem_copy" (3) RAW_WRITE, NO_CAP, LEAF => MEM_COPY_ID, MEM_COPY_NATIVE;
+    /// `mem::raw::heap()` (archive 8.62): the address of the running
+    /// thread's heap, `0` where none runs Coil code. A strategy's hooks
+    /// read its span and its counts' state through it
+    /// (`docs/internals/memory-strategy.md`, step 3).
+    281 "mem_heap" (0) HOST, NO_CAP, LEAF => MEM_HEAP_ID, MEM_HEAP_NATIVE;
+    /// `mem::raw::shares()` (archive 8.62): whether objects of one heap may
+    /// be named from another's (the program starts threads). Native code
+    /// makes it a constant of the program.
+    282 "mem_shares" (0) HOST, NO_CAP, LEAF => MEM_SHARES_ID, MEM_SHARES_NATIVE;
+    /// `mem::counting::count_shared(word, dec)` (archive 8.62): the
+    /// counting strategy's slow path for an object another heap may name,
+    /// counted atomically; a last owner goes to its own heap. `dec` 0
+    /// gains an owner, 1 loses one.
+    283 "mem_count_shared" (2) HEAP_R, NO_CAP => MEM_COUNT_SHARED_ID, MEM_COUNT_SHARED_NATIVE;
+    /// `mem::counting::release_last(word)` (archive 8.62): the counting
+    /// strategy's slow path for an object's last owner: it is released
+    /// (a `drop` it owes runs at the next safepoint).
+    284 "mem_release_last" (1) HEAP_R, NO_CAP => MEM_RELEASE_LAST_ID, MEM_RELEASE_LAST_NATIVE;
+    /// `mem::counting::counters()` (archive 8.63): the address of the
+    /// running heap's allocation counters (`common::memory_layout`'s
+    /// `COUNTS_*`), `0` where none runs Coil code. The `alloc` hook reads
+    /// its gate and adds what it allocates there.
+    285 "mem_counters" (0) HOST, NO_CAP, LEAF => MEM_COUNTERS_ID, MEM_COUNTERS_NATIVE;
+    /// `mem::counting::bumps()` (archive 8.63): the address of the running
+    /// heap's nursery cursors, one per young size class (`BUMP_*`).
+    286 "mem_bumps" (0) HOST, NO_CAP, LEAF => MEM_BUMPS_ID, MEM_BUMPS_NATIVE;
+    /// `mem::raw::layout(which)` (archive 8.64): the running runtime's
+    /// value of layout entry `which` (`common::memory_layout`'s indices: a
+    /// header's or heap's byte offsets, its flags), so code compiled by
+    /// one build reads the layout of the build that runs it. Native code
+    /// makes it a constant.
+    287 "mem_layout" (1) PURE, NO_CAP, LEAF => MEM_LAYOUT_ID, MEM_LAYOUT_NATIVE;
+    /// `mem::region::enter()` (archive 8.66): open a region
+    /// (`docs/internals/memory-strategy.md`, step 4c); the code of a
+    /// `#[memory(Arena)] region { }` allocates in chunks of its own until
+    /// the matching `exit`.
+    288 "mem_region_enter" (0) HEAP_R, NO_CAP => MEM_REGION_ENTER_ID, MEM_REGION_ENTER_NATIVE;
+    /// `mem::region::exit()` (archive 8.66): close the open region: what
+    /// its objects hold of the heap is released and its chunks go.
+    289 "mem_region_exit" (0) HEAP_R, NO_CAP => MEM_REGION_EXIT_ID, MEM_REGION_EXIT_NATIVE;
+    /// `mem::region::refill(class, size)` (archive 8.66): a slot of
+    /// nursery class `class` in a fresh chunk of the open region, which
+    /// its cursor now bumps past; `0` when no region is open.
+    290 "mem_region_refill" (2) HEAP_R, NO_CAP => MEM_REGION_REFILL_ID, MEM_REGION_REFILL_NATIVE;
+    /// `mem::os::map(len)` (archive 8.68): `len` bytes of zeroed,
+    /// readable and writable OS memory, page aligned; `0` when there is
+    /// none. The pages every memory strategy gets its memory from
+    /// (`docs/internals/memory-in-coil.md`, step 7); an embedding's chunk
+    /// allocator maps them when it set one.
+    291 "mem_os_map" (1) RAW_WRITE, NO_CAP, LEAF => MEM_OS_MAP_ID, MEM_OS_MAP_NATIVE;
+    /// `mem::os::unmap(addr, len)` (archive 8.68): give back what `map`
+    /// gave, with the same length.
+    292 "mem_os_unmap" (2) RAW_WRITE, NO_CAP, LEAF => MEM_OS_UNMAP_ID, MEM_OS_UNMAP_NATIVE;
+    /// `mem::os::release(addr, len)` (archive 8.68): give the pages of a
+    /// mapped range back but keep the range; it reads as zeros after.
+    293 "mem_os_release" (2) RAW_WRITE, NO_CAP, LEAF => MEM_OS_RELEASE_ID, MEM_OS_RELEASE_NATIVE;
+    /// `mem::os::protect(addr, len, access)` (archive 8.68): set the
+    /// access of mapped pages (`0` none, `1` read, `2` read and write);
+    /// whether it was done (not under an embedding's allocator, nor on
+    /// wasm).
+    294 "mem_os_protect" (3) RAW_WRITE, NO_CAP, LEAF => MEM_OS_PROTECT_ID, MEM_OS_PROTECT_NATIVE;
+    /// `mem::os::page_size()` (archive 8.68): the OS's page size.
+    295 "mem_os_page_size" (0) PURE, NO_CAP, LEAF => MEM_OS_PAGE_SIZE_ID, MEM_OS_PAGE_SIZE_NATIVE;
+    /// `mem::counting::release_word(word, typed)` (archive 8.69): the
+    /// runtime's release of `word`'s object, for what a strategy's Coil
+    /// release does not free itself (`docs/internals/memory-in-coil.md`,
+    /// step 8): `typed` 0 loses an owner of any word, 1 takes the last
+    /// owner of a typed object word (a slot start whose count read 1).
+    296 "mem_release_word" (2) HEAP_R, NO_CAP => MEM_RELEASE_WORD_ID, MEM_RELEASE_WORD_NATIVE;
+    /// `mem::counting::release_tree(word)` (archive 8.69): release the
+    /// young enum `word` names, whose last owner let go, and each enum its
+    /// words held the last owner of: native code calls the strategy's
+    /// `tree` hook, compiled out of line; elsewhere the runtime releases
+    /// it as `release_word(word, 1)` does.
+    297 "mem_release_tree" (1) HEAP_R, NO_CAP => MEM_RELEASE_TREE_ID, MEM_RELEASE_TREE_NATIVE;
+    298 "mem_host_available" (0) RAW_WRITE, NO_CAP, LEAF => MEM_HOST_AVAILABLE_ID, MEM_HOST_AVAILABLE_NATIVE;
+    299 "mem_host_alloc" (1) RAW_WRITE, NO_CAP, LEAF => MEM_HOST_ALLOC_ID, MEM_HOST_ALLOC_NATIVE;
+    300 "mem_host_resize" (3) RAW_WRITE, NO_CAP, LEAF => MEM_HOST_RESIZE_ID, MEM_HOST_RESIZE_NATIVE;
+    301 "mem_host_free" (2) RAW_WRITE, NO_CAP, LEAF => MEM_HOST_FREE_ID, MEM_HOST_FREE_NATIVE;
 }
 
 /// The number twin of a native that copies its last argument for another
@@ -761,7 +872,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 270);
+    assert!(HOST_NATIVES.len() == 302);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");

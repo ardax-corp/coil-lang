@@ -1,0 +1,9 @@
+// Arena and MarkSweep count resources. The machine binds one kind
+// and the instance's current drop registration. Other kinds stay
+// counted, including handles, streams and suspended frames.
+// Enum registration is a separate transition before first ownership.
+const PLAIN = REGISTERED ^ 1;
+
+const PLAIN_INSTANCE = INSTANCE & PLAIN;
+
+const UNCOUNTED = STRING | ARRAY | ENUM_VALUE | FUNCTION | PLAIN_INSTANCE;

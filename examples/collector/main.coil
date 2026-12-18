@@ -1,0 +1,59 @@
+// @output 2\n4\n
+// @flags --allow-memory=policy
+// @memory fan_in
+// coil --root examples/collector --allow-memory=policy --memory fan_in examples/collector/main.coil
+use policy::FanIn;
+use gc::{collect, upgrade, weak, Weak};
+use io::sync::println;
+use string::format;
+
+static let drops: int = 0;
+
+class Link {
+    pub next: Option<Link>,
+    pub extra: Option<Link>,
+}
+
+impl Link {
+    fn drop() {
+        drops += 1;
+    }
+}
+
+fn ring(bool duplicate) -> Link {
+    let a = new Link(Option::None, Option::None);
+    let b = new Link(Option::Some(a), Option::None);
+    a.next = Option::Some(b);
+    if duplicate {
+        a.extra = Option::Some(b);
+    }
+    return a;
+}
+
+fn discard() -> Weak<Link> {
+    let _ordinary = ring(false);
+    return weak(ring(true));
+}
+
+fn remove_extra(Weak<Link> handle) {
+    match upgrade(handle) {
+        Option::Some(a) => {
+            a.extra = Option::None;
+        },
+        Option::None => {},
+    }
+}
+
+#[allocator(FanIn, minimum = 2)]
+fn main() {
+    // Keep an ordinary ring rooted even when the policy returns false.
+    let control = ring(false);
+    let handle = discard();
+    collect();
+    let _ = println(format("%i", drops));
+    remove_extra(handle);
+    collect();
+    collect();
+    let _ = println(format("%i", drops));
+    control.next = Option::None;
+}

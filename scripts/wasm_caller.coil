@@ -1,0 +1,80 @@
+// Each frame keeps a different live object. The caller and the middle
+// frame do not pass their objects to the collecting function.
+use gc::{collect, weak, upgrade, Weak};
+use io::sync::println;
+use string::format;
+
+shared class Item {
+    pub n: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+}
+
+#[inline(never)]
+fn expired(int n) -> Weak<Item> {
+    let item = new Item(n, 2, 3, 4, 5);
+    return weak(item);
+}
+
+#[inline(never)]
+fn read(Weak<Item> w) -> int {
+    return match upgrade(w) {
+        Some(v) => v.n,
+        None => 0,
+    };
+}
+
+#[inline(never)]
+fn inner(int n) -> int {
+    let local = new Item(n, 2, 3, 4, 5);
+    let live = weak(local);
+    let dead = expired(23);
+    let freed = if collect() > 0 { 1 } else { 0 };
+    if read(live) != n || local.n != n {
+        panic "lost callee";
+    }
+    return freed * 100 + read(dead);
+}
+
+#[inline(never)]
+fn middle(int n) -> int {
+    let held = new Item(n, 2, 3, 4, 5);
+    let live = weak(held);
+    let result = inner(n + 1);
+    if read(live) != n || held.n != n {
+        panic "lost middle";
+    }
+    return result;
+}
+
+#[inline(never)]
+fn down(int depth) -> int {
+    let local = new Item(depth, 2, 3, 4, 5);
+    let v = if depth == 0 { collect() } else { down(depth - 1) };
+    if local.n != depth { panic "missing frame"; }
+    return v;
+}
+
+#[inline(never)]
+fn via(fn(int) -> int f, int n) -> int {
+    return f(n) + 1;
+}
+
+fn main() {
+    let kept = new Item(11, 2, 3, 4, 5);
+    let live = weak(kept);
+    // Both engines must resolve the actual indirect target.
+    let indirect = via(inner, 61);
+    let first = middle(41);
+    let second = inner(51);
+    // Record both the nine-frame decision and the next shorter call.
+    // Both engines can publish both when the snapshot budget fits.
+    let dead = expired(31);
+    let ninth = if down(7) > 0 { 1 } else { 0 };
+    let after = read(dead);
+    let next = expired(32);
+    let recovered = if down(6) > 0 { 1 } else { 0 };
+    let _ = println(format("%i %i %i %i %i %i %i %i %i %i", indirect, first, second, read(live), kept.n, ninth, after, recovered, read(dead), read(next)));
+}

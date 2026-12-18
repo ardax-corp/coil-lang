@@ -1,0 +1,28 @@
+// Low two bits first. A live string has no disposal schedule.
+// The intern index and weak list can both refer to the same object.
+// Clear weak handles (1), unlink the exact intern key (2), recycle (3).
+const RETIRE = LIVE ^ 1;
+
+const INDEX_SHIFT = INTERNED << 1;
+
+const SLOT = 3 << INDEX_SHIFT;
+
+const AFTER_WEAK = SLOT + 2 * INTERNED;
+
+const WEAK_SHIFT = WEAK << 1;
+
+const CLEANUP = AFTER_WEAK << WEAK_SHIFT;
+
+const SCHEDULE = CLEANUP + WEAK;
+
+const PLAN = RETIRE * SCHEDULE;
+
+// A nursery word can retire directly only if no unlink, clear or buffer
+// drop is needed. Zero hands the untouched word to ordinary RC.
+const LINKS = WEAK | INTERNED;
+
+const NO_UNLINK = LINKS ^ 1;
+
+const SIMPLE = PLAN * NO_UNLINK;
+
+const DIRECT = SIMPLE * INLINE;

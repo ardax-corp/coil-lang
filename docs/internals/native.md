@@ -1271,7 +1271,7 @@ through the `dload` gate.
 | Module setup | `compiler/src/codegen/module_setup.rs` |
 | Driver, start | `machine/src/driver.rs`, `machine/src/start.rs` (`run_natively`), `machine/src/worker.rs` |
 | Machine stacks | `machine/src/stacks.rs` |
-| Count ops, safepoints | `compiler/src/mir/rc_insert.rs`, `coil-native` (`emit_rc`, `epoch_mark` / `epoch_check`), `machine/src/memory/rc.rs`, `machine/src/collect.rs` |
+| Count ops, safepoints | `compiler/src/mir/rc_insert.rs`, `coil-native` (`emit_hook` over `mem_rc`, `epoch_mark` / `epoch_check`), `machine/src/memory/rc.rs`, `machine/src/collect.rs` |
 | Inline allocation | `machine/src/memory/inline.rs` (`inline_object`, `layout_fingerprint`), `HeapCounts` |
 | Static and shared `extern` libraries | `--link-static` in `src/cli.rs`, `src/package_app.rs` (`LinkInputs`, `shared_links`), `coil-native` `static_symbol_table`, `machine/src/ffi/static_libs.rs` |
 | Tests | `tests/native_jit_cli.rs`, `tests/package_cli.rs` (`aot_package_links_extern_libraries_statically`) |

@@ -5,8 +5,21 @@ The current archive version is `ARCHIVE_MAJOR.ARCHIVE_MINOR` in
 additive change; any other change to the format bumps the major and resets the
 minor. A runtime loads an archive of its own major and a minor it knows, and no
 other: there are no legacy decoders. The format of the MIR section has a version of
-its own, `FORMAT` in `compiler/src/mir/archive.rs` (32 today; a reader takes
-32 only and refuses any other).
+its own, `FORMAT` in `compiler/src/mir/archive.rs` (33 today; a reader takes
+33 only and refuses any other).
+
+## Major 9
+
+Minor 0 combines the memory branch with the Coil format renderer from
+main. Rebuild archives from both 8.x lineages. They used 8.60 for
+different layouts and section 32 for incompatible MIR bodies. In
+particular, the memory branch retained instruction 23 and added region
+allocations, while main removed instruction 23 without those allocations.
+
+The combined MIR section uses format 33, includes region allocations
+and reserves tag 23. The host table keeps main’s entire prefix through
+`string_concat` at 269. The memory natives follow at 270 through 301.
+Numbers in the memory branch history below refer to its pre-merge builds.
 
 ## Major 8
 
@@ -335,6 +348,127 @@ when `a` ends at its shared buffer's tail). Tag 23 stays reserved and the
 helper `coil_native_format` is gone. The MIR section is a new `FORMAT`, 32
 (`common::MIR_SECTION_NO_FORMAT_OP_FORMAT`), and the reader refuses 31: an
 older archive is recompiled.
+
+### Memory development branch before integration
+
+Minor 84 appends the wide-instance release plan and spill layout indices.
+Older Counting hooks still defer spills to the runtime.
+
+Minor 83 adds the Roots command to the Counting graph cursor. Earlier
+runtimes cannot verify closed-set proposals. The hook order, frame layout
+and MIR format are unchanged. Older cursors reject Roots conservatively.
+
+Minor 82 appends `cycle_walk` and `cycle_cursor`. Programs without these
+entries keep the existing Counting and optional `cycle_keep` paths.
+
+Minor 81 appends `cycle_incoming` and `cycle_keep` for optional Counting policies.
+It also appends `release_due` and `cleanup_due`. Older archives continue to use
+ordinary trial deletion and get the two scheduling decisions from bootstrap.
+
+Minor 80 adds owned slot traversal, root discovery, cleanup sequencing and release hooks.
+
+Minor 79 adds the MarkSweep mark and sweep selection entry.
+
+Minor 78 adds nursery cursor allocation and chunk directory removal hooks.
+
+Minor 77 adds the collector enumeration, drop scheduling and nursery release hooks.
+
+Minor 76 adds the Counting cycle pass entry to the strategy table.
+
+Minor 75 adds the gated `mem::host` byte allocator natives (297–300).
+
+Minor 74 adds the byte buffer allocation, resize and release hooks.
+
+Minor 73 adds the slab hooks for chunk insertion and lookup, old-space
+free lists, stock, page release, region cursors, slot walks, publication
+and remote frees. Layout entries 54 through 61 describe the table's
+segments, length, bounds and directory, and the chunk record's size,
+index and slot size.
+
+Minor 72 (step 9a of `memory-in-coil.md`) adds the
+embedded `mem_slab` module, whose `refill` a native MIR section carries
+for native code to compile as the runtime's `coil_strategy_refill`, and
+grows the layout entries `mem::raw::layout` answers to 54: a nursery
+cursor's used and spare chunk lists and a chunk record's address, link,
+first slot and end (48 to 53; 40 to 47 are step 8b's). A nursery cursor
+grows by those two words.
+
+Minor 71 (step 8b of `memory-in-coil.md`) grows the layout entries
+`mem::raw::layout` answers from 40 to 48: a young instance's header word,
+type word, nursery class and size, the heap's plain class table and its
+length, and the record type ids' range. An 8.70 archive loads unchanged.
+
+Minor 70 adds `ArchivedProgram::strategy_type`, the qualified Coil type
+selected by the entry module. The runtime still reads the capability
+profile from `memory` and heap settings from `memory_options`. The rkyv
+layout changes, so rebuild older archives.
+
+Minor 69 (step 8 of `memory-in-coil.md`) appends host natives **295** and
+**296**, `mem::counting::release_word(word, typed)`, the runtime's release
+of what a strategy's Coil release does not free itself, and
+`release_tree(word)`, the strategy's release of a young enum tree. The layout entries
+`mem::raw::layout` answers grow from 18 to 40 (a free's offsets in the heap,
+a young string's and a young enum's). An 8.68 archive loads unchanged.
+
+Minor 68 (step 7 of `memory-in-coil.md`) appends host natives **290** to
+**294**, `mem::os::map(len)`, `unmap(addr, len)`, `release(addr, len)`,
+`protect(addr, len, access)` and `page_size()`: the OS pages a memory
+strategy written in Coil gets its memory from. An 8.67 archive loads
+unchanged.
+
+Minor 67 (step 5a of `memory-strategy.md`) adds memory strategy code `3`,
+the tracing collector (`--memory gc`, `#[memory(MarkSweep)]`), to the
+archive's memory byte. Objects of such a program carry the traced mark in
+their header's fourth byte, which was always zero; nothing else changes.
+
+Minor 66 (step 4c of `memory-strategy.md`) appends host natives **287** to
+**289**, `mem::region::enter()`, `exit()` and `refill(class, size)`, and
+layout entry 17, `HEAP_REGION_BUMPS`: the open region's cursors, which a
+`#[memory(Arena)] region { }`'s allocations bump. MIR section `FORMAT` 32
+writes each body's region allocations (`MirFunc::region_allocs`, a value
+set after the prefetch loads); a reader refuses format 31.
+
+Minor 65 (step 4a of `memory-strategy.md`) adds memory strategy code `2`,
+the arena (`--memory arena`, `#[memory(Arena)]`), to the archive's memory
+byte. Its archives carry the arena's hooks (`mem_arena::retain`, `release`,
+`alloc`) in the MIR section; an older runtime refuses code `2`.
+
+Minor 64 (step 3d of `memory-strategy.md`) appends host native **286**,
+`mem::raw::layout(which)`: the running runtime's value of a layout entry
+(`common::memory_layout`'s indices). The counting hooks read the header and
+heap layout through it instead of numbers written into their source, so an
+archive's hooks follow the layout of the runtime that runs them. An 8.63
+archive loads unchanged (its hooks carry the numbers of the build that
+compiled them).
+
+Minor 63 (allocation hook, step 3c of `memory-strategy.md`) appends host
+natives **284** and **285**: `mem::counting::counters` (the running heap's
+allocation counters) and `mem::counting::bumps` (its nursery cursors),
+which the counting strategy's `alloc` hook reads. An 8.62 archive loads
+unchanged.
+
+Minor 62 (count hooks, step 3a of `memory-strategy.md`) appends host
+natives **280** to **283**: `mem::raw::heap` (the running heap's address)
+and `mem::raw::shares` (whether objects cross heaps; a constant in native
+code), and the counting strategy's slow paths `mem::counting::count_shared`
+and `release_last`. An 8.61 archive loads unchanged.
+
+Minor 61 (raw memory, step 1 of `memory-strategy.md`) appends host natives
+**269** to **279**, the `mem::raw` module: `load8` / `load16` / `load32` /
+`load64`, `store8` / `store16` / `store32` / `store64`, `cas64`,
+`fetch_add64` and `copy`, each through an address held as an `int`. Native
+code lowers each to its instruction; the MIR interpreter calls the host
+forms. A module that names them needs `--allow-memory`. An 8.60 archive loads
+unchanged.
+
+Minor 60 (memory strategies, step 0 of `memory-strategy.md`) adds
+`ArchivedProgram::memory`, the memory strategy the bodies were compiled for
+(`common::MemoryStrategy::code`: **0** reference counts, **1** none, which
+counts and frees nothing). The runtime runs the program under it, and refuses
+an archive whose code it does not know. The rkyv layout of the program
+changes, so an 8.59 archive no longer decodes: rebuild it.
+
+### Shared history through 8.59
 
 Minor 59 allows a receiving `yield from` to take a scalar completion
 word. Older verifiers require a heap reference. The MIR section 31 byte

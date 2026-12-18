@@ -1,0 +1,92 @@
+// Private bootstrap entry. No addresses or owner handles cross this call.
+use prelude::num::{wrapping_add, wrapping_sub};
+
+#[no_alloc]
+fn spill_plan(int shape, int kinds) -> int {
+    // Bit 4 marks a class whose words trail its header in the same slot.
+    // An enum of the same width owns a separate buffer.
+    let trailing = (shape & 16) != 0;
+    let width = shape & 15;
+    if (shape >> 5) != 0 || (trailing && (width < 5 || width > 8)) {
+        return 0;
+    }
+    if width < 1 || width > 13 || (kinds >> (width << 1)) != 0 {
+        return 0;
+    }
+    // Lanes 1 through D fit before the two terminal opcodes.
+    // Pop low nibble first. Inline and trailing rows have only the slot (E).
+    // A spill also releases the backing buffer (F) before the slot.
+    let plan = 0xe;
+    if width > 4 && !trailing {
+        plan = 0xef;
+    }
+    let i = width;
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        let kind = (kinds >> (i << 1)) & 3;
+        if kind == 0 {
+            return 0;
+        }
+        if kind == 2 {
+            plan = (plan << 4) | wrapping_add(i, 1);
+        }
+    }
+    return plan;
+}
+
+// A uniform vector owns one edge per element. Retire a prefix in bulk
+// but leave the terminal decrement to the usual last-owner machinery.
+#[no_alloc]
+fn vector_release(int owners, int edges) -> int {
+    if edges < 2 || owners < edges {
+        return 0;
+    }
+    if owners == edges {
+        return wrapping_sub(edges, 1);
+    }
+    return edges;
+}
+
+// Reserve a spare slot at half load. A rebuild caused by tombstones
+// can reuse the old capacity. Only live slots affect the growth target.
+#[no_alloc]
+fn map_capacity(int entries, int current) -> int {
+    let cap = current;
+    if cap < 8 {
+        cap = 8;
+    }
+    let need = wrapping_add(entries, 1) << MAP_LOAD_SHIFT;
+    while cap < need {
+        cap = cap << 1;
+    }
+    return cap;
+}
+
+// Called only on growth. A zero request denotes a single word push
+// into full storage. Negative requests denote the target byte count,
+// positive requests count words, lane words or single-precision elements.
+#[no_alloc]
+fn vector_capacity(int current, int request) -> int {
+    if request == 0 && current < 8 {
+        return 8;
+    }
+    let need = request;
+    let floor = 4;
+    if request < 0 {
+        need = wrapping_sub(0, request);
+        floor = 8;
+    }
+    let cap = current << 1;
+    if cap < 0 {
+        return 0;
+    }
+    if cap < floor {
+        cap = floor;
+    }
+    if cap < need {
+        cap = need;
+    }
+    return cap;
+}
+
+fn main() {}

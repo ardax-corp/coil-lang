@@ -1,0 +1,7 @@
+// @expected E0119 — `#[no_alloc]` applies to a function, not a generator.
+#[no_alloc]
+gen fn ones(int n) {
+    yield n;
+}
+
+fn main() {}

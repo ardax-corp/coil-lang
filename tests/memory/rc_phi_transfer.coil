@@ -1,0 +1,69 @@
+// A branch can supply one root to two joining values. The source can
+// also be read independently after the join or on a later loop turn.
+use gc::collect;
+use tests::assert;
+
+class Cell {
+    pub n: int,
+}
+
+#[inline(never)]
+fn make(int n) -> Cell {
+    return new Cell(n);
+}
+
+#[inline(never)]
+fn read(Cell a, Cell b) -> int {
+    return 10 * a.n + b.n;
+}
+
+#[inline(never)]
+fn diamond(Cell borrowed, bool repeat) -> int {
+    let held = make(7);
+    let left = borrowed;
+    let right = held;
+    if repeat {
+        let fresh = make(3);
+        left = fresh;
+        right = fresh;
+    }
+    collect();
+    return read(left, right) + held.n;
+}
+
+#[inline(never)]
+fn carry(int rounds) -> int {
+    let left = make(1);
+    let right = make(2);
+    let i = 0;
+    let sum = 0;
+    while i < rounds {
+        if i % 2 == 0 {
+            let next = make(i + 3);
+            left = next;
+            right = next;
+        } else {
+            left = right;
+            right = make(i + 3);
+        }
+        sum += read(left, right);
+        i += 1;
+    }
+    collect();
+    return sum + read(left, right);
+}
+
+test("a diamond carries one owner and retains a live source") {
+    let saved = make(5);
+    assert!(diamond(saved, true) == 40);
+    assert!(diamond(saved, false) == 64);
+    assert!(saved.n == 5);
+}
+
+test("a loop carries repeated and replaced owners") {
+    assert!(carry(0) == 12);
+    assert!(carry(1) == 66);
+    assert!(carry(2) == 101);
+    assert!(carry(3) == 177);
+    assert!(carry(4) == 234);
+}

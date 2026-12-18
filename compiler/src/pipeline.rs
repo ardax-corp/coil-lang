@@ -169,6 +169,15 @@ pub struct Pipeline {
     hir_inline: Option<bool>,
     /// `--early-free on|off`; `None` follows the opt level.
     early_free: Option<bool>,
+    /// `--memory`: the strategy the program's bodies are compiled for.
+    memory: common::MemoryStrategy,
+    /// Qualified strategy type, independent of the runtime policy it uses.
+    registered_strategy: Option<(String, String)>,
+    allocator_hooks: crate::strategy::Overrides,
+    memory_options: common::MemoryOptions,
+    /// `--memory` as given ([`Self::set_memory`]): `#[memory(...)]` on the
+    /// entry module's `fn main` may name the same strategy, no other.
+    memory_flag: Option<String>,
     /// Host/test `dload` grants (stem + file to hash). Not set from CLI flags.
     extra_dload_grants: Vec<(String, PathBuf)>,
     /// Host/test extra stems with no lock hash (`set_dload_allowlist`).
@@ -281,7 +290,7 @@ impl Pipeline {
             if let Some(on) = self.hir_inline {
                 c.set_hir_inline(on);
             }
-            if let Some(on) = self.early_free {
+            if let Some(on) = self.early_free_setting() {
                 c.set_early_free(on);
             }
             c.set_include_tests(self.include_tests);
@@ -336,6 +345,7 @@ impl Pipeline {
         self.entry_file = Some(file.to_path_buf());
         self.enqueue_file(file.to_path_buf());
         self.discover_all();
+        let selection_errors = self.choose_program_memory(file);
         if cancelled() {
             return None;
         }
@@ -401,6 +411,13 @@ impl Pipeline {
                 .map(|m| self.remap_generated(&item.file, m))
                 .collect();
             results.push((item.file, messages));
+        }
+        for (path, error) in selection_errors {
+            if let Some((_, messages)) = results.iter_mut().find(|(file, _)| *file == path) {
+                messages.push(error);
+            } else {
+                results.push((path, vec![error]));
+            }
         }
         Some(results)
     }
@@ -664,6 +681,11 @@ impl Pipeline {
             par_loop_grain_cap: None,
             hir_inline: None,
             early_free: None,
+            memory: common::MemoryStrategy::Counting,
+            registered_strategy: None,
+            allocator_hooks: Vec::new(),
+            memory_options: Default::default(),
+            memory_flag: None,
             extra_dload_grants: Vec::new(),
             extra_dload_stems: Vec::new(),
             host_grants: HostGrants::deny_all(),
@@ -738,7 +760,154 @@ impl Pipeline {
             return true;
         }
         for v in found {
-            let rel = PathBuf::from(&v.file);
+            self.emit_located(&v.file, v.message());
+        }
+        self.failed = true;
+        false
+    }
+
+    /// The program's strategy: `#[allocator(Type, ...)]` on the entry module's
+    /// `fn main`, else `--memory`, else counting. Another module's `fn main`
+    /// may not name one (decision 3 of `memory-strategy.md`), nor may the
+    /// attribute disagree with the flag.
+    fn choose_program_memory(&mut self, entry: &Path) -> Vec<(PathBuf, Message)> {
+        use common::MemoryStrategy;
+        let mut errors: Vec<(PathBuf, Message)> = Vec::new();
+        // This registry belongs to one compilation, including every module
+        // reached from the entry. Never share names across test files.
+        let mut registry = HashMap::new();
+        let mut attr = None;
+        self.registered_strategy = None;
+        self.allocator_hooks.clear();
+        for item in &self.worklist {
+            let path = &item.file;
+            let Some(ast) = self.ast_cache.get(path).and_then(|c| c.ast()) else { continue };
+            if let Some((name, span, args)) = crate::attrs::program_memory(ast) {
+                if path == entry {
+                    attr = Some((name, span, args));
+                } else {
+                    let text = "`#[allocator(...)]` or `#[memory(...)]` chooses the program's memory strategy, so only the entry module's `fn main` may carry it".to_string();
+                    errors.push((path.clone(), Message::error(ErrorCode::MemoryStrategy, text, span.into_range())));
+                }
+            }
+            if crate::macros::embedded_module(path).is_some() {
+                continue;
+            }
+            let module = if path == entry { "" } else { item.namespace.as_deref().unwrap_or_default() };
+            for (span, registration) in crate::strategy::registrations(ast) {
+                let result = registration.and_then(|reg| {
+                    let (key, ty) = (reg.key, reg.ty);
+                    if MemoryStrategy::parse(key).is_ok() || MemoryStrategy::from_type_name(key).is_ok() || MemoryStrategy::from_type_name(ty).is_ok() {
+                        return Err(format!("allocator name `{key}` is reserved for a built-in strategy"));
+                    }
+                    let qualified = if module.is_empty() { ty.to_owned() } else { format!("{module}::{ty}") };
+                    let std::collections::hash_map::Entry::Vacant(slot) = registry.entry(key) else {
+                        return Err(format!("duplicate allocator name `{key}` in this program"));
+                    };
+                    slot.insert((module, qualified, path.clone(), reg));
+                    Ok(())
+                });
+                if let Err(text) = result {
+                    errors.push((path.clone(), Message::error(ErrorCode::MemoryStrategy, text, span.into_range())));
+                }
+            }
+        }
+        // Project manifests can use the class name. Prefer explicit
+        // registrations and resolve types by their full module path only.
+        let flag = self.memory_flag.as_deref().map(|name| {
+            if registry.contains_key(name) || MemoryStrategy::parse(name).is_ok() {
+                return name;
+            }
+            if let Ok(policy) = MemoryStrategy::from_type_name(name) {
+                return policy.name();
+            }
+            registry.iter().find_map(|(&key, (_, ty, _, _))| (ty == name).then_some(key)).unwrap_or(name)
+        });
+        let mut selected = None;
+        if let Some((name, span, _)) = attr {
+            let ast = self.ast_cache.get(entry).and_then(|c| c.ast());
+            let qualified = ast.and_then(|a| crate::strategy::imported(a, name)).and_then(|(parts, original)| {
+                let file = resolve_use_in_roots(&self.roots, &self.project_root, parts, original)?;
+                let module = namespace_of_in_roots(&self.roots, &self.project_root, &file)?;
+                Some(format!("{module}::{original}"))
+            });
+            let ty = qualified.as_deref().unwrap_or(name);
+            match MemoryStrategy::from_type_name(name) {
+                Ok(m) => selected = Some(m.name()),
+                Err(text) => {
+                    selected = registry.iter().find_map(|(&k, (_, t, _, _))| (t == ty).then_some(k));
+                    if selected.is_none() {
+                        errors.push((entry.to_owned(), Message::error(ErrorCode::MemoryStrategy, text, span.into_range())));
+                    }
+                }
+            }
+            if let (Some(key), Some(flag)) = (selected, flag)
+                && flag != key
+            {
+                let text = format!("the selected strategy `{name}` disagrees with `--memory {flag}`");
+                let mut msg = Message::error(ErrorCode::MemoryStrategy, text, span.into_range());
+                msg.with_help(format!("drop the flag, or pass `--memory {key}`"));
+                errors.push((entry.to_owned(), msg));
+            }
+        }
+        let key = selected.or(flag).unwrap_or("rc");
+        let range = attr.map_or(0..0, |(_, span, _)| span.into_range());
+        let memory = match registry.get(key) {
+            Some((module, qualified, _, reg)) => {
+                if !self.host_grants.allows_memory(module) {
+                    let text = format!("allocator `{key}` ({qualified}) requires `--allow-memory`");
+                    errors.push((entry.to_owned(), Message::error(ErrorCode::HostCapDenied, text, range.clone())));
+                }
+                self.registered_strategy = Some((qualified.clone(), key.to_owned()));
+                reg.policy
+            }
+            None => crate::strategy::builtin(key).unwrap_or_else(|text| {
+                errors.push((entry.to_owned(), Message::error(ErrorCode::MemoryStrategy,
+                    format!("{text} or a registered `#[memory_strategy(Name)]`"), range.clone())));
+                MemoryStrategy::default()
+            }),
+        };
+        let mut config = crate::strategy::Config::default();
+        if let Some((_, _, args)) = attr {
+            let fields = registry.get(key).and_then(|(_, _, path, reg)| {
+                let ast = self.ast_cache.get(path)?.ast()?;
+                Some(crate::strategy::fields(ast, reg.ty))
+            }).unwrap_or_default();
+            if let Err(text) = config.apply(args, memory, fields) {
+                errors.push((entry.to_owned(), Message::error(ErrorCode::MemoryStrategy, text, range)));
+            }
+        }
+        self.memory_options = config.options;
+        if errors.is_empty() && let Some((_, qualified, path, reg)) = registry.get(key) {
+            let cache = self.ast_cache.get_mut(path).unwrap();
+            config.initialize(cache, reg.ty);
+            match crate::strategy::overrides(cache, reg.ty, qualified, memory) {
+                Ok(hooks) => self.allocator_hooks = hooks,
+                Err(text) => errors.push((path.clone(), Message::error(ErrorCode::MemoryStrategy, text, 0..0))),
+            }
+        }
+        self.use_memory(memory);
+        errors
+    }
+
+    /// The `#[no_alloc]` check (`codegen/no_alloc.rs`) over the linked
+    /// bodies, for the build's memory strategy. `false` when it refused.
+    fn check_no_alloc(&mut self) -> bool {
+        let found = self.compiler_lazy_mut().take_no_alloc_violations();
+        if found.is_empty() {
+            return true;
+        }
+        for v in found {
+            self.emit_located(&v.file, v.message());
+        }
+        self.failed = true;
+        false
+    }
+
+    /// Emit `message`, located in `file` as codegen recorded it.
+    fn emit_located(&mut self, file: &str, message: Message) {
+        {
+            let rel = PathBuf::from(file);
             let path = if rel.is_absolute() || self.ast_cache.get(&rel).is_some() {
                 rel.clone()
             } else {
@@ -753,11 +922,9 @@ impl Pipeline {
                 .or_else(|| std::fs::read_to_string(&path).ok())
                 .unwrap_or_default();
             let file_id = self.sink.register_source(&path, &src);
-            self.compiler_lazy_mut().push_message(v.message());
+            self.compiler_lazy_mut().push_message(message);
             self.emit_new_messages_for(file_id, &path);
         }
-        self.failed = true;
-        false
     }
 
     /// Emit compiler messages that have not yet been forwarded to the sink.
@@ -958,6 +1125,25 @@ impl Pipeline {
         if from != fmt_render {
             self.record_module_dep(from, &fmt_render);
             self.enqueue_file(fmt_render);
+        }
+    }
+
+    /// Native code counts through the embedded hooks (memory strategies,
+    /// step 3). The hooks already depend on the embedded renderer through
+    /// enqueue_core. Like core, the renderer must not import them back.
+    /// Both strategies' are taken in, as the program's strategy is known
+    /// only once discovery is done; the tree shake keeps its own.
+    fn enqueue_mem_hooks(&mut self, from: &Path) {
+        let all = [crate::macros::mem_rc_module_path(), crate::macros::mem_arena_module_path(), crate::macros::mem_gc_module_path(), crate::macros::mem_region_module_path(), crate::macros::mem_slab_module_path()];
+        if all.iter().any(|h| h == from)
+            || from == crate::macros::core_module_path()
+            || from == crate::macros::fmt_render_module_path()
+        {
+            return;
+        }
+        for hooks in all {
+            self.record_module_dep(from, &hooks);
+            self.enqueue_file(hooks);
         }
     }
 
@@ -1184,13 +1370,11 @@ impl Pipeline {
         if self.processed.contains(&file) {
             return;
         }
-        // The embedded core prelude is `core` wherever the roots are.
-        let ns = if file == crate::macros::core_module_path() {
-            Some(crate::macros::CORE_MODULE.to_string())
-        } else if file == crate::macros::fmt_render_module_path() {
-            Some(crate::macros::FMT_RENDER_MODULE.to_string())
-        } else {
-            namespace_of_in_roots(&self.roots, &self.project_root, &file)
+        // An embedded module (the core prelude, the counting hooks every
+        // module takes in) has its own name wherever the roots are.
+        let ns = match crate::macros::embedded_module(&file) {
+            Some(module) => Some(module.to_string()),
+            None => namespace_of_in_roots(&self.roots, &self.project_root, &file),
         };
         self.processed.push(file.clone());
         self.worklist.push_back(WorkItem {
@@ -1422,10 +1606,10 @@ impl Pipeline {
         }
         if cached.expanded() {
             let expand = cached.take_expand();
-            compiler.apply_expand_result(expand);
+            compiler.apply_expand_result(expand, module);
         } else if let Some(ast) = cached.ast_mut() {
             let expand = crate::attrs::expand_source_in(ast, module);
-            compiler.apply_expand_result(expand);
+            compiler.apply_expand_result(expand, module);
         }
         if let Some(ast) = cached.ast_mut() {
             let templates = compiler.typecheck_module_with(module, ast, &foreign);
@@ -1510,6 +1694,7 @@ impl Pipeline {
                 self.enqueue_uses(&file, &src, unsafe { &*ptr });
             }
             self.enqueue_core(&file);
+            self.enqueue_mem_hooks(&file);
             // Only stop when every worklist entry has been
             // scanned. Length-stable checks alone are wrong:
             // scanning the first of two deps (`use a::*; use
@@ -2005,6 +2190,15 @@ impl Pipeline {
 
         // Discovery + dependency-ordered compile (see `compile`).
         self.discover_all();
+        let entry = self.entry_file.clone().unwrap_or_default();
+        let errors = self.choose_program_memory(&entry);
+        if !errors.is_empty() {
+            for (path, message) in errors {
+                self.emit_located(&path.to_string_lossy(), message);
+            }
+            self.failed = true;
+            return Err(CompileFail);
+        }
         self.expand_user_macros();
         self.compile_discovered_modules();
         // Every module is compiled, foreign clones included: nothing past
@@ -2022,9 +2216,16 @@ impl Pipeline {
 
         // Link every module's bodies once: tree-shake and resolve labels.
         self.step(CompileStep::Link);
+        let hooks = std::mem::take(&mut self.allocator_hooks);
+        if let Err(text) = self.compiler_lazy_mut().install_allocator_hooks(&hooks) {
+            self.emit_spanless_error(ErrorCode::MemoryStrategy, text);
+            return Err(CompileFail);
+        }
         self.compiler_lazy_mut().finalize_bodies();
+        if !self.check_no_alloc() {
+            return Err(CompileFail);
+        }
         self.compute_consts(None);
-
 
         // Warnings are kept for callers to inspect; only hard errors fail.
         if self.had_errors() {
@@ -2140,6 +2341,57 @@ impl Pipeline {
         }
     }
 
+    /// Compile the program for `memory` (`--memory`): the bodies this
+    /// thread's capture hands over ([`crate::mir::take_native_capture`]) get
+    /// the ownership events its capabilities ask for, and the archive
+    /// records it for the runtime.
+    pub fn set_memory(&mut self, memory: common::MemoryStrategy) {
+        self.memory_flag = Some(memory.name().to_owned());
+        self.use_memory(memory);
+    }
+
+    /// A CLI name is resolved only after the program's modules are known.
+    pub fn set_memory_name(&mut self, name: impl Into<String>) {
+        let name = name.into();
+        if let Ok(memory) = crate::strategy::builtin(&name) {
+            self.set_memory(memory);
+        } else {
+            self.memory_flag = Some(name);
+        }
+    }
+
+    /// Compile for `memory` from here on, as the flag or the program chose.
+    fn use_memory(&mut self, memory: common::MemoryStrategy) {
+        self.memory = memory;
+        crate::mir::set_native_memory(memory);
+        if let Some(on) = self.early_free_setting()
+            && self.compiler.get().is_some()
+        {
+            self.compiler_lazy_mut().set_early_free(on);
+        }
+    }
+
+    /// The early frees `--early-free` asks for; with none asked, a strategy
+    /// that counts nothing turns them on at every level: a scope's end is
+    /// then the only place a `drop` runs.
+    fn early_free_setting(&self) -> Option<bool> {
+        self.early_free.or((!crate::bootstrap_memory_capabilities(self.memory).counts).then_some(true))
+    }
+
+    /// The strategy [`Self::set_memory`] set (counting by default).
+    pub fn memory(&self) -> common::MemoryStrategy {
+        self.memory
+    }
+
+    /// The selected user strategy's qualified type and registration key.
+    pub fn registered_strategy(&self) -> Option<&(String, String)> {
+        self.registered_strategy.as_ref()
+    }
+
+    pub fn memory_options(&self) -> common::MemoryOptions {
+        self.memory_options
+    }
+
     pub fn set_opt_level(&mut self, level: crate::OptLevel) {
         self.opt_level = level;
         if self.compiler.get().is_some() {
@@ -2252,6 +2504,9 @@ impl Pipeline {
             main: self.main_offset(),
             exports: self.exports().iter().filter_map(common::ArchivedExport::new).collect(),
             fn_locals: Vec::new(),
+            memory: self.memory.code(),
+            memory_options: self.memory_options,
+            strategy_type: self.registered_strategy.as_ref().map(|(ty, _)| ty.clone()).unwrap_or_else(|| format!("mem::{}", self.memory.type_name())),
         };
         program.set_debug(debug, self.debug_level());
         program
@@ -2453,6 +2708,21 @@ mod tests {
 
     
     use super::Pipeline;
+
+    #[test]
+    fn builtin_selection_rechecks_nofree_for_the_program() {
+        use crate::strategy::BUILTIN_CHOICE;
+        use common::MemoryStrategy::NoFree;
+        let mut pipeline = Pipeline::new();
+        BUILTIN_CHOICE.set(None);
+        pipeline.set_memory_name("none");
+        assert_eq!(BUILTIN_CHOICE.take(), Some(NoFree));
+        // The final program choice must still consult the Coil-derived
+        // profiles after imports and registered strategies are known.
+        assert!(pipeline.choose_program_memory(std::path::Path::new("main.coil")).is_empty());
+        assert_eq!(BUILTIN_CHOICE.take(), Some(NoFree));
+        assert_eq!(pipeline.memory(), NoFree);
+    }
 
     /// Coverage compiles keep never-called functions from accepted files;
     /// the default tree-shake drops them.

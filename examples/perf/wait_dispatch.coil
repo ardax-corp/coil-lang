@@ -1,0 +1,32 @@
+// A single task parks repeatedly on a condition. Loop-carried state
+// keeps the call opaque, so no wait-owner proof needs a task lookup.
+use prelude::task::{task_scope_open, task_scope_close, task_spawn, task_join, task_yield, task_cond_new, task_cond_wait, task_cond_notify};
+use io::sync::print;
+
+static let completed: int = 0;
+
+gen fn waiter(int key, int rounds) -> coroutine<unit, unit, int> {
+    let i = 0;
+    while i < rounds {
+        let _ = task_cond_wait(key);
+        i += 1;
+        completed = i;
+    }
+    return 0;
+}
+
+fn main() {
+    let rounds = 1000000;
+    let scope = task_scope_open();
+    let key = task_cond_new();
+    let id = task_spawn(scope, waiter(key, rounds));
+    let i = 0;
+    while i < rounds {
+        task_yield();
+        task_cond_notify(key);
+        i += 1;
+    }
+    let _ = task_join(id);
+    let _ = task_scope_close(scope);
+    let _ = print(completed.show());
+}

@@ -1,0 +1,325 @@
+// @skip memory-arena Checks Counting finalizer timing.
+// @skip memory-gc Checks Counting finalizer timing.
+// Direct entry without the closure or generator frames of Scope::spawn.
+use prelude::task::{task_scope_open, task_scope_close, task_scope_error, task_spawn, task_join, task_yield, task_cancel, task_cond_new, task_cond_wait, task_cond_notify};
+use gc::collect;
+use tests::assert;
+
+static let drops: int = 0;
+
+static let released: int = 0;
+
+static let value: int = 0;
+
+class Token {
+    pub id: int,
+}
+
+impl Token {
+    fn drop() {
+        drops += self.id;
+        released += 1;
+    }
+}
+
+gen fn direct_wait(int key) -> coroutine<unit, unit, int> {
+    let token = new Token(11);
+    let _ = task_cond_wait(key);
+    value = token.id;
+    return 0;
+}
+
+fn exercise(bool cancel) -> bool {
+    drops = 0;
+    released = 0;
+    value = 0;
+    let s = task_scope_open();
+    let key = task_cond_new();
+    let id = task_spawn(s, direct_wait(key));
+    task_yield();
+    collect();
+    let blocked = drops == 0 && value == 0;
+    if cancel {
+        task_cancel(id);
+    } else {
+        task_cond_notify(key);
+    }
+    collect();
+    let queued = drops == 0 && value == 0;
+    let status = task_join(id);
+    let _ = task_scope_close(s);
+    collect();
+    collect();
+    let finished = if cancel {
+        status == 2 && value == 0
+    } else {
+        status == 0 && value == 11
+    };
+    return blocked && queued && finished && drops == 11 && released == 1;
+}
+
+test("direct wait keeps the owner across a signal") {
+    assert!(exercise(false));
+}
+
+test("direct wait cancellation releases the owner once") {
+    assert!(exercise(true));
+}
+
+gen fn grouped_wait(int key) -> coroutine<unit, unit, int> {
+    let first = new Token(1);
+    let second = new Token(10);
+    let third = new Token(100);
+    let _ = task_cond_wait(key);
+    value = first.id + second.id + third.id;
+    return 0;
+}
+
+test("each blocked task lends and withdraws a complete set of local owners") {
+    drops = 0;
+    released = 0;
+    value = 0;
+    let s = task_scope_open();
+    let a = task_cond_new();
+    let b = task_cond_new();
+    let first = task_spawn(s, grouped_wait(a));
+    let second = task_spawn(s, grouped_wait(b));
+    task_yield();
+    collect();
+    let blocked = drops == 0 && value == 0;
+    task_cond_notify(a);
+    collect();
+    let queued = drops == 0 && value == 0;
+    let status = task_join(first);
+    collect();
+    let resumed = status == 0 && drops == 111 && released == 3 && value == 111;
+    value = 0;
+    task_cancel(second);
+    collect();
+    let cancelling = drops == 111 && value == 0;
+    // Closing the scope waits for the cancelled child's cleanup.
+    let closed = task_scope_close(s);
+    collect();
+    collect();
+    assert!(blocked && queued && resumed && cancelling);
+    assert!(closed == 0 && drops == 222 && released == 6 && value == 0);
+}
+
+gen fn stop_scope() -> coroutine<unit, unit, int> {
+    collect();
+    panic "stop the scope";
+}
+
+test("scope failure unwinds all three owners of its blocked child") {
+    drops = 0;
+    released = 0;
+    value = 0;
+    let s = task_scope_open();
+    let key = task_cond_new();
+    let _ = task_spawn(s, grouped_wait(key));
+    let _ = task_spawn(s, stop_scope());
+    let status = task_scope_close(s);
+    let message = task_scope_error(s);
+    collect();
+    collect();
+    assert!(status == 1 && message == "stop the scope");
+    assert!(released == 3 && drops == 111 && value == 0);
+}
+
+#[inline(never)]
+fn wait_inside(int key) -> int {
+    let inner = new Token(10);
+    let _ = task_cond_wait(key);
+    return inner.id;
+}
+
+gen fn wait_outside(int key) -> coroutine<unit, unit, int> {
+    let outer = new Token(1);
+    let n = wait_inside(key);
+    value = n + outer.id;
+    return 0;
+}
+
+test("a direct helper and its caller release both owners on return and cancellation") {
+    drops = 0;
+    released = 0;
+    value = 0;
+    let s = task_scope_open();
+    let a = task_cond_new();
+    let b = task_cond_new();
+    let first = task_spawn(s, wait_outside(a));
+    let second = task_spawn(s, wait_outside(b));
+    task_yield();
+    collect();
+    let blocked = drops == 0 && value == 0;
+    task_cond_notify(a);
+    collect();
+    let queued = drops == 0 && value == 0;
+    let status = task_join(first);
+    collect();
+    let resumed = status == 0 && drops == 11 && released == 2 && value == 11;
+    value = 0;
+    task_cancel(second);
+    collect();
+    let cancelling = drops == 11 && value == 0;
+    let cancelled = task_join(second);
+    let closed = task_scope_close(s);
+    collect();
+    collect();
+    assert!(blocked && queued && resumed && cancelling);
+    assert!(cancelled == 2 && closed == 0 && drops == 22 && released == 4 && value == 0);
+}
+
+#[inline(never)]
+fn wait_middle(int key) -> int {
+    let middle = new Token(100);
+    let n = wait_inside(key);
+    return n + middle.id;
+}
+
+gen fn wait_chain(int key) -> coroutine<unit, unit, int> {
+    let left = new Token(1);
+    let right = new Token(1000);
+    let n = wait_middle(key);
+    value = n + left.id + right.id;
+    return 0;
+}
+
+test("three waiting frames keep four owners through wake and scope cancellation") {
+    drops = 0;
+    released = 0;
+    value = 0;
+    let s = task_scope_open();
+    let a = task_cond_new();
+    let b = task_cond_new();
+    let first = task_spawn(s, wait_chain(a));
+    let second = task_spawn(s, wait_chain(b));
+    task_yield();
+    collect();
+    let blocked = drops == 0 && released == 0 && value == 0;
+    task_cond_notify(a);
+    collect();
+    let queued = drops == 0 && released == 0 && value == 0;
+    let status = task_join(first);
+    collect();
+    let resumed = status == 0 && drops == 1111 && released == 4 && value == 1111;
+    value = 0;
+    task_cancel(second);
+    collect();
+    let cancelling = drops == 1111 && released == 4 && value == 0;
+    let closed = task_scope_close(s);
+    collect();
+    collect();
+    assert!(blocked && queued && resumed && cancelling);
+    assert!(closed == 0 && drops == 2222 && released == 8 && value == 0);
+}
+
+gen fn two_stops(int key) -> coroutine<unit, unit, int> {
+    let first = new Token(5);
+    let _ = task_cond_wait(key);
+    value = first.id;
+    let later = new Token(7);
+    let _ = task_cond_wait(key);
+    value = first.id + later.id;
+    return 0;
+}
+
+test("a second wait in the same frame cannot borrow the first wait's map") {
+    drops = 0;
+    released = 0;
+    value = 0;
+    let s = task_scope_open();
+    let key = task_cond_new();
+    let child = task_spawn(s, two_stops(key));
+    task_yield();
+    collect();
+    let stopped = drops == 0 && value == 0;
+    task_cond_notify(key);
+    collect();
+    task_yield();
+    collect();
+    let again = value == 5 && released == 0;
+    task_cancel(child);
+    let status = task_join(child);
+    let closed = task_scope_close(s);
+    collect();
+    assert!(stopped && again && status == 2 && closed == 0);
+    assert!(drops == 12 && released == 2 && value == 5);
+}
+
+test("scope failure unwinds both homes of a blocked direct helper") {
+    drops = 0;
+    released = 0;
+    value = 0;
+    let s = task_scope_open();
+    let key = task_cond_new();
+    let _ = task_spawn(s, wait_outside(key));
+    let _ = task_spawn(s, stop_scope());
+    let closed = task_scope_close(s);
+    let message = task_scope_error(s);
+    collect();
+    collect();
+    assert!(closed == 1 && message == "stop the scope");
+    assert!(value == 0 && drops == 11 && released == 2);
+}
+
+gen fn repeat_helper(int key) -> coroutine<unit, unit, int> {
+    let outer = new Token(1);
+    let n = wait_inside(key);
+    value = n + outer.id;
+    let m = wait_inside(key);
+    value = m + outer.id;
+    return 0;
+}
+
+test("a second call to the same waiting helper requires a new caller proof") {
+    drops = 0;
+    released = 0;
+    value = 0;
+    let s = task_scope_open();
+    let key = task_cond_new();
+    let child = task_spawn(s, repeat_helper(key));
+    task_yield();
+    collect();
+    let blocked = drops == 0 && value == 0;
+    task_cond_notify(key);
+    collect();
+    task_yield();
+    collect();
+    let again = value == 11 && drops == 10 && released == 1;
+    task_cancel(child);
+    let status = task_join(child);
+    let closed = task_scope_close(s);
+    collect();
+    collect();
+    assert!(blocked && again && status == 2 && closed == 0);
+    assert!(drops == 21 && released == 3);
+}
+
+gen fn unproved_caller(int key) -> coroutine<unit, unit, int> {
+    let outer = new Token(1);
+    task_yield();
+    let n = wait_inside(key);
+    value = n + outer.id;
+    return 0;
+}
+
+test("a helper also runs under an uncertified caller that already yielded") {
+    drops = 0;
+    released = 0;
+    value = 0;
+    let s = task_scope_open();
+    let key = task_cond_new();
+    let child = task_spawn(s, unproved_caller(key));
+    task_yield();
+    task_yield();
+    collect();
+    let blocked = drops == 0 && value == 0;
+    task_cond_notify(key);
+    let status = task_join(child);
+    let closed = task_scope_close(s);
+    collect();
+    collect();
+    assert!(blocked && status == 0 && closed == 0);
+    assert!(value == 11 && drops == 11 && released == 2);
+}

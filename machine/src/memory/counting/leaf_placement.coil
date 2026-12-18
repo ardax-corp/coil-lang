@@ -1,0 +1,7 @@
+// Only release action 1 (free) permits bypassing the worklist. Keep (0),
+// defer (2) and unchecked (3) all require a fresh decision on pop.
+const BIT = 2 >> ACTION;
+
+const FREE = BIT & 1;
+
+const IMMEDIATE = LEAF & FREE;

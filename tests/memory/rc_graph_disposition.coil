@@ -1,0 +1,93 @@
+// @skip memory-arena Region lifetime extends to heap exit.
+// @skip memory-gc A conservative root may retain a discarded ring.
+use gc::{collect, root, unroot, upgrade, weak, Root, Weak};
+use tests::assert;
+
+shared class Link {
+    pub id: int,
+    pub next: Option<Link>,
+    pub again: Option<Link>,
+}
+
+#[inline(never)]
+fn make(int id) -> Link {
+    let a = new Link(id, Option::None, Option::None);
+    a.next = Option::Some(a);
+    a.again = Option::Some(a);
+    return a;
+}
+
+#[inline(never)]
+fn discard(int id) -> Weak<Link> {
+    return weak(make(id));
+}
+
+#[inline(never)]
+fn hold() -> (Root<Link>, Weak<Link>) {
+    let a = make(11);
+    return (root(a), weak(a));
+}
+
+fn read(Weak<Link> w) -> int {
+    return match upgrade(w) {
+        Option::Some(a) => a.id,
+        Option::None => -1,
+    };
+}
+
+#[inline(never)]
+fn release(Root<Link> handle) {
+    unroot(handle);
+}
+
+test("a rooted ring survives alongside a discarded ring until unroot") {
+    let pair = hold();
+    let handle = pair[0];
+    let live = pair[1];
+    let gone = discard(22);
+    collect();
+    assert!(read(gone) == -1);
+    assert!(read(live) == 11);
+    release(handle);
+    collect();
+    assert!(read(live) == -1);
+}
+
+test("a counted frame retains a ring across collection") {
+    let a = make(37);
+    let w = weak(a);
+    collect();
+    assert!(read(w) == 37);
+    assert!(a.id == 37);
+}
+
+#[inline(never)]
+fn chain(int size) -> (Root<Link>, Weak<Link>) {
+    let first = new Link(1, Option::None, Option::None);
+    let last = first;
+    let i = 1;
+    while i < size {
+        i += 1;
+        let next = new Link(i, Option::None, Option::None);
+        last.next = Option::Some(next);
+        last = next;
+    }
+    last.next = Option::Some(first);
+    return (root(first), weak(last));
+}
+
+fn check_chain(int size) -> bool {
+    let pair = chain(size);
+    let handle = pair[0];
+    let tail = pair[1];
+    collect();
+    let before = read(tail);
+    release(handle);
+    collect();
+    return before == size && read(tail) == -1;
+}
+
+test("the last descendant follows its owner throughout a deep graph") {
+    assert!(check_chain(64));
+    assert!(check_chain(512));
+}

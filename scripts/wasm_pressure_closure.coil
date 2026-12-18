@@ -1,0 +1,67 @@
+use gc::{set_auto_collect, weak, upgrade, Weak};
+use io::sync::println;
+use string::format;
+
+shared class Item {
+    pub n: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+}
+
+#[inline(never)]
+fn expired(int n) -> Weak<Item> {
+    let item = new Item(n, 2, 3, 4, 5);
+    return weak(item);
+}
+
+#[inline(never)]
+fn read(Weak<Item> w) -> int {
+    return match upgrade(w) {
+        Some(v) => v.n,
+        None => 0,
+    };
+}
+
+static let saved: Option<Item> = None;
+
+#[inline(never)]
+fn run_loop(int -> int f, int n) -> int {
+    let caller = new Item(71, 2, 3, 4, 5);
+    let w = weak(caller);
+    let answer = f(n);
+    let _ = println(format("%i %i", caller.n, read(w)));
+    return answer;
+}
+
+#[allocator(MarkSweep, gc_threshold = 8192)]
+fn main() {
+    let capture = new Item(41, 2, 3, 4, 5);
+    let seen = weak(capture);
+    let answer = run_loop(
+        fn (int count) use (capture, seen) {
+            let dead = expired(23);
+            let left = new Item(11, 2, 3, 4, 5);
+            let right = new Item(17, 2, 3, 4, 5);
+            let i = 0;
+            while i < count {
+                let tmp = left;
+                left = right;
+                right = tmp;
+                saved = Some(new Item(i, 2, 3, 4, 5));
+                i += 1;
+            }
+            // No later poll can make a missed back-edge collection look successful.
+            let _ = set_auto_collect(false);
+            let last = match saved {
+                Some(v) => v.n,
+                None => 0,
+            };
+            let _ = println(format("%i %i %i %i", read(dead), left.n, right.n, last));
+            capture.n + read(seen)
+        },
+        501,
+    );
+    let _ = println(answer.show());
+}

@@ -1904,6 +1904,9 @@ impl Compiler {
         if let Some(why) = self.hir_mir_why.take() {
             self.bodies.set_last_mir_why(why);
         }
+        if let Some(loc) = self.hir_no_alloc.take() {
+            self.bodies.set_last_no_alloc(loc);
+        }
     }
 
     /// `hir` lowered straight to MIR, when this phase covers it: plain
@@ -1921,12 +1924,46 @@ impl Compiler {
         lowered
     }
 
+    // A discarded named call can still have a fresh result variable on
+    // its HIR node after the callee's signature has settled on unit.
+    // Resolve direct statements and a unit body's final unit call
+    // only when the full arity and ABI agree.
+    // Otherwise one such node would mark every I64 in the body opaque.
+    fn hir_unit_statements(&self, hir: &HirBody, emit: &HirEmit, reach: &[HirId]) -> Option<HirBody> {
+        if hir.is_generic { return None }
+        let mut resolved = None;
+        for &block in reach {
+            let HirKind::Block { stmts, tail } = &hir.expr(block).kind else { continue };
+            let unit_tail = tail.filter(|_| hir.root == Some(block) && hir.ret.as_ref().is_some_and(crate::layout::is_unit));
+            for id in stmts.iter().copied().chain(unit_tail) {
+                let expr = hir.expr(id);
+                let HirKind::Call { callee: Callee::Named { name, overload: None, .. }, args } = &expr.kind else { continue };
+                if !matches!(expr.ty, Some(Ty::Var(_))) { continue }
+                let Some(call) = emit.plan.calls.get(&id.0) else { continue };
+                if &call.key != name || call.method || call.mono || call.generic.is_some() || call.instance.is_some()
+                    || call.builtin.is_some() || call.pair.is_some() || call.ret != ValueLayout::Boxed
+                    || self.checker.is_overloaded(name) || self.checker.has_receiver(name)
+                    || self.checker.fn_param_names(name).map(<[String]>::len) != Some(args.len())
+                {
+                    continue;
+                }
+                if let Some(ty) = self.checker.fn_declared_return_ty(name).filter(crate::layout::is_unit) {
+                    resolved.get_or_insert_with(|| hir.clone()).exprs[id.0 as usize].ty = Some(ty);
+                }
+            }
+        }
+        resolved
+    }
+
     /// [`Self::hir_lower_mir`], with the body's dictionary parameters known
     /// (`dict_params`: the frame's dictionaries are parameters of its MIR).
     fn hir_lower_mir_in(&mut self, hir: &HirBody, emit: &HirEmit, dict_params: bool) -> Option<crate::mir::MirFunc> {
         // What is decided over the whole body before it lowers: the values
         // it packs, the residue lint, and whether it reads a dictionary.
+        self.hir_no_alloc = hir.no_alloc.then(|| self.loc_from_span(SimpleSpan::from(hir.span.0..hir.span.1)));
         let reach = self.hir_mir_reach(hir, emit);
+        let resolved = self.hir_unit_statements(hir, emit, &reach);
+        let hir = resolved.as_ref().unwrap_or(hir);
         let mut packs = self.hir_mir_packs(hir, emit, &reach);
         packs.unit_fns = self.hir_mir_unit_fns(hir, &reach);
         // A shared generic body's dictionaries are trailing parameters
@@ -2463,7 +2500,8 @@ impl Compiler {
         let frees = passes.frees() && self.opt_options.early_free && quiet && !self.hir_kept_splice_off.get();
         // A stream closes at the end of its local's scope at every level.
         let streams = if frees { None } else { crate::hir::effects::ProgramEffects::keep_streams(body.as_ref().unwrap_or(hir)) };
-        if body.is_none() && !frees && streams.is_none() {
+        let regions = crate::hir::effects::ProgramEffects::has_region(body.as_ref().unwrap_or(hir));
+        if body.is_none() && !frees && streams.is_none() && !regions {
             return Ok(None);
         }
         let fail = |reason, freed: bool| HirRewriteFail { reason, inlined: !spliced.is_empty(), freed };
@@ -2509,6 +2547,16 @@ impl Compiler {
             self.program_effects.early_frees(&self.checker, &module_path, module, at, &host, &slots)
         } else {
             streams
+        };
+        // The objects an arena region makes (memory strategy step 4c): a
+        // flag on each, which the plan does not read.
+        let freed = match regions {
+            true => {
+                let module_path = self.checker.current_module_name().to_string();
+                let at = freed.as_ref().or(body.as_ref()).unwrap_or(hir);
+                self.program_effects.region_makes(&self.checker, &module_path, module, at).or(freed)
+            }
+            false => freed,
         };
         if body.is_none() && freed.is_none() {
             return Ok(None);
@@ -4448,6 +4496,7 @@ impl Compiler {
             stated_escape: body.stated_escape.clone(),
             hints: body.hints,
             realtime: body.realtime,
+            no_alloc: body.no_alloc,
             contract_spans: body.contract_spans.clone(),
             locals: body
                 .locals
@@ -5898,6 +5947,20 @@ impl Compiler {
         for &arg in args {
             arg_tys.push(apply_ty_prune(self.checker.subst(), Self::hir_ty(hir, arg)?));
         }
+        // The plan indexes a module's own free functions by source name,
+        // while a resolved generator call carries the qualified name.
+        // Match both the namespace and the definition before considering
+        // the local clones. Never take a same-named import's specialization.
+        let key = if self.coroutine_fns.contains(key)
+            && let Some((module, name)) = key.rsplit_once("::")
+            && module == self.namespace
+            && let Some(def) = self.checker.interned_def(module, name)
+            && self.mono_plan.specializations_for_fn(name).all(|s| s.key.def_id == def)
+        {
+            name
+        } else {
+            key
+        };
         if !self.checker.fn_has_rest(lookup)
             && let Some(n) = self.mono_plan.specializations_for_fn(key).next().map(|spec| spec.key.subst.len())
             && let Some(vars) = self.checker.fn_type_param_vars(lookup, n)
@@ -11604,6 +11667,7 @@ impl Compiler {
                 let flag = self.hir_natural(hir, emit, args[1]).ok_or("cow-shape")?;
                 self.hir_check_value(hir, emit, args[1], &flag)
             }
+            HirKind::Builtin { op: Builtin::RegionEnter | Builtin::RegionExit, .. } => Ok(()),
             HirKind::Builtin { op: Builtin::FreeEarly { .. }, args } => match self.hir_natural(hir, emit, args[0]) {
                 Some(want @ Rep::Word(_)) => self.hir_check_value(hir, emit, args[0], &want),
                 _ => Err("free-shape"),

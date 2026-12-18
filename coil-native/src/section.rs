@@ -19,9 +19,11 @@ mod tests {
         let mut refused = body();
         refused.mir.emit_refusal = Some("no native code");
         let pcs = HashMap::from([("f".to_string(), 4u32)]);
-        let why = crate::install_section(&encode(&[refused], &pcs, &[])).expect_err("a refused body");
+        let mut bodies = vec![refused];
+        bodies.extend(crate::embedded_hooks().iter().cloned().map(|mir| NativeBody { name: mir.name.clone(), entry: None, mir }));
+        let why = crate::install_section(&encode(&bodies, &pcs, &[]), common::MemoryStrategy::Counting).expect_err("a refused body");
         assert!(why.contains("`f` cannot compile to native code"), "{why}");
-        let why = crate::install_section(&[]).expect_err("no section");
+        let why = crate::install_section(&[], common::MemoryStrategy::Counting).expect_err("no section");
         assert!(why.contains("no native MIR"), "{why}");
     }
 
@@ -53,7 +55,8 @@ mod tests {
         assert_eq!(bodies[0].mir.params, body().mir.params);
 
         let program = crate::jit(&bodies, &back_pcs).expect("jit");
-        assert_eq!(program.entries.len(), 1);
+        // The strategy's allocation entry comes last.
+        assert_eq!(program.entries.iter().filter(|e| !machine::native::is_strategy_pc(e.pc)).count(), 1);
         assert_eq!(program.entries[0].pc, 42);
         let mut ctx = NativeCtx::new(0);
         let marker = 0u8;
