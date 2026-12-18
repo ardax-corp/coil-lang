@@ -92,6 +92,14 @@ fn publish<H: GenHost + ?Sized>(
     c.state = CoroState::Suspended;
     c.native = Some(fiber);
     c.frame = view;
+    #[cfg(coil_linked_lifetime)]
+    if crate::native::linked_lifetime() && view.0 != 0 {
+        let fiber = c.native.as_mut().expect("installed continuation");
+        if fiber.stop.update(true) == 0 {
+            // Missing evidence excludes this coroutine from cycle frees.
+            c.frame = (0, 0);
+        }
+    }
     if arm {
         c.closeable = true;
         let rt = h.rt();
@@ -105,6 +113,10 @@ fn publish<H: GenHost + ?Sized>(
 fn withdraw(gc: RefCoroutine) -> Option<Box<crate::native::GenFiber>> {
     let c = gc.payload_mut();
     c.frame = (0, 0);
+    #[cfg(coil_linked_lifetime)]
+    if let Some(fiber) = &mut c.native && fiber.stop.current().is_some() {
+        fiber.stop.update(false);
+    }
     c.native.take()
 }
 
@@ -317,7 +329,10 @@ fn new_fiber<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine) -> Option<Box<cra
         crate::native::call(&entry, &words, &env)
     });
     let cleanup = entry.cleanup;
-    Some(Box::new(crate::native::GenFiber { coro: Some(coro), stack_limit, stack_base, yielder: std::ptr::null(), call: None, cleanup }))
+    Some(Box::new(crate::native::GenFiber {
+        #[cfg(coil_linked_lifetime)]
+        stop: Default::default(),
+        coro: Some(coro), stack_limit, stack_base, yielder: std::ptr::null(), call: None, cleanup }))
 }
 
 /// Close suspended generator `gc`, whose body runs natively: resume its
