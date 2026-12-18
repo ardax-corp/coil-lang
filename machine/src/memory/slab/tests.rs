@@ -359,3 +359,19 @@ fn byte_classes_reuse_only_the_current_tables_coil_tags() {
         }
     }
 }
+
+#[test]
+fn publication_skips_retired_records_but_keeps_released_chunks() {
+    let mut slab = Slab::new();
+    let layout = Layout::from_size_align(CHUNK, 8).unwrap();
+    let retired = slab.alloc(layout);
+    let released = slab.alloc(layout);
+    slab.free(retired);
+    slab.free(released);
+    assert_eq!(slab.drop_empty_chunks(1, 1), 2 * CHUNK);
+    let id = slab.publish();
+    // Another heap can already own the first address.
+    assert_ne!(global::owner_of_slot(retired.as_ptr() as u64), Some(id));
+    assert_eq!(global::owner_of_slot(released.as_ptr() as u64), Some(id));
+    assert_eq!(slab.alloc(layout), released);
+}
