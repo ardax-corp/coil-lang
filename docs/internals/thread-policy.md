@@ -47,7 +47,7 @@ sleeps a slice.
 ## Limits of the folding
 
 `bootstrap_int_constant` folds top-level `const`s of integers. A
-parenthesized subexpression does not fold today, so the policy names each
+parenthesized subexpression does not fold today (#3419), so the policy names each
 intermediate (`RAN`, `MISSED`, `STUCK`) instead. Each output is checked
 against its range when the table is built; `thread_policy`'s unit test
 checks the whole table against the Rust rules it replaced.
