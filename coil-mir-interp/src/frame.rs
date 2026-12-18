@@ -32,7 +32,6 @@ pub(crate) struct Frame {
     pub(crate) applied: Option<(usize, u32, u32)>,
     // The caller stays stopped at this same apply until its child
     // pops. Never restore this witness to the active collection path.
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub(crate) parked_apply: Option<(usize, u32, u32)>,
 }
 

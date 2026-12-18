@@ -1291,6 +1291,15 @@ impl ParkedCall {
         self.kind == PARK_YIELD && crate::conservative::append_parked(self.state as usize, out)
     }
 
+    pub(crate) fn mir_stop(&self, entry: &NativeEntry, kind: u64) -> Option<(usize, std::num::NonZeroUsize, u64)> {
+        if self.kind != kind || self.entry.pc != entry.pc || self.entry.data != entry.data {
+            return None;
+        }
+        let key = self.state as usize;
+        let (generation, operand) = crate::conservative::stop_operand(key)?;
+        Some((key, generation, operand))
+    }
+
     pub(crate) fn wait_key(&self) -> Option<usize> {
         (self.kind == PARK_WAIT).then_some(self.state as usize)
     }

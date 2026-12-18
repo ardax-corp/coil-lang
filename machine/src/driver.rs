@@ -77,6 +77,8 @@ pub(crate) struct Below {
     key: i64,
 }
 
+type MirPair = (crate::task::MirWait, [(usize, std::num::NonZeroUsize); 2]);
+
 /// A child task parked at a wait ([`crate::native::parks`]).
 struct ParkedTask {
     // Bind the immutable activation to the actual scheduler operation,
@@ -1952,8 +1954,7 @@ impl Driver<'_> {
         unreachable!("no fibers: a task parks")
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    fn wasi_no_close_edges(&self) -> Option<()> {
+    fn no_close_edges(&self) -> Option<()> {
         let rt = &self.rt;
         // A sweep can decrement counted edges even when a conservative
         // word keeps their target marked. Never let that schedule a
@@ -1965,7 +1966,7 @@ impl Driver<'_> {
             rt.heap.rc_children(o, &mut children);
             if children.iter().any(|child| matches!(child, crate::memory::Object::Coroutine(_))) {
                 if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
-                    eprintln!("coil roots: wasi retained coroutine edge");
+                    eprintln!("coil roots: retained coroutine edge");
                 }
                 return None;
             }
@@ -2178,7 +2179,7 @@ impl Driver<'_> {
         let words = task.len().checked_add(generator.len()).filter(|&n| n <= crate::roots::limit()).ok_or("budget")?;
         // No counted edge may schedule a close as a side effect
         // of sweeping an unreachable owner. Never run cleanup here.
-        self.wasi_no_close_edges().ok_or("close-edge")?;
+        self.no_close_edges().ok_or("close-edge")?;
         // The blocking ResumeCoro actually holds this suspended
         // handle. Do not rely on a matching scalar elsewhere.
         if !task.contains(&edge.handle) || depth == 0 || depth.checked_add(frames).is_none()
@@ -2346,6 +2347,15 @@ impl Driver<'_> {
                     Some(Block::Join(target)) => Some(WaitQueue::Join(target)),
                     _ => None,
                 }.map(|queue| MirWait { task: id, queue, coroutine: coro.as_ptr() as u64, generation });
+            }
+            #[cfg(not(target_family = "wasm"))]
+            if call.kind == crate::native::PARK_BELOW && !self.park_retry
+                && self.program.native.mir_parks && self.rt.heap.memory() == common::MemoryStrategy::MarkSweep
+                && self.rt.sched.as_ref().is_some_and(|s| s.current == id)
+                && let Some((receipt, _)) = self.mir_pair(id, &call)
+                && let Some(rec) = self.rt.sched.as_mut().and_then(|s| s.tasks.get_mut(&id))
+            {
+                rec.mir_wait = Some(receipt);
             }
             #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
             let wait = if !self.park_retry && self.rt.heap.memory() == common::MemoryStrategy::MarkSweep {
@@ -2692,6 +2702,87 @@ impl Driver<'_> {
 }
 
 impl Driver<'_> {
+    // A task blocked in ResumeCoro owns the outer call. The actual
+    // resume operand must resolve to a separate waiting generator. Its
+    // call was parked first. Neither activation can resume while borrowed.
+    fn mir_pair(&self, id: u64, call: &crate::native::ParkedCall) -> Option<MirPair> {
+        use crate::memory::{CoroState, Object};
+        use crate::task::{Block, Cancel, MirWait, ROOT, TaskState, WaitQueue};
+        let s = self.rt.sched.as_ref()?;
+        let rec = s.tasks.get(&id)?;
+        let Block::Cond(key) = rec.block? else { return None };
+        let parent = rec.coro?;
+        let p = parent.as_ref();
+        let entry = self.program.native.lookup(p.resume_ip)?;
+        let (outer, generation, handle) = call.mir_stop(&entry, crate::native::PARK_BELOW)?;
+        let Object::Coroutine(child) = self.rt.heap.find_object_by_addr(handle)? else { return None };
+        let c = child.as_ref();
+        let body = self.program.native.lookup(c.resume_ip)?;
+        let fiber = c.native.as_ref()?;
+        let leaf = fiber.call.as_ref()?;
+        let (inner, first, arg) = leaf.mir_stop(&body, crate::native::PARK_WAIT)?;
+        if id == ROOT || rec.state != TaskState::Blocked || !rec.started || rec.wake.is_some()
+            || rec.cancel != Cancel::None || rec.shield != 0 || rec.timer_seq.is_some()
+            || !p.started || p.state != CoroState::Suspended || p.native.is_some()
+            || p.closeable || p.frame != (0, 0) || p.saved_stack.len() != usize::from(entry.arity)
+            || outer == inner || first >= generation || arg != key as u64
+            || handle != child.as_ptr() as u64 || parent.as_ptr() == child.as_ptr()
+            || !body.generator || !c.started || c.state != CoroState::Suspended
+            || !c.saved_stack.is_empty() || c.saved_live_mask != 0 || c.frame != (0, 0)
+            || !c.closeable || !body.cleanup || !fiber.cleanup || !leaf.cleanup()
+        {
+            return None;
+        }
+        let receipt = MirWait {
+            task: id, coroutine: parent.as_ptr() as u64, generation,
+            queue: WaitQueue::Below(key, handle, first),
+        };
+        Some((receipt, [(outer, generation), (inner, first)]))
+    }
+
+    // Deliberately separate from ordinary waits. There must be exactly
+    // two coroutine slots, one condition entry, and no additional owner.
+    fn paired_words(&self, id: u64, parked: &ParkedTask, words: &mut Vec<u64>) -> Option<usize> {
+        use crate::memory::Object;
+        use crate::task::{Cancel, ROOT, TaskState, WaitQueue};
+        let s = self.rt.sched.as_ref()?;
+        let r = s.tasks.get(&ROOT)?;
+        let rec = s.tasks.get(&id)?;
+        let (receipt, mut keys) = self.mir_pair(id, &parked.call)?;
+        let WaitQueue::Below(key, handle, _) = receipt.queue else { return None };
+        if self.gen_waiting || self.park_retry || parked.retry || rec.mir_wait != Some(receipt) || s.current != ROOT
+            || s.live != 1 || s.tasks.len() != 2 || !s.released.is_empty() || !s.run_queue.is_empty()
+            || s.cond_waits.len() != 1 || s.cond_waits.get(&key)?.as_slice() != [id]
+            || r.state != TaskState::Running || r.coro.is_some() || r.mir_wait.is_some() || r.block.is_some()
+            || s.tasks.values().any(|t| t.wake.is_some() || t.cancel != Cancel::None || t.shield != 0
+                || t.ending.is_some() || !t.inner.is_empty() || t.wait_published || t.notified_wait.is_some()
+                || !t.joiners.is_empty() || t.timer_seq.is_some())
+            || !self.rt.closeables || !self.rt.finalizer_by_type.is_empty()
+            || !self.rt.heap.sole_close_registration(handle)
+        {
+            return None;
+        }
+        let mut slots = [Some(receipt.coroutine), Some(handle)];
+        let parent = rec.coro?;
+        let args = &parent.as_ref().saved_stack;
+        if args.len() > u64::BITS as usize { return None }
+        let mut mask = 0u64;
+        for o in self.rt.heap.objects() {
+            for (i, word) in args.iter().enumerate() {
+                if word.heap_addr() == o.addr() { mask |= 1u64 << i }
+            }
+            if matches!(o, Object::Coroutine(_)) {
+                if o.is_finalized() { return None }
+                slots.iter_mut().find(|v| **v == Some(o.addr()))?.take();
+            }
+        }
+        if slots.iter().any(Option::is_some) || mask != parent.as_ref().saved_live_mask { return None }
+        self.no_close_edges()?;
+        // An incomplete buffer never escapes parked_words into the trace.
+        (crate::conservative::append_waits(&mut keys, words)
+            && words.len() <= crate::roots::limit()).then_some(2)
+    }
+
     // Before task_end withdraws the blocked receipt, identify a sole
     // sibling stopped in a direct MIR join. Never recover a missing receipt
     // just from a ready status or a reused activation address.
@@ -2782,6 +2873,7 @@ impl Driver<'_> {
             let rec = s.tasks.get(&id).ok_or(missing)?;
             let task = self.parked_tasks.get(&id).ok_or(missing)?;
             let consistent = match queue {
+                WaitQueue::Below(..) => false,
                 WaitQueue::Condition(key) => rec.state == TaskState::Blocked
                     && rec.block == Some(Block::Cond(key)) && rec.wake.is_none(),
                 WaitQueue::Join(target) => target != ROOT && target != id
@@ -2865,6 +2957,12 @@ impl GcHost for Driver<'_> {
             || self.rt.native_roots.len() != 1 || !crate::conservative::active_mir_buffers()
         {
             return Err("parked-frames");
+        }
+        if self.parked_tasks.len() == 1
+            && let Some((&id, task)) = self.parked_tasks.iter().next()
+            && task.call.kind == crate::native::PARK_BELOW
+        {
+            return self.paired_words(id, task, words).ok_or("parked-task");
         }
         let mut waiters = self.waiting_mir_words(words)?;
         let mut count = 0;
@@ -2959,7 +3057,7 @@ impl GcHost for Driver<'_> {
             let active = frames?;
             self.wasi_blocked(active, &mut words)?;
             if pressure {
-                self.wasi_no_close_edges()?;
+                self.no_close_edges()?;
                 if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
                     eprintln!("coil roots: wasi blocked pressure frames={active} total={}", words.len());
                 }
@@ -3004,7 +3102,7 @@ impl GcHost for Driver<'_> {
         // a close while borrowing parked owners from its caller chain.
         if pressure && rt.closeables && set.len == 0 { return None }
         if set.len != 0 && (pressure || snapshot.compiled_chain) {
-            self.wasi_no_close_edges()?;
+            self.no_close_edges()?;
         }
         if set.len > 0 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
             eprintln!("coil roots: wasi census parked={} total={}", set.len, words.len());

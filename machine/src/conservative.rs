@@ -972,6 +972,7 @@ pub mod wasi {
 /// keyed by the box identity, never by a dereferenceable borrowed view.
 /// No other thread can revoke or reuse that key while the host owns it.
 struct Publication {
+    operand: Option<u64>,
     key: usize,
     generation: std::num::NonZeroUsize,
     words: Vec<u64>,
@@ -994,6 +995,18 @@ impl ParkedWords {
     /// The caller owns the unique stable box at `key`, supplies its entire
     /// immutable word set, and revokes the token before moving or freeing it.
     pub unsafe fn publish(key: usize, regs: &[u64], scratch: &[u64], send: Option<u64>) -> Option<Self> {
+        // SAFETY: same immutable lease, without an operation witness.
+        unsafe { Self::publish_stop(key, regs, scratch, send, None) }
+    }
+
+    /// Publish an immutable activation with a checked leaf operand.
+    ///
+    /// # Safety
+    /// Same as publish. A supplied operand must name the actual suspended
+    /// resume handle or condition key, including its validated caller chain.
+    pub unsafe fn publish_stop(
+        key: usize, regs: &[u64], scratch: &[u64], send: Option<u64>, operand: Option<u64>,
+    ) -> Option<Self> {
         let n = regs.len().checked_add(scratch.len())?.checked_add(usize::from(send.is_some()))?;
         if key == 0 || regs.is_empty() {
             return None;
@@ -1010,7 +1023,7 @@ impl ParkedWords {
         // On exhaustion all future publications fail closed.
         registry.last = registry.last.checked_add(1)?;
         let generation = std::num::NonZeroUsize::new(registry.last)?;
-        registry.entries.push(Publication { key, generation, words });
+        registry.entries.push(Publication { operand, key, generation, words });
         Some(Self(key))
     }
 }
@@ -1021,6 +1034,12 @@ impl Drop for ParkedWords {
         let i = all.iter().position(|p| p.key == self.0).expect("published activation");
         all.swap_remove(i);
     }
+}
+
+pub(crate) fn stop_operand(key: usize) -> Option<(std::num::NonZeroUsize, u64)> {
+    let registry = PARKED.lock();
+    let p = registry.entries.iter().find(|p| p.key == key)?;
+    Some((p.generation, p.operand?))
 }
 
 pub(crate) fn parked_generation(key: usize) -> Option<std::num::NonZeroUsize> {

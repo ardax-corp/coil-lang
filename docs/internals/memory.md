@@ -458,6 +458,22 @@ generation under the registry lock. The census accepts exactly one
 finished target and its one ready joiner. Cancellation, unrelated
 finished tasks, failed targets and join chains inhibit collection.
 
+Native parked MIR can also trace a sole task stopped in a generator
+resume when the generator itself waits directly on a channel condition.
+The scheduler owns the task coroutine. The driver owns the task call.
+The resume operand names the generator whose continuation owns the
+second call. The interpreter checks each complete caller chain and
+copies registers, inline homes and scratch into two immutable records.
+An external home, an outstanding send or an opaque caller prevents
+this paired proof. The inner publication precedes the outer one.
+
+The driver matches both generations and operands to the blocked
+condition, the two heap slots and the one close registration. A counted
+edge that might schedule a close during sweeping inhibits collection.
+Notification or cancellation withdraws the receipt before dispatch.
+A new wait needs two fresh publications. Pending wakes, unrelated
+generators and deeper waiting-generator chains remain unsupported.
+
 Other live scheduler shapes, mixed execution, debugger frames, external
 homes, a missing publication or an active generator inhibit collection.
 

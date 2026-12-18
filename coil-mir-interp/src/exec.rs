@@ -189,13 +189,14 @@ fn wait_mask_requires_the_whole_frame_in_the_shared_window() {
 /// # Safety
 /// The frames and their bodies belong to this live, just unlinked
 /// activation. No callback may run before the inventory is copied.
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 unsafe fn parked_operand<'a>(
     a: &'a Activation, ctx: &NativeCtx, frames: impl Iterator<Item = &'a Frame>,
 ) -> Option<u64> {
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    if a.mixed.is_some() { return None }
     if !std::ptr::eq(a.ctx, ctx) || ctx.calls != 0 || a.site_record[0] != 0
         || !ctx.resume.is_null() || ctx.park != 0 || ctx.bail != 0
-        || ctx.gen_homes != 0 || ctx.gen_mask != 0 || a.mixed.is_some()
+        || ctx.gen_homes != 0 || ctx.gen_mask != 0
         || a.callee.is_some() || a.rerun || a.rerun_op || a.send.is_some()
         || !a.locals.is_empty() || crate::debug::active()
         || !unsafe { ctx.pads.as_ref() }?.is_empty()
@@ -301,14 +302,23 @@ unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
         if act.parked {
             act.parked = false;
             let mut state = Box::new(Parked { tag: 0, act, roots: None });
-            if !cfg!(target_family = "wasm") && matches!((*ctx).park_kind, rt::PARK_YIELD | rt::PARK_WAIT)
+            if !cfg!(target_family = "wasm") && matches!((*ctx).park_kind, rt::PARK_YIELD | rt::PARK_WAIT | rt::PARK_BELOW)
                 && (*ctx).heap.as_ref().is_some_and(|h| h.memory() == common::MemoryStrategy::MarkSweep)
                 && state.act.callee.is_none() && !state.act.frames.is_empty()
                 && state.act.frames.iter().all(|frame| frame.homes.is_null())
             {
                 let key = std::ptr::from_ref(&*state) as usize;
                 let a = &state.act;
-                state.roots = machine::conservative::ParkedWords::publish(key, &a.regs, &a.scratch, a.send);
+                let operand = if matches!((*ctx).park_kind, rt::PARK_BELOW | rt::PARK_WAIT) {
+                    parked_operand(a, &*ctx, a.frames.iter())
+                } else {
+                    None
+                };
+                // Pair only a fully checked resume with its condition wait.
+                // Existing direct waits and yields still copy all words.
+                state.roots = machine::conservative::ParkedWords::publish_stop(
+                    key, &a.regs, &a.scratch, a.send, operand,
+                );
             }
             let parked = Box::into_raw(state);
             (*ctx).parked = parked.cast();
@@ -643,7 +653,6 @@ fn push(act: &mut Activation, body: &Body, homes: *mut u64) -> bool {
         body, base, block: exec.entry, ip: AT_BLOCK_START, homes,
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
         applied: None,
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
         parked_apply: None,
     });
     true
@@ -1329,14 +1338,17 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                             // continuation. Every argument (including captures)
                             // is now in the activation. Bind the edge to this
                             // child until pop, replacement or unwind.
-                            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
                             if pair.is_none() && *dicts == 0 && args.len() == cf.params.len()
                                 && !callee.is_drop && cf.home_base.is_none()
                                 && cf.ret_hi_ty.is_none() && cf.ret_more_tys.is_empty()
                             {
                                 let (child, callers) = (*act).frames.split_last_mut().unwrap();
                                 let parent = callers.last().unwrap();
-                                child.applied = Some((pc, parent.block, parent.ip));
+                                let edge = Some((pc, parent.block, parent.ip));
+                                #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                                { child.applied = edge; }
+                                #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+                                { child.parked_apply = edge; }
                             }
                             return Flow::Entered;
                         }

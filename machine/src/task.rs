@@ -109,6 +109,7 @@ pub(crate) enum WaitQueue {
     Condition(CondId),
     Join(TaskId),
     Joined(TaskId),
+    Below(CondId, u64, std::num::NonZeroUsize),
     Notified,
 }
 
