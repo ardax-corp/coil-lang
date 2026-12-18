@@ -1,0 +1,60 @@
+use gc::{collect, set_auto_collect};
+use prelude::task::{task_yield, task_cond_new, task_cond_wait, task_cond_notify};
+use task::{scope, Scope, Task};
+use io::sync::println;
+use string::format;
+
+fn garbage() {
+    let i = 0;
+    while i < 200 {
+        let _ = Vec::from([i, i + 1, i + 2]);
+        i += 1;
+    }
+}
+
+// Only the two joiners retain the target and its managed result.
+fn start(Scope s, int key) -> Vec<Task<int>> {
+    let target = s.spawn(fn () use (key) {
+        let _ = task_cond_wait(key);
+        return Vec::from([41, 42]);
+    });
+    let a = s.spawn(fn () use (target) {
+        let held = Vec::from([53, 54]);
+        let value = target.join().unwrap_or(Vec::from([0, 0]));
+        return held[1] + value[1];
+    });
+    let b = s.spawn(fn () use (target) {
+        let held = Vec::from([63, 64]);
+        let value = target.join().unwrap_or(Vec::from([0, 0]));
+        return held[0] + value[0];
+    });
+    return Vec::from([a, b]);
+}
+
+fn run(bool cancel) {
+    let result = scope(fn (Scope s) use (cancel) {
+        let key = task_cond_new();
+        let pair = start(s, key);
+        task_yield();
+        task_cond_notify(key);
+        task_yield();
+        if cancel {
+            pair[0].cancel();
+        }
+        garbage();
+        let freed = collect();
+        let a = pair[0].join().unwrap_or(0);
+        let b = pair[1].join().unwrap_or(0);
+        let _ = println(format("siblings %i %i %i", a, b, freed));
+        return b;
+    });
+    if result.unwrap_or(-1) != 104 {
+        panic "lost joiner";
+    }
+}
+
+fn main() {
+    let _ = set_auto_collect(false);
+    run(false);
+    run(true);
+}

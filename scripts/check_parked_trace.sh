@@ -98,6 +98,26 @@ printf 'result 96 0\nresult 96 0\nresult 0 0\n' | diff -u - "$tmp/out"
 grep -Eq '^coil roots: gc incomplete source=snapshot .* retain-all$' "$tmp/err"
 if grep -q '^coil roots: gc complete ' "$tmp/err"; then exit 1; fi
 echo "successful sibling join retains the managed result, cancellation revokes the receipt"
+args[0]=scripts/trace_joiners.coil
+joiners_check() {
+    "$@" >"$tmp/out" 2>"$tmp/err"
+    grep -Eq '^siblings 96 104 [1-9][0-9]*$' "$tmp/out"
+    grep -qx 'siblings 0 104 0' "$tmp/out"
+    test "$(grep -Ec '^coil roots: gc complete source=snapshot .*task=3 .*parity=ok$' "$tmp/err")" = 1
+    test "$(grep -cx 'coil roots: gc incomplete source=parked-frames retain-all' "$tmp/err")" = 1
+    local words
+    words=$(sed -n 's/^coil roots: gc parked-mir frames=2 words=\([1-9][0-9]*\)$/\1/p' "$tmp/err")
+    test -n "$words"
+    COIL_ROOT_SNAPSHOT_MAX=$((words - 1)) "$@" >"$tmp/out" 2>"$tmp/err"
+    printf 'siblings 96 104 0\nsiblings 0 104 0\n' | diff -u - "$tmp/out"
+    if grep -q '^coil roots: gc complete ' "$tmp/err"; then exit 1; fi
+}
+for opt in -O0 -O2; do
+    joiners_check "$coil" --mir "$opt" "${args[@]}"
+    "$coil" compile "$opt" "${args[@]}" -o "$tmp/joiners.ccoil"
+    joiners_check "$coil" run --mir --no-build-cache "$tmp/joiners.ccoil"
+done
+echo "all ready siblings retain the shared result, cancellation and partial publication retain all"
 args[0]=scripts/trace_parked_pair.coil
 pair_check() {
     "$@" >"$tmp/out" 2>"$tmp/err"

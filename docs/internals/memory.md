@@ -448,14 +448,15 @@ on that target's list and its own block record must name that target.
 Cancellation can leave a stale list entry, so the list alone never
 authorizes collection. Completion withdraws the blocked receipt.
 
-A sole parked sibling joining a successful target can be traced between
+Parked siblings joining the same successful target can be traced between
 wake and dispatch. The managed result belongs to `Task<R>.__value`.
 The scheduler keeps the finished coroutine rooted with an empty saved
 stack and sends only a scalar status. The driver checks the blocked
-relation before completion and the ready state afterwards. No task
-can dispatch in between. It then renews the immutable activation's
-generation under the registry lock. The census accepts exactly one
-finished target and its one ready joiner. Cancellation, unrelated
+relation for each distinct waiter before completion and the ready states
+afterwards. No task can dispatch in between. It renews each immutable
+activation's generation under the registry lock. The census requires
+exactly one finished target and a matching receipt from every parked
+child naming that target. Cancellation, unrelated
 finished tasks, failed targets and join chains inhibit collection.
 
 Native parked MIR can also trace a sole task stopped in a generator

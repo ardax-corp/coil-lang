@@ -2458,9 +2458,9 @@ impl Driver<'_> {
             let cancelling = self.rt.sched.as_ref().and_then(|s| s.tasks.get(&id)).is_some_and(|r| r.cancel == Cancel::Unwinding);
             match (failed, msg) {
                 (false, _) => {
-                    let waiter = self.join_receipt(id);
+                    let waiters = self.join_receipts(id);
                     self.rt.task_end(id, TaskState::Done, None);
-                    if let Some((key, wait)) = waiter {
+                    for (key, wait) in waiters.into_iter().flatten() {
                         self.publish_join(id, key, wait);
                     }
                 }
@@ -2820,26 +2820,33 @@ impl Driver<'_> {
             && words.len() <= crate::roots::limit()).then_some(2)
     }
 
-    // Before task_end withdraws the blocked receipt, identify a sole
-    // sibling stopped in a direct MIR join. Never recover a missing receipt
-    // just from a ready status or a reused activation address.
-    fn join_receipt(&self, target: u64) -> Option<(usize, crate::task::MirWait)> {
+    // Capture the complete set before task_end withdraws the blocked
+    // receipts. A stale join list or a missing activation invalidates it.
+    fn join_receipts(&self, target: u64) -> Option<Vec<(usize, crate::task::MirWait)>> {
         use crate::task::{Block, Cancel, TaskState, WaitQueue};
         let s = self.rt.sched.as_ref()?;
         let t = s.tasks.get(&target)?;
-        let &[id] = t.joiners.as_slice() else { return None };
-        let r = s.tasks.get(&id)?;
-        let wait = r.mir_wait?;
-        let parked = self.parked_tasks.get(&id)?;
-        if s.current != target || t.state != TaskState::Running || t.cancel != Cancel::None
-            || r.scope != t.scope || r.state != TaskState::Blocked || r.cancel != Cancel::None
-            || r.block != Some(Block::Join(target)) || r.wake.is_some() || parked.retry
-            || wait.task != id || wait.queue != WaitQueue::Join(target)
-            || wait.coroutine != r.coro?.as_ptr() as u64
-        {
+        if t.joiners.is_empty() || s.current != target || t.state != TaskState::Running || t.cancel != Cancel::None {
             return None;
         }
-        Some((parked.call.wait_key()?, wait))
+        let mut waits = Vec::new();
+        waits.try_reserve_exact(t.joiners.len()).ok()?;
+        for &id in &t.joiners {
+            let r = s.tasks.get(&id)?;
+            let wait = r.mir_wait?;
+            let parked = self.parked_tasks.get(&id)?;
+            if r.scope != t.scope || r.state != TaskState::Blocked || r.cancel != Cancel::None
+                || r.block != Some(Block::Join(target)) || r.wake.is_some() || parked.retry
+                || wait.task != id || wait.queue != WaitQueue::Join(target)
+                || wait.coroutine != r.coro?.as_ptr() as u64
+            {
+                return None;
+            }
+            waits.push((parked.call.wait_key()?, wait));
+        }
+        waits.sort_unstable_by_key(|(_, wait)| wait.task);
+        if waits.windows(2).any(|w| w[0].1.task == w[1].1.task) { return None }
+        Some(waits)
     }
 
     // No dispatch occurs across task_end. The result lives in Task<R>.__value,
@@ -2880,9 +2887,10 @@ impl Driver<'_> {
             return Err(missing);
         }
         // One extra record is allowed only for the completed sibling
-        // named by the sole ready waiter. The scheduler still roots its
+        // named by every ready joiner. The scheduler still roots its
         // inert coroutine until scope removal.
-        let mut completed = false;
+        let mut completed = None;
+        let mut joined = 0;
         let mut ids = HashSet::new();
         let mut keys = Vec::new();
         ids.try_reserve(n).map_err(|_| missing)?;
@@ -2924,8 +2932,8 @@ impl Driver<'_> {
                     let t = s.tasks.get(&target).ok_or(missing)?;
                     let coro = t.coro.ok_or(missing)?;
                     let c = coro.as_ref();
-                    completed = true;
-                    n == 1 && target != ROOT && target != id && t.scope == rec.scope
+                    joined += 1;
+                    *completed.get_or_insert(target) == target && target != ROOT && target != id && t.scope == rec.scope
                         && t.state == TaskState::Done && t.started && t.block.is_none()
                         && t.wake.is_none() && t.mir_wait.is_none() && t.joiners.is_empty()
                         && c.started && c.state == crate::memory::CoroState::Done
@@ -2948,7 +2956,7 @@ impl Driver<'_> {
             }
             keys.push((task.call.wait_key().ok_or(missing)?, receipt.generation));
         }
-        if s.tasks.len() - 1 != n + usize::from(completed) {
+        if (completed.is_some() && joined != n) || s.tasks.len() - 1 != n + usize::from(completed.is_some()) {
             return Err(missing);
         }
         if ids.len() != n || keys.len() != n || coros.len() != n
