@@ -1211,7 +1211,7 @@ pub(crate) unsafe fn sole_mir_entry(a: &crate::frame::Activation, body: &Body, c
     }
     // SAFETY: the interpreter is at its zero-argument host invocation.
     if !unsafe { a.active_frames(c, body) } { return false }
-    if !CALLERS.with_borrow(|s| s.links.is_empty() && s.words.is_empty()) { return false }
+    if !CALLERS.with_borrow(|s| s.ancestor.is_none() && s.links.is_empty() && s.words.is_empty()) { return false }
     // A nested attempt must never borrow or discard a live loan.
     let held = LOAN.take();
     let idle = held.is_none();

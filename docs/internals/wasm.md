@@ -247,6 +247,9 @@ the interpreter;
 - **Direct yields after a mixed call.** A standalone compiled main may
   explicitly collect after an interpreted helper returns. The runner checks
   the main spill, call records and absence of live interpreter buffers.
+  A sole interpreted main can also explicitly collect when its register
+  and empty scratch buffers account for every live interpreter registration
+  and no compiled caller, loan or argument remains outstanding.
   With no scheduler owners, the driver checks each heap coroutine against
   the active handles. Each suspension needs its own direct yield record
   with matching entry, generation, state and homes. The interpreter must

@@ -3204,7 +3204,7 @@ impl GcHost for Driver<'_> {
             return Some(words);
         }
         // Only after excluding all scheduler owners can the single
-        // compiled entry supply depth for the heap generator census.
+        // active entry supply depth for the heap generator census.
         let frames = if snapshot.mixed_main { Some(1) } else { frames };
         // Resolved pressure is certified only by the scheduler census.
         if snapshot.trigger == Some(crate::conservative::wasi::Pressure::Resolved) { return None }

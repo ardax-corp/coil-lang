@@ -549,7 +549,7 @@ pub mod wasi {
         body: usize,
         pub(crate) words: Vec<u64>,
         pub(crate) census_frames: Option<usize>,
-        // Sole compiled entry in a mixed package. Only the independent
+        // Sole active entry in a mixed package. Only the independent
         // heap walk may admit its direct yields, never a scheduler census.
         pub(crate) mixed_main: bool,
         // The active closure stack alone. Never authorizes the general
@@ -940,6 +940,26 @@ pub mod wasi {
     pub unsafe fn publish_mixed_main(ctx: *mut NativeCtx, body: usize, regs: &[u64], invoke: impl FnOnce() -> u64) -> u64 {
         let _clear = if super::on() && super::WORDS.lock().is_empty() {
             install(ctx, body, regs, &[], None, None, Source::MixedMain)
+        } else {
+            ACTIVE.take();
+            None
+        };
+        invoke()
+    }
+
+    /// # Safety
+    /// The sole MIR entry has no outstanding compiled call, borrowed
+    /// arguments or external homes. Match both Vec identities registered
+    /// by Activation::link, including empty scratch. No other activation
+    /// may be linked. This grants no authority over scheduler owners.
+    #[allow(clippy::ptr_arg)] // Registration identifies Vecs, not their allocations.
+    pub unsafe fn publish_mir_main(
+        ctx: *mut NativeCtx, body: usize, regs: &Vec<u64>, scratch: &Vec<u64>, invoke: impl FnOnce() -> u64,
+    ) -> u64 {
+        let linked = matches!(super::WORDS.lock().as_slice(), [(base, r), (other, s)]
+            if base == other && *r == std::ptr::from_ref(regs) as usize && *s == std::ptr::from_ref(scratch) as usize);
+        let _clear = if super::on() && linked && scratch.is_empty() {
+            install(ctx, body, regs, scratch, None, None, Source::MixedMain)
         } else {
             ACTIVE.take();
             None

@@ -1682,9 +1682,11 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                     if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
                         eprintln!("coil roots: wasi active MIR frames=1 words={}", (*act).regs.len());
                     }
-                    // No compiled caller or parked census. The driver
-                    // additionally verifies the original main identity.
-                    machine::conservative::wasi::publish_mixed(ctx, (*ctx).entry_data as usize, &(*act).regs, invoke)
+                    // The activation is complete. Match its linked buffers
+                    // before asking the driver to check each dormant owner.
+                    machine::conservative::wasi::publish_mir_main(
+                        ctx, (*ctx).entry_data as usize, &(*act).regs, &(*act).scratch, invoke,
+                    )
                 } else {
                     invoke()
                 };
