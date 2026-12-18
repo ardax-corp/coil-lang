@@ -15,6 +15,9 @@
 
 use super::{Heap, Object, counting::cycles::ReclaimMode};
 
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+type SynchronousPlan = (Vec<(Object, bool)>, Vec<u64>);
+
 impl Heap {
     // Borrow the complete selected set without changing
     // the heap. Preserve the order of last edges, even across dead arrays.
@@ -23,7 +26,7 @@ impl Heap {
         &self,
         garbage: &[Object],
         accepts: impl Fn(u32, usize) -> bool,
-    ) -> Option<(Vec<(Object, bool)>, Vec<u64>)> {
+    ) -> Option<SynchronousPlan> {
         // Returning a batch hold calls rc_drop, which also drains pending
         // zero counts and handoffs. Their descendants are outside this
         // projection. Leave the queue intact for the ordinary release path.
