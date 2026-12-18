@@ -122,18 +122,18 @@ args[0]=scripts/trace_parked_pair.coil
 pair_check() {
     "$@" >"$tmp/out" 2>"$tmp/err"
     awk '
-        NR == 1 && ($1 != "bytes" || $2 < 6400 || $3 != 0 || $4 < 6400) { exit 1 }
+        NR == 1 && ($1 != "bytes" || $2 < 6400 || $3 < 6400 || $4 < 6400) { exit 1 }
         NR == 2 && $0 != "428360" { exit 1 }
         END { if (NR != 2) exit 1 }
     ' "$tmp/out"
-    test "$(grep -Ec '^coil roots: gc complete source=snapshot .*task=1 .*parity=ok$' "$tmp/err")" = 2
-    test "$(grep -cx 'coil roots: gc incomplete source=parked-task retain-all' "$tmp/err")" = 1
+    test "$(grep -Ec '^coil roots: gc complete source=snapshot .*task=1 .*parity=ok$' "$tmp/err")" = 3
     local -a sizes=()
     while read -r size; do sizes+=("$size"); done < <(sed -n 's/^coil roots: gc parked-mir frames=2 words=\([1-9][0-9]*\)$/\1/p' "$tmp/err")
-    test "${#sizes[@]}" = 2
-    # A budget below either whole inventory must reject both attempts.
+    test "${#sizes[@]}" = 3
+    test "${sizes[0]}" = "${sizes[1]}"
+    # A budget below the smallest inventory must reject all attempts.
     local limit=${sizes[0]}
-    if (( sizes[1] < limit )); then limit=${sizes[1]}; fi
+    if (( sizes[2] < limit )); then limit=${sizes[2]}; fi
     COIL_ROOT_SNAPSHOT_MAX=$((limit - 1)) "$@" >"$tmp/out" 2>"$tmp/err"
     printf 'bytes 0 0 0\n428360\n' | diff -u - "$tmp/out"
     test "$(grep -cx 'coil roots: gc incomplete source=parked-task retain-all' "$tmp/err")" = 3
@@ -144,7 +144,48 @@ for opt in -O0 -O2; do
     "$coil" compile "$opt" "${args[@]}" -o "$tmp/pair.ccoil"
     pair_check "$coil" run --mir --no-build-cache "$tmp/pair.ccoil"
 done
-echo "channel waiter and generator traced across repark, pending wake and short census retain all"
+# The scheduler delivers a status. The channel's typed buffer owns the
+# payload until the receiver takes it, including the ready interval.
+sed -e 's/Channel<int>/Channel<Item>/g' -e 's/Ok(v) => v,/Ok(v) => v.n,/' \
+    -e 's/ch.send(2)/ch.send(new Item(2, 3, 4, 5, 6))/' \
+    -e 's/ch.send(3)/ch.send(new Item(3, 3, 4, 5, 6))/' \
+    scripts/trace_parked_pair.coil >"$tmp/managed.coil"
+args[0]="$tmp/managed.coil"
+for opt in -O0 -O2; do
+    pair_check "$coil" --mir "$opt" "${args[@]}"
+    "$coil" compile "$opt" "${args[@]}" -o "$tmp/managed.ccoil"
+    pair_check "$coil" run --mir --no-build-cache "$tmp/managed.ccoil"
+done
+echo "channel waiter and generator traced across notification and repark, short census retains all"
+# A cancel between the signal and dispatch revokes the pair. There is
+# no receiver for a second send. Check recovery after scope cleanup.
+awk '/let _ = ch.send\(3\);/ { next }
+     { print }
+     /let _ = ch.send\(2\);/ { print "        t.cancel();" }' \
+    scripts/trace_parked_pair.coil >"$tmp/cancel_pair.coil"
+for name in parked_wait parked_join ready_join joiners cancel_pair; do
+    src="scripts/trace_$name.coil"
+    if [[ $name == cancel_pair ]]; then src="$tmp/cancel_pair.coil"; fi
+    {
+        sed '$d' "$src"
+        echo '    garbage();'
+        echo '    let _ = println(format("recovered %i", collect()));'
+        echo '}'
+    } >"$tmp/recovery.coil"
+    args[0]="$tmp/recovery.coil"
+    for opt in -O0 -O2; do
+        "$coil" --mir "$opt" "${args[@]}" >"$tmp/out" 2>"$tmp/err"
+        grep -Eq '^coil roots: gc incomplete source=parked-(task|frames) retain-all$' "$tmp/err"
+        if [[ $name == cancel_pair ]]; then
+            awk 'NR == 1 && ($1 != "bytes" || $2 < 6400 || $3 != 0) { exit 1 }
+                 NR == 2 && $0 != "-1" { exit 1 }' "$tmp/out"
+            grep -qx 'coil roots: gc incomplete source=parked-task retain-all' "$tmp/err"
+        fi
+        awk 'END { if ($1 != "recovered" || $2 < 6400) exit 1 }' "$tmp/out"
+        grep '^coil roots: gc ' "$tmp/err" | tail -1 | grep -Eq '^coil roots: gc complete source=snapshot .*parity=ok$'
+    done
+done
+echo "cancelled waits retain all until cleanup and collect again afterwards"
 args[0]=scripts/trace_active_generator.coil
 active_check() {
     "$@" >"$tmp/out" 2>"$tmp/err"

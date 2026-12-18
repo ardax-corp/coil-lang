@@ -1730,11 +1730,17 @@ impl Driver<'_> {
                 self.wait(ctx, Some(Block::Cond(arg(0))))
             }
             14 => {
+                #[cfg(not(target_family = "wasm"))]
+                let pair = self.blocked_pair(arg(0));
                 if let Some(s) = self.rt.sched.as_mut() {
                     #[cfg(not(target_family = "wasm"))]
                     s.notify_cond(arg(0), |id| Some(self.tasks.get_mut(&id)?.wait.take()?.record_depth));
                     #[cfg(target_family = "wasm")]
                     s.notify_cond(arg(0), |_| None);
+                }
+                #[cfg(not(target_family = "wasm"))]
+                if let Some(pair) = pair {
+                    self.notify_pair(pair);
                 }
                 unit
             }
@@ -2353,6 +2359,7 @@ impl Driver<'_> {
                 && self.program.native.mir_parks && self.rt.heap.memory() == common::MemoryStrategy::MarkSweep
                 && self.rt.sched.as_ref().is_some_and(|s| s.current == id)
                 && let Some((receipt, _)) = self.mir_pair(id, &call)
+                && matches!(receipt.queue, crate::task::WaitQueue::Below(..))
                 && let Some(rec) = self.rt.sched.as_mut().and_then(|s| s.tasks.get_mut(&id))
             {
                 rec.mir_wait = Some(receipt);
@@ -2770,6 +2777,38 @@ impl Driver<'_> {
         Some((active, keys.len()))
     }
 
+    // The single waiter cannot resume while the driver signals this
+    // condition. Capture identities only, never a borrowed frame view.
+    #[cfg(not(target_family = "wasm"))]
+    fn blocked_pair(&self, key: crate::task::CondId) -> Option<MirPair> {
+        if self.parked_tasks.len() != 1 { return None }
+        let s = self.rt.sched.as_ref()?;
+        if s.current != crate::task::ROOT || !s.run_queue.is_empty() || s.cond_waits.len() != 1 { return None }
+        let &[id] = s.cond_waits.get(&key)?.as_slice() else { return None };
+        let parked = self.parked_tasks.get(&id)?;
+        if parked.retry || parked.call.kind != crate::native::PARK_BELOW { return None }
+        let pair = self.mir_pair(id, &parked.call)?;
+        (s.tasks.get(&id)?.mir_wait == Some(pair.0)).then_some(pair)
+    }
+
+    // ready() withdrew the blocked receipt. A direct condition signal
+    // neither dispatches nor writes to either continuation. Channel data
+    // stays in the channel buffer and the only wake word is STATUS_OK.
+    #[cfg(not(target_family = "wasm"))]
+    fn notify_pair(&mut self, (wait, keys): MirPair) {
+        use crate::task::{Cancel, MirWait, STATUS_OK, TaskState, WaitQueue, Wake};
+        if let WaitQueue::Below(key, handle, _) = wait.queue
+            && let Some(s) = self.rt.sched.as_mut()
+            && s.cond_waits.is_empty() && s.run_queue.len() == 1 && s.run_queue.front() == Some(&wait.task)
+            && let Some(r) = s.tasks.get_mut(&wait.task)
+            && r.state == TaskState::Ready && r.block.is_none() && r.cancel == Cancel::None
+            && r.mir_wait.is_none() && matches!(r.wake, Some(Wake::Status(STATUS_OK)))
+            && let Some((generation, first)) = crate::conservative::renew_pair(keys)
+        {
+            r.mir_wait = Some(MirWait { queue: WaitQueue::NotifiedBelow(key, handle, first), generation, ..wait });
+        }
+    }
+
     // A task blocked in ResumeCoro owns the outer call. The actual
     // resume operand must resolve to a separate waiting generator. Its
     // call was parked first. Neither activation can resume while borrowed.
@@ -2778,7 +2817,12 @@ impl Driver<'_> {
         use crate::task::{Block, Cancel, MirWait, ROOT, TaskState, WaitQueue};
         let s = self.rt.sched.as_ref()?;
         let rec = s.tasks.get(&id)?;
-        let Block::Cond(key) = rec.block? else { return None };
+        let notified = match (rec.state, rec.block, rec.wake) {
+            (TaskState::Blocked, Some(Block::Cond(_)), None) => false,
+            (TaskState::Ready, None, Some(crate::task::Wake::Status(crate::task::STATUS_OK)))
+                if matches!(rec.mir_wait?.queue, WaitQueue::NotifiedBelow(..)) => true,
+            _ => return None,
+        };
         let parent = rec.coro?;
         let p = parent.as_ref();
         let entry = self.program.native.lookup(p.resume_ip)?;
@@ -2789,11 +2833,11 @@ impl Driver<'_> {
         let fiber = c.native.as_ref()?;
         let leaf = fiber.call.as_ref()?;
         let (inner, first, arg) = leaf.mir_stop(&body, crate::native::PARK_WAIT)?;
-        if id == ROOT || rec.state != TaskState::Blocked || !rec.started || rec.wake.is_some()
+        if id == ROOT || !rec.started
             || rec.cancel != Cancel::None || rec.shield != 0 || rec.timer_seq.is_some()
             || !p.started || p.state != CoroState::Suspended || p.native.is_some()
             || p.closeable || p.frame != (0, 0) || p.saved_stack.len() != usize::from(entry.arity)
-            || outer == inner || first >= generation || arg != key as u64
+            || outer == inner || first >= generation || (!notified && rec.block != Some(Block::Cond(arg as i64)))
             || handle != child.as_ptr() as u64 || parent.as_ptr() == child.as_ptr()
             || !body.generator || !c.started || c.state != CoroState::Suspended
             || !c.saved_stack.is_empty() || c.saved_live_mask != 0 || c.frame != (0, 0)
@@ -2803,13 +2847,17 @@ impl Driver<'_> {
         }
         let receipt = MirWait {
             task: id, coroutine: parent.as_ptr() as u64, generation,
-            queue: WaitQueue::Below(key, handle, first),
+            queue: if notified {
+                WaitQueue::NotifiedBelow(arg as i64, handle, first)
+            } else {
+                WaitQueue::Below(arg as i64, handle, first)
+            },
         };
         Some((receipt, [(outer, generation), (inner, first)]))
     }
 
     // Deliberately separate from ordinary waits. There must be exactly
-    // two coroutine slots, one condition entry, and no additional owner.
+    // two coroutine slots, one condition or ready entry, and no additional owner.
     fn paired_words(&self, id: u64, parked: &ParkedTask, words: &mut Vec<u64>) -> Option<usize> {
         use crate::memory::Object;
         use crate::task::{Cancel, ROOT, TaskState, WaitQueue};
@@ -2817,12 +2865,17 @@ impl Driver<'_> {
         let r = s.tasks.get(&ROOT)?;
         let rec = s.tasks.get(&id)?;
         let (receipt, mut keys) = self.mir_pair(id, &parked.call)?;
-        let WaitQueue::Below(key, handle, _) = receipt.queue else { return None };
+        let handle = match receipt.queue {
+            WaitQueue::Below(key, handle, _) if s.run_queue.is_empty()
+                && s.cond_waits.len() == 1 && s.cond_waits.get(&key)?.as_slice() == [id] => handle,
+            WaitQueue::NotifiedBelow(_, handle, _) if s.cond_waits.is_empty()
+                && s.run_queue.len() == 1 && s.run_queue.front() == Some(&id) => handle,
+            _ => return None,
+        };
         if self.gen_waiting || self.park_retry || parked.retry || rec.mir_wait != Some(receipt) || s.current != ROOT
-            || s.live != 1 || s.tasks.len() != 2 || !s.released.is_empty() || !s.run_queue.is_empty()
-            || s.cond_waits.len() != 1 || s.cond_waits.get(&key)?.as_slice() != [id]
+            || s.live != 1 || s.tasks.len() != 2 || !s.released.is_empty() || r.wake.is_some()
             || r.state != TaskState::Running || r.coro.is_some() || r.mir_wait.is_some() || r.block.is_some()
-            || s.tasks.values().any(|t| t.wake.is_some() || t.cancel != Cancel::None || t.shield != 0
+            || s.tasks.values().any(|t| t.cancel != Cancel::None || t.shield != 0
                 || t.ending.is_some() || !t.inner.is_empty() || t.wait_published || t.notified_wait.is_some()
                 || !t.joiners.is_empty() || t.timer_seq.is_some())
             || !self.rt.closeables || !self.rt.finalizer_by_type.is_empty()
@@ -2949,7 +3002,7 @@ impl Driver<'_> {
             let rec = s.tasks.get(&id).ok_or(missing)?;
             let task = self.parked_tasks.get(&id).ok_or(missing)?;
             let consistent = match queue {
-                WaitQueue::Below(..) => false,
+                WaitQueue::Below(..) | WaitQueue::NotifiedBelow(..) => false,
                 WaitQueue::Condition(key) => rec.state == TaskState::Blocked
                     && rec.block == Some(Block::Cond(key)) && rec.wake.is_none(),
                 WaitQueue::Join(target) => target != ROOT && target != id

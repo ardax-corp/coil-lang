@@ -471,9 +471,15 @@ this paired proof. The inner publication precedes the outer one.
 The driver matches both generations and operands to the blocked
 condition, the two heap slots and the one close registration. A counted
 edge that might schedule a close during sweeping inhibits collection.
-Notification or cancellation withdraws the receipt before dispatch.
-A new wait needs two fresh publications. Pending wakes, unrelated
-generators and deeper waiting-generator chains remain unsupported.
+A direct condition signal withdraws the blocked receipt. The scheduler
+delivers only a scalar success status. The channel stores the value in
+its typed buffer before the signal. Neither parked activation can move
+during this transition. The driver checks the sole waiter and its two
+original generations, then renews both under one lock. Collection now
+requires the new receipt, both current generations and the sole ready
+queue entry. Cancellation and dispatch revoke the receipt. A new wait
+needs two fresh publications. Other wakes, unrelated generators and
+deeper waiting-generator chains remain unsupported.
 
 A separate native MIR path covers explicit collection in a running
 generator after a yield, including a chain of `yield from` calls. A

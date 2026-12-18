@@ -110,10 +110,11 @@ pub(crate) enum WaitQueue {
     Join(TaskId),
     Joined(TaskId),
     Below(CondId, u64, std::num::NonZeroUsize),
+    NotifiedBelow(CondId, u64, std::num::NonZeroUsize),
     Notified,
 }
 
-/// Non-owning facts installed by the driver only for a blocked MIR call.
+/// Non-owning facts for a parked MIR call, revoked before dispatch.
 /// No activation pointer survives in the scheduler.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MirWait {

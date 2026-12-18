@@ -72,7 +72,7 @@ fn main() {
             panic "lost root";
         }
         let _ = ch.send(2);
-        // The notification withdraws the relation until the next park.
+        // The scheduler has signalled the task but has not dispatched it yet.
         garbage();
         let pending = collect();
         task::yield_now();

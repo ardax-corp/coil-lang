@@ -1057,6 +1057,26 @@ pub(crate) fn renew_wait(key: usize, old: std::num::NonZeroUsize) -> Option<std:
     Some(fresh)
 }
 
+/// A condition notification only delivers a scalar status. Both boxes
+/// still own their immutable words. Supersede both generations together,
+/// preserving the child-before-parent order of the original stops.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn renew_pair(
+    [(outer, later), (inner, earlier)]: [(usize, std::num::NonZeroUsize); 2],
+) -> Option<(std::num::NonZeroUsize, std::num::NonZeroUsize)> {
+    if outer == inner || earlier >= later { return None }
+    let mut registry = PARKED.lock();
+    let find = |key, generation| registry.entries.iter().position(|p| p.key == key && p.generation == generation);
+    let parent = find(outer, later)?;
+    let child = find(inner, earlier)?;
+    let first = std::num::NonZeroUsize::new(registry.last.checked_add(1)?)?;
+    let second = std::num::NonZeroUsize::new(first.get().checked_add(1)?)?;
+    registry.last = second.get();
+    registry.entries[child].generation = first;
+    registry.entries[parent].generation = second;
+    Some((second, first))
+}
+
 pub(crate) fn append_parked(key: usize, out: &mut Vec<u64>) -> bool {
     let all = &PARKED.lock().entries;
     let Some(p) = all.iter().find(|p| p.key == key) else { return false };
@@ -1312,6 +1332,35 @@ mod tests {
             assert!(coverage().is_err());
             assert_eq!(thread_stack_base(), 0);
         }).join().unwrap();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn paired_notification_requires_both_original_stops_and_revokes_both() {
+        let child = Box::new([11u64]);
+        let parent = Box::new([22u64]);
+        let a = child.as_ptr() as usize;
+        let b = parent.as_ptr() as usize;
+        // SAFETY: both boxes stay immutable until their guards drop.
+        let _inner = unsafe { ParkedWords::publish(a, &*child, &[], None) }.unwrap();
+        let outer = unsafe { ParkedWords::publish(b, &*parent, &[], None) }.unwrap();
+        let x = (a, parked_generation(a).unwrap());
+        let y = (b, parked_generation(b).unwrap());
+        assert!(renew_pair([x, y]).is_none());
+        assert!(renew_pair([y, (b, x.1)]).is_none());
+        let (second, first) = renew_pair([y, x]).unwrap();
+        assert!(y.1 < first && first < second);
+        assert!(renew_pair([y, x]).is_none());
+        let mut words = Vec::new();
+        assert!(!append_waits(&mut [(b, second), x], &mut words));
+        assert!(!append_waits(&mut [y, (a, first)], &mut words));
+        assert!(words.is_empty());
+        assert!(append_waits(&mut [(b, second), (a, first)], &mut words));
+        words.sort_unstable();
+        assert_eq!(words, [11, 22]);
+        drop(outer);
+        assert!(renew_pair([(b, second), (a, first)]).is_none());
+        assert_eq!(parked_generation(a), Some(first));
     }
 
     #[test]
