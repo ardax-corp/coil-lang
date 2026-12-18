@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux x86-64 GNU. Build coil and coil-rt together, then pass the CLI
+# Run from the repository root on Linux x86-64 GNU. Build coil and coil-rt together, then pass the CLI
 # and stdlib root. COIL_RT_LIB may point to the matching libcoil.a.
 set -euo pipefail
 coil=${1:-target/release/coil}
@@ -7,6 +7,34 @@ root=${2:-.deps/coil-stdlib/src}
 export COIL_RT_LIB=${COIL_RT_LIB:-$(dirname "$coil")/libcoil.a}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+
+# Verify the public source and standalone executable paths without a
+# libc grant. The embedded test below additionally forces realloc failure.
+example=examples/host_allocator.coil
+if "$coil" --no-build-cache --root "$root" "$example" >"$tmp/denied" 2>&1; then
+    echo "expected a missing memory grant" >&2
+    exit 1
+fi
+grep -q E0414 "$tmp/denied"
+if "$coil" --no-build-cache --root "$root" --allow-memory \
+    tests/host/compile_fail/extern_libc_denied.coil >"$tmp/libc" 2>&1; then
+    echo "memory access must not grant user libc imports" >&2
+    exit 1
+fi
+grep -q E0410 "$tmp/libc"
+for engine in native mir; do
+    flags=()
+    if [[ $engine == mir ]]; then flags+=(--mir); fi
+    answer=$("$coil" --no-build-cache --root "$root" --allow-memory "${flags[@]}" "$example")
+    [[ $answer == 42 ]]
+done
+"$coil" package --no-build-cache --root "$root" --allow-memory --strip-symbols none "$example" -o "$tmp/example"
+answer=$("$tmp/example")
+[[ $answer == 42 ]]
+for entry in alloc:malloc resize:realloc free:free; do
+    objdump -d --disassemble="coil_bootstrap_system_${entry%:*}" "$tmp/example" >"$tmp/code"
+    grep -F "<${entry#*:}@GLIBC_" "$tmp/code"
+done
 
 cat >"$tmp/system.coil" <<'COIL'
 use mem::host::{alloc, resize, free};
@@ -37,7 +65,7 @@ extern fn check_host() -> int {
 }
 
 COIL
-"$coil" package --root "$root" --allow-memory --emit lib "$tmp/system.coil" -o "$tmp/libsysprobe.a"
+"$coil" package --no-build-cache --root "$root" --allow-memory --emit lib "$tmp/system.coil" -o "$tmp/libsysprobe.a"
 
 # Fail one real realloc, then check the original bytes through a successful
 # resize. Limit the observation to the probe's particular allocation.
