@@ -3599,7 +3599,10 @@ mod tests {
 
     #[test]
     fn read_product_walks_shared_array_levels_without_moving_child_counts() {
-        for (depth, wrapped) in [(2, true), (65, true), (2, false), (65, false)] {
+        for (depth, wrapped, argument) in [
+            (2, true, false), (65, true, false), (2, false, false), (65, false, false),
+            (2, false, true), (65, false, true),
+        ] {
             let mut source = Heap::default();
             source.set_memory(common::MemoryStrategy::Counting);
             source.publish_for_threads();
@@ -3636,12 +3639,21 @@ mod tests {
                 heap.set_memory(common::MemoryStrategy::Counting);
                 heap.publish_for_threads();
                 assert!(heap.carry_read_owner(addr, false));
-                assert!(!heap.carry_read_owner(addr, true));
+                assert_eq!(heap.carry_read_owner(addr, true), !wrapped);
                 let check = |h: &Heap| {
                     for &addr in &addresses {
                         assert_eq!(h.rc_object(Value::from(addr)).unwrap().rc_count(), 2);
                     }
                 };
+                if argument {
+                    let args = args.into_iter().map(Option::unwrap).collect();
+                    let batch = WorkerArgs::decode(heap, args, true).unwrap();
+                    assert!(batch.owns(0) && batch.owns(1));
+                    check(heap);
+                    let result = value_to_portable(heap, Value::from(addresses[0])).unwrap();
+                    batch.release(heap);
+                    return result;
+                }
                 for (slot, arg) in rt.statics.iter_mut().zip(args) {
                     install_worker_static(heap, slot, arg.unwrap());
                     check(heap);
