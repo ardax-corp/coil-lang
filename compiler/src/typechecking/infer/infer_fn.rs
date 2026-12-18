@@ -678,9 +678,16 @@ impl Checker {
             if let Some(stub) = self.forward_free_fn_schemes.remove(name) {
                 self.param_reqs.alias(&stub.bounds, &param_vars);
                 if is_coro && returns.is_none() && !is_generic && stub.bounds.is_empty()
-                    && self.current_module.is_empty() && !self.is_overloaded(name)
                 {
-                    forward_generator = Some(stub.ty);
+                    // The prepass registers the same monomorphic signature
+                    // under both names. Only bind a module's bare stub when
+                    // the qualified entry has the very same type variables.
+                    let key = self.qualify_module_name(name);
+                    if !self.is_overloaded(&key) && (self.current_module.is_empty()
+                        || self.forward_free_fn_schemes.get(&key).is_some_and(|q| q.bounds.is_empty() && q.ty == stub.ty))
+                    {
+                        forward_generator = Some(stub.ty);
+                    }
                 }
             }
             let own = self.own_call_scheme(alpha, declared.as_ref(), &param_vars, &param_kinds, &param_constraints, &fn_assoc_projections);

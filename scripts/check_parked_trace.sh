@@ -181,3 +181,24 @@ for opt in -O0 -O2; do
     active_check "$coil" run --mir --no-build-cache "$tmp/forward.ccoil"
 done
 echo "forward generator delegation carries concrete frame types through the archive"
+
+# Import a wrapper whose inferred delegate is declared later in the
+# same module. Read both counts from that module's statics.
+sed '/^fn main()/,$d' "$tmp/forward.coil" >"$tmp/delegates.coil"
+cat >>"$tmp/delegates.coil" <<'COIL'
+fn count() -> int { return freed; }
+fn other_count() -> int { return denied; }
+COIL
+{
+    echo 'use delegates::{outer, spare, count, other_count};'
+    sed -n '/^use /p' "$tmp/forward.coil"
+    sed -n '/^fn main()/,$p' "$tmp/forward.coil" | sed 's/freed, denied/count(), other_count()/'
+} >"$tmp/importer.coil"
+args[0]="$tmp/importer.coil"
+args+=(--root "$tmp")
+for opt in -O0 -O2; do
+    active_check "$coil" --mir "$opt" "${args[@]}"
+    "$coil" compile "$opt" "${args[@]}" -o "$tmp/importer.ccoil"
+    active_check "$coil" run --mir --no-build-cache "$tmp/importer.ccoil"
+done
+echo "imported forward generator delegation carries concrete frame types through the archive"
