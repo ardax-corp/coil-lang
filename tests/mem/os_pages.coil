@@ -38,3 +38,26 @@ test("access codes past read and write are refused") {
     assert!(!protect(p + 1, page, 1));
     unmap(p, page);
 }
+
+test("release clears reused pages without clearing their neighbors") {
+    let page = page_size();
+    let p = map(3 * page);
+    assert!(p != 0);
+    let middle = p + page;
+    store64(middle - 8, 11);
+    store64(middle + page, 22);
+    let round = 1;
+    while round <= 3 {
+        store64(middle, round);
+        store64(middle + page - 8, round + 1);
+        assert!(load64(middle) == round);
+        assert!(load64(middle + page - 8) == round + 1);
+        release(middle, page);
+        assert!(load64(middle) == 0);
+        assert!(load64(middle + page - 8) == 0);
+        assert!(load64(middle - 8) == 11);
+        assert!(load64(middle + page) == 22);
+        round += 1;
+    }
+    unmap(p, 3 * page);
+}

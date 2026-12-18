@@ -103,8 +103,8 @@ pub unsafe fn unmap(ptr: *mut u8, len: usize) {
 ///
 /// # Safety
 ///
-/// `ptr .. ptr + len` lies in memory [`map`] gave, and nothing needs what it
-/// holds.
+/// `ptr .. ptr + len` lies in writable memory [`map`] gave, and nothing needs
+/// what it holds.
 pub unsafe fn release(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
@@ -195,9 +195,22 @@ mod os {
     }
 
     pub(super) fn release(ptr: *mut u8, len: usize) {
-        // SAFETY: a range of a mapping of ours; private anonymous pages read
-        // as zeros after.
+        // SAFETY: unused writable bytes of our private anonymous mapping.
         unsafe {
+            // Darwin's DONTNEED is only an access hint. Zero first, without
+            // faulting in absent pages where the kernel supports MADV_ZERO.
+            #[cfg(target_vendor = "apple")]
+            {
+                let page = page_size();
+                if !(ptr as usize).is_multiple_of(page) || !len.is_multiple_of(page) {
+                    // Advice rounds to pages. Leave adjacent bytes alone.
+                    std::ptr::write_bytes(ptr, 0, len);
+                    return;
+                }
+                if libc::madvise(ptr.cast(), len, libc::MADV_ZERO) != 0 {
+                    std::ptr::write_bytes(ptr, 0, len);
+                }
+            }
             libc::madvise(ptr.cast(), len, libc::MADV_DONTNEED);
         }
     }
