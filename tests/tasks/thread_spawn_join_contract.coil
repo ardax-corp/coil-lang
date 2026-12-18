@@ -1,0 +1,99 @@
+// The public spawn/join contract the runtime's thread policy keeps: a
+// joined thread hands back its value, a panic joins as `Panicked`, a
+// handle joins once, a detached one never, and a thread that waits on a
+// thread it spawned (in `join` or `recv`) still gets its answer. The same
+// file runs on one worker (`coil test`) and with no worker threads at all
+// (wasm32), where every queued job runs on the thread that waits for it.
+use tests::assert;
+use thread::{channel, detach, join, recv, send, spawn, ThreadError};
+
+fn seven() -> int {
+    return 7;
+}
+
+fn double(int x) -> int {
+    return x * 2;
+}
+
+fn boom() -> int {
+    panic "contract boom";
+}
+
+fn spawn_and_join() -> int {
+    let inner = match spawn(double, 21) {
+        Result::Ok(t) => t,
+        Result::Err(_) => {
+            return -1;
+        },
+    };
+    return match join(inner) {
+        Result::Ok(v) => v,
+        Result::Err(_) => -2,
+    };
+}
+
+fn produce(Sender tx) -> int {
+    let _ = send(tx, 9);
+    return 0;
+}
+
+test("join hands back the thread's value") {
+    let t = spawn(seven)?;
+    assert!(join(t)? == 7);
+}
+
+test("the argument reaches the thread") {
+    let t = spawn(double, 21)?;
+    assert!(join(t)? == 42);
+}
+
+test("threads join in any order") {
+    let a = spawn(double, 1)?;
+    let b = spawn(double, 2)?;
+    let c = spawn(double, 3)?;
+    assert!(join(c)? == 6);
+    assert!(join(a)? == 2);
+    assert!(join(b)? == 4);
+}
+
+test("a panicking thread joins as Panicked with its message") {
+    let t = spawn(boom)?;
+    let message = match join(t) {
+        Result::Err(ThreadError::Panicked(m)) => m,
+        Result::Err(e) => "other: " + e.show(),
+        Result::Ok(_) => "ok",
+    };
+    assert!(message == "contract boom");
+}
+
+test("a second join fails with JoinFailed") {
+    let t = spawn(seven)?;
+    assert!(join(t)? == 7);
+    let again = match join(t) {
+        Result::Err(ThreadError::JoinFailed) => true,
+        default => false,
+    };
+    assert!(again);
+}
+
+test("a detached thread does not join") {
+    let t = spawn(seven)?;
+    detach(t)?;
+    let failed = match join(t) {
+        Result::Err(ThreadError::JoinFailed) => true,
+        default => false,
+    };
+    assert!(failed);
+}
+
+test("a thread joins a thread it spawned") {
+    let t = spawn(spawn_and_join)?;
+    assert!(join(t)? == 42);
+}
+
+test("recv waits for a value a spawned thread sends") {
+    let (tx, rx) = channel()?;
+    let t = spawn(produce, tx)?;
+    assert!(recv(rx)? == 9);
+    assert!(join(t)? == 0);
+}

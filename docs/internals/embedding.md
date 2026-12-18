@@ -303,7 +303,8 @@ coil_runtime_stats(rt, &s);                   /* heap bytes, limit, live objects
   otherwise); 0 sets `host_threads::no_threads()`, the switch a target
   without threads (wasm) has as a constant: no workers start, a join runs
   queued jobs on the joining thread, and auto-par finds no room and runs
-  inline.
+  inline. Those decisions are the Coil thread policy
+  ([thread-policy.md](thread-policy.md)).
 - **Not yet.** A time bound on one collection (a collection runs to the
   end); buffers outside the slab (string bytes, array elements, the slab's
   own directory) still come from the runtime library's global allocator,

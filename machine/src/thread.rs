@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use crate::thread_policy::{After, Help};
 
 use parking_lot::lock_api::RawMutex as RawMutexOps;
 use parking_lot::lock_api::{RawRwLock as RawRwLockOps, RawRwLockTimed};
@@ -934,19 +935,13 @@ impl JoinState {
     fn wait_result(&self) -> Result<PortableValue, ThreadErrorTag> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         while g.result.is_none() {
-            if crate::host_threads::no_threads() {
-                // The job is queued, not running: run queued jobs until it is done.
-                drop(g);
-                if !help_run_queued_job() {
-                    return Err(ThreadErrorTag::JoinFailed);
-                }
-                g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                continue;
-            }
             drop(g);
-            help_while_blocked();
+            let after = help_with_queued_jobs();
+            if after == After::GiveUp {
+                return Err(ThreadErrorTag::JoinFailed);
+            }
             g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if g.result.is_none() {
+            if after == After::Sleep && g.result.is_none() {
                 g = self
                     .finished
                     .wait_timeout(g, HELP_SLICE)
@@ -2586,28 +2581,36 @@ fn try_host_recv(heap: &mut Heap, rx: Value) -> Result<Value, ThreadErrorTag> {
             // The task runs `recv` again after the next send or the close.
             return Err(ThreadErrorTag::WouldBlock);
         }
-        if crate::host_threads::no_threads() {
-            // The senders are queued thread jobs: run one here, then look again.
-            drop(q);
-            if !help_run_queued_job() {
-                // Nothing left that could ever send.
-                return Err(ThreadErrorTag::Disconnected);
-            }
-            q = inner.queue.lock().unwrap();
-            continue;
-        }
-        // The sender may be a queued job (see `help_while_blocked`).
+        // The sender may be a queued job.
         drop(q);
-        help_while_blocked();
+        let after = help_with_queued_jobs();
+        if after == After::GiveUp {
+            // Nothing left that could ever send.
+            return Err(ThreadErrorTag::Disconnected);
+        }
         q = inner.queue.lock().unwrap();
-        if q.is_empty() && !inner.is_closed() {
+        if after == After::Sleep && q.is_empty() && !inner.is_closed() {
             q = inner.not_empty.wait_timeout(q, HELP_SLICE).unwrap().0;
         }
     }
 }
 
-/// Run one queued `thread::spawn` job on this thread (targets without OS
-/// threads). False when none is queued.
+/// One step of a host wait whose result is still out: help with queued
+/// `thread::spawn` jobs where the thread policy says
+/// ([`crate::thread_policy`]), and return what the wait does next.
+fn help_with_queued_jobs() -> After {
+    let helped = match crate::thread_policy::help_now() {
+        Help::RunHere => help_run_queued_job(),
+        Help::OffStack => {
+            help_while_blocked();
+            false
+        }
+    };
+    crate::thread_policy::after_now(helped)
+}
+
+/// Run one queued `thread::spawn` job on this thread. False when none is
+/// queued.
 fn help_run_queued_job() -> bool {
     let reactor = HOST_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.cpu_reactor.clone()));
     reactor.is_some_and(|r| r.help_local_once())
