@@ -899,3 +899,252 @@ mod tests {
     }
 }
 
+/// Deterministic readiness tests: a scripted [`Poller`] stands in for the
+/// OS, so each case says exactly what the poll reports and what happens
+/// while it is outstanding.
+#[cfg(test)]
+mod fake_poller_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::{OnceLock, Weak};
+
+    type Set<'a> = &'a [(WaitToken, WaitHandle, Interest)];
+    /// One scripted poll: may act on the reactor (the poll is outstanding
+    /// then), returns the indices of the set it reports ready.
+    type Step = Box<dyn FnOnce(&IoReactor, Set) -> Vec<usize> + Send>;
+
+    #[derive(Default)]
+    struct Script {
+        steps: Mutex<VecDeque<Step>>,
+        /// Each poll: the tokens it was given and its timeout.
+        calls: Mutex<Vec<(Vec<WaitToken>, i32)>>,
+        owner: OnceLock<Weak<IoReactor>>,
+    }
+
+    impl Script {
+        fn push(&self, step: Step) {
+            self.steps.lock().unwrap().push_back(step);
+        }
+
+        fn calls(&self) -> Vec<(Vec<WaitToken>, i32)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    struct FakePoller(Arc<Script>);
+
+    impl Poller for FakePoller {
+        fn poll(&self, set: Set, timeout_ms: i32) -> Vec<usize> {
+            let tokens = set.iter().map(|(t, _, _)| *t).collect();
+            self.0.calls.lock().unwrap().push((tokens, timeout_ms));
+            let step = self.0.steps.lock().unwrap().pop_front();
+            let Some(step) = step else { return Vec::new() };
+            let io = self.0.owner.get().and_then(Weak::upgrade).expect("reactor alive");
+            step(&io, set)
+        }
+    }
+
+    fn fake() -> (Arc<IoReactor>, Arc<Script>) {
+        let script = Arc::new(Script::default());
+        let io = IoReactor::with_poller(Box::new(FakePoller(Arc::clone(&script))));
+        assert!(script.owner.set(Arc::downgrade(&io)).is_ok(), "owner set once");
+        (io, script)
+    }
+
+    /// A descriptor number; the fake poller never touches it.
+    fn h(n: i64) -> WaitHandle {
+        WaitHandle::from_raw_number(n).expect("descriptor")
+    }
+
+    /// Report `tokens` ready, if the poll was given them.
+    fn fire(tokens: Vec<WaitToken>) -> Step {
+        Box::new(move |_, set: Set| {
+            (0..set.len()).filter(|&i| tokens.contains(&set[i].0)).collect()
+        })
+    }
+
+    /// Run `action` while the poll is outstanding, then report `tokens`.
+    fn during(action: impl FnOnce(&IoReactor) + Send + 'static, tokens: Vec<WaitToken>) -> Step {
+        Box::new(move |io: &IoReactor, set: Set| {
+            action(io);
+            fire(tokens)(io, set)
+        })
+    }
+
+    /// Report every waiter on `handle` in the set, whatever its token.
+    fn fire_handle(handle: WaitHandle) -> Step {
+        Box::new(move |_, set: Set| (0..set.len()).filter(|&i| set[i].1 == handle).collect())
+    }
+
+    #[test]
+    fn readiness_is_delivered_exactly_once() {
+        let (io, script) = fake();
+        let a = io.register_wait(h(5), Interest::Readable);
+        script.push(fire(vec![a]));
+        assert_eq!(io.poll_once(None), 1);
+        // A delivered-but-untaken waiter is not polled or counted again.
+        assert_eq!(io.poll_once(None), 0);
+        assert_eq!(script.calls().len(), 1, "a ready waiter is not polled again");
+        assert_eq!(io.take_ready(), vec![a]);
+        assert!(io.take_ready().is_empty());
+        assert_eq!(io.wait_token(a, Some(Duration::ZERO)), Err(IoErrorTag::Other));
+        assert!(!io.has_waiters());
+    }
+
+    #[test]
+    fn wait_token_consumes_readiness_once() {
+        let (io, script) = fake();
+        let a = io.register_wait(h(5), Interest::Writable);
+        script.push(fire(vec![a]));
+        assert_eq!(io.poll_once(None), 1);
+        assert_eq!(io.wait_token(a, Some(Duration::ZERO)), Ok(()));
+        assert!(io.take_ready().is_empty(), "wait_token took it");
+        assert_eq!(io.wait_token(a, Some(Duration::ZERO)), Err(IoErrorTag::Other));
+    }
+
+    #[test]
+    fn cancel_while_poll_outstanding_delivers_nothing() {
+        let (io, script) = fake();
+        let a = io.register_wait(h(5), Interest::Readable);
+        let b = io.register_wait(h(6), Interest::Readable);
+        script.push(during(move |io| io.cancel_wait(a), vec![a, b]));
+        assert_eq!(io.poll_once(None), 1, "only the live waiter counts");
+        assert_eq!(io.take_ready(), vec![b]);
+        assert!(!io.has_waiters());
+        assert_eq!(io.wait_any(Some(Duration::from_millis(5))), 0);
+    }
+
+    #[test]
+    fn close_while_poll_outstanding_delivers_nothing() {
+        let (io, script) = fake();
+        let a = io.register_wait(h(5), Interest::Readable);
+        let w = io.register_wait(h(5), Interest::Writable);
+        let c = io.register_wait(h(6), Interest::Readable);
+        script.push(during(|io| io.cancel_waits_for(h(5)), vec![a, w, c]));
+        assert_eq!(io.poll_once(None), 1);
+        assert_eq!(io.take_ready(), vec![c]);
+        assert_eq!(io.wait_token(a, Some(Duration::ZERO)), Err(IoErrorTag::Other));
+        assert_eq!(io.wait_token(w, Some(Duration::ZERO)), Err(IoErrorTag::Other));
+    }
+
+    /// Close descriptor 5 and open a new one with the same number while
+    /// the poll that saw the old one is outstanding: the old readiness must
+    /// not wake the new waiter, and the new waiter's own readiness arrives.
+    #[test]
+    fn reused_descriptor_does_not_take_stale_readiness() {
+        let (io, script) = fake();
+        let old = io.register_wait(h(5), Interest::Readable);
+        let new = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&new);
+        script.push(during(
+            move |io| {
+                io.cancel_waits_for(h(5));
+                *slot.lock().unwrap() = Some(io.register_wait(h(5), Interest::Readable));
+            },
+            vec![old],
+        ));
+        assert_eq!(io.poll_once(None), 0);
+        let new = new.lock().unwrap().expect("registered");
+        assert_ne!(new, old, "a fresh token for each registration");
+        assert!(io.take_ready().is_empty());
+        assert_eq!(io.wait_token(new, Some(Duration::ZERO)), Err(IoErrorTag::TimedOut));
+        // wait_token's timeout cancelled it: register again, then the new
+        // descriptor's own readiness is delivered.
+        let again = io.register_wait(h(5), Interest::Readable);
+        script.push(fire_handle(h(5)));
+        assert_eq!(io.poll_once(None), 1);
+        assert_eq!(io.take_ready(), vec![again]);
+    }
+
+    /// A task parked on descriptor 5 is woken some other way (a timer),
+    /// then parks again on the same descriptor while the poll that saw its
+    /// first wait is outstanding: the stale report is dropped.
+    #[test]
+    fn re_parked_task_does_not_take_stale_readiness() {
+        let (io, script) = fake();
+        let first = io.register_wait(h(5), Interest::Readable);
+        let second = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&second);
+        script.push(during(
+            move |io| {
+                io.cancel_wait(first);
+                *slot.lock().unwrap() = Some(io.register_wait(h(5), Interest::Readable));
+            },
+            vec![first],
+        ));
+        assert_eq!(io.poll_once(None), 0);
+        let second = second.lock().unwrap().expect("registered");
+        assert_ne!(second, first);
+        assert!(io.take_ready().is_empty());
+        assert!(io.has_waiters(), "the re-parked wait stays armed");
+        // Its own readiness still arrives, once.
+        script.push(fire(vec![second]));
+        assert_eq!(io.poll_once(None), 1);
+        assert_eq!(io.take_ready(), vec![second]);
+        assert!(io.take_ready().is_empty());
+    }
+
+    #[test]
+    fn cancel_after_ready_drops_the_buffered_readiness() {
+        for by_handle in [false, true] {
+            let (io, script) = fake();
+            let a = io.register_wait(h(5), Interest::Readable);
+            let b = io.register_wait(h(6), Interest::Readable);
+            script.push(fire(vec![a]));
+            assert_eq!(io.poll_once(None), 1);
+            if by_handle {
+                io.cancel_waits_for(h(5));
+            } else {
+                io.cancel_wait(a);
+            }
+            assert_eq!(io.wait_any(Some(Duration::from_millis(5))), 0, "by_handle={by_handle}");
+            assert!(io.take_ready().is_empty());
+            // The other waiter's later readiness still arrives.
+            script.push(fire(vec![b]));
+            assert_eq!(io.wait_any(Some(Duration::from_secs(5))), 1);
+            assert_eq!(io.take_ready(), vec![b]);
+        }
+    }
+
+    #[test]
+    fn take_ready_keeps_readiness_order_across_polls() {
+        let (io, script) = fake();
+        let a = io.register_wait(h(5), Interest::Readable);
+        let b = io.register_wait(h(6), Interest::Readable);
+        script.push(fire(vec![b]));
+        script.push(fire(vec![a]));
+        assert_eq!(io.poll_once(None), 1);
+        assert_eq!(io.poll_once(None), 1);
+        assert_eq!(io.take_ready(), vec![b, a]);
+    }
+
+    #[test]
+    fn wait_token_returns_other_when_cancelled_mid_wait() {
+        let (io, script) = fake();
+        let a = io.register_wait(h(5), Interest::Readable);
+        script.push(during(move |io| io.cancel_wait(a), vec![a]));
+        assert_eq!(io.wait_token(a, None), Err(IoErrorTag::Other));
+        assert!(io.take_ready().is_empty());
+    }
+
+    /// `poll_once(None)` only looks; `wait_any(None)` keeps polling until
+    /// something is ready.
+    #[test]
+    fn poll_once_none_looks_and_wait_any_none_blocks() {
+        let (io, script) = fake();
+        let a = io.register_wait(h(5), Interest::Readable);
+        assert_eq!(io.poll_once(None), 0);
+        assert_eq!(io.poll_once(Some(Duration::from_millis(30))), 0);
+        let timeouts: Vec<i32> = script.calls().iter().map(|c| c.1).collect();
+        assert_eq!(timeouts, vec![0, 30]);
+        script.push(fire(vec![]));
+        script.push(fire(vec![]));
+        script.push(fire(vec![a]));
+        assert_eq!(io.wait_any(None), 1);
+        let calls = script.calls();
+        assert_eq!(calls.len(), 5, "wait_any(None) polled until ready");
+        assert!(calls[2..].iter().all(|c| c.1 == 50), "{calls:?}");
+        assert_eq!(io.take_ready(), vec![a]);
+        assert_eq!(io.wait_any(None), 0, "nothing registered: returns at once");
+    }
+}
