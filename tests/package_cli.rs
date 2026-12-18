@@ -2017,6 +2017,80 @@ int main(void) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// With no workers, a thread the program never joined runs when the
+    /// host frees the runtime (the joins `main`'s end would do), on the
+    /// host's thread, and nothing is started.
+    const LEFT_THREAD_PROGRAM: &str = "use thread::spawn;\nuse io::{stdout, write};\nuse string::to_bytes;\n\n\
+        fn say() -> int {\n    let _ = write(stdout(), to_bytes(\"left ran\\n\"));\n    return 0;\n}\n\n\
+        extern fn leave() -> int {\n    return match spawn(say) {\n        Result::Ok(_) => 1,\n        Result::Err(_) => 0,\n    };\n}\n";
+
+    fn left_thread_host_c(loaded: bool) -> String {
+        let open = if loaded { "coil_runtime_load(argv[1])" } else { "coil_runtime_new()" };
+        let leave = if loaded { "((int_fn)coil_runtime_lookup(rt, \"leave\"))()" } else { "leave()" };
+        format!(
+            "#include <stdio.h>\n#include <stdint.h>\n#include <stddef.h>\n\
+             typedef struct coil_runtime coil_runtime;\n\
+             coil_runtime *coil_runtime_load(const char *path);\n\
+             coil_runtime *coil_runtime_new(void);\n\
+             const void *coil_runtime_lookup(coil_runtime *rt, const char *name);\n\
+             void coil_runtime_free(coil_runtime *rt);\n\
+             int coil_set_thread_starter(int (*start)(void (*)(void *), void *, const char *, size_t, void *), void *user);\n\
+             int coil_set_worker_threads(unsigned n);\n\
+             const char *coil_last_error(void);\n\
+             typedef int64_t (*int_fn)(void);\n{decl}\
+             static long starts;\n\
+             static int start(void (*e)(void *), void *a, const char *n, size_t s, void *u) {{\n    (void)e; (void)a; (void)n; (void)s; (void)u;\n    starts++;\n    return 1;\n}}\n\
+             int main(int argc, char **argv) {{\n    (void)argc; (void)argv;\n    setvbuf(stdout, NULL, _IONBF, 0);\n\
+                 coil_set_thread_starter(start, NULL);\n    coil_set_worker_threads(0);\n\
+                 coil_runtime *rt = {open};\n    if (!rt) {{ printf(\"open: %s\\n\", coil_last_error()); return 1; }}\n\
+                 printf(\"leave %lld\\n\", (long long){leave});\n\
+                 printf(\"freeing\\n\");\n    coil_runtime_free(rt);\n\
+                 printf(\"starts %ld\\n\", starts);\n    return 0;\n}}\n",
+            decl = if loaded { "" } else { "int64_t leave(void);\n" },
+        )
+    }
+
+    const LEFT_THREAD_EXPECTED: &str = "leave 1\nfreeing\nleft ran\nstarts 0\n";
+
+    #[test]
+    fn a_loaded_program_runs_its_left_threads_at_free_without_workers() {
+        let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+        let load = build_matching_coil_load(Path::new(&bin));
+        let dir = temp_dir("embed_left_thread_loaded");
+        let entry = dir.join("left.coil");
+        std::fs::write(&entry, LEFT_THREAD_PROGRAM).unwrap();
+        let o = Command::new(&bin).arg("compile").arg(&entry).arg("-o").arg(dir.join("left.ccoil")).output().expect("spawn coil compile");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(&c, left_thread_host_c(true)).unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &load], &exe);
+        let run = Command::new(&exe).arg(dir.join("left.ccoil")).output().expect("run host");
+        assert_eq!(c_stdout(&run), LEFT_THREAD_EXPECTED, "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_linked_program_runs_its_left_threads_at_free_without_workers() {
+        let dir = temp_dir("embed_left_thread_linked");
+        let lib = dir.join("libleft.a");
+        let o = package_to(&dir, &lib, LEFT_THREAD_PROGRAM, &["--emit", "lib"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(&c, left_thread_host_c(false)).unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &lib], &exe);
+        let run = run_with_timeout(&exe, RUN_SECS);
+        assert_eq!(c_stdout(&run), LEFT_THREAD_EXPECTED, "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_loaded_program_keeps_the_spawn_join_contract_without_workers() {
         let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
