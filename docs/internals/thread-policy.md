@@ -48,6 +48,36 @@ A host set after a runtime has read the plan is refused
 job (`Reactor::ensure_started`), not with the runtime. `start` agrees with
 the wait table's `POOL` for the same facts (a unit test checks it).
 
+## The handle lifecycle
+
+`machine/src/thread/handle.coil` decides what happens to a thread handle.
+It covers three events: the program's `join`, the program's `detach`, and
+a *claim*. A claim is a join the runtime makes itself: the joins after
+`main`, or the join of a fork whose fork-join a panic unwound.
+`machine/build.rs` folds the file into a table (`machine/src/thread_handle.rs`)
+with one row per event, state (open, joined, detached) and whether the
+joining task was parked:
+
+| Event | Open | Joined | Detached |
+|---|---|---|---|
+| `join` | takes it and waits; when a task scheduler parked the task, answers `WouldBlock` and stays open | `JoinFailed` | `JoinFailed` |
+| `detach` | detaches it | `JoinFailed` | stays detached, `Ok` |
+| claim | takes it and waits | skip | skip |
+
+The handle's state is one atomic byte, and an event moves it with a single
+compare-exchange. So when a `join`, a `detach` and a claim race for an open
+handle, exactly one of them takes it. The two flags this replaced were
+checked and set separately, which left a window where a `detach` and a
+`join` could both succeed. A task that waits in `join` doesn't take the
+handle, so a second joiner or a `detach` can still win while it waits.
+
+`machine/src/thread/submit.coil` decides `ROOM`: whether a job submitted
+now finds a worker free (`Reactor::has_room`, behind `thread::par_room`).
+That holds when the runtime has a pool and either the pool hasn't started
+or fewer jobs are in flight than it has workers. When a joiner on a runtime
+without workers finds nothing left to run, `park_join` fails. It now reads
+that decision from the wait policy's `AFTER` instead of `no_threads()`.
+
 ## What stays in Rust
 
 - **Starting threads** (`machine/src/host_threads.rs`): the host's
@@ -61,13 +91,15 @@ the wait table's `POOL` for the same facts (a unit test checks it).
   slice (`HELP_SLICE`), the result and channel locks.
 - **The CPU pool's own scheduling** (`machine/src/reactor.rs`): work
   stealing, spinning, parking a joiner, spare threads and their cap
-  (`ensure_started` only reads the worker plan). A join
-  through a runtime's reactor (`Reactor::wait_join`) runs stolen jobs on the
-  joining thread and fails when nothing is left only through
-  `no_threads()`, which now reads `POOL`. Its own branches (`has_room`,
-  `help_off_stack`, `spin_for`, `park_join`) are the seam
-  for the scheduler slice: each is a `HELP` or `AFTER` decision that could
-  read the table instead of `no_threads()`.
+  (`ensure_started` only reads the worker plan, `has_room` the `ROOM`
+  table, `park_join` the `AFTER` table). `help_off_stack` and `spin_for`
+  still branch on `no_threads()`. They belong to spare-worker scheduling
+  and work stealing, which these slices leave out.
+- **The handle's effects**: waiting for the result, parking the task
+  (`park_task_until_done`), joining or forgetting the OS thread's
+  `JoinHandle`, recording a panic message, copying a joined result into
+  the joiner's heap, and the live-thread registry and speculative-job
+  lists that a spawn adds the job to.
 
 ## Limits of the folding
 
@@ -86,7 +118,12 @@ checks the whole table against the Rust rules it replaced.
   counts the reactor workers it starts, under each setting) and
   `*_runs_its_left_threads_at_free_without_workers` (a thread never joined
   runs at `coil_runtime_free` on the host's thread).
-
+- `thread_handle` unit tests: the lifecycle and `ROOM` tables against the
+  old Rust rules, a handle taken once, and racing events taking an open
+  handle exactly once.
+- `tests/tasks/thread_handle_lifecycle.coil`: detaching twice, detaching
+  a joined thread, a task joining a thread, two tasks joining one thread,
+  and a detach racing a waiting `join`.
 - `tests/tasks/thread_spawn_join_contract.coil`: the contract on the
   corpus (one worker with `coil test -j 1`, and wasm32, which has no
   workers).
