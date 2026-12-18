@@ -90,6 +90,26 @@ processes or OS threads; files only where the host preopens them).
   module's output under Node with native `coil`, once interpreted and once
   compiled (`scripts/wasm_package_smoke.sh`).
 
+### Rebuilding MarkSweep packages
+
+The MarkSweep lifecycle fixes apply to applications packaged with the
+current `coil` and its matching WASI target kit. Each `.wasm` embeds its
+runner. Updating the kit leaves existing applications unchanged. Older
+packages can retain objects across repeated collections when a sweep
+would run a callback. This can also happen with an older compiled runner
+even when the packager supplied a callback proof.
+
+Repackage the original source with the same imports, grants and build
+options. For example, with the current kit installed, run
+`coil package app.coil --target wasm32-wasip1 --memory gc -o app-new.wasm`.
+Keep `--no-aot` for interpreter-only builds. If specifying `--runner`,
+use the matching unpackaged `coil-embed.wasm`. If you only have the
+application module, request a rebuilt module from its producer.
+
+Rebuilding does not make every callback eligible. The synchronous sweep
+checks below still apply. A sweep that cannot prove the whole callback
+batch safe retains the objects, potentially until shutdown.
+
 ## Compiled code
 
 `coil package --target wasm32-wasip1` compiles the program's MIR to wasm
