@@ -98,3 +98,30 @@ printf 'result 96 0\nresult 96 0\nresult 0 0\n' | diff -u - "$tmp/out"
 grep -Eq '^coil roots: gc incomplete source=snapshot .* retain-all$' "$tmp/err"
 if grep -q '^coil roots: gc complete ' "$tmp/err"; then exit 1; fi
 echo "successful sibling join retains the managed result, cancellation revokes the receipt"
+args[0]=scripts/trace_parked_pair.coil
+pair_check() {
+    "$@" >"$tmp/out" 2>"$tmp/err"
+    awk '
+        NR == 1 && ($1 != "bytes" || $2 < 6400 || $3 != 0 || $4 < 6400) { exit 1 }
+        NR == 2 && $0 != "428360" { exit 1 }
+        END { if (NR != 2) exit 1 }
+    ' "$tmp/out"
+    test "$(grep -Ec '^coil roots: gc complete source=snapshot .*task=1 .*parity=ok$' "$tmp/err")" = 2
+    test "$(grep -cx 'coil roots: gc incomplete source=parked-task retain-all' "$tmp/err")" = 1
+    local -a sizes=()
+    while read -r size; do sizes+=("$size"); done < <(sed -n 's/^coil roots: gc parked-mir frames=2 words=\([1-9][0-9]*\)$/\1/p' "$tmp/err")
+    test "${#sizes[@]}" = 2
+    # A budget below either whole inventory must reject both attempts.
+    local limit=${sizes[0]}
+    if (( sizes[1] < limit )); then limit=${sizes[1]}; fi
+    COIL_ROOT_SNAPSHOT_MAX=$((limit - 1)) "$@" >"$tmp/out" 2>"$tmp/err"
+    printf 'bytes 0 0 0\n428360\n' | diff -u - "$tmp/out"
+    test "$(grep -cx 'coil roots: gc incomplete source=parked-task retain-all' "$tmp/err")" = 3
+    if grep -q '^coil roots: gc complete ' "$tmp/err"; then exit 1; fi
+}
+for opt in -O0 -O2; do
+    pair_check "$coil" --mir "$opt" "${args[@]}"
+    "$coil" compile "$opt" "${args[@]}" -o "$tmp/pair.ccoil"
+    pair_check "$coil" run --mir --no-build-cache "$tmp/pair.ccoil"
+done
+echo "channel waiter and generator traced across repark, pending wake and short census retain all"

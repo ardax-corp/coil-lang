@@ -1,0 +1,96 @@
+// Only the blocked task and its generator own their respective Items.
+// The active closure keeps its own Item and probes unrelated garbage.
+use task::{scope, Scope, Channel};
+use gc::{collect, weak, upgrade, Weak, set_auto_collect};
+use io::sync::println;
+use string::format;
+
+shared class Ring {
+    pub payload: Vec<int>,
+    pub next: Option<Ring>,
+}
+
+// Rings of two nodes, each pointing at the other, dropped on return.
+fn garbage() {
+    let i = 0;
+    while i < 200 {
+        let a = new Ring(Vec::from([i, i + 1, i + 2]), Option::None);
+        let b = new Ring(Vec::from([i]), Option::Some(a));
+        a.next = Option::Some(b);
+        i += 1;
+    }
+}
+
+shared class Item {
+    pub n: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+}
+
+#[inline(never)]
+fn read(Weak<Item> w) -> int {
+    return match upgrade(w) {
+        Some(v) => v.n,
+        None => 0,
+    };
+}
+
+fn take(Channel<int> ch) -> int {
+    return match ch.recv() {
+        Result::Ok(v) => v,
+        Result::Err(_) => -1,
+    };
+}
+
+gen fn waits(Channel<int> ch) -> coroutine<int, unit, int> {
+    let p = new Item(40, 2, 3, 4, 5);
+    let w = weak(p);
+    yield take(ch) + read(w);
+    return take(ch) + p.n + read(w);
+}
+
+fn main() {
+    let _ = set_auto_collect(false);
+    let ch: Channel<int> = task::channel(1);
+    let total = scope(fn (Scope s) use (ch) {
+        let active = new Item(11, 2, 3, 4, 5);
+        let live = weak(active);
+        let t = s.spawn(fn () use (ch) {
+            let q = new Item(30, 2, 3, 4, 5);
+            let w = weak(q);
+            let g = waits(ch);
+            let a = (resume g).expect_yield();
+            let b = (resume g).expect_return();
+            a * 10000 + b * 100 + q.n + read(w)
+        });
+        task::yield_now();
+        garbage();
+        let first = collect();
+        if read(live) != 11 {
+            panic "lost root";
+        }
+        let _ = ch.send(2);
+        // The notification withdraws the relation until the next park.
+        garbage();
+        let pending = collect();
+        task::yield_now();
+        garbage();
+        let second = collect();
+        if active.n + read(live) != 22 {
+            panic "lost active";
+        }
+        let _ = println(format("bytes %i %i %i", first, pending, second));
+        let _ = ch.send(3);
+        match t.join() {
+            Result::Ok(n) => n,
+            Result::Err(_) => -1,
+        }
+    });
+    let result = match total {
+        Result::Ok(n) => n,
+        Result::Err(_) => -2,
+    };
+    let _ = println(result.show());
+}
