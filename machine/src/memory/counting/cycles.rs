@@ -25,7 +25,7 @@ pub(in crate::memory) enum ReclaimMode {
     Tracing { has_counted_objects: bool },
 }
 
-/// Scratch rows shared with mem_slab::cycle_pass. Every field is an
+/// Scratch rows shared with mem::slab::cycle_pass. Every field is an
 /// eight-byte word even on wasm32. No object address crosses this ABI.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -363,7 +363,7 @@ impl Heap {
 
     /// The threshold after a collection: the live bytes times the growth
     /// factor (at least two), saturating, at least the threshold option, at
-    /// most the byte cap (`mem_slab::next_threshold`, run from the runtime's
+    /// most the byte cap (`mem::slab::next_threshold`, run from the runtime's
     /// build-time object, never from a program's strategy). Its inputs are
     /// plain words, the options as the program gave them (0: the default).
     pub(crate) fn next_threshold(&self) -> usize {

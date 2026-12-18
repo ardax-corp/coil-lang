@@ -1,5 +1,5 @@
 // The `format` renderer, in Coil. Embedded in the compiler as
-// module `fmt_render`; every program depends on it, as on `core`, so a
+// module `string::formatting`; every program depends on it, as on `core`, so a
 // packaged binary carries it and needs no stdlib to run it.
 //
 // Direct MIR lowers a `format` call (and the format strings the compiler

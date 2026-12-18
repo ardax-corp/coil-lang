@@ -1,7 +1,7 @@
 # The `format` renderer, in Coil
 
-`format` renders in Coil: the embedded module `fmt_render`
-([`compiler/src/prelude/fmt_render.coil`](../../compiler/src/prelude/fmt_render.coil))
+`format` renders in Coil: the embedded module `string::formatting`
+([`compiler/src/prelude/string/formatting.coil`](../../compiler/src/prelude/string/formatting.coil))
 walks the format string and renders each argument. Every program depends on
 it, as on `core` (`pipeline::enqueue_core`), so it compiles into the program
 and a packaged binary needs no stdlib to run it. A program that formats
@@ -45,6 +45,10 @@ last argument renders the zero word. Integers render without negating, so
 `int`'s least value has digits too.
 
 ## Older archives
+
+The public function remains `string::format`. Archives that call the
+renderer under its earlier name `fmt_render` carry the bodies and direct
+call targets together. No runtime hook looks up the renderer by name.
 
 The MIR `Format` instruction is gone (MIR section format 32, archive 8.60,
 [archive-history.md](archive-history.md)): a reader refuses an older section,

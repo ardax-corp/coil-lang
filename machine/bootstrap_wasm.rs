@@ -20,7 +20,7 @@ fn string(dst: &mut Vec<u8>, s: &str) {
 // have no program strategy index. Keep the object and archive in sync.
 fn bootstrap_symbols() -> impl Iterator<Item = String> {
     crate::bootstrap_hooks()
-        .map(|name| format!("coil_bootstrap_{}", name.strip_prefix("mem_slab::").unwrap()))
+        .map(|name| format!("coil_bootstrap_{}", name.strip_prefix("mem::slab::").unwrap()))
         .chain(PRIVATE_PLANS.map(|name| format!("coil_bootstrap_rc_{name}")))
         .chain(IO_REACTOR_HOOKS.map(|name| format!("coil_bootstrap_io_reactor_{name}")))
 }
@@ -104,7 +104,7 @@ fn function(f: &MirFunc) -> (Vec<u8>, Vec<usize>) {
     let mut calls = Vec::new();
     let atomic = matches!(
         f.name.as_str(),
-        "mem_slab::chunk_of" | "mem_slab::publish" | "mem_slab::unlink_chunk"
+        "mem::slab::chunk_of" | "mem::slab::publish" | "mem::slab::unlink_chunk"
     );
     // Three parameters, a block selector, then one i64 per MIR value.
     const PC: u32 = 3;

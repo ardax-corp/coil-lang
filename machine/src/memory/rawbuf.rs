@@ -293,9 +293,9 @@ mod tests {
     fn byte_owner_survives_the_last_pool_class_and_the_first_large_buffer() {
         let code = Arc::new(unsafe {
             NativeCode::new(vec![], vec![]).with_interpreted_strategy(hook, |name| match name {
-                "mem_slab::alloc_bytes" => Some(1),
-                "mem_slab::realloc_bytes" => Some(2),
-                "mem_slab::free_bytes" => Some(3),
+                "mem::slab::alloc_bytes" => Some(1),
+                "mem::slab::realloc_bytes" => Some(2),
+                "mem::slab::free_bytes" => Some(3),
                 _ => None,
             })
         });
@@ -358,9 +358,9 @@ mod tests {
 
         let code = Arc::new(unsafe {
             NativeCode::new(vec![], vec![]).with_interpreted_strategy(decline, |name| match name {
-                "mem_slab::alloc_bytes" => Some(1),
-                "mem_slab::realloc_bytes" => Some(2),
-                "mem_slab::free_bytes" => Some(3),
+                "mem::slab::alloc_bytes" => Some(1),
+                "mem::slab::realloc_bytes" => Some(2),
+                "mem::slab::free_bytes" => Some(3),
                 _ => None,
             })
         });
@@ -393,9 +393,9 @@ mod tests {
     fn resize_after_driver_exit_on_another_thread() {
         let code = Arc::new(unsafe {
             NativeCode::new(vec![], vec![]).with_interpreted_strategy(hook, |name| match name {
-                "mem_slab::alloc_bytes" => Some(1),
-                "mem_slab::realloc_bytes" => Some(2),
-                "mem_slab::free_bytes" => Some(3),
+                "mem::slab::alloc_bytes" => Some(1),
+                "mem::slab::realloc_bytes" => Some(2),
+                "mem::slab::free_bytes" => Some(3),
                 _ => None,
             })
         });

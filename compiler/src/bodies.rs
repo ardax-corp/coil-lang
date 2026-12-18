@@ -131,13 +131,13 @@ impl BodyTable {
         // The default alloc consumes the cursor directly, before the slab
         // ever sees a request. Route it through Heap::alloc when the user
         // owns that cursor, unless they also supplied the inline path.
-        if supplied("mem_slab::take_young") && !supplied(alloc) {
+        if supplied("mem::slab::take_young") && !supplied(alloc) {
             self.install_hook(alloc, "mem_rc::runtime_alloc", false)?;
         }
         // Counting's last and tree link dead slots directly. Use the same
         // runtime release as Arena so every eligible slot visits free_young.
         // Only last enters tree, so this also covers recursive releases.
-        if supplied("mem_slab::free_young") && last == "mem_rc::last" {
+        if supplied("mem::slab::free_young") && last == "mem_rc::last" {
             self.install_hook(last, "mem_arena::last", false)?;
         }
         Ok(())

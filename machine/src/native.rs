@@ -783,7 +783,7 @@ pub type StrategyAllocFn = unsafe extern "C" fn(ctx: *mut u64, class: i64, slot:
 pub const STRATEGY_ALLOC_PC: u32 = u32::MAX;
 
 /// The pc of the pseudo entry that carries the strategy's `refill`
-/// (`mem_slab::refill`, `docs/internals/memory-in-coil.md` step 9a) as a
+/// (`mem::slab::refill`, `docs/internals/memory-in-coil.md` step 9a) as a
 /// [`StrategyAllocFn`]: `(ctx, class, slot) -> addr`, the first slot of
 /// the class's next spare nursery chunk, now its current one; `0` when no
 /// spare chunk waits.
@@ -848,8 +848,8 @@ macro_rules! strategy_table {
                 let hook = |name| body(name).map(|p| SlabFn::Interpreted(run, p));
                 Self {
                     alloc: hook("mem_rc::alloc").or_else(|| hook("mem_arena::alloc")).or_else(|| hook("mem_gc::alloc")),
-                    refill: hook("mem_slab::refill"),
-                    $($name: hook(concat!("mem_slab::", stringify!($name))),)*
+                    refill: hook("mem::slab::refill"),
+                    $($name: hook(concat!("mem::slab::", stringify!($name))),)*
                 }
             }
 

@@ -1,6 +1,6 @@
 // The nursery refill in Coil (docs/internals/memory-in-coil.md, step 9a):
 // a young size class whose chunk is spent takes its next chunk through the
-// slab's `refill` (`mem_slab::refill`), which moves a spare chunk to the
+// slab's `refill` (`mem::slab::refill`), which moves a spare chunk to the
 // head of the class's used list. Each class's cursor heads its lists of
 // chunk records (`BUMP_USED` and `BUMP_SPARE` at layout 48 and 49; a
 // record's chunk, link, first slot and end at 50 to 53).

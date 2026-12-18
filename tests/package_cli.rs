@@ -1806,6 +1806,138 @@ int main(void) {
         assert_eq!(out, "starter 1\nworkers 1\nlate 0\ntwice 42\nstarts 0\n");
     }
 
+    /// The spawn/join contract with no worker threads, for a JIT-loaded
+    /// `.ccoil` and for an AOT library linked into the host: each queued
+    /// job runs on the host's thread when something waits for it (a join,
+    /// or a `recv` whose sender is queued), its value, panic and join
+    /// errors come back as with a worker, and no thread is ever started.
+    const NO_WORKER_CONTRACT: &str = "use thread::{channel, detach, join, recv, send, spawn, ThreadError};\n\n\
+        fn seven() -> int {\n    return 7;\n}\n\n\
+        fn double(int x) -> int {\n    return x * 2;\n}\n\n\
+        fn boom() -> int {\n    panic \"zero boom\";\n}\n\n\
+        fn spawn_and_join() -> int {\n    return match spawn(double, 21) {\n        Result::Ok(t) => match join(t) {\n            Result::Ok(v) => v,\n            Result::Err(_) => -2,\n        },\n        Result::Err(_) => -1,\n    };\n}\n\n\
+        fn produce(Sender tx) -> int {\n    let _ = send(tx, 9);\n    return 0;\n}\n\n\
+        extern fn value() -> int {\n    return match spawn(seven) {\n        Result::Ok(t) => match join(t) {\n            Result::Ok(v) => v,\n            Result::Err(_) => -2,\n        },\n        Result::Err(_) => -1,\n    };\n}\n\n\
+        extern fn out_of_order() -> int {\n    let a = match spawn(double, 1) {\n        Result::Ok(t) => t,\n        Result::Err(_) => {\n            return -1;\n        },\n    };\n\
+            let b = match spawn(double, 2) {\n        Result::Ok(t) => t,\n        Result::Err(_) => {\n            return -1;\n        },\n    };\n\
+            let vb = match join(b) {\n        Result::Ok(v) => v,\n        Result::Err(_) => -2,\n    };\n\
+            let va = match join(a) {\n        Result::Ok(v) => v,\n        Result::Err(_) => -2,\n    };\n    return vb * 10 + va;\n}\n\n\
+        extern fn panicked() -> int {\n    return match spawn(boom) {\n        Result::Ok(t) => match join(t) {\n            Result::Err(ThreadError::Panicked(m)) => if m == \"zero boom\" { 1 } else { -3 },\n            Result::Err(_) => -2,\n            Result::Ok(_) => 0,\n        },\n        Result::Err(_) => -1,\n    };\n}\n\n\
+        extern fn joined_twice() -> int {\n    let t = match spawn(seven) {\n        Result::Ok(t) => t,\n        Result::Err(_) => {\n            return -1;\n        },\n    };\n\
+            let first = match join(t) {\n        Result::Ok(v) => v,\n        Result::Err(_) => -2,\n    };\n\
+            let second = match join(t) {\n        Result::Err(ThreadError::JoinFailed) => 1,\n        default => 0,\n    };\n    return first * 10 + second;\n}\n\n\
+        extern fn detached() -> int {\n    let t = match spawn(seven) {\n        Result::Ok(t) => t,\n        Result::Err(_) => {\n            return -1;\n        },\n    };\n\
+            let _ = detach(t);\n    return match join(t) {\n        Result::Err(ThreadError::JoinFailed) => 1,\n        default => 0,\n    };\n}\n\n\
+        extern fn nested() -> int {\n    return match spawn(spawn_and_join) {\n        Result::Ok(t) => match join(t) {\n            Result::Ok(v) => v,\n            Result::Err(_) => -2,\n        },\n        Result::Err(_) => -1,\n    };\n}\n\n\
+        extern fn received() -> int {\n    let ends = match channel() {\n        Result::Ok(e) => e,\n        Result::Err(_) => {\n            return -1;\n        },\n    };\n\
+            let t = match spawn(produce, ends[0]) {\n        Result::Ok(t) => t,\n        Result::Err(_) => {\n            return -1;\n        },\n    };\n\
+            let v = match recv(ends[1]) {\n        Result::Ok(v) => v,\n        Result::Err(_) => -3,\n    };\n    let _ = join(t);\n    return v;\n}\n";
+
+    const NO_WORKER_CALLS: [&str; 7] = ["value", "out_of_order", "panicked", "joined_twice", "detached", "nested", "received"];
+
+    /// The C host for [`NO_WORKER_CONTRACT`]: no worker threads, a starter
+    /// that counts, then each call's result. `loaded`: the program is a
+    /// `.ccoil` it loads (argv[1]); else it is linked in.
+    fn no_worker_host_c(loaded: bool) -> String {
+        let decls: String = NO_WORKER_CALLS.iter().map(|f| format!("int64_t {f}(void);\n")).collect();
+        let calls: String = NO_WORKER_CALLS
+            .iter()
+            .map(|f| {
+                if loaded {
+                    format!("    printf(\"{f} %lld\\n\", (long long)((int_fn)coil_runtime_lookup(rt, \"{f}\"))());\n")
+                } else {
+                    format!("    printf(\"{f} %lld\\n\", (long long){f}());\n")
+                }
+            })
+            .collect();
+        let open = if loaded { "coil_runtime_load(argv[1])" } else { "coil_runtime_new()" };
+        format!(
+            "#include <stdio.h>\n#include <stdint.h>\n#include <stddef.h>\n\
+             typedef struct coil_runtime coil_runtime;\n\
+             coil_runtime *coil_runtime_load(const char *path);\n\
+             coil_runtime *coil_runtime_new(void);\n\
+             const void *coil_runtime_lookup(coil_runtime *rt, const char *name);\n\
+             void coil_runtime_free(coil_runtime *rt);\n\
+             int coil_set_thread_starter(int (*start)(void (*)(void *), void *, const char *, size_t, void *), void *user);\n\
+             int coil_set_worker_threads(unsigned n);\n\
+             const char *coil_last_error(void);\n\
+             typedef int64_t (*int_fn)(void);\n\
+             {extern_decls}\
+             static long starts;\n\
+             static int start(void (*entry)(void *), void *arg, const char *name, size_t stack, void *user) {{\n\
+                 (void)entry; (void)arg; (void)name; (void)stack; (void)user;\n    starts++;\n    return 1;\n}}\n\
+             int main(int argc, char **argv) {{\n    (void)argc; (void)argv;\n    setvbuf(stdout, NULL, _IONBF, 0);\n\
+                 printf(\"starter %d workers %d\\n\", coil_set_thread_starter(start, NULL), coil_set_worker_threads(0));\n\
+                 coil_runtime *rt = {open};\n    if (!rt) {{ printf(\"open: %s\\n\", coil_last_error()); return 1; }}\n\
+             {calls}\
+                 coil_runtime_free(rt);\n    printf(\"starts %ld\\n\", starts);\n    return 0;\n}}\n",
+            extern_decls = if loaded { String::new() } else { decls },
+        )
+    }
+
+    const NO_WORKER_EXPECTED: &str = "starter 1 workers 1\nvalue 7\nout_of_order 42\npanicked 1\njoined_twice 71\ndetached 1\nnested 42\nreceived 9\nstarts 0\n";
+
+    /// The one-worker contract of `tests/thread_one_worker_cli.rs` in an
+    /// AOT executable.
+    #[test]
+    fn an_aot_executable_keeps_the_spawn_join_contract_on_one_worker() {
+        let dir = temp_dir("aot_thread_one_worker");
+        let exe = dir.join("app");
+        let o = package_to(&dir, &exe, include_str!("thread_one_worker.coil.in"), &[]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let mut cmd = Command::new(&exe);
+        cmd.env("COIL_MAX_WORKER_THREADS", "1");
+        let run = run_command_with_timeout(cmd, RUN_SECS);
+        assert_eq!(
+            c_stdout(&run),
+            "value 7\nout_of_order 42\npanicked 1\njoined_twice 71\ndetached 1\nnested 42\nreceived 9\nmain_done 1\nlate\n",
+            "stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_loaded_program_keeps_the_spawn_join_contract_without_workers() {
+        let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+        let load = build_matching_coil_load(Path::new(&bin));
+        let dir = temp_dir("embed_no_worker_contract_loaded");
+        let entry = dir.join("contract.coil");
+        std::fs::write(&entry, NO_WORKER_CONTRACT).unwrap();
+        let o = Command::new(&bin).arg("compile").arg(&entry).arg("-o").arg(dir.join("contract.ccoil")).output().expect("spawn coil compile");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(&c, no_worker_host_c(true)).unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &load], &exe);
+        let run = Command::new(&exe).arg(dir.join("contract.ccoil")).output().expect("run host");
+        assert_eq!(c_stdout(&run), NO_WORKER_EXPECTED, "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        assert!(String::from_utf8_lossy(&run.stderr).contains("zero boom"), "{}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_linked_program_keeps_the_spawn_join_contract_without_workers() {
+        let dir = temp_dir("embed_no_worker_contract_linked");
+        let lib = dir.join("libcontract.a");
+        let o = package_to(&dir, &lib, NO_WORKER_CONTRACT, &["--emit", "lib"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(&c, no_worker_host_c(false)).unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &lib], &exe);
+        let run = run_with_timeout(&exe, RUN_SECS);
+        assert_eq!(c_stdout(&run), NO_WORKER_EXPECTED, "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        assert!(String::from_utf8_lossy(&run.stderr).contains("zero boom"), "{}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A host that owns `SIGUSR1` forwards it to Coil: the program's handler
     /// stops the running call with its defer run, the host's own handler
     /// stays, and the process goes on, reading the status the handler asked

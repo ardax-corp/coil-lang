@@ -57,8 +57,29 @@ fn scope_candidate() {
     std::fs::write(out.join("scope_candidate.bin"), key.unwrap()).unwrap();
 }
 
+// The thread wait policy (src/thread/wait_policy.coil) for every input,
+// `TARGET << 2 | HOST << 1 | HELPED`, as rows of `[POOL, HELP, AFTER]`
+// (src/thread_policy.rs).
+fn thread_wait_policy() {
+    println!("cargo:rerun-if-changed=src/thread/wait_policy.coil");
+    let src = include_str!("src/thread/wait_policy.coil");
+    let mut table = Vec::with_capacity(24);
+    for input in 0..8i64 {
+        let facts = [("TARGET", input >> 2), ("HOST", (input >> 1) & 1), ("HELPED", input & 1)];
+        for (output, range) in [("POOL", 0..=1), ("HELP", 1..=2), ("AFTER", 0..=2)] {
+            let v = compiler::bootstrap_int_constant(src, &facts, output)
+                .unwrap_or_else(|| panic!("fold thread wait policy {output}"));
+            assert!(range.contains(&v), "thread wait policy {output} = {v} for {facts:?}");
+            table.push(v as u8);
+        }
+    }
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("thread_wait_policy.bin"), table).unwrap();
+}
+
 fn main() {
     scope_candidate();
+    thread_wait_policy();
     println!("cargo:rerun-if-changed=src/memory/counting/container_limits.coil");
     let limits = include_str!("src/memory/counting/container_limits.coil");
     let load = compiler::bootstrap_int_constant(limits, &[], "MAP_LOAD_SHIFT")
@@ -106,7 +127,7 @@ fn main() {
             // Keep both private release planning and the shared slab helpers
             // in the build-time capture. User programs do not carry them.
             pipeline.set_keep_fns_in(Some(std::sync::Arc::new(|path: &str| {
-                path == "<coil>/mem_slab.coil" || path.ends_with("<input>.coil")
+                path == "<coil>/mem/slab.coil" || path.ends_with("<input>.coil")
             })));
             // `io::reactor` works on host tables through `mem::raw`.
             let mut grants = compiler::HostGrants::default();
@@ -155,7 +176,7 @@ fn main() {
     } else {
         let mut m = bootstrap_native::module(&std::env::var("TARGET").unwrap());
         for f in hooks {
-            bootstrap_native::emit(&mut m, f, f.name.strip_prefix("mem_slab::").unwrap());
+            bootstrap_native::emit(&mut m, f, f.name.strip_prefix("mem::slab::").unwrap());
         }
         for (name, plan) in PRIVATE_PLANS.into_iter().zip(plans) {
             bootstrap_native::emit(&mut m, plan, &format!("rc_{name}"));

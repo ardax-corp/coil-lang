@@ -1,0 +1,65 @@
+# Thread policy in Coil
+
+Part of the runtime's thread policy is written in Coil:
+`machine/src/thread/wait_policy.coil`. `machine/build.rs` folds it with
+`compiler::bootstrap_int_constant` for every input into a 24-byte table
+(`thread_wait_policy.bin`), and `machine/src/thread_policy.rs` reads it. No
+program or archive carries it and it costs no call at run time: the same
+mechanism as the memory policy constants (`resource_birth`,
+`scope_candidate`).
+
+## What it decides
+
+Inputs, each 0 or 1: `TARGET` (the target can start OS threads),
+`HOST` (the host did not call `coil_set_worker_threads(0)`), `HELPED` (the
+wait just ran a queued job on its own thread).
+
+| Output | Meaning | Read by |
+|---|---|---|
+| `POOL` | the runtime starts worker threads | `host_threads::no_threads()`, so every caller of it (the reactor too) |
+| `HELP` | where a waiting thread helps with queued jobs: `RUN_HERE` (1) or `OFF_STACK` (2, a spare thread) | `thread::help_with_queued_jobs`, `start::finish` |
+| `AFTER` | what a wait does next: `LOOK_AGAIN` (0), `SLEEP` (1, a slice) or `GIVE_UP` (2) | the same step, for `join` without a reactor, `recv`, and the joins after `main` |
+
+So without workers (zero-worker hosts, wasm32 without atomics) a queued
+`thread::spawn` job runs on the thread that waits for it, and a wait with
+nothing queued fails (`JoinFailed`, or `Disconnected` for `recv`) instead
+of hanging. With workers a wait hands queued jobs to a spare thread and
+sleeps a slice.
+
+## What stays in Rust
+
+- **Starting threads** (`machine/src/host_threads.rs`): the host's
+  `ThreadStarter` or `std::thread`, the `Joiner`, and catching a panic
+  before it reaches the host's frames. These are OS and FFI effects.
+- **The facts**: `TARGET_NO_THREADS` (a `cfg`) and the host's request
+  (`set_worker_threads`, an atomic set once).
+- **The effects of a decision**: running a job, the condvar sleep and its
+  slice (`HELP_SLICE`), the result and channel locks.
+- **The CPU pool's own scheduling** (`machine/src/reactor.rs`): work
+  stealing, spinning, parking a joiner, spare threads and their cap. A join
+  through a runtime's reactor (`Reactor::wait_join`) runs stolen jobs on the
+  joining thread and fails when nothing is left only through
+  `no_threads()`, which now reads `POOL`. Its own branches (`has_room`,
+  `ensure_started`, `help_off_stack`, `spin_for`, `park_join`) are the seam
+  for the scheduler slice: each is a `HELP` or `AFTER` decision that could
+  read the table instead of `no_threads()`.
+
+## Limits of the folding
+
+`bootstrap_int_constant` folds top-level `const`s of integers. A
+parenthesized subexpression does not fold today (#3419), so the policy names each
+intermediate (`RAN`, `MISSED`, `STUCK`) instead. Each output is checked
+against its range when the table is built; `thread_policy`'s unit test
+checks the whole table against the Rust rules it replaced.
+
+## Tests
+
+- `tests/tasks/thread_spawn_join_contract.coil`: the contract on the
+  corpus (one worker with `coil test -j 1`, and wasm32, which has no
+  workers).
+- `tests/thread_one_worker_cli.rs`: `coil FILE` and `coil --mir FILE` on one
+  worker, including a thread `main` never joins.
+- `tests/package_cli.rs`: the same program as an AOT executable on one
+  worker, and with no workers as a JIT-loaded `.ccoil` and an AOT library
+  linked into a C host (`coil_set_worker_threads(0)`; the host's starter
+  must never run).

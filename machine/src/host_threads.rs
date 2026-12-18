@@ -19,11 +19,20 @@ const TARGET_NO_THREADS: bool = cfg!(all(target_family = "wasm", not(target_feat
 /// The host asked for no worker threads ([`set_worker_threads`] with 0).
 static HOST_NO_THREADS: AtomicBool = AtomicBool::new(false);
 
-/// Whether this process starts no worker threads: the target has none, or
-/// the host asked for none.
+/// The facts the thread policy decides by ([`crate::thread_policy`]):
+/// whether the target can start OS threads, and whether the host left the
+/// workers on.
+#[inline]
+pub(crate) fn thread_facts() -> (bool, bool) {
+    (!TARGET_NO_THREADS, !HOST_NO_THREADS.load(Ordering::Relaxed))
+}
+
+/// Whether this process starts no worker threads (the policy's `POOL`):
+/// the target has none, or the host asked for none.
 #[inline]
 pub(crate) fn no_threads() -> bool {
-    TARGET_NO_THREADS || HOST_NO_THREADS.load(Ordering::Relaxed)
+    let (target, host) = thread_facts();
+    !crate::thread_policy::pool(target, host)
 }
 
 /// Set the worker count of every runtime this process starts: 1 to 512, or

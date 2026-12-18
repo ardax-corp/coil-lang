@@ -36,7 +36,7 @@ pub(super) fn return_interval() -> usize {
     STOCKS.interval
 }
 
-// mem_slab::stock and the non-native path share this lock. All
+// mem::slab::stock and the non-native path share this lock. All
 // accesses to the links and count are inside the critical section.
 #[repr(C)]
 struct Stock {
