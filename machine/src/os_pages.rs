@@ -23,21 +23,32 @@ unsafe impl Send for ChunkAllocator {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for ChunkAllocator {}
 
-static CHUNK_ALLOCATOR: std::sync::OnceLock<ChunkAllocator> = std::sync::OnceLock::new();
-/// Memory was mapped: too late to change the allocator.
-static MAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// A single publication point for installation and first use. Checking a
+// separate "mapped" flag before setting the callbacks lets a concurrent
+// installer win between a system mapping and its unmap.
+static CHUNK_ALLOCATOR: std::sync::OnceLock<Option<ChunkAllocator>> = std::sync::OnceLock::new();
+
+fn provider() -> Option<&'static ChunkAllocator> {
+    CHUNK_ALLOCATOR.get_or_init(|| None).as_ref()
+}
+
+/// Commit to the provider before deciding whether a padded buffer can
+/// use a spare mapping. Host requests must keep their exact length.
+pub(crate) fn use_host_pages() -> bool {
+    provider().is_some()
+}
 
 /// Map heap memory with `a` from now on; false once anything was mapped,
 /// or an allocator was set already (memory must go back where it came
 /// from).
 pub fn set_chunk_allocator(a: ChunkAllocator) -> bool {
-    !MAPPED.load(std::sync::atomic::Ordering::Acquire) && CHUNK_ALLOCATOR.set(a).is_ok()
+    CHUNK_ALLOCATOR.set(Some(a)).is_ok()
 }
 
 /// Whether an embedding's allocator maps the memory: page protection and
 /// release are then not the OS's to do.
 pub fn host_allocator() -> bool {
-    CHUNK_ALLOCATOR.get().is_some()
+    CHUNK_ALLOCATOR.get().is_some_and(Option::is_some)
 }
 
 /// The OS's page size (4096 where it cannot be asked).
@@ -50,13 +61,33 @@ pub fn page_size() -> usize {
 /// size (to 4096 under an embedding's allocator); null when there is none
 /// to be had. `len` is rounded up to whole pages by the OS.
 pub fn try_map(len: usize) -> *mut u8 {
+    // SAFETY: no existing block.
+    unsafe { acquire(len, std::ptr::null_mut(), false) }
+}
+
+/// # Safety
+/// A non-null recycled block is an exclusively owned mapping of exactly
+/// len bytes from this provider. Only fully cleared levels may set clean.
+pub(crate) unsafe fn acquire(len: usize, recycled: *mut u8, clean: bool) -> *mut u8 {
     if len == 0 {
         return std::ptr::null_mut();
     }
-    MAPPED.store(true, std::sync::atomic::Ordering::Release);
-    match CHUNK_ALLOCATOR.get() {
+    match provider() {
+        #[cfg(coil_linked_system_pages)]
+        None => {
+            // SAFETY: the stock handed off a system block or null.
+            unsafe { linked::coil_bootstrap_system_map(len, recycled, clean as usize) }
+        }
+        _ if !recycled.is_null() => {
+            if !clean {
+                // SAFETY: the entire block belongs to the caller.
+                unsafe { recycled.write_bytes(0, len) };
+            }
+            recycled
+        }
         // SAFETY: the host's allocator, as it promised.
         Some(a) => unsafe { (a.map)(len, a.user) },
+        #[cfg(not(coil_linked_system_pages))]
         None => os::map(len),
     }
 }
@@ -64,7 +95,14 @@ pub fn try_map(len: usize) -> *mut u8 {
 /// [`try_map`] for memory the runtime cannot run without (a heap chunk):
 /// says why and aborts when there is none.
 pub fn map(len: usize) -> *mut u8 {
-    let ptr = try_map(len);
+    // SAFETY: no existing block.
+    unsafe { acquire_required(len, std::ptr::null_mut(), false) }
+}
+
+/// # Safety
+/// The same stock handoff as [`acquire`], for infallible heap allocations.
+pub(crate) unsafe fn acquire_required(len: usize, recycled: *mut u8, clean: bool) -> *mut u8 {
+    let ptr = unsafe { acquire(len, recycled, clean) };
     if ptr.is_null() {
         if host_allocator() {
             eprintln!("coil: the host's allocator gave no {len}-byte heap chunk");
@@ -90,7 +128,7 @@ pub unsafe fn unmap(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
     }
-    match CHUNK_ALLOCATOR.get() {
+    match provider() {
         // SAFETY: `ptr` came from this allocator's `map`.
         Some(a) => unsafe { (a.unmap)(ptr, len, a.user) },
         None => os::unmap(ptr, len),
@@ -120,10 +158,11 @@ pub unsafe fn release(ptr: *mut u8, len: usize) {
 /// Access a [`protect`] grants: none (a guard page), read, or read and
 /// write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Access {
-    None,
-    Read,
-    ReadWrite,
+    None = 0,
+    Read = 1,
+    ReadWrite = 2,
 }
 
 impl Access {
@@ -142,7 +181,11 @@ impl Access {
 /// mapped). False when it cannot be done here (an embedding's allocator,
 /// or a target without page protection).
 pub fn protect(ptr: *mut u8, len: usize, access: Access) -> bool {
-    if ptr.is_null() || len == 0 || host_allocator() || !(ptr as usize).is_multiple_of(page_size()) {
+    if host_allocator() {
+        return false;
+    }
+    #[cfg(not(coil_linked_system_pages))]
+    if ptr.is_null() || len == 0 || !(ptr as usize).is_multiple_of(page_size()) {
         return false;
     }
     os::protect(ptr, len, access)
@@ -166,19 +209,60 @@ pub(crate) unsafe extern "C" fn stack_pages(id: u64, a: u64, b: u64, c: u64) -> 
     }
 }
 
-#[cfg(unix)]
-mod os {
+#[cfg(coil_linked_system_pages)]
+mod linked {
     use super::Access;
 
+    // Fixed private Coil entries. The target gate, integer ABI and libc
+    // prototypes are checked at bootstrap, independent of user FFI.
+    unsafe extern "C" {
+        fn coil_bootstrap_system_page_size() -> usize;
+        pub(super) fn coil_bootstrap_system_map(len: usize, recycled: *mut u8, clean: usize) -> *mut u8;
+        fn coil_bootstrap_system_unmap(ptr: *mut u8, len: usize) -> usize;
+        fn coil_bootstrap_system_release(ptr: *mut u8, len: usize) -> usize;
+        fn coil_bootstrap_system_protect(ptr: *mut u8, len: usize, access: usize) -> usize;
+    }
+
+    pub(super) fn page_size() -> usize {
+        unsafe { coil_bootstrap_system_page_size() }
+    }
+
+    pub(super) fn map(len: usize) -> *mut u8 {
+        unsafe { coil_bootstrap_system_map(len, std::ptr::null_mut(), 0) }
+    }
+
+    pub(super) fn unmap(ptr: *mut u8, len: usize) {
+        // SAFETY: the caller returned an entire live system mapping.
+        unsafe { coil_bootstrap_system_unmap(ptr, len) };
+    }
+
+    pub(super) fn release(ptr: *mut u8, len: usize) {
+        // SAFETY: the caller owns this unused writable range.
+        unsafe { coil_bootstrap_system_release(ptr, len) };
+    }
+
+    pub(super) fn protect(ptr: *mut u8, len: usize, access: Access) -> bool {
+        unsafe { coil_bootstrap_system_protect(ptr, len, access as usize) != 0 }
+    }
+}
+
+#[cfg(unix)]
+mod os {
+    #[cfg(not(coil_linked_system_pages))]
+    use super::Access;
+    #[cfg(coil_linked_system_pages)]
+    pub(super) use super::linked::{map, page_size, protect, release, unmap};
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) use map as stack_map;
+
+    #[cfg(not(coil_linked_system_pages))]
     pub(super) fn page_size() -> usize {
         // SAFETY: a plain query.
         let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         usize::try_from(n).ok().filter(|&n| n > 0).unwrap_or(4096)
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    pub(super) use map as stack_map;
-
+    #[cfg(not(coil_linked_system_pages))]
     pub(super) fn map(len: usize) -> *mut u8 {
         // SAFETY: an anonymous private mapping names no existing memory.
         let ptr = unsafe {
@@ -187,6 +271,7 @@ mod os {
         if ptr == libc::MAP_FAILED { std::ptr::null_mut() } else { ptr.cast() }
     }
 
+    #[cfg(not(coil_linked_system_pages))]
     pub(super) fn unmap(ptr: *mut u8, len: usize) {
         // SAFETY: a mapping of ours, as the caller promised.
         unsafe {
@@ -194,6 +279,7 @@ mod os {
         }
     }
 
+    #[cfg(not(coil_linked_system_pages))]
     pub(super) fn release(ptr: *mut u8, len: usize) {
         // SAFETY: unused writable bytes of our private anonymous mapping.
         unsafe {
@@ -215,6 +301,7 @@ mod os {
         }
     }
 
+    #[cfg(not(coil_linked_system_pages))]
     pub(super) fn protect(ptr: *mut u8, len: usize, access: Access) -> bool {
         let prot = match access {
             Access::None => libc::PROT_NONE,
@@ -433,6 +520,25 @@ mod tests {
             assert_eq!(p.add(page + 1).read(), 0);
             assert_eq!(p.add(2 * page - 1).read(), 7);
             unmap(p, 2 * page);
+        }
+    }
+
+    #[cfg(coil_linked_system_pages)]
+    #[test]
+    fn failed_mapping_and_dirty_stock_handoff() {
+        assert!(try_map(0).is_null());
+        assert!(try_map(isize::MAX as usize).is_null());
+        for len in [32776, 65536] {
+            let p = try_map(len);
+            assert!(!p.is_null());
+            // SAFETY: simulate an exclusive handoff of the full mapping.
+            unsafe {
+                p.write_bytes(7, len);
+                let recycled = acquire(len, p, false);
+                assert_eq!(recycled, p);
+                assert!(std::slice::from_raw_parts(recycled, len).iter().all(|&b| b == 0));
+                unmap(recycled, len);
+            }
         }
     }
 

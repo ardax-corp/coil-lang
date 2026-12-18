@@ -1,0 +1,93 @@
+// Private x86_64-unknown-linux-gnu bindings. The bootstrap linker narrows
+// C int arguments and sign extends C int results. Addresses, size_t and
+// off_t are full words. Linux x86-64 uses 4 KiB base pages.
+const PAGE_MASK = 4095;
+
+const PROT_RW = 3;
+
+const PRIVATE_ANONYMOUS = 34;
+
+const DONTNEED = 4;
+
+extern "c" {
+    fn mmap(int addr, int len, int prot, int flags, int fd, int offset) -> int;
+    fn munmap(int addr, int len) -> int;
+    fn mprotect(int addr, int len, int prot) -> int;
+    fn madvise(int addr, int len, int advice) -> int;
+    fn memset(int addr, int value, int len) -> int;
+}
+
+fn system_page_size() -> int {
+    return 4096;
+}
+
+// The stock exchange transfers exclusive ownership before this call.
+// Directory levels already have all their links cleared. Do not fault
+// their untouched pages in. Dirty chunks and buffer spares need zeros.
+fn system_map(int len, int recycled, int clean) -> int {
+    if len <= 0 {
+        return 0;
+    }
+    if recycled != 0 {
+        if clean != 0 {
+            return recycled;
+        }
+        return memset(recycled, 0, len);
+    }
+    let p = mmap(0, len, PROT_RW, PRIVATE_ANONYMOUS, -1, 0);
+    if p == -1 {
+        return 0;
+    }
+    return p;
+}
+
+fn system_unmap(int addr, int len) -> int {
+    return munmap(addr, len);
+}
+
+fn system_protect(int addr, int len, int access) -> int {
+    if addr == 0 || (addr & PAGE_MASK) != 0 || len <= 0 || access < 0 || access > 2 {
+        return 0;
+    }
+    let prot = access;
+    if access == 2 {
+        prot = PROT_RW;
+    }
+    if mprotect(addr, len, prot) == 0 {
+        return 1;
+    }
+    return 0;
+}
+
+fn system_release(int addr, int len) -> int {
+    if addr == 0 || len <= 0 {
+        return 0;
+    }
+    // Advice rounds up to whole pages. Preserve both neighbors for a
+    // subrange and preserve the zero-fill guarantee if advice fails.
+    if ((addr | len) & PAGE_MASK) == 0 {
+        if madvise(addr, len, DONTNEED) == 0 {
+            return 0;
+        }
+    }
+    return memset(addr, 0, len);
+}
+
+// Both allocation and free pass the padded size. Positive results are
+// slab classes, -1 names the pool's one spare, 0 an exact mapping.
+fn system_buffer_class(int len, int hosted) -> int {
+    if len <= 0 || len > 32776 {
+        return 0;
+    }
+    if len > 32768 {
+        if hosted == 0 {
+            return -1;
+        }
+        return 0;
+    }
+    let size = 1;
+    while size < len {
+        size = size << 1;
+    }
+    return size;
+}

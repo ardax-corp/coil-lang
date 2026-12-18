@@ -15,28 +15,40 @@ pub fn compile() -> Vec<native_mir::NativeBody> {
         p.ends_with("<input>.coil")
     })));
     pipeline
-        .compile_src(include_str!("src/memory/bytes_linux_x86_64.coil"))
-        .expect("compile byte provider");
+        .compile_src(concat!(
+            include_str!("src/memory/bytes_linux_x86_64.coil"),
+            "\n",
+            include_str!("src/memory/pages_linux_x86_64.coil")
+        ))
+        .expect("compile system memory provider");
     native_mir::take_native_capture()
 }
 
 pub fn emit(module: &mut ObjectModule, bodies: &[native_mir::NativeBody]) {
-    for (name, arity, symbol, operands) in [
-        ("system_alloc", 1, "malloc", &[0][..]),
-        ("system_resize", 3, "realloc", &[0, 2][..]),
-        ("system_free", 2, "free", &[0][..]),
+    // Keep an exact import set per entry, including the original byte
+    // hooks' parameter forwarding checks. Page hooks compute their flags.
+    for (name, arity, imports, operands) in [
+        ("system_alloc", 1, &["malloc"][..], Some(&[0][..])),
+        ("system_resize", 3, &["realloc"], Some(&[0, 2])),
+        ("system_free", 2, &["free"], Some(&[0])),
+        ("system_page_size", 0, &[], None),
+        ("system_buffer_class", 2, &[], None),
+        ("system_map", 3, &["mmap", "memset"], None),
+        ("system_unmap", 2, &["munmap"], None),
+        ("system_protect", 3, &["mprotect"], None),
+        ("system_release", 2, &["madvise", "memset"], None),
     ] {
         let f = &bodies
             .iter()
             .find(|b| b.name == name)
-            .expect("missing byte entry")
+            .expect("missing system entry")
             .mir;
         assert_eq!(f.params.len(), arity);
         assert_eq!(f.ret_ty, Some(native_mir::MirTy::I64));
         assert!(f.ret_hi_ty.is_none() && f.ret_more_tys.is_empty());
         assert!(f.params.iter().all(|&v| f.ty(v) == native_mir::MirTy::I64));
         let mut bindings = Vec::new();
-        let mut calls = 0;
+        let mut pending = imports.to_vec();
         for block in &f.blocks {
             for inst in &block.insts {
                 match inst {
@@ -44,17 +56,25 @@ pub fn emit(module: &mut ObjectModule, bodies: &[native_mir::NativeBody]) {
                     MirInst::ExternCall { sig, args, .. } => {
                         // Only the library, descriptor and address prefix
                         // is replaced by the direct linker's relocation.
-                        assert_eq!(bindings.len(), 3);
-                        assert_eq!(&args[..3], bindings.as_slice());
-                        assert!(
-                            args[3..]
-                                .iter()
-                                .copied()
-                                .eq(operands.iter().map(|&i| f.params[i]))
-                        );
-                        assert_eq!(sig.symbol, symbol);
+                        let symbol = sig.symbol.as_str();
+                        let index = pending
+                            .iter()
+                            .position(|&s| s == symbol)
+                            .expect("unexpected system import");
+                        pending.swap_remove(index);
+                        assert_eq!(&args[..3], &bindings[bindings.len() - 3..]);
+                        if let Some(indices) = operands {
+                            assert!(
+                                args[3..]
+                                    .iter()
+                                    .copied()
+                                    .eq(indices.iter().map(|&i| f.params[i]))
+                            );
+                        }
                         assert!(sig.variadic.is_none() && sig.structs.is_empty());
-                        assert_eq!(sig.params, vec![common::tag::INT; operands.len()]);
+                        let (params, _) = abi(symbol);
+                        assert_eq!(args.len(), 3 + params.len());
+                        assert_eq!(sig.params, vec![common::tag::INT; params.len()]);
                         assert_eq!(
                             sig.ret,
                             if symbol == "free" {
@@ -63,21 +83,23 @@ pub fn emit(module: &mut ObjectModule, bodies: &[native_mir::NativeBody]) {
                                 common::tag::INT
                             }
                         );
-                        calls += 1;
                     }
                     MirInst::Phi { .. }
                     | MirInst::Const { .. }
                     | MirInst::Cmp { .. }
+                    | MirInst::Unary { .. }
                     | MirInst::Bin { .. } => {}
-                    _ => panic!("unsupported byte instruction {inst:?}"),
+                    _ => panic!("unsupported system instruction {inst:?}"),
                 }
             }
         }
-        assert_eq!(calls, 1);
-        assert_eq!(bindings.len(), 3);
+        assert!(pending.is_empty());
+        assert_eq!(bindings.len(), 3 * imports.len());
         for block in &f.blocks {
             for inst in &block.insts {
-                if !matches!(inst, MirInst::ExternCall { .. }) {
+                if let MirInst::ExternCall { args, .. } = inst {
+                    assert!(args[3..].iter().all(|v| !bindings.contains(v)));
+                } else {
                     assert!(inst.operands().iter().all(|v| !bindings.contains(v)));
                 }
             }
@@ -90,6 +112,23 @@ pub fn emit(module: &mut ObjectModule, bodies: &[native_mir::NativeBody]) {
                     .all(|v| !bindings.contains(&v))
             );
         }
-        bootstrap_native::emit_linked(module, f, name, symbol, operands.len());
+        bootstrap_native::emit_linked(module, f, name, imports);
+    }
+}
+
+use cranelift_codegen::ir::Type;
+
+/// SysV prototypes for the private unit alone. Coil sees only int words.
+pub fn abi(symbol: &str) -> (&'static [Type], Option<Type>) {
+    use cranelift_codegen::ir::types::{I32, I64};
+    match symbol {
+        "malloc" => (&[I64], Some(I64)),
+        "realloc" => (&[I64, I64], Some(I64)),
+        "free" => (&[I64], None),
+        "mmap" => (&[I64, I64, I32, I32, I32, I64], Some(I64)),
+        "munmap" => (&[I64, I64], Some(I32)),
+        "mprotect" | "madvise" => (&[I64, I64, I32], Some(I32)),
+        "memset" => (&[I64, I32, I64], Some(I64)),
+        _ => panic!("unknown system import {symbol}"),
     }
 }
