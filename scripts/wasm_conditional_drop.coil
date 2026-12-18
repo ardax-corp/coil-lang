@@ -4,10 +4,15 @@ use io::sync::println;
 use string::format;
 
 static let positive: int = 0;
+
 static let other: int = 0;
+
 static let sum: int = 0;
 
-shared class Invoice { pub amount: int, pub code: int, }
+shared class Invoice {
+    pub amount: int,
+    pub code: int,
+}
 
 impl Invoice {
     fn drop() {
@@ -23,8 +28,12 @@ impl Invoice {
 #[inline(never)]
 fn batch() {
     let items: Vec<Invoice> = [];
-    for i in 0..32 { items.push(new Invoice(i, i)); }
-    if items[31].code != 31 { panic "owner"; }
+    for i in 0..32 {
+        items.push(new Invoice(i, i));
+    }
+    if items[31].code != 31 {
+        panic "owner";
+    }
 }
 
 fn main() {
@@ -33,10 +42,14 @@ fn main() {
     for i in 0..128 {
         batch();
         collect();
-        if i == 63 { warm = heap_bytes(); }
+        if i == 63 {
+            warm = heap_bytes();
+        }
     }
     collect();
     let end = heap_bytes();
-    if held.code != 99 || end != warm { panic "lifetime"; }
+    if held.code != 99 || end != warm {
+        panic "lifetime";
+    }
     let _ = println(format("%i %i %i", positive, other, sum));
 }

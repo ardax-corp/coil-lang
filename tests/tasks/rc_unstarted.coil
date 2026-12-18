@@ -3,6 +3,7 @@ use gc::collect;
 use prelude::task::{task_scope_open, task_scope_close, task_spawn, task_cancel, task_join};
 
 static let drops: int = 0;
+
 static let ran: int = 0;
 
 class Token {
@@ -29,7 +30,11 @@ fn cancel_pair() -> int {
     let status = task_join(id);
     let closed = task_scope_close(s);
     collect();
-    return if status == 2 && closed == 0 && drops == 0 { token.n } else { -1 };
+    return if status == 2 && closed == 0 && drops == 0 {
+        token.n
+    } else {
+        -1
+    };
 }
 
 test("cancel before the first resume releases each saved argument once") {

@@ -152,7 +152,7 @@ pub fn offer(bytes: &[u8], table: &[u8]) -> Option<Vec<u8>> {
         }
         let base = 24usize.checked_add((word(16)? as usize).checked_mul(8)?)?;
         let entries = table.get(base..)?.get(..(word(8)? as usize).checked_mul(8)?)?;
-        for e in entries.chunks_exact(8) {
+        for e in entries.as_chunks::<8>().0 {
             if slots
                 .insert(
                     u32::from_le_bytes(e[..4].try_into().ok()?),
