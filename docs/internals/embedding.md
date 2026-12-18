@@ -363,8 +363,18 @@ keep their slab and page paths for managed buffers. These calls are valid
 inside `#[no_alloc]` because they never allocate a Coil object. Arbitrary
 dynamic FFI still cannot run there.
 
-This interface covers bytes owned by arrays, strings, maps and wide
-payloads. Use `coil_set_chunk_allocator` separately for object heap pages.
+On `x86_64-unknown-linux-gnu`, the default direct byte provider is a
+private Coil unit linked into the runtime at build time. It calls
+`malloc`, `realloc` and `free` using the target C ABI. Source, MIR and
+packaged programs still use the same gated host primitives. The private
+imports grant no libc access to user code. Zero-size requests fail before
+entering libc, including resize, so the original block remains live.
+Other targets keep the existing default provider.
+
+Installed callbacks can also supply storage for array, string, map and
+wide payload buffers through the strategy byte hooks. Without an override,
+those buffers keep their existing allocation paths. Use
+`coil_set_chunk_allocator` separately for object heap pages.
 Guarded stacks require OS protection. Neither interface replaces the
 collectors or the compiler's ownership rules.
 
