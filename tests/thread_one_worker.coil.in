@@ -73,7 +73,11 @@ fn main() {
     say("out_of_order", vb * 10 + join(a)?);
     let p = spawn(boom)?;
     let panicked = match join(p) {
-        Result::Err(ThreadError::Panicked(m)) => if m == "one boom" { 1 } else { -3 },
+        Result::Err(ThreadError::Panicked(m)) => if m == "one boom" {
+            1
+        } else {
+            -3
+        },
         default => 0,
     };
     say("panicked", panicked);
