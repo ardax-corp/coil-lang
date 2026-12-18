@@ -66,7 +66,7 @@ unsafe fn run(body: usize, ctx: *const u64, a: u64, b: u64) -> u64 {
     }
     #[cfg(not(target_family = "wasm"))]
     let stack = compiler::macros::STACK_HOOKS.contains(&f.name.as_str());
-    let atomic = matches!(f.name.as_str(), "mem_slab::chunk_of" | "mem_slab::publish" | "mem_slab::unlink_chunk");
+    let atomic = matches!(f.name.as_str(), "mem::slab::chunk_of" | "mem::slab::publish" | "mem::slab::unlink_chunk");
     let mut block = f.entry;
     let mut prev = block;
     loop {
@@ -189,7 +189,7 @@ mod tests {
         // Run the large slot walker on the interpreter itself. A bare
         // heap could otherwise hide an unbound hook behind bootstrap.
         let slots = program.keep.bodies.iter()
-            .find(|b| b.mir.name == "mem_slab::owned_slots").unwrap();
+            .find(|b| b.mir.name == "mem::slab::owned_slots").unwrap();
         let body = std::ptr::from_ref(&slots.mir) as usize;
         let mut out = [0u64; 64];
         let span = [0u64, 3, 0, (1 << 63) | 4, 0, 0, out.as_mut_ptr() as u64];
@@ -200,7 +200,7 @@ mod tests {
         // A leaf discovered last need not own the last edge. Count
         // repeated edges and overwrite all scratch, including zeroes.
         let incoming = program.keep.bodies.iter()
-            .find(|b| b.mir.name == "mem_slab::cycle_incoming").unwrap();
+            .find(|b| b.mir.name == "mem::slab::cycle_incoming").unwrap();
         let body = std::ptr::from_ref(&incoming.mir) as usize;
         let edges = [2u64, 2, 3, 0, 0];
         let mut counts = [u64::MAX; 4];
@@ -213,7 +213,7 @@ mod tests {
         // A rooted chain ending in a self-cycle. Its tail is live even
         // when only the head has an uncounted runtime root.
         let pass = program.keep.bodies.iter()
-            .find(|b| b.mir.name == "mem_slab::cycle_pass").unwrap();
+            .find(|b| b.mir.name == "mem::slab::cycle_pass").unwrap();
         let body = std::ptr::from_ref(&pass.mir) as usize;
         let mut rows = [[0u64, 0, 1, 1], [1, 1, 2, 0], [2, 2, 3, 0], [1, 3, 4, 0]];
         let edges = [1u64, 2, 2, 3];

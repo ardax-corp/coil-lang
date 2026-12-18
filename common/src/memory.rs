@@ -291,7 +291,7 @@ pub mod layout {
     pub const CHUNK_LINK: i64 = 51;
     pub const CHUNK_FIRST: i64 = 52;
     pub const CHUNK_END: i64 = 53;
-    /// Table offsets and chunk record layout for mem_slab.
+    /// Table offsets and chunk record layout for mem::slab.
     pub const TABLE_SEGS: i64 = 54;
     pub const TABLE_LEN: i64 = 55;
     pub const TABLE_LO: i64 = 56;
@@ -416,20 +416,20 @@ macro_rules! slab_entries {
 /// and no program or archive carries, so they cost a program nothing and
 /// are not part of the archive format.
 pub const BOOTSTRAP_HOOKS: [&str; 8] = [
-    "mem_slab::root_set",
-    "mem_slab::next_threshold",
-    "mem_slab::count_free_slots",
-    "mem_slab::filter_free_slots",
-    "mem_slab::prune_nursery_chunks",
-    "mem_slab::refill_candidate",
-    "mem_slab::stock_limits",
-    "mem_slab::stock_budget",
+    "mem::slab::root_set",
+    "mem::slab::next_threshold",
+    "mem::slab::count_free_slots",
+    "mem::slab::filter_free_slots",
+    "mem::slab::prune_nursery_chunks",
+    "mem::slab::refill_candidate",
+    "mem::slab::stock_limits",
+    "mem::slab::stock_budget",
 ];
 
 macro_rules! slab_names {
     ($($name:ident),*) => {
         pub const SLAB_HOOKS: [&str; 1 + [$(stringify!($name)),*].len()] =
-            ["mem_slab::refill", $(concat!("mem_slab::", stringify!($name))),*];
+            ["mem::slab::refill", $(concat!("mem::slab::", stringify!($name))),*];
         pub const SLAB_SYMBOLS: [&str; SLAB_HOOKS.len()] =
             ["coil_strategy_refill", $(concat!("coil_strategy_", stringify!($name))),*];
     };

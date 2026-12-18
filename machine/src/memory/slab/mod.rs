@@ -404,7 +404,7 @@ pub type HeapId = u16;
 
 /// Heap ids, 0 (unpublished) included.
 const MAX_HEAPS: usize = 4096;
-const _: () = assert!(MAX_HEAPS == 4096); // mem_slab::heap_id
+const _: () = assert!(MAX_HEAPS == 4096); // mem::slab::heap_id
 
 /// The process-wide chunk directory (B2.1): every chunk of a *published*
 /// heap ([`Slab::publish`]), keyed like [`ChunkDir`] by `addr >> 16`, so a
@@ -548,7 +548,7 @@ impl SlotFilter {
     }
 }
 
-/// The strategy reads this layout in mem_slab::old_class. Class indices
+/// The strategy reads this layout in mem::slab::old_class. Class indices
 /// are one-based bytes (zero means missing), as in the nursery.
 #[repr(C)]
 struct OldSpace {
@@ -633,7 +633,7 @@ pub struct Slab {
 /// Nursery size classes a slab can have: one per nursery object type at
 /// most.
 pub const YOUNG_CLASSES: usize = 32;
-const _: () = assert!(YOUNG_CLASSES == 32); // mem_slab::region_switch
+const _: () = assert!(YOUNG_CLASSES == 32); // mem::slab::region_switch
 
 /// A nursery class's bump cursor: the next slot of the current chunk and
 /// the end of its last slot. `next == end` (both 0 at first and after a
@@ -654,7 +654,7 @@ pub struct Bump {
     pub used: u64,
     /// The class's reset chunks (every slot poisoned), waiting for reuse:
     /// a list of chunk records as `used` is. The strategy's `refill`
-    /// takes the next one (`mem_slab::refill`).
+    /// takes the next one (`mem::slab::refill`).
     pub spare: u64,
 }
 
@@ -1332,7 +1332,7 @@ impl Slab {
         self.old.get_or_insert_with(|| Box::new(OldSpace::new())).class(key, lookup)
     }
 
-    // Consume the one-based tag installed by mem_slab::old_class in
+    // Consume the one-based tag installed by mem::slab::old_class in
     // this locked pool only. No pointer survives a provider operation.
     #[inline(always)]
     fn lookup_class<const BYTE_POOL: bool>(&mut self, key: (u32, u32)) -> &mut FreeClass {

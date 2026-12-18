@@ -13860,7 +13860,7 @@ impl<'a> Lower<'a> {
     fn emit_hook_body(&mut self, hook: &MirFunc, ret: bool, args: &[(cranelift_codegen::ir::Value, Option<i64>)], zero: Option<Block>) -> Option<cranelift_codegen::ir::Value> {
         // A class's tagged slot trailer stores its mask after a packed
         // u16 slot number. Never promise natural alignment for that load.
-        let t = if hook.name == "mem_slab::owned_slots" { MemFlagsData::new().with_notrap() } else { MemFlagsData::trusted() };
+        let t = if hook.name == "mem::slab::owned_slots" { MemFlagsData::new().with_notrap() } else { MemFlagsData::trusted() };
         let join = self.b.create_block();
         if ret {
             self.b.append_block_param(join, types::I64);
@@ -14007,7 +14007,7 @@ impl<'a> Lower<'a> {
                             common::MEM_LOAD16_ID => self.b.ins().uload16(types::I64, t, a[0], 0),
                             common::MEM_LOAD32_ID => self.b.ins().uload32(t, a[0], 0),
                             // Concurrent slab readers pair with the writer's publishing CAS.
-                            common::MEM_LOAD64_ID if matches!(hook.name.as_str(), "mem_slab::chunk_of" | "mem_slab::publish" | "mem_slab::unlink_chunk") =>
+                            common::MEM_LOAD64_ID if matches!(hook.name.as_str(), "mem::slab::chunk_of" | "mem::slab::publish" | "mem::slab::unlink_chunk") =>
                                 self.b.ins().atomic_load(types::I64, t, a[0]),
                             common::MEM_LOAD64_ID => self.b.ins().load(types::I64, t, a[0], 0),
                             common::MEM_STORE8_ID => {

@@ -76,7 +76,12 @@ The built-in `Counting`, `Arena`, `MarkSweep` and `NoFree` become ordinary
 `#[memory(Name)]` on `fn main` as today, and `Name` may now be its own type
 (a user strategy needs `--allow-memory`, since it uses `mem::raw`).
 
-**The slab is Coil.** `mem_slab.coil` holds the chunk table, the size classes,
+The embedded module is `mem::slab`. The MIR archive keeps the original
+`mem_slab::` names for reserved entries, including strategy overrides.
+The decoder restores the source names before dispatch. The reserved PCs,
+`coil_strategy_*` symbols and build-only `coil_bootstrap_*` symbols are unchanged.
+
+**The slab is Coil.** `mem/slab.coil` holds the chunk table, the size classes,
 the bump cursors and free lists in memory it maps itself (`mem::os::map`), in
 a layout the runtime reads through `common::memory_layout` as the hooks do
 now. The Rust `Slab` goes; `coil_set_chunk_allocator` (embedding) feeds
@@ -182,7 +187,7 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      weak handle's target still goes to the runtime. Arrays of
      instances (`object_walk`) are released by the runtime until step
      10 moves arrays' storage.
-9. **The slab in Coil.** `mem_slab.coil`: chunks, classes, bump and free
+9. **The slab in Coil.** `mem/slab.coil`: chunks, classes, bump and free
    lists, chunk directory, page release, the stock, absorb, region chunks,
    published spans; the walks; `slab.rs` deleted. `Heap::alloc*` and
    `dealloc_gc` call the table. One PR per sub-step, each leaving every
@@ -193,7 +198,7 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      its spare chunks are lists linked through the slab table's chunk
      records (`#[repr(C)]`, which never move), headed in the class's
      cursor (`Bump::used`, `Bump::spare`); the Rust `Vec`s went.
-     `mem_slab::refill(class, slot)` (the new embedded `mem_slab` module)
+     `mem::slab::refill(class, slot)` (the new embedded `mem::slab` module)
      moves the class's next spare chunk to the head of its used list and
      points the cursor past its first slot; native code compiles it as a
      second strategy entry, `coil_strategy_refill` (pseudo pc
@@ -206,13 +211,13 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      runtime's allocation path and its safepoints. Layout entries 48 to 53
      (40 to 47 are 8b's), archive 8.71 (8.70 is 8b's). No new natives.
    - 9b. The chunk table and directory in Coil memory. The table's
-     segments and the two-level directory live in pages `mem_slab` maps
-     (`mem::os::map`); `mem_slab::add_chunk` writes a record and its
+     segments and the two-level directory live in pages `mem::slab` maps
+     (`mem::os::map`); `mem::slab::add_chunk` writes a record and its
      directory buckets and widens the `[lo, hi)` span, and `refill` maps a
      fresh chunk itself (so it returns 0 only when the OS has none).
      Lookups (`chunk_for`, `owns`, `contains_slot`, `slot_containing`, the
      recent-chunk cache) read the Coil table: from Rust through the
-     layout entries, from hooks through `mem_slab::chunk_of(addr)`.
+     layout entries, from hooks through `mem::slab::chunk_of(addr)`.
    - 9c. The old space: free lists per size class (the small-class index,
      the class list), carving a chunk into a class's list, `alloc` and
      `free` for old slots, as strategy entries `alloc_old(class)` and
@@ -341,7 +346,7 @@ Estimate: 7: 4-6 d, 8: 6-9 d, 9: 8-12 d, 10: 8-12 d, 11: 2-3 d, 12: 6-9 d,
     - 14a. At a safepoint the runtime builds a candidate table from counted
       edges and explicit roots. Protect pinned and cross-heap objects and
       keep the frontier when `max_depth` bounds discovery.
-    - 14b. Run `mem_slab::cycle_pass` on native and interpreter engines.
+    - 14b. Run `mem::slab::cycle_pass` on native and interpreter engines.
       Subtract every internal edge, then trace from outside owners and
       protected rows without a depth limit. Keep all trial state off the
       object headers.

@@ -1,5 +1,5 @@
 //! A `format` renders through the embedded Coil renderer
-//! (`compiler/src/prelude/fmt_render.coil`) and string `+` is `string_concat`:
+//! (`compiler/src/prelude/string/formatting.coil`) and string `+` is `string_concat`:
 //! MIR has no `Format` instruction. `tests/strings/format_renderer_fixture.coil`
 //! holds the runtime renderer's output, which the Coil one must match.
 
@@ -37,5 +37,11 @@ fn format_lowers_to_the_coil_renderer() {
     let mir = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(mir.contains("call.i64"), "{mir}");
+    let renderer = Command::new(&bin)
+        .args(["dissect", "--fn", "string::formatting::int_arg"])
+        .arg(&file)
+        .output()
+        .expect("coil dissect renderer");
+    assert!(renderer.status.success(), "{}", String::from_utf8_lossy(&renderer.stderr));
     let _ = std::fs::remove_dir_all(&dir);
 }

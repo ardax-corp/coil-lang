@@ -143,7 +143,7 @@ fn concurrent_heaps_recycle_pages_with_and_without_native_hooks() {
 fn scan_respects_release_budget_spares_and_live_slots() {
     use common::memory_layout as l;
     let entries = coil_native::strategy_entries(&bodies("fn main() {}"));
-    let index = compiler::macros::SLAB_HOOKS.iter().position(|&s| s == "mem_slab::scan").unwrap() + 3;
+    let index = compiler::macros::SLAB_HOOKS.iter().position(|&s| s == "mem::slab::scan").unwrap() + 3;
     type Scan = unsafe extern "C" fn(*const u64, u64, u64) -> u64;
     // SAFETY: this entry reads a segment and the six-word scan request.
     let scan = unsafe { std::mem::transmute::<machine::native::NativeEntryFn, Scan>(entries[index].entry) };
@@ -240,9 +240,9 @@ fn buffer_resize_keeps_the_old_mapping_on_failure() {
         // SAFETY: all three entries take page services and two arguments.
         unsafe { std::mem::transmute::<machine::native::NativeEntryFn, Hook>(entries[n].entry) }
     };
-    let alloc = hook("mem_slab::alloc_bytes");
-    let resize = hook("mem_slab::realloc_bytes");
-    let free = hook("mem_slab::free_bytes");
+    let alloc = hook("mem::slab::alloc_bytes");
+    let resize = hook("mem::slab::realloc_bytes");
+    let free = hook("mem::slab::free_bytes");
     let mut p = Provider { first: [42; 32], second: [0; 64], fail: false, freed: Vec::new() };
     let ctx = [pages as *const () as u64, std::ptr::from_mut(&mut p) as u64];
     // SAFETY: the provider and all requests live through the last call.
@@ -267,7 +267,7 @@ fn buffer_resize_keeps_the_old_mapping_on_failure() {
 fn cycle_pass_preserves_every_live_descendant() {
     type Hook = unsafe extern "C" fn(*const u64, u64, u64) -> u64;
     let entries = coil_native::strategy_entries(&bodies("fn main() {}"));
-    let n = common::SLAB_HOOKS.iter().position(|&s| s == "mem_slab::cycle_pass").unwrap() + 3;
+    let n = common::SLAB_HOOKS.iter().position(|&s| s == "mem::slab::cycle_pass").unwrap() + 3;
     // SAFETY: this is the reserved two-argument strategy entry.
     let pass = unsafe { std::mem::transmute::<machine::native::NativeEntryFn, Hook>(entries[n].entry) };
     // Two disjoint rings. The first object owns the second twice. An
@@ -304,25 +304,25 @@ fn collector_hooks_respect_span_bounds_and_cleanup_order() {
     let dst = out.as_mut_ptr() as u64;
     let stack = [base + 1, base + 47, base + 16, base + 25];
     // SAFETY: the aligned interior is readable and fits in out.
-    assert_eq!(unsafe { hook("mem_slab::stack_words")(ctx, stack.as_ptr() as u64, dst) }, 2);
+    assert_eq!(unsafe { hook("mem::slab::stack_words")(ctx, stack.as_ptr() as u64, dst) }, 2);
     assert_eq!(out, [16, 40, 99, 99, 99, 99]);
 
     let kinds = [common::WORD_POINTER, common::WORD_SCALAR, common::WORD_POINTER];
     let span = [base, kinds.as_ptr() as u64, kinds.len() as u64, dst];
     // SAFETY: six words with three known kinds and six output slots.
-    assert_eq!(unsafe { hook("mem_slab::root_slots")(ctx, span.as_ptr() as u64, 6) }, 4);
+    assert_eq!(unsafe { hook("mem::slab::root_slots")(ctx, span.as_ptr() as u64, 6) }, 4);
     assert_eq!(out, [2, 3, 4, 5, 99, 99]);
 
     let bits = [1u64 << 63, 1];
     let mut rows = [[0u64, 2], [63, 1], [64, 0], [64, 3], [64, u64::from(u32::MAX)], [128, 1]];
     let batch = [bits.as_ptr() as u64, 2, rows.as_mut_ptr() as u64];
     // SAFETY: six pairs compact in place. Type 128 lies past the bitmap.
-    assert_eq!(unsafe { hook("mem_slab::cycle_seeds")(ctx, batch.as_ptr() as u64, 6) }, 2);
+    assert_eq!(unsafe { hook("mem::slab::cycle_seeds")(ctx, batch.as_ptr() as u64, 6) }, 2);
     assert_eq!(rows[0], [1, 3]);
 
     let mut actions = [[10u64, 0], [20, 2], [30, 0], [40, 1]];
     let mut frame = [0, actions.as_mut_ptr() as u64];
-    let schedule = hook("mem_slab::cycle_drops");
+    let schedule = hook("mem::slab::cycle_drops");
     // SAFETY: the second call takes only the compacted prefix.
     assert_eq!(unsafe { schedule(ctx, frame.as_ptr() as u64, 4) }, 2);
     assert_eq!(actions[..2], [[20, 2], [40, 1]]);
@@ -333,7 +333,7 @@ fn collector_hooks_respect_span_bounds_and_cleanup_order() {
     let mut head = 88u64;
     let addr = slot.as_mut_ptr() as u64;
     // SAFETY: the slot has space for its first payload word.
-    unsafe { hook("mem_slab::free_young")(ctx, std::ptr::from_mut(&mut head) as u64, addr) };
+    unsafe { hook("mem::slab::free_young")(ctx, std::ptr::from_mut(&mut head) as u64, addr) };
     assert_eq!(head, addr);
     assert_eq!(slot[machine::native::BUMP_FREE_LINK as usize / 8], 88);
 }
@@ -471,7 +471,7 @@ fn main() {{}}
 fn trace_pass_protects_shared_pinned_and_rooted_descendants() {
     type Hook = unsafe extern "C" fn(*const u64, u64, u64) -> u64;
     let entries = coil_native::strategy_entries(&bodies("fn main() {}"));
-    let n = common::SLAB_HOOKS.iter().position(|&s| s == "mem_slab::trace_pass").unwrap() + 3;
+    let n = common::SLAB_HOOKS.iter().position(|&s| s == "mem::slab::trace_pass").unwrap() + 3;
     // SAFETY: reserved two-word slab call.
     let trace = unsafe { std::mem::transmute::<machine::native::NativeEntryFn, Hook>(entries[n].entry) };
     let edges = [1u64, 1, 0, 2];
@@ -497,11 +497,11 @@ fn collector_slots_roots_cleanup_and_release() {
         // SAFETY: all five hooks have the reserved two-word signature.
         unsafe { std::mem::transmute::<machine::native::NativeEntryFn, Hook>(entries[n].entry) }
     };
-    let slots = hook("mem_slab::owned_slots");
-    let discover = hook("mem_slab::discover_roots");
-    let cleanup = hook("mem_slab::cleanup_step");
-    let release = hook("mem_slab::release_action");
-    let edges = hook("mem_slab::release_edges");
+    let slots = hook("mem::slab::owned_slots");
+    let discover = hook("mem::slab::discover_roots");
+    let cleanup = hook("mem::slab::cleanup_step");
+    let release = hook("mem::slab::release_action");
+    let edges = hook("mem::slab::release_edges");
     let ctx = std::ptr::null();
 
     // A tagged payload, a scalar tag, a generic pointer and an
@@ -550,7 +550,7 @@ fn cycle_policy_is_a_bounded_scalar_counting_decision() {
         configured_bodies(&format!("use mem::host::available;\n{definition}\n#[allocator(FanIn)]\nfn main() {{}}"))
     };
     let bodies = check(src).expect("well-typed scalar decision");
-    assert!(bodies.iter().any(|b| b.name == "mem_slab::cycle_keep"));
+    assert!(bodies.iter().any(|b| b.name == "mem::slab::cycle_keep"));
     for body in [
         "return available();",
         "while incoming > 0 { incoming = incoming >> 1; } return false;",

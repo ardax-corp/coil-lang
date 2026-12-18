@@ -1,6 +1,6 @@
 //! Root snapshots (docs/internals/memory.md, "Root snapshots"): at every
 //! collection of `tests/mem/root_snapshot.coil` the root set Coil enumerates
-//! from the host's validated snapshot (`mem_slab::root_set`) equals the
+//! from the host's validated snapshot (`mem::slab::root_set`) equals the
 //! collector's own, on each engine and strategy that collects, and a
 //! snapshot cut short keeps every object without changing the output. Both
 //! collectors require a complete snapshot for explicit roots. With

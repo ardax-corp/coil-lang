@@ -1,5 +1,5 @@
 // Every `format` specifier through the embedded Coil renderer
-// (`compiler/src/prelude/fmt_render.coil`) and string `+`: the output is what
+// (`compiler/src/prelude/string/formatting.coil`) and string `+`: the output is what
 // the runtime's `FORMAT` renderer printed before it moved, byte for byte:
 // integer limits, UTF-8 text, `%%`, an unknown or trailing `%`, a leading
 // `%s` head, `%v` and floats.

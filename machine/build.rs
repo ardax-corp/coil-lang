@@ -101,7 +101,7 @@ fn main() {
             // Keep both private release planning and the shared slab helpers
             // in the build-time capture. User programs do not carry them.
             pipeline.set_keep_fns_in(Some(std::sync::Arc::new(|path: &str| {
-                path == "<coil>/mem_slab.coil" || path.ends_with("<input>.coil")
+                path == "<coil>/mem/slab.coil" || path.ends_with("<input>.coil")
             })));
             pipeline
                 .compile_src(concat!(
@@ -139,7 +139,7 @@ fn main() {
     } else {
         let mut m = bootstrap_native::module(&std::env::var("TARGET").unwrap());
         for f in hooks {
-            bootstrap_native::emit(&mut m, f, f.name.strip_prefix("mem_slab::").unwrap());
+            bootstrap_native::emit(&mut m, f, f.name.strip_prefix("mem::slab::").unwrap());
         }
         for (name, plan) in PRIVATE_PLANS.into_iter().zip(plans) {
             bootstrap_native::emit(&mut m, plan, &format!("rc_{name}"));
