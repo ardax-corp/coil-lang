@@ -549,6 +549,9 @@ pub mod wasi {
         body: usize,
         pub(crate) words: Vec<u64>,
         pub(crate) census_frames: Option<usize>,
+        // Sole compiled entry in a mixed package. Only the independent
+        // heap walk may admit its direct yields, never a scheduler census.
+        pub(crate) mixed_main: bool,
         // The active closure stack alone. Never authorizes the general
         // generator, direct-wait or pressure paths.
         pub(crate) apply_depth: Option<usize>,
@@ -572,6 +575,7 @@ pub mod wasi {
         state: usize,
         homes: (u64, u64),
         pub(crate) wait_arg: Option<i64>,
+        pub(crate) compiled_yield: bool,
         // Separate from direct yield and direct wait publications.
         inventory: Option<(u64, u64, usize)>,
         // An incomplete chain is never returned by receive (state = 0).
@@ -597,7 +601,7 @@ pub mod wasi {
         let Some(generation) = NEXT.get().checked_add(1) else { return (invoke(), 0, None) };
         NEXT.set(generation);
         let outer = OFFER.replace(Some(YieldRoots {
-            generation, ctx: ctx as usize, body, state: 0, homes: (0, 0), wait_arg: None, inventory: None, partial: None, words: Vec::new(),
+            generation, ctx: ctx as usize, body, state: 0, homes: (0, 0), wait_arg: None, compiled_yield: false, inventory: None, partial: None, words: Vec::new(),
         }));
         // Native entries cannot unwind through their extern C boundary.
         let out = invoke();
@@ -609,12 +613,24 @@ pub mod wasi {
     /// Only a direct yield, condition wait or join may offer its complete
     /// immutable state here, immediately before returning to run_call.
     pub unsafe fn offer(ctx: &NativeCtx, regs: &[u64], scratch: &[u64], wait_arg: Option<i64>) {
+        offer_direct(ctx, regs, scratch, wait_arg, false);
+    }
+
+    /// # Safety
+    /// As for offer, after checking a compiled, childless direct yield
+    /// record against its generator entry and complete register layout.
+    pub unsafe fn offer_compiled_yield(ctx: &NativeCtx, words: &[u64]) {
+        offer_direct(ctx, words, &[], None, true);
+    }
+
+    fn offer_direct(ctx: &NativeCtx, regs: &[u64], scratch: &[u64], wait_arg: Option<i64>, compiled: bool) {
         let Some(mut r) = OFFER.take() else { return };
         if r.ctx != std::ptr::from_ref(ctx) as usize || r.body != ctx.entry_data as usize
             || r.partial.is_some() || r.state != 0 || regs.len().saturating_add(scratch.len()) > WORDS
         {
             return;
         }
+        r.compiled_yield = compiled;
         r.wait_arg = wait_arg;
         r.state = ctx.parked as usize;
         r.homes = (ctx.gen_homes, ctx.gen_mask);
@@ -784,6 +800,7 @@ pub mod wasi {
         Interpreter,
         Compiled,
         ExplicitCompiledChain,
+        MixedMain,
         Applied,
         Mixed,
     }
@@ -823,7 +840,7 @@ pub mod wasi {
         let limit = match (source, census_frames, trigger) {
             (Source::Interpreter, None, _) => return None,
             (Source::Interpreter, Some(_), _) | (Source::Applied, Some(_), None | Some(Pressure::Applied | Pressure::CompiledApply | Pressure::Resolved))
-            | (Source::ExplicitCompiledChain, _, None)
+            | (Source::ExplicitCompiledChain | Source::MixedMain, _, None)
             | (Source::Compiled, Some(1), None)
             | (Source::Compiled, Some(_), Some(Pressure::Compiled)) => active_limit(),
             _ => {
@@ -842,13 +859,14 @@ pub mod wasi {
             }
             return None;
         };
-        let compiled_chain = matches!(source, Source::ExplicitCompiledChain | Source::Mixed);
+        let compiled_chain = matches!(source, Source::ExplicitCompiledChain | Source::MixedMain | Source::Mixed);
+        let mixed_main = source == Source::MixedMain;
         let (apply_depth, census_frames) = if source == Source::Applied {
             (census_frames, None)
         } else {
             (None, census_frames)
         };
-        ACTIVE.set(Some(Snapshot { ctx, body, census_frames, apply_depth, attempt: None, trigger, compiled_chain, words }));
+        ACTIVE.set(Some(Snapshot { ctx, body, census_frames, mixed_main, apply_depth, attempt: None, trigger, compiled_chain, words }));
         Some(Clear)
     }
 
@@ -906,6 +924,20 @@ pub mod wasi {
         ctx: *mut NativeCtx, body: usize, callers: &[u64], current: &[u64], frames: Option<usize>,
     ) -> Option<impl Drop + use<>> {
         install(ctx, body, callers, current, frames, None, Source::ExplicitCompiledChain)
+    }
+
+    /// # Safety
+    /// The spill belongs to the sole compiled entry with no caller. MIR
+    /// links both register buffers while running, even across compiled
+    /// calls. An unlinked park needs its own proof in the driver's walk.
+    pub unsafe fn publish_mixed_main(ctx: *mut NativeCtx, body: usize, regs: &[u64], invoke: impl FnOnce() -> u64) -> u64 {
+        let _clear = if super::on() && super::WORDS.lock().is_empty() {
+            install(ctx, body, regs, &[], None, None, Source::MixedMain)
+        } else {
+            ACTIVE.take();
+            None
+        };
+        invoke()
     }
 
     /// # Safety

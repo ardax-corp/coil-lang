@@ -1217,7 +1217,10 @@ impl<'a> Lower<'a> {
                         wrapper = true;
                         machine::native::PARK_WAIT
                     }
-                    Some(MirInst::Yield { from: false, .. }) if direct => machine::native::PARK_YIELD,
+                    // The direct yield record is self-contained even when an
+                    // unrelated callee needs MIR. The runner still has to
+                    // certify the active stack and every parked owner.
+                    Some(MirInst::Yield { from: false, .. }) if words <= 512 => machine::native::PARK_YIELD,
                     Some(MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID | common::TASK_JOIN_ID, args, dest_hi: None, .. })
                         if direct && self.f.params.len() == 1 && args.as_slice() == self.f.params.as_slice()
                             && ty_of(self.f, self.f.params[0]) == MirTy::I64 && !self.f.opaque_words => machine::native::PARK_WAIT,

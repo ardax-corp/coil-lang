@@ -3203,6 +3203,9 @@ impl GcHost for Driver<'_> {
             }
             return Some(words);
         }
+        // Only after excluding all scheduler owners can the single
+        // compiled entry supply depth for the heap generator census.
+        let frames = if snapshot.mixed_main { Some(1) } else { frames };
         // Resolved pressure is certified only by the scheduler census.
         if snapshot.trigger == Some(crate::conservative::wasi::Pressure::Resolved) { return None }
         // Never run a close to obtain a snapshot or treat a counted
@@ -3225,7 +3228,9 @@ impl GcHost for Driver<'_> {
                     let fiber = c.native.as_ref()?;
                     let entry = self.program.native.lookup(c.resume_ip)?;
                     if !entry.generator || fiber.cleanup != c.closeable { return None }
-                    fiber.call.as_ref()?.append_park(&entry, c.frame, None, active, &mut set, &mut words)?;
+                    let call = fiber.call.as_ref()?;
+                    if snapshot.mixed_main && !call.compiled_yield() { return None }
+                    call.append_park(&entry, c.frame, None, active, &mut set, &mut words)?;
                 }
                 crate::memory::CoroState::Done if c.native.is_none() && c.frame == (0, 0) => {}
                 _ => return None,

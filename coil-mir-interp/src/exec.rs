@@ -574,6 +574,11 @@ unsafe fn collect_wasi(
         }
         // Only the sole compiled main can admit parked snapshots.
         if !(&*body.program).compiled_application {
+            if leaf.is_none() {
+                return machine::conservative::wasi::publish_mixed_main(
+                    ctx, e.data, std::slice::from_raw_parts(words, n), invoke,
+                );
+            }
             let _guard = machine::conservative::wasi::publish_chain(
                 ctx, e.data, &[], std::slice::from_raw_parts(words, n), None,
             );

@@ -708,7 +708,11 @@ pub unsafe extern "C" fn coil_wasi_offer_park_v1(
         if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
             eprintln!("coil roots: wasi compiled park {route} pc={pc} site={site} words={n}");
         }
-        machine::conservative::wasi::offer(c, words, &[], key);
+        if key.is_none() {
+            machine::conservative::wasi::offer_compiled_yield(c, words);
+        } else {
+            machine::conservative::wasi::offer(c, words, &[], key);
+        }
     }
 }
 

@@ -10,12 +10,19 @@ import tempfile
 def check(coil, runner, std, directory, level, mode):
     wasm = str(Path(directory) / "returned.wasm")
     env = dict(os.environ, COIL_WASM_CODEGEN=str(mode), COIL_WASM_REFUSALS="1")
-    pkg = subprocess.run(
-        [coil, "package", "--no-build-cache", "--memory", "gc", "--root", std,
-         "--fold-calls", "off", "--target", "wasm32-wasip1", "--runner", runner,
-         f"-O{level}", "scripts/wasm_returned_helper.coil", "-o", wasm],
-        env=env, capture_output=True, text=True, check=True,
-    )
+    source = Path("scripts/wasm_returned_helper.coil").read_text()
+    path = Path(directory) / "case.coil"
+
+    def package(program):
+        path.write_text(program)
+        return subprocess.run(
+            [coil, "package", "--no-build-cache", "--memory", "gc", "--root", std,
+             "--fold-calls", "off", "--target", "wasm32-wasip1", "--runner", runner,
+             f"-O{level}", str(path), "-o", wasm],
+            env=env, capture_output=True, text=True, check=True,
+        )
+
+    pkg = package(source)
     if mode:
         assert re.search(r"compiled [1-9]\d* bodies to wasm; 2 run on the interpreter", pkg.stderr), pkg
         assert "note: `seed` runs on the interpreter" in pkg.stderr, pkg
@@ -39,6 +46,22 @@ def check(coil, runner, std, directory, level, mode):
     short = run(min(map(int, sizes)) - 1)
     assert short.stderr.count("retain-all") >= 2, short
     assert short.stdout.splitlines()[1:3] == ["0 11 23", "0 11 42 27"], short
+    if mode:
+        # Move the same three-word call into a live caller or a suspended
+        # generator. Neither may be mistaken for a returned helper.
+        for owner, case in [
+            ("main", source.replace("let arg = seed(10);",
+                                    "let (x, y, z) = split3(10); let arg = x + z - y;")),
+            ("keep", source.replace("let a = new Item(number,",
+                                    "let (x, y, z) = split3(number); let a = new Item(x + z - y - 1,")),
+        ]:
+            diagnostic = package(case).stderr
+            assert f"note: `{owner}` runs on the interpreter" in diagnostic, diagnostic
+            paused = run()
+            assert paused.stdout.splitlines()[1:3] == ["0 11 23", "0 11 42 27"], paused
+            assert re.findall(r"gc (complete|incomplete)", paused.stderr)[1:3] == ["incomplete"] * 2, paused
+            if owner == "keep":
+                assert paused.stdout.splitlines()[-1] == "53 1 0 0 0", paused
     print(f"returned helper passed codegen={mode} O{level}")
 
 

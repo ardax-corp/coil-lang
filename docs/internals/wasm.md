@@ -244,6 +244,14 @@ the interpreter;
   directly receives both typed words. Source sites still use the original
   function ID. This lets ordinary compiled callers use the existing parked
   generator census. Mixed and incomplete chains retain their usual checks.
+- **Direct yields after a mixed call.** A standalone compiled main may
+  explicitly collect after an interpreted helper returns. The runner checks
+  the main spill, call records and absence of live interpreter buffers.
+  With no scheduler owners, the driver checks each heap coroutine against
+  the active handles. Each suspension needs its own direct compiled yield
+  record with matching entry, generation, state and homes. Finished handles
+  must have no remaining frame. Missing records or an insufficient snapshot
+  budget defer collection. This does not authorize pressure polls or waits.
 - **Explicit finalizer calls** use the same `coil_native_claim` as MIR before
   calling a compiled, non-suspending `drop` with one receiver and a single
   result word. A zero claim skips the call and returns zero. The caller

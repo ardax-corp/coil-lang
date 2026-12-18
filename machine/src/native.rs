@@ -1342,6 +1342,11 @@ impl ParkedCall {
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) fn compiled_yield(&self) -> bool {
+        self.roots.as_ref().is_some_and(|r| r.compiled_yield)
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub(crate) fn append_park(
         &self, entry: &NativeEntry, view: (u64, u64), wait_arg: Option<i64>, active: usize,
         set: &mut crate::conservative::yields::YieldSet, words: &mut Vec<u64>,
