@@ -35,11 +35,38 @@ fn main() {
     let _ = println(v[39999]);
 }
 COIL
+# All bootstrap entries share an object. Symbol presence alone cannot
+# prove that a real program reached page and buffer code. Count calls
+# from the linked runtime without replacing either implementation.
+cat >"$tmp/count.c" <<'C'
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdlib.h>
+typedef uintptr_t word;
+static atomic_int mapped, pooled, dedicated;
+extern word __real_coil_bootstrap_system_map(word, word, word);
+extern word __real_coil_bootstrap_system_buffer_class(word, word);
+word __wrap_coil_bootstrap_system_map(word n, word recycled, word clean) {
+    if (!recycled) atomic_store(&mapped, 1);
+    return __real_coil_bootstrap_system_map(n, recycled, clean);
+}
+word __wrap_coil_bootstrap_system_buffer_class(word n, word hosted) {
+    word result = __real_coil_bootstrap_system_buffer_class(n, hosted);
+    if (!result) atomic_store(&dedicated, 1);
+    else if (result != (word)-1) atomic_store(&pooled, 1);
+    return result;
+}
+__attribute__((destructor)) static void verify(void) {
+    if (!mapped || !pooled || !dedicated) abort();
+}
+C
+cc -c "$tmp/count.c" -o "$tmp/count.o"
 "$coil" package --no-build-cache --root "$root" --fold-calls off --strip-symbols none \
+    --link-arg "$tmp/count.o" \
+    --link-arg -Wl,--wrap=coil_bootstrap_system_map,--wrap=coil_bootstrap_system_buffer_class \
     "$tmp/buffers.coil" -o "$tmp/buffers"
-[[ $("$tmp/buffers") == "a long string with its own backing 39999" ]]
-nm "$tmp/buffers" >"$tmp/symbols"
-grep -w coil_bootstrap_system_buffer_class "$tmp/symbols"
+answer=$("$tmp/buffers")
+[[ $answer == "a long string with its own backing 39999" ]]
 for pair in map:mmap map:memset unmap:munmap protect:mprotect release:madvise release:memset; do
     objdump -d --disassemble="coil_bootstrap_system_${pair%:*}" "$tmp/buffers" >"$tmp/code"
     grep -F "<${pair#*:}@GLIBC_" "$tmp/code"
