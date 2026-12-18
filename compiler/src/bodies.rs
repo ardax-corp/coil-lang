@@ -161,6 +161,12 @@ impl BodyTable {
         &self.bodies
     }
 
+    /// After capability checks and linking, the capture owns the MIR.
+    /// Keep names and entry labels for symbol and offset resolution.
+    pub fn take_mir(&mut self) -> impl Iterator<Item = (&str, Option<Label>, crate::mir::MirFunc)> {
+        self.bodies.iter_mut().filter_map(|f| Some((f.name.as_str(), f.entry, *f.mir.take()?)))
+    }
+
     pub fn retain_funcs(&mut self, mut keep: impl FnMut(&Body) -> bool) {
         self.bodies.retain(|body| keep(body));
     }

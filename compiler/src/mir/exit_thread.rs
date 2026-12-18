@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::func::MirFunc;
 use super::inst::{BlockId, MirBinOp, MirConst, MirInst, MirUnaryOp, Terminator, ValueId};
-use super::licm::{Dominators, natural_loops};
+use super::licm::{LoopAnalysis, loop_analysis};
 use super::ty::MirTy;
 
 /// Thread every back edge whose exit is known. Returns how many it moved.
@@ -57,9 +57,8 @@ struct Edge {
 }
 
 fn thread_one(func: &mut MirFunc) -> usize {
-    let preds = func.preds();
-    let dom = Dominators::new(func, &preds);
-    for l in natural_loops(func) {
+    let Some(LoopAnalysis { loops, preds, dom }) = loop_analysis(func) else { return 0 };
+    for l in loops {
         let h = l.header;
         if !func.block(h).insts.iter().all(|i| skippable(func, i)) {
             continue;

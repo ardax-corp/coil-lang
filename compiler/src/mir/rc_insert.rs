@@ -566,18 +566,64 @@ fn computed_with(func: &MirFunc, v: ValueId) -> bool {
     })
 }
 
-/// Every value some instruction, terminator or debug slot reads.
-fn used_values(func: &MirFunc) -> HashSet<ValueId> {
-    let mut used: HashSet<ValueId> = func.debug_slots.values().copied().collect();
-    for b in &func.blocks {
-        for i in &b.insts {
-            used.extend(i.operands());
-        }
-        if let Some(t) = &b.term {
-            used.extend(t.uses().chain(t.binds().iter().copied()));
+/// Uses relevant to borrowing a load. Both borrow passes only change
+/// ownership facts, so the index stays valid across their fixed points.
+#[derive(Default)]
+struct LoadUses {
+    block: usize,
+    last: Option<usize>,
+    other_blocks: Vec<usize>,
+    escapes: bool,
+}
+
+fn load_uses(func: &MirFunc, base: &HashMap<ValueId, ValueId>) -> HashMap<ValueId, LoadUses> {
+    let mut loads = HashMap::new();
+    for (block, b) in func.blocks.iter().enumerate() {
+        for inst in &b.insts {
+            if let MirInst::ProductLoad { dest, .. } | MirInst::Index { dest, .. } | MirInst::CowIndex { dest, .. } = inst
+                && base.get(dest) == Some(dest)
+            {
+                loads.insert(*dest, LoadUses { block, ..Default::default() });
+            }
         }
     }
-    used
+    if loads.is_empty() {
+        return loads;
+    }
+    // A read of an alias keeps a copy. A direct terminator use escapes
+    // the instruction range checked by the borrow passes.
+    let mut note = |v, position: Option<(usize, usize)>, terminator| {
+        let Some(&root) = base.get(&v) else { return };
+        let Some(u) = loads.get_mut(&root) else { return };
+        if root != v || terminator {
+            u.escapes = true;
+        } else if let Some((block, i)) = position {
+            if block == u.block {
+                u.last = Some(i);
+            } else if u.other_blocks.last() != Some(&block) {
+                u.other_blocks.push(block);
+            }
+        }
+    };
+    for &v in func.debug_slots.values() {
+        note(v, None, false);
+    }
+    for (block, b) in func.blocks.iter().enumerate() {
+        for (i, inst) in b.insts.iter().enumerate() {
+            for v in inst.operands() {
+                note(v, Some((block, i)), false);
+            }
+        }
+        if let Some(t) = &b.term {
+            for v in t.uses() {
+                note(v, None, true);
+            }
+            for &v in t.binds() {
+                note(v, None, false);
+            }
+        }
+    }
+    loads
 }
 
 /// Whether an instruction may write a word into an object, or run code
@@ -625,7 +671,7 @@ fn may_write_words(inst: &MirInst, pure: &HashSet<ValueId>) -> bool {
 /// in `to` (each of `to` too, and `from` when a path comes back to it).
 fn between(func: &MirFunc, from: usize, to: &[usize]) -> HashSet<usize> {
     let n = func.blocks.len();
-    let succs: Vec<Vec<usize>> = func.blocks.iter().map(|b| b.term.as_ref().map_or_else(Vec::new, |t| t.succs().iter().map(|s| s.index()).collect())).collect();
+    let succs: Vec<Vec<usize>> = func.blocks.iter().map(|b| b.term.as_ref().map_or_else(Vec::new, |t| t.successors().map(|s| s.index()).collect())).collect();
     let mut fwd = vec![false; n];
     let mut work: Vec<usize> = succs[from].clone();
     while let Some(b) = work.pop() {
@@ -1297,7 +1343,7 @@ impl Pass {
         // A load from a borrowed holder that the frame only reads through,
         // within its block and before anything may write a word into an
         // object, is borrowed too: the holder keeps it that long.
-        let used = used_values(func);
+        let loads = load_uses(func, &base);
         let mut changed = !borrowed.is_empty();
         while changed {
             changed = false;
@@ -1311,25 +1357,19 @@ impl Pass {
                     if base.get(&dest) != Some(&dest) || borrowed.contains(&dest) || !base.get(&holder).is_some_and(|r| borrowed.contains(r)) {
                         continue;
                     }
-                    // An alias nothing reads (a check's barrier) keeps no copy.
-                    if base.iter().any(|(k, r)| *r == dest && *k != dest && used.contains(k)) {
-                        continue;
-                    }
-                    if func.blocks.iter().any(|b| b.term.as_ref().is_some_and(|t| t.uses().any(|u| u == dest))) {
+                    let uses = &loads[&dest];
+                    if uses.escapes {
                         continue;
                     }
                     let check = |i: &MirInst| if i.operands().contains(&dest) { reads_only(i, dest, &quiet) } else { !may_write_words(i, &quiet) };
-                    let use_blocks: Vec<usize> =
-                        func.blocks.iter().enumerate().filter(|(bj, b)| *bj != bi && b.insts.iter().any(|i| i.operands().contains(&dest))).map(|(bj, _)| bj).collect();
-                    let ok = if use_blocks.is_empty() {
-                        let rest = &block.insts[ii + 1..];
-                        let last = rest.iter().rposition(|i| i.operands().contains(&dest)).map_or(0, |j| j + 1);
-                        rest[..last].iter().all(check)
+                    let ok = if uses.other_blocks.is_empty() {
+                        let end = uses.last.map_or(ii, |last| last.max(ii));
+                        block.insts[ii + 1..end + 1].iter().all(check)
                     } else {
                         // Used in other blocks (a loop that reads a field's
                         // array): every block on a path from the load to a
                         // use, whole, only reads it and writes no word.
-                        let region = between(func, bi, &use_blocks);
+                        let region = between(func, bi, &uses.other_blocks);
                         let from_def = if region.contains(&bi) { &block.insts[..] } else { &block.insts[ii + 1..] };
                         from_def.iter().all(check) && region.iter().filter(|&&bj| bj != bi).all(|&bj| func.blocks[bj].insts.iter().all(check))
                     };
@@ -1356,7 +1396,9 @@ impl Pass {
         // A φ of numbers only is a number (a loop's running sum).
         scalar.extend(number_words(func, numbers, &facts.wide_numbers).into_iter().filter(|d| !base.contains_key(d)));
         let mut pass = Self { base, borrowed, owned_at_def, scalar, owned_params: facts.owned_params.clone(), twin_of: facts.twin_of.clone() };
-        pass.borrow_loads_of_live_holders(func, &quiet);
+        if !loads.is_empty() {
+            pass.borrow_loads_of_live_holders(func, &quiet, &loads);
+        }
         pass
     }
 
@@ -1364,9 +1406,8 @@ impl Pass {
     /// use, read only within its block and before anything may write a word
     /// into an object, is borrowed: the frame's owner of the holder keeps
     /// it that long (as a borrowed holder's caller does, in [`Self::new`]).
-    fn borrow_loads_of_live_holders(&mut self, func: &MirFunc, quiet: &HashSet<ValueId>) {
+    fn borrow_loads_of_live_holders(&mut self, func: &MirFunc, quiet: &HashSet<ValueId>, loads: &HashMap<ValueId, LoadUses>) {
         let live_in = self.live_in(func);
-        let used = used_values(func);
         // A load borrowed here lives only as long as the owned root that
         // keeps its holder: a load from it must end before that root's last
         // use, not just before its holder's (#3000). What was borrowed
@@ -1377,10 +1418,24 @@ impl Pass {
             changed = false;
             for (bi, block) in func.blocks.iter().enumerate() {
                 let b = BlockId(bi as u32);
-                let mut live_after: Vec<HashSet<ValueId>> = vec![HashSet::new(); block.insts.len()];
+                // Only a candidate's final use needs a liveness snapshot.
+                let mut live_after = HashMap::new();
+                for inst in &block.insts {
+                    if let Some(u) = loads.get(&inst.dest())
+                        && !u.escapes && u.other_blocks.is_empty() && !self.borrowed.contains(&inst.dest())
+                        && let Some(last) = u.last
+                    {
+                        live_after.insert(last, HashSet::new());
+                    }
+                }
+                if live_after.is_empty() {
+                    continue;
+                }
                 let mut live = self.live_end(func, b, &live_in);
                 for (ii, inst) in block.insts.iter().enumerate().rev() {
-                    live_after[ii] = live.clone();
+                    if let Some(snapshot) = live_after.get_mut(&ii) {
+                        snapshot.clone_from(&live);
+                    }
                     for d in inst.dests() {
                         if self.root(d) == Some(d) {
                             live.remove(&d);
@@ -1400,20 +1455,14 @@ impl Pass {
                         continue;
                     }
                     let Some(h) = self.root(holder) else { continue };
-                    if self.base.iter().any(|(k, r)| *r == dest && *k != dest && used.contains(k)) {
+                    let uses = &loads[&dest];
+                    if uses.escapes || !uses.other_blocks.is_empty() {
                         continue;
                     }
-                    let elsewhere = func.blocks.iter().enumerate().any(|(bj, b)| {
-                        b.term.as_ref().is_some_and(|t| t.uses().any(|u| u == dest)) || (bj != bi && b.insts.iter().any(|i| i.operands().contains(&dest)))
-                    });
-                    if elsewhere {
-                        continue;
-                    }
-                    let rest = &block.insts[ii + 1..];
-                    let Some(last) = rest.iter().rposition(|i| i.operands().contains(&dest)) else { continue };
+                    let Some(last) = uses.last.filter(|&j| j > ii) else { continue };
                     let owner = keeper.get(&h).copied().unwrap_or(h);
-                    let kept = (self.borrowed.contains(&owner) && !keeper.contains_key(&owner)) || live_after[ii + 1 + last].contains(&owner);
-                    if kept && rest[..=last].iter().all(|i| if i.operands().contains(&dest) { reads_only(i, dest, quiet) } else { !may_write_words(i, quiet) }) {
+                    let kept = (self.borrowed.contains(&owner) && !keeper.contains_key(&owner)) || live_after[&last].contains(&owner);
+                    if kept && block.insts[ii + 1..=last].iter().all(|i| if i.operands().contains(&dest) { reads_only(i, dest, quiet) } else { !may_write_words(i, quiet) }) {
                         self.borrowed.insert(dest);
                         if !(self.borrowed.contains(&owner) && !keeper.contains_key(&owner)) {
                             keeper.insert(dest, owner);
@@ -1523,7 +1572,7 @@ impl Pass {
             return live;
         };
         live.extend(self.term_roots(term));
-        for s in term.succs() {
+        for s in term.successors() {
             let sb = func.block(s);
             let phis: HashSet<ValueId> = sb.insts.iter().take_while(|i| i.is_phi()).map(MirInst::dest).collect();
             live.extend(live_in[s.index()].iter().filter(|v| !phis.contains(v)));
@@ -1994,7 +2043,7 @@ impl Pass {
         // never reads dies at the start. Not when the entry is a jump
         // target, where these ops would run again.
         let entry = func.entry;
-        let entry_targeted = func.blocks.iter().any(|b| b.term.as_ref().is_some_and(|t| t.succs().contains(&entry)));
+        let entry_targeted = func.blocks.iter().any(|b| b.term.as_ref().is_some_and(|t| t.targets(entry)));
         if !entry_targeted {
             let mut ops = Vec::new();
             for &p in &func.params {
@@ -2151,7 +2200,7 @@ fn place_edge(func: &mut MirFunc, pred: BlockId, succ: BlockId, ops: Vec<MirInst
         .blocks
         .iter()
         .filter_map(|b| b.term.as_ref())
-        .map(|t| t.succs().into_iter().filter(|s| *s == succ).count())
+        .map(|t| t.successors().filter(|s| *s == succ).count())
         .sum();
     if edges_in == 1 && succ != func.entry {
         let b = func.block_mut(succ);

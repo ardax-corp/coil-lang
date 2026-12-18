@@ -500,7 +500,7 @@ impl MirFunc {
         let mut preds = vec![Vec::new(); n];
         for b in &self.blocks {
             if let Some(term) = &b.term {
-                for s in term.succs() {
+                for s in term.successors() {
                     if s.index() < n {
                         preds[s.index()].push(b.id);
                     }
@@ -646,7 +646,7 @@ impl MirFunc {
                 }
                 _ => {}
             }
-            for s in term.succs() {
+            for s in term.successors() {
                 if s.index() >= self.blocks.len() {
                     return Err(format!("{} jumps to missing {s}", block.id));
                 }

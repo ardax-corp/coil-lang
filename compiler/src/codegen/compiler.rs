@@ -9047,21 +9047,13 @@ impl Compiler {
             }
         }
         if crate::mir::capture_open() {
-            let opts = self.opt_options.clone();
-            // Without main the reachability pass keeps every strategy. Capture
-            // just the selected count family after installing its overrides.
-            // Export roots and the independent stack, region and slab hooks stay.
+            // Without main, reachability keeps every strategy. Move the
+            // lowered bodies but capture only the selected counting hooks.
             let selected = crate::macros::memory_hooks(crate::mir::native_memory());
-            crate::mir::capture_native_bodies(
-                self.bodies.funcs().iter().filter_map(|f| {
-                    let name = f.name.as_str();
-                    if crate::macros::is_count_hook(name) && !selected.contains(&name) {
-                        return None;
-                    }
-                    Some((name, f.entry, f.mir.as_deref()?))
-                }),
-                &opts,
-            );
+            let bodies = self.bodies.take_mir().filter(|(name, _, _)| {
+                !crate::macros::is_count_hook(name) || selected.contains(name)
+            });
+            crate::mir::capture_native_bodies(bodies, &self.opt_options);
         }
         // The counting hooks (memory strategies, step 3a) are native code's
         // to emit at each count change, not the program's: once captured

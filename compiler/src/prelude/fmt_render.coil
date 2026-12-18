@@ -33,6 +33,20 @@ fn takes_argument(byte c) -> bool {
            c == 115 as byte;
 }
 
+/// MIR turns this loop into a scan and a single buffer extension.
+fn copy_literal(string fmt, int from, Vec<byte> out) -> int {
+    let i = from;
+    while i < fmt.len() {
+        let c = fmt[i];
+        if c == 37 as byte {
+            break;
+        }
+        out.push(c);
+        i = i + 1;
+    }
+    return i;
+}
+
 /// Copy `fmt` from byte `at` to `out` up to its next specifier that takes
 /// an argument: `%%` as `%`, and an unknown `%X` or a trailing `%` as they
 /// are. Returns the index of that specifier's letter, or `fmt.len()` when
@@ -43,8 +57,14 @@ fn walk(string fmt, int at, Vec<byte> out) -> int {
     while i < n {
         let c = fmt[i];
         if c != 37 as byte {
-            out.push(c);
-            i = i + 1;
+            // Short tails cost less to push directly than to set up a
+            // scan and bulk copy, especially for a one-byte prefix.
+            if n - i < 16 {
+                out.push(c);
+                i = i + 1;
+            } else {
+                i = copy_literal(fmt, i, out);
+            }
         } else if i + 1 == n {
             out.push(c);
             return n;
@@ -80,14 +100,25 @@ fn push_text(Vec<byte> out, string s) {
 /// Append the decimal digits of `-v`, for `v <= 0` (so `int`'s least value
 /// has digits too).
 fn push_neg_digits(Vec<byte> out, int v) {
+    // Work in pairs. Only the leading pair may omit its tens digit.
+    // Keep the remainder negative so int's least value never overflows.
+    let leading = v;
     let scale = 1;
-    while v / scale <= -10 {
-        scale = scale * 10;
+    while leading <= -100 {
+        leading = leading / 100;
+        scale = scale * 100;
     }
-    while scale > 0 {
-        let q = v / scale;
-        out.push((48 - (q - (q / 10) * 10)) as byte);
-        scale = scale / 10;
+    if leading <= -10 {
+        out.push((48 - leading / 10) as byte);
+    }
+    out.push((48 - leading % 10) as byte);
+    let rest = v - leading * scale;
+    while scale > 1 {
+        scale = scale / 100;
+        let pair = rest / scale;
+        rest = rest - pair * scale;
+        out.push((48 - pair / 10) as byte);
+        out.push((48 - pair % 10) as byte);
     }
 }
 
