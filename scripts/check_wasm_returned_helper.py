@@ -1,0 +1,49 @@
+"""A returned MIR helper must not disqualify a compiled direct yield."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+
+def check(coil, runner, std, directory, level, mode):
+    wasm = str(Path(directory) / "returned.wasm")
+    env = dict(os.environ, COIL_WASM_CODEGEN=str(mode), COIL_WASM_REFUSALS="1")
+    pkg = subprocess.run(
+        [coil, "package", "--no-build-cache", "--memory", "gc", "--root", std,
+         "--fold-calls", "off", "--target", "wasm32-wasip1", "--runner", runner,
+         f"-O{level}", "scripts/wasm_returned_helper.coil", "-o", wasm],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    if mode:
+        assert re.search(r"compiled [1-9]\d* bodies to wasm; 2 run on the interpreter", pkg.stderr), pkg
+        assert "note: `seed` runs on the interpreter" in pkg.stderr, pkg
+
+    def run(limit=None):
+        env.pop("COIL_ROOT_SNAPSHOT_MAX", None)
+        if limit is not None:
+            env["COIL_ROOT_SNAPSHOT_MAX"] = str(limit)
+        return subprocess.run(
+            ["node", "--no-warnings", "--no-turbo-fast-api-calls", "scripts/wasi_coil.mjs", wasm],
+            env=dict(env, COIL_ROOT_PARITY="report"), capture_output=True, text=True, check=True,
+        )
+
+    result = run()
+    assert result.stdout.splitlines() == ["before 0", "1 11 0", "1 11 42 0", "53 1 0 0 0"], result
+    assert result.stderr.count("parity=ok") == 4, result
+    if mode:
+        assert result.stderr.count("wasi compiled park yield") == 2, result
+    sizes = re.findall(r"wasi census parked=1 total=(\d+)", result.stderr)
+    assert len(sizes) == 2, result
+    short = run(min(map(int, sizes)) - 1)
+    assert short.stderr.count("retain-all") >= 2, short
+    assert short.stdout.splitlines()[1:3] == ["0 11 23", "0 11 42 27"], short
+    print(f"returned helper passed codegen={mode} O{level}")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        for mode in (0, 1):
+            for level in (0, 2):
+                check(*sys.argv[1:], directory, level, mode)
