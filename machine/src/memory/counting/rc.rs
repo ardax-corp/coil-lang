@@ -298,7 +298,7 @@ impl Heap {
         } else {
             super::super::header_word(if self.counting.resources_only { crate::COUNT_IMMORTAL } else { 0 })
         };
-        self.sync_free_gate();
+        self.sync_inline_gate();
     }
 
     /// Whether `obj`, just made, is born with the immortal count: under a

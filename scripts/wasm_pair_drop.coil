@@ -38,6 +38,7 @@ fn make() {
     peers.push(weak(second));
     if links.len() != 2 || left.id != 37 || right.id != 37 || first.id != 19 || second.id != 17 { panic "lost"; }
 }
+
 fn main() {
     make();
     collect();

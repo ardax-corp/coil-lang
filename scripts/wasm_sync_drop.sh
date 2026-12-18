@@ -11,17 +11,23 @@ sed -e '/^use gc/i use task::sleep;' -e 's/double(); score/sleep(1); double(); s
 # The first callback succeeds, the second overflows in its direct helper.
 sed 's/static let score: int = 0;/static let score: int = 4611686018427387903;/' "$fixture" > "$tmp/overflow.coil"
 
-# The compiled second pair currently uses a counted box. Clearing the
-# vector puts its zero count on the deferred queue. A synchronous batch
-# must not drain that work when it returns its own last temporary hold.
+# Both pair boxes must follow the tracing strategy, even after clear.
 sed '/    let first: Vec<Ticket>/,/    if last\[0\].id/c\
     let links: Vec<(Ticket, Waiter)> = [];\
     links.push((a, new Waiter(19)));\
     links.push((a, new Waiter(17)));\
     links.clear();\
-    if links.len() != 0 { panic "clear"; }' "$fixture" > "$tmp/pending.coil"
+    if links.len() != 0 { panic "clear"; }' "$fixture" > "$tmp/clear.coil"
 
-# Reporting between requests lets normal code drain the pending box.
+# Weak handles remain counted. Clearing this temporary vector leaves
+# a genuine pending release in compiled code, independently of whether
+# tuple boxes are traced. The sweep must not drain it under a batch hold.
+sed '/    if last\[0\].id/i\
+    let transient: Vec<Weak<Ticket>> = [];\
+    transient.push(weak(a));\
+    transient.clear();' "$fixture" > "$tmp/pending.coil"
+
+# Reporting between requests lets normal code drain the pending handle.
 # A fresh snapshot can then authorize the remaining callbacks.
 awk '/^    collect\(\);/ {
     print
@@ -32,7 +38,7 @@ awk '/^    collect\(\);/ {
 
 for mode in 0 1; do
   for level in 0 2; do
-    for case in pair ordered parking overflow pending recovery; do
+    for case in pair ordered parking overflow clear pending recovery; do
       out="$tmp/$case-$level-$mode"
       COIL_WASM_CODEGEN=$mode "$1" package --root "$3" --target wasm32-wasip1 --runner "$2" \
         --memory gc --auto-par off --fold-calls off --no-build-cache -O"$level" \
@@ -55,22 +61,25 @@ for mode in 0 1; do
         parking)
           [[ $status == 0 && $(grep -c 'callback-risk retain-all' "$out.log") == 2 ]]
           printf '0 0 0 37\n' | diff -u - "$out.got" ;;
+        clear)
+          [[ $status == 0 && $(grep -c 'parity=ok' "$out.log") == 2 ]]
+          printf '1 2 5 0\n' | diff -u - "$out.got" ;;
         pending)
           [[ $status == 0 ]]
           if [[ $mode == 1 ]]; then
             [[ $(grep -c 'callback-risk retain-all' "$out.log") == 2 ]]
             printf '0 0 0 37\n' | diff -u - "$out.got"
           else
-            # Both boxes are traced on the interpreter.
-            printf '1 2 5 0\n' | diff -u - "$out.got"
+            # The interpreter has already released the handle.
+            printf '1 1 2 0\n' | diff -u - "$out.got"
           fi ;;
         recovery)
           [[ $status == 0 && $(grep -c 'parity=ok' "$out.log") == 3 ]]
           if [[ $mode == 1 ]]; then
             [[ $(grep -c 'callback-risk retain-all' "$out.log") == 1 ]]
-            printf '0 0\n1 2\n1 2 5 0\n' | diff -u - "$out.got"
+            printf '0 0\n1 1\n1 1 2 0\n' | diff -u - "$out.got"
           else
-            printf '1 2\n1 2\n1 2 5 0\n' | diff -u - "$out.got"
+            printf '1 1\n1 1\n1 1 2 0\n' | diff -u - "$out.got"
           fi ;;
         overflow)
           [[ $status == 1 && ! -s $out.got ]]

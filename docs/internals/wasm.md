@@ -273,6 +273,11 @@ the interpreter;
   needs an independent current park or a verified frame-free completion.
   Pinned or shared edges and vectors absent from the active snapshot
   remain outside this exception.
+- **Tracing allocations.** The compiled nursery image has a counted
+  header. A tracing heap closes the inline allocation gate so tuple
+  boxes and instances use the same allocation helper as the interpreter.
+  Coil's birth policy distinguishes traced values from counted resources
+  even when multiple allocations fit in the same nursery chunk.
 - **Synchronous sweep callbacks.** For an explicit MarkSweep request with
   a complete caller snapshot, the packager can supply an optional table
   of scalar drops and their acyclic, direct, zero-argument helpers. The

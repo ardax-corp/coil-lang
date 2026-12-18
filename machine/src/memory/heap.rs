@@ -556,6 +556,11 @@ impl Heap {
     /// object-independent conditions of a young allocation changes.
     pub(crate) fn sync_inline_gate(&mut self) {
         let open = !cfg!(feature = "rc-check") && self.nursery && !self.watch;
+        // WASI copies a fixed counted image into nursery slots. A tracing
+        // heap needs the Coil birth classification and traced header from
+        // Heap::alloc instead. Existing compiled callers check this gate too.
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        let open = open && !super::capabilities(self.memory).traces;
         self.counts.inline_gate = u64::from(open);
         self.sync_free_gate();
     }
@@ -1475,7 +1480,7 @@ impl Heap {
         if let Some(code) = self.slab.code() {
             heap.set_strategy(code);
         }
-        heap.sync_free_gate();
+        heap.sync_inline_gate();
         heap
     }
 
