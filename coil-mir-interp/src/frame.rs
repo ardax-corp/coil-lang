@@ -226,10 +226,11 @@ impl Activation {
     pub(crate) fn resize_regs(&mut self, end: usize) {
         // Keep Vec's normal growth for small stacks. Doubling a large
         // buffer can reserve more than the entire register limit even
-        // when the next frame fits. At most 16 chunks span MAX_WORDS.
-        const CHUNK: usize = 1 << 20; // 8 MiB
+        // when the next frame fits. At most 64 chunks span MAX_WORDS.
+        const LARGE: usize = 1 << 20; // 8 MiB
+        const CHUNK: usize = 1 << 18; // 2 MiB
         debug_assert!(end <= MAX_WORDS);
-        if end > CHUNK && end > self.regs.capacity() {
+        if end > LARGE && end > self.regs.capacity() {
             self.regs.reserve_exact(end.next_multiple_of(CHUNK) - self.regs.len());
         }
         self.regs.resize(end, 0);
