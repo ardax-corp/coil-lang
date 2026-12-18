@@ -308,7 +308,13 @@ the interpreter;
   slots, and requires scalar static slots. Old packagers and runners keep
   the callback-free rule. The archive format is unchanged.
   Only single-block integer constants, static loads and stores, addition,
-  receiver keepalive and verified helper calls are admitted. No parking,
+  receiver keepalive, direct integer reads of the held receiver and
+  verified helper calls are admitted. The runner derives the highest
+  field read from the bound body. Before releasing any edges the
+  collector checks that each selected receiver is a scalar leaf and
+  contains every requested slot. Helpers cannot read the receiver.
+  A read through another object or a field write still prevents the
+  synchronous sweep. No parking,
   indirect calls, recursion, nested collection, resurrection, explicit
   panic or managed allocation is admitted. Pressure collection cannot
   enter callbacks.

@@ -22,7 +22,7 @@ impl Heap {
     pub(crate) fn synchronous_plan(
         &self,
         garbage: &[Object],
-        accepts: impl Fn(u32) -> bool,
+        accepts: impl Fn(u32, usize) -> bool,
     ) -> Option<(Vec<(Object, bool)>, Vec<u64>)> {
         // Returning a batch hold calls rc_drop, which also drains pending
         // zero counts and handoffs. Their descendants are outside this
@@ -76,9 +76,10 @@ impl Heap {
                     return None;
                 }
                 let i = g.as_ref();
-                if !self.class_leaf(i.type_id, i.storage.as_slice().len())
+                let fields = i.slot_len();
+                if !self.class_leaf(i.type_id, fields)
                     || !self.has_finalizer(i.type_id)
-                    || !accepts(i.type_id)
+                    || !accepts(i.type_id, fields)
                 {
                     return None;
                 }

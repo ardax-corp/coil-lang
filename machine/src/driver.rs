@@ -3355,14 +3355,14 @@ impl GcHost for Driver<'_> {
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    fn accepts_sync(&self, ty: u32) -> bool {
+    fn accepts_sync(&self, ty: u32, fields: usize) -> bool {
         !self.sync_batch
             && !self.finalizer_aborted
             && !crate::env::exit_trapped()
             && !self.rt.gc_deferred
             && ty != 0
             && self.rt.finalizer_by_type.get(&ty).is_some_and(|&pc| {
-                self.rt.finalizer_pcs.contains(&pc) && self.program.native.synchronous_drop(pc, self.rt.statics.len())
+                self.rt.finalizer_pcs.contains(&pc) && self.program.native.synchronous_drop(pc, self.rt.statics.len(), fields)
             })
     }
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]

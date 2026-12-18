@@ -40,7 +40,7 @@ pub(crate) trait GcHost {
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     fn wasi_words(&self, _pressure: bool) -> Option<Vec<u64>> { None }
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    fn accepts_sync(&self, _ty: u32) -> bool {
+    fn accepts_sync(&self, _ty: u32, _fields: usize) -> bool {
         false
     }
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
@@ -331,7 +331,7 @@ fn trace<H: GcHost + ?Sized>(h: &mut H, _pressure: bool) {
         let (dead, counted) = h.rt().heap.trace_garbage(&roots, &words);
         if !_pressure
             && counted
-            && let Some((ordered, due)) = h.rt().heap.synchronous_plan(&dead, |ty| h.accepts_sync(ty))
+            && let Some((ordered, due)) = h.rt().heap.synchronous_plan(&dead, |ty, fields| h.accepts_sync(ty, fields))
             && exact_cursor(h.rt(), due.len())
         {
             h.rt_mut().ffi_arg_roots.reserve(due.len() + 1);

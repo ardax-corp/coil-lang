@@ -39,6 +39,10 @@ fn scalar_body(f: &MirFunc, done: &HashSet<Label>, drop: bool) -> bool {
                 rhs,
                 dest,
             } => int(*lhs) && int(*rhs) && int(*dest),
+            // Read only an integer word directly from the held receiver.
+            // Helpers have no receiver. The collector checks the actual
+            // instance width and scalar layout before releasing any edge.
+            ProductLoad { dest, object, .. } => drop && *object == f.params[0] && int(*dest),
             KeepAlive { value, .. } => drop && *value == f.params[0],
             Call {
                 target,
@@ -187,9 +191,11 @@ pub fn install(
             for (i, row) in order.into_iter().zip(rows.chunks_exact(16)) {
                 let b = &program.keep.bodies[i];
                 let mut used = Vec::new();
+                let mut last_field = None;
                 for inst in &b.mir.blocks[0].insts {
                     match inst {
                         MirInst::LoadStatic { slot, .. } | MirInst::StoreStatic { slot, .. } => used.push(*slot),
+                        MirInst::ProductLoad { slot, .. } => last_field = last_field.max(Some(*slot)),
                         MirInst::Call { target, .. } => used.extend_from_slice(&slots[&target.0]),
                         _ => {}
                     }
@@ -197,7 +203,7 @@ pub fn install(
                 used.sort_unstable();
                 used.dedup();
                 if b.is_drop {
-                    admit.push((*entries[&b.pc], used));
+                    admit.push((*entries[&b.pc], used, last_field));
                 } else {
                     slots.insert(u32::from_le_bytes(row[4..8].try_into().unwrap()), used);
                 }

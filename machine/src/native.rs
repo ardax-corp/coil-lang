@@ -1006,7 +1006,7 @@ pub struct NativeSite {
 #[derive(Default)]
 pub struct NativeCode {
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    synchronous_drops: Vec<(NativeEntry, Vec<u32>)>,
+    synchronous_drops: Vec<(NativeEntry, Vec<u32>, Option<u32>)>,
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub(crate) synchronous_birth: bool,
     /// `by_pc[pc]` is `index + 1` into `entries`, or `0`.
@@ -1037,8 +1037,10 @@ impl NativeCode {
     /// # Safety
     /// The loader must verify each entry against the retained program, including
     /// its compiled slot, all direct callees and the complete list of static
-    /// slots. No body may park, reenter user code or manipulate managed values.
-    pub unsafe fn with_synchronous_drops(mut self, drops: Vec<(NativeEntry, Vec<u32>)>, drop_bodies: usize) -> Self {
+    /// slots. The last field is the greatest direct integer receiver
+    /// slot read, or None without reads. No body may park, reenter user
+    /// code, write fields or follow managed edges.
+    pub unsafe fn with_synchronous_drops(mut self, drops: Vec<(NativeEntry, Vec<u32>, Option<u32>)>, drop_bodies: usize) -> Self {
         // A partial offer must not change the allocation protocol of
         // separately unproved drops. This flag never authorizes a call.
         self.synchronous_birth = !drops.is_empty() && drops.len() == drop_bodies;
@@ -1047,10 +1049,16 @@ impl NativeCode {
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    pub(crate) fn synchronous_drop(&self, pc: u32, len: usize) -> bool {
+    pub(crate) fn reads_drop_fields(&self) -> bool {
+        self.synchronous_drops.iter().any(|(_, _, last)| last.is_some())
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) fn synchronous_drop(&self, pc: u32, len: usize, fields: usize) -> bool {
         let Some(e) = self.entry_ref(pc as usize) else { return false };
-        self.synchronous_drops.iter().any(|(b, slots)| {
-            b.pc == pc && e.pc == pc && b.data == e.data && e.data != 0
+        self.synchronous_drops.iter().any(|(b, slots, last)| {
+            last.is_none_or(|slot| (slot as usize) < fields)
+                && b.pc == pc && e.pc == pc && b.data == e.data && e.data != 0
                 && std::ptr::fn_addr_eq(b.entry, e.entry)
                 && e.arity == 1 && e.ret_words == 1 && !e.cleanup && !e.generator
                 && crate::collect::STATIC_KINDS.with_borrow(|kinds| slots.iter().all(|&slot| {

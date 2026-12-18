@@ -561,7 +561,9 @@ impl Heap {
         // callback-free sweeps cannot release the equivalent traced boxes.
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
         let open = open && !(super::capabilities(self.memory).traces
-            && self.slab_code().is_some_and(|code| code.synchronous_birth));
+            && self.slab_code().is_some_and(|code| {
+                code.synchronous_birth && (!code.reads_drop_fields() || self.scalar_drop_layouts())
+            }));
         self.counts.inline_gate = u64::from(open);
         self.sync_free_gate();
     }
@@ -643,6 +645,25 @@ impl Heap {
         self.early_drop_types
             .get(type_id as usize / 64)
             .is_some_and(|w| w & (1 << (type_id % 64)) != 0)
+    }
+
+    // Field-reading bodies can be syntactically eligible on a class
+    // with other managed fields. Keep its existing allocation route:
+    // a non-leaf cannot be admitted by the synchronous sweep.
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    fn scalar_drop_layouts(&self) -> bool {
+        !self.finalizer_types.is_empty() && self.finalizer_types.iter().enumerate().all(|(word, &bits)| {
+            let mut rest = bits;
+            while rest != 0 {
+                let ty = (word as u32) * 64 + rest.trailing_zeros();
+                let kinds = self.class_field_kinds(ty);
+                if kinds.is_empty() || !self.class_leaf(ty, kinds.len()) {
+                    return false;
+                }
+                rest &= rest - 1;
+            }
+            true
+        })
     }
 
     /// Point [`HeapCounts::fin_words`] at the finalizer type words.
@@ -1958,6 +1979,9 @@ impl Heap {
         self.class_plain = plain;
         self.class_plain_at = self.class_plain.as_ptr() as u64;
         self.class_plain_len = self.class_plain.len() as u64;
+        // Both the registered type set and the class table refresh here.
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        self.sync_inline_gate();
     }
 
     /// True when an instance of `type_id` with `n` slots holds numbers only.
