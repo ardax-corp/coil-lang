@@ -169,8 +169,10 @@ impl Table {
     fn poll_set(&mut self) -> Vec<(WaitToken, WaitHandle, Interest)> {
         let mut out = std::mem::take(&mut self.scratch);
         out.clear();
-        out.resize(self.capacity() * 3, 0);
-        // SAFETY: at most one triple per row.
+        // Sized by the live rows, not the capacity, so a table grown by a
+        // burst of waits costs nothing per poll once they are gone.
+        out.resize(self.live() as usize * 3, 0);
+        // SAFETY: one triple per armed row, and every armed row is live.
         let n = unsafe { policy::poll_set(std::ptr::null(), self.at(), out.as_mut_ptr() as u64) } as usize;
         let set = out[..n * 3]
             .as_chunks::<3>()
