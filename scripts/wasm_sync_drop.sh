@@ -6,6 +6,7 @@ fixture=$(dirname "$0")/wasm_sync_drop.coil
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp "$fixture" "$tmp/ordered.coil"
+cp "$(dirname "$0")/wasm_pair_drop.coil" "$tmp/pair.coil"
 sed -e '/^use gc/i use task::sleep;' -e 's/double(); score/sleep(1); double(); score/' "$fixture" > "$tmp/parking.coil"
 # The first callback succeeds, the second overflows in its direct helper.
 sed 's/static let score: int = 0;/static let score: int = 4611686018427387903;/' "$fixture" > "$tmp/overflow.coil"
@@ -31,7 +32,7 @@ awk '/^    collect\(\);/ {
 
 for mode in 0 1; do
   for level in 0 2; do
-    for case in ordered parking overflow pending recovery; do
+    for case in pair ordered parking overflow pending recovery; do
       out="$tmp/$case-$level-$mode"
       COIL_WASM_CODEGEN=$mode "$1" package --root "$3" --target wasm32-wasip1 --runner "$2" \
         --memory gc --auto-par off --fold-calls off --no-build-cache -O"$level" \
@@ -44,6 +45,10 @@ for mode in 0 1; do
         "$out.wasm" >"$out.got" 2>"$out.log" || status=$?
       grep -q 'parity=ok' "$out.log"
       case "$case" in
+        pair)
+          [[ $status == 0 && $(grep -c 'parity=ok' "$out.log") == 3 ]]
+          ! grep -q 'callback-risk retain-all' "$out.log" || exit 1
+          printf '1 2 5 0 0\n1 2 5 0 0\n' | diff -u - "$out.got" ;;
         ordered)
           [[ $status == 0 ]]
           printf '1 1 2 0\n' | diff -u - "$out.got" ;;
