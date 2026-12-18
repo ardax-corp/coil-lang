@@ -105,10 +105,10 @@ joiners_check() {
     grep -qx 'siblings 0 104 0' "$tmp/out"
     test "$(grep -Ec '^coil roots: gc complete source=snapshot .*task=3 .*parity=ok$' "$tmp/err")" = 1
     test "$(grep -cx 'coil roots: gc incomplete source=parked-frames retain-all' "$tmp/err")" = 1
-    local words
-    words=$(sed -n 's/^coil roots: gc parked-mir frames=2 words=\([1-9][0-9]*\)$/\1/p' "$tmp/err")
-    test -n "$words"
-    COIL_ROOT_SNAPSHOT_MAX=$((words - 1)) "$@" >"$tmp/out" 2>"$tmp/err"
+    test "$(grep -Ec '^coil roots: gc parked-mir frames=2 words=[1-9][0-9]*$' "$tmp/err")" = 1
+    # Two joiners plus the completed sibling require three task records.
+    COIL_ROOT_SNAPSHOT_MAX=2 "$@" >"$tmp/out" 2>"$tmp/err"
+    grep -Eq '^coil roots: gc incomplete source=snapshot .*task=2 .*retain-all$' "$tmp/err"
     printf 'siblings 96 104 0\nsiblings 0 104 0\n' | diff -u - "$tmp/out"
     if grep -q '^coil roots: gc complete ' "$tmp/err"; then exit 1; fi
 }
