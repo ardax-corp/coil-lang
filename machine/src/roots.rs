@@ -211,7 +211,6 @@ enum Mode {
     Report,
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 pub(crate) fn reporting() -> bool {
     mode() == Mode::Report
 }

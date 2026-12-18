@@ -2702,6 +2702,43 @@ impl Driver<'_> {
 }
 
 impl Driver<'_> {
+    // A running heap-parked generator has withdrawn its parked box.
+    // Its coroutine state alone cannot distinguish this from suspension.
+    // Match the driver's handles in call order to the linked MIR contexts.
+    #[cfg(not(target_family = "wasm"))]
+    fn active_generators(&self) -> Option<usize> {
+        use crate::memory::{CoroState, Object};
+        let rt = &self.rt;
+        if rt.sched.is_some() || !self.parked_tasks.is_empty() || self.gen_waiting || self.park_retry
+            || self.panicked || !rt.finalizer_by_type.is_empty() || !rt.closeables
+            || !rt.ffi_arg_roots.is_empty() || self.depth != 1
+        {
+            return None;
+        }
+        let mut chain = Vec::new();
+        chain.try_reserve_exact(self.gen_running.len()).ok()?;
+        for v in &self.gen_running {
+            let Object::Coroutine(gc) = rt.heap.find_object_by_addr(v.bits())? else { return None };
+            let c = gc.as_ref();
+            let entry = self.program.native.lookup(c.resume_ip)?;
+            if gc.as_ptr() as u64 != v.bits() || chain.iter().any(|&(h, _)| h == v.bits())
+                || !entry.generator || !entry.cleanup || !c.closeable || !c.started
+                || c.state != CoroState::Suspended || c.native.is_some() || c.frame != (0, 0)
+                || !c.saved_stack.is_empty() || c.saved_live_mask != 0
+            {
+                return None;
+            }
+            chain.push((v.bits(), entry.data as u64));
+        }
+        if !rt.heap.active_close_registrations(&chain) || rt.heap.objects().any(|o|
+            matches!(o, Object::Coroutine(_)) && (o.is_finalized() || !chain.iter().any(|&(h, _)| h == o.addr())))
+        {
+            return None;
+        }
+        self.no_close_edges()?;
+        crate::conservative::generator_buffers(&rt.native_roots, &chain)
+    }
+
     // A task blocked in ResumeCoro owns the outer call. The actual
     // resume operand must resolve to a separate waiting generator. Its
     // call was parked first. Neither activation can resume while borrowed.
@@ -2952,9 +2989,20 @@ impl GcHost for Driver<'_> {
         use crate::memory::{CoroState, Object};
         // One active MIR entry on a known native stack. Scheduler
         // transitions, nested activations and foreign pads stay opaque.
-        if !self.program.native.mir_parks || !self.gen_running.is_empty()
-            || self.pending_wake.is_some() || self.pads_running != 0
-            || self.rt.native_roots.len() != 1 || !crate::conservative::active_mir_buffers()
+        if !self.program.native.mir_parks || self.pending_wake.is_some() || self.pads_running != 0 {
+            return Err("parked-frames");
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if !self.gen_running.is_empty() {
+            let total = self.active_generators().ok_or("active-generator")?;
+            if crate::roots::reporting() {
+                eprintln!("coil roots: active MIR generators={} contexts={} words={total}", self.gen_running.len(), self.rt.native_roots.len());
+            }
+            // Registered active buffers are scanned separately. There
+            // are no parked activations to append in this case.
+            return Ok(0);
+        }
+        if !self.gen_running.is_empty() || self.rt.native_roots.len() != 1 || !crate::conservative::active_mir_buffers()
         {
             return Err("parked-frames");
         }

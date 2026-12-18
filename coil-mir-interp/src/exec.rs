@@ -1103,6 +1103,38 @@ unsafe fn payload(ctx: *mut NativeCtx, f: &MirFunc, scrutinee: ValueId, s: u64, 
     }
 }
 
+// A resume or an explicit collect in a single fully resident frame.
+// The running interpreter keeps the vectors linked until the host
+// returns. Never lend a partial window or infer a caller from its size.
+#[cfg(not(target_family = "wasm"))]
+unsafe fn active_call(act: *mut Activation, ctx: *mut NativeCtx, body: &Body, resume: Option<u64>, call: impl FnOnce() -> u64) -> u64 {
+    if !rt::parks() || !machine::conservative::on()
+        || !unsafe { (*ctx).heap.as_ref() }.is_some_and(|h| h.memory() == common::MemoryStrategy::MarkSweep)
+    {
+        return call();
+    }
+    // SAFETY: step owns this linked activation at the current instruction.
+    let (a, c) = unsafe { (&*act, &*ctx) };
+    let f = &body.mir;
+    let [frame] = a.frames.as_slice() else { return call() };
+    if !std::ptr::eq(frame.body, body) || frame.body as u64 != c.entry_data || a.ctx != ctx
+        || frame.base != 0 || !frame.homes.is_null() || frame.parked_apply.is_some()
+        || f.home_base.is_some() || f.opaque_words || body.native.is_some() || body.refused || body.is_drop
+        || f.types.len().checked_add(f.homes.len()) != Some(a.regs.len())
+        || a.site_record[0] != 0 || c.calls != a.site_record.as_ptr() as u64
+        || a.parked || a.rerun || a.rerun_op || a.callee.is_some() || a.send.is_some()
+        || !a.locals.is_empty() || crate::debug::active() || c.bail != 0 || c.park != 0
+        || !c.parked.is_null() || !c.resume.is_null() || c.gen_homes != 0 || c.gen_mask != 0
+        || !unsafe { c.pads.as_ref() }.is_some_and(Vec::is_empty)
+    {
+        return call();
+    }
+    let Some(words) = a.regs.len().checked_add(a.scratch.len()) else { return call() };
+    // SAFETY: the entire inline home range and scratch are registered.
+    // No execution can modify this frame during its synchronous call.
+    unsafe { machine::conservative::with_active_mir(ctx, [&raw const a.regs, &raw const a.scratch], words, resume, call) }
+}
+
 /// One op, not a terminator.
 #[inline(always)]
 unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Body, block: usize, regs: *mut u64, inst: &MirInst) -> Flow {
@@ -1364,7 +1396,12 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
             }
             MirInst::ResumeCoro { dest, handle, send } => {
                 let (s, has) = send.map_or((0, 0), |s| (get!(s), 1));
-                let w = rt::coil_native_resume(ctx, get!(*handle), s, has);
+                let h = get!(*handle);
+                let invoke = || rt::coil_native_resume(ctx, h, s, has);
+                #[cfg(not(target_family = "wasm"))]
+                let w = if send.is_none() { active_call(act, ctx, body, Some(h), invoke) } else { invoke() };
+                #[cfg(target_family = "wasm")]
+                let w = invoke();
                 check!();
                 set_word(f, regs_now(act), *dest, w);
             }
@@ -1377,7 +1414,12 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 // resumer sent) and yield what it yields until it is done.
                 let mut send = (*act).send.take();
                 let result = loop {
-                    let w = rt::coil_native_resume(ctx, get!(*value), send.unwrap_or_default(), u64::from(send.is_some()));
+                    let h = get!(*value);
+                    let invoke = || rt::coil_native_resume(ctx, h, send.unwrap_or_default(), u64::from(send.is_some()));
+                    #[cfg(not(target_family = "wasm"))]
+                    let w = if send.is_none() { active_call(act, ctx, body, Some(h), invoke) } else { invoke() };
+                    #[cfg(target_family = "wasm")]
+                    let w = invoke();
                     check!();
                     if rt::coil_native_coro_done(ctx, get!(*value)) != 0 {
                         break w;
@@ -1630,8 +1672,16 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 } else {
                     invoke()
                 };
-                #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+                #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
                 let w = invoke();
+                #[cfg(not(target_family = "wasm"))]
+                let w = if args.is_empty() && rt::parks() && machine::conservative::on()
+                    && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id))
+                {
+                    active_call(act, ctx, body, None, invoke)
+                } else {
+                    invoke()
+                };
                 check!();
                 set!(*dest, w);
                 // A two-word result's tag (`HOST_ENUM_LAYOUT_PAIR`).

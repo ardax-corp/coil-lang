@@ -924,6 +924,12 @@ impl Heap {
         self.finalizable.as_slice() == [handle]
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn active_close_registrations(&self, chain: &[(u64, u64)]) -> bool {
+        self.finalizable.len() == chain.len()
+            && chain.iter().all(|(addr, _)| self.finalizable.contains(addr))
+    }
+
     /// A generator suspended with a `defer` armed: it owes a close, which
     /// the collector (or teardown) runs once nothing reaches it.
     pub fn note_closeable(&mut self, object: Object) {

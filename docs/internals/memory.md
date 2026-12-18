@@ -408,7 +408,7 @@ Stack coverage also requires a supported register spill and a known OS
 stack base. A failed base query retains everything for that thread's
 collections. The base used to identify its register buffers must stay
 stable across fiber switches. With `COIL_ROOT_PARITY=report`, an incomplete
-execution stack reports `source=stack-base`, `registers`, `parked-frames`
+execution stack reports `source=stack-base`, `registers`, `parked-frames`, `active-generator`
 or `wasm` and `retain-all` before taking a dense snapshot.
 
 With `COIL_NO_FIBERS=1`, native MIR can trace a single active interpreter
@@ -474,8 +474,22 @@ Notification or cancellation withdraws the receipt before dispatch.
 A new wait needs two fresh publications. Pending wakes, unrelated
 generators and deeper waiting-generator chains remain unsupported.
 
+A separate native MIR path covers explicit collection in a running
+generator after a yield, including a chain of `yield from` calls. A
+running generator has already withdrawn its parked box. Each synchronous
+resume without a send lends the identity of its context, target handle,
+register vector and scratch vector until that call returns. The collecting
+operation lends the last context. Each activation must contain one
+fully resident frame with inline homes. The driver matches the ordered
+handles, entry points, active contexts and close registrations. Every
+buffer must appear exactly once on the collecting stack. The ordinary
+stack scan visits these buffers and the Coil snapshot includes the
+running generator handles. No detached activation is added to this path.
+
 Other live scheduler shapes, mixed execution, debugger frames, external
-homes, a missing publication or an active generator inhibit collection.
+homes and missing publications inhibit collection. The active generator
+path also excludes extra coroutine owners, outstanding sends, automatic
+polls and callbacks that lack their own active publication.
 
 Run `scripts/check_parked_trace.sh <stdlib-root>` for native MIR and
 `scripts/check_trace_roots.sh <stdlib-root>` to include a WASI caller with a

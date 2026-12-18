@@ -1095,7 +1095,7 @@ pub(crate) fn append_waits(keys: &mut [(usize, std::num::NonZeroUsize)], out: &m
     true
 }
 
-pub(crate) fn active_mir_buffers() -> bool {
+fn active_mir_base() -> Option<usize> {
     // The driver can switch onto its deep stack even when task fibers
     // are disabled. Match the exact chain used by add_words/collect_words.
     let thread = thread_stack_base();
@@ -1105,11 +1105,129 @@ pub(crate) fn active_mir_buffers() -> bool {
         [(base, left), (deep, 0)] if *base == thread && *left != 0 => *deep,
         _ => 0,
     });
-    let words = WORDS.lock();
-    on() && thread != 0 && top != 0 && TASK.get() == 0
-        && words.iter().filter(|(base, _)| *base == top).count() == 2
-        && (top == thread || !words.iter().any(|(base, _)| *base == thread))
+    (on() && thread != 0 && top != 0 && TASK.get() == 0
+        && (top == thread || WORDS.lock().iter().all(|(base, _)| *base != thread))).then_some(top)
 }
+
+pub(crate) fn active_mir_buffers() -> bool {
+    active_mir_base().is_some_and(|top| WORDS.lock().iter().filter(|(base, _)| *base == top).count() == 2)
+}
+
+// Each synchronous resume lends one edge for exactly the duration of
+// the call. The leaf lends an explicit collect. Addresses below are
+// identities only. collect_words still reads the registered buffers.
+#[cfg(not(target_family = "wasm"))]
+mod active {
+    use super::*;
+    use crate::native::NativeCtx;
+
+    struct Frame {
+        ctx: usize,
+        entry: u64,
+        buffers: [usize; 2],
+        words: usize,
+        resume: Option<u64>,
+    }
+
+    thread_local! {
+        static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct Loan;
+    impl Drop for Loan {
+        fn drop(&mut self) {
+            FRAMES.with_borrow_mut(|stack| { stack.pop(); });
+        }
+    }
+
+    /// Lend a single fully resident MIR frame for one synchronous call.
+    ///
+    /// # Safety
+    /// The interpreter must verify the operation, context, and complete
+    /// frame. Both registered vectors must stay linked and unchanged until
+    /// the call returns. None denotes only an explicit collection.
+    pub unsafe fn with_active_mir(
+        ctx: *mut NativeCtx, buffers: [*const Vec<u64>; 2], words: usize,
+        resume: Option<u64>, call: impl FnOnce() -> u64,
+    ) -> u64 {
+        let _loan = FRAMES.with_borrow_mut(|stack| {
+            stack.try_reserve(1).ok()?;
+            // SAFETY: the caller owns this linked context until return.
+            let entry = unsafe { (*ctx).entry_data };
+            stack.push(Frame { ctx: ctx as usize, entry, buffers: buffers.map(|p| p as usize), words, resume });
+            Some(Loan)
+        });
+        call()
+    }
+
+    // Match by vector identity, never registration order. Removal uses
+    // swap_remove. A missing, extra, duplicated or foreign row fails closed.
+    pub(crate) fn generator_buffers(
+        roots: &[(*mut NativeCtx, usize)], chain: &[(u64, u64)],
+    ) -> Option<usize> {
+        let top = active_mir_base()?;
+        FRAMES.with_borrow(|frames| census(frames, roots, chain, top, &WORDS.lock()))
+    }
+
+    fn census(
+        frames: &[Frame], roots: &[(*mut NativeCtx, usize)], chain: &[(u64, u64)],
+        top: usize, words: &[(usize, usize)],
+    ) -> Option<usize> {
+        if chain.is_empty() || frames.len() != chain.len().checked_add(1)? || roots.len() != frames.len()
+            || words.iter().filter(|(base, _)| *base == top).count() != frames.len().checked_mul(2)?
+        {
+            return None;
+        }
+        let mut size = 0usize;
+        for (i, (f, &(ctx, depth))) in frames.iter().zip(roots).enumerate() {
+            if depth != 1 || f.ctx != ctx as usize || ctx.is_null() || f.words == 0
+                || f.resume != chain.get(i).map(|e| e.0)
+                || (i > 0 && f.entry != chain[i - 1].1)
+                || f.buffers[0] == f.buffers[1]
+                || frames[..i].iter().any(|p| p.ctx == f.ctx || p.buffers.iter().any(|b| f.buffers.contains(b)))
+                || f.buffers.iter().any(|&b| b == 0 || words.iter().filter(|&&row| row == (top, b)).count() != 1)
+            {
+                return None;
+            }
+            size = size.checked_add(f.words)?;
+        }
+        (size <= crate::roots::limit()).then_some(size)
+    }
+
+    #[test]
+    fn generator_census_binds_contexts_edges_and_buffer_owners() {
+        // Identities only, never read through these pointers.
+        let mut ids = [0u8; 2];
+        let a = std::ptr::from_mut(&mut ids[0]).cast::<NativeCtx>();
+        let b = std::ptr::from_mut(&mut ids[1]).cast::<NativeCtx>();
+        let mut f = [
+            Frame { ctx: a as usize, entry: 7, buffers: [10, 11], words: 4, resume: Some(42) },
+            Frame { ctx: b as usize, entry: 8, buffers: [12, 13], words: 5, resume: None },
+        ];
+        let roots = [(a, 1), (b, 1)];
+        let edge = [(42, 8)];
+        let mut rows = [(1, 13), (1, 11), (1, 10), (1, 12)];
+        assert_eq!(census(&f, &roots, &edge, 1, &rows), Some(9));
+        assert_eq!(census(&f, &roots, &edge, 1, &rows[..3]), None);
+        assert_eq!(census(&f, &roots, &[(42, 9)], 1, &rows), None);
+        assert_eq!(census(&f, &roots, &[(41, 8)], 1, &rows), None);
+        assert_eq!(census(&f, &[(b, 1), (a, 1)], &edge, 1, &rows), None);
+        rows[3] = (1, 11);
+        assert_eq!(census(&f, &roots, &edge, 1, &rows), None);
+        rows[3] = (2, 12);
+        assert_eq!(census(&f, &roots, &edge, 1, &rows), None);
+        rows[3] = (1, 12);
+        f[1].buffers[1] = 10;
+        assert_eq!(census(&f, &roots, &edge, 1, &rows), None);
+        f[1].buffers[1] = 13;
+        f[0].words = usize::MAX;
+        assert_eq!(census(&f, &roots, &edge, 1, &rows), None);
+    }
+}
+#[cfg(not(target_family = "wasm"))]
+pub use active::with_active_mir;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use active::generator_buffers;
 
 /// A complete dense snapshot still needs every live execution stack.
 /// No partial register mask can substitute for an opaque activation.
