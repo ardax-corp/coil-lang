@@ -1027,6 +1027,17 @@ pub(crate) fn parked_generation(key: usize) -> Option<std::num::NonZeroUsize> {
     PARKED.lock().entries.iter().find(|p| p.key == key).map(|p| p.generation)
 }
 
+/// A status-only wake cannot mutate the exclusively parked activation.
+/// Invalidate its blocked receipt before issuing the ready receipt.
+pub(crate) fn renew_wait(key: usize, old: std::num::NonZeroUsize) -> Option<std::num::NonZeroUsize> {
+    let mut registry = PARKED.lock();
+    let i = registry.entries.iter().position(|p| p.key == key && p.generation == old)?;
+    registry.last = registry.last.checked_add(1)?;
+    let fresh = std::num::NonZeroUsize::new(registry.last)?;
+    registry.entries[i].generation = fresh;
+    Some(fresh)
+}
+
 pub(crate) fn append_parked(key: usize, out: &mut Vec<u64>) -> bool {
     let all = &PARKED.lock().entries;
     let Some(p) = all.iter().find(|p| p.key == key) else { return false };
@@ -1174,7 +1185,13 @@ mod tests {
         let mut out = vec![9];
         assert!(!append_waits(&mut [x, x], &mut out));
         assert!(!append_waits(&mut [(ka, y.1), (kb, x.1)], &mut out));
+        let ready = renew_wait(ka, x.1).unwrap();
+        assert_ne!(ready, x.1);
+        assert!(renew_wait(ka, x.1).is_none());
+        assert!(!append_waits(&mut [x, y], &mut out));
+        assert!(append_waits(&mut [(ka, ready), y], &mut Vec::new()));
         drop(first);
+        assert!(renew_wait(ka, ready).is_none());
         assert!(!append_waits(&mut [x, y], &mut out));
         // SAFETY: the old publication was withdrawn and a is unchanged.
         let fresh = unsafe { ParkedWords::publish(ka, &*a, &[], None) }.unwrap();

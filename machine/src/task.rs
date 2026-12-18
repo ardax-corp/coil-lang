@@ -108,6 +108,7 @@ pub(crate) enum Wake {
 pub(crate) enum WaitQueue {
     Condition(CondId),
     Join(TaskId),
+    Joined(TaskId),
     Notified,
 }
 

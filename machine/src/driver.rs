@@ -2447,7 +2447,13 @@ impl Driver<'_> {
             let msg = self.task_panic.take();
             let cancelling = self.rt.sched.as_ref().and_then(|s| s.tasks.get(&id)).is_some_and(|r| r.cancel == Cancel::Unwinding);
             match (failed, msg) {
-                (false, _) => self.rt.task_end(id, TaskState::Done, None),
+                (false, _) => {
+                    let waiter = self.join_receipt(id);
+                    self.rt.task_end(id, TaskState::Done, None);
+                    if let Some((key, wait)) = waiter {
+                        self.publish_join(id, key, wait);
+                    }
+                }
                 (true, None) if cancelling => self.rt.task_end(id, TaskState::Dropped, None),
                 (true, msg) => self.rt.task_end(id, TaskState::Failed, Some(msg.unwrap_or_default())),
             }
@@ -2686,7 +2692,44 @@ impl Driver<'_> {
 }
 
 impl Driver<'_> {
-    /// The running root owns the driver exclusively. Every non-root
+    // Before task_end withdraws the blocked receipt, identify a sole
+    // sibling stopped in a direct MIR join. Never recover a missing receipt
+    // just from a ready status or a reused activation address.
+    fn join_receipt(&self, target: u64) -> Option<(usize, crate::task::MirWait)> {
+        use crate::task::{Block, Cancel, TaskState, WaitQueue};
+        let s = self.rt.sched.as_ref()?;
+        let t = s.tasks.get(&target)?;
+        let &[id] = t.joiners.as_slice() else { return None };
+        let r = s.tasks.get(&id)?;
+        let wait = r.mir_wait?;
+        let parked = self.parked_tasks.get(&id)?;
+        if s.current != target || t.state != TaskState::Running || t.cancel != Cancel::None
+            || r.scope != t.scope || r.state != TaskState::Blocked || r.cancel != Cancel::None
+            || r.block != Some(Block::Join(target)) || r.wake.is_some() || parked.retry
+            || wait.task != id || wait.queue != WaitQueue::Join(target)
+            || wait.coroutine != r.coro?.as_ptr() as u64
+        {
+            return None;
+        }
+        Some((parked.call.wait_key()?, wait))
+    }
+
+    // No dispatch occurs across task_end. The result lives in Task<R>.__value,
+    // reached through ordinary roots. Only a scalar status crosses the wake.
+    fn publish_join(&mut self, target: u64, key: usize, wait: crate::task::MirWait) {
+        use crate::task::{Cancel, MirWait, STATUS_OK, TaskState, WaitQueue, Wake};
+        if let Some(s) = self.rt.sched.as_mut()
+            && s.tasks.get(&target).is_some_and(|t| t.state == TaskState::Done)
+            && let Some(r) = s.tasks.get_mut(&wait.task)
+            && r.state == TaskState::Ready && r.block.is_none() && r.cancel == Cancel::None
+            && r.mir_wait.is_none() && matches!(r.wake, Some(Wake::Status(STATUS_OK)))
+            && let Some(generation) = crate::conservative::renew_wait(key, wait.generation)
+        {
+            r.mir_wait = Some(MirWait { queue: WaitQueue::Joined(target), generation, ..wait });
+        }
+    }
+
+    /// The running root owns the driver exclusively. Every active child
     /// record must occur once across condition, join and ready queues, own a distinct
     /// coroutine and match the publication of its current parked call.
     fn waiting_mir_words(&self, words: &mut Vec<u64>) -> Result<std::collections::HashSet<u64>, &'static str> {
@@ -2699,7 +2742,7 @@ impl Driver<'_> {
         };
         let root = s.tasks.get(&ROOT).ok_or(missing)?;
         let n = self.parked_tasks.len();
-        if n == 0 || s.current != ROOT || s.live != n || s.tasks.len() - 1 != n
+        if n == 0 || s.current != ROOT || s.live != n
             || !s.released.is_empty() || root.wake.is_some()
             || root.state != TaskState::Running || root.coro.is_some() || root.block.is_some()
             || root.mir_wait.is_some() || s.tasks.values().any(|r| !r.inner.is_empty()
@@ -2708,6 +2751,10 @@ impl Driver<'_> {
         {
             return Err(missing);
         }
+        // One extra record is allowed only for the completed sibling
+        // named by the sole ready waiter. The scheduler still roots its
+        // inert coroutine until scope removal.
+        let mut completed = false;
         let mut ids = HashSet::new();
         let mut keys = Vec::new();
         ids.try_reserve(n).map_err(|_| missing)?;
@@ -2716,7 +2763,13 @@ impl Driver<'_> {
         let blocked = s.cond_waits.iter().flat_map(|(&condition, queue)| {
             queue.iter().map(move |&id| (id, WaitQueue::Condition(condition)))
         });
-        let notified = s.run_queue.iter().map(|&id| (id, WaitQueue::Notified));
+        let notified = s.run_queue.iter().map(|&id| {
+            let queue = match s.tasks.get(&id).and_then(|r| r.mir_wait).map(|w| w.queue) {
+                Some(q @ WaitQueue::Joined(_)) => q,
+                _ => WaitQueue::Notified,
+            };
+            (id, queue)
+        });
         // The target holds only ids. A cancelled joiner can still occur
         // in its former target's list. Require the reverse edge too.
         let joining = s.tasks.iter().flat_map(|(&target, rec)| {
@@ -2738,6 +2791,19 @@ impl Driver<'_> {
                     // Its own queue and publication must also pass this census.
                     && s.tasks.get(&target).and_then(|t| t.mir_wait).is_some_and(|w|
                         matches!(w.queue, WaitQueue::Condition(_) | WaitQueue::Notified)),
+                WaitQueue::Joined(target) => {
+                    let t = s.tasks.get(&target).ok_or(missing)?;
+                    let coro = t.coro.ok_or(missing)?;
+                    let c = coro.as_ref();
+                    completed = true;
+                    n == 1 && target != ROOT && target != id && t.scope == rec.scope
+                        && t.state == TaskState::Done && t.started && t.block.is_none()
+                        && t.wake.is_none() && t.mir_wait.is_none() && t.joiners.is_empty()
+                        && c.started && c.state == crate::memory::CoroState::Done
+                        && c.native.is_none() && c.saved_stack.is_empty()
+                        && rec.state == TaskState::Ready && rec.block.is_none()
+                        && matches!(rec.wake, Some(Wake::Status(STATUS_OK)))
+                }
                 WaitQueue::Notified => rec.state == TaskState::Ready && rec.block.is_none()
                     && matches!(rec.wake, Some(Wake::Status(STATUS_OK))),
             };
@@ -2752,6 +2818,9 @@ impl Driver<'_> {
                 return Err("parked-task");
             }
             keys.push((task.call.wait_key().ok_or(missing)?, receipt.generation));
+        }
+        if s.tasks.len() - 1 != n + usize::from(completed) {
+            return Err(missing);
         }
         if ids.len() != n || keys.len() != n || coros.len() != n
             || !crate::conservative::append_waits(&mut keys, words)
