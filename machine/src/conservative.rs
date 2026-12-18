@@ -1070,6 +1070,12 @@ pub(crate) fn append_parked(key: usize, out: &mut Vec<u64>) -> bool {
 /// The driver holds every call exclusively. Check the whole batch under
 /// one registry lock before exposing even the first activation's words.
 pub(crate) fn append_waits(keys: &mut [(usize, std::num::NonZeroUsize)], out: &mut Vec<u64>) -> bool {
+    append_publications(keys, out, usize::MAX)
+}
+
+pub(crate) fn append_publications(
+    keys: &mut [(usize, std::num::NonZeroUsize)], out: &mut Vec<u64>, budget: usize,
+) -> bool {
     keys.sort_unstable_by_key(|k| k.0);
     if keys.is_empty() || keys.windows(2).any(|w| w[0].0 == w[1].0) {
         return false;
@@ -1083,6 +1089,7 @@ pub(crate) fn append_waits(keys: &mut [(usize, std::num::NonZeroUsize)], out: &m
     for &(key, generation) in keys.iter() {
         let Some(p) = all.iter().find(|p| p.key == key && p.generation == generation) else { return false };
         let Some(total) = len.checked_add(p.words.len()) else { return false };
+        if total > budget { return false }
         len = total;
         copies.push(&p.words);
     }
@@ -1320,6 +1327,8 @@ mod tests {
         let x = (ka, parked_generation(ka).unwrap());
         let y = (kb, parked_generation(kb).unwrap());
         let mut out = vec![9];
+        assert!(!append_publications(&mut [x, y], &mut out, 1));
+        assert_eq!(out, [9]);
         assert!(!append_waits(&mut [x, x], &mut out));
         assert!(!append_waits(&mut [(ka, y.1), (kb, x.1)], &mut out));
         let ready = renew_wait(ka, x.1).unwrap();

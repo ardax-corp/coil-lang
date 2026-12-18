@@ -20,7 +20,7 @@ fn garbage() {
 
 static let freed: int = 0;
 
-static let denied: int = 0;
+static let combined: int = 0;
 
 gen fn spare() {
     let v = Vec::from([51, 52]);
@@ -35,7 +35,7 @@ gen fn leaf() {
     freed = collect();
     yield v[1];
     garbage();
-    denied = collect();
+    combined = collect();
     yield v[0] + v[1];
 }
 
@@ -51,7 +51,7 @@ fn main() {
     let h = outer();
     let a = (resume h).expect_yield();
     let b = (resume h).expect_yield();
-    // This suspended owner has no place in the active chain.
+    // This owner stays suspended independently of the active chain.
     let other = spare();
     let x = (resume other).expect_yield();
     let d = (resume h).expect_yield();
@@ -63,5 +63,5 @@ fn main() {
     if a != 11 || b != 12 || c != 22 || v[1] != 32 {
         panic "lost owners";
     }
-    let _ = println(format("active %i %i", freed, denied));
+    let _ = println(format("active %i %i", freed, combined));
 }

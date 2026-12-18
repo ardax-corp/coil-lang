@@ -148,11 +148,18 @@ echo "channel waiter and generator traced across repark, pending wake and short 
 args[0]=scripts/trace_active_generator.coil
 active_check() {
     "$@" >"$tmp/out" 2>"$tmp/err"
+    awk 'NR != 1 || $1 != "active" || $2 < 6400 || $3 < 6400 { exit 1 } END { if (NR != 1) exit 1 }' "$tmp/out"
+    local words parked total
+    words=$(sed -n 's/^coil roots: active MIR generators=2 contexts=3 words=\([1-9][0-9]*\)$/\1/p' "$tmp/err" | sort -u)
+    parked=$(sed -n 's/^coil roots: gc parked-mir frames=1 words=\([1-9][0-9]*\)$/\1/p' "$tmp/err")
+    [[ $words =~ ^[1-9][0-9]*$ && $parked =~ ^[1-9][0-9]*$ ]]
+    total=$((words + parked))
+    test "$(grep -Ec '^coil roots: gc complete source=snapshot host=2 .*parity=ok$' "$tmp/err")" = 2
+    COIL_ROOT_SNAPSHOT_MAX=$total "$@" >"$tmp/out" 2>"$tmp/err"
+    awk 'NR != 1 || $1 != "active" || $2 < 6400 || $3 < 6400 { exit 1 } END { if (NR != 1) exit 1 }' "$tmp/out"
+    # A one-word shortfall must reject only the combined census.
+    COIL_ROOT_SNAPSHOT_MAX=$((total - 1)) "$@" >"$tmp/out" 2>"$tmp/err"
     awk 'NR != 1 || $1 != "active" || $2 < 6400 || $3 != 0 { exit 1 } END { if (NR != 1) exit 1 }' "$tmp/out"
-    local words
-    words=$(sed -n 's/^coil roots: active MIR generators=2 contexts=3 words=\([1-9][0-9]*\)$/\1/p' "$tmp/err")
-    [[ $words =~ ^[1-9][0-9]*$ ]]
-    test "$(grep -Ec '^coil roots: gc complete source=snapshot host=2 .*parity=ok$' "$tmp/err")" = 1
     test "$(grep -cx 'coil roots: gc incomplete source=active-generator retain-all' "$tmp/err")" = 1
     COIL_ROOT_SNAPSHOT_MAX=$((words - 1)) "$@" >"$tmp/out" 2>"$tmp/err"
     grep -qx 'active 0 0' "$tmp/out"
@@ -164,7 +171,7 @@ for opt in -O0 -O2; do
     "$coil" compile "$opt" "${args[@]}" -o "$tmp/active.ccoil"
     active_check "$coil" run --mir --no-build-cache "$tmp/active.ccoil"
 done
-echo "active delegation traced, spare owner and short buffer budget retain all"
+echo "active delegation traced, independent yield traced, short combined budget retains all"
 
 # Run exactly the same chain with the inferred leaf declared after
 # its caller. A stale forward type makes the caller's MIR opaque.
@@ -187,12 +194,12 @@ echo "forward generator delegation carries concrete frame types through the arch
 sed '/^fn main()/,$d' "$tmp/forward.coil" >"$tmp/delegates.coil"
 cat >>"$tmp/delegates.coil" <<'COIL'
 fn count() -> int { return freed; }
-fn other_count() -> int { return denied; }
+fn other_count() -> int { return combined; }
 COIL
 {
     echo 'use delegates::{outer, spare, count, other_count};'
     sed -n '/^use /p' "$tmp/forward.coil"
-    sed -n '/^fn main()/,$p' "$tmp/forward.coil" | sed 's/freed, denied/count(), other_count()/'
+    sed -n '/^fn main()/,$p' "$tmp/forward.coil" | sed 's/freed, combined/count(), other_count()/'
 } >"$tmp/importer.coil"
 args[0]="$tmp/importer.coil"
 args+=(--root "$tmp")

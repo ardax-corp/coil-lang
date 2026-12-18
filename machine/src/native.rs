@@ -1258,6 +1258,10 @@ pub(crate) const RESUME_MISSING: u64 = 5;
 /// an engine that keeps them there (the interpreter): what a fiber is where
 /// the stack can be switched.
 pub(crate) struct ParkedCall {
+    #[cfg(not(target_family = "wasm"))]
+    // YieldHomes moves to the coroutine. Keep only its identity for
+    // comparison, never a second view from which to read the frame.
+    yield_receipt: Option<(std::num::NonZeroUsize, (u64, u64))>,
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     generation: u64,
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
@@ -1287,6 +1291,19 @@ impl GenFiber {
 }
 
 impl ParkedCall {
+    // Compare the receipt taken at suspension, not a new lookup at census time.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn yielded_mir(&self, entry: &NativeEntry, view: (u64, u64)) -> Option<(usize, std::num::NonZeroUsize)> {
+        let (generation, published) = self.yield_receipt?;
+        if self.kind != PARK_YIELD || self.entry.pc != entry.pc || self.entry.data != entry.data
+            || !self.entry.generator || !self.entry.cleanup || view != published
+            || view.0 == 0 || (view.0 == GEN_FRAME_EMPTY && view.1 != 0)
+        {
+            return None;
+        }
+        Some((self.state as usize, generation))
+    }
+
     pub(crate) fn trace_words(&self, out: &mut Vec<u64>) -> bool {
         self.kind == PARK_YIELD && crate::conservative::append_parked(self.state as usize, out)
     }
@@ -1376,6 +1393,41 @@ impl ParkedCall {
             matches!(self.kind, PARK_WAIT | PARK_BELOW),
         )
     }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn suspended_yield_requires_the_original_homes_and_live_publication() {
+    use crate::conservative::{ParkedWords, append_publications, parked_generation};
+    unsafe extern "C" fn body(_: *mut NativeCtx, _: *const u64) -> u64 { 0 }
+    unsafe fn borrowed(_: *mut std::ffi::c_void) {}
+    let entry = NativeEntry {
+        pc: 4, arity: 0, reads: 0, suspends: true, ret_words: 1, generator: true,
+        cleanup: true, entry: body, data: 12, twin: 0,
+    };
+    let regs = Box::new([71u64, 72]);
+    let key = regs.as_ptr() as usize;
+    let view = (key as u64, 1);
+    let mut call = ParkedCall {
+        entry, kind: PARK_YIELD, state: key as *mut _, free: borrowed,
+        homes: YieldHomes::default(), yield_receipt: None,
+    };
+    assert!(call.yielded_mir(&entry, view).is_none());
+    // SAFETY: the box is held immutably until both publications expire.
+    let publish = || unsafe { ParkedWords::publish(key, &*regs, &[73], Some(74)) }.unwrap();
+    let first = publish();
+    call.yield_receipt = Some((parked_generation(key).unwrap(), view));
+    assert!(call.yielded_mir(&entry, (view.0, 0)).is_none());
+    assert!(call.yielded_mir(&NativeEntry { data: 13, ..entry }, view).is_none());
+    let receipt = call.yielded_mir(&entry, view).unwrap();
+    let mut out = Vec::new();
+    assert!(!append_publications(&mut [receipt], &mut out, 3));
+    assert!(append_publications(&mut [receipt], &mut out, 4));
+    drop(first);
+    assert!(!append_publications(&mut [receipt], &mut out, 4));
+    let _next = publish();
+    assert!(!append_publications(&mut [receipt], &mut out, 4));
+    assert_eq!(out, [71, 72, 73, 74]);
 }
 
 impl Drop for ParkedCall {
@@ -1500,6 +1552,12 @@ fn run_call(
             ctx.park_word = 0;
         }
         let call = ParkedCall {
+            #[cfg(not(target_family = "wasm"))]
+            yield_receipt: if ctx.park_kind == PARK_YIELD && crate::conservative::on() {
+                crate::conservative::parked_generation(ctx.parked as usize).map(|g| (g, (homes.base, homes.mask)))
+            } else {
+                None
+            },
             #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
             generation,
             #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]

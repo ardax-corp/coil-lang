@@ -2706,10 +2706,10 @@ impl Driver<'_> {
     // Its coroutine state alone cannot distinguish this from suspension.
     // Match the driver's handles in call order to the linked MIR contexts.
     #[cfg(not(target_family = "wasm"))]
-    fn active_generators(&self) -> Option<usize> {
+    fn active_generators(&self, words: &mut Vec<u64>) -> Option<(usize, usize)> {
         use crate::memory::{CoroState, Object};
         let rt = &self.rt;
-        if rt.sched.is_some() || !self.parked_tasks.is_empty() || self.gen_waiting || self.park_retry
+        if rt.sched.is_some() || !self.tasks.is_empty() || !self.parked_tasks.is_empty() || self.gen_waiting || self.park_retry
             || self.panicked || !rt.finalizer_by_type.is_empty() || !rt.closeables
             || !rt.ffi_arg_roots.is_empty() || self.depth != 1
         {
@@ -2730,13 +2730,44 @@ impl Driver<'_> {
             }
             chain.push((v.bits(), entry.data as u64));
         }
-        if !rt.heap.active_close_registrations(&chain) || rt.heap.objects().any(|o|
-            matches!(o, Object::Coroutine(_)) && (o.is_finalized() || !chain.iter().any(|&(h, _)| h == o.addr())))
-        {
-            return None;
+        let active = crate::conservative::generator_buffers(&rt.native_roots, &chain)?;
+        let mut keys = Vec::new();
+        let mut remaining = self.gen_running.len();
+        // Every other coroutine must be an independently yielded generator.
+        // No scheduler, task, native stack or pending transition can own it.
+        for obj in rt.heap.objects() {
+            let Object::Coroutine(gc) = obj else { continue };
+            if obj.is_finalized() { return None }
+            if chain[..self.gen_running.len()].iter().any(|&(h, _)| h == obj.addr()) {
+                remaining = remaining.checked_sub(1)?;
+                continue;
+            }
+            let c = gc.as_ref();
+            let entry = self.program.native.lookup(c.resume_ip)?;
+            let fiber = c.native.as_ref()?;
+            let call = fiber.call.as_ref()?;
+            if !entry.generator || !entry.cleanup || !c.closeable || !c.started
+                || c.state != CoroState::Suspended || !fiber.cleanup || fiber.coro.is_some()
+                || !c.saved_stack.is_empty() || c.saved_live_mask != 0
+            {
+                return None;
+            }
+            keys.try_reserve(1).ok()?;
+            keys.push(call.yielded_mir(&entry, c.frame)?);
+            chain.try_reserve(1).ok()?;
+            chain.push((obj.addr(), entry.data as u64));
         }
+        if remaining != 0 || !rt.heap.active_close_registrations(&chain) { return None }
         self.no_close_edges()?;
-        crate::conservative::generator_buffers(&rt.native_roots, &chain)
+        // Include each suspended handle as well as its immutable register,
+        // scratch and send copy. A partial set must never reach the sweep.
+        if !keys.is_empty() {
+            let budget = crate::roots::limit().checked_sub(active)?.checked_sub(keys.len())?;
+            if !crate::conservative::append_publications(&mut keys, words, budget) { return None }
+            words.try_reserve(keys.len()).ok()?;
+            words.extend(chain[self.gen_running.len()..].iter().map(|&(h, _)| h));
+        }
+        Some((active, keys.len()))
     }
 
     // A task blocked in ResumeCoro owns the outer call. The actual
@@ -3002,13 +3033,12 @@ impl GcHost for Driver<'_> {
         }
         #[cfg(not(target_family = "wasm"))]
         if !self.gen_running.is_empty() {
-            let total = self.active_generators().ok_or("active-generator")?;
+            let (total, parked) = self.active_generators(words).ok_or("active-generator")?;
             if crate::roots::reporting() {
                 eprintln!("coil roots: active MIR generators={} contexts={} words={total}", self.gen_running.len(), self.rt.native_roots.len());
             }
-            // Registered active buffers are scanned separately. There
-            // are no parked activations to append in this case.
-            return Ok(0);
+            // Registered active buffers are scanned separately.
+            return Ok(parked);
         }
         if !self.gen_running.is_empty() || self.rt.native_roots.len() != 1 || !crate::conservative::active_mir_buffers()
         {

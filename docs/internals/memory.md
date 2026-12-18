@@ -485,11 +485,19 @@ fully resident frame with inline homes. The driver matches the ordered
 handles, entry points, active contexts and close registrations. Every
 buffer must appear exactly once on the collecting stack. The ordinary
 stack scan visits these buffers and the Coil snapshot includes the
-running generator handles. No detached activation is added to this path.
+running generator handles.
+
+An independent suspended generator may coexist with that chain. Every
+remaining coroutine must own a parked MIR yield with matching entry,
+home view and publication generation. The driver checks all close
+registrations and rules out counted edges that could schedule a close.
+It then borrows the complete set of parked copies under one lock. Each
+suspended handle and its copied words share the active buffers' word
+budget. A missing or stale publication rejects the whole collection.
 
 Other live scheduler shapes, mixed execution, debugger frames, external
 homes and missing publications inhibit collection. The active generator
-path also excludes extra coroutine owners, outstanding sends, automatic
+path also excludes unaccounted coroutine owners, outstanding sends, automatic
 polls and callbacks that lack their own active publication.
 
 Run `scripts/check_parked_trace.sh <stdlib-root>` for native MIR and
