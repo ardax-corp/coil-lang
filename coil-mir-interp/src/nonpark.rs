@@ -199,7 +199,7 @@ pub fn install(
         let mut entries = HashMap::new();
         let unique = program.entries.iter().all(|e| entries.insert(e.pc, e).is_none());
         let bound = unique
-            && order.iter().zip(rows.chunks_exact(16)).all(|(&i, row)| {
+            && order.iter().zip(rows.as_chunks::<16>().0).all(|(&i, row)| {
                 let word = |k: usize| u32::from_le_bytes(row[k..k + 4].try_into().unwrap());
                 let b = &program.keep.bodies[i];
                 let Some(e) = entries.get(&word(0)) else { return false };
@@ -221,7 +221,7 @@ pub fn install(
             // Only the reachable helpers contribute static slots. Fold in
             // dependency order, keeping each drop independent of unrelated code.
             let mut slots: HashMap<u32, Vec<u32>> = HashMap::new();
-            for (i, row) in order.into_iter().zip(rows.chunks_exact(16)) {
+            for (i, row) in order.into_iter().zip(rows.as_chunks::<16>().0) {
                 let b = &program.keep.bodies[i];
                 let mut used = Vec::new();
                 let mut last_field = None;
