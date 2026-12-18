@@ -7,6 +7,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp "$fixture" "$tmp/ordered.coil"
 cp "$(dirname "$0")/wasm_pair_drop.coil" "$tmp/pair.coil"
+cp "$(dirname "$0")/wasm_field_drop.coil" "$tmp/field.coil"
 sed -e '/^use gc/i use task::sleep;' -e 's/double(); score/sleep(1); double(); score/' "$fixture" > "$tmp/parking.coil"
 # The first callback succeeds, the second overflows in its direct helper.
 sed 's/static let score: int = 0;/static let score: int = 4611686018427387903;/' "$fixture" > "$tmp/overflow.coil"
@@ -38,7 +39,7 @@ awk '/^    collect\(\);/ {
 
 for mode in 0 1; do
   for level in 0 2; do
-    for case in pair ordered parking overflow clear pending recovery; do
+    for case in field pair ordered parking overflow clear pending recovery; do
       out="$tmp/$case-$level-$mode"
       COIL_WASM_CODEGEN=$mode "$1" package --root "$3" --target wasm32-wasip1 --runner "$2" \
         --memory gc --auto-par off --fold-calls off --no-build-cache -O"$level" \
@@ -51,6 +52,14 @@ for mode in 0 1; do
         "$out.wasm" >"$out.got" 2>"$out.log" || status=$?
       grep -q 'parity=ok' "$out.log"
       case "$case" in
+        field)
+          [[ $status == 0 && $(grep -c 'parity=ok' "$out.log") == 513 ]]
+          ! grep -q 'callback-risk retain-all' "$out.log" || exit 1
+          # Check every returned scope and the sum of both aliased receivers'
+          # fields. Compare managed bytes before any output can drain work.
+          awk 'NR==1 { if ($0 != "512 512 140544 512") exit 1 }
+               NR==2 { if (NF != 2 || $1 < 0 || $2 != $1) exit 1 }
+               END { if (NR != 2) exit 1 }' "$out.got" ;;
         pair)
           [[ $status == 0 && $(grep -c 'parity=ok' "$out.log") == 3 ]]
           ! grep -q 'callback-risk retain-all' "$out.log" || exit 1
