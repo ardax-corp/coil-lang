@@ -1100,7 +1100,7 @@ enum PairEqWords {
     Product(MirTy, MirTy),
 }
 
-/// A `format` that renders through the embedded `fmt_render` module, in
+/// A `format` that renders through the embedded `string::formatting` module, in
 /// Coil: the entries it calls and how
 /// its format string splits.
 #[derive(Clone, Debug)]

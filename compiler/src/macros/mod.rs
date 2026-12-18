@@ -67,10 +67,10 @@ pub const CORE_SOURCE: &str = include_str!("../prelude/core.coil");
 /// Module path of the embedded `FORMAT` renderer, in Coil. Every program
 /// depends on it, as on [`CORE_MODULE`]: direct MIR lowers a `format` to
 /// calls of its functions (`mir::from_hir`'s `format`).
-pub const FMT_RENDER_MODULE: &str = "fmt_render";
+pub const FMT_RENDER_MODULE: &str = "string::formatting";
 
-/// Source of the embedded `fmt_render` module.
-pub const FMT_RENDER_SOURCE: &str = include_str!("../prelude/fmt_render.coil");
+/// Source of the embedded `string::formatting` module.
+pub const FMT_RENDER_SOURCE: &str = include_str!("../prelude/string/formatting.coil");
 
 /// Module path of the embedded `thread::with_lock` family, in Coil over
 /// the `prelude::thread` lock primitives.
@@ -421,7 +421,7 @@ pub fn stream_io_module_path() -> PathBuf {
 
 /// Pseudo path of the embedded `FORMAT` renderer module.
 pub fn fmt_render_module_path() -> PathBuf {
-    PathBuf::from("<coil>/fmt_render.coil")
+    PathBuf::from("<coil>/string/formatting.coil")
 }
 
 /// Pseudo path of the core prelude module.

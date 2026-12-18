@@ -1,7 +1,7 @@
 //! `STRINGIFY` text, for the interpreter and native code alike, and a
 //! `Result`'s text for the reactor.
 //!
-//! `format` renders in Coil (`compiler/src/prelude/fmt_render.coil`,
+//! `format` renders in Coil (`compiler/src/prelude/string/formatting.coil`,
 //! `docs/internals/format-renderer.md`) and string `+` is `string_concat`
 //! (`crate::str_bytes`): the runtime has no `FORMAT` renderer.
 
