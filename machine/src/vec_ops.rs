@@ -29,8 +29,7 @@ fn pack_vec_element(heap: &mut Heap, value: Option<Value>, kind: u8) -> Value {
     if common::host_layout_base(bits) != common::HOST_ENUM_LAYOUT_BOXED || value.is_none() {
         return pack_vec_option(heap, value);
     }
-    let bits = common::host_layout_base(bits)
-        | u32::from(common::host_layout_with_kinds(kind, common::WORD_UNKNOWN));
+    let bits = common::host_layout_base(bits) | u32::from(common::host_layout_with_kinds(kind, common::WORD_UNKNOWN));
     crate::host_enum::with_host_enum_bits(bits, || pack_vec_option(heap, value))
 }
 
@@ -95,9 +94,7 @@ pub fn host_vec_insert(heap: &mut Heap, args: &[Value]) -> Result<Value, String>
     };
     let len = gc.as_ref().len();
     if index < 0 || (index as usize) > len {
-        return Err(format!(
-            "Vec::insert: index {index} out of bounds (len {len})"
-        ));
+        return Err(format!("Vec::insert: index {index} out of bounds (len {len})"));
     }
     gc.as_mut().insert(index as usize, value);
     heap.account_array(gc.as_mut());
@@ -150,10 +147,8 @@ pub fn host_vec_rotate_in(heap: &mut Heap, args: &[Value]) -> Value {
 }
 
 /// `vec_drain` / `vec_rotate_in` (major 7 minor 3), after the lock primitives.
-pub const VEC_MOVE_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
-    (common::VEC_DRAIN_NATIVE, 3, host_vec_drain),
-    (common::VEC_ROTATE_IN_NATIVE, 2, host_vec_rotate_in),
-];
+pub const VEC_MOVE_WIRING: &[(&str, usize, crate::HostValueFn)] =
+    &[(common::VEC_DRAIN_NATIVE, 3, host_vec_drain), (common::VEC_ROTATE_IN_NATIVE, 2, host_vec_rotate_in)];
 
 /// `vec_stamp(v, kinds) -> ()`: stamp the word kinds of an object a shared
 /// generic body made of a type parameter's words. An array's element kind
@@ -183,8 +178,7 @@ fn stamp(heap: &mut Heap, handle: Value, kinds: i64) {
             let tag = gc.as_ref().tag;
             let k = if kinds & common::VEC_STAMP_BY_TAG != 0 {
                 // Only a variant with words: a unit one is immortal.
-                (tag < 4 && !gc.as_ref().payload.is_empty())
-                    .then(|| ((kinds >> (8 * tag)) & 0xff) as common::PackedKinds)
+                (tag < 4 && !gc.as_ref().payload.is_empty()).then(|| ((kinds >> (8 * tag)) & 0xff) as common::PackedKinds)
             } else {
                 common::PackedKinds::try_from(kinds).ok()
             };
@@ -210,8 +204,7 @@ fn stamp(heap: &mut Heap, handle: Value, kinds: i64) {
 }
 
 /// `vec_stamp` (MIR section format 19), after `startup_restore`.
-pub const VEC_STAMP_WIRING: &[(&str, usize, crate::HostValueFn)] =
-    &[(common::VEC_STAMP_NATIVE, 2, host_vec_stamp)];
+pub const VEC_STAMP_WIRING: &[(&str, usize, crate::HostValueFn)] = &[(common::VEC_STAMP_NATIVE, 2, host_vec_stamp)];
 
 /// Copy a fixed array into a fresh growable vec (`Vec::from`).
 pub fn host_vec_from_array(heap: &mut Heap, args: &[Value]) -> Value {
@@ -350,15 +343,7 @@ mod tests {
     fn appended_copies_count_themselves() {
         let mut heap = Heap::default();
         heap.set_rc_counting(true);
-        let strs: Vec<Object> = (0..3)
-            .map(|i| {
-                heap.alloc(
-                    crate::memory::ObjString::from(format!("s{i}").as_str()),
-                    Object::String,
-                )
-                .0
-            })
-            .collect();
+        let strs: Vec<Object> = (0..3).map(|i| heap.alloc(crate::memory::ObjString::from(format!("s{i}").as_str()), Object::String).0).collect();
         let words: Vec<Value> = strs.iter().map(|o| Value::from(o.addr())).collect();
         let mut src = ObjArray::new(words.clone());
         src.set_elem_kind(common::WORD_POINTER);
@@ -368,14 +353,9 @@ mod tests {
         let dst = Value::from(heap.alloc(dst, Object::Array).0.addr());
         let counts = |strs: &[Object]| strs.iter().map(|o| o.rc_count()).collect::<Vec<_>>();
         let before = counts(&strs);
-        let to =
-            host_vec_extend_range(&mut heap, &[dst, src, Value::from(1i64), Value::from(3i64)]);
+        let to = host_vec_extend_range(&mut heap, &[dst, src, Value::from(1i64), Value::from(3i64)]);
         assert_eq!(to.as_int(), 3);
-        let after: Vec<u32> = counts(&strs)
-            .iter()
-            .zip(&before)
-            .map(|(a, b)| a - b)
-            .collect();
+        let after: Vec<u32> = counts(&strs).iter().zip(&before).map(|(a, b)| a - b).collect();
         assert_eq!(after, vec![0, 1, 1], "a word already there gains nothing");
         host_vec_fill(&mut heap, &[dst, words[2], Value::from(2i64)]);
         assert_eq!(strs[2].rc_count(), before[2] + 3);
@@ -420,24 +400,23 @@ mod tests {
 
     #[test]
     fn pop_heap_item_under_option_niche_does_not_box() {
-        use crate::host_enum::{HostEnumLayout, with_host_enum_layout};
+        use crate::host_enum::{with_host_enum_layout, HostEnumLayout};
         let mut heap = Heap::default();
         let s = {
             let gc = heap.intern("x".to_string());
             Value::from(gc.as_ptr() as *mut u8 as u64)
         };
-        let (obj, _) = heap.alloc(ObjArray::new(vec![s]), Object::Array);
+        let (obj, _) = heap.alloc(
+            ObjArray::new(vec![s]),
+            Object::Array,
+        );
         let handle = Value::from(obj.addr());
         let live = heap.live_object_count();
         let some = with_host_enum_layout(HostEnumLayout::OptionNiche, || {
             host_vec_pop(&mut heap, &[handle])
         });
         assert_eq!(some.bits(), s.bits());
-        assert_eq!(
-            heap.live_object_count(),
-            live,
-            "niche pop must not alloc Option"
-        );
+        assert_eq!(heap.live_object_count(), live, "niche pop must not alloc Option");
         let none = with_host_enum_layout(HostEnumLayout::OptionNiche, || {
             host_vec_pop(&mut heap, &[handle])
         });
@@ -460,13 +439,23 @@ mod tests {
     fn insert_in_range_and_rejects_oob() {
         let mut heap = Heap::default();
         let v = make_array(&mut heap, &[2, 3]);
-        host_vec_insert(&mut heap, &[v, Value::from(0i64), Value::from(1i64)])
-            .expect("insert at 0");
-        host_vec_insert(&mut heap, &[v, Value::from(3i64), Value::from(4i64)])
-            .expect("append at len");
+        host_vec_insert(
+            &mut heap,
+            &[v, Value::from(0i64), Value::from(1i64)],
+        )
+        .expect("insert at 0");
+        host_vec_insert(
+            &mut heap,
+            &[v, Value::from(3i64), Value::from(4i64)],
+        )
+        .expect("append at len");
         assert_eq!(array_ints(&heap, v), vec![1, 2, 3, 4]);
-        assert!(host_vec_insert(&mut heap, &[v, Value::from(-1i64), Value::from(0i64)]).is_err());
-        assert!(host_vec_insert(&mut heap, &[v, Value::from(99i64), Value::from(0i64)]).is_err());
+        assert!(
+            host_vec_insert(&mut heap, &[v, Value::from(-1i64), Value::from(0i64)]).is_err()
+        );
+        assert!(
+            host_vec_insert(&mut heap, &[v, Value::from(99i64), Value::from(0i64)]).is_err()
+        );
     }
 
     #[test]

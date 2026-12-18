@@ -7,8 +7,8 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use super::resolve::dload_request_stem;
-use super::signature::FfiError;
 use common::is_system_library;
+use super::signature::FfiError;
 
 /// Default-deny integrity check for opening shared libraries.
 ///
@@ -418,7 +418,10 @@ mod tests {
 
     #[test]
     fn first_party_trusted_skips_native_hash() {
-        let g = DloadGate::from_consumer_trusted(&[], ["crypto", "tls", "regex", "time"]);
+        let g = DloadGate::from_consumer_trusted(
+            &[],
+            ["crypto", "tls", "regex", "time"],
+        );
         let missing = Path::new("/coil-dload-missing/libcrypto.dylib");
         for stem in DLOAD_PRODUCTION_STEMS {
             g.check_request(stem)

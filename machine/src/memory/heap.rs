@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use common::{promise, unlikely};
 
-use super::AddrHashBuilder;
 use super::slab::Slab;
+use super::AddrHashBuilder;
 
 const GC_NEXT_THRESHOLD: usize = 1024 * 1024;
 const GC_GROWTH_FACTOR: usize = 2;
@@ -72,9 +72,7 @@ impl OwnerWriteScope {
 
     #[cfg(any(debug_assertions, feature = "rc-check"))]
     fn set(owner: super::HeapId) -> Self {
-        Self {
-            prev: WRITE_OWNER.with(|g| g.replace(owner)),
-        }
+        Self { prev: WRITE_OWNER.with(|g| g.replace(owner)) }
     }
 }
 
@@ -185,20 +183,12 @@ impl ClassLayout {
             debug_assert_eq!(plan >> 60, 0);
             Self(((row.len() as u64) << Self::WIDTH_SHIFT) | plan)
         } else {
-            Self(
-                row.iter()
-                    .take_while(|&&k| matches!(k, common::WORD_SCALAR | common::WORD_BYTE))
-                    .count() as u64,
-            )
+            Self(row.iter().take_while(|&&k| matches!(k, common::WORD_SCALAR | common::WORD_BYTE)).count() as u64)
         }
     }
 
     fn scalar_prefix(&self) -> usize {
-        if self.0 >> Self::WIDTH_SHIFT != 0 {
-            (self.0 as usize & 15) - 1
-        } else {
-            self.0 as usize
-        }
+        if self.0 >> Self::WIDTH_SHIFT != 0 { (self.0 as usize & 15) - 1 } else { self.0 as usize }
     }
 
     fn disposal_plan(&self, width: usize) -> u64 {
@@ -407,6 +397,7 @@ impl Default for Heap {
     }
 }
 
+
 impl HeapSlot {
     pub fn get(&self) -> &Heap {
         &self.owned
@@ -496,12 +487,7 @@ impl Heap {
 
     /// [`Self::alloc_unlocked`]; `may_young: false` puts it in the old space
     /// whatever its kind (an interned string, which the intern table names).
-    fn alloc_unlocked_in<T: GcSized, F>(
-        &mut self,
-        data: T,
-        map: F,
-        may_young: bool,
-    ) -> (Object, Gc<T>)
+    fn alloc_unlocked_in<T: GcSized, F>(&mut self, data: T, map: F, may_young: bool) -> (Object, Gc<T>)
     where
         F: Fn(Gc<T>) -> Object,
     {
@@ -510,9 +496,7 @@ impl Heap {
             && may_young
             && self.nursery
             && (self.finalizer_types.is_empty()
-                || data
-                    .finalizer_type_id()
-                    .is_none_or(|t| !self.has_finalizer(t)));
+                || data.finalizer_type_id().is_none_or(|t| !self.has_finalizer(t)));
         // A slot the strategy gave is counted live there.
         let mut counted = false;
         let slot = match self.reuse {
@@ -535,18 +519,10 @@ impl Heap {
             // An offered slot lasts to the next allocation only.
             _ => {
                 self.drop_offered_slot();
-                if young {
-                    self.slab.alloc_young(layout)
-                } else {
-                    self.slab.alloc(layout)
-                }
+                if young { self.slab.alloc_young(layout) } else { self.slab.alloc(layout) }
             }
         };
-        let header = if T::BORN == Born::Uncounted {
-            self.counting.born_header
-        } else {
-            header_word(0)
-        };
+        let header = if T::BORN == Born::Uncounted { self.counting.born_header } else { header_word(0) };
         let (object, content) = Self::init_slot(slot.cast::<GcData<T>>(), data, map, header);
         // SAFETY: the slot is of `layout` and written.
         unsafe { T::settle(slot.cast::<GcData<T>>()) };
@@ -584,32 +560,24 @@ impl Heap {
         // Legacy code can drain counted boxes outside collection, but its
         // callback-free sweeps cannot release the equivalent traced boxes.
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-        let open = open
-            && !(super::capabilities(self.memory).traces
-                && self.slab_code().is_some_and(|code| {
-                    code.synchronous_birth
-                        && (!code.reads_drop_fields() || self.scalar_drop_layouts())
-                }));
+        let open = open && !(super::capabilities(self.memory).traces
+            && self.slab_code().is_some_and(|code| {
+                code.synchronous_birth && (!code.reads_drop_fields() || self.scalar_drop_layouts())
+            }));
         self.counts.inline_gate = u64::from(open);
         self.sync_free_gate();
     }
 
     /// Open or close native code's inline string free ([`Self::free_gate`]).
     pub(crate) fn sync_free_gate(&self) {
-        let open = self.counts.inline_gate != 0
-            && self.counting.on
-            && self.counting.frees
-            && self.counting.pending.borrow().is_empty();
+        let open = self.counts.inline_gate != 0 && self.counting.on && self.counting.frees && self.counting.pending.borrow().is_empty();
         self.free_gate.set(u8::from(open));
     }
 
     /// Where native code's inline allocation reads and bumps: the
     /// counters and the nursery cursors ([`InlineLayout`]).
     pub fn inline_alloc_ptrs(&mut self) -> (*mut HeapCounts, *mut super::slab::Bump) {
-        (
-            std::ptr::from_mut(self.counts.as_mut()),
-            self.slab.bumps_ptr(),
-        )
+        (std::ptr::from_mut(self.counts.as_mut()), self.slab.bumps_ptr())
     }
 
     /// The GC side list a fresh object joins, if any.
@@ -684,23 +652,18 @@ impl Heap {
     // a non-leaf cannot be admitted by the synchronous sweep.
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     fn scalar_drop_layouts(&self) -> bool {
-        !self.finalizer_types.is_empty()
-            && self
-                .finalizer_types
-                .iter()
-                .enumerate()
-                .all(|(word, &bits)| {
-                    let mut rest = bits;
-                    while rest != 0 {
-                        let ty = (word as u32) * 64 + rest.trailing_zeros();
-                        let kinds = self.class_field_kinds(ty);
-                        if kinds.is_empty() || !self.class_leaf(ty, kinds.len()) {
-                            return false;
-                        }
-                        rest &= rest - 1;
-                    }
-                    true
-                })
+        !self.finalizer_types.is_empty() && self.finalizer_types.iter().enumerate().all(|(word, &bits)| {
+            let mut rest = bits;
+            while rest != 0 {
+                let ty = (word as u32) * 64 + rest.trailing_zeros();
+                let kinds = self.class_field_kinds(ty);
+                if kinds.is_empty() || !self.class_leaf(ty, kinds.len()) {
+                    return false;
+                }
+                rest &= rest - 1;
+            }
+            true
+        })
     }
 
     /// Point [`HeapCounts::fin_words`] at the finalizer type words.
@@ -743,10 +706,7 @@ impl Heap {
     fn never_copied(&self, type_id: u32) -> bool {
         type_id == 0
             || self.is_identity_type(type_id)
-            || self
-                .identity_types
-                .get(type_id as usize / 64)
-                .is_some_and(|w| w & (1 << (type_id % 64)) != 0)
+            || self.identity_types.get(type_id as usize / 64).is_some_and(|w| w & (1 << (type_id % 64)) != 0)
     }
 
     /// Copy-on-write: a second place now names `v`'s object, so the next
@@ -758,9 +718,7 @@ impl Heap {
     #[inline]
     pub fn cow_share(&mut self, v: Value) -> CowShare {
         match self.find_object_by_addr(v.heap_addr()) {
-            Some(obj @ (Object::Instance(_) | Object::Array(_))) if obj.is_pinned() => {
-                self.cow_share_pinned(obj)
-            }
+            Some(obj @ (Object::Instance(_) | Object::Array(_))) if obj.is_pinned() => self.cow_share_pinned(obj),
             Some(obj @ (Object::Instance(_) | Object::Array(_))) => {
                 obj.set_shared();
                 CowShare::Marked
@@ -780,10 +738,7 @@ impl Heap {
         // One another thread's heap may name is never written in place,
         // whatever its count: a write could hang an object of this heap
         // under it that no marking walk saw (B2.3).
-        obj.is_shared()
-            && (!self.rc_counts_live()
-                || obj.rc_count() > 1
-                || (obj.is_xheap() && !self.cow_reclaim(obj)))
+        obj.is_shared() && (!self.rc_counts_live() || obj.rc_count() > 1 || (obj.is_xheap() && !self.cow_reclaim(obj)))
     }
 
     /// An object of this heap that other threads' heaps named once, now with
@@ -859,9 +814,7 @@ impl Heap {
         };
         let mut pinned = false;
         copy.for_each_reference(self, &mut |addr, _| {
-            if let Some(child @ (Object::Instance(_) | Object::Array(_))) =
-                self.find_object_by_addr(addr)
-            {
+            if let Some(child @ (Object::Instance(_) | Object::Array(_))) = self.find_object_by_addr(addr) {
                 if child.is_pinned() {
                     pinned = true;
                 } else {
@@ -907,9 +860,7 @@ impl Heap {
         };
         let mut pinned = false;
         copy.for_each_reference(self, &mut |addr, _| {
-            if let Some(child @ (Object::Instance(_) | Object::Array(_))) =
-                self.find_object_by_addr(addr)
-            {
+            if let Some(child @ (Object::Instance(_) | Object::Array(_))) = self.find_object_by_addr(addr) {
                 if child.is_pinned() {
                     pinned = true;
                 } else {
@@ -931,8 +882,7 @@ impl Heap {
     fn cow_copy_pinned_children(&mut self, obj: Object, copy: Object, done: &mut Vec<(u64, u64)>) {
         let mut pinned = Vec::new();
         copy.for_each_reference(self, &mut |addr, _| {
-            if let Some(child @ (Object::Instance(_) | Object::Array(_))) =
-                self.find_object_by_addr(addr)
+            if let Some(child @ (Object::Instance(_) | Object::Array(_))) = self.find_object_by_addr(addr)
                 && child.is_pinned()
             {
                 pinned.push(child);
@@ -1004,9 +954,7 @@ impl Heap {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn active_close_registrations(&self, chain: &[(u64, u64)]) -> bool {
         self.finalizable.len() == chain.len()
-            && chain
-                .iter()
-                .all(|(addr, _)| self.finalizable.contains(addr))
+            && chain.iter().all(|(addr, _)| self.finalizable.contains(addr))
     }
 
     /// A generator suspended with a `defer` armed: it owes a close, which
@@ -1030,12 +978,7 @@ impl Heap {
 
     /// Write a fresh object into a slab slot and stamp its kind.
     #[inline(always)]
-    fn init_slot<T: GcSized, F>(
-        slot: NonNull<GcData<T>>,
-        data: T,
-        map: F,
-        header: u64,
-    ) -> (Object, Gc<T>)
+    fn init_slot<T: GcSized, F>(slot: NonNull<GcData<T>>, data: T, map: F, header: u64) -> (Object, Gc<T>)
     where
         F: Fn(Gc<T>) -> Object,
     {
@@ -1125,13 +1068,8 @@ impl Heap {
             InternCandidate::Managed(s) => {
                 let data = s.as_ref();
                 let young = s.header.generation.get() & GEN_YOUNG != 0;
-                let foreign =
-                    s.header.flag(FLAG_XHEAP) || !self.owns_slot(Object::String(*s).addr());
-                (
-                    &*data.data,
-                    data.hash_code(),
-                    2 | ((young as usize) << 2) | ((foreign as usize) << 3),
-                )
+                let foreign = s.header.flag(FLAG_XHEAP) || !self.owns_slot(Object::String(*s).addr());
+                (&*data.data, data.hash_code(), 2 | ((young as usize) << 2) | ((foreign as usize) << 3))
             }
         };
         let existing = self.strings.find(text, hash);
@@ -1152,9 +1090,7 @@ impl Heap {
                 self.intern_new(owned, hash)
             }
             3 => {
-                let InternCandidate::Managed(s) = candidate else {
-                    unreachable!()
-                };
+                let InternCandidate::Managed(s) = candidate else { unreachable!() };
                 s.as_ref().mark_interned();
                 self.strings.insert(s, ());
                 #[cfg(feature = "string-audit")]
@@ -1211,13 +1147,7 @@ impl Heap {
     /// lists it), handles, and everything while a cycle is open. `check` frees nothing and checks the free instead
     /// ([`Self::check_early_free`]). Returns how many objects it freed.
     /// [`Self::early_freed`] lists the addresses it freed.
-    pub fn free_early(
-        &mut self,
-        v: Value,
-        deep: bool,
-        check: bool,
-        keep: &dyn Fn(u64) -> bool,
-    ) -> usize {
+    pub fn free_early(&mut self, v: Value, deep: bool, check: bool, keep: &dyn Fn(u64) -> bool) -> usize {
         self.early_freed.clear();
         if !deep {
             // One object: no walk.
@@ -1314,12 +1244,7 @@ impl Heap {
     /// reaches): `None` when the free would free nothing, or when one of
     /// them has a `drop` that may not run there. Empty when no `drop` is
     /// pending. The runtime runs these `drop`s, then calls [`Self::free_early`].
-    pub fn early_drops(
-        &mut self,
-        v: Value,
-        deep: bool,
-        keep: &dyn Fn(u64) -> bool,
-    ) -> Option<Vec<Object>> {
+    pub fn early_drops(&mut self, v: Value, deep: bool, keep: &dyn Fn(u64) -> bool) -> Option<Vec<Object>> {
         if self.finalizer_types.is_empty() {
             return Some(Vec::new());
         }
@@ -1347,12 +1272,7 @@ impl Heap {
     /// it reaches stays behind (shared or kept). `None` when it
     /// frees nothing (a collection is under way, the root is kept or not
     /// freeable). A pending `drop` object is walked like any other.
-    fn early_walk(
-        &mut self,
-        v: Value,
-        deep: bool,
-        keep: &dyn Fn(u64) -> bool,
-    ) -> Option<(Vec<Object>, bool, bool)> {
+    fn early_walk(&mut self, v: Value, deep: bool, keep: &dyn Fn(u64) -> bool) -> Option<(Vec<Object>, bool, bool)> {
         let root = self.early_root(v, keep)?;
         let mut reaches_drop = self.pending_drop(root);
         if !deep {
@@ -1460,18 +1380,15 @@ impl Heap {
 
     /// Whether `obj` is an object of a type with a `drop`.
     fn finalizer_object(&self, obj: Object) -> bool {
-        !self.finalizer_types.is_empty()
-            && Self::finalizer_type_of(obj).is_some_and(|t| self.has_finalizer(t))
+        !self.finalizer_types.is_empty() && Self::finalizer_type_of(obj).is_some_and(|t| self.has_finalizer(t))
     }
 
     /// Match the build-folded Coil key lazily. Ordinary objects need
     /// no extra header load. Both release_action and cycle admission use it.
     #[inline(always)]
     pub(super) fn release_pending(&self, obj: Object) -> bool {
-        let [registered, claimed] =
-            *include_bytes!(concat!(env!("OUT_DIR"), "/release_pending.bin"));
-        u8::from(self.finalizer_object(obj)) == registered
-            && u8::from(obj.is_finalized()) == claimed
+        let [registered, claimed] = *include_bytes!(concat!(env!("OUT_DIR"), "/release_pending.bin"));
+        u8::from(self.finalizer_object(obj)) == registered && u8::from(obj.is_finalized()) == claimed
     }
 
     /// Whether `obj` has a `drop` that has not run yet.
@@ -1487,11 +1404,7 @@ impl Heap {
             Object::String(s) => {
                 // Interning hashes a string first; an unhashed one is not interned.
                 let s_ref = s.as_ref();
-                !s_ref.interned()
-                    || self
-                        .strings
-                        .find(&s_ref.data, s_ref.hash_code())
-                        .is_none_or(|i| i.as_ptr() != s.as_ptr())
+                !s_ref.interned() || self.strings.find(&s_ref.data, s_ref.hash_code()).is_none_or(|i| i.as_ptr() != s.as_ptr())
             }
             Object::Array(_) => true,
             // An object whose `drop` is pending is walked; [`Self::free_early`]
@@ -1517,11 +1430,7 @@ impl Heap {
     }
 
     fn option_or(value: u64, default: usize) -> usize {
-        if value == 0 {
-            default
-        } else {
-            usize::try_from(value).unwrap_or(usize::MAX)
-        }
+        if value == 0 { default } else { usize::try_from(value).unwrap_or(usize::MAX) }
     }
 
     /// Apply program defaults without relaxing a host-imposed cap.
@@ -1632,9 +1541,7 @@ impl Heap {
     fn strategy_young_slot(&mut self, layout: Layout) -> Option<NonNull<u8>> {
         let f = self.strategy.alloc?;
         let (slot, _) = super::slab::slot_dims(layout);
-        let class = self
-            .slab
-            .young_cursor(super::slab::Slab::class_of(layout))?;
+        let class = self.slab.young_cursor(super::slab::Slab::class_of(layout))?;
         // The hook reads the counters and cursors only.
         let ctx = self.strategy_ctx_ptr();
         // SAFETY: the backend's entry for this ABI; the context names this
@@ -1681,27 +1588,11 @@ impl Heap {
     pub fn release_chunks_if_due(&mut self) -> usize {
         let live = self.counts.alloc_bytes;
         let resident = self.slab.resident_bytes();
-        let snapshot = [
-            resident as u64,
-            live as u64,
-            self.release_resident as u64,
-            self.release_live as u64,
-        ];
-        let due = self
-            .strategy
-            .release_due
-            .unwrap_or(crate::native::SlabFn::Native(
-                crate::native::bootstrap::release_due,
-            ));
+        let snapshot = [resident as u64, live as u64, self.release_resident as u64, self.release_live as u64];
+        let due = self.strategy.release_due
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::release_due));
         // SAFETY: the trusted hook only reads the four byte counts.
-        if unsafe {
-            due.call(
-                std::ptr::null(),
-                snapshot.as_ptr() as u64,
-                RELEASE_SLACK as u64,
-            )
-        } == 0
-        {
+        if unsafe { due.call(std::ptr::null(), snapshot.as_ptr() as u64, RELEASE_SLACK as u64) } == 0 {
             return 0;
         }
         let bytes = self.slab.release_empty_chunks();
@@ -1724,11 +1615,7 @@ impl Heap {
     }
 
     pub fn safepoint_due(&self) -> bool {
-        !self.counting.due.is_empty()
-            || self.cycles_due()
-            || self.over_byte_cap()
-            || self.slab.remote_frees_due()
-            || super::orphans_due()
+        !self.counting.due.is_empty() || self.cycles_due() || self.over_byte_cap() || self.slab.remote_frees_due() || super::orphans_due()
     }
 
     /// The heap grew past its threshold since the last collection, under a
@@ -1738,9 +1625,7 @@ impl Heap {
     pub fn cycles_due(&self) -> bool {
         // The strategy last: past the threshold is rare, so the check a
         // safepoint makes stays one compare.
-        (self.rc_check_due()
-            || (self.auto_cycles && self.counts.alloc_bytes > self.gc_next_threshold))
-            && crate::memory::capabilities(self.memory).collects
+        (self.rc_check_due() || (self.auto_cycles && self.counts.alloc_bytes > self.gc_next_threshold)) && crate::memory::capabilities(self.memory).collects
     }
 
     /// The `rc-check` build collects at every safepoint, and the tracing
@@ -1755,11 +1640,7 @@ impl Heap {
             if !crate::memory::capabilities(self.memory).traces {
                 return true;
             }
-            let next = if self.counting.cycle_runs == 0 {
-                RC_CHECK_TRACE_BYTES
-            } else {
-                self.gc_next_threshold
-            };
+            let next = if self.counting.cycle_runs == 0 { RC_CHECK_TRACE_BYTES } else { self.gc_next_threshold };
             self.counts.alloc_bytes > next
         }
         #[cfg(not(feature = "rc-check"))]
@@ -1801,12 +1682,7 @@ impl Heap {
     /// What [`crate::realtime`] compares across a call: objects allocated
     /// through the runtime, live objects, array grows, cycle collections.
     pub fn watch_counts(&self) -> (u64, usize, u64, u64) {
-        (
-            self.runtime_allocs,
-            self.counts.live_count,
-            self.array_grows,
-            self.counting.cycle_runs,
-        )
+        (self.runtime_allocs, self.counts.live_count, self.array_grows, self.counting.cycle_runs)
     }
 
     /// Allocate instances, enums, boxes, tuples, arrays and closures in the
@@ -1829,12 +1705,7 @@ impl Heap {
 
     /// Set what the threshold after a collection depends on (test helper).
     #[cfg(test)]
-    pub(crate) fn set_threshold_inputs_for_test(
-        &mut self,
-        alloc_bytes: usize,
-        options: common::MemoryOptions,
-        byte_cap: usize,
-    ) {
+    pub(crate) fn set_threshold_inputs_for_test(&mut self, alloc_bytes: usize, options: common::MemoryOptions, byte_cap: usize) {
         self.counts.alloc_bytes = alloc_bytes;
         self.options = options;
         self.byte_cap = byte_cap;
@@ -1850,11 +1721,7 @@ impl Heap {
     /// What `cycles_ran` computed in Rust before `mem_slab::next_threshold`
     /// took it over: the oracle the parity tests hold the Coil hook to.
     #[cfg(test)]
-    pub(crate) fn rust_threshold_for_test(
-        alloc_bytes: usize,
-        options: common::MemoryOptions,
-        byte_cap: usize,
-    ) -> usize {
+    pub(crate) fn rust_threshold_for_test(alloc_bytes: usize, options: common::MemoryOptions, byte_cap: usize) -> usize {
         let growth = Self::option_or(options.growth_factor, GC_GROWTH_FACTOR).max(2);
         let floor = Self::option_or(options.gc_threshold, GC_NEXT_THRESHOLD);
         alloc_bytes.saturating_mul(growth).max(floor).min(byte_cap)
@@ -1886,12 +1753,7 @@ impl Heap {
     pub(crate) fn offer_enum_slot(&mut self, slot: u64) {
         // An enum's and an instance's slots are one layout, so either takes
         // the other's.
-        const {
-            assert!(
-                size_of::<GcData<ObjEnum>>() == size_of::<GcData<ObjInstance>>()
-                    && align_of::<GcData<ObjEnum>>() == align_of::<GcData<ObjInstance>>()
-            )
-        };
+        const { assert!(size_of::<GcData<ObjEnum>>() == size_of::<GcData<ObjInstance>>() && align_of::<GcData<ObjEnum>>() == align_of::<GcData<ObjInstance>>()) };
         self.drop_offered_slot();
         self.reuse = (slot, Layout::new::<GcData<ObjEnum>>(), true);
     }
@@ -2026,16 +1888,7 @@ impl Heap {
         if let Some(obj) = self.immortal_fns.get(&key) {
             return Some(*obj);
         }
-        let pfn = ObjFn {
-            entry,
-            arity,
-            is_rest,
-            filled_mask: 0,
-            captured_args: Vec::new(),
-            captures: Vec::new(),
-            dicts: None,
-            word_kinds: 0,
-        };
+        let pfn = ObjFn { entry, arity, is_rest, filled_mask: 0, captured_args: Vec::new(), captures: Vec::new(), dicts: None, word_kinds: 0 };
         // Old: a root for the runtime's lifetime, never worth a nursery copy.
         let (object, _) = self.alloc_unlocked_in(pfn, Object::Fn, false);
         object.rc_set_immortal();
@@ -2095,31 +1948,19 @@ impl Heap {
     /// Rebuild [`Self::class_plain`] from the class rows and the finalizer
     /// types.
     fn sync_class_plain(&mut self) {
-        const _: () =
-            assert!(INSTANCE_WIDE_FIELDS <= 8 && INSTANCE_INLINE_FIELDS == ENUM_INLINE_ARITY);
+        const _: () = assert!(INSTANCE_WIDE_FIELDS <= 8 && INSTANCE_INLINE_FIELDS == ENUM_INLINE_ARITY);
         let (plain, wide): (Vec<u32>, Vec<u32>) = self
             .class_kinds
             .iter()
             .enumerate()
             .map(|(index, row)| {
-                let type_id = if index % 2 == 1 {
-                    common::RECORD_TYPE_ID_BASE + (index / 2) as u32
-                } else {
-                    (index / 2) as u32
-                };
-                if row.is_empty()
-                    || type_id == 0
-                    || row.len() > INSTANCE_WIDE_FIELDS
-                    || self.has_finalizer(type_id)
-                {
+                let type_id = if index % 2 == 1 { common::RECORD_TYPE_ID_BASE + (index / 2) as u32 } else { (index / 2) as u32 };
+                if row.is_empty() || type_id == 0 || row.len() > INSTANCE_WIDE_FIELDS || self.has_finalizer(type_id) {
                     return (0, 0);
                 }
                 let mut packed = 0u32;
                 for (i, &k) in row.iter().enumerate() {
-                    if !matches!(
-                        k,
-                        common::WORD_SCALAR | common::WORD_BYTE | common::WORD_POINTER
-                    ) {
+                    if !matches!(k, common::WORD_SCALAR | common::WORD_BYTE | common::WORD_POINTER) {
                         return (0, 0);
                     }
                     packed |= u32::from(k) << (2 * i);
@@ -2146,16 +1987,13 @@ impl Heap {
     /// True when an instance of `type_id` with `n` slots holds numbers only.
     #[inline]
     pub fn class_leaf(&self, type_id: u32, n: usize) -> bool {
-        self.class_layout
-            .get(common::type_kinds_index(type_id))
-            .is_some_and(|layout| n <= layout.scalar_prefix())
+        self.class_layout.get(common::type_kinds_index(type_id)).is_some_and(|layout| n <= layout.scalar_prefix())
     }
 
     /// True when `type_id`'s row has a tagged slot ([`common::WORD_TAGGED`]).
     #[inline]
     pub fn class_has_tagged(&self, type_id: u32) -> bool {
-        self.class_field_kinds(type_id)
-            .contains(&common::WORD_TAGGED)
+        self.class_field_kinds(type_id).contains(&common::WORD_TAGGED)
     }
 
     /// Word kinds of `type_id`'s typed fields (empty = all unknown).
@@ -2280,10 +2118,7 @@ impl Heap {
     /// which a typed word does not need. `None` for anything else.
     #[inline]
     pub fn fn_at(&self, addr: u64) -> Option<Gc<ObjFn>> {
-        if addr == 0
-            || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN)
-            || !self.typed_may_contain(addr)
-        {
+        if addr == 0 || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN) || !self.typed_may_contain(addr) {
             return None;
         }
         // SAFETY: the slab's range stays mapped and a function value's
@@ -2306,10 +2141,7 @@ impl Heap {
     /// reads a function. `None` for anything else.
     #[inline]
     pub fn str_at(&self, addr: u64) -> Option<RefString> {
-        if addr == 0
-            || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN)
-            || !self.typed_may_contain(addr)
-        {
+        if addr == 0 || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN) || !self.typed_may_contain(addr) {
             return None;
         }
         // SAFETY: as in `fn_at`: a string value's word is a slot start in
@@ -2325,10 +2157,7 @@ impl Heap {
     /// `None` for anything else.
     #[inline]
     pub fn array_at(&self, addr: u64) -> Option<Gc<ObjArray>> {
-        if addr == 0
-            || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN)
-            || !self.typed_may_contain(addr)
-        {
+        if addr == 0 || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN) || !self.typed_may_contain(addr) {
             return None;
         }
         // SAFETY: as in `str_at`: an array value's word is a slot start in
@@ -2351,8 +2180,7 @@ impl Heap {
         let Some(Object::Array(mut gc)) = self.find_object_by_addr(addr) else {
             return;
         };
-        gc.as_mut()
-            .overwrite_prefix(values.iter().map(|&v| Value::from(v)));
+        gc.as_mut().overwrite_prefix(values.iter().map(|&v| Value::from(v)));
     }
 
     /// Write `bytes` back into the array at `addr`, one byte per element
@@ -2387,6 +2215,7 @@ impl Heap {
     pub fn contains_addr(&self, addr: u64) -> bool {
         self.find_object_by_addr(addr).is_some()
     }
+
 }
 
 impl Drop for Heap {
@@ -2455,8 +2284,8 @@ pub type RefLibrary = Gc<ObjLibrary>;
 pub type RefCoroutine = Gc<ObjCoroutine>;
 
 /// State byte read by native code immediately after a successful resume.
-pub const CORO_STATE_OFFSET: i32 = (std::mem::offset_of!(GcData<ObjCoroutine>, data)
-    + std::mem::offset_of!(ObjCoroutine, state)) as i32;
+pub const CORO_STATE_OFFSET: i32 =
+    (std::mem::offset_of!(GcData<ObjCoroutine>, data) + std::mem::offset_of!(ObjCoroutine, state)) as i32;
 
 /// Lifecycle of a heap-allocated coroutine.
 #[repr(u8)]
@@ -2788,9 +2617,7 @@ impl Object {
     #[inline]
     pub(crate) fn generation(&self) -> u8 {
         // SAFETY: every kind shares the `repr(C)` header at the slot start.
-        unsafe { &*(self.addr() as *const GcHeader) }
-            .generation
-            .get()
+        unsafe { &*(self.addr() as *const GcHeader) }.generation.get()
     }
 
     /// Whether another thread's heap may name this object ([`FLAG_XHEAP`]).
@@ -2891,28 +2718,14 @@ impl Object {
     fn replace_reference(&self, from: u64, to: Value) {
         match self {
             Self::Instance(gc) => {
-                let hits: Vec<usize> = gc
-                    .as_ref()
-                    .storage
-                    .as_slice()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| v.heap_addr() == from)
-                    .map(|(i, _)| i)
-                    .collect();
+                let hits: Vec<usize> = gc.as_ref().storage.as_slice().iter().enumerate().filter(|(_, v)| v.heap_addr() == from).map(|(i, _)| i).collect();
                 let mut gc = *gc;
                 for i in hits {
                     gc.as_mut().set_slot(i, to);
                 }
             }
             Self::Array(gc) => {
-                let hits: Vec<usize> = (0..gc.as_ref().word_count())
-                    .filter(|&i| {
-                        gc.as_ref()
-                            .word_at(i)
-                            .is_some_and(|v| v.heap_addr() == from)
-                    })
-                    .collect();
+                let hits: Vec<usize> = (0..gc.as_ref().word_count()).filter(|&i| gc.as_ref().word_at(i).is_some_and(|v| v.heap_addr() == from)).collect();
                 let mut gc = *gc;
                 for i in hits {
                     gc.as_mut().set_word_at(i, to);
@@ -3011,7 +2824,8 @@ impl fmt::Display for Object {
     }
 }
 
-impl Object {}
+impl Object {
+}
 
 /// How a moving collector may treat a root (`docs/internals/gc-evacuation.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3104,10 +2918,7 @@ impl ObjInstance {
     /// `self` with own slot kinds `k` ([`Self::own_kinds`]).
     #[must_use]
     pub fn with_own_kinds(self, k: common::PackedKinds) -> Self {
-        Self {
-            storage: self.storage.with_kinds(k),
-            type_id: self.type_id,
-        }
+        Self { storage: self.storage.with_kinds(k), type_id: self.type_id }
     }
 
     /// Add own slot kinds `k` to those recorded (`vec_stamp`).
@@ -3141,11 +2952,7 @@ impl ObjInstance {
     #[must_use]
     pub fn wide_layout() -> Layout {
         let base = Layout::new::<GcData<Self>>();
-        Layout::from_size_align(
-            base.size() + INSTANCE_WIDE_FIELDS * size_of::<Value>(),
-            base.align(),
-        )
-        .expect("a wide slot's layout")
+        Layout::from_size_align(base.size() + INSTANCE_WIDE_FIELDS * size_of::<Value>(), base.align()).expect("a wide slot's layout")
     }
 
     /// Whether it takes a wide slot: more fields than fit inline, few
@@ -3174,21 +2981,12 @@ impl GcSized for ObjInstance {
     fn size(&self) -> usize {
         // Inline slots live in the object; a spill `Vec` is extra, and so
         // is a wide slot's tail.
-        let tail = if self.storage.is_trailing() {
-            INSTANCE_WIDE_FIELDS
-        } else {
-            0
-        };
-        std::mem::size_of::<Self>()
-            + (self.storage.spill_capacity() + tail) * std::mem::size_of::<Value>()
+        let tail = if self.storage.is_trailing() { INSTANCE_WIDE_FIELDS } else { 0 };
+        std::mem::size_of::<Self>() + (self.storage.spill_capacity() + tail) * std::mem::size_of::<Value>()
     }
 
     fn slot_layout(&self) -> Layout {
-        if self.is_wide() || self.storage.is_trailing() {
-            Self::wide_layout()
-        } else {
-            Layout::new::<GcData<Self>>()
-        }
+        if self.is_wide() || self.storage.is_trailing() { Self::wide_layout() } else { Layout::new::<GcData<Self>>() }
     }
 
     unsafe fn settle(slot: NonNull<GcData<Self>>) {
@@ -3196,13 +2994,7 @@ impl GcSized for ObjInstance {
         let data = unsafe { &mut (*slot.as_ptr()).data };
         if data.is_wide() {
             // SAFETY: a wide slot has room for the words past the instance.
-            unsafe {
-                data.storage.trail(
-                    slot.cast::<u8>()
-                        .add(size_of::<GcData<Self>>())
-                        .cast::<Value>(),
-                )
-            };
+            unsafe { data.storage.trail(slot.cast::<u8>().add(size_of::<GcData<Self>>()).cast::<Value>()) };
         }
     }
 }
@@ -3255,9 +3047,7 @@ impl Drop for EnumPayload {
             && cap != 0
         {
             // SAFETY: an owned spill is a `Vec`'s parts ([`Self::from_vec`]).
-            drop(unsafe {
-                RawBuf::from_raw_parts_in(ptr.as_ptr(), len, cap, super::ByteAllocator)
-            });
+            drop(unsafe { RawBuf::from_raw_parts_in(ptr.as_ptr(), len, cap, super::ByteAllocator) });
         }
     }
 }
@@ -3353,12 +3143,7 @@ impl EnumPayload {
         let ptr = unsafe { NonNull::new_unchecked(words.as_mut_ptr()) };
         debug_assert!(cap != 0, "a spill holds words");
         Self {
-            inner: EnumPayloadInner::Spill {
-                ptr,
-                len,
-                cap,
-                kinds: 0,
-            },
+            inner: EnumPayloadInner::Spill { ptr, len, cap, kinds: 0 },
         }
     }
 
@@ -3376,9 +3161,7 @@ impl EnumPayload {
         match &self.inner {
             EnumPayloadInner::Inline { len, slots, .. } => &slots[..*len as usize],
             // SAFETY: a spill's `len` words at `ptr` are its own.
-            EnumPayloadInner::Spill { ptr, len, .. } => unsafe {
-                std::slice::from_raw_parts(ptr.as_ptr(), *len)
-            },
+            EnumPayloadInner::Spill { ptr, len, .. } => unsafe { std::slice::from_raw_parts(ptr.as_ptr(), *len) },
         }
     }
 
@@ -3387,9 +3170,7 @@ impl EnumPayload {
         match &mut self.inner {
             EnumPayloadInner::Inline { len, slots, .. } => &mut slots[..*len as usize],
             // SAFETY: as [`Self::as_slice`].
-            EnumPayloadInner::Spill { ptr, len, .. } => unsafe {
-                std::slice::from_raw_parts_mut(ptr.as_ptr(), *len)
-            },
+            EnumPayloadInner::Spill { ptr, len, .. } => unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), *len) },
         }
     }
 
@@ -3459,12 +3240,7 @@ impl EnumPayload {
             // SAFETY: the caller's; an owned spill is a `Vec`'s parts.
             unsafe {
                 ptr::copy_nonoverlapping(ptr.as_ptr(), tail.as_ptr(), *len);
-                drop(RawBuf::from_raw_parts_in(
-                    ptr.as_ptr(),
-                    0,
-                    *cap,
-                    super::ByteAllocator,
-                ));
+                drop(RawBuf::from_raw_parts_in(ptr.as_ptr(), 0, *cap, super::ByteAllocator));
             }
             *ptr = tail;
             *cap = 0;
@@ -3520,10 +3296,7 @@ impl ObjEnum {
     /// [`ENUM_INLINE_ARITY`] words live in the object, wider ones spill.
     #[inline]
     pub fn tuple(elements: &[Value], kinds: common::PackedKinds) -> Self {
-        Self::new(
-            common::PRODUCT_TAG,
-            EnumPayload::from_slice(elements).with_kinds(kinds),
-        )
+        Self::new(common::PRODUCT_TAG, EnumPayload::from_slice(elements).with_kinds(kinds))
     }
 
     /// Whether this object is a tuple ([`Self::tuple`]), not a variant.
@@ -3660,18 +3433,10 @@ fn growth_extra<T>(buf: &RawBuf<T>, extra: usize, word_push: bool) -> Option<usi
     }
     let need = buf.len().checked_add(extra)?;
     let required = i64::try_from(need).ok()?;
-    let request = if word_push {
-        0
-    } else if size_of::<T>() == 1 {
-        -required
-    } else {
-        required
-    };
+    let request = if word_push { 0 } else if size_of::<T>() == 1 { -required } else { required };
     // SAFETY: a private, pure scalar function. The capacity is bounded
     // by the live allocation and no pointer or allocator crosses the call.
-    let cap = unsafe {
-        coil_bootstrap_rc_vector_capacity(std::ptr::null(), buf.capacity() as u64, request)
-    };
+    let cap = unsafe { coil_bootstrap_rc_vector_capacity(std::ptr::null(), buf.capacity() as u64, request) };
     let cap = usize::try_from(cap).ok()?;
     if cap < need || cap > isize::MAX as usize / size_of::<T>() {
         return None;
@@ -3697,10 +3462,7 @@ pub(crate) fn reserve_elements<T>(buf: &mut RawBuf<T>, extra: usize) {
 fn push_element<T>(buf: &mut RawBuf<T>, value: T, word_push: bool) {
     if let Err(value) = buf.push_within_capacity(value) {
         grow_elements(buf, 1, word_push);
-        assert!(
-            buf.push_within_capacity(value).is_ok(),
-            "missing reserved vector slot"
-        );
+        assert!(buf.push_within_capacity(value).is_ok(), "missing reserved vector slot");
     }
 }
 
@@ -3725,9 +3487,7 @@ enum ArrayData {
     /// layout). One-word reads and writes refuse it: only the lane API
     /// below and code that knows the stride touch it.
     /// `k` is [`ObjArray::stride`].
-    Lanes {
-        words: RawBuf<Value>,
-    },
+    Lanes { words: RawBuf<Value> },
     /// One `f32` per element (a `Vec<float32>`, stamped
     /// [`common::WORD_F32`]). Lossless like `Bytes`: it holds only words
     /// that are a double whose value an `f32` holds exactly (every
@@ -3756,11 +3516,7 @@ pub const VIEW_SINGLES: u64 = -3i64 as u64;
 #[inline(always)]
 fn byte_of(v: Value) -> Option<u8> {
     let raw = v.bits();
-    if raw <= u8::MAX as u64 {
-        Some(raw as u8)
-    } else {
-        None
-    }
+    if raw <= u8::MAX as u64 { Some(raw as u8) } else { None }
 }
 
 #[inline(always)]
@@ -3774,11 +3530,7 @@ fn word_of(b: u8) -> Value {
 fn single_of(v: Value) -> Option<f32> {
     let bits = v.bits();
     let s = f64::from_bits(bits) as f32;
-    if f64::from(s).to_bits() == bits {
-        Some(s)
-    } else {
-        None
-    }
+    if f64::from(s).to_bits() == bits { Some(s) } else { None }
 }
 
 #[inline(always)]
@@ -3946,8 +3698,7 @@ pub fn string_slots() -> StringSlots {
     *SLOTS.get_or_init(|| {
         let header = GcHeader::new();
         let kind_at = (header.kind.as_ptr() as usize - std::ptr::from_ref(&header) as usize) as u32;
-        let d = (std::mem::offset_of!(GcData<ObjString>, data)
-            + std::mem::offset_of!(ObjString, data)) as u32;
+        let d = (std::mem::offset_of!(GcData<ObjString>, data) + std::mem::offset_of!(ObjString, data)) as u32;
         let v = super::strbuf::view_layout(bytes.words);
         StringSlots {
             kind_at,
@@ -3972,8 +3723,7 @@ pub fn string_slots() -> StringSlots {
 }
 
 /// [`StringSlots::hash_at`], as a constant.
-pub const STRING_HASH_OFFSET: u32 =
-    (std::mem::offset_of!(GcData<ObjString>, data) + std::mem::offset_of!(ObjString, hash)) as u32;
+pub const STRING_HASH_OFFSET: u32 = (std::mem::offset_of!(GcData<ObjString>, data) + std::mem::offset_of!(ObjString, hash)) as u32;
 
 /// [`StringSlots::hash_set`]'s bit.
 pub const STRING_HASH_SET_BIT: u32 = HASH_SET.trailing_zeros();
@@ -4010,9 +3760,7 @@ fn byte_array_layout() -> ByteArrayLayout {
     let mut bytes = Vec::with_capacity(5);
     bytes.push(1u8);
     let b = ObjArray::from_bytes(bytes);
-    let ArrayData::Bytes(bv) = &b.data else {
-        unreachable!("an array from bytes holds bytes")
-    };
+    let ArrayData::Bytes(bv) = &b.data else { unreachable!("an array from bytes holds bytes") };
     let base = std::ptr::from_ref(bv).cast::<u8>();
     let layout = ByteArrayLayout {
         // SAFETY: ArrayData is repr(u8), with the tag at byte zero.
@@ -4022,9 +3770,7 @@ fn byte_array_layout() -> ByteArrayLayout {
     };
     #[cfg(feature = "string-audit")]
     // SAFETY: bv holds a nonempty byte allocation from ByteAllocator.
-    unsafe {
-        rawbuf::audit_string(bv.as_ptr(), "array-probe")
-    };
+    unsafe { rawbuf::audit_string(bv.as_ptr(), "array-probe") };
     *LAYOUT.get_or_init(|| layout)
 }
 
@@ -4039,20 +3785,15 @@ pub fn array_slots() -> ArraySlots {
     let mut a = ObjArray::new(Vec::with_capacity(5));
     a.push(Value::from(1_i64));
     let base = std::ptr::from_ref(&a).cast::<u8>();
-    let ArrayData::Words(v) = &a.data else {
-        unreachable!("a new array holds words")
-    };
+    let ArrayData::Words(v) = &a.data else { unreachable!("a new array holds words") };
     let [ptr_at, len_at, cap_at] = vec_slots(base, v).map(|o| data + o);
     let bytes = byte_array_layout();
     let [bytes_ptr_at, bytes_len_at, bytes_cap_at] = bytes.words.map(|o| data + bytes.field + o);
     let mut singles = Vec::with_capacity(5);
     singles.push(1.0f32);
     let s = ObjArray::from_singles(singles);
-    let ArrayData::Singles(sv) = &s.data else {
-        unreachable!("an array from singles holds singles")
-    };
-    let [singles_ptr_at, singles_len_at, singles_cap_at] =
-        vec_slots(std::ptr::from_ref(&s).cast(), sv).map(|o| data + o);
+    let ArrayData::Singles(sv) = &s.data else { unreachable!("an array from singles holds singles") };
+    let [singles_ptr_at, singles_len_at, singles_cap_at] = vec_slots(std::ptr::from_ref(&s).cast(), sv).map(|o| data + o);
     ArraySlots {
         kind_at: at(std::ptr::from_ref(&header).cast(), header.kind.as_ptr()),
         kind: KIND_ARRAY,
@@ -4154,9 +3895,7 @@ impl ObjArray {
         assert!(k >= 2, "a lane array has two or more words per element");
         Self {
             accounted: n * k * mem::size_of::<Value>(),
-            data: ArrayData::Lanes {
-                words: rawbuf::with_capacity(n * k),
-            },
+            data: ArrayData::Lanes { words: rawbuf::with_capacity(n * k) },
             may_hold_refs: tag_mask != 0,
             elem_kind: common::WORD_UNKNOWN,
             stride: Self::stride_of(k),
@@ -4166,16 +3905,11 @@ impl ObjArray {
 
     /// A lane array of the elements laid out in `words` (`k` each).
     pub fn from_lanes(words: Vec<Value>, k: usize, tag_mask: u64) -> Self {
-        assert!(
-            k >= 2 && words.len().is_multiple_of(k),
-            "lane words are whole elements"
-        );
+        assert!(k >= 2 && words.len().is_multiple_of(k), "lane words are whole elements");
         Self {
             accounted: words.capacity() * mem::size_of::<Value>(),
             may_hold_refs: tag_mask != 0 && !words.is_empty(),
-            data: ArrayData::Lanes {
-                words: rawbuf::from_vec(words),
-            },
+            data: ArrayData::Lanes { words: rawbuf::from_vec(words) },
             elem_kind: common::WORD_UNKNOWN,
             stride: Self::stride_of(k),
             tag_mask,
@@ -4325,14 +4059,7 @@ impl ObjArray {
             if k == 1 {
                 return (v, kind);
             }
-            (
-                v,
-                if Self::lane_pointer(words, k, mask, i) {
-                    common::WORD_POINTER
-                } else {
-                    common::WORD_SCALAR
-                },
-            )
+            (v, if Self::lane_pointer(words, k, mask, i) { common::WORD_POINTER } else { common::WORD_SCALAR })
         })
     }
 
@@ -4346,10 +4073,7 @@ impl ObjArray {
         if k > 2 {
             return mask >> lane & 1 == 1;
         }
-        lane == 0
-            && words
-                .get(i + 1)
-                .is_some_and(|t| t.bits() < 64 && mask >> t.bits() & 1 == 1)
+        lane == 0 && words.get(i + 1).is_some_and(|t| t.bits() < 64 && mask >> t.bits() & 1 == 1)
     }
 
     /// Element word kind (`common::WORD_*`).
@@ -4375,9 +4099,7 @@ impl ObjArray {
     /// stamped scalar.
     #[inline]
     pub fn holds_no_refs(&self) -> bool {
-        !self.may_hold_refs
-            || matches!(self.data, ArrayData::Bytes(_) | ArrayData::Singles(_))
-            || (self.lanes() == 1 && self.elem_kind == common::WORD_SCALAR)
+        !self.may_hold_refs || matches!(self.data, ArrayData::Bytes(_) | ArrayData::Singles(_)) || (self.lanes() == 1 && self.elem_kind == common::WORD_SCALAR)
     }
 
     /// Stamp the static element kind. A pointer or scalar kind is kept
@@ -4547,17 +4269,11 @@ impl ObjArray {
             ArrayData::Words(w) => ArrayData::Words(w.clone()),
             ArrayData::Bytes(b) => ArrayData::Bytes(b.clone()),
             ArrayData::Singles(s) => ArrayData::Singles(s.clone()),
-            ArrayData::Lanes { words } => ArrayData::Lanes {
-                words: words.clone(),
-            },
+            ArrayData::Lanes { words } => ArrayData::Lanes { words: words.clone() },
         };
         let mut copy = Self {
-            data,
-            may_hold_refs: self.may_hold_refs,
-            elem_kind: self.elem_kind,
-            stride: self.stride,
-            tag_mask: self.tag_mask,
-            accounted: 0,
+            data, may_hold_refs: self.may_hold_refs, elem_kind: self.elem_kind,
+            stride: self.stride, tag_mask: self.tag_mask, accounted: 0,
         };
         copy.accounted = copy.storage_bytes();
         copy
@@ -4707,9 +4423,7 @@ impl ObjArray {
     /// ([`Self::words_view_for_load`]).
     pub(crate) fn lanes_view_for_load(&self, k: usize) -> Option<(*mut Value, usize)> {
         match &self.data {
-            ArrayData::Lanes { words } if usize::from(self.stride) == k => {
-                Some((words.as_ptr().cast_mut(), words.len() / k))
-            }
+            ArrayData::Lanes { words } if usize::from(self.stride) == k => Some((words.as_ptr().cast_mut(), words.len() / k)),
             _ => None,
         }
     }
@@ -4732,6 +4446,7 @@ impl ObjArray {
             self.may_hold_refs = true;
         }
     }
+
 
     /// Store a numeric SIMD lane (never a reference) without classifying.
     ///
@@ -4850,12 +4565,8 @@ impl ObjArray {
                 }
                 unsafe { *w.get_unchecked_mut(i) = v };
             }
-            ArrayData::Bytes(b) if let Some(byte) = byte_of(v) => unsafe {
-                *b.get_unchecked_mut(i) = byte
-            },
-            ArrayData::Singles(s) if let Some(single) = single_of(v) => unsafe {
-                *s.get_unchecked_mut(i) = single
-            },
+            ArrayData::Bytes(b) if let Some(byte) = byte_of(v) => unsafe { *b.get_unchecked_mut(i) = byte },
+            ArrayData::Singles(s) if let Some(single) = single_of(v) => unsafe { *s.get_unchecked_mut(i) = single },
             _ => {
                 self.note();
                 unsafe { *self.words_vec().get_unchecked_mut(i) = v };
@@ -4989,18 +4700,14 @@ impl ObjArray {
         self.reserve(hi - lo);
         match (&mut self.data, &src.data) {
             (ArrayData::Bytes(out), ArrayData::Bytes(inp)) => out.extend_from_slice(&inp[lo..hi]),
-            (ArrayData::Singles(out), ArrayData::Singles(inp)) => {
-                out.extend_from_slice(&inp[lo..hi])
-            }
+            (ArrayData::Singles(out), ArrayData::Singles(inp)) => out.extend_from_slice(&inp[lo..hi]),
             (ArrayData::Words(out), ArrayData::Words(inp)) => {
                 out.extend_from_slice(&inp[lo..hi]);
                 if src.may_hold_refs {
                     self.note();
                 }
             }
-            (ArrayData::Lanes { words: out }, ArrayData::Lanes { words: inp })
-                if self.stride == src.stride =>
-            {
+            (ArrayData::Lanes { words: out }, ArrayData::Lanes { words: inp }) if self.stride == src.stride => {
                 let k = &usize::from(self.stride);
                 out.extend_from_slice(&inp[lo * *k..hi * *k]);
                 if src.may_hold_refs {
@@ -5059,10 +4766,7 @@ impl ObjArray {
             ArrayData::Words(w) => reserve_elements(w, extra),
             ArrayData::Bytes(b) => reserve_elements(b, extra),
             ArrayData::Singles(s) => reserve_elements(s, extra),
-            ArrayData::Lanes { words } => reserve_elements(
-                words,
-                extra.checked_mul(*k).expect("lane capacity overflow"),
-            ),
+            ArrayData::Lanes { words } => reserve_elements(words, extra.checked_mul(*k).expect("lane capacity overflow")),
         }
     }
 
@@ -5085,10 +4789,7 @@ impl ObjArray {
         match &self.data {
             ArrayData::Words(w) => w.iter().map(|v| v.as_int() as u8).collect(),
             ArrayData::Bytes(b) => b.to_vec(),
-            ArrayData::Singles(s) => s
-                .iter()
-                .map(|&s| word_of_single(s).as_int() as u8)
-                .collect(),
+            ArrayData::Singles(s) => s.iter().map(|&s| word_of_single(s).as_int() as u8).collect(),
             ArrayData::Lanes { .. } => lane_misuse(),
         }
     }
@@ -5147,6 +4848,7 @@ impl ObjArray {
             ArrayData::Bytes(_) | ArrayData::Singles(_) => None,
         }
     }
+
 }
 
 /// A one-word element read or write on a lane array: a code path that
@@ -5351,8 +5053,8 @@ impl ObjThreadMutex {
 }
 
 /// Where a lock object's [`ObjThreadMutex::cells`] word is, from the object.
-pub const MUTEX_CELLS_OFFSET: i32 = (std::mem::offset_of!(GcData<ObjThreadMutex>, data)
-    + std::mem::offset_of!(ObjThreadMutex, cells)) as i32;
+pub const MUTEX_CELLS_OFFSET: i32 =
+    (std::mem::offset_of!(GcData<ObjThreadMutex>, data) + std::mem::offset_of!(ObjThreadMutex, cells)) as i32;
 
 impl GcSized for ObjThreadMutex {
     fn size(&self) -> usize {
@@ -5720,11 +5422,7 @@ const RESOURCE_BIRTH: [u8; 7] = *include_bytes!(concat!(env!("OUT_DIR"), "/resou
 
 impl Born {
     const fn fixed(uncounted: u8) -> Self {
-        if uncounted == 0 {
-            Self::Counted
-        } else {
-            Self::Uncounted
-        }
+        if uncounted == 0 { Self::Counted } else { Self::Uncounted }
     }
 }
 
@@ -5750,6 +5448,7 @@ pub const KIND_ARRAY: u8 = 6;
 
 /// [`GcHeader::generation`]: the object lives in a young (nursery) chunk.
 pub(crate) const GEN_YOUNG: u8 = 1;
+
 
 /// The bits of a fresh [`GcHeader`] whose count is `count`, as the one
 /// word an allocation stores.
@@ -5884,13 +5583,10 @@ pub const HEAP_UNIT_ENUMS_OFFSET: i32 = std::mem::offset_of!(Heap, unit_enums) a
 /// the heap's own span, in a program that spawns threads.
 pub const HEAP_PUBLISHED_SPAN_OFFSET: i32 = std::mem::offset_of!(Heap, published_span) as i32;
 /// Offsets of the heap's chunk span `[lo, hi)`: every object lies in it.
-pub const HEAP_SLAB_LO_OFFSET: i32 =
-    (std::mem::offset_of!(Heap, slab) + super::slab::SLAB_LO_OFFSET) as i32;
-pub const HEAP_SLAB_HI_OFFSET: i32 =
-    (std::mem::offset_of!(Heap, slab) + super::slab::SLAB_HI_OFFSET) as i32;
+pub const HEAP_SLAB_LO_OFFSET: i32 = (std::mem::offset_of!(Heap, slab) + super::slab::SLAB_LO_OFFSET) as i32;
+pub const HEAP_SLAB_HI_OFFSET: i32 = (std::mem::offset_of!(Heap, slab) + super::slab::SLAB_HI_OFFSET) as i32;
 /// Offset of the pointer to the open region's cursors (step 4c).
-pub const HEAP_REGION_BUMPS_OFFSET: i32 =
-    (std::mem::offset_of!(Heap, slab) + super::slab::SLAB_REGION_BUMPS_OFFSET) as i32;
+pub const HEAP_REGION_BUMPS_OFFSET: i32 = (std::mem::offset_of!(Heap, slab) + super::slab::SLAB_REGION_BUMPS_OFFSET) as i32;
 
 /// Byte offset of a header's reference count ([`GcHeader::count`]), a
 /// 32-bit word.
@@ -6133,9 +5829,7 @@ impl<T> Gc<T> {
             (*p).header.kind.set(0);
             // Every flag but the finalizer's claim, as before the flags
             // shared a byte.
-            (*p).header
-                .flags
-                .set((*p).header.flags.get() & FLAG_FINALIZED);
+            (*p).header.flags.set((*p).header.flags.get() & FLAG_FINALIZED);
             (*p).header.generation.set(0);
             (*p).header.traced.set(0);
             (*p).header.count.store(0, Ordering::Relaxed);
@@ -6368,9 +6062,7 @@ impl<V> Store<V> {
             let entry = unsafe { entry_ptr.as_ref() };
             match entry {
                 Entry::Free => return None,
-                Entry::Live(entry)
-                    if coil_simd::bytes::eq(entry.key.as_ref().data.as_bytes(), s.as_bytes()) =>
-                {
+                Entry::Live(entry) if coil_simd::bytes::eq(entry.key.as_ref().data.as_bytes(), s.as_bytes()) => {
                     return Some(entry.key);
                 }
                 _ => {}
@@ -6497,6 +6189,8 @@ struct EntryInner<V> {
     val: V,
 }
 
+
+
 #[path = "nursery.rs"]
 mod nursery;
 
@@ -6505,10 +6199,7 @@ mod region;
 
 #[path = "inline.rs"]
 mod inline;
-pub use inline::{
-    InlineObject, InlineShape, ProductSlots, StringAlloc, StringFree, inline_object,
-    layout_fingerprint, product_slots, string_alloc, string_free,
-};
+pub use inline::{InlineObject, InlineShape, ProductSlots, StringAlloc, StringFree, inline_object, product_slots, layout_fingerprint, string_alloc, string_free};
 
 #[path = "counting/mod.rs"]
 pub(crate) mod counting;
@@ -6530,13 +6221,7 @@ mod tests {
         use common::{WORD_BYTE, WORD_POINTER, WORD_SCALAR};
         let mut heap = thread_heap();
         let mut rows = vec![Box::<[u8]>::default(); 11];
-        rows[2] = Box::new([
-            WORD_POINTER,
-            WORD_BYTE,
-            WORD_SCALAR,
-            WORD_SCALAR,
-            WORD_POINTER,
-        ]);
+        rows[2] = Box::new([WORD_POINTER, WORD_BYTE, WORD_SCALAR, WORD_SCALAR, WORD_POINTER]);
         rows[4] = Box::new([WORD_POINTER; 8]);
         rows[6] = Box::new([WORD_POINTER; 9]);
         rows[8] = Box::new([WORD_POINTER, WORD_BYTE, 0, WORD_SCALAR, WORD_POINTER]);
@@ -6559,14 +6244,11 @@ mod tests {
 
     /// An instance of a class with no `drop` holding `slots`.
     fn cow_instance(heap: &mut Heap, slots: Vec<Value>) -> Object {
-        heap.alloc(ObjInstance::with_slots(5, slots), Object::Instance)
-            .0
+        heap.alloc(ObjInstance::with_slots(5, slots), Object::Instance).0
     }
 
     fn slot_of(heap: &Heap, obj: u64, i: usize) -> Value {
-        let Some(Object::Instance(gc)) = heap.find_object_by_addr(obj) else {
-            panic!("an instance")
-        };
+        let Some(Object::Instance(gc)) = heap.find_object_by_addr(obj) else { panic!("an instance") };
         gc.as_ref().slot(i).expect("a slot")
     }
 
@@ -6574,12 +6256,7 @@ mod tests {
     fn program_options_follow_empty_heaps_and_respect_host_limits() {
         let mut heap = thread_heap();
         heap.set_byte_cap(8000);
-        heap.set_memory_options(common::MemoryOptions {
-            capacity: 9000,
-            gc_threshold: 100,
-            growth_factor: 3,
-            max_depth: 4,
-        });
+        heap.set_memory_options(common::MemoryOptions { capacity: 9000, gc_threshold: 100, growth_factor: 3, max_depth: 4 });
         assert_eq!(heap.byte_cap(), 8000);
         let mut empty = heap.emptied();
         assert_eq!(empty.options, heap.options);
@@ -6595,30 +6272,12 @@ mod tests {
     /// Words at the edges of what `mem_slab::next_threshold` computes with:
     /// 32-bit halves, the sign bit Coil compares by, and saturation.
     const THRESHOLD_EDGES: [u64; 16] = [
-        0,
-        1,
-        2,
-        3,
-        4096,
-        1 << 20,
-        (1 << 31) + 7,
-        (1 << 32) - 1,
-        1 << 32,
-        (1 << 32) + 1,
-        1 << 62,
-        (1 << 63) - 1,
-        1 << 63,
-        u64::MAX / 3,
-        u64::MAX / 3 + 1,
-        u64::MAX,
+        0, 1, 2, 3, 4096, 1 << 20, (1 << 31) + 7, (1 << 32) - 1, 1 << 32, (1 << 32) + 1,
+        1 << 62, (1 << 63) - 1, 1 << 63, u64::MAX / 3, u64::MAX / 3 + 1, u64::MAX,
     ];
 
     fn threshold_options(growth_factor: u64, gc_threshold: u64) -> common::MemoryOptions {
-        common::MemoryOptions {
-            growth_factor,
-            gc_threshold,
-            ..Default::default()
-        }
+        common::MemoryOptions { growth_factor, gc_threshold, ..Default::default() }
     }
 
     /// The threshold after a collection, as Coil computes it, is what Rust
@@ -6626,10 +6285,7 @@ mod tests {
     /// the live bytes, the growth factor, the floor and the cap.
     #[test]
     fn the_coil_threshold_matches_the_rust_one() {
-        for strategy in [
-            common::MemoryStrategy::Counting,
-            common::MemoryStrategy::MarkSweep,
-        ] {
+        for strategy in [common::MemoryStrategy::Counting, common::MemoryStrategy::MarkSweep] {
             let mut heap = thread_heap();
             heap.set_memory(strategy);
             let held = heap.size();
@@ -6689,29 +6345,14 @@ mod tests {
         ];
         for (bytes, growth, floor, cap, expected) in cases {
             let options = threshold_options(growth, floor);
-            assert_eq!(
-                Heap::rust_threshold_for_test(bytes, options, cap),
-                expected,
-                "the oracle: {bytes} x {growth}"
-            );
-            for strategy in [
-                common::MemoryStrategy::Counting,
-                common::MemoryStrategy::MarkSweep,
-            ] {
+            assert_eq!(Heap::rust_threshold_for_test(bytes, options, cap), expected, "the oracle: {bytes} x {growth}");
+            for strategy in [common::MemoryStrategy::Counting, common::MemoryStrategy::MarkSweep] {
                 let mut heap = thread_heap();
                 heap.set_memory(strategy);
                 let held = heap.size();
                 heap.set_threshold_inputs_for_test(bytes, options, cap);
-                assert_eq!(
-                    heap.next_threshold(),
-                    expected,
-                    "{strategy:?}: {bytes} x {growth}, floor {floor}, cap {cap}"
-                );
-                heap.set_threshold_inputs_for_test(
-                    held,
-                    common::MemoryOptions::default(),
-                    usize::MAX,
-                );
+                assert_eq!(heap.next_threshold(), expected, "{strategy:?}: {bytes} x {growth}, floor {floor}, cap {cap}");
+                heap.set_threshold_inputs_for_test(held, common::MemoryOptions::default(), usize::MAX);
             }
         }
     }
@@ -6725,9 +6366,7 @@ mod tests {
         heap.set_class_word_kinds(std::sync::Arc::new(kinds));
         let a = cow_instance(&mut heap, vec![Value::from(0u64)]);
         let b = cow_instance(&mut heap, vec![Value::from(a.addr())]);
-        let Object::Instance(gc) = a else {
-            unreachable!()
-        };
+        let Object::Instance(gc) = a else { unreachable!() };
         gc.payload_mut().set_slot(0, Value::from(b.addr()));
         a.rc_set_count(1);
         b.rc_set_count(1);
@@ -6752,13 +6391,7 @@ mod tests {
     fn bootstrap_release_requires_both_slack_and_movement() {
         let due = |snapshot: [u64; 4]| {
             // SAFETY: a full four-word snapshot with a ten-byte slack.
-            unsafe {
-                crate::native::bootstrap::release_due(
-                    std::ptr::null(),
-                    snapshot.as_ptr() as u64,
-                    10,
-                )
-            }
+            unsafe { crate::native::bootstrap::release_due(std::ptr::null(), snapshot.as_ptr() as u64, 10) }
         };
         assert_eq!(due([30, 10, 0, 0]), 0);
         assert_eq!(due([31, 10, 21, 0]), 1);
@@ -6774,13 +6407,7 @@ mod tests {
             let span = [entries.as_ptr() as u64, len];
             // SAFETY: the prefix is within entries, and the compared
             // words are opaque queue identities.
-            let add = unsafe {
-                crate::native::bootstrap::cleanup_due(
-                    std::ptr::null(),
-                    span.as_ptr() as u64,
-                    candidate,
-                )
-            };
+            let add = unsafe { crate::native::bootstrap::cleanup_due(std::ptr::null(), span.as_ptr() as u64, candidate) };
             assert_eq!(add, expected);
         }
     }
@@ -6811,14 +6438,9 @@ mod tests {
         // The job's result: an array of strings, which the job owns,
         // dense enough to be taken over.
         let n = 4000;
-        let leaves: Vec<Value> = (0..n)
-            .map(|i| Value::from(job.alloc_string(format!("leaf {i}")).as_ptr() as *mut u8 as u64))
-            .collect();
+        let leaves: Vec<Value> = (0..n).map(|i| Value::from(job.alloc_string(format!("leaf {i}")).as_ptr() as *mut u8 as u64)).collect();
         let leaf = leaves[0];
-        let (arr, _) = job.alloc(
-            ObjArray::new(leaves).of_kind(common::WORD_POINTER),
-            Object::Array,
-        );
+        let (arr, _) = job.alloc(ObjArray::new(leaves).of_kind(common::WORD_POINTER), Object::Array);
         let root = Value::from(arr.addr());
         job.rc_retain(root);
         job.promote_young();
@@ -6827,19 +6449,12 @@ mod tests {
         let chunks = job.slab_chunk_count();
         joiner.absorb(job);
         assert!(joiner.owns_slot(root.bits()) && joiner.owns_slot(leaf.bits()));
-        assert_eq!(
-            super::super::published_owner(root.bits()),
-            Some(joiner.heap_id())
-        );
+        assert_eq!(super::super::published_owner(root.bits()), Some(joiner.heap_id()));
         assert!(joiner.slab_chunk_count() >= chunks);
         assert_eq!(joiner.live_object_count(), before + live);
         let root_obj = joiner.find_object_by_addr(root.bits()).expect("the result");
         assert!(!root_obj.is_xheap(), "not marked shared");
-        assert_eq!(
-            joiner.rc_drop(root),
-            n + 1,
-            "the result and its strings are freed here"
-        );
+        assert_eq!(joiner.rc_drop(root), n + 1, "the result and its strings are freed here");
         assert_eq!(joiner.live_object_count(), before + live - n - 1);
         // The joiner allocates into what it took over.
         let again = joiner.alloc_string("again".to_string());
@@ -6862,11 +6477,7 @@ mod tests {
     fn a_job_heap_with_shared_objects_is_not_taken_over() {
         let mut job = thread_heap();
         let s = job.alloc_string("shared".to_string());
-        let (o, _) = (
-            job.find_object_by_addr(s.as_ptr() as *mut u8 as u64)
-                .unwrap(),
-            (),
-        );
+        let (o, _) = (job.find_object_by_addr(s.as_ptr() as *mut u8 as u64).unwrap(), ());
         o.set_xheap();
         job.xlive_add(1);
         assert!(!job.adoptable());
@@ -6893,9 +6504,7 @@ mod tests {
             *base.add(s.len_at as usize).cast::<usize>() = len + 1;
             *base.add(s.refs_at as usize) = 1;
         }
-        let Some(Object::Array(gc)) = heap.find_object_by_addr(a.addr()) else {
-            panic!("an array")
-        };
+        let Some(Object::Array(gc)) = heap.find_object_by_addr(a.addr()) else { panic!("an array") };
         let arr = gc.as_ref();
         assert_eq!((arr.len(), arr.get(1).map(|v| v.as_int())), (2, Some(8)));
         assert!(arr.may_hold_refs());
@@ -6919,9 +6528,7 @@ mod tests {
             *ptr.add(len) = 200;
             *base.add(s.bytes_len_at as usize).cast::<usize>() = len + 1;
         }
-        let Some(Object::Array(gc)) = heap.find_object_by_addr(a.addr()) else {
-            panic!("an array")
-        };
+        let Some(Object::Array(gc)) = heap.find_object_by_addr(a.addr()) else { panic!("an array") };
         let arr = gc.as_ref();
         assert_eq!((arr.len(), arr.get(1).map(|v| v.as_int())), (2, Some(200)));
     }
@@ -6934,18 +6541,11 @@ mod tests {
         assert!(a.is_shared());
         let b = cow_instance(&mut heap, vec![Value::from(2i64)]);
         b.set_pinned(true);
-        let CowShare::Copied(copy) = heap.cow_share(Value::from(b.addr())) else {
-            panic!("a pinned object is copied")
-        };
+        let CowShare::Copied(copy) = heap.cow_share(Value::from(b.addr())) else { panic!("a pinned object is copied") };
         assert_ne!(copy.heap_addr(), b.addr());
         assert!(!b.is_shared(), "a pinned object is never shared");
-        let c = heap
-            .find_object_by_addr(copy.heap_addr())
-            .expect("the copy");
-        assert!(
-            !c.is_pinned() && !c.is_shared(),
-            "the copy is the new name's own"
-        );
+        let c = heap.find_object_by_addr(copy.heap_addr()).expect("the copy");
+        assert!(!c.is_pinned() && !c.is_shared(), "the copy is the new name's own");
         assert_eq!(slot_of(&heap, copy.heap_addr(), 0).as_int(), 2);
         // Not a class instance or an array: left alone.
         let (s, _) = heap.alloc(ObjString::from("x"), Object::String);
@@ -6961,59 +6561,28 @@ mod tests {
         let (plain_child, _) = heap.alloc(ObjArray::new(vec![Value::from(4i64)]), Object::Array);
         let grand = cow_instance(&mut heap, vec![Value::from(9i64)]);
         grand.set_pinned(true);
-        let (pinned_arr, _) = heap.alloc(
-            ObjArray::new(vec![Value::from(grand.addr()), Value::from(grand.addr())]),
-            Object::Array,
-        );
+        let (pinned_arr, _) = heap.alloc(ObjArray::new(vec![Value::from(grand.addr()), Value::from(grand.addr())]), Object::Array);
         pinned_arr.set_pinned(true);
-        let root = cow_instance(
-            &mut heap,
-            vec![
-                Value::from(pinned_child.addr()),
-                Value::from(plain_child.addr()),
-                Value::from(pinned_arr.addr()),
-            ],
-        );
+        let root = cow_instance(&mut heap, vec![Value::from(pinned_child.addr()), Value::from(plain_child.addr()), Value::from(pinned_arr.addr())]);
         root.set_pinned(true);
-        let CowShare::Copied(copy) = heap.cow_share(Value::from(root.addr())) else {
-            panic!("copied")
-        };
+        let CowShare::Copied(copy) = heap.cow_share(Value::from(root.addr())) else { panic!("copied") };
         let copy = copy.heap_addr();
         let c0 = slot_of(&heap, copy, 0).heap_addr();
-        assert_ne!(
-            c0,
-            pinned_child.addr(),
-            "a pinned child is copied for the copy"
-        );
+        assert_ne!(c0, pinned_child.addr(), "a pinned child is copied for the copy");
         assert_eq!(slot_of(&heap, c0, 0).as_int(), 3);
-        assert_eq!(
-            slot_of(&heap, copy, 1).heap_addr(),
-            plain_child.addr(),
-            "an unpinned child is held by both"
-        );
+        assert_eq!(slot_of(&heap, copy, 1).heap_addr(), plain_child.addr(), "an unpinned child is held by both");
         assert!(plain_child.is_shared());
         let arr = slot_of(&heap, copy, 2).heap_addr();
         assert_ne!(arr, pinned_arr.addr());
-        let Some(Object::Array(a)) = heap.find_object_by_addr(arr) else {
-            panic!("an array")
-        };
-        let (g0, g1) = (
-            a.as_ref().get(0).expect("0").heap_addr(),
-            a.as_ref().get(1).expect("1").heap_addr(),
-        );
+        let Some(Object::Array(a)) = heap.find_object_by_addr(arr) else { panic!("an array") };
+        let (g0, g1) = (a.as_ref().get(0).expect("0").heap_addr(), a.as_ref().get(1).expect("1").heap_addr());
         assert_ne!(g0, grand.addr(), "pinned through a pinned array");
         assert_eq!(g0, g1, "an object held twice is copied once");
         for o in [root, pinned_child, pinned_arr, grand] {
-            assert!(
-                o.is_pinned() && !o.is_shared(),
-                "the originals stay pinned and unshared"
-            );
+            assert!(o.is_pinned() && !o.is_shared(), "the originals stay pinned and unshared");
         }
         // The originals still hold the originals.
-        assert_eq!(
-            slot_of(&heap, root.addr(), 0).heap_addr(),
-            pinned_child.addr()
-        );
+        assert_eq!(slot_of(&heap, root.addr(), 0).heap_addr(), pinned_child.addr());
     }
 
     #[test]
@@ -7024,28 +6593,11 @@ mod tests {
         let pinned_child = cow_instance(&mut heap, vec![Value::from(3i64)]);
         pinned_child.set_pinned(true);
         let plain_child = cow_instance(&mut heap, vec![Value::from(4i64)]);
-        let root = cow_instance(
-            &mut heap,
-            vec![
-                Value::from(pinned_child.addr()),
-                Value::from(plain_child.addr()),
-            ],
-        );
-        assert_eq!(
-            heap.cow_unique(Value::from(root.addr())),
-            None,
-            "not shared: written in place"
-        );
+        let root = cow_instance(&mut heap, vec![Value::from(pinned_child.addr()), Value::from(plain_child.addr())]);
+        assert_eq!(heap.cow_unique(Value::from(root.addr())), None, "not shared: written in place");
         assert_eq!(heap.cow_share(Value::from(root.addr())), CowShare::Marked);
-        let copy = heap
-            .cow_unique(Value::from(root.addr()))
-            .expect("a copy")
-            .heap_addr();
-        assert_ne!(
-            slot_of(&heap, copy, 0).heap_addr(),
-            pinned_child.addr(),
-            "the copy gets its own pinned child"
-        );
+        let copy = heap.cow_unique(Value::from(root.addr())).expect("a copy").heap_addr();
+        assert_ne!(slot_of(&heap, copy, 0).heap_addr(), pinned_child.addr(), "the copy gets its own pinned child");
         assert!(!pinned_child.is_shared());
         assert_eq!(slot_of(&heap, copy, 1).heap_addr(), plain_child.addr());
         assert!(plain_child.is_shared());
@@ -7108,10 +6660,7 @@ mod tests {
                 assert_eq!(bytes.capacity(), target.max(8));
                 assert_eq!(single.capacity(), target.max(4));
                 assert_eq!(wide.capacity(), target.max(4));
-                assert_eq!(
-                    (bytes.len(), single.len(), wide.len()),
-                    (start, start, start)
-                );
+                assert_eq!((bytes.len(), single.len(), wide.len()), (start, start, start));
             }
         }
         let mut lanes = ObjArray::from_lanes(vec![Value::default(); 6], 3, 0);
@@ -7124,7 +6673,13 @@ mod tests {
     fn enum_payload_inlines_upto_cap_and_spills_above() {
         assert!(EnumPayload::empty().is_inline());
         assert!(EnumPayload::one(Value::from(1i64)).is_inline());
-        assert!(EnumPayload::two(Value::from(1i64), Value::from(2i64),).is_inline());
+        assert!(
+            EnumPayload::two(
+                Value::from(1i64),
+                Value::from(2i64),
+            )
+            .is_inline()
+        );
         let four: Vec<Value> = (0..ENUM_INLINE_ARITY as i64).map(Value::from).collect();
         assert!(EnumPayload::from_vec(four).is_inline());
         let spilled =
@@ -7148,7 +6703,10 @@ mod tests {
         assert!(!spilled.slots_are_inline());
         assert_eq!(spilled.slot_len(), INSTANCE_INLINE_FIELDS + 1);
 
-        let from_vec = ObjInstance::with_slots(2, vec![Value::from(1i64), Value::from(2i64)]);
+        let from_vec = ObjInstance::with_slots(
+            2,
+            vec![Value::from(1i64), Value::from(2i64)],
+        );
         assert!(from_vec.slots_are_inline());
         assert_eq!(from_vec.slot(1).map(|v| v.as_int()), Some(2));
     }
@@ -7158,10 +6716,7 @@ mod tests {
         let mut heap = Heap::default();
         let before = heap.size();
         let long = "a string too long to sit inline in the object itself";
-        let objs: Vec<Object> = [ObjString::from("hi"), ObjString::from(long)]
-            .into_iter()
-            .map(|s| heap.alloc(s, Object::String).0)
-            .collect();
+        let objs: Vec<Object> = [ObjString::from("hi"), ObjString::from(long)].into_iter().map(|s| heap.alloc(s, Object::String).0).collect();
         let (arr, _) = heap.alloc(ObjArray::new(vec![Value::from(1i64); 9]), Object::Array);
         assert!(heap.size() > before);
         for o in objs.into_iter().chain([arr]) {
@@ -7197,24 +6752,13 @@ mod tests {
         let accounted = second.accounted_bytes() as u32;
         let (a, _) = heap.alloc(ObjString::from_data(first), Object::String);
         let (b, _) = heap.alloc(ObjString::from_data(second), Object::String);
-        assert_eq!(
-            (byte(a, sf.tag_at), byte(b, sf.tag_at)),
-            (sf.shared_tag, sf.shared_tag)
-        );
-        let word = |o: Object, at: u32| unsafe {
-            ((o.addr() + u64::from(at)) as *const u64).read_unaligned()
-        };
+        assert_eq!((byte(a, sf.tag_at), byte(b, sf.tag_at)), (sf.shared_tag, sf.shared_tag));
+        let word = |o: Object, at: u32| unsafe { ((o.addr() + u64::from(at)) as *const u64).read_unaligned() };
         let buf = word(a, sf.buf_at);
         assert_eq!(word(b, sf.buf_at), buf);
         // SAFETY: the buffer both views hold.
-        assert_eq!(
-            unsafe { ((buf + u64::from(sf.refs_at)) as *const usize).read() },
-            2
-        );
-        assert_eq!(
-            unsafe { ((b.addr() + u64::from(sf.accounted_at)) as *const u32).read() },
-            accounted
-        );
+        assert_eq!(unsafe { ((buf + u64::from(sf.refs_at)) as *const usize).read() }, 2);
+        assert_eq!(unsafe { ((b.addr() + u64::from(sf.accounted_at)) as *const u32).read() }, accounted);
         for o in [short, a, b] {
             // SAFETY: nothing names them.
             unsafe { heap.dealloc(o) };
@@ -7231,16 +6775,10 @@ mod tests {
         assert_eq!(owner.publish(), id, "publish is idempotent");
         // Objects in chunks mapped after publishing are found too: enough
         // strings to map more chunks than the first.
-        let late: Vec<u64> = (0..5000)
-            .map(|i| owner.alloc_string(format!("late {i}")).as_ptr() as u64)
-            .collect();
+        let late: Vec<u64> = (0..5000).map(|i| owner.alloc_string(format!("late {i}")).as_ptr() as u64).collect();
         let early = early.as_ptr() as u64;
         assert_eq!(super::super::published_owner(early), Some(id));
-        assert_eq!(
-            super::super::published_owner(early + 1),
-            None,
-            "not a slot origin"
-        );
+        assert_eq!(super::super::published_owner(early + 1), None, "not a slot origin");
         let readers: Vec<_> = (0..4)
             .map(|_| {
                 let words = late.clone();
@@ -7248,12 +6786,7 @@ mod tests {
                     let local = Heap::default();
                     assert_eq!(super::super::published_owner(words[0]), Some(id));
                     let a = local.str_at(early).map(|s| s.as_ref().data.len());
-                    let n = words
-                        .iter()
-                        .filter(|&&w| {
-                            matches!(local.find_object_by_addr(w), Some(Object::String(_)))
-                        })
-                        .count();
+                    let n = words.iter().filter(|&&w| matches!(local.find_object_by_addr(w), Some(Object::String(_)))).count();
                     (a, n)
                 })
             })
@@ -7412,17 +6945,10 @@ mod tests {
             ObjArray::new(vec![Value::from(s.addr()), Value::from(7i64)]),
             Object::Array,
         );
-        let (en, _) = heap.alloc(
-            ObjEnum::new(0, EnumPayload::one(Value::from(s.addr()))),
-            Object::Enum,
-        );
+        let (en, _) = heap.alloc(ObjEnum::new(0, EnumPayload::one(Value::from(s.addr()))), Object::Enum);
         let mut seen = Vec::new();
         arr.for_each_reference(&heap, &mut |a, precise| seen.push((a, precise)));
-        assert_eq!(
-            seen,
-            vec![(s.addr(), false)],
-            "immediate 7 is not a reference"
-        );
+        assert_eq!(seen, vec![(s.addr(), false)], "immediate 7 is not a reference");
         seen.clear();
         en.for_each_reference(&heap, &mut |a, precise| seen.push((a, precise)));
         assert_eq!(seen, vec![(s.addr(), false)]);
@@ -7432,7 +6958,10 @@ mod tests {
     fn cstr_from_addr_string_hit_and_type_miss() {
         let mut heap = Heap::default();
         let (s_obj, _) = heap.alloc(ObjString::from("coil"), Object::String);
-        let (arr_obj, _) = heap.alloc(ObjArray::new(vec![Value::from(1i64)]), Object::Array);
+        let (arr_obj, _) = heap.alloc(
+            ObjArray::new(vec![Value::from(1i64)]),
+            Object::Array,
+        );
 
         let ptr = heap
             .cstr_from_addr(s_obj.addr())
@@ -7501,51 +7030,30 @@ mod tests {
         heap.register_finalizer_type(7);
         let keep = |_: u64| false;
         let (plain, _) = heap.alloc(ObjInstance::with_type_id_and_fields(8, 1), Object::Instance);
-        assert_eq!(
-            heap.free_early(Value::from(plain.addr()), false, false, &keep),
-            1
-        );
+        assert_eq!(heap.free_early(Value::from(plain.addr()), false, false, &keep), 1);
         assert!(heap.find_object_by_addr(plain.addr()).is_none());
 
-        let (tagged, tagged_gc) = heap.alloc(
-            ObjEnum::new(1, EnumPayload::one(Value::from(1i64))),
-            Object::Enum,
-        );
+        let (tagged, tagged_gc) = heap.alloc(ObjEnum::new(1, EnumPayload::one(Value::from(1i64))), Object::Enum);
         tagged_gc.payload_mut().type_id = 9;
-        assert_eq!(
-            heap.free_early(Value::from(tagged.addr()), true, false, &keep),
-            1
-        );
+        assert_eq!(heap.free_early(Value::from(tagged.addr()), true, false, &keep), 1);
 
         let (dropped, _) = heap.alloc(ObjInstance::with_type_id_and_fields(7, 1), Object::Instance);
-        assert_eq!(
-            heap.free_early(Value::from(dropped.addr()), true, false, &keep),
-            0
-        );
+        assert_eq!(heap.free_early(Value::from(dropped.addr()), true, false, &keep), 0);
         assert!(heap.find_object_by_addr(dropped.addr()).is_some());
 
         // A parent reaching a `drop` object keeps both: the `drop` runs
         // later and may read what the walk would free.
-        let (child, child_gc) = heap.alloc(
-            ObjEnum::new(0, EnumPayload::one(Value::from(2i64))),
-            Object::Enum,
-        );
+        let (child, child_gc) = heap.alloc(ObjEnum::new(0, EnumPayload::one(Value::from(2i64))), Object::Enum);
         child_gc.payload_mut().type_id = 7;
         heap.note_enum_type(child, 7);
         let mut kinds: Vec<Box<[u8]>> = vec![Box::new([]); common::type_kinds_index(10) + 1];
         kinds[common::type_kinds_index(10)] = Box::new([common::WORD_POINTER]);
         heap.set_class_word_kinds(std::sync::Arc::new(kinds));
-        let (parent, _) = heap.alloc(
-            ObjInstance::with_slots(10, vec![Value::from(child.addr())]),
-            Object::Instance,
-        );
+        let (parent, _) = heap.alloc(ObjInstance::with_slots(10, vec![Value::from(child.addr())]), Object::Instance);
         let mut seen = Vec::new();
         parent.for_each_reference(&heap, &mut |a, precise| seen.push((a, precise)));
         assert_eq!(seen, vec![(child.addr(), true)]);
-        assert_eq!(
-            heap.free_early(Value::from(parent.addr()), true, false, &keep),
-            0
-        );
+        assert_eq!(heap.free_early(Value::from(parent.addr()), true, false, &keep), 0);
         for obj in [parent, child] {
             assert!(heap.find_object_by_addr(obj.addr()).is_some());
         }
@@ -7559,33 +7067,14 @@ mod tests {
         heap.register_finalizer_type(7);
         let keep = |_: u64| false;
         let (late, _) = heap.alloc(ObjInstance::with_type_id_and_fields(7, 1), Object::Instance);
-        assert!(
-            heap.early_drops(Value::from(late.addr()), false, &keep)
-                .is_none(),
-            "not an early drop type"
-        );
+        assert!(heap.early_drops(Value::from(late.addr()), false, &keep).is_none(), "not an early drop type");
         heap.register_early_drop_type(7);
-        let drops = heap
-            .early_drops(Value::from(late.addr()), false, &keep)
-            .expect("listed");
-        assert_eq!(
-            drops.iter().map(|o| o.addr()).collect::<Vec<_>>(),
-            vec![late.addr()]
-        );
-        assert_eq!(
-            heap.free_early(Value::from(late.addr()), false, false, &keep),
-            0,
-            "its drop has not run"
-        );
+        let drops = heap.early_drops(Value::from(late.addr()), false, &keep).expect("listed");
+        assert_eq!(drops.iter().map(|o| o.addr()).collect::<Vec<_>>(), vec![late.addr()]);
+        assert_eq!(heap.free_early(Value::from(late.addr()), false, false, &keep), 0, "its drop has not run");
         late.claim_finalizer();
-        assert!(
-            heap.early_drops(Value::from(late.addr()), false, &keep)
-                .is_some_and(|d| d.is_empty())
-        );
-        assert_eq!(
-            heap.free_early(Value::from(late.addr()), false, false, &keep),
-            1
-        );
+        assert!(heap.early_drops(Value::from(late.addr()), false, &keep).is_some_and(|d| d.is_empty()));
+        assert_eq!(heap.free_early(Value::from(late.addr()), false, false, &keep), 1);
     }
 
     /// `alloc_string` skips the intern table; `intern_ref` later resolves it
@@ -7600,11 +7089,7 @@ mod tests {
         assert!(Gc::ptr_eq(heap.intern_ref(runtime), lit));
 
         let fresh = heap.alloc_string("only-runtime".to_owned());
-        assert!(
-            heap.strings
-                .find("only-runtime", ObjString::hash("only-runtime"))
-                .is_none()
-        );
+        assert!(heap.strings.find("only-runtime", ObjString::hash("only-runtime")).is_none());
         assert!(Gc::ptr_eq(heap.intern_ref(fresh), fresh));
     }
 
@@ -7677,23 +7162,13 @@ mod tests {
 
     #[test]
     fn f32_stamp_packs_singles_and_reads_back_the_same_words() {
-        let vals = [
-            0.0,
-            -0.0,
-            1.5,
-            f64::from(0.1f32),
-            f64::INFINITY,
-            f64::from(f32::MAX),
-        ];
+        let vals = [0.0, -0.0, 1.5, f64::from(0.1f32), f64::INFINITY, f64::from(f32::MAX)];
         let mut a = ObjArray::new(doubles(&vals));
         a.set_elem_kind(common::WORD_F32);
         assert!(a.is_singles());
         assert_eq!(a.storage_bytes(), a.capacity() * 4);
         let back: Vec<u64> = a.iter().map(|v| v.bits()).collect();
-        assert_eq!(
-            back,
-            doubles(&vals).iter().map(|v| v.bits()).collect::<Vec<_>>()
-        );
+        assert_eq!(back, doubles(&vals).iter().map(|v| v.bits()).collect::<Vec<_>>());
         assert!(a.read_indexed(6, false).is_none());
         assert!(!a.may_hold_refs() && a.holds_no_refs());
         assert_eq!(a.elem_kind(), common::WORD_SCALAR);
@@ -7847,9 +7322,7 @@ mod tests {
         let mut a = ObjArray::new(words(&[0]));
         a.set_elem_kind(common::WORD_POINTER);
         assert_eq!(a.copy().elem_kind(), common::WORD_POINTER);
-        assert_eq!(
-            ObjArray::new(words(&[0])).copy().elem_kind(),
-            common::WORD_UNKNOWN
-        );
+        assert_eq!(ObjArray::new(words(&[0])).copy().elem_kind(), common::WORD_UNKNOWN);
     }
+
 }

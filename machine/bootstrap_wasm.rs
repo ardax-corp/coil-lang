@@ -20,22 +20,12 @@ fn string(dst: &mut Vec<u8>, s: &str) {
 // have no program strategy index. Keep the object and archive in sync.
 fn bootstrap_symbols() -> impl Iterator<Item = String> {
     crate::bootstrap_hooks()
-        .map(|name| {
-            format!(
-                "coil_bootstrap_{}",
-                name.strip_prefix("mem_slab::").unwrap()
-            )
-        })
+        .map(|name| format!("coil_bootstrap_{}", name.strip_prefix("mem_slab::").unwrap()))
         .chain(PRIVATE_PLANS.map(|name| format!("coil_bootstrap_rc_{name}")))
         .chain(IO_REACTOR_HOOKS.map(|name| format!("coil_bootstrap_io_reactor_{name}")))
 }
 
-pub fn emit(
-    hooks: &[&MirFunc],
-    plans: &[&MirFunc],
-    io_reactor: &[&MirFunc],
-    out: &std::path::Path,
-) {
+pub fn emit(hooks: &[&MirFunc], plans: &[&MirFunc], io_reactor: &[&MirFunc], out: &std::path::Path) {
     assert_eq!(hooks.len(), crate::bootstrap_hooks().count());
     assert_eq!(plans.len(), PRIVATE_PLANS.len());
     assert_eq!(io_reactor.len(), IO_REACTOR_HOOKS.len());

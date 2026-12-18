@@ -126,11 +126,8 @@ pub fn host_gc_set_auto_collect(heap: &mut Heap, args: &[Value]) -> Value {
 }
 
 /// [`host_gc_set_auto_collect`], wired after `hash_combine` (archive 8.42).
-pub const GC_AUTO_COLLECT_WIRING: &[(&str, usize, crate::HostValueFn)] = &[(
-    common::GC_SET_AUTO_COLLECT_NATIVE,
-    1,
-    host_gc_set_auto_collect,
-)];
+pub const GC_AUTO_COLLECT_WIRING: &[(&str, usize, crate::HostValueFn)] =
+    &[(common::GC_SET_AUTO_COLLECT_NATIVE, 1, host_gc_set_auto_collect)];
 
 /// Registry name for `gc::collect`. HostInvoke runs a full collect via
 /// [`crate::HostOp::Collect`], not a heap-only stub.
@@ -164,7 +161,9 @@ mod tests {
 
     fn option_payload(heap: &Heap, opt: Value) -> Option<Value> {
         match heap.find_object_by_addr(opt.bits()) {
-            Some(Object::Enum(gc)) if gc.as_ref().tag == 1 => Some(gc.as_ref().payload[0]),
+            Some(Object::Enum(gc)) if gc.as_ref().tag == 1 => {
+                Some(gc.as_ref().payload[0])
+            }
             Some(Object::Enum(gc)) if gc.as_ref().tag == 0 => None,
             _ => panic!("expected Option"),
         }
@@ -256,10 +255,8 @@ mod tests {
         assert_eq!(register.host_op(), HostOp::RegisterFinalizer);
         let mut heap = Heap::default();
         assert!(collect.invoke(&mut heap, &[]).is_err());
-        assert!(
-            register
-                .invoke(&mut heap, &[Value::from(0i64), Value::from(0i64)])
-                .is_err()
-        );
+        assert!(register
+            .invoke(&mut heap, &[Value::from(0i64), Value::from(0i64)])
+            .is_err());
     }
 }

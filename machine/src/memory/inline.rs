@@ -22,20 +22,12 @@ pub enum InlineShape {
     /// `ALLOC_ENUM` of a variant (a tuple: [`common::PRODUCT_TAG`]) with
     /// `n` payload words (1 to [`ENUM_INLINE_ARITY`]), `kinds` their packed
     /// word kinds.
-    Enum {
-        tag: u32,
-        kinds: common::PackedKinds,
-        n: u8,
-    },
+    Enum { tag: u32, kinds: common::PackedKinds, n: u8 },
     /// `ALLOC_OBJECT` of a class with `n` fields (1 to
     /// [`INSTANCE_INLINE_FIELDS`]); its fields stay zero until stored.
     /// `kinds`: its own kinds of the slots its row leaves unknown
     /// (`ObjInstance::own_kinds`).
-    Instance {
-        type_id: u32,
-        kinds: common::PackedKinds,
-        n: u8,
-    },
+    Instance { type_id: u32, kinds: common::PackedKinds, n: u8 },
 }
 
 /// How to allocate one [`InlineShape`] inline.
@@ -61,12 +53,7 @@ pub struct InlineObject {
 /// The nursery classes of the inline shapes, made first in every heap so
 /// their cursor indexes are the same in every build.
 fn inline_layouts() -> [Layout; 4] {
-    [
-        Layout::new::<GcData<ObjEnum>>(),
-        Layout::new::<GcData<ObjInstance>>(),
-        Layout::new::<GcData<ObjString>>(),
-        ObjInstance::wide_layout(),
-    ]
+    [Layout::new::<GcData<ObjEnum>>(), Layout::new::<GcData<ObjInstance>>(), Layout::new::<GcData<ObjString>>(), ObjInstance::wide_layout()]
 }
 
 /// Make the inline shapes' nursery classes (a new heap, first); the
@@ -81,13 +68,8 @@ pub(super) fn make_inline_classes(slab: &mut Slab) -> [usize; 4] {
 fn inline_class_indices() -> [usize; 4] {
     let keys = inline_layouts().map(Slab::class_of);
     std::array::from_fn(|i| {
-        let first = keys
-            .iter()
-            .position(|k| *k == keys[i])
-            .expect("its own key");
-        (0..first)
-            .filter(|&j| keys[..j].iter().all(|k| *k != keys[j]))
-            .count()
+        let first = keys.iter().position(|k| *k == keys[i]).expect("its own key");
+        (0..first).filter(|&j| keys[..j].iter().all(|k| *k != keys[j])).count()
     })
 }
 
@@ -104,25 +86,13 @@ fn payload_probe(p: &EnumPayload) -> (u8, usize, usize, usize, [u64; ENUM_INLINE
     };
     // SAFETY: `repr(u8)`: the discriminant is the first byte.
     let tag = unsafe { *std::ptr::from_ref(&p.inner).cast::<u8>() };
-    (
-        tag,
-        off(p, len),
-        off(p, kinds),
-        off(p, slots),
-        slots.map(|v| v.bits()),
-    )
+    (tag, off(p, len), off(p, kinds), off(p, slots), slots.map(|v| v.bits()))
 }
 
 /// A spill's discriminant byte and the offsets of its pointer, length,
 /// capacity and kinds, probed from `p`.
 fn spill_probe(p: &EnumPayload) -> (u8, usize, usize, usize, usize) {
-    let EnumPayloadInner::Spill {
-        ptr,
-        len,
-        cap,
-        kinds,
-    } = &p.inner
-    else {
+    let EnumPayloadInner::Spill { ptr, len, cap, kinds } = &p.inner else {
         unreachable!("a wide payload spills");
     };
     // SAFETY: `repr(u8)`: the discriminant is the first byte.
@@ -143,11 +113,7 @@ fn put_header(img: &mut [u8], kind: u8) {
 }
 
 fn words(img: &[u8]) -> Vec<u64> {
-    img.as_chunks::<8>()
-        .0
-        .iter()
-        .map(|w| u64::from_le_bytes(*w))
-        .collect()
+    img.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w)).collect()
 }
 
 /// How to allocate `shape` inline; `None` when it does not fit inline (a
@@ -162,20 +128,13 @@ pub fn inline_object(shape: InlineShape) -> Option<InlineObject> {
             if n == 0 || n > ENUM_INLINE_ARITY {
                 return None;
             }
-            let obj = ObjEnum::new(
-                tag,
-                EnumPayload::from_slice(&placeholder[..n]).with_kinds(kinds),
-            );
+            let obj = ObjEnum::new(tag, EnumPayload::from_slice(&placeholder[..n]).with_kinds(kinds));
             let layout = Layout::new::<GcData<ObjEnum>>();
             let data = std::mem::offset_of!(GcData<ObjEnum>, data);
             let mut img = vec![0u8; layout.size()];
             put_header(&mut img, KIND_ENUM);
             put(&mut img, data + off(&obj, &obj.tag), &obj.tag.to_le_bytes());
-            put(
-                &mut img,
-                data + off(&obj, &obj.type_id),
-                &obj.type_id.to_le_bytes(),
-            );
+            put(&mut img, data + off(&obj, &obj.type_id), &obj.type_id.to_le_bytes());
             let base = data + off(&obj, &obj.payload);
             let (d, len, k, slots, words) = payload_probe(&obj.payload);
             put(&mut img, base, &[d]);
@@ -184,14 +143,7 @@ pub fn inline_object(shape: InlineShape) -> Option<InlineObject> {
             for (i, w) in words.iter().enumerate() {
                 put(&mut img, base + slots + i * 8, &w.to_le_bytes());
             }
-            (
-                classes[0],
-                layout,
-                data,
-                PACED_HEADER_BYTES + obj.size(),
-                img,
-                base + slots,
-            )
+            (classes[0], layout, data, PACED_HEADER_BYTES + obj.size(), img, base + slots)
         }
         InlineShape::Instance { type_id, kinds, n } if usize::from(n) > INSTANCE_INLINE_FIELDS => {
             if type_id == 0 || usize::from(n) > INSTANCE_WIDE_FIELDS {
@@ -199,18 +151,13 @@ pub fn inline_object(shape: InlineShape) -> Option<InlineObject> {
             }
             // A wide instance: its words in its slot's tail, the spill's
             // pointer naming them (written as it is allocated).
-            let obj =
-                ObjInstance::with_type_id_and_fields(type_id, usize::from(n)).with_own_kinds(kinds);
+            let obj = ObjInstance::with_type_id_and_fields(type_id, usize::from(n)).with_own_kinds(kinds);
             let layout = ObjInstance::wide_layout();
             let data = std::mem::offset_of!(GcData<ObjInstance>, data);
             let tail = std::mem::size_of::<GcData<ObjInstance>>();
             let mut img = vec![0u8; layout.size()];
             put_header(&mut img, KIND_INSTANCE);
-            put(
-                &mut img,
-                data + off(&obj, &obj.type_id),
-                &obj.type_id.to_le_bytes(),
-            );
+            put(&mut img, data + off(&obj, &obj.type_id), &obj.type_id.to_le_bytes());
             let base = data + off(&obj, &obj.storage);
             let (d, ptr, len, cap, k) = spill_probe(&obj.storage);
             put(&mut img, base, &[d]);
@@ -218,9 +165,7 @@ pub fn inline_object(shape: InlineShape) -> Option<InlineObject> {
             put(&mut img, base + cap, &0usize.to_le_bytes());
             put(&mut img, base + k, &kinds.to_le_bytes());
             debug_assert!((base + ptr).is_multiple_of(8) && tail.is_multiple_of(8));
-            let size = PACED_HEADER_BYTES
-                + std::mem::size_of::<ObjInstance>()
-                + INSTANCE_WIDE_FIELDS * std::mem::size_of::<Value>();
+            let size = PACED_HEADER_BYTES + std::mem::size_of::<ObjInstance>() + INSTANCE_WIDE_FIELDS * std::mem::size_of::<Value>();
             return Some(InlineObject {
                 class: classes[3] as u32,
                 slot: layout.size() as u32,
@@ -234,17 +179,12 @@ pub fn inline_object(shape: InlineShape) -> Option<InlineObject> {
             if type_id == 0 || n == 0 {
                 return None;
             }
-            let obj =
-                ObjInstance::with_type_id_and_fields(type_id, usize::from(n)).with_own_kinds(kinds);
+            let obj = ObjInstance::with_type_id_and_fields(type_id, usize::from(n)).with_own_kinds(kinds);
             let layout = Layout::new::<GcData<ObjInstance>>();
             let data = std::mem::offset_of!(GcData<ObjInstance>, data);
             let mut img = vec![0u8; layout.size()];
             put_header(&mut img, KIND_INSTANCE);
-            put(
-                &mut img,
-                data + off(&obj, &obj.type_id),
-                &obj.type_id.to_le_bytes(),
-            );
+            put(&mut img, data + off(&obj, &obj.type_id), &obj.type_id.to_le_bytes());
             let base = data + off(&obj, &obj.storage);
             let (d, len, k, slots, words) = payload_probe(&obj.storage);
             put(&mut img, base, &[d]);
@@ -253,19 +193,10 @@ pub fn inline_object(shape: InlineShape) -> Option<InlineObject> {
             for (i, w) in words.iter().enumerate() {
                 put(&mut img, base + slots + i * 8, &w.to_le_bytes());
             }
-            (
-                classes[1],
-                layout,
-                data,
-                PACED_HEADER_BYTES + obj.size(),
-                img,
-                base + slots,
-            )
+            (classes[1], layout, data, PACED_HEADER_BYTES + obj.size(), img, base + slots)
         }
     };
-    debug_assert!(
-        data % 8 == 0 && words_at % 8 == 0 && layout.size() % 8 == 0 && layout.align() <= 8
-    );
+    debug_assert!(data % 8 == 0 && words_at % 8 == 0 && layout.size() % 8 == 0 && layout.align() <= 8);
     Some(InlineObject {
         class: class as u32,
         slot: layout.size() as u32,
@@ -313,11 +244,7 @@ pub fn product_slots() -> ProductSlots {
     let storage = data + off(&inline, &inline.storage);
     let variant = ObjEnum::new(7, EnumPayload::one(Value::default()));
     let enum_data = std::mem::offset_of!(GcData<ObjEnum>, data);
-    assert_eq!(
-        enum_data + off(&variant, &variant.payload),
-        storage,
-        "an enum's payload and an instance's fields share an offset"
-    );
+    assert_eq!(enum_data + off(&variant, &variant.payload), storage, "an enum's payload and an instance's fields share an offset");
     // SAFETY: `repr(u8)`: the discriminant is the first byte.
     let tag = |s: &EnumPayload| unsafe { *std::ptr::from_ref(&s.inner).cast::<u8>() };
     let (inline_tag, len, _, slots, _) = payload_probe(&inline.storage);
@@ -394,11 +321,7 @@ fn probe_string_free() -> StringFree {
     debug_assert!(matches!(obj.data, crate::StrData::Inline { .. }));
     let probe = GcHeader::new();
     let at = |f: *const u8| 8 * (f as usize - std::ptr::from_ref(&probe) as usize);
-    let (kind, flags, generation) = (
-        at(probe.kind.as_ptr()),
-        at(probe.flags.as_ptr()),
-        at(probe.generation.as_ptr()),
-    );
+    let (kind, flags, generation) = (at(probe.kind.as_ptr()), at(probe.flags.as_ptr()), at(probe.generation.as_ptr()));
     let tag_at = data + off(&obj, &obj.data);
     let shared = crate::memory::shared_layout();
     StringFree {
@@ -410,9 +333,7 @@ fn probe_string_free() -> StringFree {
         buf_at: (tag_at + shared.buf_at) as u32,
         accounted_at: (tag_at + shared.accounted_at) as u32,
         refs_at: shared.refs_at as u32,
-        header_mask: (0xff << kind)
-            | (u64::from(FLAG_WEAK_TARGET | FLAG_XHEAP) << flags)
-            | (u64::from(GEN_YOUNG) << generation),
+        header_mask: (0xff << kind) | (u64::from(FLAG_WEAK_TARGET | FLAG_XHEAP) << flags) | (u64::from(GEN_YOUNG) << generation),
         header_want: (u64::from(KIND_STRING) << kind) | (u64::from(GEN_YOUNG) << generation),
         header_keep: u64::from(FLAG_FINALIZED) << flags,
     }
@@ -474,10 +395,7 @@ pub fn instance_free() -> InstanceFree {
     *PROBED.get_or_init(|| {
         // The release links a freed instance through the words an enum's
         // `type_id` takes, which lie before its store.
-        assert!(
-            enum_free().type_id_at + 4 <= product_slots().storage_at,
-            "an enum's type word precedes its store"
-        );
+        assert!(enum_free().type_id_at + 4 <= product_slots().storage_at, "an enum's type word precedes its store");
         let classes = inline_class_indices();
         let obj = ObjInstance::with_type_id_and_fields(1, 2);
         let data = std::mem::offset_of!(GcData<ObjInstance>, data);
@@ -501,12 +419,7 @@ pub(super) fn wide_free() -> (usize, usize, u32, u32) {
         let obj = ObjInstance::with_type_id_and_fields(1, INSTANCE_WIDE_FIELDS);
         let base = product_slots().storage_at as usize;
         let (_, _, _, cap, kinds) = spill_probe(&obj.storage);
-        let image = inline_object(InlineShape::Instance {
-            type_id: 1,
-            n: INSTANCE_WIDE_FIELDS as u8,
-            kinds: 0,
-        })
-        .expect("wide instance");
+        let image = inline_object(InlineShape::Instance { type_id: 1, n: INSTANCE_WIDE_FIELDS as u8, kinds: 0 }).expect("wide instance");
         (base + cap, base + kinds, image.class, image.size)
     })
 }
@@ -543,19 +456,12 @@ fn probe_string_alloc() -> StringAlloc {
     let obj = ObjString::from("");
     let layout = Layout::new::<GcData<ObjString>>();
     let data = std::mem::offset_of!(GcData<ObjString>, data);
-    let crate::StrData::Inline { len, bytes } = &obj.data else {
-        unreachable!("an empty string is inline")
-    };
+    let crate::StrData::Inline { len, bytes } = &obj.data else { unreachable!("an empty string is inline") };
     let mut img = vec![0u8; layout.size()];
     put_header(&mut img, KIND_STRING);
     // SAFETY: `ObjString`'s bytes, all initialized for an inline string
     // (a tag, a length, 30 bytes and the hash word: no padding).
-    let raw = unsafe {
-        std::slice::from_raw_parts(
-            std::ptr::from_ref(&obj).cast::<u8>(),
-            std::mem::size_of::<ObjString>(),
-        )
-    };
+    let raw = unsafe { std::slice::from_raw_parts(std::ptr::from_ref(&obj).cast::<u8>(), std::mem::size_of::<ObjString>()) };
     put(&mut img, data, raw);
     debug_assert!(layout.size().is_multiple_of(8) && layout.align() <= 8);
     StringAlloc {
@@ -577,20 +483,10 @@ fn probe_string_alloc() -> StringAlloc {
 pub fn layout_fingerprint() -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     for n in 1..=ENUM_INLINE_ARITY as u8 {
-        inline_object(InlineShape::Enum {
-            tag: 0x0102_0304,
-            kinds: 0x5a,
-            n,
-        })
-        .hash(&mut h);
+        inline_object(InlineShape::Enum { tag: 0x0102_0304, kinds: 0x5a, n }).hash(&mut h);
     }
     for n in 1..=INSTANCE_WIDE_FIELDS as u8 {
-        inline_object(InlineShape::Instance {
-            type_id: 0x0607_0809,
-            kinds: 0x5a,
-            n,
-        })
-        .hash(&mut h);
+        inline_object(InlineShape::Instance { type_id: 0x0607_0809, kinds: 0x5a, n }).hash(&mut h);
     }
     CORO_STATE_OFFSET.hash(&mut h);
     (CoroState::Done as u8).hash(&mut h);
@@ -615,22 +511,11 @@ pub fn layout_fingerprint() -> u64 {
     string_free().hash(&mut h);
     string_alloc().hash(&mut h);
     // The inline share (#2506).
-    (
-        super::HEADER_KIND_OFFSET,
-        super::HEADER_FLAGS_OFFSET,
-        super::FLAG_SHARED,
-        super::KIND_ARRAY,
-    )
-        .hash(&mut h);
+    (super::HEADER_KIND_OFFSET, super::HEADER_FLAGS_OFFSET, super::FLAG_SHARED, super::KIND_ARRAY).hash(&mut h);
     // The pin the inline share tests, and `CowPin` / `CowUnpin` write.
     (super::FLAG_PINNED, super::HEADER_COUNT_OFFSET).hash(&mut h);
     // The inline count ops (reference-count plan step 6).
-    (
-        super::COUNT_IMMORTAL,
-        super::HEAP_SLAB_LO_OFFSET,
-        super::HEAP_SLAB_HI_OFFSET,
-    )
-        .hash(&mut h);
+    (super::COUNT_IMMORTAL, super::HEAP_SLAB_LO_OFFSET, super::HEAP_SLAB_HI_OFFSET).hash(&mut h);
     (super::HEAP_UNIT_ENUMS_OFFSET, super::UNIT_ENUM_FAST).hash(&mut h);
     // Atomic counts for objects other threads' heaps name (B2.2).
     (super::FLAG_XHEAP, super::HEAP_PUBLISHED_SPAN_OFFSET).hash(&mut h);
@@ -680,10 +565,7 @@ mod tests {
     /// The computed cursors are the ones a new slab's classes get.
     #[test]
     fn class_indices_match_a_new_slab() {
-        assert_eq!(
-            inline_class_indices(),
-            make_inline_classes(&mut Slab::new())
-        );
+        assert_eq!(inline_class_indices(), make_inline_classes(&mut Slab::new()));
     }
 
     /// An inline enum, tuple and instance written from their images read
@@ -693,10 +575,7 @@ mod tests {
         let mut heap = Heap::default();
         heap.set_nursery(true);
         let (counts, bumps) = heap.inline_alloc_ptrs();
-        assert_eq!(
-            unsafe { (*counts).inline_gate },
-            u64::from(!cfg!(feature = "rc-check"))
-        );
+        assert_eq!(unsafe { (*counts).inline_gate }, u64::from(!cfg!(feature = "rc-check")));
         let words = [Value::from(7_i64), Value::from(8_i64), Value::from(9_i64)];
         let mut alloc = |shape: InlineShape, payload: &[Value]| -> u64 {
             let o = inline_object(shape).expect("inline shape");
@@ -719,104 +598,31 @@ mod tests {
             }
             at
         };
-        let e = alloc(
-            InlineShape::Enum {
-                tag: 4,
-                kinds: 0,
-                n: 2,
-            },
-            &words[1..],
-        );
-        let tuple = InlineShape::Enum {
-            tag: common::PRODUCT_TAG,
-            kinds: 0,
-            n: 3,
-        };
+        let e = alloc(InlineShape::Enum { tag: 4, kinds: 0, n: 2 }, &words[1..]);
+        let tuple = InlineShape::Enum { tag: common::PRODUCT_TAG, kinds: 0, n: 3 };
         let t = alloc(tuple, &words);
-        let i = alloc(
-            InlineShape::Instance {
-                type_id: 5,
-                kinds: 0,
-                n: 2,
-            },
-            &[],
-        );
-        let Some(Object::Enum(gc)) = heap.find_object_by_addr(e) else {
-            panic!("not an enum")
-        };
+        let i = alloc(InlineShape::Instance { type_id: 5, kinds: 0, n: 2 }, &[]);
+        let Some(Object::Enum(gc)) = heap.find_object_by_addr(e) else { panic!("not an enum") };
         assert_eq!(gc.as_ref().tag, 4);
         assert_eq!(gc.as_ref().payload.as_slice(), &words[1..]);
         assert_eq!(Object::Enum(gc).generation() & GEN_YOUNG, GEN_YOUNG);
-        let Some(gc) = heap.find_object_by_addr(t).and_then(Object::as_tuple) else {
-            panic!("not a tuple")
-        };
+        let Some(gc) = heap.find_object_by_addr(t).and_then(Object::as_tuple) else { panic!("not a tuple") };
         assert_eq!(gc.as_ref().elements(), &words);
-        let Some(Object::Instance(gc)) = heap.find_object_by_addr(i) else {
-            panic!("not an instance")
-        };
+        let Some(Object::Instance(gc)) = heap.find_object_by_addr(i) else { panic!("not an instance") };
         assert_eq!(gc.as_ref().type_id, 5);
         assert_eq!(gc.as_ref().slot(1), Some(Value::from(0_i64)));
         assert_eq!(gc.as_ref().slot(2), None);
-        for (a, s) in [
-            (
-                e,
-                InlineShape::Enum {
-                    tag: 4,
-                    kinds: 0,
-                    n: 2,
-                },
-            ),
-            (t, tuple),
-            (
-                i,
-                InlineShape::Instance {
-                    type_id: 5,
-                    kinds: 0,
-                    n: 2,
-                },
-            ),
-        ] {
-            assert_eq!(
-                heap.find_object_by_addr(a).map(|o| o.size()),
-                inline_object(s).map(|o| o.size as usize)
-            );
+        for (a, s) in [(e, InlineShape::Enum { tag: 4, kinds: 0, n: 2 }), (t, tuple), (i, InlineShape::Instance { type_id: 5, kinds: 0, n: 2 })] {
+            assert_eq!(heap.find_object_by_addr(a).map(|o| o.size()), inline_object(s).map(|o| o.size as usize));
         }
     }
 
     #[test]
     fn wide_payloads_and_untyped_instances_stay_on_the_helper() {
-        assert!(
-            inline_object(InlineShape::Enum {
-                tag: 0,
-                kinds: 0,
-                n: 5
-            })
-            .is_none()
-        );
-        assert!(
-            inline_object(InlineShape::Enum {
-                tag: common::PRODUCT_TAG,
-                kinds: 0,
-                n: 0
-            })
-            .is_none()
-        );
-        assert!(
-            inline_object(InlineShape::Instance {
-                type_id: 0,
-                kinds: 0,
-                n: 1
-            })
-            .is_none()
-        );
-        assert!(
-            inline_object(InlineShape::Instance {
-                type_id: 1,
-                kinds: 0,
-                n: INSTANCE_WIDE_FIELDS as u8 + 1
-            })
-            .is_none()
-        );
+        assert!(inline_object(InlineShape::Enum { tag: 0, kinds: 0, n: 5 }).is_none());
+        assert!(inline_object(InlineShape::Enum { tag: common::PRODUCT_TAG, kinds: 0, n: 0 }).is_none());
+        assert!(inline_object(InlineShape::Instance { type_id: 0, kinds: 0, n: 1 }).is_none());
+        assert!(inline_object(InlineShape::Instance { type_id: 1, kinds: 0, n: INSTANCE_WIDE_FIELDS as u8 + 1 }).is_none());
     }
 
     /// A wide instance written from its image, its words pointer set to
@@ -828,28 +634,16 @@ mod tests {
         heap.set_nursery(true);
         let (counts, bumps) = heap.inline_alloc_ptrs();
         let n = INSTANCE_INLINE_FIELDS + 2;
-        let shape = InlineShape::Instance {
-            type_id: 5,
-            kinds: 0,
-            n: n as u8,
-        };
+        let shape = InlineShape::Instance { type_id: 5, kinds: 0, n: n as u8 };
         let o = inline_object(shape).expect("a wide instance is inline");
         let (word_at, by) = o.self_ptr.expect("a wide instance names its tail");
         assert_eq!(o.slot as usize, ObjInstance::wide_layout().size());
         let (made, _) = heap.alloc(ObjInstance::with_type_id_and_fields(5, n), Object::Instance);
-        let Object::Instance(gc) = made else {
-            panic!("not an instance")
-        };
+        let Object::Instance(gc) = made else { panic!("not an instance") };
         assert!(gc.as_ref().slots_trail());
-        assert_eq!(
-            gc.as_ref().slots().as_ptr() as u64,
-            made.addr() + u64::from(by)
-        );
+        assert_eq!(gc.as_ref().slots().as_ptr() as u64, made.addr() + u64::from(by));
         let b = unsafe { &mut *bumps.add(o.class as usize) };
-        assert!(
-            b.next + u64::from(o.slot) <= b.end,
-            "the runtime's allocation took a slot of the image's class"
-        );
+        assert!(b.next + u64::from(o.slot) <= b.end, "the runtime's allocation took a slot of the image's class");
         let at = b.next;
         b.next += u64::from(o.slot);
         let c = unsafe { &mut *counts };
@@ -857,22 +651,13 @@ mod tests {
         c.live_count += 1;
         let p = at as *mut u64;
         for (i, w) in o.image.iter().enumerate() {
-            let w = if i == word_at as usize {
-                at + u64::from(by)
-            } else {
-                *w
-            };
+            let w = if i == word_at as usize { at + u64::from(by) } else { *w };
             unsafe { p.add(i).write(w) };
         }
-        let Some(Object::Instance(inl)) = heap.find_object_by_addr(at) else {
-            panic!("not an instance")
-        };
+        let Some(Object::Instance(inl)) = heap.find_object_by_addr(at) else { panic!("not an instance") };
         assert_eq!(inl.as_ref().type_id, 5);
         assert_eq!(inl.as_ref().slots(), gc.as_ref().slots());
-        assert_eq!(
-            heap.find_object_by_addr(at).map(|o| o.size()),
-            Some(made.size())
-        );
+        assert_eq!(heap.find_object_by_addr(at).map(|o| o.size()), Some(made.size()));
         assert_eq!(made.size(), o.size as usize);
     }
 
@@ -892,25 +677,17 @@ mod tests {
             let word = |at: u32| unsafe { *((addr + u64::from(at)) as *const u64) };
             assert_eq!(byte(l.kind_at), l.kind);
             let (ptr, len) = if byte(l.storage_at) == l.inline_tag {
-                (
-                    addr + u64::from(l.inline_slots_at),
-                    u64::from(byte(l.inline_len_at)),
-                )
+                (addr + u64::from(l.inline_slots_at), u64::from(byte(l.inline_len_at)))
             } else {
                 assert_eq!(byte(l.storage_at), l.spill_tag);
                 (word(l.spill_ptr_at), word(l.spill_len_at))
             };
             assert_eq!(len, n as u64);
             for i in 0..n {
-                assert_eq!(
-                    unsafe { *((ptr + 8 * i as u64) as *const i64) },
-                    100 + i as i64
-                );
+                assert_eq!(unsafe { *((ptr + 8 * i as u64) as *const i64) }, 100 + i as i64);
             }
             unsafe { *((ptr + 8) as *mut i64) = 7 };
-            let Some(Object::Instance(gc)) = heap.find_object_by_addr(addr) else {
-                panic!("not an instance")
-            };
+            let Some(Object::Instance(gc)) = heap.find_object_by_addr(addr) else { panic!("not an instance") };
             assert_eq!(gc.as_ref().slot(1), Some(Value::from(7_i64)));
         }
     }

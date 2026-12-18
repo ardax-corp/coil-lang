@@ -19,12 +19,15 @@ pub enum StopReason {
 }
 
 /// Single-step / finish bookkeeping.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Default)]
 pub enum StepMode {
     #[default]
     None,
     /// Run one insn then stop before the next (`armed` flips after the first check).
-    Stepi { armed: bool },
+    Stepi {
+        armed: bool,
+    },
     /// Stop when source line changes (step into).
     StepLine {
         file: u32,
@@ -38,7 +41,9 @@ pub enum StepMode {
         start_depth: usize,
     },
     /// Stop when frame depth drops to `target_depth` or below.
-    Finish { target_depth: usize },
+    Finish {
+        target_depth: usize,
+    },
 }
 
 /// Attached to the MIR interpreter for interactive / scripted debugging.
@@ -49,6 +54,7 @@ pub struct DebugController {
     /// Ignore a breakpoint at this PC once (continue / stepi from a hit).
     skip_bp_pc: Option<usize>,
 }
+
 
 impl DebugController {
     pub fn new() -> Self {
@@ -264,16 +270,10 @@ mod tests {
 pub enum DebugObject {
     Str(String),
     /// Class instance in slot mode: fields in declaration order.
-    Instance {
-        type_id: u32,
-        fields: Vec<common::Value>,
-    },
+    Instance { type_id: u32, fields: Vec<common::Value> },
     Array(Vec<common::Value>),
     Tuple(Vec<common::Value>),
-    Enum {
-        tag: u32,
-        payload: Vec<common::Value>,
-    },
+    Enum { tag: u32, payload: Vec<common::Value> },
     /// Some other object kind (stream, thread, …).
     Other(&'static str),
 }
@@ -310,21 +310,13 @@ pub fn object_view(heap: &crate::memory::Heap, v: common::Value) -> Option<Debug
         Object::String(gc) => DebugObject::Str(gc.as_ref().data.to_string()),
         Object::Instance(gc) => {
             let inst = gc.as_ref();
-            DebugObject::Instance {
-                type_id: inst.type_id,
-                fields: inst.slots().to_vec(),
-            }
+            DebugObject::Instance { type_id: inst.type_id, fields: inst.slots().to_vec() }
         }
         Object::Array(gc) => DebugObject::Array(gc.as_ref().to_vec()),
-        Object::Enum(gc) if gc.as_ref().is_tuple() => {
-            DebugObject::Tuple(gc.as_ref().elements().to_vec())
-        }
+        Object::Enum(gc) if gc.as_ref().is_tuple() => DebugObject::Tuple(gc.as_ref().elements().to_vec()),
         Object::Enum(gc) => {
             let e = gc.as_ref();
-            DebugObject::Enum {
-                tag: e.tag,
-                payload: e.payload.to_vec(),
-            }
+            DebugObject::Enum { tag: e.tag, payload: e.payload.to_vec() }
         }
         Object::Coroutine(_) => DebugObject::Other("coroutine"),
         Object::Fn(_) => DebugObject::Other("fn"),
@@ -376,8 +368,7 @@ pub fn memory_view(heap: &crate::memory::Heap) -> DebugMemory {
         regions: heap.region_depth(),
         ..DebugMemory::default()
     };
-    let mut by_kind: std::collections::BTreeMap<&'static str, (usize, usize)> =
-        std::collections::BTreeMap::new();
+    let mut by_kind: std::collections::BTreeMap<&'static str, (usize, usize)> = std::collections::BTreeMap::new();
     for o in heap.objects() {
         let size = o.size();
         m.objects += 1;

@@ -29,25 +29,19 @@ fn unit() -> Value {
 /// `load8(addr) -> int`.
 pub fn host_mem_load8(_heap: &mut Heap, args: &[Value]) -> Value {
     // SAFETY: `--allow-memory` makes the address the program's promise.
-    Value::from(i64::from(unsafe {
-        std::ptr::read_volatile(addr(args, 0) as *const u8)
-    }))
+    Value::from(i64::from(unsafe { std::ptr::read_volatile(addr(args, 0) as *const u8) }))
 }
 
 /// `load16(addr) -> int`.
 pub fn host_mem_load16(_heap: &mut Heap, args: &[Value]) -> Value {
     // SAFETY: as `load8`; unaligned reads are allowed, as native code's.
-    Value::from(i64::from(unsafe {
-        std::ptr::read_unaligned(addr(args, 0) as *const u16)
-    }))
+    Value::from(i64::from(unsafe { std::ptr::read_unaligned(addr(args, 0) as *const u16) }))
 }
 
 /// `load32(addr) -> int`.
 pub fn host_mem_load32(_heap: &mut Heap, args: &[Value]) -> Value {
     // SAFETY: as `load16`.
-    Value::from(i64::from(unsafe {
-        std::ptr::read_unaligned(addr(args, 0) as *const u32)
-    }))
+    Value::from(i64::from(unsafe { std::ptr::read_unaligned(addr(args, 0) as *const u32) }))
 }
 
 /// `load64(addr) -> int`.
@@ -89,24 +83,14 @@ pub fn host_mem_store64(_heap: &mut Heap, args: &[Value]) -> Value {
 /// require alignment.
 fn atomic(args: &[Value]) -> &AtomicU64 {
     let at = addr(args, 0);
-    assert!(
-        at.is_multiple_of(8),
-        "mem::raw: atomic access to the unaligned address {at:#x}"
-    );
+    assert!(at.is_multiple_of(8), "mem::raw: atomic access to the unaligned address {at:#x}");
     // SAFETY: as `load8`, and aligned (checked above).
     unsafe { AtomicU64::from_ptr(at as *mut u64) }
 }
 
 /// `cas64(addr, expected, new) -> int`: the word before.
 pub fn host_mem_cas64(_heap: &mut Heap, args: &[Value]) -> Value {
-    let seen = atomic(args)
-        .compare_exchange(
-            word(args, 1),
-            word(args, 2),
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        )
-        .unwrap_or_else(|v| v);
+    let seen = atomic(args).compare_exchange(word(args, 1), word(args, 2), Ordering::SeqCst, Ordering::SeqCst).unwrap_or_else(|v| v);
     Value::from(seen as i64)
 }
 
@@ -121,13 +105,7 @@ pub fn host_mem_copy(_heap: &mut Heap, args: &[Value]) -> Value {
     let n = args.get(2).map_or(0, Value::as_int);
     if n > 0 {
         // SAFETY: as `load8`, for `n` bytes at each end.
-        unsafe {
-            std::ptr::copy(
-                addr(args, 1) as *const u8,
-                addr(args, 0) as *mut u8,
-                n as usize,
-            )
-        };
+        unsafe { std::ptr::copy(addr(args, 1) as *const u8, addr(args, 0) as *mut u8, n as usize) };
     }
     unit()
 }
@@ -247,10 +225,8 @@ pub fn host_mem_release_word(heap: &mut Heap, args: &[Value]) -> Value {
 
 /// HostInvoke wiring for `mem::counting::release_word` (8.69), after
 /// `mem::os`.
-pub const RELEASE_WORD_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
-    (common::MEM_RELEASE_WORD_NATIVE, 2, host_mem_release_word),
-    (common::MEM_RELEASE_TREE_NATIVE, 1, host_mem_release_tree),
-];
+pub const RELEASE_WORD_WIRING: &[(&str, usize, crate::HostValueFn)] =
+    &[(common::MEM_RELEASE_WORD_NATIVE, 2, host_mem_release_word), (common::MEM_RELEASE_TREE_NATIVE, 1, host_mem_release_tree)];
 
 /// `release_tree(word)`: off native code, the runtime's release of a last
 /// owner ([`host_mem_release_word`]'s typed one).
@@ -263,47 +239,19 @@ pub fn host_mem_release_tree(heap: &mut Heap, args: &[Value]) -> Value {
 /// caller with a memory grant must supply valid pointers and sizes.
 pub const HOST_ALLOCATOR_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
     (common::MEM_HOST_AVAILABLE_NATIVE, 0, |_, args| {
-        let result = unsafe {
-            crate::host_allocator::invoke(
-                common::MEM_HOST_AVAILABLE_ID,
-                word(args, 0),
-                word(args, 1),
-                word(args, 2),
-            )
-        };
+        let result = unsafe { crate::host_allocator::invoke(common::MEM_HOST_AVAILABLE_ID, word(args, 0), word(args, 1), word(args, 2)) };
         Value::from(result != 0)
     }),
     (common::MEM_HOST_ALLOC_NATIVE, 1, |_, args| {
-        let result = unsafe {
-            crate::host_allocator::invoke(
-                common::MEM_HOST_ALLOC_ID,
-                word(args, 0),
-                word(args, 1),
-                word(args, 2),
-            )
-        };
+        let result = unsafe { crate::host_allocator::invoke(common::MEM_HOST_ALLOC_ID, word(args, 0), word(args, 1), word(args, 2)) };
         Value::from(result as i64)
     }),
     (common::MEM_HOST_RESIZE_NATIVE, 3, |_, args| {
-        let result = unsafe {
-            crate::host_allocator::invoke(
-                common::MEM_HOST_RESIZE_ID,
-                word(args, 0),
-                word(args, 1),
-                word(args, 2),
-            )
-        };
+        let result = unsafe { crate::host_allocator::invoke(common::MEM_HOST_RESIZE_ID, word(args, 0), word(args, 1), word(args, 2)) };
         Value::from(result as i64)
     }),
     (common::MEM_HOST_FREE_NATIVE, 2, |_, args| {
-        let result = unsafe {
-            crate::host_allocator::invoke(
-                common::MEM_HOST_FREE_ID,
-                word(args, 0),
-                word(args, 1),
-                word(args, 2),
-            )
-        };
+        let result = unsafe { crate::host_allocator::invoke(common::MEM_HOST_FREE_ID, word(args, 0), word(args, 1), word(args, 2)) };
         let _ = result;
         unit()
     }),
@@ -366,23 +314,10 @@ mod tests {
         host_mem_store8(h, &[at(8), Value::from(0x1_2345i64)]);
         host_mem_store16(h, &[at(9), Value::from(0x6789i64)]);
         host_mem_store32(h, &[at(12), Value::from(0xAABB_CCDDi64)]);
-        assert_eq!(
-            host_mem_load64(h, &[at(8)]).as_int() as u64,
-            0xAABB_CCDD_0067_8945
-        );
-        assert_eq!(
-            host_mem_cas64(h, &[at(16), Value::from(1i64), Value::from(5i64)]).as_int(),
-            0,
-            "no swap"
-        );
-        assert_eq!(
-            host_mem_cas64(h, &[at(16), Value::from(0i64), Value::from(5i64)]).as_int(),
-            0
-        );
-        assert_eq!(
-            host_mem_fetch_add64(h, &[at(16), Value::from(3i64)]).as_int(),
-            5
-        );
+        assert_eq!(host_mem_load64(h, &[at(8)]).as_int() as u64, 0xAABB_CCDD_0067_8945);
+        assert_eq!(host_mem_cas64(h, &[at(16), Value::from(1i64), Value::from(5i64)]).as_int(), 0, "no swap");
+        assert_eq!(host_mem_cas64(h, &[at(16), Value::from(0i64), Value::from(5i64)]).as_int(), 0);
+        assert_eq!(host_mem_fetch_add64(h, &[at(16), Value::from(3i64)]).as_int(), 5);
         assert_eq!(host_mem_load64(h, &[at(16)]).as_int(), 8);
         host_mem_copy(h, &[at(24), at(16), Value::from(8i64)]);
         assert_eq!(host_mem_load64(h, &[at(24)]).as_int(), 8);

@@ -51,18 +51,14 @@ impl Heap {
             if children.is_empty() {
                 continue;
             }
-            let mut edges: Vec<_> = children
-                .iter()
-                .map(|k| k.addr() | u64::from(k.is_traced()))
-                .collect();
+            let mut edges: Vec<_> = children.iter().map(|k| k.addr() | u64::from(k.is_traced())).collect();
             let span = [
                 std::ptr::NonNull::<u64>::dangling().as_ptr() as u64,
                 0,
                 edges.as_mut_ptr() as u64,
             ];
             // SAFETY: no excluded addresses, exclusive scratch per selected object.
-            let n =
-                unsafe { select.call(std::ptr::null(), span.as_ptr() as u64, edges.len() as u64) };
+            let n = unsafe { select.call(std::ptr::null(), span.as_ptr() as u64, edges.len() as u64) };
             let indices = edges.get(..usize::try_from(n).ok()?)?;
             if !indices.iter().copied().eq(children
                 .iter()
@@ -95,9 +91,7 @@ impl Heap {
                 match self.projected_action(k, *count) {
                     0 if *count != 0 => (),
                     1 if *count == 0 && k.is_finalized() => (),
-                    2 if *count == 0 && !k.is_finalized() && self.cleanup_due(&due, addr) => {
-                        due.push(addr)
-                    }
+                    2 if *count == 0 && !k.is_finalized() && self.cleanup_due(&due, addr) => due.push(addr),
                     _ => return None,
                 }
                 ordered.push((k, *count == 0));
@@ -166,10 +160,7 @@ impl Heap {
         // immortal one, and one other threads' heaps or C code may name
         // (shared or pinned), which this heap cannot see them hold.
         let mut counted = false;
-        for o in self
-            .objects()
-            .filter(|o| !o.is_traced() || o.is_xheap() || o.is_pinned())
-        {
+        for o in self.objects().filter(|o| !o.is_traced() || o.is_xheap() || o.is_pinned()) {
             counted |= !o.is_traced() && o.rc_count() != super::COUNT_IMMORTAL;
             o.mark(&mut work);
         }
@@ -206,82 +197,42 @@ impl Heap {
         if objects.is_empty() {
             return (Vec::new(), false);
         }
-        let index: super::HashMap<_, _, super::AddrHashBuilder> = objects
-            .iter()
-            .enumerate()
-            .map(|(i, o)| (o.addr(), i))
-            .collect();
+        let index: super::HashMap<_, _, super::AddrHashBuilder> = objects.iter().enumerate().map(|(i, o)| (o.addr(), i)).collect();
         let mut rows = Vec::with_capacity(objects.len());
         let mut edges = Vec::new();
         let mut kids = Vec::new();
         let mut counted = false;
         for &o in &objects {
             counted |= !o.is_traced() && o.rc_count() != super::COUNT_IMMORTAL;
-            let flags = u64::from(o.is_traced())
-                | (u64::from(o.is_xheap()) << 1)
-                | (u64::from(o.is_pinned()) << 2);
+            let flags = u64::from(o.is_traced()) | (u64::from(o.is_xheap()) << 1) | (u64::from(o.is_pinned()) << 2);
             let first = edges.len() as u64;
             kids.clear();
             self.rc_children(o, &mut kids);
-            edges.extend(
-                kids.iter()
-                    .filter_map(|k| index.get(&k.addr()).map(|&i| i as u64)),
-            );
+            edges.extend(kids.iter().filter_map(|k| index.get(&k.addr()).map(|&i| i as u64)));
             rows.push([flags, first, edges.len() as u64, 0]);
         }
         drop(index);
-        let mut ranges: Vec<_> = objects
-            .iter()
-            .enumerate()
-            .map(|(i, o)| {
-                let start = o.addr();
-                [start, self.slab.slot_end(start), i as u64]
-            })
-            .collect();
+        let mut ranges: Vec<_> = objects.iter().enumerate().map(|(i, o)| {
+            let start = o.addr();
+            [start, self.slab.slot_end(start), i as u64]
+        }).collect();
         ranges.sort_unstable_by_key(|r| r[0]);
-        let discover = self
-            .slab_code()
-            .and_then(|code| code.strategy().discover_roots)
-            .unwrap_or(crate::native::SlabFn::Native(
-                crate::native::bootstrap::discover_roots,
-            ));
-        let span = [
-            ranges.as_ptr() as u64,
-            rows.as_mut_ptr() as u64,
-            roots.as_ptr() as u64,
-            roots.len() as u64,
-            words.as_ptr() as u64,
-            words.len() as u64,
-        ];
+        let discover = self.slab_code().and_then(|code| code.strategy().discover_roots)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::discover_roots));
+        let span = [ranges.as_ptr() as u64, rows.as_mut_ptr() as u64, roots.as_ptr() as u64,
+            roots.len() as u64, words.as_ptr() as u64, words.len() as u64];
         // SAFETY: ranges cover disjoint slots of this heap. Every index
         // is in rows. Inputs are borrowed until the hook returns.
         unsafe { discover.call(std::ptr::null(), span.as_ptr() as u64, ranges.len() as u64) };
         drop(ranges);
-        let trace = self
-            .slab_code()
-            .and_then(|code| code.strategy().trace_pass)
-            .unwrap_or(crate::native::SlabFn::Native(
-                crate::native::bootstrap::trace_pass,
-            ));
+        let trace = self.slab_code().and_then(|code| code.strategy().trace_pass)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::trace_pass));
         let mut queue = vec![0u64; objects.len()];
-        let graph = [
-            rows.as_mut_ptr() as u64,
-            edges.as_ptr() as u64,
-            queue.as_mut_ptr() as u64,
-        ];
+        let graph = [rows.as_mut_ptr() as u64, edges.as_ptr() as u64, queue.as_mut_ptr() as u64];
         // SAFETY: all edges come from index, each row covers a slice of
         // edges, and marking before enqueue bounds both uses of queue.
-        let n = unsafe {
-            trace.call(
-                std::ptr::null(),
-                graph.as_ptr() as u64,
-                objects.len() as u64,
-            )
-        };
-        let garbage = queue[..n as usize]
-            .iter()
-            .map(|&i| objects[i as usize])
-            .collect();
+        let n = unsafe { trace.call(std::ptr::null(), graph.as_ptr() as u64, objects.len() as u64) };
+        let garbage = queue[..n as usize].iter().map(|&i| objects[i as usize]).collect();
         #[cfg(debug_assertions)]
         {
             let (marked, expected) = self.mark_live(roots, words);
@@ -307,11 +258,7 @@ impl Heap {
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     /// # Safety
     /// Pass only the unchanged result of trace_garbage on this heap.
-    pub(crate) unsafe fn trace_without_callbacks(
-        &mut self,
-        garbage: Vec<Object>,
-        counted: bool,
-    ) -> Option<usize> {
+    pub(crate) unsafe fn trace_without_callbacks(&mut self, garbage: Vec<Object>, counted: bool) -> Option<usize> {
         let mut children = Vec::new();
         for &obj in &garbage {
             if !obj.is_traced() || self.pending_drop(obj) {
@@ -323,9 +270,7 @@ impl Heap {
                 if child.is_traced() {
                     continue;
                 }
-                let Object::Instance(gc) = child else {
-                    return None;
-                };
+                let Object::Instance(gc) = child else { return None };
                 if child.is_xheap() || child.is_pinned() || !self.owns_slot(child.addr()) {
                     return None;
                 }
@@ -337,12 +282,7 @@ impl Heap {
                 }
             }
         }
-        Some(self.reclaim_batch(
-            &garbage,
-            ReclaimMode::Tracing {
-                has_counted_objects: counted,
-            },
-        ))
+        Some(self.reclaim_batch(&garbage, ReclaimMode::Tracing { has_counted_objects: counted }))
     }
 
     /// Mark from `roots` and the conservative `words`, then sweep: the
@@ -350,12 +290,7 @@ impl Heap {
     /// counted objects, and go. Returns how many went.
     pub(crate) fn trace_and_sweep(&mut self, roots: &[u64], words: &[u64]) -> usize {
         let (garbage, counted) = self.trace_garbage(roots, words);
-        self.reclaim_batch(
-            &garbage,
-            ReclaimMode::Tracing {
-                has_counted_objects: counted,
-            },
-        )
+        self.reclaim_batch(&garbage, ReclaimMode::Tracing { has_counted_objects: counted })
     }
 }
 
@@ -378,39 +313,21 @@ mod tests {
     fn what_no_root_reaches_goes() {
         let mut heap = traced_heap();
         let (kept, _) = heap.alloc(ObjString::from("kept"), Object::String);
-        let (holder, _) = heap.alloc(
-            ObjInstance::with_slots(0, vec![word(kept)]),
-            Object::Instance,
-        );
+        let (holder, _) = heap.alloc(ObjInstance::with_slots(0, vec![word(kept)]), Object::Instance);
         let (lost, _) = heap.alloc(ObjString::from("lost"), Object::String);
-        let (lost_holder, _) = heap.alloc(
-            ObjInstance::with_slots(0, vec![word(lost)]),
-            Object::Instance,
-        );
+        let (lost_holder, _) = heap.alloc(ObjInstance::with_slots(0, vec![word(lost)]), Object::Instance);
         let live = heap.live_object_count();
         assert_eq!(heap.trace_and_sweep(&[holder.addr()], &[]), 2);
         assert_eq!(heap.live_object_count(), live - 2);
-        assert!(
-            heap.find_object_by_addr(kept.addr()).is_some()
-                && heap.find_object_by_addr(holder.addr()).is_some()
-        );
-        assert!(
-            heap.find_object_by_addr(lost.addr()).is_none()
-                && heap.find_object_by_addr(lost_holder.addr()).is_none()
-        );
-        assert!(
-            !kept.is_marked() && !holder.is_marked(),
-            "the marks are clear again"
-        );
+        assert!(heap.find_object_by_addr(kept.addr()).is_some() && heap.find_object_by_addr(holder.addr()).is_some());
+        assert!(heap.find_object_by_addr(lost.addr()).is_none() && heap.find_object_by_addr(lost_holder.addr()).is_none());
+        assert!(!kept.is_marked() && !holder.is_marked(), "the marks are clear again");
     }
 
     #[test]
     fn a_cycle_no_root_reaches_goes() {
         let mut heap = traced_heap();
-        let (a, _) = heap.alloc(
-            ObjInstance::with_slots(0, vec![Value::from(0u64)]),
-            Object::Instance,
-        );
+        let (a, _) = heap.alloc(ObjInstance::with_slots(0, vec![Value::from(0u64)]), Object::Instance);
         let (b, _) = heap.alloc(ObjInstance::with_slots(0, vec![word(a)]), Object::Instance);
         if let Object::Instance(gc) = a {
             gc.payload_mut().storage.as_mut_slice()[0] = word(b);
@@ -422,16 +339,10 @@ mod tests {
     fn an_untraced_immortal_stays_and_keeps_what_it_holds() {
         let mut heap = traced_heap();
         let (inner, _) = heap.alloc(ObjString::from("inner"), Object::String);
-        let (constant, _) = heap.alloc(
-            ObjInstance::with_slots(0, vec![word(inner)]),
-            Object::Instance,
-        );
+        let (constant, _) = heap.alloc(ObjInstance::with_slots(0, vec![word(inner)]), Object::Instance);
         constant.clear_traced();
         assert_eq!(heap.trace_and_sweep(&[], &[]), 0, "a root of its own");
-        assert!(
-            heap.find_object_by_addr(constant.addr()).is_some()
-                && heap.find_object_by_addr(inner.addr()).is_some()
-        );
+        assert!(heap.find_object_by_addr(constant.addr()).is_some() && heap.find_object_by_addr(inner.addr()).is_some());
     }
 
     /// A counted (resource) object only garbage held loses that owner: its
@@ -442,18 +353,12 @@ mod tests {
         let (resource, _) = heap.alloc(ObjString::from("resource"), Object::String);
         resource.clear_traced();
         resource.rc_set_count(0);
-        let (holder, _) = heap.alloc(
-            ObjInstance::with_slots(0, vec![word(resource)]),
-            Object::Instance,
-        );
+        let (holder, _) = heap.alloc(ObjInstance::with_slots(0, vec![word(resource)]), Object::Instance);
         assert_eq!(resource.rc_count(), 1, "the holder owns it");
         let live = heap.live_object_count();
         heap.trace_and_sweep(&[], &[]);
         assert!(heap.find_object_by_addr(holder.addr()).is_none());
-        assert!(
-            heap.find_object_by_addr(resource.addr()).is_none(),
-            "its last owner went"
-        );
+        assert!(heap.find_object_by_addr(resource.addr()).is_none(), "its last owner went");
         assert_eq!(heap.live_object_count(), live - 2);
     }
 
@@ -463,19 +368,10 @@ mod tests {
     fn a_conservative_word_keeps_what_it_points_into() {
         let mut heap = traced_heap();
         let (kept, _) = heap.alloc(ObjString::from("kept"), Object::String);
-        let (holder, _) = heap.alloc(
-            ObjInstance::with_slots(0, vec![word(kept)]),
-            Object::Instance,
-        );
+        let (holder, _) = heap.alloc(ObjInstance::with_slots(0, vec![word(kept)]), Object::Instance);
         let (lost, _) = heap.alloc(ObjString::from("lost"), Object::String);
-        assert_eq!(
-            heap.trace_and_sweep(&[], &[holder.addr() + 12, 7, u64::MAX]),
-            1
-        );
-        assert!(
-            heap.find_object_by_addr(kept.addr()).is_some()
-                && heap.find_object_by_addr(holder.addr()).is_some()
-        );
+        assert_eq!(heap.trace_and_sweep(&[], &[holder.addr() + 12, 7, u64::MAX]), 1);
+        assert!(heap.find_object_by_addr(kept.addr()).is_some() && heap.find_object_by_addr(holder.addr()).is_some());
         assert!(heap.find_object_by_addr(lost.addr()).is_none());
     }
 
@@ -487,9 +383,7 @@ mod tests {
         let (target, _) = heap.alloc(ObjString::from("target"), Object::String);
         let handle = crate::gc_handles::host_gc_weak(&mut heap, &[word(target)]);
         assert_eq!(heap.trace_and_sweep(&[], &[]), 1);
-        let Some(Object::Weak(weak)) = heap.find_object_by_addr(handle.bits()) else {
-            panic!("the handle stays")
-        };
+        let Some(Object::Weak(weak)) = heap.find_object_by_addr(handle.bits()) else { panic!("the handle stays") };
         assert!(weak.as_ref().cleared.get());
     }
 }

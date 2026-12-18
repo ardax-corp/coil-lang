@@ -36,9 +36,7 @@ pub unsafe fn install_static_symbols(table: *const StaticSymbol, n: usize) {
         // SAFETY: the caller's contract.
         let rec = unsafe { &*table.add(i) };
         let text = |p: *const c_char| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
-        libs.entry(text(rec.library))
-            .or_default()
-            .insert(text(rec.symbol), rec.address as usize);
+        libs.entry(text(rec.library)).or_default().insert(text(rec.symbol), rec.address as usize);
     }
     let _ = STATIC_LIBRARIES.set(libs);
 }

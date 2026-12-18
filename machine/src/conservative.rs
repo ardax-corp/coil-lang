@@ -109,9 +109,7 @@ pub(crate) fn note_suspend() {
         return;
     }
     let at = here();
-    let Some(base) = CHAIN.with_borrow(|c| c.last().map(|t| t.0)) else {
-        return;
-    };
+    let Some(base) = CHAIN.with_borrow(|c| c.last().map(|t| t.0)) else { return };
     let mut s = SUSPENDED.lock();
     s.retain(|&(b, _)| b != base);
     s.push((base, at));
@@ -159,9 +157,7 @@ pub(crate) fn suspend_task() -> Inner {
     }
     let at = here();
     CHAIN.with_borrow_mut(|c| {
-        let Some(i) = c.iter().rposition(|t| t.0 == base) else {
-            return Inner::default();
-        };
+        let Some(i) = c.iter().rposition(|t| t.0 == base) else { return Inner::default() };
         let stacks: Vec<(usize, usize)> = c.drain(i + 1..).collect();
         let task_left = c[i].1;
         if !on() {
@@ -170,10 +166,7 @@ pub(crate) fn suspend_task() -> Inner {
         let mut s = SUSPENDED.lock();
         let n = stacks.len();
         let task = (base, if n == 0 { at } else { task_left });
-        let inner = stacks
-            .iter()
-            .enumerate()
-            .map(|(k, &(b, left))| (b, if k + 1 == n { at } else { left }));
+        let inner = stacks.iter().enumerate().map(|(k, &(b, left))| (b, if k + 1 == n { at } else { left }));
         for (b, left) in std::iter::once(task).chain(inner) {
             s.retain(|&(sb, _)| sb != b);
             s.push((b, left));
@@ -189,22 +182,14 @@ pub(crate) fn resume_task(inner: Inner) {
         return;
     }
     if on() {
-        SUSPENDED
-            .lock()
-            .retain(|&(b, _)| !inner.stacks.iter().any(|t| t.0 == b));
+        SUSPENDED.lock().retain(|&(b, _)| !inner.stacks.iter().any(|t| t.0 == b));
     }
     CHAIN.with_borrow_mut(|c| {
         if let Some(top) = c.last_mut() {
             top.1 = inner.task_left;
         }
         let n = inner.stacks.len();
-        c.extend(
-            inner
-                .stacks
-                .iter()
-                .enumerate()
-                .map(|(k, &(b, left))| (b, if k + 1 == n { 0 } else { left })),
-        );
+        c.extend(inner.stacks.iter().enumerate().map(|(k, &(b, left))| (b, if k + 1 == n { 0 } else { left })));
     });
 }
 
@@ -229,9 +214,7 @@ pub fn register_words(words: *const Vec<u64>) {
 
 #[inline(never)]
 fn add_words(words: *const Vec<u64>) {
-    let base = CHAIN
-        .with_borrow(|c| c.last().map(|t| t.0))
-        .unwrap_or_else(thread_stack_base);
+    let base = CHAIN.with_borrow(|c| c.last().map(|t| t.0)).unwrap_or_else(thread_stack_base);
     WORDS.lock().push((base, words as usize));
 }
 
@@ -262,9 +245,7 @@ fn saved_stack_start(at: usize) -> usize {
     // switch has saved its registers, so we keep every newly committed word.
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, VirtualQuery,
-        };
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, VirtualQuery};
         let mut info = MEMORY_BASIC_INFORMATION::default();
         let size = std::mem::size_of_val(&info);
         // SAFETY: VirtualQuery writes only to info. It does not read the
@@ -273,9 +254,7 @@ fn saved_stack_start(at: usize) -> usize {
         assert_eq!(written, size, "could not query the saved stack");
         assert_eq!(info.State, MEM_COMMIT, "uncommitted saved stack margin");
         if info.Protect & PAGE_GUARD != 0 {
-            let end = (info.BaseAddress as usize)
-                .checked_add(info.RegionSize)
-                .unwrap();
+            let end = (info.BaseAddress as usize).checked_add(info.RegionSize).unwrap();
             assert!(end <= at, "stack marker inside the guard");
             return end;
         }
@@ -326,11 +305,7 @@ pub(crate) fn from_here<R>(f: impl FnOnce() -> R) -> R {
 /// The words at addresses in `skip` (the runtime's own state, whose roots
 /// the collector takes precisely) are left out.
 #[inline(never)]
-pub(crate) fn collect_words(
-    skip: std::ops::Range<usize>,
-    hook: Option<crate::native::SlabFn>,
-    out: &mut Vec<u64>,
-) {
+pub(crate) fn collect_words(skip: std::ops::Range<usize>, hook: Option<crate::native::SlabFn>, out: &mut Vec<u64>) {
     let regs = spill_registers();
     out.extend_from_slice(&regs);
     // Where the host call that collects was entered, or the collector's
@@ -342,20 +317,10 @@ pub(crate) fn collect_words(
         }
         None => here().min(regs.as_ptr() as usize),
     };
-    let chain: Vec<(usize, usize)> = CHAIN.with_borrow(|c| {
-        if c.is_empty() {
-            vec![(thread_stack_base(), 0)]
-        } else {
-            c.clone()
-        }
-    });
+    let chain: Vec<(usize, usize)> = CHAIN.with_borrow(|c| if c.is_empty() { vec![(thread_stack_base(), 0)] } else { c.clone() });
     let n = chain.len();
     for (i, &(base, left_at)) in chain.iter().enumerate() {
-        let from = if i + 1 == n {
-            at
-        } else {
-            saved_stack_start(left_at)
-        };
+        let from = if i + 1 == n { at } else { saved_stack_start(left_at) };
         // SAFETY: the stack is in use from below `from` up to its base.
         unsafe { scan(from, base, &skip, hook, out) };
     }
@@ -366,8 +331,7 @@ pub(crate) fn collect_words(
         // suspended up to its base, and stays so while the table names it.
         unsafe { scan(saved_stack_start(at), base, &skip, hook, out) };
     }
-    let ours =
-        |base: usize| chain.iter().any(|t| t.0 == base) || suspended.iter().any(|t| t.0 == base);
+    let ours = |base: usize| chain.iter().any(|t| t.0 == base) || suspended.iter().any(|t| t.0 == base);
     for &(_, v) in WORDS.lock().iter().filter(|w| ours(w.0)) {
         // SAFETY: a registered buffer stays put until it is unregistered,
         // and nothing else runs on its stack meanwhile.
@@ -381,13 +345,7 @@ pub(crate) fn collect_words(
 ///
 /// # Safety
 /// The range is mapped and readable.
-unsafe fn scan(
-    from: usize,
-    to: usize,
-    skip: &std::ops::Range<usize>,
-    hook: Option<crate::native::SlabFn>,
-    out: &mut Vec<u64>,
-) {
+unsafe fn scan(from: usize, to: usize, skip: &std::ops::Range<usize>, hook: Option<crate::native::SlabFn>, out: &mut Vec<u64>) {
     let capacity = to.saturating_sub(from) / 8;
     if capacity == 0 {
         return;
@@ -403,13 +361,7 @@ unsafe fn scan(
     out.resize(start + capacity, 0);
     // SAFETY: coverage() admits only targets with native bootstrap.
     // The pinned range covers at most capacity complete aligned words.
-    let n = unsafe {
-        scan.call(
-            std::ptr::null(),
-            span.as_ptr() as u64,
-            out[start..].as_mut_ptr() as u64,
-        )
-    };
+    let n = unsafe { scan.call(std::ptr::null(), span.as_ptr() as u64, out[start..].as_mut_ptr() as u64) };
     assert!(n <= capacity as u64);
     out.truncate(start + n as usize);
 }
@@ -461,9 +413,7 @@ pub(crate) mod yields;
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "wasi")))]
 fn active_buffer(regs: usize, scratch: usize, limit: usize) -> Option<Vec<u64>> {
     let n = regs.checked_add(scratch)?;
-    if n > limit {
-        return None;
-    }
+    if n > limit { return None }
     let mut words = Vec::new();
     words.try_reserve_exact(n).ok()?;
     Some(words)
@@ -502,9 +452,7 @@ impl WideSpill {
     fn reserve(&mut self, key: (usize, u32), n: usize, limit: usize) -> Option<*mut u64> {
         self.pending = None;
         let bytes = n.checked_mul(8)?;
-        if n == 0 || n > limit || bytes > isize::MAX as usize {
-            return None;
-        }
+        if n == 0 || n > limit || bytes > isize::MAX as usize { return None }
         if n > self.words.len() {
             self.words.try_reserve_exact(n - self.words.len()).ok()?;
         }
@@ -538,11 +486,7 @@ fn wide_spill_requires_the_exact_one_shot_loan() {
     assert!(spill.reserve(key, 600, 599).is_none());
     assert!(!spill.take(key, ptr, 600));
     assert!(spill.reserve(key, usize::MAX, usize::MAX).is_none());
-    assert!(
-        spill
-            .reserve(key, isize::MAX as usize / 8 + 1, usize::MAX)
-            .is_none()
-    );
+    assert!(spill.reserve(key, isize::MAX as usize / 8 + 1, usize::MAX).is_none());
 }
 
 /// One synchronous WASI collection at an approved boundary. Never expose
@@ -579,16 +523,8 @@ pub mod wasi {
     }
 
     impl Attempt {
-        pub(crate) fn bind(
-            &self,
-            scope: crate::task::ScopeId,
-            child: Option<crate::task::TaskId>,
-        ) -> Option<WaitLease> {
-            let mut lease = self.prior.unwrap_or(WaitLease {
-                scope,
-                child,
-                after: 0,
-            });
+        pub(crate) fn bind(&self, scope: crate::task::ScopeId, child: Option<crate::task::TaskId>) -> Option<WaitLease> {
+            let mut lease = self.prior.unwrap_or(WaitLease { scope, child, after: 0 });
             if lease.scope != scope || (lease.child.is_some() && lease.child != child) {
                 return None;
             }
@@ -628,19 +564,8 @@ pub mod wasi {
     // belongs to exactly one invocation, even when resume reuses addresses.
     enum PartialPark {
         Worker(usize, u64),
-        MirLeaf {
-            state: usize,
-            pc: u32,
-            key: u64,
-            caller: u64,
-        },
-        Wait {
-            state: usize,
-            pc: u32,
-            key: u64,
-            frames: usize,
-            mir: bool,
-        },
+        MirLeaf { state: usize, pc: u32, key: u64, caller: u64 },
+        Wait { state: usize, pc: u32, key: u64, frames: usize, mir: bool },
     }
 
     pub(crate) struct YieldRoots {
@@ -673,33 +598,15 @@ pub mod wasi {
         generation
     }
 
-    pub(crate) fn receive(
-        ctx: *mut NativeCtx,
-        body: usize,
-        invoke: impl FnOnce() -> u64,
-    ) -> (u64, u64, Option<Box<YieldRoots>>) {
-        let Some(generation) = NEXT.get().checked_add(1) else {
-            return (invoke(), 0, None);
-        };
+    pub(crate) fn receive(ctx: *mut NativeCtx, body: usize, invoke: impl FnOnce() -> u64) -> (u64, u64, Option<Box<YieldRoots>>) {
+        let Some(generation) = NEXT.get().checked_add(1) else { return (invoke(), 0, None) };
         NEXT.set(generation);
         let outer = OFFER.replace(Some(YieldRoots {
-            generation,
-            ctx: ctx as usize,
-            body,
-            state: 0,
-            homes: (0, 0),
-            wait_arg: None,
-            mixed_yield: false,
-            delegation: None,
-            inventory: None,
-            partial: None,
-            words: Vec::new(),
+            generation, ctx: ctx as usize, body, state: 0, homes: (0, 0), wait_arg: None, mixed_yield: false, delegation: None, inventory: None, partial: None, words: Vec::new(),
         }));
         // Native entries cannot unwind through their extern C boundary.
         let out = invoke();
-        let roots = OFFER
-            .replace(outer)
-            .filter(|r| r.generation == generation && r.state != 0);
+        let roots = OFFER.replace(outer).filter(|r| r.generation == generation && r.state != 0);
         (out, generation, roots.map(Box::new))
     }
 
@@ -723,30 +630,13 @@ pub mod wasi {
     pub unsafe fn offer_delegation(ctx: &NativeCtx, words: &[u64], handle: u64) {
         // SAFETY: as in coil_native_coro_done, observe only the current
         // heap. Never retain an object pointer across a resume.
-        let Some(heap) = (unsafe { ctx.heap.as_ref() }) else {
-            return;
-        };
-        let Some(crate::Object::Coroutine(gc)) = heap.find_object_by_addr(handle) else {
-            return;
-        };
+        let Some(heap) = (unsafe { ctx.heap.as_ref() }) else { return };
+        let Some(crate::Object::Coroutine(gc)) = heap.find_object_by_addr(handle) else { return };
         let child = gc.as_ref();
-        if child.state != crate::CoroState::Suspended {
-            return;
-        }
-        let Some(call) = child.native.as_ref().and_then(|f| f.call.as_ref()) else {
-            return;
-        };
-        let Some(identity) = call.yield_identity() else {
-            return;
-        };
-        offer_direct(
-            ctx,
-            words,
-            &[],
-            None,
-            true,
-            Some(super::yields::Delegation { handle, identity }),
-        );
+        if child.state != crate::CoroState::Suspended { return }
+        let Some(call) = child.native.as_ref().and_then(|f| f.call.as_ref()) else { return };
+        let Some(identity) = call.yield_identity() else { return };
+        offer_direct(ctx, words, &[], None, true, Some(super::yields::Delegation { handle, identity }));
     }
 
     /// # Safety
@@ -757,19 +647,12 @@ pub mod wasi {
     }
 
     fn offer_direct(
-        ctx: &NativeCtx,
-        regs: &[u64],
-        scratch: &[u64],
-        wait_arg: Option<i64>,
-        mixed_yield: bool,
-        delegation: Option<super::yields::Delegation>,
+        ctx: &NativeCtx, regs: &[u64], scratch: &[u64], wait_arg: Option<i64>,
+        mixed_yield: bool, delegation: Option<super::yields::Delegation>,
     ) {
         let Some(mut r) = OFFER.take() else { return };
-        if r.ctx != std::ptr::from_ref(ctx) as usize
-            || r.body != ctx.entry_data as usize
-            || r.partial.is_some()
-            || r.state != 0
-            || regs.len().saturating_add(scratch.len()) > WORDS
+        if r.ctx != std::ptr::from_ref(ctx) as usize || r.body != ctx.entry_data as usize
+            || r.partial.is_some() || r.state != 0 || regs.len().saturating_add(scratch.len()) > WORDS
         {
             return;
         }
@@ -788,26 +671,12 @@ pub mod wasi {
     /// The just-parked, standalone MIR activation owns every word.
     /// The caller validated every frame and the actual blocking operand.
     /// Do not replace a direct offer or lend this copy to a direct wait.
-    pub unsafe fn offer_inventory(
-        ctx: &NativeCtx,
-        regs: &[u64],
-        scratch: &[u64],
-        frames: usize,
-        operand: u64,
-    ) {
+    pub unsafe fn offer_inventory(ctx: &NativeCtx, regs: &[u64], scratch: &[u64], frames: usize, operand: u64) {
         let Some(mut r) = OFFER.take() else { return };
-        if super::on()
-            && frames != 0
-            && frames <= active_limit()
-            && r.ctx == std::ptr::from_ref(ctx) as usize
-            && r.body == ctx.entry_data as usize
-            && r.partial.is_none()
-            && r.state == 0
-            && !ctx.parked.is_null()
-            && matches!(
-                ctx.park_kind,
-                crate::native::PARK_WAIT | crate::native::PARK_BELOW
-            )
+        if super::on() && frames != 0 && frames <= active_limit()
+            && r.ctx == std::ptr::from_ref(ctx) as usize && r.body == ctx.entry_data as usize
+            && r.partial.is_none() && r.state == 0 && !ctx.parked.is_null()
+            && matches!(ctx.park_kind, crate::native::PARK_WAIT | crate::native::PARK_BELOW)
             && let Some(copy) = super::copy_active(regs, scratch, active_limit())
         {
             r.state = ctx.parked as usize;
@@ -824,29 +693,20 @@ pub mod wasi {
     /// alone. No intermediate state is a direct wait or a complete offer.
     pub unsafe fn offer_below(ctx: &NativeCtx, words: &[u64], child: usize, handle: Option<u64>) {
         let Some(mut r) = OFFER.take() else { return };
-        if r.ctx != std::ptr::from_ref(ctx) as usize
-            || r.state != 0
-            || ctx.parked.is_null()
-            || ctx.park_kind != crate::native::PARK_BELOW
+        if r.ctx != std::ptr::from_ref(ctx) as usize || r.state != 0
+            || ctx.parked.is_null() || ctx.park_kind != crate::native::PARK_BELOW
         {
             return;
         }
         match (r.partial, handle) {
             (None, Some(h)) if child == 0 && h != 0 && r.body != ctx.entry_data as usize => {
-                let Some(copy) = super::copy_active(words, &[], active_limit()) else {
-                    return;
-                };
+                let Some(copy) = super::copy_active(words, &[], active_limit()) else { return };
                 r.words = copy;
                 r.partial = Some(PartialPark::Worker(ctx.parked as usize, h));
             }
-            (Some(PartialPark::Worker(state, h)), None)
-                if state == child
-                    && r.body == ctx.entry_data as usize
-                    && state != ctx.parked as usize =>
-            {
-                let Some(copy) = super::copy_active(words, &r.words, active_limit()) else {
-                    return;
-                };
+            (Some(PartialPark::Worker(state, h)), None) if state == child && r.body == ctx.entry_data as usize
+                && state != ctx.parked as usize => {
+                let Some(copy) = super::copy_active(words, &r.words, active_limit()) else { return };
                 r.words = copy;
                 r.partial = None;
                 r.state = ctx.parked as usize;
@@ -862,52 +722,20 @@ pub mod wasi {
     /// leaf offered under its live call record. Neither pointer is followed.
     /// A compiled caller must still take this box before publication.
     pub unsafe fn offer_mir_wait(
-        ctx: &NativeCtx,
-        words: &[u64],
-        pc: u32,
-        record: u64,
-        child: usize,
-        target: u32,
-        operand: u64,
+        ctx: &NativeCtx, words: &[u64], pc: u32, record: u64, child: usize, target: u32, operand: u64,
     ) {
         let Some(mut r) = OFFER.take() else { return };
-        let Some(PartialPark::MirLeaf {
-            state,
-            pc: leaf,
-            key,
-            caller,
-        }) = r.partial.take()
-        else {
-            return;
-        };
-        if r.ctx != std::ptr::from_ref(ctx) as usize
-            || r.state != 0
-            || ctx.parked.is_null()
-            || r.body == 0
-            || r.body == ctx.entry_data as usize
-            || ctx.park_kind != crate::native::PARK_WAIT
-            || state != child
-            || state == ctx.parked as usize
-            || leaf != target
-            || caller != record
-            || key != operand
-            || words.is_empty()
-            || r.words
-                .len()
-                .checked_add(words.len())
-                .is_none_or(|n| n > active_limit())
+        let Some(PartialPark::MirLeaf { state, pc: leaf, key, caller }) = r.partial.take() else { return };
+        if r.ctx != std::ptr::from_ref(ctx) as usize || r.state != 0 || ctx.parked.is_null()
+            || r.body == 0 || r.body == ctx.entry_data as usize || ctx.park_kind != crate::native::PARK_WAIT
+            || state != child || state == ctx.parked as usize || leaf != target || caller != record || key != operand
+            || words.is_empty() || r.words.len().checked_add(words.len()).is_none_or(|n| n > active_limit())
             || r.words.try_reserve(words.len()).is_err()
         {
             return;
         }
         r.words.extend_from_slice(words);
-        r.partial = Some(PartialPark::Wait {
-            state: ctx.parked as usize,
-            pc,
-            key,
-            frames: 2,
-            mir: true,
-        });
+        r.partial = Some(PartialPark::Wait { state: ctx.parked as usize, pc, key, frames: 2, mir: true });
         OFFER.set(Some(r));
     }
 
@@ -916,20 +744,12 @@ pub mod wasi {
     /// unwind order. The leaf has a typed condition key. Every subsequent
     /// direct caller must own the exact previous record and name its body.
     pub unsafe fn offer_wait_frame(
-        ctx: &NativeCtx,
-        words: &[u64],
-        pc: u32,
-        child: usize,
-        key: Option<u64>,
-        generator: bool,
-        calls: impl FnOnce(u32, bool) -> bool,
+        ctx: &NativeCtx, words: &[u64], pc: u32, child: usize, key: Option<u64>,
+        generator: bool, calls: impl FnOnce(u32, bool) -> bool,
     ) {
         let Some(mut r) = OFFER.take() else { return };
-        if r.ctx != std::ptr::from_ref(ctx) as usize
-            || r.body == 0
-            || r.state != 0
-            || ctx.parked.is_null()
-            || ctx.park_kind != crate::native::PARK_WAIT
+        if r.ctx != std::ptr::from_ref(ctx) as usize || r.body == 0
+            || r.state != 0 || ctx.parked.is_null() || ctx.park_kind != crate::native::PARK_WAIT
             || generator != (ctx.calls == 0)
         {
             return;
@@ -939,44 +759,21 @@ pub mod wasi {
         // alone cannot authorize a wait, even if its key matches.
         if ctx.entry_data == 0 {
             let Some(key) = key else { return };
-            if child != 0 || generator || r.partial.is_some() || words.is_empty() {
-                return;
-            }
-            let Some(copy) = super::copy_active(words, &[], active_limit()) else {
-                return;
-            };
+            if child != 0 || generator || r.partial.is_some() || words.is_empty() { return }
+            let Some(copy) = super::copy_active(words, &[], active_limit()) else { return };
             r.words = copy;
-            r.partial = Some(PartialPark::MirLeaf {
-                state,
-                pc,
-                key,
-                caller: ctx.calls,
-            });
+            r.partial = Some(PartialPark::MirLeaf { state, pc, key, caller: ctx.calls });
             OFFER.set(Some(r));
             return;
         }
-        if r.body != ctx.entry_data as usize {
-            return;
-        }
+        if r.body != ctx.entry_data as usize { return }
         let (key, frames) = match (r.partial.take(), key) {
             (None, Some(key)) if child == 0 && !generator => (key, 1),
-            (
-                Some(PartialPark::Wait {
-                    state: prev,
-                    pc: target,
-                    key,
-                    frames,
-                    mir,
-                }),
-                None,
-            ) if prev == child && prev != state && calls(target, mir) => (key, frames + 1),
+            (Some(PartialPark::Wait { state: prev, pc: target, key, frames, mir }), None)
+                if prev == child && prev != state && calls(target, mir) => (key, frames + 1),
             _ => return,
         };
-        if words.is_empty()
-            || r.words
-                .len()
-                .checked_add(words.len())
-                .is_none_or(|n| n > active_limit())
+        if words.is_empty() || r.words.len().checked_add(words.len()).is_none_or(|n| n > active_limit())
             || r.words.try_reserve(words.len()).is_err()
         {
             return;
@@ -986,13 +783,7 @@ pub mod wasi {
             r.state = state;
             r.inventory = Some((ctx.park_kind, key, frames));
         } else {
-            r.partial = Some(PartialPark::Wait {
-                state,
-                pc,
-                key,
-                frames,
-                mir: false,
-            });
+            r.partial = Some(PartialPark::Wait { state, pc, key, frames, mir: false });
         }
         OFFER.set(Some(r));
     }
@@ -1007,32 +798,16 @@ pub mod wasi {
             (self.generation, self.state)
         }
 
-        pub(crate) fn append(
-            &self,
-            body: usize,
-            view: (u64, u64),
-            words: &mut Vec<u64>,
-        ) -> Option<()> {
-            if self.inventory.is_some()
-                || self.body != body
-                || self.homes != view
+        pub(crate) fn append(&self, body: usize, view: (u64, u64), words: &mut Vec<u64>) -> Option<()> {
+            if self.inventory.is_some() || self.body != body || self.homes != view
                 || words.len().checked_add(self.words.len())? > crate::roots::limit().min(WORDS)
             {
                 return None;
             }
             words.extend_from_slice(&self.words);
             if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
-                let kind = if self.wait_arg.is_some() {
-                    "wait"
-                } else {
-                    "yield"
-                };
-                eprintln!(
-                    "coil roots: wasi {kind} generation={} words={} total={}",
-                    self.generation,
-                    self.words.len(),
-                    words.len()
-                );
+                let kind = if self.wait_arg.is_some() { "wait" } else { "yield" };
+                eprintln!("coil roots: wasi {kind} generation={} words={} total={}", self.generation, self.words.len(), words.len());
             }
             Some(())
         }
@@ -1044,9 +819,7 @@ pub mod wasi {
 
     struct Clear;
     impl Drop for Clear {
-        fn drop(&mut self) {
-            ACTIVE.set(None);
-        }
+        fn drop(&mut self) { ACTIVE.set(None); }
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -1076,48 +849,29 @@ pub mod wasi {
 
     /// Consume a wide loan before any read, even on a mismatch.
     pub fn take_spill(ctx: *mut NativeCtx, pc: u64, words: *const u64, n: usize) -> bool {
-        if n <= WORDS {
-            return !words.is_null();
-        }
-        WIDE.with_borrow_mut(|s| s.take((ctx as usize, pc as u32), words, n))
-            && pc <= u64::from(u32::MAX)
+        if n <= WORDS { return !words.is_null() }
+        WIDE.with_borrow_mut(|s| s.take((ctx as usize, pc as u32), words, n)) && pc <= u64::from(u32::MAX)
     }
 
     /// Budget for a complete active set, independent of the per-site
     /// scratch capacity. Caller storage is reserved before collection.
-    pub fn active_limit() -> usize {
-        crate::roots::limit()
-    }
+    pub fn active_limit() -> usize { crate::roots::limit() }
 
     // Only validated direct chains and interpreter activations can use
     // the aggregate budget. Parked owners check both bounds on append.
     fn install(
-        ctx: *mut NativeCtx,
-        body: usize,
-        regs: &[u64],
-        scratch: &[u64],
-        census_frames: Option<usize>,
-        trigger: Option<Pressure>,
+        ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], census_frames: Option<usize>, trigger: Option<Pressure>,
         source: Source,
     ) -> Option<Clear> {
-        if ACTIVE.take().is_some() || census_frames == Some(0) {
-            return None;
-        }
+        if ACTIVE.take().is_some() || census_frames == Some(0) { return None }
         let limit = match (source, census_frames, trigger) {
             (Source::Interpreter, None, _) => return None,
-            (Source::Interpreter, Some(_), _)
-            | (
-                Source::Applied,
-                Some(_),
-                None | Some(Pressure::Applied | Pressure::CompiledApply | Pressure::Resolved),
-            )
+            (Source::Interpreter, Some(_), _) | (Source::Applied, Some(_), None | Some(Pressure::Applied | Pressure::CompiledApply | Pressure::Resolved))
             | (Source::ExplicitCompiledChain | Source::MixedMain, _, None)
             | (Source::Compiled, Some(1), None)
             | (Source::Compiled, Some(_), Some(Pressure::Compiled)) => active_limit(),
             _ => {
-                if census_frames.is_some_and(|n| n > FRAMES) {
-                    return None;
-                }
+                if census_frames.is_some_and(|n| n > FRAMES) { return None }
                 active_limit().min(WORDS)
             }
         };
@@ -1132,27 +886,14 @@ pub mod wasi {
             }
             return None;
         };
-        let compiled_chain = matches!(
-            source,
-            Source::ExplicitCompiledChain | Source::MixedMain | Source::Mixed
-        );
+        let compiled_chain = matches!(source, Source::ExplicitCompiledChain | Source::MixedMain | Source::Mixed);
         let mixed_main = source == Source::MixedMain;
         let (apply_depth, census_frames) = if source == Source::Applied {
             (census_frames, None)
         } else {
             (None, census_frames)
         };
-        ACTIVE.set(Some(Snapshot {
-            ctx,
-            body,
-            census_frames,
-            mixed_main,
-            apply_depth,
-            attempt: None,
-            trigger,
-            compiled_chain,
-            words,
-        }));
+        ACTIVE.set(Some(Snapshot { ctx, body, census_frames, mixed_main, apply_depth, attempt: None, trigger, compiled_chain, words }));
         Some(Clear)
     }
 
@@ -1160,35 +901,15 @@ pub mod wasi {
     /// Supply the complete contiguous register and home buffer of a
     /// verified direct interpreter chain through main. Invoke only the
     /// matching explicit collection while the activation is suspended.
-    pub unsafe fn publish_interpreted(
-        ctx: *mut NativeCtx,
-        body: usize,
-        regs: &[u64],
-        frames: usize,
-        invoke: impl FnOnce() -> u64,
-    ) -> u64 {
-        let _clear = install(
-            ctx,
-            body,
-            regs,
-            &[],
-            Some(frames),
-            None,
-            Source::Interpreter,
-        );
+    pub unsafe fn publish_interpreted(ctx: *mut NativeCtx, body: usize, regs: &[u64], frames: usize, invoke: impl FnOnce() -> u64) -> u64 {
+        let _clear = install(ctx, body, regs, &[], Some(frames), None, Source::Interpreter);
         invoke()
     }
 
     /// # Safety
     /// A standalone all-MIR activation validated through each resolved
     /// call, with no outstanding arguments. For this explicit call only.
-    pub unsafe fn publish_applied(
-        ctx: *mut NativeCtx,
-        body: usize,
-        regs: &[u64],
-        depth: usize,
-        invoke: impl FnOnce() -> u64,
-    ) -> u64 {
+    pub unsafe fn publish_applied(ctx: *mut NativeCtx, body: usize, regs: &[u64], depth: usize, invoke: impl FnOnce() -> u64) -> u64 {
         let _clear = install(ctx, body, regs, &[], Some(depth), None, Source::Applied);
         invoke()
     }
@@ -1199,32 +920,15 @@ pub mod wasi {
     /// another call from this copy, even if park addresses are reused.
     /// Only a committed header edge supplies scratch, including when empty.
     pub unsafe fn publish_resolved<R>(
-        ctx: *mut NativeCtx,
-        main: usize,
-        words: &[u64],
-        depth: usize,
-        prior: Option<WaitLease>,
-        scratch: Option<&[u64]>,
-        invoke: impl FnOnce() -> R,
+        ctx: *mut NativeCtx, main: usize, words: &[u64], depth: usize, prior: Option<WaitLease>,
+        scratch: Option<&[u64]>, invoke: impl FnOnce() -> R,
     ) -> (R, Option<WaitLease>) {
         let poll = scratch.map(|_| Pressure::Resolved);
-        let Some(_guard) = install(
-            ctx,
-            main,
-            words,
-            scratch.unwrap_or_default(),
-            Some(depth),
-            poll,
-            Source::Applied,
-        ) else {
-            return (invoke(), None);
-        };
+        let Some(_guard) = install(ctx, main, words, scratch.unwrap_or_default(), Some(depth), poll, Source::Applied)
+            else { return (invoke(), None) };
         let mut snap = ACTIVE.take().expect("freshly installed active snapshot");
         let receipt = std::rc::Rc::new(Cell::new(None));
-        snap.attempt = Some(Attempt {
-            prior,
-            result: receipt.clone(),
-        });
+        snap.attempt = Some(Attempt { prior, result: receipt.clone() });
         snap.compiled_chain = true;
         ACTIVE.set(Some(snap));
         let result = invoke();
@@ -1234,13 +938,7 @@ pub mod wasi {
     /// # Safety
     /// Publish a complete compiled spill for the matching explicit
     /// collection. Only a fully compiled sole main may supply depth here.
-    pub unsafe fn publish(
-        ctx: *mut NativeCtx,
-        body: usize,
-        regs: &[u64],
-        census_frames: Option<usize>,
-        invoke: impl FnOnce() -> u64,
-    ) -> u64 {
+    pub unsafe fn publish(ctx: *mut NativeCtx, body: usize, regs: &[u64], census_frames: Option<usize>, invoke: impl FnOnce() -> u64) -> u64 {
         let _clear = install(ctx, body, regs, &[], census_frames, None, Source::Compiled);
         invoke()
     }
@@ -1250,33 +948,16 @@ pub mod wasi {
     /// including the current spill. Only a fully compiled application
     /// may supply census depth. Drop the guard after this host call.
     pub unsafe fn publish_chain(
-        ctx: *mut NativeCtx,
-        body: usize,
-        callers: &[u64],
-        current: &[u64],
-        frames: Option<usize>,
+        ctx: *mut NativeCtx, body: usize, callers: &[u64], current: &[u64], frames: Option<usize>,
     ) -> Option<impl Drop + use<>> {
-        install(
-            ctx,
-            body,
-            callers,
-            current,
-            frames,
-            None,
-            Source::ExplicitCompiledChain,
-        )
+        install(ctx, body, callers, current, frames, None, Source::ExplicitCompiledChain)
     }
 
     /// # Safety
     /// The spill belongs to the sole compiled entry with no caller. MIR
     /// links both register buffers while running, even across compiled
     /// calls. An unlinked park needs its own proof in the driver's walk.
-    pub unsafe fn publish_mixed_main(
-        ctx: *mut NativeCtx,
-        body: usize,
-        regs: &[u64],
-        invoke: impl FnOnce() -> u64,
-    ) -> u64 {
+    pub unsafe fn publish_mixed_main(ctx: *mut NativeCtx, body: usize, regs: &[u64], invoke: impl FnOnce() -> u64) -> u64 {
         let _clear = if super::on() && super::WORDS.lock().is_empty() {
             install(ctx, body, regs, &[], None, None, Source::MixedMain)
         } else {
@@ -1293,11 +974,7 @@ pub mod wasi {
     /// may be linked. This grants no authority over scheduler owners.
     #[allow(clippy::ptr_arg)] // Registration identifies Vecs, not their allocations.
     pub unsafe fn publish_mir_main(
-        ctx: *mut NativeCtx,
-        body: usize,
-        regs: &Vec<u64>,
-        scratch: &Vec<u64>,
-        invoke: impl FnOnce() -> u64,
+        ctx: *mut NativeCtx, body: usize, regs: &Vec<u64>, scratch: &Vec<u64>, invoke: impl FnOnce() -> u64,
     ) -> u64 {
         let linked = matches!(super::WORDS.lock().as_slice(), [(base, r), (other, s)]
             if base == other && *r == std::ptr::from_ref(regs) as usize && *s == std::ptr::from_ref(scratch) as usize);
@@ -1313,12 +990,7 @@ pub mod wasi {
     /// # Safety
     /// As for publish_chain, with the matching MIR entry and its copied
     /// argument also validated. Never certify parked owners on this path.
-    pub unsafe fn publish_mixed(
-        ctx: *mut NativeCtx,
-        main: usize,
-        regs: &[u64],
-        invoke: impl FnOnce() -> u64,
-    ) -> u64 {
+    pub unsafe fn publish_mixed(ctx: *mut NativeCtx, main: usize, regs: &[u64], invoke: impl FnOnce() -> u64) -> u64 {
         let _clear = install(ctx, main, regs, &[], None, None, Source::Mixed);
         invoke()
     }
@@ -1327,12 +999,7 @@ pub mod wasi {
     /// After the back edge's last move, supply the complete active
     /// chain and its actual depth. Keep the guard only across this poll.
     pub unsafe fn header(
-        ctx: *mut NativeCtx,
-        body: usize,
-        regs: &[u64],
-        scratch: &[u64],
-        frames: usize,
-        trigger: Pressure,
+        ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], frames: usize, trigger: Pressure,
     ) -> Option<impl Drop + use<>> {
         let source = match trigger {
             Pressure::Resolved => return None, // requires a caller receipt
@@ -1343,8 +1010,7 @@ pub mod wasi {
                 // Never lend the caller across a pending cleanup. Scheduler
                 // releases are separately checked by host_collect.
                 let heap = unsafe { ctx.as_ref()?.heap.as_ref()? };
-                if heap.drops_due() || heap.slab_remote_frees_due() || crate::memory::orphans_due()
-                {
+                if heap.drops_due() || heap.slab_remote_frees_due() || crate::memory::orphans_due() {
                     return None;
                 }
                 // Only apply_depth is set. A coroutine requires an
@@ -1352,15 +1018,7 @@ pub mod wasi {
                 Source::Applied
             }
         };
-        install(
-            ctx,
-            body,
-            regs,
-            scratch,
-            Some(frames),
-            Some(trigger),
-            source,
-        )
+        install(ctx, body, regs, scratch, Some(frames), Some(trigger), source)
     }
 
     // Explicit collection can run task releases or drops before it
@@ -1370,8 +1028,7 @@ pub mod wasi {
     pub(crate) fn withdraw_chain(registered: bool) {
         if let Some(snap) = ACTIVE.take()
             && !registered
-            && !snap.compiled_chain
-            && snap.apply_depth.is_none()
+            && !snap.compiled_chain && snap.apply_depth.is_none()
         {
             ACTIVE.set(Some(snap));
         }
@@ -1381,16 +1038,15 @@ pub mod wasi {
     // publication before running an ordinary interpreter safepoint.
     pub(crate) fn withdraw_pressure(ctx: *mut NativeCtx) -> Option<Pressure> {
         let snap = ACTIVE.take()?;
-        if snap.ctx == ctx && snap.trigger.is_some() {
-            return snap.trigger;
-        }
+        if snap.ctx == ctx && snap.trigger.is_some() { return snap.trigger }
         ACTIVE.set(Some(snap));
         None
     }
 
     pub(crate) fn take(ctx: *mut NativeCtx, body: usize, pressure: bool) -> Option<Snapshot> {
         let snap = ACTIVE.take()?;
-        (snap.ctx == ctx && snap.body == body && snap.trigger.is_some() == pressure).then_some(snap)
+        (snap.ctx == ctx && snap.body == body && snap.trigger.is_some() == pressure)
+            .then_some(snap)
     }
 }
 
@@ -1409,10 +1065,7 @@ struct Registry {
     entries: Vec<Publication>,
 }
 
-static PARKED: Mutex<Registry> = Mutex::new(Registry {
-    last: 0,
-    entries: Vec::new(),
-});
+static PARKED: Mutex<Registry> = Mutex::new(Registry { last: 0, entries: Vec::new() });
 
 pub struct ParkedWords(usize);
 
@@ -1423,12 +1076,7 @@ impl ParkedWords {
     /// # Safety
     /// The caller owns the unique stable box at `key`, supplies its entire
     /// immutable word set, and revokes the token before moving or freeing it.
-    pub unsafe fn publish(
-        key: usize,
-        regs: &[u64],
-        scratch: &[u64],
-        send: Option<u64>,
-    ) -> Option<Self> {
+    pub unsafe fn publish(key: usize, regs: &[u64], scratch: &[u64], send: Option<u64>) -> Option<Self> {
         // SAFETY: same immutable lease, without an operation witness.
         unsafe { Self::publish_stop(key, regs, scratch, send, None) }
     }
@@ -1439,16 +1087,9 @@ impl ParkedWords {
     /// Same as publish. A supplied operand must name the actual suspended
     /// resume handle or condition key, including its validated caller chain.
     pub unsafe fn publish_stop(
-        key: usize,
-        regs: &[u64],
-        scratch: &[u64],
-        send: Option<u64>,
-        operand: Option<u64>,
+        key: usize, regs: &[u64], scratch: &[u64], send: Option<u64>, operand: Option<u64>,
     ) -> Option<Self> {
-        let n = regs
-            .len()
-            .checked_add(scratch.len())?
-            .checked_add(usize::from(send.is_some()))?;
+        let n = regs.len().checked_add(scratch.len())?.checked_add(usize::from(send.is_some()))?;
         if key == 0 || regs.is_empty() {
             return None;
         }
@@ -1464,12 +1105,7 @@ impl ParkedWords {
         // On exhaustion all future publications fail closed.
         registry.last = registry.last.checked_add(1)?;
         let generation = std::num::NonZeroUsize::new(registry.last)?;
-        registry.entries.push(Publication {
-            operand,
-            key,
-            generation,
-            words,
-        });
+        registry.entries.push(Publication { operand, key, generation, words });
         Some(Self(key))
     }
 }
@@ -1477,10 +1113,7 @@ impl ParkedWords {
 impl Drop for ParkedWords {
     fn drop(&mut self) {
         let all = &mut PARKED.lock().entries;
-        let i = all
-            .iter()
-            .position(|p| p.key == self.0)
-            .expect("published activation");
+        let i = all.iter().position(|p| p.key == self.0).expect("published activation");
         all.swap_remove(i);
     }
 }
@@ -1492,25 +1125,14 @@ pub(crate) fn stop_operand(key: usize) -> Option<(std::num::NonZeroUsize, u64)> 
 }
 
 pub(crate) fn parked_generation(key: usize) -> Option<std::num::NonZeroUsize> {
-    PARKED
-        .lock()
-        .entries
-        .iter()
-        .find(|p| p.key == key)
-        .map(|p| p.generation)
+    PARKED.lock().entries.iter().find(|p| p.key == key).map(|p| p.generation)
 }
 
 /// A status-only wake cannot mutate the exclusively parked activation.
 /// Invalidate its blocked receipt before issuing the ready receipt.
-pub(crate) fn renew_wait(
-    key: usize,
-    old: std::num::NonZeroUsize,
-) -> Option<std::num::NonZeroUsize> {
+pub(crate) fn renew_wait(key: usize, old: std::num::NonZeroUsize) -> Option<std::num::NonZeroUsize> {
     let mut registry = PARKED.lock();
-    let i = registry
-        .entries
-        .iter()
-        .position(|p| p.key == key && p.generation == old)?;
+    let i = registry.entries.iter().position(|p| p.key == key && p.generation == old)?;
     registry.last = registry.last.checked_add(1)?;
     let fresh = std::num::NonZeroUsize::new(registry.last)?;
     registry.entries[i].generation = fresh;
@@ -1524,16 +1146,9 @@ pub(crate) fn renew_wait(
 pub(crate) fn renew_pair(
     [(outer, later), (inner, earlier)]: [(usize, std::num::NonZeroUsize); 2],
 ) -> Option<(std::num::NonZeroUsize, std::num::NonZeroUsize)> {
-    if outer == inner || earlier >= later {
-        return None;
-    }
+    if outer == inner || earlier >= later { return None }
     let mut registry = PARKED.lock();
-    let find = |key, generation| {
-        registry
-            .entries
-            .iter()
-            .position(|p| p.key == key && p.generation == generation)
-    };
+    let find = |key, generation| registry.entries.iter().position(|p| p.key == key && p.generation == generation);
     let parent = find(outer, later)?;
     let child = find(inner, earlier)?;
     let first = std::num::NonZeroUsize::new(registry.last.checked_add(1)?)?;
@@ -1546,9 +1161,7 @@ pub(crate) fn renew_pair(
 
 pub(crate) fn append_parked(key: usize, out: &mut Vec<u64>) -> bool {
     let all = &PARKED.lock().entries;
-    let Some(p) = all.iter().find(|p| p.key == key) else {
-        return false;
-    };
+    let Some(p) = all.iter().find(|p| p.key == key) else { return false };
     if out.try_reserve(p.words.len()).is_err() {
         return false;
     }
@@ -1558,17 +1171,12 @@ pub(crate) fn append_parked(key: usize, out: &mut Vec<u64>) -> bool {
 
 /// The driver holds every call exclusively. Check the whole batch under
 /// one registry lock before exposing even the first activation's words.
-pub(crate) fn append_waits(
-    keys: &mut [(usize, std::num::NonZeroUsize)],
-    out: &mut Vec<u64>,
-) -> bool {
+pub(crate) fn append_waits(keys: &mut [(usize, std::num::NonZeroUsize)], out: &mut Vec<u64>) -> bool {
     append_publications(keys, out, usize::MAX)
 }
 
 pub(crate) fn append_publications(
-    keys: &mut [(usize, std::num::NonZeroUsize)],
-    out: &mut Vec<u64>,
-    budget: usize,
+    keys: &mut [(usize, std::num::NonZeroUsize)], out: &mut Vec<u64>, budget: usize,
 ) -> bool {
     keys.sort_unstable_by_key(|k| k.0);
     if keys.is_empty() || keys.windows(2).any(|w| w[0].0 == w[1].0) {
@@ -1581,18 +1189,9 @@ pub(crate) fn append_publications(
     let all = &PARKED.lock().entries;
     let mut len = 0usize;
     for &(key, generation) in keys.iter() {
-        let Some(p) = all
-            .iter()
-            .find(|p| p.key == key && p.generation == generation)
-        else {
-            return false;
-        };
-        let Some(total) = len.checked_add(p.words.len()) else {
-            return false;
-        };
-        if total > budget {
-            return false;
-        }
+        let Some(p) = all.iter().find(|p| p.key == key && p.generation == generation) else { return false };
+        let Some(total) = len.checked_add(p.words.len()) else { return false };
+        if total > budget { return false }
         len = total;
         copies.push(&p.words);
     }
@@ -1615,17 +1214,12 @@ fn active_mir_base() -> Option<usize> {
         [(base, left), (deep, 0)] if *base == thread && *left != 0 => *deep,
         _ => 0,
     });
-    (on()
-        && thread != 0
-        && top != 0
-        && TASK.get() == 0
-        && (top == thread || WORDS.lock().iter().all(|(base, _)| *base != thread)))
-    .then_some(top)
+    (on() && thread != 0 && top != 0 && TASK.get() == 0
+        && (top == thread || WORDS.lock().iter().all(|(base, _)| *base != thread))).then_some(top)
 }
 
 pub(crate) fn active_mir_buffers() -> bool {
-    active_mir_base()
-        .is_some_and(|top| WORDS.lock().iter().filter(|(base, _)| *base == top).count() == 2)
+    active_mir_base().is_some_and(|top| WORDS.lock().iter().filter(|(base, _)| *base == top).count() == 2)
 }
 
 // Each synchronous resume lends one edge for exactly the duration of
@@ -1651,9 +1245,7 @@ mod active {
     struct Loan;
     impl Drop for Loan {
         fn drop(&mut self) {
-            FRAMES.with_borrow_mut(|stack| {
-                stack.pop();
-            });
+            FRAMES.with_borrow_mut(|stack| { stack.pop(); });
         }
     }
 
@@ -1664,23 +1256,14 @@ mod active {
     /// frame. Both registered vectors must stay linked and unchanged until
     /// the call returns. None denotes only an explicit collection.
     pub unsafe fn with_active_mir(
-        ctx: *mut NativeCtx,
-        buffers: [*const Vec<u64>; 2],
-        words: usize,
-        resume: Option<u64>,
-        call: impl FnOnce() -> u64,
+        ctx: *mut NativeCtx, buffers: [*const Vec<u64>; 2], words: usize,
+        resume: Option<u64>, call: impl FnOnce() -> u64,
     ) -> u64 {
         let _loan = FRAMES.with_borrow_mut(|stack| {
             stack.try_reserve(1).ok()?;
             // SAFETY: the caller owns this linked context until return.
             let entry = unsafe { (*ctx).entry_data };
-            stack.push(Frame {
-                ctx: ctx as usize,
-                entry,
-                buffers: buffers.map(|p| p as usize),
-                words,
-                resume,
-            });
+            stack.push(Frame { ctx: ctx as usize, entry, buffers: buffers.map(|p| p as usize), words, resume });
             Some(Loan)
         });
         call()
@@ -1689,43 +1272,29 @@ mod active {
     // Match by vector identity, never registration order. Removal uses
     // swap_remove. A missing, extra, duplicated or foreign row fails closed.
     pub(crate) fn generator_buffers(
-        roots: &[(*mut NativeCtx, usize)],
-        chain: &[(u64, u64)],
+        roots: &[(*mut NativeCtx, usize)], chain: &[(u64, u64)],
     ) -> Option<usize> {
         let top = active_mir_base()?;
         FRAMES.with_borrow(|frames| census(frames, roots, chain, top, &WORDS.lock()))
     }
 
     fn census(
-        frames: &[Frame],
-        roots: &[(*mut NativeCtx, usize)],
-        chain: &[(u64, u64)],
-        top: usize,
-        words: &[(usize, usize)],
+        frames: &[Frame], roots: &[(*mut NativeCtx, usize)], chain: &[(u64, u64)],
+        top: usize, words: &[(usize, usize)],
     ) -> Option<usize> {
-        if chain.is_empty()
-            || frames.len() != chain.len().checked_add(1)?
-            || roots.len() != frames.len()
-            || words.iter().filter(|(base, _)| *base == top).count()
-                != frames.len().checked_mul(2)?
+        if chain.is_empty() || frames.len() != chain.len().checked_add(1)? || roots.len() != frames.len()
+            || words.iter().filter(|(base, _)| *base == top).count() != frames.len().checked_mul(2)?
         {
             return None;
         }
         let mut size = 0usize;
         for (i, (f, &(ctx, depth))) in frames.iter().zip(roots).enumerate() {
-            if depth != 1
-                || f.ctx != ctx as usize
-                || ctx.is_null()
-                || f.words == 0
+            if depth != 1 || f.ctx != ctx as usize || ctx.is_null() || f.words == 0
                 || f.resume != chain.get(i).map(|e| e.0)
                 || (i > 0 && f.entry != chain[i - 1].1)
                 || f.buffers[0] == f.buffers[1]
-                || frames[..i]
-                    .iter()
-                    .any(|p| p.ctx == f.ctx || p.buffers.iter().any(|b| f.buffers.contains(b)))
-                || f.buffers
-                    .iter()
-                    .any(|&b| b == 0 || words.iter().filter(|&&row| row == (top, b)).count() != 1)
+                || frames[..i].iter().any(|p| p.ctx == f.ctx || p.buffers.iter().any(|b| f.buffers.contains(b)))
+                || f.buffers.iter().any(|&b| b == 0 || words.iter().filter(|&&row| row == (top, b)).count() != 1)
             {
                 return None;
             }
@@ -1741,20 +1310,8 @@ mod active {
         let a = std::ptr::from_mut(&mut ids[0]).cast::<NativeCtx>();
         let b = std::ptr::from_mut(&mut ids[1]).cast::<NativeCtx>();
         let mut f = [
-            Frame {
-                ctx: a as usize,
-                entry: 7,
-                buffers: [10, 11],
-                words: 4,
-                resume: Some(42),
-            },
-            Frame {
-                ctx: b as usize,
-                entry: 8,
-                buffers: [12, 13],
-                words: 5,
-                resume: None,
-            },
+            Frame { ctx: a as usize, entry: 7, buffers: [10, 11], words: 4, resume: Some(42) },
+            Frame { ctx: b as usize, entry: 8, buffers: [12, 13], words: 5, resume: None },
         ];
         let roots = [(a, 1), (b, 1)];
         let edge = [(42, 8)];
@@ -1777,9 +1334,9 @@ mod active {
     }
 }
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use active::generator_buffers;
-#[cfg(not(target_family = "wasm"))]
 pub use active::with_active_mir;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use active::generator_buffers;
 
 /// A complete dense snapshot still needs every live execution stack.
 /// No partial register mask can substitute for an opaque activation.
@@ -1818,11 +1375,7 @@ fn os_stack_base() -> Option<usize> {
         let (mut addr, mut size) = (std::ptr::null_mut(), 0usize);
         let ok = libc::pthread_attr_getstack(&attr, &mut addr, &mut size) == 0;
         libc::pthread_attr_destroy(&mut attr);
-        if ok && size != 0 {
-            (addr as usize).checked_add(size)
-        } else {
-            None
-        }
+        if ok && size != 0 { (addr as usize).checked_add(size) } else { None }
     }
 }
 
@@ -1843,12 +1396,7 @@ fn os_stack_base() -> Option<usize> {
     (high != 0).then_some(high)
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    windows
-)))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
 fn os_stack_base() -> Option<usize> {
     None
 }
@@ -1865,9 +1413,7 @@ mod tests {
             assert_eq!(thread_stack_base(), 0);
             assert!(coverage().is_err());
             assert_eq!(thread_stack_base(), 0);
-        })
-        .join()
-        .unwrap();
+        }).join().unwrap();
     }
 
     #[cfg(not(target_family = "wasm"))]

@@ -3,10 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg(target_family = "wasm")]
-use super::nolib::Library;
 #[cfg(not(target_family = "wasm"))]
 use libloading::Library;
+#[cfg(target_family = "wasm")]
+use super::nolib::Library;
 
 use super::gate::DloadGate;
 use super::signature::FfiError;
@@ -307,11 +307,7 @@ fn c_library() -> Result<Library, FfiError> {
                 Err(e) => errors.push(format!("{name}: {e}")),
             }
         }
-        Err(FfiError::LibraryNotFound {
-            name: "c".into(),
-            tried,
-            detail: errors.join("; "),
-        })
+        Err(FfiError::LibraryNotFound { name: "c".into(), tried, detail: errors.join("; ") })
     }
 }
 
@@ -323,14 +319,7 @@ fn system_library(name: &str, lib: common::SystemLibrary) -> Result<Library, Ffi
     let not_here = |what: &str| FfiError::LibraryNotFound {
         name: name.to_string(),
         tried: Vec::new(),
-        detail: format!(
-            "{what} exists only on {}",
-            if what.contains("framework") {
-                "macOS"
-            } else {
-                "Windows"
-            }
-        ),
+        detail: format!("{what} exists only on {}", if what.contains("framework") { "macOS" } else { "Windows" }),
     };
     match lib {
         common::SystemLibrary::C => c_library(),
@@ -340,27 +329,17 @@ fn system_library(name: &str, lib: common::SystemLibrary) -> Result<Library, Ffi
             }
             let path = format!("/System/Library/Frameworks/{f}.framework/{f}");
             // SAFETY: a framework the system ships; its initialisers are the system's.
-            unsafe { Library::new(&path) }.map_err(|e| FfiError::LibraryNotFound {
-                name: name.to_string(),
-                tried: vec![path],
-                detail: e.to_string(),
-            })
+            unsafe { Library::new(&path) }.map_err(|e| FfiError::LibraryNotFound { name: name.to_string(), tried: vec![path], detail: e.to_string() })
         }
         common::SystemLibrary::WindowsDll(d) => {
             #[cfg(windows)]
             {
-                use libloading::os::windows::{
-                    LOAD_LIBRARY_SEARCH_SYSTEM32, Library as WinLibrary,
-                };
+                use libloading::os::windows::{Library as WinLibrary, LOAD_LIBRARY_SEARCH_SYSTEM32};
                 let file = format!("{d}.dll");
                 // SAFETY: a DLL the system ships, from System32 only.
                 unsafe { WinLibrary::load_with_flags(&file, LOAD_LIBRARY_SEARCH_SYSTEM32) }
                     .map(Into::into)
-                    .map_err(|e| FfiError::LibraryNotFound {
-                        name: name.to_string(),
-                        tried: vec![file],
-                        detail: e.to_string(),
-                    })
+                    .map_err(|e| FfiError::LibraryNotFound { name: name.to_string(), tried: vec![file], detail: e.to_string() })
             }
             #[cfg(not(windows))]
             Err(not_here(&format!("the system DLL `{d}`")))
@@ -374,13 +353,11 @@ fn this_process() -> Result<Library, FfiError> {
     #[cfg(unix)]
     return Ok(libloading::os::unix::Library::this().into());
     #[cfg(windows)]
-    return libloading::os::windows::Library::this()
-        .map(Into::into)
-        .map_err(|e| FfiError::LibraryNotFound {
-            name: "<this executable>".into(),
-            tried: Vec::new(),
-            detail: e.to_string(),
-        });
+    return libloading::os::windows::Library::this().map(Into::into).map_err(|e| FfiError::LibraryNotFound {
+        name: "<this executable>".into(),
+        tried: Vec::new(),
+        detail: e.to_string(),
+    });
 }
 
 #[cfg(test)]
@@ -582,16 +559,10 @@ mod tests {
     fn libc_aliases_resolve_to_the_c_library() {
         let gate = DloadGate::deny_all();
         for name in ["c", "libc", "libc.so.6", "libsystem", "ucrtbase", "msvcrt"] {
-            assert!(
-                gate.check_request(name).is_err(),
-                "pins and trust never cover {name:?}"
-            );
-            let lib =
-                resolve_library(name, None, &[], &gate).unwrap_or_else(|e| panic!("{name:?}: {e}"));
+            assert!(gate.check_request(name).is_err(), "pins and trust never cover {name:?}");
+            let lib = resolve_library(name, None, &[], &gate).unwrap_or_else(|e| panic!("{name:?}: {e}"));
             // SAFETY: looking a symbol up does not call it.
-            let strlen = unsafe {
-                lib.get::<unsafe extern "C" fn(*const std::ffi::c_char) -> usize>(b"strlen\0")
-            };
+            let strlen = unsafe { lib.get::<unsafe extern "C" fn(*const std::ffi::c_char) -> usize>(b"strlen\0") };
             assert!(strlen.is_ok(), "{name:?} has strlen");
         }
     }
@@ -708,29 +679,17 @@ mod tests {
     /// that says where it exists.
     #[test]
     fn system_libraries_load_from_the_system() {
-        let gate = DloadGate::from_consumer_trusted(
-            &[("kernel32".to_string(), "00".repeat(32))],
-            ["kernel32", "CoreServices"],
-        );
+        let gate = DloadGate::from_consumer_trusted(&[("kernel32".to_string(), "00".repeat(32))], ["kernel32", "CoreServices"]);
         for name in ["kernel32", "kernel32.dll", "CoreServices", "CoreFoundation"] {
-            assert!(
-                gate.check_request(name).is_err(),
-                "pins and trust never cover {name:?}"
-            );
+            assert!(gate.check_request(name).is_err(), "pins and trust never cover {name:?}");
         }
         let symbol = |name: &str, sym: &[u8]| {
-            let lib =
-                resolve_library(name, None, &[], &gate).unwrap_or_else(|e| panic!("{name:?}: {e}"));
+            let lib = resolve_library(name, None, &[], &gate).unwrap_or_else(|e| panic!("{name:?}: {e}"));
             // SAFETY: looking a symbol up does not call it.
-            assert!(
-                unsafe { lib.get::<unsafe extern "C" fn()>(sym) }.is_ok(),
-                "{name:?}"
-            );
+            assert!(unsafe { lib.get::<unsafe extern "C" fn()>(sym) }.is_ok(), "{name:?}");
         };
         let missing = |name: &str, system: &str| match resolve_library(name, None, &[], &gate) {
-            Err(e @ FfiError::LibraryNotFound { .. }) => {
-                assert!(e.to_string().contains(system), "{name:?}: {e}")
-            }
+            Err(e @ FfiError::LibraryNotFound { .. }) => assert!(e.to_string().contains(system), "{name:?}: {e}"),
             Err(e) => panic!("{name:?}: expected LibraryNotFound, got {e}"),
             Ok(_) => panic!("{name:?} loaded off its system"),
         };
@@ -808,16 +767,17 @@ mod tests {
             let path = missing_abs_lib(stem);
             match resolve_library(&path, None, &[], &gate) {
                 Err(FfiError::LibraryDenied { stem: got, .. }) => assert_eq!(got, *stem),
-                other => {
-                    panic!("expected LibraryDenied for {stem} without hash|trusted, got {other:?}")
-                }
+                other => panic!("expected LibraryDenied for {stem} without hash|trusted, got {other:?}"),
             }
         }
     }
 
     #[test]
     fn first_party_allow_plus_trusted_missing_file_is_not_found() {
-        let gate = DloadGate::from_consumer_trusted(&[], ["crypto", "tls", "regex", "time"]);
+        let gate = DloadGate::from_consumer_trusted(
+            &[],
+            ["crypto", "tls", "regex", "time"],
+        );
         for stem in DLOAD_PRODUCTION_STEMS {
             let path = missing_abs_lib(stem);
             match resolve_library(&path, None, &[], &gate) {
@@ -825,12 +785,7 @@ mod tests {
                 other => panic!("expected LibraryNotFound for trusted {stem}, got {other:?}"),
             }
         }
-        match resolve_library(
-            &missing_abs_lib("crypto"),
-            None,
-            &[],
-            &DloadGate::deny_all(),
-        ) {
+        match resolve_library(&missing_abs_lib("crypto"), None, &[], &DloadGate::deny_all()) {
             Err(FfiError::LibraryDenied { .. }) => {}
             other => panic!("deny_all: expected LibraryDenied, got {other:?}"),
         }

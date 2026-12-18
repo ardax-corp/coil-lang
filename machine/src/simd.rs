@@ -4,7 +4,7 @@
 
 use coil_simd::lanes::{self, LANES};
 use common::int_arith::{self, IntResult, IntTrap};
-use common::{Value, dense, simd};
+use common::{dense, simd, Value};
 
 #[inline]
 fn as_f64(bits: &[u64; LANES]) -> [f64; LANES] {
@@ -35,11 +35,7 @@ fn from_f64(lanes: &[f64; LANES]) -> [u64; LANES] {
 
 /// Each lane's exact int result, or the first lane's trap.
 #[inline]
-fn int_lanes(
-    lhs: &[u64; LANES],
-    rhs: &[u64; LANES],
-    f: fn(i64, i64) -> IntResult,
-) -> Result<[u64; LANES], IntTrap> {
+fn int_lanes(lhs: &[u64; LANES], rhs: &[u64; LANES], f: fn(i64, i64) -> IntResult) -> Result<[u64; LANES], IntTrap> {
     let mut o = [0u64; LANES];
     for i in 0..LANES {
         o[i] = f(lhs[i] as i64, rhs[i] as i64)? as u64;
@@ -50,12 +46,7 @@ fn int_lanes(
 /// Evaluate `VBin`. `scalar` is the frame-slot word for splat kinds. Int
 /// lanes trap like the scalar ops (overflow, division by zero).
 #[inline]
-pub fn eval_vbin(
-    kind: u8,
-    lhs: &[u64; LANES],
-    rhs: &[u64; LANES],
-    scalar: Value,
-) -> Result<[u64; LANES], IntTrap> {
+pub fn eval_vbin(kind: u8, lhs: &[u64; LANES], rhs: &[u64; LANES], scalar: Value) -> Result<[u64; LANES], IntTrap> {
     Ok(match kind {
         simd::IADD64 => return int_lanes(lhs, rhs, int_arith::add),
         simd::ISUB64 => return int_lanes(lhs, rhs, int_arith::sub),
@@ -98,26 +89,17 @@ pub fn eval_vbin(
         }
         simd::I2F => std::array::from_fn(|i| ((lhs[i] as i64) as f64).to_bits()),
         simd::F2I => std::array::from_fn(|i| (f64::from_bits(lhs[i]) as i64) as u64),
-        simd::ROUND32 => {
-            std::array::from_fn(|i| f64::from(f64::from_bits(lhs[i]) as f32).to_bits())
-        }
+        simd::ROUND32 => std::array::from_fn(|i| f64::from(f64::from_bits(lhs[i]) as f32).to_bits()),
         simd::IAND64 => std::array::from_fn(|i| lhs[i] & rhs[i]),
         simd::IOR64 => std::array::from_fn(|i| lhs[i] | rhs[i]),
         simd::IXOR64 => std::array::from_fn(|i| lhs[i] ^ rhs[i]),
         k if (simd::ICMP..simd::ICMP + 6).contains(&k) => {
             let pred = k - simd::ICMP;
-            std::array::from_fn(|i| {
-                u64::from(cmp_lane(pred, Some((lhs[i] as i64).cmp(&(rhs[i] as i64)))))
-            })
+            std::array::from_fn(|i| u64::from(cmp_lane(pred, Some((lhs[i] as i64).cmp(&(rhs[i] as i64))))))
         }
         k if (simd::FCMP..simd::FCMP + 6).contains(&k) => {
             let pred = k - simd::FCMP;
-            std::array::from_fn(|i| {
-                u64::from(cmp_lane(
-                    pred,
-                    f64::from_bits(lhs[i]).partial_cmp(&f64::from_bits(rhs[i])),
-                ))
-            })
+            std::array::from_fn(|i| u64::from(cmp_lane(pred, f64::from_bits(lhs[i]).partial_cmp(&f64::from_bits(rhs[i])))))
         }
         simd::SPLAT_I64 => [scalar.as_int() as u64; LANES],
         simd::SPLAT_F64 => [scalar.as_float().to_bits(); LANES],
@@ -177,44 +159,26 @@ pub fn eval_vreduce(ty: u8, acc: Value, src: &[u64; LANES], fold: u8) -> Result<
         })));
     }
     Ok(match (ty, fold) {
-        (dense::TY_I64, simd::REDUCE_AND) => {
-            Value::from(src.iter().fold(acc.as_int(), |a, &x| a & x as i64))
-        }
-        (dense::TY_I64, simd::REDUCE_OR) => {
-            Value::from(src.iter().fold(acc.as_int(), |a, &x| a | x as i64))
-        }
-        (dense::TY_I64, simd::REDUCE_XOR) => {
-            Value::from(src.iter().fold(acc.as_int(), |a, &x| a ^ x as i64))
-        }
+        (dense::TY_I64, simd::REDUCE_AND) => Value::from(src.iter().fold(acc.as_int(), |a, &x| a & x as i64)),
+        (dense::TY_I64, simd::REDUCE_OR) => Value::from(src.iter().fold(acc.as_int(), |a, &x| a | x as i64)),
+        (dense::TY_I64, simd::REDUCE_XOR) => Value::from(src.iter().fold(acc.as_int(), |a, &x| a ^ x as i64)),
         (dense::TY_I64, simd::REDUCE_MUL) => {
             let lanes = as_i64(src);
-            Value::from(
-                lanes
-                    .iter()
-                    .try_fold(acc.as_int(), |a, &x| int_arith::mul(a, x))?,
-            )
+            Value::from(lanes.iter().try_fold(acc.as_int(), |a, &x| int_arith::mul(a, x))?)
         }
-        (dense::TY_F64, simd::REDUCE_ADD32) => Value::from(
-            as_f64(src)
-                .iter()
-                .fold(acc.as_float(), |a, &x| f64::from((a + x) as f32)),
-        ),
-        (dense::TY_F64, simd::REDUCE_MUL32) => Value::from(
-            as_f64(src)
-                .iter()
-                .fold(acc.as_float(), |a, &x| f64::from((a * x) as f32)),
-        ),
+        (dense::TY_F64, simd::REDUCE_ADD32) => {
+            Value::from(as_f64(src).iter().fold(acc.as_float(), |a, &x| f64::from((a + x) as f32)))
+        }
+        (dense::TY_F64, simd::REDUCE_MUL32) => {
+            Value::from(as_f64(src).iter().fold(acc.as_float(), |a, &x| f64::from((a * x) as f32)))
+        }
         (dense::TY_F64, simd::REDUCE_MUL) => {
             let lanes = as_f64(src);
             Value::from(lanes::fold_mul_f64(acc.as_float(), &lanes))
         }
         (dense::TY_I64, _) => {
             let lanes = as_i64(src);
-            Value::from(
-                lanes
-                    .iter()
-                    .try_fold(acc.as_int(), |a, &x| int_arith::add(a, x))?,
-            )
+            Value::from(lanes.iter().try_fold(acc.as_int(), |a, &x| int_arith::add(a, x))?)
         }
         (dense::TY_F64, _) => {
             let lanes = as_f64(src);
@@ -307,13 +271,7 @@ pub(crate) fn scan_byte(bytes: &[u8], from: i64, off: i64, hi: i128, pred: u8, b
         return from;
     }
     #[inline(always)]
-    fn run(
-        bytes: &[u8],
-        from: i64,
-        off: i64,
-        hi: i128,
-        f: impl Fn(&bytes64::Block) -> bytes64::Block,
-    ) -> i64 {
+    fn run(bytes: &[u8], from: i64, off: i64, hi: i128, f: impl Fn(&bytes64::Block) -> bytes64::Block) -> i64 {
         let mut p = from;
         while i128::from(p) <= hi {
             let i = (p + off) as usize;
@@ -337,17 +295,9 @@ pub(crate) fn scan_byte(bytes: &[u8], from: i64, off: i64, hi: i128, pred: u8, b
 
 /// `VScan` for `bytes[p + oa + k] == a && bytes[p + ob + k] == b`, as
 /// [`scan_byte`].
-pub(crate) fn scan_pair(
-    bytes: &[u8],
-    from: i64,
-    (oa, a): (i64, u8),
-    (ob, b): (i64, u8),
-    hi: i128,
-) -> i64 {
+pub(crate) fn scan_pair(bytes: &[u8], from: i64, (oa, a): (i64, u8), (ob, b): (i64, u8), hi: i128) -> i64 {
     let lanes = bytes64::LANES as i128;
-    let hi = hi
-        .min(bytes.len() as i128 - lanes - i128::from(oa))
-        .min(bytes.len() as i128 - lanes - i128::from(ob));
+    let hi = hi.min(bytes.len() as i128 - lanes - i128::from(oa)).min(bytes.len() as i128 - lanes - i128::from(ob));
     if i128::from(from) + i128::from(oa.min(ob)) < 0 {
         return from;
     }
@@ -371,26 +321,11 @@ pub(crate) fn scan_pair(
 #[derive(Clone, Copy)]
 pub(crate) enum ByteOp {
     /// `M_*` kind on registers `a`, `b`.
-    Logic {
-        kind: u8,
-        dest: usize,
-        a: usize,
-        b: usize,
-    },
+    Logic { kind: u8, dest: usize, a: usize, b: usize },
     /// Lane `a pred b`.
-    Cmp {
-        pred: u8,
-        dest: usize,
-        a: usize,
-        b: usize,
-    },
+    Cmp { pred: u8, dest: usize, a: usize, b: usize },
     /// Lane `b pred k`.
-    CmpK {
-        pred: u8,
-        dest: usize,
-        b: usize,
-        k: u8,
-    },
+    CmpK { pred: u8, dest: usize, b: usize, k: u8 },
     /// Every lane `v` (a scalar outside a byte: the answer is the same in every lane).
     Fill { dest: usize, v: u8 },
 }
@@ -398,23 +333,13 @@ pub(crate) enum ByteOp {
 impl ByteOp {
     pub(crate) fn new(kind: u8, dest: usize, a: usize, b: usize, scalar: Value) -> Self {
         match kind {
-            simd::M_AND | simd::M_OR | simd::M_ANDN | simd::M_NOT => {
-                Self::Logic { kind, dest, a, b }
-            }
-            k if (simd::B_CMP..simd::B_CMP + 6).contains(&k) => Self::Cmp {
-                pred: k - simd::B_CMP,
-                dest,
-                a,
-                b,
-            },
+            simd::M_AND | simd::M_OR | simd::M_ANDN | simd::M_NOT => Self::Logic { kind, dest, a, b },
+            k if (simd::B_CMP..simd::B_CMP + 6).contains(&k) => Self::Cmp { pred: k - simd::B_CMP, dest, a, b },
             k => {
                 let pred = k - simd::BS_CMP;
                 match u8::try_from(scalar.as_int()) {
                     Ok(k) => Self::CmpK { pred, dest, b, k },
-                    Err(_) => Self::Fill {
-                        dest,
-                        v: byte_cmp_scalar(pred, &[0; bytes64::LANES], scalar.as_int())[0],
-                    },
+                    Err(_) => Self::Fill { dest, v: byte_cmp_scalar(pred, &[0; bytes64::LANES], scalar.as_int())[0] },
                 }
             }
         }
@@ -433,12 +358,8 @@ impl ByteOp {
                 };
                 (dest, out)
             }
-            Self::Cmp { pred, dest, a, b } => {
-                (dest, byte_cmp(pred, as_bytes(&regs[a]), as_bytes(&regs[b])))
-            }
-            Self::CmpK { pred, dest, b, k } => {
-                (dest, byte_cmp(pred, as_bytes(&regs[b]), &bytes64::splat(k)))
-            }
+            Self::Cmp { pred, dest, a, b } => (dest, byte_cmp(pred, as_bytes(&regs[a]), as_bytes(&regs[b]))),
+            Self::CmpK { pred, dest, b, k } => (dest, byte_cmp(pred, as_bytes(&regs[b]), &bytes64::splat(k))),
             Self::Fill { dest, v } => (dest, bytes64::splat(v)),
         };
         *as_bytes_mut(&mut regs[dest]) = out;
@@ -461,25 +382,13 @@ pub const WIDE: usize = simd::BYTE_LANES;
 /// scalar ops would; the trap is reported for the block, and the caller
 /// runs it again 8 lanes at a time to find the lane (the lanes after `n`
 /// in `out` are left as they were).
-pub fn eval_vbin_wide(
-    kind: u8,
-    lhs: &[u64; WIDE],
-    rhs: &[u64; WIDE],
-    scalar: Value,
-    n: usize,
-    out: &mut [u64; WIDE],
-) -> Result<(), IntTrap> {
+pub fn eval_vbin_wide(kind: u8, lhs: &[u64; WIDE], rhs: &[u64; WIDE], scalar: Value, n: usize, out: &mut [u64; WIDE]) -> Result<(), IntTrap> {
     debug_assert!(n <= WIDE);
     let (a, b, o) = (&lhs[..n], &rhs[..n], &mut out[..n]);
     match kind {
         simd::IADD64 | simd::ISUB64 | simd::IMUL64 => {
             // One loop per op; an overflow in any lane traps the block.
-            fn each(
-                o: &mut [u64],
-                a: &[u64],
-                b: &[u64],
-                f: impl Fn(i64, i64) -> (i64, bool),
-            ) -> bool {
+            fn each(o: &mut [u64], a: &[u64], b: &[u64], f: impl Fn(i64, i64) -> (i64, bool)) -> bool {
                 let mut over = false;
                 for (o, (&x, &y)) in o.iter_mut().zip(a.iter().zip(b)) {
                     let (v, f) = f(x as i64, y as i64);
@@ -497,18 +406,9 @@ pub fn eval_vbin_wide(
                 return Err(IntTrap::Overflow);
             }
         }
-        simd::IAND64 => o
-            .iter_mut()
-            .zip(a.iter().zip(b))
-            .for_each(|(o, (x, y))| *o = x & y),
-        simd::IOR64 => o
-            .iter_mut()
-            .zip(a.iter().zip(b))
-            .for_each(|(o, (x, y))| *o = x | y),
-        simd::IXOR64 => o
-            .iter_mut()
-            .zip(a.iter().zip(b))
-            .for_each(|(o, (x, y))| *o = x ^ y),
+        simd::IAND64 => o.iter_mut().zip(a.iter().zip(b)).for_each(|(o, (x, y))| *o = x & y),
+        simd::IOR64 => o.iter_mut().zip(a.iter().zip(b)).for_each(|(o, (x, y))| *o = x | y),
+        simd::IXOR64 => o.iter_mut().zip(a.iter().zip(b)).for_each(|(o, (x, y))| *o = x ^ y),
         k if (simd::ICMP..simd::ICMP + 6).contains(&k) => {
             // One loop per predicate: the compare is not chosen per lane.
             fn each(o: &mut [u64], a: &[u64], b: &[u64], f: impl Fn(i64, i64) -> bool) {
@@ -528,20 +428,14 @@ pub fn eval_vbin_wide(
         simd::SPLAT_I64 => o.fill(scalar.as_int() as u64),
         simd::SPLAT_F64 => o.fill(scalar.as_float().to_bits()),
         simd::IOTA_I64 => o.iter_mut().enumerate().for_each(|(i, o)| *o = i as u64),
-        simd::IOTA_F64 => o
-            .iter_mut()
-            .enumerate()
-            .for_each(|(i, o)| *o = (i as f64).to_bits()),
+        simd::IOTA_F64 => o.iter_mut().enumerate().for_each(|(i, o)| *o = (i as f64).to_bits()),
         _ => {
             for c in (0..n).step_by(LANES) {
                 let k = (n - c).min(LANES);
                 // A short last chunk repeats its last lane, which gives
                 // (or traps) as that lane does: no trap of its own.
-                let chunk = |src: &[u64; WIDE]| -> [u64; LANES] {
-                    std::array::from_fn(|i| src[c + i.min(k - 1)])
-                };
-                out[c..c + k]
-                    .copy_from_slice(&eval_vbin(kind, &chunk(lhs), &chunk(rhs), scalar)?[..k]);
+                let chunk = |src: &[u64; WIDE]| -> [u64; LANES] { std::array::from_fn(|i| src[c + i.min(k - 1)]) };
+                out[c..c + k].copy_from_slice(&eval_vbin(kind, &chunk(lhs), &chunk(rhs), scalar)?[..k]);
             }
         }
     }

@@ -10,9 +10,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use parking_lot::lock_api::RawMutex as RawMutexOps;
-use parking_lot::lock_api::RawMutexTimed as _;
 use parking_lot::lock_api::{RawRwLock as RawRwLockOps, RawRwLockTimed};
 use parking_lot::{RawMutex, RawRwLock};
+use parking_lot::lock_api::RawMutexTimed as _;
 
 use crate::AddrHashBuilder;
 use crate::task::ThreadWaiters;
@@ -64,10 +64,9 @@ pub(crate) fn set_max_worker_threads(n: usize) -> bool {
 fn max_worker_threads() -> usize {
     *MAX_WORKERS.get_or_init(|| {
         if let Ok(raw) = std::env::var("COIL_MAX_WORKER_THREADS")
-            && let Ok(n) = raw.parse::<usize>()
-        {
-            return n.clamp(1, 512);
-        }
+            && let Ok(n) = raw.parse::<usize>() {
+                return n.clamp(1, 512);
+            }
         thread::available_parallelism()
             .map(|n| n.get().max(2))
             .unwrap_or(8)
@@ -142,8 +141,8 @@ use common::{ProgramDebug, Value};
 use crate::ffi::Natives;
 use crate::host_enum::{pack_result_or_panic, pack_result_unit_or_panic};
 use crate::memory::{
-    EnumPayload, Heap, ObjArray, ObjEnum, ObjFn, ObjInstance, ObjReceiver, ObjRwLock, ObjSender,
-    ObjThread, ObjThreadMutex, Object,
+    EnumPayload, Heap, ObjArray, ObjEnum, ObjFn, ObjInstance, ObjReceiver, ObjRwLock,
+    ObjSender, ObjThread, ObjThreadMutex, Object,
 };
 
 /// Immutable program image shared across OS threads.
@@ -271,12 +270,7 @@ pub enum PortableValue {
     Immediate(u64),
     /// Both threads run the same program. Copy only the environment, never
     /// the sending heap's function object.
-    Function {
-        entry: u32,
-        arity: u32,
-        captures: Vec<PortableValue>,
-        kinds: common::PackedKinds,
-    },
+    Function { entry: u32, arity: u32, captures: Vec<PortableValue>, kinds: common::PackedKinds },
     String(String),
     /// An array's elements and its element kind (`common::WORD_*`).
     Array(Vec<PortableValue>, u8),
@@ -286,11 +280,7 @@ pub enum PortableValue {
     Singles(Vec<f32>),
     /// A lane array (a `Vec` of a two-word or wider element, #302): its
     /// words, `k` per element, and its pointer tags (#3147).
-    Lanes {
-        words: Vec<PortableValue>,
-        k: u8,
-        tag_mask: u64,
-    },
+    Lanes { words: Vec<PortableValue>, k: u8, tag_mask: u64 },
     /// A variant, or a tuple under [`common::PRODUCT_TAG`].
     Enum {
         tag: u32,
@@ -348,10 +338,7 @@ impl Adoption {
     /// `heap`, whose job is done and which [`Heap::adoptable`] accepts,
     /// with its result `root`, of which the job's owner comes along.
     pub(crate) fn new(root: Value, heap: Heap) -> Arc<Self> {
-        Arc::new(Self {
-            root: root.bits(),
-            heap: Mutex::new(Some(AdoptedHeap(Box::new(heap)))),
-        })
+        Arc::new(Self { root: root.bits(), heap: Mutex::new(Some(AdoptedHeap(Box::new(heap)))) })
     }
 }
 
@@ -359,12 +346,7 @@ impl Drop for Adoption {
     fn drop(&mut self) {
         // Never decoded: the result and the rest of the job's heap go
         // together, as a done job's heap does.
-        if let Some(AdoptedHeap(heap)) = self
-            .heap
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(AdoptedHeap(heap)) = self.heap.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             drop(heap);
         }
     }
@@ -414,12 +396,7 @@ impl std::fmt::Debug for PortableValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Immediate(v) => write!(f, "Immediate({v})"),
-            Self::Function {
-                entry,
-                arity,
-                captures,
-                ..
-            } => write!(f, "Function({entry}, {arity}, {captures:?})"),
+            Self::Function { entry, arity, captures, .. } => write!(f, "Function({entry}, {arity}, {captures:?})"),
             Self::String(s) => write!(f, "String({s:?})"),
             Self::Array(a, k) => f.debug_tuple("Array").field(a).field(k).finish(),
             Self::Bytes(b) => f.debug_tuple("Bytes").field(b).finish(),
@@ -442,11 +419,7 @@ impl std::fmt::Debug for PortableValue {
                 .field("type_id", type_id)
                 .field("kinds", kinds)
                 .finish(),
-            Self::Instance {
-                type_id,
-                fields,
-                kinds,
-            } => f
+            Self::Instance { type_id, fields, kinds } => f
                 .debug_struct("Instance")
                 .field("type_id", type_id)
                 .field("fields", fields)
@@ -469,38 +442,16 @@ impl PartialEq for PortableValue {
         match (self, other) {
             (Self::Immediate(a), Self::Immediate(b)) => a == b,
             (
-                Self::Function {
-                    entry: a,
-                    arity: n,
-                    captures: x,
-                    kinds: k,
-                },
-                Self::Function {
-                    entry: b,
-                    arity: m,
-                    captures: y,
-                    kinds: l,
-                },
+                Self::Function { entry: a, arity: n, captures: x, kinds: k },
+                Self::Function { entry: b, arity: m, captures: y, kinds: l },
             ) => a == b && n == m && x == y && k == l,
             (Self::String(a), Self::String(b)) => a == b,
             (Self::Array(a, ka), Self::Array(b, kb)) => a == b && ka == kb,
             (Self::Bytes(a), Self::Bytes(b)) => a == b,
-            (Self::Singles(a), Self::Singles(b)) => a
-                .iter()
-                .map(|x| x.to_bits())
-                .eq(b.iter().map(|x| x.to_bits())),
-            (
-                Self::Lanes {
-                    words: a,
-                    k: ka,
-                    tag_mask: ma,
-                },
-                Self::Lanes {
-                    words: b,
-                    k: kb,
-                    tag_mask: mb,
-                },
-            ) => a == b && ka == kb && ma == mb,
+            (Self::Singles(a), Self::Singles(b)) => a.iter().map(|x| x.to_bits()).eq(b.iter().map(|x| x.to_bits())),
+            (Self::Lanes { words: a, k: ka, tag_mask: ma }, Self::Lanes { words: b, k: kb, tag_mask: mb }) => {
+                a == b && ka == kb && ma == mb
+            }
             (
                 Self::Enum {
                     tag: t1,
@@ -515,18 +466,9 @@ impl PartialEq for PortableValue {
                     kinds: k2,
                 },
             ) => t1 == t2 && p1 == p2 && y1 == y2 && k1 == k2,
-            (
-                Self::Instance {
-                    type_id: t1,
-                    fields: f1,
-                    kinds: k1,
-                },
-                Self::Instance {
-                    type_id: t2,
-                    fields: f2,
-                    kinds: k2,
-                },
-            ) => t1 == t2 && f1 == f2 && k1 == k2,
+            (Self::Instance { type_id: t1, fields: f1, kinds: k1 }, Self::Instance { type_id: t2, fields: f2, kinds: k2 }) => {
+                t1 == t2 && f1 == f2 && k1 == k2
+            }
             (Self::Sender(a), Self::Sender(b)) => Arc::ptr_eq(a, b),
             (Self::Receiver(a), Self::Receiver(b)) => Arc::ptr_eq(a, b),
             (Self::MutexHandle(a), Self::MutexHandle(b)) => Arc::ptr_eq(a, b),
@@ -665,8 +607,7 @@ impl CallGuard {
             inner.limits.push(StackLimit(limit));
             Some((Arc::clone(job), limit))
         });
-        THREAD_CALLS
-            .with_borrow_mut(|calls| calls.enter(limit, STOP_ARMED.load(Ordering::Relaxed)));
+        THREAD_CALLS.with_borrow_mut(|calls| calls.enter(limit, STOP_ARMED.load(Ordering::Relaxed)));
         Self { job, limit }
     }
 }
@@ -675,12 +616,8 @@ impl Drop for CallGuard {
     fn drop(&mut self) {
         let limit = self.limit;
         let _ = THREAD_CALLS.try_with(|calls| calls.borrow_mut().leave(limit));
-        let Some((job, limit)) = self.job.take() else {
-            return;
-        };
-        let Some(cancel) = job.cancel.as_deref() else {
-            return;
-        };
+        let Some((job, limit)) = self.job.take() else { return };
+        let Some(cancel) = job.cancel.as_deref() else { return };
         let mut inner = cancel.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = inner.limits.iter().rposition(|l| l.0 == limit) {
             inner.limits.swap_remove(i);
@@ -809,12 +746,7 @@ pub(crate) fn stop_requested() -> bool {
 /// later on a thread not stopped yet is poisoned as it starts.
 pub(crate) fn stop_calls() {
     STOPPING.store(true, Ordering::SeqCst);
-    let all: Vec<_> = all_thread_calls()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter_map(|w| w.upgrade())
-        .collect();
+    let all: Vec<_> = all_thread_calls().lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|w| w.upgrade()).collect();
     for shared in all {
         let limits = shared.limits.lock().unwrap_or_else(|e| e.into_inner());
         shared.stop(&limits);
@@ -848,10 +780,7 @@ pub(crate) fn sleep_unless_stopped(d: std::time::Duration) {
         if left.is_zero() {
             break;
         }
-        g = wake
-            .wait_timeout(g, left)
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
+        g = wake.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -861,9 +790,7 @@ pub(crate) fn sleep_unless_stopped(d: std::time::Duration) {
 pub(crate) fn refuel(fuel: *mut u64) -> bool {
     CURRENT_JOB.with(|c| {
         let c = c.borrow();
-        let Some(cancel) = c.as_ref().and_then(|j| j.cancel.as_deref()) else {
-            return false;
-        };
+        let Some(cancel) = c.as_ref().and_then(|j| j.cancel.as_deref()) else { return false };
         if cancel.flag.load(Ordering::SeqCst) {
             return false;
         }
@@ -878,9 +805,7 @@ pub(crate) fn refuel(fuel: *mut u64) -> bool {
 fn note_child(child: &Arc<JoinState>) {
     let parent = CURRENT_JOB.with(|c| c.borrow().clone());
     let Some(parent) = parent else { return };
-    let Some(cancel) = parent.cancel.as_deref() else {
-        return;
-    };
+    let Some(cancel) = parent.cancel.as_deref() else { return };
     let cancelled = {
         let mut inner = cancel.inner.lock().unwrap_or_else(|e| e.into_inner());
         // Drop the finished ones now and then: a long job may spawn many.
@@ -906,10 +831,7 @@ pub(crate) struct JoinStateInner {
 impl JoinState {
     pub(crate) fn new() -> Self {
         Self {
-            inner: Mutex::new(JoinStateInner {
-                result: None,
-                panic_message: None,
-            }),
+            inner: Mutex::new(JoinStateInner { result: None, panic_message: None }),
             finished: Condvar::new(),
             join_handle: Mutex::new(None),
             detached: AtomicBool::new(false),
@@ -924,10 +846,7 @@ impl JoinState {
 
     /// A speculative job's state, which [`Self::cancel`] stops.
     pub(crate) fn speculative(mut self) -> Self {
-        self.cancel = Some(Box::new(Cancel {
-            flag: AtomicBool::new(false),
-            inner: Mutex::new(CancelInner::default()),
-        }));
+        self.cancel = Some(Box::new(Cancel { flag: AtomicBool::new(false), inner: Mutex::new(CancelInner::default()) }));
         self
     }
 
@@ -938,9 +857,7 @@ impl JoinState {
     /// cancelled too. A job nothing cancels (a thread the program
     /// spawned) is left alone.
     pub(crate) fn cancel(&self) {
-        let Some(cancel) = self.cancel.as_deref() else {
-            return;
-        };
+        let Some(cancel) = self.cancel.as_deref() else { return };
         if cancel.flag.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -949,8 +866,7 @@ impl JoinState {
             for limit in &inner.limits {
                 // SAFETY: a registered call's context is alive; native
                 // code and the interpreter only read the limit.
-                unsafe { AtomicU64::from_ptr(limit.0) }
-                    .store(CANCELLED_STACK_LIMIT, Ordering::Relaxed);
+                unsafe { AtomicU64::from_ptr(limit.0) }.store(CANCELLED_STACK_LIMIT, Ordering::Relaxed);
             }
             inner.children.clone()
         };
@@ -969,21 +885,13 @@ impl JoinState {
     /// so none after this one belongs to another. The ones ahead of it are
     /// an enclosing fork-join's, and run on.
     pub(crate) fn cancel_later(&self) {
-        let Some(out) = self.spawned_in.get().and_then(std::sync::Weak::upgrade) else {
-            return;
-        };
+        let Some(out) = self.spawned_in.get().and_then(std::sync::Weak::upgrade) else { return };
         let later: Vec<Arc<JoinState>> = {
             let jobs = out.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(at) = jobs.iter().position(|s| std::ptr::eq(Arc::as_ptr(s), self)) else {
-                return;
-            };
+            let Some(at) = jobs.iter().position(|s| std::ptr::eq(Arc::as_ptr(s), self)) else { return };
             // The spawner may not be done spawning this fork-join's arms.
             self.failed.store(true, Ordering::SeqCst);
-            jobs[at + 1..]
-                .iter()
-                .filter(|s| !s.joined.load(Ordering::SeqCst))
-                .cloned()
-                .collect()
+            jobs[at + 1..].iter().filter(|s| !s.joined.load(Ordering::SeqCst)).cloned().collect()
         };
         for job in later {
             job.cancel();
@@ -992,9 +900,7 @@ impl JoinState {
 
     /// Whether [`Self::cancel`] stopped the job.
     pub(crate) fn cancelled(&self) -> bool {
-        self.cancel
-            .as_deref()
-            .is_some_and(|c| c.flag.load(Ordering::SeqCst))
+        self.cancel.as_deref().is_some_and(|c| c.flag.load(Ordering::SeqCst))
     }
 
     #[cfg(test)]
@@ -1132,9 +1038,7 @@ impl MutexInner {
     /// `thread::SharedBuffer`); its guarded value is never used.
     pub(crate) fn with_cells(words: usize) -> Self {
         let mut inner = Self::new(PortableValue::Immediate(0));
-        inner.cells = (0..words)
-            .map(|_| std::sync::atomic::AtomicU64::new(0))
-            .collect();
+        inner.cells = (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
         inner
     }
 
@@ -1210,13 +1114,7 @@ impl RwLockInner {
     /// scheduler, when it is held the other way) park the running task
     /// until a release. False when it parked.
     fn lock_or_park_task(&self, write: bool) -> bool {
-        let try_lock = || {
-            if write {
-                self.lock.try_lock_exclusive()
-            } else {
-                self.lock.try_lock_shared()
-            }
-        };
+        let try_lock = || if write { self.lock.try_lock_exclusive() } else { self.lock.try_lock_shared() };
         if try_lock() {
             return true;
         }
@@ -1240,11 +1138,7 @@ impl RwLockInner {
     }
 
     fn try_lock(&self, write: bool) -> bool {
-        if write {
-            self.lock.try_lock_exclusive()
-        } else {
-            self.lock.try_lock_shared()
-        }
+        if write { self.lock.try_lock_exclusive() } else { self.lock.try_lock_shared() }
     }
 
     /// Release a hold taken with `write` as given.
@@ -1364,8 +1258,7 @@ impl HostStateGuard {
 
     unsafe fn driver_call(raw: *mut (), offset: u32, args: &[Value]) -> Value {
         let d = unsafe { Self::driver(raw) };
-        d.call(offset as usize, args)
-            .map_or_else(Value::default, |(lo, _)| Value::from(lo))
+        d.call(offset as usize, args).map_or_else(Value::default, |(lo, _)| Value::from(lo))
     }
 
     unsafe fn driver_spawn_context(raw: *mut ()) -> Option<ThreadSpawnContext> {
@@ -1386,6 +1279,7 @@ impl HostStateGuard {
             state.cancel();
         }
     }
+
 }
 
 impl Drop for HostStateGuard {
@@ -1429,19 +1323,14 @@ fn host_par_room(heap: &mut Heap, _args: &[Value]) -> Value {
     if heap.watching() {
         return Value::from(false);
     }
-    let room = HOST_STATE.with(|c| {
-        c.borrow()
-            .as_ref()
-            .and_then(|s| s.cpu_reactor.as_ref().map(|r| r.has_room()))
-    });
+    let room = HOST_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.cpu_reactor.as_ref().map(|r| r.has_room())));
     // A runtime bound to no pool (no driver yet) spawns through the shared
     // one, which has room unless this target has no threads.
     Value::from(room.unwrap_or(!crate::host_threads::no_threads()))
 }
 
 /// The host wiring of [`host_par_room`].
-pub const PAR_ROOM_WIRING: &[(&str, usize, crate::HostValueFn)] =
-    &[(common::THREAD_PAR_ROOM_NATIVE, 0, host_par_room)];
+pub const PAR_ROOM_WIRING: &[(&str, usize, crate::HostValueFn)] = &[(common::THREAD_PAR_ROOM_NATIVE, 0, host_par_room)];
 
 /// Note a shared-heap job the bound run has out, until it is joined.
 fn host_speculative_out(job: &Arc<JoinState>) {
@@ -1461,12 +1350,7 @@ pub(crate) fn join_abandoned<H: crate::collect::GcHost + ?Sized>(h: &mut H, stat
     }
     let reactor = Arc::clone(&h.rt().reactor);
     let _ = reactor.wait_join(state);
-    if let Some(handle) = state
-        .join_handle
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
+    if let Some(handle) = state.join_handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = handle.join();
     }
 }
@@ -1488,9 +1372,7 @@ pub(crate) fn host_io_wait(
         }
     });
     let wait = |timeout| match (&io, &cpu) {
-        (Some(io), Some(cpu)) => {
-            io.wait_fd_helping(handle, interest, timeout, || cpu.help_off_stack())
-        }
+        (Some(io), Some(cpu)) => io.wait_fd_helping(handle, interest, timeout, || cpu.help_off_stack()),
         (Some(io), None) => io.wait_fd(handle, interest, timeout),
         (None, _) => IoReactor::new().wait_fd(handle, interest, timeout),
     };
@@ -1542,16 +1424,10 @@ pub(crate) fn wait_readable_unless_stopped(fd: std::os::fd::RawFd) -> std::io::R
         if stopping() {
             return Err(std::io::ErrorKind::Interrupted.into());
         }
-        let mut p = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         // SAFETY: one pollfd on the stack.
         let r = unsafe { libc::poll(&mut p, 1, STOP_SLICE.as_millis() as libc::c_int) };
-        if r > 0
-            || (r < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted)
-        {
+        if r > 0 || (r < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted) {
             return Ok(());
         }
     }
@@ -1562,9 +1438,7 @@ pub(crate) fn wait_readable_unless_stopped(fd: std::os::fd::RawFd) -> std::io::R
 /// listed while it reads and [`stop_calls`] cancels its synchronous IO
 /// ([`cancel_blocked_reads`]). Only once a program has signal handlers.
 #[cfg(windows)]
-pub(crate) fn read_unless_stopped<T>(
-    read: impl FnOnce() -> std::io::Result<T>,
-) -> std::io::Result<T> {
+pub(crate) fn read_unless_stopped<T>(read: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
     if !STOP_ARMED.load(Ordering::SeqCst) {
         return read();
     }
@@ -1592,13 +1466,11 @@ fn cancel_blocked_reads() {
     if win_read::none_listed() {
         return;
     }
-    let _ = std::thread::Builder::new()
-        .name("coil-stop-reads".into())
-        .spawn(|| {
-            while win_read::cancel_listed() {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        });
+    let _ = std::thread::Builder::new().name("coil-stop-reads".into()).spawn(|| {
+        while win_read::cancel_listed() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -1613,15 +1485,7 @@ mod win_read {
     unsafe extern "system" {
         fn GetCurrentThread() -> Handle;
         fn GetCurrentProcess() -> Handle;
-        fn DuplicateHandle(
-            src_proc: Handle,
-            src: Handle,
-            dst_proc: Handle,
-            dst: *mut Handle,
-            access: u32,
-            inherit: i32,
-            options: u32,
-        ) -> i32;
+        fn DuplicateHandle(src_proc: Handle, src: Handle, dst_proc: Handle, dst: *mut Handle, access: u32, inherit: i32, options: u32) -> i32;
         fn CloseHandle(h: Handle) -> i32;
         fn CancelSynchronousIo(thread: Handle) -> i32;
     }
@@ -1648,17 +1512,7 @@ mod win_read {
             let mut h: Handle = std::ptr::null_mut();
             // SAFETY: the pseudo handles of this process and thread; `h`
             // receives a real handle this module closes.
-            let ok = unsafe {
-                DuplicateHandle(
-                    GetCurrentProcess(),
-                    GetCurrentThread(),
-                    GetCurrentProcess(),
-                    &mut h,
-                    0,
-                    0,
-                    DUPLICATE_SAME_ACCESS,
-                )
-            };
+            let ok = unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mut h, 0, 0, DUPLICATE_SAME_ACCESS) };
             if ok == 0 {
                 return None;
             }
@@ -1712,7 +1566,11 @@ pub(crate) fn host_io_wait_no_help(
 ) -> Result<(), crate::io::IoErrorTag> {
     use crate::io_reactor::IoReactor;
 
-    let io = HOST_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.io_reactor.clone()));
+    let io = HOST_STATE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|s| s.io_reactor.clone())
+    });
     match io {
         Some(io) => io.wait_fd(handle, interest, timeout),
         None => IoReactor::new().wait_fd(handle, interest, timeout),
@@ -1722,7 +1580,11 @@ pub(crate) fn host_io_wait_no_help(
 /// Drop async waiters registered on `handle` (stream close).
 pub(crate) fn host_cancel_waiters_for(handle: crate::io_handle::WaitHandle) {
     HOST_STATE.with(|c| {
-        if let Some(io) = c.borrow().as_ref().and_then(|s| s.io_reactor.as_ref()) {
+        if let Some(io) = c
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.io_reactor.as_ref())
+        {
             io.cancel_waits_for(handle);
         }
     });
@@ -1754,17 +1616,11 @@ pub(crate) fn host_io_wait_ready() -> usize {
 pub fn alloc_thread_error(heap: &mut Heap, set: ErrorSet, tag: ThreadErrorTag) -> Value {
     let _ = common::BUILTIN_THREAD_ERROR_ENUMS;
     if (set, tag) == (ErrorSet::Thread, ThreadErrorTag::Panicked) {
-        let message = JOIN_PANIC
-            .with(|p| p.borrow_mut().take())
-            .unwrap_or_default();
+        let message = JOIN_PANIC.with(|p| p.borrow_mut().take()).unwrap_or_default();
         let gc = heap.intern(message);
         let message = Value::from(gc.as_ptr() as *mut u8 as u64);
         let kinds = common::pack_word_kinds([common::WORD_POINTER]);
-        return alloc_enum(
-            heap,
-            tag.tag_in(set),
-            EnumPayload::one(message).with_kinds(kinds),
-        );
+        return alloc_enum(heap, tag.tag_in(set), EnumPayload::one(message).with_kinds(kinds));
     }
     alloc_enum(heap, tag.tag_in(set), vec![])
 }
@@ -1844,11 +1700,7 @@ fn encode_root(heap: &Heap, v: Value, statics: bool) -> Result<PortableValue, Th
 fn share_root(heap: &Heap, v: Value) -> Option<SharedWord> {
     // A shared object's heap stays until the last other owner goes, which
     // only a strategy that counts sees: under one that does not, copy.
-    if !heap.shares_objects()
-        || !crate::memory::capabilities(heap.memory()).counts
-        || is_immediate_value(heap, v)
-        || crate::frozen::contains(v.bits())
-    {
+    if !heap.shares_objects() || !crate::memory::capabilities(heap.memory()).counts || is_immediate_value(heap, v) || crate::frozen::contains(v.bits()) {
         return None;
     }
     let root = heap.find_object_by_addr(v.bits())?;
@@ -1969,19 +1821,13 @@ fn encode_value(heap: &Heap, v: Value, cx: &mut Encode) -> Result<PortableValue,
     out
 }
 
-fn encode_object(
-    heap: &Heap,
-    obj: Object,
-    cx: &mut Encode,
-) -> Result<PortableValue, ThreadErrorTag> {
+fn encode_object(heap: &Heap, obj: Object, cx: &mut Encode) -> Result<PortableValue, ThreadErrorTag> {
     match obj {
         Object::String(gc) => Ok(PortableValue::String(gc.as_ref().data.to_string())),
         Object::Array(gc) if gc.as_ref().is_packed() => {
             Ok(PortableValue::Bytes(gc.as_ref().to_byte_vec()))
         }
-        Object::Array(gc) if let Some(singles) = gc.as_ref().singles() => {
-            Ok(PortableValue::Singles(singles.to_vec()))
-        }
+        Object::Array(gc) if let Some(singles) = gc.as_ref().singles() => Ok(PortableValue::Singles(singles.to_vec())),
         // Two or more words per element (#3147): each word crosses as a
         // word of a one-word array would.
         Object::Array(gc) if let Some(lanes) = gc.as_ref().lane_words() => {
@@ -2035,20 +1881,13 @@ fn encode_object(
             // this closure is refused, while repeated sibling values are fine.
             let mut captures = Vec::with_capacity(f.captures.len());
             for (i, &v) in f.captures.iter().enumerate() {
-                captures.push(
-                    if common::packed_word_kind(f.word_kinds, i) == common::WORD_SCALAR {
-                        PortableValue::Immediate(v.bits())
-                    } else {
-                        encode_value(heap, v, cx)?
-                    },
-                );
+                captures.push(if common::packed_word_kind(f.word_kinds, i) == common::WORD_SCALAR {
+                    PortableValue::Immediate(v.bits())
+                } else {
+                    encode_value(heap, v, cx)?
+                });
             }
-            Ok(PortableValue::Function {
-                entry: f.entry,
-                arity: f.arity,
-                captures,
-                kinds: f.word_kinds,
-            })
+            Ok(PortableValue::Function { entry: f.entry, arity: f.arity, captures, kinds: f.word_kinds })
         }
         Object::Stream(_)
         | Object::Thread(_)
@@ -2103,16 +1942,8 @@ fn portable_to_arg(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErr
 fn decode_portable(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErrorTag> {
     match p {
         PortableValue::Immediate(raw) => Ok(Value::from(raw)),
-        PortableValue::Function {
-            entry,
-            arity,
-            captures,
-            kinds,
-        } => {
-            let captures = captures
-                .into_iter()
-                .map(|c| decode_portable(heap, c))
-                .collect::<Result<_, _>>()?;
+        PortableValue::Function { entry, arity, captures, kinds } => {
+            let captures = captures.into_iter().map(|c| decode_portable(heap, c)).collect::<Result<_, _>>()?;
             let f = ObjFn {
                 entry,
                 arity,
@@ -2151,10 +1982,7 @@ fn decode_portable(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErr
             for w in words {
                 lanes.push(decode_portable(heap, w)?);
             }
-            let (obj, _) = heap.alloc(
-                ObjArray::from_lanes(lanes, usize::from(k), tag_mask),
-                Object::Array,
-            );
+            let (obj, _) = heap.alloc(ObjArray::from_lanes(lanes, usize::from(k), tag_mask), Object::Array);
             Ok(Value::from(obj.addr()))
         }
         PortableValue::Enum {
@@ -2177,19 +2005,12 @@ fn decode_portable(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErr
             let (obj, _) = heap.alloc(obj_enum, Object::Enum);
             Ok(Value::from(obj.addr()))
         }
-        PortableValue::Instance {
-            type_id,
-            fields,
-            kinds,
-        } => {
+        PortableValue::Instance { type_id, fields, kinds } => {
             let mut slots = Vec::with_capacity(fields.len());
             for pv in fields {
                 slots.push(decode_portable(heap, pv)?);
             }
-            let (obj, _) = heap.alloc(
-                ObjInstance::with_slots(type_id, slots).with_own_kinds(kinds),
-                Object::Instance,
-            );
+            let (obj, _) = heap.alloc(ObjInstance::with_slots(type_id, slots).with_own_kinds(kinds), Object::Instance);
             Ok(Value::from(obj.addr()))
         }
         PortableValue::Sender(inner) => {
@@ -2222,8 +2043,7 @@ fn decode_portable(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErr
         // The job's owner of its result comes along, as a shared word's
         // does.
         PortableValue::Adopted(a) => {
-            let Some(AdoptedHeap(done)) = a.heap.lock().unwrap_or_else(|e| e.into_inner()).take()
-            else {
+            let Some(AdoptedHeap(done)) = a.heap.lock().unwrap_or_else(|e| e.into_inner()).take() else {
                 return Err(ThreadErrorTag::JoinFailed);
             };
             heap.absorb(*done);
@@ -2306,16 +2126,9 @@ pub(crate) struct WorkerArgs {
 }
 
 impl WorkerArgs {
-    pub(crate) fn decode(
-        heap: &mut Heap,
-        args: Vec<SpawnArg>,
-        fork: bool,
-    ) -> Result<Self, ThreadErrorTag> {
+    pub(crate) fn decode(heap: &mut Heap, args: Vec<SpawnArg>, fork: bool) -> Result<Self, ThreadErrorTag> {
         let eligible = fork && args.len() <= common::MAX_THREAD_SPAWN_ARGS;
-        let mut batch = Self {
-            values: Vec::with_capacity(args.len()),
-            ..Self::default()
-        };
+        let mut batch = Self { values: Vec::with_capacity(args.len()), ..Self::default() };
         for arg in args {
             batch.push(heap, arg, eligible)?;
         }
@@ -2327,16 +2140,9 @@ impl WorkerArgs {
         Ok(batch)
     }
 
-    fn push(
-        &mut self,
-        heap: &mut Heap,
-        arg: SpawnArg,
-        eligible: bool,
-    ) -> Result<(), ThreadErrorTag> {
+    fn push(&mut self, heap: &mut Heap, arg: SpawnArg, eligible: bool) -> Result<(), ThreadErrorTag> {
         let value = match arg {
-            SpawnArg::Read(PortableValue::Shared(w))
-                if eligible && heap.carry_read_owner(w.0, true) =>
-            {
+            SpawnArg::Read(PortableValue::Shared(w)) if eligible && heap.carry_read_owner(w.0, true) => {
                 let value = Value::from(w.0);
                 self.carried[self.values.len()] = Some(w);
                 value
@@ -2499,12 +2305,7 @@ pub struct StdStreamCopy {
 /// cyclic graph), starts zeroed.
 /// `read`: for a compiler-made fork, which only reads them (B2.4): each
 /// static goes by pointer when it can ([`share_root`]), else it is copied.
-pub(crate) fn copy_statics_out(
-    heap: &Heap,
-    words: &[u64],
-    kinds: &[u8],
-    read: bool,
-) -> Vec<Option<SpawnArg>> {
+pub(crate) fn copy_statics_out(heap: &Heap, words: &[u64], kinds: &[u8], read: bool) -> Vec<Option<SpawnArg>> {
     words
         .iter()
         .enumerate()
@@ -2518,10 +2319,7 @@ pub(crate) fn copy_statics_out(
             }
             // An `extern` block's library: the job's runtime loads its own
             // copy the first time it calls through this handle (#2902).
-            if matches!(
-                heap.find_object_by_addr(w),
-                Some(crate::memory::Object::Library(_))
-            ) {
+            if matches!(heap.find_object_by_addr(w), Some(crate::memory::Object::Library(_))) {
                 return Some(SpawnArg::Value(PortableValue::Immediate(w)));
             }
             if read && let Some(w) = share_root(heap, v) {
@@ -2534,16 +2332,11 @@ pub(crate) fn copy_statics_out(
 
 pub fn host_spawn(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_spawn(heap, args, false);
-    as_result_value(heap, ErrorSet::Thread, r)
-}
+    as_result_value(heap, ErrorSet::Thread, r)}
 
 /// `speculative`: the job is an attempt its spawner discards when it fails
 /// ([`crate::reactor::Job::speculative`]).
-fn try_host_spawn(
-    heap: &mut Heap,
-    args: &[Value],
-    speculative: bool,
-) -> Result<Value, ThreadErrorTag> {
+fn try_host_spawn(heap: &mut Heap, args: &[Value], speculative: bool) -> Result<Value, ThreadErrorTag> {
     // From the first thread on, values cross by pointer (B2.3).
     heap.publish_for_threads();
     // A closure's frame starts with its captures, then its parameters.
@@ -2565,19 +2358,14 @@ fn try_host_spawn(
     let ctx = host_spawn_context()?;
     let live_threads = Arc::clone(&ctx.live_threads);
     let reactor = Arc::clone(&ctx.reactor);
-    let state = Arc::new(if speculative {
-        JoinState::new().speculative()
-    } else {
-        JoinState::new()
-    });
-    let statics = copy_statics_out(
-        heap,
-        &ctx.statics,
-        &ctx.program.static_word_kinds,
-        speculative,
+    let state = Arc::new(if speculative { JoinState::new().speculative() } else { JoinState::new() });
+    let statics = copy_statics_out(heap, &ctx.statics, &ctx.program.static_word_kinds, speculative);
+    let mut job = crate::reactor::job_from_spawn_context(
+        ctx,
+        entry,
+        spawn_args,
+        Arc::clone(&state),
     );
-    let mut job =
-        crate::reactor::job_from_spawn_context(ctx, entry, spawn_args, Arc::clone(&state));
     job.statics = Some(statics);
     job.speculative = speculative;
     if speculative {
@@ -2614,9 +2402,7 @@ pub(crate) fn callback_from_value(
             let p = parts.lock().unwrap_or_else(|e| e.into_inner());
             (p.0.clone(), p.1.clone(), p.2.clone())
         };
-        args.push(SpawnArg::Value(PortableValue::Immediate(
-            Value::from(arg).bits(),
-        )));
+        args.push(SpawnArg::Value(PortableValue::Immediate(Value::from(arg).bits())));
         let reactor = Arc::clone(&ctx.reactor);
         let state = Arc::new(JoinState::new());
         let mut job = crate::reactor::job_from_spawn_context(ctx, entry, args, Arc::clone(&state));
@@ -2636,16 +2422,14 @@ pub(crate) fn callback_from_value(
 /// statics cross by pointer, marked, and its body reads them in place.
 pub fn host_spawn_shared(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_spawn(heap, args, true);
-    as_result_value(heap, ErrorSet::Thread, r)
-}
+    as_result_value(heap, ErrorSet::Thread, r)}
 
 pub fn host_join(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_join(heap, args[0]);
     if crate::task::thread_parked() {
         return Value::default();
     }
-    as_result_value(heap, ErrorSet::Thread, r)
-}
+    as_result_value(heap, ErrorSet::Thread, r)}
 
 fn try_host_join(heap: &mut Heap, handle: Value) -> Result<Value, ThreadErrorTag> {
     let Some(Object::Thread(gc)) = heap.find_object_by_addr(handle.bits()) else {
@@ -2674,11 +2458,7 @@ fn try_host_join(heap: &mut Heap, handle: Value) -> Result<Value, ThreadErrorTag
     }
     let joined = joined?;
     // An auto-par chunk's result is used up at once: it stays shared.
-    let joined = if state.cancel.is_none() {
-        own_joined_result(heap, joined)
-    } else {
-        joined
-    };
+    let joined = if state.cancel.is_none() { own_joined_result(heap, joined) } else { joined };
     portable_to_value(heap, joined)
 }
 
@@ -2689,9 +2469,7 @@ fn try_host_join(heap: &mut Heap, handle: Value) -> Result<Value, ThreadErrorTag
 /// thread's heap goes once nothing else names its objects. A result that
 /// is the joiner's own object, or that cannot be copied, stays shared.
 fn own_joined_result(heap: &Heap, p: PortableValue) -> PortableValue {
-    let PortableValue::Shared(w) = &p else {
-        return p;
-    };
+    let PortableValue::Shared(w) = &p else { return p };
     if heap.owns_slot(w.0) {
         return p;
     }
@@ -2704,8 +2482,7 @@ fn own_joined_result(heap: &Heap, p: PortableValue) -> PortableValue {
 
 pub fn host_detach(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_detach(heap, args[0]);
-    as_result_unit(heap, ErrorSet::Thread, r)
-}
+    as_result_unit(heap, ErrorSet::Thread, r)}
 
 fn try_host_detach(heap: &mut Heap, handle: Value) -> Result<(), ThreadErrorTag> {
     let Some(Object::Thread(gc)) = heap.find_object_by_addr(handle.bits()) else {
@@ -2735,20 +2512,17 @@ pub fn host_channel(heap: &mut Heap, _args: &[Value]) -> Value {
     let kinds = common::pack_word_kinds([common::WORD_POINTER, common::WORD_POINTER]);
     let (tup, _) = heap.alloc(ObjEnum::tuple(&pair, kinds), Object::Enum);
     let v = Value::from(tup.addr());
-    as_result_value(heap, ErrorSet::Channel, Ok(v))
-}
+    as_result_value(heap, ErrorSet::Channel, Ok(v))}
 
 pub fn host_send(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_send(heap, args[0], args[1], false);
-    as_result_unit(heap, ErrorSet::Channel, r)
-}
+    as_result_unit(heap, ErrorSet::Channel, r)}
 
 /// `send` of a number (`int`, `float`, `bool`): the word crosses as it is,
 /// never read as an object it may share an address with (#3245).
 pub fn host_send_word(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_send(heap, args[0], args[1], true);
-    as_result_unit(heap, ErrorSet::Channel, r)
-}
+    as_result_unit(heap, ErrorSet::Channel, r)}
 
 /// `value` as the portable copy a thread native keeps: a number `word` as
 /// its bits, anything else by [`value_to_portable`]. An `int` that equals
@@ -2762,12 +2536,7 @@ fn portable_of(heap: &Heap, value: Value, word: bool) -> Result<PortableValue, T
     value_to_portable(heap, value)
 }
 
-fn try_host_send(
-    heap: &mut Heap,
-    tx: Value,
-    value: Value,
-    word: bool,
-) -> Result<(), ThreadErrorTag> {
+fn try_host_send(heap: &mut Heap, tx: Value, value: Value, word: bool) -> Result<(), ThreadErrorTag> {
     let Some(Object::Sender(gc)) = heap.find_object_by_addr(tx.bits()) else {
         return Err(ThreadErrorTag::Disconnected);
     };
@@ -2792,8 +2561,7 @@ pub fn host_recv(heap: &mut Heap, args: &[Value]) -> Value {
     if crate::task::thread_parked() {
         return Value::default();
     }
-    as_result_value(heap, ErrorSet::Channel, r)
-}
+    as_result_value(heap, ErrorSet::Channel, r)}
 
 fn try_host_recv(heap: &mut Heap, rx: Value) -> Result<Value, ThreadErrorTag> {
     let Some(Object::Receiver(gc)) = heap.find_object_by_addr(rx.bits()) else {
@@ -2811,13 +2579,7 @@ fn try_host_recv(heap: &mut Heap, rx: Value) -> Result<Value, ThreadErrorTag> {
         // A signal stops every run. A panic in main releases only this
         // run's workers so shutdown can join them (#3332). A worker
         // already asleep checks again within HELP_SLICE.
-        if stopping()
-            || HOST_STATE.with_borrow(|s| {
-                s.as_ref()
-                    .and_then(|h| h.cpu_reactor.as_ref())
-                    .is_some_and(|r| r.main_panicked())
-            })
-        {
+        if stopping() || HOST_STATE.with_borrow(|s| s.as_ref().and_then(|h| h.cpu_reactor.as_ref()).is_some_and(|r| r.main_panicked())) {
             return Err(ThreadErrorTag::Disconnected);
         }
         if inner.waiters.park_current() {
@@ -2870,29 +2632,21 @@ fn help_while_blocked() {
 
 pub fn host_try_send(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_try_send(heap, args[0], args[1], false);
-    as_result_unit(heap, ErrorSet::Channel, r)
-}
+    as_result_unit(heap, ErrorSet::Channel, r)}
 
 /// `try_send` of a number, as [`host_send_word`].
 pub fn host_try_send_word(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_try_send(heap, args[0], args[1], true);
-    as_result_unit(heap, ErrorSet::Channel, r)
-}
+    as_result_unit(heap, ErrorSet::Channel, r)}
 
 /// Non-blocking send. The channel is unbounded today, so this matches `try_host_send`.
-fn try_host_try_send(
-    heap: &mut Heap,
-    tx: Value,
-    value: Value,
-    word: bool,
-) -> Result<(), ThreadErrorTag> {
+fn try_host_try_send(heap: &mut Heap, tx: Value, value: Value, word: bool) -> Result<(), ThreadErrorTag> {
     try_host_send(heap, tx, value, word)
 }
 
 pub fn host_try_recv(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_try_recv(heap, args[0]);
-    as_result_value(heap, ErrorSet::Channel, r)
-}
+    as_result_value(heap, ErrorSet::Channel, r)}
 
 fn try_host_try_recv(heap: &mut Heap, rx: Value) -> Result<Value, ThreadErrorTag> {
     let Some(Object::Receiver(gc)) = heap.find_object_by_addr(rx.bits()) else {
@@ -2912,8 +2666,7 @@ fn try_host_try_recv(heap: &mut Heap, rx: Value) -> Result<Value, ThreadErrorTag
 
 pub fn host_close(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_close(heap, args[0]);
-    as_result_unit(heap, ErrorSet::Channel, r)
-}
+    as_result_unit(heap, ErrorSet::Channel, r)}
 
 fn try_host_close(heap: &mut Heap, tx: Value) -> Result<(), ThreadErrorTag> {
     let Some(Object::Sender(gc)) = heap.find_object_by_addr(tx.bits()) else {
@@ -2925,14 +2678,12 @@ fn try_host_close(heap: &mut Heap, tx: Value) -> Result<(), ThreadErrorTag> {
 
 pub fn host_mutex(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_mutex(heap, args[0], false);
-    as_result_value(heap, ErrorSet::Lock, r)
-}
+    as_result_value(heap, ErrorSet::Lock, r)}
 
 /// `mutex` of a number, as [`host_send_word`].
 pub fn host_mutex_word(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_mutex(heap, args[0], true);
-    as_result_value(heap, ErrorSet::Lock, r)
-}
+    as_result_value(heap, ErrorSet::Lock, r)}
 
 fn try_host_mutex(heap: &mut Heap, initial: Value, word: bool) -> Result<Value, ThreadErrorTag> {
     let pv = portable_of(heap, initial, word)?;
@@ -2965,8 +2716,7 @@ pub fn host_with_lock(heap: &mut Heap, args: &[Value]) -> Value {
     if crate::task::thread_parked() {
         return Value::default();
     }
-    as_result_value(heap, ErrorSet::Lock, r)
-}
+    as_result_value(heap, ErrorSet::Lock, r)}
 
 fn try_host_with_lock(
     heap: &mut Heap,
@@ -2991,10 +2741,7 @@ fn try_host_with_lock(
 }
 
 fn parse_lock_callback_result(heap: &Heap, ret: Value) -> Result<(Value, Value), ThreadErrorTag> {
-    let Some(gc) = heap
-        .find_object_by_addr(ret.bits())
-        .and_then(Object::as_tuple)
-    else {
+    let Some(gc) = heap.find_object_by_addr(ret.bits()).and_then(Object::as_tuple) else {
         return Err(ThreadErrorTag::Other);
     };
     let elems = &gc.as_ref().elements();
@@ -3009,8 +2756,7 @@ pub fn host_lock(heap: &mut Heap, args: &[Value]) -> Value {
     if crate::task::thread_parked() {
         return Value::default();
     }
-    as_result_unit(heap, ErrorSet::Lock, r)
-}
+    as_result_unit(heap, ErrorSet::Lock, r)}
 
 fn try_host_lock(heap: &mut Heap, mtx: Value) -> Result<(), ThreadErrorTag> {
     let Some(Object::Mutex(gc)) = heap.find_object_by_addr(mtx.bits()) else {
@@ -3033,8 +2779,7 @@ fn try_host_lock(heap: &mut Heap, mtx: Value) -> Result<(), ThreadErrorTag> {
 
 pub fn host_unlock(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_unlock(heap, args[0]);
-    as_result_unit(heap, ErrorSet::Lock, r)
-}
+    as_result_unit(heap, ErrorSet::Lock, r)}
 
 fn try_host_unlock(heap: &mut Heap, mtx: Value) -> Result<(), ThreadErrorTag> {
     let Some(Object::Mutex(gc)) = heap.find_object_by_addr(mtx.bits()) else {
@@ -3059,8 +2804,7 @@ fn try_host_unlock(heap: &mut Heap, mtx: Value) -> Result<(), ThreadErrorTag> {
 
 pub fn host_try_lock(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_try_lock(heap, args[0]);
-    as_result_unit(heap, ErrorSet::Lock, r)
-}
+    as_result_unit(heap, ErrorSet::Lock, r)}
 
 fn try_host_try_lock(heap: &mut Heap, mtx: Value) -> Result<(), ThreadErrorTag> {
     let Some(Object::Mutex(gc)) = heap.find_object_by_addr(mtx.bits()) else {
@@ -3083,14 +2827,12 @@ fn try_host_try_lock(heap: &mut Heap, mtx: Value) -> Result<(), ThreadErrorTag> 
 
 pub fn host_rwlock(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_rwlock(heap, args[0], false);
-    as_result_value(heap, ErrorSet::Lock, r)
-}
+    as_result_value(heap, ErrorSet::Lock, r)}
 
 /// `rwlock` of a number, as [`host_send_word`].
 pub fn host_rwlock_word(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_rwlock(heap, args[0], true);
-    as_result_value(heap, ErrorSet::Lock, r)
-}
+    as_result_value(heap, ErrorSet::Lock, r)}
 
 fn try_host_rwlock(heap: &mut Heap, initial: Value, word: bool) -> Result<Value, ThreadErrorTag> {
     let pv = portable_of(heap, initial, word)?;
@@ -3104,8 +2846,7 @@ pub fn host_with_read(heap: &mut Heap, args: &[Value]) -> Value {
     if crate::task::thread_parked() {
         return Value::default();
     }
-    as_result_value(heap, ErrorSet::Lock, r)
-}
+    as_result_value(heap, ErrorSet::Lock, r)}
 
 /// `RwLock` `lock`'s inner cell, or `Other` for any other handle.
 fn rwlock_inner(heap: &Heap, lock: Value) -> Result<Arc<RwLockInner>, ThreadErrorTag> {
@@ -3118,19 +2859,10 @@ fn rwlock_inner(heap: &Heap, lock: Value) -> Result<Arc<RwLockInner>, ThreadErro
 /// Run a lock callback on a copy of the value under a shared hold, taken
 /// parking (`try_only` false) or not at all; the hold ends before the
 /// callback runs.
-fn read_with(
-    heap: &mut Heap,
-    lock: Value,
-    callback: Value,
-    try_only: bool,
-) -> Result<Value, ThreadErrorTag> {
+fn read_with(heap: &mut Heap, lock: Value, callback: Value, try_only: bool) -> Result<Value, ThreadErrorTag> {
     let (entry, captures) = lock_callback(heap, callback)?;
     let inner = rwlock_inner(heap, lock)?;
-    let locked = if try_only {
-        inner.try_lock(false)
-    } else {
-        inner.lock_or_park_task(false)
-    };
+    let locked = if try_only { inner.try_lock(false) } else { inner.lock_or_park_task(false) };
     if !locked {
         // Parked: the task runs it again after a release.
         return Err(ThreadErrorTag::WouldBlock);
@@ -3145,19 +2877,10 @@ fn read_with(
 
 /// Run a `(T) -> (T, R)` lock callback under an exclusive hold, taken
 /// parking (`try_only` false) or not at all, and store its new value.
-fn write_with(
-    heap: &mut Heap,
-    lock: Value,
-    callback: Value,
-    try_only: bool,
-) -> Result<Value, ThreadErrorTag> {
+fn write_with(heap: &mut Heap, lock: Value, callback: Value, try_only: bool) -> Result<Value, ThreadErrorTag> {
     let (entry, captures) = lock_callback(heap, callback)?;
     let inner = rwlock_inner(heap, lock)?;
-    let locked = if try_only {
-        inner.try_lock(true)
-    } else {
-        inner.lock_or_park_task(true)
-    };
+    let locked = if try_only { inner.try_lock(true) } else { inner.lock_or_park_task(true) };
     if !locked {
         return Err(ThreadErrorTag::WouldBlock);
     }
@@ -3169,11 +2892,7 @@ fn write_with(
     Ok(out_r)
 }
 
-fn try_host_with_read(
-    heap: &mut Heap,
-    lock: Value,
-    callback: Value,
-) -> Result<Value, ThreadErrorTag> {
+fn try_host_with_read(heap: &mut Heap, lock: Value, callback: Value) -> Result<Value, ThreadErrorTag> {
     read_with(heap, lock, callback, false)
 }
 
@@ -3182,18 +2901,15 @@ pub fn host_with_write(heap: &mut Heap, args: &[Value]) -> Value {
     if crate::task::thread_parked() {
         return Value::default();
     }
-    as_result_value(heap, ErrorSet::Lock, r)
-}
+    as_result_value(heap, ErrorSet::Lock, r)}
 
 pub fn host_try_read(heap: &mut Heap, args: &[Value]) -> Value {
     let r = read_with(heap, args[0], args[1], true);
-    as_result_value(heap, ErrorSet::Lock, r)
-}
+    as_result_value(heap, ErrorSet::Lock, r)}
 
 pub fn host_try_write(heap: &mut Heap, args: &[Value]) -> Value {
     let r = write_with(heap, args[0], args[1], true);
-    as_result_value(heap, ErrorSet::Lock, r)
-}
+    as_result_value(heap, ErrorSet::Lock, r)}
 
 // Lock primitives the Coil `with_lock` family builds on (`prelude::thread`).
 // A hold taken here outlives the native: the Coil caller releases it, in a
@@ -3275,11 +2991,7 @@ fn rw_release(heap: &mut Heap, lock: Value, write: bool) -> Value {
         // exclusive bit, so a reader's release must not read it as a write
         // hold: the read hold would never end, and the writer would wait
         // for it forever (#2861).
-        let held = if write {
-            inner.lock.is_locked_exclusive()
-        } else {
-            inner.lock.is_locked()
-        };
+        let held = if write { inner.lock.is_locked_exclusive() } else { inner.lock.is_locked() };
         if held {
             unsafe { inner.unlock(write) };
         }
@@ -3320,8 +3032,7 @@ pub fn host_rw_release_write(heap: &mut Heap, args: &[Value]) -> Value {
 /// `rw_load(l) -> Result<T, LockError>`: a copy of `l`'s value. The caller
 /// holds `l`.
 pub fn host_rw_load(heap: &mut Heap, args: &[Value]) -> Value {
-    let r = rwlock_inner(heap, args[0])
-        .and_then(|inner| portable_to_value(heap, unsafe { (*inner.value()).clone() }));
+    let r = rwlock_inner(heap, args[0]).and_then(|inner| portable_to_value(heap, unsafe { (*inner.value()).clone() }));
     as_result_value(heap, ErrorSet::Lock, r)
 }
 
@@ -3337,9 +3048,8 @@ pub fn host_rw_store_word(heap: &mut Heap, args: &[Value]) -> Value {
 }
 
 fn rw_store(heap: &mut Heap, args: &[Value], word: bool) -> Value {
-    let r = rwlock_inner(heap, args[0]).and_then(|inner| {
-        portable_of(heap, args[1], word).map(|pv| unsafe { *inner.value() = pv })
-    });
+    let r = rwlock_inner(heap, args[0])
+        .and_then(|inner| portable_of(heap, args[1], word).map(|pv| unsafe { *inner.value() = pv }));
     as_result_unit(heap, ErrorSet::Lock, r)
 }
 
@@ -3406,10 +3116,7 @@ mod tests {
         source.set_memory(common::MemoryStrategy::Counting);
         source.publish_for_threads();
         let live = source.live_object_count();
-        let (s, _) = source.alloc(
-            crate::memory::ObjString::from("read by chunks"),
-            Object::String,
-        );
+        let (s, _) = source.alloc(crate::memory::ObjString::from("read by chunks"), Object::String);
         let value = Value::from(s.addr());
         source.rc_retain(value);
         let read = || SpawnArg::Read(value_to_portable(&source, value).unwrap());
@@ -3423,10 +3130,7 @@ mod tests {
             let full = WorkerArgs::decode(&mut heap, full, true).unwrap();
             assert!(full.carried.iter().all(Option::is_some));
             let object = heap.rc_object(full.values()[0]).unwrap();
-            assert_eq!(
-                object.rc_count(),
-                (common::MAX_THREAD_SPAWN_ARGS + args.len()) as u32
-            );
+            assert_eq!(object.rc_count(), (common::MAX_THREAD_SPAWN_ARGS + args.len()) as u32);
             full.release(&mut heap);
             assert_eq!(object.rc_count(), args.len() as u32);
 
@@ -3452,28 +3156,19 @@ mod tests {
             let batch = WorkerArgs::decode(&mut heap, vec![scalar, first, second], true).unwrap();
             assert!(!batch.owns(0) && batch.owns(1) && batch.owns(2));
             assert_eq!(batch.values()[1], batch.values()[2]);
-            assert_eq!(
-                string.rc_count(),
-                3,
-                "neither alias acquired a duplicate count"
-            );
+            assert_eq!(string.rc_count(), 3, "neither alias acquired a duplicate count");
             heap.rc_release_pending();
             assert_eq!(string.rc_count(), 3);
             batch.release(&mut heap);
             assert_eq!(string.rc_count(), 1);
 
             let batch = WorkerArgs::decode(&mut heap, vec![last], true).unwrap();
-            assert!(
-                batch.owns(0),
-                "the folded Coil plan carried the one eligible argument"
-            );
+            assert!(batch.owns(0), "the folded Coil plan carried the one eligible argument");
             assert_eq!(string.rc_count(), 1, "no legacy retain");
             heap.rc_release_pending();
             assert_eq!(string.rc_count(), 1, "no legacy deferred release");
             batch.release(&mut heap);
-        })
-        .join()
-        .unwrap();
+        }).join().unwrap();
         assert_eq!(source.live_object_count(), live + 1);
         assert_eq!(source.drain_remote_frees(), 1);
         assert_eq!(source.drain_remote_frees(), 0);
@@ -3491,10 +3186,7 @@ mod tests {
             source.rc_retain(Value::from(o.addr()));
             o
         });
-        let pair = || {
-            objects
-                .map(|o| SpawnArg::Read(value_to_portable(&source, Value::from(o.addr())).unwrap()))
-        };
+        let pair = || objects.map(|o| SpawnArg::Read(value_to_portable(&source, Value::from(o.addr())).unwrap()));
         let pairs = [pair(), pair(), pair(), pair()];
         for o in objects {
             source.rc_drop(Value::from(o.addr()));
@@ -3540,9 +3232,7 @@ mod tests {
             heap.rc_release_pending();
             assert_eq!(counts(), [1, 1], "no deferred transport owners");
             batch.release(&mut heap);
-        })
-        .join()
-        .unwrap();
+        }).join().unwrap();
         assert_eq!(source.live_object_count(), live + 2);
         assert_eq!(source.drain_remote_frees(), 2);
         assert_eq!(source.drain_remote_frees(), 0);
@@ -3553,12 +3243,7 @@ mod tests {
     fn fork_leaf_arrays_carry_each_count_and_retire_once() {
         for data in [
             ObjArray::from_bytes(vec![7, 9, 11]),
-            ObjArray::new(vec![
-                Value::from(7i64),
-                Value::from(9i64),
-                Value::from(11i64),
-            ])
-            .of_kind(common::WORD_SCALAR),
+            ObjArray::new(vec![Value::from(7i64), Value::from(9i64), Value::from(11i64)]).of_kind(common::WORD_SCALAR),
         ] {
             check_fork_leaf(data);
         }
@@ -3582,13 +3267,7 @@ mod tests {
         source.rc_retain(shared);
         source.rc_retain(plain);
         let read = |v| SpawnArg::Read(value_to_portable(&source, v).unwrap());
-        let args = [
-            read(shared),
-            read(shared),
-            read(shared),
-            read(plain),
-            read(shared),
-        ];
+        let args = [read(shared), read(shared), read(shared), read(plain), read(shared)];
         source.rc_drop(shared);
         source.rc_drop(plain);
         std::thread::spawn(move || {
@@ -3617,25 +3296,15 @@ mod tests {
             assert_eq!((object.rc_count(), other.rc_count()), (2, 2));
             heap.rc_release_pending();
             assert_eq!((object.rc_count(), other.rc_count()), (2, 1));
-            let Object::Array(a) = heap.rc_object(batch.values()[2]).unwrap() else {
-                unreachable!()
-            };
+            let Object::Array(a) = heap.rc_object(batch.values()[2]).unwrap() else { unreachable!() };
             if singles {
                 let values = a.as_ref().singles().unwrap();
-                assert_eq!(
-                    [0, 1, 2].map(|i| values[i].to_bits()),
-                    [7.5f32, -0.0, 11.25].map(f32::to_bits)
-                );
+                assert_eq!([0, 1, 2].map(|i| values[i].to_bits()), [7.5f32, -0.0, 11.25].map(f32::to_bits));
             } else {
-                assert_eq!(
-                    [0, 1, 2].map(|i| a.as_ref().get(i).unwrap().as_int()),
-                    [7, 9, 11]
-                );
+                assert_eq!([0, 1, 2].map(|i| a.as_ref().get(i).unwrap().as_int()), [7, 9, 11]);
             }
             batch.release(&mut heap);
-        })
-        .join()
-        .unwrap();
+        }).join().unwrap();
         assert_eq!(source.live_object_count(), live + 2);
         assert_eq!(source.drain_remote_frees(), 2);
         assert_eq!(source.drain_remote_frees(), 0);
@@ -3653,10 +3322,7 @@ mod tests {
             Value::from(o.addr())
         });
         let [a, b] = [[s, s, t], [t, s, t]].map(|edges| {
-            let (o, _) = source.alloc(
-                ObjArray::new(edges.into()).of_kind(common::WORD_POINTER),
-                Object::Array,
-            );
+            let (o, _) = source.alloc(ObjArray::new(edges.into()).of_kind(common::WORD_POINTER), Object::Array);
             let v = Value::from(o.addr());
             source.rc_retain(v);
             v
@@ -3694,16 +3360,12 @@ mod tests {
             heap.rc_release_pending();
             assert_eq!(counts(&heap), [1, 1, 3, 3]);
             // Return a child independently of both argument tokens.
-            let Some(Object::Array(array)) = heap.rc_object(batch.values()[0]) else {
-                unreachable!()
-            };
+            let Some(Object::Array(array)) = heap.rc_object(batch.values()[0]) else { unreachable!() };
             let result = value_to_portable(&heap, array.as_ref().words().unwrap()[0]).unwrap();
             assert_eq!(counts(&heap), [1, 1, 4, 3]);
             batch.release(&mut heap);
             result
-        })
-        .join()
-        .unwrap();
+        }).join().unwrap();
         assert_eq!(source.live_object_count(), live + 4);
         assert_eq!(source.drain_remote_frees(), 3);
         assert_eq!(source.drain_remote_frees(), 0);
@@ -3721,8 +3383,7 @@ mod tests {
         let mut origin = Heap::default();
         origin.set_memory(common::MemoryStrategy::Counting);
         origin.publish_for_threads();
-        let (foreign, _) =
-            origin.alloc(crate::memory::ObjString::from("other heap"), Object::String);
+        let (foreign, _) = origin.alloc(crate::memory::ObjString::from("other heap"), Object::String);
         let value = Value::from(foreign.addr());
         origin.rc_retain(value);
         let token = value_to_portable(&origin, value).unwrap();
@@ -3734,10 +3395,7 @@ mod tests {
         let (local, _) = source.alloc(crate::memory::ObjString::from("local"), Object::String);
         let mut words = vec![Value::from(local.addr()); 7];
         words.push(portable_to_value(&mut source, token).unwrap());
-        let (root, _) = source.alloc(
-            ObjArray::new(words).of_kind(common::WORD_POINTER),
-            Object::Array,
-        );
+        let (root, _) = source.alloc(ObjArray::new(words).of_kind(common::WORD_POINTER), Object::Array);
         let v = Value::from(root.addr());
         source.rc_retain(v);
         source.rc_release_pending();
@@ -3751,9 +3409,7 @@ mod tests {
             let batch = WorkerArgs::decode(&mut heap, vec![arg], true).unwrap();
             assert!(!batch.owns(0));
             batch.release(&mut heap);
-        })
-        .join()
-        .unwrap();
+        }).join().unwrap();
         assert_eq!(origin.drain_remote_frees(), 0);
         assert_eq!(source.drain_remote_frees(), 2);
         assert_eq!(origin.drain_remote_frees(), 1);
@@ -3771,10 +3427,7 @@ mod tests {
         let (s, _) = source.alloc(crate::memory::ObjString::from("dynamic"), Object::String);
         let local = Value::from(s.addr());
         let edges = vec![local, frozen, local, frozen];
-        let (a, _) = source.alloc(
-            ObjArray::new(edges).of_kind(common::WORD_POINTER),
-            Object::Array,
-        );
+        let (a, _) = source.alloc(ObjArray::new(edges).of_kind(common::WORD_POINTER), Object::Array);
         let root = Value::from(a.addr());
         source.rc_retain(root);
         let args = [root, root].map(|v| SpawnArg::Read(value_to_portable(&source, v).unwrap()));
@@ -3788,9 +3441,7 @@ mod tests {
             assert!(batch.owns(0) && batch.owns(1));
             assert_eq!(heap.rc_object(batch.values()[0]).unwrap().rc_count(), 2);
             batch.release(&mut heap);
-        })
-        .join()
-        .unwrap();
+        }).join().unwrap();
         assert_eq!(source.drain_remote_frees(), 2);
         assert_eq!(source.drain_remote_frees(), 0);
         assert_eq!(source.live_object_count(), live);
@@ -3805,10 +3456,7 @@ mod tests {
         let live = source.live_object_count();
         let (s, _) = source.alloc(crate::memory::ObjString::from("shared"), Object::String);
         let first = Value::from(s.addr());
-        let (array, _) = source.alloc(
-            ObjArray::new(vec![first; 1025]).of_kind(common::WORD_POINTER),
-            Object::Array,
-        );
+        let (array, _) = source.alloc(ObjArray::new(vec![first; 1025]).of_kind(common::WORD_POINTER), Object::Array);
         let v = Value::from(array.addr());
         source.rc_retain(v);
         let check = |source: &Heap, expected| {
@@ -3818,15 +3466,10 @@ mod tests {
                 worker.set_memory(common::MemoryStrategy::Counting);
                 worker.publish_for_threads();
                 let batch = WorkerArgs::decode(&mut worker, args.into(), true).unwrap();
-                assert_eq!(
-                    worker.carry_read_owner(batch.values()[0].bits(), false),
-                    expected
-                );
+                assert_eq!(worker.carry_read_owner(batch.values()[0].bits(), false), expected);
                 assert_eq!([batch.owns(0), batch.owns(1)], [expected; 2]);
                 batch.release(&mut worker);
-            })
-            .join()
-            .unwrap();
+            }).join().unwrap();
             assert_eq!(array.rc_count(), 1);
         };
         check(&source, true);
@@ -3841,10 +3484,7 @@ mod tests {
         };
         // The frozen arena also contains non-strings. Recheck identity,
         // kind and lifetime at the next handoff even on this marked root.
-        write(
-            &mut source,
-            Value::from(crate::frozen::program_string("literal").addr()),
-        );
+        write(&mut source, Value::from(crate::frozen::program_string("literal").addr()));
         check(&source, true);
         write(&mut source, Value::from(crate::frozen::unit_enum(0).addr()));
         check(&source, false);
@@ -3873,17 +3513,9 @@ mod tests {
         source.set_memory(common::MemoryStrategy::Counting);
         source.publish_for_threads();
         let live = source.live_object_count();
-        let (child, _) = source.alloc(
-            crate::memory::ObjString::from("shared payload"),
-            Object::String,
-        );
+        let (child, _) = source.alloc(crate::memory::ObjString::from("shared payload"), Object::String);
         let [a, b] = [3i64, 7].map(|n| {
-            let lanes = vec![
-                Value::from(child.addr()),
-                Value::from(1u64),
-                Value::from(n),
-                Value::from(0u64),
-            ];
+            let lanes = vec![Value::from(child.addr()), Value::from(1u64), Value::from(n), Value::from(0u64)];
             let (root, _) = source.alloc(ObjArray::from_lanes(lanes, 2, 2), Object::Array);
             let v = Value::from(root.addr());
             source.rc_retain(v);
@@ -3899,20 +3531,12 @@ mod tests {
             heap.publish_for_threads();
             let batch = WorkerArgs::decode(&mut heap, args.into(), true).unwrap();
             assert!(batch.carried.iter().all(Option::is_none));
-            let counts = |h: &Heap| {
-                batch
-                    .values()
-                    .iter()
-                    .map(|&v| h.rc_object(v).unwrap().rc_count())
-                    .collect::<Vec<_>>()
-            };
+            let counts = |h: &Heap| batch.values().iter().map(|&v| h.rc_object(v).unwrap().rc_count()).collect::<Vec<_>>();
             assert_eq!(counts(&heap), [4, 2, 4]);
             heap.rc_release_pending();
             assert_eq!(counts(&heap), [2, 1, 2]);
             batch.release(&mut heap);
-        })
-        .join()
-        .unwrap();
+        }).join().unwrap();
         assert_eq!(source.drain_remote_frees(), 3);
         assert_eq!(source.drain_remote_frees(), 0);
         assert_eq!(source.live_object_count(), live);
@@ -3921,16 +3545,10 @@ mod tests {
     #[test]
     fn fork_scalar_leaves_require_current_typed_words_and_keep_alias_counts() {
         for (leaf, eligible) in [
-            (
-                ObjArray::new(vec![Value::from(707i64)]).of_kind(common::WORD_SCALAR),
-                true,
-            ),
+            (ObjArray::new(vec![Value::from(707i64)]).of_kind(common::WORD_SCALAR), true),
             (ObjArray::new(vec![Value::from(707i64)]), false),
             (ObjArray::from_bytes(vec![7]), false),
-            (
-                ObjArray::from_lanes(vec![Value::from(7i64); 2], 2, 0),
-                false,
-            ),
+            (ObjArray::from_lanes(vec![Value::from(7i64); 2], 2, 0), false),
             (ObjArray::new(vec![]).of_kind(common::WORD_SCALAR), false),
         ] {
             let mut source = Heap::default();
@@ -3939,10 +3557,7 @@ mod tests {
             let live = source.live_object_count();
             let (inner, _) = source.alloc(leaf, Object::Array);
             let edge = Value::from(inner.addr());
-            let (outer, _) = source.alloc(
-                ObjArray::new(vec![edge; 2]).of_kind(common::WORD_POINTER),
-                Object::Array,
-            );
+            let (outer, _) = source.alloc(ObjArray::new(vec![edge; 2]).of_kind(common::WORD_POINTER), Object::Array);
             let v = Value::from(outer.addr());
             source.rc_retain(v);
             let args = [v, v].map(|v| SpawnArg::Read(value_to_portable(&source, v).unwrap()));
@@ -3958,9 +3573,7 @@ mod tests {
                 let counts = addresses.map(|a| heap.rc_object(Value::from(a)).unwrap().rc_count());
                 assert_eq!(counts, [if eligible { 2 } else { 4 }, 2]);
                 batch.release(&mut heap);
-            })
-            .join()
-            .unwrap();
+            }).join().unwrap();
             assert_eq!(source.drain_remote_frees(), 2);
             assert_eq!(source.drain_remote_frees(), 0);
             assert_eq!(source.live_object_count(), live);
@@ -3973,23 +3586,16 @@ mod tests {
         source.set_memory(common::MemoryStrategy::Counting);
         source.publish_for_threads();
         let live = source.live_object_count();
-        let (child, _) = source.alloc(
-            crate::memory::ObjString::from("owned child"),
-            Object::String,
-        );
+        let (child, _) = source.alloc(crate::memory::ObjString::from("owned child"), Object::String);
         let pointer = Value::from(child.addr());
-        let (inner, _) = source.alloc(
-            ObjArray::new(vec![pointer]).of_kind(common::WORD_POINTER),
-            Object::Array,
-        );
+        let (inner, _) = source.alloc(ObjArray::new(vec![pointer]).of_kind(common::WORD_POINTER), Object::Array);
         let arrays = [
             ObjArray::new(vec![Value::from(3i64)]),
             ObjArray::from_lanes(vec![Value::from(4i64), Value::from(5i64)], 2, 0),
             ObjArray::from_lanes(vec![pointer, Value::from(1u64)], 2, 2),
             ObjArray::new(vec![Value::from(inner.addr())]).of_kind(common::WORD_POINTER),
             // A valid prefix cannot certify a non-string final edge.
-            ObjArray::new([&[pointer; 8][..], &[Value::from(inner.addr())]].concat())
-                .of_kind(common::WORD_POINTER),
+            ObjArray::new([&[pointer; 8][..], &[Value::from(inner.addr())]].concat()).of_kind(common::WORD_POINTER),
             ObjArray::with_capacity(4),
         ];
         let args = arrays.map(|array| {
@@ -4012,15 +3618,10 @@ mod tests {
                 assert_eq!(batch.owns(i), i == 3);
                 assert_eq!(heap.carry_read_owner(value.bits(), true), i == 3);
                 assert_eq!(heap.carry_read_owner(value.bits(), false), i == 3);
-                assert_eq!(
-                    heap.rc_object(value).unwrap().rc_count(),
-                    if i == 3 { 1 } else { 2 }
-                );
+                assert_eq!(heap.rc_object(value).unwrap().rc_count(), if i == 3 { 1 } else { 2 });
             }
             batch.release(&mut heap);
-        })
-        .join()
-        .unwrap();
+        }).join().unwrap();
         assert_eq!(source.live_object_count(), live + 8);
         assert_eq!(source.drain_remote_frees(), 8);
         assert_eq!(source.drain_remote_frees(), 0);
@@ -4037,12 +3638,8 @@ mod tests {
     #[test]
     fn read_product_walks_shared_array_levels_without_moving_child_counts() {
         for (depth, wrapped, argument) in [
-            (2, true, false),
-            (65, true, false),
-            (2, false, false),
-            (65, false, false),
-            (2, false, true),
-            (65, false, true),
+            (2, true, false), (65, true, false), (2, false, false), (65, false, false),
+            (2, false, true), (65, false, true),
         ] {
             let mut source = Heap::default();
             source.set_memory(common::MemoryStrategy::Counting);
@@ -4060,11 +3657,7 @@ mod tests {
                 edge = Value::from(node.addr());
             }
             let v = if wrapped {
-                let stamp = common::pack_word_kinds([
-                    common::WORD_POINTER,
-                    common::WORD_SCALAR,
-                    common::WORD_POINTER,
-                ]);
+                let stamp = common::pack_word_kinds([common::WORD_POINTER, common::WORD_SCALAR, common::WORD_POINTER]);
                 let tuple = ObjEnum::tuple(&[edge, Value::from(7i64), edge], stamp);
                 let (root, _) = source.alloc(tuple, Object::Enum);
                 addresses.push(root.addr());
@@ -4073,8 +3666,7 @@ mod tests {
                 edge
             };
             source.rc_retain(v);
-            let mut args =
-                copy_statics_out(&source, &[v.bits(); 3], &[common::WORD_POINTER; 3], true);
+            let mut args = copy_statics_out(&source, &[v.bits(); 3], &[common::WORD_POINTER; 3], true);
             drop(args.pop());
             source.rc_drop(v);
             let addr = v.bits();
@@ -4109,9 +3701,7 @@ mod tests {
                 let result = value_to_portable(heap, Value::from(addresses[0])).unwrap();
                 rt.reset_isolate();
                 result
-            })
-            .join()
-            .unwrap();
+            }).join().unwrap();
             assert_eq!(source.drain_remote_frees(), depth + usize::from(wrapped));
             assert_eq!(source.live_object_count(), live + 1);
             assert_eq!(leaf.rc_count(), 1);
@@ -4131,27 +3721,15 @@ mod tests {
         let text = Value::from(s.addr());
         let (inner, _) = source.alloc(ObjArray::new(vec![text; 2]), Object::Array);
         let item = Value::from(inner.addr());
-        let (outer, _) = source.alloc(
-            ObjArray::new(vec![item; 2]).of_kind(common::WORD_POINTER),
-            Object::Array,
-        );
-        let stamp = common::pack_word_kinds([
-            common::WORD_POINTER,
-            common::WORD_SCALAR,
-            common::WORD_POINTER,
-        ]);
+        let (outer, _) = source.alloc(ObjArray::new(vec![item; 2]).of_kind(common::WORD_POINTER), Object::Array);
+        let stamp = common::pack_word_kinds([common::WORD_POINTER, common::WORD_SCALAR, common::WORD_POINTER]);
         let tuple = ObjEnum::tuple(&[text, Value::from(3i64), Value::from(outer.addr())], stamp);
         let (root, _) = source.alloc(tuple, Object::Enum);
         let v = Value::from(root.addr());
         source.rc_retain(v);
         let check = |source: &Heap, want| {
             let direct = outer.addr();
-            let args = copy_statics_out(
-                source,
-                &[v.bits(), direct],
-                &[common::WORD_POINTER; 2],
-                true,
-            );
+            let args = copy_statics_out(source, &[v.bits(), direct], &[common::WORD_POINTER; 2], true);
             let addr = v.bits();
             std::thread::spawn(move || {
                 let mut worker = Heap::default();
@@ -4163,17 +3741,11 @@ mod tests {
                 assert_eq!(worker.carry_read_owner(direct, false), want);
                 assert_eq!(worker.carry_read_owner(direct, true), want);
                 drop(args);
-            })
-            .join()
-            .unwrap();
+            }).join().unwrap();
         };
         // Valid string addresses alone do not supply a missing stamp.
         check(&source, false);
-        source
-            .array_at(item.bits())
-            .unwrap()
-            .as_mut()
-            .set_elem_kind(common::WORD_POINTER);
+        source.array_at(item.bits()).unwrap().as_mut().set_elem_kind(common::WORD_POINTER);
         check(&source, true);
         inner.set_pinned(true);
         check(&source, false);
@@ -4216,8 +3788,7 @@ mod tests {
             let writable = copy_statics_out(&source, &[v.bits()], &[common::WORD_POINTER], false);
             assert!(matches!(&writable[0], Some(SpawnArg::Value(_))));
             drop(writable);
-            let mut args =
-                copy_statics_out(&source, &[v.bits(); 3], &[common::WORD_POINTER; 3], true);
+            let mut args = copy_statics_out(&source, &[v.bits(); 3], &[common::WORD_POINTER; 3], true);
             drop(args.pop());
             source.rc_drop(v);
             let words = [root.addr(), a.addr(), s.addr()];
@@ -4227,8 +3798,7 @@ mod tests {
                 let heap = rt.heap.owned_mut();
                 heap.set_memory(common::MemoryStrategy::Counting);
                 heap.publish_for_threads();
-                let counts =
-                    |h: &Heap| words.map(|w| h.rc_object(Value::from(w)).unwrap().rc_count());
+                let counts = |h: &Heap| words.map(|w| h.rc_object(Value::from(w)).unwrap().rc_count());
                 for (slot, arg) in rt.statics.iter_mut().zip(args) {
                     install_worker_static(heap, slot, arg.unwrap());
                     assert_eq!(slot.bits(), words[0]);
@@ -4240,9 +3810,7 @@ mod tests {
                 let returned = value_to_portable(heap, Value::from(words[2])).unwrap();
                 rt.reset_isolate();
                 returned
-            })
-            .join()
-            .unwrap();
+            }).join().unwrap();
             assert_eq!(source.drain_remote_frees(), 2);
             assert_eq!(source.live_object_count(), live + 1);
             assert_eq!(s.rc_count(), 1);
@@ -4306,9 +3874,7 @@ mod tests {
                 let returned = value_to_portable(heap, string).unwrap();
                 rt.reset_isolate();
                 returned
-            })
-            .join()
-            .unwrap();
+            }).join().unwrap();
             assert_eq!(source.drain_remote_frees(), 3);
             assert_eq!(child.rc_count(), 1);
             drop(result);
@@ -4327,20 +3893,11 @@ mod tests {
         let partial = common::pack_word_kinds(vec![common::WORD_SCALAR; width - 1]);
         let (product, _) = source.alloc(ObjEnum::tuple(&values, kinds), Object::Enum);
         let (unknown, _) = source.alloc(ObjEnum::tuple(&values, partial), Object::Enum);
-        let (variant, _) = source.alloc(
-            ObjEnum::new(1, EnumPayload::from_slice(&values).with_kinds(kinds)),
-            Object::Enum,
-        );
+        let (variant, _) = source.alloc(ObjEnum::new(1, EnumPayload::from_slice(&values).with_kinds(kinds)), Object::Enum);
         for o in [product, unknown, variant] {
             source.rc_retain(Value::from(o.addr()));
         }
-        let words = [
-            product.addr(),
-            product.addr(),
-            unknown.addr(),
-            variant.addr(),
-            product.addr(),
-        ];
+        let words = [product.addr(), product.addr(), unknown.addr(), variant.addr(), product.addr()];
         let mut args = copy_statics_out(&source, &words, &[common::WORD_POINTER; 5], true);
         drop(args.pop());
         assert_eq!(product.rc_count(), 3);
@@ -4363,29 +3920,17 @@ mod tests {
             // The two aliases transfer their transport counts only when
             // all slots have evidence. A missing final kind, an untracked
             // suffix or a variant must keep its deferred transport drop.
-            let expected = if width <= common::PACKED_KIND_WORDS {
-                2
-            } else {
-                4
-            };
-            assert_eq!(
-                objects.map(|o| o.rc_count()),
-                [expected, expected, 2, 2],
-                "width {width}"
-            );
+            let expected = if width <= common::PACKED_KIND_WORDS { 2 } else { 4 };
+            assert_eq!(objects.map(|o| o.rc_count()), [expected, expected, 2, 2], "width {width}");
             heap.rc_release_pending();
             assert_eq!(objects.map(|o| o.rc_count()), [2, 2, 1, 1]);
-            let Object::Enum(gc) = objects[0] else {
-                unreachable!()
-            };
+            let Object::Enum(gc) = objects[0] else { unreachable!() };
             assert_eq!(gc.as_ref().elements().len(), width);
             for (i, value) in gc.as_ref().elements().iter().enumerate() {
                 assert_eq!(*value, Value::from(7 + i as i64));
             }
             rt.reset_isolate();
-        })
-        .join()
-        .unwrap();
+        }).join().unwrap();
         assert_eq!(source.drain_remote_frees(), 3);
         assert_eq!(source.drain_remote_frees(), 0);
         assert_eq!(source.live_object_count(), live);
@@ -4441,16 +3986,12 @@ mod tests {
             assert_eq!(rt.statics[0], rt.statics[1]);
             heap.rc_release_pending();
             assert_eq!(counts(heap), [2, aliases, 1]);
-            let Some(Object::Array(a)) = heap.rc_object(rt.statics[0]) else {
-                unreachable!()
-            };
+            let Some(Object::Array(a)) = heap.rc_object(rt.statics[0]) else { unreachable!() };
             let result = value_to_portable(heap, a.as_ref().words().unwrap()[1]).unwrap();
             assert_eq!(counts(heap), [2, aliases + 1, 1]);
             rt.reset_isolate();
             result
-        })
-        .join()
-        .unwrap();
+        }).join().unwrap();
         // Only the returned string outlives the array and its repeated edges.
         assert_eq!(source.live_object_count(), live + 3);
         assert_eq!(source.drain_remote_frees(), 2);
@@ -4466,8 +4007,7 @@ mod tests {
         for data in [
             ObjArray::from_bytes(vec![7, 9, 11]),
             ObjArray::from_singles(vec![7.5, -0.0, 11.25]),
-            ObjArray::new(vec![Value::from(300i64), Value::from(301i64)])
-                .of_kind(common::WORD_SCALAR),
+            ObjArray::new(vec![Value::from(300i64), Value::from(301i64)]).of_kind(common::WORD_SCALAR),
         ] {
             check_static_alias(Some(data));
         }
@@ -4480,14 +4020,7 @@ mod tests {
         let live = source.live_object_count();
         let s = match data {
             Some(a) => source.alloc(a, Object::Array).0,
-            None => {
-                source
-                    .alloc(
-                        crate::memory::ObjString::from("shared static"),
-                        Object::String,
-                    )
-                    .0
-            }
+            None => source.alloc(crate::memory::ObjString::from("shared static"), Object::String).0,
         };
         let (a, _) = source.alloc(ObjArray::new(vec![Value::from(42i64)]), Object::Array);
         source.rc_retain(Value::from(s.addr()));
@@ -4517,9 +4050,7 @@ mod tests {
             assert_eq!(array.rc_count(), 1);
             assert_eq!(heap.rc_object(rt.statics[0]).unwrap().rc_count(), 2);
             rt.reset_isolate();
-        })
-        .join()
-        .unwrap();
+        }).join().unwrap();
         assert_eq!(source.live_object_count(), live + 2);
         assert_eq!(source.drain_remote_frees(), 2);
         assert_eq!(source.drain_remote_frees(), 0);
@@ -4533,10 +4064,7 @@ mod tests {
     fn a_cancel_stops_a_speculative_job_and_its_children_only() {
         let user = Arc::new(JoinState::new());
         user.cancel();
-        assert!(
-            !user.cancelled(),
-            "a thread the program spawns is never cancelled"
-        );
+        assert!(!user.cancelled(), "a thread the program spawns is never cancelled");
 
         let job = Arc::new(JoinState::new().speculative());
         let child = Arc::new(JoinState::new().speculative());
@@ -4551,10 +4079,7 @@ mod tests {
             assert!(refuel(&raw mut fuel), "a running job gets another slice");
             assert_eq!(fuel, FUEL_SLICE);
             job.cancel();
-            assert_eq!(
-                early, CANCELLED_STACK_LIMIT,
-                "a call in progress is poisoned"
-            );
+            assert_eq!(early, CANCELLED_STACK_LIMIT, "a call in progress is poisoned");
             assert!(!refuel(&raw mut fuel), "a cancelled job gets no more fuel");
             child_before = child.cancelled();
             // Calls and spawns after the cancel start cancelled.
@@ -4567,15 +4092,9 @@ mod tests {
         }
         assert!(child_before, "a child is cancelled with its parent");
         assert!(child_after, "a child spawned after the cancel is cancelled");
-        assert_eq!(
-            late, CANCELLED_STACK_LIMIT,
-            "a call entered after the cancel is poisoned"
-        );
+        assert_eq!(late, CANCELLED_STACK_LIMIT, "a call entered after the cancel is poisoned");
         let mut fuel = 0u64;
-        assert!(
-            !refuel(&raw mut fuel),
-            "outside a job, a zero stops the run"
-        );
+        assert!(!refuel(&raw mut fuel), "outside a job, a zero stops the run");
     }
 
     /// A thread listed in a blocking read of a pipe leaves it once its
@@ -4599,10 +4118,7 @@ mod tests {
         rx.recv().expect("the reader listed itself");
         let start = std::time::Instant::now();
         while !reader.is_finished() {
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(10),
-                "the read was not cancelled"
-            );
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the read was not cancelled");
             super::win_read::cancel_listed();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -4627,20 +4143,11 @@ mod tests {
     #[test]
     fn a_stop_poisons_a_threads_calls_once() {
         let (mut outer, mut inner, mut later) = (7u64, 8u64, 9u64);
-        let shared = SharedCalls {
-            limits: Mutex::new(Vec::new()),
-            stopped: AtomicBool::new(false),
-        };
+        let shared = SharedCalls { limits: Mutex::new(Vec::new()), stopped: AtomicBool::new(false) };
         shared.stop(&[]);
-        assert!(
-            !shared.stopped.load(Ordering::SeqCst),
-            "nothing to stop yet"
-        );
+        assert!(!shared.stopped.load(Ordering::SeqCst), "nothing to stop yet");
         shared.stop(&[StackLimit(&raw mut outer), StackLimit(&raw mut inner)]);
-        assert_eq!(
-            (outer, inner),
-            (CANCELLED_STACK_LIMIT, CANCELLED_STACK_LIMIT)
-        );
+        assert_eq!((outer, inner), (CANCELLED_STACK_LIMIT, CANCELLED_STACK_LIMIT));
         shared.stop(&[StackLimit(&raw mut later)]);
         assert_eq!(later, 9, "calls made while unwinding (defers) run");
     }
@@ -4660,10 +4167,7 @@ mod tests {
         }
         failed.cancel_later();
         assert!(!before.cancelled(), "an enclosing fork-join's job runs on");
-        assert!(
-            after.cancelled(),
-            "a later arm of the failed fork-join is cancelled"
-        );
+        assert!(after.cancelled(), "a later arm of the failed fork-join is cancelled");
         assert!(failed.failed.load(Ordering::SeqCst));
     }
 
@@ -4785,41 +4289,23 @@ mod tests {
         let mut heap = Heap::default();
         let (arr, _) = heap.alloc(ObjArray::from_bytes(vec![1, 2, 3]), Object::Array);
         let n = Value::from(arr.addr());
-        assert_ne!(
-            value_to_portable(&heap, n).unwrap(),
-            PortableValue::Immediate(n.bits())
-        );
+        assert_ne!(value_to_portable(&heap, n).unwrap(), PortableValue::Immediate(n.bits()));
 
         let r = host_mutex_word(&mut heap, &[n]);
         let m = ok_object(&heap, r);
         let inner = mutex_inner(&heap, m).unwrap();
-        assert_eq!(
-            unsafe { (*inner.value()).clone() },
-            PortableValue::Immediate(n.bits())
-        );
+        assert_eq!(unsafe { (*inner.value()).clone() }, PortableValue::Immediate(n.bits()));
         let _ = host_lock_store_word(&mut heap, &[m, Value::from(7_i64)]);
-        assert_eq!(
-            unsafe { (*inner.value()).clone() },
-            PortableValue::Immediate(7)
-        );
+        assert_eq!(unsafe { (*inner.value()).clone() }, PortableValue::Immediate(7));
         let _ = host_lock_store_word(&mut heap, &[m, n]);
-        assert_eq!(
-            unsafe { (*inner.value()).clone() },
-            PortableValue::Immediate(n.bits())
-        );
+        assert_eq!(unsafe { (*inner.value()).clone() }, PortableValue::Immediate(n.bits()));
 
         let r = host_rwlock_word(&mut heap, &[n]);
         let l = ok_object(&heap, r);
         let inner = rwlock_inner(&heap, l).unwrap();
-        assert_eq!(
-            unsafe { (*inner.value()).clone() },
-            PortableValue::Immediate(n.bits())
-        );
+        assert_eq!(unsafe { (*inner.value()).clone() }, PortableValue::Immediate(n.bits()));
         let _ = host_rw_store_word(&mut heap, &[l, Value::from(9_i64)]);
-        assert_eq!(
-            unsafe { (*inner.value()).clone() },
-            PortableValue::Immediate(9)
-        );
+        assert_eq!(unsafe { (*inner.value()).clone() }, PortableValue::Immediate(9));
 
         let (tx, rx) = channel_pair(&mut heap);
         let _ = host_send_word(&mut heap, &[tx, n]);
@@ -4843,10 +4329,11 @@ mod tests {
         assert_eq!(pv, PortableValue::String("hi".into()));
         let back = portable_to_value(&mut heap, pv).unwrap();
         assert_eq!(
-            heap.find_object_by_addr(back.bits()).and_then(|o| match o {
-                Object::String(g) => Some(g.as_ref().data.to_string()),
-                _ => None,
-            }),
+            heap.find_object_by_addr(back.bits())
+                .and_then(|o| match o {
+                    Object::String(g) => Some(g.as_ref().data.to_string()),
+                    _ => None,
+                }),
             Some("hi".into())
         );
     }
@@ -4882,14 +4369,9 @@ mod tests {
     #[test]
     fn portable_roundtrip_tuple_and_enum() {
         let mut heap = Heap::default();
-        let (tup, _) = heap.alloc(
-            ObjEnum::tuple(&[Value::from(7_i64), Value::from(8_i64)], 0),
-            Object::Enum,
-        );
+        let (tup, _) = heap.alloc(ObjEnum::tuple(&[Value::from(7_i64), Value::from(8_i64)], 0), Object::Enum);
         let pv = value_to_portable(&heap, Value::from(tup.addr())).unwrap();
-        assert!(
-            matches!(pv, PortableValue::Enum { tag: common::PRODUCT_TAG, ref payload, .. } if payload.len() == 2)
-        );
+        assert!(matches!(pv, PortableValue::Enum { tag: common::PRODUCT_TAG, ref payload, .. } if payload.len() == 2));
         let back = portable_to_value(&mut heap, pv).unwrap();
         let Object::Enum(gc) = heap.find_object_by_addr(back.bits()).unwrap() else {
             panic!("expected tuple");
@@ -4917,10 +4399,7 @@ mod tests {
         let mut heap = Heap::default();
         let leaf = heap.immortal_unit_enum(0);
         let (node, _) = heap.alloc(
-            ObjEnum::new(
-                1,
-                EnumPayload::two(Value::from(leaf.addr()), Value::from(leaf.addr())),
-            ),
+            ObjEnum::new(1, EnumPayload::two(Value::from(leaf.addr()), Value::from(leaf.addr()))),
             Object::Enum,
         );
         let pv = value_to_portable(&heap, Value::from(node.addr())).expect("shared Leaf DAG");
@@ -4949,10 +4428,7 @@ mod tests {
             Object::Enum,
         );
         let (node, _) = heap.alloc(
-            ObjEnum::new(
-                1,
-                EnumPayload::two(Value::from(shared.addr()), Value::from(shared.addr())),
-            ),
+            ObjEnum::new(1, EnumPayload::two(Value::from(shared.addr()), Value::from(shared.addr()))),
             Object::Enum,
         );
         assert!(value_to_portable(&heap, Value::from(node.addr())).is_ok());
@@ -4987,10 +4463,7 @@ mod tests {
         assert_eq!((f.entry, f.arity, f.word_kinds), (7, 1, kinds));
         assert_eq!(f.captures[0].bits(), addr.bits());
         assert_ne!(f.captures[1].bits(), addr.bits());
-        assert_eq!(
-            value_to_portable(&receiver, f.captures[1]).unwrap(),
-            PortableValue::String("payload".into())
-        );
+        assert_eq!(value_to_portable(&receiver, f.captures[1]).unwrap(), PortableValue::String("payload".into()));
     }
 
     #[test]
@@ -5008,27 +4481,14 @@ mod tests {
         };
         let root = crate::gc_handles::host_gc_root(&mut heap, &[Value::from(1_i64)]);
         for f in [
-            ObjFn {
-                captures: vec![root],
-                ..plain()
-            },
-            ObjFn {
-                is_rest: true,
-                ..plain()
-            },
-            ObjFn {
-                filled_mask: 1,
-                captured_args: vec![Value::from(1_i64)],
-                ..plain()
-            },
+            ObjFn { captures: vec![root], ..plain() },
+            ObjFn { is_rest: true, ..plain() },
+            ObjFn { filled_mask: 1, captured_args: vec![Value::from(1_i64)], ..plain() },
             ObjFn::poly(0, 0, vec![None]),
         ] {
             let (obj, _) = heap.alloc(f, Object::Fn);
             let v = Value::from(obj.addr());
-            assert_eq!(
-                value_to_portable(&heap, v),
-                Err(ThreadErrorTag::NotSendable)
-            );
+            assert_eq!(value_to_portable(&heap, v), Err(ThreadErrorTag::NotSendable));
         }
     }
 
@@ -5037,22 +4497,11 @@ mod tests {
         let mut heap = Heap::default();
         let out = crate::io::stream_stdout(&mut heap).unwrap();
         let unsent = crate::io::alloc_unsent_stream(&mut heap);
-        let (tup, _) = heap.alloc(
-            ObjEnum::tuple(&[out, Value::from(1_i64), unsent], 0),
-            Object::Enum,
-        );
+        let (tup, _) = heap.alloc(ObjEnum::tuple(&[out, Value::from(1_i64), unsent], 0), Object::Enum);
         let v = Value::from(tup.addr());
-        assert_eq!(
-            value_to_portable(&heap, v),
-            Err(ThreadErrorTag::NotSendable)
-        );
+        assert_eq!(value_to_portable(&heap, v), Err(ThreadErrorTag::NotSendable));
         assert!(value_to_spawn_arg(&heap, v).is_err());
-        let Ok(SpawnArg::Value(PortableValue::Enum {
-            tag: common::PRODUCT_TAG,
-            payload: elems,
-            ..
-        })) = value_to_static_arg(&heap, v)
-        else {
+        let Ok(SpawnArg::Value(PortableValue::Enum { tag: common::PRODUCT_TAG, payload: elems, .. })) = value_to_static_arg(&heap, v) else {
             panic!("expected a copied tuple");
         };
         assert!(matches!(
@@ -5063,22 +4512,10 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(
-            elems[1],
-            PortableValue::Immediate(Value::from(1_i64).bits())
-        );
+        assert_eq!(elems[1], PortableValue::Immediate(Value::from(1_i64).bits()));
         assert_eq!(elems[2], PortableValue::UnsentStream);
         let mut worker = Heap::default();
-        let copy = portable_to_value(
-            &mut worker,
-            PortableValue::Enum {
-                tag: common::PRODUCT_TAG,
-                payload: elems,
-                type_id: 0,
-                kinds: 0,
-            },
-        )
-        .unwrap();
+        let copy = portable_to_value(&mut worker, PortableValue::Enum { tag: common::PRODUCT_TAG, payload: elems, type_id: 0, kinds: 0 }).unwrap();
         let Some(Object::Enum(gc)) = worker.find_object_by_addr(copy.bits()) else {
             panic!("expected a tuple");
         };
@@ -5128,8 +4565,7 @@ mod tests {
         let Object::Enum(gc) = heap.find_object_by_addr(rw.bits()).unwrap() else {
             panic!("expected Result");
         };
-        let Member::Object(obj @ Object::RwLock(_)) = &heap.member_of(gc.as_ref().payload[0])
-        else {
+        let Member::Object(obj @ Object::RwLock(_)) = &heap.member_of(gc.as_ref().payload[0]) else {
             panic!("expected RwLock");
         };
         let rw_val = Value::from(obj.addr());
@@ -5139,12 +4575,7 @@ mod tests {
         // Nested in a tuple (request/reply spawn arg shape).
         let (tup, _) = heap.alloc(ObjEnum::tuple(&[tx, rx], 0), Object::Enum);
         let tup_pv = value_to_portable(&heap, Value::from(tup.addr())).unwrap();
-        let PortableValue::Enum {
-            tag: common::PRODUCT_TAG,
-            payload: elems,
-            ..
-        } = tup_pv
-        else {
+        let PortableValue::Enum { tag: common::PRODUCT_TAG, payload: elems, .. } = tup_pv else {
             panic!("expected tuple");
         };
         assert_eq!(elems.len(), 2);

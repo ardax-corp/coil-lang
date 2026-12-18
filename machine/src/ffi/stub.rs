@@ -56,12 +56,7 @@ pub struct ThunkState {
 /// # Safety
 /// `state` is a live [`ThunkState`]; `words` points at `n` words.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_ffi_thunk_entry(
-    state: u64,
-    _aux: u64,
-    words: *const u64,
-    n: u64,
-) -> u64 {
+pub unsafe extern "C" fn coil_ffi_thunk_entry(state: u64, _aux: u64, words: *const u64, n: u64) -> u64 {
     // SAFETY: the thunk passes the state it was made for.
     let s = unsafe { &*(state as *const ThunkState) };
     // SAFETY: as the caller promises.
@@ -82,9 +77,7 @@ pub fn install_call_stubs(stubs: StubMaker, thunks: ThunkMaker) {
 pub(crate) fn call_stub(sig: &StubSig) -> Result<CallStub, FfiError> {
     #[cfg(test)]
     test_stubs::install();
-    let make = STUBS
-        .get()
-        .ok_or_else(|| FfiError::Unsupported("extern calls need the native engine".into()))?;
+    let make = STUBS.get().ok_or_else(|| FfiError::Unsupported("extern calls need the native engine".into()))?;
     make(sig).map_err(FfiError::Unsupported)
 }
 
@@ -92,12 +85,7 @@ pub(crate) fn call_stub(sig: &StubSig) -> Result<CallStub, FfiError> {
 /// callback signature `aux` through `call` (the native engine installed
 /// its maker). Each state is kept for the process, as its thunk is: one
 /// per (program, body, signature).
-pub(crate) fn callback_thunk(
-    program: *mut c_void,
-    offset: u32,
-    aux: u32,
-    call: super::ProgramCallFn,
-) -> Result<*const c_void, FfiError> {
+pub(crate) fn callback_thunk(program: *mut c_void, offset: u32, aux: u32, call: super::ProgramCallFn) -> Result<*const c_void, FfiError> {
     use std::collections::HashMap;
     use std::sync::Mutex;
     /// Each (program, body, signature, call)'s state, as an address.
@@ -105,24 +93,12 @@ pub(crate) fn callback_thunk(
     static STATES: Mutex<Option<States>> = Mutex::new(None);
     #[cfg(test)]
     test_stubs::install();
-    let make = THUNKS
-        .get()
-        .ok_or_else(|| FfiError::Unsupported("callbacks need the native engine".into()))?;
+    let make = THUNKS.get().ok_or_else(|| FfiError::Unsupported("callbacks need the native engine".into()))?;
     let state = {
-        let mut states = STATES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *states
-            .get_or_insert_with(HashMap::new)
-            .entry((program as usize, offset, aux, call as usize))
-            .or_insert_with(|| {
-                Box::into_raw(Box::new(ThunkState {
-                    program,
-                    offset,
-                    aux,
-                    call,
-                })) as u64
-            })
+        let mut states = STATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *states.get_or_insert_with(HashMap::new).entry((program as usize, offset, aux, call as usize)).or_insert_with(|| {
+            Box::into_raw(Box::new(ThunkState { program, offset, aux, call })) as u64
+        })
     };
     make(state, aux).map_err(FfiError::Unsupported)
 }
@@ -132,9 +108,7 @@ pub(crate) fn callback_thunk(
 pub(crate) fn c_type(ty: FfiType, layouts: &[CStructLayout]) -> Result<CType, FfiError> {
     Ok(match ty {
         FfiType::Struct(id) => CType::Struct(c_struct(id, layouts)?),
-        _ => CType::Scalar(c_scalar(ty).ok_or_else(|| {
-            FfiError::Unsupported(format!("`{ty:?}` has no C calling convention here"))
-        })?),
+        _ => CType::Scalar(c_scalar(ty).ok_or_else(|| FfiError::Unsupported(format!("`{ty:?}` has no C calling convention here")))?),
     })
 }
 
@@ -171,49 +145,27 @@ fn c_scalar(ty: FfiType) -> Option<Scalar> {
 /// Struct `id` flattened to its scalar fields at their byte offsets
 /// (nested structs and C arrays in place).
 fn c_struct(id: u32, layouts: &[CStructLayout]) -> Result<CStruct, FfiError> {
-    fn walk(
-        id: u32,
-        base: u32,
-        layouts: &[CStructLayout],
-        out: &mut Vec<(u32, Scalar)>,
-        depth: u32,
-    ) -> Result<(), FfiError> {
-        let layout = layouts
-            .get(id as usize)
-            .filter(|_| depth <= 64)
-            .ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?;
+    fn walk(id: u32, base: u32, layouts: &[CStructLayout], out: &mut Vec<(u32, Scalar)>, depth: u32) -> Result<(), FfiError> {
+        let layout = layouts.get(id as usize).filter(|_| depth <= 64).ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?;
         for ((_, fty), &off) in layout.fields.iter().zip(&layout.offsets) {
             let at = base + off as u32;
             match *fty {
                 FfiType::Struct(sub) => walk(sub, at, layouts, out, depth + 1)?,
                 FfiType::Array(..) => {
-                    let (elem, len) = fty
-                        .as_array()
-                        .ok_or_else(|| FfiError::Unsupported("a C array field".into()))?;
-                    let s = c_scalar(elem)
-                        .ok_or_else(|| FfiError::Unsupported(format!("a C array of `{elem:?}`")))?;
+                    let (elem, len) = fty.as_array().ok_or_else(|| FfiError::Unsupported("a C array field".into()))?;
+                    let s = c_scalar(elem).ok_or_else(|| FfiError::Unsupported(format!("a C array of `{elem:?}`")))?;
                     out.extend((0..len as u32).map(|i| (at + i * s.size(), s)));
                 }
-                f => out.push((
-                    at,
-                    c_scalar(f)
-                        .ok_or_else(|| FfiError::Unsupported(format!("field type `{f:?}`")))?,
-                )),
+                f => out.push((at, c_scalar(f).ok_or_else(|| FfiError::Unsupported(format!("field type `{f:?}`")))?)),
             }
         }
         Ok(())
     }
-    let layout = layouts
-        .get(id as usize)
-        .ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?;
+    let layout = layouts.get(id as usize).ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?;
     let mut fields = Vec::new();
     walk(id, 0, layouts, &mut fields, 0)?;
     fields.sort_by_key(|&(off, _)| off);
-    Ok(CStruct {
-        size: layout.size as u32,
-        align: layout.align.max(1) as u32,
-        fields,
-    })
+    Ok(CStruct { size: layout.size as u32, align: layout.align.max(1) as u32, fields })
 }
 
 /// `machine`'s own tests have no native engine: stubs and thunks through
@@ -281,14 +233,7 @@ mod test_stubs {
             let cif = cif.as_ref().expect("a stub was made for this call");
             // SAFETY: the arguments were packed for this CIF's signature;
             // `addr` is a C function of it.
-            unsafe {
-                libffi::raw::ffi_call(
-                    cif.as_raw_ptr(),
-                    Some(std::mem::transmute::<*const c_void, unsafe extern "C" fn()>(addr)),
-                    ret.cast(),
-                    args as *mut *mut c_void,
-                )
-            };
+            unsafe { libffi::raw::ffi_call(cif.as_raw_ptr(), Some(std::mem::transmute::<*const c_void, unsafe extern "C" fn()>(addr)), ret.cast(), args as *mut *mut c_void) };
         });
     }
 
@@ -299,12 +244,7 @@ mod test_stubs {
         ret: u32,
     }
 
-    unsafe extern "C" fn trampoline(
-        _cif: &libffi::low::ffi_cif,
-        result: &mut u64,
-        args: *const *const c_void,
-        t: &mut Option<Thunk>,
-    ) {
+    unsafe extern "C" fn trampoline(_cif: &libffi::low::ffi_cif, result: &mut u64, args: *const *const c_void, t: &mut Option<Thunk>) {
         use common::tag;
         let Some(t) = t.as_ref() else { return };
         let mut words = [0u64; common::CALLBACK_MAX_PARAMS];
@@ -321,25 +261,13 @@ mod test_stubs {
             };
         }
         // SAFETY: the state is the one the thunk was made for.
-        let r = unsafe {
-            super::coil_ffi_thunk_entry(
-                t.state,
-                u64::from(t.aux),
-                words.as_ptr(),
-                t.params.len() as u64,
-            )
-        };
-        *result = if t.ret == tag::FLOAT32 {
-            u64::from((f64::from_bits(r) as f32).to_bits())
-        } else {
-            r
-        };
+        let r = unsafe { super::coil_ffi_thunk_entry(t.state, u64::from(t.aux), words.as_ptr(), t.params.len() as u64) };
+        *result = if t.ret == tag::FLOAT32 { u64::from((f64::from_bits(r) as f32).to_bits()) } else { r };
     }
 
     fn make_thunk(state: u64, aux: u32) -> Result<*const c_void, String> {
         use common::tag;
-        let (params, ret) =
-            common::decode_callback_sig(aux).ok_or_else(|| format!("callback signature {aux}"))?;
+        let (params, ret) = common::decode_callback_sig(aux).ok_or_else(|| format!("callback signature {aux}"))?;
         let t = |p: u32| match p {
             tag::FLOAT => Type::f64(),
             tag::FLOAT32 => Type::f32(),
@@ -348,16 +276,7 @@ mod test_stubs {
             _ => Type::i64(),
         };
         let cif = Cif::new(params.iter().map(|&p| t(p)), t(ret));
-        let closure = ClosureOnce::new(
-            cif,
-            trampoline,
-            Thunk {
-                state,
-                aux,
-                params,
-                ret,
-            },
-        );
+        let closure = ClosureOnce::new(cif, trampoline, Thunk { state, aux, params, ret });
         let code = *closure.code_ptr() as *const c_void;
         // Kept for the process, as the engine's thunks are.
         std::mem::forget(closure);

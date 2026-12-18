@@ -258,18 +258,11 @@ impl WaitHandle {
     pub(crate) fn from_raw_number(n: i64) -> Option<Self> {
         #[cfg(any(unix, target_os = "wasi"))]
         {
-            std::os::fd::RawFd::try_from(n)
-                .ok()
-                .filter(|fd| *fd >= 0)
-                .map(|fd| Self {
-                    inner: WaitInner::Fd(fd),
-                })
+            std::os::fd::RawFd::try_from(n).ok().filter(|fd| *fd >= 0).map(|fd| Self { inner: WaitInner::Fd(fd) })
         }
         #[cfg(windows)]
         {
-            u64::try_from(n).ok().map(|s| Self {
-                inner: WaitInner::Socket(s),
-            })
+            u64::try_from(n).ok().map(|s| Self { inner: WaitInner::Socket(s) })
         }
     }
 
@@ -284,9 +277,7 @@ impl WaitHandle {
         {
             // A real handle is positive: 0 is none, and the negative ones
             // are INVALID_HANDLE_VALUE and pseudo-handles.
-            (n > 0).then_some(Self {
-                inner: WaitInner::File(n as usize),
-            })
+            (n > 0).then_some(Self { inner: WaitInner::File(n as usize) })
         }
     }
 
@@ -323,20 +314,14 @@ impl WaitHandle {
     pub(crate) fn from_key(key: u64) -> Self {
         #[cfg(any(unix, target_os = "wasi"))]
         {
-            Self {
-                inner: WaitInner::Fd(key as u32 as std::os::fd::RawFd),
-            }
+            Self { inner: WaitInner::Fd(key as u32 as std::os::fd::RawFd) }
         }
         #[cfg(windows)]
         {
             if key & 1 == 0 {
-                Self {
-                    inner: WaitInner::Socket(key >> 1),
-                }
+                Self { inner: WaitInner::Socket(key >> 1) }
             } else {
-                Self {
-                    inner: WaitInner::File((key >> 1) as usize),
-                }
+                Self { inner: WaitInner::File((key >> 1) as usize) }
             }
         }
     }

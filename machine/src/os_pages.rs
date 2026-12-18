@@ -73,10 +73,7 @@ pub fn map(len: usize) -> *mut u8 {
             // failed` alone does not tell an exhausted map count from
             // exhausted memory (coil-lang#804).
             let err = std::io::Error::last_os_error();
-            eprintln!(
-                "coil: mmap of a {len}-byte heap chunk failed: {err}{}",
-                os::process_memory_note()
-            );
+            eprintln!("coil: mmap of a {len}-byte heap chunk failed: {err}{}", os::process_memory_note());
         }
         std::alloc::handle_alloc_error(Layout::from_size_align(len.max(1), 4096).expect("layout"));
     }
@@ -145,8 +142,7 @@ impl Access {
 /// mapped). False when it cannot be done here (an embedding's allocator,
 /// or a target without page protection).
 pub fn protect(ptr: *mut u8, len: usize, access: Access) -> bool {
-    if ptr.is_null() || len == 0 || host_allocator() || !(ptr as usize).is_multiple_of(page_size())
-    {
+    if ptr.is_null() || len == 0 || host_allocator() || !(ptr as usize).is_multiple_of(page_size()) {
         return false;
     }
     os::protect(ptr, len, access)
@@ -165,8 +161,7 @@ pub(crate) unsafe extern "C" fn stack_pages(id: u64, a: u64, b: u64, c: u64) -> 
             0
         }
         common::MEM_OS_PROTECT_ID => Access::from_code(c as i64)
-            .is_some_and(|access| os::protect(a as *mut u8, b as usize, access))
-            as u64,
+            .is_some_and(|access| os::protect(a as *mut u8, b as usize, access)) as u64,
         _ => 0,
     }
 }
@@ -187,20 +182,9 @@ mod os {
     pub(super) fn map(len: usize) -> *mut u8 {
         // SAFETY: an anonymous private mapping names no existing memory.
         let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
+            libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
         };
-        if ptr == libc::MAP_FAILED {
-            std::ptr::null_mut()
-        } else {
-            ptr.cast()
-        }
+        if ptr == libc::MAP_FAILED { std::ptr::null_mut() } else { ptr.cast() }
     }
 
     pub(super) fn unmap(ptr: *mut u8, len: usize) {
@@ -256,11 +240,7 @@ mod os {
         if status.is_empty() {
             return String::new();
         }
-        format!(
-            " (VmSize {}, VmRSS {}, {maps} mappings)",
-            field("VmSize:"),
-            field("VmRSS:")
-        )
+        format!(" (VmSize {}, VmRSS {}, {maps} mappings)", field("VmSize:"), field("VmRSS:"))
     }
 }
 
@@ -319,13 +299,7 @@ pub(crate) mod os {
     }
 
     pub(crate) fn growth_pages() -> usize {
-        guarantee()
-            + super::page_size()
-                * if cfg!(target_pointer_width = "64") {
-                    2
-                } else {
-                    1
-                }
+        guarantee() + super::page_size() * if cfg!(target_pointer_width = "64") { 2 } else { 1 }
     }
 
     /// The kernel grows the stack at PAGE_GUARD. Commit only the top
@@ -347,13 +321,7 @@ pub(crate) mod os {
             let top = ptr.add(len - page);
             if VirtualAlloc(ptr, page, MEM_COMMIT, PAGE_READWRITE).is_null()
                 || VirtualAlloc(top, page, MEM_COMMIT, PAGE_READWRITE).is_null()
-                || VirtualAlloc(
-                    top.sub(growth),
-                    growth,
-                    MEM_COMMIT,
-                    PAGE_READWRITE | PAGE_GUARD,
-                )
-                .is_null()
+                || VirtualAlloc(top.sub(growth), growth, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD).is_null()
             {
                 unmap(ptr, len);
                 return std::ptr::null_mut();
@@ -365,14 +333,7 @@ pub(crate) mod os {
     pub(super) fn map(len: usize) -> *mut u8 {
         // SAFETY: a fresh reservation names no existing memory; committed
         // pages read as zeros.
-        unsafe {
-            VirtualAlloc(
-                std::ptr::null_mut(),
-                len,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-        }
+        unsafe { VirtualAlloc(std::ptr::null_mut(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }
     }
 
     pub(super) fn unmap(ptr: *mut u8, _len: usize) {

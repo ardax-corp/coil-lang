@@ -36,10 +36,7 @@ pub fn fold_mul(a: u64, b: u64) -> u64 {
 #[inline(always)]
 #[must_use]
 pub fn mix(h: i64, seed: u64) -> u64 {
-    fold_mul(
-        fold_mul(h as u64 ^ seed, MIX_K) ^ seed.rotate_left(32),
-        COMBINE_K,
-    )
+    fold_mul(fold_mul(h as u64 ^ seed, MIX_K) ^ seed.rotate_left(32), COMBINE_K)
 }
 
 /// The second multiplier word's constant in [`combine`]: 2^64 / π, odd.
@@ -82,11 +79,7 @@ pub fn hash_bytes(bytes: &[u8], seed: u64) -> u32 {
     let n = bytes.len();
     let key = combine_key(seed);
     let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
-    let half = |at: usize| {
-        u64::from(u32::from_le_bytes(
-            bytes[at..at + 4].try_into().expect("4 bytes"),
-        ))
-    };
+    let half = |at: usize| u64::from(u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes")));
     let mut a = seed ^ MIX_K ^ n as u64;
     let mut i = 0;
     while i + 8 < n {
@@ -111,16 +104,13 @@ pub fn host_hash_combine(_heap: &mut crate::memory::Heap, args: &[common::Value]
 }
 
 /// [`host_hash_combine`], wired after `string_keep` (archive 8.38).
-pub const HASH_COMBINE_WIRING: &[(&str, usize, crate::HostValueFn)] =
-    &[(common::HASH_COMBINE_NATIVE, 2, host_hash_combine)];
+pub const HASH_COMBINE_WIRING: &[(&str, usize, crate::HostValueFn)] = &[(common::HASH_COMBINE_NATIVE, 2, host_hash_combine)];
 
 /// The process's hash seed.
 #[must_use]
 pub fn seed() -> u64 {
     static SEED: OnceLock<u64> = OnceLock::new();
-    *SEED.get_or_init(|| {
-        from_env(std::env::var("COIL_HASH_SEED").ok().as_deref()).unwrap_or_else(random)
-    })
+    *SEED.get_or_init(|| from_env(std::env::var("COIL_HASH_SEED").ok().as_deref()).unwrap_or_else(random))
 }
 
 fn from_env(text: Option<&str>) -> Option<u64> {
@@ -158,15 +148,11 @@ mod tests {
     #[test]
     fn combine_separates_small_pairs() {
         for seed in [0, 1, 0xDEAD_BEEF] {
-            let pairs: std::collections::HashSet<i64> = (0..200i64)
-                .flat_map(|a| (0..200i64).map(move |b| combine(combine(0, a, seed), b, seed)))
-                .collect();
+            let pairs: std::collections::HashSet<i64> =
+                (0..200i64).flat_map(|a| (0..200i64).map(move |b| combine(combine(0, a, seed), b, seed))).collect();
             assert_eq!(pairs.len(), 200 * 200);
         }
-        assert_ne!(
-            combine(combine(0, 0, 7), 31, 7),
-            combine(combine(0, 1, 7), 0, 7)
-        );
+        assert_ne!(combine(combine(0, 0, 7), 31, 7), combine(combine(0, 1, 7), 0, 7));
     }
 
     /// Strings that share a prefix, differ in one byte, or only in length
@@ -175,10 +161,7 @@ mod tests {
     fn hash_bytes_separates_near_strings() {
         let seed = 0x5EED;
         let words: Vec<String> = (0..20_000).map(|i| format!("key{i}")).collect();
-        let hs: std::collections::HashSet<u32> = words
-            .iter()
-            .map(|w| hash_bytes(w.as_bytes(), seed))
-            .collect();
+        let hs: std::collections::HashSet<u32> = words.iter().map(|w| hash_bytes(w.as_bytes(), seed)).collect();
         assert!(hs.len() > 19_990, "{}", hs.len());
         let base = b"abcdefghijklmnopqrstuvwxyz0123456789".to_vec();
         for n in 0..base.len() {
@@ -208,10 +191,8 @@ mod tests {
     fn mix_spreads_high_and_low_bits() {
         let mask = 1023u64;
         for seed in [0, 1, 0xDEAD_BEEF, u64::MAX] {
-            let high: std::collections::HashSet<u64> =
-                (0..1024i64).map(|i| mix(i << 40, seed) & mask).collect();
-            let low: std::collections::HashSet<u64> =
-                (0..1024i64).map(|i| mix(i * 31, seed) & mask).collect();
+            let high: std::collections::HashSet<u64> = (0..1024i64).map(|i| mix(i << 40, seed) & mask).collect();
+            let low: std::collections::HashSet<u64> = (0..1024i64).map(|i| mix(i * 31, seed) & mask).collect();
             assert!(high.len() > 500, "{}", high.len());
             assert!(low.len() > 500, "{}", low.len());
         }

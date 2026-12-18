@@ -83,31 +83,19 @@ impl Heap {
         for (object, snap) in objects.iter().zip(&snapshot.objects) {
             match (object, snap) {
                 (Object::Array(gc), SnapObject::Lanes { words, k, .. }) => {
-                    let values: Vec<Value> = words
-                        .iter()
-                        .map(|w| self.snapshot_value(&objects, *w))
-                        .collect();
+                    let values: Vec<Value> = words.iter().map(|w| self.snapshot_value(&objects, *w)).collect();
                     let a = gc.payload_mut();
                     for (i, lanes) in values.chunks(usize::from(*k)).enumerate() {
                         a.set_lanes(i, lanes);
                     }
                 }
                 (Object::Array(gc), SnapObject::Array { words, .. }) => {
-                    let values: Vec<Value> = words
-                        .iter()
-                        .map(|w| self.snapshot_value(&objects, *w))
-                        .collect();
+                    let values: Vec<Value> = words.iter().map(|w| self.snapshot_value(&objects, *w)).collect();
                     gc.payload_mut().words_mut().copy_from_slice(&values);
                 }
                 (Object::Enum(gc), SnapObject::Enum { words, .. }) => {
-                    let values: Vec<Value> = words
-                        .iter()
-                        .map(|w| self.snapshot_value(&objects, *w))
-                        .collect();
-                    gc.payload_mut()
-                        .payload
-                        .as_mut_slice()
-                        .copy_from_slice(&values);
+                    let values: Vec<Value> = words.iter().map(|w| self.snapshot_value(&objects, *w)).collect();
+                    gc.payload_mut().payload.as_mut_slice().copy_from_slice(&values);
                 }
                 (Object::Instance(gc), SnapObject::Instance { words, .. }) => {
                     for (i, w) in words.iter().enumerate() {
@@ -142,35 +130,15 @@ impl Heap {
                 self.alloc(array, Object::Array).0
             }
             SnapObject::Lanes { k, tag_mask, words } => {
-                self.alloc(
-                    ObjArray::from_lanes(zeros(words.len()), usize::from(*k), *tag_mask),
-                    Object::Array,
-                )
-                .0
+                self.alloc(ObjArray::from_lanes(zeros(words.len()), usize::from(*k), *tag_mask), Object::Array).0
             }
-            SnapObject::Enum {
-                tag,
-                type_id,
-                kinds,
-                words,
-            } => {
-                let mut e = ObjEnum::new(
-                    *tag,
-                    EnumPayload::from_vec(zeros(words.len())).with_kinds(*kinds),
-                );
+            SnapObject::Enum { tag, type_id, kinds, words } => {
+                let mut e = ObjEnum::new(*tag, EnumPayload::from_vec(zeros(words.len())).with_kinds(*kinds));
                 e.type_id = *type_id;
                 self.alloc(e, Object::Enum).0
             }
-            SnapObject::Instance {
-                type_id,
-                kinds,
-                words,
-            } => {
-                self.alloc(
-                    ObjInstance::with_slots(*type_id, zeros(words.len())).with_own_kinds(*kinds),
-                    Object::Instance,
-                )
-                .0
+            SnapObject::Instance { type_id, kinds, words } => {
+                self.alloc(ObjInstance::with_slots(*type_id, zeros(words.len())).with_own_kinds(*kinds), Object::Instance).0
             }
         }
     }
@@ -178,12 +146,8 @@ impl Heap {
     fn snapshot_value(&mut self, objects: &[Object], word: SnapWord) -> Value {
         match word {
             SnapWord::Raw(raw) => Value::from(raw),
-            SnapWord::Ref { index, err_bit } => {
-                Value::from(objects[index as usize].addr() | u64::from(err_bit))
-            }
-            SnapWord::UnitEnum { tag, err_bit } => {
-                Value::from(self.immortal_unit_enum(tag).addr() | u64::from(err_bit))
-            }
+            SnapWord::Ref { index, err_bit } => Value::from(objects[index as usize].addr() | u64::from(err_bit)),
+            SnapWord::UnitEnum { tag, err_bit } => Value::from(self.immortal_unit_enum(tag).addr() | u64::from(err_bit)),
         }
     }
 }
@@ -196,21 +160,13 @@ impl Capture<'_> {
             return Ok(SnapWord::Raw(v.bits()));
         }
         let addr = v.heap_addr();
-        let Some(object) = (addr != 0)
-            .then(|| self.heap.find_object_by_addr(addr))
-            .flatten()
-        else {
+        let Some(object) = (addr != 0).then(|| self.heap.find_object_by_addr(addr)).flatten() else {
             return Ok(SnapWord::Raw(v.bits()));
         };
         self.object_word(object, v.bits() & 1 != 0, parent)
     }
 
-    fn object_word(
-        &mut self,
-        object: Object,
-        err_bit: bool,
-        parent: Parent,
-    ) -> Result<SnapWord, SnapshotError> {
+    fn object_word(&mut self, object: Object, err_bit: bool, parent: Parent) -> Result<SnapWord, SnapshotError> {
         // Shared singletons are rebuilt from the restoring heap's own.
         match &object {
             Object::Enum(gc) if gc.as_ref().payload.is_empty() => {
@@ -242,17 +198,13 @@ impl Capture<'_> {
         let parent = |step| Parent::Object(at, step);
         Ok(match object {
             Object::String(gc) => SnapObject::String(gc.as_ref().data.to_string()),
-            Object::Array(gc) if gc.as_ref().is_packed() => {
-                SnapObject::Bytes(gc.as_ref().to_byte_vec())
-            }
+            Object::Array(gc) if gc.as_ref().is_packed() => SnapObject::Bytes(gc.as_ref().to_byte_vec()),
             Object::Array(gc) if gc.as_ref().lanes() > 1 => {
                 let a = gc.as_ref();
                 let words = a
                     .kinded_words()
                     .enumerate()
-                    .map(|(i, (v, kind))| {
-                        self.word(v, kind, parent(SnapStep::Element(i / a.lanes())))
-                    })
+                    .map(|(i, (v, kind))| self.word(v, kind, parent(SnapStep::Element(i / a.lanes()))))
                     .collect::<Result<_, _>>()?;
                 SnapObject::Lanes {
                     k: a.lanes() as u8,
@@ -266,31 +218,20 @@ impl Capture<'_> {
                 // `f32` storage widens to the words it holds.
                 let words = a
                     .words()
-                    .map_or_else(
-                        || std::borrow::Cow::Owned(a.to_vec()),
-                        std::borrow::Cow::Borrowed,
-                    )
+                    .map_or_else(|| std::borrow::Cow::Owned(a.to_vec()), std::borrow::Cow::Borrowed)
                     .iter()
                     .enumerate()
                     .map(|(i, v)| self.word(*v, kind, parent(SnapStep::Element(i))))
                     .collect::<Result<_, _>>()?;
                 SnapObject::Array {
-                    elem_kind: if matches!(kind, common::WORD_POINTER | common::WORD_SCALAR) {
-                        kind
-                    } else {
-                        common::WORD_UNKNOWN
-                    },
+                    elem_kind: if matches!(kind, common::WORD_POINTER | common::WORD_SCALAR) { kind } else { common::WORD_UNKNOWN },
                     words,
                 }
             }
             Object::Enum(gc) => {
                 let e = gc.as_ref();
                 let kinds = e.payload.kinds();
-                let step = if e.is_tuple() {
-                    SnapStep::TupleElement
-                } else {
-                    SnapStep::Payload
-                };
+                let step = if e.is_tuple() { SnapStep::TupleElement } else { SnapStep::Payload };
                 let words = self.kinded(&e.payload, kinds, |i| parent(step(i)))?;
                 SnapObject::Enum {
                     tag: e.tag,
@@ -308,14 +249,7 @@ impl Capture<'_> {
                     .zip(common::class_slot_kinds(kinds, inst.own_kinds(), slots))
                     .enumerate()
                     .map(|(i, (v, kind))| {
-                        self.word(
-                            *v,
-                            kind,
-                            parent(SnapStep::Field {
-                                type_id: inst.type_id,
-                                index: i,
-                            }),
-                        )
+                        self.word(*v, kind, parent(SnapStep::Field { type_id: inst.type_id, index: i }))
                     })
                     .collect::<Result<_, _>>()?;
                 SnapObject::Instance {
@@ -362,9 +296,10 @@ impl Capture<'_> {
 /// Why `object` cannot be part of a snapshot, if it can't.
 fn unsupported(object: &Object) -> Option<&'static str> {
     Some(match object {
-        Object::String(_) | Object::Array(_) | Object::Enum(_) | Object::Instance(_) => {
-            return None;
-        }
+        Object::String(_)
+        | Object::Array(_)
+        | Object::Enum(_)
+        | Object::Instance(_) => return None,
         Object::Fn(_) => "a function value",
         Object::Coroutine(_) => "a coroutine",
         Object::Stream(_) => "a stream",

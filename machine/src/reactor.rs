@@ -17,8 +17,8 @@ use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 
 use crate::ffi::{DloadGate, Natives};
 use crate::thread::{
-    JoinState, LiveThreadRegistry, PortableValue, SpawnArg, ThreadErrorTag, ThreadProgram,
-    ThreadSpawnContext,
+    JoinState, LiveThreadRegistry, PortableValue, SpawnArg,
+    ThreadErrorTag, ThreadProgram, ThreadSpawnContext,
 };
 
 // No OS threads (wasm without the atomics feature, or a host that asked for
@@ -265,9 +265,8 @@ impl Reactor {
                 let r = Arc::clone(&reactor);
                 let name = format!("coil-reactor-{i}");
                 // Nested join-help can be deep for recursive auto-par.
-                let handle =
-                    crate::host_threads::spawn(&name, 8 * 1024 * 1024, move || worker_loop(r))
-                        .expect("coil reactor worker");
+                let handle = crate::host_threads::spawn(&name, 8 * 1024 * 1024, move || worker_loop(r))
+                    .expect("coil reactor worker");
                 handles.push(handle);
             }
         });
@@ -401,8 +400,7 @@ impl Reactor {
             return;
         };
         let reactor = Arc::clone(self);
-        let spawned =
-            crate::host_threads::spawn("coil-reactor-spare", 8 * 1024 * 1024, move || {
+        let spawned = crate::host_threads::spawn("coil-reactor-spare", 8 * 1024 * 1024, move || {
                 let mut job = Some(job);
                 while let Some(j) = job.take().or_else(|| reactor.steal_job()) {
                     run_help_job(&reactor, j);
@@ -626,8 +624,7 @@ fn run_job_here(job: Job) {
 /// A job with no code to run fails its join.
 fn refuse_job(job: Job) {
     eprintln!("coil: a thread's code was not compiled for this runtime");
-    job.state
-        .store_result_with_panic(Err(ThreadErrorTag::JoinFailed), None);
+    job.state.store_result_with_panic(Err(ThreadErrorTag::JoinFailed), None);
     job.reactor.job_done();
 }
 
@@ -636,9 +633,7 @@ fn refuse_job(job: Job) {
 fn park_idle_worker(reactor: &Reactor) -> Option<Job> {
     // A fork-join's jobs come in bursts: a worker that just ran out looks
     // again for a while before it pays a sleep and a wake-up per job.
-    if let Some(job) = spin_for(|| {
-        with_owned_local_worker(reactor, |local_ref| reactor.find_job(local_ref)).flatten()
-    }) {
+    if let Some(job) = spin_for(|| with_owned_local_worker(reactor, |local_ref| reactor.find_job(local_ref)).flatten()) {
         return Some(job);
     }
     let g = reactor.sleep.lock().unwrap_or_else(|e| e.into_inner());
@@ -649,9 +644,9 @@ fn park_idle_worker(reactor: &Reactor) -> Option<Job> {
     if reactor.inflight() > 0
         && let Some(job) =
             with_owned_local_worker(reactor, |local_ref| reactor.find_job(local_ref)).flatten()
-    {
-        return Some(job);
-    }
+        {
+            return Some(job);
+        }
     reactor.idle_waits.fetch_add(1, Ordering::Relaxed);
     match reactor.sleep_cvar.wait(g) {
         Ok(guard) => drop(guard),
@@ -718,13 +713,7 @@ fn wait_join_loop(
         // A chunk out on another worker often ends soon: look again for a
         // while before paying a sleep and a wake-up.
         // `Some(None)`: the result is in, taken at the top.
-        match spin_for(|| {
-            if state.is_done() {
-                Some(None)
-            } else {
-                steal().map(Some)
-            }
-        }) {
+        match spin_for(|| if state.is_done() { Some(None) } else { steal().map(Some) }) {
             Some(Some(job)) => {
                 run_help_job(reactor, job);
                 continue;
@@ -810,7 +799,11 @@ impl TestHandle {
     /// a failed case, not a harness abort.
     pub fn wait(self) -> TestReport {
         let joined = self.reactor.wait_join(&self.state);
-        let report = self.report.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let report = self
+            .report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         match (joined, report) {
             (Ok(_), Some(report)) => report,
             _ => TestReport {
@@ -906,11 +899,7 @@ pub struct TestCase {
 /// A harness case on the driver: its static init, then the case, then
 /// (for a file's `main`) the finalizers left. The case's return, `None`
 /// when it panicked.
-pub(crate) fn test_on_driver(
-    d: &mut crate::driver::Driver<'_>,
-    entry: u32,
-    test: &TestJob,
-) -> Option<common::Value> {
+pub(crate) fn test_on_driver(d: &mut crate::driver::Driver<'_>, entry: u32, test: &TestJob) -> Option<common::Value> {
     d.run_startup();
     if d.panicked() {
         return None;
@@ -945,13 +934,7 @@ pub(crate) fn finish_test(
     if let Some(code) = crate::env::take_exit_request() {
         passed = !test.expect_ok_result && code == 0 && !timed_out;
     }
-    let report = TestReport {
-        passed,
-        reason,
-        hits,
-        steps,
-        timed_out,
-    };
+    let report = TestReport { passed, reason, hits, steps, timed_out };
     *test.report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
     PortableValue::Immediate(u64::from(passed))
 }
@@ -1021,10 +1004,7 @@ mod tests {
 
     /// Native code whose one body, at PC 0, returns `imm`.
     fn const_code(imm: i32) -> Option<Arc<crate::native::NativeCode>> {
-        unsafe extern "C" fn returns_data(
-            ctx: *mut crate::native::NativeCtx,
-            _: *const u64,
-        ) -> u64 {
+        unsafe extern "C" fn returns_data(ctx: *mut crate::native::NativeCtx, _: *const u64) -> u64 {
             // SAFETY: the context of this call.
             unsafe { (*ctx).entry_data }
         }
@@ -1040,9 +1020,7 @@ mod tests {
             data: imm as usize,
             twin: 0,
         };
-        Some(Arc::new(
-            crate::native::NativeCode::new(vec![entry], Vec::new()).with_complete(true),
-        ))
+        Some(Arc::new(crate::native::NativeCode::new(vec![entry], Vec::new()).with_complete(true)))
     }
 
     fn submit_const_job(reactor: &Arc<Reactor>, imm: i32) -> Arc<JoinState> {
@@ -1062,7 +1040,7 @@ mod tests {
             ffi_base_dir: None,
             ffi_search_paths: Vec::new(),
             dload_gate: DloadGate::deny_all(),
-            struct_layouts: Arc::default(),
+                struct_layouts: Arc::default(),
             ffi_recipes: Default::default(),
             test: None,
             statics: None,
@@ -1080,10 +1058,7 @@ mod tests {
     }
 
     fn test_ctx(reactor: &Arc<Reactor>, imm: i32) -> crate::thread::ThreadSpawnContext {
-        crate::thread::ThreadSpawnContext {
-            native: const_code(imm),
-            ..program_ctx(reactor, const_return_program(imm))
-        }
+        crate::thread::ThreadSpawnContext { native: const_code(imm), ..program_ctx(reactor, const_return_program(imm)) }
     }
 
     fn program_ctx(
@@ -1138,11 +1113,7 @@ mod tests {
             expect_ok_result: true,
             ..case
         };
-        assert!(
-            !reactor
-                .run_test_here(test_ctx(&reactor, 5), strict, Arc::default())
-                .passed
-        );
+        assert!(!reactor.run_test_here(test_ctx(&reactor, 5), strict, Arc::default()).passed);
         reactor.shutdown();
     }
 
@@ -1168,10 +1139,7 @@ mod tests {
             probes: 0,
             step_budget: None,
         };
-        let ctx = crate::thread::ThreadSpawnContext {
-            native: const_code(1),
-            ..program_ctx(&reactor, other)
-        };
+        let ctx = crate::thread::ThreadSpawnContext { native: const_code(1), ..program_ctx(&reactor, other) };
         assert!(reactor.run_test_here(ctx, case, Arc::default()).passed);
         let after = crate::collect::swap_static_word_kinds(outer);
         assert_eq!(*after, *mine);
@@ -1196,7 +1164,11 @@ mod tests {
         }
         reactor.shutdown();
         assert!(
-            reactor.worker_handles.lock().unwrap().is_empty(),
+            reactor
+                .worker_handles
+                .lock()
+                .unwrap()
+                .is_empty(),
             "shutdown must drain the handle list it joined"
         );
         // Idempotent: a second shutdown on an already-stopped pool is a no-op.
@@ -1207,7 +1179,9 @@ mod tests {
     fn submit_join_returns_immediate_and_clears_inflight() {
         let reactor = reactor(2);
         let state = submit_const_job(&reactor, 42);
-        let pv = reactor.wait_join(&state).expect("job should complete");
+        let pv = reactor
+            .wait_join(&state)
+            .expect("job should complete");
         assert_eq!(pv, PortableValue::Immediate(42));
         // Allow a brief drain window if notify races the atomic.
         for _ in 0..50 {
@@ -1326,7 +1300,7 @@ mod tests {
             ffi_base_dir: None,
             ffi_search_paths: Vec::new(),
             dload_gate: DloadGate::deny_all(),
-            struct_layouts: Arc::default(),
+                struct_layouts: Arc::default(),
             ffi_recipes: Default::default(),
             test: None,
             statics: None,

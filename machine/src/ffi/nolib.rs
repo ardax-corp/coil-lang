@@ -69,10 +69,7 @@ impl InvokeContext {
     }
 }
 
-pub fn prepare_call(
-    _sig: &FfiSignature,
-    _layouts: &[CStructLayout],
-) -> Result<PreparedCall, FfiError> {
+pub fn prepare_call(_sig: &FfiSignature, _layouts: &[CStructLayout]) -> Result<PreparedCall, FfiError> {
     Err(unsupported())
 }
 
@@ -121,12 +118,7 @@ impl OwnedClosure {
 /// Type-erased reentrant call into the running program (set per closure).
 pub type ProgramCallFn = unsafe fn(*mut c_void, u32, u32, *const u64, usize) -> u64;
 
-pub fn make_callback(
-    _program: *mut c_void,
-    _fn_offset: u32,
-    _aux: u32,
-    _call_fn: ProgramCallFn,
-) -> Result<OwnedClosure, FfiError> {
+pub fn make_callback(_program: *mut c_void, _fn_offset: u32, _aux: u32, _call_fn: ProgramCallFn) -> Result<OwnedClosure, FfiError> {
     Err(unsupported())
 }
 
@@ -136,14 +128,7 @@ pub fn make_callback(
 pub struct Lends(());
 
 /// No C calls here: nothing packs.
-pub fn pack_struct_lending(
-    _heap: &mut Heap,
-    _value: Value,
-    _id: u32,
-    _layouts: &[CStructLayout],
-    _out: &mut [u8],
-    _lends: &mut Lends,
-) -> Result<(), FfiError> {
+pub fn pack_struct_lending(_heap: &mut Heap, _value: Value, _id: u32, _layouts: &[CStructLayout], _out: &mut [u8], _lends: &mut Lends) -> Result<(), FfiError> {
     Err(FfiError::Unsupported("no C calls on this target".into()))
 }
 
@@ -153,42 +138,20 @@ pub fn strings_arg(_heap: &mut Heap, _val: &Value, _lends: &mut Lends) -> Result
 }
 
 /// No C calls here: nothing unpacks.
-pub fn unpack_struct_any(
-    _heap: &mut Heap,
-    _id: u32,
-    _layouts: &[CStructLayout],
-    _buf: &[u8],
-) -> Result<Value, FfiError> {
+pub fn unpack_struct_any(_heap: &mut Heap, _id: u32, _layouts: &[CStructLayout], _buf: &[u8]) -> Result<Value, FfiError> {
     Err(FfiError::Unsupported("no C calls on this target".into()))
 }
 
-pub fn pack_struct_into(
-    _heap: &mut Heap,
-    _value: Value,
-    _id: u32,
-    _layouts: &[CStructLayout],
-    _out: &mut [u8],
-) -> bool {
+pub fn pack_struct_into(_heap: &mut Heap, _value: Value, _id: u32, _layouts: &[CStructLayout], _out: &mut [u8]) -> bool {
     false
 }
 
 /// No C calls here: nothing unpacks.
-pub fn unpack_struct_from(
-    _heap: &mut Heap,
-    _id: u32,
-    _layouts: &[CStructLayout],
-    _buf: &[u8],
-) -> Option<Value> {
+pub fn unpack_struct_from(_heap: &mut Heap, _id: u32, _layouts: &[CStructLayout], _buf: &[u8]) -> Option<Value> {
     None
 }
 
 /// No C calls here: nothing unpacks.
-pub fn unpack_struct_into(
-    _heap: &mut Heap,
-    _record: Value,
-    _id: u32,
-    _layouts: &[CStructLayout],
-    _buf: &[u8],
-) -> bool {
+pub fn unpack_struct_into(_heap: &mut Heap, _record: Value, _id: u32, _layouts: &[CStructLayout], _buf: &[u8]) -> bool {
     false
 }

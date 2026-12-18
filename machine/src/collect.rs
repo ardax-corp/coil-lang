@@ -38,9 +38,7 @@ pub(crate) trait GcHost {
     fn rt(&self) -> &Runtime;
     fn rt_mut(&mut self) -> &mut Runtime;
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    fn wasi_words(&self, _pressure: bool) -> Option<Vec<u64>> {
-        None
-    }
+    fn wasi_words(&self, _pressure: bool) -> Option<Vec<u64>> { None }
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     fn accepts_sync(&self, _ty: u32, _fields: usize) -> bool {
         false
@@ -69,20 +67,10 @@ impl Runtime {
         if words.is_empty() {
             return;
         }
-        let select = self
-            .heap
-            .slab_code()
-            .and_then(|code| code.strategy().root_slots)
-            .unwrap_or(crate::native::SlabFn::Native(
-                crate::native::bootstrap::root_slots,
-            ));
+        let select = self.heap.slab_code().and_then(|code| code.strategy().root_slots)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::root_slots));
         let mut indices = vec![0u64; words.len()];
-        let span = [
-            words.as_ptr() as u64,
-            kinds.as_ptr() as u64,
-            kinds.len() as u64,
-            indices.as_mut_ptr() as u64,
-        ];
+        let span = [words.as_ptr() as u64, kinds.as_ptr() as u64, kinds.len() as u64, indices.as_mut_ptr() as u64];
         // SAFETY: Value is a transparent word. The hook checks the kind
         // array's separate bound and writes at most one index per word.
         let n = unsafe { select.call(std::ptr::null(), span.as_ptr() as u64, words.len() as u64) };
@@ -105,10 +93,7 @@ impl Runtime {
             let addr = self.statics[i].heap_addr();
             let live = addr != 0 && heap.find_object_by_addr(addr).is_some();
             #[cfg(feature = "rc-check")]
-            assert!(
-                addr == 0 || live || kind != RootKind::Precise,
-                "rc-check: pointer static {i} holds a non-object"
-            );
+            assert!(addr == 0 || live || kind != RootKind::Precise, "rc-check: pointer static {i} holds a non-object");
             if live {
                 visit(i, addr, kind);
             }
@@ -179,6 +164,7 @@ impl Runtime {
             _ => false,
         }
     }
+
 }
 
 pub(crate) enum CleanupStep {
@@ -191,29 +177,15 @@ pub(crate) enum CleanupStep {
 
 /// Keep the program alive across callbacks. A nested collection gets
 /// its own cursor, independent of the caller's progress.
-pub(crate) fn cleanup_steps(
-    rt: &Runtime,
-    owners: usize,
-    callbacks: usize,
-) -> impl Iterator<Item = CleanupStep> + use<> {
+pub(crate) fn cleanup_steps(rt: &Runtime, owners: usize, callbacks: usize) -> impl Iterator<Item = CleanupStep> + use<> {
     assert_ne!(owners, 0);
     let code = rt.heap.slab_code().cloned();
     let mut state = [1u64, 0, owners as u64];
     std::iter::from_fn(move || {
-        let step = code
-            .as_ref()
-            .and_then(|code| code.strategy().cleanup_step)
-            .unwrap_or(crate::native::SlabFn::Native(
-                crate::native::bootstrap::cleanup_step,
-            ));
+        let step = code.as_ref().and_then(|code| code.strategy().cleanup_step)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cleanup_step));
         // SAFETY: the three-word cursor stays private to this iterator.
-        let op = unsafe {
-            step.call(
-                std::ptr::null(),
-                state.as_mut_ptr() as u64,
-                callbacks as u64,
-            )
-        };
+        let op = unsafe { step.call(std::ptr::null(), state.as_mut_ptr() as u64, callbacks as u64) };
         let index = || state[1] as usize - 1;
         Some(match op {
             0 => return None,
@@ -242,11 +214,7 @@ fn exact_cursor(rt: &Runtime, n: usize) -> bool {
 /// Execute one Coil cleanup batch. Cycles have a precomputed list of
 /// callbacks and cannot re-enter collection. At zero count, look up each
 /// callback just before invoking it since an earlier drop can claim it.
-pub(crate) fn run_cleanup<H: GcHost + ?Sized>(
-    h: &mut H,
-    owners: &[u64],
-    cycle: Option<&[[u64; 2]]>,
-) {
+pub(crate) fn run_cleanup<H: GcHost + ?Sized>(h: &mut H, owners: &[u64], cycle: Option<&[[u64; 2]]>) {
     if owners.is_empty() {
         return;
     }
@@ -258,19 +226,14 @@ pub(crate) fn run_cleanup<H: GcHost + ?Sized>(
         match op {
             Retain(i) => h.rt().heap.rc_retain(Value::from(owners[i])),
             Enter if cycle.is_some() => h.rt_mut().gc_in_progress = true,
-            Enter => h
-                .rt_mut()
-                .ffi_arg_roots
-                .extend(owners.iter().copied().map(Value::from)),
+            Enter => h.rt_mut().ffi_arg_roots.extend(owners.iter().copied().map(Value::from)),
             Invoke(i) => {
                 if let Some(drops) = cycle {
                     let [addr, action] = drops[i];
                     h.run_pending(Value::from(addr), action.checked_sub(2).map(|pc| pc as u32));
                 } else {
                     let addr = owners[i];
-                    let Some(obj) = h.rt().heap.find_object_by_addr(addr) else {
-                        continue;
-                    };
+                    let Some(obj) = h.rt().heap.find_object_by_addr(addr) else { continue };
                     if let crate::memory::Object::Coroutine(_) = obj {
                         h.run_pending(Value::from(addr), None);
                     } else if let Some(pc) = h.rt().pending_finalizer(obj) {
@@ -280,9 +243,7 @@ pub(crate) fn run_cleanup<H: GcHost + ?Sized>(
             }
             Leave if cycle.is_some() => h.rt_mut().gc_in_progress = was,
             Leave => h.rt_mut().ffi_arg_roots.truncate(base),
-            Release(i) => {
-                h.rt_mut().heap.rc_drop(Value::from(owners[i]));
-            }
+            Release(i) => { h.rt_mut().heap.rc_drop(Value::from(owners[i])); }
         }
     }
 }
@@ -358,16 +319,8 @@ fn trace<H: GcHost + ?Sized>(h: &mut H, _pressure: bool) {
         // The runtime itself (on the stack of an embedding or the driver) holds
         // its roots precisely, and stale words of its own (a chunk's bounds).
         let rt = std::ptr::from_ref(h.rt()) as usize;
-        let hook = h
-            .rt()
-            .heap
-            .slab_code()
-            .and_then(|code| code.strategy().stack_words);
-        crate::conservative::collect_words(
-            rt..rt + std::mem::size_of::<Runtime>(),
-            hook,
-            &mut words,
-        );
+        let hook = h.rt().heap.slab_code().and_then(|code| code.strategy().stack_words);
+        crate::conservative::collect_words(rt..rt + std::mem::size_of::<Runtime>(), hook, &mut words);
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
     h.rt_mut().heap.trace_and_sweep(&roots, &words);
@@ -378,10 +331,7 @@ fn trace<H: GcHost + ?Sized>(h: &mut H, _pressure: bool) {
         let (dead, counted) = h.rt().heap.trace_garbage(&roots, &words);
         if !_pressure
             && counted
-            && let Some((ordered, due)) = h
-                .rt()
-                .heap
-                .synchronous_plan(&dead, |ty, fields| h.accepts_sync(ty, fields))
+            && let Some((ordered, due)) = h.rt().heap.synchronous_plan(&dead, |ty, fields| h.accepts_sync(ty, fields))
             && exact_cursor(h.rt(), due.len())
         {
             h.rt_mut().ffi_arg_roots.reserve(due.len() + 1);
@@ -411,11 +361,7 @@ fn trace<H: GcHost + ?Sized>(h: &mut H, _pressure: bool) {
     };
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     if _pressure && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
-        eprintln!(
-            "coil roots: wasi pressure header words={} reclaimed={}",
-            words.len(),
-            _reclaimed
-        );
+        eprintln!("coil roots: wasi pressure header words={} reclaimed={}", words.len(), _reclaimed);
     }
     // No object the sweep left names one it freed.
     #[cfg(feature = "rc-check")]
@@ -511,11 +457,7 @@ mod tests {
     #[cfg(not(feature = "rc-check"))]
     #[test]
     fn both_collectors_leave_the_rust_threshold() {
-        let options = |growth_factor, gc_threshold| common::MemoryOptions {
-            growth_factor,
-            gc_threshold,
-            ..Default::default()
-        };
+        let options = |growth_factor, gc_threshold| common::MemoryOptions { growth_factor, gc_threshold, ..Default::default() };
         let cases = [
             (0, options(0, 0), usize::MAX),
             (usize::MAX / 3, options(3, 0), usize::MAX),
@@ -525,10 +467,7 @@ mod tests {
             (100, options(0, 1 << 30), 4096),
             (0, options(0, 0), 0),
         ];
-        let strategies = [
-            common::MemoryStrategy::Counting,
-            common::MemoryStrategy::MarkSweep,
-        ];
+        let strategies = [common::MemoryStrategy::Counting, common::MemoryStrategy::MarkSweep];
         for strategy in strategies {
             for (bytes, options, cap) in cases {
                 let mut host = Bare(Box::new(Runtime::new()));
@@ -537,9 +476,7 @@ mod tests {
                 // Live bytes the heap does not hold: a collection frees
                 // none of them, so the threshold follows from what is left.
                 let held = host.0.heap.size();
-                host.0
-                    .heap
-                    .set_threshold_inputs_for_test(held.saturating_add(bytes), options, cap);
+                host.0.heap.set_threshold_inputs_for_test(held.saturating_add(bytes), options, cap);
                 strategy_collect(&mut host, false);
                 assert_eq!(host.0.heap.cycle_runs(), runs + 1, "{strategy:?} ran");
                 let left = host.0.heap.size();
@@ -549,9 +486,7 @@ mod tests {
                     "{strategy:?}: {left} bytes, {options:?}, cap {cap}",
                 );
                 // The heap's own count again, which its drop checks.
-                host.0
-                    .heap
-                    .set_threshold_inputs_for_test(left - bytes, options, usize::MAX);
+                host.0.heap.set_threshold_inputs_for_test(left - bytes, options, usize::MAX);
             }
         }
     }

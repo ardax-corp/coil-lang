@@ -61,33 +61,13 @@ mod tests {
     fn num_ops_match_rust() {
         let mut heap = Heap::default();
         let h = &mut heap;
-        assert_eq!(
-            host_num_sqrt(h, &[Value::from(2.0f64)]).as_float(),
-            2.0f64.sqrt()
-        );
-        assert!(
-            host_num_sqrt(h, &[Value::from(-1.0f64)])
-                .as_float()
-                .is_nan()
-        );
-        assert!(
-            host_num_sqrt(h, &[Value::from(-0.0f64)])
-                .as_float()
-                .is_sign_negative()
-        );
+        assert_eq!(host_num_sqrt(h, &[Value::from(2.0f64)]).as_float(), 2.0f64.sqrt());
+        assert!(host_num_sqrt(h, &[Value::from(-1.0f64)]).as_float().is_nan());
+        assert!(host_num_sqrt(h, &[Value::from(-0.0f64)]).as_float().is_sign_negative());
         let (min, max) = (Value::from(i64::MIN), Value::from(i64::MAX));
-        assert_eq!(
-            host_num_wrapping_add(h, &[max, Value::from(1i64)]).as_int(),
-            i64::MIN
-        );
-        assert_eq!(
-            host_num_wrapping_sub(h, &[min, Value::from(1i64)]).as_int(),
-            i64::MAX
-        );
-        assert_eq!(
-            host_num_wrapping_mul(h, &[max, Value::from(2i64)]).as_int(),
-            -2
-        );
+        assert_eq!(host_num_wrapping_add(h, &[max, Value::from(1i64)]).as_int(), i64::MIN);
+        assert_eq!(host_num_wrapping_sub(h, &[min, Value::from(1i64)]).as_int(), i64::MAX);
+        assert_eq!(host_num_wrapping_mul(h, &[max, Value::from(2i64)]).as_int(), -2);
         assert_eq!(host_num_wrapping_neg(h, &[min]).as_int(), i64::MIN);
         assert!(host_num_mul_fits(h, &[Value::from(3i64), Value::from(4i64)]).as_bool());
         assert!(!host_num_mul_fits(h, &[max, Value::from(2i64)]).as_bool());

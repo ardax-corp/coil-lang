@@ -1,5 +1,5 @@
-use super::SlabFn;
 use std::sync::atomic::{AtomicU64, Ordering};
+use super::SlabFn;
 
 use super::{CHUNK, map_chunk, unmap};
 
@@ -11,8 +11,7 @@ pub(super) enum Kind {
 }
 
 pub(super) const LEVEL: usize = std::mem::size_of::<super::DirLeaf>();
-const _: () =
-    assert!(std::mem::size_of::<[super::TablePtr<super::DirLeaf>; super::DIR_LEN]>() <= LEVEL);
+const _: () = assert!(std::mem::size_of::<[super::TablePtr<super::DirLeaf>; super::DIR_LEN]>() <= LEVEL);
 
 struct Stocks {
     pages: Stock,
@@ -49,20 +48,11 @@ struct Stock {
 
 impl Stock {
     fn new(cap: u64) -> Self {
-        Self {
-            lock: AtomicU64::new(0),
-            head: AtomicU64::new(0),
-            len: AtomicU64::new(0),
-            cap,
-        }
+        Self { lock: AtomicU64::new(0), head: AtomicU64::new(0), len: AtomicU64::new(0), cap }
     }
 
     fn acquire(&self) {
-        while self
-            .lock
-            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        while self.lock.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
             std::hint::spin_loop();
         }
     }
@@ -80,18 +70,14 @@ impl Stock {
         // It neither dereferences a list link nor reserves any blocks.
         let count = unsafe {
             crate::native::bootstrap::stock_budget(
-                std::ptr::null(),
-                snapshot.as_ptr() as u64,
-                requested as u64,
+                std::ptr::null(), snapshot.as_ptr() as u64, requested as u64,
             )
         };
         usize::try_from(count).unwrap_or(0)
     }
 
     fn exchange(&self, addr: u64, hook: Option<SlabFn>) -> u64 {
-        let exchange = hook.unwrap_or(crate::native::SlabFn::Native(
-            crate::native::bootstrap::stock,
-        ));
+        let exchange = hook.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::stock));
         // SAFETY: only this operation owns the supplied block.
         // All access to the shared list is under the CAS lock.
         unsafe { exchange.call(std::ptr::null(), std::ptr::from_ref(self) as u64, addr) }
@@ -161,9 +147,7 @@ fn len_of(kind: Kind) -> usize {
 /// A zeroed block of `kind` from the stock, if one waits.
 pub(super) fn take(kind: Kind, hook: Option<SlabFn>) -> Option<*mut u8> {
     let ptr = stock(kind).exchange(0, hook) as *mut u8;
-    if ptr.is_null() {
-        return None;
-    }
+    if ptr.is_null() { return None; }
     if let Kind::Chunk = kind {
         // A chunk comes back with its objects in it: an untouched slot
         // must read as a poisoned header (`kind == 0`).

@@ -71,12 +71,7 @@ impl Candidates {
         let i = self.rows.len();
         self.index.insert(o.addr(), i);
         self.objects.push(o);
-        self.rows.push(Row {
-            trial,
-            first: 0,
-            end: 0,
-            live: 0,
-        });
+        self.rows.push(Row { trial, first: 0, end: 0, live: 0 });
         i
     }
 
@@ -153,14 +148,9 @@ impl Candidates {
         let labels = scratch.as_mut_ptr();
         let stack = labels.wrapping_add(n);
         let mut frame = [
-            self.rows.as_mut_ptr() as u64,
-            self.edges.as_ptr() as u64,
-            stack as u64,
-            labels as u64,
-            n as u64,
-            0,
-            0,
-            n as u64,
+            self.rows.as_mut_ptr() as u64, self.edges.as_ptr() as u64,
+            stack as u64, labels as u64,
+            n as u64, 0, 0, n as u64,
         ];
         // A complete walk needs at most one advance and one action per
         // root/edge, one exhausted advance and pop per vertex, and EOF.
@@ -173,8 +163,7 @@ impl Candidates {
             // SAFETY: ranges and child indices come from graph discovery.
             // Each vertex enters the stack at most once. Only the trusted
             // cursor sees the frame, and it can only add liveness seeds.
-            let reply =
-                unsafe { cursor.call(std::ptr::null(), frame.as_mut_ptr() as u64, command & 7) };
+            let reply = unsafe { cursor.call(std::ptr::null(), frame.as_mut_ptr() as u64, command & 7) };
             if reply == (-3i64) as u64 {
                 return false;
             }
@@ -212,21 +201,11 @@ impl Candidates {
                 | (u64::from(Heap::cycle_closes(o)) << 4)
                 | (u64::from(heap.release_pending(o)) << 5);
         }
-        let graph = [
-            self.rows.as_mut_ptr() as u64,
-            self.edges.as_ptr() as u64,
-            queue.as_mut_ptr() as u64,
-        ];
+        let graph = [self.rows.as_mut_ptr() as u64, self.edges.as_ptr() as u64, queue.as_mut_ptr() as u64];
         // SAFETY: discovery assigned all ranges and indices. Mark before
         // enqueue bounds the queue by its reserved capacity. No callback
         // or mutation of object storage intervenes in this stopped epoch.
-        let kept = unsafe {
-            pass.call(
-                std::ptr::null(),
-                graph.as_ptr() as u64,
-                self.rows.len() as u64,
-            )
-        };
+        let kept = unsafe { pass.call(std::ptr::null(), graph.as_ptr() as u64, self.rows.len() as u64) };
         queue.resize(self.rows.len(), 0);
         if !self.valid_partition(heap, &seeds, kept, &mut queue) {
             self.retain_batch();
@@ -246,10 +225,7 @@ impl Candidates {
         }
         // Preserve the exact subset through the independent address sort
         // below. No callback or heap mutation occurs between these sorts.
-        let mut cleanup: Vec<u64> = self
-            .rows
-            .iter()
-            .zip(&self.objects)
+        let mut cleanup: Vec<u64> = self.rows.iter().zip(&self.objects)
             .filter_map(|(row, obj)| (row.live == CLEANUP).then_some(obj.addr()))
             .collect();
         cleanup.sort_unstable();
@@ -272,28 +248,21 @@ impl Candidates {
                 incoming[i] += 1;
             }
         }
-        retained == kept
-            && self.rows.iter().enumerate().all(|(i, row)| {
-                if row.retained() {
-                    return true;
-                }
-                let o = self.objects[i];
-                seeds[i] == 0
-                    && Heap::cycle_freeable(o)
-                    && heap.slab.contains_slot(o.addr())
-                    && u64::from(o.rc_count()) == incoming[i]
-                    && (row.live == CLEANUP) == (Heap::cycle_closes(o) || heap.pending_drop(o))
-            })
+        retained == kept && self.rows.iter().enumerate().all(|(i, row)| {
+            if row.retained() {
+                return true;
+            }
+            let o = self.objects[i];
+            seeds[i] == 0 && Heap::cycle_freeable(o) && heap.slab.contains_slot(o.addr())
+                && u64::from(o.rc_count()) == incoming[i]
+                && (row.live == CLEANUP) == (Heap::cycle_closes(o) || heap.pending_drop(o))
+        })
     }
 
     fn classify(&mut self, heap: &Heap, work: Vec<[u64; 2]>) {
-        let strategy = heap
-            .slab_code()
-            .map(|code| code.strategy())
-            .unwrap_or_default();
-        let pass = strategy.cycle_pass.unwrap_or(crate::native::SlabFn::Native(
-            crate::native::bootstrap::cycle_pass,
-        ));
+        let strategy = heap.slab_code().map(|code| code.strategy()).unwrap_or_default();
+        let pass = strategy.cycle_pass
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cycle_pass));
         let walk = strategy.cycle_walk.and_then(|policy| {
             // SAFETY: the installed entry is bounded and scalar-only.
             // Its first command depends on no graph or prior decisions.
@@ -304,11 +273,7 @@ impl Candidates {
         // One word per vertex for the queue, plus two only for an active walk.
         debug_assert!(work.is_empty());
         let mut queue = work.into_flattened();
-        queue.reserve_exact(if walk.is_some() {
-            3 * self.rows.len()
-        } else {
-            self.rows.len()
-        });
+        queue.reserve_exact(if walk.is_some() { 3 * self.rows.len() } else { self.rows.len() });
         let classify = matches!(walk, Some((_, ROOTS)));
         let keep = strategy.cycle_keep.filter(|keep| {
             // SAFETY: cycle_keep is a pure scalar predicate. Only the
@@ -330,19 +295,11 @@ impl Candidates {
         if let Some(incoming) = strategy.cycle_incoming
             && (classify || keep.is_some())
         {
-            let span = [
-                self.edges.as_ptr() as u64,
-                self.edges.len() as u64,
-                queue.as_mut_ptr() as u64,
-            ];
+            let span = [self.edges.as_ptr() as u64, self.edges.len() as u64, queue.as_mut_ptr() as u64];
             // SAFETY: each child index was assigned by insert. The
             // trusted prepass writes one incoming count per row.
             unsafe {
-                let n = incoming.call(
-                    std::ptr::null(),
-                    span.as_ptr() as u64,
-                    self.rows.len() as u64,
-                );
+                let n = incoming.call(std::ptr::null(), span.as_ptr() as u64, self.rows.len() as u64);
                 assert_eq!(n as usize, self.rows.len());
                 queue.set_len(self.rows.len());
             }
@@ -350,20 +307,15 @@ impl Candidates {
                 // SAFETY: no graph addresses or context reach user code.
                 // Only an exact match accounts for every owner internally.
                 if (classify && row.trial as u64 != n)
-                    || keep.is_some_and(|k| unsafe {
-                        k.call(std::ptr::null(), row.trial as u64, n) != 0
-                    })
+                    || keep.is_some_and(|k| unsafe { k.call(std::ptr::null(), row.trial as u64, n) != 0 })
                 {
                     row.live = 1;
                 }
             }
         }
         if let Some((policy, first)) = walk {
-            let cursor = strategy
-                .cycle_cursor
-                .unwrap_or(crate::native::SlabFn::Native(
-                    crate::native::bootstrap::cycle_cursor,
-                ));
+            let cursor = strategy.cycle_cursor
+                .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cycle_cursor));
             if !self.walk(policy, cursor, first, &mut queue) {
                 self.retain_batch();
                 return;
@@ -377,25 +329,12 @@ impl Candidates {
         }
         #[cfg(debug_assertions)]
         let mut reference = self.rows.clone();
-        let graph = [
-            self.rows.as_mut_ptr() as u64,
-            self.edges.as_ptr() as u64,
-            queue.as_mut_ptr() as u64,
-        ];
+        let graph = [self.rows.as_mut_ptr() as u64, self.edges.as_ptr() as u64, queue.as_mut_ptr() as u64];
         // SAFETY: all indices were assigned by insert. Each range covers
         // a slice of edges. Only the hook accesses the rows and queue for
         // the duration of this call. Mark-before-enqueue bounds the queue.
-        let live = unsafe {
-            pass.call(
-                std::ptr::null(),
-                graph.as_ptr() as u64,
-                self.rows.len() as u64,
-            )
-        };
-        debug_assert_eq!(
-            live as usize,
-            self.rows.iter().filter(|r| r.live != 0).count()
-        );
+        let live = unsafe { pass.call(std::ptr::null(), graph.as_ptr() as u64, self.rows.len() as u64) };
+        debug_assert_eq!(live as usize, self.rows.iter().filter(|r| r.live != 0).count());
         #[cfg(debug_assertions)]
         {
             Self::fallback(&mut reference, &self.edges);
@@ -438,11 +377,7 @@ impl Heap {
         // SAFETY: the hook only reads the five words of `limits`, which
         // outlives the call.
         let next = unsafe {
-            crate::native::bootstrap::next_threshold(
-                std::ptr::null(),
-                self.counts.alloc_bytes as u64,
-                limits.as_ptr() as u64,
-            )
+            crate::native::bootstrap::next_threshold(std::ptr::null(), self.counts.alloc_bytes as u64, limits.as_ptr() as u64)
         };
         // At most the byte cap, so it fits a `usize` on every target.
         usize::try_from(next).unwrap_or(self.byte_cap)
@@ -461,12 +396,8 @@ impl Heap {
     // Snapshot typed headers in bounded batches. Rust must use the
     // object's count accessor, which handles shared atomic counters.
     fn cycle_seeds(&self) -> impl Iterator<Item = Object> + '_ {
-        let select = self
-            .slab_code()
-            .and_then(|code| code.strategy().cycle_seeds)
-            .unwrap_or(crate::native::SlabFn::Native(
-                crate::native::bootstrap::cycle_seeds,
-            ));
+        let select = self.slab_code().and_then(|code| code.strategy().cycle_seeds)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cycle_seeds));
         let mut objects = self.objects();
         let mut batch = Vec::new();
         let mut rows = Vec::new();
@@ -489,16 +420,10 @@ impl Heap {
                     return None;
                 }
                 let bits = &self.counting.cyclic_types;
-                let span = [
-                    bits.as_ptr() as u64,
-                    bits.len() as u64,
-                    rows.as_mut_ptr() as u64,
-                ];
+                let span = [bits.as_ptr() as u64, bits.len() as u64, rows.as_mut_ptr() as u64];
                 // SAFETY: one index per pair fits the scratch rows. The
                 // hook bounds bitmap reads by the supplied word count.
-                selected = unsafe {
-                    select.call(std::ptr::null(), span.as_ptr() as u64, batch.len() as u64)
-                } as usize;
+                selected = unsafe { select.call(std::ptr::null(), span.as_ptr() as u64, batch.len() as u64) } as usize;
                 next = 0;
             }
             let index = rows.as_flattened()[next] as usize;
@@ -545,9 +470,7 @@ impl Heap {
     /// The frame of generator `obj` suspended at a yield, when it is
     /// known: its homes and the counted ones.
     pub(super) fn suspended_frame(obj: Object) -> Option<(u64, u64)> {
-        let Object::Coroutine(c) = obj else {
-            return None;
-        };
+        let Object::Coroutine(c) = obj else { return None };
         let c = c.as_ref();
         (c.started && c.state == CoroState::Suspended && c.frame.0 != 0).then_some(c.frame)
     }
@@ -583,10 +506,7 @@ impl Heap {
 
     pub(super) fn cycle_batch(&self, roots: &[Object]) -> CycleBatch {
         if !self.rc_counts_live() || self.counting.cyclic_types.is_empty() {
-            return CycleBatch {
-                garbage: Vec::new(),
-                cleanup: None,
-            };
+            return CycleBatch { garbage: Vec::new(), cleanup: None };
         }
         let mut graph = Candidates::default();
         let (mut work, mut kids) = (Vec::new(), Vec::new());
@@ -632,10 +552,7 @@ impl Heap {
             }
         }
         if graph.rows.is_empty() {
-            return CycleBatch {
-                garbage: Vec::new(),
-                cleanup: None,
-            };
+            return CycleBatch { garbage: Vec::new(), cleanup: None };
         }
         // Uncounted roots can sit outside the candidate set. Seed their
         // immediate candidate children, just as for a truncated walk.
@@ -660,17 +577,10 @@ impl Heap {
         drop(kids);
         graph.index = HashMap::new();
         graph.classify(self, work);
-        let mut garbage: Vec<Object> = graph
-            .objects
-            .into_iter()
-            .zip(graph.rows)
-            .filter_map(|(o, row)| (!row.retained()).then_some(o))
-            .collect();
+        let mut garbage: Vec<Object> = graph.objects.into_iter().zip(graph.rows)
+            .filter_map(|(o, row)| (!row.retained()).then_some(o)).collect();
         garbage.sort_unstable_by_key(|o| o.addr());
-        CycleBatch {
-            garbage,
-            cleanup: graph.cleanup,
-        }
+        CycleBatch { garbage, cleanup: graph.cleanup }
     }
 
     /// Free `garbage` ([`Self::cycle_batch`]): the words its objects hold
@@ -686,30 +596,16 @@ impl Heap {
     /// Release edges before destroying any member of a dead set. Cycle
     /// lists are sorted by address. Under tracing an edge to a traced
     /// object never owns a count, irrespective of its reachability.
-    pub(in crate::memory) fn reclaim_batch(
-        &mut self,
-        garbage: &[Object],
-        mode: ReclaimMode,
-    ) -> usize {
+    pub(in crate::memory) fn reclaim_batch(&mut self, garbage: &[Object], mode: ReclaimMode) -> usize {
         let (tracing, counted) = match mode {
             ReclaimMode::Counting => (false, true),
-            ReclaimMode::Tracing {
-                has_counted_objects,
-            } => (true, has_counted_objects),
+            ReclaimMode::Tracing { has_counted_objects } => (true, has_counted_objects),
         };
         debug_assert!(garbage.iter().all(|obj| obj.is_traced() == tracing));
-        let dead: Vec<u64> = if tracing {
-            Vec::new()
-        } else {
-            garbage.iter().map(Object::addr).collect()
-        };
+        let dead: Vec<u64> = if tracing { Vec::new() } else { garbage.iter().map(Object::addr).collect() };
         debug_assert!(dead.windows(2).all(|p| p[0] < p[1]));
-        let select = self
-            .slab_code()
-            .and_then(|code| code.strategy().release_edges)
-            .unwrap_or(crate::native::SlabFn::Native(
-                crate::native::bootstrap::release_edges,
-            ));
+        let select = self.slab_code().and_then(|code| code.strategy().release_edges)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::release_edges));
         let (mut kids, mut zero, mut edges) = (Vec::new(), Vec::new(), Vec::new());
         for &o in garbage.iter().filter(|_| counted) {
             kids.clear();
@@ -718,32 +614,15 @@ impl Heap {
                 continue;
             }
             edges.clear();
-            edges.extend(
-                kids.iter()
-                    .map(|k| k.addr() | u64::from(tracing && k.is_traced())),
-            );
-            let span = [
-                dead.as_ptr() as u64,
-                dead.len() as u64,
-                edges.as_mut_ptr() as u64,
-            ];
+            edges.extend(kids.iter().map(|k| k.addr() | u64::from(tracing && k.is_traced())));
+            let span = [dead.as_ptr() as u64, dead.len() as u64, edges.as_mut_ptr() as u64];
             // SAFETY: the hook compacts indices within the edge buffer.
-            let n =
-                unsafe { select.call(std::ptr::null(), span.as_ptr() as u64, edges.len() as u64) };
+            let n = unsafe { select.call(std::ptr::null(), span.as_ptr() as u64, edges.len() as u64) };
             #[cfg(debug_assertions)]
-            assert!(
-                edges[..n as usize]
-                    .iter()
-                    .copied()
-                    .eq(kids.iter().enumerate().filter_map(|(i, k)| {
-                        let outside = if tracing {
-                            !k.is_traced()
-                        } else {
-                            dead.binary_search(&k.addr()).is_err()
-                        };
-                        outside.then_some(i as u64)
-                    }))
-            );
+            assert!(edges[..n as usize].iter().copied().eq(kids.iter().enumerate().filter_map(|(i, k)| {
+                let outside = if tracing { !k.is_traced() } else { dead.binary_search(&k.addr()).is_err() };
+                outside.then_some(i as u64)
+            })));
             for &i in &edges[..n as usize] {
                 let k = kids[i as usize];
                 if self.rc_dec_obj(k) {
@@ -775,24 +654,9 @@ mod classification_tests {
         // self-cycle is optional. No physical object access is needed.
         let mut graph = Candidates {
             rows: vec![
-                Row {
-                    trial: 1,
-                    first: 0,
-                    end: 2,
-                    live: 1,
-                },
-                Row {
-                    trial: 2,
-                    first: 2,
-                    end: 2,
-                    live: 0,
-                },
-                Row {
-                    trial: 1,
-                    first: 2,
-                    end: 3,
-                    live: 0,
-                },
+                Row { trial: 1, first: 0, end: 2, live: 1 },
+                Row { trial: 2, first: 2, end: 2, live: 0 },
+                Row { trial: 1, first: 2, end: 3, live: 0 },
             ],
             edges: vec![1, 1, 2],
             ..Candidates::default()
@@ -820,14 +684,8 @@ mod classification_tests {
         let mut kinds: Vec<Box<[u8]>> = vec![Box::new([]); index + 1];
         kinds[index] = Box::new([common::WORD_POINTER]);
         heap.set_class_word_kinds(std::sync::Arc::new(kinds));
-        let (a, first) = heap.alloc(
-            ObjInstance::with_slots(5, vec![Value::default()]),
-            Object::Instance,
-        );
-        let (b, _) = heap.alloc(
-            ObjInstance::with_slots(5, vec![Value::from(a.addr())]),
-            Object::Instance,
-        );
+        let (a, first) = heap.alloc(ObjInstance::with_slots(5, vec![Value::default()]), Object::Instance);
+        let (b, _) = heap.alloc(ObjInstance::with_slots(5, vec![Value::from(a.addr())]), Object::Instance);
         first.payload_mut().set_slot(0, Value::from(b.addr()));
         b.rc_inc();
         let pass = crate::native::SlabFn::Native(crate::native::bootstrap::cycle_pass);

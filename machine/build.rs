@@ -6,32 +6,15 @@ use compiler::native_mir::{self, MirConst, MirFunc, MirInst, MirUnaryOp, Termina
 
 // These helpers belong to the linked bootstrap object only.
 fn bootstrap_hooks() -> impl Iterator<Item = &'static str> {
-    common::SLAB_HOOKS
-        .into_iter()
-        .chain(common::BOOTSTRAP_HOOKS)
+    common::SLAB_HOOKS.into_iter().chain(common::BOOTSTRAP_HOOKS)
 }
 
 // Shared by the native linker and the wasm function and symbol lists.
 // `io::reactor` (src/io/reactor.coil): the async I/O readiness policy,
 // emitted as `coil_bootstrap_io_reactor_<name>`.
-const IO_REACTOR_HOOKS: [&str; 7] = [
-    "register",
-    "poll_set",
-    "observe",
-    "disarm",
-    "close_handle",
-    "take_ready",
-    "take_token",
-];
+const IO_REACTOR_HOOKS: [&str; 7] = ["register", "poll_set", "observe", "disarm", "close_handle", "take_ready", "take_token"];
 
-const PRIVATE_PLANS: [&str; 6] = [
-    "spill_plan",
-    "vector_release",
-    "map_capacity",
-    "vector_capacity",
-    "string_growth",
-    "string_retention",
-];
+const PRIVATE_PLANS: [&str; 6] = ["spill_plan", "vector_release", "map_capacity", "vector_capacity", "string_growth", "string_retention"];
 
 // One row per observable kind, splitting instance registration. The
 // compatibility check protects native inline allocation and existing MIR.
@@ -40,12 +23,9 @@ fn resource_birth() {
     let src = include_str!("src/memory/counting/resource_birth.coil");
     let rows: [u8; 7] = std::array::from_fn(|i| {
         let facts = [
-            ("STRING", i64::from(i == 0)),
-            ("ARRAY", i64::from(i == 1)),
-            ("ENUM_VALUE", i64::from(i == 2)),
-            ("FUNCTION", i64::from(i == 3)),
-            ("INSTANCE", i64::from(i == 4 || i == 5)),
-            ("REGISTERED", i64::from(i == 5)),
+            ("STRING", i64::from(i == 0)), ("ARRAY", i64::from(i == 1)),
+            ("ENUM_VALUE", i64::from(i == 2)), ("FUNCTION", i64::from(i == 3)),
+            ("INSTANCE", i64::from(i == 4 || i == 5)), ("REGISTERED", i64::from(i == 5)),
         ];
         let action = compiler::bootstrap_int_constant(src, &facts, "UNCOUNTED")
             .expect("fold resource birth policy");
@@ -67,11 +47,7 @@ fn scope_candidate() {
             let facts = [("REGISTERED", registered), ("CLAIMED", claimed)];
             let schedule = compiler::bootstrap_int_constant(source, &facts, "SCHEDULE")
                 .expect("fold scope candidate");
-            assert_eq!(
-                schedule,
-                registered * (1 - claimed),
-                "scope candidate contract"
-            );
+            assert_eq!(schedule, registered * (1 - claimed), "scope candidate contract");
             if schedule == 1 {
                 assert!(key.replace([registered as u8, claimed as u8]).is_none());
             }
@@ -94,21 +70,13 @@ fn main() {
     let lookahead = compiler::bootstrap_int_constant(limits, &[], "VECTOR_LOOKAHEAD")
         .expect("fold vector release lookahead");
     assert!((0..=1).contains(&lookahead));
-    std::fs::write(
-        out.join("container_limits.bin"),
-        [load as u8, lookahead as u8],
-    )
-    .unwrap();
+    std::fs::write(out.join("container_limits.bin"), [load as u8, lookahead as u8]).unwrap();
     // Fold the sealed methods with the same evaluator used by lowering.
     // Refuse incompatible profiles before linking an archive consumer.
     let mut values = Vec::new();
     for strategy in common::MemoryStrategy::ALL {
         assert_eq!(values.len(), usize::from(strategy.code()) * 5);
-        values.extend(
-            compiler::bootstrap_memory_capabilities(strategy)
-                .values()
-                .map(u8::from),
-        );
+        values.extend(compiler::bootstrap_memory_capabilities(strategy).values().map(u8::from));
     }
     std::fs::write(out.join("strategy_caps.bin"), values).unwrap();
     resource_birth();
@@ -147,10 +115,8 @@ fn main() {
             pipeline
                 .compile_src(concat!(
                     include_str!("src/memory/counting/container_limits.coil"),
-                    include_str!("src/memory/counting/spill.coil"),
-                    "\n",
-                    include_str!("src/memory/string_storage.coil"),
-                    "\n",
+                    include_str!("src/memory/counting/spill.coil"), "\n",
+                    include_str!("src/memory/string_storage.coil"), "\n",
                     include_str!("src/io/reactor.coil")
                 ))
                 .expect("compile bootstrap slab");
@@ -172,17 +138,13 @@ fn main() {
         .collect();
     let plans = PRIVATE_PLANS.map(|name| {
         let suffix = format!("::{name}");
-        let f = bodies
-            .iter()
-            .find(|b| b.name == name || b.name.ends_with(&suffix))
+        let f = bodies.iter().find(|b| b.name == name || b.name.ends_with(&suffix))
             .unwrap_or_else(|| panic!("missing bootstrap planner {name}"));
         assert_eq!(f.mir.params.len(), 2);
         &f.mir
     });
     let io_reactor = IO_REACTOR_HOOKS.map(|name| {
-        let f = bodies
-            .iter()
-            .find(|b| b.name == name)
+        let f = bodies.iter().find(|b| b.name == name)
             .unwrap_or_else(|| panic!("missing io::reactor hook {name}"));
         assert_eq!(f.mir.params.len(), 2);
         &f.mir
@@ -216,11 +178,7 @@ fn release_pending() {
             let facts = [("REGISTERED", registered), ("CLAIMED", claimed)];
             let pending = compiler::bootstrap_int_constant(source, &facts, "PENDING")
                 .expect("fold release pending fact");
-            assert_eq!(
-                pending,
-                registered * (1 - claimed),
-                "release_action bit zero"
-            );
+            assert_eq!(pending, registered * (1 - claimed), "release_action bit zero");
             if pending == 1 {
                 assert!(key.replace([registered as u8, claimed as u8]).is_none());
             }
@@ -237,12 +195,7 @@ fn child_worklist() {
     let source = include_str!("src/memory/counting/child_worklist.coil");
     let mut bytes = Vec::new();
     for mask in 0..16i64 {
-        let facts = [
-            ("A", mask & 1),
-            ("B", mask >> 1 & 1),
-            ("C", mask >> 2 & 1),
-            ("D", mask >> 3),
-        ];
+        let facts = [("A", mask & 1), ("B", mask >> 1 & 1), ("C", mask >> 2 & 1), ("D", mask >> 3)];
         let schedule = compiler::bootstrap_int_constant(source, &facts, "PLAN")
             .expect("fold resolved child worklist");
         let mut plan = u16::try_from(schedule).expect("bounded worklist plan");
@@ -265,12 +218,8 @@ fn leaf_placement() {
     let table: [u8; 8] = std::array::from_fn(|i| {
         let leaf = (i >> 2) as i64;
         let action = (i & 3) as i64;
-        let immediate = compiler::bootstrap_int_constant(
-            source,
-            &[("LEAF", leaf), ("ACTION", action)],
-            "IMMEDIATE",
-        )
-        .expect("fold leaf placement");
+        let immediate = compiler::bootstrap_int_constant(source, &[("LEAF", leaf), ("ACTION", action)], "IMMEDIATE")
+            .expect("fold leaf placement");
         assert!(matches!(immediate, 0 | 1));
         if immediate == 1 {
             assert_eq!((leaf, action), (1, 1), "unsafe immediate release");
@@ -290,12 +239,8 @@ fn field_transfers() {
         let occupied = i as i64 / 3;
         let frame = i64::from(!i.is_multiple_of(3));
         let direct = i64::from(i % 3 == 2);
-        let plan = compiler::bootstrap_int_constant(
-            source,
-            &[("FRAME", frame), ("DIRECT", direct), ("OCCUPIED", occupied)],
-            "PLAN",
-        )
-        .expect("fold inline field transfer");
+        let plan = compiler::bootstrap_int_constant(source, &[("FRAME", frame), ("DIRECT", direct), ("OCCUPIED", occupied)], "PLAN")
+            .expect("fold inline field transfer");
         assert!((0..8).contains(&plan));
         assert_eq!(plan & 2, 2 * occupied);
         assert_eq!((plan & 1) + direct, 1);
@@ -353,31 +298,13 @@ fn park_transfers() {
     let source = include_str!("src/memory/counting/park_transfer.coil");
     let table: [u8; 32] = std::array::from_fn(|i| {
         let bit = |k: usize| ((i >> k) & 1) as i64;
-        let facts = [
-            ("YIELDED", bit(0)),
-            ("COMPLETE", bit(1)),
-            ("CLEANUP", bit(2)),
-            ("REGISTERED", bit(3)),
-            ("WAIT", bit(4)),
-        ];
+        let facts = [("YIELDED", bit(0)), ("COMPLETE", bit(1)), ("CLEANUP", bit(2)), ("REGISTERED", bit(3)), ("WAIT", bit(4))];
         let plan = compiler::bootstrap_int_constant(source, &facts, "PLAN")
             .expect("fold parked frame ownership");
         assert!((0..8).contains(&plan));
-        assert_eq!(
-            plan >> 2,
-            bit(4) * bit(1) * (1 - bit(0)),
-            "only complete waits lend a task root"
-        );
-        assert_eq!(
-            plan & 1,
-            bit(0) * bit(1) * (1 - bit(4)),
-            "only complete yields publish"
-        );
-        assert_eq!(
-            bit(3) + ((plan >> 1) & 1),
-            (bit(2) * (1 - bit(4))).max(bit(3)),
-            "only generators register for close"
-        );
+        assert_eq!(plan >> 2, bit(4) * bit(1) * (1 - bit(0)), "only complete waits lend a task root");
+        assert_eq!(plan & 1, bit(0) * bit(1) * (1 - bit(4)), "only complete yields publish");
+        assert_eq!(bit(3) + ((plan >> 1) & 1), (bit(2) * (1 - bit(4))).max(bit(3)), "only generators register for close");
         plan as u8
     });
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
@@ -389,14 +316,7 @@ fn park_transfers() {
 fn string_classes() {
     println!("cargo:rerun-if-changed=src/memory/string_classes.coil");
     let src = include_str!("src/memory/string_classes.coil");
-    let columns = [
-        "COPY",
-        "DECODE",
-        "SLICE",
-        "SHARED_SLICE",
-        "JOIN",
-        "SHARED_JOIN",
-    ];
+    let columns = ["COPY", "DECODE", "SLICE", "SHARED_SLICE", "JOIN", "SHARED_JOIN"];
     let mut rows = [[0u8; 6]; 4];
     let fold = |class: usize, name: &str| {
         let facts = [
@@ -435,20 +355,12 @@ fn string_release() {
     let mut direct = [0u8; 16];
     let rows: [u8; 8] = std::array::from_fn(|i| {
         let bit = |k: usize| ((i >> k) & 1) as i64;
-        let mut facts = [
-            ("LIVE", bit(0)),
-            ("WEAK", bit(1)),
-            ("INTERNED", bit(2)),
-            ("INLINE", 0),
-        ];
+        let mut facts = [("LIVE", bit(0)), ("WEAK", bit(1)), ("INTERNED", bit(2)), ("INLINE", 0)];
         for inline in 0..=1 {
             facts[3].1 = inline as i64;
             let action = compiler::bootstrap_int_constant(src, &facts, "DIRECT")
                 .expect("fold direct nursery release");
-            assert!(
-                action == 0 || (action == 3 && i == 0 && inline == 1),
-                "invalid direct release"
-            );
+            assert!(action == 0 || (action == 3 && i == 0 && inline == 1), "invalid direct release");
             direct[i | (inline << 3)] = action as u8;
         }
         let plan = compiler::bootstrap_int_constant(src, &facts, "PLAN")
@@ -478,13 +390,8 @@ fn string_intern() {
     let fold = |i: usize, name| {
         let bit = |k: usize| ((i >> k) & 1) as i64;
         let facts = [
-            ("HIT", bit(0)),
-            ("MANAGED", bit(1)),
-            ("YOUNG", bit(2)),
-            ("FOREIGN", bit(3)),
-            ("COUNTED", bit(4)),
-            ("TRACED", bit(5)),
-            ("SHARING", bit(6)),
+            ("HIT", bit(0)), ("MANAGED", bit(1)), ("YOUNG", bit(2)), ("FOREIGN", bit(3)),
+            ("COUNTED", bit(4)), ("TRACED", bit(5)), ("SHARING", bit(6)),
         ];
         compiler::bootstrap_int_constant(src, &facts, name).expect("fold Coil intern policy")
     };
@@ -510,12 +417,8 @@ fn string_intern() {
             2 => mode >= 4,
             _ => false,
         });
-        if mode == 0 {
-            plans[request] = plan as u8;
-        }
-        if request == 0 {
-            cache[mode] = target as u8;
-        }
+        if mode == 0 { plans[request] = plan as u8; }
+        if request == 0 { cache[mode] = target as u8; }
         assert_eq!(plans[request], plan as u8);
         assert_eq!(cache[mode], target as u8);
     }

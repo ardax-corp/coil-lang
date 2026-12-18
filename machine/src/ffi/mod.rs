@@ -21,25 +21,20 @@ mod stub;
 
 #[cfg(not(target_family = "wasm"))]
 pub use call::{
-    InvokeContext, Lends, PreparedCall, invoke_extern, pack_struct_into, pack_struct_lending,
-    prepare_call, prepare_call_for_symbol, promote_variadic_arg_type, resolve_symbol, strings_arg,
-    unpack_struct_any, unpack_struct_from, unpack_struct_into,
+    InvokeContext, Lends, PreparedCall, invoke_extern, pack_struct_into, pack_struct_lending, prepare_call, prepare_call_for_symbol,
+    promote_variadic_arg_type, resolve_symbol, strings_arg, unpack_struct_any, unpack_struct_from, unpack_struct_into,
 };
+pub use direct::{DirectCopies, DirectPtr, SizedInts, StructArray, StructBack, store_struct_element, struct_array_elements};
 #[cfg(not(target_family = "wasm"))]
 pub use closure::{OwnedClosure, ProgramCallFn, make_callback};
-pub use direct::{
-    DirectCopies, DirectPtr, SizedInts, StructArray, StructBack, store_struct_element,
-    struct_array_elements,
+#[cfg(target_family = "wasm")]
+pub use nolib::{
+    InvokeContext, Lends, Library, OwnedClosure, PreparedCall, ProgramCallFn,
+    invoke_extern, make_callback, pack_struct_into, pack_struct_lending, unpack_struct_any, prepare_call, prepare_call_for_symbol,
+    promote_variadic_arg_type, resolve_symbol, strings_arg, unpack_struct_from, unpack_struct_into,
 };
 pub use error::{FfiErrorKindTag, alloc_ffi_error, alloc_ffi_error_kind, alloc_result_ffi_err};
 pub use gate::DloadGate;
-#[cfg(target_family = "wasm")]
-pub use nolib::{
-    InvokeContext, Lends, Library, OwnedClosure, PreparedCall, ProgramCallFn, invoke_extern,
-    make_callback, pack_struct_into, pack_struct_lending, prepare_call, prepare_call_for_symbol,
-    promote_variadic_arg_type, resolve_symbol, strings_arg, unpack_struct_any, unpack_struct_from,
-    unpack_struct_into,
-};
 
 /// A library a runtime loaded with `FfiLoad`: its path and the signatures
 /// declared on it, in id order. A spawned job's runtime loads its own copy
@@ -52,23 +47,20 @@ pub struct LibraryRecipe {
 
 /// The program's [`LibraryRecipe`]s by the loading runtime's handle,
 /// shared with every job it spawns.
-pub type LibraryRecipes =
-    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, LibraryRecipe>>>;
+pub type LibraryRecipes = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, LibraryRecipe>>>;
+pub use read::read_ints;
 #[cfg(not(target_family = "wasm"))]
 pub use libloading::Library;
-pub use read::read_ints;
 pub use registry::{HostCall, HostClosureFn, HostOp, NativeFn, Natives};
 pub use resolve::{
     DLOAD_PRODUCTION_STEMS, dload_request_stem, is_libc_alias, is_production_dload_stem,
     library_candidates, platform_shared_lib_filename, resolve_library,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use stub::{CallStub, StubMaker, StubSig, ThunkMaker, ThunkState, coil_ffi_thunk_entry, install_call_stubs};
+pub use static_libs::{StaticLibrary, StaticSymbol, install_static_symbols, static_library};
 pub use runtime::check_native_libraries;
 pub use signature::{FfiError, FfiSignature, FfiSignatureBuilder};
-pub use static_libs::{StaticLibrary, StaticSymbol, install_static_symbols, static_library};
-#[cfg(not(target_family = "wasm"))]
-pub use stub::{
-    CallStub, StubMaker, StubSig, ThunkMaker, ThunkState, coil_ffi_thunk_entry, install_call_stubs,
-};
 
 #[cfg(all(test, not(target_os = "windows")))]
 use std::path::{Path, PathBuf};

@@ -25,12 +25,7 @@ pub type ProgramCallFn = unsafe fn(*mut c_void, u32, u32, *const u64, usize) -> 
 
 /// A C function pointer that calls the coil function at `fn_offset` with
 /// callback signature `aux` through `call_fn`.
-pub fn make_callback(
-    program: *mut c_void,
-    fn_offset: u32,
-    aux: u32,
-    call_fn: ProgramCallFn,
-) -> Result<OwnedClosure, FfiError> {
+pub fn make_callback(program: *mut c_void, fn_offset: u32, aux: u32, call_fn: ProgramCallFn) -> Result<OwnedClosure, FfiError> {
     super::stub::callback_thunk(program, fn_offset, aux, call_fn).map(OwnedClosure)
 }
 
@@ -40,13 +35,7 @@ mod tests {
     use common::tag;
     use std::ffi::c_void;
 
-    unsafe fn fake_call(
-        _program: *mut c_void,
-        _offset: u32,
-        aux: u32,
-        words: *const u64,
-        len: usize,
-    ) -> u64 {
+    unsafe fn fake_call(_program: *mut c_void, _offset: u32, aux: u32, words: *const u64, len: usize) -> u64 {
         let words = unsafe { std::slice::from_raw_parts(words, len) };
         match common::decode_callback_sig(aux).unwrap() {
             (_, tag::FLOAT) => (f64::from_bits(words[0]) * 1.5 + words[1] as f64).to_bits(),
@@ -58,20 +47,17 @@ mod tests {
     #[test]
     fn a_callback_takes_and_returns_its_signature_s_types() {
         let closure = make_callback(std::ptr::null_mut(), 0, 0, fake_call).expect("closure");
-        let cb: unsafe extern "C" fn(i64) -> i64 =
-            unsafe { std::mem::transmute(closure.code_ptr_usize()) };
+        let cb: unsafe extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(closure.code_ptr_usize()) };
         assert_eq!(unsafe { cb(21) }, 42);
 
         let aux = common::encode_callback_sig(&[tag::FLOAT, tag::INT], tag::FLOAT).unwrap();
         let closure = make_callback(std::ptr::null_mut(), 0, aux, fake_call).expect("closure");
-        let cb: unsafe extern "C" fn(f64, i64) -> f64 =
-            unsafe { std::mem::transmute(closure.code_ptr_usize()) };
+        let cb: unsafe extern "C" fn(f64, i64) -> f64 = unsafe { std::mem::transmute(closure.code_ptr_usize()) };
         assert_eq!(unsafe { cb(2.0, 4) }, 7.0);
 
         let aux = common::encode_callback_sig(&[tag::BOOL], tag::BOOL).unwrap();
         let closure = make_callback(std::ptr::null_mut(), 0, aux, fake_call).expect("closure");
-        let cb: unsafe extern "C" fn(bool) -> bool =
-            unsafe { std::mem::transmute(closure.code_ptr_usize()) };
+        let cb: unsafe extern "C" fn(bool) -> bool = unsafe { std::mem::transmute(closure.code_ptr_usize()) };
         assert!(unsafe { cb(true) });
         assert!(!unsafe { cb(false) });
     }

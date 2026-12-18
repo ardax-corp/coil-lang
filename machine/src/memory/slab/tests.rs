@@ -30,9 +30,7 @@ fn empty_nursery_chunks_go_back_and_are_carved_again() {
     let mut slab = Slab::new();
     let layout = Layout::from_size_align(32, 8).unwrap();
     let per_chunk = CHUNK / 32;
-    let slots: Vec<NonNull<u8>> = (0..per_chunk * 10)
-        .map(|_| slab.alloc_young(layout))
-        .collect();
+    let slots: Vec<NonNull<u8>> = (0..per_chunk * 10).map(|_| slab.alloc_young(layout)).collect();
     // Keep one slot, marked, in the first chunk; free the rest.
     let kept = slots[0];
     unsafe { *(kept.as_ptr().add(16) as *mut u64) = 0xC011 };
@@ -47,9 +45,7 @@ fn empty_nursery_chunks_go_back_and_are_carved_again() {
     assert_eq!(slab.release_empty_chunks(), 0);
     assert_eq!(unsafe { *(kept.as_ptr().add(16) as *const u64) }, 0xC011);
     // Allocation goes on: the freed slots left, then released chunks.
-    let again: Vec<NonNull<u8>> = (0..per_chunk * 10)
-        .map(|_| slab.alloc_young(layout))
-        .collect();
+    let again: Vec<NonNull<u8>> = (0..per_chunk * 10).map(|_| slab.alloc_young(layout)).collect();
     assert!(!again.contains(&kept));
     let mut uniq: Vec<usize> = again.iter().map(|p| p.as_ptr() as usize).collect();
     uniq.sort_unstable();
@@ -68,9 +64,7 @@ fn a_release_keeps_the_other_freed_nursery_slots() {
     let mut slab = Slab::new();
     let layout = Layout::from_size_align(32, 8).unwrap();
     let per_chunk = CHUNK / 32;
-    let slots: Vec<NonNull<u8>> = (0..per_chunk * 3)
-        .map(|_| slab.alloc_young(layout))
-        .collect();
+    let slots: Vec<NonNull<u8>> = (0..per_chunk * 3).map(|_| slab.alloc_young(layout)).collect();
     let (a, b) = (&slots[..per_chunk], &slots[per_chunk..per_chunk * 2]);
     // All of the first chunk and every other slot of the second,
     // freed alternately; the third chunk stays in use.
@@ -84,9 +78,7 @@ fn a_release_keeps_the_other_freed_nursery_slots() {
     }
     assert_eq!(slab.release_empty_chunks(), CHUNK);
     // The next allocations take exactly the second chunk's freed slots.
-    let again: Vec<usize> = (0..kept.len())
-        .map(|_| slab.alloc_young(layout).as_ptr() as usize)
-        .collect();
+    let again: Vec<usize> = (0..kept.len()).map(|_| slab.alloc_young(layout).as_ptr() as usize).collect();
     kept.reverse();
     assert_eq!(again, kept);
 }
@@ -114,11 +106,7 @@ fn slot_offset_test_matches_remainder() {
     for size in [1u32, 8, 16, 24, 40, 48, 56, 72, 96, 120, 136, 4096, 65536] {
         let meta = PageMeta::new(size, 8, 0);
         for rel in (0..70_000u32).chain([u32::MAX - 7, u32::MAX]) {
-            assert_eq!(
-                meta.is_slot_offset(rel),
-                rel % size == 0,
-                "size {size} rel {rel}"
-            );
+            assert_eq!(meta.is_slot_offset(rel), rel % size == 0, "size {size} rel {rel}");
         }
     }
 }
@@ -220,9 +208,7 @@ fn transferred_slots_receive_remote_frees_before_release() {
             assert_eq!(published_owner(addr), Some(id));
             assert!(remote_free(addr));
         }
-    })
-    .join()
-    .unwrap();
+    }).join().unwrap();
     assert!(owner.remote_frees_due());
     assert_eq!(owner.drop_empty_chunks(0, 1), 0);
     assert_eq!(owner.take_remote_frees(), addresses);
@@ -241,14 +227,10 @@ fn slot_filter_preserves_order_at_every_batch_boundary() {
             let mut slots = [[0u64; 2]; 6];
             let addresses = slots.each_mut().map(|s| s.as_mut_ptr() as u64);
             let empty: [bool; 6] = std::array::from_fn(|i| mask & (1 << i) != 0);
-            let mut rows: Vec<_> = addresses
-                .iter()
-                .enumerate()
-                .map(|(i, &addr)| {
-                    FreeClass::link(addr, addresses.get(i + 1).copied().unwrap_or(0));
-                    slot_row(addr, (empty[i] || i % 2 == 0).then_some(i))
-                })
-                .collect();
+            let mut rows: Vec<_> = addresses.iter().enumerate().map(|(i, &addr)| {
+                FreeClass::link(addr, addresses.get(i + 1).copied().unwrap_or(0));
+                slot_row(addr, (empty[i] || i % 2 == 0).then_some(i))
+            }).collect();
             let mut filter = SlotFilter::default();
             filter.apply(&mut rows[..split], &empty, split == 6);
             filter.apply(&mut rows[split..], &empty, true);
@@ -352,10 +334,7 @@ fn a_limited_return_retires_in_table_order_and_keeps_free_order() {
 #[test]
 fn byte_classes_reuse_only_the_current_tables_coil_tags() {
     let mut pools = [Slab::new(), Slab::new()];
-    for (pool, sizes) in pools
-        .iter_mut()
-        .zip([[32, 128, 256, 512], [256, 128, 32, 512]])
-    {
+    for (pool, sizes) in pools.iter_mut().zip([[32, 128, 256, 512], [256, 128, 32, 512]]) {
         for size in sizes {
             let layout = Layout::from_size_align(size, 8).unwrap();
             let first = pool.alloc_buffer(layout);

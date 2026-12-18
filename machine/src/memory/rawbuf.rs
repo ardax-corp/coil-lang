@@ -99,7 +99,10 @@ unsafe extern "C" fn provide(id: u64, a: u64, b: u64, arg: u64) -> u64 {
         if map {
             return slab.alloc_buffer(layout).as_ptr() as u64;
         }
-        slab.free_buffer(layout, NonNull::new(a as *mut u8).expect("live buffer"));
+        slab.free_buffer(
+            layout,
+            NonNull::new(a as *mut u8).expect("live buffer"),
+        );
     } else if len <= WITH_OWNER && !crate::os_pages::host_allocator() {
         // A payload still fits 32 KiB but its owner takes it past the
         // slab limit. Keep one full-size mapping, including that word.
@@ -299,11 +302,7 @@ mod tests {
         let pool = Binding::new(&code).pool().unwrap();
         let weak = Arc::downgrade(&pool);
         let layout = |n| Layout::from_size_align(n, 8).unwrap();
-        let alloc = |n| {
-            ByteAllocator::allocate_in(layout(n), || Some(pool.clone()))
-                .unwrap()
-                .cast::<u8>()
-        };
+        let alloc = |n| ByteAllocator::allocate_in(layout(n), || Some(pool.clone())).unwrap().cast::<u8>();
         // Two full buffers may coexist, but only one spare can wait.
         let a = alloc(32768);
         let b = alloc(32768);
@@ -321,30 +320,20 @@ mod tests {
             assert_eq!(first, a);
             first.as_ptr().write(3);
             first.as_ptr().add(32759).write(7);
-            let grown = ByteAllocator
-                .grow(first, layout(32761), layout(32769))
-                .unwrap()
-                .cast::<u8>();
+            let grown = ByteAllocator.grow(first, layout(32761), layout(32769)).unwrap().cast::<u8>();
             assert_eq!(grown.as_ptr().add(32759).read(), 7);
             assert!(pool.spare.has_spare());
-            let back = ByteAllocator
-                .shrink(grown, layout(32769), layout(32768))
-                .unwrap()
-                .cast::<u8>();
+            let back = ByteAllocator.shrink(grown, layout(32769), layout(32768)).unwrap().cast::<u8>();
             assert_eq!(back, a);
             assert!(!pool.spare.has_spare());
-            let small = ByteAllocator
-                .shrink(back, layout(32768), layout(32760))
-                .unwrap()
-                .cast::<u8>();
+            let small = ByteAllocator.shrink(back, layout(32768), layout(32760)).unwrap().cast::<u8>();
             assert_eq!(small.as_ptr().read(), 3);
             assert_eq!(small.as_ptr().add(32759).read(), 7);
             ByteAllocator.deallocate(small, layout(32760));
             assert!(pool.spare.has_spare());
         }
         let wide = Layout::from_size_align(32768, 16).unwrap();
-        let p = ByteAllocator::allocate_in(wide, || panic!("over-aligned buffer must bypass pool"))
-            .unwrap();
+        let p = ByteAllocator::allocate_in(wide, || panic!("over-aligned buffer must bypass pool")).unwrap();
         // SAFETY: allocated above with exactly this layout.
         unsafe { ByteAllocator.deallocate(p.cast(), wide) };
         drop(pool);
@@ -378,8 +367,7 @@ mod tests {
         let pool = Binding::new(&code).pool().unwrap();
         let p = ByteAllocator::allocate_in(Layout::new::<Value>(), || Some(pool)).unwrap();
         // SAFETY: one uninitialized word allocated with the pool prefix.
-        let mut words =
-            unsafe { RawBuf::<Value>::from_raw_parts_in(p.cast().as_ptr(), 0, 1, ByteAllocator) };
+        let mut words = unsafe { RawBuf::<Value>::from_raw_parts_in(p.cast().as_ptr(), 0, 1, ByteAllocator) };
         let mut heap = Heap::default();
         heap.set_memory(common::MemoryStrategy::Counting);
         let (s, _) = heap.alloc(ObjString::from("kept"), Object::String);
@@ -391,10 +379,7 @@ mod tests {
         holder.rc_inc();
         assert_eq!(heap.rc_fill_words(array, word, 4), None);
         assert_eq!(ATTEMPTS.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            array.as_ref().words().unwrap().as_ptr(),
-            p.cast::<Value>().as_ptr()
-        );
+        assert_eq!(array.as_ref().words().unwrap().as_ptr(), p.cast::<Value>().as_ptr());
         assert_eq!(array.as_ref().words().unwrap(), &[word]);
         assert_eq!(array.as_ref().capacity(), 1);
         assert_eq!(array.as_mut().take_resize(), None);

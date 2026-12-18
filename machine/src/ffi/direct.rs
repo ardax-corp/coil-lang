@@ -53,19 +53,11 @@ impl DirectCopies {
     /// when `lend` (no other argument is the same word) and it is packed,
     /// else copied (and written back by [`Self::finish`] for `Bytes` and an
     /// array `Ptr`).
-    pub fn arg(
-        &mut self,
-        heap: &mut Heap,
-        kind: DirectPtr,
-        value: Value,
-        lend: bool,
-    ) -> Result<u64, FfiError> {
+    pub fn arg(&mut self, heap: &mut Heap, kind: DirectPtr, value: Value, lend: bool) -> Result<u64, FfiError> {
         Ok(match kind {
             DirectPtr::CStr => match heap.cstr_from_addr(value.bits()) {
                 Ok(Some(p)) => p as u64,
-                Ok(None) => heap
-                    .intern_ffi_bytes(b"")
-                    .map_err(|_| FfiError::InteriorNul)? as u64,
+                Ok(None) => heap.intern_ffi_bytes(b"").map_err(|_| FfiError::InteriorNul)? as u64,
                 Err(crate::memory::InteriorNul) => return Err(FfiError::InteriorNul),
             },
             DirectPtr::ConstBytes | DirectPtr::Bytes => {
@@ -136,14 +128,7 @@ impl DirectCopies {
     /// Struct `id`'s C bytes of the record `value` into `out`, with
     /// `string`, `ptr` and lending fields: what they point at lives until
     /// [`Self::finish`].
-    pub fn pack_struct(
-        &mut self,
-        heap: &mut Heap,
-        value: Value,
-        id: u32,
-        layouts: &[crate::memory::CStructLayout],
-        out: &mut [u8],
-    ) -> Result<(), FfiError> {
+    pub fn pack_struct(&mut self, heap: &mut Heap, value: Value, id: u32, layouts: &[crate::memory::CStructLayout], out: &mut [u8]) -> Result<(), FfiError> {
         let mut lends = super::Lends::default();
         super::pack_struct_lending(heap, value, id, layouts, out, &mut lends)?;
         self.lends.push(lends);
@@ -191,9 +176,7 @@ pub(super) fn array_buffer_from_value(
         }
         let mut buf: Vec<i64> = match &obj {
             Object::Array(gc) => gc.as_ref().iter().map(|v| v.as_int()).collect(),
-            Object::Enum(gc) if gc.as_ref().is_tuple() => {
-                gc.as_ref().elements().iter().map(|v| v.as_int()).collect()
-            }
+            Object::Enum(gc) if gc.as_ref().is_tuple() => gc.as_ref().elements().iter().map(|v| v.as_int()).collect(),
             _ => Vec::new(),
         };
         if !buf.is_empty() {
@@ -251,14 +234,9 @@ pub(super) fn byte_arg_from_value(
             }
             (gc.as_ref().to_byte_vec(), writable)
         }
-        Some(Object::Enum(gc)) if gc.as_ref().is_tuple() => (
-            gc.as_ref()
-                .elements()
-                .iter()
-                .map(|v| v.as_int() as u8)
-                .collect(),
-            false,
-        ),
+        Some(Object::Enum(gc)) if gc.as_ref().is_tuple() => {
+            (gc.as_ref().elements().iter().map(|v| v.as_int() as u8).collect(), false)
+        }
         _ => {
             return Err(FfiError::Unsupported(if writable {
                 "Bytes argument must be a Vec<byte>".into()
@@ -294,24 +272,12 @@ pub(super) fn singles_arg_from_value(
             {
                 return Ok((s.as_mut_ptr().cast::<c_void>(), None));
             }
-            (
-                gc.as_ref().iter().map(|v| v.as_float() as f32).collect(),
-                true,
-            )
+            (gc.as_ref().iter().map(|v| v.as_float() as f32).collect(), true)
         }
-        Some(Object::Enum(gc)) if gc.as_ref().is_tuple() => (
-            gc.as_ref()
-                .elements()
-                .iter()
-                .map(|v| v.as_float() as f32)
-                .collect(),
-            false,
-        ),
-        _ => {
-            return Err(FfiError::Unsupported(
-                "a float * argument must be a Vec<float32>".into(),
-            ));
+        Some(Object::Enum(gc)) if gc.as_ref().is_tuple() => {
+            (gc.as_ref().elements().iter().map(|v| v.as_float() as f32).collect(), false)
         }
+        _ => return Err(FfiError::Unsupported("a float * argument must be a Vec<float32>".into())),
     };
     // Never hand C a dangling pointer for an empty buffer.
     singles.reserve(1);
@@ -320,11 +286,7 @@ pub(super) fn singles_arg_from_value(
     Ok((ptr.cast::<c_void>(), back.then_some(addr)))
 }
 
-pub(super) fn copy_singles_buffers_back(
-    heap: &mut Heap,
-    targets: &[(u64, usize)],
-    bufs: &[Vec<f32>],
-) {
+pub(super) fn copy_singles_buffers_back(heap: &mut Heap, targets: &[(u64, usize)], bufs: &[Vec<f32>]) {
     for &(addr, buf_idx) in targets {
         if let Some(buf) = bufs.get(buf_idx) {
             heap.update_array_singles(addr, buf);
@@ -341,11 +303,7 @@ pub(super) fn copy_byte_buffers_back(heap: &mut Heap, targets: &[(u64, usize)], 
     }
 }
 
-pub(super) fn copy_array_buffers_back(
-    heap: &mut Heap,
-    targets: &[(u64, usize)],
-    bufs: &[Vec<i64>],
-) {
+pub(super) fn copy_array_buffers_back(heap: &mut Heap, targets: &[(u64, usize)], bufs: &[Vec<i64>]) {
     for &(addr, buf_idx) in targets {
         let Some(buf) = bufs.get(buf_idx) else {
             continue;
@@ -392,15 +350,7 @@ impl StructArray {
     /// Room for `len` structs of `size` bytes, zeroed.
     pub fn new(addr: u64, id: u32, size: usize, len: usize) -> Self {
         let words = vec![0u64; (size * len).div_ceil(8).max(1)];
-        Self {
-            addr,
-            back: StructBack::Elements,
-            id,
-            size,
-            len,
-            words,
-            before: Vec::new(),
-        }
+        Self { addr, back: StructBack::Elements, id, size, len, words, before: Vec::new() }
     }
 
     /// Element `i`'s bytes.
@@ -416,19 +366,12 @@ impl StructArray {
 
     fn bytes(&self) -> &[u8] {
         // SAFETY: the words hold at least `size * len` bytes.
-        unsafe {
-            std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.size * self.len)
-        }
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.size * self.len) }
     }
 
     fn bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: the words hold at least `size * len` bytes.
-        unsafe {
-            std::slice::from_raw_parts_mut(
-                self.words.as_mut_ptr().cast::<u8>(),
-                self.size * self.len,
-            )
-        }
+        unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<u8>(), self.size * self.len) }
     }
 
     /// Once every element is packed: remember the bytes C is given.
@@ -464,9 +407,7 @@ impl StructArray {
 pub fn struct_array_elements(heap: &Heap, value: &Value) -> Result<Vec<Value>, FfiError> {
     match heap.find_object_by_addr(value.bits()) {
         Some(Object::Array(gc)) => Ok(gc.as_ref().iter().collect()),
-        _ => Err(FfiError::Unsupported(
-            "an array of extern structs must be a Vec of its records".into(),
-        )),
+        _ => Err(FfiError::Unsupported("an array of extern structs must be a Vec of its records".into())),
     }
 }
 
@@ -475,12 +416,8 @@ pub fn struct_array_elements(heap: &Heap, value: &Value) -> Result<Vec<Value>, F
 /// array owns it; the old one loses that owner). Nothing when the array
 /// is gone or shorter now (a callback changed it).
 pub fn store_struct_element(heap: &mut Heap, addr: u64, i: usize, record: Value) {
-    let Some(Object::Array(mut gc)) = heap.find_object_by_addr(addr) else {
-        return;
-    };
-    let Some(old) = gc.as_ref().get(i) else {
-        return;
-    };
+    let Some(Object::Array(mut gc)) = heap.find_object_by_addr(addr) else { return };
+    let Some(old) = gc.as_ref().get(i) else { return };
     heap.rc_retain(record);
     gc.as_mut().set(i, record);
     heap.rc_drop(old);
@@ -504,15 +441,10 @@ impl SizedInts {
     /// The array `value` packed for [`common::tag::INTS`] aux `aux`.
     pub fn pack(heap: &Heap, value: &Value, aux: u32) -> Result<Self, FfiError> {
         let elem = aux & (common::INTS_CONST - 1);
-        let size = common::sized_int_bytes(elem)
-            .ok_or_else(|| FfiError::Unsupported(format!("not a sized integer tag {elem}")))?;
+        let size = common::sized_int_bytes(elem).ok_or_else(|| FfiError::Unsupported(format!("not a sized integer tag {elem}")))?;
         let values: Vec<i64> = match heap.find_object_by_addr(value.bits()) {
             Some(Object::Array(gc)) => gc.as_ref().iter().map(|v| v.as_int()).collect(),
-            _ => {
-                return Err(FfiError::Unsupported(
-                    "a C array of sized integers must be a Vec<int>".into(),
-                ));
-            }
+            _ => return Err(FfiError::Unsupported("a C array of sized integers must be a Vec<int>".into())),
         };
         let len = values.len();
         let mut array = Self {
@@ -536,19 +468,12 @@ impl SizedInts {
 
     fn bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: the words hold at least `size * len` bytes.
-        unsafe {
-            std::slice::from_raw_parts_mut(
-                self.words.as_mut_ptr().cast::<u8>(),
-                self.size * self.len,
-            )
-        }
+        unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<u8>(), self.size * self.len) }
     }
 
     fn bytes(&self) -> &[u8] {
         // SAFETY: as in `bytes_mut`.
-        unsafe {
-            std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.size * self.len)
-        }
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.size * self.len) }
     }
 
     /// The C pointer.

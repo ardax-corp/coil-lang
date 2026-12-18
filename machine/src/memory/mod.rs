@@ -7,7 +7,7 @@ pub(crate) fn capabilities(strategy: common::MemoryStrategy) -> common::MemoryCa
     const TABLE: &[u8; 5 * common::MemoryStrategy::ALL.len()] =
         include_bytes!(concat!(env!("OUT_DIR"), "/strategy_caps.bin"));
     let base = usize::from(strategy.code()) * 5;
-    common::MemoryCapabilities::from_values(std::array::from_fn(|i| TABLE[base + i] != 0))
+    common::MemoryCapabilities::from_values(std::array::from_fn(|i| TABLE[base+i] != 0))
 }
 
 mod addr_hash;
@@ -21,12 +21,9 @@ mod strbuf;
 pub use addr_hash::*;
 pub use heap::*;
 pub use orphans::{adopt_orphan, let_go_of_heap, reap_orphans};
-pub use slab::{
-    Bump, FREE_LINK, HeapId, orphans_due, published_may_contain, published_owner, published_span,
-    remote_free,
-};
-pub(crate) use strbuf::{Retention, shared_layout};
+pub use slab::{Bump, HeapId, FREE_LINK, published_may_contain, published_owner, orphans_due, published_span, remote_free};
 pub use strbuf::{SLICEABLE_MIN, StrData};
+pub(crate) use strbuf::{shared_layout, Retention};
 
 use std::sync::atomic::{AtomicU8, Ordering};
 

@@ -44,11 +44,7 @@ fn arena() -> &'static Arena {
         let heap: *mut Heap = Box::into_raw(Box::default());
         // SAFETY: just leaked, and not yet visible to any other thread.
         let id = unsafe { (*heap).publish() };
-        Arena {
-            heap,
-            id,
-            write: Mutex::new(()),
-        }
+        Arena { heap, id, write: Mutex::new(()) }
     })
 }
 
@@ -130,24 +126,19 @@ fn host_freeze_value(heap: &mut Heap, args: &[Value]) -> Value {
 }
 
 /// HostInvoke wiring for [`host_freeze`] (archive 8.21), last.
-pub const FREEZE_WIRING: &[(&str, usize, crate::HostValueFn)] =
-    &[(common::THREAD_FREEZE_NATIVE, 1, host_freeze_value)];
+pub const FREEZE_WIRING: &[(&str, usize, crate::HostValueFn)] = &[(common::THREAD_FREEZE_NATIVE, 1, host_freeze_value)];
 
 /// Whether `addr` is an object slot in the arena.
 #[inline]
 pub fn contains(addr: u64) -> bool {
-    ARENA
-        .get()
-        .is_some_and(|a| crate::memory::published_owner(addr) == Some(a.id))
+    ARENA.get().is_some_and(|a| crate::memory::published_owner(addr) == Some(a.id))
 }
 
 /// The arena object at `addr`, if there is one.
 #[cfg(test)]
 fn find(addr: u64) -> Option<crate::memory::Object> {
     // SAFETY: an arena slot; the arena is never freed.
-    contains(addr)
-        .then(|| unsafe { crate::memory::Object::from_header(addr) })
-        .flatten()
+    contains(addr).then(|| unsafe { crate::memory::Object::from_header(addr) }).flatten()
 }
 
 #[cfg(test)]
@@ -160,10 +151,7 @@ mod tests {
         let mut heap = Heap::default();
         let s = heap.alloc_string("leaf".to_string());
         let leaf = Value::from(s.as_ptr() as *mut u8 as u64);
-        let (arr, _) = heap.alloc(
-            ObjArray::from_values(vec![leaf, Value::from(7u64 << 1)], &heap),
-            Object::Array,
-        );
+        let (arr, _) = heap.alloc(ObjArray::from_values(vec![leaf, Value::from(7u64 << 1)], &heap), Object::Array);
         let frozen = freeze(&heap, Value::from(arr.addr())).expect("freeze");
         assert_ne!(frozen.bits(), arr.addr());
         assert!(contains(frozen.bits()));
@@ -189,9 +177,7 @@ mod tests {
                         return 0;
                     };
                     let first = a.as_ref().iter().next().unwrap();
-                    local
-                        .str_at(first.bits())
-                        .map_or(0, |s| s.as_ref().data.len())
+                    local.str_at(first.bits()).map_or(0, |s| s.as_ref().data.len())
                 })
             })
             .collect();

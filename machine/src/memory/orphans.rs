@@ -55,9 +55,7 @@ pub fn reap_orphans() {
 fn reap_orphans_now() {
     // Another thread reaping: it sees what is due when it is done (the
     // mark was set again by any later hand-over).
-    let Ok(mut list) = ORPHANS.try_lock() else {
-        return;
-    };
+    let Ok(mut list) = ORPHANS.try_lock() else { return };
     for addr in list.take() {
         // SAFETY: adoption transfers the box to the queue. Taking all
         // entries removes that ownership before any heap is accessed.
@@ -68,9 +66,7 @@ fn reap_orphans_now() {
             list.push(Box::into_raw(heap) as u64);
         }
     }
-    if list.len() == 0 {
-        list.set_code(None);
-    }
+    if list.len() == 0 { list.set_code(None); }
 }
 
 /// How many orphan heaps there are (tests).
@@ -100,11 +96,7 @@ mod tests {
         let addr = s.addr();
         let before = orphan_count();
         adopt_orphan(heap);
-        assert_eq!(
-            orphan_count(),
-            before + 1,
-            "another heap still names the string"
-        );
+        assert_eq!(orphan_count(), before + 1, "another heap still names the string");
         // That owner goes on another thread, which hands the string over.
         std::thread::spawn(move || {
             // SAFETY: the owner held keeps the string alive.

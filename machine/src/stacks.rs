@@ -49,11 +49,7 @@ pub(crate) struct DeepStack {
 /// use (a nested call), the call is on a fiber, or no stack could be
 /// reserved.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn on_deep_stack<R>(
-    cache: &mut DeepStack,
-    code: &std::sync::Arc<crate::native::NativeCode>,
-    f: impl FnOnce() -> R,
-) -> R {
+pub(crate) fn on_deep_stack<R>(cache: &mut DeepStack, code: &std::sync::Arc<crate::native::NativeCode>, f: impl FnOnce() -> R) -> R {
     if FIBER_STACK_LIMIT.get() != 0 {
         return f();
     }

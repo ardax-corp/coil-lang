@@ -1,6 +1,7 @@
 //! Source locations and function names for panic reports, from a
 //! program's debug tables: what the interpreter and the native driver both print.
 
+
 use common::ProgramDebug;
 
 /// A program's debug tables, as panic reports read them.
@@ -9,6 +10,7 @@ pub(crate) struct Locator<'a> {
 }
 
 impl Locator<'_> {
+
     /// The name of the function whose body holds `ip`.
     pub(crate) fn fn_symbol_at(&self, ip: usize) -> Option<&str> {
         let syms = &self.debug.fn_symbols;
@@ -36,13 +38,7 @@ impl Locator<'_> {
     /// such a helper of, which this frame's innermost one then is too (the
     /// helper's call), and is not shown again. Returns what `cold` is for
     /// the next frame.
-    fn frames_at<'n>(
-        &self,
-        name: &'n str,
-        loc: Option<common::DebugLoc>,
-        cold: Option<&str>,
-        lines: &mut Vec<String>,
-    ) -> Option<&'n str> {
+    fn frames_at<'n>(&self, name: &'n str, loc: Option<common::DebugLoc>, cold: Option<&str>, lines: &mut Vec<String>) -> Option<&'n str> {
         let line = |name: &str, loc: Option<String>| match loc {
             Some(loc) => format!("  in {name} at {loc}"),
             None => format!("  in {name}"),
@@ -65,12 +61,7 @@ impl Locator<'_> {
             // frame inside it, which stands for the call (#2867).
             // Only after a located frame: without debug lines (`-g0`) every
             // frame has none, and a recursion's repeats stay frames.
-            if at.is_none()
-                && lines.last().is_some_and(|l: &String| {
-                    l.strip_prefix("  in ")
-                        .is_some_and(|r| r.starts_with(&format!("{f} at ")))
-                })
-            {
+            if at.is_none() && lines.last().is_some_and(|l: &String| l.strip_prefix("  in ").is_some_and(|r| r.starts_with(&format!("{f} at ")))) {
                 continue;
             }
             lines.push(line(f, at));
@@ -89,11 +80,7 @@ impl Locator<'_> {
     /// the worker's frame is a frame of that function (the name of the
     /// frame under it); where it calls the function in its own place (no
     /// location) it is no frame.
-    pub(crate) fn backtrace(
-        &self,
-        code: &crate::native::NativeCode,
-        sites: impl IntoIterator<Item = u32>,
-    ) -> Vec<String> {
+    pub(crate) fn backtrace(&self, code: &crate::native::NativeCode, sites: impl IntoIterator<Item = u32>) -> Vec<String> {
         let mut lines = Vec::new();
         // The innermost chunk worker frame, until its loop's function.
         let mut in_loop: Option<(&str, Option<common::DebugLoc>)> = None;
@@ -103,9 +90,7 @@ impl Locator<'_> {
         let mut cold: Option<&str> = None;
         for s in sites {
             let Some(site) = code.site(s) else { continue };
-            let name = self
-                .fn_symbol_at(site.body_id as usize)
-                .unwrap_or("<unknown>");
+            let name = self.fn_symbol_at(site.body_id as usize).unwrap_or("<unknown>");
             if name == common::NATIVE_START_NAME {
                 continue;
             }
