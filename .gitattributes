@@ -1,2 +1,4 @@
 # Data files the comptime tests read byte for byte: no CRLF on Windows.
 tests/comptime/data/** -text
+# Generated from Coil and compared byte for byte (tests/task_cancel_table_cli.rs).
+machine/src/task_cancel_table.rs -text
