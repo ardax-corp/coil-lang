@@ -12,7 +12,7 @@ fn scalar_body(f: &MirFunc, done: &HashSet<Label>, drop: bool) -> bool {
         || f.ret_ty != Some(MirTy::I64)
         || f.ret_hi_ty.is_some()
         || !f.ret_more_tys.is_empty()
-        || f.blocks.len() != 1
+        || f.blocks.is_empty()
         || f.blocks[0].id != f.entry
         || f.pair_twin.is_some()
         || (if drop {
@@ -24,8 +24,41 @@ fn scalar_body(f: &MirFunc, done: &HashSet<Label>, drop: bool) -> bool {
         return false;
     }
     let int = |v| f.ty(v) == MirTy::I64;
-    matches!(&f.blocks[0].term,Some(Terminator::Return{lo:Some(v),hi:None,more}) if int(*v)&&more.is_empty())
-        && f.blocks[0].insts.iter().all(|i| match i {
+    // A drop may have one scalar branch. Each arm either reaches the
+    // common return immediately or jumps there after one checked block.
+    // Helpers stay single-block. Never use the observed arm as proof.
+    let exit = f.blocks.last().unwrap();
+    if f.blocks.len() > 1 {
+        let Some(Terminator::Br {
+            cond,
+            taken,
+            not_taken,
+        }) = f.blocks[0].term
+        else {
+            return false;
+        };
+        if !drop || f.ty(cond) != MirTy::Bool || taken == not_taken || f.entry == exit.id {
+            return false;
+        }
+        let mut targets = HashSet::from([taken, not_taken]);
+        targets.remove(&exit.id);
+        for arm in &f.blocks[1..f.blocks.len() - 1] {
+            if arm.id == f.entry
+                || !targets.remove(&arm.id)
+                || !matches!(arm.term, Some(Terminator::Jump { dest }) if dest == exit.id)
+            {
+                return false;
+            }
+        }
+        if !targets.is_empty() {
+            return false;
+        }
+    }
+    matches!(&exit.term,Some(Terminator::Return{lo:Some(v),hi:None,more}) if int(*v)&&more.is_empty())
+        && f.blocks.iter().flat_map(|block| &block.insts).all(|i| match i {
+            Cmp { dest, ty: MirTy::I64, lhs, rhs, .. } => {
+                drop && f.blocks.len() > 1 && int(*lhs) && int(*rhs) && f.ty(*dest) == MirTy::Bool
+            }
             Const {
                 dest,
                 c: MirConst::I64(_),
@@ -192,7 +225,8 @@ pub fn install(
                 let b = &program.keep.bodies[i];
                 let mut used = Vec::new();
                 let mut last_field = None;
-                for inst in &b.mir.blocks[0].insts {
+                // Include receiver fields, statics and helpers from both arms.
+                for inst in b.mir.blocks.iter().flat_map(|block| &block.insts) {
                     match inst {
                         MirInst::LoadStatic { slot, .. } | MirInst::StoreStatic { slot, .. } => used.push(*slot),
                         MirInst::ProductLoad { slot, .. } => last_field = last_field.max(Some(*slot)),

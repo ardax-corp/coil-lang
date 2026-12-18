@@ -307,9 +307,14 @@ the interpreter;
   runner reconstructs it from final MIR, checks the actual entry and code
   slots, and requires scalar static slots. Old packagers and runners keep
   the callback-free rule. The archive format is unchanged.
-  Only single-block integer constants, static loads and stores, addition,
+  Only integer constants, static loads and stores, addition,
   receiver keepalive, direct integer reads of the held receiver and
-  verified helper calls are admitted. The runner derives the highest
+  verified helper calls are admitted in straight-line code. A drop may
+  also compare integers and branch once. Both arms must reach the same
+  return directly or through one straight-line block each. The proof
+  covers both arms, including all receiver fields and static slots,
+  even when only one arm runs. Helpers stay single-block.
+  The runner derives the highest
   field read from the bound body. Before releasing any edges the
   collector checks that each selected receiver is a scalar leaf and
   contains every requested slot. Helpers cannot read the receiver.
