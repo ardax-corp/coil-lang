@@ -1,0 +1,33 @@
+// Linked only for x86_64-unknown-linux-gnu. The SysV ABI passes pointers,
+// size_t and Coil int in one word. malloc and realloc align for at least
+// eight bytes even for a short request. Match Layout(size, 8): rounding
+// up to eight must still fit isize.
+const MAX_BYTES = 9223372036854775800;
+
+extern "c" {
+    fn malloc(int size) -> int;
+    fn realloc(int addr, int size) -> int;
+    fn free(int addr);
+}
+
+fn system_alloc(int size) -> int {
+    if size <= 0 || size > MAX_BYTES {
+        return 0;
+    }
+    return malloc(size);
+}
+
+fn system_resize(int addr, int old, int size) -> int {
+    // Never call realloc(p, 0): a failed resize leaves p with its owner.
+    if addr == 0 || old <= 0 || old > MAX_BYTES || size <= 0 || size > MAX_BYTES {
+        return 0;
+    }
+    return realloc(addr, size);
+}
+
+fn system_free(int addr, int old) -> int {
+    if addr != 0 && old > 0 && old <= MAX_BYTES {
+        free(addr);
+    }
+    return 0;
+}

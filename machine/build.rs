@@ -1,5 +1,6 @@
 //! Compile the reserved Coil slab at build time. The bootstrap heap has
 //! neither a program nor a JIT. Native builds link a Cranelift object.
+mod bootstrap_bytes;
 mod bootstrap_native;
 mod bootstrap_wasm;
 use compiler::native_mir::{self, MirConst, MirFunc, MirInst, MirUnaryOp, Terminator};
@@ -113,13 +114,16 @@ fn main() {
     park_transfers();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../compiler/src/prelude");
+    println!("cargo:rustc-check-cfg=cfg(coil_linked_system_bytes)");
+    println!("cargo:rerun-if-changed=bootstrap_bytes.rs");
+    println!("cargo:rerun-if-changed=src/memory/bytes_linux_x86_64.coil");
     println!("cargo:rerun-if-changed=bootstrap_native.rs");
     println!("cargo:rerun-if-changed=bootstrap_wasm.rs");
     println!("cargo:rerun-if-changed=../coil-wasm/src/enc.rs");
     println!("cargo:rerun-if-changed=src/memory/counting/spill.coil");
     println!("cargo:rerun-if-changed=src/memory/string_storage.coil");
     println!("cargo:rerun-if-changed=src/io/reactor.coil");
-    let bodies = std::thread::Builder::new()
+    let (bodies, bytes) = std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(|| {
             native_mir::start_native_capture();
@@ -141,7 +145,10 @@ fn main() {
                     include_str!("src/io/reactor.coil")
                 ))
                 .expect("compile bootstrap slab");
-            native_mir::take_native_capture()
+            let bodies = native_mir::take_native_capture();
+            let bytes = (std::env::var("TARGET").unwrap() == "x86_64-unknown-linux-gnu")
+                .then(bootstrap_bytes::compile);
+            (bodies, bytes)
         })
         .unwrap()
         .join()
@@ -183,6 +190,10 @@ fn main() {
         }
         for (name, hook) in IO_REACTOR_HOOKS.into_iter().zip(io_reactor) {
             bootstrap_native::emit(&mut m, hook, &format!("io_reactor_{name}"));
+        }
+        if let Some(bytes) = bytes {
+            bootstrap_bytes::emit(&mut m, &bytes);
+            println!("cargo:rustc-cfg=coil_linked_system_bytes");
         }
         bootstrap_native::finish(m, &out);
     }
