@@ -165,3 +165,19 @@ for opt in -O0 -O2; do
     active_check "$coil" run --mir --no-build-cache "$tmp/active.ccoil"
 done
 echo "active delegation traced, spare owner and short buffer budget retain all"
+
+# Run exactly the same chain with the inferred leaf declared after
+# its caller. A stale forward type makes the caller's MIR opaque.
+awk '
+    /^gen fn leaf\(/ { moving = 1 }
+    moving { leaf = leaf $0 ORS; if ($0 == "}") moving = 0; next }
+    /^fn main\(/ { printf "%s\n", leaf }
+    { print }
+' scripts/trace_active_generator.coil >"$tmp/forward.coil"
+args[0]="$tmp/forward.coil"
+for opt in -O0 -O2; do
+    active_check "$coil" --mir "$opt" "${args[@]}"
+    "$coil" compile "$opt" "${args[@]}" -o "$tmp/forward.ccoil"
+    active_check "$coil" run --mir --no-build-cache "$tmp/forward.ccoil"
+done
+echo "forward generator delegation carries concrete frame types through the archive"

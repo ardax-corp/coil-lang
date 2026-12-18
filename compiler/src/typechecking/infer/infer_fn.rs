@@ -656,6 +656,7 @@ impl Checker {
             self.async_depth += 1;
         }
 
+        let mut forward_generator = None;
         if let Some(owner) = method_owner {
             let fqn = format!("{}::{}", owner, name);
             self.env.insert_top(fqn, Scheme::mono(Ty::Var(alpha)));
@@ -676,6 +677,11 @@ impl Checker {
             // A forward call instantiated the stub's parameters (#1670).
             if let Some(stub) = self.forward_free_fn_schemes.remove(name) {
                 self.param_reqs.alias(&stub.bounds, &param_vars);
+                if is_coro && returns.is_none() && !is_generic && stub.bounds.is_empty()
+                    && self.current_module.is_empty() && !self.is_overloaded(name)
+                {
+                    forward_generator = Some(stub.ty);
+                }
             }
             let own = self.own_call_scheme(alpha, declared.as_ref(), &param_vars, &param_kinds, &param_constraints, &fn_assoc_projections);
             self.env.insert_top(name.to_string(), own);
@@ -850,6 +856,12 @@ impl Checker {
         self.in_test_case = prev_in_test;
         fun_ty = Self::seal_nullary_fun_ty(fun_ty, arg_tys.len(), self_ty.is_some());
         self.unify(&Ty::Var(alpha), &fun_ty, range, "function type");
+        // Earlier callers retain the monomorphic stub's yield, send and
+        // completion variables. Bind them only after the body has inferred
+        // its own slots and defaulted unused sends, as for a later call.
+        if let Some(stub) = forward_generator {
+            self.unify(&stub, &fun_ty, range, "forward generator signature");
+        }
 
         if !is_generic {
             let resolved = apply_ty_prune(&self.subst, &fun_ty);
