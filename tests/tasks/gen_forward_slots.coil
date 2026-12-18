@@ -1,0 +1,37 @@
+test("forward generic calls have independent yield, send and return slots") {
+    let a = exchange(42);
+    let b = exchange("text");
+    if (resume a).expect_yield() != 42 || (resume b).expect_yield() != "text" {
+        panic "incorrect yield";
+    }
+    if (resume a with 55).expect_return() != 55 || (resume b with "ok").expect_return() != "ok" {
+        panic "incorrect result";
+    }
+}
+
+gen fn nums() {
+    return yield from exchange(42);
+}
+
+gen fn words() {
+    return yield from exchange("text");
+}
+
+test("forward generic delegation carries send and return types") {
+    let a = nums();
+    let b = words();
+    if (resume a).expect_yield() != 42 || (resume b).expect_yield() != "text" {
+        panic "incorrect yield";
+    }
+    if (resume a with 55).expect_return() != 55 || (resume b with "ok").expect_return() != "ok" {
+        panic "incorrect result";
+    }
+}
+
+gen fn exchange<T>(T x) {
+    let answer = match yield x {
+        Some(v) => v,
+        None => x,
+    };
+    return answer;
+}

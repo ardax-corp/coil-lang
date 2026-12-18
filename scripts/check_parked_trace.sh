@@ -202,3 +202,25 @@ for opt in -O0 -O2; do
     active_check "$coil" run --mir --no-build-cache "$tmp/importer.ccoil"
 done
 echo "imported forward generator delegation carries concrete frame types through the archive"
+
+# The two callers precede an inferred generic leaf and disagree on T.
+# Its active string instantiation needs concrete root publication.
+args[0]=scripts/trace_generic_delegation.coil
+generic_check() {
+    "$@" >"$tmp/out" 2>"$tmp/err"
+    grep -Eq '^two [1-9][0-9]*$' "$tmp/out"
+    grep -Eq '^coil roots: gc complete source=snapshot host=2 .*parity=ok$' "$tmp/err"
+    local words
+    words=$(sed -n 's/^coil roots: active MIR generators=2 contexts=3 words=\([1-9][0-9]*\)$/\1/p' "$tmp/err")
+    [[ $words =~ ^[1-9][0-9]*$ ]]
+    COIL_ROOT_SNAPSHOT_MAX=$((words - 1)) "$@" >"$tmp/out" 2>"$tmp/err"
+    grep -qx 'two 0' "$tmp/out"
+    grep -qx 'coil roots: gc incomplete source=active-generator retain-all' "$tmp/err"
+    if grep -q '^coil roots: gc complete ' "$tmp/err"; then exit 1; fi
+}
+for opt in -O0 -O2; do
+    generic_check "$coil" --mir "$opt" "${args[@]}"
+    "$coil" compile "$opt" "${args[@]}" -o "$tmp/generic.ccoil"
+    generic_check "$coil" run --mir --no-build-cache "$tmp/generic.ccoil"
+done
+echo "inferred generic delegation traces the active instantiation"

@@ -1,0 +1,47 @@
+use gc::{collect, set_auto_collect};
+use io::sync::println;
+use string::format;
+
+static let released: int = 0;
+
+fn garbage() {
+    let i = 0;
+    while i < 200 {
+        let _ = Vec::from([i, i + 1, i + 2]);
+        i += 1;
+    }
+}
+
+gen fn numbers() {
+    yield from leaf(41, false);
+}
+
+gen fn texts() {
+    yield from leaf("text", true);
+}
+
+gen fn leaf<T>(T value, bool sweep) {
+    let held = Vec::from([12, 13]);
+    yield value;
+    if sweep {
+        garbage();
+        released = collect();
+    }
+    if held[1] != 13 {
+        panic "lost vector";
+    }
+    yield value;
+}
+
+fn main() {
+    let _ = set_auto_collect(false);
+    let first = texts();
+    if (resume first).expect_yield() != "text" || (resume first).expect_yield() != "text" {
+        panic "lost text";
+    }
+    let second = numbers();
+    if (resume second).expect_yield() != 41 {
+        panic "lost number";
+    }
+    let _ = println(format("two %i", released));
+}

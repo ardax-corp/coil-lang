@@ -188,6 +188,21 @@ struct GenericAliasDef {
     body: Ty,
 }
 
+/// A generic generator declared later in the same file. Its inferred
+/// slots are private to each use, not extra public type parameters.
+#[derive(Clone)]
+struct ForwardGenerator {
+    slots: [TyVarId; 3],
+    uses: Vec<ForwardGeneratorUse>,
+}
+
+#[derive(Clone)]
+struct ForwardGeneratorUse {
+    args: Vec<TyVarId>,
+    slots: [TyVarId; 3],
+    signature: Ty,
+}
+
 /// The typechecker. Owns the environment, the fresh-variable counter, the
 /// running substitution, and the accumulated diagnostic messages.
 #[derive(Clone)]
@@ -428,6 +443,8 @@ pub struct Checker {
     /// bodies (COI-109). Kept out of `env` so stubbing cannot perturb
     /// unrelated programs' codegen.
     forward_free_fn_schemes: std::collections::HashMap<String, Scheme>,
+    // The first quantified variable uniquely identifies a provisional scheme.
+    forward_generators: HashMap<TyVarId, ForwardGenerator>,
     /// Schemes of a later module's methods and instance methods this
     /// checker took with that module's types ([`Checker::adopt_later_types`],
     /// #3207): the last place [`Checker::lookup_fn_scheme`] looks.

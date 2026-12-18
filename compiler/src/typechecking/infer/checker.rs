@@ -198,6 +198,7 @@ impl Checker {
             fn_codegen_baselines: Vec::new(),
             fn_param_names: std::collections::HashMap::new(),
             forward_free_fn_schemes: HashMap::new(),
+            forward_generators: HashMap::new(),
             adopted_fn_schemes: HashMap::new(),
             module_frame: 0,
             fn_has_rest: std::collections::HashMap::new(),
@@ -1842,6 +1843,7 @@ impl Checker {
         self.fn_codegen_baselines.clear();
         self.fn_param_names.clear();
         self.forward_free_fn_schemes.clear();
+        self.forward_generators.clear();
         self.fn_has_rest.clear();
         self.fn_tuple_rest.clear();
         self.current_tuple_pack = None;
@@ -14048,7 +14050,21 @@ impl Checker {
             .collect();
         self.var_kinds.extend(fresh_kinds);
         self.param_reqs.record_inst(scheme, mapping.iter().map(|(&b, &f)| (b, f)));
-        let ty = substitute_vars(&scheme.ty, &mapping);
+        let ty = if let Some(pending) = scheme.bounds.first().and_then(|id| self.forward_generators.get_mut(id)) {
+            // Preserve the public argument mapping for constraints and
+            // specialization. Only this signature gets fresh result slots.
+            let mut local = mapping.clone();
+            let slots = pending.slots.map(|_| self.counter.fresh());
+            for (slot, fresh) in pending.slots.into_iter().zip(slots) {
+                local.insert(slot, fresh);
+            }
+            let ty = substitute_vars(&scheme.ty, &local);
+            let args = scheme.bounds.iter().map(|id| mapping[id]).collect();
+            pending.uses.push(ForwardGeneratorUse { args, slots, signature: ty.clone() });
+            ty
+        } else {
+            substitute_vars(&scheme.ty, &mapping)
+        };
         let constraints = scheme
             .constraints
             .iter()
@@ -17608,6 +17624,23 @@ impl Checker {
             }
         }
         self.pre_register_overloads(children);
+        for child in children {
+            let Expression::Function { name, is_coro: true, returns: None, type_params, where_constraints, .. } = child.1.as_ref()
+                else { continue };
+            if type_params.is_empty() || !where_constraints.is_empty() || type_params.iter().any(|p| !p.bounds.is_empty()) {
+                continue;
+            }
+            let key = self.qualify_module_name(name);
+            let Some(stub) = self.forward_free_fn_schemes.get(&key) else { continue };
+            if self.is_overloaded(&key) || stub.bounds.len() != type_params.len() { continue }
+            let mut result = &stub.ty;
+            while let Ty::Fun(_, next) = result { result = next }
+            if let Some((Ty::Var(y), Ty::Var(s), Ty::Var(r))) = Self::coroutine_parts(result) {
+                self.forward_generators.insert(stub.bounds[0], ForwardGenerator {
+                    slots: [y, s, r], uses: Vec::new(),
+                });
+            }
+        }
     }
 
     /// Register every overload of a name declared more than once in this
