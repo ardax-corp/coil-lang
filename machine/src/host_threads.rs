@@ -39,12 +39,12 @@ pub(crate) fn no_threads() -> bool {
 /// 0 for none. False once a runtime has read it (set it before the first
 /// runtime), or when it was set already.
 pub fn set_worker_threads(n: usize) -> bool {
-    if !crate::thread::set_max_worker_threads(n.max(1)) {
+    if !crate::thread::set_host_worker_threads(n) {
         return false;
     }
-    if n == 0 {
-        HOST_NO_THREADS.store(true, Ordering::Relaxed);
-    }
+    // The host's request is a fact the wait policy reads
+    // ([`thread_facts`]); the plan itself is Coil's.
+    HOST_NO_THREADS.store(n == 0, Ordering::Relaxed);
     true
 }
 

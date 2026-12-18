@@ -21,7 +21,7 @@ fn string(dst: &mut Vec<u8>, s: &str) {
 fn bootstrap_symbols() -> impl Iterator<Item = String> {
     crate::bootstrap_hooks()
         .map(|name| format!("coil_bootstrap_{}", name.strip_prefix("mem::slab::").unwrap()))
-        .chain(PRIVATE_PLANS.map(|name| format!("coil_bootstrap_rc_{name}")))
+        .chain(PRIVATE_PLANS.map(|(_, symbol)| format!("coil_bootstrap_{symbol}")))
 }
 
 pub fn emit(hooks: &[&MirFunc], plans: &[&MirFunc], out: &std::path::Path) {

@@ -1,0 +1,53 @@
+// Whether the runtime starts worker threads, and how many
+// (machine/src/thread_startup.rs). The host reads the facts and starts the
+// threads; this decides. Compiled into the runtime's bootstrap object as
+// `coil_bootstrap_thread_worker_plan`: no program carries it.
+//
+// `facts`:
+//   bit 0       TARGET: the target can start OS threads
+//   bit 1       HOST_SET: the embedding host called coil_set_worker_threads
+//   bit 2       ENV_SET: COIL_MAX_WORKER_THREADS parsed as a count
+//   bit 3       KNOWN: the machine's parallelism could be read
+//   bits 8..40  the host's count
+//   bits 40..56 the machine's parallelism (saturated)
+// `env`: the parsed COIL_MAX_WORKER_THREADS (saturated).
+//
+// Returns the pool size (1 to 512) in bits 0..32, and in bit 32 whether
+// to start the workers. The host's count wins, then the variable, then the
+// machine. A host's 0 starts none (queued jobs run on the thread that waits
+// for them); the variable cannot ask for none: its 0 is 1. A target
+// without threads starts none whatever the count.
+#[no_alloc]
+fn worker_plan(int facts, int env) -> int {
+    let start = (facts & 1) << 32;
+    if ((facts >> 1) & 1) != 0 {
+        let host = (facts >> 8) & 4294967295;
+        if host == 0 {
+            return 1;
+        }
+        if host > 512 {
+            return 512 | start;
+        }
+        return host | start;
+    }
+    if ((facts >> 2) & 1) != 0 {
+        if env < 1 {
+            return 1 | start;
+        }
+        if env > 512 {
+            return 512 | start;
+        }
+        return env | start;
+    }
+    if ((facts >> 3) & 1) == 0 {
+        return 8 | start;
+    }
+    let machine = (facts >> 40) & 65535;
+    if machine < 2 {
+        return 2 | start;
+    }
+    if machine > 512 {
+        return 512 | start;
+    }
+    return machine | start;
+}

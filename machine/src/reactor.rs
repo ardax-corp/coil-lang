@@ -249,12 +249,16 @@ impl Reactor {
     fn ensure_started(self: &Arc<Self>) {
         let reactor = Arc::clone(self);
         let _ = self.started.get_or_init(|| {
+            // A pool made without a size takes the process's worker plan
+            // (decided in Coil, `thread/startup.coil`), which also says
+            // whether any worker starts.
             let mut n = reactor.n_workers.load(Ordering::Relaxed);
+            let plan = crate::thread::worker_plan();
             if n == 0 {
-                n = crate::thread::WorkerCap::new().max().max(1);
+                n = plan.count;
                 reactor.n_workers.store(n, Ordering::Relaxed);
             }
-            if no_threads() {
+            if !plan.start {
                 return;
             }
             let mut handles = reactor

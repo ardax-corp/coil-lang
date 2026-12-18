@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use crate::thread_policy::{After, Help};
+use crate::thread_startup::{WorkerFacts, WorkerPlan};
 
 use parking_lot::lock_api::RawMutex as RawMutexOps;
 use parking_lot::lock_api::{RawRwLock as RawRwLockOps, RawRwLockTimed};
@@ -26,10 +27,11 @@ pub type LiveThreadRegistry = Arc<Mutex<Vec<Arc<JoinState>>>>;
 /// Per-root runtime bound on concurrent OS **pool** threads for the work-stealing
 /// reactor (see [`crate::reactor::Reactor`]).
 ///
-/// Caps host threads used for `spawn` / auto-par. Override with
-/// `COIL_MAX_WORKER_THREADS` (clamped to 1..=512). Default is
-/// `available_parallelism` (minimum 2). Cargo runs set it to 1
-/// (`.cargo/config.toml`) so tests do not multiply reactor OS threads.
+/// Caps host threads used for `spawn` / auto-par: the process's worker
+/// plan ([`worker_plan`], decided in Coil from the embedding host's count,
+/// `COIL_MAX_WORKER_THREADS` and the machine; docs/internals/thread-policy.md).
+/// Cargo runs set the variable to 1 (`.cargo/config.toml`) so tests do not
+/// multiply reactor OS threads.
 #[derive(Debug)]
 pub struct WorkerCap {
     max: usize,
@@ -54,25 +56,41 @@ impl WorkerCap {
     }
 }
 
-static MAX_WORKERS: OnceLock<usize> = OnceLock::new();
+/// The process's worker plan, fixed the first time a runtime reads it or
+/// the host sets its count ([`crate::thread_startup`] decides it).
+static WORKER_PLAN: OnceLock<WorkerPlan> = OnceLock::new();
 
-/// Fix the worker count before any runtime reads it (the host's
-/// [`crate::host_threads::set_worker_threads`]). False once it was read or set.
-pub(crate) fn set_max_worker_threads(n: usize) -> bool {
-    MAX_WORKERS.set(n.clamp(1, 512)).is_ok()
+/// The facts for the plan: the host's count when it set one, the
+/// environment and the machine.
+fn worker_facts(host: Option<u32>) -> WorkerFacts {
+    WorkerFacts {
+        target: crate::host_threads::thread_facts().0,
+        host,
+        env: std::env::var("COIL_MAX_WORKER_THREADS")
+            .ok()
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+        parallelism: thread::available_parallelism()
+            .ok()
+            .map(|n| u16::try_from(n.get()).unwrap_or(u16::MAX)),
+    }
+}
+
+/// Fix the plan with the host's worker count before any runtime reads it
+/// ([`crate::host_threads::set_worker_threads`]). False once it was read
+/// or set.
+pub(crate) fn set_host_worker_threads(n: usize) -> bool {
+    let host = u32::try_from(n).unwrap_or(u32::MAX);
+    WORKER_PLAN.set(crate::thread_startup::plan(worker_facts(Some(host)))).is_ok()
+}
+
+/// The process's worker plan (fixed on first read).
+pub(crate) fn worker_plan() -> WorkerPlan {
+    *WORKER_PLAN.get_or_init(|| crate::thread_startup::plan(worker_facts(None)))
 }
 
 fn max_worker_threads() -> usize {
-    *MAX_WORKERS.get_or_init(|| {
-        if let Ok(raw) = std::env::var("COIL_MAX_WORKER_THREADS")
-            && let Ok(n) = raw.parse::<usize>() {
-                return n.clamp(1, 512);
-            }
-        thread::available_parallelism()
-            .map(|n| n.get().max(2))
-            .unwrap_or(8)
-            .min(512)
-    })
+    worker_plan().count
 }
 
 pub fn new_live_thread_registry() -> LiveThreadRegistry {
