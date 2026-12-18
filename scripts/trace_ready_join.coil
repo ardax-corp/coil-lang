@@ -37,8 +37,8 @@ fn start(Scope s, int key) -> Task<int> {
     });
 }
 
-fn run(bool cancel) {
-    let result = scope(fn (Scope s) use (cancel) {
+fn run(bool cancel, bool cycles) {
+    let result = scope(fn (Scope s) use (cancel, cycles) {
         let key = task_cond_new();
         let joiner = start(s, key);
         task_yield();
@@ -49,7 +49,9 @@ fn run(bool cancel) {
         if cancel {
             joiner.cancel();
         }
-        garbage();
+        if cycles {
+            garbage();
+        }
         let freed = collect();
         match observed {
             Option::Some(w) => match upgrade(w) {
@@ -77,6 +79,7 @@ fn run(bool cancel) {
 
 fn main() {
     let _ = set_auto_collect(false);
-    run(false);
-    run(true);
+    run(false, false);
+    run(false, true);
+    run(true, true);
 }

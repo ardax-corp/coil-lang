@@ -446,8 +446,17 @@ The counted wait mask alone cannot cover temporary values.
 A joiner has no result until the target finishes. Its id must appear
 on that target's list and its own block record must name that target.
 Cancellation can leave a stale list entry, so the list alone never
-authorizes collection. Completion wakes the joiner without carrying
-the receipt. Join chains and ready join results remain unsupported.
+authorizes collection. Completion withdraws the blocked receipt.
+
+A sole parked sibling joining a successful target can be traced between
+wake and dispatch. The managed result belongs to `Task<R>.__value`.
+The scheduler keeps the finished coroutine rooted with an empty saved
+stack and sends only a scalar status. The driver checks the blocked
+relation before completion and the ready state afterwards. No task
+can dispatch in between. It then renews the immutable activation's
+generation under the registry lock. The census accepts exactly one
+finished target and its one ready joiner. Cancellation, unrelated
+finished tasks, failed targets and join chains inhibit collection.
 
 Other live scheduler shapes, mixed execution, debugger frames, external
 homes, a missing publication or an active generator inhibit collection.
