@@ -556,11 +556,12 @@ impl Heap {
     /// object-independent conditions of a young allocation changes.
     pub(crate) fn sync_inline_gate(&mut self) {
         let open = !cfg!(feature = "rc-check") && self.nursery && !self.watch;
-        // WASI copies a fixed counted image into nursery slots. A tracing
-        // heap needs the Coil birth classification and traced header from
-        // Heap::alloc instead. Existing compiled callers check this gate too.
+        // Only opt a fully bound synchronous program into traced boxes.
+        // Legacy code can drain counted boxes outside collection, but its
+        // callback-free sweeps cannot release the equivalent traced boxes.
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-        let open = open && !super::capabilities(self.memory).traces;
+        let open = open && !(super::capabilities(self.memory).traces
+            && self.slab_code().is_some_and(|code| code.synchronous_birth));
         self.counts.inline_gate = u64::from(open);
         self.sync_free_gate();
     }
@@ -1492,6 +1493,8 @@ impl Heap {
     /// ([`crate::native::NativeCode::strategy`]) or the embedded Coil slab.
     pub fn set_strategy(&mut self, code: &std::sync::Arc<crate::native::NativeCode>) {
         self.slab.set_code(code);
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        self.sync_inline_gate();
         let table = code.strategy();
         self.strategy = table;
         if (table.alloc.is_some() || table.refill.is_some()) && self.strategy_ctx.is_empty() {

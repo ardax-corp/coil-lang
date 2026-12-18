@@ -274,10 +274,13 @@ the interpreter;
   Pinned or shared edges and vectors absent from the active snapshot
   remain outside this exception.
 - **Tracing allocations.** The compiled nursery image has a counted
-  header. A tracing heap closes the inline allocation gate so tuple
-  boxes and instances use the same allocation helper as the interpreter.
-  Coil's birth policy distinguishes traced values from counted resources
-  even when multiple allocations fit in the same nursery chunk.
+  header. A tracing heap with a bound synchronous proof covering every
+  drop body closes the inline gate. Its boxes and instances use the same
+  Coil birth policy as the interpreter. Missing and partial proofs keep
+  the legacy allocation protocol. Its counted boxes may release children
+  on the ordinary release path even when a sweep must decline. This is a
+  compatibility limit. It does not guarantee timely collection for older
+  payloads. The gate never authorizes callbacks.
 - **Synchronous sweep callbacks.** For an explicit MarkSweep request with
   a complete caller snapshot, the packager can supply an optional table
   of scalar drops and their acyclic, direct, zero-argument helpers. The

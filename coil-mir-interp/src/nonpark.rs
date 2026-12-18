@@ -204,9 +204,10 @@ pub fn install(
             }
         }
     }
+    let drop_bodies = program.keep.bodies.iter().filter(|b| b.is_drop).count();
     // SAFETY: same executable hook validation and keeper as install_section_mixed.
     // The accepted entries, helper graph and static uses above are bound to it.
-    let code = unsafe { program.into_code(true).with_synchronous_drops(admit) };
+    let code = unsafe { program.into_code(true).with_synchronous_drops(admit, drop_bodies) };
     machine::native::install_shared_for_next_run(Arc::new(code));
     Ok(())
 }

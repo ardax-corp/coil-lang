@@ -1007,6 +1007,8 @@ pub struct NativeSite {
 pub struct NativeCode {
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     synchronous_drops: Vec<(NativeEntry, Vec<u32>)>,
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) synchronous_birth: bool,
     /// `by_pc[pc]` is `index + 1` into `entries`, or `0`.
     by_pc: Vec<u32>,
     /// By pc: the entry of a body a function value with nothing captured
@@ -1036,7 +1038,10 @@ impl NativeCode {
     /// The loader must verify each entry against the retained program, including
     /// its compiled slot, all direct callees and the complete list of static
     /// slots. No body may park, reenter user code or manipulate managed values.
-    pub unsafe fn with_synchronous_drops(mut self, drops: Vec<(NativeEntry, Vec<u32>)>) -> Self {
+    pub unsafe fn with_synchronous_drops(mut self, drops: Vec<(NativeEntry, Vec<u32>)>, drop_bodies: usize) -> Self {
+        // A partial offer must not change the allocation protocol of
+        // separately unproved drops. This flag never authorizes a call.
+        self.synchronous_birth = !drops.is_empty() && drops.len() == drop_bodies;
         self.synchronous_drops = drops;
         self
     }
@@ -1096,6 +1101,8 @@ impl NativeCode {
         Self {
             #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
             synchronous_drops: Vec::new(),
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            synchronous_birth: false,
             by_pc, fast, entries: kept, sites, complete: true, mir_parks: false, keep: None, strategy,
             #[cfg(not(target_family = "wasm"))]
             stack_hooks,
