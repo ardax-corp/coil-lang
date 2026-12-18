@@ -131,6 +131,43 @@ impl Heap {
         (garbage, counted)
     }
 
+    /// WASI cannot invoke a callback while borrowing a caller publication.
+    /// Check the entire Coil-selected batch before the first mutation.
+    /// Even a marked resource can lose its last count to a dead container.
+    /// release_edges skips traced children. The only counted child
+    /// allowed here is a local scalar instance without a registered
+    /// drop. Even the last decrement cannot schedule a callback or
+    /// cascade through another edge. Leave all decrements, including
+    /// repeated aliases, to the normal release machinery.
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) fn trace_without_callbacks(&mut self, roots: &[u64], words: &[u64]) -> Option<usize> {
+        let (garbage, counted) = self.trace_garbage(roots, words);
+        let mut children = Vec::new();
+        for &obj in &garbage {
+            if !obj.is_traced() || self.pending_drop(obj) {
+                return None;
+            }
+            children.clear();
+            self.rc_children(obj, &mut children);
+            for &child in &children {
+                if child.is_traced() {
+                    continue;
+                }
+                let Object::Instance(gc) = child else { return None };
+                if child.is_xheap() || child.is_pinned() || !self.owns_slot(child.addr()) {
+                    return None;
+                }
+                let instance = gc.as_ref();
+                if self.has_finalizer(instance.type_id)
+                    || !self.class_leaf(instance.type_id, instance.storage.as_slice().len())
+                {
+                    return None;
+                }
+            }
+        }
+        Some(self.reclaim_batch(&garbage, ReclaimMode::Tracing { has_counted_objects: counted }))
+    }
+
     /// Mark from `roots` and the conservative `words`, then sweep: the
     /// traced objects they do not reach give back what they hold of
     /// counted objects, and go. Returns how many went.

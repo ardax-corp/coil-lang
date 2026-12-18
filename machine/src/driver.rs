@@ -1197,7 +1197,7 @@ impl<'a> Driver<'a> {
         let d = unsafe { Self::from_raw(raw) };
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
         if d.rt.heap.drops_due() || d.rt.task_coros_released() || d.rt.gc_in_progress {
-            crate::conservative::wasi::withdraw_chain();
+            crate::conservative::wasi::withdraw_chain(!d.rt.finalizer_by_type.is_empty());
         }
         let before = d.rt.heap.size();
         let ((), fresh) = crate::conservative::from_here(|| d.fresh_panic(|d| d.rooted(ctx, crate::collect::collect)));
@@ -3160,8 +3160,20 @@ impl GcHost for Driver<'_> {
         let rt = &self.rt;
         if !self.standalone || self.depth != 1 || self.panicked || self.pads_running != 0
             || !self.gen_running.is_empty()
-            || !rt.finalizer_by_type.is_empty() || !rt.heap.counting.due.is_empty()
+            || !rt.heap.counting.due.is_empty()
             || !rt.ffi_arg_roots.is_empty() || !rt.ffi.closures.is_empty() || !rt.ffi.adopted.is_empty()
+        {
+            return None;
+        }
+        // Registration alone cannot run code. Only admit a standalone
+        // explicit trace here. The collector must also prove that its
+        // actual garbage cannot trigger cleanup before freeing anything.
+        if !rt.finalizer_by_type.is_empty()
+            && (pressure || rt.heap.memory() != common::MemoryStrategy::MarkSweep
+                || rt.gc_in_progress || rt.task_coros_released() || rt.closeables
+                || snapshot.mixed_main || snapshot.apply_depth.is_some() || snapshot.attempt.is_some()
+                || rt.sched.is_some() || !self.parked_tasks.is_empty()
+                || rt.heap.slab_remote_frees_due() || crate::memory::orphans_due())
         {
             return None;
         }

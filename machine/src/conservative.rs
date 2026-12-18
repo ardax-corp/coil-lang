@@ -1023,8 +1023,11 @@ pub mod wasi {
 
     // Explicit collection can run task releases or drops before it
     // traces. A suspended chain cannot lend its words across that work.
-    pub(crate) fn withdraw_chain() {
+    // With a registered callback even an interpreted caller needs
+    // a fresh publication after user code could have run.
+    pub(crate) fn withdraw_chain(registered: bool) {
         if let Some(snap) = ACTIVE.take()
+            && !registered
             && !snap.compiled_chain && snap.apply_depth.is_none()
         {
             ACTIVE.set(Some(snap));

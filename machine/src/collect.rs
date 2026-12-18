@@ -301,7 +301,26 @@ fn trace<H: GcHost + ?Sized>(h: &mut H, _pressure: bool) {
         let hook = h.rt().heap.slab_code().and_then(|code| code.strategy().stack_words);
         crate::conservative::collect_words(rt..rt + std::mem::size_of::<Runtime>(), hook, &mut words);
     }
-    let _reclaimed = h.rt_mut().heap.trace_and_sweep(&roots, &words);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+    h.rt_mut().heap.trace_and_sweep(&roots, &words);
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    let _reclaimed = if h.rt().finalizer_by_type.is_empty() {
+        h.rt_mut().heap.trace_and_sweep(&roots, &words)
+    } else {
+        let Some(n) = h.rt_mut().heap.trace_without_callbacks(&roots, &words) else {
+            // The census was complete. It is the release, not the
+            // root selection, that the suspended caller cannot service.
+            if crate::roots::reporting() {
+                eprintln!("coil roots: wasi callback-risk retain-all");
+            }
+            h.rt_mut().heap.cycles_ran();
+            return;
+        };
+        if crate::roots::reporting() {
+            eprintln!("coil roots: wasi callback-free reclaimed={n}");
+        }
+        n
+    };
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     if _pressure && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
         eprintln!("coil roots: wasi pressure header words={} reclaimed={}", words.len(), _reclaimed);
