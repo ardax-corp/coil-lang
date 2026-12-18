@@ -125,3 +125,23 @@ for opt in -O0 -O2; do
     pair_check "$coil" run --mir --no-build-cache "$tmp/pair.ccoil"
 done
 echo "channel waiter and generator traced across repark, pending wake and short census retain all"
+args[0]=scripts/trace_active_generator.coil
+active_check() {
+    "$@" >"$tmp/out" 2>"$tmp/err"
+    awk 'NR != 1 || $1 != "active" || $2 < 6400 || $3 != 0 { exit 1 } END { if (NR != 1) exit 1 }' "$tmp/out"
+    local words
+    words=$(sed -n 's/^coil roots: active MIR generators=2 contexts=3 words=\([1-9][0-9]*\)$/\1/p' "$tmp/err")
+    [[ $words =~ ^[1-9][0-9]*$ ]]
+    test "$(grep -Ec '^coil roots: gc complete source=snapshot host=2 .*parity=ok$' "$tmp/err")" = 1
+    test "$(grep -cx 'coil roots: gc incomplete source=active-generator retain-all' "$tmp/err")" = 1
+    COIL_ROOT_SNAPSHOT_MAX=$((words - 1)) "$@" >"$tmp/out" 2>"$tmp/err"
+    grep -qx 'active 0 0' "$tmp/out"
+    test "$(grep -cx 'coil roots: gc incomplete source=active-generator retain-all' "$tmp/err")" = 2
+    if grep -q '^coil roots: gc complete ' "$tmp/err"; then exit 1; fi
+}
+for opt in -O0 -O2; do
+    active_check "$coil" --mir "$opt" "${args[@]}"
+    "$coil" compile "$opt" "${args[@]}" -o "$tmp/active.ccoil"
+    active_check "$coil" run --mir --no-build-cache "$tmp/active.ccoil"
+done
+echo "active delegation traced, spare owner and short buffer budget retain all"

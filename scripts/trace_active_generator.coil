@@ -1,0 +1,67 @@
+use gc::{collect, set_auto_collect};
+use io::sync::println;
+use string::format;
+
+shared class Ring {
+    pub payload: Vec<int>,
+    pub next: Option<Ring>,
+}
+
+// Rings of two nodes, each pointing at the other, dropped on return.
+fn garbage() {
+    let i = 0;
+    while i < 200 {
+        let a = new Ring(Vec::from([i, i + 1, i + 2]), Option::None);
+        let b = new Ring(Vec::from([i]), Option::Some(a));
+        a.next = Option::Some(b);
+        i += 1;
+    }
+}
+
+static let freed: int = 0;
+
+static let denied: int = 0;
+
+gen fn spare() {
+    let v = Vec::from([51, 52]);
+    yield v[0];
+    return v[1];
+}
+
+gen fn leaf() {
+    let v = Vec::from([11, 12]);
+    yield v[0];
+    garbage();
+    freed = collect();
+    yield v[1];
+    garbage();
+    denied = collect();
+    yield v[0] + v[1];
+}
+
+gen fn outer() {
+    let v = Vec::from([21, 22]);
+    yield from leaf();
+    yield v[1];
+}
+
+fn main() {
+    let _ = set_auto_collect(false);
+    let v = Vec::from([31, 32]);
+    let h = outer();
+    let a = (resume h).expect_yield();
+    let b = (resume h).expect_yield();
+    // This suspended owner has no place in the active chain.
+    let other = spare();
+    let x = (resume other).expect_yield();
+    let d = (resume h).expect_yield();
+    let y = (resume other).expect_return();
+    let c = (resume h).expect_yield();
+    if x != 51 || y != 52 || d != 23 {
+        panic "lost spare";
+    }
+    if a != 11 || b != 12 || c != 22 || v[1] != 32 {
+        panic "lost owners";
+    }
+    let _ = println(format("active %i %i", freed, denied));
+}
