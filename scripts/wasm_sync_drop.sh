@@ -5,6 +5,7 @@ set -euo pipefail
 fixture=$(dirname "$0")/wasm_sync_drop.coil
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+cp "$(dirname "$0")/wasm_conditional_drop.coil" "$tmp/conditional.coil"
 cp "$fixture" "$tmp/ordered.coil"
 cp "$(dirname "$0")/wasm_pair_drop.coil" "$tmp/pair.coil"
 cp "$(dirname "$0")/wasm_field_drop.coil" "$tmp/field.coil"
@@ -39,7 +40,7 @@ awk '/^    collect\(\);/ {
 
 for mode in 0 1; do
   for level in 0 2; do
-    for case in field pair ordered parking overflow clear pending recovery; do
+    for case in conditional field pair ordered parking overflow clear pending recovery; do
       out="$tmp/$case-$level-$mode"
       COIL_WASM_CODEGEN=$mode "$1" package --root "$3" --target wasm32-wasip1 --runner "$2" \
         --memory gc --auto-par off --fold-calls off --no-build-cache -O"$level" \
@@ -52,6 +53,10 @@ for mode in 0 1; do
         "$out.wasm" >"$out.got" 2>"$out.log" || status=$?
       grep -q 'parity=ok' "$out.log"
       case "$case" in
+        conditional)
+          [[ $status == 0 && $(grep -c 'parity=ok' "$out.log") == 129 ]]
+          ! grep -q 'callback-risk retain-all' "$out.log" || exit 1
+          printf '3968 128 63488\n' | diff -u - "$out.got" ;;
         field)
           [[ $status == 0 && $(grep -c 'parity=ok' "$out.log") == 513 ]]
           ! grep -q 'callback-risk retain-all' "$out.log" || exit 1
