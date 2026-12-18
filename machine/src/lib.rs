@@ -56,6 +56,7 @@ pub mod signals;
 pub mod str_bytes;
 mod task;
 pub mod thread;
+mod thread_policy;
 pub mod tty;
 pub mod value_eq;
 pub mod vec_ops;

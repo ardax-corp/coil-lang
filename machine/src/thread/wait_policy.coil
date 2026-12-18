@@ -1,0 +1,41 @@
+// Who runs a queued thread job, and what a host wait (`join`, `recv`, the
+// joins after `main`) does while the job it waits on has not finished.
+// `machine/build.rs` folds these constants into a table for every input
+// (thread_policy.rs); starting the threads stays the host's
+// (host_threads.rs).
+//
+// Inputs, each 0 or 1:
+//   TARGET  the target can start OS threads (not wasm without atomics)
+//   HOST    the host did not ask for zero workers (coil_set_worker_threads)
+//   HELPED  this wait just ran a queued job on its own thread
+
+// Worker threads exist only when both allow them. Without them a queued
+// job runs on whichever thread waits for it.
+const POOL = TARGET & HOST;
+
+const INLINE = POOL ^ 1;
+
+// Where a waiting thread helps with queued jobs.
+const RUN_HERE = 1;
+
+const OFF_STACK = 2;
+
+const HELP = INLINE * RUN_HERE + POOL * OFF_STACK;
+
+// What the wait does after helping.
+// With workers, one of them finishes the job: sleep a slice and look
+// again. Without them, look again right away after running a job; when
+// none was queued, nothing can ever finish the wait, so it fails.
+const LOOK_AGAIN = 0;
+
+const SLEEP = 1;
+
+const GIVE_UP = 2;
+
+const RAN = INLINE & HELPED;
+
+const MISSED = HELPED ^ 1;
+
+const STUCK = INLINE & MISSED;
+
+const AFTER = POOL * SLEEP + RAN * LOOK_AGAIN + STUCK * GIVE_UP;

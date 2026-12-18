@@ -53,8 +53,29 @@ fn scope_candidate() {
     std::fs::write(out.join("scope_candidate.bin"), key.unwrap()).unwrap();
 }
 
+// The thread wait policy (src/thread/wait_policy.coil) for every input,
+// `TARGET << 2 | HOST << 1 | HELPED`, as rows of `[POOL, HELP, AFTER]`
+// (src/thread_policy.rs).
+fn thread_wait_policy() {
+    println!("cargo:rerun-if-changed=src/thread/wait_policy.coil");
+    let src = include_str!("src/thread/wait_policy.coil");
+    let mut table = Vec::with_capacity(24);
+    for input in 0..8i64 {
+        let facts = [("TARGET", input >> 2), ("HOST", (input >> 1) & 1), ("HELPED", input & 1)];
+        for (output, range) in [("POOL", 0..=1), ("HELP", 1..=2), ("AFTER", 0..=2)] {
+            let v = compiler::bootstrap_int_constant(src, &facts, output)
+                .unwrap_or_else(|| panic!("fold thread wait policy {output}"));
+            assert!(range.contains(&v), "thread wait policy {output} = {v} for {facts:?}");
+            table.push(v as u8);
+        }
+    }
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("thread_wait_policy.bin"), table).unwrap();
+}
+
 fn main() {
     scope_candidate();
+    thread_wait_policy();
     println!("cargo:rerun-if-changed=src/memory/counting/container_limits.coil");
     let limits = include_str!("src/memory/counting/container_limits.coil");
     let load = compiler::bootstrap_int_constant(limits, &[], "MAP_LOAD_SHIFT")
