@@ -1,0 +1,254 @@
+// `io::reactor`: the readiness policy of the runtime's async I/O waits
+// (machine/src/io_reactor.rs). The host owns the table, the lock and the
+// OS poll; every decision about a wait is made here: which row and token
+// a registration gets, what is polled, whether a reported readiness is
+// still wanted, the ready order, cancel and close cleanup, and one-shot
+// delivery. Compiled into the runtime's bootstrap object only.
+//
+// Table, in words: a header [next sequence, live rows, ready count, row
+// capacity, free list head, rows used], `capacity` rows [token, handle
+// key, interest, state], then the ready order, `capacity` tokens. A row's
+// state is 0 free, 1 armed (polled), 2 ready (reported, not yet
+// delivered). A free row's key word links the next free row (row + 1, 0
+// ends the list). Words are 8 bytes, the header 48, rows 32.
+//
+// A token is its sequence number above its row: (sequence << 20) | row.
+// Sequences only grow, so a token is never issued twice, and its row is
+// found at once; the row must still hold that token.
+use mem::raw::{load64, store64};
+use prelude::num::{wrapping_add, wrapping_sub};
+
+const ROW_BITS: int = 20;
+
+const ROW_MASK: int = 1048575;
+
+// Arm a new wait. `request` is [handle key, interest]. Reuses a freed row
+// first, then the next unused one; 0 when every row is taken (the host
+// grows the table and asks again).
+#[no_alloc]
+fn register(int table, int request) -> int {
+    let capacity = load64(wrapping_add(table, 24));
+    let free = load64(wrapping_add(table, 32));
+    let index = 0;
+    if free != 0 {
+        index = wrapping_sub(free, 1);
+        let row = wrapping_add(wrapping_add(table, 48), index << 5);
+        store64(wrapping_add(table, 32), load64(wrapping_add(row, 8)));
+    } else {
+        index = load64(wrapping_add(table, 40));
+        if index >= capacity || index > ROW_MASK {
+            return 0;
+        }
+        store64(wrapping_add(table, 40), wrapping_add(index, 1));
+    }
+    let sequence = load64(table);
+    store64(table, wrapping_add(sequence, 1));
+    let token = (sequence << ROW_BITS) | index;
+    let row = wrapping_add(wrapping_add(table, 48), index << 5);
+    store64(row, token);
+    store64(wrapping_add(row, 8), load64(request));
+    store64(wrapping_add(row, 16), load64(wrapping_add(request, 8)));
+    store64(wrapping_add(row, 24), 1);
+    store64(wrapping_add(table, 8), wrapping_add(load64(wrapping_add(table, 8)), 1));
+    return token;
+}
+
+// What to poll: [token, handle key, interest] for each armed row, in row
+// order. A ready row is not polled again. Returns the count.
+#[no_alloc]
+fn poll_set(int table, int out) -> int {
+    let used = load64(wrapping_add(table, 40));
+    let row = wrapping_add(table, 48);
+    let n = 0;
+    let i = 0;
+    while i < used {
+        if load64(wrapping_add(row, 24)) == 1 {
+            store64(out, load64(row));
+            store64(wrapping_add(out, 8), load64(wrapping_add(row, 8)));
+            store64(wrapping_add(out, 16), load64(wrapping_add(row, 16)));
+            out = wrapping_add(out, 24);
+            n = wrapping_add(n, 1);
+        }
+        row = wrapping_add(row, 32);
+        i = wrapping_add(i, 1);
+    }
+    return n;
+}
+
+// What the host poll reported: `fired` is [count, then token, handle key
+// for each]. The poll ran without the table lock, so each report is
+// checked again: its row must still hold that token on that handle and be
+// armed. A wait cancelled, closed or re-registered meanwhile gets nothing.
+// Marks the rest ready, in report order. Returns how many became ready.
+#[no_alloc]
+fn observe(int table, int fired) -> int {
+    let used = load64(wrapping_add(table, 40));
+    let capacity = load64(wrapping_add(table, 24));
+    let order = wrapping_add(wrapping_add(table, 48), capacity << 5);
+    let count = load64(fired);
+    let report = wrapping_add(fired, 8);
+    let n = 0;
+    while count != 0 {
+        let token = load64(report);
+        let index = token & ROW_MASK;
+        if index < used {
+            let row = wrapping_add(wrapping_add(table, 48), index << 5);
+            if load64(row) == token &&
+               load64(wrapping_add(row, 24)) == 1 &&
+               load64(wrapping_add(row, 8)) == load64(wrapping_add(report, 8)) {
+                store64(wrapping_add(row, 24), 2);
+                let ready = load64(wrapping_add(table, 16));
+                store64(wrapping_add(order, ready << 3), token);
+                store64(wrapping_add(table, 16), wrapping_add(ready, 1));
+                n = wrapping_add(n, 1);
+            }
+        }
+        report = wrapping_add(report, 16);
+        count = wrapping_sub(count, 1);
+    }
+    return n;
+}
+
+// Forget the wait `token` (its task was cancelled or woken otherwise). A
+// readiness already reported for it leaves the ready order too, so it
+// never ends a later wait. Returns 1 when it was registered, else 0.
+#[no_alloc]
+fn disarm(int table, int token) -> int {
+    let used = load64(wrapping_add(table, 40));
+    let index = token & ROW_MASK;
+    if index >= used {
+        return 0;
+    }
+    let row = wrapping_add(wrapping_add(table, 48), index << 5);
+    let state = load64(wrapping_add(row, 24));
+    if state == 0 || load64(row) != token {
+        return 0;
+    }
+    if state == 2 {
+        let capacity = load64(wrapping_add(table, 24));
+        let order = wrapping_add(wrapping_add(table, 48), capacity << 5);
+        let ready = load64(wrapping_add(table, 16));
+        let kept = 0;
+        let j = 0;
+        while j < ready {
+            let t = load64(wrapping_add(order, j << 3));
+            if t != token {
+                store64(wrapping_add(order, kept << 3), t);
+                kept = wrapping_add(kept, 1);
+            }
+            j = wrapping_add(j, 1);
+        }
+        store64(wrapping_add(table, 16), kept);
+    }
+    store64(row, 0);
+    store64(wrapping_add(row, 24), 0);
+    store64(wrapping_add(row, 8), load64(wrapping_add(table, 32)));
+    store64(wrapping_add(table, 32), wrapping_add(index, 1));
+    store64(wrapping_add(table, 8), wrapping_sub(load64(wrapping_add(table, 8)), 1));
+    return 1;
+}
+
+// The handle `key` is closing: forget every wait on it, armed or ready.
+// Returns how many.
+#[no_alloc]
+fn close_handle(int table, int key) -> int {
+    let used = load64(wrapping_add(table, 40));
+    let capacity = load64(wrapping_add(table, 24));
+    let order = wrapping_add(wrapping_add(table, 48), capacity << 5);
+    let row = wrapping_add(table, 48);
+    let n = 0;
+    let i = 0;
+    while i < used {
+        let state = load64(wrapping_add(row, 24));
+        if state != 0 && load64(wrapping_add(row, 8)) == key {
+            if state == 2 {
+                let token = load64(row);
+                let ready = load64(wrapping_add(table, 16));
+                let kept = 0;
+                let j = 0;
+                while j < ready {
+                    let t = load64(wrapping_add(order, j << 3));
+                    if t != token {
+                        store64(wrapping_add(order, kept << 3), t);
+                        kept = wrapping_add(kept, 1);
+                    }
+                    j = wrapping_add(j, 1);
+                }
+                store64(wrapping_add(table, 16), kept);
+            }
+            store64(row, 0);
+            store64(wrapping_add(row, 24), 0);
+            store64(wrapping_add(row, 8), load64(wrapping_add(table, 32)));
+            store64(wrapping_add(table, 32), wrapping_add(i, 1));
+            n = wrapping_add(n, 1);
+        }
+        row = wrapping_add(row, 32);
+        i = wrapping_add(i, 1);
+    }
+    store64(wrapping_add(table, 8), wrapping_sub(load64(wrapping_add(table, 8)), n));
+    return n;
+}
+
+// Deliver every ready wait once: its token goes to `out`, in ready order,
+// and its row is freed. Returns the count.
+#[no_alloc]
+fn take_ready(int table, int out) -> int {
+    let capacity = load64(wrapping_add(table, 24));
+    let order = wrapping_add(wrapping_add(table, 48), capacity << 5);
+    let ready = load64(wrapping_add(table, 16));
+    let j = 0;
+    while j < ready {
+        let token = load64(wrapping_add(order, j << 3));
+        store64(wrapping_add(out, j << 3), token);
+        let index = token & ROW_MASK;
+        let row = wrapping_add(wrapping_add(table, 48), index << 5);
+        store64(row, 0);
+        store64(wrapping_add(row, 24), 0);
+        store64(wrapping_add(row, 8), load64(wrapping_add(table, 32)));
+        store64(wrapping_add(table, 32), wrapping_add(index, 1));
+        j = wrapping_add(j, 1);
+    }
+    store64(wrapping_add(table, 16), 0);
+    store64(wrapping_add(table, 8), wrapping_sub(load64(wrapping_add(table, 8)), ready));
+    return ready;
+}
+
+// Deliver one wait: 1 when `token` was ready (its row is freed), 0 while
+// it is still armed, -1 when it is not registered (cancelled, closed or
+// already delivered).
+#[no_alloc]
+fn take_token(int table, int token) -> int {
+    let used = load64(wrapping_add(table, 40));
+    let index = token & ROW_MASK;
+    if index >= used {
+        return -1;
+    }
+    let row = wrapping_add(wrapping_add(table, 48), index << 5);
+    let state = load64(wrapping_add(row, 24));
+    if state == 0 || load64(row) != token {
+        return -1;
+    }
+    if state == 1 {
+        return 0;
+    }
+    let capacity = load64(wrapping_add(table, 24));
+    let order = wrapping_add(wrapping_add(table, 48), capacity << 5);
+    let ready = load64(wrapping_add(table, 16));
+    let kept = 0;
+    let j = 0;
+    while j < ready {
+        let t = load64(wrapping_add(order, j << 3));
+        if t != token {
+            store64(wrapping_add(order, kept << 3), t);
+            kept = wrapping_add(kept, 1);
+        }
+        j = wrapping_add(j, 1);
+    }
+    store64(wrapping_add(table, 16), kept);
+    store64(row, 0);
+    store64(wrapping_add(row, 24), 0);
+    store64(wrapping_add(row, 8), load64(wrapping_add(table, 32)));
+    store64(wrapping_add(table, 32), wrapping_add(index, 1));
+    store64(wrapping_add(table, 8), wrapping_sub(load64(wrapping_add(table, 8)), 1));
+    return 1;
+}

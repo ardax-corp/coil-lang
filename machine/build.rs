@@ -10,6 +10,10 @@ fn bootstrap_hooks() -> impl Iterator<Item = &'static str> {
 }
 
 // Shared by the native linker and the wasm function and symbol lists.
+// `io::reactor` (src/io/reactor.coil): the async I/O readiness policy,
+// emitted as `coil_bootstrap_io_reactor_<name>`.
+const IO_REACTOR_HOOKS: [&str; 7] = ["register", "poll_set", "observe", "disarm", "close_handle", "take_ready", "take_token"];
+
 // Each planner's name in the build input and its `coil_bootstrap_` symbol.
 const PRIVATE_PLANS: [(&str, &str); 7] = [
     ("spill_plan", "rc_spill_plan"),
@@ -124,6 +128,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/memory/counting/spill.coil");
     println!("cargo:rerun-if-changed=src/memory/string_storage.coil");
     println!("cargo:rerun-if-changed=src/thread/startup.coil");
+    println!("cargo:rerun-if-changed=src/io/reactor.coil");
     let bodies = std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(|| {
@@ -134,12 +139,17 @@ fn main() {
             pipeline.set_keep_fns_in(Some(std::sync::Arc::new(|path: &str| {
                 path == "<coil>/mem/slab.coil" || path.ends_with("<input>.coil")
             })));
+            // `io::reactor` works on host tables through `mem::raw`.
+            let mut grants = compiler::HostGrants::default();
+            grants.allow_memory.push(String::new());
+            pipeline.set_host_grants(grants);
             pipeline
                 .compile_src(concat!(
                     include_str!("src/memory/counting/container_limits.coil"),
                     include_str!("src/memory/counting/spill.coil"), "\n",
                     include_str!("src/memory/string_storage.coil"), "\n",
-                    include_str!("src/thread/startup.coil")
+                    include_str!("src/thread/startup.coil"), "\n",
+                    include_str!("src/io/reactor.coil")
                 ))
                 .expect("compile bootstrap slab");
             native_mir::take_native_capture()
@@ -165,9 +175,15 @@ fn main() {
         assert_eq!(f.mir.params.len(), 2);
         &f.mir
     });
+    let io_reactor = IO_REACTOR_HOOKS.map(|name| {
+        let f = bodies.iter().find(|b| b.name == name)
+            .unwrap_or_else(|| panic!("missing io::reactor hook {name}"));
+        assert_eq!(f.mir.params.len(), 2);
+        &f.mir
+    });
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     if std::env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "wasm32" {
-        bootstrap_wasm::emit(&hooks, &plans, &out);
+        bootstrap_wasm::emit(&hooks, &plans, &io_reactor, &out);
     } else {
         let mut m = bootstrap_native::module(&std::env::var("TARGET").unwrap());
         for f in hooks {
@@ -175,6 +191,9 @@ fn main() {
         }
         for ((_, symbol), plan) in PRIVATE_PLANS.into_iter().zip(plans) {
             bootstrap_native::emit(&mut m, plan, symbol);
+        }
+        for (name, hook) in IO_REACTOR_HOOKS.into_iter().zip(io_reactor) {
+            bootstrap_native::emit(&mut m, hook, &format!("io_reactor_{name}"));
         }
         bootstrap_native::finish(m, &out);
     }

@@ -6,14 +6,11 @@
 //! Async waiters register interest and are woken when [`IoReactor::poll_once`]
 //! observes readiness.
 
-use std::collections::HashMap;
 #[cfg(any(unix, windows))]
 use std::io::{self, ErrorKind};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::AddrHashBuilder;
 use crate::io::IoErrorTag;
 use crate::io_handle::WaitHandle;
 
@@ -48,18 +45,211 @@ impl Interest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WaitToken(pub u64);
 
-/// One async readiness subscription.
-struct AsyncWait {
-    handle: WaitHandle,
-    interest: Interest,
-    done: bool,
+/// The OS readiness call behind [`IoReactor::poll_once`]: given the armed
+/// waits and a timeout in milliseconds (0 = just look), the indices of the
+/// ready ones. A seam so tests can script readiness without descriptors.
+pub(crate) trait Poller: Send + Sync {
+    fn poll(&self, set: &[(WaitToken, WaitHandle, Interest)], timeout_ms: i32) -> Vec<usize>;
+}
+
+/// `poll` / `WSAPoll` / `WaitForSingleObject` ([`poll_many`]).
+struct OsPoller;
+
+impl Poller for OsPoller {
+    fn poll(&self, set: &[(WaitToken, WaitHandle, Interest)], timeout_ms: i32) -> Vec<usize> {
+        poll_many(set, timeout_ms)
+    }
+}
+
+// The readiness policy for async waits is Coil (`io::reactor`,
+// `src/io/reactor.coil`), compiled into the runtime's bootstrap object.
+// Each hook works on the host-owned table under the table lock.
+#[allow(dead_code)]
+mod policy {
+    unsafe extern "C" {
+        #[link_name = "coil_bootstrap_io_reactor_register"]
+        pub fn register(ctx: *const u64, table: u64, request: u64) -> u64;
+        #[link_name = "coil_bootstrap_io_reactor_poll_set"]
+        pub fn poll_set(ctx: *const u64, table: u64, out: u64) -> u64;
+        #[link_name = "coil_bootstrap_io_reactor_observe"]
+        pub fn observe(ctx: *const u64, table: u64, fired: u64) -> u64;
+        #[link_name = "coil_bootstrap_io_reactor_disarm"]
+        pub fn disarm(ctx: *const u64, table: u64, token: u64) -> u64;
+        #[link_name = "coil_bootstrap_io_reactor_close_handle"]
+        pub fn close_handle(ctx: *const u64, table: u64, key: u64) -> u64;
+        #[link_name = "coil_bootstrap_io_reactor_take_ready"]
+        pub fn take_ready(ctx: *const u64, table: u64, out: u64) -> u64;
+        #[link_name = "coil_bootstrap_io_reactor_take_token"]
+        pub fn take_token(ctx: *const u64, table: u64, token: u64) -> u64;
+    }
+}
+
+/// Header words of the `io::reactor` table: next token sequence, live
+/// rows, ready count, row capacity, free list head, rows used.
+const NEXT_SEQUENCE: usize = 0;
+const LIVE: usize = 1;
+const READY: usize = 2;
+const CAPACITY: usize = 3;
+const HEADER: usize = 6;
+/// A token holds its row in its low 20 bits.
+const MAX_ROWS: usize = 1 << 20;
+/// Words per row: [token, handle key, interest, state].
+const ROW: usize = 4;
+const FIRST_CAPACITY: usize = 16;
+
+/// Storage for the `io::reactor` table. Only the hooks decide what is in
+/// it; the host allocates, grows and passes it.
+struct Table {
+    words: Vec<u64>,
+    /// Reused buffer for what `poll_set` writes and `observe` reads.
+    scratch: Vec<u64>,
+}
+
+fn interest_word(interest: Interest) -> u64 {
+    match interest {
+        Interest::Readable => 1,
+        Interest::Writable => 2,
+    }
+}
+
+fn interest_of(word: u64) -> Interest {
+    if word == 2 { Interest::Writable } else { Interest::Readable }
+}
+
+impl Table {
+    fn new() -> Self {
+        let mut words = vec![0; HEADER + FIRST_CAPACITY * (ROW + 1)];
+        words[NEXT_SEQUENCE] = 1;
+        words[CAPACITY] = FIRST_CAPACITY as u64;
+        Self { words, scratch: Vec::new() }
+    }
+
+    fn capacity(&self) -> usize {
+        self.words[CAPACITY] as usize
+    }
+
+    fn live(&self) -> u64 {
+        self.words[LIVE]
+    }
+
+    fn ready(&self) -> u64 {
+        self.words[READY]
+    }
+
+    fn at(&mut self) -> u64 {
+        self.words.as_mut_ptr() as u64
+    }
+
+    /// Twice the rows: copy the header, the rows and the ready order.
+    fn grow(&mut self) {
+        let cap = self.capacity();
+        let wider = cap * 2;
+        assert!(wider <= MAX_ROWS, "io::reactor holds at most {MAX_ROWS} waits");
+        let mut words = vec![0; HEADER + wider * (ROW + 1)];
+        words[..HEADER + cap * ROW].copy_from_slice(&self.words[..HEADER + cap * ROW]);
+        let order = HEADER + cap * ROW;
+        words[HEADER + wider * ROW..][..cap].copy_from_slice(&self.words[order..order + cap]);
+        words[CAPACITY] = wider as u64;
+        self.words = words;
+    }
+
+    fn register(&mut self, handle: WaitHandle, interest: Interest) -> WaitToken {
+        let request = [handle.key(), interest_word(interest)];
+        loop {
+            // SAFETY: the hook reads two request words and writes rows of
+            // this table, whose capacity is in its header.
+            let token = unsafe { policy::register(std::ptr::null(), self.at(), request.as_ptr() as u64) };
+            if token != 0 {
+                return WaitToken(token);
+            }
+            self.grow();
+        }
+    }
+
+    fn poll_set(&mut self) -> Vec<(WaitToken, WaitHandle, Interest)> {
+        let mut out = std::mem::take(&mut self.scratch);
+        out.clear();
+        // Sized by the live rows, not the capacity, so a table grown by a
+        // burst of waits costs nothing per poll once they are gone.
+        out.resize(self.live() as usize * 3, 0);
+        // SAFETY: one triple per armed row, and every armed row is live.
+        let n = unsafe { policy::poll_set(std::ptr::null(), self.at(), out.as_mut_ptr() as u64) } as usize;
+        let set = out[..n * 3]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|w| (WaitToken(w[0]), WaitHandle::from_key(w[1]), interest_of(w[2])))
+            .collect();
+        self.scratch = out;
+        set
+    }
+
+    fn observe(&mut self, fired: impl Iterator<Item = (WaitToken, WaitHandle)>) -> usize {
+        let mut report = std::mem::take(&mut self.scratch);
+        report.clear();
+        report.push(0);
+        for (token, handle) in fired {
+            report.extend([token.0, handle.key()]);
+        }
+        report[0] = ((report.len() - 1) / 2) as u64;
+        // SAFETY: `report` holds its count, then that many pairs.
+        let n = unsafe { policy::observe(std::ptr::null(), self.at(), report.as_ptr() as u64) as usize };
+        self.scratch = report;
+        n
+    }
+
+    fn disarm(&mut self, token: WaitToken) -> bool {
+        // SAFETY: the hook only touches this table.
+        unsafe { policy::disarm(std::ptr::null(), self.at(), token.0) != 0 }
+    }
+
+    fn close_handle(&mut self, handle: WaitHandle) -> usize {
+        // SAFETY: as `disarm`.
+        unsafe { policy::close_handle(std::ptr::null(), self.at(), handle.key()) as usize }
+    }
+
+    fn take_ready(&mut self) -> Vec<WaitToken> {
+        let mut out = vec![0u64; self.ready() as usize];
+        // SAFETY: one word per ready token.
+        let n = unsafe { policy::take_ready(std::ptr::null(), self.at(), out.as_mut_ptr() as u64) } as usize;
+        out[..n].iter().map(|t| WaitToken(*t)).collect()
+    }
+
+    /// `Some(true)` delivered now, `Some(false)` still armed, `None` not
+    /// registered.
+    fn take_token(&mut self, token: WaitToken) -> Option<bool> {
+        // SAFETY: as `disarm`.
+        match unsafe { policy::take_token(std::ptr::null(), self.at(), token.0) } as i64 {
+            1 => Some(true),
+            0 => Some(false),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn holds(&self, token: WaitToken) -> bool {
+        self.words[HEADER..HEADER + self.capacity() * ROW]
+            .as_chunks::<ROW>()
+            .0
+            .iter()
+            .any(|row| row[3] != 0 && row[0] == token.0)
+    }
 }
 
 struct Inner {
-    next_token: AtomicU64,
-    waits: Mutex<HashMap<WaitToken, AsyncWait, AddrHashBuilder>>,
-    ready: Mutex<Vec<WaitToken>>,
+    table: Mutex<Table>,
     cvar: Condvar,
+    poller: Box<dyn Poller>,
+}
+
+impl Inner {
+    fn new(poller: Box<dyn Poller>) -> Self {
+        Self { table: Mutex::new(Table::new()), cvar: Condvar::new(), poller }
+    }
+
+    fn table(&self) -> std::sync::MutexGuard<'_, Table> {
+        self.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// Per-root runtime IO readiness reactor.
@@ -69,14 +259,13 @@ pub struct IoReactor {
 
 impl IoReactor {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            inner: Inner {
-                next_token: AtomicU64::new(1),
-                waits: Mutex::new(HashMap::default()),
-                ready: Mutex::new(Vec::new()),
-                cvar: Condvar::new(),
-            },
-        })
+        Arc::new(Self::default())
+    }
+
+    /// A reactor whose readiness comes from `poller` (deterministic tests).
+    #[cfg(test)]
+    pub(crate) fn with_poller(poller: Box<dyn Poller>) -> Arc<Self> {
+        Arc::new(Self { inner: Inner::new(poller) })
     }
 
     /// Block until `handle` is ready for `interest`, or `timeout` elapses.
@@ -133,70 +322,25 @@ impl IoReactor {
 
     /// Register an async waiter; returns a token woken by [`Self::poll_once`].
     pub fn register_wait(&self, handle: WaitHandle, interest: Interest) -> WaitToken {
-        let token = WaitToken(self.inner.next_token.fetch_add(1, Ordering::Relaxed));
-        self.inner
-            .waits
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                token,
-                AsyncWait {
-                    handle,
-                    interest,
-                    done: false,
-                },
-            );
-        token
+        self.inner.table().register(handle, interest)
     }
 
-    /// Cancel a waiter (e.g. stream closed); safe if already ready.
-    ///
-    /// Also forgets it in `ready`: a cancelled token left there keeps
-    /// [`Self::wait_any`] returning at once, so `wait_ready` stops blocking.
+    /// Cancel a waiter (e.g. stream closed); safe if already ready. A
+    /// readiness already reported for it is dropped too, so it never ends
+    /// a later [`Self::wait_any`].
     pub fn cancel_wait(&self, token: WaitToken) {
-        self.inner
-            .waits
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&token);
-        self.inner
-            .ready
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|t| *t != token);
+        self.inner.table().disarm(token);
     }
 
     /// Drop every async waiter on this handle (stream close).
     pub fn cancel_waits_for(&self, handle: WaitHandle) {
-        let mut gone = Vec::new();
-        self.inner
-            .waits
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|t, w| {
-                let keep = w.handle != handle;
-                if !keep {
-                    gone.push(*t);
-                }
-                keep
-            });
-        if !gone.is_empty() {
-            self.inner
-                .ready
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|t| !gone.contains(t));
-        }
+        self.inner.table().close_handle(handle);
         self.inner.cvar.notify_all();
     }
 
     #[cfg(test)]
     pub(crate) fn has_wait(&self, token: WaitToken) -> bool {
-        self.inner
-            .waits
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&token)
+        self.inner.table().holds(token)
     }
 
     /// Block until `token` is marked ready (or cancelled → TimedOut-like Other).
@@ -206,52 +350,38 @@ impl IoReactor {
         timeout: Option<Duration>,
     ) -> Result<(), IoErrorTag> {
         let deadline = timeout.map(|d| Instant::now() + d);
-        let mut ready = self.inner.ready.lock().unwrap_or_else(|e| e.into_inner());
+        let mut table = self.inner.table();
         loop {
-            if ready.contains(&token) {
-                ready.retain(|t| *t != token);
-                self.inner
-                    .waits
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&token);
-                return Ok(());
-            }
-            // Still registered?
-            if !self
-                .inner
-                .waits
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&token)
-            {
-                return Err(IoErrorTag::Other);
+            match table.take_token(token) {
+                Some(true) => return Ok(()),
+                None => return Err(IoErrorTag::Other),
+                Some(false) => {}
             }
             let wait_dur = match deadline {
                 None => Duration::from_millis(50),
                 Some(end) => {
                     let now = Instant::now();
                     if now >= end {
-                        // `cancel_wait` takes `ready` too.
-                        drop(ready);
-                        self.cancel_wait(token);
+                        table.disarm(token);
                         return Err(IoErrorTag::TimedOut);
                     }
                     (end - now).min(Duration::from_millis(50))
                 }
             };
             // Drive readiness while waiting.
-            drop(ready);
+            drop(table);
             let _ = self.poll_once(Some(Duration::ZERO));
-            ready = self.inner.ready.lock().unwrap_or_else(|e| e.into_inner());
+            table = self.inner.table();
             let (guard, timed_out) = self
                 .inner
                 .cvar
-                .wait_timeout(ready, wait_dur)
+                .wait_timeout(table, wait_dur)
                 .unwrap_or_else(|e| e.into_inner());
-            ready = guard;
+            table = guard;
             if timed_out.timed_out() {
+                drop(table);
                 let _ = self.poll_once(Some(Duration::ZERO));
+                table = self.inner.table();
             }
         }
     }
@@ -260,14 +390,7 @@ impl IoReactor {
     ///
     /// Returns the number of newly ready waiters.
     pub fn poll_once(&self, timeout: Option<Duration>) -> usize {
-        let snapshot: Vec<(WaitToken, WaitHandle, Interest)> = {
-            let waits = self.inner.waits.lock().unwrap_or_else(|e| e.into_inner());
-            waits
-                .iter()
-                .filter(|(_, w)| !w.done)
-                .map(|(t, w)| (*t, w.handle, w.interest))
-                .collect()
-        };
+        let snapshot = self.inner.table().poll_set();
         if snapshot.is_empty() {
             if let Some(d) = timeout
                 && !d.is_zero() {
@@ -280,22 +403,15 @@ impl IoReactor {
             Some(d) if d.is_zero() => 0,
             Some(d) => d.as_millis().min(i32::MAX as u128) as i32,
         };
-        let ready_idx = poll_many(&snapshot, timeout_ms);
+        // The poll runs without the lock: `observe` checks each report again.
+        let ready_idx = self.inner.poller.poll(&snapshot, timeout_ms);
         if ready_idx.is_empty() {
             return 0;
         }
-        let mut n = 0usize;
-        let mut waits = self.inner.waits.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ready = self.inner.ready.lock().unwrap_or_else(|e| e.into_inner());
-        for i in ready_idx {
-            let token = snapshot[i].0;
-            if let Some(w) = waits.get_mut(&token)
-                && !w.done {
-                    w.done = true;
-                    ready.push(token);
-                    n += 1;
-                }
-        }
+        let n = self
+            .inner
+            .table()
+            .observe(ready_idx.into_iter().map(|i| (snapshot[i].0, snapshot[i].1)));
         if n > 0 {
             self.inner.cvar.notify_all();
         }
@@ -303,26 +419,13 @@ impl IoReactor {
     }
 
     /// Take every ready token and forget its waiter (task scheduler).
-    ///
-    /// Locks `waits` before `ready`, the same order as [`Self::poll_once`].
     pub fn take_ready(&self) -> Vec<WaitToken> {
-        let mut waits = self.inner.waits.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ready = self.inner.ready.lock().unwrap_or_else(|e| e.into_inner());
-        let out = std::mem::take(&mut *ready);
-        for t in &out {
-            waits.remove(t);
-        }
-        out
+        self.inner.table().take_ready()
     }
 
     /// True when at least one async waiter is still registered.
     pub fn has_waiters(&self) -> bool {
-        !self
-            .inner
-            .waits
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
+        self.inner.table().live() != 0
     }
 
     /// Block until at least one registered waiter is ready (or `timeout`).
@@ -336,11 +439,9 @@ impl IoReactor {
         let deadline = timeout.map(|d| Instant::now() + d);
         const SLICE: Duration = Duration::from_millis(50);
         loop {
-            {
-                let ready = self.inner.ready.lock().unwrap_or_else(|e| e.into_inner());
-                if !ready.is_empty() {
-                    return ready.len();
-                }
+            let ready = self.inner.table().ready();
+            if ready != 0 {
+                return ready as usize;
             }
             let slice = match deadline {
                 None => Some(SLICE),
@@ -371,14 +472,7 @@ impl IoReactor {
 impl Default for IoReactor {
     fn default() -> Self {
         // Prefer Arc::new via IoReactor::new for sharing; Default for tests.
-        Self {
-            inner: Inner {
-                next_token: AtomicU64::new(1),
-                waits: Mutex::new(HashMap::default()),
-                ready: Mutex::new(Vec::new()),
-                cvar: Condvar::new(),
-            },
-        }
+        Self { inner: Inner::new(Box::new(OsPoller)) }
     }
 }
 
@@ -875,5 +969,275 @@ mod tests {
             .expect("token already ready");
         drop(handle);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Deterministic readiness tests: a scripted [`Poller`] stands in for the
+/// OS, so each case says exactly what the poll reports and what happens
+/// while it is outstanding.
+#[cfg(test)]
+mod fake_poller_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::{OnceLock, Weak};
+
+    type Set<'a> = &'a [(WaitToken, WaitHandle, Interest)];
+    /// One scripted poll: may act on the reactor (the poll is outstanding
+    /// then), returns the indices of the set it reports ready.
+    type Step = Box<dyn FnOnce(&IoReactor, Set) -> Vec<usize> + Send>;
+
+    #[derive(Default)]
+    struct Script {
+        steps: Mutex<VecDeque<Step>>,
+        /// Each poll: the tokens it was given and its timeout.
+        calls: Mutex<Vec<(Vec<WaitToken>, i32)>>,
+        owner: OnceLock<Weak<IoReactor>>,
+    }
+
+    impl Script {
+        fn push(&self, step: Step) {
+            self.steps.lock().unwrap().push_back(step);
+        }
+
+        fn calls(&self) -> Vec<(Vec<WaitToken>, i32)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    struct FakePoller(Arc<Script>);
+
+    impl Poller for FakePoller {
+        fn poll(&self, set: Set, timeout_ms: i32) -> Vec<usize> {
+            let tokens = set.iter().map(|(t, _, _)| *t).collect();
+            self.0.calls.lock().unwrap().push((tokens, timeout_ms));
+            let step = self.0.steps.lock().unwrap().pop_front();
+            let Some(step) = step else { return Vec::new() };
+            let io = self.0.owner.get().and_then(Weak::upgrade).expect("reactor alive");
+            step(&io, set)
+        }
+    }
+
+    fn fake() -> (Arc<IoReactor>, Arc<Script>) {
+        let script = Arc::new(Script::default());
+        let io = IoReactor::with_poller(Box::new(FakePoller(Arc::clone(&script))));
+        assert!(script.owner.set(Arc::downgrade(&io)).is_ok(), "owner set once");
+        (io, script)
+    }
+
+    /// A descriptor number; the fake poller never touches it.
+    fn h(n: i64) -> WaitHandle {
+        WaitHandle::from_raw_number(n).expect("descriptor")
+    }
+
+    /// Report `tokens` ready, if the poll was given them.
+    fn fire(tokens: Vec<WaitToken>) -> Step {
+        Box::new(move |_, set: Set| {
+            (0..set.len()).filter(|&i| tokens.contains(&set[i].0)).collect()
+        })
+    }
+
+    /// Run `action` while the poll is outstanding, then report `tokens`.
+    fn during(action: impl FnOnce(&IoReactor) + Send + 'static, tokens: Vec<WaitToken>) -> Step {
+        Box::new(move |io: &IoReactor, set: Set| {
+            action(io);
+            fire(tokens)(io, set)
+        })
+    }
+
+    /// Report every waiter on `handle` in the set, whatever its token.
+    fn fire_handle(handle: WaitHandle) -> Step {
+        Box::new(move |_, set: Set| (0..set.len()).filter(|&i| set[i].1 == handle).collect())
+    }
+
+    #[test]
+    fn readiness_is_delivered_exactly_once() {
+        let (io, script) = fake();
+        let a = io.register_wait(h(5), Interest::Readable);
+        script.push(fire(vec![a]));
+        assert_eq!(io.poll_once(None), 1);
+        // A delivered-but-untaken waiter is not polled or counted again.
+        assert_eq!(io.poll_once(None), 0);
+        assert_eq!(script.calls().len(), 1, "a ready waiter is not polled again");
+        assert_eq!(io.take_ready(), vec![a]);
+        assert!(io.take_ready().is_empty());
+        assert_eq!(io.wait_token(a, Some(Duration::ZERO)), Err(IoErrorTag::Other));
+        assert!(!io.has_waiters());
+    }
+
+    #[test]
+    fn wait_token_consumes_readiness_once() {
+        let (io, script) = fake();
+        let a = io.register_wait(h(5), Interest::Writable);
+        script.push(fire(vec![a]));
+        assert_eq!(io.poll_once(None), 1);
+        assert_eq!(io.wait_token(a, Some(Duration::ZERO)), Ok(()));
+        assert!(io.take_ready().is_empty(), "wait_token took it");
+        assert_eq!(io.wait_token(a, Some(Duration::ZERO)), Err(IoErrorTag::Other));
+    }
+
+    #[test]
+    fn cancel_while_poll_outstanding_delivers_nothing() {
+        let (io, script) = fake();
+        let a = io.register_wait(h(5), Interest::Readable);
+        let b = io.register_wait(h(6), Interest::Readable);
+        script.push(during(move |io| io.cancel_wait(a), vec![a, b]));
+        assert_eq!(io.poll_once(None), 1, "only the live waiter counts");
+        assert_eq!(io.take_ready(), vec![b]);
+        assert!(!io.has_waiters());
+        assert_eq!(io.wait_any(Some(Duration::from_millis(5))), 0);
+    }
+
+    #[test]
+    fn close_while_poll_outstanding_delivers_nothing() {
+        let (io, script) = fake();
+        let a = io.register_wait(h(5), Interest::Readable);
+        let w = io.register_wait(h(5), Interest::Writable);
+        let c = io.register_wait(h(6), Interest::Readable);
+        script.push(during(|io| io.cancel_waits_for(h(5)), vec![a, w, c]));
+        assert_eq!(io.poll_once(None), 1);
+        assert_eq!(io.take_ready(), vec![c]);
+        assert_eq!(io.wait_token(a, Some(Duration::ZERO)), Err(IoErrorTag::Other));
+        assert_eq!(io.wait_token(w, Some(Duration::ZERO)), Err(IoErrorTag::Other));
+    }
+
+    /// Close descriptor 5 and open a new one with the same number while
+    /// the poll that saw the old one is outstanding: the old readiness must
+    /// not wake the new waiter, and the new waiter's own readiness arrives.
+    #[test]
+    fn reused_descriptor_does_not_take_stale_readiness() {
+        let (io, script) = fake();
+        let old = io.register_wait(h(5), Interest::Readable);
+        let new = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&new);
+        script.push(during(
+            move |io| {
+                io.cancel_waits_for(h(5));
+                *slot.lock().unwrap() = Some(io.register_wait(h(5), Interest::Readable));
+            },
+            vec![old],
+        ));
+        assert_eq!(io.poll_once(None), 0);
+        let new = new.lock().unwrap().expect("registered");
+        assert_ne!(new, old, "a fresh token for each registration");
+        assert!(io.take_ready().is_empty());
+        assert_eq!(io.wait_token(new, Some(Duration::ZERO)), Err(IoErrorTag::TimedOut));
+        // wait_token's timeout cancelled it: register again, then the new
+        // descriptor's own readiness is delivered.
+        let again = io.register_wait(h(5), Interest::Readable);
+        script.push(fire_handle(h(5)));
+        assert_eq!(io.poll_once(None), 1);
+        assert_eq!(io.take_ready(), vec![again]);
+    }
+
+    /// A task parked on descriptor 5 is woken some other way (a timer),
+    /// then parks again on the same descriptor while the poll that saw its
+    /// first wait is outstanding: the stale report is dropped.
+    #[test]
+    fn re_parked_task_does_not_take_stale_readiness() {
+        let (io, script) = fake();
+        let first = io.register_wait(h(5), Interest::Readable);
+        let second = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&second);
+        script.push(during(
+            move |io| {
+                io.cancel_wait(first);
+                *slot.lock().unwrap() = Some(io.register_wait(h(5), Interest::Readable));
+            },
+            vec![first],
+        ));
+        assert_eq!(io.poll_once(None), 0);
+        let second = second.lock().unwrap().expect("registered");
+        assert_ne!(second, first);
+        assert!(io.take_ready().is_empty());
+        assert!(io.has_waiters(), "the re-parked wait stays armed");
+        // Its own readiness still arrives, once.
+        script.push(fire(vec![second]));
+        assert_eq!(io.poll_once(None), 1);
+        assert_eq!(io.take_ready(), vec![second]);
+        assert!(io.take_ready().is_empty());
+    }
+
+    #[test]
+    fn cancel_after_ready_drops_the_buffered_readiness() {
+        for by_handle in [false, true] {
+            let (io, script) = fake();
+            let a = io.register_wait(h(5), Interest::Readable);
+            let b = io.register_wait(h(6), Interest::Readable);
+            script.push(fire(vec![a]));
+            assert_eq!(io.poll_once(None), 1);
+            if by_handle {
+                io.cancel_waits_for(h(5));
+            } else {
+                io.cancel_wait(a);
+            }
+            assert_eq!(io.wait_any(Some(Duration::from_millis(5))), 0, "by_handle={by_handle}");
+            assert!(io.take_ready().is_empty());
+            // The other waiter's later readiness still arrives.
+            script.push(fire(vec![b]));
+            assert_eq!(io.wait_any(Some(Duration::from_secs(5))), 1);
+            assert_eq!(io.take_ready(), vec![b]);
+        }
+    }
+
+    #[test]
+    fn take_ready_keeps_readiness_order_across_polls() {
+        let (io, script) = fake();
+        let a = io.register_wait(h(5), Interest::Readable);
+        let b = io.register_wait(h(6), Interest::Readable);
+        script.push(fire(vec![b]));
+        script.push(fire(vec![a]));
+        assert_eq!(io.poll_once(None), 1);
+        assert_eq!(io.poll_once(None), 1);
+        assert_eq!(io.take_ready(), vec![b, a]);
+    }
+
+    #[test]
+    fn wait_token_returns_other_when_cancelled_mid_wait() {
+        let (io, script) = fake();
+        let a = io.register_wait(h(5), Interest::Readable);
+        script.push(during(move |io| io.cancel_wait(a), vec![a]));
+        assert_eq!(io.wait_token(a, None), Err(IoErrorTag::Other));
+        assert!(io.take_ready().is_empty());
+    }
+
+    /// Past the table's first rows: it grows, tokens and the ready order
+    /// survive, and freed rows are reused.
+    #[test]
+    fn table_growth_keeps_tokens_and_ready_order() {
+        let (io, script) = fake();
+        let early: Vec<_> = (0..10).map(|n| io.register_wait(h(n), Interest::Readable)).collect();
+        script.push(fire(vec![early[7], early[2]]));
+        assert_eq!(io.poll_once(None), 2);
+        let late: Vec<_> = (10..50).map(|n| io.register_wait(h(n), Interest::Writable)).collect();
+        assert!(late.iter().chain(&early).all(|t| io.has_wait(*t)));
+        script.push(fire(vec![late[39], early[0]]));
+        assert_eq!(io.poll_once(None), 2);
+        // Within one poll, reports come in table order.
+        assert_eq!(io.take_ready(), vec![early[2], early[7], early[0], late[39]]);
+        io.cancel_waits_for(h(20));
+        assert!(!io.has_wait(late[10]));
+        let again = io.register_wait(h(20), Interest::Readable);
+        assert!(!early.contains(&again) && !late.contains(&again), "tokens are never reused");
+    }
+
+    /// `poll_once(None)` only looks; `wait_any(None)` keeps polling until
+    /// something is ready.
+    #[test]
+    fn poll_once_none_looks_and_wait_any_none_blocks() {
+        let (io, script) = fake();
+        let a = io.register_wait(h(5), Interest::Readable);
+        assert_eq!(io.poll_once(None), 0);
+        assert_eq!(io.poll_once(Some(Duration::from_millis(30))), 0);
+        let timeouts: Vec<i32> = script.calls().iter().map(|c| c.1).collect();
+        assert_eq!(timeouts, vec![0, 30]);
+        script.push(fire(vec![]));
+        script.push(fire(vec![]));
+        script.push(fire(vec![a]));
+        assert_eq!(io.wait_any(None), 1);
+        let calls = script.calls();
+        assert_eq!(calls.len(), 5, "wait_any(None) polled until ready");
+        assert!(calls[2..].iter().all(|c| c.1 == 50), "{calls:?}");
+        assert_eq!(io.take_ready(), vec![a]);
+        assert_eq!(io.wait_any(None), 0, "nothing registered: returns at once");
     }
 }

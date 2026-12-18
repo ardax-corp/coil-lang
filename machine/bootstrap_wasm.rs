@@ -22,13 +22,15 @@ fn bootstrap_symbols() -> impl Iterator<Item = String> {
     crate::bootstrap_hooks()
         .map(|name| format!("coil_bootstrap_{}", name.strip_prefix("mem::slab::").unwrap()))
         .chain(PRIVATE_PLANS.map(|(_, symbol)| format!("coil_bootstrap_{symbol}")))
+        .chain(IO_REACTOR_HOOKS.map(|name| format!("coil_bootstrap_io_reactor_{name}")))
 }
 
-pub fn emit(hooks: &[&MirFunc], plans: &[&MirFunc], out: &std::path::Path) {
+pub fn emit(hooks: &[&MirFunc], plans: &[&MirFunc], io_reactor: &[&MirFunc], out: &std::path::Path) {
     assert_eq!(hooks.len(), crate::bootstrap_hooks().count());
     assert_eq!(plans.len(), PRIVATE_PLANS.len());
-    let funcs = hooks.iter().chain(plans).copied();
-    let count = hooks.len() + plans.len();
+    assert_eq!(io_reactor.len(), IO_REACTOR_HOOKS.len());
+    let funcs = hooks.iter().chain(plans).chain(io_reactor).copied();
+    let count = hooks.len() + plans.len() + io_reactor.len();
     let mut obj = b"\0asm\x01\0\0\0".to_vec();
     // Import (ctx, id, a, b, c, atomic) and hook (ctx, a, b).
     section(
