@@ -20,7 +20,7 @@ the slot to the free list; chunks stay mapped, so stale lookups stay defined.
 On Unix, `Heap::release_chunks_if_due` can return pages of empty chunks
 with `madvise(MADV_DONTNEED)` while keeping the address range mapped.
 See [memory.md](memory.md) for the thresholds and
-[the slab implementation](../../machine/src/memory/slab.rs) for reuse.
+[the slab implementation](../../machine/src/memory/slab/mod.rs) for reuse.
 Payload `Vec`s (array
 elements, interned string bytes) stay ordinary Rust allocs in this cut.
 Typed class instances use dense slots

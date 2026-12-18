@@ -49,6 +49,18 @@ use machine::native::{
     NativeEntry, NativeEntryFn, NativeSite, NO_SITE, TRAP_DIV_ZERO, TRAP_HELPER, TRAP_OVERFLOW, TRAP_SHIFT, TRAP_STACK,
 };
 
+// Probing creates representative objects. All lowering workers use
+// the same layout for this build, so probe once per compiler process.
+fn array_slots() -> machine::native::ArraySlots {
+    static SLOTS: std::sync::OnceLock<machine::native::ArraySlots> = std::sync::OnceLock::new();
+    *SLOTS.get_or_init(machine::native::array_slots)
+}
+
+fn product_slots() -> machine::native::ProductSlots {
+    static SLOTS: std::sync::OnceLock<machine::native::ProductSlots> = std::sync::OnceLock::new();
+    *SLOTS.get_or_init(machine::native::product_slots)
+}
+
 /// `NativeCtx::gc_epoch` before a call in which code may run
 /// ([`Lower::epoch_mark`]).
 struct Epoch(cranelift_codegen::ir::Value);
@@ -154,6 +166,34 @@ pub fn jit_keeping_image(bodies: &[NativeBody], body_ids: &StdHashMap<String, u3
     jit_with(bodies, body_ids, &[], true, None).map(|(p, _)| p)
 }
 
+/// The strategy's runtime entries for an engine that interprets `bodies`
+/// (`--engine mir`, `coil debug`; `docs/internals/memory-in-coil.md`, step
+/// 7c): the pseudo entries [`jit`] gives a program
+/// (`machine::native::STRATEGY_ALLOC_PC`), compiled from the program's own
+/// hooks, so the runtime takes its young slots from the same Coil code as
+/// under native code. Append them onto the interpreter's entries. Each
+/// distinct set of compiled hook bodies, including folded allocator fields,
+/// keeps its own entries for the life of the process. Empty on failure.
+pub fn strategy_entries(bodies: &[NativeBody]) -> Vec<NativeEntry> {
+    static ENTRIES: std::sync::Mutex<Vec<(Vec<u8>, Vec<NativeEntry>)>> = std::sync::Mutex::new(Vec::new());
+    let hooks: Vec<NativeBody> = bodies.iter().filter(|b| compiler::macros::is_memory_hook(&b.name)).cloned().collect();
+    // Two classes can select the same policy with different bodies or
+    // folded settings. Never reuse their executable code by name alone.
+    let key = compiler::native_mir::archive::encode(&hooks, &Default::default(), &[]);
+    let mut entries = ENTRIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, entry)) = entries.iter().find(|(k, _)| *k == key) {
+        return entry.clone();
+    }
+    let entry = jit_with(&hooks, &StdHashMap::new(), &[], false, None).ok().map(|(program, _)| {
+        let entry = program.entries.into_iter().filter(|e| machine::native::STRATEGY_PCS.contains(&e.pc)).collect::<Vec<_>>();
+        // Its code runs for the rest of the process.
+        std::mem::forget(program.keep);
+        entry
+    }).unwrap_or_default();
+    entries.push((key, entry.clone()));
+    entry
+}
+
 /// [`jit`] with C entries for `exports`: each one's name and address. With
 /// `debug`, the code's DWARF goes to a debugger ([`gdb_jit`]).
 fn jit_with(
@@ -181,11 +221,11 @@ fn jit_with(
 /// and the C entry of each of its `exports`, by name. The code's function
 /// names and source lines (from `debug`) go to a debugger for as long as the
 /// code lives (phase 6).
-pub fn jit_loaded(section: &[u8], exports: &[common::ExportedFn], debug: &common::ProgramDebug) -> Result<machine::embed::LoadedCode, String> {
+pub fn jit_loaded(section: &[u8], memory: common::MemoryStrategy, exports: &[common::ExportedFn], debug: &common::ProgramDebug) -> Result<machine::embed::LoadedCode, String> {
     if section.is_empty() {
-        return Err("the archive carries no native MIR".to_string());
+        return Err("the archive carries no native MIR, rebuild it".to_string());
     }
-    let (bodies, pcs) = section::decode(section)?;
+    let (bodies, pcs) = compiler::native_mir::archive::decode_executable(section, memory)?;
     let (program, entries) = jit_with(&bodies, &pcs, exports, false, Some(debug))?;
     if let Some((name, why)) = program.refused.first() {
         return Err(format!("`{name}` cannot compile to native code: {why}"));
@@ -196,11 +236,11 @@ pub fn jit_loaded(section: &[u8], exports: &[common::ExportedFn], debug: &common
 
 /// JIT an archive's native MIR section for the coming run, for a host with
 /// no runtime to run what does not compile: every body must.
-pub fn install_section(bytes: &[u8]) -> Result<(), String> {
+pub fn install_section(bytes: &[u8], memory: common::MemoryStrategy) -> Result<(), String> {
     if bytes.is_empty() {
         return Err("the program carries no native MIR; build it again with `coil package`".to_string());
     }
-    let (bodies, pcs) = section::decode(bytes)?;
+    let (bodies, pcs) = compiler::native_mir::archive::decode_executable(bytes, memory)?;
     let program = jit(&bodies, &pcs)?;
     if let Some((name, why)) = program.refused.first() {
         return Err(format!("`{name}` cannot compile to native code: {why}"));
@@ -293,6 +333,17 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             let off = std::mem::offset_of!(machine::native::AotEntry, twin);
             bytes[at + off..at + off + 4].copy_from_slice(&twin.to_le_bytes());
             relocs.push((at + std::mem::offset_of!(machine::native::AotEntry, entry), ids.entry[&i]));
+        }
+        // Runtime hooks have reserved pcs and no ordinary body.
+        for (pc, id) in machine::native::STRATEGY_PCS.into_iter().zip(&ids.strategy_ids) {
+            let Some(id) = id.get() else { continue };
+            let at = bytes.len();
+            bytes.resize(at + ENTRY_BYTES, 0);
+            bytes[at..at + 4].copy_from_slice(&pc.to_le_bytes());
+            bytes[at + 4..at + 6].copy_from_slice(&2u16.to_le_bytes());
+            bytes[at + 6..at + 8].copy_from_slice(&2u16.to_le_bytes());
+            bytes[at + 8] = 1;
+            relocs.push((at + std::mem::offset_of!(machine::native::AotEntry, entry), id));
         }
         let count = bytes.len() / ENTRY_BYTES;
         if bytes.is_empty() {
@@ -650,7 +701,9 @@ pub fn uses_ffi(bodies: &[NativeBody]) -> bool {
 /// The host-native groups (by number) `bodies` call, with the core ones, in order.
 pub fn used_host_groups(bodies: &[NativeBody]) -> Vec<usize> {
     let mut groups: std::collections::BTreeSet<usize> = machine::core_host_groups().into_iter().collect();
-    for inst in bodies.iter().flat_map(|b| b.mir.blocks.iter().flat_map(|b| &b.insts)) {
+    // The counting hooks' natives are emitted in place, never called.
+    let called = bodies.iter().filter(|b| !compiler::macros::is_memory_hook(&b.name));
+    for inst in called.flat_map(|b| b.mir.blocks.iter().flat_map(|b| &b.insts)) {
         if let MirInst::HostInvoke { native_id, .. } = inst
             && let Some(g) = machine::host_group_of(usize::from(*native_id))
         {
@@ -888,11 +941,16 @@ fn jit_once(
     debug: Option<&common::ProgramDebug>,
 ) -> Result<Attempt, String> {
     let mut plan = plan_without(bodies, excluded, body_ids);
+    // The extended call record is private to this JIT and runtime.
+    // Never bake it into an image, object file or embedded export.
+    plan.wait_records = !keep_image && exports.is_empty() && debug.is_none();
     // As for an AOT library: the host may call an export from inside any C
     // call Coil makes.
     plan.ffi_callbacks |= !exports.is_empty();
     let refused = plan.refused.clone();
-    if plan.compile.is_empty() {
+    // With no body to compile, the strategy's entries still compile when
+    // the program carries its hooks ([`strategy_entries`]).
+    if plan.compile.is_empty() && !bodies.iter().any(|b| compiler::macros::is_memory_hook(&b.name)) {
         let program = NativeProgram { entries: Vec::new(), compiled: Vec::new(), refused, sites: Vec::new(), image: None, keep: Arc::new(()) };
         return Ok(Attempt::Done(program, Vec::new()));
     }
@@ -935,6 +993,12 @@ fn jit_once(
         entries.push(native);
         entry_funcs.push(image::Entry { func: ids.entry[&i], entry: native });
     }
+    for (pc, id) in machine::native::STRATEGY_PCS.into_iter().zip(&ids.strategy_ids) {
+        let Some(id) = id.get() else { continue };
+        let native = strategy_pseudo_entry(pc, module.get_finalized_function(id));
+        entries.push(native);
+        entry_funcs.push(image::Entry { func: id, entry: native });
+    }
     // A program with refused bodies does not run on native code alone.
     let image = recorder.filter(|_| refused.is_empty()).and_then(|recorder| {
         image::encode(image::Parts { module: &module, reserve, recorder, entries: &entry_funcs, sites: &sites, compiled: &compiled })
@@ -973,6 +1037,12 @@ fn twin_of(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, plan: &Pla
 /// more than they take (it is committed as used), within a 32-bit offset.
 fn jit_reserve(bodies: &[NativeBody], plan: &Plan) -> usize {
     const BYTES_PER_OP: usize = 4096;
+    // A strategy's hooks alone ([`strategy_entry`]) compile to a few pages,
+    // and stay reserved for the rest of the process: a reservation sized
+    // like a program's would cost each strategy 256 MiB of address space.
+    if plan.compile.iter().all(|&i| compiler::macros::is_memory_hook(&bodies[i].name)) {
+        return 8 << 20;
+    }
     let ops: usize = plan.compile.iter().map(|&i| bodies[i].mir.blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>()).sum();
     (ops.saturating_mul(BYTES_PER_OP)).clamp(64 << 20, 1 << 30)
 }
@@ -981,6 +1051,7 @@ fn jit_reserve(bodies: &[NativeBody], plan: &Plan) -> usize {
 // Which bodies compile
 
 struct Plan {
+    wait_records: bool,
     /// Indices into `bodies` that compile.
     compile: Vec<usize>,
     by_label: HashMap<Label, usize>,
@@ -1032,6 +1103,32 @@ struct Plan {
     /// those to the runtime's atomic ones, and the object test takes words
     /// in the published heaps' span too. Without one neither test is made.
     shares: bool,
+    /// The counting hooks written in Coil (`mem_rc::retain`, `release`,
+    /// `alloc`; memory strategies step 3): each count change of a word
+    /// that is an object or null, and each young object native code makes,
+    /// is their body emitted in place ([`Lower::emit_hook`]); `last`, a
+    /// last owner's release, is compiled once as `coil_rc_last`
+    /// ([`define_rc_last`]).
+    /// The program carries them; bodies that carry none (a hand-built
+    /// test's) take [`embedded_hooks`].
+    hooks: [MirFunc; 5],
+    stack_hooks: [Option<MirFunc>; 2],
+    slab_hooks: [Option<MirFunc>; compiler::macros::SLAB_HOOKS.len()],
+    /// The count of an object native code makes in place, before a frame
+    /// counts it: zero, or the immortal count under a strategy that counts
+    /// only resource objects (the arena), which native code never makes in
+    /// place.
+    born_count: u32,
+    /// Whether an object native code makes in place is the tracing
+    /// collector's (memory strategies step 5a): born with the traced mark
+    /// of its header as well as the immortal count.
+    born_traced: bool,
+    /// An arena region's `alloc` hook (`mem_region::alloc`, memory
+    /// strategies step 4c), for the allocations a region of a counting
+    /// program makes ([`MirFunc::region_allocs`]): bumped into the region's
+    /// chunks, born immortal. `None` in a program with no region, or under
+    /// the arena.
+    region_alloc: Option<MirFunc>,
 }
 
 /// What [`define_all`] made: the declared ids, the bodies defined, the
@@ -1057,7 +1154,8 @@ fn define_all<M: Module>(
     if let Some(cb) = &ids.cb {
         define_callbacks(module, cb, recorder.as_deref_mut())?;
     }
-    define_rc_last(module, &ids, recorder.as_deref_mut())?;
+    define_rc_last(module, &ids, plan, recorder.as_deref_mut())?;
+    define_strategy_entries(module, &ids, plan, recorder.as_deref_mut())?;
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
@@ -1174,67 +1272,71 @@ fn define_all<M: Module>(
     Ok(Ok((ids, defined, sites)))
 }
 
-/// Arrays made before a loop (the blocks of a natural loop of an edge back
-/// in block order) that the loop reads, writes or measures. Their views are taken
-/// where they are defined, not lazily at their first access: a lazy view
-/// is tested for "not taken yet" at every access, and in a loop that test
-/// and its view variables run every iteration (#3115).
-fn indexed_in_loop(f: &MirFunc) -> HashSet<ValueId> {
-    let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    let mut out = HashSet::default();
-    for (i, blk) in f.blocks.iter().enumerate() {
-        for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
-            let body = loop_body(f, t, blk.id);
-            let insts = || f.blocks.iter().filter(|b| body.contains(&b.id)).flat_map(|b| &b.insts);
-            // An array made in the loop takes its view where it is made,
-            // in the loop, either way: it stays lazy.
-            let made: HashSet<ValueId> = insts().map(|inst| inst.dest()).collect();
-            out.extend(insts().filter_map(|inst| match inst {
-                MirInst::Index { array, .. }
-                | MirInst::ArrayLen { array, .. }
-                | MirInst::CowIndex { array, .. }
-                | MirInst::StoreIndex { array, .. } => Some(*array).filter(|a| !made.contains(a)),
-                _ => None,
-            }));
-        }
-    }
-    out
+/// Native loop heuristics use edges back in block order. MIR block ids
+/// are their positions in the body, including after relayout.
+fn back_edges(preds: &[Vec<BlockId>]) -> impl Iterator<Item = (BlockId, BlockId)> + '_ {
+    preds.iter().enumerate().flat_map(|(i, sources)| {
+        let header = BlockId(i as u32);
+        sources.iter().copied().filter(move |&src| src >= header).map(move |src| (header, src))
+    })
 }
 
-/// The blocks `blk` may jump to.
-fn block_targets(blk: &compiler::native_mir::MirBlock) -> Vec<BlockId> {
-    match &blk.term {
-        Some(Terminator::Jump { dest }) => vec![*dest],
-        Some(Terminator::Br { taken, not_taken, .. }) | Some(Terminator::JumpIfMatch { taken, not_taken, .. }) => vec![*taken, *not_taken],
-        _ => Vec::new(),
+/// Walk each back edge once for view placement, GC polls and loop membership.
+/// A header with several latches needs the union for entry refills, but an
+/// array can be invariant on just one latch's path (#3115).
+#[derive(Default)]
+struct LoopFacts {
+    blocks: HashSet<BlockId>,
+    gc_headers: HashSet<BlockId>,
+    indexed: HashSet<ValueId>,
+    refills: LoopRefills,
+}
+
+fn loop_facts(f: &MirFunc, preds: &[Vec<BlockId>], gc: bool, views: bool) -> LoopFacts {
+    let mut facts = LoopFacts::default();
+    for (header, src) in back_edges(preds) {
+        let body = loop_body(preds, header, src);
+        facts.blocks.extend(body.iter().copied());
+        if gc && loop_allocates(f, &body) {
+            facts.gc_headers.insert(header);
+        }
+        if views {
+            facts.indexed.extend(external_arrays(f, &body));
+            facts.refills.entry(header).or_default().0.extend(body);
+        }
     }
+    facts
+}
+
+/// Arrays made outside `body` that it reads, writes or measures.
+fn external_arrays<'a>(f: &'a MirFunc, body: &'a HashSet<BlockId>) -> impl Iterator<Item = ValueId> + 'a {
+    let insts = move || body.iter().flat_map(move |&id| &f.block(id).insts);
+    let made: HashSet<ValueId> = insts().map(MirInst::dest).collect();
+    insts().filter_map(move |inst| match inst {
+        MirInst::Index { array, .. } | MirInst::ArrayLen { array, .. } | MirInst::CowIndex { array, .. } | MirInst::StoreIndex { array, .. } => {
+            Some(*array).filter(|a| !made.contains(a))
+        }
+        _ => None,
+    })
 }
 
 /// The natural loop of the back edge `src` -> `header`: the blocks that
 /// reach `src` without passing `header`, and `header`.
-fn loop_body(f: &MirFunc, header: BlockId, src: BlockId) -> HashSet<BlockId> {
-    let mut preds: HashMap<BlockId, Vec<BlockId>> = HashMap::default();
-    for blk in &f.blocks {
-        for t in block_targets(blk) {
-            preds.entry(t).or_default().push(blk.id);
-        }
-    }
+fn loop_body(preds: &[Vec<BlockId>], header: BlockId, src: BlockId) -> HashSet<BlockId> {
     let mut body: HashSet<BlockId> = HashSet::from_iter([header]);
     let mut work = vec![src];
     while let Some(b) = work.pop() {
         if body.insert(b) {
-            work.extend(preds.get(&b).into_iter().flatten().copied());
+            work.extend(preds[b.index()].iter().copied());
         }
     }
     body
 }
 
-/// Whether the natural loop of the back edge `src` -> `header` (the
-/// blocks that reach `src` without passing `header`) has an op that may
-/// allocate, or a call (its callee may).
-fn loop_allocates(f: &MirFunc, header: BlockId, src: BlockId) -> bool {
-    let body = loop_body(f, header, src);
-    f.blocks.iter().filter(|b| body.contains(&b.id)).flat_map(|b| &b.insts).any(|inst| match inst {
+/// Only an allocation sets `gc_due`. A loop without one can wait for
+/// the next safepoint past it.
+fn loop_allocates(f: &MirFunc, body: &HashSet<BlockId>) -> bool {
+    body.iter().flat_map(|&id| &f.block(id).insts).any(|inst| match inst {
         // A byte read in place.
         MirInst::HostInvoke { native_id, .. } if *native_id == common::STRING_BYTE_AT_ID => false,
         // An `Atomic` or `SharedBuffer` op on the lock object's cells, in
@@ -1296,6 +1398,21 @@ fn fold_constant_branches(func: &mut cranelift_codegen::ir::Function) {
     }
 }
 
+/// Per-worker scratch for the two parameter cleanup passes. CLIF block
+/// numbers are local to a function, so reset every active slot on reuse.
+#[derive(Default)]
+struct ParamScratch {
+    incoming: Vec<Incoming>,
+    work: Vec<Block>,
+}
+
+#[derive(Default)]
+struct Incoming {
+    seen: bool,
+    fixed: bool,
+    edges: Vec<(cranelift_codegen::ir::Inst, usize)>,
+}
+
 /// Remove each block parameter that every reachable edge into its block
 /// passes the same value (or the parameter itself), naming that value
 /// instead; to a fixed point. Lowering's variables (a view's pointer and
@@ -1305,51 +1422,69 @@ fn fold_constant_branches(func: &mut cranelift_codegen::ir::Function) {
 /// it every trip. Cranelift's `remove_constant_phis` keeps a parameter whose
 /// one value is itself a parameter (a view taken on two paths in front of
 /// the loop).
-fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function) {
-    use cranelift_codegen::ir::{Block, BlockArg, Inst, InstructionData, Value};
+fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function, scratch: &mut ParamScratch) {
+    use cranelift_codegen::ir::{BlockArg, InstructionData, Value};
     let Some(entry) = func.layout.entry_block() else { return };
     // Reachable blocks, and the edges into each block: (branch, which
     // destination). A block any other kind of branch reaches keeps its
     // parameters.
-    let mut seen: HashSet<Block> = HashSet::from_iter([entry]);
-    let mut work = vec![entry];
-    let mut edges: HashMap<Block, Vec<(Inst, usize)>> = HashMap::default();
-    let mut fixed: HashSet<Block> = HashSet::from_iter([entry]);
+    let ParamScratch { incoming, work } = scratch;
+    let n = func.dfg.num_blocks();
+    if incoming.len() < n {
+        incoming.resize_with(n, Incoming::default);
+    }
+    let incoming = &mut incoming[..n];
+    for slot in incoming.iter_mut() {
+        slot.seen = false;
+        slot.fixed = false;
+        slot.edges.clear();
+    }
+    let start = &mut incoming[entry.as_u32() as usize];
+    start.fixed = true;
+    start.seen = true;
+    work.clear();
+    work.push(entry);
     while let Some(b) = work.pop() {
         let Some(inst) = func.layout.last_inst(b) else { continue };
         let simple = matches!(func.dfg.insts[inst], InstructionData::Jump { .. } | InstructionData::Brif { .. });
         for (ix, dest) in func.dfg.insts[inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables).iter().enumerate() {
             let to = dest.block(&func.dfg.value_lists);
-            if simple {
-                edges.entry(to).or_default().push((inst, ix));
-            } else {
-                fixed.insert(to);
+            let slot = &mut incoming[to.as_u32() as usize];
+            if !simple {
+                slot.fixed = true;
+            } else if func.dfg.num_block_params(to) != 0 {
+                slot.edges.push((inst, ix));
             }
-            if seen.insert(to) {
+            if !slot.seen {
+                slot.seen = true;
                 work.push(to);
             }
         }
     }
     // Unreachable blocks go first: their branches would keep the
     // arguments of a removed parameter.
-    let dead: Vec<Block> = func.layout.blocks().filter(|b| !seen.contains(b)).collect();
-    for b in dead {
+    work.extend(func.layout.blocks().filter(|b| !incoming[b.as_u32() as usize].seen));
+    for b in work.drain(..) {
         while let Some(inst) = func.layout.first_inst(b) {
             func.layout.remove_inst(inst);
         }
         func.layout.remove_block(b);
     }
+    for (i, slot) in incoming.iter().enumerate() {
+        if !slot.fixed && !slot.edges.is_empty() {
+            work.push(Block::from_u32(i as u32));
+        }
+    }
     loop {
         let mut changed = false;
-        let mut blocks: Vec<Block> = edges.keys().copied().filter(|b| !fixed.contains(b)).collect();
-        blocks.sort_unstable();
-        for b in blocks {
+        for &b in work.iter() {
+            let edges = &incoming[b.as_u32() as usize].edges;
             let mut num = 0;
             while num < func.dfg.num_block_params(b) {
                 let param = func.dfg.block_params(b)[num];
                 let mut one: Option<Value> = None;
                 let mut trivial = true;
-                for &(inst, ix) in &edges[&b] {
+                for &(inst, ix) in edges {
                     let dest = func.dfg.insts[inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)[ix];
                     match dest.args(&func.dfg.value_lists).nth(num) {
                         Some(BlockArg::Value(v)) => {
@@ -1372,7 +1507,7 @@ fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function) {
                     num += 1;
                     continue;
                 };
-                for &(inst, ix) in &edges[&b] {
+                for &(inst, ix) in edges {
                     let mut call = match &func.dfg.insts[inst] {
                         InstructionData::Jump { destination, .. } => *destination,
                         InstructionData::Brif { blocks, .. } => blocks[ix],
@@ -1577,8 +1712,6 @@ fn rotate_loops(func: &mut cranelift_codegen::ir::Function) -> bool {
 enum GuardStep {
     /// An element access a guard can check: array, index and view kind.
     Access(ValueId, ValueId, GuardView),
-    /// A byte load of this array: it has no word view.
-    Bytes(ValueId),
     /// An op that leaves every array where it is.
     Plain,
     /// Anything else: it may move or resize an array.
@@ -1589,7 +1722,7 @@ fn guard_step(f: &MirFunc, singles: &SingleValues, inst: &MirInst) -> GuardStep 
     match inst {
         MirInst::Index { dest, array, index, .. } => {
             if f.byte_loads.contains(dest) {
-                GuardStep::Bytes(*array)
+                GuardStep::Access(*array, *index, GuardView::Bytes)
             } else if singles.loads.contains_key(dest) && ty_of(f, *dest) == MirTy::F64 {
                 GuardStep::Access(*array, *index, GuardView::Singles)
             } else {
@@ -1689,7 +1822,6 @@ fn rmw_segments(f: &MirFunc, blk: &compiler::native_mir::MirBlock, singles: &Sin
                     break;
                 }
                 GuardStep::Access(..) | GuardStep::Plain => {}
-                GuardStep::Bytes(a) if a != array => {}
                 _ => break,
             }
         }
@@ -1707,14 +1839,14 @@ fn rmw_segments(f: &MirFunc, blk: &compiler::native_mir::MirBlock, singles: &Sin
 /// A compiled function; or the body that did not compile.
 type Done = Result<image::Func, (usize, String)>;
 
-fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_codegen::Context, job: Job) -> Done {
+fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_codegen::Context, scratch: &mut ParamScratch, job: Job) -> Done {
     ctx.clear();
     ctx.func = job.func;
     let mut plane = cranelift_codegen::control::ControlPlane::default();
     fold_constant_branches(&mut ctx.func);
-    remove_trivial_params(&mut ctx.func);
+    remove_trivial_params(&mut ctx.func, scratch);
     if rotate_loops(&mut ctx.func) {
-        remove_trivial_params(&mut ctx.func);
+        remove_trivial_params(&mut ctx.func, scratch);
     }
     if let Err(e) = ctx.compile(isa, &mut plane) {
         return Err((job.owner, format!("cranelift{}: {:?}", job.part, e.inner)));
@@ -1776,8 +1908,9 @@ fn compile_while<R>(isa: &dyn cranelift_codegen::isa::TargetIsa, threads: usize,
     use std::sync::{Mutex, PoisonError, mpsc};
     if threads == 1 {
         let mut ctx = cranelift_codegen::Context::new();
+        let mut scratch = ParamScratch::default();
         let mut done = Vec::new();
-        let out = produce(&mut |job| done.push(compile_job(isa, &mut ctx, job)));
+        let out = produce(&mut |job| done.push(compile_job(isa, &mut ctx, &mut scratch, job)));
         return (out, done);
     }
     let (tx, rx) = mpsc::channel::<(usize, Job)>();
@@ -1785,11 +1918,12 @@ fn compile_while<R>(isa: &dyn cranelift_codegen::isa::TargetIsa, threads: usize,
     let finished: Mutex<Vec<(usize, Done)>> = Mutex::new(Vec::new());
     let work = || {
         let mut ctx = cranelift_codegen::Context::new();
+        let mut scratch = ParamScratch::default();
         loop {
             // The lock is released before the job runs.
             let next = rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
             let Ok((at, job)) = next else { return };
-            let out = compile_job(isa, &mut ctx, job);
+            let out = compile_job(isa, &mut ctx, &mut scratch, job);
             finished.lock().unwrap_or_else(PoisonError::into_inner).push((at, out));
         }
     };
@@ -1934,12 +2068,66 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
         }));
     }
     let speculative = if handles_signals(bodies) { (0..bodies.len()).collect() } else { speculative_reach(bodies, &by_label) };
-    let mut compile: Vec<usize> = ok.into_keys().collect();
+    // The counting hooks ([`Plan::hooks`]) are emitted at each count
+    // change, never called.
+    let mut compile: Vec<usize> = ok.into_keys().filter(|&i| !compiler::macros::is_memory_hook(&bodies[i].name)).collect();
     compile.sort_unstable();
     let pins = pin_reach(bodies, &by_label);
     let ffi_callbacks = may_call_back(bodies);
     let shares = may_share(bodies);
-    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares }
+    let hook = |name: &str| bodies.iter().find(|b| b.name == name).map(|b| b.mir.clone());
+    // The program's strategy's hooks: the tracing collector's or the
+    // arena's when it carries them (both count only resource objects).
+    let (hooks, arena, born_traced) = match (
+        compiler::macros::MEM_GC_HOOKS.map(hook),
+        compiler::macros::MEM_ARENA_HOOKS.map(hook),
+        compiler::macros::MEM_RC_HOOKS.map(hook),
+    ) {
+        ([Some(retain), Some(release), Some(alloc), Some(last), Some(tree)], ..) => ([retain, release, alloc, last, tree], true, true),
+        (_, [Some(retain), Some(release), Some(alloc), Some(last), Some(tree)], _) => ([retain, release, alloc, last, tree], true, false),
+        (.., [Some(retain), Some(release), Some(alloc), Some(last), Some(tree)]) => ([retain, release, alloc, last, tree], false, false),
+        _ => (embedded_hooks().clone(), false, false),
+    };
+    // Under the arena the objects native code makes are born immortal: no
+    // count change touches them (memory strategies step 4a).
+    // Under the tracing collector they are also its own to free (step 5a).
+    let born_count = if arena { machine::COUNT_IMMORTAL } else { 0 };
+    // An arena region's `alloc` hook, for the allocations its code makes
+    // in it (step 4c): none under the arena, where every object is born
+    // immortal already.
+    let region_alloc = if arena { None } else { hook(compiler::macros::MEM_REGION_ALLOC) };
+    Plan { wait_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), born_count, born_traced, region_alloc }
+}
+
+/// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
+const RETAIN: usize = 0;
+/// [`Plan::hooks`]' decrement hook.
+const RELEASE: usize = 1;
+/// [`Plan::hooks`]' young allocation hook.
+const ALLOC: usize = 2;
+/// [`Plan::hooks`]' last owner's release, compiled out of line
+/// ([`define_rc_last`]).
+const LAST: usize = 3;
+/// [`Plan::hooks`]' young enum tree release, compiled out of line too.
+const TREE: usize = 4;
+
+/// The embedded counting hooks (`mem_rc`), compiled once, for bodies that
+/// carry none: a program's compile keeps them (memory strategies, step 3),
+/// a hand-built body has none.
+fn embedded_hooks() -> &'static [MirFunc; 5] {
+    static HOOKS: std::sync::OnceLock<[MirFunc; 5]> = std::sync::OnceLock::new();
+    HOOKS.get_or_init(|| {
+        let bodies = compiler::native_mir::without_native_capture(|| {
+            compiler::native_mir::start_native_capture();
+            let compiled = compiler::Pipeline::new().compile_src("fn main() {}");
+            let bodies = compiler::native_mir::take_native_capture();
+            compiled.map(|_| bodies)
+        })
+        .unwrap_or_else(|e| panic!("internal error: the embedded counting hooks do not compile: {e:?}"));
+        compiler::macros::MEM_RC_HOOKS.map(|name| {
+            bodies.iter().find(|b| b.name == name).unwrap_or_else(|| panic!("internal error: no `{name}` in the embedded hooks")).mir.clone()
+        })
+    })
 }
 
 /// With a `drop` in the program, the bodies that decrement a frame's word
@@ -2361,20 +2549,9 @@ fn drop_transfer(inst: &MirInst, viewed: &HashSet<ValueId>, lazy: &HashSet<Value
     }
 }
 
-/// The blocks of `f`'s loops (of each edge back in block order).
-fn loop_blocks(f: &MirFunc) -> HashSet<BlockId> {
-    let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    let mut out = HashSet::default();
-    for (i, blk) in f.blocks.iter().enumerate() {
-        for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
-            out.extend(loop_body(f, t, blk.id));
-        }
-    }
-    out
-}
-
 /// What [`Lower::lower_block`] reads of the body's lowering.
 struct BlockCx<'a> {
+    preds: &'a [Vec<BlockId>],
     headers: &'a HashSet<BlockId>,
     spins: &'a HashSet<BlockId>,
     dropped_in: &'a HashMap<BlockId, HashSet<ValueId>>,
@@ -2382,9 +2559,10 @@ struct BlockCx<'a> {
 }
 
 /// How a guarded access reaches its array ([`GuardLoop`]): through the
-/// word view (a store: a plain one) or the singles view.
+/// word view (a store: a plain one), byte view or singles view.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum GuardView {
+    Bytes,
     Words { store: bool },
     Singles,
 }
@@ -2525,16 +2703,16 @@ fn never_returns(f: &MirFunc, by_id: &HashMap<BlockId, &compiler::native_mir::Mi
 /// leaves on the other edge, `iv` a φ stepping by one, and whose blocks hold
 /// only ops that leave arrays where they are. `viewed` are the arrays
 /// with views.
-fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -> Vec<GuardLoop> {
+fn guard_loops(f: &MirFunc, preds: &[Vec<BlockId>], viewed: &HashSet<ValueId>, singles: &SingleValues) -> Vec<GuardLoop> {
     const MAX_COEF: i64 = 1 << 16;
     const MAX_OFF: i64 = 1 << 20;
     const MAX_TERMS: usize = 4;
-    let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
     let mut back: HashMap<BlockId, Vec<BlockId>> = HashMap::default();
-    for (i, blk) in f.blocks.iter().enumerate() {
-        for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
-            back.entry(t).or_default().push(blk.id);
-        }
+    for (header, src) in back_edges(preds) {
+        back.entry(header).or_default().push(src);
+    }
+    if back.is_empty() || viewed.is_empty() {
+        return Vec::new();
     }
     let mut def_block: HashMap<ValueId, BlockId> = HashMap::default();
     let mut defs: HashMap<ValueId, &MirInst> = HashMap::default();
@@ -2574,7 +2752,7 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
     let mut out = Vec::new();
     for (&header, srcs) in &back {
         let [latch] = srcs.as_slice() else { continue };
-        let body = loop_body(f, header, *latch);
+        let body = loop_body(preds, header, *latch);
         // Innermost: no other loop's header inside.
         if back.keys().any(|h| *h != header && body.contains(h)) || header == f.entry {
             continue;
@@ -2619,14 +2797,12 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
         let mut arrays: HashMap<ValueId, Seen> = HashMap::default();
         let mut bad: HashSet<ValueId> = HashSet::default();
         let mut fine = true;
+        let mut stores = false;
         for b in body.iter().map(|b| by_id[b]) {
             for inst in &b.insts {
+                stores |= matches!(inst, MirInst::StoreIndex { .. });
                 let access = match guard_step(f, singles, inst) {
                     GuardStep::Access(array, index, view) => Some((array, index, view)),
-                    GuardStep::Bytes(array) => {
-                        bad.insert(array);
-                        None
-                    }
                     GuardStep::Plain => None,
                     GuardStep::Other => {
                         fine = false;
@@ -2646,7 +2822,7 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
                 e.0 = match (e.0, view) {
                     (None, v) => Some(v),
                     (Some(GuardView::Words { store: a }), GuardView::Words { store: b }) => Some(GuardView::Words { store: a || b }),
-                    (Some(GuardView::Singles), GuardView::Singles) => Some(GuardView::Singles),
+                    (Some(a), b) if a == b => Some(a),
                     _ => {
                         bad.insert(array);
                         e.0
@@ -2667,6 +2843,11 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
         let mut terms: Vec<ValueId> = Vec::new();
         for (array, (view, cks, indexes, ops, read)) in arrays {
             let Some(view) = view.filter(|_| !bad.contains(&array)) else { continue };
+            // A store through any alias can widen packed bytes to words.
+            // Only reuse a byte pointer across a read-only loop.
+            if view == GuardView::Bytes && stores {
+                continue;
+            }
             covered.extend(indexes.into_iter().map(|i| (array, i)));
             no_overflow.extend(ops);
             terms.extend(read);
@@ -2706,7 +2887,7 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
         terms.dedup();
         out.push(GuardLoop { header, body, iv: *iv, bound: *bound, arrays: list, covered, checks, bounds, terms, no_overflow });
     }
-    out.sort_by_key(|g| order[&g.header]);
+    out.sort_by_key(|g| g.header);
     out
 }
 
@@ -2720,28 +2901,9 @@ type LoopRefills = HashMap<BlockId, (HashSet<BlockId>, HashSet<ValueId>)>;
 /// the edge into the loop, not by a refill in the loop: a call there, even
 /// on a path that runs once, has every value the loop keeps in a register
 /// spilled around it, so the whole loop reads them from the stack (#3177).
-fn loop_refills(f: &MirFunc, viewed: &HashSet<ValueId>, lazy: &HashSet<ValueId>) -> LoopRefills {
-    let mut out: LoopRefills = HashMap::default();
-    if viewed.is_empty() {
-        return out;
-    }
-    let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    for (i, blk) in f.blocks.iter().enumerate() {
-        for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
-            let body = loop_body(f, t, blk.id);
-            let entry = out.entry(t).or_default();
-            entry.0.extend(body.iter().copied());
-        }
-    }
+fn loop_refills(f: &MirFunc, mut out: LoopRefills, viewed: &HashSet<ValueId>, lazy: &HashSet<ValueId>) -> LoopRefills {
     for (body, arrays) in out.values_mut() {
-        let insts = || f.blocks.iter().filter(|b| body.contains(&b.id)).flat_map(|b| &b.insts);
-        let made: HashSet<ValueId> = insts().map(|inst| inst.dest()).collect();
-        arrays.extend(insts().filter_map(|inst| match inst {
-            MirInst::Index { array, .. } | MirInst::ArrayLen { array, .. } | MirInst::CowIndex { array, .. } | MirInst::StoreIndex { array, .. } => {
-                Some(*array).filter(|a| !made.contains(a) && viewed.contains(a) && !lazy.contains(a))
-            }
-            _ => None,
-        }));
+        arrays.extend(external_arrays(f, body).filter(|a| viewed.contains(a) && !lazy.contains(a)));
     }
     out.retain(|_, (_, arrays)| !arrays.is_empty());
     out
@@ -3382,13 +3544,6 @@ fn eligible_in(f: &MirFunc, by_label: &HashMap<Label, usize>, pad: bool) -> Resu
                             None => return Err(format!("host call {native_id} outside the standard table")),
                         }
                     }
-                    MirInst::Format { dest, fmt, args } => {
-                        need(dest)?;
-                        need(fmt)?;
-                        for a in args {
-                            need(a)?;
-                        }
-                    }
                     MirInst::Stringify { dest, src, .. } => {
                         need(dest)?;
                         need(src)?;
@@ -3480,6 +3635,8 @@ struct Ids {
     rc: FuncId,
     /// A decrement's last owner ([`define_rc_last`]), generated per module.
     rc_last: FuncId,
+    /// A young enum tree's release ([`define_rc_last`]'s `tree` hook).
+    rc_tree: FuncId,
     /// `coil_native_index` and `coil_native_store_index` behind calls that
     /// clobber no register ([`define_quiet_helpers`]), generated per module.
     quiet_index: FuncId,
@@ -3515,8 +3672,6 @@ struct Ids {
     str_eq: FuncId,
     /// `STRINGIFY`.
     stringify: FuncId,
-    /// `FORMAT`.
-    format: FuncId,
     /// `FreeEarly` (queued for the runtime).
     free_early: FuncId,
     /// Bails and native panics (`coil_native_unwind`).
@@ -3552,6 +3707,8 @@ struct Ids {
     /// Set when a lowered body calls an extern function through the
     /// runtime's call ([`Lower::runtime_extern_call`]).
     runtime_ffi: std::cell::Cell<bool>,
+    /// Runtime hooks in [`machine::native::STRATEGY_PCS`] order.
+    strategy_ids: [std::cell::Cell<Option<FuncId>>; machine::native::STRATEGY_PCS.len()],
     /// The runtime helpers a cold call in a loop may take through a
     /// wrapper that clobbers no register ([`quiet_cold_calls`]).
     quietable: HashSet<FuncId>,
@@ -4309,8 +4466,8 @@ fn map_op(f: &MirFunc, native_id: u16, args: &[ValueId]) -> Option<MapOp> {
         (common::MAP_LIVE_ID, 2) => Some(MapOp::Live),
         (common::MAP_PROBE_ID, 3) => Some(MapOp::Probe),
         (common::MAP_FIND_ID, 5) => mode(4).map(|key| MapOp::Find { key }),
-        (common::MAP_UPSERT_ID, 5) if machine::native::array_slots().inline_push => mode(4).map(|key| MapOp::Upsert { key }),
-        (common::MAP_PUT_ID, 7) if machine::native::array_slots().inline_push => {
+        (common::MAP_UPSERT_ID, 5) if array_slots().inline_push => mode(4).map(|key| MapOp::Upsert { key }),
+        (common::MAP_PUT_ID, 7) if array_slots().inline_push => {
             let key = mode(4)?;
             let object = match const_i64(f, args[5])? {
                 common::WORD_MODE_NUMBER => false,
@@ -4325,6 +4482,20 @@ fn map_op(f: &MirFunc, native_id: u16, args: &[ValueId]) -> Option<MapOp> {
             Some(MapOp::Put { key, object, replace })
         }
         _ => None,
+    }
+}
+
+/// A `mem::raw` native native code makes in place ([`Lower::lower_raw_mem`])
+/// with its arity. `copy` stays a runtime call (`memmove`).
+fn raw_mem_op(native_id: u16, args: usize) -> bool {
+    match native_id {
+        common::MEM_LOAD8_ID | common::MEM_LOAD16_ID | common::MEM_LOAD32_ID | common::MEM_LOAD64_ID => args == 1,
+        common::MEM_STORE8_ID | common::MEM_STORE16_ID | common::MEM_STORE32_ID | common::MEM_STORE64_ID | common::MEM_FETCH_ADD64_ID => args == 2,
+        common::MEM_CAS64_ID => args == 3,
+        common::MEM_HEAP_ID | common::MEM_SHARES_ID | common::MEM_COUNTERS_ID | common::MEM_BUMPS_ID => args == 0,
+        common::MEM_COUNT_SHARED_ID => args == 2,
+        common::MEM_RELEASE_LAST_ID => args == 1,
+        _ => false,
     }
 }
 
@@ -4419,6 +4590,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
     let cow_index = module.declare_function("coil_native_cow_index", Linkage::Import, &s3).map_err(e)?;
     let rc = module.declare_function("coil_native_rc", Linkage::Import, &s3).map_err(e)?;
     let rc_last = module.declare_function("coil_rc_last", Linkage::Local, &s2).map_err(e)?;
+    let rc_tree = module.declare_function("coil_rc_tree", Linkage::Local, &s2).map_err(e)?;
     let quiet = |n: usize| {
         let mut sig = Signature::new(CallConv::PreserveAll);
         sig.params.extend((0..n).map(|_| AbiParam::new(types::I64)));
@@ -4441,7 +4613,6 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
     let lane_push_wide = module.declare_function("coil_native_lane_push_wide", Linkage::Import, &s4).map_err(e)?;
     let probe = module.declare_function("coil_native_probe", Linkage::Import, &s2).map_err(e)?;
     let free_early = module.declare_function("coil_native_free_early", Linkage::Import, &s3).map_err(e)?;
-    let format = module.declare_function("coil_native_format", Linkage::Import, &s4).map_err(e)?;
     let stringify = module.declare_function("coil_native_stringify", Linkage::Import, &s3).map_err(e)?;
     let eq = module.declare_function("coil_native_eq", Linkage::Import, &s3).map_err(e)?;
     let str_eq = module.declare_function("coil_native_str_eq", Linkage::Import, &s3).map_err(e)?;
@@ -4504,6 +4675,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         cow_index,
         rc,
         rc_last,
+        rc_tree,
         quiet_index,
         quiet_store_index,
         rc_reuse,
@@ -4525,7 +4697,6 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         eq,
         str_eq,
         stringify,
-        format,
         free_early,
         unwind,
         print,
@@ -4549,13 +4720,14 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         cb_fn,
         cb,
         runtime_ffi: Default::default(),
+        strategy_ids: std::array::from_fn(|_| Default::default()),
         // Helpers that return at most one word, switch no frame and call
         // none of the program's own code. Not frees, allocations, pushes
         // or counts: their "cold" paths run often enough that saving every
         // register each time costs more than the spills it saves.
         quietable: [
             len, str_view, cow, cow_field, cow_index, array_reserve, string, host,
-            panic, index, store_index, set_field, view, format, stringify, eq, str_eq, collect, enum_tag, probe,
+            panic, index, store_index, set_field, view, stringify, eq, str_eq, collect, enum_tag, probe,
             free_early, rc_reuse, rc_take, offer_slot, map_str_eq,
         ]
         .into_iter()
@@ -4721,109 +4893,133 @@ fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u64, aux: u64, e
     b.seal_all_blocks();
 }
 
+/// Carry one runtime hook through the JIT and code image entry tables.
+fn strategy_pseudo_entry(pc: u32, ptr: *const u8) -> NativeEntry {
+    // SAFETY: only carried: `NativeCode::new` takes it out and calls it with
+    // the C ABI `define_strategy_entries` gave it.
+    let entry: NativeEntryFn = unsafe { std::mem::transmute::<*const u8, NativeEntryFn>(ptr) };
+    NativeEntry { pc, arity: 2, suspends: false, reads: 2, ret_words: 1, generator: false, cleanup: false, entry, data: 0, twin: 0 }
+}
+
+/// Name of the strategy's allocation entry ([`define_strategy_entries`]).
+pub const STRATEGY_ALLOC_SYMBOL: &str = "coil_strategy_alloc";
+
+/// Define the strategy's entry points the runtime calls
+/// (`docs/internals/memory-in-coil.md`, step 7b): `coil_strategy_alloc`,
+/// the program's `alloc` hook ([`Plan::hooks`]) as a function of the C
+/// convention, `(ctx, class, slot) -> addr` (no bytes counted, no type's
+/// `drop` to check: the runtime does both), on `ctx` (a
+/// context whose heap, counters and cursors are the allocating heap's): the
+/// hook's body, which [`Lower`] emits as it does in place. The runtime's own
+/// allocations take their young slots there, so the strategy's Coil code
+/// is the one allocator of native code and of the runtime.
+fn define_strategy_entries<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorder: Option<&mut image::Recorder>) -> Result<(), String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let hook = &plan.hooks[ALLOC];
+    if hook.params.len() != 4 {
+        return Ok(());
+    }
+    let symbols = [STRATEGY_ALLOC_SYMBOL, "coil_strategy_stack", "coil_strategy_free_stack"]
+        .into_iter().chain(common::SLAB_SYMBOLS);
+    for (index, symbol) in symbols.enumerate() {
+        let Some(hook) = (match index {
+            0 => Some(hook),
+            1 | 2 => plan.stack_hooks[index - 1].as_ref(),
+            _ => plan.slab_hooks[index - 3].as_ref().filter(|h| h.params.len() == 2),
+        }) else { continue };
+        let fcfg = module.isa().frontend_config();
+        let mut fbc = FunctionBuilderContext::new();
+        let mut ctx = module.make_context();
+        let mut sig = Signature::new(module.isa().default_call_conv());
+        sig.params.extend((0..3).map(|_| AbiParam::new(types::I64)));
+        sig.returns.push(AbiParam::new(types::I64));
+        let entry = module.declare_function(symbol, Linkage::Export, &sig).map_err(e)?;
+        ctx.func.signature = sig;
+        {
+            let mut sites = Vec::new();
+            let mut lower = Lower::new(module, &mut ctx.func, &mut fbc, ids, plan, &mut sites, hook);
+            let entry_block = lower.b.current_block().expect("entry block");
+            let params = lower.b.block_params(entry_block).to_vec();
+            // The hook reads its context from `ctx` itself: it calls no body,
+            // so the pinned register stays the caller's.
+            lower.ctx = params[0];
+            lower.pinned = false;
+            let r = match index {
+                0 => {
+                    // Heap::alloc counted the bytes and checked the type's drop.
+                    let size = lower.b.ins().iconst(types::I64, 0);
+                    let no_type = lower.b.ins().iconst(types::I64, -1);
+                    let args = [(params[1], None), (params[2], None), (size, Some(0)), (no_type, Some(-1))];
+                    lower.emit_hook_with(ALLOC, &args, None).expect("alloc returns its slot")
+                }
+                3.. => lower.emit_hook_body(hook, true, &[(params[1], None), (params[2], None)], None).expect("slab hook returns a word"),
+                1 => lower.emit_hook_body(hook, true, &[(params[1], None)], None).expect("stack returns its mapping"),
+                _ => {
+                    lower.emit_hook_body(hook, false, &[(params[1], None), (params[2], None)], None);
+                    lower.b.ins().iconst(types::I64, 0)
+                }
+            };
+            lower.b.ins().return_(&[r]);
+            // Nothing bails in a hook: the bail block only returns.
+            lower.b.switch_to_block(lower.bail);
+            let zero = lower.b.ins().iconst(types::I64, 0);
+            lower.b.ins().return_(&[zero]);
+            lower.b.seal_all_blocks();
+            lower.b.finalize(fcfg);
+        }
+        module.define_function(entry, &mut ctx).map_err(|e| format!("cranelift strategy entry: {e:?}"))?;
+        if let (Some(r), Some(func)) = (recorder.as_deref_mut(), image::Func::of(entry, &ctx)) {
+            r.add(func);
+        }
+        module.clear_context(&mut ctx);
+        ids.strategy_ids[index].set(Some(entry));
+    }
+    Ok(())
+}
+
 /// Define the module's `coil_rc_last(ctx, word)`, which an inline
-/// decrement calls when it reads the last owner of a typed object word: a
-/// young string that no weak handle names, held
-/// inline or as a view of a buffer some other string still holds, is freed
-/// here, in generated code, when the heap's free gate is open
-/// (`machine::native::string_free`): it drops its hold on the buffer, the
-/// header is poisoned, the counters are taken down and the slot goes on the
-/// string class's nursery free list. Anything else, and a view that held
-/// its buffer's last reference, goes to the runtime (`coil_native_rc`, flag
-/// three: a slot start, no slot search). Returns `0`.
-fn define_rc_last<M: Module>(module: &mut M, ids: &Ids, recorder: Option<&mut image::Recorder>) -> Result<(), String> {
-    use machine::native::{BUMP_BYTES, BUMP_FREE, BUMP_FREE_LINK, COUNTS_ALLOC_BYTES, COUNTS_LIVE_COUNT, NATIVE_CTX_ALLOC_BUMPS, NATIVE_CTX_ALLOC_COUNTS};
+/// decrement calls when it reads the last owner of an object word: the
+/// strategy's `last` hook ([`Plan::hooks`], `mem_rc::last` under the
+/// counting strategy), compiled from Coil as a function of its own
+/// (`docs/internals/memory-in-coil.md`, step 8). It frees what it can in
+/// place and hands the rest to the runtime (`coil_native_rc`). Returns `0`.
+/// And `coil_rc_tree(ctx, object)`, the `tree` hook a last owner's young
+/// enum goes to, apart so that `last` saves no registers for its loop.
+fn define_rc_last<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorder: Option<&mut image::Recorder>) -> Result<(), String> {
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
+    for (id, which) in [(ids.rc_last, LAST), (ids.rc_tree, TREE)] {
     let mut sig = module.make_signature();
     sig.params.extend([AbiParam::new(types::I64), AbiParam::new(types::I64)]);
     sig.returns.push(AbiParam::new(types::I64));
     ctx.func.signature = sig;
-    let rc = module.declare_func_in_func(ids.rc, &mut ctx.func);
-    let t = MemFlagsData::trusted();
-    let sf = machine::native::string_free();
-    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
-    let entry = b.create_block();
-    b.append_block_params_for_function_params(entry);
-    let (gated, header, tagged, view_test, view, kept_buf, last_buf, free, call) =
-        (b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block());
-    b.append_block_param(free, types::I64);
-    b.switch_to_block(entry);
-    let (c_ctx, s) = (b.block_params(entry)[0], b.block_params(entry)[1]);
-    let o = b.ins().band_imm_u(s, !1i64);
-    // At zero already (a count the runtime keeps): the runtime's.
-    let c = b.ins().uload32(t, o, machine::HEADER_COUNT_OFFSET);
-    let one = b.ins().icmp_imm_s(IntCC::Equal, c, 1);
-    b.ins().brif(one, gated, &[], call, &[]);
-    b.switch_to_block(gated);
-    let heap = b.ins().load(types::I64, t, c_ctx, NATIVE_CTX_HEAP);
-    let gate = b.ins().uload8(types::I64, t, heap, machine::HEAP_FREE_GATE_OFFSET);
-    b.ins().brif(gate, header, &[], call, &[]);
-    b.switch_to_block(header);
-    let h = b.ins().load(types::I64, t, o, 0);
-    let bits = b.ins().band_imm_u(h, sf.header_mask as i64);
-    let plain = b.ins().icmp_imm_s(IntCC::Equal, bits, sf.header_want as i64);
-    b.ins().brif(plain, tagged, &[], call, &[]);
-    b.switch_to_block(tagged);
-    let tag = b.ins().uload8(types::I64, t, o, sf.tag_at as i32);
-    let is_inline = b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(sf.inline_tag));
-    let no_bytes = b.ins().iconst(types::I64, 0);
-    b.ins().brif(is_inline, free, &[no_bytes.into()], view_test, &[]);
-    b.switch_to_block(view_test);
-    let is_view = b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(sf.shared_tag));
-    b.ins().brif(is_view, view, &[], call, &[]);
-    // A view lets go of its buffer as `SharedBuf`'s drop does; when it held
-    // the last reference, it takes it back (no other holder can see it) and
-    // the runtime frees both.
-    b.switch_to_block(view);
-    let buf = b.ins().load(types::I64, t, o, sf.buf_at as i32);
-    let refs = b.ins().iadd_imm_s(buf, i64::from(sf.refs_at));
-    let one = b.ins().iconst(types::I64, 1);
-    let was = b.ins().atomic_rmw(types::I64, t, AtomicRmwOp::Sub, refs, one);
-    let last = b.ins().icmp_imm_s(IntCC::Equal, was, 1);
-    b.ins().brif(last, last_buf, &[], kept_buf, &[]);
-    b.set_cold_block(last_buf);
-    b.switch_to_block(last_buf);
-    b.ins().atomic_rmw(types::I64, t, AtomicRmwOp::Add, refs, one);
-    b.ins().jump(call, &[]);
-    b.switch_to_block(kept_buf);
-    let accounted = b.ins().uload32(t, o, sf.accounted_at as i32);
-    b.ins().jump(free, &[accounted.into()]);
-    b.switch_to_block(free);
-    let accounted = b.block_params(free)[0];
-    let kept = b.ins().band_imm_u(h, sf.header_keep as i64);
-    b.ins().store(t, kept, o, 0);
-    let counts = b.ins().load(types::I64, t, c_ctx, NATIVE_CTX_ALLOC_COUNTS);
-    let bytes = b.ins().load(types::I64, t, counts, COUNTS_ALLOC_BYTES);
-    let bytes = b.ins().isub(bytes, accounted);
-    let bytes = b.ins().iadd_imm_s(bytes, -i64::from(sf.size));
-    b.ins().store(t, bytes, counts, COUNTS_ALLOC_BYTES);
-    let live = b.ins().load(types::I64, t, counts, COUNTS_LIVE_COUNT);
-    let live = b.ins().iadd_imm_s(live, -1);
-    b.ins().store(t, live, counts, COUNTS_LIVE_COUNT);
-    let bumps = b.ins().load(types::I64, t, c_ctx, NATIVE_CTX_ALLOC_BUMPS);
-    let cursor = b.ins().iadd_imm_s(bumps, i64::from(sf.class) * i64::from(BUMP_BYTES));
-    let head = b.ins().load(types::I64, t, cursor, BUMP_FREE);
-    b.ins().store(t, head, o, BUMP_FREE_LINK);
-    b.ins().store(t, o, cursor, BUMP_FREE);
-    let yes = b.ins().iconst(types::I8, 1);
-    b.ins().store(t, yes, heap, machine::HEAP_FREED_EARLY_OFFSET);
-    let zero = b.ins().iconst(types::I64, 0);
-    b.ins().return_(&[zero]);
-    b.set_cold_block(call);
-    b.switch_to_block(call);
-    let typed = b.ins().iconst(types::I64, 3);
-    b.ins().call(rc, &[c_ctx, s, typed]);
-    let zero = b.ins().iconst(types::I64, 0);
-    b.ins().return_(&[zero]);
-    b.seal_all_blocks();
-    b.finalize(fcfg);
-    module.define_function(ids.rc_last, &mut ctx).map_err(|e| format!("cranelift rc_last: {e:?}"))?;
-    if let (Some(r), Some(func)) = (recorder, image::Func::of(ids.rc_last, &ctx)) {
+    let hook = &plan.hooks[which];
+    {
+        let mut sites = Vec::new();
+        let mut lower = Lower::new(module, &mut ctx.func, &mut fbc, ids, plan, &mut sites, hook);
+        let entry_block = lower.b.current_block().expect("entry block");
+        let params = lower.b.block_params(entry_block).to_vec();
+        // The hook reads its context from `ctx` itself: it calls no body,
+        // so the pinned register stays the caller's.
+        lower.ctx = params[0];
+        lower.pinned = false;
+        lower.emit_hook_with(which, &[(params[1], None)], None);
+        let zero = lower.b.ins().iconst(types::I64, 0);
+        lower.b.ins().return_(&[zero]);
+        // Nothing bails in a hook: the bail block only returns.
+        lower.b.switch_to_block(lower.bail);
+        let zero = lower.b.ins().iconst(types::I64, 0);
+        lower.b.ins().return_(&[zero]);
+        lower.b.seal_all_blocks();
+        lower.b.finalize(fcfg);
+    }
+    module.define_function(id, &mut ctx).map_err(|e| format!("cranelift {}: {e:?}", hook.name))?;
+    if let (Some(r), Some(func)) = (recorder.as_deref_mut(), image::Func::of(id, &ctx)) {
         r.add(func);
     }
     module.clear_context(&mut ctx);
+    }
     Ok(())
 }
 
@@ -5114,6 +5310,15 @@ fn build_entry(
 // ---------------------------------------------------------------------------
 // Body lowering
 
+/// A stopped frame at its exact wait or direct scalar call site.
+#[derive(Clone, Copy)]
+struct WaitRecord {
+    base: cranelift_codegen::ir::Value,
+    mask: cranelift_codegen::ir::Value,
+    tag: u64,
+    callee: Option<u32>,
+}
+
 struct Lower<'a> {
     x64: bool,
     b: FunctionBuilder<'a>,
@@ -5152,6 +5357,7 @@ struct Lower<'a> {
     cow_index: FuncRef,
     rc: FuncRef,
     rc_last: FuncRef,
+    rc_tree: FuncRef,
     /// [`Ids::quiet_index`] and [`Ids::quiet_store_index`].
     quiet_index: FuncRef,
     quiet_store_index: FuncRef,
@@ -5175,7 +5381,6 @@ struct Lower<'a> {
     /// `coil_native_str_eq`: `==` of two words of static type `string`.
     str_eq: FuncRef,
     stringify: FuncRef,
-    format: FuncRef,
     free_early: FuncRef,
     unwind: FuncRef,
     print: FuncRef,
@@ -5369,7 +5574,7 @@ struct Lower<'a> {
     /// The debug label of each value that binds a named local
     /// ([`value_labels`]).
     labels: HashMap<ValueId, u32>,
-    blocks: HashMap<BlockId, Block>,
+    blocks: Vec<Block>,
     /// The context parameter. Once the body set the pinned register from
     /// it ([`Self::cx`]), uses read the register instead.
     ctx: cranelift_codegen::ir::Value,
@@ -5427,6 +5632,7 @@ impl<'a> Lower<'a> {
         let cow_index = module.declare_func_in_func(ids.cow_index, func);
         let rc = module.declare_func_in_func(ids.rc, func);
         let rc_last = module.declare_func_in_func(ids.rc_last, func);
+        let rc_tree = module.declare_func_in_func(ids.rc_tree, func);
         let quiet_index = module.declare_func_in_func(ids.quiet_index, func);
         let quiet_store_index = module.declare_func_in_func(ids.quiet_store_index, func);
         let rc_reuse = module.declare_func_in_func(ids.rc_reuse, func);
@@ -5448,7 +5654,6 @@ impl<'a> Lower<'a> {
         let eq = module.declare_func_in_func(ids.eq, func);
         let str_eq = module.declare_func_in_func(ids.str_eq, func);
         let stringify = module.declare_func_in_func(ids.stringify, func);
-        let format = module.declare_func_in_func(ids.format, func);
         let free_early = module.declare_func_in_func(ids.free_early, func);
         let unwind = module.declare_func_in_func(ids.unwind, func);
         let print = module.declare_func_in_func(ids.print, func);
@@ -5544,6 +5749,7 @@ impl<'a> Lower<'a> {
             cow_index,
             rc,
             rc_last,
+            rc_tree,
             rc_reuse,
             quiet_index,
             quiet_store_index,
@@ -5565,7 +5771,6 @@ impl<'a> Lower<'a> {
             eq,
             str_eq,
             stringify,
-            format,
             free_early,
             unwind,
             print,
@@ -5646,7 +5851,7 @@ impl<'a> Lower<'a> {
             plan,
             vars: Vec::new(),
             labels: HashMap::default(),
-            blocks: HashMap::default(),
+            blocks: Vec::new(),
             ctx,
             pinned: false,
             saved_pin: None,
@@ -6384,7 +6589,7 @@ impl<'a> Lower<'a> {
     /// every lane `lo .. hi` stores in them, or branch to `fail`. Their
     /// bytes go into [`Self::lane_bytes`].
     fn bytes_store_guard(&mut self, f: &MirFunc, stores: &[(ValueId, ValueId, u8, compiler::native_mir::VecExpr)], lo: cranelift_codegen::ir::Value, hi: cranelift_codegen::ir::Value, fail: Block) {
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         for (array, off, _, _) in stores {
             let a = self.get(f, *array);
@@ -6647,7 +6852,7 @@ impl<'a> Lower<'a> {
         if !words_ok && !bytes_ok {
             return Ok(false);
         }
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let lo = self.get(f, *from);
         let lo = self.coerce(lo, types::I64);
@@ -6741,7 +6946,7 @@ impl<'a> Lower<'a> {
         rt: Block,
         exit: Block,
     ) {
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let float = !bytes && Self::lane_is_float(value);
         let vty = if float { types::F64X2 } else { types::I64X2 };
@@ -8080,8 +8285,11 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let in_place = machine::native::array_slots().inline_view;
-        let in_loop = indexed_in_loop(f);
+        let in_place = array_slots().inline_view;
+        let preds = f.preds();
+        let gc = self.body_index.is_some_and(|i| self.plan.may_gc.contains(&i));
+        let LoopFacts { blocks, gc_headers: headers, indexed: in_loop, refills } = loop_facts(f, &preds, gc, !self.views.is_empty());
+        self.loop_blocks = blocks;
         self.lazy_views = self
             .views
             .keys()
@@ -8121,10 +8329,8 @@ impl<'a> Lower<'a> {
             }
             self.pad_fn = self.body_index.and_then(|i| self.pad_refs.get(&i).copied());
         }
-        for blk in &f.blocks {
-            let cl = self.b.create_block();
-            self.blocks.insert(blk.id, cl);
-        }
+        // MIR block ids are dense and follow layout order.
+        self.blocks = f.blocks.iter().map(|_| self.b.create_block()).collect();
         // Trap before the stack runs out. No site of its own: the caller's
         // call names the frame.
         let sp = self.b.ins().get_stack_pointer(types::I64);
@@ -8133,35 +8339,11 @@ impl<'a> Lower<'a> {
         let low = self.b.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
         self.at(None);
         self.bail_if(low, TRAP_STACK);
-        let gc = self.body_index.is_some_and(|i| self.plan.may_gc.contains(&i));
         // Live sets by block position: into the block past its phis, and
         // at each op (what lives after it and what it reads, which the
         // call it makes may move).
         if gc {
             self.safepoint();
-        }
-        // Loop headers (the targets of edges back in block order) are
-        // safepoints too.
-        let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-        let mut headers = HashSet::default();
-        let mut back = Vec::new();
-        if gc {
-            for (i, blk) in f.blocks.iter().enumerate() {
-                let targets: Vec<BlockId> = match &blk.term {
-                    Some(Terminator::Jump { dest }) => vec![*dest],
-                    Some(Terminator::Br { taken, not_taken, .. }) => vec![*taken, *not_taken],
-                    Some(Terminator::JumpIfMatch { taken, not_taken, .. }) => vec![*taken, *not_taken],
-                    _ => Vec::new(),
-                };
-                for t in targets.into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
-                    back.push((t, blk.id));
-                }
-            }
-            // A loop with nothing in it that allocates leaves `gc_due` as
-            // it found it (only an allocation sets it): it polls at none of
-            // its headers, and a collection due on entry waits for the next
-            // safepoint past it.
-            headers.extend(back.iter().filter(|&&(h, src)| loop_allocates(f, h, src)).map(|&(h, _)| h));
         }
         // A loop that may run forever with no call in it polls the stack
         // limit at its header as an entry does, so a cancelled
@@ -8176,28 +8358,27 @@ impl<'a> Lower<'a> {
         for s in fixed {
             self.str_bytes(f, s);
         }
-        let first = self.blocks[&f.entry];
+        let first = self.blocks[f.entry.index()];
         self.b.ins().jump(first, &[]);
         let viewed: HashSet<ValueId> = self.views.keys().copied().collect();
         self.byte_views = byte_views(f, &viewed, &self.byte_read);
         self.singles = single_values(f);
-        self.loop_refills = loop_refills(f, &viewed, &self.lazy_views);
-        self.loop_blocks = loop_blocks(f);
+        self.loop_refills = loop_refills(f, refills, &viewed, &self.lazy_views);
         self.def_blocks = f.blocks.iter().flat_map(|b| b.insts.iter().map(move |i| (i.dest(), b.id))).collect();
-        self.mir_dom = Some(compiler::native_mir::Dominators::new(f, &f.preds()));
+        self.mir_dom = Some(compiler::native_mir::Dominators::new(f, &preds));
         let dropped_in = views_dropped_in(f, &viewed, &self.lazy_views, &self.loop_refills);
 
         // Loops checked once on the way in ([`GuardLoop`]): an edge into
         // the header goes to a block that runs the check and picks the
         // loop or its copy with no per-access checks.
-        let guards = if machine::native::array_slots().inline_view { guard_loops(f, &viewed, &self.singles) } else { Vec::new() };
+        let guards = if array_slots().inline_view { guard_loops(f, &preds, &viewed, &self.singles) } else { Vec::new() };
         let dispatch: Vec<Block> = guards.iter().map(|_| self.b.create_block()).collect();
-        let slow_headers: Vec<Block> = guards.iter().map(|g| self.blocks[&g.header]).collect();
-        let cx_blocks = BlockCx { headers: &headers, spins: &spins, dropped_in: &dropped_in, viewed: &viewed };
+        let slow_headers: Vec<Block> = guards.iter().map(|g| self.blocks[g.header.index()]).collect();
+        let cx_blocks = BlockCx { preds: &preds, headers: &headers, spins: &spins, dropped_in: &dropped_in, viewed: &viewed };
         for blk in &f.blocks {
             for (k, g) in guards.iter().enumerate() {
                 let to = if g.body.contains(&blk.id) { slow_headers[k] } else { dispatch[k] };
-                self.blocks.insert(g.header, to);
+                self.blocks[g.header.index()] = to;
             }
             self.lower_block(f, blk, &cx_blocks, None)?;
         }
@@ -8206,15 +8387,16 @@ impl<'a> Lower<'a> {
             self.at(None);
             let dropped = dropped_in.get(&g.header).cloned().unwrap_or_default();
             let ok = self.guard_check(f, g, &dropped);
-            let fast: HashMap<BlockId, Block> = g.body.iter().map(|&b| (b, self.b.create_block())).collect();
-            self.b.ins().brif(ok, fast[&g.header], &[], slow_headers[k], &[]);
             let saved = self.blocks.clone();
             for (j, other) in guards.iter().enumerate() {
                 if j != k {
-                    self.blocks.insert(other.header, dispatch[j]);
+                    self.blocks[other.header.index()] = dispatch[j];
                 }
             }
-            self.blocks.extend(fast.iter().map(|(&b, &c)| (b, c)));
+            for &b in &g.body {
+                self.blocks[b.index()] = self.b.create_block();
+            }
+            self.b.ins().brif(ok, self.blocks[g.header.index()], &[], slow_headers[k], &[]);
             self.known_arms = g.checks.clone();
             let in_range = self.in_range.clone();
             self.in_range.extend(g.no_overflow.iter().copied());
@@ -8306,6 +8488,7 @@ impl<'a> Lower<'a> {
             }
             let vars = self.views[array];
             let len = match view {
+                GuardView::Bytes => self.b.use_var(vars.bytes),
                 GuardView::Singles => self.b.use_var(vars.singles),
                 GuardView::Words { .. } => self.b.use_var(vars.words),
             };
@@ -8326,7 +8509,7 @@ impl<'a> Lower<'a> {
     /// ([`GuardLoop`]).
     fn lower_block(&mut self, f: &MirFunc, blk: &compiler::native_mir::MirBlock, cx: &BlockCx<'_>, covered: Option<&HashSet<(ValueId, ValueId)>>) -> Result<(), String> {
         let (headers, spins, dropped_in, viewed) = (cx.headers, cx.spins, cx.dropped_in, cx.viewed);
-        let cl = self.blocks[&blk.id];
+        let cl = self.blocks[blk.id.index()];
         self.b.switch_to_block(cl);
         self.in_loop = self.loop_blocks.contains(&blk.id);
         self.mir_block = Some(blk.id);
@@ -8356,7 +8539,7 @@ impl<'a> Lower<'a> {
             _ => &[],
         };
         let tail = self.body_index.is_some_and(|i| self.plan.tail_sites.get(&i).is_some_and(|b| b.contains(&blk.id)));
-        let segments = if machine::native::array_slots().inline_view { rmw_segments(f, blk, &self.singles, viewed) } else { HashMap::default() };
+        let segments = if array_slots().inline_view { rmw_segments(f, blk, &self.singles, viewed) } else { HashMap::default() };
         self.anchored.clear();
         let mut ii = 0;
         while ii < blk.insts.len() {
@@ -8373,6 +8556,7 @@ impl<'a> Lower<'a> {
                 let i = self.get(f, *index);
                 let i = self.coerce(i, types::I64);
                 let c = match view {
+                    GuardView::Bytes => unreachable!("byte loads never start an update segment"),
                     GuardView::Singles => self.singles_has(array, i),
                     GuardView::Words { .. } => self.view_has(array, i, true),
                 };
@@ -8429,8 +8613,8 @@ impl<'a> Lower<'a> {
         self.src_at(f.term_loc(blk.id));
         if !tail {
             match self.known_arms.get(&blk.id) {
-                Some(&dest) => self.term(f, blk.id, &Terminator::Jump { dest })?,
-                None => self.term(f, blk.id, blk.term.as_ref().ok_or("no terminator")?)?,
+                Some(&dest) => self.term(f, cx.preds, blk.id, &Terminator::Jump { dest })?,
+                None => self.term(f, cx.preds, blk.id, blk.term.as_ref().ok_or("no terminator")?)?,
             }
         }
         Ok(())
@@ -8935,7 +9119,17 @@ impl<'a> Lower<'a> {
                 let w = self.b.inst_results(call)[0];
                 self.set_word(f, *dest, w);
             }
-            MirInst::Index { dest, array, index, .. } if self.singles.loads.contains_key(dest) && machine::native::array_slots().inline_view => {
+            // The loop guard checked both the representation and the
+            // complete index range. Emit just the load in the fast copy.
+            MirInst::Index { dest, array, index, .. } if self.guarded_now == Some(*array) && f.byte_loads.contains(dest) => {
+                let i = self.get(f, *index);
+                let p = self.b.use_var(self.views[array].ptr);
+                let at = self.b.ins().iadd(p, i);
+                let w = self.b.ins().uload8(types::I64, MemFlagsData::trusted(), at, 0);
+                self.set_word(f, *dest, w);
+                self.view_of(f, *dest);
+            }
+            MirInst::Index { dest, array, index, .. } if self.singles.loads.contains_key(dest) && array_slots().inline_view => {
                 self.single_index(f, *dest, *array, *index);
             }
             MirInst::Index { dest, array, index, .. } => {
@@ -8959,7 +9153,7 @@ impl<'a> Lower<'a> {
                     self.b.switch_to_block(helper);
                 }
                 // A number element of an `f32` array, in its singles view.
-                if ty_of(f, *dest) == MirTy::F64 && machine::native::array_slots().inline_view {
+                if ty_of(f, *dest) == MirTy::F64 && array_slots().inline_view {
                     let (sfast, helper) = self.in_singles_view(*array, i);
                     self.b.switch_to_block(sfast);
                     let at = self.b.block_params(sfast)[0];
@@ -9058,7 +9252,7 @@ impl<'a> Lower<'a> {
             MirInst::StoreIndex { dest, array, index, value, .. }
                 if (self.singles.vars.contains(value) || self.singles.consts.contains_key(value))
                     && ty_of(f, *value) == MirTy::F64
-                    && machine::native::array_slots().inline_view =>
+                    && array_slots().inline_view =>
             {
                 self.single_store_index(f, *dest, *array, *index, *value);
             }
@@ -9102,9 +9296,22 @@ impl<'a> Lower<'a> {
                 } else if counted_inline(vt) {
                     let old = self.b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
                     self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
-                    // An owned store moves the frame's owner in.
-                    self.owned_moves_in(f, v, *value, *owned);
-                    self.emit_rc(old, true);
+                    let plan = machine::native::field_transfer(*value, *owned);
+                    if plan.discharge {
+                        // The distinct frame register can alias the stored
+                        // value at runtime. Preserve the fused handoff.
+                        self.owned_moves_in(f, v, *value, *owned);
+                    } else if plan.acquire {
+                        self.emit_hook(RETAIN, v);
+                    }
+                    if plan.retire {
+                        self.emit_hook(RELEASE, old);
+                    }
+                    if machine::native::PUSH_ROUTE_CHECK {
+                        let id = self.b.ins().iconst(types::I64, machine::native::INDEX_ROUTE_BASE + plan.route());
+                        let cx = self.cx();
+                        self.b.ins().call(self.probe, &[cx, id]);
+                    }
                     self.b.ins().jump(join, &[]);
                 } else {
                     let (obj, plain) = self.maybe_object(v);
@@ -9123,7 +9330,7 @@ impl<'a> Lower<'a> {
                 // A byte into a byte array, in its byte view (a byte holds
                 // no object). Anything else takes the helper, which may
                 // move a byte array's storage to words.
-                let helper = if machine::native::array_slots().inline_view && vt == MirTy::F64 {
+                let helper = if array_slots().inline_view && vt == MirTy::F64 {
                     // A double that is exactly a single, into an `f32` array
                     // in its singles view.
                     let (sin, helper) = self.in_singles_view(*array, i);
@@ -9148,7 +9355,7 @@ impl<'a> Lower<'a> {
                     self.b.ins().store(MemFlagsData::trusted(), s, at, 0);
                     self.b.ins().jump(join, &[]);
                     helper
-                } else if machine::native::array_slots().inline_view && vt == MirTy::I64 {
+                } else if array_slots().inline_view && vt == MirTy::I64 {
                     let (bin, helper) = self.in_byte_view(*array, i);
                     self.b.switch_to_block(bin);
                     let bstore = self.b.create_block();
@@ -9200,7 +9407,7 @@ impl<'a> Lower<'a> {
                 // owner, the old one loses one (reference-count plan step 6).
                 // A number field's old and new words are numbers (`scalar`).
                 let inline = counted_inline(vt) || *scalar || matches!(vt, MirTy::F64 | MirTy::Bool);
-                if machine::native::product_slots().inline_stores && inline {
+                if product_slots().inline_stores && inline {
                     // In place when the object is an instance.
                     let (fast, slow) = self.field_slot(*object, o, *index, true);
                     self.b.switch_to_block(fast);
@@ -9208,9 +9415,22 @@ impl<'a> Lower<'a> {
                     if counted_inline(vt) {
                         let old = self.b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
                         self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
-                        // An owned store moves the frame's owner in.
-                        self.owned_moves_in(f, v, *value, *owned);
-                        self.emit_rc(old, true);
+                        let plan = machine::native::field_transfer(*value, *owned);
+                        if plan.discharge {
+                            // The distinct frame register can alias the stored
+                            // value at runtime. Preserve the fused handoff.
+                            self.owned_moves_in(f, v, *value, *owned);
+                        } else if plan.acquire {
+                            self.emit_hook(RETAIN, v);
+                        }
+                        if plan.retire {
+                            self.emit_hook(RELEASE, old);
+                        }
+                        if machine::native::FIELD_ROUTE_CHECK {
+                            let id = self.b.ins().iconst(types::I64, machine::native::FIELD_ROUTE_BASE + i64::from(*index));
+                            let cx = self.cx();
+                            self.b.ins().call(self.probe, &[cx, id]);
+                        }
                     } else {
                         self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
                     }
@@ -9279,7 +9499,7 @@ impl<'a> Lower<'a> {
                     });
                     let w = self.payload(f, *src, s, i);
                     if ty.is_some_and(counted_inline) {
-                        self.emit_rc(w, false);
+                        self.emit_hook(RETAIN, w);
                     } else {
                         let (call, join) = self.maybe_object(w);
                         self.b.switch_to_block(call);
@@ -9360,7 +9580,10 @@ impl<'a> Lower<'a> {
                 let join = inline.map(|obj| {
                     let join = self.b.create_block();
                     self.b.append_block_param(join, types::I64);
-                    self.inline_alloc(f, &obj, *kind, words, extra, join, reuse, owned, born);
+                    // An arena region's object (step 4c), in a fresh slot of
+                    // the region: never one a dead object left.
+                    let region = reuse.is_none() && self.plan.region_alloc.is_some() && f.region_allocs.contains(dest);
+                    self.inline_alloc(f, &obj, *kind, words, extra, join, reuse, owned, born, region);
                     join
                 });
                 // The runtime's allocation takes the slot (or gives it back).
@@ -9380,7 +9603,7 @@ impl<'a> Lower<'a> {
                 let mut w = self.b.inst_results(call)[0];
                 // The runtime made it uncounted: the frame's count goes in.
                 if born {
-                    self.emit_rc(w, false);
+                    self.emit_hook(RETAIN, w);
                 }
                 // The runtime counted every word: an owned one gives the
                 // frame's owner back (the object holds one, so none frees).
@@ -9389,7 +9612,7 @@ impl<'a> Lower<'a> {
                         let x = self.get(f, e);
                         let x = self.coerce(x, types::I64);
                         if counted_inline(ty_of(f, e)) {
-                            self.emit_rc(x, true);
+                            self.emit_hook(RELEASE, x);
                         } else {
                             let one = self.b.ins().iconst(types::I64, 1);
                             let cx = self.cx();
@@ -9414,7 +9637,7 @@ impl<'a> Lower<'a> {
                 let a = self.get(f, *array);
                 let v = self.get(f, *value);
                 let v = self.coerce(v, types::I64);
-                let l = machine::native::array_slots();
+                let l = array_slots();
                 // An owned push hands the array the frame's owner of the
                 // word: the helper counts it, so the frame's goes after it.
                 let moved = owned.filter(|_| counted_inline(ty_of(f, *value)));
@@ -9550,11 +9773,19 @@ impl<'a> Lower<'a> {
                     let one = self.b.ins().iconst(types::I8, 1);
                     self.b.ins().store(t, one, a, l.refs_at as i32);
                     let vt = ty_of(f, *value);
-                    if moved.is_some() {
-                        // The frame's owner moves into the array.
-                        self.owned_moves_in(f, v, *value, moved);
-                    } else if counted_inline(vt) {
-                        self.emit_rc(v, false);
+                    if counted_inline(vt) {
+                        let plan = machine::native::push_transfer(*value, moved);
+                        if plan.discharge {
+                            // Distinct registers can still alias at runtime.
+                            self.owned_moves_in(f, v, *value, moved);
+                        } else if plan.acquire {
+                            self.emit_hook(RETAIN, v);
+                        }
+                        if machine::native::PUSH_ROUTE_CHECK {
+                            let id = self.b.ins().iconst(types::I64, machine::native::PUSH_ROUTE_BASE + i64::from(plan.acquire));
+                            let cx = self.cx();
+                            self.b.ins().call(self.probe, &[cx, id]);
+                        }
                     } else if !matches!(vt, MirTy::F64 | MirTy::Bool) {
                         // A word that may name an object: the runtime counts it
                         // by the array's element kind.
@@ -9805,6 +10036,20 @@ impl<'a> Lower<'a> {
             MirInst::HostInvoke { dest, dest_hi: None, native_id: common::HASH_COMBINE_ID, args, .. } if args.len() == 2 => {
                 self.lower_hash_combine(f, *dest, args);
             }
+            // `mem::raw` (memory strategies, step 1): the load, store or
+            // atomic itself.
+            MirInst::HostInvoke { dest, dest_hi: None, native_id, args, .. } if raw_mem_op(*native_id, args.len()) => {
+                self.lower_raw_mem(f, *native_id, *dest, args);
+            }
+            // `mem::raw::layout(k)` with `k` a constant: the runtime's own
+            // offset, as a constant (step 3d). Any other `k` calls the host.
+            MirInst::HostInvoke { dest, dest_hi: None, native_id: common::MEM_LAYOUT_ID, args, .. }
+                if args.len() == 1 && const_i64(f, args[0]).is_some() =>
+            {
+                let k = const_i64(f, args[0]).unwrap_or(-1);
+                let x = self.b.ins().iconst(types::I64, machine::layout_value(k));
+                self.set(f, *dest, x);
+            }
             // `prelude::num` (#3275): the instruction itself.
             MirInst::HostInvoke { dest, dest_hi: None, native_id, args, .. } if num_op(*native_id, args.len()) => {
                 self.lower_num_op(f, *native_id, *dest, args);
@@ -9843,7 +10088,7 @@ impl<'a> Lower<'a> {
                 self.b.switch_to_block(join);
                 let w = self.b.block_params(join)[0];
                 if self.born.contains(dest) {
-                    self.emit_rc(w, false);
+                    self.emit_hook(RETAIN, w);
                 }
                 if !keeps_views(*native_id) {
                     self.drop_views();
@@ -9858,7 +10103,7 @@ impl<'a> Lower<'a> {
                 let join = self.slice_in_place(f, args, born);
                 let w = self.host_call(f, *native_id, *layout, args);
                 if born {
-                    self.emit_rc(w, false);
+                    self.emit_hook(RETAIN, w);
                 }
                 self.b.ins().jump(join, &[w.into()]);
                 self.b.switch_to_block(join);
@@ -9874,7 +10119,7 @@ impl<'a> Lower<'a> {
                 let join = self.string_from_bytes_in_place(f, args[0], born);
                 let w = self.host_call(f, *native_id, *layout, args);
                 if born {
-                    self.emit_rc(w, false);
+                    self.emit_hook(RETAIN, w);
                 }
                 self.b.ins().jump(join, &[w.into()]);
                 self.b.switch_to_block(join);
@@ -9890,9 +10135,16 @@ impl<'a> Lower<'a> {
                 // else the host call (out of range, a boxed string).
                 let byte_read = *native_id == common::STRING_BYTE_AT_ID && args.len() == 2 && self.str_views.contains_key(&args[0]);
                 let join = if byte_read { Some(self.byte_in_place(f, args[0], args[1])) } else { None };
-                let w = self.host_call(f, *native_id, *layout, args);
+                let wait = if self.plan.wait_records && *native_id == common::TASK_COND_WAIT_ID
+                    && dest_hi.is_none() && args.as_slice() == f.params.as_slice()
+                {
+                    self.wait_record(f, *dest, None)
+                } else {
+                    None
+                };
+                let w = self.host_call_with_wait(f, *native_id, *layout, args, wait);
                 if self.born.contains(dest) {
-                    self.emit_rc(w, false);
+                    self.emit_hook(RETAIN, w);
                 }
                 // A two-word result's tag, which the runtime left in the
                 // context (`HOST_ENUM_LAYOUT_PAIR`).
@@ -9971,15 +10223,6 @@ impl<'a> Lower<'a> {
                     let zero = self.b.ins().iconst(types::I64, 0);
                     self.set(f, *dest, zero);
                 }
-            }
-            MirInst::Format { dest, fmt, args } => {
-                let p = self.words_slot(f, args);
-                let fw = self.get(f, *fmt);
-                let n = self.b.ins().iconst(types::I64, args.len() as i64);
-                let cx = self.cx();
-                let call = self.call_checked(self.format, &[cx, fw, p, n]);
-                let w = self.b.inst_results(call)[0];
-                self.set(f, *dest, w);
             }
             MirInst::Stringify { dest, src, tag } => {
                 let v = self.get(f, *src);
@@ -10141,40 +10384,25 @@ impl<'a> Lower<'a> {
                 let zero = self.b.ins().iconst(types::I64, 0);
                 self.set(f, *dest, zero);
             }
-            // A word that is an object or null by its type: the count is
-            // read and written inline (reference-count plan step 6).
-            // The count a new object was made with ([`Self::born`]).
-            MirInst::RcInc { dest, .. } | MirInst::RcDec { dest, .. } if self.born_incs.contains(dest) || self.cow_counts.contains(dest) => {
-                let zero = self.b.ins().iconst(types::I64, 0);
-                self.set(f, *dest, zero);
-            }
-            MirInst::RcInc { dest, src, guard: None } | MirInst::RcDec { dest, src, guard: None } if counted_inline(ty_of(f, *src)) => {
-                let s = self.get(f, *src);
-                let s = self.coerce(s, types::I64);
-                self.emit_rc(s, matches!(inst, MirInst::RcDec { .. }));
-                let zero = self.b.ins().iconst(types::I64, 0);
-                self.set(f, *dest, zero);
-            }
-            // A runtime call for now: the count is kept only in a check run
-            // until frames own their words (plan steps 4 and 6).
-            MirInst::RcInc { dest, src, guard } | MirInst::RcDec { dest, src, guard } => {
-                let s = self.get(f, *src);
-                let s = self.coerce(s, types::I64);
-                let dec = self.b.ins().iconst(types::I64, i64::from(matches!(inst, MirInst::RcDec { .. })));
-                match guard {
-                    Some(g) => {
-                        let g = self.get(f, *g);
-                        let g = self.coerce(g, types::I64);
-                        let (call, join) = (self.b.create_block(), self.b.create_block());
-                        self.b.ins().brif(g, call, &[], join, &[]);
-                        self.b.switch_to_block(call);
-                        let cx = self.cx();
-                        self.b.ins().call(self.rc, &[cx, s, dec]);
-                        self.b.ins().jump(join, &[]);
-                        self.b.switch_to_block(join);
-                    }
-                    None => {
-                        let (call, join) = self.maybe_object(s);
+            MirInst::RcInc { .. } | MirInst::RcDec { .. } => {
+                let event = f.frame_transition(inst)?;
+                // A fused allocation or COW transfer already supplied this owner.
+                if !self.born_incs.contains(&event.token) && !self.cow_counts.contains(&event.token) {
+                    let s = self.get(f, event.source);
+                    let s = self.coerce(s, types::I64);
+                    if event.inline_eligible() {
+                        self.emit_hook(if event.releases() { RELEASE } else { RETAIN }, s);
+                    } else {
+                        let dec = self.b.ins().iconst(types::I64, i64::from(event.releases()));
+                        let (call, join) = if let Some(g) = event.guard {
+                            let g = self.get(f, g);
+                            let g = self.coerce(g, types::I64);
+                            let (call, join) = (self.b.create_block(), self.b.create_block());
+                            self.b.ins().brif(g, call, &[], join, &[]);
+                            (call, join)
+                        } else {
+                            self.maybe_object(s)
+                        };
                         self.b.switch_to_block(call);
                         let cx = self.cx();
                         self.b.ins().call(self.rc, &[cx, s, dec]);
@@ -10183,7 +10411,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 let zero = self.b.ins().iconst(types::I64, 0);
-                self.set(f, *dest, zero);
+                self.set(f, event.token, zero);
             }
             // A write's copy test: only a class instance or an array marked
             // shared may need a copy (`Heap::cow_unique` copies it when its
@@ -10260,8 +10488,8 @@ impl<'a> Lower<'a> {
                     let (moved, kept) = (self.b.create_block(), self.b.create_block());
                     self.b.ins().brif(same, kept, &[], moved, &[]);
                     self.b.switch_to_block(moved);
-                    self.emit_rc(w, false);
-                    self.emit_rc(s, true);
+                    self.emit_hook(RETAIN, w);
+                    self.emit_hook(RELEASE, s);
                     self.b.ins().jump(kept, &[]);
                     self.b.switch_to_block(kept);
                 }
@@ -10396,7 +10624,16 @@ impl<'a> Lower<'a> {
         let (dest, dest_hi) = (&dest, &dest_hi);
         let (callee, fref, vals) = self.call_words(f, target, args)?;
         let roots = if self.plan.may_gc.contains(&callee) { self.epoch_mark() } else { None };
-        let prev = if self.plan.runtime_reach.contains(&callee) { Some(self.push_call()) } else { None };
+        let prev = if self.plan.runtime_reach.contains(&callee) {
+            // Only an ordinary non-tail call to this exact compiled body.
+            // A missing entry id never falls back to a debug alias.
+            let wait = if self.plan.wait_records && dest_hi.is_none() && dest_more.is_empty()
+                && args == f.params.as_slice() && !self.plan.drops.contains(&callee)
+            {
+                self.plan.pcs.get(&target).copied().and_then(|pc| self.wait_record(f, *dest, Some(pc)))
+            } else { None };
+            Some(self.push_record(wait))
+        } else { None };
         let call = self.b.ins().call(fref, &vals);
         let results = self.b.inst_results(call).to_vec();
         if let Some(prev) = prev {
@@ -10424,17 +10661,61 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Check the actual unwind homes against SSA before entering the
+    /// host or the helper. A mismatch disarms the entire local set.
+    fn wait_record(&mut self, f: &MirFunc, dest: ValueId, callee: Option<u32>) -> Option<WaitRecord> {
+        let proof = f.wait_owners.as_ref()?;
+        let tag = match (proof.task_entry, callee) {
+            (true, None) => machine::native::WAIT_SITE_TAG,
+            (true, Some(_)) => machine::native::WAIT_CALLER_TAG,
+            (false, None) => machine::native::WAIT_HELPER_TAG,
+            (false, Some(_)) => return None,
+        };
+        if proof.site != dest || self.is_pad || self.body_id.is_none()
+            || self.pad_fn.is_none() || proof.slots.is_empty()
+        {
+            return None;
+        }
+        let slot = self.homes_slot?;
+        let counted = f.counted_homes()?;
+        let mut mask = 0u64;
+        for &(_, h) in &proof.slots {
+            let bit = 1u64.checked_shl(u32::from(h))?;
+            if usize::from(h) >= f.homes.len() || counted & bit == 0 || mask & bit != 0 {
+                return None;
+            }
+            mask |= bit;
+        }
+        let mut armed = self.b.ins().iconst(types::I64, mask as i64);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        for &(owner, h) in &proof.slots {
+            let word = self.b.ins().stack_load(types::I64, types::I64, slot, i32::from(h) * 8);
+            let expected = self.get(f, owner);
+            let same = self.b.ins().icmp(IntCC::Equal, word, expected);
+            let live = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, 0);
+            let ok = self.b.ins().band(same, live);
+            armed = self.b.ins().select(ok, armed, zero);
+        }
+        Some(WaitRecord { base: self.b.ins().stack_addr(types::I64, slot, 0), mask: armed, tag, callee })
+    }
+
     /// Before a call that may run interpreted code: link this frame's call site
     /// into `NativeCtx::calls`, so a panic the runtime reports meanwhile names
     /// this frame in its backtrace. Returns the chain's previous head.
     fn push_call(&mut self) -> cranelift_codegen::ir::Value {
-        let slot = match self.calls_slot {
-            Some(s) => s,
-            None => {
+        self.push_record(None)
+    }
+
+    fn push_record(&mut self, wait: Option<WaitRecord>) -> cranelift_codegen::ir::Value {
+        // Other calls keep the two-word record, even in this body.
+        let slot = match (wait, self.calls_slot) {
+            (Some(record), _) => self.b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                cranelift_codegen::ir::StackSlotKind::ExplicitSlot, if record.callee.is_some() { 40 } else { 32 }, 3,
+            )),
+            (None, Some(s)) => s,
+            (None, None) => {
                 let s = self.b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
-                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
-                    16,
-                    3,
+                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 16, 3,
                 ));
                 self.calls_slot = Some(s);
                 s
@@ -10444,7 +10725,16 @@ impl<'a> Lower<'a> {
         let cx = self.cx();
         let prev = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_CALLS);
         self.b.ins().stack_store(types::I64, prev, slot, 0);
-        let site = self.site();
+        let mut site = self.site();
+        if let Some(WaitRecord { base, mask, tag, callee }) = wait {
+            site |= tag as i64;
+            if let Some(pc) = callee {
+                let target = self.b.ins().iconst(types::I64, i64::from(pc));
+                self.b.ins().stack_store(types::I64, target, slot, 32);
+            }
+            self.b.ins().stack_store(types::I64, base, slot, 16);
+            self.b.ins().stack_store(types::I64, mask, slot, 24);
+        }
         let site = self.b.ins().iconst(types::I64, site);
         self.b.ins().stack_store(types::I64, site, slot, 8);
         let at = self.b.ins().stack_addr(types::I64, slot, 0);
@@ -10470,30 +10760,28 @@ impl<'a> Lower<'a> {
     }
 
     /// The words of `vs` in a new stack slot, in order; its address.
-    /// Inline allocation of `obj` (`machine::native::inline_object`): with
-    /// the heap's gate open (and, for an instance, no `drop` on its type)
-    /// and room in its nursery chunk, bump the class's cursor, write the
-    /// slot's image with `words` in place and count the object, then jump
-    /// to `join` with its address. Otherwise the code after this (the
-    /// current block, on return) calls the helper, which refills.
+    /// Inline allocation of `obj` (`machine::native::inline_object`): a
+    /// slot `RcReuse` kept, or one the strategy's `alloc` hook gives (with
+    /// the heap's gate open, for an instance no `drop` on its type, and
+    /// room in the class's chunk or a slot freed early), then the slot's
+    /// image with `words` in place, and a jump to `join` with its address.
+    /// Otherwise the code after this (the current block, on return) calls
+    /// the helper, which refills. With `region`, an arena region's object
+    /// (memory strategies step 4c): the region's `alloc` hook gives the
+    /// slot, and the object is born with the immortal count.
     #[allow(clippy::too_many_arguments)]
-    fn inline_alloc(&mut self, f: &MirFunc, obj: &machine::native::InlineObject, kind: MirAllocKind, words: &[ValueId], extra: u64, join: Block, reuse: Option<cranelift_codegen::ir::Value>, owned: u32, born: bool) {
-        use machine::native::{
-            BUMP_BYTES, BUMP_END, BUMP_FREE, BUMP_FREE_LINK, BUMP_NEXT, COUNTS_ALLOC_BYTES, COUNTS_FIN_LEN, COUNTS_FIN_WORDS, COUNTS_INLINE_GATE,
-            COUNTS_LIVE_COUNT, NATIVE_CTX_ALLOC_BUMPS, NATIVE_CTX_ALLOC_COUNTS,
-        };
+    fn inline_alloc(&mut self, f: &MirFunc, obj: &machine::native::InlineObject, kind: MirAllocKind, words: &[ValueId], extra: u64, join: Block, reuse: Option<cranelift_codegen::ir::Value>, owned: u32, born: bool, region: bool) {
+        use machine::native::{COUNTS_ALLOC_BYTES, COUNTS_FIN_LEN, COUNTS_FIN_WORDS, COUNTS_INLINE_GATE, NATIVE_CTX_ALLOC_COUNTS};
         let mem = MemFlagsData::trusted();
         let slow = self.b.create_block();
         let bump = self.b.create_block();
         let fast = self.b.create_block();
-        let cx = self.cx();
-        let counts = self.b.ins().load(types::I64, mem, cx, NATIVE_CTX_ALLOC_COUNTS);
-        let gate = self.b.ins().load(types::I64, mem, counts, COUNTS_INLINE_GATE);
         self.b.append_block_param(fast, types::I64);
         // A type with a `drop` stays out of the nursery: the helper
         // allocates it old and lists it. Jumps to `ok` (with `args`) when
         // the inline allocation may go on.
-        let young_ok = |this: &mut Self, ok: Block, args: &[cranelift_codegen::ir::BlockArg]| {
+        let young_ok = |this: &mut Self, counts: cranelift_codegen::ir::Value, ok: Block, args: &[cranelift_codegen::ir::BlockArg]| {
+            let gate = this.b.ins().load(types::I64, mem, counts, COUNTS_INLINE_GATE);
             let MirAllocKind::Object { type_id, .. } = kind else {
                 this.b.ins().brif(gate, ok, args, slow, &[]);
                 return;
@@ -10525,44 +10813,42 @@ impl<'a> Lower<'a> {
             let (kept, take, fresh) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
             self.b.ins().brif(slot, kept, &[], fresh, &[]);
             self.b.switch_to_block(kept);
-            young_ok(self, take, &[]);
-            // The placeholder the slot holds goes (`Heap::hold_slot`): the
-            // new object is counted in below.
+            let cx = self.cx();
+            let counts = self.b.ins().load(types::I64, mem, cx, NATIVE_CTX_ALLOC_COUNTS);
+            young_ok(self, counts, take, &[]);
+            // The new object takes the place of the placeholder the slot
+            // holds (`Heap::hold_slot`): one object still, of its size.
             self.b.switch_to_block(take);
-            for (off, by) in [(COUNTS_ALLOC_BYTES, machine::Heap::HELD_SLOT_BYTES as i64), (COUNTS_LIVE_COUNT, 1)] {
-                let c = self.b.ins().load(types::I64, mem, counts, off);
-                let c = self.b.ins().iadd_imm_s(c, -by);
-                self.b.ins().store(mem, c, counts, off);
-            }
+            let c = self.b.ins().load(types::I64, mem, counts, COUNTS_ALLOC_BYTES);
+            let c = self.b.ins().iadd_imm_s(c, i64::from(obj.size) - machine::Heap::HELD_SLOT_BYTES as i64);
+            self.b.ins().store(mem, c, counts, COUNTS_ALLOC_BYTES);
             self.b.ins().jump(fast, &[slot.into()]);
             self.b.switch_to_block(fresh);
         }
-        young_ok(self, bump, &[]);
+        // A fresh slot: the strategy's `alloc` hook, which counts it
+        // allocated, or the helper.
+        self.b.ins().jump(bump, &[]);
         self.b.switch_to_block(bump);
-        let cx = self.cx();
-        let bumps = self.b.ins().load(types::I64, mem, cx, NATIVE_CTX_ALLOC_BUMPS);
-        let cursor = self.b.ins().iadd_imm_s(bumps, i64::from(obj.class) * i64::from(BUMP_BYTES));
-        // The bump pointer first; when its chunk is spent, a slot freed
-        // early since the last minor (#2881), else the helper. Programs that
-        // free nothing pay no extra load on the fast path.
-        let at = self.b.ins().load(types::I64, mem, cursor, BUMP_NEXT);
-        let end = self.b.ins().load(types::I64, mem, cursor, BUMP_END);
-        let next = self.b.ins().iadd_imm_s(at, i64::from(obj.slot));
-        let fits = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, next, end);
-        let bumped = self.b.create_block();
-        let spent = self.b.create_block();
-        self.b.ins().brif(fits, bumped, &[], spent, &[]);
-        self.b.switch_to_block(bumped);
-        self.b.ins().store(mem, next, cursor, BUMP_NEXT);
+        let type_id = match kind {
+            MirAllocKind::Object { type_id, .. } => i64::from(type_id),
+            _ => -1,
+        };
+        let hook_args: Vec<_> = [i64::from(obj.class), i64::from(obj.slot), i64::from(obj.size), type_id]
+            .into_iter()
+            .map(|k| (self.b.ins().iconst(types::I64, k), Some(k)))
+            .collect();
+        let plan = self.plan;
+        let at = match region.then_some(plan.region_alloc.as_ref()).flatten() {
+            Some(hook) => self.emit_hook_body(hook, true, &hook_args, Some(slow)),
+            None => self.emit_hook_with(ALLOC, &hook_args, Some(slow)),
+        }
+        .expect("`alloc` returns the slot");
+        // A region's object is born with the immortal count: no count
+        // change touches it, and the region's end gives it back.
+        let born_count = if region { machine::COUNT_IMMORTAL } else { self.plan.born_count };
+        // A region's object is the region's to free, never the collector's.
+        let traced = !region && self.plan.born_traced;
         self.b.ins().jump(fast, &[at.into()]);
-        self.b.switch_to_block(spent);
-        let free = self.b.ins().load(types::I64, mem, cursor, BUMP_FREE);
-        let reuse = self.b.create_block();
-        self.b.ins().brif(free, reuse, &[], slow, &[]);
-        self.b.switch_to_block(reuse);
-        let link = self.b.ins().load(types::I64, mem, free, BUMP_FREE_LINK);
-        self.b.ins().store(mem, link, cursor, BUMP_FREE);
-        self.b.ins().jump(fast, &[free.into()]);
         self.b.switch_to_block(fast);
         let at = self.b.block_params(fast)[0];
         let first = obj.words_at as usize;
@@ -10577,7 +10863,7 @@ impl<'a> Lower<'a> {
                     let (_, by) = obj.self_ptr.unwrap_or_default();
                     self.b.ins().iadd_imm_s(at, i64::from(by))
                 }
-                None => self.b.ins().iconst(types::I64, born_image(img, i, born) as i64),
+                None => self.b.ins().iconst(types::I64, born_image(img, i, born, born_count, traced) as i64),
             };
             self.b.ins().store(mem, x, at, (i * 8) as i32);
         }
@@ -10598,7 +10884,7 @@ impl<'a> Lower<'a> {
                 let x = self.get(f, v);
                 let x = self.coerce(x, types::I64);
                 if counted_inline(vt) {
-                    self.emit_rc(x, false);
+                    self.emit_hook(RETAIN, x);
                 } else {
                     let (call, done) = self.maybe_object(x);
                     self.b.switch_to_block(call);
@@ -10609,11 +10895,6 @@ impl<'a> Lower<'a> {
                     self.b.switch_to_block(done);
                 }
             }
-        }
-        for (off, by) in [(COUNTS_ALLOC_BYTES, i64::from(obj.size)), (COUNTS_LIVE_COUNT, 1)] {
-            let c = self.b.ins().load(types::I64, mem, counts, off);
-            let c = self.b.ins().iadd_imm_s(c, by);
-            self.b.ins().store(mem, c, counts, off);
         }
         self.b.ins().jump(join, &[at.into()]);
         self.b.switch_to_block(slow);
@@ -11159,7 +11440,7 @@ impl<'a> Lower<'a> {
     /// in-place paths ([`Self::payload_views`]).
     fn enum_tag_word(&mut self, o: cranelift_codegen::ir::Value, view: Option<(Variable, Variable)>) -> cranelift_codegen::ir::Value {
         let o = self.coerce(o, types::I64);
-        let l = machine::native::product_slots();
+        let l = product_slots();
         let flags = MemFlagsData::trusted();
         let (kind, storage, inline, spill_test, spill, slow, done) = (
             self.b.create_block(),
@@ -11221,7 +11502,7 @@ impl<'a> Lower<'a> {
     /// bails when `o` is not an enum.
     fn enum_tag(&mut self, o: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
         let o = self.coerce(o, types::I64);
-        let l = machine::native::product_slots();
+        let l = product_slots();
         let flags = MemFlagsData::trusted();
         let (kind, read, slow, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.append_block_param(done, types::I64);
@@ -11314,7 +11595,7 @@ impl<'a> Lower<'a> {
         let Some(&vars) = self.views.get(&v) else {
             return;
         };
-        if !self.stored.contains(&v) && (!at_def || self.byte_read.contains(&v) || self.lazy_views.contains(&v)) && machine::native::array_slots().inline_view {
+        if !self.stored.contains(&v) && (!at_def || self.byte_read.contains(&v) || self.lazy_views.contains(&v)) && array_slots().inline_view {
             let a = self.get(f, v);
             let a = self.coerce(a, types::I64);
             let [st, p, words, bytes, singles] = self.inline_view(a);
@@ -11332,7 +11613,7 @@ impl<'a> Lower<'a> {
         // array, and the test's blocks before its loop cost the loop
         // registers (#3290, as #3115). The two ways meet in the state word
         // alone, the pointer and length read from the view slot after.
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let not_array = l.inline_view && ty_of(f, v) == MirTy::HeapRef && !(at_def && self.indexed.contains(&v));
         let out = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
         let r = if not_array {
@@ -11436,7 +11717,7 @@ impl<'a> Lower<'a> {
     /// or its singles ([`machine::VIEW_SINGLES`]), with the length in its
     /// kind's slot and `0` in the others; else state `0` and no length.
     fn inline_view(&mut self, a: cranelift_codegen::ir::Value) -> [cranelift_codegen::ir::Value; 5] {
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let (kind_b, tag_b, words_b, bytes_test, bytes_b, join) =
             (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
@@ -11951,7 +12232,7 @@ impl<'a> Lower<'a> {
         let sw = self.coerce(sw, types::I64);
         // An array (a scan's byte array) is no string: known, no bytes,
         // without the call.
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let (kind_b, call_b) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(kind_b);
         self.b.set_cold_block(call_b);
@@ -12243,7 +12524,7 @@ impl<'a> Lower<'a> {
     /// lane kernel reads anything else).
     fn stream_bytes(&mut self, f: &MirFunc, s: ValueId) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
         let (p, n) = self.str_bytes(f, s);
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let (arr, kind_b, tag_b, bytes_b, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
         for _ in 0..3 {
@@ -12329,6 +12610,11 @@ impl<'a> Lower<'a> {
     /// its result word. The second word of a pair result is left in the
     /// context for the caller to read.
     fn host_call(&mut self, f: &MirFunc, native_id: u16, layout: u8, args: &[ValueId]) -> cranelift_codegen::ir::Value {
+        self.host_call_with_wait(f, native_id, layout, args, None)
+    }
+
+    fn host_call_with_wait(&mut self, f: &MirFunc, native_id: u16, layout: u8, args: &[ValueId],
+        wait: Option<WaitRecord>) -> cranelift_codegen::ir::Value {
         let fp = self.b.ins().iconst(types::I64, i64::from(native_id));
         let lay = self.b.ins().iconst(types::I64, i64::from(layout));
         let p = self.words_slot(f, args);
@@ -12337,7 +12623,7 @@ impl<'a> Lower<'a> {
         // this frame's words are roots.
         let collect = machine::native::direct_host_natives().get(usize::from(native_id)).is_some_and(|h| h.collect || h.on_machine);
         let roots = if collect { self.epoch_mark() } else { None };
-        let prev = if collect { Some(self.push_call()) } else { None };
+        let prev = if collect { Some(self.push_record(wait)) } else { None };
         let cx = self.cx();
         let call = self.b.ins().call(self.host, &[cx, fp, lay, p, n]);
         let w = self.b.inst_results(call)[0];
@@ -12353,7 +12639,7 @@ impl<'a> Lower<'a> {
     /// current block, which is reached only when `a` is a non-null array
     /// holding words; anything else branches to `slow`.
     fn array_words(&mut self, a: cranelift_codegen::ir::Value, slow: Block) -> [cranelift_codegen::ir::Value; 3] {
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let (kind_b, tag_b, words_b) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.ins().brif(a, kind_b, &[], slow, &[]);
@@ -12377,7 +12663,7 @@ impl<'a> Lower<'a> {
     /// field shares with another field is marked shared, which the caller
     /// tests next.
     fn vec_words(&mut self, a: cranelift_codegen::ir::Value, slow: Block) -> [cranelift_codegen::ir::Value; 3] {
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let words_b = self.b.create_block();
         let tag = self.b.ins().uload8(types::I64, t, a, l.data_at as i32);
@@ -12597,6 +12883,87 @@ impl<'a> Lower<'a> {
     /// cells address never changes while the object lives, so its load may
     /// move out of a loop (#3204). A `float32` element is its `f32` in the
     /// cells and its `f64` word in a register.
+    /// A `mem::raw` op ([`raw_mem_op`]) as its instruction: a load
+    /// (zero-extended), a store of the low bytes, or a sequentially
+    /// consistent compare-and-swap or add of the word. The address is the
+    /// program's: nothing says what it aliases, so the flags are plain.
+    fn lower_raw_mem(&mut self, f: &MirFunc, native_id: u16, dest: ValueId, args: &[ValueId]) {
+        let m = MemFlagsData::new();
+        let ops: Vec<_> = args
+            .iter()
+            .map(|&a| {
+                let v = self.get(f, a);
+                self.coerce(v, types::I64)
+            })
+            .collect();
+        let unit = |this: &mut Self| this.b.ins().iconst(types::I64, 0);
+        // The strategy natives (step 3): the heap, a constant of the
+        // program, and the counting strategy's slow paths, called as an
+        // inline count calls them.
+        match native_id {
+            common::MEM_HEAP_ID => {
+                let cx = self.cx();
+                let heap = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_HEAP);
+                self.set(f, dest, heap);
+                return;
+            }
+            common::MEM_SHARES_ID => {
+                let shares = self.b.ins().iconst(types::I64, i64::from(self.plan.shares));
+                self.set(f, dest, shares);
+                return;
+            }
+            common::MEM_COUNTERS_ID | common::MEM_BUMPS_ID => {
+                let at = if native_id == common::MEM_COUNTERS_ID { machine::native::NATIVE_CTX_ALLOC_COUNTS } else { machine::native::NATIVE_CTX_ALLOC_BUMPS };
+                let cx = self.cx();
+                let x = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, at);
+                self.set(f, dest, x);
+                return;
+            }
+            common::MEM_COUNT_SHARED_ID => {
+                let cx = self.cx();
+                self.b.ins().call(self.rc, &[cx, ops[0], ops[1]]);
+                let u = unit(self);
+                self.set(f, dest, u);
+                return;
+            }
+            common::MEM_RELEASE_LAST_ID => {
+                let cx = self.cx();
+                self.b.ins().call(self.rc_last, &[cx, ops[0]]);
+                let u = unit(self);
+                self.set(f, dest, u);
+                return;
+            }
+            _ => {}
+        }
+        let at = ops[0];
+        let out = match native_id {
+            common::MEM_LOAD8_ID => self.b.ins().uload8(types::I64, m, at, 0),
+            common::MEM_LOAD16_ID => self.b.ins().uload16(types::I64, m, at, 0),
+            common::MEM_LOAD32_ID => self.b.ins().uload32(m, at, 0),
+            common::MEM_LOAD64_ID => self.b.ins().load(types::I64, m, at, 0),
+            common::MEM_STORE8_ID => {
+                self.b.ins().istore8(m, ops[1], at, 0);
+                unit(self)
+            }
+            common::MEM_STORE16_ID => {
+                self.b.ins().istore16(m, ops[1], at, 0);
+                unit(self)
+            }
+            common::MEM_STORE32_ID => {
+                self.b.ins().istore32(m, ops[1], at, 0);
+                unit(self)
+            }
+            common::MEM_STORE64_ID => {
+                self.b.ins().store(m, ops[1], at, 0);
+                unit(self)
+            }
+            common::MEM_CAS64_ID => self.b.ins().atomic_cas(m, at, ops[1], ops[2]),
+            common::MEM_FETCH_ADD64_ID => self.b.ins().atomic_rmw(types::I64, m, AtomicRmwOp::Add, at, ops[1]),
+            _ => unreachable!("not a mem::raw op"),
+        };
+        self.set(f, dest, out);
+    }
+
     fn lower_cells_op(&mut self, f: &MirFunc, op: CellsOp, dest: ValueId, args: &[ValueId]) {
         let t = MemFlagsData::trusted();
         let arg = |this: &mut Self, i: usize| {
@@ -12809,7 +13176,7 @@ impl<'a> Lower<'a> {
             }
             MapOp::Find { key } | MapOp::Upsert { key } | MapOp::Put { key, .. } => {
                 let upsert = !matches!(op, MapOp::Find { .. });
-                let l = machine::native::array_slots();
+                let l = array_slots();
                 // `map_put`: the map object's three fields, each a word
                 // array no other place shares (as `Cow`'s test reads the
                 // shared mark: a field holding another field's array is
@@ -12933,9 +13300,17 @@ impl<'a> Lower<'a> {
                     let at = self.b.ins().iadd(vp, off);
                     let old = self.b.ins().load(types::I64, t, at, 0);
                     self.b.ins().store(t, v, at, 0);
-                    if object {
-                        self.emit_rc(v, false);
-                        self.emit_rc(old, true);
+                    let plan = machine::map_table::PutPlan::replace(object);
+                    if plan.take_value() {
+                        self.emit_hook(RETAIN, v);
+                    }
+                    if plan.drop_value() {
+                        self.emit_hook(RELEASE, old);
+                    }
+                    if machine::map_table::PUT_ROUTE_CHECK {
+                        let id = self.b.ins().iconst(types::I64, plan.probe());
+                        let cx = self.cx();
+                        self.b.ins().call(self.probe, &[cx, id]);
                     }
                 }
                 self.b.ins().jump(join, &[found.into()]);
@@ -12958,7 +13333,7 @@ impl<'a> Lower<'a> {
                     let used = self.b.ins().load(types::I64, t, p, 8);
                     let reuse = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, tomb, 0);
                     let used1 = self.b.ins().iadd_imm_s(used, 1);
-                    let twice = self.b.ins().ishl_imm_u(used1, 1);
+                    let twice = self.b.ins().ishl_imm_u(used1, i64::from(machine::map_table::LOAD_SHIFT));
                     let no_grow = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, twice, cells);
                     let has_room = self.b.ins().icmp(IntCC::UnsignedLessThan, len, room);
                     let ok = self.b.ins().band(no_grow, has_room);
@@ -13013,7 +13388,8 @@ impl<'a> Lower<'a> {
                     if let Some((vals, v, object, _, vp, vlen, _)) = put {
                         // The key and the value appended, as `ArrayPush`
                         // appends: each gains an owner when it may name one.
-                        for (a, ap, alen, w, counted) in [(keys, kp, klen, k, key != KeyCmp::Word), (vals, vp, vlen, v, object)] {
+                        let plan = machine::map_table::PutPlan::append(key != KeyCmp::Word, object);
+                        for (a, ap, alen, w, counted) in [(keys, kp, klen, k, plan.take_key()), (vals, vp, vlen, v, plan.take_value())] {
                             let off = self.b.ins().ishl_imm_u(alen, 3);
                             let at = self.b.ins().iadd(ap, off);
                             self.b.ins().store(t, w, at, 0);
@@ -13022,8 +13398,15 @@ impl<'a> Lower<'a> {
                             let one = self.b.ins().iconst(types::I8, 1);
                             self.b.ins().store(t, one, a, l.refs_at as i32);
                             if counted {
-                                self.emit_rc(w, false);
+                                self.emit_hook(RETAIN, w);
                             }
+                        }
+                        if machine::map_table::PUT_ROUTE_CHECK {
+                            let fresh = self.b.ins().iconst(types::I64, plan.probe());
+                            let reused = self.b.ins().iconst(types::I64, plan.probe() + 8);
+                            let id = self.b.ins().select(reuse, reused, fresh);
+                            let cx = self.cx();
+                            self.b.ins().call(self.probe, &[cx, id]);
                         }
                     }
                     let res = self.b.ins().isub(none, n);
@@ -13150,7 +13533,7 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(fill);
         let o = self.b.block_params(fill)[0];
         for (i, &img) in sa.image.iter().enumerate() {
-            let x = self.b.ins().iconst(types::I64, born_image(img, i, born) as i64);
+            let x = self.b.ins().iconst(types::I64, born_image(img, i, born, self.plan.born_count, self.plan.born_traced) as i64);
             self.b.ins().store(t, x, o, (i * 8) as i32);
         }
         let len8 = self.b.ins().ireduce(types::I8, len);
@@ -13190,7 +13573,7 @@ impl<'a> Lower<'a> {
     /// jumps to the returned join block with its result.
     fn string_from_bytes_in_place(&mut self, f: &MirFunc, buf: ValueId, born: bool) -> Block {
         let t = MemFlagsData::trusted();
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let sa = machine::native::string_alloc();
         let b = self.get(f, buf);
         let b = self.coerce(b, types::I64);
@@ -13422,7 +13805,7 @@ impl<'a> Lower<'a> {
     /// loses the frame's. A store that is not owned counts `v`.
     fn owned_moves_in(&mut self, f: &MirFunc, v: cranelift_codegen::ir::Value, value: ValueId, owned: Option<ValueId>) {
         match owned {
-            None => self.emit_rc(v, false),
+            None => self.emit_hook(RETAIN, v),
             Some(o) if o == value => {}
             Some(o) => {
                 let r = self.get(f, o);
@@ -13431,8 +13814,8 @@ impl<'a> Lower<'a> {
                 let (moved, kept) = (self.b.create_block(), self.b.create_block());
                 self.b.ins().brif(same, kept, &[], moved, &[]);
                 self.b.switch_to_block(moved);
-                self.emit_rc(v, false);
-                self.emit_rc(r, true);
+                self.emit_hook(RETAIN, v);
+                self.emit_hook(RELEASE, r);
                 self.b.ins().jump(kept, &[]);
                 self.b.switch_to_block(kept);
             }
@@ -13445,64 +13828,361 @@ impl<'a> Lower<'a> {
         let Some(o) = owned else { return };
         let r = self.get(f, o);
         let r = self.coerce(r, types::I64);
-        self.emit_rc(r, true);
+        self.emit_hook(RELEASE, r);
     }
 
-    /// An inline `RcInc` / `RcDec` of `s`, a word that is an object or null
-    /// (a tag bit allowed): the header count is read and written here, and
-    /// the runtime is called only for a decrement that may release the
-    /// object, or for an object another thread's heap may name; nothing for
-    /// an immortal object. Leaves the builder after it.
-    fn emit_rc(&mut self, s: cranelift_codegen::ir::Value, dec: bool) {
-        let t = MemFlagsData::trusted();
-        // A word of an object type may still name none (a function value's
-        // code offset, a static's): only one in the heap's span is counted.
-        let (object, join) = self.maybe_object(s);
-        let change = self.b.create_block();
-        self.b.switch_to_block(object);
-        let o = self.b.ins().band_imm_u(s, !1i64);
-        if self.plan.shares {
-            // Another thread's heap may name it: the runtime counts it
-            // atomically and hands a last owner to its heap.
-            let (xheap, local) = (self.b.create_block(), self.b.create_block());
-            self.xheap_test(o, xheap, local);
-            self.b.set_cold_block(xheap);
-            self.b.switch_to_block(xheap);
-            let flag = self.b.ins().iconst(types::I64, i64::from(dec));
-            let cx = self.cx();
-            self.b.ins().call(self.rc, &[cx, s, flag]);
-            self.b.ins().jump(join, &[]);
-            self.b.switch_to_block(local);
+    /// The body of counting hook `which` ([`Plan::hooks`]: 0 `retain`, 1
+    /// `release`) in place, on the word `s`: an object of this heap has its
+    /// header count read and written here, and the strategy's slow paths
+    /// are called for a last owner and for an object another thread's heap
+    /// may name; nothing for an immortal object. A hook is a `#[no_alloc]` body of constants,
+    /// integer arithmetic and compares, `mem::raw` loads and stores and the
+    /// strategy natives; a branch on a constant (`mem::raw::shares()` is
+    /// one) goes one way, and a block that calls a slow path is cold.
+    /// Leaves the builder after it.
+    fn emit_hook(&mut self, which: usize, s: cranelift_codegen::ir::Value) {
+        self.emit_hook_with(which, &[(s, None)], None);
+    }
+
+    /// [`Self::emit_hook`] with arguments `args` (each with its value when
+    /// it is a constant, so branches on it go one way): its result, when
+    /// it has one. A `return 0` goes to `zero` when one is given (the
+    /// caller's slow path), with no test after the hook.
+    fn emit_hook_with(&mut self, which: usize, args: &[(cranelift_codegen::ir::Value, Option<i64>)], zero: Option<Block>) -> Option<cranelift_codegen::ir::Value> {
+        let plan = self.plan;
+        // The `alloc` hook's address; the count hooks return nothing (a
+        // unit, which MIR returns as a word nobody reads).
+        self.emit_hook_body(&plan.hooks[which], which == ALLOC, args, zero)
+    }
+
+    /// [`Self::emit_hook_with`] of hook body `hook`, which returns a word
+    /// when `ret`.
+    fn emit_hook_body(&mut self, hook: &MirFunc, ret: bool, args: &[(cranelift_codegen::ir::Value, Option<i64>)], zero: Option<Block>) -> Option<cranelift_codegen::ir::Value> {
+        // A class's tagged slot trailer stores its mask after a packed
+        // u16 slot number. Never promise natural alignment for that load.
+        let t = if hook.name == "mem_slab::owned_slots" { MemFlagsData::new().with_notrap() } else { MemFlagsData::trusted() };
+        let join = self.b.create_block();
+        if ret {
+            self.b.append_block_param(join, types::I64);
         }
-        let c = self.b.ins().uload32(t, o, machine::HEADER_COUNT_OFFSET);
-        let immortal = self.b.ins().icmp_imm_s(IntCC::Equal, c, i64::from(machine::COUNT_IMMORTAL));
-        if dec {
-            let (test, slow) = (self.b.create_block(), self.b.create_block());
-            self.b.ins().brif(immortal, join, &[], test, &[]);
-            self.b.switch_to_block(test);
-            // At one, the runtime takes the last owner and frees.
-            let last = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, c, 1);
-            self.b.ins().brif(last, slow, &[], change, &[]);
-            self.b.switch_to_block(change);
-            let n = self.b.ins().iadd_imm_s(c, -1);
-            self.b.ins().istore32(t, n, o, machine::HEADER_COUNT_OFFSET);
-            self.b.ins().jump(join, &[]);
-            // The last owner: the module's `coil_rc_last` frees a young
-            // string in place, anything else through the runtime. One call
-            // here, out of line, as the runtime call it stands for was.
-            self.b.set_cold_block(slow);
-            self.b.switch_to_block(slow);
-            let cx = self.cx();
-            self.b.ins().call(self.rc_last, &[cx, s]);
-            self.b.ins().jump(join, &[]);
-        } else {
-            self.b.ins().brif(immortal, join, &[], change, &[]);
-            self.b.switch_to_block(change);
-            let n = self.b.ins().iadd_imm_s(c, 1);
-            self.b.ins().istore32(t, n, o, machine::HEADER_COUNT_OFFSET);
-            self.b.ins().jump(join, &[]);
+        let blocks: HashMap<BlockId, Block> = hook.blocks.iter().map(|bb| (bb.id, self.b.create_block())).collect();
+        // A block's phis are its parameters, in order.
+        let mut phis: HashMap<BlockId, Vec<HookPhi>> = HashMap::default();
+        for bb in &hook.blocks {
+            for inst in &bb.insts {
+                if let MirInst::Phi { dest, args, .. } = inst {
+                    self.b.append_block_param(blocks[&bb.id], types::I64);
+                    phis.entry(bb.id).or_default().push((*dest, args.clone()));
+                }
+            }
+        }
+        let mut vals: HashMap<ValueId, cranelift_codegen::ir::Value> = HashMap::default();
+        let mut known: HashMap<ValueId, i64> = HashMap::default();
+        // A compare's own result, and whether a `Not` of it is wanted.
+        let mut flags: HashMap<ValueId, (cranelift_codegen::ir::Value, bool)> = HashMap::default();
+        assert_eq!(hook.params.len(), args.len(), "hook {}: arguments", hook.name);
+        for (&p, &(a, k)) in hook.params.iter().zip(args) {
+            vals.insert(p, a);
+            if let Some(k) = k {
+                known.insert(p, k);
+            }
+        }
+        self.b.ins().jump(blocks[&hook.entry], &[]);
+        let slow = |id: u16| id == common::MEM_COUNT_SHARED_ID || id == common::MEM_RELEASE_LAST_ID || id == common::MEM_RELEASE_WORD_ID || id == common::MEM_RELEASE_TREE_ID || id == common::MEM_REGION_REFILL_ID || (common::MEM_OS_MAP_ID..common::MEM_OS_PAGE_SIZE_ID).contains(&id);
+        for bb in &hook.blocks {
+            let block = blocks[&bb.id];
+            if bb.insts.iter().any(|i| matches!(i, MirInst::HostInvoke { native_id, .. } if slow(*native_id))) {
+                self.b.set_cold_block(block);
+            }
+            self.b.switch_to_block(block);
+            for (k, (dest, _)) in phis.get(&bb.id).into_iter().flatten().enumerate() {
+                vals.insert(*dest, self.b.block_params(block)[k]);
+            }
+            for inst in &bb.insts {
+                let v = |id: &ValueId| *vals.get(id).unwrap_or_else(|| panic!("hook {}: {id:?} has no value", hook.name));
+                let out = match inst {
+                    // A coverage probe: the hooks are no program's lines.
+                    MirInst::Phi { .. } | MirInst::Probe { .. } => continue,
+                    MirInst::Const { dest, c } => {
+                        let k = match *c {
+                            MirConst::I64(k) => k,
+                            MirConst::Bool(b) => i64::from(b),
+                            MirConst::F64(_) => panic!("hook {}: a float", hook.name),
+                        };
+                        known.insert(*dest, k);
+                        (*dest, self.b.ins().iconst(types::I64, k))
+                    }
+                    MirInst::Bin { dest, op, ty: MirTy::I64 | MirTy::Bool, lhs, rhs } => {
+                        let (l, r) = (v(lhs), v(rhs));
+                        if let (Some(&a), Some(&b)) = (known.get(lhs), known.get(rhs)) {
+                            let k = match op {
+                                MirBinOp::BitAnd => Some(a & b),
+                                MirBinOp::BitOr => Some(a | b),
+                                MirBinOp::Xor => Some(a ^ b),
+                                MirBinOp::Shl => Some(a.wrapping_shl(b as u32)),
+                                MirBinOp::Shr => Some(a.wrapping_shr(b as u32)),
+                                _ => None,
+                            };
+                            if let Some(k) = k {
+                                known.insert(*dest, k);
+                            }
+                        }
+                        let x = match op {
+                            MirBinOp::BitAnd => self.b.ins().band(l, r),
+                            MirBinOp::BitOr => self.b.ins().bor(l, r),
+                            MirBinOp::Xor => self.b.ins().bxor(l, r),
+                            MirBinOp::Shl => self.b.ins().ishl(l, r),
+                            MirBinOp::Shr => self.b.ins().sshr(l, r),
+                            _ => panic!("hook {}: `{}` may trap; use prelude::num's wrapping forms", hook.name, op.as_str(MirTy::I64)),
+                        };
+                        (*dest, x)
+                    }
+                    // A negative literal, as an unoptimized body (`coil
+                    // debug`, `-O0`) leaves it; `!` of a test.
+                    MirInst::Unary { dest, op: MirUnaryOp::Neg, src } if known.contains_key(src) => {
+                        let k = known[src].wrapping_neg();
+                        known.insert(*dest, k);
+                        (*dest, self.b.ins().iconst(types::I64, k))
+                    }
+                    MirInst::Unary { dest, op: MirUnaryOp::Not, src } if hook.types.get(src.0 as usize) == Some(&MirTy::Bool) => {
+                        let x = v(src);
+                        (*dest, self.b.ins().bxor_imm_u(x, 1))
+                    }
+                    MirInst::Cmp { dest, op, ty, lhs, rhs } if !ty.is_float() => {
+                        let cc = match op {
+                            MirCmpOp::Lt => IntCC::SignedLessThan,
+                            MirCmpOp::Le => IntCC::SignedLessThanOrEqual,
+                            MirCmpOp::Gt => IntCC::SignedGreaterThan,
+                            MirCmpOp::Ge => IntCC::SignedGreaterThanOrEqual,
+                            MirCmpOp::Eq => IntCC::Equal,
+                            MirCmpOp::Ne => IntCC::NotEqual,
+                            MirCmpOp::ULt => IntCC::UnsignedLessThan,
+                            MirCmpOp::ULe => IntCC::UnsignedLessThanOrEqual,
+                            MirCmpOp::UGt => IntCC::UnsignedGreaterThan,
+                            MirCmpOp::UGe => IntCC::UnsignedGreaterThanOrEqual,
+                        };
+                        if let (Some(&a), Some(&b)) = (known.get(lhs), known.get(rhs)) {
+                            let k = match op {
+                                MirCmpOp::Lt => a < b,
+                                MirCmpOp::Le => a <= b,
+                                MirCmpOp::Gt => a > b,
+                                MirCmpOp::Ge => a >= b,
+                                MirCmpOp::Eq => a == b,
+                                MirCmpOp::Ne => a != b,
+                                MirCmpOp::ULt => (a as u64) < (b as u64),
+                                MirCmpOp::ULe => (a as u64) <= (b as u64),
+                                MirCmpOp::UGt => (a as u64) > (b as u64),
+                                MirCmpOp::UGe => (a as u64) >= (b as u64),
+                            };
+                            known.insert(*dest, i64::from(k));
+                        }
+                        let c = self.b.ins().icmp(cc, v(lhs), v(rhs));
+                        // A branch on it takes the compare itself, which
+                        // the backend fuses with the jump.
+                        flags.insert(*dest, (c, false));
+                        (*dest, self.b.ins().uextend(types::I64, c))
+                    }
+                    MirInst::Unary { dest, op: MirUnaryOp::Not, src } => {
+                        if let Some(&k) = known.get(src) {
+                            known.insert(*dest, i64::from(k == 0));
+                        }
+                        if let Some(&(c, not)) = flags.get(src) {
+                            flags.insert(*dest, (c, !not));
+                        }
+                        (*dest, self.b.ins().bxor_imm_u(v(src), 1))
+                    }
+                    MirInst::HostInvoke { dest, dest_hi: None, native_id, args, .. } => {
+                        let a: Vec<_> = args.iter().map(v).collect();
+                        let unit = |this: &mut Self| this.b.ins().iconst(types::I64, 0);
+                        let x = match *native_id {
+                            common::MEM_HEAP_ID => {
+                                let cx = self.cx();
+                                self.b.ins().load(types::I64, t, cx, NATIVE_CTX_HEAP)
+                            }
+                            common::MEM_SHARES_ID => {
+                                known.insert(*dest, i64::from(self.plan.shares));
+                                self.b.ins().iconst(types::I64, i64::from(self.plan.shares))
+                            }
+                            common::MEM_LOAD8_ID => self.b.ins().uload8(types::I64, t, a[0], 0),
+                            common::MEM_LOAD16_ID => self.b.ins().uload16(types::I64, t, a[0], 0),
+                            common::MEM_LOAD32_ID => self.b.ins().uload32(t, a[0], 0),
+                            // Concurrent slab readers pair with the writer's publishing CAS.
+                            common::MEM_LOAD64_ID if matches!(hook.name.as_str(), "mem_slab::chunk_of" | "mem_slab::publish" | "mem_slab::unlink_chunk") =>
+                                self.b.ins().atomic_load(types::I64, t, a[0]),
+                            common::MEM_LOAD64_ID => self.b.ins().load(types::I64, t, a[0], 0),
+                            common::MEM_STORE8_ID => {
+                                self.b.ins().istore8(t, a[1], a[0], 0);
+                                unit(self)
+                            }
+                            common::MEM_STORE16_ID => {
+                                self.b.ins().istore16(t, a[1], a[0], 0);
+                                unit(self)
+                            }
+                            common::MEM_STORE32_ID => {
+                                self.b.ins().istore32(t, a[1], a[0], 0);
+                                unit(self)
+                            }
+                            common::MEM_STORE64_ID => {
+                                self.b.ins().store(t, a[1], a[0], 0);
+                                unit(self)
+                            }
+                            common::NUM_WRAPPING_ADD_ID | common::NUM_WRAPPING_SUB_ID | common::NUM_WRAPPING_MUL_ID => {
+                                if let (Some(&x), Some(&y)) = (known.get(&args[0]), known.get(&args[1])) {
+                                    let k = match *native_id {
+                                        common::NUM_WRAPPING_ADD_ID => x.wrapping_add(y),
+                                        common::NUM_WRAPPING_SUB_ID => x.wrapping_sub(y),
+                                        _ => x.wrapping_mul(y),
+                                    };
+                                    known.insert(*dest, k);
+                                }
+                                match *native_id {
+                                    common::NUM_WRAPPING_ADD_ID => self.b.ins().iadd(a[0], a[1]),
+                                    common::NUM_WRAPPING_SUB_ID => self.b.ins().isub(a[0], a[1]),
+                                    _ => self.b.ins().imul(a[0], a[1]),
+                                }
+                            }
+                            common::MEM_COUNTERS_ID | common::MEM_BUMPS_ID => {
+                                let at = if *native_id == common::MEM_COUNTERS_ID { machine::native::NATIVE_CTX_ALLOC_COUNTS } else { machine::native::NATIVE_CTX_ALLOC_BUMPS };
+                                let cx = self.cx();
+                                self.b.ins().load(types::I64, t, cx, at)
+                            }
+                            common::MEM_LAYOUT_ID => {
+                                let Some(&k) = known.get(&args[0]) else {
+                                    panic!("hook {}: mem::raw::layout takes a constant", hook.name)
+                                };
+                                let x = machine::layout_value(k);
+                                known.insert(*dest, x);
+                                self.b.ins().iconst(types::I64, x)
+                            }
+                            common::MEM_COUNT_SHARED_ID => {
+                                let cx = self.cx();
+                                self.b.ins().call(self.rc, &[cx, a[0], a[1]]);
+                                unit(self)
+                            }
+                            common::MEM_RELEASE_LAST_ID => {
+                                let cx = self.cx();
+                                self.b.ins().call(self.rc_last, &[cx, a[0]]);
+                                unit(self)
+                            }
+                            common::MEM_RELEASE_TREE_ID => {
+                                let cx = self.cx();
+                                self.b.ins().call(self.rc_tree, &[cx, a[0]]);
+                                unit(self)
+                            }
+                            // The runtime's release: `typed` 1 is
+                            // `coil_native_rc`'s three (a slot start at its
+                            // last owner), 0 its plain decrement.
+                            common::MEM_RELEASE_WORD_ID => {
+                                let cx = self.cx();
+                                let how = match known.get(&args[1]) {
+                                    Some(1) => self.b.ins().iconst(types::I64, 3),
+                                    Some(_) => self.b.ins().iconst(types::I64, 1),
+                                    None => {
+                                        let typed = self.b.ins().ishl_imm_u(a[1], 1);
+                                        self.b.ins().bor_imm_u(typed, 1)
+                                    }
+                                };
+                                self.b.ins().call(self.rc, &[cx, a[0], how]);
+                                unit(self)
+                            }
+                            common::MEM_CAS64_ID => self.b.ins().atomic_cas(t, a[0], a[1], a[2]),
+                            common::MEM_FETCH_ADD64_ID => self.b.ins().atomic_rmw(types::I64, t, AtomicRmwOp::Add, a[0], a[1]),
+                            // A region's next chunk and OS pages: the
+                            // runtime's host call, on the words in a stack
+                            // slot.
+                            common::MEM_COPY_ID | common::MEM_HOST_AVAILABLE_ID..=common::MEM_HOST_FREE_ID | common::MEM_OS_MAP_ID..=common::MEM_OS_PAGE_SIZE_ID if compiler::macros::STACK_HOOKS.contains(&hook.name.as_str()) || compiler::macros::SLAB_HOOKS.contains(&hook.name.as_str()) => {
+                                // A stack can outlive the heap. Its context is the OS page
+                                // callback itself, including when freeing a parked fiber.
+                                let mut sig = Signature::new(self.c_conv);
+                                sig.params.extend((0..4).map(|_| AbiParam::new(types::I64)));
+                                sig.returns.push(AbiParam::new(types::I64));
+                                let sig = self.b.import_signature(sig);
+                                let id = self.b.ins().iconst(types::I64, i64::from(*native_id));
+                                let zero = self.b.ins().iconst(types::I64, 0);
+                                let mut args = [id, zero, zero, zero];
+                                args[1..][..a.len()].copy_from_slice(&a);
+                                let provider = if compiler::macros::SLAB_HOOKS.contains(&hook.name.as_str()) {
+                                    // The slab also passes its stock entry to the page provider.
+                                    if *native_id != common::MEM_COPY_ID && *native_id != common::MEM_HOST_RESIZE_ID {
+                                        assert!(a.len() <= 2);
+                                        args[3] = self.b.ins().load(types::I64, t, self.ctx, 8);
+                                    }
+                                    self.b.ins().load(types::I64, t, self.ctx, 0)
+                                } else {
+                                    self.ctx
+                                };
+                                let call = self.b.ins().call_indirect(sig, provider, &args);
+                                self.b.inst_results(call)[0]
+                            }
+                            common::MEM_REGION_REFILL_ID | common::MEM_OS_MAP_ID..=common::MEM_OS_PAGE_SIZE_ID => {
+                                let MirInst::HostInvoke { layout, .. } = inst else { unreachable!() };
+                                let slot = self.b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, (8 * a.len()) as u32, 3));
+                                for (k, &x) in a.iter().enumerate() {
+                                    self.b.ins().stack_store(types::I64, x, slot, (8 * k) as i32);
+                                }
+                                let p = self.b.ins().stack_addr(types::I64, slot, 0);
+                                let fp = self.b.ins().iconst(types::I64, i64::from(*native_id));
+                                let lay = self.b.ins().iconst(types::I64, i64::from(*layout));
+                                let n = self.b.ins().iconst(types::I64, a.len() as i64);
+                                let cx = self.cx();
+                                let call = self.b.ins().call(self.host, &[cx, fp, lay, p, n]);
+                                self.b.inst_results(call)[0]
+                            }
+                            id => panic!("hook {}: host native {id} is not a hook's", hook.name),
+                        };
+                        (*dest, x)
+                    }
+                    other => panic!("hook {}: {other:?} is not a hook's", hook.name),
+                };
+                vals.insert(out.0, out.1);
+            }
+            // The phi arguments a jump from this block to `to` passes.
+            let edge = |vals: &HashMap<ValueId, cranelift_codegen::ir::Value>, to: BlockId| -> Vec<cranelift_codegen::ir::BlockArg> {
+                phis.get(&to)
+                    .into_iter()
+                    .flatten()
+                    .map(|(_, args)| {
+                        let (_, from) = args.iter().find(|(b, _)| *b == bb.id).expect("a phi names each predecessor");
+                        vals[from].into()
+                    })
+                    .collect()
+            };
+            match bb.term.as_ref().expect("a hook block ends") {
+                Terminator::Jump { dest } => {
+                    let args = edge(&vals, *dest);
+                    self.b.ins().jump(blocks[dest], &args);
+                }
+                Terminator::Br { cond, taken, not_taken } => match known.get(cond) {
+                    Some(&k) => {
+                        let to = if k != 0 { *taken } else { *not_taken };
+                        let args = edge(&vals, to);
+                        self.b.ins().jump(blocks[&to], &args);
+                    }
+                    None => {
+                        let (ta, na) = (edge(&vals, *taken), edge(&vals, *not_taken));
+                        match flags.get(cond) {
+                            Some(&(c, false)) => self.b.ins().brif(c, blocks[taken], &ta, blocks[not_taken], &na),
+                            Some(&(c, true)) => self.b.ins().brif(c, blocks[not_taken], &na, blocks[taken], &ta),
+                            None => self.b.ins().brif(vals[cond], blocks[taken], &ta, blocks[not_taken], &na),
+                        };
+                    }
+                },
+                Terminator::Return { lo, .. } => match (lo, ret) {
+                    (Some(r), true) if zero.is_some() && known.get(r) == Some(&0) => {
+                        self.b.ins().jump(zero.expect("a zero exit"), &[]);
+                    }
+                    (Some(r), true) => {
+                        self.b.ins().jump(join, &[vals[r].into()]);
+                    }
+                    _ => {
+                        self.b.ins().jump(join, &[]);
+                    }
+                },
+                other => panic!("hook {}: {other:?} is not a hook's", hook.name),
+            }
         }
         self.b.switch_to_block(join);
+        ret.then(|| self.b.block_params(join)[0])
     }
 
     fn product_slot(&mut self, o: cranelift_codegen::ir::Value, index: u32, store: bool) -> (Block, Block) {
@@ -13559,7 +14239,7 @@ impl<'a> Lower<'a> {
         index: u32,
         store: bool,
     ) -> (Block, Block, (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)) {
-        let l = machine::native::product_slots();
+        let l = product_slots();
         let flags = MemFlagsData::trusted();
         let (fast, slow) = (self.b.create_block(), self.b.create_block());
         self.b.append_block_param(fast, types::I64);
@@ -13733,14 +14413,13 @@ impl<'a> Lower<'a> {
     /// one of the two values the condition compares (a min or a max, as C
     /// compilers make one); an int or bool φ takes any (a `cmov`). Returns
     /// the join and its predecessor on the taken and on the other path.
-    fn pick(&self, f: &MirFunc, here: BlockId, cond: ValueId, taken: BlockId, not_taken: BlockId) -> Option<(BlockId, BlockId, BlockId)> {
-        let block = |id: BlockId| f.blocks.iter().find(|b| b.id == id);
+    fn pick(&self, f: &MirFunc, preds: &[Vec<BlockId>], here: BlockId, cond: ValueId, taken: BlockId, not_taken: BlockId) -> Option<(BlockId, BlockId, BlockId)> {
+        let block = |id: BlockId| f.blocks.get(id.index());
         // An empty block only `here` enters, and where it goes.
         let arm = |id: BlockId| {
             let b = block(id)?;
             let Some(Terminator::Jump { dest }) = b.term else { return None };
-            let only_here = f.blocks.iter().filter(|p| block_targets(p).contains(&id)).all(|p| p.id == here)
-                && block(here).is_some_and(|h| block_targets(h).iter().filter(|t| **t == id).count() == 1);
+            let only_here = preds[id.index()] == [here];
             (b.insts.is_empty() && only_here && dest != id).then_some(dest)
         };
         let (join, from_t, from_n) = match (arm(taken), arm(not_taken)) {
@@ -13777,7 +14456,7 @@ impl<'a> Lower<'a> {
     /// Assign the φs of `to` for the edge from `from`.
     fn edge_phis(&mut self, f: &MirFunc, from: BlockId, to: BlockId) -> Result<(), String> {
         self.edge_refills(f, from, to);
-        let blk = f.blocks.iter().find(|b| b.id == to).ok_or("missing block")?;
+        let blk = f.blocks.get(to.index()).ok_or("missing block")?;
         let mut moves = Vec::new();
         for inst in &blk.insts {
             if let MirInst::Phi { dest, args, .. } = inst {
@@ -13825,52 +14504,57 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    fn term(&mut self, f: &MirFunc, here: BlockId, t: &Terminator) -> Result<(), String> {
+    /// Emit the selects for a diamond recognized by `pick`.
+    fn emit_pick(&mut self, f: &MirFunc, cond: ValueId, (join, from_t, from_n): (BlockId, BlockId, BlockId)) -> Result<(), String> {
+        let c = self.get(f, cond);
+        let blk = f.block(join);
+        let mut moves = Vec::new();
+        for inst in &blk.insts {
+            if let MirInst::Phi { dest, args, .. } = inst {
+                let arg = |p: BlockId| args.iter().find(|(q, _)| *q == p).map(|(_, v)| *v).ok_or("φ without this edge");
+                moves.push((*dest, arg(from_t)?, arg(from_n)?));
+            }
+        }
+        // Read every source first: one φ may read another φ of the join.
+        let mut vals = Vec::new();
+        for &(dest, t, n) in &moves {
+            let x = if t == n {
+                self.get(f, t)
+            } else {
+                let (a, b) = (self.get(f, t), self.get(f, n));
+                self.b.ins().select(c, a, b)
+            };
+            let single = match self.single_var(dest) {
+                Some(var) => {
+                    let (a, b) = (self.single_of(f, t), self.single_of(f, n));
+                    Some((var, if t == n { a } else { self.b.ins().select(c, a, b) }))
+                }
+                None => None,
+            };
+            vals.push((dest, x, single));
+        }
+        for (dest, x, single) in vals {
+            self.set(f, dest, x);
+            if let Some((var, s)) = single {
+                self.b.def_var(var, s);
+            }
+        }
+        let to = self.blocks[join.index()];
+        self.b.ins().jump(to, &[]);
+        Ok(())
+    }
+
+    fn term(&mut self, f: &MirFunc, preds: &[Vec<BlockId>], here: BlockId, t: &Terminator) -> Result<(), String> {
         match t {
             Terminator::Jump { dest } => {
                 self.edge_phis(f, here, *dest)?;
-                let to = self.blocks[dest];
-                self.b.ins().jump(to, &[]);
-            }
-            Terminator::Br { cond, taken, not_taken } if self.pick(f, here, *cond, *taken, *not_taken).is_some() => {
-                let (join, from_t, from_n) = self.pick(f, here, *cond, *taken, *not_taken).expect("pick");
-                let c = self.get(f, *cond);
-                let blk = f.blocks.iter().find(|b| b.id == join).ok_or("missing block")?;
-                let mut moves = Vec::new();
-                for inst in &blk.insts {
-                    if let MirInst::Phi { dest, args, .. } = inst {
-                        let arg = |p: BlockId| args.iter().find(|(q, _)| *q == p).map(|(_, v)| *v).ok_or("φ without this edge");
-                        moves.push((*dest, arg(from_t)?, arg(from_n)?));
-                    }
-                }
-                // Read every source first: one φ may read another φ of the join.
-                let mut vals = Vec::new();
-                for &(dest, t, n) in &moves {
-                    let x = if t == n {
-                        self.get(f, t)
-                    } else {
-                        let (a, b) = (self.get(f, t), self.get(f, n));
-                        self.b.ins().select(c, a, b)
-                    };
-                    let single = match self.single_var(dest) {
-                        Some(var) => {
-                            let (a, b) = (self.single_of(f, t), self.single_of(f, n));
-                            Some((var, if t == n { a } else { self.b.ins().select(c, a, b) }))
-                        }
-                        None => None,
-                    };
-                    vals.push((dest, x, single));
-                }
-                for (dest, x, single) in vals {
-                    self.set(f, dest, x);
-                    if let Some((var, s)) = single {
-                        self.b.def_var(var, s);
-                    }
-                }
-                let to = self.blocks[&join];
+                let to = self.blocks[dest.index()];
                 self.b.ins().jump(to, &[]);
             }
             Terminator::Br { cond, taken, not_taken } => {
+                if let Some(pick) = self.pick(f, preds, here, *cond, *taken, *not_taken) {
+                    return self.emit_pick(f, *cond, pick);
+                }
                 let c = self.get(f, *cond);
                 // On x64 a branch on a spilled flag lowers to test r,r,
                 // reloading the same slot for each operand. Compare the
@@ -13880,15 +14564,26 @@ impl<'a> Lower<'a> {
                 } else {
                     c
                 };
-                // One block per edge, so a φ move on one edge never
-                // reaches the other successor.
-                let et = self.b.create_block();
-                let en = self.b.create_block();
+                // Branch directly to a plain arm. Keep a split edge for
+                // φ moves and view refills, and at joins where loop
+                // rotation needs a private target for header values.
+                let [et, en] = [*taken, *not_taken].map(|dest| {
+                    if dest != f.entry && preds[dest.index()] == [here] && !self.loop_refills.contains_key(&dest)
+                        && !f.block(dest).insts.iter().any(MirInst::is_phi)
+                    {
+                        self.blocks[dest.index()]
+                    } else {
+                        self.b.create_block()
+                    }
+                });
                 self.b.ins().brif(c, et, &[], en, &[]);
                 for (edge, dest) in [(et, *taken), (en, *not_taken)] {
+                    if edge == self.blocks[dest.index()] {
+                        continue;
+                    }
                     self.b.switch_to_block(edge);
                     self.edge_phis(f, here, dest)?;
-                    let to = self.blocks[&dest];
+                    let to = self.blocks[dest.index()];
                     self.b.ins().jump(to, &[]);
                 }
             }
@@ -13963,7 +14658,7 @@ impl<'a> Lower<'a> {
                         let check = self.b.create_block();
                         self.b.ins().brif(hit, check, &[], en, &[]);
                         self.b.switch_to_block(check);
-                        let l = machine::native::product_slots();
+                        let l = product_slots();
                         if l.inline_stores && payloads.len() <= machine::ENUM_INLINE_ARITY {
                             if let Some((vp, vn)) = view {
                                 let o = self.coerce(s, types::I64);
@@ -13988,11 +14683,11 @@ impl<'a> Lower<'a> {
                     self.view_of(f, *p);
                 }
                 self.edge_phis(f, here, *taken)?;
-                let to = self.blocks[taken];
+                let to = self.blocks[taken.index()];
                 self.b.ins().jump(to, &[]);
                 self.b.switch_to_block(en);
                 self.edge_phis(f, here, *not_taken)?;
-                let to = self.blocks[not_taken];
+                let to = self.blocks[not_taken.index()];
                 self.b.ins().jump(to, &[]);
             }
         }
@@ -14102,11 +14797,6 @@ fn lane_expr_fits(e: &compiler::native_mir::LaneExpr, streams: usize, scalars: u
     }
 }
 
-/// Whether a word of type `t` is an object or null by its type, so native
-/// code counts it inline ([`Lower::emit_rc`]).
-/// Whether a `HostInvoke` is a `string_slice_bytes` whose `Ok` result is
-/// its string's word (a niche result) that native code may make in place
-/// (`Lower::slice_in_place`; `COIL_NATIVE_INLINE_ALLOC=0` turns it off).
 /// Whether a `from_bytes` / `from_bytes_take` call returns its result in
 /// the niche layout, so a short ASCII one can be made in place
 /// ([`Lower::string_from_bytes_in_place`]).
@@ -14117,6 +14807,9 @@ fn string_from_bytes_in_place_fits(native_id: u16, layout: u8, args: &[ValueId])
         && !std::env::var_os("COIL_NATIVE_INLINE_ALLOC").is_some_and(|v| v == "0")
 }
 
+/// Whether a `HostInvoke` is a `string_slice_bytes` whose `Ok` result is
+/// its string's word (a niche result) that native code may make in place
+/// (`Lower::slice_in_place`; `COIL_NATIVE_INLINE_ALLOC=0` turns it off).
 fn slice_in_place_fits(native_id: u16, layout: u8, args: &[ValueId]) -> bool {
     native_id == common::STRING_SLICE_BYTES_ID
         && args.len() == 3
@@ -14124,6 +14817,12 @@ fn slice_in_place_fits(native_id: u16, layout: u8, args: &[ValueId]) -> bool {
         && !std::env::var_os("COIL_NATIVE_INLINE_ALLOC").is_some_and(|v| v == "0")
 }
 
+/// A phi of a counting hook ([`Lower::emit_hook`]): its value and its
+/// argument from each predecessor.
+type HookPhi = (ValueId, Vec<(BlockId, ValueId)>);
+
+/// Whether a word of type `t` is an object or null by its type, so native
+/// code counts it through the hooks in place ([`Lower::emit_hook`]).
 fn counted_inline(t: MirTy) -> bool {
     matches!(t, MirTy::HeapRef | MirTy::NicheOpt | MirTy::NicheRes)
 }
@@ -14169,9 +14868,22 @@ fn cow_moves(f: &MirFunc) -> (HashSet<ValueId>, HashSet<ValueId>) {
 
 /// Word `i` of an inline object's header image, with the count of one
 /// owner in when `born` (the count is a `u32` in the header's first words).
-fn born_image(img: u64, i: usize, born: bool) -> u64 {
+fn born_image(img: u64, i: usize, born: bool, born_count: u32, traced: bool) -> u64 {
     let at = machine::HEADER_COUNT_OFFSET as usize;
-    if born && i == at / 8 { img + (1u64 << (8 * (at % 8))) } else { img }
+    if i != at / 8 {
+        return img;
+    }
+    let shift = 8 * (at % 8);
+    if born_count != 0 {
+        // An object no count change touches: its count is the immortal one,
+        // whoever owns it.
+        let img = (img & !(u64::from(u32::MAX) << shift)) | (u64::from(born_count) << shift);
+        // And the tracing collector's to free.
+        const _: () = assert!(machine::TRACED_BYTE / 8 == machine::HEADER_COUNT_OFFSET as usize / 8);
+        let t = 8 * (machine::TRACED_BYTE % 8);
+        return if traced { (img & !(0xffu64 << t)) | (u64::from(machine::TRACED) << t) } else { img };
+    }
+    if born { img + (1u64 << shift) } else { img }
 }
 
 /// The new objects of `f` the frame increments in the same block right
@@ -14234,6 +14946,26 @@ mod tests {
     use super::*;
     use compiler::native_mir::{MirBlock, Terminator};
     use machine::native::{NATIVE_STACK_BUDGET, NativeCtx};
+
+    /// The header word native code writes for an object it makes: the
+    /// count a frame gives it, or the immortal count with the traced mark
+    /// under the tracing collector (memory strategies step 5a).
+    #[test]
+    fn born_images_carry_the_strategys_header() {
+        let at = machine::HEADER_COUNT_OFFSET as usize;
+        let word = at / 8;
+        let count = |w: u64| (w >> (8 * (at % 8))) as u32;
+        let traced = |w: u64| (w >> (8 * (machine::TRACED_BYTE % 8))) as u8;
+        let img = 0x07u64;
+        assert_eq!(count(born_image(img, word, true, 0, false)), 1);
+        assert_eq!(born_image(img, word, false, 0, false), img);
+        let arena = born_image(img, word, true, machine::COUNT_IMMORTAL, false);
+        assert_eq!((count(arena), traced(arena)), (machine::COUNT_IMMORTAL, 0));
+        let gc = born_image(img, word, true, machine::COUNT_IMMORTAL, true);
+        assert_eq!((count(gc), traced(gc)), (machine::COUNT_IMMORTAL, machine::TRACED));
+        assert_eq!(gc & 0xff, img, "the kind byte stays");
+        assert_eq!(born_image(img, word + 1, true, machine::COUNT_IMMORTAL, true), img, "only the header word");
+    }
 
     /// How [`direct_extern`] places a call on each convention: per
     /// argument where Cranelift's own placement agrees with the plan, word
@@ -14454,7 +15186,8 @@ mod tests {
         ];
         let pcs = StdHashMap::from([("f".to_string(), 0u32)]);
         let p = jit(&bodies, &pcs).expect("jit");
-        assert_eq!(p.entries.len(), 1, "refused: {:?}", p.refused);
+        // The strategy's allocation entry comes last.
+        assert_eq!(p.entries.iter().filter(|e| !machine::native::is_strategy_pc(e.pc)).count(), 1, "refused: {:?}", p.refused);
         assert_eq!(run(&p.entries[0], &[1.5f64.to_bits()]), (0, 1.5f64.to_bits()));
     }
 
@@ -14482,6 +15215,52 @@ mod tests {
         b.term = Some(Terminator::Return { lo: Some(ValueId(1)), hi: None, more: Vec::new() });
         g.blocks.push(b);
         vec![NativeBody { name: "f".into(), entry: Some(Label(0)), mir: f }, NativeBody { name: "g".into(), entry: Some(Label(1)), mir: g }]
+    }
+
+    #[test]
+    fn wide_release_returns_each_owner_and_the_full_slot_charge() {
+        use machine::{ObjInstance, Object};
+        let pcs = StdHashMap::from([("f".to_string(), 0u32), ("g".to_string(), 1u32)]);
+        let p = jit(&counting_bodies(), &pcs).expect("jit");
+        let entry = p.entries.iter().find(|e| e.pc == 1).expect("decrement");
+        for n in 5..=9 {
+            let mut heap = machine::Heap::default();
+            heap.set_rc_counting(true);
+            heap.set_rc_frees(true);
+            heap.set_nursery(true);
+            let mut row = vec![common::WORD_SCALAR; n];
+            row[0] = common::WORD_POINTER;
+            row[n - 1] = common::WORD_POINTER;
+            let mut rows = vec![Box::<[u8]>::default(); 3];
+            rows[2] = row.into_boxed_slice();
+            heap.set_class_word_kinds(rows.into());
+            let (child, _) = heap.alloc(machine::ObjString::from("held"), Object::String);
+            child.rc_inc();
+            let live = heap.live_object_count();
+            // SAFETY: the heap owns its counters for the whole test.
+            let bytes = unsafe { (*heap.inline_alloc_ptrs().0).alloc_bytes };
+            for _ in 0..256 {
+                let mut slots = vec![common::Value::default(); n];
+                slots[0] = common::Value::from(child.addr());
+                slots[n - 1] = slots[0];
+                let (parent, _) = heap.alloc(ObjInstance::with_slots(1, slots), Object::Instance);
+                parent.rc_inc();
+                assert_eq!(child.rc_count(), 3);
+                let marker = 0u8;
+                let mut ctx = NativeCtx::new((std::ptr::addr_of!(marker) as u64).saturating_sub(NATIVE_STACK_BUDGET));
+                ctx.heap = &mut heap;
+                (ctx.alloc_counts, ctx.alloc_bumps) = heap.inline_alloc_ptrs();
+                let addr = parent.addr();
+                // SAFETY: g takes one live object word and releases it.
+                unsafe { (entry.entry)(&mut ctx, &addr) };
+                assert_eq!(ctx.bail, 0);
+                assert_eq!(child.rc_count(), 1);
+                assert_eq!(heap.live_object_count(), live);
+                // SAFETY: the same live heap's counters.
+                assert_eq!(unsafe { (*heap.inline_alloc_ptrs().0).alloc_bytes }, bytes);
+                assert!(heap.find_object_by_addr(addr).is_none());
+            }
+        }
     }
 
     /// The reference count ops (plan step 3): an increment, a guarded
@@ -14544,7 +15323,63 @@ mod tests {
         let mut b3 = MirBlock::new(b(3));
         b3.term = Some(Terminator::Return { lo: Some(v(5)), hi: None, more: Vec::new() });
         f.blocks = vec![b0, b1, b2, b3];
-        assert_eq!(indexed_in_loop(&f), HashSet::from_iter([v(0)]));
+        assert_eq!(loop_facts(&f, &f.preds(), false, true).indexed, HashSet::from_iter([v(0)]));
+    }
+
+    #[test]
+    fn a_byte_guard_requires_a_loop_without_element_stores() {
+        let mut f = MirFunc::new("bytes");
+        let (v, b) = (ValueId, BlockId);
+        f.params = vec![v(0), v(1), v(2)];
+        f.types = vec![MirTy::I64; 10];
+        f.types[0] = MirTy::HeapRef;
+        f.types[1] = MirTy::HeapRef;
+        f.types[6] = MirTy::Bool;
+        f.blocks = (0..4).map(|id| MirBlock::new(b(id))).collect();
+        for n in 0..2 {
+            f.blocks[0].insts.push(MirInst::Const { dest: v(3 + n), c: compiler::native_mir::MirConst::I64(i64::from(n)) });
+        }
+        f.blocks[0].term = Some(Terminator::Jump { dest: b(1) });
+        f.blocks[1].insts.push(MirInst::Phi { dest: v(5), ty: MirTy::I64, args: vec![(b(0), v(3)), (b(2), v(8))] });
+        f.blocks[1].insts.push(MirInst::Cmp { dest: v(6), op: MirCmpOp::Lt, ty: MirTy::I64, lhs: v(5), rhs: v(2) });
+        f.blocks[1].term = Some(Terminator::Br { cond: v(6), taken: b(2), not_taken: b(3) });
+        f.blocks[2].insts.push(MirInst::Index { dest: v(7), array: v(0), index: v(5), unchecked: false });
+        f.byte_loads.insert(v(7));
+        f.blocks[2].insts.push(MirInst::Bin { dest: v(8), op: MirBinOp::Add, ty: MirTy::I64, lhs: v(5), rhs: v(4) });
+        f.blocks[2].term = Some(Terminator::Jump { dest: b(1) });
+        f.blocks[3].term = Some(Terminator::Return { lo: None, hi: None, more: vec![] });
+        let viewed = HashSet::from_iter([v(0), v(1)]);
+        let guarded = |f: &MirFunc| guard_loops(f, &f.preds(), &viewed, &single_values(f)).iter().any(|g| g.covered.contains(&(v(0), v(5))));
+        assert!(guarded(&f));
+        // A different parameter could alias the array being read.
+        f.blocks[2].insts.push(MirInst::StoreIndex {
+            dest: v(9), array: v(1), index: v(5), value: v(2), unchecked: false, scalar: true, owned: None,
+        });
+        assert!(!guarded(&f));
+    }
+
+    #[test]
+    fn loop_entry_refills_cover_both_latches() {
+        let mut f = MirFunc::new("two_latches");
+        let (v, b) = (ValueId, BlockId);
+        f.params = vec![v(0), v(1), v(2)];
+        f.types = vec![MirTy::HeapRef, MirTy::HeapRef, MirTy::Bool, MirTy::I64, MirTy::I64];
+        f.blocks = (0..4).map(|id| MirBlock::new(b(id))).collect();
+        f.blocks[0].term = Some(Terminator::Jump { dest: b(1) });
+        f.blocks[1].term = Some(Terminator::Br { cond: v(2), taken: b(2), not_taken: b(3) });
+        for i in 0..2 {
+            let arm = &mut f.blocks[i + 2];
+            arm.insts.push(MirInst::ArrayLen { dest: v(i as u32 + 3), array: v(i as u32) });
+            arm.term = Some(Terminator::Jump { dest: b(1) });
+        }
+        let facts = loop_facts(&f, &f.preds(), true, true);
+        let viewed = HashSet::from_iter([v(0), v(1)]);
+        assert_eq!(facts.indexed, viewed);
+        assert!(facts.gc_headers.is_empty());
+        let refills = loop_refills(&f, facts.refills, &viewed, &HashSet::default());
+        let (body, arrays) = &refills[&b(1)];
+        assert_eq!(*body, HashSet::from_iter([b(1), b(2), b(3)]));
+        assert_eq!(*arrays, viewed);
     }
 
     fn pin_pair(second: bool) -> MirFunc {

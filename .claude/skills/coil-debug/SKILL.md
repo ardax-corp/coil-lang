@@ -56,6 +56,7 @@ execution reached the stop. Rerun the original command to verify the fix.
 | See source | `list` |
 | See MIR | `disas` / `disas fib` |
 | Inspect locals | `print n` / `print $0` / `info locals` |
+| See the heap | `info memory` (strategy, live objects by kind and by what frees them, collections); `coil debug --memory gc` to debug under another strategy |
 | Step | `stepi` (one MIR op), `step` (line into), `next` (over), `finish` |
 | Resume | `continue` — clear recursive BPs first with `delete` if needed |
 | Restart | `run` |

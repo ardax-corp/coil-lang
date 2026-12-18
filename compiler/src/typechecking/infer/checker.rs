@@ -168,6 +168,7 @@ impl Checker {
             program_signal_handlers: false,
             current_module_id,
             host_grants: crate::HostGrants::deny_all(),
+            arena_regions: HashSet::new(),
             dload_host_stems: Vec::new(),
             ffi_exec_names: HashSet::new(),
             current_match_lhs: None,
@@ -197,6 +198,7 @@ impl Checker {
             fn_codegen_baselines: Vec::new(),
             fn_param_names: std::collections::HashMap::new(),
             forward_free_fn_schemes: HashMap::new(),
+            forward_generators: HashMap::new(),
             adopted_fn_schemes: HashMap::new(),
             module_frame: 0,
             fn_has_rest: std::collections::HashMap::new(),
@@ -1345,6 +1347,90 @@ impl Checker {
             "num_wrapping_add" | "num_wrapping_sub" | "num_wrapping_mul" => Ty::fun(&[int(), int()], int()),
             "num_wrapping_neg" => Ty::fun(&[int()], int()),
             "num_mul_fits" => Ty::fun(&[int(), int()], boolean()),
+            "mem_load8" | "mem_load16" | "mem_load32" | "mem_load64" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int()], int())
+            }
+            "mem_store8" | "mem_store16" | "mem_store32" | "mem_store64" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int()], unit_ty())
+            }
+            "mem_cas64" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int(), int()], int())
+            }
+            "mem_fetch_add64" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int()], int())
+            }
+            "mem_copy" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int(), int()], unit_ty())
+            }
+            "mem_heap" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[], int())
+            }
+            "mem_shares" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[], boolean())
+            }
+            "mem_count_shared" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int()], unit_ty())
+            }
+            "mem_release_last" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int()], unit_ty())
+            }
+            "mem_release_tree" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int()], unit_ty())
+            }
+            "mem_release_word" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int()], unit_ty())
+            }
+            "mem_layout" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int()], int())
+            }
+            "mem_counters" | "mem_bumps" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[], int())
+            }
+            "mem_region_enter" | "mem_region_exit" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[], unit_ty())
+            }
+            "mem_region_refill" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int()], int())
+            }
+            "mem_host_resize" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int(), int()], int())
+            }
+            "mem_host_available" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[], boolean())
+            }
+            "mem_host_alloc" | "mem_os_map" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int()], int())
+            }
+            "mem_host_free" | "mem_os_unmap" | "mem_os_release" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int()], unit_ty())
+            }
+            "mem_os_protect" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int(), int()], boolean())
+            }
+            "mem_os_page_size" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[], int())
+            }
             "ffi_f32_from_bits" => Ty::fun(&[int()], float()),
             "thread_buffer_new" | "thread_buffer_get" | "thread_buffer_set" | "thread_buffer_fill"
             | "thread_buffer_to_vec" | "thread_buffer_copy_from" => {
@@ -1757,6 +1843,7 @@ impl Checker {
         self.fn_codegen_baselines.clear();
         self.fn_param_names.clear();
         self.forward_free_fn_schemes.clear();
+        self.forward_generators.clear();
         self.fn_has_rest.clear();
         self.fn_tuple_rest.clear();
         self.current_tuple_pack = None;
@@ -13963,7 +14050,21 @@ impl Checker {
             .collect();
         self.var_kinds.extend(fresh_kinds);
         self.param_reqs.record_inst(scheme, mapping.iter().map(|(&b, &f)| (b, f)));
-        let ty = substitute_vars(&scheme.ty, &mapping);
+        let ty = if let Some(pending) = scheme.bounds.first().and_then(|id| self.forward_generators.get_mut(id)) {
+            // Preserve the public argument mapping for constraints and
+            // specialization. Only this signature gets fresh result slots.
+            let mut local = mapping.clone();
+            let slots = pending.slots.map(|_| self.counter.fresh());
+            for (slot, fresh) in pending.slots.into_iter().zip(slots) {
+                local.insert(slot, fresh);
+            }
+            let ty = substitute_vars(&scheme.ty, &local);
+            let args = scheme.bounds.iter().map(|id| mapping[id]).collect();
+            pending.uses.push(ForwardGeneratorUse { args, slots, signature: ty.clone() });
+            ty
+        } else {
+            substitute_vars(&scheme.ty, &mapping)
+        };
         let constraints = scheme
             .constraints
             .iter()
@@ -17523,6 +17624,23 @@ impl Checker {
             }
         }
         self.pre_register_overloads(children);
+        for child in children {
+            let Expression::Function { name, is_coro: true, returns: None, type_params, where_constraints, .. } = child.1.as_ref()
+                else { continue };
+            if type_params.is_empty() || !where_constraints.is_empty() || type_params.iter().any(|p| !p.bounds.is_empty()) {
+                continue;
+            }
+            let key = self.qualify_module_name(name);
+            let Some(stub) = self.forward_free_fn_schemes.get(&key) else { continue };
+            if self.is_overloaded(&key) || stub.bounds.len() != type_params.len() { continue }
+            let mut result = &stub.ty;
+            while let Ty::Fun(_, next) = result { result = next }
+            if let Some((Ty::Var(y), Ty::Var(s), Ty::Var(r))) = Self::coroutine_parts(result) {
+                self.forward_generators.insert(stub.bounds[0], ForwardGenerator {
+                    slots: [y, s, r], uses: Vec::new(),
+                });
+            }
+        }
     }
 
     /// Register every overload of a name declared more than once in this
@@ -18059,7 +18177,7 @@ impl Checker {
             | Expression::NamedArg(_, e) => {
                 self.pre_register_enums_walk(e, errors);
             }
-            Expression::Defer { body, .. } => {
+            Expression::Defer { body, .. } | Expression::Region { body, .. } => {
                 self.pre_register_enums_walk(body, errors);
             }
 

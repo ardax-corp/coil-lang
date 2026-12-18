@@ -50,6 +50,10 @@ static PAYLOAD: PayloadSlot = PayloadSlot { magic: *b"coil-wasm-pkg:v1", at: PAY
 #[cfg(target_family = "wasm")]
 static CODE: PayloadSlot = PayloadSlot { magic: *b"coil-wasm-cod:v1", at: PAYLOAD_NONE.0, len: PAYLOAD_NONE.1 };
 
+// Optional synchronous-drop proof. Two lengths within CODE, never an address.
+#[cfg(target_family = "wasm")]
+static PROOF: PayloadSlot = PayloadSlot { magic: *b"coil-wasm-npk:v1", at: PAYLOAD_NONE.0, len: PAYLOAD_NONE.1 };
+
 /// The compiled bodies' entries by entry id, and their panic sites, from the
 /// table at `table` (`coil_wasm::CodeTable`'s layout).
 #[cfg(target_family = "wasm")]
@@ -96,16 +100,33 @@ fn main() {
     // the initial heap, which nothing else uses.
     let data = unsafe { std::slice::from_raw_parts(at as usize as *const u8, len as usize) };
     let exe = std::env::args().next().unwrap_or_else(|| "program.wasm".to_string());
+    std::hint::black_box(&PROOF.magic);
+    let mut proof = None;
     let compiled = if (code_at, code_len) == PAYLOAD_NONE {
         None
     } else {
         // SAFETY: as for the package, which this table follows.
         let table = unsafe { std::slice::from_raw_parts(code_at as usize as *const u8, code_len as usize) };
-        match compiled_code(table) {
-            Some(c) => Some(c),
-            None => {
-                eprintln!("coil-embed: the packaged program's code table is corrupt");
-                exit(1);
+        // SAFETY: the runner stores two patched u32 lengths in its own
+        // immutable slot. They can only split an already-bounded slice.
+        let (split, len) = unsafe {
+            (std::ptr::read_volatile(&PROOF.at), std::ptr::read_volatile(&PROOF.len))
+        };
+        let table = if (split, len) != PAYLOAD_NONE && split.checked_add(len) == Some(code_len) && len > 0 {
+            proof = Some(&table[split as usize..]);
+            &table[..split as usize]
+        } else {
+            table
+        };
+        if table.is_empty() && proof.is_some() {
+            None
+        } else {
+            match compiled_code(table) {
+                Some(c) => Some(c),
+                None => {
+                    eprintln!("coil-embed: the packaged program's code table is corrupt");
+                    exit(1);
+                }
             }
         }
     };
@@ -118,9 +139,15 @@ fn main() {
         );
         exit(1);
     }
-    let install = move |bytes: &[u8]| match compiled {
-        Some((entries, sites)) => coil_mir_interp::install_section_mixed(bytes, &entries, sites),
-        None => coil_mir_interp::install_section(bytes),
+    let install = move |bytes: &[u8], memory| {
+        if let Some(rows) = proof {
+            let (entries, sites) = compiled.unwrap_or_default();
+            return coil_mir_interp::nonpark::install(bytes, memory, entries, sites, rows);
+        }
+        match compiled {
+            Some((entries, sites)) => coil_mir_interp::install_section_mixed(bytes, memory, &entries, sites),
+            None => coil_mir_interp::install_section(bytes, memory),
+        }
     };
     match coil_cli::run_package_in_memory(data, exe.into(), install) {
         Some(panicked) => exit(if panicked { 1 } else { 0 }),

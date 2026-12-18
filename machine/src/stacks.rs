@@ -39,28 +39,25 @@ pub(crate) fn fiber_switch_fence<T: ?Sized>(owner: *mut T) {
 const DEEP_STACK_BYTES: usize = FIBER_STACK_BYTES;
 
 #[cfg(not(target_family = "wasm"))]
-thread_local! {
-    /// The thread's deep stack while nothing runs on it (`None` while a
-    /// native call does, so a nested one stays where it is).
-    static DEEP_STACK: std::cell::RefCell<Option<corosensei::stack::DefaultStack>> = const { std::cell::RefCell::new(None) };
-    /// Whether this thread's deep stack was made (a failed reservation is
-    /// not tried again).
-    static DEEP_STACK_MADE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+#[derive(Default)]
+pub(crate) struct DeepStack {
+    cached: Option<FiberStack>,
+    attempted: bool,
 }
 
 /// Run `f` on the thread's deep stack, or where it is when that stack is in
 /// use (a nested call), the call is on a fiber, or no stack could be
 /// reserved.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn on_deep_stack<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn on_deep_stack<R>(cache: &mut DeepStack, code: &std::sync::Arc<crate::native::NativeCode>, f: impl FnOnce() -> R) -> R {
     if FIBER_STACK_LIMIT.get() != 0 {
         return f();
     }
-    let stack = DEEP_STACK.with(|d| d.borrow_mut().take()).or_else(|| {
-        if DEEP_STACK_MADE.replace(true) {
+    let stack = cache.cached.take().or_else(|| {
+        if std::mem::replace(&mut cache.attempted, true) {
             return None;
         }
-        corosensei::stack::DefaultStack::new(DEEP_STACK_BYTES).ok()
+        FiberStack::new(code, DEEP_STACK_BYTES)
     });
     let Some(mut stack) = stack else {
         return f();
@@ -68,9 +65,11 @@ pub(crate) fn on_deep_stack<R>(f: impl FnOnce() -> R) -> R {
     use corosensei::stack::Stack as _;
     let limit = stack.limit().get() + 64 * 1024;
     let saved = FIBER_STACK_LIMIT.replace(limit);
+    crate::conservative::enter(stack.base().get());
     let out = corosensei::on_stack(&mut stack, f);
+    crate::conservative::leave();
     FIBER_STACK_LIMIT.set(saved);
-    DEEP_STACK.with(|d| *d.borrow_mut() = Some(stack));
+    cache.cached = Some(stack);
     out
 }
 
@@ -83,3 +82,9 @@ pub(crate) fn fiber_stack_limit() -> Option<usize> {
 
 /// Panic when recursion runs out of stack.
 pub(crate) const STACK_OVERFLOW: &str = "stack overflow: recursion exceeds the stack limit";
+
+#[cfg(not(target_family = "wasm"))]
+#[path = "strategy_stack.rs"]
+mod strategy_stack;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use strategy_stack::{FiberStack, StackFn, StackHook, StackHooks};

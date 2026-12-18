@@ -22,7 +22,13 @@
 //! exclusive to one appender, which matters for steal-epoch workers that
 //! share the heap.
 
+mod policy;
+use policy::{storage, Source, Storage};
+pub(crate) use policy::Retention;
+
 use std::alloc::{self, Layout};
+use allocator_api2::alloc::Allocator;
+use super::ByteAllocator;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering, fence};
@@ -32,18 +38,15 @@ use std::{fmt, mem, ptr, slice, str};
 /// rest of the 32 bytes after the tag and the length.
 pub const INLINE_MAX: usize = 30;
 
-/// Smallest capacity of a buffer created by concat.
+/// Capacity used for test fixtures.
+#[cfg(test)]
 const MIN_SHARED_CAP: usize = 32;
-
-/// A view kept past its body may pin a buffer at most this many times its
-/// own length; [`StrData::pins`] tells the keep sites (`string_keep`) to
-/// copy one that pins more.
-pub const KEEP_RETAIN_MAX: usize = 8;
 
 /// A decoded string at least this long is [`StrData::Shared`], so its slices
 /// are views ([`StrData::sliceable`]); a shorter one is an exact `String`,
 /// whose slices are copies.
-pub const SLICEABLE_MIN: usize = 4096;
+pub const SLICEABLE_MIN: usize = policy::SLICEABLE;
+pub(crate) const INLINE_LIMIT: usize = policy::INLINE;
 
 #[repr(C)]
 struct Header {
@@ -63,19 +66,23 @@ unsafe impl Sync for SharedBuf {}
 
 impl SharedBuf {
     fn layout(cap: usize) -> Layout {
-        Layout::from_size_align(mem::size_of::<Header>() + cap, mem::align_of::<Header>())
+        let size = cap.checked_add(mem::size_of::<Header>()).expect("string buffer size");
+        Layout::from_size_align(size, mem::align_of::<Header>())
             .expect("string buffer layout")
     }
 
     /// New buffer holding `parts` back to back, with room for `cap` bytes.
     fn with_parts(cap: usize, parts: &[&[u8]]) -> Self {
         let used: usize = parts.iter().map(|p| p.len()).sum();
-        debug_assert!(used <= cap);
+        assert!(used <= cap, "string backing capacity");
         // SAFETY: the layout has non-zero size (the header).
-        let raw = unsafe { alloc::alloc(Self::layout(cap)) }.cast::<Header>();
-        let Some(hdr) = NonNull::new(raw) else {
+        let Ok(raw) = ByteAllocator.allocate(Self::layout(cap)) else {
             alloc::handle_alloc_error(Self::layout(cap));
         };
+        let hdr = raw.cast::<Header>();
+        #[cfg(feature = "string-audit")]
+        // SAFETY: the header allocation is live and word-aligned.
+        unsafe { super::rawbuf::audit_string(hdr.as_ptr().cast(), "shared") };
         unsafe {
             hdr.as_ptr().write(Header {
                 refs: AtomicUsize::new(1),
@@ -141,8 +148,50 @@ impl Drop for SharedBuf {
         }
         fence(Ordering::Acquire);
         let cap = self.header().cap;
+        #[cfg(feature = "string-audit")]
+        // SAFETY: this last handle still owns the word-aligned header.
+        unsafe { super::rawbuf::audit_string(self.0.as_ptr().cast(), "release") };
         // SAFETY: last handle; allocated with this layout in `with_parts`.
-        unsafe { alloc::dealloc(self.0.as_ptr().cast(), Self::layout(cap)) };
+        unsafe { ByteAllocator.deallocate(self.0.cast(), Self::layout(cap)) };
+    }
+}
+
+/// UTF-8 bytes held in the same three words as other strategy buffers.
+/// Only valid strings construct one and readers get an immutable view.
+#[repr(transparent)]
+pub struct OwnedText(super::RawBuf<u8>);
+
+impl OwnedText {
+    fn wrap(bytes: super::RawBuf<u8>) -> Self {
+        #[cfg(feature = "string-audit")]
+        if bytes.capacity() != 0 {
+            // SAFETY: the live byte allocation has alignment one.
+            unsafe { super::rawbuf::audit_string(bytes.as_ptr(), "owned") };
+        }
+        Self(bytes)
+    }
+}
+
+impl From<&str> for OwnedText {
+    fn from(s: &str) -> Self {
+        let mut bytes = super::rawbuf::with_capacity(s.len());
+        bytes.extend_from_slice(s.as_bytes());
+        Self::wrap(bytes)
+    }
+}
+
+impl From<String> for OwnedText {
+    fn from(s: String) -> Self {
+        Self::wrap(super::rawbuf::from_vec(s.into_bytes()))
+    }
+}
+
+impl Deref for OwnedText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        // SAFETY: constructed from a string, never mutated.
+        unsafe { str::from_utf8_unchecked(&self.0) }
     }
 }
 
@@ -156,7 +205,7 @@ pub enum StrData {
     Inline { len: u8, bytes: [u8; INLINE_MAX] },
     /// Exact-size string longer than [`INLINE_MAX`] (literals, `format`,
     /// decoded bytes).
-    Owned(String),
+    Owned(OwnedText),
     /// `[start, start + len)` of a growable buffer (concat results and
     /// slices of them). `accounted` is the part of the buffer this string is
     /// charged for in heap accounting.
@@ -174,21 +223,27 @@ pub enum StrData {
 const _: () = assert!(mem::size_of::<StrData>() == 32);
 
 impl StrData {
-    /// A copy of `s`: inline when it fits, else an exact-size `String`.
+    /// A copy of `s`: inline when it fits, else an exact-size strategy buffer.
     #[inline]
     pub fn copy_of(s: &str) -> Self {
-        Self::inline(s).unwrap_or_else(|| Self::Owned(s.to_owned()))
+        Self::from_text(s, Source::Copy, || s.into())
     }
 
-    /// `s` inline, or `None` when it is longer than [`INLINE_MAX`].
     #[inline]
-    fn inline(s: &str) -> Option<Self> {
-        if s.len() > INLINE_MAX {
-            return None;
+    fn from_text(s: &str, source: Source, owned: impl FnOnce() -> OwnedText) -> Self {
+        match storage(s.len(), source) {
+            Storage::Inline => Self::inline(s),
+            Storage::Owned => Self::Owned(owned()),
+            Storage::Share => Self::shared_copy(s).expect("checked shared length"),
+            _ => unreachable!("invalid text action"),
         }
+    }
+
+    #[inline]
+    fn inline(s: &str) -> Self {
         let mut bytes = [0u8; INLINE_MAX];
         bytes[..s.len()].copy_from_slice(s.as_bytes());
-        Some(Self::Inline { len: s.len() as u8, bytes })
+        Self::Inline { len: s.len() as u8, bytes }
     }
 
     /// A shared view, or `None` when `len` or `accounted` needs more than
@@ -240,39 +295,79 @@ impl StrData {
     pub fn concat(&self, tail: &str) -> Self {
         let head = self.as_str();
         let total = head.len() + tail.len();
-        if total <= INLINE_MAX {
-            let mut bytes = [0u8; INLINE_MAX];
-            bytes[..head.len()].copy_from_slice(head.as_bytes());
-            bytes[head.len()..total].copy_from_slice(tail.as_bytes());
-            return Self::Inline { len: total as u8, bytes };
+        // Specialize the two constant columns so a successful tail claim
+        // needs neither a second tag read nor the decode threshold.
+        let plan = if let Self::Shared { buf, start, len, .. } = self {
+            let action = storage(total, Source::SharedJoin);
+            if action == Storage::Claim {
+                let claimed = buf.try_append_at(start + *len as usize, tail.as_bytes());
+                #[cfg(feature = "string-audit")]
+                eprintln!("str-policy claim {claimed}");
+                if claimed {
+                    return Self::Shared {
+                        buf: buf.clone(), start: *start, len: total as u32, accounted: tail.len() as u32,
+                    };
+                }
+                // A lost race or insufficient space is a new decision, not a
+                // host growth path. No tail bytes have been written.
+                storage(total, Source::Join)
+            } else {
+                action
+            }
+        } else {
+            storage(total, Source::Join)
+        };
+        match plan {
+            Storage::Inline => {
+                let mut bytes = [0u8; INLINE_MAX];
+                bytes[..head.len()].copy_from_slice(head.as_bytes());
+                bytes[head.len()..total].copy_from_slice(tail.as_bytes());
+                Self::Inline { len: total as u8, bytes }
+            }
+            Storage::Grow(cap) => {
+                let buf = SharedBuf::with_parts(cap, &[head.as_bytes(), tail.as_bytes()]);
+                Self::shared(buf, 0, total, cap).expect("checked growth charge")
+            }
+            Storage::Owned => {
+                let mut bytes = super::rawbuf::with_capacity(total);
+                bytes.extend_from_slice(head.as_bytes());
+                bytes.extend_from_slice(tail.as_bytes());
+                Self::Owned(OwnedText::wrap(bytes))
+            }
+            _ => unreachable!("invalid join action"),
         }
-        if let Self::Shared { buf, start, len, .. } = self
-            && u32::try_from(total).is_ok()
-            && buf.try_append_at(start + *len as usize, tail.as_bytes())
-        {
-            return Self::Shared {
-                buf: buf.clone(),
-                start: *start,
-                len: total as u32,
-                // `tail` fits in `total`, which fits in 32 bits.
-                accounted: tail.len() as u32,
-            };
-        }
-        let cap = total.saturating_mul(2).max(MIN_SHARED_CAP);
-        let buf = SharedBuf::with_parts(cap, &[head.as_bytes(), tail.as_bytes()]);
-        Self::shared(buf, 0, total, cap).unwrap_or_else(|| Self::Owned([head, tail].concat()))
+    }
+
+    /// Reuse a packed byte array without changing allocators. Return
+    /// ownership intact to the caller if UTF-8 validation fails.
+    pub(crate) fn take_utf8(bytes: super::RawBuf<u8>) -> Result<Self, super::RawBuf<u8>> {
+        let Ok(text) = str::from_utf8(&bytes) else { return Err(bytes) };
+        Ok(match storage(text.len(), Source::Decode) {
+            Storage::Inline => Self::inline(text),
+            Storage::Share => Self::shared_copy(text).expect("checked shared length"),
+            Storage::Owned => Self::Owned(OwnedText::wrap(bytes)),
+            _ => unreachable!("invalid decode action"),
+        })
+    }
+
+    pub(crate) fn decode(s: &str) -> Self {
+        Self::from_text(s, Source::Decode, || s.into())
     }
 
     /// `s` decoded from a buffer: inline when it fits, a shared buffer when
     /// it is at least [`SLICEABLE_MIN`] bytes (so slices of it are views, at
     /// the cost of copying `s` once), else `Owned`.
     pub fn sliceable(s: String) -> Self {
-        if s.len() >= SLICEABLE_MIN
-            && let Some(shared) = Self::shared_copy(&s)
-        {
-            return shared;
+        Self::from_string(s, Source::Decode)
+    }
+
+    fn from_string(s: String, source: Source) -> Self {
+        match storage(s.len(), source) {
+            Storage::Inline => Self::inline(&s),
+            Storage::Share => Self::shared_copy(&s).expect("checked shared length"),
+            Storage::Owned => Self::Owned(s.into()),
+            _ => unreachable!("invalid string action"),
         }
-        s.into()
     }
 
     /// `s` copied into an exact-size shared buffer, or `None` when its
@@ -283,16 +378,16 @@ impl StrData {
         Self::shared(buf, 0, s.len(), s.len())
     }
 
-    /// Whether this is a view that keeps a buffer more than
-    /// [`KEEP_RETAIN_MAX`] times its own length alive: a slice charged no
-    /// bytes of a larger buffer. A place that keeps the string past its body
-    /// copies it instead (`string_keep`).
-    #[inline]
-    pub fn pins(&self) -> bool {
+    /// Only uncharged views are candidates, as in native STRING_KEEP.
+    pub(crate) fn retention(&self, exclusive: bool) -> Retention {
         match self {
-            Self::Shared { buf, len, accounted, .. } => *accounted == 0 && (*len as usize).saturating_mul(KEEP_RETAIN_MAX) < buf.header().cap,
-            _ => false,
+            Self::Shared { buf, len, accounted: 0, .. } => policy::retain(*len, buf.header().cap, exclusive),
+            _ => Retention::Keep,
         }
+    }
+
+    pub fn pins(&self) -> bool {
+        self.retention(false) != Retention::Keep
     }
 
     /// Bytes `[from, to)`, or `None` when an offset is out of range or not on
@@ -303,15 +398,17 @@ impl StrData {
     /// buffer, so slices of it are views in turn.
     pub fn slice(&self, from: usize, to: usize) -> Option<Self> {
         let part = self.as_str().get(from..to)?;
-        if part.len() <= INLINE_MAX {
-            return Some(Self::copy_of(part));
-        }
-        if let Self::Shared { buf, start, .. } = self
-            && let Some(view) = Self::shared(buf.clone(), start + from, part.len(), 0)
-        {
-            return Some(view);
-        }
-        Some(Self::shared_copy(part).unwrap_or_else(|| Self::Owned(part.to_owned())))
+        let source = if matches!(self, Self::Shared { .. }) { Source::SharedSlice } else { Source::Slice };
+        Some(match storage(part.len(), source) {
+            Storage::Inline => Self::inline(part),
+            Storage::View => {
+                let Self::Shared { buf, start, .. } = self else { unreachable!() };
+                Self::shared(buf.clone(), start + from, part.len(), 0).expect("slice of a shared string")
+            }
+            Storage::Share => Self::shared_copy(part).expect("checked shared length"),
+            Storage::Owned => Self::Owned(part.into()),
+            _ => unreachable!("invalid slice action"),
+        })
     }
 }
 
@@ -326,10 +423,7 @@ impl Deref for StrData {
 
 impl From<String> for StrData {
     fn from(s: String) -> Self {
-        match Self::inline(&s) {
-            Some(inline) => inline,
-            None => Self::Owned(s),
-        }
+        Self::from_string(s, Source::Copy)
     }
 }
 
@@ -377,19 +471,32 @@ pub(crate) struct SharedLayout {
     pub tag: u8,
     pub buf_at: usize,
     pub accounted_at: usize,
+    start_at: usize,
+    len_at: usize,
     pub refs_at: usize,
 }
 
-/// [`SharedLayout`], probed from a real shared string.
+/// Measure the actual variant with an empty, stack-resident header.
+/// The probe only borrows fields. No handle escapes or enters the normal
+/// drop path, which requires a ByteAllocator prefix.
 pub(crate) fn shared_layout() -> SharedLayout {
-    let data = StrData::shared(SharedBuf::with_parts(MIN_SHARED_CAP, &[b"ab"]), 0, 2, MIN_SHARED_CAP).expect("small view");
-    let base = ptr::from_ref(&data) as usize;
+    let mut header = Header { refs: AtomicUsize::new(1), used: AtomicUsize::new(0), cap: 0 };
+    let probe = mem::ManuallyDrop::new(StrData::Shared {
+        buf: SharedBuf(NonNull::from(&mut header)),
+        start: 0,
+        len: 0,
+        accounted: 0,
+    });
+    let data: &StrData = &probe;
+    let base = ptr::from_ref(data) as usize;
     // SAFETY: `StrData` is `repr(u8)`: the discriminant is its first byte.
-    let tag = unsafe { *ptr::from_ref(&data).cast::<u8>() };
-    let StrData::Shared { buf, accounted, .. } = &data else { unreachable!("a shared string") };
+    let tag = unsafe { *ptr::from_ref(data).cast::<u8>() };
+    let StrData::Shared { buf, start, len, accounted } = data else { unreachable!("a shared string") };
     SharedLayout {
         tag,
-        buf_at: ptr::from_ref(buf) as usize - base,
+        buf_at: ptr::from_ref(&buf.0) as usize - base,
+        start_at: ptr::from_ref(start) as usize - base,
+        len_at: ptr::from_ref(len) as usize - base,
         accounted_at: ptr::from_ref(accounted) as usize - base,
         refs_at: mem::offset_of!(Header, refs),
     }
@@ -414,38 +521,30 @@ pub(crate) struct ViewLayout {
     pub shared_bytes_at: usize,
 }
 
-/// [`ViewLayout`], probed from a real string of each variant.
-pub(crate) fn view_layout() -> ViewLayout {
+/// Measure each variant without constructing backing storage. The caller
+/// supplies the checked pointer, length and capacity offsets of RawBuf<u8>.
+pub(crate) fn view_layout([pointer, length, _]: [u32; 3]) -> ViewLayout {
     // SAFETY: `StrData` is `repr(u8)`: the discriminant is its first byte.
     let tag_of = |d: &StrData| unsafe { *ptr::from_ref(d).cast::<u8>() };
     let at = |d: &StrData, field: *const u8| field as usize - ptr::from_ref(d) as usize;
     let inline = StrData::from("ab");
     let StrData::Inline { len, bytes } = &inline else { unreachable!("a short string is inline") };
     let (inline_len_at, inline_bytes_at) = (at(&inline, ptr::from_ref(len)), at(&inline, bytes.as_ptr()));
-    let mut text = String::with_capacity(2 * INLINE_MAX + 2);
-    text.push_str(&"x".repeat(INLINE_MAX + 1));
-    let owned = StrData::Owned(text);
+    let owned = StrData::Owned(OwnedText(super::RawBuf::new_in(ByteAllocator)));
     let StrData::Owned(s) = &owned else { unreachable!("an owned string") };
-    // SAFETY: a `String` is a `Vec<u8>`: three words, its capacity, pointer
-    // and length in some order.
-    let words: [usize; 3] = unsafe { mem::transmute_copy(s) };
-    let find = |w: usize| words.iter().position(|&x| x == w).expect("a String word") * mem::size_of::<usize>();
-    assert!(s.len() != s.capacity());
-    let string_at = at(&owned, ptr::from_ref(s).cast());
-    let (owned_ptr_at, owned_len_at) = (string_at + find(s.as_ptr() as usize), string_at + find(s.len()));
-    let shared = StrData::shared(SharedBuf::with_parts(MIN_SHARED_CAP, &[b"abc"]), 1, 2, MIN_SHARED_CAP).expect("small view");
-    let StrData::Shared { buf, start, len, .. } = &shared else { unreachable!("a shared string") };
+    let string_at = at(&owned, ptr::from_ref(&s.0).cast());
+    let shared = shared_layout();
     ViewLayout {
         inline_tag: tag_of(&inline),
         inline_len_at,
         inline_bytes_at,
         owned_tag: tag_of(&owned),
-        owned_ptr_at,
-        owned_len_at,
-        shared_tag: tag_of(&shared),
-        shared_buf_at: at(&shared, ptr::from_ref(buf).cast()),
-        shared_start_at: at(&shared, ptr::from_ref(start).cast()),
-        shared_len_at: at(&shared, ptr::from_ref(len).cast()),
+        owned_ptr_at: string_at + pointer as usize,
+        owned_len_at: string_at + length as usize,
+        shared_tag: shared.tag,
+        shared_buf_at: shared.buf_at,
+        shared_start_at: shared.start_at,
+        shared_len_at: shared.len_at,
         shared_bytes_at: mem::size_of::<Header>(),
     }
 }
@@ -453,6 +552,24 @@ pub(crate) fn view_layout() -> ViewLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn string_layout_matches_live_shared_view() {
+        let slots = crate::native::string_slots();
+        let free = crate::native::string_free();
+        let text = shared(&"ab".repeat(64));
+        let slice = text.slice(3, 90).unwrap();
+        let StrData::Shared { buf, start, len, accounted } = &slice else { panic!("expected shared view") };
+        let offset = |ptr: *const u8| slots.data_tag_at + (ptr as usize - ptr::from_ref(&slice) as usize) as u32;
+        assert_eq!(slots.shared_tag, free.shared_tag);
+        assert_eq!(slots.shared_buf_at, offset(ptr::from_ref(&buf.0).cast()));
+        assert_eq!(slots.shared_buf_at, free.buf_at);
+        assert_eq!(slots.shared_start_at, offset(ptr::from_ref(start).cast()));
+        assert_eq!(slots.shared_len_at, offset(ptr::from_ref(len).cast()));
+        assert_eq!(free.accounted_at, offset(ptr::from_ref(accounted).cast()));
+        assert_eq!(slots.shared_bytes_at as usize, buf.bytes_ptr() as usize - buf.0.as_ptr() as usize);
+        assert_eq!(slice.as_str(), &text.as_str()[3..90]);
+    }
 
     /// A shared string with spare room, as a long concat makes.
     fn shared(s: &str) -> StrData {
@@ -607,7 +724,7 @@ mod tests {
         }
         // A long slice of an owned string copies into a shared buffer, so
         // slicing it again is a view.
-        let o = StrData::Owned("w".repeat(300));
+        let o = StrData::Owned("w".repeat(300).into());
         let p = o.slice(10, 300).unwrap();
         let q = p.slice(10, 200).unwrap();
         assert_eq!(buf_of(&p), buf_of(&q));

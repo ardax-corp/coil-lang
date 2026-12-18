@@ -1,0 +1,31 @@
+// @output 229376 344064 707 707 909 7
+use io::sync::print;
+use string::format;
+
+static let seed: int = 7;
+
+static let first: Vec<[int; 1]> = [[0]];
+
+static let second: Vec<[int; 1]> = [[0]];
+
+fn score(int n) -> int {
+    let i = 0;
+    let sum = 0;
+    while i < 32768 {
+        sum = sum + (i % 8) * n;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() {
+    let s = seed + 700;
+    let t = seed + 902;
+    let inner: [int; 1] = [s];
+    first = [inner, inner];
+    second = first;
+    let a = score(2);
+    first = [[t], inner];
+    let b = score(3);
+    let _ = print(format("%i %i %i %i %i %i", a, b, second[0][0], second[1][0], first[0][0], seed));
+}

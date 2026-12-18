@@ -256,6 +256,7 @@ fn number_ops(artifacts: &mut DissectArtifacts, locs: Vec<common::DebugLoc>, ent
 /// A program ready to run on the interpreter.
 #[derive(Clone)]
 struct Launch {
+    registered_strategy: Option<(String, String)>,
     program: Arc<machine::ThreadProgram>,
     code: Option<Arc<machine::native::NativeCode>>,
     base_dir: Option<PathBuf>,
@@ -276,6 +277,8 @@ impl Launch {
             debug: pipeline.program_debug_full(),
             class_word_kinds: machine::class_kind_table(&pipeline.class_word_kinds()),
             static_word_kinds: Arc::new(pipeline.static_word_kinds()),
+            memory: pipeline.memory(),
+            memory_options: pipeline.memory_options(),
         });
         let mut gate = machine::DloadGate::from_consumer_trusted(&pipeline.dload_native_pins(), pipeline.dload_trusted_stems());
         for stem in pipeline.extra_dload_stems() {
@@ -285,6 +288,7 @@ impl Launch {
             let _ = gate.grant_file(stem, path);
         }
         Self {
+            registered_strategy: pipeline.registered_strategy().cloned(),
             program,
             code: None,
             base_dir: entry.parent().map(Path::to_path_buf),
@@ -297,7 +301,8 @@ impl Launch {
 
     fn with_code(mut self, program: coil_mir_interp::InterpProgram, _code_len: usize) -> Self {
         let complete = program.refused.is_empty();
-        let code = machine::native::NativeCode::new(program.entries, program.sites).with_complete(complete).with_keep(program.keep);
+        // SAFETY: compiler-bound hooks, with process-lived JIT entries on native hosts.
+        let code = unsafe { program.into_code(complete) };
         self.code = Some(Arc::new(code));
         self
     }
@@ -362,14 +367,20 @@ pub struct DebugSession {
 }
 
 impl DebugSession {
+    /// Compile `filename` for a debug run, for the memory strategy `memory`
+    /// (`--memory`; the program's own `#[memory(...)]` when `None`).
     pub fn compile(
         config: ReportConfig,
         filename: &str,
         reporter: Box<dyn std::io::Write + Send>,
         grants: HostGrants,
         extra_roots: Vec<PathBuf>,
+        memory: Option<String>,
     ) -> Result<Self, ()> {
         let mut pipeline = Pipeline::with_reporter(config, reporter);
+        if let Some(memory) = memory {
+            pipeline.set_memory_name(memory);
+        }
         pipeline.set_debugger_attached(true);
         pipeline.set_opt_level(compiler::OptLevel::None);
         pipeline.set_host_grants(grants);
@@ -393,7 +404,13 @@ impl DebugSession {
         let launch = Launch::new(&pipeline, &artifacts, &entry_path);
         let mir_text = bodies.iter().map(|b| (b.name.clone(), b.mir.to_string())).collect();
         let pcs = launch.program.debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
-        let debug_program = coil_mir_interp::debug::prepare_debug(bodies, &pcs);
+        // The strategy's hooks run compiled under the debugger too.
+        #[cfg(not(target_family = "wasm"))]
+        let strategy = coil_native::strategy_entries(&bodies);
+        #[allow(unused_mut)]
+        let mut debug_program = coil_mir_interp::debug::prepare_debug(bodies, &pcs);
+        #[cfg(not(target_family = "wasm"))]
+        debug_program.program.entries.extend(strategy);
         let launch = launch.with_code(debug_program.program, 0);
         number_ops(&mut artifacts, debug_program.locs, &debug_program.entries);
         let op_lines = op_lines(&artifacts.debug, Some(&base_dir));
@@ -646,6 +663,23 @@ impl DebugSession {
     /// The MIR of function `name`, as `disassemble` shows it.
     pub fn mir_of(&self, name: &str) -> Option<&str> {
         self.mir_text.get(name).map(String::as_str)
+    }
+
+    /// Show the user-facing selection separately from the effective heap policy.
+    pub fn strategy_label(&self, m: &machine::DebugMemory) -> String {
+        match &self.launch.registered_strategy {
+            Some((ty, flag)) => format!("{ty} (--memory {flag}, policy {})", m.strategy),
+            None => format!("{} (--memory {})", m.strategy, m.flag),
+        }
+    }
+
+    /// The program's memory at the stop: its strategy, live objects and
+    /// collections (`info memory`).
+    pub fn memory(&self) -> Result<machine::DebugMemory, String> {
+        if !self.inspectable() {
+            return Err("The program is not being run.".into());
+        }
+        self.dbg.memory().ok_or_else(|| "no heap at this stop".into())
     }
 
     pub fn stack_frames(&self) -> Vec<StackFrameInfo> {
@@ -1249,7 +1283,64 @@ mod tests {
             Box::new(std::io::sink()),
             grants,
             Pipeline::workspace_language_extra_roots(),
+            None,
         )
+    }
+
+    #[test]
+    fn memory_shows_the_registered_strategy_and_policy() {
+        let dir = std::env::temp_dir().join(format!("coil_debug_policy_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("main.coil");
+        let policy = include_str!("../../examples/memory_policy.coil")
+            .split_once("fn main()").unwrap().0.replace("use io::sync::println;", "");
+        std::fs::write(&path, format!("{policy}fn main() {{ let n = Batch::size; }}")).expect("write source");
+        let path = path.to_str().unwrap();
+        let config = ReportConfig::from_cli_flags(false, false).expect("report config");
+        let mut grants = HostGrants::deny_all();
+        grants.allow_memory.push(String::new());
+        let mut session = DebugSession::compile(config, path, Box::new(std::io::sink()), grants, Vec::new(), None)
+            .expect("compile");
+        session.set_function_breakpoint("main").expect("break main");
+        assert!(matches!(session.start(), StopReason::Breakpoint { .. }));
+        let m = session.memory().expect("memory at a stop");
+        assert_eq!(session.strategy_label(&m), "Batch (--memory batch, policy Arena)");
+    }
+
+    /// `info memory` at a stop: the strategy the program runs under, and
+    /// who frees its live objects (counts under `Counting`; the tracing
+    /// collector under `MarkSweep`).
+    #[test]
+    fn memory_shows_the_strategy_and_who_frees_what() {
+        let dir = std::env::temp_dir().join(format!("coil_debug_memory_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("main.coil");
+        std::fs::write(
+            &path,
+            "class Point {\n    pub x: int,\n}\n\n#[inline(never)]\nfn look(Vec<Point> ps) -> int {\n    return ps.len();\n}\n\n\
+             fn main() {\n    let ps: Vec<Point> = [];\n    let i = 0;\n    while i < 50 {\n        ps.push(new Point(i));\n        i += 1;\n    }\n    let n = look(ps);\n}\n",
+        )
+        .expect("write source");
+        let path = path.display().to_string();
+        for (memory, name) in [(None, "Counting"), (Some("gc".to_owned()), "MarkSweep")] {
+            let config = ReportConfig::from_cli_flags(false, false).expect("report config");
+            let mut session = DebugSession::compile(config, &path, Box::new(std::io::sink()), HostGrants::deny_all(), Vec::new(), memory)
+                .expect("compile");
+            assert!(session.memory().is_err(), "nothing runs before `run`");
+            session.set_function_breakpoint("look").expect("break look");
+            assert!(matches!(session.start(), StopReason::Breakpoint { .. }));
+            let m = session.memory().expect("memory at a stop");
+            assert_eq!(m.strategy, name);
+            assert!(m.objects >= 50, "{m:?}");
+            assert!(m.by_kind.iter().any(|(k, n, _)| *k == "instance" && *n >= 50), "{m:?}");
+            if name == "MarkSweep" {
+                assert!(m.traced >= 50, "{m:?}");
+            } else {
+                assert_eq!(m.traced, 0, "{m:?}");
+                assert!(m.counted >= 50, "{m:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn compile_fib() -> DebugSession {

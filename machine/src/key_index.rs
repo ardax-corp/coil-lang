@@ -27,7 +27,6 @@ use crate::memory::{Gc, Heap, ObjArray, Object};
 
 const EMPTY: i64 = 0;
 const REMOVED: i64 = -1;
-const MIN_CAP: usize = 8;
 
 /// The probe start for hash `h`: the low bits of
 /// [`crate::hash_seed::mix`] under the process's seed, so hashes that
@@ -40,14 +39,8 @@ fn home(h: i64, mask: usize) -> usize {
     (crate::hash_seed::mix(h, crate::hash_seed::seed()) as usize) & mask
 }
 
-/// The smallest table size (a power of two, at least [`MIN_CAP`]) that
-/// keeps `n` entries at most half full.
 fn cap_for(n: usize) -> usize {
-    let mut cap = MIN_CAP;
-    while (n + 1) * 2 > cap {
-        cap *= 2;
-    }
-    cap
+    crate::map_table::planned_capacity(n, 0)
 }
 
 fn array(heap: &Heap, v: Value) -> Option<Gc<ObjArray>> {
@@ -58,7 +51,7 @@ fn array(heap: &Heap, v: Value) -> Option<Gc<ObjArray>> {
 }
 
 /// The word elements of an unpacked array (an `int` `Vec` never packs).
-fn words(gc: &Gc<ObjArray>) -> Option<&mut Vec<Value>> {
+fn words(gc: &Gc<ObjArray>) -> Option<&mut crate::RawBuf<Value>> {
     gc.as_ref().words()?;
     Some(gc.payload_mut().words_mut())
 }
@@ -207,9 +200,11 @@ fn place(table: &mut [Value], cap: usize, h: i64, s: usize) -> bool {
 
 /// Rebuild `table` over the live slots at the size that keeps `extra` more
 /// entries under half full.
-fn rebuild(table: &mut Vec<Value>, hashes: &[Value], live: &[Value], extra: usize) {
+fn rebuild(table: &mut crate::RawBuf<Value>, hashes: &[Value], live: &[Value], extra: usize) {
     let n = live.iter().filter(|v| v.bits() != 0).count();
     let cap = cap_for(n + extra);
+    let extra_words = (cap + 1).saturating_sub(table.len());
+    crate::memory::reserve_elements(table, extra_words);
     table.clear();
     table.resize(cap + 1, Value::from(EMPTY));
     for (s, (h, l)) in hashes.iter().zip(live).enumerate() {
@@ -245,12 +240,14 @@ pub fn host_insert(heap: &mut Heap, args: &[Value]) -> Value {
     let h = arg(3).as_int();
     let s = hashes.len();
     let occupied = table[cap].as_int().max(0) as usize;
-    let cap = if (occupied + 1) * 2 > cap {
+    let cap = if (occupied + 1) << crate::map_table::LOAD_SHIFT > cap {
         rebuild(table, hashes, live, 1);
         table.len() - 1
     } else {
         cap
     };
+    crate::memory::reserve_elements(hashes, 1);
+    crate::memory::reserve_elements(live, 1);
     hashes.push(Value::from(h));
     live.push(Value::from(1i64));
     if place(table, cap, h, s) {

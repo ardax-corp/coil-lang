@@ -66,6 +66,8 @@ pub struct TestOptions {
     pub early_free: Option<compiler::EarlyFree>,
     /// `--auto-par on|off`; `None` keeps the pipeline default.
     pub auto_par: Option<bool>,
+    /// `--memory NAME`; `None` counts.
+    pub memory: Option<String>,
     /// `--contract-runs`: calls per generated contract test (0: none).
     pub contract_runs: u32,
     pub grants: HostGrants,
@@ -81,7 +83,10 @@ pub struct TestOptions {
     /// What runs the compiled code (`--engine`).
     pub engine: Engine,
     /// `--cell`: the name of this run's configuration, which selects the
-    /// `// @xfail` header lines that apply ([`known_failure`]).
+    /// `// @xfail` and `// @skip` header lines that apply
+    /// ([`known_failure`], [`skipped_in`]). A comma-separated list names a
+    /// cell that is several at once (`rc-check,memory-gc`): every name's
+    /// lines apply.
     pub cell: Option<String>,
 }
 
@@ -144,7 +149,7 @@ fn compiled_code(pipeline: &Pipeline, bodies: Vec<compiler::native_mir::NativeBo
     let pcs = debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
     #[cfg(target_family = "wasm")]
     if engine != Engine::Mir
-        && let Some((entries, sites)) = coil_wasm::loader::compile(&bodies, &pcs)
+        && let Some((entries, sites)) = coil_wasm::loader::compile(&bodies, &pcs, pipeline.registered_strategy().is_some())
     {
         let program = coil_mir_interp::prepare_mixed(bodies, &pcs, &entries, sites);
         // A body the interpreter refuses runs compiled, if it is.
@@ -154,17 +159,25 @@ fn compiled_code(pipeline: &Pipeline, bodies: Vec<compiler::native_mir::NativeBo
             inventory(&format!("refused\t{file}\t{name}\t{why}"));
         }
         let complete = refused.is_empty();
-        let code = machine::native::NativeCode::new(program.entries, program.sites).with_complete(complete).with_keep(program.keep);
+        // SAFETY: compiler-bound hooks, with process-lived JIT entries on native hosts.
+        let code = unsafe { program.into_code(complete) };
         return (!code.is_empty()).then(|| Arc::new(code));
     }
     if engine == Engine::Mir || cfg!(target_family = "wasm") {
-        let program = coil_mir_interp::prepare(bodies, &pcs);
+        // The strategy's hooks run compiled under the interpreter too.
+        #[cfg(not(target_family = "wasm"))]
+        let strategy = coil_native::strategy_entries(&bodies);
+        #[allow(unused_mut)]
+        let mut program = coil_mir_interp::prepare(bodies, &pcs);
+        #[cfg(not(target_family = "wasm"))]
+        program.entries.extend(strategy);
         inventory(&format!("file\t{file}\t{}\t{}", program.compiled.len(), program.refused.len()));
         for (name, why) in &program.refused {
             inventory(&format!("refused\t{file}\t{name}\t{why}"));
         }
         let complete = program.refused.is_empty();
-        let code = machine::native::NativeCode::new(program.entries, program.sites).with_complete(complete).with_keep(program.keep);
+        // SAFETY: compiler-bound hooks, with process-lived JIT entries on native hosts.
+        let code = unsafe { program.into_code(complete) };
         return (!code.is_empty()).then(|| Arc::new(code));
     }
     jitted_code(&bodies, &pcs, file)
@@ -329,6 +342,20 @@ pub fn declared_flags(src: &str) -> Result<Option<coil_args::HostGrantFlags>, St
         .map_err(|e| format!("bad `// @flags` header: {e}"))
 }
 
+/// The memory strategy a file declares on its `// @memory` line
+/// (`// @memory arena`, a name `--memory` takes): a test file has no
+/// `fn main` to put `#[memory(...)]` on. `Ok(None)` when there is no line.
+pub fn declared_memory(src: &str) -> Result<Option<String>, String> {
+    let Some(line) = test_headers::value(src, "memory") else {
+        return Ok(None);
+    };
+    let name = line.trim();
+    if name.is_empty() {
+        return Err("bad `// @memory` header: expected a strategy name".into());
+    }
+    Ok(Some(name.to_owned()))
+}
+
 /// Platform features a file declares it needs on `// @needs` lines
 /// (`// @needs sockets`). `Err` names one this platform lacks, or one that
 /// is not a known feature.
@@ -343,6 +370,13 @@ pub fn missing_platform_feature(src: &str) -> Result<(), String> {
             // something waits for it, so two threads cannot take turns.
             "threads" => !cfg!(target_family = "wasm"),
             "unix" => cfg!(unix),
+            // Generators and tasks on fibers, not parked on the heap
+            // (wasm, `COIL_NO_FIBERS`): the tracing collector reads their
+            // stacks, and collects nothing where frames are parked.
+            "fibers" => !cfg!(target_family = "wasm") && std::env::var_os("COIL_NO_FIBERS").is_none(),
+            // The runtime's 64-bit layout (`common::memory_layout`), which a
+            // memory strategy's hooks read; wasm32's differs.
+            "word64" => cfg!(target_pointer_width = "64"),
             // A file about the wasm build's own limits (its fixed stack).
             "wasm" => cfg!(target_family = "wasm"),
             other => return Err(format!("unknown `// @needs` feature `{other}`")),
@@ -393,11 +427,17 @@ pub fn skipped_in(src: &str, cell: &str) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-/// [`skipped_in`] for `path` in this run's `--cell`.
+/// The names in this run's `--cell` (one, or a comma-separated list).
+fn cell_names(options: &TestOptions) -> impl Iterator<Item = &str> {
+    options.cell.as_deref().into_iter().flat_map(|c| c.split(',')).map(str::trim).filter(|c| !c.is_empty())
+}
+
+/// [`skipped_in`] for `path` in this run's `--cell`: the first of its names
+/// that skips the file.
 fn cell_skip(options: &TestOptions, path: &Path) -> Option<Result<String, String>> {
-    let cell = options.cell.as_deref()?;
+    options.cell.as_ref()?;
     let src = std::fs::read_to_string(path).ok()?;
-    skipped_in(&src, cell).transpose()
+    cell_names(options).find_map(|cell| skipped_in(&src, cell).transpose())
 }
 
 /// The stdout a `fn main()`-only file declares on the `// @output` line of
@@ -750,9 +790,10 @@ fn finish_file(run: &Run<'_>, file: PendingFile, result: &mut SuiteResult) -> us
     if skipped {
         result.skipped += 1;
     }
-    let known = run.options.cell.as_deref().filter(|_| !skipped && !is_compile_fail(&file.path)).and_then(|cell| {
+    let known = run.options.cell.as_deref().filter(|_| !skipped && !is_compile_fail(&file.path)).and_then(|_| {
         let src = std::fs::read_to_string(&file.path).unwrap_or_default();
-        known_failure(&src, cell).map(|why| why.map(|why| (cell, why))).transpose()
+        cell_names(run.options)
+            .find_map(|cell| known_failure(&src, cell).map(|why| why.map(|why| (cell, why))).transpose())
     });
     let mut xfail = None;
     match known {
@@ -1022,6 +1063,18 @@ pub(crate) fn compile_test_file(
         }
         _ => {}
     }
+    // A file about a memory strategy runs under the one its
+    // `// @memory` line names, unless the run names one itself.
+    if options.memory.is_none() {
+        match header.as_deref().map(declared_memory) {
+            Some(Ok(Some(memory))) => pipeline.set_memory_name(memory),
+            Some(Err(why)) => {
+                let m = format!("> Test \"{display}\" failed ({why})");
+                return Compiled::Decided(false, Some(m));
+            }
+            _ => {}
+        }
+    }
     pipeline.set_include_tests(true);
     pipeline.set_contract_runs(options.contract_runs);
     if let Some(cov) = &options.coverage {
@@ -1164,6 +1217,11 @@ fn run_pipeline(config: &ReportConfig, options: &TestOptions, reporter: Box<dyn 
     }
     if let Some(on) = options.auto_par {
         pipeline.set_auto_par(on);
+    }
+    // The flag, when given; each compile then sets this thread's strategy
+    // from it or from the file's `#[memory(...)]` on `fn main`.
+    if let Some(memory) = options.memory.as_deref() {
+        pipeline.set_memory_name(memory);
     }
     pipeline.set_host_grants(options.grants.clone());
     // Same search path CI passes with `--root`: examples and a sibling

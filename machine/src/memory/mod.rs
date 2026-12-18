@@ -1,17 +1,29 @@
 //! The heap: allocation, collection, and the run-time switches for both.
 
+/// The archive strategy code is only an index into this build's sealed
+/// Coil capability results. No profile is reconstructed from host defaults.
+#[inline]
+pub(crate) fn capabilities(strategy: common::MemoryStrategy) -> common::MemoryCapabilities {
+    const TABLE: &[u8; 5 * common::MemoryStrategy::ALL.len()] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/strategy_caps.bin"));
+    let base = usize::from(strategy.code()) * 5;
+    common::MemoryCapabilities::from_values(std::array::from_fn(|i| TABLE[base+i] != 0))
+}
+
 mod addr_hash;
 mod heap;
 mod orphans;
+pub(crate) mod rawbuf;
+pub use rawbuf::{ByteAllocator, RawBuf};
 mod slab;
 mod strbuf;
 
 pub use addr_hash::*;
 pub use heap::*;
 pub use orphans::{adopt_orphan, let_go_of_heap, reap_orphans};
-pub use slab::{Bump, ChunkAllocator, HeapId, set_chunk_allocator, FREE_LINK, published_may_contain, published_owner, orphans_due, published_span, remote_free};
+pub use slab::{Bump, HeapId, FREE_LINK, published_may_contain, published_owner, orphans_due, published_span, remote_free};
 pub use strbuf::{SLICEABLE_MIN, StrData};
-pub(crate) use strbuf::shared_layout;
+pub(crate) use strbuf::{shared_layout, Retention};
 
 use std::sync::atomic::{AtomicU8, Ordering};
 

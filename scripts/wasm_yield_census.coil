@@ -1,0 +1,75 @@
+use gc::{collect, weak, upgrade, Weak};
+use io::sync::println;
+use string::format;
+
+shared class Item {
+    pub n: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+}
+
+#[inline(never)]
+fn expired(int n) -> Weak<Item> {
+    let item = new Item(n, 2, 3, 4, 5);
+    return weak(item);
+}
+
+#[inline(never)]
+fn read(Weak<Item> w) -> int {
+    return match upgrade(w) {
+        Some(v) => v.n,
+        None => 0,
+    };
+}
+
+// Only the two suspended frames own common after pair returns.
+gen fn hold(Item common, int n) -> coroutine<Weak<Item>, int, int> {
+    let own = new Item(n, 2, 3, 4, 5);
+    yield weak(own);
+    return own.n + common.n;
+}
+
+#[inline(never)]
+fn pair() -> (coroutine<Weak<Item>, int, int>, coroutine<Weak<Item>, int, int>) {
+    let common = new Item(100, 2, 3, 4, 5);
+    return (hold(common, 11), hold(common, 42));
+}
+
+#[inline(never)]
+fn check(Weak<Item> a, Weak<Item> b) {
+    let d = expired(23);
+    let f = if collect() > 0 { 1 } else { 0 };
+    let _ = println(format("%i %i %i %i", f, read(a), read(b), read(d)));
+}
+
+gen fn temporary() -> coroutine<Weak<Item>, int, int> {
+    let own = new Item(77, 2, 3, 4, 5);
+    defer use (own) {
+        let _ = println(format("closed %i", own.n));
+    }
+    yield weak(own);
+    return 0;
+}
+
+#[inline(never)]
+fn abandon(Weak<Item> b) -> Weak<Item> {
+    let h = temporary();
+    let w = (resume h).expect_yield();
+    check(w, b);
+    return w;
+}
+
+fn main() {
+    let (h, j) = pair();
+    let a = (resume h).expect_yield();
+    let b = (resume j).expect_yield();
+    check(a, b);
+    let x = (resume h).expect_return();
+    check(a, b);
+    let w = abandon(b);
+    check(w, b);
+    let y = (resume j).expect_return();
+    let _ = println(format("%i %i", x, y));
+}

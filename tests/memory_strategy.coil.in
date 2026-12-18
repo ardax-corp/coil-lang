@@ -1,0 +1,86 @@
+// `--memory none` (docs/internals/memory-strategy.md, step 0): nothing is
+// counted or freed, and the program prints what it prints under counts.
+// Copy-on-write still copies a shared value before a write, and a `drop`
+// still runs at the end of its owner's scope.
+
+use collections::map::HashMap;
+use io::sync::println;
+
+static let drops: int = 0;
+
+class Handle {
+    pub fd: int,
+}
+
+impl Handle {
+    fn drop() {
+        drops = drops + 1;
+        let _ = println("drop " + self.fd.show());
+    }
+}
+
+class Node {
+    pub value: int,
+    pub next: Option<Node>,
+}
+
+fn scoped(int fd) {
+    let h = new Handle(fd);
+    let _ = println("open " + h.fd.show());
+}
+
+fn tree(int depth) -> int {
+    if depth == 0 {
+        return 1;
+    }
+    return 1 + tree(depth - 1) + tree(depth - 1);
+}
+
+fn main() {
+    scoped(1);
+    scoped(2);
+    let _ = println("drops " + drops.show());
+
+    let a: Vec<int> = [1, 2, 3];
+    let b = a;
+    b.push(4);
+    let _ = println("a " + a.len().show() + " b " + b.len().show());
+
+    let words: Vec<string> = ["the", "cat", "and", "the", "hat", "and", "the", "bat"];
+    let counts: HashMap<string, int> = HashMap::new();
+    for w in words {
+        counts.insert(w, counts.get(w).unwrap_or(0) + 1);
+    }
+    let _ = println("the " + counts.get("the").unwrap_or(0).show());
+
+    let list: Option<Node> = Option::None;
+    let i = 0;
+    while i < 1000 {
+        list = Option::Some(new Node(i, list));
+        i += 1;
+    }
+    let sum = 0;
+    let at = list;
+    let more = true;
+    while more {
+        match at {
+            Option::Some(n) => {
+                sum += n.value;
+                at = n.next;
+            },
+            Option::None => {
+                more = false;
+            },
+        }
+    }
+    let _ = println("sum " + sum.show());
+
+    let s = "";
+    let j = 0;
+    while j < 100 {
+        s = s + j.show();
+        j += 1;
+    }
+    let _ = println("len " + s.len().show());
+    let _ = println("tree " + tree(12).show());
+}

@@ -104,7 +104,31 @@ pub(crate) enum Wake {
     Retry,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitQueue {
+    Condition(CondId),
+    Join(TaskId),
+    Joined(TaskId),
+    Below(CondId, u64, std::num::NonZeroUsize),
+    NotifiedBelow(CondId, u64, std::num::NonZeroUsize),
+    Notified,
+}
+
+/// Non-owning facts for a parked MIR call, revoked before dispatch.
+/// No activation pointer survives in the scheduler.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MirWait {
+    pub task: TaskId,
+    pub queue: WaitQueue,
+    pub coroutine: u64,
+    pub generation: std::num::NonZeroUsize,
+}
+
 pub(crate) struct TaskRec {
+    // Only an observation. Never authorizes wait_published or a root scan.
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub below: Option<Box<crate::driver::Below>>,
+    pub mir_wait: Option<MirWait>,
     /// `None` for [`ROOT`].
     pub coro: Option<RefCoroutine>,
     pub scope: ScopeId,
@@ -120,6 +144,13 @@ pub(crate) struct TaskRec {
     pub panic: Option<String>,
     /// It has run at least once (a task that never ran has nothing to unwind).
     pub started: bool,
+    /// Lends this blocked task's counted homes or the WASI engine's
+    /// tracing snapshot. No ownership or continuation pointer lives here.
+    pub(crate) wait_published: bool,
+    /// A direct condition signal withdrew a native view from this
+    /// record. Only the stop's byte distance from the fiber base
+    /// survives. No pointer, count or permission to visit a GC root.
+    pub(crate) notified_wait: Option<std::num::NonZeroUsize>,
     pub cancel: Cancel,
     /// Open `task::shield` sections: a cancel waits until they end.
     pub shield: u32,
@@ -128,8 +159,46 @@ pub(crate) struct TaskRec {
 }
 
 impl TaskRec {
+    pub(crate) fn publish_wait(&mut self, complete: bool) {
+        self.lend_blocked(complete, matches!(self.block, Some(Block::Cond(_))));
+    }
+
+    // Counting still requires a condition home proof. Only WASI tracing
+    // can also lend an entire suspended direct join activation.
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) fn publish_traced_wait(&mut self, arg: i64) -> Option<Block> {
+        let block = self.block?;
+        match block {
+            Block::Cond(key) if key == arg => {}
+            Block::Join(target) if i64::try_from(target).ok()? == arg => {}
+            _ => return None,
+        }
+        self.lend_blocked(true, true);
+        self.wait_published.then_some(block)
+    }
+
+    fn lend_blocked(&mut self, complete: bool, direct: bool) {
+        let blocked = direct && self.state == TaskState::Blocked
+            && self.started && self.cancel == Cancel::None && self.shield == 0;
+        self.notified_wait = None;
+        self.wait_published = crate::gen_fiber::lend_wait(complete, blocked);
+    }
+
+    /// All scheduler transitions out of a blocked wait revoke the view
+    /// first. A cancellation may subsequently wait for children again.
+    pub(crate) fn ready(&mut self) {
+        self.notified_wait = None;
+        self.mir_wait = None;
+        self.wait_published = false;
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        { self.below = None; }
+        self.state = TaskState::Ready;
+    }
+
     pub(crate) fn new(coro: Option<RefCoroutine>, scope: ScopeId) -> Self {
         Self {
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            below: None,
             coro,
             scope,
             state: TaskState::Ready,
@@ -140,6 +209,9 @@ impl TaskRec {
             joiners: Vec::new(),
             panic: None,
             started: false,
+            mir_wait: None,
+            wait_published: false,
+            notified_wait: None,
             cancel: Cancel::None,
             shield: 0,
             ending: None,
@@ -458,7 +530,7 @@ impl Scheduler {
         if let Some(rec) = self.tasks.get_mut(&id)
             && rec.state == TaskState::Blocked
         {
-            rec.state = TaskState::Ready;
+            rec.ready();
             rec.block = None;
             rec.timer_seq = None;
             rec.wake = Some(wake);
@@ -510,6 +582,7 @@ impl Scheduler {
             return;
         };
         let was_finished = rec.state.finished();
+        rec.notified_wait = None;
         rec.state = state;
         rec.ending = None;
         self.live -= 1;
@@ -597,10 +670,35 @@ impl Scheduler {
     }
 
     /// Wake every task waiting on condition `cond`.
-    pub(crate) fn notify_cond(&mut self, cond: CondId) {
+    pub(crate) fn notify_cond(&mut self, cond: CondId, mut withdraw_native: impl FnMut(TaskId) -> Option<std::num::NonZeroUsize>) {
         for id in self.cond_waits.remove(&cond).unwrap_or_default() {
-            if self.tasks.get(&id).is_some_and(|r| r.block == Some(Block::Cond(cond))) {
+            if let Some(rec) = self.tasks.get(&id)
+                && rec.block == Some(Block::Cond(cond))
+            {
+                // The driver owns the scheduler and the stopped fibers
+                // exclusively. Remove the native view before readying.
+                let withdrawn = if rec.state == TaskState::Blocked && rec.wait_published {
+                    withdraw_native(id)
+                } else {
+                    None
+                };
+                // Only this direct condition signal carries an immutable
+                // activation across ready(). The wake is a scalar status.
+                // Generic wake, cancellation and dispatch revoke the facts.
+                let carry = rec.mir_wait.filter(|w| {
+                    rec.state == TaskState::Blocked && rec.wake.is_none()
+                        && rec.cancel == Cancel::None && !rec.wait_published
+                        && rec.notified_wait.is_none() && w.task == id
+                        && w.queue == WaitQueue::Condition(cond)
+                });
                 self.make_ready(id, Wake::Status(STATUS_OK));
+                if let Some(wait) = carry {
+                    self.tasks.get_mut(&id).expect("notified child").mir_wait =
+                        Some(MirWait { queue: WaitQueue::Notified, ..wait });
+                }
+                if let Some(depth) = withdrawn {
+                    self.tasks.get_mut(&id).expect("notified child").notified_wait = Some(depth);
+                }
             }
         }
     }
@@ -1014,7 +1112,7 @@ impl crate::runtime::Runtime {
     /// No task is ready: block until IO readiness, a timer or another OS
     /// thread wakes one. `false` when nothing could ever wake a task.
     pub(crate) fn task_wait_events(&mut self) -> bool {
-        use crate::task::{Block, TaskState, Wake};
+        use crate::task::{Block, Wake};
         // How often IO polling looks for wakes from other threads.
         const THREAD_SLICE: std::time::Duration = std::time::Duration::from_millis(2);
         // A `signal` stop: cancel every task once, so each unwinds from
@@ -1040,7 +1138,7 @@ impl crate::runtime::Runtime {
                 }
                 let block = rec.block.take();
                 rec.timer_seq = None;
-                rec.state = TaskState::Ready;
+                rec.ready();
                 rec.wake = Some(crate::task::cancel_wake(block));
                 s.run_queue.push_back(id);
                 s.drop_wait(id, block);
@@ -1182,18 +1280,38 @@ impl crate::runtime::Runtime {
                 s.run_queue.retain(|t| *t != id);
                 s.finalize(id, TaskState::Dropped);
                 if let Some(c) = coro {
+                    // Allocation counted each saved argument. Before the first
+                    // resume no frame has taken those counts. Use the same slot
+                    // walk as coroutine destruction, including repeated owners.
+                    let mut args = Vec::new();
+                    if !c.as_ref().started && self.heap.rc_counting() {
+                        self.heap.rc_children(crate::memory::Object::Coroutine(c), &mut args);
+                    }
                     crate::gen_fiber::finish(c);
+                    // The saved stack is empty before any release. Use normal
+                    // host-store retirement so callbacks wait for a safepoint.
+                    for arg in args {
+                        self.heap.rc_dec_word(common::Value::from(arg.addr()), common::WORD_UNKNOWN);
+                    }
                 }
             }
-            REQUEST_MARK => rec.cancel = Cancel::Requested,
-            REQUEST_WAKE => {
+            action @ (REQUEST_MARK | REQUEST_WAKE) => {
+                rec.notified_wait = None;
+                rec.mir_wait = None;
+                rec.wait_published = false;
+                #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                {
+                    rec.below = None;
+                }
                 rec.cancel = Cancel::Requested;
-                let block = rec.block.take();
-                rec.timer_seq = None;
-                rec.state = TaskState::Ready;
-                rec.wake = Some(crate::task::cancel_wake(block));
-                s.run_queue.push_back(id);
-                s.drop_wait(id, block);
+                if action == REQUEST_WAKE {
+                    let block = rec.block.take();
+                    rec.timer_seq = None;
+                    rec.ready();
+                    rec.wake = Some(crate::task::cancel_wake(block));
+                    s.run_queue.push_back(id);
+                    s.drop_wait(id, block);
+                }
             }
             // REQUEST_IGNORE
             _ => {}
@@ -1341,6 +1459,114 @@ mod tests {
     /// A child task record with no coroutine, as `add_task` makes one.
     fn add_bare_task(s: &mut Scheduler, scope: ScopeId) -> TaskId {
         s.add_record(TaskRec::new(None, scope))
+    }
+
+    #[test]
+    fn joined_task_completion_never_reuses_a_parked_receipt() {
+        for cancel in [false, true] {
+            let mut rt = crate::runtime::Runtime::new();
+            let s = rt.sched.insert(Box::new(Scheduler::new()));
+            let scope = s.open_scope();
+            let target = add_bare_task(s, scope);
+            let id = add_bare_task(s, scope);
+            s.tasks.get_mut(&target).unwrap().joiners.push(id);
+            let rec = s.tasks.get_mut(&id).unwrap();
+            rec.started = true;
+            rec.state = TaskState::Blocked;
+            rec.block = Some(Block::Join(target));
+            rec.mir_wait = Some(MirWait {
+                task: id, queue: WaitQueue::Join(target), coroutine: 0, generation: std::num::NonZeroUsize::MIN,
+            });
+            if cancel {
+                rt.task_request_cancel(id);
+                let s = rt.sched.as_ref().unwrap();
+                assert!(s.tasks[&id].mir_wait.is_none());
+                assert_eq!(s.tasks[&target].joiners, [id]);
+            }
+            let s = rt.sched.as_mut().unwrap();
+            s.finalize(target, TaskState::Done);
+            assert!(s.tasks[&id].mir_wait.is_none());
+            assert_eq!(s.run_queue.iter().copied().collect::<Vec<_>>(), [id]);
+            if cancel {
+                assert!(matches!(s.tasks[&id].wake, Some(Wake::Unit)));
+            } else {
+                assert!(matches!(s.tasks[&id].wake, Some(Wake::Status(STATUS_OK))));
+            }
+        }
+    }
+
+    #[test]
+    fn only_direct_signal_transfers_a_mir_receipt_until_cancel() {
+        for cancel in [false, true] {
+            let mut rt = crate::runtime::Runtime::new();
+            let s = rt.sched.insert(Box::new(Scheduler::new()));
+            let scope = s.open_scope();
+            let a = add_bare_task(s, scope);
+            let b = add_bare_task(s, scope);
+            s.run_queue.clear();
+            for (id, key) in [(a, 1), (b, 2)] {
+                let rec = s.tasks.get_mut(&id).unwrap();
+                rec.started = true;
+                rec.state = TaskState::Blocked;
+                rec.block = Some(Block::Cond(key));
+                rec.mir_wait = Some(MirWait {
+                    task: id, queue: WaitQueue::Condition(key), coroutine: 0, generation: std::num::NonZeroUsize::MIN,
+                });
+                s.cond_waits.insert(key, vec![id]);
+            }
+            if cancel {
+                rt.task_request_cancel(a);
+            } else {
+                s.notify_cond(1, |_| panic!("no native view"));
+            }
+            if !cancel {
+                let wait = rt.sched.as_ref().unwrap().tasks[&a].mir_wait.unwrap();
+                assert!(wait.queue == WaitQueue::Notified);
+                assert_eq!(wait.generation, std::num::NonZeroUsize::MIN);
+                rt.task_request_cancel(a);
+            }
+            let s = rt.sched.as_mut().unwrap();
+            assert!(s.tasks[&a].mir_wait.is_none());
+            assert!(s.tasks[&b].mir_wait.is_some());
+            // Even an identical scalar is insufficient without the
+            // checked condition transition.
+            s.make_ready(b, Wake::Status(STATUS_OK));
+            assert!(s.tasks[&b].mir_wait.is_none());
+        }
+    }
+
+    #[test]
+    fn condition_wait_lends_only_until_signal_or_cancel() {
+        for cancel in [false, true] {
+            let mut rt = crate::runtime::Runtime::new();
+            let s = rt.sched.insert(Box::new(Scheduler::new()));
+            let scope = s.open_scope();
+            let id = add_bare_task(s, scope);
+            s.run_queue.clear();
+            let rec = s.tasks.get_mut(&id).unwrap();
+            rec.started = true;
+            rec.state = TaskState::Blocked;
+            rec.block = Some(Block::Sleep);
+            rec.publish_wait(true);
+            assert!(!rec.wait_published);
+            rec.block = Some(Block::Cond(1));
+            rec.publish_wait(false);
+            assert!(!rec.wait_published);
+            rec.publish_wait(true);
+            assert!(rec.wait_published);
+            s.cond_waits.insert(1, vec![id]);
+            if cancel {
+                rt.task_request_cancel(id);
+            } else {
+                s.notify_cond(1, |task| { assert_eq!(task, id); std::num::NonZeroUsize::new(64) });
+            }
+            let rec = &rt.sched.as_ref().unwrap().tasks[&id];
+            assert_eq!(rec.state, TaskState::Ready);
+            assert!(!rec.wait_published);
+            assert_eq!(rec.notified_wait.map(|n| n.get()), (!cancel).then_some(64));
+            rt.task_request_cancel(id);
+            assert!(rt.sched.as_ref().unwrap().tasks[&id].notified_wait.is_none());
+        }
     }
 
     #[test]

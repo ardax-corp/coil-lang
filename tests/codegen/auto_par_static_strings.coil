@@ -1,0 +1,45 @@
+// Two static slots share the vector, whose first two entries own the same string.
+// @output 229376 344064 item7 item7 other7 item7 9
+use io::sync::print;
+use string::format;
+
+static let seed: int = 7;
+
+static let first: Vec<string> = [];
+
+static let second: Vec<string> = [];
+
+static let longer: Vec<string> = [];
+
+fn score(int n) -> int {
+    let i = 0;
+    let sum = 0;
+    while i < 32768 {
+        sum = sum + (i % 8) * n;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() {
+    let s = format("item%i", seed);
+    let t = format("other%i", seed);
+    first = [s, s, t];
+    second = first;
+    longer = [s, t, s, t, s, t, s, t, s];
+    let a = score(2);
+    first[0] = t;
+    let b = score(3);
+    let _ = print(
+        format(
+            "%i %i %s %s %s %s %i",
+            a,
+            b,
+            second[0],
+            second[1],
+            first[0],
+            longer[8],
+            longer.len(),
+        ),
+    );
+}

@@ -1,0 +1,45 @@
+// @flags --allow-memory
+use mem::host::alloc;
+use mem::host::resize;
+use mem::host::free;
+use mem::raw::load64;
+use mem::raw::store64;
+use tests::assert;
+
+#[no_alloc]
+fn round_trip() -> int {
+    let p = alloc(16);
+    if p == 0 {
+        return -1;
+    }
+    store64(p, 42);
+    let grown = resize(p, 16, 65536);
+    if grown == 0 {
+        free(p, 16);
+        return -2;
+    }
+    let small = resize(grown, 65536, 8);
+    if small == 0 {
+        free(grown, 65536);
+        return -3;
+    }
+    let v = load64(small);
+    free(small, 8);
+    return v;
+}
+
+test("the host byte API preserves the common prefix") {
+    assert!(round_trip() == 42);
+}
+
+test("a rejected resize leaves its input live") {
+    assert!(alloc(0) == 0);
+    assert!(alloc(-1) == 0);
+    let p = alloc(8);
+    assert!(p != 0);
+    store64(p, 9);
+    let bad = resize(p, 8, 0);
+    assert!(bad == 0);
+    assert!(load64(p) == 9);
+    free(p, 8);
+}

@@ -1,0 +1,26 @@
+// Doc stubs for the builtin `mem::os` module (hover docs; never compiled).
+//
+// OS pages: the memory every memory strategy gets its memory from
+// (docs/internals/memory-in-coil.md, step 7). Under an embedding that set
+// its own chunk allocator (`coil_set_chunk_allocator`) the pages are its.
+// A module that names `mem::os` needs `--allow-memory`.
+
+/// `len` bytes of zeroed, readable and writable memory, aligned to the
+/// page size: its address, or `0` when there is none to be had.
+fn map(int len) -> int {}
+
+/// Give back `len` bytes at `addr`, which `map` gave with that length.
+fn unmap(int addr, int len) {}
+
+/// Give the pages of `len` mapped bytes at `addr` back to the OS but keep
+/// the range: it reads as zeros after.
+fn release(int addr, int len) {}
+
+/// Set the access of the mapped pages of `len` bytes at `addr` (page
+/// aligned): `0` none (a guard page), `1` read, `2` read and write.
+/// Whether it was done: an embedding's allocator and wasm keep pages as
+/// they are.
+fn protect(int addr, int len, int access) -> bool {}
+
+/// The OS's page size in bytes.
+fn page_size() -> int {}

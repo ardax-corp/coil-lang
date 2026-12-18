@@ -1,0 +1,24 @@
+// Intern requests supply HIT, MANAGED, YOUNG and FOREIGN (including
+// cross-heap exposure). Only an old local candidate can become the atom.
+const NONLOCAL = YOUNG | FOREIGN;
+
+const LOCAL = 1 - NONLOCAL;
+
+const KEEP = MANAGED & LOCAL;
+
+const MISS = 1 - HIT;
+
+// Reuse a hit (1), create an old atom (2), or attach in place (3).
+const FRESH = 2 + KEEP;
+
+const PLAN = HIT + MISS * FRESH;
+
+// A local program cache must outlive counting and tracing collection.
+// The shared frozen arena owns its constants separately.
+const PIN = COUNTED | TRACED;
+
+// A heap publishing objects to peers cannot own a cached constant that
+// may outlive that heap. Route it to the process-wide frozen arena (2).
+const LOCAL_CACHE = 1 - SHARING;
+
+const CACHE = SHARING * 2 + LOCAL_CACHE * PIN;

@@ -1,0 +1,415 @@
+// The counting strategy's inline hooks (docs/internals/memory-strategy.md,
+// step 3). Native code emits `retain` or `release` in place of each count
+// change of a word that is an object or null, and `alloc` for each young
+// object it makes. The count hooks count in the object's header and call
+// the strategy's slow paths only for an object another heap may name or
+// for a last owner. Address arithmetic wraps: it never overflows, and a
+// checked add would cost a test per hook. A layout name (the prefix, then
+// a name of `common::memory_layout`) is the compiler's `layout(index)`: the value the running runtime gives
+// it, which native code makes a constant.
+//
+// A word counts only when it names an object of this heap (or, in a
+// program that starts threads, of the heap that published its span): a
+// tagged word, a function's code offset or a static's address does not.
+use mem::os::map;
+use mem::os::unmap;
+use mem::os::page_size;
+use mem::os::protect;
+use mem::raw::heap;
+use mem::raw::layout;
+use mem::raw::shares;
+use mem::raw::load8;
+use mem::raw::load32;
+use mem::raw::load64;
+use mem::raw::store32;
+use mem::counting::count_shared;
+use mem::counting::release_last;
+use mem::counting::counters;
+use mem::counting::bumps;
+use prelude::num::{wrapping_add, wrapping_sub, wrapping_mul};
+use mem::raw::store64;
+use mem::raw::store8;
+use mem::raw::fetch_add64;
+use mem::counting::release_word;
+use mem::counting::release_tree;
+
+#[no_alloc]
+fn retain(int s) {
+    if s & 6 != 0 {
+        return;
+    }
+    let h = heap();
+    if h == 0 {
+        return;
+    }
+    if s < load64(wrapping_add(h, LAYOUT_HEAP_SLAB_LO)) ||
+       s >= load64(wrapping_add(h, LAYOUT_HEAP_SLAB_HI)) {
+        if !shares() {
+            return;
+        }
+        let span = load64(wrapping_add(h, LAYOUT_HEAP_PUBLISHED_SPAN));
+        if s < load64(span) || s >= load64(wrapping_add(span, 8)) {
+            return;
+        }
+    }
+    let o = s & -2;
+    if shares() && load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP != 0 {
+        count_shared(s, 0);
+        return;
+    }
+    let c = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+    if c == LAYOUT_COUNT_IMMORTAL {
+        return;
+    }
+    store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_add(c, 1));
+}
+
+#[no_alloc]
+fn release(int s) {
+    if s & 6 != 0 {
+        return;
+    }
+    let h = heap();
+    if h == 0 {
+        return;
+    }
+    if s < load64(wrapping_add(h, LAYOUT_HEAP_SLAB_LO)) ||
+       s >= load64(wrapping_add(h, LAYOUT_HEAP_SLAB_HI)) {
+        if !shares() {
+            return;
+        }
+        let span = load64(wrapping_add(h, LAYOUT_HEAP_PUBLISHED_SPAN));
+        if s < load64(span) || s >= load64(wrapping_add(span, 8)) {
+            return;
+        }
+    }
+    let o = s & -2;
+    if shares() && load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP != 0 {
+        count_shared(s, 1);
+        return;
+    }
+    let c = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+    if c == LAYOUT_COUNT_IMMORTAL {
+        return;
+    }
+    if c <= 1 {
+        release_last(s);
+        return;
+    }
+    store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_add(c, -1));
+}
+
+// A young object of size class `class` (a slot of `slot` bytes, `size` of
+// them counted as allocated): its slot's address, or 0 when native code's
+// helper allocates it instead (the gate is shut, the type has a `drop`,
+// or the class's chunk is spent and nothing was freed early). `type_id`
+// is an instance's type, -1 for any other object. Native code writes the
+// object's image in the slot.
+#[no_alloc]
+fn alloc(int class, int slot, int size, int type_id) -> int {
+    let counts = counters();
+    if load64(wrapping_add(counts, LAYOUT_COUNTS_GATE)) == 0 {
+        return 0;
+    }
+    if type_id >= 0 {
+        let word = type_id >> 6;
+        if load64(wrapping_add(counts, LAYOUT_COUNTS_FIN_LEN)) > word {
+            let bits = load64(
+                wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_FIN_WORDS)), word << 3),
+            );
+            if bits & (1 << (type_id & 63)) != 0 {
+                return 0;
+            }
+        }
+    }
+    let cursor = wrapping_add(bumps(), wrapping_mul(class, LAYOUT_BUMP_BYTES));
+    let at = load64(wrapping_add(cursor, LAYOUT_BUMP_NEXT));
+    let next = wrapping_add(at, slot);
+    if next <= load64(wrapping_add(cursor, LAYOUT_BUMP_END)) {
+        store64(wrapping_add(cursor, LAYOUT_BUMP_NEXT), next);
+        store64(
+            wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES),
+            wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES)), size),
+        );
+        store64(
+            wrapping_add(counts, LAYOUT_COUNTS_LIVE),
+            wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_LIVE)), 1),
+        );
+        return at;
+    }
+    let free = load64(wrapping_add(cursor, LAYOUT_BUMP_FREE));
+    if free == 0 {
+        return 0;
+    }
+    store64(
+        wrapping_add(cursor, LAYOUT_BUMP_FREE),
+        load64(wrapping_add(free, LAYOUT_BUMP_FREE_LINK)),
+    );
+    store64(
+        wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES),
+        wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES)), size),
+    );
+    store64(
+        wrapping_add(counts, LAYOUT_COUNTS_LIVE),
+        wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_LIVE)), 1),
+    );
+    return free;
+}
+
+// When a strategy supplies take_young, let the runtime call it and
+// account for the slot. An explicit alloc still gets first refusal.
+#[no_alloc]
+fn runtime_alloc(int class, int slot, int size, int type_id) -> int {
+    return 0;
+}
+
+// Shared by all built-in strategies. The caller supplies a page-rounded
+// usable size. Return the low address, including the guard in the mapping.
+#[no_alloc]
+fn stack(int size) -> int {
+    let page = page_size();
+    let len = wrapping_add(size, page);
+    let addr = map(len);
+    if addr == 0 {
+        return 0;
+    }
+    if !protect(addr, page, 0) {
+        unmap(addr, len);
+        return 0;
+    }
+    return addr;
+}
+
+#[no_alloc]
+fn free_stack(int addr, int size) {
+    unmap(addr, wrapping_add(size, page_size()));
+}
+
+// The last owner of object word `s` let go (`release` read its count as
+// 1): native code calls this out of line (memory in Coil, step 8). With
+// the heap's free gate open it frees in place a young string (held inline
+// or as a view of a buffer another string still holds), and hands a young
+// enum with an inline payload of known word kinds and no `drop` to
+// `tree`. Anything else goes to the runtime.
+#[no_alloc]
+fn last(int s) {
+    let o = s & -2;
+    let h = heap();
+    if load32(wrapping_add(o, LAYOUT_HEADER_COUNT)) != 1 ||
+       load8(wrapping_add(h, LAYOUT_HEAP_FREE_GATE)) == 0 {
+        release_word(s, 1);
+        return;
+    }
+    let head = load64(o);
+    if (head & LAYOUT_STRING_HEADER_MASK) == LAYOUT_STRING_HEADER_WANT {
+        let tag = load8(wrapping_add(o, LAYOUT_STRING_TAG_AT));
+        let held = 0;
+        if tag != DIRECT_INLINE_TAG {
+            if tag != LAYOUT_STRING_SHARED_TAG {
+                release_word(s, 1);
+                return;
+            }
+            // A view lets go of its buffer; the last one's buffer goes
+            // back through the runtime.
+            let refs = wrapping_add(
+                load64(wrapping_add(o, LAYOUT_STRING_BUF_AT)),
+                LAYOUT_STRING_REFS_AT,
+            );
+            if fetch_add64(refs, -1) == 1 {
+                fetch_add64(refs, 1);
+                release_word(s, 1);
+                return;
+            }
+            held = load32(wrapping_add(o, LAYOUT_STRING_ACCOUNTED_AT));
+        }
+        store64(o, head & LAYOUT_HEADER_KEEP);
+        let counts = counters();
+        store64(
+            wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES),
+            wrapping_add(
+                load64(wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES)),
+                wrapping_sub(0, wrapping_add(LAYOUT_STRING_SIZE, held)),
+            ),
+        );
+        store64(
+            wrapping_add(counts, LAYOUT_COUNTS_LIVE),
+            wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_LIVE)), -1),
+        );
+        let cursor = wrapping_add(bumps(), wrapping_mul(LAYOUT_STRING_CLASS, LAYOUT_BUMP_BYTES));
+        store64(
+            wrapping_add(o, LAYOUT_BUMP_FREE_LINK),
+            load64(wrapping_add(cursor, LAYOUT_BUMP_FREE)),
+        );
+        store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), o);
+        store8(wrapping_add(h, LAYOUT_HEAP_FREED_EARLY), 1);
+        return;
+    }
+    if (head & LAYOUT_STRING_HEADER_MASK) == LAYOUT_ENUM_HEADER_WANT ||
+       (head & LAYOUT_STRING_HEADER_MASK) == LAYOUT_INSTANCE_HEADER_WANT {
+        release_tree(s);
+    } else {
+        release_word(s, 1);
+    }
+}
+
+// Treat the last owner as one synthetic pointer lane, so root and child
+// share the exact same layout checks. Only validated objects join the
+// list linked through count and type. Each is disposed (all outgoing
+// owners returned) before its slot becomes visible to the allocator.
+#[no_alloc]
+fn tree(int s) {
+    let h = heap();
+    let list = 0;
+    let bytes = 0;
+    let live = 0;
+    let cur = 0;
+    let p = 2;
+    let at = 0;
+    let class = 0;
+    let size = 0;
+    while true {
+        while p != 0 {
+            let c = s;
+            if cur != 0 {
+                c = load64(at);
+            }
+            let a = c & -2;
+            if (p & 2) != 0 && (c & 6) == 0 && a != 0 {
+                if a < load64(wrapping_add(h, LAYOUT_HEAP_SLAB_LO)) ||
+                   a >= load64(wrapping_add(h, LAYOUT_HEAP_SLAB_HI)) {
+                    if shares() {
+                        release_word(c, 0);
+                    }
+                } else if (load8(wrapping_add(a, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP) != 0 {
+                    release_word(c, 0);
+                } else {
+                    let cc = load32(wrapping_add(a, LAYOUT_HEADER_COUNT));
+                    if cc > 1 && cc != LAYOUT_COUNT_IMMORTAL {
+                        store32(wrapping_add(a, LAYOUT_HEADER_COUNT), wrapping_add(cc, -1));
+                    } else if cc == 1 {
+                        let ak = 0;
+                        let kinds_at = LAYOUT_STORE_KINDS_AT;
+                        let amh = load64(a) & LAYOUT_STRING_HEADER_MASK;
+                        if amh == LAYOUT_ENUM_HEADER_WANT {
+                            if load32(wrapping_add(a, LAYOUT_ENUM_TYPE_ID_AT)) == 0 &&
+                               load8(wrapping_add(a, LAYOUT_STORE_TAG_AT)) ==
+                               LAYOUT_STORE_INLINE_TAG {
+                                ak = load32(wrapping_add(a, LAYOUT_STORE_KINDS_AT));
+                            }
+                        } else if amh == LAYOUT_INSTANCE_HEADER_WANT {
+                            let t = load32(wrapping_add(a, LAYOUT_INSTANCE_TYPE_ID_AT));
+                            let x = wrapping_mul(t, 2);
+                            if t >= LAYOUT_RECORD_TYPE_BASE && t < LAYOUT_RECORD_TYPE_END {
+                                x = wrapping_add(
+                                    wrapping_mul(wrapping_sub(t, LAYOUT_RECORD_TYPE_BASE), 2),
+                                    1,
+                                );
+                            }
+                            if x < load64(wrapping_add(h, LAYOUT_HEAP_CLASS_PLAIN_LEN)) {
+                                let tag = load8(wrapping_add(a, LAYOUT_STORE_TAG_AT));
+                                if tag == LAYOUT_STORE_INLINE_TAG {
+                                    ak = load32(
+                                        wrapping_add(
+                                            load64(wrapping_add(h, LAYOUT_HEAP_CLASS_PLAIN)),
+                                            wrapping_mul(x, 4),
+                                        ),
+                                    );
+                                } else if tag == LAYOUT_STORE_SPILL_TAG {
+                                    let plan = load32(
+                                        wrapping_add(
+                                            load64(wrapping_add(h, LAYOUT_HEAP_CLASS_WIDE)),
+                                            wrapping_mul(x, 4),
+                                        ),
+                                    );
+                                    // A zero-capacity spill owns no external buffer.
+                                    if plan != 0 &&
+                                       (load8(wrapping_add(a, LAYOUT_HEADER_FLAGS)) &
+                                        LAYOUT_WIDE_EXCLUDED_FLAGS) == 0 &&
+                                       load64(wrapping_add(a, LAYOUT_STORE_SPILL_LEN_AT)) ==
+                                       (plan >> 16) &&
+                                       load64(wrapping_add(a, LAYOUT_STORE_SPILL_CAP_AT)) == 0 &&
+                                       load64(wrapping_add(a, LAYOUT_STORE_SPILL_PTR_AT)) ==
+                                       wrapping_add(a, LAYOUT_WIDE_TAIL_AT) {
+                                        ak = plan & 0xffff;
+                                        kinds_at = LAYOUT_STORE_SPILL_KINDS_AT;
+                                    }
+                                }
+                            }
+                        }
+                        if ak != 0 && kinds_at == LAYOUT_STORE_KINDS_AT {
+                            let an = load8(wrapping_add(a, LAYOUT_STORE_LEN_AT));
+                            let am = 0x55 & wrapping_add(1 << wrapping_mul(2, an), -1);
+                            if an == 0 || an > 4 || ((ak | (ak >> 1)) & am) != am {
+                                ak = 0;
+                            }
+                        }
+                        if ak != 0 {
+                            store32(wrapping_add(a, kinds_at), ak);
+                            store32(wrapping_add(a, LAYOUT_HEADER_COUNT), list & 0xffffffff);
+                            store32(wrapping_add(a, LAYOUT_ENUM_TYPE_ID_AT), list >> 32);
+                            list = a;
+                        } else if cur == 0 {
+                            release_word(c, 1);
+                            return;
+                        } else {
+                            release_word(c, 0);
+                        }
+                    } else if cc != LAYOUT_COUNT_IMMORTAL {
+                        release_word(c, 0);
+                    }
+                }
+            }
+            p = p >> 2;
+            at = wrapping_add(at, 8);
+        }
+        if cur != 0 {
+            store32(wrapping_add(cur, LAYOUT_ENUM_TYPE_ID_AT), 0);
+            let head = load64(cur);
+            store64(cur, head & LAYOUT_HEADER_KEEP);
+            let cursor = wrapping_add(bumps(), wrapping_mul(class, LAYOUT_BUMP_BYTES));
+            store64(
+                wrapping_add(cur, LAYOUT_BUMP_FREE_LINK),
+                load64(wrapping_add(cursor, LAYOUT_BUMP_FREE)),
+            );
+            store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), cur);
+            bytes = wrapping_add(bytes, size);
+            live = wrapping_add(live, 1);
+        }
+        if list == 0 {
+            break;
+        }
+        cur = list;
+        list = load32(wrapping_add(cur, LAYOUT_HEADER_COUNT)) |
+               (load32(wrapping_add(cur, LAYOUT_ENUM_TYPE_ID_AT)) << 32);
+        let kinds = 0;
+        if load8(wrapping_add(cur, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_SPILL_TAG {
+            class = LAYOUT_WIDE_CLASS;
+            size = LAYOUT_WIDE_SIZE;
+            at = wrapping_add(cur, LAYOUT_WIDE_TAIL_AT);
+            kinds = load32(wrapping_add(cur, LAYOUT_STORE_SPILL_KINDS_AT));
+        } else {
+            class = LAYOUT_ENUM_CLASS;
+            size = LAYOUT_ENUM_SIZE;
+            if (load64(cur) & LAYOUT_STRING_HEADER_MASK) == LAYOUT_INSTANCE_HEADER_WANT {
+                class = LAYOUT_INSTANCE_CLASS;
+                size = LAYOUT_INSTANCE_SIZE;
+            }
+            at = wrapping_add(cur, LAYOUT_STORE_SLOTS_AT);
+            let len = load8(wrapping_add(cur, LAYOUT_STORE_LEN_AT));
+            kinds = load32(wrapping_add(cur, LAYOUT_STORE_KINDS_AT)) &
+                    wrapping_add(1 << wrapping_mul(2, len), -1);
+        }
+        // Only kind 2 is an owned pointer. Byte lanes have both bits set.
+        p = kinds & 0xaaaaaaaa & ((kinds << 1) ^ -1);
+    }
+    let counts = counters();
+    store64(
+        wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES),
+        wrapping_sub(load64(wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES)), bytes),
+    );
+    store64(
+        wrapping_add(counts, LAYOUT_COUNTS_LIVE),
+        wrapping_sub(load64(wrapping_add(counts, LAYOUT_COUNTS_LIVE)), live),
+    );
+    store8(wrapping_add(h, LAYOUT_HEAP_FREED_EARLY), 1);
+}

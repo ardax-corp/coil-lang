@@ -150,12 +150,14 @@ impl DapServer {
                     io::Error::other(e.to_string())
                 })?;
                 let grants = merge_launch_grants(&self.grants, &args);
+                let memory = args.get("memory").and_then(|v| v.as_str()).map(str::to_owned);
                 match DebugSession::compile(
                     config,
                     &path_str,
                     Box::new(io::stderr()),
                     grants,
                     self.extra_roots.clone(),
+                    memory,
                 ) {
                     Ok(mut session) => {
                         session.set_print_capture(Arc::clone(&self.print_buf));

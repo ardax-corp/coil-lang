@@ -71,6 +71,9 @@ pub struct MirBuilder {
     /// The local and write number each [`Self::use_local`] value was read
     /// from ([`Self::read_origin`]).
     origins: HashMap<ValueId, (LocalId, u32)>,
+    /// Lowering an object an arena region makes (`HirFlags::REGION`): each
+    /// `Alloc` goes in [`MirFunc::region_allocs`].
+    pub region: bool,
 }
 
 impl MirBuilder {
@@ -86,6 +89,7 @@ impl MirBuilder {
             subst: HashMap::new(),
             finished: false,
             allow_effects: false,
+            region: false,
             allow_host_edges: false,
             pending_loc: DebugLoc::unknown(),
             homed: HashMap::new(),
@@ -123,7 +127,12 @@ impl MirBuilder {
 
     /// `v` is a word of a ground number type ([`MirFunc::scalar_words`]).
     pub fn mark_scalar_word(&mut self, v: ValueId) {
-        self.func.scalar_words.insert(v);
+        // A numeric match arm can read the very same SSA word that
+        // carries a heap payload on another arm (e.g. a failed join).
+        // value_ty erases MaybeObj for arithmetic, not for ownership.
+        if self.func.ty(self.resolve(v)) != MirTy::MaybeObj {
+            self.func.scalar_words.insert(v);
+        }
     }
 
     /// `v` is a word of type `string` ([`MirFunc::string_words`]).
@@ -1284,6 +1293,9 @@ impl MirBuilder {
         }
         let dest = self.alloc(MirTy::HeapRef);
         self.push(MirInst::Alloc { dest, kind, elems, kinds })?;
+        if self.region {
+            self.func.region_allocs.insert(dest);
+        }
         Ok(dest)
     }
 
@@ -1326,30 +1338,6 @@ impl MirBuilder {
         let value = self.resolve(value);
         let dest = self.alloc(MirTy::Bool);
         self.push(MirInst::FreeEarly { dest, value, deep })?;
-        Ok(dest)
-    }
-
-    /// `FORMAT n` (I4 / Q9 R1). `fmt` is the format-string heap word.
-    pub fn ins_format(&mut self, fmt: ValueId, args: Vec<ValueId>) -> Result<ValueId, MirError> {
-        let ft = self.resolve_ty(fmt);
-        if ft != MirTy::HeapRef && ft != MirTy::Value {
-            return Err(MirError::msg(format!("Format fmt is {ft}")));
-        }
-        let args: Vec<ValueId> = args.into_iter().map(|v| self.resolve(v)).collect();
-        for (i, &a) in args.iter().enumerate() {
-            if !self.resolve_ty(a).is_specialized() {
-                return Err(MirError::msg(format!(
-                    "Format arg {i} is {}",
-                    self.resolve_ty(a)
-                )));
-            }
-        }
-        let dest = self.alloc(MirTy::HeapRef);
-        self.push(MirInst::Format {
-            dest,
-            fmt: self.resolve(fmt),
-            args,
-        })?;
         Ok(dest)
     }
 
@@ -1864,6 +1852,21 @@ impl MirBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_join_arm_does_not_make_the_whole_payload_scalar() {
+        let mut b = MirBuilder::new("join");
+        b.allow_host_edges = true;
+        let handle = b.add_param(MirTy::HeapRef).unwrap();
+        let join = common::host_native_id("thread_join").unwrap() as u16;
+        let (payload, tag) = b.ins_host_invoke_pair(join, vec![handle], MirTy::I64).unwrap();
+        b.mark_maybe_obj(payload);
+        // Reading the Ok binding as an int reuses the raw payload SSA word.
+        b.mark_scalar_word(payload);
+        b.mark_scalar_word(tag);
+        assert!(!b.func().scalar_words.contains(&payload));
+        assert!(b.func().scalar_words.contains(&tag));
+    }
 
     #[test]
     fn heap_eq_is_dense_only_against_an_int_constant() {

@@ -1,0 +1,55 @@
+use io::sync::{println, eprintln};
+use string::{slice_bytes, from_bytes};
+use collections::map::HashMap;
+
+fn cut(string s, int a, int b) -> string {
+    return match slice_bytes(s, a, b) {
+        Result::Ok(x) => x,
+        Result::Err(_) => "<boundary>",
+    };
+}
+
+fn text(int n) -> string {
+    let out: Vec<byte> = Vec::new();
+    for i in 0..n {
+        out.push((97 + i % 26) as byte);
+    }
+    return match from_bytes(out) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "",
+    };
+}
+
+#[inline(never)]
+fn exercise() {
+    let a = text(31);
+    let head = a + "é";
+    let one = head + "界";
+    let two = head + "🧵";
+    let view = cut(one, 1, one.len());
+    let _ = println(view + "✓");
+    let _ = println(head);
+    let _ = println(two);
+    let _ = println(cut(head, 0, 32));
+    let _ = println(text(30));
+    let _ = println(cut(a, 0, 31));
+    let src = text(4096);
+    let saved: Vec<string> = Vec::new();
+    saved.push(cut(src, 50, 100));
+    let x = cut(src, 10, 50);
+    saved.push(x);
+    saved.push(cut(src, 0, 512));
+    let m: HashMap<string, string> = HashMap::new();
+    m.insert(cut(src, 0, 45), cut(src, 3, 42));
+    let _ = println(x);
+    let _ = println(saved[0]);
+    let _ = println(saved[1]);
+    let _ = println(saved[2].len().show());
+    let _ = println(m.get(cut(src, 0, 45)).show());
+}
+
+fn main() {
+    let _ = eprintln("begin-string-test");
+    exercise();
+    let _ = eprintln("end-string-test");
+}

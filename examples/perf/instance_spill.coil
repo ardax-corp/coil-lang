@@ -1,0 +1,44 @@
+// Release an instance with an owned field buffer and edges to two live children.
+// Run with --fold-calls off.
+use io::sync::print;
+use string::format;
+
+class Child {
+    pub value: int,
+}
+
+class Row {
+    pub first: Child,
+    pub slot1: int,
+    pub slot2: int,
+    pub slot3: int,
+    pub slot4: int,
+    pub slot5: int,
+    pub slot6: int,
+    pub slot7: int,
+    pub slot8: int,
+    pub last: Child,
+}
+
+#[inline(never)]
+fn read(Row row) -> int {
+    return row.first.value + row.last.value;
+}
+
+#[inline(never)]
+fn visit(Child a, Child b, int i) -> int {
+    let row = new Row(a, i, i, i, i, i, i, i, i, b);
+    return read(row) + i;
+}
+
+fn main() {
+    let a = new Child(3);
+    let b = new Child(5);
+    let total = 0;
+    let i = 0;
+    while i < 500000 {
+        total += visit(a, b, i);
+        i += 1;
+    }
+    let _ = print(format("%i", total + a.value + b.value));
+}

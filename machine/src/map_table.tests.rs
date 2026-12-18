@@ -215,7 +215,7 @@ fn longest_run(words: &[i64], cap: usize) -> usize {
 fn table_with_seed(heap: &mut Heap, seed: u64) -> Ix {
     let mut words = fresh(8, 8, seed);
     words.truncate(HEADER + 8);
-    let (obj, _) = heap.alloc(ObjArray::new(words).of_kind(common::WORD_SCALAR), Object::Array);
+    let (obj, _) = heap.alloc(ObjArray::from_raw_words(words).of_kind(common::WORD_SCALAR), Object::Array);
     Ix { ix: Value::from(obj.addr()), keys: Vec::new() }
 }
 
@@ -315,4 +315,27 @@ fn tag_keys_match_by_word_or_by_tag() {
     assert_eq!(find(&mut heap, 11, b2, common::KEY_EQ_TAG), 1);
     assert_eq!(find(&mut heap, 11, b2, common::KEY_EQ_WORD), -1);
     assert_eq!(find(&mut heap, 10, b2, common::KEY_EQ_TAG), -1);
+}
+
+#[test]
+fn capacity_plan_preserves_the_spare_slot_and_reuses_tombstone_space() {
+    for bits in 3..=29 {
+        let cap = 1usize << bits;
+        assert_eq!(cap_for(cap / 2 - 1, 0), cap);
+        assert_eq!(cap_for(cap / 2, 0), 2 * cap);
+        assert_eq!(cap_for(1, cap), cap);
+    }
+    assert_eq!(cap_for(0, 0), 8);
+}
+
+#[test]
+fn put_plans_count_each_new_edge_and_never_retire_a_key() {
+    for key in [false, true] {
+        for value in [false, true] {
+            let add = PutPlan::append(key, value);
+            assert_eq!((add.take_key(), add.take_value(), add.drop_value()), (key, value, false));
+            let replace = PutPlan::replace(value);
+            assert_eq!((replace.take_key(), replace.take_value(), replace.drop_value()), (false, value, value));
+        }
+    }
 }

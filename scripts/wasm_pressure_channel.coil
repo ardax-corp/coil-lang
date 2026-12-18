@@ -1,0 +1,101 @@
+// Only the blocked task and its generator own their respective Items.
+// The active closure keeps its own Item and probes unrelated garbage.
+use task::{scope, Scope, Channel};
+use gc::{set_auto_collect, weak, upgrade, Weak};
+use io::sync::println;
+use string::format;
+
+shared class Item {
+    pub n: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+}
+
+#[inline(never)]
+fn expired(int n) -> Weak<Item> {
+    let item = new Item(n, 2, 3, 4, 5);
+    return weak(item);
+}
+
+#[inline(never)]
+fn read(Weak<Item> w) -> int {
+    return match upgrade(w) {
+        Some(v) => v.n,
+        None => 0,
+    };
+}
+
+fn take(Channel<int> ch) -> int {
+    return match ch.recv() {
+        Result::Ok(v) => v,
+        Result::Err(_) => -1,
+    };
+}
+
+gen fn waits(Channel<int> ch) -> coroutine<int, unit, int> {
+    let p = new Item(40, 2, 3, 4, 5);
+    let w = weak(p);
+    yield take(ch) + read(w);
+    let fresh = new Item(6, 2, 3, 4, 5);
+    let last = weak(fresh);
+    return take(ch) + p.n + read(w) + fresh.n + read(last);
+}
+
+static let saved: Option<Item> = None;
+
+#[allocator(MarkSweep, gc_threshold = 8192)]
+fn main() {
+    let ch: Channel<int> = task::channel(1);
+    let total = scope(fn (Scope s) use (ch) {
+        let active = new Item(11, 2, 3, 4, 5);
+        let live = weak(active);
+        let t = s.spawn(fn () use (ch) {
+            let q = new Item(30, 2, 3, 4, 5);
+            let w = weak(q);
+            let g = waits(ch);
+            let a = (resume g).expect_yield();
+            let b = (resume g).expect_return();
+            a * 10000 + b * 100 + q.n + read(w)
+        });
+        task::yield_now();
+        let phase = 0;
+        while phase < 3 {
+            // Only the middle window has a runnable child and no wait record.
+            let d = expired(23 + phase);
+            let fresh = new Item(7 + phase, 2, 3, 4, 5);
+            let w = weak(fresh);
+            let i = 0;
+            while i < 160 {
+                saved = Some(new Item(i, 2, 3, 4, 5));
+                i += 1;
+            }
+            let held = match saved {
+                Some(v) => v.n,
+                None => 0,
+            };
+            let _ = println(
+                format("%i %i %i %i", read(d), active.n + read(live), fresh.n + read(w), held),
+            );
+            if phase == 0 {
+                let _ = ch.send(2);
+            }
+            if phase == 1 {
+                task::yield_now();
+            }
+            phase += 1;
+        }
+        let _ = set_auto_collect(false);
+        let _ = ch.send(3);
+        match t.join() {
+            Result::Ok(n) => n,
+            Result::Err(_) => -1,
+        }
+    });
+    let result = match total {
+        Result::Ok(n) => n,
+        Result::Err(_) => -2,
+    };
+    let _ = println(result.show());
+}

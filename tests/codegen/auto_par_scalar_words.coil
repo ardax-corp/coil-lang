@@ -1,0 +1,31 @@
+// Forks read two fixed scalar arrays. Reusing the same array in both
+// slots keeps both counts, and a write after join preserves a saved copy.
+// @output 163840 327680 245760 81920
+use io::sync::print;
+use string::format;
+
+static let seed: int = 19;
+
+fn count_same([int; 4] left, [int; 4] right) -> int {
+    let sum = 0;
+    let i = 0;
+    while i < 327680 {
+        if left[i % 4] == right[i % 4] {
+            sum = sum + 1;
+        }
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() {
+    let a = [seed, 42, 13, 8];
+    let b = [seed, 42, 77, 99];
+    let separate = count_same(a, b);
+    let repeated = count_same(a, a);
+    let saved = a;
+    a[0] = 88;
+    let changed = count_same(a, saved);
+    let again = count_same(a, b);
+    let _ = print(format("%i %i %i %i", separate, repeated, changed, again));
+}

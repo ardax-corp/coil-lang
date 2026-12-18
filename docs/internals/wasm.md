@@ -90,6 +90,26 @@ processes or OS threads; files only where the host preopens them).
   module's output under Node with native `coil`, once interpreted and once
   compiled (`scripts/wasm_package_smoke.sh`).
 
+### Rebuilding MarkSweep packages
+
+The MarkSweep lifecycle fixes apply to applications packaged with the
+current `coil` and its matching WASI target kit. Each `.wasm` embeds its
+runner. Updating the kit leaves existing applications unchanged. Older
+packages can retain objects across repeated collections when a sweep
+would run a callback. This can also happen with an older compiled runner
+even when the packager supplied a callback proof.
+
+Repackage the original source with the same imports, grants and build
+options. For example, with the current kit installed, run
+`coil package app.coil --target wasm32-wasip1 --memory gc -o app-new.wasm`.
+Keep `--no-aot` for interpreter-only builds. If specifying `--runner`,
+use the matching unpackaged `coil-embed.wasm`. If you only have the
+application module, request a rebuilt module from its producer.
+
+Rebuilding does not make every callback eligible. The synchronous sweep
+checks below still apply. A sweep that cannot prove the whole callback
+batch safe retains the objects, potentially until shutdown.
+
 ## Compiled code
 
 `coil package --target wasm32-wasip1` compiles the program's MIR to wasm
@@ -237,8 +257,99 @@ the interpreter;
   the file, or `COIL_WASM_CODEGEN=0`, interprets. The website's
   `run-coil.mjs` is such a host; it compiles the module synchronously,
   which browsers allow in a Web Worker.
+- **Managed pair returns.** In standalone MarkSweep packages a zero-argument
+  function returning a boxed pair may have a direct-call `$words` twin.
+  It receives a distinct package dispatch ID only when the original entry
+  is unambiguous, every return supplies two heap references and every use
+  directly receives both typed words. Source sites still use the original
+  function ID. This lets ordinary compiled callers use the existing parked
+  generator census. Mixed and incomplete chains retain their usual checks.
+- **Direct yields after a mixed call.** A standalone compiled main may
+  explicitly collect after an interpreted helper returns. The runner checks
+  the main spill, call records and absence of live interpreter buffers.
+  A sole interpreted main can also explicitly collect when its register
+  and empty scratch buffers account for every live interpreter registration
+  and no compiled caller, loan or argument remains outstanding.
+  With no scheduler owners, the driver checks each heap coroutine against
+  the active handles. Each suspension needs its own direct yield record
+  with matching entry, generation, state and homes. The interpreter must
+  publish its entire single frame and scratch buffer, with no child call,
+  pending send or mixed caller state. Compiled generators supply their
+  complete register and home spills independently. Finished handles
+  must have no remaining frame. Missing records or an insufficient snapshot
+  budget defer collection. This does not authorize pressure polls or waits.
+- **Delegated yields.** In this mixed main census a compiled generator
+  with a single typed `yield from` site may offer its child's handle via
+  `coil_wasi_offer_delegate_v1`. The runner records the child's suspension
+  generation and state. The driver must find the same independent child
+  publication in the heap walk. A resume through an alias invalidates the
+  link. Tracing cannot sweep a counted delegator, so its verified child
+  edge cannot trigger a close. A second level of delegation, an interpreted
+  delegator or a missing helper stays conservative.
+- **Vector aliases in mixed main.** For explicit collection a local traced
+  vector of single pointer words can retain a counted generator when both
+  addresses occur in the active snapshot. The vector is itself a direct
+  root, so the sweep cannot release its elements. Each generator still
+  needs an independent current park or a verified frame-free completion.
+  Pinned or shared edges and vectors absent from the active snapshot
+  remain outside this exception.
+- **Tracing allocations.** The compiled nursery image has a counted
+  header. A tracing heap with a bound synchronous proof covering every
+  drop body closes the inline gate. Its boxes and instances use the same
+  Coil birth policy as the interpreter. Missing and partial proofs keep
+  the legacy allocation protocol. Its counted boxes may release children
+  on the ordinary release path even when a sweep must decline. This is a
+  compatibility limit. It does not guarantee timely collection for older
+  payloads. The gate never authorizes callbacks.
+- **Synchronous sweep callbacks.** For an explicit MarkSweep request with
+  a complete caller snapshot, the packager can supply an optional table
+  of scalar drops and their acyclic, direct, zero-argument helpers. The
+  runner reconstructs it from final MIR, checks the actual entry and code
+  slots, and requires scalar static slots. Old packagers and runners keep
+  the callback-free rule. The archive format is unchanged.
+  Only integer constants, static loads and stores, addition,
+  receiver keepalive, direct integer reads of the held receiver and
+  verified helper calls are admitted in straight-line code. A drop may
+  also compare integers and branch once. Both arms must reach the same
+  return directly or through one straight-line block each. The proof
+  covers both arms, including all receiver fields and static slots,
+  even when only one arm runs. Helpers stay single-block.
+  The runner derives the highest
+  field read from the bound body. Before releasing any edges the
+  collector checks that each selected receiver is a scalar leaf and
+  contains every requested slot. Helpers cannot read the receiver.
+  A read through another object or a field write still prevents the
+  synchronous sweep. No parking,
+  indirect calls, recursion, nested collection, resurrection, explicit
+  panic or managed allocation is admitted. Pressure collection cannot
+  enter callbacks.
+
+  Synchronous admission requires empty callback and deferred-release
+  queues. Returning a temporary hold also drains pending zero counts and
+  ownership handoffs. Their descendants lie outside the projected batch,
+  so outstanding work stays on the ordinary release path.
+  Before mutation the collector checks the entire selected set against
+  Coil's release hooks and cleanup sequence. Every counted edge in this
+  path must reach a certified local leaf instance. Repeated edges consume
+  separate counts and the last release determines callback order. A single
+  uncertified callback blocks the entire sweep. The driver holds the whole
+  batch through invocation and claims each drop immediately before entry.
+  On a checked addition overflow it skips later claims, releases the holds
+  and exits with the language error. Terminal host traps cannot return to
+  this cleanup. A subsequent sweep always requires fresh publication.
+  Run `scripts/wasm_sync_drop.sh COIL RUNNER_WASM STDLIB_ROOT` for the
+  ordered, mixed-eligibility, deferred-release and overflow cases.
+- **Explicit finalizer calls** use the same `coil_native_claim` as MIR before
+  calling a compiled, non-suspending `drop` with one receiver and a single
+  result word. A zero claim skips the call and returns zero. The caller
+  retains its frame for panic cleanup, even in tail position. A call that
+  could park stays on MIR because resuming it would repeat the claim.
+- **Three-word vector operations.** Packaged runners with the respective
+  typed wide helpers can append, read or replace a flat `(HeapRef, HeapRef, I64)`
+  lane element. The [handoff notes](reclamation-handoff.md#three-word-vector-append)
+  cover scratch buffers, borrowed reads and repeated owners.
 - **Not compiled yet** (they run on the interpreter): generators that
-  return two words, results and lane elements of more
-  than two words, bodies with no entry id and their callers, and calls of a
-  `drop`. Across `examples/` and `examples/perf/`, 97% of bodies compile;
+  return two words, results of more than two words, other wide lane
+  operations, bodies with no entry id and their callers, and other explicit
+  `drop` calls. Across `examples/` and `examples/perf/`, 97% of bodies compile;
   `COIL_WASM_REFUSALS=1` names the rest.

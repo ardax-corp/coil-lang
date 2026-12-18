@@ -44,19 +44,26 @@ fn payload_bytes(pipeline: &mut Pipeline, program: &ArchivedProgram) -> Vec<u8> 
 /// `program` with its native MIR, for the runner to JIT. The runner has no interpreter
 /// to run what does not compile, so that shows here and not on the target.
 #[cfg(not(target_family = "wasm"))]
-fn add_native_mir(pipeline: &mut Pipeline, program: &mut ArchivedProgram, bodies: &[compiler::native_mir::NativeBody]) {
-    let pcs = pipeline.program_debug_full().fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
+fn add_native_mir(pipeline: &mut Pipeline, program: &mut ArchivedProgram, bodies: &[compiler::native_mir::NativeBody], wasm_codegen: bool) {
+    let mut pcs = pipeline.program_debug_full().fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
     // The inline scopes the `-g` level keeps.
     let scopes = pipeline.program_debug().inline_scopes;
     match coil_native::jit(bodies, &pcs) {
-        Ok(jitted) if jitted.refused.is_empty() => program.native_mir = coil_native::section::encode(bodies, &pcs, &scopes),
+        Ok(jitted) if jitted.refused.is_empty() => {
+            if wasm_codegen {
+                let trace = program.main.is_some() && pipeline.memory() == common::MemoryStrategy::MarkSweep
+                    && pipeline.registered_strategy().is_none();
+                crate::package_wasm::twin_entries(bodies, &mut pcs, trace);
+            }
+            program.native_mir = coil_native::section::encode(bodies, &pcs, &scopes);
+        }
         Ok(jitted) => refused_exit(&jitted.refused),
         Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, format!("native code for the package failed ({e})")),
     }
 }
 
 #[cfg(target_family = "wasm")]
-fn add_native_mir(_: &mut Pipeline, _: &mut ArchivedProgram, _: &[compiler::native_mir::NativeBody]) {}
+fn add_native_mir(_: &mut Pipeline, _: &mut ArchivedProgram, _: &[compiler::native_mir::NativeBody], _: bool) {}
 
 /// A package has no interpreter: a body native code refuses is an error.
 #[cfg(not(target_family = "wasm"))]
@@ -73,6 +80,15 @@ fn refused_exit(refused: &[(String, String)]) -> ! {
 /// `Err` when the backend fails; a body it refuses ends the run.
 #[cfg(not(target_family = "wasm"))]
 fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8]) -> Result<coil_native::AotObject, String> {
+    // The linked package carries only data. Check the code against its
+    // selected strategy here, while the hook bodies are still available.
+    let mut expected = compiler::macros::memory_hooks(pipeline.memory());
+    let mut hooks = bodies.iter().map(|b| b.name.as_str()).filter(|name| compiler::macros::is_count_hook(name)).collect::<Vec<_>>();
+    hooks.sort_unstable();
+    expected.sort_unstable();
+    if hooks != expected {
+        return Err("native count hooks disagree with the selected memory strategy".into());
+    }
     let debug = pipeline.program_debug_full();
     let mut pcs: std::collections::HashMap<String, u32> = debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
     if bodies.iter().any(|b| b.name == coil_native::START_NAME) {
@@ -366,6 +382,11 @@ fn c_header(path: &Path, exports: &[common::ExportedFn], structs: &[common::CStr
          int coil_runtime_collect(coil_runtime *rt);\n\
          /* 0: only coil_runtime_collect runs the cycle collector. */\n\
          void coil_runtime_set_auto_collect(coil_runtime *rt, int on);\n\
+         /* Before first use. Thread-safe, non-reentrant, 8-byte alignment.\n\
+          * A failed resize returns NULL and leaves the old bytes live. */\n\
+         int coil_set_buffer_allocator(void *(*alloc)(size_t, void *),\n\
+                                       void *(*resize)(void *, size_t, size_t, void *),\n\
+                                       void (*free_bytes)(void *, size_t, void *), void *user);\n\
          /* Heap chunks from the host's allocator; before the first runtime. */\n\
          int coil_set_chunk_allocator(void *(*map)(size_t len, void *user),\n\
                                       void (*unmap)(void *ptr, size_t len, void *user), void *user);\n\
@@ -1155,7 +1176,6 @@ fn package_wasm(
         Ok(p) => p,
         Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
     };
-    add_native_mir(pipeline, &mut program, bodies);
     let runner_bytes = match crate::package_wasm::read_runner(&runner_path) {
         Ok(r) => r,
         Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
@@ -1164,8 +1184,10 @@ fn package_wasm(
     // default; `--no-aot` or `COIL_WASM_CODEGEN=0` packages the interpreter
     // alone.
     let compile = !link.no_aot && std::env::var_os("COIL_WASM_CODEGEN").is_none_or(|v| v != "0");
+    add_native_mir(pipeline, &mut program, bodies, compile);
     let (runner_bytes, code) = if compile {
-        match coil_wasm::compile(&runner_bytes, &program.native_mir) {
+        let trace_main = program.main.filter(|_| pipeline.memory() == common::MemoryStrategy::MarkSweep);
+        match coil_wasm::compile_for_main(&runner_bytes, &program.native_mir, pipeline.registered_strategy().is_some(), trace_main) {
             Ok(c) => {
                 if std::env::var_os("COIL_WASM_REFUSALS").is_some() {
                     for (name, why) in &c.refused {
@@ -1182,6 +1204,11 @@ fn package_wasm(
     };
     let archive = payload_bytes(pipeline, &program);
     let package = append_package_payload_with_natives(&[], &archive, None, flags, ARCHIVE_VERSION);
+    let (runner_bytes, code) = if pipeline.memory() == common::MemoryStrategy::MarkSweep {
+        crate::package_wasm::with_proof(runner_bytes, code, &program.native_mir)
+    } else {
+        (runner_bytes, code)
+    };
     let module = match crate::package_wasm::embed_package(&runner_bytes, &package, &code) {
         Ok(m) => m,
         Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, format!("runner `{}`: {msg}", runner_path.display())),
@@ -1419,7 +1446,7 @@ pub fn cmd_package(
         );
     }
 
-    add_native_mir(pipeline, &mut program, &bodies);
+    add_native_mir(pipeline, &mut program, &bodies, false);
     let archive_bytes = payload_bytes(pipeline, &program);
     let lock_json = if native_lock.entries.is_empty() {
         None

@@ -1,3 +1,5 @@
+// @skip memory-arena a weak clears when counts free its object; an Arena program frees at heap end
+// @skip memory-gc a weak clears at a given collect only under precise liveness; the stack scan is conservative
 // @output none
 use gc::{collect, get, root, unroot, weak, upgrade};
 use io::{stdout, write};

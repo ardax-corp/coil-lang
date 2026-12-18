@@ -53,11 +53,158 @@ const TABLE_VERSION: u32 = 1;
 
 /// Compile the bodies of MIR section `section` and merge them into
 /// `runner`.
-pub fn compile(runner: &[u8], section: &[u8]) -> Result<Compiled, String> {
-    let (bodies, pcs) = compiler::native_mir::archive::decode(section)?;
+pub fn compile(runner: &[u8], section: &[u8], custom_strategy: bool) -> Result<Compiled, String> {
+    compile_for_main(runner, section, custom_strategy, None)
+}
+
+/// A packaged MarkSweep program may name its standalone main for
+/// root publication. Other callers have no such entry guarantee.
+pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, trace_main: Option<u32>) -> Result<Compiled, String> {
+    let (mut bodies, pcs) = compiler::native_mir::archive::decode(section)?;
+    // Native code's counting hooks (memory strategies, step 3), which no
+    // body calls: wasm counts with its own inline code for now.
+    bodies.retain(|b| !compiler::macros::is_memory_hook(&b.name));
     let r = Runner::parse(runner)?;
-    let env = env_of(&r)?;
-    let l = lower_all(&env, &bodies, &pcs);
+    let mut env = env_of(&r, custom_strategy)?;
+    if !custom_strategy && let Some(pc) = trace_main && r.exports.contains_key(emit::COLLECT_MAIN) {
+        let (idx, ty) = r.func(emit::COLLECT_MAIN)?;
+        if ty.params != [enc::I32, enc::I64, enc::I64, enc::I32, enc::I32, enc::I32] || ty.results != [enc::I64] {
+            return Err("the runner has a different compiled main root protocol".into());
+        }
+        env.collect_main = Some((pc, idx));
+        if r.exports.contains_key(emit::OFFER_PARK) {
+            let (offer, ty) = r.func(emit::OFFER_PARK)?;
+            if ty.params != [enc::I32; 5] || !ty.results.is_empty() {
+                return Err("the runner has a different compiled park protocol".into());
+            }
+            env.offer_park = Some(offer);
+            if r.exports.contains_key(emit::OFFER_DELEGATE) {
+                let (delegate, ty) = r.func(emit::OFFER_DELEGATE)?;
+                if ty.params != [enc::I32; 5] || !ty.results.is_empty() {
+                    return Err("the runner has a different delegated yield protocol".into());
+                }
+                env.offer_delegate = Some(delegate);
+            }
+        }
+        if r.exports.contains_key(emit::POLL_MAIN) {
+            let (poll, ty) = r.func(emit::POLL_MAIN)?;
+            if ty.params != [enc::I32, enc::I64, enc::I32, enc::I32] || !ty.results.is_empty() {
+                return Err("the runner has a different compiled pressure protocol".into());
+            }
+            env.poll_main = Some(poll);
+        }
+        if [emit::ROOTS_ENTER, emit::ROOTS_LEAVE, emit::COLLECT_CHAIN].iter().all(|name| r.exports.contains_key(*name))
+            && env.data_at.checked_add(8 * 512).is_some()
+            && (bodies.iter().any(|b| emit::explicit_collect(&b.mir))
+                || (r.exports.contains_key(emit::POLL_CHAIN) && bodies.iter().any(|b| emit::has_loop(&b.mir))))
+        {
+            use enc::{I32 as P, I64 as W};
+            let (enter, a) = r.func(emit::ROOTS_ENTER)?;
+            let (leave, b) = r.func(emit::ROOTS_LEAVE)?;
+            // A v2 runner also withdraws active-only snapshots before
+            // cleanup when other bodies in this package require MIR.
+            let active_chain = r.exports.contains_key(emit::ACTIVE_CHAIN);
+            let (collect, c) = r.func(if active_chain { emit::ACTIVE_CHAIN } else { emit::COLLECT_CHAIN })?;
+            if a.params != [P, P, P, P, P, P] || a.results != [W]
+                || b.params != [P, W] || !b.results.is_empty()
+                || c.params != [P, P, W, P, P, P] || c.results != [W]
+            {
+                return Err("the runner has a different compiled root chain protocol".into());
+            }
+            let poll = if r.exports.contains_key(emit::POLL_CHAIN) && env.data_at.checked_add(8 * 513).is_some() {
+                let (poll, ty) = r.func(emit::POLL_CHAIN)?;
+                if ty.params != [P, P, P, P, W] || !ty.results.is_empty() {
+                    return Err("the runner has a different compiled chain pressure protocol".into());
+                }
+                Some(poll)
+            } else {
+                None
+            };
+            let mixed = if r.exports.contains_key(emit::CALL_MIR) {
+                let (helper, ty) = r.func(emit::CALL_MIR)?;
+                if ty.params != [P, W, P, W, W, P] || ty.results != [W] {
+                    return Err("the runner has a different mixed call protocol".into());
+                }
+                Some(helper)
+            } else {
+                None
+            };
+            let empty = if r.exports.contains_key(emit::CALL_MIR_EMPTY) {
+                let (helper, ty) = r.func(emit::CALL_MIR_EMPTY)?;
+                if ty.params != [P, W, P, W, W] || ty.results != [W] {
+                    return Err("the runner has a different zero-argument mixed call protocol".into());
+                }
+                Some(helper)
+            } else {
+                None
+            };
+            let reverse = if [emit::MIR_ENTER, emit::MIR_COLLECT, emit::MIR_CANCEL].iter().all(|name| r.exports.contains_key(*name)) {
+                let (start, a) = r.func(emit::MIR_ENTER)?;
+                let (finish, b) = r.func(emit::MIR_COLLECT)?;
+                let (cancel, c) = r.func(emit::MIR_CANCEL)?;
+                if a.params != [P, P, P, W] || a.results != [W]
+                    || b.params != [P, P, W, P, P, P, W] || b.results != [W]
+                    || c.params != [P, W] || !c.results.is_empty()
+                {
+                    return Err("the runner has a different MIR caller protocol".into());
+                }
+                Some((start, finish, cancel))
+            } else {
+                None
+            };
+            // v1 still covers singleton calls with an older runner.
+            let arrays = if mixed.is_some() && reverse.is_some()
+                && r.exports.contains_key(emit::CALL_MIR_ARGS) && r.exports.contains_key(emit::MIR_ENTER_ARGS)
+            {
+                let (call, a) = r.func(emit::CALL_MIR_ARGS)?;
+                let (start, b) = r.func(emit::MIR_ENTER_ARGS)?;
+                if a.params != [P, W, P, W, W, P, P] || a.results != [W]
+                    || b.params != [P, P, P, P, P] || b.results != [W]
+                {
+                    return Err("the runner has a different mixed argument protocol".into());
+                }
+                Some((call, start))
+            } else {
+                None
+            };
+            let wide = if r.exports.contains_key(emit::WIDE_SPILL) {
+                let (idx, ty) = r.func(emit::WIDE_SPILL)?;
+                if ty.params != [P, P, P] || ty.results != [P] {
+                    return Err("the runner has a different wide spill protocol".into());
+                }
+                Some(idx)
+            } else {
+                None
+            };
+            // A loop in an indirect target needs the same resolved link as
+            // an explicit collection.
+            let mixed_apply = bodies.iter().any(|b| emit::explicit_collect(&b.mir));
+            let apply = if active_chain && r.exports.contains_key(emit::APPLY)
+                && (mixed_apply || poll.is_some())
+            {
+                let (helper, ty) = r.func(emit::APPLY)?;
+                if ty.params != [P, W, P, W, W, W] || ty.results != [W] {
+                    return Err("the runner has a different apply protocol".into());
+                }
+                Some(helper)
+            } else { None };
+            env.chain = Some(emit::Chain { apply, mixed_apply, wide, enter, leave, collect, active_chain, poll, mixed, empty, reverse, arrays });
+        } else if r.exports.contains_key(emit::COLLECT_PAIR)
+            && bodies.iter().any(|b| b.mir.is_collect_leaf())
+            && let Some(main) = bodies.iter().find(|b| pcs.get(&b.name) == Some(&pc))
+            && main.mir.params.is_empty()
+        {
+            let (helper, ty) = r.func(emit::COLLECT_PAIR)?;
+            if ty.params != [enc::I32, enc::I64, enc::I64, enc::I32, enc::I32, enc::I32, enc::I64] || ty.results != [enc::I64] {
+                return Err("the runner has a different compiled caller root protocol".into());
+            }
+            let n = main.mir.types.len() + main.mir.homes.len() + 1;
+            if n <= 512 && env.data_at.checked_add((n as u32 + 2) * 8).is_some() {
+                env.collect_pair = Some((n, helper));
+            }
+        }
+    }
+    let l = lower_all(&mut env, &bodies, &pcs);
     Ok(finish(&r, &env, &bodies, &l.callees, l.funcs, l.sites, &l.data, l.refused))
 }
 
@@ -71,7 +218,7 @@ struct Lowered {
     refused: Vec<Option<String>>,
 }
 
-fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: &HashMap<String, u32>) -> Lowered {
+fn lower_all(env: &mut emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: &HashMap<String, u32>) -> Lowered {
     let callees: Vec<emit::Callee> = bodies
         .iter()
         .map(|b| emit::Callee {
@@ -81,6 +228,9 @@ fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: 
             words: emit::ret_words(&b.mir),
             is_drop: b.name.ends_with("::drop") && b.mir.params.len() == 1,
             may_park: false,
+            collect_leaf: b.mir.is_collect_leaf(),
+            mixed_call: env.chain.is_some_and(|c| c.mixed.is_some()) && emit::explicit_collect(&b.mir),
+            collects: false,
         })
         .collect();
     let by_label: HashMap<Label, usize> = bodies.iter().enumerate().filter_map(|(i, b)| b.entry.map(|l| (l, i))).collect();
@@ -91,6 +241,42 @@ fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: 
     // lower again until nothing more is refused.
     loop {
         let mut callees = callees.clone();
+        // Spill only across direct edges that can reach a collection or loop.
+        if let Some(chain) = env.chain.as_mut() {
+            // A refused loop may be the resolved closure. Spill its
+            // callers without enabling compiled pressure polls.
+            chain.mixed_apply |= chain.poll.is_some() && bodies.iter().zip(&refused)
+                .any(|(b, reason)| reason.is_some() && !b.mir.opaque_words && emit::has_loop(&b.mir));
+        }
+        if let Some(chain) = env.chain {
+            // A lowering refusal can make this a mixed package. Pressure
+            // polling still needs the package-wide proof, so do not open
+            // generations for loop-only edges in that case.
+            let compiled = refused.iter().all(Option::is_none);
+            let poll = chain.poll.is_some() && compiled;
+            for (c, b) in callees.iter_mut().zip(bodies) {
+                // An indirect target can resolve to MIR. Spill the
+                // direct prefix too, leaving validation to the resolver.
+                let apply = chain.apply.is_some() && (compiled
+                    || (chain.mixed_apply && chain.active_chain && !b.mir.opaque_words && b.mir.home_base.is_none()));
+                c.collects = emit::explicit_collect(&b.mir) || (poll && emit::has_loop(&b.mir))
+                    || (apply && b.mir.blocks.iter().flat_map(|b| &b.insts).any(|op|
+                        matches!(op, compiler::native_mir::MirInst::CallIndirect { dicts: 0, pair: None, .. })));
+            }
+            loop {
+                let mut changed = false;
+                for (i, b) in bodies.iter().enumerate() {
+                    if !callees[i].collects && b.mir.blocks.iter().flat_map(|b| &b.insts).any(|op| {
+                        matches!(op, compiler::native_mir::MirInst::Call { target, .. }
+                            if by_label.get(target).is_some_and(|&j| callees[j].collects))
+                    }) {
+                        callees[i].collects = true;
+                        changed = true;
+                    }
+                }
+                if !changed { break }
+            }
+        }
         // The first function appended is `fold_mul` ([`emit::fold_mul_body`]).
         let mut next = env.fold_mul + 1;
         for (c, why) in callees.iter_mut().zip(&refused) {
@@ -102,7 +288,17 @@ fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: 
         let mirs: Vec<&compiler::native_mir::MirFunc> = bodies.iter().map(|b| &b.mir).collect();
         park::may_park(&mirs, &mut callees, &by_label);
         let mut sites = Vec::new();
-        let mut data = Vec::new();
+        // One dedicated [previous, site, main words..., leaf result]
+        // record. It is visible only while linked into the active ctx.
+        // The chain protocol instead shares a single synchronous spill
+        // area. The runner copies it before entering any callee.
+        let reserve = if let Some(chain) = env.chain {
+            // The current generation sits outside the reusable spill.
+            512 + usize::from(chain.poll.is_some())
+        } else {
+            env.collect_pair.map_or(0, |(n, _)| n + 2)
+        };
+        let mut data = vec![0; reserve];
         let mut funcs = Vec::new();
         let mut changed = false;
         for (i, b) in bodies.iter().enumerate() {
@@ -202,7 +398,7 @@ pub fn code_table(entries: &[(u32, u32)], sites: &[NativeSite], data: &[u64]) ->
 }
 
 /// The runner's helpers, globals and context layout.
-fn env_of(r: &Runner) -> Result<emit::Env, String> {
+fn env_of(r: &Runner, custom_strategy: bool) -> Result<emit::Env, String> {
     let mut helpers = HashMap::new();
     for &(name, params, results) in emit::HELPERS {
         let (idx, ty) = r.func(name)?;
@@ -210,6 +406,29 @@ fn env_of(r: &Runner) -> Result<emit::Env, String> {
             return Err(format!("the runner's `{name}` has another type than this coil's (build the runner from the same sources)"));
         }
         helpers.insert(name, idx);
+    }
+    // Optional packaged-runner export. Keep the standalone helper import
+    // list and runners without this operation usable as before.
+    if r.exports.contains_key(emit::WIDE_PUSH) {
+        let (idx, ty) = r.func(emit::WIDE_PUSH)?;
+        if ty.params != [enc::I32, enc::I64, enc::I32, enc::I64] || ty.results != [enc::I64] {
+            return Err(format!("the runner's `{}` has another type than this coil's (build the runner from the same sources)", emit::WIDE_PUSH));
+        }
+        helpers.insert(emit::WIDE_PUSH, idx);
+    }
+    if r.exports.contains_key(emit::WIDE_INDEX) {
+        let (idx, ty) = r.func(emit::WIDE_INDEX)?;
+        if ty.params != [enc::I32, enc::I64, enc::I64, enc::I64, enc::I32] || ty.results != [enc::I64] {
+            return Err(format!("the runner's `{}` has another type than this coil's (build the runner from the same sources)", emit::WIDE_INDEX));
+        }
+        helpers.insert(emit::WIDE_INDEX, idx);
+    }
+    if r.exports.contains_key(emit::WIDE_STORE) {
+        let (idx, ty) = r.func(emit::WIDE_STORE)?;
+        if ty.params != [enc::I32, enc::I64, enc::I64, enc::I32, enc::I64] || ty.results != [enc::I64] {
+            return Err(format!("the runner's `{}` has another type than this coil's (build the runner from the same sources)", emit::WIDE_STORE));
+        }
+        helpers.insert(emit::WIDE_STORE, idx);
     }
     let abi_global = r.global("COIL_WASM_ABI")?;
     let abi_at = r.global_i32.get(abi_global as usize).copied().flatten().ok_or("the runner's `COIL_WASM_ABI` has no address")?;
@@ -220,11 +439,12 @@ fn env_of(r: &Runner) -> Result<emit::Env, String> {
     }
     let direct = direct_natives(r, abi[37] as usize)?;
     let data_at = u32::try_from(r.memory_pages * 65536 + u64::from(TABLE_DATA)).map_err(|_| "the runner's memory is too large")?;
-    env_from_abi(&abi, helpers, direct, Globals { fold_mul: r.next_func(), depth: r.n_globals, sp: r.global("__stack_pointer")?, data_at })
+    env_from_abi(&abi, helpers, direct, Globals { custom_strategy, fold_mul: r.next_func(), depth: r.n_globals, sp: r.global("__stack_pointer")?, data_at })
 }
 
 /// Where a module's own functions and globals are.
 struct Globals {
+    custom_strategy: bool,
     fold_mul: u32,
     depth: u32,
     sp: u32,
@@ -239,6 +459,13 @@ fn env_from_abi(abi: &[u32], helpers: HashMap<&'static str, u32>, direct: HashMa
         return Err(format!("the runner's compiled-code ABI is version {}, this coil's {}", word(0), machine::native::WASM_ABI_VERSION));
     }
     Ok(emit::Env {
+        custom_strategy: g.custom_strategy,
+        collect_main: None,
+        poll_main: None,
+        offer_park: None,
+        offer_delegate: None,
+        collect_pair: None,
+        chain: None,
         hash_seed: word(32),
         string: std::array::from_fn(|i| word(33 + i)),
         direct,

@@ -1,0 +1,35 @@
+// Each fork snapshots an aliased or replaced inline scalar tuple.
+// @output 229376 344064 10 8 9 11
+use io::sync::print;
+use string::format;
+
+static let seed: int = 7;
+
+static let first: (int, int, int) = (0, 0, 0);
+
+static let second: (int, int, int) = (0, 0, 0);
+
+static let four: (int, int, int, int) = (0, 0, 0, 0);
+
+static let spill: (int, int, int, int, int) = (0, 0, 0, 0, 0);
+
+fn score(int n) -> int {
+    let i = 0;
+    let sum = 0;
+    while i < 32768 {
+        sum = sum + (i % 8) * n;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() {
+    first = (seed, seed + 1, seed);
+    second = first;
+    four = (seed, seed + 1, seed + 2, seed + 3);
+    spill = (seed, seed + 1, seed + 2, seed + 3, seed + 4);
+    let a = score(2);
+    first = (seed + 2, seed + 3, seed);
+    let b = score(3);
+    let _ = print(format("%i %i %i %i %i %i", a, b, first[1], second[1], four[2], spill[4]));
+}

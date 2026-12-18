@@ -1,0 +1,29 @@
+// Reserve 2,048 two-word elements (32 KiB) or pass 2047 as the last
+// argument for the control. Both fill and edit the same 2,047 elements.
+use env::args;
+use io::sync::println;
+use string::format;
+
+fn main() {
+    let argv = args().unwrap_or(Vec::new());
+    let capacity = if argv.len() > 1 && argv[argv.len() - 1] == "2047" {
+        2047
+    } else {
+        2048
+    };
+    let score = 0;
+    for r in 0..1000 {
+        let items: Vec<Option<int>> = Vec::with_capacity(capacity);
+        for i in 0..2047 {
+            items.push(Option::Some(i + r));
+        }
+        let snap = items;
+        for j in 0..256 {
+            items[j * 8] = Option::Some(j);
+        }
+        for j in 0..256 {
+            score += snap[j * 8].unwrap_or(-1) - items[j * 8].unwrap_or(-1);
+        }
+    }
+    let _ = println(format("%i", score));
+}

@@ -1,0 +1,65 @@
+// Rebuild mixed-key backing vectors at the tenth removal. Run with --fold-calls off.
+use collections::map::HashMap;
+use io::sync::print;
+use string::format;
+
+class Owner {
+    pub id: int,
+}
+
+enum Key {
+    Plain(int),
+    Held(Owner),
+}
+
+fn id(Key k) -> int {
+    return match k {
+        Key::Plain(i) => i,
+        Key::Held(o) => o.id,
+    };
+}
+
+impl Eq for Key {
+    pub fn eq(Key a, Key b) -> bool {
+        return id(a) == id(b);
+    }
+}
+
+impl Hash for Key {
+    pub fn hash(Key k) -> int {
+        return id(k);
+    }
+}
+
+#[inline(never)]
+fn build() -> HashMap<Key, int> {
+    let m: HashMap<Key, int> = HashMap::new();
+    let i = 0;
+    while i < 18 {
+        if i % 2 == 0 {
+            m.insert(Key::Held(new Owner(i)), i);
+        } else {
+            m.insert(Key::Plain(i), i);
+        }
+        i += 1;
+    }
+    return m;
+}
+
+fn main() {
+    let result = 0;
+    let round = 0;
+    while round < 20000 {
+        let m = build();
+        let i = 0;
+        while i < 10 {
+            if m.remove(Key::Plain(i)) {
+                result += 1;
+            }
+            i += 1;
+        }
+        result += m.len() + (m.get(Key::Plain(16)) ?? -1);
+        round += 1;
+    }
+    let _ = print(format("%i", result));
+}

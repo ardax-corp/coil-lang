@@ -1,0 +1,54 @@
+// @skip memory-arena about regions and strategy checks of a Counting program
+// @skip memory-gc about regions and strategy checks of a Counting program
+// `region { }` blocks (memory strategies, step 2): a region runs as a
+// block in place, and `#[memory(X)]` on it names the strategy it runs
+// under. Until the arena lands (plan step 4), a region's strategy is the
+// program's own.
+use tests::assert;
+
+fn sum(Vec<int> xs) -> int {
+    let total = 0;
+    for x in xs {
+        total = total + x;
+    }
+    return total;
+}
+
+test("a region runs its block in place") {
+    let seen = 0;
+    region {
+        let xs: Vec<int> = [1, 2, 3];
+        seen = sum(xs);
+    }
+    assert!(seen == 6);
+}
+
+test("a region names the program's strategy") {
+    let out = "";
+    #[memory(Counting)]
+    region {
+        let parts = ["a", "b", "c"];
+        for p in parts {
+            out = out + p;
+        }
+    }
+    assert!(out == "abc");
+}
+
+fn first_even(Vec<int> xs) -> int {
+    region {
+        for x in xs {
+            region {
+                if x % 2 == 0 {
+                    return x;
+                }
+            }
+        }
+    }
+    return -1;
+}
+
+test("regions nest and return early through their block") {
+    assert!(first_even([3, 5, 8, 9]) == 8);
+    assert!(first_even([1]) == -1);
+}

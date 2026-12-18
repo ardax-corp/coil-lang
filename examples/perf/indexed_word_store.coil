@@ -1,0 +1,25 @@
+// Keep both owners live while indexed stores alternate between carrying
+// the same edge and replacing it. Run with --fold-calls off.
+use io::sync::print;
+use string::format;
+
+shared class Cell {
+    pub n: int,
+}
+
+fn main() {
+    let a = new Cell(1);
+    let b = new Cell(2);
+    let ring: Vec<Cell> = [a, b, a, b];
+    let i = 0;
+    while i < 10000000 {
+        let x = if i % 16 < 8 {
+            a
+        } else {
+            b
+        };
+        ring[i % 4] = x;
+        i += 1;
+    }
+    let _ = print(format("%i", ring[0].n + ring[1].n + ring[2].n + ring[3].n));
+}

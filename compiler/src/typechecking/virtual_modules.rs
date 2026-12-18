@@ -91,6 +91,22 @@ pub const PRELUDE_HASH_MODULE: &str = "prelude::hash";
 /// host natives that native code and wasm lower to one instruction.
 pub const PRELUDE_NUM_MODULE: &str = "prelude::num";
 
+/// Loads, stores and atomics through an address held as an `int`
+/// (`docs/internals/memory-strategy.md`, step 1): what a memory strategy
+/// written in Coil works with. A module that names it needs
+/// `--allow-memory`.
+pub const MEM_RAW_MODULE: &str = "mem::raw";
+
+/// The counting strategy's slow paths (step 3): what its inline hooks
+/// call for an object they cannot count in place. Gated as `mem::raw`.
+pub const MEM_COUNTING_MODULE: &str = "mem::counting";
+/// `mem::region`: the region natives a `#[memory(Arena)] region { }` is
+/// compiled to (`docs/internals/memory-strategy.md`, step 4c).
+pub const MEM_REGION_MODULE: &str = "mem::region";
+/// `mem::os`: OS pages, which every memory strategy gets its memory from
+/// (`docs/internals/memory-in-coil.md`, step 7). Gated as `mem::raw`.
+pub const MEM_OS_MODULE: &str = "mem::os";
+
 /// Prelude callables exported from virtual modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PreludeFn {
@@ -1001,6 +1017,67 @@ impl VirtualModules {
                 ("wrapping_mul", common::NUM_WRAPPING_MUL_NATIVE),
                 ("wrapping_neg", common::NUM_WRAPPING_NEG_NATIVE),
                 ("mul_fits", common::NUM_MUL_FITS_NATIVE),
+            ]),
+        );
+
+        modules.insert(
+            MEM_RAW_MODULE,
+            host_exports(&[
+                ("load8", common::MEM_LOAD8_NATIVE),
+                ("load16", common::MEM_LOAD16_NATIVE),
+                ("load32", common::MEM_LOAD32_NATIVE),
+                ("load64", common::MEM_LOAD64_NATIVE),
+                ("store8", common::MEM_STORE8_NATIVE),
+                ("store16", common::MEM_STORE16_NATIVE),
+                ("store32", common::MEM_STORE32_NATIVE),
+                ("store64", common::MEM_STORE64_NATIVE),
+                ("cas64", common::MEM_CAS64_NATIVE),
+                ("fetch_add64", common::MEM_FETCH_ADD64_NATIVE),
+                ("copy", common::MEM_COPY_NATIVE),
+                ("heap", common::MEM_HEAP_NATIVE),
+                ("shares", common::MEM_SHARES_NATIVE),
+                ("layout", common::MEM_LAYOUT_NATIVE),
+            ]),
+        );
+
+        modules.insert(
+            MEM_COUNTING_MODULE,
+            host_exports(&[
+                ("count_shared", common::MEM_COUNT_SHARED_NATIVE),
+                ("release_last", common::MEM_RELEASE_LAST_NATIVE),
+                ("release_word", common::MEM_RELEASE_WORD_NATIVE),
+                ("release_tree", common::MEM_RELEASE_TREE_NATIVE),
+                ("counters", common::MEM_COUNTERS_NATIVE),
+                ("bumps", common::MEM_BUMPS_NATIVE),
+            ]),
+        );
+
+        modules.insert(
+            MEM_REGION_MODULE,
+            host_exports(&[
+                ("enter", common::MEM_REGION_ENTER_NATIVE),
+                ("exit", common::MEM_REGION_EXIT_NATIVE),
+                ("refill", common::MEM_REGION_REFILL_NATIVE),
+            ]),
+        );
+
+        modules.insert(
+            "mem::host",
+            host_exports(&[
+                ("available", common::MEM_HOST_AVAILABLE_NATIVE),
+                ("alloc", common::MEM_HOST_ALLOC_NATIVE),
+                ("resize", common::MEM_HOST_RESIZE_NATIVE),
+                ("free", common::MEM_HOST_FREE_NATIVE),
+            ]),
+        );
+        modules.insert(
+            MEM_OS_MODULE,
+            host_exports(&[
+                ("map", common::MEM_OS_MAP_NATIVE),
+                ("unmap", common::MEM_OS_UNMAP_NATIVE),
+                ("release", common::MEM_OS_RELEASE_NATIVE),
+                ("protect", common::MEM_OS_PROTECT_NATIVE),
+                ("page_size", common::MEM_OS_PAGE_SIZE_NATIVE),
             ]),
         );
 

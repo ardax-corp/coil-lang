@@ -1,0 +1,55 @@
+use env::args;
+use gc::collect;
+use io::sync::print;
+use string::format;
+
+static let first: int = 0;
+
+static let second: int = 0;
+
+class Child {
+    pub id: int,
+}
+
+impl Child {
+    fn drop() {
+        if self.id == 1 {
+            first += 1;
+        } else {
+            second += 1;
+        }
+    }
+}
+
+#[inline(never)]
+fn build(bool stop) -> Vec<(Child, Child, int)> {
+    defer {
+        let _ = print("cleanup ");
+    }
+    let v: Vec<(Child, Child, int)> = [];
+    let a = new Child(1);
+    let b = new Child(2);
+    v.push((a, a, 7));
+    v.push((a, b, 8));
+    if stop {
+        panic "after appends";
+    }
+    return v;
+}
+
+#[inline(never)]
+fn exercise() -> int {
+    let stop = match args() {
+        Result::Ok(a) => a.len() > 1,
+        Result::Err(_) => false,
+    };
+    let v = build(stop);
+    collect();
+    return 100 * (first + second) + v.len();
+}
+
+fn main() {
+    let n = exercise();
+    collect();
+    let _ = print(format("%i %i %i", n, first, second));
+}

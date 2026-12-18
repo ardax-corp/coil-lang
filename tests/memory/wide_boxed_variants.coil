@@ -1,3 +1,5 @@
+// @skip memory-arena a drop class held by an uncounted object drops at heap end in an Arena program
+// @skip memory-gc a drop class held by an uncounted object drops at the next collection in a MarkSweep program
 // A boxed two-variant enum, one variant a tuple and the other a number (a
 // `Result` of a tuple whose `Err` is an `int`), crosses a direct call as
 // its words: the tuple's words, the number in a word it shares with one of

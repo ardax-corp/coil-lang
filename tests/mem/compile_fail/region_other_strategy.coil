@@ -1,0 +1,8 @@
+// @expected E0416 — only an `Arena` region runs beside a counting
+// program's strategy.
+fn main() {
+    #[memory(NoFree)]
+    region {
+        let _ = [1, 2];
+    }
+}

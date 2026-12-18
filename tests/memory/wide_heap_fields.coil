@@ -1,3 +1,5 @@
+// @skip memory-arena a drop class held by an uncounted object drops at heap end in an Arena program
+// @skip memory-gc a drop class held by an uncounted object drops at the next collection in a MarkSweep program
 // A class field of a tuple whose leaves are numbers or heap words, nested
 // at any depth (`(string, int, int)`, `((Handle, int), int)`), keeps each
 // leaf in its own slot: its first in the field's slot, the others in tail

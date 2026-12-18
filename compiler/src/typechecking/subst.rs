@@ -326,13 +326,16 @@ pub fn apply_ty(subst: &Subst, ty: &Ty) -> Ty {
 /// Apply repeatedly until fixed point (diagnostics / pretty-printing).
 pub fn apply_ty_prune(subst: &Subst, ty: &Ty) -> Ty {
     let mut current = apply_ty(subst, ty);
-    loop {
+    // A ground result or one with only unbound variables is already
+    // stable. Avoid rebuilding it just to compare it to itself.
+    while current.any(|t| matches!(t, Ty::Var(v) if subst.contains(*v))) {
         let next = apply_ty(subst, &current);
         if next == current {
             return current;
         }
         current = next;
     }
+    current
 }
 
 /// Apply a substitution to a `Scheme`. Quantified variables are preserved.

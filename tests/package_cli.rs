@@ -611,11 +611,19 @@ fn build_coil_rt_once(coil_bin: &Path) -> PathBuf {
     cargo.args(&args);
     // A section per function, as `scripts/build_runtime.sh` builds it there:
     // the windows-gnu target has none.
+    let mut output = target_dir;
     if cfg!(all(windows, target_env = "gnu")) {
-        cargo.env("RUSTC_BOOTSTRAP", "1").env("RUSTFLAGS", "-Zfunction-sections=yes");
+        // An explicit target keeps RUSTFLAGS off host build scripts. The
+        // compiler linked into machine's slab builder overflows MinGW
+        // relocations when every function gets its own section.
+        let host = Command::new("rustc").args(["--print", "host-tuple"]).output().expect("rustc host");
+        assert!(host.status.success());
+        let triple = std::str::from_utf8(&host.stdout).unwrap().trim();
+        cargo.args(["--target", triple]).env("RUSTC_BOOTSTRAP", "1").env("RUSTFLAGS", "-Zfunction-sections=yes");
+        output.push(triple);
     }
     let status = cargo.status().expect("spawn cargo build -p coil-rt");
-    let lib = target_dir.join(&profile_dir).join("libcoil.a");
+    let lib = output.join(&profile_dir).join("libcoil.a");
     assert!(status.success() && lib.is_file(), "libcoil.a missing at {}", lib.display());
     lib
 }
@@ -1236,6 +1244,65 @@ mod linked {
 
     const HELLO: &str = "use io::sync::println;\nfn main() { let _ = println(\"hello\"); }\n";
 
+    #[test]
+    fn counted_library_releases_rows_between_host_calls() {
+        let dir = temp_dir("embed_counted_rows");
+        let lib = dir.join("librows.a");
+        let src = r#"
+use gc::{weak, upgrade, collect};
+shared class Row { pub key: int, pub label: string, }
+
+#[inline(never)]
+fn build(int key) {
+    let rows: Vec<Row> = [];
+    for i in 0..8 {
+        rows.push(new Row(i, "record"));
+    }
+    return weak(rows[key]);
+}
+
+extern fn survivors() -> int {
+    let count = 0;
+    for i in 0..8 {
+        let w = build(i);
+        collect();
+        count += match upgrade(w) {
+            Option::Some(_) => 1,
+            Option::None => 0,
+        };
+    }
+    return count;
+}
+"#;
+        let o = package_to(&dir, &lib, src, &["--emit", "lib", "--memory", "rc", "-O2"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(&c, r#"
+#include "rows.h"
+#include <stdio.h>
+int main(void) {
+    coil_runtime *rt = coil_runtime_new();
+    if (!rt) return 1;
+    for (int i = 0; i < 4; ++i) {
+        long long live = survivors();
+        if (coil_runtime_panicked(rt) || !coil_runtime_collect(rt)) return 2;
+        coil_stats stats = {0};
+        coil_runtime_stats(rt, &stats);
+        if (stats.handles) return 3;
+        printf("%lld\n", live);
+    }
+    coil_runtime_free(rt);
+    return 0;
+}
+"#).unwrap();
+        let exe = dir.join("host");
+        link(&[&c, &lib], &exe);
+        let run = run_with_timeout(&exe, RUN_SECS);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(c_stdout(&run), "0\n0\n0\n0\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The program is in the image: the executable need not read its own file.
     #[cfg(unix)]
     #[test]
@@ -1845,6 +1912,91 @@ mod linked {
             String::from_utf8_lossy(&run.stderr)
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "the stop did not wake the sleep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_byte_allocator_handles_growth_and_failed_resize() {
+        let dir = temp_dir("embed_buffers");
+        let lib = dir.join("libgame.a");
+        let src = r#"use mem::host::{alloc, resize, free};
+use mem::raw::{store64, load64};
+
+#[no_alloc]
+fn probe() -> int {
+    let p = alloc(16);
+    if p == 0 {
+        return -1;
+    }
+    store64(p, 42);
+    if resize(p, 16, 12345) != 0 {
+        return -2;
+    }
+    let q = resize(p, 16, 32);
+    if q == 0 {
+        free(p, 16);
+        return -3;
+    }
+    let answer = load64(q);
+    free(q, 32);
+    return answer;
+}
+
+extern fn check_host() -> int {
+    return probe();
+}
+
+extern fn grow(int n) -> int {
+    let xs: Vec<int> = Vec::new();
+    let i = 0;
+    while i < n {
+        xs.push(i);
+        i += 1;
+    }
+    return xs[n - 1];
+}
+"#;
+        let o = package_to(&dir, &lib, src, &["--emit", "lib", "--allow-memory"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let host = dir.join("host.c");
+        std::fs::write(&host, r#"#include <stdlib.h>
+#include <stdio.h>
+#include "game.h"
+static int state, allocations, resizes, frees;
+static void *take(size_t n, void *u) {
+    if (u != &state) abort();
+    allocations++;
+    return malloc(n);
+}
+static void *change(void *p, size_t old, size_t n, void *u) {
+    if (u != &state || old == 0) abort();
+    if (n == 12345) return NULL;
+    resizes++;
+    return realloc(p, n);
+}
+static void give(void *p, size_t n, void *u) {
+    if (u != &state || n == 0) abort();
+    frees++;
+    free(p);
+}
+int main(void) {
+    if (coil_set_buffer_allocator(take, NULL, give, &state)) return 1;
+    if (!coil_set_buffer_allocator(take, change, give, &state)) return 2;
+    coil_runtime *rt = coil_runtime_new();
+    if (!rt || check_host() != 42) return 3;
+    if (coil_set_buffer_allocator(take, change, give, &state)) return 4;
+    int a = allocations, r = resizes, f = frees;
+    if (grow(10000) != 9999) return 5;
+    coil_runtime_free(rt);
+    printf("%d %d %d\n", allocations > a, resizes > r, frees > f);
+    return 0;
+}
+"#).unwrap();
+        let exe = dir.join("host");
+        link(&[&host, &lib], &exe);
+        let run = run_with_timeout(&exe, RUN_SECS);
+        assert!(run.status.success(), "{run:?}");
+        assert_eq!(c_stdout(&run), "1 1 1\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

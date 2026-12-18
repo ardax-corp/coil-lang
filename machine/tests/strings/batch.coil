@@ -1,0 +1,16 @@
+use io::sync::{println, eprintln};
+
+#[inline(never)]
+fn batch(int n) -> int {
+    let words: Vec<string> = Vec::new();
+    for i in 0..n {
+        words.push("prefix" + i.show());
+    }
+    return words[3].len() + words.len();
+}
+
+fn main() {
+    let _ = eprintln("begin-string-test");
+    let _ = println(batch(64).show());
+    let _ = eprintln("end-string-test");
+}

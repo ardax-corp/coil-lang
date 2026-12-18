@@ -1,0 +1,16 @@
+// Literal runs and large decimal arguments share a format buffer.
+use io::sync::println;
+use string::format;
+
+fn main() {
+    let total = 0;
+    for i in 0..150000 {
+        let row = format(
+            "transaction number %i completed successfully and was recorded in the ledger at offset %i (100%% complete)",
+            i,
+            1000000000000000000 - i,
+        );
+        total += row.len() + (row[19] as int);
+    }
+    let _ = println(format("%i", total));
+}

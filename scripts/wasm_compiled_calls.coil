@@ -1,0 +1,58 @@
+use gc::{collect, set_auto_collect, weak, upgrade, Weak};
+use io::sync::println;
+use string::format;
+
+shared class Item {
+    pub n: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+}
+
+#[inline(never)]
+fn expired(int n) -> Weak<Item> {
+    let item = new Item(n, 2, 3, 4, 5);
+    return weak(item);
+}
+
+#[inline(never)]
+fn read(Weak<Item> w) -> int {
+    return match upgrade(w) {
+        Some(v) => v.n,
+        None => 0,
+    };
+}
+
+#[inline(never)]
+fn split3(int n) -> (int, int, int) {
+    return (n, n + 1, n + 2);
+}
+
+#[inline(never)]
+fn wide(int n) -> int {
+    let (x, y, z) = split3(n);
+    let dead = expired(23);
+    let _ = collect();
+    return read(dead) + x + y + z;
+}
+
+#[inline(never)]
+fn work(int n) -> int {
+    let live = new Item(n, 2, 3, 4, 5);
+    let dead = expired(29);
+    let _ = collect();
+    return live.n + read(dead);
+}
+
+#[allocator(MarkSweep)]
+fn main() {
+    let _ = set_auto_collect(false);
+    let owner = new Item(71, 2, 3, 4, 5);
+    let first = work(11);
+    let sum = wide(1);
+    let last = work(19);
+    let dead = expired(33);
+    let _ = collect();
+    let _ = println(format("%i %i %i %i %i", first, sum, last, read(dead), owner.n));
+}

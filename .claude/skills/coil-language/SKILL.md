@@ -115,6 +115,7 @@ userland modules. Prelude is auto-injected.
 | `key_index` | `use key_index::{table, probe, insert, find, eq_mode};` | insertion-ordered hash index over `Vec<int>`s for any `Hash + Eq` key; usually through stdlib `collections::index::KeyIndex` / `HashMap` ([key-index.md](../../../docs/internals/key-index.md)) |
 | `time` | `use time::{…}` via [coil-time](https://github.com/ardax-corp/coil-time) | pure Coil calendar/format package; not a virtual module |
 | `gc` | `use gc::{root, weak, collect};` | `Root` keeps a value alive. `Weak` permits the value to be freed |
+| `mem::raw` | `use mem::raw::{load64, store64};` | loads, stores, `cas64`, `fetch_add64`, `copy` on an `int` address; needs `--allow-memory` (not in `-A`). Memory strategies, regions, `#[no_alloc]`: [reference.md](reference.md#attributes) |
 
 `byte` is 0..=255; integer literals coerce under `byte` / `Vec<byte>` / `[byte; N]` expectations.
 

@@ -25,6 +25,7 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 | [`if` expression](if-expression.md) | #1877: `if … else …` / `if let … else …` as a value; primary precedence like `match`; E0137 for a missing `else`; reuses the `If` / `Match` HIR |
 | [Q6 iterator protocol](q6-iterator-protocol.md) | Counted desugar for `for` (array / literal range / B5 locals / C2 param+returned Range / C2b heap-field + user `Iterator::next` + dict + coro) |
 | [Q9 format / string](q9-format-string.md) | I4 reopen: SSA form of `STRING` / `PRINT` / `FORMAT` / `STRINGIFY`; R2 bytes HostInvoke; R3 maps; R4 unicode leftover |
+| [`format` renderer](format-renderer.md) | `format` renders in the embedded Coil module `fmt_render`; string `+` is `string`'s `Add` (`string_concat`); no runtime `FORMAT`; cost |
 | [Static trait methods](static-trait-methods.md) | #524: `static fn` in traits, `Owner::m` / `T::m` calls, a bare `Owner::m` as a static method's value (#2746), return-type-directed bound resolution, per-field `#[derive(Default)]` |
 | [Generic instances](generic-instances.md) | #550 / #551 / #552: `impl Trait for Box<T>` and `Box<T: Bound>`, instance contexts, context dictionaries, open-goal dictionary resolution, derives on generic types |
 | [Per-type clones](generic-specialization.md) | #1417 / #1419: ground dictionaries built once into statics; per-type clones of other modules' generic methods and free functions (`ModuleCtx`); allocation numbers |
@@ -41,6 +42,7 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 | [SIMD](simd.md) | `coil-simd`: packed LA and the lane kernels behind `VecLoop` and `ByteScan` |
 | [Auto-par](auto-par.md) | Purity + parameterized AlwaysPar IPA (COI-366 F1 hop/grain); F2 broader admission (COI-368); loop IPA (COI-362 E4); C1/C2 shared-heap spawn (E6/E7); [branch-miss notes](auto-par-branch-misses.md) |
 | [Optimizer hints](opt-hints.md) | `#[inline]` / `#[cold]` / `#[hot]`: surface, precedence, cold inference, `feature/opt-hints` steps (no PGO) |
+| [No-allocation functions](no-alloc.md) | `#[no_alloc]`: the compile refuses a function whose code allocates, counts, copies on write or frees (E0415) |
 | [Realtime functions](realtime.md) | `#[realtime]`: no auto-collect or auto-par waits in the call; allocation and blocking host calls reported |
 | [Native code](native.md) | MIR to Cranelift, JIT and AOT; program start, panics, stack depth, roots and collections, host calls, tasks, generators, the driver |
 | [C ABI layer](c-abi-layer.md) | Extern calls without libffi: where libffi is still reached, the shared classifier (`common::c_abi`), Cranelift for every shape and interpreter call stubs; steps and open decisions |

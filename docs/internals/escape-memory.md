@@ -229,7 +229,7 @@ not keep, the receiver of a vector method). For such a local:
 
 A concatenation whose operands include fresh call results (`a + f(x) + b`)
 binds those results to temporaries and frees them once the result is
-built; the chain stays one chain, so `FORMAT` fusion still applies.
+built; the chain stays one chain of `string_concat` calls.
 
 Freeing has its own MIR op (`FreeEarly`) instead of a host call. On the
 bytecode VM, since deleted, a host call left the fast loop on every free,

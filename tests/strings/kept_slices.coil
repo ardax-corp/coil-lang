@@ -76,3 +76,18 @@ test("a long slice and the whole string are kept as they are") {
     v.push(text);
     assert!(v[0].len() == 5000 && v[1].len() == 10000 && v[0] == cut(v[1], 0, 5000));
 }
+
+#[inline(never)]
+fn keep_twice(string s) -> Vec<string> {
+    let v: Vec<string> = Vec::new();
+    v.push(s);
+    v.push(s);
+    return v;
+}
+
+test("storing a borrowed slice twice leaves the caller's owner intact") {
+    let text = piece(9);
+    let kept = keep_twice(text);
+    assert!(text == expected(9));
+    assert!(kept[0] == text && kept[1] == text);
+}

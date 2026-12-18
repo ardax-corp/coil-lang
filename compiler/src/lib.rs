@@ -1,11 +1,15 @@
 mod ast_cache;
 mod attrs;
+mod strategy;
 pub mod builtin_docs;
 pub(crate) mod effects;
 pub(crate) mod escape;
 pub mod comptime_cache;
 mod comptime_expr;
 mod const_fold;
+#[doc(hidden)]
+pub use const_fold::bootstrap_int_constant;
+pub use strategy::bootstrap_memory_capabilities;
 pub mod debug_vars;
 #[cfg(any(test, feature = "dissect"))]
 mod dissect;
@@ -16,6 +20,7 @@ pub(crate) mod mir;
 pub use opt::{OptStats, last_opt_stats};
 pub use opt::{EarlyFree, OptLevel};
 pub use common::DebugLevel;
+pub use common::MemoryStrategy;
 pub use hir::effects::{
     EffectsCapture, describe_fns, effect_declaration_errors, start_effects_capture, take_effects_capture,
 };
@@ -27,10 +32,10 @@ pub mod native_mir {
     pub use crate::mir::archive;
     pub use crate::mir::coverage;
     pub use crate::mir::{
-        BlockId, Dominators, LaneExpr, LaneVal, MirAllocKind, MirBlock, MirBinOp, MirCastKind, MirCmpOp, MirConst, MirCStruct, MirExternSig, MirFfiOp, MirFunc, MirGcKind, MirInst, MirLaneShape, MirTy,
+        BlockId, Dominators, FrameEffect, FrameTransition, LaneExpr, LaneVal, MirAllocKind, MirBlock, MirBinOp, MirCastKind, MirCmpOp, MirConst, MirCStruct, MirExternSig, MirFfiOp, MirFunc, MirGcKind, MirInst, MirLaneShape, MirTy,
         MirUnaryOp, NativeBody, Terminator, ValueId, VectorOp, MAX_RET_MORE, MAX_CALL_RET_MORE, start_native_capture, start_raw_capture, vector_op,
         VecExpr, VecLoopKind, spin_headers,
-        take_native_capture, ffi_use,
+        take_native_capture, without_native_capture, ffi_use, set_native_memory, native_memory,
         alloc_call, AllocCall, allocates, barrier_pairs, heap_word, is_generator, numeric, opaque_words, pointer_words, root_handles, scalar, ty_of, used_params, word_kind, is_tail_call_inst, maybe_obj_words, in_range_steps,
     };
 }

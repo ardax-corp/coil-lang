@@ -1,3 +1,4 @@
+// @skip memory-arena the cycle collector runs only in a Counting program
 // Cycles no count frees are collected on allocation pressure alone: a loop
 // that drops two-node rings keeps the heap bounded without a `collect()`.
 // The cycle collector's threshold once counted only objects allocated

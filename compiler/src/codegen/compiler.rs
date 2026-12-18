@@ -8,6 +8,8 @@ pub(super) const STATIC_INIT_FN_PREFIX: &str = "__static_init$";
 
 #[path = "capabilities.rs"]
 mod capabilities;
+#[path = "no_alloc.rs"]
+pub(super) mod no_alloc;
 #[path = "emit_call.rs"]
 mod emit_call;
 #[path = "emit_hir.rs"]
@@ -150,11 +152,57 @@ impl Compiler {
     }
 
     /// Take attribute-expansion diagnostics (and any macro left unresolved).
-    pub(crate) fn apply_expand_result(&mut self, expand: crate::attrs::ExpandResult) {
+    pub(crate) fn apply_expand_result(&mut self, expand: crate::attrs::ExpandResult, module: &str) {
         self.messages.extend(expand.messages);
+        self.check_regions(&expand.regions, module);
         // User macros the pipeline did not resolve (or no pipeline ran).
         self.messages
             .extend(expand.pending.iter().map(crate::attrs::unresolved_macro_message));
+    }
+
+    /// `#[memory(Strategy)] region { … }` in `module`: the strategy must be
+    /// one the build knows. A region of the program's strategy, or an
+    /// arena one in a program that frees nothing (an arena or `NoFree`),
+    /// is a block. An arena region in a counting program is a region (plan
+    /// step 4c): its body leaves only at its end, and HIR build makes it
+    /// one. Any other pair cannot run. Outside the entry module a region
+    /// needs `--allow-memory=MODULE` (decision 3 of `memory-strategy.md`).
+    fn check_regions(&mut self, regions: &[crate::attrs::RegionAttr], module: &str) {
+        use common::MemoryStrategy;
+        let program = crate::mir::native_memory();
+        for r in regions {
+            let name = &r.strategy;
+            let text = match MemoryStrategy::from_type_name(name) {
+                Err(text) => Some(text),
+                Ok(m) if m == program || (m == MemoryStrategy::Arena && !crate::bootstrap_memory_capabilities(program).frees) => None,
+                Ok(MemoryStrategy::Arena) if program == MemoryStrategy::Counting => match r.exit {
+                    Some((what, _)) => Some(format!("{what} cannot leave a `#[memory(Arena)]` region: a region ends at its `}}`, where what it made is given back")),
+                    None => {
+                        self.checker.arena_regions.insert((module.to_string(), r.body.start));
+                        None
+                    }
+                },
+                Ok(_) => Some(format!(
+                    "`#[memory({name})]` on a region cannot run in a program of strategy `{}`: only an `Arena` region runs beside the program's",
+                    program.type_name()
+                )),
+            };
+            let span = match r.exit {
+                Some((_, at)) if text.is_some() && name == "Arena" => at,
+                _ => r.span,
+            };
+            if let Some(text) = text {
+                self.messages.push(Message::error(ErrorCode::MemoryStrategy, text, span.into_range()));
+            } else if !module.is_empty() && !self.checker.host_grants().allows_memory(module) {
+                let mut message = Message::error(
+                    ErrorCode::HostCapDenied,
+                    format!("`#[memory({name})]` on a region in module `{module}` requires `--allow-memory`"),
+                    r.span.into_range(),
+                );
+                message.with_help(format!("pass `--allow-memory={module}` for a library you trust"));
+                self.messages.push(message);
+            }
+        }
     }
 
     /// Expand `#[derive]` then typecheck. Does not parse or emit.
@@ -164,7 +212,7 @@ impl Compiler {
         ast: &mut (SimpleSpan, Box<Expression<'a>>),
     ) {
         let expand = crate::attrs::expand_source_in(ast, module);
-        self.apply_expand_result(expand);
+        self.apply_expand_result(expand, module);
         self.typecheck_module(module, ast);
     }
 
@@ -5308,6 +5356,12 @@ impl Compiler {
                 self.emit_builtin_entry(&fqn, &params, boolean.clone(), false, |b, a| b.bin(op, a[0], a[1], boolean.clone()));
             }
         }
+        // `string`'s `Add` concatenates (`string_concat`), as `a + b` does.
+        {
+            let params = [(string.clone(), true), (string.clone(), true)];
+            let fqn = Generics::builtin_instance_fqn("Add", "string", "add");
+            self.emit_builtin_entry(&fqn, &params, string.clone(), false, |b, a| b.bin(BinOp::StrConcat, a[0], a[1], string.clone()));
+        }
         // `string` orders by its UTF-8 bytes (coil-stdlib#48), a `byte` as
         // its int word (#2777).
         for (ty, word) in [("string", &string), ("byte", &int)] {
@@ -8874,6 +8928,10 @@ impl Compiler {
         out
     }
 
+    pub(crate) fn install_allocator_hooks(&mut self, hooks: &crate::strategy::Overrides) -> Result<(), String> {
+        self.bodies.install_hooks(hooks)
+    }
+
     /// Resolve labels and link the bodies into program code.
     ///
     /// Called once after multi-file linking by the pipeline, or at the end
@@ -8889,6 +8947,9 @@ impl Compiler {
 
     fn finalize_bodies_inner(&mut self) {
         self.emit_module_setup();
+        // Before the dead bodies go: a `#[no_alloc]` function inlined at
+        // every call is checked too.
+        self.no_alloc_found = self.no_alloc_violations(crate::mir::native_memory());
 
         // Drop unused function bodies (eager builtin thunks, unreferenced user
         // fns). Without a `main`, snippet / unit-test compiles keep their
@@ -8914,6 +8975,18 @@ impl Compiler {
                 if let Some(keep) = &self.keep_fns_in {
                     roots.extend(self.fns_defined_in(keep).into_iter().filter(|name| !no_mir.contains(name)));
                 }
+                // Native code emits the counting hooks at each count change
+                // (memory strategies, step 3a): no body calls them.
+                roots.extend(crate::macros::memory_hooks(crate::mir::native_memory()).iter().map(|h| h.to_string()).filter(|h| self.functions.contains_key(h)));
+                roots.extend(crate::macros::STACK_HOOKS.into_iter().filter(|h| self.functions.contains_key(*h)).map(str::to_owned));
+                // And an arena region's `alloc` hook at each object it
+                // makes (step 4c), in a program with one.
+                if !self.checker.arena_regions.is_empty() && self.functions.contains_key(crate::macros::MEM_REGION_ALLOC) {
+                    roots.push(crate::macros::MEM_REGION_ALLOC.to_string());
+                }
+                // And the slab's nursery refill, which native code
+                // compiles as an entry the runtime calls (step 9a).
+                roots.extend(crate::macros::SLAB_HOOKS.into_iter().filter(|h| self.functions.contains_key(*h)).map(str::to_owned));
                 roots
             } else {
                 self.functions.keys().filter(|name| !no_mir.contains(*name)).cloned().collect()
@@ -8974,11 +9047,26 @@ impl Compiler {
             }
         }
         if crate::mir::capture_open() {
-            let opts = self.opt_options.clone();
-            crate::mir::capture_native_bodies(
-                self.bodies.funcs().iter().filter_map(|f| Some((f.name.as_str(), f.entry, f.mir.as_deref()?))),
-                &opts,
-            );
+            // Without main, reachability keeps every strategy. Move the
+            // lowered bodies but capture only the selected counting hooks.
+            let selected = crate::macros::memory_hooks(crate::mir::native_memory());
+            let bodies = self.bodies.take_mir().filter(|(name, _, _)| {
+                !crate::macros::is_count_hook(name) || selected.contains(name)
+            });
+            crate::mir::capture_native_bodies(bodies, &self.opt_options);
+        }
+        // The counting hooks (memory strategies, step 3a) are native code's
+        // to emit at each count change, not the program's: once captured
+        // they go, so the archive carries no body nothing calls.
+        let hooks: Vec<String> = self.functions.keys().filter(|h| crate::macros::is_memory_hook(h)).cloned().collect();
+        if !hooks.is_empty() {
+            for name in &hooks {
+                self.remove_function(name);
+            }
+            let functions = &self.functions;
+            self.fn_entry_labels.retain(|name, _| functions.contains_key(name));
+            self.fn_debug_locals.retain(|name, _| functions.contains_key(name));
+            self.bodies.retain_funcs(|f| functions.contains_key(&f.name));
         }
 
         // A body is named by its entry label; 0 names nothing.
@@ -9066,6 +9154,7 @@ impl Compiler {
         self.check_and_lower_module(module, ast, false);
         self.report_capability_violations();
         self.finalize_bodies();
+        self.report_no_alloc_violations();
     }
 
     /// Compile one module's bodies into the shared body table (multi-file

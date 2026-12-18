@@ -35,7 +35,7 @@ const MAGIC: &[u8; 5] = common::MIR_SECTION_MAGIC;
 /// takes this format only: older sections' `kinds` words have one bit per
 /// type parameter. The older formats remain for tests of what their
 /// sections hold.
-const FORMAT: u8 = common::MIR_SECTION_UNSIGNED_CMP_FORMAT;
+const FORMAT: u8 = common::MIR_SECTION_REGION_ALLOCS_FORMAT;
 /// The format before two-bit `kinds` words (archive 8.4): `ExternCall`
 /// signatures carry struct layouts from it on.
 const FORMAT_STRUCTS: u8 = common::MIR_SECTION_EXTERN_STRUCT_FORMAT;
@@ -116,6 +116,49 @@ pub fn decode(bytes: &[u8]) -> Result<(Vec<NativeBody>, HashMap<String, u32>), S
     Ok((bodies, pcs))
 }
 
+/// Check the binding before any engine installs code for an executable
+/// archive. Linked AOT data and tooling use separate paths. A registered
+/// allocator replaces bodies under the resolved policy's reserved names.
+/// This checks consistency within a trusted compile, not trust in its code.
+pub fn decode_executable(bytes: &[u8], memory: common::MemoryStrategy) -> Result<(Vec<NativeBody>, HashMap<String, u32>), String> {
+    if bytes.is_empty() {
+        return Err("missing executable MIR, rebuild the archive".into());
+    }
+    let (bodies, pcs) = decode(bytes).map_err(|why| format!("{why}, rebuild the archive"))?;
+    validate_memory_hooks(&bodies, memory)?;
+    Ok((bodies, pcs))
+}
+
+/// The source runner can reuse a cached code image even on a fresh compile.
+pub fn validate_memory_hooks(bodies: &[NativeBody], memory: common::MemoryStrategy) -> Result<(), String> {
+    use crate::macros::{MEM_ARENA_HOOKS, MEM_GC_HOOKS, MEM_RC_HOOKS, memory_hooks};
+
+    let active = memory_hooks(memory);
+    let mut seen = [false; 5];
+    let family = |name: &str| MEM_RC_HOOKS.contains(&name) || MEM_ARENA_HOOKS.contains(&name) || MEM_GC_HOOKS.contains(&name);
+    let invalid = || format!("expected exactly one complete set of {} memory hooks, rebuild the archive", memory.type_name());
+    for body in bodies {
+        // Native plans bind the outer name, interpreted hooks the MIR name.
+        if !family(&body.name) && !family(&body.mir.name) {
+            continue;
+        }
+        let i = active.iter().position(|&name| name == body.name).ok_or_else(invalid)?;
+        let f = &body.mir;
+        if seen[i] || body.name != f.name
+            || f.params.len() != [1, 1, 4, 1, 1][i]
+            || f.params.iter().any(|&v| f.ty(v) != MirTy::I64)
+            || f.ret_ty != Some(MirTy::I64) || f.ret_hi_ty.is_some()
+        {
+            return Err(invalid());
+        }
+        seen[i] = true;
+    }
+    if seen.contains(&false) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Encoding
 
@@ -190,7 +233,8 @@ const I_STRING: u8 = 19;
 const I_CLEAR_WORD: u8 = 20;
 const I_STR_EQ: u8 = 21;
 const I_STRINGIFY: u8 = 22;
-const I_FORMAT: u8 = 23;
+// Tag 23 was `Format` (the runtime's `FORMAT`), gone in MIR section
+// format 32 (archive 8.60): reserved.
 const I_FREE_EARLY: u8 = 24;
 const I_LOAD_STATIC: u8 = 25;
 const I_STORE_STATIC: u8 = 26;
@@ -436,6 +480,7 @@ fn func(w: &mut Writer, f: &MirFunc) {
         &f.invariant_loads,
         &f.byte_loads,
         &f.prefetch_loads,
+        &f.region_allocs,
         &f.steady_calls,
         &f.bound_words,
     ] {
@@ -797,12 +842,6 @@ fn inst(w: &mut Writer, inst: &MirInst) {
             w.v(*dest);
             w.v(*value);
             w.u8(*deep as u8);
-        }
-        MirInst::Format { dest, fmt, args } => {
-            w.u8(I_FORMAT);
-            w.v(*dest);
-            w.v(*fmt);
-            w.vs(args);
         }
         MirInst::Stringify { dest, src, tag } => {
             w.u8(I_STRINGIFY);
@@ -1202,6 +1241,7 @@ fn read_func(r: &mut Reader) -> Result<MirFunc, String> {
     f.invariant_loads = r.value_set()?;
     f.byte_loads = r.value_set()?;
     f.prefetch_loads = r.value_set()?;
+    f.region_allocs = r.value_set()?;
     f.steady_calls = r.value_set()?;
     f.bound_words = r.value_set()?;
     let nh = r.len()?;
@@ -1332,7 +1372,6 @@ fn read_inst(r: &mut Reader) -> Result<MirInst, String> {
             args: r.vs()?,
         },
         I_FREE_EARLY => MirInst::FreeEarly { dest: r.v()?, value: r.v()?, deep: r.u8()? != 0 },
-        I_FORMAT => MirInst::Format { dest: r.v()?, fmt: r.v()?, args: r.vs()? },
         I_STRINGIFY => MirInst::Stringify { dest: r.v()?, src: r.v()?, tag: Some(r.u32()?).filter(|&t| t != u32::MAX) },
         I_STR_EQ => {
             let (dest, lhs, rhs, bits) = (r.v()?, r.v()?, r.v()?, r.u8()?);
@@ -1542,11 +1581,24 @@ mod tests {
     /// 20) is refused: its constant `kinds` words mean otherwise. So is
     /// format 23, whose calls and returns have no words past the second,
     /// format 25, which lists the maybe-object words in a value set, and
-    /// format 26, which has no element unique.
+    /// format 26, which has no element unique, and formats 31 and 32,
+    /// which lack the joint region and format-rendering contract.
     #[test]
     fn a_section_of_an_older_format_is_refused() {
         let b = body();
-        for format in [FORMAT_UNSCOPED, FORMAT_SCOPED, FORMAT_PINS, FORMAT_EXTERN, FORMAT_STRUCTS, common::MIR_SECTION_ROOTLESS_FORMAT, common::MIR_SECTION_WIDE_LANES_FORMAT, common::MIR_SECTION_MAYBE_OBJ_FORMAT, common::MIR_SECTION_COW_INDEX_FORMAT] {
+        for format in [
+            FORMAT_UNSCOPED,
+            FORMAT_SCOPED,
+            FORMAT_PINS,
+            FORMAT_EXTERN,
+            FORMAT_STRUCTS,
+            common::MIR_SECTION_ROOTLESS_FORMAT,
+            common::MIR_SECTION_WIDE_LANES_FORMAT,
+            common::MIR_SECTION_MAYBE_OBJ_FORMAT,
+            common::MIR_SECTION_COW_INDEX_FORMAT,
+            common::MIR_SECTION_UNSIGNED_CMP_FORMAT,
+            common::MIR_SECTION_NO_FORMAT_OP_FORMAT,
+        ] {
             let old = encode_as(std::slice::from_ref(&b), &HashMap::from([(b.name.clone(), 42)]), &scopes(), format);
             assert!(decode(&old).is_err(), "format {format}");
         }

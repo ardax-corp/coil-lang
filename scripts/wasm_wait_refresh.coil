@@ -1,0 +1,102 @@
+// Only the blocked task and its generator own their respective Items.
+// The active closure keeps its own Item and probes unrelated garbage.
+use task::{scope, Scope, Channel};
+use gc::{collect, weak, upgrade, Weak};
+use io::sync::println;
+use string::format;
+
+shared class Item {
+    pub n: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+}
+
+#[inline(never)]
+fn expired(int n) -> Weak<Item> {
+    let item = new Item(n, 2, 3, 4, 5);
+    return weak(item);
+}
+
+#[inline(never)]
+fn read(Weak<Item> w) -> int {
+    return match upgrade(w) {
+        Some(v) => v.n,
+        None => 0,
+    };
+}
+
+fn take(Channel<int> ch) -> int {
+    return match ch.recv() {
+        Result::Ok(v) => v,
+        Result::Err(_) => -1,
+    };
+}
+
+gen fn waits(Channel<int> ch) -> coroutine<int, unit, int> {
+    let p = new Item(40, 2, 3, 4, 5);
+    let w = weak(p);
+    yield take(ch) + read(w);
+    let fresh = new Item(6, 2, 3, 4, 5);
+    let last = weak(fresh);
+    return take(ch) + p.n + read(w) + fresh.n + read(last);
+}
+
+fn main() {
+    let ch: Channel<int> = task::channel(1);
+    let total = scope(fn (Scope s) use (ch) {
+        let active = new Item(11, 2, 3, 4, 5);
+        let live = weak(active);
+        // No child is parked yet. Neither observation may permit a sweep.
+        let early = expired(17);
+        let a0 = collect();
+        let a1 = collect();
+        let t = s.spawn(fn () use (ch) {
+            let q = new Item(30, 2, 3, 4, 5);
+            let w = weak(q);
+            let g = waits(ch);
+            let a = (resume g).expect_yield();
+            let b = (resume g).expect_return();
+            a * 10000 + b * 100 + q.n + read(w)
+        });
+        // The child is now runnable but has not entered its body.
+        let a2 = collect();
+        let _ = println(format("%i %i %i %i", a0, a1, a2, read(early)));
+        task::yield_now();
+        let d = expired(23);
+        let first = if collect() > 0 {
+            1
+        } else {
+            0
+        };
+        let _ = println(format("%i %i %i %i", first, read(d), read(live), read(early)));
+        let _ = ch.send(2);
+        // The wake withdrew both parked records. Refuse until the next wait.
+        let pending = expired(19);
+        let refused = collect();
+        let _ = println(format("%i %i", refused, read(pending)));
+        task::yield_now();
+        let later = new Item(7, 2, 3, 4, 5);
+        let later_live = weak(later);
+        let e = expired(27);
+        let second = if collect() > 0 {
+            1
+        } else {
+            0
+        };
+        let _ = println(
+            format("%i %i %i", second, read(e), active.n + read(live) + later.n + read(later_live)),
+        );
+        let _ = ch.send(3);
+        match t.join() {
+            Result::Ok(n) => n,
+            Result::Err(_) => -1,
+        }
+    });
+    let result = match total {
+        Result::Ok(n) => n,
+        Result::Err(_) => -2,
+    };
+    let _ = println(result.show());
+}

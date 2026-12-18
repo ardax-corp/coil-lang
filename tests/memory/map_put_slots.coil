@@ -1,0 +1,49 @@
+use collections::map::HashMap;
+use gc::collect;
+use string::format;
+use tests::assert;
+
+class Item {
+    pub id: int,
+}
+
+test("equal keys replace only the value and a reused cell owns a new slot") {
+    let m: HashMap<string, Item> = HashMap::with_capacity(16);
+    let first = new Item(11);
+    let second = new Item(22);
+    let k = format("key%i", 7);
+    assert!(m.insert(k, first));
+    assert!(!m.insert("key7", first));
+    assert!(m.or_insert("key7", second).id == 11);
+    let copy = m;
+    assert!(!m.insert("key7", second));
+    assert!(m.len() == 1 && m.keys.len() == 1);
+    assert!(m.vals[0].id == 22 && copy.vals[0].id == 11);
+    assert!(m.remove(k));
+    assert!(m.or_insert("key7", first).id == 11);
+    collect();
+    assert!(m.len() == 1 && m.keys.len() == 2);
+    assert!(m.keys[0] == k && m.keys[1] == k);
+    assert!(m.vals[0].id == 22 && m.vals[1].id == 11);
+    m.clear();
+    collect();
+    assert!(copy.len() == 1 && copy.vals[0].id == 11);
+}
+
+test("a key and its value each keep a reference when they alias") {
+    let m: HashMap<string, string> = HashMap::new();
+    let i = 0;
+    while i < 96 {
+        let k = format("name%i", i);
+        assert!(m.insert(k, k));
+        i += 1;
+    }
+    collect();
+    assert!(!m.insert("name5", "different"));
+    assert!(m.remove("name6") && m.insert("name6", "again"));
+    collect();
+    assert!(m.len() == 96 && m.keys[5] == "name5");
+    assert!(m.get_or("name5", "") == "different");
+    assert!(m.get_or("name6", "") == "again");
+    assert!(m.get_or("name95", "") == "name95");
+}

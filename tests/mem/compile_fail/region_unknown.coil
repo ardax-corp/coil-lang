@@ -1,0 +1,7 @@
+// @expected E0416 — a region names a strategy the compiler knows.
+fn main() {
+    #[memory(Tracing)]
+    region {
+        let _ = [1, 2];
+    }
+}

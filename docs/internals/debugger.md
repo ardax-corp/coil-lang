@@ -28,6 +28,7 @@ coil-debug --root ../coil-stdlib/src examples/fib.coil -x cmds.txt --batch
 | `--allow-exit` / `--allow-ffi-exec` / `--allow-dload STEM` | Host grants at typecheck (same as `coil compile` / `coil dissect`) |
 | `--ffi-search-path DIR` | Extra FFI lookup directory (not a grant) |
 | `--root DIR` | Extra `use`/`mod` search directory |
+| `--memory rc\|arena\|gc\|none` | Memory strategy the program is compiled for (the same as `#[memory(...)]` on its `fn main`, if it has one); a DAP launch may set `memory` too |
 
 Host grants are CLI / DAP-launch only. Ungranted
 gated calls fail typecheck (`E0406`–`E0411`). The compiled in-memory program is
@@ -53,6 +54,7 @@ are not shipped in this repository.
 | `allowExit` / `allowExec` / `allowFfiExec` / `allowRead` / `allowWrite` / `allowNet` / `allowEnv` / `allowAll` | Optional; OR with CLI `--allow-*` |
 | `allowDload` | Optional string array of dload stems |
 | `ffiSearchPath` | Optional string array of FFI lookup dirs |
+| `memory` | Optional memory strategy (`rc`, `arena`, `gc`, `none`), as `--memory` |
 
 **Supported (v1):** breakpoints (line + function), continue, step in/over/out,
 stack trace, locals, `stopOnEntry`, host grants. A panic is a `stopped` event
@@ -88,6 +90,7 @@ source you wrote.
 | `break` / `b` `<fn\|file:line\|line> [if <name\|$N> <op> <value>]` | Set breakpoint (function FQN or source line). With `if`, stop only when the condition holds: `op` is `==` `!=` `<` `<=` `>` `>=`, `value` an integer or `true` / `false`, compared with the local's slot as an integer |
 | `delete` / `d` `[n]` | Clear one / all breakpoints |
 | `info break` / `info registers` / `info locals` | List breakpoints, op number and depth, or named locals |
+| `info memory` / `info mem` | The selected strategy (for example `Batch (--memory batch, policy Arena)`), its live objects and bytes (by kind, and by what frees them: a count, the tracing collector, or nothing), the collections run and the regions open (`machine::debug::memory_view`) |
 | `run` / `r` | Start or restart from prologue |
 | `continue` / `c` | Resume until next stop |
 | `stepi` / `si` | One MIR op |

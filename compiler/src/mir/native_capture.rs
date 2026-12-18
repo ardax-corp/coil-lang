@@ -30,6 +30,22 @@ struct Capture {
 
 thread_local! {
     static NATIVE_CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) };
+    /// The memory strategy [`take_native_capture`] finishes bodies for
+    /// ([`set_native_memory`]).
+    static NATIVE_MEMORY: std::cell::Cell<common::MemoryStrategy> = const { std::cell::Cell::new(common::MemoryStrategy::Counting) };
+}
+
+/// The memory strategy the program's bodies are compiled for (`--memory`):
+/// its capabilities decide whether [`take_native_capture`] inserts count
+/// operations and reuse. Compile-time evaluation ([`peek_native_capture`])
+/// always counts, as the compiler's own heap does.
+pub fn set_native_memory(memory: common::MemoryStrategy) {
+    NATIVE_MEMORY.with(|m| m.set(memory));
+}
+
+/// The strategy [`set_native_memory`] set on this thread.
+pub fn native_memory() -> common::MemoryStrategy {
+    NATIVE_MEMORY.with(std::cell::Cell::get)
 }
 
 /// Start capturing for a backend that optimizes (drops an earlier capture).
@@ -49,10 +65,17 @@ pub fn start_raw_capture() {
 /// (a macro's expansion program) has bodies and labels of its own, which
 /// the outer program's capture must not take.
 pub fn without_native_capture<R>(f: impl FnOnce() -> R) -> R {
-    let saved = NATIVE_CAPTURE.with(|c| c.borrow_mut().take());
-    let out = f();
-    NATIVE_CAPTURE.with(|c| *c.borrow_mut() = saved);
-    out
+    // A nested compiler (for example a user macro) chooses its own
+    // strategy. Restore both parts of the parent even on unwind.
+    struct Restore(Option<Capture>, common::MemoryStrategy);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NATIVE_CAPTURE.with(|c| *c.borrow_mut() = self.0.take());
+            set_native_memory(self.1);
+        }
+    }
+    let _restore = Restore(NATIVE_CAPTURE.with(|c| c.borrow_mut().take()), native_memory());
+    f()
 }
 
 /// Any capture is open: the compile hands its bodies over.
@@ -63,7 +86,7 @@ pub(crate) fn capture_open() -> bool {
 /// End the capture and return its bodies.
 pub fn take_native_capture() -> Vec<NativeBody> {
     let (bodies, raw) = NATIVE_CAPTURE.with(|c| c.borrow_mut().take()).map(|c| (c.bodies, c.raw)).unwrap_or_default();
-    finished(bodies, raw)
+    finished(bodies, raw, native_memory())
 }
 
 /// The bodies captured so far, as [`take_native_capture`] would return
@@ -71,13 +94,15 @@ pub fn take_native_capture() -> Vec<NativeBody> {
 /// middle of a compile.
 pub fn peek_native_capture() -> Vec<NativeBody> {
     let (bodies, raw) = NATIVE_CAPTURE.with(|c| c.borrow().as_ref().map(|c| (c.bodies.clone(), c.raw))).unwrap_or_default();
-    finished(bodies, raw)
+    finished(bodies, raw, common::MemoryStrategy::Counting)
 }
 
 /// `bodies` as an engine runs them. A raw capture keeps every call's
 /// one-word result object; an optimized one passes and returns small
-/// objects of immediates in registers ([`super::wide_ret`]).
-fn finished(mut bodies: Vec<NativeBody>, raw: bool) -> Vec<NativeBody> {
+/// objects of immediates in registers ([`super::wide_ret`]). A `memory`
+/// strategy that keeps no counts gets no count operations, and one that
+/// counts only some objects no reuse.
+fn finished(mut bodies: Vec<NativeBody>, raw: bool, memory: common::MemoryStrategy) -> Vec<NativeBody> {
     if !raw {
         super::wide_ret::wide_call_twins(&mut bodies);
         super::generator_protocol::specialize(&mut bodies);
@@ -85,8 +110,11 @@ fn finished(mut bodies: Vec<NativeBody>, raw: bool) -> Vec<NativeBody> {
     super::native_expand::apply_all(bodies.iter_mut().map(|b| &mut b.mir));
     // Frames own their words (reference counts plan step 4); a tail call
     // enters its callee's twin that owns its parameters.
-    let owning = super::rc_insert::owning_tail_twins(&mut bodies);
-    super::rc_insert::insert_rc_all(bodies.iter_mut().map(|b| (b.entry, &mut b.mir)), &owning);
+    let policy = crate::bootstrap_memory_capabilities(memory);
+    if policy.counts {
+        let owning = super::rc_insert::owning_tail_twins(&mut bodies);
+        super::rc_insert::insert_rc_all(bodies.iter_mut().map(|b| (b.entry, &mut b.mir)), &owning);
+    }
     // Read by the count insertion only, and not in the archive: a cleanup
     // pad's too.
     for body in &mut bodies {
@@ -96,8 +124,9 @@ fn finished(mut bodies: Vec<NativeBody>, raw: bool) -> Vec<NativeBody> {
             f = g.cleanup.as_deref_mut();
         }
     }
-    // A dead enum's slot goes to the enum built next to its death.
-    for body in &mut bodies {
+    // A dead enum's slot goes to the enum built next to its death, when
+    // every object is counted (an arena reuses nothing).
+    for body in bodies.iter_mut().filter(|_| policy.counts_all) {
         super::rc_reuse::insert_reuse(&mut body.mir);
     }
     for body in &bodies {
@@ -107,6 +136,13 @@ fn finished(mut bodies: Vec<NativeBody>, raw: bool) -> Vec<NativeBody> {
         super::specialize::check_expanded(&body.mir);
     }
     bodies
+}
+
+/// `bodies` as lowered, finished for `memory` as [`take_native_capture`]
+/// finishes an optimized capture's, without the MIR passes: what the
+/// `#[no_alloc]` check reads, the same at every optimization level.
+pub(crate) fn finish_for_check(bodies: Vec<NativeBody>, memory: common::MemoryStrategy) -> Vec<NativeBody> {
+    finished(bodies, false, memory)
 }
 
 /// A raw capture for compile-time evaluation, closed when this drops, so a
@@ -125,10 +161,12 @@ impl ComptimeCapture {
         Self { owner }
     }
 
-    /// End the capture and return its bodies.
+    /// End the capture and return its bodies, counted: compile-time
+    /// evaluation runs on the compiler's heap, which counts.
     pub fn take(mut self) -> Vec<NativeBody> {
         self.owner = false;
-        take_native_capture()
+        let (bodies, raw) = NATIVE_CAPTURE.with(|c| c.borrow_mut().take()).map(|c| (c.bodies, c.raw)).unwrap_or_default();
+        finished(bodies, raw, common::MemoryStrategy::Counting)
     }
 }
 
@@ -149,13 +187,12 @@ impl Drop for ComptimeCapture {
 /// takes the passes: its pad reads only the homes the body stores, and
 /// every pass keeps a `HomeStore` where it is, ahead of what may panic
 /// after it (#3201).
-pub fn capture_native_bodies<'a>(bodies: impl Iterator<Item = (&'a str, Option<Label>, &'a MirFunc)>, opts: &crate::opt::OptimizeOptions) {
+pub fn capture_native_bodies<'a>(bodies: impl Iterator<Item = (&'a str, Option<Label>, MirFunc)>, opts: &crate::opt::OptimizeOptions) {
     NATIVE_CAPTURE.with(|c| {
         if let Some(capture) = c.borrow_mut().as_mut() {
             let raw = capture.raw;
             let first = capture.bodies.len();
-            capture.bodies.extend(bodies.map(|(name, entry, mir)| {
-                let mut mir = mir.clone();
+            capture.bodies.extend(bodies.map(|(name, entry, mut mir)| {
                 super::specialize::check_lowered(&mir);
                 if !raw && optimizable(&mir) {
                     super::specialize::optimize_mir(&mut mir, opts);
@@ -213,7 +250,7 @@ fn hoist_across_calls(bodies: &mut [NativeBody]) {
             && insts.clone().any(|i| matches!(i, MirInst::Call { target, .. } if preserves.contains(target)))
             && optimizable(f)
         {
-            super::licm::licm_with_callees(f, true, &preserves);
+            super::licm::licm_with_callees(f, &preserves);
             super::specialize::check_after(f, "licm_with_callees");
         }
     }
@@ -414,5 +451,22 @@ pub fn replace_const_calls(results: &[(ConstCall, ConstResult)]) {
                 mir.blocks[blk].insts[i] = inst;
             }
         }
+    });
+}
+
+#[test]
+fn nested_capture_restores_the_outer_memory_strategy() {
+    use common::MemoryStrategy::{Counting, MarkSweep};
+    without_native_capture(|| {
+        set_native_memory(MarkSweep);
+        start_native_capture();
+        without_native_capture(|| {
+            assert!(!capture_open());
+            set_native_memory(Counting);
+            start_raw_capture();
+            assert!(capture_open());
+        });
+        assert!(capture_open());
+        assert_eq!(native_memory(), MarkSweep);
     });
 }

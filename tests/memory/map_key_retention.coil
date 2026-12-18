@@ -1,0 +1,112 @@
+// @skip memory-arena Regions defer drops.
+// @skip memory-gc Conservative roots may defer drops.
+use collections::map::HashMap;
+use gc::collect;
+use tests::assert;
+
+static let drops: int = 0;
+
+static let total: int = 0;
+
+static let valid: bool = true;
+
+class Owner {
+    pub id: int,
+}
+
+impl Owner {
+    fn drop() {
+        if self.id < 0 {
+            return;
+        }
+        drops += 1;
+        total += self.id;
+    }
+}
+
+// An ordinary scope exit drains pending releases before each observation.
+// The sentinel has no key identity and does not contribute to either total.
+#[inline(never)]
+fn boundary() {
+    let token = new Owner(-1);
+    valid = valid && token.id == -1;
+}
+
+enum Key {
+    Plain(int),
+    Held(Owner),
+}
+
+fn id(Key k) -> int {
+    return match k {
+        Key::Plain(i) => i,
+        Key::Held(o) => o.id,
+    };
+}
+
+impl Eq for Key {
+    pub fn eq(Key a, Key b) -> bool {
+        return id(a) == id(b);
+    }
+}
+
+impl Hash for Key {
+    pub fn hash(Key k) -> int {
+        return id(k);
+    }
+}
+
+#[inline(never)]
+fn build() -> HashMap<Key, int> {
+    let m: HashMap<Key, int> = HashMap::new();
+    let i = 0;
+    while i < 18 {
+        if i % 2 == 0 {
+            m.insert(Key::Held(new Owner(i)), i);
+        } else {
+            m.insert(Key::Plain(i), i);
+        }
+        i += 1;
+    }
+    return m;
+}
+
+#[inline(never)]
+fn compact() -> HashMap<Key, int> {
+    let m = build();
+    let i = 0;
+    while i < 9 {
+        valid = valid && m.remove(Key::Plain(i));
+        i += 1;
+    }
+    boundary();
+    collect();
+    valid = valid && (m.len() == 9 && drops == 0);
+    valid = valid && m.remove(Key::Plain(9));
+    return m;
+}
+
+#[inline(never)]
+fn verify_live() {
+    let m = compact();
+    let i = 9;
+    boundary();
+    collect();
+    valid = valid && (m.len() == 8 && drops == 5 && total == 20);
+    while i < 17 {
+        i += 1;
+        valid = valid && ((m.get(Key::Plain(i)) ?? -1) == i);
+    }
+    m.clear();
+    valid = valid && m.is_empty();
+}
+
+test("mixed map keys retain tombstoned owners until compaction") {
+    drops = 0;
+    valid = true;
+    total = 0;
+    verify_live();
+    boundary();
+    collect();
+    assert!(valid && drops == 9 && total == 72);
+}

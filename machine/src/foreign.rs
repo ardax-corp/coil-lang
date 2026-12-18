@@ -121,6 +121,8 @@ fn start() -> Option<Box<Foreign>> {
     let mut rt = Runtime::new();
     rt.natives = natives;
     rt.heap.owned_mut().set_class_word_kinds(Arc::clone(&program.class_word_kinds));
+    rt.heap.owned_mut().set_memory(program.memory);
+    rt.heap.owned_mut().set_memory_options(program.memory_options);
     crate::collect::swap_static_word_kinds(Arc::clone(&program.static_word_kinds));
     rt.live_threads = live_threads;
     rt.worker_cap = crate::thread::WorkerCap::from_count(reactor.worker_count());
@@ -141,6 +143,7 @@ fn start() -> Option<Box<Foreign>> {
     }
     rt.program_strings = Arc::clone(&program.strings);
     rt.program_string_cache = vec![Value::default(); program.strings.len()];
+    rt.heap.owned_mut().set_strategy(&native);
     rt.native = Some(Box::new(crate::native::NativeTable::new(Arc::clone(&native))));
     rt.statics = vec![Value::default(); program.static_slot_count as usize];
     for (i, arg) in statics.into_iter().enumerate().take(rt.statics.len()) {

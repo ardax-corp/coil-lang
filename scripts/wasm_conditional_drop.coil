@@ -1,0 +1,55 @@
+// Exercise both arms and read the second receiver field only on one arm.
+use gc::{collect, heap_bytes};
+use io::sync::println;
+use string::format;
+
+static let positive: int = 0;
+
+static let other: int = 0;
+
+static let sum: int = 0;
+
+shared class Invoice {
+    pub amount: int,
+    pub code: int,
+}
+
+impl Invoice {
+    fn drop() {
+        if self.amount > 0 {
+            positive += 1;
+            sum += self.code;
+        } else {
+            other += 1;
+        }
+    }
+}
+
+#[inline(never)]
+fn batch() {
+    let items: Vec<Invoice> = [];
+    for i in 0..32 {
+        items.push(new Invoice(i, i));
+    }
+    if items[31].code != 31 {
+        panic "owner";
+    }
+}
+
+fn main() {
+    let held = new Invoice(5, 99);
+    let warm = 0;
+    for i in 0..128 {
+        batch();
+        collect();
+        if i == 63 {
+            warm = heap_bytes();
+        }
+    }
+    collect();
+    let end = heap_bytes();
+    if held.code != 99 || end != warm {
+        panic "lifetime";
+    }
+    let _ = println(format("%i %i %i", positive, other, sum));
+}

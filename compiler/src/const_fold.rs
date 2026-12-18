@@ -305,9 +305,42 @@ fn lift_startup_const<'a>(node: &mut Output<'a>, env: &mut HashMap<String, Const
     *node.1 = lifted;
 }
 
+/// Fold a build-time table row with the compiler's ordinary module-level
+/// constant evaluator. Accept only distinct scalar constants, with no
+/// startup slots, duplicate bindings or executable items.
+pub fn bootstrap_int_constant(source: &str, inputs: &[(&str, i64)], output: &str) -> Option<i64> {
+    let mut ast = parser::Pratt::default().parse(source).ok()?;
+    let Expression::Program(items) = ast.1.as_mut() else { return None };
+    let mut env: HashMap<_, _> = inputs.iter().map(|&(k, v)| (k.to_owned(), ConstValue::Int(v))).collect();
+    if env.len() != inputs.len() || env.contains_key(output) {
+        return None;
+    }
+    for item in items {
+        let before = env.len();
+        lift_startup_const(item, &mut env);
+        if env.len() != before + 1 {
+            return None;
+        }
+    }
+    match env.get(output)? {
+        ConstValue::Int(n) => Some(*n),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_int_constant_requires_distinct_foldable_bindings() {
+        let fold = |src| bootstrap_int_constant(src, &[("INPUT", 3)], "PLAN");
+        assert_eq!(fold("const X = INPUT & 1; const PLAN = X + 2;"), Some(3));
+        assert_eq!(fold("const PLAN = UNKNOWN;"), None);
+        assert_eq!(fold("const INPUT = 0; const PLAN = INPUT;"), None);
+        assert_eq!(fold("const PLAN = 1; const PLAN = 2;"), None);
+        assert_eq!(fold("const PLAN = 1; fn main() {}"), None);
+    }
     use parser::ast::Expression;
 
     /// Each top-level `const` that folds stays one; the rest become

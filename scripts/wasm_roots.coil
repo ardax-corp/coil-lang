@@ -1,0 +1,60 @@
+// The five-field shape uses the allocation helper in both engines.
+// Print nested sweep progress, direct sweep progress, two weak upgrades,
+// a live local and a static reachable only through the runtime snapshot.
+use gc::{collect, weak, upgrade, Weak};
+use io::sync::println;
+use string::format;
+
+shared class Item {
+    pub n: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+}
+
+#[inline(never)]
+fn expired(int n) -> Weak<Item> {
+    let item = new Item(n, 2, 3, 4, 5);
+    return weak(item);
+}
+
+#[inline(never)]
+fn read(Weak<Item> w) -> int {
+    return match upgrade(w) {
+        Some(v) => v.n,
+        None => 0,
+    };
+}
+
+static let saved: Option<Item> = None;
+
+#[inline(never)]
+fn nested() -> int {
+    saved = Some(new Item(37, 2, 3, 4, 5));
+    return if collect() > 0 { 1 } else { 0 };
+}
+
+static let entered: bool = false;
+
+#[inline(never)]
+fn main() {
+    // The entry id alone cannot prove there is no caller.
+    if entered {
+        if collect() != 0 {
+            panic "nested main collected";
+        }
+        return;
+    }
+    entered = true;
+    let kept = new Item(11, 2, 3, 4, 5);
+    let live = weak(kept);
+    let dead = expired(23);
+    main();
+    let first = nested();
+    let later = expired(29);
+    let freed = if collect() > 0 { 1 } else { 0 };
+    if read(later) != 0 && freed != 0 { panic "second sweep missed garbage"; }
+    let held = match saved { Some(v) => v.n, None => 0, };
+    let _ = println(format("%i %i %i %i %i %i", first, freed, read(live), read(dead), kept.n, held));
+}

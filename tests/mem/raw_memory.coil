@@ -1,0 +1,80 @@
+// `mem::raw` (memory strategies, step 1): loads, stores and atomics through
+// an address held as an `int`, on memory from the C library. Native code
+// lowers each to its instruction; the interpreter calls the runtime's forms.
+// Both must read back what was written.
+// @needs ffi
+// @flags --allow-memory --allow-libc
+use tests::assert;
+use mem::raw::{load8, load16, load32, load64, store8, store16, store32, store64, cas64, fetch_add64, copy};
+
+extern "c" {
+    fn malloc(int n) -> int;
+    fn free(int p);
+}
+
+test("a word reads back at every width") {
+    let p = malloc(32);
+    store64(p, -2);
+    assert!(load64(p) == -2);
+    assert!(load8(p) == 255 - 1);
+    assert!(load16(p) == 65535 - 1);
+    assert!(load32(p) == 4294967295 - 1);
+    free(p);
+}
+
+test("narrow stores write only their bytes") {
+    let p = malloc(16);
+    store64(p, 0);
+    store8(p, 74565);
+    store16(p + 1, 26505);
+    store32(p + 4, 2864434397);
+    assert!(load8(p) == 69);
+    assert!(load16(p + 1) == 26505);
+    assert!(load32(p + 4) == 2864434397);
+    assert!(load8(p + 3) == 0);
+    free(p);
+}
+
+test("compare-and-swap and add return the word before") {
+    let p = malloc(16);
+    store64(p, 0);
+    assert!(cas64(p, 1, 5) == 0);
+    assert!(load64(p) == 0);
+    assert!(cas64(p, 0, 5) == 0);
+    assert!(load64(p) == 5);
+    assert!(fetch_add64(p, 3) == 5);
+    assert!(fetch_add64(p, -10) == 8);
+    assert!(load64(p) == -2);
+    free(p);
+}
+
+test("copy moves bytes, overlapping ranges too") {
+    let p = malloc(32);
+    let i = 0;
+    while i < 16 {
+        store8(p + i, i);
+        i += 1;
+    }
+    copy(p + 16, p, 16);
+    assert!(load8(p + 31) == 15);
+    copy(p + 1, p, 8);
+    assert!(load8(p + 1) == 0 && load8(p + 8) == 7);
+    copy(p, p, 0);
+    free(p);
+}
+
+fn bump(int counter, int n) {
+    let i = 0;
+    while i < n {
+        let _ = fetch_add64(counter, 1);
+        i += 1;
+    }
+}
+
+test("a counter in a loop, as a strategy's count update") {
+    let p = malloc(8);
+    store64(p, 0);
+    bump(p, 1000);
+    assert!(load64(p) == 1000);
+    free(p);
+}

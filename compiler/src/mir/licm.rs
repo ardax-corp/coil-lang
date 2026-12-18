@@ -22,16 +22,14 @@ use super::func::{const_i64, MirFunc};
 use super::inst::{BlockId, MirBinOp, MirInst, Terminator, ValueId};
 use super::ty::MirTy;
 
-/// Hoist loop-invariant instructions. Returns how many moved. `dense`: a
-/// literal and a heap value may move too; with `false` a literal stays where it is
-/// an immediate operand, and every heap word stays in place.
-pub fn licm(func: &mut MirFunc, dense: bool) -> usize {
-    licm_with_callees(func, dense, &HashSet::new())
+/// Hoist loop-invariant instructions. Returns how many moved.
+pub fn licm(func: &mut MirFunc) -> usize {
+    licm_with_callees(func, &HashSet::new())
 }
 
 /// Calls in `preserve_fields` can still write elements, change lengths
 /// and perform effects. Only the field loads may cross them.
-pub(super) fn licm_with_callees(func: &mut MirFunc, dense: bool, preserve_fields: &HashSet<Label>) -> usize {
+pub(super) fn licm_with_callees(func: &mut MirFunc, preserve_fields: &HashSet<Label>) -> usize {
     let mut total = 0;
     for _ in 0..func.blocks.len().saturating_mul(4).max(4) {
         let loops = natural_loops(func);
@@ -42,7 +40,7 @@ pub(super) fn licm_with_callees(func: &mut MirFunc, dense: bool, preserve_fields
         let mut loops = loops;
         loops.sort_by_key(|lp| lp.blocks.len());
         for lp in loops {
-            progressed += hoist_loop(func, &lp, dense, preserve_fields);
+            progressed += hoist_loop(func, &lp, preserve_fields);
             if progressed > 0 {
                 break;
             }
@@ -111,10 +109,31 @@ pub(super) struct LoopInfo {
 }
 
 pub(super) fn natural_loops(func: &MirFunc) -> Vec<LoopInfo> {
-    let n = func.blocks.len();
-    if n == 0 {
-        return Vec::new();
+    loop_analysis(func).map_or_else(Vec::new, |a| a.loops)
+}
+
+/// Keep the CFG facts for callers that also need to reason about exits.
+/// A rewrite invalidates all three together.
+pub(super) struct LoopAnalysis {
+    pub loops: Vec<LoopInfo>,
+    pub preds: Vec<Vec<BlockId>>,
+    pub dom: Dominators,
+}
+
+pub(super) fn loop_analysis(func: &MirFunc) -> Option<LoopAnalysis> {
+    // Every cycle has at least one non-forward edge, even if block ids
+    // are not in traversal order. A backward edge alone proves nothing.
+    let possible = func.blocks.iter().any(|b| match b.term {
+        Some(Terminator::Jump { dest }) => dest <= b.id,
+        Some(Terminator::Br { taken, not_taken, .. } | Terminator::JumpIfMatch { taken, not_taken, .. }) => {
+            taken <= b.id || not_taken <= b.id
+        }
+        Some(Terminator::Return { .. } | Terminator::Unreachable) | None => false,
+    });
+    if !possible {
+        return None;
     }
+    let n = func.blocks.len();
     let preds = func.preds();
     let dom = Dominators::new(func, &preds);
     let mut by_header: Vec<HashSet<BlockId>> = vec![HashSet::new(); n];
@@ -122,7 +141,7 @@ pub(super) fn natural_loops(func: &MirFunc) -> Vec<LoopInfo> {
         let Some(term) = &b.term else {
             continue;
         };
-        for s in term.succs() {
+        for s in term.successors() {
             if s.index() >= n {
                 continue;
             }
@@ -137,7 +156,7 @@ pub(super) fn natural_loops(func: &MirFunc) -> Vec<LoopInfo> {
             }
         }
     }
-    by_header
+    let loops: Vec<_> = by_header
         .into_iter()
         .enumerate()
         .filter_map(|(i, blocks)| {
@@ -150,7 +169,8 @@ pub(super) fn natural_loops(func: &MirFunc) -> Vec<LoopInfo> {
                 })
             }
         })
-        .collect()
+        .collect();
+    (!loops.is_empty()).then_some(LoopAnalysis { loops, preds, dom })
 }
 
 #[cfg(test)]
@@ -338,12 +358,9 @@ impl Dominators {
 /// at a constant of the sign and steps away from zero (the sieve's
 /// `k = k + p` with `p` from 2 up).
 pub fn spin_headers(func: &MirFunc) -> HashSet<BlockId> {
-    let loops = natural_loops(func);
-    if loops.is_empty() {
+    let Some(LoopAnalysis { loops, preds, dom }) = loop_analysis(func) else {
         return HashSet::new();
-    }
-    let preds = func.preds();
-    let dom = Dominators::new(func, &preds);
+    };
     let defs = func.defs();
     let mut out = HashSet::new();
     for lp in &loops {
@@ -608,7 +625,7 @@ pub(super) fn every_iteration(func: &MirFunc, lp: &LoopInfo, body: BlockId) -> H
     every
 }
 
-fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, dense: bool, preserve_fields: &HashSet<Label>) -> usize {
+fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, preserve_fields: &HashSet<Label>) -> usize {
     let fx = loop_effects(func, lp, preserve_fields);
     let guard = guard_shape(func, lp);
     let every = guard.as_ref().map(|g| every_iteration(func, lp, g.body)).unwrap_or_default();
@@ -633,20 +650,6 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, dense: bool, preserve_fields: &
             invariant.insert(v);
         }
     }
-    // A literal stays in the loop (an immediate operand there); code
-    // that moves reads a copy of it.
-    let literals: std::collections::HashMap<ValueId, MirInst> = if dense {
-        std::collections::HashMap::new()
-    } else {
-        func.blocks
-            .iter()
-            .filter(|b| lp.blocks.contains(&b.id))
-            .flat_map(|b| &b.insts)
-            .filter(|i| matches!(i, MirInst::Const { .. }))
-            .map(|i| (i.dest(), i.clone()))
-            .collect()
-    };
-    invariant.extend(literals.keys().copied());
     // A compare or unary op on what the loop reads as is stays when only
     // branches test it: it fuses with them.
     let reads = invariant.clone();
@@ -676,7 +679,7 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, dense: bool, preserve_fields: &
                 if invariant.contains(&inst.dest()) {
                     continue;
                 }
-                let Some(motion) = motion(func, inst, &fx, &consts, dense) else {
+                let Some(motion) = motion(func, inst, &fx, &consts) else {
                     continue;
                 };
                 let ops = inst.operands();
@@ -695,7 +698,7 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, dense: bool, preserve_fields: &
                 // too: on the path that runs no iteration its φ reads `0`, which
                 // only code that reads any word safely (a length, a vector
                 // loop's range test) may read there.
-                let numeric = func.ty(inst.dest()).is_numeric() || dense && matches!(inst, MirInst::Index { dest, .. } if func.ty(*dest) == MirTy::HeapRef);
+                let numeric = func.ty(inst.dest()).is_numeric() || matches!(inst, MirInst::Index { dest, .. } if func.ty(*dest) == MirTy::HeapRef);
                 let place = match motion {
                     // In the header, ahead of anything observable: the loop
                     // computes it whenever it is entered.
@@ -753,25 +756,8 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, dense: bool, preserve_fields: &
         }
     }
     let n = free.len() + behind.len();
-    let mut copies: std::collections::HashMap<ValueId, ValueId> = std::collections::HashMap::new();
-    let mut lits = Vec::new();
-    for inst in free.iter_mut().chain(behind.iter_mut()) {
-        inst.rewrite_values(|v| {
-            let Some(lit) = literals.get(&v) else {
-                return v;
-            };
-            *copies.entry(v).or_insert_with(|| {
-                let fresh = ValueId(func.types.len() as u32);
-                func.types.push(func.types[v.index()]);
-                let mut lit = lit.clone();
-                *lit.dest_mut() = fresh;
-                lits.push(lit);
-                fresh
-            })
-        });
-    }
     // At the end: the preheader may itself define the operands.
-    func.block_mut(pre).insts.extend(lits.into_iter().chain(free));
+    func.block_mut(pre).insts.extend(free);
     if let (false, Some(guard)) = (behind.is_empty(), guard) {
         guard_hoisted(func, lp.header, pre, &guard, behind);
     }
@@ -923,17 +909,13 @@ pub(super) fn guard_hoisted(func: &mut MirFunc, header: BlockId, pre: BlockId, g
 }
 
 /// How `inst` may move out of a loop with effects `fx`, or `None` when it
-/// stays. `dense`: as [`licm`] takes it.
+/// stays.
 fn motion(
     func: &MirFunc,
     inst: &MirInst,
     fx: &LoopEffects,
     consts: &std::collections::HashMap<ValueId, i64>,
-    dense: bool,
 ) -> Option<Motion> {
-    if !dense && (func.ty(inst.dest()).is_heap_word() || matches!(inst, MirInst::Const { .. })) {
-        return None;
-    }
     let free = |ok: bool| ok.then_some(Motion::Free);
     match inst {
         MirInst::Phi { .. } => None,
@@ -990,11 +972,11 @@ fn motion(
             kind: super::inst::MirAllocKind::Array | super::inst::MirAllocKind::TUPLE,
             ..
         }
-        | MirInst::GcBarrier { .. } => free(dense && !fx.heap()),
+        | MirInst::GcBarrier { .. } => free(!fx.heap()),
         // A function value that captures and fills nothing is one shared
         // object per entry (#2251), the same on every pass.
-        MirInst::Alloc { kind: super::inst::MirAllocKind::Fn { mask: 0, .. }, elems, .. } if elems.is_empty() => free(dense),
-        MirInst::String { .. } | MirInst::CodePtr { .. } => free(dense),
+        MirInst::Alloc { kind: super::inst::MirAllocKind::Fn { mask: 0, .. }, elems, .. } if elems.is_empty() => Some(Motion::Free),
+        MirInst::String { .. } | MirInst::CodePtr { .. } => Some(Motion::Free),
         _ => None,
     }
 }
@@ -1246,7 +1228,7 @@ mod tests {
         assert_eq!(count_bin_in(&f, &before, MirBinOp::Div), 1);
         assert!(count_const_in(&f, &before) >= 1);
 
-        assert!(licm(&mut f, true) >= 1);
+        assert!(licm(&mut f) >= 1);
         f.verify().unwrap();
         let after = loop_blocks(&f);
         assert_eq!(
@@ -1287,7 +1269,7 @@ mod tests {
         b.set_ret_ty(MirTy::I64);
         b.ret(Some(i)).unwrap();
         let mut f = b.finish().unwrap();
-        licm(&mut f, true);
+        licm(&mut f);
         f.verify().unwrap();
         let lp = loop_blocks(&f);
         assert_eq!(count_bin_in(&f, &lp, MirBinOp::Mul), 1);
@@ -1322,7 +1304,7 @@ mod tests {
         b.set_ret_ty(MirTy::I64);
         b.ret(Some(i)).unwrap();
         let mut f = b.finish().unwrap();
-        licm(&mut f, true);
+        licm(&mut f);
         f.verify().unwrap();
         let lp = loop_blocks(&f);
         assert_eq!(count_bin_in(&f, &lp, MirBinOp::Pow), 0);
@@ -1355,7 +1337,7 @@ mod tests {
         b.set_ret_ty(MirTy::I64);
         b.ret(Some(n)).unwrap();
         let mut f = b.finish().unwrap();
-        licm(&mut f, true);
+        licm(&mut f);
         f.verify().unwrap();
         let header_cmps = f
             .block(header)
@@ -1408,7 +1390,7 @@ mod tests {
         b.set_ret_ty(MirTy::F64);
         b.ret(Some(s_out)).unwrap();
         let mut f = b.finish().unwrap();
-        assert!(licm(&mut f, true) >= 1);
+        assert!(licm(&mut f) >= 1);
         f.verify().unwrap();
         let after = loop_blocks(&f);
         assert_eq!(
@@ -1459,7 +1441,7 @@ mod tests {
             .iter()
             .flat_map(|bl| bl.insts.iter())
             .any(MirInst::is_effect_barrier));
-        licm(&mut f, true);
+        licm(&mut f);
         f.verify().unwrap();
         let after = loop_blocks(&f);
         assert_eq!(
@@ -1517,7 +1499,7 @@ bb3:
     fn pure_call_moves_behind_a_copy_of_the_loop_test() {
         let mut f = counted("v0: i64, v1: i64", "    v6 = call.i64 7 v1");
         f.pure_calls.insert(ValueId(6));
-        assert!(licm(&mut f, false) >= 1);
+        assert!(licm(&mut f) >= 1);
         f.verify().unwrap();
         let is_call = |i: &MirInst| matches!(i, MirInst::Call { .. });
         assert_eq!(in_loop(&f, is_call), 0, "the pure call leaves the loop");
@@ -1543,7 +1525,7 @@ bb3:
         let body = f.blocks.iter_mut().find(|b| b.id == BlockId(2)).expect("the loop body");
         body.insts.insert(1, MirInst::HomeStore { dest: token, home: 0, value: ValueId(10) });
         f.cleanup = Some(Box::new(f.clone()));
-        licm(&mut f, false);
+        licm(&mut f);
         f.verify().unwrap();
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::Call { .. })), 1, "the call stays in the loop: {f}");
     }
@@ -1554,7 +1536,7 @@ bb3:
         // words has no place behind it.
         let mut f = counted("v0: i64, v1: i64", "    v6, v16 = call.i64 7 v1\n    v17 = iadd v6, v16\n    v18 = storestatic 0, v17");
         f.pure_calls.insert(ValueId(6));
-        licm(&mut f, true);
+        licm(&mut f);
         f.verify().and_then(|()| f.verify_dominance()).unwrap_or_else(|e| panic!("{e}\n{f}"));
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::Call { .. })), 1, "{f}");
     }
@@ -1562,7 +1544,7 @@ bb3:
     #[test]
     fn impure_call_stays() {
         let mut f = counted("v0: i64, v1: i64", "    v6 = call.i64 7 v1");
-        licm(&mut f, false);
+        licm(&mut f);
         f.verify().unwrap();
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::Call { .. })), 1);
     }
@@ -1570,7 +1552,7 @@ bb3:
     #[test]
     fn trapping_int_chain_moves_behind_the_loop_test() {
         let mut f = counted("v0: i64, v1: i64", "    v10 = iconst.i64 3\n    v11 = imul v1, v10\n    v6 = iadd v11, v3");
-        assert!(licm(&mut f, true) >= 1);
+        assert!(licm(&mut f) >= 1);
         f.verify().unwrap();
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::Bin { op: MirBinOp::Mul, .. })), 0);
         // The sum's own add and the step stay.
@@ -1605,7 +1587,7 @@ bb5:
 }
 "#;
         let mut f = crate::mir::parse_func(src).expect(src);
-        licm(&mut f, true);
+        licm(&mut f);
         f.verify().unwrap();
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::Bin { op: MirBinOp::Mul, .. })), 1);
     }
@@ -1613,7 +1595,7 @@ bb5:
     #[test]
     fn checked_index_moves_only_behind_the_loop_test() {
         let mut f = counted("v0: i64, v1: heapref", "    v6 = index v1, v3");
-        assert!(licm(&mut f, true) >= 1);
+        assert!(licm(&mut f) >= 1);
         f.verify().unwrap();
         let is_index = |i: &MirInst| matches!(i, MirInst::Index { .. });
         assert_eq!(in_loop(&f, is_index), 0);
@@ -1627,7 +1609,7 @@ bb5:
             "v0: i64, v1: heapref",
             "    v12 = arraylen v1\n    v13 = index v1, v3\n    v14 = arraypush v1, v13\n    v6 = iadd v12, v13",
         );
-        licm(&mut f, true);
+        licm(&mut f);
         f.verify().unwrap();
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::ArrayLen { .. })), 1);
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::Index { .. })), 1);
@@ -1636,7 +1618,7 @@ bb5:
     #[test]
     fn length_moves_past_element_stores() {
         let mut f = counted("v0: i64, v1: heapref", "    v6 = arraylen v1\n    v12 = storeindex v1, v4, v3");
-        assert!(licm(&mut f, false) >= 1);
+        assert!(licm(&mut f) >= 1);
         f.verify().unwrap();
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::ArrayLen { .. })), 0);
     }
@@ -1647,7 +1629,7 @@ bb5:
             "v0: i64, v1: heapref, v10: heapref",
             "    v6 = productload v10, 0\n    v12 = storeindex v1, v4, v3",
         );
-        assert!(licm(&mut f, true) >= 1);
+        assert!(licm(&mut f) >= 1);
         f.verify().unwrap();
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::ProductLoad { .. })), 0);
     }
@@ -1659,7 +1641,7 @@ bb5:
             "v0: i64, v1: heapref, v10: heapref",
             "    v6 = productload v10, 0\n    v12 = heapsetfield.slot v1, v4, 0",
         );
-        licm(&mut f, true);
+        licm(&mut f);
         f.verify().unwrap();
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::ProductLoad { .. })), 1);
     }
@@ -1682,7 +1664,7 @@ bb5:
             let leaf = parse_func(&format!("func @leaf(v0: heapref, v1: i64) -> i64 {{\nbb0:\n    v2 = {op}\n    return v2\n}}\n")).unwrap();
             start_native_capture();
             capture_native_bodies(
-                [("f", Some(Label(6)), &caller), ("wrap", Some(Label(7)), &wrapper), ("leaf", Some(Label(8)), &leaf)].into_iter(),
+                [("f", Some(Label(6)), caller.clone()), ("wrap", Some(Label(7)), wrapper.clone()), ("leaf", Some(Label(8)), leaf)].into_iter(),
                 &Default::default(),
             );
             let bodies = take_native_capture();
@@ -1700,7 +1682,7 @@ bb5:
             "    v6 = productload v10, 0\n    v12 = heapsetfield.slot v1, v4, 0",
         );
         f.invariant_loads.insert(ValueId(6));
-        assert!(licm(&mut f, true) >= 1);
+        assert!(licm(&mut f) >= 1);
         f.verify().unwrap();
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::ProductLoad { .. })), 0);
     }
@@ -1711,7 +1693,7 @@ bb5:
             "v0: i64, v1: heapref, v10: heapref",
             "    v6 = index v1, v3\n    v12 = heapsetfield.slot v10, v4, 0",
         );
-        assert!(licm(&mut f, true) >= 1);
+        assert!(licm(&mut f) >= 1);
         f.verify().unwrap();
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::Index { .. })), 0);
         // `v10` may be `v1`.
@@ -1719,7 +1701,7 @@ bb5:
             "v0: i64, v1: heapref, v10: heapref",
             "    v6 = index v1, v3\n    v12 = storeindex v10, v4, v3",
         );
-        licm(&mut f, true);
+        licm(&mut f);
         f.verify().unwrap();
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::Index { .. })), 1);
     }
@@ -1740,11 +1722,11 @@ bb5:
             f
         };
         let mut f = row("    v12 = storeindex.num v11, v4, v6");
-        assert!(licm(&mut f, true) >= 1);
+        assert!(licm(&mut f) >= 1);
         f.verify().unwrap();
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::Index { array, .. } if *array == ValueId(1))), 0, "{f}");
         let mut f = row("    v12 = storeindex v1, v4, v11");
-        licm(&mut f, true);
+        licm(&mut f);
         f.verify().unwrap();
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::Index { array, .. } if *array == ValueId(1))), 1, "{f}");
     }
@@ -1814,7 +1796,7 @@ bb3:
 }
 "#;
         let mut f = crate::mir::parse_func(src).expect(src);
-        assert!(licm(&mut f, true) >= 1);
+        assert!(licm(&mut f) >= 1);
         f.verify().unwrap();
         let entry = &f.block(f.entry).insts;
         let at = |want: &dyn Fn(&MirInst) -> bool| entry.iter().position(want).expect("in the entry block");
@@ -1857,7 +1839,7 @@ bb5:
 "#
             );
             let mut f = crate::mir::parse_func(&src).expect(&src);
-            assert!(licm(&mut f, true) >= 1, "the literal moves");
+            assert!(licm(&mut f) >= 1, "the literal moves");
             f.verify().and_then(|()| f.verify_dominance()).unwrap_or_else(|e| panic!("{e}\n{f}"));
             let count = |want: &dyn Fn(&MirInst) -> bool| f.blocks.iter().flat_map(|b| &b.insts).filter(|i| want(i)).count();
             assert_eq!(count(&|i| matches!(i, MirInst::Call { .. })), 1, "{f}");
@@ -1867,17 +1849,12 @@ bb5:
     }
 
     #[test]
-    fn lir_keeps_literals_in_the_loop() {
+    fn moves_literals_with_invariant_users() {
         // `v10` feeds an invariant add (`v11`) and a variant one (`v13`).
         let body = "    v10 = fconst.f64 bits=0\n    v11 = fadd v1, v10\n    v12 = fcvt.f64.i64 v4\n    v13 = fadd v12, v10\n    v14 = fadd v11, v13\n    v6 = ftrunc.i64.f64 v14";
         let fadds = |f: &MirFunc| in_loop(f, |i| matches!(i, MirInst::Bin { op: MirBinOp::Add, ty, .. } if ty.is_float()));
         let mut f = counted("v0: i64, v1: f64", body);
-        licm(&mut f, false);
-        f.verify().unwrap();
-        assert_eq!(fadds(&f), 2, "the invariant add moves");
-        assert_eq!(in_loop(&f, |i| matches!(i, MirInst::Const { .. })), 1, "an immediate operand stays");
-        let mut f = counted("v0: i64, v1: f64", body);
-        licm(&mut f, true);
+        licm(&mut f);
         f.verify().unwrap();
         assert_eq!(fadds(&f), 2);
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::Const { .. })), 0);
@@ -1901,17 +1878,25 @@ bb5:
         text
     }
 
+    #[test]
+    fn forward_edges_need_no_dominator_tree() {
+        let f = crate::mir::parse_func(&join_chain(10)).unwrap();
+        DOM_STEPS.with(|c| c.set(0));
+        assert!(loop_analysis(&f).is_none());
+        assert_eq!(DOM_STEPS.with(|c| c.get()), 0);
+    }
+
     /// #1518: finding loops costs about linear work over a chain of joins.
     /// Each block kept the set of every block that dominates it, so each
     /// join's set held every join before it: a chain 8x longer took ~64x.
     #[test]
-    fn natural_loops_about_linear_over_join_chain() {
+    fn dominators_about_linear_over_join_chain() {
         let steps = |n: usize| {
             let text = join_chain(n);
             let f = crate::mir::parse_func(&text).expect(&text);
             f.verify().unwrap();
             DOM_STEPS.with(|c| c.set(0));
-            assert!(natural_loops(&f).is_empty());
+            Dominators::new(&f, &f.preds());
             DOM_STEPS.with(|c| c.get())
         };
         let small = steps(100);

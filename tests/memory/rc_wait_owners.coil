@@ -1,0 +1,86 @@
+// @skip memory-arena Checks Counting finalizer timing.
+// @skip memory-gc Checks Counting finalizer timing.
+use gc::collect;
+use task::{scope, Scope, Channel, TaskError};
+use tests::assert;
+
+static let drops: int = 0;
+
+static let ids: int = 0;
+
+static let entered: int = 0;
+
+static let unwound: int = 0;
+
+class Guard {
+    pub id: int,
+}
+
+impl Guard {
+    fn drop() {
+        drops += 1;
+        ids += self.id;
+    }
+}
+
+#[inline(never)]
+fn receive(Channel<int> ch) -> int {
+    let inner = new Guard(1);
+    defer use (inner) {
+        unwound = 10 * unwound + inner.id;
+    }
+    entered += 1;
+    return match ch.recv() {
+        Result::Ok(n) => n + inner.id,
+        Result::Err(_) => -1,
+    };
+}
+
+#[inline(never)]
+fn nested(Channel<int> ch) -> int {
+    let outer = new Guard(2);
+    defer use (outer) {
+        unwound = 10 * unwound + outer.id;
+    }
+    return receive(ch) + outer.id;
+}
+
+fn exercise(bool cancel) -> bool {
+    ids = 0;
+    entered = 0;
+    drops = 0;
+    unwound = 0;
+    let ch: Channel<int> = task::channel(1);
+    let result = scope(fn (Scope s) use (ch, cancel) {
+        let t = s.spawn(fn () use (ch) => nested(ch));
+        task::yield_now();
+        collect();
+        let blocked = entered == 1 && drops == 0 && unwound == 0;
+        if cancel {
+            t.cancel();
+        } else {
+            let _ = ch.send(4);
+        }
+        // Ready is still suspended until the scheduler runs the child.
+        collect();
+        let ready = drops == 0 && unwound == 0;
+        let joined = match t.join() {
+            Result::Ok(n) => !cancel && n == 7,
+            Result::Err(TaskError::Cancelled) => cancel,
+            default => false,
+        };
+        blocked && ready && joined
+    });
+
+    collect();
+    collect();
+    return result == Result::Ok(true) && unwound == 12 && drops == 2 && ids == 3;
+}
+
+test("blocked and signalled task owners survive collection until wake") {
+    assert!(exercise(false));
+}
+
+test("blocked task owners reach cancellation cleanup once in stack order") {
+    assert!(exercise(true));
+}

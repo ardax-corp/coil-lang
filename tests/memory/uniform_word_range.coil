@@ -1,0 +1,54 @@
+use tests::assert;
+
+shared class Row {
+    pub id: int,
+}
+
+#[inline(never)]
+fn append_range(Vec<Row> out, Vec<Row> src, int from, int to) -> int {
+    let i = from;
+    while i < to {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    return i;
+}
+
+fn copy_rows(int capacity) -> Vec<Row> {
+    let row = new Row(21);
+    let src: Vec<Row> = [new Row(11)];
+    let i = 0;
+    while i < 128 {
+        src.push(row);
+        i += 1;
+    }
+    src.push(new Row(12));
+    let out: Vec<Row> = Vec::with_capacity(capacity);
+    out.push(row);
+    let _ = append_range(out, src, 1, 129);
+    src[1] = new Row(13);
+    return out;
+}
+
+test("repeated subranges survive source replacement, release and destination growth") {
+    for capacity in [1, 129] {
+        let rows = copy_rows(capacity);
+        assert!(rows.len() == 129);
+        assert!(rows[1].id == 21);
+        rows[1] = new Row(14);
+        assert!(rows[0].id == 21 && rows[1].id == 14);
+        assert!(rows[2].id == 21 && rows[128].id == 21);
+    }
+}
+
+test("empty, mixed and self copies preserve scalar loop semantics") {
+    let a = new Row(1);
+    let b = new Row(2);
+    let src: Vec<Row> = [a, b, a];
+    let out: Vec<Row> = Vec::new();
+    assert!(append_range(out, src, 1, 1) == 1 && out.len() == 0);
+    assert!(append_range(out, src, 0, 3) == 3);
+    assert!(out[0].id == 1 && out[1].id == 2 && out[2].id == 1);
+    assert!(append_range(out, out, 1, 3) == 3);
+    assert!(out.len() == 5 && out[3].id == 2 && out[4].id == 1);
+}

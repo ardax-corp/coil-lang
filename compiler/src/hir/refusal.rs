@@ -1301,6 +1301,11 @@ impl Walk<'_> {
                 }
                 Ok(())
             }
+            // An arena region opens or closes: a host call of no words.
+            HirKind::Builtin {
+                op: Builtin::RegionEnter | Builtin::RegionExit,
+                ..
+            } => Ok(()),
             // `PRINT` of a string.
             HirKind::Builtin {
                 op: Builtin::Print,

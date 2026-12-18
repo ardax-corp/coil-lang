@@ -587,6 +587,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "smallvec",
  "stacker",
 ]
 
@@ -1347,9 +1348,17 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 name = "machine"
 version = "0.1.0"
 dependencies = [
+ "allocator-api2",
+ "ar_archive_writer",
+ "cc",
  "coil-simd",
  "common",
+ "compiler",
  "corosensei",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-module",
+ "cranelift-object",
  "crossbeam-deque",
  "getrandom 0.3.4",
  "libc",
@@ -1360,6 +1369,8 @@ dependencies = [
  "rkyv",
  "sha2",
  "stacker",
+ "target-lexicon",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -180,6 +180,13 @@ impl CachedAst {
         self.ast.as_ref()
     }
 
+    /// Keep a literal copied into this tree from another module.
+    pub(crate) fn keep_literal(&mut self, value: &str) -> &'static str {
+        self.generated.push(Pin::from(Box::<str>::from(value)));
+        // SAFETY: like parse_generated, the pinned text outlives the AST.
+        unsafe { std::mem::transmute::<&str, &'static str>(self.generated.last().unwrap().as_ref().get_ref()) }
+    }
+
     pub fn ast_mut(&mut self) -> Option<&mut Output<'static>> {
         self.ast.as_mut()
     }

@@ -189,7 +189,6 @@ object. More ops follow the same pattern:
 | `String` | `coil_native_string` | the program's string table and cache travel in `NativeCtx` |
 | `StrEq` | `coil_native_eq` | `value_eq::values_eq` |
 | `Stringify` | `coil_native_stringify` | |
-| `Format` | `coil_native_format` | |
 | `FreeEarly` | `coil_native_free_early` | a `drop` it runs may collect, so native code roots its words around it then |
 | `Print` | `coil_native_print` | |
 | `HostInvoke` | `coil_native_host` | below |
@@ -658,15 +657,17 @@ array (scalar ops, loads and stores in place, cells ops, `byte_at`, refcounts). 
 from outside the loop with `|m| <= 2^16`), is covered: `g[r * w + j]`, `o[n + i]`,
 `o[2 * n + i]` (`affine_walk`: adds, subtracts and multiplies by a constant, also ones
 the loop computes itself, on a path it may not take). All of an array's accesses
-must use one view kind (words, or float32 singles).
+must use one view kind (words, packed bytes or float32 singles). A packed byte
+read qualifies only when the loop has no element stores. Even a store through
+another name could widen the byte array to words and invalidate its pointer.
 
 A dispatch block in front of the header tests `start >= 0 && n > start && n <= 2^40`,
 `|v| <= 2^40` for each value `v` an index reads from outside,
 and for each covered access `c * start + k + ... >= 0 && c * (n - 1) + k + ... < len`, with `len`
-the length of the array's view (0 when the view is not plain, so the test fails). When
-the test passes, a copy of the loop runs where a covered access takes its view with no
-check (`guarded_now` makes `view_has` / `singles_has` a constant true), and the
-index math with no overflow check (`GuardLoop::no_overflow`: with the counter and every
+the length of the selected view (zero for a different storage kind). When
+the test passes, a copy of the loop runs with direct byte loads
+and constant-true word and singles view checks. It computes
+the index without overflow checks (`GuardLoop::no_overflow`: with the counter and every
 value read within `2^40`, no step of it passes `2^61`). Otherwise the
 loop runs as written, checking each access and panicking where the program would. Code
 outside the loop that jumps to the header goes to the dispatch block instead; the
@@ -1270,7 +1271,7 @@ through the `dload` gate.
 | Module setup | `compiler/src/codegen/module_setup.rs` |
 | Driver, start | `machine/src/driver.rs`, `machine/src/start.rs` (`run_natively`), `machine/src/worker.rs` |
 | Machine stacks | `machine/src/stacks.rs` |
-| Count ops, safepoints | `compiler/src/mir/rc_insert.rs`, `coil-native` (`emit_rc`, `epoch_mark` / `epoch_check`), `machine/src/memory/rc.rs`, `machine/src/collect.rs` |
+| Count ops, safepoints | `compiler/src/mir/rc_insert.rs`, `coil-native` (`emit_hook` over `mem_rc`, `epoch_mark` / `epoch_check`), `machine/src/memory/rc.rs`, `machine/src/collect.rs` |
 | Inline allocation | `machine/src/memory/inline.rs` (`inline_object`, `layout_fingerprint`), `HeapCounts` |
 | Static and shared `extern` libraries | `--link-static` in `src/cli.rs`, `src/package_app.rs` (`LinkInputs`, `shared_links`), `coil-native` `static_symbol_table`, `machine/src/ffi/static_libs.rs` |
 | Tests | `tests/native_jit_cli.rs`, `tests/package_cli.rs` (`aot_package_links_extern_libraries_statically`) |

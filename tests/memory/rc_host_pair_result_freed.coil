@@ -1,3 +1,5 @@
+// @skip memory-arena checks that counts give memory back; an Arena program frees at heap end
+// @skip memory-gc checks that counts give memory back at once; a MarkSweep program frees at a collection, and a stale stack word may keep an object
 // A host native that boxes its `Result` for a call site taking it as two
 // words (`io::write_from`) frees the box once the words are read: counts
 // leave nothing for a collector to find, so a loop of calls keeps the heap

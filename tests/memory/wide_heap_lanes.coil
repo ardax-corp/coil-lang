@@ -1,3 +1,5 @@
+// @skip memory-arena a drop class held by an uncounted object drops at heap end in an Arena program
+// @skip memory-gc a drop class held by an uncounted object drops at the next collection in a MarkSweep program
 // A `Vec` of a tuple nested at any depth whose leaves are numbers or heap
 // words (`((string, int), int)`, `(Handle, int, int)`) keeps every leaf of
 // each element in place, one lane each, its heap leaves pointer lanes the

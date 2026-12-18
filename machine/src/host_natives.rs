@@ -270,6 +270,17 @@ host_groups! {
     82 => |o, r| push_wiring(o, r, crate::num_ops::NUM_WIRING);
     // Append-only after them: `io::wait_fd` / `io::wait_handle` (8.55).
     83 => |o, r| push_io_wait_raw(o, r);
+    // Append-only after them: `string_concat`, string `+` (8.60).
+    84 => |o, r| push_wiring(o, r, crate::str_bytes::STRING_CONCAT_WIRING);
+    // Append-only after them: `mem::raw` (8.61).
+    85 => |o, r| push_wiring(o, r, crate::raw_mem::RAW_MEM_WIRING);
+    // Append-only after them: the memory strategy natives (8.62).
+    86 => |o, r| push_wiring(o, r, crate::raw_mem::STRATEGY_WIRING);
+    // Append-only after them: `mem::os` (8.68).
+    87 => |o, r| push_wiring(o, r, crate::raw_mem::OS_PAGES_WIRING);
+    // Append-only after them: `mem::counting::release_word` (8.69).
+    88 => |o, r| push_wiring(o, r, crate::raw_mem::RELEASE_WORD_WIRING);
+    89 => |o, r| push_wiring(o, r, crate::raw_mem::HOST_ALLOCATOR_WIRING);
 }
 
 /// Each standard group's first id and how many natives it pushes, by
@@ -1430,7 +1441,22 @@ mod tests {
         assert_eq!(names.get(261).map(String::as_str), Some(common::NUM_SQRT_NATIVE));
         assert_eq!(names.get(266).map(String::as_str), Some(common::NUM_MUL_FITS_NATIVE));
         assert_eq!(names.get(267).map(String::as_str), Some(common::IO_WAIT_FD_NATIVE));
-        assert_eq!(names.last().map(String::as_str), Some(common::IO_WAIT_HANDLE_NATIVE));
+        assert_eq!(names.get(268).map(String::as_str), Some(common::IO_WAIT_HANDLE_NATIVE));
+        assert_eq!(names.get(269).map(String::as_str), Some(common::STRING_CONCAT_NATIVE));
+        assert_eq!(names.get(270).map(String::as_str), Some(common::MEM_LOAD8_NATIVE));
+        assert_eq!(names.get(280).map(String::as_str), Some(common::MEM_COPY_NATIVE));
+        assert_eq!(names.get(284).map(String::as_str), Some(common::MEM_RELEASE_LAST_NATIVE));
+        assert_eq!(names.get(287).map(String::as_str), Some(common::MEM_LAYOUT_NATIVE));
+        assert_eq!(names.get(288).map(String::as_str), Some(common::MEM_REGION_ENTER_NATIVE));
+        assert_eq!(names.get(290).map(String::as_str), Some(common::MEM_REGION_REFILL_NATIVE));
+        assert_eq!(names.get(291).map(String::as_str), Some(common::MEM_OS_MAP_NATIVE));
+        assert_eq!(names.get(295).map(String::as_str), Some(common::MEM_OS_PAGE_SIZE_NATIVE));
+        assert_eq!(names.get(296).map(String::as_str), Some(common::MEM_RELEASE_WORD_NATIVE));
+        assert_eq!(names.get(297).map(String::as_str), Some(common::MEM_RELEASE_TREE_NATIVE));
+        assert_eq!(names.get(298).map(String::as_str), Some(common::MEM_HOST_AVAILABLE_NATIVE));
+        assert_eq!(names.get(299).map(String::as_str), Some(common::MEM_HOST_ALLOC_NATIVE));
+        assert_eq!(names.get(300).map(String::as_str), Some(common::MEM_HOST_RESIZE_NATIVE));
+        assert_eq!(names.get(301).map(String::as_str), Some(common::MEM_HOST_FREE_NATIVE));
         assert_eq!(attach, 119);
     }
 
@@ -1931,7 +1957,27 @@ mod tests {
             registrations.get(end + 131).map(|(n, _)| n.as_str()),
             Some(common::IO_WAIT_FD_NATIVE)
         );
-        assert_eq!(registrations.len(), end + 133);
+        assert_eq!(
+            registrations.get(end + 133).map(|(n, _)| n.as_str()),
+            Some(common::STRING_CONCAT_NATIVE)
+        );
+        assert_eq!(
+            registrations.get(end + 134).map(|(n, _)| n.as_str()),
+            Some(common::MEM_LOAD8_NATIVE)
+        );
+        assert_eq!(
+            registrations.get(end + 145).map(|(n, _)| n.as_str()),
+            Some(common::MEM_HEAP_NATIVE)
+        );
+        assert_eq!(
+            registrations.get(end + 155).map(|(n, _)| n.as_str()),
+            Some(common::MEM_OS_MAP_NATIVE)
+        );
+        assert_eq!(
+            registrations.get(end + 165).map(|(n, _)| n.as_str()),
+            Some(common::MEM_HOST_FREE_NATIVE)
+        );
+        assert_eq!(registrations.len(), end + 166);
     }
 
     #[test]

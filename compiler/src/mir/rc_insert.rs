@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use crate::bodies::Label;
 
 use super::frame_words::{barrier_pairs, heap_word, maybe_obj_words, opaque_words, pointer_words, ty_of};
-use super::func::{MirBlock, MirFunc, is_tail_call_inst};
+use super::func::{MirBlock, MirFunc, WaitOwners, is_tail_call_inst};
 use super::inst::{BlockId, MirBinOp, MirCastKind, MirInst, Terminator, ValueId};
 use super::ty::MirTy;
 
@@ -58,7 +58,8 @@ pub fn insert_rc_all<'a>(bodies: impl IntoIterator<Item = (Option<Label>, &'a mu
     let mut coros = owning_bodies(bodies.iter().map(|(_, f)| &**f));
     coros.extend(owning.iter().copied());
     let quiet = quiet_bodies(bodies.iter().map(|(l, f)| (*l, &**f)), &coros);
-    let mut facts = Facts { numbers, wide_numbers, quiet, owned_params: HashMap::new(), twin_of: twins.clone() };
+    let wait_helpers = direct_wait_helpers(&bodies, &coros);
+    let mut facts = Facts { wait_helpers, numbers, wide_numbers, quiet, owned_params: HashMap::new(), twin_of: twins.clone() };
     // Which parameters a tail twin releases: its caller hands each an owner.
     let owned_params: HashMap<Label, Vec<bool>> = bodies
         .iter()
@@ -70,6 +71,41 @@ pub fn insert_rc_all<'a>(bodies: impl IntoIterator<Item = (Option<Label>, &'a mu
         .collect();
     facts.owned_params = owned_params;
     bodies.iter_mut().map(|(l, f)| insert_rc_in(f, false, &facts, *l, l.is_some_and(|l| coros.contains(&l)))).sum()
+}
+
+/// Find straight-line candidates by walking backwards from condition
+/// waits. A cycle without a wait cannot seed a proof. This only selects
+/// bodies for the count pass. Every live frame still needs its own proof.
+fn direct_wait_helpers(bodies: &[(Option<Label>, &mut MirFunc)], coros: &HashSet<Label>) -> HashSet<Label> {
+    let mut callers: HashMap<Label, Vec<Label>> = HashMap::new();
+    let mut pending = Vec::new();
+    for (label, f) in bodies {
+        let (Some(label), [key], [block]) = (*label, f.params.as_slice(), f.blocks.as_slice()) else { continue };
+        if coros.contains(&label) {
+            continue;
+        }
+        for op in &block.insts {
+            match op {
+                MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, args, .. } if args.as_slice() == [*key] => {
+                    pending.push(label);
+                    break;
+                }
+                MirInst::Call { target, args, dest_hi: None, dest_more, .. }
+                    if args.as_slice() == [*key] && dest_more.is_empty() => {
+                    callers.entry(*target).or_default().push(label);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut helpers = HashSet::new();
+    while let Some(label) = pending.pop() {
+        if helpers.insert(label) && let Some(parents) = callers.remove(&label) {
+            pending.extend(parents);
+        }
+    }
+    helpers
 }
 
 /// A tail call hands its callee the frame, so the caller can release
@@ -251,6 +287,7 @@ fn keeps_param(f: &MirFunc) -> bool {
 
 /// What the pass knows of the other bodies.
 struct Facts {
+    wait_helpers: HashSet<Label>,
     /// The bodies that return only numbers ([`number_returns`]).
     numbers: HashSet<Label>,
     /// Per body returning more than two words, not all numbers: which of
@@ -529,18 +566,64 @@ fn computed_with(func: &MirFunc, v: ValueId) -> bool {
     })
 }
 
-/// Every value some instruction, terminator or debug slot reads.
-fn used_values(func: &MirFunc) -> HashSet<ValueId> {
-    let mut used: HashSet<ValueId> = func.debug_slots.values().copied().collect();
-    for b in &func.blocks {
-        for i in &b.insts {
-            used.extend(i.operands());
-        }
-        if let Some(t) = &b.term {
-            used.extend(t.uses().chain(t.binds().iter().copied()));
+/// Uses relevant to borrowing a load. Both borrow passes only change
+/// ownership facts, so the index stays valid across their fixed points.
+#[derive(Default)]
+struct LoadUses {
+    block: usize,
+    last: Option<usize>,
+    other_blocks: Vec<usize>,
+    escapes: bool,
+}
+
+fn load_uses(func: &MirFunc, base: &HashMap<ValueId, ValueId>) -> HashMap<ValueId, LoadUses> {
+    let mut loads = HashMap::new();
+    for (block, b) in func.blocks.iter().enumerate() {
+        for inst in &b.insts {
+            if let MirInst::ProductLoad { dest, .. } | MirInst::Index { dest, .. } | MirInst::CowIndex { dest, .. } = inst
+                && base.get(dest) == Some(dest)
+            {
+                loads.insert(*dest, LoadUses { block, ..Default::default() });
+            }
         }
     }
-    used
+    if loads.is_empty() {
+        return loads;
+    }
+    // A read of an alias keeps a copy. A direct terminator use escapes
+    // the instruction range checked by the borrow passes.
+    let mut note = |v, position: Option<(usize, usize)>, terminator| {
+        let Some(&root) = base.get(&v) else { return };
+        let Some(u) = loads.get_mut(&root) else { return };
+        if root != v || terminator {
+            u.escapes = true;
+        } else if let Some((block, i)) = position {
+            if block == u.block {
+                u.last = Some(i);
+            } else if u.other_blocks.last() != Some(&block) {
+                u.other_blocks.push(block);
+            }
+        }
+    };
+    for &v in func.debug_slots.values() {
+        note(v, None, false);
+    }
+    for (block, b) in func.blocks.iter().enumerate() {
+        for (i, inst) in b.insts.iter().enumerate() {
+            for v in inst.operands() {
+                note(v, Some((block, i)), false);
+            }
+        }
+        if let Some(t) = &b.term {
+            for v in t.uses() {
+                note(v, None, true);
+            }
+            for &v in t.binds() {
+                note(v, None, false);
+            }
+        }
+    }
+    loads
 }
 
 /// Whether an instruction may write a word into an object, or run code
@@ -588,7 +671,7 @@ fn may_write_words(inst: &MirInst, pure: &HashSet<ValueId>) -> bool {
 /// in `to` (each of `to` too, and `from` when a path comes back to it).
 fn between(func: &MirFunc, from: usize, to: &[usize]) -> HashSet<usize> {
     let n = func.blocks.len();
-    let succs: Vec<Vec<usize>> = func.blocks.iter().map(|b| b.term.as_ref().map_or_else(Vec::new, |t| t.succs().iter().map(|s| s.index()).collect())).collect();
+    let succs: Vec<Vec<usize>> = func.blocks.iter().map(|b| b.term.as_ref().map_or_else(Vec::new, |t| t.successors().map(|s| s.index()).collect())).collect();
     let mut fwd = vec![false; n];
     let mut work: Vec<usize> = succs[from].clone();
     while let Some(b) = work.pop() {
@@ -658,13 +741,31 @@ fn insert_rc_in(func: &mut MirFunc, pad: bool, facts: &Facts, own: Option<Label>
     // did before).
     let twin = own.is_some_and(|l| facts.owned_params.contains_key(&l))
         && func.blocks.iter().any(|b| b.insts.last().is_some_and(|i| is_tail_call_inst(func, b, i)));
-    let (ops, homes) = pass.run(func, !pad && !twin);
+    func.wait_owners = None;
+    let wait = (coro || own.is_some_and(|l| facts.wait_helpers.contains(&l))).then_some((coro, &facts.wait_helpers));
+    let (ops, homes) = pass.run(func, !pad && !twin, wait);
     n += ops;
     if let Some(p) = func.cleanup.as_deref_mut() {
         n += release_object_homes(p, &object_homes);
     }
     n -= cancel_pairs(func, &homes);
-    n + unwind_homes(func, &homes)
+    n += unwind_homes(func, &homes);
+    // Require both exits for every acquisition. The pad must release
+    // its home and the normal continuation must release the SSA owner.
+    if let Some(proof) = &func.wait_owners {
+        let counted = func.counted_homes().unwrap_or_default();
+        let insts = &func.blocks[0].insts;
+        let valid = insts.iter().position(|i| i.dest() == proof.site).is_some_and(|at| {
+            proof.slots.iter().all(|&(owner, home)| {
+                counted & (1 << home) != 0 && insts[at + 1..].iter()
+                    .any(|i| matches!(i, MirInst::RcDec { src, guard: None, .. } if *src == owner))
+            })
+        });
+        if !valid {
+            func.wait_owners = None;
+        }
+    }
+    n
 }
 
 /// Before a cleanup pad resumes the unwind (its `defer`s done), the words
@@ -908,6 +1009,64 @@ fn cancel_pairs(func: &mut MirFunc, homes: &HashMap<ValueId, u16>) -> usize {
     removed
 }
 
+/// The compiler folds the embedded Coil policy once, before emitting count
+/// operations. The resulting program contains only the existing MIR ops.
+struct FrameTransfers {
+    carry: [bool; 8],
+    acquire_binding: [bool; 8],
+}
+
+impl FrameTransfers {
+    fn get() -> &'static Self {
+        static TABLE: std::sync::OnceLock<FrameTransfers> = std::sync::OnceLock::new();
+        TABLE.get_or_init(|| Self {
+            carry: std::array::from_fn(|i| {
+                let owned = i as i64 & 1;
+                let last = (i >> 1) as i64 & 1;
+                let taken = (i >> 2) as i64;
+                let facts = [("OWNED", owned), ("LAST", last), ("TAKEN", taken)];
+                let plan = crate::bootstrap_int_constant(include_str!("frame_transfer.coil"), &facts, "PLAN")
+                    .expect("fold frame owner transition");
+                // Exactly one owner must arrive. Never move a borrow, a
+                // live source or an owner already sent through this edge.
+                assert!(matches!(plan, 1 | 2));
+                assert!(plan != 2 || (owned == 1 && last == 1 && taken == 0));
+                plan == 2
+            }),
+            acquire_binding: std::array::from_fn(|i| {
+                let borrowed = i as i64 & 1;
+                let live = (i >> 1) as i64 & 1;
+                let phi = (i >> 2) as i64;
+                let facts = [("BORROWED", borrowed), ("LIVE", live), ("PHI", phi)];
+                let acquire = crate::bootstrap_int_constant(include_str!("frame_binding.coil"), &facts, "ACQUIRE")
+                    .expect("fold match binding acquisition");
+                // Every used payload must be protected exactly once before
+                // the phi moves. Unused payloads have no later release.
+                assert!(matches!(acquire, 0 | 1));
+                if live != 0 || phi != 0 {
+                    assert_eq!(borrowed + acquire, 1);
+                } else {
+                    assert_eq!(acquire, 0);
+                }
+                acquire == 1
+            }),
+        })
+    }
+
+    fn acquire_binding(&self, borrowed: bool, live: bool, phi: bool) -> bool {
+        self.acquire_binding[usize::from(borrowed) | (usize::from(live) << 1) | (usize::from(phi) << 2)]
+    }
+
+    /// For a word requiring one owner, return the root to move, or None
+    /// to acquire. The caller records a move only when committing the edge.
+    fn carried(&self, root: Option<ValueId>, last: impl FnOnce(ValueId) -> bool, moved: &HashSet<ValueId>) -> Option<ValueId> {
+        let key = usize::from(root.is_some())
+            | (usize::from(root.is_some_and(last)) << 1)
+            | (usize::from(root.is_some_and(|r| moved.contains(&r))) << 2);
+        root.filter(|_| self.carry[key])
+    }
+}
+
 struct Pass {
     /// Each counted value's root (itself for a root).
     base: HashMap<ValueId, ValueId>,
@@ -1046,10 +1205,10 @@ impl Pass {
         // An `int` word the frame only computes with is a number.
         let nums = used_as_numbers(func, returns_number);
         counted.retain(|v| !nums.contains(v));
-        // A word a number store writes is a number by its static type,
-        // wherever else the frame uses it, unless it merges an object word
-        // (a pair's low word: the Ok number one way, the error object
-        // another).
+        // A scalar store only proves its operand is numeric on that path.
+        // Keep a mixed pair payload counted both directly (MaybeObj)
+        // and through a phi: the Err arm can own an object even when the
+        // Ok arm stores a number.
         let stored: HashSet<ValueId> = func
             .blocks
             .iter()
@@ -1059,7 +1218,7 @@ impl Pass {
                 _ => None,
             })
             .collect();
-        counted.retain(|v| !stored.contains(v) || merges_object.contains(v));
+        counted.retain(|v| !stored.contains(v) || ty_of(func, *v) == MirTy::MaybeObj || merges_object.contains(v));
         // A barrier's dest is the object the op before it made, from the
         // safepoint on; a barrier with none names no object.
         let barriers = barrier_pairs(func);
@@ -1079,6 +1238,10 @@ impl Pass {
             for inst in &func.block(b).insts {
                 let dest = inst.dest();
                 let src = match inst {
+                    // A Result's low word may hold an object on another edge.
+                    // Extracting its float or bool payload ends that alias.
+                    MirInst::Cast { kind: MirCastKind::Word, to: MirTy::F64 | MirTy::Bool, src, .. }
+                        if ty_of(func, *src) == MirTy::MaybeObj => None,
                     MirInst::GcBarrier { dest, .. } => barriers.get(dest).copied(),
                     _ => {
                         let base = &base;
@@ -1180,7 +1343,7 @@ impl Pass {
         // A load from a borrowed holder that the frame only reads through,
         // within its block and before anything may write a word into an
         // object, is borrowed too: the holder keeps it that long.
-        let used = used_values(func);
+        let loads = load_uses(func, &base);
         let mut changed = !borrowed.is_empty();
         while changed {
             changed = false;
@@ -1194,25 +1357,19 @@ impl Pass {
                     if base.get(&dest) != Some(&dest) || borrowed.contains(&dest) || !base.get(&holder).is_some_and(|r| borrowed.contains(r)) {
                         continue;
                     }
-                    // An alias nothing reads (a check's barrier) keeps no copy.
-                    if base.iter().any(|(k, r)| *r == dest && *k != dest && used.contains(k)) {
-                        continue;
-                    }
-                    if func.blocks.iter().any(|b| b.term.as_ref().is_some_and(|t| t.uses().any(|u| u == dest))) {
+                    let uses = &loads[&dest];
+                    if uses.escapes {
                         continue;
                     }
                     let check = |i: &MirInst| if i.operands().contains(&dest) { reads_only(i, dest, &quiet) } else { !may_write_words(i, &quiet) };
-                    let use_blocks: Vec<usize> =
-                        func.blocks.iter().enumerate().filter(|(bj, b)| *bj != bi && b.insts.iter().any(|i| i.operands().contains(&dest))).map(|(bj, _)| bj).collect();
-                    let ok = if use_blocks.is_empty() {
-                        let rest = &block.insts[ii + 1..];
-                        let last = rest.iter().rposition(|i| i.operands().contains(&dest)).map_or(0, |j| j + 1);
-                        rest[..last].iter().all(check)
+                    let ok = if uses.other_blocks.is_empty() {
+                        let end = uses.last.map_or(ii, |last| last.max(ii));
+                        block.insts[ii + 1..end + 1].iter().all(check)
                     } else {
                         // Used in other blocks (a loop that reads a field's
                         // array): every block on a path from the load to a
                         // use, whole, only reads it and writes no word.
-                        let region = between(func, bi, &use_blocks);
+                        let region = between(func, bi, &uses.other_blocks);
                         let from_def = if region.contains(&bi) { &block.insts[..] } else { &block.insts[ii + 1..] };
                         from_def.iter().all(check) && region.iter().filter(|&&bj| bj != bi).all(|&bj| func.blocks[bj].insts.iter().all(check))
                     };
@@ -1239,7 +1396,9 @@ impl Pass {
         // A φ of numbers only is a number (a loop's running sum).
         scalar.extend(number_words(func, numbers, &facts.wide_numbers).into_iter().filter(|d| !base.contains_key(d)));
         let mut pass = Self { base, borrowed, owned_at_def, scalar, owned_params: facts.owned_params.clone(), twin_of: facts.twin_of.clone() };
-        pass.borrow_loads_of_live_holders(func, &quiet);
+        if !loads.is_empty() {
+            pass.borrow_loads_of_live_holders(func, &quiet, &loads);
+        }
         pass
     }
 
@@ -1247,9 +1406,8 @@ impl Pass {
     /// use, read only within its block and before anything may write a word
     /// into an object, is borrowed: the frame's owner of the holder keeps
     /// it that long (as a borrowed holder's caller does, in [`Self::new`]).
-    fn borrow_loads_of_live_holders(&mut self, func: &MirFunc, quiet: &HashSet<ValueId>) {
+    fn borrow_loads_of_live_holders(&mut self, func: &MirFunc, quiet: &HashSet<ValueId>, loads: &HashMap<ValueId, LoadUses>) {
         let live_in = self.live_in(func);
-        let used = used_values(func);
         // A load borrowed here lives only as long as the owned root that
         // keeps its holder: a load from it must end before that root's last
         // use, not just before its holder's (#3000). What was borrowed
@@ -1260,10 +1418,24 @@ impl Pass {
             changed = false;
             for (bi, block) in func.blocks.iter().enumerate() {
                 let b = BlockId(bi as u32);
-                let mut live_after: Vec<HashSet<ValueId>> = vec![HashSet::new(); block.insts.len()];
+                // Only a candidate's final use needs a liveness snapshot.
+                let mut live_after = HashMap::new();
+                for inst in &block.insts {
+                    if let Some(u) = loads.get(&inst.dest())
+                        && !u.escapes && u.other_blocks.is_empty() && !self.borrowed.contains(&inst.dest())
+                        && let Some(last) = u.last
+                    {
+                        live_after.insert(last, HashSet::new());
+                    }
+                }
+                if live_after.is_empty() {
+                    continue;
+                }
                 let mut live = self.live_end(func, b, &live_in);
                 for (ii, inst) in block.insts.iter().enumerate().rev() {
-                    live_after[ii] = live.clone();
+                    if let Some(snapshot) = live_after.get_mut(&ii) {
+                        snapshot.clone_from(&live);
+                    }
                     for d in inst.dests() {
                         if self.root(d) == Some(d) {
                             live.remove(&d);
@@ -1283,20 +1455,14 @@ impl Pass {
                         continue;
                     }
                     let Some(h) = self.root(holder) else { continue };
-                    if self.base.iter().any(|(k, r)| *r == dest && *k != dest && used.contains(k)) {
+                    let uses = &loads[&dest];
+                    if uses.escapes || !uses.other_blocks.is_empty() {
                         continue;
                     }
-                    let elsewhere = func.blocks.iter().enumerate().any(|(bj, b)| {
-                        b.term.as_ref().is_some_and(|t| t.uses().any(|u| u == dest)) || (bj != bi && b.insts.iter().any(|i| i.operands().contains(&dest)))
-                    });
-                    if elsewhere {
-                        continue;
-                    }
-                    let rest = &block.insts[ii + 1..];
-                    let Some(last) = rest.iter().rposition(|i| i.operands().contains(&dest)) else { continue };
+                    let Some(last) = uses.last.filter(|&j| j > ii) else { continue };
                     let owner = keeper.get(&h).copied().unwrap_or(h);
-                    let kept = (self.borrowed.contains(&owner) && !keeper.contains_key(&owner)) || live_after[ii + 1 + last].contains(&owner);
-                    if kept && rest[..=last].iter().all(|i| if i.operands().contains(&dest) { reads_only(i, dest, quiet) } else { !may_write_words(i, quiet) }) {
+                    let kept = (self.borrowed.contains(&owner) && !keeper.contains_key(&owner)) || live_after[&last].contains(&owner);
+                    if kept && block.insts[ii + 1..=last].iter().all(|i| if i.operands().contains(&dest) { reads_only(i, dest, quiet) } else { !may_write_words(i, quiet) }) {
                         self.borrowed.insert(dest);
                         if !(self.borrowed.contains(&owner) && !keeper.contains_key(&owner)) {
                             keeper.insert(dest, owner);
@@ -1406,7 +1572,7 @@ impl Pass {
             return live;
         };
         live.extend(self.term_roots(term));
-        for s in term.succs() {
+        for s in term.successors() {
             let sb = func.block(s);
             let phis: HashSet<ValueId> = sb.insts.iter().take_while(|i| i.is_phi()).map(MirInst::dest).collect();
             live.extend(live_in[s.index()].iter().filter(|v| !phis.contains(v)));
@@ -1461,10 +1627,64 @@ impl Pass {
         out
     }
 
-    fn run(&self, func: &mut MirFunc, unwinds: bool) -> (usize, HashMap<ValueId, u16>) {
+    /// A direct task entry or helper with no other frame-owned storage. Before
+    /// the wait allow only construction of local objects with scalar
+    /// fields. In particular no transfer, call, phi or external owner
+    /// can hide behind the wait's argument or its scalar return word.
+    fn wait_owners(&self, task_entry: bool, helpers: &HashSet<Label>, f: &MirFunc, live_after: &[HashSet<ValueId>], homes: &HashMap<ValueId, u16>) -> Option<Box<WaitOwners>> {
+        let [key] = f.params.as_slice() else { return None };
+        if self.root(*key).is_some() || ty_of(f, *key) != MirTy::I64 || f.opaque_words
+            || !f.homes.is_empty() || f.cleanup.is_some() || f.home_base.is_some()
+        {
+            return None;
+        }
+        let mut slots = Vec::new();
+        let mut mask = 0u64;
+        for (i, inst) in f.blocks[0].insts.iter().enumerate() {
+            match inst {
+                MirInst::Const { .. } => {}
+                MirInst::GcBarrier { object, .. } if slots.last().is_some_and(|(v, _)| v == object) => {}
+                MirInst::Alloc { dest, kind: super::inst::MirAllocKind::Object { .. }, .. } => {
+                    let home = *homes.get(dest)?;
+                    let bit = 1u64.checked_shl(u32::from(home))?;
+                    if mask & bit != 0 || f.region_allocs.contains(dest)
+                        || ty_of(f, *dest) != MirTy::HeapRef || self.owned(*dest) != Some(*dest)
+                    {
+                        return None;
+                    }
+                    mask |= bit;
+                    slots.push((*dest, home));
+                }
+                // Raw MIR stores through the barrier's alias of the allocation.
+                MirInst::HeapFieldStore { object, scalar: true, owned: None, .. }
+                    if slots.last().is_some_and(|&(v, _)| self.owned(*object) == Some(v)) => {}
+                MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, dest, dest_hi: None, args, .. }
+                | MirInst::Call { dest, dest_hi: None, args, .. }
+                    if args.as_slice() == [*key] && self.root(*dest).is_none() => {
+                    if let MirInst::Call { target, dest_more, .. } = inst
+                        && (!helpers.contains(target) || !dest_more.is_empty() || ty_of(f, *dest) != MirTy::I64)
+                    {
+                        return None;
+                    }
+                    // SSA definitions are unique. Require exact equality
+                    // with the owners live across the scalar return edge.
+                    let live = &live_after[i];
+                    if slots.is_empty() || live.len() != slots.len() || slots.iter().any(|(v, _)| !live.contains(v)) {
+                        return None;
+                    }
+                    return Some(Box::new(WaitOwners { task_entry, site: *dest, slots }));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn run(&self, func: &mut MirFunc, unwinds: bool, wait: Option<(bool, &HashSet<Label>)>) -> (usize, HashMap<ValueId, u16>) {
         if self.base.is_empty() {
             return (0, HashMap::new());
         }
+        let transfers = FrameTransfers::get();
         let live_in = self.live_in(func);
         // `COIL_RC_UNWIND=0`: no homes (an unwound frame leaks what it owned).
     let homes = if unwinds && unwind_homes_on() { self.unwind_roots(func, &live_in) } else { HashMap::new() };
@@ -1512,6 +1732,11 @@ impl Pass {
                 if !inst.is_phi() {
                     live.extend(self.used_roots(inst));
                 }
+            }
+            if let Some((task_entry, helpers)) = wait
+                && n == 1 && !homes.is_empty() && matches!(term, Terminator::Return { .. })
+            {
+                func.wait_owners = self.wait_owners(task_entry, helpers, func, &live_after, &homes);
             }
             // Roots this block moves into an owning twin, past which it
             // neither releases nor frees them.
@@ -1571,9 +1796,11 @@ impl Pass {
                         if !mask.get(k).copied().unwrap_or(false) {
                             continue;
                         }
-                        match self.owned(a) {
-                            Some(r) if !live_after[ii].contains(&r) && moved.insert(r) => {}
-                            _ => {
+                        match transfers.carried(self.owned(a), |r| !live_after[ii].contains(&r), &moved) {
+                            Some(r) => {
+                                moved.insert(r);
+                            }
+                            None => {
                                 before[bi].entry(ii).or_default().push(MirInst::RcInc { dest: tok(&mut new_types), src: a, guard: None });
                                 inserted += 1;
                             }
@@ -1587,8 +1814,9 @@ impl Pass {
                     && *native_id == common::STRING_KEEP_ID
                     && let [a] = args[..]
                 {
-                    match self.owned(a) {
-                        Some(r) if !live_after[ii].contains(&r) && moved_here.insert(r) => {
+                    match transfers.carried(self.owned(a), |r| !live_after[ii].contains(&r), &moved_here) {
+                        Some(r) => {
+                            moved_here.insert(r);
                             if let Some(&h) = homes.get(&r) {
                                 let zero = tok(&mut new_types);
                                 *new_types.last_mut().expect("the word's type") = MirTy::I64;
@@ -1598,7 +1826,7 @@ impl Pass {
                                 inserted += 2;
                             }
                         }
-                        _ => {
+                        None => {
                             before[bi].entry(ii).or_default().push(MirInst::RcInc { dest: tok(&mut new_types), src: a, guard: None });
                             inserted += 1;
                         }
@@ -1617,15 +1845,22 @@ impl Pass {
                     // A call may pass fewer words than the body takes (the
                     // ones it never reads): the twin would release those.
                     && mask.iter().skip(args.len()).all(|&m| !m)
-                    && args.iter().enumerate().any(|(k, &a)| mask.get(k).copied().unwrap_or(false) && self.owned(a).is_some_and(dying))
+                    // A shared generic parameter may own a word even when
+                    // the actual argument is a float or bool. Keep the
+                    // borrowing entry if the twin would count a scalar.
+                    && !args.iter().zip(mask).any(|(&a, &owns)| owns && matches!(ty_of(func, a), MirTy::F64 | MirTy::Bool))
+                    && args.iter().enumerate().any(|(k, &a)| {
+                        mask.get(k).copied().unwrap_or(false) && transfers.carried(self.owned(a), dying, &moved).is_some()
+                    })
                 {
                     retarget.push((bi, ii, twin));
                     for (k, &a) in args.iter().enumerate() {
                         if !mask.get(k).copied().unwrap_or(false) {
                             continue;
                         }
-                        match self.owned(a) {
-                            Some(r) if dying(r) && moved.insert(r) => {
+                        match transfers.carried(self.owned(a), dying, &moved) {
+                            Some(r) => {
+                                moved.insert(r);
                                 // Its frees after the call would read what
                                 // the callee owns now: they go.
                                 if let Some(frees) = only_frees_after(ii, r) {
@@ -1643,7 +1878,7 @@ impl Pass {
                                     inserted += 2;
                                 }
                             }
-                            _ => {
+                            None => {
                                 before[bi].entry(ii).or_default().push(MirInst::RcInc { dest: tok(&mut new_types), src: a, guard: None });
                                 inserted += 1;
                             }
@@ -1711,16 +1946,14 @@ impl Pass {
                     let mut moved: HashSet<ValueId> = HashSet::new();
                     let tail = block.insts.last().is_some_and(|i| is_tail_call_inst(func, block, i));
                     for v in [*lo, *hi].into_iter().flatten().chain(more.iter().copied()) {
-                        match self.owned(v) {
-                            Some(r) if end.contains(&r) && moved.insert(r) => {}
-                            _ if tail => {}
-                            Some(_) => before_term[bi].push(MirInst::RcInc { dest: tok(&mut new_types), src: v, guard: None }),
-                            None => {
-                                let counted = self.root(v).is_some();
-                                if counted || self.maybe_object(func, v) {
-                                    before_term[bi].push(MirInst::RcInc { dest: tok(&mut new_types), src: v, guard: None });
-                                }
-                            }
+                        // A tail callee publishes the result directly.
+                        if tail || (self.root(v).is_none() && !self.maybe_object(func, v)) {
+                            continue;
+                        }
+                        if let Some(r) = transfers.carried(self.owned(v), |r| end.contains(&r), &moved) {
+                            moved.insert(r);
+                        } else {
+                            before_term[bi].push(MirInst::RcInc { dest: tok(&mut new_types), src: v, guard: None });
                         }
                     }
                     // Anything else live at the end dies here (a root the
@@ -1748,13 +1981,17 @@ impl Pass {
                         let phis: HashSet<ValueId> = sb.insts.iter().take_while(|i| i.is_phi()).map(MirInst::dest).collect();
                         let into: HashSet<ValueId> = live_in[s.index()].iter().filter(|v| !phis.contains(v)).copied().collect();
                         let mut ops = Vec::new();
-                        // The payloads bound on the taken edge are loads.
+                        let phi_args = phi_args_from(sb, b);
+                        // The taken edge acquires any required payload owner
+                        // before a phi can take it or the scrutinee can die.
                         if let Terminator::JumpIfMatch { taken, payloads, .. } = &term
                             && *taken == s
                         {
-                            let args: HashSet<ValueId> = phi_args_from(sb, b).into_iter().map(|(v, _)| v).collect();
+                            let args: HashSet<ValueId> = phi_args.iter().map(|&(v, _)| v).collect();
                             for &p in payloads {
-                                if self.root(p) == Some(p) && !self.borrowed.contains(&p) && (into.contains(&p) || args.contains(&p)) {
+                                if self.root(p) == Some(p)
+                                    && transfers.acquire_binding(self.borrowed.contains(&p), into.contains(&p), args.contains(&p))
+                                {
                                     ops.push(MirInst::RcInc { dest: tok(&mut new_types), src: p, guard: None });
                                     if let Some(&h) = homes.get(&p) {
                                         let w = if ty_of(func, p).is_int() {
@@ -1770,18 +2007,16 @@ impl Pass {
                                 }
                             }
                         }
-                        // Each φ arg: moved when its root dies on this edge
-                        // (once), else incremented.
+                        // Each successor gets a separate move set. A bound
+                        // payload acquired above can supply one phi owner.
                         let mut moved: HashSet<ValueId> = HashSet::new();
-                        for (v, phi) in phi_args_from(sb, b) {
-                            // A φ that is no root (a number) owns nothing.
-                            if self.root(phi) != Some(phi) {
+                        for (v, phi) in phi_args {
+                            if self.root(phi) != Some(phi) || (self.root(v).is_none() && !self.maybe_object(func, v)) {
                                 continue;
                             }
-                            match self.owned(v) {
-                                // A bound payload was incremented above when it
-                                // flows on: the φ takes that owner.
-                                Some(r) if !into.contains(&r) && moved.insert(r) => {
+                            match transfers.carried(self.owned(v), |r| !into.contains(&r), &moved) {
+                                Some(r) => {
+                                    moved.insert(r);
                                     // The φ's home takes it over.
                                     if let Some(&h) = homes.get(&r) {
                                         let zero = tok(&mut new_types);
@@ -1790,8 +2025,7 @@ impl Pass {
                                         ops.push(MirInst::HomeStore { dest: tok(&mut new_types), home: h, value: zero });
                                     }
                                 }
-                                _ if self.root(v).is_none() && !self.maybe_object(func, v) => {}
-                                _ => ops.push(MirInst::RcInc { dest: tok(&mut new_types), src: v, guard: None }),
+                                None => ops.push(MirInst::RcInc { dest: tok(&mut new_types), src: v, guard: None }),
                             }
                         }
                         // Owned roots that die on this edge.
@@ -1813,7 +2047,7 @@ impl Pass {
         // never reads dies at the start. Not when the entry is a jump
         // target, where these ops would run again.
         let entry = func.entry;
-        let entry_targeted = func.blocks.iter().any(|b| b.term.as_ref().is_some_and(|t| t.succs().contains(&entry)));
+        let entry_targeted = func.blocks.iter().any(|b| b.term.as_ref().is_some_and(|t| t.targets(entry)));
         if !entry_targeted {
             let mut ops = Vec::new();
             for &p in &func.params {
@@ -1970,7 +2204,7 @@ fn place_edge(func: &mut MirFunc, pred: BlockId, succ: BlockId, ops: Vec<MirInst
         .blocks
         .iter()
         .filter_map(|b| b.term.as_ref())
-        .map(|t| t.succs().into_iter().filter(|s| *s == succ).count())
+        .map(|t| t.successors().filter(|s| *s == succ).count())
         .sum();
     if edges_in == 1 && succ != func.entry {
         let b = func.block_mut(succ);
@@ -2036,6 +2270,117 @@ fn reverse_postorder(func: &MirFunc) -> Vec<BlockId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalar_store_in_ok_arm_preserves_the_owned_error_word() {
+        let source = r#"
+func @consume(v0: heapref) -> i64 {
+bb0:
+    v1, v2 = call.maybe_obj 9 v0
+    v3 = iconst.i64 0
+    v4 = icmp.eq v2, v3
+    brif v4, bb1, bb2
+bb1:
+    v5 = storeindex.num v0, v3, v1
+    return v3
+bb2:
+    v6 = word.heapref.maybe_obj v1
+    v7 = matchpayload v6, 0
+    return v7
+}
+"#;
+        let mut f = crate::mir::parse_func(source).expect("pair with a scalar success and a boxed error");
+        insert_rc_all([(None, &mut f)], &HashMap::new());
+        // The call already supplied one owner. Casting the Err payload
+        // must not acquire a second one and strand the original.
+        let err = &f.blocks[2].insts;
+        assert!(!err.iter().any(|i| matches!(i, MirInst::RcInc { src: ValueId(6), .. })), "{f}");
+        assert!(err.iter().any(|i| matches!(i, MirInst::RcDec { src: ValueId(1), .. })), "{f}");
+    }
+
+    #[test]
+    fn frame_transfer_moves_a_dying_root_once_per_edge() {
+        let transfers = FrameTransfers::get();
+        let root = ValueId(4);
+        let mut moved = HashSet::new();
+        assert_eq!(transfers.carried(None, |_| true, &moved), None);
+        assert_eq!(transfers.carried(Some(root), |_| false, &moved), None);
+        assert_eq!(transfers.carried(Some(root), |_| true, &moved), Some(root));
+        moved.insert(root);
+        assert_eq!(transfers.carried(Some(root), |_| true, &moved), None);
+        let other = ValueId(5);
+        assert_eq!(transfers.carried(Some(other), |_| true, &moved), Some(other));
+    }
+
+    #[test]
+    fn frame_transfer_preserves_borrowed_and_owned_returns() {
+        let source = "func @id(v0: heapref) -> heapref {\nbb0:\n    return v0\n}\n";
+        let mut borrowed = crate::mir::parse_func(source).expect(source);
+        let mut owned = borrowed.clone();
+        let twins = HashMap::from([(Label(1), Label(2))]);
+        insert_rc_all([(Some(Label(1)), &mut borrowed), (Some(Label(2)), &mut owned)], &twins);
+        assert!(matches!(rc_ops(&borrowed).as_slice(), [MirInst::RcInc { src: ValueId(0), .. }]), "{borrowed}");
+        assert!(rc_ops(&owned).is_empty(), "{owned}");
+    }
+
+    #[test]
+    fn phi_transfer_counts_repeated_sources_per_edge() {
+        // Both arms feed the same two phis. An owned source can move
+        // once on each mutually exclusive edge unless the join reads it.
+        let source = r#"
+func @join(v0: heapref, v1: bool) -> i64 {
+bb0:
+    v2 = call.heapref 9 v0
+    brif v1, bb1, bb2
+bb1:
+    jump bb3
+bb2:
+    jump bb3
+bb3:
+    v3 = phi.heapref [bb1: v2, bb2: v2]
+    v4 = phi.heapref [bb1: v2, bb2: v2]
+    v5 = call.i64 10 v3, v4
+    return v5
+}
+"#;
+        for (input, increments) in [(source.to_owned(), 1), (source.replace("10 v3, v4", "10 v3, v4, v2"), 2)] {
+            let mut f = crate::mir::parse_func(&input).expect("diamond with two owned phis");
+            insert_rc_all([(None, &mut f)], &HashMap::new());
+            for arm in &f.blocks[1..=2] {
+                let acquired = arm.insts.iter().filter(|i| matches!(i, MirInst::RcInc { src: ValueId(2), .. })).count();
+                assert_eq!(acquired, increments, "{f}");
+                assert!(!arm.insts.iter().any(|i| matches!(i, MirInst::RcDec { src: ValueId(2), .. })), "{f}");
+            }
+        }
+    }
+
+    #[test]
+    fn match_binding_acquires_once_before_repeated_phi_transfers() {
+        let source = r#"
+func @bind(v0: heapref) -> heapref {
+bb0:
+    v1 = call.heapref 9 v0
+    v2 = matchpayload v1, 0
+    jumpifmatch v1, 0, v2, bb1, bb2
+bb1:
+    v3 = phi.heapref [bb0: v2]
+    v4 = phi.heapref [bb0: v2]
+    v5 = call.heapref 10 v3, v4
+    return v5
+bb2:
+    return v0
+}
+"#;
+        let mut f = crate::mir::parse_func(source).expect("match with two phi consumers");
+        insert_rc_all([(None, &mut f)], &HashMap::new());
+        let increments = |b: &MirBlock| b.insts.iter().filter(|i| matches!(i, MirInst::RcInc { src: ValueId(2), .. })).count();
+        assert_eq!(increments(&f.blocks[0]), 0, "{f}");
+        assert_eq!(increments(&f.blocks[1]), 2, "{f}");
+        assert_eq!(increments(&f.blocks[2]), 0, "{f}");
+        let hit = &f.blocks[1].insts;
+        let release = hit.iter().position(|i| matches!(i, MirInst::RcDec { src: ValueId(1), .. })).expect("release scrutinee");
+        assert!(hit[..release].iter().any(|i| matches!(i, MirInst::RcInc { src: ValueId(2), .. })), "{f}");
+    }
 
     fn rc_ops(f: &MirFunc) -> Vec<&MirInst> {
         f.blocks[0].insts.iter().filter(|i| matches!(i, MirInst::RcInc { .. } | MirInst::RcDec { .. })).collect()

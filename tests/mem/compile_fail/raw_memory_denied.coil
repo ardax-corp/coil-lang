@@ -1,0 +1,7 @@
+// @expected E0414 — raw memory reaches past every other grant: `mem::raw`
+// needs `--allow-memory`, which `--allow-all` does not include.
+use mem::raw::load64;
+
+fn main() {
+    let _ = load64(0);
+}

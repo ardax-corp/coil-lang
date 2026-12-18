@@ -1,0 +1,61 @@
+// @skip memory-arena Arena does not promise immediate finalizer execution.
+// @skip memory-gc Conservative roots can delay finalizers.
+use gc::collect;
+use tests::assert;
+
+shared class Row {
+    pub id: int,
+}
+
+static let drops: int = 0;
+
+impl Row {
+    fn drop() {
+        drops = drops * 10 + self.id;
+    }
+}
+
+#[inline(never)]
+fn repeated(Row row, int n) -> Vec<Row> {
+    let rows: Vec<Row> = Vec::with_capacity(n);
+    let i = 0;
+    while i < n {
+        rows.push(row);
+        i += 1;
+    }
+    return rows;
+}
+
+#[inline(never)]
+fn use_rows(Vec<Row> rows) -> int {
+    return rows[0].id + rows[rows.len() - 1].id;
+}
+
+fn release_rows(int id) -> int {
+    return use_rows(repeated(new Row(id), 65));
+}
+
+test("a vector of aliases keeps its child and releases it once") {
+    drops = 0;
+    let held = new Row(3);
+    assert!(use_rows(repeated(held, 65)) == 6);
+    collect();
+    assert!(drops == 0 && held.id == 3);
+    assert!(release_rows(1) == 2);
+    collect();
+    assert!(drops == 1);
+    assert!(release_rows(2) == 4);
+    collect();
+    assert!(drops == 12 && held.id == 3);
+}
+
+test("a distinct interior edge survives a mixed vector release") {
+    let other = new Row(5);
+    let row = new Row(6);
+    let rows = repeated(row, 64);
+    rows[31] = other;
+    assert!(rows[31].id == 5 && rows[32].id == 6);
+    assert!(use_rows(rows) == 12);
+    collect();
+    assert!(row.id == 6 && other.id == 5);
+}

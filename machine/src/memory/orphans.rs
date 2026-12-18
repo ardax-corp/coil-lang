@@ -14,14 +14,9 @@ use std::sync::Mutex;
 
 use super::Heap;
 
-/// An orphan heap: only [`ORPHANS`]' lock reaches it.
-struct Orphan(Box<Heap>);
-
-// SAFETY: an orphan is touched only under [`ORPHANS`]' lock, by one thread
-// at a time, and nothing else holds a reference into its state.
-unsafe impl Send for Orphan {}
-
-static ORPHANS: Mutex<Vec<Orphan>> = Mutex::new(Vec::new());
+/// Each queued address owns a boxed heap. Only the holder of this
+/// mutex can reconstruct it, and every address is consumed exactly once.
+static ORPHANS: Mutex<super::slab::WordQueue> = Mutex::new(super::slab::WordQueue::new());
 
 /// Keep `heap`, whose thread is done, while other heaps name objects of it;
 /// drop it when none do.
@@ -31,7 +26,11 @@ pub fn adopt_orphan(mut heap: Heap) {
         return;
     }
     heap.set_orphaned(true);
-    ORPHANS.lock().unwrap_or_else(|e| e.into_inner()).push(Orphan(Box::new(heap)));
+    {
+        let mut list = ORPHANS.lock().unwrap_or_else(|e| e.into_inner());
+        list.set_code(heap.slab_code());
+        list.push(Box::into_raw(Box::new(heap)) as u64);
+    }
     // Something may have been handed over before it was marked.
     reap_orphans_now();
 }
@@ -57,10 +56,17 @@ fn reap_orphans_now() {
     // Another thread reaping: it sees what is due when it is done (the
     // mark was set again by any later hand-over).
     let Ok(mut list) = ORPHANS.try_lock() else { return };
-    list.retain_mut(|Orphan(heap)| {
+    for addr in list.take() {
+        // SAFETY: adoption transfers the box to the queue. Taking all
+        // entries removes that ownership before any heap is accessed.
+        let mut heap = unsafe { Box::from_raw(addr as *mut Heap) };
         heap.drain_remote_frees();
-        heap.xlive() > 0
-    });
+        if heap.xlive() > 0 {
+            list.set_code(heap.slab_code());
+            list.push(Box::into_raw(heap) as u64);
+        }
+    }
+    if list.len() == 0 { list.set_code(None); }
 }
 
 /// How many orphan heaps there are (tests).

@@ -4,11 +4,11 @@ name: CI
 # and slow ones (the rc-check count check, auto-par, the MIR cells, macOS)
 # live in ci-extended.yml and run only when asked: see the top of that file.
 #
-#   Linux:    clippy, fmt, test (two halves), test corpus, c abi (aarch64
+#   Linux:    clippy, fmt, test (three shards), test corpus, c abi (aarch64
 #             under qemu), test (release
 #             checks), harness builds and cells, wasm, wasm codegen parity
 #             ->  `linux-ok`
-#   Windows:  clippy, test (two halves), harness. Starts once clippy and fmt
+#   Windows:  clippy, test (three shards), harness. Starts once clippy and fmt
 #             pass, beside the rest of Linux, and on a pull request only once
 #             it is ready for review (`ready_for_review` starts a full run).
 #   `ci-ok`:  the one check branch protection requires: Linux and Windows
@@ -129,16 +129,16 @@ jobs:
 
 
   # The workspace suite minus the two corpus-wide tests (`test corpus`), in
-  # two halves on two runners (scripts/ci_test.sh): cargo runs one test
+  # three shards (scripts/ci_test.sh): cargo runs one test
   # binary after another, and a few slow CLI binaries are half of the time.
   test:
-    name: test (ubuntu-latest, ${{ matrix.shard }}/2)
+    name: test (ubuntu-latest, ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
 
@@ -174,8 +174,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      # `test corpus` restores this cache too. The second half builds every
-      # crate's tests, so its cache is the one kept.
+      # `test corpus` restores this cache too. Keep one writer for the shared key.
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
@@ -185,13 +184,24 @@ jobs:
       - name: Build all CLI binaries
         run: cargo build
 
-      - name: Workspace tests (${{ matrix.shard }}/2)
+      - name: Disk use after build
+        run: &workspace-disk |
+          df -BM .
+          for dir in target/debug ~/.cargo/registry; do
+            if [ -d "$dir" ]; then du -sm "$dir"; fi
+          done
+
+      - name: Workspace tests (${{ matrix.shard }}/3)
         # shellcheck disable=SC2086 # CORPUS_TESTS_SKIP is a word list
         run: scripts/ci_test.sh ${{ matrix.shard }} $CORPUS_TESTS_SKIP
 
       - name: Showcase project tests
         if: matrix.shard == 2
         run: BIN=./target/debug/coil ./examples/projects/run-tests.sh
+
+      - name: Disk use after workspace tests
+        if: always()
+        run: *workspace-disk
 
 
   # The two corpus-wide tests `test` skips: HIR for every positive `.coil`
@@ -200,7 +210,7 @@ jobs:
   test-corpus:
     name: test corpus (ubuntu-latest)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - *pick-stdlib
@@ -609,9 +619,9 @@ jobs:
           cargo clippy --workspace --lib --tests --bins -- -D warnings
 
 
-  # The workspace suite in the same two halves as on Linux.
+  # The workspace suite in the same three shards as on Linux.
   test-windows-gnu:
-    name: test (windows-gnu, ${{ matrix.shard }}/2)
+    name: test (windows-gnu, ${{ matrix.shard }}/3)
     needs: [clippy, fmt]
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: windows-latest
@@ -619,7 +629,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - *pick-stdlib
@@ -658,7 +668,7 @@ jobs:
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
           cargo build
 
-      - name: Workspace tests (${{ matrix.shard }}/2)
+      - name: Workspace tests (${{ matrix.shard }}/3)
         shell: msys2 {0}
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"

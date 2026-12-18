@@ -1,0 +1,36 @@
+use gc::collect;
+use tests::assert;
+
+shared class Item {
+    pub id: int,
+}
+
+#[inline(never)]
+fn suffix(Vec<Item> src, int from) -> Vec<Item> {
+    let out: Vec<Item> = Vec::new();
+    let i = from;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1;
+    }
+    return out;
+}
+
+#[inline(never)]
+fn build() -> Vec<Item> {
+    let a = new Item(1);
+    let b = new Item(2);
+    let src: Vec<Item> = [b, a, a, b, a];
+    let out = suffix(src, 1);
+    src[1] = new Item(3);
+    return out;
+}
+
+test("a mixed suffix owns repeated aliases after the source leaves scope") {
+    let out = build();
+    out[0] = new Item(4);
+    collect();
+    assert!(out.len() == 4 && out[0].id == 4 && out[2].id == 2);
+    out[1].id = 5;
+    assert!(out[3].id == 5);
+}

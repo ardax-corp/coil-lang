@@ -831,14 +831,6 @@ pub enum MirInst {
         msg: ValueId,
         explicit: bool,
     },
-    /// `FORMAT n` (I4 / Q9 R1). Dest / `fmt` are [`MirTy::HeapRef`].
-    /// Reconstructs the shipped opcode — not a second Format lowering.
-    /// Allocating safepoint (R3); pair with [`Self::GcBarrier`].
-    Format {
-        dest: ValueId,
-        fmt: ValueId,
-        args: Vec<ValueId>,
-    },
     /// `STRINGIFY` (I4 / Q9 R1). Dest is [`MirTy::HeapRef`].
     /// Allocating safepoint (R3); pair with [`Self::GcBarrier`].
     Stringify {
@@ -1401,7 +1393,6 @@ impl MirInst {
             | Self::Print { dest, .. }
             | Self::FreeEarly { dest, .. }
             | Self::Panic { dest, .. }
-            | Self::Format { dest, .. }
             | Self::Stringify { dest, .. }
             | Self::Cow { dest, .. }
             | Self::CowIndex { dest, .. }
@@ -1459,7 +1450,6 @@ impl MirInst {
             | Self::Print { dest, .. }
             | Self::FreeEarly { dest, .. }
             | Self::Panic { dest, .. }
-            | Self::Format { dest, .. }
             | Self::Stringify { dest, .. }
             | Self::Cow { dest, .. }
             | Self::CowIndex { dest, .. }
@@ -1534,18 +1524,21 @@ impl MirInst {
         matches!(self, Self::Phi { .. })
     }
 
-    pub fn operands(&self) -> Vec<ValueId> {
+    /// Keep common scalar instructions inline. Calls, φs and vector
+    /// operations may have arbitrarily many operands.
+    pub fn operands(&self) -> smallvec::SmallVec<[ValueId; 4]> {
+        use smallvec::{SmallVec, smallvec};
         match self {
-            Self::Const { .. } | Self::Probe { .. } => Vec::new(),
-            Self::Bin { lhs, rhs, .. } | Self::Cmp { lhs, rhs, .. } | Self::StrEq { lhs, rhs, .. } => vec![*lhs, *rhs],
-            Self::Unary { src, .. } | Self::Cast { src, .. } => vec![*src],
+            Self::Const { .. } | Self::Probe { .. } => SmallVec::new(),
+            Self::Bin { lhs, rhs, .. } | Self::Cmp { lhs, rhs, .. } | Self::StrEq { lhs, rhs, .. } => smallvec![*lhs, *rhs],
+            Self::Unary { src, .. } | Self::Cast { src, .. } => smallvec![*src],
             Self::Phi { args, .. } => args.iter().map(|(_, v)| *v).collect(),
-            Self::HostInvoke { args, .. } | Self::Ffi { args, .. } | Self::ExternCall { args, .. } | Self::Call { args, .. } => args.clone(),
+            Self::HostInvoke { args, .. } | Self::Ffi { args, .. } | Self::ExternCall { args, .. } | Self::Call { args, .. } => SmallVec::from_slice(args),
             Self::CallIndirect { callee, args, .. } => args.iter().copied().chain([*callee]).collect(),
-            Self::MatchPayload { scrutinee, .. } => vec![*scrutinee],
-            Self::ProductLoad { object, .. } => vec![*object],
+            Self::MatchPayload { scrutinee, .. } => smallvec![*scrutinee],
+            Self::ProductLoad { object, .. } => smallvec![*object],
             Self::HeapFieldStore { object, value, owned, .. } => [*object, *value].into_iter().chain(owned.filter(|o| o != value)).collect(),
-            Self::Index { array, index, .. } => vec![*array, *index],
+            Self::Index { array, index, .. } => smallvec![*array, *index],
             Self::StoreIndex {
                 array,
                 index,
@@ -1553,37 +1546,32 @@ impl MirInst {
                 owned,
                 ..
             } => [*array, *index, *value].into_iter().chain(owned.filter(|o| o != value)).collect(),
-            Self::ArrayLen { array, .. } => vec![*array],
+            Self::ArrayLen { array, .. } => smallvec![*array],
             Self::ResumeCoro { handle, send, .. } => {
-                let mut v = vec![*handle];
+                let mut v = smallvec![*handle];
                 if let Some(s) = send {
                     v.push(*s);
                 }
                 v
             }
-            Self::Yield { value, .. } => vec![*value],
-            Self::DoneCoro { handle, .. } => vec![*handle],
-            Self::LoadStatic { .. } | Self::HomeLoad { .. } => Vec::new(),
-            Self::StoreStatic { value, .. } | Self::HomeStore { value, .. } | Self::ClearWord { value, .. } | Self::KeepAlive { value, .. } => vec![*value],
+            Self::Yield { value, .. } => smallvec![*value],
+            Self::DoneCoro { handle, .. } => smallvec![*handle],
+            Self::LoadStatic { .. } | Self::HomeLoad { .. } => SmallVec::new(),
+            Self::StoreStatic { value, .. } | Self::HomeStore { value, .. } | Self::ClearWord { value, .. } | Self::KeepAlive { value, .. } => smallvec![*value],
             Self::ArrayPush { array, value, owned, .. } => [*array, *value].into_iter().chain(owned.filter(|o| o != value)).collect(),
-            Self::LaneIndex { array, index, .. } => vec![*array, *index],
+            Self::LaneIndex { array, index, .. } => smallvec![*array, *index],
             Self::LaneStore { array, index, lo, hi, more, .. } => [*array, *index, *lo, *hi].into_iter().chain(more.iter().copied()).collect(),
             Self::LanePush { array, lo, hi, more, .. } => [*array, *lo, *hi].into_iter().chain(more.iter().copied()).collect(),
-            Self::LanesToWords { array, .. } => vec![*array],
-            Self::Alloc { elems, .. } => elems.clone(),
-            Self::GcBarrier { object, .. } => vec![*object],
-            Self::String { .. } | Self::CodePtr { .. } => Vec::new(),
-            Self::Print { src, .. } | Self::FreeEarly { value: src, .. } | Self::Stringify { src, .. } | Self::Cow { src, .. } | Self::CowPin { src, .. } | Self::Panic { msg: src, .. } => vec![*src],
-            Self::CowUnpin { src, saved, .. } => vec![*src, *saved],
-            Self::CowIndex { array, index, .. } => vec![*array, *index],
+            Self::LanesToWords { array, .. } => smallvec![*array],
+            Self::Alloc { elems, .. } => SmallVec::from_slice(elems),
+            Self::GcBarrier { object, .. } => smallvec![*object],
+            Self::String { .. } | Self::CodePtr { .. } => SmallVec::new(),
+            Self::Print { src, .. } | Self::FreeEarly { value: src, .. } | Self::Stringify { src, .. } | Self::Cow { src, .. } | Self::CowPin { src, .. } | Self::Panic { msg: src, .. } => smallvec![*src],
+            Self::CowUnpin { src, saved, .. } => smallvec![*src, *saved],
+            Self::CowIndex { array, index, .. } => smallvec![*array, *index],
             Self::RcInc { src, guard, .. } | Self::RcDec { src, guard, .. } => std::iter::once(*src).chain(*guard).collect(),
-            Self::RcReuse { src, .. } => vec![*src],
+            Self::RcReuse { src, .. } => smallvec![*src],
             Self::AllocAt { slot, elems, .. } => slot.iter().copied().chain(elems.iter().copied()).collect(),
-            Self::Format { fmt, args, .. } => {
-                let mut v = vec![*fmt];
-                v.extend(args.iter().copied());
-                v
-            }
             Self::ByteScan { from, bound, streams, scalars, .. } => [*from, *bound]
                 .into_iter()
                 .chain(streams.iter().flat_map(|&(a, i)| [a, i]))
@@ -1715,12 +1703,6 @@ impl MirInst {
                     *g = map(*g);
                 }
             }
-            Self::Format { fmt, args, .. } => {
-                *fmt = map(*fmt);
-                for v in args.iter_mut() {
-                    *v = map(*v);
-                }
-            }
             Self::ByteScan { from, bound, streams, scalars, .. } => {
                 *from = map(*from);
                 *bound = map(*bound);
@@ -1792,16 +1774,16 @@ impl Terminator {
     }
 
     pub fn succs(&self) -> Vec<BlockId> {
+        self.successors().collect()
+    }
+
+    /// Successors in branch order, including both edges to a shared target.
+    pub fn successors(&self) -> impl Iterator<Item = BlockId> {
         match *self {
-            Self::Jump { dest } => vec![dest],
-            Self::Br {
-                taken, not_taken, ..
-            }
-            | Self::JumpIfMatch {
-                taken, not_taken, ..
-            } => vec![taken, not_taken],
-            Self::Return { .. } | Self::Unreachable => Vec::new(),
-        }
+            Self::Jump { dest } => [Some(dest), None],
+            Self::Br { taken, not_taken, .. } | Self::JumpIfMatch { taken, not_taken, .. } => [Some(taken), Some(not_taken)],
+            Self::Return { .. } | Self::Unreachable => [None, None],
+        }.into_iter().flatten()
     }
 
     /// The values this terminator reads: a branch's condition, a match's

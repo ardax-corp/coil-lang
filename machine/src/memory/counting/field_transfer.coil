@@ -1,0 +1,10 @@
+// A field replacement retires an edge. An append has no prior edge.
+// A frame owner can move only for the stored value. Otherwise acquire the
+// incoming edge and discharge any independent frame owner.
+const MOVE = FRAME & DIRECT;
+
+const ACQUIRE = 1 ^ MOVE;
+
+const DISCHARGE = FRAME ^ MOVE;
+
+const PLAN = ACQUIRE + 2 * OCCUPIED + 4 * DISCHARGE;

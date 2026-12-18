@@ -1,0 +1,37 @@
+// Packed byte arguments carry separate counts even when they alias.
+// After the workers return, a write preserves the caller's other copy.
+// @output 163840 327680 327679 163839
+use io::sync::print;
+use string::{format, to_bytes};
+
+fn equal_bytes(Vec<byte> left, Vec<byte> right) -> int {
+    let total = 0;
+    let i = 0;
+    while i < 327680 {
+        if left[i] == right[i] {
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+fn main() {
+    let a = "abcdefghij";
+    let b = "abcde12345";
+    let k = 0;
+    while k < 15 {
+        a = a + a;
+        b = b + b;
+        k = k + 1;
+    }
+    let left = to_bytes(a);
+    let right = to_bytes(b);
+    let separate = equal_bytes(left, right);
+    let repeated = equal_bytes(left, left);
+    let saved = left;
+    left[0] = 0 as byte;
+    let changed = equal_bytes(left, saved);
+    let again = equal_bytes(left, right);
+    let _ = print(format("%i %i %i %i", separate, repeated, changed, again));
+}

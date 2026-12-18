@@ -1,0 +1,45 @@
+// @skip memory-arena Checks Counting reclamation.
+// @skip memory-gc Checks Counting reclamation.
+// @output 24 2 12
+use gc::collect;
+use io::sync::print;
+use string::format;
+
+shared class Child {
+    pub id: int,
+}
+
+static let drops: int = 0;
+
+static let total: int = 0;
+
+impl Child {
+    fn drop() {
+        drops += 1;
+        total += self.id;
+    }
+}
+
+class Cell<T> {
+    pub item: T,
+}
+
+#[inline(never)]
+fn replace() -> int {
+    let a = new Child(5);
+    let b = new Child(7);
+    let refs: Vec<Cell<Child>> = [];
+    refs.push(new Cell(a));
+    refs.push(new Cell(b));
+    let nums: Vec<Cell<int>> = [];
+    nums.push(new Cell(10));
+    refs[0].item = b;
+    return refs[0].item.id + refs[1].item.id + nums[0].item;
+}
+
+fn main() {
+    let sum = replace();
+    collect();
+    collect();
+    let _ = print(format("%i %i %i", sum, drops, total));
+}

@@ -1,0 +1,46 @@
+// A second suspended, closeable generator belongs to the running
+// scope. The blocked task and its generator alone cannot cover it.
+use tests::assert;
+use task::{scope, Scope, Channel};
+use gc::collect;
+
+static let closed: int = 0;
+
+gen fn spare() -> coroutine<int, unit, int> {
+    defer {
+        closed += 1;
+    }
+    yield 17;
+    return 25;
+}
+
+gen fn receiver(Channel<int> ch) -> coroutine<int, unit, int> {
+    let n = match ch.recv() {
+        Result::Ok(x) => x,
+        Result::Err(_) => -1,
+    };
+    yield n;
+    return 0;
+}
+
+test("an independently suspended generator needs its own publication") {
+    let ch: Channel<int> = task::channel(1);
+    let total = scope(fn (Scope s) use (ch) {
+        let g = spare();
+        let first = (resume g).expect_yield();
+        let t = s.spawn(fn () use (ch) {
+            let h = receiver(ch);
+            (resume h).expect_yield()
+        });
+        task::yield_now();
+        collect();
+        let _ = ch.send(8);
+        let last = (resume g).expect_return();
+        match t.join() {
+            Result::Ok(n) => first + last + n,
+            Result::Err(_) => -1,
+        }
+    });
+    assert!(total == Result::Ok(50));
+    assert!(closed == 1);
+}

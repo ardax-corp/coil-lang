@@ -1,0 +1,86 @@
+// `#[no_alloc]` (memory strategies, step 1): a function that works on
+// numbers and addresses compiles, also when it calls another such
+// function, recurses, or is inlined at every call.
+// @needs ffi
+// @flags --allow-memory --allow-libc
+use tests::assert;
+use mem::raw::{load64, store64, fetch_add64};
+
+extern "c" {
+    fn malloc(int n) -> int;
+    fn free(int p);
+}
+
+#[no_alloc]
+fn bump(int top, int n) -> int {
+    let at = load64(top);
+    store64(top, at + n);
+    return at;
+}
+
+#[no_alloc]
+fn align(int n) -> int {
+    return (n + 7) / 8 * 8;
+}
+
+#[no_alloc]
+fn take(int top, int n) -> int {
+    return bump(top, align(n));
+}
+
+#[no_alloc]
+fn count_down(int top, int n) -> int {
+    if n == 0 {
+        return load64(top);
+    }
+    let _ = fetch_add64(top, 1);
+    return count_down(top, n - 1);
+}
+
+#[no_alloc]
+fn sum_to(int n) -> int {
+    let s = 0;
+    let i = 0;
+    while i < n {
+        s = s + i;
+        i = i + 1;
+    }
+    return s;
+}
+
+test("a bump pointer written as no_alloc functions") {
+    let top = malloc(8);
+    store64(top, 4096);
+    assert!(take(top, 3) == 4096);
+    assert!(take(top, 9) == 4104);
+    assert!(load64(top) == 4120);
+    free(top);
+}
+
+test("recursion and loops stay free of memory events") {
+    let top = malloc(8);
+    store64(top, 0);
+    assert!(count_down(top, 5) == 5);
+    assert!(sum_to(10) == 45);
+    free(top);
+}
+
+#[realtime]
+#[no_alloc]
+fn mix(int buf, int frames) -> int {
+    let i = 0;
+    while i < frames {
+        store64(buf + i * 8, load64(buf + i * 8) * 2);
+        i = i + 1;
+    }
+    return frames;
+}
+
+test("a realtime function can be no_alloc too") {
+    let buf = malloc(32);
+    store64(buf, 1);
+    store64(buf + 8, 2);
+    assert!(mix(buf, 2) == 2);
+    assert!(load64(buf + 8) == 4);
+    free(buf);
+}
