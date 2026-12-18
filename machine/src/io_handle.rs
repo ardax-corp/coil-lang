@@ -296,6 +296,35 @@ impl WaitHandle {
             WaitInner::Socket(_) => None,
         }
     }
+
+    /// One word naming this handle in the `io::reactor` table: the fd; on
+    /// Windows the socket or handle shifted left, with bit 0 set for a handle.
+    pub(crate) fn key(self) -> u64 {
+        match self.inner {
+            #[cfg(any(unix, target_os = "wasi"))]
+            WaitInner::Fd(fd) => fd as u32 as u64,
+            #[cfg(windows)]
+            WaitInner::Socket(s) => s << 1,
+            #[cfg(windows)]
+            WaitInner::File(h) => ((h as u64) << 1) | 1,
+        }
+    }
+
+    /// The handle [`Self::key`] names.
+    pub(crate) fn from_key(key: u64) -> Self {
+        #[cfg(any(unix, target_os = "wasi"))]
+        {
+            Self { inner: WaitInner::Fd(key as u32 as std::os::fd::RawFd) }
+        }
+        #[cfg(windows)]
+        {
+            if key & 1 == 0 {
+                Self { inner: WaitInner::Socket(key >> 1) }
+            } else {
+                Self { inner: WaitInner::File((key >> 1) as usize) }
+            }
+        }
+    }
 }
 
 trait AsWaitSocket {
