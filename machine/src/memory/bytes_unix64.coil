@@ -1,4 +1,4 @@
-// Linux x86-64 and AArch64 LP64, glibc and musl. Pointers,
+// Selected LP64 Unix targets. Pointers,
 // size_t and Coil int each occupy one word. malloc and realloc align for at least
 // eight bytes even for a short request. Match Layout(size, 8): rounding
 // up to eight must still fit isize.
@@ -8,6 +8,7 @@ extern "c" {
     fn malloc(int size) -> int;
     fn realloc(int addr, int size) -> int;
     fn free(int addr);
+    fn memset(int addr, int value, int len) -> int;
 }
 
 fn system_alloc(int size) -> int {
