@@ -298,6 +298,11 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         plan.ffi_callbacks |= !entry.exports.is_empty();
         let refused = plan.refused.clone();
         let isa = aot_isa(&entry.target_cpu, entry.target.as_deref())?;
+        // The lifetime record extends a private linked call site only.
+        // Archives and reusable images still carry no such certificate.
+        plan.active_records = entry.main && entry.exports.is_empty()
+            && isa.triple().to_string() == "x86_64-unknown-linux-gnu";
+        plan.wait_records = plan.active_records;
         let compile_isa = isa.clone();
         let builder = cranelift_object::ObjectBuilder::new(isa, "coil_aot", default_libcall_names()).map_err(|e| e.to_string())?;
         let mut module = cranelift_object::ObjectModule::new(builder);
@@ -1052,6 +1057,7 @@ fn jit_reserve(bodies: &[NativeBody], plan: &Plan) -> usize {
 
 struct Plan {
     wait_records: bool,
+    active_records: bool,
     /// Indices into `bodies` that compile.
     compile: Vec<usize>,
     by_label: HashMap<Label, usize>,
@@ -2096,7 +2102,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     // in it (step 4c): none under the arena, where every object is born
     // immortal already.
     let region_alloc = if arena { None } else { hook(compiler::macros::MEM_REGION_ALLOC) };
-    Plan { wait_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), born_count, born_traced, region_alloc }
+    Plan { wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), born_count, born_traced, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -5453,6 +5459,7 @@ struct Lower<'a> {
     /// Where the homes live: this frame's slot (`[next, n, words...]` is
     /// not needed: they are copied out at a panic), or the pad's pointer.
     homes_slot: Option<cranelift_codegen::ir::StackSlot>,
+    active_mask: u64,
     /// Where [`Self::anchor`] stores.
     anchor_slots: HashMap<ValueId, cranelift_codegen::ir::StackSlot>,
     /// The values the block being lowered has anchored.
@@ -5809,6 +5816,7 @@ impl<'a> Lower<'a> {
             known_arms: HashMap::default(),
             in_loop: false,
             homes_slot: None,
+            active_mask: 0,
             anchor_slots: HashMap::default(),
             anchored: HashSet::default(),
             homes_ptr: None,
@@ -5991,7 +5999,9 @@ impl<'a> Lower<'a> {
         self.b.set_cold_block(cold);
         self.b.switch_to_block(cold);
         let cx = self.cx();
+        let prev = (self.active_mask != 0).then(|| self.push_call());
         self.b.ins().call(self.collect, &[cx]);
+        if let Some(prev) = prev { self.pop_call(prev); }
         // Its `drop`s may resize an array.
         self.drop_views();
         // A heap still over its cap after a full collection stops the call.
@@ -8326,6 +8336,9 @@ impl<'a> Lower<'a> {
                     self.b.ins().stack_store(types::I64, zero, slot, (i * 8) as i32);
                 }
                 self.homes_slot = Some(slot);
+                if self.plan.active_records {
+                    self.active_mask = exact_counted_homes(f);
+                }
             }
             self.pad_fn = self.body_index.and_then(|i| self.pad_refs.get(&i).copied());
         }
@@ -10707,7 +10720,8 @@ impl<'a> Lower<'a> {
     }
 
     fn push_record(&mut self, wait: Option<WaitRecord>) -> cranelift_codegen::ir::Value {
-        // Other calls keep the two-word record, even in this body.
+        let active = wait.is_none() && self.active_mask != 0;
+        // Reuse a single record across non-overlapping calls in this body.
         let slot = match (wait, self.calls_slot) {
             (Some(record), _) => self.b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
                 cranelift_codegen::ir::StackSlotKind::ExplicitSlot, if record.callee.is_some() { 40 } else { 32 }, 3,
@@ -10715,7 +10729,7 @@ impl<'a> Lower<'a> {
             (None, Some(s)) => s,
             (None, None) => {
                 let s = self.b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
-                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 16, 3,
+                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot, if active { 32 } else { 16 }, 3,
                 ));
                 self.calls_slot = Some(s);
                 s
@@ -10732,6 +10746,12 @@ impl<'a> Lower<'a> {
                 let target = self.b.ins().iconst(types::I64, i64::from(pc));
                 self.b.ins().stack_store(types::I64, target, slot, 32);
             }
+            self.b.ins().stack_store(types::I64, base, slot, 16);
+            self.b.ins().stack_store(types::I64, mask, slot, 24);
+        } else if active {
+            site |= machine::native::ACTIVE_HOMES_TAG as i64;
+            let base = self.b.ins().stack_addr(types::I64, self.homes_slot.unwrap(), 0);
+            let mask = self.b.ins().iconst(types::I64, self.active_mask as i64);
             self.b.ins().stack_store(types::I64, base, slot, 16);
             self.b.ins().stack_store(types::I64, mask, slot, 24);
         }
@@ -14820,6 +14840,32 @@ fn slice_in_place_fits(native_id: u16, layout: u8, args: &[ValueId]) -> bool {
 /// A phi of a counting hook ([`Lower::emit_hook`]): its value and its
 /// argument from each predecessor.
 type HookPhi = (ValueId, Vec<(BlockId, ValueId)>);
+
+/// Unwind homes start zero and are cleared before their count is lost.
+/// A counted word alone is insufficient: mixed payloads can be scalar.
+/// Admit only slots whose *every* store is null or a typed heap word.
+fn exact_counted_homes(f: &MirFunc) -> u64 {
+    let Some(mut mask) = f.counted_homes() else { return 0 };
+    if mask == 0 || f.opaque_words { return 0 }
+    let instructions = || f.blocks.iter().flat_map(|b| &b.insts);
+    let known: HashSet<_> = instructions().filter_map(|inst| match inst {
+        MirInst::Const { dest, c: MirConst::I64(0) } => Some(*dest),
+        MirInst::Cast { dest, kind: MirCastKind::Word, src, .. } if counted_inline(ty_of(f, *src)) => Some(*dest),
+        _ => None,
+    }).collect();
+    let mut written = 0;
+    for inst in instructions() {
+        if let MirInst::HomeStore { home, value, .. } = inst
+            && usize::from(*home) < f.homes.len() && *home < 64
+        {
+            written |= 1u64 << home;
+            if !known.contains(value) && !counted_inline(ty_of(f, *value)) {
+                mask &= !(1u64 << home);
+            }
+        }
+    }
+    mask & written
+}
 
 /// Whether a word of type `t` is an object or null by its type, so native
 /// code counts it through the hooks in place ([`Lower::emit_hook`]).

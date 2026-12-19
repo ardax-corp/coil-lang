@@ -1,0 +1,78 @@
+use collections::map::HashMap;
+use gc::collect;
+use io::sync::println;
+use prelude::task::{task_scope_open, task_scope_close, task_spawn, task_join, task_yield, task_cond_new, task_cond_wait, task_cond_notify};
+
+static let log: string = "";
+
+static let saved: Option<Node> = Option::None;
+
+shared class Node {
+    pub name: string,
+    pub next: Option<Node>,
+}
+
+impl Node {
+    fn drop() {
+        log = log + self.name;
+        saved = Option::Some(self);
+        collect();
+    }
+}
+
+class Token {
+    pub id: int,
+}
+
+impl Token {
+    fn drop() {
+        log = log + self.id.show();
+    }
+}
+
+gen fn wait(int key) -> coroutine<unit, unit, int> {
+    let t = new Token(7);
+    let _ = task_cond_wait(key);
+    log = log + t.id.show();
+    return 0;
+}
+
+#[inline(never)]
+fn ring() {
+    let node = new Node("ring", Option::None);
+    node.next = Option::Some(node);
+    collect();
+    if node.name != "ring" || log != "" {
+        panic "lost active cycle";
+    }
+}
+
+fn main() {
+    let words: Vec<string> = ["one", "two", "one"];
+    let counts: HashMap<string, int> = HashMap::new();
+    for word in words {
+        counts.insert(word, counts.get(word).unwrap_or(0) + 1);
+    }
+    ring();
+    collect();
+    let name = match saved {
+        Option::Some(node) => node.name,
+        Option::None => "lost",
+    };
+    saved = Option::None;
+    collect();
+    let token = new Token(3);
+    token.drop();
+    token.drop();
+    let scope = task_scope_open();
+    let key = task_cond_new();
+    let id = task_spawn(scope, wait(key));
+    task_yield();
+    collect();
+    task_cond_notify(key);
+    collect();
+    let _ = task_join(id);
+    let _ = task_scope_close(scope);
+    collect();
+    let _ = println(name + ":" + log + ":" + counts.get("one").unwrap_or(0).show());
+}

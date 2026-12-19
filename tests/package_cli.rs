@@ -2439,3 +2439,71 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[test]
+fn aot_package_keeps_live_owners_and_claims_each_drop_once() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_coil"));
+    let rt = build_matching_coil_rt(&bin);
+    let dir = std::env::temp_dir().join(format!("coil_aot_lifetime_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("app.coil");
+    std::fs::write(&entry, include_str!("aot_lifetime.coil.in")).unwrap();
+    let exe = dir.join("app");
+    let mut cmd = Command::new(bin);
+    cmd.arg("package");
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
+    }
+    let package = cmd.arg(&entry).arg("-o").arg(&exe).env("COIL_RT_LIB", rt).output().unwrap();
+    assert_linked_native_code(&package);
+    let mut run = Command::new(&exe);
+    run.env("COIL_ROOT_PARITY", "report");
+    let output = run_command_with_timeout(run, RUN_SECS);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    assert!(err.contains("parity=ok") && !err.contains("retain-all"), "{err}");
+    let captures: Vec<_> = err.lines().filter_map(|line| line.strip_prefix("coil lifetime: active=")).collect();
+    assert!(captures.iter().any(|line| !line.starts_with("0 ")), "{err}");
+    assert!(captures.iter().any(|line| line.ends_with(" blocked=1")), "{err}");
+    assert_eq!(output.stdout, b"ring:ring377:2\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[test]
+fn aot_package_retires_blocked_and_notified_children_after_root_panic() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_coil"));
+    let rt = build_matching_coil_rt(&bin);
+    let dir = std::env::temp_dir().join(format!("coil_aot_stopped_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for notify in [false, true] {
+        let entry = dir.join(format!("child_{notify}.coil"));
+        let signal = if notify { "task_cond_notify(key); collect();" } else { "" };
+        std::fs::write(&entry, include_str!("stopped_child.coil.in").replace("// SIGNAL", signal)).unwrap();
+        let exe = dir.join(format!("app_{notify}"));
+        let mut cmd = Command::new(&bin);
+        cmd.args(["package", "--memory", "rc"]);
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        let package = cmd.arg(&entry).arg("-o").arg(&exe).env("COIL_RT_LIB", &rt).output().unwrap();
+        assert_linked_native_code(&package);
+        let mut run = Command::new(&exe);
+        run.env("COIL_ROOT_PARITY", "report").env("COIL_RC_LEAKS", "1").env("COIL_MAX_WORKER_THREADS", "1");
+        let output = run_command_with_timeout(run, RUN_SECS);
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && err.contains("panic: main stopped"), "{err}");
+        assert!(!err.contains("coil rc-leaks") && !err.contains("retain-all"), "{err}");
+        assert!(err.contains("parity=ok") && err.contains(" blocked=3"), "{err}");
+        if notify {
+            let (_, after) = err.split_once(" blocked=3").unwrap();
+            assert!(after.contains(" blocked=0"), "{err}");
+        }
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let mut ids = stdout.lines().collect::<Vec<_>>();
+        ids.sort();
+        assert_eq!(ids, ["1", "10", "100"]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

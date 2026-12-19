@@ -378,8 +378,10 @@ Estimate: 7: 4-6 d, 8: 6-9 d, 9: 8-12 d, 10: 8-12 d, 11: 2-3 d, 12: 6-9 d,
       edges, retained cycles, resurrection, allocation pressure and the
       depth boundary. Compare the classifications in debug builds.
 
-Root enumeration, frame masks, suspension, finalizers and physical release
-remain runtime services. They depend on runtime layouts and object lifetime
-rules. Direct C calls alone cannot supply those guarantees. Counting uses
+The [Linux x86-64 GNU AOT lifetime driver](memory.md#linux-x86-64-gnu-aot-lifetime-driver)
+uses the linked Coil bootstrap for typed frame capture, suspension
+generations, finalizer claims and cleanup sequencing. Runtime services
+still supply scheduler and heap facts, execute callbacks and perform
+physical release. Counting uses
 precise roots and counted owners. MarkSweep's conservative stack and
 register scan is a separate collector.
