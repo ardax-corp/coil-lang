@@ -142,8 +142,11 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      the embedding's chunk allocator moved there, and the slab maps its
      chunks through it. Windows maps with `VirtualAlloc`, as the slab's
      chunks now do too (they were `alloc_zeroed`).
-   - On `x86_64-unknown-linux-gnu`, the private bootstrap object links
-     `machine/src/memory/pages_linux_x86_64.coil` for system pages. It takes
+   - On Linux x86-64 and AArch64 with glibc or musl (LP64), the private
+     bootstrap object links `machine/src/memory/bytes_linux64.coil` and
+     `machine/src/memory/pages_linux64.coil`. It reads the target page
+     size from libc. The runtime caches it and passes the alignment mask
+     to protection and release, including for 16 and 64 KiB pages. It takes
      a block from the stock exchange or a miss, clears dirty blocks, reuses
      clean directory levels without faulting them in and calls libc for
      fresh mappings, protection, discard and unmap. Partial releases or

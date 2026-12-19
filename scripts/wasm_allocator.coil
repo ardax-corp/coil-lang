@@ -1,0 +1,67 @@
+// Run with check_wasi_memory.sh. The 64 MiB cap makes 128 MiB requests
+// valid layouts that cannot fit, independently of the layout checks.
+use mem::host::alloc;
+use mem::host::resize;
+use mem::host::free;
+use mem::os::map;
+use mem::os::unmap;
+use mem::os::release;
+use mem::os::protect;
+use mem::os::page_size;
+use mem::raw::load64;
+use mem::raw::store64;
+use io::sync::println;
+
+fn main() {
+    let p = alloc(17);
+    if p == 0 || p % 8 != 0 {
+        panic "unaligned byte allocation";
+    }
+    store64(p, 42);
+    if resize(p, 17, 134217728) != 0 || load64(p) != 42 {
+        panic "failed growth consumed the old allocation";
+    }
+    let q = resize(p, 17, 4097);
+    if q == 0 || q % 8 != 0 || load64(q) != 42 {
+        panic "resize after failure";
+    }
+    free(q, 4097);
+
+    let page = page_size();
+    let len = 1048576;
+    if map(134217728) != 0 {
+        panic "memory limit ignored";
+    }
+    // Twice the memory limit in total. Reuse must not expose old data.
+    let i = 0;
+    while i < 128 {
+        let a = map(len);
+        if a == 0 || a % page != 0 || load64(a) != 0 || load64(a + len - 8) != 0 {
+            panic "dirty or unaligned mapping";
+        }
+        if protect(a, page, 1) {
+            panic "unexpected page protection";
+        }
+        store64(a, 11);
+        store64(a + 8, 22);
+        store64(a + len - 8, 33);
+        release(a + 8, len - 16);
+        if load64(a) != 11 || load64(a + 8) != 0 || load64(a + len - 8) != 33 {
+            panic "partial release";
+        }
+        release(a, page);
+        if load64(a) != 0 {
+            panic "page release";
+        }
+        store64(a, 44);
+        unmap(a, len);
+        i += 1;
+    }
+    let _ = println("reuse OK");
+    // Fits usize, but rounding up to the allocator's page alignment
+    // crosses isize::MAX on wasm32.
+    if map(2147483647) != 0 {
+        panic "impossible page layout";
+    }
+    let _ = println("layout OK");
+}

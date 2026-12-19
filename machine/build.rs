@@ -132,8 +132,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/lifetime.coil");
     println!("cargo:rustc-check-cfg=cfg(coil_linked_lifetime)");
     println!("cargo:rerun-if-changed=bootstrap_bytes.rs");
-    println!("cargo:rerun-if-changed=src/memory/bytes_linux_x86_64.coil");
-    println!("cargo:rerun-if-changed=src/memory/pages_linux_x86_64.coil");
+    println!("cargo:rerun-if-changed=src/memory/bytes_linux64.coil");
+    println!("cargo:rerun-if-changed=src/memory/pages_linux64.coil");
     println!("cargo:rerun-if-changed=bootstrap_native.rs");
     println!("cargo:rerun-if-changed=bootstrap_wasm.rs");
     println!("cargo:rerun-if-changed=../coil-wasm/src/enc.rs");
@@ -168,8 +168,7 @@ fn main() {
                 .expect("compile bootstrap slab");
             let bodies = native_mir::take_native_capture();
             let target = std::env::var("TARGET").unwrap();
-            let linux_gnu = target == "x86_64-unknown-linux-gnu";
-            let bytes = linux_gnu.then(bootstrap_bytes::compile);
+            let bytes = bootstrap_bytes::supported(&target).then(bootstrap_bytes::compile);
             let lifetime = common::supports_linked_lifetime(&target).then(bootstrap_lifetime::compile);
             (bodies, bytes, lifetime)
         })
