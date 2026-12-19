@@ -1,0 +1,70 @@
+name: Desktop memory trial
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/desktop-memory-trials'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: ardax-corp/coil-stdlib
+          ref: 859519b750b0a81ce538e3a88aac4e2e55cda7bd
+          path: .deps/coil-stdlib
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ runner.os == 'Windows' && 'stable-x86_64-pc-windows-gnu' || 'stable' }}
+      - name: Check default desktop memory and the fallback
+        shell: bash
+        run: |
+          set -eu
+          ext=
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export CC=gcc
+            ext=.exe
+          fi
+          coil=target/release/coil$ext
+          build_and_package() {
+            cargo build --release --locked -p coil -p coil-rt
+            id=$("$coil" targets --build-id)
+            test -n "$id"
+            python3 -c 'import pathlib, sys; assert sys.argv[1].encode() in pathlib.Path("target/release/libcoil.a").read_bytes()' "$id"
+            "$coil" package --allow-memory --include-tests --no-build-cache --fold-calls off --strip-symbols none \
+              --root .deps/coil-stdlib/src tests/mem/host_allocator.coil -o "bytes$ext"
+            nm "bytes$ext" >symbols.txt
+            "./bytes$ext"
+          }
+
+          build_and_package
+          default_id=$id
+          grep -E ' T _?coil_bootstrap_system_resize$' symbols.txt
+          python3 scripts/native_check.py .deps/coil-stdlib/src
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            bash scripts/check_darwin_pages.sh "$coil" .deps/coil-stdlib/src
+          fi
+
+          export COIL_DESKTOP_MEMORY=0
+          build_and_package
+          test "$id" != "$default_id"
+          if grep -E ' T _?coil_bootstrap_(system_|capture_span|drive_cleanup)' symbols.txt; then
+            echo "Fallback unexpectedly linked desktop memory" >&2
+            exit 1
+          fi

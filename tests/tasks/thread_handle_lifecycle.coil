@@ -1,0 +1,158 @@
+// A thread handle's lifecycle: it is joined once or detached, never
+// both. A task that joins a running thread waits without taking the
+// handle, so a second joiner or a detach can still win; whoever takes
+// the handle first decides, and the other side fails with JoinFailed.
+use tests::assert;
+use task::{scope, Scope};
+use thread::{channel, detach, join, recv, send, spawn, try_recv, Atomic, Receiver, Thread, ThreadError};
+
+fn seven() -> int {
+    return 7;
+}
+
+// Waits for the go before it answers, so the joiners get there first.
+fn seven_after(Receiver go) -> int {
+    let _ = recv(go);
+    return 7;
+}
+
+// 7 for the value, 0 for JoinFailed, -1 for anything else.
+fn joined(Thread<int> t) -> int {
+    return match join(t) {
+        Result::Ok(v) => v,
+        Result::Err(ThreadError::JoinFailed) => 0,
+        Result::Err(_) => -1,
+    };
+}
+
+// 1 when the detach took the handle, 0 for JoinFailed.
+fn detached(Thread<int> t) -> int {
+    return match detach(t) {
+        Result::Ok(_) => 1,
+        Result::Err(ThreadError::JoinFailed) => 0,
+        Result::Err(_) => -1,
+    };
+}
+
+test("a detached thread can be detached again") {
+    let t = spawn(seven)?;
+    assert!(detached(t) == 1);
+    assert!(detached(t) == 1);
+    assert!(joined(t) == 0);
+}
+
+test("a joined thread cannot be detached") {
+    let t = spawn(seven)?;
+    assert!(joined(t) == 7);
+    assert!(detached(t) == 0);
+}
+
+test("a task joins a thread and gets its value") {
+    let (go_tx, go_rx) = channel()?;
+    let t = spawn(seven_after, go_rx)?;
+    let r = scope(fn (Scope s) use (t, go_tx) {
+        let joiner = s.spawn(fn () use (t) => joined(t));
+        s.spawn(fn () use (go_tx) {
+            let _ = send(go_tx, 1);
+            0
+        });
+        match joiner.join() {
+            Result::Ok(v) => v,
+            Result::Err(_) => -1,
+        }
+    });
+    assert!(r == Result::Ok(7));
+}
+
+test("two tasks join one thread: one gets the value, the other JoinFailed") {
+    let (go_tx, go_rx) = channel()?;
+    let t = spawn(seven_after, go_rx)?;
+    let r = scope(fn (Scope s) use (t, go_tx) {
+        let a = s.spawn(fn () use (t) => joined(t));
+        let b = s.spawn(fn () use (t) => joined(t));
+        s.spawn(fn () use (go_tx) {
+            let _ = send(go_tx, 1);
+            0
+        });
+        let x = match a.join() {
+            Result::Ok(v) => v,
+            Result::Err(_) => -1,
+        };
+        let y = match b.join() {
+            Result::Ok(v) => v,
+            Result::Err(_) => -1,
+        };
+        x * 10 + y
+    });
+    assert!(r == Result::Ok(70) || r == Result::Ok(7));
+}
+
+test("a detach while a task waits in join: exactly one of them wins") {
+    let (go_tx, go_rx) = channel()?;
+    let t = spawn(seven_after, go_rx)?;
+    let r = scope(fn (Scope s) use (t, go_tx) {
+        let a = s.spawn(fn () use (t) => joined(t));
+        let b = s.spawn(fn () use (t, go_tx) {
+            let d = detached(t);
+            let _ = send(go_tx, 1);
+            d
+        });
+        let x = match a.join() {
+            Result::Ok(v) => v,
+            Result::Err(_) => -1,
+        };
+        let y = match b.join() {
+            Result::Ok(v) => v,
+            Result::Err(_) => -1,
+        };
+        x * 10 + y
+    });
+    // Joined (7, detach failed) or detached (join failed, detach took it).
+    assert!(r == Result::Ok(70) || r == Result::Ok(1));
+}
+
+test("racing join and detach: each thread taken once and run once") {
+    let runs = Atomic::new(0);
+    let (done_tx, done_rx) = channel()?;
+    let threads: Vec<Thread<int>> = Vec::new();
+    let i = 0;
+    while i < 16 {
+        threads
+            .push(
+                spawn(fn () use (runs, done_tx) {
+                    let _ = runs.add(1);
+                    let _ = send(done_tx, 1);
+                    1
+                })?,
+            );
+        i += 1;
+    }
+    let taken = 0;
+    for t in threads {
+        let r = scope(fn (Scope s) use (t) {
+            let a = s.spawn(fn () use (t) => joined(t));
+            let b = s.spawn(fn () use (t) => detached(t));
+            let x = match a.join() {
+                Result::Ok(v) => v,
+                Result::Err(_) => -1,
+            };
+            let y = match b.join() {
+                Result::Ok(v) => v,
+                Result::Err(_) => -1,
+            };
+            x * 10 + y
+        });
+        // The join took it (value 1, detach failed) or the detach did.
+        assert!(r == Result::Ok(10) || r == Result::Ok(1));
+        taken += 1;
+    }
+    assert!(taken == 16);
+    // Every thread ran, joined or detached, and none ran twice.
+    let seen = 0;
+    while seen < 16 {
+        let _ = recv(done_rx)?;
+        seen += 1;
+    }
+    assert!(runs.load() == 16);
+    assert!(try_recv(done_rx).is_err());
+}

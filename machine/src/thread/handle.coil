@@ -1,0 +1,70 @@
+// A thread handle's lifecycle: whether `join`, `detach` and the runtime's
+// own joins (the joins after `main`, a fork-join a panic unwound) may take
+// the handle, and what they answer. `machine/build.rs` folds these
+// constants into a table for every input (thread_handle.rs); waiting for
+// the result, parking a task and joining the OS thread stay the host's.
+//
+// Inputs, each 0 or 1:
+//   JOINED    the handle was taken by a join
+//   DETACHED  the handle was detached (never both)
+//   JOIN      the event is the program's `join`
+//   DETACH    the event is the program's `detach`
+//   CLAIM     the event is a join the runtime makes (one event at a time)
+//   PARK      a task scheduler parked the joining task until the thread ends
+
+const TAKEN = JOINED + DETACHED;
+
+const OPEN = TAKEN ^ 1;
+
+const WAITS = PARK ^ 1;
+
+// What the event answers.
+// WAIT: the event took the handle; wait for the result.
+// FAIL: the program gets JoinFailed.
+// WOULD_BLOCK: the task runs `join` again once the thread ended; the
+// handle stays open, so another joiner or a detach can still take it.
+// DONE: the detach took effect.
+// SKIP: the runtime has nothing to join.
+const WAIT = 0;
+
+const FAIL = 1;
+
+const WOULD_BLOCK = 2;
+
+const DONE = 3;
+
+const SKIP = 4;
+
+const OPEN_PARKS = OPEN & PARK;
+
+const OPEN_WAITS = OPEN & WAITS;
+
+const JOIN_REPLY = OPEN_PARKS * WOULD_BLOCK + OPEN_WAITS * WAIT + TAKEN * FAIL;
+
+// A detached handle may be detached again; a joined one may not.
+const NOT_JOINED = JOINED ^ 1;
+
+const DETACH_REPLY = JOINED * FAIL + NOT_JOINED * DONE;
+
+const CLAIM_REPLY = OPEN * WAIT + TAKEN * SKIP;
+
+const JOIN_ANSWER = JOIN * JOIN_REPLY;
+
+const DETACH_ANSWER = DETACH * DETACH_REPLY;
+
+const CLAIM_ANSWER = CLAIM * CLAIM_REPLY;
+
+const REPLY = JOIN_ANSWER + DETACH_ANSWER + CLAIM_ANSWER;
+
+// The handle after the event: 0 open, 1 joined, 2 detached.
+const JOIN_TAKES = JOIN & OPEN_WAITS;
+
+const CLAIM_TAKES = CLAIM & OPEN;
+
+const DETACH_TAKES = DETACH & OPEN;
+
+const NOW_JOINED = JOINED + JOIN_TAKES + CLAIM_TAKES;
+
+const NOW_DETACHED = DETACHED + DETACH_TAKES;
+
+const NEXT = NOW_JOINED + NOW_DETACHED * 2;

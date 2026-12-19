@@ -237,6 +237,20 @@ def main() -> None:
     ap.add_argument("--out", required=True, type=Path)
     a = ap.parse_args()
 
+    bid = build_id(a.coil)
+    if a.triple != "wasm32-wasip1":
+        if a.runtime is None or a.load is None:
+            sys.exit("error: --runtime and --load are needed for a native kit")
+        runtime = a.runtime.read_bytes()
+        if b"coil-rt profile: release;" not in runtime:
+            sys.exit(f"error: {a.runtime} is not a release build of the runtime")
+        # Only these archives carry coil-rt's DESKTOP_BUILD_ID. Kit::load
+        # checks the manifest, so verify its ID against the bytes we pack.
+        if a.triple in ("aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-gnu"):
+            if bid.encode() not in runtime:
+                sys.exit(f"error: {a.runtime} lacks the CLI build ID {bid}; "
+                         "rebuild coil and coil-rt from the same sources with matching COIL_DESKTOP_MEMORY")
+
     stage = Path(tempfile.mkdtemp())
     kit = stage / a.triple
     kit.mkdir()
@@ -245,11 +259,9 @@ def main() -> None:
         # to this runner (docs/internals/wasm.md).
         shutil.copy2(a.embed, kit / "coil-embed.wasm")
     else:
-        if a.runtime is None or a.load is None:
-            sys.exit("error: --runtime and --load are needed for a native kit")
-        if not re.search(rb"coil-rt profile: release;", a.runtime.read_bytes()):
-            sys.exit(f"error: {a.runtime} is not a release build of the runtime")
-        shutil.copy2(a.runtime, kit / "libcoil.a")
+        (kit / "libcoil.a").write_bytes(runtime)
+        shutil.copystat(a.runtime, kit / "libcoil.a")
+        del runtime
         shutil.copy2(a.load, kit / "libcoil_load.a")
         exe = ".exe" if "windows" in a.triple else ""
         shutil.copy2(a.embed, kit / f"coil-embed{exe}")
@@ -265,7 +277,6 @@ def main() -> None:
     else:
         sys.exit(f"error: no link kit for {a.triple} (glibc targets link with the host's cc)")
 
-    bid = build_id(a.coil)
     (kit / "kit.toml").write_text(
         "# Link kit for `coil package --target`: coil runs lld with these inputs.\n"
         f"format = {KIT_FORMAT}\n"

@@ -50,6 +50,15 @@ static FFI_LINK_LINKED: coil_cli::FfiLink = coil_cli::FFI_LINK_LINKED;
 #[used]
 pub static PROFILE_MARK: [u8; 25] = *if cfg!(debug_assertions) { b"coil-rt profile: debug;\0\0" } else { b"coil-rt profile: release;" };
 
+/// Keep the compiler's desktop build ID inspectable in the static archive,
+/// including when the linker would otherwise discard every CLI helper.
+#[cfg(any(
+    all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(windows, target_arch = "x86_64", target_env = "gnu"),
+))]
+#[used]
+static DESKTOP_BUILD_ID: &str = coil_build_id::BUILD_ID;
+
 /// Install the code and tables the linked object defines. Once per process.
 fn install_linked() -> Result<(), String> {
     // SAFETY: the linked object defines the tables as `aot` wrote them.

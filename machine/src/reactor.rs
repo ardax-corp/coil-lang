@@ -216,11 +216,10 @@ impl Reactor {
     /// flight than workers (before the pool starts, it has them all).
     /// Never on a build without threads.
     pub fn has_room(&self) -> bool {
-        if no_threads() {
-            return false;
-        }
+        // Decided in Coil (`thread/submit.coil`).
         let n = self.n_workers.load(Ordering::Relaxed);
-        n == 0 || self.inflight.load(Ordering::Relaxed) < n
+        let free = n != 0 && self.inflight.load(Ordering::Relaxed) < n;
+        crate::thread_handle::room(!no_threads(), n != 0, free)
     }
 
     /// Jobs pushed since this reactor was created (each AlwaysPar `thread_spawn`).
@@ -749,7 +748,7 @@ fn park_join(
         run_help_job(reactor, job);
         return None;
     }
-    if no_threads() {
+    if crate::thread_policy::after_now(false) == crate::thread_policy::After::GiveUp {
         // Nothing else can ever finish the job: it waits on this thread.
         return Some(Err(ThreadErrorTag::JoinFailed));
     }

@@ -1,21 +1,15 @@
-// Private Linux LP64 bindings. The bootstrap linker narrows
+// Private Unix LP64 bindings. The bootstrap linker narrows
 // C int arguments and sign extends C int results. Addresses, size_t and
 // off_t are full words. The host caches the target libc page size and
 // passes its mask to protect and release. AArch64 can use 4, 16 or 64 KiB.
 
 const PROT_RW = 3;
 
-const PRIVATE_ANONYMOUS = 34;
-
-const DONTNEED = 4;
-
 extern "c" {
     fn getpagesize() -> int;
     fn mmap(int addr, int len, int prot, int flags, int fd, int offset) -> int;
     fn munmap(int addr, int len) -> int;
     fn mprotect(int addr, int len, int prot) -> int;
-    fn madvise(int addr, int len, int advice) -> int;
-    fn memset(int addr, int value, int len) -> int;
 }
 
 fn system_page_size() -> int {
@@ -58,20 +52,6 @@ fn system_protect(int addr, int len, int access, int mask) -> int {
         return 1;
     }
     return 0;
-}
-
-fn system_release(int addr, int len, int mask) -> int {
-    if addr == 0 || len <= 0 {
-        return 0;
-    }
-    // Advice rounds up to whole pages. Preserve both neighbors for a
-    // subrange and preserve the zero-fill guarantee if advice fails.
-    if ((addr | len) & mask) == 0 {
-        if madvise(addr, len, DONTNEED) == 0 {
-            return 0;
-        }
-    }
-    return memset(addr, 0, len);
 }
 
 // Both allocation and free pass the padded size. Positive results are
