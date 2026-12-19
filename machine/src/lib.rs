@@ -60,6 +60,7 @@ mod task;
 pub mod thread;
 mod thread_policy;
 mod thread_startup;
+mod thread_handle;
 pub mod tty;
 pub mod value_eq;
 pub mod vec_ops;
