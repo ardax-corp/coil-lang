@@ -15,7 +15,7 @@ pub fn compile() -> Vec<native_mir::NativeBody> {
 }
 
 pub fn emit(m: &mut cranelift_object::ObjectModule, bodies: &[native_mir::NativeBody]) {
-    for name in ["drive_cleanup", "claim_drop", "capture_span", "capture_homes", "publish_stop"] {
+    for name in ["drive_cleanup", "claim_drop", "capture_span", "capture_homes", "publish_stop", "wait_access"] {
         let f = &bodies.iter().find(|b| b.name == name).expect("missing lifetime entry").mir;
         let driver = name == "drive_cleanup";
         assert_eq!(f.params.len(), if driver { 3 } else { 2 });

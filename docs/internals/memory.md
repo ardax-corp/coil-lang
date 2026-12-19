@@ -870,10 +870,17 @@ in the same build keeps its original path.
   by their counts. This is supplementary evidence for Counting. It
   does not replace MarkSweep's conservative native stack scan.
 * The existing condition-wait proof checks the direct task or its
-  single helper against SSA values, stack bounds and scheduler state.
-  A blocked task lends these homes as pinned roots. A stale generation
-  rejects the snapshot. Waking or cancelling withdraws the loan before
-  reuse. A yielded generator lends counted edges to its coroutine so
+  single helper against SSA values and stack bounds. For native fibers,
+  `wait_access` reads scalar scheduler facts to decide whether a started,
+  unshielded child can publish or lend its condition wait as pinned roots.
+  A pending wake or cancellation prevents publication. A stale generation
+  rejects capture and terminal retirement. Waking or cancelling withdraws
+  the loan before reuse. Only after main panics can a single successful
+  notification authorize a fresh check of the stopped activation. The
+  receipt alone never supplies roots. Rust checks the live context, stack
+  depth, private counts, finalized leaves and external aliases before
+  consuming the child.
+* A yielded generator lends counted edges to its coroutine so
   an unreachable cycle can still be closed. Resume and close revoke
   the generation before switching. A missing generator map leaves
   the coroutine ineligible for cycle reclamation.
