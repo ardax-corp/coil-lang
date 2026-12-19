@@ -1,0 +1,156 @@
+// @needs sockets
+// A task parked on a stream's readiness when its wait ends some other way:
+// another task closes the stream, the descriptor is reused, or the wait is
+// cancelled and the task parks again. Each wait is delivered at most once
+// and only for its own stream.
+use tests::assert;
+use io::wait_readable;
+use io::close;
+use io::read;
+use io::write;
+use io::IoError;
+use io::net::tcp::accept;
+use io::net::tcp::connect;
+use io::net::tcp::listen;
+use io::net::tcp::local_addr;
+use string::to_bytes;
+use task::{scope, Scope, timeout, sleep, TaskError};
+
+fn must<T>(Result<T, IoError> r) -> T {
+    return match r {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic "io",
+    };
+}
+
+fn pair(Stream listener, int port) -> (Stream, Stream) {
+    let c = must(connect("127.0.0.1", port));
+    must(wait_readable(listener));
+    let s = must(accept(listener));
+    return (c, s);
+}
+
+// 0 woke ready, 1 woke AlreadyClosed, 2 woke with another error.
+fn outcome(Result<unit, IoError> r) -> int {
+    return match r {
+        Result::Ok(_) => 0,
+        Result::Err(IoError::AlreadyClosed) => 1,
+        Result::Err(_) => 2,
+    };
+}
+
+// 3 when the body did not finish within `ms` (the wait was never ended).
+fn within(int ms, unit -> int body) -> int {
+    return match timeout(ms, body) {
+        Result::Ok(v) => v,
+        Result::Err(TaskError::TimedOut) => 3,
+        Result::Err(_) => 4,
+    };
+}
+
+test("a wait on a stream another task closes ends with AlreadyClosed") {
+    let listener = listen("127.0.0.1", 0)?;
+    let port = local_addr(listener)?[1];
+    let p = pair(listener, port);
+    let c = p[0];
+    let s = p[1];
+    let got = within(
+        2000,
+        fn () use (c) {
+            let r = scope(fn (Scope sc) use (c) {
+                let w = sc.spawn(fn () use (c) {
+                    outcome(wait_readable(c))
+                });
+                sc.spawn(fn () use (c) {
+                    sleep(20);
+                    must(close(c));
+                    0
+                });
+                w.join().unwrap_or(5)
+            });
+            r.unwrap_or(6)
+        },
+    );
+    assert!(got == 1);
+    close(s)?;
+    close(listener)?;
+}
+
+test("a reused descriptor does not wake the closed stream's wait") {
+    let listener = listen("127.0.0.1", 0)?;
+    let port = local_addr(listener)?[1];
+    let p = pair(listener, port);
+    let c = p[0];
+    let s = p[1];
+    let got = within(
+        2000,
+        fn () use (c, s, listener, port) {
+            let r = scope(fn (Scope sc) use (c, s, listener, port) {
+                let old = sc.spawn(fn () use (c) {
+                    outcome(wait_readable(c))
+                });
+                let fresh = sc.spawn(fn () use (c, s, listener, port) {
+                    sleep(20);
+                    must(close(c));
+                    must(close(s));
+                    // The next pair likely takes the closed descriptors.
+                    let p2 = pair(listener, port);
+                    let c2 = p2[0];
+                    let s2 = p2[1];
+                    must(write(s2, to_bytes("x")));
+                    let r = outcome(wait_readable(c2));
+                    must(close(c2));
+                    must(close(s2));
+                    r
+                });
+                old.join().unwrap_or(5) * 10 + fresh.join().unwrap_or(5)
+            });
+            r.unwrap_or(6)
+        },
+    );
+    // The old wait ends as closed, the new stream's wait as ready.
+    assert!(got == 10);
+    close(listener)?;
+}
+
+test("a task that cancels its wait and parks again gets each readiness once") {
+    let listener = listen("127.0.0.1", 0)?;
+    let port = local_addr(listener)?[1];
+    let p = pair(listener, port);
+    let c = p[0];
+    let s = p[1];
+    let got = within(
+        3000,
+        fn () use (c, s) {
+            let r = scope(fn (Scope sc) use (c, s) {
+                let w = sc.spawn(fn () use (c) {
+                    // Cancelled while parked: nothing is readable yet.
+                    let first = within(20, fn () use (c) => outcome(wait_readable(c)));
+                    // Parks again on the same stream; the write comes now.
+                    let second = outcome(wait_readable(c));
+                    let z: byte = 0;
+                    let buf = Vec::from([z, z, z, z]);
+                    let n = match must(read(c, buf)) {
+                        Option::Some(n) => n,
+                        Option::None => -1,
+                    };
+                    // Nothing more was written: no stale readiness ends this.
+                    let third = within(50, fn () use (c) => outcome(wait_readable(c)));
+                    first * 100 + second * 10 + n + third * 1000
+                });
+                sc.spawn(fn () use (s) {
+                    sleep(60);
+                    must(write(s, to_bytes("y")));
+                    0
+                });
+                w.join().unwrap_or(-5)
+            });
+            r.unwrap_or(-6)
+        },
+    );
+    // first timed out (3), second ready (0), one byte read, third timed out (3).
+    assert!(got == 3301);
+    close(c)?;
+    close(s)?;
+    close(listener)?;
+}

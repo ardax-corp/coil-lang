@@ -714,9 +714,13 @@ impl Scheduler {
         }
     }
 
-    /// Wake the tasks whose thread waits were posted. True when one was.
+    /// Wake the tasks whose thread waits were posted, and those whose IO
+    /// wait a stream close ended. True when one was.
     pub(crate) fn take_posted(&mut self) -> bool {
         let mut any = false;
+        for token in self.waker.take_closed() {
+            any |= self.end_io_wait(token, Err(crate::io::IoErrorTag::AlreadyClosed));
+        }
         for key in self.waker.take() {
             if let Some(id) = self.thread_waits.remove(&key)
                 && self.tasks.get(&id).is_some_and(|r| r.block == Some(Block::Thread(key)))
@@ -726,6 +730,30 @@ impl Scheduler {
             }
         }
         any
+    }
+
+    /// End the IO wait `token` with `result` and make its task ready.
+    ///
+    /// `io_waits` is the one record of which task owns a wait: a token it
+    /// no longer holds (the wait was cancelled, timed out or already
+    /// delivered) wakes nobody, and the owner must still be parked on that
+    /// very token. The reactor decides readiness; this decides who runs.
+    /// True when a task woke.
+    pub(crate) fn end_io_wait(&mut self, token: WaitToken, result: Result<(), crate::io::IoErrorTag>) -> bool {
+        let Some(id) = self.io_waits.remove(&token) else {
+            return false;
+        };
+        let wake = match self.tasks.get(&id).and_then(|r| r.block) {
+            Some(Block::Io(t, layout)) if t == token => Wake::Io(result, layout),
+            // The native runs again and sees the stream's state itself.
+            Some(Block::IoRetry(t)) if t == token => Wake::Retry,
+            other => {
+                debug_assert!(false, "io wait {token:?} is held for task {id}, which waits on {other:?}");
+                return false;
+            }
+        };
+        self.make_ready(id, wake);
+        true
     }
 
     /// Forget the wait behind `block` (the task is cancelled or its timer fired).
@@ -783,10 +811,30 @@ impl Scheduler {
 #[derive(Default)]
 pub(crate) struct TaskWaker {
     posted: std::sync::Mutex<Vec<u64>>,
+    /// Waits a stream close dropped from this scheduler's reactor
+    /// ([`crate::thread::host_cancel_waiters_for`]): their tasks wake with
+    /// `AlreadyClosed`.
+    closed: std::sync::Mutex<Vec<WaitToken>>,
     cvar: std::sync::Condvar,
 }
 
 impl TaskWaker {
+    /// A close dropped the waits `tokens`.
+    pub(crate) fn post_closed(&self, tokens: Vec<WaitToken>) {
+        if tokens.is_empty() {
+            return;
+        }
+        self.closed.lock().unwrap_or_else(|e| e.into_inner()).extend(tokens);
+        // Under the `posted` lock, as `post`: a `wait` that saw no key
+        // either sees this or is woken by it.
+        let _p = self.posted.lock().unwrap_or_else(|e| e.into_inner());
+        self.cvar.notify_all();
+    }
+
+    fn take_closed(&self) -> Vec<WaitToken> {
+        std::mem::take(&mut *self.closed.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     pub(crate) fn post(&self, key: u64) {
         let mut p = self.posted.lock().unwrap_or_else(|e| e.into_inner());
         p.push(key);
@@ -1182,14 +1230,7 @@ impl crate::runtime::Runtime {
             reactor.wait_any(timeout);
             let s = self.sched.as_mut().expect("scheduler");
             for token in reactor.take_ready() {
-                if let Some(id) = s.io_waits.remove(&token) {
-                    let wake = match s.tasks.get(&id).and_then(|r| r.block) {
-                        Some(Block::IoRetry(_)) => Wake::Retry,
-                        Some(Block::Io(_, layout)) => Wake::Io(Ok(()), layout),
-                        _ => Wake::Io(Ok(()), Default::default()),
-                    };
-                    s.make_ready(id, wake);
-                }
+                s.end_io_wait(token, Ok(()));
             }
         } else if has_thread {
             // The thread a task waits for may be a job queued on this very
@@ -1601,6 +1642,45 @@ mod tests {
         // Linear work takes milliseconds even in a debug build; the old
         // quadratic scan took minutes.
         assert!(elapsed < std::time::Duration::from_secs(5), "{n} spawn + finish took {elapsed:?}");
+    }
+
+    /// A close ends a parked IO wait once, with `AlreadyClosed`; a token
+    /// the scheduler no longer holds (timed out first, or delivered) wakes
+    /// nobody, and a task parked again holds only its new token.
+    #[test]
+    fn a_closed_wait_wakes_its_task_once() {
+        use crate::io::IoErrorTag;
+        use crate::io_reactor::Interest;
+        let mut s = Scheduler::new();
+        let scope = s.open_scope();
+        let handle = crate::io_handle::WaitHandle::from_raw_number(7).expect("descriptor");
+        let park = |s: &mut Scheduler, id: TaskId| {
+            let token = s.reactor.register_wait(handle, Interest::Readable);
+            s.io_waits.insert(token, id);
+            let rec = s.tasks.get_mut(&id).unwrap();
+            rec.started = true;
+            rec.state = TaskState::Blocked;
+            rec.block = Some(Block::Io(token, Default::default()));
+            token
+        };
+        let a = add_bare_task(&mut s, scope);
+        let old = park(&mut s, a);
+        // Its wait timed out first: forgotten, then parked again.
+        s.drop_wait(a, Some(Block::Io(old, Default::default())));
+        let fresh = park(&mut s, a);
+        assert_ne!(old, fresh, "tokens are fresh per wait");
+        // A late close report for the old token wakes nobody.
+        s.waker.post_closed(vec![old]);
+        assert!(!s.take_posted());
+        assert_eq!(s.tasks[&a].block, Some(Block::Io(fresh, Default::default())));
+        // The close of the handle ends the fresh wait, once.
+        s.waker.post_closed(s.reactor.cancel_waits_for(handle));
+        assert!(s.take_posted());
+        assert!(matches!(s.tasks[&a].wake, Some(Wake::Io(Err(IoErrorTag::AlreadyClosed), _))));
+        assert!(s.io_waits.is_empty());
+        s.waker.post_closed(vec![fresh]);
+        assert!(!s.take_posted(), "delivered once");
+        assert_eq!(s.run_queue.iter().filter(|t| **t == a).count(), 1);
     }
 
     #[test]

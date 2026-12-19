@@ -176,11 +176,14 @@ fn disarm(int table, int token) -> int {
     return 1;
 }
 
-// The handle `key` is closing: forget every wait on it, armed or ready.
-// Walks the armed list and the ready order, not every row. Returns how
-// many.
+// A handle is closing: forget every wait on it, armed or ready. `request`
+// is [handle key, out]; each forgotten wait's token goes to `out`, so the
+// host can end the task that waited on it. Walks the armed list and the
+// ready order, not every row. Returns how many.
 #[no_alloc]
-fn close_handle(int table, int key) -> int {
+fn close_handle(int table, int request) -> int {
+    let key = load64(request);
+    let out = load64(wrapping_add(request, 8));
     let capacity = load64(wrapping_add(table, 24));
     let rows = wrapping_add(table, 48);
     let order = wrapping_add(rows, capacity << 5);
@@ -199,6 +202,7 @@ fn close_handle(int table, int key) -> int {
             store64(wrapping_add(armed, wrapping_add(i, 1) << 3), moved);
             store64(wrapping_add(wrapping_add(rows, moved << 5), 24), (i << 2) | 1);
             store64(armed, last);
+            store64(wrapping_add(out, n << 3), load64(row));
             store64(row, 0);
             store64(wrapping_add(row, 24), 0);
             store64(wrapping_add(row, 8), load64(wrapping_add(table, 32)));
@@ -215,6 +219,7 @@ fn close_handle(int table, int key) -> int {
         let index = t & ROW_MASK;
         let row = wrapping_add(rows, index << 5);
         if load64(wrapping_add(row, 8)) == key {
+            store64(wrapping_add(out, n << 3), t);
             store64(row, 0);
             store64(wrapping_add(row, 24), 0);
             store64(wrapping_add(row, 8), load64(wrapping_add(table, 32)));
