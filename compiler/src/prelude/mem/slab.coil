@@ -247,6 +247,50 @@ fn carve(int class, int bounds) -> int {
     return first;
 }
 
+// AdoptionFacts belongs to a stopped, promoted job. A strategy that
+// never frees would transfer garbage too. Every word between the two
+// capabilities and the byte count is an independent ownership blocker.
+#[no_alloc]
+fn adoptable(int facts, int resident) -> int {
+    if load64(facts) != 1 || load64(wrapping_add(facts, 8)) != 1 {
+        return 0;
+    }
+    let offset = 16;
+    while offset < 88 {
+        if load64(wrapping_add(facts, offset)) != 0 {
+            return 0;
+        }
+        offset = wrapping_add(offset, 8);
+    }
+    // Need at least a quarter live. Resident bytes are whole chunks.
+    // Divide first to avoid overflowing on large unsigned live counts.
+    let live = load64(wrapping_add(facts, 88));
+    if live < 0 || live >= (resident >> 2) {
+        return 1;
+    }
+    return 0;
+}
+
+// Pairs of [joiner, incoming] for adopted chunks, bytes and objects.
+// Scan only the previous batch before adding this job, even when the
+// stock is full. The owner commits the totals after physical transfer.
+#[no_alloc]
+fn adoption_counts(int counts, int interval) -> int {
+    let previous = load64(counts);
+    let budget = 0;
+    if previous >= interval {
+        budget = previous;
+        store64(counts, 0);
+    }
+    let offset = 0;
+    while offset < 48 {
+        let cell = wrapping_add(counts, offset);
+        store64(cell, wrapping_add(load64(cell), load64(wrapping_add(cell, 8))));
+        offset = wrapping_add(offset, 16);
+    }
+    return budget;
+}
+
 // Initialize the shared stock once, even for heaps with no program.
 // Keep up to 16 MiB of chunks and 32 directory levels. Check for empty
 // chunks after taking over at least 64 chunks from completed jobs.
