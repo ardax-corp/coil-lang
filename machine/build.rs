@@ -137,6 +137,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/memory/pages_linux.coil");
     println!("cargo:rerun-if-changed=src/memory/pages_darwin.coil");
     println!("cargo:rerun-if-env-changed=COIL_TEST_DARWIN_MEMORY");
+    println!("cargo:rerun-if-changed=src/memory/bytes_windows64.coil");
+    println!("cargo:rerun-if-env-changed=COIL_TEST_WINDOWS_BYTES");
     println!("cargo:rerun-if-changed=bootstrap_native.rs");
     println!("cargo:rerun-if-changed=bootstrap_wasm.rs");
     println!("cargo:rerun-if-changed=../coil-wasm/src/enc.rs");
@@ -219,7 +221,9 @@ fn main() {
         if let Some((platform, bytes)) = bytes {
             bootstrap_bytes::emit(&mut m, platform, &bytes);
             println!("cargo:rustc-cfg=coil_linked_system_bytes");
-            println!("cargo:rustc-cfg=coil_linked_system_pages");
+            if !matches!(platform, bootstrap_bytes::Platform::Windows) {
+                println!("cargo:rustc-cfg=coil_linked_system_pages");
+            }
         }
         if let Some(lifetime) = lifetime {
             bootstrap_lifetime::emit(&mut m, &lifetime);
