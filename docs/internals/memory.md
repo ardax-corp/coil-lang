@@ -813,7 +813,7 @@ selected addresses through sorting. It resolves callback entries for that
 subset and keeps zero actions for other garbage. Boolean classifiers omit
 the disposition and use the same folded key plus suspended-frame facts.
 `mem::slab::cycle_drops` compacts pending actions in address order.
-Outside the Linux x86-64 GNU AOT path below, `mem::slab::cleanup_step`
+Outside the Linux AOT path below, `mem::slab::cleanup_step`
 directs a batch through retain, enter callback scope, invoke, leave
 scope and release. A separate cursor for each invocation lets callbacks
 release more objects. The driver invokes Coil drops and generator closes
@@ -852,7 +852,24 @@ Counting uses explicit roots and frame ownership information.
 skipping scalars and nulls. The runtime validates heap membership and
 supplies scheduler, library and engine roots from its own data structures.
 
-### Linux x86-64 GNU AOT lifetime driver
+### Linux AOT lifetime driver
+
+The compiler and runtime use the same output triple check for
+`x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` and
+`aarch64-unknown-linux-musl`. Both sides use 64-bit words and the
+target C calling convention for the synchronous cleanup callback.
+This check is independent of the byte and page provider selection.
+Run `scripts/check_aot_lifetime.sh TRIPLE COIL STDLIB_ROOT [RUNNER]`
+with a matching link kit to check admission and conservative deferral.
+
+Cranelift allocates the registers and lays out the explicit stack slots.
+The backend uses `stack_addr` for the home array in `push_record`,
+`wait_record` and `note_gen_frame`. The offsets within that array are
+Coil home indices. No target-specific register list or stack-pointer
+offset enters the lifetime driver. Cranelift's user stack maps describe
+references marked live across a safepoint. Coil does not emit those maps
+here. A call's liveness alone cannot establish a parked task's ownership
+or show that a generator's stop generation is still valid.
 
 For packaged programs the runtime links the private Coil unit
 `machine/src/lifetime.coil`. It can borrow addresses synchronously.

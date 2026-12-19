@@ -167,9 +167,10 @@ fn main() {
                 ))
                 .expect("compile bootstrap slab");
             let bodies = native_mir::take_native_capture();
-            let linux_gnu = std::env::var("TARGET").unwrap() == "x86_64-unknown-linux-gnu";
+            let target = std::env::var("TARGET").unwrap();
+            let linux_gnu = target == "x86_64-unknown-linux-gnu";
             let bytes = linux_gnu.then(bootstrap_bytes::compile);
-            let lifetime = linux_gnu.then(bootstrap_lifetime::compile);
+            let lifetime = common::supports_linked_lifetime(&target).then(bootstrap_lifetime::compile);
             (bodies, bytes, lifetime)
         })
         .unwrap()
