@@ -42,6 +42,11 @@ fn main() {
         hash.write(&(bytes.len() as u64).to_le_bytes());
         hash.write(&bytes);
     }
+    // Desktop lifetime records change the private CLI/runtime link contract.
+    println!("cargo:rerun-if-env-changed=COIL_TRIAL_DESKTOP_LIFETIME");
+    if std::env::var("COIL_TRIAL_DESKTOP_LIFETIME").as_deref() == Ok("1") {
+        hash.write(b"desktop-lifetime-v1");
+    }
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     println!("cargo:rustc-env=COIL_BUILD_ID={version}-{:032x}", hash.finish());
 }

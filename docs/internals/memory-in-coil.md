@@ -171,6 +171,12 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      `COIL_TEST_WINDOWS_BYTES` selects `bytes_windows64.coil` for the
      process heap. Windows pages, stacks and backing classes are unchanged.
      Both trials preserve installed embedding allocators.
+   - Set `COIL_TRIAL_DESKTOP_LIFETIME=1` for both the compiler and the
+     runtime to link the active-call and wait records on either Mac
+     architecture or Windows x64 GNU. This changes the build ID. MSVC
+     retains its existing lifetime path. After a native release build run
+     `python3 scripts/native_check.py path/to/coil-stdlib/src` to check
+     packaged root parity, snapshot fallback and cleanup.
    - 7b. Done: the backend compiles the program's `alloc` hook a second
      time as `coil_strategy_alloc(ctx, class, slot) -> addr` (C convention,
      context in an argument, carried through the JIT, code image and AOT

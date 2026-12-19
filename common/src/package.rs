@@ -5,6 +5,8 @@
 /// active-call and wait records. Cross builds must use the output triple.
 pub fn supports_linked_lifetime(target: &str) -> bool {
     matches!(target, "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-musl" | "aarch64-unknown-linux-musl")
+        || (option_env!("COIL_TRIAL_DESKTOP_LIFETIME") == Some("1")
+            && matches!(target, "aarch64-apple-darwin" | "x86_64-apple-darwin" | "x86_64-pc-windows-gnu"))
 }
 
 /// Magic at the end of a packaged `coil` binary.
