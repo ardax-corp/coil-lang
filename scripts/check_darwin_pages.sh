@@ -3,6 +3,7 @@
 set -euo pipefail
 [[ $(uname -s) == Darwin ]] || { echo "requires macOS" >&2; exit 1; }
 coil=${1:-target/release/coil}
+root=${2:-}
 export COIL_RT_LIB=${COIL_RT_LIB:-$(dirname "$coil")/libcoil.a}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -58,7 +59,8 @@ C
 "${CC:-cc}" -c "$tmp/refuse.c" -o "$tmp/refuse.o"
 for mode in real refused; do
     set --
-    if [[ $mode == refused ]]; then set -- --link-arg "$tmp/refuse.o"; fi
+    if [[ -n $root ]]; then set -- --root "$root"; fi
+    if [[ $mode == refused ]]; then set -- "$@" --link-arg "$tmp/refuse.o"; fi
     "$coil" package --no-build-cache --fold-calls off --allow-memory --strip-symbols none \
         "$@" "$tmp/pages.coil" -o "$tmp/$mode"
     nm "$tmp/$mode" >"$tmp/symbols"
