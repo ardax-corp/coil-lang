@@ -76,7 +76,7 @@ mod policy {
         #[link_name = "coil_bootstrap_io_reactor_disarm"]
         pub fn disarm(ctx: *const u64, table: u64, token: u64) -> u64;
         #[link_name = "coil_bootstrap_io_reactor_close_handle"]
-        pub fn close_handle(ctx: *const u64, table: u64, key: u64) -> u64;
+        pub fn close_handle(ctx: *const u64, table: u64, request: u64) -> u64;
         #[link_name = "coil_bootstrap_io_reactor_take_ready"]
         pub fn take_ready(ctx: *const u64, table: u64, out: u64) -> u64;
         #[link_name = "coil_bootstrap_io_reactor_take_token"]
@@ -213,9 +213,14 @@ impl Table {
         unsafe { policy::disarm(std::ptr::null(), self.at(), token.0) != 0 }
     }
 
-    fn close_handle(&mut self, handle: WaitHandle) -> usize {
-        // SAFETY: as `disarm`.
-        unsafe { policy::close_handle(std::ptr::null(), self.at(), handle.key()) as usize }
+    /// Forget every wait on `handle`; returns their tokens.
+    fn close_handle(&mut self, handle: WaitHandle) -> Vec<WaitToken> {
+        let mut out = vec![0u64; self.live() as usize];
+        let request = [handle.key(), out.as_mut_ptr() as u64];
+        // SAFETY: the hook reads the two request words and writes at most
+        // one token per live wait to `out`.
+        let n = unsafe { policy::close_handle(std::ptr::null(), self.at(), request.as_ptr() as u64) } as usize;
+        out[..n].iter().map(|t| WaitToken(*t)).collect()
     }
 
     fn take_ready(&mut self) -> Vec<WaitToken> {
@@ -343,9 +348,12 @@ impl IoReactor {
     }
 
     /// Drop every async waiter on this handle (stream close).
-    pub fn cancel_waits_for(&self, handle: WaitHandle) {
-        self.inner.table().close_handle(handle);
+    /// Returns the tokens of the waits it dropped, so a scheduler can end
+    /// the tasks that were parked on them.
+    pub fn cancel_waits_for(&self, handle: WaitHandle) -> Vec<WaitToken> {
+        let gone = self.inner.table().close_handle(handle);
         self.inner.cvar.notify_all();
+        gone
     }
 
     #[cfg(test)]
@@ -1103,7 +1111,14 @@ mod fake_poller_tests {
         let a = io.register_wait(h(5), Interest::Readable);
         let w = io.register_wait(h(5), Interest::Writable);
         let c = io.register_wait(h(6), Interest::Readable);
-        script.push(during(|io| io.cancel_waits_for(h(5)), vec![a, w, c]));
+        script.push(during(
+            move |io| {
+                let mut gone = io.cancel_waits_for(h(5));
+                gone.sort_by_key(|t| t.0);
+                assert_eq!(gone, vec![a, w], "the close names the waits it ended");
+            },
+            vec![a, w, c],
+        ));
         assert_eq!(io.poll_once(None), 1);
         assert_eq!(io.take_ready(), vec![c]);
         assert_eq!(io.wait_token(a, Some(Duration::ZERO)), Err(IoErrorTag::Other));

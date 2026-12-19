@@ -363,7 +363,7 @@ keep their slab and page paths for managed buffers. These calls are valid
 inside `#[no_alloc]` because they never allocate a Coil object. Arbitrary
 dynamic FFI still cannot run there.
 
-On `x86_64-unknown-linux-gnu`, the default direct byte provider is a
+On Linux x86-64 and AArch64 with glibc or musl (LP64), the default direct byte provider is a
 private Coil unit linked into the runtime at build time. It calls
 `malloc`, `realloc` and `free` using the target C ABI. Source, MIR and
 packaged programs still use the same gated host primitives. The private

@@ -1195,9 +1195,14 @@ pub(crate) struct MachineHostState {
     // call, so cloning these up front (the natives) cost more than the
     // call itself.
     spawn_context: unsafe fn(*mut ()) -> Option<ThreadSpawnContext>,
+    /// The task scheduler's own reactor and waker, if this thread runs tasks
+    /// now: a close drops its waits there and wakes their tasks.
+    task_io: unsafe fn(*mut ()) -> Option<TaskIo>,
     io_reactor: Option<std::sync::Arc<crate::io_reactor::IoReactor>>,
     cpu_reactor: Option<std::sync::Arc<crate::reactor::Reactor>>,
 }
+
+type TaskIo = (std::sync::Arc<crate::io_reactor::IoReactor>, std::sync::Arc<crate::task::TaskWaker>);
 
 thread_local! {
     static HOST_STATE: RefCell<Option<MachineHostState>> = const { RefCell::new(None) };
@@ -1225,6 +1230,9 @@ impl HostStateGuard {
         unsafe fn no_context(_: *mut ()) -> Option<ThreadSpawnContext> {
             None
         }
+        unsafe fn no_task_io(_: *mut ()) -> Option<TaskIo> {
+            None
+        }
         let prev = HOST_STATE.with(|c| c.borrow_mut().take());
         HOST_STATE.with(|c| {
             *c.borrow_mut() = Some(MachineHostState {
@@ -1233,6 +1241,7 @@ impl HostStateGuard {
                 call_function: no_call,
                 speculative_out: no_out,
                 spawn_context: no_context,
+                task_io: no_task_io,
                 io_reactor: Some(io),
                 cpu_reactor: None,
             });
@@ -1253,6 +1262,7 @@ impl HostStateGuard {
                 call_function: Self::driver_call,
                 speculative_out: Self::driver_speculative_out,
                 spawn_context: Self::driver_spawn_context,
+                task_io: Self::driver_task_io,
                 io_reactor,
                 cpu_reactor,
             });
@@ -1273,6 +1283,11 @@ impl HostStateGuard {
 
     unsafe fn driver_spawn_context(raw: *mut ()) -> Option<ThreadSpawnContext> {
         unsafe { Self::driver(raw) }.thread_spawn_context()
+    }
+
+    unsafe fn driver_task_io(raw: *mut ()) -> Option<TaskIo> {
+        let s = unsafe { Self::driver(raw) }.rt.sched.as_ref()?;
+        Some((Arc::clone(&s.reactor), Arc::clone(&s.waker)))
     }
 
     unsafe fn driver_speculative_out(raw: *mut (), state: Arc<JoinState>) {
@@ -1587,17 +1602,24 @@ pub(crate) fn host_io_wait_no_help(
     }
 }
 
-/// Drop async waiters registered on `handle` (stream close).
+/// Drop async waiters registered on `handle` (stream close): the runtime's
+/// and those of the task scheduler running on this thread, whose tasks
+/// then wake with `AlreadyClosed`. Done at once, before the descriptor can
+/// be reused, so no later wait on the same number loses or takes a wake.
 pub(crate) fn host_cancel_waiters_for(handle: crate::io_handle::WaitHandle) {
-    HOST_STATE.with(|c| {
-        if let Some(io) = c
-            .borrow()
-            .as_ref()
-            .and_then(|s| s.io_reactor.as_ref())
-        {
-            io.cancel_waits_for(handle);
-        }
+    let bound = HOST_STATE.with(|c| {
+        c.borrow().as_ref().map(|s| (s.io_reactor.clone(), s.raw, s.task_io))
     });
+    let Some((io, raw, task_io)) = bound else {
+        return;
+    };
+    if let Some(io) = io {
+        io.cancel_waits_for(handle);
+    }
+    // SAFETY: `raw` is the bound driver, alive while it is bound.
+    if let Some((reactor, waker)) = unsafe { task_io(raw) } {
+        waker.post_closed(reactor.cancel_waits_for(handle));
+    }
 }
 
 /// Poll async waiters once on the bound IO reactor.

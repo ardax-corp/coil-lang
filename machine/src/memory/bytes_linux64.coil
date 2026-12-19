@@ -1,5 +1,5 @@
-// Linked only for x86_64-unknown-linux-gnu. The SysV ABI passes pointers,
-// size_t and Coil int in one word. malloc and realloc align for at least
+// Linux x86-64 and AArch64 LP64, glibc and musl. Pointers,
+// size_t and Coil int each occupy one word. malloc and realloc align for at least
 // eight bytes even for a short request. Match Layout(size, 8): rounding
 // up to eight must still fit isize.
 const MAX_BYTES = 9223372036854775800;
