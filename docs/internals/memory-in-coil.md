@@ -399,3 +399,31 @@ still supply scheduler and heap facts, execute callbacks and perform
 physical release. Counting uses
 precise roots and counted owners. MarkSweep's conservative stack and
 register scan is a separate collector.
+
+### Precise frame roots
+
+A prototype (`machine/src/stack_maps.rs`) takes MarkSweep's frame roots
+from Cranelift's own stack maps instead of a word-by-word guess. Under
+`COIL_STACK_MAPS=1` a tracing program's JIT declares every value whose MIR
+type may hold a reference (`HeapRef`, `NicheOpt`, `NicheRes`, `Value`,
+`MaybeObj`) with `declare_var_needs_stack_map`. Cranelift spills those live
+across each call and records the slots at the call's return address
+(`MachBuffer::user_stack_maps`). The JIT registers the maps for as long as
+its code is kept. Nothing changes without the variable, and AOT, code
+images and the interpreter emit none.
+
+The collector still marks from every conservative word. With
+`COIL_ROOT_PARITY` on, each collection walks the same stacks again, finds
+each mapped frame by its return address (x86-64: the frame's stack pointer
+at the call is 8 bytes above it), and:
+
+- checks that no mapped slot points inside an object but not at it;
+- reports `coil roots: gc stack-maps frames= slots= framed= freed=
+  freed-precise= misnamed=`, where `freed-precise` is what the collection
+  would free had it read the mapped frames by their maps alone.
+
+`COIL_STACK_MAPS=precise` makes that the collection's input (an experiment:
+a reference a map missed is freed while in use). The `tests/` corpus passes
+under `--memory gc` in both modes. Left out: plain `i64` values a load or a
+call returns (counting treats them as references), Rust frames between
+JIT frames, suspended fibers' parked registers, and aarch64.
