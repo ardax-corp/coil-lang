@@ -147,6 +147,9 @@ pub(crate) struct TaskRec {
     /// Lends this blocked task's counted homes or the WASI engine's
     /// tracing snapshot. No ownership or continuation pointer lives here.
     pub(crate) wait_published: bool,
+    /// Per task, never reused. Only a blocked publication authorizes a read.
+    #[cfg(coil_linked_lifetime)]
+    pub(crate) wait_stop: crate::lifetime::Stop,
     /// A direct condition signal withdrew a native view from this
     /// record. Only the stop's byte distance from the fiber base
     /// survives. No pointer, count or permission to visit a GC root.
@@ -184,12 +187,18 @@ impl TaskRec {
         self.wait_published = crate::gen_fiber::lend_wait(complete, blocked);
     }
 
+    pub(crate) fn withdraw_wait(&mut self) {
+        #[cfg(coil_linked_lifetime)]
+        if self.wait_stop.current().is_some() { self.wait_stop.update(false); }
+        self.wait_published = false;
+    }
+
     /// All scheduler transitions out of a blocked wait revoke the view
     /// first. A cancellation may subsequently wait for children again.
     pub(crate) fn ready(&mut self) {
+        self.withdraw_wait();
         self.notified_wait = None;
         self.mir_wait = None;
-        self.wait_published = false;
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
         { self.below = None; }
         self.state = TaskState::Ready;
@@ -211,6 +220,8 @@ impl TaskRec {
             started: false,
             mir_wait: None,
             wait_published: false,
+            #[cfg(coil_linked_lifetime)]
+            wait_stop: Default::default(),
             notified_wait: None,
             cancel: Cancel::None,
             shield: 0,
@@ -1298,7 +1309,7 @@ impl crate::runtime::Runtime {
             action @ (REQUEST_MARK | REQUEST_WAKE) => {
                 rec.notified_wait = None;
                 rec.mir_wait = None;
-                rec.wait_published = false;
+                rec.withdraw_wait();
                 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
                 {
                     rec.below = None;

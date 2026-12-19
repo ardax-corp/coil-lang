@@ -813,7 +813,7 @@ selected addresses through sorting. It resolves callback entries for that
 subset and keeps zero actions for other garbage. Boolean classifiers omit
 the disposition and use the same folded key plus suspended-frame facts.
 `mem::slab::cycle_drops` compacts pending actions in address order.
-For both cycles and last-owner releases, `mem::slab::cleanup_step`
+Outside the Linux x86-64 GNU AOT path below, `mem::slab::cleanup_step`
 directs a batch through retain, enter callback scope, invoke, leave
 scope and release. A separate cursor for each invocation lets callbacks
 release more objects. The driver invokes Coil drops and generator closes
@@ -852,6 +852,48 @@ Counting uses explicit roots and frame ownership information.
 skipping scalars and nulls. The runtime validates heap membership and
 supplies scheduler, library and engine roots from its own data structures.
 
+### Linux x86-64 GNU AOT lifetime driver
+
+For packaged programs the runtime links the private Coil unit
+`machine/src/lifetime.coil`. It can borrow addresses synchronously.
+No user module or strategy can replace its entries. A JIT or interpreter
+in the same build keeps its original path.
+
+* The native compiler adds an active tag to linked call records in
+  executables without exports. After the usual next and site words
+  come a zero-initialized home array's address and a 64-bit mask.
+  `exact_counted_homes` intersects the cleanup pad's counted slots with
+  slots written exclusively with typed heap or niche words and clears.
+  A return unlinks the record before the frame disappears. Coil follows
+  this chain and reads only selected homes. The low site bits still
+  identify the call for backtraces. Unmapped owners remain protected
+  by their counts. This is supplementary evidence for Counting. It
+  does not replace MarkSweep's conservative native stack scan.
+* The existing condition-wait proof checks the direct task or its
+  single helper against SSA values, stack bounds and scheduler state.
+  A blocked task lends these homes as pinned roots. A stale generation
+  rejects the snapshot. Waking or cancelling withdraws the loan before
+  reuse. A yielded generator lends counted edges to its coroutine so
+  an unreachable cycle can still be closed. Resume and close revoke
+  the generation before switching. A missing generator map leaves
+  the coroutine ineligible for cycle reclamation.
+* Coil captures contiguous Value spans including static kinds, running
+  generators, task arguments and temporary callback owners. Rust still
+  supplies context heads, task and library handles, the pending queue,
+  heap membership checks and snapshot-local ids. `COIL_ROOT_PARITY=report`
+  reports active and blocked words and checks the selected homes against
+  a separate Rust walk.
+* `drive_cleanup` orders retains, scope entry, calls, scope exit and
+  releases. Each invocation has its own cursor. Shutdown runs its
+  precomputed calls without extra owners. A failed scope callback
+  stops calls and still releases the full batch. `claim_drop` tests
+  and sets the live header's once bit before invocation, including
+  explicit drop. Shared untagged enum variants keep their special
+  explicit-drop behavior. The host resolves the registered PC,
+  executes calls and closes, handles panics, and delegates decrements
+  and physical release to the existing heap. Counting takes a new
+  snapshot before reclaiming cycles after callbacks.
+
 ### Root snapshots
 
 A root snapshot (`machine/src/roots.rs`) separates capturing the roots
@@ -863,8 +905,8 @@ their `drop`) at one stopped safepoint. It resolves each non-null candidate to
 an opaque id, a dense index into its own table of live objects, or -1
 for a word that names no object of this heap. Scalar statics always get
 -1, even when their bits match a live address. A record holds the source,
-a detail byte (a static's word kind, a host root's kind) and the id. No
-address reaches Coil. The snapshot holds at most 2^20 records
+a detail byte (a static's word kind, a host root's kind) and the id.
+Only opaque ids reach `root_set`. The snapshot holds at most 2^20 records
 (`COIL_ROOT_SNAPSHOT_MAX` for tests); past that it is incomplete.
 
 `mem::slab::root_set` classifies each record (a scalar static is no root;
