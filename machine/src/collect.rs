@@ -377,6 +377,9 @@ fn trace<H: GcHost + ?Sized>(h: &mut H, _pressure: bool) {
         let rt = std::ptr::from_ref(h.rt()) as usize;
         let hook = h.rt().heap.slab_code().and_then(|code| code.strategy().stack_words);
         crate::conservative::collect_words(rt..rt + std::mem::size_of::<Runtime>(), hook, &mut words);
+        if crate::roots::reporting() && crate::stack_maps::any() {
+            report_stack_maps(h.rt(), &roots, &words);
+        }
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
     h.rt_mut().heap.trace_and_sweep(&roots, &words);
@@ -426,6 +429,25 @@ fn trace<H: GcHost + ?Sized>(h: &mut H, _pressure: bool) {
     if !h.rt().heap.counting.due.is_empty() {
         h.run_due_drops();
     }
+}
+
+/// A diagnostic of Cranelift's stack maps next to the conservative scan at
+/// this collection ([`crate::stack_maps`], `COIL_ROOT_PARITY=report`):
+/// how many mapped slots point into an object but not at it, and how many
+/// objects a precise read of the mapped frames would have freed. It reads
+/// and reports only: the collection marks from every conservative word and
+/// frees what it frees without it.
+fn report_stack_maps(rt: &Runtime, roots: &[u64], words: &[u64]) {
+    let walk = crate::stack_maps::walk(&crate::conservative::stack_spans());
+    let misnamed = rt.heap.misnamed_words(&walk.precise);
+    let freed = rt.heap.trace_garbage(roots, words).0.len();
+    let freed_if_precise = rt.heap.trace_garbage(roots, &crate::stack_maps::precise_words(words, &walk)).0.len();
+    eprintln!(
+        "coil roots: gc stack-maps frames={} slots={} framed={} freed={freed} freed-if-precise={freed_if_precise} misnamed={misnamed}",
+        walk.frames,
+        walk.slots,
+        walk.framed.len(),
+    )
 }
 
 /// Complete a cycle (explicit `gc::collect`, a heap over its cap, tests):

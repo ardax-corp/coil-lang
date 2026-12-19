@@ -341,6 +341,38 @@ pub(crate) fn collect_words(skip: std::ops::Range<usize>, hook: Option<crate::na
     std::hint::black_box(&regs);
 }
 
+/// The stack spans [`collect_words`] scans, each as its first aligned
+/// address and a copy of its words, none left out: the frame walk of
+/// [`crate::stack_maps`] needs each word's address. Called right after
+/// [`collect_words`], in the same host call, so it sees the same frames.
+#[inline(never)]
+pub(crate) fn stack_spans() -> Vec<(usize, Vec<u64>)> {
+    let regs = spill_registers();
+    let at = ENTRY.get().map_or_else(|| here().min(regs.as_ptr() as usize), |(at, _)| at);
+    let chain: Vec<(usize, usize)> = CHAIN.with_borrow(|c| if c.is_empty() { vec![(thread_stack_base(), 0)] } else { c.clone() });
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(chain.len());
+    let n = chain.len();
+    for (i, &(base, left_at)) in chain.iter().enumerate() {
+        ranges.push((if i + 1 == n { at } else { saved_stack_start(left_at) }, base));
+    }
+    let suspended = SUSPENDED.lock();
+    ranges.extend(suspended.iter().map(|&(base, at)| (saved_stack_start(at), base)));
+    let none = 0..0;
+    let spans = ranges
+        .into_iter()
+        .map(|(from, to)| {
+            let mut words = Vec::new();
+            // SAFETY: as in `collect_words`: each span is in use, and the
+            // suspended ones stay put while the lock is held.
+            unsafe { scan(from, to, &none, None, &mut words) };
+            ((from + 7) & !7, words)
+        })
+        .collect();
+    drop(suspended);
+    std::hint::black_box(&regs);
+    spans
+}
+
 /// Every aligned word in `[from, to)` but those in `skip`.
 ///
 /// # Safety
