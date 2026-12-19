@@ -1,0 +1,50 @@
+// Private bootstrap entries for the slab's sole writer. A chunk has
+// one byte of disposition flags. Bit 0 excludes it from walks and scans.
+// Bit 1 also excludes it from publication, transfer and final return.
+// Only a released chunk is eligible for a second carve. Retirement is
+// terminal even if the same address is mapped again at another index.
+use mem::raw::{cas64, load8, load64, store8};
+use prelude::num::{wrapping_add, wrapping_sub};
+
+// The request is [address of byte, inactive count]. Return the new
+// count or -1 for an invalid transition without touching either value.
+#[no_alloc]
+fn chunk_transition(int request, int event) -> int {
+    let cell = load64(request);
+    let inactive = load64(wrapping_add(request, 8));
+    let flags = load8(cell);
+    if event == 0 && flags == 1 && inactive > 0 {
+        store8(cell, 0);
+        return wrapping_sub(inactive, 1);
+    }
+    if flags != 0 || (event != 1 && event != 2) {
+        return -1;
+    }
+    if event == 1 {
+        store8(cell, 1);
+    } else {
+        store8(cell, 3);
+    }
+    return wrapping_add(inactive, 1);
+}
+
+// Exclusive teardown, after unlinking the chunk tags. Consume the
+// one-based slots reported by add_chunk. Slot zero detaches the root
+// after the writer has consumed all leaf slots. Never hand the same
+// mapping back twice, including on a second teardown.
+#[no_alloc]
+fn detach_level(int root_cell, int slot) -> int {
+    let root = load64(root_cell);
+    if root == 0 || slot < 0 || slot > 65536 {
+        return 0;
+    }
+    let cell = root_cell;
+    if slot != 0 {
+        cell = wrapping_add(root, wrapping_add(slot, -1) << 3);
+    }
+    let level = load64(cell);
+    if level != 0 && cas64(cell, level, 0) == level {
+        return level;
+    }
+    return 0;
+}
