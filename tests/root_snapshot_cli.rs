@@ -4,7 +4,8 @@
 //! collector's own, on each engine and strategy that collects, and a
 //! snapshot cut short keeps every object without changing the output. Both
 //! collectors require a complete snapshot for explicit roots. With
-//! the snapshot cut short `tests/mem/cycle_roots.coil` frees no cycle.
+//! the snapshot cut short `tests/mem/cycle_roots.coil` frees no cycle. A
+//! library the program loads (`examples/sum.c`) is a pinned root.
 
 use std::process::{Command, Output};
 
@@ -113,4 +114,82 @@ fn marksweep_retains_everything_when_the_snapshot_is_incomplete() {
             }
         }
     }
+}
+
+/// A loaded library is a root of its own (`userland_libraries`, pinned):
+/// a collection keeps it, and calls through it work after one.
+#[test]
+fn a_loaded_library_is_a_pinned_root() {
+    let tmp = std::env::temp_dir().join(format!("coil_root_library_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let mut cc = Command::new("cc");
+    if cfg!(target_os = "macos") {
+        cc.arg("-dynamiclib");
+    } else {
+        cc.args(["-shared", "-fPIC"]);
+    }
+    let sum_c = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/sum.c");
+    let status = cc.arg("-O2").arg("-o").arg(&so).arg(sum_c).status().expect("cc");
+    assert!(status.success(), "failed to build {}", so.display());
+    let program = tmp.join("main.coil");
+    std::fs::write(
+        &program,
+        r#"use gc::collect;
+use io::sync::println;
+use string::format;
+
+extern "sum" {
+    fn sum(int a, int b) -> int;
+}
+
+static let drops: int = 0;
+
+class Link {
+    pub next: Option<Link>,
+    pub n: int,
+}
+
+impl Link {
+    fn drop() {
+        drops = drops + 1;
+    }
+}
+
+#[inline(never)]
+fn ring() {
+    let first = new Link(Option::None, 1);
+    let last = new Link(Option::Some(first), 2);
+    first.next = Option::Some(last);
+}
+
+fn main() {
+    let n = sum(40, 2);
+    ring();
+    collect();
+    let _ = println(format("sum %i drops %i", sum(n, 1), drops));
+}
+"#,
+    )
+    .unwrap();
+    let dir = tmp.to_str().unwrap();
+    let grants = ["--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path", dir];
+    for (what, extra, stdout) in [
+        ("native", &[][..], "sum 43 drops 2\n"),
+        ("mir", &["--mir"][..], "sum 43 drops 2\n"),
+        ("marksweep", &["--memory", "gc"][..], ""),
+    ] {
+        let args: Vec<&str> = grants.iter().chain(extra).copied().collect();
+        let out = run(program.to_str().unwrap(), &args, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{what}: {stderr}");
+        let got = String::from_utf8_lossy(&out.stdout);
+        // MarkSweep's stack scan may keep the ring; only the call matters there.
+        assert!(if stdout.is_empty() { got.starts_with("sum 43 ") } else { got == stdout }, "{what}: {got}");
+        let (lines, seen) = reports(&out, &got, what);
+        assert!(!lines.is_empty() && lines.iter().all(|l| l.contains(" complete ") && l.ends_with("parity=ok")), "{what}: {lines:#?}");
+        assert!(seen.iter().any(|s| s == "library"), "{what}: no library root seen: {lines:#?}");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
 }
