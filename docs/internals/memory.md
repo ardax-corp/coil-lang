@@ -855,12 +855,14 @@ supplies scheduler, library and engine roots from its own data structures.
 ### Linux AOT lifetime driver
 
 The compiler and runtime use the same output triple check for
-`x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` and
-`aarch64-unknown-linux-musl`. Both sides use 64-bit words and the
+`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+`x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`.
+Both sides use 64-bit words and the
 target C calling convention for the synchronous cleanup callback.
 This check is independent of the byte and page provider selection.
 Run `scripts/check_aot_lifetime.sh TRIPLE COIL STDLIB_ROOT [RUNNER]`
-with a matching link kit to check admission and conservative deferral.
+with a matching musl link kit or the target’s own GNU CLI and runtime
+to check admission and conservative deferral.
 
 Cranelift allocates the registers and lays out the explicit stack slots.
 The backend uses `stack_addr` for the home array in `push_record`,

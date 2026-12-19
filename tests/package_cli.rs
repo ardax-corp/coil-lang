@@ -2634,10 +2634,7 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(all(target_os = "linux", any(
-    all(target_arch = "x86_64", target_env = "gnu"),
-    all(any(target_arch = "x86_64", target_arch = "aarch64"), target_env = "musl"),
-)))]
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"), any(target_env = "gnu", target_env = "musl")))]
 #[test]
 fn aot_package_keeps_live_owners_and_claims_each_drop_once() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_coil"));
@@ -2667,10 +2664,7 @@ fn aot_package_keeps_live_owners_and_claims_each_drop_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(all(target_os = "linux", any(
-    all(target_arch = "x86_64", target_env = "gnu"),
-    all(any(target_arch = "x86_64", target_arch = "aarch64"), target_env = "musl"),
-)))]
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"), any(target_env = "gnu", target_env = "musl")))]
 #[test]
 fn aot_package_retires_blocked_and_notified_children_after_root_panic() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_coil"));
@@ -2708,10 +2702,7 @@ fn aot_package_retires_blocked_and_notified_children_after_root_panic() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(all(target_os = "linux", any(
-    all(target_arch = "x86_64", target_env = "gnu"),
-    all(any(target_arch = "x86_64", target_arch = "aarch64"), target_env = "musl"),
-)))]
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"), any(target_env = "gnu", target_env = "musl")))]
 #[test]
 fn aot_package_rechecks_a_child_claim_and_closes_an_abandoned_generator_once() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_coil"));

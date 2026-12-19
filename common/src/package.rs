@@ -4,7 +4,7 @@
 /// Targets where the package compiler and runtime agree on the private
 /// active-call and wait records. Cross builds must use the output triple.
 pub fn supports_linked_lifetime(target: &str) -> bool {
-    matches!(target, "x86_64-unknown-linux-gnu" | "x86_64-unknown-linux-musl" | "aarch64-unknown-linux-musl")
+    matches!(target, "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-musl" | "aarch64-unknown-linux-musl")
 }
 
 /// Magic at the end of a packaged `coil` binary.
