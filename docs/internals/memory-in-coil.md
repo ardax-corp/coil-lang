@@ -257,7 +257,7 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      second Rust implementation. Interpreter paths can also use the
      program's interpreted entries when supplied.
    - Slab release (#3382). The host in `machine/src/memory/slab/`
-     walks the lists while it owns the pages and resolves slot membership.
+     walks freed slots while it owns the pages and resolves slot membership.
      The following helpers are linked by `machine/build.rs` and have
      no program hook IDs or archive entries.
      - `stock_limits` initializes retention once per process. Keep at
@@ -284,8 +284,11 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
        and finally zero for the root. Only a successful detachment returns
        an address to the stock. Repeated teardown returns nothing.
      - `count_free_slots` reduces bounded batches of chunk indices and
-       counts, then applies spare and already-released markers. The
-       existing `scan` hook selects chunks under the two budgets.
+       free counts, including unallocated tails.
+     - `prepare_scan` walks all nursery spare lists once per scan, checks
+       each index and marks the tally directly. Inactive records override
+       spare markers. The existing `scan` hook then selects chunks one
+       segment at a time under the two budgets.
      - `prune_nursery_chunks` unlinks selected records from used and
        spare lists while the records are stable.
      - `filter_free_slots` preserves survivor order and returns only

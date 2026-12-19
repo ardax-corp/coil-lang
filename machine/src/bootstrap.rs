@@ -87,6 +87,8 @@ unsafe extern "C" {
     pub(crate) fn stock_budget(ctx: *const u64, snapshot: u64, requested: u64) -> u64;
     #[link_name = "coil_bootstrap_refill_candidate"]
     pub(crate) fn refill_candidate(ctx: *const u64, rows: u64, request: u64) -> u64;
+    #[link_name = "coil_bootstrap_prepare_scan"]
+    pub(crate) fn prepare_scan(ctx: *const u64, tally: u64, request: u64) -> u64;
     #[link_name = "coil_bootstrap_count_free_slots"]
     pub(crate) fn count_free_slots(ctx: *const u64, rows: u64, request: u64) -> u64;
     #[link_name = "coil_bootstrap_filter_free_slots"]
