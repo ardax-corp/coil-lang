@@ -415,13 +415,16 @@ macro_rules! slab_entries {
 /// (`machine/build.rs`): trusted host-side policy no strategy overrides
 /// and no program or archive carries, so they cost a program nothing and
 /// are not part of the archive format.
-pub const BOOTSTRAP_HOOKS: [&str; 8] = [
+pub const BOOTSTRAP_HOOKS: [&str; 11] = [
     "mem::slab::root_set",
     "mem::slab::next_threshold",
     "mem::slab::count_free_slots",
+    "mem::slab::prepare_scan",
     "mem::slab::filter_free_slots",
     "mem::slab::prune_nursery_chunks",
     "mem::slab::refill_candidate",
+    "mem::slab::adoptable",
+    "mem::slab::adoption_counts",
     "mem::slab::stock_limits",
     "mem::slab::stock_budget",
 ];

@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use super::SlabFn;
 
-use super::{CHUNK, map_chunk, unmap};
+use super::{CHUNK, unmap};
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
@@ -102,13 +102,8 @@ impl<const LEN: usize> SpareMapping<LEN> {
 
     pub(in crate::memory) fn take_or_map(&self) -> *mut u8 {
         let ptr = self.0.exchange(0, None) as *mut u8;
-        if ptr.is_null() {
-            return crate::os_pages::try_map(LEN);
-        }
-        // SAFETY: the stock transferred exclusive ownership of LEN bytes.
-        // A reused mapping must give the same zeroed bytes as a fresh one.
-        unsafe { ptr.write_bytes(0, LEN) };
-        ptr
+        // SAFETY: a miss or the exclusive spare of this exact size.
+        unsafe { crate::os_pages::acquire(LEN, ptr, false) }
     }
 
     /// SAFETY: ptr is a live mapping from this stock, no longer in use.
@@ -144,17 +139,12 @@ fn len_of(kind: Kind) -> usize {
     }
 }
 
-/// A zeroed block of `kind` from the stock, if one waits.
-pub(super) fn take(kind: Kind, hook: Option<SlabFn>) -> Option<*mut u8> {
+/// Take a block after the stock lock is released. Only directory levels
+/// have already been cleared by their previous owner.
+pub(super) fn acquire(kind: Kind, hook: Option<SlabFn>) -> *mut u8 {
     let ptr = stock(kind).exchange(0, hook) as *mut u8;
-    if ptr.is_null() { return None; }
-    if let Kind::Chunk = kind {
-        // A chunk comes back with its objects in it: an untouched slot
-        // must read as a poisoned header (`kind == 0`).
-        // SAFETY: a whole chunk nothing else names.
-        unsafe { std::ptr::write_bytes(ptr, 0, CHUNK) };
-    }
-    Some(ptr)
+    // SAFETY: this stock hands out whole, exclusively owned blocks or null.
+    unsafe { crate::os_pages::acquire_required(len_of(kind), ptr, matches!(kind, Kind::Level)) }
 }
 
 /// Give `ptr` (a block of `kind`, a level zeroed) back to the stock, or
@@ -172,7 +162,7 @@ pub(super) fn return_budget(requested: usize) -> usize {
 
 /// A chunk: from the stock, else a new mapping.
 pub(super) fn chunk(hook: Option<SlabFn>) -> *mut u8 {
-    take(Kind::Chunk, hook).unwrap_or_else(|| map_chunk(CHUNK))
+    acquire(Kind::Chunk, hook)
 }
 
 #[cfg(test)]
