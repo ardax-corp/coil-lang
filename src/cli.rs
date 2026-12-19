@@ -268,7 +268,7 @@ enum RawCommand {
         /// `--target wasm32-wasip1`, leave every body on the interpreter
         #[arg(long)]
         no_aot: bool,
-        /// Experimental scalar spawn/join executable without the Coil runtime (requires a target C compiler)
+        /// Experimental restricted spawn/join executable without the Coil runtime (requires a target C compiler)
         #[arg(long, conflicts_with_all = ["runner", "no_aot", "include_tests"])]
         runtime_free: bool,
         /// What to write: `exe` (default) an executable, `obj` a relocatable

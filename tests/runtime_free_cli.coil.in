@@ -1,0 +1,24 @@
+use env::exit;
+use version::spool_version;
+use io::{stdout, write};
+use string::to_bytes;
+use env::args;
+use thread::{spawn, join};
+fn decorate(string s) -> string { return "spool " + s; }
+fn main() {
+    match args() {
+        Result::Ok(a) => {
+            if a.len() == 2 {
+                let arg = if a[1] == "--version" { spool_version() } else { a[1] };
+                match spawn(decorate, arg) {
+                    Result::Ok(h) => match join(h) {
+                        Result::Ok(text) => { let _ = write(stdout(), to_bytes(text)); let _ = write(stdout(), to_bytes("\n")); },
+                        Result::Err(_) => { let _ = write(stdout(), to_bytes("join failed")); },
+                    },
+                    Result::Err(_) => { let _ = write(stdout(), to_bytes("start failed")); },
+                };
+            } else { let _ = write(stdout(), to_bytes("usage")); exit(64); }
+        },
+        Result::Err(_) => { let _ = write(stdout(), to_bytes("args failed")); },
+    };
+}

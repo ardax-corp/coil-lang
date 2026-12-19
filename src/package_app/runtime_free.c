@@ -18,6 +18,41 @@ extern int64_t coil_bootstrap_rf_main(void);
 typedef int64_t (*Worker)(int64_t);
 static Worker worker_at(int64_t index);
 
+#ifdef RF_TEXT
+#include <string.h>
+#include <locale.h>
+#include <wchar.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <unistd.h>
+
+// Match stream_stdout and alloc_stream. A discarded write may be short.
+int64_t rf_stdout(int64_t unused) {
+    (void)unused;
+    int fd = dup(STDOUT_FILENO);
+    if (fd < 0) return -1;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+extern int64_t coil_bootstrap_rf_drop(int64_t);
+static int count;
+static char **arguments;
+int64_t rf_count(int64_t unused) { (void)unused; return count; }
+int64_t rf_arg(int64_t i) {
+    if (i < 0 || i >= count) exit(1);
+    return (intptr_t)arguments[i];
+}
+int64_t rf_equal(int64_t a, int64_t b) {
+    return strcmp((const char *)(intptr_t)a, (const char *)(intptr_t)b) == 0;
+}
+int64_t rf_exit(int64_t code) { exit((int)code); }
+#endif
+
 typedef struct {
 #ifdef RF_WIN
     HANDLE handle;
@@ -33,7 +68,13 @@ typedef struct {
 // A failed OS wait is not proof of termination. Each side drops its
 // reference independently. Neither may touch the record afterwards.
 static void release(Job *job) {
-    if (atomic_fetch_sub(&job->refs, 1) == 1) free(job);
+    if (atomic_fetch_sub(&job->refs, 1) == 1) {
+#ifdef RF_TEXT
+        // Last reference after a failed wait owns any unclaimed result.
+        if (job->result) coil_bootstrap_rf_drop(job->result);
+#endif
+        free(job);
+    }
 }
 
 #ifdef RF_WIN
@@ -52,6 +93,7 @@ int64_t rf_start(int64_t index, int64_t input) {
     if (!job) return 0;
     job->worker = worker_at(index);
     job->input = input;
+    job->result = 0;
     atomic_init(&job->refs, 2);
 #ifdef RF_WIN
     job->handle = CreateThread(NULL, 0, run, job, 0, NULL);
@@ -82,12 +124,42 @@ int64_t rf_wait(int64_t token) {
 
 int64_t rf_take(int64_t token) {
     Job *job = (Job *)(intptr_t)token;
+#ifdef RF_TEXT
+    // Niche Result<string>: aligned allocation or an odd failure tag.
+    int64_t result = 1;
+    if (!job->failed && job->result) {
+        result = job->result;
+        job->result = 0;
+    }
+#else
     int64_t result = job->failed ? 0 : job->result;
+#endif
     release(job);
     return result;
 }
 
+#ifdef RF_TEXT
+int main(int argc, char **argv) {
+    // Only UTF-8 argv is in this profile. Reject other byte sequences
+    // before exposing them as Coil strings, even through a borrowed view.
+    if (!setlocale(LC_CTYPE, "C.UTF-8")) return 65;
+    for (int i = 0; i < argc; ++i) {
+        const char *p = argv[i];
+        mbstate_t state = {0};
+        while (*p) {
+            wchar_t ch;
+            size_t n = mbrtowc(&ch, p, MB_CUR_MAX, &state);
+            if (n == (size_t)-1 || n == (size_t)-2 || (unsigned)ch > 0x10ffff) return 65;
+            p += n;
+        }
+    }
+    setlocale(LC_CTYPE, "C");
+    signal(SIGPIPE, SIG_IGN);
+    count = argc;
+    arguments = argv;
+#else
 int main(void) {
+#endif
     (void)coil_bootstrap_rf_main();
     return 0;
 }

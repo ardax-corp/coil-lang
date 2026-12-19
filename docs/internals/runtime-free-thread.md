@@ -87,3 +87,58 @@ environment. The wide fixture compares all 64 bits after join, including
 the signed extremes and 0x100000103. Its low DWORD is the Windows
 STILL_ACTIVE value. The Win32 callback stores the result separately and
 returns zero. DEF must produce YYY and rotated EFD must produce NNN.
+
+## Linux CLI text subset
+
+On x86-64 GNU Linux, a second closed profile accepts a match on
+`env::args()` with string workers. Use valid UTF-8 arguments, including
+argv[0]. The adapter requires the glibc C.UTF-8 locale and returns 65
+on invalid input or a missing locale. The hosted path can replace
+invalid bytes. An out-of-bounds argv index exits 1 without a managed
+panic. Use an explicit length check. The usual capability grant is
+required for `env::exit`.
+
+Arguments and NUL-free literals are immutable process-lifetime views.
+The supported operations are indexing, argument count, equality,
+selection between borrowed strings and zero-argument functions whose
+entire body returns a literal. A named worker returns the concatenation
+of its input with one literal in either order. No user FFI is allowed
+in this profile.
+
+The worker returns an owned, terminated string. A successful join
+transfers ownership to a single immediate, discarded
+`write(stdout(), to_bytes(text))`. A failed wait leaves cleanup to the
+last job reference. The compiler checks the match edges, use counts
+and handle flow before linking. Reusing the result, retaining its
+buffer or mixing string and integer jobs is outside this subset.
+
+The private Coil helpers use the existing Unix `system_alloc` and
+`system_free` bodies for strings and output buffers. An allocation
+failure in the worker takes the join error arm. A failed output
+allocation skips that discarded write. The adapter duplicates stdout
+and sets nonblocking mode like `stream_stdout`. Each write may be
+short. There is no readiness loop or automatic retry.
+
+### Reproduce the comparison
+
+Use Spool at `3b19c4041f6878cba18a96b9eea3d4ea518e594e` and the stdlib
+at its lockfile revision `597d093c9d316048b9e3587e828ef391006555b1`.
+Run from the Coil checkout with a GNU C driver and binutils.
+
+```sh
+cargo build --locked -p coil -p coil-rt
+python3 scripts/runtime_free_cli.py target/debug ../coil-stdlib/src ../spool/src
+```
+
+The CLI imports Spool's version module, passes the version or another
+argument through a real worker, prints the result and uses exit 64 for
+wrong arity. The script compares normal AOT and runtime-free builds in
+an empty environment, checks the executable imports and exercises
+ownership failures with test-only linker wrappers.
+
+Full Spool remains outside the profile. Its pinned build uses four
+static initializers, two startup calls and nine TLS imports. Its
+dispatcher also uses managed collections, tasks, finalizers, file and
+network I/O, environment access and process control. Even its general
+terminal output loop uses `write_from` and `wait_writable`. Linking
+the TLS archive is itself an unsupported additional link input.

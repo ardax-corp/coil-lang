@@ -1,4 +1,4 @@
-//! Closed, scalar AOT profile. Consume the ordinary frontend's typed MIR.
+//! Closed, restricted AOT profile. Consume the ordinary frontend's typed MIR.
 //! No dynamic dispatch, fallback imports or hidden runtime entry point.
 use compiler::native_mir::{self, *};
 use cranelift_codegen::ir::{
@@ -11,13 +11,30 @@ use std::collections::BTreeSet;
 #[path = "../../machine/bootstrap_native.rs"]
 mod bootstrap_native;
 
+mod text;
 mod bootstrap_bytes {
     use super::*;
     pub fn abi(name: &str) -> (&'static [Type], Option<Type>) {
         match name {
             "getchar" => (&[], Some(I32)),
-            "putchar" => (&[I32], Some(I32)),
-            "rf_start" => (&[I64, I64], Some(I64)),
+            "close" | "putchar" => (&[I32], Some(I32)),
+            "rf_stdout"
+            | "malloc"
+            | "strlen"
+            | "coil_bootstrap_system_alloc"
+            | "coil_bootstrap_rf_drop"
+            | "rf_literal"
+            | "rf_arg"
+            | "rf_count"
+            | "rf_exit" => (&[I64], Some(I64)),
+            "free" => (&[I64], None),
+            "memcpy" => (&[I64, I64, I64], Some(I64)),
+            "write" => (&[I32, I64, I64], Some(I64)),
+            "rf_equal"
+            | "coil_bootstrap_rf_output"
+            | "coil_bootstrap_rf_concat"
+            | "coil_bootstrap_system_free"
+            | "rf_start" => (&[I64, I64], Some(I64)),
             "rf_wait" | "rf_take" | "rf_started" => (&[I64], Some(I64)),
             _ => unreachable!(),
         }
@@ -91,6 +108,7 @@ fn binding(insts: &[MirInst], symbol: &str, slots: [u32; 3]) -> Option<ValueId> 
 
 #[derive(Default)]
 struct Transfers {
+    exits: bool,
     joins: Vec<ValueId>,
     start: Option<(BlockId, ValueId)>,
 }
@@ -111,7 +129,7 @@ fn balanced(main: &MirFunc, ops: &[Transfers]) -> Option<()> {
             }
         }
         let term = main.blocks[id.index()].term.as_ref()?;
-        if matches!(term, Terminator::Return { .. }) && !live.is_empty() {
+        if (op.exits || matches!(term, Terminator::Return { .. })) && !live.is_empty() {
             return None;
         }
         for next in term.successors() {
@@ -142,6 +160,7 @@ fn specialize<'a>(
     f: &mut MirFunc,
     bodies: &'a [NativeBody],
     imports: &[&str],
+    text: bool,
 ) -> Option<Vec<&'a MirFunc>> {
     use MirInst::*;
     let mut workers: Vec<&MirFunc> = Vec::new();
@@ -260,6 +279,16 @@ fn specialize<'a>(
                     b.insts.push(direct(*tag, "rf_wait", &[*h]));
                     b.insts.push(direct(*dest, "rf_take", &[*h]));
                 }
+                ExternCall { sig, args, .. } if text => {
+                    if sig.symbol == "rf_exit" {
+                        if !rest.is_empty() {
+                            return None;
+                        }
+                        op.exits = true;
+                    }
+                    public.extend(args[3..].iter().copied());
+                    b.insts.push(i.clone());
+                }
                 LoadStatic { .. } => {
                     let call = body.get(..4)?;
                     let ExternCall { sig, args, .. } = &call[3] else {
@@ -331,22 +360,61 @@ pub fn object(
     mut main: MirFunc,
     bodies: &[NativeBody],
     imports: &[&str],
-) -> Result<(Vec<u8>, usize), String> {
-    let workers=specialize(&mut main,bodies,imports).ok_or("expected direct scalar spawn matches and exactly one join per successful handle on every path")?;
+    strings: &[String],
+) -> Result<(Vec<u8>, usize, Vec<String>), String> {
+    let text = text::uses_args(&main);
+    let mut pool = text::Pool {
+        strings,
+        values: vec![],
+    };
+    if text {
+        if target != "x86_64-unknown-linux-gnu" || !imports.is_empty() {
+            return Err("text requires GNU Linux x86-64 without externs".into());
+        }
+        pool.prepare(&mut main, bodies)
+            .ok_or("unsupported argument, string or output lifetime")?;
+    }
+    let workers = specialize(&mut main, bodies, imports, text).ok_or(
+        "expected direct spawn matches and exactly one join per successful handle on every path",
+    )?;
     main.verify()?;
     main.verify_dominance()?;
-    for w in &workers {
-        check_worker(w)?;
-    }
     let mut module = bootstrap_native::module(target);
-    for (id, w) in workers.iter().enumerate() {
-        bootstrap_native::emit_linked(&mut module, w, &format!("rf_worker_{id}"), &[]);
-    }
     let mut symbols = imports.to_vec();
+    if text {
+        text::helpers(&mut module)?;
+        symbols.extend([
+            "rf_arg",
+            "rf_count",
+            "rf_literal",
+            "rf_equal",
+            "rf_exit",
+            "coil_bootstrap_rf_output",
+        ]);
+    }
+    for (id, w) in workers.iter().enumerate() {
+        let name = format!("rf_worker_{id}");
+        if text {
+            let body = pool
+                .worker(w)
+                .ok_or("expected a string worker concatenating one literal and its input")?;
+            body.verify()?;
+            bootstrap_native::emit_linked(
+                &mut module,
+                &body,
+                &name,
+                &["rf_literal", "coil_bootstrap_rf_concat"],
+            );
+        } else {
+            check_worker(w)?;
+            bootstrap_native::emit_linked(&mut module, w, &name, &[]);
+        }
+    }
     symbols.extend(["rf_start", "rf_started", "rf_wait", "rf_take"]);
     bootstrap_native::emit_linked(&mut module, &main, "rf_main", &symbols);
     Ok((
         module.finish().emit().map_err(|e| e.to_string())?,
         workers.len(),
+        pool.values,
     ))
 }

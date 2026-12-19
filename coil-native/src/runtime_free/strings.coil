@@ -1,0 +1,54 @@
+// Private Linux LP64 text operations. Input strings are immutable NUL-free
+// UTF-8 from argv or the literal table. Owned strings include a terminator.
+use prelude::num::{wrapping_add, wrapping_sub};
+
+extern "c" {
+    fn coil_bootstrap_system_alloc(int n) -> int;
+    fn coil_bootstrap_system_free(int p, int n) -> int;
+    fn coil_bootstrap_rf_drop(int p) -> int;
+    fn strlen(int p) -> int;
+    fn memcpy(int dst, int src, int n) -> int;
+    fn rf_stdout(int unused) -> int;
+    fn close(int fd) -> int;
+    fn write(int fd, int buf, int n) -> int;
+}
+
+fn rf_drop(int p) -> int {
+    return coil_bootstrap_system_free(p, wrapping_add(strlen(p), 1));
+}
+
+fn rf_concat(int a, int b) -> int {
+    let first = strlen(a);
+    let second = wrapping_add(strlen(b), 1);
+    if second <= 0 || first > wrapping_sub(9223372036854775807, second) {
+        return 0;
+    }
+    let p = coil_bootstrap_system_alloc(wrapping_add(first, second));
+    if p != 0 {
+        memcpy(p, a, first);
+        memcpy(wrapping_add(p, first), b, second);
+    }
+    return p;
+}
+
+// Only the discarded write(stdout(), to_bytes(s)) form is eligible.
+fn rf_output(int s, int owned) -> int {
+    let n = strlen(s);
+    let size = wrapping_add(n, 1);
+    let buf = coil_bootstrap_system_alloc(size);
+    if buf != 0 {
+        memcpy(buf, s, n);
+    }
+    if owned != 0 {
+        coil_bootstrap_rf_drop(s);
+    }
+    if buf != 0 {
+        let fd = rf_stdout(0);
+        if fd >= 0 {
+            write(fd, buf, n);
+            close(fd);
+        }
+        coil_bootstrap_system_free(buf, size);
+    }
+    return 0;
+}

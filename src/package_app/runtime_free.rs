@@ -50,10 +50,26 @@ pub(super) fn package(
     if mains.next().is_some() || !main.mir.params.is_empty() {
         return Err("expected one argument-free main".into());
     }
-    let (object, count) =
-        coil_native::runtime_free::object(target.triple, main.mir.clone(), &bodies, &imports)?;
+    let (object, count, literals) = coil_native::runtime_free::object(
+        target.triple,
+        main.mir.clone(),
+        &bodies,
+        &imports,
+        &program.strings,
+    )?;
     // Emit only compiler-owned names, in the same order as the object.
     let mut adapter = include_str!("runtime_free.c").to_owned();
+    if !literals.is_empty() {
+        adapter.push_str("int64_t rf_literal(int64_t i) { static const char *const pool[] = {");
+        for literal in &literals {
+            adapter.push('"');
+            for byte in literal.bytes() {
+                adapter.push_str(&format!("\\{byte:03o}"));
+            }
+            adapter.push_str("\",");
+        }
+        adapter.push_str("}; return (intptr_t)pool[i]; }\n");
+    }
     let mut table = String::new();
     for i in 0..count {
         adapter.push_str(&format!(
@@ -79,6 +95,9 @@ pub(super) fn package(
         fs::write(&src, adapter).map_err(|e| e.to_string())?;
         fs::write(&obj, object).map_err(|e| e.to_string())?;
         cmd.args(["-std=c11", "-O2", platform]);
+        if !literals.is_empty() {
+            cmd.arg("-DRF_TEXT");
+        }
         if matches!(link.strip, StripSymbols::All) {
             cmd.arg(if target.os == crate::target::Os::Macos {
                 "-Wl,-x"
