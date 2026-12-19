@@ -1,0 +1,209 @@
+// `task::park`: the policy of a task parked on an I/O readiness wait
+// (machine/src/task_park.rs). The host owns the table, the OS poll, the
+// timer heap and the wake itself; every decision about a parked wait is
+// made here: which task owns it, whether its roots are lent while it is
+// parked and retired when it ends, and which of the events that can end
+// it wins: readiness, a stream close, its timeout or a cancel. Compiled
+// into the runtime's bootstrap object only.
+//
+// Table, in words: a header [next generation, row capacity, free list
+// head, rows used, live rows, lent rows], then `capacity` rows [ticket,
+// task, token, state]. A row's state is 0 when free; a parked row has
+// PARKED set, with TIMER (its wait has a deadline), RETRY (the host call
+// runs again on the wake instead of taking it as its result) and LENT
+// (its roots are lent to the collector). A free row's task word links the
+// next free row (row + 1, 0 ends the list). Words are 8 bytes, the header
+// 48, rows 32.
+//
+// A ticket is a generation above its row: (generation << 20) | row.
+// Generations only grow, so a task that parks again gets a new ticket and
+// an event meant for an earlier wait never ends the new one.
+use mem::raw::{load64, store64};
+use prelude::num::{wrapping_add, wrapping_sub};
+
+const PARK_ROW_BITS: int = 20;
+
+const PARK_ROW_MASK: int = 1048575;
+
+// Row state bits.
+const PARKED: int = 1;
+
+const TIMER: int = 2;
+
+const RETRY: int = 4;
+
+const LENT: int = 8;
+
+// Park facts (the host's): the wait has a deadline, the host call runs
+// again on the wake, the frames' home map is complete, and the wait
+// parks inside a host call.
+const FACT_TIMER: int = 1;
+
+const FACT_RETRY: int = 2;
+
+const FACT_COMPLETE: int = 4;
+
+const FACT_HOST_CALL: int = 8;
+
+// Events, and the low bits of the action a winning event gets.
+const READY: int = 1;
+
+const CLOSED: int = 2;
+
+const TIMEOUT: int = 3;
+
+const CANCEL: int = 4;
+
+// Action bits above the event: the reactor still holds the wait (disarm
+// it), the wait's timer is still live (forget it), its roots were lent
+// (retire them before the task runs), the host call runs again.
+const DISARM: int = 16;
+
+const CLEAR_TIMER: int = 32;
+
+const RETIRE: int = 64;
+
+const RUN_AGAIN: int = 128;
+
+// Park `task` on its wait `token`. `request` is [task, token, facts,
+// lend]: the hook writes `lend`, 1 when the task's roots are lent to the
+// collector while it is parked, else 0. Reuses a freed row first, then
+// the next unused one. Returns the wait's ticket, 0 when every row is
+// taken (the host grows the table and asks again).
+#[no_alloc]
+fn park_wait(int table, int request) -> int {
+    let capacity = load64(wrapping_add(table, 8));
+    let free = load64(wrapping_add(table, 16));
+    let index = 0;
+    if free != 0 {
+        index = wrapping_sub(free, 1);
+        let row = wrapping_add(wrapping_add(table, 48), index << 5);
+        store64(wrapping_add(table, 16), load64(wrapping_add(row, 8)));
+    } else {
+        index = load64(wrapping_add(table, 24));
+        if index >= capacity || index > PARK_ROW_MASK {
+            return 0;
+        }
+        store64(wrapping_add(table, 24), wrapping_add(index, 1));
+    }
+    let generation = load64(table);
+    store64(table, wrapping_add(generation, 1));
+    let ticket = (generation << PARK_ROW_BITS) | index;
+    let facts = load64(wrapping_add(request, 16));
+    let state = PARKED;
+    if (facts & FACT_TIMER) != 0 {
+        state = state | TIMER;
+    }
+    if (facts & FACT_RETRY) != 0 {
+        state = state | RETRY;
+    }
+    // Roots. A wait that parks inside a host call keeps that call's native
+    // frame, and the arguments it keeps for a retry, in no home map: the
+    // view of the task's frames is incomplete, so it is never lent. The
+    // task stays opaque: the scheduler keeps its coroutine and frames as
+    // owners, and a precise collection that needs them defers. Only a
+    // complete map of a direct wait could be lent. Every I/O wait parks
+    // inside its host call, so none is lent today.
+    let lend = 0;
+    if (facts & FACT_COMPLETE) != 0 && (facts & FACT_HOST_CALL) == 0 && (facts & FACT_RETRY) == 0 {
+        lend = 1;
+        state = state | LENT;
+        store64(wrapping_add(table, 40), wrapping_add(load64(wrapping_add(table, 40)), 1));
+    }
+    store64(wrapping_add(request, 24), lend);
+    let row = wrapping_add(wrapping_add(table, 48), index << 5);
+    store64(row, ticket);
+    store64(wrapping_add(row, 8), load64(request));
+    store64(wrapping_add(row, 16), load64(wrapping_add(request, 8)));
+    store64(wrapping_add(row, 24), state);
+    store64(wrapping_add(table, 32), wrapping_add(load64(wrapping_add(table, 32)), 1));
+    return ticket;
+}
+
+// Settle one scheduler turn's events. `batch` is [count, out, then
+// `count` events [ticket, event, token]]; `out` gets [task, action,
+// token] for each wait that ends, in the order the tasks are to run.
+// Returns how many ended.
+//
+// Which event wins: a cancel first (it was requested before the turn's
+// reports were read), then readiness and closes in report order, then
+// timeouts. A timeout ends a wait only when nothing else ended it in the
+// same turn: readiness that arrives with the deadline wins. Each wait ends
+// once. The first event that finds its row parked takes it and frees it,
+// and every later event for that ticket, in this turn or any other, is
+// stale and ends nothing. Readiness and close must also name the token the
+// row was parked on: a report for an earlier wait on a reused row loses.
+#[no_alloc]
+fn settle_waits(int table, int batch) -> int {
+    let used = load64(wrapping_add(table, 24));
+    let rows = wrapping_add(table, 48);
+    let count = load64(batch);
+    let out = load64(wrapping_add(batch, 8));
+    let n = 0;
+    // Rank 0: cancels; 1: readiness and closes; 2: timeouts.
+    let rank = 0;
+    while rank < 3 {
+        let event = wrapping_add(batch, 16);
+        let i = 0;
+        while i < count {
+            let ticket = load64(event);
+            let kind = load64(wrapping_add(event, 8));
+            let token = load64(wrapping_add(event, 16));
+            let this_rank = 1;
+            if kind == CANCEL {
+                this_rank = 0;
+            }
+            if kind == TIMEOUT {
+                this_rank = 2;
+            }
+            let index = ticket & PARK_ROW_MASK;
+            if this_rank == rank && index < used {
+                let row = wrapping_add(rows, index << 5);
+                let state = load64(wrapping_add(row, 24));
+                let owned = load64(row) == ticket && (state & PARKED) != 0;
+                if owned &&
+                   (kind == READY || kind == CLOSED) &&
+                   load64(wrapping_add(row, 16)) != token {
+                    owned = false;
+                }
+                if owned {
+                    let action = kind;
+                    if kind == TIMEOUT || kind == CANCEL {
+                        action = action | DISARM;
+                    }
+                    if (state & TIMER) != 0 && kind != TIMEOUT {
+                        action = action | CLEAR_TIMER;
+                    }
+                    if (state & LENT) != 0 {
+                        action = action | RETIRE;
+                        store64(
+                            wrapping_add(table, 40),
+                            wrapping_sub(load64(wrapping_add(table, 40)), 1),
+                        );
+                    }
+                    if (state & RETRY) != 0 {
+                        action = action | RUN_AGAIN;
+                    }
+                    let slot = wrapping_add(out, wrapping_add(n << 4, n << 3));
+                    store64(slot, load64(wrapping_add(row, 8)));
+                    store64(wrapping_add(slot, 8), action);
+                    store64(wrapping_add(slot, 16), load64(wrapping_add(row, 16)));
+                    n = wrapping_add(n, 1);
+                    store64(row, 0);
+                    store64(wrapping_add(row, 16), 0);
+                    store64(wrapping_add(row, 24), 0);
+                    store64(wrapping_add(row, 8), load64(wrapping_add(table, 16)));
+                    store64(wrapping_add(table, 16), wrapping_add(index, 1));
+                    store64(
+                        wrapping_add(table, 32),
+                        wrapping_sub(load64(wrapping_add(table, 32)), 1),
+                    );
+                }
+            }
+            event = wrapping_add(event, 24);
+            i = wrapping_add(i, 1);
+        }
+        rank = wrapping_add(rank, 1);
+    }
+    return n;
+}
