@@ -476,8 +476,16 @@ mod os {
     pub(super) use map as stack_map;
 
     pub(super) fn map(len: usize) -> *mut u8 {
-        // SAFETY: a non-zero size (the caller checked).
-        unsafe { std::alloc::alloc_zeroed(layout(len)) }
+        // A WASI request can fit usize but overflow isize after rounding
+        // to PAGE. Report it just like a failed linear-memory allocation.
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1"))]
+        let Ok(layout) = Layout::from_size_align(len, PAGE) else {
+            return std::ptr::null_mut();
+        };
+        #[cfg(not(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1")))]
+        let layout = layout(len);
+        // SAFETY: a non-zero size (the caller checked) and a valid layout.
+        unsafe { std::alloc::alloc_zeroed(layout) }
     }
 
     pub(super) fn unmap(ptr: *mut u8, len: usize) {
