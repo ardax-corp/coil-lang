@@ -122,6 +122,7 @@ use cranelift_codegen::ir::Type;
 pub fn abi(symbol: &str) -> (&'static [Type], Option<Type>) {
     use cranelift_codegen::ir::types::{I32, I64};
     match symbol {
+        "coil_cleanup_host" => (&[I64, I64, I64], Some(I64)),
         "malloc" => (&[I64], Some(I64)),
         "realloc" => (&[I64, I64], Some(I64)),
         "free" => (&[I64], None),

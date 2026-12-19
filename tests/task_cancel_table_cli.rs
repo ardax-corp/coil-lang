@@ -43,14 +43,18 @@ fn ensure_coil_test() {
 
 #[test]
 fn generated_tables_match_the_coil_state_machine() {
-    let checked_in = std::fs::read_to_string(machine_dir().join("src/task_cancel_table.rs")).expect("read the generated tables");
+    // A Windows checkout may turn the file's line ends into CRLF; the
+    // generator always writes LF.
+    let checked_in = std::fs::read_to_string(machine_dir().join("src/task_cancel_table.rs"))
+        .expect("read the generated tables")
+        .replace("\r\n", "\n");
     for (engine, run, _) in ENGINES {
         let mut cmd = Command::new(coil());
         cmd.args(run);
         with_roots(&mut cmd);
         let out = cmd.arg(machine_dir().join("coil/task_cancel_table.coil")).output().expect("run coil");
         assert!(out.status.success(), "{engine}: {}", String::from_utf8_lossy(&out.stderr));
-        let generated = String::from_utf8(out.stdout).expect("utf-8 tables");
+        let generated = String::from_utf8(out.stdout).expect("utf-8 tables").replace("\r\n", "\n");
         assert!(
             generated == checked_in,
             "{engine}: machine/src/task_cancel_table.rs is stale; regenerate it with \

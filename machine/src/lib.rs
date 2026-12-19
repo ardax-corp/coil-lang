@@ -2,6 +2,8 @@
 
 mod apply;
 mod collect;
+#[cfg(coil_linked_lifetime)]
+mod lifetime;
 mod roots;
 pub mod conservative;
 mod driver;
