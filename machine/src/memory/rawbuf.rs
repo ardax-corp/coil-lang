@@ -93,8 +93,9 @@ unsafe extern "C" fn provide(id: u64, a: u64, b: u64, arg: u64) -> u64 {
     let pool = unsafe { &*(arg as *const Pool) };
     let map = id == u64::from(common::MEM_OS_MAP_ID);
     let len = if map { a } else { b } as usize;
-    if len <= SLAB_LIMIT {
-        let layout = Layout::from_size_align(len.next_power_of_two(), 8).expect("buffer class");
+    let class = buffer_class(len, crate::os_pages::use_host_pages());
+    if class > 0 {
+        let layout = Layout::from_size_align(class as usize, 8).expect("buffer class");
         let mut slab = pool.slab.lock();
         if map {
             return slab.alloc_buffer(layout).as_ptr() as u64;
@@ -103,7 +104,7 @@ unsafe extern "C" fn provide(id: u64, a: u64, b: u64, arg: u64) -> u64 {
             layout,
             NonNull::new(a as *mut u8).expect("live buffer"),
         );
-    } else if len <= WITH_OWNER && !crate::os_pages::host_allocator() {
+    } else if class == -1 {
         // A payload still fits 32 KiB but its owner takes it past the
         // slab limit. Keep one full-size mapping, including that word.
         // Embeddings retain the exact map/unmap requests they supplied.
@@ -125,6 +126,27 @@ unsafe extern "C" fn provide(id: u64, a: u64, b: u64, arg: u64) -> u64 {
 const PREFIX: usize = 8;
 const SLAB_LIMIT: usize = 32 * 1024;
 const WITH_OWNER: usize = SLAB_LIMIT + PREFIX;
+
+// Positive sizes name slab classes. -1 uses the spare, 0 maps exactly.
+#[cfg(coil_linked_system_pages)]
+fn buffer_class(len: usize, hosted: bool) -> isize {
+    unsafe extern "C" {
+        fn coil_bootstrap_system_buffer_class(len: usize, hosted: usize) -> isize;
+    }
+    // SAFETY: pure scalar computation, including before driver startup.
+    unsafe { coil_bootstrap_system_buffer_class(len, hosted as usize) }
+}
+
+#[cfg(not(coil_linked_system_pages))]
+fn buffer_class(len: usize, hosted: bool) -> isize {
+    if len <= SLAB_LIMIT {
+        len.next_power_of_two() as isize
+    } else if len <= WITH_OWNER && !hosted {
+        -1
+    } else {
+        0
+    }
+}
 
 fn padded(layout: Layout) -> Result<(Layout, usize), AllocError> {
     let offset = layout.align().max(PREFIX);
@@ -265,6 +287,23 @@ impl ByteAllocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_buffers_keep_the_same_class_on_both_providers() {
+        for len in PREFIX + 1..=SLAB_LIMIT {
+            let expected = len.next_power_of_two() as isize;
+            assert_eq!(buffer_class(len, false), expected);
+            assert_eq!(buffer_class(len, true), expected);
+        }
+        for len in SLAB_LIMIT + 1..=WITH_OWNER {
+            assert_eq!(buffer_class(len, false), -1);
+            assert_eq!(buffer_class(len, true), 0);
+        }
+        for len in [WITH_OWNER + 1, isize::MAX as usize] {
+            assert_eq!(buffer_class(len, false), 0);
+            assert_eq!(buffer_class(len, true), 0);
+        }
+    }
 
     // Minimal interpreter stand-ins for the three byte hooks. Exercise the
     // real page provider and the owner word without a driver on the receiver.

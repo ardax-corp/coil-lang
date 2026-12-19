@@ -116,11 +116,13 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../compiler/src/prelude");
     println!("cargo:rustc-check-cfg=cfg(coil_linked_system_bytes)");
+    println!("cargo:rustc-check-cfg=cfg(coil_linked_system_pages)");
     println!("cargo:rerun-if-changed=bootstrap_lifetime.rs");
     println!("cargo:rerun-if-changed=src/lifetime.coil");
     println!("cargo:rustc-check-cfg=cfg(coil_linked_lifetime)");
     println!("cargo:rerun-if-changed=bootstrap_bytes.rs");
     println!("cargo:rerun-if-changed=src/memory/bytes_linux_x86_64.coil");
+    println!("cargo:rerun-if-changed=src/memory/pages_linux_x86_64.coil");
     println!("cargo:rerun-if-changed=bootstrap_native.rs");
     println!("cargo:rerun-if-changed=bootstrap_wasm.rs");
     println!("cargo:rerun-if-changed=../coil-wasm/src/enc.rs");
@@ -199,6 +201,7 @@ fn main() {
         if let Some(bytes) = bytes {
             bootstrap_bytes::emit(&mut m, &bytes);
             println!("cargo:rustc-cfg=coil_linked_system_bytes");
+            println!("cargo:rustc-cfg=coil_linked_system_pages");
         }
         if let Some(lifetime) = lifetime {
             bootstrap_lifetime::emit(&mut m, &lifetime);

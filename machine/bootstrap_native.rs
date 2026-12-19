@@ -25,11 +25,11 @@ pub fn emit(m: &mut ObjectModule, f: &MirFunc, name: &str) {
     emit_body(m, f, name, None);
 }
 
-pub fn emit_linked(m: &mut ObjectModule, f: &MirFunc, name: &str, symbol: &str, arity: usize) {
-    emit_body(m, f, name, Some((symbol, arity)));
+pub fn emit_linked(m: &mut ObjectModule, f: &MirFunc, name: &str, imports: &[&str]) {
+    emit_body(m, f, name, Some(imports));
 }
 
-fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<(&str, usize)>) {
+fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&str]>) {
     let symbol = format!("coil_bootstrap_{name}");
     let mut ctx = m.make_context();
     let context = usize::from(linked.is_none());
@@ -48,15 +48,18 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<(&str
         .declare_function("coil_bootstrap_primitive", Linkage::Import, &sig)
         .unwrap();
     let service = m.declare_func_in_func(service, &mut ctx.func);
-    let import = linked.map(|(symbol, arity)| {
-        let mut sig = m.make_signature();
-        sig.params.extend(vec![AbiParam::new(I64); arity]);
-        if symbol != "free" {
-            sig.returns.push(AbiParam::new(I64));
-        }
-        let id = m.declare_function(symbol, Linkage::Import, &sig).unwrap();
-        m.declare_func_in_func(id, &mut ctx.func)
-    });
+    let imports: Vec<_> = linked
+        .unwrap_or_default()
+        .iter()
+        .map(|&symbol| {
+            let (params, result) = bootstrap_bytes::abi(symbol);
+            let mut sig = m.make_signature();
+            sig.params.extend(params.iter().copied().map(AbiParam::new));
+            sig.returns.extend(result.map(AbiParam::new));
+            let id = m.declare_function(symbol, Linkage::Import, &sig).unwrap();
+            (symbol, m.declare_func_in_func(id, &mut ctx.func))
+        })
+        .collect();
     let mut fb = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb);
     let regs: Vec<_> = f.types.iter().map(|_| b.declare_var(I64)).collect();
@@ -90,11 +93,34 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<(&str
             let (dst, v) = match inst {
                 // bootstrap_bytes validated the exact import and all uses
                 // of its three static binding words before entering here.
-                MirInst::LoadStatic { .. } if import.is_some() => continue,
-                MirInst::ExternCall { dest, args, .. } if import.is_some() => {
-                    let params: Vec<_> = args[3..].iter().map(|p| read!(p)).collect();
-                    let call = b.ins().call(import.unwrap(), &params);
-                    (dest, b.inst_results(call).first().copied().unwrap_or(zero))
+                MirInst::LoadStatic { .. } if linked.is_some() => continue,
+                MirInst::ExternCall {
+                    dest, args, sig, ..
+                } if linked.is_some() => {
+                    let &(symbol, import) = imports.iter().find(|(s, _)| *s == sig.symbol).unwrap();
+                    let (types, result) = bootstrap_bytes::abi(symbol);
+                    let params: Vec<_> = args[3..]
+                        .iter()
+                        .zip(types)
+                        .map(|(p, &ty)| {
+                            let word = read!(p);
+                            if ty == I64 {
+                                word
+                            } else {
+                                b.ins().ireduce(ty, word)
+                            }
+                        })
+                        .collect();
+                    let call = b.ins().call(import, &params);
+                    let value = match result {
+                        None => zero,
+                        Some(I64) => b.inst_results(call)[0],
+                        Some(_) => {
+                            let value = b.inst_results(call)[0];
+                            b.ins().sextend(I64, value)
+                        }
+                    };
+                    (dest, value)
                 }
                 MirInst::Probe { .. } => continue,
                 MirInst::Phi { dest, .. } => {
