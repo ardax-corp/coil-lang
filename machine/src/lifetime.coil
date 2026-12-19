@@ -1,4 +1,4 @@
-// Private Linux x86-64 bootstrap entries. All spans are synchronous
+// Private Linux AOT bootstrap entries. All spans are synchronous
 // borrows. No managed allocations, strategy overrides or archive imports.
 use mem::raw::{load8, store8, load64, store64};
 use prelude::num::wrapping_add;

@@ -169,7 +169,7 @@ fn main() {
             let bodies = native_mir::take_native_capture();
             let target = std::env::var("TARGET").unwrap();
             let bytes = bootstrap_bytes::supported(&target).then(bootstrap_bytes::compile);
-            let lifetime = (target == "x86_64-unknown-linux-gnu").then(bootstrap_lifetime::compile);
+            let lifetime = common::supports_linked_lifetime(&target).then(bootstrap_lifetime::compile);
             (bodies, bytes, lifetime)
         })
         .unwrap()

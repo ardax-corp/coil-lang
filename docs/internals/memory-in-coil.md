@@ -395,7 +395,7 @@ Estimate: 7: 4-6 d, 8: 6-9 d, 9: 8-12 d, 10: 8-12 d, 11: 2-3 d, 12: 6-9 d,
       edges, retained cycles, resurrection, allocation pressure and the
       depth boundary. Compare the classifications in debug builds.
 
-The [Linux x86-64 GNU AOT lifetime driver](memory.md#linux-x86-64-gnu-aot-lifetime-driver)
+The [Linux AOT lifetime driver](memory.md#linux-aot-lifetime-driver)
 uses the linked Coil bootstrap for typed frame capture, suspension
 generations, finalizer claims and cleanup sequencing. Runtime services
 still supply scheduler and heap facts, execute callbacks and perform
