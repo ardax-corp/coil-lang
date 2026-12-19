@@ -268,6 +268,9 @@ enum RawCommand {
         /// `--target wasm32-wasip1`, leave every body on the interpreter
         #[arg(long)]
         no_aot: bool,
+        /// Experimental scalar spawn/join executable without the Coil runtime (requires a target C compiler)
+        #[arg(long, conflicts_with_all = ["runner", "no_aot", "include_tests"])]
+        runtime_free: bool,
         /// What to write: `exe` (default) an executable, `obj` a relocatable
         /// object holding the program, `lib` a static library holding the
         /// program and the runtime. For `obj` and `lib` you run the link
@@ -777,6 +780,7 @@ impl RawCli {
                 ffi_native,
                 check_native,
                 no_aot,
+                runtime_free,
                 emit,
                 link_static,
                 link_arg,
@@ -786,6 +790,9 @@ impl RawCli {
                 file,
             }) => {
                 let wasm = target.os == crate::target::Os::Wasi;
+                if runtime_free && opt.memory.is_some() {
+                    return Err("--runtime-free has no managed heap and cannot use --memory".into());
+                }
                 let filename = merge_entry(file, entry_flag.entry)?;
                 require_hy_entry(&filename)?;
                 if is_reserved(&filename) {
@@ -806,7 +813,7 @@ impl RawCli {
                         Command::Package {
                             filename,
                             output: out,
-                            link: LinkInputs { aot: !no_aot && runner.is_none(), no_aot, emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
+                            link: LinkInputs { aot: !no_aot && runner.is_none(), no_aot, runtime_free, emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
                             runner,
                             natives: ffi_native,
                             check_native,

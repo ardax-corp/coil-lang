@@ -41,13 +41,9 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
     let id = m
         .declare_function(&symbol, Linkage::Export, &ctx.func.signature)
         .unwrap();
-    let mut sig = m.make_signature();
-    sig.params.extend([AbiParam::new(I64); 6]);
-    sig.returns.push(AbiParam::new(I64));
-    let service = m
-        .declare_function("coil_bootstrap_primitive", Linkage::Import, &sig)
-        .unwrap();
-    let service = m.declare_func_in_func(service, &mut ctx.func);
+    // Even an unused undefined symbol can require resolution on COFF.
+    // Declare the host service only if a primitive actually calls it.
+    let mut service = None;
     let imports: Vec<_> = linked
         .unwrap_or_default()
         .iter()
@@ -226,6 +222,19 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
                         common::NUM_WRAPPING_SUB_ID => b.ins().isub(a[0], a[1]),
                         common::NUM_WRAPPING_MUL_ID => b.ins().imul(a[0], a[1]),
                         id => {
+                            let service = *service.get_or_insert_with(|| {
+                                let mut sig = m.make_signature();
+                                sig.params.extend([AbiParam::new(I64); 6]);
+                                sig.returns.push(AbiParam::new(I64));
+                                let id = m
+                                    .declare_function(
+                                        "coil_bootstrap_primitive",
+                                        Linkage::Import,
+                                        &sig,
+                                    )
+                                    .unwrap();
+                                m.declare_func_in_func(id, b.func)
+                            });
                             let op = b.ins().iconst(I64, i64::from(id));
                             let call = b
                                 .ins()

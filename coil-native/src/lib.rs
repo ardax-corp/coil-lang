@@ -16,6 +16,7 @@ mod gdb_jit;
 mod image;
 mod stub;
 pub use stub::install as install_call_stubs;
+pub mod runtime_free;
 pub mod section;
 
 pub use image::load as load_image;

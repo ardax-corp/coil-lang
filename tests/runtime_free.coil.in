@@ -1,0 +1,21 @@
+use prelude::num::wrapping_add;
+use thread::{spawn, join};
+extern "c" {
+    fn getchar() -> int;
+    fn putchar(int v) -> int;
+}
+fn worker(int x) -> int { return (x ^ 37) & 127; }
+fn main() {
+    let i = 0;
+    while i < 1024 {
+        let answer = match spawn(worker, getchar()) {
+            Result::Ok(t) => match join(t) {
+                Result::Ok(n) => n,
+                Result::Err(_) => 63,
+            },
+            Result::Err(_) => 33,
+        };
+        let _ = putchar(answer);
+        i = wrapping_add(i, 1);
+    }
+}
