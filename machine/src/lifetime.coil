@@ -36,6 +36,33 @@ fn drive_cleanup(int context, int owners, int callbacks) -> int {
     return ok;
 }
 
+// Borrow fresh facts at the callback turn. An earlier parent can drop
+// its child explicitly or re-enter collection. Neither the original
+// batch nor a previous eligibility result grants a claim.
+// [kind, type, claimed, registered, started, suspended].
+// Turn 0 is a scope drop, 1 is the zero-count queue.
+fn pending_cleanup(int facts, int turn) -> int {
+    let kind = load64(facts);
+    if kind == 1 && (turn == 0 || turn == 1) {
+        let tag = load64(wrapping_add(facts, 8));
+        let claimed = load64(wrapping_add(facts, 16));
+        let registered = load64(wrapping_add(facts, 24));
+        if tag != 0 && claimed == 0 && registered != 0 {
+            return 2;
+        }
+    }
+    // The last owner of a suspended generator owes frame cleanup even
+    // without a user defer. Shutdown has a separate closeable contract.
+    if kind == 2 && turn == 1 {
+        let started = load64(wrapping_add(facts, 32));
+        let suspended = load64(wrapping_add(facts, 40));
+        if started != 0 && suspended != 0 {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // The host resolves the live slot and supplies the header layout.
 // Claim before crossing the callback boundary, including explicit drop.
 fn claim_drop(int flags, int bit) -> int {
@@ -111,6 +138,28 @@ fn capture_homes(int span, int expected) -> int {
         i = wrapping_add(i, 1);
     }
     return n;
+}
+
+// Cycle discovery must see the same generator frame that a cycle
+// close would consume. A known empty map permits close with no edges.
+// Missing evidence keeps the generator and its outgoing counts live.
+// [started, suspended, last generation, live generation, base, mask].
+// The base is only compared here. Capture reads the selected homes.
+fn generator_view(int facts, int empty) -> int {
+    if load64(facts) == 0 || load64(wrapping_add(facts, 8)) == 0 {
+        return 0;
+    }
+    let last = load64(wrapping_add(facts, 16));
+    let live = load64(wrapping_add(facts, 24));
+    if live == 0 || last != live {
+        return 0;
+    }
+    let base = load64(wrapping_add(facts, 32));
+    let mask = load64(wrapping_add(facts, 40));
+    if base == 0 || (base == empty && mask != 0) {
+        return 0;
+    }
+    return 1;
 }
 
 // A continuation owns [last generation, live generation] for its entire

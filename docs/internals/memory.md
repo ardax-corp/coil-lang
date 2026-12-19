@@ -881,15 +881,26 @@ in the same build keeps its original path.
   depth, private counts, finalized leaves and external aliases before
   consuming the child.
 * A yielded generator lends counted edges to its coroutine so
-  an unreachable cycle can still be closed. Resume and close revoke
-  the generation before switching. A missing generator map leaves
-  the coroutine ineligible for cycle reclamation.
+  an unreachable cycle can still be closed. Coil's `generator_view`
+  checks the started and suspended state, matching live generation,
+  and map shape for both edge enumeration and cycle close. An empty
+  map is valid only with a zero mask. Missing or inconsistent evidence
+  keeps the coroutine out of cycle reclamation. Rust supplies the live
+  continuation and revokes its generation before resume or close.
 * Coil captures contiguous Value spans including static kinds, running
   generators, task arguments and temporary callback owners. Rust still
   supplies context heads, task and library handles, the pending queue,
   heap membership checks and snapshot-local ids. `COIL_ROOT_PARITY=report`
   reports active and blocked words and checks the selected homes against
   a separate Rust walk.
+* For each scope or zero-count callback, `pending_cleanup` in Coil
+  reads fresh kind, type, claim, registration, started and suspended
+  facts. A preceding callback can claim a later child. Only a registered,
+  tagged and unclaimed instance or enum gets a drop. Only a zero-count
+  turn can close a started, suspended generator, even without a user
+  defer. Shutdown uses its own closeable flag. Rust still forms the
+  candidate batches, resolves live slots and holds the registered PC.
+  Cycles and shutdown keep their precomputed callback lists.
 * `drive_cleanup` orders retains, scope entry, calls, scope exit and
   releases. Each invocation has its own cursor. Shutdown runs its
   precomputed calls without extra owners. A failed scope callback

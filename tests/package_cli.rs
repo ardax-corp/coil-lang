@@ -2701,3 +2701,29 @@ fn aot_package_retires_blocked_and_notified_children_after_root_panic() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[test]
+fn aot_package_rechecks_a_child_claim_and_closes_an_abandoned_generator_once() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_coil"));
+    let rt = build_matching_coil_rt(&bin);
+    let dir = std::env::temp_dir().join(format!("coil_aot_pending_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("pending.coil");
+    std::fs::write(&entry, include_str!("aot_pending.coil.in")).unwrap();
+    let exe = dir.join("app");
+    let mut cmd = Command::new(bin);
+    cmd.args(["package", "--memory", "rc"]);
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
+    }
+    let package = cmd.arg(&entry).arg("-o").arg(&exe).env("COIL_RT_LIB", rt).output().unwrap();
+    assert_linked_native_code(&package);
+    let mut run = Command::new(&exe);
+    run.env("COIL_RC_LEAKS", "1");
+    let output = run_command_with_timeout(run, RUN_SECS);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && !err.contains("coil rc-leaks"), "{err}");
+    assert_eq!(output.stdout, b"1234/2\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}
