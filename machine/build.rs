@@ -178,7 +178,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/memory/pages_unix64.coil");
     println!("cargo:rerun-if-changed=src/memory/pages_linux.coil");
     println!("cargo:rerun-if-changed=src/memory/pages_darwin.coil");
-    println!("cargo:rerun-if-env-changed=COIL_TEST_DARWIN_MEMORY");
+    println!("cargo:rerun-if-env-changed=COIL_DESKTOP_MEMORY");
     println!("cargo:rerun-if-changed=src/memory/bytes_windows64.coil");
     println!("cargo:rerun-if-env-changed=COIL_TEST_WINDOWS_BYTES");
     println!("cargo:rerun-if-changed=bootstrap_native.rs");

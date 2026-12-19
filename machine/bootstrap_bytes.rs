@@ -16,12 +16,11 @@ pub fn platform(target: &str) -> Option<Platform> {
         | "aarch64-unknown-linux-gnu"
         | "x86_64-unknown-linux-musl"
         | "aarch64-unknown-linux-musl" => Some(Platform::Linux),
-        "x86_64-apple-darwin" | "aarch64-apple-darwin"
-            if std::env::var("COIL_TEST_DARWIN_MEMORY").as_deref() == Ok("1") =>
-        {
+        "x86_64-apple-darwin" | "aarch64-apple-darwin" if common::desktop_memory_enabled(target) => {
             Some(Platform::Darwin)
         }
-        "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc"
+        "x86_64-pc-windows-gnu" if common::desktop_memory_enabled(target) => Some(Platform::Windows),
+        "x86_64-pc-windows-msvc"
             if std::env::var("COIL_TEST_WINDOWS_BYTES").as_deref() == Ok("1") =>
         {
             Some(Platform::Windows)

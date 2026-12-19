@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Native macOS gate after COIL_TEST_DARWIN_MEMORY=1 cargo build --release -p coil -p coil-rt.
+# Native macOS gate after cargo build --release -p coil -p coil-rt.
 set -euo pipefail
 [[ $(uname -s) == Darwin ]] || { echo "requires macOS" >&2; exit 1; }
 coil=${1:-target/release/coil}

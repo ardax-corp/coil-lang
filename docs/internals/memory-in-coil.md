@@ -161,20 +161,27 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      keeps the owner word alive. It owns the slab's tables, directory
      registration, heap transfer and release scan orchestration. Stack
      mappings bypass the embedding provider as before.
-   - Desktop trials are off by default. Set the relevant environment
-     variable to `1` when building both the CLI and runtime. On macOS
-     x86-64 and arm64, `COIL_TEST_DARWIN_MEMORY` selects the shared Unix
-     bytes, pages and buffer classes with `pages_darwin.coil`. Partial
-     ranges are cleared locally. Whole pages use the existing Darwin
-     adapter for `MADV_ZERO`, explicit clearing on failure and the final
-     `MADV_DONTNEED` hint. On Windows x64 GNU and MSVC,
-     `COIL_TEST_WINDOWS_BYTES` selects `bytes_windows64.coil` for the
-     process heap. Windows pages, stacks and backing classes are unchanged.
-     Both trials preserve installed embedding allocators.
-   - Set `COIL_TRIAL_DESKTOP_LIFETIME=1` for both the compiler and the
-     runtime to link the active-call and wait records on either Mac
-     architecture or Windows x64 GNU. This changes the build ID. MSVC
-     retains its existing lifetime path. After a native release build run
+   - Desktop memory is on by default for macOS x86-64 and arm64 and
+     Windows x86-64 GNU. All three link the active-call and wait records.
+     The Mac targets use shared Unix bytes, pages and buffer classes with
+     `pages_darwin.coil`. Partial ranges are cleared locally. Whole pages
+     use the Darwin adapter for `MADV_ZERO`, explicit clearing on failure
+     and the final `MADV_DONTNEED` hint. Windows GNU uses the process heap
+     via `bytes_windows64.coil`. Windows pages, stacks and backing classes
+     are unchanged. Installed embedding allocators still take priority.
+   - To restore the previous desktop allocator and lifetime paths, build
+     with `COIL_DESKTOP_MEMORY=0 cargo build --release -p coil -p coil-rt`.
+     Unset or `1` selects the default. Other values fail the build. This is
+     a build setting, not a runtime switch. Use the same setting for the
+     CLI, runtime archive and every cross kit, even with a Linux build
+     host. The fallback has a distinct build ID. Kits reject mismatches.
+     Mixing loose archives (including `COIL_RT_LIB`) or separately linked
+     objects from different modes is unsupported and may go undetected.
+     The desktop archive contains the matching `coil targets --build-id`.
+     Linux and WASI provider choices are unchanged. Windows x64 MSVC
+     retains its previous lifetime path and its separate experimental
+     bytes-only setting `COIL_TEST_WINDOWS_BYTES=1`.
+   - After a default native release build, run
      `python3 scripts/native_check.py path/to/coil-stdlib/src` to check
      packaged root parity, snapshot fallback and cleanup.
    - 7b. Done: the backend compiles the program's `alloc` hook a second

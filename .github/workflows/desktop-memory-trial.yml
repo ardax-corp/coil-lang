@@ -16,9 +16,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
-      COIL_TEST_DARWIN_MEMORY: "1"
-      COIL_TEST_WINDOWS_BYTES: "1"
-      COIL_TRIAL_DESKTOP_LIFETIME: "1"
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
@@ -35,7 +32,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ runner.os == 'Windows' && 'stable-x86_64-pc-windows-gnu' || 'stable' }}
-      - name: Build and run the trial runtime
+      - name: Check default desktop memory and the fallback
         shell: bash
         run: |
           set -eu
@@ -44,14 +41,30 @@ jobs:
             export CC=gcc
             ext=.exe
           fi
-          cargo build --release --locked -p coil -p coil-rt
           coil=target/release/coil$ext
-          "$coil" package --allow-memory --include-tests --no-build-cache --fold-calls off --strip-symbols none \
-            --root .deps/coil-stdlib/src tests/mem/host_allocator.coil -o "bytes$ext"
+          build_and_package() {
+            cargo build --release --locked -p coil -p coil-rt
+            id=$("$coil" targets --build-id)
+            test -n "$id"
+            python3 -c 'import pathlib, sys; assert sys.argv[1].encode() in pathlib.Path("target/release/libcoil.a").read_bytes()' "$id"
+            "$coil" package --allow-memory --include-tests --no-build-cache --fold-calls off --strip-symbols none \
+              --root .deps/coil-stdlib/src tests/mem/host_allocator.coil -o "bytes$ext"
+            nm "bytes$ext" >symbols.txt
+            "./bytes$ext"
+          }
+
+          build_and_package
+          default_id=$id
+          grep -E ' T _?coil_bootstrap_system_resize$' symbols.txt
           python3 scripts/native_check.py .deps/coil-stdlib/src
-          nm "bytes$ext" >symbols.txt
-          grep ' T _\{0,1\}coil_bootstrap_system_resize$' symbols.txt
-          "./bytes$ext"
           if [[ "$RUNNER_OS" == macOS ]]; then
             bash scripts/check_darwin_pages.sh "$coil" .deps/coil-stdlib/src
+          fi
+
+          export COIL_DESKTOP_MEMORY=0
+          build_and_package
+          test "$id" != "$default_id"
+          if grep -E ' T _?coil_bootstrap_(system_|capture_span|drive_cleanup)' symbols.txt; then
+            echo "Fallback unexpectedly linked desktop memory" >&2
+            exit 1
           fi
