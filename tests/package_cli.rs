@@ -719,6 +719,38 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Every action of the cancellation state machine (dropping a task that
+/// never started, leaving a finished one, holding a cancel for a `shield`,
+/// waking a task out of a task-channel or a thread wait) does in an AOT
+/// executable what `tests/tasks/cancel_actions.coil` says it does.
+#[test]
+fn aot_package_runs_task_cancellation() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let rt = build_matching_coil_rt(Path::new(&bin));
+    let dir = std::env::temp_dir().join(format!("coil_aot_cancel_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/tasks/cancel_actions.coil");
+    let src = std::fs::read_to_string(&entry).unwrap();
+    let expected = src
+        .lines()
+        .find_map(|l| l.strip_prefix("// @output "))
+        .expect("an `// @output` header")
+        .replace("\\n", "\n");
+    let exe = dir.join("cancel");
+    let mut cmd = Command::new(&bin);
+    cmd.arg("package");
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
+    }
+    let package = cmd.arg(&entry).arg("-o").arg(&exe).env("COIL_RT_LIB", &rt).output().expect("spawn coil package");
+    assert_linked_native_code(&package);
+    let run = run_with_timeout(&exe, RUN_SECS);
+    assert!(run.status.success(), "stderr: {}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"), expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `signal::on` handler runs in an AOT executable as under the JIT: a
 /// `Continue` handler keeps the program going, an `Exit` one unwinds `main`
 /// with its `defer` and ends the process with the handler's code (#3281:

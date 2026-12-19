@@ -1814,6 +1814,7 @@ impl Driver<'_> {
 
     /// Leaving the last `shield` delivers a cancel that waited for it.
     fn task_shield_exit(&mut self, ctx: *mut NativeCtx) -> Invoked {
+        let can_switch = self.tasks_can_switch();
         let Some(s) = self.rt.sched.as_mut() else {
             return Invoked::Value(0);
         };
@@ -1822,7 +1823,7 @@ impl Driver<'_> {
             return Invoked::Value(0);
         };
         rec.shield = rec.shield.saturating_sub(1);
-        if current == crate::task::ROOT || rec.shield > 0 || rec.cancel != crate::task::Cancel::Requested || !self.tasks_can_switch() {
+        if !rec.cancel_on_shield_exit(current == crate::task::ROOT, can_switch) {
             return Invoked::Value(0);
         }
         // The scheduler switches straight back and delivers the cancel.
@@ -1841,7 +1842,7 @@ impl Driver<'_> {
     /// with `ctx`'s words rooted: the wake (`0` without `result_slot`, when
     /// the native runs again), or `None` when a cancel came instead.
     fn suspend(&mut self, ctx: *mut NativeCtx, block: Option<crate::task::Block>, result_slot: bool) -> Option<Value> {
-        use crate::task::{Cancel, ROOT, TaskState, Wake};
+        use crate::task::{ROOT, TaskState, Wake};
         let parks = crate::native::parks() && self.pads_running == 0;
         let nested = crate::native::parks() && self.pads_running != 0;
         let s = self.rt.sched.as_mut().expect("scheduler");
@@ -1853,7 +1854,7 @@ impl Driver<'_> {
         let s = self.rt.sched.as_mut().expect("scheduler");
         let rec = s.tasks.get_mut(&current).expect("current task");
         let mut block = block;
-        if rec.cancel == Cancel::Requested && rec.shield == 0 {
+        if rec.cancel_unwinds_on_switch_in() {
             // A cancel waits here: switch out and straight back in, which
             // delivers it.
             rec.timer_seq = None;
@@ -2477,17 +2478,17 @@ impl Driver<'_> {
             crate::gen_fiber::finish(coro);
             let failed = std::mem::take(&mut self.panicked);
             let msg = self.task_panic.take();
-            let cancelling = self.rt.sched.as_ref().and_then(|s| s.tasks.get(&id)).is_some_and(|r| r.cancel == Cancel::Unwinding);
-            match (failed, msg) {
-                (false, _) => {
+            let cancel = self.rt.sched.as_ref().and_then(|s| s.tasks.get(&id)).map_or(Cancel::None, |r| r.cancel);
+            match crate::task::body_end(cancel, failed, msg.is_some()) {
+                TaskState::Done => {
                     let waiters = self.join_receipts(id);
                     self.rt.task_end(id, TaskState::Done, None);
                     for (key, wait) in waiters.into_iter().flatten() {
                         self.publish_join(id, key, wait);
                     }
                 }
-                (true, None) if cancelling => self.rt.task_end(id, TaskState::Dropped, None),
-                (true, msg) => self.rt.task_end(id, TaskState::Failed, Some(msg.unwrap_or_default())),
+                TaskState::Failed => self.rt.task_end(id, TaskState::Failed, Some(msg.unwrap_or_default())),
+                end => self.rt.task_end(id, end, None),
             }
         }
     }

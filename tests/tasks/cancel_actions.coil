@@ -1,0 +1,140 @@
+// Each action of the cancellation state machine (`machine/coil/task_cancel.coil`)
+// as a program sees it: a task that never started is dropped without
+// running, a finished one keeps its result, a shielded one finishes its
+// shield first, and a task waiting on a task channel or on another OS
+// thread (a wait whose native runs again) unwinds through its `defer`s.
+// `tests/package_cli.rs` runs it as an AOT executable too.
+// @output never started: cancelled, body ran 0\nfinished: 5\nshielded: cancelled, log 12\ntask channel: cancelled, log 1\nthread channel: cancelled, log 1\n
+use io::sync::println;
+use task::{scope, Scope, TaskError, Channel, shield};
+use thread::{channel, recv};
+
+static let LOG: int = 0;
+
+fn push(int d) {
+    LOG = LOG * 10 + d;
+}
+
+fn outcome(Result<int, TaskError> r) -> string {
+    return match r {
+        Result::Ok(v) => v.show(),
+        Result::Err(TaskError::Cancelled) => "cancelled",
+        Result::Err(_) => "failed",
+    };
+}
+
+fn never_started() -> string {
+    LOG = 0;
+    let r = scope(fn (Scope s) {
+        let t = s.spawn(fn () {
+            push(1);
+            0
+        });
+        t.cancel();
+        outcome(t.join())
+    });
+    return match r {
+        Result::Ok(o) => o + ", body ran " + LOG.show(),
+        Result::Err(_) => "scope failed",
+    };
+}
+
+fn finished() -> string {
+    let r = scope(fn (Scope s) {
+        let t = s.spawn(fn () => 5);
+        task::yield_now();
+        t.cancel();
+        outcome(t.join())
+    });
+    return match r {
+        Result::Ok(o) => o,
+        Result::Err(_) => "scope failed",
+    };
+}
+
+fn shielded() -> string {
+    LOG = 0;
+    let r = scope(fn (Scope s) {
+        let t = s.spawn(fn () {
+            shield(fn () {
+                task::sleep(20);
+                push(1);
+            });
+            push(9);
+            0
+        });
+        task::yield_now();
+        t.cancel();
+        let o = outcome(t.join());
+        push(2);
+        o
+    });
+    return match r {
+        Result::Ok(o) => o + ", log " + LOG.show(),
+        Result::Err(_) => "scope failed",
+    };
+}
+
+fn task_channel() -> string {
+    LOG = 0;
+    let ch: Channel<int> = task::channel(1);
+    let r = scope(fn (Scope s) use (ch) {
+        let t = s.spawn(fn () use (ch) {
+            defer {
+                push(1);
+            }
+            let v = match ch.recv() {
+                Result::Ok(v) => v,
+                Result::Err(_) => -1,
+            };
+            push(9);
+            v
+        });
+        task::yield_now();
+        t.cancel();
+        outcome(t.join())
+    });
+    return match r {
+        Result::Ok(o) => o + ", log " + LOG.show(),
+        Result::Err(_) => "scope failed",
+    };
+}
+
+fn thread_channel() -> string {
+    LOG = 0;
+    let ends = match channel() {
+        Result::Ok(e) => e,
+        Result::Err(_) => {
+            return "no channel";
+        },
+    };
+    let rx = ends[1];
+    let r = scope(fn (Scope s) use (rx) {
+        let t = s.spawn(fn () use (rx) {
+            defer {
+                push(1);
+            }
+            let v = match recv(rx) {
+                Result::Ok(v) => v,
+                Result::Err(_) => -1,
+            };
+            push(9);
+            v
+        });
+        task::yield_now();
+        t.cancel();
+        outcome(t.join())
+    });
+    return match r {
+        Result::Ok(o) => o + ", log " + LOG.show(),
+        Result::Err(_) => "scope failed",
+    };
+}
+
+fn main() {
+    let _ = println("never started: " + never_started());
+    let _ = println("finished: " + finished());
+    let _ = println("shielded: " + shielded());
+    let _ = println("task channel: " + task_channel());
+    let _ = println("thread channel: " + thread_channel());
+}
