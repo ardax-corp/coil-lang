@@ -377,7 +377,7 @@ fn trace<H: GcHost + ?Sized>(h: &mut H, _pressure: bool) {
         let rt = std::ptr::from_ref(h.rt()) as usize;
         let hook = h.rt().heap.slab_code().and_then(|code| code.strategy().stack_words);
         crate::conservative::collect_words(rt..rt + std::mem::size_of::<Runtime>(), hook, &mut words);
-        if crate::stack_maps::any() && (crate::roots::comparing() || crate::stack_maps::precise_only()) {
+        if (crate::roots::comparing() || crate::stack_maps::precise_only()) && crate::stack_maps::any() {
             compare_stack_maps(h.rt(), &roots, &mut words);
         }
     }
