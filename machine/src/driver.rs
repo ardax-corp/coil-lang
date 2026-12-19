@@ -1032,7 +1032,7 @@ impl<'a> Driver<'a> {
         if drops.is_empty() {
             return true;
         }
-        use crate::collect::CleanupStep::*;
+        use crate::collect::{CleanupStep::*, CleanupTurn, PendingCleanup};
         let n = self.rt.ffi_arg_roots.len();
         let mut ok = true;
         crate::collect::cleanup_driver(self.rt, drops.len(), drops.len())(&mut |op| {
@@ -1048,7 +1048,7 @@ impl<'a> Driver<'a> {
                         return ok;
                     }
                     let obj = drops[i];
-                    let Some(pc) = self.rt.pending_finalizer(obj) else { return ok };
+                    let PendingCleanup::Drop(pc) = self.rt.pending_cleanup(obj, CleanupTurn::Scope) else { return ok };
                     let val = Value::from(obj.addr());
                     if self.rt.claim_finalizer(val) {
                         ok = self.call(pc as usize, &[val]).is_some();

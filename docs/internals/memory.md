@@ -890,6 +890,14 @@ in the same build keeps its original path.
   heap membership checks and snapshot-local ids. `COIL_ROOT_PARITY=report`
   reports active and blocked words and checks the selected homes against
   a separate Rust walk.
+* For each scope or zero-count callback, `pending_cleanup` in Coil
+  reads fresh kind, type, claim, registration, started and suspended
+  facts. A preceding callback can claim a later child. Only a registered,
+  tagged and unclaimed instance or enum gets a drop. Only a zero-count
+  turn can close a started, suspended generator, even without a user
+  defer. Shutdown uses its own closeable flag. Rust still forms the
+  candidate batches, resolves live slots and holds the registered PC.
+  Cycles and shutdown keep their precomputed callback lists.
 * `drive_cleanup` orders retains, scope entry, calls, scope exit and
   releases. Each invocation has its own cursor. Shutdown runs its
   precomputed calls without extra owners. A failed scope callback

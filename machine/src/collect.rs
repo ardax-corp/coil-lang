@@ -142,7 +142,33 @@ impl Runtime {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CleanupTurn {
+    Scope = 0,
+    ZeroCount = 1,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PendingCleanup {
+    Skip,
+    Close,
+    Drop(u32),
+}
+
 impl Runtime {
+    /// A retained scope owner or a freshly resolved due slot. Cycles and
+    /// shutdown use their own precomputed schedules.
+    pub(crate) fn pending_cleanup(&self, obj: crate::memory::Object, turn: CleanupTurn) -> PendingCleanup {
+        #[cfg(coil_linked_lifetime)]
+        if crate::native::linked_lifetime() {
+            return crate::lifetime::pending_cleanup(self, obj, turn);
+        }
+        if matches!(turn, CleanupTurn::ZeroCount) && matches!(obj, crate::memory::Object::Coroutine(_)) {
+            return PendingCleanup::Close;
+        }
+        self.pending_finalizer(obj).map_or(PendingCleanup::Skip, PendingCleanup::Drop)
+    }
+
     /// Drop PC for a tagged instance or enum whose finalizer has not run.
     pub(crate) fn pending_finalizer(&self, obj: crate::memory::Object) -> Option<u32> {
         use crate::memory::Object;
@@ -260,10 +286,10 @@ pub(crate) fn run_cleanup<H: GcHost + ?Sized>(h: &mut H, owners: &[u64], cycle: 
                 } else {
                     let addr = owners[i];
                     let Some(obj) = h.rt().heap.find_object_by_addr(addr) else { return true };
-                    if let crate::memory::Object::Coroutine(_) = obj {
-                        h.run_pending(Value::from(addr), None);
-                    } else if let Some(pc) = h.rt().pending_finalizer(obj) {
-                        h.run_pending(Value::from(addr), Some(pc));
+                    match h.rt().pending_cleanup(obj, CleanupTurn::ZeroCount) {
+                        PendingCleanup::Skip => {}
+                        PendingCleanup::Close => h.run_pending(Value::from(addr), None),
+                        PendingCleanup::Drop(pc) => h.run_pending(Value::from(addr), Some(pc)),
                     }
                 }
             }
