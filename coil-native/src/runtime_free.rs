@@ -5,6 +5,7 @@ use cranelift_codegen::ir::{
     Type,
     types::{I32, I64},
 };
+use std::collections::BTreeSet;
 
 #[allow(dead_code)]
 #[path = "../../machine/bootstrap_native.rs"]
@@ -16,8 +17,8 @@ mod bootstrap_bytes {
         match name {
             "getchar" => (&[], Some(I32)),
             "putchar" => (&[I32], Some(I32)),
-            "rf_start" => (&[I64], Some(I64)),
-            "rf_join" | "rf_failed" => (&[], Some(I64)),
+            "rf_start" => (&[I64, I64], Some(I64)),
+            "rf_wait" | "rf_take" | "rf_started" => (&[I64], Some(I64)),
             _ => unreachable!(),
         }
     }
@@ -47,17 +48,17 @@ fn scalar(i: &MirInst) -> bool {
     )
 }
 
-// These imports have no dynamic binding. Keep the original static prefix
-// in the three metadata positions skipped by the direct-call emitter.
-fn direct(dest: ValueId, symbol: &str, prefix: &[ValueId], input: Option<ValueId>) -> MirInst {
-    let mut args = prefix.to_vec();
-    args.extend(input);
+// Direct imports skip the three dynamic lookup operands. Reuse a
+// dominating word there to maintain the MIR extern-call arity invariant.
+fn direct(dest: ValueId, symbol: &str, inputs: &[ValueId]) -> MirInst {
+    let mut args = vec![inputs[0]; 3];
+    args.extend_from_slice(inputs);
     MirInst::ExternCall {
         dest,
         args,
         sig: Box::new(MirExternSig {
             symbol: symbol.into(),
-            params: vec![common::tag::INT; usize::from(input.is_some())],
+            params: vec![common::tag::INT; inputs.len()],
             ret: common::tag::INT,
             variadic: None,
             structs: vec![],
@@ -88,114 +89,206 @@ fn binding(insts: &[MirInst], symbol: &str, slots: [u32; 3]) -> Option<ValueId> 
         .then_some(*dest)
 }
 
-// Scalarize exactly one handle. The only successor that owns it must
-// immediately join. No other use, return, loop, or error payload is legal.
-fn specialize<'a>(f: &mut MirFunc, bodies: &'a [NativeBody]) -> Option<&'a MirFunc> {
+#[derive(Default)]
+struct Transfers {
+    joins: Vec<ValueId>,
+    start: Option<(BlockId, ValueId)>,
+}
+
+// Incoming ownership must agree at every merge. A successful start
+// introduces one SSA handle, and only join may consume it. Disallow
+// carrying live handles through a loop or out of main.
+fn balanced(main: &MirFunc, ops: &[Transfers]) -> Option<()> {
+    let mut incoming = vec![None; main.blocks.len()];
+    incoming[main.entry.index()] = Some(BTreeSet::new());
+    let mut todo = vec![main.entry];
+    while let Some(id) = todo.pop() {
+        let mut live = incoming[id.index()].clone()?;
+        let op = &ops[id.index()];
+        for h in &op.joins {
+            if !live.remove(h) {
+                return None;
+            }
+        }
+        let term = main.blocks[id.index()].term.as_ref()?;
+        if matches!(term, Terminator::Return { .. }) && !live.is_empty() {
+            return None;
+        }
+        for next in term.successors() {
+            let mut edge = live.clone();
+            if let Some((success, h)) = op.start
+                && success == next
+                && !edge.insert(h)
+            {
+                return None;
+            }
+            if next.index() <= id.index() && !edge.is_empty() {
+                return None;
+            }
+            match &incoming[next.index()] {
+                Some(prev) if *prev != edge => return None,
+                Some(_) => (),
+                None => {
+                    incoming[next.index()] = Some(edge);
+                    todo.push(next);
+                }
+            }
+        }
+    }
+    incoming.iter().all(Option::is_some).then_some(())
+}
+
+fn specialize<'a>(
+    f: &mut MirFunc,
+    bodies: &'a [NativeBody],
+    imports: &[&str],
+) -> Option<Vec<&'a MirFunc>> {
     use MirInst::*;
-    let start_idx = f
-        .blocks
-        .iter()
-        .position(|b| matches!(b.term, Some(Terminator::JumpIfMatch { .. })))?;
-    let [entry, _, join, ..] = &mut f.blocks[start_idx..] else {
-        return None;
-    };
-    let [
-        Alloc {
-            dest: fun,
-            kind: MirAllocKind::Fn {
-                target, mask: 0, ..
-            },
-            elems,
-            ..
-        },
-        GcBarrier {
-            dest: callee,
-            object,
-            ..
-        },
-        read @ ..,
-        HostInvoke {
-            dest: spawn,
-            dest_hi: None,
-            native_id,
-            args,
-            ..
-        },
-        MatchPayload {
-            dest: h,
-            scrutinee,
-            index: 0,
-        },
-    ] = entry.insts.as_slice()
-    else {
-        return None;
-    };
-    let input = binding(read, "getchar", [0, 1, 2])?;
-    let Terminator::JumpIfMatch {
-        scrutinee: s,
-        tag: 0,
-        payloads,
-        taken,
-        not_taken,
-    } = entry.term.as_ref()?
-    else {
-        return None;
-    };
-    if !elems.is_empty()
-        || object != fun
-        || args.as_slice() != [*callee, input]
-        || common::host_native_id("thread_spawn")? != *native_id as usize
-        || spawn != s
-        || spawn != scrutinee
-        || payloads.as_slice() != [*h]
-        || *taken != join.id
-        || not_taken.index() != start_idx + 1
-    {
-        return None;
-    }
-    let HostInvoke {
-        dest,
-        dest_hi: Some(tag),
-        native_id,
-        args,
-        ..
-    } = join.insts.first()?
-    else {
-        return None;
-    };
-    if args.as_slice() != [*h] || common::host_native_id("thread_join")? != *native_id as usize {
-        return None;
-    }
-    let worker = &bodies.iter().find(|b| b.entry == Some(*target))?.mir;
-    let ExternCall { args: prefix, .. } = read.last()? else {
-        return None;
-    };
-    let start = direct(*spawn, "rf_start", prefix, Some(input));
-    let calls = [
-        direct(*dest, "rf_join", prefix, None),
-        direct(*tag, "rf_failed", prefix, None),
-    ];
-    let forbidden = [*fun, *callee, *h, *spawn, prefix[0], prefix[1], prefix[2]];
-    f.types[spawn.index()] = MirTy::Bool;
-    entry.term = Some(Terminator::Br {
-        cond: *spawn,
-        taken: *taken,
-        not_taken: *not_taken,
-    });
-    entry.insts = read.iter().cloned().chain([start]).collect();
-    join.insts.splice(..1, calls);
-    // A scalar loop may re-enter the spawn site after join. No edge
-    // other than the successful spawn may enter the join block.
-    let join_id = join.id;
-    let mut writes = 0;
-    for (idx, b) in f.blocks.iter().enumerate() {
-        if idx == start_idx {
-            continue;
+    let mut workers: Vec<&MirFunc> = Vec::new();
+    let mut ops = Vec::new();
+    // Values eliminated or repurposed by specialization may never be
+    // inspected by the surrounding scalar code (including phi edges).
+    let mut private = BTreeSet::new();
+    let mut public = BTreeSet::new();
+    for b in &mut f.blocks {
+        let mut op = Transfers::default();
+        let original = std::mem::take(&mut b.insts);
+        let mut body = &original[..];
+        let mut literal = None;
+        while let Some((i, rest)) = body.split_first() {
+            match i {
+                Alloc {
+                    dest,
+                    kind:
+                        MirAllocKind::Fn {
+                            target, mask: 0, ..
+                        },
+                    elems,
+                    ..
+                } if elems.is_empty() && literal.is_none() => {
+                    let GcBarrier {
+                        dest: callee,
+                        object,
+                        ..
+                    } = rest.first()?
+                    else {
+                        return None;
+                    };
+                    if object != dest {
+                        return None;
+                    }
+                    let worker = &bodies.iter().find(|w| w.entry == Some(*target))?.mir;
+                    let index = workers
+                        .iter()
+                        .position(|w| std::ptr::eq(*w, worker))
+                        .unwrap_or_else(|| {
+                            workers.push(worker);
+                            workers.len() - 1
+                        });
+                    private.extend([*dest, *callee]);
+                    f.types[dest.index()] = MirTy::I64;
+                    b.insts.push(Const {
+                        dest: *dest,
+                        c: MirConst::I64(index as i64),
+                    });
+                    literal = Some((*callee, *dest));
+                    body = &rest[1..];
+                    continue;
+                }
+                HostInvoke {
+                    dest,
+                    dest_hi: None,
+                    native_id,
+                    args,
+                    ..
+                } if *native_id as usize == common::host_native_id("thread_spawn")? => {
+                    let (callee, index) = literal.take()?;
+                    let [fun, input] = args.as_slice() else {
+                        return None;
+                    };
+                    let [
+                        MatchPayload {
+                            dest: h,
+                            scrutinee,
+                            index: 0,
+                        },
+                    ] = rest
+                    else {
+                        return None;
+                    };
+                    let Terminator::JumpIfMatch {
+                        scrutinee: s,
+                        tag: 0,
+                        payloads,
+                        taken,
+                        not_taken,
+                    } = b.term.as_ref()?
+                    else {
+                        return None;
+                    };
+                    if *fun != callee
+                        || dest != scrutinee
+                        || dest != s
+                        || payloads.as_slice() != [*h]
+                        || taken == not_taken
+                    {
+                        return None;
+                    }
+                    public.insert(*input);
+                    private.extend([*dest, *h]);
+                    f.types[h.index()] = MirTy::I64;
+                    f.types[dest.index()] = MirTy::Bool;
+                    b.insts.push(direct(*h, "rf_start", &[index, *input]));
+                    b.insts.push(direct(*dest, "rf_started", &[*h]));
+                    op.start = Some((*taken, *h));
+                    b.term = Some(Terminator::Br {
+                        cond: *dest,
+                        taken: *taken,
+                        not_taken: *not_taken,
+                    });
+                    break;
+                }
+                HostInvoke {
+                    dest,
+                    dest_hi: Some(tag),
+                    native_id,
+                    args,
+                    ..
+                } if *native_id as usize == common::host_native_id("thread_join")? => {
+                    let [h] = args.as_slice() else { return None };
+                    op.joins.push(*h);
+                    b.insts.push(direct(*tag, "rf_wait", &[*h]));
+                    b.insts.push(direct(*dest, "rf_take", &[*h]));
+                }
+                LoadStatic { .. } => {
+                    let call = body.get(..4)?;
+                    let ExternCall { sig, args, .. } = &call[3] else {
+                        return None;
+                    };
+                    let pos = imports.iter().position(|name| *name == sig.symbol)? as u32;
+                    binding(call, &sig.symbol, [0, 1 + 2 * pos, 2 + 2 * pos])?;
+                    private.extend(args[..3].iter().copied());
+                    public.extend(args[3..].iter().copied());
+                    b.insts.extend_from_slice(call);
+                    body = &body[4..];
+                    continue;
+                }
+                _ if scalar(i)
+                    || matches!(i, Cmp { ty: MirTy::I64, .. } | Phi { ty: MirTy::I64, .. }) =>
+                {
+                    public.extend(i.operands());
+                    b.insts.push(i.clone());
+                }
+                _ => return None,
+            }
+            body = rest;
+        }
+        if literal.is_some() {
+            return None;
         }
         let term = b.term.as_ref()?;
-        if term.successors().any(|id| id == join_id) || term.uses().any(|v| forbidden.contains(&v))
-        {
-            return None;
+        if op.start.is_none() {
+            public.extend(term.uses())
         }
         match term {
             Terminator::Jump { .. } | Terminator::Br { .. } => (),
@@ -207,39 +300,16 @@ fn specialize<'a>(f: &mut MirFunc, bodies: &'a [NativeBody]) -> Option<&'a MirFu
                 && matches!(b.insts.last(),Some(Const{dest,c:MirConst::I64(0)}) if dest==v) => {}
             _ => return None,
         }
-        let mut body = &b.insts[if b.id == join_id { 2 } else { 0 }..];
-        while let Some((i, rest)) = body.split_first() {
-            if matches!(i, LoadStatic { .. }) {
-                binding(body.get(..4)?, "putchar", [0, 3, 4])?;
-                let ExternCall { args, .. } = &body[3] else {
-                    return None;
-                };
-                if forbidden.contains(&args[3]) {
-                    return None;
-                }
-                writes += 1;
-                body = &body[4..];
-            } else {
-                if (!scalar(i)
-                    && !matches!(i, Cmp { ty: MirTy::I64, .. } | Phi { ty: MirTy::I64, .. }))
-                    || i.operands().iter().any(|v| forbidden.contains(v))
-                {
-                    return None;
-                }
-                body = rest;
-            }
-        }
+        ops.push(op);
     }
-    if writes != 1 {
+    if workers.is_empty() || !private.is_disjoint(&public) {
         return None;
     }
-    Some(worker)
+    balanced(f, &ops)?;
+    Some(workers)
 }
 
-pub fn object(target: &str, mut main: MirFunc, bodies: &[NativeBody]) -> Result<Vec<u8>, String> {
-    let worker = specialize(&mut main, bodies).ok_or(
-        "expected a direct spawn(worker, getchar()), immediate join and scalar Result matches feeding putchar",
-    )?;
+fn check_worker(worker: &MirFunc) -> Result<(), String> {
     let [arg] = worker.params.as_slice() else {
         return Err("expected one worker argument".into());
     };
@@ -253,15 +323,30 @@ pub fn object(target: &str, mut main: MirFunc, bodies: &[NativeBody]) -> Result<
         return Err("worker must be a straight-line int -> int expression using constants, bitwise &, |, ^ and wrapping add/sub/mul".into());
     }
     worker.verify()?;
+    Ok(())
+}
+
+pub fn object(
+    target: &str,
+    mut main: MirFunc,
+    bodies: &[NativeBody],
+    imports: &[&str],
+) -> Result<(Vec<u8>, usize), String> {
+    let workers=specialize(&mut main,bodies,imports).ok_or("expected direct scalar spawn matches and exactly one join per successful handle on every path")?;
     main.verify()?;
     main.verify_dominance()?;
+    for w in &workers {
+        check_worker(w)?;
+    }
     let mut module = bootstrap_native::module(target);
-    bootstrap_native::emit_linked(&mut module, worker, "rf_worker", &[]);
-    bootstrap_native::emit_linked(
-        &mut module,
-        &main,
-        "rf_main",
-        &["getchar", "putchar", "rf_start", "rf_join", "rf_failed"],
-    );
-    module.finish().emit().map_err(|e| e.to_string())
+    for (id, w) in workers.iter().enumerate() {
+        bootstrap_native::emit_linked(&mut module, w, &format!("rf_worker_{id}"), &[]);
+    }
+    let mut symbols = imports.to_vec();
+    symbols.extend(["rf_start", "rf_started", "rf_wait", "rf_take"]);
+    bootstrap_native::emit_linked(&mut module, &main, "rf_main", &symbols);
+    Ok((
+        module.finish().emit().map_err(|e| e.to_string())?,
+        workers.len(),
+    ))
 }

@@ -34,6 +34,7 @@ def main():
     data = b"ABCDEFGHIJKLMNOP" * 64
     cases = {
         "runtime_free": [(data, bytes(x ^ 37 for x in data))],
+        "runtime_free_handles": [(b"", b"AB")],
         "runtime_free_wide": [(b"DEF", b"YYY"), (b"EFD", b"NNN")],
     }
     with tempfile.TemporaryDirectory() as tmp:
@@ -41,9 +42,10 @@ def main():
             source = Path(tmp) / (name + ".coil")
             source.write_bytes(Path("tests", name + ".coil.in").read_bytes())
             app = source.with_suffix(suffix)
+            cmd = [cli, "package", "--runtime-free", "--allow-libc", "--no-build-cache",
+                   "--root", sys.argv[2]]
             subprocess.run(
-                [cli, "package", "--runtime-free", "--allow-libc", "--no-build-cache",
-                 "--root", sys.argv[2], source, "-o", app],
+                [*cmd, source, "-o", app],
                 env=dict(os.environ, COIL_RT_LIB=str(Path(tmp) / "missing.a")), check=True,
             )
             audit(app)
@@ -51,7 +53,24 @@ def main():
                 actual = subprocess.check_output([app], input=inputs, env={}, cwd=tmp, timeout=90)
                 if actual != expected:
                     raise RuntimeError(f"{name} unexpected output {actual[:40]!r}")
-                print(name, len(inputs), "joins passed", actual[:16])
+                print(name, "passed", actual[:16])
+            if name == "runtime_free_handles" and sys.platform == "linux":
+                inject_faults(cmd, source, app)
+
+
+def inject_faults(cmd, source, app):
+    # Compile only the test copy with deterministic OS failures.
+    wrapper = source.with_suffix(".sh")
+    wrapper.write_text('#!/bin/sh\nexec cc -include "$RF_HEADER" "$@"\n')
+    wrapper.chmod(0o700)
+    env = dict(os.environ, CC=str(wrapper), RF_HEADER=str(Path("tests/runtime_free_faults.h").resolve()))
+    env["CC_x86_64_unknown_linux_gnu"] = str(wrapper)
+    subprocess.run([*cmd, source, "-o", app], env=env, check=True)
+    for fault, expected in enumerate((b"1B", b"1B", b"0B", b"?B"), start=1):
+        out = subprocess.check_output([app], env={"RF_TEST": str(fault)}, timeout=15)
+        if out != expected:
+            raise RuntimeError(f"fault {fault}: {out!r}")
+    print("allocation, second start, first start and delayed wait failures passed")
 
 
 if __name__ == "__main__":

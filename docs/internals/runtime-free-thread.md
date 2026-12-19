@@ -28,30 +28,34 @@ link. Omitting `--runtime-free` selects the usual package path.
 
 ## Accepted program
 
-The fixture is ordinary source. The compiler checks unoptimized typed MIR,
-so even equivalent rewrites can be refused. Use exactly the two C
-declarations shown, in order, and no other static initialization or exports.
-The profile accepts one direct `spawn(worker, getchar())` site and an
-immediate `join` on success. Match the results, ignoring error payloads,
-and send the scalar answer to one `putchar` site. A scalar loop can repeat
-this sequence. C stream conventions apply, including Windows text mode.
-Use printable inputs such as repeated A through P for a portable test.
+The compiler checks unoptimized typed MIR, so even equivalent rewrites
+can be refused. In a parameterless main, match a direct
+`spawn(named_worker, scalar_expression)`. The worker takes and returns
+an int. It can use constants, bitwise AND, OR, XOR and wrapping add,
+subtract and multiply in a single block. Main can use those operations,
+scalar comparisons, branches and loops. The only optional imports are
+C getchar and putchar (with `--allow-libc`). C stream conventions apply.
 
-The named worker takes and returns an int. It can use constants, bitwise
-AND, OR, XOR and wrapping add, subtract and multiply in a single block.
-There is no heap, panic handling, dynamic FFI, closure capture, shared
-spawn, detach, pool, embedding or worker-count control. Unsupported MIR
-and additional link inputs fail before the SDK driver runs. No hosted
-fallback exists. Frontend optimization is disabled for this profile.
+Each successful spawn introduces an independent handle. Exactly one
+join must consume it on each path before return or a loop back edge.
+All incoming edges at a merge must agree on the set of live handles.
+In particular, if a second spawn fails, the first handle still needs a
+join. See `tests/runtime_free_handles.coil.in` for two workers joined in
+both orders. Match results without inspecting error payloads.
 
-The compiler replaces the allocation of the function reference and
-thread handle with direct calls. The original worker, control flow,
-result matches and arithmetic compile from the source. Only the success
-edge can enter the join block. One adapter slot holds the input, handle
-and result. Thread creation publishes the input and successful join
-publishes the result. A failed wait prevents slot reuse. Windows closes
-the handle even on wait failure. The C callback bridges the SDK thread
-signature to a pure scalar Coil function and invokes no hosted services.
+Each adapter record has a worker and a caller reference. Creation failure
+releases the unshared record immediately. Successful join publishes the
+full result to the caller. A wait failure skips the read and releases
+only the caller reference. The worker can finish safely. Win32 closes the
+handle once after the wait attempt. A genuine invalid OS handle or failed
+POSIX join may leave OS resources unrecoverable. No detached fallback is
+attempted. Linux fault tests hold a worker through an injected wait error
+and explicitly reap that test thread after checking the remaining reference.
+
+There is no managed heap, panic handling, dynamic FFI, handle aliasing,
+closure capture, shared spawn, detach, pool, embedding or worker-count
+control. Unsupported MIR and additional link inputs fail before the SDK
+driver runs. No hosted fallback exists.
 
 ## SDK selection
 
@@ -77,7 +81,7 @@ directory containing the host CLI and your matching standard library.
 python3 scripts/runtime_free_smoke.py target/release .deps/coil-stdlib/src
 ```
 
-This packages both fixtures with an absent runtime archive, audits
+This packages the three fixtures with an absent runtime archive, audits
 symbols and dependencies and executes each program with an empty
 environment. The wide fixture compares all 64 bits after join, including
 the signed extremes and 0x100000103. Its low DWORD is the Windows

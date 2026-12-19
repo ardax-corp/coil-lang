@@ -1264,10 +1264,12 @@ mod linked {
             cmd
         };
         let src = include_str!("runtime_free.coil.in");
+        let handles = include_str!("runtime_free_handles.coil.in");
         // Unsupported worker code must fail before the C driver runs.
         for (bad, expected) in [
+            (handles.replace("let _ = join(a); 49", "49"), "exactly one join"),
             (src.replace("(x ^ 37) & 127", "x + 1"), "worker must be"),
-            (src.replace("Result::Ok(n) => n,", "Result::Ok(n) => { let _ = join(t); n },"), "immediate join"),
+            (src.replace("Result::Ok(n) => n,", "Result::Ok(n) => { let _ = join(t); n },"), "exactly one join"),
         ] {
             let refused = package(&bad).env("CC", dir.join("missing-cc")).output().unwrap();
             assert!(!refused.status.success() && !exe.exists());
@@ -1286,6 +1288,7 @@ mod linked {
         };
         let input = b"ABCDEFGHIJKLMNOP";
         check(&src.replace("1024", "16"), input, &input.iter().map(|b| b ^ 37).collect::<Vec<_>>());
+        check(handles, b"", b"AB");
         // Each byte reports a full i64 comparison in Coil, including a
         // result whose low DWORD alone would mean STILL_ACTIVE on Windows.
         check(include_str!("runtime_free_wide.coil.in"), b"DEF", b"YYY");
