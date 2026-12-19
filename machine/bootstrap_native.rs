@@ -22,9 +22,21 @@ pub fn module(target: &str) -> ObjectModule {
 
 pub fn emit(m: &mut ObjectModule, f: &MirFunc, name: &str) {
     assert_eq!(f.params.len(), 2);
+    emit_body(m, f, name, None);
+}
+
+pub fn emit_linked(m: &mut ObjectModule, f: &MirFunc, name: &str, symbol: &str, arity: usize) {
+    emit_body(m, f, name, Some((symbol, arity)));
+}
+
+fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<(&str, usize)>) {
     let symbol = format!("coil_bootstrap_{name}");
     let mut ctx = m.make_context();
-    ctx.func.signature.params.extend([AbiParam::new(I64); 3]);
+    let context = usize::from(linked.is_none());
+    ctx.func
+        .signature
+        .params
+        .extend(vec![AbiParam::new(I64); context + f.params.len()]);
     ctx.func.signature.returns.push(AbiParam::new(I64));
     let id = m
         .declare_function(&symbol, Linkage::Export, &ctx.func.signature)
@@ -36,6 +48,15 @@ pub fn emit(m: &mut ObjectModule, f: &MirFunc, name: &str) {
         .declare_function("coil_bootstrap_primitive", Linkage::Import, &sig)
         .unwrap();
     let service = m.declare_func_in_func(service, &mut ctx.func);
+    let import = linked.map(|(symbol, arity)| {
+        let mut sig = m.make_signature();
+        sig.params.extend(vec![AbiParam::new(I64); arity]);
+        if symbol != "free" {
+            sig.returns.push(AbiParam::new(I64));
+        }
+        let id = m.declare_function(symbol, Linkage::Import, &sig).unwrap();
+        m.declare_func_in_func(id, &mut ctx.func)
+    });
     let mut fb = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb);
     let regs: Vec<_> = f.types.iter().map(|_| b.declare_var(I64)).collect();
@@ -44,7 +65,7 @@ pub fn emit(m: &mut ObjectModule, f: &MirFunc, name: &str) {
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
     let args = b.block_params(entry).to_vec();
-    for (param, &arg) in f.params.iter().zip(&args[1..]) {
+    for (param, &arg) in f.params.iter().zip(&args[context..]) {
         b.def_var(regs[param.index()], arg);
     }
     let zero = b.ins().iconst(I64, 0);
@@ -67,6 +88,14 @@ pub fn emit(m: &mut ObjectModule, f: &MirFunc, name: &str) {
         }
         for inst in &bb.insts {
             let (dst, v) = match inst {
+                // bootstrap_bytes validated the exact import and all uses
+                // of its three static binding words before entering here.
+                MirInst::LoadStatic { .. } if import.is_some() => continue,
+                MirInst::ExternCall { dest, args, .. } if import.is_some() => {
+                    let params: Vec<_> = args[3..].iter().map(|p| read!(p)).collect();
+                    let call = b.ins().call(import.unwrap(), &params);
+                    (dest, b.inst_results(call).first().copied().unwrap_or(zero))
+                }
                 MirInst::Probe { .. } => continue,
                 MirInst::Phi { dest, .. } => {
                     let v = b.block_params(blocks[i])[phi];

@@ -1,0 +1,344 @@
+// Task cancellation decisions, as a pure state machine. The scheduler
+// (`machine/src/task.rs`) passes a task's state in as small integers and
+// gets an action tag back; it does every effect itself (task records, the
+// run queue, reactor waits, coroutine teardown, `defer`s).
+//
+// The runtime does not call these functions: `task_cancel_table.coil` runs
+// each one over every input and writes `machine/src/task_cancel_table.rs`,
+// the tables the scheduler reads. Change a decision here, then regenerate:
+//
+//     coil --root machine/coil machine/coil/task_cancel_table.coil \
+//         > machine/src/task_cancel_table.rs
+//
+// `tests/task_cancel_table_cli.rs` fails while the two differ.
+
+// A task's state (`TaskState`).
+const STATE_READY = 0;
+
+const STATE_RUNNING = 1;
+
+const STATE_BLOCKED = 2;
+
+const STATE_DONE = 3;
+
+const STATE_FAILED = 4;
+
+const STATE_DROPPED = 5;
+
+const STATE_ENDING = 6;
+
+const STATE_COUNT = 7;
+
+// Its cancellation progress (`Cancel`).
+const CANCEL_NONE = 0;
+
+const CANCEL_REQUESTED = 1;
+
+const CANCEL_UNWINDING = 2;
+
+const CANCEL_COUNT = 3;
+
+// What a blocked task waits on (`Block`).
+const BLOCK_NONE = 0;
+
+const BLOCK_IO = 1;
+
+const BLOCK_JOIN = 2;
+
+const BLOCK_SCOPE = 3;
+
+const BLOCK_SLEEP = 4;
+
+const BLOCK_CANCEL = 5;
+
+const BLOCK_COND = 6;
+
+const BLOCK_THREAD = 7;
+
+const BLOCK_IO_RETRY = 8;
+
+const BLOCK_COUNT = 9;
+
+// What a cancel request does to a task.
+// Nothing: the root task, a finished or ending one, or one already cancelled.
+const REQUEST_IGNORE = 0;
+
+// It never ran: drop it from the run queue and finish it as dropped.
+const REQUEST_DROP = 1;
+
+// Mark it cancelled; it unwinds at its next suspension point.
+const REQUEST_MARK = 2;
+
+// Mark it cancelled and take it out of its wait, so it unwinds now.
+const REQUEST_WAKE = 3;
+
+// How a task taken out of its wait by a cancel is woken.
+// With the unit word, its wait's result.
+const WAKE_UNIT = 0;
+
+// To run its native again: a thread wait left no result slot to write.
+const WAKE_RETRY = 1;
+
+// What a task switched in does with a pending cancel.
+// Resume it with its wake.
+const SWITCH_RESUME = 0;
+
+// Mark it unwinding and resume it with the cancel.
+const SWITCH_UNWIND = 1;
+
+// What leaving a `shield` does.
+// Return from the shield.
+const SHIELD_RETURN = 0;
+
+// Switch out and straight back in, which delivers the pending cancel.
+const SHIELD_DELIVER = 1;
+
+// What a task with a pending cancel does about the tasks of the scopes it opened.
+// Nothing: unwind (or resume) now.
+const CHILDREN_GO = 0;
+
+// Cancel them and wait, blocked, until they stop: their `defer`s run first.
+const CHILDREN_CANCEL = 1;
+
+// What a `signal` stop does.
+// Nothing: no stop, or every task was cancelled for it already.
+const STOP_NONE = 0;
+
+// Cancel every task, once.
+const STOP_CANCEL_ALL = 1;
+
+// What a `signal` stop does to a task its cancel left waiting.
+// Leave it: not blocked, or blocked waiting for its children to stop.
+const STOP_LEAVE = 0;
+
+// Take it out of its wait (as `wake_on_cancel` says), so its call unwinds.
+const STOP_WAKE = 1;
+
+// How a task whose body stopped running ends.
+const END_DONE = 0;
+
+// Cancelled: it unwound a delivered cancel.
+const END_DROPPED = 1;
+
+// It panicked.
+const END_FAILED = 2;
+
+fn finished(int state) -> bool {
+    return state == STATE_DONE || state == STATE_FAILED || state == STATE_DROPPED;
+}
+
+/// A cancel of a task in `state` with cancellation progress `cancel`.
+/// `root`: it is the root task, which is never cancelled. `started`: it
+/// has run. `shielded`: it is inside a `shield`. `current`: it is the
+/// task running now.
+fn on_request(int state, int cancel, bool root, bool started, bool shielded, bool current) -> int {
+    if root || finished(state) || state == STATE_ENDING || cancel != CANCEL_NONE {
+        return REQUEST_IGNORE;
+    }
+    if !started {
+        return REQUEST_DROP;
+    }
+    if shielded || current || state != STATE_BLOCKED {
+        return REQUEST_MARK;
+    }
+    return REQUEST_WAKE;
+}
+
+/// How a task blocked on `block` is woken by a cancel ([`REQUEST_WAKE`]).
+fn wake_on_cancel(int block) -> int {
+    if block == BLOCK_THREAD || block == BLOCK_IO_RETRY {
+        return WAKE_RETRY;
+    }
+    return WAKE_UNIT;
+}
+
+/// A task switched in, or about to suspend, with cancellation progress
+/// `cancel`; `shielded`: it is inside a `shield`, which finishes first.
+/// A task that would suspend with a cancel to deliver switches out and
+/// straight back in instead, where [`SWITCH_UNWIND`] delivers it.
+fn on_switch_in(int cancel, bool shielded) -> int {
+    if cancel != CANCEL_REQUESTED || shielded {
+        return SWITCH_RESUME;
+    }
+    return SWITCH_UNWIND;
+}
+
+/// A task left a `shield`; `shielded`: other shields of it are still open.
+/// `root`: it is the root task. `can_switch`: it may suspend here (not
+/// inside a native callback).
+fn on_shield_exit(int cancel, bool shielded, bool root, bool can_switch) -> int {
+    if root || !can_switch || on_switch_in(cancel, shielded) != SWITCH_UNWIND {
+        return SHIELD_RETURN;
+    }
+    return SHIELD_DELIVER;
+}
+
+/// A task about to be switched in; `children`: the tasks of the scopes it
+/// opened have not all stopped.
+fn on_children(int cancel, bool shielded, bool children) -> int {
+    if !children || on_switch_in(cancel, shielded) != SWITCH_UNWIND {
+        return CHILDREN_GO;
+    }
+    return CHILDREN_CANCEL;
+}
+
+/// The scheduler found nothing to run. `stopping`: a `signal` stop came;
+/// `cancelled`: every task was cancelled for it already.
+fn on_stop(bool stopping, bool cancelled) -> int {
+    if stopping && !cancelled {
+        return STOP_CANCEL_ALL;
+    }
+    return STOP_NONE;
+}
+
+/// A task in `state`, waiting on `block`, once a `signal` stop cancelled
+/// every task. The root task (never cancelled) and the current one still
+/// wait: woken, their host call unwinds as it returns.
+fn on_stop_wake(int state, int block) -> int {
+    if state != STATE_BLOCKED || block == BLOCK_CANCEL {
+        return STOP_LEAVE;
+    }
+    return STOP_WAKE;
+}
+
+/// A task's body stopped running: it returned, or unwound (`panicked`,
+/// with a panic `message` or none) with cancellation progress `cancel`.
+fn on_body_end(int cancel, bool panicked, bool message) -> int {
+    if !panicked {
+        return END_DONE;
+    }
+    if !message && cancel == CANCEL_UNWINDING {
+        return END_DROPPED;
+    }
+    return END_FAILED;
+}
+
+// The tables' index layout: the inputs' bits, low to high.
+const REQUEST_CANCEL_SHIFT = 3;
+
+const REQUEST_ROOT_BIT = 32;
+
+const REQUEST_STARTED_BIT = 64;
+
+const REQUEST_SHIELDED_BIT = 128;
+
+const REQUEST_CURRENT_BIT = 256;
+
+const REQUEST_LEN = 512;
+
+const SWITCH_SHIELDED_BIT = 4;
+
+const SWITCH_LEN = 8;
+
+const WAKE_LEN = 16;
+
+const SHIELD_SHIELDED_BIT = 4;
+
+const SHIELD_ROOT_BIT = 8;
+
+const SHIELD_SWITCH_BIT = 16;
+
+const SHIELD_LEN = 32;
+
+const CHILDREN_SHIELDED_BIT = 4;
+
+const CHILDREN_RUNNING_BIT = 8;
+
+const CHILDREN_LEN = 16;
+
+const STOP_STOPPING_BIT = 1;
+
+const STOP_CANCELLED_BIT = 2;
+
+const STOP_LEN = 4;
+
+const STOP_WAKE_BLOCK_SHIFT = 3;
+
+const STOP_WAKE_LEN = 128;
+
+const END_PANICKED_BIT = 4;
+
+const END_MESSAGE_BIT = 8;
+
+const END_LEN = 16;
+
+/// [`on_request`] at table index `i` (unused codes ignore).
+fn request_at(int i) -> int {
+    let state = i & 7;
+    let cancel = (i >> REQUEST_CANCEL_SHIFT) & 3;
+    if state >= STATE_COUNT || cancel >= CANCEL_COUNT {
+        return REQUEST_IGNORE;
+    }
+    return on_request(
+        state,
+        cancel,
+        (i & REQUEST_ROOT_BIT) != 0,
+        (i & REQUEST_STARTED_BIT) != 0,
+        (i & REQUEST_SHIELDED_BIT) != 0,
+        (i & REQUEST_CURRENT_BIT) != 0,
+    );
+}
+
+/// [`on_switch_in`] at table index `i` (unused codes resume).
+fn switch_at(int i) -> int {
+    let cancel = i & 3;
+    if cancel >= CANCEL_COUNT {
+        return SWITCH_RESUME;
+    }
+    return on_switch_in(cancel, (i & SWITCH_SHIELDED_BIT) != 0);
+}
+
+/// [`wake_on_cancel`] at table index `i` (unused codes wake with unit).
+fn wake_at(int i) -> int {
+    if i >= BLOCK_COUNT {
+        return WAKE_UNIT;
+    }
+    return wake_on_cancel(i);
+}
+
+/// [`on_shield_exit`] at table index `i` (unused codes return).
+fn shield_at(int i) -> int {
+    let cancel = i & 3;
+    if cancel >= CANCEL_COUNT {
+        return SHIELD_RETURN;
+    }
+    return on_shield_exit(
+        cancel,
+        (i & SHIELD_SHIELDED_BIT) != 0,
+        (i & SHIELD_ROOT_BIT) != 0,
+        (i & SHIELD_SWITCH_BIT) != 0,
+    );
+}
+
+/// [`on_children`] at table index `i` (unused codes go on).
+fn children_at(int i) -> int {
+    let cancel = i & 3;
+    if cancel >= CANCEL_COUNT {
+        return CHILDREN_GO;
+    }
+    return on_children(cancel, (i & CHILDREN_SHIELDED_BIT) != 0, (i & CHILDREN_RUNNING_BIT) != 0);
+}
+
+/// [`on_stop`] at table index `i`.
+fn stop_at(int i) -> int {
+    return on_stop((i & STOP_STOPPING_BIT) != 0, (i & STOP_CANCELLED_BIT) != 0);
+}
+
+/// [`on_stop_wake`] at table index `i` (unused codes leave the task).
+fn stop_wake_at(int i) -> int {
+    let state = i & 7;
+    let block = i >> STOP_WAKE_BLOCK_SHIFT;
+    if state >= STATE_COUNT || block >= BLOCK_COUNT {
+        return STOP_LEAVE;
+    }
+    return on_stop_wake(state, block);
+}
+
+/// [`on_body_end`] at table index `i` (unused codes fail).
+fn end_at(int i) -> int {
+    let cancel = i & 3;
+    if cancel >= CANCEL_COUNT {
+        return END_FAILED;
+    }
+    return on_body_end(cancel, (i & END_PANICKED_BIT) != 0, (i & END_MESSAGE_BIT) != 0);
+}
