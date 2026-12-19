@@ -1,8 +1,7 @@
-//! Precise frame roots from Cranelift's stack maps, a prototype
-//! (`machine::stack_maps`, `COIL_STACK_MAPS`): under the tracing collector
-//! the JIT's maps name only slots that hold references, and a collection
-//! that reads the mapped frames by their maps alone keeps every object a
-//! frame still uses.
+//! Cranelift's stack maps, a diagnostic (`machine::stack_maps`,
+//! `COIL_STACK_MAPS`): under the tracing collector the JIT's maps find
+//! every frame of a deep recursion, name only slots that hold references,
+//! and leave the program's output as it is without them.
 
 use std::process::{Command, Output};
 
@@ -63,16 +62,17 @@ fn stack_maps_name_the_references_frames_hold() {
     let tmp = std::env::temp_dir().join(format!("coil_stack_maps_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
-    for maps in ["1", "precise"] {
+    for maps in ["0", "1"] {
         let out = run(&tmp, maps);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "COIL_STACK_MAPS={maps}: {stderr}");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "341\n", "COIL_STACK_MAPS={maps}: {stderr}");
-        if maps != "1" || !cfg!(target_arch = "x86_64") {
+        let lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("coil roots: gc stack-maps ")).collect();
+        if maps == "0" || !cfg!(target_arch = "x86_64") {
+            assert!(lines.is_empty(), "COIL_STACK_MAPS={maps}: {lines:#?}");
             continue;
         }
-        let lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("coil roots: gc stack-maps ")).collect();
-        assert!(lines.len() >= 20, "a comparison at each collection: {stderr}");
+        assert!(lines.len() >= 20, "a report at each collection: {stderr}");
         let frames = |l: &str| l.split_whitespace().find_map(|f| f.strip_prefix("frames=")).and_then(|n| n.parse::<usize>().ok()).unwrap();
         assert!(lines.iter().any(|l| frames(l) >= 20), "the deepest collection walks every frame of `deep`: {lines:#?}");
         assert!(lines.iter().all(|l| l.ends_with(" misnamed=0")), "{lines:#?}");

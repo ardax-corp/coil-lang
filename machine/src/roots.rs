@@ -281,11 +281,6 @@ pub(crate) fn reporting() -> bool {
     mode() == Mode::Report
 }
 
-/// Parity is checked or reported (`COIL_ROOT_PARITY`, not `0`).
-pub(crate) fn comparing() -> bool {
-    mode() != Mode::Off
-}
-
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("COIL_ROOT_PARITY").as_deref() {

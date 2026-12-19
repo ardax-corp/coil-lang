@@ -1,20 +1,21 @@
-//! Precise frame roots from Cranelift's stack maps: a prototype, checked
-//! against the conservative scan (`docs/internals/memory-in-coil.md`,
-//! "Precise frame roots").
+//! Cranelift's stack maps next to the conservative scan: a diagnostic
+//! prototype (`docs/internals/memory-in-coil.md`, "Stack maps, a
+//! diagnostic"). It never changes what a collection keeps or frees.
 //!
 //! A tracing program compiled with `COIL_STACK_MAPS=1` declares its
 //! reference values to Cranelift, which spills those live across each call
 //! and records, at the call's return address, which stack slots hold them
 //! (`MachBuffer::user_stack_maps`). The JIT registers those maps here
-//! ([`register`]). The collector still marks from every word the
-//! conservative scan finds; the comparison only walks the same stacks again,
-//! reads the slots the maps name, and reports what a precise scan of those
-//! frames would have kept.
+//! ([`register`]). With `COIL_ROOT_PARITY=report` a collection walks the
+//! stacks the conservative scan read, reads the slots the maps name, and
+//! reports what it saw; the collection itself marks from every
+//! conservative word.
 //!
 //! The walk finds a frame by its return address. On x86-64 a call pushes
 //! it, so the word at address `a` that is a mapped return address belongs
 //! to a frame whose stack pointer at the call was `a + 8`, and whose
-//! sized area spans the map's `span` bytes from there.
+//! sized area spans the map's `span` bytes from there. Other targets find
+//! no frames.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -57,15 +58,7 @@ pub fn register(sites: HashMap<usize, Site>) -> Option<Registration> {
     Some(Registration(id))
 }
 
-/// `COIL_STACK_MAPS=precise`: the collector reads the mapped frames by
-/// their maps alone, not word by word (an experiment that finds the
-/// references a map misses: they are freed while in use).
-pub fn precise_only() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("COIL_STACK_MAPS").as_deref() == Ok("precise"))
-}
-
-/// Any program's maps are registered: a tracing collection compares.
+/// Any program's maps are registered: a reporting collection walks them.
 pub(crate) fn any() -> bool {
     !TABLES.lock().is_empty()
 }
@@ -121,8 +114,8 @@ pub(crate) fn walk(spans: &[(usize, Vec<u64>)]) -> Walk {
 }
 
 /// `words` with one occurrence of each word of `framed` taken out, and the
-/// `precise` words put in: the conservative words a collection would mark
-/// from had it read the mapped frames precisely.
+/// `precise` words put in: what a collection would have marked from had it
+/// read the mapped frames by their maps. Only counted, never collected from.
 pub(crate) fn precise_words(words: &[u64], walk: &Walk) -> Vec<u64> {
     let mut left: HashMap<u64, usize> = HashMap::new();
     for &w in &walk.framed {

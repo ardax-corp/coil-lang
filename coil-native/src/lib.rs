@@ -1850,13 +1850,12 @@ fn rmw_segments(f: &MirFunc, blk: &compiler::native_mir::MirBlock, singles: &Sin
 }
 
 /// Whether a tracing program's reference values go in Cranelift's stack
-/// maps (`COIL_STACK_MAPS=1`, a prototype: [`machine::stack_maps`]). The
-/// collector still scans every frame conservatively; with parity on
-/// (`COIL_ROOT_PARITY`) it checks the maps against that scan.
-/// `COIL_STACK_MAPS=precise` also has it read mapped frames by their maps.
+/// maps (`COIL_STACK_MAPS=1`, a diagnostic: [`machine::stack_maps`]). The
+/// collector scans every frame conservatively whether or not it is set;
+/// with `COIL_ROOT_PARITY=report` it also reports what the maps see.
 fn stack_maps_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("COIL_STACK_MAPS").as_deref() == Ok("1") || machine::stack_maps::precise_only())
+    *ON.get_or_init(|| std::env::var("COIL_STACK_MAPS").as_deref() == Ok("1"))
 }
 
 /// Register the stack maps `maps` of `module`'s functions, by absolute
