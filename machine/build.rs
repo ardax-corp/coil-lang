@@ -16,7 +16,18 @@ fn bootstrap_hooks() -> impl Iterator<Item = &'static str> {
 // emitted as `coil_bootstrap_io_reactor_<name>`.
 const IO_REACTOR_HOOKS: [&str; 7] = ["register", "poll_set", "observe", "disarm", "close_handle", "take_ready", "take_token"];
 
-const PRIVATE_PLANS: [&str; 8] = ["chunk_transition", "detach_level", "spill_plan", "vector_release", "map_capacity", "vector_capacity", "string_growth", "string_retention"];
+// Each planner's name in the build input and its `coil_bootstrap_` symbol.
+const PRIVATE_PLANS: [(&str, &str); 9] = [
+    ("chunk_transition", "rc_chunk_transition"),
+    ("detach_level", "rc_detach_level"),
+    ("spill_plan", "rc_spill_plan"),
+    ("vector_release", "rc_vector_release"),
+    ("map_capacity", "rc_map_capacity"),
+    ("vector_capacity", "rc_vector_capacity"),
+    ("string_growth", "rc_string_growth"),
+    ("string_retention", "rc_string_retention"),
+    ("worker_plan", "thread_worker_plan"),
+];
 
 // One row per observable kind, splitting instance registration. The
 // compatibility check protects native inline allocation and existing MIR.
@@ -129,6 +140,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/memory/counting/spill.coil");
     println!("cargo:rerun-if-changed=src/memory/slab/lifecycle.coil");
     println!("cargo:rerun-if-changed=src/memory/string_storage.coil");
+    println!("cargo:rerun-if-changed=src/thread/startup.coil");
     println!("cargo:rerun-if-changed=src/io/reactor.coil");
     let (bodies, bytes, lifetime) = std::thread::Builder::new()
         .stack_size(32 << 20)
@@ -150,6 +162,7 @@ fn main() {
                     include_str!("src/memory/counting/spill.coil"), "\n",
                     include_str!("src/memory/slab/lifecycle.coil"), "\n",
                     include_str!("src/memory/string_storage.coil"), "\n",
+                    include_str!("src/thread/startup.coil"), "\n",
                     include_str!("src/io/reactor.coil")
                 ))
                 .expect("compile bootstrap slab");
@@ -173,7 +186,7 @@ fn main() {
             f
         })
         .collect();
-    let plans = PRIVATE_PLANS.map(|name| {
+    let plans = PRIVATE_PLANS.map(|(name, _)| {
         let suffix = format!("::{name}");
         let f = bodies.iter().find(|b| b.name == name || b.name.ends_with(&suffix))
             .unwrap_or_else(|| panic!("missing bootstrap planner {name}"));
@@ -194,8 +207,8 @@ fn main() {
         for f in hooks {
             bootstrap_native::emit(&mut m, f, f.name.strip_prefix("mem::slab::").unwrap());
         }
-        for (name, plan) in PRIVATE_PLANS.into_iter().zip(plans) {
-            bootstrap_native::emit(&mut m, plan, &format!("rc_{name}"));
+        for ((_, symbol), plan) in PRIVATE_PLANS.into_iter().zip(plans) {
+            bootstrap_native::emit(&mut m, plan, symbol);
         }
         for (name, hook) in IO_REACTOR_HOOKS.into_iter().zip(io_reactor) {
             bootstrap_native::emit(&mut m, hook, &format!("io_reactor_{name}"));
