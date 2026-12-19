@@ -337,6 +337,26 @@ mod tests {
         }
     }
 
+    /// One scheduler turn where both waits' deadlines have passed and one
+    /// handle is also ready: that wait ends ready, the other times out
+    /// (its reactor wait disarmed), each task is queued once, ready first.
+    #[test]
+    fn a_turn_ends_each_wait_once_readiness_before_timeout() {
+        use crate::io::IoErrorTag;
+        let mut rt = runtime(2, vec![7]);
+        let past = std::time::Instant::now();
+        park_on(&mut rt, 1, 8, Some(past));
+        park_on(&mut rt, 2, 7, Some(past));
+        assert!(rt.task_wait_events());
+        assert_eq!(io_result(&rt, 2), Some(Ok(())), "readiness wins over the deadline");
+        assert_eq!(io_result(&rt, 1), Some(Err(IoErrorTag::TimedOut)));
+        let s = rt.sched.as_ref().unwrap();
+        assert_eq!(s.run_queue.iter().copied().collect::<Vec<_>>(), [2, 1]);
+        assert!(s.io_waits.is_empty() && s.parks.live() == 0);
+        let eight = crate::io_handle::WaitHandle::from_raw_number(8).unwrap();
+        assert!(s.reactor.cancel_waits_for(eight).is_empty(), "the timed-out wait left the reactor");
+    }
+
     /// park → wake → repark through the scheduler: the first wait's timer
     /// and its token end nothing once the task waits again.
     #[test]
