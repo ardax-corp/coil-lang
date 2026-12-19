@@ -95,10 +95,6 @@ impl<T> TablePtr<T> {
     fn load(&self, order: Ordering) -> *mut T {
         self.0.load(order) as *mut T
     }
-
-    fn store(&self, ptr: *mut T, order: Ordering) {
-        self.0.store(ptr as u64, order);
-    }
 }
 
 /// Bits of a 64 KiB bucket key (`addr >> 16`) resolved by each directory level.
@@ -114,16 +110,15 @@ type DirLeaf = [AtomicU64; DIR_LEN];
 /// (shared-heap workers) only see indices that `ChunkTable::get` resolves.
 struct ChunkDir {
     root: TablePtr<[TablePtr<DirLeaf>; DIR_LEN]>,
-    /// Allocated leaves and their root slots, for `Drop` (writer-only;
-    /// readers never touch it).
-    leaves: std::cell::UnsafeCell<Vec<(usize, *mut DirLeaf)>>,
+    /// One-based root slots from add_chunk, consumed only at teardown.
+    leaves: Vec<u64>,
 }
 
 impl ChunkDir {
     const fn new() -> Self {
         Self {
             root: TablePtr::empty(),
-            leaves: std::cell::UnsafeCell::new(Vec::new()),
+            leaves: Vec::new(),
         }
     }
 
@@ -133,7 +128,7 @@ impl ChunkDir {
     /// would get the freed block back and pay to zero all of it.
     fn zeroed<T>(stock: Option<SlabFn>) -> *mut T {
         const { assert!(std::mem::size_of::<T>() <= reuse::LEVEL) };
-        reuse::take(reuse::Kind::Level, stock).unwrap_or_else(|| map_chunk(reuse::LEVEL)).cast()
+        reuse::acquire(reuse::Kind::Level, stock).cast()
     }
 
     // Teardown can outlive the program. Use the embedded Coil operation
@@ -151,19 +146,14 @@ impl ChunkDir {
     }
 
     fn recycle(&mut self, stock: Option<SlabFn>) {
-        let root = self.root.load(Ordering::Relaxed);
-        if root.is_null() {
-            return;
-        }
-        // The table cleared every entry ([`ChunkTable::drop`]): with their
-        // root slots cleared too, the levels go back zeroed.
-        unsafe {
-            for &(hi, leaf) in (*self.leaves.get()).iter() {
-                (*root)[hi].store(std::ptr::null_mut(), Ordering::Relaxed);
-                reuse::give(reuse::Kind::Level, leaf.cast(), stock);
+        let cell = std::ptr::from_mut(&mut self.root) as u64;
+        for slot in self.leaves.drain(..).chain(std::iter::once(0)) {
+            // SAFETY: exclusive teardown. All tags have been unlinked and
+            // the root remains mapped through the last leaf detachment.
+            let level = unsafe { coil_bootstrap_rc_detach_level(std::ptr::null(), cell, slot) };
+            if level != 0 {
+                reuse::give(reuse::Kind::Level, level as *mut u8, stock);
             }
-            reuse::give(reuse::Kind::Level, root.cast(), stock);
-            self.root.store(std::ptr::null_mut(), Ordering::Relaxed);
         }
     }
 }
@@ -291,13 +281,7 @@ impl ChunkTable {
         // initializes one record and publishes it before any directory
         // entry. The request belongs to this call only.
         let record = unsafe { add.call(services(self.code.as_ref().and_then(|code| code.strategy().stock)).as_ptr(), std::ptr::from_mut(self) as u64, std::ptr::from_mut(&mut request) as u64) };
-        for slot in request.leaves.into_iter().filter(|&s| s != 0) {
-            let hi = slot as usize - 1;
-            let root = self.dir.root.load(Ordering::Acquire);
-            // SAFETY: add_chunk just installed this leaf.
-            let leaf = unsafe { &(*root)[hi] }.load(Ordering::Acquire);
-            self.dir.leaves.get_mut().push((hi, leaf));
-        }
+        self.dir.leaves.extend(request.leaves.into_iter().filter(|&slot| slot != 0));
         if self.published != 0 {
             // SAFETY: the published table record never moves.
             global::insert(self.published, unsafe { &*(record as *const Chunk) }, self.code.as_ref().and_then(|code| code.strategy().publish));
@@ -587,6 +571,48 @@ impl OldSpace {
 /// (`(nursery class, chunk index)`).
 type SavedRegion = ([Bump; YOUNG_CLASSES], Vec<(usize, usize)>);
 
+unsafe extern "C" {
+    fn coil_bootstrap_rc_chunk_transition(ctx: *const u64, request: u64, event: u64) -> u64;
+    fn coil_bootstrap_rc_detach_level(ctx: *const u64, root_cell: u64, slot: u64) -> u64;
+}
+
+// Private event ABI with lifecycle.coil. Only the writer touches this
+// storage. Missing entries are resident and owned, as are fresh records.
+#[repr(u64)]
+enum ChunkEvent {
+    Recarve = 0,
+    Release = 1,
+    Retire = 2,
+}
+
+#[derive(Default)]
+struct ChunkStates {
+    flags: Vec<u8>,
+    inactive: usize,
+}
+
+impl ChunkStates {
+    fn owns(&self, i: usize) -> bool {
+        self.flags.get(i).is_none_or(|flags| flags & 2 == 0)
+    }
+
+    fn inactive(&self, i: usize) -> bool {
+        self.flags.get(i).is_some_and(|flags| flags & 1 != 0)
+    }
+
+    fn transition(&mut self, i: usize, event: ChunkEvent) {
+        if self.flags.len() <= i {
+            self.flags.resize(i + 1, 0);
+        }
+        let request = [std::ptr::from_mut(&mut self.flags[i]) as u64, self.inactive as u64];
+        // SAFETY: the request and the exclusive byte it names are live
+        // throughout this call. Only the byte can be modified.
+        let count = unsafe { coil_bootstrap_rc_chunk_transition(std::ptr::null(), request.as_ptr() as u64, event as u64) };
+        assert!(count <= self.flags.len() as u64, "invalid slab transition for chunk {i}");
+        self.inactive = count as usize;
+    }
+}
+
 pub struct Slab {
     chunks: ChunkTable,
     /// Lazily allocated. Most nursery-only jobs never need an old table.
@@ -601,12 +627,7 @@ pub struct Slab {
     /// alone missed on every switch. Entries never move, so each word stays
     /// valid and a racing update cannot tear it.
     recent: [AtomicPtr<Chunk>; RECENT],
-    /// Per chunk index: pages given back (the slot walk skips them so it
-    /// does not fault zero pages back in).
-    released_mask: Vec<bool>,
-    /// Per chunk index: handed to the process-wide stock
-    /// ([`Self::give_back_empty_chunks`]); the memory is not this slab's.
-    retired: Vec<bool>,
+    states: ChunkStates,
     /// Nursery state per size class.
     young: Vec<YoungClass>,
     /// Index + 1 in [`Self::young`] of the small 8-aligned classes, as
@@ -762,8 +783,10 @@ impl Slab {
             let id = global::alloc_id(self.hooks().heap_id);
             global::remote_list(id).lock().unwrap_or_else(|e| e.into_inner()).set_code(self.code());
             self.chunks.published = id;
-            for c in self.chunks.segments().flatten() {
-                global::insert(id, c, self.hooks().publish);
+            for (i, c) in self.chunks.segments().flatten().enumerate() {
+                if self.states.owns(i) {
+                    global::insert(id, c, self.hooks().publish);
+                }
             }
         }
         self.chunks.published
@@ -835,7 +858,7 @@ impl Slab {
         // no more than its memory does.
         let mut at = Vec::with_capacity(other.chunks.len());
         for (i, c) in other.chunks.segments().flatten().enumerate() {
-            if other.retired.get(i).copied().unwrap_or(false) {
+            if !other.states.owns(i) {
                 at.push(usize::MAX);
                 continue;
             }
@@ -846,7 +869,6 @@ impl Slab {
             at.push(self.chunks.len());
             self.chunks.push(Chunk::new(c.ptr, PageMeta::new(c.meta.slot_size, c.meta.slot_align, c.meta.first_off)));
         }
-        other.retired.clear();
         let own = |i: usize| at.get(i).copied().filter(|&j| j != usize::MAX);
         if id != 0 {
             global::free_id(id, other.hooks().heap_id);
@@ -865,9 +887,9 @@ impl Slab {
             }
             group = old.overflow.as_deref();
         }
-        for (i, &released) in std::mem::take(&mut other.released_mask).iter().enumerate() {
-            if released && let Some(j) = own(i) {
-                self.set_released(j, true);
+        for i in 0..other.states.flags.len() {
+            if other.states.inactive(i) && let Some(j) = own(i) {
+                self.states.transition(j, ChunkEvent::Release);
             }
         }
         for (key, list) in std::mem::take(&mut other.released) {
@@ -908,8 +930,7 @@ impl Slab {
             old: None,
             released: Vec::new(),
             recent: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
-            released_mask: Vec::new(),
-            retired: Vec::new(),
+            states: ChunkStates::default(),
             young: Vec::new(),
             young_small: [0; SMALL_CLASSES],
             bumps: Box::new([Bump::default(); YOUNG_CLASSES]),
@@ -1057,10 +1078,9 @@ impl Slab {
             let &i = list.last()?;
             let chunk = self.chunks.get(i)?;
             assert_eq!((chunk.meta.slot_size, chunk.meta.slot_align), key);
-            assert!(self.released_mask[i] && !self.retired.get(i).copied().unwrap_or(false));
             let ptr = chunk.ptr;
+            self.states.transition(i, ChunkEvent::Recarve);
             list.pop();
-            self.set_released(i, false);
             return Some((i, ptr));
         }
         None
@@ -1271,13 +1291,6 @@ impl Slab {
             && self.chunks.position(addr).is_some_and(|i| self.region_mask.get(i).copied().unwrap_or(false))
     }
 
-    fn set_released(&mut self, chunk: usize, released: bool) {
-        if self.released_mask.len() <= chunk {
-            self.released_mask.resize(chunk + 1, false);
-        }
-        self.released_mask[chunk] = released;
-    }
-
     /// Next slot address of the walk, or `None` past the last chunk. Chunks
     /// mapped after the walk started are visited too.
     #[inline]
@@ -1305,7 +1318,7 @@ impl Slab {
             let Some(c) = self.chunks.get(i) else {
                 continue;
             };
-            if self.released_mask.get(i).copied().unwrap_or(false) {
+            if self.states.inactive(i) {
                 continue;
             }
             let enter = self.hooks().next_slot.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::next_slot));
@@ -1428,9 +1441,7 @@ impl Slab {
 
     /// Mapped bytes less the chunks whose pages went back to the OS.
     pub fn resident_bytes(&self) -> usize {
-        let released: usize = self.released.iter().map(|(_, l)| l.len()).sum();
-        let retired = self.retired.iter().filter(|&&r| r).count();
-        (self.chunks.len() - released - retired) * CHUNK
+        (self.chunks.len() - self.states.inactive) * CHUNK
     }
 
     /// Give back the pages of every chunk with no live slot: its free
@@ -1456,13 +1467,30 @@ impl Slab {
     /// ([`reuse`]), for the next heap a job makes to take: a heap that takes
     /// over job heaps ([`Self::absorb`]) would otherwise keep every chunk
     /// they mapped while new jobs map fresh ones (#2927). A chunk handed on
-    /// leaves this slab for good ([`Self::retired`]). Returns how many went.
+    /// leaves this slab for good ([`Self::states`]). Returns how many went.
     pub fn give_back_empty_chunks(&mut self, max: usize) -> usize {
         let room = reuse::return_budget(max);
         if room == 0 {
             return 0;
         }
         self.drop_empty_chunks(0, room) / CHUNK
+    }
+
+    fn prepare_scan(&self, free: &mut [u64]) {
+        // young_class_at assigns consecutive cursors in insertion order.
+        let cursors = &self.bumps[..self.young.len()];
+        let request = [
+            free.len() as u64, cursors.as_ptr() as u64, cursors.len() as u64,
+            self.states.flags.as_ptr() as u64, self.states.flags.len() as u64,
+        ];
+        // SAFETY: the writer holds all linked spare records stable. Coil
+        // checks each record index before writing the exclusive tally.
+        let status = unsafe {
+            crate::native::bootstrap::prepare_scan(
+                std::ptr::null(), free.as_mut_ptr() as u64, request.as_ptr() as u64,
+            )
+        };
+        assert_eq!(status, 0, "invalid spare chunk index");
     }
 
     /// Release (pages back to the OS, chunk kept) up to `release` and
@@ -1529,15 +1557,8 @@ impl Slab {
         let mut retiring = vec![false; n];
         let mut bytes = 0;
         let scan = self.hooks().scan.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::scan));
-        for class in &self.young {
-            for i in list_indices(self.bumps[class.cursor].spare) {
-                occupancy.push(i, u64::MAX);
-            }
-        }
-        for (i, released) in self.released_mask.iter().take(n).enumerate() {
-            if *released { occupancy.push(i, u64::MAX - 1); }
-        }
         occupancy.flush();
+        self.prepare_scan(&mut free);
         let mut start = 0;
         for seg in self.chunks.segments() {
             let mut request = [
@@ -1591,7 +1612,7 @@ impl Slab {
             let release = self.hooks().release_pages.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::release_pages));
             // SAFETY: the scan removed all links to this empty chunk.
             unsafe { release.call(services(None).as_ptr(), ptr as u64, CHUNK as u64) };
-            self.set_released(i, true);
+            self.states.transition(i, ChunkEvent::Release);
             match self.released.iter_mut().find(|(k, _)| *k == key) {
                 Some((_, list)) => list.push(i),
                 None => self.released.push((key, vec![i])),
@@ -1602,8 +1623,7 @@ impl Slab {
 
     /// Hand chunk `i`, empty, to the process-wide stock: it leaves the
     /// directories and the recent-chunk cache, the slot walk and the
-    /// release scan skip it ([`Self::released_mask`]), and this slab's
-    /// drop gives it back no more ([`Self::retired`]). Its table entry
+    /// release scan skip it, and this slab's drop gives it back no more. Its table entry
     /// stays (entries never move), naming memory that is not this slab's.
     fn retire(&mut self, i: usize) {
         let Some(c) = self.chunks.get(i) else { return };
@@ -1617,11 +1637,7 @@ impl Slab {
             let _ = self.recent[Self::recent_index(addr)].compare_exchange(entry, std::ptr::null_mut(), Ordering::Relaxed, Ordering::Relaxed);
         }
         let ptr = c.ptr;
-        self.set_released(i, true);
-        if self.retired.len() <= i {
-            self.retired.resize(i + 1, false);
-        }
-        self.retired[i] = true;
+        self.states.transition(i, ChunkEvent::Retire);
         reuse::give(reuse::Kind::Chunk, ptr, self.hooks().stock);
     }
 
@@ -1734,8 +1750,7 @@ impl Slab {
 impl Drop for Slab {
     fn drop(&mut self) {
         let id = self.chunks.published;
-        let retired = std::mem::take(&mut self.retired);
-        let own = |i: usize| !retired.get(i).copied().unwrap_or(false);
+        let own = |i: usize| self.states.owns(i);
         if id != 0 {
             for (i, c) in self.chunks.segments().flatten().enumerate() {
                 if own(i) {

@@ -208,3 +208,15 @@ pub(super) fn slot_at(meta: &PageMeta, off: u64) -> bool {
         && meta.is_slot_offset(off - meta.first_off)
         && (off as usize) + (meta.slot_size as usize) <= CHUNK
 }
+
+/// Check the exact registration without dereferencing another heap's
+/// record. A retired address may already have an unrelated new owner.
+#[cfg(test)]
+pub(super) fn registered(id: HeapId, chunk: &Chunk) -> bool {
+    let word = (u64::from(id) << PTR_BITS) | std::ptr::from_ref(chunk) as u64;
+    buckets(chunk.ptr as u64).any(|(hi, lo)| {
+        let leaf = leaf(hi, false);
+        // SAFETY: published leaves are permanent. Both words are atomic.
+        !leaf.is_null() && unsafe { &(*leaf)[lo] }.iter().any(|e| e.load(Ordering::Acquire) == word)
+    })
+}
