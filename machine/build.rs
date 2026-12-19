@@ -174,8 +174,13 @@ fn main() {
     println!("cargo:rerun-if-changed=src/lifetime.coil");
     println!("cargo:rustc-check-cfg=cfg(coil_linked_lifetime)");
     println!("cargo:rerun-if-changed=bootstrap_bytes.rs");
-    println!("cargo:rerun-if-changed=src/memory/bytes_linux64.coil");
-    println!("cargo:rerun-if-changed=src/memory/pages_linux64.coil");
+    println!("cargo:rerun-if-changed=src/memory/bytes_unix64.coil");
+    println!("cargo:rerun-if-changed=src/memory/pages_unix64.coil");
+    println!("cargo:rerun-if-changed=src/memory/pages_linux.coil");
+    println!("cargo:rerun-if-changed=src/memory/pages_darwin.coil");
+    println!("cargo:rerun-if-env-changed=COIL_DESKTOP_MEMORY");
+    println!("cargo:rerun-if-changed=src/memory/bytes_windows64.coil");
+    println!("cargo:rerun-if-env-changed=COIL_TEST_WINDOWS_BYTES");
     println!("cargo:rerun-if-changed=bootstrap_native.rs");
     println!("cargo:rerun-if-changed=bootstrap_wasm.rs");
     println!("cargo:rerun-if-changed=../coil-wasm/src/enc.rs");
@@ -210,7 +215,7 @@ fn main() {
                 .expect("compile bootstrap slab");
             let bodies = native_mir::take_native_capture();
             let target = std::env::var("TARGET").unwrap();
-            let bytes = bootstrap_bytes::supported(&target).then(bootstrap_bytes::compile);
+            let bytes = bootstrap_bytes::platform(&target).map(|p| (p, bootstrap_bytes::compile(p)));
             let lifetime = common::supports_linked_lifetime(&target).then(bootstrap_lifetime::compile);
             (bodies, bytes, lifetime)
         })
@@ -255,10 +260,12 @@ fn main() {
         for (name, hook) in IO_REACTOR_HOOKS.into_iter().zip(io_reactor) {
             bootstrap_native::emit(&mut m, hook, &format!("io_reactor_{name}"));
         }
-        if let Some(bytes) = bytes {
-            bootstrap_bytes::emit(&mut m, &bytes);
+        if let Some((platform, bytes)) = bytes {
+            bootstrap_bytes::emit(&mut m, platform, &bytes);
             println!("cargo:rustc-cfg=coil_linked_system_bytes");
-            println!("cargo:rustc-cfg=coil_linked_system_pages");
+            if !matches!(platform, bootstrap_bytes::Platform::Windows) {
+                println!("cargo:rustc-cfg=coil_linked_system_pages");
+            }
         }
         if let Some(lifetime) = lifetime {
             bootstrap_lifetime::emit(&mut m, &lifetime);

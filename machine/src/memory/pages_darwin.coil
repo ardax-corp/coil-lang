@@ -1,0 +1,17 @@
+// MAP_PRIVATE | MAP_ANON on macOS.
+const PRIVATE_ANONYMOUS = 4098;
+
+extern "c" {
+    fn coil_darwin_release_pages(int addr, int len) -> int;
+}
+
+fn system_release(int addr, int len, int mask) -> int {
+    if addr == 0 || len <= 0 {
+        return 0;
+    }
+    // Darwin rounds advice to pages. Never include live neighbors.
+    if ((addr | len) & mask) != 0 {
+        return memset(addr, 0, len);
+    }
+    return coil_darwin_release_pages(addr, len);
+}

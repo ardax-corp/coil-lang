@@ -1,0 +1,42 @@
+// Private x64 process heap. No CRT or private heap may consume these
+// blocks. Flags 0 keep serialization and leave failed growth live.
+const MAX_BYTES = 9223372036854775800;
+
+extern "c" {
+    fn GetProcessHeap() -> int;
+    fn HeapAlloc(int heap, int flags, int size) -> int;
+    fn HeapReAlloc(int heap, int flags, int addr, int size) -> int;
+    fn HeapFree(int heap, int flags, int addr) -> int;
+}
+
+fn system_alloc(int size) -> int {
+    if size <= 0 || size > MAX_BYTES {
+        return 0;
+    }
+    let heap = GetProcessHeap();
+    if heap == 0 {
+        return 0;
+    }
+    return HeapAlloc(heap, 0, size);
+}
+
+fn system_resize(int addr, int old, int size) -> int {
+    if addr == 0 || old <= 0 || old > MAX_BYTES || size <= 0 || size > MAX_BYTES {
+        return 0;
+    }
+    let heap = GetProcessHeap();
+    if heap == 0 {
+        return 0;
+    }
+    return HeapReAlloc(heap, 0, addr, size);
+}
+
+fn system_free(int addr, int old) -> int {
+    if addr != 0 && old > 0 && old <= MAX_BYTES {
+        let heap = GetProcessHeap();
+        if heap != 0 {
+            let _ = HeapFree(heap, 0, addr);
+        }
+    }
+    return 0;
+}
