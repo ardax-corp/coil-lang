@@ -290,6 +290,110 @@ mod tests {
         assert_eq!(t.lent(), 0);
     }
 
+    /// Readiness for these handle numbers only.
+    struct ReadyFor(Vec<i64>);
+
+    impl crate::io_reactor::Poller for ReadyFor {
+        fn poll(&self, set: &[(WaitToken, crate::io_handle::WaitHandle, crate::io_reactor::Interest)], _: i32) -> Vec<usize> {
+            let ready: Vec<_> = self.0.iter().map(|&n| crate::io_handle::WaitHandle::from_raw_number(n).unwrap().key()).collect();
+            (0..set.len()).filter(|&i| ready.contains(&set[i].1.key())).collect()
+        }
+    }
+
+    /// A scheduler with `tasks` started child tasks, polling with `ready`.
+    fn runtime(tasks: u64, ready: Vec<i64>) -> crate::runtime::Runtime {
+        use crate::task::{Scheduler, TaskRec};
+        let mut rt = crate::runtime::Runtime::new();
+        let mut s = Scheduler::new();
+        s.reactor = crate::io_reactor::IoReactor::with_poller(Box::new(ReadyFor(ready)));
+        let scope = s.open_scope();
+        for id in 1..=tasks {
+            let mut rec = TaskRec::new(None, scope);
+            rec.started = true;
+            s.tasks.insert(id, rec);
+        }
+        rt.sched = Some(Box::new(s));
+        rt
+    }
+
+    /// Park task `id` on readable `handle` until `deadline`, as `io_wait`
+    /// and the driver's park do.
+    fn park_on(rt: &mut crate::runtime::Runtime, id: TaskId, handle: i64, deadline: Option<std::time::Instant>) -> WaitToken {
+        use crate::task::{Block, TaskState};
+        let s = rt.sched.as_mut().unwrap();
+        let h = crate::io_handle::WaitHandle::from_raw_number(handle).unwrap();
+        let token = s.reactor.register_wait(h, crate::io_reactor::Interest::Readable);
+        s.park_io(id, token, deadline, false);
+        let rec = s.tasks.get_mut(&id).unwrap();
+        rec.state = TaskState::Blocked;
+        rec.block = Some(Block::Io(token, Default::default()));
+        token
+    }
+
+    fn io_result(rt: &crate::runtime::Runtime, id: TaskId) -> Option<Result<(), crate::io::IoErrorTag>> {
+        match rt.sched.as_ref().unwrap().tasks[&id].wake {
+            Some(crate::task::Wake::Io(r, _)) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// park → wake → repark through the scheduler: the first wait's timer
+    /// and its token end nothing once the task waits again.
+    #[test]
+    fn a_reparked_task_is_not_woken_by_its_earlier_wait() {
+        use crate::task::{Block, TaskState, Wake};
+        let mut rt = runtime(1, vec![7]);
+        let soon = std::time::Instant::now() + std::time::Duration::from_millis(30);
+        let first = park_on(&mut rt, 1, 7, Some(soon));
+        assert!(rt.task_wait_events());
+        assert_eq!(io_result(&rt, 1), Some(Ok(())));
+        // The task runs, then parks again on a handle that stays idle.
+        let s = rt.sched.as_mut().unwrap();
+        s.run_queue.clear();
+        let rec = s.tasks.get_mut(&1).unwrap();
+        rec.state = TaskState::Running;
+        rec.wake = None;
+        let second = park_on(&mut rt, 1, 9, None);
+        assert_ne!(first, second);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        // The first wait's deadline has passed: readiness forgot its
+        // timer. Its token is stale.
+        let s = rt.sched.as_mut().unwrap();
+        assert!(s.expired_timers(std::time::Instant::now()).is_empty());
+        s.waker.post_closed(vec![first]);
+        assert!(!s.take_posted());
+        assert!(s.run_queue.is_empty());
+        assert_eq!(s.tasks[&1].block, Some(Block::Io(second, Default::default())));
+        assert!(s.tasks[&1].wake.is_none());
+        // Its own close ends it once.
+        let s = rt.sched.as_mut().unwrap();
+        s.waker.post_closed(vec![second, second]);
+        assert!(s.take_posted());
+        assert!(matches!(s.tasks[&1].wake, Some(Wake::Io(Err(crate::io::IoErrorTag::AlreadyClosed), _))));
+        assert_eq!(s.run_queue.len(), 1);
+    }
+
+    /// A cancel ends the parked wait: it leaves the reactor, its timer is
+    /// forgotten, and a readiness or close reported later wakes nothing.
+    #[test]
+    fn a_cancelled_wait_leaves_the_reactor_and_wakes_once() {
+        let mut rt = runtime(1, vec![7]);
+        let soon = std::time::Instant::now() + std::time::Duration::from_millis(5);
+        let token = park_on(&mut rt, 1, 7, Some(soon));
+        rt.task_request_cancel(1);
+        let s = rt.sched.as_mut().unwrap();
+        assert_eq!(s.run_queue.iter().copied().collect::<Vec<_>>(), [1]);
+        assert_eq!(s.tasks[&1].block, None);
+        assert!(s.io_waits.is_empty() && s.parks.live() == 0);
+        let seven = crate::io_handle::WaitHandle::from_raw_number(7).unwrap();
+        assert!(s.reactor.cancel_waits_for(seven).is_empty());
+        s.waker.post_closed(vec![token]);
+        assert!(!s.take_posted());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let s = rt.sched.as_mut().unwrap();
+        assert!(s.expired_timers(std::time::Instant::now()).is_empty(), "its timer was forgotten");
+    }
+
     /// The table grows past its first capacity and keeps every wait.
     #[test]
     fn the_table_grows_and_keeps_its_waits() {

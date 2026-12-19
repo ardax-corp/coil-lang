@@ -147,6 +147,9 @@ pub(crate) struct TaskRec {
     /// Lends this blocked task's counted homes or the WASI engine's
     /// tracing snapshot. No ownership or continuation pointer lives here.
     pub(crate) wait_published: bool,
+    /// `task::park` lent this task's roots for its I/O wait
+    /// ([`Scheduler::park_io`]); cleared when the wait ends.
+    pub(crate) park_lends: bool,
     /// Per task, never reused. Only a blocked publication authorizes a read.
     #[cfg(coil_linked_lifetime)]
     pub(crate) wait_stop: crate::lifetime::Stop,
@@ -163,7 +166,13 @@ pub(crate) struct TaskRec {
 
 impl TaskRec {
     pub(crate) fn publish_wait(&mut self, complete: bool) {
-        self.lend_blocked(complete, matches!(self.block, Some(Block::Cond(_))));
+        // An I/O wait lends only what `task::park` decided at park time.
+        let direct = match self.block {
+            Some(Block::Cond(_)) => true,
+            Some(Block::Io(..) | Block::IoRetry(_)) => self.park_lends,
+            _ => false,
+        };
+        self.lend_blocked(complete, direct);
     }
 
     // Counting still requires a condition home proof. Only WASI tracing
@@ -199,6 +208,7 @@ impl TaskRec {
         self.withdraw_wait();
         self.notified_wait = None;
         self.mir_wait = None;
+        self.park_lends = false;
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
         { self.below = None; }
         self.state = TaskState::Ready;
@@ -220,6 +230,7 @@ impl TaskRec {
             started: false,
             mir_wait: None,
             wait_published: false,
+            park_lends: false,
             #[cfg(coil_linked_lifetime)]
             wait_stop: Default::default(),
             notified_wait: None,
@@ -408,7 +419,11 @@ pub(crate) struct Scheduler {
     pub run_queue: VecDeque<TaskId>,
     /// `(deadline, seq, task)`: earliest first.
     pub timers: BinaryHeap<Reverse<(Instant, u64, TaskId)>>,
-    pub io_waits: HashMap<WaitToken, TaskId>,
+    /// The ticket of each parked I/O wait, by its reactor token: only an
+    /// index into `parks`, whose rows say which task owns the wait.
+    pub io_waits: HashMap<WaitToken, u64>,
+    /// `task::park`: the I/O waits tasks are parked on.
+    pub parks: crate::task_park::ParkTable,
     /// Tasks waiting in `task_cond_wait`, by condition.
     pub cond_waits: HashMap<CondId, Vec<TaskId>>,
     /// [`Block::Thread`] waits by key; other OS threads post keys to `waker`.
@@ -472,6 +487,7 @@ impl Scheduler {
             run_queue: VecDeque::new(),
             timers: BinaryHeap::new(),
             io_waits: HashMap::new(),
+            parks: Default::default(),
             cond_waits: HashMap::new(),
             thread_waits: HashMap::new(),
             waker: std::sync::Arc::new(TaskWaker::default()),
@@ -717,10 +733,19 @@ impl Scheduler {
     /// Wake the tasks whose thread waits were posted, and those whose IO
     /// wait a stream close ended. True when one was.
     pub(crate) fn take_posted(&mut self) -> bool {
-        let mut any = false;
+        let mut events = Vec::new();
+        let any = self.take_posted_into(&mut events);
+        self.settle_io(&events) | any
+    }
+
+    /// [`Self::take_posted`], leaving the closes in `events` for the
+    /// turn's [`Self::settle_io`]. True when a thread wait woke.
+    pub(crate) fn take_posted_into(&mut self, events: &mut Vec<(u64, crate::task_park::Event, WaitToken)>) -> bool {
+        use crate::task_park::Event;
         for token in self.waker.take_closed() {
-            any |= self.end_io_wait(token, Err(crate::io::IoErrorTag::AlreadyClosed));
+            events.extend(self.io_event(token, Event::Closed));
         }
+        let mut any = false;
         for key in self.waker.take() {
             if let Some(id) = self.thread_waits.remove(&key)
                 && self.tasks.get(&id).is_some_and(|r| r.block == Some(Block::Thread(key)))
@@ -732,36 +757,86 @@ impl Scheduler {
         any
     }
 
-    /// End the IO wait `token` with `result` and make its task ready.
-    ///
-    /// `io_waits` is the one record of which task owns a wait: a token it
-    /// no longer holds (the wait was cancelled, timed out or already
-    /// delivered) wakes nobody, and the owner must still be parked on that
-    /// very token. The reactor decides readiness; this decides who runs.
-    /// True when a task woke.
-    pub(crate) fn end_io_wait(&mut self, token: WaitToken, result: Result<(), crate::io::IoErrorTag>) -> bool {
-        let Some(id) = self.io_waits.remove(&token) else {
-            return false;
-        };
-        let wake = match self.tasks.get(&id).and_then(|r| r.block) {
-            Some(Block::Io(t, layout)) if t == token => Wake::Io(result, layout),
-            // The native runs again and sees the stream's state itself.
-            Some(Block::IoRetry(t)) if t == token => Wake::Retry,
-            other => {
-                debug_assert!(false, "io wait {token:?} is held for task {id}, which waits on {other:?}");
-                return false;
+    /// Park the current task `task` on the I/O wait `token` (registered
+    /// with [`Self::reactor`]), until `deadline` if any. `retry`: the host
+    /// call runs again on the wake ([`Block::IoRetry`]). `task::park`
+    /// records the owner and decides whether the task's roots are lent.
+    pub(crate) fn park_io(&mut self, task: TaskId, token: WaitToken, deadline: Option<Instant>, retry: bool) {
+        use crate::task_park::{FACT_HOST_CALL, FACT_RETRY, FACT_TIMER};
+        // An I/O wait parks inside its host call; the frames' map is not
+        // known here, so `COMPLETE` is not claimed.
+        let mut facts = FACT_HOST_CALL;
+        if deadline.is_some() {
+            facts |= FACT_TIMER;
+        }
+        if retry {
+            facts |= FACT_RETRY;
+        }
+        let (ticket, lends) = self.parks.park(task, token, facts);
+        self.io_waits.insert(token, ticket);
+        if let Some(rec) = self.tasks.get_mut(&task) {
+            rec.park_lends = lends;
+        }
+        if let Some(d) = deadline {
+            self.add_timer(task, d);
+        }
+    }
+
+    /// The `task::park` event for the parked I/O wait `token`, if a task
+    /// still holds it.
+    pub(crate) fn io_event(&self, token: WaitToken, event: crate::task_park::Event) -> Option<(u64, crate::task_park::Event, WaitToken)> {
+        self.io_waits.get(&token).map(|&ticket| (ticket, event, token))
+    }
+
+    /// Settle one turn's I/O wait `events` (`task::park` decides which
+    /// end which waits, and in what order), and do what it says: disarm,
+    /// forget the timer, withdraw lent roots, wake. A cancel only cleans
+    /// up (the cancel itself readies the task). True when a task woke.
+    pub(crate) fn settle_io(&mut self, events: &[(u64, crate::task_park::Event, WaitToken)]) -> bool {
+        use crate::task_park::Event;
+        let mut woke = false;
+        for e in self.parks.settle(events) {
+            self.io_waits.remove(&e.token);
+            if e.disarm {
+                self.reactor.cancel_wait(e.token);
             }
-        };
-        self.make_ready(id, wake);
-        true
+            let Some(rec) = self.tasks.get_mut(&e.task) else { continue };
+            if e.retire {
+                rec.withdraw_wait();
+            }
+            rec.park_lends = false;
+            if e.clear_timer {
+                rec.timer_seq = None;
+            }
+            let result = match e.event {
+                Event::Cancel => continue,
+                Event::Ready => Ok(()),
+                Event::Closed => Err(crate::io::IoErrorTag::AlreadyClosed),
+                Event::Timeout => Err(crate::io::IoErrorTag::TimedOut),
+            };
+            let wake = match rec.block {
+                // The native runs again and sees the stream's state itself.
+                Some(Block::IoRetry(t)) if t == e.token && e.run_again => Wake::Retry,
+                Some(Block::Io(t, layout)) if t == e.token && !e.run_again => Wake::Io(result, layout),
+                other => {
+                    debug_assert!(false, "io wait {:?} is held for task {}, which waits on {other:?}", e.token, e.task);
+                    continue;
+                }
+            };
+            self.make_ready(e.task, wake);
+            woke = true;
+        }
+        // The index and the table name the same waits.
+        debug_assert_eq!(self.parks.live() as usize, self.io_waits.len());
+        woke
     }
 
     /// Forget the wait behind `block` (the task is cancelled or its timer fired).
     pub(crate) fn drop_wait(&mut self, id: TaskId, block: Option<Block>) {
         match block {
             Some(Block::Io(token, _) | Block::IoRetry(token)) => {
-                self.io_waits.remove(&token);
-                self.reactor.cancel_wait(token);
+                let cancel = self.io_event(token, crate::task_park::Event::Cancel);
+                self.settle_io(cancel.as_slice());
             }
             Some(Block::Cond(cond)) => {
                 if let Some(w) = self.cond_waits.get_mut(&cond) {
@@ -1226,11 +1301,14 @@ impl crate::runtime::Runtime {
             timeout = Some(timeout.map_or(THREAD_SLICE, |t| t.min(THREAD_SLICE)));
             self.reactor.help_local_once();
         }
+        // This turn's I/O events: `task::park` settles them together, so
+        // readiness that comes with a deadline wins over the timeout.
+        let mut events = Vec::new();
         if has_io {
             reactor.wait_any(timeout);
             let s = self.sched.as_mut().expect("scheduler");
             for token in reactor.take_ready() {
-                s.end_io_wait(token, Ok(()));
+                events.extend(s.io_event(token, crate::task_park::Event::Ready));
             }
         } else if has_thread {
             // The thread a task waits for may be a job queued on this very
@@ -1242,22 +1320,20 @@ impl crate::runtime::Runtime {
             std::thread::sleep(t);
         }
         let s = self.sched.as_mut().expect("scheduler");
-        s.take_posted();
+        s.take_posted_into(&mut events);
+        let mut slept = Vec::new();
         for (id, block) in s.expired_timers(std::time::Instant::now()) {
             match block {
-                Some(Block::Io(_, layout)) => {
-                    s.drop_wait(id, block);
-                    let err = Err(crate::io::IoErrorTag::TimedOut);
-                    s.make_ready(id, Wake::Io(err, layout));
+                Some(Block::Io(token, _) | Block::IoRetry(token)) => {
+                    events.extend(s.io_event(token, crate::task_park::Event::Timeout));
                 }
-                Some(Block::IoRetry(_)) => {
-                    // The native runs again and reports the timeout itself.
-                    s.drop_wait(id, block);
-                    s.make_ready(id, Wake::Retry);
-                }
-                Some(Block::Sleep) => s.make_ready(id, Wake::Unit),
+                Some(Block::Sleep) => slept.push(id),
                 _ => {}
             }
+        }
+        s.settle_io(&events);
+        for id in slept {
+            s.make_ready(id, Wake::Unit);
         }
         true
     }
@@ -1656,7 +1732,7 @@ mod tests {
         let handle = crate::io_handle::WaitHandle::from_raw_number(7).expect("descriptor");
         let park = |s: &mut Scheduler, id: TaskId| {
             let token = s.reactor.register_wait(handle, Interest::Readable);
-            s.io_waits.insert(token, id);
+            s.park_io(id, token, None, false);
             let rec = s.tasks.get_mut(&id).unwrap();
             rec.started = true;
             rec.state = TaskState::Blocked;
@@ -1678,6 +1754,7 @@ mod tests {
         assert!(s.take_posted());
         assert!(matches!(s.tasks[&a].wake, Some(Wake::Io(Err(IoErrorTag::AlreadyClosed), _))));
         assert!(s.io_waits.is_empty());
+        assert_eq!(s.parks.live(), 0);
         s.waker.post_closed(vec![fresh]);
         assert!(!s.take_posted(), "delivered once");
         assert_eq!(s.run_queue.iter().filter(|t| **t == a).count(), 1);
