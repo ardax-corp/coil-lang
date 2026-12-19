@@ -90,9 +90,51 @@ fn thread_wait_policy() {
     std::fs::write(out.join("thread_wait_policy.bin"), table).unwrap();
 }
 
+// The thread handle lifecycle (src/thread/handle.coil), one row per
+// `EVENT * 6 + STATE * 2 + PARK` (events join, detach, claim; states
+// open, joined, detached) as `[NEXT, REPLY]`, and whether a submitted job
+// finds a worker free (src/thread/submit.coil), one row per
+// `POOL << 2 | STARTED << 1 | FREE` (src/thread_handle.rs).
+fn thread_handle_tables() {
+    println!("cargo:rerun-if-changed=src/thread/handle.coil");
+    println!("cargo:rerun-if-changed=src/thread/submit.coil");
+    let src = include_str!("src/thread/handle.coil");
+    let mut table = Vec::with_capacity(36);
+    for event in 0..3i64 {
+        for state in 0..3i64 {
+            for park in 0..2i64 {
+                let facts = [
+                    ("JOIN", i64::from(event == 0)),
+                    ("DETACH", i64::from(event == 1)),
+                    ("CLAIM", i64::from(event == 2)),
+                    ("JOINED", i64::from(state == 1)),
+                    ("DETACHED", i64::from(state == 2)),
+                    ("PARK", park),
+                ];
+                for (output, range) in [("NEXT", 0..=2), ("REPLY", 0..=4)] {
+                    let v = compiler::bootstrap_int_constant(src, &facts, output)
+                        .unwrap_or_else(|| panic!("fold thread handle {output}"));
+                    assert!(range.contains(&v), "thread handle {output} = {v} for {facts:?}");
+                    table.push(v as u8);
+                }
+            }
+        }
+    }
+    let room_src = include_str!("src/thread/submit.coil");
+    for input in 0..8i64 {
+        let facts = [("POOL", input >> 2), ("STARTED", (input >> 1) & 1), ("FREE", input & 1)];
+        let v = compiler::bootstrap_int_constant(room_src, &facts, "ROOM").expect("fold thread submit ROOM");
+        assert!((0..=1).contains(&v), "thread submit ROOM = {v} for {facts:?}");
+        table.push(v as u8);
+    }
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("thread_handle.bin"), table).unwrap();
+}
+
 fn main() {
     scope_candidate();
     thread_wait_policy();
+    thread_handle_tables();
     println!("cargo:rerun-if-changed=src/memory/counting/container_limits.coil");
     let limits = include_str!("src/memory/counting/container_limits.coil");
     let load = compiler::bootstrap_int_constant(limits, &[], "MAP_LOAD_SHIFT")
