@@ -1,0 +1,180 @@
+// @needs sockets
+// A task parked on an I/O wait with a deadline (`task::park`,
+// machine/src/task/park.coil): each wait ends once, by its readiness, its
+// timeout, a close or a cancel, and a task that parks again is woken only
+// by its new wait, never by the deadline of an earlier one. What the
+// parked task's frames hold stays live while it waits.
+use tests::assert;
+use gc::collect;
+use io::close;
+use io::read;
+use io::wait_fd;
+use io::write;
+use io::IoError;
+use io::net::tcp::connect;
+use io::net::tcp::listen;
+use io::net::tcp::local_addr;
+use io::sync::accept_wait;
+use string::{format, to_bytes};
+use task::{scope, Scope, sleep, TaskError};
+
+fn connected_pair() -> Result<(Stream, Stream, Stream), IoError> {
+    let listener = listen("127.0.0.1", 0)?;
+    let addr = local_addr(listener)?;
+    let client = connect("127.0.0.1", addr[1])?;
+    let server = accept_wait(listener)?;
+    return Result::Ok((client, server, listener));
+}
+
+fn must<T>(Result<T, IoError> r) -> T {
+    return match r {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic "io",
+    };
+}
+
+// 0 ready, 1 AlreadyClosed, 3 TimedOut, 2 another error.
+fn outcome(Result<unit, IoError> r) -> int {
+    return match r {
+        Result::Ok(_) => 0,
+        Result::Err(IoError::AlreadyClosed) => 1,
+        Result::Err(IoError::TimedOut) => 3,
+        Result::Err(_) => 2,
+    };
+}
+
+fn read_one(Stream s) -> int {
+    let z: byte = 0;
+    let buf = Vec::from([z, z]);
+    return match must(read(s, buf)) {
+        Option::Some(n) => n,
+        Option::None => -1,
+    };
+}
+
+test("a wait times out, wakes on input, and parks again past its old deadline") {
+    let pair = connected_pair()?;
+    let (client, server, listener) = (pair[0], pair[1], pair[2]);
+    let fd = server.fd()?;
+    let got = scope(fn (Scope sc) use (fd, client, server) {
+        let w = sc.spawn(fn () use (fd, server) {
+            // Nothing is written yet: the deadline ends it.
+            let first = outcome(wait_fd(fd, 20));
+            // Input comes long before this deadline.
+            let second = outcome(wait_fd(fd, 120));
+            let n = read_one(server);
+            // Parks again; the second wait's deadline passes meanwhile and
+            // must not end this one. Input comes after it.
+            let third = outcome(wait_fd(fd, 5000));
+            first * 1000 + second * 100 + third * 10 + n
+        });
+        sc.spawn(fn () use (client) {
+            sleep(50);
+            must(write(client, to_bytes("x")));
+            sleep(250);
+            must(write(client, to_bytes("y")));
+            0
+        });
+        w.join().unwrap_or(-1)
+    });
+    assert!(got == Result::Ok(3001));
+    close(client)?;
+    close(server)?;
+    close(listener)?;
+}
+
+test("a cancelled wait wakes once, and its deadline ends no later wait") {
+    let pair = connected_pair()?;
+    let (client, server, listener) = (pair[0], pair[1], pair[2]);
+    let fd = server.fd()?;
+    let got = scope(fn (Scope sc) use (fd, client) {
+        let w = sc.spawn(fn () use (fd) => outcome(wait_fd(fd, 60)));
+        sleep(10);
+        w.cancel();
+        let cancelled = match w.join() {
+            Result::Err(TaskError::Cancelled) => 1,
+            default => 0,
+        };
+        // Parks on the same descriptor while the cancelled wait's deadline
+        // passes; input comes after it.
+        let again = sc.spawn(fn () use (fd) => outcome(wait_fd(fd, 5000)));
+        sc.spawn(fn () use (client) {
+            sleep(150);
+            must(write(client, to_bytes("z")));
+            0
+        });
+        cancelled * 10 + again.join().unwrap_or(5)
+    });
+    assert!(got == Result::Ok(10));
+    close(client)?;
+    close(server)?;
+    close(listener)?;
+}
+
+test("a close ends a wait with a deadline once, before the deadline") {
+    let pair = connected_pair()?;
+    let (client, server, listener) = (pair[0], pair[1], pair[2]);
+    let fd = server.fd()?;
+    let got = scope(fn (Scope sc) use (fd, server) {
+        // Its deadline would end it with TimedOut; the close comes first.
+        let w = sc.spawn(fn () use (fd) => outcome(wait_fd(fd, 300)));
+        sc.spawn(fn () use (server) {
+            sleep(20);
+            must(close(server));
+            0
+        });
+        w.join().unwrap_or(5)
+    });
+    assert!(got == Result::Ok(1));
+    close(client)?;
+    close(listener)?;
+}
+
+class Held {
+    pub items: Vec<string>,
+    pub sum: int,
+}
+
+#[inline(never)]
+fn hold_across_wait(int fd) -> int {
+    let h = new Held(Vec::new(), 0);
+    let i = 0;
+    while i < 50 {
+        h.items.push(format("item %v", i));
+        h.sum += i;
+        i += 1;
+    }
+    let r = outcome(wait_fd(fd, 5000));
+    let last = if h.items[49] == "item 49" {
+        1
+    } else {
+        0
+    };
+    return r * 100000 + h.sum * 100 + h.items.len() + last * 1000000;
+}
+
+test("what a parked task's frames hold stays live across collections") {
+    let pair = connected_pair()?;
+    let (client, server, listener) = (pair[0], pair[1], pair[2]);
+    let fd = server.fd()?;
+    let got = scope(fn (Scope sc) use (fd, client) {
+        let w = sc.spawn(fn () use (fd) => hold_across_wait(fd));
+        sleep(10);
+        collect();
+        // Fresh allocations may take any slot a collection wrongly freed.
+        let junk: Vec<string> = Vec::new();
+        let i = 0;
+        while i < 500 {
+            junk.push(format("junk %v", i));
+            i += 1;
+        }
+        collect();
+        must(write(client, to_bytes("w")));
+        w.join().unwrap_or(-1) + junk.len() * 0
+    });
+    // Woke ready (0), sum 1225, 50 items, the last one intact.
+    assert!(got == Result::Ok(1122550));
+    close(client)?;
+    close(server)?;
+    close(listener)?;
+}

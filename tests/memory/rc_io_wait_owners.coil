@@ -1,0 +1,137 @@
+// @skip memory-arena Checks Counting finalizer timing.
+// @skip memory-gc Checks Counting finalizer timing.
+// @needs sockets
+// A task parked on an I/O wait with a deadline (`task::park`) keeps what
+// its frames own through collections while it waits, whichever way the
+// wait ends: readiness, its timeout, or a cancel. Once the task has run
+// its defers, each owner is released exactly once.
+use gc::collect;
+use io::close;
+use io::wait_fd;
+use io::write;
+use io::IoError;
+use io::net::tcp::connect;
+use io::net::tcp::listen;
+use io::net::tcp::local_addr;
+use io::sync::accept_wait;
+use string::to_bytes;
+use task::{scope, Scope, sleep, TaskError};
+use tests::assert;
+
+static let drops: int = 0;
+
+static let ids: int = 0;
+
+static let entered: int = 0;
+
+static let unwound: int = 0;
+
+class Guard {
+    pub id: int,
+}
+
+impl Guard {
+    fn drop() {
+        drops += 1;
+        ids += self.id;
+    }
+}
+
+// 0 ready, 3 TimedOut, 2 another error.
+fn outcome(Result<unit, IoError> r) -> int {
+    return match r {
+        Result::Ok(_) => 0,
+        Result::Err(IoError::TimedOut) => 3,
+        Result::Err(_) => 2,
+    };
+}
+
+#[inline(never)]
+fn receive(int fd, int ms) -> int {
+    let inner = new Guard(1);
+    defer use (inner) {
+        unwound = 10 * unwound + inner.id;
+    }
+    entered += 1;
+    return outcome(wait_fd(fd, ms)) * 10 + inner.id;
+}
+
+#[inline(never)]
+fn nested(int fd, int ms) -> int {
+    let outer = new Guard(2);
+    defer use (outer) {
+        unwound = 10 * unwound + outer.id;
+    }
+    return receive(fd, ms) * 10 + outer.id;
+}
+
+// `how`: 0 input arrives, 1 the deadline passes, 2 the task is cancelled.
+fn exercise(int how) -> bool {
+    ids = 0;
+    entered = 0;
+    drops = 0;
+    unwound = 0;
+    let listener = match listen("127.0.0.1", 0) {
+        Result::Ok(l) => l,
+        Result::Err(_) => panic "listen",
+    };
+    let port = match local_addr(listener) {
+        Result::Ok(a) => a[1],
+        Result::Err(_) => panic "addr",
+    };
+    let client = match connect("127.0.0.1", port) {
+        Result::Ok(c) => c,
+        Result::Err(_) => panic "connect",
+    };
+    let server = match accept_wait(listener) {
+        Result::Ok(s) => s,
+        Result::Err(_) => panic "accept",
+    };
+    let fd = match server.fd() {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => panic "fd",
+    };
+    let ms = if how == 1 {
+        60
+    } else {
+        5000
+    };
+    let result = scope(fn (Scope s) use (fd, ms, how, client) {
+        let t = s.spawn(fn () use (fd, ms) => nested(fd, ms));
+        sleep(10);
+        collect();
+        let blocked = entered == 1 && drops == 0 && unwound == 0;
+        if how == 0 {
+            let _ = write(client, to_bytes("x"));
+        }
+        if how == 2 {
+            t.cancel();
+        }
+        collect();
+        let woken = drops == 0 && unwound == 0;
+        let joined = match t.join() {
+            Result::Ok(n) => how == 0 && n == 12 || how == 1 && n == 312,
+            Result::Err(TaskError::Cancelled) => how == 2,
+            default => false,
+        };
+        blocked && woken && joined
+    });
+    collect();
+    collect();
+    let _ = close(client);
+    let _ = close(server);
+    let _ = close(listener);
+    return result == Result::Ok(true) && unwound == 12 && drops == 2 && ids == 3;
+}
+
+test("parked I/O task owners survive collection until input wakes it") {
+    assert!(exercise(0));
+}
+
+test("parked I/O task owners survive collection until its deadline") {
+    assert!(exercise(1));
+}
+
+test("parked I/O task owners reach cancellation cleanup once in stack order") {
+    assert!(exercise(2));
+}

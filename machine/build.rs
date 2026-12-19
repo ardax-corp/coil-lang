@@ -16,6 +16,11 @@ fn bootstrap_hooks() -> impl Iterator<Item = &'static str> {
 // emitted as `coil_bootstrap_io_reactor_<name>`.
 const IO_REACTOR_HOOKS: [&str; 7] = ["register", "poll_set", "observe", "disarm", "close_handle", "take_ready", "take_token"];
 
+// `task::park` (src/task/park.coil): who owns a task parked on an I/O
+// wait, its roots, and which wake ends it, emitted as
+// `coil_bootstrap_task_park_<name>`.
+const TASK_PARK_HOOKS: [&str; 2] = ["park_wait", "settle_waits"];
+
 // Each planner's name in the build input and its `coil_bootstrap_` symbol.
 const PRIVATE_PLANS: [(&str, &str); 9] = [
     ("chunk_transition", "rc_chunk_transition"),
@@ -189,6 +194,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/memory/string_storage.coil");
     println!("cargo:rerun-if-changed=src/thread/startup.coil");
     println!("cargo:rerun-if-changed=src/io/reactor.coil");
+    println!("cargo:rerun-if-changed=src/task/park.coil");
     let (bodies, bytes, lifetime) = std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(|| {
@@ -210,7 +216,8 @@ fn main() {
                     include_str!("src/memory/slab/lifecycle.coil"), "\n",
                     include_str!("src/memory/string_storage.coil"), "\n",
                     include_str!("src/thread/startup.coil"), "\n",
-                    include_str!("src/io/reactor.coil")
+                    include_str!("src/io/reactor.coil"), "\n",
+                    include_str!("src/task/park.coil")
                 ))
                 .expect("compile bootstrap slab");
             let bodies = native_mir::take_native_capture();
@@ -246,9 +253,16 @@ fn main() {
         assert_eq!(f.mir.params.len(), 2);
         &f.mir
     });
+    let task_park = TASK_PARK_HOOKS.map(|name| {
+        let f = bodies.iter().find(|b| b.name == name)
+            .unwrap_or_else(|| panic!("missing task::park hook {name}"));
+        assert_eq!(f.mir.params.len(), 2);
+        &f.mir
+    });
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     if std::env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "wasm32" {
-        bootstrap_wasm::emit(&hooks, &plans, &io_reactor, &out);
+        let runtime: Vec<_> = io_reactor.iter().chain(&task_park).copied().collect();
+        bootstrap_wasm::emit(&hooks, &plans, &runtime, &out);
     } else {
         let mut m = bootstrap_native::module(&std::env::var("TARGET").unwrap());
         for f in hooks {
@@ -259,6 +273,9 @@ fn main() {
         }
         for (name, hook) in IO_REACTOR_HOOKS.into_iter().zip(io_reactor) {
             bootstrap_native::emit(&mut m, hook, &format!("io_reactor_{name}"));
+        }
+        for (name, hook) in TASK_PARK_HOOKS.into_iter().zip(task_park) {
+            bootstrap_native::emit(&mut m, hook, &format!("task_park_{name}"));
         }
         if let Some((platform, bytes)) = bytes {
             bootstrap_bytes::emit(&mut m, platform, &bytes);

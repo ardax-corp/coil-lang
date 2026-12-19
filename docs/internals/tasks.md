@@ -104,6 +104,8 @@ blocks the thread, also inside a generator.
   `IoReactor` (pool workers running test cases share the runtime's reactor, so
   tasks must not take each other's tokens). With nothing ready, the scheduler
   blocks in `wait_any` until a handle is ready or the next timer is due.
+  Which task owns an I/O wait and which of readiness, close, timeout or
+  cancel ends it is Coil's ([task-park.md](task-park.md)).
 - Zero cost when unused: the scheduler exists only while a scope is open, and
   a suspension point with no other task blocks in place (IO and sleep block
   the thread, a join of a finished task returns at once).

@@ -356,15 +356,13 @@ impl Runtime {
     }
 
     /// Register the current task's wait for `req`'s readiness (and its
-    /// timeout); returns the token.
-    pub(crate) fn io_wait(&mut self, req: &crate::io::IoParkRequest) -> crate::io_reactor::WaitToken {
+    /// timeout) and park it there (`task::park`); returns the token.
+    /// `retry`: the host call runs again on the wake.
+    pub(crate) fn io_wait(&mut self, req: &crate::io::IoParkRequest, retry: bool) -> crate::io_reactor::WaitToken {
         let s = self.sched.as_mut().expect("tasks_can_switch");
         let token = s.reactor.register_wait(req.handle, req.interest);
         let current = s.current;
-        s.io_waits.insert(token, current);
-        if let Some(t) = req.timeout {
-            s.add_timer(current, std::time::Instant::now() + t);
-        }
+        s.park_io(current, token, req.timeout.map(|t| std::time::Instant::now() + t), retry);
         token
     }
 }
@@ -441,7 +439,7 @@ pub(crate) fn invoke_ordinary<H: HostEnv>(h: &mut H, ctx: *mut crate::native::Na
             Ok(None) if park_tasks && crate::task::io_retry_parked() => {
                 // A connect in progress: runs again on readiness.
                 let req = crate::task::take_io_retry_park().expect("checked");
-                let token = h.rt().io_wait(&req);
+                let token = h.rt().io_wait(&req, true);
                 if h.park(ctx, Some(crate::task::Block::IoRetry(token)), false).is_none() {
                     return Some(Invoked::Unwound);
                 }
@@ -457,7 +455,7 @@ pub(crate) fn invoke_ordinary<H: HostEnv>(h: &mut H, ctx: *mut crate::native::Na
                     let v = crate::host_enum::with_host_enum_layout(layout, || crate::io::as_result_unit(&mut rt.heap, wait));
                     return Some(Invoked::Value(v.bits()));
                 }
-                let token = h.rt().io_wait(&req);
+                let token = h.rt().io_wait(&req, false);
                 return Some(match h.park(ctx, Some(crate::task::Block::Io(token, layout)), true) {
                     Some(v) => Invoked::Value(v.bits()),
                     None => Invoked::Unwound,
