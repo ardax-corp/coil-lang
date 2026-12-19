@@ -304,7 +304,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         // The lifetime record extends a private linked call site only.
         // Archives and reusable images still carry no such certificate.
         plan.active_records = entry.main && entry.exports.is_empty()
-            && isa.triple().to_string() == "x86_64-unknown-linux-gnu";
+            && common::supports_linked_lifetime(&isa.triple().to_string());
         plan.wait_records = plan.active_records;
         let compile_isa = isa.clone();
         let builder = cranelift_object::ObjectBuilder::new(isa, "coil_aot", default_libcall_names()).map_err(|e| e.to_string())?;

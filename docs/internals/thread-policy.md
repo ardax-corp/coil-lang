@@ -26,21 +26,46 @@ nothing queued fails (`JoinFailed`, or `Disconnected` for `recv`) instead
 of hanging. With workers a wait hands queued jobs to a spare thread and
 sleeps a slice.
 
+## The worker plan
+
+`machine/src/thread/startup.coil` (`worker_plan`) decides whether the
+runtime starts worker threads and how many. A count is an unbounded number,
+so this one is not a folded table: `machine/build.rs` compiles it into the
+runtime's bootstrap object with the private planners
+(`coil_bootstrap_thread_worker_plan`, native and wasm32), and
+`machine/src/thread_startup.rs` packs the facts for it. The plan is fixed
+the first time a runtime reads it, or when the host sets its count.
+
+| Facts (in order) | Pool size | Workers start |
+|---|---|---|
+| the host called `coil_set_worker_threads(n)` before the first runtime | `n` clamped to 1..=512 | unless `n` is 0 |
+| else `COIL_MAX_WORKER_THREADS` parses as a count | clamped to 1..=512 (0 is 1) | yes |
+| else the machine's available parallelism | at least 2, at most 512; 8 when unknown | yes |
+| the target has no threads (wasm32 without atomics) | as above | never |
+
+A host set after a runtime has read the plan is refused
+(`coil_set_worker_threads` returns 0). Workers start on the first submitted
+job (`Reactor::ensure_started`), not with the runtime. `start` agrees with
+the wait table's `POOL` for the same facts (a unit test checks it).
+
 ## What stays in Rust
 
 - **Starting threads** (`machine/src/host_threads.rs`): the host's
   `ThreadStarter` or `std::thread`, the `Joiner`, and catching a panic
   before it reaches the host's frames. These are OS and FFI effects.
-- **The facts**: `TARGET_NO_THREADS` (a `cfg`) and the host's request
-  (`set_worker_threads`, an atomic set once).
+- **The facts**: `TARGET_NO_THREADS` (a `cfg`), the host's request
+  (`set_worker_threads`, set once), reading `COIL_MAX_WORKER_THREADS` and
+  `available_parallelism`, and the once-only fixing of the plan
+  (`OnceLock`), which is what refuses a late host setting.
 - **The effects of a decision**: running a job, the condvar sleep and its
   slice (`HELP_SLICE`), the result and channel locks.
 - **The CPU pool's own scheduling** (`machine/src/reactor.rs`): work
-  stealing, spinning, parking a joiner, spare threads and their cap. A join
+  stealing, spinning, parking a joiner, spare threads and their cap
+  (`ensure_started` only reads the worker plan). A join
   through a runtime's reactor (`Reactor::wait_join`) runs stolen jobs on the
   joining thread and fails when nothing is left only through
   `no_threads()`, which now reads `POOL`. Its own branches (`has_room`,
-  `ensure_started`, `help_off_stack`, `spin_for`, `park_join`) are the seam
+  `help_off_stack`, `spin_for`, `park_join`) are the seam
   for the scheduler slice: each is a `HELP` or `AFTER` decision that could
   read the table instead of `no_threads()`.
 
@@ -53,6 +78,14 @@ against its range when the table is built; `thread_policy`'s unit test
 checks the whole table against the Rust rules it replaced.
 
 ## Tests
+
+- `thread_startup` unit tests: the plan against the old Rust rules over a
+  grid of every fact, and `start` against `POOL`.
+- `tests/package_cli.rs` `*_takes_the_worker_count_by_precedence` (a
+  JIT-loaded `.ccoil` and an AOT library in a C host whose thread starter
+  counts the reactor workers it starts, under each setting) and
+  `*_runs_its_left_threads_at_free_without_workers` (a thread never joined
+  runs at `coil_runtime_free` on the host's thread).
 
 - `tests/tasks/thread_spawn_join_contract.coil`: the contract on the
   corpus (one worker with `coil test -j 1`, and wasm32, which has no

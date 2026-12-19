@@ -1,7 +1,7 @@
-// Private x86_64-unknown-linux-gnu bindings. The bootstrap linker narrows
+// Private Linux LP64 bindings. The bootstrap linker narrows
 // C int arguments and sign extends C int results. Addresses, size_t and
-// off_t are full words. Linux x86-64 uses 4 KiB base pages.
-const PAGE_MASK = 4095;
+// off_t are full words. The host caches the target libc page size and
+// passes its mask to protect and release. AArch64 can use 4, 16 or 64 KiB.
 
 const PROT_RW = 3;
 
@@ -10,6 +10,7 @@ const PRIVATE_ANONYMOUS = 34;
 const DONTNEED = 4;
 
 extern "c" {
+    fn getpagesize() -> int;
     fn mmap(int addr, int len, int prot, int flags, int fd, int offset) -> int;
     fn munmap(int addr, int len) -> int;
     fn mprotect(int addr, int len, int prot) -> int;
@@ -18,7 +19,7 @@ extern "c" {
 }
 
 fn system_page_size() -> int {
-    return 4096;
+    return getpagesize();
 }
 
 // The stock exchange transfers exclusive ownership before this call.
@@ -45,8 +46,8 @@ fn system_unmap(int addr, int len) -> int {
     return munmap(addr, len);
 }
 
-fn system_protect(int addr, int len, int access) -> int {
-    if addr == 0 || (addr & PAGE_MASK) != 0 || len <= 0 || access < 0 || access > 2 {
+fn system_protect(int addr, int len, int access, int mask) -> int {
+    if addr == 0 || (addr & mask) != 0 || len <= 0 || access < 0 || access > 2 {
         return 0;
     }
     let prot = access;
@@ -59,13 +60,13 @@ fn system_protect(int addr, int len, int access) -> int {
     return 0;
 }
 
-fn system_release(int addr, int len) -> int {
+fn system_release(int addr, int len, int mask) -> int {
     if addr == 0 || len <= 0 {
         return 0;
     }
     // Advice rounds up to whole pages. Preserve both neighbors for a
     // subrange and preserve the zero-fill guarantee if advice fails.
-    if ((addr | len) & PAGE_MASK) == 0 {
+    if ((addr | len) & mask) == 0 {
         if madvise(addr, len, DONTNEED) == 0 {
             return 0;
         }

@@ -142,8 +142,11 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      the embedding's chunk allocator moved there, and the slab maps its
      chunks through it. Windows maps with `VirtualAlloc`, as the slab's
      chunks now do too (they were `alloc_zeroed`).
-   - On `x86_64-unknown-linux-gnu`, the private bootstrap object links
-     `machine/src/memory/pages_linux_x86_64.coil` for system pages. It takes
+   - On Linux x86-64 and AArch64 with glibc or musl (LP64), the private
+     bootstrap object links `machine/src/memory/bytes_linux64.coil` and
+     `machine/src/memory/pages_linux64.coil`. It reads the target page
+     size from libc. The runtime caches it and passes the alignment mask
+     to protection and release, including for 16 and 64 KiB pages. It takes
      a block from the stock exchange or a miss, clears dirty blocks, reuses
      clean directory levels without faulting them in and calls libc for
      fresh mappings, protection, discard and unmap. Partial releases or
@@ -392,7 +395,7 @@ Estimate: 7: 4-6 d, 8: 6-9 d, 9: 8-12 d, 10: 8-12 d, 11: 2-3 d, 12: 6-9 d,
       edges, retained cycles, resurrection, allocation pressure and the
       depth boundary. Compare the classifications in debug builds.
 
-The [Linux x86-64 GNU AOT lifetime driver](memory.md#linux-x86-64-gnu-aot-lifetime-driver)
+The [Linux AOT lifetime driver](memory.md#linux-aot-lifetime-driver)
 uses the linked Coil bootstrap for typed frame capture, suspension
 generations, finalizer claims and cleanup sequencing. Runtime services
 still supply scheduler and heap facts, execute callbacks and perform

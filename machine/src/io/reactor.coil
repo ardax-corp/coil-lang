@@ -7,10 +7,16 @@
 //
 // Table, in words: a header [next sequence, live rows, ready count, row
 // capacity, free list head, rows used], `capacity` rows [token, handle
-// key, interest, state], then the ready order, `capacity` tokens. A row's
-// state is 0 free, 1 armed (polled), 2 ready (reported, not yet
-// delivered). A free row's key word links the next free row (row + 1, 0
-// ends the list). Words are 8 bytes, the header 48, rows 32.
+// key, interest, state], the ready order (`capacity` tokens), then the
+// armed list: its count and `capacity` row indices. A row's state is 0
+// free, 2 ready (reported, not yet delivered), or armed (polled): 1 with
+// its place in the armed list above the low two bits. A free row's key
+// word links the next free row (row + 1, 0 ends the list). Words are 8
+// bytes, the header 48, rows 32.
+//
+// The armed list keeps every armed row in a dense array, so polling, and
+// closing a handle, cost the live waits, not the most rows ever used: a
+// table grown by a burst of waits stays cheap once they are gone.
 //
 // A token is its sequence number above its row: (sequence << 20) | row.
 // Sequences only grow, so a token is never issued twice, and its row is
@@ -48,28 +54,31 @@ fn register(int table, int request) -> int {
     store64(row, token);
     store64(wrapping_add(row, 8), load64(request));
     store64(wrapping_add(row, 16), load64(wrapping_add(request, 8)));
-    store64(wrapping_add(row, 24), 1);
+    let armed = wrapping_add(wrapping_add(table, 48), wrapping_add(capacity << 5, capacity << 3));
+    let place = load64(armed);
+    store64(wrapping_add(armed, wrapping_add(place, 1) << 3), index);
+    store64(armed, wrapping_add(place, 1));
+    store64(wrapping_add(row, 24), (place << 2) | 1);
     store64(wrapping_add(table, 8), wrapping_add(load64(wrapping_add(table, 8)), 1));
     return token;
 }
 
-// What to poll: [token, handle key, interest] for each armed row, in row
-// order. A ready row is not polled again. Returns the count.
+// What to poll: [token, handle key, interest] for each armed row, in armed
+// list order. A ready row is not polled again. Returns the count.
 #[no_alloc]
 fn poll_set(int table, int out) -> int {
-    let used = load64(wrapping_add(table, 40));
-    let row = wrapping_add(table, 48);
-    let n = 0;
+    let capacity = load64(wrapping_add(table, 24));
+    let rows = wrapping_add(table, 48);
+    let armed = wrapping_add(rows, wrapping_add(capacity << 5, capacity << 3));
+    let n = load64(armed);
     let i = 0;
-    while i < used {
-        if load64(wrapping_add(row, 24)) == 1 {
-            store64(out, load64(row));
-            store64(wrapping_add(out, 8), load64(wrapping_add(row, 8)));
-            store64(wrapping_add(out, 16), load64(wrapping_add(row, 16)));
-            out = wrapping_add(out, 24);
-            n = wrapping_add(n, 1);
-        }
-        row = wrapping_add(row, 32);
+    while i < n {
+        let index = load64(wrapping_add(armed, wrapping_add(i, 1) << 3));
+        let row = wrapping_add(rows, index << 5);
+        store64(out, load64(row));
+        store64(wrapping_add(out, 8), load64(wrapping_add(row, 8)));
+        store64(wrapping_add(out, 16), load64(wrapping_add(row, 16)));
+        out = wrapping_add(out, 24);
         i = wrapping_add(i, 1);
     }
     return n;
@@ -84,7 +93,9 @@ fn poll_set(int table, int out) -> int {
 fn observe(int table, int fired) -> int {
     let used = load64(wrapping_add(table, 40));
     let capacity = load64(wrapping_add(table, 24));
-    let order = wrapping_add(wrapping_add(table, 48), capacity << 5);
+    let rows = wrapping_add(table, 48);
+    let order = wrapping_add(rows, capacity << 5);
+    let armed = wrapping_add(order, capacity << 3);
     let count = load64(fired);
     let report = wrapping_add(fired, 8);
     let n = 0;
@@ -92,10 +103,18 @@ fn observe(int table, int fired) -> int {
         let token = load64(report);
         let index = token & ROW_MASK;
         if index < used {
-            let row = wrapping_add(wrapping_add(table, 48), index << 5);
+            let row = wrapping_add(rows, index << 5);
+            let state = load64(wrapping_add(row, 24));
             if load64(row) == token &&
-               load64(wrapping_add(row, 24)) == 1 &&
+               (state & 3) == 1 &&
                load64(wrapping_add(row, 8)) == load64(wrapping_add(report, 8)) {
+                // Leave the armed list: its last entry takes this place.
+                let place = state >> 2;
+                let last = wrapping_sub(load64(armed), 1);
+                let moved = load64(wrapping_add(armed, wrapping_add(last, 1) << 3));
+                store64(wrapping_add(armed, wrapping_add(place, 1) << 3), moved);
+                store64(wrapping_add(wrapping_add(rows, moved << 5), 24), (place << 2) | 1);
+                store64(armed, last);
                 store64(wrapping_add(row, 24), 2);
                 let ready = load64(wrapping_add(table, 16));
                 store64(wrapping_add(order, ready << 3), token);
@@ -119,14 +138,16 @@ fn disarm(int table, int token) -> int {
     if index >= used {
         return 0;
     }
-    let row = wrapping_add(wrapping_add(table, 48), index << 5);
+    let capacity = load64(wrapping_add(table, 24));
+    let rows = wrapping_add(table, 48);
+    let order = wrapping_add(rows, capacity << 5);
+    let armed = wrapping_add(order, capacity << 3);
+    let row = wrapping_add(rows, index << 5);
     let state = load64(wrapping_add(row, 24));
     if state == 0 || load64(row) != token {
         return 0;
     }
     if state == 2 {
-        let capacity = load64(wrapping_add(table, 24));
-        let order = wrapping_add(wrapping_add(table, 48), capacity << 5);
         let ready = load64(wrapping_add(table, 16));
         let kept = 0;
         let j = 0;
@@ -139,6 +160,13 @@ fn disarm(int table, int token) -> int {
             j = wrapping_add(j, 1);
         }
         store64(wrapping_add(table, 16), kept);
+    } else {
+        let place = state >> 2;
+        let last = wrapping_sub(load64(armed), 1);
+        let moved = load64(wrapping_add(armed, wrapping_add(last, 1) << 3));
+        store64(wrapping_add(armed, wrapping_add(place, 1) << 3), moved);
+        store64(wrapping_add(wrapping_add(rows, moved << 5), 24), (place << 2) | 1);
+        store64(armed, last);
     }
     store64(row, 0);
     store64(wrapping_add(row, 24), 0);
@@ -148,43 +176,62 @@ fn disarm(int table, int token) -> int {
     return 1;
 }
 
-// The handle `key` is closing: forget every wait on it, armed or ready.
-// Returns how many.
+// A handle is closing: forget every wait on it, armed or ready. `request`
+// is [handle key, out]; each forgotten wait's token goes to `out`, so the
+// host can end the task that waited on it. Walks the armed list and the
+// ready order, not every row. Returns how many.
 #[no_alloc]
-fn close_handle(int table, int key) -> int {
-    let used = load64(wrapping_add(table, 40));
+fn close_handle(int table, int request) -> int {
+    let key = load64(request);
+    let out = load64(wrapping_add(request, 8));
     let capacity = load64(wrapping_add(table, 24));
-    let order = wrapping_add(wrapping_add(table, 48), capacity << 5);
-    let row = wrapping_add(table, 48);
+    let rows = wrapping_add(table, 48);
+    let order = wrapping_add(rows, capacity << 5);
+    let armed = wrapping_add(order, capacity << 3);
     let n = 0;
-    let i = 0;
-    while i < used {
-        let state = load64(wrapping_add(row, 24));
-        if state != 0 && load64(wrapping_add(row, 8)) == key {
-            if state == 2 {
-                let token = load64(row);
-                let ready = load64(wrapping_add(table, 16));
-                let kept = 0;
-                let j = 0;
-                while j < ready {
-                    let t = load64(wrapping_add(order, j << 3));
-                    if t != token {
-                        store64(wrapping_add(order, kept << 3), t);
-                        kept = wrapping_add(kept, 1);
-                    }
-                    j = wrapping_add(j, 1);
-                }
-                store64(wrapping_add(table, 16), kept);
-            }
+    // Armed rows, from the end: a removal moves the last entry, already
+    // seen, into the freed place.
+    let i = load64(armed);
+    while i != 0 {
+        i = wrapping_sub(i, 1);
+        let index = load64(wrapping_add(armed, wrapping_add(i, 1) << 3));
+        let row = wrapping_add(rows, index << 5);
+        if load64(wrapping_add(row, 8)) == key {
+            let last = wrapping_sub(load64(armed), 1);
+            let moved = load64(wrapping_add(armed, wrapping_add(last, 1) << 3));
+            store64(wrapping_add(armed, wrapping_add(i, 1) << 3), moved);
+            store64(wrapping_add(wrapping_add(rows, moved << 5), 24), (i << 2) | 1);
+            store64(armed, last);
+            store64(wrapping_add(out, n << 3), load64(row));
             store64(row, 0);
             store64(wrapping_add(row, 24), 0);
             store64(wrapping_add(row, 8), load64(wrapping_add(table, 32)));
-            store64(wrapping_add(table, 32), wrapping_add(i, 1));
+            store64(wrapping_add(table, 32), wrapping_add(index, 1));
             n = wrapping_add(n, 1);
         }
-        row = wrapping_add(row, 32);
-        i = wrapping_add(i, 1);
     }
+    // Ready rows: keep the others in order.
+    let ready = load64(wrapping_add(table, 16));
+    let kept = 0;
+    let j = 0;
+    while j < ready {
+        let t = load64(wrapping_add(order, j << 3));
+        let index = t & ROW_MASK;
+        let row = wrapping_add(rows, index << 5);
+        if load64(wrapping_add(row, 8)) == key {
+            store64(wrapping_add(out, n << 3), t);
+            store64(row, 0);
+            store64(wrapping_add(row, 24), 0);
+            store64(wrapping_add(row, 8), load64(wrapping_add(table, 32)));
+            store64(wrapping_add(table, 32), wrapping_add(index, 1));
+            n = wrapping_add(n, 1);
+        } else {
+            store64(wrapping_add(order, kept << 3), t);
+            kept = wrapping_add(kept, 1);
+        }
+        j = wrapping_add(j, 1);
+    }
+    store64(wrapping_add(table, 16), kept);
     store64(wrapping_add(table, 8), wrapping_sub(load64(wrapping_add(table, 8)), n));
     return n;
 }
@@ -228,7 +275,7 @@ fn take_token(int table, int token) -> int {
     if state == 0 || load64(row) != token {
         return -1;
     }
-    if state == 1 {
+    if (state & 3) == 1 {
         return 0;
     }
     let capacity = load64(wrapping_add(table, 24));

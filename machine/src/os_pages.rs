@@ -219,8 +219,8 @@ mod linked {
         fn coil_bootstrap_system_page_size() -> usize;
         pub(super) fn coil_bootstrap_system_map(len: usize, recycled: *mut u8, clean: usize) -> *mut u8;
         fn coil_bootstrap_system_unmap(ptr: *mut u8, len: usize) -> usize;
-        fn coil_bootstrap_system_release(ptr: *mut u8, len: usize) -> usize;
-        fn coil_bootstrap_system_protect(ptr: *mut u8, len: usize, access: usize) -> usize;
+        fn coil_bootstrap_system_release(ptr: *mut u8, len: usize, mask: usize) -> usize;
+        fn coil_bootstrap_system_protect(ptr: *mut u8, len: usize, access: usize, mask: usize) -> usize;
     }
 
     pub(super) fn page_size() -> usize {
@@ -238,11 +238,11 @@ mod linked {
 
     pub(super) fn release(ptr: *mut u8, len: usize) {
         // SAFETY: the caller owns this unused writable range.
-        unsafe { coil_bootstrap_system_release(ptr, len) };
+        unsafe { coil_bootstrap_system_release(ptr, len, super::page_size() - 1) };
     }
 
     pub(super) fn protect(ptr: *mut u8, len: usize, access: Access) -> bool {
-        unsafe { coil_bootstrap_system_protect(ptr, len, access as usize) != 0 }
+        unsafe { coil_bootstrap_system_protect(ptr, len, access as usize, super::page_size() - 1) != 0 }
     }
 }
 
@@ -476,8 +476,16 @@ mod os {
     pub(super) use map as stack_map;
 
     pub(super) fn map(len: usize) -> *mut u8 {
-        // SAFETY: a non-zero size (the caller checked).
-        unsafe { std::alloc::alloc_zeroed(layout(len)) }
+        // A WASI request can fit usize but overflow isize after rounding
+        // to PAGE. Report it just like a failed linear-memory allocation.
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1"))]
+        let Ok(layout) = Layout::from_size_align(len, PAGE) else {
+            return std::ptr::null_mut();
+        };
+        #[cfg(not(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1")))]
+        let layout = layout(len);
+        // SAFETY: a non-zero size (the caller checked) and a valid layout.
+        unsafe { std::alloc::alloc_zeroed(layout) }
     }
 
     pub(super) fn unmap(ptr: *mut u8, len: usize) {
@@ -503,10 +511,12 @@ mod os {
 mod tests {
     use super::*;
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    #[cfg(coil_linked_system_pages)]
     #[test]
     fn release_clears_only_the_requested_writable_range() {
         let page = page_size();
+        // SAFETY: query the target independently of the bootstrap import.
+        assert_eq!(page, unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize);
         let p = try_map(2 * page);
         assert!(!p.is_null());
         // SAFETY: both ranges and their neighbors lie in this live mapping.
