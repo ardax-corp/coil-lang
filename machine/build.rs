@@ -17,7 +17,9 @@ fn bootstrap_hooks() -> impl Iterator<Item = &'static str> {
 const IO_REACTOR_HOOKS: [&str; 7] = ["register", "poll_set", "observe", "disarm", "close_handle", "take_ready", "take_token"];
 
 // Each planner's name in the build input and its `coil_bootstrap_` symbol.
-const PRIVATE_PLANS: [(&str, &str); 7] = [
+const PRIVATE_PLANS: [(&str, &str); 9] = [
+    ("chunk_transition", "rc_chunk_transition"),
+    ("detach_level", "rc_detach_level"),
     ("spill_plan", "rc_spill_plan"),
     ("vector_release", "rc_vector_release"),
     ("map_capacity", "rc_map_capacity"),
@@ -178,6 +180,7 @@ fn main() {
     println!("cargo:rerun-if-changed=bootstrap_wasm.rs");
     println!("cargo:rerun-if-changed=../coil-wasm/src/enc.rs");
     println!("cargo:rerun-if-changed=src/memory/counting/spill.coil");
+    println!("cargo:rerun-if-changed=src/memory/slab/lifecycle.coil");
     println!("cargo:rerun-if-changed=src/memory/string_storage.coil");
     println!("cargo:rerun-if-changed=src/thread/startup.coil");
     println!("cargo:rerun-if-changed=src/io/reactor.coil");
@@ -199,6 +202,7 @@ fn main() {
                 .compile_src(concat!(
                     include_str!("src/memory/counting/container_limits.coil"),
                     include_str!("src/memory/counting/spill.coil"), "\n",
+                    include_str!("src/memory/slab/lifecycle.coil"), "\n",
                     include_str!("src/memory/string_storage.coil"), "\n",
                     include_str!("src/thread/startup.coil"), "\n",
                     include_str!("src/io/reactor.coil")
