@@ -37,7 +37,7 @@ pub fn emit(m: &mut cranelift_object::ObjectModule, bodies: &[native_mir::Native
         }
         if driver {
             assert_eq!(calls, 5);
-            bootstrap_native::emit_linked(m, f, name, "coil_cleanup_host", 3);
+            bootstrap_native::emit_linked(m, f, name, &["coil_cleanup_host"]);
         } else {
             bootstrap_native::emit(m, f, name);
         }
