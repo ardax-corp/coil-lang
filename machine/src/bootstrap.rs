@@ -81,6 +81,10 @@ unsafe extern "C" {
     pub(crate) fn root_set(ctx: *const u64, a: u64, b: u64) -> u64;
     #[link_name = "coil_bootstrap_next_threshold"]
     pub(crate) fn next_threshold(ctx: *const u64, a: u64, b: u64) -> u64;
+    #[link_name = "coil_bootstrap_adoptable"]
+    pub(crate) fn adoptable(ctx: *const u64, facts: u64, resident: u64) -> u64;
+    #[link_name = "coil_bootstrap_adoption_counts"]
+    pub(crate) fn adoption_counts(ctx: *const u64, counts: u64, interval: u64) -> u64;
     #[link_name = "coil_bootstrap_stock_limits"]
     pub(crate) fn stock_limits(ctx: *const u64, caps: u64, unused: u64) -> u64;
     #[link_name = "coil_bootstrap_stock_budget"]
