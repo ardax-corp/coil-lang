@@ -385,6 +385,31 @@ mod tests {
         assert!(s.io_waits.is_empty() && s.parks.live() == 0);
     }
 
+    /// A close of a parked I/O wait and a thread completion posted
+    /// together: the I/O wake is queued first, as before task::park, and
+    /// each task wakes once.
+    #[test]
+    fn a_posted_close_wakes_before_a_posted_thread_completion() {
+        use crate::task::{Block, TaskState, Wake};
+        let mut rt = runtime(2, vec![]);
+        let token = park_on(&mut rt, 1, 8, None);
+        let s = rt.sched.as_mut().unwrap();
+        let key = s.peek_thread_key();
+        s.add_thread_wait(2, key);
+        let rec = s.tasks.get_mut(&2).unwrap();
+        rec.state = TaskState::Blocked;
+        rec.block = Some(Block::Thread(key));
+        // The thread completes first, then the close is posted.
+        s.waker.post(key);
+        s.waker.post_closed(vec![token]);
+        assert!(rt.task_wait_events());
+        let s = rt.sched.as_ref().unwrap();
+        assert_eq!(s.run_queue.iter().copied().collect::<Vec<_>>(), [1, 2]);
+        assert!(matches!(s.tasks[&1].wake, Some(Wake::Io(Err(crate::io::IoErrorTag::AlreadyClosed), _))));
+        assert!(matches!(s.tasks[&2].wake, Some(Wake::Retry)));
+        assert!(s.io_waits.is_empty() && s.thread_waits.is_empty());
+    }
+
     /// park → wake → repark through the scheduler: the first wait's timer
     /// and its token end nothing once the task waits again.
     #[test]
