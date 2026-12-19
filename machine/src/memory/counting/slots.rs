@@ -95,6 +95,23 @@ impl Heap {
             }
             Object::Coroutine(gc) => {
                 if let Some((homes, mask)) = Self::suspended_frame(obj) {
+                    #[cfg(coil_linked_lifetime)]
+                    if crate::native::linked_lifetime() {
+                        // These are counted edges, never unconditional roots:
+                        // a cycle through a suspended generator must still close.
+                        let stop = &gc.as_ref().native.as_ref().unwrap().stop;
+                        let mut words = [0; 64];
+                        // SAFETY: suspended_frame certified the current
+                        // publication. No switch can occur during this walk.
+                        let Some(n) = (unsafe { stop.capture(homes, mask, &mut words) }) else {
+                            // Without certified edges these counts stay external.
+                            return;
+                        };
+                        for &word in &words[..n] {
+                            if let Some(o) = self.rc_object(Value::from(word)) { out.push(o); }
+                        }
+                        return;
+                    }
                     let mut indices = [0u64; 64];
                     let span = [0u64, 3, 0, mask, 0, 0, indices.as_mut_ptr() as u64];
                     // SAFETY: mode 3 reads only the mask. Only named homes

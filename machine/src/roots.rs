@@ -61,6 +61,18 @@ fn kind_bit(kind: RootKind) -> u8 {
 /// (`COIL_ROOT_SNAPSHOT_MAX` for tests).
 const DEFAULT_LIMIT: usize = 1 << 20;
 
+/// A contiguous runtime-owned span. Only statics have a parallel kind
+/// table. Absent entries retain the archive's unknown-word semantics.
+pub(crate) fn value_roots(words: &[common::Value], kinds: &[u8], mut visit: impl FnMut(u64, u8)) {
+    #[cfg(coil_linked_lifetime)]
+    if crate::native::linked_lifetime() {
+        return crate::lifetime::capture(words, kinds, visit);
+    }
+    for (i, v) in words.iter().enumerate() {
+        visit(v.heap_addr(), kinds.get(i).copied().unwrap_or(common::WORD_UNKNOWN));
+    }
+}
+
 /// The host's half: every root word of one stopped safepoint, each
 /// resolved to an opaque id (an index into `objects`) or [`MISS`].
 pub(crate) struct RootSnapshot {
@@ -113,12 +125,15 @@ impl RootSnapshot {
         let rt = h.rt();
         let heap = &rt.heap;
         let mut s = Self::new(limit);
-        h.host_roots(&mut |HostRoot(addr, kind)| s.push(heap, Source::Host, kind as u8, addr));
-        let kinds = crate::collect::STATIC_KINDS.with_borrow(std::sync::Arc::clone);
-        for (i, v) in rt.statics.iter().enumerate() {
-            let kind = kinds.get(i).copied().unwrap_or(common::WORD_UNKNOWN);
-            s.push(heap, Source::Static, kind, v.heap_addr());
+        let mut add = |HostRoot(addr, kind)| s.push(heap, Source::Host, kind as u8, addr);
+        h.host_roots(&mut add);
+        #[cfg(coil_linked_lifetime)]
+        if !h.published_roots(false, &mut add) {
+            s.complete = false;
+            return s;
         }
+        let kinds = crate::collect::STATIC_KINDS.with_borrow(std::sync::Arc::clone);
+        value_roots(&rt.statics, &kinds, |addr, kind| s.push(heap, Source::Static, kind, addr));
         if let Some(sched) = &rt.sched {
             for rec in sched.tasks.values() {
                 let inner = rec.inner.iter().map(|(c, _, _)| *c);
@@ -130,9 +145,7 @@ impl RootSnapshot {
         for &addr in rt.ffi.userland_libraries.keys() {
             s.push(heap, Source::Library, 0, addr);
         }
-        for v in &rt.ffi_arg_roots {
-            s.push(heap, Source::FfiArg, 0, v.heap_addr());
-        }
+        value_roots(&rt.ffi_arg_roots, &[], |addr, _| s.push(heap, Source::FfiArg, 0, addr));
         for &addr in &heap.counting.due {
             s.push(heap, Source::Due, 0, addr);
         }
