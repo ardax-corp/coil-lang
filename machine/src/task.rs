@@ -788,47 +788,93 @@ impl Scheduler {
         self.io_waits.get(&token).map(|&ticket| (ticket, event, token))
     }
 
-    /// Settle one turn's I/O wait `events` (`task::park` decides which
-    /// end which waits, and in what order), and do what it says: disarm,
-    /// forget the timer, withdraw lent roots, wake. A cancel only cleans
-    /// up (the cancel itself readies the task). True when a task woke.
+    /// Settle I/O wait `events` (`task::park` decides which end which
+    /// waits, and in what order), and do what it says: disarm, forget the
+    /// timer, withdraw lent roots, wake. A cancel only cleans up (the
+    /// cancel itself readies the task). True when a task woke.
     pub(crate) fn settle_io(&mut self, events: &[(u64, crate::task_park::Event, WaitToken)]) -> bool {
-        use crate::task_park::Event;
         let mut woke = false;
         for e in self.parks.settle(events) {
-            self.io_waits.remove(&e.token);
-            if e.disarm {
-                self.reactor.cancel_wait(e.token);
+            if let Some(wake) = self.end_parked_wait(&e) {
+                self.make_ready(e.task, wake);
+                woke = true;
             }
-            let Some(rec) = self.tasks.get_mut(&e.task) else { continue };
-            if e.retire {
-                rec.withdraw_wait();
-            }
-            rec.park_lends = false;
-            if e.clear_timer {
-                rec.timer_seq = None;
-            }
-            let result = match e.event {
-                Event::Cancel => continue,
-                Event::Ready => Ok(()),
-                Event::Closed => Err(crate::io::IoErrorTag::AlreadyClosed),
-                Event::Timeout => Err(crate::io::IoErrorTag::TimedOut),
-            };
-            let wake = match rec.block {
-                // The native runs again and sees the stream's state itself.
-                Some(Block::IoRetry(t)) if t == e.token && e.run_again => Wake::Retry,
-                Some(Block::Io(t, layout)) if t == e.token && !e.run_again => Wake::Io(result, layout),
-                other => {
-                    debug_assert!(false, "io wait {:?} is held for task {}, which waits on {other:?}", e.token, e.task);
-                    continue;
-                }
-            };
-            self.make_ready(e.task, wake);
-            woke = true;
         }
         // The index and the table name the same waits.
         debug_assert_eq!(self.parks.live() as usize, self.io_waits.len());
         woke
+    }
+
+    /// One scheduler turn's I/O settlement: `events` (the turn's readiness
+    /// and closes), then the `expired` timers, in deadline order. Every
+    /// expired I/O wait's timeout goes to `task::park` with the turn's
+    /// reports, so readiness or a close that came with the deadline wins;
+    /// a timeout that wins wakes its task in its timer's place among the
+    /// expired sleeps, so tasks whose deadlines passed run in deadline order.
+    pub(crate) fn settle_turn(&mut self, mut events: Vec<(u64, crate::task_park::Event, WaitToken)>, expired: &[(TaskId, Option<Block>)]) {
+        use crate::task_park::Event;
+        for (_, block) in expired {
+            if let Some(Block::Io(token, _) | Block::IoRetry(token)) = *block {
+                events.extend(self.io_event(token, Event::Timeout));
+            }
+        }
+        let mut timed_out = HashMap::new();
+        for e in self.parks.settle(&events) {
+            if let Some(wake) = self.end_parked_wait(&e) {
+                if e.event == Event::Timeout {
+                    timed_out.insert(e.task, wake);
+                } else {
+                    self.make_ready(e.task, wake);
+                }
+            }
+        }
+        for &(id, block) in expired {
+            match block {
+                Some(Block::Sleep) => self.make_ready(id, Wake::Unit),
+                Some(Block::Io(..) | Block::IoRetry(_)) => {
+                    if let Some(wake) = timed_out.remove(&id) {
+                        self.make_ready(id, wake);
+                    }
+                }
+                _ => {}
+            }
+        }
+        debug_assert!(timed_out.is_empty());
+        debug_assert_eq!(self.parks.live() as usize, self.io_waits.len());
+    }
+
+    /// Carry out what `task::park` decided for the wait `e` ended: forget
+    /// it, disarm it, forget its timer, withdraw lent roots. The wake its
+    /// task gets, `None` for a cancel (the cancel readies the task itself).
+    fn end_parked_wait(&mut self, e: &crate::task_park::Ended) -> Option<Wake> {
+        use crate::task_park::Event;
+        self.io_waits.remove(&e.token);
+        if e.disarm {
+            self.reactor.cancel_wait(e.token);
+        }
+        let rec = self.tasks.get_mut(&e.task)?;
+        if e.retire {
+            rec.withdraw_wait();
+        }
+        rec.park_lends = false;
+        if e.clear_timer {
+            rec.timer_seq = None;
+        }
+        let result = match e.event {
+            Event::Cancel => return None,
+            Event::Ready => Ok(()),
+            Event::Closed => Err(crate::io::IoErrorTag::AlreadyClosed),
+            Event::Timeout => Err(crate::io::IoErrorTag::TimedOut),
+        };
+        match rec.block {
+            // The native runs again and sees the stream's state itself.
+            Some(Block::IoRetry(t)) if t == e.token && e.run_again => Some(Wake::Retry),
+            Some(Block::Io(t, layout)) if t == e.token && !e.run_again => Some(Wake::Io(result, layout)),
+            other => {
+                debug_assert!(false, "io wait {:?} is held for task {}, which waits on {other:?}", e.token, e.task);
+                None
+            }
+        }
     }
 
     /// Forget the wait behind `block` (the task is cancelled or its timer fired).
@@ -1246,7 +1292,6 @@ impl crate::runtime::Runtime {
     /// No task is ready: block until IO readiness, a timer or another OS
     /// thread wakes one. `false` when nothing could ever wake a task.
     pub(crate) fn task_wait_events(&mut self) -> bool {
-        use crate::task::{Block, Wake};
         // How often IO polling looks for wakes from other threads.
         const THREAD_SLICE: std::time::Duration = std::time::Duration::from_millis(2);
         // A `signal` stop: cancel every task once, so each unwinds from
@@ -1325,20 +1370,8 @@ impl crate::runtime::Runtime {
         }
         let s = self.sched.as_mut().expect("scheduler");
         s.take_posted_into(&mut events);
-        let mut slept = Vec::new();
-        for (id, block) in s.expired_timers(std::time::Instant::now()) {
-            match block {
-                Some(Block::Io(token, _) | Block::IoRetry(token)) => {
-                    events.extend(s.io_event(token, crate::task_park::Event::Timeout));
-                }
-                Some(Block::Sleep) => slept.push(id),
-                _ => {}
-            }
-        }
-        s.settle_io(&events);
-        for id in slept {
-            s.make_ready(id, Wake::Unit);
-        }
+        let expired = s.expired_timers(std::time::Instant::now());
+        s.settle_turn(events, &expired);
         true
     }
 

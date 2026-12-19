@@ -36,7 +36,9 @@ of the scheduler in `machine/src/task.rs`.
   readiness that arrives with the deadline wins. The first event that finds
   a row parked takes it and frees it: each wait ends exactly once, and any
   later event for its ticket is stale. Readiness and close must also name
-  the token the row was parked on.
+  the token the row was parked on. A timeout that wins wakes its task in
+  its timer's place: the turn's expired sleeps and I/O timeouts run in
+  deadline order, after the turn's readiness and closes.
 - **What the host does about it.** Each ended wait comes back with its
   event and action bits: `DISARM` (the reactor still holds the wait: a
   timeout or cancel), `CLEAR_TIMER` (its deadline is still live), `RETIRE`,
