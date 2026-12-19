@@ -1305,7 +1305,11 @@ impl crate::runtime::Runtime {
         // readiness that comes with a deadline wins over the timeout.
         let mut events = Vec::new();
         if has_io {
-            reactor.wait_any(timeout);
+            // A deadline that has passed by the time the wait returns still
+            // gets one look for readiness, so a ready wait never times out.
+            if reactor.wait_any(timeout) == 0 && deadline.is_some_and(|d| d <= std::time::Instant::now()) {
+                reactor.poll_once(None);
+            }
             let s = self.sched.as_mut().expect("scheduler");
             for token in reactor.take_ready() {
                 events.extend(s.io_event(token, crate::task_park::Event::Ready));
