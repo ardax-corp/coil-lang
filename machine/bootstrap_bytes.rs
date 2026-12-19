@@ -3,6 +3,18 @@
 use super::*;
 use cranelift_object::ObjectModule;
 
+// LP64, little endian, 64-bit off_t and the same Linux mmap flags.
+// Do not infer this ABI for x32, ILP32, Android or other Unix targets.
+pub fn supported(target: &str) -> bool {
+    matches!(
+        target,
+        "x86_64-unknown-linux-gnu"
+            | "aarch64-unknown-linux-gnu"
+            | "x86_64-unknown-linux-musl"
+            | "aarch64-unknown-linux-musl"
+    )
+}
+
 pub fn compile() -> Vec<native_mir::NativeBody> {
     native_mir::start_native_capture();
     let mut pipeline = compiler::Pipeline::new();
@@ -16,9 +28,9 @@ pub fn compile() -> Vec<native_mir::NativeBody> {
     })));
     pipeline
         .compile_src(concat!(
-            include_str!("src/memory/bytes_linux_x86_64.coil"),
+            include_str!("src/memory/bytes_linux64.coil"),
             "\n",
-            include_str!("src/memory/pages_linux_x86_64.coil")
+            include_str!("src/memory/pages_linux64.coil")
         ))
         .expect("compile system memory provider");
     native_mir::take_native_capture()
@@ -31,12 +43,12 @@ pub fn emit(module: &mut ObjectModule, bodies: &[native_mir::NativeBody]) {
         ("system_alloc", 1, &["malloc"][..], Some(&[0][..])),
         ("system_resize", 3, &["realloc"], Some(&[0, 2])),
         ("system_free", 2, &["free"], Some(&[0])),
-        ("system_page_size", 0, &[], None),
+        ("system_page_size", 0, &["getpagesize"], None),
         ("system_buffer_class", 2, &[], None),
         ("system_map", 3, &["mmap", "memset"], None),
         ("system_unmap", 2, &["munmap"], None),
-        ("system_protect", 3, &["mprotect"], None),
-        ("system_release", 2, &["madvise", "memset"], None),
+        ("system_protect", 4, &["mprotect"], None),
+        ("system_release", 3, &["madvise", "memset"], None),
     ] {
         let f = &bodies
             .iter()
@@ -118,11 +130,12 @@ pub fn emit(module: &mut ObjectModule, bodies: &[native_mir::NativeBody]) {
 
 use cranelift_codegen::ir::Type;
 
-/// SysV prototypes for the private unit alone. Coil sees only int words.
+/// Linux LP64 prototypes for the private unit alone. Coil sees only int words.
 pub fn abi(symbol: &str) -> (&'static [Type], Option<Type>) {
     use cranelift_codegen::ir::types::{I32, I64};
     match symbol {
         "coil_cleanup_host" => (&[I64, I64, I64], Some(I64)),
+        "getpagesize" => (&[], Some(I32)),
         "malloc" => (&[I64], Some(I64)),
         "realloc" => (&[I64, I64], Some(I64)),
         "free" => (&[I64], None),
