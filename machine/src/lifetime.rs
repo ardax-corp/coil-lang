@@ -1,14 +1,39 @@
 //! Synchronous ABI for the private Linux AOT lifetime driver.
-use crate::collect::CleanupStep;
+use crate::collect::{CleanupStep, CleanupTurn, PendingCleanup};
 use crate::driver::WaitAccess;
 
 unsafe extern "C" {
+    fn coil_bootstrap_pending_cleanup(ctx: u64, facts: *const u64, turn: u64) -> u64;
     fn coil_bootstrap_wait_access(ctx: u64, facts: *const u64, phase: u64) -> u64;
     fn coil_bootstrap_publish_stop(ctx: u64, state: u64, publish: u64) -> u64;
     fn coil_bootstrap_drive_cleanup(context: u64, owners: u64, callbacks: u64) -> u64;
     fn coil_bootstrap_claim_drop(ctx: u64, flags: u64, bit: u64) -> u64;
     fn coil_bootstrap_capture_span(ctx: u64, span: u64, count: u64) -> u64;
     fn coil_bootstrap_capture_homes(ctx: u64, span: u64, expected: u64) -> u64;
+}
+
+pub(crate) fn pending_cleanup(rt: &crate::runtime::Runtime, obj: crate::memory::Object, turn: CleanupTurn) -> PendingCleanup {
+    use crate::memory::{CoroState, Object};
+    let typed = |ty: u32| {
+        let pc = rt.finalizer_by_type.get(&ty).copied();
+        ([1, u64::from(ty), u64::from(obj.is_finalized()), u64::from(pc.is_some()), 0, 0], pc)
+    };
+    let (facts, pc): ([u64; 6], _) = match obj {
+        Object::Instance(gc) => typed(gc.as_ref().type_id),
+        Object::Enum(gc) => typed(gc.as_ref().type_id),
+        Object::Coroutine(gc) => {
+            let c = gc.as_ref();
+            ([2, 0, 0, 0, u64::from(c.started), u64::from(c.state == CoroState::Suspended)], None)
+        }
+        _ => return PendingCleanup::Skip,
+    };
+    // SAFETY: only six scalar observations are borrowed. The registered
+    // PC stays with the host and no borrow survives a callback.
+    match (unsafe { coil_bootstrap_pending_cleanup(0, facts.as_ptr(), turn as u64) }, pc) {
+        (1, _) => PendingCleanup::Close,
+        (2, Some(pc)) => PendingCleanup::Drop(pc),
+        _ => PendingCleanup::Skip,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -177,6 +202,45 @@ unsafe fn homes(base: *const u64, mask: u64, generation: u64, expected: u64, out
 mod tests {
     use super::*;
     use CleanupStep::*;
+
+    #[test]
+    fn pending_drop_rechecks_registration_and_claim_at_each_turn() {
+        use crate::memory::{ObjInstance, Object};
+        use crate::runtime::Runtime;
+        use CleanupTurn::*;
+        use PendingCleanup::*;
+        for turn in [Scope, ZeroCount] {
+            let mut rt = Runtime::new();
+            let (obj, _) = rt.heap.alloc(ObjInstance::with_type_id_and_fields(7, 1), Object::Instance);
+            let v = common::Value::from(obj.addr());
+            rt.heap.rc_retain(v);
+            assert_eq!(pending_cleanup(&rt, obj, turn), Skip);
+            rt.register_finalizer(7, 42);
+            assert_eq!(pending_cleanup(&rt, obj, turn), Drop(42));
+            assert!(!obj.is_finalized());
+            // An earlier parent callback claimed this retained child.
+            assert!(claim(obj));
+            assert_eq!(pending_cleanup(&rt, obj, turn), Skip);
+            rt.heap.rc_drop(v);
+        }
+    }
+
+    #[test]
+    fn only_the_due_queue_can_close_a_started_suspended_generator() {
+        use CleanupTurn::*;
+        let select = |facts: [u64; 6], turn: CleanupTurn| {
+            // SAFETY: all six words remain live for the call.
+            unsafe { coil_bootstrap_pending_cleanup(0, facts.as_ptr(), turn as u64) }
+        };
+        for turn in [Scope, ZeroCount] {
+            assert_eq!(select([0; 6], turn), 0);
+            assert_eq!(select([1, 0, 0, 1, 0, 0], turn), 0);
+            assert_eq!(select([2, 0, 0, 0, 0, 1], turn), 0);
+            assert_eq!(select([2, 0, 0, 0, 1, 0], turn), 0);
+        }
+        assert_eq!(select([2, 0, 0, 0, 1, 1], Scope), 0);
+        assert_eq!(select([2, 0, 0, 0, 1, 1], ZeroCount), 1);
+    }
 
     #[test]
     fn stopped_wait_requires_a_complete_exclusive_loan() {

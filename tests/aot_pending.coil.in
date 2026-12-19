@@ -1,0 +1,64 @@
+use gc::collect;
+use io::sync::println;
+
+static let log: int = 0;
+
+static let saved: Option<Child> = Option::None;
+
+class Child {
+    pub id: int,
+}
+
+impl Child {
+    fn drop() {
+        log = log * 10 + self.id;
+        saved = Option::Some(self);
+    }
+}
+
+class Parent {
+    pub child: Child,
+}
+
+impl Parent {
+    fn drop() {
+        log = log * 10 + 1;
+        self.child.drop();
+        collect();
+        log = log * 10 + 3;
+    }
+}
+
+#[inline(never)]
+fn leave() {
+    let p = new Parent(new Child(2));
+}
+
+gen fn values() {
+    defer {
+        log = log * 10 + 4;
+    }
+    yield 1;
+    return 0;
+}
+
+#[inline(never)]
+fn abandon() {
+    let g = values();
+    let _ = resume g;
+}
+
+fn main() {
+    leave();
+    collect();
+    let id = match saved {
+        Option::Some(child) => child.id,
+        Option::None => 0,
+    };
+    saved = Option::None;
+    collect();
+    abandon();
+    collect();
+    collect();
+    let _ = println(log.show() + "/" + id.show());
+}
