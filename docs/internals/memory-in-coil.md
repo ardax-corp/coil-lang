@@ -143,8 +143,9 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      chunks through it. Windows maps with `VirtualAlloc`, as the slab's
      chunks now do too (they were `alloc_zeroed`).
    - On Linux x86-64 and AArch64 with glibc or musl (LP64), the private
-     bootstrap object links `machine/src/memory/bytes_linux64.coil` and
-     `machine/src/memory/pages_linux64.coil`. It reads the target page
+     bootstrap object links `machine/src/memory/bytes_unix64.coil` and
+     `machine/src/memory/pages_unix64.coil` with the mapping flags and
+     release operation in `pages_linux.coil`. It reads the target page
      size from libc. The runtime caches it and passes the alignment mask
      to protection and release, including for 16 and 64 KiB pages. It takes
      a block from the stock exchange or a miss, clears dirty blocks, reuses
@@ -160,6 +161,16 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      keeps the owner word alive. It owns the slab's tables, directory
      registration, heap transfer and release scan orchestration. Stack
      mappings bypass the embedding provider as before.
+   - Desktop trials are off by default. Set the relevant environment
+     variable to `1` when building both the CLI and runtime. On macOS
+     x86-64 and arm64, `COIL_TEST_DARWIN_MEMORY` selects the shared Unix
+     bytes, pages and buffer classes with `pages_darwin.coil`. Partial
+     ranges are cleared locally. Whole pages use the existing Darwin
+     adapter for `MADV_ZERO`, explicit clearing on failure and the final
+     `MADV_DONTNEED` hint. On Windows x64 GNU and MSVC,
+     `COIL_TEST_WINDOWS_BYTES` selects `bytes_windows64.coil` for the
+     process heap. Windows pages, stacks and backing classes are unchanged.
+     Both trials preserve installed embedding allocators.
    - 7b. Done: the backend compiles the program's `alloc` hook a second
      time as `coil_strategy_alloc(ctx, class, slot) -> addr` (C convention,
      context in an argument, carried through the JIT, code image and AOT
