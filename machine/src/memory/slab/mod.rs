@@ -1476,6 +1476,23 @@ impl Slab {
         self.drop_empty_chunks(0, room) / CHUNK
     }
 
+    fn prepare_scan(&self, free: &mut [u64]) {
+        // young_class_at assigns consecutive cursors in insertion order.
+        let cursors = &self.bumps[..self.young.len()];
+        let request = [
+            free.len() as u64, cursors.as_ptr() as u64, cursors.len() as u64,
+            self.states.flags.as_ptr() as u64, self.states.flags.len() as u64,
+        ];
+        // SAFETY: the writer holds all linked spare records stable. Coil
+        // checks each record index before writing the exclusive tally.
+        let status = unsafe {
+            crate::native::bootstrap::prepare_scan(
+                std::ptr::null(), free.as_mut_ptr() as u64, request.as_ptr() as u64,
+            )
+        };
+        assert_eq!(status, 0, "invalid spare chunk index");
+    }
+
     /// Release (pages back to the OS, chunk kept) up to `release` and
     /// retire (chunk handed to the stock) up to `retire` empty chunks:
     /// [`Self::release_empty_chunks`], [`Self::give_back_empty_chunks`].
@@ -1540,15 +1557,8 @@ impl Slab {
         let mut retiring = vec![false; n];
         let mut bytes = 0;
         let scan = self.hooks().scan.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::scan));
-        for class in &self.young {
-            for i in list_indices(self.bumps[class.cursor].spare) {
-                occupancy.push(i, u64::MAX);
-            }
-        }
-        for i in 0..self.states.flags.len().min(n) {
-            if self.states.inactive(i) { occupancy.push(i, u64::MAX - 1); }
-        }
         occupancy.flush();
+        self.prepare_scan(&mut free);
         let mut start = 0;
         for seg in self.chunks.segments() {
             let mut request = [

@@ -247,6 +247,47 @@ fn slot_filter_preserves_order_at_every_batch_boundary() {
 }
 
 #[test]
+fn scan_preparation_marks_all_classes_after_the_last_tally_batch() {
+    let mut slab = Slab::new();
+    slab.prepare_scan(&mut []);
+    let a = slab.young_class(Layout::from_size_align(32, 8).unwrap());
+    let b = slab.young_class(Layout::from_size_align(48, 8).unwrap());
+    slab.add_spare_chunk(a);
+    slab.add_spare_chunk(b);
+    slab.add_spare_chunk(a);
+    let live = slab.alloc(Layout::from_size_align(16, 8).unwrap());
+    let mut free = [0; 4];
+    let mut occupancy = Occupancy { free: &mut free, rows: Vec::new() };
+    for _ in 0..=ROW_BATCH {
+        occupancy.push(3, 1);
+    }
+    occupancy.flush();
+    slab.prepare_scan(&mut free);
+    assert_eq!(free, [u64::MAX, u64::MAX, u64::MAX, ROW_BATCH as u64 + 1]);
+    // Simulate stale spare markers and a shorter disposition array.
+    slab.states.flags = vec![1, 3];
+    slab.prepare_scan(&mut free);
+    slab.states.flags.clear();
+    assert_eq!(free, [u64::MAX - 1, u64::MAX - 1, u64::MAX, ROW_BATCH as u64 + 1]);
+    #[cfg(unix)]
+    {
+        assert_eq!(slab.drop_empty_chunks(2, 0), 2 * CHUNK);
+        assert_eq!(slab.drop_empty_chunks(2, 0), CHUNK);
+        assert_eq!(slab.drop_empty_chunks(2, 0), 0);
+    }
+    slab.free(live);
+}
+
+#[test]
+#[should_panic(expected = "invalid spare chunk index")]
+fn scan_preparation_rejects_a_spare_outside_the_tally() {
+    let mut slab = Slab::new();
+    let cursor = slab.young_class(Layout::from_size_align(32, 8).unwrap());
+    slab.add_spare_chunk(cursor);
+    slab.prepare_scan(&mut []);
+}
+
+#[test]
 fn promotion_keeps_existing_spares_and_detaches_all_used_chunks() {
     let mut slab = Slab::new();
     let layout = Layout::from_size_align(32, 8).unwrap();
