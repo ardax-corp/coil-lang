@@ -293,12 +293,26 @@ mod os {
                     std::ptr::write_bytes(ptr, 0, len);
                     return;
                 }
-                if libc::madvise(ptr.cast(), len, libc::MADV_ZERO) != 0 {
-                    std::ptr::write_bytes(ptr, 0, len);
-                }
+                release_darwin_pages(ptr, len);
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            libc::madvise(ptr.cast(), len, libc::MADV_DONTNEED);
+        }
+    }
+
+    /// Caller owns the complete, writable pages in this range. Darwin's
+    /// DONTNEED is only a hint and cannot establish the zero guarantee.
+    #[cfg(target_vendor = "apple")]
+    #[cfg_attr(coil_linked_system_pages, unsafe(export_name = "coil_darwin_release_pages"))]
+    unsafe extern "C" fn release_darwin_pages(ptr: *mut u8, len: usize) -> usize {
+        // SAFETY: the caller checked both ends against the target page size.
+        unsafe {
+            if libc::madvise(ptr.cast(), len, libc::MADV_ZERO) != 0 {
+                std::ptr::write_bytes(ptr, 0, len);
             }
             libc::madvise(ptr.cast(), len, libc::MADV_DONTNEED);
         }
+        0
     }
 
     #[cfg(not(coil_linked_system_pages))]

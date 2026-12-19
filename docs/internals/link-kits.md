@@ -52,9 +52,11 @@ the places [cross-targets.md](cross-targets.md) lists (`targets/` beside
 `kit.toml` (its fields, how coil checks it and the lld command line it turns
 into: [cross-targets.md](cross-targets.md)) names the kit's triple, the
 `coil_build_id` of the coil it was built with, the lld flavour and the
-ordered link inputs. The build id is a hash of the sources, so every runner
-building one commit stamps the same id. `scripts/kit_link.py` is a small
-reference driver the release checks link with.
+ordered link inputs. The build id covers the sources and the desktop memory
+setting. Use the same `COIL_DESKTOP_MEMORY` setting across runners. For
+macOS x86-64 and arm64 and Windows x86-64 GNU, kit assembly checks that
+`libcoil.a` contains the CLI's build id before writing the manifest.
+`scripts/kit_link.py` is a small reference driver the release checks link with.
 
 **Unwinding.** Linux runtimes are built with std rebuilt, `panic = "abort"`,
 no unwind tables: the musl kits need no unwinder. windows-gnu still unwinds

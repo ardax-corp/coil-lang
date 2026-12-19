@@ -12,6 +12,7 @@
 //! stderr per check) the two root sets are compared and a difference
 //! panics.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 use crate::collect::{GcHost, HostRoot};
@@ -73,12 +74,33 @@ pub(crate) fn value_roots(words: &[common::Value], kinds: &[u8], mut visit: impl
     }
 }
 
+/// A snapshot's tables. A thread keeps the last ones between
+/// collections ([`SPARE`]), so a pass does not allocate them again.
+#[derive(Default)]
+struct Buffers {
+    records: Vec<[u64; 2]>,
+    objects: Vec<Object>,
+    index: HashMap<u64, u64>,
+    /// `mem::slab::root_set`'s scratch and output, one word per object.
+    masks: Vec<u64>,
+    out: Vec<u64>,
+}
+
+/// Past this many records a snapshot's tables are freed, not kept.
+const KEEP: usize = 4096;
+
+thread_local! {
+    static SPARE: Cell<Option<Buffers>> = const { Cell::new(None) };
+}
+
 /// The host's half: every root word of one stopped safepoint, each
 /// resolved to an opaque id (an index into `objects`) or [`MISS`].
 pub(crate) struct RootSnapshot {
     records: Vec<[u64; 2]>,
     objects: Vec<Object>,
     index: HashMap<u64, u64>,
+    masks: Vec<u64>,
+    out: Vec<u64>,
     limit: usize,
     complete: bool,
     per_source: [usize; SOURCES.len()],
@@ -86,7 +108,15 @@ pub(crate) struct RootSnapshot {
 
 impl RootSnapshot {
     fn new(limit: usize) -> Self {
-        Self { records: Vec::new(), objects: Vec::new(), index: HashMap::default(), limit, complete: true, per_source: [0; SOURCES.len()] }
+        // A nested collection (or a thread's first) finds none and allocates.
+        let Buffers { mut records, mut objects, mut index, mut masks, mut out } =
+            SPARE.try_with(Cell::take).ok().flatten().unwrap_or_default();
+        records.clear();
+        objects.clear();
+        index.clear();
+        masks.clear();
+        out.clear();
+        Self { records, objects, index, masks, out, limit, complete: true, per_source: [0; SOURCES.len()] }
     }
 
     /// Validate `word` against `heap` and record it. A null word names
@@ -158,6 +188,26 @@ impl RootSnapshot {
     }
 }
 
+impl Drop for RootSnapshot {
+    /// Hand the tables back for the thread's next snapshot, unless they
+    /// grew past [`KEEP`]. They name no object once they are reused: each
+    /// snapshot clears them first.
+    fn drop(&mut self) {
+        if self.records.capacity() > KEEP || self.objects.capacity() > KEEP {
+            return;
+        }
+        use std::mem::take;
+        let buffers = Buffers {
+            records: take(&mut self.records),
+            objects: take(&mut self.objects),
+            index: take(&mut self.index),
+            masks: take(&mut self.masks),
+            out: take(&mut self.out),
+        };
+        let _ = SPARE.try_with(|spare| spare.set(Some(buffers)));
+    }
+}
+
 /// Why a snapshot's enumeration keeps every object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RetainAll {
@@ -181,11 +231,14 @@ pub(crate) struct RootSet {
 /// Enumerate `snap` with the build-time Coil entry (no program or archive
 /// supplies it), and validate its answer: every id in range, once, with
 /// known kind bits.
-pub(crate) fn enumerate(snap: &RootSnapshot) -> Result<RootSet, RetainAll> {
+pub(crate) fn enumerate(snap: &mut RootSnapshot) -> Result<RootSet, RetainAll> {
     let select = crate::native::SlabFn::Native(crate::native::bootstrap::root_set);
     let v = snap.objects.len();
-    let mut masks = vec![0u64; v];
-    let mut out = vec![0u64; v];
+    snap.masks.clear();
+    snap.masks.resize(v, 0);
+    snap.out.clear();
+    snap.out.resize(v, 0);
+    let (masks, out) = (&mut snap.masks, &mut snap.out);
     let mut span = [
         snap.records.as_ptr() as u64, v as u64, masks.as_mut_ptr() as u64, out.as_mut_ptr() as u64,
         u64::from(snap.complete), 0, 0, 0,
@@ -194,7 +247,7 @@ pub(crate) fn enumerate(snap: &RootSnapshot) -> Result<RootSet, RetainAll> {
     // and output buffers hold one word per object id, and every distinct
     // id is written to the output once. The span is private to this call.
     let n = unsafe { select.call(std::ptr::null(), span.as_mut_ptr() as u64, snap.records.len() as u64) };
-    validate(snap.complete, n, &out, &masks, [span[5], span[6], span[7]])
+    validate(snap.complete, n, out, masks, [span[5], span[6], span[7]])
 }
 
 fn validate(complete: bool, n: u64, out: &[u64], masks: &[u64], [accepted, unresolved, scalars]: [u64; 3]) -> Result<RootSet, RetainAll> {
@@ -276,8 +329,8 @@ pub(crate) fn cycle_roots<H: GcHost + ?Sized>(h: &H) -> Option<Vec<Object>> {
 // Project only after validating the entire dense reply. Never repair
 // a partial selection with the parity oracle.
 fn snapshot_roots<H: GcHost + ?Sized, T>(h: &H, project: impl Fn(Object) -> T) -> Option<Vec<T>> {
-    let snap = RootSnapshot::capture(h, limit());
-    let set = enumerate(&snap);
+    let mut snap = RootSnapshot::capture(h, limit());
+    let set = enumerate(&mut snap);
     let mode = mode();
     if mode != Mode::Off {
         verify(h, mode, &snap, &set);
@@ -404,13 +457,13 @@ mod tests {
         snap.push(&heap, Source::Library, 0, b);
         snap.push(&heap, Source::Due, 0, a);
         snap.push(&heap, Source::Task, 0, a);
-        let set = enumerate(&snap).unwrap();
+        let set = enumerate(&mut snap).unwrap();
         assert_eq!(set.roots, [(0, PINNED), (1, AMBIGUOUS | PRECISE)]);
         assert_eq!(snap.object(0).addr(), b);
         assert_eq!(snap.object(1).addr(), a);
         assert_eq!(set.scalars, 1);
         snap.push(&heap, Source::Task, 0, b);
-        assert_eq!(enumerate(&snap), Err(RetainAll::Incomplete));
+        assert_eq!(enumerate(&mut snap), Err(RetainAll::Incomplete));
     }
 
     #[test]

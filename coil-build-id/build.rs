@@ -42,6 +42,13 @@ fn main() {
         hash.write(&(bytes.len() as u64).to_le_bytes());
         hash.write(&bytes);
     }
+    // Cross kits and their host compiler must agree on the desktop link contract.
+    println!("cargo:rerun-if-env-changed=COIL_DESKTOP_MEMORY");
+    match std::env::var("COIL_DESKTOP_MEMORY").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("1") => {}
+        Ok("0") => hash.write(b"desktop-memory-fallback-v1"),
+        _ => panic!("COIL_DESKTOP_MEMORY must be 0 (fallback) or 1 (default)"),
+    }
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     println!("cargo:rustc-env=COIL_BUILD_ID={version}-{:032x}", hash.finish());
 }
