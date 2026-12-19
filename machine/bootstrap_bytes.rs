@@ -1,0 +1,135 @@
+//! A fixed, private allocation unit. Its import allowlist never applies to
+//! user MIR, dynamic FFI, or any of the strategy and slab hooks.
+use super::*;
+use cranelift_object::ObjectModule;
+
+pub fn compile() -> Vec<native_mir::NativeBody> {
+    native_mir::start_native_capture();
+    let mut pipeline = compiler::Pipeline::new();
+    pipeline.grant_libc();
+    // Only raw integer ABI words and the extern binding statics. There is
+    // no managed heap in this object, including during process startup.
+    pipeline.set_memory(common::MemoryStrategy::NoFree);
+    pipeline.set_opt_level(compiler::OptLevel::None);
+    pipeline.set_keep_fns_in(Some(std::sync::Arc::new(|p: &str| {
+        p.ends_with("<input>.coil")
+    })));
+    pipeline
+        .compile_src(concat!(
+            include_str!("src/memory/bytes_linux_x86_64.coil"),
+            "\n",
+            include_str!("src/memory/pages_linux_x86_64.coil")
+        ))
+        .expect("compile system memory provider");
+    native_mir::take_native_capture()
+}
+
+pub fn emit(module: &mut ObjectModule, bodies: &[native_mir::NativeBody]) {
+    // Keep an exact import set per entry, including the original byte
+    // hooks' parameter forwarding checks. Page hooks compute their flags.
+    for (name, arity, imports, operands) in [
+        ("system_alloc", 1, &["malloc"][..], Some(&[0][..])),
+        ("system_resize", 3, &["realloc"], Some(&[0, 2])),
+        ("system_free", 2, &["free"], Some(&[0])),
+        ("system_page_size", 0, &[], None),
+        ("system_buffer_class", 2, &[], None),
+        ("system_map", 3, &["mmap", "memset"], None),
+        ("system_unmap", 2, &["munmap"], None),
+        ("system_protect", 3, &["mprotect"], None),
+        ("system_release", 2, &["madvise", "memset"], None),
+    ] {
+        let f = &bodies
+            .iter()
+            .find(|b| b.name == name)
+            .expect("missing system entry")
+            .mir;
+        assert_eq!(f.params.len(), arity);
+        assert_eq!(f.ret_ty, Some(native_mir::MirTy::I64));
+        assert!(f.ret_hi_ty.is_none() && f.ret_more_tys.is_empty());
+        assert!(f.params.iter().all(|&v| f.ty(v) == native_mir::MirTy::I64));
+        let mut bindings = Vec::new();
+        let mut pending = imports.to_vec();
+        for block in &f.blocks {
+            for inst in &block.insts {
+                match inst {
+                    MirInst::LoadStatic { dest, .. } => bindings.push(*dest),
+                    MirInst::ExternCall { sig, args, .. } => {
+                        // Only the library, descriptor and address prefix
+                        // is replaced by the direct linker's relocation.
+                        let symbol = sig.symbol.as_str();
+                        let index = pending
+                            .iter()
+                            .position(|&s| s == symbol)
+                            .expect("unexpected system import");
+                        pending.swap_remove(index);
+                        assert_eq!(&args[..3], &bindings[bindings.len() - 3..]);
+                        if let Some(indices) = operands {
+                            assert!(
+                                args[3..]
+                                    .iter()
+                                    .copied()
+                                    .eq(indices.iter().map(|&i| f.params[i]))
+                            );
+                        }
+                        assert!(sig.variadic.is_none() && sig.structs.is_empty());
+                        let (params, _) = abi(symbol);
+                        assert_eq!(args.len(), 3 + params.len());
+                        assert_eq!(sig.params, vec![common::tag::INT; params.len()]);
+                        assert_eq!(
+                            sig.ret,
+                            if symbol == "free" {
+                                common::tag::VOID
+                            } else {
+                                common::tag::INT
+                            }
+                        );
+                    }
+                    MirInst::Phi { .. }
+                    | MirInst::Const { .. }
+                    | MirInst::Cmp { .. }
+                    | MirInst::Unary { .. }
+                    | MirInst::Bin { .. } => {}
+                    _ => panic!("unsupported system instruction {inst:?}"),
+                }
+            }
+        }
+        assert!(pending.is_empty());
+        assert_eq!(bindings.len(), 3 * imports.len());
+        for block in &f.blocks {
+            for inst in &block.insts {
+                if let MirInst::ExternCall { args, .. } = inst {
+                    assert!(args[3..].iter().all(|v| !bindings.contains(v)));
+                } else {
+                    assert!(inst.operands().iter().all(|v| !bindings.contains(v)));
+                }
+            }
+            assert!(
+                block
+                    .term
+                    .as_ref()
+                    .unwrap()
+                    .uses()
+                    .all(|v| !bindings.contains(&v))
+            );
+        }
+        bootstrap_native::emit_linked(module, f, name, imports);
+    }
+}
+
+use cranelift_codegen::ir::Type;
+
+/// SysV prototypes for the private unit alone. Coil sees only int words.
+pub fn abi(symbol: &str) -> (&'static [Type], Option<Type>) {
+    use cranelift_codegen::ir::types::{I32, I64};
+    match symbol {
+        "coil_cleanup_host" => (&[I64, I64, I64], Some(I64)),
+        "malloc" => (&[I64], Some(I64)),
+        "realloc" => (&[I64, I64], Some(I64)),
+        "free" => (&[I64], None),
+        "mmap" => (&[I64, I64, I32, I32, I32, I64], Some(I64)),
+        "munmap" => (&[I64, I64], Some(I32)),
+        "mprotect" | "madvise" => (&[I64, I64, I32], Some(I32)),
+        "memset" => (&[I64, I32, I64], Some(I64)),
+        _ => panic!("unknown system import {symbol}"),
+    }
+}

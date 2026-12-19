@@ -2,6 +2,8 @@
 use mem::host::alloc;
 use mem::host::resize;
 use mem::host::free;
+use mem::raw::load8;
+use mem::raw::store8;
 use mem::raw::load64;
 use mem::raw::store64;
 use tests::assert;
@@ -35,11 +37,28 @@ test("the host byte API preserves the common prefix") {
 test("a rejected resize leaves its input live") {
     assert!(alloc(0) == 0);
     assert!(alloc(-1) == 0);
+    assert!(alloc(9223372036854775807) == 0);
     let p = alloc(8);
     assert!(p != 0);
     store64(p, 9);
     let bad = resize(p, 8, 0);
     assert!(bad == 0);
+    assert!(resize(p, 8, -1) == 0);
+    assert!(resize(p, 8, 9223372036854775807) == 0);
     assert!(load64(p) == 9);
     free(p, 8);
+}
+
+test("short and page-crossing requests stay eight-byte aligned") {
+    for n in [1, 7, 8, 9, 15, 16, 17, 4095, 4096, 4097] {
+        let p = alloc(n);
+        assert!(p != 0);
+        assert!(p % 8 == 0);
+        store8(p + n - 1, 123);
+        let q = resize(p, n, n + 17);
+        assert!(q != 0);
+        assert!(q % 8 == 0);
+        assert!(load8(q + n - 1) == 123);
+        free(q, n + 17);
+    }
 }

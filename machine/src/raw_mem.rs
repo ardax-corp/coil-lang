@@ -238,21 +238,20 @@ pub fn host_mem_release_tree(heap: &mut Heap, args: &[Value]) -> Value {
 /// The host allocator never re-enters the heap. As for raw loads, the
 /// caller with a memory grant must supply valid pointers and sizes.
 pub const HOST_ALLOCATOR_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
-    (common::MEM_HOST_AVAILABLE_NATIVE, 0, |_, args| {
-        let result = unsafe { crate::host_allocator::invoke(common::MEM_HOST_AVAILABLE_ID, word(args, 0), word(args, 1), word(args, 2)) };
-        Value::from(result != 0)
+    (common::MEM_HOST_AVAILABLE_NATIVE, 0, |_, _| {
+        Value::from(crate::host_allocator::available())
     }),
     (common::MEM_HOST_ALLOC_NATIVE, 1, |_, args| {
-        let result = unsafe { crate::host_allocator::invoke(common::MEM_HOST_ALLOC_ID, word(args, 0), word(args, 1), word(args, 2)) };
-        Value::from(result as i64)
+        Value::from(crate::host_allocator::allocate(word(args, 0)) as i64)
     }),
     (common::MEM_HOST_RESIZE_NATIVE, 3, |_, args| {
-        let result = unsafe { crate::host_allocator::invoke(common::MEM_HOST_RESIZE_ID, word(args, 0), word(args, 1), word(args, 2)) };
+        let result = unsafe {
+            crate::host_allocator::resize(word(args, 0), word(args, 1), word(args, 2))
+        };
         Value::from(result as i64)
     }),
     (common::MEM_HOST_FREE_NATIVE, 2, |_, args| {
-        let result = unsafe { crate::host_allocator::invoke(common::MEM_HOST_FREE_ID, word(args, 0), word(args, 1), word(args, 2)) };
-        let _ = result;
+        unsafe { crate::host_allocator::free(word(args, 0), word(args, 1)) };
         unit()
     }),
 ];

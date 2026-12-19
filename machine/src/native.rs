@@ -156,6 +156,11 @@ pub const NATIVE_CTX_HOST_CALLS: i32 = std::mem::offset_of!(NativeCtx, host_call
 /// The host-native groups an AOT executable links ([`install_aot_host_groups`]).
 static AOT_HOST_GROUPS: std::sync::OnceLock<Vec<(crate::host_natives::HostPush, u32, u32)>> = std::sync::OnceLock::new();
 
+#[inline]
+pub(crate) fn linked_lifetime() -> bool {
+    cfg!(coil_linked_lifetime) && AOT_HOST_GROUPS.get().is_some()
+}
+
 /// Install the host-native groups an AOT executable's object lists
 /// (`coil_aot_host_groups`): its program calls no native outside them.
 ///
@@ -194,7 +199,9 @@ pub struct NativePad {
 /// and names their call sites only when asked.
 pub const SITES_SCAN: u64 = u64::MAX;
 
-/// Fresh JIT condition wait: [next, WAIT_SITE_TAG | site, homes, mask].
+/// Linked AOT call: [next, ACTIVE_HOMES_TAG | site, homes, exact mask].
+pub const ACTIVE_HOMES_TAG: u64 = 0x484f_4d45_0000_0000;
+/// Fresh condition wait: [next, WAIT_SITE_TAG | site, homes, mask].
 /// Only the high half distinguishes it from a normal two-word record.
 /// Backtraces still read the low 32 bits as the original site.
 pub const WAIT_SITE_TAG: u64 = 0x5741_4954_0000_0000;
@@ -1324,6 +1331,8 @@ impl GenFiber {
         Self {
             #[cfg(not(target_family = "wasm"))]
             coro: None,
+            #[cfg(coil_linked_lifetime)]
+            stop: Default::default(),
             stack_limit: 0,
             stack_base: 0,
             yielder: std::ptr::null(),
@@ -4053,6 +4062,8 @@ pub(crate) type GenCoro = corosensei::Coroutine<Option<u64>, (u64, YieldHomes), 
 /// `ObjCoroutine` while it is suspended (`gen_fiber.rs`).
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub struct GenFiber {
+    #[cfg(coil_linked_lifetime)]
+    pub(crate) stop: crate::lifetime::Stop,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) coro: Option<GenCoro>,
     pub(crate) stack_limit: usize,

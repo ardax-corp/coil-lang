@@ -133,7 +133,7 @@ impl ChunkDir {
     /// would get the freed block back and pay to zero all of it.
     fn zeroed<T>(stock: Option<SlabFn>) -> *mut T {
         const { assert!(std::mem::size_of::<T>() <= reuse::LEVEL) };
-        reuse::take(reuse::Kind::Level, stock).unwrap_or_else(|| map_chunk(reuse::LEVEL)).cast()
+        reuse::acquire(reuse::Kind::Level, stock).cast()
     }
 
     // Teardown can outlive the program. Use the embedded Coil operation

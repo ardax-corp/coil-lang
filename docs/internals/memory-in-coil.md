@@ -142,6 +142,21 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      the embedding's chunk allocator moved there, and the slab maps its
      chunks through it. Windows maps with `VirtualAlloc`, as the slab's
      chunks now do too (they were `alloc_zeroed`).
+   - On `x86_64-unknown-linux-gnu`, the private bootstrap object links
+     `machine/src/memory/pages_linux_x86_64.coil` for system pages. It takes
+     a block from the stock exchange or a miss, clears dirty blocks, reuses
+     clean directory levels without faulting them in and calls libc for
+     fresh mappings, protection, discard and unmap. Partial releases or
+     failed advice use an exact zero fill. The same object selects a byte
+     pool class from the padded length on allocation and free. Only system
+     mappings qualify for the pool's one spare above 32 KiB.
+     The target gate applies to the runtime library, including the native
+     interpreter and JIT hosts. User FFI grants and the hook ABI are unchanged.
+     Rust still freezes the provider at first use, dispatches embedding
+     callbacks, reports fatal allocation failures, holds the pool lock and
+     keeps the owner word alive. It owns the slab's tables, directory
+     registration, heap transfer and release scan orchestration. Stack
+     mappings bypass the embedding provider as before.
    - 7b. Done: the backend compiles the program's `alloc` hook a second
      time as `coil_strategy_alloc(ctx, class, slot) -> addr` (C convention,
      context in an argument, carried through the JIT, code image and AOT
@@ -354,8 +369,10 @@ Estimate: 7: 4-6 d, 8: 6-9 d, 9: 8-12 d, 10: 8-12 d, 11: 2-3 d, 12: 6-9 d,
       edges, retained cycles, resurrection, allocation pressure and the
       depth boundary. Compare the classifications in debug builds.
 
-Root enumeration, frame masks, suspension, finalizers and physical release
-remain runtime services. They depend on runtime layouts and object lifetime
-rules. Direct C calls alone cannot supply those guarantees. Counting uses
+The [Linux x86-64 GNU AOT lifetime driver](memory.md#linux-x86-64-gnu-aot-lifetime-driver)
+uses the linked Coil bootstrap for typed frame capture, suspension
+generations, finalizer claims and cleanup sequencing. Runtime services
+still supply scheduler and heap facts, execute callbacks and perform
+physical release. Counting uses
 precise roots and counted owners. MarkSweep's conservative stack and
 register scan is a separate collector.

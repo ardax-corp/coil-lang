@@ -22,9 +22,21 @@ pub fn module(target: &str) -> ObjectModule {
 
 pub fn emit(m: &mut ObjectModule, f: &MirFunc, name: &str) {
     assert_eq!(f.params.len(), 2);
+    emit_body(m, f, name, None);
+}
+
+pub fn emit_linked(m: &mut ObjectModule, f: &MirFunc, name: &str, imports: &[&str]) {
+    emit_body(m, f, name, Some(imports));
+}
+
+fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&str]>) {
     let symbol = format!("coil_bootstrap_{name}");
     let mut ctx = m.make_context();
-    ctx.func.signature.params.extend([AbiParam::new(I64); 3]);
+    let context = usize::from(linked.is_none());
+    ctx.func
+        .signature
+        .params
+        .extend(vec![AbiParam::new(I64); context + f.params.len()]);
     ctx.func.signature.returns.push(AbiParam::new(I64));
     let id = m
         .declare_function(&symbol, Linkage::Export, &ctx.func.signature)
@@ -36,6 +48,18 @@ pub fn emit(m: &mut ObjectModule, f: &MirFunc, name: &str) {
         .declare_function("coil_bootstrap_primitive", Linkage::Import, &sig)
         .unwrap();
     let service = m.declare_func_in_func(service, &mut ctx.func);
+    let imports: Vec<_> = linked
+        .unwrap_or_default()
+        .iter()
+        .map(|&symbol| {
+            let (params, result) = bootstrap_bytes::abi(symbol);
+            let mut sig = m.make_signature();
+            sig.params.extend(params.iter().copied().map(AbiParam::new));
+            sig.returns.extend(result.map(AbiParam::new));
+            let id = m.declare_function(symbol, Linkage::Import, &sig).unwrap();
+            (symbol, m.declare_func_in_func(id, &mut ctx.func))
+        })
+        .collect();
     let mut fb = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb);
     let regs: Vec<_> = f.types.iter().map(|_| b.declare_var(I64)).collect();
@@ -44,7 +68,7 @@ pub fn emit(m: &mut ObjectModule, f: &MirFunc, name: &str) {
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
     let args = b.block_params(entry).to_vec();
-    for (param, &arg) in f.params.iter().zip(&args[1..]) {
+    for (param, &arg) in f.params.iter().zip(&args[context..]) {
         b.def_var(regs[param.index()], arg);
     }
     let zero = b.ins().iconst(I64, 0);
@@ -67,6 +91,37 @@ pub fn emit(m: &mut ObjectModule, f: &MirFunc, name: &str) {
         }
         for inst in &bb.insts {
             let (dst, v) = match inst {
+                // bootstrap_bytes validated the exact import and all uses
+                // of its three static binding words before entering here.
+                MirInst::LoadStatic { .. } if linked.is_some() => continue,
+                MirInst::ExternCall {
+                    dest, args, sig, ..
+                } if linked.is_some() => {
+                    let &(symbol, import) = imports.iter().find(|(s, _)| *s == sig.symbol).unwrap();
+                    let (types, result) = bootstrap_bytes::abi(symbol);
+                    let params: Vec<_> = args[3..]
+                        .iter()
+                        .zip(types)
+                        .map(|(p, &ty)| {
+                            let word = read!(p);
+                            if ty == I64 {
+                                word
+                            } else {
+                                b.ins().ireduce(ty, word)
+                            }
+                        })
+                        .collect();
+                    let call = b.ins().call(import, &params);
+                    let value = match result {
+                        None => zero,
+                        Some(I64) => b.inst_results(call)[0],
+                        Some(_) => {
+                            let value = b.inst_results(call)[0];
+                            b.ins().sextend(I64, value)
+                        }
+                    };
+                    (dest, value)
+                }
                 MirInst::Probe { .. } => continue,
                 MirInst::Phi { dest, .. } => {
                     let v = b.block_params(blocks[i])[phi];
