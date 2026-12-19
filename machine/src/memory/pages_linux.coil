@@ -1,0 +1,21 @@
+const PRIVATE_ANONYMOUS = 34;
+
+const DONTNEED = 4;
+
+extern "c" {
+    fn madvise(int addr, int len, int advice) -> int;
+}
+
+fn system_release(int addr, int len, int mask) -> int {
+    if addr == 0 || len <= 0 {
+        return 0;
+    }
+    // Advice rounds up to whole pages. Preserve both neighbors for a
+    // subrange and preserve the zero-fill guarantee if advice fails.
+    if ((addr | len) & mask) == 0 {
+        if madvise(addr, len, DONTNEED) == 0 {
+            return 0;
+        }
+    }
+    return memset(addr, 0, len);
+}

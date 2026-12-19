@@ -3,19 +3,28 @@
 use super::*;
 use cranelift_object::ObjectModule;
 
-// LP64, little endian, 64-bit off_t and the same Linux mmap flags.
-// Do not infer this ABI for x32, ILP32, Android or other Unix targets.
-pub fn supported(target: &str) -> bool {
-    matches!(
-        target,
-        "x86_64-unknown-linux-gnu"
-            | "aarch64-unknown-linux-gnu"
-            | "x86_64-unknown-linux-musl"
-            | "aarch64-unknown-linux-musl"
-    )
+#[derive(Clone, Copy)]
+pub enum Platform {
+    Linux,
+    Darwin,
 }
 
-pub fn compile() -> Vec<native_mir::NativeBody> {
+pub fn platform(target: &str) -> Option<Platform> {
+    match target {
+        "x86_64-unknown-linux-gnu"
+        | "aarch64-unknown-linux-gnu"
+        | "x86_64-unknown-linux-musl"
+        | "aarch64-unknown-linux-musl" => Some(Platform::Linux),
+        "x86_64-apple-darwin" | "aarch64-apple-darwin"
+            if std::env::var("COIL_TEST_DARWIN_MEMORY").as_deref() == Ok("1") =>
+        {
+            Some(Platform::Darwin)
+        }
+        _ => None,
+    }
+}
+
+pub fn compile(platform: Platform) -> Vec<native_mir::NativeBody> {
     native_mir::start_native_capture();
     let mut pipeline = compiler::Pipeline::new();
     pipeline.grant_libc();
@@ -26,17 +35,23 @@ pub fn compile() -> Vec<native_mir::NativeBody> {
     pipeline.set_keep_fns_in(Some(std::sync::Arc::new(|p: &str| {
         p.ends_with("<input>.coil")
     })));
+    let pages = match platform {
+        Platform::Linux => include_str!("src/memory/pages_linux.coil"),
+        Platform::Darwin => include_str!("src/memory/pages_darwin.coil"),
+    };
+    let bytes = include_str!("src/memory/bytes_unix64.coil");
+    let common = include_str!("src/memory/pages_unix64.coil");
     pipeline
-        .compile_src(concat!(
-            include_str!("src/memory/bytes_linux64.coil"),
-            "\n",
-            include_str!("src/memory/pages_linux64.coil")
-        ))
+        .compile_src(&format!("{bytes}\n{pages}\n{common}"))
         .expect("compile system memory provider");
     native_mir::take_native_capture()
 }
 
-pub fn emit(module: &mut ObjectModule, bodies: &[native_mir::NativeBody]) {
+pub fn emit(module: &mut ObjectModule, platform: Platform, bodies: &[native_mir::NativeBody]) {
+    let release = match platform {
+        Platform::Linux => &["madvise", "memset"],
+        Platform::Darwin => &["coil_darwin_release_pages", "memset"],
+    };
     // Keep an exact import set per entry, including the original byte
     // hooks' parameter forwarding checks. Page hooks compute their flags.
     for (name, arity, imports, operands) in [
@@ -48,7 +63,7 @@ pub fn emit(module: &mut ObjectModule, bodies: &[native_mir::NativeBody]) {
         ("system_map", 3, &["mmap", "memset"], None),
         ("system_unmap", 2, &["munmap"], None),
         ("system_protect", 4, &["mprotect"], None),
-        ("system_release", 3, &["madvise", "memset"], None),
+        ("system_release", 3, release, None),
     ] {
         let f = &bodies
             .iter()
@@ -130,11 +145,12 @@ pub fn emit(module: &mut ObjectModule, bodies: &[native_mir::NativeBody]) {
 
 use cranelift_codegen::ir::Type;
 
-/// Linux LP64 prototypes for the private unit alone. Coil sees only int words.
+/// Unix LP64 prototypes for the private unit alone. Coil sees only int words.
 pub fn abi(symbol: &str) -> (&'static [Type], Option<Type>) {
     use cranelift_codegen::ir::types::{I32, I64};
     match symbol {
         "coil_cleanup_host" => (&[I64, I64, I64], Some(I64)),
+        "coil_darwin_release_pages" => (&[I64, I64], Some(I64)),
         "getpagesize" => (&[], Some(I32)),
         "malloc" => (&[I64], Some(I64)),
         "realloc" => (&[I64, I64], Some(I64)),
