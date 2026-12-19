@@ -3,6 +3,7 @@ use crate::collect::{CleanupStep, CleanupTurn, PendingCleanup};
 use crate::driver::WaitAccess;
 
 unsafe extern "C" {
+    fn coil_bootstrap_generator_view(ctx: u64, facts: *const u64, empty: u64) -> u64;
     fn coil_bootstrap_pending_cleanup(ctx: u64, facts: *const u64, turn: u64) -> u64;
     fn coil_bootstrap_wait_access(ctx: u64, facts: *const u64, phase: u64) -> u64;
     fn coil_bootstrap_publish_stop(ctx: u64, state: u64, publish: u64) -> u64;
@@ -73,6 +74,15 @@ impl Stop {
     pub(crate) fn update(&mut self, publish: bool) -> u64 {
         // SAFETY: this exclusive two-word borrow ends before a switch.
         unsafe { coil_bootstrap_publish_stop(0, self.0.as_mut_ptr() as u64, u64::from(publish)) }
+    }
+
+    /// Shared admission for counted edge enumeration and cycle close.
+    pub(crate) fn generator_view(&self, started: bool, suspended: bool, frame: (u64, u64)) -> Option<(u64, u64)> {
+        let [last, live] = self.0;
+        let facts = [u64::from(started), u64::from(suspended), last, live, frame.0, frame.1];
+        // SAFETY: only the six local facts are read, never the frame.
+        let admit = unsafe { coil_bootstrap_generator_view(0, facts.as_ptr(), crate::native::GEN_FRAME_EMPTY) };
+        (admit == 1).then_some(frame)
     }
 
     /// # Safety
@@ -202,6 +212,26 @@ unsafe fn homes(base: *const u64, mask: u64, generation: u64, expected: u64, out
 mod tests {
     use super::*;
     use CleanupStep::*;
+
+    #[test]
+    fn generator_cycle_admission_requires_a_current_stop_and_complete_map() {
+        use crate::native::GEN_FRAME_EMPTY;
+        let mut stop = Stop::default();
+        let words = [17u64, 23];
+        let frame = (words.as_ptr() as u64, 2);
+        assert_eq!(stop.generator_view(true, true, frame), None);
+        stop.update(true);
+        assert_eq!(stop.generator_view(false, true, frame), None);
+        assert_eq!(stop.generator_view(true, false, frame), None);
+        assert_eq!(stop.generator_view(true, true, (0, 0)), None);
+        assert_eq!(stop.generator_view(true, true, (GEN_FRAME_EMPTY, 1)), None);
+        let empty = (GEN_FRAME_EMPTY, 0);
+        assert_eq!(stop.generator_view(true, true, empty), Some(empty));
+        assert_eq!(stop.generator_view(true, true, frame), Some(frame));
+        assert_eq!(Stop([2, 1]).generator_view(true, true, frame), None);
+        stop.update(false);
+        assert_eq!(stop.generator_view(true, true, frame), None);
+    }
 
     #[test]
     fn pending_drop_rechecks_registration_and_claim_at_each_turn() {

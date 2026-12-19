@@ -881,9 +881,12 @@ in the same build keeps its original path.
   depth, private counts, finalized leaves and external aliases before
   consuming the child.
 * A yielded generator lends counted edges to its coroutine so
-  an unreachable cycle can still be closed. Resume and close revoke
-  the generation before switching. A missing generator map leaves
-  the coroutine ineligible for cycle reclamation.
+  an unreachable cycle can still be closed. Coil's `generator_view`
+  checks the started and suspended state, matching live generation,
+  and map shape for both edge enumeration and cycle close. An empty
+  map is valid only with a zero mask. Missing or inconsistent evidence
+  keeps the coroutine out of cycle reclamation. Rust supplies the live
+  continuation and revokes its generation before resume or close.
 * Coil captures contiguous Value spans including static kinds, running
   generators, task arguments and temporary callback owners. Rust still
   supplies context heads, task and library handles, the pending queue,

@@ -140,6 +140,28 @@ fn capture_homes(int span, int expected) -> int {
     return n;
 }
 
+// Cycle discovery must see the same generator frame that a cycle
+// close would consume. A known empty map permits close with no edges.
+// Missing evidence keeps the generator and its outgoing counts live.
+// [started, suspended, last generation, live generation, base, mask].
+// The base is only compared here. Capture reads the selected homes.
+fn generator_view(int facts, int empty) -> int {
+    if load64(facts) == 0 || load64(wrapping_add(facts, 8)) == 0 {
+        return 0;
+    }
+    let last = load64(wrapping_add(facts, 16));
+    let live = load64(wrapping_add(facts, 24));
+    if live == 0 || last != live {
+        return 0;
+    }
+    let base = load64(wrapping_add(facts, 32));
+    let mask = load64(wrapping_add(facts, 40));
+    if base == 0 || (base == empty && mask != 0) {
+        return 0;
+    }
+    return 1;
+}
+
 // A continuation owns [last generation, live generation] for its entire
 // lifetime. Revoke before any switch or reset. Never wrap on re-park.
 fn publish_stop(int state, int publish) -> int {
