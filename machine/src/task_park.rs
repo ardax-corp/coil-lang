@@ -357,6 +357,34 @@ mod tests {
         assert!(s.reactor.cancel_waits_for(eight).is_empty(), "the timed-out wait left the reactor");
     }
 
+    /// A sleep and an I/O wait whose deadlines have both passed wake in
+    /// deadline order, whatever order their timers were set in; readiness
+    /// that came with a deadline still runs first.
+    #[test]
+    fn expired_sleeps_and_io_timeouts_wake_in_deadline_order() {
+        use crate::task::{Block, TaskState};
+        let mut rt = runtime(4, vec![7]);
+        let now = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        // The I/O wait's timer is set first but is due last.
+        park_on(&mut rt, 2, 8, Some(now - ms(1)));
+        park_on(&mut rt, 3, 7, Some(now - ms(30)));
+        let s = rt.sched.as_mut().unwrap();
+        for (id, due) in [(1, now - ms(20)), (4, now - ms(5))] {
+            let rec = s.tasks.get_mut(&id).unwrap();
+            rec.state = TaskState::Blocked;
+            rec.block = Some(Block::Sleep);
+            s.add_timer(id, due);
+        }
+        assert!(rt.task_wait_events());
+        let s = rt.sched.as_ref().unwrap();
+        // 3 was ready; then by deadline: sleep 1 (-20), sleep 4 (-5), I/O 2 (-1).
+        assert_eq!(s.run_queue.iter().copied().collect::<Vec<_>>(), [3, 1, 4, 2]);
+        assert_eq!(io_result(&rt, 3), Some(Ok(())));
+        assert_eq!(io_result(&rt, 2), Some(Err(crate::io::IoErrorTag::TimedOut)));
+        assert!(s.io_waits.is_empty() && s.parks.live() == 0);
+    }
+
     /// park → wake → repark through the scheduler: the first wait's timer
     /// and its token end nothing once the task waits again.
     #[test]
