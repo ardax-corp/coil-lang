@@ -734,27 +734,37 @@ impl Scheduler {
     /// wait a stream close ended. True when one was.
     pub(crate) fn take_posted(&mut self) -> bool {
         let mut events = Vec::new();
-        let any = self.take_posted_into(&mut events);
-        self.settle_io(&events) | any
+        let threads = self.take_posted_into(&mut events);
+        // As before task::park: the closes wake first, then the threads.
+        let woke = self.settle_io(&events);
+        self.wake_threads(&threads) | woke
     }
 
-    /// [`Self::take_posted`], leaving the closes in `events` for the
-    /// turn's [`Self::settle_io`]. True when a thread wait woke.
-    pub(crate) fn take_posted_into(&mut self, events: &mut Vec<(u64, crate::task_park::Event, WaitToken)>) -> bool {
+    /// [`Self::take_posted`] without waking anyone yet: the closes go to
+    /// `events` for the turn's settle; the tasks whose thread waits were
+    /// posted are returned, to wake after the turn's I/O reports.
+    pub(crate) fn take_posted_into(&mut self, events: &mut Vec<(u64, crate::task_park::Event, WaitToken)>) -> Vec<TaskId> {
         use crate::task_park::Event;
         for token in self.waker.take_closed() {
             events.extend(self.io_event(token, Event::Closed));
         }
-        let mut any = false;
+        let mut threads = Vec::new();
         for key in self.waker.take() {
             if let Some(id) = self.thread_waits.remove(&key)
                 && self.tasks.get(&id).is_some_and(|r| r.block == Some(Block::Thread(key)))
             {
-                self.make_ready(id, Wake::Retry);
-                any = true;
+                threads.push(id);
             }
         }
-        any
+        threads
+    }
+
+    /// Wake the tasks [`Self::take_posted_into`] found posted. True when one woke.
+    fn wake_threads(&mut self, threads: &[TaskId]) -> bool {
+        for &id in threads {
+            self.make_ready(id, Wake::Retry);
+        }
+        !threads.is_empty()
     }
 
     /// Park the current task `task` on the I/O wait `token` (registered
@@ -806,12 +816,13 @@ impl Scheduler {
     }
 
     /// One scheduler turn's I/O settlement: `events` (the turn's readiness
-    /// and closes), then the `expired` timers, in deadline order. Every
+    /// and closes), then the posted thread waits `threads`, then the
+    /// `expired` timers, in deadline order (the order before task::park). Every
     /// expired I/O wait's timeout goes to `task::park` with the turn's
     /// reports, so readiness or a close that came with the deadline wins;
     /// a timeout that wins wakes its task in its timer's place among the
     /// expired sleeps, so tasks whose deadlines passed run in deadline order.
-    pub(crate) fn settle_turn(&mut self, mut events: Vec<(u64, crate::task_park::Event, WaitToken)>, expired: &[(TaskId, Option<Block>)]) {
+    pub(crate) fn settle_turn(&mut self, mut events: Vec<(u64, crate::task_park::Event, WaitToken)>, threads: &[TaskId], expired: &[(TaskId, Option<Block>)]) {
         use crate::task_park::Event;
         for (_, block) in expired {
             if let Some(Block::Io(token, _) | Block::IoRetry(token)) = *block {
@@ -828,6 +839,7 @@ impl Scheduler {
                 }
             }
         }
+        self.wake_threads(threads);
         for &(id, block) in expired {
             match block {
                 Some(Block::Sleep) => self.make_ready(id, Wake::Unit),
@@ -1369,9 +1381,9 @@ impl crate::runtime::Runtime {
             std::thread::sleep(t);
         }
         let s = self.sched.as_mut().expect("scheduler");
-        s.take_posted_into(&mut events);
+        let threads = s.take_posted_into(&mut events);
         let expired = s.expired_timers(std::time::Instant::now());
-        s.settle_turn(events, &expired);
+        s.settle_turn(events, &threads, &expired);
         true
     }
 
