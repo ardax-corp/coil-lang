@@ -247,6 +247,50 @@ fn carve(int class, int bounds) -> int {
     return first;
 }
 
+// AdoptionFacts belongs to a stopped, promoted job. A strategy that
+// never frees would transfer garbage too. Every word between the two
+// capabilities and the byte count is an independent ownership blocker.
+#[no_alloc]
+fn adoptable(int facts, int resident) -> int {
+    if load64(facts) != 1 || load64(wrapping_add(facts, 8)) != 1 {
+        return 0;
+    }
+    let offset = 16;
+    while offset < 88 {
+        if load64(wrapping_add(facts, offset)) != 0 {
+            return 0;
+        }
+        offset = wrapping_add(offset, 8);
+    }
+    // Need at least a quarter live. Resident bytes are whole chunks.
+    // Divide first to avoid overflowing on large unsigned live counts.
+    let live = load64(wrapping_add(facts, 88));
+    if live < 0 || live >= (resident >> 2) {
+        return 1;
+    }
+    return 0;
+}
+
+// Pairs of [joiner, incoming] for adopted chunks, bytes and objects.
+// Scan only the previous batch before adding this job, even when the
+// stock is full. The owner commits the totals after physical transfer.
+#[no_alloc]
+fn adoption_counts(int counts, int interval) -> int {
+    let previous = load64(counts);
+    let budget = 0;
+    if previous >= interval {
+        budget = previous;
+        store64(counts, 0);
+    }
+    let offset = 0;
+    while offset < 48 {
+        let cell = wrapping_add(counts, offset);
+        store64(cell, wrapping_add(load64(cell), load64(wrapping_add(cell, 8))));
+        offset = wrapping_add(offset, 16);
+    }
+    return budget;
+}
+
 // Initialize the shared stock once, even for heaps with no program.
 // Keep up to 16 MiB of chunks and 32 directory levels. Check for empty
 // chunks after taking over at least 64 chunks from completed jobs.
@@ -427,8 +471,7 @@ fn refill_candidate(int rows, int request) -> int {
     return 0;
 }
 
-// Rows are [chunk index, free slot count]. Spare (-1) and previously
-// released (-2) markers follow the counts, in scan precedence order.
+// Rows are [chunk index, free slot count], including unallocated tails.
 #[no_alloc]
 fn count_free_slots(int rows, int request) -> int {
     let count = load64(request);
@@ -436,12 +479,42 @@ fn count_free_slots(int rows, int request) -> int {
     while count != 0 {
         let cell = wrapping_add(tally, load64(rows) << 3);
         let value = load64(wrapping_add(rows, 8));
-        if value >= 0 {
-            value = wrapping_add(load64(cell), value);
-        }
-        store64(cell, value);
+        store64(cell, wrapping_add(load64(cell), value));
         rows = wrapping_add(rows, 16);
         count = wrapping_sub(count, 1);
+    }
+    return 0;
+}
+
+// Finalize the whole tally once, before the first segment scan. Reset
+// spares have no free slots linked. Inactive records always win, even
+// over a spare marker. Missing flag bytes mean resident and owned.
+#[no_alloc]
+fn prepare_scan(int tally, int request) -> int {
+    let chunks = load64(request);
+    let cursor = load64(wrapping_add(request, 8));
+    let classes = load64(wrapping_add(request, 16));
+    let flags = load64(wrapping_add(request, 24));
+    let count = load64(wrapping_add(request, 32));
+    while classes != 0 {
+        let rec = load64(wrapping_add(cursor, LAYOUT_BUMP_SPARE));
+        while rec != 0 {
+            let index = load64(wrapping_add(rec, LAYOUT_CHUNK_INDEX));
+            if index < 0 || index >= chunks {
+                return -1;
+            }
+            store64(wrapping_add(tally, index << 3), -1);
+            rec = load64(wrapping_add(rec, LAYOUT_CHUNK_LINK));
+        }
+        cursor = wrapping_add(cursor, LAYOUT_BUMP_BYTES);
+        classes = wrapping_sub(classes, 1);
+    }
+    let i = 0;
+    while i < count && i < chunks {
+        if load8(wrapping_add(flags, i)) & 1 != 0 {
+            store64(wrapping_add(tally, i << 3), -2);
+        }
+        i = wrapping_add(i, 1);
     }
     return 0;
 }

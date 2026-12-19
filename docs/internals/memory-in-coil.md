@@ -142,6 +142,21 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      the embedding's chunk allocator moved there, and the slab maps its
      chunks through it. Windows maps with `VirtualAlloc`, as the slab's
      chunks now do too (they were `alloc_zeroed`).
+   - On `x86_64-unknown-linux-gnu`, the private bootstrap object links
+     `machine/src/memory/pages_linux_x86_64.coil` for system pages. It takes
+     a block from the stock exchange or a miss, clears dirty blocks, reuses
+     clean directory levels without faulting them in and calls libc for
+     fresh mappings, protection, discard and unmap. Partial releases or
+     failed advice use an exact zero fill. The same object selects a byte
+     pool class from the padded length on allocation and free. Only system
+     mappings qualify for the pool's one spare above 32 KiB.
+     The target gate applies to the runtime library, including the native
+     interpreter and JIT hosts. User FFI grants and the hook ABI are unchanged.
+     Rust still freezes the provider at first use, dispatches embedding
+     callbacks, reports fatal allocation failures, holds the pool lock and
+     keeps the owner word alive. It owns the slab's tables, directory
+     registration, heap transfer and release scan orchestration. Stack
+     mappings bypass the embedding provider as before.
    - 7b. Done: the backend compiles the program's `alloc` hook a second
      time as `coil_strategy_alloc(ctx, class, slot) -> addr` (C convention,
      context in an argument, carried through the JIT, code image and AOT
@@ -242,12 +257,23 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      second Rust implementation. Interpreter paths can also use the
      program's interpreted entries when supplied.
    - Slab release (#3382). The host in `machine/src/memory/slab/`
-     walks the lists while it owns the pages and resolves slot membership.
+     walks freed slots while it owns the pages and resolves slot membership.
      The following helpers are linked by `machine/build.rs` and have
      no program hook IDs or archive entries.
      - `stock_limits` initializes retention once per process. Keep at
        most 256 chunks and 32 directory levels. Check for returns after
-       adopting at least 64 chunks. The host owns the adoption counter.
+       adopting at least 64 chunks.
+     - `adoptable` runs after the worker stops and promotes the nursery.
+       The worker validates the result slot before shutdown. The host
+       samples capabilities, sharing, remote frees, nursery and per-object
+       state into `AdoptionFacts`. Coil requires both capabilities, no
+       blockers and live bytes covering at least a quarter of resident
+       slab bytes.
+     - `adoption_counts` plans the previous batch's return budget and
+       the new adopted chunk, allocated byte and live object totals. The
+       host attempts returns before transferring the incoming slab and
+       commits the totals afterwards. Publication, directory edits and
+       ownership of backing allocations stay with the host.
      - `stock_budget` bounds the scan by the requested chunk count and
        the room in a locked snapshot. Inconsistent counts grant no room.
        The snapshot reserves nothing. The existing `stock` hook rechecks
@@ -256,12 +282,24 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      - `refill_candidate` selects a nonempty released list with the
        requested size and alignment. Old, nursery and region refills
        share this slow path after local slots and any spares run out.
-       The host checks the newest chunk's record, release mask and
-       retirement state before popping it. A miss leaves the stock
-       and mapping paths unchanged.
+       The host verifies the newest chunk's record and class before
+       committing the transition and popping its index.
+     - `chunk_transition` in `machine/src/memory/slab/lifecycle.coil`
+       changes one writer-owned byte per chunk and returns the updated
+       inactive count. Both released and retired records leave the slot
+       walk. Released records remain owned and may be carved again.
+       Retired records permanently leave publication, transfer and drop,
+       even if another heap reuses their address before publication.
+     - `detach_level` consumes the one-based slots recorded by `add_chunk`.
+       After the last reader and tag unlink, the host supplies each slot
+       and finally zero for the root. Only a successful detachment returns
+       an address to the stock. Repeated teardown returns nothing.
      - `count_free_slots` reduces bounded batches of chunk indices and
-       counts, then applies spare and already-released markers. The
-       existing `scan` hook selects chunks under the two budgets.
+       free counts, including unallocated tails.
+     - `prepare_scan` walks all nursery spare lists once per scan, checks
+       each index and marks the tally directly. Inactive records override
+       spare markers. The existing `scan` hook then selects chunks one
+       segment at a time under the two budgets.
      - `prune_nursery_chunks` unlinks selected records from used and
        spare lists while the records are stable.
      - `filter_free_slots` preserves survivor order and returns only
@@ -269,7 +307,7 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
        first survivor, tail and pending gap. Nursery classes reuse
        their snapshot so no freed slot is read twice (#3291).
      Rust commits links and cursor resets before publishing a chunk to
-     the stock or releasing pages. It retains directory membership,
+     the stock or releasing pages. It retains global registration and cache invalidation,
      allocation provenance, mapping and embedding callbacks, locking,
      remote queue synchronization and heap transfer. Missing program
      hooks for directory operations, class lookup, carve, allocation,
@@ -354,8 +392,10 @@ Estimate: 7: 4-6 d, 8: 6-9 d, 9: 8-12 d, 10: 8-12 d, 11: 2-3 d, 12: 6-9 d,
       edges, retained cycles, resurrection, allocation pressure and the
       depth boundary. Compare the classifications in debug builds.
 
-Root enumeration, frame masks, suspension, finalizers and physical release
-remain runtime services. They depend on runtime layouts and object lifetime
-rules. Direct C calls alone cannot supply those guarantees. Counting uses
+The [Linux x86-64 GNU AOT lifetime driver](memory.md#linux-x86-64-gnu-aot-lifetime-driver)
+uses the linked Coil bootstrap for typed frame capture, suspension
+generations, finalizer claims and cleanup sequencing. Runtime services
+still supply scheduler and heap facts, execute callbacks and perform
+physical release. Counting uses
 precise roots and counted owners. MarkSweep's conservative stack and
 register scan is a separate collector.

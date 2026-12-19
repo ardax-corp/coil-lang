@@ -107,7 +107,7 @@ struct TaskFiber {
     /// Its stack's base (highest address), for the tracing collector's
     /// scan ([`crate::conservative`]).
     stack_base: usize,
-    /// Borrowed from the stopped JIT call. Only readable while the
+    /// Borrowed from the stopped native call. Only readable while the
     /// scheduler grants permission. Never used for generator close.
     wait: Option<WaitHomes>,
     /// The lowest address native code on it may use.
@@ -124,7 +124,17 @@ struct TaskFiber {
 }
 
 #[cfg(not(target_family = "wasm"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WaitAccess {
+    Defer,
+    Homes,
+    Recheck,
+}
+
+#[cfg(not(target_family = "wasm"))]
 struct WaitHomes {
+    #[cfg(coil_linked_lifetime)]
+    generation: u64,
     record_depth: std::num::NonZeroUsize,
     stopped: FrameHomes,
     caller: Option<FrameHomes>,
@@ -190,7 +200,47 @@ impl TaskFiber {
         let (rec, pc) = task()?;
         if code.site(entry as u32)?.body_id as usize != pc { return None }
         let record_depth = std::num::NonZeroUsize::new(self.stack_base.checked_sub(record as usize)?)?;
-        Some((WaitHomes { record_depth, stopped: read(p)?, caller }, rec))
+        Some((WaitHomes {
+            #[cfg(coil_linked_lifetime)]
+            generation: 0,
+            record_depth, stopped: read(p)?, caller,
+        }, rec))
+    }
+
+    fn retirement_access(&self, rec: &crate::task::TaskRec, queued: usize) -> WaitAccess {
+        use crate::task::{Block, Cancel, TaskState, Wake, STATUS_OK};
+        #[cfg(coil_linked_lifetime)]
+        if crate::native::linked_lifetime() {
+            return crate::lifetime::wait_access(rec, crate::lifetime::WaitPhase::Retire, self.wait.is_some(), queued);
+        }
+        if rec.cancel != Cancel::None || !rec.started || rec.shield != 0 { return WaitAccess::Defer }
+        if rec.wait_published && rec.notified_wait.is_none() && rec.state == TaskState::Blocked
+            && matches!(rec.block, Some(Block::Cond(_))) && rec.wake.is_none()
+        {
+            WaitAccess::Homes
+        } else if rec.notified_wait.is_some() && !rec.wait_published && self.wait.is_none()
+            && rec.state == TaskState::Ready && rec.block.is_none()
+            && matches!(rec.wake, Some(Wake::Status(STATUS_OK))) && queued == 1
+        {
+            WaitAccess::Recheck
+        } else {
+            WaitAccess::Defer
+        }
+    }
+
+    #[cfg(coil_linked_lifetime)]
+    fn capture_wait(&self, rec: &crate::task::TaskRec, oracle: bool, words: &mut [u64; 64], mut visit: impl FnMut(u64)) -> Option<()> {
+        let wait = self.wait.as_ref()?;
+        let current = rec.wait_stop.current()?;
+        for frame in std::iter::once(&wait.stopped).chain(&wait.caller) {
+            // SAFETY: wait_homes checked stack bounds, sites and masks.
+            // No switch can intervene during capture or terminal teardown.
+            let n = unsafe {
+                crate::lifetime::read_homes(frame.base.as_ptr(), frame.mask, wait.generation, current, words, oracle)?
+            };
+            for &word in &words[..n] { visit(word); }
+        }
+        Some(())
     }
 
     fn visit_wait(&self, visit: impl FnMut(u64)) {
@@ -238,6 +288,18 @@ fn direct_wait_record_preserves_the_site_and_bounds_the_borrow() {
     let mut words = Vec::new();
     fiber.visit_wait(|w| words.push(w));
     assert_eq!(words, [11, 33]);
+    #[cfg(coil_linked_lifetime)]
+    {
+        let mut rec = crate::task::TaskRec::new(None, 1);
+        fiber.wait.as_mut().unwrap().generation = rec.wait_stop.update(true);
+        let mut captured = Vec::new();
+        fiber.capture_wait(&rec, false, &mut [0; 64], |word| captured.push(word)).unwrap();
+        assert_eq!(captured, words);
+        rec.withdraw_wait();
+        // The same stack address cannot reauthorize a previous stop.
+        rec.wait_stop.update(true);
+        assert!(fiber.capture_wait(&rec, false, &mut [0; 64], |_| panic!("stale read")).is_none());
+    }
     fiber.wait = None;
     assert!(read(&fiber, &ctx, 13).is_none());
     fiber.stack_base -= 8;
@@ -970,10 +1032,10 @@ impl<'a> Driver<'a> {
         if drops.is_empty() {
             return true;
         }
-        use crate::collect::CleanupStep::*;
+        use crate::collect::{CleanupStep::*, CleanupTurn, PendingCleanup};
         let n = self.rt.ffi_arg_roots.len();
         let mut ok = true;
-        for op in crate::collect::cleanup_steps(self.rt, drops.len(), drops.len()) {
+        crate::collect::cleanup_driver(self.rt, drops.len(), drops.len())(&mut |op| {
             match op {
                 Retain(i) => self.rt.heap.rc_retain(Value::from(drops[i].addr())),
                 Enter => {
@@ -983,10 +1045,10 @@ impl<'a> Driver<'a> {
                 Invoke(i) => {
                     // A panic stops calls but still unwinds all temporary owners.
                     if !ok || self.finalizer_aborted {
-                        continue;
+                        return ok;
                     }
                     let obj = drops[i];
-                    let Some(pc) = self.rt.pending_finalizer(obj) else { continue };
+                    let PendingCleanup::Drop(pc) = self.rt.pending_cleanup(obj, CleanupTurn::Scope) else { return ok };
                     let val = Value::from(obj.addr());
                     if self.rt.claim_finalizer(val) {
                         ok = self.call(pc as usize, &[val]).is_some();
@@ -995,7 +1057,8 @@ impl<'a> Driver<'a> {
                 Leave => self.rt.ffi_arg_roots.truncate(n),
                 Release(i) => { self.rt.heap.rc_drop(Value::from(drops[i].addr())); }
             }
-        }
+            ok
+        });
         ok
     }
 
@@ -1006,7 +1069,17 @@ impl<'a> Driver<'a> {
         }
         // Plan the entire shutdown batch before invoking anything: a
         // callback can mutate the heap or run another pending callback.
-        for (val, pc) in self.shutdown_cleanup_plan() {
+        let queue = self.shutdown_cleanup_plan();
+        #[cfg(coil_linked_lifetime)]
+        if crate::native::linked_lifetime() {
+            return crate::lifetime::drive(0, queue.len(), &mut |op| {
+                let crate::collect::CleanupStep::Invoke(i) = op else { unreachable!() };
+                let (val, pc) = queue[i];
+                GcHost::run_pending(self, val, pc);
+                !self.finalizer_aborted
+            });
+        }
+        for (val, pc) in queue {
             GcHost::run_pending(self, val, pc);
         }
     }
@@ -2459,7 +2532,7 @@ impl Driver<'_> {
             debug_assert!(!rec.wait_published);
             rec.notified_wait = None;
             rec.mir_wait = None;
-            rec.wait_published = false;
+            rec.withdraw_wait();
             rec.state = TaskState::Running;
             rec.started = true;
             let wake = rec.wake.take();
@@ -2578,8 +2651,20 @@ impl Driver<'_> {
                     f.wait = Some(homes);
                     let mut local = true;
                     f.visit_wait(|addr| local &= self.rt.heap.owns_slot(addr));
+                    #[cfg(coil_linked_lifetime)]
+                    if crate::native::linked_lifetime() {
+                        use crate::lifetime::{WaitPhase, wait_access};
+                        let lend = wait_access(rec, WaitPhase::Publish, local, 0) == WaitAccess::Homes;
+                        let next = rec.wait_stop.update(lend);
+                        f.wait.as_mut().unwrap().generation = next;
+                        rec.wait_published = next != 0;
+                        rec.notified_wait = None;
+                        if !rec.wait_published { f.wait = None; }
+                        return false;
+                    }
                     rec.publish_wait(local);
                     if !rec.wait_published {
+                        rec.withdraw_wait();
                         f.wait = None;
                     }
                 }
@@ -2605,7 +2690,7 @@ impl Driver<'_> {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn retire_stopped_main_child(&mut self) {
         use crate::memory::{CoroState, Object};
-        use crate::task::{Block, Cancel, ROOT, TaskState};
+        use crate::task::ROOT;
 
         let heap = &self.rt.heap;
         if !self.panicked || self.finalizer_aborted || self.pads_running != 0
@@ -2619,8 +2704,7 @@ impl Driver<'_> {
         let Some((&id, fiber)) = self.tasks.iter().next() else { return };
         let Some(rec) = s.tasks.get(&id) else { return };
         if s.current != ROOT || s.tasks.len() != 2 || id == ROOT || !s.released.is_empty()
-            || rec.cancel != Cancel::None || !rec.inner.is_empty()
-            || !rec.started || rec.shield != 0
+            || !rec.inner.is_empty()
             || !fiber.coro.as_ref().is_some_and(|f| f.started() && !f.done())
         {
             return;
@@ -2644,34 +2728,38 @@ impl Driver<'_> {
         // Notification destroyed the borrowed map. Only its one-shot
         // receipt permits a fresh check against the live native call.
         let mut words = Vec::new();
-        if rec.wait_published && rec.notified_wait.is_none() && rec.state == TaskState::Blocked
-            && matches!(rec.block, Some(Block::Cond(_))) && rec.wake.is_none()
-        {
-            fiber.visit_wait(|addr| words.push(addr));
-        } else if let Some(depth) = rec.notified_wait
-            && !rec.wait_published && fiber.wait.is_none()
-            && rec.state == TaskState::Ready && rec.block.is_none()
-            && matches!(rec.wake, Some(crate::task::Wake::Status(crate::task::STATUS_OK)))
-            && s.run_queue.iter().filter(|&&queued| queued == id).count() == 1
-        {
-            let [(ctx, 0)] = fiber.native_roots.as_slice() else { return };
-            // SAFETY: suspend installed this context on the live task
-            // stack. Only run_tasks can resume this child, and it clears
-            // the receipt before switching stacks. Neither record nor
-            // fiber can be replaced while this driver holds both maps.
-            let Some(ctx) = (unsafe { ctx.as_ref() }) else { return };
-            if ctx.entry_data != 0 || !std::ptr::eq(ctx.code, Arc::as_ptr(&self.program.native))
-                || fiber.stack_base.checked_sub(depth.get()).map(|addr| addr as u64) != Some(ctx.calls)
-            {
-                return;
+        let queued = s.run_queue.iter().filter(|&&queued| queued == id).count();
+        match fiber.retirement_access(rec, queued) {
+            WaitAccess::Defer => return,
+            WaitAccess::Homes => {
+                #[cfg(coil_linked_lifetime)]
+                if crate::native::linked_lifetime() {
+                    if fiber.capture_wait(rec, false, &mut [0; 64], |addr| words.push(addr)).is_none() { return }
+                } else {
+                    fiber.visit_wait(|addr| words.push(addr));
+                }
+                #[cfg(not(coil_linked_lifetime))]
+                fiber.visit_wait(|addr| words.push(addr));
             }
-            // SAFETY: the same unresumed host invocation still owns
-            // its linked head. Recheck both sites, bounds and masks.
-            let current = unsafe { fiber.wait_homes(ctx.calls, &self.program.native, || Some(((), c.resume_ip))) };
-            let Some((homes, ())) = current else { return };
-            TaskFiber::visit_homes(&homes, |addr| words.push(addr));
-        } else {
-            return;
+            WaitAccess::Recheck => {
+                let Some(depth) = rec.notified_wait else { return };
+                let [(ctx, 0)] = fiber.native_roots.as_slice() else { return };
+                // SAFETY: suspend installed this context on the live task
+                // stack. Only run_tasks can resume this child, and it clears
+                // the receipt before switching stacks. Neither record nor
+                // fiber can be replaced while this driver holds both maps.
+                let Some(ctx) = (unsafe { ctx.as_ref() }) else { return };
+                if ctx.entry_data != 0 || !std::ptr::eq(ctx.code, Arc::as_ptr(&self.program.native))
+                    || fiber.stack_base.checked_sub(depth.get()).map(|addr| addr as u64) != Some(ctx.calls)
+                {
+                    return;
+                }
+                // SAFETY: the same unresumed host invocation still owns
+                // its linked head. Recheck both sites, bounds and masks.
+                let current = unsafe { fiber.wait_homes(ctx.calls, &self.program.native, || Some(((), c.resume_ip))) };
+                let Some((homes, ())) = current else { return };
+                TaskFiber::visit_homes(&homes, |addr| words.push(addr));
+            }
         }
         if words.is_empty() || words.iter().enumerate().any(|(i, &addr)| {
             let Some(obj @ Object::Instance(instance)) = heap.find_object_by_addr(addr) else { return true };
@@ -2700,7 +2788,7 @@ impl Driver<'_> {
         let s = self.rt.sched.as_mut().expect("checked scheduler");
         let rec = s.tasks.get_mut(&id).expect("checked child");
         rec.notified_wait = None;
-        rec.wait_published = false;
+        rec.withdraw_wait();
         rec.coro = None;
         let mut fiber = self.tasks.remove(&id).expect("checked sole task");
         fiber.wait = None;
@@ -3079,7 +3167,7 @@ impl Drop for Driver<'_> {
                 if let Some(rec) = s.tasks.get_mut(id) {
                     rec.notified_wait = None;
                     rec.mir_wait = None;
-                    rec.wait_published = false;
+                    rec.withdraw_wait();
                 }
             }
         }
@@ -3323,11 +3411,51 @@ impl GcHost for Driver<'_> {
 
     /// The generators whose fibers run now; the Runtime's roots are the
     /// rest.
+    #[cfg(coil_linked_lifetime)]
+    fn published_roots(&self, oracle: bool, visit: &mut dyn FnMut(HostRoot)) -> bool {
+        if !crate::native::linked_lifetime() { return true }
+        use crate::memory::RootKind;
+        let mut words = [0; 64];
+        let mut active = 0usize;
+        let mut blocked = 0usize;
+        // Active call records are linked and unlinked synchronously. As
+        // for NativeCtx::call_sites the context and every linked caller
+        // stay live until the host returns. No frame pointer is retained.
+        for &(ctx, _) in &self.rt.native_roots {
+            // SAFETY: the driver owns this active invocation.
+            let complete = unsafe {
+                crate::lifetime::active((*ctx).calls, &mut words, oracle, |addr| {
+                    active += 1;
+                    visit(HostRoot(addr, RootKind::Pinned));
+                })
+            };
+            if !complete { return false }
+        }
+        // Each task owns both its fiber and its monotonic stop sequence.
+        // ready() revokes permission before a switch can overwrite homes.
+        for (id, fiber) in &self.tasks {
+            let Some(rec) = self.rt.sched.as_ref().and_then(|s| s.tasks.get(id)) else { continue };
+            if !rec.wait_published { continue }
+            use crate::lifetime::{WaitPhase, wait_access};
+            if oracle {
+                if rec.state != crate::task::TaskState::Blocked { return false }
+            } else if wait_access(rec, WaitPhase::Capture, fiber.wait.is_some(), 0) != WaitAccess::Homes {
+                return false;
+            }
+            if fiber.capture_wait(rec, oracle, &mut words, |word| {
+                blocked += 1;
+                visit(HostRoot(word, RootKind::Pinned));
+            }).is_none() { return false }
+        }
+        if !oracle && crate::roots::reporting() {
+            eprintln!("coil lifetime: active={active} blocked={blocked}");
+        }
+        true
+    }
+
     fn host_roots(&self, visit: &mut dyn FnMut(HostRoot)) {
         use crate::memory::RootKind;
-        for v in &self.gen_running {
-            visit(HostRoot(v.heap_addr(), RootKind::Ambiguous));
-        }
+        crate::roots::value_roots(&self.gen_running, &[], |addr, _| visit(HostRoot(addr, RootKind::Ambiguous)));
         // A task is a scheduler root, never a generator close candidate.
         // The single-threaded scheduler cannot run or wake it in this walk.
         if !self.parked_tasks.is_empty() && self.rt.heap.memory() == common::MemoryStrategy::Counting
@@ -3344,13 +3472,13 @@ impl GcHost for Driver<'_> {
         // or parked, own counts for what they hold.
         #[cfg(not(target_family = "wasm"))]
         for (id, f) in &self.tasks {
-            if f.wait.is_some() && self.rt.sched.as_ref().and_then(|s| s.tasks.get(id))
+            if !crate::native::linked_lifetime() && f.wait.is_some() && self.rt.sched.as_ref().and_then(|s| s.tasks.get(id))
                 .is_some_and(|r| r.wait_published && r.state == crate::task::TaskState::Blocked)
             {
                 f.visit_wait(|addr| visit(HostRoot(addr, RootKind::Pinned)));
             }
-            for v in f.arg_roots.iter().chain(&f.gen_running) {
-                visit(HostRoot(v.heap_addr(), RootKind::Ambiguous));
+            for words in [&f.arg_roots, &f.gen_running] {
+                crate::roots::value_roots(words, &[], |addr, _| visit(HostRoot(addr, RootKind::Ambiguous)));
             }
         }
     }
@@ -3404,6 +3532,8 @@ impl GcHost for Driver<'_> {
             crate::collect::run_cleanup(self, &due, None);
         }
     }
+
+    fn cleanup_aborted(&self) -> bool { self.finalizer_aborted }
 
     fn run_pending(&mut self, val: Value, pc: Option<u32>) {
         let Some(pc) = pc else {

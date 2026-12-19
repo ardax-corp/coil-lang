@@ -20,6 +20,8 @@ mod strbuf;
 
 pub use addr_hash::*;
 pub use heap::*;
+#[cfg(coil_linked_lifetime)]
+pub(crate) const FINALIZED_BIT: u8 = heap::FLAG_FINALIZED;
 pub use orphans::{adopt_orphan, let_go_of_heap, reap_orphans};
 pub use slab::{Bump, HeapId, FREE_LINK, published_may_contain, published_owner, orphans_due, published_span, remote_free};
 pub use strbuf::{SLICEABLE_MIN, StrData};

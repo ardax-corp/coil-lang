@@ -52,6 +52,9 @@ pub(crate) trait GcHost {
     fn parked_words(&self, _: &mut Vec<u64>) -> Result<usize, &'static str> {
         Err("parked-frames")
     }
+    /// False invalidates the entire snapshot, including earlier frames.
+    #[cfg(coil_linked_lifetime)]
+    fn published_roots(&self, _: bool, _: &mut dyn FnMut(HostRoot)) -> bool { true }
     /// Every root the host holds besides the Runtime's.
     fn host_roots(&self, visit: &mut dyn FnMut(HostRoot));
     /// Run what an unreachable object owes: its `drop` at `pc`, or the
@@ -60,6 +63,7 @@ pub(crate) trait GcHost {
     /// Run the `drop`s of the objects counts released at zero
     /// ([`crate::memory::Heap::take_rc_due`]), then free them.
     fn run_due_drops(&mut self) {}
+    fn cleanup_aborted(&self) -> bool { false }
 }
 
 impl Runtime {
@@ -138,7 +142,33 @@ impl Runtime {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CleanupTurn {
+    Scope = 0,
+    ZeroCount = 1,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PendingCleanup {
+    Skip,
+    Close,
+    Drop(u32),
+}
+
 impl Runtime {
+    /// A retained scope owner or a freshly resolved due slot. Cycles and
+    /// shutdown use their own precomputed schedules.
+    pub(crate) fn pending_cleanup(&self, obj: crate::memory::Object, turn: CleanupTurn) -> PendingCleanup {
+        #[cfg(coil_linked_lifetime)]
+        if crate::native::linked_lifetime() {
+            return crate::lifetime::pending_cleanup(self, obj, turn);
+        }
+        if matches!(turn, CleanupTurn::ZeroCount) && matches!(obj, crate::memory::Object::Coroutine(_)) {
+            return PendingCleanup::Close;
+        }
+        self.pending_finalizer(obj).map_or(PendingCleanup::Skip, PendingCleanup::Drop)
+    }
+
     /// Drop PC for a tagged instance or enum whose finalizer has not run.
     pub(crate) fn pending_finalizer(&self, obj: crate::memory::Object) -> Option<u32> {
         use crate::memory::Object;
@@ -156,11 +186,18 @@ impl Runtime {
     /// Mark the finalizer of `v` as run; `false` when it ran already.
     pub(crate) fn claim_finalizer(&self, v: Value) -> bool {
         use crate::memory::Object;
+        let claim = |obj: Object| {
+            #[cfg(coil_linked_lifetime)]
+            if crate::native::linked_lifetime() {
+                return crate::lifetime::claim(obj);
+            }
+            obj.claim_finalizer()
+        };
         match self.heap.find_object_by_addr(v.bits()) {
-            Some(obj @ Object::Instance(_)) => obj.claim_finalizer(),
+            Some(obj @ Object::Instance(_)) => claim(obj),
             // Untagged enums (unit variants: shared immortals) are never
             // finalized, so an explicit `drop()` on one just runs the body.
-            Some(obj @ Object::Enum(gc)) => gc.as_ref().type_id == 0 || obj.claim_finalizer(),
+            Some(obj @ Object::Enum(gc)) => gc.as_ref().type_id == 0 || claim(obj),
             _ => false,
         }
     }
@@ -211,6 +248,21 @@ fn exact_cursor(rt: &Runtime, n: usize) -> bool {
         && cursor.next().is_none()
 }
 
+/// Detach the plan from the runtime before any callback can reenter.
+pub(crate) fn cleanup_driver(rt: &Runtime, owners: usize, callbacks: usize)
+    -> impl FnOnce(&mut dyn FnMut(CleanupStep) -> bool) + use<>
+{
+    let legacy = (!crate::native::linked_lifetime()).then(|| cleanup_steps(rt, owners, callbacks));
+    move |execute| {
+        if let Some(steps) = legacy {
+            for step in steps { execute(step); }
+        } else {
+            #[cfg(coil_linked_lifetime)]
+            crate::lifetime::drive(owners, callbacks, execute);
+        }
+    }
+}
+
 /// Execute one Coil cleanup batch. Cycles have a precomputed list of
 /// callbacks and cannot re-enter collection. At zero count, look up each
 /// callback just before invoking it since an earlier drop can claim it.
@@ -222,7 +274,7 @@ pub(crate) fn run_cleanup<H: GcHost + ?Sized>(h: &mut H, owners: &[u64], cycle: 
     let callbacks = cycle.map_or(owners.len(), <[_]>::len);
     let was = h.rt().gc_in_progress;
     let base = h.rt().ffi_arg_roots.len();
-    for op in cleanup_steps(h.rt(), owners.len(), callbacks) {
+    cleanup_driver(h.rt(), owners.len(), callbacks)(&mut |op| {
         match op {
             Retain(i) => h.rt().heap.rc_retain(Value::from(owners[i])),
             Enter if cycle.is_some() => h.rt_mut().gc_in_progress = true,
@@ -233,11 +285,11 @@ pub(crate) fn run_cleanup<H: GcHost + ?Sized>(h: &mut H, owners: &[u64], cycle: 
                     h.run_pending(Value::from(addr), action.checked_sub(2).map(|pc| pc as u32));
                 } else {
                     let addr = owners[i];
-                    let Some(obj) = h.rt().heap.find_object_by_addr(addr) else { continue };
-                    if let crate::memory::Object::Coroutine(_) = obj {
-                        h.run_pending(Value::from(addr), None);
-                    } else if let Some(pc) = h.rt().pending_finalizer(obj) {
-                        h.run_pending(Value::from(addr), Some(pc));
+                    let Some(obj) = h.rt().heap.find_object_by_addr(addr) else { return true };
+                    match h.rt().pending_cleanup(obj, CleanupTurn::ZeroCount) {
+                        PendingCleanup::Skip => {}
+                        PendingCleanup::Close => h.run_pending(Value::from(addr), None),
+                        PendingCleanup::Drop(pc) => h.run_pending(Value::from(addr), Some(pc)),
                     }
                 }
             }
@@ -245,7 +297,8 @@ pub(crate) fn run_cleanup<H: GcHost + ?Sized>(h: &mut H, owners: &[u64], cycle: 
             Leave => h.rt_mut().ffi_arg_roots.truncate(base),
             Release(i) => { h.rt_mut().heap.rc_drop(Value::from(owners[i])); }
         }
-    }
+        !h.cleanup_aborted()
+    });
 }
 
 /// Every root of `h` that resolves to a live heap object (the host's, then
@@ -253,11 +306,14 @@ pub(crate) fn run_cleanup<H: GcHost + ?Sized>(h: &mut H, owners: &[u64], cycle: 
 /// Heap-owned roots are seeded by [`crate::memory::Heap::take_gc_roots`].
 pub(crate) fn for_each_root<H: GcHost + ?Sized>(h: &H, visit: &mut dyn FnMut(u64, RootKind)) {
     let heap = &h.rt().heap;
-    h.host_roots(&mut |HostRoot(addr, kind)| {
+    let mut add = |HostRoot(addr, kind)| {
         if addr != 0 && heap.find_object_by_addr(addr).is_some() {
             visit(addr, kind);
         }
-    });
+    };
+    h.host_roots(&mut add);
+    #[cfg(coil_linked_lifetime)]
+    assert!(h.published_roots(true, &mut add));
     h.rt().for_each_root(visit);
 }
 

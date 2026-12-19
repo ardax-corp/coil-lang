@@ -247,6 +247,47 @@ fn slot_filter_preserves_order_at_every_batch_boundary() {
 }
 
 #[test]
+fn scan_preparation_marks_all_classes_after_the_last_tally_batch() {
+    let mut slab = Slab::new();
+    slab.prepare_scan(&mut []);
+    let a = slab.young_class(Layout::from_size_align(32, 8).unwrap());
+    let b = slab.young_class(Layout::from_size_align(48, 8).unwrap());
+    slab.add_spare_chunk(a);
+    slab.add_spare_chunk(b);
+    slab.add_spare_chunk(a);
+    let live = slab.alloc(Layout::from_size_align(16, 8).unwrap());
+    let mut free = [0; 4];
+    let mut occupancy = Occupancy { free: &mut free, rows: Vec::new() };
+    for _ in 0..=ROW_BATCH {
+        occupancy.push(3, 1);
+    }
+    occupancy.flush();
+    slab.prepare_scan(&mut free);
+    assert_eq!(free, [u64::MAX, u64::MAX, u64::MAX, ROW_BATCH as u64 + 1]);
+    // Simulate stale spare markers and a shorter disposition array.
+    slab.states.flags = vec![1, 3];
+    slab.prepare_scan(&mut free);
+    slab.states.flags.clear();
+    assert_eq!(free, [u64::MAX - 1, u64::MAX - 1, u64::MAX, ROW_BATCH as u64 + 1]);
+    #[cfg(unix)]
+    {
+        assert_eq!(slab.drop_empty_chunks(2, 0), 2 * CHUNK);
+        assert_eq!(slab.drop_empty_chunks(2, 0), CHUNK);
+        assert_eq!(slab.drop_empty_chunks(2, 0), 0);
+    }
+    slab.free(live);
+}
+
+#[test]
+#[should_panic(expected = "invalid spare chunk index")]
+fn scan_preparation_rejects_a_spare_outside_the_tally() {
+    let mut slab = Slab::new();
+    let cursor = slab.young_class(Layout::from_size_align(32, 8).unwrap());
+    slab.add_spare_chunk(cursor);
+    slab.prepare_scan(&mut []);
+}
+
+#[test]
 fn promotion_keeps_existing_spares_and_detaches_all_used_chunks() {
     let mut slab = Slab::new();
     let layout = Layout::from_size_align(32, 8).unwrap();
@@ -358,4 +399,58 @@ fn byte_classes_reuse_only_the_current_tables_coil_tags() {
             assert_eq!(via_tag, std::ptr::from_mut(pool.class_mut(key)));
         }
     }
+}
+
+#[test]
+fn publication_skips_retired_records_but_keeps_released_chunks() {
+    let mut slab = Slab::new();
+    let layout = Layout::from_size_align(CHUNK, 8).unwrap();
+    let retired = slab.alloc(layout);
+    let released = slab.alloc(layout);
+    slab.free(retired);
+    slab.free(released);
+    assert_eq!(slab.drop_empty_chunks(1, 1), 2 * CHUNK);
+    let id = slab.publish();
+    // Another heap can already own the first address.
+    assert!(!global::registered(id, slab.chunks.get(0).unwrap()));
+    assert_eq!(global::owner_of_slot(released.as_ptr() as u64), Some(id));
+    assert_eq!(slab.alloc(layout), released);
+}
+
+#[test]
+fn retirement_is_terminal_and_recarving_requires_release() {
+    let mut flags = 0u8;
+    let mut transition = |event, count| {
+        let request = [std::ptr::from_mut(&mut flags) as u64, count];
+        // SAFETY: exclusive access to the byte and a valid request.
+        let next = unsafe { coil_bootstrap_rc_chunk_transition(std::ptr::null(), request.as_ptr() as u64, event) };
+        (next, flags)
+    };
+    assert_eq!(transition(0, 0), (u64::MAX, 0));
+    assert_eq!(transition(1, 0), (1, 1));
+    assert_eq!(transition(2, 1), (u64::MAX, 1));
+    assert_eq!(transition(0, 1), (0, 0));
+    assert_eq!(transition(2, 0), (1, 3));
+    for event in 0..=3 {
+        assert_eq!(transition(event, 1), (u64::MAX, 3));
+    }
+}
+
+#[test]
+fn directory_detaches_each_level_only_once() {
+    let mut root = [AtomicU64::new(11), AtomicU64::new(22)];
+    let base = root.as_mut_ptr() as u64;
+    let mut cell = AtomicU64::new(base);
+    let mut detach = |slot| {
+        // SAFETY: the two valid indices name cells in root. The out-of-range
+        // index is rejected before any leaf access. Leaf values are opaque.
+        unsafe { coil_bootstrap_rc_detach_level(std::ptr::null(), std::ptr::from_mut(&mut cell) as u64, slot) }
+    };
+    assert_eq!(detach(65537), 0);
+    assert_eq!(detach(2), 22);
+    assert_eq!(detach(2), 0);
+    assert_eq!(detach(1), 11);
+    assert_eq!(detach(0), base);
+    assert_eq!(detach(0), 0);
+    assert!(root.iter().all(|slot| slot.load(Ordering::Relaxed) == 0));
 }

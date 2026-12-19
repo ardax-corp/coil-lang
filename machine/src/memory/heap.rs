@@ -153,9 +153,36 @@ macro_rules! each_kind {
 /// before empty chunks go back to the OS ([`Heap::release_chunks_if_due`]).
 pub const RELEASE_SLACK: usize = 32 << 20;
 
-/// A job heap is taken over only when its live objects fill at least
-/// 1/`ADOPT_DENSITY` of its resident chunks ([`Heap::adoptable`]).
-const ADOPT_DENSITY: usize = 4;
+// Snapshot for mem::slab::adoptable. No heap pointers or borrow guards
+// cross the call. The two capabilities precede nine blockers and live bytes.
+#[repr(C)]
+struct AdoptionFacts {
+    shares: u64,
+    frees: u64,
+    xlive: u64,
+    remote: u64,
+    young: u64,
+    active_bumps: u64,
+    weak: u64,
+    finalizable: u64,
+    due: u64,
+    pending: u64,
+    exempt: u64,
+    live_bytes: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<AdoptionFacts>() == 12 * 8);
+
+impl AdoptionFacts {
+    fn eligible(&self, resident: usize) -> bool {
+        // SAFETY: a live, read-only snapshot of twelve fixed-width words.
+        unsafe {
+            crate::native::bootstrap::adoptable(
+                std::ptr::null(), std::ptr::from_ref(self) as u64, resident as u64,
+            ) == 1
+        }
+    }
+}
 
 /// Objects one release frees before it checks whether empty chunks are
 /// due back to the OS ([`Heap::release_chunks_if_due`]).
@@ -1445,26 +1472,26 @@ impl Heap {
     /// object of it, and it keeps no per-object state besides its slots
     /// (weak handles, objects due a `drop` or a finalizer, counts left
     /// pending), and its live objects fill at least
-    /// 1/[`ADOPT_DENSITY`] of its chunks: a small result spread over a
+    /// a quarter of its resident chunks: a small result spread over a
     /// chunk per size class would pin each of them in the taker for as
     /// long as it lives (4200 kept thread results map over 1 GiB), so it
     /// is shared or copied instead. Call [`Self::promote_young`] first.
     pub(crate) fn adoptable(&self) -> bool {
-        self.shares_objects()
-            // Under a strategy that frees nothing before its heap ends, the
-            // job's garbage would come along: its result is copied out and
-            // its heap goes.
-            && crate::memory::capabilities(self.memory).frees
-            && self.xlive() == 0
-            && !self.slab.remote_frees_due()
-            && !self.slab.has_young_chunks()
-            && self.slab.bumps_clear()
-            && self.weaks.is_empty()
-            && self.finalizable.is_empty()
-            && self.counting.due.is_empty()
-            && self.counting.pending.borrow().is_empty()
-            && self.counting.leak_exempt.is_empty()
-            && self.counts.alloc_bytes.saturating_mul(ADOPT_DENSITY) >= self.slab.resident_bytes()
+        let facts = AdoptionFacts {
+            shares: self.shares_objects() as u64,
+            frees: crate::memory::capabilities(self.memory).frees as u64,
+            xlive: self.xlive(),
+            remote: self.slab.remote_frees_due() as u64,
+            young: self.slab.has_young_chunks() as u64,
+            active_bumps: !self.slab.bumps_clear() as u64,
+            weak: self.weaks.len() as u64,
+            finalizable: self.finalizable.len() as u64,
+            due: self.counting.due.len() as u64,
+            pending: self.counting.pending.borrow().len() as u64,
+            exempt: self.counting.leak_exempt.len() as u64,
+            live_bytes: self.counts.alloc_bytes as u64,
+        };
+        facts.eligible(self.slab.resident_bytes())
     }
 
     /// Take over `other`, a done job's heap that [`Self::adoptable`]
@@ -1476,15 +1503,30 @@ impl Heap {
         // What the job heaps it took over mapped goes back for new job
         // heaps once it is empty, instead of staying here while they map
         // fresh chunks.
-        if self.adopted_chunks >= Slab::return_interval() {
-            self.slab.give_back_empty_chunks(self.adopted_chunks);
-            self.adopted_chunks = 0;
+        let mut counts = [
+            self.adopted_chunks as u64, other.slab.chunk_count() as u64,
+            self.counts.alloc_bytes as u64, other.counts.alloc_bytes as u64,
+            self.counts.live_count as u64, other.counts.live_count as u64,
+        ];
+        // SAFETY: the helper updates only the joiner words of this local
+        // six-word array. It cannot inspect either slab or access the stock.
+        let budget = unsafe {
+            crate::native::bootstrap::adoption_counts(
+                std::ptr::null(), counts.as_mut_ptr() as u64, Slab::return_interval() as u64,
+            )
+        } as usize;
+        if budget != 0 {
+            self.slab.give_back_empty_chunks(budget);
         }
-        self.adopted_chunks += other.slab.chunk_count();
         let slab = std::mem::replace(&mut other.slab, Slab::new());
         self.slab.absorb(slab);
-        self.counts.alloc_bytes += std::mem::take(&mut other.counts.alloc_bytes);
-        self.counts.live_count += std::mem::take(&mut other.counts.live_count);
+        debug_assert_eq!(counts[2] as usize, self.counts.alloc_bytes + other.counts.alloc_bytes);
+        debug_assert_eq!(counts[4] as usize, self.counts.live_count + other.counts.live_count);
+        self.adopted_chunks = counts[0] as usize;
+        self.counts.alloc_bytes = counts[2] as usize;
+        self.counts.live_count = counts[4] as usize;
+        other.counts.alloc_bytes = 0;
+        other.counts.live_count = 0;
         self.ffi_strings.append(&mut other.ffi_strings);
     }
 
@@ -6431,6 +6473,51 @@ mod tests {
     /// objects are the joiner's own where they are, counted and freed as
     /// its others, with no walk that marks them shared.
     #[test]
+    fn adoption_requires_both_capabilities_no_blockers_and_a_quarter_live() {
+        let mut facts = AdoptionFacts {
+            shares: 1, frees: 1, xlive: 0, remote: 0, young: 0, active_bumps: 0,
+            weak: 0, finalizable: 0, due: 0, pending: 0, exempt: 0, live_bytes: 16383,
+        };
+        assert!(!facts.eligible(65536));
+        facts.live_bytes += 1;
+        assert!(facts.eligible(65536));
+        for field in [
+            |f: &mut AdoptionFacts| f.shares = 0,
+            |f: &mut AdoptionFacts| f.frees = 0,
+            |f: &mut AdoptionFacts| f.xlive = 1,
+            |f: &mut AdoptionFacts| f.remote = 1,
+            |f: &mut AdoptionFacts| f.young = 1,
+            |f: &mut AdoptionFacts| f.active_bumps = 1,
+            |f: &mut AdoptionFacts| f.weak = 1,
+            |f: &mut AdoptionFacts| f.finalizable = 1,
+            |f: &mut AdoptionFacts| f.due = 1,
+            |f: &mut AdoptionFacts| f.pending = 1,
+            |f: &mut AdoptionFacts| f.exempt = 1,
+        ] {
+            let mut blocked = AdoptionFacts { ..facts };
+            field(&mut blocked);
+            assert!(!blocked.eligible(65536));
+        }
+        facts.live_bytes = usize::MAX as u64;
+        assert!(facts.eligible(65536));
+        facts.live_bytes = 0;
+        assert!(facts.eligible(0));
+    }
+
+    #[test]
+    fn adoption_counts_scan_only_the_previous_batch() {
+        for (previous, budget, next) in [(63, 0, 70), (64, 64, 7), (79, 79, 7)] {
+            let mut counts = [previous, 7u64, 123, 456, 12, 3];
+            // SAFETY: six words in the same order as Heap::absorb.
+            let scan = unsafe {
+                crate::native::bootstrap::adoption_counts(std::ptr::null(), counts.as_mut_ptr() as u64, 64)
+            };
+            assert_eq!(scan, budget);
+            assert_eq!(counts, [next, 7, 579, 456, 15, 3]);
+        }
+    }
+
+    #[test]
     fn a_taken_over_job_heap_s_objects_are_the_joiner_s_own() {
         let mut joiner = thread_heap();
         let before = joiner.live_object_count();
@@ -6447,7 +6534,10 @@ mod tests {
         assert!(job.adoptable());
         let live = job.live_object_count();
         let chunks = job.slab_chunk_count();
+        let bytes = joiner.counts.alloc_bytes + job.counts.alloc_bytes;
         joiner.absorb(job);
+        assert_eq!(joiner.counts.alloc_bytes, bytes);
+        assert_eq!(joiner.adopted_chunks, chunks);
         assert!(joiner.owns_slot(root.bits()) && joiner.owns_slot(leaf.bits()));
         assert_eq!(super::super::published_owner(root.bits()), Some(joiner.heap_id()));
         assert!(joiner.slab_chunk_count() >= chunks);

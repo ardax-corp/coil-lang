@@ -1,6 +1,7 @@
 //! Compile the reserved Coil slab at build time. The bootstrap heap has
 //! neither a program nor a JIT. Native builds link a Cranelift object.
 mod bootstrap_bytes;
+mod bootstrap_lifetime;
 mod bootstrap_native;
 mod bootstrap_wasm;
 use compiler::native_mir::{self, MirConst, MirFunc, MirInst, MirUnaryOp, Terminator};
@@ -15,7 +16,7 @@ fn bootstrap_hooks() -> impl Iterator<Item = &'static str> {
 // emitted as `coil_bootstrap_io_reactor_<name>`.
 const IO_REACTOR_HOOKS: [&str; 7] = ["register", "poll_set", "observe", "disarm", "close_handle", "take_ready", "take_token"];
 
-const PRIVATE_PLANS: [&str; 6] = ["spill_plan", "vector_release", "map_capacity", "vector_capacity", "string_growth", "string_retention"];
+const PRIVATE_PLANS: [&str; 8] = ["chunk_transition", "detach_level", "spill_plan", "vector_release", "map_capacity", "vector_capacity", "string_growth", "string_retention"];
 
 // One row per observable kind, splitting instance registration. The
 // compatibility check protects native inline allocation and existing MIR.
@@ -115,15 +116,21 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../compiler/src/prelude");
     println!("cargo:rustc-check-cfg=cfg(coil_linked_system_bytes)");
+    println!("cargo:rustc-check-cfg=cfg(coil_linked_system_pages)");
+    println!("cargo:rerun-if-changed=bootstrap_lifetime.rs");
+    println!("cargo:rerun-if-changed=src/lifetime.coil");
+    println!("cargo:rustc-check-cfg=cfg(coil_linked_lifetime)");
     println!("cargo:rerun-if-changed=bootstrap_bytes.rs");
     println!("cargo:rerun-if-changed=src/memory/bytes_linux_x86_64.coil");
+    println!("cargo:rerun-if-changed=src/memory/pages_linux_x86_64.coil");
     println!("cargo:rerun-if-changed=bootstrap_native.rs");
     println!("cargo:rerun-if-changed=bootstrap_wasm.rs");
     println!("cargo:rerun-if-changed=../coil-wasm/src/enc.rs");
     println!("cargo:rerun-if-changed=src/memory/counting/spill.coil");
+    println!("cargo:rerun-if-changed=src/memory/slab/lifecycle.coil");
     println!("cargo:rerun-if-changed=src/memory/string_storage.coil");
     println!("cargo:rerun-if-changed=src/io/reactor.coil");
-    let (bodies, bytes) = std::thread::Builder::new()
+    let (bodies, bytes, lifetime) = std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(|| {
             native_mir::start_native_capture();
@@ -141,14 +148,16 @@ fn main() {
                 .compile_src(concat!(
                     include_str!("src/memory/counting/container_limits.coil"),
                     include_str!("src/memory/counting/spill.coil"), "\n",
+                    include_str!("src/memory/slab/lifecycle.coil"), "\n",
                     include_str!("src/memory/string_storage.coil"), "\n",
                     include_str!("src/io/reactor.coil")
                 ))
                 .expect("compile bootstrap slab");
             let bodies = native_mir::take_native_capture();
-            let bytes = (std::env::var("TARGET").unwrap() == "x86_64-unknown-linux-gnu")
-                .then(bootstrap_bytes::compile);
-            (bodies, bytes)
+            let linux_gnu = std::env::var("TARGET").unwrap() == "x86_64-unknown-linux-gnu";
+            let bytes = linux_gnu.then(bootstrap_bytes::compile);
+            let lifetime = linux_gnu.then(bootstrap_lifetime::compile);
+            (bodies, bytes, lifetime)
         })
         .unwrap()
         .join()
@@ -194,6 +203,11 @@ fn main() {
         if let Some(bytes) = bytes {
             bootstrap_bytes::emit(&mut m, &bytes);
             println!("cargo:rustc-cfg=coil_linked_system_bytes");
+            println!("cargo:rustc-cfg=coil_linked_system_pages");
+        }
+        if let Some(lifetime) = lifetime {
+            bootstrap_lifetime::emit(&mut m, &lifetime);
+            println!("cargo:rustc-cfg=coil_linked_lifetime");
         }
         bootstrap_native::finish(m, &out);
     }
