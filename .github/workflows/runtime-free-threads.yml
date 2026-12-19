@@ -1,0 +1,52 @@
+name: Runtime-free thread experiment
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-threads'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            host: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            host: x86_64-pc-windows-gnu
+          - os: macos-15-intel
+            host: x86_64-apple-darwin
+          - os: macos-15
+            host: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: ardax-corp/coil-stdlib
+          ref: 859519b750b0a81ce538e3a88aac4e2e55cda7bd
+          path: .deps/coil-stdlib
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ runner.os == 'Windows' && 'stable-x86_64-pc-windows-gnu' || 'stable' }}
+      - name: Package, audit and run on host
+        shell: bash
+        env:
+          EXPECTED_HOST: ${{ matrix.host }}
+        run: |
+          set -eu
+          rustc -vV | tr -d '\r' | grep -Fx "host: $EXPECTED_HOST"
+          if [[ "$RUNNER_OS" == Windows ]]; then export CC=gcc; fi
+          cargo build --release --locked -p coil
+          python3 scripts/runtime_free_smoke.py target/release .deps/coil-stdlib/src
