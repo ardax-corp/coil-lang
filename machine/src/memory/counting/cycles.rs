@@ -474,7 +474,8 @@ impl Heap {
         let c = c.as_ref();
         #[cfg(coil_linked_lifetime)]
         if crate::native::linked_lifetime() {
-            c.native.as_ref()?.stop.current()?;
+            let stop = &c.native.as_ref()?.stop;
+            return stop.generator_view(c.started, c.state == CoroState::Suspended, c.frame);
         }
         (c.started && c.state == CoroState::Suspended && c.frame.0 != 0).then_some(c.frame)
     }

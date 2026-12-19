@@ -69,3 +69,29 @@ test("a suspended generator in a cycle is collected") {
     collect();
     assert!(drops == 100);
 }
+
+#[inline(never)]
+fn repark_cycle() {
+    let h = new Holder(None);
+    let g = holds_its_holder(h);
+    h.g = Some(g);
+    if (resume g).expect_yield() != 0 {
+        panic "wrong first yield";
+    }
+    collect();
+    if drops != 0 || (resume g).expect_yield() != 1 {
+        panic "lost the live generator frame";
+    }
+    collect();
+    if done(g) {
+        panic "closed a live generator";
+    }
+}
+
+test("a generator cycle survives a live re-park and closes after its last external owner leaves") {
+    drops = 0;
+    repark_cycle();
+    collect();
+    collect();
+    assert!(drops == 1);
+}
