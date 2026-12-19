@@ -377,6 +377,9 @@ fn trace<H: GcHost + ?Sized>(h: &mut H, _pressure: bool) {
         let rt = std::ptr::from_ref(h.rt()) as usize;
         let hook = h.rt().heap.slab_code().and_then(|code| code.strategy().stack_words);
         crate::conservative::collect_words(rt..rt + std::mem::size_of::<Runtime>(), hook, &mut words);
+        if crate::stack_maps::any() && (crate::roots::comparing() || crate::stack_maps::precise_only()) {
+            compare_stack_maps(h.rt(), &roots, &mut words);
+        }
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
     h.rt_mut().heap.trace_and_sweep(&roots, &words);
@@ -426,6 +429,35 @@ fn trace<H: GcHost + ?Sized>(h: &mut H, _pressure: bool) {
     if !h.rt().heap.counting.due.is_empty() {
         h.run_due_drops();
     }
+}
+
+/// The prototype's check of Cranelift's stack maps against the
+/// conservative scan at this collection ([`crate::stack_maps`]): no slot a
+/// map names may hold a word that points into an object but not at it, and
+/// the report says how many objects only the frames' unmapped words keep.
+/// The collection itself still marks from every conservative word, unless
+/// `COIL_STACK_MAPS=precise` asks it to read the mapped frames precisely
+/// (an experiment: a word a map misses is then freed while in use).
+fn compare_stack_maps(rt: &Runtime, roots: &[u64], words: &mut Vec<u64>) {
+    let walk = crate::stack_maps::walk(&crate::conservative::stack_spans());
+    let misnamed = rt.heap.misnamed_words(&walk.precise);
+    let precise = crate::stack_maps::precise_words(words, &walk);
+    if crate::stack_maps::precise_only() {
+        assert_eq!(misnamed, 0, "a stack map names a slot that holds no reference");
+        *words = precise;
+        return;
+    }
+    let freed = rt.heap.trace_garbage(roots, words).0.len();
+    let freed_precise = rt.heap.trace_garbage(roots, &precise).0.len();
+    if crate::roots::reporting() {
+        eprintln!(
+            "coil roots: gc stack-maps frames={} slots={} framed={} freed={freed} freed-precise={freed_precise} misnamed={misnamed}",
+            walk.frames,
+            walk.slots,
+            walk.framed.len(),
+        );
+    }
+    assert_eq!(misnamed, 0, "a stack map names a slot that holds no reference");
 }
 
 /// Complete a cycle (explicit `gc::collect`, a heap over its cap, tests):

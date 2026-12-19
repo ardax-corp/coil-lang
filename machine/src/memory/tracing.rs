@@ -189,6 +189,22 @@ impl Heap {
         self.find_object_by_addr(self.slab.slot_containing(word)?)
     }
 
+    /// Of `words` a stack map says hold references, those that point into
+    /// an object's slot but not at the object (nor at it with the low tag
+    /// bit a `Result`'s `Err` word carries): a map naming a slot that holds
+    /// no reference ([`crate::stack_maps`]).
+    pub(crate) fn misnamed_words(&self, words: &[u64]) -> usize {
+        let mut ranges: Vec<[u64; 2]> = self.objects().map(|o| [o.addr(), self.slab.slot_end(o.addr())]).collect();
+        ranges.sort_unstable_by_key(|r| r[0]);
+        words
+            .iter()
+            .filter(|&&w| {
+                let at = ranges.partition_point(|r| r[0] <= w);
+                at > 0 && w < ranges[at - 1][1] && w != ranges[at - 1][0] && w != ranges[at - 1][0] | 1
+            })
+            .count()
+    }
+
     // The host resolves typed edges, including generator frame ownership,
     // before lending plain indices to Coil. Foreign objects are outside
     // this snapshot. No header or payload pointer escapes to the hook.
