@@ -45,6 +45,8 @@ jobs:
           sparse-checkout: |
             src/version.coil
             src/term.coil
+            src/argv.coil
+            src/util.coil
           sparse-checkout-cone-mode: false
           path: .deps/spool
       - uses: actions/checkout@v4
