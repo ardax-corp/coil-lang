@@ -107,7 +107,7 @@ def gate(base, build, stdlib, spool, library, host):
     # Exercise the classified ABI and ordered cleanup on every native host.
     subprocess.run([cc, "-c", "tests/support/runtime_free_native.c", "-o", base / "extra.o"], check=True)
     subprocess.run(["ar", "rcs", archive, "extra.o"], cwd=base, check=True)
-    for fixture, expected, inputs in [("native", b"", extra), ("cleanup", b"SYABNBBE", [])]:
+    for fixture, expected, inputs in [("table", b"", []), ("native", b"", extra), ("cleanup", b"SYABNBBE", [])]:
         src.write_bytes(Path(f"tests/runtime_free_{fixture}.coil.in").read_bytes())
         subprocess.run([cli, "package", *flags, "--no-build-cache", *inputs, src,
                         "-o", hosted], cwd=root, env=hosted_env, check=True)

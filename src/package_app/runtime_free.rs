@@ -80,13 +80,13 @@ pub(super) fn package(
                     .iter()
                     .find(|b| named(entry, &b.name))
                     .ok_or("missing static initializer")?;
-                let data = constant_pairs(&body.mir).ok_or_else(|| {
+                let data = constant_table(&body.mir).ok_or_else(|| {
                     format!(
                         "unsupported static initializer {} at slot {slot}",
                         body.name
                     )
                 })?;
-                if tables.insert(slot, data).is_some() {
+                if startup.scalars.contains_key(&slot) || tables.insert(slot, data).is_some() {
                     return Err("duplicate static initialization".into());
                 }
             }
@@ -132,6 +132,13 @@ pub(super) fn package(
                 )
                 .map_err(|_| "invalid startup snapshot")?;
                 for (slot, word) in snap.statics {
+                    if tables.contains_key(&slot) || startup.scalars.contains_key(&slot) {
+                        return Err("duplicate static initialization".into());
+                    }
+                    if let common::SnapWord::Raw(bits) = word {
+                        startup.scalars.insert(slot, bits);
+                        continue;
+                    }
                     let common::SnapWord::Ref {
                         index,
                         err_bit: false,
@@ -139,13 +146,17 @@ pub(super) fn package(
                     else {
                         return Err(format!("unsupported startup slot {slot}"));
                     };
-                    let Some(common::SnapObject::Lanes {
-                        k: 2,
-                        tag_mask: 0,
-                        words,
-                    }) = snap.objects.get(index as usize)
-                    else {
-                        return Err(format!("unsupported startup object at slot {slot}"));
+                    let (width, words) = match snap.objects.get(index as usize) {
+                        Some(common::SnapObject::Lanes {
+                            k: 2,
+                            tag_mask: 0,
+                            words,
+                        }) => (2, words),
+                        Some(common::SnapObject::Array {
+                            elem_kind: 1,
+                            words,
+                        }) => (1, words),
+                        _ => return Err(format!("unsupported startup object at slot {slot}")),
                     };
                     let data = words
                         .iter()
@@ -154,7 +165,9 @@ pub(super) fn package(
                             _ => Err("managed table element"),
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    if data.len() % 2 != 0 || tables.insert(slot, data).is_some() {
+                    if !data.len().is_multiple_of(width)
+                        || tables.insert(slot, (width, data)).is_some()
+                    {
                         return Err("invalid table snapshot".into());
                     }
                 }
@@ -209,10 +222,10 @@ pub(super) fn package(
         }
         adapter.push_str("}; return (intptr_t)pool[i]; }\n");
     }
-    for (slot, words) in tables {
+    for (slot, (width, words)) in tables {
         adapter.push_str(&format!(
-            "static const uint64_t data_{slot}[] = {{{},",
-            words.len() / 2
+            "static const uint64_t data_{slot}[] = {{{},{width},",
+            words.len() / width
         ));
         for word in words {
             adapter.push_str(&format!("UINT64_C({word}),"));
@@ -295,8 +308,8 @@ pub(super) fn package(
 }
 
 // The frontend can leave pure tables as individual Init steps when another
-// initializer cannot be folded. Accept only literal, reference-free pairs.
-fn constant_pairs(f: &compiler::native_mir::MirFunc) -> Option<Vec<u64>> {
+// initializer cannot be folded. Accept only literal, reference-free words or pairs.
+fn constant_table(f: &compiler::native_mir::MirFunc) -> Option<(usize, Vec<u64>)> {
     use compiler::native_mir::{MirAllocKind, MirConst, MirInst::*, Terminator};
     let [b] = f.blocks.as_slice() else {
         return None;
@@ -305,13 +318,9 @@ fn constant_pairs(f: &compiler::native_mir::MirFunc) -> Option<Vec<u64>> {
         words @ ..,
         Alloc {
             dest,
-            kind:
-                MirAllocKind::Lanes {
-                    tag_mask: 0,
-                    more: 0,
-                },
+            kind,
             elems,
-            kinds: 0,
+            kinds,
         },
         GcBarrier {
             dest: result,
@@ -322,16 +331,27 @@ fn constant_pairs(f: &compiler::native_mir::MirFunc) -> Option<Vec<u64>> {
     else {
         return None;
     };
+    let width = match (kind, kinds) {
+        (
+            MirAllocKind::Lanes {
+                tag_mask: 0,
+                more: 0,
+            },
+            0,
+        ) => 2,
+        (MirAllocKind::Array, 1) => 1,
+        _ => return None,
+    };
     if f.cleanup.is_some()
         || !f.params.is_empty()
         || dest != object
         || words.len() != elems.len()
-        || words.len() % 2 != 0
+        || !words.len().is_multiple_of(width)
         || !matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:None,more}) if v==result && more.is_empty())
     {
         return None;
     }
-    words
+    let data = words
         .iter()
         .zip(elems)
         .map(|(i, v)| match i {
@@ -341,5 +361,6 @@ fn constant_pairs(f: &compiler::native_mir::MirFunc) -> Option<Vec<u64>> {
             } if dest == v => Some(*n as u64),
             _ => None,
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()?;
+    Some((width, data))
 }

@@ -408,7 +408,9 @@ fn check_worker(worker: &MirFunc) -> Result<(), String> {
 
 #[derive(Default)]
 pub struct Startup {
-    pub tables: std::collections::BTreeMap<u32, Vec<u64>>,
+    /// Element width in words, followed by the unboxed payload.
+    pub tables: std::collections::BTreeMap<u32, (usize, Vec<u64>)>,
+    pub scalars: std::collections::BTreeMap<u32, u64>,
     pub registry: Registry,
     pub layouts: Vec<common::CStructLayout>,
 }
@@ -443,7 +445,10 @@ pub fn object(
                 pool.failure
             )
         })?;
-    } else if !tables.is_empty() || imports.iter().any(|s| !matches!(*s, "getchar" | "putchar")) {
+    } else if !tables.is_empty()
+        || !startup.scalars.is_empty()
+        || imports.iter().any(|s| !matches!(*s, "getchar" | "putchar"))
+    {
         return Err("unsupported scalar thread imports or startup".into());
     }
     let workers = specialize(&mut main, bodies, imports, text, false).ok_or(

@@ -194,8 +194,8 @@ the process with status 1. This subset lacks hosted panic diagnostics.
 
 The strict backend consumes typed MIR before the managed backend's
 reference-count pass. It borrows arguments, literals and read-only
-two-lane raw tables restored from the compiler snapshot. Only length
-and checked pair reads are supported on the tables. A concatenation
+one- and two-lane raw tables restored from the compiler snapshot. Only length
+and checked scalar or pair reads are supported on the tables. A concatenation
 produces a unique allocation. An owned string must have one use in the
 same block, including transfer to a caller. Calls can borrow an owned
 argument only if the result cannot alias it. The compiler inserts drops

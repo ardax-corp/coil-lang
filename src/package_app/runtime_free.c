@@ -84,7 +84,12 @@ int64_t rf_length(int64_t ptr) { return *(const uint64_t *)(intptr_t)ptr; }
 int64_t rf_lane(int64_t ptr, int64_t index, int64_t lane) {
     const uint64_t *data = (const uint64_t *)(intptr_t)ptr;
     if ((uint64_t)index >= data[0]) exit(1);
-    return (int64_t)data[1 + 2*index + lane];
+    if (lane == -1) {
+        if (data[1] != 1) abort();
+        return (int64_t)data[2 + index];
+    }
+    if (data[1] != 2 || (uint64_t)lane >= 2) abort();
+    return (int64_t)data[2 + 2*index + lane];
 }
 void rf_arithmetic_error(void) { exit(1); }
 int64_t rf_require(int64_t value) { if (!value) exit(1); return value; }

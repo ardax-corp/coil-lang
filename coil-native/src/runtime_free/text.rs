@@ -558,6 +558,21 @@ impl<'a> Pool<'a> {
                         borrowed.insert(*dest);
                         self.literal(&mut f.types, out, *dest, *idx)?;
                     }
+                    LoadStatic { dest, slot }
+                        if self.startup.scalars.contains_key(slot)
+                            && f.types[dest.index()] == MirTy::I64 =>
+                    {
+                        out.push(Const {
+                            dest: *dest,
+                            c: MirConst::I64(self.startup.scalars[slot] as i64),
+                        });
+                    }
+                    Index {
+                        dest, array, index, ..
+                    } if tables.contains(array) && f.types[dest.index()] == MirTy::I64 => {
+                        let scalar = constant(&mut f.types, out, -1);
+                        out.push(direct(*dest, "rf_lane", &[*array, *index, scalar]));
+                    }
                     LoadStatic { dest, slot } if self.startup.tables.contains_key(slot) => {
                         let key = constant(&mut f.types, out, i64::from(*slot));
                         out.push(direct(*dest, "rf_table", &[key]));
