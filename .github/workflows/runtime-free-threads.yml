@@ -42,7 +42,9 @@ jobs:
           persist-credentials: false
           repository: ardax-corp/spool
           ref: 3b19c4041f6878cba18a96b9eea3d4ea518e594e
-          sparse-checkout: src/version.coil
+          sparse-checkout: |
+            src/version.coil
+            src/term.coil
           sparse-checkout-cone-mode: false
           path: .deps/spool
       - uses: actions/checkout@v4
