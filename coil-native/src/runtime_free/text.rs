@@ -326,11 +326,6 @@ impl<'a> Pool<'a> {
             }
         }
 
-        let tag_out = f.ret_hi_ty.take().map(|_| {
-            let v = fresh(&mut f.types);
-            f.params.push(v);
-            v
-        });
         let mut errors = BTreeMap::new();
         let mut error_words = BTreeSet::new();
         let mut successes = std::collections::BTreeMap::new();
@@ -1134,7 +1129,6 @@ impl<'a> Pool<'a> {
                         if (returned == Kind::Tagged) != dest_hi.is_some() {
                             return None;
                         }
-                        let mut cell = None;
                         match returned {
                             Kind::Tagged if consumed.is_empty() => {
                                 let hi = (*dest_hi)?;
@@ -1169,10 +1163,6 @@ impl<'a> Pool<'a> {
                                     return None;
                                 }
                                 errors.insert(*not_taken, *dest);
-                                let ptr = fresh(&mut f.types);
-                                let init = constant(&mut f.types, out, 0);
-                                out.push(direct(ptr, "rf_out_cell", &[init]));
-                                cell = Some((ptr, hi));
                             }
                             Kind::Word => (),
                             Kind::Vector if consumed.is_empty() => {
@@ -1187,13 +1177,7 @@ impl<'a> Pool<'a> {
                             _ => return None,
                         }
                         let mut call = i.clone();
-                        if let Call {
-                            args: actual,
-                            dest_hi,
-                            ..
-                        } = &mut call
-                        {
-                            *dest_hi = None;
+                        if let Call { args: actual, .. } = &mut call {
                             for a in actual.iter_mut() {
                                 if unique.contains(a) {
                                     let place = fresh(&mut f.types);
@@ -1209,9 +1193,6 @@ impl<'a> Pool<'a> {
                             if returned == Kind::Vector {
                                 actual.push(views.slot(&mut f.types));
                             }
-                            if let Some((ptr, _)) = cell {
-                                actual.push(ptr);
-                            }
                         }
                         // A synchronous helper may exit before the caller resumes.
                         // Root consumed string temporaries for that path.
@@ -1219,11 +1200,6 @@ impl<'a> Pool<'a> {
                             watch(&mut f.types, out, *v);
                         }
                         out.push(call);
-                        if let Some((ptr, hi)) = cell {
-                            let index = constant(&mut f.types, out, 0);
-                            let size = constant(&mut f.types, out, 8);
-                            out.push(direct(hi, "rf_out_read", &[ptr, index, size]));
-                        }
                         for v in consumed.into_iter().rev() {
                             out.push(direct(fresh(&mut f.types), "rf_unwatch", &[v]));
                         }
@@ -1441,7 +1417,10 @@ impl<'a> Pool<'a> {
                         kind: MirCastKind::Word,
                         to: MirTy::I64,
                         src,
-                    } if tag_out.is_some() && borrowed.contains(src) && uses[dest.index()] == 1 => {
+                    } if f.ret_hi_ty.is_some()
+                        && borrowed.contains(src)
+                        && uses[dest.index()] == 1 =>
+                    {
                         error_words.insert(*dest);
                         out.push(Bin {
                             dest: *dest,
@@ -1463,14 +1442,12 @@ impl<'a> Pool<'a> {
                 lo: Some(v), hi, ..
             }) = &mut b.term
             {
-                let kind = if let Some(ptr) = tag_out {
-                    let tag = hi.take()?;
+                let kind = if let Some(tag) = *hi {
                     match constants.get(&tag)? {
                         0 if f.types[v.index()] == MirTy::I64 && !error_words.contains(v) => (),
                         1 if error_words.remove(v) => (),
                         _ => return None,
                     }
-                    out.push(direct(fresh(&mut f.types), "rf_write_tag", &[ptr, tag]));
                     Kind::Tagged
                 } else if owned.remove(v) {
                     Kind::Owned

@@ -297,7 +297,12 @@ The compiler checks all aliases including loop back edges. Reads of
 these elements must feed immediate discarded output. Passing one to a
 helper or returning the vector, sharing with a worker and general object
 elements are unsupported. A direct two-lane result can carry a successful
-integer or borrowed error string with an immediate tag test.
+integer or borrowed error string with an immediate tag test. These
+private Coil calls use the hosted backend's `impl_signature` and the same
+Cranelift function declaration for definitions and callers. Cranelift
+places both result words according to the target. No C out-parameter or
+driver call is needed for the tag. The separate borrowed native
+out-pointer operation still uses a real addressable slot.
 
 Run the app gate above for output, failure status, cleanup order,
 unsupported writes and link checks. The strict builds always point the

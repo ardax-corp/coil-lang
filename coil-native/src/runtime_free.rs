@@ -378,9 +378,10 @@ fn specialize<'a>(
             Terminator::Jump { .. } | Terminator::Br { .. } => (),
             Terminator::Return {
                 lo: Some(v),
-                hi: None,
+                hi,
                 more,
             } if more.is_empty()
+                && (hi.is_none() || (helper && text && f.ret_hi_ty.is_some()))
                 && (helper
                     || b.insts
                         .iter()
@@ -444,8 +445,12 @@ pub fn object(
     strings: &[String],
     startup: &Startup,
 ) -> Result<PackageObject, String> {
+    use cranelift_module::Linkage;
     use cranelift_module::Module;
-    let mut module = bootstrap_native::module(target);
+    let mut flags = cranelift_codegen::settings::builder();
+    crate::stack_probes(&mut flags)?;
+    crate::wide_returns(&mut flags)?;
+    let mut module = bootstrap_native::configured_module(target, flags);
     if main.cleanup.is_some() {
         return Err("unsupported cleanup pad".into());
     }
@@ -459,17 +464,17 @@ pub fn object(
         crate::CAbi::of(module.isa()),
     );
     pool.sync_output = !text::spawns(&main) && target != "x86_64-pc-windows-gnu";
-    if let Some(mut init) = startup.vector_init.clone() {
-        if text::spawns(&init)
-            || pool.prepare(&mut init, bodies, &[], false).is_none()
+    let mut initializer = startup.vector_init.clone();
+    if let Some(init) = &mut initializer {
+        if text::spawns(init)
+            || pool.prepare(init, bodies, &[], false).is_none()
             || pool.owns
-            || specialize(&mut init, bodies, &[], true, false).is_none()
+            || specialize(init, bodies, &[], true, false).is_none()
         {
             return Err(format!("unsupported vector initializer: {}", pool.failure));
         }
         init.verify()?;
         init.verify_dominance()?;
-        bootstrap_native::emit_words(&mut module, &init, "rf_init", &pool.returns);
     }
     if !startup.empty_vectors.is_empty() {
         if !text || text::spawns(&main) {
@@ -503,15 +508,34 @@ pub fn object(
     let mut symbols = imports.to_vec();
     if text {
         text::helpers(&mut module, target == "x86_64-pc-windows-gnu")?;
+        let mut app = bootstrap_native::Words {
+            returns: &pool.returns,
+            functions: Default::default(),
+        };
         for (label, (_, _, body)) in &pool.functions {
             body.verify()?;
             body.verify_dominance()?;
-            bootstrap_native::emit_words(
-                &mut module,
-                body,
-                &format!("rf_fn_{label}"),
-                &pool.returns,
-            );
+            let sig = crate::impl_signature(&module, body, false);
+            let id = module
+                .declare_function(
+                    &format!("coil_bootstrap_rf_fn_{label}"),
+                    Linkage::Local,
+                    &sig,
+                )
+                .map_err(|e| e.to_string())?;
+            app.functions.insert(*label, id);
+        }
+        for (label, (_, _, body)) in &pool.functions {
+            bootstrap_native::emit_words(&mut module, body, app.functions[label], &app);
+        }
+        for (name, body) in [("rf_main", Some(&main)), ("rf_init", initializer.as_ref())] {
+            if let Some(body) = body {
+                let sig = crate::impl_signature(&module, body, false);
+                let id = module
+                    .declare_function(&format!("coil_bootstrap_{name}"), Linkage::Export, &sig)
+                    .map_err(|e| e.to_string())?;
+                bootstrap_native::emit_words(&mut module, body, id, &app);
+            }
         }
     }
     for (id, w) in workers.iter().enumerate() {
@@ -533,9 +557,7 @@ pub fn object(
         }
     }
     symbols.extend(["rf_start", "rf_started", "rf_wait", "rf_take"]);
-    if text {
-        bootstrap_native::emit_words(&mut module, &main, "rf_main", &pool.returns);
-    } else {
+    if !text {
         bootstrap_native::emit_linked(&mut module, &main, "rf_main", &symbols);
     }
     Ok(PackageObject {

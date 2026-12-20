@@ -10,7 +10,10 @@ use cranelift_module::{Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
 pub fn module(target: &str) -> ObjectModule {
-    let mut flags = settings::builder();
+    configured_module(target, settings::builder())
+}
+
+pub fn configured_module(target: &str, mut flags: settings::Builder) -> ObjectModule {
     flags.set("is_pic", "true").unwrap();
     flags.set("opt_level", "speed").unwrap();
     let isa = cranelift_codegen::isa::lookup(target.parse().unwrap())
@@ -32,9 +35,20 @@ pub fn emit_linked(m: &mut ObjectModule, f: &MirFunc, name: &str, imports: &[&st
 // Only the application backend supplies classified native signatures.
 // A None result denotes C void. The bool requests sign extension.
 pub type Returns = std::collections::BTreeMap<String, Option<(cranelift_codegen::ir::Type, bool)>>;
+// Application-only declarations. The CLI uses the normal native signature
+// builder for each Coil body, including calls with multiple return words.
+pub struct Words<'a> {
+    pub returns: &'a Returns,
+    pub functions: std::collections::BTreeMap<u32, cranelift_module::FuncId>,
+}
 #[allow(dead_code)]
-pub fn emit_words(m: &mut ObjectModule, f: &MirFunc, name: &str, returns: &Returns) {
-    emit_body(m, f, name, Some(&[]), Some(returns));
+pub fn emit_words(
+    m: &mut ObjectModule,
+    f: &MirFunc,
+    id: cranelift_module::FuncId,
+    words: &Words<'_>,
+) {
+    emit_body(m, f, "application", Some(&[]), Some((id, words)));
 }
 
 // Keep arithmetic errors out of CPU traps (including MIN / -1 on x86).
@@ -59,19 +73,26 @@ fn emit_body(
     f: &MirFunc,
     name: &str,
     linked: Option<&[&str]>,
-    words: Option<&Returns>,
+    words: Option<(cranelift_module::FuncId, &Words<'_>)>,
 ) {
-    let symbol = format!("coil_bootstrap_{name}");
     let mut ctx = m.make_context();
     let context = usize::from(linked.is_none());
-    ctx.func
-        .signature
-        .params
-        .extend(vec![AbiParam::new(I64); context + f.params.len()]);
-    ctx.func.signature.returns.push(AbiParam::new(I64));
-    let id = m
-        .declare_function(&symbol, Linkage::Export, &ctx.func.signature)
-        .unwrap();
+    let id = if let Some((id, _)) = words {
+        ctx.func.signature = m.declarations().get_function_decl(id).signature.clone();
+        id
+    } else {
+        ctx.func
+            .signature
+            .params
+            .extend(vec![AbiParam::new(I64); context + f.params.len()]);
+        ctx.func.signature.returns.push(AbiParam::new(I64));
+        m.declare_function(
+            &format!("coil_bootstrap_{name}"),
+            Linkage::Export,
+            &ctx.func.signature,
+        )
+        .unwrap()
+    };
     // Even an unused undefined symbol can require resolution on COFF.
     // Declare the host service only if a primitive actually calls it.
     let mut service = None;
@@ -117,21 +138,27 @@ fn emit_body(
             };
         }
         for inst in &bb.insts {
-            if let Some(returns) = words {
-                let call = match inst {
-                    MirInst::Call {
-                        dest, target, args, ..
-                    } => Some((
-                        *dest,
-                        format!("coil_bootstrap_rf_fn_{}", target.0),
-                        args.as_slice(),
-                    )),
-                    MirInst::ExternCall { dest, sig, args } => {
-                        Some((*dest, sig.symbol.clone(), &args[3..]))
+            if let Some((_, app)) = words {
+                if let MirInst::Call {
+                    dest,
+                    dest_hi,
+                    target,
+                    args,
+                    ..
+                } = inst
+                {
+                    let import = m.declare_func_in_func(app.functions[&target.0], b.func);
+                    let params: Vec<_> = args.iter().map(|p| read!(p)).collect();
+                    let call = b.ins().call(import, &params);
+                    for (index, dst) in std::iter::once(dest).chain(dest_hi).enumerate() {
+                        let value = b.inst_results(call)[index];
+                        b.def_var(regs[dst.index()], value);
                     }
-                    _ => None,
-                };
-                if let Some((dest, symbol, inputs)) = call {
+                    continue;
+                }
+                if let MirInst::ExternCall { dest, sig, args } = inst {
+                    let symbol = &sig.symbol;
+                    let inputs = &args[3..];
                     if matches!(symbol.as_str(), "rf_out_cell" | "rf_record") {
                         use cranelift_codegen::ir::{StackSlotData, StackSlotKind};
                         let slot = b.create_sized_stack_slot(StackSlotData::new(
@@ -149,11 +176,15 @@ fn emit_body(
                     }
                     let mut sig = m.make_signature();
                     sig.params.resize(inputs.len(), AbiParam::new(I64));
-                    let result = returns.get(&symbol).copied().unwrap_or(Some((I64, false)));
+                    let result = app
+                        .returns
+                        .get(symbol)
+                        .copied()
+                        .unwrap_or(Some((I64, false)));
                     if let Some((ty, _)) = result {
                         sig.returns.push(AbiParam::new(ty));
                     }
-                    let id = m.declare_function(&symbol, Linkage::Import, &sig).unwrap();
+                    let id = m.declare_function(symbol, Linkage::Import, &sig).unwrap();
                     let import = m.declare_func_in_func(id, b.func);
                     let params: Vec<_> = inputs.iter().map(|p| read!(p)).collect();
                     let call = b.ins().call(import, &params);
@@ -395,9 +426,14 @@ fn emit_body(
                     &c,
                 );
             }
-            Terminator::Return { lo, .. } => {
+            Terminator::Return { lo, hi, .. } => {
                 let v = read!(lo.unwrap());
-                b.ins().return_(&[v]);
+                if let Some(h) = hi.filter(|_| words.is_some()) {
+                    let tag = read!(h);
+                    b.ins().return_(&[v, tag]);
+                } else {
+                    b.ins().return_(&[v]);
+                }
             }
             other => panic!("unsupported {other:?} in {name}"),
         }

@@ -171,10 +171,6 @@ int64_t rf_equal(int64_t a, int64_t b) {
 #define rf_exit exit
 #endif
 
-int64_t rf_write_tag(int64_t ptr, int64_t tag) {
-    memcpy((void *)(intptr_t)ptr, &tag, sizeof tag);
-    return 0;
-}
 int64_t rf_out_read(int64_t ptr, int64_t index, int64_t size) {
     if (index != 0) rf_exit(1);
     uint64_t n = 0;
