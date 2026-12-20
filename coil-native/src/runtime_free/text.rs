@@ -8,6 +8,7 @@ mod managed;
 mod native_owner;
 mod read;
 mod result;
+mod structured;
 use MirInst::*;
 use cranelift_object::ObjectModule;
 use std::string::String as Text;
@@ -17,6 +18,7 @@ use std::collections::BTreeMap;
 pub(super) enum Kind {
     Word,
     ScalarPair,
+    Structured(structured::Shape),
     Float,
     NativeOwner,
     Text,
@@ -341,7 +343,8 @@ impl<'a> Pool<'a> {
         {
             return None;
         }
-        let scalar_pair = helper && params.iter().all(|k| *k == Kind::Word) && scalar_return_pair(f);
+        let scalar_pair =
+            helper && params.iter().all(|k| *k == Kind::Word) && scalar_return_pair(f);
         let disposing = params == [Kind::NativeOwner];
         let can_start = self.checked_index && self.startup.allow_children;
         let mut launch = None;
@@ -368,7 +371,13 @@ impl<'a> Pool<'a> {
         self.failure = format!("{}: unsupported object lifetime", f.name);
         self.startup.buffers.lower(f, bodies)?;
         let atomic_calls = self.startup.buffers.lower_atomics(f, bodies)?;
-        let record_plan = if helper {
+        let shape = if helper && self.checked_index {
+            structured::hint(f, bodies, 4)
+        } else {
+            None
+        };
+        let mut payloads = structured::State::default();
+        let record_plan = if helper && shape.is_none() {
             result::lower(f, &self.startup.registry)
         } else {
             None
@@ -403,13 +412,15 @@ impl<'a> Pool<'a> {
         }
         // A single tail call can transfer the validated private result ABI
         // unchanged. Only accept it after the callee proves that ABI below.
-        let tail_optional = helper
+        let tail_optional = shape.is_none()
+            && helper
             && f.ret_ty == Some(MirTy::NicheOpt)
             && f.blocks.len() == 1
             && matches!(f.blocks[0].insts.last(),Some(Call{dest,..}) if returns(&f.blocks[0],*dest) && uses[dest.index()]==1);
         let mut tail_transfer = false;
         let mut text_payloads = BTreeSet::new();
-        let pair_result = helper && !tail_optional && f.ret_ty == Some(MirTy::NicheOpt);
+        let pair_result =
+            shape.is_none() && helper && !tail_optional && f.ret_ty == Some(MirTy::NicheOpt);
         let text_pair = if pair_result {
             self.failure = format!("{}: unsupported optional payload or ownership", f.name);
             pairs::returns(f, &self.startup.registry, &uses)?
@@ -802,7 +813,9 @@ impl<'a> Pool<'a> {
                 (Kind::Text, MirTy::HeapRef) => {
                     borrowed.insert(v);
                 }
-                (Kind::NativeOwner, MirTy::I64) | (Kind::Word, MirTy::I64 | MirTy::Bool) | (Kind::Float, MirTy::F64) => (),
+                (Kind::NativeOwner, MirTy::I64)
+                | (Kind::Word, MirTy::I64 | MirTy::Bool)
+                | (Kind::Float, MirTy::F64) => (),
                 _ => return None,
             }
         }
@@ -1280,6 +1293,38 @@ impl<'a> Pool<'a> {
                     }
                 }
                 match i {
+                    Alloc{..} if shape.is_some_and(|s|s.matching(i))=>{
+                        let count=payloads.construct(i,rest,&mut f.types,out,&uses,&self.startup.registry)?;
+                        body=&rest[count..];
+                        continue;
+                    }
+                    Unary{op:MirUnaryOp::Not,src,dest} if payloads.contains(src)=>{
+                        payloads.test(*src,*dest,b.term.as_ref()?,&preds)?;
+                        out.push(i.clone());
+                    }
+                    Cast{kind:MirCastKind::Word,src,dest,to:MirTy::HeapRef} if payloads.contains(src)=>{
+                        payloads.alias(*src,*dest,b.id,&uses)?;
+                    }
+                    Cow{src,dest,unique:false,field:None} if payloads.contains(src)=>{
+                        let [GcBarrier{dest:v,object,kind:MirGcKind::Safepoint},tail @ ..]=rest else{return None;};
+                        if object!=dest || uses[dest.index()]!=1 || uses[src.index()]!=1 || uses[v.index()]!=1 {return None;}
+                        payloads.alias(*src,*v,b.id,&uses)?;
+                        body=tail;
+                        continue;
+                    }
+                    MatchPayload{scrutinee,..} if payloads.contains(scrutinee)=>{
+                        payloads.match_fields(body,b.term.as_mut()?,&mut f.types,out)?;
+                        break;
+                    }
+                    ProductLoad{object,slot,dest} if payloads.contains(object)=>{
+                        let (v,text)=payloads.project(*object,*slot as usize,f.types[dest.index()])?;
+                        if text {borrowed.insert(*dest);slices.insert(*dest);projections.insert(*dest);}
+                        out.push(cleanup::copy(*dest,v));
+                    }
+                    Cast{kind:MirCastKind::Word,src,to:MirTy::NicheOpt|MirTy::I64,dest}
+                        if shape.is_some() && payloads.contains(src) && uses[dest.index()]==1=>{
+                        out.push(i.clone());
+                    }
                     HostInvoke { dest, args, .. }
                         if launch == Some(*dest) && host(i, "process_spawn") =>
                     {
@@ -3147,7 +3192,7 @@ impl<'a> Pool<'a> {
                             .iter()
                             .any(|k| matches!(k, Kind::Record(_) | Kind::Exclusive(_)));
                         let returned = self.function(*target, kinds, facts, bodies)?;
-                        if passes_record && !matches!(returned, Kind::Word | Kind::Owned|Kind::Child|Kind::ExitCode) {
+                        if passes_record && !matches!(returned, Kind::Structured(_) | Kind::Word | Kind::Owned|Kind::Child|Kind::ExitCode) {
                             return None;
                         }
                         self.failure = format!(
@@ -3175,7 +3220,7 @@ impl<'a> Pool<'a> {
                         {
                             return None;
                         }
-                        if matches!(returned, Kind::ScalarPair | Kind::Tagged | Kind::OwnedTagged | Kind::IoStatus|Kind::ExitCode|Kind::FallibleWord)
+                        if (matches!(returned, Kind::Structured(s) if s.form==structured::Form::Integer) || matches!(returned, Kind::ScalarPair | Kind::Tagged | Kind::OwnedTagged | Kind::IoStatus|Kind::ExitCode|Kind::FallibleWord))
                             != dest_hi.is_some()
                         {
                             return None;
@@ -3334,7 +3379,7 @@ impl<'a> Pool<'a> {
                                 if f.types[dest.index()] == MirTy::NicheOpt => {}
                             Kind::Pair | Kind::TextPair
                                 if f.types[dest.index()] == MirTy::NicheOpt => {}
-                            Kind::Word | Kind::ScalarPair => (),
+                            Kind::Word | Kind::ScalarPair | Kind::Structured(_) => (),
                             // An immediate return of both arms transfers the
                             // same owner and tag. No unpack or second drop.
                             Kind::TextResult
@@ -3496,6 +3541,12 @@ impl<'a> Pool<'a> {
                             }
                         }
                         let mut transfers = vec![];
+                        if let Kind::Structured(layout)=returned{
+                            payloads.receive(layout,&mut call,&mut f.types,&mut transfers,&mut views,&uses)?;
+                            if layout.form==structured::Form::Integer{
+                                payloads.integer_test(*dest,rest,b.term.as_ref()?,&preds,&uses,&direct_returns)?;
+                            }
+                        }
                         if matches!(
                             returned,
                             Kind::Pair
@@ -4006,7 +4057,28 @@ impl<'a> Pool<'a> {
             }
             let at = out.iter().take_while(|i| matches!(i, Phi { .. })).count();
             out.splice(at..at, captures.into_iter().chain(commits));
-            if let Some(Terminator::Return {
+            if let Some(layout) = shape
+                && let Some(term @ Terminator::Return { .. }) = &mut b.term
+            {
+                self.failure = format!(
+                    "{} block {bid}: unsupported structured payload transfer",
+                    f.name
+                );
+                if !protected.is_empty() {
+                    return None;
+                }
+                payloads.finish(
+                    layout,
+                    term,
+                    &mut f.types,
+                    out,
+                    &borrowed,
+                    &mut owned,
+                    &mut views,
+                    &constants,
+                )?;
+                result = Some(Kind::Structured(layout));
+            } else if let Some(Terminator::Return {
                 lo: Some(v), hi, ..
             }) = &mut b.term
             {
@@ -4154,6 +4226,13 @@ impl<'a> Pool<'a> {
             if !owned.is_empty() || !protected.is_empty() {
                 return None;
             }
+        }
+        if !payloads.complete() {
+            self.failure = format!("{}: unaccounted structured payload use", f.name);
+            return None;
+        }
+        if let Some(layout) = shape {
+            layout.signature(f);
         }
         if tail_optional {
             if !tail_transfer {

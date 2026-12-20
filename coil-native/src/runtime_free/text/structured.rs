@@ -1,0 +1,659 @@
+//! Flat payloads use the compiler's packed kinds and existing wide-result ABI.
+//! A text lane is always owned at a call boundary, even for a borrowed field.
+//! No stack address is part of the result.
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime_free) enum Form {
+    Raw,
+    Unit,
+    Integer,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime_free) struct Shape {
+    pub(super) form: Form,
+    width: usize,
+    texts: u16,
+    variant: bool,
+}
+impl Shape {
+    fn offset(self) -> usize {
+        match self.form {
+            Form::Raw => 0,
+            Form::Unit => 1,
+            Form::Integer => 2,
+        }
+    }
+    fn text(self, i: usize) -> bool {
+        self.texts & (1 << i) != 0
+    }
+    fn mode(mut self, form: Form) -> Self {
+        self.form = form;
+        self
+    }
+    fn allocated(i: &MirInst) -> Option<Self> {
+        let Alloc {
+            kind, elems, kinds, ..
+        } = i
+        else {
+            return None;
+        };
+        let (width, variant) = match kind {
+            MirAllocKind::Enum { .. }
+                if elems.len() == 2
+                    && *kinds == common::pack_word_kinds([common::WORD_SCALAR; 2]) =>
+            {
+                (3, true)
+            }
+            MirAllocKind::Object { nfields, .. }
+                if elems.is_empty() && (3..=4).contains(nfields) =>
+            {
+                (*nfields as usize, false)
+            }
+            _ => return None,
+        };
+        let mut texts = 0;
+        if !variant {
+            for k in 0..width {
+                match common::packed_word_kind(*kinds, k) {
+                    common::WORD_POINTER => texts |= 1 << k,
+                    common::WORD_SCALAR => (),
+                    _ => return None,
+                }
+            }
+            if texts == 0 {
+                return None;
+            }
+        }
+        Some(Self {
+            form: Form::Raw,
+            width,
+            texts,
+            variant,
+        })
+    }
+}
+
+// A hint chooses which proof to attempt. The constructor and *each* returned
+// arm are checked again, including against the callee's actual lowered shape.
+pub(super) fn hint(f: &MirFunc, bodies: &[NativeBody], depth: usize) -> Option<Shape> {
+    let form = match (f.ret_ty?, f.ret_hi_ty) {
+        (MirTy::HeapRef, None) => Form::Raw,
+        (MirTy::NicheOpt, None) => Form::Unit,
+        (MirTy::I64, Some(MirTy::I64)) => Form::Integer,
+        _ => return None,
+    };
+    if depth == 0 {
+        return None;
+    }
+    for b in &f.blocks {
+        let Some(Terminator::Return {
+            lo: Some(mut v), ..
+        }) = b.term
+        else {
+            continue;
+        };
+        for _ in 0..8 {
+            let Some(i) = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.dest() == v)
+            else {
+                break;
+            };
+            match i {
+                Cast {
+                    src,
+                    kind: MirCastKind::Word,
+                    ..
+                } => v = *src,
+                Cow {
+                    src,
+                    unique: false,
+                    field: None,
+                    ..
+                } => v = *src,
+                GcBarrier { object, .. } => v = *object,
+                Alloc { .. } => {
+                    if let Some(s) = Shape::allocated(i) {
+                        return Some(s.mode(form));
+                    } else {
+                        break;
+                    }
+                }
+                Call {
+                    target,
+                    dest_hi: None,
+                    ..
+                } if form != Form::Raw => {
+                    let Some(callee) = bodies.iter().find(|w| w.entry == Some(*target)) else {
+                        break;
+                    };
+                    if let Some(s) = hint(&callee.mir, bodies, depth - 1) {
+                        return Some(s.mode(form));
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone)]
+struct Payload {
+    shape: Shape,
+    fields: Vec<ValueId>,
+    slots: BTreeMap<usize, ValueId>,
+    status: Option<ValueId>,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    values: BTreeMap<ValueId, Payload>,
+    remaining: BTreeMap<ValueId, usize>,
+    // A checked failed edge is the only place the payload can be projected.
+    failed: BTreeMap<ValueId, BlockId>,
+}
+impl State {
+    fn consume(&mut self, v: ValueId) -> Option<Payload> {
+        let n = self.remaining.get_mut(&v)?;
+        *n = n.checked_sub(1)?;
+        self.values.get(&v).cloned()
+    }
+    pub(super) fn complete(&self) -> bool {
+        self.remaining.values().all(|&n| n == 0)
+    }
+    pub(super) fn contains(&self, v: &ValueId) -> bool {
+        self.values.contains_key(v)
+    }
+
+    pub(super) fn construct(
+        &mut self,
+        i: &MirInst,
+        tail: &[MirInst],
+        types: &mut Vec<MirTy>,
+        out: &mut Vec<MirInst>,
+        uses: &[usize],
+        registry: &Registry,
+    ) -> Option<usize> {
+        let shape = Shape::allocated(i)?;
+        let Alloc {
+            dest: raw,
+            kind,
+            elems,
+            ..
+        } = i
+        else {
+            return None;
+        };
+        let [
+            GcBarrier {
+                object,
+                dest: id,
+                kind: MirGcKind::Safepoint,
+            },
+            rest @ ..,
+        ] = tail
+        else {
+            return None;
+        };
+        if object != raw || uses[raw.index()] != 1 {
+            return None;
+        }
+        let mut fields = vec![];
+        let mut used = 1;
+        match kind {
+            MirAllocKind::Enum { tag } => {
+                if elems.iter().any(|v| types[v.index()] != MirTy::I64) {
+                    return None;
+                }
+                fields.push(constant(types, out, i64::from(*tag)));
+                fields.extend(elems);
+            }
+            MirAllocKind::Object { type_id, .. } => {
+                if registry.has_drop(*type_id) || common::is_record_type_id(*type_id) {
+                    return None;
+                }
+                for k in 0..shape.width {
+                    let mut keep = None;
+                    if let Some(
+                        inst @ HostInvoke {
+                            dest,
+                            args,
+                            dest_hi: None,
+                            ..
+                        },
+                    ) = rest.get(used - 1)
+                        && host(inst, "string_keep")
+                        && args.len() == 1
+                        && uses[dest.index()] == 1
+                        && shape.text(k)
+                    {
+                        keep = Some((*dest, args[0]));
+                        used += 1;
+                    }
+                    let HeapFieldStore {
+                        object,
+                        index,
+                        value,
+                        dest,
+                        owned: None,
+                        ..
+                    } = rest.get(used - 1)?
+                    else {
+                        return None;
+                    };
+                    if object != id || *index as usize != k || uses[dest.index()] != 0 {
+                        return None;
+                    }
+                    let v = match keep {
+                        Some((kept, src)) if kept == *value => src,
+                        None => *value,
+                        _ => return None,
+                    };
+                    if types[v.index()]
+                        != if shape.text(k) {
+                            MirTy::HeapRef
+                        } else {
+                            MirTy::I64
+                        }
+                    {
+                        return None;
+                    }
+                    fields.push(v);
+                    used += 1;
+                }
+            }
+            _ => return None,
+        }
+        if uses[id.index()] != 1 + if shape.variant { 0 } else { shape.width } {
+            return None;
+        }
+        self.remaining.insert(*id, 1);
+        self.values.insert(
+            *id,
+            Payload {
+                shape,
+                fields,
+                slots: BTreeMap::new(),
+                status: None,
+            },
+        );
+        Some(used)
+    }
+
+    pub(super) fn receive(
+        &mut self,
+        shape: Shape,
+        call: &mut MirInst,
+        types: &mut Vec<MirTy>,
+        transfers: &mut Vec<MirInst>,
+        views: &mut Views,
+        uses: &[usize],
+    ) -> Option<()> {
+        let Call {
+            dest,
+            dest_hi,
+            dest_more,
+            ..
+        } = call
+        else {
+            return None;
+        };
+        let id = *dest;
+        let status = match shape.form {
+            Form::Raw => None,
+            Form::Unit => {
+                types[id.index()] = MirTy::Bool;
+                Some(id)
+            }
+            Form::Integer => Some((*dest_hi)?),
+        };
+        let fields: Vec<_> = (0..shape.width).map(|_| fresh(types)).collect();
+        let mut words: Vec<_> = match shape.form {
+            Form::Raw => vec![],
+            Form::Unit => vec![id],
+            Form::Integer => vec![id, (*dest_hi)?],
+        };
+        words.extend(&fields);
+        *dest = words[0];
+        *dest_hi = Some(words[1]);
+        *dest_more = words[2..].to_vec();
+        let mut slots = BTreeMap::new();
+        for (k, v) in fields.iter().enumerate() {
+            if shape.text(k) {
+                let slot = views.watch_slot(types);
+                transfers.push(direct(
+                    fresh(types),
+                    "coil_bootstrap_rf_replace",
+                    &[slot, *v],
+                ));
+                slots.insert(k, slot);
+            }
+        }
+        self.values.insert(
+            id,
+            Payload {
+                shape,
+                fields,
+                slots,
+                status,
+            },
+        );
+        if shape.form != Form::Integer {
+            self.remaining.insert(id, uses[id.index()]);
+        }
+        Some(())
+    }
+    // A two-word Result carries the integer on success and a pointer
+    // on failure. Require a test of this exact returned tag before
+    // exposing either representation. Other consumers fail closed.
+    pub(super) fn integer_test(
+        &mut self,
+        id: ValueId,
+        tail: &[MirInst],
+        term: &Terminator,
+        preds: &[usize],
+        uses: &[usize],
+        returns: &BTreeMap<BlockId, ValueId>,
+    ) -> Option<()> {
+        let [
+            Const {
+                dest: z,
+                c: MirConst::I64(0),
+            },
+            Cmp {
+                dest: test,
+                op: MirCmpOp::Eq,
+                ty: MirTy::I64,
+                lhs,
+                rhs,
+            },
+        ] = tail
+        else {
+            return None;
+        };
+        let Terminator::Br {
+            cond,
+            taken,
+            not_taken,
+        } = term
+        else {
+            return None;
+        };
+        if Some(*lhs) != self.values.get(&id)?.status
+            || z != rhs
+            || test != cond
+            || taken == not_taken
+            || uses[lhs.index()] != 1
+            || preds[taken.index()] != 1
+            || preds[not_taken.index()] != 1
+        {
+            return None;
+        }
+        let direct = usize::from(returns.get(taken) == Some(&id));
+        self.remaining
+            .insert(id, uses[id.index()].checked_sub(direct)?);
+        self.failed.insert(id, *not_taken);
+        Some(())
+    }
+    pub(super) fn test(
+        &mut self,
+        id: ValueId,
+        test: ValueId,
+        term: &Terminator,
+        preds: &[usize],
+    ) -> Option<()> {
+        let Terminator::Br {
+            cond,
+            not_taken,
+            taken,
+        } = term
+        else {
+            return None;
+        };
+        if *cond != test || not_taken == taken || preds[not_taken.index()] != 1 {
+            return None;
+        }
+        if self.values.get(&id)?.shape.form != Form::Unit {
+            return None;
+        }
+        self.consume(id)?;
+        self.failed.insert(id, *not_taken);
+        Some(())
+    }
+    pub(super) fn alias(
+        &mut self,
+        src: ValueId,
+        dest: ValueId,
+        block: BlockId,
+        uses: &[usize],
+    ) -> Option<()> {
+        let mut p = self.consume(src)?;
+        if p.status.is_some() && self.failed.get(&src) != Some(&block) {
+            return None;
+        }
+        p.status = None;
+        p.shape.form = Form::Raw;
+        self.values.insert(dest, p);
+        self.remaining.insert(dest, uses[dest.index()]);
+        Some(())
+    }
+    pub(super) fn match_fields(
+        &mut self,
+        body: &[MirInst],
+        term: &mut Terminator,
+        types: &mut Vec<MirTy>,
+        out: &mut Vec<MirInst>,
+    ) -> Option<()> {
+        let Terminator::JumpIfMatch {
+            scrutinee,
+            tag,
+            payloads,
+            taken,
+            not_taken,
+        } = term
+        else {
+            return None;
+        };
+        let p = self.consume(*scrutinee)?;
+        if !p.shape.variant
+            || p.status.is_some()
+            || payloads.len() != 2
+            || body.len() != payloads.len()
+        {
+            return None;
+        }
+        for (j, (i, &v)) in body.iter().zip(payloads.iter()).enumerate() {
+            if !matches!(i,MatchPayload{dest,scrutinee:s,index} if *dest==v && s==scrutinee && *index as usize==j)
+                || types[v.index()] != MirTy::I64
+            {
+                return None;
+            }
+            self.consume(*scrutinee)?;
+            out.push(cleanup::copy(v, p.fields[j + 1]));
+        }
+        let expected = constant(types, out, i64::from(*tag));
+        let cond = fresh(types);
+        types[cond.index()] = MirTy::Bool;
+        out.push(Cmp {
+            dest: cond,
+            op: MirCmpOp::Eq,
+            ty: MirTy::I64,
+            lhs: p.fields[0],
+            rhs: expected,
+        });
+        *term = Terminator::Br {
+            cond,
+            taken: *taken,
+            not_taken: *not_taken,
+        };
+        Some(())
+    }
+    pub(super) fn project(
+        &mut self,
+        id: ValueId,
+        slot: usize,
+        ty: MirTy,
+    ) -> Option<(ValueId, bool)> {
+        let p = self.consume(id)?;
+        if p.status.is_some() || p.shape.variant {
+            return None;
+        }
+        let v = *p.fields.get(slot)?;
+        let text = p.shape.text(slot);
+        if ty != if text { MirTy::HeapRef } else { MirTy::I64 } {
+            return None;
+        }
+        Some((v, text))
+    }
+    pub(super) fn finish(
+        &mut self,
+        shape: Shape,
+        term: &mut Terminator,
+        types: &mut Vec<MirTy>,
+        out: &mut Vec<MirInst>,
+        borrowed: &BTreeSet<ValueId>,
+        owned: &mut BTreeSet<ValueId>,
+        views: &mut Views,
+        constants: &BTreeMap<ValueId, i64>,
+    ) -> Option<()> {
+        let Terminator::Return {
+            lo: Some(v),
+            hi,
+            more,
+        } = term
+        else {
+            return None;
+        };
+        let mut words = vec![];
+        let mut payload = None;
+        match shape.form {
+            Form::Raw => payload = Some(self.consume(*v)?),
+            Form::Unit => {
+                if let Some(p) = self.values.get(v) {
+                    let status = p.status?;
+                    words.push(status);
+                    payload = Some(self.consume(*v)?);
+                } else {
+                    let Cast {
+                        dest,
+                        src,
+                        to: MirTy::NicheOpt,
+                        kind: MirCastKind::Word,
+                    } = out.pop()?
+                    else {
+                        return None;
+                    };
+                    if dest != *v {
+                        return None;
+                    }
+                    if constants.get(&src) != Some(&0) {
+                        payload = Some(self.consume(src)?);
+                    }
+                    let flag = fresh(types);
+                    types[flag.index()] = MirTy::Bool;
+                    out.push(Const {
+                        dest: flag,
+                        c: MirConst::Bool(payload.is_some()),
+                    });
+                    words.push(flag);
+                }
+            }
+            Form::Integer => {
+                let tag = (*hi)?;
+                match *constants.get(&tag)? {
+                    0 if types[v.index()] == MirTy::I64 => words.push(*v),
+                    1 => {
+                        let pos = out.iter().rposition(|i| i.dest() == *v)?;
+                        let Cast {
+                            src,
+                            to: MirTy::I64,
+                            kind: MirCastKind::Word,
+                            ..
+                        } = out.remove(pos)
+                        else {
+                            return None;
+                        };
+                        payload = Some(self.consume(src)?);
+                        words.push(constant(types, out, 0));
+                    }
+                    _ => return None,
+                }
+                words.push(tag);
+            }
+        }
+        if let Some(p) = payload {
+            if p.shape.mode(shape.form) != shape || (shape.form != Form::Unit && p.status.is_some())
+            {
+                return None;
+            }
+            // Stage all owned inputs before the first fallible copy. Do not
+            // move any watched owner out until every lane is initialized.
+            let mut slots = p.slots;
+            for (k, &field) in p.fields.iter().enumerate() {
+                if !shape.text(k) || slots.contains_key(&k) {
+                    continue;
+                }
+                if owned.remove(&field) {
+                    let slot = views.watch_slot(types);
+                    out.push(direct(
+                        fresh(types),
+                        "coil_bootstrap_rf_replace",
+                        &[slot, field],
+                    ));
+                    slots.insert(k, slot);
+                } else if !borrowed.contains(&field) {
+                    return None;
+                }
+            }
+            if !owned.is_empty() {
+                return None;
+            }
+            for (k, &field) in p.fields.iter().enumerate() {
+                if shape.text(k) && !slots.contains_key(&k) {
+                    let slot = views.watch_slot(types);
+                    let copy = fresh(types);
+                    clone_text(types, out, field, copy);
+                    out.push(direct(
+                        fresh(types),
+                        "coil_bootstrap_rf_replace",
+                        &[slot, copy],
+                    ));
+                    slots.insert(k, slot);
+                }
+            }
+            for (k, field) in p.fields.into_iter().enumerate() {
+                if let Some(slot) = slots.get(&k) {
+                    let moved = fresh(types);
+                    out.push(direct(moved, "coil_bootstrap_rf_move_text", &[*slot]));
+                    words.push(moved);
+                } else {
+                    words.push(field);
+                }
+            }
+        } else {
+            let z = constant(types, out, 0);
+            words.extend(vec![z; shape.width]);
+        }
+        *v = words[0];
+        *hi = Some(words[1]);
+        *more = words[2..].to_vec();
+        Some(())
+    }
+}
+impl Shape {
+    pub(super) fn signature(self, f: &mut MirFunc) {
+        let mut types = vec![MirTy::I64; self.offset() + self.width];
+        if self.form == Form::Unit {
+            types[0] = MirTy::Bool;
+        }
+        f.set_wide_result(&types);
+    }
+    pub(super) fn matching(self, i: &MirInst) -> bool {
+        Self::allocated(i).is_some_and(|s| s.mode(self.form) == self)
+    }
+}
