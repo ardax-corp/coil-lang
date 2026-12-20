@@ -45,6 +45,7 @@ mod cow_motion;
 mod ownership;
 pub use ownership::{FrameEffect, FrameTransition};
 mod rc_insert;
+pub use rc_insert::scalar_return_pair;
 mod rc_reuse;
 mod wide_ret;
 mod strength;

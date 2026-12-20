@@ -294,6 +294,8 @@ def main():
             audit(trial, threaded=False)
             return normal, trial
 
+        for app in package_process("mixed"):
+            assert run(app, []) == (0, b"", b"")
         process_checks(base, package_process)
 
         if not windows:

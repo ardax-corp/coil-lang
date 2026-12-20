@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Kind {
     Word,
+    ScalarPair,
     Text,
     TextLen(i64),
     Table,
@@ -337,6 +338,7 @@ impl<'a> Pool<'a> {
         {
             return None;
         }
+        let scalar_pair = helper && params.iter().all(|k| *k == Kind::Word) && scalar_return_pair(f);
         let can_start = self.checked_index && self.startup.allow_children;
         let mut launch = None;
         if can_start
@@ -3089,7 +3091,7 @@ impl<'a> Pool<'a> {
                         {
                             return None;
                         }
-                        if matches!(returned, Kind::Tagged | Kind::OwnedTagged | Kind::IoStatus|Kind::ExitCode|Kind::FallibleWord)
+                        if matches!(returned, Kind::ScalarPair | Kind::Tagged | Kind::OwnedTagged | Kind::IoStatus|Kind::ExitCode|Kind::FallibleWord)
                             != dest_hi.is_some()
                         {
                             return None;
@@ -3248,7 +3250,7 @@ impl<'a> Pool<'a> {
                                 if f.types[dest.index()] == MirTy::NicheOpt => {}
                             Kind::Pair | Kind::TextPair
                                 if f.types[dest.index()] == MirTy::NicheOpt => {}
-                            Kind::Word => (),
+                            Kind::Word | Kind::ScalarPair => (),
                             // An immediate return of both arms transfers the
                             // same owner and tag. No unpack or second drop.
                             Kind::TextResult
@@ -4014,6 +4016,8 @@ impl<'a> Pool<'a> {
                     Kind::Owned
                 } else if pair_result {
                     Kind::Pair
+                } else if scalar_pair && hi.is_some() && !error_words.contains(v) {
+                    Kind::ScalarPair
                 } else if let Some(tag) = *hi {
                     match constants.get(&tag)? {
                         0 if f.types[v.index()] == MirTy::I64 && !error_words.contains(v) => (),

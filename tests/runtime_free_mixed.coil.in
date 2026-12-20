@@ -1,0 +1,31 @@
+use env::exit;
+enum NativeError { Init, Window, Gfx, Invalid, Audio, Io, Full, Unknown(int), }
+fn error_kind(int code) -> NativeError {
+    return match code {
+        -1 => NativeError::Init,
+        -2 => NativeError::Window,
+        -3 => NativeError::Gfx,
+        -4 => NativeError::Invalid,
+        -5 => NativeError::Audio,
+        -6 => NativeError::Io,
+        -7 => NativeError::Full,
+        default => NativeError::Unknown(code),
+    };
+}
+fn convert(int n) -> int {
+    return match error_kind(n) {
+        NativeError::Init => 10,
+        NativeError::Window => 11,
+        NativeError::Gfx => 12,
+        NativeError::Invalid => 13,
+        NativeError::Audio => 14,
+        NativeError::Io => 15,
+        NativeError::Full => 16,
+        NativeError::Unknown(v) => v,
+    };
+}
+fn main() {
+    if convert(-1) != 10 || convert(-2) != 11 || convert(-3) != 12 || convert(-4) != 13 ||
+        convert(-5) != 14 || convert(-6) != 15 || convert(-7) != 16 ||
+        convert(-8) != -8 || convert(4294967555) != 4294967555 { exit(3); }
+}
