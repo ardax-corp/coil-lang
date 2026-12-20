@@ -1,0 +1,17 @@
+use env::exit;
+
+static let ready: bool = false;
+static let code: int = -1;
+
+fn set(bool value, int n) {
+    ready = value;
+    code = n;
+}
+
+fn main() {
+    if ready || code != -1 { exit(21); }
+    set(true, 4294967555);
+    if !ready || code != 4294967555 { exit(22); }
+    set(false, -1);
+    if ready || code != -1 { exit(23); }
+}

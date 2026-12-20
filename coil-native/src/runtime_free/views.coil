@@ -1,0 +1,76 @@
+// Private word ABI. Each stack view owns a prefix of a backing block.
+// Views store block, length and a link for error cleanup. Null denotes
+// empty. A null block in a nonempty view borrows argv. All stored strings
+// outlive these views. A block stores owners, initialized length, capacity
+// and then pointer words. Nothing here is exposed as a Coil object.
+use mem::raw::{load64, store64};
+
+extern "c" {
+    fn coil_bootstrap_rf_release(int block) -> int;
+    fn coil_bootstrap_rf_assign(int slot, int block, int len) -> int;
+    fn rf_items(int view) -> int;
+    fn rf_view_length(int view) -> int;
+    fn rf_exit(int status) -> int;
+}
+
+fn rf_release(int block) -> int {
+    if block != 0 {
+        let refs = wrapping_sub(load64(block), 1);
+        if refs == 0 {
+            let capacity = load64(wrapping_add(block, 16));
+            return coil_bootstrap_system_free(block, wrapping_add(24, capacity << 3));
+        }
+        store64(block, refs);
+    }
+    return 0;
+}
+
+fn rf_assign(int slot, int block, int len) -> int {
+    // Acquire first, including when updating a view of the same block.
+    if block != 0 {
+        store64(block, wrapping_add(load64(block), 1));
+    }
+    coil_bootstrap_rf_release(load64(slot));
+    store64(slot, block);
+    store64(wrapping_add(slot, 8), len);
+    return slot;
+}
+
+fn rf_append(int slot, int view, int text) -> int {
+    let n = rf_view_length(view);
+    let block = 0;
+    if view != 0 {
+        block = load64(view);
+    }
+    // Only the unobservable tail can be extended in place. If a longer
+    // version exists, fork before writing even when capacity is available.
+    let grow = true;
+    if block != 0 {
+        if load64(wrapping_add(block, 8)) == n && n < load64(wrapping_add(block, 16)) {
+            grow = false;
+        }
+    }
+    if grow {
+        // 24 + 16*n must fit the 64-bit aligned allocation layout.
+        if n > 576460752303423486 {
+            return rf_exit(1);
+        }
+        let capacity = 8;
+        if n > 4 {
+            capacity = n << 1;
+        }
+        block = coil_bootstrap_system_alloc(wrapping_add(24, capacity << 3));
+        if block == 0 {
+            return rf_exit(1);
+        }
+        store64(block, 0);
+        store64(wrapping_add(block, 16), capacity);
+        if n != 0 {
+            memcpy(wrapping_add(block, 24), rf_items(view), n << 3);
+        }
+    }
+    store64(wrapping_add(wrapping_add(block, 24), n << 3), text);
+    let length = wrapping_add(n, 1);
+    store64(wrapping_add(block, 8), length);
+    return coil_bootstrap_rf_assign(slot, block, length);
+}

@@ -59,31 +59,102 @@ int64_t rf_write(int64_t buf, int64_t n) {
 extern int64_t coil_bootstrap_rf_drop(int64_t);
 static int count;
 static char **arguments;
-int64_t rf_count(int64_t unused) { (void)unused; return count; }
-int64_t rf_arg(int64_t length, int64_t i) {
-    if (i < 0 || i >= length || i >= count) exit(1);
-    return (intptr_t)arguments[i];
+// Strict text vectors contain only process-lifetime strings. A stack view
+// owns a prefix. Appending to a shorter prefix forks before writing, so
+// loop-carried aliases can retain the old length without copying every push.
+extern int64_t coil_bootstrap_rf_release(int64_t);
+extern int64_t coil_bootstrap_rf_assign(int64_t, int64_t, int64_t);
+typedef struct View {
+    int64_t block;
+    size_t length;
+    struct View *prev, *place;
+} View;
+_Static_assert(sizeof(View)==32 && _Alignof(View)<=8, "unexpected vector layout");
+static View *top;
+static View argv_view;
+static const View empty_view;
+static const View *view(int64_t id) {
+    return id ? (const View *)(intptr_t)id : &empty_view;
+}
+int64_t rf_open_view(int64_t slot) {
+    View *v = (View *)(intptr_t)slot;
+    *v = (View){0,0,top,NULL};
+    top = v;
+    return slot;
+}
+int64_t rf_close_view(int64_t slot) {
+    if ((intptr_t)top != slot) abort();
+    coil_bootstrap_rf_release(top->block);
+    top = top->prev;
+    return 0;
+}
+int64_t rf_exit(int64_t code) {
+    while (top) rf_close_view((intptr_t)top);
+    exit((int)code);
+}
+int64_t rf_count(int64_t unused) {
+    (void)unused;
+    argv_view.length = (size_t)count;
+    return (intptr_t)&argv_view;
+}
+int64_t rf_view_length(int64_t id) { return (int64_t)view(id)->length; }
+int64_t rf_items(int64_t id) {
+    const View *v = view(id);
+    return v->block ? v->block + 24 : (intptr_t)arguments;
+}
+int64_t rf_arg(int64_t id, int64_t i) {
+    if ((uint64_t)i >= view(id)->length) rf_exit(1);
+    return (intptr_t)((char **)(intptr_t)rf_items(id))[i];
+}
+int64_t rf_copy_view(int64_t slot, int64_t id) {
+    const View *v = view(id);
+    ((View *)(intptr_t)slot)->place = NULL;
+    return coil_bootstrap_rf_assign(slot, v->block, v->length);
+}
+// A mutating argument is a place in the caller. A phi forwards it,
+// whereas a value copy and a returned snapshot sever that connection.
+int64_t rf_forward(int64_t slot, int64_t id) {
+    const View *v = view(id);
+    ((View *)(intptr_t)slot)->place = v->place;
+    return coil_bootstrap_rf_assign(slot, v->block, v->length);
+}
+int64_t rf_place(int64_t slot, int64_t id) {
+    rf_copy_view(slot,id);
+    ((View *)(intptr_t)slot)->place = (View *)(intptr_t)id;
+    return slot;
+}
+int64_t rf_publish(int64_t slot, int64_t src) {
+    View *v = (View *)(intptr_t)slot;
+    v->place = view(src)->place;
+    for (View *p = v->place; p; p = p->place)
+        coil_bootstrap_rf_assign((intptr_t)p, v->block, v->length);
+    return slot;
 }
 int64_t rf_equal(int64_t a, int64_t b) {
     return strcmp((const char *)(intptr_t)a, (const char *)(intptr_t)b) == 0;
 }
-int64_t rf_exit(int64_t code) { exit((int)code); }
+#else
+#define rf_exit exit
 #endif
 
+int64_t rf_write_tag(int64_t ptr, int64_t tag) {
+    memcpy((void *)(intptr_t)ptr, &tag, sizeof tag);
+    return 0;
+}
 int64_t rf_out_read(int64_t ptr, int64_t index, int64_t size) {
-    if (index != 0) exit(1);
+    if (index != 0) rf_exit(1);
     uint64_t n = 0;
     memcpy(&n, (const void *)(intptr_t)ptr, (size_t)size);
     return n;
 }
 int64_t rf_byte(int64_t ptr, int64_t length, int64_t index) {
-    if ((uint64_t)index >= (uint64_t)length) exit(1);
+    if ((uint64_t)index >= (uint64_t)length) rf_exit(1);
     return ((const uint8_t *)(intptr_t)ptr)[index];
 }
 int64_t rf_length(int64_t ptr) { return *(const uint64_t *)(intptr_t)ptr; }
 int64_t rf_lane(int64_t ptr, int64_t index, int64_t lane) {
     const uint64_t *data = (const uint64_t *)(intptr_t)ptr;
-    if ((uint64_t)index >= data[0]) exit(1);
+    if ((uint64_t)index >= data[0]) rf_exit(1);
     if (lane == -1) {
         if (data[1] != 1) abort();
         return (int64_t)data[2 + index];
@@ -91,8 +162,8 @@ int64_t rf_lane(int64_t ptr, int64_t index, int64_t lane) {
     if (data[1] != 2 || (uint64_t)lane >= 2) abort();
     return (int64_t)data[2 + 2*index + lane];
 }
-void rf_arithmetic_error(void) { exit(1); }
-int64_t rf_require(int64_t value) { if (!value) exit(1); return value; }
+void rf_arithmetic_error(void) { rf_exit(1); }
+int64_t rf_require(int64_t value) { if (!value) rf_exit(1); return value; }
 
 #ifndef RF_SINGLE
 typedef struct {

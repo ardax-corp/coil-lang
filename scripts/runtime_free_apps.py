@@ -104,11 +104,37 @@ def gate(base, build, stdlib, spool, library, host):
     package(src, native, *extra)
     subprocess.run([native], check=True, env={}, cwd=home, timeout=20)
     assert "app_weight" in (base / "link.map").read_text(errors="replace")
+    for fixture, cases in [
+        ("vectors", [([], 23, ""), (["-v", "run", *list("12345678")], 0, "run12345678-v"),
+                     (["-q", "-v", "🍎", "π", ""], 0, "🍎π-q-v"),
+                     (["-q", "run", *(["a"] * 513)], 0, "run" + "a" * 513 + "-q")]),
+        ("result", [([], 75, ""), (["hello", "π"], 3, ""), (["err🍎"], 1, "err🍎")]),
+    ]:
+        src.write_bytes(Path(f"tests/runtime_free_{fixture}.coil.in").read_bytes())
+        subprocess.run([cli, "package", *flags, "--no-build-cache", src,
+                        "-o", hosted], cwd=root, env=hosted_env, check=True)
+        package(src, native)
+        for args, status, output in cases:
+            for app in (hosted, native):
+                result = subprocess.run([app, *args], cwd=home, env={}, capture_output=True, timeout=20)
+                assert (result.returncode, result.stdout, result.stderr) == (status, output.encode(), b""), result
+        if fixture == "vectors":
+            subprocess.run([cli, "package", *flags, "--no-build-cache", "--runtime-free", src,
+                            "-o", probe], cwd=root, env=faults, check=True)
+            for failure in range(14):
+                result = subprocess.run([probe, *cases[1][0]], cwd=home, capture_output=True, timeout=20,
+                                        env={"RF_FAULT": str(failure), "RF_VECTOR_CASE": "1"})
+                chunks = ["run", *list("12345678"), "-v"]
+                if failure > 3:
+                    del chunks[failure - 4]
+                expected = (1, b"") if 1 <= failure <= 3 else (0, "".join(chunks).encode())
+                assert (result.returncode, result.stdout, result.stderr) == (*expected, b""), result
+    print(host, "vector ownership, injected failures and tagged results passed")
     # Exercise the classified ABI and ordered cleanup on every native host.
     subprocess.run([cc, "-c", "tests/support/runtime_free_native.c", "-o", base / "extra.o"], check=True)
     subprocess.run(["ar", "rcs", archive, "extra.o"], cwd=base, check=True)
     for fixture, expected, inputs in [
-        ("table", b"", []), ("native", b"", extra), ("group", b"", []), ("args_fallback", b"", []),
+        ("flags", b"", []), ("table", b"", []), ("native", b"", extra), ("group", b"", []), ("args_fallback", b"", []),
         ("static", b"ISPRYEBDCA", []), ("cleanup", b"SYABNBBE", []),
     ]:
         src.write_bytes(Path(f"tests/runtime_free_{fixture}.coil.in").read_bytes())

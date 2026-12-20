@@ -85,6 +85,17 @@ pub(super) fn package(
                     .iter()
                     .find(|b| named(entry, &b.name))
                     .ok_or("missing static initializer")?;
+                if let Some(value) = literal_initializer(&body.mir) {
+                    match value {
+                        Literal::Word(bits) => {
+                            startup.scalars.insert(slot, bits);
+                        }
+                        Literal::Text(idx) => {
+                            startup.text.insert(slot, idx);
+                        }
+                    }
+                    continue;
+                }
                 if constructor(&body.mir, &bodies).is_some_and(empty_vector) {
                     startup.empty_vectors.insert(slot);
                     continue;
@@ -93,12 +104,14 @@ pub(super) fn package(
                     startup.groups.insert(slot, fields);
                     continue;
                 }
-                let data = constant_table(&body.mir).ok_or_else(|| {
-                    format!(
-                        "unsupported static initializer {} at slot {slot}",
-                        body.name
-                    )
-                })?;
+                let data = constant_table(&body.mir)
+                    .or_else(|| constructor(&body.mir, &bodies).and_then(constant_table))
+                    .ok_or_else(|| {
+                        format!(
+                            "unsupported static initializer {} at slot {slot}",
+                            body.name
+                        )
+                    })?;
                 startup.tables.insert(slot, data);
             }
             common::StartupOp::Call { entry }
@@ -246,6 +259,16 @@ pub(super) fn package(
         adapter.push_str("#define RF_VECTOR_INIT 1\n");
     }
     adapter.push_str(include_str!("runtime_free.c"));
+    if let Some(last) = startup.scalars.keys().next_back() {
+        adapter.push_str(&format!(
+            "static uint64_t words[{}] = {{",
+            u64::from(*last) + 1
+        ));
+        for (slot, bits) in &startup.scalars {
+            adapter.push_str(&format!("[{slot}]=UINT64_C({bits}),"));
+        }
+        adapter.push_str("};\nint64_t rf_get_word(int64_t i){return (int64_t)words[i];}\nint64_t rf_set_word(int64_t i,int64_t v){words[i]=(uint64_t)v;return 0;}\n");
+    }
     if !literals.is_empty() {
         adapter.push_str("int64_t rf_literal(int64_t i) { static const char *const pool[] = {");
         for literal in &literals {
@@ -522,4 +545,50 @@ fn vector_setup(
     }
     f.ret_ty = Some(MirTy::I64);
     (returns > 0).then_some((*slot, f))
+}
+
+enum Literal {
+    Word(u64),
+    Text(u32),
+}
+fn literal_initializer(f: &compiler::native_mir::MirFunc) -> Option<Literal> {
+    use compiler::native_mir::{MirConst, MirInst::Const, MirTy, Terminator};
+    let [b] = f.blocks.as_slice() else {
+        return None;
+    };
+    let [i] = b.insts.as_slice() else { return None };
+    let (dest, literal) = match (f.ret_ty, i) {
+        (
+            Some(MirTy::Bool),
+            Const {
+                dest,
+                c: MirConst::Bool(v),
+            },
+        ) => (dest, Literal::Word(u64::from(*v))),
+        (
+            Some(MirTy::I64),
+            Const {
+                dest,
+                c: MirConst::I64(v),
+            },
+        ) => (dest, Literal::Word(*v as u64)),
+        (
+            Some(MirTy::F64),
+            Const {
+                dest,
+                c: MirConst::F64(v),
+            },
+        ) => (dest, Literal::Word(*v)),
+        (Some(MirTy::HeapRef), compiler::native_mir::MirInst::String { dest, idx }) => {
+            (dest, Literal::Text(*idx))
+        }
+        _ => return None,
+    };
+    if !f.params.is_empty()
+        || f.cleanup.is_some()
+        || !matches!(&b.term,Some(Terminator::Return{lo:Some(v), hi:None, more}) if v==dest && more.is_empty())
+    {
+        return None;
+    }
+    Some(literal)
 }

@@ -31,10 +31,13 @@ mod bootstrap_bytes {
             | "coil_bootstrap_system_alloc"
             | "coil_bootstrap_rf_drop"
             | "rf_literal"
+            | "rf_items"
+            | "rf_view_length"
+            | "coil_bootstrap_rf_release"
             | "rf_count"
             | "rf_exit" => (&[I64], Some(I64)),
             "free" => (&[I64], None),
-            "memcpy" => (&[I64, I64, I64], Some(I64)),
+            "memcpy" | "coil_bootstrap_rf_assign" => (&[I64, I64, I64], Some(I64)),
             "rf_write" => (&[I64, I64], Some(I64)),
             "rf_arg"
             | "rf_equal"
@@ -316,6 +319,9 @@ fn specialize<'a>(
                         Const {
                             c: MirConst::Bool(_),
                             ..
+                        } | Unary {
+                            op: MirUnaryOp::Not,
+                            ..
                         } | Phi {
                             ty: MirTy::Bool,
                             ..
@@ -415,6 +421,7 @@ pub struct Startup {
     pub empty_vectors: BTreeSet<u32>,
     /// Element width in words, followed by the unboxed payload.
     pub tables: std::collections::BTreeMap<u32, (usize, Vec<u64>)>,
+    pub text: std::collections::BTreeMap<u32, u32>,
     pub scalars: std::collections::BTreeMap<u32, u64>,
     pub registry: Registry,
     pub layouts: Vec<common::CStructLayout>,
@@ -471,6 +478,7 @@ pub fn object(
         })?;
     } else if !tables.is_empty()
         || !startup.scalars.is_empty()
+        || !startup.text.is_empty()
         || imports.iter().any(|s| !matches!(*s, "getchar" | "putchar"))
     {
         return Err("unsupported scalar thread imports or startup".into());

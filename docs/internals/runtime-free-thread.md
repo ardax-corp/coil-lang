@@ -151,8 +151,9 @@ static initializers, two startup calls and nine TLS imports. Its
 dispatcher also uses managed collections, tasks, finalizers, file and
 network I/O, environment access and process control. Even its general
 terminal output loop uses `write_from` and `wait_writable`. The native link accepts the TLS archive. Closed startup registrations and
-the initial tables and empty vectors are supported. Growing vectors of
-retained strings across loop iterations remain outside this subset.
+the initial tables and empty vectors are supported. The argument split and
+append helper can carry vectors of literals and argument strings across
+loop iterations. The entire dispatcher still has to pass eligibility.
 
 ## Spool-managed application gate
 
@@ -267,6 +268,23 @@ groups of empty vectors when only lengths are observed. Internal index
 tables remain opaque. The compiler does not execute user code through
 the compile-time interpreter to obtain these results. The argument
 view accepts a pure empty-vector fallback, including at a loop header.
+
+Scalar startup accepts literal and restored words. Boolean and integer
+slots can be read and changed through helpers. Literal text is read-only.
+Floating-point constants can be present in startup, but the word emitter
+still rejects floating-point operations.
+
+For local Vec<string> values, a stack view owns a prefix of a counted
+block. The private Coil provider in `views.coil` grows through the target
+byte allocator, copying before a write would affect a longer prefix.
+Incoming phi values are captured before assignments. A mutating helper
+writes through its caller's place. Returned vectors transfer into a
+caller-owned slot before the callee releases its views. Each frame has at
+most 1024 view slots. Allocation failure exits 1 and releases active
+views. Strings must outlive the vector, as argv and literals do. Retaining
+a concatenation, sharing a vector with a worker and general object
+elements are unsupported. A direct two-lane result can carry a successful
+integer or borrowed error string with an immediate tag test.
 
 Run the app gate above for output, failure status, cleanup order,
 unsupported writes and link checks. The strict builds always point the
