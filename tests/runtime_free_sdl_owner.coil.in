@@ -8,5 +8,7 @@ fn main() {
     if Sdl::pref_path("coil", "sample") != "" { exit(5); }
     let selected = var("RF_TEST_DIR").ok() ?? Sdl::pref_path("coil", "sample");
     if selected != "" { exit(6); }
+    Sdl::clear_error();
+    if Sdl::error() != "" || Sdl::error() != "" { exit(8); }
     exit(0);
 }

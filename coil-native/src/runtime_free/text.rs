@@ -2646,6 +2646,16 @@ impl<'a> Pool<'a> {
                                 "coil_bootstrap_rf_replace",
                                 &[slot, *dest],
                             ));
+                            // Transfer the copy, never the foreign pointer. A
+                            // discarded result still fails the check above.
+                            if helper && uses[dest.index()] == 1 && rest.is_empty() && f.ret_ty == Some(MirTy::HeapRef)
+                                && f.ret_hi_ty.is_none()
+                                && matches!(&b.term, Some(Terminator::Return {
+                                    lo: Some(v), hi: None, more
+                                }) if v == dest && more.is_empty())
+                            {
+                                watched_results.insert(*dest, slot);
+                            }
                             borrowed.insert(*dest);
                             slices.insert(*dest);
                         } else {

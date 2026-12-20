@@ -82,8 +82,8 @@ def native_ownership(args, build, sdl_lib, vk_lib):
     audit(exe, threaded=False)
     # Real base path borrow, explicit null, valid owned path, invalid UTF-8,
     # null from the producer. Assert both native and Coil drains before exit.
-    for n in range(11):
-        code = int(1 <= n <= 9)
+    for n in range(15):
+        code = int(1 <= n <= 13)
         count = 0 if n in (1, 2, 3) else 1 if n in (4, 5) else 2
         run = sp.run([exe], env=dict(env, RF_PARSE_CASE="1", RF_RECORD_EXIT="1", RF_FAULT=str(n)),
                      capture_output=True, text=True, timeout=20)
@@ -108,7 +108,7 @@ def native_ownership(args, build, sdl_lib, vk_lib):
                       capture_output=True, text=True)
     assert rejected.returncode and "requires a direct owned SDL pointer" in rejected.stderr
     assert not Path("bad-owner").exists()
-    print("SDL owner, borrowed, null, invalid UTF-8 and nine allocation failures passed")
+    print("SDL owner, borrowed, null, invalid UTF-8 and thirteen allocation failures passed")
 
 
 def gate(build, std, tls, archive, graphics_std, sdl, vk, sdl_lib, vk_lib):
