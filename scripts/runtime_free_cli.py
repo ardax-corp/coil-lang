@@ -294,8 +294,9 @@ def main():
             audit(trial, threaded=False)
             return normal, trial
 
-        for app in package_process("mixed"):
-            assert run(app, []) == (0, b"", b"")
+        for case in ("mixed", "structured", "structured_text", "structured_utf8"):
+            for app in package_process(case):
+                assert run(app, []) == (0, b"", b""), case
         process_checks(base, package_process)
 
         if not windows:
