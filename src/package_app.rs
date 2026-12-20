@@ -1282,8 +1282,9 @@ pub fn cmd_package(
     {
         pipeline.set_runs_mir();
         if link.runtime_free {
-            // Match the source handle flow before optimization or ownership
-            // instrumentation. This profile admits no managed allocations.
+            // Capture before optimization and ownership instrumentation.
+            // Preserve the user's contract policy across this internal opt-level change.
+            pipeline.set_contracts(pipeline.contracts());
             pipeline.set_opt_level(compiler::OptLevel::None);
             compiler::native_mir::start_linear_capture();
         } else {

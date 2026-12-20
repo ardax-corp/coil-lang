@@ -1,0 +1,5 @@
+// Sample both facts under the queue lock. Closing prohibits new sends,
+// but a receiver still owns each queued item in FIFO order.
+// 0 transfer the front, 1 empty (the scheduler may park), 2 disconnected.
+const ENDED = EMPTY & CLOSED;
+const POLL = EMPTY + ENDED;

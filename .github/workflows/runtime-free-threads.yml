@@ -1,14 +1,14 @@
 name: Runtime-free thread experiment
 on:
   pull_request:
-    branches: [codex/runtime-free-rows]
+    branches: [codex/runtime-free-paths]
 
 permissions:
   contents: read
 
 jobs:
   native:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-paths'
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-services'
     strategy:
       fail-fast: false
       matrix:

@@ -135,6 +135,15 @@ fn thread_handle_tables() {
 fn main() {
     scope_candidate();
     thread_wait_policy();
+    println!("cargo:rerun-if-changed=src/thread/channel_policy.coil");
+    let channel = include_str!("src/thread/channel_policy.coil");
+    let poll = (0..4).map(|i| {
+        let facts = [("EMPTY", i >> 1), ("CLOSED", i & 1)];
+        compiler::bootstrap_int_constant(channel, &facts, "POLL").expect("fold channel poll")
+    }).collect::<Vec<_>>();
+    assert_eq!(poll, [0, 0, 1, 2], "incompatible channel protocol");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("channel_poll.bin"), poll.into_iter().map(|v| v as u8).collect::<Vec<_>>()).unwrap();
     thread_handle_tables();
     println!("cargo:rerun-if-changed=src/memory/counting/container_limits.coil");
     let limits = include_str!("src/memory/counting/container_limits.coil");

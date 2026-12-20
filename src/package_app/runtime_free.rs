@@ -323,6 +323,7 @@ pub(super) fn package(
         process_text,
         metadata,
         mkdir,
+        files,
     } = coil_native::runtime_free::object(
         target.triple,
         main.mir.clone(),
@@ -337,6 +338,16 @@ pub(super) fn package(
     let mut adapter = String::new();
     if startup.vector_init.is_some() {
         adapter.push_str("#define RF_VECTOR_INIT 1\n");
+    }
+    if !startup.channels.is_empty() {
+        let [a, b, c, d] = machine::thread::CHANNEL_POLL;
+        adapter.push_str(&format!(
+            "#define RF_CHANNELS {}\n#define RF_CHANNEL_POLL {{{a},{b},{c},{d}}}\n",
+            startup.channels.len()
+        ));
+    }
+    if files {
+        adapter.push_str("#define RF_FILES 1\n");
     }
     if mkdir {
         adapter.push_str("#define RF_MKDIR 1\n");
@@ -423,7 +434,7 @@ pub(super) fn package(
         fs::write(&src, adapter).map_err(|e| e.to_string())?;
         fs::write(&obj, object).map_err(|e| e.to_string())?;
         cmd.args(["-std=c11", "-O2", platform]);
-        if metadata && platform == "-DRF_GNU" {
+        if (metadata || files) && platform == "-DRF_GNU" {
             cmd.arg("-D_POSIX_C_SOURCE=200809L");
         }
         if count == 0 {
@@ -764,7 +775,9 @@ fn register_buffer(
     bodies: &[NativeBody],
 ) -> bool {
     let f = constructor(wrapper, bodies).unwrap_or(wrapper);
-    slot < count && startup.register_buffer(slot, count, f, bodies).is_some()
+    slot < count
+        && (startup.register_buffer(slot, count, f, bodies).is_some()
+            || startup.register_channel(slot, f))
 }
 
 // A pure, fresh allocation and its adjacent publication form one startup

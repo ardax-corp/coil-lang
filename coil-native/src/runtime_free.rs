@@ -38,11 +38,12 @@ mod bootstrap_bytes {
             | "rf_view_length"
             | "coil_bootstrap_rf_release"
             | "rf_mkdir_one"
+            | "coil_bootstrap_rf_pop"
             | "rf_count"
             | "rf_exit" => (&[I64], Some(I64)),
             "free" => (&[I64], None),
             "memcpy" | "coil_bootstrap_rf_assign" => (&[I64, I64, I64], Some(I64)),
-            "rf_write" => (&[I64, I64], Some(I64)),
+            "rf_channel_poll" | "rf_write" => (&[I64, I64], Some(I64)),
             "rf_arg"
             | "coil_bootstrap_string_offset"
             | "rf_equal"
@@ -296,7 +297,7 @@ fn specialize<'a>(
                     b.insts.push(direct(*dest, "rf_take", &[*h]));
                 }
                 ExternCall { sig, args, .. } if text => {
-                    if matches!(sig.symbol.as_str(), "rf_exit" | "rf_report_index") {
+                    if matches!(sig.symbol.as_str(), "rf_exit" | "rf_report_panic") {
                         if !rest.iter().all(|i| matches!(i, Const { .. })) {
                             return None;
                         }
@@ -428,6 +429,7 @@ fn check_worker(worker: &MirFunc) -> Result<(), String> {
 #[derive(Default)]
 pub struct Startup {
     pub buffers: buffers::Buffers,
+    pub channels: BTreeSet<u32>,
     pub debug: common::ProgramDebug,
     pub groups: std::collections::BTreeMap<u32, BTreeSet<u32>>,
     pub vector_init: Option<MirFunc>,
@@ -450,6 +452,7 @@ pub struct PackageObject {
     pub process_text: bool,
     pub metadata: bool,
     pub mkdir: bool,
+    pub files: bool,
 }
 pub fn object(
     target: &str,
@@ -468,6 +471,9 @@ pub fn object(
     let mut module = bootstrap_native::configured_module(target, flags);
     if main.cleanup.is_some() {
         return Err("unsupported cleanup pad".into());
+    }
+    if !startup.channels.is_empty() && text::spawns(&main) {
+        return Err("shared channels require scheduler-aware waits".into());
     }
     let text = text::uses_args(&main) || !text::spawns(&main);
     let tables = &startup.tables;
@@ -523,7 +529,12 @@ pub fn object(
     main.verify_dominance()?;
     let mut symbols = imports.to_vec();
     if text {
-        text::helpers(&mut module, target == "x86_64-pc-windows-gnu", pool.mkdir)?;
+        text::helpers(
+            &mut module,
+            target == "x86_64-pc-windows-gnu",
+            pool.mkdir,
+            !startup.channels.is_empty(),
+        )?;
         let mut app = bootstrap_native::Words {
             returns: &pool.returns,
             functions: Default::default(),
@@ -584,6 +595,7 @@ pub fn object(
         process_text: pool.process_text,
         metadata: pool.metadata,
         mkdir: pool.mkdir,
+        files: pool.files,
     })
 }
 

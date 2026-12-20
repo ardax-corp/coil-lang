@@ -1,6 +1,8 @@
 //! Native 64-bit text profile. Borrow argv and literals for the process lifetime.
 //! A join transfers exactly one allocation to its unique success edge.
 use super::*;
+mod channel;
+mod file;
 use MirInst::*;
 use cranelift_object::ObjectModule;
 use std::string::String as Text;
@@ -25,6 +27,8 @@ pub(super) enum Kind {
     TextPair,
     Presence,
     Stream,
+    Writer,
+    IoStatus,
 }
 pub(super) struct Pool<'a> {
     startup: &'a Startup,
@@ -35,6 +39,7 @@ pub(super) struct Pool<'a> {
     pub process_text: bool,
     pub metadata: bool,
     pub mkdir: bool,
+    pub files: bool,
     pub fallible: BTreeSet<u32>,
     pub strings: &'a [Text],
     pub values: Vec<Text>,
@@ -96,6 +101,7 @@ impl<'a> Pool<'a> {
             process_text: false,
             metadata: false,
             mkdir: false,
+            files: false,
             fallible: BTreeSet::new(),
             strings,
 
@@ -193,7 +199,23 @@ impl<'a> Pool<'a> {
         }
         self.startup.registry.receiver(target, &mut f)?;
         let outer = std::mem::take(&mut self.owns);
-        let result = self.prepare(&mut f, bodies, &params, true)?;
+        let result = if matches!(params.first(), Some(Kind::Writer))
+            || (params == [Kind::Text, Kind::Bytes]
+                && f.blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .any(|i| host(i, "open")))
+        {
+            self.failure = format!("{}: unsupported file or descriptor lifetime", f.name);
+            if !self.sync_output || !self.checked_index {
+                return None;
+            }
+            self.files = true;
+            self.file_body(&mut f, bodies, &params)?;
+            Kind::IoStatus
+        } else {
+            self.prepare(&mut f, bodies, &params, true)?
+        };
         self.failure = format!(
             "{}: unsupported native instruction after ownership lowering",
             f.name
@@ -286,8 +308,18 @@ impl<'a> Pool<'a> {
             return None;
         }
         self.failure = format!("{}: unsupported object lifetime", f.name);
+        let mut channel_calls = BTreeSet::new();
+        if !self.startup.channels.is_empty() {
+            self.failure = format!(
+                "{}: unsupported channel ownership or blocking operation",
+                f.name
+            );
+            channel_calls = channel::lower(self.startup, f, bodies)?;
+        }
+        self.failure = format!("{}: unsupported shared storage", f.name);
         self.startup.buffers.lower(f, bodies)?;
         let atomic_calls = self.startup.buffers.lower_atomics(f, bodies)?;
+        self.failure = format!("{}: unsupported object lifetime", f.name);
         self.owns |= self.startup.registry.lower(f)?;
         let mut result = None;
         let mut streams = BTreeSet::new();
@@ -368,6 +400,7 @@ impl<'a> Pool<'a> {
         let mut returned_views = BTreeSet::new();
         let mut lane_ids = BTreeSet::new();
         let mut slices = BTreeSet::new();
+        let mut watched_results = BTreeMap::new();
         // Values carried around a loop can outlive a result slot's next
         // invocation. Include aliases defined later than their consuming phi.
         let carried: BTreeSet<_> = f
@@ -575,6 +608,21 @@ impl<'a> Pool<'a> {
         let mut local = LocalRows::default();
         local.escape.extend(f.params.iter().copied());
         let mut check_text = vec![];
+        let merged_text: BTreeSet<_> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(|i| match i {
+                Phi {
+                    ty: MirTy::HeapRef,
+                    args,
+                    ..
+                } => Some(args),
+                _ => None,
+            })
+            .flatten()
+            .map(|(_, v)| *v)
+            .collect();
 
         // Immutable byte views borrow the text storage. Pass the length as
         // a trailing word so indexing inside loops never rescans a string.
@@ -629,6 +677,7 @@ impl<'a> Pool<'a> {
         let mut errors = BTreeMap::new();
         let mut error_words = BTreeSet::new();
         let mut forwarded = BTreeSet::new();
+        let mut io_returns = BTreeMap::new();
         let mut owning_errors = false;
         let mut borrowed_errors = Vec::new();
         let mut borrowed_text = Vec::new();
@@ -1670,22 +1719,23 @@ impl<'a> Pool<'a> {
                         }
                         out.push(direct(*dest, "coil_bootstrap_rf_string_byte", args));
                     }
-                    // Keep from_hir::string_index's original test and panic edge.
+                    // Retain the original branch, source location and panic edge.
+                    // Requires uses caller blame and is a different operation.
                     // No catches, worker scopes, cleanup pads or finalizers here.
                     Panic {
                         dest,
                         msg,
                         explicit: true,
-                    } if self.checked_index
-                        && (bounds.contains(&b.id) || slice_error.contains(&b.id)) =>
-                    {
+                    } if self.checked_index => {
                         let [String { dest: lit, idx }, Panic { .. }] = old.as_slice() else {
                             return None;
                         };
                         let message = self.strings.get(*idx as usize)?;
                         if lit != msg
                             || uses[msg.index()] != 1
-                            || (bounds.contains(&b.id) && message != "index out of bounds")
+                            || !(bounds.contains(&b.id) && message == "index out of bounds"
+                                || slice_error.contains(&b.id)
+                                || message.starts_with("contract violated: ensures "))
                             || !matches!(b.term, Some(Terminator::Unreachable))
                         {
                             return None;
@@ -1701,7 +1751,7 @@ impl<'a> Pool<'a> {
                         }
                         *self.values.last_mut()? = line;
                         f.types[dest.index()] = MirTy::I64;
-                        out.push(direct(*dest, "rf_report_index", &[*msg]));
+                        out.push(direct(*dest, "rf_report_panic", &[*msg]));
                     }
                     Panic { .. } => return None,
                     String { dest, idx } if copy_literal.remove(dest) => {
@@ -1838,7 +1888,11 @@ impl<'a> Pool<'a> {
                         });
                         f.types[dest.index()] = MirTy::I64;
                     }
-                    ExternCall { dest, .. } if atomic_calls.contains(dest) => out.push(i.clone()),
+                    ExternCall { dest, .. }
+                        if atomic_calls.contains(dest) || channel_calls.contains(dest) =>
+                    {
+                        out.push(i.clone())
+                    }
                     ExternCall { sig, args, .. } => {
                         let symbol = sig.symbol.as_str();
                         use common::tag;
@@ -2111,16 +2165,57 @@ impl<'a> Pool<'a> {
                         if has_slice
                             && !matches!(
                                 returned,
-                                Kind::Word | Kind::TextPair | Kind::IndependentRows | Kind::Owned
+                                Kind::Word
+                                    | Kind::TextPair
+                                    | Kind::IndependentRows
+                                    | Kind::Owned
+                                    | Kind::IoStatus
                             )
                         {
                             return None;
                         }
-                        if matches!(returned, Kind::Tagged | Kind::OwnedTagged) != dest_hi.is_some()
+                        if matches!(returned, Kind::Tagged | Kind::OwnedTagged | Kind::IoStatus)
+                            != dest_hi.is_some()
                         {
                             return None;
                         }
                         match returned {
+                            Kind::IoStatus => {
+                                let hi = (*dest_hi)?;
+                                if rest.is_empty()
+                                    && matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:Some(tag),more}) if v==dest && *tag==hi && more.is_empty())
+                                    && uses[dest.index()] == 1
+                                    && uses[hi.index()] == 1
+                                {
+                                    io_returns.insert(*dest, hi);
+                                } else {
+                                    // No host error payload crosses into general text code.
+                                    let [
+                                        Const {
+                                            dest: zero,
+                                            c: MirConst::I64(0),
+                                        },
+                                        Cmp {
+                                            dest: test,
+                                            op: MirCmpOp::Eq,
+                                            ty: MirTy::I64,
+                                            lhs,
+                                            rhs,
+                                        },
+                                    ] = rest
+                                    else {
+                                        return None;
+                                    };
+                                    if *lhs != hi
+                                        || rhs != zero
+                                        || uses[dest.index()] != 0
+                                        || uses[hi.index()] != 1
+                                        || !matches!(b.term,Some(Terminator::Br{cond,..}) if cond==*test)
+                                    {
+                                        return None;
+                                    }
+                                }
+                            }
                             // Owned errors are independent of the consumed arguments.
                             Kind::Tagged | Kind::OwnedTagged
                                 if consumed.is_empty() || returned == Kind::OwnedTagged =>
@@ -2333,6 +2428,12 @@ impl<'a> Pool<'a> {
                                 return None;
                             }
                             let slot = views.watch_slot(&mut f.types);
+                            if Some(*dest) != replacement
+                                && f.ret_ty == Some(MirTy::HeapRef)
+                                && f.ret_hi_ty.is_none()
+                            {
+                                watched_results.insert(*dest, slot);
+                            }
                             out.push(direct(
                                 fresh(&mut f.types),
                                 "coil_bootstrap_rf_replace",
@@ -2354,7 +2455,7 @@ impl<'a> Pool<'a> {
                         native_id: common::STRING_CONCAT_ID,
                         args,
                         ..
-                    } if args.len() == 2 && uses[dest.index()] == 1 => {
+                    } if args.len() == 2 && uses[dest.index()] > 0 => {
                         let tmp = fresh(&mut f.types);
                         out.push(direct(tmp, "coil_bootstrap_rf_concat", args));
                         for v in args {
@@ -2369,7 +2470,21 @@ impl<'a> Pool<'a> {
                             }
                         }
                         out.push(direct(*dest, "rf_require", &[tmp]));
-                        owned.insert(*dest);
+                        if uses[dest.index()] > 1 || merged_text.contains(dest) {
+                            if !self.checked_index || text_pair {
+                                return None;
+                            }
+                            let slot = views.watch_slot(&mut f.types);
+                            out.push(direct(
+                                fresh(&mut f.types),
+                                "coil_bootstrap_rf_replace",
+                                &[slot, *dest],
+                            ));
+                            borrowed.insert(*dest);
+                            slices.insert(*dest);
+                        } else {
+                            owned.insert(*dest);
+                        }
                     }
                     StrEq {
                         dest,
@@ -2630,10 +2745,19 @@ impl<'a> Pool<'a> {
                 lo: Some(v), hi, ..
             }) = &mut b.term
             {
-                if slices.contains(v) {
+                let kind = if io_returns.contains_key(v) && io_returns.get(v) == hi.as_ref() {
+                    Kind::IoStatus
+                } else if let Some(slot) = watched_results.get(v) {
+                    // A direct SSA return still denotes the last owner in this
+                    // slot. Leave it armed throughout the postcondition and
+                    // move only on success. Phi aliases cannot transfer it.
+                    let result = fresh(&mut f.types);
+                    out.push(direct(result, "coil_bootstrap_rf_move_text", &[*slot]));
+                    *v = result;
+                    Kind::Owned
+                } else if slices.contains(v) {
                     return None;
-                }
-                let kind = if niche_result {
+                } else if niche_result {
                     if text_returns.contains(v) {
                         Kind::TextResult
                     } else if err_returns.contains(v) {
@@ -2813,7 +2937,12 @@ impl<'a> Pool<'a> {
     }
 }
 
-pub(super) fn helpers(module: &mut ObjectModule, windows: bool, mkdir: bool) -> Result<(), Text> {
+pub(super) fn helpers(
+    module: &mut ObjectModule,
+    windows: bool,
+    mkdir: bool,
+    channels: bool,
+) -> Result<(), Text> {
     native_mir::start_native_capture();
     let mut p = compiler::Pipeline::new();
     p.set_host_grants(compiler::HostGrants {
@@ -2848,11 +2977,30 @@ pub(super) fn helpers(module: &mut ObjectModule, windows: bool, mkdir: bool) -> 
             "\n",
             include_str!("views.coil"),
             "\n",
-            include_str!("paths.coil")
+            include_str!("paths.coil"),
+            "\n",
+            include_str!("channel.coil")
         )
     ));
     let bodies = native_mir::take_native_capture();
     compiled.map_err(|e| format!("text provider: {e:?}"))?;
+    if channels {
+        for (name, imports) in [
+            ("rf_push", &["coil_bootstrap_system_alloc", "rf_exit"][..]),
+            (
+                "rf_pop",
+                &["coil_bootstrap_system_free", "rf_channel_poll", "memcpy"],
+            ),
+            ("rf_shut", &[]),
+            ("rf_drain", &["coil_bootstrap_rf_pop"]),
+        ] {
+            let body = bodies
+                .iter()
+                .find(|b| b.name == name)
+                .ok_or("missing channel helper")?;
+            bootstrap_native::emit_linked(module, &body.mir, name, imports);
+        }
+    }
     if mkdir {
         let body = bodies
             .iter()
@@ -2885,6 +3033,7 @@ pub(super) fn helpers(module: &mut ObjectModule, windows: bool, mkdir: bool) -> 
             ],
         ),
         ("rf_replace", &["coil_bootstrap_rf_drop"]),
+        ("rf_move_text", &[]),
         ("rf_string_byte", &["strlen"]),
         ("rf_drop", &["strlen", "coil_bootstrap_system_free"]),
         (

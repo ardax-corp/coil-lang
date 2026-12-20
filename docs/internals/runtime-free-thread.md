@@ -428,7 +428,7 @@ escaping cell handles. Fixed-size float buffers can also use capacities
 proven constant by the existing MIR pass and a pure forwarding constructor.
 The aggregate storage limit remains 65,536 float words. There is no
 allocation to unwind for these static cells. User-defined drops, dynamic
-capacity and channel ownership remain unsupported here.
+capacity and escaping buffer handles remain unsupported here.
 
 ### Process strings and checked path queries
 
@@ -455,3 +455,37 @@ parent components. Typed host error inspection, Windows filesystem
 queries and environment mutation remain outside this profile.
 Run `scripts/runtime_free_cli.py` with the CLI directory, matching
 stdlib source and pinned Spool source to compare the supported paths.
+
+### Contract checks and file writes
+
+Strict MIR capture preserves the contract level selected by the user or
+the original optimization level. A checked text result stays owned until
+the postcondition succeeds. On a terminal literal contract failure the
+adapter reports the source location and releases watched storage. General
+exception unwinding remains unsupported.
+
+On Unix a scoped writer may open a file in write or append mode and pass
+the sole descriptor to synchronous helpers. The stdlib MIR still retries
+partial writes and waits for readiness. Each successful open must reach a
+single close on every return path. The caller may forward the result or
+match success and failure while ignoring the payload. Retaining a stream,
+reading files, and inspecting a returned count or error are outside this
+profile.
+
+### Sequential channels
+
+A static channel can carry a fresh record containing two integers and
+a reference to a static float buffer. The endpoint pair stays local.
+A Coil FIFO owns one node per successful send. The static buffer lives
+longer than every node, so sending its identity preserves shared changes
+without an additional reference count. Constant sample indices must be
+valid for every candidate buffer. Receiving transfers the fields into
+local values before subsequent operations can reuse the receive area.
+Closing prevents new sends and preserves queued data. Normal return and
+controlled exit drain pending nodes.
+
+Both hosted receive paths and the sequential adapter use the same Coil
+decision for a nonempty, empty or disconnected queue. Hosted polling runs
+under the existing lock and retains scheduler parking and wakeups. Strict
+packages cannot combine these channels with workers, blocking receives,
+dynamically owned samples, error payload inspection or escaping endpoints.

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub struct Buffers {
     // Source static -> first private word and element count.
-    ranges: BTreeMap<u32, (u32, u32)>,
+    pub(super) ranges: BTreeMap<u32, (u32, u32)>,
     words: u32,
     atomics: BTreeSet<u32>,
 }
@@ -171,7 +171,7 @@ fn constructor(bodies: &[NativeBody], label: Label, registry: &Registry) -> Opti
 
 // The index check must guard exactly the prelude's get or set primitive.
 // It is removed only after the caller proves this particular index is valid.
-fn access(bodies: &[NativeBody], label: Label, store: bool) -> Option<()> {
+pub(super) fn access(bodies: &[NativeBody], label: Label, store: bool) -> Option<()> {
     let f = body(bodies, label)?;
     let [receiver, index, rest @ ..] = f.params.as_slice() else {
         return None;

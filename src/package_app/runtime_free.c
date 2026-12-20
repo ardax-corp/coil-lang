@@ -16,6 +16,21 @@
 #include <stdatomic.h>
 
 extern int64_t coil_bootstrap_rf_main(void);
+#ifdef RF_CHANNELS
+extern int64_t coil_bootstrap_rf_drain(int64_t);
+static int64_t queues[RF_CHANNELS][6];
+int64_t rf_queue(int64_t i) { return (intptr_t)queues[i]; }
+int64_t rf_received(int64_t q, int64_t i) { return ((int64_t *)(intptr_t)q)[3+i]; }
+int64_t rf_channel_poll(int64_t empty, int64_t closed) {
+    static const unsigned char policy[4] = RF_CHANNEL_POLL;
+    return policy[empty*2+closed];
+}
+static void drain_channels(void) {
+    for (int i=0; i<RF_CHANNELS; ++i) coil_bootstrap_rf_drain(rf_queue(i));
+}
+#else
+#define drain_channels() ((void)0)
+#endif
 #ifndef RF_SINGLE
 typedef int64_t (*Worker)(int64_t);
 static Worker worker_at(int64_t index);
@@ -98,6 +113,34 @@ int64_t rf_wait_output(int64_t stream) {
     do { rc=poll(&p,1,-1); } while (rc<0 && errno==EINTR);
     return rc<0 || !(p.revents & POLLOUT);
 }
+#ifdef RF_FILES
+// A successful descriptor is encoded as an even word. Only a checked
+// ownership edge may use it. The stdlib retains the write and wait loop.
+int64_t rf_file_open(int64_t path, int64_t append) {
+    int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC);
+    int fd;
+    do { fd = open((const char *)(intptr_t)path, flags, 0666); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return 1;
+    int current = fcntl(fd, F_GETFL);
+    if (current < 0 || fcntl(fd, F_SETFL, current | O_NONBLOCK) < 0) {
+        close(fd);
+        return 1;
+    }
+    return (int64_t)fd * 2;
+}
+int64_t rf_file_close(int64_t stream) {
+    // Match NativeHandle drop. Never retry close on a recycled descriptor.
+    close((int)(stream / 2));
+    return 0;
+}
+int64_t rf_file_write(int64_t stream, int64_t buf, int64_t n, int64_t off) {
+    if (off < 0 || off > n) return -2;
+    ssize_t rc = write((int)(stream / 2), (const char *)(intptr_t)buf + off, n-off);
+    if (rc >= 0) return rc;
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? -1 : -2;
+}
+int64_t rf_file_wait(int64_t stream) { return rf_wait_output(stream / 2); }
+#endif
 #endif
 
 extern int64_t coil_bootstrap_rf_drop(int64_t);
@@ -156,6 +199,7 @@ int64_t rf_close_watch(int64_t slot) {
 int64_t rf_exit(int64_t code) {
     while (watched) rf_unwatch(watched->text);
     while (top) rf_close_view((intptr_t)top);
+    drain_channels();
     exit((int)code);
 }
 #include <stdio.h>
@@ -163,7 +207,7 @@ int64_t rf_exit(int64_t code) {
 #include <fcntl.h>
 #include <io.h>
 #endif
-int64_t rf_report_index(int64_t line) {
+int64_t rf_report_panic(int64_t line) {
 #ifdef RF_WIN
     // Terminal diagnostic. Preserve the hosted LF on redirected stderr.
     _setmode(_fileno(stderr), _O_BINARY);
@@ -487,5 +531,6 @@ int main(void) {
     (void)coil_bootstrap_rf_init();
 #endif
     (void)coil_bootstrap_rf_main();
+    drain_channels();
     return 0;
 }

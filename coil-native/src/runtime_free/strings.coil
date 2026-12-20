@@ -90,3 +90,10 @@ fn rf_replace(int slot, int text) -> int {
     store64(slot, text);
     return coil_bootstrap_rf_drop(previous);
 }
+
+// Transfer a watched result without unlinking the frame out of order.
+fn rf_move_text(int slot) -> int {
+    let owner = load64(slot);
+    store64(slot, 0);
+    return owner;
+}

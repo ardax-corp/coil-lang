@@ -39,6 +39,17 @@ def process_checks(base, package):
                                  preexec_fn=cwd.rmdir if deleted else None, capture_output=True)
             assert (run.returncode, run.stdout, run.stderr) == (status, output, b""), run
 
+    for level in ["requires", "all"]:
+        contracts = package("contract", "--contracts", level)
+        compare(contracts, 0, "β".encode(), ["  β "])
+        if level == "requires":
+            compare(contracts, 0, args=["   "])
+        else:
+            results = [subprocess.run([app, "   "], cwd=work, env={}, capture_output=True,
+                                      timeout=15) for app in contracts]
+            assert all(r.returncode == 1 and not r.stdout for r in results)
+            assert results[0].stderr == results[1].stderr and results[0].stderr.startswith(
+                b"panic: contract violated: ensures result.len() > 0 in checked at "), results
     env_apps = package("env", "--allow-env")
     path = str(work).encode()
     compare(env_apps, 0, path + b"ok", env={"COIL_PROBE": "ok"})
@@ -82,6 +93,16 @@ def process_checks(base, package):
         item.symlink_to("item")
         compare(metadata, 64)
         tree_checks(package("tree", "--allow-read", "--allow-write"))
+        writers = package("file", "--allow-read", "--allow-write", "--allow-env")
+        for app in writers:
+            dest = work / "output π"
+            for data in ["x" * 60000, "abc", "", "🍎"]:
+                compare([app], 0, args=[dest, data])
+                assert dest.read_bytes() == data.encode()
+            compare([app], 23, args=[dest / "child", "invalid parent"])
+            compare([app], 23, args=[work, "directory"])
+            if sys.platform == "linux":
+                compare([app], 23, args=["/dev/full", "no space"])
     print("Matched cwd, variable, path, UTF-8 slice and supported metadata cases")
 
 
@@ -270,6 +291,31 @@ def main():
             return normal, trial
 
         process_checks(base, package_process)
+
+        # The first record stays in a separate queue and must
+        # drain at shutdown, including failure while filling the other.
+        for app in package_process("channel"):
+            assert run(app, []) == (0, b"", b"")
+        env[key] = str(wrapper)
+        env['RF_OBJCOPY'] = 'objcopy' if windows else str(tools / 'llvm-objcopy')
+        env['RF_HEADER'] = str(Path('tests/runtime_free_text_faults.h').resolve())
+        subprocess.run([*cmd, '--runtime-free', '-o', probe], env=env, check=True)
+        for fault in range(5):
+            r = subprocess.run([probe], env={"RF_CHANNEL_CASE": "1", "RF_FAULT": str(fault)},
+                               capture_output=True, timeout=10)
+            assert (r.returncode, r.stdout, r.stderr) == (int(1 <= fault <= 3), b'', b''), r
+
+        src.write_bytes(Path("tests/runtime_free_channel_wait.coil.in").read_bytes())
+        subprocess.run([*cmd, "-o", normal], check=True,
+                       env=dict(os.environ, COIL_RT_LIB=str(build / "libcoil.a")))
+        for _ in range(5):
+            subprocess.run([normal], check=True, timeout=15,
+                           env={"COIL_MAX_WORKER_THREADS": "2"})
+        env[key] = str(base / 'must-not-run')
+        rejected = subprocess.run([*cmd, '--runtime-free', '-o', trial], env=env,
+                                  capture_output=True)
+        assert rejected.returncode and b'scheduler-aware waits' in rejected.stderr, rejected
+        print("Channel FIFO, sharing, drain, failed allocation and hosted close/wake passed")
 
 
 if __name__ == '__main__':
