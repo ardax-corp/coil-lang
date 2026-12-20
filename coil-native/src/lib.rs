@@ -8680,16 +8680,7 @@ impl<'a> Lower<'a> {
                 let a = self.get(f, *lhs);
                 let c = self.get(f, *rhs);
                 let t = if *ty == MirTy::F64 {
-                    let cc = match op {
-                        MirCmpOp::Lt => FloatCC::LessThan,
-                        MirCmpOp::Le => FloatCC::LessThanOrEqual,
-                        MirCmpOp::Gt => FloatCC::GreaterThan,
-                        MirCmpOp::Ge => FloatCC::GreaterThanOrEqual,
-                        MirCmpOp::Eq => FloatCC::Equal,
-                        // `!=` is true when unordered.
-                        MirCmpOp::Ne => FloatCC::NotEqual,
-                        MirCmpOp::ULt | MirCmpOp::ULe | MirCmpOp::UGt | MirCmpOp::UGe => return Err("unsigned float compare".into()),
-                    };
+                    let cc = runtime_free::float_condition(*op).ok_or("unsigned float compare")?;
                     self.b.ins().fcmp(cc, a, c)
                 } else {
                     self.b.ins().icmp(int_cc(*op), a, c)
@@ -8718,9 +8709,7 @@ impl<'a> Lower<'a> {
                 let a = self.get(f, *src);
                 let from = ty_of(f, *src);
                 let x = match kind {
-                    MirCastKind::IntToFloat => self.b.ins().fcvt_from_sint(types::F64, a),
-                    // Rust `as`: saturating, NaN is 0, as the runtime.
-                    MirCastKind::FloatToInt => self.b.ins().fcvt_to_sint_sat(types::I64, a),
+                    MirCastKind::IntToFloat | MirCastKind::FloatToInt => runtime_free::number_cast(&mut self.b, *kind, a),
                     MirCastKind::RoundF32 => {
                         let single = self.round_single(f, *src, a)?;
                         if let Some(var) = self.single_var(*dest) {

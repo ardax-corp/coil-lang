@@ -363,3 +363,130 @@ pub(super) fn lower(f: &mut MirFunc, registry: &Registry) -> Option<Plan> {
     f.set_wide_result(&[MirTy::I64, MirTy::I64, MirTy::Bool]);
     Some(plan)
 }
+
+// A discarded error converted to None and immediately tested takes the
+// same branch as the original Result. Prove the projection is pure and
+// restore the ordinary match so its ownership and cleanup stay shared.
+fn projects_success(f: &MirFunc) -> Option<()> {
+    let [v] = f.params.as_slice() else {
+        return None;
+    };
+    let [test, yes, no] = f.blocks.as_slice() else {
+        return None;
+    };
+    if f.entry != test.id
+        || f.cleanup.is_some()
+        || f.ret_ty != Some(MirTy::NicheOpt)
+        || f.ty(*v) != MirTy::NicheRes
+        || channel::success(&test.insts, test.term.as_ref()?, *v, &[0, 1, 1])? != yes.id
+        || !matches!(test.term,Some(Terminator::Br{taken,..}) if taken==no.id)
+    {
+        return None;
+    }
+    let [
+        Cast {
+            src,
+            dest: a,
+            kind: MirCastKind::Word,
+            to: MirTy::HeapRef,
+        },
+        Cow {
+            dest: b,
+            src: t,
+            field: None,
+            ..
+        },
+        GcBarrier {
+            object,
+            dest: c,
+            kind: MirGcKind::Safepoint,
+        },
+        Cast {
+            src: u,
+            dest: d,
+            kind: MirCastKind::Word,
+            to: MirTy::NicheOpt,
+        },
+    ] = yes.insts.as_slice()
+    else {
+        return None;
+    };
+    let [
+        Const {
+            dest: z,
+            c: MirConst::I64(0),
+        },
+        Cast {
+            src: q,
+            dest: nil,
+            kind: MirCastKind::Word,
+            to: MirTy::NicheOpt,
+        },
+    ] = no.insts.as_slice()
+    else {
+        return None;
+    };
+    ((v, a, b, c, z) == (src, t, object, u, q) && returns(yes, *d) && returns(no, *nil))
+        .then_some(())
+}
+
+pub(super) fn simplify_process_options(f: &mut MirFunc, bodies: &[NativeBody]) {
+    let mut remap = BTreeMap::new();
+    for b in &mut f.blocks {
+        let [
+            ..,
+            op @ HostInvoke { dest: result, .. },
+            Call {
+                dest: value,
+                target,
+                args,
+                dest_hi: None,
+                dest_more,
+            },
+            Unary {
+                dest: test,
+                op: MirUnaryOp::Not,
+                src,
+            },
+        ] = b.insts.as_slice()
+        else {
+            continue;
+        };
+        if !(host(op, "env_var") || host(op, "env_cwd"))
+            || !dest_more.is_empty()
+            || args.as_slice() != [*result]
+            || src != value
+            || !matches!(b.term,Some(Terminator::Br{cond,..}) if cond==*test)
+            || bodies
+                .iter()
+                .find(|fnc| fnc.entry == Some(*target))
+                .and_then(|fnc| projects_success(&fnc.mir))
+                .is_none()
+        {
+            continue;
+        }
+        let (result, test) = (*result, *test);
+        remap.insert(*value, result);
+        b.insts.truncate(b.insts.len() - 2);
+        let one = constant(&mut f.types, &mut b.insts, 1);
+        let bit = fresh(&mut f.types);
+        b.insts.push(Bin {
+            dest: bit,
+            op: MirBinOp::BitAnd,
+            ty: MirTy::I64,
+            lhs: result,
+            rhs: one,
+        });
+        let zero = constant(&mut f.types, &mut b.insts, 0);
+        b.insts.push(Cmp {
+            dest: test,
+            op: MirCmpOp::Ne,
+            ty: MirTy::I64,
+            lhs: bit,
+            rhs: zero,
+        });
+    }
+    if !remap.is_empty() {
+        f.map_values(|v| remap.get(&v).copied().unwrap_or(v));
+    }
+}

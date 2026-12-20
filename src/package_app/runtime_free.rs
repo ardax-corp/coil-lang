@@ -361,6 +361,9 @@ pub(super) fn package(
     if retry_output {
         adapter.push_str("#define RF_RETRY_OUTPUT 1\n");
     }
+    if !startup.buffers.is_empty() {
+        adapter.push_str("#define RF_STATIC_SAMPLES 1\n");
+    }
     adapter.push_str(include_str!("runtime_free.c"));
     if let Some(last) = startup.scalars.keys().next_back() {
         let storage = if startup.buffers.is_empty() {

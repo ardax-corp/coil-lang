@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 #[allow(dead_code)]
 #[path = "../../machine/bootstrap_native.rs"]
 mod bootstrap_native;
-pub(crate) use bootstrap_native::{AtomicWord, addressable_words};
+pub(crate) use bootstrap_native::{AtomicWord, addressable_words, float_condition, number_cast};
 
 mod buffers;
 mod cleanup;
@@ -38,12 +38,13 @@ mod bootstrap_bytes {
             | "rf_view_length"
             | "coil_bootstrap_rf_release"
             | "rf_mkdir_one"
-            | "coil_bootstrap_rf_pop"
             | "rf_count"
             | "rf_exit" => (&[I64], Some(I64)),
             "free" => (&[I64], None),
             "memcpy" | "coil_bootstrap_rf_assign" => (&[I64, I64, I64], Some(I64)),
-            "rf_valid_text" | "rf_channel_poll" | "rf_write" => (&[I64, I64], Some(I64)),
+            "coil_bootstrap_rf_pop" | "rf_valid_text" | "rf_channel_poll" | "rf_write" => {
+                (&[I64, I64], Some(I64))
+            }
             "rf_arg"
             | "coil_bootstrap_string_offset"
             | "rf_equal"
@@ -306,6 +307,17 @@ fn specialize<'a>(
                     public.extend(args[3..].iter().copied());
                     b.insts.push(i.clone());
                 }
+                Cast { src, kind, to, .. }
+                    if text
+                        && matches!(
+                            (kind, f.types[src.index()], to),
+                            (MirCastKind::IntToFloat, MirTy::I64, MirTy::F64)
+                                | (MirCastKind::FloatToInt, MirTy::F64, MirTy::I64)
+                        ) =>
+                {
+                    public.insert(*src);
+                    b.insts.push(i.clone());
+                }
                 Cast {
                     src,
                     kind: MirCastKind::Word,
@@ -327,17 +339,22 @@ fn specialize<'a>(
                             ..
                         } | Cmp {
                             ty: MirTy::F64,
-                            op: MirCmpOp::Eq | MirCmpOp::Ne,
+                            op: MirCmpOp::Eq
+                                | MirCmpOp::Ne
+                                | MirCmpOp::Lt
+                                | MirCmpOp::Le
+                                | MirCmpOp::Gt
+                                | MirCmpOp::Ge,
                             ..
                         } | Unary {
                             op: MirUnaryOp::Not,
                             ..
                         } | Phi {
-                            ty: MirTy::Bool,
+                            ty: MirTy::Bool | MirTy::F64,
                             ..
                         } | Bin {
                             op: MirBinOp::BitAnd | MirBinOp::BitOr,
-                            ty: MirTy::Bool,
+                            ty: MirTy::Bool | MirTy::F64,
                             ..
                         } | Bin {
                             op: MirBinOp::Add

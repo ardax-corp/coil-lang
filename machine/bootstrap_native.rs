@@ -9,6 +9,36 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
+// Hosted code uses native floating registers. The restricted word ABI
+// bitcasts at its boundary only. Both use the same signed conversion
+// (saturating on overflow, NaN to zero) and unordered comparison rules.
+pub(crate) fn number_cast(
+    b: &mut FunctionBuilder<'_>,
+    kind: native_mir::MirCastKind,
+    value: cranelift_codegen::ir::Value,
+) -> cranelift_codegen::ir::Value {
+    use native_mir::MirCastKind::*;
+    match kind {
+        IntToFloat => b.ins().fcvt_from_sint(cranelift_codegen::ir::types::F64, value),
+        FloatToInt => b.ins().fcvt_to_sint_sat(I64, value),
+        _ => unreachable!(),
+    }
+}
+
+pub(crate) fn float_condition(op: native_mir::MirCmpOp) -> Option<cranelift_codegen::ir::condcodes::FloatCC> {
+    use cranelift_codegen::ir::condcodes::FloatCC;
+    use native_mir::MirCmpOp::*;
+    Some(match op {
+        Lt => FloatCC::LessThan,
+        Le => FloatCC::LessThanOrEqual,
+        Gt => FloatCC::GreaterThan,
+        Ge => FloatCC::GreaterThanOrEqual,
+        Eq => FloatCC::Equal,
+        Ne => FloatCC::NotEqual,
+        ULt | ULe | UGt | UGe => return None,
+    })
+}
+
 /// Materialize a contiguous, eight-byte aligned word array for a native call.
 /// Even the zero-argument thunk passes a valid address. The caller supplies
 /// ABI conversions and keeps any managed pointees live.
@@ -292,7 +322,23 @@ fn emit_body(
                     (dest, value)
                 }
                 // Bool words already carry zero or one in this emitter.
-                MirInst::Cast { dest, src, .. } if words.is_some() => (dest, read!(src)),
+                MirInst::Cast { dest, kind, src, .. } if words.is_some() => {
+                    use native_mir::MirCastKind::*;
+                    let v = read!(src);
+                    let value = match kind {
+                        Word => v,
+                        IntToFloat => {
+                            let n = number_cast(&mut b, *kind, v);
+                            b.ins().bitcast(I64, MemFlagsData::new(), n)
+                        }
+                        FloatToInt => {
+                            let n = b.ins().bitcast(cranelift_codegen::ir::types::F64, MemFlagsData::new(), v);
+                            number_cast(&mut b, *kind, n)
+                        }
+                        RoundF32 => unreachable!(),
+                    };
+                    (dest, value)
+                }
                 MirInst::Probe { .. } => continue,
                 MirInst::Phi { dest, .. } => {
                     let v = b.block_params(blocks[i])[phi];
@@ -361,15 +407,11 @@ fn emit_body(
                     )
                 }
                 MirInst::Cmp {dest, op, lhs, rhs, ty: native_mir::MirTy::F64} if words.is_some() => {
-                    use cranelift_codegen::ir::{types::F64,condcodes::FloatCC};
+                    use cranelift_codegen::ir::types::F64;
                     let (l, r) = (read!(lhs), read!(rhs));
                     let l = b.ins().bitcast(F64, MemFlagsData::new(), l);
                     let r = b.ins().bitcast(F64, MemFlagsData::new(), r);
-                    let cc = match op {
-                        native_mir::MirCmpOp::Eq => FloatCC::Equal,
-                        native_mir::MirCmpOp::Ne => FloatCC::NotEqual,
-                        _ => unreachable!(),
-                    };
+                    let cc = float_condition(*op).unwrap();
                     let cmp = b.ins().fcmp(cc,l,r);
                     (dest,b.ins().uextend(I64,cmp))
                 }

@@ -1,6 +1,6 @@
 //! Sequential, non-escaping channel endpoints. Only records with two
-//! integers and a static float buffer can enter a queue. Transfer the
-//! scalar fields and the stable base, never a pointer into a caller frame.
+//! integers and a checked float buffer can enter a queue. Dynamic samples
+//! are retained by the node, then adopted by the receiving frame.
 use super::*;
 
 impl Startup {
@@ -80,10 +80,12 @@ pub(super) fn success(
 }
 
 pub(super) fn lower(
-    startup: &Startup,
+    pool: &mut Pool,
     f: &mut MirFunc,
     bodies: &[NativeBody],
+    views: &mut Views,
 ) -> Option<BTreeSet<ValueId>> {
+    let startup = pool.startup;
     let mut uses = vec![0usize; f.types.len()];
     let mut preds = vec![0usize; f.blocks.len()];
     let mut constants = BTreeMap::new();
@@ -169,15 +171,35 @@ pub(super) fn lower(
                     }
                     hidden.insert(*dest);
                 }
-                LoadStatic { dest: sample, slot }
-                    if startup.buffers.ranges.contains_key(slot)
-                        && matches!(
-                            rest.first(),
-                            Some(Alloc {
-                                kind: MirAllocKind::Object { nfields: 3, .. },
-                                ..
-                            })
-                        ) =>
+                Call {
+                    dest,
+                    target,
+                    args,
+                    dest_hi: None,
+                    dest_more,
+                } if args.len() == 1
+                    && dest_more.is_empty()
+                    && constants
+                        .get(&args[0])
+                        .is_some_and(|n| (0..=1048576).contains(n))
+                    && buffers::constructor(bodies, *target, &startup.registry).is_some() =>
+                {
+                    let slot = views.slot(&mut f.types);
+                    let token = fresh(&mut f.types);
+                    call(out, token, "coil_bootstrap_rf_samples", &[slot, args[0]]);
+                    hidden.insert(*dest);
+                    buffers.insert(*dest, token);
+                }
+                LoadStatic { dest: sample, slot } if startup.buffers.ranges.contains_key(slot) => {
+                    let (base, len) = startup.buffers.ranges[slot];
+                    let packed = i64::from(base) | (i64::from(i32::try_from(len).ok()?) << 32);
+                    buffers.insert(*sample, constant(&mut f.types, out, packed));
+                    hidden.insert(*sample);
+                }
+                Alloc {
+                    kind: MirAllocKind::Object { nfields: 3, .. },
+                    ..
+                } if matches!(left.get(4),Some(HeapFieldStore{value,..}) if buffers.contains_key(value)) =>
                 {
                     let [
                         Alloc {
@@ -227,7 +249,7 @@ pub(super) fn lower(
                             ..
                         },
                         tail @ ..,
-                    ] = rest
+                    ] = left
                     else {
                         return None;
                     };
@@ -245,7 +267,6 @@ pub(super) fn lower(
                             ])
                         || raw != object
                         || [a, c, d, payload] != [owner; 4]
-                        || sample != z
                         || [x, y].iter().any(|v| f.types[v.index()] != MirTy::I64)
                         || [d0, d1, d2].iter().any(|v| uses[v.index()] != 0)
                         || !(uses[dest.index()] == 0
@@ -254,9 +275,8 @@ pub(super) fn lower(
                     {
                         return None;
                     }
-                    hidden.extend([*sample, *raw, *owner]);
-                    let base =
-                        constant(&mut f.types, out, i64::from(startup.buffers.ranges[slot].0));
+                    hidden.extend([*raw, *owner]);
+                    let base = *buffers.get(z)?;
                     f.types[dest.index()] = MirTy::I64;
                     call(
                         out,
@@ -291,7 +311,8 @@ pub(super) fn lower(
                 } if host(i, "thread_try_recv") => {
                     let q = *rx.get(args.first()?)?;
                     f.types[dest.index()] = MirTy::I64;
-                    call(out, *dest, "coil_bootstrap_rf_pop", &[q]);
+                    let slot = views.slot(&mut f.types);
+                    call(out, *dest, "coil_bootstrap_rf_pop", &[q, slot]);
                     let next = success(rest, b.term.as_ref()?, *dest, &preds)?;
                     let values = std::array::from_fn(|j| {
                         let index = constant(&mut f.types, out, j as i64);
@@ -313,30 +334,28 @@ pub(super) fn lower(
                     let [object, index, tail @ ..] = args.as_slice() else {
                         return None;
                     };
-                    let n = u32::try_from(*constants.get(index)?).ok()?;
-                    if n >= startup.buffers.ranges.values().map(|p| p.1).min()? {
-                        return None;
-                    }
-                    buffers::access(bodies, *target, !tail.is_empty())?;
-                    let at = fresh(&mut f.types);
-                    out.push(Bin {
-                        dest: at,
-                        op: MirBinOp::Add,
-                        ty: MirTy::I64,
-                        lhs: buffers[object],
-                        rhs: *index,
-                    });
-                    match tail {
-                        [] if f.types[dest.index()] == MirTy::F64 => {
-                            call(out, *dest, "rf_get_word", &[at])
-                        }
+                    let store = !tail.is_empty();
+                    buffers::access(bodies, *target, store)?;
+                    let fmt = diagnostic(pool, bodies, *target, store)?;
+                    let key = constant(&mut f.types, out, fmt);
+                    let line = fresh(&mut f.types);
+                    call(out, line, "rf_literal", &[key]);
+                    let set = constant(&mut f.types, out, i64::from(store));
+                    let v = match tail {
+                        [] if f.types[dest.index()] == MirTy::F64 => set,
                         [v] if f.types[v.index()] == MirTy::F64
                             && f.types[dest.index()] == MirTy::I64 =>
                         {
-                            call(out, *dest, "rf_set_word", &[at, *v])
+                            *v
                         }
                         _ => return None,
-                    }
+                    };
+                    call(
+                        out,
+                        *dest,
+                        "rf_sample",
+                        &[buffers[object], *index, line, set, v],
+                    );
                 }
                 _ => out.push(i.clone()),
             }
@@ -359,4 +378,97 @@ pub(super) fn lower(
         }
     }
     Some(calls)
+}
+
+// Validate the prelude failure arm too. The adapter receives only this
+// compiler-generated format, with literal percent signs escaped in paths.
+fn diagnostic(pool: &mut Pool, bodies: &[NativeBody], target: Label, store: bool) -> Option<i64> {
+    let get = |label| {
+        bodies
+            .iter()
+            .find(|b| b.entry == Some(label))
+            .map(|b| &b.mir)
+    };
+    let f = get(target)?;
+    let [receiver, index, ..] = f.params.as_slice() else {
+        return None;
+    };
+    let [entry, fail, _] = f.blocks.as_slice() else {
+        return None;
+    };
+    if !matches!(entry.term,Some(Terminator::Br{taken,..}) if taken==fail.id)
+        || !matches!(fail.term, Some(Terminator::Unreachable))
+    {
+        return None;
+    }
+    let [
+        String { idx, dest: op },
+        ProductLoad {
+            object,
+            slot: 1,
+            dest: n,
+        },
+        Call {
+            target: report,
+            args,
+            ..
+        },
+    ] = fail.insts.as_slice()
+    else {
+        return None;
+    };
+    let operation = if store { "set" } else { "get" };
+    if object != receiver
+        || args.as_slice() != [*op, *index, *n]
+        || pool.strings.get(*idx as usize)? != operation
+    {
+        return None;
+    }
+    let reporter = get(*report)?;
+    let [b] = reporter.blocks.as_slice() else {
+        return None;
+    };
+    let [
+        String { idx, .. },
+        Call { .. },
+        Const {
+            c: MirConst::I64(0),
+            ..
+        },
+        Call { .. },
+        Call { .. },
+        Call { .. },
+        Call { dest: message, .. },
+        Panic {
+            dest,
+            msg,
+            explicit: true,
+        },
+    ] = b.insts.as_slice()
+    else {
+        return None;
+    };
+    let pattern = pool.strings.get(*idx as usize)?;
+    if message != msg
+        || reporter.name != "thread_locks::out_of_range"
+        || pattern != "SharedBuffer::%s: index %i out of range for length %i"
+    {
+        return None;
+    }
+    let loc = reporter
+        .op_locs
+        .get(dest)
+        .or_else(|| reporter.value_locs.get(dest))
+        .and_then(|l| pool.startup.debug.location(*l))
+        .map(|s| s.replace('%', "%%"));
+    let line = common::panic_header(
+        &pattern.replace("%s", operation).replace("%i", "%lld"),
+        loc.as_deref(),
+    );
+    if line.len() > 900 || line.contains('\0') {
+        return None;
+    }
+    let key = pool.values.len() as i64;
+    pool.values.push(line);
+    Some(key)
 }

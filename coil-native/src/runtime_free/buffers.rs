@@ -59,7 +59,7 @@ fn float_kind(bodies: &[NativeBody], call: &MirInst) -> Option<ValueId> {
 
 // These checks describe only the reachable path. Length is statically
 // nonnegative, so both the constructor guard and the class invariant hold.
-fn constructor(bodies: &[NativeBody], label: Label, registry: &Registry) -> Option<()> {
+pub(super) fn constructor(bodies: &[NativeBody], label: Label, registry: &Registry) -> Option<()> {
     let f = body(bodies, label)?;
     let [n] = f.params.as_slice() else {
         return None;

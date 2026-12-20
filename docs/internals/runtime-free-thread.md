@@ -490,11 +490,15 @@ this representation.
 ### Sequential channels
 
 A static channel can carry a fresh record containing two integers and
-a reference to a static float buffer. The endpoint pair stays local.
+a reference to a static or freshly allocated float buffer. The endpoint pair stays local.
 A Coil FIFO owns one node per successful send. The static buffer lives
 longer than every node, so sending its identity preserves shared changes
-without an additional reference count. Constant sample indices must be
-valid for every candidate buffer. Receiving transfers the fields into
+without an additional reference count. A dynamic buffer with a proven constant length up to 1,048,576 samples
+uses the existing reference-counted view backing. Sending retains the block
+only after the queue node allocation succeeds. Receiving adopts it into
+a frame slot. A repeated send shares changes across both deliveries.
+Draining releases pending references. Indexed operations on these channel
+buffers check the actual length and preserve the prelude panic location. Receiving transfers the fields into
 local values before subsequent operations can reuse the receive area.
 Closing prevents new sends and preserves queued data. Normal return and
 controlled exit drain pending nodes.
@@ -503,4 +507,17 @@ Both hosted receive paths and the sequential adapter use the same Coil
 decision for a nonempty, empty or disconnected queue. Hosted polling runs
 under the existing lock and retains scheduler parking and wakeups. Strict
 packages cannot combine these channels with workers, blocking receives,
-dynamically owned samples, error payload inspection or escaping endpoints.
+escaping receiver state, error payload inspection or escaping endpoints.
+
+### Borrowed records
+
+Single-block constructors with a complete, ordered initialization of two
+or more fields can use a private stack record. Text inputs and literals
+are copied into individually watched owners. Integer and Boolean constants
+and distinct empty pointer-vector views are also supported. A read-only
+helper can inspect text and scalar fields. Returning a text projection
+makes a separate owned copy. An exclusive receiver can append a copied string to a fresh vector
+field and inspect the length. Failure before publication drops the
+unpublished copy and unwinds the active views through controlled exit.
+Cyclic construction sites, user destructors, other field mutation,
+aliases of vector fields and escaping records are rejected.

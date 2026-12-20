@@ -238,6 +238,34 @@ int64_t rf_report_panic(int64_t line) {
     fprintf(stderr, "%s\n", (const char *)(intptr_t)line);
     return rf_exit(1);
 }
+#ifdef RF_CHANNELS
+#ifdef RF_STATIC_SAMPLES
+extern int64_t rf_get_word(int64_t);
+extern int64_t rf_set_word(int64_t, int64_t);
+#endif
+// Strict channels are sequential. Dynamic blocks are retained by the
+// caller's view. Static words continue through the atomic word adapter.
+int64_t rf_sample(int64_t token, int64_t i, int64_t format, int64_t write, int64_t bits) {
+    int64_t *p = token < 0 ? (int64_t *)(intptr_t)(-token) : NULL;
+    int64_t n = p ? p[1] : token >> 32;
+    if ((uint64_t)i >= (uint64_t)n) {
+        char line[1024];
+        snprintf(line, sizeof line, (const char *)(intptr_t)format, (long long)i, (long long)n);
+        return rf_report_panic((intptr_t)line);
+    }
+    if (p) {
+        if (!write) return p[4+i];
+        p[4+i] = bits;
+        return 0;
+    }
+#ifdef RF_STATIC_SAMPLES
+    int64_t at = (uint32_t)token + i;
+    return write ? rf_set_word(at, bits) : rf_get_word(at);
+#else
+    abort();
+#endif
+}
+#endif
 int64_t rf_count(int64_t unused) {
     (void)unused;
     argv_view.length = (size_t)count;

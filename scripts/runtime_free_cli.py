@@ -50,6 +50,10 @@ def process_checks(base, package):
             assert all(r.returncode == 1 and not r.stdout for r in results)
             assert results[0].stderr == results[1].stderr and results[0].stderr.startswith(
                 b"panic: contract violated: ensures result.len() > 0 in checked at "), results
+    options = package("option_env", "--allow-env")
+    compare(options, 7)
+    compare(options, 0, env={"SAMPLE": "π"})
+    compare(options, 7, env={"SAMPLE": "empty"})
     env_apps = package("env", "--allow-env")
     path = str(work).encode()
     compare(env_apps, 0, path + b"ok", env={"COIL_PROBE": "ok"})
@@ -346,6 +350,59 @@ def main():
             r = subprocess.run([probe], env={"RF_CHANNEL_CASE": "1", "RF_FAULT": str(fault)},
                                capture_output=True, timeout=10)
             assert (r.returncode, r.stdout, r.stderr) == (int(1 <= fault <= 3), b'', b''), r
+
+        pcm = package_process('pcm', '--allow-env')
+        for arg in ['', 'a', 'π', 'abc', 'abcd', '🍎']:
+            expected = run(pcm[0], [arg])
+            assert run(pcm[1], [arg]) == expected, (arg, expected)
+            if len(arg.encode()) >= 4:
+                assert expected[0] == 1 and b'SharedBuffer::set: index 4' in expected[2]
+            else:
+                assert expected == (0, b'', b'')
+        subprocess.run([*cmd, '--allow-env', '--runtime-free', '-o', probe],
+                       env=env, check=True)
+        for fault in range(8):
+            r = subprocess.run([probe, 'x'], env={'RF_PARSE_CASE': '1',
+                               'RF_FAULT': str(fault)}, capture_output=True, timeout=15)
+            assert (r.returncode, r.stdout, r.stderr) == (int(1 <= fault <= 6), b'', b''), r
+
+        for app in package_process('record_args', '--allow-env'):
+            for args in ([], ['π', 'space here'], ['a'] * 64):
+                assert run(app, args) == (0, b'', b'')
+        subprocess.run([*cmd, '--allow-env', '--runtime-free', '-o', probe],
+                       env=env, check=True)
+        for fault in range(1, 33):
+            r = subprocess.run([probe, 'a', 'b'], env={'RF_PARSE_CASE': '1',
+                               'RF_FAULT': str(fault)}, capture_output=True, timeout=15)
+            assert not r.stdout and not r.stderr and r.returncode in (0, 1), r
+            if not r.returncode:
+                assert fault > 12
+                break
+        else:
+            raise AssertionError('record vector never completed')
+
+        for app in package_process('fields', '--allow-env'):
+            for arg, code in [('X', 0), ('π', 4), ('', 4)]:
+                assert run(app, [arg]) == (code, b'', b'')
+        subprocess.run([*cmd, '--allow-env', '--runtime-free', '-o', probe],
+                       env=env, check=True)
+        for fault in range(1, 17):
+            r = subprocess.run([probe, 'X'], env={'RF_PARSE_CASE': '1',
+                               'RF_FAULT': str(fault)}, capture_output=True, timeout=15)
+            assert not r.stdout and not r.stderr and r.returncode in (0, 1), r
+            if not r.returncode:
+                assert fault >= 8
+                break
+        else:
+            raise AssertionError('managed fields never completed')
+        # Never replace managed fields when doing so would elide a destructor.
+        src.write_text(src.read_text() + '\nimpl Info { fn drop() { exit(92); } }\n')
+        rejected = subprocess.run([*cmd, '--allow-env', '--runtime-free', '-o', trial],
+                                  env={**env, key: str(base / 'must-not-run')},
+                                  capture_output=True)
+        assert rejected.returncode and b'unsupported' in rejected.stderr and (
+            b'Info::new' in rejected.stderr or b'unsupported object lifetime' in rejected.stderr
+        ), rejected
 
         outcomes = [('a', 0), ('🍎', 0), ('fail', 4), ('', 5)]
         for app in package_process('record_result', '--allow-env'):

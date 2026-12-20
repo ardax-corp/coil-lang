@@ -3,6 +3,7 @@
 use super::*;
 mod channel;
 mod file;
+mod managed;
 mod read;
 mod result;
 use MirInst::*;
@@ -29,6 +30,8 @@ pub(super) enum Kind {
     TextPair,
     FallibleScalar,
     OptionalRecord,
+    Record(u32),
+    Exclusive(u32),
     Presence,
     Stream,
     Writer,
@@ -54,6 +57,7 @@ pub(super) struct Pool<'a> {
     imports: &'a [&'a str],
     slots: &'a [[u32; 3]],
     abi: crate::CAbi,
+    shapes: BTreeMap<u32, Vec<managed::Field>>,
     active: BTreeSet<u32>,
     folded: BTreeMap<u32, Vec<(usize, i64)>>,
     signatures: BTreeMap<Text, MirExternSig>,
@@ -116,6 +120,7 @@ impl<'a> Pool<'a> {
             slots,
             abi,
             values: startup.literals.clone(),
+            shapes: BTreeMap::new(),
             active: BTreeSet::new(),
             folded: BTreeMap::new(),
             functions: BTreeMap::new(),
@@ -322,13 +327,15 @@ impl<'a> Pool<'a> {
         {
             return None;
         }
+        result::simplify_process_options(f, bodies);
+        let mut views = Views::default();
         let mut channel_calls = BTreeSet::new();
         if !self.startup.channels.is_empty() {
             self.failure = format!(
                 "{}: unsupported channel ownership or blocking operation",
                 f.name
             );
-            channel_calls = channel::lower(self.startup, f, bodies)?;
+            channel_calls = channel::lower(self, f, bodies, &mut views)?;
         }
         self.failure = format!("{}: unsupported object lifetime", f.name);
         self.startup.buffers.lower(f, bodies)?;
@@ -628,7 +635,6 @@ impl<'a> Pool<'a> {
         let mut borrowed = BTreeSet::new();
         let mut arrays = BTreeSet::new();
         let mut unique = BTreeSet::new();
-        let mut views = Views::default();
         let mut check_vectors = vec![];
         let mut local = LocalRows::default();
         local.escape.extend(f.params.iter().copied());
@@ -651,9 +657,60 @@ impl<'a> Pool<'a> {
 
         // Immutable byte views borrow the text storage. Pass the length as
         // a trailing word so indexing inside loops never rescans a string.
+        // Protect temporary inputs as they are evaluated. A later argument
+        // can fail before the constructor itself begins.
+        let mut ctor_inputs = BTreeSet::new();
+        let mut constructors = BTreeMap::new();
+        for b in &f.blocks {
+            for i in &b.insts {
+                if let Call {
+                    target,
+                    args,
+                    dest,
+                    dest_hi: None,
+                    dest_more,
+                } = i
+                    && self.checked_index
+                    && dest_more.is_empty()
+                    && !args.is_empty()
+                    && f.ty(*dest) == MirTy::HeapRef
+                    && args.iter().all(|v| f.ty(*v) == MirTy::HeapRef)
+                    && let Some(callee) = bodies.iter().find(|w| w.entry == Some(*target))
+                    && let Some(shape) = managed::constructor(
+                        &callee.mir,
+                        bodies,
+                        &self.startup.registry,
+                        &vec![Kind::Text; args.len()],
+                    )
+                {
+                    // Slots cannot be reused while a previous field is borrowed.
+                    let mut pending: Vec<_> = b.term.as_ref()?.successors().collect();
+                    let mut seen = BTreeSet::new();
+                    while let Some(next) = pending.pop() {
+                        if next == b.id {
+                            return None;
+                        }
+                        if seen.insert(next) {
+                            pending.extend(f.blocks[next.index()].term.as_ref()?.successors());
+                        }
+                    }
+                    constructors.insert(*dest, shape);
+                    ctor_inputs.extend(args.iter().copied());
+                }
+            }
+        }
+        let mut objects = BTreeMap::new();
+        let mut exclusive = BTreeSet::new();
+        let mut projections = BTreeSet::new();
         let mut bytes = BTreeMap::new();
         for (v, kind) in f.params.clone().into_iter().zip(params) {
             match (kind, f.types[v.index()]) {
+                (Kind::Record(key) | Kind::Exclusive(key), MirTy::HeapRef) => {
+                    if matches!(kind, Kind::Exclusive(_)) {
+                        exclusive.insert(v);
+                    }
+                    objects.insert(v, (*key, uses[v.index()]));
+                }
                 (Kind::Presence, MirTy::NicheOpt) => {
                     // A predicate helper only receives the presence bit.
                     if uses[v.index()] != 1
@@ -1638,7 +1695,14 @@ impl<'a> Pool<'a> {
                         {
                             return None;
                         }
-                        if let Some((init, width)) = pending.remove(src) {
+                        if let Some((key, left)) = objects.remove(src) {
+                            if left != 2 || f.params.contains(src) {
+                                return None;
+                            }
+                            objects.insert(*v, (key, uses[v.index()]));
+                            exclusive.insert(*v);
+                            out.push(cleanup::copy(*v, *src));
+                        } else if let Some((init, width)) = pending.remove(src) {
                             cells.insert(*v, width);
                             out.push(direct(*v, "rf_out_cell", &[init]));
                         } else {
@@ -2143,6 +2207,147 @@ impl<'a> Pool<'a> {
                             args: args.clone(),
                         });
                     }
+                    Phi {
+                        dest,
+                        ty: MirTy::HeapRef,
+                        args,
+                    } if args.iter().any(|(_, v)| exclusive.contains(v)) => {
+                        // Forward only the same exclusive record around a loop.
+                        let input = args.iter().find(|(_, v)| v != dest)?.1;
+                        if !exclusive.contains(&input)
+                            || args.iter().any(|(_, v)| *v != input && v != dest)
+                        {
+                            return None;
+                        }
+                        let (key, left) = objects.get_mut(&input)?;
+                        let n = args.iter().filter(|(_, v)| *v == input).count();
+                        *left = left.checked_sub(n)?;
+                        let key = *key;
+                        objects.insert(
+                            *dest,
+                            (key, uses[dest.index()].checked_sub(args.len() - n)?),
+                        );
+                        exclusive.insert(*dest);
+                        out.push(Phi {
+                            dest: *dest,
+                            ty: MirTy::I64,
+                            args: args.clone(),
+                        });
+                    }
+                    Cow {
+                        src,
+                        dest,
+                        unique: true,
+                        field: Some(index),
+                    } if exclusive.contains(src) => {
+                        // The array belongs to the unique receiver. The old field
+                        // is never observed as an independent, mutable alias.
+                        let [
+                            GcBarrier {
+                                object: raw,
+                                dest: unused,
+                                kind: MirGcKind::Safepoint,
+                            },
+                            ProductLoad {
+                                object,
+                                slot,
+                                dest: array,
+                            },
+                            keep @ HostInvoke {
+                                dest: kept,
+                                dest_hi: None,
+                                args,
+                                ..
+                            },
+                            ArrayPush {
+                                dest: pushed,
+                                array: a,
+                                value,
+                                owned: None,
+                            },
+                            GcBarrier {
+                                object: result,
+                                dest: last,
+                                kind: MirGcKind::Safepoint,
+                            },
+                            tail @ ..,
+                        ] = rest
+                        else {
+                            return None;
+                        };
+                        let [text] = args.as_slice() else {
+                            return None;
+                        };
+                        let (key, left) = objects.get_mut(src)?;
+                        if raw != dest
+                            || object != src
+                            || *slot as usize != *index as usize
+                            || a != array
+                            || kept != value
+                            || result != pushed
+                            || !matches!(
+                                self.shapes.get(key)?.get(*slot as usize)?,
+                                managed::Field::Empty
+                            )
+                            || !host(keep, "string_keep")
+                            || !borrowed.contains(text)
+                            || !owned.is_empty()
+                            || [dest, array, kept, pushed]
+                                .iter()
+                                .any(|v| uses[v.index()] != 1)
+                            || uses[unused.index()] != 0
+                            || uses[last.index()] != 0
+                        {
+                            return None;
+                        }
+                        *left = left.checked_sub(2)?;
+                        let at = constant(&mut f.types, out, *slot as i64);
+                        let lane = constant(&mut f.types, out, -1);
+                        out.push(direct(*array, "rf_lane", &[*src, at, lane]));
+                        let zero = constant(&mut f.types, out, 0);
+                        let end = constant(&mut f.types, out, i64::MAX);
+                        let tmp = fresh(&mut f.types);
+                        out.push(direct(tmp, "coil_bootstrap_rf_slice", &[*text, zero, end]));
+                        out.push(direct(*kept, "rf_require", &[tmp]));
+                        watch(&mut f.types, out, *kept);
+                        out.push(direct(
+                            *pushed,
+                            "coil_bootstrap_rf_append",
+                            &[*array, *array, *kept, zero],
+                        ));
+                        out.push(direct(*last, "coil_bootstrap_rf_adopt", &[*pushed, *kept]));
+                        out.push(direct(fresh(&mut f.types), "rf_disarm", &[*kept]));
+                        body = tail;
+                        continue;
+                    }
+                    ProductLoad { object, slot, dest } if objects.contains_key(object) => {
+                        let (key, left) = objects.get_mut(object)?;
+                        *left = left.checked_sub(1)?;
+                        match (
+                            self.shapes.get(key)?.get(*slot as usize)?,
+                            f.types[dest.index()],
+                        ) {
+                            (
+                                managed::Field::Input(_) | managed::Field::Literal(_),
+                                MirTy::HeapRef,
+                            ) => {
+                                borrowed.insert(*dest);
+                                slices.insert(*dest);
+                                projections.insert(*dest);
+                            }
+                            (managed::Field::Scalar(_), MirTy::I64 | MirTy::Bool) => (),
+                            (managed::Field::Empty, MirTy::HeapRef)
+                                if uses[dest.index()] == 1
+                                    && matches!(rest.first(), Some(ArrayLen{array,..}) if array==dest) =>
+                            {
+                                arrays.insert(*dest);
+                            }
+                            _ => return None,
+                        }
+                        let at = constant(&mut f.types, out, *slot as i64);
+                        let lane = constant(&mut f.types, out, -1);
+                        out.push(direct(*dest, "rf_lane", &[*object, at, lane]));
+                    }
                     ProductLoad { object, slot, dest } if fields.contains_key(object) => {
                         let (words, count): &mut ([ValueId; 2], usize) = fields.get_mut(object)?;
                         if scalar_fields.contains(&words[0]) && *slot != 0 {
@@ -2208,7 +2413,14 @@ impl<'a> Pool<'a> {
                         let mut kinds = vec![];
                         let mut consumed = vec![];
                         for v in args {
-                            kinds.push(if pairs.remove(v).is_some() {
+                            kinds.push(if let Some((key, left)) = objects.get_mut(v) {
+                                *left = left.checked_sub(1)?;
+                                if exclusive.contains(v) {
+                                    Kind::Exclusive(*key)
+                                } else {
+                                    Kind::Record(*key)
+                                }
+                            } else if pairs.remove(v).is_some() {
                                 if uses[v.index()] != 1 {
                                     return None;
                                 }
@@ -2240,6 +2452,34 @@ impl<'a> Pool<'a> {
                                 || kinds.iter().any(|k| matches!(k, Kind::Vector | Kind::Rows)))
                         {
                             return None;
+                        }
+                        if let Some(shape) = constructors.remove(dest) {
+                            if kinds.iter().any(|k| *k != Kind::Text) {
+                                return None;
+                            }
+                            if !owned.is_empty() || !indexed.is_empty() {
+                                return None;
+                            }
+                            for v in &consumed {
+                                watch(&mut f.types, out, *v);
+                            }
+                            managed::construct(
+                                self,
+                                &shape,
+                                &mut f.types,
+                                out,
+                                &mut views,
+                                *dest,
+                                args,
+                            )?;
+                            for v in consumed.into_iter().rev() {
+                                out.push(direct(fresh(&mut f.types), "rf_unwatch", &[v]));
+                            }
+                            self.shapes.insert(target.0, shape);
+                            objects.insert(*dest, (target.0, uses[dest.index()]));
+                            // These slots drain through rf_exit. Only user drop hooks need the no-unwind proof.
+                            body = rest;
+                            continue;
                         }
                         let facts = args
                             .iter()
@@ -2284,7 +2524,13 @@ impl<'a> Pool<'a> {
                         let may_store =
                             kinds.iter().any(|k| matches!(k, Kind::Vector | Kind::Rows));
                         let caller = self.failure.clone();
+                        let passes_record = kinds
+                            .iter()
+                            .any(|k| matches!(k, Kind::Record(_) | Kind::Exclusive(_)));
                         let returned = self.function(*target, kinds, facts, bodies)?;
+                        if passes_record && !matches!(returned, Kind::Word | Kind::Owned) {
+                            return None;
+                        }
                         self.failure = format!(
                             "{caller}: {returned:?} result use count {}",
                             uses[dest.index()]
@@ -2669,7 +2915,9 @@ impl<'a> Pool<'a> {
                         // Share the checked pair lifetime for repeated reads of
                         // one owner. Only a proven replacement cycle can carry
                         // the borrow over a back edge.
-                        if (Some(*dest) == replacement || uses[dest.index()] > 1)
+                        if (Some(*dest) == replacement
+                            || ctor_inputs.contains(dest)
+                            || uses[dest.index()] > 1)
                             && returned == Kind::Owned
                         {
                             if Some(*dest) != replacement {
@@ -2721,7 +2969,10 @@ impl<'a> Pool<'a> {
                             }
                         }
                         out.push(direct(*dest, "rf_require", &[tmp]));
-                        if uses[dest.index()] > 1 || merged_text.contains(dest) {
+                        if uses[dest.index()] > 1
+                            || ctor_inputs.contains(dest)
+                            || merged_text.contains(dest)
+                        {
                             if !self.checked_index || text_pair {
                                 return None;
                             }
@@ -3033,6 +3284,14 @@ impl<'a> Pool<'a> {
                     out.push(direct(result, "coil_bootstrap_rf_move_text", &[*slot]));
                     *v = result;
                     Kind::Owned
+                } else if projections.contains(v) {
+                    let zero = constant(&mut f.types, out, 0);
+                    let end = constant(&mut f.types, out, i64::MAX);
+                    let tmp = fresh(&mut f.types);
+                    out.push(direct(tmp, "coil_bootstrap_rf_slice", &[*v, zero, end]));
+                    *v = fresh(&mut f.types);
+                    out.push(direct(*v, "rf_require", &[tmp]));
+                    Kind::Owned
                 } else if slices.contains(v) {
                     return None;
                 } else if niche_result {
@@ -3123,6 +3382,7 @@ impl<'a> Pool<'a> {
             || !slice_ok.is_empty()
             || !pairs.is_empty()
             || !unpack.is_empty()
+            || objects.values().any(|(_, left)| *left != 0)
             || fields.values().any(|(_, count)| *count != 0)
         {
             return None;
@@ -3296,10 +3556,24 @@ pub(super) fn helpers(
     }
     if channels {
         for (name, imports) in [
+            (
+                "rf_samples",
+                &[
+                    "coil_bootstrap_system_alloc",
+                    "rf_exit",
+                    "coil_bootstrap_rf_assign",
+                ][..],
+            ),
             ("rf_push", &["coil_bootstrap_system_alloc", "rf_exit"][..]),
             (
                 "rf_pop",
-                &["coil_bootstrap_system_free", "rf_channel_poll", "memcpy"],
+                &[
+                    "coil_bootstrap_system_free",
+                    "rf_channel_poll",
+                    "memcpy",
+                    "coil_bootstrap_rf_assign",
+                    "coil_bootstrap_rf_release",
+                ],
             ),
             ("rf_shut", &[]),
             ("rf_drain", &["coil_bootstrap_rf_pop"]),
