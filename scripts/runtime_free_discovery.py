@@ -76,8 +76,15 @@ def check_store(base, build, deps):
     template = Path("tests/runtime_free_store.coil.in").read_text()
     src = base / "store.coil"
     src.write_text(template.replace("// STORE_AND_INITIALIZERS", fields))
+    check_allocations(base, build, deps, src, 24)
+    structured = base / "structured.coil"
+    structured.write_bytes(Path("tests/runtime_free_structured.coil.in").read_bytes())
+    check_allocations(base, build, deps, structured, 2)
+
+
+def check_allocations(base, build, deps, src, count):
     for strict in (False, True):
-        exe = base / ("store-free" if strict else "store-host")
+        exe = base / (src.stem + ("-free" if strict else "-host"))
         archive = base / "missing.a" if strict else build / "libcoil.a"
         subprocess.run([build / "coil", "package", "--allow-exit", "--no-build-cache",
                         "--root", deps / "stdlib/src", src, "-o", exe,
@@ -88,19 +95,19 @@ def check_store(base, build, deps):
         subprocess.run([exe], env={}, cwd=base, check=True, timeout=10)
     # Interpose only the generated object's allocator imports. The explicit
     # exit witness requires all views and watched strings to drain first.
-    cc = base / "store-cc"
+    cc = base / (src.stem + "-cc")
     subprocess.run(["rustc", "tests/support/runtime_free_cc.rs", "-o", cc], check=True)
     env = dict(os.environ, COIL_RT_LIB=str(base / "missing.a"),
                CC_x86_64_unknown_linux_gnu=str(cc), RF_OBJCOPY="objcopy",
                RF_HEADER=str(Path("tests/runtime_free_text_faults.h").resolve()))
-    probe = base / "store-probe"
+    probe = base / (src.stem + "-probe")
     subprocess.run([build / "coil", "package", "--runtime-free", "--allow-exit", "--no-build-cache",
                     "--root", deps / "stdlib/src", src, "-o", probe], check=True, env=env)
-    for n in range(26):
+    for n in range(count + 2):
         run = subprocess.run([probe], cwd=base, timeout=10, capture_output=True,
                              env=dict(RF_PARSE_CASE="1", RF_RECORD_EXIT="1", RF_FAULT=str(n)))
-        assert (run.returncode, run.stdout, run.stderr) == (int(1 <= n <= 24), b"", b""), (n, run)
-    print("Pinned TOML store, nested writes, indexed reads and 24 allocation failures passed")
+        assert (run.returncode, run.stdout, run.stderr) == (int(1 <= n <= count), b"", b""), (n, run)
+    print(f"{src.stem} hosted/strict and {count} allocation failures passed")
 
 
 def exercise(launcher, cli, hosted, stdlib, tree):
