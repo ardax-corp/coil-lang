@@ -2938,7 +2938,9 @@ impl<'a> Pool<'a> {
                         out.push(direct(*dest, "rf_wait_output", args));
                     }
                     HostInvoke { dest, args, .. }
-                        if (!helper || self.sync_output)
+                        // Sequential helper exits drain the same cleanup frames on Windows,
+                        // independently of support for retrying terminal output.
+                        if (!helper || self.sync_output || self.checked_index)
                             && owned.is_empty()
                             && host(i, "env_exit")
                             && args.len() == 1 =>
