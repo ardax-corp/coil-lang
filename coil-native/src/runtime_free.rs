@@ -46,6 +46,7 @@ mod bootstrap_bytes {
                 (&[I64, I64], Some(I64))
             }
             "rf_arg"
+            | "coil_bootstrap_rf_byte_view"
             | "coil_bootstrap_string_offset"
             | "rf_equal"
             | "coil_bootstrap_rf_output"

@@ -1,0 +1,32 @@
+use env::{args,cwd,exit};
+use util::{join2,path_exists,path_dirname};
+use toolchain::env_or;
+use proc::run_in;
+use string::format;
+// SPOOL_PROJECT_HELPERS
+use manifest::manifest_body;
+fn project_file(string root) -> Result<string, string> {
+    let value = manifest_body(join2(root, "coil.toml"))?;
+    if value.len() == 0 { raise "empty"; }
+    return value;
+}
+
+fn main() {
+    let a = match args() { Result::Ok(v) => v, Result::Err(_) => Vec::new(), };
+    let root = match find_project() {
+        Result::Ok(s) => s,
+        Result::Err(_) => { exit(71); return; },
+    };
+    match project_file(root) {
+        Result::Ok(body) => { if body.len() == 0 { exit(74); } },
+        Result::Err(_) => { exit(73); return; },
+    }
+    let v: Vec<string> = Vec::new();
+    let i = 2;
+    while i < a.len() { v.push(a[i]); i += 1; }
+    let code = match run_in(root, a[1], v) {
+        Result::Ok(x) => x,
+        Result::Err(_) => 72,
+    };
+    exit(code);
+}

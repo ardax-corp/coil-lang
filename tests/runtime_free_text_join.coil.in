@@ -1,0 +1,33 @@
+use env::{args, cwd};
+use io::{stdout, write};
+use string::to_bytes;
+
+fn current() -> Result<string, string> {
+    return match cwd() {
+        Result::Ok(s) => s,
+        Result::Err(_) => raise "no cwd",
+    };
+}
+
+fn choose(string name, int count) -> Result<string, string> {
+    if count == 0 { return name; }
+    let left = current()?;
+    let right = name;
+    let i = 0;
+    while i < count {
+        let temp = left;
+        left = right;
+        right = temp;
+        i += 1;
+    }
+    if count > 3 { raise "too many: " + left; }
+    return left;
+}
+
+fn main() {
+    let a = match args() { Result::Ok(v) => v, Result::Err(_) => Vec::new(), };
+    match choose(a[1], a[2].len()) {
+        Result::Ok(s) => { let _ = write(stdout(), to_bytes(s)); },
+        Result::Err(e) => { let _ = write(stdout(), to_bytes(e)); },
+    }
+}

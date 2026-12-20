@@ -5,6 +5,7 @@
 // the head of the owned-string chain and then pointer words. Nothing here is exposed as a Coil object.
 
 extern "c" {
+    fn coil_bootstrap_rf_byte_view(int slot, int n) -> int;
     fn coil_bootstrap_rf_release(int block) -> int;
     fn coil_bootstrap_rf_assign(int slot, int block, int len) -> int;
     fn rf_items(int view) -> int;
@@ -62,6 +63,17 @@ fn rf_byte_view(int slot, int n) -> int {
     store64(wrapping_add(block, 16), words);
     store64(wrapping_add(block, 24), 0);
     return coil_bootstrap_rf_assign(slot, block, 0);
+}
+
+// The new slot is independent of the source. Publish the initialized
+// prefix only after the bytes have been copied, including on slot reuse.
+fn rf_copy_bytes(int slot, int data, int length) -> int {
+    let view = coil_bootstrap_rf_byte_view(slot, length);
+    if length == 0 { return view; }
+    let block = load64(view);
+    memcpy(wrapping_add(block, 32), data, length);
+    store64(wrapping_add(block, 8), length);
+    return coil_bootstrap_rf_assign(slot, block, length);
 }
 
 // Both layouts use the same aligned block and word capacity. Packed

@@ -356,6 +356,53 @@ def main():
                 for args, tail in [([], 'fallback'), (['/abc/def'], 'def'),
                                    (['x/π 🍏'], 'π 🍏'), (['a/'], ''), ([''], '')]:
                     assert run(app, args) == (0, tail.encode(), b'')
+            for app in package_process('byte_fork'):
+                assert run(app, []) == (0, b'', b'')
+            subprocess.run([*cmd, '--runtime-free', '-o', probe], env=env, check=True)
+            # Fill one backing word. Fail its initial reserve, then the
+            # ninth byte's growth through two levels of caller places.
+            for fault in range(4):
+                r = subprocess.run([probe], capture_output=True, timeout=10,
+                                   env={'RF_PARSE_CASE': '1', 'RF_FAULT': str(fault)})
+                assert (r.returncode, r.stdout, r.stderr) == (int(fault in (1, 2)), b'', b''), r
+            for app in package_process('codec'):
+                assert run(app, []) == (0, b'', b'')
+            for app in package_process('byte_value', '--allow-env'):
+                for args in [[], [''], ['π 🍎', '', 'abc'], ['x' * 65, '🍏'] * 16]:
+                    assert run(app, args) == (0, ''.join(args).encode(), b'')
+            apps = package_process('text_join', '--allow-env')
+            subprocess.run([*cmd, '--allow-env', '--runtime-free', '-o', probe], env=env, check=True)
+            for n in range(7):
+                args = ['π b', 'x' * n]
+                selected = args[0] if not n or n % 2 else str(base.resolve())
+                text = ('too many: ' if n > 3 else '') + selected
+                for app in apps:
+                    assert run(app, args) == (0, text.encode(), b'')
+                # Stop at the intentionally ignored write error. All staged
+                # and committed text owners must drain on every earlier exit.
+                for fault in range(1, 64):
+                    r = subprocess.run([probe, *args], cwd=base, capture_output=True, timeout=10,
+                                       env={'RF_PARSE_CASE': '1', 'RF_FAULT': str(fault)})
+                    assert not r.stderr and not r.stdout and r.returncode in (0, 1), r
+                    if not r.returncode:
+                        assert fault >= 2
+                        break
+                else:
+                    raise AssertionError('did not reach the output allocation')
+            apps = package_process('decode', '--allow-env')
+            subprocess.run([*cmd, '--allow-env', '--runtime-free', '-o', probe], env=env, check=True)
+            for n, text in enumerate([b'', b'invalid', 'π'.encode(), 'π\0'.encode()]):
+                args = ['x'] * n
+                assert run(apps[0], args) == (0, text, b'')
+                expected = (65, b'', b'') if n == 3 else (0, text, b'')
+                assert run(apps[1], args) == expected
+                # Reserve, convert, then copy the fallback only on invalid input.
+                for fault in range(3 + int(n == 1)):
+                    r = subprocess.run([probe, *args], capture_output=True, timeout=10,
+                                       env={'RF_PARSE_CASE': '1', 'RF_FAULT': str(fault)})
+                    assert (r.returncode, r.stdout, r.stderr) == (
+                        (1, b'', b'') if fault else expected
+                    ), r
             apps = package_process('packed', '--allow-env')
             subprocess.run([*cmd, '--allow-env', '--runtime-free', '-o', probe], env=env, check=True)
             for size in ['', 'x', 'xx', 'π', 'x' * 81]:

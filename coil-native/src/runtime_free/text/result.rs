@@ -585,3 +585,70 @@ pub(super) fn scalar_success(
     success.insert(*taken, (dest, raw));
     Some(raw)
 }
+
+// Prove a Result -> Option projection, including its discarded error arm.
+// The byte decoder produces a new, unaliased allocation on success and
+// already released the invalid input copy before returning the error tag.
+pub(super) fn projects_ok(bodies: &[NativeBody], target: Label) -> Option<()> {
+    let f = &bodies.iter().find(|b| b.entry == Some(target))?.mir;
+    let ([arg], [entry, yes, no]) = (f.params.as_slice(), f.blocks.as_slice()) else {
+        return None;
+    };
+    let term = entry.term.as_ref()?;
+    if f.cleanup.is_some()
+        || f.entry != entry.id
+        || !matches!(term,Terminator::Br{taken,..} if *taken==no.id)
+        || channel::success(&entry.insts, term, *arg, &[0, 1, 1])? != yes.id
+    {
+        return None;
+    }
+    let [
+        Cast {
+            src,
+            dest: a,
+            kind: MirCastKind::Word,
+            to: MirTy::HeapRef,
+        },
+        Cow {
+            src: b,
+            dest: c,
+            field: None,
+            ..
+        },
+        GcBarrier {
+            object: d, dest: e, ..
+        },
+        Cast {
+            src: x,
+            dest: some,
+            kind: MirCastKind::Word,
+            to: MirTy::NicheOpt,
+        },
+    ] = yes.insts.as_slice()
+    else {
+        return None;
+    };
+    let [
+        Const {
+            dest: z,
+            c: MirConst::I64(0),
+        },
+        Cast {
+            src: y,
+            dest: none,
+            kind: MirCastKind::Word,
+            to: MirTy::NicheOpt,
+        },
+    ] = no.insts.as_slice()
+    else {
+        return None;
+    };
+    (src == arg
+        && a == b
+        && c == d
+        && e == x
+        && y == z
+        && returns(yes, *some)
+        && returns(no, *none))
+    .then_some(())
+}

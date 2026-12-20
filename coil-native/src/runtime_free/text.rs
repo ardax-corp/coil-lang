@@ -469,16 +469,17 @@ impl<'a> Pool<'a> {
                 b.insts
                     .iter()
                     .filter_map(move |i| match i {
-                        Phi { args, .. }
+                        Phi { args, dest, .. }
                             if args.iter().any(|(pred, _)| pred.index() >= b.id.index()) =>
                         {
-                            Some(args.iter().map(|(_, v)| *v))
+                            Some(args.iter().map(|(_, v)| (*dest, *v)))
                         }
                         _ => None,
                     })
                     .flatten()
             })
             .collect();
+        let mut snapshots = BTreeSet::new();
         let slicing = helper
             && self.checked_index
             && f.ret_ty == Some(MirTy::HeapRef)
@@ -699,7 +700,6 @@ impl<'a> Pool<'a> {
                 } = i
                     && self.checked_index
                     && dest_more.is_empty()
-                    && !args.is_empty()
                     && f.ty(*dest) == MirTy::HeapRef
                     && args.iter().all(|v| f.ty(*v) == MirTy::HeapRef)
                     && let Some(callee) = bodies.iter().find(|w| w.entry == Some(*target))
@@ -763,6 +763,9 @@ impl<'a> Pool<'a> {
                     local.escape.remove(&v);
                     local.managed.insert(v);
                     local.inputs.insert(v);
+                }
+                (Kind::Packed, MirTy::HeapRef) => {
+                    packed.insert(v);
                 }
                 (Kind::Vector, MirTy::HeapRef) => {
                     arrays.insert(v);
@@ -922,6 +925,13 @@ impl<'a> Pool<'a> {
                     &[slot, value],
                 ));
                 out.push(cleanup::copy(*dest, value));
+                if tail.is_empty()
+                    && f.ret_ty == Some(MirTy::HeapRef)
+                    && f.ret_hi_ty.is_none()
+                    && matches!(&b.term,Some(Terminator::Return{lo:Some(v),..}) if v==dest)
+                {
+                    watched_results.insert(*dest, slot);
+                }
                 borrowed.insert(*dest);
                 slices.insert(*dest);
                 body = tail;
@@ -1226,10 +1236,19 @@ impl<'a> Pool<'a> {
                 if i.operands().iter().any(|v| slices.contains(v)) {
                     match i {
                         Phi { args, dest, .. }
-                            if args.iter().all(|(pred, _)| pred.index() < bid) =>
+                            if self.checked_index
+                                || args.iter().all(|(pred, _)| pred.index() < bid) =>
                         {
                             slices.insert(*dest);
                         }
+                        Cast {
+                            to: MirTy::NicheRes,
+                            ..
+                        }
+                        | Bin {
+                            ty: MirTy::NicheRes,
+                            ..
+                        } if niche_result && rest.is_empty() => (),
                         ArrayLen { .. } | StrEq { .. } | ClearWord { .. } | Call { .. } => (),
                         HostInvoke { .. }
                             if (launch == Some(i.dest()) && host(i, "process_spawn"))
@@ -1287,6 +1306,39 @@ impl<'a> Pool<'a> {
                         out.push(direct(raw, "rf_child_wait", &[handle]));
                         out.push(direct(*hi, "rf_child_failed", &[raw]));
                     }
+                    HostInvoke { dest, dest_hi: None, layout: 2, args, .. }
+                        if host(i, "from_bytes") && self.sync_output && self.checked_index
+                            && uses[dest.index()] == 1 =>
+                    {
+                        let [data] = args.as_slice() else { return None };
+                        let [Call { dest: opt, target, args: input, dest_hi: None, dest_more },
+                            Unary { dest: test, op: MirUnaryOp::Not, src }] = rest else { return None };
+                        let Some(Terminator::Br { cond, taken, not_taken }) = b.term else { return None };
+                        if !dest_more.is_empty() || input.as_slice() != [*dest] || src != opt
+                            || cond != *test || uses[opt.index()] != 2 || taken == not_taken
+                            || preds[not_taken.index()] != 1 || not_taken.index() <= bid {
+                            return None;
+                        }
+                        result::projects_ok(bodies, *target)?;
+                        let (ptr, len) = if packed.contains(data) {
+                            let ptr = fresh(&mut f.types);
+                            let len = fresh(&mut f.types);
+                            out.push(direct(ptr, "rf_items", &[*data]));
+                            out.push(direct(len, "rf_view_length", &[*data]));
+                            (ptr, len)
+                        } else {
+                            (*data, *bytes.get(data)?)
+                        };
+                        self.process_text = true;
+                        self.files = true;
+                        f.types[opt.index()] = MirTy::I64;
+                        out.push(direct(*opt, "coil_bootstrap_rf_from_bytes", &[ptr, len]));
+                        let invalid = constant(&mut f.types, out, 1);
+                        out.push(Cmp { dest: *test, op: MirCmpOp::Eq, ty: MirTy::I64,
+                            lhs: *opt, rhs: invalid });
+                        ok_texts.insert(not_taken, *opt);
+                        break;
+                    }
                     HostInvoke {
                         dest,
                         dest_hi: None,
@@ -1319,6 +1371,18 @@ impl<'a> Pool<'a> {
                             "coil_bootstrap_rf_from_bytes",
                             &[*data, *bytes.get(data)?],
                         ));
+                    }
+                    Cast { dest, src, kind: MirCastKind::Word, to: MirTy::NicheRes }
+                        if niche_result && self.checked_index && borrowed.contains(src)
+                            && rest.is_empty() && uses[dest.index()] == 1
+                            && matches!(&b.term,Some(Terminator::Return{lo:Some(v),..}) if v==dest) =>
+                    {
+                        // Result payloads must be independent of the closing frame
+                        // and aligned even when the incoming text was a literal.
+                        if !owned.is_empty() || !protected.is_empty() { return None; }
+                        text_returns.insert(*dest);
+                        f.types[dest.index()] = MirTy::I64;
+                        clone_text(&mut f.types, out, *src, *dest);
                     }
                     Cast {
                         dest,
@@ -1676,6 +1740,51 @@ impl<'a> Pool<'a> {
                         body = tail;
                         continue;
                     }
+                    // A string byte view is borrowed. Materialize independent
+                    // backing for a value argument that needs a writable Vec.
+                    Cow { src, dest, unique: true, field: None }
+                        if self.checked_index && bytes.contains_key(src)
+                            && matches!(rest, [GcBarrier { .. }, Call { .. }, ..]) =>
+                    {
+                        let [GcBarrier { object, dest: v, .. }, Call { args, .. }, ..] = rest
+                        else { return None };
+                        if object != dest || uses[dest.index()] != 1 || uses[v.index()] != 1
+                            || !args.contains(v) || !owned.is_empty() {
+                            return None;
+                        }
+                        let slot = views.slot(&mut f.types);
+                        out.push(direct(*v, "coil_bootstrap_rf_copy_bytes", &[slot, *src, bytes[src]]));
+                        packed.insert(*v);
+                        body = &rest[1..];
+                        continue;
+                    }
+                    // A nonexclusive copy pins the backing. Append forks any
+                    // initialized tail, and no mutable FFI borrow is inferred.
+                    Cow { src, dest, unique: false, field: None } if packed.contains(src) => {
+                        let [GcBarrier { object, dest: v, .. }, tail @ ..] = rest else { return None };
+                        if object != dest || uses[dest.index()] != 1 { return None; }
+                        let slot = views.slot(&mut f.types);
+                        out.push(direct(*v, "rf_copy_view", &[slot, *src]));
+                        packed.insert(*v);
+                        body = tail;
+                        continue;
+                    }
+                    Cow { src, dest, unique: true, field: None }
+                        if packed.contains(src) && !fresh_packed.contains(src)
+                            && matches!(rest, [GcBarrier { .. }, next, ..] if !matches!(next, ClearWord { .. })) =>
+                    {
+                        let [GcBarrier { object, dest: v, .. }, tail @ ..] = rest else { return None };
+                        if object != dest || uses[dest.index()] != 1 || !owned.is_empty() { return None; }
+                        let slot = views.slot(&mut f.types);
+                        let ptr = fresh(&mut f.types);
+                        let len = fresh(&mut f.types);
+                        out.push(direct(ptr, "rf_items", &[*src]));
+                        out.push(direct(len, "rf_view_length", &[*src]));
+                        out.push(direct(*v, "coil_bootstrap_rf_copy_bytes", &[slot, ptr, len]));
+                        packed.insert(*v);
+                        body = tail;
+                        continue;
+                    }
                     Cow {
                         src,
                         dest,
@@ -1821,7 +1930,7 @@ impl<'a> Pool<'a> {
                         // Only a fresh result (no packed input or shared caller
                         // backing) with the compiler's unique mutable place.
                         // Keep the view, projecting its data only for the call.
-                        if fresh_packed.remove(src) {
+                        if fresh_packed.remove(src) && matches!(tail, [LoadStatic { .. }, ..]) {
                             let [
                                 LoadStatic { .. },
                                 LoadStatic { .. },
@@ -1849,11 +1958,17 @@ impl<'a> Pool<'a> {
                         if src != value
                             || object != dest
                             || uses[dest.index()] != 1
-                            || uses[src.index()] != 2
+                            || (!packed.contains(src) && uses[src.index()] != 2)
                         {
                             return None;
                         }
-                        if let Some((key, left)) = objects.remove(src) {
+                        if packed.contains(src) {
+                            // The old place is dead. Other value copies have
+                            // their own view and retain their previous prefix.
+                            packed.insert(*v);
+                            let slot = views.slot(&mut f.types);
+                            out.push(direct(*v, "rf_forward", &[slot, *src]));
+                        } else if let Some((key, left)) = objects.remove(src) {
                             if left != 2 || f.params.contains(src) {
                                 return None;
                             }
@@ -1997,11 +2112,13 @@ impl<'a> Pool<'a> {
                         }
                         let slot = views.slot(&mut f.types);
                         let flag = constant(&mut f.types, out, 1);
+                        let next = fresh(&mut f.types);
                         out.push(direct(
-                            *v,
+                            next,
                             "coil_bootstrap_rf_append",
                             &[slot, *array, *value, flag],
                         ));
+                        out.push(direct(*v, "rf_publish", &[next, *array]));
                         packed.insert(*v);
                         body = tail;
                         continue;
@@ -2057,6 +2174,12 @@ impl<'a> Pool<'a> {
                             check_packed.extend(args.iter().map(|(_,v)|*v));
                         }else{
                             arrays.insert(*dest);
+                            // Publish known row ownership before visiting any indexed
+                            // borrow in the loop body. The fixed point still checks
+                            // late backedges and rejects newly discovered escapes.
+                            if args.iter().any(|(_, v)| local.managed.contains(v)) {
+                                local.managed.insert(*dest);
+                            }
                             local.edges.extend(args.iter().map(|(_, v)| (*dest, *v)));
                             check_vectors.extend(args.iter().map(|(_, v)| *v));
                         }
@@ -2731,6 +2854,8 @@ impl<'a> Pool<'a> {
                                 Kind::Stream
                             } else if local.managed.contains(v) {
                                 Kind::Rows
+                            } else if packed.contains(v) {
+                                Kind::Packed
                             } else if arrays.contains(v) {
                                 Kind::Vector
                             } else if bytes.contains_key(v) {
@@ -2795,7 +2920,7 @@ impl<'a> Pool<'a> {
                             // Allow read-only searches. Neither a store nor another
                             // call may capture the borrow in a caller-visible vector.
                             let callee = &bodies.iter().find(|w| w.entry == Some(*target))?.mir;
-                            if callee.ret_ty != Some(MirTy::Bool)
+                            if !reads_only(callee, &kinds) && (callee.ret_ty != Some(MirTy::Bool)
                                 || !callee.blocks.iter().flat_map(|b| &b.insts).all(|i| {
                                     matches!(
                                         i,
@@ -2808,7 +2933,7 @@ impl<'a> Pool<'a> {
                                             | Bin { .. }
                                             | Unary { .. }
                                     )
-                                })
+                                }))
                             {
                                 return None;
                             }
@@ -2847,6 +2972,7 @@ impl<'a> Pool<'a> {
                             && !matches!(
                                 returned,
                                 Kind::Word
+                                    | Kind::TextResult
                                     | Kind::TextPair
                                     | Kind::IndependentRows
                                     | Kind::Owned
@@ -2870,7 +2996,15 @@ impl<'a> Pool<'a> {
                                     && uses[dest.index()] == 2 =>
                             {
                                 let next = channel::success(rest, b.term.as_ref()?, *dest, &preds)?;
-                                ok_texts.insert(next, *dest);
+                                if niche_result && direct_returns.get(&next) == Some(dest) {
+                                    // Only the success arm is representation-compatible.
+                                    // The file error stays opaque and must be remapped.
+                                    let Some(Terminator::Br { taken, .. }) = b.term else { return None };
+                                    if taken == next || next.index() <= bid { return None; }
+                                    text_returns.insert(*dest);
+                                } else {
+                                    ok_texts.insert(next, *dest);
+                                }
                                 f.types[dest.index()] = MirTy::I64;
                             }
                             Kind::ByteResult
@@ -3023,8 +3157,10 @@ impl<'a> Pool<'a> {
                                 text_returns.insert(*dest);
                                 forwards_text_result = true;
                             }
+                            // TextResult owns either payload independently. Consumed
+                            // temporary arguments stay watched until the call returns.
                             Kind::VectorResult | Kind::TextResult
-                                if consumed.is_empty()
+                                if (consumed.is_empty() || returned == Kind::TextResult)
                                     && self.checked_index
                                     && f.types[dest.index()] == MirTy::NicheRes =>
                             {
@@ -3079,6 +3215,10 @@ impl<'a> Pool<'a> {
                                 }
                                 if uses[dest.index()] == 2 {
                                     discard_errors.insert(*taken, *dest);
+                                } else if niche_result && returned == Kind::TextResult
+                                    && direct_returns.get(taken) == Some(dest) && taken.index() > bid {
+                                    // The error arm of ? returns the tagged allocation intact.
+                                    err_returns.insert(*dest);
                                 } else {
                                     err_texts.insert(*taken, *dest);
                                 }
@@ -3091,7 +3231,9 @@ impl<'a> Pool<'a> {
                             }
                             Kind::Packed if consumed.is_empty() => {
                                 packed.insert(*dest);
-                                fresh_packed.insert(*dest);
+                                if !args.iter().any(|v| packed.contains(v)) {
+                                        fresh_packed.insert(*dest);
+                                    }
                             }
                             Kind::Vector if consumed.is_empty() => {
                                 arrays.insert(*dest);
@@ -3135,7 +3277,10 @@ impl<'a> Pool<'a> {
                         }
                         if let Call { args: actual, .. } = &mut call {
                             for a in actual.iter_mut() {
-                                if unique.contains(a) {
+                                // MIR passes a packed place directly when its
+                                // owner is unique. A preceding Cow already
+                                // detached any value copy from the source.
+                                if unique.contains(a) || packed.contains(a) {
                                     let place = fresh(&mut f.types);
                                     out.push(direct(
                                         place,
@@ -3408,11 +3553,25 @@ impl<'a> Pool<'a> {
                     } if args.iter().any(|(_, v)| borrowed.contains(v)) => {
                         check_text.extend(args.iter().map(|(_, v)| *v));
                         borrowed.insert(*dest);
-                        out.push(Phi {
-                            dest: *dest,
-                            ty: MirTy::I64,
-                            args: args.clone(),
-                        });
+                        let snapshot = (niche_result || returns_element || slices.contains(dest)) && self.checked_index
+                            && args.iter().any(|(pred, _)| pred.index() >= bid);
+                        let raw = if snapshot { fresh(&mut f.types) } else { *dest };
+                        out.push(Phi { dest: raw, ty: MirTy::I64, args: args.clone() });
+                        if snapshot {
+                            snapshots.insert(*dest);
+                            slices.insert(*dest);
+                            // Stage all new owners before releasing any previous
+                            // iteration. A later failed copy drains staged values too.
+                            let staged = views.watch_slot(&mut f.types);
+                            let current = views.watch_slot(&mut f.types);
+                            let copy = fresh(&mut f.types);
+                            clone_text(&mut f.types, &mut captures, raw, copy);
+                            captures.push(direct(fresh(&mut f.types),
+                                "coil_bootstrap_rf_replace", &[staged, copy]));
+                            commits.push(direct(*dest, "coil_bootstrap_rf_move_text", &[staged]));
+                            commits.push(direct(fresh(&mut f.types),
+                                "coil_bootstrap_rf_replace", &[current, *dest]));
+                        }
                     }
                     HostInvoke { dest, args, .. } if host(i, "to_bytes") => {
                         let [s] = args.as_slice() else { return None };
@@ -3678,13 +3837,12 @@ impl<'a> Pool<'a> {
                     out.push(direct(result, "coil_bootstrap_rf_move_text", &[*slot]));
                     *v = result;
                     Kind::Owned
-                } else if projections.contains(v) {
-                    let zero = constant(&mut f.types, out, 0);
-                    let end = constant(&mut f.types, out, i64::MAX);
-                    let tmp = fresh(&mut f.types);
-                    out.push(direct(tmp, "coil_bootstrap_rf_slice", &[*v, zero, end]));
+                } else if projections.contains(v)
+                    || (returns_element && slices.contains(v) && borrowed.contains(v))
+                {
+                    let source = *v;
                     *v = fresh(&mut f.types);
-                    out.push(direct(*v, "rf_require", &[tmp]));
+                    clone_text(&mut f.types, out, source, *v);
                     Kind::Owned
                 } else if slices.contains(v) {
                     return None;
@@ -3721,12 +3879,9 @@ impl<'a> Pool<'a> {
                 } else if (slicing || returns_element || replacement.is_some())
                     && borrowed.contains(v)
                 {
-                    let zero = constant(&mut f.types, out, 0);
-                    let end = constant(&mut f.types, out, i64::MAX);
-                    let tmp = fresh(&mut f.types);
-                    out.push(direct(tmp, "coil_bootstrap_rf_slice", &[*v, zero, end]));
+                    let source = *v;
                     *v = fresh(&mut f.types);
-                    out.push(direct(*v, "rf_require", &[tmp]));
+                    clone_text(&mut f.types, out, source, *v);
                     Kind::Owned
                 } else if pair_result {
                     Kind::Pair
@@ -3783,7 +3938,9 @@ impl<'a> Pool<'a> {
         if !merged.is_empty()
             || !edge_owners.is_empty()
             || !copy_literal.is_empty()
-            || !slices.is_disjoint(&carried)
+            || carried
+                .iter()
+                .any(|(dest, v)| slices.contains(v) && !snapshots.contains(dest))
             || !slice_ok.is_empty()
             || !pairs.is_empty()
             || !unpack.is_empty()
@@ -3865,12 +4022,9 @@ impl<'a> Pool<'a> {
                     return None;
                 };
                 let out = &mut b.insts;
-                let zero = constant(&mut f.types, out, 0);
-                let end = constant(&mut f.types, out, i64::MAX);
-                let tmp = fresh(&mut f.types);
-                out.push(direct(tmp, "coil_bootstrap_rf_slice", &[*v, zero, end]));
+                let source = *v;
                 *v = fresh(&mut f.types);
-                out.push(direct(*v, "rf_require", &[tmp]));
+                clone_text(&mut f.types, out, source, *v);
             }
         }
         self.failure = format!("{}: invalid result frame", f.name);
@@ -4046,6 +4200,14 @@ pub(super) fn helpers(
         ),
         ("rf_adopt", &["coil_bootstrap_system_alloc", "rf_exit"]),
         (
+            "rf_copy_bytes",
+            &[
+                "coil_bootstrap_rf_byte_view",
+                "memcpy",
+                "coil_bootstrap_rf_assign",
+            ],
+        ),
+        (
             "rf_byte_view",
             &[
                 "coil_bootstrap_rf_assign",
@@ -4171,6 +4333,60 @@ fn empty_view(target: Label, bodies: &[NativeBody]) -> bool {
         && bodies
             .iter()
             .any(|inner| inner.entry == Some(*target) && empty_vector(&inner.mir))
+}
+
+// Follow aliases of each vector argument through joins. A text borrow may
+// accompany these arguments only if the callee cannot store into them,
+// publish them to its caller or pass an alias to another helper.
+fn reads_only(f: &MirFunc, kinds: &[Kind]) -> bool {
+    let mut inputs: BTreeSet<_> = f
+        .params
+        .iter()
+        .zip(kinds)
+        .filter_map(|(v, kind)| matches!(kind, Kind::Vector | Kind::Rows).then_some(*v))
+        .collect();
+    if inputs.is_empty() || kinds.len() != f.params.len() {
+        return false;
+    }
+    loop {
+        let count = inputs.len();
+        for b in &f.blocks {
+            for i in &b.insts {
+                if !i.operands().iter().any(|v| inputs.contains(v)) {
+                    continue;
+                }
+                match i {
+                    Phi {
+                        dest,
+                        ty: MirTy::HeapRef,
+                        ..
+                    } => {
+                        inputs.insert(*dest);
+                    }
+                    ArrayLen { array, .. } | Index { array, .. } if inputs.contains(array) => (),
+                    KeepAlive { .. } | ClearWord { .. } => (),
+                    _ => return false,
+                }
+            }
+            if b.term
+                .as_ref()
+                .is_none_or(|t| t.uses().any(|v| inputs.contains(&v)))
+            {
+                return false;
+            }
+        }
+        if inputs.len() == count {
+            return true;
+        }
+    }
+}
+
+fn clone_text(types: &mut Vec<MirTy>, out: &mut Vec<MirInst>, src: ValueId, dest: ValueId) {
+    let zero = constant(types, out, 0);
+    let end = constant(types, out, i64::MAX);
+    let tmp = fresh(types);
+    out.push(direct(tmp, "coil_bootstrap_rf_slice", &[src, zero, end]));
+    out.push(direct(dest, "rf_require", &[tmp]));
 }
 
 // The word emitter's existing record primitive allocates aligned stack slots.

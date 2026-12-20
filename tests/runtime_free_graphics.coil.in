@@ -1,10 +1,11 @@
-use sdl3::sys::{SDL_Init, SDL_GetVersion, SDL_Quit, SDL_GetBasePath, read_mem};
+use sdl3::sys::{SDL_Init, SDL_GetVersion, SDL_Quit, SDL_GetBasePath, read_mem, c_string};
 use vk::sys::vkEnumerateInstanceVersion;
 use env::exit;
 
 use sdl3::app::Sdl;
 
 fn main() {
+    if c_string(0) != "" || c_string(SDL_GetBasePath()).len() < 2 { exit(28); }
     let empty = read_mem(0, 4);
     if empty.len() != 0 { exit(26); }
     // Linux SDL base paths are absolute. Read the first byte through SDL_memcpy.

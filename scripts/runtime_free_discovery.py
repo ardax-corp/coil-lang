@@ -1,0 +1,115 @@
+"""Linux GNU x64. Build and run Spool's discovery, manifest read and run_in.
+
+Usage: python3 scripts/runtime_free_discovery.py BUILD SPOOL_SOURCE DEPS HOSTED_SPOOL
+DEPS contains pinned git checkouts. The child build uses hosted Spool and sh.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from runtime_free_smoke import audit
+from runtime_free_spool import SPOOL
+
+HOST = "x86_64-unknown-linux-gnu"
+REV = "3b19c4041f6878cba18a96b9eea3d4ea518e594e"
+PINS = {
+    "cli": "b1f3e28841c0638cbce72f1c7a1d7f71630bbb20",
+    "deflate": "af98427aa6044ce39666ced7f53d627838b6772b",
+    "gzip": "17b75a04e78ab627f2552b323ab84aaeeeea3944",
+    "http": "aa2ead6d2fd3e827f5346ed3a4f2d6b95f78db2a",
+    "json": "08aaef4ced0cbc74105e1ec6a371a670e95cb56c",
+    "stdlib": "597d093c9d316048b9e3587e828ef391006555b1",
+    "tls": "ed7b96c76730b504c04588e77ab0d32670345359",
+    "toml": "ab540479e25b092e5b90ae66a174946e6c7836c4",
+    "tui": "f56a1ab057717d0abac9c125e296911dc2ac61f2",
+}
+
+
+def check(path, expected):
+    def git(*args):
+        return subprocess.check_output(["git", "-C", path, *args], text=True).strip()
+    assert git("rev-parse", "HEAD") == expected and not git("status", "--porcelain"), path
+
+
+def gate(base, build, spool, deps, hosted):
+    assert f"host: {HOST}" in subprocess.check_output(["rustc", "-vV"], text=True)
+    assert hashlib.sha256(hosted.read_bytes()).hexdigest() == SPOOL[HOST]
+    check(spool, REV)
+    roots = ["--root", spool / "src"]
+    for name, revision in PINS.items():
+        check(deps / name, revision)
+        roots.extend(["--root", deps / name / "src"])
+    # Keep the exact bodies from the pinned executable entry. These two
+    # private helpers have no importable library module.
+    original = (spool / "spool.coil").read_text()
+    functions = []
+    for name in ("current_dir", "find_project"):
+        start = original.index(f"fn {name}()")
+        functions.append(original[start:original.index("\n}", start) + 2])
+    src = base / "main.coil"
+    template = Path("tests/runtime_free_discovery.coil.in").read_text()
+    src.write_text(template.replace("// SPOOL_PROJECT_HELPERS", "\n".join(functions)))
+    cli = build / "coil"
+    common = [cli, "package", *roots, "--no-build-cache", "--allow-env", "--allow-exit",
+              "--allow-read", "--allow-exec", "--allow-write", "--allow-dload", "tls",
+              "--dload-trusted", "tls", "--allow-net", src]
+    for strict in (False, True):
+        launcher = base / ("strict" if strict else "normal")
+        archive = base / "missing.a" if strict else build / "libcoil.a"
+        subprocess.run([*common, *(["--runtime-free"] if strict else []), "-o", launcher],
+                       check=True, env=dict(os.environ, COIL_RT_LIB=str(archive)))
+        if strict:
+            audit(launcher, threaded=False)
+        exercise(launcher, cli, hosted, deps / "stdlib", base / (launcher.name + " tree π"))
+
+
+def exercise(launcher, cli, hosted, stdlib, tree):
+    import shutil
+    shutil.copytree("scripts/fixtures/runtime_free_spool", tree)
+    shutil.copytree(stdlib / "src", tree / "stdlib/src")
+    shutil.copyfile(stdlib / "coil.toml", tree / "stdlib/coil.toml")
+    outer = tree / "coil.toml"
+    outer.write_text('[package]\nname="decoy"\nversion="1.0.0"\n')
+    root = tree / "app"
+    cwd = root / "nested space" / "test π"
+    cwd.mkdir(parents=True)
+    home = tree / "home"
+    home.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("COIL", "SPOOL"))}
+    env.update(HOME=str(home), COIL_HOME=str(home / ".coil"), XDG_CACHE_HOME=str(home / "cache"),
+               SPOOL_IGNORE_SCRIPTS="1", COIL=str(cli), COIL_RT_LIB=str(cli.parent / "libcoil.a"))
+
+    def child(*args, status=0, **extra):
+        result = subprocess.run([launcher, *args], env={**env, **extra}, cwd=cwd,
+                                timeout=180, capture_output=True)
+        assert result.returncode == status, result
+        return result.stdout
+
+    args = ["a b", "π🍎", "$HOME", "; echo bad", "*.coil", "", '"quotes"']
+    report = "import json,os,sys;print(json.dumps([os.getcwd(),sys.argv[1:]]))"
+    for expected, override in [(root, {}), (tree, {"SPOOL_PROJECT": str(tree)})]:
+        assert json.loads(child(sys.executable, "-c", report, *args, **override)) == [str(expected), args]
+    output = tree / "nested result π"
+    child(hosted, "install")
+    child(hosted, "build", "--native", "-o", output)
+    assert subprocess.check_output([output, "--version"], env={}, timeout=15) == b"label: 0.1.0\n"
+    assert not (tree / ".spool").exists()
+    manifest = root / "coil.toml"
+    for bad in (b"", b"\xff"):
+        manifest.write_bytes(bad)
+        child("/bin/true", status=73)
+    outer.unlink()
+    manifest.unlink()
+    child("/bin/true", status=71)
+    print(launcher.name, "discovery, literal argv, manifest errors and hosted child build passed")
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("checks require assertions")
+    with tempfile.TemporaryDirectory() as tmp:
+        gate(Path(tmp), *(Path(p).resolve() for p in sys.argv[1:]))

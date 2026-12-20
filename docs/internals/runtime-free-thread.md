@@ -558,3 +558,21 @@ be observed. ProcessError payloads, multiple outstanding handles, deferred
 reaping, pipes and process configuration are outside this profile. The
 compiler checks the registered release body and requires the immediate
 wait before accepting a child. No Windows or Darwin process path is enabled.
+
+### Text and packed vector ownership
+
+The sequential profile can stage owned text on loop edges before replacing
+the old values, including swaps. It recognizes the checked success projection
+of a text result into an optional string. Invalid UTF-8 takes the absent
+branch. Interior NUL is still outside this profile and exits with status 65.
+Borrowed string bytes are copied before passing them as a writable vector.
+Append through a mutable place publishes the new prefix to its caller.
+A separate value copy retains the old prefix even when the append grows
+the backing allocation.
+
+On Linux GNU x64, run `python3 scripts/runtime_free_discovery.py BUILD
+SPOOL_SOURCE DEPS HOSTED_SPOOL` with the revisions pinned in the script.
+The test runs pinned project discovery, manifest reading and child launch
+from a nested directory under an outer decoy project. It uses Spool's
+existing sh helper and a hosted Spool executable for the child build.
+Only the strict launcher is checked for runtime independence.

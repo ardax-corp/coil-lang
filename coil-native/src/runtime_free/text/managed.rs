@@ -50,7 +50,7 @@ pub(super) fn constructor(
         || !elems.is_empty()
         || !returns(b, *obj)
         || registry.has_drop(*type_id)
-        || !(2..=common::PACKED_KIND_WORDS).contains(&(*nfields as usize))
+        || !(1..=common::PACKED_KIND_WORDS).contains(&(*nfields as usize))
     {
         return None;
     }
@@ -116,7 +116,8 @@ pub(super) fn constructor(
     }
     if !values.is_empty()
         || result.len() != *nfields as usize
-        || !result.iter().any(|x| matches!(x, Field::Input(_)))
+        || !(params.is_empty() && result.iter().all(|x| matches!(x, Field::Scalar(_)))
+            || result.len() >= 2 && result.iter().any(|x| matches!(x, Field::Input(_))))
         || common::pack_word_kinds(result.iter().map(|x| {
             if matches!(x, Field::Scalar(_)) {
                 common::WORD_SCALAR
