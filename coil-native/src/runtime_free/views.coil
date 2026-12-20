@@ -49,6 +49,21 @@ fn rf_assign(int slot, int block, int len) -> int {
     return slot;
 }
 
+// Reserve packed capacity only on a fresh view. As in vec_reserve,
+// nonpositive extra capacity is a no-op. The release ABI counts words.
+fn rf_byte_view(int slot, int n) -> int {
+    if n <= 0 { return coil_bootstrap_rf_assign(slot, 0, 0); }
+    if n > 9223372036854775768 { return rf_exit(1); }
+    let words = wrapping_add(n, 7) >> 3;
+    let block = coil_bootstrap_system_alloc(wrapping_add(32, words << 3));
+    if block == 0 { return rf_exit(1); }
+    store64(block, 0);
+    store64(wrapping_add(block, 8), 0);
+    store64(wrapping_add(block, 16), words);
+    store64(wrapping_add(block, 24), 0);
+    return coil_bootstrap_rf_assign(slot, block, 0);
+}
+
 // Both layouts use the same aligned block and word capacity. Packed
 // views have no string chain. Their initialized length counts bytes.
 fn rf_append(int slot, int view, int text, int packed) -> int {

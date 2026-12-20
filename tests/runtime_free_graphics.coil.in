@@ -1,8 +1,26 @@
-use sdl3::sys::{SDL_Init, SDL_GetVersion, SDL_Quit};
+use sdl3::sys::{SDL_Init, SDL_GetVersion, SDL_Quit, SDL_GetBasePath, read_mem};
 use vk::sys::vkEnumerateInstanceVersion;
 use env::exit;
 
+use sdl3::app::Sdl;
+
 fn main() {
+    let empty = read_mem(0, 4);
+    if empty.len() != 0 { exit(26); }
+    // Linux SDL base paths are absolute. Read the first byte through SDL_memcpy.
+    let data = read_mem(SDL_GetBasePath(), 1);
+    if data.len() != 1 || data[0] as int != 47 { exit(27); }
+    match Sdl::init_subsystem(0) {
+        Result::Ok(_) => {},
+        Result::Err(_) => exit(23),
+    }
+    Sdl::quit_subsystem(0);
+    match Sdl::check(false, "test") {
+        Result::Ok(_) => exit(24),
+        Result::Err(msg) => {
+            if msg.len() < 6 { exit(25); }
+        },
+    }
     if SDL_Init(0) {
         let version: Vec<int> = [0];
         let code = vkEnumerateInstanceVersion(version);

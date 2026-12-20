@@ -276,6 +276,61 @@ int64_t rf_items(int64_t id) {
     const View *v = view(id);
     return v->block ? v->block + 32 : (intptr_t)arguments;
 }
+// Empty mutable slices get separate, non-dangling call-local storage.
+int64_t rf_writable(int64_t id, int64_t scratch) {
+    return view(id)->length ? rf_items(id) : scratch;
+}
+int64_t rf_view_byte(int64_t id, int64_t i, int64_t message) {
+    if ((uint64_t)i >= view(id)->length) return rf_report_panic(message);
+    return ((const uint8_t *)(intptr_t)rf_items(id))[i];
+}
+#ifdef RF_CHILD
+#include <spawn.h>
+#include <sys/wait.h>
+extern char **environ;
+// Only default inherited streams, environment and directory. argv is a
+// separate null-terminated snapshot. No command line or shell is involved.
+int64_t rf_child_start(int64_t name, int64_t args, int64_t env, int64_t removed,
+                       int64_t dir, int64_t flags) {
+    if (flags || rf_view_length(env) || rf_view_length(removed) ||
+        *(const char *)(intptr_t)dir) return 1;
+    size_t n = rf_view_length(args);
+    if (n > SIZE_MAX / sizeof(char *) - 2) return 1;
+    char **argv = malloc((n+2)*sizeof *argv);
+    if (!argv) return 1;
+    argv[0] = (char *)(intptr_t)name;
+    if (n) memcpy(argv+1, (void *)(intptr_t)rf_items(args), n*sizeof *argv);
+    argv[n+1] = NULL;
+    pid_t child;
+    posix_spawnattr_t attr;
+    int err = posix_spawnattr_init(&attr);
+    if (!err) {
+        // Rust's Unix Command restores the default SIGPIPE disposition.
+        sigset_t defaults;
+        sigemptyset(&defaults);
+        sigaddset(&defaults, SIGPIPE);
+        err = posix_spawnattr_setsigdefault(&attr, &defaults);
+        if (!err) err = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+        if (!err) err = posix_spawnp(&child, argv[0], NULL, &attr, argv, environ);
+        posix_spawnattr_destroy(&attr);
+    }
+    free(argv);
+    return err ? 1 : (int64_t)child * 2;
+}
+// A successful start has exactly one immediate wait. Reaping also releases
+// the native resource. The odd start result is never passed to waitpid.
+int64_t rf_child_wait(int64_t handle) {
+    if (handle <= 0 || (handle & 1)) return -1;
+    int status;
+    pid_t got;
+    do { got = waitpid((pid_t)(handle / 2), &status, 0); } while (got < 0 && errno == EINTR);
+    if (got < 0) return -1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return -1;
+}
+int64_t rf_child_failed(int64_t code) { return code < 0; }
+#endif
 int64_t rf_arg(int64_t id, int64_t i) {
     if ((uint64_t)i >= view(id)->length) rf_exit(1);
     return (intptr_t)((char **)(intptr_t)rf_items(id))[i];
@@ -418,6 +473,25 @@ static int64_t variable(const char *name) {
     }
     return copy_process_text(value);
 }
+// Match the hosted C-string boundary, copying before the next call.
+// A null pointer cannot be used as a strict, non-null text value.
+int64_t rf_copy_cstr(int64_t ptr) {
+    const char *path=(const char *)(intptr_t)ptr;
+    if (!path) return 0;
+    size_t len = strlen(path);
+    char *buf = len <= (SIZE_MAX-1)/3 ? malloc(3*len+1) : NULL;
+    if (!buf) return 0;
+    char *out = buf;
+    for (const unsigned char *p = (const unsigned char *)path; *p;) {
+        int n = utf8_prefix(p);
+        if (n < 0) { memcpy(out, "\xef\xbf\xbd", 3); out += 3; p -= n; }
+        else { memcpy(out, p, n); out += n; p += n; }
+    }
+    *out = 0;
+    int64_t result = copy_process_text(buf);
+    free(buf);
+    return result;
+}
 static int64_t process_text(void *unused) {
     (void)unused;
     char *path;
@@ -429,18 +503,7 @@ static int64_t process_text(void *unused) {
         free(path);
         if (err != ERANGE || cap > SIZE_MAX/2) return 1;
     }
-    size_t len = strlen(path);
-    char *buf = len <= (SIZE_MAX-1)/3 ? malloc(3*len+1) : NULL;
-    if (!buf) { free(path); return 0; }
-    char *out = buf;
-    for (const unsigned char *p = (const unsigned char *)path; *p;) {
-        int n = utf8_prefix(p);
-        if (n < 0) { memcpy(out, "\xef\xbf\xbd", 3); out += 3; p -= n; }
-        else { memcpy(out, p, n); out += n; p += n; }
-    }
-    *out = 0;
-    int64_t result = copy_process_text(buf);
-    free(buf);
+    int64_t result = rf_copy_cstr((intptr_t)path);
     free(path);
     return result;
 }

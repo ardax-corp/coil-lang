@@ -1,0 +1,25 @@
+use env::{exit, args};
+
+fn fill(int n) -> Vec<byte> {
+    let b: Vec<byte> = Vec::with_capacity(n);
+    let i = 0;
+    while i < 80 {
+        b.push(i as byte);
+        i += 1;
+    }
+    return b;
+}
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    let b = fill(a[1].len() - 1);
+    if b.len() != 80 || b[79] as int != 79 {
+        exit(5);
+    }
+    if b[a[2].len()] as int != a[2].len() {
+        exit(6);
+    }
+}

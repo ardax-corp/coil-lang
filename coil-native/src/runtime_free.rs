@@ -445,6 +445,7 @@ fn check_worker(worker: &MirFunc) -> Result<(), String> {
 
 #[derive(Default)]
 pub struct Startup {
+    pub allow_children: bool,
     pub buffers: buffers::Buffers,
     pub channels: BTreeSet<u32>,
     pub debug: common::ProgramDebug,
@@ -462,6 +463,7 @@ pub struct Startup {
 }
 
 pub struct PackageObject {
+    pub children: bool,
     pub bytes: Vec<u8>,
     pub workers: usize,
     pub literals: Vec<String>,
@@ -611,6 +613,7 @@ pub fn object(
         literals: pool.values,
         retry_output: pool.retry_output,
         process_text: pool.process_text,
+        children: pool.children,
         metadata: pool.metadata,
         mkdir: pool.mkdir,
         files: pool.files,

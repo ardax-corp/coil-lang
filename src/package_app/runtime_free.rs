@@ -58,6 +58,7 @@ pub(super) fn package(
     }
     let mut startup = coil_native::runtime_free::Startup {
         debug: debug.clone(),
+        allow_children: target.triple == "x86_64-unknown-linux-gnu" && pipeline.host_grants().allow_exec,
         layouts: program.struct_layouts.clone(),
         ..Default::default()
     };
@@ -321,6 +322,7 @@ pub(super) fn package(
         literals,
         retry_output,
         process_text,
+        children,
         metadata,
         mkdir,
         files,
@@ -354,6 +356,9 @@ pub(super) fn package(
     }
     if metadata {
         adapter.push_str("#define RF_METADATA 1\n");
+    }
+    if children {
+        adapter.push_str("#define RF_CHILD 1\n");
     }
     if process_text {
         adapter.push_str("#define RF_PROCESS 1\n");

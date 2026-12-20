@@ -1,0 +1,29 @@
+use process::Command;
+use env::{args, exit};
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    let v: Vec<string> = Vec::new();
+    let i = 2;
+    while i < a.len() {
+        v.push(a[i]);
+        i += 1;
+    }
+    let c = Command::new(a[1]);
+    c.args(v);
+    let child = match c.spawn() {
+        Result::Ok(x) => x,
+        Result::Err(_) => {
+            exit(71);
+            return;
+        },
+    };
+    let code = match child.wait() {
+        Result::Ok(x) => x,
+        Result::Err(_) => 72,
+    };
+    exit(code);
+}

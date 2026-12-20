@@ -521,3 +521,40 @@ field and inspect the length. Failure before publication drops the
 unpublished copy and unwinds the active views through controlled exit.
 Cyclic construction sites, user destructors, other field mutation,
 aliases of vector fields and escaping records are rejected.
+
+### Packed byte views and direct text errors
+
+Sequential strict programs can construct a fresh byte vector with
+`Vec::with_capacity`, append bytes, merge views and return a view from a
+helper. A nonpositive reservation is empty. Sizes that cannot fit the
+private aligned block and allocation failures trigger controlled exit.
+Initialized length counts bytes, capacity counts backing words. A checked
+read reports the failing source location and drains the active views.
+A fresh, uniquely mutable view can supply a typed byte pointer for the
+duration of a native call. Empty views use a private stack slot.
+
+When an indexed string from a managed vector is selected across a forward
+branch, the frame can retain a snapshot of its backing. The resulting
+borrow has the same restrictions on escaping and loop edges as a slice.
+
+A Unix sequential call can copy a non-null C string result before the next
+call. The copy uses the existing lossy UTF-8 conversion. A null return is
+unsupported and exits with status 1. A unit result with a directly
+constructed text error can transfer its owner through a tail call.
+Ignoring the error still releases its backing.
+
+### Synchronous child processes
+
+On Linux x86-64 GNU with `--allow-exec`, the sequential profile accepts
+default inherited streams, environment and directory for a direct
+`Command::spawn` immediately followed by one `Child::wait`. This also
+supports the prelude's `status` and `exec` forwarding paths. Arguments
+remain individual strings. The adapter uses glibc posix_spawnp and waitpid.
+The sole pid is consumed by reaping, including a retry on EINTR. A signal
+maps to 128 plus its number. A failed start skips the wait.
+
+Only the success code and the distinction between success and failure can
+be observed. ProcessError payloads, multiple outstanding handles, deferred
+reaping, pipes and process configuration are outside this profile. The
+compiler checks the registered release body and requires the immediate
+wait before accepting a child. No Windows or Darwin process path is enabled.

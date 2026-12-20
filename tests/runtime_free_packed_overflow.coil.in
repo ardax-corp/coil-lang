@@ -1,0 +1,5 @@
+use env::exit;
+fn main(){
+ let b:Vec<byte> = Vec::with_capacity(9223372036854775807);
+ if b.len()!=0 {exit(9);}
+}

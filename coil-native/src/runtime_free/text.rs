@@ -2,6 +2,7 @@
 //! A join transfers exactly one allocation to its unique success edge.
 use super::*;
 mod channel;
+mod child;
 mod file;
 mod managed;
 mod read;
@@ -30,6 +31,7 @@ pub(super) enum Kind {
     TextPair,
     FallibleScalar,
     OptionalRecord,
+    OptionalText,
     Record(u32),
     Exclusive(u32),
     Presence,
@@ -37,8 +39,11 @@ pub(super) enum Kind {
     Writer,
     Reader,
     ByteResult,
+    Packed,
     FileText,
     IoStatus,
+    Child,
+    ExitCode,
 }
 pub(super) struct Pool<'a> {
     startup: &'a Startup,
@@ -46,6 +51,7 @@ pub(super) struct Pool<'a> {
     pub checked_index: bool,
     pub sync_output: bool,
     pub retry_output: bool,
+    pub children: bool,
     pub process_text: bool,
     pub metadata: bool,
     pub mkdir: bool,
@@ -109,6 +115,7 @@ impl<'a> Pool<'a> {
             checked_index: false,
             sync_output: false,
             retry_output: false,
+            children: false,
             process_text: false,
             metadata: false,
             mkdir: false,
@@ -327,6 +334,18 @@ impl<'a> Pool<'a> {
         {
             return None;
         }
+        let can_start = self.checked_index && self.startup.allow_children;
+        let mut launch = None;
+        if can_start
+            && helper
+            && f.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| host(i, "process_spawn"))
+        {
+            self.failure = format!("{}: unsupported child owner or release", f.name);
+            launch = Some(child::start(f, &self.startup.registry, bodies)?);
+        }
         result::simplify_process_options(f, bodies);
         let mut views = Views::default();
         let mut channel_calls = BTreeSet::new();
@@ -372,7 +391,15 @@ impl<'a> Pool<'a> {
                 preds[t.index()] += 1;
             }
         }
-        let pair_result = helper && f.ret_ty == Some(MirTy::NicheOpt);
+        // A single tail call can transfer the validated private result ABI
+        // unchanged. Only accept it after the callee proves that ABI below.
+        let tail_optional = helper
+            && f.ret_ty == Some(MirTy::NicheOpt)
+            && f.blocks.len() == 1
+            && matches!(f.blocks[0].insts.last(),Some(Call{dest,..}) if returns(&f.blocks[0],*dest) && uses[dest.index()]==1);
+        let mut tail_transfer = false;
+        let mut text_payloads = BTreeSet::new();
+        let pair_result = helper && !tail_optional && f.ret_ty == Some(MirTy::NicheOpt);
         let text_pair = if pair_result {
             self.failure = format!("{}: unsupported optional payload or ownership", f.name);
             pairs::returns(f, &self.startup.registry, &uses)?
@@ -572,7 +599,7 @@ impl<'a> Pool<'a> {
             }
         }
         let mut pairs = BTreeMap::new();
-        let mut unpack = BTreeMap::new();
+        let mut unpack = BTreeMap::<BlockId, (ValueId, [ValueId; 2])>::new();
         let mut fields = BTreeMap::new();
         // Only the compiler's checked-index edge may report a bounds error.
         // Require its sole predecessor to test the actual sentinel.
@@ -703,6 +730,10 @@ impl<'a> Pool<'a> {
         let mut exclusive = BTreeSet::new();
         let mut projections = BTreeSet::new();
         let mut bytes = BTreeMap::new();
+        let mut packed = BTreeSet::new();
+        let mut check_packed = BTreeSet::new();
+        let mut fresh_packed = BTreeSet::new();
+        let mut writable = BTreeSet::new();
         for (v, kind) in f.params.clone().into_iter().zip(params) {
             match (kind, f.types[v.index()]) {
                 (Kind::Record(key) | Kind::Exclusive(key), MirTy::HeapRef) => {
@@ -757,8 +788,29 @@ impl<'a> Pool<'a> {
         }
 
         let mut errors = BTreeMap::new();
+        let mut ignored = BTreeMap::new();
+        let casts: BTreeMap<_, _> = f
+            .blocks
+            .iter()
+            .filter_map(|b| match b.insts.first() {
+                Some(Cast {
+                    src,
+                    to: MirTy::HeapRef,
+                    ..
+                }) => Some((b.id, *src)),
+                _ => None,
+            })
+            .collect();
         let mut error_words = BTreeSet::new();
         let mut forwarded = BTreeSet::new();
+        let mut processes = if can_start {
+            child::plan(f, bodies, &preds, &uses)?
+        } else {
+            child::Plan::default()
+        };
+        let mut tail_errors = BTreeMap::new();
+        let mut process_returns = BTreeMap::new();
+        let mut scalar_success = BTreeMap::new();
         let mut io_returns = BTreeMap::new();
         let mut owning_errors = false;
         let mut borrowed_errors = Vec::new();
@@ -767,9 +819,37 @@ impl<'a> Pool<'a> {
         for (bid, b) in f.blocks.iter_mut().enumerate() {
             let old = std::mem::take(&mut b.insts);
             let mut body = &old[..];
+            if let Some((v, h)) = processes.failures.remove(&b.id) {
+                body = &[];
+                b.insts.push(Const {
+                    dest: v,
+                    c: MirConst::I64(-1),
+                });
+                b.insts.push(Const {
+                    dest: h,
+                    c: MirConst::I64(1),
+                });
+                process_returns.insert(v, h);
+            }
+            if let Some((dst, raw)) = scalar_success.remove(&b.id) {
+                if matches!(old.first(), Some(Phi { .. })) {
+                    return None;
+                }
+                b.insts.push(cleanup::copy(dst, raw));
+            }
             let out = &mut b.insts;
             let mut owned = BTreeSet::new();
             let mut protected = vec![];
+            if let Some(raw) = ignored.remove(&b.id) {
+                if matches!(body.first(), Some(Phi { .. })) {
+                    return None;
+                }
+                out.push(direct(
+                    fresh(&mut f.types),
+                    "coil_bootstrap_rf_drop",
+                    &[raw],
+                ));
+            }
             if let Some(value) = discard_errors.remove(&b.id) {
                 // Even an ignored string error carries an allocation. Drop it
                 // only on the error edge, before any early return or next call.
@@ -1047,7 +1127,13 @@ impl<'a> Pool<'a> {
                 if id != *src {
                     return None;
                 }
-                fields.insert(*dest, (words, uses[dest.index()]));
+                if text_payloads.remove(&id) {
+                    out.push(cleanup::copy(*dest, words[1]));
+                    borrowed.insert(*dest);
+                    slices.insert(*dest);
+                } else {
+                    fields.insert(*dest, (words, uses[dest.index()]));
+                }
                 body = tail;
             }
             if let Some((payload, owning)) = errors.remove(&BlockId(bid as u32)) {
@@ -1146,7 +1232,8 @@ impl<'a> Pool<'a> {
                         }
                         ArrayLen { .. } | StrEq { .. } | ClearWord { .. } | Call { .. } => (),
                         HostInvoke { .. }
-                            if host(i, "to_bytes")
+                            if (launch == Some(i.dest()) && host(i, "process_spawn"))
+                                || host(i, "to_bytes")
                                 || host(i, "string_byte_at")
                                 || host(i, "string_concat")
                                 || host(i, "fs_create_dir_all")
@@ -1157,6 +1244,49 @@ impl<'a> Pool<'a> {
                     }
                 }
                 match i {
+                    HostInvoke { dest, args, .. }
+                        if launch == Some(*dest) && host(i, "process_spawn") =>
+                    {
+                        let [program, argv, env, removed, dir, flags] = args.as_slice() else {
+                            return None;
+                        };
+                        if !borrowed.contains(program)
+                            || !borrowed.contains(dir)
+                            || ![argv, env, removed].iter().all(|v| arrays.contains(v))
+                            || f.types[flags.index()] != MirTy::I64
+                            || !owned.is_empty()
+                        {
+                            return None;
+                        }
+                        self.children = true;
+                        out.push(direct(*dest, "rf_child_start", args));
+                    }
+                    Cast { dest, src, .. } if processes.handles.contains(dest) => {
+                        f.types[dest.index()] = MirTy::I64;
+                        out.push(cleanup::copy(*dest, *src));
+                    }
+                    KeepAlive { value, .. } if processes.handles.contains(value) => {}
+                    Call {
+                        dest,
+                        dest_hi: Some(hi),
+                        ..
+                    } if processes.waits.contains_key(dest) => {
+                        let handle = processes.waits.remove(dest)?;
+                        let raw = result::scalar_success(
+                            *dest,
+                            *hi,
+                            rest,
+                            b.term.as_ref()?,
+                            &preds,
+                            &uses,
+                            bid,
+                            &mut f.types,
+                            &mut process_returns,
+                            &mut scalar_success,
+                        )?;
+                        out.push(direct(raw, "rf_child_wait", &[handle]));
+                        out.push(direct(*hi, "rf_child_failed", &[raw]));
+                    }
                     HostInvoke {
                         dest,
                         dest_hi: None,
@@ -1688,6 +1818,34 @@ impl<'a> Pool<'a> {
                         else {
                             return None;
                         };
+                        // Only a fresh result (no packed input or shared caller
+                        // backing) with the compiler's unique mutable place.
+                        // Keep the view, projecting its data only for the call.
+                        if fresh_packed.remove(src) {
+                            let [
+                                LoadStatic { .. },
+                                LoadStatic { .. },
+                                LoadStatic { .. },
+                                ExternCall { args, .. },
+                                ..,
+                            ] = tail
+                            else {
+                                return None;
+                            };
+                            if src != value
+                                || object != dest
+                                || uses[dest.index()] != 1
+                                || !args.get(3..)?.contains(v)
+                                || !matches!(uses[src.index()], 2 | 3)
+                            {
+                                return None;
+                            }
+                            packed.insert(*v);
+                            writable.insert(*v);
+                            out.push(cleanup::copy(*v, *src));
+                            body = tail;
+                            continue;
+                        }
                         if src != value
                             || object != dest
                             || uses[dest.index()] != 1
@@ -1790,6 +1948,91 @@ impl<'a> Pool<'a> {
                             rhs: len,
                         });
                     }
+                    Call {
+                        dest,
+                        target,
+                        args,
+                        dest_hi: None,
+                        dest_more,
+                    } if self.checked_index
+                        && args.len() == 1
+                        && dest_more.is_empty()
+                        && f.types[args[0].index()] == MirTy::I64
+                        && capacity_view(*target, bodies) =>
+                    {
+                        if !owned.is_empty() {
+                            return None;
+                        }
+                        let slot = views.slot(&mut f.types);
+                        packed.insert(*dest);
+                        out.push(direct(
+                            *dest,
+                            "coil_bootstrap_rf_byte_view",
+                            &[slot, args[0]],
+                        ));
+                    }
+                    ArrayPush {
+                        dest,
+                        array,
+                        value,
+                        owned: None,
+                    } if packed.contains(array) => {
+                        let [
+                            GcBarrier {
+                                object,
+                                dest: v,
+                                kind: MirGcKind::Safepoint,
+                            },
+                            tail @ ..,
+                        ] = rest
+                        else {
+                            return None;
+                        };
+                        if object != dest
+                            || uses[dest.index()] != 1
+                            || f.types[value.index()] != MirTy::I64
+                            || !owned.is_empty()
+                        {
+                            return None;
+                        }
+                        let slot = views.slot(&mut f.types);
+                        let flag = constant(&mut f.types, out, 1);
+                        out.push(direct(
+                            *v,
+                            "coil_bootstrap_rf_append",
+                            &[slot, *array, *value, flag],
+                        ));
+                        packed.insert(*v);
+                        body = tail;
+                        continue;
+                    }
+                    ArrayLen { dest, array } if packed.contains(array) => {
+                        out.push(direct(*dest, "rf_view_length", &[*array]));
+                    }
+                    Index {
+                        dest, array, index, ..
+                    } if packed.contains(array) && f.types[dest.index()] == MirTy::I64 => {
+                        if !owned.is_empty() {
+                            return None;
+                        }
+                        let loc = f
+                            .op_locs
+                            .get(dest)
+                            .or_else(|| f.value_locs.get(dest))
+                            .and_then(|l| self.startup.debug.location(*l));
+                        let mut line = common::panic_header("index out of bounds", loc.as_deref());
+                        if let Some(loc) = loc {
+                            line.push_str(&format!("\n  in {} at {loc}", f.name));
+                        }
+                        if line.contains('\0') {
+                            return None;
+                        }
+                        let key = constant(&mut f.types, out, self.values.len() as i64);
+                        self.values.push(line);
+                        let msg = fresh(&mut f.types);
+                        out.push(direct(msg, "rf_literal", &[key]));
+                        out.push(direct(*dest, "rf_view_byte", &[*array, *index, msg]));
+                    }
                     // Zero denotes a view with no backing allocation.
                     Call {
                         dest,
@@ -1808,10 +2051,15 @@ impl<'a> Pool<'a> {
                         dest,
                         ty: MirTy::HeapRef,
                         args,
-                    } if args.iter().any(|(_, v)| arrays.contains(v)) => {
-                        arrays.insert(*dest);
-                        local.edges.extend(args.iter().map(|(_, v)| (*dest, *v)));
-                        check_vectors.extend(args.iter().map(|(_, v)| *v));
+                    } if args.iter().any(|(_,v)| arrays.contains(v)||packed.contains(v))=>{
+                        if args.iter().any(|(_,v)| packed.contains(v)){
+                            packed.insert(*dest);
+                            check_packed.extend(args.iter().map(|(_,v)|*v));
+                        }else{
+                            arrays.insert(*dest);
+                            local.edges.extend(args.iter().map(|(_, v)| (*dest, *v)));
+                            check_vectors.extend(args.iter().map(|(_, v)| *v));
+                        }
                         let raw = fresh(&mut f.types);
                         out.push(Phi {
                             dest: raw,
@@ -1848,7 +2096,17 @@ impl<'a> Pool<'a> {
                                 && rest.is_empty()
                                 && matches!(&b.term,Some(Terminator::Return{lo:Some(v),..}) if v==dest))
                             {
-                                local.escape.insert(*array);
+                                if local.managed.contains(array) && self.checked_index {
+                                    // Pin the chain before the source can be replaced.
+                                    // The borrow obeys the same no-store, no-return
+                                    // and no-backedge rules as a watched text slice.
+                                    let slot = views.slot(&mut f.types);
+                                    let pin = fresh(&mut f.types);
+                                    out.push(direct(pin, "rf_copy_view", &[slot, *array]));
+                                    slices.insert(*dest);
+                                } else {
+                                    local.escape.insert(*array);
+                                }
                             }
                         }
                         out.push(direct(*dest, "rf_arg", &[*array, *index]));
@@ -2083,7 +2341,7 @@ impl<'a> Pool<'a> {
                     {
                         out.push(i.clone())
                     }
-                    ExternCall { sig, args, .. } => {
+                    ExternCall { sig, args, dest } => {
                         let symbol = sig.symbol.as_str();
                         use common::tag;
                         if args.len() != sig.params.len() + 3
@@ -2107,7 +2365,7 @@ impl<'a> Pool<'a> {
                             || sig.variadic.is_some()
                             || !matches!(
                                 sig.ret,
-                                tag::INT | tag::VOID | tag::BOOL | tag::INT32 | tag::UINT32
+                                tag::INT | tag::VOID | tag::BOOL | tag::INT32 | tag::UINT32 | tag::STRING
                             )
                             || self
                                 .signatures
@@ -2129,11 +2387,20 @@ impl<'a> Pool<'a> {
                         {
                             return None;
                         }
-                        for (&enc, v) in sig.params.iter().zip(&args[3..]) {
+                        let mut native_args = args.clone();
+                        for (k, (&enc, v)) in sig.params.iter().zip(&args[3..]).enumerate() {
                             match common::decode_tag_operand(enc) {
                                 (tag::INT, 0) if f.types[v.index()] == MirTy::I64 => (),
                                 (tag::STRING, 0) if borrowed.contains(v) => (),
                                 (tag::CONST_BYTES, 0) if bytes.contains_key(v) => (),
+                                (tag::BYTES, 0) if writable.remove(v) => {
+                                    let ptr = fresh(&mut f.types);
+                                    let zero = constant(&mut f.types, out, 0);
+                                    let scratch = fresh(&mut f.types);
+                                    out.push(direct(scratch, "rf_out_cell", &[zero]));
+                                    out.push(direct(ptr, "rf_writable", &[*v, scratch]));
+                                    native_args[k + 3] = ptr;
+                                }
                                 (tag::BYTES | tag::CONST_BYTES, 0) if cells.get(v) == Some(&1) => {}
                                 (tag::INTS, ty @ (tag::UINT32 | tag::UINT64))
                                     if cells.get(v) == Some(&0) =>
@@ -2170,7 +2437,39 @@ impl<'a> Pool<'a> {
                             symbol.to_string(),
                             rets.first().map(|ty| (*ty, sig.ret == tag::INT32)),
                         );
-                        out.push(i.clone());
+                        if sig.ret == tag::STRING {
+                            if !self.sync_output
+                                || !self.checked_index
+                                || !owned.is_empty()
+                                || f.types[dest.index()] != MirTy::HeapRef
+                            {
+                                return None;
+                            }
+                            self.process_text = true;
+                            let raw = fresh(&mut f.types);
+                            out.push(ExternCall {
+                                dest: raw,
+                                sig: sig.clone(),
+                                args: native_args,
+                            });
+                            let copy = fresh(&mut f.types);
+                            out.push(direct(copy, "rf_copy_cstr", &[raw]));
+                            out.push(direct(*dest, "rf_require", &[copy]));
+                            let slot = views.watch_slot(&mut f.types);
+                            out.push(direct(
+                                fresh(&mut f.types),
+                                "coil_bootstrap_rf_replace",
+                                &[slot, *dest],
+                            ));
+                            borrowed.insert(*dest);
+                            slices.insert(*dest);
+                        } else {
+                            out.push(ExternCall {
+                                dest: *dest,
+                                sig: sig.clone(),
+                                args: native_args,
+                            });
+                        }
                     }
                     ArrayLen { dest, array }
                         if tables.contains(array) || text_tables.contains(array) =>
@@ -2338,7 +2637,7 @@ impl<'a> Pool<'a> {
                             (managed::Field::Scalar(_), MirTy::I64 | MirTy::Bool) => (),
                             (managed::Field::Empty, MirTy::HeapRef)
                                 if uses[dest.index()] == 1
-                                    && matches!(rest.first(), Some(ArrayLen{array,..}) if array==dest) =>
+                                    && (matches!(rest.first(), Some(ArrayLen{array,..}) if array==dest)|| rest.iter().any(|i|launch==Some(i.dest())&&host(i,"process_spawn")&&i.operands().contains(dest))) =>
                             {
                                 arrays.insert(*dest);
                             }
@@ -2457,7 +2756,8 @@ impl<'a> Pool<'a> {
                             if kinds.iter().any(|k| *k != Kind::Text) {
                                 return None;
                             }
-                            if !owned.is_empty() || !indexed.is_empty() {
+                            // A complete constructor copies indexed text before any mutation.
+                            if !owned.is_empty() {
                                 return None;
                             }
                             for v in &consumed {
@@ -2528,7 +2828,7 @@ impl<'a> Pool<'a> {
                             .iter()
                             .any(|k| matches!(k, Kind::Record(_) | Kind::Exclusive(_)));
                         let returned = self.function(*target, kinds, facts, bodies)?;
-                        if passes_record && !matches!(returned, Kind::Word | Kind::Owned) {
+                        if passes_record && !matches!(returned, Kind::Word | Kind::Owned|Kind::Child|Kind::ExitCode) {
                             return None;
                         }
                         self.failure = format!(
@@ -2547,6 +2847,7 @@ impl<'a> Pool<'a> {
                                     | Kind::TextPair
                                     | Kind::IndependentRows
                                     | Kind::Owned
+                                    | Kind::OwnedTagged
                                     | Kind::IoStatus
                                     | Kind::ByteResult
                                     | Kind::FileText
@@ -2554,11 +2855,12 @@ impl<'a> Pool<'a> {
                         {
                             return None;
                         }
-                        if matches!(returned, Kind::Tagged | Kind::OwnedTagged | Kind::IoStatus)
+                        if matches!(returned, Kind::Tagged | Kind::OwnedTagged | Kind::IoStatus|Kind::ExitCode)
                             != dest_hi.is_some()
                         {
                             return None;
                         }
+                        let mut ignored_edge = None;
                         match returned {
                             Kind::FileText
                                 if f.types[dest.index()] == MirTy::NicheRes
@@ -2588,6 +2890,24 @@ impl<'a> Pool<'a> {
                                 ok_bytes.insert(next, *dest);
                                 f.types[dest.index()] = MirTy::I64;
                             }
+                            Kind::Child => {
+                                if !owned.is_empty() || !consumed.is_empty() {
+                                    return None;
+                                }
+                                if !processes.starts.remove(dest) {
+                                    if !helper
+                                        || !niche_result
+                                        || !rest.is_empty()
+                                        || uses[dest.index()] != 1
+                                        || !matches!(b.term,Some(Terminator::Return{lo:Some(v),hi:None,..})if v==*dest)
+                                    {
+                                        return None;
+                                    }
+                                    launch = Some(*dest);
+                                }
+                                f.types[dest.index()] = MirTy::I64;
+                            }
+                            Kind::ExitCode => {}
                             Kind::IoStatus => {
                                 let hi = (*dest_hi)?;
                                 if rest.is_empty()
@@ -2624,6 +2944,17 @@ impl<'a> Pool<'a> {
                                     }
                                 }
                             }
+                            // Forward both words together when the caller returns
+                            // them immediately, without creating a second owner.
+                            Kind::OwnedTagged
+                                if rest.is_empty()
+                                    && helper
+                                    && uses[dest.index()] == 1
+                                    && uses[(*dest_hi)?.index()] == 1
+                                    && matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:Some(h),more})if v==dest&&Some(*h)==*dest_hi&&more.is_empty()) =>
+                            {
+                                tail_errors.insert(*dest, (*dest_hi)?);
+                            }
                             // Owned errors are independent of the consumed arguments.
                             Kind::Tagged | Kind::OwnedTagged
                                 if consumed.is_empty() || returned == Kind::OwnedTagged =>
@@ -2659,10 +2990,19 @@ impl<'a> Pool<'a> {
                                 {
                                     return None;
                                 }
-                                errors.insert(*not_taken, (*dest, returned == Kind::OwnedTagged));
+                                if casts.get(not_taken) == Some(dest) {
+                                    errors
+                                        .insert(*not_taken, (*dest, returned == Kind::OwnedTagged));
+                                } else {
+                                    if not_taken.index() <= bid {
+                                        return None;
+                                    }
+                                    ignored_edge = Some(*not_taken);
+                                }
                             }
                             Kind::FallibleScalar if f.types[dest.index()] == MirTy::NicheRes => {}
-                            Kind::OptionalRecord if f.types[dest.index()] == MirTy::NicheOpt => {}
+                            Kind::OptionalRecord | Kind::OptionalText
+                                if f.types[dest.index()] == MirTy::NicheOpt => {}
                             Kind::Pair | Kind::TextPair
                                 if f.types[dest.index()] == MirTy::NicheOpt => {}
                             Kind::Word => (),
@@ -2746,6 +3086,10 @@ impl<'a> Pool<'a> {
                                 arrays.insert(*dest);
                                 local.managed.insert(*dest);
                             }
+                            Kind::Packed if consumed.is_empty() => {
+                                packed.insert(*dest);
+                                fresh_packed.insert(*dest);
+                            }
                             Kind::Vector if consumed.is_empty() => {
                                 arrays.insert(*dest);
                             }
@@ -2763,6 +3107,29 @@ impl<'a> Pool<'a> {
                             _ => return None,
                         }
                         let mut call = i.clone();
+                        if returned == Kind::ExitCode || ignored_edge.is_some() {
+                            let raw = result::scalar_success(
+                                *dest,
+                                (*dest_hi)?,
+                                rest,
+                                b.term.as_ref()?,
+                                &preds,
+                                &uses,
+                                bid,
+                                &mut f.types,
+                                &mut process_returns,
+                                &mut scalar_success,
+                            )?;
+                            if let Some(edge) = ignored_edge
+                                && returned == Kind::OwnedTagged
+                            {
+                                ignored.insert(edge, raw);
+                            }
+                            let Call { dest: result, .. } = &mut call else {
+                                return None;
+                            };
+                            *result = raw;
+                        }
                         if let Call { args: actual, .. } = &mut call {
                             for a in actual.iter_mut() {
                                 if unique.contains(a) {
@@ -2778,7 +3145,7 @@ impl<'a> Pool<'a> {
                             actual.extend(args.iter().filter_map(|v| bytes.get(v).copied()));
                             if matches!(
                                 returned,
-                                Kind::Vector
+                                Kind::Packed | Kind::Vector
                                     | Kind::Rows
                                     | Kind::IndependentRows
                                     | Kind::VectorResult
@@ -2792,7 +3159,7 @@ impl<'a> Pool<'a> {
                             returned,
                             Kind::Pair
                                 | Kind::TextPair
-                                | Kind::OptionalRecord
+                                | Kind::OptionalRecord | Kind::OptionalText
                                 | Kind::FallibleScalar
                         ) {
                             let Call {
@@ -2851,7 +3218,13 @@ impl<'a> Pool<'a> {
                                 }
                             } else {
                                 dest_more.push(*dest);
-                                if returned == Kind::OptionalRecord {
+                                if tail_optional && rest.is_empty() && returned==Kind::OptionalText{
+                                    let Some(Terminator::Return{lo,hi,more})=&mut b.term else{return None};
+                                    *lo=Some(words[0]);*hi=Some(words[1]);more.push(*dest);
+                                    f.types[dest.index()]=MirTy::Bool;
+                                    tail_transfer=true;
+                                }else if matches!(returned,Kind::OptionalRecord|Kind::OptionalText) {
+                                    if returned==Kind::OptionalText && uses[dest.index()]==2{text_payloads.insert(*dest);}
                                     message_fields.insert(words[0]);
                                     let slot = views.watch_slot(&mut f.types);
                                     transfers.push(direct(
@@ -2901,7 +3274,7 @@ impl<'a> Pool<'a> {
                                         ));
                                     }
                                 }
-                                pairs.insert(*dest, words);
+                                if !tail_transfer {pairs.insert(*dest, words);}
                                 f.types[dest.index()] = MirTy::Bool;
                             }
                         }
@@ -3249,7 +3622,25 @@ impl<'a> Pool<'a> {
                 lo: Some(v), hi, ..
             }) = &mut b.term
             {
-                let kind = if let Some(plan) = &record_plan {
+                self.failure = format!(
+                    "{} block {bid}: unsupported return {:?}, tag {:?}, prior {result:?}",
+                    f.name,
+                    f.types[v.index()],
+                    hi.and_then(|t| constants.get(&t))
+                );
+                let kind = if launch == Some(*v) {
+                    Kind::Child
+                } else if tail_errors.get(v).is_some_and(|t| Some(t) == hi.as_ref()) {
+                    owning_errors = true;
+                    Kind::Tagged
+                } else if process_returns
+                    .get(v)
+                    .is_some_and(|x| Some(x) == hi.as_ref())
+                {
+                    Kind::ExitCode
+                } else if tail_transfer {
+                    Kind::OptionalText
+                } else if let Some(plan) = &record_plan {
                     let message = hi.as_mut()?;
                     if plan.forward.contains_key(&b.id) {
                         let (first, slot) = moves.remove(&b.id)?;
@@ -3351,6 +3742,8 @@ impl<'a> Pool<'a> {
                     Kind::Tagged
                 } else if owned.remove(v) {
                     Kind::Owned
+                } else if packed.contains(v) && helper {
+                    Kind::Packed
                 } else if arrays.contains(v) && helper {
                     returned_views.insert(*v);
                     Kind::Vector
@@ -3374,6 +3767,15 @@ impl<'a> Pool<'a> {
                 return None;
             }
         }
+        if tail_optional {
+            if !tail_transfer {
+                return None;
+            }
+            f.set_wide_result(&[MirTy::I64, MirTy::I64, MirTy::Bool]);
+        }
+        if !text_payloads.is_empty() {
+            return None;
+        }
         self.failure = format!("{}: escaping or incomplete pair", f.name);
         if !merged.is_empty()
             || !edge_owners.is_empty()
@@ -3390,6 +3792,8 @@ impl<'a> Pool<'a> {
         self.failure = format!("{}: incompatible vector or text merge", f.name);
         if !errors.is_empty()
             || !error_words.is_empty()
+            || !writable.is_empty()
+            || !check_packed.is_subset(&packed)
             || !check_vectors.iter().all(|v| arrays.contains(v))
             || !check_text.iter().all(|v| borrowed.contains(v))
         {
@@ -3415,7 +3819,16 @@ impl<'a> Pool<'a> {
         {
             return None;
         }
-        if niche_result && result == Some(Kind::FileText) {
+        if !ignored.is_empty()
+            || !processes.starts.is_empty()
+            || !processes.waits.is_empty()
+            || !scalar_success.is_empty()
+        {
+            return None;
+        }
+        if niche_result && result == Some(Kind::Child) {
+            f.ret_ty = Some(MirTy::I64);
+        } else if niche_result && result == Some(Kind::FileText) {
             if !invalid_blocks.is_empty()
                 || converted.is_empty()
                 || !err_returns.is_empty()
@@ -3462,7 +3875,11 @@ impl<'a> Pool<'a> {
             f,
             matches!(
                 result?,
-                Kind::Vector | Kind::Rows | Kind::IndependentRows | Kind::VectorResult
+                Kind::Packed
+                    | Kind::Vector
+                    | Kind::Rows
+                    | Kind::IndependentRows
+                    | Kind::VectorResult
             ),
             &err_returns,
         )?;
@@ -3625,6 +4042,14 @@ pub(super) fn helpers(
             &["coil_bootstrap_system_free", "coil_bootstrap_rf_drop"],
         ),
         ("rf_adopt", &["coil_bootstrap_system_alloc", "rf_exit"]),
+        (
+            "rf_byte_view",
+            &[
+                "coil_bootstrap_rf_assign",
+                "rf_exit",
+                "coil_bootstrap_system_alloc",
+            ],
+        ),
         ("rf_assign", &["coil_bootstrap_rf_release"]),
         (
             "rf_append",
@@ -3660,6 +4085,51 @@ pub(super) fn helpers(
         bootstrap_native::emit_linked(module, &b.mir, name, imports);
     }
     Ok(())
+}
+
+// Accept only a fresh packed array with a single reserve, returned unchanged.
+fn capacity_view(target: Label, bodies: &[NativeBody]) -> bool {
+    let Some(f) = bodies
+        .iter()
+        .find(|b| b.entry == Some(target))
+        .map(|b| &b.mir)
+    else {
+        return false;
+    };
+    let ([n], [b]) = (f.params.as_slice(), f.blocks.as_slice()) else {
+        return false;
+    };
+    let [
+        Alloc {
+            dest,
+            kind: MirAllocKind::Array,
+            elems,
+            kinds,
+        },
+        GcBarrier {
+            dest: array,
+            object,
+            kind: MirGcKind::Safepoint,
+        },
+        reserve @ HostInvoke {
+            args,
+            layout: 0,
+            dest_hi: None,
+            ..
+        },
+    ] = b.insts.as_slice()
+    else {
+        return false;
+    };
+    f.cleanup.is_none()
+        && f.ret_ty == Some(MirTy::HeapRef)
+        && f.ty(*n) == MirTy::I64
+        && *kinds == common::PackedKinds::from(common::WORD_BYTE)
+        && elems.is_empty()
+        && dest == object
+        && host(reserve, "vec_reserve")
+        && args.as_slice() == [*array, *n]
+        && returns(b, *array)
 }
 
 // Inline a pure vector constructor or its zero-argument forwarding helper.

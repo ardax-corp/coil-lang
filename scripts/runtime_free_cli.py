@@ -351,6 +351,56 @@ def main():
                                capture_output=True, timeout=10)
             assert (r.returncode, r.stdout, r.stderr) == (int(1 <= fault <= 3), b'', b''), r
 
+        if not windows:
+            for app in package_process('row_borrow', '--allow-env'):
+                for args, tail in [([], 'fallback'), (['/abc/def'], 'def'),
+                                   (['x/π 🍏'], 'π 🍏'), (['a/'], ''), ([''], '')]:
+                    assert run(app, args) == (0, tail.encode(), b'')
+            apps = package_process('packed', '--allow-env')
+            subprocess.run([*cmd, '--allow-env', '--runtime-free', '-o', probe], env=env, check=True)
+            for size in ['', 'x', 'xx', 'π', 'x' * 81]:
+                for index in ['a', 'x' * 79, 'x' * 80]:
+                    args = [size, index]
+                    expected = run(apps[0], args)
+                    assert expected[0] == int(len(index) == 80)
+                    assert run(apps[1], args) == expected
+                    count = 1 if len(size) == 81 else 2
+                    for fault in range(count + 2):
+                        r = subprocess.run([probe, *args], capture_output=True, timeout=15,
+                                           env={'RF_PARSE_CASE': '1', 'RF_FAULT': str(fault)})
+                        assert (r.returncode, r.stdout, r.stderr) == (
+                            (1, b'', b'') if 1 <= fault <= count else expected
+                        ), r
+            src.write_bytes(Path('tests/runtime_free_packed_overflow.coil.in').read_bytes())
+            subprocess.run([*cmd, '--runtime-free', '-o', probe], env=env, check=True)
+            r = subprocess.run([probe], capture_output=True, timeout=10,
+                               env={'RF_PARSE_CASE': '1', 'RF_FAULT': '0'})
+            assert (r.returncode, r.stdout, r.stderr) == (1, b'', b''), r
+
+        if host == 'x86_64-unknown-linux-gnu':
+            values = ['a b', 'π🍎', '$HOME', '; echo bad', '*.coil', '', '"quoted"']
+            literal = ''.join('<' + s + '>' for s in values).encode()
+            for name in ['exec', 'relay', 'child']:
+                for app in package_process(name, '--allow-env', '--allow-exec'):
+                    assert run(app, ['/usr/bin/printf', '<%s>', *values]) == (0, literal, b'')
+                    assert run(app, ['/bin/false']) == (1, b'', b'')
+                    assert run(app, [base / 'absent-child']) == (71, b'', b'')
+                    assert run(app, [sys.executable, '-c', 'raise SystemExit(37)']) == (37, b'', b'')
+                    assert run(app, [sys.executable, '-c',
+                                     'import os,signal;os.kill(os.getpid(),signal.SIGTERM)']) == (143, b'', b'')
+            source_text = src.read_text()
+            for change, grants, expected in [
+                (source_text, [], b'--allow-exec'),
+                (source_text.split('let code = match')[0] + '}\n', ['--allow-exec'], b'unsupported'),
+                (source_text.replace('let code = match', 'let _ = child.wait(); let code = match'),
+                 ['--allow-exec'], b'unsupported'),
+            ]:
+                src.write_text(change)
+                result = subprocess.run([*cmd, '--allow-env', *grants, '--runtime-free', '-o', trial],
+                                        env={**env, key: str(base / 'must-not-run')}, capture_output=True)
+                assert result.returncode and expected in result.stderr, result
+            print('Child argument, status, signal, grant and ownership checks passed')
+
         pcm = package_process('pcm', '--allow-env')
         for arg in ['', 'a', 'π', 'abc', 'abcd', '🍎']:
             expected = run(pcm[0], [arg])

@@ -80,6 +80,9 @@ impl Registry {
         self.0.get(&id).is_some_and(|(_, label)| label.is_some())
     }
 
+    pub(super) fn drop_label(&self, id: u32) -> Option<Label> {
+        self.0.get(&id)?.1
+    }
     fn target(&self, id: u32) -> Option<Label> {
         match self.0.get(&id)? {
             (common::EARLY_DROP_FLAG, Some(label)) => Some(*label),

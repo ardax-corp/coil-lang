@@ -136,6 +136,21 @@ def gate(base, build, stdlib, spool, host):
             expected = b"label: " + value.encode() + b"\n"
         for app in apps:
             run(app, args, expected, 0 if len(args) == 1 else 64)
+    if host == "x86_64-unknown-linux-gnu":
+        # Native argument transport and wait through the ordinary Coil API.
+        # Only the launcher is strict here. Spool and its normal build remain hosted.
+        source = base / "launcher.coil"
+        source.write_bytes(Path("tests/runtime_free_child.coil.in").read_bytes())
+        launcher = run_dir / "launcher"
+        subprocess.run([cli, "package", source, "--allow-env", "--allow-exit", "--allow-exec",
+                        "--runtime-free", "--no-build-cache", "-o", launcher],
+                       env=dict(env, COIL_RT_LIB=str(missing)), check=True)
+        audit(launcher, threaded=False)
+        nested = run_dir / "nested result π"
+        subprocess.run([launcher, spool, "build", "--native", "-o", nested], cwd=root, env=env,
+                       check=True, timeout=180)
+        run(nested, ["--version"], b"label: 0.1.0\n", 0)
+        print("Strict child launcher built path-dependent project using hosted Spool")
     # Change only the dependency, retain the same plan and prove it is live.
     source = rules / "rules.coil"
     source.write_text(source.read_text().replace("label: ", "changed: "))

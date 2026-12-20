@@ -204,7 +204,38 @@ pub(super) fn lower(f: &mut MirFunc, registry: &Registry) -> Option<Plan> {
                 saw = true;
                 (fresh(&mut types), fresh(&mut types), true)
             }
+            // A unit result with a direct text error needs the same owner
+            // lane but has no enum object. Require an actual string producer.
+            [
+                ..,
+                HostInvoke {
+                    native_id: common::STRING_CONCAT_ID,
+                    dest: message,
+                    ..
+                },
+                Cast {
+                    dest,
+                    src,
+                    kind: MirCastKind::Word,
+                    to: MirTy::NicheOpt,
+                },
+            ] if kind == Kind::OptionalRecord
+                && dest == result
+                && src == message
+                && once(message)
+                && (!saw || plan.kind == Kind::OptionalText) =>
+            {
+                let message = *message;
+                b.insts.pop();
+                saw = true;
+                plan.kind = Kind::OptionalText;
+                plan.errors.insert(b.id);
+                (constant(&mut types, &mut b.insts, 0), message, true)
+            }
             seq => {
+                if plan.kind == Kind::OptionalText {
+                    return None;
+                }
                 let (prefix, owner) = match seq {
                     [
                         prefix @ ..,
@@ -355,6 +386,9 @@ pub(super) fn lower(f: &mut MirFunc, registry: &Registry) -> Option<Plan> {
         *hi = Some(second);
         more.push(original);
     }
+    if plan.kind == Kind::OptionalText && !plan.forward.is_empty() {
+        return None;
+    }
     if !saw {
         return None;
     }
@@ -489,4 +523,65 @@ pub(super) fn simplify_process_options(f: &mut MirFunc, bodies: &[NativeBody]) {
     if !remap.is_empty() {
         f.map_values(|v| remap.get(&v).copied().unwrap_or(v));
     }
+}
+
+// Define the scalar payload only on the unique success edge. MIR dominance
+// verification consequently rejects any use as an error payload.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scalar_success(
+    dest: ValueId,
+    hi: ValueId,
+    rest: &[MirInst],
+    term: &Terminator,
+    preds: &[usize],
+    uses: &[usize],
+    bid: usize,
+    types: &mut Vec<MirTy>,
+    returns: &mut BTreeMap<ValueId, ValueId>,
+    success: &mut BTreeMap<BlockId, (ValueId, ValueId)>,
+) -> Option<ValueId> {
+    if uses[hi.index()] != 1 {
+        return None;
+    }
+    if rest.iter().all(|i| matches!(i, KeepAlive { .. }))
+        && matches!(term,Terminator::Return{lo:Some(v),hi:Some(h),more}if *v==dest&&*h==hi&&more.is_empty())
+        && uses[dest.index()] == 1
+    {
+        returns.insert(dest, hi);
+        return Some(dest);
+    }
+    let [
+        Const {
+            dest: z,
+            c: MirConst::I64(0),
+        },
+        Cmp {
+            dest: test,
+            op: MirCmpOp::Eq,
+            lhs,
+            rhs,
+            ..
+        },
+    ] = rest
+    else {
+        return None;
+    };
+    let Terminator::Br { cond, taken, .. } = term else {
+        return None;
+    };
+    if *lhs != hi
+        || rhs != z
+        || cond != test
+        || uses[test.index()] != 1
+        || preds[taken.index()] != 1
+        || taken.index() <= bid
+    {
+        return None;
+    }
+    // The raw tagged word may be MaybeObj. Only the success edge
+    // receives a scalar, after the original tag comparison.
+    types[dest.index()] = MirTy::I64;
+    let raw = fresh(types);
+    success.insert(*taken, (dest, raw));
+    Some(raw)
 }
