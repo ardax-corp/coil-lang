@@ -280,6 +280,12 @@ int64_t rf_items(int64_t id) {
 int64_t rf_writable(int64_t id, int64_t scratch) {
     return view(id)->length ? rf_items(id) : scratch;
 }
+int64_t rf_view_word(int64_t id, int64_t i, int64_t message) {
+    if ((uint64_t)i >= view(id)->length) return rf_report_panic(message);
+    int64_t word;
+    memcpy(&word, (const uint8_t *)(intptr_t)rf_items(id) + 8 * i, sizeof word);
+    return word;
+}
 int64_t rf_view_byte(int64_t id, int64_t i, int64_t message) {
     if ((uint64_t)i >= view(id)->length) return rf_report_panic(message);
     return ((const uint8_t *)(intptr_t)rf_items(id))[i];

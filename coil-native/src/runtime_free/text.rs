@@ -40,6 +40,7 @@ pub(super) enum Kind {
     Reader,
     ByteResult,
     Packed,
+    Words,
     FileText,
     IoStatus,
     Child,
@@ -661,6 +662,10 @@ impl<'a> Pool<'a> {
             }
         }
         let mut borrowed = BTreeSet::new();
+        // The compiler uses WORD_SCALAR for untraced 64-bit elements.
+        // Never let these enter text borrowing or string adoption.
+        let mut scalars = BTreeSet::new();
+        let mut check_scalars = BTreeSet::new();
         let mut arrays = BTreeSet::new();
         let mut unique = BTreeSet::new();
         let mut check_vectors = vec![];
@@ -763,6 +768,9 @@ impl<'a> Pool<'a> {
                     local.escape.remove(&v);
                     local.managed.insert(v);
                     local.inputs.insert(v);
+                }
+                (Kind::Words, MirTy::HeapRef) => {
+                    scalars.insert(v);
                 }
                 (Kind::Packed, MirTy::HeapRef) => {
                     packed.insert(v);
@@ -2091,7 +2099,7 @@ impl<'a> Pool<'a> {
                         array,
                         value,
                         owned: None,
-                    } if packed.contains(array) => {
+                    } if packed.contains(array) || scalars.contains(array) => {
                         let [
                             GcBarrier {
                                 object,
@@ -2105,13 +2113,15 @@ impl<'a> Pool<'a> {
                         };
                         if object != dest
                             || uses[dest.index()] != 1
-                            || f.types[value.index()] != MirTy::I64
+                            || !(f.types[value.index()] == MirTy::I64
+                                || packed.contains(array) && f.types[value.index()] == MirTy::Bool
+                                || scalars.contains(array) && f.types[value.index()] == MirTy::F64)
                             || !owned.is_empty()
                         {
                             return None;
                         }
                         let slot = views.slot(&mut f.types);
-                        let flag = constant(&mut f.types, out, 1);
+                        let flag = constant(&mut f.types, out, i64::from(packed.contains(array)));
                         let next = fresh(&mut f.types);
                         out.push(direct(
                             next,
@@ -2119,16 +2129,17 @@ impl<'a> Pool<'a> {
                             &[slot, *array, *value, flag],
                         ));
                         out.push(direct(*v, "rf_publish", &[next, *array]));
-                        packed.insert(*v);
+                        if packed.contains(array) { packed.insert(*v); } else { scalars.insert(*v); }
                         body = tail;
                         continue;
                     }
-                    ArrayLen { dest, array } if packed.contains(array) => {
+                    ArrayLen { dest, array } if packed.contains(array) || scalars.contains(array) => {
                         out.push(direct(*dest, "rf_view_length", &[*array]));
                     }
                     Index {
                         dest, array, index, ..
-                    } if packed.contains(array) && f.types[dest.index()] == MirTy::I64 => {
+                    } if packed.contains(array) && matches!(f.types[dest.index()], MirTy::I64 | MirTy::Bool)
+                        || scalars.contains(array) && matches!(f.types[dest.index()], MirTy::I64 | MirTy::F64) => {
                         if !owned.is_empty() {
                             return None;
                         }
@@ -2148,7 +2159,8 @@ impl<'a> Pool<'a> {
                         self.values.push(line);
                         let msg = fresh(&mut f.types);
                         out.push(direct(msg, "rf_literal", &[key]));
-                        out.push(direct(*dest, "rf_view_byte", &[*array, *index, msg]));
+                        let read = if packed.contains(array) { "rf_view_byte" } else { "rf_view_word" };
+                        out.push(direct(*dest, read, &[*array, *index, msg]));
                     }
                     // Zero denotes a view with no backing allocation.
                     Call {
@@ -2157,19 +2169,32 @@ impl<'a> Pool<'a> {
                         args,
                         dest_hi: None,
                         dest_more,
-                    } if args.is_empty() && dest_more.is_empty() && empty_view(*target, bodies) => {
-                        arrays.insert(*dest);
-                        out.push(Const {
-                            dest: *dest,
-                            c: MirConst::I64(0),
-                        });
+                    } if args.is_empty() && dest_more.is_empty() && let Some(kind) = empty_view(*target, bodies) => {
+                        match kind {
+                            Kind::Words => scalars.insert(*dest),
+                            Kind::Packed => packed.insert(*dest),
+                            Kind::Vector => arrays.insert(*dest),
+                            _ => return None,
+                        };
+                        if kind == Kind::Vector {
+                            out.push(Const {dest: *dest, c: MirConst::I64(0)});
+                        } else {
+                            // An empty mutable argument still needs a caller
+                            // place. Reset it on every visit to a loop site.
+                            let slot = views.slot(&mut f.types);
+                            let zero = constant(&mut f.types, out, 0);
+                            out.push(direct(*dest, "rf_copy_view", &[slot, zero]));
+                        }
                     }
                     Phi {
                         dest,
                         ty: MirTy::HeapRef,
                         args,
-                    } if args.iter().any(|(_,v)| arrays.contains(v)||packed.contains(v))=>{
-                        if args.iter().any(|(_,v)| packed.contains(v)){
+                    } if args.iter().any(|(_,v)| arrays.contains(v)||packed.contains(v)||scalars.contains(v))=>{
+                        if args.iter().any(|(_,v)| scalars.contains(v)) {
+                            scalars.insert(*dest);
+                            check_scalars.extend(args.iter().map(|(_, v)| *v));
+                        } else if args.iter().any(|(_,v)| packed.contains(v)){
                             packed.insert(*dest);
                             check_packed.extend(args.iter().map(|(_,v)|*v));
                         }else{
@@ -2761,6 +2786,16 @@ impl<'a> Pool<'a> {
                                 projections.insert(*dest);
                             }
                             (managed::Field::Scalar(_), MirTy::I64 | MirTy::Bool) => (),
+                            (managed::Field::Data(layout, _), MirTy::HeapRef)
+                                if uses[dest.index()] == 1 && matches!(rest.iter().find(|i| !matches!(i,Const{..})),
+                                    Some(ArrayLen{array,..} | Index{array,..}) if array == dest) =>
+                            {
+                                match layout {
+                                    Kind::Words => scalars.insert(*dest),
+                                    Kind::Packed => packed.insert(*dest),
+                                    _ => return None,
+                                };
+                            }
                             (managed::Field::Empty, MirTy::HeapRef)
                                 if uses[dest.index()] == 1
                                     && (matches!(rest.first(), Some(ArrayLen{array,..}) if array==dest)|| rest.iter().any(|i|launch==Some(i.dest())&&host(i,"process_spawn")&&i.operands().contains(dest))) =>
@@ -2854,6 +2889,8 @@ impl<'a> Pool<'a> {
                                 Kind::Stream
                             } else if local.managed.contains(v) {
                                 Kind::Rows
+                            } else if scalars.contains(v) {
+                                Kind::Words
                             } else if packed.contains(v) {
                                 Kind::Packed
                             } else if arrays.contains(v) {
@@ -2890,6 +2927,13 @@ impl<'a> Pool<'a> {
                             }
                             for v in &consumed {
                                 watch(&mut f.types, out, *v);
+                            }
+                            for field in &shape {
+                                if let managed::Field::Data(layout, Some((init, _))) = field
+                                    && self.function(*init, vec![Kind::Word], vec![], bodies)? != *layout
+                                {
+                                    return None;
+                                }
                             }
                             managed::construct(
                                 self,
@@ -3229,6 +3273,7 @@ impl<'a> Pool<'a> {
                                 arrays.insert(*dest);
                                 local.managed.insert(*dest);
                             }
+                            Kind::Words if consumed.is_empty() => { scalars.insert(*dest); }
                             Kind::Packed if consumed.is_empty() => {
                                 packed.insert(*dest);
                                 if !args.iter().any(|v| packed.contains(v)) {
@@ -3280,7 +3325,7 @@ impl<'a> Pool<'a> {
                                 // MIR passes a packed place directly when its
                                 // owner is unique. A preceding Cow already
                                 // detached any value copy from the source.
-                                if unique.contains(a) || packed.contains(a) {
+                                if unique.contains(a) || packed.contains(a) || scalars.contains(a) {
                                     let place = fresh(&mut f.types);
                                     out.push(direct(
                                         place,
@@ -3293,7 +3338,7 @@ impl<'a> Pool<'a> {
                             actual.extend(args.iter().filter_map(|v| bytes.get(v).copied()));
                             if matches!(
                                 returned,
-                                Kind::Packed | Kind::Vector
+                                Kind::Words | Kind::Packed | Kind::Vector
                                     | Kind::Rows
                                     | Kind::IndependentRows
                                     | Kind::VectorResult
@@ -3900,6 +3945,8 @@ impl<'a> Pool<'a> {
                     Kind::Tagged
                 } else if owned.remove(v) {
                     Kind::Owned
+                } else if scalars.contains(v) && helper {
+                    Kind::Words
                 } else if packed.contains(v) && helper {
                     Kind::Packed
                 } else if arrays.contains(v) && helper {
@@ -3953,6 +4000,7 @@ impl<'a> Pool<'a> {
         if !errors.is_empty()
             || !error_words.is_empty()
             || !writable.is_empty()
+            || !check_scalars.is_subset(&scalars)
             || !check_packed.is_subset(&packed)
             || !check_vectors.iter().all(|v| arrays.contains(v))
             || !check_text.iter().all(|v| borrowed.contains(v))
@@ -4032,7 +4080,8 @@ impl<'a> Pool<'a> {
             f,
             matches!(
                 result?,
-                Kind::Packed
+                Kind::Words
+                    | Kind::Packed
                     | Kind::Vector
                     | Kind::Rows
                     | Kind::IndependentRows
@@ -4298,19 +4347,30 @@ fn capacity_view(target: Label, bodies: &[NativeBody]) -> bool {
 }
 
 // Inline a pure vector constructor or its zero-argument forwarding helper.
-fn empty_view(target: Label, bodies: &[NativeBody]) -> bool {
-    let Some(f) = bodies
-        .iter()
-        .find(|b| b.entry == Some(target))
-        .map(|b| &b.mir)
-    else {
-        return false;
+fn empty_view(target: Label, bodies: &[NativeBody]) -> Option<Kind> {
+    let body = |label| {
+        bodies
+            .iter()
+            .find(|b| b.entry == Some(label))
+            .map(|b| &b.mir)
     };
-    if empty_vector(f) {
-        return true;
+    let layout = |f: &MirFunc| {
+        if empty_vector(f) {
+            Some(Kind::Vector)
+        } else if empty_kind(f, common::WORD_BYTE) {
+            Some(Kind::Packed)
+        } else if empty_kind(f, common::WORD_SCALAR) {
+            Some(Kind::Words)
+        } else {
+            None
+        }
+    };
+    let f = body(target)?;
+    if let Some(kind) = layout(f) {
+        return Some(kind);
     }
     let [b] = f.blocks.as_slice() else {
-        return false;
+        return None;
     };
     let [
         Call {
@@ -4322,17 +4382,18 @@ fn empty_view(target: Label, bodies: &[NativeBody]) -> bool {
         },
     ] = b.insts.as_slice()
     else {
-        return false;
+        return None;
     };
-    f.params.is_empty()
-        && f.cleanup.is_none()
-        && f.ret_ty == Some(MirTy::HeapRef)
-        && args.is_empty()
-        && dest_more.is_empty()
-        && returns(b, *dest)
-        && bodies
-            .iter()
-            .any(|inner| inner.entry == Some(*target) && empty_vector(&inner.mir))
+    if !f.params.is_empty()
+        || f.cleanup.is_some()
+        || f.ret_ty != Some(MirTy::HeapRef)
+        || !args.is_empty()
+        || !dest_more.is_empty()
+        || !returns(b, *dest)
+    {
+        return None;
+    }
+    layout(body(*target)?)
 }
 
 // Follow aliases of each vector argument through joins. A text borrow may

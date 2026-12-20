@@ -576,3 +576,27 @@ The test runs pinned project discovery, manifest reading and child launch
 from a nested directory under an outer decoy project. It uses Spool's
 existing sh helper and a hosted Spool executable for the child build.
 Only the strict launcher is checked for runtime independence.
+
+### Scalar vectors and native cleanup
+
+The sequential profile reads the compiler's array allocation kind. Scalar
+integers and floating-point values occupy words, booleans and bytes use
+packed storage, and text views retain their separate ownership rules.
+An empty vector passed as a mutable argument still needs an addressable
+caller slot. Scalar and packed views use the same Coil append, growth,
+snapshot and release operations as the other supported vectors.
+
+A nonescaping record initialized without arguments can contain empty
+vectors and one scalar vector built by a checked initializer with a
+constant argument. The caller owns the views. The pinned discovery check
+extracts the TOML store constructor and its slot initializer, then reads
+the initial slots. It does not exercise parser mutation or escape of a
+nested store.
+
+A direct text result can stay in a watched slot across conditional cleanup
+and move out on return. The Linux graphics check observes the original
+SDL_free calls with a linker wrapper. It covers null, valid and invalid
+UTF-8. A fatal allocation failure during conversion drains Coil views and
+text slots but cannot run a subsequent application statement. A foreign
+pointer represented as an integer has no registered destructor. In
+particular, an SDL pointer can still be outstanding at process exit.

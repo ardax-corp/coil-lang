@@ -9,6 +9,7 @@ pub(super) enum Field {
     Input(usize),
     Literal(u32),
     Empty,
+    Data(Kind, Option<(Label, i64)>),
     Scalar(i64),
 }
 
@@ -55,6 +56,7 @@ pub(super) fn constructor(
         return None;
     }
     let mut values = BTreeMap::new();
+    let mut seeded = false;
     for i in &b.insts[..pos] {
         let field = match i {
             String { idx, .. } => Field::Literal(*idx),
@@ -72,11 +74,31 @@ pub(super) fn constructor(
                 dest_hi: None,
                 dest_more,
                 ..
-            } if args.is_empty()
+            } if dest_more.is_empty() && args.is_empty() => match empty_view(*target, bodies)? {
+                Kind::Vector => Field::Empty,
+                layout @ (Kind::Packed | Kind::Words) => Field::Data(layout, None),
+                _ => return None,
+            },
+            // One initializer may allocate a scalar vector from a constant.
+            // Empty views and literals must not reorder any other calls.
+            Call {
+                target,
+                args,
+                dest_hi: None,
+                dest_more,
+                dest,
+            } if !seeded
+                && params.is_empty()
+                && args.len() == 1
                 && dest_more.is_empty()
-                && empty_vector(&bodies.iter().find(|b| b.entry == Some(*target))?.mir) =>
+                && f.ty(*dest) == MirTy::HeapRef
+                && f.ty(args[0]) == MirTy::I64 =>
             {
-                Field::Empty
+                let Field::Scalar(n) = values.remove(&args[0])? else {
+                    return None;
+                };
+                seeded = true;
+                Field::Data(Kind::Words, Some((*target, n)))
             }
             _ => return None,
         };
@@ -116,7 +138,10 @@ pub(super) fn constructor(
     }
     if !values.is_empty()
         || result.len() != *nfields as usize
-        || !(params.is_empty() && result.iter().all(|x| matches!(x, Field::Scalar(_)))
+        || !(params.is_empty()
+            && result
+                .iter()
+                .all(|x| matches!(x, Field::Scalar(_) | Field::Empty | Field::Data(..)))
             || result.len() >= 2 && result.iter().any(|x| matches!(x, Field::Input(_))))
         || common::pack_word_kinds(result.iter().map(|x| {
             if matches!(x, Field::Scalar(_)) {
@@ -149,6 +174,21 @@ pub(super) fn construct(
         let input = match *field {
             Field::Scalar(n) => {
                 words.push(constant(types, out, n));
+                continue;
+            }
+            Field::Data(_, seed) => {
+                let slot = views.slot(types);
+                if let Some((target, n)) = seed {
+                    let size = constant(types, out, n);
+                    out.push(Call {
+                        target,
+                        dest: fresh(types),
+                        args: vec![size, slot],
+                        dest_hi: None,
+                        dest_more: vec![],
+                    });
+                }
+                words.push(slot);
                 continue;
             }
             Field::Empty => {
