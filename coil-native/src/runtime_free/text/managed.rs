@@ -11,6 +11,7 @@ pub(super) enum Field {
     Empty,
     Data(Kind, Option<(Label, i64)>),
     Scalar(i64),
+    Nested(u32),
 }
 
 pub(super) fn constructor(
@@ -172,6 +173,7 @@ pub(super) fn construct(
     ];
     for field in fields {
         let input = match *field {
+            Field::Nested(_) => return None,
             Field::Scalar(n) => {
                 words.push(constant(types, out, n));
                 continue;
@@ -218,4 +220,104 @@ pub(super) fn construct(
     }
     out.push(direct(dest, "rf_record", &words));
     Some(())
+}
+
+// Build a read-only parent frame with borrowed pointers to the current
+// invocation's existing child frames. No child acquires a second owner.
+pub(super) struct NestedFrame<'a> {
+    pub uses: &'a [usize],
+    pub objects: &'a mut BTreeMap<ValueId, (u32, usize)>,
+    pub packed: &'a BTreeSet<ValueId>,
+    pub constants: &'a BTreeMap<ValueId, i64>,
+    pub params: &'a [ValueId],
+}
+
+pub(super) fn nested(
+    frame: NestedFrame<'_>,
+    allocation: &MirInst,
+    tail: &[MirInst],
+    types: &mut Vec<MirTy>,
+    out: &mut Vec<MirInst>,
+) -> Option<(ValueId, Vec<Field>)> {
+    let NestedFrame {
+        uses,
+        objects,
+        packed,
+        constants,
+        params,
+    } = frame;
+    let Alloc {
+        dest: raw,
+        kind: MirAllocKind::Object { nfields, .. },
+        kinds: layout,
+        ..
+    } = allocation
+    else {
+        return None;
+    };
+    let count = *nfields as usize;
+    let [
+        GcBarrier {
+            object,
+            dest: parent,
+            kind: MirGcKind::Safepoint,
+        },
+        stores @ ..,
+    ] = tail
+    else {
+        return None;
+    };
+    if object != raw || uses[raw.index()] != 1 || count > common::PACKED_KIND_WORDS || count == 0 {
+        return None;
+    }
+    let mut shape = Vec::with_capacity(count);
+    let mut words = vec![constant(types, out, count as i64), constant(types, out, 1)];
+    for (slot, i) in stores.get(..count)?.iter().enumerate() {
+        let HeapFieldStore {
+            object,
+            index,
+            value,
+            scalar,
+            owned: None,
+            dest,
+        } = i
+        else {
+            return None;
+        };
+        if object != parent || *index as usize != slot || uses[dest.index()] != 0 {
+            return None;
+        }
+        let field = if *scalar && types[value.index()] == MirTy::I64 {
+            Field::Scalar(*constants.get(value)?)
+        } else if !*scalar
+            && types[value.index()] == MirTy::HeapRef
+            && uses[value.index()] == 1
+            && !params.contains(value)
+        {
+            if packed.contains(value) {
+                Field::Data(Kind::Packed, None)
+            } else {
+                let (key, 1) = objects.remove(value)? else {
+                    return None;
+                };
+                Field::Nested(key)
+            }
+        } else {
+            return None;
+        };
+        shape.push(field);
+        words.push(*value);
+    }
+    let kinds = common::pack_word_kinds(shape.iter().map(|f| {
+        if matches!(f, Field::Scalar(_)) {
+            common::WORD_SCALAR
+        } else {
+            common::WORD_POINTER
+        }
+    }));
+    if !shape.iter().any(|f| matches!(f, Field::Nested(_))) || *layout != kinds {
+        return None;
+    }
+    out.push(direct(*parent, "rf_record", &words));
+    Some((*parent, shape))
 }

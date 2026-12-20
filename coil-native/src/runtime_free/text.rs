@@ -1690,6 +1690,28 @@ impl<'a> Pool<'a> {
                         continue;
                     }
                     Alloc {
+                        kind: MirAllocKind::Object { type_id, .. }, elems, ..
+                    } if self.checked_index && b.id == f.entry && preds[bid] == 0
+                        && !common::is_record_type_id(*type_id) && elems.is_empty()
+                        && !self.startup.registry.has_drop(*type_id) && !objects.is_empty() =>
+                    {
+                        let frame = managed::NestedFrame {
+                            uses: &uses, objects: &mut objects, packed: &packed,
+                            constants: &constants, params: &f.params,
+                        };
+                        let (parent, shape) = managed::nested(frame, i, rest, &mut f.types, out)?;
+                        let count = shape.len();
+                        // Inline frames have no constructor label. Keep keys disjoint
+                        // from every real entry and previously reserved frame.
+                        let key = (0..=u32::MAX).rev().find(|k| {
+                            !self.shapes.contains_key(k) && !bodies.iter().any(|b| b.entry == Some(Label(*k)))
+                        })?;
+                        self.shapes.insert(key, shape);
+                        objects.insert(parent, (key, uses[parent.index()].checked_sub(count)?));
+                        body = &rest[count + 1..];
+                        continue;
+                    }
+                    Alloc {
                         dest,
                         kind: MirAllocKind::Object { type_id, nfields },
                         elems,
@@ -2687,6 +2709,14 @@ impl<'a> Pool<'a> {
                             args: args.clone(),
                         });
                     }
+                    Cow { src, field: Some(index), .. }
+                        if objects.get(src).is_some_and(|(key, _)| {
+                            matches!(self.shapes.get(key).and_then(|s| s.get(*index as usize)), Some(managed::Field::Nested(_)))
+                        }) =>
+                    {
+                        self.failure.push_str(" on borrowed nested record");
+                        return None;
+                    }
                     Cow {
                         src,
                         dest,
@@ -2787,6 +2817,12 @@ impl<'a> Pool<'a> {
                                 borrowed.insert(*dest);
                                 slices.insert(*dest);
                                 projections.insert(*dest);
+                            }
+                            (managed::Field::Nested(key),MirTy::HeapRef)
+                                if uses[dest.index()]==1 && matches!(rest.iter().find(|i| !matches!(i, Const{..})),
+                                    Some(Call{args,..}) if args.contains(dest)) =>
+                            {
+                                objects.insert(*dest,(*key,1));
                             }
                             (managed::Field::Scalar(_), MirTy::I64 | MirTy::Bool) => (),
                             (managed::Field::Data(layout, _), MirTy::HeapRef)
