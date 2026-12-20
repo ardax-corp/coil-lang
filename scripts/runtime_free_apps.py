@@ -147,7 +147,7 @@ def gate(base, build, stdlib, spool, library, host):
     subprocess.run([cc, "-c", "tests/support/runtime_free_native.c", "-o", base / "extra.o"], check=True)
     subprocess.run(["ar", "rcs", archive, "extra.o"], cwd=base, check=True)
     for fixture, expected, inputs in [
-        ("flags", b"", []), ("table", b"", []), ("native", b"", extra), ("group", b"", []), ("args_fallback", b"", []),
+        ("guard", b"", []), ("flags", b"", []), ("table", b"", []), ("native", b"", extra), ("group", b"", []), ("args_fallback", b"", []),
         ("static", b"ISPRYEBDCA", []), ("cleanup", b"SYABNBBE", []),
     ]:
         src.write_bytes(Path(f"tests/runtime_free_{fixture}.coil.in").read_bytes())
@@ -169,8 +169,12 @@ def gate(base, build, stdlib, spool, library, host):
     marker.unlink()
     body = src.read_text()
     static = Path("tests/runtime_free_static.coil.in").read_text()
+    guard = Path("tests/runtime_free_guard.coil.in").read_text()
     rows = Path("tests/runtime_free_rows.coil.in").read_text()
     for change, diagnostic in [
+        (guard.replace("checked(6) != 6 { exit(18)", "checked(10) != 10 { exit(18)"),
+         b"conflicting constant arguments"),
+        (guard.replace("checked(6)", "checked(5)"), b"Panic"),
         (rows.replace("fn main()", "fn escape(string s) { let _=write(stdout(),to_bytes(s)); }\nfn main()")
              .replace("let _=write(stdout(),to_bytes(rows[j]));", "escape(rows[j]);"), b"may escape"),
         (static.replace("store[1] =", "store[4] ="), b"static vector"),

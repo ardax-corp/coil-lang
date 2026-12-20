@@ -30,6 +30,7 @@ pub(super) struct Pool<'a> {
     slots: &'a [[u32; 3]],
     abi: crate::CAbi,
     active: BTreeSet<u32>,
+    folded: BTreeMap<u32, Vec<(usize, i64)>>,
     signatures: BTreeMap<Text, MirExternSig>,
     pub returns: bootstrap_native::Returns,
     pub functions: BTreeMap<u32, (Vec<Kind>, Kind, MirFunc)>,
@@ -86,6 +87,7 @@ impl<'a> Pool<'a> {
             abi,
             values: startup.literals.clone(),
             active: BTreeSet::new(),
+            folded: BTreeMap::new(),
             functions: BTreeMap::new(),
             signatures: BTreeMap::new(),
             returns: BTreeMap::new(),
@@ -96,15 +98,55 @@ impl<'a> Pool<'a> {
         &mut self,
         target: Label,
         params: Vec<Kind>,
+        facts: Vec<(usize, i64)>,
         bodies: &[NativeBody],
     ) -> Option<Kind> {
         if let Some((prior, result, _)) = self.functions.get(&target.0) {
+            if self
+                .folded
+                .get(&target.0)
+                .is_some_and(|required| !required.iter().all(|fact| facts.contains(fact)))
+            {
+                self.failure = format!(
+                    "conflicting constant arguments to specialized helper {}",
+                    target.0
+                );
+                return None;
+            }
             return (prior == &params).then_some(*result);
         }
         if self.active.len() >= 64 || !self.active.insert(target.0) {
             return None;
         }
         let mut f = bodies.iter().find(|w| w.entry == Some(target))?.mir.clone();
+        // A dictionary guard can have an unreachable panic edge. Keep the
+        // ordinary ABI and let the compiler prove dead edges from call-site
+        // literals. Every subsequent use of this body must agree with them.
+        if !facts.is_empty()
+            && f.cleanup.is_none()
+            && f.blocks
+                .iter()
+                .any(|b| b.insts.iter().any(|i| matches!(i, Panic { .. })))
+        {
+            let mut defs = Vec::new();
+            for &(index, n) in &facts {
+                let param = *f.params.get(index)?;
+                if f.types[param.index()] != MirTy::I64 {
+                    return None;
+                }
+                let dest = fresh(&mut f.types);
+                f.map_values(|v| if v == param { dest } else { v });
+                defs.push(Const {
+                    dest,
+                    c: MirConst::I64(n),
+                });
+            }
+            f.blocks[f.entry.index()].insts.splice(0..0, defs);
+            native_mir::sccp(&mut f);
+            f.verify().ok()?;
+            f.verify_dominance().ok()?;
+            self.folded.insert(target.0, facts);
+        }
         self.startup.registry.receiver(target, &mut f)?;
         let outer = std::mem::take(&mut self.owns);
         let result = self.prepare(&mut f, bodies, &params, true)?;
@@ -1083,7 +1125,12 @@ impl<'a> Pool<'a> {
                         if !consumed.is_empty() && kinds.contains(&Kind::Vector) {
                             return None;
                         }
-                        let returned = self.function(*target, kinds, bodies)?;
+                        let facts = args
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, v)| constants.get(v).map(|n| (i, *n)))
+                            .collect();
+                        let returned = self.function(*target, kinds, facts, bodies)?;
                         if (returned == Kind::Tagged) != dest_hi.is_some() {
                             return None;
                         }

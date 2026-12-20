@@ -29,7 +29,13 @@ link. Omitting `--runtime-free` selects the usual package path.
 ## Accepted program
 
 The compiler checks unoptimized typed MIR, so even equivalent rewrites
-can be refused. In a parameterless main, match a direct
+can be refused. For a helper containing a panic edge and called with
+integer literals, the compiler uses its existing sparse conditional
+constant propagation pass. Every subsequent call must agree on the
+specialized arguments. A remaining panic edge or conflicting arguments
+rejects the package before linking.
+
+In a parameterless main, match a direct
 `spawn(named_worker, scalar_expression)`. The worker takes and returns
 an int. It can use constants, bitwise AND, OR, XOR and wrapping add,
 subtract and multiply in a single block. Main can use those operations,
