@@ -86,7 +86,21 @@ def check_store(base, build, deps):
         if strict:
             audit(exe, threaded=False)
         subprocess.run([exe], env={}, cwd=base, check=True, timeout=10)
-    print("Pinned TOML store initialization, nested writes and indexed reads passed")
+    # Interpose only the generated object's allocator imports. The explicit
+    # exit witness requires all views and watched strings to drain first.
+    cc = base / "store-cc"
+    subprocess.run(["rustc", "tests/support/runtime_free_cc.rs", "-o", cc], check=True)
+    env = dict(os.environ, COIL_RT_LIB=str(base / "missing.a"),
+               CC_x86_64_unknown_linux_gnu=str(cc), RF_OBJCOPY="objcopy",
+               RF_HEADER=str(Path("tests/runtime_free_text_faults.h").resolve()))
+    probe = base / "store-probe"
+    subprocess.run([build / "coil", "package", "--runtime-free", "--allow-exit", "--no-build-cache",
+                    "--root", deps / "stdlib/src", src, "-o", probe], check=True, env=env)
+    for n in range(26):
+        run = subprocess.run([probe], cwd=base, timeout=10, capture_output=True,
+                             env=dict(RF_PARSE_CASE="1", RF_RECORD_EXIT="1", RF_FAULT=str(n)))
+        assert (run.returncode, run.stdout, run.stderr) == (int(1 <= n <= 24), b"", b""), (n, run)
+    print("Pinned TOML store, nested writes, indexed reads and 24 allocation failures passed")
 
 
 def exercise(launcher, cli, hosted, stdlib, tree):
