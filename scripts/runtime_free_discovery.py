@@ -43,6 +43,7 @@ def gate(base, build, spool, deps, hosted):
     for name, revision in PINS.items():
         check(deps / name, revision)
         roots.extend(["--root", deps / name / "src"])
+    check_store(base, build, deps)
     # Keep the exact bodies from the pinned executable entry. These two
     # private helpers have no importable library module.
     original = (spool / "spool.coil").read_text()
@@ -65,6 +66,28 @@ def gate(base, build, spool, deps, hosted):
         if strict:
             audit(launcher, threaded=False)
         exercise(launcher, cli, hosted, deps / "stdlib", base / (launcher.name + " tree π"))
+
+
+def check_store(base, build, deps):
+    # Exercise the actual pinned private initializer without compiling or
+    # editing the rest of the parser. The extra method observes private slots.
+    text = (deps / "toml/src/toml.coil").read_text()
+    fields = text[text.index("class Store {"):text.index("    pub fn add(")]
+    seed = text[text.index("    static fn empty_slots"):text.index("    fn slot_of(")]
+    template = Path("tests/runtime_free_store.coil.in").read_text()
+    src = base / "store.coil"
+    src.write_text(template.replace("// STORE_AND_INITIALIZERS", fields + seed))
+    for strict in (False, True):
+        exe = base / ("store-free" if strict else "store-host")
+        archive = base / "missing.a" if strict else build / "libcoil.a"
+        subprocess.run([build / "coil", "package", "--allow-exit", "--no-build-cache",
+                        "--root", deps / "stdlib/src", src, "-o", exe,
+                        *(["--runtime-free"] if strict else [])],
+                       check=True, env=dict(os.environ, COIL_RT_LIB=str(archive)))
+        if strict:
+            audit(exe, threaded=False)
+        subprocess.run([exe], env={}, cwd=base, check=True, timeout=10)
+    print("Pinned TOML store initialization and indexed reads passed")
 
 
 def exercise(launcher, cli, hosted, stdlib, tree):

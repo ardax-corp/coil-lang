@@ -1,4 +1,4 @@
-use env::exit;
+use env::{exit,args};
 fn slots(int n) -> Vec<int> {
     let v: Vec<int> = Vec::new();
     let i = 0;
@@ -6,6 +6,7 @@ fn slots(int n) -> Vec<int> {
     return v;
 }
 fn main() {
+    let a = match args() { Result::Ok(v) => v, Result::Err(_) => Vec::new(), };
     let v = slots(16);
-    if v.len() != 16 || v[15] != -1 { exit(3); }
+    if v.len() != 16 || v[a[1].len()] != -1 { exit(3); }
 }

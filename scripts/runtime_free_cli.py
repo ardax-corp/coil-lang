@@ -356,6 +356,20 @@ def main():
                 for args, tail in [([], 'fallback'), (['/abc/def'], 'def'),
                                    (['x/π 🍏'], 'π 🍏'), (['a/'], ''), ([''], '')]:
                     assert run(app, args) == (0, tail.encode(), b'')
+            for name, allocations in [('words', 2), ('vector_layouts', 3), ('empty_place', 2)]:
+                grants = ['--allow-env'] if name == 'words' else []
+                apps = package_process(name, *grants)
+                subprocess.run([*cmd, *grants, '--runtime-free', '-o', probe], env=env, check=True)
+                for n in ([0, 15, 16, 17] if name == 'words' else [0]):
+                    args = ['x' * n] if name == 'words' else []
+                    expected = run(apps[0], args)
+                    assert expected[0] == int(n >= 16) and run(apps[1], args) == expected
+                    for fault in range(allocations + 2):
+                        r = subprocess.run([probe, *args], capture_output=True, timeout=10,
+                                           env={'RF_PARSE_CASE': '1', 'RF_FAULT': str(fault)})
+                        assert (r.returncode, r.stdout, r.stderr) == (
+                            (1, b'', b'') if 1 <= fault <= allocations else expected
+                        ), r
             for app in package_process('byte_fork'):
                 assert run(app, []) == (0, b'', b'')
             subprocess.run([*cmd, '--runtime-free', '-o', probe], env=env, check=True)
