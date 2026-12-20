@@ -277,7 +277,9 @@ def gate(base, build, stdlib, spool, library, host):
              .replace("let i=1;", "let saved: Vec<string> = Vec::new(); let i=1;"), b"unsupported"),
         (guard.replace("checked(6) != 6 { exit(18)", "checked(10) != 10 { exit(18)"),
          b"conflicting constant arguments"),
-        (guard.replace("checked(6)", "checked(5)"), b"Panic"),
+        # Literal panics now lower. A specialized helper that always panics
+        # still has no supported return frame and must fail before linking.
+        (guard.replace("checked(6)", "checked(5)"), b"checked: invalid result frame"),
         (rows.replace("fn main()", "fn escape(string s) { let _=write(stdout(),to_bytes(s)); }\nfn main()")
              .replace("let _=write(stdout(),to_bytes(rows[j]));", "escape(rows[j]);"), b"may escape"),
         (merged.replace("out.push(piece);", "out.push(piece); out.push(s);"), b"unsupported"),
