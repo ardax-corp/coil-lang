@@ -589,9 +589,18 @@ snapshot and release operations as the other supported vectors.
 A nonescaping record initialized without arguments can contain empty
 vectors and one scalar vector built by a checked initializer with a
 constant argument. The caller owns the views. The pinned discovery check
-extracts the TOML store constructor and its slot initializer, then reads
-the initial slots. It does not exercise parser mutation or escape of a
-nested store.
+extracts the TOML store constructor, slot initializer and insertion method.
+A fresh parent can lend its unique child to one direct receiver call.
+The compiler checks the field index and layout before permitting a scalar
+write or a vector append. The test inserts two rows, reads the integer,
+Boolean and float lanes, checks text lengths and injects failures at all
+24 allocation sites. This covers the store inside a frame. The complete
+decoder still needs structured error propagation and store escape.
+
+Two-word scalar returns preserve both the payload and discriminator.
+Both words must be provably numeric on every return using the compiler's
+existing ownership analysis. A payload-bearing variant can coexist with
+fieldless variants without mapping the discriminator to a Boolean.
 
 A successful fallible record can carry one integer, Boolean or text
 field. Only single-use construction without a user destructor is eligible.
@@ -603,7 +612,11 @@ The success projection borrows from a watched slot. Error forwarding moves
 the owner only along the exclusive error edge. A checked integer result
 can forward a constructed error when the successful integer is discarded.
 
-Nested records containing mutable views still cannot escape. Raw integer
-addresses have no native destructor contract. The Linux library gate
-requires rejection of SDL's conditional take_c_string wrapper because a
-fatal conversion failure could bypass the subsequent SDL_free.
+Nested records containing mutable views still cannot escape. On Linux
+x86-64 GNU a sequential SDL string conversion may take a literal null
+or a single-use owned address directly from SDL_GetPrefPath or
+SDL_GetClipboardText. Its checked nonnull edge calls SDL_free. A
+nonallocating guard protects the address if conversion exits early.
+A borrow from SDL_GetBasePath cannot enter that ownership path. The
+library gate exercises real preference paths, a null result, invalid
+UTF-8 and allocation failures. It does not access a system clipboard.

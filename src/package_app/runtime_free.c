@@ -216,7 +216,30 @@ int64_t rf_close_watch(int64_t slot) {
     if ((intptr_t)watched != slot) abort();
     return rf_unwatch(watched->text);
 }
+#ifdef RF_SDL_OWNER
+// Only synchronous, non-reentrant conversions. The normal path uses
+// the original typed destructor. Only fatal exits consume this guard.
+extern void SDL_free(void *);
+static int64_t pending_native;
+int64_t rf_arm_native(int64_t ptr) {
+    if (pending_native) abort();
+    pending_native = ptr;
+    return 0;
+}
+int64_t rf_disarm_native(int64_t ptr) {
+    if (pending_native != ptr) abort();
+    pending_native = 0;
+    return 0;
+}
+#endif
 int64_t rf_exit(int64_t code) {
+#ifdef RF_SDL_OWNER
+    if (pending_native) {
+        int64_t ptr = pending_native;
+        pending_native = 0;
+        SDL_free((void *)(intptr_t)ptr);
+    }
+#endif
 #ifdef RF_FILES
     if (active_file >= 0) rf_file_close(2LL * active_file);
 #endif

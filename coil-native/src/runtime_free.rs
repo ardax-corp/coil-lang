@@ -447,6 +447,7 @@ fn check_worker(worker: &MirFunc) -> Result<(), String> {
 #[derive(Default)]
 pub struct Startup {
     pub allow_children: bool,
+    pub sdl_owner: bool,
     pub buffers: buffers::Buffers,
     pub channels: BTreeSet<u32>,
     pub debug: common::ProgramDebug,

@@ -5,6 +5,7 @@ mod channel;
 mod child;
 mod file;
 mod managed;
+mod native_owner;
 mod read;
 mod result;
 use MirInst::*;
@@ -17,6 +18,7 @@ pub(super) enum Kind {
     Word,
     ScalarPair,
     Float,
+    NativeOwner,
     Text,
     TextLen(i64),
     Table,
@@ -340,6 +342,7 @@ impl<'a> Pool<'a> {
             return None;
         }
         let scalar_pair = helper && params.iter().all(|k| *k == Kind::Word) && scalar_return_pair(f);
+        let disposing = params == [Kind::NativeOwner];
         let can_start = self.checked_index && self.startup.allow_children;
         let mut launch = None;
         if can_start
@@ -799,7 +802,7 @@ impl<'a> Pool<'a> {
                 (Kind::Text, MirTy::HeapRef) => {
                     borrowed.insert(v);
                 }
-                (Kind::Word, MirTy::I64 | MirTy::Bool) | (Kind::Float, MirTy::F64) => (),
+                (Kind::NativeOwner, MirTy::I64) | (Kind::Word, MirTy::I64 | MirTy::Bool) | (Kind::Float, MirTy::F64) => (),
                 _ => return None,
             }
         }
@@ -3114,6 +3117,21 @@ impl<'a> Pool<'a> {
                         }
                         let may_store =
                             kinds.iter().any(|k| matches!(k, Kind::Vector | Kind::Rows));
+                        let mut guard = None;
+                        if self.checked_index && self.startup.sdl_owner
+                            && let [p] = args.as_slice()
+                            && kinds == [Kind::Word]
+                            && native_owner::disposer(&bodies.iter().find(|w| w.entry == Some(*target))?.mir, bodies).is_some()
+                        {
+                            let previous = old.len().checked_sub(body.len())?.checked_sub(1)?;
+                            if constants.get(p) != Some(&0)
+                                && (uses[p.index()] != 1 || !native_owner::acquired(&old[previous], *p)) {
+                                self.failure.push_str(" requires a direct owned SDL pointer or null");
+                                return None;
+                            }
+                            kinds[0] = Kind::NativeOwner;
+                            guard = Some(*p);
+                        }
                         let caller = self.failure.clone();
                         let passes_record = kinds
                             .iter()
@@ -3618,13 +3636,21 @@ impl<'a> Pool<'a> {
                         for v in &consumed {
                             watch(&mut f.types, out, *v);
                         }
+                        if let Some(p) = guard {
+                            if returned != Kind::Owned { return None; }
+                            out.push(direct(fresh(&mut f.types), "rf_arm_native", &[p]));
+                        }
                         out.push(call);
+                        if let Some(p) = guard {
+                            out.push(direct(fresh(&mut f.types), "rf_disarm_native", &[p]));
+                        }
                         out.extend(transfers);
                         // Share the checked pair lifetime for repeated reads of
                         // one owner. Only a proven replacement cycle can carry
                         // the borrow over a back edge.
                         if (Some(*dest) == replacement
                             || ctor_inputs.contains(dest)
+                            || (disposing && direct_returns.values().any(|v| v == dest))
                             || uses[dest.index()] > 1)
                             && returned == Kind::Owned
                         {

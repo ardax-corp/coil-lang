@@ -59,6 +59,48 @@ def rust_symbols(path):
     return {s.split()[-1] for s in lines if re.search(r" (?:_R|_ZN|__rust_|rust_)", s)}
 
 
+def native_ownership(args, build, sdl_lib, vk_lib):
+    src = Path("owner.coil")
+    src.write_bytes((TESTS / "runtime_free_sdl_owner.coil.in").read_bytes())
+    env = dict(os.environ, LD_LIBRARY_PATH=f"{sdl_lib}:{vk_lib}", LIBRARY_PATH=str(vk_lib),
+               XDG_DATA_HOME=str(Path.cwd() / "π data"))
+    env.pop("RF_FAULT", None)
+    sp.run(["cc", "-c", TESTS / "support/runtime_free_sdl.c", "-o", "owner.o"], check=True)
+    wrap = "--link-arg=-Wl,--wrap=SDL_GetPrefPath,--wrap=SDL_GetBasePath,--wrap=SDL_free,--wrap=exit"
+    common = [*args, wrap, "--link-arg=" + str(Path.cwd() / "owner.o"), src]
+    env["COIL_RT_LIB"] = str(build / "libcoil.a")
+    sp.run([*common, "-o", "owner-host"], env=env, check=True)
+    sp.run(["./owner-host"], env=env, check=True, timeout=20)
+    env["COIL_RT_LIB"] = str(Path.cwd() / "absent.a")
+    tool = Path.cwd() / "fault-cc"
+    sp.run(["rustc", TESTS / "support/runtime_free_cc.rs", "-o", tool], check=True)
+    env.update(CC_x86_64_unknown_linux_gnu=str(tool), RF_OBJCOPY="objcopy",
+               RF_HEADER=str(TESTS / "runtime_free_text_faults.h"))
+    exe = Path.cwd() / "owner-free"
+    sp.run([*common, "--runtime-free", "-o", exe], env=env, check=True)
+    audit(exe, threaded=False)
+    # Real base path borrow, explicit null, valid owned path, invalid UTF-8,
+    # null from the producer. Assert both native and Coil drains before exit.
+    for n in range(11):
+        code = int(1 <= n <= 9)
+        count = 0 if n in (1, 2, 3) else 1 if n in (4, 5) else 2
+        run = sp.run([exe], env=dict(env, RF_PARSE_CASE="1", RF_RECORD_EXIT="1", RF_FAULT=str(n)),
+                     capture_output=True, text=True, timeout=20)
+        assert (run.returncode, run.stdout, run.stderr) == (
+            code, "", f"before exit {code} acquired={count} released={count}\n"), (n, run)
+    # The same helper has already been specialized for a real owner.
+    # A subsequent borrowed argument must still fail before linking.
+    src.write_text('use env::exit;\nuse sdl3::sys::{take_c_string, SDL_GetBasePath, SDL_GetPrefPath};\n'
+                   'fn main() {\n'
+                   '    if take_c_string(SDL_GetPrefPath("coil","sample")).len() < 1 { exit(3); }\n'
+                   '    if take_c_string(SDL_GetBasePath()).len() < 1 { exit(4); }\n}\n')
+    rejected = sp.run([*args, "--runtime-free", src, "-o", "bad-owner"], env=env,
+                      capture_output=True, text=True)
+    assert rejected.returncode and "requires a direct owned SDL pointer" in rejected.stderr
+    assert not Path("bad-owner").exists()
+    print("SDL owner, borrowed, null, invalid UTF-8 and nine allocation failures passed")
+
+
 def gate(build, std, tls, archive, graphics_std, sdl, vk, sdl_lib, vk_lib):
     for folder, sha in zip((std, tls, graphics_std, sdl, vk), (
             "597d093c9d316048b9e3587e828ef391006555b1", "ed7b96c76730b504c04588e77ab0d32670345359",
@@ -86,21 +128,7 @@ def gate(build, std, tls, archive, graphics_std, sdl, vk, sdl_lib, vk_lib):
                 args.extend(["--allow-dload", lib, "--dload-trusted", lib, "--ffi-search-path", path,
                              "--ffi-native", f"name={lib},version={version},path={path}"])
         if name == "graphics":
-            # The integer address has no unwind contract. The later SDL_free
-            # cannot be assumed to run when the conversion fails.
-            probe = Path("take.coil")
-            probe.write_text('use sdl3::sys::{take_c_string, SDL_GetPrefPath};\n'
-                             'use env::exit;\nfn main() {\n'
-                             '    if take_c_string(0) != "" { exit(3); }\n'
-                             '    if take_c_string(SDL_GetPrefPath("coil", "sample")).len() < 1 { exit(4); }\n'
-                             '}\n')
-            rejected = sp.run([*args, "--runtime-free", probe, "-o", "take-strict"],
-                              env=dict(os.environ, COIL_RT_LIB=str(Path.cwd() / "absent.a")),
-                              capture_output=True, text=True)
-            assert rejected.returncode and "unsupported" in rejected.stderr and (
-                "take_c_string" in rejected.stderr and not Path("take-strict").exists()
-            ), rejected
-            print("Unregistered conditional free rejected before link")
+            native_ownership(args, build, sdl_lib, vk_lib)
         for strict in (False, True):
             app = Path.cwd() / (name + ("-strict" if strict else "-hosted"))
             link = app.with_suffix(".map")

@@ -58,6 +58,11 @@ pub(super) fn package(
     }
     let mut startup = coil_native::runtime_free::Startup {
         debug: debug.clone(),
+        sdl_owner: target.triple == "x86_64-unknown-linux-gnu"
+            && symbols.iter().any(|(_, name)| name == "SDL_free")
+            && symbols.iter().filter(|(_, name)| matches!(name.as_str(),
+                "SDL_free" | "SDL_GetPrefPath" | "SDL_GetClipboardText" | "SDL_memcpy" | "SDL_strlen"))
+                .all(|(lib, _)| machine::dload_request_stem(lib) == "SDL3"),
         allow_children: target.triple == "x86_64-unknown-linux-gnu" && pipeline.host_grants().allow_exec,
         layouts: program.struct_layouts.clone(),
         ..Default::default()
@@ -338,6 +343,9 @@ pub(super) fn package(
     let tables = &startup.tables;
     // Emit only compiler-owned names, in the same order as the object.
     let mut adapter = String::new();
+    if startup.sdl_owner {
+        adapter.push_str("#define RF_SDL_OWNER 1\n");
+    }
     if startup.vector_init.is_some() {
         adapter.push_str("#define RF_VECTOR_INIT 1\n");
     }
