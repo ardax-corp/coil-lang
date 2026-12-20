@@ -158,6 +158,13 @@ struct Payload {
     status: Option<ValueId>,
 }
 
+pub(super) struct ReturnFrame<'a> {
+    pub(super) borrowed: &'a BTreeSet<ValueId>,
+    pub(super) owned: &'a mut BTreeSet<ValueId>,
+    pub(super) views: &'a mut Views,
+    pub(super) constants: &'a BTreeMap<ValueId, i64>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub(super) converted: BTreeSet<ValueId>,
@@ -583,11 +590,14 @@ impl State {
         term: &mut Terminator,
         types: &mut Vec<MirTy>,
         out: &mut Vec<MirInst>,
-        borrowed: &BTreeSet<ValueId>,
-        owned: &mut BTreeSet<ValueId>,
-        views: &mut Views,
-        constants: &BTreeMap<ValueId, i64>,
+        frame: ReturnFrame<'_>,
     ) -> Option<()> {
+        let ReturnFrame {
+            borrowed,
+            owned,
+            views,
+            constants,
+        } = frame;
         let Terminator::Return {
             lo: Some(v),
             hi,

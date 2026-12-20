@@ -4093,10 +4093,12 @@ impl<'a> Pool<'a> {
                     term,
                     &mut f.types,
                     out,
-                    &borrowed,
-                    &mut owned,
-                    &mut views,
-                    &constants,
+                    structured::ReturnFrame {
+                        borrowed: &borrowed,
+                        owned: &mut owned,
+                        views: &mut views,
+                        constants: &constants,
+                    },
                 )?;
                 result = Some(Kind::Structured(layout));
             } else if let Some(Terminator::Return {
