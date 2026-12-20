@@ -37,6 +37,7 @@ mod bootstrap_bytes {
             | "rf_items"
             | "rf_view_length"
             | "coil_bootstrap_rf_release"
+            | "rf_mkdir_one"
             | "rf_count"
             | "rf_exit" => (&[I64], Some(I64)),
             "free" => (&[I64], None),
@@ -446,6 +447,9 @@ pub struct PackageObject {
     pub workers: usize,
     pub literals: Vec<String>,
     pub retry_output: bool,
+    pub process_text: bool,
+    pub metadata: bool,
+    pub mkdir: bool,
 }
 pub fn object(
     target: &str,
@@ -519,7 +523,7 @@ pub fn object(
     main.verify_dominance()?;
     let mut symbols = imports.to_vec();
     if text {
-        text::helpers(&mut module, target == "x86_64-pc-windows-gnu")?;
+        text::helpers(&mut module, target == "x86_64-pc-windows-gnu", pool.mkdir)?;
         let mut app = bootstrap_native::Words {
             returns: &pool.returns,
             functions: Default::default(),
@@ -577,6 +581,9 @@ pub fn object(
         workers: workers.len(),
         literals: pool.values,
         retry_output: pool.retry_output,
+        process_text: pool.process_text,
+        metadata: pool.metadata,
+        mkdir: pool.mkdir,
     })
 }
 

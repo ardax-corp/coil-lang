@@ -42,6 +42,34 @@ int64_t rf_write(int64_t buf, int64_t n) {
 #include <poll.h>
 #include <errno.h>
 #include <unistd.h>
+#if defined(RF_METADATA) || defined(RF_MKDIR)
+#include <sys/stat.h>
+#endif
+#ifdef RF_MKDIR
+int64_t rf_mkdir_one(int64_t path) {
+    const char *s = (const char *)(intptr_t)path;
+    if (mkdir(s, 0777) == 0) return 0;
+    if (errno == ENOENT) return 2;
+    struct stat info;
+    return stat(s, &info) == 0 && S_ISDIR(info.st_mode) ? 0 : 1;
+}
+#endif
+#ifdef RF_METADATA
+int64_t rf_metadata(int64_t path, int64_t mode) {
+    const char *s = (const char *)(intptr_t)path;
+    struct stat info;
+    if ((mode == 3 ? lstat(s, &info) : stat(s, &info)) != 0)
+        return errno == ENOENT ? 0 : -1;
+    switch (mode) {
+        case 0: return 1;
+        case 1: return !!S_ISREG(info.st_mode);
+        case 2: return !!S_ISDIR(info.st_mode);
+        case 3: return !!S_ISLNK(info.st_mode);
+        default: abort();
+    }
+}
+int64_t rf_metadata_error(int64_t result) { return result < 0; }
+#endif
 
 // Match stream_stdout and alloc_stream. A discarded write may be short.
 static int64_t write_stream(int stream,int64_t buf, int64_t n) {
@@ -211,6 +239,112 @@ int64_t rf_lane(int64_t ptr, int64_t index, int64_t lane) {
 }
 void rf_arithmetic_error(void) { rf_exit(1); }
 int64_t rf_require(int64_t value) { if (!value) rf_exit(1); return value; }
+#ifdef RF_PROCESS
+// The compiler accepts only matches that discard EnvError. One denotes
+// that edge. Zero denotes allocator failure, never a successful pointer.
+extern int64_t coil_bootstrap_rf_slice(int64_t, int64_t, int64_t);
+static int64_t copy_process_text(const char *s) {
+    return coil_bootstrap_rf_slice((intptr_t)s, 0, INT64_MAX);
+}
+#ifdef RF_WIN
+static int64_t process_text(const wchar_t *key) {
+    DWORD capacity = key ? GetEnvironmentVariableW(key, NULL, 0)
+                         : GetCurrentDirectoryW(0, NULL);
+    if (!capacity) {
+        if (key && GetLastError() == ERROR_SUCCESS) return copy_process_text("");
+        return 1;
+    }
+    wchar_t *wide = malloc((size_t)capacity * sizeof *wide);
+    if (!wide) return 0;
+    DWORD n = key ? GetEnvironmentVariableW(key, wide, capacity)
+                  : GetCurrentDirectoryW(capacity, wide);
+    int64_t result = 1;
+    if (n && n < capacity) {
+        // Same conversion as argv. Only cwd permits replacement characters.
+        DWORD flags = key ? WC_ERR_INVALID_CHARS : 0;
+        int size = WideCharToMultiByte(CP_UTF8, flags, wide, -1, NULL, 0, NULL, NULL);
+        if (size) {
+            char *buf = malloc((size_t)size);
+            if (!buf) result = 0;
+            else if (WideCharToMultiByte(CP_UTF8, flags, wide, -1, buf, size, NULL, NULL))
+                result = copy_process_text(buf);
+            free(buf);
+        }
+    }
+    free(wide);
+    return result;
+}
+static int64_t variable(const char *name) {
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, NULL, 0);
+    if (!n) return 1;
+    wchar_t *key = malloc((size_t)n * sizeof *key);
+    if (!key) return 0;
+    int64_t result = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, key, n)
+                     ? process_text(key) : 1;
+    free(key);
+    return result;
+}
+#else
+// Return the size of the valid scalar or the negated length of the
+// maximal ill-formed prefix. Never consume the next valid leading byte.
+static int utf8_prefix(const unsigned char *p) {
+    unsigned c = p[0];
+    if (c < 128) return 1;
+    if (c < 0xc2 || c > 0xf4) return -1;
+    if (p[1] < (c == 0xe0 ? 0xa0 : c == 0xf0 ? 0x90 : 0x80) ||
+        p[1] > (c == 0xed ? 0x9f : c == 0xf4 ? 0x8f : 0xbf)) return -1;
+    if (c < 0xe0) return 2;
+    if ((p[2] & 0xc0) != 0x80) return -2;
+    if (c < 0xf0) return 3;
+    return (p[3] & 0xc0) == 0x80 ? 4 : -3;
+}
+static int64_t variable(const char *name) {
+    const char *value = getenv(name);
+    if (!value) return 1;
+    for (const unsigned char *p = (const unsigned char *)value; *p;) {
+        int n = utf8_prefix(p);
+        if (n < 0) return 1;
+        p += n;
+    }
+    return copy_process_text(value);
+}
+static int64_t process_text(void *unused) {
+    (void)unused;
+    char *path;
+    for (size_t cap = 256;; cap *= 2) {
+        path = malloc(cap);
+        if (!path) return 0;
+        if (getcwd(path, cap)) break;
+        int err = errno;
+        free(path);
+        if (err != ERANGE || cap > SIZE_MAX/2) return 1;
+    }
+    size_t len = strlen(path);
+    char *buf = len <= (SIZE_MAX-1)/3 ? malloc(3*len+1) : NULL;
+    if (!buf) { free(path); return 0; }
+    char *out = buf;
+    for (const unsigned char *p = (const unsigned char *)path; *p;) {
+        int n = utf8_prefix(p);
+        if (n < 0) { memcpy(out, "\xef\xbf\xbd", 3); out += 3; p -= n; }
+        else { memcpy(out, p, n); out += n; p += n; }
+    }
+    *out = 0;
+    int64_t result = copy_process_text(buf);
+    free(buf);
+    free(path);
+    return result;
+}
+#endif
+int64_t rf_cwd(int64_t unused) {
+    (void)unused;
+    return rf_require(process_text(NULL));
+}
+int64_t rf_var(int64_t key) {
+    const char *name = (const char *)(intptr_t)key;
+    if (!*name || strchr(name, '=')) return 1;
+    return rf_require(variable(name));
+}
+#endif
 
 #ifndef RF_SINGLE
 typedef struct {

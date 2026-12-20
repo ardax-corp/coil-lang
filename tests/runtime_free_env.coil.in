@@ -1,0 +1,19 @@
+use env::{cwd, var, exit};
+use io::{write, stdout};
+use string::to_bytes;
+fn current_dir() -> Result<string, string> {
+    return match cwd() {
+        Result::Ok(c) => c,
+        Result::Err(_) => raise "cannot read the current directory",
+    };
+}
+fn main() {
+    match current_dir() {
+      Result::Ok(c) => { let _ = write(stdout(), to_bytes(c)); },
+      Result::Err(e) => { let _ = write(stdout(), to_bytes(e)); exit(22); },
+    }
+    match var("COIL_PROBE") {
+      Result::Ok(c) => { let _ = write(stdout(), to_bytes(c)); },
+      Result::Err(_) => exit(23),
+    }
+}

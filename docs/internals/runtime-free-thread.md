@@ -429,3 +429,29 @@ proven constant by the existing MIR pass and a pure forwarding constructor.
 The aggregate storage limit remains 65,536 float words. There is no
 allocation to unwind for these static cells. User-defined drops, dynamic
 capacity and channel ownership remain unsupported here.
+
+### Process strings and checked path queries
+
+Single-threaded strict text packages can match `env::cwd` and
+`env::var` when the error payload is ignored. The variable read still
+requires `--allow-env`. Unix cwd replaces malformed UTF-8 subsequences,
+whereas a non-Unicode variable takes the error branch. Windows uses
+the wide APIs and converts from UTF-16 with the corresponding policy.
+The adapter releases its OS scratch space after copying into Coil storage.
+
+A checked helper may return both arms of a string result by ownership.
+Only aligned owning allocations carry a low-bit tag. Immediate forwarding
+preserves the tag, matching consumes it and an ignored string error drops
+its owner. If one branch returns borrowed text and another returns an
+allocation, the selected borrowed branch makes a copy before frame exit.
+This also lets a caller release a temporary path after a helper returns an
+independently owned error.
+
+On Unix, `--allow-read` enables checked Boolean matches on `exists`,
+`is_file`, `is_dir` and `is_symlink`. `--allow-write` enables the checked
+unit match on `create_dir_all`. The Coil helper tries the path first and
+uses a private copy for missing prefixes. The OS resolves symlinks and
+parent components. Typed host error inspection, Windows filesystem
+queries and environment mutation remain outside this profile.
+Run `scripts/runtime_free_cli.py` with the CLI directory, matching
+stdlib source and pinned Spool source to compare the supported paths.

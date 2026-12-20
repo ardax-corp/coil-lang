@@ -8,6 +8,83 @@ import tempfile
 from runtime_free_smoke import audit
 
 
+def tree_checks(apps):
+    for app in apps:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'file').touch()
+            (root / 'alias').symlink_to('dir')
+            for name, ok in [('', True), ('dir/π space/leaf', True), ('dir/π space/leaf', True),
+                             ('dir//b/', True), ('alias/sub', True), ('x/../y', True),
+                             ('file/child', False), ('file', True)]:
+                r = subprocess.run([app, name], cwd=root, env={}, timeout=15, capture_output=True)
+                assert (r.returncode, r.stdout, r.stderr) == (
+                    0 if ok else 22, b'' if ok else ('mkdir failed: ' + name).encode(), b''), r
+                if ok and name != 'file':
+                    assert (root / name).is_dir()
+            assert (root / 'dir/sub').is_dir() and (root / 'file').is_file()
+
+
+def process_checks(base, package):
+    # Run after linking, from a directory unrelated to the project.
+    work = base / "Sofia π 🍎"
+    work.mkdir()
+    work = work.resolve()
+
+    def compare(apps, status, output=b"", args=(), env=None, cwd=work, deleted=False):
+        for app in apps:
+            if deleted:
+                cwd.mkdir()
+            run = subprocess.run([app, *args], cwd=cwd, env=env or {}, timeout=15,
+                                 preexec_fn=cwd.rmdir if deleted else None, capture_output=True)
+            assert (run.returncode, run.stdout, run.stderr) == (status, output, b""), run
+
+    env_apps = package("env", "--allow-env")
+    path = str(work).encode()
+    compare(env_apps, 0, path + b"ok", env={"COIL_PROBE": "ok"})
+    compare(env_apps, 23, path)
+    if os.name != "nt":
+        compare(env_apps, 0, path, env={"COIL_PROBE": ""})
+        compare(env_apps, 23, path, env={b"COIL_PROBE": b"\xff"})
+    if sys.platform == "linux":
+        raw = os.fsencode(work) + b"/\xe1\x80X\xed\xa0\x80"
+        os.mkdir(raw)
+        compare(env_apps, 23, raw.decode("utf8", "replace").encode(), cwd=raw)
+        compare(env_apps, 22, b"cannot read the current directory", cwd=work / "gone", deleted=True)
+    paths = package("paths")
+    for name, status, expected in [("", 0, path), ("a π", 0, path + "/a π".encode()),
+                                   ("/abs", 0, b"/abs"), ("bad", 22, b"usage"),
+                                   ("fail", 22, b"fail: invalid")]:
+        compare(paths, status, expected, [name])
+    sub = package("sub")
+    for name, status, expected in [("", 0, b""), ("abc", 0, b"a"), ("π", 22, b"utf8")]:
+        compare(sub, status, expected, [name])
+    valid = package("valid")
+    for name in ["a", "Upper", "_", "a0-", "x" * 64]:
+        compare(valid, 0, args=[name])
+    for name in ["", "1", "a.b", "abπ", "x" * 65]:
+        compare(valid, 2, args=[name])
+    if os.name != "nt":
+        metadata = package("metadata", "--allow-read")
+        item = work / "item"
+        compare(metadata, 0)
+        item.touch()
+        compare(metadata, 3)
+        item.unlink()
+        item.mkdir()
+        compare(metadata, 5)
+        item.rmdir()
+        item.symlink_to("missing")
+        compare(metadata, 8)
+        (work / "missing").touch()
+        compare(metadata, 11)
+        item.unlink()
+        item.symlink_to("item")
+        compare(metadata, 64)
+        tree_checks(package("tree", "--allow-read", "--allow-write"))
+    print("Matched cwd, variable, path, UTF-8 slice and supported metadata cases")
+
+
 def main():
     build, stdlib, spool = (Path(p).resolve() for p in sys.argv[1:])
     windows = os.name == 'nt'
@@ -182,6 +259,17 @@ def main():
             for app in (normal, trial):
                 assert run(app, args) == (code, text.encode(), b''), (app, args[:5])
         print('Eight parsed-vector and option lookup comparisons passed')
+
+        def package_process(name, *grants):
+            src.write_bytes(Path(f'tests/runtime_free_{name}.coil.in').read_bytes())
+            subprocess.run([*cmd, *grants, '-o', normal], check=True,
+                           env=dict(os.environ, COIL_RT_LIB=str(build / 'libcoil.a')))
+            subprocess.run([*cmd, *grants, '--runtime-free', '-o', trial], check=True,
+                           env=dict(os.environ, COIL_RT_LIB=str(base / 'missing.a')))
+            audit(trial, threaded=False)
+            return normal, trial
+
+        process_checks(base, package_process)
 
 
 if __name__ == '__main__':

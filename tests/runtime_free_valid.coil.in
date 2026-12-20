@@ -1,0 +1,7 @@
+use util::valid_pkg_name;
+use env::{args, exit};
+
+fn main() {
+    let a = match args() { Result::Ok(v) => v, Result::Err(_) => Vec::new(), };
+    if !valid_pkg_name(a[1]) { exit(2); }
+}

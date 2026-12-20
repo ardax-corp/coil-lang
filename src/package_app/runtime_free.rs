@@ -320,6 +320,9 @@ pub(super) fn package(
         workers: count,
         literals,
         retry_output,
+        process_text,
+        metadata,
+        mkdir,
     } = coil_native::runtime_free::object(
         target.triple,
         main.mir.clone(),
@@ -334,6 +337,15 @@ pub(super) fn package(
     let mut adapter = String::new();
     if startup.vector_init.is_some() {
         adapter.push_str("#define RF_VECTOR_INIT 1\n");
+    }
+    if mkdir {
+        adapter.push_str("#define RF_MKDIR 1\n");
+    }
+    if metadata {
+        adapter.push_str("#define RF_METADATA 1\n");
+    }
+    if process_text {
+        adapter.push_str("#define RF_PROCESS 1\n");
     }
     if retry_output {
         adapter.push_str("#define RF_RETRY_OUTPUT 1\n");
@@ -411,6 +423,9 @@ pub(super) fn package(
         fs::write(&src, adapter).map_err(|e| e.to_string())?;
         fs::write(&obj, object).map_err(|e| e.to_string())?;
         cmd.args(["-std=c11", "-O2", platform]);
+        if metadata && platform == "-DRF_GNU" {
+            cmd.arg("-D_POSIX_C_SOURCE=200809L");
+        }
         if count == 0 {
             cmd.arg("-DRF_SINGLE");
         }
