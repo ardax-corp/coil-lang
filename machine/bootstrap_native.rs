@@ -388,6 +388,8 @@ fn emit_body(
                                 reject(m, &mut b, overflow);
                                 result
                             }
+                            // The strict verifier admits only positive constant divisors.
+                            Rem if words.is_some() => b.ins().srem(l, r),
                             Div if words.is_some() => {
                                 let zero = b.ins().icmp_imm_s(IntCC::Equal, r, 0);
                                 let minus_one = b.ins().icmp_imm_s(IntCC::Equal, r, -1);

@@ -455,7 +455,15 @@ impl State {
         let direct = usize::from(returns.get(taken) == Some(&id));
         self.remaining
             .insert(id, uses[id.index()].checked_sub(direct)?);
+        self.succeeded.insert(id, *taken);
         self.failed.insert(id, *not_taken);
+        Some(())
+    }
+    pub(super) fn integer_argument(&mut self, id: ValueId, block: BlockId) -> Option<()> {
+        if self.succeeded.get(&id) != Some(&block) || self.consume(id)?.shape.form != Form::Integer
+        {
+            return None;
+        }
         Some(())
     }
     pub(super) fn test(

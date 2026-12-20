@@ -3066,7 +3066,10 @@ impl<'a> Pool<'a> {
                         let mut kinds = vec![];
                         let mut consumed = vec![];
                         for v in args {
-                            kinds.push(if let Some((key, left)) = objects.get_mut(v) {
+                            kinds.push(if payloads.contains(v){
+                                payloads.integer_argument(*v,b.id)?;
+                                Kind::Word
+                            }else if let Some((key, left)) = objects.get_mut(v) {
                                 *left = left.checked_sub(1)?;
                                 if exclusive.contains(v) {
                                     Kind::Exclusive(*key)

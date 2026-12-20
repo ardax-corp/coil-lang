@@ -182,6 +182,12 @@ fn specialize<'a>(
     helper: bool,
 ) -> Option<Vec<&'a MirFunc>> {
     use MirInst::*;
+    // Signed remainder has no exceptional input with a positive divisor.
+    // Keep zero and variable divisors out until the runtime trap path is shared.
+    let positive: BTreeSet<_> = f.blocks.iter().flat_map(|b|&b.insts).filter_map(|i|match i {
+        Const{dest,c:MirConst::I64(n)} if *n>0=>Some(*dest),
+        _=>None,
+    }).collect();
     let mut workers: Vec<&MirFunc> = Vec::new();
     let mut ops = Vec::new();
     // Values eliminated or repurposed by specialization may never be
@@ -326,6 +332,10 @@ fn specialize<'a>(
                     ..
                 } if text && f.types[src.index()] == MirTy::Bool => {
                     public.insert(*src);
+                    b.insts.push(i.clone());
+                }
+                Bin {op:MirBinOp::Rem,ty:MirTy::I64,rhs,..} if text && positive.contains(rhs) => {
+                    public.extend(i.operands());
                     b.insts.push(i.clone());
                 }
                 Call { args, .. } if text => {
