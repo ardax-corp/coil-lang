@@ -2880,6 +2880,10 @@ impl<'a> Pool<'a> {
                         dest_hi,
                         dest_more,
                     } if dest_more.is_empty() => {
+                        if let Some(callee) = bodies.iter().find(|w| w.entry == Some(*target)) {
+                            self.failure.push_str(" to ");
+                            self.failure.push_str(&callee.name);
+                        }
                         let mut indexed = vec![];
                         for a in args {
                             if let Some(array) = indexed_calls.remove(a) {
