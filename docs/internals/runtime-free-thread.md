@@ -54,7 +54,7 @@ and explicitly reap that test thread after checking the remaining reference.
 
 There is no managed heap, panic handling, dynamic FFI, handle aliasing,
 closure capture, shared spawn, detach, pool, embedding or worker-count
-control. Unsupported MIR and additional link inputs fail before the SDK
+control. Unsupported MIR and unresolved externs fail before the SDK
 driver runs. No hosted fallback exists.
 
 ## SDK selection
@@ -102,13 +102,11 @@ required for `env::exit`.
 
 Arguments and NUL-free literals are immutable process-lifetime views.
 The supported operations are indexing, argument count, equality,
-selection between borrowed strings and zero-argument functions whose
-entire body returns a literal. A named worker returns the concatenation
-of its input with one literal in either order. No user FFI is allowed
-in this profile.
+selection between borrowed strings and direct helper calls. A named worker returns the concatenation
+of its input with one literal in either order.
 
 The worker returns an owned, terminated string. A successful join
-transfers ownership to a single immediate, discarded
+transfers ownership to a single consumer, such as a discarded
 `write(stdout(), to_bytes(text))`. A failed wait leaves cleanup to the
 last job reference. The compiler checks the match edges, use counts
 and handle flow before linking. Reusing the result, retaining its
@@ -152,8 +150,8 @@ Full Spool remains outside the profile. Its pinned build uses four
 static initializers, two startup calls and nine TLS imports. Its
 dispatcher also uses managed collections, tasks, finalizers, file and
 network I/O, environment access and process control. Even its general
-terminal output loop uses `write_from` and `wait_writable`. Linking
-the TLS archive is itself an unsupported additional link input.
+terminal output loop uses `write_from` and `wait_writable`. The native link can now receive the TLS archive. Its managed signatures
+and the finalizer registration step still require runtime support.
 
 ## Spool-managed application gate
 
@@ -184,3 +182,43 @@ The gate checks the map, imports and symbols, then runs all three apps
 outside the project with an empty environment. The path library supplies
 the worker and version. A second strict build changes only its prefix
 to prove the dependency contributes to the executable.
+
+## Direct calls and application data
+
+A parameterless main can run without starting a worker. The text profile
+also admits direct calls with a single return and an acyclic call graph
+(up to 64 nested helpers). Each function must have one consistent set
+of parameter and result representations. Integer arithmetic checks
+overflow and division errors. These errors and invalid indices end
+the process with status 1. This subset lacks hosted panic diagnostics.
+
+The strict backend consumes typed MIR before the managed backend's
+reference-count pass. It borrows arguments, literals and read-only
+two-lane raw tables restored from the compiler snapshot. Only length
+and checked pair reads are supported on the tables. A concatenation
+produces a unique allocation. An owned string must have one use in the
+same block, including transfer to a caller. Calls can borrow an owned
+argument only if the result cannot alias it. The compiler inserts drops
+after the call or concatenation. Unsupported ownership flows, mutable
+startup, finalizers and cleanup pads are rejected before linking.
+
+For directly linked declarations the package command uses the existing
+native resolution, static archives, supported shared libraries and
+link arguments in their usual order. The text profile accepts fixed
+Coil int parameters and one int result (C int64_t). Runtime conversions,
+varargs, callbacks and dynamic symbol lookup are unavailable. Supplied
+libraries and additional linker arguments are trusted build inputs.
+Inspect the resulting link map when adding third-party libraries.
+
+To test a package using Spool's cli dependency, check out coil-cli at
+`b1f3e28841c0638cbce72f1c7a1d7f71630bbb20` and use the same inputs as
+the Spool gate above.
+
+```sh
+python3 scripts/runtime_free_apps.py target/release ../coil-stdlib /path/to/spool ../coil-cli
+```
+
+The app calls the dependency's width function on arbitrary input and
+exercises UTF-8 decoding and both Unicode range tables. Immutable
+byte views borrow the text and carry their length into callees. The second check links a C archive and an additional
+object, then verifies a managed signature is refused before invoking CC.

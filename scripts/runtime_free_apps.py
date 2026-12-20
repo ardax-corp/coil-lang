@@ -1,0 +1,121 @@
+"""Native width app using Spool's actual cli dependency and direct native link checks."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from runtime_free_smoke import audit
+from runtime_free_spool import SPOOL, STDLIB, EXT, dependencies
+
+CLI = "b1f3e28841c0638cbce72f1c7a1d7f71630bbb20"
+
+
+def gate(base, build, stdlib, spool, library, host):
+    for path, revision in ((stdlib, STDLIB), (library, CLI)):
+        assert subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip() == revision
+        dest = base / ("stdlib" if path == stdlib else "cli")
+        shutil.copytree(path / "src", dest / "src")
+        shutil.copyfile(path / "coil.toml", dest / "coil.toml")
+    assert hashlib.sha256(spool.read_bytes()).hexdigest() == SPOOL[host]
+    root = base / "app"
+    (root / "src").mkdir(parents=True)
+    manifest = Path("scripts/fixtures/runtime_free_spool/app/coil.toml").read_text()
+    (root / "coil.toml").write_text(manifest.replace('rules = { path = "../display rules" }',
+                                                   'cli = { path = "../cli" }').replace('labeler', 'width'))
+    shutil.copyfile("tests/runtime_free_width.coil.in", root / "src/main.coil")
+    home = base / "home"
+    home.mkdir()
+    cli = build / ("coil" + EXT)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("COIL", "SPOOL"))}
+    env.update(HOME=str(home), USERPROFILE=str(home), COIL_HOME=str(home / ".coil"),
+               XDG_CACHE_HOME=str(home / "cache"), SPOOL_IGNORE_SCRIPTS="1",
+               COIL=str(cli), COIL_RT_LIB=str(build / "libcoil.a"))
+    subprocess.run([spool, "install"], cwd=root, env=env, check=True)
+    plan = json.loads(subprocess.check_output([spool, "flags", "--json", "--for", "build", "--native"],
+                                              cwd=root, env=env))
+    assert root.samefile(plan["root"]) and cli.samefile(plan["coil"])
+    assert (plan["mode"], plan["kind"]) == ("native", "app")
+    flags = plan["flags"] + plan["package"]
+    assert any(f == "--root" and (base / "cli/src").samefile(flags[i + 1]) for i, f in enumerate(flags))
+    hosted, strict, native, wrapper = [base / (name + EXT) for name in ("hosted", "strict", "native", "link")]
+    subprocess.run([spool, "build", "--native", "-o", hosted], cwd=root, env=env, check=True)
+    subprocess.run(["rustc", "--edition=2024", "tests/support/runtime_free_link.rs", "-o", wrapper], check=True)
+    env.update(COIL_RT_LIB=str(base / "missing.a"), LINK_REPORT=str(base))
+    env["CC_" + host.replace("-", "_")] = str(wrapper)
+
+    def package(entry, app, *extra):
+        subprocess.run([cli, "package", *flags, "--no-build-cache", "--runtime-free", *extra,
+                        entry, "-o", app], cwd=root, env=env, check=True)
+        audit(app, threaded=False)
+        dependencies(app)
+        assert (base / "linked.bin").read_bytes() == app.read_bytes()
+        link = (base / "link.map").read_text(errors="replace")
+        assert "coil_bootstrap_rf_main" in link
+        assert not re.search(r"libcoil\.a|\.rlib\b|coil_rt_|__rust_|rust_eh_personality|winpthread", link, re.I)
+
+    package(plan["entry"], strict)
+    dependencies(hosted)
+    for args, expected in [([], "usage"), (["🍎"], "🍎: wide\n"), (["\u0301"], "\u0301: zero\n"),
+                           (["π"], "π: narrow\n"), (["e\u0301"], "e\u0301: narrow\n"),
+                           ([""], ": zero\n"), (["ab"], "ab: wide\n"), (["界"], "界: wide\n"),
+                           (["A"], "A: narrow\n"), (["x", "y"], "usage")]:
+        for app in (hosted, strict):
+            result = subprocess.run([app, *args], cwd=home, env={}, capture_output=True, timeout=20)
+            assert (result.returncode, result.stdout, result.stderr) == (
+                0 if len(args) == 1 else 64, expected.encode(), b""), result
+    print(host, "ten Spool width comparisons passed")
+
+    fault_cc = base / ("fault" + EXT)
+    probe = base / ("probe" + EXT)
+    subprocess.run(["rustc", "--edition=2024", "tests/support/runtime_free_cc.rs", "-o", fault_cc], check=True)
+    sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
+    tools = sysroot / "lib" / "rustlib" / host / "bin"
+    faults = dict(env, RF_HEADER=str(Path("tests/runtime_free_text_faults.h").resolve()),
+                  RF_OBJCOPY="objcopy" if EXT else str(tools / "llvm-objcopy"))
+    faults["CC_" + host.replace("-", "_")] = str(fault_cc)
+    subprocess.run([cli, "package", *flags, "--no-build-cache", "--runtime-free", plan["entry"],
+                    "-o", probe], cwd=root, env=faults, check=True)
+    for failure in range(5):
+        result = subprocess.run([probe, "界"], cwd=home, env={"RF_FAULT": str(failure)},
+                                capture_output=True, timeout=20)
+        assert result.returncode == int(failure in (1, 2, 3)) and not result.stderr, result
+        assert result.stdout == (b"" if failure else "界: wide\n".encode()), result
+    print(host, "balanced app allocations on success and four injected failures")
+
+    # Both the named archive and the extra linker argument are necessary.
+    cc = os.getenv("CC", "cc")
+    for name, code in [("rules", "extern int64_t offset(void); int64_t app_weight(int64_t x){return x+offset();}"),
+                       ("offset", "int64_t offset(void){return 259;}")]:
+        (base / (name + ".c")).write_text("#include <stdint.h>\n" + code + "\n")
+        subprocess.run([cc, "-c", name + ".c"], cwd=base, check=True)
+    archive = base / "librules.a"
+    subprocess.run(["ar", "rcs", archive, "rules.o"], cwd=base, check=True)
+    src = root / "src/native.coil"
+    src.write_text('extern "rules" { fn app_weight(int x) -> int; }\nuse env::exit;\n'
+                   'fn main() { if app_weight(4294967296) != 4294967555 { exit(25); } }\n')
+    extra = ["--allow-dload", "rules", "--dload-trusted", "rules", "--link-static", "rules=" + str(archive),
+             "--link-arg", base / "offset.o"]
+    package(src, native, *extra)
+    subprocess.run([native], check=True, env={}, cwd=home, timeout=20)
+    assert "app_weight" in (base / "link.map").read_text(errors="replace")
+    marker = base / "link.argv"
+    marker.unlink()
+    src.write_text(src.read_text().replace("int x", "string x").replace("4294967296", '"data"'))
+    result = subprocess.run([cli, "package", *flags, "--no-build-cache", "--runtime-free", *extra, src,
+                             "-o", base / "bad"], cwd=root, env=env, capture_output=True)
+    assert result.returncode and b"ExternCall" in result.stderr and not marker.exists(), result
+    print(host, "archive, additional object and pre-link rejection passed")
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("checks require Python assertions")
+    rust = subprocess.check_output(["rustc", "-vV"], text=True)
+    host = next(line[6:] for line in rust.splitlines() if line.startswith("host: "))
+    with tempfile.TemporaryDirectory() as tmp:
+        gate(Path(tmp), *(Path(p).resolve() for p in sys.argv[1:]), host)

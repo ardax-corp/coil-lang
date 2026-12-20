@@ -63,5 +63,10 @@ static int test_join(pthread_t h, void **v) {
 
 __attribute__((destructor)) static void done(void) {
     assert(!live);
+#ifdef RF_SINGLE
+    // Three concatenations followed by one output buffer.
+    assert(attempts == (fault ? fault : 4));
+#else
     assert(attempts == (fault == 1 ? 2 : fault == 2 || fault == 9 ? 3 : 4));
+#endif
 }

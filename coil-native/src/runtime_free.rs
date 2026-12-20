@@ -163,6 +163,7 @@ fn specialize<'a>(
     bodies: &'a [NativeBody],
     imports: &[&str],
     text: bool,
+    helper: bool,
 ) -> Option<Vec<&'a MirFunc>> {
     use MirInst::*;
     let mut workers: Vec<&MirFunc> = Vec::new();
@@ -291,6 +292,38 @@ fn specialize<'a>(
                     public.extend(args[3..].iter().copied());
                     b.insts.push(i.clone());
                 }
+                Call { args, .. } if text => {
+                    public.extend(args.iter().copied());
+                    b.insts.push(i.clone());
+                }
+                _ if text
+                    && matches!(
+                        i,
+                        Const {
+                            c: MirConst::Bool(_),
+                            ..
+                        } | Phi {
+                            ty: MirTy::Bool,
+                            ..
+                        } | Bin {
+                            op: MirBinOp::BitAnd | MirBinOp::BitOr,
+                            ty: MirTy::Bool,
+                            ..
+                        } | Bin {
+                            op: MirBinOp::Add
+                                | MirBinOp::Sub
+                                | MirBinOp::Mul
+                                | MirBinOp::Div
+                                | MirBinOp::Shl
+                                | MirBinOp::Shr,
+                            ty: MirTy::I64,
+                            ..
+                        }
+                    ) =>
+                {
+                    public.extend(i.operands());
+                    b.insts.push(i.clone());
+                }
                 LoadStatic { .. } => {
                     let call = body.get(..4)?;
                     let ExternCall { sig, args, .. } = &call[3] else {
@@ -328,12 +361,14 @@ fn specialize<'a>(
                 hi: None,
                 more,
             } if more.is_empty()
-                && matches!(b.insts.last(),Some(Const{dest,c:MirConst::I64(0)}) if dest==v) => {}
+                && (helper
+                    || matches!(b.insts.last(),Some(Const{dest,c:MirConst::I64(0)}) if dest==v)) => {
+            }
             _ => return None,
         }
         ops.push(op);
     }
-    if workers.is_empty() || !private.is_disjoint(&public) {
+    if (!text && workers.is_empty()) || !private.is_disjoint(&public) {
         return None;
     }
     balanced(f, &ops)?;
@@ -344,7 +379,8 @@ fn check_worker(worker: &MirFunc) -> Result<(), String> {
     let [arg] = worker.params.as_slice() else {
         return Err("expected one worker argument".into());
     };
-    if worker.types[arg.index()] != MirTy::I64
+    if worker.cleanup.is_some()
+        || worker.types[arg.index()] != MirTy::I64
         || worker.ret_ty != Some(MirTy::I64)
         || worker.ret_hi_ty.is_some()
         || worker.blocks.len() != 1
@@ -362,44 +398,46 @@ pub fn object(
     mut main: MirFunc,
     bodies: &[NativeBody],
     imports: &[&str],
+    slots: &[[u32; 3]],
     strings: &[String],
+    tables: &std::collections::BTreeMap<u32, Vec<u64>>,
 ) -> Result<(Vec<u8>, usize, Vec<String>), String> {
-    let text = text::uses_args(&main);
-    let mut pool = text::Pool {
-        strings,
-        values: vec![],
-    };
-    if text {
-        if !matches!(
-            target,
-            "x86_64-unknown-linux-gnu"
-                | "x86_64-apple-darwin"
-                | "aarch64-apple-darwin"
-                | "x86_64-pc-windows-gnu"
-        ) || !imports.is_empty()
-        {
-            return Err("text requires a supported native target without externs".into());
-        }
-        pool.prepare(&mut main, bodies)
-            .ok_or("unsupported argument, string or output lifetime")?;
+    use cranelift_module::Module;
+    let mut module = bootstrap_native::module(target);
+    if main.cleanup.is_some() {
+        return Err("unsupported cleanup pad".into());
     }
-    let workers = specialize(&mut main, bodies, imports, text).ok_or(
+    let text = text::uses_args(&main) || !text::spawns(&main);
+    let mut pool = text::Pool::new(
+        strings,
+        tables,
+        imports,
+        slots,
+        crate::CAbi::of(module.isa()),
+    );
+    if text {
+        pool.prepare(&mut main, bodies, &[], false).ok_or_else(|| {
+            format!(
+                "unsupported argument, string or output lifetime in {}",
+                pool.failure
+            )
+        })?;
+    } else if !tables.is_empty() || imports.iter().any(|s| !matches!(*s, "getchar" | "putchar")) {
+        return Err("unsupported scalar thread imports or startup".into());
+    }
+    let workers = specialize(&mut main, bodies, imports, text, false).ok_or(
         "expected direct spawn matches and exactly one join per successful handle on every path",
     )?;
     main.verify()?;
     main.verify_dominance()?;
-    let mut module = bootstrap_native::module(target);
     let mut symbols = imports.to_vec();
     if text {
         text::helpers(&mut module, target == "x86_64-pc-windows-gnu")?;
-        symbols.extend([
-            "rf_arg",
-            "rf_count",
-            "rf_literal",
-            "rf_equal",
-            "rf_exit",
-            "coil_bootstrap_rf_output",
-        ]);
+        for (label, (_, _, body)) in &pool.functions {
+            body.verify()?;
+            body.verify_dominance()?;
+            bootstrap_native::emit_words(&mut module, body, &format!("rf_fn_{label}"));
+        }
     }
     for (id, w) in workers.iter().enumerate() {
         let name = format!("rf_worker_{id}");
@@ -420,7 +458,11 @@ pub fn object(
         }
     }
     symbols.extend(["rf_start", "rf_started", "rf_wait", "rf_take"]);
-    bootstrap_native::emit_linked(&mut module, &main, "rf_main", &symbols);
+    if text {
+        bootstrap_native::emit_words(&mut module, &main, "rf_main");
+    } else {
+        bootstrap_native::emit_linked(&mut module, &main, "rf_main", &symbols);
+    }
     Ok((
         module.finish().emit().map_err(|e| e.to_string())?,
         workers.len(),

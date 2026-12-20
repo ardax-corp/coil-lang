@@ -25,25 +25,134 @@ pub(super) fn package(
             .iter()
             .any(|s| s.body_id == id && s.name == name)
     };
-    // No dynamic setup, or exactly one libc binding plus two slots
-    // per declaration. Never skip a user initializer.
+    if !program.exports.is_empty() || !program.main.is_some_and(|id| named(id, "main")) {
+        return Err("expected main without exported entry points".into());
+    }
     let symbols = pipeline.extern_symbols();
-    let imports: Vec<_> = symbols.iter().map(|(_, s)| s.as_str()).collect();
-    let setup = if imports.is_empty() {
-        program.static_slot_count == 0 && program.startup.is_empty()
-    } else {
-        pipeline.host_grants().allow_libc
-            && symbols
-                .iter()
-                .all(|(lib, s)| lib == "c" && matches!(s.as_str(), "getchar" | "putchar"))
-            && program.static_slot_count as usize == 1 + 2 * imports.len()
-            && matches!(program.startup.as_slice(),[common::StartupOp::Call{entry}] if named(*entry,"__module_setup"))
-    };
-    if !setup || !program.exports.is_empty() || !program.main.is_some_and(|id| named(id, "main")) {
-        return Err(
-            "requires main, no additional startup, and at most getchar/putchar with --allow-libc"
-                .into(),
-        );
+    let mut imports = Vec::new();
+    for (lib, name) in &symbols {
+        let stem = machine::dload_request_stem(lib);
+        let libc = lib == "c"
+            && pipeline.host_grants().allow_libc
+            && matches!(name.as_str(), "getchar" | "putchar");
+        if !libc
+            && !link.statics.iter().any(|s| s.stem == stem)
+            && !link.shared.iter().any(|s| s.stem == stem)
+        {
+            return Err(format!(
+                "unresolved extern {lib}::{name}: a direct native link is required"
+            ));
+        }
+        if imports.contains(&name.as_str()) {
+            return Err(format!("ambiguous extern {name}"));
+        }
+        imports.push(name.as_str());
+    }
+    if link.statics.iter().any(|s| {
+        !symbols
+            .iter()
+            .any(|(lib, _)| machine::dload_request_stem(lib) == s.stem)
+    }) {
+        return Err("native inputs require matching linked declarations".into());
+    }
+    let mut tables = std::collections::BTreeMap::new();
+    let mut stores = Vec::new();
+    let mut part = 0;
+    for op in &program.startup {
+        match *op {
+            common::StartupOp::Call { entry } if named(entry, "__finalizer_setup") => {
+                return Err(format!("unsupported finalizer registration at startup (body {entry})"));
+            }
+            common::StartupOp::Call { entry } if !imports.is_empty() => {
+                // The frontend emits Load and Declare stores in declaration order.
+                // A static initializer would also call a Coil body. Never discard it.
+                let name = if part == 0 {
+                    "__module_setup".to_owned()
+                } else {
+                    format!("__module_setup_part{part}")
+                };
+                if !named(entry, &name) {
+                    return Err(format!("unsupported startup call {entry:?}"));
+                }
+                let setup = bodies
+                    .iter()
+                    .find(|b| b.name == name)
+                    .ok_or("missing module setup")?;
+                for i in setup.mir.blocks.iter().flat_map(|b| &b.insts) {
+                    use compiler::native_mir::MirInst::*;
+                    match i {
+                        StoreStatic { slot, .. } => stores.push(*slot),
+                        String { .. }
+                        | Const { .. }
+                        | LoadStatic { .. }
+                        | Ffi { .. }
+                        | Alloc { .. }
+                        | GcBarrier { .. }
+                        | MatchPayload { .. }
+                        | ProductLoad { .. }
+                        | Panic { .. } => (),
+                        _ => return Err(format!("unsupported initializer in {name}: {i:?}")),
+                    }
+                }
+                part += 1;
+            }
+            common::StartupOp::Restore { at } => {
+                let snap = common::HeapSnapshot::decode(
+                    program
+                        .constants
+                        .get(at as usize..)
+                        .ok_or("invalid snapshot")?,
+                )
+                .map_err(|_| "invalid startup snapshot")?;
+                for (slot, word) in snap.statics {
+                    let common::SnapWord::Ref {
+                        index,
+                        err_bit: false,
+                    } = word
+                    else {
+                        return Err(format!("unsupported startup slot {slot}"));
+                    };
+                    let Some(common::SnapObject::Lanes {
+                        k: 2,
+                        tag_mask: 0,
+                        words,
+                    }) = snap.objects.get(index as usize)
+                    else {
+                        return Err(format!("unsupported startup object at slot {slot}"));
+                    };
+                    let data = words
+                        .iter()
+                        .map(|w| match w {
+                            common::SnapWord::Raw(n) => Ok(*n),
+                            _ => Err("managed table element"),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if data.len() % 2 != 0 || tables.insert(slot, data).is_some() {
+                        return Err("invalid table snapshot".into());
+                    }
+                }
+            }
+            _ => return Err(format!("unsupported startup step {op:?}")),
+        }
+    }
+    let mut slots = Vec::new();
+    let mut libraries = std::collections::BTreeMap::new();
+    let mut stores = stores.into_iter();
+    for (lib, _) in &symbols {
+        let handle = match libraries.entry(lib) {
+            std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                *e.insert(stores.next().ok_or("missing library slot")?)
+            }
+        };
+        slots.push([
+            handle,
+            stores.next().ok_or("missing function slot")?,
+            stores.next().ok_or("missing address slot")?,
+        ]);
+    }
+    if stores.next().is_some() {
+        return Err("unexpected module setup stores".into());
     }
     let mut mains = bodies.iter().filter(|b| b.name == "main");
     let main = mains.next().ok_or("missing main")?;
@@ -55,7 +164,9 @@ pub(super) fn package(
         main.mir.clone(),
         &bodies,
         &imports,
+        &slots,
         &program.strings,
+        &tables,
     )?;
     // Emit only compiler-owned names, in the same order as the object.
     let mut adapter = include_str!("runtime_free.c").to_owned();
@@ -70,6 +181,21 @@ pub(super) fn package(
         }
         adapter.push_str("}; return (intptr_t)pool[i]; }\n");
     }
+    for (slot, words) in &tables {
+        adapter.push_str(&format!(
+            "static const uint64_t data_{slot}[] = {{{},",
+            words.len() / 2
+        ));
+        for word in words {
+            adapter.push_str(&format!("UINT64_C({word}),"));
+        }
+        adapter.push_str("};\n");
+    }
+    adapter.push_str("int64_t rf_table(int64_t slot) { switch (slot) {");
+    for slot in tables.keys() {
+        adapter.push_str(&format!("case {slot}: return (intptr_t)data_{slot};"));
+    }
+    adapter.push_str("default: abort(); } }\n");
     let mut table = String::new();
     for i in 0..count {
         adapter.push_str(&format!(
@@ -77,7 +203,9 @@ pub(super) fn package(
         ));
         table.push_str(&format!("coil_bootstrap_rf_worker_{i},"));
     }
-    adapter.push_str(&format!("static Worker worker_at(int64_t i) {{ static const Worker workers[] = {{{table}}}; return workers[i]; }}\n"));
+    if count > 0 {
+        adapter.push_str(&format!("static Worker worker_at(int64_t i) {{ static const Worker workers[] = {{{table}}}; return workers[i]; }}\n"));
+    }
     let key = format!("CC_{}", target.triple.replace('-', "_"));
     let cc = std::env::var_os(&key)
         .or_else(|| {
@@ -95,7 +223,10 @@ pub(super) fn package(
         fs::write(&src, adapter).map_err(|e| e.to_string())?;
         fs::write(&obj, object).map_err(|e| e.to_string())?;
         cmd.args(["-std=c11", "-O2", platform]);
-        if !literals.is_empty() {
+        if count == 0 {
+            cmd.arg("-DRF_SINGLE");
+        }
+        if !literals.is_empty() || count == 0 {
             cmd.arg("-DRF_TEXT");
             if platform == "-DRF_WIN" {
                 cmd.arg("-municode");
@@ -114,6 +245,9 @@ pub(super) fn package(
         let link = cmd
             .arg(src)
             .arg(obj)
+            .args(link.statics.iter().map(|s| &s.path))
+            .args(shared_cc_args(&link.shared))
+            .args(&link.args)
             .arg("-o")
             .arg(&exe)
             .output()

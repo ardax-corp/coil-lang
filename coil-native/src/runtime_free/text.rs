@@ -5,9 +5,26 @@ use MirInst::*;
 use cranelift_object::ObjectModule;
 use std::string::String as Text;
 
+use std::collections::BTreeMap;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Kind {
+    Word,
+    Text,
+    Table,
+    Bytes,
+    Owned,
+}
 pub(super) struct Pool<'a> {
     pub strings: &'a [Text],
     pub values: Vec<Text>,
+    tables: &'a BTreeMap<u32, Vec<u64>>,
+    imports: &'a [&'a str],
+    slots: &'a [[u32; 3]],
+    abi: crate::CAbi,
+    active: BTreeSet<u32>,
+    signatures: BTreeMap<Text, usize>,
+    pub functions: BTreeMap<u32, (Vec<Kind>, Kind, MirFunc)>,
+    pub failure: Text,
 }
 fn host(i: &MirInst, name: &str) -> bool {
     matches!(i,HostInvoke{native_id,..} if Some(*native_id as usize)==common::host_native_id(name))
@@ -33,7 +50,52 @@ fn constant(types: &mut Vec<MirTy>, out: &mut Vec<MirInst>, n: i64) -> ValueId {
 fn returns(b: &MirBlock, v: ValueId) -> bool {
     matches!(b.term,Some(Terminator::Return{lo:Some(x),hi:None,ref more}) if more.is_empty() && x==v)
 }
-impl Pool<'_> {
+pub(super) fn spawns(f: &MirFunc) -> bool {
+    f.blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| host(i, "thread_spawn")))
+}
+impl<'a> Pool<'a> {
+    pub(super) fn new(
+        strings: &'a [Text],
+        tables: &'a BTreeMap<u32, Vec<u64>>,
+        imports: &'a [&'a str],
+        slots: &'a [[u32; 3]],
+        abi: crate::CAbi,
+    ) -> Self {
+        Self {
+            strings,
+            tables,
+            imports,
+            slots,
+            abi,
+            values: vec![],
+            active: BTreeSet::new(),
+            functions: BTreeMap::new(),
+            signatures: BTreeMap::new(),
+            failure: Text::new(),
+        }
+    }
+    fn function(
+        &mut self,
+        target: Label,
+        params: Vec<Kind>,
+        bodies: &[NativeBody],
+    ) -> Option<Kind> {
+        if let Some((prior, result, _)) = self.functions.get(&target.0) {
+            return (prior == &params).then_some(*result);
+        }
+        if self.active.len() >= 64 || !self.active.insert(target.0) {
+            return None;
+        }
+        let mut f = bodies.iter().find(|w| w.entry == Some(target))?.mir.clone();
+        let result = self.prepare(&mut f, bodies, &params, true)?;
+        specialize(&mut f, bodies, &[], true, true)?;
+        self.active.remove(&target.0);
+        self.functions.insert(target.0, (params, result, f));
+        Some(result)
+    }
+
     fn literal(
         &mut self,
         types: &mut Vec<MirTy>,
@@ -70,7 +132,8 @@ impl Pool<'_> {
         else {
             return None;
         };
-        if f.types[arg.index()] != MirTy::HeapRef
+        if f.cleanup.is_some()
+            || f.types[arg.index()] != MirTy::HeapRef
             || f.ret_ty != Some(MirTy::HeapRef)
             || !returns(b, *dest)
             || !(args.as_slice() == [*lit, *arg] || args.as_slice() == [*arg, *lit])
@@ -87,7 +150,25 @@ impl Pool<'_> {
         Some(w)
     }
 
-    pub(super) fn prepare(&mut self, f: &mut MirFunc, bodies: &[NativeBody]) -> Option<()> {
+    pub(super) fn prepare(
+        &mut self,
+        f: &mut MirFunc,
+        bodies: &[NativeBody],
+        params: &[Kind],
+        helper: bool,
+    ) -> Option<Kind> {
+        if f.cleanup.is_some()
+            || f.params.len() != params.len()
+            || f.ret_hi_ty.is_some()
+            || !f.ret_more_tys.is_empty()
+            || (helper && spawns(f))
+        {
+            return None;
+        }
+        let mut result = None;
+        let mut tables = BTreeSet::new();
+        let mut bindings = BTreeMap::new();
+
         let mut uses = vec![0; f.types.len()];
         let mut preds = vec![0; f.blocks.len()];
         for b in &f.blocks {
@@ -100,13 +181,33 @@ impl Pool<'_> {
             }
         }
         let mut borrowed = BTreeSet::new();
+        // Immutable byte views borrow the text storage. Pass the length as
+        // a trailing word so indexing inside loops never rescans a string.
+        let mut bytes = BTreeMap::new();
+        for (v, kind) in f.params.clone().into_iter().zip(params) {
+            match (kind, f.types[v.index()]) {
+                (Kind::Table, MirTy::HeapRef) => {
+                    tables.insert(v);
+                }
+                (Kind::Bytes, MirTy::HeapRef) => {
+                    let len = fresh(&mut f.types);
+                    f.params.push(len);
+                    bytes.insert(v, len);
+                }
+                (Kind::Text, MirTy::HeapRef) => {
+                    borrowed.insert(v);
+                }
+                (Kind::Word, MirTy::I64 | MirTy::Bool) => (),
+                _ => return None,
+            }
+        }
         let mut arrays = BTreeSet::new();
         let mut successes = std::collections::BTreeMap::new();
         for (bid, b) in f.blocks.iter_mut().enumerate() {
             let old = std::mem::take(&mut b.insts);
             let mut body = &old[..];
             let out = &mut b.insts;
-            let mut owned = None;
+            let mut owned = BTreeSet::new();
             if let Some((v, join)) = successes.remove(&BlockId(bid as u32)) {
                 let [
                     Cast {
@@ -115,7 +216,7 @@ impl Pool<'_> {
                         kind: MirCastKind::Word,
                         to: MirTy::HeapRef,
                     },
-                    next,
+                    _,
                     ..,
                 ] = body
                 else {
@@ -125,10 +226,10 @@ impl Pool<'_> {
                     return None;
                 }
                 if join {
-                    if !host(next, "to_bytes") || uses[dest.index()] != 1 {
+                    if uses[dest.index()] != 1 {
                         return None;
                     }
-                    owned = Some(*dest);
+                    owned.insert(*dest);
                     out.push(Bin {
                         dest: *dest,
                         op: MirBinOp::BitOr,
@@ -143,6 +244,11 @@ impl Pool<'_> {
                 body = &body[1..];
             }
             while let Some((i, rest)) = body.split_first() {
+                self.failure = format!(
+                    "{} block {bid}: {}",
+                    f.name,
+                    format!("{i:?}").split_whitespace().next()?
+                );
                 match i {
                     HostInvoke {
                         dest,
@@ -208,6 +314,60 @@ impl Pool<'_> {
                             return None;
                         }
                     }
+                    HostInvoke {
+                        dest,
+                        dest_hi: None,
+                        args,
+                        ..
+                    } if host(i, "to_bytes") && !matches!(rest.first(), Some(Cow { .. })) => {
+                        let [s] = args.as_slice() else { return None };
+                        if !borrowed.contains(s) {
+                            return None;
+                        }
+                        let len = fresh(&mut f.types);
+                        out.push(direct(len, "strlen", &[*s]));
+                        out.push(Bin {
+                            dest: *dest,
+                            op: MirBinOp::BitOr,
+                            ty: MirTy::I64,
+                            lhs: *s,
+                            rhs: *s,
+                        });
+                        bytes.insert(*dest, len);
+                    }
+                    Phi {
+                        dest,
+                        ty: MirTy::HeapRef,
+                        args,
+                    } if args.iter().any(|(_, v)| bytes.contains_key(v)) => {
+                        // Only loop-invariant views. A different incoming
+                        // pointer would require a matching length phi.
+                        let src = args.iter().find(|(_, v)| v != dest)?.1;
+                        if !args.iter().all(|(_, v)| *v == src || v == dest) {
+                            return None;
+                        }
+                        bytes.insert(*dest, *bytes.get(&src)?);
+                        out.push(Phi {
+                            dest: *dest,
+                            ty: MirTy::I64,
+                            args: args.clone(),
+                        });
+                    }
+                    Index {
+                        dest, array, index, ..
+                    } if bytes.contains_key(array) => {
+                        out.push(direct(*dest, "rf_byte", &[*array, bytes[array], *index]));
+                    }
+                    ArrayLen { dest, array } if bytes.contains_key(array) => {
+                        let len = bytes[array];
+                        out.push(Bin {
+                            dest: *dest,
+                            op: MirBinOp::BitOr,
+                            ty: MirTy::I64,
+                            lhs: len,
+                            rhs: len,
+                        });
+                    }
                     ArrayLen { dest, array } if arrays.contains(array) => {
                         out.push(direct(*dest, "rf_count", &[*array]))
                     }
@@ -221,25 +381,161 @@ impl Pool<'_> {
                         borrowed.insert(*dest);
                         self.literal(&mut f.types, out, *dest, *idx)?;
                     }
+                    LoadStatic { dest, slot } if self.tables.contains_key(slot) => {
+                        let key = constant(&mut f.types, out, i64::from(*slot));
+                        out.push(direct(*dest, "rf_table", &[key]));
+                        tables.insert(*dest);
+                    }
+                    LoadStatic { dest, slot }
+                        if !self.imports.is_empty() && uses[dest.index()] == 1 =>
+                    {
+                        bindings.insert(*dest, *slot);
+                        out.push(Const {
+                            dest: *dest,
+                            c: MirConst::I64(0),
+                        });
+                        f.types[dest.index()] = MirTy::I64;
+                    }
+                    ExternCall { sig, args, .. } => {
+                        let symbol = sig.symbol.as_str();
+                        let pos = self.imports.iter().position(|s| *s == symbol)?;
+                        if args.len() != sig.params.len() + 3
+                            || self.imports.is_empty()
+                            || symbol.starts_with("rf_")
+                            || symbol.starts_with("coil_bootstrap_")
+                            || matches!(
+                                symbol,
+                                "malloc"
+                                    | "free"
+                                    | "memcpy"
+                                    | "strlen"
+                                    | "main"
+                                    | "wmain"
+                                    | "GetProcessHeap"
+                                    | "HeapAlloc"
+                                    | "HeapFree"
+                                    | "putchar"
+                                    | "getchar"
+                            )
+                            || sig.variadic.is_some()
+                            || !sig.structs.is_empty()
+                            || sig.params.iter().any(|p| *p != common::tag::INT)
+                            || sig.ret != common::tag::INT
+                            || self
+                                .signatures
+                                .insert(symbol.to_string(), sig.params.len())
+                                .is_some_and(|n| n != sig.params.len())
+                        {
+                            return None;
+                        }
+                        crate::direct_extern(sig, self.abi)?;
+                        for (v, slot) in args.iter().take(3).zip(*self.slots.get(pos)?) {
+                            if bindings.remove(v) != Some(slot) {
+                                return None;
+                            }
+                        }
+                        out.push(i.clone());
+                    }
+                    ArrayLen { dest, array } if tables.contains(array) => {
+                        out.push(direct(*dest, "rf_length", &[*array]))
+                    }
+                    LaneIndex {
+                        dest,
+                        dest_hi,
+                        dest_more,
+                        array,
+                        index,
+                        shape,
+                    } if tables.contains(array)
+                        && *shape == MirLaneShape::default()
+                        && dest_more.is_empty() =>
+                    {
+                        for (n, v) in [*dest, *dest_hi].into_iter().enumerate() {
+                            let lane = constant(&mut f.types, out, n as i64);
+                            out.push(direct(v, "rf_lane", &[*array, *index, lane]));
+                        }
+                    }
+                    Phi {
+                        dest,
+                        ty: MirTy::HeapRef,
+                        args,
+                    } if args.iter().any(|(_, v)| tables.contains(v))
+                        && args.iter().all(|(_, v)| v == dest || tables.contains(v)) =>
+                    {
+                        tables.insert(*dest);
+                        out.push(Phi {
+                            dest: *dest,
+                            ty: MirTy::I64,
+                            args: args.clone(),
+                        });
+                    }
                     Call {
                         dest,
                         target,
                         args,
                         dest_hi: None,
                         dest_more,
-                    } if args.is_empty() && dest_more.is_empty() => {
-                        let fun = &bodies.iter().find(|w| w.entry == Some(*target))?.mir;
-                        let [block] = fun.blocks.as_slice() else {
-                            return None;
-                        };
-                        let [String { dest: v, idx }] = block.insts.as_slice() else {
-                            return None;
-                        };
-                        if !returns(block, *v) || !fun.params.is_empty() {
-                            return None;
+                    } if dest_more.is_empty() => {
+                        let mut kinds = vec![];
+                        let mut consumed = vec![];
+                        for v in args {
+                            kinds.push(if bytes.contains_key(v) {
+                                Kind::Bytes
+                            } else if tables.contains(v) {
+                                Kind::Table
+                            } else if borrowed.contains(v) {
+                                Kind::Text
+                            } else if owned.remove(v) {
+                                consumed.push(*v);
+                                Kind::Text
+                            } else if matches!(f.types[v.index()], MirTy::I64 | MirTy::Bool) {
+                                Kind::Word
+                            } else {
+                                return None;
+                            });
                         }
-                        borrowed.insert(*dest);
-                        self.literal(&mut f.types, out, *dest, *idx)?;
+                        let returned = self.function(*target, kinds, bodies)?;
+                        match returned {
+                            Kind::Word => (),
+                            Kind::Text if consumed.is_empty() => {
+                                borrowed.insert(*dest);
+                            }
+                            Kind::Owned if uses[dest.index()] == 1 => {
+                                owned.insert(*dest);
+                            }
+                            _ => return None,
+                        }
+                        let mut call = i.clone();
+                        if let Call { args: actual, .. } = &mut call {
+                            actual.extend(args.iter().filter_map(|v| bytes.get(v).copied()));
+                        }
+                        out.push(call);
+                        for v in consumed {
+                            out.push(direct(fresh(&mut f.types), "coil_bootstrap_rf_drop", &[v]));
+                        }
+                    }
+                    HostInvoke {
+                        dest,
+                        dest_hi: None,
+                        native_id: common::STRING_CONCAT_ID,
+                        args,
+                        ..
+                    } if args.len() == 2 && uses[dest.index()] == 1 => {
+                        let tmp = fresh(&mut f.types);
+                        out.push(direct(tmp, "coil_bootstrap_rf_concat", args));
+                        for v in args {
+                            if owned.remove(v) {
+                                out.push(direct(
+                                    fresh(&mut f.types),
+                                    "coil_bootstrap_rf_drop",
+                                    &[*v],
+                                ));
+                            } else if !borrowed.contains(v) {
+                                return None;
+                            }
+                        }
+                        out.push(direct(*dest, "rf_require", &[tmp]));
+                        owned.insert(*dest);
                     }
                     StrEq {
                         dest,
@@ -302,17 +598,18 @@ impl Pool<'_> {
                         {
                             return None;
                         }
-                        let take = match owned.take() {
-                            Some(v) if v == *s => true,
-                            None if borrowed.contains(s) => false,
-                            _ => return None,
-                        };
+                        let take = owned.remove(s);
+                        if !take && !borrowed.contains(s) {
+                            return None;
+                        }
                         let flag = constant(&mut f.types, out, i64::from(take));
                         out.push(direct(*n, "coil_bootstrap_rf_output", &[*s, flag]));
                         body = tail;
                         continue;
                     }
-                    HostInvoke { dest, args, .. } if host(i, "env_exit") && args.len() == 1 => {
+                    HostInvoke { dest, args, .. }
+                        if !helper && host(i, "env_exit") && args.len() == 1 =>
+                    {
                         out.push(direct(*dest, "rf_exit", args))
                     }
                     HostInvoke { args, .. }
@@ -320,13 +617,27 @@ impl Pool<'_> {
                     {
                         out.push(i.clone())
                     }
-                    ExternCall { .. } | LoadStatic { .. } => return None,
+                    LoadStatic { .. } | Call { .. } => return None,
                     HostInvoke { .. } if !scalar(i) => return None,
                     _ => out.push(i.clone()),
                 }
                 body = rest;
             }
-            if owned.is_some() {
+            if let Some(Terminator::Return { lo: Some(v), .. }) = &b.term {
+                let kind = if owned.remove(v) {
+                    Kind::Owned
+                } else if borrowed.contains(v) {
+                    Kind::Text
+                } else if matches!(f.ret_ty, Some(MirTy::I64 | MirTy::Bool)) {
+                    Kind::Word
+                } else {
+                    return None;
+                };
+                if result.replace(kind).is_some_and(|k| k != kind) {
+                    return None;
+                }
+            }
+            if !owned.is_empty() {
                 return None;
             }
         }
@@ -335,7 +646,13 @@ impl Pool<'_> {
                 *t = MirTy::I64;
             }
         }
-        successes.is_empty().then_some(())
+        if !bindings.is_empty() || !successes.is_empty() {
+            return None;
+        }
+        if f.ret_ty == Some(MirTy::HeapRef) {
+            f.ret_ty = Some(MirTy::I64);
+        }
+        result
     }
 }
 

@@ -1,14 +1,14 @@
 name: Runtime-free thread experiment
 on:
   pull_request:
-    branches: [codex/runtime-free-cli]
+    branches: [codex/runtime-free-spool]
 
 permissions:
   contents: read
 
 jobs:
   native:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-spool'
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-apps'
     strategy:
       fail-fast: false
       matrix:
@@ -45,6 +45,12 @@ jobs:
           sparse-checkout: src/version.coil
           sparse-checkout-cone-mode: false
           path: .deps/spool
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: ardax-corp/coil-cli
+          ref: b1f3e28841c0638cbce72f1c7a1d7f71630bbb20
+          path: .deps/cli
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
@@ -75,3 +81,4 @@ jobs:
           curl -fsSL --retry 3 "https://github.com/ardax-corp/spool/releases/download/edge/spool-$EXPECTED_HOST$ext" -o ".deps/host-spool$ext"
           chmod +x ".deps/host-spool$ext"
           python3 -u scripts/runtime_free_spool.py target/release .deps/coil-stdlib ".deps/host-spool$ext"
+          python3 -u scripts/runtime_free_apps.py target/release .deps/coil-stdlib ".deps/host-spool$ext" .deps/cli

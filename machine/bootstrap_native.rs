@@ -22,14 +22,38 @@ pub fn module(target: &str) -> ObjectModule {
 
 pub fn emit(m: &mut ObjectModule, f: &MirFunc, name: &str) {
     assert_eq!(f.params.len(), 2);
-    emit_body(m, f, name, None);
+    emit_body(m, f, name, None, false);
 }
 
 pub fn emit_linked(m: &mut ObjectModule, f: &MirFunc, name: &str, imports: &[&str]) {
-    emit_body(m, f, name, Some(imports));
+    emit_body(m, f, name, Some(imports), false);
 }
 
-fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&str]>) {
+// Validated application calls use one machine word per parameter and
+// one result, with the module's target convention. No dynamic lookup.
+#[allow(dead_code)]
+pub fn emit_words(m: &mut ObjectModule, f: &MirFunc, name: &str) {
+    emit_body(m, f, name, Some(&[]), true);
+}
+
+// Keep arithmetic errors out of CPU traps (including MIN / -1 on x86).
+fn reject(m: &mut ObjectModule, b: &mut FunctionBuilder<'_>, bad: cranelift_codegen::ir::Value) {
+    let fail = b.create_block();
+    let ok = b.create_block();
+    b.ins().brif(bad, fail, &[], ok, &[]);
+    b.switch_to_block(fail);
+    let sig = m.make_signature();
+    let id = m
+        .declare_function("rf_arithmetic_error", Linkage::Import, &sig)
+        .unwrap();
+    let import = m.declare_func_in_func(id, b.func);
+    b.ins().call(import, &[]);
+    b.ins()
+        .trap(cranelift_codegen::ir::TrapCode::INTEGER_OVERFLOW);
+    b.switch_to_block(ok);
+}
+
+fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&str]>, words: bool) {
     let symbol = format!("coil_bootstrap_{name}");
     let mut ctx = m.make_context();
     let context = usize::from(linked.is_none());
@@ -86,6 +110,33 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
             };
         }
         for inst in &bb.insts {
+            if words {
+                let call = match inst {
+                    MirInst::Call {
+                        dest, target, args, ..
+                    } => Some((
+                        *dest,
+                        format!("coil_bootstrap_rf_fn_{}", target.0),
+                        args.as_slice(),
+                    )),
+                    MirInst::ExternCall { dest, sig, args } => {
+                        Some((*dest, sig.symbol.clone(), &args[3..]))
+                    }
+                    _ => None,
+                };
+                if let Some((dest, symbol, inputs)) = call {
+                    let mut sig = m.make_signature();
+                    sig.params.resize(inputs.len(), AbiParam::new(I64));
+                    sig.returns.push(AbiParam::new(I64));
+                    let id = m.declare_function(&symbol, Linkage::Import, &sig).unwrap();
+                    let import = m.declare_func_in_func(id, b.func);
+                    let params: Vec<_> = inputs.iter().map(|p| read!(p)).collect();
+                    let call = b.ins().call(import, &params);
+                    let v = b.inst_results(call)[0];
+                    b.def_var(regs[dest.index()], v);
+                    continue;
+                }
+            }
             let (dst, v) = match inst {
                 // bootstrap_bytes validated the exact import and all uses
                 // of its three static binding words before entering here.
@@ -156,6 +207,24 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
                     (
                         dest,
                         match op {
+                            Add | Sub | Mul if words => {
+                                let (result, overflow) = match op {
+                                    Add => b.ins().sadd_overflow(l, r),
+                                    Sub => b.ins().ssub_overflow(l, r),
+                                    _ => b.ins().smul_overflow(l, r),
+                                };
+                                reject(m, &mut b, overflow);
+                                result
+                            }
+                            Div if words => {
+                                let zero = b.ins().icmp_imm_s(IntCC::Equal, r, 0);
+                                let minus_one = b.ins().icmp_imm_s(IntCC::Equal, r, -1);
+                                let min = b.ins().icmp_imm_s(IntCC::Equal, l, i64::MIN);
+                                let overflow = b.ins().band(min, minus_one);
+                                let bad = b.ins().bor(zero, overflow);
+                                reject(m, &mut b, bad);
+                                b.ins().sdiv(l, r)
+                            }
                             BitAnd => b.ins().band(l, r),
                             BitOr => b.ins().bor(l, r),
                             Xor => b.ins().bxor(l, r),

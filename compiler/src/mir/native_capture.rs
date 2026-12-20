@@ -83,6 +83,16 @@ pub(crate) fn capture_open() -> bool {
     NATIVE_CAPTURE.with(|c| c.borrow().is_some())
 }
 
+/// Consume raw MIR for a backend with its own linear ownership check.
+/// These bodies must never enter the managed backend. They still contain
+/// unclassified allocations which the caller must prove safe or reject.
+pub fn take_linear_capture() -> Vec<NativeBody> {
+    let mut cap = NATIVE_CAPTURE.with(|c| c.borrow_mut().take()).expect("missing raw capture");
+    assert!(cap.raw);
+    super::native_expand::apply_all(cap.bodies.iter_mut().map(|b| &mut b.mir));
+    cap.bodies
+}
+
 /// End the capture and return its bodies.
 pub fn take_native_capture() -> Vec<NativeBody> {
     let (bodies, raw) = NATIVE_CAPTURE.with(|c| c.borrow_mut().take()).map(|c| (c.bodies, c.raw)).unwrap_or_default();

@@ -1285,7 +1285,6 @@ pub fn cmd_package(
             // Match the source handle flow before optimization or ownership
             // instrumentation. This profile admits no managed allocations.
             pipeline.set_opt_level(compiler::OptLevel::None);
-            pipeline.set_memory(compiler::MemoryStrategy::NoFree);
             compiler::native_mir::start_raw_capture();
         } else {
             compiler::native_mir::start_native_capture();
@@ -1301,21 +1300,17 @@ pub fn cmd_package(
             exit(1);
         }
     };
-    let bodies = compiler::native_mir::take_native_capture();
+    let bodies = if cfg!(not(target_family = "wasm")) && link.runtime_free && aot {
+        compiler::native_mir::take_linear_capture()
+    } else {
+        compiler::native_mir::take_native_capture()
+    };
+    if link.runtime_free && (!aot || runner.is_some() || link.emit != Emit::Exe || link.target_cpu != common::TargetCpu::Baseline || target.os == crate::target::Os::Wasi) {
+        fail_and_exit(pipeline, ErrorCode::IoError, "--runtime-free requires a baseline native AOT executable");
+    }
+    #[cfg(target_family = "wasm")]
     if link.runtime_free {
-        #[cfg(target_family = "wasm")]
         fail_and_exit(pipeline, ErrorCode::IoError, "--runtime-free requires a native compiler");
-        #[cfg(not(target_family = "wasm"))]
-        {
-            if !aot || runner.is_some() || !natives.is_empty() || check_native || !link.statics.is_empty()
-                || !link.shared.is_empty() || !link.args.is_empty() || link.emit != Emit::Exe || link.target_cpu != common::TargetCpu::Baseline {
-                fail_and_exit(pipeline, ErrorCode::IoError, "--runtime-free requires a baseline AOT executable without extra link inputs");
-            }
-            if let Err(msg) = runtime_free::package(pipeline, &program, bodies, link, output) {
-                fail_and_exit(pipeline, ErrorCode::IoError, format!("--runtime-free: {msg}"));
-            }
-            return;
-        }
     }
     let (uses_ffi, libraries) = compiler::native_mir::ffi_use(&bodies, &program.strings);
     let mut flags = 0u32;
@@ -1400,6 +1395,17 @@ pub fn cmd_package(
                 );
             }
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    if link.runtime_free {
+        if native_lock.entries.iter().any(|e| !link.shared.iter().any(|s| s.stem == e.stem) && !link.statics.iter().any(|s| s.stem == e.stem)) {
+            fail_and_exit(pipeline, ErrorCode::IoError, "--runtime-free cannot load dynamic native artifacts at runtime");
+        }
+        if let Err(msg) = runtime_free::package(pipeline, &program, bodies, link, output) {
+            fail_and_exit(pipeline, ErrorCode::IoError, format!("--runtime-free: {msg}"));
+        }
+        return;
     }
 
     // The executable the payload goes on: one linked from native code for

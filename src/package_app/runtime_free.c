@@ -15,8 +15,10 @@
 #include <stdatomic.h>
 
 extern int64_t coil_bootstrap_rf_main(void);
+#ifndef RF_SINGLE
 typedef int64_t (*Worker)(int64_t);
 static Worker worker_at(int64_t index);
+#endif
 
 #ifdef RF_TEXT
 #include <string.h>
@@ -68,6 +70,20 @@ int64_t rf_equal(int64_t a, int64_t b) {
 int64_t rf_exit(int64_t code) { exit((int)code); }
 #endif
 
+int64_t rf_byte(int64_t ptr, int64_t length, int64_t index) {
+    if ((uint64_t)index >= (uint64_t)length) exit(1);
+    return ((const uint8_t *)(intptr_t)ptr)[index];
+}
+int64_t rf_length(int64_t ptr) { return *(const uint64_t *)(intptr_t)ptr; }
+int64_t rf_lane(int64_t ptr, int64_t index, int64_t lane) {
+    const uint64_t *data = (const uint64_t *)(intptr_t)ptr;
+    if ((uint64_t)index >= data[0]) exit(1);
+    return (int64_t)data[1 + 2*index + lane];
+}
+void rf_arithmetic_error(void) { exit(1); }
+int64_t rf_require(int64_t value) { if (!value) exit(1); return value; }
+
+#ifndef RF_SINGLE
 typedef struct {
 #ifdef RF_WIN
     HANDLE handle;
@@ -152,6 +168,8 @@ int64_t rf_take(int64_t token) {
     release(job);
     return result;
 }
+
+#endif
 
 #if defined(RF_TEXT) && defined(RF_WIN)
 // CreateProcessW limits the entire command line to 32767 UTF-16 units.

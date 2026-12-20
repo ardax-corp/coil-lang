@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 
-def audit(app):
+def audit(app, threaded=True):
     symbols = subprocess.check_output(["nm", app], text=True)
     if sys.platform == "win32":
         deps = ["objdump", "-p"]
@@ -16,7 +16,8 @@ def audit(app):
         deps = ["otool", "-L"] if sys.platform == "darwin" else ["readelf", "-d"]
         required = ("pthread_create", "pthread_join")
     report = symbols + subprocess.check_output([*deps, app], text=True)
-    for symbol in (*required, "coil_bootstrap_rf_worker", "coil_bootstrap_rf_main"):
+    workers = (*required, "coil_bootstrap_rf_worker") if threaded else ()
+    for symbol in (*workers, "coil_bootstrap_rf_main"):
         if symbol not in report:
             raise RuntimeError(f"missing {symbol}")
     forbidden = r"libcoil|coil_rt_|coil_bootstrap_primitive|rust_eh_personality|__rust_|rust_begin_unwind"
