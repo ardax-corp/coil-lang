@@ -2438,7 +2438,10 @@ impl<'a> Pool<'a> {
                             rets.first().map(|ty| (*ty, sig.ret == tag::INT32)),
                         );
                         if sig.ret == tag::STRING {
-                            if !self.sync_output
+                            // Only project a borrowed C string into a live text value.
+                            // A discarded return has no supported ownership contract.
+                            if uses[dest.index()] == 0
+                                || !self.sync_output
                                 || !self.checked_index
                                 || !owned.is_empty()
                                 || f.types[dest.index()] != MirTy::HeapRef
