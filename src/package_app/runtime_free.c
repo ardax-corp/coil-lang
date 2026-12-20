@@ -127,7 +127,15 @@ int64_t rf_exit(int64_t code) {
     exit((int)code);
 }
 #include <stdio.h>
+#ifdef RF_WIN
+#include <fcntl.h>
+#include <io.h>
+#endif
 int64_t rf_report_index(int64_t line) {
+#ifdef RF_WIN
+    // Terminal diagnostic. Preserve the hosted LF on redirected stderr.
+    _setmode(_fileno(stderr), _O_BINARY);
+#endif
     fprintf(stderr, "%s\n", (const char *)(intptr_t)line);
     return rf_exit(1);
 }
