@@ -1,0 +1,277 @@
+//! Resolve the compiler's closed finalizer registry at package time. Only
+//! nonescaping, single scalar owners can be replaced by their field. A
+//! release calls the original Coil drop body, never a host callback.
+use super::*;
+use MirInst::*;
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+pub struct Registry(BTreeMap<u32, (u32, Option<Label>)>);
+
+impl Registry {
+    pub fn decode(setup: &MirFunc, bodies: &[NativeBody]) -> Option<Self> {
+        let [b] = setup.blocks.as_slice() else {
+            return None;
+        };
+        let [
+            rows @ ..,
+            Const {
+                dest: zero,
+                c: MirConst::I64(0),
+            },
+        ] = b.insts.as_slice()
+        else {
+            return None;
+        };
+        if !matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:None,more}) if v==zero && more.is_empty())
+            || setup.cleanup.is_some()
+            || !setup.params.is_empty()
+        {
+            return None;
+        }
+        let mut entries = BTreeMap::new();
+        let flags = common::EARLY_DROP_FLAG | common::CYCLIC_TYPE_FLAG | common::IDENTITY_TYPE_FLAG;
+        for row in rows.chunks(3) {
+            let [
+                Const {
+                    dest: key,
+                    c: MirConst::I64(raw),
+                },
+                callback,
+                HostInvoke {
+                    native_id,
+                    dest_hi: None,
+                    layout: 0,
+                    args,
+                    ..
+                },
+            ] = row
+            else {
+                return None;
+            };
+            let (value, label) = match callback {
+                CodePtr { dest, target }
+                    if bodies
+                        .iter()
+                        .any(|b| b.entry == Some(*target) && b.name.ends_with("::drop")) =>
+                {
+                    (*dest, Some(*target))
+                }
+                Const {
+                    dest,
+                    c: MirConst::I64(0),
+                } => (*dest, None),
+                _ => return None,
+            };
+            let raw = u32::try_from(*raw).ok()?;
+            let id = raw & !flags;
+            if *native_id as usize != common::host_native_id("gc_register_finalizer")?
+                || args.as_slice() != [*key, value]
+                || id == 0
+                || entries.insert(id, (raw & flags, label)).is_some()
+            {
+                return None;
+            }
+        }
+        Some(Self(entries))
+    }
+
+    fn target(&self, id: u32) -> Option<Label> {
+        match self.0.get(&id)? {
+            (common::EARLY_DROP_FLAG, Some(label)) => Some(*label),
+            _ => None,
+        }
+    }
+
+    // Scalar replacement preserves the receiver only for field reads.
+    // The receiver is borrowed and its keepalive cannot itself run drop.
+    pub(super) fn receiver(&self, target: Label, f: &mut MirFunc) -> Option<()> {
+        if !self.0.values().any(|(_, l)| *l == Some(target)) {
+            return Some(());
+        }
+        let [v] = f.params.as_slice() else {
+            return None;
+        };
+        if f.types[v.index()] != MirTy::HeapRef || f.ret_ty != Some(MirTy::I64) {
+            return None;
+        }
+        for b in &mut f.blocks {
+            for i in &mut b.insts {
+                match i {
+                    ProductLoad {
+                        object,
+                        dest,
+                        slot: 0,
+                    } if object == v && f.types[dest.index()] == MirTy::I64 => *i = copy(*dest, *v),
+                    KeepAlive { value, dest } if value == v => {
+                        *i = Const {
+                            dest: *dest,
+                            c: MirConst::Bool(false),
+                        }
+                    }
+                    _ if i.operands().contains(v) => return None,
+                    _ => (),
+                }
+            }
+            if b.term.as_ref()?.uses().any(|x| x == *v) {
+                return None;
+            }
+        }
+        f.types[v.index()] = MirTy::I64;
+        Some(())
+    }
+
+    pub(super) fn lower(&self, f: &mut MirFunc) -> Option<bool> {
+        let mut owners = BTreeMap::new();
+        for b in &f.blocks {
+            for (n, i) in b.insts.iter().enumerate() {
+                if let Alloc {
+                    kind:
+                        MirAllocKind::Object {
+                            type_id,
+                            nfields: 1,
+                        },
+                    dest,
+                    elems,
+                    ..
+                } = i
+                {
+                    let [
+                        GcBarrier {
+                            object,
+                            dest: owner,
+                            kind: MirGcKind::Safepoint,
+                        },
+                        HeapFieldStore {
+                            object: base,
+                            index: 0,
+                            scalar: true,
+                            owned: None,
+                            value,
+                            ..
+                        },
+                        ..,
+                    ] = &b.insts[n + 1..]
+                    else {
+                        return None;
+                    };
+                    if !elems.is_empty()
+                        || object != dest
+                        || owner != base
+                        || f.types[value.index()] != MirTy::I64
+                    {
+                        return None;
+                    }
+                    owners.insert(*owner, self.target(*type_id)?);
+                }
+            }
+        }
+        if owners.is_empty() {
+            return Some(false);
+        }
+        // Each owner is born at initialization. Every incoming edge must
+        // agree and each return must have consumed it. Never hoist a drop
+        // across a branch or synthesize teardown for an escaping object.
+        let mut incoming = vec![None; f.blocks.len()];
+        incoming[f.entry.index()] = Some(BTreeSet::new());
+        let mut todo = vec![f.entry];
+        while let Some(id) = todo.pop() {
+            let mut live = incoming[id.index()].clone()?;
+            let b = &mut f.blocks[id.index()];
+            let old = std::mem::take(&mut b.insts);
+            let mut seq = &old[..];
+            while let Some((i, rest)) = seq.split_first() {
+                if let [
+                    Alloc {
+                        kind: MirAllocKind::Object { nfields: 1, .. },
+                        ..
+                    },
+                    GcBarrier { dest, .. },
+                    HeapFieldStore { value, .. },
+                    tail @ ..,
+                ] = seq
+                {
+                    if !live.insert(*dest) {
+                        return None;
+                    }
+                    f.types[dest.index()] = MirTy::I64;
+                    b.insts.push(copy(*dest, *value));
+                    seq = tail;
+                    continue;
+                }
+                match i {
+                    ProductLoad {
+                        object,
+                        dest,
+                        slot: 0,
+                    } if live.contains(object) && f.types[dest.index()] == MirTy::I64 => {
+                        b.insts.push(copy(*dest, *object))
+                    }
+                    KeepAlive { value, dest } if live.remove(value) => {
+                        f.types[dest.index()] = MirTy::I64;
+                        b.insts.push(Call {
+                            target: owners[value],
+                            args: vec![*value],
+                            dest: *dest,
+                            dest_hi: None,
+                            dest_more: vec![],
+                        });
+                    }
+                    _ if i.operands().iter().any(|v| owners.contains_key(v)) => return None,
+                    _ => b.insts.push(i.clone()),
+                }
+                seq = rest;
+            }
+            let term = b.term.as_ref()?;
+            if term.uses().any(|v| owners.contains_key(&v))
+                || (matches!(term, Terminator::Return { .. }) && !live.is_empty())
+            {
+                return None;
+            }
+            for next in term.successors() {
+                if next.index() <= id.index() && !live.is_empty() {
+                    return None;
+                }
+                match &incoming[next.index()] {
+                    Some(prior) if prior != &live => return None,
+                    Some(_) => (),
+                    None => {
+                        incoming[next.index()] = Some(live.clone());
+                        todo.push(next);
+                    }
+                }
+            }
+        }
+        Some(true)
+    }
+}
+
+fn copy(dest: ValueId, v: ValueId) -> MirInst {
+    Bin {
+        dest,
+        op: MirBinOp::BitOr,
+        ty: MirTy::I64,
+        lhs: v,
+        rhs: v,
+    }
+}
+
+// No unwind support yet. Check the entire reachable graph of an owning
+// application, including drop bodies, after specialization.
+pub(super) fn no_unwind(f: &MirFunc) -> bool {
+    f.blocks.iter().flat_map(|b| &b.insts).all(|i| match i {
+        ExternCall { sig, .. } => matches!(
+            sig.symbol.as_str(),
+            "rf_literal"
+                | "rf_equal"
+                | "coil_bootstrap_rf_output"
+                | "coil_bootstrap_rf_drop"
+                | "strlen"
+        ),
+        Bin {
+            op: MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Div,
+            ..
+        } => false,
+        _ => true,
+    })
+}

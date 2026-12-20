@@ -15,6 +15,8 @@ pub(super) enum Kind {
     Owned,
 }
 pub(super) struct Pool<'a> {
+    registry: &'a Registry,
+    pub owns: bool,
     pub strings: &'a [Text],
     pub values: Vec<Text>,
     tables: &'a BTreeMap<u32, Vec<u64>>,
@@ -57,6 +59,7 @@ pub(super) fn spawns(f: &MirFunc) -> bool {
 }
 impl<'a> Pool<'a> {
     pub(super) fn new(
+        registry: &'a Registry,
         strings: &'a [Text],
         tables: &'a BTreeMap<u32, Vec<u64>>,
         imports: &'a [&'a str],
@@ -64,6 +67,8 @@ impl<'a> Pool<'a> {
         abi: crate::CAbi,
     ) -> Self {
         Self {
+            registry,
+            owns: false,
             strings,
             tables,
             imports,
@@ -89,6 +94,7 @@ impl<'a> Pool<'a> {
             return None;
         }
         let mut f = bodies.iter().find(|w| w.entry == Some(target))?.mir.clone();
+        self.registry.receiver(target, &mut f)?;
         let result = self.prepare(&mut f, bodies, &params, true)?;
         specialize(&mut f, bodies, &[], true, true)?;
         self.active.remove(&target.0);
@@ -165,6 +171,8 @@ impl<'a> Pool<'a> {
         {
             return None;
         }
+        self.failure = format!("{}: unsupported object lifetime", f.name);
+        self.owns |= self.registry.lower(f)?;
         let mut result = None;
         let mut tables = BTreeSet::new();
         let mut bindings = BTreeMap::new();

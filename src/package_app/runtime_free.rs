@@ -55,13 +55,37 @@ pub(super) fn package(
     }) {
         return Err("native inputs require matching linked declarations".into());
     }
-    let mut tables = std::collections::BTreeMap::new();
+    let mut startup = coil_native::runtime_free::Startup::default();
+    let tables = &mut startup.tables;
     let mut stores = Vec::new();
     let mut part = 0;
-    for op in &program.startup {
+    for (step, op) in program.startup.iter().enumerate() {
         match *op {
             common::StartupOp::Call { entry } if named(entry, "__finalizer_setup") => {
-                return Err(format!("unsupported finalizer registration at startup (body {entry})"));
+                if step != 0 {
+                    return Err("unexpected finalizer setup order".into());
+                }
+                let setup = bodies
+                    .iter()
+                    .find(|b| b.name == "__finalizer_setup")
+                    .ok_or("missing finalizer setup")?;
+                startup.registry = coil_native::runtime_free::Registry::decode(&setup.mir, &bodies)
+                    .ok_or("invalid finalizer setup")?;
+            }
+            common::StartupOp::Init { entry, slot } => {
+                let body = bodies
+                    .iter()
+                    .find(|b| named(entry, &b.name))
+                    .ok_or("missing static initializer")?;
+                let data = constant_pairs(&body.mir).ok_or_else(|| {
+                    format!(
+                        "unsupported static initializer {} at slot {slot}",
+                        body.name
+                    )
+                })?;
+                if tables.insert(slot, data).is_some() {
+                    return Err("duplicate static initialization".into());
+                }
             }
             common::StartupOp::Call { entry } if !imports.is_empty() => {
                 // The frontend emits Load and Declare stores in declaration order.
@@ -166,8 +190,9 @@ pub(super) fn package(
         &imports,
         &slots,
         &program.strings,
-        &tables,
+        &startup,
     )?;
+    let tables = &startup.tables;
     // Emit only compiler-owned names, in the same order as the object.
     let mut adapter = include_str!("runtime_free.c").to_owned();
     if !literals.is_empty() {
@@ -181,7 +206,7 @@ pub(super) fn package(
         }
         adapter.push_str("}; return (intptr_t)pool[i]; }\n");
     }
-    for (slot, words) in &tables {
+    for (slot, words) in tables {
         adapter.push_str(&format!(
             "static const uint64_t data_{slot}[] = {{{},",
             words.len() / 2
@@ -264,4 +289,54 @@ pub(super) fn package(
     })();
     let _ = fs::remove_dir_all(dir);
     result
+}
+
+// The frontend can leave pure tables as individual Init steps when another
+// initializer cannot be folded. Accept only literal, reference-free pairs.
+fn constant_pairs(f: &compiler::native_mir::MirFunc) -> Option<Vec<u64>> {
+    use compiler::native_mir::{MirAllocKind, MirConst, MirInst::*, Terminator};
+    let [b] = f.blocks.as_slice() else {
+        return None;
+    };
+    let [
+        words @ ..,
+        Alloc {
+            dest,
+            kind:
+                MirAllocKind::Lanes {
+                    tag_mask: 0,
+                    more: 0,
+                },
+            elems,
+            kinds: 0,
+        },
+        GcBarrier {
+            dest: result,
+            object,
+            ..
+        },
+    ] = b.insts.as_slice()
+    else {
+        return None;
+    };
+    if f.cleanup.is_some()
+        || !f.params.is_empty()
+        || dest != object
+        || words.len() != elems.len()
+        || words.len() % 2 != 0
+        || !matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:None,more}) if v==result && more.is_empty())
+    {
+        return None;
+    }
+    words
+        .iter()
+        .zip(elems)
+        .map(|(i, v)| match i {
+            Const {
+                dest,
+                c: MirConst::I64(n),
+            } if dest == v => Some(*n as u64),
+            _ => None,
+        })
+        .collect()
 }

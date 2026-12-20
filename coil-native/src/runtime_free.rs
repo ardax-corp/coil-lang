@@ -11,7 +11,9 @@ use std::collections::BTreeSet;
 #[path = "../../machine/bootstrap_native.rs"]
 mod bootstrap_native;
 
+mod cleanup;
 mod text;
+pub use cleanup::Registry;
 mod bootstrap_bytes {
     use super::*;
     pub fn abi(name: &str) -> (&'static [Type], Option<Type>) {
@@ -362,8 +364,9 @@ fn specialize<'a>(
                 more,
             } if more.is_empty()
                 && (helper
-                    || matches!(b.insts.last(),Some(Const{dest,c:MirConst::I64(0)}) if dest==v)) => {
-            }
+                    || b.insts
+                        .iter()
+                        .any(|i| matches!(i,Const{dest,c:MirConst::I64(0)} if dest==v))) => {}
             _ => return None,
         }
         ops.push(op);
@@ -393,6 +396,12 @@ fn check_worker(worker: &MirFunc) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Default)]
+pub struct Startup {
+    pub tables: std::collections::BTreeMap<u32, Vec<u64>>,
+    pub registry: Registry,
+}
+
 pub fn object(
     target: &str,
     mut main: MirFunc,
@@ -400,7 +409,7 @@ pub fn object(
     imports: &[&str],
     slots: &[[u32; 3]],
     strings: &[String],
-    tables: &std::collections::BTreeMap<u32, Vec<u64>>,
+    startup: &Startup,
 ) -> Result<(Vec<u8>, usize, Vec<String>), String> {
     use cranelift_module::Module;
     let mut module = bootstrap_native::module(target);
@@ -408,7 +417,9 @@ pub fn object(
         return Err("unsupported cleanup pad".into());
     }
     let text = text::uses_args(&main) || !text::spawns(&main);
+    let tables = &startup.tables;
     let mut pool = text::Pool::new(
+        &startup.registry,
         strings,
         tables,
         imports,
@@ -428,6 +439,15 @@ pub fn object(
     let workers = specialize(&mut main, bodies, imports, text, false).ok_or(
         "expected direct spawn matches and exactly one join per successful handle on every path",
     )?;
+    if pool.owns
+        && (!cleanup::no_unwind(&main)
+            || pool
+                .functions
+                .values()
+                .any(|(_, _, f)| !cleanup::no_unwind(f)))
+    {
+        return Err("unsupported potentially unwinding operation in finalizing application".into());
+    }
     main.verify()?;
     main.verify_dominance()?;
     let mut symbols = imports.to_vec();
