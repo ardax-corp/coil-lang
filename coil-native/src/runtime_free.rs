@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 mod bootstrap_native;
 pub(crate) use bootstrap_native::addressable_words;
 
+mod buffers;
 mod cleanup;
 mod groups;
 mod pairs;
@@ -42,6 +43,7 @@ mod bootstrap_bytes {
             "memcpy" | "coil_bootstrap_rf_assign" => (&[I64, I64, I64], Some(I64)),
             "rf_write" => (&[I64, I64], Some(I64)),
             "rf_arg"
+            | "coil_bootstrap_string_offset"
             | "rf_equal"
             | "coil_bootstrap_rf_output"
             | "coil_bootstrap_rf_concat"
@@ -319,7 +321,11 @@ fn specialize<'a>(
                     && matches!(
                         i,
                         Const {
-                            c: MirConst::Bool(_),
+                            c: MirConst::Bool(_) | MirConst::F64(_),
+                            ..
+                        } | Cmp {
+                            ty: MirTy::F64,
+                            op: MirCmpOp::Eq | MirCmpOp::Ne,
                             ..
                         } | Unary {
                             op: MirUnaryOp::Not,
@@ -420,6 +426,7 @@ fn check_worker(worker: &MirFunc) -> Result<(), String> {
 
 #[derive(Default)]
 pub struct Startup {
+    pub buffers: buffers::Buffers,
     pub debug: common::ProgramDebug,
     pub groups: std::collections::BTreeMap<u32, BTreeSet<u32>>,
     pub vector_init: Option<MirFunc>,

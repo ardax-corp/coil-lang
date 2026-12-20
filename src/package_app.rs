@@ -1285,7 +1285,7 @@ pub fn cmd_package(
             // Match the source handle flow before optimization or ownership
             // instrumentation. This profile admits no managed allocations.
             pipeline.set_opt_level(compiler::OptLevel::None);
-            compiler::native_mir::start_raw_capture();
+            compiler::native_mir::start_linear_capture();
         } else {
             compiler::native_mir::start_native_capture();
         }

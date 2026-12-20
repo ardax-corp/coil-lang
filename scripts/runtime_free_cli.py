@@ -125,6 +125,43 @@ def main():
                     assert (result.returncode, result.stderr) == (-signal.SIGPIPE if restore else 1, b''), result
             print('Spool terminal output, retry and closed pipes matched')
 
+        # Exercise the pinned Spool parser, including the format expressions in
+        # its real error arms. Keep the public package defaults as the oracle.
+        src.write_bytes(Path('tests/runtime_free_parse.coil.in').read_bytes())
+        env = dict(os.environ, COIL_RT_LIB=str(build / 'libcoil.a'))
+        subprocess.run([*cmd, '-o', normal], env=env, check=True)
+        env['COIL_RT_LIB'] = str(base / 'missing.a')
+        subprocess.run([*cmd, '--runtime-free', '-o', trial], env=env, check=True)
+        audit(trial, threaded=False)
+        for args, code, text in [
+            ([], 0, ''),
+            (['-v', '--name', 'a b', 'pos'], 0, 'b\t-vo\t--name\ta bp\tpos'),
+            (['--name=π🍎', '--name=x=y'], 0, 'o\t--name\tπ🍎o\t--name\tx=y'),
+            (['--name=', '--', '--name', '-v'], 0, 'o\t--name\tr\t--namer\t-v'),
+            (['--name=x'] * 256, 0, 'o\t--name\tx' * 256),
+            (['-v', '--name'], 2, '--name needs a value'),
+            (['--name=x', '--bad=π'], 2, 'unknown flag --bad=π'),
+        ]:
+            expected = (code, text.encode(), b'')
+            for app in (normal, trial):
+                observed = run(app, args)
+                assert observed == expected, (app, args[:3], observed)
+        print('Seven Spool argument parser comparisons passed')
+        src.write_bytes(Path('tests/runtime_free_propagate.coil.in').read_bytes())
+        subprocess.run([*cmd, '-o', normal], check=True,
+                       env=dict(os.environ, COIL_RT_LIB=str(build / 'libcoil.a')))
+        subprocess.run([*cmd, '--runtime-free', '-o', trial], check=True,
+                       env=dict(os.environ, COIL_RT_LIB=str(base / 'missing.a')))
+        audit(trial, threaded=False)
+        for args, code, text in [
+            (['--name=π', '--no-git', '--lib'], 4, ''),
+            (['--lib', '--name'], 22, '--name needs a value'),
+            (['--name=x', '--other'], 22, 'unknown flag --other'),
+        ]:
+            for app in (normal, trial):
+                assert run(app, args) == (code, text.encode(), b''), (app, args)
+        print('Three parser error propagation comparisons passed')
+
 
 if __name__ == '__main__':
     main()

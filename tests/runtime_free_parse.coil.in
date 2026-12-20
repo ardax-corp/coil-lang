@@ -1,0 +1,22 @@
+use env::{args, exit};
+use string::to_bytes;
+use io::{write, stdout};
+use argv::{parse_args, strs};
+
+fn main() {
+    let a = match args() { Result::Ok(v) => v, Result::Err(_) => Vec::new(), };
+    match parse_args(a, strs("--name"), strs("-v")) {
+        Result::Ok(lines) => {
+            // argv[0] is the first positional record and differs by executable.
+            let i = 1;
+            while i < lines.len() {
+                let _ = write(stdout(), to_bytes(lines[i]));
+                i = i + 1;
+            }
+        },
+        Result::Err(e) => {
+            let _ = write(stdout(), to_bytes(e));
+            exit(2);
+        },
+    }
+}

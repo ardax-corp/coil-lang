@@ -15,6 +15,44 @@ from runtime_free_spool import SPOOL, STDLIB, EXT, dependencies
 CLI = "b1f3e28841c0638cbce72f1c7a1d7f71630bbb20"
 
 
+def vector_result_faults(probe, home):
+    # Allocate the first row, then succeed, raise a literal or raise a concatenation.
+    for last, text in [("a=1", "π:🍎a:1"), ("bad", "usage"), ("oops", "fail:oops"),
+                       ("none", "no separator")]:
+        ok = last == "a=1"
+        for failure in range(14 if ok else 9):
+            result = subprocess.run([probe, "π=🍎", last], cwd=home, capture_output=True, timeout=20,
+                                    env={"RF_FAULT": str(failure), "RF_PARSE_CASE": "1"})
+            status, out = (0 if ok else 2), text
+            if 1 <= failure <= (11 if ok else 7):
+                status, out = 1, ""
+            elif failure:
+                out = {8: "", 12: "a:1", 13: "π:🍎"}[failure]
+            assert (result.returncode, result.stdout, result.stderr) == (status, out.encode(), b""), result
+
+
+def split_checks(hosted, strict, probe, home):
+    cases = [[], ["no match"], ["="], ["=right", "left="],
+             ["a=b=c", "α=🍎", "missing", "a=b"], ["x"*4096+"=y"],
+             ["α=π", "", "=x", "none", "a=b=c"]*100]
+    for args in cases:
+        out = "".join(b+a+b for a, sep, b in (s.partition("=") for s in args) if sep).encode()
+        for app in (hosted, strict):
+            r = subprocess.run([app,*args],cwd=home,env={},capture_output=True,timeout=30)
+            assert (r.returncode,r.stdout,r.stderr)==(0,out,b""), (app,args[:2],r)
+    for fault in range(11):
+        # Two slice owners per match, followed by three temporary output buffers.
+        r = subprocess.run([probe,"a=b","none","x=y"],cwd=home,capture_output=True,timeout=20,
+                           env={"RF_SPLIT_CASE":"1","RF_FAULT":str(fault)})
+        expected = list(b"babyxy")
+        if fault in (1,2,6,7):
+            expected = expected[:0 if fault<=2 else 3]
+        elif fault:
+            del expected[fault-3 if fault<=5 else fault-5]
+        assert (r.returncode,r.stdout,r.stderr)==(int(fault in (1,2,6,7)),bytes(expected),b""), (fault,r)
+    print("Seven split comparisons, ten allocation failures and balanced releases passed")
+
+
 def gate(base, build, stdlib, spool, library, host):
     for path, revision in ((stdlib, STDLIB), (library, CLI)):
         assert subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip() == revision
@@ -113,6 +151,15 @@ def gate(base, build, stdlib, spool, library, host):
                 b"panic: index out of bounds at "), results
     print(host, "nine checked string index comparisons and allocation balances passed")
 
+    split = root / "src/split.coil"
+    shutil.copyfile("tests/runtime_free_split.coil.in", split)
+    subprocess.run([cli, "package", *flags, "--no-build-cache", split, "-o", hosted],
+                   cwd=root, env=hosted_env, check=True)
+    package(split, native)
+    subprocess.run([cli, "package", *flags, "--no-build-cache", "--runtime-free",
+                    split, "-o", probe], cwd=root, env=faults, check=True)
+    split_checks(hosted, native, probe, home)
+
     # Both the named archive and the extra linker argument are necessary.
     cc = os.getenv("CC", "cc")
     for name, code in [("rules", "extern int64_t offset(void); int64_t app_weight(int64_t x){return x+offset();}"),
@@ -138,6 +185,10 @@ def gate(base, build, stdlib, spool, library, host):
         ("span", [([], 85, ""), (["apple", "q"], 86, ""), (["π🍎", "🍎"], 26, ""),
                   (["π🍎", "π"], 2, ""), (["", ""], 0, ""), (["aaaab", "ab"], 35, "")]),
         ("result", [([], 75, ""), (["hello", "π"], 3, ""), (["err🍎"], 1, "err🍎")]),
+        ("vec_result", [([], 0, ""), (["a=1","π=🍎"], 0, "a:1π:🍎"),
+                        (["a=b","bad"], 2, "usage"), (["oops"], 2, "fail:oops"),
+                        (["x=y","none"], 2, "no separator"),
+                        (["x=y"] * 256, 0, "x:y" * 256)]),
     ]:
         src.write_bytes(Path(f"tests/runtime_free_{fixture}.coil.in").read_bytes())
         subprocess.run([cli, "package", *flags, "--no-build-cache", src,
@@ -147,6 +198,10 @@ def gate(base, build, stdlib, spool, library, host):
             for app in (hosted, native):
                 result = subprocess.run([app, *args], cwd=home, env={}, capture_output=True, timeout=20)
                 assert (result.returncode, result.stdout, result.stderr) == (status, output.encode(), b""), result
+        if fixture == "vec_result":
+            subprocess.run([cli, "package", *flags, "--no-build-cache", "--runtime-free", src,
+                            "-o", probe], cwd=root, env=faults, check=True)
+            vector_result_faults(probe, home)
         if fixture == "rows":
             subprocess.run([cli, "package", *flags, "--no-build-cache", "--runtime-free", src,
                             "-o", probe], cwd=root, env=faults, check=True)
@@ -175,7 +230,7 @@ def gate(base, build, stdlib, spool, library, host):
     subprocess.run(["ar", "rcs", archive, "extra.o"], cwd=base, check=True)
     for fixture, expected, inputs in [
         ("guard", b"", []), ("flags", b"", []), ("table", b"", []), ("native", b"", extra), ("group", b"", []), ("args_fallback", b"", []),
-        ("static", b"ISPRYEBDCA", []), ("cleanup", b"SYABNBBE", []),
+        ("buffer", b"", []), ("static", b"ISPRYEBDCA", []), ("cleanup", b"SYABNBBE", []),
     ]:
         src.write_bytes(Path(f"tests/runtime_free_{fixture}.coil.in").read_bytes())
         subprocess.run([cli, "package", *flags, "--no-build-cache", *inputs, src,
@@ -196,18 +251,20 @@ def gate(base, build, stdlib, spool, library, host):
     marker.unlink()
     body = src.read_text()
     static = Path("tests/runtime_free_static.coil.in").read_text()
+    buffer = Path("tests/runtime_free_buffer.coil.in").read_text()
     guard = Path("tests/runtime_free_guard.coil.in").read_text()
     rows = Path("tests/runtime_free_rows.coil.in").read_text()
     for change, diagnostic in [
-        ('use text::Searchable; use env::{args,exit}; fn main(){ '
-         'let a=match args(){Result::Ok(v)=>v,Result::Err(_)=>Vec::new(),}; '
-         'if a.len()>=2 && a[1].split_once("=").is_some() {exit(2);} }',
-         b"unsupported optional payload"),
+        (split.read_text().replace("let (k,v)=parts;", "let (k,v)=parts; saved.push(k);")
+             .replace("let i=1;", "let saved: Vec<string> = Vec::new(); let i=1;"), b"unsupported"),
         (guard.replace("checked(6) != 6 { exit(18)", "checked(10) != 10 { exit(18)"),
          b"conflicting constant arguments"),
         (guard.replace("checked(6)", "checked(5)"), b"Panic"),
         (rows.replace("fn main()", "fn escape(string s) { let _=write(stdout(),to_bytes(s)); }\nfn main()")
              .replace("let _=write(stdout(),to_bytes(rows[j]));", "escape(rows[j]);"), b"may escape"),
+        (buffer.replace("cells.set(0,", "cells.set(2,"), b"initializer"),
+        (buffer.replace("alias.get(1)", "alias.get(2)"), b"unsupported"),
+        (buffer.replace("alias.set(1,", "alias.set(2,"), b"unsupported"),
         (static.replace("store[1] =", "store[4] ="), b"static vector"),
         (static.replace("store[1] =", "let alias = store; store[1] =").replace("store.len()", "alias.len()"),
          b"static vector"),

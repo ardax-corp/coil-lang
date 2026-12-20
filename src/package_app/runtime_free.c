@@ -121,6 +121,10 @@ int64_t rf_unwatch(int64_t text) {
     rf_disarm(text);
     return coil_bootstrap_rf_drop(text);
 }
+int64_t rf_close_watch(int64_t slot) {
+    if ((intptr_t)watched != slot) abort();
+    return rf_unwatch(watched->text);
+}
 int64_t rf_exit(int64_t code) {
     while (watched) rf_unwatch(watched->text);
     while (top) rf_close_view((intptr_t)top);

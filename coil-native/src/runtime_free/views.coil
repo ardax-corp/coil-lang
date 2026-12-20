@@ -3,7 +3,6 @@
 // empty. A null block in a nonempty view borrows argv. All stored strings
 // outlive these views. A block stores owners, initialized length, capacity,
 // the head of the owned-string chain and then pointer words. Nothing here is exposed as a Coil object.
-use mem::raw::{load64, store64};
 
 extern "c" {
     fn coil_bootstrap_rf_release(int block) -> int;

@@ -1115,6 +1115,8 @@ pub struct HirFormatCoil {
     /// The letter of each specifier that takes an argument (after the
     /// head's), in order, as the runtime reads them.
     pub letters: Vec<u8>,
+    /// Literal parts around plain %s conversions, including empty ends.
+    pub pieces: Option<Vec<Option<u32>>>,
 }
 
 /// What the compiler planned for one node ([`LowerCx::site`]): the entry
@@ -8631,6 +8633,21 @@ impl Lower<'_> {
     /// as string `+` does. Refused when an argument's
     /// word is not what its specifier renders.
     fn format_coil(&mut self, id: HirId, fmt: ValueId, words: &[ValueId], coil: &HirFormatCoil) -> Result<ValueId, Refusal> {
+        if let Some(parts) = &coil.pieces
+            && parts.len() == words.len() + 1
+            && words.iter().all(|&w| self.b.value_ty(w) == MirTy::HeapRef)
+        {
+            let mut items = Vec::new();
+            for (i, part) in parts.iter().enumerate() {
+                if let Some(idx) = part {
+                    items.push(self.b.ins_string(*idx).map_err(mir)?);
+                }
+                if let Some(&word) = words.get(i) {
+                    items.push(word);
+                }
+            }
+            return self.concat_all(id, &items);
+        }
         let [begin, int_arg, bool_arg, float_arg, str_arg, finish, literal] = coil.entries;
         let (head, rest) = match coil.head {
             Some(_) if words.is_empty() => (None, words),

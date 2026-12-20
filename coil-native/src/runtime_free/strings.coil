@@ -20,6 +20,7 @@ fn rf_string_byte(int p, int index) -> int {
 }
 
 fn rf_drop(int p) -> int {
+    if p == 0 { return 0; }
     return coil_bootstrap_system_free(p, wrapping_add(strlen(p), 1));
 }
 
@@ -53,4 +54,39 @@ fn rf_output(int s, int owned) -> int {
         coil_bootstrap_system_free(buf, size);
     }
     return 0;
+}
+
+use mem::raw::{store8, store64, load64};
+
+extern "c" {
+    fn coil_bootstrap_string_offset(int index, int length) -> int;
+}
+
+// Materialize a NUL-terminated owning result before returning to a caller
+// that may release the source. The checked Result edge consumes tag 1.
+// Both offsets may equal n: the borrowed representation includes byte n.
+fn rf_slice(int p, int start, int end) -> int {
+    let n = strlen(p);
+    let a = coil_bootstrap_string_offset(start, n);
+    let b = coil_bootstrap_string_offset(end, n);
+    if b < a { b = a; }
+    let first = wrapping_add(p, a);
+    if (load8(first) & 192) == 128 || (load8(wrapping_add(p, b)) & 192) == 128 {
+        return 1;
+    }
+    let size = wrapping_sub(b, a);
+    let dst = coil_bootstrap_system_alloc(wrapping_add(size, 1));
+    if dst != 0 {
+        memcpy(dst, first, size);
+        store8(wrapping_add(dst, size), 0);
+    }
+    return dst;
+}
+
+// A caller owns each result lane until the next invocation at that site
+// or frame exit. The compiler checks that no borrow can outlive the slot.
+fn rf_replace(int slot, int text) -> int {
+    let previous = load64(slot);
+    store64(slot, text);
+    return coil_bootstrap_rf_drop(previous);
 }

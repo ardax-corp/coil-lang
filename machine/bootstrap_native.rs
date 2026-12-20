@@ -264,6 +264,8 @@ fn emit_body(
                     dest,
                     c: MirConst::I64(x),
                 } => (dest, b.ins().iconst(I64, *x)),
+                MirInst::Const { dest, c: MirConst::F64(bits) } if words.is_some() =>
+                    (dest, b.ins().iconst(I64, *bits as i64)),
                 MirInst::Const {
                     dest,
                     c: MirConst::Bool(x),
@@ -318,6 +320,19 @@ fn emit_body(
                             _ => panic!("unsupported {op:?}"),
                         },
                     )
+                }
+                MirInst::Cmp {dest, op, lhs, rhs, ty: native_mir::MirTy::F64} if words.is_some() => {
+                    use cranelift_codegen::ir::{types::F64,condcodes::FloatCC};
+                    let (l, r) = (read!(lhs), read!(rhs));
+                    let l = b.ins().bitcast(F64, MemFlagsData::new(), l);
+                    let r = b.ins().bitcast(F64, MemFlagsData::new(), r);
+                    let cc = match op {
+                        native_mir::MirCmpOp::Eq => FloatCC::Equal,
+                        native_mir::MirCmpOp::Ne => FloatCC::NotEqual,
+                        _ => unreachable!(),
+                    };
+                    let cmp = b.ins().fcmp(cc,l,r);
+                    (dest,b.ins().uextend(I64,cmp))
                 }
                 MirInst::Cmp {
                     dest, op, lhs, rhs, ..

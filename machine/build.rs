@@ -17,7 +17,7 @@ fn bootstrap_hooks() -> impl Iterator<Item = &'static str> {
 const IO_REACTOR_HOOKS: [&str; 7] = ["register", "poll_set", "observe", "disarm", "close_handle", "take_ready", "take_token"];
 
 // Each planner's name in the build input and its `coil_bootstrap_` symbol.
-const PRIVATE_PLANS: [(&str, &str); 9] = [
+const PRIVATE_PLANS: [(&str, &str); 10] = [
     ("chunk_transition", "rc_chunk_transition"),
     ("detach_level", "rc_detach_level"),
     ("spill_plan", "rc_spill_plan"),
@@ -25,6 +25,7 @@ const PRIVATE_PLANS: [(&str, &str); 9] = [
     ("map_capacity", "rc_map_capacity"),
     ("vector_capacity", "rc_vector_capacity"),
     ("string_growth", "rc_string_growth"),
+    ("string_offset", "rc_string_offset"),
     ("string_retention", "rc_string_retention"),
     ("worker_plan", "thread_worker_plan"),
 ];

@@ -373,3 +373,32 @@ still rejects this additional stream shape. The portable Windows CLI
 job does not test retrying terminal output. Before enabling that path,
 run the same long redirected output, stderr and closed-pipe tests on a
 native Windows runner, checking handle and allocation balance on failure.
+
+### Managed split results and shared float storage
+
+A checked byte slice uses the shared Coil offset clamp. Strict code copies
+each UTF-8 range to an owning string before its source can disappear.
+Optional text pairs use two native result words plus the existing presence
+flag. Each word has a caller-owned cleanup slot, replaced on the next call
+and drained on normal or explicit exit. Escaping stores and loop-carried
+slice borrows are rejected. This does not provide general unwinding.
+
+A bounded, fresh module-static shared float buffer with proven direct
+accesses can use distinct process-lifetime atomic storage. Its aliases
+address the same cells. No heap handle or destructor is emitted. Unknown
+bounds, escaping handles, rebinding and custom cleanup are unsupported.
+
+### Argument parser
+
+The strict capture uses the existing MIR concat lowering for literal text
+interleaved with exactly matching string conversions. Numeric formats,
+escapes and unknown conversions still use the general Coil byte renderer,
+which strict packaging cannot yet lower. Normal captures are unchanged.
+
+A helper returning a vector of strings or a text error can transfer the
+success view into a caller slot or hand off one owning tagged allocation
+on error. The caller must match immediately. The current consumer can
+measure the vector or print its rows before the frame closes. Arbitrary
+row retention and mutation across calls require further ownership proofs.
+The CLI check runs Spool's own argument parser from the pinned source tree.
+It does not package the whole package manager in strict mode.

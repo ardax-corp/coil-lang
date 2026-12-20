@@ -97,6 +97,15 @@ pub(super) fn package(
                     }
                     continue;
                 }
+                if register_buffer(
+                    &mut startup,
+                    slot,
+                    program.static_slot_count,
+                    &body.mir,
+                    &bodies,
+                ) {
+                    continue;
+                }
                 if constructor(&body.mir, &bodies).is_some_and(empty_vector) {
                     startup.empty_vectors.insert(slot);
                     continue;
@@ -126,6 +135,15 @@ pub(super) fn package(
                     .iter()
                     .find(|b| b.name == "__module_setup")
                     .ok_or("missing vector setup")?;
+                if buffer_setup(
+                    &setup.mir,
+                    program.static_slot_count,
+                    &bodies,
+                    &mut startup,
+                    &mut initialized,
+                )? {
+                    continue;
+                }
                 let (slot, init) = vector_setup(&setup.mir, &bodies)
                     .ok_or("unsupported effectful static initializer")?;
                 if !initialized.insert(slot) || startup.vector_init.is_some() {
@@ -149,29 +167,42 @@ pub(super) fn package(
                     .iter()
                     .find(|b| b.name == name)
                     .ok_or("missing module setup")?;
-                for i in setup.mir.blocks.iter().flat_map(|b| &b.insts) {
-                    use compiler::native_mir::MirInst::*;
-                    match i {
-                        StoreStatic { slot, .. } => stores.push(*slot),
-                        String { .. }
-                        | Const { .. }
-                        | LoadStatic { .. }
-                        | Ffi { .. }
-                        | Alloc { .. }
-                        | GcBarrier { .. }
-                        | MatchPayload { .. }
-                        | ProductLoad { .. }
-                        | Panic { .. } => (),
-                        Call { target, .. } => {
-                            let callee = bodies
-                                .iter()
-                                .find(|b| b.entry == Some(*target))
-                                .map_or("<missing>", |b| b.name.as_str());
-                            return Err(format!(
-                                "unsupported initializer in {name}: call to {callee} ({target:?})"
-                            ));
+                for block in &setup.mir.blocks {
+                    let mut rest = block.insts.as_slice();
+                    while let Some((i, tail)) = rest.split_first() {
+                        if let Some(slot) =
+                            buffer_store(rest, program.static_slot_count, &bodies, &mut startup)
+                        {
+                            if !initialized.insert(slot) {
+                                return Err("duplicate shared buffer initialization".into());
+                            }
+                            rest = &rest[2..];
+                            continue;
                         }
-                        _ => return Err(format!("unsupported initializer in {name}: {i:?}")),
+                        rest = tail;
+                        use compiler::native_mir::MirInst::*;
+                        match i {
+                            StoreStatic { slot, .. } => stores.push(*slot),
+                            String { .. }
+                            | Const { .. }
+                            | LoadStatic { .. }
+                            | Ffi { .. }
+                            | Alloc { .. }
+                            | GcBarrier { .. }
+                            | MatchPayload { .. }
+                            | ProductLoad { .. }
+                            | Panic { .. } => (),
+                            Call { target, .. } => {
+                                let callee = bodies
+                                    .iter()
+                                    .find(|b| b.entry == Some(*target))
+                                    .map_or("<missing>", |b| b.name.as_str());
+                                return Err(format!(
+                                    "unsupported initializer in {name}: call to {callee} ({target:?})"
+                                ));
+                            }
+                            _ => return Err(format!("unsupported initializer in {name}: {i:?}")),
+                        }
                     }
                 }
                 part += 1;
@@ -309,14 +340,23 @@ pub(super) fn package(
     }
     adapter.push_str(include_str!("runtime_free.c"));
     if let Some(last) = startup.scalars.keys().next_back() {
+        let storage = if startup.buffers.is_empty() {
+            ""
+        } else {
+            "_Atomic "
+        };
         adapter.push_str(&format!(
-            "static uint64_t words[{}] = {{",
+            "static {storage}uint64_t words[{}] = {{",
             u64::from(*last) + 1
         ));
         for (slot, bits) in &startup.scalars {
             adapter.push_str(&format!("[{slot}]=UINT64_C({bits}),"));
         }
-        adapter.push_str("};\nint64_t rf_get_word(int64_t i){return (int64_t)words[i];}\nint64_t rf_set_word(int64_t i,int64_t v){words[i]=(uint64_t)v;return 0;}\n");
+        if startup.buffers.is_empty() {
+            adapter.push_str("};\nint64_t rf_get_word(int64_t i){return (int64_t)words[i];}\nint64_t rf_set_word(int64_t i,int64_t v){words[i]=(uint64_t)v;return 0;}\n");
+        } else {
+            adapter.push_str("};\nint64_t rf_get_word(int64_t i){return (int64_t)atomic_load_explicit(&words[i], memory_order_relaxed);}\nint64_t rf_set_word(int64_t i,int64_t v){atomic_store_explicit(&words[i], (uint64_t)v, memory_order_relaxed);return 0;}\n");
+        }
     }
     if !literals.is_empty() {
         adapter.push_str("int64_t rf_literal(int64_t i) { static const char *const pool[] = {");
@@ -699,4 +739,91 @@ fn literal_table(f: &compiler::native_mir::MirFunc, pool: &[String]) -> Option<V
             _ => None,
         })
         .collect()
+}
+
+fn register_buffer(
+    startup: &mut coil_native::runtime_free::Startup,
+    slot: u32,
+    count: u32,
+    wrapper: &compiler::native_mir::MirFunc,
+    bodies: &[NativeBody],
+) -> bool {
+    let f = constructor(wrapper, bodies).unwrap_or(wrapper);
+    slot < count && startup.register_buffer(slot, count, f, bodies).is_some()
+}
+
+// A pure, fresh allocation and its adjacent publication form one startup
+// operation. Keep these stores out of the native library binding sequence.
+fn buffer_store(
+    insts: &[compiler::native_mir::MirInst],
+    count: u32,
+    bodies: &[NativeBody],
+    startup: &mut coil_native::runtime_free::Startup,
+) -> Option<u32> {
+    use compiler::native_mir::MirInst::*;
+    let [
+        Call {
+            dest,
+            target,
+            args,
+            dest_hi: None,
+            dest_more,
+        },
+        StoreStatic { slot, value, .. },
+        ..,
+    ] = insts
+    else {
+        return None;
+    };
+    if dest != value || !args.is_empty() || !dest_more.is_empty() {
+        return None;
+    }
+    let wrapper = &bodies.iter().find(|b| b.entry == Some(*target))?.mir;
+    register_buffer(startup, *slot, count, wrapper, bodies).then_some(*slot)
+}
+
+fn buffer_setup(
+    setup: &compiler::native_mir::MirFunc,
+    count: u32,
+    bodies: &[NativeBody],
+    startup: &mut coil_native::runtime_free::Startup,
+    initialized: &mut std::collections::BTreeSet<u32>,
+) -> Result<bool, String> {
+    use compiler::native_mir::{MirConst, MirInst::*, Terminator};
+    let [b] = setup.blocks.as_slice() else {
+        return Ok(false);
+    };
+    let [
+        stores @ ..,
+        Const {
+            dest: zero,
+            c: MirConst::I64(0),
+        },
+    ] = b.insts.as_slice()
+    else {
+        return Ok(false);
+    };
+    if setup.cleanup.is_some()
+        || !setup.params.is_empty()
+        || stores.is_empty()
+        || !matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:None,more}) if v==zero && more.is_empty())
+    {
+        return Ok(false);
+    }
+    let mut stores = stores;
+    let mut first = true;
+    while !stores.is_empty() {
+        let Some(slot) = buffer_store(stores, count, bodies, startup) else {
+            if first {
+                return Ok(false);
+            }
+            return Err("unsupported mixed shared buffer initializer".into());
+        };
+        if !initialized.insert(slot) {
+            return Err("duplicate shared buffer initialization".into());
+        }
+        first = false;
+        stores = &stores[2..];
+    }
+    Ok(true)
 }

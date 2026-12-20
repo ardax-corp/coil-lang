@@ -4,8 +4,8 @@
 use super::*;
 use MirInst::*;
 
-pub(super) fn returns(f: &mut MirFunc, registry: &Registry, uses: &[usize]) -> Option<()> {
-    let mut some = false;
+pub(super) fn returns(f: &mut MirFunc, registry: &Registry, uses: &[usize]) -> Option<bool> {
+    let mut payload = None;
     for b in &mut f.blocks {
         let Some(Terminator::Return { lo, hi, more }) = &mut b.term else {
             continue;
@@ -79,8 +79,60 @@ pub(super) fn returns(f: &mut MirFunc, registry: &Registry, uses: &[usize]) -> O
                 && f.types[first.index()] == MirTy::I64
                 && f.types[second.index()] == MirTy::I64 =>
             {
-                some = true;
+                if payload.replace(false) == Some(true) {
+                    return None;
+                }
                 (1, [*first, *second], 5)
+            }
+            [
+                ..,
+                keep1 @ HostInvoke {
+                    dest: k1, args: xs, ..
+                },
+                keep2 @ HostInvoke {
+                    dest: k2, args: ys, ..
+                },
+                Alloc {
+                    dest: allocation,
+                    kind,
+                    elems,
+                    kinds,
+                },
+                GcBarrier {
+                    dest: owner,
+                    object,
+                    kind: MirGcKind::Safepoint,
+                },
+                Cast {
+                    dest,
+                    src,
+                    to: MirTy::NicheOpt,
+                    kind: MirCastKind::Word,
+                },
+            ] if result == dest
+                && *kind == MirAllocKind::TUPLE
+                && *kinds == common::pack_word_kinds([common::WORD_POINTER; 2])
+                && elems.as_slice() == [*k1, *k2]
+                && uses[k1.index()] == 1
+                && uses[k2.index()] == 1
+                && allocation == object
+                && owner == src
+                && uses[owner.index()] == 1
+                && uses[allocation.index()] == 1
+                && text::host(keep1, "string_keep")
+                && text::host(keep2, "string_keep") =>
+            {
+                let ([x], [y]) = (xs.as_slice(), ys.as_slice()) else {
+                    return None;
+                };
+                if x == y
+                    || uses[x.index()] != 1
+                    || uses[y.index()] != 1
+                    || payload.replace(true) == Some(false)
+                {
+                    return None;
+                }
+                (1, [*x, *y], 5)
             }
             _ => return None,
         };
@@ -97,9 +149,7 @@ pub(super) fn returns(f: &mut MirFunc, registry: &Registry, uses: &[usize]) -> O
         *lo = Some(fields[0]);
         *hi = Some(fields[1]);
     }
-    if !some {
-        return None;
-    }
+
     f.set_wide_result(&[MirTy::I64, MirTy::I64, MirTy::Bool]);
-    Some(())
+    payload
 }
