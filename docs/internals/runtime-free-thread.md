@@ -577,7 +577,7 @@ from a nested directory under an outer decoy project. It uses Spool's
 existing sh helper and a hosted Spool executable for the child build.
 Only the strict launcher is checked for runtime independence.
 
-### Scalar vectors and native cleanup
+### Scalar vectors and tagged record returns
 
 The sequential profile reads the compiler's array allocation kind. Scalar
 integers and floating-point values occupy words, booleans and bytes use
@@ -593,10 +593,17 @@ extracts the TOML store constructor and its slot initializer, then reads
 the initial slots. It does not exercise parser mutation or escape of a
 nested store.
 
-A direct text result can stay in a watched slot across conditional cleanup
-and move out on return. The Linux graphics check observes the original
-SDL_free calls with a linker wrapper. It covers null, valid and invalid
-UTF-8. A fatal allocation failure during conversion drains Coil views and
-text slots but cannot run a subsequent application statement. A foreign
-pointer represented as an integer has no registered destructor. In
-particular, an SDL pointer can still be outstanding at process exit.
+A successful fallible record can carry one integer, Boolean or text
+field. Only single-use construction without a user destructor is eligible.
+The caller receives the scalar bits, an owned text pointer or zero, and
+a failure flag through the existing wide result convention. The text lane
+holds either the successful field or the error message. A borrowed input
+is copied while it is live. A fresh single-use string moves into that lane.
+The success projection borrows from a watched slot. Error forwarding moves
+the owner only along the exclusive error edge. A checked integer result
+can forward a constructed error when the successful integer is discarded.
+
+Nested records containing mutable views still cannot escape. Raw integer
+addresses have no native destructor contract. The Linux library gate
+requires rejection of SDL's conditional take_c_string wrapper because a
+fatal conversion failure could bypass the subsequent SDL_free.

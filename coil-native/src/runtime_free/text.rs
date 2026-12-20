@@ -30,6 +30,8 @@ pub(super) enum Kind {
     Pair,
     TextPair,
     FallibleScalar,
+    FallibleTextRecord,
+    FallibleWord,
     OptionalRecord,
     OptionalText,
     Record(u32),
@@ -367,6 +369,7 @@ impl<'a> Pool<'a> {
         };
         let mut moves = BTreeMap::<BlockId, (ValueId, ValueId)>::new();
         let mut scalar_fields = BTreeSet::new();
+        let mut text_fields = BTreeSet::new();
         let mut message_fields = BTreeSet::new();
         self.owns |= self.startup.registry.lower(f)?;
         let mut result = None;
@@ -2810,8 +2813,26 @@ impl<'a> Pool<'a> {
                     }
                     ProductLoad { object, slot, dest } if fields.contains_key(object) => {
                         let (words, count): &mut ([ValueId; 2], usize) = fields.get_mut(object)?;
+                        if text_fields.contains(&words[0]) {
+                            if *slot != 0 || f.types[dest.index()] != MirTy::HeapRef {
+                                return None;
+                            }
+                            *count = count.checked_sub(1)?;
+                            slices.insert(*dest);
+                            borrowed.insert(*dest);
+                            out.push(cleanup::copy(*dest, words[1]));
+                            body = rest;
+                            continue;
+                        }
                         if scalar_fields.contains(&words[0]) && *slot != 0 {
                             return None;
+                        }
+                        if scalar_fields.contains(&words[0]) && f.types[dest.index()] == MirTy::Bool {
+                            *count = count.checked_sub(1)?;
+                            let zero = constant(&mut f.types, out, 0);
+                            out.push(Cmp { dest: *dest, op: MirCmpOp::Ne, ty: MirTy::I64, lhs: words[0], rhs: zero });
+                            body = rest;
+                            continue;
                         }
                         if message_fields.contains(&words[0]) && *slot != 1 {
                             return None;
@@ -3028,7 +3049,7 @@ impl<'a> Pool<'a> {
                         {
                             return None;
                         }
-                        if matches!(returned, Kind::Tagged | Kind::OwnedTagged | Kind::IoStatus|Kind::ExitCode)
+                        if matches!(returned, Kind::Tagged | Kind::OwnedTagged | Kind::IoStatus|Kind::ExitCode|Kind::FallibleWord)
                             != dest_hi.is_some()
                         {
                             return None;
@@ -3181,7 +3202,8 @@ impl<'a> Pool<'a> {
                                     ignored_edge = Some(*not_taken);
                                 }
                             }
-                            Kind::FallibleScalar if f.types[dest.index()] == MirTy::NicheRes => {}
+                            Kind::FallibleWord => (),
+                            Kind::FallibleScalar | Kind::FallibleTextRecord if f.types[dest.index()] == MirTy::NicheRes => {}
                             Kind::OptionalRecord | Kind::OptionalText
                                 if f.types[dest.index()] == MirTy::NicheOpt => {}
                             Kind::Pair | Kind::TextPair
@@ -3353,7 +3375,7 @@ impl<'a> Pool<'a> {
                             Kind::Pair
                                 | Kind::TextPair
                                 | Kind::OptionalRecord | Kind::OptionalText
-                                | Kind::FallibleScalar
+                                | Kind::FallibleScalar | Kind::FallibleTextRecord | Kind::FallibleWord
                         ) {
                             let Call {
                                 dest: lo,
@@ -3364,26 +3386,43 @@ impl<'a> Pool<'a> {
                             else {
                                 return None;
                             };
-                            let words = [fresh(&mut f.types), fresh(&mut f.types)];
-                            *lo = words[0];
+                            let wide = returned == Kind::FallibleWord;
+                            let tag = dest_hi.unwrap_or(*dest);
+                            let first = if wide {
+                                // Accept an ignored integer payload only. The original
+                                // error use was removed by the verified forwarding plan.
+                                if uses[dest.index()] != 0 || !matches!(b.term, Some(Terminator::Br { .. })) {
+                                    return None;
+                                }
+                                result::scalar_success(
+                                    *dest, tag, rest, b.term.as_ref()?, &preds, &uses, bid,
+                                    &mut f.types, &mut process_returns, &mut scalar_success,
+                                )?
+                            } else {
+                                fresh(&mut f.types)
+                            };
+                            let words = [first, fresh(&mut f.types)];
+                            *lo = first;
                             *dest_hi = Some(words[1]);
-                            if returned == Kind::FallibleScalar {
-                                let ok = channel::success(rest, b.term.as_ref()?, *dest, &preds)?;
-                                let Some(Terminator::Br { taken, .. }) = b.term else {
+                            if matches!(returned, Kind::FallibleScalar | Kind::FallibleTextRecord | Kind::FallibleWord) {
+                                let Some(Terminator::Br { taken, not_taken, .. }) = b.term else {
                                     return None;
                                 };
-                                if ok.index() <= bid
-                                    || taken.index() <= bid
-                                    || preds[taken.index()] != 1
-                                {
+                                // The wide tag tests success, whereas a niche bit tests failure.
+                                let (ok, error) = if wide {
+                                    (taken, not_taken)
+                                } else {
+                                    (channel::success(rest, b.term.as_ref()?, *dest, &preds)?, taken)
+                                };
+                                if ok.index() <= bid || error.index() <= bid || preds[error.index()] != 1 {
                                     return None;
                                 }
                                 let flag = fresh(&mut f.types);
                                 f.types[flag.index()] = MirTy::Bool;
                                 dest_more.push(flag);
-                                f.types[dest.index()] = MirTy::I64;
+                                f.types[tag.index()] = MirTy::I64;
                                 transfers.push(Cast {
-                                    dest: *dest,
+                                    dest: tag,
                                     src: flag,
                                     kind: MirCastKind::Word,
                                     to: MirTy::I64,
@@ -3396,15 +3435,20 @@ impl<'a> Pool<'a> {
                                 ));
                                 let forwarding = record_plan
                                     .as_ref()
-                                    .is_some_and(|p| p.forward.get(&taken) == Some(dest));
+                                    .is_some_and(|p| p.forward.get(&error) == Some(dest));
                                 if forwarding {
-                                    moves.insert(taken, (words[0], slot));
+                                    moves.insert(error, (words[0], slot));
                                 }
                                 // The only other admissible use is the immediate success cast.
                                 match uses[dest.index()] {
+                                    0 if wide && forwarding => {}
                                     1 => {}
                                     2 => {
-                                        scalar_fields.insert(words[0]);
+                                        if returned == Kind::FallibleTextRecord {
+                                            text_fields.insert(words[0]);
+                                        } else {
+                                            scalar_fields.insert(words[0]);
+                                        }
                                         unpack.insert(ok, (*dest, words));
                                     }
                                     _ => return None,
@@ -3853,7 +3897,7 @@ impl<'a> Pool<'a> {
                         let (first, slot) = moves.remove(&b.id)?;
                         out.push(cleanup::copy(*v, first));
                         out.push(direct(*message, "coil_bootstrap_rf_move_text", &[slot]));
-                    } else if plan.errors.contains(&b.id) {
+                    } else if plan.text_owners.contains(&b.id) {
                         if owned.contains(message) && uses[message.index()] == 1 {
                             owned.remove(message);
                         } else if borrowed.contains(message) {

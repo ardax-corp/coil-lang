@@ -1,18 +1,19 @@
 //! Scalar replacement for fallible constructors and optional, drop-free
-//! records. The private call returns (scalar or enum tag, owned message or
+//! records. The private call returns (scalar or enum tag, owned text or
 //! zero, failed). Cranelift supplies the same wide ABI as optional pairs.
 //! No object identity, enum representation or message owner can escape.
 use super::*;
 
 pub(super) struct Plan {
     pub kind: Kind,
-    pub errors: BTreeSet<BlockId>,
+    pub text_owners: BTreeSet<BlockId>,
     pub forward: BTreeMap<BlockId, ValueId>,
 }
 
 pub(super) fn lower(f: &mut MirFunc, registry: &Registry) -> Option<Plan> {
     let kind = match f.ret_ty? {
         MirTy::NicheRes => Kind::FallibleScalar,
+        MirTy::I64 if f.ret_hi_ty == Some(MirTy::I64) => Kind::FallibleWord,
         MirTy::NicheOpt => Kind::OptionalRecord,
         _ => return None,
     };
@@ -30,10 +31,11 @@ pub(super) fn lower(f: &mut MirFunc, registry: &Registry) -> Option<Plan> {
     let once = |v: &ValueId| uses[v.index()] == 1;
     let mut plan = Plan {
         kind,
-        errors: BTreeSet::new(),
+        text_owners: BTreeSet::new(),
         forward: BTreeMap::new(),
     };
     let mut saw = false;
+    let mut success_shape = None;
     let mut blocks = f.blocks.clone();
     let mut types = f.types.clone();
     for b in &mut blocks {
@@ -45,7 +47,41 @@ pub(super) fn lower(f: &mut MirFunc, registry: &Registry) -> Option<Plan> {
         else {
             continue;
         };
-        if !once(result) || hi.is_some() || !more.is_empty() {
+        if !more.is_empty() {
+            return None;
+        }
+        // Already-wide MIR returns encode the tag in a separate word.
+        // Keep the success value intact, and require a proven record on
+        // every error path before committing the cloned body.
+        if kind == Kind::FallibleWord {
+            let tag = hi.take()?;
+            let Some(Const {
+                dest,
+                c: MirConst::I64(bit @ (0 | 1)),
+            }) = b.insts.last()
+            else {
+                return None;
+            };
+            if *dest != tag || !once(&tag) {
+                return None;
+            }
+            let bit = *bit;
+            b.insts.pop();
+            if bit == 0 {
+                if types[result.index()] != MirTy::I64 {
+                    return None;
+                }
+                *hi = Some(constant(&mut types, &mut b.insts, 0));
+                types[tag.index()] = MirTy::Bool;
+                b.insts.push(Const {
+                    dest: tag,
+                    c: MirConst::Bool(false),
+                });
+                more.push(tag);
+                continue;
+            }
+        }
+        if !once(result) || hi.is_some() {
             return None;
         }
         // Keep the original cleanup operations. Never manufacture or
@@ -85,7 +121,7 @@ pub(super) fn lower(f: &mut MirFunc, registry: &Registry) -> Option<Plan> {
                             nfields: 1,
                         },
                     elems,
-                    kinds: 1,
+                    kinds,
                 },
                 GcBarrier {
                     dest: obj,
@@ -115,13 +151,137 @@ pub(super) fn lower(f: &mut MirFunc, registry: &Registry) -> Option<Plan> {
                 && once(raw)
                 && uses[obj.index()] == 2
                 && uses[unused.index()] == 0
-                && types[value.index()] == MirTy::I64
+                && *kinds == common::pack_word_kinds([common::WORD_SCALAR])
+                && matches!(types[value.index()], MirTy::I64 | MirTy::Bool)
                 && !registry.has_drop(*type_id) =>
             {
-                let v = *value;
+                let mut v = *value;
+                let ty = types[v.index()];
+                if success_shape.replace(ty).is_some_and(|old| old != ty) {
+                    return None;
+                }
                 b.insts.truncate(b.insts.len() - 4);
+                if ty == MirTy::Bool {
+                    let dest = fresh(&mut types);
+                    b.insts.push(Cast {
+                        dest,
+                        src: v,
+                        kind: MirCastKind::Word,
+                        to: MirTy::I64,
+                    });
+                    v = dest;
+                }
                 saw = true;
                 (v, constant(&mut types, &mut b.insts, 0), false)
+            }
+            // A single managed text field may escape in the same owner
+            // lane used by errors. Require the compiler's string_keep and
+            // exact use counts. The outer object has no observable identity.
+            [
+                ..,
+                Alloc {
+                    dest: raw,
+                    kind:
+                        MirAllocKind::Object {
+                            type_id,
+                            nfields: 1,
+                        },
+                    elems,
+                    kinds,
+                },
+                GcBarrier {
+                    dest: obj,
+                    object,
+                    kind: MirGcKind::Safepoint,
+                },
+                i @ HostInvoke {
+                    dest: kept,
+                    dest_hi: None,
+                    layout: 0,
+                    args,
+                    ..
+                },
+                HeapFieldStore {
+                    object: a,
+                    index: 0,
+                    scalar: false,
+                    value,
+                    owned: None,
+                    dest: unused,
+                },
+                Cast {
+                    dest,
+                    src,
+                    to: MirTy::NicheRes,
+                    kind: MirCastKind::Word,
+                },
+            ] if kind == Kind::FallibleScalar
+                && dest == result
+                && elems.is_empty()
+                && *kinds == common::pack_word_kinds([common::WORD_POINTER])
+                && (raw, obj, obj, kept) == (object, src, a, value)
+                && once(raw)
+                && uses[obj.index()] == 2
+                && once(kept)
+                && uses[unused.index()] == 0
+                && !registry.has_drop(*type_id)
+                && host(i, "string_keep")
+                && args.len() == 1
+                && types[args[0].index()] == MirTy::HeapRef =>
+            {
+                if success_shape
+                    .replace(MirTy::HeapRef)
+                    .is_some_and(|old| old != MirTy::HeapRef)
+                {
+                    return None;
+                }
+                let text = args[0];
+                b.insts.truncate(b.insts.len() - 5);
+                plan.kind = Kind::FallibleTextRecord;
+                plan.text_owners.insert(b.id);
+                saw = true;
+                (constant(&mut types, &mut b.insts, 0), text, false)
+            }
+            // A ? edge into a record result re-tags the same error.
+            // Strip only the single-use forwarding chain. Emission still
+            // requires its exclusive predecessor and a watched error lane.
+            [
+                Cast {
+                    src: lhs,
+                    dest: y,
+                    kind: MirCastKind::Word,
+                    to: MirTy::HeapRef,
+                },
+                Cow {
+                    dest: z,
+                    src: t,
+                    field: None,
+                    ..
+                },
+                GcBarrier {
+                    object,
+                    dest: w,
+                    kind: MirGcKind::Safepoint,
+                },
+                Const {
+                    dest: one,
+                    c: MirConst::I64(1),
+                },
+                Bin {
+                    dest,
+                    op: MirBinOp::BitOr,
+                    ty: MirTy::NicheRes,
+                    lhs: u,
+                    rhs,
+                },
+            ] if kind == Kind::FallibleScalar
+                && dest == result
+                && (y, z, w, one) == (t, object, u, rhs)
+                && [y, z, w, one].into_iter().all(once) =>
+            {
+                plan.forward.insert(b.id, *lhs);
+                b.insts.clear();
+                (fresh(&mut types), fresh(&mut types), true)
             }
             [
                 Cast {
@@ -229,7 +389,7 @@ pub(super) fn lower(f: &mut MirFunc, registry: &Registry) -> Option<Plan> {
                 b.insts.pop();
                 saw = true;
                 plan.kind = Kind::OptionalText;
-                plan.errors.insert(b.id);
+                plan.text_owners.insert(b.id);
                 (constant(&mut types, &mut b.insts, 0), message, true)
             }
             seq => {
@@ -237,6 +397,15 @@ pub(super) fn lower(f: &mut MirFunc, registry: &Registry) -> Option<Plan> {
                     return None;
                 }
                 let (prefix, owner) = match seq {
+                    [
+                        prefix @ ..,
+                        Cast {
+                            dest,
+                            src,
+                            to: MirTy::I64,
+                            kind: MirCastKind::Word,
+                        },
+                    ] if dest == result && kind == Kind::FallibleWord => (prefix, src),
                     [
                         prefix @ ..,
                         Cast {
@@ -372,7 +541,7 @@ pub(super) fn lower(f: &mut MirFunc, registry: &Registry) -> Option<Plan> {
                     }],
                 );
                 saw = true;
-                plan.errors.insert(b.id);
+                plan.text_owners.insert(b.id);
                 (v, msg, true)
             }
         };
