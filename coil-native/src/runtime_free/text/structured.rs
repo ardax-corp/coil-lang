@@ -8,6 +8,7 @@ pub(in crate::runtime_free) enum Form {
     Raw,
     Unit,
     Integer,
+    Text,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::runtime_free) struct Shape {
@@ -21,7 +22,7 @@ impl Shape {
         match self.form {
             Form::Raw => 0,
             Form::Unit => 1,
-            Form::Integer => 2,
+            Form::Text | Form::Integer => 2,
         }
     }
     fn text(self, i: usize) -> bool {
@@ -80,6 +81,7 @@ pub(super) fn hint(f: &MirFunc, bodies: &[NativeBody], depth: usize) -> Option<S
     let form = match (f.ret_ty?, f.ret_hi_ty) {
         (MirTy::HeapRef, None) => Form::Raw,
         (MirTy::NicheOpt, None) => Form::Unit,
+        (MirTy::NicheRes, None) => Form::Text,
         (MirTy::I64, Some(MirTy::I64)) => Form::Integer,
         _ => return None,
     };
@@ -103,6 +105,12 @@ pub(super) fn hint(f: &MirFunc, bodies: &[NativeBody], depth: usize) -> Option<S
                 break;
             };
             match i {
+                Bin {
+                    op: MirBinOp::BitOr | MirBinOp::Xor,
+                    ty: MirTy::NicheRes,
+                    lhs,
+                    ..
+                } => v = *lhs,
                 Cast {
                     src,
                     kind: MirCastKind::Word,
@@ -156,6 +164,9 @@ pub(super) struct State {
     remaining: BTreeMap<ValueId, usize>,
     // A checked failed edge is the only place the payload can be projected.
     failed: BTreeMap<ValueId, BlockId>,
+    // Tag, success value and error lanes travel separately. No pointers are tagged.
+    texts: BTreeMap<ValueId, (ValueId, ValueId)>,
+    succeeded: BTreeMap<ValueId, BlockId>,
 }
 impl State {
     fn consume(&mut self, v: ValueId) -> Option<Payload> {
@@ -311,12 +322,27 @@ impl State {
                 Some(id)
             }
             Form::Integer => Some((*dest_hi)?),
+            Form::Text => {
+                types[id.index()] = MirTy::I64;
+                Some(id)
+            }
         };
         let fields: Vec<_> = (0..shape.width).map(|_| fresh(types)).collect();
         let mut words: Vec<_> = match shape.form {
             Form::Raw => vec![],
             Form::Unit => vec![id],
             Form::Integer => vec![id, (*dest_hi)?],
+            Form::Text => {
+                let text = fresh(types);
+                let slot = views.watch_slot(types);
+                transfers.push(direct(
+                    fresh(types),
+                    "coil_bootstrap_rf_replace",
+                    &[slot, text],
+                ));
+                self.texts.insert(id, (text, slot));
+                vec![id, text]
+            }
         };
         words.extend(&fields);
         *dest = words[0];
@@ -347,6 +373,38 @@ impl State {
             self.remaining.insert(id, uses[id.index()]);
         }
         Some(())
+    }
+    pub(super) fn text_test(
+        &mut self,
+        id: ValueId,
+        tail: &[MirInst],
+        term: &Terminator,
+        preds: &[usize],
+    ) -> Option<()> {
+        if tail.is_empty() && matches!(term,Terminator::Return{lo:Some(v),..} if *v==id) {
+            return Some(());
+        }
+        let success = channel::success(tail, term, id, preds)?;
+        let Terminator::Br { taken, .. } = term else {
+            return None;
+        };
+        if *taken == success || preds[taken.index()] != 1 {
+            return None;
+        }
+        self.consume(id)?;
+        self.failed.insert(id, *taken);
+        self.succeeded.insert(id, success);
+        Some(())
+    }
+    pub(super) fn success(&mut self, id: ValueId, block: BlockId) -> Option<ValueId> {
+        if self.succeeded.get(&id) != Some(&block) {
+            return None;
+        }
+        self.consume(id)?;
+        Some(self.texts.get(&id)?.0)
+    }
+    pub(super) fn is_text(&self, id: ValueId) -> bool {
+        self.texts.contains_key(&id)
     }
     // A two-word Result carries the integer on success and a pointer
     // on failure. Require a test of this exact returned tag before
@@ -563,6 +621,51 @@ impl State {
                     words.push(flag);
                 }
             }
+            Form::Text => {
+                if let Some(&(_, slot)) = self.texts.get(v) {
+                    let p = self.consume(*v)?;
+                    if p.shape != shape || !owned.is_empty() {
+                        return None;
+                    }
+                    let moved = fresh(types);
+                    out.push(direct(moved, "coil_bootstrap_rf_move_text", &[slot]));
+                    words.extend([*v, moved]);
+                    payload = Some(p);
+                } else {
+                    let inst = out.pop()?;
+                    match inst {
+                        Bin {
+                            dest,
+                            op: MirBinOp::BitOr,
+                            ty: MirTy::NicheRes,
+                            lhs,
+                            rhs,
+                        } if dest == *v && constants.get(&rhs) == Some(&1) => {
+                            payload = Some(self.consume(lhs)?);
+                            words.push(rhs);
+                            words.push(constant(types, out, 0));
+                        }
+                        Cast {
+                            dest,
+                            kind: MirCastKind::Word,
+                            to: MirTy::NicheRes,
+                            src,
+                        } if dest == *v => {
+                            words.push(constant(types, out, 0));
+                            if owned.remove(&src) && owned.is_empty() {
+                                words.push(src);
+                            } else if borrowed.contains(&src) && owned.is_empty() {
+                                let copy = fresh(types);
+                                clone_text(types, out, src, copy);
+                                words.push(copy);
+                            } else {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
             Form::Integer => {
                 let tag = (*hi)?;
                 match *constants.get(&tag)? {
@@ -587,8 +690,7 @@ impl State {
             }
         }
         if let Some(p) = payload {
-            if p.shape.mode(shape.form) != shape || (shape.form != Form::Unit && p.status.is_some())
-            {
+            if p.shape.mode(shape.form) != shape || (p.status.is_some() && p.shape != shape) {
                 return None;
             }
             // Stage all owned inputs before the first fallible copy. Do not

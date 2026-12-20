@@ -427,7 +427,7 @@ impl<'a> Pool<'a> {
         } else {
             false
         };
-        let niche_result = helper && f.ret_ty == Some(MirTy::NicheRes);
+        let niche_result = shape.is_none() && helper && f.ret_ty == Some(MirTy::NicheRes);
         let direct_returns: BTreeMap<_, _> = f
             .blocks
             .iter()
@@ -1293,6 +1293,24 @@ impl<'a> Pool<'a> {
                     }
                 }
                 match i {
+                    Bin{op:MirBinOp::Xor,ty:MirTy::NicheRes,lhs,rhs,dest} if payloads.is_text(*lhs)=>{
+                        let [Cast{kind:MirCastKind::Word,to:MirTy::HeapRef,src,dest:alias},tail @ ..]=rest else{return None;};
+                        if constants.get(rhs)!=Some(&1)||src!=dest||uses[dest.index()]!=1{return None;}
+                        payloads.alias(*lhs,*alias,b.id,&uses)?;
+                        body=tail;
+                        continue;
+                    }
+                    Cast{kind:MirCastKind::Word,src,dest,to:MirTy::HeapRef} if payloads.is_text(*src)=>{
+                        let text=payloads.success(*src,b.id)?;
+                        borrowed.insert(*dest);
+                        slices.insert(*dest);
+                        projections.insert(*dest);
+                        out.push(cleanup::copy(*dest,text));
+                    }
+                    Bin{op:MirBinOp::BitOr,ty:MirTy::NicheRes,dest,..}|Cast{kind:MirCastKind::Word,to:MirTy::NicheRes,dest,..}
+                        if shape.is_some_and(|s|s.form==structured::Form::Text)&&rest.is_empty()&&uses[dest.index()]==1=>{
+                        out.push(i.clone());
+                    }
                     Alloc{..} if shape.is_some_and(|s|s.matching(i))=>{
                         let count=payloads.construct(i,rest,&mut f.types,out,&uses,&self.startup.registry)?;
                         body=&rest[count..];
@@ -3543,6 +3561,7 @@ impl<'a> Pool<'a> {
                         let mut transfers = vec![];
                         if let Kind::Structured(layout)=returned{
                             payloads.receive(layout,&mut call,&mut f.types,&mut transfers,&mut views,&uses)?;
+                            if layout.form==structured::Form::Text{payloads.text_test(*dest,rest,b.term.as_ref()?,&preds)?;}
                             if layout.form==structured::Form::Integer{
                                 payloads.integer_test(*dest,rest,b.term.as_ref()?,&preds,&uses,&direct_returns)?;
                             }
