@@ -14,6 +14,7 @@ pub(crate) use bootstrap_native::addressable_words;
 
 mod cleanup;
 mod groups;
+mod pairs;
 mod record;
 mod statics;
 mod text;
@@ -382,7 +383,7 @@ fn specialize<'a>(
                 lo: Some(v),
                 hi,
                 more,
-            } if more.is_empty()
+            } if (more.is_empty() || (helper && text && more.len() == f.ret_more_tys.len()))
                 && (hi.is_none() || (helper && text && f.ret_hi_ty.is_some()))
                 && (helper
                     || b.insts

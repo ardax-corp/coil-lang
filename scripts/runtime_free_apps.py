@@ -135,6 +135,8 @@ def gate(base, build, stdlib, spool, library, host):
                      (["-q", "run", *(["a"] * 513)], 0, "run" + "a" * 513 + "-q")]),
         ("rows", [([], 0, ""), (list("0123456789"), 0, "".join("r:" + s for s in "0123456789")),
                   (["α", "x", "🍎"] * 100, 0, "r:αr:xr:🍎" * 100)]),
+        ("span", [([], 85, ""), (["apple", "q"], 86, ""), (["π🍎", "🍎"], 26, ""),
+                  (["π🍎", "π"], 2, ""), (["", ""], 0, ""), (["aaaab", "ab"], 35, "")]),
         ("result", [([], 75, ""), (["hello", "π"], 3, ""), (["err🍎"], 1, "err🍎")]),
     ]:
         src.write_bytes(Path(f"tests/runtime_free_{fixture}.coil.in").read_bytes())
@@ -197,6 +199,10 @@ def gate(base, build, stdlib, spool, library, host):
     guard = Path("tests/runtime_free_guard.coil.in").read_text()
     rows = Path("tests/runtime_free_rows.coil.in").read_text()
     for change, diagnostic in [
+        ('use text::Searchable; use env::{args,exit}; fn main(){ '
+         'let a=match args(){Result::Ok(v)=>v,Result::Err(_)=>Vec::new(),}; '
+         'if a.len()>=2 && a[1].split_once("=").is_some() {exit(2);} }',
+         b"unsupported optional payload"),
         (guard.replace("checked(6) != 6 { exit(18)", "checked(10) != 10 { exit(18)"),
          b"conflicting constant arguments"),
         (guard.replace("checked(6)", "checked(5)"), b"Panic"),

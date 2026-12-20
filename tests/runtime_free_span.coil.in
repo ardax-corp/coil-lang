@@ -1,0 +1,13 @@
+use env::{args,exit};
+use text::{Pattern, Searchable};
+fn main() {
+    let a = match args() { Result::Ok(v) => v, Result::Err(_) => Vec::new(), };
+    if a.len() < 3 { exit(85); }
+    let found = a[1].contains(a[2]);
+    let span = match a[2].find_in(a[1], 0) {
+        Option::Some(v) => v,
+        Option::None => { if found { exit(87); } exit(86); return; },
+    };
+    if !found { exit(88); }
+    exit(span.start * 10 + span.end);
+}

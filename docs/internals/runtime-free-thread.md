@@ -309,6 +309,15 @@ places both result words according to the target. No C out-parameter or
 driver call is needed for the tag. The separate borrowed native
 out-pointer operation still uses a real addressable slot.
 
+An immediately returned optional object with exactly two initialized
+integer fields and no drop method can cross a direct call as two words
+and a presence flag. This follows the MIR wide-return convention. The
+caller may test presence or read fields on the unique successful edge.
+It cannot retain the object or expose its identity. The packaged span
+test exercises both paths through the standard library's string search.
+An optional pair of owned strings requires separate transfer and cleanup
+support and is rejected before linking.
+
 Run the app gate above for output, failure status, cleanup order,
 unsupported writes and link checks. The strict builds always point the
 runtime override at an absent archive.
@@ -360,4 +369,7 @@ These writers inherit SIGPIPE as the hosted executable does. When the
 caller ignores SIGPIPE, active string arguments and vector views are
 released on explicit exit. The CLI gate uses the pinned Spool terminal
 module, including long writes and both closed-pipe dispositions. Windows
-still rejects this additional stream shape.
+still rejects this additional stream shape. The portable Windows CLI
+job does not test retrying terminal output. Before enabling that path,
+run the same long redirected output, stderr and closed-pipe tests on a
+native Windows runner, checking handle and allocation balance on failure.

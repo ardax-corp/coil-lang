@@ -15,6 +15,8 @@ pub(super) enum Kind {
     Owned,
     Vector,
     Tagged,
+    Pair,
+    Presence,
     Stream,
 }
 pub(super) struct Pool<'a> {
@@ -263,6 +265,14 @@ impl<'a> Pool<'a> {
                 preds[t.index()] += 1;
             }
         }
+        let pair_result = helper && f.ret_ty == Some(MirTy::NicheOpt);
+        if pair_result {
+            self.failure = format!("{}: unsupported optional payload or ownership", f.name);
+            pairs::returns(f, &self.startup.registry, &uses)?;
+        }
+        let mut pairs = BTreeMap::new();
+        let mut unpack = BTreeMap::new();
+        let mut fields = BTreeMap::new();
         // Only the compiler's checked-index edge may report a bounds error.
         // Require its sole predecessor to test the actual sentinel.
         let mut bounds = BTreeSet::new();
@@ -335,6 +345,19 @@ impl<'a> Pool<'a> {
         let mut bytes = BTreeMap::new();
         for (v, kind) in f.params.clone().into_iter().zip(params) {
             match (kind, f.types[v.index()]) {
+                (Kind::Presence, MirTy::NicheOpt) => {
+                    // A predicate helper only receives the presence bit.
+                    if uses[v.index()] != 1
+                        || !f.blocks.iter().any(|b| {
+                            b.insts
+                                .iter()
+                                .any(|i| matches!(i,Unary{op:MirUnaryOp::Not,src,..} if *src==v))
+                        })
+                    {
+                        return None;
+                    }
+                    f.types[v.index()] = MirTy::I64;
+                }
                 (Kind::Stream, MirTy::HeapRef) => {
                     streams.insert(v);
                 }
@@ -367,6 +390,25 @@ impl<'a> Pool<'a> {
             let mut owned = BTreeSet::new();
             let mut captures = vec![];
             let mut commits = vec![];
+            if let Some((id, words)) = unpack.remove(&b.id) {
+                let [
+                    Cast {
+                        dest,
+                        src,
+                        to: MirTy::HeapRef,
+                        kind: MirCastKind::Word,
+                    },
+                    tail @ ..,
+                ] = body
+                else {
+                    return None;
+                };
+                if id != *src {
+                    return None;
+                }
+                fields.insert(*dest, (words, uses[dest.index()]));
+                body = tail;
+            }
             if let Some(payload) = errors.remove(&BlockId(bid as u32)) {
                 let [
                     Cast {
@@ -1160,6 +1202,38 @@ impl<'a> Pool<'a> {
                             args: args.clone(),
                         });
                     }
+                    ProductLoad { object, slot, dest } if fields.contains_key(object) => {
+                        let (words, count): &mut ([ValueId; 2], usize) = fields.get_mut(object)?;
+                        if f.types[dest.index()] != MirTy::I64 {
+                            return None;
+                        }
+                        *count = count.checked_sub(1)?;
+                        out.push(cleanup::copy(*dest, *words.get(*slot as usize)?));
+                    }
+                    Unary {
+                        op: MirUnaryOp::Not,
+                        src,
+                        dest,
+                    } if pairs.contains_key(src) => {
+                        let words = pairs.remove(src)?;
+                        if uses[src.index()] == 2 {
+                            let Some(Terminator::Br {
+                                cond, not_taken, ..
+                            }) = b.term
+                            else {
+                                return None;
+                            };
+                            if cond != *dest
+                                || preds[not_taken.index()] != 1
+                                || unpack.insert(not_taken, (*src, words)).is_some()
+                            {
+                                return None;
+                            }
+                        } else if uses[src.index()] != 1 {
+                            return None;
+                        }
+                        out.push(i.clone());
+                    }
                     Call {
                         dest,
                         target,
@@ -1171,7 +1245,12 @@ impl<'a> Pool<'a> {
                         let mut kinds = vec![];
                         let mut consumed = vec![];
                         for v in args {
-                            kinds.push(if streams.contains(v) {
+                            kinds.push(if pairs.remove(v).is_some() {
+                                if uses[v.index()] != 1 {
+                                    return None;
+                                }
+                                Kind::Presence
+                            } else if streams.contains(v) {
                                 Kind::Stream
                             } else if arrays.contains(v) {
                                 Kind::Vector
@@ -1238,6 +1317,7 @@ impl<'a> Pool<'a> {
                                 }
                                 errors.insert(*not_taken, *dest);
                             }
+                            Kind::Pair if f.types[dest.index()] == MirTy::NicheOpt => (),
                             Kind::Word => (),
                             Kind::Vector if consumed.is_empty() => {
                                 arrays.insert(*dest);
@@ -1267,6 +1347,23 @@ impl<'a> Pool<'a> {
                             if returned == Kind::Vector {
                                 actual.push(views.slot(&mut f.types));
                             }
+                        }
+                        if returned == Kind::Pair {
+                            let Call {
+                                dest: lo,
+                                dest_hi,
+                                dest_more,
+                                ..
+                            } = &mut call
+                            else {
+                                return None;
+                            };
+                            let words = [fresh(&mut f.types), fresh(&mut f.types)];
+                            *lo = words[0];
+                            *dest_hi = Some(words[1]);
+                            dest_more.push(*dest);
+                            pairs.insert(*dest, words);
+                            f.types[dest.index()] = MirTy::Bool;
                         }
                         // A synchronous helper may exit before the caller resumes.
                         // Root consumed string temporaries for that path.
@@ -1516,7 +1613,9 @@ impl<'a> Pool<'a> {
                 lo: Some(v), hi, ..
             }) = &mut b.term
             {
-                let kind = if let Some(tag) = *hi {
+                let kind = if pair_result {
+                    Kind::Pair
+                } else if let Some(tag) = *hi {
                     match constants.get(&tag)? {
                         0 if f.types[v.index()] == MirTy::I64 && !error_words.contains(v) => (),
                         1 if error_words.remove(v) => (),
@@ -1542,6 +1641,10 @@ impl<'a> Pool<'a> {
             if !owned.is_empty() {
                 return None;
             }
+        }
+        if !pairs.is_empty() || !unpack.is_empty() || fields.values().any(|(_, count)| *count != 0)
+        {
+            return None;
         }
         if !errors.is_empty()
             || !error_words.is_empty()
@@ -1741,7 +1844,10 @@ impl Views {
                     *v = result;
                 }
                 // rf_exit drains the entire active view chain itself.
-                if b.insts.iter().any(|i| matches!(i, ExternCall { sig, .. } if sig.symbol == "rf_exit")) {
+                if b.insts
+                    .iter()
+                    .any(|i| matches!(i, ExternCall { sig, .. } if sig.symbol == "rf_exit"))
+                {
                     continue;
                 }
                 for slot in self.slots.iter().rev() {

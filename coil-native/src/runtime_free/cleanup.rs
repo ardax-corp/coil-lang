@@ -290,7 +290,7 @@ impl Registry {
     }
 }
 
-fn copy(dest: ValueId, v: ValueId) -> MirInst {
+pub(super) fn copy(dest: ValueId, v: ValueId) -> MirInst {
     Bin {
         dest,
         op: MirBinOp::BitOr,

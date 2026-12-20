@@ -162,6 +162,7 @@ fn emit_body(
                 if let MirInst::Call {
                     dest,
                     dest_hi,
+                    dest_more,
                     target,
                     args,
                     ..
@@ -170,7 +171,7 @@ fn emit_body(
                     let import = m.declare_func_in_func(app.functions[&target.0], b.func);
                     let params: Vec<_> = args.iter().map(|p| read!(p)).collect();
                     let call = b.ins().call(import, &params);
-                    for (index, dst) in std::iter::once(dest).chain(dest_hi).enumerate() {
+                    for (index, dst) in std::iter::once(dest).chain(dest_hi).chain(dest_more).enumerate() {
                         let value = b.inst_results(call)[index];
                         b.def_var(regs[dst.index()], value);
                     }
@@ -438,11 +439,11 @@ fn emit_body(
                     &c,
                 );
             }
-            Terminator::Return { lo, hi, .. } => {
+            Terminator::Return { lo, hi, more } => {
                 let v = read!(lo.unwrap());
-                if let Some(h) = hi.filter(|_| words.is_some()) {
-                    let tag = read!(h);
-                    b.ins().return_(&[v, tag]);
+                if words.is_some() && hi.is_some() {
+                    let results: Vec<_> = lo.iter().chain(hi).chain(more).map(|id| read!(id)).collect();
+                    b.ins().return_(&results);
                 } else {
                     b.ins().return_(&[v]);
                 }
