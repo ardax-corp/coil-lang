@@ -468,9 +468,24 @@ On Unix a scoped writer may open a file in write or append mode and pass
 the sole descriptor to synchronous helpers. The stdlib MIR still retries
 partial writes and waits for readiness. Each successful open must reach a
 single close on every return path. The caller may forward the result or
-match success and failure while ignoring the payload. Retaining a stream,
-reading files, and inspecting a returned count or error are outside this
-profile.
+match success and failure while ignoring the payload. A scoped reader uses
+the same descriptor boundary and the stdlib read loop. Its unique byte
+vector can be consumed by a writer or converted into owned UTF-8 text.
+Binary data preserves embedded zeros. Invalid UTF-8 takes the error arm.
+This profile still represents text as C strings, so a valid text file
+containing a zero byte terminates with status 65. Use binary reads for
+arbitrary bytes. Retaining streams and inspecting returned I/O errors
+or write counts remain unsupported.
+
+### Fallible constructors
+
+A fresh one-integer record without a destructor can be returned on
+success. A fresh error record with a payload-free enum and a text field
+can be returned directly or forwarded to a unit-result caller. The
+private wide result carries the scalar, an owned message on failure,
+and a failure bit. Only the message field can be inspected on failure.
+Object identity, general class mutation and user destructors are outside
+this representation.
 
 ### Sequential channels
 

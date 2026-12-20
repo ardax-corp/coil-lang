@@ -36,7 +36,7 @@ enum Item {
 }
 
 // A niche payload is usable only on the unique zero-tag edge.
-fn success(
+pub(super) fn success(
     rest: &[MirInst],
     term: &Terminator,
     value: ValueId,

@@ -43,7 +43,7 @@ mod bootstrap_bytes {
             | "rf_exit" => (&[I64], Some(I64)),
             "free" => (&[I64], None),
             "memcpy" | "coil_bootstrap_rf_assign" => (&[I64, I64, I64], Some(I64)),
-            "rf_channel_poll" | "rf_write" => (&[I64, I64], Some(I64)),
+            "rf_valid_text" | "rf_channel_poll" | "rf_write" => (&[I64, I64], Some(I64)),
             "rf_arg"
             | "coil_bootstrap_string_offset"
             | "rf_equal"
@@ -532,6 +532,7 @@ pub fn object(
         text::helpers(
             &mut module,
             target == "x86_64-pc-windows-gnu",
+            pool.files && pool.process_text,
             pool.mkdir,
             !startup.channels.is_empty(),
         )?;
@@ -600,6 +601,9 @@ pub fn object(
 }
 
 pub fn empty_vector(f: &compiler::native_mir::MirFunc) -> bool {
+    empty_kind(f, common::WORD_POINTER)
+}
+fn empty_kind(f: &MirFunc, kind: u8) -> bool {
     use compiler::native_mir::{MirAllocKind, MirInst::*, MirTy, Terminator};
     let [b] = f.blocks.as_slice() else {
         return false;
@@ -609,7 +613,7 @@ pub fn empty_vector(f: &compiler::native_mir::MirFunc) -> bool {
             dest,
             kind: MirAllocKind::Array,
             elems,
-            kinds: 2,
+            kinds,
         },
         GcBarrier {
             object,
@@ -620,7 +624,8 @@ pub fn empty_vector(f: &compiler::native_mir::MirFunc) -> bool {
     else {
         return false;
     };
-    f.params.is_empty()
+    *kinds == common::PackedKinds::from(kind)
+        && f.params.is_empty()
         && f.cleanup.is_none()
         && f.ret_ty == Some(MirTy::HeapRef)
         && dest == object

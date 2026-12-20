@@ -292,6 +292,48 @@ def main():
 
         process_checks(base, package_process)
 
+        if not windows:
+            source = base / 'package π'
+            dest = base / 'copy'
+            grants = ['--allow-env', '--allow-read', '--allow-write']
+            for name in ['readtext', 'read']:
+                apps = package_process(name, *grants)
+                cases = [b'', Path('Cargo.toml').read_bytes(), 'π🍎'.encode() * 2000]
+                if name == 'read':
+                    cases.extend([bytes(range(256)), b'a' * 4096, b'b' * 4097,
+                                  bytes(range(256)) * 321 + b'Z'])
+                for app in apps:
+                    for data in cases:
+                        source.write_bytes(data)
+                        assert run(app, [source, dest]) == (0, b'', b'')
+                        assert dest.read_bytes() == data
+                    for invalid in [base, base / 'missing-input']:
+                        assert run(app, [invalid, dest]) == (23, b'', b'')
+                    if name == 'readtext':
+                        source.write_bytes(b'bad\xf1\x90')
+                        assert run(app, [source, dest]) == (23, b'', b'')
+                if name == 'readtext':
+                    # This C-string profile must never silently truncate valid UTF-8.
+                    source.write_bytes(b'abc\0def')
+                    dest.unlink(missing_ok=True)
+                    assert run(trial, [source, dest]) == (65, b'', b'')
+                    assert not dest.exists()
+            # The fault shim asserts balanced allocations on every exit.
+            env[key] = str(wrapper)
+            env['RF_OBJCOPY'] = str(tools / 'llvm-objcopy')
+            env['RF_HEADER'] = str(Path('tests/runtime_free_text_faults.h').resolve())
+            subprocess.run([*cmd, *grants, '--runtime-free', '-o', probe], env=env, check=True)
+            for fault in range(1, 33):
+                r = subprocess.run([probe, source, dest], env={'RF_PARSE_CASE': '1',
+                                   'RF_FAULT': str(fault)}, capture_output=True, timeout=15)
+                assert not r.stdout and not r.stderr and r.returncode in (0, 1), r
+                if not r.returncode:
+                    assert fault > 2 and source.read_bytes() == dest.read_bytes()
+                    break
+            else:
+                raise AssertionError('byte buffer never completed')
+            print('Matched binary and UTF-8 reads and failed growth cleanup')
+
         # The first record stays in a separate queue and must
         # drain at shutdown, including failure while filling the other.
         for app in package_process("channel"):
@@ -304,6 +346,28 @@ def main():
             r = subprocess.run([probe], env={"RF_CHANNEL_CASE": "1", "RF_FAULT": str(fault)},
                                capture_output=True, timeout=10)
             assert (r.returncode, r.stdout, r.stderr) == (int(1 <= fault <= 3), b'', b''), r
+
+        outcomes = [('a', 0), ('🍎', 0), ('fail', 4), ('', 5)]
+        for app in package_process('record_result', '--allow-env'):
+            for arg, status in outcomes:
+                assert run(app, [arg]) == (status, b'', b''), (app, arg)
+        subprocess.run([*cmd, '--allow-env', '--runtime-free', '-o', probe],
+                       env=env, check=True)
+        for arg, status in outcomes:
+            for fault in range(3):
+                r = subprocess.run([probe, arg], env={'RF_PARSE_CASE': '1',
+                                   'RF_FAULT': str(fault)}, capture_output=True, timeout=15)
+                expected = 1 if status and fault == 1 else status
+                assert (r.returncode, r.stdout, r.stderr) == (expected, b'', b''), r
+        # Scalar replacement must never discard a user destructor.
+        source_text = src.read_text()
+        for owner in ('Audio', 'Problem'):
+            src.write_text(source_text + f'\nimpl {owner} {{ fn drop() {{ exit(92); }} }}\n')
+            rejected = subprocess.run([*cmd, '--allow-env', '--runtime-free', '-o', trial],
+                                      env={**env, key: str(base / 'must-not-run')},
+                                      capture_output=True)
+            assert rejected.returncode and b'unsupported object lifetime' in rejected.stderr, rejected
+        print('Matched scalar constructors, owned errors and forwarding cleanup')
 
         src.write_bytes(Path("tests/runtime_free_channel_wait.coil.in").read_bytes())
         subprocess.run([*cmd, "-o", normal], check=True,

@@ -49,8 +49,12 @@ fn rf_assign(int slot, int block, int len) -> int {
     return slot;
 }
 
-fn rf_append(int slot, int view, int text) -> int {
+// Both layouts use the same aligned block and word capacity. Packed
+// views have no string chain. Their initialized length counts bytes.
+fn rf_append(int slot, int view, int text, int packed) -> int {
     let n = rf_view_length(view);
+    let at = n << 3;
+    if packed != 0 { at = n; }
     let block = 0;
     if view != 0 {
         block = load64(view);
@@ -59,7 +63,7 @@ fn rf_append(int slot, int view, int text) -> int {
     // version exists, fork before writing even when capacity is available.
     let grow = true;
     if block != 0 {
-        if load64(wrapping_add(block, 8)) == n && n < load64(wrapping_add(block, 16)) {
+        if load64(wrapping_add(block, 8)) == n && at < (load64(wrapping_add(block, 16)) << 3) {
             grow = false;
         }
     }
@@ -71,6 +75,9 @@ fn rf_append(int slot, int view, int text) -> int {
         let capacity = 8;
         if n > 4 {
             capacity = n << 1;
+        }
+        if packed != 0 && capacity > 64 {
+            capacity = wrapping_add(capacity, 7) >> 3;
         }
         block = coil_bootstrap_system_alloc(wrapping_add(32, capacity << 3));
         if block == 0 {
@@ -94,10 +101,11 @@ fn rf_append(int slot, int view, int text) -> int {
         store64(block, 0);
         store64(wrapping_add(block, 16), capacity);
         if n != 0 {
-            memcpy(wrapping_add(block, 32), rf_items(view), n << 3);
+            memcpy(wrapping_add(block, 32), rf_items(view), at);
         }
     }
-    store64(wrapping_add(wrapping_add(block, 32), n << 3), text);
+    let address = wrapping_add(wrapping_add(block, 32), at);
+    if packed == 0 { store64(address, text); } else { store8(address, text); }
     let length = wrapping_add(n, 1);
     store64(wrapping_add(block, 8), length);
     return coil_bootstrap_rf_assign(slot, block, length);
@@ -117,4 +125,22 @@ fn rf_adopt(int slot, int text) -> int {
     store64(wrapping_add(link, 24), load64(wrapping_add(slot, 8)));
     store64(head, link);
     return slot;
+}
+
+extern "c" {
+    fn rf_valid_text(int ptr, int length) -> int;
+}
+
+fn rf_from_bytes(int data, int length) -> int {
+    let size = wrapping_add(length, 1);
+    let copy = coil_bootstrap_system_alloc(size);
+    if copy == 0 { return rf_exit(1); }
+    if length != 0 { memcpy(copy, data, length); }
+    store8(wrapping_add(copy, length), 0);
+    let status = rf_valid_text(copy, length);
+    if status == 1 { return copy; }
+    coil_bootstrap_system_free(copy, size);
+    // Embedded NUL cannot be represented by this profile. Never truncate.
+    if status < 0 { return rf_exit(65); }
+    return 1;
 }

@@ -116,8 +116,13 @@ int64_t rf_wait_output(int64_t stream) {
 #ifdef RF_FILES
 // A successful descriptor is encoded as an even word. Only a checked
 // ownership edge may use it. The stdlib retains the write and wait loop.
+// The verifier admits no nested opens. Keep the active descriptor
+// reachable during a controlled exit from a growing byte view.
+static int active_file = -1;
 int64_t rf_file_open(int64_t path, int64_t append) {
+    if (active_file >= 0) abort();
     int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC);
+    if (append == 2) flags = O_RDONLY | O_CLOEXEC;
     int fd;
     do { fd = open((const char *)(intptr_t)path, flags, 0666); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return 1;
@@ -126,12 +131,27 @@ int64_t rf_file_open(int64_t path, int64_t append) {
         close(fd);
         return 1;
     }
+    active_file = fd;
     return (int64_t)fd * 2;
 }
 int64_t rf_file_close(int64_t stream) {
     // Match NativeHandle drop. Never retry close on a recycled descriptor.
-    close((int)(stream / 2));
+    if (active_file != stream / 2) abort();
+    close(active_file);
+    active_file = -1;
     return 0;
+}
+int64_t rf_file_read(int64_t stream, int64_t ptr, int64_t n) {
+    ssize_t rc;
+    do { rc = read(stream / 2, (void *)(intptr_t)ptr, (size_t)n); } while (rc < 0 && errno == EINTR);
+    if (rc >= 0) return rc;
+    return errno == EAGAIN || errno == EWOULDBLOCK ? -1 : -2;
+}
+int64_t rf_wait_read(int64_t stream) {
+    struct pollfd p = {(int)(stream / 2),POLLIN,0};
+    int rc;
+    do { rc=poll(&p,1,-1); } while (rc<0 && errno==EINTR);
+    return rc<0 || !(p.revents & (POLLIN | POLLHUP));
 }
 int64_t rf_file_write(int64_t stream, int64_t buf, int64_t n, int64_t off) {
     if (off < 0 || off > n) return -2;
@@ -197,6 +217,9 @@ int64_t rf_close_watch(int64_t slot) {
     return rf_unwatch(watched->text);
 }
 int64_t rf_exit(int64_t code) {
+#ifdef RF_FILES
+    if (active_file >= 0) rf_file_close(2LL * active_file);
+#endif
     while (watched) rf_unwatch(watched->text);
     while (top) rf_close_view((intptr_t)top);
     drain_channels();
@@ -342,6 +365,21 @@ static int utf8_prefix(const unsigned char *p) {
     if (c < 0xf0) return 3;
     return (p[3] & 0xc0) == 0x80 ? 4 : -3;
 }
+#ifdef RF_FILES
+// The caller supplied a private copy with one trailing zero. utf8_prefix
+// never reads past a non-continuation byte.
+int64_t rf_valid_text(int64_t ptr, int64_t len) {
+    const unsigned char *s=(const unsigned char *)(intptr_t)ptr;
+    int nul=0;
+    for (int64_t offset=0; offset<len;) {
+        if (!s[offset]) nul=1;
+        int n=utf8_prefix(s+offset);
+        if (n<0) return 0;
+        offset+=n;
+    }
+    return nul ? -1 : 1;
+}
+#endif
 static int64_t variable(const char *name) {
     const char *value = getenv(name);
     if (!value) return 1;

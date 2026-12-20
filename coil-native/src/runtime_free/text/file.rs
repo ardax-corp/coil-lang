@@ -12,7 +12,14 @@ impl Pool<'_> {
         if f.cleanup.is_some() || !f.ret_more_tys.is_empty() || f.entry.index() != 0 {
             return None;
         }
-        let owns = params == [Kind::Text, Kind::Bytes];
+        let reading = params == [Kind::Text];
+        let owns = reading || params == [Kind::Text, Kind::Bytes];
+        let result_slot = reading.then(|| {
+            let p = fresh(&mut f.types);
+            f.params.push(p);
+            p
+        });
+        let mut read_result = None;
         let mut fd = BTreeSet::new();
         let mut bytes = BTreeSet::new();
         let mut modes = BTreeMap::new();
@@ -50,8 +57,9 @@ impl Pool<'_> {
                 match i {
                     String { dest, idx } if owns && uses[dest.index()] == 1 => {
                         let append = match self.strings.get(*idx as usize)?.as_str() {
-                            "w" => 0,
-                            "a" => 1,
+                            "r" if reading => 2,
+                            "w" if !reading => 0,
+                            "a" if !reading => 1,
                             _ => return None,
                         };
                         modes.insert(*dest, append);
@@ -154,11 +162,45 @@ impl Pool<'_> {
                     }
                     Call {
                         dest,
+                        dest_hi: None,
+                        dest_more,
+                        target,
+                        args,
+                    } if reading
+                        && dest_more.is_empty()
+                        && args.len() == 1
+                        && fd.contains(&args[0]) =>
+                    {
+                        if read_result.replace(*dest).is_some()
+                            || self.function(*target, vec![Kind::Reader], vec![], bodies)?
+                                != Kind::ByteResult
+                        {
+                            return None;
+                        }
+                        handles.insert(b.id);
+                        out.push(Call {
+                            dest: *dest,
+                            dest_hi: None,
+                            dest_more: vec![],
+                            target: *target,
+                            args: vec![args[0], result_slot?],
+                        });
+                    }
+                    Cast {
+                        dest,
+                        src,
+                        kind: MirCastKind::Word,
+                        to: MirTy::HeapRef | MirTy::NicheRes,
+                    } if reading && !fd.contains(src) && Some(*src) != open => {
+                        out.push(cleanup::copy(*dest, *src))
+                    }
+                    Call {
+                        dest,
                         dest_hi,
                         dest_more,
                         target,
                         args,
-                    } if dest_more.is_empty() && fd.contains(args.first()?) => {
+                    } if !reading && dest_more.is_empty() && fd.contains(args.first()?) => {
                         let mut actual = args.clone();
                         let mut kinds = vec![Kind::Writer];
                         if args.len() > 1 {
@@ -265,7 +307,7 @@ impl Pool<'_> {
                         ..
                     } => out.push(i.clone()),
                     Bin {
-                        op: MirBinOp::Add | MirBinOp::BitAnd | MirBinOp::Xor,
+                        op: MirBinOp::Add | MirBinOp::BitAnd | MirBinOp::Xor | MirBinOp::BitOr,
                         ..
                     }
                     | Cmp { ty: MirTy::I64, .. }
@@ -315,6 +357,9 @@ impl Pool<'_> {
                 Terminator::Return { .. } | Terminator::Br { .. } | Terminator::Jump { .. } => {}
                 _ => return None,
             }
+        }
+        if reading {
+            read_result?;
         }
         if owns {
             // One successful acquisition, no escape or unclosed path. Merge

@@ -3,6 +3,8 @@
 use super::*;
 mod channel;
 mod file;
+mod read;
+mod result;
 use MirInst::*;
 use cranelift_object::ObjectModule;
 use std::string::String as Text;
@@ -25,9 +27,14 @@ pub(super) enum Kind {
     OwnedTagged,
     Pair,
     TextPair,
+    FallibleScalar,
+    OptionalRecord,
     Presence,
     Stream,
     Writer,
+    Reader,
+    ByteResult,
+    FileText,
     IoStatus,
 }
 pub(super) struct Pool<'a> {
@@ -199,8 +206,12 @@ impl<'a> Pool<'a> {
         }
         self.startup.registry.receiver(target, &mut f)?;
         let outer = std::mem::take(&mut self.owns);
-        let result = if matches!(params.first(), Some(Kind::Writer))
-            || (params == [Kind::Text, Kind::Bytes]
+        let result = if params == [Kind::Reader] {
+            self.failure = format!("{}: unsupported reader", f.name);
+            read::lower(&mut f, bodies, &mut self.failure)?;
+            Kind::ByteResult
+        } else if matches!(params.first(), Some(Kind::Writer))
+            || ((params == [Kind::Text, Kind::Bytes] || params == [Kind::Text])
                 && f.blocks
                     .iter()
                     .flat_map(|b| &b.insts)
@@ -212,7 +223,11 @@ impl<'a> Pool<'a> {
             }
             self.files = true;
             self.file_body(&mut f, bodies, &params)?;
-            Kind::IoStatus
+            if params == [Kind::Text] {
+                Kind::ByteResult
+            } else {
+                Kind::IoStatus
+            }
         } else {
             self.prepare(&mut f, bodies, &params, true)?
         };
@@ -318,6 +333,14 @@ impl<'a> Pool<'a> {
         self.failure = format!("{}: unsupported object lifetime", f.name);
         self.startup.buffers.lower(f, bodies)?;
         let atomic_calls = self.startup.buffers.lower_atomics(f, bodies)?;
+        let record_plan = if helper {
+            result::lower(f, &self.startup.registry)
+        } else {
+            None
+        };
+        let mut moves = BTreeMap::<BlockId, (ValueId, ValueId)>::new();
+        let mut scalar_fields = BTreeSet::new();
+        let mut message_fields = BTreeSet::new();
         self.owns |= self.startup.registry.lower(f)?;
         let mut result = None;
         let mut streams = BTreeSet::new();
@@ -370,6 +393,10 @@ impl<'a> Pool<'a> {
         let mut ok_returns = BTreeSet::new();
         let mut err_returns = BTreeSet::new();
         let mut ok_views = BTreeMap::new();
+        let mut ok_bytes = BTreeMap::new();
+        let mut opaque_errors = BTreeSet::new();
+        let mut invalid_blocks = BTreeSet::new();
+        let mut converted = BTreeSet::new();
         let mut err_texts = BTreeMap::new();
         let mut slice_ok = BTreeMap::new();
         let mut slice_error = BTreeSet::new();
@@ -762,6 +789,73 @@ impl<'a> Pool<'a> {
                 slices.insert(*dest);
                 body = tail;
             }
+            if invalid_blocks.remove(&b.id) {
+                let [
+                    Alloc {
+                        dest: raw,
+                        kind: MirAllocKind::Enum { tag: 4 },
+                        elems,
+                        kinds: 0,
+                    },
+                    GcBarrier {
+                        object,
+                        dest: err,
+                        kind: MirGcKind::Safepoint,
+                    },
+                    Const {
+                        dest: one,
+                        c: MirConst::I64(1),
+                    },
+                    Bin {
+                        dest,
+                        op: MirBinOp::BitOr,
+                        lhs,
+                        rhs,
+                        ty: MirTy::NicheRes,
+                    },
+                ] = body
+                else {
+                    return None;
+                };
+                if !elems.is_empty()
+                    || raw != object
+                    || err != lhs
+                    || one != rhs
+                    || [raw, err, one, dest].iter().any(|v| uses[v.index()] != 1)
+                    || !matches!(b.term,Some(Terminator::Return{lo:Some(v),..}) if v==*dest)
+                {
+                    return None;
+                }
+                f.types[dest.index()] = MirTy::I64;
+                out.push(Const {
+                    dest: *dest,
+                    c: MirConst::I64(1),
+                });
+                opaque_errors.insert(*dest);
+                body = &[];
+            }
+            if let Some(value) = ok_bytes.remove(&b.id) {
+                let [
+                    Cast {
+                        dest,
+                        src,
+                        kind: MirCastKind::Word,
+                        to: MirTy::HeapRef,
+                    },
+                    tail @ ..,
+                ] = body
+                else {
+                    return None;
+                };
+                if *src != value {
+                    return None;
+                }
+                let len = fresh(&mut f.types);
+                out.push(direct(len, "rf_view_length", &[value]));
+                out.push(direct(*dest, "rf_items", &[value]));
+                bytes.insert(*dest, len);
+                body = tail;
+            }
             if let Some(value) = ok_views.remove(&b.id) {
                 let [
                     Cast {
@@ -1006,6 +1100,39 @@ impl<'a> Pool<'a> {
                     }
                 }
                 match i {
+                    HostInvoke {
+                        dest,
+                        dest_hi: None,
+                        layout: 2,
+                        args,
+                        ..
+                    } if host(i, "from_bytes")
+                        && niche_result
+                        && self.sync_output
+                        && uses[dest.index()] == 2 =>
+                    {
+                        let [data] = args.as_slice() else { return None };
+                        let ok = channel::success(rest, b.term.as_ref()?, *dest, &preds)?;
+                        let Some(Terminator::Br { taken, .. }) = b.term else {
+                            return None;
+                        };
+                        if direct_returns.get(&ok) != Some(dest)
+                            || preds[taken.index()] != 1
+                            || taken.index() <= bid
+                        {
+                            return None;
+                        }
+                        invalid_blocks.insert(taken);
+                        converted.insert(*dest);
+                        self.process_text = true;
+                        self.files = true;
+                        f.types[dest.index()] = MirTy::I64;
+                        out.push(direct(
+                            *dest,
+                            "coil_bootstrap_rf_from_bytes",
+                            &[*data, *bytes.get(data)?],
+                        ));
+                    }
                     Cast {
                         dest,
                         src,
@@ -1470,10 +1597,11 @@ impl<'a> Pool<'a> {
                             return None;
                         }
                         let next = fresh(&mut f.types);
+                        let unpacked = constant(&mut f.types, out, 0);
                         out.push(direct(
                             next,
                             "coil_bootstrap_rf_append",
-                            &[slot, *array, *value],
+                            &[slot, *array, *value, unpacked],
                         ));
                         if adopt {
                             out.push(direct(
@@ -2017,7 +2145,13 @@ impl<'a> Pool<'a> {
                     }
                     ProductLoad { object, slot, dest } if fields.contains_key(object) => {
                         let (words, count): &mut ([ValueId; 2], usize) = fields.get_mut(object)?;
-                        if lane_ids.contains(&words[0]) {
+                        if scalar_fields.contains(&words[0]) && *slot != 0 {
+                            return None;
+                        }
+                        if message_fields.contains(&words[0]) && *slot != 1 {
+                            return None;
+                        }
+                        if lane_ids.contains(&words[0]) || message_fields.contains(&words[0]) {
                             if f.types[dest.index()] != MirTy::HeapRef {
                                 return None;
                             }
@@ -2168,6 +2302,8 @@ impl<'a> Pool<'a> {
                                     | Kind::IndependentRows
                                     | Kind::Owned
                                     | Kind::IoStatus
+                                    | Kind::ByteResult
+                                    | Kind::FileText
                             )
                         {
                             return None;
@@ -2178,6 +2314,34 @@ impl<'a> Pool<'a> {
                             return None;
                         }
                         match returned {
+                            Kind::FileText
+                                if f.types[dest.index()] == MirTy::NicheRes
+                                    && uses[dest.index()] == 2 =>
+                            {
+                                let next = channel::success(rest, b.term.as_ref()?, *dest, &preds)?;
+                                ok_texts.insert(next, *dest);
+                                f.types[dest.index()] = MirTy::I64;
+                            }
+                            Kind::ByteResult
+                                if f.types[dest.index()] == MirTy::NicheRes
+                                    && matches!(uses[dest.index()], 2 | 3) =>
+                            {
+                                if uses[dest.index()] == 3 {
+                                    let Some(Terminator::Br { taken, .. }) = b.term else {
+                                        return None;
+                                    };
+                                    if !niche_result
+                                        || direct_returns.get(&taken) != Some(dest)
+                                        || preds[taken.index()] != 1
+                                    {
+                                        return None;
+                                    }
+                                    opaque_errors.insert(*dest);
+                                }
+                                let next = channel::success(rest, b.term.as_ref()?, *dest, &preds)?;
+                                ok_bytes.insert(next, *dest);
+                                f.types[dest.index()] = MirTy::I64;
+                            }
                             Kind::IoStatus => {
                                 let hi = (*dest_hi)?;
                                 if rest.is_empty()
@@ -2251,6 +2415,8 @@ impl<'a> Pool<'a> {
                                 }
                                 errors.insert(*not_taken, (*dest, returned == Kind::OwnedTagged));
                             }
+                            Kind::FallibleScalar if f.types[dest.index()] == MirTy::NicheRes => {}
+                            Kind::OptionalRecord if f.types[dest.index()] == MirTy::NicheOpt => {}
                             Kind::Pair | Kind::TextPair
                                 if f.types[dest.index()] == MirTy::NicheOpt => {}
                             Kind::Word => (),
@@ -2370,12 +2536,19 @@ impl<'a> Pool<'a> {
                                     | Kind::Rows
                                     | Kind::IndependentRows
                                     | Kind::VectorResult
+                                    | Kind::ByteResult
                             ) {
                                 actual.push(views.slot(&mut f.types));
                             }
                         }
                         let mut transfers = vec![];
-                        if matches!(returned, Kind::Pair | Kind::TextPair) {
+                        if matches!(
+                            returned,
+                            Kind::Pair
+                                | Kind::TextPair
+                                | Kind::OptionalRecord
+                                | Kind::FallibleScalar
+                        ) {
                             let Call {
                                 dest: lo,
                                 dest_hi,
@@ -2388,23 +2561,103 @@ impl<'a> Pool<'a> {
                             let words = [fresh(&mut f.types), fresh(&mut f.types)];
                             *lo = words[0];
                             *dest_hi = Some(words[1]);
-                            dest_more.push(*dest);
-                            if returned == Kind::TextPair {
-                                if !self.checked_index {
+                            if returned == Kind::FallibleScalar {
+                                let ok = channel::success(rest, b.term.as_ref()?, *dest, &preds)?;
+                                let Some(Terminator::Br { taken, .. }) = b.term else {
+                                    return None;
+                                };
+                                if ok.index() <= bid
+                                    || taken.index() <= bid
+                                    || preds[taken.index()] != 1
+                                {
                                     return None;
                                 }
-                                lane_ids.insert(words[0]);
-                                for word in words {
+                                let flag = fresh(&mut f.types);
+                                f.types[flag.index()] = MirTy::Bool;
+                                dest_more.push(flag);
+                                f.types[dest.index()] = MirTy::I64;
+                                transfers.push(Cast {
+                                    dest: *dest,
+                                    src: flag,
+                                    kind: MirCastKind::Word,
+                                    to: MirTy::I64,
+                                });
+                                let slot = views.watch_slot(&mut f.types);
+                                transfers.push(direct(
+                                    fresh(&mut f.types),
+                                    "coil_bootstrap_rf_replace",
+                                    &[slot, words[1]],
+                                ));
+                                let forwarding = record_plan
+                                    .as_ref()
+                                    .is_some_and(|p| p.forward.get(&taken) == Some(dest));
+                                if forwarding {
+                                    moves.insert(taken, (words[0], slot));
+                                }
+                                // The only other admissible use is the immediate success cast.
+                                match uses[dest.index()] {
+                                    1 => {}
+                                    2 => {
+                                        scalar_fields.insert(words[0]);
+                                        unpack.insert(ok, (*dest, words));
+                                    }
+                                    _ => return None,
+                                }
+                            } else {
+                                dest_more.push(*dest);
+                                if returned == Kind::OptionalRecord {
+                                    message_fields.insert(words[0]);
                                     let slot = views.watch_slot(&mut f.types);
                                     transfers.push(direct(
                                         fresh(&mut f.types),
                                         "coil_bootstrap_rf_replace",
-                                        &[slot, word],
+                                        &[slot, words[1]],
                                     ));
+                                    // A unit-result ? branches on !failed. Only
+                                    // its exclusive false edge may take the message.
+                                    if let [
+                                        Unary {
+                                            op: MirUnaryOp::Not,
+                                            src,
+                                            dest: test,
+                                        },
+                                    ] = rest
+                                        && src == dest
+                                        && let Some(Terminator::Br {
+                                            cond, not_taken, ..
+                                        }) = &b.term
+                                        && test == cond
+                                        && record_plan
+                                            .as_ref()
+                                            .is_some_and(|p| p.forward.get(not_taken) == Some(dest))
+                                    {
+                                        if preds[not_taken.index()] != 1
+                                            || not_taken.index() <= bid
+                                            || uses[dest.index()] != 1
+                                            || uses[test.index()] != 1
+                                        {
+                                            return None;
+                                        }
+                                        moves.insert(*not_taken, (words[0], slot));
+                                    }
                                 }
+                                if returned == Kind::TextPair {
+                                    if !self.checked_index {
+                                        return None;
+                                    }
+                                    lane_ids.insert(words[0]);
+                                    for word in words {
+                                        let slot = views.watch_slot(&mut f.types);
+                                        transfers.push(direct(
+                                            fresh(&mut f.types),
+                                            "coil_bootstrap_rf_replace",
+                                            &[slot, word],
+                                        ));
+                                    }
+                                }
+                                pairs.insert(*dest, words);
+                                f.types[dest.index()] = MirTy::Bool;
                             }
-                            pairs.insert(*dest, words);
-                            f.types[dest.index()] = MirTy::Bool;
                         }
                         // A synchronous helper may exit before the caller resumes.
                         // Root consumed string temporaries for that path.
@@ -2743,7 +2996,32 @@ impl<'a> Pool<'a> {
                 lo: Some(v), hi, ..
             }) = &mut b.term
             {
-                let kind = if io_returns.contains_key(v) && io_returns.get(v) == hi.as_ref() {
+                let kind = if let Some(plan) = &record_plan {
+                    let message = hi.as_mut()?;
+                    if plan.forward.contains_key(&b.id) {
+                        let (first, slot) = moves.remove(&b.id)?;
+                        out.push(cleanup::copy(*v, first));
+                        out.push(direct(*message, "coil_bootstrap_rf_move_text", &[slot]));
+                    } else if plan.errors.contains(&b.id) {
+                        if owned.contains(message) && uses[message.index()] == 1 {
+                            owned.remove(message);
+                        } else if borrowed.contains(message) {
+                            let zero = constant(&mut f.types, out, 0);
+                            let end = constant(&mut f.types, out, i64::MAX);
+                            let tmp = fresh(&mut f.types);
+                            out.push(direct(
+                                tmp,
+                                "coil_bootstrap_rf_slice",
+                                &[*message, zero, end],
+                            ));
+                            *message = fresh(&mut f.types);
+                            out.push(direct(*message, "rf_require", &[tmp]));
+                        } else {
+                            return None;
+                        }
+                    }
+                    plan.kind
+                } else if io_returns.contains_key(v) && io_returns.get(v) == hi.as_ref() {
                     Kind::IoStatus
                 } else if let Some(slot) = watched_results.get(v) {
                     // A direct SSA return still denotes the last owner in this
@@ -2756,7 +3034,9 @@ impl<'a> Pool<'a> {
                 } else if slices.contains(v) {
                     return None;
                 } else if niche_result {
-                    if text_returns.contains(v) {
+                    if converted.contains(v) || opaque_errors.contains(v) {
+                        Kind::FileText
+                    } else if text_returns.contains(v) {
                         Kind::TextResult
                     } else if err_returns.contains(v) {
                         // Error representation is identical for either payload.
@@ -2868,11 +3148,22 @@ impl<'a> Pool<'a> {
             || !ok_flags.is_empty()
             || !ok_texts.is_empty()
             || !ok_views.is_empty()
+            || !ok_bytes.is_empty()
             || !err_texts.is_empty()
         {
             return None;
         }
-        if niche_result {
+        if niche_result && result == Some(Kind::FileText) {
+            if !invalid_blocks.is_empty()
+                || converted.is_empty()
+                || !err_returns.is_empty()
+                || !text_returns.is_empty()
+                || !ok_returns.is_empty()
+            {
+                return None;
+            }
+            f.ret_ty = Some(MirTy::I64);
+        } else if niche_result {
             if ok_returns.is_empty() == text_returns.is_empty()
                 || (err_returns.is_empty() && !forwards_text_result)
             {
@@ -2938,6 +3229,7 @@ impl<'a> Pool<'a> {
 pub(super) fn helpers(
     module: &mut ObjectModule,
     windows: bool,
+    files: bool,
     mkdir: bool,
     channels: bool,
 ) -> Result<(), Text> {
@@ -2982,6 +3274,24 @@ pub(super) fn helpers(
     ));
     let bodies = native_mir::take_native_capture();
     compiled.map_err(|e| format!("text provider: {e:?}"))?;
+    if files {
+        let body = bodies
+            .iter()
+            .find(|b| b.name == "rf_from_bytes")
+            .ok_or("missing byte conversion")?;
+        bootstrap_native::emit_linked(
+            module,
+            &body.mir,
+            &body.name,
+            &[
+                "coil_bootstrap_system_alloc",
+                "coil_bootstrap_system_free",
+                "memcpy",
+                "rf_valid_text",
+                "rf_exit",
+            ],
+        );
+    }
     if channels {
         for (name, imports) in [
             ("rf_push", &["coil_bootstrap_system_alloc", "rf_exit"][..]),
