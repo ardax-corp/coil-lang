@@ -1,8 +1,7 @@
-//! Process-lifetime shared buffers. Only a fresh, fixed-size float buffer
-//! with constant in-bounds initialization and no user drop may be lifted.
-//! Its backing storage lives in the executable, not on an individual
-//! thread's heap. The only allowed observations are atomic reads/writes
-//! of proven cells. No handle, address or heap teardown can escape.
+//! Process-lifetime atomic cells and fixed-size float buffers with constant
+//! initialization and no user drop. Each static has its own storage in the
+//! executable. Only validated operations may access these cells. No handle,
+//! address or heap teardown can escape.
 use super::*;
 use MirInst::*;
 use std::collections::BTreeMap;
@@ -12,6 +11,7 @@ pub struct Buffers {
     // Source static -> first private word and element count.
     ranges: BTreeMap<u32, (u32, u32)>,
     words: u32,
+    atomics: BTreeSet<u32>,
 }
 
 fn body(bodies: &[NativeBody], label: Label) -> Option<&MirFunc> {
@@ -283,12 +283,41 @@ impl Startup {
             || init.cleanup.is_some()
             || init.ret_ty != Some(MirTy::HeapRef)
             || self.buffers.ranges.contains_key(&slot)
+            || self.buffers.atomics.contains(&slot)
         {
             return None;
         }
-        let [b] = init.blocks.as_slice() else {
+        // Let the ordinary MIR pass evaluate closed capacity expressions.
+        // Accept only a run of proven integer constants before construction.
+        // An unresolved check, side effect or arithmetic trap must still reject.
+        let mut folded;
+        let [block] = init.blocks.as_slice() else {
             return None;
         };
+        let b = if block.insts.iter().any(|i| matches!(i, Bin { .. })) {
+            folded = init.clone();
+            native_mir::sccp(&mut folded);
+            folded.verify().ok()?;
+            let [b] = folded.blocks.as_slice() else {
+                return None;
+            };
+            b
+        } else {
+            block
+        };
+        let prefix = b
+            .insts
+            .iter()
+            .take_while(|i| {
+                matches!(
+                    i,
+                    Const {
+                        c: MirConst::I64(_),
+                        ..
+                    }
+                )
+            })
+            .count();
         let [
             Const {
                 dest: n,
@@ -302,14 +331,43 @@ impl Startup {
                 dest_more,
             },
             tail @ ..,
-        ] = b.insts.as_slice()
+        ] = b.insts.get(prefix.checked_sub(1)?..)?
         else {
             return None;
         };
         if args.as_slice() != [*n] || !dest_more.is_empty() || !returns(b, *owner) {
             return None;
         }
-        constructor(bodies, *target, &self.registry)?;
+        if tail.is_empty() && atomic_constructor(bodies, *target, &self.registry).is_some() {
+            self.buffers.atomics.insert(slot);
+            self.scalars.insert(slot, *length as u64);
+            return Some(());
+        }
+        // A one-call forwarding constructor preserves its exact input
+        // and result. Validate the underlying constructor as usual.
+        let helper = body(bodies, *target)?;
+        let actual = if let [block] = helper.blocks.as_slice()
+            && let [
+                Call {
+                    target: inner,
+                    args,
+                    dest,
+                    dest_hi: None,
+                    dest_more,
+                },
+            ] = block.insts.as_slice()
+            && helper.ret_ty == Some(MirTy::HeapRef)
+            && helper.params.len() == 1
+            && helper.ty(helper.params[0]) == MirTy::I64
+            && args == &helper.params
+            && dest_more.is_empty()
+            && returns(block, *dest)
+        {
+            *inner
+        } else {
+            *target
+        };
+        constructor(bodies, actual, &self.registry)?;
         let len = u32::try_from(*length).ok()?;
         let next = self.buffers.words.checked_add(len)?;
         // Bound the executable's static data rather than expanding an arbitrary
@@ -359,7 +417,7 @@ impl Startup {
 
 impl Buffers {
     pub fn is_empty(&self) -> bool {
-        self.ranges.is_empty()
+        self.ranges.is_empty() && self.atomics.is_empty()
     }
 
     pub(super) fn lower(&self, f: &mut MirFunc, bodies: &[NativeBody]) -> Option<()> {
@@ -445,5 +503,263 @@ impl Buffers {
             }
         }
         Some(())
+    }
+}
+
+impl AtomicWord {
+    pub(crate) fn decode(id: u16, arity: usize) -> Option<Self> {
+        Self::OPS
+            .iter()
+            .find(|(_, n, a, _)| (*n, *a) == (id, arity))
+            .map(|x| x.0)
+    }
+
+    fn symbol(self) -> &'static str {
+        Self::OPS.iter().find(|x| x.0 == self).unwrap().3
+    }
+}
+
+fn atomic_constructor(bodies: &[NativeBody], label: Label, registry: &Registry) -> Option<()> {
+    let f = body(bodies, label)?;
+    let [initial] = f.params.as_slice() else {
+        return None;
+    };
+    let [b] = f.blocks.as_slice() else {
+        return None;
+    };
+    let [
+        HostInvoke {
+            dest: cell,
+            dest_hi: None,
+            native_id: common::THREAD_ATOMIC_NEW_ID,
+            layout: 0,
+            args,
+        },
+        Alloc {
+            dest: raw,
+            kind:
+                MirAllocKind::Object {
+                    type_id,
+                    nfields: 1,
+                },
+            elems,
+            kinds,
+        },
+        GcBarrier {
+            dest: owner,
+            object,
+            kind: MirGcKind::Safepoint,
+        },
+        HeapFieldStore {
+            object: instance,
+            index: 0,
+            value,
+            scalar: false,
+            owned: None,
+            ..
+        },
+    ] = b.insts.as_slice()
+    else {
+        return None;
+    };
+    (f.ty(*initial) == MirTy::I64
+        && f.ret_ty == Some(MirTy::HeapRef)
+        && args == &f.params
+        && elems.is_empty()
+        && *kinds == common::pack_word_kinds([common::WORD_POINTER])
+        && !registry.has_drop(*type_id)
+        && object == raw
+        && instance == owner
+        && value == cell
+        && returns(b, *owner))
+    .then_some(())
+}
+
+fn tagged_return(b: &MirBlock, value: ValueId, tag: i64) -> bool {
+    matches!(b.insts.as_slice(),[Const{dest,c:MirConst::I64(n)}] if *n==tag
+        && matches!(&b.term,Some(Terminator::Return{lo:Some(lo), hi:Some(hi),more}) if *lo==value && hi==dest && more.is_empty()))
+}
+
+// Preserve the standard library's result convention: the same CAS produces
+// both the full old word and its tag. Never issue a second load to test it.
+fn atomic_method(
+    bodies: &[NativeBody],
+    target: Label,
+    arity: usize,
+    tagged: bool,
+) -> Option<AtomicWord> {
+    let f = &bodies.iter().find(|b| b.entry == Some(target))?.mir;
+    let [receiver, params @ ..] = f.params.as_slice() else {
+        return None;
+    };
+    if f.entry.index() != 0
+        || f.cleanup.is_some()
+        || f.params.len() != arity
+        || !f.ret_more_tys.is_empty()
+        || f.ret_ty != Some(MirTy::I64)
+        || f.ret_hi_ty != tagged.then_some(MirTy::I64)
+        || f.ty(*receiver) != MirTy::HeapRef
+        || params.iter().any(|v| f.ty(*v) != MirTy::I64)
+    {
+        return None;
+    }
+    let [entry, blocks @ ..] = f.blocks.as_slice() else {
+        return None;
+    };
+    let [
+        ProductLoad {
+            dest: cell,
+            object,
+            slot: 0,
+        },
+        HostInvoke {
+            dest: seen,
+            dest_hi: None,
+            native_id,
+            layout: 0,
+            args,
+        },
+        tail @ ..,
+    ] = entry.insts.as_slice()
+    else {
+        return None;
+    };
+    let op = AtomicWord::decode(*native_id, arity)?;
+    if object != receiver
+        || args.first() != Some(cell)
+        || args[1..] != *params
+        || tagged != (op == AtomicWord::Cas)
+    {
+        return None;
+    }
+    let valid = match (op, blocks, tail) {
+        (
+            AtomicWord::Store,
+            [],
+            [
+                Const {
+                    dest,
+                    c: MirConst::I64(0),
+                },
+            ],
+        ) => returns(entry, *dest),
+        (
+            AtomicWord::Cas,
+            [ok, err],
+            [
+                Cmp {
+                    dest,
+                    op: MirCmpOp::Eq,
+                    ty: MirTy::I64,
+                    lhs,
+                    rhs,
+                },
+            ],
+        ) => {
+            lhs == seen
+                && *rhs == params[0]
+                && matches!(entry.term,Some(Terminator::Br{cond,taken,not_taken}) if cond==*dest && taken==ok.id && not_taken==err.id)
+                && tagged_return(ok, *seen, 0)
+                && tagged_return(err, *seen, 1)
+        }
+        (AtomicWord::Load | AtomicWord::Swap | AtomicWord::Add, [], []) => returns(entry, *seen),
+        _ => false,
+    };
+    valid.then_some(op)
+}
+
+impl Buffers {
+    // Return the SSA destinations of synthesized operations. The ordinary
+    // FFI validator still rejects source-level calls to all reserved names.
+    pub(super) fn lower_atomics(
+        &self,
+        f: &mut MirFunc,
+        bodies: &[NativeBody],
+    ) -> Option<BTreeSet<ValueId>> {
+        let mut calls = BTreeSet::new();
+        if self.atomics.is_empty() {
+            return Some(calls);
+        }
+        let mut refs = BTreeSet::new();
+        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            match i {
+                LoadStatic { dest, slot }
+                    if self.atomics.contains(slot) && f.ty(*dest) == MirTy::HeapRef =>
+                {
+                    refs.insert(*dest);
+                }
+                StoreStatic { slot, .. } | LoadStatic { slot, .. }
+                    if self.atomics.contains(slot) =>
+                {
+                    return None;
+                }
+                _ => (),
+            }
+        }
+        if refs.is_empty() {
+            return Some(calls);
+        }
+        for b in &mut f.blocks {
+            if b.term.as_ref()?.uses().any(|v| refs.contains(&v)) {
+                return None;
+            }
+            for i in std::mem::take(&mut b.insts) {
+                match &i {
+                    LoadStatic { dest, slot } if refs.contains(dest) => {
+                        let key = ValueId(f.types.len() as u32);
+                        f.types.push(MirTy::I64);
+                        b.insts.push(Const {
+                            dest: key,
+                            c: MirConst::I64(i64::from(*slot)),
+                        });
+                        f.types[dest.index()] = MirTy::I64;
+                        b.insts.push(direct(*dest, "rf_atomic_address", &[key]));
+                        calls.insert(*dest);
+                    }
+                    Call {
+                        dest,
+                        target,
+                        args,
+                        dest_hi,
+                        dest_more,
+                    } if args.first().is_some_and(|v| refs.contains(v)) => {
+                        if !dest_more.is_empty()
+                            || f.types[dest.index()] != MirTy::I64
+                            || args[1..]
+                                .iter()
+                                .any(|v| refs.contains(v) || f.types[v.index()] != MirTy::I64)
+                        {
+                            return None;
+                        }
+                        let op = atomic_method(bodies, *target, args.len(), dest_hi.is_some())?;
+                        b.insts.push(direct(*dest, op.symbol(), args));
+                        calls.insert(*dest);
+                        if let Some(hi) = dest_hi {
+                            if f.types[hi.index()] != MirTy::I64 {
+                                return None;
+                            }
+                            let tag = ValueId(f.types.len() as u32);
+                            f.types.push(MirTy::Bool);
+                            b.insts.push(Cmp {
+                                dest: tag,
+                                op: MirCmpOp::Ne,
+                                ty: MirTy::I64,
+                                lhs: *dest,
+                                rhs: args[1],
+                            });
+                            b.insts.push(Cast {
+                                dest: *hi,
+                                src: tag,
+                                kind: MirCastKind::Word,
+                                to: MirTy::I64,
+                            });
+                        }
+                    }
+                    _ if i.operands().iter().any(|v| refs.contains(v)) => return None,
+                    _ => b.insts.push(i),
+                }
+            }
+        }
+        Some(calls)
     }
 }

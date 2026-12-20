@@ -1,0 +1,32 @@
+use env::args;
+use string::{slice_bytes, to_bytes};
+use io::{write, stdout};
+
+fn rows(string s) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    let i = 0;
+    while i < s.len() {
+        let piece = match slice_bytes(s, i, i + 1) {
+            Result::Ok(v) => v,
+            Result::Err(_) => "?",
+        };
+        out.push(piece);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn main() {
+    let a = match args() { Result::Ok(v) => v, Result::Err(_) => Vec::new(), };
+    let i = 1;
+    while i < a.len() {
+        // The temporary source dies before the caller reads any element.
+        let r = rows(":" + a[i]);
+        let j = 0;
+        while j < r.len() {
+            let _ = write(stdout(), to_bytes(r[j]));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}

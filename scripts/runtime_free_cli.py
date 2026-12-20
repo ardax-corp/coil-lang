@@ -161,6 +161,27 @@ def main():
             for app in (normal, trial):
                 assert run(app, args) == (code, text.encode(), b''), (app, args)
         print('Three parser error propagation comparisons passed')
+        # Includes argv[0] as one positional. Encode both the number of
+        # positionals and byte length of the last matching option.
+        src.write_bytes(Path('tests/runtime_free_parsed_rows.coil.in').read_bytes())
+        subprocess.run([*cmd, '-o', normal], check=True,
+                       env=dict(os.environ, COIL_RT_LIB=str(build / 'libcoil.a')))
+        subprocess.run([*cmd, '--runtime-free', '-o', trial], check=True,
+                       env=dict(os.environ, COIL_RT_LIB=str(base / 'missing.a')))
+        audit(trial, threaded=False)
+        for args, code, text in [
+            ([], 10, ''),
+            (['x', '--name=first', '--name=π', '--lib'], 22, ''),
+            (['x', '--name=foo', '--name=', 'y'], 30, ''),
+            (['--name', '🍎', '--', '--name', 'x'], 14, ''),
+            (['--lib', '--name=a'] * 80, 11, ''),
+            (['--name=stop'], 99, ''),
+            (['one', 'two', 'extra'], 22, 'unexpected argument extra\nusage: tool NAME'),
+            (['--name=ok', '--bad'], 22, 'unknown flag --bad'),
+        ]:
+            for app in (normal, trial):
+                assert run(app, args) == (code, text.encode(), b''), (app, args[:5])
+        print('Eight parsed-vector and option lookup comparisons passed')
 
 
 if __name__ == '__main__':

@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 #[allow(dead_code)]
 #[path = "../../machine/bootstrap_native.rs"]
 mod bootstrap_native;
-pub(crate) use bootstrap_native::addressable_words;
+pub(crate) use bootstrap_native::{AtomicWord, addressable_words};
 
 mod buffers;
 mod cleanup;

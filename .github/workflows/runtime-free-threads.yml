@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   native:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-parser'
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-rows'
     strategy:
       fail-fast: false
       matrix:

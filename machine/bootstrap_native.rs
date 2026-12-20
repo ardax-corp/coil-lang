@@ -29,6 +29,36 @@ pub(crate) fn addressable_words<'a>(
     b.ins().stack_addr(I64, slot, 0)
 }
 
+// Both backends supply a validated, naturally aligned cell address. Keep
+// the ordering and the returned pre-update value identical on every ISA.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AtomicWord { Load, Store, Add, Swap, Cas }
+
+impl AtomicWord {
+    pub(super) const OPS: [(Self, u16, usize, &'static str); 5] = [
+        (Self::Load, common::THREAD_ATOMIC_LOAD_ID, 1, "rf_atomic_load"),
+        (Self::Store, common::THREAD_ATOMIC_STORE_ID, 2, "rf_atomic_store"),
+        (Self::Add, common::THREAD_ATOMIC_ADD_ID, 2, "rf_atomic_add"),
+        (Self::Swap, common::THREAD_ATOMIC_SWAP_ID, 2, "rf_atomic_swap"),
+        (Self::Cas, common::THREAD_ATOMIC_CAS_ID, 3, "rf_atomic_cas"),
+    ];
+
+    pub(crate) fn emit(self, b: &mut FunctionBuilder<'_>, [at, x, y]: [cranelift_codegen::ir::Value; 3]) -> cranelift_codegen::ir::Value {
+        use cranelift_codegen::ir::AtomicRmwOp;
+        let t = MemFlagsData::trusted();
+        match self {
+            Self::Load => b.ins().atomic_load(I64, t, at),
+            Self::Store => {
+                b.ins().atomic_store(t, x, at);
+                b.ins().iconst(I64, 0)
+            }
+            Self::Add => b.ins().atomic_rmw(I64, t, AtomicRmwOp::Add, at, x),
+            Self::Swap => b.ins().atomic_rmw(I64, t, AtomicRmwOp::Xchg, at, x),
+            Self::Cas => b.ins().atomic_cas(t, at, x, y),
+        }
+    }
+}
+
 pub fn module(target: &str) -> ObjectModule {
     configured_module(target, settings::builder())
 }
@@ -180,6 +210,15 @@ fn emit_body(
                 if let MirInst::ExternCall { dest, sig, args } = inst {
                     let symbol = &sig.symbol;
                     let inputs = &args[3..];
+                    if let Some((op, _, _, _)) = AtomicWord::OPS.iter().find(|(_, _, n, s)| symbol == *s && *n == inputs.len()) {
+                        let mut args = [zero; 3];
+                        for (word, v) in args.iter_mut().zip(inputs) {
+                            *word = read!(v);
+                        }
+                        let result = op.emit(&mut b, args);
+                        b.def_var(regs[dest.index()], result);
+                        continue;
+                    }
                     if matches!(symbol.as_str(), "rf_out_cell" | "rf_record") {
                         let addr = addressable_words(&mut b, inputs.len(), |b, k| {
                             b.use_var(regs[inputs[k].index()])

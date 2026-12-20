@@ -397,8 +397,35 @@ which strict packaging cannot yet lower. Normal captures are unchanged.
 
 A helper returning a vector of strings or a text error can transfer the
 success view into a caller slot or hand off one owning tagged allocation
-on error. The caller must match immediately. The current consumer can
-measure the vector or print its rows before the frame closes. Arbitrary
-row retention and mutation across calls require further ownership proofs.
-The CLI check runs Spool's own argument parser from the pinned source tree.
-It does not package the whole package manager in strict mode.
+on error. The caller must match immediately or propagate the owner on
+a checked error edge. The CLI check runs Spool's pinned argument parser,
+positional filtering, last-option selection and argument-count errors.
+The package manager itself still requires additional runtime services.
+
+### Returned string vectors
+
+On a two-way merge into a vector push, a checked slice transfers its
+allocation. The other edge copies a static literal only if selected. The
+existing Coil vector code adopts each owner and releases it when the last
+view closes. A helper may consume a temporary source only when its result
+has independent storage. A push of a borrowed source disables that proof.
+
+Aliases across loop merges are checked to a fixed point. A caller can
+pass a managed vector to a read-only helper. Returning one of its rows
+requires copying the bytes before closing the view. A loop that selects
+the last matching text can reuse a single cleanup slot when its previous
+value is used only by the merge, clear and return. Other escaping borrows
+still reject. Literal byte lengths can specialize dispatch through MIR
+constant propagation. Cached specializations must agree at each call.
+
+### Static atomic words
+
+Fresh module-static atomic words with constant initial values use distinct
+process-lifetime cells. The hosted and strict paths share Cranelift's
+atomic load, store, add, exchange and compare-exchange instructions.
+The strict path accepts only validated direct operations and rejects
+escaping cell handles. Fixed-size float buffers can also use capacities
+proven constant by the existing MIR pass and a pure forwarding constructor.
+The aggregate storage limit remains 65,536 float words. There is no
+allocation to unwind for these static cells. User-defined drops, dynamic
+capacity and channel ownership remain unsupported here.

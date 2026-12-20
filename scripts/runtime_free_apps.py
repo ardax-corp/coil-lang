@@ -180,6 +180,8 @@ def gate(base, build, stdlib, spool, library, host):
         ("vectors", [([], 23, ""), (["-v", "run", *list("12345678")], 0, "run12345678-v"),
                      (["-q", "-v", "🍎", "π", ""], 0, "🍎π-q-v"),
                      (["-q", "run", *(["a"] * 513)], 0, "run" + "a" * 513 + "-q")]),
+        ("slice_rows", [([], 0, ""), (["aπ"], 0, ":a??"), (["🍎", "", "xy"], 0, ":????::xy"),
+                        (["aπ🍎z"] * 50, 0, ":a??????z" * 50), (["z" * 256], 0, ":" + "z" * 256)]),
         ("rows", [([], 0, ""), (list("0123456789"), 0, "".join("r:" + s for s in "0123456789")),
                   (["α", "x", "🍎"] * 100, 0, "r:αr:xr:🍎" * 100)]),
         ("span", [([], 85, ""), (["apple", "q"], 86, ""), (["π🍎", "🍎"], 26, ""),
@@ -202,6 +204,18 @@ def gate(base, build, stdlib, spool, library, host):
             subprocess.run([cli, "package", *flags, "--no-build-cache", "--runtime-free", src,
                             "-o", probe], cwd=root, env=faults, check=True)
             vector_result_faults(probe, home)
+        if fixture == "slice_rows":
+            subprocess.run([cli, "package", *flags, "--no-build-cache", "--runtime-free", src,
+                            "-o", probe], cwd=root, env=faults, check=True)
+            # Source, four slices, one block and four owners, then four writes.
+            for failure in range(15):
+                result = subprocess.run([probe, "aπ"], cwd=home, capture_output=True, timeout=20,
+                                        env={"RF_FAULT": str(failure), "RF_PARSE_CASE": "1"})
+                chunks = list(b":a??")
+                if failure > 10:
+                    del chunks[failure - 11]
+                expected = (1, b"") if 1 <= failure <= 10 else (0, bytes(chunks))
+                assert (result.returncode, result.stdout, result.stderr) == (*expected, b""), result
         if fixture == "rows":
             subprocess.run([cli, "package", *flags, "--no-build-cache", "--runtime-free", src,
                             "-o", probe], cwd=root, env=faults, check=True)
@@ -230,6 +244,7 @@ def gate(base, build, stdlib, spool, library, host):
     subprocess.run(["ar", "rcs", archive, "extra.o"], cwd=base, check=True)
     for fixture, expected, inputs in [
         ("guard", b"", []), ("flags", b"", []), ("table", b"", []), ("native", b"", extra), ("group", b"", []), ("args_fallback", b"", []),
+        ("atomic", b"", []), ("capacity", b"", []),
         ("buffer", b"", []), ("static", b"ISPRYEBDCA", []), ("cleanup", b"SYABNBBE", []),
     ]:
         src.write_bytes(Path(f"tests/runtime_free_{fixture}.coil.in").read_bytes())
@@ -251,9 +266,12 @@ def gate(base, build, stdlib, spool, library, host):
     marker.unlink()
     body = src.read_text()
     static = Path("tests/runtime_free_static.coil.in").read_text()
+    atomic = Path("tests/runtime_free_atomic.coil.in").read_text()
+    capacity = Path("tests/runtime_free_capacity.coil.in").read_text()
     buffer = Path("tests/runtime_free_buffer.coil.in").read_text()
     guard = Path("tests/runtime_free_guard.coil.in").read_text()
     rows = Path("tests/runtime_free_rows.coil.in").read_text()
+    merged = Path("tests/runtime_free_slice_rows.coil.in").read_text()
     for change, diagnostic in [
         (split.read_text().replace("let (k,v)=parts;", "let (k,v)=parts; saved.push(k);")
              .replace("let i=1;", "let saved: Vec<string> = Vec::new(); let i=1;"), b"unsupported"),
@@ -262,6 +280,10 @@ def gate(base, build, stdlib, spool, library, host):
         (guard.replace("checked(6)", "checked(5)"), b"Panic"),
         (rows.replace("fn main()", "fn escape(string s) { let _=write(stdout(),to_bytes(s)); }\nfn main()")
              .replace("let _=write(stdout(),to_bytes(rows[j]));", "escape(rows[j]);"), b"may escape"),
+        (merged.replace("out.push(piece);", "out.push(piece); out.push(s);"), b"unsupported"),
+        (atomic.replace("fn main() {", "fn read_cell(Atomic a) -> int { return a.load(); } fn main() {")
+             .replace("flag.load()", "read_cell(flag)"), b"unsupported object lifetime"),
+        (capacity.replace("256 * 32", "256 * 256"), b"initializer"),
         (buffer.replace("cells.set(0,", "cells.set(2,"), b"initializer"),
         (buffer.replace("alias.get(1)", "alias.get(2)"), b"unsupported"),
         (buffer.replace("alias.set(1,", "alias.set(2,"), b"unsupported"),

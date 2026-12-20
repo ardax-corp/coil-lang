@@ -1,0 +1,38 @@
+use env::exit;
+use thread::Atomic;
+
+static let flag: Atomic = Atomic::new(0);
+static let count: Atomic = Atomic::new(5);
+
+fn acquire() {
+    let waiting = true;
+    while waiting {
+        waiting = match flag.compare_exchange(0, 1) {
+            Result::Ok(_) => false,
+            Result::Err(_) => true,
+        };
+    }
+}
+
+fn release() {
+    flag.store(0);
+}
+
+fn main() {
+    acquire();
+    let old = match flag.compare_exchange(0, 2) {
+        Result::Ok(_) => 0,
+        Result::Err(n) => n,
+    };
+    if old != 1 { exit(2); }
+    release();
+    if flag.load() != 0 { exit(3); }
+    if count.add(1) != 5 { exit(4); }
+    if count.swap(4294967555) != 6 { exit(5); }
+    let saved = match count.compare_exchange(4294967555, 9223372036854775807) {
+        Result::Ok(n) => n,
+        Result::Err(_) => 0,
+    };
+    if saved != 4294967555 { exit(6); }
+    if count.add(1) != 9223372036854775807 || count.load() >= 0 { exit(7); }
+}

@@ -355,7 +355,7 @@ pub(super) fn package(
         if startup.buffers.is_empty() {
             adapter.push_str("};\nint64_t rf_get_word(int64_t i){return (int64_t)words[i];}\nint64_t rf_set_word(int64_t i,int64_t v){words[i]=(uint64_t)v;return 0;}\n");
         } else {
-            adapter.push_str("};\nint64_t rf_get_word(int64_t i){return (int64_t)atomic_load_explicit(&words[i], memory_order_relaxed);}\nint64_t rf_set_word(int64_t i,int64_t v){atomic_store_explicit(&words[i], (uint64_t)v, memory_order_relaxed);return 0;}\n");
+            adapter.push_str("};\nint64_t rf_atomic_address(int64_t i){return (int64_t)(intptr_t)&words[i];}\nint64_t rf_get_word(int64_t i){return (int64_t)atomic_load_explicit(&words[i], memory_order_relaxed);}\nint64_t rf_set_word(int64_t i,int64_t v){atomic_store_explicit(&words[i], (uint64_t)v, memory_order_relaxed);return 0;}\n");
         }
     }
     if !literals.is_empty() {

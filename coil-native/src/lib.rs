@@ -4421,11 +4421,7 @@ fn const_i64(f: &MirFunc, v: ValueId) -> Option<i64> {
 enum CellsOp {
     Get(CellKind),
     Set(CellKind),
-    Load,
-    Store,
-    Add,
-    Swap,
-    Cas,
+    Atomic(runtime_free::AtomicWord),
 }
 
 /// How a `SharedBuffer` holds its elements, by `BufferElement::element_kind`:
@@ -4447,12 +4443,7 @@ fn cells_op(f: &MirFunc, native_id: u16, args: &[ValueId]) -> Option<CellsOp> {
     match (native_id, args.len()) {
         (common::THREAD_BUFFER_GET_ID, 3) => kind(2).map(CellsOp::Get),
         (common::THREAD_BUFFER_SET_ID, 4) => kind(3).map(CellsOp::Set),
-        (common::THREAD_ATOMIC_LOAD_ID, 1) => Some(CellsOp::Load),
-        (common::THREAD_ATOMIC_STORE_ID, 2) => Some(CellsOp::Store),
-        (common::THREAD_ATOMIC_ADD_ID, 2) => Some(CellsOp::Add),
-        (common::THREAD_ATOMIC_SWAP_ID, 2) => Some(CellsOp::Swap),
-        (common::THREAD_ATOMIC_CAS_ID, 3) => Some(CellsOp::Cas),
-        _ => None,
+        _ => runtime_free::AtomicWord::decode(native_id, args.len()).map(CellsOp::Atomic),
     }
 }
 
@@ -13049,20 +13040,12 @@ impl<'a> Lower<'a> {
                 }
                 self.b.ins().iconst(types::I64, 0)
             }
-            CellsOp::Load => self.b.ins().atomic_load(types::I64, t, cells),
-            CellsOp::Store => {
-                let v = arg(self, 1);
-                self.b.ins().atomic_store(t, v, cells);
-                self.b.ins().iconst(types::I64, 0)
-            }
-            CellsOp::Add | CellsOp::Swap => {
-                let v = arg(self, 1);
-                let rmw = if matches!(op, CellsOp::Add) { AtomicRmwOp::Add } else { AtomicRmwOp::Xchg };
-                self.b.ins().atomic_rmw(types::I64, t, rmw, cells, v)
-            }
-            CellsOp::Cas => {
-                let (expected, new) = (arg(self, 1), arg(self, 2));
-                self.b.ins().atomic_cas(t, cells, expected, new)
+            CellsOp::Atomic(op) => {
+                let mut operands = [cells; 3];
+                for (i, word) in operands.iter_mut().enumerate().take(args.len()).skip(1) {
+                    *word = arg(self, i);
+                }
+                op.emit(&mut self.b, operands)
             }
         };
         self.set(f, dest, w);
