@@ -83,6 +83,20 @@ def check_store(base, build, deps):
         check_allocations(base, build, deps, structured, count)
 
 
+    # Keep the real code point and error paths, including both helper calls.
+    def part(start, end):
+        i = text.index(start)
+        return text[i:text.index(end, i + 1)]
+    parser = (part("enum TomlError {", "/// A TOML value:") +
+              fields + "}\n" + part("class Parser {", "impl TomlValue") +
+              part("impl Parser {", "    // Appends the run") +
+              part("    fn cur()", "    fn bytes_to_str("))
+    escape = base / "escape.coil"
+    template = Path("tests/runtime_free_escape.coil.in").read_text()
+    escape.write_text(template.replace("// PARSER", parser))
+    check_allocations(base, build, deps, escape, 18)
+
+
 def check_allocations(base, build, deps, src, count):
     for strict in (False, True):
         exe = base / (src.stem + ("-free" if strict else "-host"))
