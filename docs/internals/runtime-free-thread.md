@@ -154,3 +154,33 @@ dispatcher also uses managed collections, tasks, finalizers, file and
 network I/O, environment access and process control. Even its general
 terminal output loop uses `write_from` and `wait_writable`. Linking
 the TLS archive is itself an unsupported additional link input.
+
+## Spool-managed application gate
+
+Use a matching release CLI and runtime, the stdlib checkout at
+`597d093c9d316048b9e3587e828ef391006555b1`, and the standalone host
+Spool binary from `3b19c4041f6878cba18a96b9eea3d4ea518e594e`. The
+script verifies the per-host asset digest before execution. An edge
+replacement will fail this check. The executable path may point to a
+saved copy of the pinned asset.
+
+```sh
+cargo build --release --locked -p coil -p coil-rt
+python3 scripts/runtime_free_spool.py target/release ../coil-stdlib /path/to/spool
+```
+
+The gate creates a disposable project and home with scripts disabled,
+copies the pinned stdlib and a sibling path library, and runs
+`spool install`. It captures `spool flags --json --for build --native`
+and replays both argument arrays verbatim from the returned project
+root. Both direct builds disable the build cache. The strict replay adds
+`--runtime-free` and points the runtime archive override at a missing
+file. The hosted Spool tool and the ordinary `spool build --native`
+control still use their respective runtimes.
+
+A test compiler driver adds a link map and saves the exact linker inputs
+and output for comparison before the packaging directory disappears.
+The gate checks the map, imports and symbols, then runs all three apps
+outside the project with an empty environment. The path library supplies
+the worker and version. A second strict build changes only its prefix
+to prove the dependency contributes to the executable.
