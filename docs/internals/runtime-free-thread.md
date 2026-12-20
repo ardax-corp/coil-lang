@@ -646,3 +646,23 @@ On Linux x86-64 GNU, run `python3 scripts/runtime_free_keys.py target/debug
 hosted archive and the sibling TOML checkout from the Spool gate. This
 checks hosted and strict executables, their link maps, full-width words,
 table growth, failure cleanup and both generic specialization policies.
+
+### Checking control flow and managed text
+
+Run `python3 -Bu scripts/runtime_free_control.py target/release DEPS` on
+x86-64 GNU Linux. Use a matching hosted archive and CLI, with the pinned
+Spool standard library at `DEPS/stdlib/src`. The check also packages each
+case with an absent archive, audits the strict executable and injects
+allocation failures before explicit exit.
+
+Only a proved scalar pair may forward both Option lanes as plain words.
+A loop can carry the success word of a structured Result when its incoming
+edge is dominated by the checked success path. Failure still transfers the
+owned fields. A transparent borrowed error must outlive the forwarding
+frame. These rules do not enable arbitrary managed Phi nodes.
+
+Float display currently requires x86-64 GNU Linux with the default C numeric
+locale and rounding mode. It searches for a shortest round-tripping decimal
+using libc in caller storage. The existing string copy and cleanup routines
+own the escaping text. This conservative conversion prioritizes agreement
+with hosted output over throughput.

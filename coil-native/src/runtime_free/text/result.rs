@@ -878,3 +878,150 @@ pub(super) fn projects_bool(bodies: &[NativeBody], target: Label) -> Option<()> 
      && matches!(entry.term,Some(Terminator::Br{cond,taken,not_taken}) if cond==*test && taken==yes.id && not_taken==no.id)
      && pair(yes,*v,*one)&&pair(no,*absent,*zero)).then_some(())
 }
+
+// Recognize the entire pure two-word Result.ok implementation. In
+// particular, None must not inspect the payload or run user cleanup.
+fn scalar_ok(f: &MirFunc) -> bool {
+    let ([value, tag], [entry, yes, no]) = (f.params.as_slice(), f.blocks.as_slice()) else {
+        return false;
+    };
+    let [
+        Const {
+            dest: z,
+            c: MirConst::I64(0),
+        },
+        Cmp {
+            dest: test,
+            op: MirCmpOp::Eq,
+            ty: MirTy::I64,
+            lhs,
+            rhs,
+        },
+    ] = entry.insts.as_slice()
+    else {
+        return false;
+    };
+    let [
+        Const {
+            dest: one,
+            c: MirConst::I64(1),
+        },
+    ] = yes.insts.as_slice()
+    else {
+        return false;
+    };
+    let [
+        Const {
+            dest: nil,
+            c: MirConst::I64(0),
+        },
+        Const {
+            dest: none,
+            c: MirConst::I64(0),
+        },
+    ] = no.insts.as_slice()
+    else {
+        return false;
+    };
+    f.cleanup.is_none()
+        && f.entry == entry.id
+        && lhs == tag
+        && rhs == z
+        && matches!(&entry.term,Some(Terminator::Br{cond,taken,not_taken}) if cond==test && *taken==yes.id && *not_taken==no.id)
+        && matches!(&yes.term,Some(Terminator::Return{lo:Some(v),hi:Some(h),more}) if v==value && h==one && more.is_empty())
+        && matches!(&no.term,Some(Terminator::Return{lo:Some(v),hi:Some(h),more}) if v==nil && h==none && more.is_empty())
+}
+
+// Normalize a projection immediately tested for Some to a direct Ok
+// test. Only a proved tagged call can consume the rewrite. The original
+// error word is never substituted for the zero in None on any live path.
+pub(super) fn fold_projections(
+    f: &mut MirFunc,
+    bodies: &[NativeBody],
+    uses: &[usize],
+    preds: &[usize],
+) -> BTreeSet<ValueId> {
+    let mut pending = BTreeSet::new();
+    for bid in 0..f.blocks.len() {
+        let b = &f.blocks[bid];
+        let [
+            ..,
+            Call {
+                dest: v,
+                dest_hi: Some(h),
+                dest_more,
+                ..
+            },
+            Call {
+                dest: x,
+                dest_hi: Some(t),
+                target,
+                args,
+                dest_more: extra,
+            },
+            Const {
+                dest: one,
+                c: MirConst::I64(1),
+            },
+            Cmp {
+                dest: test,
+                op: MirCmpOp::Eq,
+                ty: MirTy::I64,
+                lhs,
+                rhs,
+            },
+        ] = b.insts.as_slice()
+        else {
+            continue;
+        };
+        let Some(Terminator::Br { cond, taken, .. }) = &b.term else {
+            continue;
+        };
+        if args.as_slice() != [*v, *h]
+            || !dest_more.is_empty()
+            || !extra.is_empty()
+            || lhs != t
+            || rhs != one
+            || cond != test
+            || preds[taken.index()] != 1
+            || [v, h, t, one, test].iter().any(|a| uses[a.index()] != 1)
+            || f.types[x.index()] != MirTy::I64
+            || !bodies
+                .iter()
+                .any(|w| w.entry == Some(*target) && scalar_ok(&w.mir))
+        {
+            continue;
+        }
+        let dom = Dominators::new(f, &f.preds());
+        if !f.blocks.iter().all(|block| {
+            let safe = dom.dominates(*taken, block.id);
+            block.insts.iter().all(|i| match i {
+                Phi { args, .. } => args
+                    .iter()
+                    .all(|(p, w)| w != x || dom.dominates(*taken, *p)),
+                _ => safe || !i.operands().contains(x),
+            }) && (safe
+                || !block
+                    .term
+                    .as_ref()
+                    .is_some_and(|term| term.uses().any(|v| v == *x)))
+        }) {
+            continue;
+        }
+        let (lo, hi) = (*x, *t);
+        let ins = &mut f.blocks[bid].insts;
+        let n = ins.len();
+        let Call { dest, dest_hi, .. } = &mut ins[n - 4] else {
+            unreachable!()
+        };
+        *dest = lo;
+        *dest_hi = Some(hi);
+        ins.remove(n - 3);
+        let Const { c, .. } = &mut ins[n - 3] else {
+            unreachable!()
+        };
+        *c = MirConst::I64(0);
+        pending.insert(lo);
+    }
+    pending
+}

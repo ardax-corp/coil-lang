@@ -63,6 +63,7 @@ pub(super) fn package(
             && symbols.iter().filter(|(_, name)| matches!(name.as_str(),
                 "SDL_free" | "SDL_GetPrefPath" | "SDL_GetClipboardText" | "SDL_memcpy" | "SDL_strlen"))
                 .all(|(lib, _)| machine::dload_request_stem(lib) == "SDL3"),
+        gnu_decimal: target.triple == "x86_64-unknown-linux-gnu",
         allow_children: target.triple == "x86_64-unknown-linux-gnu" && pipeline.host_grants().allow_exec,
         layouts: program.struct_layouts.clone(),
         ..Default::default()
@@ -330,6 +331,7 @@ pub(super) fn package(
         children,
         metadata,
         string_hash,
+        float_text,
         mkdir,
         files,
     } = coil_native::runtime_free::object(
@@ -362,6 +364,9 @@ pub(super) fn package(
     }
     if mkdir {
         adapter.push_str("#define RF_MKDIR 1\n");
+    }
+    if float_text {
+        adapter.push_str("#define RF_FLOAT_TEXT 1\n");
     }
     if string_hash {
         adapter.push_str("#define RF_STRING_HASH 1\n");

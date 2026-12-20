@@ -65,6 +65,7 @@ pub(super) struct Pool<'a> {
     pub process_text: bool,
     pub metadata: bool,
     pub string_hash: bool,
+    pub float_text: bool,
     pub mkdir: bool,
     pub files: bool,
     pub fallible: BTreeSet<u32>,
@@ -133,6 +134,7 @@ impl<'a> Pool<'a> {
             process_text: false,
             metadata: false,
             string_hash: false,
+            float_text: false,
             mkdir: false,
             files: false,
             fallible: BTreeSet::new(),
@@ -371,8 +373,50 @@ impl<'a> Pool<'a> {
         {
             return None;
         }
-        let scalar_pair =
-            helper && params.iter().all(|k| *k == Kind::Word) && scalar_return_pair(f);
+        // Let the ordinary scalar-word proof see a forwarded pair, but
+        // require the exact callee to prove BOTH lanes before accepting it.
+        // No call-site facts are added to the compiled MIR.
+        let mut pending_pairs = BTreeSet::new();
+        let scalar_pair = helper
+            && params.iter().all(|k| *k == Kind::Word)
+            && (scalar_return_pair(f) || {
+                if f.ret_hi_ty == Some(MirTy::I64) {
+                    for block in &f.blocks {
+                        if let (
+                            Some(Call {
+                                dest,
+                                dest_hi: Some(tag),
+                                dest_more,
+                                ..
+                            }),
+                            Some(Terminator::Return {
+                                lo: Some(lo),
+                                hi: Some(hi),
+                                more,
+                            }),
+                        ) = (block.insts.last(), &block.term)
+                            && dest == lo
+                            && tag == hi
+                            && dest_more.is_empty()
+                            && more.is_empty()
+                        {
+                            pending_pairs.insert((*dest, *tag));
+                        }
+                    }
+                }
+                if pending_pairs.is_empty() {
+                    false
+                } else {
+                    let mut proof = f.clone();
+                    for &(lo, hi) in &pending_pairs {
+                        proof.scalar_words.extend([lo, hi]);
+                    }
+                    scalar_return_pair(&proof)
+                }
+            });
+        if !scalar_pair {
+            pending_pairs.clear();
+        }
         let disposing = params == [Kind::NativeOwner];
         let can_start = self.checked_index && self.startup.allow_children;
         let mut launch = None;
@@ -418,7 +462,7 @@ impl<'a> Pool<'a> {
         } else {
             None
         };
-        let mut payloads = structured::State::default();
+        let mut payloads = structured::State::for_body(f);
         let record_plan = if helper && shape.is_none() {
             result::lower(f, &self.startup.registry)
         } else {
@@ -448,6 +492,9 @@ impl<'a> Pool<'a> {
         let mut empty = BTreeSet::new();
         let mut records = BTreeMap::new();
 
+        // Loop headers can precede the call in traversal order. Account
+        // for incoming words only after validating the exact success edge.
+        let mut integer_edges = Vec::new();
         let mut uses = vec![0; f.types.len()];
         let mut reads = vec![0usize; f.types.len()];
         let mut preds = vec![0; f.blocks.len()];
@@ -469,6 +516,7 @@ impl<'a> Pool<'a> {
                 preds[t.index()] += 1;
             }
         }
+        let mut pending_options = result::fold_projections(f, bodies, &uses, &preds);
         // A single tail call can transfer the validated private result ABI
         // unchanged. Only accept it after the callee proves that ABI below.
         let tail_optional = shape.is_none()
@@ -909,6 +957,8 @@ impl<'a> Pool<'a> {
             child::Plan::default()
         };
         let mut tail_errors = BTreeMap::new();
+        let mut borrowed_tail = None;
+        let single_block = f.blocks.len() == 1;
         let mut process_returns = BTreeMap::new();
         let mut scalar_success = BTreeMap::new();
         let mut io_returns = BTreeMap::new();
@@ -1329,6 +1379,14 @@ impl<'a> Pool<'a> {
                     f.name,
                     format!("{i:?}").split_whitespace().next()?
                 );
+                if let Phi {
+                    ty: MirTy::I64,
+                    args,
+                    ..
+                } = i
+                {
+                    integer_edges.extend(args.iter().copied());
+                }
                 if matches!(i, Cmp { ty: MirTy::I64, .. } | Bin { ty: MirTy::I64, .. }) {
                     for v in i.operands() {
                         if payloads.integer(v) {
@@ -1540,7 +1598,9 @@ impl<'a> Pool<'a> {
                         args,
                         ..
                     } if host(i, "from_bytes")
-                        && (niche_result || shape.is_some_and(|s|s.form==structured::Form::Text))
+                        && (niche_result || shape.is_some_and(|s|s.form==structured::Form::Text)
+                            || helper && shape.is_none() && f.ret_ty==Some(MirTy::HeapRef)
+                                && f.ret_hi_ty.is_none() && self.checked_index)
                         && self.sync_output
                         && uses[dest.index()] == 2 =>
                     {
@@ -1549,13 +1609,20 @@ impl<'a> Pool<'a> {
                         let Some(Terminator::Br { taken, .. }) = b.term else {
                             return None;
                         };
-                        if direct_returns.get(&ok) != Some(dest)
+                        let plain = shape.is_none() && !niche_result;
+                        if (!plain && direct_returns.get(&ok) != Some(dest))
+                            || (plain && (ok.index()<=bid || !owned.is_empty()))
                             || preds[taken.index()] != 1
                             || taken.index() <= bid
                         {
                             return None;
                         }
-                        if niche_result {
+                        if plain {
+                            // The success projection moves into a watched
+                            // string slot. On invalid UTF-8 the ordinary
+                            // source fallback still executes.
+                            ok_texts.insert(ok,*dest);
+                        } else if niche_result {
                             invalid_blocks.insert(taken);
                             converted.insert(*dest);
                         }else{
@@ -2493,6 +2560,25 @@ impl<'a> Pool<'a> {
                     }
                     // Display of a proven borrowed string preserves its bytes and
                     // lifetime. No allocation or managed read barrier is needed.
+                    Stringify {dest,src,tag:Some(tag)} if self.startup.gnu_decimal
+                        && *tag==common::ValueTag::Float as u32 && f.types[src.index()]==MirTy::F64 => {
+                        let [GcBarrier{dest:text,object,kind:MirGcKind::Safepoint},tail @ ..]=rest else{return None};
+                        if object!=dest || uses[dest.index()]!=1 || !owned.is_empty() {
+                            return None;
+                        }
+                        // The word ABI already carries the exact binary64 bits.
+                        // Only the copied, Coil-owned string can leave this frame.
+                        self.float_text=true;
+                        let zero=constant(&mut f.types,out,0);
+                        let storage=fresh(&mut f.types);
+                        out.push(direct(storage,"rf_record",&[zero;4]));
+                        let rendered=fresh(&mut f.types);
+                        out.push(direct(rendered,"rf_f64_text",&[storage,*src]));
+                        clone_text(&mut f.types,out,rendered,*text);
+                        owned.insert(*text);
+                        body=tail;
+                        continue;
+                    }
                     Stringify {
                         dest,
                         src,
@@ -2944,8 +3030,13 @@ impl<'a> Pool<'a> {
                     HeapFieldStore { object, value, index, dest, scalar:true, owned:None }
                         if exclusive.contains(object) => {
                         let (key, left) = objects.get_mut(object)?;
+                        if payloads.integer(*value) {
+                            payloads.integer_use(*value,b.id)?;
+                        } else if f.types[value.index()]!=MirTy::I64 {
+                            return None;
+                        }
                         if !matches!(self.shapes.get(key)?.get(*index as usize)?, managed::Field::Scalar(_))
-                            || f.types[value.index()] != MirTy::I64 || uses[dest.index()] != 0 {
+                            || uses[dest.index()] != 0 {
                             return None;
                         }
                         *left = left.checked_sub(1)?;
@@ -2977,6 +3068,39 @@ impl<'a> Pool<'a> {
                             }
                             match field {
                                 managed::Field::Nested(child) => {
+                                    // The MIR reprojects the same path after
+                                    // establishing uniqueness. Only constants
+                                    // may intervene before a single word write.
+                                    if let [Cow{src:receiver,dest:inner,unique:true,field:Some(field)},
+                                            GcBarrier{object:guard,dest:dead,kind:MirGcKind::Safepoint},after @ ..] = tail {
+                                        if receiver!=place || guard!=inner || uses[inner.index()]!=1
+                                            || uses[dead.index()]!=0 || !self.checked_index || writing.is_some()
+                                            || !matches!(self.shapes.get(child)?.get(*field as usize)?,
+                                                managed::Field::Data(Kind::Words,_)) {return None;}
+                                        let mut next=after;
+                                        while let Some((c@Const{..},rest))=next.split_first() {
+                                            out.push(c.clone());
+                                            next=rest;
+                                        }
+                                        let [ProductLoad{dest:again,object:parent,slot:outer},
+                                             ProductLoad{dest:vector,object:owner,slot:which},
+                                             remaining_store @ ..]=next else{return None;};
+                                        let mut store=remaining_store;
+                                        while let Some((c@Const{..},rest))=store.split_first() {
+                                            out.push(c.clone());
+                                            store=rest;
+                                        }
+                                        let Some(StoreIndex{array,scalar:true,owned:None,..})=store.first() else{return None;};
+                                        if parent!=src || outer!=slot || owner!=again || array!=vector ||
+                                            *which as usize!=*field as usize || uses[again.index()]!=1
+                                            || uses[vector.index()]!=1 {return None;}
+                                        *left=left.checked_sub(1)?;
+                                        let at=constant(&mut f.types,out,*which as i64);
+                                        out.push(direct(*vector,"rf_lane",&[*place,at,lane]));
+                                        writing=Some(*vector);
+                                        body=store;
+                                        continue;
+                                    }
                                     // One direct receiver use. No other call, mutation
                                     // or escaping alias between projection and transfer.
                                     if !matches!(remaining.first(),Some(Call{args,..}) if args.first()==Some(place)) {
@@ -3399,6 +3523,10 @@ impl<'a> Pool<'a> {
                             .iter()
                             .any(|k| matches!(k, Kind::Record(_) | Kind::Exclusive(_)));
                         let returned = self.function(*target, kinds, facts, bodies)?;
+                        if pending_options.remove(dest) && !matches!(returned,Kind::Tagged|Kind::OwnedTagged){return None;}
+                        if returned==Kind::ScalarPair {
+                            pending_pairs.remove(&(*dest,(*dest_hi)?));
+                        }
                         if let Some(writes)=self.row_writers.get(&target.0){
                             for j in writes{
                                 self.failure=format!("{} block {bid}: writable text vector needs a fresh caller place", f.name);
@@ -3422,7 +3550,15 @@ impl<'a> Pool<'a> {
                         );
                         independent &=
                             !matches!(returned, Kind::Vector | Kind::Rows | Kind::VectorResult);
-                        if may_store || returned != Kind::Owned {
+                        if !may_store && matches!(returned,Kind::Structured(s) if s.form==structured::Form::Integer) {
+                            // The verified wide result transfers watched owners,
+                            // never the indexed borrow. Pin the prefix across
+                            // the call even if a receiver field gets replaced.
+                            for array in indexed {
+                                let pin=views.slot(&mut f.types);
+                                out.push(direct(fresh(&mut f.types),"rf_copy_view",&[pin,array]));
+                            }
+                        } else if may_store || returned != Kind::Owned {
                             local.escape.extend(indexed);
                         }
                         if has_slice
@@ -3434,6 +3570,7 @@ impl<'a> Pool<'a> {
                                     | Kind::IndependentRows
                                     | Kind::Owned
                                     | Kind::OwnedTagged
+                                    | Kind::Tagged
                                     | Kind::IoStatus
                                     | Kind::ByteResult
                                     | Kind::FileText
@@ -3549,6 +3686,18 @@ impl<'a> Pool<'a> {
                             {
                                 tail_errors.insert(*dest, (*dest_hi)?);
                             }
+                            // A transparent wrapper can forward a borrowed
+                            // error if all its sources outlive the frame. No
+                            // mixed ownership or temporary views in this case.
+                            Kind::Tagged if helper && single_block && !has_slice && consumed.is_empty()
+                                && rest.is_empty() && uses[dest.index()]==1 && uses[(*dest_hi)?.index()]==1
+                                && args.iter().all(|v| f.params.contains(v) || constants.contains_key(v))
+                                && params.iter().all(|p| matches!(p, Kind::Word|Kind::Text|Kind::TextLen(_)))
+                                && matches!(b.term,Some(Terminator::Return{lo:Some(v),hi:Some(h),ref more})
+                                    if v==*dest && Some(h)==*dest_hi && more.is_empty()) => {
+                                borrowed_tail=Some((*dest,(*dest_hi)?));
+                                pending_pairs.remove(&(*dest,(*dest_hi)?));
+                            }
                             // Owned errors are independent of the consumed arguments.
                             Kind::Tagged | Kind::OwnedTagged
                                 if consumed.is_empty() || returned == Kind::OwnedTagged =>
@@ -3585,6 +3734,12 @@ impl<'a> Pool<'a> {
                                     return None;
                                 }
                                 if casts.get(not_taken) == Some(dest) {
+                                    // A borrowed error may alias a view released
+                                    // after this call. Only the checked scalar success
+                                    // projection below can discard such a payload.
+                                    if has_slice && returned == Kind::Tagged {
+                                        return None;
+                                    }
                                     errors
                                         .insert(*not_taken, (*dest, returned == Kind::OwnedTagged));
                                 } else {
@@ -3934,6 +4089,11 @@ impl<'a> Pool<'a> {
                         // the borrow over a back edge.
                         if (Some(*dest) == replacement
                             || ctor_inputs.contains(dest)
+                            // A bytes view borrows the returned allocation.
+                            // Keep it alive through the caller's view frame.
+                            || (self.checked_index && !text_pair && uses[dest.index()]==1
+                                && matches!(rest.first(),Some(next@HostInvoke{args,..})
+                                    if host(next,"to_bytes") && args.as_slice()==[*dest]))
                             // Borrow the selected helper result at the phi,
                             // under the existing loop and snapshot checks.
                             || (self.checked_index && !text_pair && merged_text.contains(dest))
@@ -3992,6 +4152,11 @@ impl<'a> Pool<'a> {
                         out.push(direct(*dest, "rf_require", &[tmp]));
                         if uses[dest.index()] > 1
                             || ctor_inputs.contains(dest)
+                            // A bytes view borrows the returned allocation.
+                            // Keep it alive through the caller's view frame.
+                            || (self.checked_index && !text_pair && uses[dest.index()]==1
+                                && matches!(rest.first(),Some(next@HostInvoke{args,..})
+                                    if host(next,"to_bytes") && args.as_slice()==[*dest]))
                             || merged_text.contains(dest)
                         {
                             if !self.checked_index || text_pair {
@@ -4305,6 +4470,7 @@ impl<'a> Pool<'a> {
                     &mut f.types,
                     out,
                     structured::ReturnFrame {
+                        block: b.id,
                         borrowed: &borrowed,
                         owned: &mut owned,
                         views: &mut views,
@@ -4324,6 +4490,8 @@ impl<'a> Pool<'a> {
                 );
                 let kind = if launch == Some(*v) {
                     Kind::Child
+                } else if hi.is_some_and(|tag| borrowed_tail == Some((*v, tag))) {
+                    Kind::Tagged
                 } else if tail_errors.get(v).is_some_and(|t| Some(t) == hi.as_ref()) {
                     owning_errors = true;
                     Kind::Tagged
@@ -4461,7 +4629,16 @@ impl<'a> Pool<'a> {
                 return None;
             }
         }
-        if !payloads.complete() || scalar_reads.values().any(|(_, remaining)| *remaining != 0) {
+        for (pred, word) in integer_edges {
+            if payloads.integer(word) {
+                payloads.integer_use(word, pred)?;
+            }
+        }
+        if !pending_options.is_empty()
+            || !pending_pairs.is_empty()
+            || !payloads.complete()
+            || scalar_reads.values().any(|(_, remaining)| *remaining != 0)
+        {
             self.failure = format!("{}: unaccounted structured payload use", f.name);
             return None;
         }

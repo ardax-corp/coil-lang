@@ -352,6 +352,17 @@ fn specialize<'a>(
                     public.extend(i.operands());
                     b.insts.push(i.clone());
                 }
+                Unary {
+                    dest,
+                    op: MirUnaryOp::Neg,
+                    src,
+                } if text
+                    && f.types[src.index()] == MirTy::F64
+                    && f.types[dest.index()] == MirTy::F64 =>
+                {
+                    public.insert(*src);
+                    b.insts.push(i.clone());
+                }
                 Call { args, .. } if text => {
                     public.extend(args.iter().copied());
                     b.insts.push(i.clone());
@@ -471,6 +482,7 @@ fn check_worker(worker: &MirFunc) -> Result<(), String> {
 #[derive(Default)]
 pub struct Startup {
     pub allow_children: bool,
+    pub gnu_decimal: bool,
     pub sdl_owner: bool,
     pub buffers: buffers::Buffers,
     pub channels: BTreeSet<u32>,
@@ -497,6 +509,7 @@ pub struct PackageObject {
     pub process_text: bool,
     pub metadata: bool,
     pub string_hash: bool,
+    pub float_text: bool,
     pub mkdir: bool,
     pub files: bool,
 }
@@ -653,6 +666,7 @@ pub fn object(
         children: pool.children,
         metadata: pool.metadata,
         string_hash: pool.string_hash,
+        float_text: pool.float_text,
         mkdir: pool.mkdir,
         files: pool.files,
     })

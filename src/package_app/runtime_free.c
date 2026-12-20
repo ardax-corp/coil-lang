@@ -300,6 +300,72 @@ int64_t rf_exit(int64_t code) {
 #include <fcntl.h>
 #include <io.h>
 #endif
+#ifdef RF_FLOAT_TEXT
+// Binary64 conversion at the libc boundary. Keep storage owned by the
+// caller. The C numeric locale is unchanged by the argv adapter.
+int64_t rf_f64_text(int64_t storage, int64_t bits) {
+    char *start = (char *)(intptr_t)storage, *out = start;
+    uint64_t magnitude = (uint64_t)bits & (UINT64_MAX >> 1);
+    if (magnitude > UINT64_C(0x7ff0000000000000)) {
+        strcpy(start, "NaN");
+        return storage;
+    }
+    if (bits < 0) *out++ = '-';
+    if (magnitude == UINT64_C(0x7ff0000000000000) || !magnitude) {
+        strcpy(out, magnitude ? "inf" : "0.0");
+        return storage;
+    }
+    double x;
+    memcpy(&x, &magnitude, sizeof x);
+    // Even the smallest subnormal has an exact decimal expansion by
+    // 1074 fractional places. Try both adjacent decimal candidates as
+    // binary spacing is asymmetric at powers of two. Prefer the nearer
+    // one and round exact decimal ties away from zero, like hosted Debug.
+    char exact[1100];
+    int count = snprintf(exact, sizeof exact, "%.1074e", x);
+    if (count < 1080 || count >= (int)sizeof exact || exact[1] != '.' ||
+        exact[1076] != 'e') return rf_exit(1);
+    int exp = atoi(exact + 1077);
+    exact[1] = exact[0];
+    const char *digits = exact + 1;
+    uint64_t prefix = 0;
+    char candidate[40];
+    for (int n = 1; n <= 17; ++n) {
+        prefix = prefix * 10 + (digits[n-1] - '0');
+        for (int alt = 0; alt < 2; ++alt) {
+            unsigned long long rounded = prefix + ((digits[n] >= '5') ^ alt);
+            int len = snprintf(candidate, sizeof candidate, "%llue%d", rounded, exp + 1 - n);
+            if (len < 0 || len >= (int)sizeof candidate) return rf_exit(1);
+            if (strtod(candidate, NULL) != x) continue;
+            int size = (int)(strchr(candidate, 'e') - candidate);
+            int power = exp + size - n;
+            while (size > 1 && candidate[size - 1] == '0') --size;
+            // Debug uses fixed notation in [1e-4, 1e16), keeping a
+            // fractional digit even for exact integers. 32 bytes suffice.
+            if (power < -4 || power >= 16) {
+                *out++ = candidate[0];
+                if (size > 1) {
+                    *out++ = '.';
+                    memcpy(out, candidate + 1, size - 1);
+                    out += size - 1;
+                }
+                int left = (int)(start + 32 - out);
+                int written = snprintf(out, left, "e%d", power);
+                if (written < 0 || written >= left) return rf_exit(1);
+            } else {
+                for (int i = 0; i <= power || i == 0; ++i)
+                    *out++ = power >= 0 && i < size ? candidate[i] : '0';
+                *out++ = '.';
+                for (int i = power + 1; i < size || i == power + 1; ++i)
+                    *out++ = i >= 0 && i < size ? candidate[i] : '0';
+                *out = 0;
+            }
+            return storage;
+        }
+    }
+    return rf_exit(1);
+}
+#endif
 int64_t rf_report_panic(int64_t line) {
 #ifdef RF_WIN
     // Terminal diagnostic. Preserve the hosted LF on redirected stderr.

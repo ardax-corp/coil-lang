@@ -369,7 +369,13 @@ fn emit_body(
                     src,
                 } => {
                     let x = read!(src);
-                    (dest, b.ins().ineg(x))
+                    if words.is_some() && f.types[src.index()] == native_mir::MirTy::F64 {
+                        let n = b.ins().bitcast(cranelift_codegen::ir::types::F64, MemFlagsData::new(), x);
+                        let neg = b.ins().fneg(n);
+                        (dest, b.ins().bitcast(I64, MemFlagsData::new(), neg))
+                    } else {
+                        (dest, b.ins().ineg(x))
+                    }
                 }
                 MirInst::Bin {
                     dest, op, lhs, rhs, ..

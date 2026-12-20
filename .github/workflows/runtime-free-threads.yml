@@ -1,14 +1,14 @@
 name: Runtime-free thread experiment
 on:
   pull_request:
-    branches: [codex/runtime-free-caller]
+    branches: [codex/runtime-free-keys]
 
 permissions:
   contents: read
 
 jobs:
   native:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-keys'
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-control'
     strategy:
       fail-fast: false
       matrix:
@@ -96,3 +96,8 @@ jobs:
       - name: Check result ownership, key growth and cleanup
         if: runner.os == 'Linux'
         run: python3 -u scripts/runtime_free_keys.py target/release .deps/coil-stdlib/src
+      - name: Check control flow, scalar projections and managed display
+        if: runner.os == 'Linux'
+        run: |
+          ln -s coil-stdlib .deps/stdlib
+          python3 -Bu scripts/runtime_free_control.py target/release .deps

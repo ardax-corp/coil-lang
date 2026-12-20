@@ -1,0 +1,9 @@
+use env::{var, exit};
+use conv::parse_int;
+fn read_number(string name, int fallback) -> int {
+    return match var(name) {
+        Result::Ok(s) => parse_int(s).ok() ?? fallback,
+        Result::Err(_) => fallback,
+    };
+}
+fn main() { exit(read_number("RF_VALUE", 7)); }

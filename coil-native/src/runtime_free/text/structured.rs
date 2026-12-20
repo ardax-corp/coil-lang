@@ -168,12 +168,23 @@ pub(super) fn hint(f: &MirFunc, bodies: &[NativeBody], depth: usize) -> Option<S
                 Call {
                     target, dest_hi, ..
                 } if form != Form::Raw
-                    && (dest_hi.is_none() || matches!(form, Form::ScalarRecord(_))) =>
+                    && (dest_hi.is_none()
+                        || matches!(form, Form::ScalarRecord(_) | Form::Integer)) =>
                 {
                     let Some(callee) = bodies.iter().find(|w| w.entry == Some(*target)) else {
                         break;
                     };
                     if let Some(s) = hint(&callee.mir, bodies, depth - 1) {
+                        // A wide direct return might instead be a tagged string
+                        // or a scalar pair. Only follow the checked error path.
+                        if dest_hi.is_some()
+                            && form == Form::Integer
+                            && (s.form != form
+                                || !matches!(b.term,Some(Terminator::Return {hi:Some(tag),..})
+                                if matches!(f.def_of(tag),Some((_,Const{c:MirConst::I64(1),..})))))
+                        {
+                            break;
+                        }
                         return Some(s.mode(form));
                     }
                     break;
@@ -194,6 +205,7 @@ struct Payload {
 }
 
 pub(super) struct ReturnFrame<'a> {
+    pub(super) block: BlockId,
     pub(super) borrowed: &'a BTreeSet<ValueId>,
     pub(super) owned: &'a mut BTreeSet<ValueId>,
     pub(super) views: &'a mut Views,
@@ -202,6 +214,7 @@ pub(super) struct ReturnFrame<'a> {
 
 #[derive(Default)]
 pub(super) struct State {
+    dom: Option<Dominators>,
     pub(super) converted: BTreeSet<ValueId>,
     values: BTreeMap<ValueId, Payload>,
     remaining: BTreeMap<ValueId, usize>,
@@ -213,6 +226,28 @@ pub(super) struct State {
     succeeded: BTreeMap<ValueId, BlockId>,
 }
 impl State {
+    pub(super) fn for_body(f: &MirFunc) -> Self {
+        // Only a two-word call can require the integer success proof.
+        let dom = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| {
+                matches!(
+                    i,
+                    Call {
+                        dest_hi: Some(_),
+                        ..
+                    }
+                )
+            })
+            .then(|| Dominators::new(f, &f.preds()));
+        Self {
+            dom,
+            ..Self::default()
+        }
+    }
+
     fn consume(&mut self, v: ValueId) -> Option<Payload> {
         let n = self.remaining.get_mut(&v)?;
         *n = n.checked_sub(1)?;
@@ -603,7 +638,14 @@ impl State {
             .is_some_and(|p| p.shape.form == Form::Integer)
     }
     pub(super) fn integer_use(&mut self, id: ValueId, block: BlockId) -> Option<()> {
-        if self.succeeded.get(&id) != Some(&block) || self.consume(id)?.shape.form != Form::Integer
+        // integer_test verified the success successor has just one
+        // predecessor. It must dominate the use (for a phi, its source
+        // edge). The low word is never available on the failed edge.
+        if !self
+            .dom
+            .as_ref()?
+            .dominates(*self.succeeded.get(&id)?, block)
+            || self.consume(id)?.shape.form != Form::Integer
         {
             return None;
         }
@@ -634,6 +676,17 @@ impl State {
         self.failed.insert(id, *not_taken);
         Some(())
     }
+    // Project only the failure payload. The original success type may
+    // differ from the caller's, but every error field must still match.
+    fn failure(&mut self, src: ValueId, block: BlockId) -> Option<Payload> {
+        let mut p = self.consume(src)?;
+        if p.status.is_some() && self.failed.get(&src) != Some(&block) {
+            return None;
+        }
+        p.status = None;
+        p.shape.form = Form::Raw;
+        Some(p)
+    }
     pub(super) fn alias(
         &mut self,
         src: ValueId,
@@ -641,12 +694,7 @@ impl State {
         block: BlockId,
         uses: &[usize],
     ) -> Option<()> {
-        let mut p = self.consume(src)?;
-        if p.status.is_some() && self.failed.get(&src) != Some(&block) {
-            return None;
-        }
-        p.status = None;
-        p.shape.form = Form::Raw;
+        let p = self.failure(src, block)?;
         self.values.insert(dest, p);
         self.remaining.insert(dest, uses[dest.index()]);
         Some(())
@@ -728,6 +776,7 @@ impl State {
         frame: ReturnFrame<'_>,
     ) -> Option<()> {
         let ReturnFrame {
+            block,
             borrowed,
             owned,
             views,
@@ -862,6 +911,12 @@ impl State {
                 let tag = (*hi)?;
                 match *constants.get(&tag)? {
                     0 if types[v.index()] == MirTy::I64 => words.push(*v),
+                    1 if self.integer(*v) && self.failed.get(v) == Some(&block) => {
+                        // Optimized propagation can reuse the low lane instead
+                        // of casting back from the proven error projection.
+                        payload = Some(self.consume(*v)?);
+                        words.push(constant(types, out, 0));
+                    }
                     1 => {
                         let pos = out.iter().rposition(|i| i.dest() == *v)?;
                         let Cast {
@@ -873,7 +928,7 @@ impl State {
                         else {
                             return None;
                         };
-                        payload = Some(self.consume(src)?);
+                        payload = Some(self.failure(src, block)?);
                         words.push(constant(types, out, 0));
                     }
                     _ => return None,

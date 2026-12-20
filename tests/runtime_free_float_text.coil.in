@@ -1,0 +1,9 @@
+use env::exit;
+fn render(float x) -> string { return x.show(); }
+fn main() {
+    if render(1.25) != "1.25" || render(-0.0) != "-0.0" { exit(2); }
+    if render(1.0) != "1.0" || render(-1.5) != "-1.5" { exit(3); }
+    if render(0.0001) != "0.0001" || render(0.00001) != "1e-5" { exit(4); }
+    if render(10000000000000000.0) != "1e16" || render(0.1 + 0.2) != "0.30000000000000004" { exit(5); }
+    exit(0);
+}
