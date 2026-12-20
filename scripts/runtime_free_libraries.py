@@ -85,6 +85,22 @@ def gate(build, std, tls, archive, graphics_std, sdl, vk, sdl_lib, vk_lib):
             for lib, version, path in (("SDL3", "3.4.22", sdl_lib), ("vulkan", "1", vk_lib)):
                 args.extend(["--allow-dload", lib, "--dload-trusted", lib, "--ffi-search-path", path,
                              "--ffi-native", f"name={lib},version={version},path={path}"])
+        if name == "graphics":
+            # The integer address has no unwind contract. The later SDL_free
+            # cannot be assumed to run when the conversion fails.
+            probe = Path("take.coil")
+            probe.write_text('use sdl3::sys::{take_c_string, SDL_GetPrefPath};\n'
+                             'use env::exit;\nfn main() {\n'
+                             '    if take_c_string(0) != "" { exit(3); }\n'
+                             '    if take_c_string(SDL_GetPrefPath("coil", "sample")).len() < 1 { exit(4); }\n'
+                             '}\n')
+            rejected = sp.run([*args, "--runtime-free", probe, "-o", "take-strict"],
+                              env=dict(os.environ, COIL_RT_LIB=str(Path.cwd() / "absent.a")),
+                              capture_output=True, text=True)
+            assert rejected.returncode and "unsupported" in rejected.stderr and (
+                "take_c_string" in rejected.stderr and not Path("take-strict").exists()
+            ), rejected
+            print("Unregistered conditional free rejected before link")
         for strict in (False, True):
             app = Path.cwd() / (name + ("-strict" if strict else "-hosted"))
             link = app.with_suffix(".map")

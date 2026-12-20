@@ -515,6 +515,28 @@ def main():
             b'Info::new' in rejected.stderr or b'unsupported object lifetime' in rejected.stderr
         ), rejected
 
+        # Field owner moves through two different ? encodings. The last
+        # case fails while the earlier successful record is still live.
+        apps = package_process('record_owner', '--allow-env')
+        subprocess.run([*cmd, '--allow-env', '--runtime-free', '-o', probe], env=env, check=True)
+        for arg, status, allocations in [('a', 0, 1), ('π', 2, 1), ('', 5, 1),
+                                         ('x', 9, 1), ('bad', 3, 2)]:
+            for app in apps:
+                assert run(app, [arg]) == (status, b'', b''), (app, arg)
+            for fault in range(4):
+                r = subprocess.run([probe, arg], env={'RF_PARSE_CASE': '1', 'RF_RECORD_EXIT': '1',
+                                   'RF_FAULT': str(fault)}, capture_output=True, timeout=15)
+                expected = 1 if 1 <= fault <= allocations else status
+                assert (r.returncode, r.stdout, r.stderr) == (expected, b'', b''), r
+        original = src.read_bytes()
+        for owner in ('Note', 'Flag', 'Problem'):
+            src.write_bytes(original + f"\nimpl {owner} {{ fn drop() {{ exit(92); }} }}\n".encode())
+            rejected = subprocess.run([*cmd, '--allow-env', '--runtime-free', '-o', trial],
+                                      env={**env, key: str(base / 'must-not-run')},
+                                      capture_output=True)
+            assert rejected.returncode and b'unsupported' in rejected.stderr, rejected
+        print('Matched tagged record ownership and failure cleanup')
+
         outcomes = [('a', 0), ('🍎', 0), ('fail', 4), ('', 5)]
         for app in package_process('record_result', '--allow-env'):
             for arg, status in outcomes:

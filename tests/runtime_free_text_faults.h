@@ -11,7 +11,7 @@
 #endif
 
 static atomic_int attempts, live;
-static int fault;
+static int fault, drained;
 
 __attribute__((constructor)) static void init(void) {
     fault = atoi(getenv("RF_FAULT"));
@@ -63,6 +63,7 @@ static int test_join(pthread_t h, void **v) {
 
 __attribute__((destructor)) static void done(void) {
     assert(!live);
+    if (getenv("RF_RECORD_EXIT")) assert(drained);
 #ifdef RF_SINGLE
     if (getenv("RF_CHANNEL_CASE")) {
         assert(attempts == (fault && fault <= 3 ? fault : 3));
@@ -93,3 +94,15 @@ __attribute__((destructor)) static void done(void) {
     assert(attempts == (fault == 1 ? 2 : fault == 2 || fault == 9 ? 3 : 4));
 #endif
 }
+
+// Observe the adapter's cleanup before libc runs any process destructors.
+// Ordinary programs can also return through main, so require this witness
+// only for the explicit-exit record cases.
+static void test_exit(int code) {
+    if (getenv("RF_RECORD_EXIT")) {
+        assert(live == 0);
+        drained = 1;
+    }
+    exit(code);
+}
+#define exit test_exit
