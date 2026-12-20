@@ -65,9 +65,10 @@ def native_ownership(args, build, sdl_lib, vk_lib):
     env = dict(os.environ, LD_LIBRARY_PATH=f"{sdl_lib}:{vk_lib}", LIBRARY_PATH=str(vk_lib),
                XDG_DATA_HOME=str(Path.cwd() / "π data"))
     env.pop("RF_FAULT", None)
+    env.pop("RF_TEST_DIR", None)
     sp.run(["cc", "-c", TESTS / "support/runtime_free_sdl.c", "-o", "owner.o"], check=True)
     wrap = "--link-arg=-Wl,--wrap=SDL_GetPrefPath,--wrap=SDL_GetBasePath,--wrap=SDL_free,--wrap=exit"
-    common = [*args, wrap, "--link-arg=" + str(Path.cwd() / "owner.o"), src]
+    common = [*args, "--allow-env", wrap, "--link-arg=" + str(Path.cwd() / "owner.o"), src]
     env["COIL_RT_LIB"] = str(build / "libcoil.a")
     sp.run([*common, "-o", "owner-host"], env=env, check=True)
     sp.run(["./owner-host"], env=env, check=True, timeout=20)
@@ -88,6 +89,15 @@ def native_ownership(args, build, sdl_lib, vk_lib):
                      capture_output=True, text=True, timeout=20)
         assert (run.returncode, run.stdout, run.stderr) == (
             code, "", f"before exit {code} acquired={count} released={count}\n"), (n, run)
+    # A present override skips the third acquisition, even for an empty value.
+    for value, code in [("", 0), ("a b π", 6)]:
+        for app in ("./owner-host", exe):
+            run = sp.run([app], env=dict(env, RF_TEST_DIR=value, RF_FAULT="0",
+                                       RF_RECORD_EXIT="1", RF_PARSE_CASE="1"),
+                         capture_output=True, text=True, timeout=20)
+            assert (run.returncode, run.stdout) == (code, ""), run
+            if app == exe:
+                assert run.stderr == f"before exit {code} acquired=2 released=2\n", run
     # The same helper has already been specialized for a real owner.
     # A subsequent borrowed argument must still fail before linking.
     src.write_text('use env::exit;\nuse sdl3::sys::{take_c_string, SDL_GetBasePath, SDL_GetPrefPath};\n'

@@ -3650,6 +3650,9 @@ impl<'a> Pool<'a> {
                         // the borrow over a back edge.
                         if (Some(*dest) == replacement
                             || ctor_inputs.contains(dest)
+                            // Borrow the selected helper result at the phi,
+                            // under the existing loop and snapshot checks.
+                            || (self.checked_index && !text_pair && merged_text.contains(dest))
                             || (disposing && direct_returns.values().any(|v| v == dest))
                             || uses[dest.index()] > 1)
                             && returned == Kind::Owned

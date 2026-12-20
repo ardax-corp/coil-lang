@@ -1,4 +1,4 @@
-use env::exit;
+use env::{exit, var};
 use sdl3::app::Sdl;
 use sdl3::sys::take_c_string;
 fn main() {
@@ -6,6 +6,7 @@ fn main() {
     if take_c_string(0) != "" { exit(3); }
     if Sdl::pref_path("coil", "sample").len() < 1 { exit(4); }
     if Sdl::pref_path("coil", "sample") != "" { exit(5); }
-    if Sdl::pref_path("coil", "sample") != "" { exit(6); }
+    let selected = var("RF_TEST_DIR").ok() ?? Sdl::pref_path("coil", "sample");
+    if selected != "" { exit(6); }
     exit(0);
 }

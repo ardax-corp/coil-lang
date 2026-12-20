@@ -36,7 +36,9 @@ void __wrap_SDL_free(void *p) {
 
 static void check(int code) {
     assert(!pending && released == acquired);
-    if (!code) assert(borrow && calls == 3 && released == 2);
+    if (!code || code == 6) {
+        assert(borrow && calls == (getenv("RF_TEST_DIR") ? 2 : 3) && released == 2);
+    }
 }
 _Noreturn void __wrap_exit(int code) {
     check(code);
