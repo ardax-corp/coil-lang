@@ -1,14 +1,14 @@
 name: Runtime-free thread experiment
 on:
   pull_request:
-    branches: [codex/runtime-free-threads]
+    branches: [codex/runtime-free-handles]
 
 permissions:
   contents: read
 
 jobs:
   native:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-handles'
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-cli'
     strategy:
       fail-fast: false
       matrix:
@@ -37,8 +37,17 @@ jobs:
           repository: ardax-corp/coil-stdlib
           ref: 859519b750b0a81ce538e3a88aac4e2e55cda7bd
           path: .deps/coil-stdlib
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: ardax-corp/spool
+          ref: 3b19c4041f6878cba18a96b9eea3d4ea518e594e
+          sparse-checkout: src/version.coil
+          sparse-checkout-cone-mode: false
+          path: .deps/spool
       - uses: dtolnay/rust-toolchain@stable
         with:
+          components: llvm-tools-preview
           toolchain: ${{ runner.os == 'Windows' && 'stable-x86_64-pc-windows-gnu' || 'stable' }}
       - name: Package, audit and run on host
         shell: bash
@@ -48,5 +57,6 @@ jobs:
           set -eu
           rustc -vV | tr -d '\r' | grep -Fx "host: $EXPECTED_HOST"
           if [[ "$RUNNER_OS" == Windows ]]; then export CC=gcc; fi
-          cargo build --release --locked -p coil
+          cargo build --release --locked -p coil -p coil-rt
           python3 scripts/runtime_free_smoke.py target/release .deps/coil-stdlib/src
+          python3 scripts/runtime_free_cli.py target/release .deps/coil-stdlib/src .deps/spool/src

@@ -97,6 +97,9 @@ pub(super) fn package(
         cmd.args(["-std=c11", "-O2", platform]);
         if !literals.is_empty() {
             cmd.arg("-DRF_TEXT");
+            if platform == "-DRF_WIN" {
+                cmd.arg("-municode");
+            }
         }
         if matches!(link.strip, StripSymbols::All) {
             cmd.arg(if target.os == crate::target::Os::Macos {

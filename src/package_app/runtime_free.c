@@ -20,6 +20,19 @@ static Worker worker_at(int64_t index);
 
 #ifdef RF_TEXT
 #include <string.h>
+#ifdef RF_WIN
+// Redirected stdout is a byte stream. Avoid CRT text mode and code pages.
+int64_t rf_write(int64_t buf, int64_t n) {
+    HANDLE process = GetCurrentProcess(), out;
+    DWORD written;
+    if (n < 0 || n > MAXDWORD ||
+        !DuplicateHandle(process, GetStdHandle(STD_OUTPUT_HANDLE), process,
+                         &out, 0, FALSE, DUPLICATE_SAME_ACCESS)) return -1;
+    BOOL ok = WriteFile(out, (const void *)(intptr_t)buf, (DWORD)n, &written, NULL);
+    CloseHandle(out);
+    return ok ? (int64_t)written : -1;
+}
+#else
 #include <locale.h>
 #include <wchar.h>
 #include <fcntl.h>
@@ -27,8 +40,7 @@ static Worker worker_at(int64_t index);
 #include <unistd.h>
 
 // Match stream_stdout and alloc_stream. A discarded write may be short.
-int64_t rf_stdout(int64_t unused) {
-    (void)unused;
+int64_t rf_write(int64_t buf, int64_t n) {
     int fd = dup(STDOUT_FILENO);
     if (fd < 0) return -1;
     int flags = fcntl(fd, F_GETFL);
@@ -36,8 +48,11 @@ int64_t rf_stdout(int64_t unused) {
         close(fd);
         return -1;
     }
-    return fd;
+    ssize_t written = write(fd, (const void *)(intptr_t)buf, (size_t)n);
+    close(fd);
+    return written;
 }
+#endif
 
 extern int64_t coil_bootstrap_rf_drop(int64_t);
 static int count;
@@ -138,11 +153,34 @@ int64_t rf_take(int64_t token) {
     return result;
 }
 
-#ifdef RF_TEXT
+#if defined(RF_TEXT) && defined(RF_WIN)
+// CreateProcessW limits the entire command line to 32767 UTF-16 units.
+// At most three UTF-8 bytes per unit. Process lifetime keeps the views
+// valid even if a failed wait leaves a worker running.
+int wmain(int argc, wchar_t **wide) {
+    static char storage[3 * 32768];
+    static char *argv[32768];
+    int used = 0;
+    if ((unsigned)argc > 32768) return 65;
+    for (int i = 0; i < argc; ++i) {
+        argv[i] = storage + used;
+        if (used == sizeof storage) return 65;
+        int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[i], -1,
+                                    argv[i], (int)sizeof storage - used, NULL, NULL);
+        if (!n) return 65;
+        used += n;
+    }
+    count = argc;
+    arguments = argv;
+#elif defined(RF_TEXT)
 int main(int argc, char **argv) {
     // Only UTF-8 argv is in this profile. Reject other byte sequences
     // before exposing them as Coil strings, even through a borrowed view.
+#ifdef __APPLE__
+    if (!setlocale(LC_CTYPE, "en_US.UTF-8")) return 65;
+#else
     if (!setlocale(LC_CTYPE, "C.UTF-8")) return 65;
+#endif
     for (int i = 0; i < argc; ++i) {
         const char *p = argv[i];
         mbstate_t state = {0};

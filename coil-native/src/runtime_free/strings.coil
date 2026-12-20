@@ -1,4 +1,4 @@
-// Private Linux LP64 text operations. Input strings are immutable NUL-free
+// Private 64-bit text operations. Input strings are immutable NUL-free
 // UTF-8 from argv or the literal table. Owned strings include a terminator.
 use prelude::num::{wrapping_add, wrapping_sub};
 
@@ -8,9 +8,7 @@ extern "c" {
     fn coil_bootstrap_rf_drop(int p) -> int;
     fn strlen(int p) -> int;
     fn memcpy(int dst, int src, int n) -> int;
-    fn rf_stdout(int unused) -> int;
-    fn close(int fd) -> int;
-    fn write(int fd, int buf, int n) -> int;
+    fn rf_write(int buf, int n) -> int;
 }
 
 fn rf_drop(int p) -> int {
@@ -43,11 +41,7 @@ fn rf_output(int s, int owned) -> int {
         coil_bootstrap_rf_drop(s);
     }
     if buf != 0 {
-        let fd = rf_stdout(0);
-        if fd >= 0 {
-            write(fd, buf, n);
-            close(fd);
-        }
+        rf_write(buf, n);
         coil_bootstrap_system_free(buf, size);
     }
     return 0;

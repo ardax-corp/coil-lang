@@ -1,4 +1,4 @@
-# Experimental scalar thread package
+# Experimental runtime-free thread package
 
 From a checkout with the standard library available, use a native Linux
 x86-64 GNU toolchain and run the following commands.
@@ -88,13 +88,15 @@ the signed extremes and 0x100000103. Its low DWORD is the Windows
 STILL_ACTIVE value. The Win32 callback stores the result separately and
 returns zero. DEF must produce YYY and rotated EFD must produce NNN.
 
-## Linux CLI text subset
+## Native CLI text subset
 
-On x86-64 GNU Linux, a second closed profile accepts a match on
-`env::args()` with string workers. Use valid UTF-8 arguments, including
-argv[0]. The adapter requires the glibc C.UTF-8 locale and returns 65
-on invalid input or a missing locale. The hosted path can replace
-invalid bytes. An out-of-bounds argv index exits 1 without a managed
+The same four targets support a second closed profile for a match on
+`env::args()` with string workers. The Unix adapter checks UTF-8 for all
+arguments including argv[0] using C.UTF-8 on GNU Linux and en_US.UTF-8
+on macOS. Windows GNU uses the wide CRT entry and WideCharToMultiByte
+with strict validation. Converted arguments have process lifetime.
+Invalid input or an unavailable locale exits 65. The hosted path can
+replace invalid bytes. An out-of-bounds argv index exits 1 without a managed
 panic. Use an explicit length check. The usual capability grant is
 required for `env::exit`.
 
@@ -112,20 +114,27 @@ last job reference. The compiler checks the match edges, use counts
 and handle flow before linking. Reusing the result, retaining its
 buffer or mixing string and integer jobs is outside this subset.
 
-The private Coil helpers use the existing Unix `system_alloc` and
-`system_free` bodies for strings and output buffers. An allocation
+The private Coil helpers use the existing `system_alloc` and
+`system_free` bodies (Unix libc or Windows process heap) for strings and output buffers. An allocation
 failure in the worker takes the join error arm. A failed output
-allocation skips that discarded write. The adapter duplicates stdout
-and sets nonblocking mode like `stream_stdout`. Each write may be
-short. There is no readiness loop or automatic retry.
+allocation skips that discarded write. Like `stream_stdout`, the adapter duplicates stdout and sets
+nonblocking mode only on Unix. Windows uses WriteFile on the duplicate
+and retains blocking anonymous pipe semantics. The comparison covers
+redirected bytes, excluding interactive console rendering. Each write
+may be short. There is no readiness loop or automatic retry.
 
 ### Reproduce the comparison
 
 Use Spool at `3b19c4041f6878cba18a96b9eea3d4ea518e594e` and the stdlib
 at its lockfile revision `597d093c9d316048b9e3587e828ef391006555b1`.
-Run from the Coil checkout with a GNU C driver and binutils.
+Run from the Coil checkout with a native C driver and the Rust host
+toolchain. On Windows use the GNU host with gcc and objcopy in PATH.
+The test CC driver uses llvm-objcopy on Unix. It renames only the two
+allocation imports in a second object to inject failures. The CLI
+comparison and dependency audits run on the original executable.
 
 ```sh
+rustup component add llvm-tools-preview
 cargo build --locked -p coil -p coil-rt
 python3 scripts/runtime_free_cli.py target/debug ../coil-stdlib/src ../spool/src
 ```
@@ -134,7 +143,10 @@ The CLI imports Spool's version module, passes the version or another
 argument through a real worker, prints the result and uses exit 64 for
 wrong arity. The script compares normal AOT and runtime-free builds in
 an empty environment, checks the executable imports and exercises
-ownership failures with test-only linker wrappers.
+ownership failures with test-only wrappers. Windows uses a 24,000-byte
+argument within the command-line limit and drains its blocking pipe.
+Unix also compares short writes to an undrained pipe with a 96 KiB
+argument.
 
 Full Spool remains outside the profile. Its pinned build uses four
 static initializers, two startup calls and nine TLS imports. Its

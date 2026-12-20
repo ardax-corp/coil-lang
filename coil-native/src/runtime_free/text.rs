@@ -1,4 +1,4 @@
-//! GNU LP64 text profile. Borrow argv and literals for the process lifetime.
+//! Native 64-bit text profile. Borrow argv and literals for the process lifetime.
 //! A join transfers exactly one allocation to its unique success edge.
 use super::*;
 use MirInst::*;
@@ -339,7 +339,7 @@ impl Pool<'_> {
     }
 }
 
-pub(super) fn helpers(module: &mut ObjectModule) -> Result<(), Text> {
+pub(super) fn helpers(module: &mut ObjectModule, windows: bool) -> Result<(), Text> {
     native_mir::start_native_capture();
     let mut p = compiler::Pipeline::new();
     p.grant_libc();
@@ -348,16 +348,25 @@ pub(super) fn helpers(module: &mut ObjectModule) -> Result<(), Text> {
     p.set_keep_fns_in(Some(std::sync::Arc::new(|s: &str| {
         s.ends_with("<input>.coil")
     })));
-    let compiled = p.compile_src(concat!(
-        include_str!("strings.coil"),
-        "\n",
-        include_str!("../../../machine/src/memory/bytes_unix64.coil")
-    ));
+    let (provider, alloc, free) = if windows {
+        (
+            include_str!("../../../machine/src/memory/bytes_windows64.coil"),
+            &["GetProcessHeap", "HeapAlloc"][..],
+            &["GetProcessHeap", "HeapFree"][..],
+        )
+    } else {
+        (
+            include_str!("../../../machine/src/memory/bytes_unix64.coil"),
+            &["malloc"][..],
+            &["free"][..],
+        )
+    };
+    let compiled = p.compile_src(&format!("{}\n{provider}", include_str!("strings.coil")));
     let bodies = native_mir::take_native_capture();
     compiled.map_err(|e| format!("text provider: {e:?}"))?;
     for (name, imports) in [
-        ("system_alloc", &["malloc"][..]),
-        ("system_free", &["free"]),
+        ("system_alloc", alloc),
+        ("system_free", free),
         ("rf_drop", &["strlen", "coil_bootstrap_system_free"]),
         (
             "rf_concat",
@@ -368,9 +377,7 @@ pub(super) fn helpers(module: &mut ObjectModule) -> Result<(), Text> {
             &[
                 "strlen",
                 "memcpy",
-                "rf_stdout",
-                "close",
-                "write",
+                "rf_write",
                 "coil_bootstrap_system_alloc",
                 "coil_bootstrap_system_free",
                 "coil_bootstrap_rf_drop",

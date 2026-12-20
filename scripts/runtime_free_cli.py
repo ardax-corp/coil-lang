@@ -1,4 +1,4 @@
-"""GNU Linux x86-64. Supply the CLI directory, stdlib src and Spool src."""
+"""Native CLI parity and failure checks. Supply the CLI directory, stdlib src and Spool src."""
 import os
 from pathlib import Path
 import subprocess
@@ -10,12 +10,17 @@ from runtime_free_smoke import audit
 
 def main():
     build, stdlib, spool = (Path(p).resolve() for p in sys.argv[1:])
+    windows = os.name == 'nt'
+    ext = '.exe' if windows else ''
+    rust = subprocess.check_output(['rustc', '-vV'], text=True)
+    host = next(line[6:] for line in rust.splitlines() if line.startswith('host: '))
+    key = 'CC_' + host.replace('-', '_')
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
         src = base / 'cli.coil'
         src.write_bytes(Path('tests/runtime_free_cli.coil.in').read_bytes())
-        normal, trial = base / 'normal', base / 'trial'
-        cmd = [build / 'coil', 'package', '--allow-exit', '--no-build-cache',
+        normal, trial = base / ('normal' + ext), base / ('trial' + ext)
+        cmd = [build / ('coil' + ext), 'package', '--allow-exit', '--no-build-cache',
                '--root', stdlib, '--root', spool, src]
         env = dict(os.environ, COIL_RT_LIB=str(build / 'libcoil.a'))
         subprocess.run([*cmd, '-o', normal], env=env, check=True)
@@ -26,11 +31,16 @@ def main():
         for suffix in ['rf_concat', 'rf_drop', 'rf_output', 'system_alloc', 'system_free']:
             assert 'coil_bootstrap_' + suffix in syms, suffix
 
+        if windows:
+            imports = subprocess.check_output(['objdump', '-p', trial], text=True)
+            for name in ['HeapAlloc', 'HeapFree', 'WideCharToMultiByte', 'WriteFile']:
+                assert name in imports, name
+
         def run(app, args):
             result = subprocess.run([app, *args], cwd=base, env={}, capture_output=True, timeout=20)
             return result.returncode, result.stdout, result.stderr
 
-        for args in [[], ['a', 'b'], ['--version'], [''], ['worker'], ['π🍎'], ['x' * 2048]]:
+        for args in [[], ['a', 'b'], ['--version'], [''], ['worker'], ['π🍎'], ['a b"c'], ['x' * 2048]]:
             expected = run(normal, args)
             assert expected[0] == (0 if len(args) == 1 else 64) and not expected[2]
             if args == ['--version']:
@@ -40,10 +50,14 @@ def main():
             else:
                 assert expected[1] == b'usage'
             assert run(trial, args) == expected, str(args)[:40]
-            print('matched', str(args)[:20], expected[0], len(expected[1]))
-        # Compare regular-file writes and a pipe held full until exit.
-        payload = 'x' * 98304
+            print('matched', ascii(args)[:20], expected[0], len(expected[1]))
+        # Windows has a 32767-unit command line and blocking anonymous pipes.
+        # Drain those pipes concurrently. On Unix leave them full until exit.
+        payload = 'x' * (24000 if windows else 98304)
+
         def long_output(app, pipe):
+            if pipe and windows:
+                return subprocess.check_output([app, payload], env={}, cwd=base, timeout=10)
             with tempfile.TemporaryFile() as sink:
                 with subprocess.Popen([app, payload], env={}, cwd=base,
                                       stdout=subprocess.PIPE if pipe else sink) as child:
@@ -56,17 +70,23 @@ def main():
         for pipe in [False, True]:
             expected = long_output(normal, pipe)
             assert full.startswith(expected) and expected
-            assert pipe or expected == full
+            assert (pipe and not windows) or expected == full
             assert long_output(trial, pipe) == expected
-            print('matched', 'undrained pipe' if pipe else 'file', len(expected))
-        assert run(trial, [b'\xff']) == (65, b'', b'')
+            print('matched', 'pipe' if pipe else 'file', len(expected))
+        invalid = '\ud800' if windows else b'\xff'
+        assert run(trial, [invalid]) == (65, b'', b'')
 
-        wrapper = base / 'faults.sh'
-        wrapper.write_text('#!/bin/sh\nexec cc "$@" tests/runtime_free_text_faults.c '
-                           '-Wl,--wrap=malloc,--wrap=free,--wrap=pthread_join\n')
-        wrapper.chmod(0o700)
-        env['CC_x86_64_unknown_linux_gnu'] = str(wrapper)
-        probe = base / 'probe'
+        # Rename two imports in a second, test-only object. No GNU ld
+        # --wrap dependency on Darwin and no POSIX emulation on Windows.
+        wrapper = base / ('faults' + ext)
+        subprocess.run(['rustc', '--edition=2024', 'tests/support/runtime_free_cc.rs',
+                        '-o', wrapper], check=True)
+        sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
+        tools = sysroot / 'lib' / 'rustlib' / host / 'bin'
+        env['RF_OBJCOPY'] = 'objcopy' if windows else str(tools / 'llvm-objcopy')
+        env['RF_HEADER'] = str(Path('tests/runtime_free_text_faults.h').resolve())
+        env[key] = str(wrapper)
+        probe = base / ('probe' + ext)
         subprocess.run([*cmd, '--runtime-free', '-o', probe], env=env, check=True)
         for fault, expected in [(0, b'spool 0.2.0\n'), (1, b'start failed'),
                                 (2, b'join failed'), (3, b'\n'),
@@ -78,8 +98,8 @@ def main():
 
         # A second consumer would observe a freed value. Reject before cc.
         output = 'let _ = write(stdout(), to_bytes(text));'
-        src.write_text(src.read_text().replace(output, output + output))
-        env['CC_x86_64_unknown_linux_gnu'] = str(base / 'must-not-run')
+        src.write_text(src.read_text(encoding='utf-8').replace(output, output + output))
+        env[key] = str(base / 'must-not-run')
         result = subprocess.run([*cmd, '--runtime-free', '-o', base / 'bad'],
                                 capture_output=True, text=True, env=env)
         assert result.returncode != 0 and 'unsupported argument, string or output lifetime' in result.stderr, result.stderr

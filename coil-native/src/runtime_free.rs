@@ -17,9 +17,11 @@ mod bootstrap_bytes {
     pub fn abi(name: &str) -> (&'static [Type], Option<Type>) {
         match name {
             "getchar" => (&[], Some(I32)),
-            "close" | "putchar" => (&[I32], Some(I32)),
-            "rf_stdout"
-            | "malloc"
+            "putchar" => (&[I32], Some(I32)),
+            "GetProcessHeap" => (&[], Some(I64)),
+            "HeapAlloc" => (&[I64, I32, I64], Some(I64)),
+            "HeapFree" => (&[I64, I32, I64], Some(I32)),
+            "malloc"
             | "strlen"
             | "coil_bootstrap_system_alloc"
             | "coil_bootstrap_rf_drop"
@@ -29,7 +31,7 @@ mod bootstrap_bytes {
             | "rf_exit" => (&[I64], Some(I64)),
             "free" => (&[I64], None),
             "memcpy" => (&[I64, I64, I64], Some(I64)),
-            "write" => (&[I32, I64, I64], Some(I64)),
+            "rf_write" => (&[I64, I64], Some(I64)),
             "rf_equal"
             | "coil_bootstrap_rf_output"
             | "coil_bootstrap_rf_concat"
@@ -368,8 +370,15 @@ pub fn object(
         values: vec![],
     };
     if text {
-        if target != "x86_64-unknown-linux-gnu" || !imports.is_empty() {
-            return Err("text requires GNU Linux x86-64 without externs".into());
+        if !matches!(
+            target,
+            "x86_64-unknown-linux-gnu"
+                | "x86_64-apple-darwin"
+                | "aarch64-apple-darwin"
+                | "x86_64-pc-windows-gnu"
+        ) || !imports.is_empty()
+        {
+            return Err("text requires a supported native target without externs".into());
         }
         pool.prepare(&mut main, bodies)
             .ok_or("unsupported argument, string or output lifetime")?;
@@ -382,7 +391,7 @@ pub fn object(
     let mut module = bootstrap_native::module(target);
     let mut symbols = imports.to_vec();
     if text {
-        text::helpers(&mut module)?;
+        text::helpers(&mut module, target == "x86_64-pc-windows-gnu")?;
         symbols.extend([
             "rf_arg",
             "rf_count",
