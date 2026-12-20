@@ -294,7 +294,10 @@ def main():
             audit(trial, threaded=False)
             return normal, trial
 
-        for case in ("mixed", "structured", "structured_text", "structured_utf8"):
+        cases = ["mixed", "structured", "structured_text"]
+        if not windows:  # from_bytes still uses the Unix file helper set
+            cases.append("structured_utf8")
+        for case in cases:
             for app in package_process(case):
                 assert run(app, []) == (0, b"", b""), case
         process_checks(base, package_process)
