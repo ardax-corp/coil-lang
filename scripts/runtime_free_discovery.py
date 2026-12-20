@@ -69,14 +69,13 @@ def gate(base, build, spool, deps, hosted):
 
 
 def check_store(base, build, deps):
-    # Exercise the actual pinned private initializer without compiling or
-    # editing the rest of the parser. The extra method observes private slots.
+    # Exercise the pinned initializer and insertion method without compiling or
+    # editing the rest of the parser. Extra methods observe private slots.
     text = (deps / "toml/src/toml.coil").read_text()
-    fields = text[text.index("class Store {"):text.index("    pub fn add(")]
-    seed = text[text.index("    static fn empty_slots"):text.index("    fn slot_of(")]
+    fields = text[text.index("class Store {"):text.index("    fn slot_of(")]
     template = Path("tests/runtime_free_store.coil.in").read_text()
     src = base / "store.coil"
-    src.write_text(template.replace("// STORE_AND_INITIALIZERS", fields + seed))
+    src.write_text(template.replace("// STORE_AND_INITIALIZERS", fields))
     for strict in (False, True):
         exe = base / ("store-free" if strict else "store-host")
         archive = base / "missing.a" if strict else build / "libcoil.a"
@@ -87,7 +86,7 @@ def check_store(base, build, deps):
         if strict:
             audit(exe, threaded=False)
         subprocess.run([exe], env={}, cwd=base, check=True, timeout=10)
-    print("Pinned TOML store initialization and indexed reads passed")
+    print("Pinned TOML store initialization, nested writes and indexed reads passed")
 
 
 def exercise(launcher, cli, hosted, stdlib, tree):

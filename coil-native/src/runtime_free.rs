@@ -563,7 +563,14 @@ pub fn object(
         for (label, (_, _, body)) in &pool.functions {
             body.verify()?;
             body.verify_dominance()?;
-            let sig = crate::impl_signature(&module, body, false);
+            let mut sig = crate::impl_signature(&module, body, false);
+            // Local strict calls carry float bits in word registers, as do
+            // their scalar-vector lanes. Never change native extern signatures.
+            for param in &mut sig.params {
+                if param.value_type == cranelift_codegen::ir::types::F64 {
+                    param.value_type = I64;
+                }
+            }
             let id = module
                 .declare_function(
                     &format!("coil_bootstrap_rf_fn_{label}"),

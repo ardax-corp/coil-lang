@@ -383,6 +383,13 @@ int64_t rf_byte(int64_t ptr, int64_t length, int64_t index) {
     return ((const uint8_t *)(intptr_t)ptr)[index];
 }
 int64_t rf_length(int64_t ptr) { return *(const uint64_t *)(intptr_t)ptr; }
+// Only scalar slots of compiler-checked exclusive stack records.
+int64_t rf_set_lane(int64_t ptr, int64_t index, int64_t value) {
+    uint64_t *data = (uint64_t *)(intptr_t)ptr;
+    if ((uint64_t)index >= data[0] || data[1] != 1) abort();
+    data[2 + index] = (uint64_t)value;
+    return 0;
+}
 int64_t rf_lane(int64_t ptr, int64_t index, int64_t lane) {
     const uint64_t *data = (const uint64_t *)(intptr_t)ptr;
     if ((uint64_t)index >= data[0]) rf_exit(1);

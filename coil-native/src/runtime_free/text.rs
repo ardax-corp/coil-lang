@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 pub(super) enum Kind {
     Word,
     ScalarPair,
+    Float,
     Text,
     TextLen(i64),
     Table,
@@ -798,7 +799,7 @@ impl<'a> Pool<'a> {
                 (Kind::Text, MirTy::HeapRef) => {
                     borrowed.insert(v);
                 }
-                (Kind::Word, MirTy::I64 | MirTy::Bool) => (),
+                (Kind::Word, MirTy::I64 | MirTy::Bool) | (Kind::Float, MirTy::F64) => (),
                 _ => return None,
             }
         }
@@ -1709,6 +1710,9 @@ impl<'a> Pool<'a> {
                             !self.shapes.contains_key(k) && !bodies.iter().any(|b| b.entry == Some(Label(*k)))
                         })?;
                         self.shapes.insert(key, shape);
+                        // nested() consumed each fresh child exactly once. Only
+                        // this stack frame can lend the new parent's places.
+                        exclusive.insert(parent);
                         objects.insert(parent, (key, uses[parent.index()].checked_sub(count)?));
                         body = &rest[count + 1..];
                         continue;
@@ -2711,20 +2715,67 @@ impl<'a> Pool<'a> {
                             args: args.clone(),
                         });
                     }
-                    Cow { src, field: Some(index), .. }
-                        if objects.get(src).is_some_and(|(key, _)| {
-                            matches!(self.shapes.get(key).and_then(|s| s.get(*index as usize)), Some(managed::Field::Nested(_)))
-                        }) =>
-                    {
-                        self.failure.push_str(" on borrowed nested record");
-                        return None;
+                    HeapFieldStore { object, value, index, dest, scalar:true, owned:None }
+                        if exclusive.contains(object) => {
+                        let (key, left) = objects.get_mut(object)?;
+                        if !matches!(self.shapes.get(key)?.get(*index as usize)?, managed::Field::Scalar(_))
+                            || f.types[value.index()] != MirTy::I64 || uses[dest.index()] != 0 {
+                            return None;
+                        }
+                        *left = left.checked_sub(1)?;
+                        let at = constant(&mut f.types, out, *index as i64);
+                        out.push(direct(*dest, "rf_set_lane", &[*object, at, *value]));
                     }
-                    Cow {
-                        src,
-                        dest,
-                        unique: true,
-                        field: Some(index),
-                    } if exclusive.contains(src) => {
+                    Cow { src, dest, unique:true, field: Some(index) } if exclusive.contains(src) => {
+                        let (key, left) = objects.get_mut(src)?;
+                        let shape = self.shapes.get(key)?;
+                        let field = shape.get(*index as usize)?;
+                        if !matches!(field, managed::Field::Empty) {
+                            let [GcBarrier{object:raw,dest:unused,kind:MirGcKind::Safepoint},
+                                ProductLoad{object,slot,dest:place},tail @ ..] = rest else { return None };
+                            if raw != dest || object != src || *slot as usize != *index as usize ||
+                                uses[dest.index()] != 1 || uses[unused.index()] != 0 || uses[place.index()] != 1 {
+                                return None;
+                            }
+                            *left = left.checked_sub(2)?;
+                            let at = constant(&mut f.types,out,*slot as i64);
+                            let lane = constant(&mut f.types,out,-1);
+                            out.push(direct(*place,"rf_lane",&[*src,at,lane]));
+                            let mut remaining = tail;
+                            while let Some((i @ (Const{..}|String{..}), next)) = remaining.split_first() {
+                                if !matches!(field, managed::Field::Nested(_)) {
+                                    if !matches!(i,Const{..}) { return None; }
+                                    out.push(i.clone());
+                                }
+                                remaining=next;
+                            }
+                            match field {
+                                managed::Field::Nested(child) => {
+                                    // One direct receiver use. No other call, mutation
+                                    // or escaping alias between projection and transfer.
+                                    if !matches!(remaining.first(),Some(Call{args,..}) if args.first()==Some(place)) {
+                                        return None;
+                                    }
+                                    objects.insert(*place,(*child,1));
+                                    exclusive.insert(*place);
+                                    body=tail;
+                                }
+                                managed::Field::Data(layout,_) if !shape.iter().any(|f| matches!(f,managed::Field::Nested(_))) => {
+                                    let [ArrayPush{dest:pushed,array,value,owned:None},
+                                        GcBarrier{object:result,dest:last,kind:MirGcKind::Safepoint},next @ ..] = remaining else {return None};
+                                    if place!=array || result!=pushed || uses[pushed.index()]!=1 || uses[last.index()]!=0
+                                        || !owned.is_empty() || !matches!((layout,f.types[value.index()]),
+                                            (Kind::Packed, MirTy::Bool | MirTy::I64) | (Kind::Words, MirTy::I64 | MirTy::F64)) {
+                                        return None;
+                                    }
+                                    let flag=constant(&mut f.types,out,i64::from(*layout==Kind::Packed));
+                                    out.push(direct(*pushed,"coil_bootstrap_rf_append",&[*place,*place,*value,flag]));
+                                    body=next;
+                                }
+                                _ => return None,
+                            }
+                            continue;
+                        }
                         // The array belongs to the unique receiver. The old field
                         // is never observed as an independent, mutable alias.
                         let [
@@ -2828,8 +2879,11 @@ impl<'a> Pool<'a> {
                             }
                             (managed::Field::Scalar(_), MirTy::I64 | MirTy::Bool) => (),
                             (managed::Field::Data(layout, _), MirTy::HeapRef)
-                                if uses[dest.index()] == 1 && matches!(rest.iter().find(|i| !matches!(i,Const{..})),
-                                    Some(ArrayLen{array,..} | Index{array,..}) if array == dest) =>
+                                if uses[dest.index()] == 1 && (
+                                    matches!(rest.iter().find(|i| !matches!(i,Const{..}|ProductLoad{..})),
+                                        Some(ArrayLen{array,..} | Index{array,..}) if array == dest)
+                                    || *layout == Kind::Packed && matches!(rest.first(),
+                                        Some(Cow{src,unique:false,field:None,..}) if src==dest)) =>
                             {
                                 match layout {
                                     Kind::Words => scalars.insert(*dest),
@@ -2969,6 +3023,8 @@ impl<'a> Pool<'a> {
                                 Kind::Text
                             } else if matches!(f.types[v.index()], MirTy::I64 | MirTy::Bool) {
                                 Kind::Word
+                            } else if f.types[v.index()] == MirTy::F64 {
+                                Kind::Float
                             } else {
                                 return None;
                             });

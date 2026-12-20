@@ -1,5 +1,8 @@
 use env::exit;
 // STORE_AND_INITIALIZERS
+    pub fn filled() -> bool {
+        return self.tags[0] == 6 && self.ints[1] == 4 && self.flags[1] && self.floats[1] == 1.5 && self.strs.len() == 2 && self.keys.len() == 2;
+    }
     pub fn at(int i) -> int { return self.slots[i]; }
 }
 class Frame {
@@ -7,12 +10,21 @@ class Frame {
     pub start: int,
     pub store: Store,
 }
+impl Frame {
+    pub fn fill() -> int {
+        self.start = self.store.add(6, false, 1, 0.0, "", "");
+        if self.start != 0 { return -1; }
+        return self.store.add(2, true, 4, 1.5, "word", "key");
+    }
+}
 fn read(Frame f) -> int {
     if f.store.at(0) != -1 { return 0; }
+    if !f.store.filled() { return -3; }
     return f.bytes.len();
 }
 fn decode(Vec<byte> bytes) -> int {
     let p = new Frame(bytes, 0, Store::new());
+    if p.fill() != 1 { return -2; }
     return read(p);
 }
 fn main() {
@@ -22,4 +34,5 @@ fn main() {
     let v: Vec<byte> = Vec::new();
     v.push(42 as byte);
     if decode(v) != 1 || v[0] != (42 as byte) { exit(3); }
+    exit(0);
 }
