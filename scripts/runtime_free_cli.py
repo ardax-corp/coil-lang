@@ -294,12 +294,27 @@ def main():
             audit(trial, threaded=False)
             return normal, trial
 
-        cases = ["mixed", "structured", "structured_text"]
+        cases = ["mixed", "structured", "structured_text", "rows_result", "scalar_record", "word_record"]
         if not windows:  # from_bytes still uses the Unix file helper set
             cases.append("structured_utf8")
         for case in cases:
             for app in package_process(case):
                 assert run(app, []) == (0, b"", b""), case
+        if not windows:
+            folder = base / "π folder"
+            folder.mkdir()
+            file = folder / "file"
+            file.touch()
+            loop = folder / "loop"
+            loop.symlink_to(loop)
+            for app in package_process("dir_result", "--allow-env", "--allow-read", "--allow-write"):
+                child = folder / app.name / "child"
+                for path, expected in ((child, 0), (child, 0), (file, 0),
+                                       (file / "child", 1), (loop, 1), ("", 0)):
+                    result = subprocess.run([app], env=dict(os.environ, RF_DIR=str(path)),
+                                            timeout=10, capture_output=True)
+                    assert (result.returncode, result.stdout, result.stderr) == (expected, b"", b""), path
+                assert child.is_dir()
         process_checks(base, package_process)
 
         if not windows:

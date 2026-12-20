@@ -168,7 +168,7 @@ impl Registry {
         Some(())
     }
 
-    pub(super) fn lower(&self, f: &mut MirFunc) -> Option<bool> {
+    pub(super) fn lower(&self, f: &mut MirFunc, scalar_result: bool) -> Option<bool> {
         let mut owners = BTreeMap::new();
         for b in &f.blocks {
             for (n, i) in b.insts.iter().enumerate() {
@@ -183,6 +183,11 @@ impl Registry {
                     ..
                 } = i
                 {
+                    // A returned scalar record has no destructor. Leave its
+                    // exact constructor and return edge for the result verifier.
+                    if scalar_result && !self.has_drop(*type_id) {
+                        continue;
+                    }
                     let [
                         GcBarrier {
                             object,
@@ -237,6 +242,7 @@ impl Registry {
                     HeapFieldStore { value, .. },
                     tail @ ..,
                 ] = seq
+                    && owners.contains_key(dest)
                 {
                     if !live.insert(*dest) {
                         return None;

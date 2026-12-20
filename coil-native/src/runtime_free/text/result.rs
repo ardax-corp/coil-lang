@@ -821,3 +821,60 @@ pub(super) fn projects_ok(bodies: &[NativeBody], target: Label) -> Option<()> {
         && returns(no, *none))
     .then_some(())
 }
+
+// Verify the complete conversion from a tagged boolean Result to Option.
+// In particular the error edge may only discard the unobserved payload.
+pub(super) fn projects_bool(bodies: &[NativeBody], target: Label) -> Option<()> {
+    let f = &bodies.iter().find(|b| b.entry == Some(target))?.mir;
+    let ([value, tag], [entry, yes, no]) = (f.params.as_slice(), f.blocks.as_slice()) else {
+        return None;
+    };
+    let [
+        Const {
+            dest: z,
+            c: MirConst::I64(0),
+        },
+        Cmp {
+            dest: test,
+            op: MirCmpOp::Eq,
+            ty: MirTy::I64,
+            lhs,
+            rhs,
+        },
+    ] = entry.insts.as_slice()
+    else {
+        return None;
+    };
+    let [
+        Cast {
+            src,
+            dest: v,
+            kind: MirCastKind::Word,
+            to: MirTy::Bool,
+        },
+        Const {
+            dest: one,
+            c: MirConst::I64(1),
+        },
+    ] = yes.insts.as_slice()
+    else {
+        return None;
+    };
+    let [
+        Const {
+            dest: absent,
+            c: MirConst::Bool(false),
+        },
+        Const {
+            dest: zero,
+            c: MirConst::I64(0),
+        },
+    ] = no.insts.as_slice()
+    else {
+        return None;
+    };
+    let pair = |b: &MirBlock, x, y| matches!(&b.term,Some(Terminator::Return{lo:Some(a),hi:Some(b),more}) if (*a,*b)==(x,y)&&more.is_empty());
+    (f.cleanup.is_none() && f.entry==entry.id && (lhs,rhs,src)==(tag,z,value)
+     && matches!(entry.term,Some(Terminator::Br{cond,taken,not_taken}) if cond==*test && taken==yes.id && not_taken==no.id)
+     && pair(yes,*v,*one)&&pair(no,*absent,*zero)).then_some(())
+}

@@ -1,0 +1,22 @@
+use env::exit;
+use string::{from_bytes, to_bytes};
+// PARSER
+    pub fn read() -> int {
+        let keys: Vec<string> = Vec::new();
+        let count = match self.parse_keys(keys) {
+            Result::Ok(_) => 3,
+            Result::Err(_) => 1,
+        };
+        if keys.len() != count || keys[0] != "first" { return -1; }
+        if count == 3 && (keys[1] != "π" || keys[2] != "third") { return -2; }
+        return count;
+    }
+}
+fn check(Vec<byte> data) -> int {
+    let p = new Parser(data, 0, 1, 1, Store::new(), -1, -1);
+    return p.read();
+}
+fn main() {
+    if check(to_bytes("first.'π'.third")) != 3 || check(to_bytes("first.")) != 1 { exit(9); }
+    exit(0);
+}

@@ -77,6 +77,9 @@ pub(super) struct Pool<'a> {
     folded: BTreeMap<u32, Vec<(usize, i64)>>,
     signatures: BTreeMap<Text, MirExternSig>,
     pub returns: bootstrap_native::Returns,
+    // Parameter positions proved to append owned strings, through a
+    // caller-owned place. Cached calls must satisfy the same preconditions.
+    row_writers: BTreeMap<u32, Vec<usize>>,
     pub functions: BTreeMap<u32, (Vec<Kind>, Kind, MirFunc)>,
     pub failure: Text,
 }
@@ -139,6 +142,9 @@ impl<'a> Pool<'a> {
             shapes: BTreeMap::new(),
             active: BTreeSet::new(),
             folded: BTreeMap::new(),
+            // Parameter positions proved to append owned strings, through a
+    // caller-owned place. Cached calls must satisfy the same preconditions.
+    row_writers: BTreeMap::new(),
             functions: BTreeMap::new(),
             signatures: BTreeMap::new(),
             returns: BTreeMap::new(),
@@ -250,7 +256,7 @@ impl<'a> Pool<'a> {
                 Kind::IoStatus
             }
         } else {
-            self.prepare(&mut f, bodies, &params, true)?
+            self.prepare(&mut f, bodies, &params, Some(target))?
         };
         self.failure = format!(
             "{}: unsupported native instruction after ownership lowering",
@@ -332,8 +338,9 @@ impl<'a> Pool<'a> {
         f: &mut MirFunc,
         bodies: &[NativeBody],
         params: &[Kind],
-        helper: bool,
+        label: Option<Label>,
     ) -> Option<Kind> {
+        let helper = label.is_some();
         if f.cleanup.is_some()
             || f.params.len() != params.len()
             || (f.ret_hi_ty.is_some()
@@ -386,7 +393,13 @@ impl<'a> Pool<'a> {
         let mut scalar_fields = BTreeSet::new();
         let mut text_fields = BTreeSet::new();
         let mut message_fields = BTreeSet::new();
-        self.owns |= self.startup.registry.lower(f)?;
+        self.owns |= self.startup.registry.lower(
+            f,
+            matches!(
+                shape.map(|s| s.form),
+                Some(structured::Form::ScalarRecord(_))
+            ),
+        )?;
         let mut result = None;
         let mut streams = BTreeSet::new();
         let mut tables = BTreeSet::new();
@@ -690,6 +703,9 @@ impl<'a> Pool<'a> {
         let mut unique = BTreeSet::new();
         let mut check_vectors = vec![];
         let mut local = LocalRows::default();
+        let mut vacant = BTreeMap::new();
+        let mut transferable = BTreeMap::new();
+        let mut borrowed_writes = BTreeSet::new();
         local.escape.extend(f.params.iter().copied());
         let mut check_text = vec![];
         let merged_text: BTreeSet<_> = f
@@ -796,6 +812,7 @@ impl<'a> Pool<'a> {
                     packed.insert(v);
                 }
                 (Kind::Vector, MirTy::HeapRef) => {
+                    local.escape.remove(&v);
                     arrays.insert(v);
                 }
                 (Kind::Table, MirTy::HeapRef) => {
@@ -1261,6 +1278,36 @@ impl<'a> Pool<'a> {
                     f.name,
                     format!("{i:?}").split_whitespace().next()?
                 );
+                if matches!(i, Cmp { ty: MirTy::I64, .. } | Bin { ty: MirTy::I64, .. }) {
+                    for v in i.operands() {
+                        if payloads.integer(v) {
+                            payloads.integer_use(v, b.id)?;
+                        }
+                    }
+                }
+                // A linear successful text may move into the immediately
+                // following append. The normal append path arms its own
+                // watch before growing or allocating an ownership link.
+                if let HostInvoke {
+                    args,
+                    dest,
+                    dest_hi: None,
+                    ..
+                } = i
+                    && host(i, "string_keep")
+                    && let [text] = args.as_slice()
+                    && let Some(&(next, slot)) = transferable.get(text)
+                    && next == b.id
+                    && body.len() == old.len()
+                    && uses[dest.index()] == 1
+                    && owned.is_empty()
+                    && matches!(rest.first(),Some(ArrayPush{value,..}) if value==dest)
+                {
+                    out.push(direct(*dest, "coil_bootstrap_rf_move_text", &[slot]));
+                    owned.insert(*dest);
+                    body = rest;
+                    continue;
+                }
                 // A replacement at the same static call site invalidates its
                 // previous borrows. No escapes, back edges or stores.
                 if i.operands().iter().any(|v| slices.contains(v)) {
@@ -1293,22 +1340,44 @@ impl<'a> Pool<'a> {
                     }
                 }
                 match i {
-                    Bin{op:MirBinOp::Xor,ty:MirTy::NicheRes,lhs,rhs,dest} if payloads.is_text(*lhs)=>{
+                    Bin{op:MirBinOp::Xor,ty:MirTy::NicheRes,lhs,rhs,dest} if payloads.niche(*lhs)=>{
                         let [Cast{kind:MirCastKind::Word,to:MirTy::HeapRef,src,dest:alias},tail @ ..]=rest else{return None;};
                         if constants.get(rhs)!=Some(&1)||src!=dest||uses[dest.index()]!=1{return None;}
                         payloads.alias(*lhs,*alias,b.id,&uses)?;
                         body=tail;
                         continue;
                     }
-                    Cast{kind:MirCastKind::Word,src,dest,to:MirTy::HeapRef} if payloads.is_text(*src)=>{
-                        let text=payloads.success(*src,b.id)?;
+                    Alloc{kind:MirAllocKind::Object{nfields:1,..},..}
+                        if let Some(structured::Form::ScalarRecord(ty))=shape.map(|s|s.form) && rest.len()==3=>{
+                        if payloads.scalar_return(i,rest,&self.startup.registry,&uses,&f.types,b.id)?!=ty{return None;}
+                        break;
+                    }
+                    Cast{kind:MirCastKind::Word,src,dest,to:MirTy::HeapRef} if payloads.is_scalar(*src)=>{
+                        let [ProductLoad{object,slot:0,dest:field},tail @ ..]=rest else{return None;};
+                        if dest!=object || uses[dest.index()]!=1{return None;}
+                        let ty=f.types[field.index()];
+                        let value=payloads.scalar_projection(*src,b.id,ty)?;
+                        if ty==MirTy::Bool{
+                            let zero=constant(&mut f.types,out,0);
+                            out.push(Cmp{dest:*field,op:MirCmpOp::Ne,ty:MirTy::I64,lhs:value,rhs:zero});
+                        }else{out.push(cleanup::copy(*field,value));}
+                        body=tail;
+                        continue;
+                    }
+                    Cast{kind:MirCastKind::Word,src,dest,to:MirTy::HeapRef} if payloads.niche(*src)=>{
+                        let (text,slot)=payloads.success(*src,b.id)?;
+                        if uses[dest.index()]==1 && rest.is_empty()
+                            && let Some(Terminator::Jump{dest:next})=b.term
+                            && preds[next.index()]==1 && next.index()>bid {
+                            transferable.insert(*dest,(next,slot));
+                        }
                         borrowed.insert(*dest);
                         slices.insert(*dest);
                         projections.insert(*dest);
                         out.push(cleanup::copy(*dest,text));
                     }
                     Bin{op:MirBinOp::BitOr,ty:MirTy::NicheRes,dest,..}|Cast{kind:MirCastKind::Word,to:MirTy::NicheRes,dest,..}
-                        if shape.is_some_and(|s|s.form==structured::Form::Text)&&rest.is_empty()&&uses[dest.index()]==1=>{
+                        if shape.is_some_and(|s|matches!(s.form,structured::Form::Text|structured::Form::ScalarRecord(_)))&&rest.is_empty()&&uses[dest.index()]==1=>{
                         out.push(i.clone());
                     }
                     Alloc{..} if shape.is_some_and(|s|s.matching(i))=>{
@@ -1558,6 +1627,24 @@ impl<'a> Pool<'a> {
                         // Only the bool success edge can observe the payload.
                         // Do not fabricate an IoError for a typed error match.
                         let [path] = args.as_slice() else { return None };
+                        let mode = ["fs_exists", "fs_is_file", "fs_is_dir", "fs_is_symlink"]
+                            .iter().position(|name| host(i, name))?;
+                        if matches!(self.abi,crate::CAbi::Win64)||!self.checked_index||!borrowed.contains(path)
+                            ||uses[tag.index()]!=1||uses[dest.index()]!=1{return None;}
+                        let mode=constant(&mut f.types,out,mode as i64);
+                        self.metadata=true;
+                        out.push(direct(*dest,"rf_metadata",&[*path,mode]));
+                        out.push(direct(*tag,"rf_metadata_error",&[*dest]));
+                        if let [Call{target,args:input,dest:v,dest_hi:Some(present),dest_more},tail @ ..]=rest{
+                            if input.as_slice()!=[*dest,*tag]||!dest_more.is_empty()
+                                || f.types[v.index()]!=MirTy::Bool || f.types[present.index()]!=MirTy::I64{return None;}
+                            result::projects_bool(bodies,*target)?;
+                            let one=constant(&mut f.types,out,1);
+                            out.push(Cmp{dest:*v,op:MirCmpOp::Eq,ty:MirTy::I64,lhs:*dest,rhs:one});
+                            out.push(Bin{dest:*present,op:MirBinOp::Xor,ty:MirTy::I64,lhs:*tag,rhs:one});
+                            body=tail;
+                            continue;
+                        }
                         let [
                             Const {
                                 dest: zero,
@@ -1582,25 +1669,7 @@ impl<'a> Pool<'a> {
                         else {
                             return None;
                         };
-                        if matches!(self.abi, crate::CAbi::Win64)
-                            || !self.checked_index
-                            || !borrowed.contains(path)
-                            || (lhs, rhs, cond) != (tag, zero, test)
-                            || uses[tag.index()] != 1
-                            || uses[dest.index()] != 1
-                            || taken == not_taken
-                            || taken.index() <= bid
-                            || preds[taken.index()] != 1
-                        {
-                            return None;
-                        }
-                        self.metadata = true;
-                        let mode = ["fs_exists", "fs_is_file", "fs_is_dir", "fs_is_symlink"]
-                            .iter()
-                            .position(|name| host(i, name))?;
-                        let mode = constant(&mut f.types, out, mode as i64);
-                        out.push(direct(*dest, "rf_metadata", &[*path, mode]));
-                        out.push(direct(*tag, "rf_metadata_error", &[*dest]));
+                        if (lhs,rhs,cond)!=(tag,zero,test)||taken==not_taken||taken.index()<=bid||preds[taken.index()]!=1{return None;}
                         ok_flags.insert(*taken, *dest);
                     }
                     HostInvoke { dest, args, .. } if slicing && host(i, "string_slice_bytes") => {
@@ -1988,6 +2057,7 @@ impl<'a> Pool<'a> {
                         local.edges.push((*v, *array));
                         local.writes.insert(*array);
                         let adopt = owned.remove(value);
+                        if !adopt {borrowed_writes.insert(*array);}
                         independent &= adopt;
                         if adopt {
                             local.managed.insert(*array);
@@ -2273,6 +2343,7 @@ impl<'a> Pool<'a> {
                             _ => return None,
                         };
                         if kind == Kind::Vector {
+                            vacant.insert(*dest,(b.id,out.len()));
                             out.push(Const {dest: *dest, c: MirConst::I64(0)});
                         } else {
                             // An empty mutable argument still needs a caller
@@ -3052,6 +3123,17 @@ impl<'a> Pool<'a> {
                             self.failure.push_str(&callee.name);
                         }
                         let mut indexed = vec![];
+                        // Materialize a writable place only for a new empty
+                        // vector whose first use is this unaliased argument.
+                        let mut candidates=BTreeMap::new();
+                        for (j,a) in args.iter().enumerate(){
+                            if let Some((block,pos))=vacant.remove(a)
+                                && block==b.id && !local.escape.contains(a)
+                                && args.iter().filter(|v|*v==a).count()==1
+                                && out.get(pos+1..)?.iter().all(|i|!i.operands().contains(a)){
+                                candidates.insert(j,pos);
+                            }
+                        }
                         for a in args {
                             if let Some(array) = indexed_calls.remove(a) {
                                 indexed.push(array);
@@ -3066,7 +3148,7 @@ impl<'a> Pool<'a> {
                         let mut consumed = vec![];
                         for v in args {
                             kinds.push(if payloads.contains(v){
-                                payloads.integer_argument(*v,b.id)?;
+                                payloads.integer_use(*v,b.id)?;
                                 Kind::Word
                             }else if let Some((key, left)) = objects.get_mut(v) {
                                 *left = left.checked_sub(1)?;
@@ -3212,6 +3294,20 @@ impl<'a> Pool<'a> {
                             .iter()
                             .any(|k| matches!(k, Kind::Record(_) | Kind::Exclusive(_)));
                         let returned = self.function(*target, kinds, facts, bodies)?;
+                        if let Some(writes)=self.row_writers.get(&target.0){
+                            for j in writes{
+                                self.failure=format!("{} block {bid}: writable text vector needs a fresh caller place", f.name);
+                                let pos=*candidates.get(j)?;
+                                let a=args[*j];
+                                let zero=fresh(&mut f.types);
+                                let slot=views.slot(&mut f.types);
+                                if !matches!(&out[pos],Const{dest,c:MirConst::I64(0)} if *dest==a){return None;}
+                                out[pos]=Const{dest:zero,c:MirConst::I64(0)};
+                                out.push(direct(a,"rf_copy_view",&[slot,zero]));
+                                local.escape.remove(&a);
+                                local.managed.insert(a);
+                            }
+                        }
                         if passes_record && !matches!(returned, Kind::Structured(_) | Kind::Word | Kind::Owned|Kind::Child|Kind::ExitCode) {
                             return None;
                         }
@@ -3534,11 +3630,12 @@ impl<'a> Pool<'a> {
                             *result = raw;
                         }
                         if let Call { args: actual, .. } = &mut call {
-                            for a in actual.iter_mut() {
+                            for (position,a) in actual.iter_mut().enumerate() {
                                 // MIR passes a packed place directly when its
                                 // owner is unique. A preceding Cow already
                                 // detached any value copy from the source.
-                                if unique.contains(a) || packed.contains(a) || scalars.contains(a) {
+                                if self.row_writers.get(&target.0).is_some_and(|w|w.contains(&position))
+                                    || unique.contains(a) || packed.contains(a) || scalars.contains(a) {
                                     let place = fresh(&mut f.types);
                                     out.push(direct(
                                         place,
@@ -3563,7 +3660,7 @@ impl<'a> Pool<'a> {
                         let mut transfers = vec![];
                         if let Kind::Structured(layout)=returned{
                             payloads.receive(layout,&mut call,&mut f.types,&mut transfers,&mut views,&uses)?;
-                            if layout.form==structured::Form::Text{payloads.text_test(*dest,rest,b.term.as_ref()?,&preds)?;}
+                            if payloads.niche(*dest){payloads.niche_test(*dest,rest,b.term.as_ref()?,&preds)?;}
                             if layout.form==structured::Form::Integer{
                                 payloads.integer_test(*dest,rest,b.term.as_ref()?,&preds,&uses,&direct_returns)?;
                             }
@@ -4295,6 +4392,21 @@ impl<'a> Pool<'a> {
         if !indexed_calls.is_empty() || !local.closed() {
             self.failure = format!("{}: owned vector element may escape its frame", f.name);
             return None;
+        }
+        let writers: Vec<_> = params
+            .iter()
+            .enumerate()
+            .filter_map(|(j, k)| {
+                (*k == Kind::Vector && local.managed.contains(&f.params[j])).then_some(j)
+            })
+            .collect();
+        if !writers.is_empty() {
+            if !borrowed_writes.is_disjoint(&local.managed)
+                || !matches!(result,Some(Kind::Structured(s)) if s.form==structured::Form::Unit)
+            {
+                return None;
+            }
+            self.row_writers.insert(label?.0, writers);
         }
         if !returned_views.is_disjoint(&local.managed) {
             result = Some(if independent {

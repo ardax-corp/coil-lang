@@ -9,6 +9,7 @@ pub(in crate::runtime_free) enum Form {
     Unit,
     Integer,
     Text,
+    ScalarRecord(MirTy),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::runtime_free) struct Shape {
@@ -22,7 +23,7 @@ impl Shape {
         match self.form {
             Form::Raw => 0,
             Form::Unit => 1,
-            Form::Text | Form::Integer => 2,
+            Form::Text | Form::Integer | Form::ScalarRecord(_) => 2,
         }
     }
     fn text(self, i: usize) -> bool {
@@ -81,7 +82,41 @@ pub(super) fn hint(f: &MirFunc, bodies: &[NativeBody], depth: usize) -> Option<S
     let form = match (f.ret_ty?, f.ret_hi_ty) {
         (MirTy::HeapRef, None) => Form::Raw,
         (MirTy::NicheOpt, None) => Form::Unit,
-        (MirTy::NicheRes, None) => Form::Text,
+        (MirTy::NicheRes, None) => {
+            // The success arm may contain a single scalar record. Treat
+            // this only as a hint and validate every constructor below.
+            f.blocks
+                .iter()
+                .find_map(|b| {
+                    let [
+                        ..,
+                        HeapFieldStore {
+                            object,
+                            value,
+                            index: 0,
+                            scalar: true,
+                            ..
+                        },
+                        Cast {
+                            src,
+                            to: MirTy::NicheRes,
+                            kind: MirCastKind::Word,
+                            ..
+                        },
+                    ] = b.insts.as_slice()
+                    else {
+                        return None;
+                    };
+                    let ty = match f.types[value.index()] {
+                        // Only a checked integer success may specialize this
+                        // ambiguous low lane. scalar_return proves its origin.
+                        MirTy::MaybeObj => MirTy::I64,
+                        ty => ty,
+                    };
+                    (object == src).then_some(Form::ScalarRecord(ty))
+                })
+                .unwrap_or(Form::Text)
+        }
         (MirTy::I64, Some(MirTy::I64)) => Form::Integer,
         _ => return None,
     };
@@ -131,10 +166,10 @@ pub(super) fn hint(f: &MirFunc, bodies: &[NativeBody], depth: usize) -> Option<S
                     }
                 }
                 Call {
-                    target,
-                    dest_hi: None,
-                    ..
-                } if form != Form::Raw => {
+                    target, dest_hi, ..
+                } if form != Form::Raw
+                    && (dest_hi.is_none() || matches!(form, Form::ScalarRecord(_))) =>
+                {
                     let Some(callee) = bodies.iter().find(|w| w.entry == Some(*target)) else {
                         break;
                     };
@@ -174,6 +209,7 @@ pub(super) struct State {
     failed: BTreeMap<ValueId, BlockId>,
     // Tag, success value and error lanes travel separately. No pointers are tagged.
     texts: BTreeMap<ValueId, (ValueId, ValueId)>,
+    scalars: BTreeMap<ValueId, (ValueId, MirTy)>,
     succeeded: BTreeMap<ValueId, BlockId>,
 }
 impl State {
@@ -330,7 +366,7 @@ impl State {
                 Some(id)
             }
             Form::Integer => Some((*dest_hi)?),
-            Form::Text => {
+            Form::Text | Form::ScalarRecord(_) => {
                 types[id.index()] = MirTy::I64;
                 Some(id)
             }
@@ -340,6 +376,11 @@ impl State {
             Form::Raw => vec![],
             Form::Unit => vec![id],
             Form::Integer => vec![id, (*dest_hi)?],
+            Form::ScalarRecord(ty) => {
+                let value = fresh(types);
+                self.scalars.insert(id, (value, ty));
+                vec![id, value]
+            }
             Form::Text => {
                 let text = fresh(types);
                 let slot = views.watch_slot(types);
@@ -382,7 +423,7 @@ impl State {
         }
         Some(())
     }
-    pub(super) fn text_test(
+    pub(super) fn niche_test(
         &mut self,
         id: ValueId,
         tail: &[MirInst],
@@ -404,15 +445,106 @@ impl State {
         self.succeeded.insert(id, success);
         Some(())
     }
-    pub(super) fn success(&mut self, id: ValueId, block: BlockId) -> Option<ValueId> {
+    pub(super) fn success(&mut self, id: ValueId, block: BlockId) -> Option<(ValueId, ValueId)> {
         if self.succeeded.get(&id) != Some(&block) {
             return None;
         }
         self.consume(id)?;
-        Some(self.texts.get(&id)?.0)
+        self.texts.get(&id).copied()
     }
-    pub(super) fn is_text(&self, id: ValueId) -> bool {
-        self.texts.contains_key(&id)
+    pub(super) fn niche(&self, id: ValueId) -> bool {
+        self.texts.contains_key(&id) || self.scalars.contains_key(&id)
+    }
+    pub(super) fn scalar_projection(
+        &mut self,
+        id: ValueId,
+        block: BlockId,
+        ty: MirTy,
+    ) -> Option<ValueId> {
+        if self.succeeded.get(&id) != Some(&block) {
+            return None;
+        }
+        self.consume(id)?;
+        let &(value, expected) = self.scalars.get(&id)?;
+        (ty == expected).then_some(value)
+    }
+    pub(super) fn is_scalar(&self, id: ValueId) -> bool {
+        self.scalars.contains_key(&id)
+    }
+    pub(super) fn scalar_return(
+        &mut self,
+        inst: &MirInst,
+        tail: &[MirInst],
+        registry: &Registry,
+        uses: &[usize],
+        types: &[MirTy],
+        block: BlockId,
+    ) -> Option<MirTy> {
+        let Alloc {
+            dest: raw,
+            kind:
+                MirAllocKind::Object {
+                    nfields: 1,
+                    type_id,
+                },
+            elems,
+            kinds,
+        } = inst
+        else {
+            return None;
+        };
+        let [
+            GcBarrier {
+                object,
+                dest: id,
+                kind: MirGcKind::Safepoint,
+            },
+            HeapFieldStore {
+                object: record,
+                value,
+                index: 0,
+                scalar: true,
+                owned: None,
+                dest,
+            },
+            Cast {
+                src,
+                kind: MirCastKind::Word,
+                to: MirTy::NicheRes,
+                dest: result,
+            },
+        ] = tail
+        else {
+            return None;
+        };
+        let ty = match types[value.index()] {
+            MirTy::MaybeObj => {
+                self.integer_use(*value, block)?;
+                MirTy::I64
+            }
+            MirTy::I64 if self.integer(*value) => {
+                self.integer_use(*value, block)?;
+                MirTy::I64
+            }
+            ty => ty,
+        };
+        if registry.has_drop(*type_id)
+            || common::is_record_type_id(*type_id)
+            || !elems.is_empty()
+            || *kinds != common::pack_word_kinds([common::WORD_SCALAR])
+            || object != raw
+            || id != record
+            || id != src
+            || uses[raw.index()] != 1
+            || uses[id.index()] != 2
+            || uses[dest.index()] != 0
+            || uses[result.index()] != 1
+            || !matches!(ty, MirTy::I64 | MirTy::Bool)
+        {
+            return None;
+        }
+        self.scalars.insert(*result, (*value, ty));
+        Some(ty)
     }
     // A two-word Result carries the integer on success and a pointer
     // on failure. Require a test of this exact returned tag before
@@ -467,7 +599,12 @@ impl State {
         self.failed.insert(id, *not_taken);
         Some(())
     }
-    pub(super) fn integer_argument(&mut self, id: ValueId, block: BlockId) -> Option<()> {
+    pub(super) fn integer(&self, id: ValueId) -> bool {
+        self.values
+            .get(&id)
+            .is_some_and(|p| p.shape.form == Form::Integer)
+    }
+    pub(super) fn integer_use(&mut self, id: ValueId, block: BlockId) -> Option<()> {
         if self.succeeded.get(&id) != Some(&block) || self.consume(id)?.shape.form != Form::Integer
         {
             return None;
@@ -640,8 +777,34 @@ impl State {
                     words.push(flag);
                 }
             }
-            Form::Text => {
-                if self.converted.remove(v) {
+            Form::Text | Form::ScalarRecord(_) => {
+                if let Some(&(value, ty)) = self.scalars.get(v) {
+                    if shape.form != Form::ScalarRecord(ty) {
+                        return None;
+                    }
+                    if self.values.contains_key(v) {
+                        let p = self.consume(*v)?;
+                        if p.shape != shape {
+                            return None;
+                        }
+                        words.extend([*v, value]);
+                        payload = Some(p);
+                    } else {
+                        words.push(constant(types, out, 0));
+                        if ty == MirTy::Bool {
+                            let word = fresh(types);
+                            out.push(Cast {
+                                src: value,
+                                dest: word,
+                                kind: MirCastKind::Word,
+                                to: MirTy::I64,
+                            });
+                            words.push(word);
+                        } else {
+                            words.push(value);
+                        }
+                    }
+                } else if self.converted.remove(v) {
                     if !out.is_empty() || !owned.is_empty() {
                         return None;
                     }
@@ -675,7 +838,7 @@ impl State {
                             kind: MirCastKind::Word,
                             to: MirTy::NicheRes,
                             src,
-                        } if dest == *v => {
+                        } if dest == *v && shape.form == Form::Text => {
                             words.push(constant(types, out, 0));
                             if owned.remove(&src) && owned.is_empty() {
                                 words.push(src);

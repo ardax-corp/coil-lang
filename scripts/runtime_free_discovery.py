@@ -77,11 +77,21 @@ def check_store(base, build, deps):
     src = base / "store.coil"
     src.write_text(template.replace("// STORE_AND_INITIALIZERS", fields))
     check_allocations(base, build, deps, src, 24)
-    for name, count in (("structured", 2), ("structured_text", 3), ("structured_utf8", 5)):
+    for name, count in (("structured", 2), ("structured_text", 3), ("structured_utf8", 5),
+                        ("rows_result", 50), ("scalar_record", 2), ("word_record", 2)):
         structured = base / (name + ".coil")
         structured.write_bytes(Path(f"tests/runtime_free_{name}.coil.in").read_bytes())
         check_allocations(base, build, deps, structured, count)
 
+    # An existing backing store is outside the fresh-place proof.
+    populated = base / "populated.coil"
+    rows = (base / "rows_result.coil").read_text()
+    populated.write_text(rows.replace("Vec::new();", 'Vec::new(); keys.push("existing");'))
+    exe = base / "populated"
+    result = subprocess.run([build / "coil", "package", "--allow-exit", "--no-build-cache",
+                             "--root", deps / "stdlib/src", populated, "-o", exe, "--runtime-free"],
+                            env=dict(os.environ, COIL_RT_LIB=str(base / "missing.a")), capture_output=True)
+    assert result.returncode and b"--runtime-free:" in result.stderr and not exe.exists(), result
 
     # Keep the real code point and error paths, including both helper calls.
     def part(start, end):
@@ -95,6 +105,16 @@ def check_store(base, build, deps):
     template = Path("tests/runtime_free_escape.coil.in").read_text()
     escape.write_text(template.replace("// PARSER", parser))
     check_allocations(base, build, deps, escape, 18)
+
+    # Keep the pinned string decoders and dotted key loop together.
+    key_parser = (part("enum TomlError {", "/// A TOML value:") +
+                  fields + "}\n" + part("class Parser {", "impl TomlValue") +
+                  part("impl Parser {", "    fn count_quote(") +
+                  part("    fn is_bare_start(", "    fn starts_with("))
+    keys = base / "keys.coil"
+    template = Path("tests/runtime_free_keys.coil.in").read_text()
+    keys.write_text(template.replace("// PARSER", key_parser))
+    check_allocations(base, build, deps, keys, 22)
 
 
 def check_allocations(base, build, deps, src, count):

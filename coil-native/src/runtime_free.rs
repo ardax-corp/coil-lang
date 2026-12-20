@@ -519,7 +519,7 @@ pub fn object(
     let mut initializer = startup.vector_init.clone();
     if let Some(init) = &mut initializer {
         if text::spawns(init)
-            || pool.prepare(init, bodies, &[], false).is_none()
+            || pool.prepare(init, bodies, &[], None).is_none()
             || pool.owns
             || specialize(init, bodies, &[], true, false).is_none()
         {
@@ -537,7 +537,7 @@ pub fn object(
     }
     pool.checked_index = !text::spawns(&main);
     if text {
-        pool.prepare(&mut main, bodies, &[], false).ok_or_else(|| {
+        pool.prepare(&mut main, bodies, &[], None).ok_or_else(|| {
             format!(
                 "unsupported argument, string or output lifetime in {}",
                 pool.failure
