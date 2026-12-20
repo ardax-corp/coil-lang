@@ -25,9 +25,7 @@ impl Locator<'_> {
 
     /// `path:line:col` of `loc`.
     fn location(&self, loc: common::DebugLoc) -> Option<String> {
-        let (file, line) = self.debug.line_of(loc)?;
-        let path = self.debug.source_files.get(file as usize)?;
-        Some(format!("{path}:{}:{}", line.line, line.column))
+        self.debug.location(loc)
     }
 
     /// The frames of a function `name` at `loc`, innermost first: one per

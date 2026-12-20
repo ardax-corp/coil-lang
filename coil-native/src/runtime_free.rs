@@ -291,7 +291,7 @@ fn specialize<'a>(
                     b.insts.push(direct(*dest, "rf_take", &[*h]));
                 }
                 ExternCall { sig, args, .. } if text => {
-                    if sig.symbol == "rf_exit" {
+                    if matches!(sig.symbol.as_str(), "rf_exit" | "rf_report_index") {
                         if !rest.iter().all(|i| matches!(i, Const { .. })) {
                             return None;
                         }
@@ -376,6 +376,7 @@ fn specialize<'a>(
         }
         match term {
             Terminator::Jump { .. } | Terminator::Br { .. } => (),
+            Terminator::Unreachable if op.exits => (),
             Terminator::Return {
                 lo: Some(v),
                 hi,
@@ -417,6 +418,7 @@ fn check_worker(worker: &MirFunc) -> Result<(), String> {
 
 #[derive(Default)]
 pub struct Startup {
+    pub debug: common::ProgramDebug,
     pub groups: std::collections::BTreeMap<u32, BTreeSet<u32>>,
     pub vector_init: Option<MirFunc>,
     pub empty_vectors: BTreeSet<u32>,
@@ -483,6 +485,7 @@ pub fn object(
         statics::lower(&mut main, &startup.empty_vectors)
             .ok_or("unsupported static vector mutation or element lifetime")?;
     }
+    pool.checked_index = !text::spawns(&main);
     if text {
         pool.prepare(&mut main, bodies, &[], false).ok_or_else(|| {
             format!(

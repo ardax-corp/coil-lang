@@ -57,6 +57,7 @@ pub(super) fn package(
         return Err("native inputs require matching linked declarations".into());
     }
     let mut startup = coil_native::runtime_free::Startup {
+        debug: debug.clone(),
         layouts: program.struct_layouts.clone(),
         ..Default::default()
     };

@@ -126,6 +126,11 @@ int64_t rf_exit(int64_t code) {
     while (top) rf_close_view((intptr_t)top);
     exit((int)code);
 }
+#include <stdio.h>
+int64_t rf_report_index(int64_t line) {
+    fprintf(stderr, "%s\n", (const char *)(intptr_t)line);
+    return rf_exit(1);
+}
 int64_t rf_count(int64_t unused) {
     (void)unused;
     argv_view.length = (size_t)count;

@@ -11,6 +11,14 @@ extern "c" {
     fn rf_write(int buf, int n) -> int;
 }
 
+use mem::raw::load8;
+
+// string_byte_at returns a sentinel. The caller's MIR owns the panic edge.
+fn rf_string_byte(int p, int index) -> int {
+    if index < 0 || index >= strlen(p) { return -1; }
+    return load8(wrapping_add(p, index));
+}
+
 fn rf_drop(int p) -> int {
     return coil_bootstrap_system_free(p, wrapping_add(strlen(p), 1));
 }

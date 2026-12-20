@@ -64,6 +64,10 @@ static int test_join(pthread_t h, void **v) {
 __attribute__((destructor)) static void done(void) {
     assert(!live);
 #ifdef RF_SINGLE
+    if (getenv("RF_INDEX_CASE")) {
+        assert(attempts == 3);
+        return;
+    }
     if (getenv("RF_ROW_CASE")) {
         // Ten strings and ownership records, two blocks, ten writes.
         assert(attempts == (fault && fault <= 22 ? fault : 32));

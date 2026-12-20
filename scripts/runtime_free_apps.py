@@ -88,6 +88,31 @@ def gate(base, build, stdlib, spool, library, host):
         assert result.stdout == (b"" if failure else "界: wide\n".encode()), result
     print(host, "balanced app allocations on success and four injected failures")
 
+    # Keep a live owned vector across a checked read in a helper. Its backing
+    # block, ownership link and string must all be released, even on error.
+    index = root / "src/index.coil"
+    shutil.copyfile("tests/runtime_free_index.coil.in", index)
+    subprocess.run([cli, "package", *flags, "--no-build-cache", index, "-o", hosted],
+                   cwd=root, env=hosted_env, check=True)
+    package(index, native)
+    subprocess.run([cli, "package", *flags, "--no-build-cache", "--runtime-free",
+                    index, "-o", probe], cwd=root, env=faults, check=True)
+    for arg, offset in [("a", -1), ("", 0), ("a", 0), ("a", 1), ("a", 2),
+                        ("🍎", 0), ("🍎", 1), ("🍎", 3), ("🍎", 4)]:
+        data = arg.encode()
+        results = []
+        for app in (hosted, native, probe):
+            r = subprocess.run([app, arg, *(["x"] * (offset + 1))], cwd=home, timeout=20,
+                               env={"RF_INDEX_CASE": "1", "RF_FAULT": "0"}, capture_output=True)
+            results.append((r.returncode, r.stdout, r.stderr))
+        assert results[0] == results[1] == results[2], results
+        if 0 <= offset < len(data):
+            assert results[0] == (data[offset], b"", b""), results
+        else:
+            assert results[0][:2] == (1, b"") and results[0][2].startswith(
+                b"panic: index out of bounds at "), results
+    print(host, "nine checked string index comparisons and allocation balances passed")
+
     # Both the named archive and the extra linker argument are necessary.
     cc = os.getenv("CC", "cc")
     for name, code in [("rules", "extern int64_t offset(void); int64_t app_weight(int64_t x){return x+offset();}"),

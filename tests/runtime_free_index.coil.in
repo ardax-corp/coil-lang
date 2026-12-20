@@ -1,0 +1,15 @@
+use env::{args, exit};
+
+fn read(string s, int i) -> int {
+    return s[i] as int;
+}
+
+fn main() {
+    let a = match args() { Result::Ok(v) => v, Result::Err(_) => Vec::new(), };
+    if a.len() < 2 { exit(88); }
+    let rows: Vec<string> = Vec::new();
+    rows.push("saved:" + a[1]);
+    let code = read(a[1], a.len() - 3);
+    if rows.len() != 1 { exit(89); }
+    exit(code);
+}

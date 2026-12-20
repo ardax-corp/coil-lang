@@ -20,6 +20,7 @@ pub(super) enum Kind {
 pub(super) struct Pool<'a> {
     startup: &'a Startup,
     pub owns: bool,
+    pub checked_index: bool,
     pub sync_output: bool,
     pub retry_output: bool,
     pub fallible: BTreeSet<u32>,
@@ -77,6 +78,7 @@ impl<'a> Pool<'a> {
         Self {
             startup,
             owns: false,
+            checked_index: false,
             sync_output: false,
             retry_output: false,
             fallible: BTreeSet::new(),
@@ -259,6 +261,35 @@ impl<'a> Pool<'a> {
             }
             for t in term.successors() {
                 preds[t.index()] += 1;
+            }
+        }
+        // Only the compiler's checked-index edge may report a bounds error.
+        // Require its sole predecessor to test the actual sentinel.
+        let mut bounds = BTreeSet::new();
+        for b in &f.blocks {
+            if let [
+                ..,
+                read @ HostInvoke { dest, .. },
+                Const {
+                    dest: zero,
+                    c: MirConst::I64(0),
+                },
+                Cmp {
+                    dest: test,
+                    op: MirCmpOp::Lt,
+                    ty: MirTy::I64,
+                    lhs,
+                    rhs,
+                },
+            ] = b.insts.as_slice()
+                && host(read, "string_byte_at")
+                && dest == lhs
+                && zero == rhs
+                && let Some(Terminator::Br { cond, taken, .. }) = b.term
+                && cond == *test
+                && preds[taken.index()] == 1
+            {
+                bounds.insert(taken);
             }
         }
         // Error payloads are managed IoError values. Accept only a count
@@ -872,6 +903,49 @@ impl<'a> Pool<'a> {
                     }
                     ArrayLen { dest, array } if borrowed.contains(array) => {
                         out.push(direct(*dest, "strlen", &[*array]));
+                    }
+                    HostInvoke {
+                        dest,
+                        dest_hi: None,
+                        args,
+                        ..
+                    } if host(i, "string_byte_at") && self.checked_index => {
+                        let [s, _] = args.as_slice() else { return None };
+                        if !borrowed.contains(s) {
+                            return None;
+                        }
+                        out.push(direct(*dest, "coil_bootstrap_rf_string_byte", args));
+                    }
+                    // Keep from_hir::string_index's original test and panic edge.
+                    // No catches, worker scopes, cleanup pads or finalizers here.
+                    Panic {
+                        dest,
+                        msg,
+                        explicit: true,
+                    } if self.checked_index && bounds.contains(&b.id) => {
+                        let [String { dest: lit, idx }, Panic { .. }] = old.as_slice() else {
+                            return None;
+                        };
+                        let message = self.strings.get(*idx as usize)?;
+                        if lit != msg
+                            || uses[msg.index()] != 1
+                            || message != "index out of bounds"
+                            || !matches!(b.term, Some(Terminator::Unreachable))
+                        {
+                            return None;
+                        }
+                        let loc = f
+                            .op_locs
+                            .get(dest)
+                            .or_else(|| f.value_locs.get(dest))
+                            .and_then(|l| self.startup.debug.location(*l));
+                        let line = common::panic_header(message, loc.as_deref());
+                        if line.contains('\0') {
+                            return None;
+                        }
+                        *self.values.last_mut()? = line;
+                        f.types[dest.index()] = MirTy::I64;
+                        out.push(direct(*dest, "rf_report_index", &[*msg]));
                     }
                     Panic { .. } => return None,
                     String { dest, idx } => {
@@ -1539,6 +1613,7 @@ pub(super) fn helpers(module: &mut ObjectModule, windows: bool) -> Result<(), Te
     for (name, imports) in [
         ("system_alloc", alloc),
         ("system_free", free),
+        ("rf_string_byte", &["strlen"]),
         ("rf_drop", &["strlen", "coil_bootstrap_system_free"]),
         (
             "rf_release",
@@ -1664,6 +1739,10 @@ impl Views {
                     let result = fresh(&mut f.types);
                     b.insts.push(direct(result, "rf_copy_view", &[slot, *v]));
                     *v = result;
+                }
+                // rf_exit drains the entire active view chain itself.
+                if b.insts.iter().any(|i| matches!(i, ExternCall { sig, .. } if sig.symbol == "rf_exit")) {
+                    continue;
                 }
                 for slot in self.slots.iter().rev() {
                     b.insts

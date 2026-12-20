@@ -198,7 +198,12 @@ also admits direct calls with a single return and an acyclic call graph
 (up to 64 nested helpers). Each function must have one consistent set
 of parameter and result representations. Integer arithmetic checks
 overflow and division errors. These errors and invalid indices end
-the process with status 1. This subset lacks hosted panic diagnostics.
+the process with status 1. Single-threaded checked reads from borrowed
+NUL-free strings preserve the compiler's byte test. The Coil byte provider
+returns -1 outside the UTF-8 byte range. The original explicit panic edge
+prints the hosted first line with its source location and exits through
+the active text and vector cleanup chain. No backtrace, catches, general
+panic unwinding or checks across live finalizer owners are supported.
 
 The strict backend consumes typed MIR before the managed backend's
 reference-count pass. It borrows arguments, literals and read-only

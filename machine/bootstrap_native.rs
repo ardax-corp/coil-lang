@@ -435,6 +435,10 @@ fn emit_body(
                     b.ins().return_(&[v]);
                 }
             }
+            Terminator::Unreachable if words.is_some() => {
+                // A terminal diagnostic has already exited the process.
+                b.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+            }
             other => panic!("unsupported {other:?} in {name}"),
         }
     }
