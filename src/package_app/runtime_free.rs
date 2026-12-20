@@ -186,6 +186,11 @@ pub(super) fn package(
                     else {
                         return Err(format!("unsupported startup slot {slot}"));
                     };
+                    if matches!(snap.objects.get(index as usize),Some(common::SnapObject::Bytes(bytes)) if bytes.is_empty())
+                    {
+                        startup.tables.insert(slot, (1, vec![]));
+                        continue;
+                    }
                     let (width, words) = match snap.objects.get(index as usize) {
                         Some(common::SnapObject::Lanes {
                             k: 2,
@@ -243,7 +248,12 @@ pub(super) fn package(
         return Err("expected one argument-free main".into());
     }
 
-    let (object, count, literals) = coil_native::runtime_free::object(
+    let coil_native::runtime_free::PackageObject {
+        bytes: object,
+        workers: count,
+        literals,
+        retry_output,
+    } = coil_native::runtime_free::object(
         target.triple,
         main.mir.clone(),
         &bodies,
@@ -257,6 +267,9 @@ pub(super) fn package(
     let mut adapter = String::new();
     if startup.vector_init.is_some() {
         adapter.push_str("#define RF_VECTOR_INIT 1\n");
+    }
+    if retry_output {
+        adapter.push_str("#define RF_RETRY_OUTPUT 1\n");
     }
     adapter.push_str(include_str!("runtime_free.c"));
     if let Some(last) = startup.scalars.keys().next_back() {
@@ -398,6 +411,7 @@ fn constant_table(f: &compiler::native_mir::MirFunc) -> Option<(usize, Vec<u64>)
             0,
         ) => 2,
         (MirAllocKind::Array, 1) => 1,
+        (MirAllocKind::Array, 3) if elems.is_empty() => 1,
         _ => return None,
     };
     if f.cleanup.is_some()

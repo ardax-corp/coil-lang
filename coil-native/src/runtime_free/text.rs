@@ -15,10 +15,13 @@ pub(super) enum Kind {
     Owned,
     Vector,
     Tagged,
+    Stream,
 }
 pub(super) struct Pool<'a> {
     startup: &'a Startup,
     pub owns: bool,
+    pub sync_output: bool,
+    pub retry_output: bool,
     pub fallible: BTreeSet<u32>,
     pub strings: &'a [Text],
     pub values: Vec<Text>,
@@ -73,6 +76,8 @@ impl<'a> Pool<'a> {
         Self {
             startup,
             owns: false,
+            sync_output: false,
+            retry_output: false,
             fallible: BTreeSet::new(),
             strings,
 
@@ -193,6 +198,7 @@ impl<'a> Pool<'a> {
         self.failure = format!("{}: unsupported object lifetime", f.name);
         self.owns |= self.startup.registry.lower(f)?;
         let mut result = None;
+        let mut streams = BTreeSet::new();
         let mut tables = BTreeSet::new();
         let mut bindings = BTreeMap::new();
         let mut cells = BTreeMap::new();
@@ -212,6 +218,35 @@ impl<'a> Pool<'a> {
                 preds[t.index()] += 1;
             }
         }
+        // Error payloads are managed IoError values. Accept only a count
+        // consumed by a phi on the successful jump. Never synthesize an error.
+        for b in &f.blocks {
+            for i in &b.insts {
+                if !host(i, "write_from") {
+                    continue;
+                }
+                let HostInvoke { dest, .. } = i else {
+                    return None;
+                };
+                let Some(Terminator::Br { taken, .. }) = b.term else {
+                    return None;
+                };
+                let ok = &f.blocks[taken.index()];
+                let Some(Terminator::Jump { dest: join }) = ok.term else {
+                    return None;
+                };
+                if uses[dest.index()] != 1
+                    || preds[taken.index()] != 1
+                    || !ok.insts.is_empty()
+                    || !f.blocks[join.index()].insts.iter().any(
+                        |p| matches!(p,Phi{args,ty:MirTy::I64,..} if args.contains(&(taken,*dest))),
+                    )
+                {
+                    return None;
+                }
+                self.retry_output = true;
+            }
+        }
         let mut borrowed = BTreeSet::new();
         let mut arrays = BTreeSet::new();
         let mut unique = BTreeSet::new();
@@ -224,6 +259,9 @@ impl<'a> Pool<'a> {
         let mut bytes = BTreeMap::new();
         for (v, kind) in f.params.clone().into_iter().zip(params) {
             match (kind, f.types[v.index()]) {
+                (Kind::Stream, MirTy::HeapRef) => {
+                    streams.insert(v);
+                }
                 (Kind::Vector, MirTy::HeapRef) => {
                     arrays.insert(v);
                 }
@@ -924,7 +962,9 @@ impl<'a> Pool<'a> {
                         let mut kinds = vec![];
                         let mut consumed = vec![];
                         for v in args {
-                            kinds.push(if arrays.contains(v) {
+                            kinds.push(if streams.contains(v) {
+                                Kind::Stream
+                            } else if arrays.contains(v) {
                                 Kind::Vector
                             } else if bytes.contains_key(v) {
                                 Kind::Bytes
@@ -1028,14 +1068,22 @@ impl<'a> Pool<'a> {
                                 actual.push(ptr);
                             }
                         }
+                        // A synchronous helper may exit before the caller resumes.
+                        // Root consumed string temporaries for that path.
+                        for v in &consumed {
+                            let z = constant(&mut f.types, out, 0);
+                            let frame = fresh(&mut f.types);
+                            out.push(direct(frame, "rf_record", &[*v, z]));
+                            out.push(direct(fresh(&mut f.types), "rf_watch", &[frame]));
+                        }
                         out.push(call);
                         if let Some((ptr, hi)) = cell {
                             let index = constant(&mut f.types, out, 0);
                             let size = constant(&mut f.types, out, 8);
                             out.push(direct(hi, "rf_out_read", &[ptr, index, size]));
                         }
-                        for v in consumed {
-                            out.push(direct(fresh(&mut f.types), "coil_bootstrap_rf_drop", &[v]));
+                        for v in consumed.into_iter().rev() {
+                            out.push(direct(fresh(&mut f.types), "rf_unwatch", &[v]));
                         }
                     }
                     HostInvoke {
@@ -1132,8 +1180,112 @@ impl<'a> Pool<'a> {
                         body = tail;
                         continue;
                     }
+                    HostInvoke {
+                        dest,
+                        args,
+                        dest_hi: None,
+                        ..
+                    } if self.sync_output
+                        && args.is_empty()
+                        && (host(i, "stdout") || host(i, "stderr")) =>
+                    {
+                        streams.insert(*dest);
+                        out.push(Const {
+                            dest: *dest,
+                            c: MirConst::I64(if host(i, "stdout") { 1 } else { 2 }),
+                        });
+                    }
+                    Phi {
+                        dest,
+                        args,
+                        ty: MirTy::HeapRef,
+                    } if args.iter().any(|(_, v)| streams.contains(v))
+                        && args.iter().all(|(_, v)| v == dest || streams.contains(v)) =>
+                    {
+                        streams.insert(*dest);
+                        out.push(Phi {
+                            dest: *dest,
+                            args: args.clone(),
+                            ty: MirTy::I64,
+                        });
+                    }
+                    HostInvoke {
+                        dest,
+                        args,
+                        dest_hi: Some(tag),
+                        layout: 3,
+                        ..
+                    } if host(i, "write_from") => {
+                        let [stream, buf, off] = args.as_slice() else {
+                            return None;
+                        };
+                        let [
+                            Const {
+                                dest: zero,
+                                c: MirConst::I64(0),
+                            },
+                            Cmp {
+                                dest: test,
+                                op: MirCmpOp::Eq,
+                                lhs,
+                                rhs,
+                                ..
+                            },
+                        ] = rest
+                        else {
+                            return None;
+                        };
+                        let Some(Terminator::Br { cond, .. }) = &b.term else {
+                            return None;
+                        };
+                        if !streams.contains(stream)
+                            || uses[tag.index()] != 1
+                            || *tag != *lhs
+                            || zero != rhs
+                            || test != cond
+                        {
+                            return None;
+                        }
+                        out.push(direct(
+                            *dest,
+                            "rf_write_from",
+                            &[*stream, *buf, *bytes.get(buf)?, *off],
+                        ));
+                        out.push(direct(*tag, "rf_write_failed", &[*dest]));
+                    }
+                    HostInvoke {
+                        dest,
+                        args,
+                        dest_hi: None,
+                        layout: 1,
+                        ..
+                    } if host(i, "await_writable")
+                        && args.len() == 1
+                        && streams.contains(&args[0]) =>
+                    {
+                        let [
+                            Unary {
+                                dest: test,
+                                src,
+                                op: MirUnaryOp::Not,
+                            },
+                        ] = rest
+                        else {
+                            return None;
+                        };
+                        if src != dest
+                            || uses[dest.index()] != 1
+                            || !matches!(b.term,Some(Terminator::Br{cond,..}) if cond==*test)
+                        {
+                            return None;
+                        }
+                        out.push(direct(*dest, "rf_wait_output", args));
+                    }
                     HostInvoke { dest, args, .. }
-                        if !helper && host(i, "env_exit") && args.len() == 1 =>
+                        if (!helper || self.sync_output)
+                            && owned.is_empty()
+                            && host(i, "env_exit")
+                            && args.len() == 1 =>
                     {
                         out.push(direct(*dest, "rf_exit", args))
                     }

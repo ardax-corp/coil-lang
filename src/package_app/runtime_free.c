@@ -39,11 +39,13 @@ int64_t rf_write(int64_t buf, int64_t n) {
 #include <wchar.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <poll.h>
+#include <errno.h>
 #include <unistd.h>
 
 // Match stream_stdout and alloc_stream. A discarded write may be short.
-int64_t rf_write(int64_t buf, int64_t n) {
-    int fd = dup(STDOUT_FILENO);
+static int64_t write_stream(int stream,int64_t buf, int64_t n) {
+    int fd = dup(stream);
     if (fd < 0) return -1;
     int flags = fcntl(fd, F_GETFL);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
@@ -53,6 +55,20 @@ int64_t rf_write(int64_t buf, int64_t n) {
     ssize_t written = write(fd, (const void *)(intptr_t)buf, (size_t)n);
     close(fd);
     return written;
+}
+int64_t rf_write(int64_t buf,int64_t n) {
+    return write_stream(STDOUT_FILENO,buf,n);
+}
+int64_t rf_write_from(int64_t stream,int64_t buf,int64_t n,int64_t off) {
+    if (off < 0 || off > n) return -1;
+    return write_stream((int)stream,(intptr_t)((char *)(intptr_t)buf+off),n-off);
+}
+int64_t rf_write_failed(int64_t result) { return result < 0; }
+int64_t rf_wait_output(int64_t stream) {
+    struct pollfd p = {(int)stream,POLLOUT,0};
+    int rc;
+    do { rc=poll(&p,1,-1); } while (rc<0 && errno==EINTR);
+    return rc<0 || !(p.revents & POLLOUT);
 }
 #endif
 
@@ -88,7 +104,21 @@ int64_t rf_close_view(int64_t slot) {
     top = top->prev;
     return 0;
 }
+typedef struct Watch { int64_t text; struct Watch *prev; } Watch;
+static Watch *watched;
+int64_t rf_watch(int64_t slot) {
+    Watch *w = (Watch *)(intptr_t)slot;
+    w->prev = watched;
+    watched = w;
+    return 0;
+}
+int64_t rf_unwatch(int64_t text) {
+    if (!watched || watched->text != text) abort();
+    watched = watched->prev;
+    return coil_bootstrap_rf_drop(text);
+}
 int64_t rf_exit(int64_t code) {
+    while (watched) rf_unwatch(watched->text);
     while (top) rf_close_view((intptr_t)top);
     exit((int)code);
 }
@@ -292,7 +322,10 @@ int main(int argc, char **argv) {
         }
     }
     setlocale(LC_CTYPE, "C");
+    // Preserve the inherited disposition for retrying stream writers.
+#ifndef RF_RETRY_OUTPUT
     signal(SIGPIPE, SIG_IGN);
+#endif
     count = argc;
     arguments = argv;
 #else

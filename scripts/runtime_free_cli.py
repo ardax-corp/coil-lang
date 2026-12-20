@@ -105,6 +105,26 @@ def main():
         assert result.returncode != 0 and 'unsupported argument, string or output lifetime' in result.stderr, result.stderr
         print('invalid argv and duplicate result use rejected')
 
+        if not windows:
+            import signal
+            src.write_bytes(Path('tests/runtime_free_streams.coil.in').read_bytes())
+            subprocess.run([*cmd, '-o', normal], check=True,
+                           env=dict(os.environ, COIL_RT_LIB=str(build / 'libcoil.a')))
+            subprocess.run([*cmd, '--runtime-free', '-o', trial], check=True,
+                           env=dict(os.environ, COIL_RT_LIB=str(base / 'missing.a')))
+            audit(trial, threaded=False)
+            for app in (normal, trial):
+                for text in ('π🍎', payload):
+                    assert run(app, [text]) == (0, text.encode() + b'\n', b'done\n')
+                for restore in (False, True):
+                    reader, writer = os.pipe()
+                    os.close(reader)
+                    with os.fdopen(writer, 'wb') as output:
+                        result = subprocess.run([app, 'closed'], stdout=output, stderr=subprocess.PIPE,
+                                                restore_signals=restore, cwd=base, timeout=20, env={})
+                    assert (result.returncode, result.stderr) == (-signal.SIGPIPE if restore else 1, b''), result
+            print('Spool terminal output, retry and closed pipes matched')
+
 
 if __name__ == '__main__':
     main()

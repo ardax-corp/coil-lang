@@ -427,6 +427,12 @@ pub struct Startup {
     pub layouts: Vec<common::CStructLayout>,
 }
 
+pub struct PackageObject {
+    pub bytes: Vec<u8>,
+    pub workers: usize,
+    pub literals: Vec<String>,
+    pub retry_output: bool,
+}
 pub fn object(
     target: &str,
     mut main: MirFunc,
@@ -435,7 +441,7 @@ pub fn object(
     slots: &[[u32; 3]],
     strings: &[String],
     startup: &Startup,
-) -> Result<(Vec<u8>, usize, Vec<String>), String> {
+) -> Result<PackageObject, String> {
     use cranelift_module::Module;
     let mut module = bootstrap_native::module(target);
     if main.cleanup.is_some() {
@@ -450,6 +456,7 @@ pub fn object(
         slots,
         crate::CAbi::of(module.isa()),
     );
+    pool.sync_output = !text::spawns(&main) && target != "x86_64-pc-windows-gnu";
     if let Some(mut init) = startup.vector_init.clone() {
         if text::spawns(&init)
             || pool.prepare(&mut init, bodies, &[], false).is_none()
@@ -529,11 +536,12 @@ pub fn object(
     } else {
         bootstrap_native::emit_linked(&mut module, &main, "rf_main", &symbols);
     }
-    Ok((
-        module.finish().emit().map_err(|e| e.to_string())?,
-        workers.len(),
-        pool.values,
-    ))
+    Ok(PackageObject {
+        bytes: module.finish().emit().map_err(|e| e.to_string())?,
+        workers: workers.len(),
+        literals: pool.values,
+        retry_output: pool.retry_output,
+    })
 }
 
 pub fn empty_vector(f: &compiler::native_mir::MirFunc) -> bool {

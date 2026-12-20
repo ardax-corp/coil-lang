@@ -325,3 +325,16 @@ archive. The C-only gate still excludes Rust symbols. Graphics checks
 cover SDL initialization with flags zero, version and shutdown, Vulkan
 version enumeration and instance creation and destruction. They do
 not exercise video, surfaces, audio or rendering.
+
+### Synchronous terminal output
+
+On single-threaded Unix packages, standard output and standard error can
+flow through a helper into a checked write from an immutable byte view.
+Only an immediate result match discarding the error payload is eligible.
+The Coil loop controls offsets, retries and termination. The adapter
+duplicates the descriptor for each write and polls for writability.
+These writers inherit SIGPIPE as the hosted executable does. When the
+caller ignores SIGPIPE, active string arguments and vector views are
+released on explicit exit. The CLI gate uses the pinned Spool terminal
+module, including long writes and both closed-pipe dispositions. Windows
+still rejects this additional stream shape.
