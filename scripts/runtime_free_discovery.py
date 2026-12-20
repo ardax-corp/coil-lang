@@ -77,9 +77,10 @@ def check_store(base, build, deps):
     src = base / "store.coil"
     src.write_text(template.replace("// STORE_AND_INITIALIZERS", fields))
     check_allocations(base, build, deps, src, 24)
-    structured = base / "structured.coil"
-    structured.write_bytes(Path("tests/runtime_free_structured.coil.in").read_bytes())
-    check_allocations(base, build, deps, structured, 2)
+    for name, count in (("structured", 2), ("structured_text", 3)):
+        structured = base / (name + ".coil")
+        structured.write_bytes(Path(f"tests/runtime_free_{name}.coil.in").read_bytes())
+        check_allocations(base, build, deps, structured, count)
 
 
 def check_allocations(base, build, deps, src, count):
