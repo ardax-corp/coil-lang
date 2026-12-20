@@ -160,6 +160,7 @@ struct Payload {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) converted: BTreeSet<ValueId>,
     values: BTreeMap<ValueId, Payload>,
     remaining: BTreeMap<ValueId, usize>,
     // A checked failed edge is the only place the payload can be projected.
@@ -175,7 +176,7 @@ impl State {
         self.values.get(&v).cloned()
     }
     pub(super) fn complete(&self) -> bool {
-        self.remaining.values().all(|&n| n == 0)
+        self.converted.is_empty() && self.remaining.values().all(|&n| n == 0)
     }
     pub(super) fn contains(&self, v: &ValueId) -> bool {
         self.values.contains_key(v)
@@ -630,7 +631,13 @@ impl State {
                 }
             }
             Form::Text => {
-                if let Some(&(_, slot)) = self.texts.get(v) {
+                if self.converted.remove(v) {
+                    if !out.is_empty() || !owned.is_empty() {
+                        return None;
+                    }
+                    words.push(constant(types, out, 0));
+                    words.push(*v);
+                } else if let Some(&(_, slot)) = self.texts.get(v) {
                     let p = self.consume(*v)?;
                     if p.shape != shape || !owned.is_empty() {
                         return None;

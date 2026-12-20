@@ -1400,15 +1400,7 @@ impl<'a> Pool<'a> {
                             return None;
                         }
                         result::projects_ok(bodies, *target)?;
-                        let (ptr, len) = if packed.contains(data) {
-                            let ptr = fresh(&mut f.types);
-                            let len = fresh(&mut f.types);
-                            out.push(direct(ptr, "rf_items", &[*data]));
-                            out.push(direct(len, "rf_view_length", &[*data]));
-                            (ptr, len)
-                        } else {
-                            (*data, *bytes.get(data)?)
-                        };
+                        let (ptr,len) = byte_range(*data,&packed,&bytes,&mut f.types,out)?;
                         self.process_text = true;
                         self.files = true;
                         f.types[opt.index()] = MirTy::I64;
@@ -1426,7 +1418,7 @@ impl<'a> Pool<'a> {
                         args,
                         ..
                     } if host(i, "from_bytes")
-                        && niche_result
+                        && (niche_result || shape.is_some_and(|s|s.form==structured::Form::Text))
                         && self.sync_output
                         && uses[dest.index()] == 2 =>
                     {
@@ -1441,15 +1433,22 @@ impl<'a> Pool<'a> {
                         {
                             return None;
                         }
-                        invalid_blocks.insert(taken);
-                        converted.insert(*dest);
+                        if niche_result {
+                            invalid_blocks.insert(taken);
+                            converted.insert(*dest);
+                        }else{
+                            // The success successor is an empty direct return.
+                            // Invalid UTF-8 has already freed the temporary copy.
+                            payloads.converted.insert(*dest);
+                        }
+                        let (ptr,len) = byte_range(*data,&packed,&bytes,&mut f.types,out)?;
                         self.process_text = true;
                         self.files = true;
                         f.types[dest.index()] = MirTy::I64;
                         out.push(direct(
                             *dest,
                             "coil_bootstrap_rf_from_bytes",
-                            &[*data, *bytes.get(data)?],
+                            &[ptr,len],
                         ));
                     }
                     Cast { dest, src, kind: MirCastKind::Word, to: MirTy::NicheRes }
@@ -4932,4 +4931,21 @@ fn text_replacement(f: &MirFunc, uses: &[usize]) -> Option<ValueId> {
         }
     }
     None
+}
+
+fn byte_range(
+    data: ValueId,
+    packed: &BTreeSet<ValueId>,
+    bytes: &BTreeMap<ValueId, ValueId>,
+    types: &mut Vec<MirTy>,
+    out: &mut Vec<MirInst>,
+) -> Option<(ValueId, ValueId)> {
+    if !packed.contains(&data) {
+        return Some((data, *bytes.get(&data)?));
+    }
+    let ptr = fresh(types);
+    let len = fresh(types);
+    out.push(direct(ptr, "rf_items", &[data]));
+    out.push(direct(len, "rf_view_length", &[data]));
+    Some((ptr, len))
 }
