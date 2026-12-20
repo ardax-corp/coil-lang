@@ -15,16 +15,18 @@ pub(super) enum Kind {
     Owned,
 }
 pub(super) struct Pool<'a> {
-    registry: &'a Registry,
+    startup: &'a Startup,
     pub owns: bool,
+    pub fallible: BTreeSet<u32>,
     pub strings: &'a [Text],
     pub values: Vec<Text>,
-    tables: &'a BTreeMap<u32, Vec<u64>>,
+
     imports: &'a [&'a str],
     slots: &'a [[u32; 3]],
     abi: crate::CAbi,
     active: BTreeSet<u32>,
-    signatures: BTreeMap<Text, usize>,
+    signatures: BTreeMap<Text, MirExternSig>,
+    pub returns: bootstrap_native::Returns,
     pub functions: BTreeMap<u32, (Vec<Kind>, Kind, MirFunc)>,
     pub failure: Text,
 }
@@ -59,18 +61,19 @@ pub(super) fn spawns(f: &MirFunc) -> bool {
 }
 impl<'a> Pool<'a> {
     pub(super) fn new(
-        registry: &'a Registry,
+        startup: &'a Startup,
         strings: &'a [Text],
-        tables: &'a BTreeMap<u32, Vec<u64>>,
+
         imports: &'a [&'a str],
         slots: &'a [[u32; 3]],
         abi: crate::CAbi,
     ) -> Self {
         Self {
-            registry,
+            startup,
             owns: false,
+            fallible: BTreeSet::new(),
             strings,
-            tables,
+
             imports,
             slots,
             abi,
@@ -78,6 +81,7 @@ impl<'a> Pool<'a> {
             active: BTreeSet::new(),
             functions: BTreeMap::new(),
             signatures: BTreeMap::new(),
+            returns: BTreeMap::new(),
             failure: Text::new(),
         }
     }
@@ -94,9 +98,21 @@ impl<'a> Pool<'a> {
             return None;
         }
         let mut f = bodies.iter().find(|w| w.entry == Some(target))?.mir.clone();
-        self.registry.receiver(target, &mut f)?;
+        self.startup.registry.receiver(target, &mut f)?;
+        let outer = std::mem::take(&mut self.owns);
         let result = self.prepare(&mut f, bodies, &params, true)?;
         specialize(&mut f, bodies, &[], true, true)?;
+        if !cleanup::no_unwind(&f, &self.fallible) {
+            if self.owns {
+                self.failure = format!(
+                    "{}: potentially unwinding operation in owning frame",
+                    f.name
+                );
+                return None;
+            }
+            self.fallible.insert(target.0);
+        }
+        self.owns = outer;
         self.active.remove(&target.0);
         self.functions.insert(target.0, (params, result, f));
         Some(result)
@@ -172,10 +188,15 @@ impl<'a> Pool<'a> {
             return None;
         }
         self.failure = format!("{}: unsupported object lifetime", f.name);
-        self.owns |= self.registry.lower(f)?;
+        self.owns |= self.startup.registry.lower(f)?;
         let mut result = None;
         let mut tables = BTreeSet::new();
         let mut bindings = BTreeMap::new();
+        let mut cells = BTreeMap::new();
+        let mut pending = BTreeMap::new();
+        let mut constants = BTreeMap::new();
+        let mut empty = BTreeSet::new();
+        let mut records = BTreeMap::new();
 
         let mut uses = vec![0; f.types.len()];
         let mut preds = vec![0; f.blocks.len()];
@@ -322,12 +343,160 @@ impl<'a> Pool<'a> {
                             return None;
                         }
                     }
+                    Const {
+                        dest,
+                        c: MirConst::I64(n),
+                    } => {
+                        constants.insert(*dest, *n);
+                        out.push(i.clone());
+                    }
+                    Alloc {
+                        dest,
+                        kind: MirAllocKind::Array,
+                        elems,
+                        ..
+                    } if elems.is_empty() => {
+                        let [
+                            GcBarrier {
+                                object, dest: v, ..
+                            },
+                            tail @ ..,
+                        ] = rest
+                        else {
+                            return None;
+                        };
+                        if dest != object || uses[v.index()] != 1 || uses[dest.index()] != 1 {
+                            return None;
+                        }
+                        empty.insert(*v);
+                        body = tail;
+                        continue;
+                    }
+                    Alloc {
+                        dest,
+                        kind: MirAllocKind::Object { type_id, nfields },
+                        elems,
+                        ..
+                    } if common::is_record_type_id(*type_id) && elems.is_empty() => {
+                        let [
+                            GcBarrier {
+                                object, dest: v, ..
+                            },
+                            tail @ ..,
+                        ] = rest
+                        else {
+                            return None;
+                        };
+                        let n = *nfields as usize;
+                        if dest != object || uses[dest.index()] != 1 || uses[v.index()] != n + 1 {
+                            return None;
+                        }
+                        let stores = tail.get(..n)?;
+                        for (k, i) in stores.iter().enumerate() {
+                            if !matches!(i,HeapFieldStore{object,index,owned:None,dest,..} if object==v && *index as usize==k && uses[dest.index()]==0)
+                            {
+                                return None;
+                            }
+                        }
+                        records.insert(*v, stores.to_vec());
+                        body = &tail[n..];
+                        continue;
+                    }
+                    // An exclusive one-element FFI out vector is a stack
+                    // cell for this frame. Its only consumers are matching
+                    // pointer arguments and checked length/index reads.
+                    Alloc {
+                        dest,
+                        kind: MirAllocKind::Array,
+                        elems,
+                        kinds,
+                    } if matches!(kinds, 1 | 3) => {
+                        let [init] = elems.as_slice() else {
+                            return None;
+                        };
+                        let [
+                            GcBarrier {
+                                object, dest: a, ..
+                            },
+                            tail @ ..,
+                        ] = rest
+                        else {
+                            return None;
+                        };
+                        if object != dest
+                            || uses[dest.index()] != 1
+                            || uses[a.index()] != 2
+                            || constants.get(init) != Some(&0)
+                        {
+                            return None;
+                        }
+                        pending.insert(*a, (*init, if *kinds == 1 { 0 } else { 1 }));
+                        body = tail;
+                        continue;
+                    }
+                    Cow {
+                        src,
+                        dest,
+                        unique: true,
+                        field: None,
+                    } => {
+                        let [
+                            GcBarrier {
+                                object, dest: v, ..
+                            },
+                            ClearWord { value, .. },
+                            tail @ ..,
+                        ] = rest
+                        else {
+                            return None;
+                        };
+                        if src != value
+                            || object != dest
+                            || uses[dest.index()] != 1
+                            || uses[src.index()] != 2
+                        {
+                            return None;
+                        }
+                        if let Some((init, width)) = pending.remove(src) {
+                            cells.insert(*v, width);
+                            out.push(direct(*v, "rf_out_cell", &[init]));
+                        } else {
+                            bytes.insert(*v, *bytes.get(src)?);
+                            out.push(Bin {
+                                dest: *v,
+                                op: MirBinOp::BitOr,
+                                ty: MirTy::I64,
+                                lhs: *src,
+                                rhs: *src,
+                            });
+                        }
+                        body = tail;
+                        continue;
+                    }
+                    ArrayLen { dest, array } if cells.contains_key(array) => out.push(Const {
+                        dest: *dest,
+                        c: MirConst::I64(1),
+                    }),
+                    Index {
+                        dest, array, index, ..
+                    } if cells.contains_key(array) => {
+                        if cells[array] == 0 {
+                            return None;
+                        }
+                        let width = constant(&mut f.types, out, cells[array]);
+                        out.push(direct(*dest, "rf_out_read", &[*array, *index, width]));
+                    }
                     HostInvoke {
                         dest,
                         dest_hi: None,
                         args,
                         ..
-                    } if host(i, "to_bytes") && !matches!(rest.first(), Some(Cow { .. })) => {
+                    } if host(i, "to_bytes")
+                        && !matches!(
+                            rest,
+                            [Cow { .. }, GcBarrier { .. }, HostInvoke { .. }, ..]
+                        ) =>
+                    {
                         let [s] = args.as_slice() else { return None };
                         if !borrowed.contains(s) {
                             return None;
@@ -389,7 +558,7 @@ impl<'a> Pool<'a> {
                         borrowed.insert(*dest);
                         self.literal(&mut f.types, out, *dest, *idx)?;
                     }
-                    LoadStatic { dest, slot } if self.tables.contains_key(slot) => {
+                    LoadStatic { dest, slot } if self.startup.tables.contains_key(slot) => {
                         let key = constant(&mut f.types, out, i64::from(*slot));
                         out.push(direct(*dest, "rf_table", &[key]));
                         tables.insert(*dest);
@@ -406,7 +575,7 @@ impl<'a> Pool<'a> {
                     }
                     ExternCall { sig, args, .. } => {
                         let symbol = sig.symbol.as_str();
-                        let pos = self.imports.iter().position(|s| *s == symbol)?;
+                        use common::tag;
                         if args.len() != sig.params.len() + 3
                             || self.imports.is_empty()
                             || symbol.starts_with("rf_")
@@ -426,22 +595,71 @@ impl<'a> Pool<'a> {
                                     | "getchar"
                             )
                             || sig.variadic.is_some()
-                            || !sig.structs.is_empty()
-                            || sig.params.iter().any(|p| *p != common::tag::INT)
-                            || sig.ret != common::tag::INT
+                            || !matches!(
+                                sig.ret,
+                                tag::INT | tag::VOID | tag::BOOL | tag::INT32 | tag::UINT32
+                            )
                             || self
                                 .signatures
-                                .insert(symbol.to_string(), sig.params.len())
-                                .is_some_and(|n| n != sig.params.len())
+                                .insert(symbol.to_string(), sig.as_ref().clone())
+                                .is_some_and(|prior| prior != **sig)
                         {
                             return None;
                         }
-                        crate::direct_extern(sig, self.abi)?;
-                        for (v, slot) in args.iter().take(3).zip(*self.slots.get(pos)?) {
-                            if bindings.remove(v) != Some(slot) {
-                                return None;
+                        let slots = [
+                            bindings.remove(&args[0])?,
+                            bindings.remove(&args[1])?,
+                            bindings.remove(&args[2])?,
+                        ];
+                        if !self
+                            .imports
+                            .iter()
+                            .zip(self.slots)
+                            .any(|(name, keys)| *name == symbol && *keys == slots)
+                        {
+                            return None;
+                        }
+                        for (&enc, v) in sig.params.iter().zip(&args[3..]) {
+                            match common::decode_tag_operand(enc) {
+                                (tag::INT, 0) if f.types[v.index()] == MirTy::I64 => (),
+                                (tag::STRING, 0) if borrowed.contains(v) => (),
+                                (tag::CONST_BYTES, 0) if bytes.contains_key(v) => (),
+                                (tag::BYTES | tag::CONST_BYTES, 0) if cells.get(v) == Some(&1) => {}
+                                (tag::INTS, ty @ (tag::UINT32 | tag::UINT64))
+                                    if cells.get(v) == Some(&0) =>
+                                {
+                                    cells.insert(*v, if ty == tag::UINT32 { 4 } else { 8 });
+                                }
+                                (tag::STRUCT_REF, id) => {
+                                    let layout = self.startup.layouts.get(id as usize)?;
+                                    let values = record::pack(
+                                        layout,
+                                        &records.remove(v)?,
+                                        &constants,
+                                        &empty,
+                                    )?;
+                                    let inputs: Vec<_> = values
+                                        .into_iter()
+                                        .map(|n| constant(&mut f.types, out, n))
+                                        .collect();
+                                    out.push(direct(*v, "rf_record", &inputs));
+                                }
+                                _ => return None,
                             }
                         }
+                        let call = crate::direct_extern(sig, self.abi)?;
+                        let (params, rets) = crate::c_shape(&call, sig.params.len());
+                        if call.image.is_some()
+                            || params.len() != sig.params.len()
+                            || params.iter().any(|p| p.value_type != I64)
+                            || rets.len() > 1
+                        {
+                            return None;
+                        }
+                        self.returns.insert(
+                            symbol.to_string(),
+                            rets.first().map(|ty| (*ty, sig.ret == tag::INT32)),
+                        );
                         out.push(i.clone());
                     }
                     ArrayLen { dest, array } if tables.contains(array) => {
@@ -654,7 +872,11 @@ impl<'a> Pool<'a> {
                 *t = MirTy::I64;
             }
         }
-        if !bindings.is_empty() || !successes.is_empty() {
+        if !pending.is_empty()
+            || !bindings.is_empty()
+            || !records.is_empty()
+            || !successes.is_empty()
+        {
             return None;
         }
         if f.ret_ty == Some(MirTy::HeapRef) {

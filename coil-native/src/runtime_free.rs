@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 mod bootstrap_native;
 
 mod cleanup;
+mod record;
 mod text;
 pub use cleanup::Registry;
 mod bootstrap_bytes {
@@ -286,12 +287,21 @@ fn specialize<'a>(
                 }
                 ExternCall { sig, args, .. } if text => {
                     if sig.symbol == "rf_exit" {
-                        if !rest.is_empty() {
+                        if !rest.iter().all(|i| matches!(i, Const { .. })) {
                             return None;
                         }
                         op.exits = true;
                     }
                     public.extend(args[3..].iter().copied());
+                    b.insts.push(i.clone());
+                }
+                Cast {
+                    src,
+                    kind: MirCastKind::Word,
+                    to: MirTy::I64,
+                    ..
+                } if text && f.types[src.index()] == MirTy::Bool => {
+                    public.insert(*src);
                     b.insts.push(i.clone());
                 }
                 Call { args, .. } if text => {
@@ -400,6 +410,7 @@ fn check_worker(worker: &MirFunc) -> Result<(), String> {
 pub struct Startup {
     pub tables: std::collections::BTreeMap<u32, Vec<u64>>,
     pub registry: Registry,
+    pub layouts: Vec<common::CStructLayout>,
 }
 
 pub fn object(
@@ -419,9 +430,8 @@ pub fn object(
     let text = text::uses_args(&main) || !text::spawns(&main);
     let tables = &startup.tables;
     let mut pool = text::Pool::new(
-        &startup.registry,
+        startup,
         strings,
-        tables,
         imports,
         slots,
         crate::CAbi::of(module.isa()),
@@ -439,14 +449,8 @@ pub fn object(
     let workers = specialize(&mut main, bodies, imports, text, false).ok_or(
         "expected direct spawn matches and exactly one join per successful handle on every path",
     )?;
-    if pool.owns
-        && (!cleanup::no_unwind(&main)
-            || pool
-                .functions
-                .values()
-                .any(|(_, _, f)| !cleanup::no_unwind(f)))
-    {
-        return Err("unsupported potentially unwinding operation in finalizing application".into());
+    if pool.owns && !cleanup::no_unwind(&main, &pool.fallible) {
+        return Err("unsupported potentially unwinding operation in owning frame".into());
     }
     main.verify()?;
     main.verify_dominance()?;
@@ -456,7 +460,12 @@ pub fn object(
         for (label, (_, _, body)) in &pool.functions {
             body.verify()?;
             body.verify_dominance()?;
-            bootstrap_native::emit_words(&mut module, body, &format!("rf_fn_{label}"));
+            bootstrap_native::emit_words(
+                &mut module,
+                body,
+                &format!("rf_fn_{label}"),
+                &pool.returns,
+            );
         }
     }
     for (id, w) in workers.iter().enumerate() {
@@ -479,7 +488,7 @@ pub fn object(
     }
     symbols.extend(["rf_start", "rf_started", "rf_wait", "rf_take"]);
     if text {
-        bootstrap_native::emit_words(&mut module, &main, "rf_main");
+        bootstrap_native::emit_words(&mut module, &main, "rf_main", &pool.returns);
     } else {
         bootstrap_native::emit_linked(&mut module, &main, "rf_main", &symbols);
     }

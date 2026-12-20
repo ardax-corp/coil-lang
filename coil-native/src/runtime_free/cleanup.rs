@@ -95,6 +95,36 @@ impl Registry {
         if f.types[v.index()] != MirTy::HeapRef || f.ret_ty != Some(MirTy::I64) {
             return None;
         }
+        // A private receiver can be cleared on release. Prove the new
+        // field is dead on every successor, including loop back edges.
+        let mut pending = Vec::new();
+        for b in &f.blocks {
+            let mut written = false;
+            for i in &b.insts {
+                match i {
+                    HeapFieldStore { object, .. } if object == v => written = true,
+                    ProductLoad { object, .. } if object == v && written => return None,
+                    _ => (),
+                }
+            }
+            if written {
+                pending.extend(b.term.as_ref()?.successors());
+            }
+        }
+        let mut seen = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let b = &f.blocks[id.index()];
+            if b.insts
+                .iter()
+                .any(|i| matches!(i,ProductLoad{object,..} if object==v))
+            {
+                return None;
+            }
+            pending.extend(b.term.as_ref()?.successors());
+        }
         for b in &mut f.blocks {
             for i in &mut b.insts {
                 match i {
@@ -103,6 +133,16 @@ impl Registry {
                         dest,
                         slot: 0,
                     } if object == v && f.types[dest.index()] == MirTy::I64 => *i = copy(*dest, *v),
+                    HeapFieldStore {
+                        object,
+                        dest,
+                        index: 0,
+                        scalar: true,
+                        owned: None,
+                        value,
+                    } if object == v && f.types[value.index()] == MirTy::I64 => {
+                        *i = copy(*dest, *value)
+                    }
                     KeepAlive { value, dest } if value == v => {
                         *i = Const {
                             dest: *dest,
@@ -257,17 +297,22 @@ fn copy(dest: ValueId, v: ValueId) -> MirInst {
 }
 
 // No unwind support yet. Check the entire reachable graph of an owning
-// application, including drop bodies, after specialization.
-pub(super) fn no_unwind(f: &MirFunc) -> bool {
+// frame, including drop bodies, after specialization. C imports must
+// obey the ordinary non-unwinding C ABI.
+pub(super) fn no_unwind(f: &MirFunc, fallible: &BTreeSet<u32>) -> bool {
     f.blocks.iter().flat_map(|b| &b.insts).all(|i| match i {
-        ExternCall { sig, .. } => matches!(
-            sig.symbol.as_str(),
-            "rf_literal"
-                | "rf_equal"
-                | "coil_bootstrap_rf_output"
-                | "coil_bootstrap_rf_drop"
-                | "strlen"
-        ),
+        Call { target, .. } => !fallible.contains(&target.0),
+        ExternCall { sig, .. } => {
+            !sig.symbol.starts_with("rf_") && !sig.symbol.starts_with("coil_bootstrap_")
+                || matches!(
+                    sig.symbol.as_str(),
+                    "rf_literal"
+                        | "rf_equal"
+                        | "coil_bootstrap_rf_output"
+                        | "coil_bootstrap_rf_drop"
+                        | "strlen"
+                )
+        }
         Bin {
             op: MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Div,
             ..

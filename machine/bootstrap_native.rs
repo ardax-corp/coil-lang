@@ -22,18 +22,19 @@ pub fn module(target: &str) -> ObjectModule {
 
 pub fn emit(m: &mut ObjectModule, f: &MirFunc, name: &str) {
     assert_eq!(f.params.len(), 2);
-    emit_body(m, f, name, None, false);
+    emit_body(m, f, name, None, None);
 }
 
 pub fn emit_linked(m: &mut ObjectModule, f: &MirFunc, name: &str, imports: &[&str]) {
-    emit_body(m, f, name, Some(imports), false);
+    emit_body(m, f, name, Some(imports), None);
 }
 
-// Validated application calls use one machine word per parameter and
-// one result, with the module's target convention. No dynamic lookup.
+// Only the application backend supplies classified native signatures.
+// A None result denotes C void. The bool requests sign extension.
+pub type Returns = std::collections::BTreeMap<String, Option<(cranelift_codegen::ir::Type, bool)>>;
 #[allow(dead_code)]
-pub fn emit_words(m: &mut ObjectModule, f: &MirFunc, name: &str) {
-    emit_body(m, f, name, Some(&[]), true);
+pub fn emit_words(m: &mut ObjectModule, f: &MirFunc, name: &str, returns: &Returns) {
+    emit_body(m, f, name, Some(&[]), Some(returns));
 }
 
 // Keep arithmetic errors out of CPU traps (including MIN / -1 on x86).
@@ -53,7 +54,13 @@ fn reject(m: &mut ObjectModule, b: &mut FunctionBuilder<'_>, bad: cranelift_code
     b.switch_to_block(ok);
 }
 
-fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&str]>, words: bool) {
+fn emit_body(
+    m: &mut ObjectModule,
+    f: &MirFunc,
+    name: &str,
+    linked: Option<&[&str]>,
+    words: Option<&Returns>,
+) {
     let symbol = format!("coil_bootstrap_{name}");
     let mut ctx = m.make_context();
     let context = usize::from(linked.is_none());
@@ -110,7 +117,7 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
             };
         }
         for inst in &bb.insts {
-            if words {
+            if let Some(returns) = words {
                 let call = match inst {
                     MirInst::Call {
                         dest, target, args, ..
@@ -125,14 +132,46 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
                     _ => None,
                 };
                 if let Some((dest, symbol, inputs)) = call {
+                    if matches!(symbol.as_str(), "rf_out_cell" | "rf_record") {
+                        use cranelift_codegen::ir::{StackSlotData, StackSlotKind};
+                        let slot = b.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            (inputs.len() * 8) as u32,
+                            3,
+                        ));
+                        for (offset, input) in inputs.iter().enumerate() {
+                            let value = read!(input);
+                            b.ins().stack_store(I64, value, slot, (offset * 8) as i32);
+                        }
+                        let addr = b.ins().stack_addr(I64, slot, 0);
+                        b.def_var(regs[dest.index()], addr);
+                        continue;
+                    }
                     let mut sig = m.make_signature();
                     sig.params.resize(inputs.len(), AbiParam::new(I64));
-                    sig.returns.push(AbiParam::new(I64));
+                    let result = returns.get(&symbol).copied().unwrap_or(Some((I64, false)));
+                    if let Some((ty, _)) = result {
+                        sig.returns.push(AbiParam::new(ty));
+                    }
                     let id = m.declare_function(&symbol, Linkage::Import, &sig).unwrap();
                     let import = m.declare_func_in_func(id, b.func);
                     let params: Vec<_> = inputs.iter().map(|p| read!(p)).collect();
                     let call = b.ins().call(import, &params);
-                    let v = b.inst_results(call)[0];
+                    let v = match result {
+                        None => zero,
+                        Some((I64, _)) => b.inst_results(call)[0],
+                        Some((ty, signed)) => {
+                            let r = b.inst_results(call)[0];
+                            if ty == cranelift_codegen::ir::types::I8 {
+                                let flag = b.ins().icmp_imm_u(IntCC::NotEqual, r, 0);
+                                b.ins().uextend(I64, flag)
+                            } else if signed {
+                                b.ins().sextend(I64, r)
+                            } else {
+                                b.ins().uextend(I64, r)
+                            }
+                        }
+                    };
                     b.def_var(regs[dest.index()], v);
                     continue;
                 }
@@ -169,6 +208,8 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
                     };
                     (dest, value)
                 }
+                // Bool words already carry zero or one in this emitter.
+                MirInst::Cast { dest, src, .. } if words.is_some() => (dest, read!(src)),
                 MirInst::Probe { .. } => continue,
                 MirInst::Phi { dest, .. } => {
                     let v = b.block_params(blocks[i])[phi];
@@ -207,7 +248,7 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
                     (
                         dest,
                         match op {
-                            Add | Sub | Mul if words => {
+                            Add | Sub | Mul if words.is_some() => {
                                 let (result, overflow) = match op {
                                     Add => b.ins().sadd_overflow(l, r),
                                     Sub => b.ins().ssub_overflow(l, r),
@@ -216,7 +257,7 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
                                 reject(m, &mut b, overflow);
                                 result
                             }
-                            Div if words => {
+                            Div if words.is_some() => {
                                 let zero = b.ins().icmp_imm_s(IntCC::Equal, r, 0);
                                 let minus_one = b.ins().icmp_imm_s(IntCC::Equal, r, -1);
                                 let min = b.ins().icmp_imm_s(IntCC::Equal, l, i64::MIN);

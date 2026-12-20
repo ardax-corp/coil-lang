@@ -45,6 +45,7 @@ def gate(base, build, stdlib, spool, library, host):
     hosted, strict, native, wrapper = [base / (name + EXT) for name in ("hosted", "strict", "native", "link")]
     subprocess.run([spool, "build", "--native", "-o", hosted], cwd=root, env=env, check=True)
     subprocess.run(["rustc", "--edition=2024", "tests/support/runtime_free_link.rs", "-o", wrapper], check=True)
+    hosted_env = env.copy()
     env.update(COIL_RT_LIB=str(base / "missing.a"), LINK_REPORT=str(base))
     env["CC_" + host.replace("-", "_")] = str(wrapper)
 
@@ -103,9 +104,28 @@ def gate(base, build, stdlib, spool, library, host):
     package(src, native, *extra)
     subprocess.run([native], check=True, env={}, cwd=home, timeout=20)
     assert "app_weight" in (base / "link.map").read_text(errors="replace")
+    # Exercise the classified ABI and ordered cleanup on every native host.
+    subprocess.run([cc, "-c", "tests/support/runtime_free_native.c", "-o", base / "extra.o"], check=True)
+    subprocess.run(["ar", "rcs", archive, "extra.o"], cwd=base, check=True)
+    for fixture, expected, inputs in [("native", b"", extra), ("cleanup", b"SYABNBBE", [])]:
+        src.write_bytes(Path(f"tests/runtime_free_{fixture}.coil.in").read_bytes())
+        subprocess.run([cli, "package", *flags, "--no-build-cache", *inputs, src,
+                        "-o", hosted], cwd=root, env=hosted_env, check=True)
+        package(src, native, *inputs)
+        for app in (hosted, native):
+            for _ in range(3):
+                result = subprocess.run([app], cwd=home, env={}, capture_output=True, timeout=20)
+                assert (result.returncode, result.stdout, result.stderr) == (0, expected, b""), result
+    print(host, "typed native calls and ordered cleanup passed")
     marker = base / "link.argv"
     marker.unlink()
-    src.write_text(src.read_text().replace("int x", "string x").replace("4294967296", '"data"'))
+    body = src.read_text()
+    src.write_text(body.replace("a.id < b.id", "10 / id > 5"))
+    result = subprocess.run([cli, "package", *flags, "--no-build-cache", "--runtime-free", src,
+                             "-o", base / "unsafe"], cwd=root, env=env, capture_output=True)
+    assert result.returncode and b"potentially unwinding" in result.stderr and not marker.exists(), result
+    src.write_text('extern "rules" { fn app_weight(int x) -> string; }\n'
+                   'fn main() { let _ = app_weight(1); }\n')
     result = subprocess.run([cli, "package", *flags, "--no-build-cache", "--runtime-free", *extra, src,
                              "-o", base / "bad"], cwd=root, env=env, capture_output=True)
     assert result.returncode and b"ExternCall" in result.stderr and not marker.exists(), result

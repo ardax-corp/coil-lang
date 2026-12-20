@@ -1,0 +1,17 @@
+use sdl3::sys::{SDL_Init, SDL_GetVersion, SDL_Quit};
+use vk::sys::vkEnumerateInstanceVersion;
+use env::exit;
+
+fn main() {
+    if SDL_Init(0) {
+        let version: Vec<int> = [0];
+        let code = vkEnumerateInstanceVersion(version);
+        let s = SDL_GetVersion();
+        SDL_Quit();
+        if code != 0 || version[0] < 4194304 || s != 3004022 {
+            exit(21);
+        }
+    } else {
+        exit(22);
+    }
+}

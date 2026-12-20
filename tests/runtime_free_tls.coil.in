@@ -1,0 +1,70 @@
+use tls::abi::{Session, coil_tls_client_enable, coil_tls_disable, coil_tls_read, coil_tls_write, coil_tls_wants_write};
+use env::exit;
+use string::to_bytes;
+
+extern "tls" {
+    fn coil_tls_session_for_fd(int fd) -> int;
+}
+
+extern "testio" {
+    fn test_fd() -> int;
+    fn test_frees() -> int;
+    fn test_poll(int fd, int write) -> int;
+}
+
+fn release(int ptr) {
+    let session = new Session(ptr);
+}
+
+fn send_one(int p, int fd) -> int {
+    let bytes = to_bytes("X");
+    return coil_tls_write(p, fd, bytes, bytes.len(), 0);
+}
+
+fn receive_one(int p, int fd) -> int {
+    let buf: Vec<byte> = [0 as byte];
+    let n = coil_tls_read(p, fd, buf, buf.len(), 0);
+    if n != 1 {
+        return n;
+    }
+    return buf[0] as int;
+}
+
+fn exchange(int p, int fd) -> int {
+    let n = send_one(p, fd);
+    while n < 0 {
+        if test_poll(fd, coil_tls_wants_write(p)) == 0 {
+            return 31;
+        }
+        n = send_one(p, fd);
+    }
+    if n != 1 {
+        return 32;
+    }
+    let b = receive_one(p, fd);
+    while b < 0 {
+        if test_poll(fd, coil_tls_wants_write(p)) == 0 {
+            return 33;
+        }
+        b = receive_one(p, fd);
+    }
+    if b != 89 {
+        return 34;
+    }
+    return 0;
+}
+
+fn main() {
+    let fd = test_fd();
+    let p = coil_tls_client_enable(fd, "localhost", 1, "", "ca.pem", 5000, "", 0);
+    if p == 0 {
+        exit(30);
+    }
+    let code = exchange(p, fd);
+    coil_tls_disable(p, fd, 0);
+    release(p);
+    if test_frees() != 1 || coil_tls_session_for_fd(fd) != 0 {
+        exit(35);
+    }
+    exit(code);
+}

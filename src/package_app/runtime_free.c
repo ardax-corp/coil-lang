@@ -1,6 +1,7 @@
 // The compiler proves one start and one join on every successful start.
 // Creation publishes input. Only a successful wait permits reading result.
 #include <stdint.h>
+#include <string.h>
 #if defined(RF_GNU) && defined(__linux__) && defined(__GLIBC__) && defined(__x86_64__)
 #include <pthread.h>
 #elif defined(__APPLE__) && ((defined(RF_ARM) && defined(__aarch64__)) || (defined(RF_INTEL) && defined(__x86_64__)))
@@ -21,7 +22,6 @@ static Worker worker_at(int64_t index);
 #endif
 
 #ifdef RF_TEXT
-#include <string.h>
 #ifdef RF_WIN
 // Redirected stdout is a byte stream. Avoid CRT text mode and code pages.
 int64_t rf_write(int64_t buf, int64_t n) {
@@ -70,6 +70,12 @@ int64_t rf_equal(int64_t a, int64_t b) {
 int64_t rf_exit(int64_t code) { exit((int)code); }
 #endif
 
+int64_t rf_out_read(int64_t ptr, int64_t index, int64_t size) {
+    if (index != 0) exit(1);
+    uint64_t n = 0;
+    memcpy(&n, (const void *)(intptr_t)ptr, (size_t)size);
+    return n;
+}
 int64_t rf_byte(int64_t ptr, int64_t length, int64_t index) {
     if ((uint64_t)index >= (uint64_t)length) exit(1);
     return ((const uint8_t *)(intptr_t)ptr)[index];

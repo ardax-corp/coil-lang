@@ -1,0 +1,37 @@
+use io::{stdout, write};
+use string::to_bytes;
+
+fn show(string s) {
+    let _ = write(stdout(), to_bytes(s));
+}
+
+class Token {
+    pub id: int,
+}
+
+impl Token {
+    fn drop() {
+        if self.id == 1 {
+            show("A");
+        } else {
+            show("B");
+        }
+    }
+}
+
+fn scope(int id) {
+    let a = new Token(id);
+    let b = new Token(2);
+    if a.id < b.id {
+        show("Y");
+        return;
+    }
+    show("N");
+}
+
+fn main() {
+    show("S");
+    scope(1);
+    scope(2);
+    show("E");
+}

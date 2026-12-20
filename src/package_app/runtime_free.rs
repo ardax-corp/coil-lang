@@ -43,7 +43,7 @@ pub(super) fn package(
                 "unresolved extern {lib}::{name}: a direct native link is required"
             ));
         }
-        if imports.contains(&name.as_str()) {
+        if symbols.iter().any(|(other, s)| s == name && other != lib) {
             return Err(format!("ambiguous extern {name}"));
         }
         imports.push(name.as_str());
@@ -55,7 +55,10 @@ pub(super) fn package(
     }) {
         return Err("native inputs require matching linked declarations".into());
     }
-    let mut startup = coil_native::runtime_free::Startup::default();
+    let mut startup = coil_native::runtime_free::Startup {
+        layouts: program.struct_layouts.clone(),
+        ..Default::default()
+    };
     let tables = &mut startup.tables;
     let mut stores = Vec::new();
     let mut part = 0;

@@ -200,12 +200,13 @@ produces a unique allocation. An owned string must have one use in the
 same block, including transfer to a caller. Calls can borrow an owned
 argument only if the result cannot alias it. The compiler inserts drops
 after the call or concatenation. Unsupported ownership flows, mutable
-startup, finalizers and cleanup pads are rejected before linking.
+startup, escaping owners and cleanup pads are rejected before linking.
 
 For directly linked declarations the package command uses the existing
 native resolution, static archives, supported shared libraries and
 link arguments in their usual order. The text profile accepts fixed
-Coil int parameters and one int result (C int64_t). Runtime conversions,
+Coil int and selected pointer parameters with int, bool, int32,
+uint32 and void results. General runtime conversions,
 varargs, callbacks and dynamic symbol lookup are unavailable. Supplied
 libraries and additional linker arguments are trusted build inputs.
 Inspect the resulting link map when adding third-party libraries.
@@ -222,3 +223,58 @@ The app calls the dependency's width function on arbitrary input and
 exercises UTF-8 decoding and both Unicode range tables. Immutable
 byte views borrow the text and carry their length into callees. The second check links a C archive and an additional
 object, then verifies a managed signature is refused before invoking CC.
+
+## Startup and native resource cleanup
+
+Strict packaging resolves compiler-generated finalizer registrations
+statically. A unique early-drop class containing one integer can stay
+in a scalar when all uses, releases and control flow are known. The
+compiler calls the original Coil drop method at each normal release,
+including early returns, in MIR order. The four-host app gate compares
+the drop trace with hosted execution. There is no heap finalizer queue
+or panic unwinder. Owning frames reject potentially trapping operations
+and fallible callees. Direct native imports must return normally and
+must never retain borrowed pointers.
+
+Native inputs can include borrowed strings and immutable bytes, a
+zero-initialized single-element byte, uint32 or uint64 output vector,
+and a literal read-only C record containing fixed integer fields and
+null empty lists. Record offsets come from the existing target layout.
+Nested nonempty arrays, general mutable records, callbacks and ownership
+transfer across the ABI remain unsupported.
+
+### Optional Linux x86-64 GNU integration test
+
+Use clean source checkouts and build the native archive using coil-tls's
+own prelink script. The test checks these source revisions.
+
+| Input | Commit |
+| --- | --- |
+| TLS stdlib | 597d093c9d316048b9e3587e828ef391006555b1 |
+| coil-tls | ed7b96c76730b504c04588e77ab0d32670345359 |
+| Graphics stdlib | 81bb4710d9eba48fe45842d633ffabc20c96e8e7 |
+| coil-sdl | b652f90bbc810ee017bc15e71e3bb928a199dec4 |
+| coil-vulkan | 8cebdbdd32e3447e1941fe9a577126ee27975576 |
+
+Supply SDL 3.4.22 and Vulkan loader library directories with linker
+symlinks, a working Vulkan driver, OpenSSL, Python 3 and GNU binutils.
+A software Vulkan driver works. The test prints library hashes for
+comparison across builds.
+
+```sh
+cargo build --locked --release -p coil -p coil-rt
+python3 scripts/runtime_free_libraries.py target/release \
+  ../tls-stdlib ../coil-tls /path/to/libtls.a \
+  ../graphics-stdlib ../coil-sdl ../coil-vulkan /path/to/sdl/lib /path/to/vulkan/lib
+```
+
+The TLS case trusts an ephemeral local CA, exchanges bytes over a
+verified localhost connection and checks close notification and one
+real session free on success and on unexpected application data.
+The test passes an already connected socket to isolate the binding.
+It checks the strict link map for the TLS object and excludes the
+Coil runtime. Defined Rust symbols must be present in the supplied
+archive. The C-only gate still excludes Rust symbols. Graphics checks
+cover SDL initialization with flags zero, version and shutdown, Vulkan
+version enumeration and instance creation and destruction. They do
+not exercise video, surfaces, audio or rendering.
