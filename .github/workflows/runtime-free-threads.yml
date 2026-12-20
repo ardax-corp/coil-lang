@@ -1,7 +1,7 @@
 name: Runtime-free thread experiment
 on:
   pull_request:
-    branches: [codex/runtime-free-spans]
+    branches: [codex/runtime-free-parser]
 
 permissions:
   contents: read
