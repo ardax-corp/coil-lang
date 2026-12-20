@@ -1,0 +1,20 @@
+use env::exit;
+// STORE
+}
+class Frame { pub bytes: Vec<byte>, pub start: int, pub store: Store, }
+impl Frame {
+    pub fn fill() -> int {
+        let root = self.store.add(0,false,0,0.0,"","");
+// INSERT
+        return root;
+    }
+    pub fn query(int root, string key) -> int { return self.store.find_child(root,key); }
+}
+fn verify(Vec<byte> bytes) -> int {
+    let frame = new Frame(bytes,0,Store::new());
+    let root = frame.fill();
+    if frame.query(root, "π1") != 2 || frame.query(root, "π17") != 18 { return 1; }
+    if frame.query(root, "πX") != -1 || frame.query(root+1,"π17") != -1 { return 2; }
+    return 0;
+}
+fn main(){exit(verify(Vec::new()));}

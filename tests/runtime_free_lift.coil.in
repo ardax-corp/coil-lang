@@ -1,0 +1,31 @@
+use env::exit;
+enum Cause { Start, Read, Unknown(int), }
+class Problem { pub kind: Cause, pub detail: string, }
+class Service { pub ready: bool, }
+fn translate<T>(Result<T, string> outcome, Cause kind) -> Result<T, Problem> {
+    return match outcome {
+        Result::Ok(v) => Result::Ok(v),
+        Result::Err(message) => Result::Err(new Problem(kind, message)),
+    };
+}
+fn begin(bool ok, string prefix) -> Result<(), string> {
+    if !ok { raise prefix + " failed"; }
+    return ();
+}
+fn start(bool ok) -> Result<Service, Problem> {
+    translate(begin(ok, "start"), Cause::Read)?;
+    return new Service(true);
+}
+fn check(bool ok) -> int {
+    return match start(ok) {
+        Result::Ok(s) => if s.ready { if s.ready { 1 } else { -4 } } else { -1 },
+        Result::Err(e) => {
+            if e.detail != "start failed" { return -2; }
+            return match e.kind {
+                Cause::Read => 2,
+                default => -3,
+            };
+        },
+    };
+}
+fn main() { if check(true) != 1 || check(false) != 2 { exit(9); } exit(0); }

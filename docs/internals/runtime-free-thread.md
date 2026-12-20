@@ -620,3 +620,29 @@ nonallocating guard protects the address if conversion exits early.
 A borrow from SDL_GetBasePath cannot enter that ownership path. The
 library gate exercises real preference paths, a null result, invalid
 UTF-8 and allocation failures. It does not access a system clipboard.
+
+### Checked keys, field updates and transient results
+
+The POSIX string key helper shares the hosted Cranelift byte-hash emitter.
+The adapter reads COIL_HASH_SEED once before startup, using OS entropy
+when the setting is absent or invalid. Windows strict hashing remains
+unsupported. The TOML package retains its own probing, equality and
+growth logic. A checked integer store into an exclusive record field
+forks a shared backing before modification. A second owner pins
+the source during a fork. Indexed text borrows retain the source prefix
+and may feed equality or a validated call. They cannot escape in a phi.
+
+A generic unit result can transfer an error with a single message and
+constant metadata through immediate propagation. The compiler checks the
+callee and the projection, folds proven dictionary guards and verifies
+SSA dominance before ordinary ownership and result lowering. Other
+effects or escaping boxes remain unsupported. A scalar success field can
+be read repeatedly after its discriminant has been checked. A literal
+panic reports its source location and drains watched owners through the
+existing terminal exit path. This does not implement general unwinding.
+
+On Linux x86-64 GNU, run `python3 scripts/runtime_free_keys.py target/debug
+/path/to/deps/stdlib/src` from the repository root with a matching CLI and
+hosted archive and the sibling TOML checkout from the Spool gate. This
+checks hosted and strict executables, their link maps, full-width words,
+table growth, failure cleanup and both generic specialization policies.

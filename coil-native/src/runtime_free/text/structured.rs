@@ -459,14 +459,12 @@ impl State {
         &mut self,
         id: ValueId,
         block: BlockId,
-        ty: MirTy,
-    ) -> Option<ValueId> {
+    ) -> Option<(ValueId, MirTy)> {
         if self.succeeded.get(&id) != Some(&block) {
             return None;
         }
         self.consume(id)?;
-        let &(value, expected) = self.scalars.get(&id)?;
-        (ty == expected).then_some(value)
+        self.scalars.get(&id).copied()
     }
     pub(super) fn is_scalar(&self, id: ValueId) -> bool {
         self.scalars.contains_key(&id)
@@ -753,12 +751,18 @@ impl State {
                     words.push(status);
                     payload = Some(self.consume(*v)?);
                 } else {
+                    // Keep unrelated owners live across the return cast.
+                    // The niche is private and must not itself be retained.
+                    let pos = out.iter().rposition(|i| !matches!(i, KeepAlive { .. }))?;
+                    if out[pos + 1..].iter().any(|i| i.operands().contains(v)) {
+                        return None;
+                    }
                     let Cast {
                         dest,
                         src,
                         to: MirTy::NicheOpt,
                         kind: MirCastKind::Word,
-                    } = out.pop()?
+                    } = out.remove(pos)
                     else {
                         return None;
                     };

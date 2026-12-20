@@ -10,6 +10,7 @@ extern "c" {
     fn coil_bootstrap_rf_assign(int slot, int block, int len) -> int;
     fn rf_items(int view) -> int;
     fn rf_view_length(int view) -> int;
+    fn rf_report_panic(int line) -> int;
     fn rf_exit(int status) -> int;
 }
 
@@ -74,6 +75,25 @@ fn rf_copy_bytes(int slot, int data, int length) -> int {
     memcpy(wrapping_add(block, 32), data, length);
     store64(wrapping_add(block, 8), length);
     return coil_bootstrap_rf_assign(slot, block, length);
+}
+
+// An exclusive field can still share its backing with a snapshot.
+// Check before allocation. A second owner pins the old prefix through
+// the copy, even after rf_byte_view replaces the field.
+fn rf_update_word(int slot, int index, int value, int line) -> int {
+    let n = rf_view_length(slot);
+    if index < 0 || index >= n { return rf_report_panic(line); }
+    if load64(load64(slot)) != 1 {
+        let old = rf_items(slot);
+        let bytes = n << 3;
+        coil_bootstrap_rf_byte_view(slot, bytes);
+        memcpy(rf_items(slot), old, bytes);
+        let block = load64(slot);
+        store64(wrapping_add(block, 8), n);
+        coil_bootstrap_rf_assign(slot, block, n);
+    }
+    store64(wrapping_add(rf_items(slot), index << 3), value);
+    return 0;
 }
 
 // Both layouts use the same aligned block and word capacity. Packed

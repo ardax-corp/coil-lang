@@ -329,6 +329,7 @@ pub(super) fn package(
         process_text,
         children,
         metadata,
+        string_hash,
         mkdir,
         files,
     } = coil_native::runtime_free::object(
@@ -361,6 +362,9 @@ pub(super) fn package(
     }
     if mkdir {
         adapter.push_str("#define RF_MKDIR 1\n");
+    }
+    if string_hash {
+        adapter.push_str("#define RF_STRING_HASH 1\n");
     }
     if metadata {
         adapter.push_str("#define RF_METADATA 1\n");
@@ -450,6 +454,9 @@ pub(super) fn package(
         fs::write(&src, adapter).map_err(|e| e.to_string())?;
         fs::write(&obj, object).map_err(|e| e.to_string())?;
         cmd.args(["-std=c11", "-O2", platform]);
+        if string_hash && platform == "-DRF_GNU" {
+            cmd.arg("-D_DEFAULT_SOURCE");
+        }
         if (metadata || files) && platform == "-DRF_GNU" {
             cmd.arg("-D_POSIX_C_SOURCE=200809L");
         }

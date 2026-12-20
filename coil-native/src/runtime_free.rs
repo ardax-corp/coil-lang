@@ -39,6 +39,7 @@ mod bootstrap_bytes {
             | "coil_bootstrap_rf_release"
             | "rf_mkdir_one"
             | "rf_count"
+            | "rf_report_panic"
             | "rf_exit" => (&[I64], Some(I64)),
             "free" => (&[I64], None),
             "memcpy" | "coil_bootstrap_rf_assign" => (&[I64, I64, I64], Some(I64)),
@@ -184,10 +185,18 @@ fn specialize<'a>(
     use MirInst::*;
     // Signed remainder has no exceptional input with a positive divisor.
     // Keep zero and variable divisors out until the runtime trap path is shared.
-    let positive: BTreeSet<_> = f.blocks.iter().flat_map(|b|&b.insts).filter_map(|i|match i {
-        Const{dest,c:MirConst::I64(n)} if *n>0=>Some(*dest),
-        _=>None,
-    }).collect();
+    let positive: BTreeSet<_> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| match i {
+            Const {
+                dest,
+                c: MirConst::I64(n),
+            } if *n > 0 => Some(*dest),
+            _ => None,
+        })
+        .collect();
     let mut workers: Vec<&MirFunc> = Vec::new();
     let mut ops = Vec::new();
     // Values eliminated or repurposed by specialization may never be
@@ -334,7 +343,12 @@ fn specialize<'a>(
                     public.insert(*src);
                     b.insts.push(i.clone());
                 }
-                Bin {op:MirBinOp::Rem,ty:MirTy::I64,rhs,..} if text && positive.contains(rhs) => {
+                Bin {
+                    op: MirBinOp::Rem,
+                    ty: MirTy::I64,
+                    rhs,
+                    ..
+                } if text && positive.contains(rhs) => {
                     public.extend(i.operands());
                     b.insts.push(i.clone());
                 }
@@ -482,6 +496,7 @@ pub struct PackageObject {
     pub retry_output: bool,
     pub process_text: bool,
     pub metadata: bool,
+    pub string_hash: bool,
     pub mkdir: bool,
     pub files: bool,
 }
@@ -567,6 +582,9 @@ pub fn object(
             pool.mkdir,
             !startup.channels.is_empty(),
         )?;
+        if pool.string_hash {
+            define_string_hash(&mut module)?;
+        }
         let mut app = bootstrap_native::Words {
             returns: &pool.returns,
             functions: Default::default(),
@@ -634,6 +652,7 @@ pub fn object(
         process_text: pool.process_text,
         children: pool.children,
         metadata: pool.metadata,
+        string_hash: pool.string_hash,
         mkdir: pool.mkdir,
         files: pool.files,
     })
@@ -670,4 +689,42 @@ fn empty_kind(f: &MirFunc, kind: u8) -> bool {
         && dest == object
         && elems.is_empty()
         && matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:None,more}) if v==result && more.is_empty())
+}
+
+// A private native function, using the target's standard call convention.
+// Strict strings are NUL-free views. No ObjString header or cache is present.
+fn define_string_hash(m: &mut cranelift_object::ObjectModule) -> Result<(), String> {
+    use cranelift_codegen::ir::{AbiParam, InstBuilder};
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+    use cranelift_module::{Linkage, Module};
+    let mut ctx = m.make_context();
+    let sig = &mut ctx.func.signature;
+    sig.returns.push(AbiParam::new(I64));
+    let seed = m
+        .declare_function("rf_hash_seed", Linkage::Import, sig)
+        .map_err(|e| e.to_string())?;
+    sig.params.push(AbiParam::new(I64));
+    let len = m
+        .declare_function("strlen", Linkage::Import, sig)
+        .map_err(|e| e.to_string())?;
+    let id = m
+        .declare_function("coil_bootstrap_rf_hash", Linkage::Local, sig)
+        .map_err(|e| e.to_string())?;
+    let mut fbc = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let p = b.block_params(entry)[0];
+    let len = m.declare_func_in_func(len, b.func);
+    let seed = m.declare_func_in_func(seed, b.func);
+    let call = b.ins().call(len, &[p]);
+    let n = b.inst_results(call)[0];
+    let call = b.ins().call(seed, &[]);
+    let seed = b.inst_results(call)[0];
+    let h = crate::emit_string_hash(&mut b, p, n, seed);
+    b.ins().return_(&[h]);
+    b.seal_all_blocks();
+    b.finalize(m.target_config());
+    m.define_function(id, &mut ctx).map_err(|e| e.to_string())
 }

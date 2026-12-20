@@ -57,6 +57,53 @@ int64_t rf_write(int64_t buf, int64_t n) {
 #include <poll.h>
 #include <errno.h>
 #include <unistd.h>
+#ifdef RF_STRING_HASH
+#ifdef __APPLE__
+#include <sys/random.h>
+#endif
+// A single seed for ordinary map keys, initialized before any Coil startup.
+// Match machine::hash_seed::from_env, including Unicode whitespace and
+// checked decimal/hex parsing. The adapter has selected a UTF-8 locale.
+static uint64_t process_seed;
+uint64_t rf_hash_seed(void) { return process_seed; }
+
+static int seed_space(wchar_t c) {
+    return (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xa0 ||
+        c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 ||
+        c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000;
+}
+
+static int configured_seed(const char *s) {
+    if (!s) return 0;
+    const char *begin = NULL, *end = NULL;
+    mbstate_t state = {0};
+    while (*s) {
+        wchar_t c;
+        size_t n = mbrtowc(&c, s, MB_CUR_MAX, &state);
+        if (n == (size_t)-1 || n == (size_t)-2) return 0;
+        if (!seed_space(c)) {
+            if (!begin) begin = s;
+            end = s + n;
+        }
+        s += n;
+    }
+    if (!begin) return 0;
+    int hex = begin[0] == '0' && (begin[1] == 'x' || begin[1] == 'X');
+    begin += hex ? 2 : 0;
+    if (*begin == '+') ++begin;
+    if (begin >= end || !((*begin >= '0' && *begin <= '9') ||
+        (hex && ((*begin >= 'a' && *begin <= 'f') || (*begin >= 'A' && *begin <= 'F'))))) return 0;
+    // strtoull would accept a second prefix after the first one.
+    if (hex && begin[0] == '0' && (begin[1] == 'x' || begin[1] == 'X')) return 0;
+    char *tail;
+    errno = 0;
+    uint64_t value = strtoull(begin, &tail, hex ? 16 : 10);
+    if (errno || tail != end) return 0;
+    process_seed = value;
+    return 1;
+}
+#endif
+
 #if defined(RF_METADATA) || defined(RF_MKDIR)
 #include <sys/stat.h>
 #endif
@@ -681,6 +728,10 @@ int main(int argc, char **argv) {
             p += n;
         }
     }
+#ifdef RF_STRING_HASH
+    if (!configured_seed(getenv("COIL_HASH_SEED")) &&
+        getentropy(&process_seed, sizeof process_seed) != 0) return 1;
+#endif
     setlocale(LC_CTYPE, "C");
     // Preserve the inherited disposition for retrying stream writers.
 #ifndef RF_RETRY_OUTPUT

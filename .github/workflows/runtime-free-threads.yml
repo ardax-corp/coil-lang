@@ -1,14 +1,14 @@
 name: Runtime-free thread experiment
 on:
   pull_request:
-    branches: [codex/runtime-free-structured]
+    branches: [codex/runtime-free-caller]
 
 permissions:
   contents: read
 
 jobs:
   native:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-caller'
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-keys'
     strategy:
       fail-fast: false
       matrix:
@@ -86,3 +86,13 @@ jobs:
           chmod +x ".deps/host-spool$ext"
           python3 -u scripts/runtime_free_spool.py target/release .deps/coil-stdlib ".deps/host-spool$ext"
           python3 -u scripts/runtime_free_apps.py target/release .deps/coil-stdlib ".deps/host-spool$ext" .deps/cli
+      - uses: actions/checkout@v4
+        if: runner.os == 'Linux'
+        with:
+          persist-credentials: false
+          repository: ardax-corp/coil-toml
+          ref: ab540479e25b092e5b90ae66a174946e6c7836c4
+          path: .deps/toml
+      - name: Check result ownership, key growth and cleanup
+        if: runner.os == 'Linux'
+        run: python3 -u scripts/runtime_free_keys.py target/release .deps/coil-stdlib/src
