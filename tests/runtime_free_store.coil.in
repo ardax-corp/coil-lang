@@ -2,8 +2,24 @@ use env::exit;
 // STORE_AND_INITIALIZERS
     pub fn at(int i) -> int { return self.slots[i]; }
 }
+class Frame {
+    pub bytes: Vec<byte>,
+    pub start: int,
+    pub store: Store,
+}
+fn read(Frame f) -> int {
+    if f.store.at(0) != -1 { return 0; }
+    return f.bytes.len();
+}
+fn decode(Vec<byte> bytes) -> int {
+    let p = new Frame(bytes, 0, Store::new());
+    return read(p);
+}
 fn main() {
     let store = Store::new();
     if store.tags.len() != 0 || store.flags.len() != 0 || store.strs.len() != 0 { exit(10); }
     if store.at(0) != -1 || store.at(15) != -1 { exit(11); }
+    let v: Vec<byte> = Vec::new();
+    v.push(42 as byte);
+    if decode(v) != 1 || v[0] != (42 as byte) { exit(3); }
 }
