@@ -1,6 +1,7 @@
 //! An independent final link. Runtime kits contain a Rust runtime and
 //! link inputs, not the SDK headers needed for this ABI adapter.
 use super::*;
+use coil_native::runtime_free::empty_vector;
 use compiler::native_mir::NativeBody;
 
 pub(super) fn package(
@@ -59,7 +60,8 @@ pub(super) fn package(
         layouts: program.struct_layouts.clone(),
         ..Default::default()
     };
-    let tables = &mut startup.tables;
+
+    let mut initialized = std::collections::BTreeSet::new();
     let mut stores = Vec::new();
     let mut part = 0;
     for (step, op) in program.startup.iter().enumerate() {
@@ -76,19 +78,43 @@ pub(super) fn package(
                     .ok_or("invalid finalizer setup")?;
             }
             common::StartupOp::Init { entry, slot } => {
+                if !initialized.insert(slot) {
+                    return Err("duplicate static initialization".into());
+                }
                 let body = bodies
                     .iter()
                     .find(|b| named(entry, &b.name))
                     .ok_or("missing static initializer")?;
+                if constructor(&body.mir, &bodies).is_some_and(empty_vector) {
+                    startup.empty_vectors.insert(slot);
+                    continue;
+                }
+                if let Some(fields) = startup.empty_fields(&body.mir, &bodies) {
+                    startup.groups.insert(slot, fields);
+                    continue;
+                }
                 let data = constant_table(&body.mir).ok_or_else(|| {
                     format!(
                         "unsupported static initializer {} at slot {slot}",
                         body.name
                     )
                 })?;
-                if startup.scalars.contains_key(&slot) || tables.insert(slot, data).is_some() {
+                startup.tables.insert(slot, data);
+            }
+            common::StartupOp::Call { entry }
+                if imports.is_empty() && named(entry, "__module_setup") =>
+            {
+                let setup = bodies
+                    .iter()
+                    .find(|b| b.name == "__module_setup")
+                    .ok_or("missing vector setup")?;
+                let (slot, init) = vector_setup(&setup.mir, &bodies)
+                    .ok_or("unsupported effectful static initializer")?;
+                if !initialized.insert(slot) || startup.vector_init.is_some() {
                     return Err("duplicate static initialization".into());
                 }
+                startup.empty_vectors.insert(slot);
+                startup.vector_init = Some(init);
             }
             common::StartupOp::Call { entry } if !imports.is_empty() => {
                 // The frontend emits Load and Declare stores in declaration order.
@@ -132,9 +158,10 @@ pub(super) fn package(
                 )
                 .map_err(|_| "invalid startup snapshot")?;
                 for (slot, word) in snap.statics {
-                    if tables.contains_key(&slot) || startup.scalars.contains_key(&slot) {
+                    if !initialized.insert(slot) {
                         return Err("duplicate static initialization".into());
                     }
+
                     if let common::SnapWord::Raw(bits) = word {
                         startup.scalars.insert(slot, bits);
                         continue;
@@ -165,15 +192,18 @@ pub(super) fn package(
                             _ => Err("managed table element"),
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    if !data.len().is_multiple_of(width)
-                        || tables.insert(slot, (width, data)).is_some()
-                    {
+                    if !data.len().is_multiple_of(width) {
                         return Err("invalid table snapshot".into());
                     }
+                    startup.tables.insert(slot, (width, data));
                 }
             }
             _ => return Err(format!("unsupported startup step {op:?}")),
         }
+    }
+
+    if !startup.empty_vectors.is_empty() && pipeline.memory() != common::MemoryStrategy::Counting {
+        return Err("static vector ownership requires counting".into());
     }
     let mut slots = Vec::new();
     let mut libraries = std::collections::BTreeMap::new();
@@ -199,6 +229,7 @@ pub(super) fn package(
     if mains.next().is_some() || !main.mir.params.is_empty() {
         return Err("expected one argument-free main".into());
     }
+
     let (object, count, literals) = coil_native::runtime_free::object(
         target.triple,
         main.mir.clone(),
@@ -210,7 +241,11 @@ pub(super) fn package(
     )?;
     let tables = &startup.tables;
     // Emit only compiler-owned names, in the same order as the object.
-    let mut adapter = include_str!("runtime_free.c").to_owned();
+    let mut adapter = String::new();
+    if startup.vector_init.is_some() {
+        adapter.push_str("#define RF_VECTOR_INIT 1\n");
+    }
+    adapter.push_str(include_str!("runtime_free.c"));
     if !literals.is_empty() {
         adapter.push_str("int64_t rf_literal(int64_t i) { static const char *const pool[] = {");
         for literal in &literals {
@@ -363,4 +398,128 @@ fn constant_table(f: &compiler::native_mir::MirFunc) -> Option<(usize, Vec<u64>)
         })
         .collect::<Option<Vec<_>>>()?;
     Some((width, data))
+}
+
+// Only a zero-argument wrapper returning exactly the result of a direct
+// call may stand in for an initializer. Inspect the callee, never its name.
+fn constructor<'a>(
+    f: &compiler::native_mir::MirFunc,
+    bodies: &'a [NativeBody],
+) -> Option<&'a compiler::native_mir::MirFunc> {
+    use compiler::native_mir::{MirInst::*, MirTy, Terminator};
+    let [b] = f.blocks.as_slice() else {
+        return None;
+    };
+    let [
+        Call {
+            dest,
+            target,
+            args,
+            dest_hi: None,
+            dest_more,
+        },
+    ] = b.insts.as_slice()
+    else {
+        return None;
+    };
+    if !f.params.is_empty()
+        || f.cleanup.is_some()
+        || f.ret_ty != Some(MirTy::HeapRef)
+        || !args.is_empty()
+        || !dest_more.is_empty()
+        || !matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:None,more}) if dest==v && more.is_empty())
+    {
+        return None;
+    }
+    Some(&bodies.iter().find(|b| b.entry == Some(*target))?.mir)
+}
+
+// A module with an effectful initializer stores its result at startup.
+// Preserve the complete control flow up to construction. No earlier slot
+// may be published, read, or overwritten by the initializer.
+fn vector_setup(
+    setup: &compiler::native_mir::MirFunc,
+    bodies: &[NativeBody],
+) -> Option<(u32, compiler::native_mir::MirFunc)> {
+    use compiler::native_mir::{MirConst, MirInst::*, MirTy, Terminator};
+    let [b] = setup.blocks.as_slice() else {
+        return None;
+    };
+    let [
+        Call {
+            dest,
+            target,
+            args,
+            dest_hi: None,
+            dest_more,
+        },
+        StoreStatic { slot, value, .. },
+        Const {
+            dest: zero,
+            c: MirConst::I64(0),
+        },
+    ] = b.insts.as_slice()
+    else {
+        return None;
+    };
+    if setup.cleanup.is_some()
+        || !setup.params.is_empty()
+        || dest != value
+        || !args.is_empty()
+        || !dest_more.is_empty()
+        || !matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:None,more}) if v==zero && more.is_empty())
+    {
+        return None;
+    }
+    let mut f = constructor(
+        &bodies.iter().find(|b| b.entry == Some(*target))?.mir,
+        bodies,
+    )?
+    .clone();
+    if f.cleanup.is_some() || !f.params.is_empty() || f.ret_ty != Some(MirTy::HeapRef) {
+        return None;
+    }
+    let mut returns = 0;
+    for b in &mut f.blocks {
+        if b.insts
+            .iter()
+            .any(|i| matches!(i, LoadStatic { .. } | StoreStatic { .. }))
+        {
+            return None;
+        }
+        if let Terminator::Return {
+            lo: Some(v),
+            hi: None,
+            more,
+        } = b.term.as_ref()?
+        {
+            let last = b.insts.last_mut()?;
+            let Call {
+                dest,
+                target,
+                args,
+                dest_hi: None,
+                dest_more,
+            } = last
+            else {
+                return None;
+            };
+            if v != dest
+                || !more.is_empty()
+                || !args.is_empty()
+                || !dest_more.is_empty()
+                || !empty_vector(&bodies.iter().find(|b| b.entry == Some(*target))?.mir)
+            {
+                return None;
+            }
+            f.types[v.index()] = MirTy::I64;
+            *last = Const {
+                dest: *v,
+                c: MirConst::I64(0),
+            };
+            returns += 1;
+        }
+    }
+    f.ret_ty = Some(MirTy::I64);
+    (returns > 0).then_some((*slot, f))
 }

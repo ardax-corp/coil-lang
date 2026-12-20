@@ -245,7 +245,6 @@ impl<'a> Pool<'a> {
                         kind: MirCastKind::Word,
                         to: MirTy::HeapRef,
                     },
-                    _,
                     ..,
                 ] = body
                 else {
@@ -545,14 +544,47 @@ impl<'a> Pool<'a> {
                             rhs: len,
                         });
                     }
-                    ArrayLen { dest, array } if arrays.contains(array) => {
-                        out.push(direct(*dest, "rf_count", &[*array]))
+                    // argv and an empty fallback are immutable views of the
+                    // same backing store, distinguished by their length.
+                    Call {
+                        dest,
+                        target,
+                        args,
+                        dest_hi: None,
+                        dest_more,
+                    } if args.is_empty() && dest_more.is_empty() && empty_view(*target, bodies) => {
+                        arrays.insert(*dest);
+                        out.push(Const {
+                            dest: *dest,
+                            c: MirConst::I64(0),
+                        });
                     }
+                    Phi {
+                        dest,
+                        ty: MirTy::HeapRef,
+                        args,
+                    } if args.iter().any(|(_, v)| arrays.contains(v))
+                        && args.iter().all(|(_, v)| v == dest || arrays.contains(v)) =>
+                    {
+                        arrays.insert(*dest);
+                        out.push(Phi {
+                            dest: *dest,
+                            ty: MirTy::I64,
+                            args: args.clone(),
+                        });
+                    }
+                    ArrayLen { dest, array } if arrays.contains(array) => out.push(Bin {
+                        dest: *dest,
+                        op: MirBinOp::BitOr,
+                        ty: MirTy::I64,
+                        lhs: *array,
+                        rhs: *array,
+                    }),
                     Index {
                         dest, array, index, ..
                     } if arrays.contains(array) => {
                         borrowed.insert(*dest);
-                        out.push(direct(*dest, "rf_arg", &[*index]));
+                        out.push(direct(*dest, "rf_arg", &[*array, *index]));
                     }
                     String { dest, idx } => {
                         borrowed.insert(*dest);
@@ -572,6 +604,34 @@ impl<'a> Pool<'a> {
                     } if tables.contains(array) && f.types[dest.index()] == MirTy::I64 => {
                         let scalar = constant(&mut f.types, out, -1);
                         out.push(direct(*dest, "rf_lane", &[*array, *index, scalar]));
+                    }
+                    LoadStatic { dest, slot } if self.startup.groups.contains_key(slot) => {
+                        let [
+                            ProductLoad {
+                                dest: vec,
+                                object,
+                                slot: field,
+                            },
+                            ArrayLen { dest: len, array },
+                            tail @ ..,
+                        ] = rest
+                        else {
+                            return None;
+                        };
+                        if object != dest
+                            || vec != array
+                            || uses[vec.index()] != 1
+                            || uses[dest.index()] != 1
+                            || !self.startup.groups[slot].contains(field)
+                        {
+                            return None;
+                        }
+                        out.push(Const {
+                            dest: *len,
+                            c: MirConst::I64(0),
+                        });
+                        body = tail;
+                        continue;
                     }
                     LoadStatic { dest, slot } if self.startup.tables.contains_key(slot) => {
                         let key = constant(&mut f.types, out, i64::from(*slot));
@@ -953,4 +1013,42 @@ pub(super) fn helpers(module: &mut ObjectModule, windows: bool) -> Result<(), Te
         bootstrap_native::emit_linked(module, &b.mir, name, imports);
     }
     Ok(())
+}
+
+// Inline a pure vector constructor or its zero-argument forwarding helper.
+fn empty_view(target: Label, bodies: &[NativeBody]) -> bool {
+    let Some(f) = bodies
+        .iter()
+        .find(|b| b.entry == Some(target))
+        .map(|b| &b.mir)
+    else {
+        return false;
+    };
+    if empty_vector(f) {
+        return true;
+    }
+    let [b] = f.blocks.as_slice() else {
+        return false;
+    };
+    let [
+        Call {
+            target,
+            dest,
+            args,
+            dest_hi: None,
+            dest_more,
+        },
+    ] = b.insts.as_slice()
+    else {
+        return false;
+    };
+    f.params.is_empty()
+        && f.cleanup.is_none()
+        && f.ret_ty == Some(MirTy::HeapRef)
+        && args.is_empty()
+        && dest_more.is_empty()
+        && returns(b, *dest)
+        && bodies
+            .iter()
+            .any(|inner| inner.entry == Some(*target) && empty_vector(&inner.mir))
 }

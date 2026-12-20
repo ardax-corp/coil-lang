@@ -150,8 +150,9 @@ Full Spool remains outside the profile. Its pinned build uses four
 static initializers, two startup calls and nine TLS imports. Its
 dispatcher also uses managed collections, tasks, finalizers, file and
 network I/O, environment access and process control. Even its general
-terminal output loop uses `write_from` and `wait_writable`. The native link can now receive the TLS archive. Its managed signatures
-and the finalizer registration step still require runtime support.
+terminal output loop uses `write_from` and `wait_writable`. The native link accepts the TLS archive. Closed startup registrations and
+the initial tables and empty vectors are supported. Growing vectors of
+retained strings across loop iterations remain outside this subset.
 
 ## Spool-managed application gate
 
@@ -199,8 +200,8 @@ and checked scalar or pair reads are supported on the tables. A concatenation
 produces a unique allocation. An owned string must have one use in the
 same block, including transfer to a caller. Calls can borrow an owned
 argument only if the result cannot alias it. The compiler inserts drops
-after the call or concatenation. Unsupported ownership flows, mutable
-startup, escaping owners and cleanup pads are rejected before linking.
+after the call or concatenation. Unsupported ownership flows, dynamic
+container growth, escaping owners and cleanup pads are rejected before linking.
 
 For directly linked declarations the package command uses the existing
 native resolution, static archives, supported shared libraries and
@@ -242,6 +243,34 @@ and a literal read-only C record containing fixed integer fields and
 null empty lists. Record offsets come from the existing target layout.
 Nested nonempty arrays, general mutable records, callbacks and ownership
 transfer across the ABI remain unsupported.
+
+### Static ownership in counting mode
+
+The strict backend can scalar-replace a single exclusive static vector
+of fresh linear one-field owners. The vector must start empty. Its
+constructor can read arguments, produce output and return an empty
+vector or exit before main. A panic or cleanup pad in the initializer
+is rejected before linking. The vector cannot be shared with workers.
+
+All pushes and replacements must be in the entry block of main, with
+constant in-range indices. The compiler tracks which element each
+read observes. There is no vector allocation when no identity, address
+or capacity can be observed. On a normal return, replaced elements are
+due in replacement order, followed by the still-live elements in reverse
+construction order. The same ownership check and Coil drop methods as
+for local owners run at those release points. This specialization does
+not implement general heap traversal, aliasing, branch-dependent growth
+or unwind.
+
+The strict backend also recognizes constructors of fresh, drop-free
+groups of empty vectors when only lengths are observed. Internal index
+tables remain opaque. The compiler does not execute user code through
+the compile-time interpreter to obtain these results. The argument
+view accepts a pure empty-vector fallback, including at a loop header.
+
+Run the app gate above for output, failure status, cleanup order,
+unsupported writes and link checks. The strict builds always point the
+runtime override at an absent archive.
 
 ### Optional Linux x86-64 GNU integration test
 

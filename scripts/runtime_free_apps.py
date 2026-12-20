@@ -107,7 +107,10 @@ def gate(base, build, stdlib, spool, library, host):
     # Exercise the classified ABI and ordered cleanup on every native host.
     subprocess.run([cc, "-c", "tests/support/runtime_free_native.c", "-o", base / "extra.o"], check=True)
     subprocess.run(["ar", "rcs", archive, "extra.o"], cwd=base, check=True)
-    for fixture, expected, inputs in [("table", b"", []), ("native", b"", extra), ("cleanup", b"SYABNBBE", [])]:
+    for fixture, expected, inputs in [
+        ("table", b"", []), ("native", b"", extra), ("group", b"", []), ("args_fallback", b"", []),
+        ("static", b"ISPRYEBDCA", []), ("cleanup", b"SYABNBBE", []),
+    ]:
         src.write_bytes(Path(f"tests/runtime_free_{fixture}.coil.in").read_bytes())
         subprocess.run([cli, "package", *flags, "--no-build-cache", *inputs, src,
                         "-o", hosted], cwd=root, env=hosted_env, check=True)
@@ -116,10 +119,27 @@ def gate(base, build, stdlib, spool, library, host):
             for _ in range(3):
                 result = subprocess.run([app], cwd=home, env={}, capture_output=True, timeout=20)
                 assert (result.returncode, result.stdout, result.stderr) == (0, expected, b""), result
+            if fixture == "args_fallback":
+                bad = subprocess.run([app, "π", "bad"], cwd=home, env={}, capture_output=True, timeout=20)
+                assert (bad.returncode, bad.stdout, bad.stderr) == (31, b"", b""), bad
+            if fixture == "static":
+                failed = subprocess.run([app, "fail"], cwd=home, env={}, capture_output=True, timeout=20)
+                assert (failed.returncode, failed.stdout, failed.stderr) == (37, b"I", b""), failed
     print(host, "typed native calls and ordered cleanup passed")
     marker = base / "link.argv"
     marker.unlink()
     body = src.read_text()
+    static = Path("tests/runtime_free_static.coil.in").read_text()
+    for change, diagnostic in [
+        (static.replace("store[1] =", "store[4] ="), b"static vector"),
+        (static.replace("store[1] =", "let alias = store; store[1] =").replace("store.len()", "alias.len()"),
+         b"static vector"),
+        (static.replace("return Vec::new();", 'panic("failed"); return Vec::new();'), b"initializer"),
+    ]:
+        src.write_text(change)
+        result = subprocess.run([cli, "package", *flags, "--no-build-cache", "--runtime-free", src,
+                                 "-o", base / "unsafe"], cwd=root, env=env, capture_output=True)
+        assert result.returncode and diagnostic in result.stderr and not marker.exists(), result
     src.write_text(body.replace("a.id < b.id", "10 / id > 5"))
     result = subprocess.run([cli, "package", *flags, "--no-build-cache", "--runtime-free", src,
                              "-o", base / "unsafe"], cwd=root, env=env, capture_output=True)

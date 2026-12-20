@@ -12,7 +12,9 @@ use std::collections::BTreeSet;
 mod bootstrap_native;
 
 mod cleanup;
+mod groups;
 mod record;
+mod statics;
 mod text;
 pub use cleanup::Registry;
 mod bootstrap_bytes {
@@ -29,13 +31,13 @@ mod bootstrap_bytes {
             | "coil_bootstrap_system_alloc"
             | "coil_bootstrap_rf_drop"
             | "rf_literal"
-            | "rf_arg"
             | "rf_count"
             | "rf_exit" => (&[I64], Some(I64)),
             "free" => (&[I64], None),
             "memcpy" => (&[I64, I64, I64], Some(I64)),
             "rf_write" => (&[I64, I64], Some(I64)),
-            "rf_equal"
+            "rf_arg"
+            | "rf_equal"
             | "coil_bootstrap_rf_output"
             | "coil_bootstrap_rf_concat"
             | "coil_bootstrap_system_free"
@@ -408,6 +410,9 @@ fn check_worker(worker: &MirFunc) -> Result<(), String> {
 
 #[derive(Default)]
 pub struct Startup {
+    pub groups: std::collections::BTreeMap<u32, BTreeSet<u32>>,
+    pub vector_init: Option<MirFunc>,
+    pub empty_vectors: BTreeSet<u32>,
     /// Element width in words, followed by the unboxed payload.
     pub tables: std::collections::BTreeMap<u32, (usize, Vec<u64>)>,
     pub scalars: std::collections::BTreeMap<u32, u64>,
@@ -438,6 +443,25 @@ pub fn object(
         slots,
         crate::CAbi::of(module.isa()),
     );
+    if let Some(mut init) = startup.vector_init.clone() {
+        if text::spawns(&init)
+            || pool.prepare(&mut init, bodies, &[], false).is_none()
+            || pool.owns
+            || specialize(&mut init, bodies, &[], true, false).is_none()
+        {
+            return Err(format!("unsupported vector initializer: {}", pool.failure));
+        }
+        init.verify()?;
+        init.verify_dominance()?;
+        bootstrap_native::emit_words(&mut module, &init, "rf_init", &pool.returns);
+    }
+    if !startup.empty_vectors.is_empty() {
+        if !text || text::spawns(&main) {
+            return Err("unsupported shared static vector".into());
+        }
+        statics::lower(&mut main, &startup.empty_vectors)
+            .ok_or("unsupported static vector mutation or element lifetime")?;
+    }
     if text {
         pool.prepare(&mut main, bodies, &[], false).ok_or_else(|| {
             format!(
@@ -502,4 +526,33 @@ pub fn object(
         workers.len(),
         pool.values,
     ))
+}
+
+pub fn empty_vector(f: &compiler::native_mir::MirFunc) -> bool {
+    use compiler::native_mir::{MirAllocKind, MirInst::*, MirTy, Terminator};
+    let [b] = f.blocks.as_slice() else {
+        return false;
+    };
+    let [
+        Alloc {
+            dest,
+            kind: MirAllocKind::Array,
+            elems,
+            kinds: 2,
+        },
+        GcBarrier {
+            object,
+            dest: result,
+            ..
+        },
+    ] = b.insts.as_slice()
+    else {
+        return false;
+    };
+    f.params.is_empty()
+        && f.cleanup.is_none()
+        && f.ret_ty == Some(MirTy::HeapRef)
+        && dest == object
+        && elems.is_empty()
+        && matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:None,more}) if v==result && more.is_empty())
 }

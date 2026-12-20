@@ -60,8 +60,8 @@ extern int64_t coil_bootstrap_rf_drop(int64_t);
 static int count;
 static char **arguments;
 int64_t rf_count(int64_t unused) { (void)unused; return count; }
-int64_t rf_arg(int64_t i) {
-    if (i < 0 || i >= count) exit(1);
+int64_t rf_arg(int64_t length, int64_t i) {
+    if (i < 0 || i >= length || i >= count) exit(1);
     return (intptr_t)arguments[i];
 }
 int64_t rf_equal(int64_t a, int64_t b) {
@@ -226,6 +226,10 @@ int main(int argc, char **argv) {
     arguments = argv;
 #else
 int main(void) {
+#endif
+#ifdef RF_VECTOR_INIT
+    extern int64_t coil_bootstrap_rf_init(void);
+    (void)coil_bootstrap_rf_init();
 #endif
     (void)coil_bootstrap_rf_main();
     return 0;

@@ -1,0 +1,19 @@
+use env::{args, exit};
+
+fn empty() -> Vec<string> {
+    return Vec::new();
+}
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => empty(),
+    };
+    let i = 1;
+    while i < a.len() {
+        if a[i] == "bad" {
+            exit(31);
+        }
+        i = i + 1;
+    }
+}
