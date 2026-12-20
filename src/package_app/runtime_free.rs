@@ -104,6 +104,10 @@ pub(super) fn package(
                     startup.groups.insert(slot, fields);
                     continue;
                 }
+                if let Some(strings) = literal_table(&body.mir, &program.strings) {
+                    register_text(&mut startup, slot, strings)?;
+                    continue;
+                }
                 let data = constant_table(&body.mir)
                     .or_else(|| constructor(&body.mir, &bodies).and_then(constant_table))
                     .ok_or_else(|| {
@@ -157,6 +161,15 @@ pub(super) fn package(
                         | MatchPayload { .. }
                         | ProductLoad { .. }
                         | Panic { .. } => (),
+                        Call { target, .. } => {
+                            let callee = bodies
+                                .iter()
+                                .find(|b| b.entry == Some(*target))
+                                .map_or("<missing>", |b| b.name.as_str());
+                            return Err(format!(
+                                "unsupported initializer in {name}: call to {callee} ({target:?})"
+                            ));
+                        }
                         _ => return Err(format!("unsupported initializer in {name}: {i:?}")),
                     }
                 }
@@ -189,6 +202,28 @@ pub(super) fn package(
                     if matches!(snap.objects.get(index as usize),Some(common::SnapObject::Bytes(bytes)) if bytes.is_empty())
                     {
                         startup.tables.insert(slot, (1, vec![]));
+                        continue;
+                    }
+                    if let Some(common::SnapObject::Array {
+                        elem_kind: 2,
+                        words,
+                    }) = snap.objects.get(index as usize)
+                    {
+                        let entries = words
+                            .iter()
+                            .map(|word| match word {
+                                common::SnapWord::Ref {
+                                    index,
+                                    err_bit: false,
+                                } => match snap.objects.get(*index as usize) {
+                                    Some(common::SnapObject::String(s)) => Some(s.clone()),
+                                    _ => None,
+                                },
+                                _ => None,
+                            })
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or("unsupported reference table")?;
+                        register_text(&mut startup, slot, entries)?;
                         continue;
                     }
                     let (width, words) = match snap.objects.get(index as usize) {
@@ -605,4 +640,62 @@ fn literal_initializer(f: &compiler::native_mir::MirFunc) -> Option<Literal> {
         return None;
     }
     Some(literal)
+}
+
+// Store only validated literal ordinals. Reuse the same bounds-checked
+// lane accessor as scalar tables without exposing the indices as integers.
+fn register_text(
+    startup: &mut coil_native::runtime_free::Startup,
+    slot: u32,
+    entries: Vec<String>,
+) -> Result<(), String> {
+    if entries.is_empty() || entries.iter().any(|s| s.contains('\0')) {
+        return Err("unsupported literal table".into());
+    }
+    let start = startup.literals.len() as u64;
+    startup.literals.extend(entries);
+    startup.text_tables.insert(slot);
+    startup
+        .tables
+        .insert(slot, (1, (start..startup.literals.len() as u64).collect()));
+    Ok(())
+}
+fn literal_table(f: &compiler::native_mir::MirFunc, pool: &[String]) -> Option<Vec<String>> {
+    use compiler::native_mir::{MirAllocKind, MirInst, Terminator};
+    let [b] = f.blocks.as_slice() else {
+        return None;
+    };
+    let [
+        entries @ ..,
+        MirInst::Alloc {
+            dest,
+            kind: MirAllocKind::Array,
+            elems,
+            kinds: 2,
+        },
+        MirInst::GcBarrier {
+            object,
+            dest: result,
+            ..
+        },
+    ] = b.insts.as_slice()
+    else {
+        return None;
+    };
+    if f.cleanup.is_some()
+        || !f.params.is_empty()
+        || dest != object
+        || entries.len() != elems.len()
+        || !matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:None,more}) if v==result && more.is_empty())
+    {
+        return None;
+    }
+    entries
+        .iter()
+        .zip(elems)
+        .map(|(i, v)| match i {
+            MirInst::String { dest, idx } if dest == v => pool.get(*idx as usize).cloned(),
+            _ => None,
+        })
+        .collect()
 }

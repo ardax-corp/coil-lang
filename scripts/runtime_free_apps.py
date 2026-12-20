@@ -108,6 +108,8 @@ def gate(base, build, stdlib, spool, library, host):
         ("vectors", [([], 23, ""), (["-v", "run", *list("12345678")], 0, "run12345678-v"),
                      (["-q", "-v", "🍎", "π", ""], 0, "🍎π-q-v"),
                      (["-q", "run", *(["a"] * 513)], 0, "run" + "a" * 513 + "-q")]),
+        ("rows", [([], 0, ""), (list("0123456789"), 0, "".join("r:" + s for s in "0123456789")),
+                  (["α", "x", "🍎"] * 100, 0, "r:αr:xr:🍎" * 100)]),
         ("result", [([], 75, ""), (["hello", "π"], 3, ""), (["err🍎"], 1, "err🍎")]),
     ]:
         src.write_bytes(Path(f"tests/runtime_free_{fixture}.coil.in").read_bytes())
@@ -118,6 +120,17 @@ def gate(base, build, stdlib, spool, library, host):
             for app in (hosted, native):
                 result = subprocess.run([app, *args], cwd=home, env={}, capture_output=True, timeout=20)
                 assert (result.returncode, result.stdout, result.stderr) == (status, output.encode(), b""), result
+        if fixture == "rows":
+            subprocess.run([cli, "package", *flags, "--no-build-cache", "--runtime-free", src,
+                            "-o", probe], cwd=root, env=faults, check=True)
+            for failure in range(33):
+                result = subprocess.run([probe, *cases[1][0]], cwd=home, capture_output=True, timeout=20,
+                                        env={"RF_FAULT": str(failure), "RF_ROW_CASE": "1"})
+                chunks = ["r:" + s for s in cases[1][0]]
+                if failure > 22:
+                    del chunks[failure - 23]
+                expected = (1, b"") if 1 <= failure <= 22 else (0, "".join(chunks).encode())
+                assert (result.returncode, result.stdout, result.stderr) == (*expected, b""), result
         if fixture == "vectors":
             subprocess.run([cli, "package", *flags, "--no-build-cache", "--runtime-free", src,
                             "-o", probe], cwd=root, env=faults, check=True)
@@ -156,7 +169,10 @@ def gate(base, build, stdlib, spool, library, host):
     marker.unlink()
     body = src.read_text()
     static = Path("tests/runtime_free_static.coil.in").read_text()
+    rows = Path("tests/runtime_free_rows.coil.in").read_text()
     for change, diagnostic in [
+        (rows.replace("fn main()", "fn escape(string s) { let _=write(stdout(),to_bytes(s)); }\nfn main()")
+             .replace("let _=write(stdout(),to_bytes(rows[j]));", "escape(rows[j]);"), b"may escape"),
         (static.replace("store[1] =", "store[4] ="), b"static vector"),
         (static.replace("store[1] =", "let alias = store; store[1] =").replace("store.len()", "alias.len()"),
          b"static vector"),

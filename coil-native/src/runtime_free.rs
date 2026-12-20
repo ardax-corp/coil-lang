@@ -421,6 +421,8 @@ pub struct Startup {
     pub empty_vectors: BTreeSet<u32>,
     /// Element width in words, followed by the unboxed payload.
     pub tables: std::collections::BTreeMap<u32, (usize, Vec<u64>)>,
+    pub text_tables: BTreeSet<u32>,
+    pub literals: Vec<String>,
     pub text: std::collections::BTreeMap<u32, u32>,
     pub scalars: std::collections::BTreeMap<u32, u64>,
     pub registry: Registry,

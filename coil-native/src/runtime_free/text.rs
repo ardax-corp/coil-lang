@@ -84,7 +84,7 @@ impl<'a> Pool<'a> {
             imports,
             slots,
             abi,
-            values: vec![],
+            values: startup.literals.clone(),
             active: BTreeSet::new(),
             functions: BTreeMap::new(),
             signatures: BTreeMap::new(),
@@ -200,6 +200,7 @@ impl<'a> Pool<'a> {
         let mut result = None;
         let mut streams = BTreeSet::new();
         let mut tables = BTreeSet::new();
+        let mut text_tables = BTreeSet::new();
         let mut bindings = BTreeMap::new();
         let mut cells = BTreeMap::new();
         let mut pending = BTreeMap::new();
@@ -252,6 +253,8 @@ impl<'a> Pool<'a> {
         let mut unique = BTreeSet::new();
         let mut views = Views::default();
         let mut check_vectors = vec![];
+        let mut local = LocalRows::default();
+        local.escape.extend(f.params.iter().copied());
         let mut check_text = vec![];
 
         // Immutable byte views borrow the text storage. Pass the length as
@@ -537,6 +540,7 @@ impl<'a> Pool<'a> {
                             return None;
                         }
                         arrays.insert(*v);
+                        local.edges.push((*src, *v));
                         if *write {
                             unique.insert(*v);
                         }
@@ -551,6 +555,27 @@ impl<'a> Pool<'a> {
                         if uses[dest.index()] != 0 {
                             return None;
                         }
+                    }
+                    HostInvoke {
+                        dest,
+                        args,
+                        dest_hi: None,
+                        ..
+                    } if host(i, "string_keep") && args.len() == 1 && owned.contains(&args[0]) => {
+                        if !matches!(rest.first(),Some(ArrayPush{value,..}) if value==dest)
+                            || uses[dest.index()] != 1
+                        {
+                            return None;
+                        }
+                        owned.remove(&args[0]);
+                        owned.insert(*dest);
+                        out.push(Bin {
+                            dest: *dest,
+                            op: MirBinOp::BitOr,
+                            ty: MirTy::I64,
+                            lhs: args[0],
+                            rhs: args[0],
+                        });
                     }
                     HostInvoke {
                         dest,
@@ -575,7 +600,9 @@ impl<'a> Pool<'a> {
                         dest,
                         value,
                         owned: None,
-                    } if arrays.contains(array) && borrowed.contains(value) => {
+                    } if arrays.contains(array)
+                        && (borrowed.contains(value) || owned.contains(value)) =>
+                    {
                         let [
                             GcBarrier {
                                 object, dest: v, ..
@@ -590,6 +617,12 @@ impl<'a> Pool<'a> {
                         }
                         let slot = views.slot(&mut f.types);
                         arrays.insert(*v);
+                        local.edges.push((*v, *array));
+                        let adopt = owned.remove(value);
+                        if adopt {
+                            local.managed.insert(*array);
+                            watch(&mut f.types, out, *value);
+                        }
                         if !owned.is_empty() {
                             return None;
                         }
@@ -599,6 +632,14 @@ impl<'a> Pool<'a> {
                             "coil_bootstrap_rf_append",
                             &[slot, *array, *value],
                         ));
+                        if adopt {
+                            out.push(direct(
+                                fresh(&mut f.types),
+                                "coil_bootstrap_rf_adopt",
+                                &[next, *value],
+                            ));
+                            out.push(direct(fresh(&mut f.types), "rf_disarm", &[*value]));
+                        }
                         out.push(direct(*v, "rf_publish", &[next, *array]));
                         body = tail;
                         continue;
@@ -734,6 +775,7 @@ impl<'a> Pool<'a> {
                         args,
                     } if args.iter().any(|(_, v)| arrays.contains(v)) => {
                         arrays.insert(*dest);
+                        local.edges.extend(args.iter().map(|(_, v)| (*dest, *v)));
                         check_vectors.extend(args.iter().map(|(_, v)| *v));
                         let raw = fresh(&mut f.types);
                         out.push(Phi {
@@ -754,8 +796,47 @@ impl<'a> Pool<'a> {
                         dest, array, index, ..
                     } if arrays.contains(array) => {
                         borrowed.insert(*dest);
+                        if uses[dest.index()] != 1
+                            || !matches!(rest,[HostInvoke{args,..},Cow{..},GcBarrier{..},HostInvoke{..},..] if host(&rest[0],"to_bytes") && args.as_slice()==[*dest])
+                        {
+                            local.escape.insert(*array);
+                        }
                         out.push(direct(*dest, "rf_arg", &[*array, *index]));
                     }
+                    // Display of a proven borrowed string preserves its bytes and
+                    // lifetime. No allocation or managed read barrier is needed.
+                    Stringify {
+                        dest,
+                        src,
+                        tag: None,
+                    } if borrowed.contains(src) => {
+                        let [
+                            GcBarrier {
+                                dest: v, object, ..
+                            },
+                            tail @ ..,
+                        ] = rest
+                        else {
+                            return None;
+                        };
+                        if object != dest || uses[dest.index()] != 1 {
+                            return None;
+                        }
+                        borrowed.insert(*v);
+                        out.push(Bin {
+                            dest: *v,
+                            op: MirBinOp::BitOr,
+                            ty: MirTy::I64,
+                            lhs: *src,
+                            rhs: *src,
+                        });
+                        body = tail;
+                        continue;
+                    }
+                    ArrayLen { dest, array } if borrowed.contains(array) => {
+                        out.push(direct(*dest, "strlen", &[*array]));
+                    }
+                    Panic { .. } => return None,
                     String { dest, idx } => {
                         borrowed.insert(*dest);
                         self.literal(&mut f.types, out, *dest, *idx)?;
@@ -814,6 +895,20 @@ impl<'a> Pool<'a> {
                         });
                         body = tail;
                         continue;
+                    }
+                    LoadStatic { dest, slot } if self.startup.text_tables.contains(slot) => {
+                        let key = constant(&mut f.types, out, i64::from(*slot));
+                        out.push(direct(*dest, "rf_table", &[key]));
+                        text_tables.insert(*dest);
+                    }
+                    Index {
+                        dest, array, index, ..
+                    } if text_tables.contains(array) && f.types[dest.index()] == MirTy::HeapRef => {
+                        let key = fresh(&mut f.types);
+                        let scalar = constant(&mut f.types, out, -1);
+                        out.push(direct(key, "rf_lane", &[*array, *index, scalar]));
+                        out.push(direct(*dest, "rf_literal", &[key]));
+                        borrowed.insert(*dest);
                     }
                     LoadStatic { dest, slot } if self.startup.tables.contains_key(slot) => {
                         let key = constant(&mut f.types, out, i64::from(*slot));
@@ -919,7 +1014,9 @@ impl<'a> Pool<'a> {
                         );
                         out.push(i.clone());
                     }
-                    ArrayLen { dest, array } if tables.contains(array) => {
+                    ArrayLen { dest, array }
+                        if tables.contains(array) || text_tables.contains(array) =>
+                    {
                         out.push(direct(*dest, "rf_length", &[*array]))
                     }
                     LaneIndex {
@@ -959,6 +1056,7 @@ impl<'a> Pool<'a> {
                         dest_hi,
                         dest_more,
                     } if dest_more.is_empty() => {
+                        local.escape.extend(args.iter().copied());
                         let mut kinds = vec![];
                         let mut consumed = vec![];
                         for v in args {
@@ -1071,10 +1169,7 @@ impl<'a> Pool<'a> {
                         // A synchronous helper may exit before the caller resumes.
                         // Root consumed string temporaries for that path.
                         for v in &consumed {
-                            let z = constant(&mut f.types, out, 0);
-                            let frame = fresh(&mut f.types);
-                            out.push(direct(frame, "rf_record", &[*v, z]));
-                            out.push(direct(fresh(&mut f.types), "rf_watch", &[frame]));
+                            watch(&mut f.types, out, *v);
                         }
                         out.push(call);
                         if let Some((ptr, hi)) = cell {
@@ -1333,6 +1428,7 @@ impl<'a> Pool<'a> {
                 } else if owned.remove(v) {
                     Kind::Owned
                 } else if arrays.contains(v) && helper {
+                    local.escape.insert(*v);
                     Kind::Vector
                 } else if borrowed.contains(v) {
                     Kind::Text
@@ -1354,6 +1450,10 @@ impl<'a> Pool<'a> {
             || !check_vectors.iter().all(|v| arrays.contains(v))
             || !check_text.iter().all(|v| borrowed.contains(v))
         {
+            return None;
+        }
+        if !local.closed() {
+            self.failure = format!("{}: owned vector element may escape its frame", f.name);
             return None;
         }
         views.finish(f, result? == Kind::Vector)?;
@@ -1415,7 +1515,12 @@ pub(super) fn helpers(module: &mut ObjectModule, windows: bool) -> Result<(), Te
     for (name, imports) in [
         ("system_alloc", alloc),
         ("system_free", free),
-        ("rf_release", &["coil_bootstrap_system_free"]),
+        ("rf_drop", &["strlen", "coil_bootstrap_system_free"]),
+        (
+            "rf_release",
+            &["coil_bootstrap_system_free", "coil_bootstrap_rf_drop"],
+        ),
+        ("rf_adopt", &["coil_bootstrap_system_alloc", "rf_exit"]),
         ("rf_assign", &["coil_bootstrap_rf_release"]),
         (
             "rf_append",
@@ -1428,7 +1533,6 @@ pub(super) fn helpers(module: &mut ObjectModule, windows: bool) -> Result<(), Te
                 "coil_bootstrap_rf_assign",
             ],
         ),
-        ("rf_drop", &["strlen", "coil_bootstrap_system_free"]),
         (
             "rf_concat",
             &["strlen", "memcpy", "coil_bootstrap_system_alloc"],
@@ -1544,5 +1648,39 @@ impl Views {
             }
         }
         Some(())
+    }
+}
+
+fn watch(types: &mut Vec<MirTy>, out: &mut Vec<MirInst>, v: ValueId) {
+    let z = constant(types, out, 0);
+    let frame = fresh(types);
+    out.push(direct(frame, "rf_record", &[v, z]));
+    out.push(direct(fresh(types), "rf_watch", &[frame]));
+}
+
+// Borrowing an owned element across a call or mutation would need a
+// separate string owner. Require immediate discarded output for now.
+#[derive(Default)]
+struct LocalRows {
+    managed: BTreeSet<ValueId>,
+    escape: BTreeSet<ValueId>,
+    edges: Vec<(ValueId, ValueId)>,
+}
+impl LocalRows {
+    fn closed(mut self) -> bool {
+        if self.managed.is_empty() {
+            return true;
+        }
+        loop {
+            let count = self.managed.len();
+            for (a, b) in &self.edges {
+                if self.managed.contains(a) || self.managed.contains(b) {
+                    self.managed.extend([*a, *b]);
+                }
+            }
+            if self.managed.len() == count {
+                return self.managed.is_disjoint(&self.escape);
+            }
+        }
     }
 }

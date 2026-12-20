@@ -201,8 +201,8 @@ and checked scalar or pair reads are supported on the tables. A concatenation
 produces a unique allocation. An owned string must have one use in the
 same block, including transfer to a caller. Calls can borrow an owned
 argument only if the result cannot alias it. The compiler inserts drops
-after the call or concatenation. Unsupported ownership flows, dynamic
-container growth, escaping owners and cleanup pads are rejected before linking.
+after the call or concatenation. Unsupported ownership flows, escaping owners and
+cleanup pads are rejected before linking.
 
 For directly linked declarations the package command uses the existing
 native resolution, static archives, supported shared libraries and
@@ -270,7 +270,9 @@ the compile-time interpreter to obtain these results. The argument
 view accepts a pure empty-vector fallback, including at a loop header.
 
 Scalar startup accepts literal and restored words. Boolean and integer
-slots can be read and changed through helpers. Literal text is read-only.
+slots can be read and changed through helpers. Literal text and tables
+of NUL-free strings are read-only. The compiler validates each table
+element before emitting the literal indices.
 Floating-point constants can be present in startup, but the word emitter
 still rejects floating-point operations.
 
@@ -281,8 +283,13 @@ Incoming phi values are captured before assignments. A mutating helper
 writes through its caller's place. Returned vectors transfer into a
 caller-owned slot before the callee releases its views. Each frame has at
 most 1024 view slots. Allocation failure exits 1 and releases active
-views. Strings must outlive the vector, as argv and literals do. Retaining
-a concatenation, sharing a vector with a worker and general object
+views. Vectors passed to helpers must contain process-lifetime strings.
+A local vector can also take ownership of concatenations. The backing
+block retains a chain of string owners and can share a prefix on growth.
+Each link releases its string once when the last reference goes away.
+The compiler checks all aliases including loop back edges. Reads of
+these elements must feed immediate discarded output. Passing one to a
+helper or returning the vector, sharing with a worker and general object
 elements are unsupported. A direct two-lane result can carry a successful
 integer or borrowed error string with an immediate tag test.
 

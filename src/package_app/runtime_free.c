@@ -75,7 +75,7 @@ int64_t rf_wait_output(int64_t stream) {
 extern int64_t coil_bootstrap_rf_drop(int64_t);
 static int count;
 static char **arguments;
-// Strict text vectors contain only process-lifetime strings. A stack view
+// Strict text vectors retain literal, argv or owned strings. A stack view
 // owns a prefix. Appending to a shorter prefix forks before writing, so
 // loop-carried aliases can retain the old length without copying every push.
 extern int64_t coil_bootstrap_rf_release(int64_t);
@@ -112,9 +112,13 @@ int64_t rf_watch(int64_t slot) {
     watched = w;
     return 0;
 }
-int64_t rf_unwatch(int64_t text) {
+int64_t rf_disarm(int64_t text) {
     if (!watched || watched->text != text) abort();
     watched = watched->prev;
+    return 0;
+}
+int64_t rf_unwatch(int64_t text) {
+    rf_disarm(text);
     return coil_bootstrap_rf_drop(text);
 }
 int64_t rf_exit(int64_t code) {
@@ -130,7 +134,7 @@ int64_t rf_count(int64_t unused) {
 int64_t rf_view_length(int64_t id) { return (int64_t)view(id)->length; }
 int64_t rf_items(int64_t id) {
     const View *v = view(id);
-    return v->block ? v->block + 24 : (intptr_t)arguments;
+    return v->block ? v->block + 32 : (intptr_t)arguments;
 }
 int64_t rf_arg(int64_t id, int64_t i) {
     if ((uint64_t)i >= view(id)->length) rf_exit(1);
