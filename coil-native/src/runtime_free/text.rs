@@ -307,7 +307,6 @@ impl<'a> Pool<'a> {
         {
             return None;
         }
-        self.failure = format!("{}: unsupported object lifetime", f.name);
         let mut channel_calls = BTreeSet::new();
         if !self.startup.channels.is_empty() {
             self.failure = format!(
@@ -316,10 +315,9 @@ impl<'a> Pool<'a> {
             );
             channel_calls = channel::lower(self.startup, f, bodies)?;
         }
-        self.failure = format!("{}: unsupported shared storage", f.name);
+        self.failure = format!("{}: unsupported object lifetime", f.name);
         self.startup.buffers.lower(f, bodies)?;
         let atomic_calls = self.startup.buffers.lower_atomics(f, bodies)?;
-        self.failure = format!("{}: unsupported object lifetime", f.name);
         self.owns |= self.startup.registry.lower(f)?;
         let mut result = None;
         let mut streams = BTreeSet::new();
