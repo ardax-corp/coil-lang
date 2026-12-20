@@ -4848,9 +4848,11 @@ fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u64, aux: u64, e
     b.switch_to_block(blk);
     let params = b.block_params(blk).to_vec();
     let n = params.len();
-    let slot = b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, ((n + extra.len()).max(1) * 8) as u32, 3));
-    for (k, &p) in params.iter().enumerate() {
-        let w = match b.func.dfg.value_type(p) {
+    let at = runtime_free::addressable_words(b, n + extra.len(), |b, k| {
+        let Some(&p) = params.get(k) else {
+            return b.ins().iconst(types::I64, extra[k - n] as i64);
+        };
+        match b.func.dfg.value_type(p) {
             types::F64 => b.ins().bitcast(types::I64, MemFlagsData::new(), p),
             // A C `float`, widened exactly to the `float` coil takes.
             types::F32 => {
@@ -4862,14 +4864,8 @@ fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u64, aux: u64, e
                 b.ins().uextend(types::I64, nz)
             }
             _ => p,
-        };
-        b.ins().stack_store(types::I64, w, slot, (k * 8) as i32);
-    }
-    for (k, &w) in extra.iter().enumerate() {
-        let w = b.ins().iconst(types::I64, w as i64);
-        b.ins().stack_store(types::I64, w, slot, ((n + k) * 8) as i32);
-    }
-    let at = b.ins().stack_addr(types::I64, slot, 0);
+        }
+    });
     let pc = b.ins().iconst(types::I64, pc as i64);
     let aux = b.ins().iconst(types::I64, aux as i64);
     let n = b.ins().iconst(types::I64, n as i64);

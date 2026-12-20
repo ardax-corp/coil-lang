@@ -9,6 +9,26 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
+/// Materialize a contiguous, eight-byte aligned word array for a native call.
+/// Even the zero-argument thunk passes a valid address. The caller supplies
+/// ABI conversions and keeps any managed pointees live.
+pub(crate) fn addressable_words<'a>(
+    b: &mut FunctionBuilder<'a>,
+    count: usize,
+    mut word: impl FnMut(&mut FunctionBuilder<'a>, usize) -> cranelift_codegen::ir::Value,
+) -> cranelift_codegen::ir::Value {
+    use cranelift_codegen::ir::{StackSlotData, StackSlotKind};
+    let size = i32::try_from(count.max(1).checked_mul(8).unwrap()).unwrap();
+    let slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot, size as u32, 3,
+    ));
+    for k in 0..count {
+        let value = word(b, k);
+        b.ins().stack_store(I64, value, slot, (k * 8) as i32);
+    }
+    b.ins().stack_addr(I64, slot, 0)
+}
+
 pub fn module(target: &str) -> ObjectModule {
     configured_module(target, settings::builder())
 }
@@ -160,17 +180,9 @@ fn emit_body(
                     let symbol = &sig.symbol;
                     let inputs = &args[3..];
                     if matches!(symbol.as_str(), "rf_out_cell" | "rf_record") {
-                        use cranelift_codegen::ir::{StackSlotData, StackSlotKind};
-                        let slot = b.create_sized_stack_slot(StackSlotData::new(
-                            StackSlotKind::ExplicitSlot,
-                            (inputs.len() * 8) as u32,
-                            3,
-                        ));
-                        for (offset, input) in inputs.iter().enumerate() {
-                            let value = read!(input);
-                            b.ins().stack_store(I64, value, slot, (offset * 8) as i32);
-                        }
-                        let addr = b.ins().stack_addr(I64, slot, 0);
+                        let addr = addressable_words(&mut b, inputs.len(), |b, k| {
+                            b.use_var(regs[inputs[k].index()])
+                        });
                         b.def_var(regs[dest.index()], addr);
                         continue;
                     }
