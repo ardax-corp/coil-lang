@@ -620,7 +620,7 @@ pub const RUNTIME_ENTRIES: [(&str, &str); 46] = [
 /// The host natives the embedded `coil_rt` module's `host` implements
 /// (`coil_native_host` on the runtime written in Coil): a program that
 /// calls another through the dispatcher is refused before it links.
-pub const RUNTIME_HOST_NATIVES: [&str; 59] = [
+pub const RUNTIME_HOST_NATIVES: [&str; 61] = [
     "stdout",
     "stderr",
     "write",
@@ -680,6 +680,8 @@ pub const RUNTIME_HOST_NATIVES: [&str; 59] = [
     "clock_mono_nanos",
     "clock_sleep_ms",
     "startup_restore",
+    "io_wait_fd",
+    "io_wait_handle",
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated

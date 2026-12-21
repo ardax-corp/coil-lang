@@ -28,6 +28,7 @@ extern "c" {
     fn close(int fd) -> int;
     fn read(int fd, int buf, int n) -> int;
     fn poll(int fds, int n, int timeout) -> int;
+    fn fcntl(int fd, int cmd, int arg) -> int;
     fn munmap(int addr, int len) -> int;
     fn mprotect(int addr, int len, int prot) -> int;
     // Defined by the backend in machine code: a generator's stack switch.
@@ -327,6 +328,24 @@ fn string(int ctx, int idx) -> int {
     return load64(wrapping_add(table, wrapping_mul(idx, 8)));
 }
 
+// `write`, again after a signal and, a moment later, where a descriptor
+// that does not block is full (`stream` makes the standard ones so).
+#[no_alloc]
+fn write_some(int fd, int p, int n) -> int {
+    while true {
+        let w = write(fd, p, n);
+        if w >= 0 {
+            return w;
+        }
+        let e = load32(__errno_location());
+        if e == 11 || e == 35 {
+            let _ = poll(0, 0, 1);
+        } else if e != 4 {
+            return w;
+        }
+    }
+}
+
 // Standard error: the NUL-terminated text at `text` (none at 0).
 #[no_alloc]
 fn put(int text) {
@@ -339,7 +358,7 @@ fn put(int text) {
     }
     let at = 0;
     while at < n {
-        let w = write(2, wrapping_add(text, at), wrapping_sub(n, at));
+        let w = write_some(2, wrapping_add(text, at), wrapping_sub(n, at));
         if w <= 0 {
             return;
         }
@@ -352,7 +371,7 @@ fn put(int text) {
 fn put_bytes(int at, int n) {
     let done = 0;
     while done < n {
-        let w = write(2, wrapping_add(at, done), wrapping_sub(n, done));
+        let w = write_some(2, wrapping_add(at, done), wrapping_sub(n, done));
         if w <= 0 {
             return;
         }
@@ -3452,7 +3471,6 @@ fn call_value(int ctx, int callee, int args, int n, int dicts) -> int {
         n = left;
         dicts = 0;
     }
-    return 0;
 }
 
 // A buffer of `FN_ENTRY_WORDS` words for a call's arguments: one per
@@ -3622,13 +3640,28 @@ fn io_error_tag(int e) -> int {
     return 5;
 }
 
+// Reads and writes on descriptor `fd` do not block, as the hosted
+// runtime's streams never do: a call that would answers `WouldBlock`.
+#[no_alloc]
+fn set_nonblocking(int ctx, int fd) {
+    let flag = 2048;
+    if load64(wrapping_add(state(ctx), RT_OS)) == 1 {
+        flag = 4;
+    }
+    let was = c_int(fcntl(fd, 3, 0));
+    if was >= 0 && was & flag == 0 {
+        let _ = fcntl(fd, 4, was | flag);
+    }
+}
+
 // A stream object on descriptor `fd`, which lives as long as the program.
 #[no_alloc]
 fn stream(int ctx, int cell, int fd) -> int {
     let at = wrapping_add(state(ctx), cell);
-    if load64(at) != 0 {
+    if load64(at) != 0 && load64(wrapping_add(load64(at), STREAM_FD)) >= 0 {
         return load64(at);
     }
+    set_nonblocking(ctx, fd);
     let class = generic_class(ctx, 16);
     let o = new_object(ctx, class, KIND_STREAM);
     store32(wrapping_add(o, LAYOUT_HEADER_COUNT), LAYOUT_COUNT_IMMORTAL);
@@ -5877,10 +5910,197 @@ fn host_map(int ctx, int id, int args, int n, int a0, int a1, int a2) -> int {
 // Files (`machine::io`): a stream object holds its descriptor, -1 once
 // closed. A stream's last owner letting go closes it.
 
+// A task's record, in the C heap: first what `coil_rt_fiber_start` keeps
+// (the scheduler's stack pointer, the task's, the result of `task_main`
+// and the done flag), then its stack, id, state, cancel progress, `shield`
+// depth, whether it ran, what it waits on and that wait's argument, the
+// word its wait returns, whether switching in delivers a cancel, its
+// generator object, its scope's id, its link on the run queue (and
+// whether it is on it), on a wait list (and that list's head, while it is
+// on one), the tasks joining it, its panic message, how it ends once the
+// tasks of its scopes have (that state + 1), its deadline and timer link
+// (and whether it is on the timer list), the running generator and stack
+// limit it waits with, its body's code, the next task of its scope, then
+// its body's words.
+const T_STACK = 32;
+
+const T_ID = 40;
+
+const T_STATE = 48;
+
+const T_CANCEL = 56;
+
+const T_SHIELD = 64;
+
+const T_STARTED = 72;
+
+const T_BLOCK = 80;
+
+const T_ARG = 88;
+
+const T_WAKE = 96;
+
+const T_DELIVER = 104;
+
+const T_CORO = 112;
+
+const T_SCOPE = 120;
+
+const T_NEXT_RUN = 128;
+
+const T_QUEUED = 136;
+
+const T_NEXT_WAIT = 144;
+
+const T_LINKED = 152;
+
+const T_JOINERS = 160;
+
+const T_PANIC = 168;
+
+const T_ENDING = 176;
+
+const T_DEADLINE = 184;
+
+const T_NEXT_TIMER = 192;
+
+const T_TIMER = 200;
+
+const T_GEN = 208;
+
+const T_LIMIT = 216;
+
+const T_CODE = 224;
+
+const T_SIBLING = 232;
+
+// What a task parked on I/O waits for: `poll`'s events and the deadline (0:
+// none); its descriptor is its argument.
+const T_EVENTS = 240;
+
+const T_UNTIL = 248;
+
+const T_WORDS = 256;
+
+const T_BYTES = 384;
+
+// A task's state (`machine::task::TaskState`, as the state machine codes
+// it).
+const TS_READY = 0;
+
+const TS_RUNNING = 1;
+
+const TS_BLOCKED = 2;
+
+const TS_DONE = 3;
+
+const TS_FAILED = 4;
+
+const TS_DROPPED = 5;
+
+const TS_ENDING = 6;
+
+// Cancel progress: none, requested, unwinding.
+const TC_NONE = 0;
+
+const TC_REQUESTED = 1;
+
+const TC_UNWINDING = 2;
+
+// What a blocked task waits on.
+const TB_NONE = 0;
+
+const TB_IO = 1;
+
+const TB_JOIN = 2;
+
+const TB_SCOPE = 3;
+
+const TB_SLEEP = 4;
+
+const TB_CANCEL = 5;
+
+const TB_COND = 6;
+
+// The status words the scheduler natives return (`task::status_*`).
+const ST_OK = 0;
+
+const ST_PANICKED = 1;
+
+const ST_CANCELLED = 2;
+
+const ST_DEADLOCK = 3;
+
+// A scope's record: the task that opened it, its count of unfinished
+// tasks, whether its body returned, its failure's message (0: none), its
+// first and last task.
+const SC_OWNER = 0;
+
+const SC_UNFINISHED = 8;
+
+const SC_CLOSED = 16;
+
+const SC_FAILED = 24;
+
+const SC_CHILDREN = 32;
+
+const SC_LAST = 40;
+
+const SC_BYTES = 48;
+
+// The scheduler: the running task, the run queue's ends, the tasks by id
+// and the scopes by id (each a buffer, a length and a capacity), the
+// sleeping tasks by deadline, the tasks waiting on a condition, the count
+// of tasks not finished, the root task, the count of open scopes, the tasks
+// parked on I/O, the `poll` array for them and its room, and the turns
+// taken.
+const S_CURRENT = 0;
+
+const S_RUN_HEAD = 8;
+
+const S_RUN_TAIL = 16;
+
+const S_TASKS = 24;
+
+const S_SCOPES = 48;
+
+const S_TIMERS = 72;
+
+const S_CONDS = 80;
+
+const S_LIVE = 88;
+
+const S_ROOT = 96;
+
+const S_OPEN = 104;
+
+const S_IO = 112;
+
+const S_FDS = 120;
+
+const S_FDS_CAP = 128;
+
+const S_TURNS = 136;
+
+const S_BYTES = 144;
+
 // `IoError` variants (`machine::io::IoErrorTag`).
 const IO_ALREADY_CLOSED = 3;
 
 const IO_INVALID_INPUT = 4;
+
+const IO_TIMED_OUT = 8;
+
+// How an I/O wait ends.
+const IW_READY = 0;
+
+const IW_CLOSED = 1;
+
+const IW_TIMED_OUT = 2;
+
+const IW_CANCELLED = 3;
+
+const IW_FAILED = 4;
 
 // The C `open` flags of the target system (`RT_OS`): write only, read and
 // write, create, truncate, append, close on exec.
@@ -5957,6 +6177,7 @@ fn open_mode(int ctx, int m) -> int {
 // A new stream object of descriptor `fd`.
 #[no_alloc]
 fn new_stream(int ctx, int fd) -> int {
+    set_nonblocking(ctx, fd);
     let o = new_object(ctx, generic_class(ctx, 16), KIND_STREAM);
     store64(wrapping_add(o, STREAM_FD), fd);
     return o;
@@ -6007,6 +6228,7 @@ fn host_close(int ctx, int how, int s) -> int {
         return host_enum(ctx, how, 1, unit_enum(ctx, IO_ALREADY_CLOSED), 1);
     }
     store64(wrapping_add(s, STREAM_FD), -1);
+    let _ = io_closed(sched(ctx), fd);
     if fd > 2 {
         close(fd);
     }
@@ -6104,8 +6326,78 @@ fn io_err(int ctx, int e) -> int {
     return o;
 }
 
-// `await_readable(s)` / `await_writable(s)` outside a task: wait until the
-// descriptor is ready (`poll`), then `Ok(())`.
+// Wait until descriptor `fd` is ready for `events` (`poll`'s), at most `ms`
+// milliseconds (negative: no limit): a task parks, a lone thread blocks.
+// `IW_READY`, `IW_CLOSED`, `IW_TIMED_OUT`, `IW_CANCELLED` (the unwind is
+// armed) or `IW_FAILED` (`errno` says why).
+#[no_alloc]
+fn io_wait(int ctx, int fd, int events, int ms) -> int {
+    let p = wrapping_add(state(ctx), RT_PAIR);
+    let deadline = 0;
+    if ms > 0 && ms < 9000000000000 {
+        deadline = wrapping_add(clock_nanos(ctx, 1), wrapping_mul(ms, 1000000));
+    }
+    let limit = 0;
+    while true {
+        store32(p, fd);
+        store32(wrapping_add(p, 4), events);
+        let r = c_int(poll(p, 1, limit));
+        if r > 0 {
+            // `POLLNVAL`: no open descriptor.
+            if (load32(wrapping_add(p, 4)) >> 16) & 32 != 0 {
+                store32(__errno_location(), 9);
+                return IW_FAILED;
+            }
+            return IW_READY;
+        }
+        if r < 0 && errno_value() != 4 {
+            return IW_FAILED;
+        }
+        if ms == 0 {
+            return IW_TIMED_OUT;
+        }
+        let s = sched(ctx);
+        if s != 0 {
+            let t = sched_current(s);
+            store64(wrapping_add(t, T_EVENTS), events);
+            store64(wrapping_add(t, T_UNTIL), deadline);
+            let wake = sched_block(ctx, s, TB_IO, fd);
+            if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
+                return IW_CANCELLED;
+            }
+            return wake;
+        }
+        limit = -1;
+        if deadline != 0 {
+            let left = wrapping_sub(deadline, clock_nanos(ctx, 1));
+            if left <= 0 {
+                return IW_TIMED_OUT;
+            }
+            limit = poll_millis(left);
+        }
+    }
+}
+
+// `Result<unit, IoError>` of a wait's end `w` (`IW_*`).
+#[no_alloc]
+fn io_waited(int ctx, int how, int w) -> int {
+    if w == IW_CANCELLED {
+        return 0;
+    }
+    if w == IW_READY {
+        return host_enum(ctx, how, 0, 0, 1);
+    }
+    let e = IO_TIMED_OUT;
+    if w == IW_CLOSED {
+        e = IO_ALREADY_CLOSED;
+    } else if w == IW_FAILED {
+        e = io_error_tag(errno_value());
+    }
+    return host_enum(ctx, how, 1, unit_enum(ctx, e), 1);
+}
+
+// `await_readable(s)` / `await_writable(s)`: wait until the stream is ready
+// for `events`.
 #[no_alloc]
 fn host_await(int ctx, int how, int s, int events) -> int {
     if s == 0 || load8(s) != KIND_STREAM {
@@ -6115,17 +6407,7 @@ fn host_await(int ctx, int how, int s, int events) -> int {
     if fd < 0 {
         return host_enum(ctx, how, 1, unit_enum(ctx, IO_ALREADY_CLOSED), 1);
     }
-    let p = wrapping_add(state(ctx), RT_PAIR);
-    store32(p, fd);
-    store32(wrapping_add(p, 4), events);
-    let r = c_int(poll(p, 1, -1));
-    while r < 0 && errno_value() == 4 {
-        r = c_int(poll(p, 1, -1));
-    }
-    if r < 0 {
-        return io_result(ctx, how, r);
-    }
-    return host_enum(ctx, how, 0, 0, 1);
+    return io_waited(ctx, how, io_wait(ctx, fd, events, -1));
 }
 
 // `coil_native_host(ctx, id, how, args, n)`: host native `id` on the
@@ -6204,7 +6486,14 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
         return host_write(ctx, how, a0, a1, a2);
     }
     if id == 8 {
-        return host_enum(ctx, how, 0, 0, 1);
+        return host_await(ctx, how, a0, 4);
+    }
+    // `io_wait_fd(fd, ms)`, `io_wait_handle(handle, ms)`.
+    if id == 267 || id == 268 {
+        if a0 < 0 || a0 > 2147483647 {
+            return host_enum(ctx, how, 1, unit_enum(ctx, IO_INVALID_INPUT), 1);
+        }
+        return io_waited(ctx, how, io_wait(ctx, a0, 1, a1));
     }
     if id == 11 {
         return to_bytes(ctx, a0);
@@ -6624,34 +6913,54 @@ fn gen_yield(int ctx, int value) -> int {
     return load64(wrapping_add(f, FIBER_SEND));
 }
 
-// Run the cleanup pads recorded after `mark` (the list's end before; 0:
-// the list was empty), innermost first, each on a fresh unwind. A panic
-// in one stays raised and the rest are dropped.
+// Take the cleanup pads recorded after `mark` (the list's end before; 0:
+// the list was empty) off the list: the first of them, or 0.
+#[no_alloc]
+fn take_pads(int rt, int mark) -> int {
+    let at = mark;
+    if mark == 0 {
+        at = wrapping_add(rt, RT_PADS);
+    }
+    let pad = load64(at);
+    store64(at, 0);
+    store64(wrapping_add(rt, RT_PADS_END), mark);
+    return pad;
+}
+
+// Run the cleanup pads recorded after `mark`, innermost first, each on a
+// fresh unwind. One that panics does not stop the rest; the pads its own
+// unwind left run after them. 1, with the last panic raised, when any did.
 #[no_alloc]
 fn run_pads_after(int ctx, int mark) -> int {
     let rt = state(ctx);
-    let pad = 0;
-    if mark == 0 {
-        pad = load64(wrapping_add(rt, RT_PADS));
-        store64(wrapping_add(rt, RT_PADS), 0);
-    } else {
-        pad = load64(mark);
-        store64(mark, 0);
-    }
-    store64(wrapping_add(rt, RT_PADS_END), mark);
+    let pad = take_pads(rt, mark);
     let panicked = 0;
+    let trap = 0;
+    let message = 0;
     while pad != 0 {
-        let next = load64(pad);
-        if panicked == 0 {
-            store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
-            store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
-            let _ = coil_rt_call2(load64(wrapping_add(pad, 8)), ctx, wrapping_add(pad, 24));
-            if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == LAYOUT_BAIL_PANIC {
-                panicked = 1;
+        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
+        store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
+        store64(wrapping_add(rt, RT_MESSAGE), 0);
+        let _ = coil_rt_call2(load64(wrapping_add(pad, 8)), ctx, wrapping_add(pad, 24));
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == LAYOUT_BAIL_PANIC {
+            panicked = 1;
+            trap = load64(wrapping_add(ctx, LAYOUT_CTX_TRAP));
+            message = load64(wrapping_add(rt, RT_MESSAGE));
+            // Off the list at once: a later pad may switch tasks.
+            let last = pad;
+            while load64(last) != 0 {
+                last = load64(last);
             }
+            store64(last, take_pads(rt, mark));
         }
+        let next = load64(pad);
         free(pad);
         pad = next;
+    }
+    if panicked != 0 {
+        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
+        store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), trap);
+        store64(wrapping_add(rt, RT_MESSAGE), message);
     }
     return panicked;
 }
@@ -6719,15 +7028,12 @@ fn print_str(int ctx, int word) -> int {
     let p = string_bytes(word);
     let n = string_len(word);
     let at = 0;
-    let tries = 0;
-    while at < n && tries < 1000000 {
-        let w = write(1, wrapping_add(p, at), wrapping_sub(n, at));
-        if w > 0 {
-            at = wrapping_add(at, w);
-        } else if w == 0 || errno_value() != 4 {
+    while at < n {
+        let w = write_some(1, wrapping_add(p, at), wrapping_sub(n, at));
+        if w <= 0 {
             return 0;
         }
-        tries = wrapping_add(tries, 1);
+        at = wrapping_add(at, w);
     }
     return 0;
 }
@@ -6996,162 +7302,6 @@ fn eq(int ctx, int a, int b) -> int {
 
 // Where the clock's `timespec` goes in the number scratch.
 const NUM_TS = 3840;
-
-// A task's record, in the C heap: first what `coil_rt_fiber_start` keeps
-// (the scheduler's stack pointer, the task's, the result of `task_main`
-// and the done flag), then its stack, id, state, cancel progress, `shield`
-// depth, whether it ran, what it waits on and that wait's argument, the
-// word its wait returns, whether switching in delivers a cancel, its
-// generator object, its scope's id, its link on the run queue (and
-// whether it is on it), on a wait list (and that list's head, while it is
-// on one), the tasks joining it, its panic message, how it ends once the
-// tasks of its scopes have (that state + 1), its deadline and timer link
-// (and whether it is on the timer list), the running generator and stack
-// limit it waits with, its body's code, the next task of its scope, then
-// its body's words.
-const T_STACK = 32;
-
-const T_ID = 40;
-
-const T_STATE = 48;
-
-const T_CANCEL = 56;
-
-const T_SHIELD = 64;
-
-const T_STARTED = 72;
-
-const T_BLOCK = 80;
-
-const T_ARG = 88;
-
-const T_WAKE = 96;
-
-const T_DELIVER = 104;
-
-const T_CORO = 112;
-
-const T_SCOPE = 120;
-
-const T_NEXT_RUN = 128;
-
-const T_QUEUED = 136;
-
-const T_NEXT_WAIT = 144;
-
-const T_LINKED = 152;
-
-const T_JOINERS = 160;
-
-const T_PANIC = 168;
-
-const T_ENDING = 176;
-
-const T_DEADLINE = 184;
-
-const T_NEXT_TIMER = 192;
-
-const T_TIMER = 200;
-
-const T_GEN = 208;
-
-const T_LIMIT = 216;
-
-const T_CODE = 224;
-
-const T_SIBLING = 232;
-
-const T_WORDS = 240;
-
-const T_BYTES = 368;
-
-// A task's state (`machine::task::TaskState`, as the state machine codes
-// it).
-const TS_READY = 0;
-
-const TS_RUNNING = 1;
-
-const TS_BLOCKED = 2;
-
-const TS_DONE = 3;
-
-const TS_FAILED = 4;
-
-const TS_DROPPED = 5;
-
-const TS_ENDING = 6;
-
-// Cancel progress: none, requested, unwinding.
-const TC_NONE = 0;
-
-const TC_REQUESTED = 1;
-
-const TC_UNWINDING = 2;
-
-// What a blocked task waits on.
-const TB_NONE = 0;
-
-const TB_JOIN = 2;
-
-const TB_SCOPE = 3;
-
-const TB_SLEEP = 4;
-
-const TB_CANCEL = 5;
-
-const TB_COND = 6;
-
-// The status words the scheduler natives return (`task::status_*`).
-const ST_OK = 0;
-
-const ST_PANICKED = 1;
-
-const ST_CANCELLED = 2;
-
-const ST_DEADLOCK = 3;
-
-// A scope's record: the task that opened it, its count of unfinished
-// tasks, whether its body returned, its failure's message (0: none), its
-// first and last task.
-const SC_OWNER = 0;
-
-const SC_UNFINISHED = 8;
-
-const SC_CLOSED = 16;
-
-const SC_FAILED = 24;
-
-const SC_CHILDREN = 32;
-
-const SC_LAST = 40;
-
-const SC_BYTES = 48;
-
-// The scheduler: the running task, the run queue's ends, the tasks by id
-// and the scopes by id (each a buffer, a length and a capacity), the
-// sleeping tasks by deadline, the tasks waiting on a condition, the count
-// of tasks not finished, the root task and the count of open scopes.
-const S_CURRENT = 0;
-
-const S_RUN_HEAD = 8;
-
-const S_RUN_TAIL = 16;
-
-const S_TASKS = 24;
-
-const S_SCOPES = 48;
-
-const S_TIMERS = 72;
-
-const S_CONDS = 80;
-
-const S_LIVE = 88;
-
-const S_ROOT = 96;
-
-const S_OPEN = 104;
-
-const S_BYTES = 112;
 
 // The scheduler, or 0.
 #[no_alloc]
@@ -7776,12 +7926,12 @@ fn task_main(int ctx, int t) -> int {
     // The `defer`s this unwind recorded are all the list holds: every
     // other unwind ran its own before a task could switch.
     if run_pads_after(ctx, 0) != 0 {
-        if load64(wrapping_add(t, T_PANIC)) == 0 {
-            store64(
-                wrapping_add(t, T_PANIC),
-                task_message(ctx, load64(wrapping_add(ctx, LAYOUT_CTX_TRAP))),
-            );
-        }
+        // The panic raised last is the one the task reports.
+        let _ = rc(ctx, load64(wrapping_add(t, T_PANIC)), 1);
+        store64(
+            wrapping_add(t, T_PANIC),
+            task_message(ctx, load64(wrapping_add(ctx, LAYOUT_CTX_TRAP))),
+        );
         let _ = clear_panic(ctx);
     }
     return 1;
@@ -7830,25 +7980,114 @@ fn task_run(int ctx, int s, int t) -> int {
     return 0;
 }
 
-// Wait for the earliest timer and wake the sleepers that are due. 0 when
-// nothing could wake a task.
+// Milliseconds of `ns` nanoseconds for `poll`, rounded up.
 #[no_alloc]
-fn sched_events(int ctx, int s) -> int {
-    let first = load64(wrapping_add(s, S_TIMERS));
-    if first == 0 {
+fn poll_millis(int ns) -> int {
+    let ms = coil_rt_udiv(wrapping_add(ns, 999999), 1000000);
+    if ms > 2147483647 {
+        return 2147483647;
+    }
+    return ms;
+}
+
+// Descriptor `fd` closes: the tasks parked on it wake with that.
+#[no_alloc]
+fn io_closed(int s, int fd) -> int {
+    if s == 0 {
         return 0;
     }
-    let now = clock_nanos(ctx, 1);
-    let due = load64(wrapping_add(first, T_DEADLINE));
-    if due > now {
-        let _ = sleep_nanos(ctx, wrapping_sub(due, now));
-        now = clock_nanos(ctx, 1);
+    let t = load64(wrapping_add(s, S_IO));
+    while t != 0 {
+        let next = load64(wrapping_add(t, T_NEXT_WAIT));
+        if load64(wrapping_add(t, T_ARG)) == fd {
+            let _ = make_ready(s, t, IW_CLOSED);
+        }
+        t = next;
     }
+    return 0;
+}
+
+// Poll the parked tasks' descriptors, at most `ms` milliseconds (negative:
+// no limit), and wake those that are ready.
+#[no_alloc]
+fn io_poll(int s, int ms) -> int {
+    let n = 0;
+    let t = load64(wrapping_add(s, S_IO));
+    while t != 0 {
+        if n == load64(wrapping_add(s, S_FDS_CAP)) {
+            let grown = wrapping_mul(wrapping_add(n, 8), 2);
+            let fds = realloc(load64(wrapping_add(s, S_FDS)), wrapping_mul(grown, 8));
+            if fds == 0 {
+                out_of_memory();
+            }
+            store64(wrapping_add(s, S_FDS), fds);
+            store64(wrapping_add(s, S_FDS_CAP), grown);
+        }
+        let p = wrapping_add(load64(wrapping_add(s, S_FDS)), wrapping_mul(n, 8));
+        store32(p, load64(wrapping_add(t, T_ARG)));
+        store32(wrapping_add(p, 4), load64(wrapping_add(t, T_EVENTS)));
+        n = wrapping_add(n, 1);
+        t = load64(wrapping_add(t, T_NEXT_WAIT));
+    }
+    if n == 0 {
+        return 0;
+    }
+    let r = c_int(poll(load64(wrapping_add(s, S_FDS)), n, ms));
+    if r == 0 || r < 0 && errno_value() == 4 {
+        return 0;
+    }
+    // A `poll` that fails wakes them all: each call sees its own error.
+    let p = load64(wrapping_add(s, S_FDS));
+    t = load64(wrapping_add(s, S_IO));
+    while t != 0 {
+        let next = load64(wrapping_add(t, T_NEXT_WAIT));
+        if r < 0 || load32(wrapping_add(p, 4)) >> 16 != 0 {
+            let _ = make_ready(s, t, IW_READY);
+        }
+        p = wrapping_add(p, 8);
+        t = next;
+    }
+    return 0;
+}
+
+// Wake the tasks whose descriptors are ready, then those whose time is up;
+// `wait`: every task waits, so wait for the first of either. 0 when nothing
+// could wake a task.
+#[no_alloc]
+fn sched_events(int ctx, int s, bool wait) -> int {
+    let first = load64(wrapping_add(s, S_TIMERS));
+    let parked = load64(wrapping_add(s, S_IO)) != 0;
+    if first == 0 && !parked {
+        return 0;
+    }
+    let left = 0;
+    if first != 0 && wait {
+        left = wrapping_sub(load64(wrapping_add(first, T_DEADLINE)), clock_nanos(ctx, 1));
+    }
+    if parked {
+        let ms = 0;
+        if first == 0 && wait {
+            ms = -1;
+        } else if left > 0 {
+            ms = poll_millis(left);
+        }
+        let _ = io_poll(s, ms);
+    } else if left > 0 {
+        let _ = sleep_nanos(ctx, left);
+    }
+    if load64(wrapping_add(s, S_TIMERS)) == 0 {
+        return 1;
+    }
+    let now = clock_nanos(ctx, 1);
     while load64(wrapping_add(s, S_TIMERS)) != 0 &&
           load64(wrapping_add(load64(wrapping_add(s, S_TIMERS)), T_DEADLINE)) <= now {
         let t = load64(wrapping_add(s, S_TIMERS));
+        let wake = 0;
+        if load64(wrapping_add(t, T_BLOCK)) == TB_IO {
+            wake = IW_TIMED_OUT;
+        }
         let _ = timer_unlink(s, t);
-        let _ = make_ready(s, t, 0);
+        let _ = make_ready(s, t, wake);
     }
     return 1;
 }
@@ -7858,9 +8097,15 @@ fn sched_events(int ctx, int s) -> int {
 fn sched_loop(int ctx, int s) -> int {
     let root = load64(wrapping_add(s, S_ROOT));
     while true {
+        // Tasks that keep yielding do not hold up timers and I/O.
+        let turns = wrapping_add(load64(wrapping_add(s, S_TURNS)), 1);
+        store64(wrapping_add(s, S_TURNS), turns);
+        if turns & 31 == 0 {
+            let _ = sched_events(ctx, s, false);
+        }
         let t = run_pop(s);
         if t == 0 {
-            if sched_events(ctx, s) == 0 {
+            if sched_events(ctx, s, true) == 0 {
                 // Every task waits on another: the root's wait reports it.
                 let _ = make_ready(s, root, ST_DEADLOCK);
             }
@@ -7897,7 +8142,6 @@ fn sched_loop(int ctx, int s) -> int {
             }
         }
     }
-    return 0;
 }
 
 // The current task waits on `kind` (`TB_NONE`: it is ready again at
@@ -7928,6 +8172,11 @@ fn sched_block(int ctx, int s, int kind, int arg) -> int {
             let _ = wait_append(wrapping_add(s, S_CONDS), t);
         } else if kind == TB_SLEEP {
             let _ = timer_add(s, t, arg);
+        } else if kind == TB_IO {
+            let _ = wait_append(wrapping_add(s, S_IO), t);
+            if load64(wrapping_add(t, T_UNTIL)) != 0 {
+                let _ = timer_add(s, t, load64(wrapping_add(t, T_UNTIL)));
+            }
         }
     }
     if t == load64(wrapping_add(s, S_ROOT)) {

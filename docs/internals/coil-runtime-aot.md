@@ -134,7 +134,7 @@ of `examples/*.coil` that link with no Rust symbol.
 On Linux x86-64, `coil package --runtime coil` covers steps 0 to 6 and the
 task half of step 7: counts, copy on write, `drop`, strings, vectors, maps,
 file I/O, function values of every shape, generators, tasks (spawn, join,
-cancel, timers, channels), module values restored at startup and pending
+cancel, timers, channels, I/O waits that park only their task), module values restored at startup and pending
 `defer`s after a panic. `tests/coil_runtime_cli.rs` holds the regression
 tests. A program that needs a helper or host native without a Coil body
 fails to package with the list.
@@ -142,8 +142,8 @@ fails to package with the list.
 Not there yet:
 
 - Threads and auto-par (`thread_*`), sockets, the `gc_*` handles and packed
-  float math fail to package.
-- An I/O wait in a task blocks the other tasks.
+  float math fail to package. So does a program with contracts
+  (`contract_fail`).
 - **There is no cycle collector, and nothing refuses a program that can
   make cycles**: a cycle is never freed and its `drop`s never run
   (`tests/mem/cycle_roots.coil` shows it).

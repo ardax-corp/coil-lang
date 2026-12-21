@@ -25,7 +25,7 @@ fn run_file(name: &str, file: &Path) -> Output {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut cmd = Command::new(bin);
-    cmd.arg("package").arg(file).arg("--include-tests").args(["--runtime", "coil", "-o"]).arg(dir.join("app"));
+    cmd.arg("package").arg(file).arg("--include-tests").args(["-A", "--runtime", "coil", "-o"]).arg(dir.join("app"));
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
@@ -65,13 +65,15 @@ fn a_panic_runs_the_pending_defers() {
     assert!(String::from_utf8_lossy(&run.stderr).contains("index out of bounds"), "{}", String::from_utf8_lossy(&run.stderr));
 }
 
-/// The language's own tests of calls through function values: partial
+/// The language's own tests of calls through function values (partial
 /// applications, rest parameters, calls past the arity, generic values with
-/// their evidence, two-word results and generators of many parameters.
+/// their evidence, two-word results, generators of many parameters) and of
+/// `defer`s that panic.
 #[test]
-fn function_value_tests_pass() {
+fn language_tests_pass() {
     let tests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
     for name in [
+        "control_flow/defer_panic_order",
         "functions/closure_call_shapes",
         "functions/closure_over_application",
         "functions/fn_value_pair_return",
@@ -84,6 +86,22 @@ fn function_value_tests_pass() {
     }
 }
 
+/// A task parked in a stream read, two calls down, lets the others run; a
+/// write, a cancel, a timeout and a close each end the wait.
+#[test]
+fn a_parked_read_lets_other_tasks_run() {
+    let fifo = std::env::temp_dir().join(format!("coil_runtime_fifo_{}", std::process::id()));
+    let _ = std::fs::remove_file(&fifo);
+    assert!(Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success());
+    let run = run_with("io", &IO.replace("FIFO_PATH", &fifo.display().to_string()));
+    let _ = std::fs::remove_file(&fifo);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(
+        stdout(&run),
+        "tick 0\ntick 1\ntick 2\nread 3 first 65\ncancelled read's defer\ncancelled\ntimed out\nclosed\nbad fd\n"
+    );
+}
+
 const STARTUP: &str = r#"use io::sync::println;
 use string::format;
 
@@ -93,6 +111,87 @@ const NUMBERS = [40, 2];
 fn main() {
     println(NAMES[2]);
     println(format("%i", NUMBERS[0] + NUMBERS[1]));
+}
+"#;
+
+const IO: &str = r#"use io::{open, Stream, IoError, close, write, wait_fd};
+use io::sync::{println, read_exact};
+use string::format;
+use task::{scope, Scope, TaskError, sleep, timeout};
+
+fn helper_a(Stream s) -> string {
+    return helper_b(s);
+}
+
+fn helper_b(Stream s) -> string {
+    let buf: Vec<byte> = [0, 0, 0];
+    return match read_exact(s, buf) {
+        Result::Ok(Option::Some(n)) => format("read %i first %i", n, buf[0] as int),
+        Result::Ok(Option::None) => "eof",
+        Result::Err(IoError::AlreadyClosed) => "closed",
+        Result::Err(e) => "error",
+    };
+}
+
+fn opened(string path) -> Stream {
+    return match open(path, "rw") {
+        Result::Ok(s) => s,
+        default => panic "open",
+    };
+}
+
+fn main() {
+    let path = "FIFO_PATH";
+    let r = opened(path);
+    let w = opened(path);
+    let a = scope(fn (Scope s) use (r, w) {
+        let t = s.spawn(fn () use (r) => helper_a(r));
+        let u = s.spawn(fn () use (w) {
+            let i = 0;
+            while i < 3 {
+                sleep(10);
+                println(format("tick %i", i));
+                let _ = write(w, [65 + i as byte]);
+                i = i + 1;
+            }
+            return 0;
+        });
+        println(t.join().unwrap_or("failed"));
+        return 0;
+    });
+    // cancelled while parked
+    let b = scope(fn (Scope s) use (r) {
+        let t = s.spawn(fn () use (r) {
+            defer {
+                println("cancelled read's defer");
+            }
+            return helper_a(r);
+        });
+        sleep(10);
+        t.cancel();
+        match t.join() {
+            Result::Err(TaskError::Cancelled) => println("cancelled"),
+            default => println("not cancelled"),
+        }
+        return 0;
+    });
+    // timeout
+    match timeout(20, fn () use (r) => helper_a(r)) {
+        Result::Err(TaskError::TimedOut) => println("timed out"),
+        default => println("no timeout"),
+    }
+    // closed while parked
+    let c = scope(fn (Scope s) use (r) {
+        let t = s.spawn(fn () use (r) => helper_a(r));
+        sleep(10);
+        let _ = close(r);
+        println(t.join().unwrap_or("failed"));
+        return 0;
+    });
+    match wait_fd(-1, 10) {
+        Result::Err(IoError::InvalidInput) => println("bad fd"),
+        default => println("?"),
+    }
 }
 "#;
 
