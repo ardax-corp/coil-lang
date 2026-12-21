@@ -3,6 +3,8 @@
 // removed, added, source, maximum units]. The caller supplies initialized
 // external source storage and holds exclusive access through publication.
 use mem::raw::copy;
+use mem::raw::load32;
+use mem::raw::store32;
 use mem::host::alloc as vector_alloc;
 use mem::host::resize as vector_resize;
 use mem::host::free as vector_free;
@@ -233,4 +235,137 @@ fn vector_run(int words, int len) -> int {
         }
     }
     return i;
+}
+
+// Copy between words and a packed buffer. The output is disjoint and has
+// room for count slots. Publish its length only if every word round trips.
+// The bootstrap only has integer registers. Align the significands of
+// binary32 and binary64 (23 and 52 fraction bits) and adjust the exponent
+// bias by 1023 - 127. No rounding is allowed on the narrowing path.
+#[no_alloc]
+fn vector_convert(int spans, int count) -> int {
+    let dst = load64(spans);
+    let src = load64(wrapping_add(spans, 8));
+    let input = load64(wrapping_add(spans, 16));
+    let output = load64(wrapping_add(spans, 24));
+    let i = 0;
+    while i < count {
+        let value = 0;
+        if input == 0 {
+            value = load8(src);
+        } else if input == 2 {
+            let bits = load32(src);
+            let exponent = (bits >> 23) & 255;
+            let fraction = bits & 8388607;
+            let sign = (bits >> 31) << 63;
+            if exponent == 255 {
+                exponent = 2047;
+                if fraction != 0 {
+                    fraction = fraction | 4194304;
+                }
+            } else if exponent > 0 {
+                exponent = wrapping_add(exponent, 896);
+            } else if fraction != 0 {
+                exponent = 897;
+                while fraction < 8388608 {
+                    fraction = fraction << 1;
+                    exponent = wrapping_sub(exponent, 1);
+                }
+                fraction = fraction & 8388607;
+            }
+            value = sign | (exponent << 52) | (fraction << 29);
+        } else {
+            value = load64(src);
+        }
+        if output == 0 {
+            if value < 0 || value > 255 {
+                return 0;
+            }
+            store8(dst, value);
+        } else if output == 2 {
+            let sign = (value >> 32) & 2147483648;
+            let exponent = (value >> 52) & 2047;
+            let fraction = value & 4503599627370495;
+            let shift = 29;
+            if exponent == 2047 {
+                if fraction != 0 && (fraction & 2251799813685248) == 0 {
+                    return 0;
+                }
+                exponent = 255;
+            } else if exponent >= 897 && exponent <= 1150 {
+                exponent = wrapping_sub(exponent, 896);
+            } else if exponent >= 874 && exponent <= 896 {
+                fraction = fraction | 4503599627370496;
+                shift = wrapping_add(shift, wrapping_sub(897, exponent));
+                exponent = 0;
+            } else if exponent != 0 || fraction != 0 {
+                return 0;
+            }
+            if (fraction & wrapping_sub(1 << shift, 1)) != 0 {
+                return 0;
+            }
+            store32(dst, sign | (exponent << 23) | (fraction >> shift));
+        } else {
+            store64(dst, value);
+        }
+        src = wrapping_add(src, 1 << input);
+        dst = wrapping_add(dst, 1 << output);
+        i = wrapping_add(i, 1);
+    }
+    return 1;
+}
+
+// Method contract at the archive boundary. The ABI adapter supplies the
+// length and two signed arguments in logical elements. For a copy
+// the length is the source length, after the adapter excludes self-aliasing.
+// The result is a count, index or scalar. -1 selects None, an insert
+// diagnostic or the original scalar copy loop. The adapter supplies the
+// program's Option layout and owns roots across allocation.
+#[no_alloc]
+fn vector_method(int id, int args) -> int {
+    let len = load64(args);
+    let a = load64(wrapping_add(args, 8));
+    let b = load64(wrapping_add(args, 16));
+    // with_capacity, reserve, fill
+    if id == 111 || id == 113 || id == 175 {
+        if a < 0 {
+            return 0;
+        }
+        return a;
+    }
+    if id == 116 || id == 117 {
+        if a < 0 || a > len || (id == 117 && a == len) {
+            return -1;
+        }
+        return a;
+    }
+    if id == 174 {
+        if a < 0 || b < a || b > len {
+            return -1;
+        }
+        return b;
+    }
+    if id == 212 {
+        if b > len {
+            b = len;
+        }
+        if a < 0 {
+            a = 0;
+        }
+        if a >= b {
+            return 0;
+        }
+        store64(wrapping_add(args, 8), a);
+        return wrapping_sub(b, a);
+    }
+    if id == 213 {
+        if a < 0 {
+            return 0;
+        }
+        if a >= len {
+            return -1;
+        }
+        return a;
+    }
+    return -1;
 }

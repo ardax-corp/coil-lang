@@ -37,6 +37,7 @@ enum Edit {
 }
 
 unsafe extern "C" {
+    fn coil_bootstrap_vector_convert(ctx: *const u64, spans: u64, count: u64) -> u64;
     fn coil_bootstrap_vector_edge(ctx: *const u64, shape: u64, first: u64) -> u64;
     fn coil_bootstrap_vector_run(ctx: *const u64, words: u64, len: u64) -> u64;
     fn coil_bootstrap_vector_edit(ctx: *const u64, header: u64, request: u64) -> u64;
@@ -85,6 +86,37 @@ unsafe extern "C" fn bytes<T>(op: u64, a: u64, b: u64, c: u64) -> u64 {
             _ => unreachable!(),
         };
         block.map_or(0, |p| p.cast::<u8>().as_ptr() as u64)
+    }
+}
+
+// Every bit pattern is a valid physical slot of these three types.
+mod physical {
+    pub trait Slot: Copy {}
+    impl Slot for u8 {}
+    impl Slot for u64 {}
+    impl Slot for f32 {}
+    impl Slot for common::Value {}
+}
+
+impl<T: physical::Slot> Vector<T> {
+    pub(crate) fn convert<U: physical::Slot>(&mut self, src: &[U]) -> bool {
+        self.reserve(src.len());
+        let spans = [
+            self.ptr.as_ptr().wrapping_add(self.len) as u64,
+            src.as_ptr() as u64,
+            size_of::<U>().trailing_zeros() as u64,
+            size_of::<T>().trailing_zeros() as u64,
+        ];
+        // SAFETY: the initialized input and reserved suffix are disjoint.
+        // Partial writes from an inexact conversion remain outside the prefix.
+        if unsafe {
+            coil_bootstrap_vector_convert(std::ptr::null(), spans.as_ptr() as u64, src.len() as u64)
+        } == 0
+        {
+            return false;
+        }
+        self.len += src.len();
+        true
     }
 }
 
@@ -343,17 +375,70 @@ impl<T: Copy> Clone for Vector<T> {
         v
     }
 }
-impl<T: Copy> Extend<T> for Vector<T> {
-    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
-        for value in iter {
-            self.push(value);
-        }
-    }
-}
 impl<'a, T: Copy> IntoIterator for &'a Vector<T> {
     type Item = &'a T;
     type IntoIter = std::slice::Iter<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::Value;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    #[test]
+    fn vector_core_links_without_machine() {
+        let status = std::process::Command::new("bash")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../scripts/check_vector_bootstrap.sh"
+            ))
+            .arg(concat!(env!("OUT_DIR"), "/libcoil_bootstrap.a"))
+            .status()
+            .expect("run standalone vector probe");
+        assert!(status.success());
+    }
+
+    #[test]
+    fn vector_conversion_preserves_float32_boundaries() {
+        let mut singles = Vec::new();
+        for sign in [0, 1 << 31] {
+            for exponent in 0..=255 {
+                for fraction in [0, 1, 2, 0x3fffff, 0x400000, 0x7fffff] {
+                    singles.push(f32::from_bits(sign | (exponent << 23) | fraction));
+                }
+            }
+            for i in 0..23 {
+                singles.push(f32::from_bits(sign | (1 << i)));
+            }
+        }
+        let mut words = Vector::<Value>::with_capacity(0);
+        assert!(words.convert(&singles));
+        for (&word, &single) in words.iter().zip(&singles) {
+            assert_eq!(word.bits(), f64::from(single).to_bits());
+        }
+        let mut roundtrip = Vector::<f32>::with_capacity(0);
+        assert!(roundtrip.convert(&words));
+        for (&a, &b) in singles.iter().zip(roundtrip.iter()) {
+            assert_eq!(f64::from(a).to_bits(), f64::from(b).to_bits());
+        }
+        for f in [f64::MAX, f64::MIN_POSITIVE, 0.1, f64::from_bits(1)] {
+            assert!(!roundtrip.convert(&[Value::from(1.0), Value::from(f)]));
+            assert_eq!(roundtrip.len(), singles.len());
+        }
+    }
+
+    #[test]
+    fn vector_conversion_publishes_only_complete_byte_ranges() {
+        let mut packed = Vector::<u8>::with_capacity(1);
+        assert!(packed.convert(&[Value::from(255i64)]));
+        assert!(!packed.convert(&[Value::from(42i64), Value::from(256i64)]));
+        assert_eq!(&*packed, &[255]);
+        let mut words = Vector::<Value>::with_capacity(0);
+        assert!(words.convert(&*packed));
+        assert_eq!(words[0].as_int(), 255);
     }
 }

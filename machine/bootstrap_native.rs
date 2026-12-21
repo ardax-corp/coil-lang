@@ -218,6 +218,10 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
                             b.ins().istore8(mem, a[1], a[0], 0);
                             zero
                         }
+                        common::MEM_STORE32_ID => {
+                            b.ins().istore32(mem, a[1], a[0], 0);
+                            zero
+                        }
                         common::MEM_STORE64_ID => {
                             b.ins().store(mem, a[1], a[0], 0);
                             zero
@@ -229,9 +233,13 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
                         common::NUM_WRAPPING_ADD_ID => b.ins().iadd(a[0], a[1]),
                         common::NUM_WRAPPING_SUB_ID => b.ins().isub(a[0], a[1]),
                         common::NUM_WRAPPING_MUL_ID => b.ins().imul(a[0], a[1]),
+                        common::MEM_COPY_ID if name == "vector_edit" => {
+                            b.call_memmove(m.target_config(), a[0], a[1], a[2]);
+                            zero
+                        }
                         // This private object must link with only a byte provider.
                         id if name == "vector_edit" => {
-                            assert!(matches!(id, common::MEM_COPY_ID | common::MEM_HOST_ALLOC_ID |
+                            assert!(matches!(id, common::MEM_HOST_ALLOC_ID |
                                 common::MEM_HOST_RESIZE_ID | common::MEM_HOST_FREE_ID));
                             let op = b.ins().iconst(I64, i64::from(id));
                             let function = b.ins().load(I64, mem, args[0], 0);

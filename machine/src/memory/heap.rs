@@ -4139,12 +4139,7 @@ impl ObjArray {
             return;
         };
         let mut singles = Vector::with_capacity(words.capacity());
-        for v in words {
-            match single_of(*v) {
-                Some(s) => singles.push(s),
-                None => return,
-            }
-        }
+        if !singles.convert(words) { return; }
         self.data = ArrayData::Singles(singles);
         self.may_hold_refs = false;
     }
@@ -4190,12 +4185,7 @@ impl ObjArray {
             return;
         };
         let mut bytes = Vector::with_capacity(words.capacity());
-        for v in words {
-            match byte_of(*v) {
-                Some(b) => bytes.push(b),
-                None => return,
-            }
-        }
+        if !bytes.convert(words) { return; }
         self.data = ArrayData::Bytes(bytes);
         self.may_hold_refs = false;
     }
@@ -4207,12 +4197,12 @@ impl ObjArray {
         match &self.data {
             ArrayData::Bytes(bytes) => {
                 let mut words = Vector::with_capacity(bytes.capacity());
-                words.extend(bytes.iter().map(|b| word_of(*b)));
+                assert!(words.convert(bytes));
                 self.data = ArrayData::Words(words);
             }
             ArrayData::Singles(singles) => {
                 let mut words = Vector::with_capacity(singles.capacity());
-                words.extend(singles.iter().map(|s| word_of_single(*s)));
+                assert!(words.convert(singles));
                 self.data = ArrayData::Words(words);
             }
             ArrayData::Words(_) | ArrayData::Lanes { .. } => {}
@@ -4682,8 +4672,7 @@ impl ObjArray {
             self.note();
         }
         let out = self.words_vec();
-        reserve_elements(out, bytes.len());
-        out.extend(bytes.iter().map(|&b| Value::from(i64::from(b))));
+        assert!(out.convert(bytes));
     }
 
     /// Push `v` `n` times.

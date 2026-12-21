@@ -7,6 +7,8 @@
 typedef uint64_t word;
 typedef word (*provider)(word, word, word, word);
 extern word coil_bootstrap_vector_edit(const provider *, word, word);
+extern word coil_bootstrap_vector_convert(const provider *, word, word);
+extern int64_t coil_bootstrap_vector_method(const provider *, word, word);
 extern word coil_bootstrap_vector_edge(const provider *, word, word);
 extern word coil_bootstrap_vector_run(const provider *, word, word);
 extern word coil_bootstrap_rc_vector_release(const provider *, word, word);
@@ -64,7 +66,28 @@ static void managed(void) {
     assert(edit(v, 3, RELEASE, 0, 0, 0, NULL));
 }
 
+static void conversions(void) {
+    double words[] = {0.0, -0.0, 0x1p-149, -0x1.fffffep127, 1.25, -2.0};
+    float singles[6];
+    double back[6];
+    word narrow[] = {(word)singles, (word)words, 3, 2};
+    word widen[] = {(word)back, (word)singles, 2, 3};
+    assert(coil_bootstrap_vector_convert(NULL, (word)narrow, 6));
+    assert(coil_bootstrap_vector_convert(NULL, (word)widen, 6));
+    assert(!memcmp(words, back, sizeof words));
+    words[0] = 0.1;
+    assert(!coil_bootstrap_vector_convert(NULL, (word)narrow, 6));
+
+    word span[] = {4, -1, 8};
+    assert(coil_bootstrap_vector_method(NULL, 212, (word)span) == 4);
+    assert(span[1] == 0);
+    span[1] = 4;
+    assert(coil_bootstrap_vector_method(NULL, 116, (word)span) == 4);
+    assert(coil_bootstrap_vector_method(NULL, 117, (word)span) == -1);
+}
+
 int main(void) {
+    conversions();
     managed();
     word v[3] = {0};
     assert(edit(v, 0, RESERVE, 0, 0, 1, NULL));
