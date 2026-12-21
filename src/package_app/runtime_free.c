@@ -924,6 +924,15 @@ int64_t rf_dir_sort(int64_t slot) {
     return 0;
 }
 #endif
+#if defined(RF_GNU) && defined(RF_METADATA)
+int64_t rf_realpath(int64_t name) {
+    char *path = realpath((const char *)(intptr_t)name, NULL);
+    if (!path) return 1;
+    int64_t result = rf_copy_cstr((intptr_t)path);
+    free(path);
+    return rf_require(result);
+}
+#endif
 static int64_t process_text(void *unused) {
     (void)unused;
     char *path;

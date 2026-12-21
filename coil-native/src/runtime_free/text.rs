@@ -118,6 +118,7 @@ pub(super) struct Pool<'a> {
     // caller-owned place. Cached calls must satisfy the same preconditions.
     independent_results: BTreeSet<u32>,
     row_writers: BTreeMap<u32, Vec<usize>>,
+    row_appends: BTreeMap<u32, Vec<usize>>,
     pub functions: BTreeMap<u32, (Vec<Kind>, Kind, MirFunc)>,
     pub failure: Text,
 }
@@ -245,6 +246,7 @@ impl<'a> Pool<'a> {
             // caller-owned place. Cached calls must satisfy the same preconditions.
             independent_results: BTreeSet::new(),
             row_writers: BTreeMap::new(),
+            row_appends: BTreeMap::new(),
             functions: BTreeMap::new(),
             signatures: BTreeMap::new(),
             null_args: BTreeMap::new(),
@@ -944,6 +946,10 @@ impl<'a> Pool<'a> {
         // none of the returned views aliases those inputs.
         let rebuild = helper && self.checked_index && f.ret_ty==Some(MirTy::HeapRef)
             && params.contains(&Kind::Rows) && !params.contains(&Kind::Vector);
+        // Distinguish dependence on an input vector from borrowing the
+        // caller's temporary text. A forwarded prefix pins its backing but
+        // must not store any of the separate borrowed string arguments.
+        let mut owns_added_rows = true;
         let mut independent = rebuild || !params
             .iter()
             .any(|k| matches!(k, Kind::Vector | Kind::Rows));
@@ -1480,6 +1486,45 @@ impl<'a> Pool<'a> {
         let mut owning_errors = false;
         let mut borrowed_errors = Vec::new();
         let mut borrowed_text = Vec::new();
+        // In an acyclic body, a parameter returned on an earlier branch
+        // can still be consumed on the other branch. Collect uses before
+        // rewriting any blocks. A loop needs a fresh SSA operand instead.
+        let mut last_row_call = BTreeSet::new();
+        let mut observed = uses.clone();
+        let mut success_moves = BTreeMap::new();
+        for b in &f.blocks {
+            for i in &b.insts {
+                if let ClearWord { dest, value } = i && uses[dest.index()] == 0 {
+                    observed[value.index()] = observed[value.index()].checked_sub(1)?;
+                }
+            }
+            if let [Cast { dest, src, to: MirTy::NicheRes, kind: MirCastKind::Word }] = b.insts.as_slice()
+                && preds[b.id.index()] == 1 && returns(b,*dest) && uses[src.index()] == 1 {
+                success_moves.insert(b.id,*src);
+            }
+        }
+        if backedges.is_empty() && params.contains(&Kind::Rows) {
+            let mut live = vec![BTreeSet::new(); f.blocks.len()];
+            for b in f.blocks.iter().rev() {
+                let term = b.term.as_ref()?;
+                let mut after: BTreeSet<_> = term.uses().collect();
+                for edge in term.successors() {
+                    after.extend(live[edge.index()].iter().copied());
+                }
+                for inst in b.insts.iter().rev() {
+                    if let Call { dest, args, .. } = inst {
+                        for a in args {
+                            if f.params.contains(a) && !after.contains(a) {
+                                last_row_call.insert((*dest, *a));
+                            }
+                        }
+                    }
+                    after.extend(inst.operands());
+                }
+                after.retain(|a| f.params.contains(a));
+                live[b.id.index()] = after;
+            }
+        }
         let mut successes = std::collections::BTreeMap::new();
         let successors:BTreeMap<_,_>=f.blocks.iter().filter(|b|self.startup.vulkan_loader && b.insts.iter().any(|i|matches!(i,ExternCall{sig,..} if sig.symbol.is_empty()))).map(|b|(b.id,b.insts.clone())).collect();
         let factories=constructors.keys().copied().collect::<BTreeSet<_>>();
@@ -2400,6 +2445,17 @@ impl<'a> Pool<'a> {
                         ArrayPush{array,value,owned:None,..} if self.checked_index
                             && arrays.contains(array) && !slices.contains(array) && borrowed.contains(value)
                             && slices.contains(value) && owned.is_empty() => (),
+                        // Keep the lifetime through an adjacent, single-use
+                        // keep. ArrayPush below clones a watched value before
+                        // growth, so neither the duplicate path nor the next
+                        // iteration can invalidate the appended text.
+                        HostInvoke { dest, args, dest_hi: None, .. }
+                            if self.checked_index && host(i, "string_keep")
+                                && matches!(args.as_slice(), [v] if borrowed.contains(v))
+                                && uses[dest.index()] == 1
+                                && matches!(rest.first(), Some(ArrayPush { value, owned: None, .. }) if value == dest) => {
+                            slices.insert(*dest);
+                        }
                         HostInvoke {dest,..} if product_plan.keeps(*dest) => (),
                         ArrayLen { .. } | StrEq { .. } | ClearWord { .. } | Call { .. } => (),
                         // A watched text stays pinned during the synchronous
@@ -2425,6 +2481,7 @@ impl<'a> Pool<'a> {
                                 || host(i, "string_compare")
                                 || host(i, "fs_create_dir_all")
                                 || host(i, "fs_list_dir")
+                                || (self.linux_gnu_x64 && host(i, "fs_realpath"))
                                 || path_status(i, self.linux_gnu_x64).is_some()
                                 || ["fs_exists", "fs_is_file", "fs_is_dir", "fs_is_symlink"]
                                     .iter()
@@ -3079,6 +3136,7 @@ impl<'a> Pool<'a> {
                         ..
                     } if host(i, "env_args")
                         || host(i, "thread_join")
+                        || (self.linux_gnu_x64 && host(i, "fs_realpath"))
                         || host(i, "env_cwd")
                         || host(i, "env_var")
                         || (niche_result && host(i, "string_slice_bytes")) =>
@@ -3150,6 +3208,10 @@ impl<'a> Pool<'a> {
                                 out.push(direct(*dest, "rf_require", &[tmp]));
                             } else {
                                 let (symbol, key) = match args.as_slice() {
+                                    [path] if host(i, "fs_realpath") && borrowed.contains(path) => {
+                                        self.metadata = true;
+                                        ("rf_realpath", *path)
+                                    }
                                     [] if host(i, "env_cwd") => {
                                         ("rf_cwd", constant(&mut f.types, out, 0))
                                     }
@@ -5197,7 +5259,7 @@ impl<'a> Pool<'a> {
                             if let Some(array) = indexed_calls.remove(a) {
                                 indexed.push(array);
                             }
-                            if local.managed.contains(a) && unique.contains(a) {
+                            if local.managed.contains(a) && unique.contains(a) && observed[a.index()] != 1 {
                                 return None;
                             }
                         }
@@ -5463,8 +5525,16 @@ impl<'a> Pool<'a> {
                             self.retry_output = true;
                         }
                         let returned = self.function(*target, kinds, facts, bodies)?;
+                        self.failure = format!("{caller}: cannot forward {returned:?} (temporary={}, slice={has_slice}, rows={row_call})", !consumed.is_empty());
                         if row_status && !matches!(returned,Kind::OwnedTagged|Kind::ScalarPair) {return None}
-                        if row_call && (has_slice || !consumed.is_empty()) && !matches!(returned,Kind::Owned|Kind::IndependentRows|Kind::ScalarTextResult) {
+                        let owns_added = returned == Kind::VectorResult && self.row_appends.contains_key(&target.0);
+                        if !owns_added && args.iter().any(|a| local.managed.contains(a) && unique.contains(a)) { return None; }
+                        // row_call normalized vectors to immutable Rows. A
+                        // TextResult cannot publish a writer and both lanes
+                        // own their text. Pin the indexed argument below.
+                        let may_store = may_store && !(row_call && returned == Kind::TextResult);
+                        if row_call && !owns_added && (has_slice || !consumed.is_empty())
+                            && !matches!(returned, Kind::Owned | Kind::IndependentRows | Kind::ScalarTextResult | Kind::TextResult) {
                             return None;
                         }
                         if borrows_records && !matches!(returned,Kind::IndependentRows|Kind::Word|Kind::Owned){return None;}
@@ -5472,6 +5542,25 @@ impl<'a> Pool<'a> {
                         if pending_options.remove(dest) && !matches!(returned,Kind::Tagged|Kind::OwnedTagged){return None;}
                         if returned==Kind::ScalarPair {
                             pending_pairs.remove(&(*dest,(*dest_hi)?));
+                        }
+                        if let Some(writes) = self.row_appends.get(&target.0) {
+                            for &j in writes {
+                                let a = args[j];
+                                if args.iter().filter(|v| **v == a).count() != 1 { return None; }
+                                if let Some(&pos) = candidates.get(&j) {
+                                    let zero = fresh(&mut f.types);
+                                    let slot = views.slot(&mut f.types);
+                                    if !matches!(&out[pos], Const {dest,c:MirConst::I64(0)} if *dest==a) { return None; }
+                                    out[pos] = Const {dest:zero,c:MirConst::I64(0)};
+                                    out.push(direct(a,"rf_copy_view",&[slot,zero]));
+                                } else if !(unique.contains(&a) && observed[a.index()] == 1)
+                                    && (!local.managed.contains(&a) || (uses[a.index()] != 1 && !last_row_call.contains(&(*dest, a)))) {
+                                    self.failure = format!("{caller}: writable row argument {j} needs an owned caller place ({} uses)",uses[a.index()]);
+                                    return None;
+                                }
+                                local.managed.insert(a);
+                                local.writes.insert(a);
+                            }
                         }
                         if let Some(writes)=self.row_writers.get(&target.0){
                             for j in writes{
@@ -5495,6 +5584,8 @@ impl<'a> Pool<'a> {
                             uses[dest.index()]
                         );
                         let detached_rows=returned==Kind::VectorResult && !may_store && self.independent_results.contains(&target.0);
+                        owns_added_rows &= owns_added || detached_rows ||
+                            !matches!(returned, Kind::Vector | Kind::Rows | Kind::VectorResult);
                         independent &= detached_rows ||
                             !matches!(returned, Kind::Vector | Kind::Rows | Kind::VectorResult);
                         // A private enum result copies every error before frame
@@ -5528,7 +5619,7 @@ impl<'a> Pool<'a> {
                                 }
                             });
                         // Optional scalar pairs carry no reference back into the input.
-                        if has_slice && (may_store || returned!=Kind::Pair) && returned!=Kind::ErrorOnly && !detached_rows && !literal_result
+                        if has_slice && (may_store || returned!=Kind::Pair) && returned!=Kind::ErrorOnly && !detached_rows && !owns_added && !literal_result
                             // VariantText copies the error before returning and
                             // its success lanes contain only integer values.
                             && (may_store || !matches!(returned, Kind::Structured(s)
@@ -5820,7 +5911,7 @@ impl<'a> Pool<'a> {
                             // TextResult owns either payload independently. Consumed
                             // temporary arguments stay watched until the call returns.
                             Kind::RecordIdentity(_) | Kind::RowGroup(_) | Kind::VectorResult | Kind::TextResult | Kind::ScalarTextResult | Kind::TwoTextResult
-                                if (consumed.is_empty() || matches!(returned,Kind::TextResult | Kind::TwoTextResult | Kind::ScalarTextResult) || detached_rows)
+                                if (consumed.is_empty() || matches!(returned,Kind::TextResult | Kind::TwoTextResult | Kind::ScalarTextResult) || detached_rows || owns_added)
                                     && self.checked_index
                                     && f.types[dest.index()] == MirTy::NicheRes =>
                             {
@@ -6014,6 +6105,7 @@ impl<'a> Pool<'a> {
                                 // detached any value copy from the source.
                                 if packed_output.is_some() && position == 1 {continue;}
                                 if self.row_writers.get(&target.0).is_some_and(|w|w.contains(&position))
+                                    || self.row_appends.get(&target.0).is_some_and(|w|w.contains(&position))
                                     || unique.contains(a) || packed.contains(a) || scalars.contains(a) {
                                     let place = fresh(&mut f.types);
                                     out.push(direct(
@@ -6290,6 +6382,10 @@ impl<'a> Pool<'a> {
                             // under the existing loop and snapshot checks.
                             || (self.checked_index && !text_pair && merged_text.contains(dest))
                             || (self.checked_index && !text_pair && uses[dest.index()]==1 && concat_inputs.contains(dest))
+                            // A one-predecessor success block can move a
+                            // helper's result through an otherwise empty edge.
+                            || (niche_result && rest.is_empty() && matches!(&b.term,
+                                Some(Terminator::Jump { dest: next }) if next.index() > bid && success_moves.get(next) == Some(dest)))
                             || (disposing && direct_returns.values().any(|v| v == dest))
                             || uses[dest.index()] > 1)
                             && returned == Kind::Owned
@@ -6456,6 +6552,15 @@ impl<'a> Pool<'a> {
                         ty: MirTy::HeapRef,
                         args,
                     } if args.iter().any(|(_, v)| borrowed.contains(v)) => {
+                        // Acyclic selection of a watched slice or parameter
+                        // stays live through a later return. Neither branch
+                        // can revisit its watch slot before the return copy.
+                        if helper && self.checked_index && f.ret_ty == Some(MirTy::HeapRef)
+                            && backedges.is_empty() && slices.contains(dest)
+                            && args.iter().all(|(_,v)| borrowed.contains(v)
+                                && (copyable_text.contains(v) || f.params.contains(v))) {
+                            projections.insert(*dest);
+                        }
                         // On a direct return, clone the selected watched bytes
                         // before either predecessor owner is drained. No phi
                         // can retain this pointer into a later iteration.
@@ -6994,6 +7099,26 @@ impl<'a> Pool<'a> {
         if !pair_rows.validate(&uses) {
             self.failure=format!("{}: incompatible pair vector use",f.name);
             return None
+        }
+        // A Result<Vec<string>, string> can append owned rows through
+        // one caller place while returning an independently pinned prefix.
+        // Trace the written view back through loop phis before deciding
+        // which caller argument must publish. Other inputs stay read-only.
+        if result == Some(Kind::VectorResult) && owns_added_rows && borrowed_writes.is_empty() && !local.writes.is_empty() {
+            let mut changed = local.writes.clone();
+            loop {
+                let before = changed.len();
+                for (dst, src) in &local.edges {
+                    if changed.contains(dst) { changed.insert(*src); }
+                }
+                if before == changed.len() { break; }
+            }
+            let writers: Vec<_> = params.iter().enumerate().filter_map(|(j,k)|
+                (*k == Kind::Rows && changed.contains(&f.params[j])).then_some(j)).collect();
+            if let [position] = writers.as_slice() {
+                local.inputs.remove(&f.params[*position]);
+                self.row_appends.insert(label?.0, writers);
+            }
         }
         if !scratch_sources.is_subset(&scratch_rows)|| !indexed_calls.is_empty() || !local.closed() {
             self.failure = format!("{}: owned vector element may escape its frame", f.name);

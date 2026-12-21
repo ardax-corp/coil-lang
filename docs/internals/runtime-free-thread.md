@@ -836,3 +836,38 @@ second keep, and immediate destructuring on the success path. A single
 unconditional forwarding jump is allowed when its target has no other
 predecessor. Other product layouts and general recursive enums still
 require separate ownership proofs.
+
+### Linux checkout and constraint scanning
+
+On x86-64 GNU Linux the opt-in path can inspect a populated Git checkout
+and remove a mismatched tree. The adapter walks descendants with directory
+descriptors and no-follow opens. It checks the directory identity again
+before removing a name. Parent components of the original path follow
+normal kernel resolution. This is not a sandbox. A final symlink is
+unlinked as a leaf. A trailing slash on a symlink reports failure without
+emptying its target, even on hosts where the hosted implementation can
+empty that target before failing. Root, final dot and final dot-dot
+removals are refused. Only status checks and discarded filesystem errors
+are supported here. Inspecting an unsupported error payload fails packaging.
+
+For a fallible vector of strings the caller may provide a fresh place or
+transfer a last-use view to a helper that appends owned rows. The verifier
+traces the written view back to one argument, including through loop merges.
+An indexed text loan must stay live until the helper copies it. An independent
+text result can escape the call when the helper cannot store the loan.
+Canonical paths are decoded through the same lossy UTF-8 conversion as
+other native text inputs.
+
+Run the disposable Linux checkout tests from the repository root with
+matching CLI and hosted archive in BUILD. DEPS contains the checkouts
+pinned in scripts/runtime_free_discovery.py.
+
+```sh
+python3 scripts/runtime_free_checkout.py BUILD SPOOL_SOURCE DEPS LIBTLS
+```
+
+This exercises Spool modules with offline Git, a populated lock, a root
+manifest and a path dependency. Full Spool additionally reaches scoped
+parallel downloads, socket readiness and other services. The synchronous
+spinner uses the existing POSIX shell. It cannot supply task scope or
+scheduler semantics. Unsupported calls reject the package before linking.

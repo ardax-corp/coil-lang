@@ -1,0 +1,22 @@
+use resolve::pin_of;
+use env::{args, exit};
+use io::{stdout, write};
+use string::to_bytes;
+
+fn main() {
+    let a = match args() { Result::Ok(v) => v, Result::Err(_) => Vec::new(), };
+    let reqs: Vec<string> = Vec::new();
+    reqs.push(a[2]);
+    reqs.push(a[3]);
+    let cons: Vec<string> = Vec::new();
+    match pin_of(a[1], reqs, cons) {
+        Result::Ok(pin) => {
+            let _ = write(stdout(), to_bytes(pin));
+            exit(0);
+        },
+        Result::Err(e) => {
+            let _ = write(stdout(), to_bytes(e));
+            exit(23);
+        },
+    };
+}

@@ -1,0 +1,20 @@
+use resolve::root_cons;
+use env::{args, exit};
+use io::{stdout, write};
+use string::to_bytes;
+
+fn main() {
+    let a = match args() { Result::Ok(v) => v, Result::Err(_) => Vec::new(), };
+    match root_cons(a[1]) {
+        Result::Ok(rows) => {
+            for row in rows {
+                let _ = write(stdout(), to_bytes(row + "\n"));
+            }
+            exit(0);
+        },
+        Result::Err(e) => {
+            let _ = write(stdout(), to_bytes(e));
+            exit(23);
+        },
+    };
+}
