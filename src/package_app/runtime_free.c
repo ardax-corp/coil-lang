@@ -173,6 +173,104 @@ int64_t rf_mkdir_one(int64_t path) {
 #ifdef RF_METADATA
 #include <stdio.h>
 #include <unistd.h>
+#ifdef RF_GNU
+#include <dirent.h>
+int64_t rf_symlink(int64_t target, int64_t path) {
+    return symlink((const char *)(intptr_t)target, (const char *)(intptr_t)path) != 0;
+}
+
+// One open directory per level. A child's name borrows the parent's
+// current dirent until that child is closed. Never resolve a descendant
+// by concatenating paths or trust d_type, even for a reported directory.
+struct rf_walk {
+    struct rf_walk *parent;
+    DIR *dir;
+    const char *name;
+};
+
+static struct rf_walk *walk_open(struct rf_walk *parent, int base, const char *name) {
+    int fd = openat(base, name, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY);
+    if (fd < 0) return NULL;
+    struct rf_walk *frame = malloc(sizeof *frame);
+    if (!frame || !(frame->dir = fdopendir(fd))) {
+        free(frame);
+        close(fd);
+        return NULL;
+    }
+    frame->parent = parent;
+    frame->name = name;
+    return frame;
+}
+
+static struct rf_walk *walk_pop(struct rf_walk *frame) {
+    struct rf_walk *parent = frame->parent;
+    closedir(frame->dir);
+    free(frame);
+    return parent;
+}
+
+// Only the status is observable in this lowering. Reject an exchanged
+// directory before removing its name, and never follow a replaced leaf.
+static int walk_remove(int base, const char *name, int trailing) {
+    struct stat found;
+    if (fstatat(base, name, &found, AT_SYMLINK_NOFOLLOW)) return 1;
+    if (S_ISLNK(found.st_mode)) return trailing || unlinkat(base, name, 0) != 0;
+    if (!S_ISDIR(found.st_mode)) return 1;
+    struct rf_walk *frame = walk_open(NULL, base, name);
+    if (!frame) return 1;
+    while (frame) {
+        int fd = dirfd(frame->dir);
+        errno = 0;
+        struct dirent *entry = readdir(frame->dir);
+        if (!entry) {
+            if (errno) break;
+            int up = frame->parent ? dirfd(frame->parent->dir) : base;
+            struct stat opened;
+            if (fstat(fd, &opened) ||
+                fstatat(up, frame->name, &found, AT_SYMLINK_NOFOLLOW) ||
+                found.st_dev != opened.st_dev || found.st_ino != opened.st_ino ||
+                unlinkat(up, frame->name, AT_REMOVEDIR)) break;
+            frame = walk_pop(frame);
+            continue;
+        }
+        const char *child = entry->d_name;
+        if (!strcmp(child, ".") || !strcmp(child, "..")) continue;
+        if (!unlinkat(fd, child, 0)) continue;
+        if (errno != EISDIR) break;
+        struct rf_walk *next = walk_open(frame, fd, child);
+        if (!next) break;
+        frame = next;
+    }
+    if (!frame) return 0;
+    while (frame) frame = walk_pop(frame);
+    return 1;
+}
+
+int64_t rf_remove_tree(int64_t path) {
+    const char *s = (const char *)(intptr_t)path;
+    size_t len = strlen(s), end = len;
+    // A trailing slash would cause the kernel to follow the final link
+    // even with O_NOFOLLOW. Resolve the parent once and pin it instead.
+    while (end && s[end - 1] == '/') --end;
+    if (!end) return 1;
+    char *copy = strndup(s, end);
+    if (!copy) return 1;
+    char *slash = strrchr(copy, '/');
+    const char *leaf = slash ? slash + 1 : copy;
+    if (slash) *slash = 0;
+    int result = 1;
+    if (strcmp(leaf, ".") && strcmp(leaf, "..")) {
+        const char *parent = !slash ? "." : slash == copy ? "/" : copy;
+        int base = open(parent, O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (base >= 0) {
+            result = walk_remove(base, leaf, end != len);
+            close(base);
+        }
+    }
+    free(copy);
+    return result;
+}
+#endif
 // POSIX remove() would also remove empty directories.
 int64_t rf_unlink(int64_t path) {
     return unlink((const char *)(intptr_t)path) != 0;

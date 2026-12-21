@@ -129,6 +129,22 @@ pub(super) fn uses_args(f: &MirFunc) -> bool {
         .iter()
         .any(|b| b.insts.iter().any(|i| host(i, "env_args")))
 }
+// These operations borrow paths and return Result<unit, IoError>.
+// Only status-consuming callers can use the scalar adapter.
+fn path_status(i: &MirInst, linux_gnu_x64: bool) -> Option<(usize, &'static str)> {
+    if host(i, "fs_rename") {
+        Some((2, "rf_rename"))
+    } else if host(i, "fs_remove_file") {
+        Some((1, "rf_unlink"))
+    } else if linux_gnu_x64 && host(i, "fs_remove_dir_all") {
+        Some((1, "rf_remove_tree"))
+    } else if linux_gnu_x64 && host(i, "fs_symlink") {
+        Some((2, "rf_symlink"))
+    } else {
+        None
+    }
+}
+
 fn fresh(types: &mut Vec<MirTy>) -> ValueId {
     let v = ValueId(types.len() as u32);
     types.push(MirTy::I64);
@@ -2409,8 +2425,7 @@ impl<'a> Pool<'a> {
                                 || host(i, "string_compare")
                                 || host(i, "fs_create_dir_all")
                                 || host(i, "fs_list_dir")
-                                || host(i, "fs_rename")
-                                || host(i, "fs_remove_file")
+                                || path_status(i, self.linux_gnu_x64).is_some()
                                 || ["fs_exists", "fs_is_file", "fs_is_dir", "fs_is_symlink"]
                                     .iter()
                                     .any(|name| host(i, name)) => {}
@@ -2936,9 +2951,10 @@ impl<'a> Pool<'a> {
                         ok_views.insert(not_taken,*id);
                         break;
                     }
-                    HostInvoke {dest,dest_hi:None,layout:1,args,..} if host(i,"fs_rename") || host(i,"fs_remove_file") => {
-                        let (arity, symbol) = if host(i, "fs_rename") { (2, "rf_rename") } else { (1, "rf_unlink") };
-                        // Both operations borrow their paths. Only a discarded
+                    HostInvoke {dest,dest_hi:None,layout:1,args,..}
+                        if path_status(i, self.linux_gnu_x64).is_some() => {
+                        let (arity, symbol) = path_status(i, self.linux_gnu_x64)?;
+                        // These operations borrow their paths. Only a discarded
                         // result or an immediate status test can omit IoError.
                         if !self.checked_index || matches!(self.abi, crate::CAbi::Win64)
                             || args.len()!=arity || (uses[dest.index()]!=0 &&
@@ -5958,7 +5974,17 @@ impl<'a> Pool<'a> {
                                 args.extend_from_slice(&fields[1..]);
                             }
                         }
-                        if returned == Kind::ExitCode || ignored_edge.is_some() {
+                        if let Some(edge) = ignored_edge && uses[dest.index()] == 0 {
+                            // No scalar projection needs to dominate the success
+                            // join. The verified, private error edge still owns
+                            // the low word on failure and must drain it once.
+                            if returned == Kind::OwnedTagged {
+                                let raw = fresh(&mut f.types);
+                                let Call { dest: result, .. } = &mut call else { return None };
+                                *result = raw;
+                                ignored.insert(edge, raw);
+                            }
+                        } else if returned == Kind::ExitCode || ignored_edge.is_some() {
                             let raw = result::scalar_success(
                                 *dest,
                                 (*dest_hi)?,

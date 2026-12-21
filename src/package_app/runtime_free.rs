@@ -504,7 +504,10 @@ pub(super) fn package(
         if string_hash && platform == "-DRF_GNU" {
             cmd.arg("-D_DEFAULT_SOURCE");
         }
-        if (metadata || files || wall_time) && platform == "-DRF_GNU" {
+        if metadata && platform == "-DRF_GNU" {
+            // O_PATH for descriptor-relative directory operations.
+            cmd.arg("-D_GNU_SOURCE");
+        } else if (files || wall_time) && platform == "-DRF_GNU" {
             cmd.arg("-D_POSIX_C_SOURCE=200809L");
         }
         if count == 0 {

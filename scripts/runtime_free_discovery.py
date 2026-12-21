@@ -44,6 +44,7 @@ def gate(base, build, spool, deps, hosted):
     for name, revision in PINS.items():
         check(deps / name, revision)
         roots.extend(["--root", deps / name / "src"])
+    check_remove_tree(base, build, deps)
     check_store(base, build, deps)
     # Keep the exact bodies from the pinned executable entry. These two
     # private helpers have no importable library module.
@@ -71,6 +72,62 @@ def gate(base, build, spool, deps, hosted):
         if strict:
             audit(launcher, threaded=False)
         exercise(launcher, cli, hosted, deps / "stdlib", base / (launcher.name + " tree π"))
+
+
+def check_remove_tree(base, build, deps):
+    source = base / "remove_tree.coil"
+    source.write_bytes(Path("tests/runtime_free_remove_tree.coil.in").read_bytes())
+    for strict in (False, True):
+        app = base / ("remove-strict" if strict else "remove-host")
+        archive = base / "missing.a" if strict else build / "libcoil.a"
+        subprocess.run([build / "coil", "package", "--root", deps / "stdlib/src",
+                        "--allow-env", "--allow-exit", "--allow-write", "--no-build-cache",
+                        *(["--runtime-free"] if strict else []), source, "-o", app],
+                       env=dict(os.environ, COIL_RT_LIB=str(archive)), check=True)
+        if strict:
+            audit(app, threaded=False)
+        with tempfile.TemporaryDirectory(dir=base) as tmp:
+            root = Path(tmp)
+            outside = root / "sentinel"
+            outside.mkdir()
+            marker = outside / "keep"
+            marker.write_bytes(b"untouched")
+
+            def check(name, status):
+                r = subprocess.run([app, name], cwd=root, env={}, timeout=15, capture_output=True)
+                assert (r.returncode, r.stdout, r.stderr) == (status, b"", b""), r
+                assert marker.read_bytes() == b"untouched"
+
+            tree = root / "checkout π"
+            nested = tree / "sub" / "deep"
+            nested.mkdir(parents=True)
+            (nested / "file").write_bytes(b"content")
+            (nested / "outside").symlink_to(outside)
+            (nested / "cycle").symlink_to(tree)
+            (tree / "dangling").symlink_to("missing")
+            (tree / "link").symlink_to(marker)
+            os.link(marker, tree / "hardlink")
+            os.mkfifo(tree / "fifo")
+            check(tree, 0)
+            assert not tree.exists()
+            check(tree, 23)
+            check("missing", 23)
+            check("sentinel/keep", 23)
+            tree.mkdir()
+            check("checkout π/", 0)
+            assert not tree.exists()
+            tree.symlink_to(outside)
+            if strict:
+                # A trailing slash must not turn a link into a directory
+                # traversal. The hosted library follows it before failing.
+                check("checkout π/", 23)
+                assert tree.is_symlink()
+            check("checkout π", 0)
+            assert not tree.is_symlink()
+            tree.symlink_to("missing")
+            check(tree, 0)
+            assert not tree.is_symlink()
+    print("Isolated remove_dir_all status and link boundaries passed")
 
 
 def check_capture(base, build, command, entry):
