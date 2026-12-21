@@ -17,13 +17,15 @@
 _Static_assert(sizeof(void *) == sizeof(int64_t), "LP64 context ABI required");
 extern void coil_task_entry(void);
 
-enum { CONTEXT_WORDS = 6 };
+enum { CONTEXT_WORDS = 15 };
 
 typedef struct {
     ucontext_t regs;
     void *mapping;
     size_t bytes;
     int64_t words[CONTEXT_WORDS];
+    int64_t *extra;
+    size_t count;
     void *views, *watches;
 } Context;
 _Static_assert(offsetof(Context, regs) == 0, "swapcontext takes the first field");
@@ -32,9 +34,14 @@ _Static_assert(offsetof(Context, regs) == 0, "swapcontext takes the first field"
 // no explicit context argument.
 static _Thread_local int64_t current_context;
 
-int64_t context_new(int64_t parent) {
+int64_t context_new(int64_t parent, int64_t count) {
     Context *ctx = calloc(1, sizeof *ctx);
     if (!ctx) return 0;
+    if (count) {
+        ctx->extra = calloc(count, sizeof *ctx->extra);
+        if (!ctx->extra) goto fail;
+        ctx->count = count;
+    }
     if (parent) {
         long page = sysconf(_SC_PAGESIZE);
         if (page <= 0 || getcontext(&ctx->regs)) goto fail;
@@ -55,27 +62,50 @@ int64_t context_new(int64_t parent) {
     }
     return (intptr_t)ctx;
 fail:
+    free(ctx->extra);
     free(ctx);
     return 0;
 }
 
-int64_t context_free(int64_t address) {
+int64_t context_retire(int64_t address) {
     Context *ctx = (Context *)address;
     if (current_context || ctx->views || ctx->watches) abort();
     int result = ctx->mapping ? munmap(ctx->mapping, ctx->bytes) : 0;
-    free(ctx);
+    ctx->mapping = NULL;
+    free(ctx->extra);
+    ctx->extra = NULL;
+    ctx->count = 0;
     return result;
 }
 
+// A parent may discard a retired descriptor on its own stack.
+void context_dispose(int64_t address) {
+    Context *ctx = (Context *)address;
+    if (address == current_context || ctx->mapping || ctx->extra ||
+        ctx->views || ctx->watches) abort();
+    free(ctx);
+}
+
+int64_t context_free(int64_t address) {
+    int64_t status = context_retire(address);
+    context_dispose(address);
+    return status;
+}
+
 // Opaque payload for the Coil owner. The adapter never interprets it.
+static int64_t *word(Context *ctx, uint64_t slot) {
+    if (slot < CONTEXT_WORDS) return &ctx->words[slot];
+    slot -= CONTEXT_WORDS;
+    if (slot >= ctx->count) abort();
+    return &ctx->extra[slot];
+}
+
 int64_t context_read(int64_t address, int64_t slot) {
-    if ((uint64_t)slot >= CONTEXT_WORDS) abort();
-    return ((Context *)address)->words[slot];
+    return *word((Context *)address, slot);
 }
 
 void context_write(int64_t address, int64_t slot, int64_t value) {
-    if ((uint64_t)slot >= CONTEXT_WORDS) abort();
-    ((Context *)address)->words[slot] = value;
+    *word((Context *)address, slot) = value;
 }
 
 extern void coil_exchange_roots(void **views, void **watches);

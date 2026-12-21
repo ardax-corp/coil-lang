@@ -4,7 +4,9 @@ use prelude::num::wrapping_add;
 extern "context" {
     fn context_bind(int from_ctx, int to_ctx);
     fn context_self() -> int;
-    fn context_new(int parent) -> int;
+    fn context_new(int parent, int count) -> int;
+    fn context_retire(int ctx) -> int;
+    fn context_dispose(int ctx);
     fn swapcontext(int from_ctx, int to_ctx) -> int32;
     fn context_free(int ctx) -> int;
     fn context_read(int ctx, int slot) -> int;
@@ -49,6 +51,32 @@ const BUSY = 4;
 
 const IO_ERROR = 5;
 
+// A child is owned by its spawning task. PARENT is always the driver
+// for uc_link, independent of this lexical ownership tree.
+const OWNER = 6;
+
+const CHILDREN = 7;
+
+const SIBLING = 8;
+
+const JOINING = 9;
+
+const RETURNED = 10;
+
+const DONE = 11;
+
+const STATUS = 12;
+
+const VALUE = 13;
+
+const COUNT = 14;
+
+const ARGS = 15;
+
+const NO_CHILD = 10;
+
+const NO_RESULT = 11;
+
 fn idle() -> bool {
     return context_self() == 0 && head == 0;
 }
@@ -88,12 +116,12 @@ fn enqueue(int ctx) {
 
 fn spawn() -> int {
     if root_ctx == 0 {
-        root_ctx = context_new(0);
+        root_ctx = context_new(0, 0);
         if root_ctx == 0 {
             return 0;
         }
     }
-    let ctx = context_new(root_ctx);
+    let ctx = context_new(root_ctx, 0);
     if ctx == 0 {
         if head == 0 && waiting == 0 && context_self() == 0 {
             if context_free(root_ctx) != 0 {
@@ -149,7 +177,7 @@ fn wake(int id, int generation) -> bool {
     let node = waiting;
     while node != 0 {
         if context_read(node, ID) == id {
-            if context_read(node, PARKED) != 1 {
+            if context_read(node, PARKED) != 1 || context_read(node, JOINING) != 0 {
                 return false;
             }
             return signal(id, generation, READY);
@@ -241,9 +269,7 @@ fn drive() -> bool {
                 wait_tail = ctx;
             }
         } else {
-            if context_free(ctx) != 0 {
-                exit(74);
-            }
+            returned(ctx);
         }
     }
     if waiting != 0 {
@@ -256,4 +282,157 @@ fn drive() -> bool {
         root_ctx = 0;
     }
     return true;
+}
+
+// Snapshot scalar arguments before publishing the task. No caller view
+// or pointer to a suspended frame crosses the switch.
+fn spawn_owned(Vec<int> args) -> int {
+    let parent = context_self();
+    if parent == 0 {
+        return 0;
+    }
+    let count = args.len();
+    let ctx = context_new(root_ctx, count);
+    if ctx == 0 {
+        return 0;
+    }
+    let i = 0;
+    while i < count {
+        context_write(ctx, ARGS + i, args[i]);
+        i += 1;
+    }
+    next_id += 1;
+    context_write(ctx, COUNT, count);
+    context_write(ctx, ID, next_id);
+    context_write(ctx, PARENT, root_ctx);
+    context_write(ctx, OWNER, parent);
+    context_write(ctx, SIBLING, context_read(parent, CHILDREN));
+    context_write(parent, CHILDREN, ctx);
+    enqueue(ctx);
+    return next_id;
+}
+
+fn arguments() -> Vec<int> {
+    let values: Vec<int> = Vec::new();
+    let ctx = context_self();
+    let i = 0;
+    while ctx != 0 && i < context_read(ctx, COUNT) {
+        values.push(context_read(ctx, ARGS + i));
+        i += 1;
+    }
+    return values;
+}
+
+// Publication waits for return, lexical drops and all descendants.
+fn complete(Result<int, int> result) {
+    let ctx = context_self();
+    if ctx == 0 || context_read(ctx, OWNER) == 0 || context_read(ctx, STATUS) != 0 {
+        exit(77);
+    }
+    match result {
+        Result::Ok(value) => {
+            context_write(ctx, VALUE, value);
+            context_write(ctx, STATUS, 1);
+        },
+        Result::Err(error) => {
+            context_write(ctx, VALUE, error);
+            context_write(ctx, STATUS, 2);
+        },
+    }
+}
+
+fn unlink_child(int parent, int prev, int child) {
+    let next = context_read(child, SIBLING);
+    if prev == 0 {
+        context_write(parent, CHILDREN, next);
+    } else {
+        context_write(prev, SIBLING, next);
+    }
+    context_dispose(child);
+}
+
+enum Joined {
+    Value(int),
+    Failed(int),
+    JoinError(int),
+}
+
+#[inline(never)]
+fn join(int id) -> Joined {
+    let parent = context_self();
+    if parent == 0 {
+        return Joined::JoinError(NO_CHILD);
+    }
+    let node = context_read(parent, CHILDREN);
+    let prev = 0;
+    while node != 0 {
+        if context_read(node, ID) == id {
+            if context_read(node, DONE) == 0 {
+                context_write(parent, JOINING, id);
+                let reason = park();
+                context_write(parent, JOINING, 0);
+                if reason != READY {
+                    return Joined::JoinError(reason);
+                }
+            }
+            if context_read(node, DONE) == 0 {
+                exit(78);
+            }
+            let status = context_read(node, STATUS);
+            let value = context_read(node, VALUE);
+            unlink_child(parent, prev, node);
+            if status == 1 {
+                return Joined::Value(value);
+            }
+            if status == 2 {
+                return Joined::Failed(value);
+            }
+            return Joined::JoinError(NO_RESULT);
+        }
+        prev = node;
+        node = context_read(node, SIBLING);
+    }
+    return Joined::JoinError(NO_CHILD);
+}
+
+// Driver only. A returning parent drains unjoined children. Its record
+// remains valid until the last descendant has finished. Walk upward
+// iteratively so deep scopes cannot overflow the driver stack.
+fn returned(int ctx) {
+    let node = ctx;
+    while node != 0 {
+        context_write(node, RETURNED, 1);
+        let child = context_read(node, CHILDREN);
+        let prev = 0;
+        while child != 0 {
+            let next = context_read(child, SIBLING);
+            if context_read(child, DONE) != 0 {
+                unlink_child(node, prev, child);
+            } else {
+                prev = child;
+            }
+            child = next;
+        }
+        if context_read(node, CHILDREN) != 0 {
+            return;
+        }
+        let parent = context_read(node, OWNER);
+        if parent == 0 {
+            if context_free(node) != 0 {
+                exit(74);
+            }
+            return;
+        }
+        if context_retire(node) != 0 {
+            exit(74);
+        }
+        context_write(node, DONE, 1);
+        if context_read(parent, RETURNED) == 0 {
+            if context_read(parent, JOINING) == context_read(node, ID) {
+                let _ = signal(context_read(parent, ID), context_read(parent, TICKET), READY);
+            }
+            return;
+        }
+        node = parent;
+    }
 }
