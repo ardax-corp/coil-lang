@@ -21,6 +21,14 @@ The private socket probes covered partial reads, EOF, close versus cancellation,
 
 At **c19cafb**, only the focused `scope_shared.coil.in` comparison completed on the final implementation. The hosted CLI and the patched strict package executable each printed `shared` and exited successfully. One sibling added 11 and parked, a second added 7, and the first rolled back its own 11 and retried with 13. An unjoined nested task added 2. A cancelled waiter never executed the following mutation. The creator saw 23 bytes and four attempts. **The expanded smoke, allocation, parity and rejection suites remain unverified at this checkpoint.** Do not apply the earlier suite counts to this revision.
 
+**Verified later (Claude, 2026-12-21)** at scheduler c19cafb with compiler `4aa92d3e44cd00c9f4e36b93b2a9952984fdbc33` (#3488 head), replayed locally in a detached tree with roots, entry, reactor and scopes applied (static-words no longer applies or is needed). `smoke.sh` passed in full, including the 18-allocation shared wrapper. `scope_parity.sh` passed hosted JIT/AOT and both negative controls on all 13 fixtures, strict on all ten controls including scope_shared, and every rejection check. The three original strict cases stay pending with the blockers below. The shared gates the replay asked for were added afterwards:
+
+- `scope_shared_cancel`: a shared-capture child cancelled before its first dispatch never runs. The record keeps its value, a later sibling sees it, and 9 of 9 provider allocations are released. It passes hosted and strict parity.
+- A failed spawn of a shared-capture child (`TRACK_SHARED_FAIL`: its stack mapping fails after the descriptor and packet) releases those two allocations, takes no record ownership, prints nothing and stops at the fatal launch exit 83.
+- `scope_shared` and `scope_shared_cancel` matched expected output and balanced allocations under 200 `MALLOC_PERTURB_` seeds each. The smoke repeats 50 of them.
+
+**Task-lifetime retention review.** Records are freed only when the creating task returns with no live children. A long-running creator, such as the root task or a server loop, keeps every record it ever created, so memory grows with the number of `new` calls on shared classes until it returns. Hosted code frees each one at its last reference. Every `load_word` and `store_word` walks the global record list (`owned_record`), so a field access costs O(live records). Before accepting this beyond the experiment, tie a record's release to the end of the creator's lexical scope (the compiler knows it) and index records by ID or keep them per creator.
+
 ## Pending original gates
 
 | Source | Last observed strict blocker |
