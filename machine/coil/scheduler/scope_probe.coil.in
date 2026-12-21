@@ -1,0 +1,53 @@
+use env::exit;
+use io::{stdout, write};
+use string::to_bytes;
+use task::{scope, Scope, sleep};
+
+fn show(string text) {
+    let _ = write(stdout(), to_bytes(text));
+}
+
+class Guard {
+    pub value: int,
+}
+
+impl Guard {
+    fn drop() {
+        if self.value == 1 {
+            let _ = write(stdout(), to_bytes("cleanup waiting\n"));
+        }
+    }
+}
+
+fn main() {
+    let name: string = "part-" + "west";
+    let base: int = 32;
+    let r = scope(fn (Scope s) use (name, base) {
+        let waiting = s.spawn(fn () use (name) {
+            let guard = new Guard(1);
+            show("park\n");
+            sleep(60000);
+            show("unexpected\n");
+            return guard.value;
+        });
+        let fast = s.spawn(fn () use (base, name) {
+            sleep(2);
+            show(name);
+            show("\n");
+            return base + name.len();
+        });
+        let n = fast.join().unwrap_or(-1);
+        waiting.cancel();
+        let v = waiting.join().unwrap_or(1);
+        let tail = s.spawn(fn () use (name) {
+            sleep(1);
+            show("drain\n");
+            return name.len();
+        });
+        return n + v;
+    });
+    if r.unwrap_or(0) != 42 {
+        exit(9);
+    }
+    show("done\n");
+}

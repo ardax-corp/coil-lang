@@ -31,12 +31,11 @@ into a failure, for once the strict scheduler lands.
 
 Usage:
   python3 scripts/scheduler_parity.py --bin target/release [--root STDLIB_SRC]
-      [--strict-flag=--runtime-free --strict-flag=--allow-libc]
+      [--strict-flag=--runtime-free --strict-flag=--strip-symbols=none]
       [--scheduler-pattern REGEX] [--json OUT.json] [--require-strict]
 
-The strict flags default to the opt-in profile of coil-lang#3444
-(`--runtime-free --allow-libc`); pass `--strict-flag` (repeatable) to follow
-the real hook contract once it is fixed. Exit status: 0 when nothing FAILED.
+The strict defaults preserve symbols for the #3487 / #3488 link audit.
+Use the scheduler's scope_parity.sh to include the opt-in lowering cases.
 """
 import argparse
 import json
@@ -58,11 +57,16 @@ CASES = {
     "no_task": (False, True),
 }
 
-RUNTIME_PATTERN = r"libcoil(_rt|_load)?\.a|coil[_-]rt|coil_rt_|rust_eh_personality|__rust_|rust_begin_unwind"
-# The hosted scheduler: machine::task (Rust, mangled) and its Coil policy
-# hooks. No bare "sched": it matches checkout and temp paths in link argv. Codex's strict scheduler symbols get
-# added here once the hook contract names them.
-SCHEDULER_PATTERN = r"coil_bootstrap_task_|task_park|task_wait_events|\d+machine\d+task\d|machine::task::"
+RUNTIME_PATTERN = r"libcoil(_rt|_load)?\.(?:a|so|dylib)|coil[_-]rt|coil_rt_|rust_eh_personality|__rust_|rust_begin_unwind|\.rlib\b"
+# Match symbols, not the task_park fixture path in a link command.
+SCHEDULER_PATTERN = (
+    r"coil_bootstrap_task_|task_wait_events|\d+machine\d+task\d|machine::task::"
+    r"|coil_task_entry|coil_exchange_roots|context_(?:bind|new|free|dispose|retire|read|write|self)"
+    r"|swapcontext|makecontext|libcontext\.a"
+)
+SCHEDULER = HERE / "machine" / "coil" / "scheduler"
+CONTROLS = {"scope_probe": (True, True), "scope_vector": (True, True), "plain": (False, True)}
+
 
 PASS, FAIL, PENDING = "pass", "FAIL", "pending"
 
@@ -101,7 +105,7 @@ def tool_output(cmd):
     if not shutil.which(cmd[0]):
         return None
     p = subprocess.run(cmd, capture_output=True, text=True)
-    return p.stdout + p.stderr
+    return p.stdout + p.stderr if p.returncode == 0 else None
 
 
 def audit(app: Path, link_dir: Path):
@@ -140,6 +144,10 @@ def blind(a):
     """Why an audit could not see anything, or None."""
     if a["defined_symbols"] == 0:
         return "no symbols (stripped, or nm missing)"
+    if not a["imports"].strip():
+        return "no dynamic import inspection"
+    if not a["link_map"].strip():
+        return "empty or missing link map"
     if a["links_recorded"] == 0:
         return "the cc wrapper saw no link"
     if a["maps_recorded"] == 0:
@@ -192,18 +200,26 @@ def main():
     ap.add_argument("--timeout", type=int, default=60, help="seconds per program run")
     ap.add_argument("--json")
     ap.add_argument("--require-strict", action="store_true")
+    ap.add_argument("--scope-lower", type=Path, help="checked-source closure converter for local controls")
+    ap.add_argument("--context-lib", type=Path, help="local #3487 provider archive")
     ap.add_argument("--only", action="append", help="fixture names to run")
     ap.add_argument("--fixtures", default=str(FIXTURES), help="fixture directory (default tests/scheduler_parity)")
     ap.add_argument("--case", action="append", metavar="NAME[:notask][:fail]",
                     help="run these fixtures instead of the built-in list (a self-check against another profile)")
     a = ap.parse_args()
-    strict_flags = a.strict_flags or ["--runtime-free", "--allow-libc"]
+    strict_flags = a.strict_flags or ["--runtime-free", "--strip-symbols=none", "--fold-calls=off"]
     suffix = ".exe" if os.name == "nt" else ""
     cli = Path(a.bin).resolve() / ("coil" + suffix)
     real_cc = os.environ.get("CC", "cc")
     rows, failures, report = [], [], {}
     negative_seen = False
     cases = CASES
+    if a.scope_lower:
+        if not a.context_lib or a.case:
+            ap.error("--scope-lower requires --context-lib and the built-in cases")
+        cases = {**CASES, **CONTROLS}
+    if a.only and not a.case and set(a.only) - cases.keys():
+        ap.error("unknown fixture")
     if a.case:
         cases = {}
         for c in a.case:
@@ -217,11 +233,18 @@ def main():
             if a.only and name not in a.only:
                 continue
             src = work / (name + ".coil")
-            src.write_bytes((fixtures / (name + ".coil.in")).read_bytes())
-            want = (fixtures / (name + ".expected")).read_text()
+            control = a.scope_lower and name in CONTROLS
+            base = SCHEDULER if control else fixtures
+            if control and name == "plain":
+                src.write_bytes((base / "plain.coil").read_bytes())
+                want = "plain"
+            else:
+                src.write_bytes((base / (name + ".coil.in")).read_bytes())
+                want = (base / (name + ".expected")).read_text()
             stdin_path = fixtures / (name + ".stdin")
             stdin = stdin_path.read_bytes() if stdin_path.exists() else b""
-            row = {"fixture": name, "tasks": uses_tasks}
+            row = {"fixture": name, "tasks": uses_tasks,
+                   "strict_path": "opt-in closure conversion" if control and uses_tasks else "original source"}
             notes = []
 
             # Hosted, JIT.
@@ -232,7 +255,7 @@ def main():
                 problems = []
                 if o["stdout"] != want:
                     problems.append("stdout differs from .expected")
-                if (o["exit"] == 0) != zero_exit:
+                if o["exit"] is None or (o["exit"] == 0) != zero_exit:
                     problems.append(f"exit {o['exit']}")
                 dup = {e for e in o["cleanup"] if o["cleanup"].count(e) != 1}
                 if dup:
@@ -265,7 +288,7 @@ def main():
                 if uses_tasks:
                     why = blind(au)
                     rt, sch = find(a.runtime_pattern, au), find(a.scheduler_pattern, au)
-                    if why or not rt or not sch:
+                    if why or "link_map" not in rt or "symbols" not in sch or "link_map" not in sch:
                         row["negative_control"] = FAIL
                         notes.append(f"negative control blind: {why or ''} runtime={rt} scheduler={sch}")
                     else:
@@ -275,7 +298,25 @@ def main():
 
             # Strict AOT.
             sapp = work / ("strict-" + name + suffix)
-            code, log, links = package(cli, src, sapp, [*a.flag, *strict_flags], a.root, work, real_cc, missing_rt=True)
+            strict_src = src
+            extra = []
+            if control:
+                if row["hosted_jit"] != PASS:
+                    raise SystemExit(f"unchecked fixture {name}: {notes}")
+                # Only transform an original checked and run by the hosted compiler.
+                code, converted, log = run([str(a.scope_lower.resolve()), str(src)])
+                if code != 0:
+                    raise SystemExit(f"cannot lower {name}: {log}")
+                if uses_tasks:
+                    strict_src = work / (name + "_lowered.coil")
+                    strict_src.write_text(converted)
+                    # The GNU map lists dynamic imports in its cross references.
+                    extra = ["--link-arg=-Wl,--cref", "--root", str(SCHEDULER), "--allow-dload", "context",
+                             "--dload-trusted", "context", "--link-static", f"context={a.context_lib.resolve()}"]
+                elif converted != src.read_text():
+                    raise SystemExit("closure conversion changed the plain app")
+            code, log, links = package(cli, strict_src, sapp, [*a.flag, *strict_flags, *extra],
+                                       a.root, work, real_cc, missing_rt=True)
             if code != 0:
                 row["strict"] = PENDING
                 first = next((l for l in log.splitlines() if "error" in l.lower()), (log.strip().splitlines() or ["?"])[-1])
@@ -292,6 +333,12 @@ def main():
                     problems.append(f"links the runtime: {rt}")
                 if not uses_tasks and sch:
                     problems.append(f"no-task binary contains the scheduler: {sch}")
+                if uses_tasks:
+                    for symbol in ("coil_task_entry", "coil_exchange_roots", "context_bind", "swapcontext"):
+                        if not re.search(rf"\b{symbol}\b", au["symbols"]) or symbol not in au["link_map"]:
+                            problems.append(f"missing scheduler symbol or map entry: {symbol}")
+                    if "libcontext.a" not in au["link_map"]:
+                        problems.append("context provider missing from link map")
                 report.setdefault("strict_audit", {})[name] = {"runtime": rt, "scheduler": sch, "blind": why}
                 env = {"PATH": os.environ.get("PATH", "")} if os.name == "nt" else {}
                 got = outcome(*run([str(sapp)], env=env, cwd=tmp, timeout=a.timeout, input=stdin))
@@ -305,7 +352,7 @@ def main():
             row["notes"] = notes
             rows.append(row)
             for k in ("hosted_jit", "hosted_aot", "negative_control", "strict"):
-                if row.get(k) == FAIL or (k == "strict" and a.require_strict and row.get(k) == PENDING):
+                if row.get(k) == FAIL or ((control or (k == "strict" and a.require_strict)) and row.get(k) == PENDING):
                     failures.append(f"{name}: {k}")
 
     if not negative_seen and not a.only and not a.case:

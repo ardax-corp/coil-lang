@@ -8,7 +8,7 @@ and compares the results:
 |-------|---------|
 | hosted-jit | `coil FILE` |
 | hosted-aot | `coil package FILE` (links `libcoil.a`) |
-| strict | `coil package --runtime-free --allow-libc FILE` with `COIL_RT_LIB` pointing at a missing file |
+| strict | `coil package --runtime-free --strip-symbols=none --fold-calls=off FILE` with `COIL_RT_LIB` pointing at a missing file |
 
 Each strict result must match hosted-jit in stdout, stderr, exit status and
 the `cleanup ...` event lines; hosted results must also match
@@ -29,9 +29,12 @@ imports (`readelf -d`, `otool -L` or `objdump -p`):
 - a strict executable must not name `libcoil.a`, coil-rt or the Rust runtime
   (`--runtime-pattern`) in its link inputs, map, symbols or imports;
 - the strict `no_task` executable must not contain the scheduler
-  (`--scheduler-pattern`; today the hosted scheduler's `machine::task`
-  symbols and its Coil hooks: add the strict scheduler's symbols once its
-  hook contract names them);
+  (the hosted task symbols, the typed entry, cleanup-root exchange,
+  context provider and platform switch symbols are all checked);
+- task controls must show coil_task_entry, coil_exchange_roots,
+  context_bind and swapcontext in both nm and the GNU linker map, plus
+  libcontext.a in the map. The cross-reference table includes dynamic
+  imports. Missing symbols, imports, link arguments or maps fail closed;
 - negative control: the hosted-aot builds of the task fixtures must trip
   both patterns. An audit that cannot see (no symbols, no recorded link, no
   map) fails the run instead of passing it.
@@ -40,7 +43,26 @@ On main 245fa67 the hosted `no_task` executable contains `machine::task`
 symbols too: the hosted runtime links its scheduler whether or not the
 program uses tasks.
 
+## #3487 with the patched #3488 compiler
+
+See [the scheduler instructions](../../machine/coil/scheduler/README.md)
+for the exact revision, patches and `scope_parity.sh` command. This command
+also runs the two opt-in converted source controls and the unchanged
+`plain` app. These three cases require strict parity. They cannot satisfy
+the original fixtures below. A hosted binary may include both the
+scheduler and coil-rt, including in the no-task case.
+
 ## Pending
+
+The original `task_park` and `task_fail` currently stop at
+`task_cond_new`. Channels, panicking sibling cancellation, general
+TaskError propagation and the helper-based spawn remain pending. The
+original `no_task` stops at the call to outer. Its defer and println
+path must pass unchanged. The hosted stream tests exercise read_to_end
+and local close. Closing a channel or stream gives the waiter an error
+and normal return, distinct from task cancellation. Strict read_to_end,
+channel and stream adapters remain pending. A raw descriptor CLOSED
+outcome alone does not establish this parity.
 
 A strict build the compiler refuses (the flag is unknown, or the profile
 rejects the program) is reported `pending`, never `pass`. `--require-strict`

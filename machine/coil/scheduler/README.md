@@ -12,19 +12,21 @@ patches to a detached checkout of the pinned strict compiler. From the
 scheduler checkout with a matching Rust toolchain on PATH, run
 
 ```sh
-git fetch origin refs/pull/3486/head
-git worktree add --detach ../strict-test e8daff54cb32582595059fbfa3be5ab275c89676
+git fetch origin refs/pull/3488/head
+git worktree add --detach ../strict-test 140aeefa9b358d5f3b2898b8ba2b0e3d292b2582
 git -C ../strict-test apply "$PWD/machine/coil/scheduler/strict-roots.patch" \
     "$PWD/machine/coil/scheduler/strict-entry.patch"
 git -C ../strict-test apply "$PWD/machine/coil/scheduler/strict-reactor.patch"
-(cd ../strict-test && cargo build --locked -p coil)
+(cd ../strict-test && cargo build --locked -p coil -p coil-rt)
 machine/coil/scheduler/smoke.sh ../strict-test/target/debug/coil
+machine/coil/scheduler/scope_parity.sh ../strict-test/target/debug \
+    --root "$PWD/../coil-stdlib/src" --json /tmp/scheduler-parity.json
 ```
 
-The same three patches and smoke command also passed against a temporary
-copy of #3488 at `140aeefa9b358d5f3b2898b8ba2b0e3d292b2582` on Linux.
-The compiler owner can repeat this using that revision in a separate
-checkout. No changes to the Spool branch are required for this check.
+The tested integration uses #3488 at the revision above. Its matching
+libcoil.a supplies the hosted AOT negative controls. Strict builds point
+COIL_RT_LIB at a missing archive. All changes to the compiler checkout
+are temporary. No Spool source or default compiler changes are needed.
 
 The existing smoke control packages all five apps with `--runtime-free` and
 a missing `COIL_RT_LIB`. It checks link maps, symbols and dependencies,
@@ -181,14 +183,68 @@ hint. The owner must keep the fd valid through the nonblocking operation
 and handle a possible retry. The plain strict stdout adapter independently
 imports poll for output. Neither baseline app imports pipe2.
 
+## Opt-in scope lowering
+
+`scope_parity.sh` builds a local conversion tool with the repository's
+Pratt parser. The harness checks and runs the original program on hosted
+Coil before conversion. It packages the emitted Coil through the strict
+CLI. Only the two local task controls use the pass. It is a source
+lowering experiment outside default `coil package`. It has no access to
+compiler type identities. It accepts explicitly annotated captures and
+direct task imports in a single-file, unit-main program. No task import
+leaves the plain source byte-for-byte unchanged.
+
+* `lower.rs` lifts each block closure to a typed Coil function. Each spawn
+  gets an encoder and a dispatch tag. A packet contains the tag, scalar
+  integers and length-prefixed strings or integer vectors. The generated
+  code snapshots each value at spawn. The child's normal cleanup roots
+  own reconstructed strings and vectors while it parks. This is a copy,
+  including one word per UTF-8 byte. Text inherits the strict profile's
+  C-string limitations. Shared objects and borrowed captures are excluded.
+* `entry.coil.in` starts the original main body on a root task. The driver
+  runs the worker and idle reactor. `scoped.coil` records the current head
+  of the parent's child list at scope entry. On normal return it consumes
+  every remaining handle created since that boundary, leaving enclosing
+  handles intact. Only straight-line local handles are supported. A second
+  join, alias or escape is rejected.
+* The child result is an integer. Join consumes the descriptor and projects
+  a Result for `unwrap_or` or a match with an ignored error. The checked
+  source uses TaskError. Observing a managed TaskError or returning nested
+  results is pending. Timer cancellation before first dispatch skips the
+  body. Cancellation during a direct child sleep resumes the same stack
+  and returns through the lexical cleanup path. The driver now calculates
+  the absolute deadline, keeping fallible clock work outside the owning
+  child frame. No asynchronous unwinding or panic protocol is implied.
+* `scope_probe` checks a captured string after a timer, interruption and
+  one guard drop, plus drain of an unjoined child. `scope_vector` mutates
+  the source after spawn, cancels an unstarted child and drains a nested
+  region before joining the outer child. Both use real hosted task APIs
+  as the reference. The separate `plain` control requires zero scheduler
+  and runtime matches. Pass `--only scope_probe --only scope_vector --only
+  plain --require-strict` to require just these three strict cases.
+
+### Compiler integration for #3488
+
+In the hosted compiler, `compiler/src/prelude/task.coil` implements
+Scope.spawn with a shared Task and a generator, and scope and join call
+the task natives. `machine/src/driver.rs` handles those native IDs. The
+strict implementation should select scoped calls by resolved identity
+after typechecking and before generator lowering, using HIR capture
+types and move information instead of source annotations. Pass lifted
+bodies through the existing capability and ownership checks. The
+generated entry and scope helpers here specify the interface. No new
+native symbols, runtime_free.c change or host task native is needed for
+this subset. The strict text ownership pass still needs a representation
+for managed error payloads and success values containing another Result.
+
 ## Spool handoff
 
 Use the existing loopback `tests/fetch.coil` at Spool 3b19c404 with its
 locked dependencies. The hosted result establishes expected behavior.
 The private worker now has implicit descendant drain and a scalar result
 that outlives its stack. Strict integration still needs compiler lowering
-for task::scope, captured closures with managed URL, path and meter
-values, typed handles and a generic nested result. The pinned compiler
+for general task::scope, closure environments with shared meter state,
+handles in a vector and a generic nested result. The pinned compiler
 rejects a nested Result return as an unsupported HeapRef. The private
 three-variant Joined enum preserves the distinction between a child
 error and a join error without changing compiler eligibility. No new

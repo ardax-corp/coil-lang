@@ -1,0 +1,38 @@
+use env::exit;
+use task::{scope, Scope, sleep};
+use io::{stdout, write};
+use string::to_bytes;
+
+fn main() {
+    let result = scope(fn (Scope s) {
+        let values: Vec<int> = Vec::new();
+        values.push(40);
+        let a = s.spawn(fn () use (values) {
+            sleep(1);
+            return values[0] + 1 + values.len();
+        });
+        values.push(70);
+        let inner = scope(fn (Scope sub) {
+            let cancelled = sub.spawn(fn () {
+                let _ = write(stdout(), to_bytes("unexpected\n"));
+                return 2;
+            });
+            cancelled.cancel();
+            let b = sub.spawn(fn () {
+                sleep(2);
+                let _ = write(stdout(), to_bytes("inner\n"));
+                return 99;
+            });
+            return 0;
+        });
+        let x = match a.join() {
+            Result::Ok(value) => value,
+            Result::Err(_) => -1,
+        };
+        return x + inner.unwrap_or(1);
+    });
+    if result.unwrap_or(0) != 42 {
+        exit(31);
+    }
+    let _ = write(stdout(), to_bytes("nested\n"));
+}
