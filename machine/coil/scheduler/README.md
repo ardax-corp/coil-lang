@@ -21,7 +21,7 @@ git -C ../strict-test apply "$PWD/machine/coil/scheduler/strict-reactor.patch"
 machine/coil/scheduler/smoke.sh ../strict-test/target/debug/coil
 ```
 
-The existing smoke control packages all three apps with `--runtime-free` and
+The existing smoke control packages all four apps with `--runtime-free` and
 a missing `COIL_RT_LIB`. It checks link maps, symbols and dependencies,
 then runs each app in an empty environment. The plain app has no task
 entry or context provider. The task trace is `abrAB!`. A and B park in
@@ -36,7 +36,7 @@ the consumer returns. The consumer checks a saved local and a vector
 after the nested wait. The scenarios cover readiness before cancellation,
 cancellation before polling a readable pipe, hangup, local close with
 immediate fd reuse, buffered data with hangup, timeout followed by
-cancellation, a second registration, an invalidated fd and readiness
+cancellation, a duplicate read registration, an invalidated fd and readiness
 after a timeout. The cancelled read leaves its byte in the pipe.
 
 Run the hosted controls independently with the main toolkit.
@@ -90,42 +90,73 @@ coil test --root ../coil-stdlib/src --allow-net tests/host/io_park_policy.coil t
    and transfers control through `uc_link`. Only the driver can unmap a
    finished stack, after checking both saved chains are empty.
 
-## Bounded pipe reactor
+## Single-worker reactor
 
-`worker::wait_readable(fd)` suspends the caller before another task can
-run. On the driver stack, the worker assigns a ticket and publishes one
-read registration. A second request resumes with `BUSY`. Manual wakes
-cannot claim a read wait. Cancellation, local close and readiness use the
-same ticket check and clear the registration before enqueueing the task.
+Each task can have one live wait. The worker publishes it on the driver
+stack after suspension. The wait FIFO doubles as the registration list.
+`worker::wait_readable(fd)` and `wait_writable(fd)` accept one waiter per
+descriptor and direction. A duplicate returns `BUSY`. Manual wakes cannot
+claim I/O or timers. `reactor::retry_after(ms)` parks until an absolute
+CLOCK_MONOTONIC deadline, cancellation or error. It uses the same tickets
+as I/O. A zero delay still goes through the driver.
 
-`reactor::drive_io(ms)` drains the ready FIFO, performs at most one
-`poll` when idle and drains the resulting ready work. A false result
-means work remains parked. The timeout bounds the poll call only. A
-timeout leaves the registration armed. Negative or out-of-range budgets
-skip the poll. A syscall error, including interruption, delivers
-`IO_ERROR`. The worker never polls on a task stack. This is a cooperative
-driver with no cross-thread wakeup.
+`reactor::drive_io(ms)` drains runnable tasks, calls poll at most once
+while idle and drains the resulting ready work. False means work remains
+parked. The driver bounds poll by the smaller of the caller budget and
+the time to the earliest deadline rounded up to milliseconds. A timeout
+leaves later waits armed. Negative or out-of-range budgets skip polling.
+A poll failure including interruption delivers `IO_ERROR` to the entire
+I/O and timer batch. A clock failure fails timers only.
 
-The probe creates nonblocking, close-on-exec pipes. The x86-64 Linux
-little-endian ABI fits two pipe descriptors or a `pollfd` into one
-eight-byte buffer. Cranelift links `pipe2`, `poll`, `read`, `write` and
-`close` directly. The strict stdout adapter also imports `poll` for output
-in plain apps. The no-task gate checks absence of the context provider,
-task entry and Rust runtime. Neither baseline app imports `pipe2`.
+The driver builds a fresh vector of Linux little-endian eight-byte
+pollfd records. It walks the pinned FIFO in the same order after the
+syscall, skipping manual waits and checking deadlines separately. No
+task, callback or external thread can mutate the list between passes.
+A cancellation committed before polling removes that registration.
+Otherwise all simultaneous results are claimed in registration order
+before any task resumes. Every claim checks (task ID, ticket), unlinks
+the node and then enqueues it. A later wait gets a new ticket. The
+linear ticket lookup can make a batch quadratic for large wait sets.
 
-Use `close_fd` before descriptor reuse. Uncoordinated external close and
-reuse is unsupported. `POLLIN` wins over simultaneous hangup so buffered
-bytes remain readable. A hangup without bytes or an invalid descriptor
-delivers `CLOSED`. Readiness is a hint. The owner must keep the fd valid
-until it performs the nonblocking read and handle a possible retry.
+The local `batch_probe.coil` uses three nonblocking pipes. It cancels a
+readable task, drains its byte, re-arms it and rejects its stale ticket.
+A single four-record poll resolves two readers and a writer in FIFO
+order. Only a fresh byte releases the re-armed reader. The probe then
+expires a short timer alongside a blocked read and a longer timer,
+cancels the latter, completes the read and tests a timer with no fds.
+The driver calls poll and clock_gettime directly through Cranelift.
+No further compiler patch or provider change is required.
+
+Use `close_fd` before descriptor reuse. It resolves read then write
+interests before calling close. Uncoordinated external reuse is
+unsupported. POLLIN wins over simultaneous hangup so buffered bytes
+remain readable. Hangup without bytes or an invalid descriptor gives
+`CLOSED`. POLLERR wins over POLLOUT on a broken pipe. Readiness is a
+hint. The owner must keep the fd valid through the nonblocking operation
+and handle a possible retry. The plain strict stdout adapter independently
+imports poll for output. Neither baseline app imports pipe2.
+
+## Spool handoff
+
+Use the existing loopback `tests/fetch.coil` at Spool 3b19c404 with its
+locked dependencies. The hosted result establishes expected behavior.
+Strict integration still needs nested scopes for the server and download
+tasks, a typed entry with owned captures (URL, bounds, path and meter),
+and a completion record that outlives the stack. A join must consume the
+typed result once, distinguish task failure from the inner download
+result and wake a parked parent by ticket. Scope exit must drain children
+before releasing captures. Socket adapters must retry nonblocking
+accept, connect, read and write with the corresponding interest and
+check connect completion. Backoff can use the timer wait. No Spool
+dependency is added to the scheduler smoke script.
 
 ## Production gates
 
 * Portability requires a provider per target ABI, including guard and
   overflow behavior, stack alignment, signal and register preservation,
   and unwind and sanitizer support. Validate on each native platform.
-* Reactor parity still requires multiple registrations, writable waits,
-  timer delivery, interruption policy, external wakeup and hosted parity
+* Reactor parity still requires socket integration, interruption policy,
+  external wakeup and hosted parity
   for close, cancellation and descriptor reuse on one worker.
 * Cancellation currently resolves a parked wait cooperatively. Define
   cancellation before start, while running, during cleanup and at scope

@@ -1,0 +1,162 @@
+// Linux local control. The driver makes data ready in reverse order.
+use env::exit;
+use worker::{spawn, current, drive, wait_readable, wait_writable, ticket, cancel, wake, READY, CANCELLED};
+use reactor::{poll_once, drive_io, close_fd, retry_after, now_ns};
+use probe_pipe::{open_pipe, send_byte, check_byte};
+use io::{stdout, write};
+use string::to_bytes;
+
+static let a: int = 0;
+
+static let b: int = 0;
+
+static let c: int = 0;
+
+static let reader: int = 0;
+
+static let other: int = 0;
+
+static let again: int = 0;
+
+static let writer: int = 0;
+
+static let timer: int = 0;
+
+static let sleeper: int = 0;
+
+static let order: int = 0;
+
+fn input(int ends) -> int {
+    return ends & 4294967295;
+}
+
+fn receive(int ends) {
+    let fd = input(ends);
+    if wait_readable(fd) != READY {
+        exit(41);
+    }
+    check_byte(fd);
+}
+
+fn finish(int ends) {
+    if !close_fd(input(ends)) || !close_fd(ends >> 32) {
+        exit(42);
+    }
+}
+
+extern fn coil_task_entry() {
+    let id = current();
+    if id == reader {
+        receive(a);
+        if order != 1 {
+            exit(43);
+        }
+        order = 2;
+    } else if id == other {
+        receive(b);
+        if order != 2 {
+            exit(44);
+        }
+        order = 3;
+    } else if id == again {
+        if wait_readable(input(c)) != CANCELLED || order != 0 {
+            exit(45);
+        }
+        // Cancellation did not consume the byte. Drain it so the reused
+        // registration is quiet throughout the first batch.
+        check_byte(input(c));
+        order = 1;
+        receive(c);
+        if order != 4 {
+            exit(46);
+        }
+        order = 5;
+    } else if id == writer {
+        if wait_writable(a >> 32) != READY || order != 3 {
+            exit(47);
+        }
+        order = 4;
+    } else if id == timer {
+        let start = now_ns();
+        if retry_after(5) != READY || now_ns() - start < 5000000 {
+            exit(48);
+        }
+    } else if id == sleeper {
+        if retry_after(60000) != CANCELLED {
+            exit(49);
+        }
+    } else {
+        receive(a);
+    }
+}
+
+fn main() {
+    a = open_pipe();
+    b = open_pipe();
+    c = open_pipe();
+    reader = spawn();
+    other = spawn();
+    again = spawn();
+    writer = spawn();
+    if reader == 0 || other == 0 || again == 0 || writer == 0 || drive() {
+        exit(50);
+    }
+    let stale = ticket(again);
+    send_byte(c >> 32);
+    send_byte(b >> 32);
+    send_byte(a >> 32);
+    // Cancellation wins before the poll and re-arms behind the writer.
+    if !cancel(again, stale) ||
+       poll_once(0) ||
+       drive() ||
+       ticket(again) == stale ||
+       cancel(again, stale) ||
+       wake(again, ticket(again)) {
+        exit(51);
+    }
+    let first = ticket(reader);
+    if !poll_once(0) ||
+       cancel(reader, first) ||
+       ticket(other) != 0 ||
+       ticket(writer) != 0 ||
+       ticket(again) == 0 ||
+       drive() ||
+       order != 4 {
+        exit(52);
+    }
+    if poll_once(0) || cancel(again, stale) {
+        exit(56);
+    }
+    send_byte(c >> 32);
+    if !drive_io(0) || order != 5 {
+        exit(57);
+    }
+    // A timer can expire beside a still-unreadable descriptor. The
+    // longer timer survives the short deadline and a zero-budget poll.
+    let blocked = spawn();
+    timer = spawn();
+    sleeper = spawn();
+    if blocked == 0 ||
+       timer == 0 ||
+       sleeper == 0 ||
+       drive_io(1000) ||
+       ticket(timer) != 0 ||
+       ticket(blocked) == 0 ||
+       poll_once(0) ||
+       !cancel(sleeper, ticket(sleeper)) {
+        exit(53);
+    }
+    send_byte(a >> 32);
+    if !drive_io(0) {
+        exit(54);
+    }
+    // No fd is registered during this final timer wait.
+    timer = spawn();
+    if timer == 0 || !drive_io(1000) || poll_once(0) {
+        exit(55);
+    }
+    finish(a);
+    finish(b);
+    finish(c);
+    let _ = write(stdout(), to_bytes("batch!"));
+}

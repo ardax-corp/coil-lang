@@ -50,4 +50,9 @@ fi
 printf 'abDr%.0s' {1..9} > expected
 printf '!' >> expected
 cmp expected reactor_probe.out
-echo 'strict scheduler, pipe reactor and plain controls passed'
+package batch_probe "${provider[@]}"
+for symbol in poll clock_gettime pipe2 swapcontext; do
+    grep -Eq " U $symbol(@|$)" batch_probe.symbols
+done
+printf 'batch!' | cmp - batch_probe.out
+echo 'strict scheduler, pipe, batch, deadline and plain controls passed'
