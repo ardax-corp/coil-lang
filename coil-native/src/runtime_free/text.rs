@@ -5701,6 +5701,14 @@ impl<'a> Pool<'a> {
                             kinds[0] = Kind::Writer;
                             self.retry_output = true;
                         }
+                        // A typed predicate can only observe a pinned row.
+                        // Check every vector parameter against the existing
+                        // read-only proof before allowing an indexed loan.
+                        let row_predicate = !indexed.is_empty()
+                            && f.types[dest.index()] == MirTy::Bool
+                            && kinds.iter().all(|k| matches!(k, Kind::Rows | Kind::Text | Kind::Word))
+                            && (!kinds.contains(&Kind::Rows)
+                                || reads_only(&bodies.iter().find(|b| b.entry == Some(*target))?.mir, &kinds));
                         let borrows_product = args.iter().any(|a| product_loans.contains(a));
                         if borrows_product && !kinds.iter().all(|k| matches!(k, Kind::Word | Kind::Text)) {
                             return None;
@@ -5786,7 +5794,7 @@ impl<'a> Pool<'a> {
                         // row in its result or in another argument. Keep the backing
                         // view pinned through every partial write and wait.
                         let sync_borrow = self.sync_output && returned == Kind::IoStatus && args.len() == 1;
-                        if !may_store && (copies_error || sync_borrow || matches!(returned, Kind::OwnedTagged | Kind::TextResult | Kind::IndependentRows | Kind::ScalarTextResult | Kind::TwoTextResult | Kind::TextBoolResult) || matches!(returned,Kind::Structured(s) if s.form==structured::Form::Integer)) {
+                        if !may_store && (copies_error || sync_borrow || row_predicate && returned == Kind::Word || matches!(returned, Kind::OwnedTagged | Kind::TextResult | Kind::IndependentRows | Kind::ScalarTextResult | Kind::TwoTextResult | Kind::TextBoolResult) || matches!(returned,Kind::Structured(s) if s.form==structured::Form::Integer)) {
                             // The verified wide result transfers watched owners,
                             // never the indexed borrow. Pin the prefix across
                             // the call even if a receiver field gets replaced.

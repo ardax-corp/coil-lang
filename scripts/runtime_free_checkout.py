@@ -14,7 +14,8 @@ from runtime_free_discovery import HOST, PINS, REV, check
 from runtime_free_smoke import audit
 
 
-def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate, collect, tags, versions, revision, roundtrip, hooks, authors, modules):
+def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate,
+             collect, tags, versions, revision, roundtrip, hooks, authors, modules, project_roots):
     with tempfile.TemporaryDirectory(dir=base, prefix="checkout π ") as tmp:
         root = Path(tmp)
         env = dict(PATH="/usr/bin", HOME=tmp, XDG_CACHE_HOME=tmp, GIT_ALLOW_PROTOCOL="",
@@ -33,6 +34,24 @@ def exercise(base, integrity, links, constraints, canon, root_cons, pin, predica
             result = subprocess.run([app, *args], cwd=root, env=env, capture_output=True, timeout=20)
             assert (result.returncode, result.stdout, result.stderr) == (status, output, b""), result
             assert marker.read_text() == "untouched"
+
+        project = root / "project π"
+        project.mkdir()
+        run(project_roots, str(project), status=23, output=f"{project}/coil.toml not found".encode())
+        (project / "coil.toml").write_text('[package]\nname="app"\n')
+        run(project_roots, str(project), output=f"{project}/src\n".encode())
+        linked = project / ".spool/deps"
+        linked.mkdir(parents=True)
+        for name in ("zz", "aa", "zz-copy"):
+            src = project / name.split("-")[0]
+            src.mkdir(exist_ok=True)
+            (linked / name).symlink_to(src)
+        prefix = f"{project}/src\n{linked}\n"
+        run(project_roots, str(project), output=(prefix + f"{project}/aa\n{project}/zz\n").encode())
+        (project / "zz/io").mkdir()
+        (project / "zz/text.coil").touch()
+        (project / "zz/io/file.coil").touch()
+        run(project_roots, str(project), output=(prefix + f"{project}/zz\n{project}/aa\n").encode())
 
         run(modules, "", output=b"./src\n")
         run(modules, "[module]\nroots=[]", output=b"./src\n")
@@ -276,12 +295,14 @@ def gate(base, build, spool, deps, tls):
         roots.extend(["--root", deps / name / "src"])
     for mode in ("host", "strict"):
         apps = []
-        for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate", "collect", "tags", "versions", "revision", "roundtrip", "hooks", "authors", "modules"):
+        for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate",
+                     "collect", "tags", "versions", "revision", "roundtrip", "hooks", "authors",
+                     "modules", "project_roots"):
             source = base / (case + ".coil")
             source.write_bytes(Path(f"tests/runtime_free_checkout_{case}.coil.in").read_bytes())
             app = base / f"{case}-{mode}"
             flags = ["--allow-env", "--allow-read", "--allow-write", "--allow-exit"]
-            if case in ("root", "constraints", "pin", "predicate", "collect", "tags", "versions", "revision", "roundtrip", "hooks", "authors", "modules"):
+            if case not in ("links", "canon", "integrity"):
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls", "--dload-trusted", "tls"])
             if case == "integrity":
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls",
