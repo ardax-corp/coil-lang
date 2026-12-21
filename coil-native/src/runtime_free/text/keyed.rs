@@ -9,6 +9,20 @@ pub(super) fn resolve(f: &mut MirFunc, params: &[Kind]) -> Option<BTreeMap<Value
             keys.insert(id, *target);
         }
     }
+    // The same unary function allocation also represents thread workers.
+    // Only specialize arguments forwarded exclusively by ordinary calls.
+    // The receiving helper still proves the actual indirect invocation.
+    let mut forwarded = BTreeSet::new();
+    let mut other = BTreeSet::new();
+    for b in &f.blocks {
+        other.extend(b.term.as_ref()?.uses());
+        for i in &b.insts {
+            match i {
+                Call { args, .. } => forwarded.extend(args.iter().copied()),
+                _ => other.extend(i.operands()),
+            }
+        }
+    }
     for b in &mut f.blocks {
         for i in 1..b.insts.len() {
             // MakeFn encodes unary fixed arity in bits 16..23. The two low
@@ -35,7 +49,8 @@ pub(super) fn resolve(f: &mut MirFunc, params: &[Kind]) -> Option<BTreeMap<Value
             else {
                 continue;
             };
-            if object != dest || !elems.is_empty() {
+            if object != dest || !elems.is_empty() || !forwarded.contains(&v) || other.contains(&v)
+            {
                 continue;
             }
             keys.insert(v, target);
