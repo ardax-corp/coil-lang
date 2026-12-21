@@ -15,7 +15,8 @@ import tempfile
 from pathlib import Path
 
 ENTRY = re.compile(r"^  (coil_\w+) \(in ")
-REFUSED = re.compile(r"^  (?!coil_)(\S+): ")
+HOST = re.compile(r"^  host native `(\w+)` \(in ")
+REFUSED = re.compile(r"^  (?!coil_|host native)(\S+): ")
 
 
 def programs(paths):
@@ -35,7 +36,7 @@ def main():
         for src in programs(paths or ["examples"]):
             total += 1
             p = subprocess.run(
-                [coil, "package", "--runtime", "coil", "--no-build-cache", "--root", stdlib,
+                [coil, "package", "--runtime", "coil", "--no-build-cache", "-A", "--root", stdlib,
                  src, "-o", Path(tmp) / "app"],
                 capture_output=True, text=True, timeout=600)
             lines = p.stderr.splitlines()
@@ -46,6 +47,7 @@ def main():
                 failed.append(src.name)
                 continue
             seen = {m[1] for l in lines if (m := ENTRY.match(l))}
+            seen |= {f"host {m[1]}" for l in lines if (m := HOST.match(l))}
             if any(REFUSED.match(l) for l in lines):
                 seen.add("<refused function>")
             need.update(seen)
