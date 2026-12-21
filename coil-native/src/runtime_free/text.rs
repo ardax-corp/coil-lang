@@ -5717,6 +5717,8 @@ impl<'a> Pool<'a> {
                             && kinds.iter().all(|k| matches!(k, Kind::Rows | Kind::Text | Kind::Word))
                             && (!kinds.contains(&Kind::Rows)
                                 || reads_only(&bodies.iter().find(|b| b.entry == Some(*target))?.mir, &kinds));
+                        let row_and_text = kinds.len() == 2 && kinds.contains(&Kind::Rows)
+                            && kinds.contains(&Kind::Text);
                         let borrows_product = args.iter().any(|a| product_loans.contains(a));
                         if borrows_product && !kinds.iter().all(|k| matches!(k, Kind::Word | Kind::Text)) {
                             return None;
@@ -5802,7 +5804,11 @@ impl<'a> Pool<'a> {
                         // row in its result or in another argument. Keep the backing
                         // view pinned through every partial write and wait.
                         let sync_borrow = self.sync_output && returned == Kind::IoStatus && args.len() == 1;
-                        if !may_store && (copies_error || sync_borrow || row_predicate && returned == Kind::Word || matches!(returned, Kind::OwnedTagged | Kind::TextResult | Kind::IndependentRows | Kind::ScalarTextResult | Kind::TwoTextResult | Kind::TextBoolResult) || matches!(returned,Kind::Structured(s) if s.form==structured::Form::Integer)) {
+                        // The checked single-writer proof excludes borrowed
+                        // pushes. Keep the source prefix alive through every
+                        // comparison, copy and possible destination growth.
+                        let copied_row = row_and_text && returned == Kind::Rows && owns_added;
+                        if copied_row || !may_store && (copies_error || sync_borrow || row_predicate && returned == Kind::Word || matches!(returned, Kind::OwnedTagged | Kind::TextResult | Kind::IndependentRows | Kind::ScalarTextResult | Kind::TwoTextResult | Kind::TextBoolResult) || matches!(returned,Kind::Structured(s) if s.form==structured::Form::Integer)) {
                             // The verified wide result transfers watched owners,
                             // never the indexed borrow. Pin the prefix across
                             // the call even if a receiver field gets replaced.

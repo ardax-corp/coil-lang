@@ -15,7 +15,7 @@ from runtime_free_smoke import audit
 
 
 def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate,
-             collect, tags, versions, revision, roundtrip, hooks, authors, modules, project_roots, status):
+             collect, tags, versions, revision, roundtrip, hooks, authors, modules, project_roots, status, search):
     with tempfile.TemporaryDirectory(dir=base, prefix="checkout π ") as tmp:
         root = Path(tmp)
         env = dict(PATH="/usr/bin", HOME=tmp, XDG_CACHE_HOME=tmp, GIT_ALLOW_PROTOCOL="",
@@ -63,6 +63,18 @@ def exercise(base, integrity, links, constraints, canon, root_cons, pin, predica
         (project / "zz/text.coil").touch()
         (project / "zz/io/file.coil").touch()
         run(project_roots, str(project), output=(prefix + f"{project}/zz\n{project}/aa\n").encode())
+
+        # Two links name the same dependency. Its paths come after project
+        # paths, deduplicated in first-seen order and confined to the checkout.
+        (project / "zz/native").mkdir()
+        (project / "unrelated").mkdir()
+        (project / "zz/coil.toml").write_text(
+            '[ffi]\nsearch_paths=["native","native","missing","../unrelated"]')
+        run(search, str(project), "", output=f"{project}/zz/native\n".encode())
+        run(search, str(project), '[ffi]\nsearch_paths=["lib","lib","foo"]',
+            output=f"{project}/lib\n{project}/foo\n{project}/zz/native\n".encode())
+        run(search, str(project), '[ffi]\nsearch_paths=["lib",1]', status=23,
+            output=b"[ffi] search_paths must be an array of strings")
 
         run(modules, "", output=b"./src\n")
         run(modules, "[module]\nroots=[]", output=b"./src\n")
@@ -308,7 +320,7 @@ def gate(base, build, spool, deps, tls):
         apps = []
         for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate",
                      "collect", "tags", "versions", "revision", "roundtrip", "hooks", "authors",
-                     "modules", "project_roots", "status"):
+                     "modules", "project_roots", "status", "search"):
             source = base / (case + ".coil")
             source.write_bytes(Path(f"tests/runtime_free_checkout_{case}.coil.in").read_bytes())
             app = base / f"{case}-{mode}"
