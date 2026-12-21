@@ -11,6 +11,7 @@ mod loader;
 mod keyed;
 mod output;
 mod product;
+mod origins;
 mod managed;
 mod frame;
 mod native_image;
@@ -119,6 +120,7 @@ pub(super) struct Pool<'a> {
     independent_results: BTreeSet<u32>,
     row_writers: BTreeMap<u32, Vec<usize>>,
     row_appends: BTreeMap<u32, Vec<usize>>,
+    row_sources: BTreeMap<u32, BTreeSet<usize>>,
     pub functions: BTreeMap<u32, (Vec<Kind>, Kind, MirFunc)>,
     pub failure: Text,
 }
@@ -247,6 +249,7 @@ impl<'a> Pool<'a> {
             independent_results: BTreeSet::new(),
             row_writers: BTreeMap::new(),
             row_appends: BTreeMap::new(),
+            row_sources: BTreeMap::new(),
             functions: BTreeMap::new(),
             signatures: BTreeMap::new(),
             null_args: BTreeMap::new(),
@@ -889,8 +892,13 @@ impl<'a> Pool<'a> {
         let mut product_returns = BTreeSet::new();
         let mut products = BTreeMap::<ValueId, ([ValueId; 2], usize)>::new();
         let mut group_output = Vec::new();
+        let mut group_fields = Vec::new();
+        let mut origins = origins::Origins::default();
+        for (position, (&param, kind)) in f.params.iter().zip(params).enumerate() {
+            if *kind == Kind::Rows { origins.input(param, position); }
+        }
         let mut groups = BTreeMap::<ValueId, Vec<ValueId>>::new();
-        let mut projections_left = BTreeMap::<ValueId, Vec<Option<ValueId>>>::new();
+        let mut projections_left = BTreeMap::<ValueId, (usize, Vec<Option<ValueId>>)>::new();
         // An empty pointer array feeding one or more vector phis
         // needs a resettable view even if the append is in a later block.
         let row_inputs: BTreeSet<_> = f
@@ -1786,11 +1794,16 @@ impl<'a> Pool<'a> {
                     return None;
                 }
                 if let Some(slots) = groups.remove(&value) {
-                    if uses[dest.index()] as usize != slots.len() {return None}
-                    projections_left.insert(*dest, slots.into_iter().map(Some).collect());
+                    // Every field already has a registered caller view. Unused
+                    // fields close with the frame. Account for every actual
+                    // use, so no raw product address can escape.
+                    let remaining = uses[dest.index()];
+                    if remaining > slots.len() {return None}
+                    projections_left.insert(*dest, (remaining, slots.into_iter().map(Some).collect()));
                 } else {
                     arrays.insert(*dest);
                     local.managed.insert(*dest);
+                    origins.define(*dest, [value]);
                     out.push(cleanup::copy(*dest, value));
                 }
                 body = tail;
@@ -2197,6 +2210,7 @@ impl<'a> Pool<'a> {
                     for value in elems {
                         let slot=fresh(&mut f.types);
                         group_output.push(slot);
+                        group_fields.push(*value);
                         out.push(direct(fresh(&mut f.types),"rf_copy_view",&[slot,*value]));
                     }
                     f.types[res.index()]=MirTy::I64;
@@ -2620,7 +2634,9 @@ impl<'a> Pool<'a> {
                         }
                     }
                     ProductLoad{object,slot,dest} if projections_left.contains_key(object)=>{
-                        let value=projections_left.get_mut(object)?.get_mut(*slot as usize)?.take()?;
+                        let (remaining, fields) = projections_left.get_mut(object)?;
+                        let value = fields.get_mut(*slot as usize)?.take()?;
+                        *remaining = remaining.checked_sub(1)?;
                         arrays.insert(*dest);
                         local.managed.insert(*dest);
                         out.push(cleanup::copy(*dest,value));
@@ -2921,6 +2937,7 @@ impl<'a> Pool<'a> {
                         && matches!(&b.term,Some(Terminator::Return{lo:Some(v),..}) if v==dest) =>
                     {
                         ok_returns.insert(*dest);
+                        origins.define(*dest, [*src]);
                         f.types[dest.index()] = MirTy::I64;
                         out.push(cleanup::copy(*dest, *src));
                     }
@@ -3542,6 +3559,7 @@ impl<'a> Pool<'a> {
                         }
                         arrays.insert(*v);
                         local.edges.push((*src, *v));
+                        origins.define(*v, [*src]);
                         if row_algorithm && local.managed.contains(src) {local.managed.insert(*v);}
                         if *write {
                             unique.insert(*v);
@@ -3653,7 +3671,7 @@ impl<'a> Pool<'a> {
                         if local.managed.contains(array) || owned.contains(value) {local.managed.insert(*v);}
                         local.writes.insert(*array);
                         let adopt = owned.remove(value);
-                        if !adopt {borrowed_writes.insert(*array);}
+                        if adopt { origins.define(*v, [*array]); } else {borrowed_writes.insert(*array);}
                         independent &= adopt;
                         if adopt {
                             local.managed.insert(*array);
@@ -4015,6 +4033,7 @@ impl<'a> Pool<'a> {
                         };
                         if kind == Kind::Vector {
                             pair_rows.empty.insert(*dest);
+                            origins.define(*dest, []);
                             vacant.insert(*dest,(b.id,out.len()));
                             out.push(Const {dest: *dest, c: MirConst::I64(0)});
                         } else {
@@ -4051,6 +4070,7 @@ impl<'a> Pool<'a> {
                                 local.managed.insert(*dest);
                             }
                             local.edges.extend(args.iter().map(|(_, v)| (*dest, *v)));
+                            origins.define(*dest, args.iter().map(|(_, v)| *v));
                             check_vectors.extend(args.iter().map(|(_, v)| *v));
                         }
                         let raw = fresh(&mut f.types);
@@ -5587,6 +5607,12 @@ impl<'a> Pool<'a> {
                             uses[dest.index()]
                         );
                         let detached_rows=returned==Kind::VectorResult && !may_store && self.independent_results.contains(&target.0);
+                        if detached_rows || returned == Kind::IndependentRows {
+                            origins.define(*dest, []);
+                        } else if returned == Kind::VectorResult
+                            && let Some(sources) = self.row_sources.get(&target.0) {
+                            origins.define(*dest, sources.iter().map(|&index| args[index]));
+                        }
                         owns_added_rows &= owns_added || detached_rows ||
                             !matches!(returned, Kind::Vector | Kind::Rows | Kind::VectorResult);
                         independent &= detached_rows ||
@@ -5970,9 +5996,14 @@ impl<'a> Pool<'a> {
                                     let (key,_)=*objects.get(&source)?;
                                     identity_reads.insert(*dest,(*not_taken,source,key));
                                 } else if let Kind::RowGroup(width)=returned {
-                                    if !niche_result || uses[dest.index()]!=3 || direct_returns.get(taken)!=Some(dest)
+                                    if uses[dest.index()]!=3
                                         || taken.index()<=bid || not_taken.index()<=bid
-                                        || backedges.iter().any(|edge|edge.contains(&bid)) {return None}
+                                        // Each success replaces initialized caller views.
+                                        // A loop phi retains the selected prefix before
+                                        // the next call. On a repeated error only admit
+                                        // direct propagation, never a delayed projection.
+                                        || (backedges.iter().any(|edge|edge.contains(&bid))
+                                            && !(niche_result && direct_returns.get(taken)==Some(dest))) {return None}
                                     groups.insert(*dest,(0..width).map(|_|views.slot(&mut f.types)).collect());
                                     ok_views.insert(*not_taken,*dest);
                                 } else if matches!(returned,Kind::ScalarTextResult | Kind::TwoTextResult) {
@@ -7146,6 +7177,14 @@ impl<'a> Pool<'a> {
         }
         // Only a producer with no borrowed pushes, input vectors or
         // pass-through views can outlive a temporary text argument.
+        if result == Some(Kind::VectorResult) && borrowed_writes.is_empty()
+            && let Some(inputs) = ok_returns.iter().try_fold(BTreeSet::new(), |mut all, &id| {
+                all.extend(origins.dependencies(id)?);
+                Some(all)
+            })
+        {
+            self.row_sources.insert(label?.0, inputs);
+        }
         if result == Some(Kind::VectorResult) && independent && borrowed_writes.is_empty() {
             self.independent_results.insert(label?.0);
         }
@@ -7262,9 +7301,12 @@ impl<'a> Pool<'a> {
             if result!=Some(Kind::TextProduct){return None}
             f.params.extend(slots);
         }
-        if !groups.is_empty() || projections_left.values().flatten().any(Option::is_some) {return None}
+        if !groups.is_empty() || projections_left.values().any(|(n, _)| *n != 0) {return None}
         if !group_output.is_empty() {
-            if ok_returns.len()!=1 || !independent || !borrowed_writes.is_empty() || !local.inputs.is_empty(){
+            let detached = group_fields.iter().all(|&v|
+                origins.dependencies(v).is_some_and(|inputs| inputs.is_empty()));
+            if ok_returns.len()!=1 || !borrowed_writes.is_empty()
+                || (!detached && (!independent || !local.inputs.is_empty())) {
                 self.failure=format!("{}: vector product requires independently owned fields",f.name);
                 return None
             }

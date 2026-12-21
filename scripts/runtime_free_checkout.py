@@ -14,7 +14,7 @@ from runtime_free_discovery import HOST, PINS, REV, check
 from runtime_free_smoke import audit
 
 
-def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate):
+def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate, collect):
     with tempfile.TemporaryDirectory(dir=base, prefix="checkout π ") as tmp:
         root = Path(tmp)
         env = dict(PATH="/usr/bin", HOME=tmp, XDG_CACHE_HOME=tmp, GIT_ALLOW_PROTOCOL="",
@@ -104,6 +104,29 @@ content_hash = '{expected}'
                 rows = f"package one0: git url mismatch (app wants {url}, lib wants {other})"
             run(root_cons, str(root), status=23 if conflict else 0, output=rows.encode())
 
+        # Both returned vectors outlive the scan. Only an unsatisfied
+        # lock should put the package on the work list.
+        dep = f'local = {{ git = "{url}", version = "^1.0.0" }}\n'
+        (root / "coil.toml").write_text('[package]\nname="app"\n[dependencies]\nlib = { path = "lib d" }\n' + dep)
+        manifest = '[package]\nname="lib"\n[dependencies]\n' + dep
+        (library / "coil.toml").write_text(manifest)
+        checkout = pool / tree
+        checkout.mkdir()
+        (checkout / "coil.toml").write_text('[package]\nname="local"\n[dependencies]\n')
+        (root / "coil.lock").unlink()
+        for tag in (None, "v1.2.3", "v2.0.0"):
+            if tag:
+                (root / "coil.lock").write_text(
+                    f"# spool lockfile v1\n\n[[package]]\nname = 'local'\ngit = '{url}'\n"
+                    f"tag = '{tag}'\nrev = '{rev}'\ncontent_hash = '{tree}'\n")
+            rows = "".join(f"cons:local\t{url}\t^1.0.0\t{name}\n" for name in ("app", "lib"))
+            if tag != "v1.2.3":
+                rows += f"todo:local\t{url}\n"
+            run(collect, str(root), output=rows.encode())
+        (library / "coil.toml").write_text(manifest.replace(url, other))
+        run(collect, str(root), status=23,
+            output=f"package local: git url mismatch (app wants {url}, lib wants {other})".encode())
+
         (root / "dir π").mkdir()
         (root / "alias").symlink_to("dir π")
         run(canon, "alias", output=os.fsencode(root / "dir π"))
@@ -123,22 +146,77 @@ content_hash = '{expected}'
         assert link.read_text() == "regular"
 
 
+def check_products(base, build, stdlib):
+    # Retain the first prefix across repeated calls. The other lane is
+    # read immediately. Failed calls must leave both old slots droppable.
+    src = base / "product.coil"
+    original = Path("tests/runtime_free_row_product.coil.in").read_text()
+    src.write_text(original)
+    cmd = [build / "coil", "package", "--root", stdlib, "--allow-exit", "--no-build-cache", src]
+    strict = dict(os.environ, COIL_RT_LIB=str(base / "missing.a"))
+    for mode in ("host", "strict"):
+        exe = base / f"product-{mode}"
+        if mode == "host":
+            env = dict(os.environ, COIL_RT_LIB=str(build / "libcoil.a"))
+        else:
+            env = strict
+            cmd.append("--runtime-free")
+        subprocess.run([*cmd, "-o", exe], env=env, check=True)
+        if mode == "strict":
+            audit(exe, threaded=False)
+        for args in ([], ["a"], ["π", "λ", "x"], ["a", "stop"], ["stop"], list(map(str, range(100)))):
+            expected = "".join("r:" + a for a in args if a != "stop")
+            expected += "error:stop" if "stop" in args else "l:" + args[0] if args else ""
+            out = subprocess.run([exe, *args], env={}, cwd=base, capture_output=True, timeout=10)
+            assert (out.returncode, out.stdout, out.stderr) == (23 if "stop" in args else 0, expected.encode(), b""), out
+
+    cc = base / "product-cc"
+    subprocess.run(["rustc", "tests/support/runtime_free_cc.rs", "-o", cc], check=True)
+    faults = dict(strict, CC_x86_64_unknown_linux_gnu=str(cc), RF_OBJCOPY="objcopy",
+                  RF_HEADER=str(Path("tests/runtime_free_text_faults.h").resolve()))
+    probe = base / "product-probe"
+    subprocess.run([*cmd, "-o", probe], check=True, env=faults)
+    # Six allocations per successful pair, one for an error, and a
+    # discarded write per printed field. Inject failure at each position.
+    for args in (["a", "b", "c"], ["a", "stop"], ["stop"]):
+        writes = []
+        for a in args:
+            if a == "stop":
+                writes.extend([None, b"error:stop"])
+            else:
+                writes.extend([None] * 6 + [("r:" + a).encode()])
+        status = 23 if "stop" in args else 0
+        if not status:
+            writes.append(b"l:a")
+        for n in range(len(writes) + 2):
+            run = subprocess.run([probe, *args], cwd=base, capture_output=True, timeout=10,
+                                 env=dict(RF_FAULT=str(n), RF_PARSE_CASE="1", RF_RECORD_EXIT="1"))
+            fatal = 0 < n <= len(writes) and writes[n-1] is None
+            expected = b"".join(w for j, w in enumerate(writes, 1) if w and j != n and (not fatal or j < n))
+            assert (run.returncode, run.stdout, run.stderr) == (1 if fatal else status, expected, b""), (n, run)
+    src.write_text(original.replace("return (left, right);", "return (source, right);"))
+    out = subprocess.run([*cmd, "-o", base / "loan"], env=strict, capture_output=True)
+    assert out.returncode and b"independently owned fields" in out.stderr and not (base / "loan").exists(), out
+    print("Repeated products, 33 allocation failures and input rejection passed")
+
+
 def gate(base, build, spool, deps, tls):
     assert f"host: {HOST}" in subprocess.check_output(["rustc", "-vV"], text=True)
     assert hashlib.sha256(tls.read_bytes()).hexdigest() == "14e9d0cdec808697f5d6d1579140540a3979d9dd53f18592072110b7d4da008a"
     check(spool, REV)
+    check_products(base, build, deps / "stdlib/src")
     roots = ["--root", spool / "src"]
     for name, revision in PINS.items():
         check(deps / name, revision)
         roots.extend(["--root", deps / name / "src"])
     for mode in ("host", "strict"):
         apps = []
-        for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate"):
+        for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate", "collect"):
             source = base / (case + ".coil")
             source.write_bytes(Path(f"tests/runtime_free_checkout_{case}.coil.in").read_bytes())
             app = base / f"{case}-{mode}"
             flags = ["--allow-env", "--allow-read", "--allow-write", "--allow-exit"]
-            if case in ("root", "constraints", "pin", "predicate"):
+            if case in ("root", "constraints", "pin", "predicate", "collect"):
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls", "--dload-trusted", "tls"])
             if case == "integrity":
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls",
