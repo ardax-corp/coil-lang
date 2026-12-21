@@ -1,0 +1,314 @@
+// The scalar loops use != so they do not match the counted VecLoop pass.
+use clock::mono_nanos;
+use io::sync::println;
+use string::format;
+use prelude::num::wrapping_mul;
+use simd::{load2, store2, iload2, istore2, load_bytes, store_bytes, add8, add2, imul2, ixor2, mul2, add};
+
+#[inline(never)]
+fn scalar_add(Vec<float> a, Vec<float> b, Vec<float> out) {
+    let i = 0;
+    while i != a.len() {
+        out[i] = a[i] + b[i];
+        i += 1;
+    }
+}
+
+#[inline(never)]
+fn packed_add(Vec<float> a, Vec<float> b, Vec<float> out) {
+    let i = 0;
+    while i + 1 < a.len() {
+        store2(out, i, add2(load2(a, i), load2(b, i)));
+        i += 2;
+    }
+    if i < a.len() {
+        out[i] = a[i] + b[i];
+    }
+}
+
+#[inline(never)]
+fn scalar_mul(Vec<int> a, Vec<int> b, Vec<int> out) {
+    let i = 0;
+    while i != a.len() {
+        out[i] = wrapping_mul(a[i], b[i]);
+        i += 1;
+    }
+}
+
+#[inline(never)]
+fn packed_mul(Vec<int> a, Vec<int> b, Vec<int> out) {
+    let i = 0;
+    while i + 1 < a.len() {
+        istore2(out, i, imul2(iload2(a, i), iload2(b, i)));
+        i += 2;
+    }
+    if i < a.len() {
+        out[i] = wrapping_mul(a[i], b[i]);
+    }
+}
+
+#[inline(never)]
+fn scalar_xor(Vec<byte> a, Vec<byte> b, Vec<byte> out) {
+    let i = 0;
+    while i != a.len() {
+        out[i] = ((a[i] as int) ^ (b[i] as int)) as byte;
+        i += 1;
+    }
+}
+
+#[inline(never)]
+fn packed_xor(Vec<byte> a, Vec<byte> b, Vec<byte> out) {
+    let i = 0;
+    while i + 15 < a.len() {
+        store_bytes(out, i, ixor2(load_bytes(a, i), load_bytes(b, i)));
+        i += 16;
+    }
+    while i < a.len() {
+        out[i] = ((a[i] as int) ^ (b[i] as int)) as byte;
+        i += 1;
+    }
+}
+
+#[inline(never)]
+fn scalar_dot(Vec<float> a, Vec<float> b) -> float {
+    let total = 0.0;
+    let i = 0;
+    while i != a.len() {
+        total += a[i] * b[i];
+        i += 1;
+    }
+    return total;
+}
+
+#[inline(never)]
+fn packed_dot(Vec<float> a, Vec<float> b) -> float {
+    let acc = (0.0, 0.0);
+    let i = 0;
+    while i + 1 < a.len() {
+        acc = add2(acc, mul2(load2(a, i), load2(b, i)));
+        i += 2;
+    }
+    let (lo, hi) = acc;
+    let total = lo + hi;
+    if i < a.len() {
+        total += a[i] * b[i];
+    }
+    return total;
+}
+
+fn report(string name, int n, int reps, int elapsed) {
+    let _ = println(format("%s %i %i %i", name, n, reps, elapsed));
+}
+
+fn run(int n, int reps) {
+    let a: Vec<float> = Vec::with_capacity(n);
+    let b: Vec<float> = Vec::with_capacity(n);
+    let c: Vec<int> = Vec::with_capacity(n);
+    let d: Vec<int> = Vec::with_capacity(n);
+    let e: Vec<byte> = Vec::with_capacity(n);
+    let f: Vec<byte> = Vec::with_capacity(n);
+    let sums: Vec<float> = Vec::with_capacity(n);
+    let products: Vec<int> = Vec::with_capacity(n);
+    let bits: Vec<byte> = Vec::with_capacity(n);
+    let expected = 0;
+    let i = 0;
+    while i < n {
+        let x = i % 251;
+        let y = (i * 13 + 19) % 253;
+        a.push(x as float);
+        b.push(y as float);
+        c.push(x);
+        d.push(y);
+        e.push(x as byte);
+        f.push(y as byte);
+        sums.push(0.0);
+        products.push(0);
+        bits.push(0 as byte);
+        expected += x * y;
+        i += 1;
+    }
+    // One warm-up round followed by nine samples. Alternate which
+    // implementation runs first. Verify all outputs outside the timer.
+    let round = 0;
+    while round < 10 {
+        let pass = 0;
+        while pass < 2 {
+            let packed = (pass + round) % 2 == 1;
+            let name = if packed {
+                "simd"
+            } else {
+                "scalar"
+            };
+            let j = 0;
+            let start = mono_nanos();
+            while j < reps {
+                if packed {
+                    packed_add(a, b, sums);
+                } else {
+                    scalar_add(a, b, sums);
+                }
+                black_box(sums[j % n]);
+                j += 1;
+            }
+            let t1 = mono_nanos();
+            j = 0;
+            while j < reps {
+                if packed {
+                    packed_mul(c, d, products);
+                } else {
+                    scalar_mul(c, d, products);
+                }
+                black_box(products[j % n]);
+                j += 1;
+            }
+            let t2 = mono_nanos();
+            j = 0;
+            while j < reps {
+                if packed {
+                    packed_xor(e, f, bits);
+                } else {
+                    scalar_xor(e, f, bits);
+                }
+                black_box(bits[j % n]);
+                j += 1;
+            }
+            let t3 = mono_nanos();
+            let total = 0.0;
+            j = 0;
+            while j < reps {
+                if packed {
+                    total = packed_dot(a, b);
+                } else {
+                    total = scalar_dot(a, b);
+                }
+                black_box(total);
+                j += 1;
+            }
+            let t4 = mono_nanos();
+            if total != expected as float {
+                panic "dot mismatch";
+            }
+            i = 0;
+            while i < n {
+                if sums[i] != a[i] + b[i] ||
+                   products[i] != c[i] * d[i] ||
+                   (bits[i] as int) != (c[i] ^ d[i]) {
+                    panic "map mismatch";
+                }
+                i += 1;
+            }
+            if round > 0 {
+                report(format("%s-add", name), n, reps, t1 - start);
+                report(format("%s-mul", name), n, reps, t2 - t1);
+                report(format("%s-xor", name), n, reps, t3 - t2);
+                report(format("%s-dot", name), n, reps, t4 - t3);
+            }
+            pass += 1;
+        }
+        let j = 0;
+        let start = mono_nanos();
+        while j < reps {
+            let result = add(a, b);
+            black_box(result[j % n]);
+            j += 1;
+        }
+        let elapsed = mono_nanos() - start;
+        if add(a, b) != sums {
+            panic "bulk add mismatch";
+        }
+        if round > 0 {
+            report("alloc-add", n, reps, elapsed);
+        }
+        round += 1;
+    }
+}
+
+#[inline(never)]
+fn scalar_chain(int steps, float x) -> float {
+    let a = 0.0;
+    let b = 0.0;
+    let c = 0.0;
+    let d = 0.0;
+    let e = 0.0;
+    let f = 0.0;
+    let g = 0.0;
+    let h = 0.0;
+    let i = 0;
+    while i != steps {
+        a += x;
+        b += x + 1.0;
+        c += x + 2.0;
+        d += x + 3.0;
+        e += x + 4.0;
+        f += x + 5.0;
+        g += x + 6.0;
+        h += x + 7.0;
+        i += 1;
+    }
+    return a + b + c + d + e + f + g + h;
+}
+
+#[inline(never)]
+fn pair_chain(int steps, float x) -> float {
+    let ab = (0.0, 0.0);
+    let cd = (0.0, 0.0);
+    let ef = (0.0, 0.0);
+    let gh = (0.0, 0.0);
+    let i = 0;
+    while i != steps {
+        ab = add2(ab, (x, x + 1.0));
+        cd = add2(cd, (x + 2.0, x + 3.0));
+        ef = add2(ef, (x + 4.0, x + 5.0));
+        gh = add2(gh, (x + 6.0, x + 7.0));
+        i += 1;
+    }
+    let (a, b) = ab;
+    let (c, d) = cd;
+    let (e, f) = ef;
+    let (g, h) = gh;
+    return a + b + c + d + e + f + g + h;
+}
+
+#[inline(never)]
+fn wide_chain(int steps, float x) -> float {
+    let values = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let delta = (x, x + 1.0, x + 2.0, x + 3.0, x + 4.0, x + 5.0, x + 6.0, x + 7.0);
+    let i = 0;
+    while i != steps {
+        values = add8(values, delta);
+        i += 1;
+    }
+    let (a, b, c, d, e, f, g, h) = values;
+    return a + b + c + d + e + f + g + h;
+}
+
+fn chains() {
+    let steps = 262144;
+    let round = 0;
+    while round < 10 {
+        let x = black_box(1.0);
+        let start = mono_nanos();
+        let a = black_box(scalar_chain(steps, x));
+        let t1 = mono_nanos();
+        let b = black_box(pair_chain(steps, x));
+        let t2 = mono_nanos();
+        let c = black_box(wide_chain(steps, x));
+        let t3 = mono_nanos();
+        if a != (steps * 36) as float || a != b || b != c {
+            panic "chain mismatch";
+        }
+        if round > 0 {
+            report("scalar-chain", 8, steps, t1 - start);
+            report("simd-chain", 8, steps, t2 - t1);
+            report("wide-chain", 8, steps, t3 - t2);
+        }
+        round += 1;
+    }
+}
+
+fn main() {
+    chains();
+    run(256, 4096);
+    run(8192, 128);
+    run(262147, 4);
+}
