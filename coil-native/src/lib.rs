@@ -1083,6 +1083,8 @@ struct Plan {
     /// ([`used_params`]): a call may pass fewer words, as a call's
     /// arity may differ from the body's MIR parameters.
     used_params: HashMap<usize, usize>,
+    /// Pure two-lane arithmetic bodies, also lowered at their direct calls.
+    float_pairs: HashMap<usize, MirBinOp>,
     /// Bodies that may be a type's `drop` (a call claims its finalizer).
     drops: HashSet<usize>,
     /// The blocks of each body that end in a tail call ([`tail_sites`]).
@@ -2061,6 +2063,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
         runtime_reach.extend(more);
     }
     let used_params = compile_used_params(bodies, ok.keys());
+    let float_pairs = ok.keys().filter_map(|&i| float_pair(&bodies[i].mir).map(|op| (i, op))).collect();
     let tail_sites = tail_sites(bodies, &ok, &by_label, &drops);
     let mut tail_conv: HashSet<usize> = tail_sites.keys().copied().collect();
     // A body that returns more than two words: the platform's convention
@@ -2102,7 +2105,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     // in it (step 4c): none under the arena, where every object is born
     // immortal already.
     let region_alloc = if arena { None } else { hook(compiler::macros::MEM_REGION_ALLOC) };
-    Plan { wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), born_count, born_traced, region_alloc }
+    Plan { wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, float_pairs, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), born_count, born_traced, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -2311,6 +2314,28 @@ fn reaches_runtime(inst: &MirInst, drops: bool) -> bool {
         }
         _ => false,
     }
+}
+
+/// Recognize (a0 op b0, a1 op b1) on two unboxed float pairs. Match
+/// the entire body, including operand order and both results. This also
+/// works for user-defined pairs and needs no privileged function names.
+fn float_pair(f: &MirFunc) -> Option<MirBinOp> {
+    let [block] = f.blocks.as_slice() else { return None };
+    let [a0, a1, b0, b1] = f.params.as_slice() else { return None };
+    if f.ret_ty != Some(MirTy::F64) || f.ret_hi_ty != Some(MirTy::F64) || !f.ret_more_tys.is_empty()
+        || f.cleanup.is_some() || !f.homes.is_empty() || is_generator(f)
+        || f.params.iter().any(|&v| ty_of(f, v) != MirTy::F64)
+    {
+        return None;
+    }
+    let Some(Terminator::Return { lo: Some(lo), hi: Some(hi), more }) = &block.term else { return None };
+    let [
+        MirInst::Bin { dest: x, op, ty: MirTy::F64, lhs: l0, rhs: r0 },
+        MirInst::Bin { dest: y, op: other, ty: MirTy::F64, lhs: l1, rhs: r1 },
+    ] = block.insts.as_slice() else { return None };
+    (more.is_empty() && (x, y) == (lo, hi) && (l0, l1, r0, r1) == (a0, a1, b0, b1)
+        && op == other && matches!(op, MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Div))
+        .then_some(*op)
 }
 
 /// [`used_params`] of each of `bodies` at `which`.
@@ -8555,6 +8580,11 @@ impl<'a> Lower<'a> {
         let segments = if array_slots().inline_view { rmw_segments(f, blk, &self.singles, viewed) } else { HashMap::default() };
         self.anchored.clear();
         let mut ii = 0;
+        if let Some(op) = float_pair(f) {
+            self.at(Some(f.op_loc(blk.insts[0].dest())));
+            self.emit_float_pair(f, op, &f.params, blk.insts[0].dest(), blk.insts[1].dest())?;
+            ii = 2;
+        }
         while ii < blk.insts.len() {
             let inst = &blk.insts[ii];
             // An element update checks its element once: in view, both
@@ -10632,8 +10662,33 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Keep the ordinary scalar-pair ABI. In a chain, Cranelift can see
+    /// both the extracts and the next inserts without an intervening call.
+    fn emit_float_pair(&mut self, f: &MirFunc, op: MirBinOp, args: &[ValueId], lo: ValueId, hi: ValueId) -> Result<(), String> {
+        let mut pack = |i: usize| {
+            let a = self.get(f, args[i]);
+            let b = self.get(f, args[i + 1]);
+            let v = self.b.ins().scalar_to_vector(types::F64X2, a);
+            self.b.ins().insertlane(v, b, 1)
+        };
+        let (a, b) = (pack(0), pack(2));
+        let result = self.fbin(op, a, b)?;
+        let x = self.b.ins().extractlane(result, 0);
+        let y = self.b.ins().extractlane(result, 1);
+        self.set(f, lo, x);
+        self.set(f, hi, y);
+        Ok(())
+    }
+
     /// A direct call of the body at `target`.
     fn call(&mut self, f: &MirFunc, dest: ValueId, dest_hi: Option<ValueId>, dest_more: &[ValueId], target: Label, args: &[ValueId]) -> Result<(), String> {
+        if let Some(hi) = dest_hi
+            && dest_more.is_empty() && args.len() == 4
+            && let Some(&op) = self.by_label.get(&target).and_then(|i| self.plan.float_pairs.get(i))
+            && args.iter().all(|&v| ty_of(f, v) == MirTy::F64)
+        {
+            return self.emit_float_pair(f, op, args, dest, hi);
+        }
         let (dest, dest_hi) = (&dest, &dest_hi);
         let (callee, fref, vals) = self.call_words(f, target, args)?;
         let roots = if self.plan.may_gc.contains(&callee) { self.epoch_mark() } else { None };
@@ -14992,6 +15047,33 @@ mod tests {
     use super::*;
     use compiler::native_mir::{MirBlock, Terminator};
     use machine::native::{NATIVE_STACK_BUDGET, NativeCtx};
+
+    #[test]
+    fn float_pair_checks_both_lanes_and_their_order() {
+        let v = ValueId;
+        let mut f = MirFunc::new("pair");
+        f.types = vec![MirTy::F64; 6];
+        f.params = (0..4).map(v).collect();
+        f.ret_ty = Some(MirTy::F64);
+        f.ret_hi_ty = Some(MirTy::F64);
+        let mut block = MirBlock::new(BlockId(0));
+        let bin = |dest, op, lhs, rhs| MirInst::Bin {
+            dest: v(dest), op, ty: MirTy::F64, lhs: v(lhs), rhs: v(rhs),
+        };
+        let sub = MirBinOp::Sub;
+        block.insts = vec![bin(4, sub, 0, 2), bin(5, sub, 1, 3)];
+        block.term = Some(Terminator::Return { lo: Some(v(4)), hi: Some(v(5)), more: vec![] });
+        f.blocks = vec![block];
+        assert_eq!(float_pair(&f), Some(sub));
+
+        for other in [bin(5, sub, 3, 1), bin(5, sub, 4, 3), bin(5, MirBinOp::Add, 1, 3)] {
+            f.blocks[0].insts[1] = other;
+            assert_eq!(float_pair(&f), None);
+        }
+        f.blocks[0].insts[1] = bin(5, sub, 1, 3);
+        f.blocks[0].term = Some(Terminator::Return { lo: Some(v(5)), hi: Some(v(4)), more: vec![] });
+        assert_eq!(float_pair(&f), None);
+    }
 
     /// The header word native code writes for an object it makes: the
     /// count a frame gives it, or the immortal count with the traced mark
