@@ -282,6 +282,10 @@ pub struct AotObject {
     pub bytes: Vec<u8>,
     pub compiled: Vec<String>,
     pub refused: Vec<(String, String)>,
+    /// On the runtime written in Coil: each host native the object calls
+    /// through the runtime's dispatcher (`coil_native_host`), and a body
+    /// that calls it.
+    pub host_calls: Vec<(u16, String)>,
 }
 
 /// Compile every eligible body of `bodies` to an object file (`coil
@@ -433,7 +437,8 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             dwarf::write(&mut product.object, &funcs, debug, cie)?;
         }
         let bytes = product.emit().map_err(|e| e.to_string())?;
-        return Ok(AotObject { bytes, compiled, refused });
+        let host_calls = plan.rt_host_calls.take().into_iter().collect();
+        return Ok(AotObject { bytes, compiled, refused, host_calls });
     }
 }
 
@@ -808,6 +813,42 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
 /// `f(a, b)`. No such symbol is linked.
 const RT_INDIRECT: &str = "coil_rt_call";
 
+/// The C functions the runtime written in Coil declares for float math on
+/// words (`coil_rt_fadd(a, b)` is the bits of `f64(a) + f64(b)`) and the
+/// integer operations its bodies may not spell, which could trap: each
+/// compiles to its instructions in place ([`Lower::rt_op`]). No such
+/// symbol is linked.
+const RT_OPS: [(&str, usize); 16] = [
+    // Integer division and the high word of a product, which the caller
+    // keeps from trapping (a divisor that is not 0, no `MIN / -1`).
+    ("coil_rt_sdiv", 2),
+    ("coil_rt_srem", 2),
+    ("coil_rt_udiv", 2),
+    ("coil_rt_urem", 2),
+    ("coil_rt_umulh", 2),
+    ("coil_rt_fadd", 2),
+    ("coil_rt_fsub", 2),
+    ("coil_rt_fmul", 2),
+    ("coil_rt_fdiv", 2),
+    ("coil_rt_fneg", 1),
+    // -1, 0 or 1 by IEEE order; 2 when either is a NaN.
+    ("coil_rt_fcmp", 2),
+    ("coil_rt_i2f", 1),
+    // Truncating as `as int` does: NaN is 0, out of range saturates.
+    ("coil_rt_f2i", 1),
+    // Rounded to the nearest single and widened back.
+    ("coil_rt_round32", 1),
+    // The double of a single's 32 bits, and a double's nearest single's.
+    ("coil_rt_widen32", 1),
+    ("coil_rt_narrow32", 1),
+];
+
+/// Whether `symbol` is one the runtime written in Coil declares for the
+/// backend to compile in place ([`RT_INDIRECT`], [`RT_OPS`]).
+fn rt_builtin(symbol: &str) -> bool {
+    symbol.starts_with(RT_INDIRECT) || RT_OPS.iter().any(|(s, _)| *s == symbol)
+}
+
 /// Where the runtime written in Coil keeps its size classes' slot sizes
 /// in its state (`RT_CLASSES` in `compiler/src/prelude/rt.coil`), and how
 /// many there may be.
@@ -1048,7 +1089,7 @@ fn static_symbol_table(module: &mut cranelift_object::ObjectModule, statics: &[(
     let e = |e: cranelift_module::ModuleError| e.to_string();
     // The runtime written in Coil's calls through a pointer name no C
     // function.
-    let statics: Vec<&(String, String)> = statics.iter().filter(|(_, sym)| !sym.starts_with(RT_INDIRECT)).collect();
+    let statics: Vec<&(String, String)> = statics.iter().filter(|(_, sym)| !rt_builtin(sym)).collect();
     const RECORD: usize = std::mem::size_of::<machine::StaticSymbol>();
     let mut table = cranelift_module::DataDescription::new();
     table.define(vec![0u8; RECORD * statics.len().max(1)].into_boxed_slice());
@@ -1454,6 +1495,9 @@ struct Plan {
     /// `coil_rt` module the program carries ([`define_runtime`]). Empty on
     /// the Rust runtime.
     rt_funcs: Vec<RtFunc>,
+    /// On the runtime written in Coil: each host native the program calls
+    /// through the runtime's dispatcher, and a body that calls it.
+    rt_host_calls: std::cell::RefCell<std::collections::BTreeMap<u16, String>>,
     /// The count of an object native code makes in place, before a frame
     /// counts it: zero, or the immortal count under a strategy that counts
     /// only resource objects (the arena), which native code never makes in
@@ -2487,7 +2531,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, born_count, born_traced, region_alloc }
+    Plan { wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -5439,6 +5483,12 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
                     rt_indirect.insert(sig.symbol.clone(), ctx.func.import_signature(c));
                 }
                 MirInst::ExternCall { sig, .. } if sig.symbol.starts_with(RT_INDIRECT) => {}
+                MirInst::ExternCall { sig, args, .. } if rt_builtin(&sig.symbol) => {
+                    let &(_, n) = RT_OPS.iter().find(|(s, _)| *s == sig.symbol).expect("a runtime op");
+                    if args.len() != 3 + n || sig.params.len() != n || !rt_c_word(sig.ret, &sig.symbol)? {
+                        return Err(format!("`{}` takes {n} word(s) and returns a word", sig.symbol));
+                    }
+                }
                 MirInst::ExternCall { sig, args, .. } if !c_calls.contains_key(&sig.symbol) => {
                     let word = rt_c_word(sig.ret, &sig.symbol)?;
                     let mut c = module.make_signature();
@@ -13151,6 +13201,9 @@ impl<'a> Lower<'a> {
 
     fn host_call_with_wait(&mut self, f: &MirFunc, native_id: u16, layout: u8, args: &[ValueId],
         wait: Option<WaitRecord>) -> cranelift_codegen::ir::Value {
+        if !self.plan.rt_funcs.is_empty() {
+            self.plan.rt_host_calls.borrow_mut().entry(native_id).or_insert_with(|| f.name.clone());
+        }
         let fp = self.b.ins().iconst(types::I64, i64::from(native_id));
         let lay = self.b.ins().iconst(types::I64, i64::from(layout));
         let p = self.words_slot(f, args);
@@ -14315,6 +14368,79 @@ impl<'a> Lower<'a> {
 
     /// [`Self::emit_hook_with`] of hook body `hook`, which returns a word
     /// when `ret`.
+    /// An op of the runtime written in Coil ([`RT_OPS`]) on words.
+    fn rt_op(&mut self, symbol: &str, a: &[cranelift_codegen::ir::Value]) -> cranelift_codegen::ir::Value {
+        let t = MemFlagsData::new();
+        let f = |this: &mut Self, x| this.b.ins().bitcast(types::F64, t, x);
+        let w = |this: &mut Self, x| this.b.ins().bitcast(types::I64, t, x);
+        match symbol {
+            "coil_rt_sdiv" => return self.b.ins().sdiv(a[0], a[1]),
+            "coil_rt_srem" => return self.b.ins().srem(a[0], a[1]),
+            "coil_rt_udiv" => return self.b.ins().udiv(a[0], a[1]),
+            "coil_rt_urem" => return self.b.ins().urem(a[0], a[1]),
+            "coil_rt_umulh" => return self.b.ins().umulhi(a[0], a[1]),
+            _ => {}
+        }
+        match symbol {
+            "coil_rt_fadd" | "coil_rt_fsub" | "coil_rt_fmul" | "coil_rt_fdiv" => {
+                let (x, y) = (f(self, a[0]), f(self, a[1]));
+                let r = match symbol {
+                    "coil_rt_fadd" => self.b.ins().fadd(x, y),
+                    "coil_rt_fsub" => self.b.ins().fsub(x, y),
+                    "coil_rt_fmul" => self.b.ins().fmul(x, y),
+                    _ => self.b.ins().fdiv(x, y),
+                };
+                w(self, r)
+            }
+            "coil_rt_fneg" => {
+                let x = f(self, a[0]);
+                let r = self.b.ins().fneg(x);
+                w(self, r)
+            }
+            "coil_rt_fcmp" => {
+                let (x, y) = (f(self, a[0]), f(self, a[1]));
+                let uno = self.b.ins().fcmp(FloatCC::Unordered, x, y);
+                let lt = self.b.ins().fcmp(FloatCC::LessThan, x, y);
+                let gt = self.b.ins().fcmp(FloatCC::GreaterThan, x, y);
+                let (two, m1, one, zero) = (
+                    self.b.ins().iconst(types::I64, 2),
+                    self.b.ins().iconst(types::I64, -1),
+                    self.b.ins().iconst(types::I64, 1),
+                    self.b.ins().iconst(types::I64, 0),
+                );
+                let r = self.b.ins().select(gt, one, zero);
+                let r = self.b.ins().select(lt, m1, r);
+                self.b.ins().select(uno, two, r)
+            }
+            "coil_rt_i2f" => {
+                let r = self.b.ins().fcvt_from_sint(types::F64, a[0]);
+                w(self, r)
+            }
+            "coil_rt_f2i" => {
+                let x = f(self, a[0]);
+                self.b.ins().fcvt_to_sint_sat(types::I64, x)
+            }
+            "coil_rt_round32" => {
+                let x = f(self, a[0]);
+                let s = self.b.ins().fdemote(types::F32, x);
+                let r = self.b.ins().fpromote(types::F64, s);
+                w(self, r)
+            }
+            "coil_rt_widen32" => {
+                let lo = self.b.ins().ireduce(types::I32, a[0]);
+                let s = self.b.ins().bitcast(types::F32, t, lo);
+                let r = self.b.ins().fpromote(types::F64, s);
+                w(self, r)
+            }
+            _ => {
+                let x = f(self, a[0]);
+                let s = self.b.ins().fdemote(types::F32, x);
+                let bits = self.b.ins().bitcast(types::I32, t, s);
+                self.b.ins().uextend(types::I64, bits)
+            }
+        }
+    }
+
     fn emit_hook_body(&mut self, hook: &MirFunc, ret: bool, args: &[(cranelift_codegen::ir::Value, Option<i64>)], zero: Option<Block>) -> Option<cranelift_codegen::ir::Value> {
         // A class's tagged slot trailer stores its mask after a packed
         // u16 slot number. Never promise natural alignment for that load.
@@ -14499,6 +14625,12 @@ impl<'a> Lower<'a> {
                                     _ => self.b.ins().imul(a[0], a[1]),
                                 }
                             }
+                            common::NUM_MUL_FITS_ID => {
+                                let (_, over) = self.b.ins().smul_overflow(a[0], a[1]);
+                                let fits = self.b.ins().icmp_imm_s(IntCC::Equal, over, 0);
+                                self.b.ins().uextend(types::I64, fits)
+                            }
+                            common::NUM_WRAPPING_NEG_ID => self.b.ins().ineg(a[0]),
                             common::MEM_COUNTERS_ID | common::MEM_BUMPS_ID => {
                                 let at = if *native_id == common::MEM_COUNTERS_ID { machine::native::NATIVE_CTX_ALLOC_COUNTS } else { machine::native::NATIVE_CTX_ALLOC_BUMPS };
                                 let cx = self.cx();
@@ -14606,6 +14738,10 @@ impl<'a> Lower<'a> {
                         let call = self.b.ins().call_indirect(self.rt_indirect[&sig.symbol], a[0], &a[1..]);
                         (*dest, self.b.inst_results(call)[0])
                     }
+                    MirInst::ExternCall { dest, sig, args } if rt_builtin(&sig.symbol) => {
+                        let a: Vec<_> = args[3..].iter().map(v).collect();
+                        (*dest, self.rt_op(&sig.symbol, &a))
+                    }
                     MirInst::ExternCall { dest, sig, args } if self.c_calls.contains_key(&sig.symbol) => {
                         let (callee, word) = self.c_calls[&sig.symbol];
                         let a: Vec<_> = args[3..].iter().map(v).collect();
@@ -14613,7 +14749,7 @@ impl<'a> Lower<'a> {
                         let x = if word { self.b.inst_results(call)[0] } else { self.b.ins().iconst(types::I64, 0) };
                         (*dest, x)
                     }
-                    MirInst::LoadStatic { dest, .. } if !self.c_calls.is_empty() => (*dest, self.b.ins().iconst(types::I64, 0)),
+                    MirInst::LoadStatic { dest, .. } if !self.c_calls.is_empty() || hook.name.starts_with("coil_rt::") => (*dest, self.b.ins().iconst(types::I64, 0)),
                     other => panic!("hook {}: {other:?} is not a hook's", hook.name),
                 };
                 vals.insert(out.0, out.1);
