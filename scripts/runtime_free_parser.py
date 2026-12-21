@@ -155,6 +155,7 @@ def check_returned_values(base, build, deps):
         ("discard", 10, ()),
         ("unique", 39, ()),
         ("relay", 5, ()),
+        ("rebuild", 16, ()),
         ("tuple", 12, ("--allow-read",)),
         ("empty", 0, ()),
         ("mount", 1, ()),

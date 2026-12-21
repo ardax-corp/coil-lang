@@ -855,7 +855,12 @@ impl<'a> Pool<'a> {
         // Only transfer out of a temporary input when every possible
         // returned element owns its bytes. A pass-through, borrowed push
         // or vector parameter conservatively removes that guarantee.
-        let mut independent = !params
+        // Row inputs stay read-only through the alias fixed point. A builder
+        // can return an independent view if every push owns its element and
+        // none of the returned views aliases those inputs.
+        let rebuild = helper && self.checked_index && f.ret_ty==Some(MirTy::HeapRef)
+            && params.contains(&Kind::Rows) && !params.contains(&Kind::Vector);
+        let mut independent = rebuild || !params
             .iter()
             .any(|k| matches!(k, Kind::Vector | Kind::Rows));
         let mut returned_views = BTreeSet::new();
@@ -3159,7 +3164,7 @@ impl<'a> Pool<'a> {
                         // conditional push without an explicit keep. At the push
                         // the new prefix needs its own reference before growth.
                         let copy;
-                        let value=if slices.contains(value) {
+                        let value=if slices.contains(value) || (rebuild && borrowed.contains(value)) {
                             copy=fresh(&mut f.types);
                             clone_text(&mut f.types,out,*value,copy);
                             owned.insert(copy);
@@ -4637,10 +4642,21 @@ impl<'a> Pool<'a> {
                                 return None;
                             });
                         }
+                        // A text argument may be short-lived only when all input
+                        // vectors are checked as immutable and the result proves
+                        // that it owns the copies. Normalize empty and backed
+                        // vector arguments before consulting the function cache.
+                        let row_call = self.checked_index && f.types[dest.index()]==MirTy::HeapRef
+                            && kinds.contains(&Kind::Text)
+                            && kinds.iter().any(|k| matches!(k,Kind::Vector|Kind::Rows))
+                            && kinds.iter().all(|k| matches!(k,Kind::Vector|Kind::Rows|Kind::Text));
+                        if row_call {
+                            for k in &mut kinds { if *k==Kind::Vector { *k=Kind::Rows; } }
+                        }
                         // A temporary argument cannot be retained by a caller-visible vector.
                         if !consumed.is_empty()
                             && (text_pair
-                                || kinds.iter().any(|k| matches!(k, Kind::Vector | Kind::Rows)))
+                                || !row_call && kinds.iter().any(|k| matches!(k, Kind::Vector | Kind::Rows)))
                         {
                             return None;
                         }
@@ -4691,7 +4707,7 @@ impl<'a> Pool<'a> {
                             .filter_map(|(i, v)| constants.get(v).map(|n| (i, *n)))
                             .collect();
                         let has_slice = args.iter().any(|v| slices.contains(v));
-                        if has_slice && kinds.iter().any(|k| matches!(k, Kind::Vector | Kind::Rows))
+                        if has_slice && !row_call && kinds.iter().any(|k| matches!(k, Kind::Vector | Kind::Rows))
                         {
                             // Allow read-only searches. Neither a store nor another
                             // call may capture the borrow in a caller-visible vector.
@@ -4762,6 +4778,9 @@ impl<'a> Pool<'a> {
                             kinds=vec![kind,Kind::Bytes];
                         }
                         let returned = self.function(*target, kinds, facts, bodies)?;
+                        if row_call && (has_slice || !consumed.is_empty()) && !matches!(returned,Kind::Owned|Kind::IndependentRows) {
+                            return None;
+                        }
                         if borrows_records && !matches!(returned,Kind::IndependentRows|Kind::Word|Kind::Owned){return None;}
                         if short_loan && !matches!(returned,Kind::Word | Kind::Owned | Kind::TextResult){return None;}
                         if pending_options.remove(dest) && !matches!(returned,Kind::Tagged|Kind::OwnedTagged){return None;}
@@ -6153,7 +6172,7 @@ impl<'a> Pool<'a> {
             self.independent_results.insert(label?.0);
         }
         if !returned_views.is_disjoint(&local.managed) {
-            result = Some(if independent {
+            result = Some(if independent && returned_views.is_disjoint(&local.inputs) {
                 Kind::IndependentRows
             } else {
                 Kind::Rows
