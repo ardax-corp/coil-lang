@@ -1,3 +1,4 @@
+use outcome::{save_error as __sc_error, take_result as __sc_result};
 use env::{exit as __sc_exit};
 use scoped::{run_root as __sc_run, is_root as __sc_is_root, open_region as __sc_open, close_region as __sc_close, stop as __sc_stop, stopped as __sc_stopped, take as __sc_take, finish_child as __sc_finish, get_text as __sc_text, get_words as __sc_words, pause as __sc_pause, launch as __sc_launch};
 use worker::{arguments as __sc_args};
