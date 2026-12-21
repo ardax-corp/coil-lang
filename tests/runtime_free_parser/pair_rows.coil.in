@@ -1,0 +1,38 @@
+use env::exit;
+
+fn parts(string s) -> Result<(string, string), string> {
+    if s == "" { raise "missing"; }
+    return (s, "value " + s);
+}
+
+fn collect_pairs(Vec<string> input) -> Vec<(string, string)> {
+    let out: Vec<(string, string)> = Vec::new();
+    let previous = "start";
+    for s in input {
+        let both = match parts(s) {
+            Result::Ok(value) => value,
+            Result::Err(_) => ("none", "fallback"),
+        };
+        let (key, value) = both;
+        out.push((previous, key));
+        previous = value;
+    }
+    return out;
+}
+
+fn main() {
+    let input: Vec<string> = Vec::new();
+    input.push("π"); input.push(""); input.push("c");
+    input.push("d"); input.push("e"); input.push("f");
+    let rows = collect_pairs(input);
+    if rows.len() != 6 { exit(2); }
+    let (a,b) = rows[0];
+    let (c,d) = rows[1];
+    let (e,f) = rows[2];
+    let (g,h) = rows[5];
+    if a != "start" || b != "π" { exit(3); }
+    if c != "value π" || d != "none" { exit(4); }
+    if e != "fallback" || f != "c" { exit(5); }
+    if g != "value e" || h != "f" { exit(6); }
+    exit(0);
+}

@@ -22,3 +22,25 @@ the loader and the absence of libcoil.a.
 
 The two negative inputs must be rejected by strict packaging before link.
 Do not execute them.
+
+## Linux delivery and cleanup controls
+
+The cleanup input calls the real engine instance constructor, releases the
+instance and forwards a deliberate error through its error-only helper. It
+exits successfully only for the expected message. With an absent ICD the
+driver error instead reaches the caller and yields status 1.
+
+To distinguish registration from delivery, compile submit.c with the Vulkan
+SDK headers and run the debug binaries again. This process-local probe is
+only for this single-threaded control. It forwards creation to the real
+loader and sends a warning via vkSubmitDebugUtilsMessageEXT after successful
+registration. It leaves the registered callback unchanged.
+
+```sh
+cc -Wall -Werror -fPIC -shared submit.c -ldl -o submit.so
+for exe in ./debug-host ./debug-free; do
+    LD_PRELOAD="$PWD/submit.so" "$exe" >stdout.log 2>stderr.log || exit 1
+    test ! -s stdout.log || exit 1
+    echo 'mainspring: vulkan warning: Coil debug delivery check' | cmp - stderr.log || exit 1
+done
+```

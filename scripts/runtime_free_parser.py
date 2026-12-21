@@ -149,6 +149,7 @@ def check_returned_values(base, build, deps):
         ("message_exits", 3, ()),
         ("early_return", 5, ()),
         ("mixed_product", 10, ()),
+        ("pair_rows", 45, ()),
         ("record_identity", 1, ()),
         ("config", 1, ("--allow-dload", "cfg", "--dload-trusted", "cfg",
                        "--link-static", f"cfg={base}/libcfg.a")),

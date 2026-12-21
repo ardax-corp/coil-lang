@@ -47,7 +47,9 @@ pub(super) enum Kind {
     ScalarTextResult,
     TwoTextResult,
     TextProduct,
+    PairRows,
     RecordIdentity(usize),
+    ErrorOnly,
     Rows,
     IndependentRows,
     Tagged,
@@ -531,6 +533,7 @@ impl<'a> Pool<'a> {
             launch = Some(child::start(f, &self.startup.registry, bodies)?);
         }
         result::simplify_process_options(f, bodies);
+        if self.checked_index { product::distribute(f)?; }
         if self.checked_index {
             boxed::simplify(f, bodies);
             // Nested retry/probe loops forward one receiver through multiple
@@ -819,6 +822,7 @@ impl<'a> Pool<'a> {
         let mut ok_views = BTreeMap::new();
         // Two independent caller watches and one scalar return. A product
         // address never escapes and a failing second copy drains the first.
+        let mut pair_rows=product::Rows::default();
         let mut product_output = None;
         let mut product_returns = BTreeSet::new();
         let mut products = BTreeMap::<ValueId, ([ValueId; 2], usize)>::new();
@@ -911,6 +915,9 @@ impl<'a> Pool<'a> {
         // later loop. Its backedge may reference a watched concatenation
         // defined after the header. Stage all borrowed text phis in this
         // case and only return a copy from a verified snapshot.
+        let pair_builder = helper && self.checked_index && f.ret_ty==Some(MirTy::HeapRef)
+            && f.blocks.iter().any(|b|b.insts.windows(3).any(|w|matches!(w,
+                [Alloc{kind:MirAllocKind::Enum{tag:common::PRODUCT_TAG},elems,..},GcBarrier{..},ArrayPush{..}] if elems.len()==2)));
         let loop_result = helper
             && self.checked_index
             && f.ret_ty == Some(MirTy::HeapRef)
@@ -1262,6 +1269,14 @@ impl<'a> Pool<'a> {
                 }
                 (Kind::Stream, MirTy::HeapRef) => {
                     streams.insert(v);
+                }
+                (Kind::PairRows, MirTy::HeapRef) => {
+                    pair_rows.ids.insert(v);
+                    pair_rows.sources.insert(v);
+                    arrays.insert(v);
+                    local.managed.insert(v);
+                    local.inputs.insert(v);
+                    local.escape.remove(&v);
                 }
                 (Kind::Rows, MirTy::HeapRef) => {
                     arrays.insert(v);
@@ -1951,6 +1966,42 @@ impl<'a> Pool<'a> {
                     f.types[dest.index()]=MirTy::I64;
                     product_returns.insert(*dest);
                     break;
+                }
+                // A kept projection stays borrowed only until the immediate
+                // pair push. The push copies both lanes into owned backing.
+                if pair_builder && host(i,"string_keep")
+                    && let HostInvoke{dest, args,dest_hi:None,..}=i
+                    && let [src]=args.as_slice()
+                    && borrowed.contains(src) && uses[dest.index()]==1
+                    && let [Alloc{kind:MirAllocKind::Enum{tag:common::PRODUCT_TAG},elems,..},
+                        GcBarrier{..},ArrayPush{..},..]=rest
+                    && elems.len()==2 && elems.contains(dest)
+                {
+                    borrowed.insert(*dest);
+                    slices.insert(*dest);
+                    out.push(cleanup::copy(*dest,*src));
+                    body=rest;
+                    continue;
+                }
+                if pair_builder
+                    && let Alloc{dest:raw,kind:MirAllocKind::Enum{tag:common::PRODUCT_TAG},elems,kinds}=i
+                    && let [a,c]=elems.as_slice()
+                    && let [GcBarrier{dest:pair,object,kind:MirGcKind::Safepoint},
+                        ArrayPush{dest:push,array,value,owned:None},
+                        GcBarrier{dest:v,object:obj,kind:MirGcKind::Safepoint},tail @ ..]=rest {
+                    if *kinds!=common::pack_word_kinds([common::WORD_POINTER;2]) || object!=raw || value!=pair || obj!=push
+                        || [raw,pair,push].iter().any(|v|uses[v.index()]!=1)
+                        || !arrays.contains(array) || !borrowed.contains(a) || !borrowed.contains(c) || !owned.is_empty(){return None}
+                    pair_rows.ids.extend([*array,*v]);
+                    pair_rows.sources.insert(*v);
+                    pair_rows.read(*array);
+                    arrays.insert(*v);
+                    local.managed.extend([*v,*array]);
+                    local.edges.push((*v,*array));
+                    local.writes.insert(*array);
+                    product::append(&mut f.types,out,&mut views,*array,[*a,*c],*v);
+                    body=tail;
+                    continue;
                 }
                 // A successful product of owned text vectors never exposes the
                 // product pointer. Publish one retained view per field before
@@ -2982,12 +3033,17 @@ impl<'a> Pool<'a> {
                             return None;
                         };
                         if dest != object || uses[dest.index()] != 1 {return None;}
-                        if *kinds == common::PackedKinds::from(common::WORD_BYTE)
+                        if (*kinds == common::PackedKinds::from(common::WORD_BYTE)
+                            || *kinds == common::PackedKinds::from(common::WORD_SCALAR))
                             && row_inputs.contains(v) && self.checked_index {
                             let slot=views.slot(&mut f.types);
                             let zero=constant(&mut f.types,out,0);
                             out.push(direct(*v,"rf_copy_view",&[slot,zero]));
-                            packed.insert(*v);
+                            if *kinds == common::PackedKinds::from(common::WORD_BYTE) {
+                                packed.insert(*v);
+                            } else {
+                                scalars.insert(*v);
+                            }
                             body=tail;
                             continue;
                         }
@@ -3637,6 +3693,7 @@ impl<'a> Pool<'a> {
                             _ => return None,
                         };
                         if kind == Kind::Vector {
+                            pair_rows.empty.insert(*dest);
                             vacant.insert(*dest,(b.id,out.len()));
                             out.push(Const {dest: *dest, c: MirConst::I64(0)});
                         } else {
@@ -3660,6 +3717,8 @@ impl<'a> Pool<'a> {
                             check_packed.extend(args.iter().map(|(_,v)|*v));
                         }else{
                             arrays.insert(*dest);
+                            pair_rows.phis.insert(*dest,args.iter().map(|(_,v)|*v).collect());
+                            if args.iter().any(|(_,v)|pair_rows.ids.contains(v)){pair_rows.ids.insert(*dest);}
                             // Publish known row ownership before visiting any indexed
                             // borrow in the loop body. The fixed point still checks
                             // late backedges and rejects newly discovered escapes.
@@ -3680,6 +3739,38 @@ impl<'a> Pool<'a> {
                         let slot = views.slot(&mut f.types);
                         captures.push(direct(fresh(&mut f.types), "rf_forward", &[tmp, raw]));
                         commits.push(direct(*dest, "rf_forward", &[slot, tmp]));
+                    }
+                    ArrayLen{dest,array} if pair_rows.ids.contains(array)=>{
+                        pair_rows.read(*array);
+                        let n=fresh(&mut f.types);
+                        out.push(direct(n,"rf_view_length",&[*array]));
+                        let one=constant(&mut f.types,out,1);
+                        out.push(Bin{dest:*dest,op:MirBinOp::Shr,ty:MirTy::I64,lhs:n,rhs:one});
+                    }
+                    Index{dest,array,index,..} if pair_rows.ids.contains(array)=>{
+                        let [ProductLoad{dest:a,object:first,slot:0},ProductLoad{dest:c,object:second,slot:1},tail @ ..]=rest else{return None};
+                        if uses[dest.index()]!=2 || first!=dest || second!=dest || f.types[a.index()]!=MirTy::HeapRef || f.types[c.index()]!=MirTy::HeapRef{return None}
+                        pair_rows.read(*array);
+                        let loc=f.op_locs.get(dest).or_else(||f.value_locs.get(dest)).and_then(|l|self.startup.debug.location(*l));
+                        let id=constant(&mut f.types,out,Self::index_message(&mut self.values,&f.name,loc.as_deref())?);
+                        let msg=fresh(&mut f.types);
+                        out.push(direct(msg,"rf_literal",&[id]));
+                        let base=fresh(&mut f.types);
+                        out.push(direct(base,"coil_bootstrap_rf_pair_offset",&[*array,*index,msg]));
+                        let one=constant(&mut f.types,out,1);
+                        let at=fresh(&mut f.types);
+                        out.push(Bin{dest:at,op:MirBinOp::Add,ty:MirTy::I64,lhs:base,rhs:one});
+                        let slot=views.slot(&mut f.types);
+                        out.push(direct(fresh(&mut f.types),"rf_copy_view",&[slot,*array]));
+                        for (text,pos) in [(*a,base),(*c,at)] {
+                            out.push(direct(text,"rf_arg",&[slot,pos]));
+                            borrowed.insert(text);
+                            slices.insert(text);
+                            copyable_text.insert(text);
+                            projections.insert(text);
+                        }
+                        body=tail;
+                        continue;
                     }
                     ArrayLen { dest, array } if arrays.contains(array) => {
                         out.push(direct(*dest, "rf_view_length", &[*array]))
@@ -4857,6 +4948,9 @@ impl<'a> Pool<'a> {
                                 Kind::RecordRows(*key)
                             } else if streams.contains(v) {
                                 Kind::Stream
+                            } else if pair_rows.ids.contains(v) {
+                                pair_rows.read(*v);
+                                Kind::PairRows
                             } else if local.managed.contains(v) {
                                 Kind::Rows
                             } else if scalars.contains(v) {
@@ -4913,7 +5007,7 @@ impl<'a> Pool<'a> {
                         // call. The Rows contract already forbids escaping or
                         // mutating it. Record every other potential escape.
                         for (a, kind) in args.iter().zip(&kinds) {
-                            if !local.managed.contains(a) && *kind != Kind::Rows {
+                            if !local.managed.contains(a) && !matches!(kind,Kind::Rows|Kind::PairRows) {
                                 local.escape.insert(*a);
                             }
                         }
@@ -5111,7 +5205,7 @@ impl<'a> Pool<'a> {
                                     _=>true,
                                 }
                             });
-                        if has_slice && !detached_rows && !literal_result
+                        if has_slice && returned!=Kind::ErrorOnly && !detached_rows && !literal_result
                             // VariantText copies the error before returning and
                             // its success lanes contain only integer values.
                             && (may_store || !matches!(returned, Kind::Structured(s)
@@ -5123,6 +5217,7 @@ impl<'a> Pool<'a> {
                                     | Kind::TwoTextResult
                                     | Kind::TextResult
                                     | Kind::TextProduct
+                                    | Kind::PairRows
                                     | Kind::TextPair
                                     | Kind::IndependentRows
                                     | Kind::Owned
@@ -5363,6 +5458,12 @@ impl<'a> Pool<'a> {
                                 if f.types[dest.index()] == MirTy::NicheOpt => {}
                             Kind::TextProduct | Kind::Word | Kind::ScalarPair | Kind::Structured(_) | Kind::Indexed{..} => (),
                             Kind::Float if f.types[dest.index()]==MirTy::F64 => (),
+                            Kind::ErrorOnly if niche_result && !may_store && rest.is_empty()
+                                && f.types[dest.index()]==MirTy::NicheRes && uses[dest.index()]==1
+                                && matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:None,more}) if v==dest && more.is_empty())=>{
+                                f.types[dest.index()]=MirTy::I64;
+                                err_returns.insert(*dest);
+                            }
                             // An immediate return of both arms transfers the
                             // same owner and tag. No unpack or second drop.
                             Kind::TextResult | Kind::VectorResult
@@ -5480,6 +5581,12 @@ impl<'a> Pool<'a> {
                                     err_texts.insert(*taken, *dest);
                                 }
                             }
+                            Kind::PairRows if consumed.is_empty() && !backedges.iter().any(|e|e.contains(&bid))=>{
+                                pair_rows.ids.insert(*dest);
+                                pair_rows.sources.insert(*dest);
+                                arrays.insert(*dest);
+                                local.managed.insert(*dest);
+                            }
                             Kind::Rows | Kind::IndependentRows
                                 if consumed.is_empty() || returned == Kind::IndependentRows =>
                             {
@@ -5582,6 +5689,7 @@ impl<'a> Pool<'a> {
                                 returned,
                                 Kind::Words | Kind::Packed | Kind::Vector
                                     | Kind::Rows
+                                    | Kind::PairRows
                                     | Kind::IndependentRows
                                     | Kind::VectorResult
                                     | Kind::ByteResult
@@ -5976,7 +6084,7 @@ impl<'a> Pool<'a> {
                     } if args.iter().any(|(_, v)| borrowed.contains(v)) => {
                         check_text.extend(args.iter().map(|(_, v)| *v));
                         borrowed.insert(*dest);
-                        let snapshot = (niche_result || returns_element || loop_result || slices.contains(dest)) && self.checked_index
+                        let snapshot = (niche_result || returns_element || loop_result || pair_builder || slices.contains(dest)) && self.checked_index
                             && args.iter().any(|(pred, _)| pred.index() >= bid);
                         let raw = if snapshot { fresh(&mut f.types) } else { *dest };
                         out.push(Phi { dest: raw, ty: MirTy::I64, args: args.clone() });
@@ -6405,6 +6513,9 @@ impl<'a> Pool<'a> {
                     Kind::Words
                 } else if packed.contains(v) && helper {
                     Kind::Packed
+                } else if pair_rows.ids.contains(v) && helper {
+                    pair_rows.read(*v);
+                    Kind::PairRows
                 } else if arrays.contains(v) && helper {
                     returned_views.insert(*v);
                     Kind::Vector
@@ -6494,6 +6605,10 @@ impl<'a> Pool<'a> {
         if owners.values().any(|(_, n)| *n != 0) {
             return None;
         }
+        if !pair_rows.validate(&uses) {
+            self.failure=format!("{}: incompatible pair vector use",f.name);
+            return None
+        }
         if !indexed_calls.is_empty() || !local.closed() {
             self.failure = format!("{}: owned vector element may escape its frame", f.name);
             return None;
@@ -6541,7 +6656,18 @@ impl<'a> Pool<'a> {
         {
             return None;
         }
-        if niche_result && result == Some(Kind::Child) {
+        // An error-only helper has no success owner or implicit success
+        // ABI. Allow only proven tagged errors, forwarded intact at a tail.
+        if niche_result && result.is_none() && !err_returns.is_empty()
+            && f.blocks.iter().all(|b| match &b.term {
+                Some(Terminator::Return {lo:Some(v),hi:None,more}) => more.is_empty() && err_returns.contains(v),
+                Some(Terminator::Return {..}) => false,
+                _=>true,
+            })
+        {
+            result=Some(Kind::ErrorOnly);
+            f.ret_ty=Some(MirTy::I64);
+        } else if niche_result && result == Some(Kind::Child) {
             f.ret_ty = Some(MirTy::I64);
         } else if niche_result && result == Some(Kind::FileText) {
             if !invalid_blocks.is_empty()
@@ -6645,6 +6771,7 @@ impl<'a> Pool<'a> {
                 Kind::Words
                     | Kind::Packed
                     | Kind::Vector
+                    | Kind::PairRows
                     | Kind::Rows
                     | Kind::IndependentRows
                     | Kind::VectorResult
@@ -6859,6 +6986,9 @@ pub(super) fn helpers(
             &["coil_bootstrap_system_free", "coil_bootstrap_rf_drop"],
         ),
         ("rf_adopt", &["coil_bootstrap_system_alloc", "rf_exit"]),
+        (
+            "rf_pair_offset", &["rf_view_length","rf_report_panic"],
+        ),
         (
             "rf_zero_words",
             &[

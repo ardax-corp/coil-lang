@@ -1,0 +1,30 @@
+use mainspring::vkdevice::{empty,create_instance,release,fail};
+use mainspring::native::MsVkDevice;
+use env::exit;
+
+fn acquire(Vec<string> exts, MsVkDevice d, bool stop) -> Result<MsVkDevice,string> {
+    match create_instance(exts,d) {
+        Result::Ok(v) => {
+            if stop {
+                release(v);
+                return fail("stopped after instance");
+            }
+        },
+        Result::Err(e) => {
+            release(d);
+            return fail(e);
+        },
+    }
+    return Result::Ok(d);
+}
+
+fn main() {
+    let exts:Vec<string> = [];
+    match acquire(exts,empty(),true) {
+        Result::Ok(v) => { release(v);exit(2); },
+        Result::Err(e) => {
+            if e == "stopped after instance" { exit(0); }
+            exit(1);
+        },
+    }
+}

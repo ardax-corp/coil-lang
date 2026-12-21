@@ -349,3 +349,12 @@ fn rf_struct_image(int slot, int rows, int plan, int writeback) -> int {
     }
     return start;
 }
+
+// Pair views store two owned words per logical index. Check the index
+// before doubling so even the largest signed input cannot wrap to zero.
+fn rf_pair_offset(int view, int index, int line) -> int {
+    if index < 0 || index >= (rf_view_length(view) >> 1) {
+        return rf_report_panic(line);
+    }
+    return index << 1;
+}
