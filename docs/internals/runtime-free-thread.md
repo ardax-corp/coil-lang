@@ -206,10 +206,13 @@ the active text and vector cleanup chain. No backtrace, catches, general
 panic unwinding or checks across live finalizer owners are supported.
 
 A `defer` runs on the normal exits of its frame only. The compiler inlines
-it there and accepts the frame when nothing in it can unwind: verified
-calls and checked integer arithmetic, whose error ends the process like
-allocator failure. The hosted build prints the panic and runs the defers
-on such an error; the strict one exits with status 1 without them.
+it there, reading a `defer use (x)` capture as the value itself, and
+accepts the frame when each call in it reaches a verified body. Strict
+code has no unwind pads: a failed allocation or check, an arithmetic error
+and a panic edge end the process through `rf_exit`, and a foreign call
+cannot unwind Coil frames. The hosted build prints such a panic and runs
+the defers; the strict one exits with status 1 without them. A frame with
+its own explicit panic edge is still refused.
 
 The strict backend consumes typed MIR before the managed backend's
 reference-count pass. It borrows arguments, literals and read-only
