@@ -12,6 +12,20 @@ pub(super) fn package(
     output: &str,
 ) -> Result<(), String> {
     let target = link.target;
+    // Text known at package time folds first, so a result `main` reports
+    // its `Err` as a literal panic.
+    let mut bodies = bodies;
+    let mut strings = program.strings.to_vec();
+    let identities = coil_native::runtime_free::literals::identities(&bodies);
+    for body in &mut bodies {
+        coil_native::runtime_free::literals::fold(&mut body.mir, &identities, &mut strings);
+    }
+    let roots: Vec<u32> = bodies
+        .iter()
+        .filter(|b| b.name == "main")
+        .filter_map(|b| b.entry.map(|l| l.0))
+        .collect();
+    coil_native::runtime_free::literals::discarded_results(&mut bodies, &roots);
     let platform = match target.triple {
         "x86_64-unknown-linux-gnu" => "-DRF_GNU",
         "x86_64-apple-darwin" => "-DRF_INTEL",
@@ -390,7 +404,7 @@ pub(super) fn package(
         &bodies,
         &imports,
         &slots,
-        &program.strings,
+        &strings,
         &startup,
     )?;
     let tables = &startup.tables;

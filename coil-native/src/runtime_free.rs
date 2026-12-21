@@ -17,6 +17,7 @@ pub(crate) use bootstrap_native::{
 mod buffers;
 mod cleanup;
 mod groups;
+pub mod literals;
 mod pairs;
 mod record;
 mod statics;
