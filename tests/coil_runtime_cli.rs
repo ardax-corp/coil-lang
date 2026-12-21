@@ -3,18 +3,29 @@
 //! here must behave as it does on the ordinary runtime.
 #![cfg(target_os = "linux")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn run_with(name: &str, source: &str) -> Output {
+    let dir = std::env::temp_dir().join(format!("coil_runtime_src_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("app.coil");
+    std::fs::write(&file, source).unwrap();
+    let run = run_file(name, &file);
+    let _ = std::fs::remove_dir_all(&dir);
+    run
+}
+
+/// Package `file` (its `test`s run as its `main` when it has none) and run
+/// the executable.
+fn run_file(name: &str, file: &Path) -> Output {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
     let dir = std::env::temp_dir().join(format!("coil_runtime_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let file: PathBuf = dir.join("app.coil");
-    std::fs::write(&file, source).unwrap();
     let mut cmd = Command::new(bin);
-    cmd.arg("package").arg(&file).args(["--runtime", "coil", "-o"]).arg(dir.join("app"));
+    cmd.arg("package").arg(file).arg("--include-tests").args(["--runtime", "coil", "-o"]).arg(dir.join("app"));
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
@@ -52,6 +63,25 @@ fn a_panic_runs_the_pending_defers() {
     assert_eq!(run.status.code(), Some(1));
     assert_eq!(stdout(&run), "x\ndefer ran\n");
     assert!(String::from_utf8_lossy(&run.stderr).contains("index out of bounds"), "{}", String::from_utf8_lossy(&run.stderr));
+}
+
+/// The language's own tests of calls through function values: partial
+/// applications, rest parameters, calls past the arity, generic values with
+/// their evidence, two-word results and generators of many parameters.
+#[test]
+fn function_value_tests_pass() {
+    let tests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    for name in [
+        "functions/closure_call_shapes",
+        "functions/closure_over_application",
+        "functions/fn_value_pair_return",
+        "functions/many_parameters",
+        "generics/polyfn_local_escape",
+        "tasks/gen_fn_value",
+    ] {
+        let run = run_file(&name.replace('/', "_"), &tests.join(format!("{name}.coil")));
+        assert!(run.status.success(), "{name}: {}{}", stdout(&run), String::from_utf8_lossy(&run.stderr));
+    }
 }
 
 const STARTUP: &str = r#"use io::sync::println;
