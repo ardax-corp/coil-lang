@@ -407,7 +407,16 @@ pub mod layout {
     /// The live native calls that recorded their site ([`CTX_TRACE`]'s
     /// sites, while they run): what `contract_fail` names its caller by.
     pub const CTX_CALLS: i64 = 136;
-    pub const ENTRIES: i64 = 137;
+    /// The size of native code's context and of its count block, which a
+    /// new thread's are made with.
+    pub const CTX_BYTES: i64 = 137;
+    pub const COUNTS_BYTES: i64 = 138;
+    /// Byte offset in the context of the program's count of statics.
+    pub const CTX_STATICS_LEN: i64 = 139;
+    /// Byte offset in a lock's handle of the address of its cells, which
+    /// native code reads and writes in place.
+    pub const MUTEX_CELLS: i64 = 140;
+    pub const ENTRIES: i64 = 141;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -548,6 +557,10 @@ pub mod layout {
         "CORO_DONE",
         "CTX_STRINGS_LEN",
         "CTX_CALLS",
+        "CTX_BYTES",
+        "COUNTS_BYTES",
+        "CTX_STATICS_LEN",
+        "MUTEX_CELLS",
     ];
 }
 
@@ -621,6 +634,10 @@ pub const RUNTIME_ENTRIES: &[(&str, &str)] = &[
     ("coil_native_eq", "coil_rt::eq"),
 ];
 
+/// The entry of the runtime written in Coil that runs the thread natives:
+/// an executable that calls it also carries [`RUNTIME_THREAD_BODIES`].
+pub const RUNTIME_THREAD_ENTRY: &str = "coil_native_host_thread";
+
 /// The host natives the runtime written in Coil implements, by the body
 /// that dispatches them: the entry native code calls in place of
 /// `coil_native_host`, the body of the embedded `coil_rt` module, and the
@@ -635,7 +652,7 @@ pub const RUNTIME_HOST_FAMILIES: &[(&str, &str, &[&str])] = &[
         "vec_drain", "vec_rotate_in", "vec_stamp", "clock_wall_nanos", "clock_mono_nanos", "stream_fd",
         "string_byte_at", "string_slice_bytes", "string_find_from", "string_rfind", "string_match_at",
         "string_compare", "string_keep", "string_concat", "contract_fail", "black_box", "symbol_next_id",
-        "entropy_bytes", "ffi_f32_bits", "ffi_f32_from_bits", "ffi_take_c_string",
+        "result_unit_probe", "entropy_bytes", "ffi_f32_bits", "ffi_f32_from_bits", "ffi_take_c_string",
        
         "startup_restore", "io_wait_fd", "io_wait_handle",
     ]),
@@ -656,6 +673,25 @@ pub const RUNTIME_HOST_FAMILIES: &[(&str, &str, &[&str])] = &[
         "fs_create_dir_all", "fs_remove_file", "fs_remove_dir", "fs_remove_dir_all", "fs_rename", "fs_copy",
         "fs_read_link", "fs_symlink", "fs_list_dir", "fs_realpath",
     ]),
+    ("coil_native_host_packed", "coil_rt::host_packed", &[
+        "packed_dot", "packed_matmul", "packed_matrix_zip", "packed_matrix_neg", "packed_vec_arith",
+    ]),
+    ("coil_native_host_key_index", "coil_rt::host_key_index", &[
+        "key_index_table", "key_index_probe", "key_index_insert", "key_index_remove", "key_index_compact",
+        "key_index_retain", "key_index_clear", "key_index_find", "key_index_eq_mode",
+    ]),
+    (RUNTIME_THREAD_ENTRY, "coil_rt::host_thread", &[
+        "thread_spawn", "thread_spawn_shared", "thread_join", "thread_detach", "thread_par_room",
+        "thread_channel", "thread_send", "thread_send_word", "thread_recv", "thread_try_send",
+        "thread_try_send_word", "thread_try_recv", "thread_close", "thread_mutex", "thread_mutex_word",
+        "thread_lock", "thread_try_lock", "thread_unlock", "thread_rwlock", "thread_rwlock_word",
+        "thread_freeze", "lock_acquire", "lock_release", "lock_load", "lock_store", "lock_store_word",
+        "rw_acquire_read", "rw_acquire_write", "rw_try_read", "rw_try_write", "rw_release_read",
+        "rw_release_write", "rw_load", "rw_store", "rw_store_word", "thread_atomic_new", "thread_atomic_load",
+        "thread_atomic_store", "thread_atomic_add", "thread_atomic_swap", "thread_atomic_cas",
+        "thread_buffer_new", "thread_buffer_get", "thread_buffer_set", "thread_buffer_fill",
+        "thread_buffer_to_vec", "thread_buffer_copy_from",
+    ]),
 ];
 
 /// The entry of [`RUNTIME_HOST_FAMILIES`] that runs host native `name`.
@@ -668,6 +704,14 @@ pub fn runtime_host_entry(name: &str) -> Option<&'static str> {
 pub fn runtime_entries() -> impl Iterator<Item = (&'static str, &'static str)> {
     RUNTIME_ENTRIES.iter().copied().chain(RUNTIME_HOST_FAMILIES.iter().map(|&(symbol, body, _)| (symbol, body)))
 }
+
+/// The panic for using a stream of another thread, reached through one of
+/// its statics; the native's name and `: ` go before it.
+pub const UNSENT_STREAM_PANIC: &str = "this Stream is a static of the thread that \
+spawned this worker, and a file or socket stream cannot cross threads: only \
+stdin(), stdout() and stderr() can be used from a static in a thread::spawn \
+worker; open the stream in the worker, or send the data to the thread that \
+owns it over a channel";
 
 /// The texts the runtime written in Coil prints or puts in a panic's
 /// message, each a constant `MSG_<name>` of the embedded `coil_rt` module
@@ -694,13 +738,35 @@ pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
     ("SCOPE_ENDED", "spawn on a task scope that has ended"),
     ("SCOPE_OWNER", "a task scope must end in the task that opened it"),
     ("JOIN_ITSELF", "a task cannot join itself"),
+    ("WORKERS", "COIL_MAX_WORKER_THREADS"),
+    (
+        "NOT_SENDABLE",
+        "value is not sendable across threads (a closure, stream, coroutine, gc handle, partially applied function or cycle)",
+    ),
+    ("NOT_FROZEN", "thread::Shared::new: the value cannot be shared (NotSendable)"),
+    // The natives on a stream, `close` to `await_writable` in id order.
+    ("CLOSE", "close: "),
+    ("READ", "read: "),
+    ("WRITE", "write: "),
+    ("AWAIT_READABLE", "await_readable: "),
+    ("AWAIT_WRITABLE", "await_writable: "),
+    ("WRITE_FROM", "write_from: "),
+    ("STREAM_FD", "stream_fd: "),
+    ("UNSENT", UNSENT_STREAM_PANIC),
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated
 /// `main` calls (by entry) on the runtime written in Coil: the panic
-/// report, the heap's setup, the panic's cleanup and the body a task's
-/// stack starts in (whose address the runtime's state keeps).
-pub const RUNTIME_BODIES: [&str; 4] = ["coil_rt::report", "coil_rt::init", "coil_rt::finish", "coil_rt::task_main"];
+/// report, the heap's setup, the panic's cleanup, the body a task's stack
+/// starts in (whose address the runtime's state keeps) and the `drop`s
+/// owed at the program's end.
+pub const RUNTIME_BODIES: [&str; 5] = ["coil_rt::report", "coil_rt::init", "coil_rt::finish", "coil_rt::task_main", "coil_rt::shutdown"];
+
+/// Bodies a program that calls [`RUNTIME_THREAD_ENTRY`] also carries: a
+/// worker thread's, the one that frees a thread's, channel's or lock's
+/// handle (the runtime's state keeps both addresses) and the wait for the
+/// threads left at the program's end.
+pub const RUNTIME_THREAD_BODIES: [&str; 3] = ["coil_rt::thread_main", "coil_rt::thread_free", "coil_rt::thread_exit"];
 
 /// Whether `name` is a body of the embedded `coil_rt` module: native code
 /// compiles each as a plain C function of its own (an entry's under the

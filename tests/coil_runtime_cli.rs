@@ -20,6 +20,11 @@ fn run_with(name: &str, source: &str) -> Output {
 /// Package `file` (its `test`s run as its `main` when it has none) and run
 /// the executable.
 fn run_file(name: &str, file: &Path) -> Output {
+    run_in(name, file, |_| {})
+}
+
+/// [`run_file`], in a directory `before` set up.
+fn run_in(name: &str, file: &Path, before: impl Fn(&Path)) -> Output {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
     let dir = std::env::temp_dir().join(format!("coil_runtime_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -31,7 +36,8 @@ fn run_file(name: &str, file: &Path) -> Output {
     }
     let out = cmd.output().expect("spawn coil package");
     assert!(out.status.success(), "package {name}: {}", String::from_utf8_lossy(&out.stderr));
-    let run = Command::new(dir.join("app")).output().expect("run the packaged program");
+    before(&dir);
+    let run = Command::new(dir.join("app")).current_dir(&dir).output().expect("run the packaged program");
     let _ = std::fs::remove_dir_all(&dir);
     run
 }
@@ -69,11 +75,17 @@ fn a_panic_runs_the_pending_defers() {
 /// applications, rest parameters, calls past the arity, generic values with
 /// their evidence, two-word results, generators of many parameters) and of
 /// `defer`s that panic; of strings, vectors, files, the environment and
-/// contracts, whose natives have bodies of their own here.
+/// contracts, whose natives have bodies of their own here; of threads,
+/// channels, locks, atomics and auto-par; of deep recursion, matrix math
+/// and what the program's end cleans up.
 #[test]
 fn language_tests_pass() {
     let tests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
     let names = [
+        "codegen/auto_par_loop_reductions",
+        "codegen/auto_par_static_products",
+        "codegen/auto_par_string_pair",
+        "codegen/auto_par_thread_heaps",
         "collections/vec_insert_out_of_range",
         "contracts/contract_failure_messages",
         "control_flow/defer_panic_order",
@@ -86,9 +98,18 @@ fn language_tests_pass() {
         "host/env_vars_and_cwd",
         "host/fs_copy_result",
         "host/fs_tree_round_trip",
+        "memory/lane_vec_methods",
+        "programs/matrix_and_tuples",
         "strings/ord_char",
         "strings/string_building",
         "tasks/gen_fn_value",
+        "tasks/thread_atomic",
+        "tasks/thread_channel_close_try_recv",
+        "tasks/thread_channels_and_locks",
+        "tasks/thread_closure_jobs",
+        "tasks/thread_detach_then_join_fails",
+        "tasks/thread_handle_lifecycle",
+        "tasks/thread_join_panicked",
     ];
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -101,6 +122,30 @@ fn language_tests_pass() {
             });
         }
     });
+}
+
+/// The scheduler fixtures of #3487: parking, a failing child, a program with
+/// no task, and reads of a FIFO that park only their task.
+#[test]
+fn scheduler_fixtures_match() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/scheduler_parity");
+    for (name, ok) in [("task_park", true), ("task_fail", false), ("no_task", true), ("io_park", true)] {
+        let run = run_in(name, &dir.join(format!("{name}.coil.in")), |cwd| {
+            assert!(Command::new("mkfifo").arg(cwd.join("park.fifo")).status().unwrap().success());
+        });
+        assert_eq!(run.status.success(), ok, "{name}: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(stdout(&run), std::fs::read_to_string(dir.join(format!("{name}.expected"))).unwrap(), "{name}");
+    }
+}
+
+/// The `drop`s of objects still live when `main` ends run; one that panics
+/// ends the program.
+#[test]
+fn the_end_cleans_up_what_is_live() {
+    let run = run_with("end", END);
+    assert_eq!(run.status.code(), Some(1));
+    assert_eq!(stdout(&run), "main\ndropped a\n");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("in a drop"), "{}", String::from_utf8_lossy(&run.stderr));
 }
 
 /// A task parked in a stream read, two calls down, lets the others run; a
@@ -385,3 +430,26 @@ timed out\n\
 r7 10\n\
 r8 index out of bounds\n\
 r9 9\n";
+
+const END: &str = r#"use io::sync::println;
+
+class Res {
+    pub name: string,
+}
+
+impl Res {
+    fn drop() {
+        let _ = println("dropped " + self.name);
+        if self.name == "a" {
+            panic "in a drop";
+        }
+    }
+}
+
+static let kept: Vec<Res> = [];
+
+fn main() {
+    kept.push(new Res("a"));
+    let _ = println("main");
+}
+"#;

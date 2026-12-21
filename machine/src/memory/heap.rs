@@ -5827,6 +5827,10 @@ fn rt_layout_value(which: i64) -> i64 {
         l::CORO_STATE_AT => CORO_STATE_OFFSET as usize,
         l::CORO_DONE => return CoroState::Done as i64,
         l::CTX_STRINGS_LEN => n::NATIVE_CTX_STRINGS_LEN as usize,
+        l::CTX_BYTES => size_of::<n::NativeCtx>(),
+        l::COUNTS_BYTES => size_of::<HeapCounts>(),
+        l::CTX_STATICS_LEN => std::mem::offset_of!(n::NativeCtx, statics_len),
+        l::MUTEX_CELLS => MUTEX_CELLS_OFFSET as usize,
         _ => return -1,
     };
     x as i64
