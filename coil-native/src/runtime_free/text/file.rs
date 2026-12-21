@@ -54,6 +54,12 @@ impl Pool<'_> {
             let old = std::mem::take(&mut b.insts);
             let out = &mut b.insts;
             for (n, i) in old.iter().enumerate() {
+                let operation = match i {
+                    Call { target, .. } => bodies.iter().find(|b| b.entry == Some(*target))?.mir.name.to_string(),
+                    HostInvoke { native_id, .. } => common::HOST_NATIVES.iter().find(|h| h.id == *native_id)?.name.to_string(),
+                    _ => format!("{i:?}").split_whitespace().next()?.to_owned(),
+                };
+                self.failure = format!("{} file block {}: {operation}", f.name, b.id.index());
                 let tail = &old[n + 1..];
                 match i {
                     String { dest, idx } if owns && uses[dest.index()] == 1 => {

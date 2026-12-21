@@ -15,7 +15,7 @@ from runtime_free_smoke import audit
 
 
 def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate,
-             collect, tags, versions, revision, roundtrip, hooks, authors, modules, project_roots, status, search, trusted):
+             collect, tags, versions, revision, roundtrip, hooks, authors, modules, project_roots, status, search, trusted, projected, dload, library):
     with tempfile.TemporaryDirectory(dir=base, prefix="checkout π ") as tmp:
         root = Path(tmp)
         env = dict(PATH="/usr/bin", HOME=tmp, XDG_CACHE_HOME=tmp, GIT_ALLOW_PROTOCOL="",
@@ -34,6 +34,36 @@ def exercise(base, integrity, links, constraints, canon, root_cons, pin, predica
             result = subprocess.run([app, *args], cwd=root, env=env, capture_output=True, timeout=20)
             assert (result.returncode, result.stdout, result.stderr) == (status, output, b""), result
             assert marker.read_text() == "untouched"
+
+        for count in (0, 1, 2, 97):
+            expected = "prefix\n" + "".join("πA\n" if i % 2 == 0 else "πB\n" for i in range(count))
+            run(projected, "π", *(["x"] * count), output=expected.encode())
+
+        def native_row(name, stem, pin):
+            return (f"[[package]]\nname='{name}'\ngit='https://example.com/{name}'\n"
+                    f"tag='v1'\nrev='abc'\ncontent_hash='ddd'\n[[package.native]]\nstem='{stem}'\nsha256='{pin}'\n")
+
+        lock_rows = (native_row("coil-test", "plugin", "a"*64) + native_row("other", "", "b"*64)
+                     + native_row("third", "plugin", "a"*64) + native_row("bad", "bad", "bad"))
+        run(dload, "", "")
+        run(dload, "[dependencies]\ncoil-test={trusted=true}\ntest={trusted=true}\nother={trusted=false}", lock_rows,
+            output=(b"--dload-pin\nplugin=" + b"a"*64 + b"\n--dload-pin\nother=" + b"b"*64
+                    + b"\n--dload-trusted\ncoil-test\n--dload-trusted\ntest\n--dload-trusted\nplugin\n"))
+        run(dload, "[dependencies]\nbad={trusted=1}", lock_rows, status=23,
+            output=b"dependency bad key trusted must be a bool")
+
+        # Match the native row format from manifest::ffi_native_row.
+        libdir = root / "native dir"
+        libdir.mkdir()
+        row = "thing\tthing\t1\tnative dir" + "\t"*9
+        run(library, str(root), row, output=b"\n")
+        for filename in ("thing.dylib", "thing.so", "thing.dll", "libthing.dylib", "libthing.so"):
+            path = libdir / filename
+            path.touch()
+            run(library, str(root), row, output=(str(path) + "\n").encode())
+        direct = root / "direct"
+        direct.touch()
+        run(library, str(root), row.replace("native dir", "direct"), output=(str(direct) + "\n").encode())
 
         run(trusted, "")
         deps = "[dependencies]\n"
@@ -329,7 +359,7 @@ def gate(base, build, spool, deps, tls):
         apps = []
         for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate",
                      "collect", "tags", "versions", "revision", "roundtrip", "hooks", "authors",
-                     "modules", "project_roots", "status", "search", "trusted"):
+                     "modules", "project_roots", "status", "search", "trusted", "projected", "dload", "library"):
             source = base / (case + ".coil")
             source.write_bytes(Path(f"tests/runtime_free_checkout_{case}.coil.in").read_bytes())
             app = base / f"{case}-{mode}"
@@ -350,7 +380,7 @@ def gate(base, build, spool, deps, tls):
                 inputs = link_map.read_text()
                 assert all(name not in inputs for name in ("libcoil.a", "coil_rt_", "coil_native_run", ".rlib"))
                 print(case, "link map clean")
-                if case in ("tags", "hooks", "trusted"):
+                if case in ("tags", "hooks", "trusted", "projected", "library"):
                     # Test both text lanes, watched replacements and the failure
                     # arm. The adapter verifies that all owners have drained.
                     env = dict(os.environ, COIL_RT_LIB=str(archive),
@@ -359,6 +389,32 @@ def gate(base, build, spool, deps, tls):
                     probe = base / f"{case}-probe"
                     subprocess.run([build / "coil", "package", *roots, *flags[:-1],
                                     "--no-build-cache", source, "-o", probe], env=env, check=True)
+                if case == "projected":
+                    # Ordinary return. The test adapter checks all owners
+                    # have drained even if a later allocation fails.
+                    lines = [s.encode() for s in ("prefix\n", "πA\n", "πB\n", "πA\n")]
+                    for n in range(38):
+                        result = subprocess.run([probe, "π", "1", "2", "3"], cwd=base, timeout=10,
+                                                capture_output=True, env=dict(RF_FAULT=str(n), RF_PARSE_CASE="1"))
+                        code, output = 0, lines
+                        if 1 <= n <= 36:
+                            if n >= 30 and n % 2 == 0:  # Discarded write failed.
+                                j = (n - 30) // 2
+                                output = lines[:j] + lines[j + 1:]
+                            else:
+                                code, output = 1, lines[:max(0, (n - 29) // 2)]
+                        assert (result.returncode, result.stdout, result.stderr) == (code, b"".join(output), b""), (n, result)
+                    print("36 projected row allocation failures passed")
+                if case == "library":
+                    (base / "dir").mkdir()
+                    row = "thing\tthing\t1\tdir" + "\t"*9
+                    for n in range(118):
+                        result = subprocess.run([probe, base, row], cwd=base, timeout=10,
+                                                capture_output=True, env=dict(RF_FAULT=str(n), RF_PARSE_CASE="1"))
+                        code = 0 if n in (0, 116, 117) else 1
+                        output = b"\n" if n in (0, 117) else b""
+                        assert (result.returncode, result.stdout, result.stderr) == (code, output, b""), (n, result)
+                    print("116 native library search allocation failures passed")
                 if case == "trusted":
                     # A second retained lookup follows a successful append.
                     # Only the final discarded write can fail nonfatally.

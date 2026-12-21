@@ -2562,6 +2562,38 @@ impl<'a> Pool<'a> {
                     body=rest;
                     continue;
                 }
+                // Scalar replacement may reconstruct an untagged array
+                // solely for a dynamic subscript. Keep the original owners
+                // live through the checked read. Only a watched copy of the
+                // selected string can leave this instruction sequence.
+                if let Alloc { dest, kind: MirAllocKind::Array, elems, kinds: 0 } = i
+                    && self.checked_index && !elems.is_empty() && owned.is_empty()
+                    && elems.iter().all(|v| borrowed.contains(v))
+                    && let [GcBarrier { object, dest: view, kind: MirGcKind::Safepoint },
+                        Index { dest: value, array, index, .. }, tail @ ..] = rest
+                    && object == dest && array == view
+                    && uses[dest.index()] == 1 && uses[view.index()] == 1
+                    && f.types[value.index()] == MirTy::HeapRef
+                {
+                    let slot = views.slot(&mut f.types);
+                    let zero = constant(&mut f.types, out, 0);
+                    let mut prefix = zero;
+                    for &v in elems {
+                        let next = fresh(&mut f.types);
+                        out.push(direct(next, "coil_bootstrap_rf_append", &[slot, prefix, v, zero]));
+                        prefix = next;
+                    }
+                    let selected = fresh(&mut f.types);
+                    out.push(direct(selected, "rf_arg", &[prefix, *index]));
+                    clone_text(&mut f.types, out, selected, *value);
+                    let owner = views.watch_slot(&mut f.types);
+                    out.push(direct(fresh(&mut f.types), "coil_bootstrap_rf_replace", &[owner, *value]));
+                    borrowed.insert(*value);
+                    slices.insert(*value);
+                    copyable_text.insert(*value);
+                    body = tail;
+                    continue;
+                }
                 // A replacement at the same static call site invalidates its
                 // previous borrows. No escapes, back edges or stores.
                 if i.operands().iter().any(|v| slices.contains(v)) {
@@ -3691,6 +3723,7 @@ impl<'a> Pool<'a> {
                         }
                         arrays.insert(*v);
                         local.edges.push((*src, *v));
+                        if local.merged.contains(src) { local.merged.insert(*v); }
                         origins.define(*v, [*src]);
                         if row_algorithm && local.managed.contains(src) {local.managed.insert(*v);}
                         if *write {
@@ -3799,6 +3832,7 @@ impl<'a> Pool<'a> {
                         let slot = views.slot(&mut f.types);
                         arrays.insert(*v);
                         local.edges.push((*v, *array));
+                        if local.merged.contains(array) { local.merged.insert(*v); }
                         if scratch_rows.contains(array){scratch_rows.insert(*v);}
                         if local.managed.contains(array) || owned.contains(value) {local.managed.insert(*v);}
                         local.writes.insert(*array);
@@ -4209,6 +4243,7 @@ impl<'a> Pool<'a> {
                             if args.iter().any(|(_, v)| local.managed.contains(v)) {
                                 local.managed.insert(*dest);
                             }
+                            local.merged.insert(*dest);
                             local.edges.extend(args.iter().map(|(_, v)| (*dest, *v)));
                             origins.define(*dest, args.iter().map(|(_, v)| *v));
                             check_vectors.extend(args.iter().map(|(_, v)| *v));
@@ -4304,7 +4339,11 @@ impl<'a> Pool<'a> {
                                 && rest.is_empty()
                                 && matches!(&b.term,Some(Terminator::Return{lo:Some(v),..}) if v==dest))
                             {
-                                if local.managed.contains(array) && self.checked_index {
+                                // A phi can acquire an owned prefix on a later backedge.
+                                // Its projection must already have a live owner when
+                                // lowering the first visit, before LocalRows::closed.
+                                if self.checked_index && (local.managed.contains(array)
+                                    || local.merged.contains(array)) {
                                     // Pin the chain before the source can be replaced.
                                     // The borrow obeys the same no-store, no-return
                                     // and no-backedge rules as a watched text slice.
@@ -5563,6 +5602,17 @@ impl<'a> Pool<'a> {
                             {
                                 kinds[j] = k;
                             }
+                        }
+                        // A fresh empty input must get its established element
+                        // layout first (it might stand for pairs, not strings).
+                        // A multi-input builder must then check all views as
+                        // potentially owned, even on an initially empty prefix.
+                        let combines_rows = self.checked_index && f.types[dest.index()] == MirTy::HeapRef
+                            && kinds.len() >= 2 && kinds.iter().all(|k| matches!(k, Kind::Vector | Kind::Rows))
+                            && bodies.iter().find(|b| b.entry == Some(*target))?.mir.blocks.iter()
+                                .any(|b| b.insts.iter().any(|i| matches!(i, ArrayPush { .. })));
+                        if combines_rows {
+                            kinds.fill(Kind::Rows);
                         }
                         // A backedge may reveal a managed input only after the
                         // call. The Rows contract already forbids escaping or
@@ -7379,7 +7429,10 @@ impl<'a> Pool<'a> {
                 if result == Some(Kind::Vector) {
                     // Publishing a write does not detach an unchanged prefix.
                     // Preserve the source dependency even for conditional updates.
-                    if !rebuild || params.iter().filter(|&&k| k == Kind::Rows).count() != 1
+                    // Extra read-only inputs are safe when every return
+                    // depends solely on this writer. LocalRows::closed checks
+                    // the other inputs against all writes after alias closure.
+                    if !rebuild
                         || returned_views.is_empty() || returned_views.iter().any(|&v|
                             !origins.dependencies(v).is_some_and(|s| s == BTreeSet::from([*position]))) {
                         return None;
@@ -8195,6 +8248,7 @@ fn watch(types: &mut Vec<MirTy>, out: &mut Vec<MirInst>, v: ValueId) {
 struct LocalRows {
     inputs: BTreeSet<ValueId>,
     writes: BTreeSet<ValueId>,
+    merged: BTreeSet<ValueId>,
     managed: BTreeSet<ValueId>,
     escape: BTreeSet<ValueId>,
     edges: Vec<(ValueId, ValueId)>,

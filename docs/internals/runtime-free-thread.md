@@ -889,6 +889,20 @@ call, including through wrappers that add other empty defaults. The
 ordinary scalar enum layout supplies the tag and payload lanes for loop
 merges. Every incoming edge must agree on the layout.
 
+A vector selected at a branch or loop join may acquire a managed backing
+on a later iteration. Before taking a longer-lived element projection,
+pin the current backing through a private view. A retained append copies
+the string before it can replace that backing. In a multi-input builder
+only one prefix may be writable. Every return must trace back to that
+prefix and all other inputs must remain read-only through alias analysis.
+The compiler also accepts a scalarized text array with a single adjacent
+checked index. Only the selected text is copied into a cleanup watch.
+
+The checkout gate compares these cases against hosted execution using
+Spool's pin and trust flags and its native library search. It also checks
+that partial construction and failed writes leave no live allocations.
+These module checks do not establish full executable or download support.
+
 ### Scheduler integration boundary
 
 Test the separate scheduler changes in a disposable checkout. Apply its
