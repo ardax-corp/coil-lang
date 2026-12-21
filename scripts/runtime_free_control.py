@@ -52,6 +52,8 @@ def main(build, deps):
         for case in ("discard_error", "project_ok"):
             discard_error(base, build, deps, case)
         parity(base, build, deps, "defer_arith", b"cleanup inner\ncleanup outer\nresult 40021\n")
+        parity(base, build, deps, "defer_capture",
+               b"enter inner a\ncleanup inner a\nreturn a\ncleanup outer a\nresult 40021\n")
         for name, count in (("loop_error", 4), ("option_forward", 0),
                             ("parse_forward", 4), ("float_text", 8),
                             ("nested_update", 1), ("unit_bridge", 2)):
