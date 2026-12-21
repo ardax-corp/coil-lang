@@ -703,8 +703,10 @@ An indexed record can also pass through a helper that returns either a
 projection or no value. The caller reserves a destination for a single
 publication. A present value retains the store columns before the source
 frame releases them. Absence uses the null niche. The caller must match
-the option immediately. Unproved aliases and repeated publication remain
-unsupported.
+the option immediately. A non-optional projection can reuse its destination
+inside a loop when its only use is the next synchronous call. The call
+must return a scalar or independent owned text and cannot receive writable
+arguments. Unproved aliases and other repeated publications remain unsupported.
 
 The same parser gate checks empty aggregate returns and errors containing
 an integer and owned text. An empty vector field without a proved element

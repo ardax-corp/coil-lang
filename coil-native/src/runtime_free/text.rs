@@ -693,6 +693,7 @@ impl<'a> Pool<'a> {
             .map(|b| b.id)
             .collect();
         let mut checked_numbers = BTreeSet::new();
+        let mut short_loans = BTreeSet::new();
         let mut scalar_results = BTreeMap::new();
         let mut scalar_projections = BTreeMap::new();
         let mut text_returns = BTreeSet::new();
@@ -4334,7 +4335,10 @@ impl<'a> Pool<'a> {
                         let passes_record = kinds
                             .iter()
                             .any(|k| matches!(k, Kind::Record(_) | Kind::Exclusive(_)));
+                        let short_loan=args.iter().any(|a|short_loans.remove(a));
+                        if short_loan && !kinds.iter().all(|kind| matches!(kind,Kind::Record(_)|Kind::Text|Kind::TextLen(_)|Kind::Word)){return None;}
                         let returned = self.function(*target, kinds, facts, bodies)?;
+                        if short_loan && !matches!(returned,Kind::Word | Kind::Owned | Kind::TextResult){return None;}
                         if pending_options.remove(dest) && !matches!(returned,Kind::Tagged|Kind::OwnedTagged){return None;}
                         if returned==Kind::ScalarPair {
                             pending_pairs.remove(&(*dest,(*dest_hi)?));
@@ -4353,7 +4357,7 @@ impl<'a> Pool<'a> {
                                 local.managed.insert(a);
                             }
                         }
-                        if passes_record && !matches!(returned, Kind::Indexed{..} | Kind::Structured(_) | Kind::Word | Kind::Owned|Kind::Child|Kind::ExitCode) {
+                        if passes_record && !short_loan && !matches!(returned, Kind::Indexed{..} | Kind::Structured(_) | Kind::Word | Kind::Owned|Kind::Child|Kind::ExitCode) {
                             return None;
                         }
                         self.failure = format!(
@@ -4766,7 +4770,15 @@ impl<'a> Pool<'a> {
                             }
                         }
                         if let Kind::Indexed{key,optional}=returned {
-                            if backedges.iter().any(|edge| edge.contains(&bid)){return None}
+                            if backedges.iter().any(|edge| edge.contains(&bid)){
+                                // A reusable destination may only lend the record to
+                                // the very next synchronous call. Its result must
+                                // carry no borrow and no writable arguments can
+                                // preserve a reference across the backedge.
+                                if optional || uses[dest.index()]!=1 ||
+                                    !matches!(rest.first(),Some(Call{args,..}) if args.contains(dest)){return None}
+                                short_loans.insert(*dest);
+                            }
                             let ptr=snapshot::reserve(self,key,&mut f.types,out,&mut views)?;
                             let Call{args,..}=&mut call else{return None};
                             args.push(ptr);
@@ -5596,7 +5608,7 @@ impl<'a> Pool<'a> {
             return None;
         }
         self.failure = format!("{}: escaping or incomplete pair", f.name);
-        if !scalar_projections.is_empty() {
+        if !short_loans.is_empty() || !scalar_projections.is_empty() {
             return None;
         }
         if !option_reads.is_empty() || !published.is_empty() {

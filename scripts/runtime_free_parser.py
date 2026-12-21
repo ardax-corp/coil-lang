@@ -128,6 +128,7 @@ def check_returned_values(base, build, deps):
         ("propagate", 87, ("--root", deps / "toml/src")),
         ("lookup", 211, ("--root", deps / "toml/src")),
         ("key", 82, ("--root", deps / "toml/src")),
+        ("loan", 115, ("--root", deps / "toml/src")),
         ("option", 106, ("--root", deps / "toml/src")),
         ("branch", 4, ()),
         ("zero", 2, ()),
@@ -149,7 +150,7 @@ def check_returned_values(base, build, deps):
     ):
         src = base / (name + ".coil")
         src.write_bytes(Path(f"tests/runtime_free_parser/{name}.coil.in").read_bytes())
-        if name in ("propagate", "lookup", "option", "key"):
+        if name in ("propagate", "lookup", "option", "key", "loan"):
             decoder = (base / "forward.coil").read_text().split("// TEST", 1)[0]
             src.write_text(decoder + src.read_text())
         check_allocations(base, build, deps, src, count, extra=extra)
