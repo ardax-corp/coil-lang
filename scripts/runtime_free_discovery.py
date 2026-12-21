@@ -6,6 +6,7 @@ DEPS contains pinned git checkouts. The child build uses hosted Spool and sh.
 import hashlib
 import json
 import os
+import pty
 from pathlib import Path
 import subprocess
 import sys
@@ -58,6 +59,7 @@ def gate(base, build, spool, deps, hosted):
     common = [cli, "package", *roots, "--no-build-cache", "--allow-env", "--allow-exit",
               "--allow-read", "--allow-exec", "--allow-write", "--allow-dload", "tls",
               "--dload-trusted", "tls", "--allow-net", src]
+    check_capture(base, build, common, src)
     for strict in (False, True):
         launcher = base / ("strict" if strict else "normal")
         archive = base / "missing.a" if strict else build / "libcoil.a"
@@ -66,6 +68,35 @@ def gate(base, build, spool, deps, hosted):
         if strict:
             audit(launcher, threaded=False)
         exercise(launcher, cli, hosted, deps / "stdlib", base / (launcher.name + " tree π"))
+
+
+def check_capture(base, build, command, entry):
+    source = base / "shell.coil"
+    source.write_bytes(Path("tests/runtime_free_shell.coil.in").read_bytes())
+    home = base / "capture home π"
+    home.mkdir()
+    for strict in (False, True):
+        app = base / ("shell-strict" if strict else "shell-host")
+        archive = base / "missing.a" if strict else build / "libcoil.a"
+        args = [source if arg == entry else arg for arg in command]
+        subprocess.run([*args, *(["--runtime-free"] if strict else []), "-o", app],
+                       env=dict(os.environ, COIL_RT_LIB=str(archive)), check=True)
+        if strict:
+            audit(app, threaded=False)
+        for path, tty, progress, expected in [
+            ("/usr/bin", False, "1", 0), ("/usr/bin", True, "1", 7),
+            ("/usr/bin", True, "0", 0), (str(home / "absent"), False, "1", 3)
+        ]:
+            master, slave = pty.openpty()
+            try:
+                result = subprocess.run([app], cwd=home, timeout=10,
+                                        env=dict(HOME=str(home), PATH=path, SPOOL_PROGRESS=progress),
+                                        stdout=subprocess.PIPE, stderr=slave if tty else subprocess.PIPE)
+                assert result.returncode == expected and not result.stdout and not result.stderr, result
+                assert not any(p.is_file() for p in home.rglob("*"))
+            finally:
+                os.close(slave)
+                os.close(master)
 
 
 def check_store(base, build, deps):

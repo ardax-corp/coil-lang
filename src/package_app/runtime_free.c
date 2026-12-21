@@ -4,6 +4,8 @@
 #include <string.h>
 #if defined(RF_GNU) && defined(__linux__) && defined(__GLIBC__) && defined(__x86_64__)
 #include <pthread.h>
+#include <unistd.h>
+int64_t rf_is_tty(int64_t stream) { return isatty((int)stream) == 1; }
 #elif defined(__APPLE__) && ((defined(RF_ARM) && defined(__aarch64__)) || (defined(RF_INTEL) && defined(__x86_64__)))
 #include <pthread.h>
 #elif defined(RF_WIN) && defined(__MINGW64__) && defined(__x86_64__)
@@ -17,6 +19,23 @@
 
 #ifdef RF_WALL_TIME
 #include <time.h>
+// Like machine::clock::mono_nanos, share a process-relative origin
+// established by the first call, even with multiple native workers.
+static pthread_once_t origin_once = PTHREAD_ONCE_INIT;
+static struct timespec origin;
+static void init_origin(void) {
+    if (clock_gettime(CLOCK_MONOTONIC, &origin) != 0) abort();
+}
+int64_t rf_mono_nanos(void) {
+    struct timespec now;
+    if (pthread_once(&origin_once, init_origin) != 0 ||
+        clock_gettime(CLOCK_MONOTONIC, &now) != 0) abort();
+    __int128 ns = ((__int128)now.tv_sec - origin.tv_sec) * 1000000000
+                  + now.tv_nsec - origin.tv_nsec;
+    if (ns < 0) return 0;
+    return ns > INT64_MAX ? INT64_MAX : (int64_t)ns;
+}
+
 // Match machine::clock::wall_nanos, including saturation of the
 // absolute duration before applying its sign for pre-epoch times.
 int64_t rf_wall_nanos(void) {

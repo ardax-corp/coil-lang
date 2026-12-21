@@ -4,6 +4,7 @@ use super::*;
 use common::tag;
 
 enum Lane {
+    ZeroAggregate,
     Number(ValueId),
     Text(ValueId),
     Empty,
@@ -85,6 +86,22 @@ impl Loans {
         }
         self.records.insert(dest, Image(image));
         Some(())
+    }
+    pub(super) fn initialized(
+        &mut self,
+        v: ValueId,
+        header: Vec<Option<i64>>,
+        types: &mut Vec<MirTy>,
+        out: &mut Vec<MirInst>,
+    ) {
+        let lanes = header
+            .into_iter()
+            .map(|n| match n {
+                Some(n) => Lane::Number(constant(types, out, n)),
+                None => Lane::ZeroAggregate,
+            })
+            .collect();
+        self.records.insert(v, Image(lanes));
     }
     pub(super) fn child(&mut self, src: ValueId, dest: ValueId) -> Option<()> {
         self.children.insert(dest, self.records.remove(&src)?);
@@ -193,6 +210,7 @@ impl Image {
                     *word = joined;
                     continue;
                 }
+                (tag::STRUCT | tag::ARRAY, Lane::ZeroAggregate) => continue,
                 (tag::INT | tag::UINT64, Lane::Number(v)) => v,
                 (tag::STRING, Lane::Text(v)) => v,
                 (tag::CONST_STRUCTS | tag::STRINGS, Lane::Empty) => zero,

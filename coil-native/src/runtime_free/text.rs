@@ -458,6 +458,24 @@ impl<'a> Pool<'a> {
         label: Option<Label>,
     ) -> Option<Kind> {
         let helper = label.is_some();
+        if helper && self.checked_index && f.ret_ty==Some(MirTy::HeapRef) {
+            // A pure identity on a newly packed variadic array returns
+            // the same allocation. Leave ownership at the original return.
+            for block in &mut f.blocks {
+                if let [..,Alloc{dest:raw,kind:MirAllocKind::Array,kinds:2,..},
+                    GcBarrier{object,dest:view,kind:MirGcKind::Safepoint},
+                    Call{dest,target,args,dest_hi:None,dest_more}]=block.insts.as_slice()
+                    && raw==object && args.as_slice()==[*view] && dest_more.is_empty() && returns(block,*dest)
+                    && let Some(callee)=bodies.iter().find(|w|w.entry==Some(*target)).map(|w|&w.mir)
+                    && let ([param],[body])=(callee.params.as_slice(),callee.blocks.as_slice())
+                    && body.insts.is_empty() && returns(body,*param) && callee.cleanup.is_none()
+                    && callee.ty(*param)==MirTy::HeapRef && callee.ret_ty==Some(MirTy::HeapRef)
+                {
+                    block.term=Some(Terminator::Return{lo:Some(*view),hi:None,more:vec![]});
+                    block.insts.pop();
+                }
+            }
+        }
         let keys = keyed::resolve(f, params)?;
         let row_algorithm = params.iter().any(|k| matches!(k,Kind::Key(_) | Kind::WorkRows))
             || params.contains(&Kind::Rows) && keyed::reserves(f,bodies);
@@ -627,6 +645,7 @@ impl<'a> Pool<'a> {
         }
         let native_output = (helper && self.checked_index && shape.is_none() && params.iter().all(|k| *k==Kind::Word))
             .then(||native_image::output(f,bodies,&self.startup.layouts)).flatten();
+        let mut mutations=BTreeMap::new();
         let mut native_projections=native_image::Projections::default();
         let rows_output = shape
             .filter(|s| matches!(s.form,structured::Form::Rows|structured::Form::Words))
@@ -790,6 +809,7 @@ impl<'a> Pool<'a> {
             })
             .collect();
         let mut forwards_text_result = false;
+        let mut forwards_tuple = false;
         let terminal_blocks: BTreeSet<_> = f
             .blocks
             .iter()
@@ -906,6 +926,12 @@ impl<'a> Pool<'a> {
                 _ => None,
             }).flatten().map(move |v| (*v, block.id))
         }).collect();
+        // A loop-local owner used only as a concatenation operand can
+        // stay in one frame slot until replacement. No phi or retained
+        // borrow can observe the old bytes after the next iteration.
+        let concat_inputs: BTreeSet<_> = f.blocks.iter().flat_map(|b| &b.insts)
+            .filter(|i| host(i,"string_concat"))
+            .flat_map(|i|i.operands()).collect();
         let mut returned_views = BTreeSet::new();
         let mut lane_ids = BTreeSet::new();
         let mut slices = BTreeSet::new();
@@ -2379,7 +2405,28 @@ impl<'a> Pool<'a> {
                     }
                 }
                 match i {
+                    Call{dest,target,args,dest_hi:None,dest_more}
+                        if self.checked_index && dest_more.is_empty()
+                        && f.types[dest.index()]==MirTy::HeapRef
+                        && let [src]=args.as_slice() && f.types[src.index()]==MirTy::I64
+                        && let Some((id,n))=bodies.iter().find(|w| w.entry==Some(*target))
+                            .and_then(|w|native_image::readback(self,&w.mir))=>{
+                        let z=constant(&mut f.types,out,0);
+                        let count=constant(&mut f.types,out,n);
+                        out.push(direct(*dest,"rf_record",&vec![z;(n as usize).div_ceil(8)]));
+                        out.push(direct(fresh(&mut f.types),"memcpy",&[*dest,*src,count]));
+                        native_projections.register(*dest,id,uses[dest.index()]);
+                    }
                     Call{dest,..} if native_output.is_some_and(|(v,_)|v==*dest)=>{}
+                    Call{dest,target,args,dest_hi:None,dest_more}
+                        if self.checked_index && args.is_empty() && dest_more.is_empty()
+                        && f.types[dest.index()]==MirTy::HeapRef
+                        && let Some((id,left))=native_image::mutation(rest,*dest,uses[dest.index()])=>{
+                        let ctor=&bodies.iter().find(|w|w.entry==Some(*target))?.mir;
+                        let header=native_image::factory(ctor,&self.startup.layouts,id,true)?;
+                        loans.initialized(*dest,header,&mut f.types,out);
+                        mutations.insert(*dest,(id,left));
+                    }
                     ProductLoad{dest,object,slot} if native_projections.has(object)=>{
                         native_projections.load(&self.startup.layouts,*object,*slot as usize,*dest,&mut f.types,out,
                             uses[dest.index()],&mut views,&mut scalars)?;
@@ -2828,11 +2875,18 @@ impl<'a> Pool<'a> {
                         });
                     }
                     HostInvoke{dest,dest_hi:None,layout:0,args,..}
-                        if self.linux_gnu_x64 && host(i,"clock_wall_nanos") && args.is_empty()
+                        if self.linux_gnu_x64 && self.sync_output && host(i,"tty_is_tty")
+                        && matches!(args.as_slice(),[stream] if streams.contains(stream))
+                        && f.types[dest.index()]==MirTy::Bool =>{
+                        out.push(direct(*dest,"rf_is_tty",args));
+                    }
+                    HostInvoke{dest,dest_hi:None,layout:0,args,..}
+                        if self.linux_gnu_x64 && (host(i,"clock_wall_nanos") || host(i,"clock_mono_nanos")) && args.is_empty()
                         && f.types[dest.index()]==MirTy::I64 =>{
                         self.wall_time=true;
                         let zero=constant(&mut f.types,out,0);
-                        out.push(direct_with_word(*dest,"rf_wall_nanos",&[],zero));
+                        let clock=if host(i,"clock_mono_nanos") {"rf_mono_nanos"} else {"rf_wall_nanos"};
+                        out.push(direct_with_word(*dest,clock,&[],zero));
                     }
                     HostInvoke{dest,dest_hi:None,layout:2,args,..} if host(i,"fs_list_dir")=>{
                         let [path]=args.as_slice() else{return None};
@@ -3227,12 +3281,17 @@ impl<'a> Pool<'a> {
                         body=tail;
                         continue;
                     }
-                    // A fixed integer literal uses the same owned word backing
-                    // as a dynamically appended vector. Start from an empty
-                    // view on every execution, including loop backedges.
-                    Alloc{dest,kind:MirAllocKind::Array,elems,kinds:1}
-                        if self.checked_index && elems.len()>1
-                           && elems.iter().all(|v|constants.contains_key(v) && f.types[v.index()]==MirTy::I64) => {
+                    // Literal text and integer vectors both own just the
+                    // backing. Text must come from static storage and is
+                    // transferred directly into the caller's result view.
+                    Alloc{dest,kind:MirAllocKind::Array,elems,kinds}
+                        if self.checked_index && (
+                            (*kinds==1 && elems.len()>1
+                             && elems.iter().all(|v|constants.contains_key(v) && f.types[v.index()]==MirTy::I64))
+                            || (*kinds==2 && helper && !elems.is_empty()
+                                && elems.iter().all(|v| old.iter().any(|i|matches!(i,String{dest,..} if dest==v)))
+                                && matches!(rest,[GcBarrier{dest:a,..}]
+                                    if matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:None,more}) if v==a && more.is_empty()))))=>{
                         let [GcBarrier{object,dest:a,kind:MirGcKind::Safepoint},tail @ ..]=rest else{return None};
                         if object!=dest || uses[dest.index()]!=1 || !owned.is_empty(){return None;}
                         let slot=views.slot(&mut f.types);
@@ -3244,7 +3303,7 @@ impl<'a> Pool<'a> {
                             view=next;
                         }
                         out.push(cleanup::copy(*a,view));
-                        scalars.insert(*a);
+                        if *kinds==1 {scalars.insert(*a);}else{arrays.insert(*a);}
                         body=tail;
                         continue;
                     }
@@ -4433,6 +4492,12 @@ impl<'a> Pool<'a> {
                                     cells.insert(*v, if ty == tag::UINT32 { 4 } else { 8 });
                                 }
                                 (tag::STRUCT_MUT,id) if native_output==Some((*v,id))=>{}
+                                (tag::STRUCT_MUT,id) if mutations.contains_key(v)=>{
+                                    let (expected,left)=mutations.remove(v)?;
+                                    if expected!=id{return None}
+                                    loans.pack(*v,&self.startup.layouts,sig.struct_layout(id)?,&mut f.types,out)?;
+                                    native_projections.register(*v,id,left);
+                                }
                                 (tag::STRUCT_REF, id) if loans.contains(v) && sig.ret!=tag::STRING=>{
                                     loans.pack(*v,&self.startup.layouts,sig.struct_layout(id)?,&mut f.types,out)?;
                                 }
@@ -5165,7 +5230,7 @@ impl<'a> Pool<'a> {
                         // vectors are checked as immutable and the result proves
                         // that it owns the copies. Normalize empty and backed
                         // vector arguments before consulting the function cache.
-                        let row_call = self.checked_index && f.types[dest.index()]==MirTy::HeapRef
+                        let row_call = self.checked_index && matches!(f.types[dest.index()], MirTy::HeapRef | MirTy::NicheRes)
                             && kinds.contains(&Kind::Text)
                             && kinds.iter().any(|k| matches!(k,Kind::Vector|Kind::Rows))
                             && kinds.iter().all(|k| matches!(k,Kind::Vector|Kind::Rows|Kind::Text));
@@ -5206,10 +5271,13 @@ impl<'a> Pool<'a> {
                                 local.escape.insert(*a);
                             }
                         }
+                        let row_result = self.checked_index && dest_hi.is_some()
+                            && kinds.contains(&Kind::Rows)
+                            && kinds.iter().all(|k|matches!(k,Kind::Rows|Kind::Text|Kind::Word));
                         // A temporary argument cannot be retained by a caller-visible vector.
                         if !consumed.is_empty()
                             && (text_pair
-                                || !row_call && kinds.iter().any(|k| matches!(k, Kind::Vector | Kind::Rows)))
+                                || !row_result && !row_call && kinds.iter().any(|k| matches!(k, Kind::Vector | Kind::Rows)))
                         {
                             return None;
                         }
@@ -5262,9 +5330,7 @@ impl<'a> Pool<'a> {
                         let has_slice = args.iter().any(|v| slices.contains(v));
                         // Rows inputs cannot be written through aliases (LocalRows::closed).
                         // Require an owned diagnostic or a scalar on the way back.
-                        let row_status=has_slice && !row_call && kinds.contains(&Kind::Rows)
-                            && kinds.iter().all(|k|matches!(k,Kind::Rows|Kind::Text|Kind::Word))
-                            && dest_hi.is_some();
+                        let row_status=(has_slice || !consumed.is_empty()) && !row_call && row_result;
                         if has_slice && !row_status && !row_call && kinds.iter().any(|k| matches!(k, Kind::Vector | Kind::Rows))
                         {
                             // Allow read-only searches. Neither a store nor another
@@ -5329,7 +5395,7 @@ impl<'a> Pool<'a> {
                         }
                         let returned = self.function(*target, kinds, facts, bodies)?;
                         if row_status && !matches!(returned,Kind::OwnedTagged|Kind::ScalarPair) {return None}
-                        if row_call && (has_slice || !consumed.is_empty()) && !matches!(returned,Kind::Owned|Kind::IndependentRows) {
+                        if row_call && (has_slice || !consumed.is_empty()) && !matches!(returned,Kind::Owned|Kind::IndependentRows|Kind::ScalarTextResult) {
                             return None;
                         }
                         if borrows_records && !matches!(returned,Kind::IndependentRows|Kind::Word|Kind::Owned){return None;}
@@ -5661,7 +5727,7 @@ impl<'a> Pool<'a> {
                             }
                             // An immediate return of both arms transfers the
                             // same owner and tag. No unpack or second drop.
-                            Kind::TextResult | Kind::VectorResult
+                            Kind::TextResult | Kind::VectorResult | Kind::ScalarTextResult | Kind::TwoTextResult
                                 if niche_result
                                     && consumed.is_empty()
                                     && rest.is_empty()
@@ -5673,6 +5739,12 @@ impl<'a> Pool<'a> {
                                 if returned==Kind::VectorResult {
                                     ok_returns.insert(*dest);
                                     views.forwarded.insert(*dest);
+                                } else if matches!(returned,Kind::ScalarTextResult | Kind::TwoTextResult) {
+                                    let pair = returned == Kind::TwoTextResult;
+                                    if dest_hi.is_some() || first_is_text.replace(pair).is_some_and(|old| old!=pair) {return None}
+                                    text_returns.insert(*dest);
+                                    scalar_results.insert(*dest,fresh(&mut f.types));
+                                    forwards_tuple=true;
                                 } else {
                                     text_returns.insert(*dest);
                                     forwards_text_result = true;
@@ -5828,7 +5900,7 @@ impl<'a> Pool<'a> {
                             };
                             args.extend(slots);
                         }
-                        if let Some(word)=scalar_projections.get(dest){let Call{dest_hi,..}=&mut call else{return None};*dest_hi=Some(*word);}
+                        if let Some(word)=scalar_projections.get(dest).or_else(||scalar_results.get(dest)){let Call{dest_hi,..}=&mut call else{return None};*dest_hi=Some(*word);}
                         if let Call{args,..}=&mut call{
                             for (pos,fields) in inline_args{
                                 args[pos]=fields[0];
@@ -6135,6 +6207,7 @@ impl<'a> Pool<'a> {
                             // Borrow the selected helper result at the phi,
                             // under the existing loop and snapshot checks.
                             || (self.checked_index && !text_pair && merged_text.contains(dest))
+                            || (self.checked_index && !text_pair && uses[dest.index()]==1 && concat_inputs.contains(dest))
                             || (disposing && direct_returns.values().any(|v| v == dest))
                             || uses[dest.index()] > 1)
                             && returned == Kind::Owned
@@ -6231,6 +6304,7 @@ impl<'a> Pool<'a> {
                             {
                                 error_watches.insert(*dest, slot);
                             }
+                            copyable_text.insert(*dest);
                             // The watch owns the concatenation through any
                             // conditional probes. A direct return of that SSA
                             // value moves the owner, leaving other exits armed.
@@ -6825,7 +6899,7 @@ impl<'a> Pool<'a> {
         if owners.values().any(|(_, n)| *n != 0) {
             return None;
         }
-        if !native_projections.complete(){return None}
+        if !mutations.is_empty() || !native_projections.complete(){return None}
         if !pair_rows.validate(&uses) {
             self.failure=format!("{}: incompatible pair vector use",f.name);
             return None
@@ -6902,7 +6976,7 @@ impl<'a> Pool<'a> {
             f.ret_ty = Some(MirTy::I64);
         } else if niche_result {
             if ok_returns.is_empty() == text_returns.is_empty()
-                || (err_returns.is_empty() && !forwards_text_result && views.forwarded.is_empty())
+                || (err_returns.is_empty() && !forwards_tuple && !forwards_text_result && views.forwarded.is_empty())
             {
                 return None;
             }
