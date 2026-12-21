@@ -1,0 +1,75 @@
+use tests::assert;
+use target;
+use simd::{F64x4, F64x8, I64x2, I64x4, I64x8, add4, sub4, mul4, div4, add8, sub8, mul8, div8, iadd2, isub2, imul2, iand2, ior2, ixor2, iadd4, isub4, imul4, iadd8, isub8, imul8, iand8, ior8, ixor8, splat32};
+
+comptime if target::arch() == "x86_64" {
+    use simd::mm256_add_pd;
+    use simd::mm256_add_epi64;
+    use simd::mm512_mullo_epi64;
+    use simd::mm512_div_pd;
+    use simd::mm_set1_epi32;
+} else if target::arch() == "aarch64" {
+    use simd::vaddq_s64;
+    use simd::veorq_s64;
+}
+
+const MAX = 9223372036854775807;
+
+const MIN = 0 - 9223372036854775807 - 1;
+
+test("integer pairs wrap independently and preserve signed bits") {
+    let a: I64x2 = (black_box(MAX), MIN);
+    assert!(iadd2(a, (1, -1)) == (MIN, MAX));
+    assert!(isub2(a, (-1, 1)) == (MIN, MAX));
+    assert!(imul2(a, (2, -1)) == (-2, MIN));
+    assert!(iand2(a, (7, -1)) == (7, MIN));
+    assert!(ior2(a, (MIN, 1)) == (-1, MIN + 1));
+    assert!(ixor2(a, (-1, MAX)) == (MIN, -1));
+    comptime if target::arch() == "aarch64" {
+        assert!(vaddq_s64(a, (1, -1)) == (MIN, MAX));
+        assert!(veorq_s64(a, (-1, MAX)) == (MIN, -1));
+    }
+}
+
+test("broadcast copies the low 32 bits to all four packed lanes") {
+    assert!(splat32(black_box(4294967297)) == (4294967297, 4294967297));
+    assert!(splat32(black_box(-1)) == (-1, -1));
+    assert!(splat32(black_box(4294967296)) == (0, 0));
+    comptime if target::arch() == "x86_64" {
+        assert!(mm_set1_epi32(black_box(2)) == (8589934594, 8589934594));
+    }
+}
+
+test("wide integer arithmetic keeps lane order across pair boundaries") {
+    let a: I64x4 = (black_box(1), -2, 3, 4);
+    let b: I64x4 = (4, 3, 2, 1);
+    assert!(iadd4(a, b) == (5, 1, 5, 5));
+    assert!(isub4(a, b) == (-3, -5, 1, 3));
+    assert!(imul4(a, b) == (4, -6, 6, 4));
+    let x: I64x8 = (black_box(1), 2, 3, 4, 5, 6, 7, MAX);
+    let y: I64x8 = (8, 7, 6, 5, 4, 3, 2, 2);
+    assert!(imul8(x, y) == (8, 14, 18, 20, 20, 18, 14, -2));
+    assert!(isub8(iadd8(x, y), y) == x);
+    assert!(ixor8(ior8(x, y), iand8(x, y)) == ixor8(x, y));
+    comptime if target::arch() == "x86_64" {
+        assert!(mm256_add_epi64(a, b) == iadd4(a, b));
+        assert!(mm512_mullo_epi64(x, y) == imul8(x, y));
+    }
+}
+
+test("portable four and eight lane floats compose") {
+    let a: F64x4 = (black_box(1.0), 2.0, 3.0, 4.0);
+    let b: F64x4 = (2.0, 4.0, 6.0, 8.0);
+    assert!(add4(a, b) == (3.0, 6.0, 9.0, 12.0));
+    assert!(sub4(b, a) == a);
+    assert!(div4(mul4(a, b), b) == a);
+    let x: F64x8 = (black_box(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0);
+    let y: F64x8 = (8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0);
+    assert!(sub8(add8(x, y), x) == y);
+    assert!(mul8(x, y) == (8.0, 14.0, 18.0, 20.0, 20.0, 18.0, 14.0, 8.0));
+    assert!(div8(mul8(x, y), y) == x);
+    comptime if target::arch() == "x86_64" {
+        assert!(mm256_add_pd(a, b) == add4(a, b));
+        assert!(mm512_div_pd(x, y) == div8(x, y));
+    }
+}

@@ -42,6 +42,65 @@ probe. Run [the example](../../examples/simd.coil) with
 `coil --root ../coil-stdlib/src examples/simd.coil` to compare portable and
 target-specific code.
 
+### Wider vectors and integer lanes
+
+A fixed-width value is a flat tuple. The suffix on a portable operation
+gives its lane count. These operations preserve lane order.
+
+| Logical width | Float type | Integer type | Cranelift groups |
+| --- | --- | --- | --- |
+| 128 bits | `F64x2` | `I64x2` | 1 |
+| 256 bits | `F64x4` | `I64x4` | 2 |
+| 512 bits | `F64x8` | `I64x8` | 4 |
+
+For each width, append `2`, `4` or `8` to `add`, `sub`, `mul`, or `div`
+for floats. Integer `iadd`, `isub`, and `imul` with the same suffixes
+wrap each result modulo 2^64. The bitwise forms are `iand`, `ior` and
+`ixor`. Ordinary Coil `int` operators keep their overflow checks.
+
+```coil
+use simd::{I64x4, iadd4, imul4};
+
+fn double_product(I64x4 a, I64x4 b) -> I64x4 {
+    return imul4(iadd4(a, a), b);
+}
+```
+
+[The wide example](../../examples/simd_wide.coil) also shows how to select
+platform spellings with `comptime if`. On x86-64, use `mm_`, `mm256_`, or
+`mm512_` with the conventional operation suffix. For example,
+`mm256_add_pd` takes two `F64x4` values and `mm512_mullo_epi64` takes two
+`I64x8` values. Integer bitwise names include the width, as in
+`mm256_xor_si256`. On AArch64 the integer pair operations include
+`vaddq_s64`, `vsubq_s64`, `vandq_s64`, `vorrq_s64`, and `veorq_s64`.
+
+`splat32(x)` (x86-64 `mm_set1_epi32`) copies the low 32 bits of `x` into
+four packed 32-bit lanes. The result is an `I64x2` containing two copies
+per word. For example, `splat32(1)` returns `(4294967297, 4294967297)`.
+
+### Instruction selection
+
+Cranelift 0.138's x64 arithmetic lowering uses 128-bit XMM registers.
+The width in a name describes the value. Wider operations split into
+independent groups and may require tuple packing at call boundaries.
+The current backend does not emit YMM or ZMM arithmetic for these calls.
+
+`coil package --target-cpu` controls the available instructions. Only run
+the resulting binary on a compatible CPU. The JIT uses the host CPU.
+On x86-64 the following operations illustrate the available encodings.
+
+| CPU feature | Operation | Example instruction |
+| --- | --- | --- |
+| AVX | `add2` | `vaddpd` |
+| AVX2 | `splat32` | `vpbroadcastd` |
+| AVX-512DQ and VL | `imul2` | `vpmullq` |
+
+After building the release compiler, run
+`python3 scripts/check_simd_codegen.py` with an x86-64-capable `objdump`
+on PATH. It compiles the same Coil program for `x86-64`, `sandybridge`,
+`x86-64-v3`, and `x86-64-v4` and checks instruction selection without
+executing the generated objects. Use `--objdump` to select a cross tool.
+
 ### Lowering
 
 The embedded [simd module](../../compiler/src/prelude/simd.coil) implements
@@ -50,17 +109,20 @@ both APIs in Coil. The pair functions keep a separate MIR body with
 The MIR interpreter and wasm can run these expressions as written.
 
 The native backend recognizes a single-block function taking four
-unboxed doubles and returning exactly `(a0 op b0, a1 op b1)`. The two
-operations and their operand order must match. This also applies to
-equivalent user-defined functions. Cranelift builds two `f64x2` operands,
+unboxed 64-bit floats or integers and returning exactly
+`(a0 op b0, a1 op b1)`. The two operations and their operand order must
+match. This also applies to
+equivalent user-defined functions. Cranelift builds two `f64x2` or `i64x2` operands,
 performs one packed operation and extracts both results into the normal
 two-word ABI. Direct calls with unboxed arguments can emit the operation
 at the call site. Other shapes retain normal Coil lowering. Constant
 folding may eliminate the work entirely.
 
-The explicit API needs no host calls for SIMD and introduces no runtime
-vector type. The Rust kernels below serve existing compiler and runtime
-paths independently of this module.
+The interpreter uses the existing scalar `prelude::num` wrapping
+primitives. Native code lowers these primitives directly and uses
+`i32x4.splat` for the packed broadcast. This API introduces no new
+runtime calls or vector type. The Rust kernels below serve existing
+compiler and runtime paths independently of this module.
 
 ## Why a workspace crate
 
