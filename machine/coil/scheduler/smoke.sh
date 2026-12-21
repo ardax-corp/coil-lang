@@ -106,6 +106,29 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -DTRACK_SHARED -c "$src/probe_alloc.c" -o 
 COIL_EXPERIMENTAL_SCOPES=1 package scope_shared "${provider[@]}" --link-arg="$tmp/shared_alloc.o" \
     --link-arg=-Wl,--wrap=context_new,--wrap=mmap,--wrap=calloc,--wrap=free
 cmp "$src/scope_shared.expected" scope_shared.out
+# Cancel a shared-capture child before its first dispatch; the record keeps its value.
+cc -std=c11 -O2 -Wall -Wextra -Werror -DTRACK_SHARED_CANCEL -c "$src/probe_alloc.c" -o shared_cancel_alloc.o
+COIL_EXPERIMENTAL_SCOPES=1 package scope_shared_cancel "${provider[@]}" --link-arg="$tmp/shared_cancel_alloc.o" \
+    --link-arg=-Wl,--wrap=context_new,--wrap=mmap,--wrap=calloc,--wrap=free
+cmp "$src/scope_shared_cancel.expected" scope_shared_cancel.out
+for seed in $(seq 1 50); do
+    env -i MALLOC_PERTURB_="$seed" ./scope_shared > scope_shared.out
+    cmp "$src/scope_shared.expected" scope_shared.out
+    env -i MALLOC_PERTURB_="$seed" ./scope_shared_cancel > scope_shared_cancel.out
+    cmp "$src/scope_shared_cancel.expected" scope_shared_cancel.out
+done
+# A failed spawn of a shared-capture child releases its own descriptor and
+# packet, takes no record ownership and stops at the fatal launch exit.
+cc -std=c11 -O2 -Wall -Wextra -Werror -DTRACK_SHARED_FAIL -c "$src/probe_alloc.c" -o shared_fail_alloc.o
+cp "$src/scope_shared_cancel.coil.in" scope_shared_fail.coil
+COIL_EXPERIMENTAL_SCOPES=1 "$coil" package --runtime-free --no-build-cache --strip-symbols none \
+    --root "$src" --allow-exit --allow-write --fold-calls off "${provider[@]}" \
+    --link-arg="$tmp/shared_fail_alloc.o" \
+    --link-arg=-Wl,--wrap=context_new,--wrap=mmap,--wrap=calloc,--wrap=free \
+    scope_shared_fail.coil -o scope_shared_fail
+status=0
+timeout 10 env -i ./scope_shared_fail > scope_shared_fail.out || status=$?
+[[ $status == 83 && ! -s scope_shared_fail.out ]]
 # The failing sibling owns the first error until the scope drains its subtree.
 cc -std=c11 -O2 -Wall -Wextra -Werror -DTRACK_FAILURE -c "$src/probe_alloc.c" -o failure_alloc.o
 COIL_EXPERIMENTAL_SCOPES=1 package scope_failure "${provider[@]}" --link-arg="$tmp/failure_alloc.o" \

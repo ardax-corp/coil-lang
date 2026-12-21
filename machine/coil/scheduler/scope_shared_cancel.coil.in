@@ -1,0 +1,44 @@
+use task::{scope, Scope, TaskError};
+use env::exit;
+use io::{write, stdout};
+use string::to_bytes;
+
+shared class Progress {
+    pub bytes: int,
+    pub attempts: int,
+}
+
+// A child that captures a shared record and is cancelled before its first
+// dispatch never runs its body: the record keeps its value, the scope still
+// drains, and every provider allocation is released.
+fn main() {
+    let state = new Progress(5, 0);
+    let r = scope(fn (Scope s) use (state) {
+        let early = s.spawn(fn () use (state) {
+            state.bytes = state.bytes + 100;
+            state.attempts = state.attempts + 1;
+            return 1;
+        });
+        early.cancel();
+        let cancelled = match early.join() {
+            Result::Err(TaskError::Cancelled) => 1,
+            default => 0,
+        };
+        if cancelled != 1 || state.bytes != 5 || state.attempts != 0 {
+            exit(41);
+        }
+        let later = s.spawn(fn () use (state) {
+            state.attempts = state.attempts + 1;
+            return state.bytes;
+        });
+        let seen = later.join().unwrap_or(0);
+        if seen != 5 {
+            exit(42);
+        }
+        return state.attempts;
+    });
+    if r.unwrap_or(0) != 1 || state.bytes != 5 || state.attempts != 1 {
+        exit(43);
+    }
+    let _ = write(stdout(), to_bytes("cancelled before dispatch"));
+}
