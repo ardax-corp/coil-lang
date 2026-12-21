@@ -1,0 +1,16 @@
+use hooks::include_gate_lock;
+use env::{args, exit};
+use io::{stdout, write};
+use string::to_bytes;
+fn main() {
+    let a = match args() { Result::Ok(v) => v, Result::Err(_) => Vec::new(), };
+    let i = 1;
+    while i < a.len() {
+        let s = a[i];
+        let (path, hash, first) = include_gate_lock(s != "-", "old", s, "new", "actual");
+        if first { let _ = write(stdout(), to_bytes("+")); }
+        if path == "old" { let _ = write(stdout(), to_bytes("o")); }
+        if hash.len() == 0 { let _ = write(stdout(), to_bytes("!")); }
+        i = i + 1;
+    }
+}

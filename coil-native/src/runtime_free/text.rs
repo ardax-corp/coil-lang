@@ -755,6 +755,8 @@ impl<'a> Pool<'a> {
         // for incoming words only after validating the exact success edge.
         let mut integer_edges = Vec::new();
         let mut uses = vec![0; f.types.len()];
+        let mut product_reads = vec![0usize; f.types.len()];
+        let mut product_loans = BTreeSet::new();
         let mut reads = vec![0usize; f.types.len()];
         let mut preds = vec![0; f.blocks.len()];
         for b in &f.blocks {
@@ -765,6 +767,11 @@ impl<'a> Pool<'a> {
             // A pinned indexed string may be read by another verified
             // helper or compared directly, never carried round a phi.
             for i in &b.insts {
+                if matches!(i, StrEq { strings: true, .. } | ArrayLen { .. } | Call { .. }) {
+                    for v in i.operands() {
+                        product_reads[v.index()] += 1;
+                    }
+                }
                 if matches!(i, StrEq { strings: true, .. } | Call { .. }) {
                     for v in i.operands() {
                         reads[v.index()] += 1;
@@ -5677,7 +5684,14 @@ impl<'a> Pool<'a> {
                             kinds[0] = Kind::Writer;
                             self.retry_output = true;
                         }
+                        let borrows_product = args.iter().any(|a| product_loans.contains(a));
+                        if borrows_product && !kinds.iter().all(|k| matches!(k, Kind::Word | Kind::Text)) {
+                            return None;
+                        }
                         let returned = self.function(*target, kinds, facts, bodies)?;
+                        if borrows_product && !matches!(returned, Kind::Word | Kind::Owned | Kind::OwnedTagged | Kind::TextResult) {
+                            return None;
+                        }
                         self.failure = format!("{caller}: cannot forward {returned:?} (temporary={}, slice={has_slice}, rows={row_call})", !consumed.is_empty());
                         if row_status && !matches!(returned,Kind::OwnedTagged|Kind::ScalarPair) {return None}
                         let owns_added = matches!(returned, Kind::VectorResult | Kind::Rows) && self.row_appends.contains_key(&target.0);
@@ -6208,8 +6222,22 @@ impl<'a> Pool<'a> {
                         }
                         let mut call = i.clone();
                         if returned==Kind::TextProduct {
-                            if dest_hi.is_some() || f.types[dest.index()]!=MirTy::HeapRef
-                                || backedges.iter().any(|e|e.contains(&bid)) {return None}
+                            if dest_hi.is_some() || f.types[dest.index()] != MirTy::HeapRef { return None; }
+                            // The caller slots are replaced at the next visit.
+                            // Require immediate projection and only synchronous
+                            // reads of the borrowed text. No phi or re-publication.
+                            if backedges.iter().any(|edge| edge.contains(&bid)) {
+                                let n = uses[dest.index()];
+                                if n == 0 { return None; }
+                                for inst in rest.get(..n)? {
+                                    let ProductLoad { object, slot, dest: v } = inst else { return None; };
+                                    if object != dest { return None; }
+                                    if *slot < 2 {
+                                        if uses[v.index()] != product_reads[v.index()] { return None; }
+                                        product_loans.insert(*v);
+                                    }
+                                }
+                            }
                             let Call{args,..}=&mut call else{return None};
                             let slots=if helper && rest.is_empty() && uses[dest.index()]==1
                                 && f.ret_ty==Some(MirTy::HeapRef) && f.ret_hi_ty.is_none()

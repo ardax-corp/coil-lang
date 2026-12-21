@@ -14,7 +14,7 @@ from runtime_free_discovery import HOST, PINS, REV, check
 from runtime_free_smoke import audit
 
 
-def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate, collect, tags, versions, revision, roundtrip):
+def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate, collect, tags, versions, revision, roundtrip, hooks):
     with tempfile.TemporaryDirectory(dir=base, prefix="checkout π ") as tmp:
         root = Path(tmp)
         env = dict(PATH="/usr/bin", HOME=tmp, XDG_CACHE_HOME=tmp, GIT_ALLOW_PROTOCOL="",
@@ -34,6 +34,7 @@ def exercise(base, integrity, links, constraints, canon, root_cons, pin, predica
             assert (result.returncode, result.stdout, result.stderr) == (status, output, b""), result
             assert marker.read_text() == "untouched"
 
+        run(hooks, *(["", "old", "-"] * 100), output=b"+o!" * 100)
         run(tags, "")
         run(tags, "bad", status=23, output=b"expected sha and ref")
         run(tags, "a refs/heads/x")
@@ -261,12 +262,12 @@ def gate(base, build, spool, deps, tls):
         roots.extend(["--root", deps / name / "src"])
     for mode in ("host", "strict"):
         apps = []
-        for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate", "collect", "tags", "versions", "revision", "roundtrip"):
+        for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate", "collect", "tags", "versions", "revision", "roundtrip", "hooks"):
             source = base / (case + ".coil")
             source.write_bytes(Path(f"tests/runtime_free_checkout_{case}.coil.in").read_bytes())
             app = base / f"{case}-{mode}"
             flags = ["--allow-env", "--allow-read", "--allow-write", "--allow-exit"]
-            if case in ("root", "constraints", "pin", "predicate", "collect", "tags", "versions", "revision", "roundtrip"):
+            if case in ("root", "constraints", "pin", "predicate", "collect", "tags", "versions", "revision", "roundtrip", "hooks"):
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls", "--dload-trusted", "tls"])
             if case == "integrity":
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls",
@@ -283,15 +284,30 @@ def gate(base, build, spool, deps, tls):
                 inputs = link_map.read_text()
                 assert all(name not in inputs for name in ("libcoil.a", "coil_rt_", "coil_native_run", ".rlib"))
                 print(case, "link map clean")
-                if case == "tags":
+                if case in ("tags", "hooks"):
                     # Test both text lanes, watched replacements and the failure
                     # arm. The adapter verifies that all owners have drained.
                     env = dict(os.environ, COIL_RT_LIB=str(archive),
                                CC_x86_64_unknown_linux_gnu=str(base / "product-cc"), RF_OBJCOPY="objcopy",
                                RF_HEADER=str(Path("tests/runtime_free_text_faults.h").resolve()))
-                    probe = base / "tags-probe"
+                    probe = base / f"{case}-probe"
                     subprocess.run([build / "coil", "package", *roots, *flags[:-1],
                                     "--no-build-cache", source, "-o", probe], env=env, check=True)
+                if case == "hooks":
+                    # Each visit allocates two result lanes, then writes a
+                    # marker. Only discarded write failures are recoverable.
+                    for n in range(11):
+                        r = subprocess.run([probe, "", "old", "-"], cwd=base, capture_output=True,
+                                           timeout=10, env=dict(RF_FAULT=str(n), RF_PARSE_CASE="1"))
+                        expected = b"+o!"
+                        code = 0
+                        if n in (3, 6, 9):
+                            expected = expected[:n//3-1] + expected[n//3:]
+                        elif 0 < n < 10:
+                            code, expected = 1, expected[:n//3]
+                        assert (r.returncode, r.stdout, r.stderr) == (code, expected, b""), (n, r)
+                    print("9 repeated product allocation failures passed")
+                if case == "tags":
                     for arg, count, status, expected in (
                         ("a\trefs/tags/vπ\nb refs/tags/vπ^{}\n", 45, 0, "vπ\tb\n".encode()),
                         ("bad", 6, 23, b"expected sha and ref"),

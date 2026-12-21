@@ -871,3 +871,30 @@ manifest and a path dependency. Full Spool additionally reaches scoped
 parallel downloads, socket readiness and other services. The synchronous
 spinner uses the existing POSIX shell. It cannot supply task scope or
 scheduler semantics. Unsupported calls reject the package before linking.
+
+### Row ownership and offline resolution
+
+The checkout gate also builds the pinned resolver, tag parser, version
+selector, Git checkout helper and lock serializers as ordinary programs.
+It tests fresh and cached file-only Git checkouts in disposable directories.
+It never enables a network transport. Each strict build supplies an absent
+runtime archive and checks the resulting imports and link map.
+
+A returned vector prefix can depend on another vector even when each
+new element is owned. The compiler traces each returned field through
+checked writes, helper calls and loop merges. A product requiring detached
+fields rejects input-dependent prefixes and unknown producers. An empty
+default can take a known read-only vector layout only at a single-use
+call, including through wrappers that add other empty defaults. The
+ordinary scalar enum layout supplies the tag and payload lanes for loop
+merges. Every incoming edge must agree on the layout.
+
+### Scheduler integration boundary
+
+Test the separate scheduler changes in a disposable checkout. Apply its
+typed entry and root exchange together, then its readiness patch. The
+entry must be included in capability analysis and lowered with the same
+checked native signature machinery as the main entry. Save and restore
+the view and text-watch chains as a pair at each stack switch. Merely
+linking a no-argument entry does not supply scoped captures, joins or
+readiness. The normal strict package rejects unavailable services.
