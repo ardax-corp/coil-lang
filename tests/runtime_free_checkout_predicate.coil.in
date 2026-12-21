@@ -1,0 +1,13 @@
+use resolve::{locked_ok, reqs_for, git_for};
+use env::{args, exit};
+fn main() {
+    let a = match args() { Result::Ok(v) => v, Result::Err(_) => Vec::new(), };
+    let cons: Vec<string> = Vec::new();
+    cons.push("dep\thttps://example.invalid/foo.git\t" + a[2] + "\tapp");
+    let url = git_for(cons, "dep");
+    let reqs = reqs_for(cons, "dep");
+    if locked_ok(a[1], url, reqs, a[3]) {
+        exit(0);
+    }
+    exit(23);
+}

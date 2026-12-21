@@ -14,7 +14,7 @@ from runtime_free_discovery import HOST, PINS, REV, check
 from runtime_free_smoke import audit
 
 
-def exercise(base, integrity, links, constraints, canon, root_cons, pin):
+def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate):
     with tempfile.TemporaryDirectory(dir=base, prefix="checkout π ") as tmp:
         root = Path(tmp)
         env = dict(PATH="/usr/bin", HOME=tmp, XDG_CACHE_HOME=tmp, GIT_ALLOW_PROTOCOL="",
@@ -81,6 +81,16 @@ content_hash = '{expected}'
         run(pin, "name π", "@v1", "@v2", status=23, output="diamond conflict for name π: ".encode())
         run(pin, "name π", "latest", "@" + revision, output=revision.encode())
 
+        # Both url and requirements come from resolver helpers. The
+        # predicate borrows them through a second checked call.
+        for tag, req, ref, status in (
+            ("v1.2.3", "^1.0.0", "", 0), ("v2.1.0", "^1.0.0", "", 23),
+            ("broken", "^1.0.0", "", 23), ("1.2.3", "bad", "", 23),
+            ("1.2.3", "@HEAD", "HEAD", 0),
+        ):
+            locked = f"dep\thttps://example.invalid/foo.git\t{tag}\t{rev}\t{tree}\t\t\t{ref}"
+            run(predicate, locked, req, ref, status=status)
+
         library = root / "lib d"
         library.mkdir()
         for count, conflict in ((0, False), (1, False), (12, False), (1, True)):
@@ -123,12 +133,12 @@ def gate(base, build, spool, deps, tls):
         roots.extend(["--root", deps / name / "src"])
     for mode in ("host", "strict"):
         apps = []
-        for case in ("integrity", "links", "constraints", "canon", "root", "pin"):
+        for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate"):
             source = base / (case + ".coil")
             source.write_bytes(Path(f"tests/runtime_free_checkout_{case}.coil.in").read_bytes())
             app = base / f"{case}-{mode}"
             flags = ["--allow-env", "--allow-read", "--allow-write", "--allow-exit"]
-            if case in ("root", "constraints", "pin"):
+            if case in ("root", "constraints", "pin", "predicate"):
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls", "--dload-trusted", "tls"])
             if case == "integrity":
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls",

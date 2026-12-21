@@ -950,6 +950,9 @@ impl<'a> Pool<'a> {
         // caller's temporary text. A forwarded prefix pins its backing but
         // must not store any of the separate borrowed string arguments.
         let mut owns_added_rows = true;
+        // Only whole, watched text results can be kept across an
+        // append. A projected field has a different source lifetime.
+        let mut watched_text = BTreeSet::new();
         let mut independent = rebuild || !params
             .iter()
             .any(|k| matches!(k, Kind::Vector | Kind::Rows));
@@ -2451,7 +2454,7 @@ impl<'a> Pool<'a> {
                         // iteration can invalidate the appended text.
                         HostInvoke { dest, args, dest_hi: None, .. }
                             if self.checked_index && host(i, "string_keep")
-                                && matches!(args.as_slice(), [v] if borrowed.contains(v))
+                                && matches!(args.as_slice(), [v] if borrowed.contains(v) && watched_text.contains(v))
                                 && uses[dest.index()] == 1
                                 && matches!(rest.first(), Some(ArrayPush { value, owned: None, .. }) if value == dest) => {
                             slices.insert(*dest);
@@ -5346,7 +5349,7 @@ impl<'a> Pool<'a> {
                         // vectors are checked as immutable and the result proves
                         // that it owns the copies. Normalize empty and backed
                         // vector arguments before consulting the function cache.
-                        let row_call = self.checked_index && matches!(f.types[dest.index()], MirTy::HeapRef | MirTy::NicheRes)
+                        let row_call = self.checked_index && matches!(f.types[dest.index()], MirTy::HeapRef | MirTy::NicheRes | MirTy::Bool)
                             && kinds.contains(&Kind::Text)
                             && kinds.iter().any(|k| matches!(k,Kind::Vector|Kind::Rows))
                             && kinds.iter().all(|k| matches!(k,Kind::Vector|Kind::Rows|Kind::Text|Kind::Word));
@@ -5530,11 +5533,11 @@ impl<'a> Pool<'a> {
                         let owns_added = returned == Kind::VectorResult && self.row_appends.contains_key(&target.0);
                         if !owns_added && args.iter().any(|a| local.managed.contains(a) && unique.contains(a)) { return None; }
                         // row_call normalized vectors to immutable Rows. A
-                        // TextResult cannot publish a writer and both lanes
+                        // predicate cannot publish a writer. TextResult lanes
                         // own their text. Pin the indexed argument below.
-                        let may_store = may_store && !(row_call && returned == Kind::TextResult);
+                        let may_store = may_store && !(row_call && matches!(returned, Kind::TextResult | Kind::Word));
                         if row_call && !owns_added && (has_slice || !consumed.is_empty())
-                            && !matches!(returned, Kind::Owned | Kind::IndependentRows | Kind::ScalarTextResult | Kind::TextResult) {
+                            && !matches!(returned, Kind::Owned | Kind::IndependentRows | Kind::ScalarTextResult | Kind::TextResult | Kind::Word) {
                             return None;
                         }
                         if borrows_records && !matches!(returned,Kind::IndependentRows|Kind::Word|Kind::Owned){return None;}
@@ -6391,6 +6394,7 @@ impl<'a> Pool<'a> {
                             && returned == Kind::Owned
                         {
                             if Some(*dest) != replacement {
+                                watched_text.insert(*dest);
                                 slices.insert(*dest);
                             }
                             if !owned.remove(dest) {
@@ -6482,6 +6486,7 @@ impl<'a> Pool<'a> {
                             {
                                 error_watches.insert(*dest, slot);
                             }
+                            watched_text.insert(*dest);
                             copyable_text.insert(*dest);
                             // The watch owns the concatenation through any
                             // conditional probes. A direct return of that SSA
