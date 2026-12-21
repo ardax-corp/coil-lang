@@ -21,6 +21,10 @@ string API nor the MIR archive or host native IDs.
   selects a shared copy. A long, valid slice of a shared value keeps its
   buffer with an offset and zero charge. A long slice of owned text starts
   a new shared buffer.
+- Owned and shared text both use the byte vector's storage. Shared text
+  reserves the existing atomic header at the front, then freezes the vector
+  with its actual capacity. Only the last owner reconstructs the allocation
+  for release. Readers only see validated UTF-8 in their immutable range.
 - A shared join asks the host to claim the tail using a checked atomic
   compare-and-exchange. A successful claim charges just the appended bytes.
   If the tail moved or space ran out, the machine consults the join row

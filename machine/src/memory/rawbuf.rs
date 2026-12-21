@@ -125,7 +125,7 @@ unsafe extern "C" fn provide(id: u64, a: u64, b: u64, arg: u64) -> u64 {
     0
 }
 
-const PREFIX: usize = 8;
+pub(super) const PREFIX: usize = 8;
 const SLAB_LIMIT: usize = 32 * 1024;
 const WITH_OWNER: usize = SLAB_LIMIT + PREFIX;
 

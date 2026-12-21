@@ -26,8 +26,6 @@ mod policy;
 use policy::{storage, Source, Storage};
 pub(crate) use policy::Retention;
 
-use std::alloc::{self, Layout};
-use allocator_api2::alloc::Allocator;
 use super::ByteAllocator;
 use std::ops::Deref;
 use std::ptr::NonNull;
@@ -65,41 +63,37 @@ unsafe impl Send for SharedBuf {}
 unsafe impl Sync for SharedBuf {}
 
 impl SharedBuf {
-    fn layout(cap: usize) -> Layout {
-        let size = cap.checked_add(mem::size_of::<Header>()).expect("string buffer size");
-        Layout::from_size_align(size, mem::align_of::<Header>())
-            .expect("string buffer layout")
-    }
+    // Keep the existing inline header and byte offsets for compiled views.
+    // Even a byte vector is aligned for the allocator's owner word.
+    const HEADER: usize = mem::size_of::<Header>();
 
     /// New buffer holding `parts` back to back, with room for `cap` bytes.
     fn with_parts(cap: usize, parts: &[&[u8]]) -> Self {
-        let used: usize = parts.iter().map(|p| p.len()).sum();
-        assert!(used <= cap, "string backing capacity");
-        // SAFETY: the layout has non-zero size (the header).
-        let Ok(raw) = ByteAllocator.allocate(Self::layout(cap)) else {
-            alloc::handle_alloc_error(Self::layout(cap));
-        };
-        let hdr = raw.cast::<Header>();
+        const { assert!(mem::align_of::<Header>() <= super::rawbuf::PREFIX) };
+        let size = cap.checked_add(Self::HEADER).expect("string buffer size");
+        let mut bytes = super::rawbuf::with_capacity::<u8>(size);
+        bytes.resize(Self::HEADER, 0);
+        for part in parts {
+            assert!(part.len() <= size - bytes.len(), "string backing capacity");
+            bytes.extend_from_slice(part);
+        }
+        // Freeze the vector. Only a successful tail claim may write into
+        // spare capacity now. Store the actual capacity for reconstruction.
+        let (ptr, len, capacity, _) = bytes.into_raw_parts_with_alloc();
+        let hdr = NonNull::new(ptr).expect("nonempty string header").cast::<Header>();
         #[cfg(feature = "string-audit")]
         // SAFETY: the header allocation is live and word-aligned.
-        unsafe { super::rawbuf::audit_string(hdr.as_ptr().cast(), "shared") };
+        unsafe { super::rawbuf::audit_string(ptr, "shared") };
+        // SAFETY: exclusively owned, aligned storage reserved above. The
+        // immutable text starts after the header, outside this write.
         unsafe {
             hdr.as_ptr().write(Header {
                 refs: AtomicUsize::new(1),
-                used: AtomicUsize::new(used),
-                cap,
+                used: AtomicUsize::new(len - Self::HEADER),
+                cap: capacity - Self::HEADER,
             });
         }
-        let buf = Self(hdr);
-        let mut at = buf.bytes_ptr();
-        for p in parts {
-            // SAFETY: `[0, used)` fits in `cap` and nobody else sees the buffer yet.
-            unsafe {
-                ptr::copy_nonoverlapping(p.as_ptr(), at, p.len());
-                at = at.add(p.len());
-            }
-        }
-        buf
+        Self(hdr)
     }
 
     fn header(&self) -> &Header {
@@ -151,8 +145,13 @@ impl Drop for SharedBuf {
         #[cfg(feature = "string-audit")]
         // SAFETY: this last handle still owns the word-aligned header.
         unsafe { super::rawbuf::audit_string(self.0.as_ptr().cast(), "release") };
-        // SAFETY: last handle; allocated with this layout in `with_parts`.
-        unsafe { ByteAllocator.deallocate(self.0.cast(), Self::layout(cap)) };
+        // SAFETY: the last handle owns the original byte vector's pointer
+        // and exact capacity. Neither header nor payload needs element drops.
+        unsafe {
+            drop(super::RawBuf::<u8>::from_raw_parts_in(
+                self.0.as_ptr().cast(), 0, Self::HEADER + cap, ByteAllocator,
+            ));
+        }
     }
 }
 
@@ -732,6 +731,21 @@ mod tests {
     }
 
     #[test]
+    fn owned_decode_transfers_the_vector_only_after_validation() {
+        let mut bytes = super::super::rawbuf::with_capacity(137);
+        bytes.extend_from_slice(L.as_bytes());
+        bytes.push(0xff);
+        let original = bytes.as_ptr();
+        let mut bytes = StrData::take_utf8(bytes).expect_err("invalid UTF-8");
+        assert_eq!(bytes.as_ptr(), original);
+        assert_eq!(bytes.pop(), Some(0xff));
+        assert_eq!(bytes.capacity(), 137);
+        let text = StrData::take_utf8(bytes).expect("valid UTF-8");
+        assert_eq!(text.as_str().as_ptr(), original);
+        assert_eq!(text.as_str(), L);
+    }
+
+    #[test]
     fn long_decoded_strings_are_sliceable() {
         let short = StrData::sliceable("v".repeat(SLICEABLE_MIN - 1));
         assert!(matches!(short, StrData::Owned(_)));
@@ -740,6 +754,8 @@ mod tests {
         assert_eq!(long.accounted_bytes(), SLICEABLE_MIN);
         let line = long.slice(100, 190).unwrap();
         assert_eq!(buf_of(&long), buf_of(&line));
+        drop(long);
+        assert_eq!(line.as_str(), "v".repeat(90));
         assert_eq!(line.accounted_bytes(), 0);
     }
 
