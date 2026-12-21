@@ -1084,7 +1084,7 @@ struct Plan {
     /// arity may differ from the body's MIR parameters.
     used_params: HashMap<usize, usize>,
     /// Pure two-lane arithmetic bodies, also lowered at their direct calls.
-    float_pairs: HashMap<usize, MirBinOp>,
+    pair_ops: HashMap<usize, PairOp>,
     /// Bodies that may be a type's `drop` (a call claims its finalizer).
     drops: HashSet<usize>,
     /// The blocks of each body that end in a tail call ([`tail_sites`]).
@@ -2063,7 +2063,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
         runtime_reach.extend(more);
     }
     let used_params = compile_used_params(bodies, ok.keys());
-    let float_pairs = ok.keys().filter_map(|&i| float_pair(&bodies[i].mir).map(|op| (i, op))).collect();
+    let pair_ops = ok.keys().filter_map(|&i| pair_op(&bodies[i].mir).map(|op| (i, op))).collect();
     let tail_sites = tail_sites(bodies, &ok, &by_label, &drops);
     let mut tail_conv: HashSet<usize> = tail_sites.keys().copied().collect();
     // A body that returns more than two words: the platform's convention
@@ -2105,7 +2105,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     // in it (step 4c): none under the arena, where every object is born
     // immortal already.
     let region_alloc = if arena { None } else { hook(compiler::macros::MEM_REGION_ALLOC) };
-    Plan { wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, float_pairs, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), born_count, born_traced, region_alloc }
+    Plan { wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), born_count, born_traced, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -2316,26 +2316,87 @@ fn reaches_runtime(inst: &MirInst, drops: bool) -> bool {
     }
 }
 
-/// Recognize (a0 op b0, a1 op b1) on two unboxed float pairs. Match
-/// the entire body, including operand order and both results. This also
-/// works for user-defined pairs and needs no privileged function names.
-fn float_pair(f: &MirFunc) -> Option<MirBinOp> {
+/// A complete pure body, lowered both at direct calls and at its entry.
+/// Wide Coil tuples compose these 128-bit operations. Cranelift selects
+/// the encoding and any required legalization for the target CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairOp {
+    Float(MirBinOp),
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+    Splat32,
+}
+
+impl PairOp {
+    fn lane(self) -> MirTy {
+        if matches!(self, Self::Float(_)) { MirTy::F64 } else { MirTy::I64 }
+    }
+
+    fn accepts(self, f: &MirFunc, args: &[ValueId]) -> bool {
+        args.len() == if self == Self::Splat32 { 1 } else { 4 }
+            && args.iter().all(|&v| ty_of(f, v) == self.lane())
+    }
+}
+
+/// Only explicitly wrapping integer arithmetic can be packed. Ordinary
+/// Coil integer arithmetic must preserve its overflow traps.
+fn lane_op(inst: &MirInst) -> Option<(PairOp, ValueId, ValueId)> {
+    match inst {
+        MirInst::Bin { op, ty, lhs, rhs, .. } => {
+            let op = match (ty, op) {
+                (MirTy::F64, MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Div) => PairOp::Float(*op),
+                (MirTy::I64, MirBinOp::BitAnd) => PairOp::And,
+                (MirTy::I64, MirBinOp::BitOr) => PairOp::Or,
+                (MirTy::I64, MirBinOp::Xor) => PairOp::Xor,
+                _ => return None,
+            };
+            Some((op, *lhs, *rhs))
+        }
+        MirInst::HostInvoke { native_id, dest_hi: None, args, .. } => {
+            let [lhs, rhs] = args.as_slice() else { return None };
+            let op = match *native_id {
+                common::NUM_WRAPPING_ADD_ID => PairOp::Add,
+                common::NUM_WRAPPING_SUB_ID => PairOp::Sub,
+                common::NUM_WRAPPING_MUL_ID => PairOp::Mul,
+                _ => return None,
+            };
+            Some((op, *lhs, *rhs))
+        }
+        _ => None,
+    }
+}
+
+fn pair_op(f: &MirFunc) -> Option<PairOp> {
     let [block] = f.blocks.as_slice() else { return None };
-    let [a0, a1, b0, b1] = f.params.as_slice() else { return None };
-    if f.ret_ty != Some(MirTy::F64) || f.ret_hi_ty != Some(MirTy::F64) || !f.ret_more_tys.is_empty()
-        || f.cleanup.is_some() || !f.homes.is_empty() || is_generator(f)
-        || f.params.iter().any(|&v| ty_of(f, v) != MirTy::F64)
-    {
+    let Some(Terminator::Return { lo: Some(lo), hi: Some(hi), more }) = &block.term else { return None };
+    if !more.is_empty() || !f.ret_more_tys.is_empty() || f.cleanup.is_some() || !f.homes.is_empty() || is_generator(f) {
         return None;
     }
-    let Some(Terminator::Return { lo: Some(lo), hi: Some(hi), more }) = &block.term else { return None };
-    let [
-        MirInst::Bin { dest: x, op, ty: MirTy::F64, lhs: l0, rhs: r0 },
-        MirInst::Bin { dest: y, op: other, ty: MirTy::F64, lhs: l1, rhs: r1 },
-    ] = block.insts.as_slice() else { return None };
-    (more.is_empty() && (x, y) == (lo, hi) && (l0, l1, r0, r1) == (a0, a1, b0, b1)
-        && op == other && matches!(op, MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Div))
-        .then_some(*op)
+    let op = match (f.params.as_slice(), block.insts.as_slice()) {
+        ([a0, a1, b0, b1], [x, y]) if (x.dest(), y.dest()) == (*lo, *hi) => {
+            let (op, l, r) = lane_op(x)?;
+            if (l, r) != (*a0, *b0) || lane_op(y)? != (op, *a1, *b1) {
+                return None;
+            }
+            op
+        }
+        // (n, n) where n = (x & 0xffffffff) * 0x100000001 modulo 2^64.
+        // Match every use, so even the interpreter needs only Coil code.
+        ([x], [
+            MirInst::Const { dest: mask, c: MirConst::I64(0xffff_ffff) },
+            and,
+            MirInst::Const { dest: factor, c: MirConst::I64(0x1_0000_0001) },
+            mul,
+        ]) if lo == hi && *lo == mul.dest()
+            && lane_op(and)? == (PairOp::And, *x, *mask)
+            && lane_op(mul)? == (PairOp::Mul, and.dest(), *factor) => PairOp::Splat32,
+        _ => return None,
+    };
+    (f.ret_ty == Some(op.lane()) && f.ret_hi_ty == f.ret_ty && op.accepts(f, &f.params)).then_some(op)
 }
 
 /// [`used_params`] of each of `bodies` at `which`.
@@ -8580,10 +8641,12 @@ impl<'a> Lower<'a> {
         let segments = if array_slots().inline_view { rmw_segments(f, blk, &self.singles, viewed) } else { HashMap::default() };
         self.anchored.clear();
         let mut ii = 0;
-        if let Some(op) = float_pair(f) {
-            self.at(Some(f.op_loc(blk.insts[0].dest())));
-            self.emit_float_pair(f, op, &f.params, blk.insts[0].dest(), blk.insts[1].dest())?;
-            ii = 2;
+        if let Some(op) = pair_op(f)
+            && let Some(Terminator::Return { lo: Some(lo), hi: Some(hi), .. }) = &blk.term
+        {
+            self.at(Some(f.op_loc(*lo)));
+            self.emit_pair_op(f, op, &f.params, *lo, *hi)?;
+            ii = blk.insts.len();
         }
         while ii < blk.insts.len() {
             let inst = &blk.insts[ii];
@@ -10664,15 +10727,37 @@ impl<'a> Lower<'a> {
 
     /// Keep the ordinary scalar-pair ABI. In a chain, Cranelift can see
     /// both the extracts and the next inserts without an intervening call.
-    fn emit_float_pair(&mut self, f: &MirFunc, op: MirBinOp, args: &[ValueId], lo: ValueId, hi: ValueId) -> Result<(), String> {
+    fn emit_pair_op(&mut self, f: &MirFunc, op: PairOp, args: &[ValueId], lo: ValueId, hi: ValueId) -> Result<(), String> {
+        if op == PairOp::Splat32 {
+            let x = self.get(f, args[0]);
+            let low = self.b.ins().ireduce(types::I32, x);
+            let lanes = self.b.ins().splat(types::I32X4, low);
+            let words = self.vcoerce(lanes, types::I64X2);
+            let word = self.b.ins().extractlane(words, 0);
+            self.set(f, lo, word);
+            if hi != lo {
+                self.set(f, hi, word);
+            }
+            return Ok(());
+        }
+        let ty = Self::vec_ty(cl_ty(op.lane()));
         let mut pack = |i: usize| {
             let a = self.get(f, args[i]);
             let b = self.get(f, args[i + 1]);
-            let v = self.b.ins().scalar_to_vector(types::F64X2, a);
+            let v = self.b.ins().scalar_to_vector(ty, a);
             self.b.ins().insertlane(v, b, 1)
         };
         let (a, b) = (pack(0), pack(2));
-        let result = self.fbin(op, a, b)?;
+        let result = match op {
+            PairOp::Float(bin) => self.fbin(bin, a, b)?,
+            PairOp::Add => self.b.ins().iadd(a, b),
+            PairOp::Sub => self.b.ins().isub(a, b),
+            PairOp::Mul => self.b.ins().imul(a, b),
+            PairOp::And => self.b.ins().band(a, b),
+            PairOp::Or => self.b.ins().bor(a, b),
+            PairOp::Xor => self.b.ins().bxor(a, b),
+            PairOp::Splat32 => unreachable!(),
+        };
         let x = self.b.ins().extractlane(result, 0);
         let y = self.b.ins().extractlane(result, 1);
         self.set(f, lo, x);
@@ -10683,11 +10768,11 @@ impl<'a> Lower<'a> {
     /// A direct call of the body at `target`.
     fn call(&mut self, f: &MirFunc, dest: ValueId, dest_hi: Option<ValueId>, dest_more: &[ValueId], target: Label, args: &[ValueId]) -> Result<(), String> {
         if let Some(hi) = dest_hi
-            && dest_more.is_empty() && args.len() == 4
-            && let Some(&op) = self.by_label.get(&target).and_then(|i| self.plan.float_pairs.get(i))
-            && args.iter().all(|&v| ty_of(f, v) == MirTy::F64)
+            && dest_more.is_empty()
+            && let Some(&op) = self.by_label.get(&target).and_then(|i| self.plan.pair_ops.get(i))
+            && op.accepts(f, args)
         {
-            return self.emit_float_pair(f, op, args, dest, hi);
+            return self.emit_pair_op(f, op, args, dest, hi);
         }
         let (dest, dest_hi) = (&dest, &dest_hi);
         let (callee, fref, vals) = self.call_words(f, target, args)?;
@@ -15064,15 +15149,44 @@ mod tests {
         block.insts = vec![bin(4, sub, 0, 2), bin(5, sub, 1, 3)];
         block.term = Some(Terminator::Return { lo: Some(v(4)), hi: Some(v(5)), more: vec![] });
         f.blocks = vec![block];
-        assert_eq!(float_pair(&f), Some(sub));
+        assert_eq!(pair_op(&f), Some(PairOp::Float(sub)));
 
         for other in [bin(5, sub, 3, 1), bin(5, sub, 4, 3), bin(5, MirBinOp::Add, 1, 3)] {
             f.blocks[0].insts[1] = other;
-            assert_eq!(float_pair(&f), None);
+            assert_eq!(pair_op(&f), None);
         }
         f.blocks[0].insts[1] = bin(5, sub, 1, 3);
         f.blocks[0].term = Some(Terminator::Return { lo: Some(v(5)), hi: Some(v(4)), more: vec![] });
-        assert_eq!(float_pair(&f), None);
+        assert_eq!(pair_op(&f), None);
+    }
+
+    #[test]
+    fn integer_pair_requires_explicit_wrapping_arithmetic() {
+        let v = ValueId;
+        let mut f = MirFunc::new("integer_pair");
+        f.types = vec![MirTy::I64; 6];
+        f.params = (0..4).map(v).collect();
+        f.ret_ty = Some(MirTy::I64);
+        f.ret_hi_ty = Some(MirTy::I64);
+        let mut block = MirBlock::new(BlockId(0));
+        block.term = Some(Terminator::Return { lo: Some(v(4)), hi: Some(v(5)), more: vec![] });
+        f.blocks = vec![block];
+        for (op, native_id, expected) in [
+            (MirBinOp::Add, common::NUM_WRAPPING_ADD_ID, PairOp::Add),
+            (MirBinOp::Sub, common::NUM_WRAPPING_SUB_ID, PairOp::Sub),
+            (MirBinOp::Mul, common::NUM_WRAPPING_MUL_ID, PairOp::Mul),
+        ] {
+            f.blocks[0].insts = (0..2).map(|i| MirInst::Bin {
+                dest: v(i + 4), op, ty: MirTy::I64, lhs: v(i), rhs: v(i + 2),
+            }).collect();
+            assert_eq!(pair_op(&f), None);
+            for i in 0..2 {
+                f.blocks[0].insts[i as usize] = MirInst::HostInvoke {
+                    dest: v(i + 4), dest_hi: None, native_id, layout: 0, args: vec![v(i), v(i + 2)],
+                };
+                assert_eq!(pair_op(&f), (i == 1).then_some(expected));
+            }
+        }
     }
 
     /// The header word native code writes for an object it makes: the
