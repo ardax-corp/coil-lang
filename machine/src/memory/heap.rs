@@ -5820,6 +5820,12 @@ fn rt_layout_value(which: i64) -> i64 {
         l::FLAG_FINALIZED => return i64::from(FLAG_FINALIZED),
         l::CTX_HASH_SEED => n::NATIVE_CTX_HASH_SEED as usize,
         l::STRING_HASH_SET => return HASH_SET as i64,
+        l::CTX_GC_EPOCH => n::NATIVE_CTX_GC_EPOCH as usize,
+        l::CTX_GEN_HOMES => n::NATIVE_CTX_GEN_HOMES as usize,
+        l::CTX_GEN_MASK => n::NATIVE_CTX_GEN_MASK as usize,
+        l::CORO_STATE_AT => CORO_STATE_OFFSET as usize,
+        l::CORO_DONE => return CoroState::Done as i64,
+        l::CTX_STRINGS_LEN => n::NATIVE_CTX_STRINGS_LEN as usize,
         _ => return -1,
     };
     x as i64

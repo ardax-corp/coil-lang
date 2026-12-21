@@ -28,6 +28,11 @@ extern "c" {
     fn close(int fd) -> int;
     fn read(int fd, int buf, int n) -> int;
     fn poll(int fds, int n, int timeout) -> int;
+    fn munmap(int addr, int len) -> int;
+    fn mprotect(int addr, int len, int prot) -> int;
+    // Defined by the backend in machine code: a generator's stack switch.
+    fn coil_rt_fiber_start(int rec, int top, int code, int ctx, int words);
+    fn coil_rt_fiber_switch(int slot, int sp);
     fn abort();
     fn coil_rt_call2(int f, int a, int b) -> int;
     fn __errno_location() -> int;
@@ -142,6 +147,19 @@ const RT_UNITS = 256;
 
 const RT_CLASSES = 2304;
 
+// Past the size classes' slot sizes (64 of them): the running generator's
+// fiber record, a spare generator stack and the flags `mmap` takes.
+const RT_GEN = 2560;
+
+const RT_GEN_STACK = 2568;
+
+const RT_MAP_FLAGS = 2576;
+
+// The program's string objects by address (`sorted_strings`), and how many.
+const RT_STRINGS = 2584;
+
+const RT_NSTRINGS = 2592;
+
 // A chunk, the unit the region hands to a size class, and the region.
 const CHUNK = 65536;
 
@@ -157,6 +175,8 @@ const KIND_ENUM = 3;
 const KIND_ARRAY = 6;
 
 const KIND_FN = 12;
+
+const KIND_CORO = 7;
 
 // Packed word kinds (`common::WORD_*`).
 const WORD_SCALAR = 1;
@@ -179,6 +199,8 @@ const ALLOC_FN = 4;
 const ALLOC_LANES = 8;
 
 const ALLOC_WIDE_LANES = 9;
+
+const ALLOC_CORO = 7;
 
 // The generic size classes after the inline shapes' classes: an array's
 // slot, then slots of 32 to 256 bytes.
@@ -458,6 +480,7 @@ fn init(int ctx, int argc, int argv, int flags) -> int {
     store64(wrapping_add(rt, RT_ARGV), argv);
     store64(wrapping_add(rt, RT_OS), (flags >> 32) & 255);
     flags = flags & 4294967295;
+    store64(wrapping_add(rt, RT_MAP_FLAGS), flags);
     let lo = mmap(0, REGION, 3, flags, -1, 0);
     if lo == -1 {
         return 0;
@@ -513,7 +536,7 @@ fn init(int ctx, int argc, int argv, int flags) -> int {
     }
     store64(wrapping_add(rt, RT_NUMS), nums);
     store64(wrapping_add(ctx, LAYOUT_CTX_HASH_SEED), hash_seed(nums));
-    return 1;
+    return sorted_strings(ctx);
 }
 
 // Whether unsigned `a` is below unsigned `b`.
@@ -829,6 +852,9 @@ fn retain_words(int ctx, int at, int n, int kinds) {
 #[no_alloc]
 fn free_one(int ctx, int o) {
     let kind = load8(o);
+    if kind == KIND_CORO {
+        let _ = coro_free(ctx, o);
+    }
     if kind == KIND_STREAM && load64(wrapping_add(o, STREAM_FD)) > 2 {
         close(load64(wrapping_add(o, STREAM_FD)));
     }
@@ -1140,6 +1166,9 @@ fn alloc(int ctx, int kind, int words, int n, int extra) -> int {
         store32(wrapping_add(o, LAYOUT_INSTANCE_TYPE_ID_AT), extra & 4294967295);
         fill_store(o, 0, n, (extra >> 32) & 4294967295, tail);
         return o;
+    }
+    if kind == ALLOC_CORO {
+        return new_coro(ctx, words, n, extra);
     }
     if kind == ALLOC_FN {
         if n == 0 {
@@ -2691,7 +2720,7 @@ fn stringify(int ctx, int word, int tag) -> int {
         }
     } else if tag == 12 {
         n = text_byte(t, text_byte(t, 0, 40), 41);
-    } else if tag == 0 && word != 0 && object_of(ctx, word) == word && load8(word) == KIND_STRING {
+    } else if tag == 0 && is_string(ctx, word) != 0 {
         return new_string(ctx, string_bytes(word), string_len(word));
     } else {
         n = text_int(t, 0, word);
@@ -2954,7 +2983,7 @@ fn entry_of(int ctx, int pc) -> int {
 // function value's its captures, then its parameters, the filled ones
 // from the value and the rest from `args`. Returns the body's table
 // entry, or 0 when the call is not one this runtime makes (a rest
-// parameter, a generator, a wrong count of words).
+// parameter, a wrong count of words).
 #[no_alloc]
 fn call_words(int ctx, int callee, int args, int n, int out) -> int {
     let rt = state(ctx);
@@ -3005,7 +3034,7 @@ fn call_words(int ctx, int callee, int args, int n, int out) -> int {
         e = entry_of(ctx, load32(wrapping_add(f, FN_ENTRY)));
         len = wrapping_add(caps, arity);
     }
-    if e == 0 || load8(wrapping_add(e, ENTRY_GENERATOR)) != 0 {
+    if e == 0 {
         return 0;
     }
     let arity = load32(wrapping_add(e, ENTRY_ARITY)) & 65535;
@@ -3033,7 +3062,8 @@ fn fn_entry(int ctx, int callee, int args, int n, int out) -> int {
         }
     }
     let e = call_words(ctx, callee, args, n, out);
-    if e == 0 {
+    // A generator's body is entered by a resume.
+    if e == 0 || load8(wrapping_add(e, ENTRY_GENERATOR)) != 0 {
         return 0;
     }
     return load64(wrapping_add(e, ENTRY_CODE));
@@ -3051,6 +3081,12 @@ fn call_value(int ctx, int callee, int args, int n, int dicts) -> int {
     let e = call_words(ctx, callee, args, n, words);
     if e == 0 {
         return bail(ctx);
+    }
+    // A generator function's call makes the generator.
+    if load8(wrapping_add(e, ENTRY_GENERATOR)) != 0 {
+        let g = new_coro(ctx, words, load32(wrapping_add(e, ENTRY_ARITY)) & 65535, load32(e));
+        free(words);
+        return g;
     }
     let r = coil_rt_call2(load64(wrapping_add(e, ENTRY_CODE)), ctx, words);
     free(words);
@@ -5744,6 +5780,14 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     if id == 0 {
         return stream(ctx, RT_STDIN, 0);
     }
+    // `coro_close(g)`: a loop left generator `g` early.
+    if id == 189 {
+        let o = coro_of(ctx, a0);
+        if o != 0 {
+            let _ = coro_close(ctx, o);
+        }
+        return 0;
+    }
     if id == 3 {
         return host_open(ctx, how, a0, a1);
     }
@@ -5841,4 +5885,491 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
         return 0;
     }
     return bail(ctx);
+}
+
+// ---------------------------------------------------------------------
+// Generators (step 6 of the plan): a generator's body runs on a stack of
+// its own. A resume moves to that stack (`coil_rt_fiber_start` the first
+// time, `coil_rt_fiber_switch` after); a yield moves back to the
+// resumer's; the body's return ends the fiber (`machine::gen_fiber`).
+
+// A generator object: its kind byte, its body's entry id, its state, its
+// fiber record (0 until the first resume), the count of words its body
+// takes and, past the byte native code reads for done
+// (`LAYOUT_CORO_STATE_AT`), those words (which it owns until the first
+// resume).
+const CORO_ENTRY = 8;
+
+const CORO_STATE = 12;
+
+const CORO_FIBER = 16;
+
+const CORO_COUNT = 24;
+
+const CORO_NEW = 0;
+
+const CORO_SUSPENDED = 1;
+
+const CORO_RUNNING = 2;
+
+const CORO_DONE = 3;
+
+// A fiber record, in the C heap: the resumer's stack pointer, the
+// fiber's, the word a yield or the body's return gave, the done flag (the
+// first four are `coil_rt_fiber_start`'s), its stack, the word a resume
+// sends, whether it sent none, whether the resume closes it, the fiber
+// that ran before it, whether its body has `defer`s, then its body's
+// words.
+const FIBER_VALUE = 16;
+
+const FIBER_DONE = 24;
+
+const FIBER_STACK = 32;
+
+const FIBER_SEND = 40;
+
+const FIBER_MISSING = 48;
+
+const FIBER_CLOSING = 56;
+
+const FIBER_PREV = 64;
+
+const FIBER_CLEANUP = 72;
+
+const FIBER_WORDS = 80;
+
+const FIBER_BYTES = 208;
+
+// A generator's stack (`machine::stacks::GEN_STACK_BYTES`), the guard at
+// its low end and the room native code's stack check keeps above it.
+const GEN_STACK_BYTES = 8388608;
+
+const GEN_GUARD = 65536;
+
+const GEN_STACK_ROOM = 65536;
+
+// Where a generator object's words start: the first word past the state
+// byte native code reads.
+#[no_alloc]
+fn coro_words(int o) -> int {
+    return wrapping_add(o, wrapping_add(LAYOUT_CORO_STATE_AT, 8) & -8);
+}
+
+// Generator `o` takes state `st` (`CORO_*`); native code's byte follows
+// whether it is done.
+#[no_alloc]
+fn coro_set(int o, int st) {
+    store32(wrapping_add(o, CORO_STATE), st);
+    if st == CORO_DONE {
+        store8(wrapping_add(o, LAYOUT_CORO_STATE_AT), LAYOUT_CORO_DONE);
+    }
+}
+
+// `ALLOC_CORO`: a new generator whose body is entry `extra`, on the `n`
+// words at `words`.
+#[no_alloc]
+fn new_coro(int ctx, int words, int n, int extra) -> int {
+    if n > FN_ENTRY_WORDS {
+        return bail(ctx);
+    }
+    let class = generic_class(ctx, wrapping_add(coro_words(0), wrapping_mul(n, 8)));
+    if class < 0 {
+        return bail(ctx);
+    }
+    let o = new_object(ctx, class, KIND_CORO);
+    store32(wrapping_add(o, CORO_ENTRY), extra & 4294967295);
+    store64(wrapping_add(o, CORO_COUNT), n);
+    memcpy(coro_words(o), words, wrapping_mul(n, 8));
+    // Each word that names an object gains an owner.
+    retain_words(ctx, coro_words(o), n, 2863311530);
+    return o;
+}
+
+// The generator object `h` names, or 0.
+#[no_alloc]
+fn coro_of(int ctx, int h) -> int {
+    let o = object_of(ctx, h);
+    if o == 0 || load8(o) != KIND_CORO {
+        return 0;
+    }
+    return o;
+}
+
+// Panic with message `which` (0: resumed after completion, 1: a send
+// before the first yield, 2: an invalid handle), as the runtime's resume
+// does.
+#[no_alloc]
+fn coro_refuse(int ctx, int which) -> int {
+    let t = wrapping_add(load64(wrapping_add(state(ctx), RT_NUMS)), NUM_TEXT);
+    let k = 0;
+    if which == 0 {
+        k = text_chunk(t, k, 28259018467403122);
+        k = text_chunk(t, k, 9132979324870944);
+        k = text_chunk(t, k, 32762613715529571);
+        k = text_chunk(t, k, 7237481);
+    } else if which == 1 {
+        k = text_chunk(t, k, 9135221197660515);
+        k = text_chunk(t, k, 28536863911208307);
+        k = text_chunk(t, k, 29401080067682150);
+        k = text_chunk(t, k, 32778032530202725);
+        k = text_chunk(t, k, 110416720656672);
+    } else {
+        k = text_chunk(t, k, 28259018467403122);
+        k = text_chunk(t, k, 29674038409193760);
+        k = text_chunk(t, k, 33055109560868964);
+        k = text_chunk(t, k, 27417561090910580);
+        k = text_chunk(t, k, 1701602414);
+    }
+    store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 7);
+    store64(wrapping_add(state(ctx), RT_MESSAGE), new_string(ctx, t, k));
+    return bail(ctx);
+}
+
+// A stack for a generator: the spare one, or a new mapping with its guard
+// at the low end. 0 when none can be mapped.
+#[no_alloc]
+fn gen_stack(int ctx) -> int {
+    let rt = state(ctx);
+    let s = load64(wrapping_add(rt, RT_GEN_STACK));
+    if s != 0 {
+        store64(wrapping_add(rt, RT_GEN_STACK), 0);
+        return s;
+    }
+    s = mmap(0, GEN_STACK_BYTES, 3, load64(wrapping_add(rt, RT_MAP_FLAGS)), -1, 0);
+    if s == -1 {
+        return 0;
+    }
+    let _ = mprotect(s, GEN_GUARD, 0);
+    return s;
+}
+
+// Fiber record `f` will not run again: its stack becomes the spare one
+// (or is unmapped) and the record is freed.
+#[no_alloc]
+fn fiber_free(int ctx, int f) -> int {
+    let rt = state(ctx);
+    let s = load64(wrapping_add(f, FIBER_STACK));
+    if s != 0 {
+        if load64(wrapping_add(rt, RT_GEN_STACK)) == 0 {
+            store64(wrapping_add(rt, RT_GEN_STACK), s);
+        } else {
+            let _ = munmap(s, GEN_STACK_BYTES);
+        }
+    }
+    free(f);
+    return 0;
+}
+
+// Run generator `o`'s fiber `f` on (`first`: from its body's start) until
+// it yields or its body returns. The stack check follows the fiber, the
+// running fiber is `f` meanwhile, and the views native code keeps go
+// stale (the other side may have moved what they show).
+#[no_alloc]
+fn fiber_run(int ctx, int o, int f, int first) -> int {
+    let rt = state(ctx);
+    let limit = load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT));
+    store64(wrapping_add(f, FIBER_PREV), load64(wrapping_add(rt, RT_GEN)));
+    store64(wrapping_add(rt, RT_GEN), f);
+    coro_set(o, CORO_RUNNING);
+    let base = load64(wrapping_add(f, FIBER_STACK));
+    store64(
+        wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT),
+        wrapping_add(base, wrapping_add(GEN_GUARD, GEN_STACK_ROOM)),
+    );
+    if first != 0 {
+        let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
+        coil_rt_fiber_start(
+            f,
+            wrapping_add(base, GEN_STACK_BYTES),
+            load64(wrapping_add(e, ENTRY_CODE)),
+            ctx,
+            wrapping_add(f, FIBER_WORDS),
+        );
+    } else {
+        coil_rt_fiber_switch(f, load64(wrapping_add(f, 8)));
+    }
+    store64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT), limit);
+    store64(wrapping_add(rt, RT_GEN), load64(wrapping_add(f, FIBER_PREV)));
+    let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
+    store64(epoch, wrapping_add(load64(epoch), 1));
+    let v = load64(wrapping_add(f, FIBER_VALUE));
+    if load64(wrapping_add(f, FIBER_DONE)) != 0 {
+        coro_set(o, CORO_DONE);
+        store64(wrapping_add(o, CORO_FIBER), 0);
+        let _ = fiber_free(ctx, f);
+    } else {
+        coro_set(o, CORO_SUSPENDED);
+    }
+    return v;
+}
+
+// `coil_native_resume(ctx, handle, send, has_send)`: run generator
+// `handle` until it yields (the yielded word) or its body returns (the
+// word it returned; it is done then).
+#[no_alloc]
+fn resume(int ctx, int handle, int send, int has_send) -> int {
+    let o = coro_of(ctx, handle);
+    if o == 0 || load32(wrapping_add(o, CORO_STATE)) == CORO_RUNNING {
+        return coro_refuse(ctx, 2);
+    }
+    let st = load32(wrapping_add(o, CORO_STATE));
+    if st == CORO_DONE {
+        return coro_refuse(ctx, 0);
+    }
+    if st == CORO_NEW {
+        if has_send != 0 {
+            return coro_refuse(ctx, 1);
+        }
+        let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
+        let n = load64(wrapping_add(o, CORO_COUNT));
+        let arity = load32(wrapping_add(e, ENTRY_ARITY)) & 65535;
+        if e == 0 || arity > FN_ENTRY_WORDS || n < (load32(wrapping_add(e, ENTRY_ARITY)) >> 16) {
+            return bail(ctx);
+        }
+        let s = gen_stack(ctx);
+        if s == 0 {
+            return bail(ctx);
+        }
+        let f = calloc(1, FIBER_BYTES);
+        if f == 0 {
+            out_of_memory();
+        }
+        store64(wrapping_add(f, FIBER_STACK), s);
+        store64(wrapping_add(f, FIBER_CLEANUP), load8(wrapping_add(e, 11)));
+        // The body owns its words from here on; those past them up to its
+        // arity are 0, as the runtime passes them.
+        memcpy(wrapping_add(f, FIBER_WORDS), coro_words(o), wrapping_mul(n, 8));
+        store64(wrapping_add(o, CORO_COUNT), 0);
+        store64(wrapping_add(o, CORO_FIBER), f);
+        return fiber_run(ctx, o, f, 1);
+    }
+    let f = load64(wrapping_add(o, CORO_FIBER));
+    store64(wrapping_add(f, FIBER_SEND), send);
+    let missing = 0;
+    if has_send == 0 {
+        missing = 1;
+    }
+    store64(wrapping_add(f, FIBER_MISSING), missing);
+    store64(wrapping_add(f, FIBER_CLOSING), 0);
+    return fiber_run(ctx, o, f, 0);
+}
+
+// `coil_native_coro_done(ctx, handle)`: 1 when generator `handle` is done
+// (a word that is no generator is not).
+#[no_alloc]
+fn coro_done(int ctx, int handle) -> int {
+    let o = coro_of(ctx, handle);
+    if o == 0 {
+        return 0;
+    }
+    if load32(wrapping_add(o, CORO_STATE)) == CORO_DONE {
+        return 1;
+    }
+    return 0;
+}
+
+// `coil_native_yield(ctx, value)`: the running generator gives `value` to
+// its resumer and waits for the next resume: the word that sends (with
+// `ret_hi` 1 when it sent none); a close unwinds from here, as a panic
+// does.
+#[no_alloc]
+fn gen_yield(int ctx, int value) -> int {
+    let f = load64(wrapping_add(state(ctx), RT_GEN));
+    if f == 0 {
+        return bail(ctx);
+    }
+    store64(wrapping_add(f, FIBER_VALUE), value);
+    store64(wrapping_add(ctx, LAYOUT_CTX_GEN_HOMES), 0);
+    store64(wrapping_add(ctx, LAYOUT_CTX_GEN_MASK), 0);
+    coil_rt_fiber_switch(wrapping_add(f, 8), load64(f));
+    if load64(wrapping_add(f, FIBER_CLOSING)) != 0 {
+        store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
+        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
+        return 0;
+    }
+    store64(wrapping_add(ctx, LAYOUT_CTX_RET_HI), load64(wrapping_add(f, FIBER_MISSING)));
+    return load64(wrapping_add(f, FIBER_SEND));
+}
+
+// Run the cleanup pads recorded after `mark` (the list's end before; 0:
+// the list was empty), innermost first, each on a fresh unwind. A panic
+// in one stays raised and the rest are dropped.
+#[no_alloc]
+fn run_pads_after(int ctx, int mark) -> int {
+    let rt = state(ctx);
+    let pad = 0;
+    if mark == 0 {
+        pad = load64(wrapping_add(rt, RT_PADS));
+        store64(wrapping_add(rt, RT_PADS), 0);
+    } else {
+        pad = load64(mark);
+        store64(mark, 0);
+    }
+    store64(wrapping_add(rt, RT_PADS_END), mark);
+    let panicked = 0;
+    while pad != 0 {
+        let next = load64(pad);
+        if panicked == 0 {
+            store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
+            store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
+            let _ = coil_rt_call2(load64(wrapping_add(pad, 8)), ctx, wrapping_add(pad, 24));
+            if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == LAYOUT_BAIL_PANIC {
+                panicked = 1;
+            }
+        }
+        free(pad);
+        pad = next;
+    }
+    return panicked;
+}
+
+// Close suspended generator `o`: its body unwinds from the yield it waits
+// at, and the `defer`s it armed run. The caller's unwind state is kept
+// unless a `defer` panicked. 1 when one did.
+#[no_alloc]
+fn coro_close(int ctx, int o) -> int {
+    let f = load64(wrapping_add(o, CORO_FIBER));
+    if load32(wrapping_add(o, CORO_STATE)) != CORO_SUSPENDED || f == 0 {
+        return 0;
+    }
+    if load64(wrapping_add(f, FIBER_CLEANUP)) == 0 {
+        // Nothing to unwind: its stack goes with it.
+        coro_set(o, CORO_DONE);
+        store64(wrapping_add(o, CORO_FIBER), 0);
+        return fiber_free(ctx, f);
+    }
+    let rt = state(ctx);
+    let bail_was = load64(wrapping_add(ctx, LAYOUT_CTX_BAIL));
+    let trap_was = load64(wrapping_add(ctx, LAYOUT_CTX_TRAP));
+    let message_was = load64(wrapping_add(rt, RT_MESSAGE));
+    let trace = load64(wrapping_add(ctx, LAYOUT_CTX_TRACE));
+    let sites_was = 0;
+    if trace != 0 {
+        sites_was = load32(trace);
+    }
+    let mark = load64(wrapping_add(rt, RT_PADS_END));
+    store64(wrapping_add(f, FIBER_CLOSING), 1);
+    let _ = fiber_run(ctx, o, f, 0);
+    let panicked = run_pads_after(ctx, mark);
+    if panicked == 0 {
+        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), bail_was);
+        store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), trap_was);
+        store64(wrapping_add(rt, RT_MESSAGE), message_was);
+        if trace != 0 {
+            store32(trace, sites_was);
+        }
+    }
+    return panicked;
+}
+
+// Generator `o`'s last owner let go: an unstarted one's words lose their
+// owner; a suspended one closes.
+#[no_alloc]
+fn coro_free(int ctx, int o) -> int {
+    let st = load32(wrapping_add(o, CORO_STATE));
+    if st == CORO_NEW {
+        drop_words(ctx, coro_words(o), load64(wrapping_add(o, CORO_COUNT)), 2863311530);
+        return 0;
+    }
+    return coro_close(ctx, o);
+}
+
+// `coil_native_print(ctx, word)`: `print` of string `word` to stdout.
+#[no_alloc]
+fn print_str(int ctx, int word) -> int {
+    if word == 0 || load8(word) != KIND_STRING {
+        return bail(ctx);
+    }
+    let p = string_bytes(word);
+    let n = string_len(word);
+    let at = 0;
+    let tries = 0;
+    while at < n && tries < 1000000 {
+        let w = write(1, wrapping_add(p, at), wrapping_sub(n, at));
+        if w > 0 {
+            at = wrapping_add(at, w);
+        } else if w == 0 || errno_value() != 4 {
+            return 0;
+        }
+        tries = wrapping_add(tries, 1);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// The program's string objects live in the executable, outside the heap's
+// region: a word that may be anything is one of them when it is in their
+// table, which `init` sorts by address.
+
+// Sort the context's table of string objects into a copy in the C heap
+// (shell sort); 1, or 0 when there is no room.
+#[no_alloc]
+fn sorted_strings(int ctx) -> int {
+    let rt = state(ctx);
+    let n = load64(wrapping_add(ctx, LAYOUT_CTX_STRINGS_LEN));
+    let table = load64(wrapping_add(ctx, LAYOUT_CTX_STRING_CACHE));
+    if n <= 0 || table == 0 {
+        return 1;
+    }
+    let a = malloc(wrapping_mul(n, 8));
+    if a == 0 {
+        return 0;
+    }
+    memcpy(a, table, wrapping_mul(n, 8));
+    let gap = 1;
+    while gap < n {
+        gap = wrapping_add(wrapping_mul(gap, 3), 1);
+    }
+    while gap > 1 {
+        gap = coil_rt_udiv(gap, 3);
+        let i = gap;
+        while i < n {
+            let v = load64(wrapping_add(a, wrapping_mul(i, 8)));
+            let j = i;
+            while j >= gap && load64(wrapping_add(a, wrapping_mul(wrapping_sub(j, gap), 8))) > v {
+                store64(
+                    wrapping_add(a, wrapping_mul(j, 8)),
+                    load64(wrapping_add(a, wrapping_mul(wrapping_sub(j, gap), 8))),
+                );
+                j = wrapping_sub(j, gap);
+            }
+            store64(wrapping_add(a, wrapping_mul(j, 8)), v);
+            i = wrapping_add(i, 1);
+        }
+    }
+    store64(wrapping_add(rt, RT_STRINGS), a);
+    store64(wrapping_add(rt, RT_NSTRINGS), n);
+    return 1;
+}
+
+// Whether word `w` is a string object: one in the heap, or one of the
+// program's.
+#[no_alloc]
+fn is_string(int ctx, int w) -> int {
+    if w == 0 || w & 7 != 0 {
+        return 0;
+    }
+    if object_of(ctx, w) == w {
+        if load8(w) == KIND_STRING {
+            return 1;
+        }
+        return 0;
+    }
+    let rt = state(ctx);
+    let a = load64(wrapping_add(rt, RT_STRINGS));
+    let lo = 0;
+    let hi = load64(wrapping_add(rt, RT_NSTRINGS));
+    while lo < hi {
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let v = load64(wrapping_add(a, wrapping_mul(mid, 8)));
+        if v == w {
+            return 1;
+        }
+        if v < w {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+    return 0;
 }

@@ -391,8 +391,20 @@ pub mod layout {
     /// and the bit of a string's hash word that says it is cached.
     pub const CTX_HASH_SEED: i64 = 128;
     pub const STRING_HASH_SET: i64 = 129;
+    /// Byte offsets in native code's context of the epoch its views check,
+    /// and of the homes and mask a generator's yield hands over.
+    pub const CTX_GC_EPOCH: i64 = 130;
+    pub const CTX_GEN_HOMES: i64 = 131;
+    pub const CTX_GEN_MASK: i64 = 132;
+    /// Byte offset in a generator object of the state byte native code
+    /// reads after a resume, and the value that says it is done.
+    pub const CORO_STATE_AT: i64 = 133;
+    pub const CORO_DONE: i64 = 134;
+    /// Byte offset in native code's context of the length of its table of
+    /// string objects ([`CTX_STRING_CACHE`]).
+    pub const CTX_STRINGS_LEN: i64 = 135;
     /// The number of entries.
-    pub const ENTRIES: i64 = 130;
+    pub const ENTRIES: i64 = 136;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -526,6 +538,12 @@ pub mod layout {
         "FLAG_FINALIZED",
         "CTX_HASH_SEED",
         "STRING_HASH_SET",
+        "CTX_GC_EPOCH",
+        "CTX_GEN_HOMES",
+        "CTX_GEN_MASK",
+        "CORO_STATE_AT",
+        "CORO_DONE",
+        "CTX_STRINGS_LEN",
     ];
 }
 
@@ -550,7 +568,7 @@ macro_rules! slab_entries {
 /// calls that it implements, and the body of the embedded `coil_rt` module
 /// that implements it. The body takes the call's context first, then the
 /// entry's own arguments.
-pub const RUNTIME_ENTRIES: [(&str, &str); 40] = [
+pub const RUNTIME_ENTRIES: [(&str, &str); 44] = [
     ("coil_native_unwind", "coil_rt::unwind"),
     ("coil_native_string", "coil_rt::string"),
     ("coil_native_alloc", "coil_rt::alloc"),
@@ -591,12 +609,16 @@ pub const RUNTIME_ENTRIES: [(&str, &str); 40] = [
     ("coil_native_lane_store_wide", "coil_rt::lanes_store_wide"),
     ("coil_native_lane_push_wide", "coil_rt::lanes_push_wide"),
     ("coil_native_lanes_to_words", "coil_rt::lanes_to_words"),
+    ("coil_native_resume", "coil_rt::resume"),
+    ("coil_native_coro_done", "coil_rt::coro_done"),
+    ("coil_native_yield", "coil_rt::gen_yield"),
+    ("coil_native_print", "coil_rt::print_str"),
 ];
 
 /// The host natives the embedded `coil_rt` module's `host` implements
 /// (`coil_native_host` on the runtime written in Coil): a program that
 /// calls another through the dispatcher is refused before it links.
-pub const RUNTIME_HOST_NATIVES: [&str; 40] = [
+pub const RUNTIME_HOST_NATIVES: [&str; 41] = [
     "stdout",
     "stderr",
     "write",
@@ -637,6 +659,7 @@ pub const RUNTIME_HOST_NATIVES: [&str; 40] = [
     "close",
     "read",
     "await_readable",
+    "coro_close",
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated
