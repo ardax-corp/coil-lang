@@ -388,7 +388,1386 @@ fn ixor8(I64x8 a, I64x8 b) -> I64x8 {
     return (r0, r1, r2, r3, r4, r5, r6, r7);
 }
 
+/// Read two adjacent words starting at a word index.
+#[inline(never)]
+fn iload2(Vec<int> data, int index) -> I64x2 {
+    return (data[index], data[index + 1]);
+}
+
+#[inline(never)]
+fn write_pair(Vec<int> data, int index, I64x2 value) {
+    let (lo, hi) = value;
+    data[index] = lo;
+    data[index + 1] = hi;
+}
+
+/// Write both words. Check the full range before changing either word.
+fn istore2(Vec<int> data, int index, I64x2 value) {
+    if index < 0 || index > data.len() - 2 {
+        panic "simd: store out of bounds";
+    }
+    write_pair(data, index, value);
+}
+
+/// Read two adjacent doubles starting at an element index.
+#[inline(never)]
+fn load2(Vec<float> data, int index) -> F64x2 {
+    return (data[index], data[index + 1]);
+}
+
+#[inline(never)]
+fn write_float_pair(Vec<float> data, int index, F64x2 value) {
+    let (lo, hi) = value;
+    data[index] = lo;
+    data[index + 1] = hi;
+}
+
+/// Write both doubles. Check the full range before changing either element.
+fn store2(Vec<float> data, int index, F64x2 value) {
+    if index < 0 || index > data.len() - 2 {
+        panic "simd: store out of bounds";
+    }
+    write_float_pair(data, index, value);
+}
+
+/// Read 16 bytes starting at a byte index, least significant byte first.
+#[inline(never)]
+fn load_bytes(Vec<byte> data, int index) -> I64x2 {
+    return (
+        (data[index] as int) | ((data[index + 1] as int) << 8) | ((data[index + 2] as int) << 16) |
+        ((data[index + 3] as int) << 24) | ((data[index + 4] as int) << 32) |
+        ((data[index + 5] as int) << 40) | ((data[index + 6] as int) << 48) |
+        ((data[index + 7] as int) << 56),
+        (data[index + 8] as int) | ((data[index + 9] as int) << 8) |
+        ((data[index + 10] as int) << 16) | ((data[index + 11] as int) << 24) |
+        ((data[index + 12] as int) << 32) | ((data[index + 13] as int) << 40) |
+        ((data[index + 14] as int) << 48) | ((data[index + 15] as int) << 56),
+    );
+}
+
+#[inline(never)]
+fn write_bytes(Vec<byte> data, int index, I64x2 value) {
+    let (lo, hi) = value;
+    data[index] = lo as byte;
+    data[index + 1] = (lo >> 8) as byte;
+    data[index + 2] = (lo >> 16) as byte;
+    data[index + 3] = (lo >> 24) as byte;
+    data[index + 4] = (lo >> 32) as byte;
+    data[index + 5] = (lo >> 40) as byte;
+    data[index + 6] = (lo >> 48) as byte;
+    data[index + 7] = (lo >> 56) as byte;
+    data[index + 8] = hi as byte;
+    data[index + 9] = (hi >> 8) as byte;
+    data[index + 10] = (hi >> 16) as byte;
+    data[index + 11] = (hi >> 24) as byte;
+    data[index + 12] = (hi >> 32) as byte;
+    data[index + 13] = (hi >> 40) as byte;
+    data[index + 14] = (hi >> 48) as byte;
+    data[index + 15] = (hi >> 56) as byte;
+}
+
+/// Store a packed vector in 16 consecutive bytes.
+fn store_bytes(Vec<byte> data, int index, I64x2 value) {
+    if index < 0 || index > data.len() - 16 {
+        panic "simd: store out of bounds";
+    }
+    write_bytes(data, index, value);
+}
+
+/// Select bits from yes where mask is set, otherwise from no.
+fn select_bits(I64x2 mask, I64x2 yes, I64x2 no) -> I64x2 {
+    return ixor2(no, iand2(mask, ixor2(yes, no)));
+}
+
+/// True if any bit is set.
+fn any_bits(I64x2 mask) -> bool {
+    let (x, y) = mask;
+    return (x | y) != 0;
+}
+
+/// True if every bit is set.
+fn all_bits(I64x2 mask) -> bool {
+    let (x, y) = mask;
+    return (x & y) == -1;
+}
+
+/// Packed 8-bit lanes. Lane zero occupies the low bits of the first word.
+type I8x16 = I64x2;
+
+/// Truncate each lane to its low 8 bits.
+#[inline(never)]
+fn pack8(
+    (int, int, int, int, int, int, int, int, int, int, int, int, int, int, int, int) lanes,
+) -> I8x16 {
+    let (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) = lanes;
+    return (
+        ((a0 & 255)) | ((a1 & 255) << 8) | ((a2 & 255) << 16) | ((a3 & 255) << 24) |
+        ((a4 & 255) << 32) | ((a5 & 255) << 40) | ((a6 & 255) << 48) | ((a7 & 255) << 56),
+        ((a8 & 255)) | ((a9 & 255) << 8) | ((a10 & 255) << 16) | ((a11 & 255) << 24) |
+        ((a12 & 255) << 32) | ((a13 & 255) << 40) | ((a14 & 255) << 48) | ((a15 & 255) << 56),
+    );
+}
+
+/// Sign extend each packed lane to int.
+#[inline(never)]
+fn unpack8(
+    I8x16 value,
+) -> (int, int, int, int, int, int, int, int, int, int, int, int, int, int, int, int) {
+    let (lo, hi) = value;
+    return (
+        (lo << 56) >> 56,
+        (lo << 48) >> 56,
+        (lo << 40) >> 56,
+        (lo << 32) >> 56,
+        (lo << 24) >> 56,
+        (lo << 16) >> 56,
+        (lo << 8) >> 56,
+        lo >> 56,
+        (hi << 56) >> 56,
+        (hi << 48) >> 56,
+        (hi << 40) >> 56,
+        (hi << 32) >> 56,
+        (hi << 24) >> 56,
+        (hi << 16) >> 56,
+        (hi << 8) >> 56,
+        hi >> 56,
+    );
+}
+
+/// Repeat the low 8 bits in every lane.
+#[inline(never)]
+fn splat8(int value) -> I8x16 {
+    let word = wrapping_mul(value & 255, 72340172838076673);
+    return (word, word);
+}
+
+/// Lane-wise add modulo 2^8.
+#[inline(never)]
+fn add_i8x16(I8x16 a, I8x16 b) -> I8x16 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 56) >> 56;
+    let a1 = (alo << 48) >> 56;
+    let a2 = (alo << 40) >> 56;
+    let a3 = (alo << 32) >> 56;
+    let a4 = (alo << 24) >> 56;
+    let a5 = (alo << 16) >> 56;
+    let a6 = (alo << 8) >> 56;
+    let a7 = alo >> 56;
+    let a8 = (ahi << 56) >> 56;
+    let a9 = (ahi << 48) >> 56;
+    let a10 = (ahi << 40) >> 56;
+    let a11 = (ahi << 32) >> 56;
+    let a12 = (ahi << 24) >> 56;
+    let a13 = (ahi << 16) >> 56;
+    let a14 = (ahi << 8) >> 56;
+    let a15 = ahi >> 56;
+    let (blo, bhi) = b;
+    let b0 = (blo << 56) >> 56;
+    let b1 = (blo << 48) >> 56;
+    let b2 = (blo << 40) >> 56;
+    let b3 = (blo << 32) >> 56;
+    let b4 = (blo << 24) >> 56;
+    let b5 = (blo << 16) >> 56;
+    let b6 = (blo << 8) >> 56;
+    let b7 = blo >> 56;
+    let b8 = (bhi << 56) >> 56;
+    let b9 = (bhi << 48) >> 56;
+    let b10 = (bhi << 40) >> 56;
+    let b11 = (bhi << 32) >> 56;
+    let b12 = (bhi << 24) >> 56;
+    let b13 = (bhi << 16) >> 56;
+    let b14 = (bhi << 8) >> 56;
+    let b15 = bhi >> 56;
+    let r0 = wrapping_add(a0, b0);
+    let r1 = wrapping_add(a1, b1);
+    let r2 = wrapping_add(a2, b2);
+    let r3 = wrapping_add(a3, b3);
+    let r4 = wrapping_add(a4, b4);
+    let r5 = wrapping_add(a5, b5);
+    let r6 = wrapping_add(a6, b6);
+    let r7 = wrapping_add(a7, b7);
+    let r8 = wrapping_add(a8, b8);
+    let r9 = wrapping_add(a9, b9);
+    let r10 = wrapping_add(a10, b10);
+    let r11 = wrapping_add(a11, b11);
+    let r12 = wrapping_add(a12, b12);
+    let r13 = wrapping_add(a13, b13);
+    let r14 = wrapping_add(a14, b14);
+    let r15 = wrapping_add(a15, b15);
+    return (
+        ((r0 & 255)) | ((r1 & 255) << 8) | ((r2 & 255) << 16) | ((r3 & 255) << 24) |
+        ((r4 & 255) << 32) | ((r5 & 255) << 40) | ((r6 & 255) << 48) | ((r7 & 255) << 56),
+        ((r8 & 255)) | ((r9 & 255) << 8) | ((r10 & 255) << 16) | ((r11 & 255) << 24) |
+        ((r12 & 255) << 32) | ((r13 & 255) << 40) | ((r14 & 255) << 48) | ((r15 & 255) << 56),
+    );
+}
+
+/// Lane-wise sub modulo 2^8.
+#[inline(never)]
+fn sub_i8x16(I8x16 a, I8x16 b) -> I8x16 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 56) >> 56;
+    let a1 = (alo << 48) >> 56;
+    let a2 = (alo << 40) >> 56;
+    let a3 = (alo << 32) >> 56;
+    let a4 = (alo << 24) >> 56;
+    let a5 = (alo << 16) >> 56;
+    let a6 = (alo << 8) >> 56;
+    let a7 = alo >> 56;
+    let a8 = (ahi << 56) >> 56;
+    let a9 = (ahi << 48) >> 56;
+    let a10 = (ahi << 40) >> 56;
+    let a11 = (ahi << 32) >> 56;
+    let a12 = (ahi << 24) >> 56;
+    let a13 = (ahi << 16) >> 56;
+    let a14 = (ahi << 8) >> 56;
+    let a15 = ahi >> 56;
+    let (blo, bhi) = b;
+    let b0 = (blo << 56) >> 56;
+    let b1 = (blo << 48) >> 56;
+    let b2 = (blo << 40) >> 56;
+    let b3 = (blo << 32) >> 56;
+    let b4 = (blo << 24) >> 56;
+    let b5 = (blo << 16) >> 56;
+    let b6 = (blo << 8) >> 56;
+    let b7 = blo >> 56;
+    let b8 = (bhi << 56) >> 56;
+    let b9 = (bhi << 48) >> 56;
+    let b10 = (bhi << 40) >> 56;
+    let b11 = (bhi << 32) >> 56;
+    let b12 = (bhi << 24) >> 56;
+    let b13 = (bhi << 16) >> 56;
+    let b14 = (bhi << 8) >> 56;
+    let b15 = bhi >> 56;
+    let r0 = wrapping_sub(a0, b0);
+    let r1 = wrapping_sub(a1, b1);
+    let r2 = wrapping_sub(a2, b2);
+    let r3 = wrapping_sub(a3, b3);
+    let r4 = wrapping_sub(a4, b4);
+    let r5 = wrapping_sub(a5, b5);
+    let r6 = wrapping_sub(a6, b6);
+    let r7 = wrapping_sub(a7, b7);
+    let r8 = wrapping_sub(a8, b8);
+    let r9 = wrapping_sub(a9, b9);
+    let r10 = wrapping_sub(a10, b10);
+    let r11 = wrapping_sub(a11, b11);
+    let r12 = wrapping_sub(a12, b12);
+    let r13 = wrapping_sub(a13, b13);
+    let r14 = wrapping_sub(a14, b14);
+    let r15 = wrapping_sub(a15, b15);
+    return (
+        ((r0 & 255)) | ((r1 & 255) << 8) | ((r2 & 255) << 16) | ((r3 & 255) << 24) |
+        ((r4 & 255) << 32) | ((r5 & 255) << 40) | ((r6 & 255) << 48) | ((r7 & 255) << 56),
+        ((r8 & 255)) | ((r9 & 255) << 8) | ((r10 & 255) << 16) | ((r11 & 255) << 24) |
+        ((r12 & 255) << 32) | ((r13 & 255) << 40) | ((r14 & 255) << 48) | ((r15 & 255) << 56),
+    );
+}
+
+/// Lane-wise mul modulo 2^8.
+#[inline(never)]
+fn mul_i8x16(I8x16 a, I8x16 b) -> I8x16 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 56) >> 56;
+    let a1 = (alo << 48) >> 56;
+    let a2 = (alo << 40) >> 56;
+    let a3 = (alo << 32) >> 56;
+    let a4 = (alo << 24) >> 56;
+    let a5 = (alo << 16) >> 56;
+    let a6 = (alo << 8) >> 56;
+    let a7 = alo >> 56;
+    let a8 = (ahi << 56) >> 56;
+    let a9 = (ahi << 48) >> 56;
+    let a10 = (ahi << 40) >> 56;
+    let a11 = (ahi << 32) >> 56;
+    let a12 = (ahi << 24) >> 56;
+    let a13 = (ahi << 16) >> 56;
+    let a14 = (ahi << 8) >> 56;
+    let a15 = ahi >> 56;
+    let (blo, bhi) = b;
+    let b0 = (blo << 56) >> 56;
+    let b1 = (blo << 48) >> 56;
+    let b2 = (blo << 40) >> 56;
+    let b3 = (blo << 32) >> 56;
+    let b4 = (blo << 24) >> 56;
+    let b5 = (blo << 16) >> 56;
+    let b6 = (blo << 8) >> 56;
+    let b7 = blo >> 56;
+    let b8 = (bhi << 56) >> 56;
+    let b9 = (bhi << 48) >> 56;
+    let b10 = (bhi << 40) >> 56;
+    let b11 = (bhi << 32) >> 56;
+    let b12 = (bhi << 24) >> 56;
+    let b13 = (bhi << 16) >> 56;
+    let b14 = (bhi << 8) >> 56;
+    let b15 = bhi >> 56;
+    let r0 = wrapping_mul(a0, b0);
+    let r1 = wrapping_mul(a1, b1);
+    let r2 = wrapping_mul(a2, b2);
+    let r3 = wrapping_mul(a3, b3);
+    let r4 = wrapping_mul(a4, b4);
+    let r5 = wrapping_mul(a5, b5);
+    let r6 = wrapping_mul(a6, b6);
+    let r7 = wrapping_mul(a7, b7);
+    let r8 = wrapping_mul(a8, b8);
+    let r9 = wrapping_mul(a9, b9);
+    let r10 = wrapping_mul(a10, b10);
+    let r11 = wrapping_mul(a11, b11);
+    let r12 = wrapping_mul(a12, b12);
+    let r13 = wrapping_mul(a13, b13);
+    let r14 = wrapping_mul(a14, b14);
+    let r15 = wrapping_mul(a15, b15);
+    return (
+        ((r0 & 255)) | ((r1 & 255) << 8) | ((r2 & 255) << 16) | ((r3 & 255) << 24) |
+        ((r4 & 255) << 32) | ((r5 & 255) << 40) | ((r6 & 255) << 48) | ((r7 & 255) << 56),
+        ((r8 & 255)) | ((r9 & 255) << 8) | ((r10 & 255) << 16) | ((r11 & 255) << 24) |
+        ((r12 & 255) << 32) | ((r13 & 255) << 40) | ((r14 & 255) << 48) | ((r15 & 255) << 56),
+    );
+}
+
+/// All bits set for each equal lane, zero otherwise.
+#[inline(never)]
+fn eq_i8x16(I8x16 a, I8x16 b) -> I8x16 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 56) >> 56;
+    let a1 = (alo << 48) >> 56;
+    let a2 = (alo << 40) >> 56;
+    let a3 = (alo << 32) >> 56;
+    let a4 = (alo << 24) >> 56;
+    let a5 = (alo << 16) >> 56;
+    let a6 = (alo << 8) >> 56;
+    let a7 = alo >> 56;
+    let a8 = (ahi << 56) >> 56;
+    let a9 = (ahi << 48) >> 56;
+    let a10 = (ahi << 40) >> 56;
+    let a11 = (ahi << 32) >> 56;
+    let a12 = (ahi << 24) >> 56;
+    let a13 = (ahi << 16) >> 56;
+    let a14 = (ahi << 8) >> 56;
+    let a15 = ahi >> 56;
+    let (blo, bhi) = b;
+    let b0 = (blo << 56) >> 56;
+    let b1 = (blo << 48) >> 56;
+    let b2 = (blo << 40) >> 56;
+    let b3 = (blo << 32) >> 56;
+    let b4 = (blo << 24) >> 56;
+    let b5 = (blo << 16) >> 56;
+    let b6 = (blo << 8) >> 56;
+    let b7 = blo >> 56;
+    let b8 = (bhi << 56) >> 56;
+    let b9 = (bhi << 48) >> 56;
+    let b10 = (bhi << 40) >> 56;
+    let b11 = (bhi << 32) >> 56;
+    let b12 = (bhi << 24) >> 56;
+    let b13 = (bhi << 16) >> 56;
+    let b14 = (bhi << 8) >> 56;
+    let b15 = bhi >> 56;
+    let r0 = wrapping_sub(0, (a0 == b0) as int);
+    let r1 = wrapping_sub(0, (a1 == b1) as int);
+    let r2 = wrapping_sub(0, (a2 == b2) as int);
+    let r3 = wrapping_sub(0, (a3 == b3) as int);
+    let r4 = wrapping_sub(0, (a4 == b4) as int);
+    let r5 = wrapping_sub(0, (a5 == b5) as int);
+    let r6 = wrapping_sub(0, (a6 == b6) as int);
+    let r7 = wrapping_sub(0, (a7 == b7) as int);
+    let r8 = wrapping_sub(0, (a8 == b8) as int);
+    let r9 = wrapping_sub(0, (a9 == b9) as int);
+    let r10 = wrapping_sub(0, (a10 == b10) as int);
+    let r11 = wrapping_sub(0, (a11 == b11) as int);
+    let r12 = wrapping_sub(0, (a12 == b12) as int);
+    let r13 = wrapping_sub(0, (a13 == b13) as int);
+    let r14 = wrapping_sub(0, (a14 == b14) as int);
+    let r15 = wrapping_sub(0, (a15 == b15) as int);
+    return (
+        ((r0 & 255)) | ((r1 & 255) << 8) | ((r2 & 255) << 16) | ((r3 & 255) << 24) |
+        ((r4 & 255) << 32) | ((r5 & 255) << 40) | ((r6 & 255) << 48) | ((r7 & 255) << 56),
+        ((r8 & 255)) | ((r9 & 255) << 8) | ((r10 & 255) << 16) | ((r11 & 255) << 24) |
+        ((r12 & 255) << 32) | ((r13 & 255) << 40) | ((r14 & 255) << 48) | ((r15 & 255) << 56),
+    );
+}
+
+/// All bits set for each signed less-than lane, zero otherwise.
+#[inline(never)]
+fn lt_i8x16(I8x16 a, I8x16 b) -> I8x16 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 56) >> 56;
+    let a1 = (alo << 48) >> 56;
+    let a2 = (alo << 40) >> 56;
+    let a3 = (alo << 32) >> 56;
+    let a4 = (alo << 24) >> 56;
+    let a5 = (alo << 16) >> 56;
+    let a6 = (alo << 8) >> 56;
+    let a7 = alo >> 56;
+    let a8 = (ahi << 56) >> 56;
+    let a9 = (ahi << 48) >> 56;
+    let a10 = (ahi << 40) >> 56;
+    let a11 = (ahi << 32) >> 56;
+    let a12 = (ahi << 24) >> 56;
+    let a13 = (ahi << 16) >> 56;
+    let a14 = (ahi << 8) >> 56;
+    let a15 = ahi >> 56;
+    let (blo, bhi) = b;
+    let b0 = (blo << 56) >> 56;
+    let b1 = (blo << 48) >> 56;
+    let b2 = (blo << 40) >> 56;
+    let b3 = (blo << 32) >> 56;
+    let b4 = (blo << 24) >> 56;
+    let b5 = (blo << 16) >> 56;
+    let b6 = (blo << 8) >> 56;
+    let b7 = blo >> 56;
+    let b8 = (bhi << 56) >> 56;
+    let b9 = (bhi << 48) >> 56;
+    let b10 = (bhi << 40) >> 56;
+    let b11 = (bhi << 32) >> 56;
+    let b12 = (bhi << 24) >> 56;
+    let b13 = (bhi << 16) >> 56;
+    let b14 = (bhi << 8) >> 56;
+    let b15 = bhi >> 56;
+    let r0 = wrapping_sub(0, (a0 < b0) as int);
+    let r1 = wrapping_sub(0, (a1 < b1) as int);
+    let r2 = wrapping_sub(0, (a2 < b2) as int);
+    let r3 = wrapping_sub(0, (a3 < b3) as int);
+    let r4 = wrapping_sub(0, (a4 < b4) as int);
+    let r5 = wrapping_sub(0, (a5 < b5) as int);
+    let r6 = wrapping_sub(0, (a6 < b6) as int);
+    let r7 = wrapping_sub(0, (a7 < b7) as int);
+    let r8 = wrapping_sub(0, (a8 < b8) as int);
+    let r9 = wrapping_sub(0, (a9 < b9) as int);
+    let r10 = wrapping_sub(0, (a10 < b10) as int);
+    let r11 = wrapping_sub(0, (a11 < b11) as int);
+    let r12 = wrapping_sub(0, (a12 < b12) as int);
+    let r13 = wrapping_sub(0, (a13 < b13) as int);
+    let r14 = wrapping_sub(0, (a14 < b14) as int);
+    let r15 = wrapping_sub(0, (a15 < b15) as int);
+    return (
+        ((r0 & 255)) | ((r1 & 255) << 8) | ((r2 & 255) << 16) | ((r3 & 255) << 24) |
+        ((r4 & 255) << 32) | ((r5 & 255) << 40) | ((r6 & 255) << 48) | ((r7 & 255) << 56),
+        ((r8 & 255)) | ((r9 & 255) << 8) | ((r10 & 255) << 16) | ((r11 & 255) << 24) |
+        ((r12 & 255) << 32) | ((r13 & 255) << 40) | ((r14 & 255) << 48) | ((r15 & 255) << 56),
+    );
+}
+
+/// All bits set for each unsigned less-than lane, zero otherwise.
+#[inline(never)]
+fn ult_i8x16(I8x16 a, I8x16 b) -> I8x16 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 56) >> 56;
+    let a1 = (alo << 48) >> 56;
+    let a2 = (alo << 40) >> 56;
+    let a3 = (alo << 32) >> 56;
+    let a4 = (alo << 24) >> 56;
+    let a5 = (alo << 16) >> 56;
+    let a6 = (alo << 8) >> 56;
+    let a7 = alo >> 56;
+    let a8 = (ahi << 56) >> 56;
+    let a9 = (ahi << 48) >> 56;
+    let a10 = (ahi << 40) >> 56;
+    let a11 = (ahi << 32) >> 56;
+    let a12 = (ahi << 24) >> 56;
+    let a13 = (ahi << 16) >> 56;
+    let a14 = (ahi << 8) >> 56;
+    let a15 = ahi >> 56;
+    let (blo, bhi) = b;
+    let b0 = (blo << 56) >> 56;
+    let b1 = (blo << 48) >> 56;
+    let b2 = (blo << 40) >> 56;
+    let b3 = (blo << 32) >> 56;
+    let b4 = (blo << 24) >> 56;
+    let b5 = (blo << 16) >> 56;
+    let b6 = (blo << 8) >> 56;
+    let b7 = blo >> 56;
+    let b8 = (bhi << 56) >> 56;
+    let b9 = (bhi << 48) >> 56;
+    let b10 = (bhi << 40) >> 56;
+    let b11 = (bhi << 32) >> 56;
+    let b12 = (bhi << 24) >> 56;
+    let b13 = (bhi << 16) >> 56;
+    let b14 = (bhi << 8) >> 56;
+    let b15 = bhi >> 56;
+    let r0 = wrapping_sub(0, ((b0 ^ 127) < (a0 ^ 127)) as int);
+    let r1 = wrapping_sub(0, ((b1 ^ 127) < (a1 ^ 127)) as int);
+    let r2 = wrapping_sub(0, ((b2 ^ 127) < (a2 ^ 127)) as int);
+    let r3 = wrapping_sub(0, ((b3 ^ 127) < (a3 ^ 127)) as int);
+    let r4 = wrapping_sub(0, ((b4 ^ 127) < (a4 ^ 127)) as int);
+    let r5 = wrapping_sub(0, ((b5 ^ 127) < (a5 ^ 127)) as int);
+    let r6 = wrapping_sub(0, ((b6 ^ 127) < (a6 ^ 127)) as int);
+    let r7 = wrapping_sub(0, ((b7 ^ 127) < (a7 ^ 127)) as int);
+    let r8 = wrapping_sub(0, ((b8 ^ 127) < (a8 ^ 127)) as int);
+    let r9 = wrapping_sub(0, ((b9 ^ 127) < (a9 ^ 127)) as int);
+    let r10 = wrapping_sub(0, ((b10 ^ 127) < (a10 ^ 127)) as int);
+    let r11 = wrapping_sub(0, ((b11 ^ 127) < (a11 ^ 127)) as int);
+    let r12 = wrapping_sub(0, ((b12 ^ 127) < (a12 ^ 127)) as int);
+    let r13 = wrapping_sub(0, ((b13 ^ 127) < (a13 ^ 127)) as int);
+    let r14 = wrapping_sub(0, ((b14 ^ 127) < (a14 ^ 127)) as int);
+    let r15 = wrapping_sub(0, ((b15 ^ 127) < (a15 ^ 127)) as int);
+    return (
+        ((r0 & 255)) | ((r1 & 255) << 8) | ((r2 & 255) << 16) | ((r3 & 255) << 24) |
+        ((r4 & 255) << 32) | ((r5 & 255) << 40) | ((r6 & 255) << 48) | ((r7 & 255) << 56),
+        ((r8 & 255)) | ((r9 & 255) << 8) | ((r10 & 255) << 16) | ((r11 & 255) << 24) |
+        ((r12 & 255) << 32) | ((r13 & 255) << 40) | ((r14 & 255) << 48) | ((r15 & 255) << 56),
+    );
+}
+
+/// Reverse lane order across both words.
+#[inline(never)]
+fn reverse_i8x16(I8x16 a) -> I8x16 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 56) >> 56;
+    let a1 = (alo << 48) >> 56;
+    let a2 = (alo << 40) >> 56;
+    let a3 = (alo << 32) >> 56;
+    let a4 = (alo << 24) >> 56;
+    let a5 = (alo << 16) >> 56;
+    let a6 = (alo << 8) >> 56;
+    let a7 = alo >> 56;
+    let a8 = (ahi << 56) >> 56;
+    let a9 = (ahi << 48) >> 56;
+    let a10 = (ahi << 40) >> 56;
+    let a11 = (ahi << 32) >> 56;
+    let a12 = (ahi << 24) >> 56;
+    let a13 = (ahi << 16) >> 56;
+    let a14 = (ahi << 8) >> 56;
+    let a15 = ahi >> 56;
+    let r0 = a15;
+    let r1 = a14;
+    let r2 = a13;
+    let r3 = a12;
+    let r4 = a11;
+    let r5 = a10;
+    let r6 = a9;
+    let r7 = a8;
+    let r8 = a7;
+    let r9 = a6;
+    let r10 = a5;
+    let r11 = a4;
+    let r12 = a3;
+    let r13 = a2;
+    let r14 = a1;
+    let r15 = a0;
+    return (
+        ((r0 & 255)) | ((r1 & 255) << 8) | ((r2 & 255) << 16) | ((r3 & 255) << 24) |
+        ((r4 & 255) << 32) | ((r5 & 255) << 40) | ((r6 & 255) << 48) | ((r7 & 255) << 56),
+        ((r8 & 255)) | ((r9 & 255) << 8) | ((r10 & 255) << 16) | ((r11 & 255) << 24) |
+        ((r12 & 255) << 32) | ((r13 & 255) << 40) | ((r14 & 255) << 48) | ((r15 & 255) << 56),
+    );
+}
+
+/// Interleave the low halves, starting with a.
+#[inline(never)]
+fn zip_low_i8x16(I8x16 a, I8x16 b) -> I8x16 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 56) >> 56;
+    let a1 = (alo << 48) >> 56;
+    let a2 = (alo << 40) >> 56;
+    let a3 = (alo << 32) >> 56;
+    let a4 = (alo << 24) >> 56;
+    let a5 = (alo << 16) >> 56;
+    let a6 = (alo << 8) >> 56;
+    let a7 = alo >> 56;
+    let (blo, bhi) = b;
+    let b0 = (blo << 56) >> 56;
+    let b1 = (blo << 48) >> 56;
+    let b2 = (blo << 40) >> 56;
+    let b3 = (blo << 32) >> 56;
+    let b4 = (blo << 24) >> 56;
+    let b5 = (blo << 16) >> 56;
+    let b6 = (blo << 8) >> 56;
+    let b7 = blo >> 56;
+    let r0 = a0;
+    let r1 = b0;
+    let r2 = a1;
+    let r3 = b1;
+    let r4 = a2;
+    let r5 = b2;
+    let r6 = a3;
+    let r7 = b3;
+    let r8 = a4;
+    let r9 = b4;
+    let r10 = a5;
+    let r11 = b5;
+    let r12 = a6;
+    let r13 = b6;
+    let r14 = a7;
+    let r15 = b7;
+    return (
+        ((r0 & 255)) | ((r1 & 255) << 8) | ((r2 & 255) << 16) | ((r3 & 255) << 24) |
+        ((r4 & 255) << 32) | ((r5 & 255) << 40) | ((r6 & 255) << 48) | ((r7 & 255) << 56),
+        ((r8 & 255)) | ((r9 & 255) << 8) | ((r10 & 255) << 16) | ((r11 & 255) << 24) |
+        ((r12 & 255) << 32) | ((r13 & 255) << 40) | ((r14 & 255) << 48) | ((r15 & 255) << 56),
+    );
+}
+
+/// Interleave the high halves, starting with a.
+#[inline(never)]
+fn zip_high_i8x16(I8x16 a, I8x16 b) -> I8x16 {
+    let (alo, ahi) = a;
+    let a8 = (ahi << 56) >> 56;
+    let a9 = (ahi << 48) >> 56;
+    let a10 = (ahi << 40) >> 56;
+    let a11 = (ahi << 32) >> 56;
+    let a12 = (ahi << 24) >> 56;
+    let a13 = (ahi << 16) >> 56;
+    let a14 = (ahi << 8) >> 56;
+    let a15 = ahi >> 56;
+    let (blo, bhi) = b;
+    let b8 = (bhi << 56) >> 56;
+    let b9 = (bhi << 48) >> 56;
+    let b10 = (bhi << 40) >> 56;
+    let b11 = (bhi << 32) >> 56;
+    let b12 = (bhi << 24) >> 56;
+    let b13 = (bhi << 16) >> 56;
+    let b14 = (bhi << 8) >> 56;
+    let b15 = bhi >> 56;
+    let r0 = a8;
+    let r1 = b8;
+    let r2 = a9;
+    let r3 = b9;
+    let r4 = a10;
+    let r5 = b10;
+    let r6 = a11;
+    let r7 = b11;
+    let r8 = a12;
+    let r9 = b12;
+    let r10 = a13;
+    let r11 = b13;
+    let r12 = a14;
+    let r13 = b14;
+    let r14 = a15;
+    let r15 = b15;
+    return (
+        ((r0 & 255)) | ((r1 & 255) << 8) | ((r2 & 255) << 16) | ((r3 & 255) << 24) |
+        ((r4 & 255) << 32) | ((r5 & 255) << 40) | ((r6 & 255) << 48) | ((r7 & 255) << 56),
+        ((r8 & 255)) | ((r9 & 255) << 8) | ((r10 & 255) << 16) | ((r11 & 255) << 24) |
+        ((r12 & 255) << 32) | ((r13 & 255) << 40) | ((r14 & 255) << 48) | ((r15 & 255) << 56),
+    );
+}
+
+/// Sum sign-extended lanes, wrapping at 64 bits.
+#[inline(never)]
+fn sum_i8x16(I8x16 a) -> int {
+    let (alo, ahi) = a;
+    let a0 = (alo << 56) >> 56;
+    let a1 = (alo << 48) >> 56;
+    let a2 = (alo << 40) >> 56;
+    let a3 = (alo << 32) >> 56;
+    let a4 = (alo << 24) >> 56;
+    let a5 = (alo << 16) >> 56;
+    let a6 = (alo << 8) >> 56;
+    let a7 = alo >> 56;
+    let a8 = (ahi << 56) >> 56;
+    let a9 = (ahi << 48) >> 56;
+    let a10 = (ahi << 40) >> 56;
+    let a11 = (ahi << 32) >> 56;
+    let a12 = (ahi << 24) >> 56;
+    let a13 = (ahi << 16) >> 56;
+    let a14 = (ahi << 8) >> 56;
+    let a15 = ahi >> 56;
+    return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15;
+}
+
+/// Packed 16-bit lanes. Lane zero occupies the low bits of the first word.
+type I16x8 = I64x2;
+
+/// Truncate each lane to its low 16 bits.
+#[inline(never)]
+fn pack16((int, int, int, int, int, int, int, int) lanes) -> I16x8 {
+    let (a0, a1, a2, a3, a4, a5, a6, a7) = lanes;
+    return (
+        ((a0 & 65535)) | ((a1 & 65535) << 16) | ((a2 & 65535) << 32) | ((a3 & 65535) << 48),
+        ((a4 & 65535)) | ((a5 & 65535) << 16) | ((a6 & 65535) << 32) | ((a7 & 65535) << 48),
+    );
+}
+
+/// Sign extend each packed lane to int.
+#[inline(never)]
+fn unpack16(I16x8 value) -> (int, int, int, int, int, int, int, int) {
+    let (lo, hi) = value;
+    return (
+        (lo << 48) >> 48,
+        (lo << 32) >> 48,
+        (lo << 16) >> 48,
+        lo >> 48,
+        (hi << 48) >> 48,
+        (hi << 32) >> 48,
+        (hi << 16) >> 48,
+        hi >> 48,
+    );
+}
+
+/// Repeat the low 16 bits in every lane.
+#[inline(never)]
+fn splat16(int value) -> I16x8 {
+    let word = wrapping_mul(value & 65535, 281479271743489);
+    return (word, word);
+}
+
+/// Lane-wise add modulo 2^16.
+#[inline(never)]
+fn add_i16x8(I16x8 a, I16x8 b) -> I16x8 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 48) >> 48;
+    let a1 = (alo << 32) >> 48;
+    let a2 = (alo << 16) >> 48;
+    let a3 = alo >> 48;
+    let a4 = (ahi << 48) >> 48;
+    let a5 = (ahi << 32) >> 48;
+    let a6 = (ahi << 16) >> 48;
+    let a7 = ahi >> 48;
+    let (blo, bhi) = b;
+    let b0 = (blo << 48) >> 48;
+    let b1 = (blo << 32) >> 48;
+    let b2 = (blo << 16) >> 48;
+    let b3 = blo >> 48;
+    let b4 = (bhi << 48) >> 48;
+    let b5 = (bhi << 32) >> 48;
+    let b6 = (bhi << 16) >> 48;
+    let b7 = bhi >> 48;
+    let r0 = wrapping_add(a0, b0);
+    let r1 = wrapping_add(a1, b1);
+    let r2 = wrapping_add(a2, b2);
+    let r3 = wrapping_add(a3, b3);
+    let r4 = wrapping_add(a4, b4);
+    let r5 = wrapping_add(a5, b5);
+    let r6 = wrapping_add(a6, b6);
+    let r7 = wrapping_add(a7, b7);
+    return (
+        ((r0 & 65535)) | ((r1 & 65535) << 16) | ((r2 & 65535) << 32) | ((r3 & 65535) << 48),
+        ((r4 & 65535)) | ((r5 & 65535) << 16) | ((r6 & 65535) << 32) | ((r7 & 65535) << 48),
+    );
+}
+
+/// Lane-wise sub modulo 2^16.
+#[inline(never)]
+fn sub_i16x8(I16x8 a, I16x8 b) -> I16x8 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 48) >> 48;
+    let a1 = (alo << 32) >> 48;
+    let a2 = (alo << 16) >> 48;
+    let a3 = alo >> 48;
+    let a4 = (ahi << 48) >> 48;
+    let a5 = (ahi << 32) >> 48;
+    let a6 = (ahi << 16) >> 48;
+    let a7 = ahi >> 48;
+    let (blo, bhi) = b;
+    let b0 = (blo << 48) >> 48;
+    let b1 = (blo << 32) >> 48;
+    let b2 = (blo << 16) >> 48;
+    let b3 = blo >> 48;
+    let b4 = (bhi << 48) >> 48;
+    let b5 = (bhi << 32) >> 48;
+    let b6 = (bhi << 16) >> 48;
+    let b7 = bhi >> 48;
+    let r0 = wrapping_sub(a0, b0);
+    let r1 = wrapping_sub(a1, b1);
+    let r2 = wrapping_sub(a2, b2);
+    let r3 = wrapping_sub(a3, b3);
+    let r4 = wrapping_sub(a4, b4);
+    let r5 = wrapping_sub(a5, b5);
+    let r6 = wrapping_sub(a6, b6);
+    let r7 = wrapping_sub(a7, b7);
+    return (
+        ((r0 & 65535)) | ((r1 & 65535) << 16) | ((r2 & 65535) << 32) | ((r3 & 65535) << 48),
+        ((r4 & 65535)) | ((r5 & 65535) << 16) | ((r6 & 65535) << 32) | ((r7 & 65535) << 48),
+    );
+}
+
+/// Lane-wise mul modulo 2^16.
+#[inline(never)]
+fn mul_i16x8(I16x8 a, I16x8 b) -> I16x8 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 48) >> 48;
+    let a1 = (alo << 32) >> 48;
+    let a2 = (alo << 16) >> 48;
+    let a3 = alo >> 48;
+    let a4 = (ahi << 48) >> 48;
+    let a5 = (ahi << 32) >> 48;
+    let a6 = (ahi << 16) >> 48;
+    let a7 = ahi >> 48;
+    let (blo, bhi) = b;
+    let b0 = (blo << 48) >> 48;
+    let b1 = (blo << 32) >> 48;
+    let b2 = (blo << 16) >> 48;
+    let b3 = blo >> 48;
+    let b4 = (bhi << 48) >> 48;
+    let b5 = (bhi << 32) >> 48;
+    let b6 = (bhi << 16) >> 48;
+    let b7 = bhi >> 48;
+    let r0 = wrapping_mul(a0, b0);
+    let r1 = wrapping_mul(a1, b1);
+    let r2 = wrapping_mul(a2, b2);
+    let r3 = wrapping_mul(a3, b3);
+    let r4 = wrapping_mul(a4, b4);
+    let r5 = wrapping_mul(a5, b5);
+    let r6 = wrapping_mul(a6, b6);
+    let r7 = wrapping_mul(a7, b7);
+    return (
+        ((r0 & 65535)) | ((r1 & 65535) << 16) | ((r2 & 65535) << 32) | ((r3 & 65535) << 48),
+        ((r4 & 65535)) | ((r5 & 65535) << 16) | ((r6 & 65535) << 32) | ((r7 & 65535) << 48),
+    );
+}
+
+/// All bits set for each equal lane, zero otherwise.
+#[inline(never)]
+fn eq_i16x8(I16x8 a, I16x8 b) -> I16x8 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 48) >> 48;
+    let a1 = (alo << 32) >> 48;
+    let a2 = (alo << 16) >> 48;
+    let a3 = alo >> 48;
+    let a4 = (ahi << 48) >> 48;
+    let a5 = (ahi << 32) >> 48;
+    let a6 = (ahi << 16) >> 48;
+    let a7 = ahi >> 48;
+    let (blo, bhi) = b;
+    let b0 = (blo << 48) >> 48;
+    let b1 = (blo << 32) >> 48;
+    let b2 = (blo << 16) >> 48;
+    let b3 = blo >> 48;
+    let b4 = (bhi << 48) >> 48;
+    let b5 = (bhi << 32) >> 48;
+    let b6 = (bhi << 16) >> 48;
+    let b7 = bhi >> 48;
+    let r0 = wrapping_sub(0, (a0 == b0) as int);
+    let r1 = wrapping_sub(0, (a1 == b1) as int);
+    let r2 = wrapping_sub(0, (a2 == b2) as int);
+    let r3 = wrapping_sub(0, (a3 == b3) as int);
+    let r4 = wrapping_sub(0, (a4 == b4) as int);
+    let r5 = wrapping_sub(0, (a5 == b5) as int);
+    let r6 = wrapping_sub(0, (a6 == b6) as int);
+    let r7 = wrapping_sub(0, (a7 == b7) as int);
+    return (
+        ((r0 & 65535)) | ((r1 & 65535) << 16) | ((r2 & 65535) << 32) | ((r3 & 65535) << 48),
+        ((r4 & 65535)) | ((r5 & 65535) << 16) | ((r6 & 65535) << 32) | ((r7 & 65535) << 48),
+    );
+}
+
+/// All bits set for each signed less-than lane, zero otherwise.
+#[inline(never)]
+fn lt_i16x8(I16x8 a, I16x8 b) -> I16x8 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 48) >> 48;
+    let a1 = (alo << 32) >> 48;
+    let a2 = (alo << 16) >> 48;
+    let a3 = alo >> 48;
+    let a4 = (ahi << 48) >> 48;
+    let a5 = (ahi << 32) >> 48;
+    let a6 = (ahi << 16) >> 48;
+    let a7 = ahi >> 48;
+    let (blo, bhi) = b;
+    let b0 = (blo << 48) >> 48;
+    let b1 = (blo << 32) >> 48;
+    let b2 = (blo << 16) >> 48;
+    let b3 = blo >> 48;
+    let b4 = (bhi << 48) >> 48;
+    let b5 = (bhi << 32) >> 48;
+    let b6 = (bhi << 16) >> 48;
+    let b7 = bhi >> 48;
+    let r0 = wrapping_sub(0, (a0 < b0) as int);
+    let r1 = wrapping_sub(0, (a1 < b1) as int);
+    let r2 = wrapping_sub(0, (a2 < b2) as int);
+    let r3 = wrapping_sub(0, (a3 < b3) as int);
+    let r4 = wrapping_sub(0, (a4 < b4) as int);
+    let r5 = wrapping_sub(0, (a5 < b5) as int);
+    let r6 = wrapping_sub(0, (a6 < b6) as int);
+    let r7 = wrapping_sub(0, (a7 < b7) as int);
+    return (
+        ((r0 & 65535)) | ((r1 & 65535) << 16) | ((r2 & 65535) << 32) | ((r3 & 65535) << 48),
+        ((r4 & 65535)) | ((r5 & 65535) << 16) | ((r6 & 65535) << 32) | ((r7 & 65535) << 48),
+    );
+}
+
+/// All bits set for each unsigned less-than lane, zero otherwise.
+#[inline(never)]
+fn ult_i16x8(I16x8 a, I16x8 b) -> I16x8 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 48) >> 48;
+    let a1 = (alo << 32) >> 48;
+    let a2 = (alo << 16) >> 48;
+    let a3 = alo >> 48;
+    let a4 = (ahi << 48) >> 48;
+    let a5 = (ahi << 32) >> 48;
+    let a6 = (ahi << 16) >> 48;
+    let a7 = ahi >> 48;
+    let (blo, bhi) = b;
+    let b0 = (blo << 48) >> 48;
+    let b1 = (blo << 32) >> 48;
+    let b2 = (blo << 16) >> 48;
+    let b3 = blo >> 48;
+    let b4 = (bhi << 48) >> 48;
+    let b5 = (bhi << 32) >> 48;
+    let b6 = (bhi << 16) >> 48;
+    let b7 = bhi >> 48;
+    let r0 = wrapping_sub(0, ((b0 ^ 32767) < (a0 ^ 32767)) as int);
+    let r1 = wrapping_sub(0, ((b1 ^ 32767) < (a1 ^ 32767)) as int);
+    let r2 = wrapping_sub(0, ((b2 ^ 32767) < (a2 ^ 32767)) as int);
+    let r3 = wrapping_sub(0, ((b3 ^ 32767) < (a3 ^ 32767)) as int);
+    let r4 = wrapping_sub(0, ((b4 ^ 32767) < (a4 ^ 32767)) as int);
+    let r5 = wrapping_sub(0, ((b5 ^ 32767) < (a5 ^ 32767)) as int);
+    let r6 = wrapping_sub(0, ((b6 ^ 32767) < (a6 ^ 32767)) as int);
+    let r7 = wrapping_sub(0, ((b7 ^ 32767) < (a7 ^ 32767)) as int);
+    return (
+        ((r0 & 65535)) | ((r1 & 65535) << 16) | ((r2 & 65535) << 32) | ((r3 & 65535) << 48),
+        ((r4 & 65535)) | ((r5 & 65535) << 16) | ((r6 & 65535) << 32) | ((r7 & 65535) << 48),
+    );
+}
+
+/// Reverse lane order across both words.
+#[inline(never)]
+fn reverse_i16x8(I16x8 a) -> I16x8 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 48) >> 48;
+    let a1 = (alo << 32) >> 48;
+    let a2 = (alo << 16) >> 48;
+    let a3 = alo >> 48;
+    let a4 = (ahi << 48) >> 48;
+    let a5 = (ahi << 32) >> 48;
+    let a6 = (ahi << 16) >> 48;
+    let a7 = ahi >> 48;
+    let r0 = a7;
+    let r1 = a6;
+    let r2 = a5;
+    let r3 = a4;
+    let r4 = a3;
+    let r5 = a2;
+    let r6 = a1;
+    let r7 = a0;
+    return (
+        ((r0 & 65535)) | ((r1 & 65535) << 16) | ((r2 & 65535) << 32) | ((r3 & 65535) << 48),
+        ((r4 & 65535)) | ((r5 & 65535) << 16) | ((r6 & 65535) << 32) | ((r7 & 65535) << 48),
+    );
+}
+
+/// Interleave the low halves, starting with a.
+#[inline(never)]
+fn zip_low_i16x8(I16x8 a, I16x8 b) -> I16x8 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 48) >> 48;
+    let a1 = (alo << 32) >> 48;
+    let a2 = (alo << 16) >> 48;
+    let a3 = alo >> 48;
+    let (blo, bhi) = b;
+    let b0 = (blo << 48) >> 48;
+    let b1 = (blo << 32) >> 48;
+    let b2 = (blo << 16) >> 48;
+    let b3 = blo >> 48;
+    let r0 = a0;
+    let r1 = b0;
+    let r2 = a1;
+    let r3 = b1;
+    let r4 = a2;
+    let r5 = b2;
+    let r6 = a3;
+    let r7 = b3;
+    return (
+        ((r0 & 65535)) | ((r1 & 65535) << 16) | ((r2 & 65535) << 32) | ((r3 & 65535) << 48),
+        ((r4 & 65535)) | ((r5 & 65535) << 16) | ((r6 & 65535) << 32) | ((r7 & 65535) << 48),
+    );
+}
+
+/// Interleave the high halves, starting with a.
+#[inline(never)]
+fn zip_high_i16x8(I16x8 a, I16x8 b) -> I16x8 {
+    let (alo, ahi) = a;
+    let a4 = (ahi << 48) >> 48;
+    let a5 = (ahi << 32) >> 48;
+    let a6 = (ahi << 16) >> 48;
+    let a7 = ahi >> 48;
+    let (blo, bhi) = b;
+    let b4 = (bhi << 48) >> 48;
+    let b5 = (bhi << 32) >> 48;
+    let b6 = (bhi << 16) >> 48;
+    let b7 = bhi >> 48;
+    let r0 = a4;
+    let r1 = b4;
+    let r2 = a5;
+    let r3 = b5;
+    let r4 = a6;
+    let r5 = b6;
+    let r6 = a7;
+    let r7 = b7;
+    return (
+        ((r0 & 65535)) | ((r1 & 65535) << 16) | ((r2 & 65535) << 32) | ((r3 & 65535) << 48),
+        ((r4 & 65535)) | ((r5 & 65535) << 16) | ((r6 & 65535) << 32) | ((r7 & 65535) << 48),
+    );
+}
+
+/// Sum sign-extended lanes, wrapping at 64 bits.
+#[inline(never)]
+fn sum_i16x8(I16x8 a) -> int {
+    let (alo, ahi) = a;
+    let a0 = (alo << 48) >> 48;
+    let a1 = (alo << 32) >> 48;
+    let a2 = (alo << 16) >> 48;
+    let a3 = alo >> 48;
+    let a4 = (ahi << 48) >> 48;
+    let a5 = (ahi << 32) >> 48;
+    let a6 = (ahi << 16) >> 48;
+    let a7 = ahi >> 48;
+    return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+}
+
+/// Packed 32-bit lanes. Lane zero occupies the low bits of the first word.
+type I32x4 = I64x2;
+
+/// Truncate each lane to its low 32 bits.
+#[inline(never)]
+fn pack32((int, int, int, int) lanes) -> I32x4 {
+    let (a0, a1, a2, a3) = lanes;
+    return (
+        ((a0 & 4294967295)) | ((a1 & 4294967295) << 32),
+        ((a2 & 4294967295)) | ((a3 & 4294967295) << 32),
+    );
+}
+
+/// Sign extend each packed lane to int.
+#[inline(never)]
+fn unpack32(I32x4 value) -> (int, int, int, int) {
+    let (lo, hi) = value;
+    return ((lo << 32) >> 32, lo >> 32, (hi << 32) >> 32, hi >> 32);
+}
+
+/// Lane-wise add modulo 2^32.
+#[inline(never)]
+fn add_i32x4(I32x4 a, I32x4 b) -> I32x4 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 32) >> 32;
+    let a1 = alo >> 32;
+    let a2 = (ahi << 32) >> 32;
+    let a3 = ahi >> 32;
+    let (blo, bhi) = b;
+    let b0 = (blo << 32) >> 32;
+    let b1 = blo >> 32;
+    let b2 = (bhi << 32) >> 32;
+    let b3 = bhi >> 32;
+    let r0 = wrapping_add(a0, b0);
+    let r1 = wrapping_add(a1, b1);
+    let r2 = wrapping_add(a2, b2);
+    let r3 = wrapping_add(a3, b3);
+    return (
+        ((r0 & 4294967295)) | ((r1 & 4294967295) << 32),
+        ((r2 & 4294967295)) | ((r3 & 4294967295) << 32),
+    );
+}
+
+/// Lane-wise sub modulo 2^32.
+#[inline(never)]
+fn sub_i32x4(I32x4 a, I32x4 b) -> I32x4 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 32) >> 32;
+    let a1 = alo >> 32;
+    let a2 = (ahi << 32) >> 32;
+    let a3 = ahi >> 32;
+    let (blo, bhi) = b;
+    let b0 = (blo << 32) >> 32;
+    let b1 = blo >> 32;
+    let b2 = (bhi << 32) >> 32;
+    let b3 = bhi >> 32;
+    let r0 = wrapping_sub(a0, b0);
+    let r1 = wrapping_sub(a1, b1);
+    let r2 = wrapping_sub(a2, b2);
+    let r3 = wrapping_sub(a3, b3);
+    return (
+        ((r0 & 4294967295)) | ((r1 & 4294967295) << 32),
+        ((r2 & 4294967295)) | ((r3 & 4294967295) << 32),
+    );
+}
+
+/// Lane-wise mul modulo 2^32.
+#[inline(never)]
+fn mul_i32x4(I32x4 a, I32x4 b) -> I32x4 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 32) >> 32;
+    let a1 = alo >> 32;
+    let a2 = (ahi << 32) >> 32;
+    let a3 = ahi >> 32;
+    let (blo, bhi) = b;
+    let b0 = (blo << 32) >> 32;
+    let b1 = blo >> 32;
+    let b2 = (bhi << 32) >> 32;
+    let b3 = bhi >> 32;
+    let r0 = wrapping_mul(a0, b0);
+    let r1 = wrapping_mul(a1, b1);
+    let r2 = wrapping_mul(a2, b2);
+    let r3 = wrapping_mul(a3, b3);
+    return (
+        ((r0 & 4294967295)) | ((r1 & 4294967295) << 32),
+        ((r2 & 4294967295)) | ((r3 & 4294967295) << 32),
+    );
+}
+
+/// All bits set for each equal lane, zero otherwise.
+#[inline(never)]
+fn eq_i32x4(I32x4 a, I32x4 b) -> I32x4 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 32) >> 32;
+    let a1 = alo >> 32;
+    let a2 = (ahi << 32) >> 32;
+    let a3 = ahi >> 32;
+    let (blo, bhi) = b;
+    let b0 = (blo << 32) >> 32;
+    let b1 = blo >> 32;
+    let b2 = (bhi << 32) >> 32;
+    let b3 = bhi >> 32;
+    let r0 = wrapping_sub(0, (a0 == b0) as int);
+    let r1 = wrapping_sub(0, (a1 == b1) as int);
+    let r2 = wrapping_sub(0, (a2 == b2) as int);
+    let r3 = wrapping_sub(0, (a3 == b3) as int);
+    return (
+        ((r0 & 4294967295)) | ((r1 & 4294967295) << 32),
+        ((r2 & 4294967295)) | ((r3 & 4294967295) << 32),
+    );
+}
+
+/// All bits set for each signed less-than lane, zero otherwise.
+#[inline(never)]
+fn lt_i32x4(I32x4 a, I32x4 b) -> I32x4 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 32) >> 32;
+    let a1 = alo >> 32;
+    let a2 = (ahi << 32) >> 32;
+    let a3 = ahi >> 32;
+    let (blo, bhi) = b;
+    let b0 = (blo << 32) >> 32;
+    let b1 = blo >> 32;
+    let b2 = (bhi << 32) >> 32;
+    let b3 = bhi >> 32;
+    let r0 = wrapping_sub(0, (a0 < b0) as int);
+    let r1 = wrapping_sub(0, (a1 < b1) as int);
+    let r2 = wrapping_sub(0, (a2 < b2) as int);
+    let r3 = wrapping_sub(0, (a3 < b3) as int);
+    return (
+        ((r0 & 4294967295)) | ((r1 & 4294967295) << 32),
+        ((r2 & 4294967295)) | ((r3 & 4294967295) << 32),
+    );
+}
+
+/// All bits set for each unsigned less-than lane, zero otherwise.
+#[inline(never)]
+fn ult_i32x4(I32x4 a, I32x4 b) -> I32x4 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 32) >> 32;
+    let a1 = alo >> 32;
+    let a2 = (ahi << 32) >> 32;
+    let a3 = ahi >> 32;
+    let (blo, bhi) = b;
+    let b0 = (blo << 32) >> 32;
+    let b1 = blo >> 32;
+    let b2 = (bhi << 32) >> 32;
+    let b3 = bhi >> 32;
+    let r0 = wrapping_sub(0, ((b0 ^ 2147483647) < (a0 ^ 2147483647)) as int);
+    let r1 = wrapping_sub(0, ((b1 ^ 2147483647) < (a1 ^ 2147483647)) as int);
+    let r2 = wrapping_sub(0, ((b2 ^ 2147483647) < (a2 ^ 2147483647)) as int);
+    let r3 = wrapping_sub(0, ((b3 ^ 2147483647) < (a3 ^ 2147483647)) as int);
+    return (
+        ((r0 & 4294967295)) | ((r1 & 4294967295) << 32),
+        ((r2 & 4294967295)) | ((r3 & 4294967295) << 32),
+    );
+}
+
+/// Reverse lane order across both words.
+#[inline(never)]
+fn reverse_i32x4(I32x4 a) -> I32x4 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 32) >> 32;
+    let a1 = alo >> 32;
+    let a2 = (ahi << 32) >> 32;
+    let a3 = ahi >> 32;
+    let r0 = a3;
+    let r1 = a2;
+    let r2 = a1;
+    let r3 = a0;
+    return (
+        ((r0 & 4294967295)) | ((r1 & 4294967295) << 32),
+        ((r2 & 4294967295)) | ((r3 & 4294967295) << 32),
+    );
+}
+
+/// Interleave the low halves, starting with a.
+#[inline(never)]
+fn zip_low_i32x4(I32x4 a, I32x4 b) -> I32x4 {
+    let (alo, ahi) = a;
+    let a0 = (alo << 32) >> 32;
+    let a1 = alo >> 32;
+    let (blo, bhi) = b;
+    let b0 = (blo << 32) >> 32;
+    let b1 = blo >> 32;
+    let r0 = a0;
+    let r1 = b0;
+    let r2 = a1;
+    let r3 = b1;
+    return (
+        ((r0 & 4294967295)) | ((r1 & 4294967295) << 32),
+        ((r2 & 4294967295)) | ((r3 & 4294967295) << 32),
+    );
+}
+
+/// Interleave the high halves, starting with a.
+#[inline(never)]
+fn zip_high_i32x4(I32x4 a, I32x4 b) -> I32x4 {
+    let (alo, ahi) = a;
+    let a2 = (ahi << 32) >> 32;
+    let a3 = ahi >> 32;
+    let (blo, bhi) = b;
+    let b2 = (bhi << 32) >> 32;
+    let b3 = bhi >> 32;
+    let r0 = a2;
+    let r1 = b2;
+    let r2 = a3;
+    let r3 = b3;
+    return (
+        ((r0 & 4294967295)) | ((r1 & 4294967295) << 32),
+        ((r2 & 4294967295)) | ((r3 & 4294967295) << 32),
+    );
+}
+
+/// Sum sign-extended lanes, wrapping at 64 bits.
+#[inline(never)]
+fn sum_i32x4(I32x4 a) -> int {
+    let (alo, ahi) = a;
+    let a0 = (alo << 32) >> 32;
+    let a1 = alo >> 32;
+    let a2 = (ahi << 32) >> 32;
+    let a3 = ahi >> 32;
+    return a0 + a1 + a2 + a3;
+}
+
+/// All bits set for each equal lane, zero otherwise.
+#[inline(never)]
+fn eq_i64x2(I64x2 a, I64x2 b) -> I64x2 {
+    let (a0, a1) = a;
+    let (b0, b1) = b;
+    return (wrapping_sub(0, (a0 == b0) as int), wrapping_sub(0, (a1 == b1) as int));
+}
+
+/// All bits set for each signed less-than lane, zero otherwise.
+#[inline(never)]
+fn lt_i64x2(I64x2 a, I64x2 b) -> I64x2 {
+    let (a0, a1) = a;
+    let (b0, b1) = b;
+    return (wrapping_sub(0, (a0 < b0) as int), wrapping_sub(0, (a1 < b1) as int));
+}
+
+/// All bits set for each unsigned less-than lane, zero otherwise.
+#[inline(never)]
+fn ult_i64x2(I64x2 a, I64x2 b) -> I64x2 {
+    let (a0, a1) = a;
+    let (b0, b1) = b;
+    return (
+        wrapping_sub(0, ((b0 ^ 9223372036854775807) < (a0 ^ 9223372036854775807)) as int),
+        wrapping_sub(0, ((b1 ^ 9223372036854775807) < (a1 ^ 9223372036854775807)) as int),
+    );
+}
+
+/// Reverse lane order across both words.
+#[inline(never)]
+fn reverse_i64x2(I64x2 a) -> I64x2 {
+    let (a0, a1) = a;
+    return (a1, a0);
+}
+
+/// Interleave the low halves, starting with a.
+#[inline(never)]
+fn zip_low_i64x2(I64x2 a, I64x2 b) -> I64x2 {
+    let (a0, a1) = a;
+    let (b0, b1) = b;
+    return (a0, b0);
+}
+
+/// Interleave the high halves, starting with a.
+#[inline(never)]
+fn zip_high_i64x2(I64x2 a, I64x2 b) -> I64x2 {
+    let (a0, a1) = a;
+    let (b0, b1) = b;
+    return (a1, b1);
+}
+
+/// Sum sign-extended lanes, wrapping at 64 bits.
+#[inline(never)]
+fn sum_i64x2(I64x2 a) -> int {
+    let (a0, a1) = a;
+    return wrapping_add(a0, a1);
+}
+
 comptime if target::arch() == "x86_64" {
+    fn mm_add_epi8(I8x16 a, I8x16 b) -> I8x16 {
+        return add_i8x16(a, b);
+    }
+
+    fn mm_sub_epi8(I8x16 a, I8x16 b) -> I8x16 {
+        return sub_i8x16(a, b);
+    }
+
+    fn mm_cmpeq_epi8(I8x16 a, I8x16 b) -> I8x16 {
+        return eq_i8x16(a, b);
+    }
+
+    fn mm_cmpgt_epi8(I8x16 a, I8x16 b) -> I8x16 {
+        return lt_i8x16(b, a);
+    }
+
+    fn mm_unpacklo_epi8(I8x16 a, I8x16 b) -> I8x16 {
+        return zip_low_i8x16(a, b);
+    }
+
+    fn mm_unpackhi_epi8(I8x16 a, I8x16 b) -> I8x16 {
+        return zip_high_i8x16(a, b);
+    }
+
+    fn mm_add_epi16(I16x8 a, I16x8 b) -> I16x8 {
+        return add_i16x8(a, b);
+    }
+
+    fn mm_sub_epi16(I16x8 a, I16x8 b) -> I16x8 {
+        return sub_i16x8(a, b);
+    }
+
+    fn mm_mullo_epi16(I16x8 a, I16x8 b) -> I16x8 {
+        return mul_i16x8(a, b);
+    }
+
+    fn mm_cmpeq_epi16(I16x8 a, I16x8 b) -> I16x8 {
+        return eq_i16x8(a, b);
+    }
+
+    fn mm_cmpgt_epi16(I16x8 a, I16x8 b) -> I16x8 {
+        return lt_i16x8(b, a);
+    }
+
+    fn mm_unpacklo_epi16(I16x8 a, I16x8 b) -> I16x8 {
+        return zip_low_i16x8(a, b);
+    }
+
+    fn mm_unpackhi_epi16(I16x8 a, I16x8 b) -> I16x8 {
+        return zip_high_i16x8(a, b);
+    }
+
+    fn mm_add_epi32(I32x4 a, I32x4 b) -> I32x4 {
+        return add_i32x4(a, b);
+    }
+
+    fn mm_sub_epi32(I32x4 a, I32x4 b) -> I32x4 {
+        return sub_i32x4(a, b);
+    }
+
+    fn mm_mullo_epi32(I32x4 a, I32x4 b) -> I32x4 {
+        return mul_i32x4(a, b);
+    }
+
+    fn mm_cmpeq_epi32(I32x4 a, I32x4 b) -> I32x4 {
+        return eq_i32x4(a, b);
+    }
+
+    fn mm_cmpgt_epi32(I32x4 a, I32x4 b) -> I32x4 {
+        return lt_i32x4(b, a);
+    }
+
+    fn mm_unpacklo_epi32(I32x4 a, I32x4 b) -> I32x4 {
+        return zip_low_i32x4(a, b);
+    }
+
+    fn mm_unpackhi_epi32(I32x4 a, I32x4 b) -> I32x4 {
+        return zip_high_i32x4(a, b);
+    }
+
     /// SSE2 packed doubles on x86_64. Equivalent to add2.
     fn mm_add_pd(F64x2 a, F64x2 b) -> F64x2 {
         return add2(a, b);
@@ -546,6 +1925,90 @@ comptime if target::arch() == "x86_64" {
 }
 
 comptime if target::arch() == "aarch64" {
+    fn vaddq_s8(I8x16 a, I8x16 b) -> I8x16 {
+        return add_i8x16(a, b);
+    }
+
+    fn vsubq_s8(I8x16 a, I8x16 b) -> I8x16 {
+        return sub_i8x16(a, b);
+    }
+
+    fn vmulq_s8(I8x16 a, I8x16 b) -> I8x16 {
+        return mul_i8x16(a, b);
+    }
+
+    fn vceqq_s8(I8x16 a, I8x16 b) -> I8x16 {
+        return eq_i8x16(a, b);
+    }
+
+    fn vcltq_s8(I8x16 a, I8x16 b) -> I8x16 {
+        return lt_i8x16(a, b);
+    }
+
+    fn vzip1q_s8(I8x16 a, I8x16 b) -> I8x16 {
+        return zip_low_i8x16(a, b);
+    }
+
+    fn vzip2q_s8(I8x16 a, I8x16 b) -> I8x16 {
+        return zip_high_i8x16(a, b);
+    }
+
+    fn vaddq_s16(I16x8 a, I16x8 b) -> I16x8 {
+        return add_i16x8(a, b);
+    }
+
+    fn vsubq_s16(I16x8 a, I16x8 b) -> I16x8 {
+        return sub_i16x8(a, b);
+    }
+
+    fn vmulq_s16(I16x8 a, I16x8 b) -> I16x8 {
+        return mul_i16x8(a, b);
+    }
+
+    fn vceqq_s16(I16x8 a, I16x8 b) -> I16x8 {
+        return eq_i16x8(a, b);
+    }
+
+    fn vcltq_s16(I16x8 a, I16x8 b) -> I16x8 {
+        return lt_i16x8(a, b);
+    }
+
+    fn vzip1q_s16(I16x8 a, I16x8 b) -> I16x8 {
+        return zip_low_i16x8(a, b);
+    }
+
+    fn vzip2q_s16(I16x8 a, I16x8 b) -> I16x8 {
+        return zip_high_i16x8(a, b);
+    }
+
+    fn vaddq_s32(I32x4 a, I32x4 b) -> I32x4 {
+        return add_i32x4(a, b);
+    }
+
+    fn vsubq_s32(I32x4 a, I32x4 b) -> I32x4 {
+        return sub_i32x4(a, b);
+    }
+
+    fn vmulq_s32(I32x4 a, I32x4 b) -> I32x4 {
+        return mul_i32x4(a, b);
+    }
+
+    fn vceqq_s32(I32x4 a, I32x4 b) -> I32x4 {
+        return eq_i32x4(a, b);
+    }
+
+    fn vcltq_s32(I32x4 a, I32x4 b) -> I32x4 {
+        return lt_i32x4(a, b);
+    }
+
+    fn vzip1q_s32(I32x4 a, I32x4 b) -> I32x4 {
+        return zip_low_i32x4(a, b);
+    }
+
+    fn vzip2q_s32(I32x4 a, I32x4 b) -> I32x4 {
+        return zip_high_i32x4(a, b);
+    }
+
     /// NEON packed doubles on aarch64. Equivalent to add2.
     fn vaddq_f64(F64x2 a, F64x2 b) -> F64x2 {
         return add2(a, b);
