@@ -550,7 +550,7 @@ macro_rules! slab_entries {
 /// calls that it implements, and the body of the embedded `coil_rt` module
 /// that implements it. The body takes the call's context first, then the
 /// entry's own arguments.
-pub const RUNTIME_ENTRIES: [(&str, &str); 32] = [
+pub const RUNTIME_ENTRIES: [(&str, &str); 40] = [
     ("coil_native_unwind", "coil_rt::unwind"),
     ("coil_native_string", "coil_rt::string"),
     ("coil_native_alloc", "coil_rt::alloc"),
@@ -583,12 +583,20 @@ pub const RUNTIME_ENTRIES: [(&str, &str); 32] = [
     ("coil_native_ipow", "coil_rt::int_pow"),
     ("coil_native_str_eq", "coil_rt::str_eq"),
     ("coil_native_map_str_eq", "coil_rt::map_str_eq"),
+    ("coil_native_lane_view", "coil_rt::lanes_view"),
+    ("coil_native_lane_index", "coil_rt::lanes_index"),
+    ("coil_native_lane_store", "coil_rt::lanes_store"),
+    ("coil_native_lane_push", "coil_rt::lanes_push"),
+    ("coil_native_lane_index_wide", "coil_rt::lanes_index_wide"),
+    ("coil_native_lane_store_wide", "coil_rt::lanes_store_wide"),
+    ("coil_native_lane_push_wide", "coil_rt::lanes_push_wide"),
+    ("coil_native_lanes_to_words", "coil_rt::lanes_to_words"),
 ];
 
 /// The host natives the embedded `coil_rt` module's `host` implements
 /// (`coil_native_host` on the runtime written in Coil): a program that
 /// calls another through the dispatcher is refused before it links.
-pub const RUNTIME_HOST_NATIVES: [&str; 34] = [
+pub const RUNTIME_HOST_NATIVES: [&str; 35] = [
     "stdout",
     "stderr",
     "write",
@@ -623,6 +631,7 @@ pub const RUNTIME_HOST_NATIVES: [&str; 34] = [
     "map_put",
     "map_word_mode",
     "string_keep",
+    "vec_stamp",
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated

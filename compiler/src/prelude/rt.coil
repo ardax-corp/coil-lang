@@ -166,6 +166,10 @@ const ALLOC_OBJECT = 3;
 
 const ALLOC_FN = 4;
 
+const ALLOC_LANES = 8;
+
+const ALLOC_WIDE_LANES = 9;
+
 // The generic size classes after the inline shapes' classes: an array's
 // slot, then slots of 32 to 256 bytes.
 const GENERIC_SLOTS = 6;
@@ -863,8 +867,17 @@ fn free_one(int ctx, int o) {
         } else if tag == LAYOUT_ARRAY_LANES_TAG {
             ptr = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT));
             cap = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_CAP_AT));
-            if load64(wrapping_add(o, LAYOUT_ARRAY_TAG_MASK_AT)) != 0 {
-                drop_elements(ctx, ptr, load64(wrapping_add(o, LAYOUT_ARRAY_LANES_LEN_AT)));
+            let mask = load64(wrapping_add(o, LAYOUT_ARRAY_TAG_MASK_AT));
+            if mask != 0 {
+                let k = lanes_k(o);
+                let n = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_LEN_AT));
+                let i = 0;
+                while i < n {
+                    if lane_is_ref(ptr, k, mask, i) {
+                        drop_word(ctx, wd(ptr, i));
+                    }
+                    i = wrapping_add(i, 1);
+                }
             }
         } else if tag == LAYOUT_ARRAY_BYTES_TAG {
             ptr = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT));
@@ -1072,6 +1085,19 @@ fn unit_enum(int ctx, int tag) -> int {
 fn alloc(int ctx, int kind, int words, int n, int extra) -> int {
     if kind == ALLOC_ARRAY {
         return new_array(ctx, words, n, extra & 7);
+    }
+    if kind == ALLOC_LANES {
+        if n & 1 != 0 {
+            return bail(ctx);
+        }
+        return new_lanes(ctx, words, n, 2, extra);
+    }
+    if kind == ALLOC_WIDE_LANES {
+        let k = extra & 255;
+        if k < 3 || k > 16 || coil_rt_urem(n, k) != 0 {
+            return bail(ctx);
+        }
+        return new_lanes(ctx, words, n, k, (extra >> 8) & 72057594037927935);
     }
     if kind == ALLOC_ENUM {
         let tag = extra & 4294967295;
@@ -3373,6 +3399,14 @@ fn ref_words(int o, int out) -> int {
 #[no_alloc]
 fn may_name(int o, int i) -> bool {
     let kind = load8(o);
+    if lanes_k(o) != 0 {
+        return lane_is_ref(
+            load64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT)),
+            lanes_k(o),
+            load64(wrapping_add(o, LAYOUT_ARRAY_TAG_MASK_AT)),
+            i,
+        );
+    }
     if (kind != KIND_INSTANCE && kind != KIND_ENUM) || i >= 16 {
         return true;
     }
@@ -4103,6 +4137,732 @@ fn hash_string(int ctx, int s) -> int {
     return h;
 }
 
+// Packed kinds `k` given to the unknown words of product `o`'s store.
+#[no_alloc]
+fn add_kinds(int o, int k) {
+    let at = LAYOUT_STORE_KINDS_AT;
+    if load8(wrapping_add(o, LAYOUT_STORE_TAG_AT)) != LAYOUT_STORE_INLINE_TAG {
+        at = LAYOUT_STORE_SPILL_KINDS_AT;
+    }
+    let old = load32(wrapping_add(o, at));
+    let out = old;
+    let i = 0;
+    while i < 16 {
+        let shift = wrapping_mul(i, 2);
+        if ((old >> shift) & 3) == 0 {
+            out = out | (((k >> shift) & 3) << shift);
+        }
+        i = wrapping_add(i, 1);
+    }
+    store32(wrapping_add(o, at), out);
+}
+
+// `vec_stamp(v, kinds)`: the word kinds a shared generic body's object
+// takes from its type parameter (`machine::vec_ops::host_vec_stamp`): an
+// array's element kind, a product's packed kinds added to its unknown
+// words (by its tag under `VEC_STAMP_BY_TAG`), a closure's captures'. This
+// runtime counts a word by whether it names an object, so no count moves.
+#[no_alloc]
+fn vec_stamp(int ctx, int v, int kinds) -> int {
+    let o = object_of(ctx, v);
+    if o == 0 {
+        return 0;
+    }
+    let kind = load8(o);
+    if kind == KIND_ARRAY {
+        let ek = wrapping_add(o, LAYOUT_ARRAY_ELEM_KIND_AT);
+        if (kinds == WORD_SCALAR || kinds == WORD_POINTER) && load8(ek) == 0 {
+            store8(ek, kinds);
+        } else if kinds == WORD_F32 {
+            store8(ek, WORD_F32);
+        }
+        return 0;
+    }
+    if kind == KIND_FN {
+        if kinds >= 0 && kinds <= 4294967295 {
+            let at = wrapping_add(o, FN_KINDS);
+            store32(at, load32(at) | kinds);
+        }
+        return 0;
+    }
+    if kind != KIND_ENUM && kind != KIND_INSTANCE {
+        return 0;
+    }
+    let k = kinds;
+    if kind == KIND_ENUM && (kinds & (1 << 62)) != 0 {
+        let tag = load32(wrapping_add(o, LAYOUT_ENUM_TAG_AT));
+        if tag >= 4 || store_len(o) == 0 {
+            return 0;
+        }
+        k = (kinds >> wrapping_mul(tag, 8)) & 255;
+    }
+    if k <= 0 || k > 4294967295 {
+        return 0;
+    }
+    add_kinds(o, k);
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// Lane arrays (`ObjArray::with_lanes`): `k` words per element. Of a
+// two-word element, word 0 names an object when its tag (word 1) is in
+// the array's tag mask; of a wide one, lane `j` when bit `j` of the mask
+// is set. An array of one word per element holds each element boxed
+// (`machine::native::lane_box`): the helpers box and unbox.
+
+// The empty tuple every boxed unit payload names (`RT_EMPTY_TUPLE`).
+const RT_EMPTY_TUPLE = 224;
+
+// Two words of scratch for a two-word element.
+const RT_PAIR = 232;
+
+// Whether word `i` of the lane words at `words` (`k` per element, tag
+// mask `mask`) names an object (`ObjArray::lane_pointer`).
+#[no_alloc]
+fn lane_is_ref(int words, int k, int mask, int i) -> bool {
+    let lane = coil_rt_urem(i, k);
+    if k > 2 {
+        return lane < 64 && ((mask >> lane) & 1) == 1;
+    }
+    if lane != 0 {
+        return false;
+    }
+    let t = wd(words, wrapping_add(i, 1));
+    return t >= 0 && t < 64 && ((mask >> t) & 1) == 1;
+}
+
+// Whether lane array `o` is one, and its words per element (0: not).
+#[no_alloc]
+fn lanes_k(int o) -> int {
+    if o == 0 ||
+       load8(o) != KIND_ARRAY ||
+       load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT)) != LAYOUT_ARRAY_LANES_TAG {
+        return 0;
+    }
+    return load8(wrapping_add(o, LAYOUT_ARRAY_STRIDE_AT));
+}
+
+// The words of elements `from` to `to` (excluded) of lane array `o` gain
+// (`how` 0) or lose (1) an owner where they name objects.
+#[no_alloc]
+fn lane_counts(int ctx, int o, int from, int to, int how) {
+    let mask = load64(wrapping_add(o, LAYOUT_ARRAY_TAG_MASK_AT));
+    if mask == 0 {
+        return;
+    }
+    let k = lanes_k(o);
+    let words = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT));
+    let i = wrapping_mul(from, k);
+    let end = wrapping_mul(to, k);
+    while i < end {
+        if lane_is_ref(words, k, mask, i) {
+            rc(ctx, wd(words, i), how);
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// The element count of lane array `o`.
+#[no_alloc]
+fn lanes_len(int o) -> int {
+    return coil_rt_udiv(load64(wrapping_add(o, LAYOUT_ARRAY_LANES_LEN_AT)), lanes_k(o));
+}
+
+// A new lane array of the `n` words at `words`, `k` per element, tag
+// mask `mask`; its object words gain it as an owner.
+#[no_alloc]
+fn new_lanes(int ctx, int words, int n, int k, int mask) -> int {
+    let o = new_object(ctx, LAYOUT_INLINE_CLASSES, KIND_ARRAY);
+    store8(wrapping_add(o, LAYOUT_ARRAY_STRIDE_AT), k);
+    store8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT), LAYOUT_ARRAY_LANES_TAG);
+    store64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT), copy_bytes(words, wrapping_mul(n, 8)));
+    store64(wrapping_add(o, LAYOUT_ARRAY_LANES_LEN_AT), n);
+    store64(wrapping_add(o, LAYOUT_ARRAY_LANES_CAP_AT), n);
+    store64(wrapping_add(o, LAYOUT_ARRAY_TAG_MASK_AT), mask);
+    store64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(n, 8));
+    if mask != 0 && n > 0 {
+        store8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT), 1);
+        lane_counts(ctx, o, 0, lanes_len(o), 0);
+    }
+    return o;
+}
+
+// Room in lane array `o` for `extra` more words; its words.
+#[no_alloc]
+fn lanes_reserve(int o, int extra) -> int {
+    let used = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_LEN_AT));
+    let cap = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_CAP_AT));
+    let ptr = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT));
+    if wrapping_add(used, extra) <= cap {
+        return ptr;
+    }
+    let grown = wrapping_add(wrapping_mul(cap, 2), extra);
+    if cap == 0 {
+        ptr = malloc(wrapping_mul(grown, 8));
+    } else {
+        ptr = realloc(ptr, wrapping_mul(grown, 8));
+    }
+    if ptr == 0 {
+        out_of_memory();
+    }
+    store64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT), ptr);
+    store64(wrapping_add(o, LAYOUT_ARRAY_LANES_CAP_AT), grown);
+    store64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(grown, 8));
+    return ptr;
+}
+
+// The shared empty tuple.
+#[no_alloc]
+fn empty_tuple(int ctx) -> int {
+    let cell = wrapping_add(state(ctx), RT_EMPTY_TUPLE);
+    if load64(cell) != 0 {
+        return load64(cell);
+    }
+    let o = new_object(ctx, LAYOUT_ENUM_CLASS, KIND_ENUM);
+    store32(wrapping_add(o, LAYOUT_HEADER_COUNT), LAYOUT_COUNT_IMMORTAL);
+    store32(wrapping_add(o, LAYOUT_ENUM_TAG_AT), LAYOUT_PRODUCT_TAG);
+    fill_store(o, 0, 0, 0, 0);
+    store64(cell, o);
+    return o;
+}
+
+// A new enum object of tag `tag` with the `n` words at `words` (0: zeros)
+// of packed kinds `kinds`, which gain it as an owner.
+#[no_alloc]
+fn new_enum(int ctx, int tag, int words, int n, int kinds) -> int {
+    let o = new_object(ctx, LAYOUT_ENUM_CLASS, KIND_ENUM);
+    store32(wrapping_add(o, LAYOUT_ENUM_TAG_AT), tag);
+    fill_store(o, words, n, kinds, 0);
+    retain_words(ctx, store_at(o), n, kinds);
+    return o;
+}
+
+// A two-word element `[lo, hi]` as one word (`machine::native::lane_box`):
+// a tuple of two numbers when `payload_mask` is 0, else the variant of
+// tag `hi`, with payload `lo` (the empty tuple under `unit_mask`) when it
+// has one.
+#[no_alloc]
+fn lane_box(int ctx, int lo, int hi, int tag_mask, int payload_mask, int unit_mask) -> int {
+    if payload_mask == 0 {
+        let t = new_enum(ctx, LAYOUT_PRODUCT_TAG, 0, 2, WORD_SCALAR | (WORD_SCALAR << 2));
+        store64(store_at(t), lo);
+        store64(wrapping_add(store_at(t), 8), hi);
+        return t;
+    }
+    let tag = hi & 4294967295;
+    let bit = 0;
+    if tag < 64 {
+        bit = 1 << tag;
+    }
+    if payload_mask & bit == 0 {
+        return unit_enum(ctx, tag);
+    }
+    let payload = lo;
+    let kind = WORD_SCALAR;
+    if unit_mask & bit != 0 {
+        payload = empty_tuple(ctx);
+        kind = WORD_POINTER;
+    } else if tag_mask & bit != 0 {
+        kind = WORD_POINTER;
+    }
+    let o = new_enum(ctx, tag, 0, 1, kind);
+    store64(store_at(o), payload);
+    if kind == WORD_POINTER {
+        rc(ctx, payload, 0);
+    }
+    return o;
+}
+
+// `coil_native_lane_view(addr, for_store, k, out)`: a lane array of `k`
+// words per element in place, `(pointer, element count)` to `out`; 0 for
+// anything else.
+#[no_alloc]
+fn lanes_view(int addr, int for_store, int k, int out) -> int {
+    if lanes_k(addr) != k || k == 0 {
+        return 0;
+    }
+    if for_store != 0 && load64(wrapping_add(addr, LAYOUT_ARRAY_TAG_MASK_AT)) != 0 {
+        store8(wrapping_add(addr, LAYOUT_ARRAY_REFS_AT), 1);
+    }
+    store64(out, load64(wrapping_add(addr, LAYOUT_ARRAY_LANES_PTR_AT)));
+    store64(wrapping_add(out, 8), lanes_len(addr));
+    return 1;
+}
+
+// Out of range: the trap, and 0.
+#[no_alloc]
+fn out_of_range(int ctx) -> int {
+    store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 5);
+    return bail(ctx);
+}
+
+// Whether `index` is an element of the one-word array `o`.
+#[no_alloc]
+fn word_in_range(int o, int index) -> bool {
+    return index >= 0 && index < words_len(o);
+}
+
+// `coil_native_lane_index(ctx, addr, index)`: element `index`'s first
+// word, its second in the context's second return word.
+#[no_alloc]
+fn lanes_index(int ctx, int addr, int index) -> int {
+    let k = lanes_k(addr);
+    if k == 2 {
+        if index < 0 || index >= lanes_len(addr) {
+            return out_of_range(ctx);
+        }
+        let w = load64(wrapping_add(addr, LAYOUT_ARRAY_LANES_PTR_AT));
+        let at = wrapping_mul(index, 2);
+        store64(wrapping_add(ctx, LAYOUT_CTX_RET_HI), wd(w, wrapping_add(at, 1)));
+        return wd(w, at);
+    }
+    if words_of(addr) == 0 {
+        return bail(ctx);
+    }
+    if !word_in_range(addr, index) {
+        return out_of_range(ctx);
+    }
+    let b = wd(words_of(addr), index);
+    if b == 0 || load8(b) != KIND_ENUM {
+        return bail(ctx);
+    }
+    if is_tuple(b) {
+        if store_len(b) != 2 {
+            return bail(ctx);
+        }
+        store64(wrapping_add(ctx, LAYOUT_CTX_RET_HI), load64(wrapping_add(store_at(b), 8)));
+        return load64(store_at(b));
+    }
+    store64(wrapping_add(ctx, LAYOUT_CTX_RET_HI), load32(wrapping_add(b, LAYOUT_ENUM_TAG_AT)));
+    if store_len(b) == 0 {
+        return 0;
+    }
+    return load64(store_at(b));
+}
+
+// Element `index` of the one-word array `o` takes `boxed`, which it now
+// owns; the old element loses it.
+#[no_alloc]
+fn store_boxed(int ctx, int o, int index, int boxed) {
+    let at = wrapping_add(words_of(o), wrapping_mul(index, 8));
+    let old = load64(at);
+    store64(at, boxed);
+    store8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT), 1);
+    if load8(wrapping_add(o, LAYOUT_ARRAY_ELEM_KIND_AT)) != WORD_SCALAR {
+        rc(ctx, boxed, 0);
+        rc(ctx, old, 1);
+    }
+}
+
+// Element `index` of lane array `o` (in range) takes the `k` words at
+// `words`: those it names gain it (first, so an old one that is also new
+// keeps its count), then the old ones lose it.
+#[no_alloc]
+fn lanes_set(int ctx, int o, int index, int words) {
+    let k = lanes_k(o);
+    let mask = load64(wrapping_add(o, LAYOUT_ARRAY_TAG_MASK_AT));
+    let at = wrapping_add(
+        load64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT)),
+        wrapping_mul(wrapping_mul(index, k), 8),
+    );
+    if mask == 0 {
+        memcpy(at, words, wrapping_mul(k, 8));
+        return;
+    }
+    store8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT), 1);
+    let j = 0;
+    while j < k {
+        if lane_is_ref(words, k, mask, j) {
+            rc(ctx, wd(words, j), 0);
+        }
+        j = wrapping_add(j, 1);
+    }
+    if k == 2 {
+        let old = wd(at, 0);
+        let named = lane_is_ref(at, 2, mask, 0);
+        memcpy(at, words, 16);
+        if named {
+            rc(ctx, old, 1);
+        }
+        return;
+    }
+    let was = malloc(wrapping_mul(k, 8));
+    if was == 0 {
+        out_of_memory();
+    }
+    memcpy(was, at, wrapping_mul(k, 8));
+    memcpy(at, words, wrapping_mul(k, 8));
+    j = 0;
+    while j < k {
+        if lane_is_ref(was, k, mask, j) {
+            rc(ctx, wd(was, j), 1);
+        }
+        j = wrapping_add(j, 1);
+    }
+    free(was);
+}
+
+// Append the `k` words at `words` to lane array `o`; those it names gain
+// it.
+#[no_alloc]
+fn lanes_append(int ctx, int o, int words) {
+    let k = lanes_k(o);
+    let ptr = lanes_reserve(o, k);
+    let used = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_LEN_AT));
+    memcpy(wrapping_add(ptr, wrapping_mul(used, 8)), words, wrapping_mul(k, 8));
+    store64(wrapping_add(o, LAYOUT_ARRAY_LANES_LEN_AT), wrapping_add(used, k));
+    if load64(wrapping_add(o, LAYOUT_ARRAY_TAG_MASK_AT)) != 0 {
+        store8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT), 1);
+        let n = lanes_len(o);
+        lane_counts(ctx, o, wrapping_sub(n, 1), n, 0);
+    }
+}
+
+// `coil_native_lane_store(ctx, addr, index, lo, hi, tag_mask,
+// payload_mask, unit_mask)`: `[lo, hi]` as element `index`.
+#[no_alloc]
+fn lanes_store(
+    int ctx,
+    int addr,
+    int index,
+    int lo,
+    int hi,
+    int tag_mask,
+    int payload_mask,
+    int unit_mask,
+) -> int {
+    let k = lanes_k(addr);
+    if k == 2 {
+        if index < 0 || index >= lanes_len(addr) {
+            return out_of_range(ctx);
+        }
+        let pair = wrapping_add(state(ctx), RT_PAIR);
+        store64(pair, lo);
+        store64(wrapping_add(pair, 8), hi);
+        lanes_set(ctx, addr, index, pair);
+        return 1;
+    }
+    if words_of(addr) == 0 || !word_in_range(addr, index) {
+        return out_of_range(ctx);
+    }
+    store_boxed(ctx, addr, index, lane_box(ctx, lo, hi, tag_mask, payload_mask, unit_mask));
+    return 1;
+}
+
+// `coil_native_lane_push(ctx, addr, lo, hi, tag_mask, payload_mask,
+// unit_mask)`: `[lo, hi]` appended; returns the array.
+#[no_alloc]
+fn lanes_push(
+    int ctx,
+    int addr,
+    int lo,
+    int hi,
+    int tag_mask,
+    int payload_mask,
+    int unit_mask,
+) -> int {
+    let k = lanes_k(addr);
+    if k == 2 {
+        let pair = wrapping_add(state(ctx), RT_PAIR);
+        store64(pair, lo);
+        store64(wrapping_add(pair, 8), hi);
+        lanes_append(ctx, addr, pair);
+        return addr;
+    }
+    if k != 0 {
+        return bail(ctx);
+    }
+    return push(ctx, addr, lane_box(ctx, lo, hi, tag_mask, payload_mask, unit_mask));
+}
+
+// Symbol `i` of a wide element's nesting (`common::lane_nest_pack`): 1
+// opens a tuple, 2 a leaf, 3 closes one, 0 ends; a flat element of `k`
+// leaves when both words are 0.
+#[no_alloc]
+fn nest_sym(int lo, int hi, int k, int i) -> int {
+    if lo == 0 && hi == 0 {
+        if i < k {
+            return 2;
+        }
+        return 0;
+    }
+    if i >= 64 {
+        return 0;
+    }
+    if i < 32 {
+        return (lo >> wrapping_mul(i, 2)) & 3;
+    }
+    return (hi >> wrapping_mul(wrapping_sub(i, 32), 2)) & 3;
+}
+
+// The tuple of the wide element words at `words` from the nesting's
+// cursor `cur` (symbol, leaf), word `j` a pointer item when bit `j` of
+// `mask` is set; a nested one ends at its closing symbol.
+#[no_alloc]
+fn box_wide(int ctx, int words, int mask, int lo, int hi, int k, int cur) -> int {
+    let items = malloc(128);
+    if items == 0 {
+        out_of_memory();
+    }
+    let kinds = 0;
+    let n = 0;
+    let going = true;
+    while going && n < 16 {
+        let s = nest_sym(lo, hi, k, load64(cur));
+        if s == 0 {
+            going = false;
+        } else {
+            store64(cur, wrapping_add(load64(cur), 1));
+            if s == 3 {
+                going = false;
+            } else {
+                let item = 0;
+                let kind = WORD_POINTER;
+                if s == 1 {
+                    item = box_wide(ctx, words, mask, lo, hi, k, cur);
+                } else {
+                    let leaf = load64(wrapping_add(cur, 8));
+                    item = wd(words, leaf);
+                    if ((mask >> leaf) & 1) == 0 {
+                        kind = WORD_SCALAR;
+                    }
+                    store64(wrapping_add(cur, 8), wrapping_add(leaf, 1));
+                }
+                wd_set(items, n, item);
+                kinds = kinds | (kind << wrapping_mul(n, 2));
+                n = wrapping_add(n, 1);
+            }
+        }
+    }
+    let t = new_enum(ctx, LAYOUT_PRODUCT_TAG, items, n, kinds);
+    free(items);
+    return t;
+}
+
+// A wide element boxed as its tuple.
+#[no_alloc]
+fn lane_box_wide(int ctx, int words, int mask, int lo, int hi, int k) -> int {
+    let cur = calloc(2, 8);
+    if cur == 0 {
+        out_of_memory();
+    }
+    let t = box_wide(ctx, words, mask, lo, hi, k, cur);
+    free(cur);
+    return t;
+}
+
+// The leaves of the boxed wide element `b` into `out` from the cursor
+// `cur` (as `box_wide`'s); 0 when it is not such a tuple.
+#[no_alloc]
+fn unbox_wide(int b, int lo, int hi, int k, int cur, int out, bool nested) -> int {
+    if b == 0 || load8(b) != KIND_ENUM || !is_tuple(b) {
+        return 0;
+    }
+    let n = store_len(b);
+    let i = 0;
+    while i < n {
+        let s = nest_sym(lo, hi, k, load64(cur));
+        if s != 1 && s != 2 {
+            return 0;
+        }
+        store64(cur, wrapping_add(load64(cur), 1));
+        let item = load64(wrapping_add(store_at(b), wrapping_mul(i, 8)));
+        if s == 1 {
+            if unbox_wide(item, lo, hi, k, cur, out, true) == 0 {
+                return 0;
+            }
+        } else {
+            let leaf = load64(wrapping_add(cur, 8));
+            if leaf >= k {
+                return 0;
+            }
+            wd_set(out, leaf, item);
+            store64(wrapping_add(cur, 8), wrapping_add(leaf, 1));
+        }
+        i = wrapping_add(i, 1);
+    }
+    let end = nest_sym(lo, hi, k, load64(cur));
+    if nested {
+        if end != 3 {
+            return 0;
+        }
+        store64(cur, wrapping_add(load64(cur), 1));
+    } else if end != 0 {
+        return 0;
+    }
+    return 1;
+}
+
+// A wide lane helper's shape, `[tag_mask, nest_lo, nest_hi]`, read at
+// `at` when `k` says it is there (`WIDE_SHAPED`), else zeros, to `out`.
+#[no_alloc]
+fn wide_shape(int k, int at, int out) {
+    if k & 256 == 0 {
+        memset(out, 0, 24);
+        return;
+    }
+    memcpy(out, at, 24);
+}
+
+// `coil_native_lanes_index_wide(ctx, addr, index, k, out)`: element
+// `index`'s `k` words to `out` (where a shaped element's shape waits).
+#[no_alloc]
+fn lanes_index_wide(int ctx, int addr, int index, int kk, int out) -> int {
+    let shape = malloc(24);
+    if shape == 0 {
+        out_of_memory();
+    }
+    wide_shape(kk, out, shape);
+    let k = kk & 255;
+    let r = lanes_index_wide_in(
+        ctx,
+        addr,
+        index,
+        k,
+        out,
+        load64(wrapping_add(shape, 8)),
+        load64(wrapping_add(shape, 16)),
+    );
+    free(shape);
+    return r;
+}
+
+#[no_alloc]
+fn lanes_index_wide_in(int ctx, int addr, int index, int k, int out, int lo, int hi) -> int {
+    if lanes_k(addr) == k {
+        if index < 0 || index >= lanes_len(addr) {
+            return out_of_range(ctx);
+        }
+        memcpy(
+            out,
+            wrapping_add(
+                load64(wrapping_add(addr, LAYOUT_ARRAY_LANES_PTR_AT)),
+                wrapping_mul(wrapping_mul(index, k), 8),
+            ),
+            wrapping_mul(k, 8),
+        );
+        return 1;
+    }
+    if words_of(addr) == 0 {
+        return bail(ctx);
+    }
+    if !word_in_range(addr, index) {
+        return out_of_range(ctx);
+    }
+    let cur = calloc(2, 8);
+    if cur == 0 {
+        out_of_memory();
+    }
+    let ok = unbox_wide(wd(words_of(addr), index), lo, hi, k, cur, out, false) != 0 &&
+             load64(wrapping_add(cur, 8)) == k;
+    free(cur);
+    if !ok {
+        return bail(ctx);
+    }
+    return 1;
+}
+
+// `coil_native_lanes_store_wide(ctx, addr, index, words, k)`.
+#[no_alloc]
+fn lanes_store_wide(int ctx, int addr, int index, int words, int kk) -> int {
+    let k = kk & 255;
+    let shape = malloc(24);
+    if shape == 0 {
+        out_of_memory();
+    }
+    wide_shape(kk, wrapping_add(words, wrapping_mul(k, 8)), shape);
+    let mask = load64(shape);
+    let lo = load64(wrapping_add(shape, 8));
+    let hi = load64(wrapping_add(shape, 16));
+    free(shape);
+    if lanes_k(addr) == k {
+        if index < 0 || index >= lanes_len(addr) {
+            return out_of_range(ctx);
+        }
+        lanes_set(ctx, addr, index, words);
+        return 1;
+    }
+    if words_of(addr) == 0 || !word_in_range(addr, index) {
+        return out_of_range(ctx);
+    }
+    store_boxed(ctx, addr, index, lane_box_wide(ctx, words, mask, lo, hi, k));
+    return 1;
+}
+
+// `coil_native_lanes_push_wide(ctx, addr, words, k)`: returns the array.
+#[no_alloc]
+fn lanes_push_wide(int ctx, int addr, int words, int kk) -> int {
+    let k = kk & 255;
+    let shape = malloc(24);
+    if shape == 0 {
+        out_of_memory();
+    }
+    wide_shape(kk, wrapping_add(words, wrapping_mul(k, 8)), shape);
+    let mask = load64(shape);
+    let lo = load64(wrapping_add(shape, 8));
+    let hi = load64(wrapping_add(shape, 16));
+    free(shape);
+    if lanes_k(addr) == k {
+        lanes_append(ctx, addr, words);
+        return addr;
+    }
+    if words_of(addr) == 0 {
+        return bail(ctx);
+    }
+    return push(ctx, addr, lane_box_wide(ctx, words, mask, lo, hi, k));
+}
+
+// `coil_native_lanes_to_words(ctx, addr, tag_mask, payload_mask,
+// unit_mask)`: a lane array turned into one word per element in place,
+// each element boxed; returns the array.
+#[no_alloc]
+fn lanes_to_words(int ctx, int addr, int tag_mask, int payload_mask, int unit_mask) -> int {
+    let k = lanes_k(addr);
+    if k < 2 {
+        return addr;
+    }
+    let n = lanes_len(addr);
+    let old = load64(wrapping_add(addr, LAYOUT_ARRAY_LANES_PTR_AT));
+    let mask = load64(wrapping_add(addr, LAYOUT_ARRAY_TAG_MASK_AT));
+    let boxes = 8;
+    if n > 0 {
+        boxes = malloc(wrapping_mul(n, 8));
+        if boxes == 0 {
+            out_of_memory();
+        }
+    }
+    let i = 0;
+    while i < n {
+        let at = wrapping_add(old, wrapping_mul(wrapping_mul(i, k), 8));
+        let b = 0;
+        if k == 2 {
+            b = lane_box(ctx, wd(at, 0), wd(at, 1), tag_mask, payload_mask, unit_mask);
+        } else {
+            b = lane_box_wide(ctx, at, mask, payload_mask, unit_mask, k);
+        }
+        rc(ctx, b, 0);
+        wd_set(boxes, i, b);
+        i = wrapping_add(i, 1);
+    }
+    // The boxes hold the elements' objects now: the lanes let go.
+    lane_counts(ctx, addr, 0, n, 1);
+    if load64(wrapping_add(addr, LAYOUT_ARRAY_LANES_CAP_AT)) > 0 {
+        free(old);
+    }
+    store8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT), LAYOUT_ARRAY_WORDS_TAG);
+    store8(wrapping_add(addr, LAYOUT_ARRAY_STRIDE_AT), 1);
+    store8(wrapping_add(addr, LAYOUT_ARRAY_ELEM_KIND_AT), WORD_POINTER);
+    store64(wrapping_add(addr, LAYOUT_ARRAY_TAG_MASK_AT), 0);
+    if n > 0 {
+        store8(wrapping_add(addr, LAYOUT_ARRAY_REFS_AT), 1);
+    }
+    store64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT), boxes);
+    store64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT), n);
+    store64(wrapping_add(addr, LAYOUT_ARRAY_CAP_AT), n);
+    store64(wrapping_add(addr, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(n, 8));
+    return addr;
+}
+
 // ---------------------------------------------------------------------
 // The map table natives (`machine::map_table`, `key_index::map_*`): a
 // table is a `Vec<int>` of words, `mask`, cells in use, live entries and
@@ -4403,7 +5163,8 @@ fn map_add_slot(int t, int cap, int h) -> int {
     let mask = wrapping_sub(cap, 1);
     let tg = map_tag(h, wd(ix, 3));
     let i = tg & mask;
-    while true {
+    let probes = 0;
+    while probes < cap {
         let c = wd(ix, wrapping_add(MAP_HEADER, i));
         if c == 0 || c & MAP_TOMB_CELL == MAP_TOMB_CELL {
             let n = words_len(t);
@@ -4418,6 +5179,7 @@ fn map_add_slot(int t, int cap, int h) -> int {
             return s;
         }
         i = wrapping_add(i, 1) & mask;
+        probes = wrapping_add(probes, 1);
     }
     return -1;
 }
@@ -4751,6 +5513,9 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     // buffer, so a string is kept as it is.
     if id == 245 {
         return a0;
+    }
+    if id == 215 {
+        return vec_stamp(ctx, a0, a1);
     }
     if id >= 217 && id <= 228 {
         return host_map(ctx, id, args, n, a0, a1, a2);
