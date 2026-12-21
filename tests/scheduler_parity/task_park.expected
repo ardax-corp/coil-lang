@@ -1,0 +1,13 @@
+enter a
+park a
+enter b
+park b
+both parked
+cleanup inner b
+cleanup outer b
+b cancelled
+resume a
+cleanup inner a
+return a
+cleanup outer a
+result 440021

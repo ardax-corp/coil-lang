@@ -1,0 +1,65 @@
+// Scheduler parity fixture (task-using): a child task parks on a channel two
+// ordinary calls below its entry, resumes with its locals and the sent value,
+// and a second child is cancelled while parked there. Cleanup events are the
+// `cleanup ...` lines; scripts/scheduler_parity.py compares them, stdout,
+// stderr and the exit status between hosted and strict AOT builds.
+use io::sync::println;
+use task::{scope, Scope, Task, TaskError, Channel};
+use io::sync::eprintln;
+
+fn inner(Channel<int> ch, int seed, string who) -> int {
+    let b_local = seed * 5;
+    defer use (who) {
+        let _ = println("cleanup inner " + who);
+    }
+    let _ = println("park " + who);
+    let v = match ch.recv() {
+        Result::Ok(v) => v,
+        Result::Err(_) => -1,
+    };
+    let _ = println("resume " + who);
+    return v * 100 + b_local;
+}
+
+fn outer(Channel<int> ch, int seed, string who) -> int {
+    let a_local = seed * 3;
+    defer use (who) {
+        let _ = println("cleanup outer " + who);
+    }
+    let _ = println("enter " + who);
+    let got = inner(ch, seed + 1, who);
+    let _ = println("return " + who);
+    return got * 1000 + a_local;
+}
+
+fn start(Scope s, Channel<int> ch, int seed, string who) -> Task<int> {
+    return s.spawn(fn () use (ch, seed, who) => outer(ch, seed, who));
+}
+
+fn main() {
+    let done: Channel<int> = task::channel(1);
+    let stuck: Channel<int> = task::channel(1);
+    let r = scope(fn (Scope s) use (done, stuck) {
+        let a = start(s, done, 7, "a");
+        let b = start(s, stuck, 2, "b");
+        task::yield_now();
+        let _ = println("both parked");
+        b.cancel();
+        let cancelled = match b.join() {
+            Result::Err(TaskError::Cancelled) => "cancelled",
+            default => "not cancelled",
+        };
+        let _ = println("b " + cancelled);
+        let _ = done.send(4);
+        match a.join() {
+            Result::Ok(n) => n,
+            Result::Err(_) => -1,
+        }
+    });
+    let v = match r {
+        Result::Ok(n) => n,
+        Result::Err(_) => -2,
+    };
+    let _ = println("result " + v.show());
+    let _ = eprintln("stderr done");
+}
