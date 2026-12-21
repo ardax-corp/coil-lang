@@ -127,8 +127,12 @@ def check_returned_values(base, build, deps):
         ("forward", 77, ("--root", deps / "toml/src")),
         ("propagate", 87, ("--root", deps / "toml/src")),
         ("lookup", 211, ("--root", deps / "toml/src")),
+        ("key", 82, ("--root", deps / "toml/src")),
         ("option", 106, ("--root", deps / "toml/src")),
         ("branch", 4, ()),
+        ("zero", 2, ()),
+        ("list", 16, ("--allow-read",)),
+        ("tuple", 12, ("--allow-read",)),
         ("empty", 0, ()),
         ("mount", 1, ()),
         ("copy", 6, ()),
@@ -145,7 +149,7 @@ def check_returned_values(base, build, deps):
     ):
         src = base / (name + ".coil")
         src.write_bytes(Path(f"tests/runtime_free_parser/{name}.coil.in").read_bytes())
-        if name in ("propagate", "lookup", "option"):
+        if name in ("propagate", "lookup", "option", "key"):
             decoder = (base / "forward.coil").read_text().split("// TEST", 1)[0]
             src.write_text(decoder + src.read_text())
         check_allocations(base, build, deps, src, count, extra=extra)
@@ -181,7 +185,34 @@ def check_scratch(base, build, deps):
     print("Scratch paths, wall time and directory errors matched")
 
 
+def check_capture(base, build, deps):
+    # The pinned Linux shell helper explicitly launches POSIX sh.
+    folder = Path("tests/runtime_free_parser")
+    prefix = (folder / "scratch.coil.in").read_text().split("fn main()", 1)[0]
+    src = base / "capture.coil"
+    src.write_text(prefix + (folder / "capture.coil.in").read_text())
+    for strict in (False, True):
+        home = base / f"capture home π {strict}"
+        home.mkdir()
+        exe = base / f"capture-{strict}"
+        archive = base / "missing.a" if strict else build / "libcoil.a"
+        sp.run([build / "coil", "package", "--no-build-cache", "--allow-exec",
+                "--allow-env", "--allow-read", "--allow-write", "--allow-exit",
+                "--root", deps / "stdlib/src", src, "-o", exe,
+                *(["--runtime-free"] if strict else [])], check=True,
+               env=dict(os.environ, COIL_RT_LIB=str(archive)))
+        if strict:
+            audit(exe, threaded=False)
+        for path, code in [("/bin:/usr/bin", 0), (str(home), 2), ("/bin:/usr/bin", 0)]:
+            run = sp.run([exe], env={"PATH": path, "HOME": str(home)}, cwd=base,
+                         capture_output=True, timeout=15)
+            assert (run.returncode, run.stdout, run.stderr) == (code, b"", b""), run
+            assert not list((home / ".cache/spool/tmp").iterdir())
+    print("POSIX shell capture, missing sh and cleanup matched")
+
+
 def gate(base, build, deps):
+    check_capture(base, build, deps)
     check_scratch(base, build, deps)
     check_returned_values(base, build, deps)
     check_temporary(base, build, deps)

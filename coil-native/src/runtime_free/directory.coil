@@ -10,13 +10,13 @@ extern "c" {
 fn rf_directory(int path, int slot, int watch) -> int {
     coil_bootstrap_rf_assign(slot, 0, 0);
     let cursor = rf_dir_open(path);
-    if cursor == 0 { return 0; }
+    if cursor < 0 { return cursor; }
     while true {
         let name = rf_dir_next(cursor);
         if name == 0 { break; }
-        if name == 1 {
+        if name < 0 {
             coil_bootstrap_rf_assign(slot, 0, 0);
-            return 0;
+            return name;
         }
         store64(watch, name);
         coil_bootstrap_rf_append(slot, slot, name, 0);

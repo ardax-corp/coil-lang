@@ -66,6 +66,21 @@ fn rf_byte_view(int slot, int n) -> int {
     return coil_bootstrap_rf_assign(slot, block, 0);
 }
 
+// Scalar arrays use word counts for both the initialized prefix and the view.
+// Reserve the whole array before publishing any initialized elements.
+fn rf_zero_words(int slot, int count) -> int {
+    if count <= 0 || count > 1152921504606846971 { return rf_exit(1); }
+    let view = coil_bootstrap_rf_byte_view(slot, count << 3);
+    let block = load64(view);
+    let i = 0;
+    while i < count {
+        store64(wrapping_add(block, wrapping_add(32, i << 3)), 0);
+        i = wrapping_add(i, 1);
+    }
+    store64(wrapping_add(block, 8), count);
+    return coil_bootstrap_rf_assign(slot, block, count);
+}
+
 // The new slot is independent of the source. Publish the initialized
 // prefix only after the bytes have been copied, including on slot reuse.
 fn rf_copy_bytes(int slot, int data, int length) -> int {

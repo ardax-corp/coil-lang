@@ -559,6 +559,14 @@ reaping, pipes and process configuration are outside this profile. The
 compiler checks the registered release body and requires the immediate
 wait before accepting a child. No Windows or Darwin process path is enabled.
 
+The parser gate also packages a Linux capture helper using POSIX `sh`.
+The shell comes from PATH. The gate checks a missing shell, literal UTF-8
+arguments, child exit 7 and scratch cleanup. A checked
+`Result<(int, string), string>` can transfer a full-width integer alongside
+the existing tagged text result. The callee copies a retained string before
+its frame closes. The caller watches that allocation and unpacks the pair
+on the success edge only. This requires immediate ordered projection.
+
 ### Text and packed vector ownership
 
 The sequential profile can stage owned text on loop edges before replacing
@@ -726,11 +734,21 @@ The gate exercises reset, growth, final drop and allocation failures
 before exit. It does not create a graphics device.
 
 A constant record factory may return a fully initialized scalar record
-for a read-only local loan. This does not support a foreign function
-returning a struct by value. Single-threaded GNU Linux x64 programs may
-also project `list_dir(path).ok()`. The adapter closes its cursor before
+for a read-only local loan. All-zero scalar array literals in that record
+use independent word views. The compiler checks the packed field kinds
+and every element. Repeated construction inside a loop, storing records
+in a vector and foreign struct returns by value remain unsupported.
+
+Single-threaded GNU Linux x64 programs may project `list_dir(path).ok()`
+or match the result directly. The adapter closes its cursor before
 return or fatal allocation exit. Coil owns the sorted vector and its
-UTF-8 names. Inspecting an error still requires a full IoError payload.
+UTF-8 names. A direct error projection can pass the fieldless IoError
+tag to a helper that only matches its variants. The compiler derives
+discriminants from the built-in enum. No boxed error pointer escapes.
+
+A helper returning an indexed text field can copy the element before
+releasing the pinned source column if another return arm proves the
+result is text with a string literal.
 
 MIR destination propagation removes trivial receiver merges before checking
 exclusive use. Recursive calls require the same checked signature on the

@@ -715,10 +715,25 @@ int64_t rf_copy_cstr(int64_t ptr) {
 }
 #ifdef RF_DIRECTORY
 // Strict single-threaded calls never yield or reenter while a DIR is open.
+// Valid userspace addresses are positive on GNU Linux x64. On failure
+// return ~tag so even the first IoError is distinct from end of stream.
+static int64_t dir_error(int code) {
+    switch (code) {
+    case EAGAIN: return ~RF_IO_WouldBlock;
+    case ENOENT: return ~RF_IO_NotFound;
+    case EACCES: case EPERM: return ~RF_IO_PermissionDenied;
+    case EINVAL: return ~RF_IO_InvalidInput;
+    case ENOTDIR: return ~RF_IO_NotADirectory;
+    case EEXIST: return ~RF_IO_AlreadyExists;
+    case ETIMEDOUT: return ~RF_IO_TimedOut;
+    case EMFILE: case ENFILE: return ~RF_IO_TooManyOpenFiles;
+    default: return ~RF_IO_Other;
+    }
+}
 int64_t rf_dir_open(int64_t path) {
     if (active_dir) abort();
     active_dir = opendir((const char *)(intptr_t)path);
-    return (intptr_t)active_dir;
+    return active_dir ? (intptr_t)active_dir : dir_error(errno);
 }
 int64_t rf_dir_next(int64_t cursor) {
     if (!active_dir || (intptr_t)active_dir != cursor) abort();
@@ -726,7 +741,7 @@ int64_t rf_dir_next(int64_t cursor) {
         errno = 0;
         struct dirent *entry = readdir(active_dir);
         if (!entry) {
-            int failed = errno != 0;
+            int64_t failed = errno ? dir_error(errno) : 0;
             closedir(active_dir);
             active_dir = NULL;
             return failed;

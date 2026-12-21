@@ -397,6 +397,11 @@ pub(super) fn package(
     }
     if directory {
         adapter.push_str("#define RF_DIRECTORY 1\n");
+        // Linux directory errors use the hosted IoError discriminants.
+        // Only the target C compiler supplies the errno constants.
+        for (i, name) in common::BUILTIN_IO_ERROR_VARIANTS.iter().enumerate() {
+            adapter.push_str(&format!("#define RF_IO_{name} {i}\n"));
+        }
     }
     if metadata {
         adapter.push_str("#define RF_METADATA 1\n");

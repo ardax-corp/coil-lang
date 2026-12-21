@@ -12,6 +12,7 @@ pub(super) enum Field {
     // An inline empty pointer array does not establish its element type.
     // Only a length projection is supported.
     Vacant,
+    ZeroWords(usize),
     Data(Kind, Option<(Label, i64)>),
     Scalar(i64),
     Nested(u32),
@@ -87,14 +88,28 @@ pub(super) fn constructor(
             else {
                 return None;
             };
-            if !elems.is_empty()
-                || object != dest
-                || *kinds != common::PackedKinds::from(common::WORD_POINTER)
-                || !params.is_empty()
-            {
+            if object != dest || !params.is_empty() {
                 return None;
             }
-            values.insert(*v, Field::Vacant);
+            let field = if elems.is_empty()
+                && *kinds == common::PackedKinds::from(common::WORD_POINTER)
+            {
+                Field::Vacant
+            } else if !elems.is_empty() && *kinds == common::PackedKinds::from(common::WORD_SCALAR)
+            {
+                // Every element must be a distinct literal zero. Reject
+                // aliases and preserve all effects in the prefix.
+                for e in elems {
+                    if f.ty(*e) != MirTy::I64 || !matches!(values.remove(e), Some(Field::Scalar(0)))
+                    {
+                        return None;
+                    }
+                }
+                Field::ZeroWords(elems.len())
+            } else {
+                return None;
+            };
+            values.insert(*v, field);
             continue;
         }
         let field = match i {
@@ -181,7 +196,11 @@ pub(super) fn constructor(
             && result.iter().all(|x| {
                 matches!(
                     x,
-                    Field::Scalar(_) | Field::Empty | Field::Vacant | Field::Data(..)
+                    Field::Scalar(_)
+                        | Field::Empty
+                        | Field::Vacant
+                        | Field::ZeroWords(_)
+                        | Field::Data(..)
                 )
             })
             || result.len() >= 2 && result.iter().any(|x| matches!(x, Field::Input(_))))
@@ -217,6 +236,17 @@ pub(super) fn construct(
             Field::Nested(_) | Field::Number(_) => return None,
             Field::Scalar(n) => {
                 words.push(constant(types, out, n));
+                continue;
+            }
+            Field::ZeroWords(length) => {
+                let slot = views.slot(types);
+                let count = constant(types, out, i64::try_from(length).ok()?);
+                out.push(direct(
+                    fresh(types),
+                    "coil_bootstrap_rf_zero_words",
+                    &[slot, count],
+                ));
+                words.push(slot);
                 continue;
             }
             Field::Data(_, seed) => {

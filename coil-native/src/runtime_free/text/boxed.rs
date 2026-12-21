@@ -921,3 +921,49 @@ pub(super) fn specialize_tag(f: &mut MirFunc, input: ValueId, known: u32) -> Opt
     f.verify().ok()?;
     f.verify_dominance().ok()
 }
+
+// A dynamic fieldless enum may feed only tag tests. No boxed pointer
+// exists, so reject every other use before replacing the parameter.
+pub(super) fn dynamic_tag(f: &mut MirFunc, input: ValueId) -> Option<()> {
+    if f.cleanup.is_some() || f.ty(input) != MirTy::HeapRef {
+        return None;
+    }
+    for b in &mut f.blocks {
+        if b.insts.iter().any(|i| i.operands().contains(&input)) {
+            return None;
+        }
+        if let Some(Terminator::JumpIfMatch {
+            scrutinee,
+            tag,
+            taken,
+            not_taken,
+            ref payloads,
+        }) = b.term
+            && scrutinee == input
+        {
+            if !payloads.is_empty() {
+                return None;
+            }
+            let expected = constant(&mut f.types, &mut b.insts, i64::from(tag));
+            let cond = fresh(&mut f.types);
+            f.types[cond.index()] = MirTy::Bool;
+            b.insts.push(Cmp {
+                dest: cond,
+                op: MirCmpOp::Eq,
+                ty: MirTy::I64,
+                lhs: input,
+                rhs: expected,
+            });
+            b.term = Some(Terminator::Br {
+                cond,
+                taken,
+                not_taken,
+            });
+        } else if b.term.as_ref()?.uses().any(|v| v == input) {
+            return None;
+        }
+    }
+    f.types[input.index()] = MirTy::I64;
+    f.verify().ok()?;
+    f.verify_dominance().ok()
+}
