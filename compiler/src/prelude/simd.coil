@@ -1,0 +1,161 @@
+use target;
+
+/// Two double-precision lanes, in tuple order. Native code uses Cranelift
+/// f64x2 arithmetic. Interpreted code evaluates the same Coil expressions.
+type F64x2 = (float, float);
+
+/// Add corresponding lanes, returning (a0 + b0, a1 + b1).
+#[inline(never)]
+fn add2(F64x2 a, F64x2 b) -> F64x2 {
+    let (a0, a1) = a;
+    let (b0, b1) = b;
+    return (a0 + b0, a1 + b1);
+}
+
+/// Subtract corresponding lanes, returning (a0 - b0, a1 - b1).
+#[inline(never)]
+fn sub2(F64x2 a, F64x2 b) -> F64x2 {
+    let (a0, a1) = a;
+    let (b0, b1) = b;
+    return (a0 - b0, a1 - b1);
+}
+
+/// Multiply corresponding lanes, returning (a0 * b0, a1 * b1).
+#[inline(never)]
+fn mul2(F64x2 a, F64x2 b) -> F64x2 {
+    let (a0, a1) = a;
+    let (b0, b1) = b;
+    return (a0 * b0, a1 * b1);
+}
+
+/// Divide corresponding lanes, returning (a0 / b0, a1 / b1).
+#[inline(never)]
+fn div2(F64x2 a, F64x2 b) -> F64x2 {
+    let (a0, a1) = a;
+    let (b0, b1) = b;
+    return (a0 / b0, a1 / b1);
+}
+
+/// Compute a[i] + b[i] in a fresh vector. Panics if lengths differ.
+fn add(Vec<float> a, Vec<float> b) -> Vec<float> {
+    let n = a.len();
+    if n != b.len() {
+        panic "simd: vector lengths must match";
+    }
+    let out: Vec<float> = Vec::with_capacity(n);
+    let i = 0;
+    while i + 1 < n {
+        let (lo, hi) = add2((a[i], a[i + 1]), (b[i], b[i + 1]));
+        out.push(lo);
+        out.push(hi);
+        i += 2;
+    }
+    if i < n {
+        out.push(a[i] + b[i]);
+    }
+    return out;
+}
+
+/// Compute a[i] - b[i] in a fresh vector. Panics if lengths differ.
+fn sub(Vec<float> a, Vec<float> b) -> Vec<float> {
+    let n = a.len();
+    if n != b.len() {
+        panic "simd: vector lengths must match";
+    }
+    let out: Vec<float> = Vec::with_capacity(n);
+    let i = 0;
+    while i + 1 < n {
+        let (lo, hi) = sub2((a[i], a[i + 1]), (b[i], b[i + 1]));
+        out.push(lo);
+        out.push(hi);
+        i += 2;
+    }
+    if i < n {
+        out.push(a[i] - b[i]);
+    }
+    return out;
+}
+
+/// Compute a[i] * b[i] in a fresh vector. Panics if lengths differ.
+fn mul(Vec<float> a, Vec<float> b) -> Vec<float> {
+    let n = a.len();
+    if n != b.len() {
+        panic "simd: vector lengths must match";
+    }
+    let out: Vec<float> = Vec::with_capacity(n);
+    let i = 0;
+    while i + 1 < n {
+        let (lo, hi) = mul2((a[i], a[i + 1]), (b[i], b[i + 1]));
+        out.push(lo);
+        out.push(hi);
+        i += 2;
+    }
+    if i < n {
+        out.push(a[i] * b[i]);
+    }
+    return out;
+}
+
+/// Compute a[i] / b[i] in a fresh vector. Panics if lengths differ.
+fn div(Vec<float> a, Vec<float> b) -> Vec<float> {
+    let n = a.len();
+    if n != b.len() {
+        panic "simd: vector lengths must match";
+    }
+    let out: Vec<float> = Vec::with_capacity(n);
+    let i = 0;
+    while i + 1 < n {
+        let (lo, hi) = div2((a[i], a[i + 1]), (b[i], b[i + 1]));
+        out.push(lo);
+        out.push(hi);
+        i += 2;
+    }
+    if i < n {
+        out.push(a[i] / b[i]);
+    }
+    return out;
+}
+
+comptime if target::arch() == "x86_64" {
+    /// SSE2 packed doubles on x86_64. Equivalent to add2.
+    fn mm_add_pd(F64x2 a, F64x2 b) -> F64x2 {
+        return add2(a, b);
+    }
+
+    /// SSE2 packed doubles on x86_64. Equivalent to sub2.
+    fn mm_sub_pd(F64x2 a, F64x2 b) -> F64x2 {
+        return sub2(a, b);
+    }
+
+    /// SSE2 packed doubles on x86_64. Equivalent to mul2.
+    fn mm_mul_pd(F64x2 a, F64x2 b) -> F64x2 {
+        return mul2(a, b);
+    }
+
+    /// SSE2 packed doubles on x86_64. Equivalent to div2.
+    fn mm_div_pd(F64x2 a, F64x2 b) -> F64x2 {
+        return div2(a, b);
+    }
+}
+
+comptime if target::arch() == "aarch64" {
+    /// NEON packed doubles on aarch64. Equivalent to add2.
+    fn vaddq_f64(F64x2 a, F64x2 b) -> F64x2 {
+        return add2(a, b);
+    }
+
+    /// NEON packed doubles on aarch64. Equivalent to sub2.
+    fn vsubq_f64(F64x2 a, F64x2 b) -> F64x2 {
+        return sub2(a, b);
+    }
+
+    /// NEON packed doubles on aarch64. Equivalent to mul2.
+    fn vmulq_f64(F64x2 a, F64x2 b) -> F64x2 {
+        return mul2(a, b);
+    }
+
+    /// NEON packed doubles on aarch64. Equivalent to div2.
+    fn vdivq_f64(F64x2 a, F64x2 b) -> F64x2 {
+        return div2(a, b);
+    }
+}

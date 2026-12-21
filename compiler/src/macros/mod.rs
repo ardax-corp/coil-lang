@@ -45,6 +45,10 @@ pub const PROCESS_MODULE: &str = "process";
 /// Source of the embedded `process` module.
 pub const PROCESS_SOURCE: &str = include_str!("../prelude/process.coil");
 
+/// Portable float operations and explicit CPU backend selection.
+pub const SIMD_MODULE: &str = "simd";
+pub const SIMD_SOURCE: &str = include_str!("../prelude/simd.coil");
+
 /// Module path of the embedded signal API (`use signal::{Signal, Action}`).
 pub const SIGNAL_MODULE: &str = "signal";
 
@@ -394,6 +398,10 @@ pub fn process_module_path() -> PathBuf {
     PathBuf::from("<coil>/process.coil")
 }
 
+pub fn simd_module_path() -> PathBuf {
+    PathBuf::from("<coil>/simd.coil")
+}
+
 /// Pseudo path of the embedded `signal` module.
 pub fn signal_module_path() -> PathBuf {
     PathBuf::from("<coil>/signal.coil")
@@ -439,6 +447,8 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
         Some(TASK_SOURCE)
     } else if path == process_module_path() {
         Some(PROCESS_SOURCE)
+    } else if path == simd_module_path() {
+        Some(SIMD_SOURCE)
     } else if path == signal_module_path() {
         Some(SIGNAL_SOURCE)
     } else if path == arbitrary_module_path() {
@@ -471,12 +481,13 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
 }
 
 /// The modules the compiler embeds (`compiler/src/prelude/*.coil`).
-pub const EMBEDDED_MODULES: [&str; 17] = [
+pub const EMBEDDED_MODULES: [&str; 18] = [
     MEM_MODULE,
     MACRO_MODULE,
     DERIVE_MODULE,
     TASK_MODULE,
     PROCESS_MODULE,
+    SIMD_MODULE,
     SIGNAL_MODULE,
     ARBITRARY_MODULE,
     CORE_MODULE,
@@ -501,6 +512,8 @@ pub fn embedded_module(path: &Path) -> Option<&'static str> {
         Some(TASK_MODULE)
     } else if path == process_module_path() {
         Some(PROCESS_MODULE)
+    } else if path == simd_module_path() {
+        Some(SIMD_MODULE)
     } else if path == signal_module_path() {
         Some(SIGNAL_MODULE)
     } else if path == arbitrary_module_path() {
@@ -543,6 +556,9 @@ pub fn embedded_use(path: &[String], name: &str) -> Option<(PathBuf, &'static st
     }
     if head == PROCESS_MODULE {
         return Some((process_module_path(), PROCESS_MODULE));
+    }
+    if head == SIMD_MODULE {
+        return Some((simd_module_path(), SIMD_MODULE));
     }
     if head == SIGNAL_MODULE {
         return Some((signal_module_path(), SIGNAL_MODULE));
