@@ -22,7 +22,7 @@ pub(super) enum Kind {
     Word,
     Fieldless(u32),
     DynamicTag,
-    ScalarVariant(usize),
+    Inline(structured::Shape),
     RecordRows(u32),
     BlockList,
     Indexed { key: u32, optional: bool },
@@ -524,7 +524,7 @@ impl<'a> Pool<'a> {
             // projection before the loop, rather than a parameter.
             if (params
                 .iter()
-                .any(|p| matches!(p, Kind::Exclusive(_) | Kind::Record(_) | Kind::ScalarVariant(_)))
+                .any(|p| matches!(p, Kind::Exclusive(_) | Kind::Record(_) | Kind::Inline(_)))
                 || f.blocks.iter().flat_map(|b| &b.insts).any(|i|matches!(i,
                     Cast{kind:MirCastKind::Word,to:MirTy::HeapRef,src,..} if f.ty(*src)==MirTy::NicheOpt)))
                 && f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
@@ -587,10 +587,12 @@ impl<'a> Pool<'a> {
             && f.ret_ty == Some(MirTy::I64)
             && f.ret_hi_ty == Some(MirTy::I64)
             && !self.folded.contains_key(&label.0)
-            && params.iter().any(|k| matches!(k, Kind::ScalarVariant(_)))
             && params
                 .iter()
-                .all(|k| matches!(k, Kind::ScalarVariant(_) | Kind::Text | Kind::Word))
+                .any(|k| matches!(k, Kind::Inline(s) if s.is_variant()))
+            && params
+                .iter()
+                .all(|k| matches!(k, Kind::Inline(_) | Kind::Text | Kind::Word))
             && f.blocks
                 .iter()
                 .flat_map(|b| &b.insts)
@@ -1143,8 +1145,8 @@ impl<'a> Pool<'a> {
                     record_rows.insert(v, *key);
                     arrays.insert(v);
                 }
-                (Kind::ScalarVariant(width), MirTy::HeapRef) => {
-                    payloads.variant_input(v, f, uses[v.index()], *width)
+                (Kind::Inline(layout), MirTy::HeapRef) => {
+                    payloads.inline_input(v, f, uses[v.index()], *layout)
                 }
                 (Kind::Fieldless(_), MirTy::HeapRef) if uses[v.index()] == 0 => {
                     f.types[v.index()] = MirTy::I64;
@@ -1206,6 +1208,21 @@ impl<'a> Pool<'a> {
 
         let mut errors = BTreeMap::new();
         let mut ignored = BTreeMap::new();
+        // The low lane of a tagged call can be a boolean on its
+        // single-entry success edge and an owned pointer on failure.
+        let bool_casts: BTreeMap<_, _> = f
+            .blocks
+            .iter()
+            .filter_map(|b| match b.insts.first()? {
+                Cast {
+                    src,
+                    kind: MirCastKind::Word,
+                    to: MirTy::Bool,
+                    ..
+                } => Some((b.id, *src)),
+                _ => None,
+            })
+            .collect();
         let casts: BTreeMap<_, _> = f
             .blocks
             .iter()
@@ -2008,6 +2025,22 @@ impl<'a> Pool<'a> {
                     }
                 }
                 match i {
+                    Cast{kind:MirCastKind::Word,src,dest,to:MirTy::HeapRef} if payloads.variant_result(*src)=>{
+                        payloads.variant_success(*src,*dest,b.id,uses[dest.index()])?;
+                    }
+                    Bin{op:MirBinOp::Xor,ty:MirTy::NicheRes,lhs,rhs,dest} if payloads.variant_result(*lhs)=>{
+                        let [Cast{kind:MirCastKind::Word,to:MirTy::I64,src,dest:word},
+                            Const{dest:tag,c:MirConst::I64(1)}]=rest else{return None};
+                        if src!=dest || constants.get(rhs)!=Some(&1) || uses[dest.index()]!=1
+                            || !matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:Some(h),more})
+                                if v==word && h==tag && more.is_empty()){return None;}
+                        let slot=payloads.variant_error(*lhs,b.id)?;
+                        out.push(direct(*word,"coil_bootstrap_rf_move_text",&[slot]));
+                        error_words.insert(*word);
+                        forwarded.insert(*word);
+                        body=&rest[1..];
+                        continue;
+                    }
                     Bin{op:MirBinOp::Xor,ty:MirTy::NicheRes,lhs,rhs,dest} if payloads.niche(*lhs)=>{
                         // A niche failure can propagate directly to a two-lane
                         // integer Result. Keep the raw alias private to the final
@@ -2122,10 +2155,24 @@ impl<'a> Pool<'a> {
                         payloads.publish(*dest,slot);
                     }
                     Bin{op:MirBinOp::BitOr,ty:MirTy::NicheRes,dest,..}|Cast{kind:MirCastKind::Word,to:MirTy::NicheRes,dest,..}
-                        if shape.is_some_and(|s|matches!(s.form,structured::Form::Text|structured::Form::ScalarRecord(_)|structured::Form::Snapshot(_)|structured::Form::Rows))&&rest.is_empty()&&uses[dest.index()]==1=>{
+                        if shape.is_some_and(|s|matches!(s.form,structured::Form::Text|structured::Form::ScalarRecord(_)|structured::Form::Snapshot(_)|structured::Form::Rows|structured::Form::VariantText))&&rest.is_empty()&&uses[dest.index()]==1=>{
                         out.push(i.clone());
                     }
+                    Phi{dest,ty:MirTy::MaybeObj,args}
+                        if shape.is_some_and(|s|s.form==structured::Form::VariantText)
+                        && args.iter().all(|(_,v)|checked_numbers.contains(v)||constants.contains_key(v))=>{
+                        checked_numbers.insert(*dest);
+                        f.types[dest.index()]=MirTy::I64;
+                        out.push(Phi{dest:*dest,ty:MirTy::I64,args:args.clone()});
+                    }
                     Alloc{..} if shape.is_some_and(|s|s.matching(i)) || structured::Shape::local_variant(i)=>{
+                        if let Alloc{kind:MirAllocKind::Enum{..},elems,..}=i {
+                            for v in elems{
+                                if f.types[v.index()]==MirTy::MaybeObj && checked_numbers.contains(v){
+                                    f.types[v.index()]=MirTy::I64;
+                                }
+                            }
+                        }
                         let count=payloads.construct(i,rest,&mut f.types,out,&uses,&self.startup.registry)?;
                         body=&rest[count..];
                         continue;
@@ -4362,7 +4409,7 @@ impl<'a> Pool<'a> {
                             self.failure.push_str(&callee.name);
                         }
                         let mut indexed = vec![];
-                        let mut variants_in=Vec::new();
+                        let mut inline_args=Vec::new();
                         // Materialize a writable place only for a new empty
                         // vector whose first use is this unaliased argument.
                         let mut candidates=BTreeMap::new();
@@ -4404,11 +4451,9 @@ impl<'a> Pool<'a> {
                             kinds.push(if let Some((_,left))=owners.get_mut(v){
                                 *left=left.checked_sub(1)?;
                                 Kind::BlockList
-                            }else if payloads.variant(*v){
-                                let fields=payloads.variant_words(*v)?;
-                                let width=fields.len();
-                                variants_in.push((kinds.len(),fields));
-                                Kind::ScalarVariant(width)
+                            }else if let Some(layout)=payloads.inline_shape(*v){
+                                inline_args.push((kinds.len(),payloads.inline_fields(*v)?));
+                                Kind::Inline(layout)
                             }else if payloads.contains(v){
                                 payloads.integer_use(*v,b.id)?;
                                 Kind::Word
@@ -4565,7 +4610,7 @@ impl<'a> Pool<'a> {
                         let short_loan = args.iter().any(|a| short_loans.remove(a))
                             || args.iter().any(|v| repeated_records.contains(v));
                         if short_loan && !kinds.iter().all(|kind| matches!(kind,Kind::Record(_)|Kind::Text|Kind::TextLen(_)|Kind::Word|Kind::Words)){return None;}
-                        let borrows_records=kinds.iter().any(|k|matches!(k,Kind::RecordRows(_)));
+                        let borrows_records=kinds.iter().any(|k|matches!(k,Kind::RecordRows(_)) || matches!(k,Kind::Inline(s) if !s.is_variant()));
                         let returned = self.function(*target, kinds, facts, bodies)?;
                         if borrows_records && !matches!(returned,Kind::IndependentRows|Kind::Word|Kind::Owned){return None;}
                         if short_loan && !matches!(returned,Kind::Word | Kind::Owned | Kind::TextResult){return None;}
@@ -4596,7 +4641,11 @@ impl<'a> Pool<'a> {
                         );
                         independent &=
                             !matches!(returned, Kind::Vector | Kind::Rows | Kind::VectorResult);
-                        if !may_store && matches!(returned,Kind::Structured(s) if s.form==structured::Form::Integer) {
+                        // A private enum result copies every error before frame
+                        // cleanup. Pin an indexed source through that copy.
+                        let copies_error=shape.is_some_and(|s|s.form==structured::Form::VariantText)
+                            && returned==Kind::Tagged && !backedges.iter().any(|edge|edge.contains(&bid));
+                        if !may_store && (copies_error || returned==Kind::OwnedTagged || matches!(returned,Kind::Structured(s) if s.form==structured::Form::Integer)) {
                             // The verified wide result transfers watched owners,
                             // never the indexed borrow. Pin the prefix across
                             // the call even if a receiver field gets replaced.
@@ -4608,7 +4657,10 @@ impl<'a> Pool<'a> {
                             local.escape.extend(indexed);
                         }
                         if has_slice
-                            && (may_store || !matches!(returned, Kind::Structured(s) if s.form==structured::Form::Raw))
+                            // VariantText copies the error before returning and
+                            // its success lanes contain only integer values.
+                            && (may_store || !matches!(returned, Kind::Structured(s)
+                                if matches!(s.form, structured::Form::Raw | structured::Form::VariantText)))
                             && !matches!(
                                 returned,
                                 Kind::Word
@@ -4786,7 +4838,7 @@ impl<'a> Pool<'a> {
                                     return None;
                                 };
                                 let Some(Terminator::Br {
-                                    cond, not_taken, ..
+                                    cond, not_taken, taken
                                 }) = &b.term
                                 else {
                                     return None;
@@ -4798,6 +4850,10 @@ impl<'a> Pool<'a> {
                                     || uses[hi.index()] != 1
                                 {
                                     return None;
+                                }
+                                if bool_casts.get(taken)==Some(dest) {
+                                    if taken==not_taken || taken.index()<=bid || preds[taken.index()]!=1 {return None}
+                                    ok_flags.insert(*taken,*dest);
                                 }
                                 if forwarded_errors.get(not_taken)==Some(dest) && not_taken.index()>bid
                                     && f.ret_hi_ty==Some(MirTy::I64) && returned==Kind::OwnedTagged {
@@ -4949,7 +5005,7 @@ impl<'a> Pool<'a> {
                         let mut call = i.clone();
                         if let Some(word)=scalar_projections.get(dest){let Call{dest_hi,..}=&mut call else{return None};*dest_hi=Some(*word);}
                         if let Call{args,..}=&mut call{
-                            for (pos,fields) in variants_in{
+                            for (pos,fields) in inline_args{
                                 args[pos]=fields[0];
                                 args.extend_from_slice(&fields[1..]);
                             }

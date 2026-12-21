@@ -806,3 +806,9 @@ fill call. Other conflicting signatures are rejected. A read-only Coil
 helper may inspect the records and return independently owned names.
 Borrowed row pointers cannot escape. Successful text vectors and structured
 errors use the existing wide result convention and caller-owned views.
+
+A fallible scalar enum can return its tag and integer fields alongside
+a status and an independently owned text error. A checked success edge
+can unpack the enum or project a Boolean from a scalar result. Failure
+propagation moves the watched error once. Synchronous helpers may inspect
+inline record fields when their return cannot borrow those fields.
