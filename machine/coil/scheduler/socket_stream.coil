@@ -1,0 +1,184 @@
+use ffi::types::Bytes;
+
+// Private Linux socket stream. Registration takes exclusive ownership of
+// the descriptor on success. The owner closes the key after its scope.
+use worker::{context_new, context_read, context_write, context_dispose, current, wait_readable, READY, CLOSED, CANCELLED, BUSY};
+use reactor::close_fd;
+use linux_errno::{errno_address, errno_value, EINTR, EAGAIN};
+use prelude::num::{wrapping_add, wrapping_sub};
+
+extern "context" {
+    fn recv(int32 fd, Bytes data, int size, int32 flags) -> int;
+}
+
+const LOCAL_CLOSE = -2;
+
+const CANCELLED_READ = -3;
+
+const IN_USE = -4;
+
+const READ_ERROR = -5;
+
+const LIMIT = -6;
+
+const MSG_DONTWAIT = 64;
+
+const MSG_PEEK = 2;
+
+const LINK = 0;
+
+const KEY = 1;
+
+const FD = 2;
+
+const READER = 3;
+
+static let streams: int = 0;
+
+static let serial: int = 0;
+
+fn find(int key) -> int {
+    let node = streams;
+    while node != 0 && context_read(node, KEY) != key {
+        node = context_read(node, LINK);
+    }
+    return node;
+}
+
+fn adopt(int fd) -> int {
+    if fd < 0 || fd > 2147483647 || serial == 9223372036854775807 {
+        return 0;
+    }
+    let node = streams;
+    while node != 0 {
+        if context_read(node, FD) == fd {
+            return 0;
+        }
+        node = context_read(node, LINK);
+    }
+    node = context_new(0, 0);
+    if node == 0 {
+        return 0;
+    }
+    serial += 1;
+    context_write(node, LINK, streams);
+    context_write(node, KEY, serial);
+    context_write(node, FD, fd);
+    streams = node;
+    return serial;
+}
+
+fn close_stream(int key) -> bool {
+    let node = streams;
+    let prev = 0;
+    while node != 0 {
+        let next = context_read(node, LINK);
+        if context_read(node, KEY) == key {
+            if prev == 0 {
+                streams = next;
+            } else {
+                context_write(prev, LINK, next);
+            }
+            let fd = context_read(node, FD);
+            context_dispose(node);
+            return close_fd(fd);
+        }
+        prev = node;
+        node = next;
+    }
+    return false;
+}
+
+#[inline(never)]
+fn buffer() -> Vec<byte> {
+    let chunk: Vec<byte> = Vec::new();
+    while chunk.len() < 4096 {
+        chunk.push(0);
+    }
+    return chunk;
+}
+
+// Only the key crosses a park. A ready waiter can be closed and its
+// descriptor reused before its stack gets another turn.
+#[inline(never)]
+fn pump(int key, Vec<byte> out, int limit) -> int {
+    let total = 0;
+    let ep = errno_address();
+    while true {
+        let node = find(key);
+        if node == 0 {
+            return LOCAL_CLOSE;
+        }
+        let fd = context_read(node, FD);
+        let remaining = wrapping_sub(limit, total);
+        let size = if remaining == 0 {
+            1
+        } else if remaining < 4096 {
+            remaining
+        } else {
+            4096
+        };
+        let flags = if remaining == 0 {
+            MSG_DONTWAIT | MSG_PEEK
+        } else {
+            MSG_DONTWAIT
+        };
+        let chunk = buffer();
+        let n = recv(fd, chunk, size, flags);
+        if n < 0 {
+            let error = errno_value(ep);
+            if error == EINTR {
+                continue;
+            }
+            if error != EAGAIN {
+                return READ_ERROR;
+            }
+            let reason = wait_readable(fd);
+            if reason == CANCELLED {
+                return CANCELLED_READ;
+            }
+            if reason == BUSY {
+                return IN_USE;
+            }
+            // HUP may still have data. Only recv returning zero is EOF.
+            if reason != READY && reason != CLOSED {
+                return READ_ERROR;
+            }
+            continue;
+        }
+        if n == 0 {
+            return total;
+        }
+        if remaining == 0 {
+            return LIMIT;
+        }
+        let i = 0;
+        while i < n {
+            out.push(chunk[i]);
+            i = wrapping_add(i, 1);
+        }
+        total = wrapping_add(total, n);
+    }
+}
+
+// Append at most limit bytes. Nonnegative count means peer EOF. On any
+// error discard the partial output. Cancellation must leave through drops.
+fn read_to_end(int key, Vec<byte> out, int limit) -> int {
+    let node = find(key);
+    if node == 0 {
+        return LOCAL_CLOSE;
+    }
+    if limit < 0 || current() == 0 {
+        return READ_ERROR;
+    }
+    if context_read(node, READER) != 0 {
+        return IN_USE;
+    }
+    context_write(node, READER, current());
+    let result = pump(key, out, limit);
+    let live = find(key);
+    if live != 0 {
+        context_write(live, READER, 0);
+    }
+    return result;
+}

@@ -11,11 +11,11 @@ extern void __real_free(void *);
 extern void *__real_mmap(void *, size_t, int, int, int, off_t);
 
 static int creating, inject, failed, allocations, releases;
-static void *live[16];
+static void *live[64];
 
 int64_t __wrap_context_new(int64_t parent, int64_t count) {
     creating = 1;
-#if !defined(TRACK_OUTCOME) && !defined(TRACK_FAILURE)
+#if !defined(TRACK_OUTCOME) && !defined(TRACK_FAILURE) && !defined(TRACK_STREAM)
     inject = count > 0 && !failed;
 #endif
     int64_t ctx = __real_context_new(parent, count);
@@ -40,7 +40,7 @@ int64_t __wrap_context_replace(int64_t node, int64_t count) {
 void *__wrap_calloc(size_t count, size_t size) {
     void *p = __real_calloc(count, size);
     if (creating && p) {
-        if (allocations >= 16) abort();
+        if (allocations >= 64) abort();
         live[allocations++] = p;
     }
     return p;
@@ -68,7 +68,9 @@ void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off
 }
 
 __attribute__((destructor)) static void check(void) {
-#ifdef TRACK_FAILURE
+#ifdef TRACK_STREAM
+    if (failed || !allocations || releases != allocations) abort();
+#elif defined(TRACK_FAILURE)
     // Driver, root, two regions, a channel, three children and one panic.
     if (failed || allocations != 14 || releases != allocations) abort();
 #elif defined(TRACK_OUTCOME)

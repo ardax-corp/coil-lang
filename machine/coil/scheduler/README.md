@@ -329,6 +329,44 @@ Arbitrary helper panics, runtime faults, shielding, general join payloads,
 full defer lowering and error-returning main remain outside this slice.
 See [compiler-only reproducers](compiler-handoff/README.md) for #3488.
 
+## Private socket reads
+
+On one Linux x86-64 glibc worker, `socket_stream::adopt(fd)` takes
+exclusive ownership of a connected stream socket on success. Zero means
+the caller retains ownership. Use the returned key for all reads and call
+`close_stream(key)` once, including after a failed read. Never close or
+duplicate the descriptor behind the registry. The key is monotonic. A
+queued reader resolves it again before touching the descriptor, even if
+the reactor already reported readiness. Closing unlinks the registration,
+signals any parked reader and releases the descriptor.
+
+`read_to_end(key, out, limit)` borrows an unshared caller-owned byte vector
+and appends up to limit new bytes. A nonnegative result counts bytes added
+through peer EOF. At the limit a one-byte peek distinguishes EOF from
+overflow without consuming the next byte. This can park until data or EOF
+arrives. Discard partial output on error. LOCAL_CLOSE returns through the
+ordinary caller. CANCELLED_READ tells the caller to return immediately
+through cleanup so the consuming join sees Cancelled. IN_USE rejects a
+second reader. LIMIT and READ_ERROR distinguish overflow and I/O failure.
+
+The adapter calls libc recv directly with MSG_DONTWAIT and a fresh writable
+4 KiB vector. It drains hangups until recv returns zero, retries EINTR and
+parks only on EAGAIN. An interrupted poll leaves tickets and absolute
+deadlines intact for the next driver iteration. Reading errno uses a
+four-byte copy from the thread-local glibc cell on this pinned worker.
+
+`stream_probe.coil` exercises fragmented hello, premature readiness,
+cancel after a partial read, close while parked and close after a queued
+wake. Both close cases reuse the same descriptor before resumption. It
+also reads 5120 bytes across a chunk boundary with a 5119-byte limit.
+The second smoke build injects EINTR into recv and poll and audits socket
+closure, provider allocations and generated vector view cleanup on the
+owning stack. These checks cover compiler-generated drops. Strict defer
+around this read and the public Result<Vec<byte>, IoError> API are still
+pending. The unchanged hosted TCP tests in sched_io_park_through_calls
+cover defer ordering. Direct strict packaging first stops at the channel
+send with “bind the send value before waiting”.
+
 ## Spool handoff
 
 Use the existing loopback `tests/fetch.coil` at Spool 3b19c404 with its
@@ -337,8 +375,11 @@ Channel IDs do not supply the shared ownership and mutation contract
 for Meter. Matching Cancelled does not materialize a TaskError for format.
 Strict still needs shared Meter state, task error formatting, a string
 scope return, multi-module selection and the HTTP socket adapters. Retry
-nonblocking accept, connect, read and write with corresponding interests
-and check connect completion. No Spool source or CI dependency is added.
+nonblocking accept, connect and write with corresponding interests
+and check connect completion. The private EOF reader still needs public
+stream integration, TLS where applicable and bounded HTTP body framing
+for keep-alive connections. Verify Content-Range, retries, ordering and
+part-file cleanup with the pinned oracle. No Spool source or CI dependency is added.
 
 ## Production gates
 

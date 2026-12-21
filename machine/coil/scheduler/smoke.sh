@@ -61,6 +61,19 @@ for symbol in poll socketpair swapcontext; do
 done
 grep -q ' T coil_task_entry$' socket_probe.symbols
 printf socket | cmp - socket_probe.out
+COIL_EXPERIMENTAL_SCOPES=1 package stream_probe "${provider[@]}"
+for symbol in recv socketpair send shutdown memmove __errno_location poll swapcontext; do
+    grep -Eq " U $symbol(@|$)" stream_probe.symbols
+done
+printf streams | cmp - stream_probe.out
+# Inject EINTR in recv and poll. Count stack-local views, sockets and provider frees.
+cc -std=c11 -O2 -Wall -Wextra -Werror -DTRACK_STREAM -c "$src/probe_alloc.c" -o stream_alloc.o
+cc -std=c11 -O2 -Wall -Wextra -Werror -c "$src/probe_stream.c" -o probe_stream.o
+COIL_EXPERIMENTAL_SCOPES=1 package stream_probe "${provider[@]}" \
+    --link-arg="$tmp/stream_alloc.o" --link-arg="$tmp/probe_stream.o" \
+    --link-arg=-Wl,--wrap=context_new,--wrap=mmap,--wrap=calloc,--wrap=free \
+    --link-arg=-Wl,--wrap=recv,--wrap=poll,--wrap=socketpair,--wrap=close,--wrap=rf_open_view,--wrap=rf_close_view
+printf streams | cmp - stream_probe.out
 package batch_probe "${provider[@]}"
 for symbol in poll clock_gettime pipe2 swapcontext; do
     grep -Eq " U $symbol(@|$)" batch_probe.symbols
@@ -83,4 +96,4 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -DTRACK_FAILURE -c "$src/probe_alloc.c" -o
 COIL_EXPERIMENTAL_SCOPES=1 package scope_failure "${provider[@]}" --link-arg="$tmp/failure_alloc.o" \
     --link-arg=-Wl,--wrap=context_new,--wrap=mmap,--wrap=calloc,--wrap=free
 cmp "$src/scope_failure.expected" scope_failure.out
-echo 'strict scheduler, joins, spawn failure, socket, outcome, panic, reactor and plain controls passed'
+echo 'strict scheduler, joins, spawn failure, socket, stream, outcome, panic, reactor and plain controls passed'

@@ -1,0 +1,262 @@
+use task::{scope, Scope, TaskError};
+use socket_stream::{adopt, close_stream, read_to_end, LOCAL_CLOSE, CANCELLED_READ, IN_USE, LIMIT};
+use worker::{current, ticket, READY, signal};
+use reactor::{close_fd, retry_after};
+use env::exit;
+use io::{stdout, write};
+use string::to_bytes;
+
+extern "context" {
+    fn socketpair(int32 family, int32 kind, int32 protocol, Vec<uint64> pair) -> int32;
+    fn send(int32 fd, string data, int n, int32 flags) -> int;
+    fn shutdown(int32 fd, int32 how) -> int32;
+}
+
+static let reader: int = 0;
+
+static let events: int = 0;
+
+fn pair_new() -> int {
+    let pair: Vec<int> = [0];
+    if socketpair(1, 1 | 2048 | 524288, 0, pair) != 0 {
+        exit(31);
+    }
+    return pair[0];
+}
+
+fn put(int fd, string text, int n) {
+    if send(fd, text, n, 16384) != n {
+        exit(32);
+    }
+}
+
+fn finish(int fd) {
+    if shutdown(fd, 1) != 0 {
+        exit(33);
+    }
+}
+
+fn verify_hello(Vec<byte> data) {
+    if data.len() != 5 ||
+       data[0] as int != 104 ||
+       data[1] as int != 101 ||
+       data[2] as int != 108 ||
+       data[3] as int != 108 ||
+       data[4] as int != 111 {
+        exit(34);
+    }
+}
+
+#[inline(never)]
+fn inner(int key, int seed) -> int {
+    reader = current();
+    let saved = seed * 5;
+    let tag = "in";
+    let data: Vec<byte> = Vec::new();
+    events = 12;
+    let n = read_to_end(key, data, 5);
+    if n == CANCELLED_READ {
+        return 0;
+    }
+    events = 123;
+    if n == LOCAL_CLOSE {
+        if data.len() != 2 {
+            exit(35);
+        }
+        return saved + tag.len() - 100;
+    }
+    verify_hello(data);
+    return n * 100 + saved + tag.len();
+}
+
+#[inline(never)]
+fn outer(int key, int seed) -> int {
+    let v: Vec<int> = Vec::new();
+    v.push(seed * 3);
+    let n = inner(key, seed + 1);
+    if n == 0 {
+        return 0;
+    }
+    if events != 123 {
+        exit(36);
+    }
+    events = 1235;
+    return n * 1000 + v[0];
+}
+
+fn parked() -> int {
+    let generation = ticket(reader);
+    if events != 12 || generation == 0 {
+        exit(37);
+    }
+    return generation;
+}
+
+fn verify_busy(int key) {
+    let data: Vec<byte> = Vec::new();
+    if read_to_end(key, data, 10) != IN_USE {
+        exit(38);
+    }
+}
+
+fn verify_tail(int key) {
+    let data: Vec<byte> = Vec::new();
+    if read_to_end(key, data, 3) != 3 || data.len() != 3 || data[2] as int != 111 {
+        exit(39);
+    }
+}
+
+fn replace_fd(int old_fd, int old_key) -> int {
+    if !close_stream(old_key) || close_stream(old_key) {
+        exit(40);
+    }
+    let pair = pair_new();
+    let fd = pair & 4294967295;
+    let peer = pair >> 32;
+    let key = adopt(fd);
+    if fd != old_fd || key == old_key || key == 0 {
+        exit(41);
+    }
+    put(peer, "llo", 3);
+    if !close_fd(peer) {
+        exit(42);
+    }
+    return key;
+}
+
+static let answer: int = 0;
+
+fn run_reader(int key) -> int {
+    answer = outer(key, 7);
+    return answer;
+}
+
+fn observed() -> int {
+    return events;
+}
+
+fn id() -> int {
+    return reader;
+}
+
+fn value() -> int {
+    return answer;
+}
+
+fn episode(int mode) {
+    let pair = pair_new();
+    let fd = pair & 4294967295;
+    let peer = pair >> 32;
+    let key = adopt(fd);
+    if key == 0 || adopt(fd) != 0 {
+        exit(43);
+    }
+    events = 0;
+    if mode != 0 {
+        put(peer, "he", 2);
+    }
+    let done = scope(fn (Scope s) use (key, fd, peer, mode) {
+        let t = s.spawn(fn () use (key) => run_reader(key));
+        task::yield_now();
+        let generation = parked();
+        verify_busy(key);
+        if mode == 0 {
+            // A premature wake must park again with a fresh ticket.
+            if !signal(id(), generation, READY) {
+                exit(53);
+            }
+            task::yield_now();
+            let second = parked();
+            if generation == second {
+                exit(54);
+            }
+            put(peer, "he", 2);
+            while parked() == second {
+                if retry_after(2) != READY {
+                    exit(44);
+                }
+            }
+            put(peer, "llo", 3);
+            finish(peer);
+        } else if mode == 1 {
+            t.cancel();
+        }
+        let replacement = 0;
+        if mode >= 2 {
+            if mode == 3 && !signal(id(), generation, READY) {
+                exit(47);
+            }
+            replacement = replace_fd(fd, key);
+        }
+        let cancelled = match t.join() {
+            Result::Err(TaskError::Cancelled) => 1,
+            default => 0,
+        };
+        if mode != 1 && cancelled != 0 {
+            exit(52);
+        }
+        let n = value();
+        if mode == 0 {
+            if observed() != 1235 || n != 542021 {
+                exit(45);
+            }
+        } else if mode == 1 {
+            if cancelled != 1 || observed() != 12 {
+                exit(46);
+            }
+            put(peer, "llo", 3);
+            finish(peer);
+            verify_tail(key);
+        } else {
+            if observed() != 1235 || n != 0 - 57979 {
+                exit(48);
+            }
+            verify_tail(replacement);
+            if !close_stream(replacement) {
+                exit(49);
+            }
+        }
+        return 1;
+    });
+    if done.unwrap_or(0) != 1 || !close_fd(peer) {
+        exit(50);
+    }
+    if mode < 2 && !close_stream(key) {
+        exit(51);
+    }
+}
+
+fn bulk() {
+    let pair = pair_new();
+    let key = adopt(pair & 4294967295);
+    let peer = pair >> 32;
+    let i = 0;
+    while i < 80 {
+        put(peer, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 64);
+        i += 1;
+    }
+    finish(peer);
+    let data: Vec<byte> = Vec::new();
+    if read_to_end(key, data, 5119) != LIMIT || data.len() != 5119 || data[4096] as int != 48 {
+        exit(55);
+    }
+    let last: Vec<byte> = Vec::new();
+    if read_to_end(key, last, 1) != 1 || last[0] as int != 102 {
+        exit(56);
+    }
+    if read_to_end(key, last, 0) != 0 || last.len() != 1 {
+        exit(57);
+    }
+    if !close_stream(key) || !close_fd(peer) {
+        exit(58);
+    }
+}
+
+fn main() {
+    bulk();
+    episode(0);
+    episode(1);
+    episode(2);
+    episode(3);
+    let _ = write(stdout(), to_bytes("streams"));
+}

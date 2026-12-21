@@ -1,3 +1,5 @@
+use linux_errno::{errno_address, errno_value, EINTR};
+
 // Single-threaded Linux x86-64 driver. No task code runs between
 // gathering the poll set and committing the entire batch.
 use prelude::num::wrapping_add;
@@ -102,7 +104,12 @@ fn poll_once(int timeout_ms) -> bool {
             }
         }
     }
+    let ep = errno_address();
     let n = poll(rows, count, budget);
+    if n < 0 && errno_value(ep) == EINTR {
+        // Rebuild the batch against the same tickets and absolute deadlines.
+        return false;
+    }
     if deadline != 0 && now >= 0 {
         now = now_ns();
     }

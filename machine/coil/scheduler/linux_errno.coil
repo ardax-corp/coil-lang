@@ -1,0 +1,21 @@
+// Linux/glibc x86-64. This worker stays on one OS thread. Read errno
+// immediately after failure, before any switch or other libc call.
+extern "context" {
+    fn __errno_location() -> int;
+    fn memmove(Vec<uint64> out, int src, int count) -> int;
+}
+
+const EINTR = 4;
+
+const EAGAIN = 11;
+
+fn errno_address() -> int {
+    return __errno_location();
+}
+
+fn errno_value(int address) -> int {
+    // The strict ABI lowers this zeroed cell to a native stack word.
+    let cell: Vec<int> = [0];
+    let _ = memmove(cell, address, 4);
+    return cell[0];
+}
