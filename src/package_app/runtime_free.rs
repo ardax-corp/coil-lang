@@ -26,9 +26,30 @@ pub(super) fn package(
             .iter()
             .any(|s| s.body_id == id && s.name == name)
     };
-    if !program.exports.is_empty() || !program.main.is_some_and(|id| named(id, "main")) {
-        return Err("expected main without exported entry points".into());
+    if !program.main.is_some_and(|id| named(id, "main")) {
+        return Err("expected main".into());
     }
+    // Only the direct Linux context provider consumes this callback. Keep
+    // all other exports outside the strict executable profile.
+    let task_entry = match program.exports.as_slice() {
+        [] => None,
+        [entry] if entry.symbol == "coil_task_entry"
+            && target.triple == "x86_64-unknown-linux-gnu"
+            && link.statics.iter().any(|s| s.stem == "context") =>
+        {
+            let export = entry.exported().ok_or("invalid task entry signature")?;
+            if !export.sig.params.is_empty() || export.sig.ret != common::ExportType::Void {
+                return Err("expected extern fn coil_task_entry() returning unit".into());
+            }
+            let mut matches = bodies.iter().filter(|b| b.name == export.function);
+            let body = matches.next().ok_or("missing task entry body")?;
+            if matches.next().is_some() || !body.mir.params.is_empty() {
+                return Err("ambiguous or invalid task entry body".into());
+            }
+            Some(body.entry.ok_or("missing task entry label")?)
+        }
+        _ => return Err("unsupported strict export".into()),
+    };
     let symbols = pipeline.extern_symbols();
     let mut imports = Vec::new();
     for (lib, name) in &symbols {
@@ -57,6 +78,7 @@ pub(super) fn package(
         return Err("native inputs require matching linked declarations".into());
     }
     let mut startup = coil_native::runtime_free::Startup {
+        task_entry,
         debug: debug.clone(),
         allow_blocks: target.triple == "x86_64-unknown-linux-gnu"
             && symbols.iter().any(|(lib, name)| {
@@ -374,6 +396,9 @@ pub(super) fn package(
     let tables = &startup.tables;
     // Emit only compiler-owned names, in the same order as the object.
     let mut adapter = String::new();
+    if task_entry.is_some() {
+        adapter.push_str("#define COIL_STACK_CONTEXT 1\n");
+    }
     if startup.sdl_owner {
         adapter.push_str("#define RF_SDL_OWNER 1\n");
     }

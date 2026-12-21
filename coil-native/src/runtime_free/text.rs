@@ -262,7 +262,7 @@ impl<'a> Pool<'a> {
             failure: Text::new(),
         }
     }
-    fn function(
+    pub(super) fn function(
         &mut self,
         target: Label,
         mut params: Vec<Kind>,

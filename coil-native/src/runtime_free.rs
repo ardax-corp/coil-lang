@@ -546,6 +546,7 @@ fn check_worker(worker: &MirFunc) -> Result<(), String> {
 
 #[derive(Default)]
 pub struct Startup {
+    pub task_entry: Option<Label>,
     pub allow_blocks: bool,
     pub allow_children: bool,
     pub gnu_decimal: bool,
@@ -636,6 +637,16 @@ pub fn object(
     }
     pool.linux_gnu_x64 = target == "x86_64-unknown-linux-gnu";
     pool.checked_index = !text::spawns(&main);
+    if let Some(entry) = startup.task_entry {
+        if !pool.checked_index || !pool.linux_gnu_x64 {
+            return Err("task entry requires single-threaded Linux strict AOT".into());
+        }
+        // A second typed root, checked by the same ownership and native
+        // lowering as every direct call. No captured values or host thunk.
+        if pool.function(entry, vec![], vec![], bodies) != Some(text::Kind::Word) {
+            return Err(format!("unsupported task entry: {}", pool.failure));
+        }
+    }
     if text {
         pool.prepare(&mut main, bodies, &[], None).ok_or_else(|| {
             format!(
@@ -701,6 +712,10 @@ pub fn object(
         }
         for (label, (_, _, body)) in &pool.functions {
             bootstrap_native::emit_words(&mut module, body, app.functions[label], &app);
+        }
+        if let Some(entry) = startup.task_entry {
+            let body = app.functions.get(&entry.0).ok_or("missing lowered task entry")?;
+            define_task_entry(&mut module, *body)?;
         }
         for (name, body) in [("rf_main", Some(&main)), ("rf_init", initializer.as_ref())] {
             if let Some(body) = body {
@@ -821,4 +836,29 @@ fn define_string_hash(m: &mut cranelift_object::ObjectModule) -> Result<(), Stri
     b.seal_all_blocks();
     b.finalize(m.target_config());
     m.define_function(id, &mut ctx).map_err(|e| e.to_string())
+}
+
+// makecontext calls void(void). Strict internal functions return a word
+// even for unit. Discard it in a native ABI wrapper, never a C function cast.
+fn define_task_entry(
+    module: &mut cranelift_object::ObjectModule,
+    body: cranelift_module::FuncId,
+) -> Result<(), String> {
+    use cranelift_codegen::ir::InstBuilder;
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+    use cranelift_module::{Linkage, Module};
+    let mut ctx = module.make_context();
+    let id = module
+        .declare_function("coil_task_entry", Linkage::Export, &ctx.func.signature)
+        .map_err(|e| e.to_string())?;
+    let mut fbc = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+    let entry = b.create_block();
+    b.switch_to_block(entry);
+    let callee = module.declare_func_in_func(body, b.func);
+    b.ins().call(callee, &[]);
+    b.ins().return_(&[]);
+    b.seal_all_blocks();
+    b.finalize(module.target_config());
+    module.define_function(id, &mut ctx).map_err(|e| e.to_string())
 }
