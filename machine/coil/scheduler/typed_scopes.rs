@@ -6,7 +6,7 @@ use crate::{
     hir::{self, Callee, HirId, HirKind as H, HirModule, HirPat, HirPatFields},
     typechecking::{Checker, Ty, id::NodeId},
 };
-use parser::ast::{Expression as E, Output};
+use parser::ast::{Expression as E, Output, Pattern, PatternPayload};
 use std::collections::{HashMap, HashSet};
 
 pub(super) const ENTRY: &str = include_str!("entry.coil.in");
@@ -60,7 +60,13 @@ fn handles(t: &Ty) -> bool {
     single(t, "Vec").is_some_and(task)
 }
 
+fn channel(t: &Ty) -> bool {
+    single(t, "task::Channel").is_some_and(|v| con(v, "int"))
+}
 enum Op {
+    ErrorPattern(&'static str),
+    Direct(&'static str),
+    Method(&'static str),
     Lift(usize),
     Take,
     Decode,
@@ -70,6 +76,8 @@ enum Op {
 
 #[derive(Default)]
 struct Plan {
+    guards: HashMap<NodeId, usize>,
+    templates: HashMap<usize, Node>,
     sites: HashMap<NodeId, Op>,
     adapters: String,
     dispatch: String,
@@ -83,6 +91,12 @@ impl Plan {
         imports(ast, "scope", &mut scopes);
         imports(ast, "sleep", &mut delays);
         let mut children = HashSet::new();
+        let mut factories = HashSet::new();
+        imports(ast, "channel", &mut factories);
+        factories.insert("task::channel".into());
+        let mut yields = HashSet::new();
+        imports(ast, "yield_now", &mut yields);
+        yields.insert("task::yield_now".into());
         for body in &module.bodies {
             for e in &body.exprs {
                 if let H::Call {
@@ -104,6 +118,7 @@ impl Plan {
         }
         for (index, body) in module.bodies.iter().enumerate() {
             let mut projections = HashMap::new();
+            let mut cancellations = HashMap::new();
             for e in &body.exprs {
                 match &e.kind {
                     H::Call {
@@ -122,6 +137,16 @@ impl Plan {
                                 ..
                             } = &arm.pat
                             {
+                                if variant=="Err" && let [HirPat::Bind(_)] = &p[..]
+                                    && let H::Match{arms:cases,..}=&body.expr(arm.body).kind
+                                    && cases.iter().any(|c| matches!(
+                                        &c.pat,
+                                        HirPat::Variant { enum_name, variant, .. }
+                                            if enum_name == "TaskError" && variant == "Cancelled"
+                                    ))
+                                {
+                                    cancellations.insert(*scrutinee,e.node.ok_or("missing join match")?);
+                                }
                                 if variant == "Err" && matches!(&p[..], [HirPat::Wild]) {
                                     ignored = true;
                                 }
@@ -164,6 +189,69 @@ impl Plan {
                 };
                 let ty = |id: HirId| body.expr(id).ty.as_ref().ok_or("unresolved receiver type");
                 let op = match (callee, args.as_slice()) {
+                    (Callee::Named { name, .. }, [_])
+                        if factories.contains(name) && e.ty.as_ref().is_some_and(channel) =>
+                    {
+                        Op::Direct("__sc_channel")
+                    }
+                    (Callee::Named { name, .. }, []) if yields.contains(name) => {
+                        Op::Direct("__sc_yield")
+                    }
+                    (Callee::Method { name }, [ch, ..]) if channel(ty(*ch)?) => {
+                        let binding = &body.locals[local(*ch)?.0 as usize].name;
+                        match name.as_str() {
+                            "close" => Op::Method("__sc_close_channel"),
+                            "recv" | "send" => {
+                                if !body.ret.as_ref().is_some_and(|t| con(t, "int")) {
+                                    return Err("channel wait requires an integer frame");
+                                }
+                                let writing = name == "send";
+                                if writing
+                                    && !matches!(body.expr(args[1]).kind, H::Local(_) | H::Lit(_))
+                                {
+                                    return Err("bind the send value before waiting");
+                                }
+                                for expr in &body.exprs {
+                                    if let H::Match { scrutinee, .. } = expr.kind
+                                        && scrutinee == HirId(pos as u32)
+                                    {
+                                        self.sites.insert(
+                                            expr.node.ok_or("missing channel match")?,
+                                            Op::ErrorPattern("Closed"),
+                                        );
+                                    }
+                                }
+                                let id = self.guards.len();
+                                self.guards
+                                    .insert(e.node.ok_or("missing channel site")?, id);
+                                self.adapters += &format!(
+                                    "fn __sc_guard{id}(){{if !__sc_wait({binding},{writing}){{return 0;}}}}"
+                                );
+                                Op::Method(if writing { "__sc_send" } else { "__sc_recv" })
+                            }
+                            _ => return Err("unsupported channel method"),
+                        }
+                    }
+                    (Callee::Named { .. }, args)
+                        if args
+                            .iter()
+                            .any(|a| body.expr(*a).ty.as_ref().is_some_and(channel))
+                            && body.ret.as_ref().is_some_and(|t| con(t, "int"))
+                            && e.ty.as_ref().is_some_and(|t| con(t, "int"))
+                            && body.exprs.iter().any(|x| {
+                                matches!(
+                                    x.kind,
+                                    H::Let { init: Some(v), .. } if v == HirId(pos as u32)
+                                )
+                            }) =>
+                    {
+                        let id = self.guards.len();
+                        self.guards
+                            .insert(e.node.ok_or("missing channel caller")?, id);
+                        self.adapters +=
+                            &format!("fn __sc_guard{id}(){{if __sc_stopped(){{return 0;}}}}");
+                        continue;
+                    }
                     (Callee::Named { name, .. }, [lambda]) if scopes.contains(name) => {
                         let H::Lambda { body: index } = body.expr(*lambda).kind else {
                             return Err("scope requires a closure");
@@ -196,6 +284,16 @@ impl Plan {
                         match name.as_str() {
                             "join" => {
                                 consumed.insert(key);
+                                if let Some(&parent) = cancellations.get(&HirId(pos as u32))
+                                    && !single(ty(*handle)?, "task::Task").is_some_and(outcome)
+                                {
+                                    self.sites.insert(parent, Op::ErrorPattern("Cancelled"));
+                                    self.sites.insert(
+                                        e.node.ok_or("missing join")?,
+                                        Op::Method("__sc_cancel_result"),
+                                    );
+                                    continue;
+                                }
                                 let edge = projections
                                     .get(&HirId(pos as u32))
                                     .ok_or("expected unwrap_or or match ignoring TaskError")?;
@@ -271,7 +369,7 @@ impl Plan {
             let n = &l.name;
             let kind = if !child && single(t, "Vec").is_some_and(|v| con(v, "string")) {
                 "Vec<string>"
-            } else if con(t, "int") {
+            } else if con(t, "int") || channel(t) {
                 put += &format!("__sc_p.push({n});");
                 scalars += &format!("let {n}=__sc_p[{at}];");
                 at += " + 1";
@@ -297,10 +395,18 @@ impl Plan {
             decl.push(format!("{kind} {n}"));
             args.push(n.clone());
         }
+        let mut body_decl = decl.clone();
+        let mut body_args = args.clone();
+        if !child {
+            body_decl.push(format!("int {}", b.locals[b.params[0].0 as usize].name));
+            body_args.push("0".to_owned());
+        }
+        let body_params = body_decl.join(",");
+        let body_names = body_args.join(",");
         let params = decl.join(",");
         let names = args.join(",");
         self.adapters += &format!(
-            "#[inline(never)] fn __sc_body{index}({params})->{result}{{}}
+            "#[inline(never)] fn __sc_body{index}({body_params})->{result}{{}}
             fn __sc_site{index}(){{ __sc_start{index}({names}); }}"
         );
         if child {
@@ -323,7 +429,7 @@ impl Plan {
         } else {
             self.adapters += &format!(
                 "fn __sc_start{index}({params})->Result<int,int>{{
-                let __sc_before=__sc_open();let __sc_value=__sc_body{index}({names});
+                let __sc_before=__sc_open();let __sc_value=__sc_body{index}({body_names});
                 __sc_close(__sc_before);return Result::Ok(__sc_value);}}"
             );
         }
@@ -341,6 +447,28 @@ fn unbox_expr(n: &mut Node) -> &mut Node {
     n
 }
 
+// Only hoist a wait ahead of a direct statement. In particular, never
+// speculate a wait from a conditional arm, a loop test or a short circuit.
+fn guard_site(n: &Node, ck: &Checker, plan: &Plan) -> Option<NodeId> {
+    let mut current = n;
+    loop {
+        match current.1.as_ref() {
+            E::Expr(x) | E::ExprStatement(x) | E::Statement(x) | E::Group(x) | E::Return(x) => {
+                current = x
+            }
+            E::Fragment(items) => current = items.last()?,
+            E::Assignment(lhs, rhs) if matches!(*lhs.1, E::Variable(..)) => current = rhs,
+            E::Match { scrutinee, .. } => current = scrutinee,
+            _ => {
+                return ck
+                    .id_table()
+                    .id_of_output(current)
+                    .filter(|key| plan.guards.contains_key(key));
+            }
+        }
+    }
+}
+
 fn rewrite(
     n: &mut Node,
     ck: &Checker,
@@ -348,6 +476,39 @@ fn rewrite(
     calls: &mut HashMap<usize, Node>,
     delay: &Node,
 ) -> Check<()> {
+    if let E::Block(lines) = n.1.as_mut() {
+        let mut out = Vec::new();
+        for mut line in std::mem::take(lines) {
+            let mut after = None;
+            if let Some(key) = guard_site(&line, ck, plan) {
+                let id = plan.guards.remove(&key).ok_or("missing channel guard")?;
+                let guard = plan
+                    .templates
+                    .remove(&id)
+                    .ok_or("missing channel guard body")?;
+                if plan.sites.contains_key(&key) {
+                    out.push(guard)
+                } else {
+                    after = Some(guard);
+                }
+            }
+            rewrite(&mut line, ck, plan, calls, delay)?;
+            out.push(line);
+            out.extend(after);
+        }
+        *lines = out;
+        return Ok(());
+    }
+    match n.1.as_ref() {
+        E::TypeApp {
+            name: "Channel" | "Task",
+            args,
+        } if args.len() == 1 && matches!(*args[0].1, E::Type("int")) => {
+            n.1 = Box::new(E::Type("int"))
+        }
+        E::Type("Scope") => n.1 = Box::new(E::Type("int")),
+        _ => {}
+    }
     let mut status = Ok(());
     n.1.for_each_child_mut(&mut |x| {
         if status.is_ok() {
@@ -394,6 +555,31 @@ fn rewrite(
     let Some(op) = plan.sites.remove(&key) else {
         return Ok(());
     };
+    // The worker ABI uses distinct CLOSED and CANCELLED words. Keep the
+    // caller's pattern test and both arms, without allocating a boxed enum.
+    if let Op::ErrorPattern(wanted) = op {
+        let E::Match { arms, .. } = n.1.as_mut() else {
+            return Err("missing error projection");
+        };
+        for arm in arms {
+            if let Pattern::Constructor {
+                variant_name: "Err",
+                payload: PatternPayload::Tuple(p),
+                ..
+            } = &mut arm.pattern.1
+                && let [(_, inner)] = p.as_mut_slice()
+            {
+                match inner {
+                    Pattern::Constructor { variant_name, .. } if *variant_name == wanted => {
+                        *inner = Pattern::Integer(if wanted == "Closed" { 2 } else { 3 })
+                    }
+                    Pattern::Wildcard => {}
+                    _ => return Err("unsupported managed error projection"),
+                }
+            }
+        }
+        return Ok(());
+    }
     if matches!(op, Op::Decode) {
         // Fold only the identity success arm and a pure literal fallback.
         // Passing an arbitrary expression eagerly would change its effects.
@@ -436,6 +622,14 @@ fn rewrite(
         return Err("expected original typed call");
     };
     match op {
+        Op::Direct(target) => name.1 = Box::new(E::Identifier(target)),
+        Op::Method(target) => {
+            let E::Access(recv, _) = name.1.as_ref() else {
+                return Err("missing method receiver");
+            };
+            args.get_or_insert_with(Vec::new).insert(0, recv.clone());
+            name.1 = Box::new(E::Identifier(target));
+        }
         Op::Lift(index) => {
             let mut lambda = args
                 .as_mut()
@@ -444,7 +638,25 @@ fn rewrite(
             let E::Lambda { body, borrows, .. } = unbox_expr(&mut lambda).1.as_mut() else {
                 return Err("expected lambda");
             };
-            if !borrows.is_empty() || !matches!(*body.1, E::Block(_)) {
+            if !matches!(*body.1, E::Block(_)) {
+                let value = std::mem::replace(body, (n.0, Box::new(E::Integer(0))));
+                *body = (
+                    n.0,
+                    Box::new(E::Block(vec![(n.0, Box::new(E::Return(value)))])),
+                );
+            }
+            // A block lambda may end in an expression. Named functions
+            // require the same expression under an explicit return.
+            if let E::Block(lines) = body.1.as_mut()
+                && let Some(last) = lines.last_mut()
+            {
+                let tail = unbox_expr(last);
+                if !matches!(*tail.1, E::Return(_) | E::ImplicitReturn(_)) {
+                    let exp = tail.clone();
+                    *last = (exp.0, Box::new(E::Return(exp)));
+                }
+            }
+            if !borrows.is_empty() {
                 return Err("expected a by-value block closure");
             }
             plan.bodies.insert(
@@ -464,7 +676,7 @@ fn rewrite(
                 "__sc_take"
             }));
         }
-        Op::Decode | Op::Delay => unreachable!(),
+        Op::ErrorPattern(_) | Op::Decode | Op::Delay => unreachable!(),
     }
     Ok(())
 }
@@ -520,6 +732,10 @@ pub(super) fn lower(cache: &mut CachedAst, module: &str, checker: &Checker) -> C
                 calls.insert(index, unbox_expr(&mut lines[0]).clone());
                 continue;
             }
+            if let Some(id) = item_id(name, "__sc_guard") {
+                plan.templates.insert(id, lines[0].clone());
+                continue;
+            }
             if *name == "__sc_delay" {
                 delay = Some(unbox_expr(&mut lines[0]).clone());
                 continue;
@@ -535,6 +751,9 @@ pub(super) fn lower(cache: &mut CachedAst, module: &str, checker: &Checker) -> C
         &mut calls,
         &delay.ok_or("missing delay template")?,
     )?;
+    if !plan.guards.is_empty() {
+        return Err("expected a direct channel wait or call statement");
+    }
     if !plan.sites.is_empty() {
         return Err("unlowered task operation");
     }

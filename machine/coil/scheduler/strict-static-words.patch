@@ -1,0 +1,12 @@
+--- a/coil-native/src/runtime_free/cleanup.rs
++++ b/coil-native/src/runtime_free/cleanup.rs
+@@ -320,6 +320,9 @@
+                 || matches!(
+                     sig.symbol.as_str(),
+                     "rf_literal"
++                        // Fixed static slots lower to a plain or relaxed atomic word access.
++                        | "rf_get_word"
++                        | "rf_set_word"
+                         | "rf_equal"
+                         | "rf_compare"
+                         | "coil_bootstrap_rf_output"
