@@ -1,0 +1,68 @@
+// Linux AF_UNIX stream pair. Both endpoints are nonblocking.
+use task::{scope, Scope};
+use env::exit;
+use io::{stdout, write};
+use string::to_bytes;
+use worker::{wait_readable, READY, ticket, current};
+use reactor::close_fd;
+use probe_pipe::{send_byte, check_byte};
+
+extern "context" {
+    fn socketpair(int32 domain, int32 kind, int32 protocol, Vec<uint64> pair) -> int32;
+}
+
+static let reader: int = 0;
+
+#[inline(never)]
+fn receive(int fd) -> int {
+    reader = current();
+    let saved = fd;
+    if wait_readable(fd) != READY {
+        exit(87);
+    }
+    check_byte(saved);
+    return 1;
+}
+
+#[inline(never)]
+fn nested(int fd) -> int {
+    let v: Vec<int> = Vec::new();
+    v.push(fd);
+    let n = receive(v[0]);
+    if v[0] != fd {
+        exit(88);
+    }
+    return n;
+}
+
+fn check_parked() {
+    if reader == 0 || ticket(reader) == 0 {
+        exit(90);
+    }
+}
+
+fn main() {
+    let pair: Vec<int> = [0];
+    if socketpair(1, 1 | 2048 | 524288, 0, pair) != 0 {
+        exit(89);
+    }
+    let input = pair[0] & 4294967295;
+    let output = pair[0] >> 32;
+    let done = scope(fn (Scope s) use (input, output) {
+        let a = s.spawn(fn () use (input) {
+            return nested(input);
+        });
+        let b = s.spawn(fn () use (output) {
+            check_parked();
+            send_byte(output);
+            return 2;
+        });
+        let n = a.join().unwrap_or(0);
+        let m = b.join().unwrap_or(0);
+        return n + m;
+    });
+    if done.unwrap_or(0) != 3 || !close_fd(input) || !close_fd(output) {
+        exit(91);
+    }
+    let _ = write(stdout(), to_bytes("socket"));
+}

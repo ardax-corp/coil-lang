@@ -1,0 +1,55 @@
+use task::{scope as grouped, Scope};
+use io::{stdout, write};
+use string::to_bytes;
+use env::exit;
+
+fn range(string url, int from, int to, string path, int meter) -> Result<int, string> {
+    if from > 0 {
+        return Result::Err("failure " + path);
+    }
+    return Result::Ok(url.len() + (to - from) + path.len() + meter);
+}
+
+fn main() {
+    let url = "http://localhost";
+    let total = 8;
+    let paths: Vec<string> = Vec::new();
+    paths.push("part.0");
+    paths.push("part.1");
+    let result = grouped(fn (Scope s) use (url, total, paths) {
+        let jobs = Vec::new();
+        let i = 0;
+        while i < 2 {
+            let from = i * 4;
+            let to = from + 3;
+            let path = paths[i];
+            let meter = 1;
+            jobs.push(
+                s.spawn(fn () use (url, from, to, path, meter) {
+                    return range(url, from, to, path, meter);
+                }),
+            );
+            i += 1;
+        }
+        let sum = 0;
+        for h in jobs {
+            let r = match h.join() {
+                Result::Ok(n) => n,
+                Result::Err(_) => Result::Err("cancelled"),
+            };
+            let v = match r {
+                Result::Ok(n) => n,
+                Result::Err(text) => {
+                    let _ = write(stdout(), to_bytes(text));
+                    text.len()
+                },
+            };
+            sum = sum * 100 + v;
+        }
+        return sum + total;
+    });
+    if result.unwrap_or(-1) != 2622 {
+        exit(66);
+    }
+    let _ = write(stdout(), to_bytes("ranges"));
+}

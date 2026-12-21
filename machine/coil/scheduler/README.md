@@ -7,7 +7,7 @@ generator delegation, thread spawn or hosted task runtime is involved.
 
 ## Reproduce
 
-Main at 245fa67 lacks the strict package command. Apply the three integration
+Main at 245fa67 lacks the strict package command. Apply the four integration
 patches to a detached checkout of the pinned strict compiler. From the
 scheduler checkout with a matching Rust toolchain on PATH, run
 
@@ -17,6 +17,8 @@ git worktree add --detach ../strict-test 140aeefa9b358d5f3b2898b8ba2b0e3d292b258
 git -C ../strict-test apply "$PWD/machine/coil/scheduler/strict-roots.patch" \
     "$PWD/machine/coil/scheduler/strict-entry.patch"
 git -C ../strict-test apply "$PWD/machine/coil/scheduler/strict-reactor.patch"
+git -C ../strict-test apply "$PWD/machine/coil/scheduler/strict-scopes.patch"
+cp machine/coil/scheduler/{typed_scopes.rs,entry.coil.in} ../strict-test/compiler/src/
 (cd ../strict-test && cargo build --locked -p coil -p coil-rt)
 machine/coil/scheduler/smoke.sh ../strict-test/target/debug/coil
 machine/coil/scheduler/scope_parity.sh ../strict-test/target/debug \
@@ -28,7 +30,7 @@ libcoil.a supplies the hosted AOT negative controls. Strict builds point
 COIL_RT_LIB at a missing archive. All changes to the compiler checkout
 are temporary. No Spool source or default compiler changes are needed.
 
-The existing smoke control packages all five apps with `--runtime-free` and
+The existing smoke control packages seven apps with `--runtime-free` and
 a missing `COIL_RT_LIB`. It checks link maps, symbols and dependencies,
 then runs each app in an empty environment. The plain app has no task
 entry or context provider. The task trace is `abrAB!`. A and B park in
@@ -185,75 +187,70 @@ imports poll for output. Neither baseline app imports pipe2.
 
 ## Opt-in scope lowering
 
-`scope_parity.sh` builds a local conversion tool with the repository's
-Pratt parser. The harness checks and runs the original program on hosted
-Coil before conversion. It packages the emitted Coil through the strict
-CLI. Only the two local task controls use the pass. It is a source
-lowering experiment outside default `coil package`. It has no access to
-compiler type identities. It accepts explicitly annotated captures and
-direct task imports in a single-file, unit-main program. No task import
-leaves the plain source byte-for-byte unchanged.
+The harness submits the same source to hosted and strict builds. Only
+strict packaging sets `COIL_EXPERIMENTAL_SCOPES=1`, always with
+`--no-build-cache`. Use a clean build until cache identity includes the
+experiment. The standalone source converter has been removed.
 
-* `lower.rs` lifts each block closure to a typed Coil function. Each spawn
-  gets an encoder and a dispatch tag. A packet contains the tag, scalar
-  integers and length-prefixed strings or integer vectors. The generated
-  code snapshots each value at spawn. The child's normal cleanup roots
-  own reconstructed strings and vectors while it parks. This is a copy,
-  including one word per UTF-8 byte. Text inherits the strict profile's
-  C-string limitations. Shared objects and borrowed captures are excluded.
-* `entry.coil.in` starts the original main body on a root task. The driver
-  runs the worker and idle reactor. `scoped.coil` records the current head
-  of the parent's child list at scope entry. On normal return it consumes
-  every remaining handle created since that boundary, leaving enclosing
-  handles intact. Only straight-line local handles are supported. A second
-  join, alias or escape is rejected.
-* The child result is an integer. Join consumes the descriptor and projects
-  a Result for `unwrap_or` or a match with an ignored error. The checked
-  source uses TaskError. Observing a managed TaskError or returning nested
-  results is pending. Timer cancellation before first dispatch skips the
-  body. Cancellation during a direct child sleep resumes the same stack
-  and returns through the lexical cleanup path. The driver now calculates
-  the absolute deadline, keeping fallible clock work outside the owning
-  child frame. No asynchronous unwinding or panic protocol is implied.
-* `scope_probe` checks a captured string after a timer, interruption and
-  one guard drop, plus drain of an unjoined child. `scope_vector` mutates
-  the source after spawn, cancels an unstarted child and drains a nested
-  region before joining the outer child. Both use real hosted task APIs
-  as the reference. The separate `plain` control requires zero scheduler
-  and runtime matches. Pass `--only scope_probe --only scope_vector --only
-  plain --require-strict` to require just these three strict cases.
+`strict-scopes.patch` is the #3488 pipeline handoff. It discovers the
+entry adapter's imports and invokes `typed_scopes.rs` after expansion in
+linear MIR capture mode. A cloned checker checks the original program.
+The pass identifies receivers, result shapes and captured locals in HIR,
+then moves original closure bodies by node identity. The generated adapter
+declarations use the compiler's existing macro snippet cache. Ordinary
+typechecking, ownership checks and strict code generation run on the
+combined tree. Neither the original text nor a pretty-printed copy is an
+input to a second CLI pass. No change to runtime_free.c is required.
 
-### Compiler integration for #3488
+This is a single-entry-module prototype for a unit main. It recognizes
+direct task imports including aliases. Imported free calls still rely on
+the import spelling and signature, since the HIR lacks a resolved def for
+these calls. Production needs resolved identities across modules, hygienic
+synthetic names and control-flow checking. Reserve `__sc_` for adapters.
+The local use check is conservative and syntactic. It rejects duplicate
+join sites and aliases. It cannot prove linearity across arbitrary loops.
 
-In the hosted compiler, `compiler/src/prelude/task.coil` implements
-Scope.spawn with a shared Task and a generator, and scope and join call
-the task natives. `machine/src/driver.rs` handles those native IDs. The
-strict implementation should select scoped calls by resolved identity
-after typechecking and before generator lowering, using HIR capture
-types and move information instead of source annotations. Pass lifted
-bodies through the existing capability and ownership checks. The
-generated entry and scope helpers here specify the interface. No new
-native symbols, runtime_free.c change or host task native is needed for
-this subset. The strict text ownership pass still needs a representation
-for managed error payloads and success values containing another Result.
+* Scope calls synchronously bind captures including Vec<string>. A child
+  receives a fresh packet with a dispatch tag, integers, length-prefixed
+  strings and integer vectors. Each UTF-8 byte occupies a word. Text has
+  the strict profile's C-string limits. Captures survive a park on the
+  task's own cleanup chain. Borrowed captures and shared objects are
+  excluded. Low-level spawn failure rolls back. Scoped launch treats it
+  as fatal until the public error path exists.
+* The typed entry runs main on a root task and dispatches each child to
+  its lifted body. On normal scope return `scoped.coil` drains children
+  created since the saved list head. Cancellation before first dispatch
+  skips the body. A direct sleep in an integer child resumes on cancellation
+  and returns through lexical cleanup. This does not unwind arbitrary calls.
+* `scope_probe` checks a string, cancellation, one guard drop and a final
+  implicit join. `scope_vector` checks a vector snapshot and nested drain.
+  `plain` requires no scheduler or runtime linkage.
+* `scope_range` imports scope under an alias, indexes captured paths,
+  spawns in a loop and consumes a vector of Task<Result<int,string>> in
+  order. One value and a computed error string contribute to the checksum.
+  The outer match must return its Ok payload unchanged and map Err(_) to
+  a literal error. The pass folds that projection into one typed call.
+  This avoids a boxed nested result in the strict ABI and preserves a
+  distinction between task cancellation and a child returning Err.
+* After the child body returns an error, Coil replaces its private packet
+  with a copy of the error bytes. The driver retires the stack and retains
+  the payload until a consuming join reconstructs it or scope drain frees it.
+  `outcome_probe` cancels one task before dispatch, leaves a sibling error
+  unjoined and checks all seven provider allocations via linker wrappers.
+* `socket_probe.coil` creates a nonblocking Linux Unix-domain stream pair
+  through libc. A nested reader parks with a live vector. The writer
+  checks the reader's ticket before sending a byte. The driver polls, the
+  reader verifies the byte and its local, and the root joins both tasks
+  and closes the descriptors. This uses a private readiness hook.
 
 ## Spool handoff
 
 Use the existing loopback `tests/fetch.coil` at Spool 3b19c404 with its
-locked dependencies. The hosted result establishes expected behavior.
-The private worker now has implicit descendant drain and a scalar result
-that outlives its stack. Strict integration still needs compiler lowering
-for general task::scope, closure environments with shared meter state,
-handles in a vector and a generic nested result. The pinned compiler
-rejects a nested Result return as an unsupported HeapRef. The private
-three-variant Joined enum preserves the distinction between a child
-error and a join error without changing compiler eligibility. No new
-compiler patch is required for this slice.
-
-Socket adapters must retry nonblocking
-accept, connect, read and write with the corresponding interest and
-check connect completion. Backoff can use the timer wait. No Spool
-dependency is added to the scheduler smoke script.
+locked dependencies. Its hosted behavior is the integration reference.
+Strict still needs shared Meter state, task error formatting, a string
+scope return, multi-module selection and the HTTP socket adapters. Retry
+nonblocking accept, connect, read and write with corresponding interests
+and check connect completion. No Spool source or CI dependency is added.
 
 ## Production gates
 

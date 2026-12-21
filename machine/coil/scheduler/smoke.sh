@@ -25,7 +25,7 @@ package() {
 }
 package plain
 printf plain | cmp - plain.out
-if grep -E 'coil_task_entry|coil_exchange_roots|context_(bind|new|free|retire|dispose|read|write|self)|swapcontext|makecontext|libcontext\.a' plain.{map,symbols}; then
+if grep -E 'coil_task_entry|coil_exchange_roots|context_(bind|new|free|replace|retire|dispose|read|write|self)|swapcontext|makecontext|libcontext\.a' plain.{map,symbols}; then
     exit 1
 fi
 provider=(--allow-dload context --dload-trusted context --link-static "context=$tmp/libcontext.a")
@@ -50,6 +50,12 @@ fi
 printf 'abDr%.0s' {1..9} > expected
 printf '!' >> expected
 cmp expected reactor_probe.out
+COIL_EXPERIMENTAL_SCOPES=1 package socket_probe "${provider[@]}"
+for symbol in poll socketpair swapcontext; do
+    grep -Eq " U $symbol(@|$)" socket_probe.symbols
+done
+grep -q ' T coil_task_entry$' socket_probe.symbols
+printf socket | cmp - socket_probe.out
 package batch_probe "${provider[@]}"
 for symbol in poll clock_gettime pipe2 swapcontext; do
     grep -Eq " U $symbol(@|$)" batch_probe.symbols
@@ -62,4 +68,9 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -c "$src/probe_alloc.c" -o probe_alloc.o
 package join_probe "${provider[@]}" --link-arg="$tmp/probe_alloc.o" \
     --link-arg=-Wl,--wrap=context_new,--wrap=mmap,--wrap=calloc,--wrap=free
 printf 'BCADjoined!' | cmp - join_probe.out
-echo 'strict scheduler, joins, spawn failure, reactor and plain controls passed'
+# Cancel one child before dispatch. Drain a sibling's unobserved text error.
+cc -std=c11 -O2 -Wall -Wextra -Werror -DTRACK_OUTCOME -c "$src/probe_alloc.c" -o outcome_alloc.o
+COIL_EXPERIMENTAL_SCOPES=1 package outcome_probe "${provider[@]}" --link-arg="$tmp/outcome_alloc.o" \
+    --link-arg=-Wl,--wrap=context_new,--wrap=context_replace,--wrap=mmap,--wrap=calloc,--wrap=free
+printf cancelled | cmp - outcome_probe.out
+echo 'strict scheduler, joins, spawn failure, socket, outcome, reactor and plain controls passed'

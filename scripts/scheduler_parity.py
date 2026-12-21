@@ -61,11 +61,11 @@ RUNTIME_PATTERN = r"libcoil(_rt|_load)?\.(?:a|so|dylib)|coil[_-]rt|coil_rt_|rust
 # Match symbols, not the task_park fixture path in a link command.
 SCHEDULER_PATTERN = (
     r"coil_bootstrap_task_|task_wait_events|\d+machine\d+task\d|machine::task::"
-    r"|coil_task_entry|coil_exchange_roots|context_(?:bind|new|free|dispose|retire|read|write|self)"
+    r"|coil_task_entry|coil_exchange_roots|context_(?:bind|new|free|dispose|replace|retire|read|write|self)"
     r"|swapcontext|makecontext|libcontext\.a"
 )
 SCHEDULER = HERE / "machine" / "coil" / "scheduler"
-CONTROLS = {"scope_probe": (True, True), "scope_vector": (True, True), "plain": (False, True)}
+CONTROLS = {"scope_range": (True, True), "scope_probe": (True, True), "scope_vector": (True, True), "plain": (False, True)}
 
 
 PASS, FAIL, PENDING = "pass", "FAIL", "pending"
@@ -155,7 +155,7 @@ def blind(a):
     return None
 
 
-def package(cli, src: Path, out: Path, flags, root, work: Path, real_cc, missing_rt=False):
+def package(cli, src: Path, out: Path, flags, root, work: Path, real_cc, missing_rt=False, typed_scopes=False):
     link_dir = work / ("links-" + out.name)
     link_dir.mkdir()
     cc = wrapper_script(link_dir, real_cc)
@@ -164,6 +164,8 @@ def package(cli, src: Path, out: Path, flags, root, work: Path, real_cc, missing
     m = re.search(r"^host: (\S+)", triple, re.M)
     if m:
         env["CC_" + m[1].replace("-", "_")] = str(cc)
+    if typed_scopes:
+        env["COIL_EXPERIMENTAL_SCOPES"] = "1"
     if missing_rt:
         env["COIL_RT_LIB"] = str(work / "missing-libcoil.a")
     cmd = [str(cli), "package", "--no-build-cache", *flags]
@@ -200,7 +202,7 @@ def main():
     ap.add_argument("--timeout", type=int, default=60, help="seconds per program run")
     ap.add_argument("--json")
     ap.add_argument("--require-strict", action="store_true")
-    ap.add_argument("--scope-lower", type=Path, help="checked-source closure converter for local controls")
+    ap.add_argument("--typed-scopes", action="store_true", help="enable experimental strict compiler task lowering")
     ap.add_argument("--context-lib", type=Path, help="local #3487 provider archive")
     ap.add_argument("--only", action="append", help="fixture names to run")
     ap.add_argument("--fixtures", default=str(FIXTURES), help="fixture directory (default tests/scheduler_parity)")
@@ -214,9 +216,9 @@ def main():
     rows, failures, report = [], [], {}
     negative_seen = False
     cases = CASES
-    if a.scope_lower:
+    if a.typed_scopes:
         if not a.context_lib or a.case:
-            ap.error("--scope-lower requires --context-lib and the built-in cases")
+            ap.error("--typed-scopes requires --context-lib and the built-in cases")
         cases = {**CASES, **CONTROLS}
     if a.only and not a.case and set(a.only) - cases.keys():
         ap.error("unknown fixture")
@@ -233,7 +235,7 @@ def main():
             if a.only and name not in a.only:
                 continue
             src = work / (name + ".coil")
-            control = a.scope_lower and name in CONTROLS
+            control = a.typed_scopes and name in CONTROLS
             base = SCHEDULER if control else fixtures
             if control and name == "plain":
                 src.write_bytes((base / "plain.coil").read_bytes())
@@ -244,7 +246,7 @@ def main():
             stdin_path = fixtures / (name + ".stdin")
             stdin = stdin_path.read_bytes() if stdin_path.exists() else b""
             row = {"fixture": name, "tasks": uses_tasks,
-                   "strict_path": "opt-in closure conversion" if control and uses_tasks else "original source"}
+                   "strict_path": "original source, typed pass enabled" if a.typed_scopes else "original source"}
             notes = []
 
             # Hosted, JIT.
@@ -298,25 +300,13 @@ def main():
 
             # Strict AOT.
             sapp = work / ("strict-" + name + suffix)
-            strict_src = src
             extra = []
-            if control:
-                if row["hosted_jit"] != PASS:
-                    raise SystemExit(f"unchecked fixture {name}: {notes}")
-                # Only transform an original checked and run by the hosted compiler.
-                code, converted, log = run([str(a.scope_lower.resolve()), str(src)])
-                if code != 0:
-                    raise SystemExit(f"cannot lower {name}: {log}")
-                if uses_tasks:
-                    strict_src = work / (name + "_lowered.coil")
-                    strict_src.write_text(converted)
-                    # The GNU map lists dynamic imports in its cross references.
-                    extra = ["--link-arg=-Wl,--cref", "--root", str(SCHEDULER), "--allow-dload", "context",
-                             "--dload-trusted", "context", "--link-static", f"context={a.context_lib.resolve()}"]
-                elif converted != src.read_text():
-                    raise SystemExit("closure conversion changed the plain app")
-            code, log, links = package(cli, strict_src, sapp, [*a.flag, *strict_flags, *extra],
-                                       a.root, work, real_cc, missing_rt=True)
+            if a.typed_scopes and uses_tasks:
+                # The GNU map lists dynamic imports in its cross references.
+                extra = ["--link-arg=-Wl,--cref", "--root", str(SCHEDULER), "--allow-dload", "context",
+                         "--dload-trusted", "context", "--link-static", f"context={a.context_lib.resolve()}"]
+            code, log, links = package(cli, src, sapp, [*a.flag, *strict_flags, *extra],
+                                       a.root, work, real_cc, missing_rt=True, typed_scopes=a.typed_scopes)
             if code != 0:
                 row["strict"] = PENDING
                 first = next((l for l in log.splitlines() if "error" in l.lower()), (log.strip().splitlines() or ["?"])[-1])

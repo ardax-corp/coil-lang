@@ -1,0 +1,35 @@
+use task::{scope, Scope};
+use env::exit;
+use io::{write, stdout};
+use string::to_bytes;
+
+fn work(string name) -> Result<int, string> {
+    return Result::Err("discarded " + name);
+}
+
+fn main() {
+    let value = scope(fn (Scope s) {
+        let name = "file";
+        let a = s.spawn(fn () use (name) {
+            return work(name);
+        });
+        a.cancel();
+        let b = s.spawn(fn () use (name) {
+            return work(name);
+        });
+        let r = match a.join() {
+            Result::Ok(v) => v,
+            Result::Err(_) => Result::Err("cancelled"),
+        };
+        return match r {
+            Result::Ok(_) => 0,
+            Result::Err(text) => {
+                let _ = write(stdout(), to_bytes(text));
+                text.len()
+            },
+        };
+    });
+    if value.unwrap_or(-1) != 9 {
+        exit(56);
+    }
+}

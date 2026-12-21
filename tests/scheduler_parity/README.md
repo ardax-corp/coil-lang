@@ -47,15 +47,15 @@ program uses tasks.
 
 See [the scheduler instructions](../../machine/coil/scheduler/README.md)
 for the exact revision, patches and `scope_parity.sh` command. This command
-also runs the two opt-in converted source controls and the unchanged
-`plain` app. These three cases require strict parity. They cannot satisfy
+runs each original source unchanged. It also exercises three typed
+scope controls and the `plain` app. These four cases require strict parity. They cannot satisfy
 the original fixtures below. A hosted binary may include both the
 scheduler and coil-rt, including in the no-task case.
 
 ## Pending
 
 The original `task_park` and `task_fail` currently stop at
-`task_cond_new`. Channels, panicking sibling cancellation, general
+unsupported managed channel captures with the typed pass enabled. Channels, panicking sibling cancellation, general
 TaskError propagation and the helper-based spawn remain pending. The
 original `no_task` stops at the call to outer. Its defer and println
 path must pass unchanged. The hosted stream tests exercise read_to_end

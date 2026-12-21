@@ -15,12 +15,27 @@ static void *live[16];
 
 int64_t __wrap_context_new(int64_t parent, int64_t count) {
     creating = 1;
+#ifndef TRACK_OUTCOME
     inject = count > 0 && !failed;
+#endif
     int64_t ctx = __real_context_new(parent, count);
     if (inject && (ctx || !failed || releases != 2)) abort();
     creating = inject = 0;
     return ctx;
 }
+
+#ifdef TRACK_OUTCOME
+extern int64_t __real_context_replace(int64_t, int64_t);
+static int replacements;
+
+int64_t __wrap_context_replace(int64_t node, int64_t count) {
+    creating = 1;
+    int64_t ok = __real_context_replace(node, count);
+    creating = 0;
+    replacements++;
+    return ok;
+}
+#endif
 
 void *__wrap_calloc(size_t count, size_t size) {
     void *p = __real_calloc(count, size);
@@ -53,6 +68,11 @@ void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off
 }
 
 __attribute__((destructor)) static void check(void) {
+#ifdef TRACK_OUTCOME
+    // Driver, root, two children with packets and one unjoined error.
+    if (replacements != 1 || allocations != 7 || releases != allocations) abort();
+#else
     // Driver, parent, five captured children and one failed attempt.
     if (failed != 1 || allocations != 14 || releases != allocations) abort();
+#endif
 }
