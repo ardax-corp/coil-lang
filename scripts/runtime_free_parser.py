@@ -145,6 +145,7 @@ def check_returned_values(base, build, deps):
         ("enum_result", 1, ()),
         ("tail_rows", 4, ()),
         ("group", 13, ()),
+        ("probe", 6, ()),
         ("config", 1, ("--allow-dload", "cfg", "--dload-trusted", "cfg",
                        "--link-static", f"cfg={base}/libcfg.a")),
         ("packet", 31, ("--allow-dload", "packet", "--dload-trusted", "packet",

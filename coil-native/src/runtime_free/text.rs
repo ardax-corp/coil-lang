@@ -5654,6 +5654,16 @@ impl<'a> Pool<'a> {
                                 "coil_bootstrap_rf_replace",
                                 &[slot, *dest],
                             ));
+                            // The watch owns the concatenation through any
+                            // conditional probes. A direct return of that SSA
+                            // value moves the owner, leaving other exits armed.
+                            if helper && f.ret_ty == Some(MirTy::HeapRef)
+                                && f.ret_hi_ty.is_none()
+                                && direct_returns.values().any(|v| v == dest)
+                                && !backedges.iter().any(|edge|edge.contains(&bid))
+                            {
+                                watched_results.insert(*dest, slot);
+                            }
                             borrowed.insert(*dest);
                             slices.insert(*dest);
                         } else {
