@@ -1,4 +1,5 @@
 use env::exit;
+use prelude::num::wrapping_add;
 
 extern "context" {
     fn context_bind(int from_ctx, int to_ctx);
@@ -20,10 +21,15 @@ static let tail: int = 0;
 
 static let waiting: int = 0;
 
+// The one read registration points into waiting. Clear it on every
+// winning event, before the context can run or its descriptor be reused.
+static let reader: int = 0;
+
 static let next_id: int = 0;
 
 const PARENT = 4;
 
+// PARKED holds zero while running, one for a manual wait, or fd + 2.
 const PARKED = 5;
 
 const ID = 0;
@@ -39,6 +45,28 @@ const READY = 1;
 const CLOSED = 2;
 
 const CANCELLED = 3;
+
+const BUSY = 4;
+
+const IO_ERROR = 5;
+
+fn idle() -> bool {
+    return context_self() == 0 && head == 0;
+}
+
+fn read_owner() -> int {
+    if reader == 0 {
+        return 0;
+    }
+    return context_read(reader, ID);
+}
+
+fn read_fd() -> int {
+    if reader == 0 {
+        return -1;
+    }
+    return context_read(reader, PARKED) - 2;
+}
 
 fn current() -> int {
     let ctx = context_self();
@@ -104,6 +132,9 @@ fn signal(int id, int generation, int reason) -> bool {
             } else {
                 context_write(prev, NEXT, next);
             }
+            if node == reader {
+                reader = 0;
+            }
             context_write(node, OUTCOME, reason);
             enqueue(node);
             return true;
@@ -115,6 +146,9 @@ fn signal(int id, int generation, int reason) -> bool {
 }
 
 fn wake(int id, int generation) -> bool {
+    if id == read_owner() {
+        return false;
+    }
     return signal(id, generation, READY);
 }
 
@@ -127,19 +161,30 @@ fn close_wait(int id, int generation) -> bool {
 }
 
 // Zero means no active task or a failed switch. A successful wait
-// returns READY, CLOSED or CANCELLED on this same stack.
+// resumes on this same stack with the winning event or an error.
 #[inline(never)]
-fn park() -> int {
+fn suspend(int request) -> int {
     let ctx = context_self();
     if ctx == 0 {
         return 0;
     }
-    context_write(ctx, PARKED, 1);
+    context_write(ctx, PARKED, request);
     if swapcontext(ctx, context_read(ctx, PARENT)) != 0 {
         context_write(ctx, PARKED, 0);
         return 0;
     }
     return context_read(ctx, OUTCOME);
+}
+
+fn park() -> int {
+    return suspend(1);
+}
+
+fn wait_readable(int fd) -> int {
+    if fd < 0 || fd > 2147483647 {
+        return IO_ERROR;
+    }
+    return suspend(wrapping_add(fd, 2));
 }
 
 // A false result leaves parked stacks owned by this worker. Signal their
@@ -164,10 +209,21 @@ fn drive() -> bool {
         if status != 0 {
             exit(73);
         }
-        if context_read(ctx, PARKED) != 0 {
-            context_write(ctx, TICKET, context_read(ctx, TICKET) + 1);
-            context_write(ctx, NEXT, waiting);
-            waiting = ctx;
+        let request = context_read(ctx, PARKED);
+        if request != 0 {
+            if request > 1 && reader != 0 {
+                // No second registration. Resume this task on its own
+                // stack so its caller can handle capacity and clean up.
+                context_write(ctx, OUTCOME, BUSY);
+                enqueue(ctx);
+            } else {
+                context_write(ctx, TICKET, context_read(ctx, TICKET) + 1);
+                context_write(ctx, NEXT, waiting);
+                waiting = ctx;
+                if request > 1 {
+                    reader = ctx;
+                }
+            }
         } else {
             if context_free(ctx) != 0 {
                 exit(74);

@@ -1,0 +1,68 @@
+--- a/coil-native/src/runtime_free/text.rs
++++ b/coil-native/src/runtime_free/text.rs
+@@ -3331,11 +3331,24 @@
+                         if object != dest
+                             || uses[dest.index()] != 1
+                             || uses[a.index()] != 2
+-                            || constants.get(init) != Some(&0)
++                            // A one-word in/out cell can start with a live
++                            // integer. Keep byte cells zero-initialized.
++                            || !(constants.get(init) == Some(&0)
++                                || (*kinds == 1 && f.types[init.index()] == MirTy::I64))
+                         {
+                             return None;
+                         }
+-                        pending.insert(*a, (*init, if *kinds == 1 { 0 } else { 1 }));
++                        let width = if *kinds == 1 { 0 } else { 1 };
++                        // A fresh exclusive cell can flow directly to the
++                        // native call when destprop removes the initial Cow.
++                        if matches!(tail.iter().find(|i| !matches!(i, LoadStatic { .. } | Const { .. })),
++                            Some(ExternCall { args, .. }) if args.get(3..)?.contains(a))
++                        {
++                            cells.insert(*a, width);
++                            out.push(direct(*a, "rf_out_cell", &[*init]));
++                        } else {
++                            pending.insert(*a, (*init, width));
++                        }
+                         body = tail;
+                         continue;
+                     }
+@@ -4440,7 +4453,7 @@
+                         let mut temporary_text = Vec::new();
+                         for (k, (&enc, v)) in sig.params.iter().zip(&args[3..]).enumerate() {
+                             match common::decode_tag_operand(enc) {
+-                                (tag::INT, 0) if f.types[v.index()] == MirTy::I64 => (),
++                                (tag::INT | tag::INT32, 0) if f.types[v.index()] == MirTy::I64 => (),
+                                 (tag::STRING, 0) if borrowed.contains(v) => (),
+                                 // Keep a unique temporary alive through the synchronous C borrow.
+                                 // A returned string might alias the argument.
+diff --git a/machine/bootstrap_native.rs b/machine/bootstrap_native.rs
+index a82c7d6..885ed3d 100644
+--- a/machine/bootstrap_native.rs
++++ b/machine/bootstrap_native.rs
+@@ -281,6 +281,7 @@ fn emit_body(
+                         b.def_var(regs[dest.index()], addr);
+                         continue;
+                     }
++                    let operands = &sig.params;
+                     let indirect = symbol.is_empty().then(||format!(":{}",sig.ret));
+                     let mut sig = m.make_signature();
+                     sig.params.resize(inputs.len(), AbiParam::new(I64));
+@@ -292,7 +293,16 @@ fn emit_body(
+                     if let Some((ty, _)) = result {
+                         sig.returns.push(AbiParam::new(ty));
+                     }
+-                    let params: Vec<_> = inputs.iter().map(|p| read!(p)).collect();
++                    // Match hosted CArg::Int for signed 32-bit C arguments.
++                    let params: Vec<_> = inputs.iter().enumerate().map(|(k, p)| {
++                        let value = read!(p);
++                        if operands.get(k) == Some(&common::tag::INT32) {
++                            let low = b.ins().ireduce(cranelift_codegen::ir::types::I32, value);
++                            b.ins().sextend(I64, low)
++                        } else {
++                            value
++                        }
++                    }).collect();
+                     // As in hosted MIR, an empty symbol denotes a typed call
+                     // at operand 2. Only verified bindings enter this emitter.
+                     let call = if symbol.is_empty() {

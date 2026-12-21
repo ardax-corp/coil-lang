@@ -1,0 +1,79 @@
+// One Linux x86-64 pipe registration. Only the idle driver may poll.
+// The synchronous call borrows one local pollfd until it returns.
+use worker::{drive, idle, ticket, read_owner, read_fd, signal, READY, CLOSED, IO_ERROR};
+
+extern "context" {
+    fn poll(Vec<uint64> fds, int count, int32 timeout_ms) -> int32;
+    fn close(int32 fd) -> int32;
+}
+
+const POLLIN = 1;
+
+const POLLHUP = 16;
+
+const POLLNVAL = 32;
+
+// Linux little-endian pollfd is { int fd, short events, short revents }.
+// The one-word cell is kept live across the native call only.
+fn poll_read(int fd, int timeout_ms) -> int {
+    let record: Vec<int> = [fd | (POLLIN << 32)];
+    let n = poll(record, 1, timeout_ms);
+    if n < 0 {
+        return IO_ERROR;
+    }
+    if n == 0 {
+        return 0;
+    }
+    let events = record[0] >> 48;
+    // A closed writer can still leave buffered bytes for the reader.
+    if (events & POLLIN) != 0 {
+        return READY;
+    }
+    if (events & (POLLHUP | POLLNVAL)) != 0 {
+        return CLOSED;
+    }
+    // POLLERR and unexpected event masks cannot satisfy the read.
+    return IO_ERROR;
+}
+
+fn poll_once(int timeout_ms) -> bool {
+    if !idle() || timeout_ms < 0 || timeout_ms > 2147483647 {
+        return false;
+    }
+    let id = read_owner();
+    if id == 0 {
+        return false;
+    }
+    let generation = ticket(id);
+    let reason = poll_read(read_fd(), timeout_ms);
+    if reason == 0 {
+        return false;
+    }
+    return signal(id, generation, reason);
+}
+
+// Drain runnable tasks, spend at most one poll budget, then drain the
+// resulting ready queue. A timeout leaves the wait armed.
+fn drive_io(int timeout_ms) -> bool {
+    if drive() {
+        return true;
+    }
+    if poll_once(timeout_ms) {
+        return drive();
+    }
+    return false;
+}
+
+// All local closes go through this path before the fd can be reused.
+fn close_fd(int fd) -> bool {
+    if fd < 0 || fd > 2147483647 {
+        return false;
+    }
+    if read_fd() == fd {
+        let id = read_owner();
+        if !signal(id, ticket(id), CLOSED) {
+            return false;
+        }
+    }
+    return close(fd) == 0;
+}
