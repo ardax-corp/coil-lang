@@ -14,6 +14,7 @@
 mod dwarf;
 mod gdb_jit;
 mod image;
+mod packed;
 mod stub;
 pub use stub::install as install_call_stubs;
 pub mod section;
@@ -2328,7 +2329,8 @@ enum PairOp {
     And,
     Or,
     Xor,
-    Splat32,
+    Splat(u8),
+    Packed(usize, packed::Op),
 }
 
 impl PairOp {
@@ -2337,8 +2339,11 @@ impl PairOp {
     }
 
     fn accepts(self, f: &MirFunc, args: &[ValueId]) -> bool {
-        args.len() == if self == Self::Splat32 { 1 } else { 4 }
-            && args.iter().all(|&v| ty_of(f, v) == self.lane())
+        (match self {
+            Self::Splat(_) => args.len() == 1,
+            Self::Packed(_, packed::Op::Shuffle(mask)) => matches!(args.len(), 2 | 4) && mask.iter().all(|&b| usize::from(b) < 8 * args.len()),
+            _ => args.len() == 4,
+        }) && args.iter().all(|&v| ty_of(f, v) == self.lane())
     }
 }
 
@@ -2384,17 +2389,22 @@ fn pair_op(f: &MirFunc) -> Option<PairOp> {
             }
             op
         }
-        // (n, n) where n = (x & 0xffffffff) * 0x100000001 modulo 2^64.
+        // (n, n) where n repeats the low byte, halfword or dword.
         // Match every use, so even the interpreter needs only Coil code.
         ([x], [
-            MirInst::Const { dest: mask, c: MirConst::I64(0xffff_ffff) },
+            MirInst::Const { dest: mask, c: MirConst::I64(bits) },
             and,
-            MirInst::Const { dest: factor, c: MirConst::I64(0x1_0000_0001) },
+            MirInst::Const { dest: factor, c: MirConst::I64(repeat) },
             mul,
         ]) if lo == hi && *lo == mul.dest()
             && lane_op(and)? == (PairOp::And, *x, *mask)
-            && lane_op(mul)? == (PairOp::Mul, and.dest(), *factor) => PairOp::Splat32,
-        _ => return None,
+            && lane_op(mul)? == (PairOp::Mul, and.dest(), *factor) => match (*bits, *repeat) {
+                (0xff, 0x0101_0101_0101_0101) => PairOp::Splat(8),
+                (0xffff, 0x0001_0001_0001_0001) => PairOp::Splat(16),
+                (0xffff_ffff, 0x1_0000_0001) => PairOp::Splat(32),
+                _ => return None,
+            },
+        _ => packed::pair(f, *lo, *hi)?,
     };
     (f.ret_ty == Some(op.lane()) && f.ret_hi_ty == f.ret_ty && op.accepts(f, &f.params)).then_some(op)
 }
@@ -3697,6 +3707,9 @@ fn inst_name(i: &MirInst) -> String {
 // Declarations
 
 struct Ids {
+    /// Target capabilities checked once for all bodies in the module.
+    byte_shuffle: bool,
+    wide_compare: bool,
     /// Native-convention body: `(ctx, params..) -> ret`.
     imp: HashMap<usize, FuncId>,
     /// driver entry: `(ctx, *const u64) -> u64`.
@@ -4743,7 +4756,13 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
     let va_call_p = module.declare_function("coil_native_va_call_p", Linkage::Import, &module.make_signature()).map_err(e)?;
     let cb_fn = module.declare_function("coil_native_cb_fn", Linkage::Import, &s3).map_err(e)?;
     let cb = if plan.ffi_callbacks { Some(declare_callbacks(module, bodies, plan)?) } else { None };
+    // Older x64 targets would need a shuffle libcall. Keep the Coil
+    // expression there and for qword comparisons without SSE4.2.
+    let flags = module.isa().isa_flags();
+    let supports = |name| module.isa().name() != "x64" || flags.iter().any(|f| f.name == name && f.as_bool() == Some(true));
     Ok(Ids {
+        byte_shuffle: supports("has_ssse3"),
+        wide_compare: supports("has_sse42"),
         imp,
         entry,
         pad,
@@ -5682,6 +5701,8 @@ struct Lower<'a> {
     ret_hi: Option<Type>,
     /// The types of results 3.. of a wider return (`MirFunc::ret_more_tys`).
     ret_more: Vec<Type>,
+    byte_shuffle: bool,
+    wide_compare: bool,
 }
 
 impl<'a> Lower<'a> {
@@ -5953,6 +5974,8 @@ impl<'a> Lower<'a> {
             ret,
             ret_hi,
             ret_more,
+            byte_shuffle: ids.byte_shuffle,
+            wide_compare: ids.wide_compare,
             cb,
         }
     }
@@ -8641,7 +8664,11 @@ impl<'a> Lower<'a> {
         let segments = if array_slots().inline_view { rmw_segments(f, blk, &self.singles, viewed) } else { HashMap::default() };
         self.anchored.clear();
         let mut ii = 0;
-        if let Some(op) = pair_op(f)
+        let memory_join = self.pair_memory(f);
+        if self.packed_sum(f) {
+            ii = blk.insts.len();
+        } else if let Some(op) = pair_op(f)
+            && self.supports_pair(op)
             && let Some(Terminator::Return { lo: Some(lo), hi: Some(hi), .. }) = &blk.term
         {
             self.at(Some(f.op_loc(*lo)));
@@ -8713,6 +8740,10 @@ impl<'a> Lower<'a> {
                 ii += 1;
             }
             ii += 1;
+        }
+        if let Some(join) = memory_join {
+            self.b.ins().jump(join, &[]);
+            self.b.switch_to_block(join);
         }
         self.at(None);
         // A terminator has no site of its own, but its code is its line.
@@ -10728,10 +10759,16 @@ impl<'a> Lower<'a> {
     /// Keep the ordinary scalar-pair ABI. In a chain, Cranelift can see
     /// both the extracts and the next inserts without an intervening call.
     fn emit_pair_op(&mut self, f: &MirFunc, op: PairOp, args: &[ValueId], lo: ValueId, hi: ValueId) -> Result<(), String> {
-        if op == PairOp::Splat32 {
+        if let PairOp::Splat(width) = op {
             let x = self.get(f, args[0]);
-            let low = self.b.ins().ireduce(types::I32, x);
-            let lanes = self.b.ins().splat(types::I32X4, low);
+            let (lane, vector) = match width {
+                8 => (types::I8, types::I8X16),
+                16 => (types::I16, types::I16X8),
+                32 => (types::I32, types::I32X4),
+                _ => unreachable!(),
+            };
+            let low = self.b.ins().ireduce(lane, x);
+            let lanes = self.b.ins().splat(vector, low);
             let words = self.vcoerce(lanes, types::I64X2);
             let word = self.b.ins().extractlane(words, 0);
             self.set(f, lo, word);
@@ -10747,8 +10784,10 @@ impl<'a> Lower<'a> {
             let v = self.b.ins().scalar_to_vector(ty, a);
             self.b.ins().insertlane(v, b, 1)
         };
-        let (a, b) = (pack(0), pack(2));
+        let a = pack(0);
+        let b = if args.len() == 2 { a } else { pack(2) };
         let result = match op {
+            PairOp::Packed(width, kind) => self.packed(width, kind, a, b),
             PairOp::Float(bin) => self.fbin(bin, a, b)?,
             PairOp::Add => self.b.ins().iadd(a, b),
             PairOp::Sub => self.b.ins().isub(a, b),
@@ -10756,7 +10795,7 @@ impl<'a> Lower<'a> {
             PairOp::And => self.b.ins().band(a, b),
             PairOp::Or => self.b.ins().bor(a, b),
             PairOp::Xor => self.b.ins().bxor(a, b),
-            PairOp::Splat32 => unreachable!(),
+            PairOp::Splat(_) => unreachable!(),
         };
         let x = self.b.ins().extractlane(result, 0);
         let y = self.b.ins().extractlane(result, 1);
@@ -10770,6 +10809,7 @@ impl<'a> Lower<'a> {
         if let Some(hi) = dest_hi
             && dest_more.is_empty()
             && let Some(&op) = self.by_label.get(&target).and_then(|i| self.plan.pair_ops.get(i))
+            && self.supports_pair(op)
             && op.accepts(f, args)
         {
             return self.emit_pair_op(f, op, args, dest, hi);
