@@ -16,12 +16,21 @@ extern word coil_bootstrap_system_alloc(word);
 extern word coil_bootstrap_system_resize(word, word, word);
 extern word coil_bootstrap_system_free(word, word);
 
-static int decline;
+static int decline, relocate;
 static word bytes(word op, word a, word b, word c) {
     switch (op) {
     case 280: memmove((void *)a, (void *)b, c); return 0;
     case 299: return coil_bootstrap_system_alloc(a);
-    case 300: return decline ? 0 : coil_bootstrap_system_resize(a, b, c);
+    case 300:
+        if (decline) return 0;
+        if (relocate) {
+            word fresh = coil_bootstrap_system_alloc(c);
+            if (!fresh) return 0;
+            memcpy((void *)fresh, (void *)a, b);
+            coil_bootstrap_system_free(a, b);
+            return fresh;
+        }
+        return coil_bootstrap_system_resize(a, b, c);
     case 301: return coil_bootstrap_system_free(a, b);
     default: abort();
     }
@@ -46,6 +55,12 @@ static void managed(void) {
         ++*(word *)((word *)v[0])[i];
     }
     assert(owners == 2);
+    word old = v[0];
+    relocate = 1;
+    assert(edit(v, 3, RESERVE, v[1], 0, 64, NULL));
+    relocate = 0;
+    assert(v[0] != old && v[1] == 6 && owners == 2);
+    assert(!memcmp((void *)v[0], tagged, sizeof tagged));
     word pair[2];
     assert(edit(v, 3, REMOVE, 2, 2, 0, pair));
     assert(pair[1] == 0 && owners == 2);
@@ -84,6 +99,12 @@ static void conversions(void) {
     span[1] = 4;
     assert(coil_bootstrap_vector_method(NULL, 116, (word)span) == 4);
     assert(coil_bootstrap_vector_method(NULL, 117, (word)span) == -1);
+    word stamp[] = {0, 2, 0};
+    assert(coil_bootstrap_vector_method(NULL, 215, (word)stamp) == 2);
+    stamp[2] = 1;
+    assert(coil_bootstrap_vector_method(NULL, 215, (word)stamp) == -1);
+    stamp[1] = 5;
+    assert(coil_bootstrap_vector_method(NULL, 215, (word)stamp) == 5);
 }
 
 int main(void) {

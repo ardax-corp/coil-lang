@@ -3926,7 +3926,7 @@ impl ObjArray {
         Self {
             accounted: words.capacity() * mem::size_of::<Value>(),
             may_hold_refs: tag_mask != 0 && !words.is_empty(),
-            data: ArrayData::Lanes { words: words },
+            data: ArrayData::Lanes { words },
             elem_kind: common::WORD_UNKNOWN,
             stride: Self::stride_of(k),
             tag_mask,
@@ -4653,9 +4653,25 @@ impl ObjArray {
                 }
             }
             (ArrayData::Lanes { .. }, _) | (_, ArrayData::Lanes { .. }) => lane_misuse(),
-            _ => {
-                for i in lo..hi {
-                    self.push(src.get(i).expect("in bounds"));
+            _ if lo == hi => {}
+            (out, input) => {
+                // A failed narrowing leaves the whole suffix unpublished.
+                // Widen the original prefix once and retry the complete range.
+                let packed = match (out, input) {
+                    (ArrayData::Bytes(dst), ArrayData::Words(w)) => dst.convert(&w[lo..hi]),
+                    (ArrayData::Singles(dst), ArrayData::Words(w)) => dst.convert(&w[lo..hi]),
+                    (ArrayData::Bytes(dst), ArrayData::Singles(s)) => dst.convert(&s[lo..hi]),
+                    (ArrayData::Singles(dst), ArrayData::Bytes(b)) => dst.convert(&b[lo..hi]),
+                    _ => false,
+                };
+                if packed { return; }
+                self.note();
+                let dst = self.words_vec();
+                match input {
+                    ArrayData::Words(w) => dst.extend_from_slice(&w[lo..hi]),
+                    ArrayData::Bytes(b) => assert!(dst.convert(&b[lo..hi])),
+                    ArrayData::Singles(s) => assert!(dst.convert(&s[lo..hi])),
+                    ArrayData::Lanes { .. } => lane_misuse(),
                 }
             }
         }
@@ -7179,6 +7195,21 @@ mod tests {
         a.push(Value::from(0.1));
         assert!(!a.is_singles());
         assert_eq!(floats(&a), vec![2.5, -1.0, 0.25, 8.0, 1.0, 0.1]);
+    }
+
+    #[test]
+    fn vector_extend_publishes_only_complete_conversions() {
+        let src = ObjArray::new(words(&[0, 3, 4, 256]));
+        let mut dst = ObjArray::new(words(&[2]));
+        dst.set_elem_kind(common::WORD_BYTE);
+        dst.extend_from(&src, 1, 3);
+        assert_eq!(dst.bytes(), Some([2, 3, 4].as_slice()));
+        dst.extend_from(&src, 2, 4);
+        assert!(!dst.is_packed());
+        assert_eq!(ints(&dst), vec![2, 3, 4, 4, 256]);
+        let mut wide = ObjArray::new(words(&[]));
+        wide.extend_from(&ObjArray::from_singles(vec![1.5, 2.5]), 0, 2);
+        assert_eq!(wide.get(1).unwrap().as_float(), 2.5);
     }
 
     #[test]

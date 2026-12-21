@@ -559,7 +559,7 @@ impl Heap {
         // Compare full words, including niche bits. Sample the far end
         // before scanning a potentially long repeated prefix.
         if rest.last() != Some(&value) || (value.heap_addr() & !1) == Object::Array(src).addr()
-            || !rest.iter().all(|&v| v == value)
+            || vector::owner_run(range) != range.len()
         {
             return None;
         }

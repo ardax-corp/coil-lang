@@ -326,6 +326,15 @@ fn vector_method(int id, int args) -> int {
     let len = load64(args);
     let a = load64(wrapping_add(args, 8));
     let b = load64(wrapping_add(args, 16));
+    // Array stamp. The two arguments are the requested and current
+    // archive word kinds. Shared bodies refine unknown slots only,
+    // except that an explicit float32 stamp always tries packing.
+    if id == 215 {
+        if a == 5 || (b == 0 && (a == 1 || a == 2)) {
+            return a;
+        }
+        return -1;
+    }
     // with_capacity, reserve, fill
     if id == 111 || id == 113 || id == 175 {
         if a < 0 {

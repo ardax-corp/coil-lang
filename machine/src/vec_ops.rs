@@ -178,12 +178,10 @@ pub fn host_vec_stamp(heap: &mut Heap, args: &[Value]) -> Value {
 fn stamp(heap: &mut Heap, handle: Value, kinds: i64) {
     match heap.find_object_by_addr(handle.bits()) {
         Some(Object::Array(mut gc)) => {
-            if let Ok(kind @ (common::WORD_SCALAR | common::WORD_POINTER)) = u8::try_from(kinds)
-                && gc.as_ref().elem_kind() == common::WORD_UNKNOWN
-            {
+            let current = gc.as_ref().elem_kind();
+            let (stamp, _) = method(common::VEC_STAMP_ID, 0, kinds, current.into());
+            if let Ok(kind) = u8::try_from(stamp) {
                 gc.as_mut().set_elem_kind(kind);
-            } else if kinds == i64::from(common::WORD_F32) {
-                gc.as_mut().set_elem_kind(common::WORD_F32);
             }
         }
         Some(Object::Enum(mut gc)) => {
@@ -223,7 +221,7 @@ pub fn host_vec_from_array(heap: &mut Heap, args: &[Value]) -> Value {
     let handle = args.first().copied().unwrap_or(Value::from(0i64));
     let arr = match heap.array_at(handle.bits()) {
         Some(gc) => gc.as_ref().copy(),
-        _ => ObjArray::new(Vec::new()),
+        _ => ObjArray::with_capacity(0),
     };
     let (obj, _) = heap.alloc(arr, Object::Array);
     Value::from(obj.addr())
