@@ -4,6 +4,64 @@ Stable-Rust helpers over [`std::arch`](https://doc.rust-lang.org/stable/std/arch
 for dense numeric and byte kernels. Coil does **not** use nightly
 `portable_simd`.
 
+## Using SIMD from Coil
+
+`use simd::{add, sub, mul, div};` imports elementwise arithmetic on
+`Vec<float>`. The inputs must have equal lengths. Each function returns a
+fresh vector, processes two elements at a time and handles an odd final
+element with ordinary float arithmetic. Empty inputs produce an empty
+vector. Unequal lengths panic.
+
+For manual SIMD, `F64x2` is a pair of 64-bit floats in tuple order. Load
+lanes with a tuple expression and destructure the result to store them.
+For example, this function scales a pair and adds an offset.
+
+```coil
+use simd::{F64x2, add2, mul2};
+
+fn transform(F64x2 x, float scale, F64x2 offset) -> F64x2 {
+    return add2(mul2(x, (scale, scale)), offset);
+}
+```
+
+The low-level spellings below are available only on the indicated build
+target. Use `comptime if target::arch() == "x86_64"` or
+`comptime if target::arch() == "aarch64"` around their imports.
+All three columns take two `F64x2` arguments and return an `F64x2`.
+
+| Portable | x86-64 SSE2 | AArch64 NEON |
+| --- | --- | --- |
+| `add2` | `mm_add_pd` | `vaddq_f64` |
+| `sub2` | `mm_sub_pd` | `vsubq_f64` |
+| `mul2` | `mm_mul_pd` | `vmulq_f64` |
+| `div2` | `mm_div_pd` | `vdivq_f64` |
+
+These names specify the operation and lane layout. Cranelift chooses
+the instruction encoding for the target CPU. There is no runtime ISA
+probe. Run [the example](../../examples/simd.coil) with
+`coil --root ../coil-stdlib/src examples/simd.coil` to compare portable and
+target-specific code.
+
+### Lowering
+
+The embedded [simd module](../../compiler/src/prelude/simd.coil) implements
+both APIs in Coil. The pair functions keep a separate MIR body with
+`#[inline(never)]` so their two arithmetic expressions stay together.
+The MIR interpreter and wasm can run these expressions as written.
+
+The native backend recognizes a single-block function taking four
+unboxed doubles and returning exactly `(a0 op b0, a1 op b1)`. The two
+operations and their operand order must match. This also applies to
+equivalent user-defined functions. Cranelift builds two `f64x2` operands,
+performs one packed operation and extracts both results into the normal
+two-word ABI. Direct calls with unboxed arguments can emit the operation
+at the call site. Other shapes retain normal Coil lowering. Constant
+folding may eliminate the work entirely.
+
+The explicit API needs no host calls for SIMD and introduces no runtime
+vector type. The Rust kernels below serve existing compiler and runtime
+paths independently of this module.
+
 ## Why a workspace crate
 
 HostInvoke packed linear algebra (`machine/src/packed_la.rs`) batches matrix
