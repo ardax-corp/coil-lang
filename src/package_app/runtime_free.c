@@ -493,6 +493,18 @@ int64_t rf_close_view(int64_t slot) {
 }
 typedef struct Watch { int64_t text; struct Watch *prev; } Watch;
 static Watch *watched;
+#ifdef COIL_STACK_CONTEXT
+// Each suspended stack owns its own chains. Transfer both heads together
+// at the root/task boundary, without releasing any outstanding references.
+void coil_exchange_roots(void **views, void **watches) {
+    View *old_top = top;
+    Watch *old_watched = watched;
+    top = *views;
+    watched = *watches;
+    *views = old_top;
+    *watches = old_watched;
+}
+#endif
 int64_t rf_watch(int64_t slot) {
     Watch *w = (Watch *)(intptr_t)slot;
     w->prev = watched;
