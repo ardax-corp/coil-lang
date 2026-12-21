@@ -95,7 +95,13 @@ fn scalar(i: &MirInst) -> bool {
 // Direct imports skip the three dynamic lookup operands. Reuse a
 // dominating word there to maintain the MIR extern-call arity invariant.
 fn direct(dest: ValueId, symbol: &str, inputs: &[ValueId]) -> MirInst {
-    let mut args = vec![inputs[0]; 3];
+    direct_with_word(dest, symbol, inputs, inputs[0])
+}
+
+// A zero-argument import still needs three dominating lookup operands
+// in MIR. They are never part of the native signature.
+fn direct_with_word(dest: ValueId, symbol: &str, inputs: &[ValueId], word: ValueId) -> MirInst {
+    let mut args = vec![word; 3];
     args.extend_from_slice(inputs);
     MirInst::ExternCall {
         dest,
@@ -563,6 +569,7 @@ pub struct PackageObject {
     pub metadata: bool,
     pub blocks: bool,
     pub directory: bool,
+    pub wall_time: bool,
     pub string_hash: bool,
     pub float_text: bool,
     pub mkdir: bool,
@@ -618,7 +625,7 @@ pub fn object(
         statics::lower(&mut main, &startup.empty_vectors)
             .ok_or("unsupported static vector mutation or element lifetime")?;
     }
-    pool.allow_directory = target == "x86_64-unknown-linux-gnu";
+    pool.linux_gnu_x64 = target == "x86_64-unknown-linux-gnu";
     pool.checked_index = !text::spawns(&main);
     if text {
         pool.prepare(&mut main, bodies, &[], None).ok_or_else(|| {
@@ -724,6 +731,7 @@ pub fn object(
         children: pool.children,
         metadata: pool.metadata,
         directory: pool.directory,
+        wall_time: pool.wall_time,
         blocks: pool.blocks,
         string_hash: pool.string_hash,
         float_text: pool.float_text,

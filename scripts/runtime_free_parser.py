@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess as sp
 import sys
 import tempfile
+import time
 
 from runtime_free_discovery import check_allocations
 from runtime_free_smoke import audit
@@ -125,6 +126,14 @@ def check_returned_values(base, build, deps):
     for name, count, extra in (
         ("forward", 77, ("--root", deps / "toml/src")),
         ("propagate", 87, ("--root", deps / "toml/src")),
+        ("lookup", 211, ("--root", deps / "toml/src")),
+        ("option", 106, ("--root", deps / "toml/src")),
+        ("branch", 4, ()),
+        ("empty", 0, ()),
+        ("mount", 1, ()),
+        ("copy", 6, ()),
+        ("status", 10, ()),
+        ("vkerr", 3, ()),
         ("order", 0, ()),
         ("carry", 35, ("--allow-read",)),
         ("readopt", 26, ("--allow-read",)),
@@ -136,13 +145,44 @@ def check_returned_values(base, build, deps):
     ):
         src = base / (name + ".coil")
         src.write_bytes(Path(f"tests/runtime_free_parser/{name}.coil.in").read_bytes())
-        if name == "propagate":
+        if name in ("propagate", "lookup", "option"):
             decoder = (base / "forward.coil").read_text().split("// TEST", 1)[0]
             src.write_text(decoder + src.read_text())
         check_allocations(base, build, deps, src, count, extra=extra)
 
 
+def check_scratch(base, build, deps):
+    src = base / "scratch.coil"
+    src.write_bytes(Path("tests/runtime_free_parser/scratch.coil.in").read_bytes())
+    for strict in (False, True):
+        home = base / f"home π {strict}"
+        home.mkdir()
+        exe = base / f"scratch-{strict}"
+        archive = base / "missing.a" if strict else build / "libcoil.a"
+        sp.run([build / "coil", "package", "--no-build-cache", "--allow-exit",
+                "--allow-read", "--allow-write", "--allow-env", "--root", deps / "stdlib/src",
+                src, "-o", exe, *(["--runtime-free"] if strict else [])],
+               check=True, env=dict(os.environ, COIL_RT_LIB=str(archive)))
+        if strict:
+            audit(exe, threaded=False)
+        for _ in range(2):
+            lo = time.time_ns()
+            r = sp.run([exe], cwd=base, env={"HOME": str(home)}, capture_output=True,
+                       check=True, timeout=10)
+            hi = time.time_ns()
+            target = home / ".cache/spool/tmp"
+            stem = str(target / "test-").encode()
+            assert target.is_dir() and not r.stderr and r.stdout.startswith(stem), r
+            assert lo <= int(r.stdout[len(stem):]) <= hi, r
+        blocked = home / "file"
+        blocked.touch()
+        r = sp.run([exe], cwd=base, env={"HOME": str(blocked)}, timeout=10, capture_output=True)
+        assert (r.returncode, r.stdout, r.stderr) == (3, b"", b""), r
+    print("Scratch paths, wall time and directory errors matched")
+
+
 def gate(base, build, deps):
+    check_scratch(base, build, deps)
     check_returned_values(base, build, deps)
     check_temporary(base, build, deps)
     check_present(base, build, deps)

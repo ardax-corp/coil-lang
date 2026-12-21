@@ -68,6 +68,12 @@ pub(super) fn reserve(
     views: &mut Views,
 ) -> Option<ValueId> {
     let shape = pool.shapes.get(&key)?;
+    if vacant(shape) {
+        // Independent empty views need no copied lanes. Only length
+        // projections are admitted, so neither identity nor writes escape.
+        let words = shape.iter().map(|_| views.slot(types)).collect();
+        return Some(frame(types, out, words));
+    }
     let Field::Nested(child) = shape.first()? else {
         return None;
     };
@@ -92,6 +98,29 @@ struct Emitter<'a> {
     out: &'a mut Vec<MirInst>,
 }
 impl Emitter<'_> {
+    // A stored column has its own view slot. Both re-indexing and a
+    // pass-through return retain the same initialized prefix.
+    fn retain_store(
+        &mut self,
+        data: &[Field],
+        source: ValueId,
+        dst: ValueId,
+    ) -> Option<Vec<ValueId>> {
+        let mut sources = Vec::new();
+        for (k, field) in data.iter().enumerate() {
+            let v = self.lane(source, k);
+            match field {
+                Field::Scalar(_) => self.set(dst, k, v),
+                Field::Empty | Field::Data(Kind::Words | Kind::Packed, _) => {
+                    let view = self.lane(dst, k);
+                    self.op("rf_copy_view", &[view, v]);
+                }
+                _ => return None,
+            }
+            sources.push(v);
+        }
+        Some(sources)
+    }
     fn word(&mut self, n: i64) -> ValueId {
         constant(self.types, self.out, n)
     }
@@ -174,19 +203,7 @@ impl Publication<'_> {
         let data = pool.shapes.get(&self.child)?;
         let mut e = Emitter { types, out };
         let dst = e.lane(self.target, 0);
-        let mut sources = Vec::new();
-        for (k, field) in data.iter().enumerate() {
-            let v = e.lane(self.source, k);
-            match field {
-                Field::Scalar(_) => e.set(dst, k, v),
-                Field::Empty | Field::Data(Kind::Words | Kind::Packed, _) => {
-                    let view = e.lane(dst, k);
-                    e.op("rf_copy_view", &[view, v]);
-                }
-                _ => return None,
-            }
-            sources.push(v);
-        }
+        let sources = e.retain_store(data, self.source, dst)?;
         let mut rest = rest;
         let mut columns = Vec::new();
         while let [
@@ -343,4 +360,119 @@ impl Publication<'_> {
         }
         Some(())
     }
+}
+
+// Only factories already proved by Publication can supply a layout. A
+// candidate merely selects a proof: every return still has to publish the
+// same shape or an explicit absent value.
+#[derive(Clone, Copy)]
+pub(super) struct Destination {
+    pub key: u32,
+    pub slot: ValueId,
+    pub optional: bool,
+}
+pub(super) fn destination(
+    pool: &Pool<'_>,
+    f: &mut MirFunc,
+    params: &[Kind],
+) -> Option<Destination> {
+    if f.cleanup.is_some() || f.ret_hi_ty.is_some() {
+        return None;
+    }
+    let optional = match f.ret_ty? {
+        MirTy::NicheOpt => true,
+        MirTy::HeapRef => false,
+        _ => return None,
+    };
+    let mut inputs = params.iter().filter_map(|k| match *k {
+        Kind::Record(key) if pool.indexed.contains(&key) => Some(key),
+        _ => None,
+    });
+    let key = inputs.next()?;
+    if inputs.any(|v| v != key) {
+        return None;
+    }
+    let candidate = f.blocks.iter().any(|b| match b.insts.last() {
+        Some(Cast {
+            dest,
+            src,
+            to: MirTy::NicheOpt,
+            kind: MirCastKind::Word,
+        }) if optional => returns(b, *dest) && f.types[src.index()] == MirTy::HeapRef,
+        Some(Call { dest, target, .. }) if !optional => target.0 == key && returns(b, *dest),
+        _ => false,
+    });
+    candidate.then(|| Destination {
+        key,
+        slot: fresh(&mut f.types),
+        optional,
+    })
+}
+
+// The source is an immutable indexed projection. Keep each backing alive
+// before copying pointers to its elements. Never return either frame's
+// nested record address in place of the caller's own nested slots.
+impl Destination {
+    pub fn retain(
+        self,
+        pool: &Pool<'_>,
+        types: &mut Vec<MirTy>,
+        out: &mut Vec<MirInst>,
+        source: ValueId,
+    ) -> Option<()> {
+        let shape = pool.shapes.get(&self.key)?;
+        let Field::Nested(child) = shape.first()? else {
+            return None;
+        };
+        let mut e = Emitter { types, out };
+        let from = e.lane(source, 0);
+        let to = e.lane(self.slot, 0);
+        e.retain_store(pool.shapes.get(child)?, from, to)?;
+        for k in 1..shape.len() {
+            let v = e.lane(source, k);
+            e.set(self.slot, k, v);
+        }
+        Some(())
+    }
+}
+
+pub(super) fn vacant(fields: &[Field]) -> bool {
+    !fields.is_empty() && fields.iter().all(|f| matches!(f, Field::Vacant))
+}
+
+// Choose the existing caller-owned aggregate ABI only for a complete
+// no-argument constructor. Return lowering checks every actual record.
+pub(super) fn empty_result(f: &MirFunc, bodies: &[NativeBody], registry: &Registry) -> Option<u32> {
+    f.blocks.iter().find_map(|b| {
+        let Cast {
+            dest,
+            src,
+            to: MirTy::NicheRes,
+            kind: MirCastKind::Word,
+        } = b.insts.last()?
+        else {
+            return None;
+        };
+        if !returns(b, *dest) {
+            return None;
+        }
+        let (
+            _,
+            Call {
+                target,
+                args,
+                dest_hi: None,
+                dest_more,
+                ..
+            },
+        ) = f.def_of(*src)?
+        else {
+            return None;
+        };
+        if !args.is_empty() || !dest_more.is_empty() {
+            return None;
+        }
+        let factory = &bodies.iter().find(|w| w.entry == Some(*target))?.mir;
+        vacant(&managed::constructor(factory, bodies, registry, &[])?).then_some(target.0)
+    })
 }

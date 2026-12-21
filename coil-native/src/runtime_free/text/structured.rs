@@ -55,7 +55,14 @@ impl Shape {
                 (3, true)
             }
             MirAllocKind::Object { nfields, .. }
-                if elems.is_empty() && (3..=4).contains(nfields) =>
+                if elems.is_empty()
+                    && ((3..=4).contains(nfields)
+                        || (*nfields == 2
+                            && *kinds
+                                == common::pack_word_kinds([
+                                    common::WORD_SCALAR,
+                                    common::WORD_POINTER,
+                                ]))) =>
             {
                 (*nfields as usize, false)
             }

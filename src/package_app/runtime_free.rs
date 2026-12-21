@@ -346,6 +346,7 @@ pub(super) fn package(
         children,
         metadata,
         directory,
+        wall_time,
         blocks,
         string_hash,
         float_text,
@@ -390,6 +391,9 @@ pub(super) fn package(
     }
     if blocks {
         adapter.push_str("#define RF_BLOCKS 1\n");
+    }
+    if wall_time {
+        adapter.push_str("#define RF_WALL_TIME 1\n");
     }
     if directory {
         adapter.push_str("#define RF_DIRECTORY 1\n");

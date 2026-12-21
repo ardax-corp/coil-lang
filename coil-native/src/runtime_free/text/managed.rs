@@ -9,6 +9,9 @@ pub(super) enum Field {
     Input(usize),
     Literal(u32),
     Empty,
+    // An inline empty pointer array does not establish its element type.
+    // Only a length projection is supported.
+    Vacant,
     Data(Kind, Option<(Label, i64)>),
     Scalar(i64),
     Nested(u32),
@@ -31,7 +34,15 @@ pub(super) fn constructor(
     {
         return None;
     }
-    let pos = b.insts.iter().position(|i| matches!(i, Alloc { .. }))?;
+    let pos = b.insts.iter().position(|i| {
+        matches!(
+            i,
+            Alloc {
+                kind: MirAllocKind::Object { .. },
+                ..
+            }
+        )
+    })?;
     let [
         Alloc {
             dest: raw,
@@ -59,7 +70,33 @@ pub(super) fn constructor(
     }
     let mut values = BTreeMap::new();
     let mut seeded = false;
-    for i in &b.insts[..pos] {
+    let mut prefix = b.insts[..pos].iter();
+    while let Some(i) = prefix.next() {
+        if let Alloc {
+            kind: MirAllocKind::Array,
+            dest,
+            elems,
+            kinds,
+        } = i
+        {
+            let GcBarrier {
+                object,
+                dest: v,
+                kind: MirGcKind::Safepoint,
+            } = prefix.next()?
+            else {
+                return None;
+            };
+            if !elems.is_empty()
+                || object != dest
+                || *kinds != common::PackedKinds::from(common::WORD_POINTER)
+                || !params.is_empty()
+            {
+                return None;
+            }
+            values.insert(*v, Field::Vacant);
+            continue;
+        }
         let field = match i {
             String { idx, .. } => Field::Literal(*idx),
             Const {
@@ -141,9 +178,12 @@ pub(super) fn constructor(
     if !values.is_empty()
         || result.len() != *nfields as usize
         || !(params.is_empty()
-            && result
-                .iter()
-                .all(|x| matches!(x, Field::Scalar(_) | Field::Empty | Field::Data(..)))
+            && result.iter().all(|x| {
+                matches!(
+                    x,
+                    Field::Scalar(_) | Field::Empty | Field::Vacant | Field::Data(..)
+                )
+            })
             || result.len() >= 2 && result.iter().any(|x| matches!(x, Field::Input(_))))
         || common::pack_word_kinds(result.iter().map(|x| {
             if matches!(x, Field::Scalar(_)) {
@@ -194,7 +234,7 @@ pub(super) fn construct(
                 words.push(slot);
                 continue;
             }
-            Field::Empty => {
+            Field::Empty | Field::Vacant => {
                 words.push(views.slot(types));
                 continue;
             }

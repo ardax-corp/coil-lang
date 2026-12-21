@@ -691,8 +691,19 @@ A checked wrapper can pass the caller's destination through to a decoder
 when the success arm returns that same immutable record. The error arm
 may convert a scalar tagged error to watched text. Propagation with
 `?` moves the error into its destination and clears the source watch.
-Unproved aliases, repeated publication and optional record escapes
-remain unsupported.
+An indexed record can also pass through a helper that returns either a
+projection or no value. The caller reserves a destination for a single
+publication. A present value retains the store columns before the source
+frame releases them. Absence uses the null niche. The caller must match
+the option immediately. Unproved aliases and repeated publication remain
+unsupported.
+
+The same parser gate checks empty aggregate returns and errors containing
+an integer and owned text. An empty vector field without a proved element
+layout supports length inspection only. Returning a shared record this way
+does not authorize concurrent mutation or identity operations. The scratch
+path checks on GNU Linux x64 use the native wall clock and verify success,
+reuse and failure under a temporary home directory.
 
 The NUL-free text subset supports unsigned byte ordering with prefix and
 equality checks. A sorted insertion can copy a watched row before replacing

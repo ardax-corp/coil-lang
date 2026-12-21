@@ -1,0 +1,8 @@
+use env::exit;
+class Row {pub n:int,}
+shared class Entries {pub records:Vec<Row>,pub warnings:Vec<string>,}
+impl Entries {
+    pub static fn none()->Entries {return new Entries([],[]);}
+}
+fn count(Entries x)->int {return x.records.len()+x.warnings.len();}
+fn main(){let z=Entries::none(); if count(z)!=0 || count(z)!=0 {exit(1);}exit(0);}

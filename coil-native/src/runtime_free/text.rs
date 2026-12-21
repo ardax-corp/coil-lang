@@ -23,6 +23,7 @@ pub(super) enum Kind {
     Fieldless(u32),
     ScalarVariant,
     BlockList,
+    Indexed { key: u32, optional: bool },
     ScalarPair,
     Structured(structured::Shape),
     Float,
@@ -71,7 +72,8 @@ pub(super) struct Pool<'a> {
     pub metadata: bool,
     pub blocks: bool,
     pub directory: bool,
-    pub allow_directory: bool,
+    pub wall_time: bool,
+    pub linux_gnu_x64: bool,
     pub string_hash: bool,
     pub float_text: bool,
     pub mkdir: bool,
@@ -83,6 +85,7 @@ pub(super) struct Pool<'a> {
     imports: &'a [&'a str],
     slots: &'a [[u32; 3]],
     abi: crate::CAbi,
+    indexed: BTreeSet<u32>,
     shapes: BTreeMap<u32, Vec<managed::Field>>,
     active: BTreeSet<u32>,
     provisional: BTreeMap<u32, (Vec<Kind>, Kind)>,
@@ -156,8 +159,9 @@ impl<'a> Pool<'a> {
             process_text: false,
             metadata: false,
             directory: false,
+            wall_time: false,
             blocks: false,
-            allow_directory: false,
+            linux_gnu_x64: false,
             string_hash: false,
             float_text: false,
             mkdir: false,
@@ -169,6 +173,7 @@ impl<'a> Pool<'a> {
             slots,
             abi,
             values: startup.literals.clone(),
+            indexed: BTreeSet::new(),
             shapes: BTreeMap::new(),
             active: BTreeSet::new(),
             provisional: BTreeMap::new(),
@@ -207,6 +212,22 @@ impl<'a> Pool<'a> {
                 }
             }
         }
+        // A read-only status helper can receive either borrowed rows or
+        // rows with managed backing. Use the stricter view proof for both:
+        // pin indexed owners, copy kept strings, reject stores and aliases.
+        if params.contains(&Kind::Vector) {
+            let f = &bodies.iter().find(|b| b.entry == Some(target))?.mir;
+            if f.ret_ty == Some(MirTy::I64)
+                && f.ret_hi_ty == Some(MirTy::I64)
+                && reads_only(f, &params)
+            {
+                for kind in &mut params {
+                    if *kind == Kind::Vector {
+                        *kind = Kind::Rows;
+                    }
+                }
+            }
+        }
         if let Some((prior, result, _)) = self.functions.get(&target.0) {
             if self
                 .folded
@@ -219,7 +240,13 @@ impl<'a> Pool<'a> {
                 );
                 return None;
             }
-            return (prior == &params).then_some(*result);
+            if prior != &params {
+                self.failure.push_str(&format!(
+                    ": incompatible argument ownership {params:?}, previously {prior:?}"
+                ));
+                return None;
+            }
+            return Some(*result);
         }
         // Close a cycle only on the exact signature already being
         // checked. Treat this edge as fallible even before its body is
@@ -513,7 +540,14 @@ impl<'a> Pool<'a> {
         self.startup.buffers.lower(f, bodies)?;
         let atomic_calls = self.startup.buffers.lower_atomics(f, bodies)?;
         let shape = if helper && self.checked_index {
-            structured::hint(f, bodies, 6)
+            structured::hint(f, bodies, 6).map(|mut s| {
+                if s.form == structured::Form::Text
+                    && let Some(key) = snapshot::empty_result(f, bodies, &self.startup.registry)
+                {
+                    s.form = structured::Form::Snapshot(key);
+                }
+                s
+            })
         } else {
             None
         };
@@ -597,8 +631,31 @@ impl<'a> Pool<'a> {
             && matches!(f.blocks[0].insts.last(),Some(Call{dest,..}) if returns(&f.blocks[0],*dest) && uses[dest.index()]==1);
         let mut tail_transfer = false;
         let mut text_payloads = BTreeSet::new();
-        let pair_result =
-            shape.is_none() && helper && !tail_optional && f.ret_ty == Some(MirTy::NicheOpt);
+        let indexed_output = if helper && self.checked_index && shape.is_none() {
+            snapshot::destination(self, f, params)
+        } else {
+            None
+        };
+        let mut published = BTreeSet::new();
+        let mut option_reads = BTreeMap::new();
+        // A backedge spanning the call could invalidate a prior
+        // projection by executing the same destination a second time.
+        let backedges: Vec<_> = f
+            .blocks
+            .iter()
+            .flat_map(|b| {
+                let end = b.id.index();
+                b.term
+                    .iter()
+                    .flat_map(|term| term.successors())
+                    .filter_map(move |next| (next.index() <= end).then_some(next.index()..=end))
+            })
+            .collect();
+        let pair_result = indexed_output.is_none()
+            && shape.is_none()
+            && helper
+            && !tail_optional
+            && f.ret_ty == Some(MirTy::NicheOpt);
         let text_pair = if pair_result {
             self.failure = format!("{}: unsupported optional payload or ownership", f.name);
             pairs::returns(f, &self.startup.registry, &uses)?
@@ -626,7 +683,7 @@ impl<'a> Pool<'a> {
         let mut ok_returns = BTreeSet::new();
         let mut err_returns = BTreeSet::new();
         let mut ok_views = BTreeMap::new();
-        // A one-use pointer array flowing directly into a vector phi
+        // An empty pointer array feeding one or more vector phis
         // needs a resettable view even if the append is in a later block.
         let row_inputs: BTreeSet<_> = f
             .blocks
@@ -977,7 +1034,7 @@ impl<'a> Pool<'a> {
         let mut objects = BTreeMap::new();
         let mut exclusive = BTreeSet::new();
         let mut projections = BTreeSet::new();
-        let mut pinned_rows = BTreeSet::new();
+        let mut copyable_text = BTreeSet::new();
         let mut bytes = BTreeMap::new();
         let mut packed = BTreeSet::new();
         let mut check_packed = BTreeSet::new();
@@ -1200,6 +1257,7 @@ impl<'a> Pool<'a> {
                 }
                 borrowed.insert(*dest);
                 slices.insert(*dest);
+                copyable_text.insert(*dest);
                 body = tail;
             }
             if invalid_blocks.remove(&b.id) {
@@ -1499,6 +1557,12 @@ impl<'a> Pool<'a> {
                     f.name,
                     format!("{i:?}").split_whitespace().next()?
                 );
+                if let HostInvoke { native_id, .. } = i
+                    && let Some(h) = common::HOST_NATIVES.iter().find(|h| h.id == *native_id)
+                {
+                    self.failure.push(' ');
+                    self.failure.push_str(h.name);
+                }
                 if let Phi {
                     ty: MirTy::I64,
                     args,
@@ -1537,7 +1601,7 @@ impl<'a> Pool<'a> {
                     body = rest;
                     continue;
                 }
-                // A projected name can outlive its source vector after
+                // A pinned row or watched result can outlive its source after
                 // append. Copy before growth and let the usual watched
                 // append own both the new allocation and its failure edge.
                 if let HostInvoke {
@@ -1550,7 +1614,7 @@ impl<'a> Pool<'a> {
                     && host(i, "string_keep")
                     && let [text] = args.as_slice()
                     && slices.contains(text)
-                    && pinned_rows.contains(text)
+                    && copyable_text.contains(text)
                     && borrowed.contains(text)
                     && uses[dest.index()] == 1
                     && owned.is_empty()
@@ -1760,6 +1824,15 @@ impl<'a> Pool<'a> {
                         projections.insert(*dest);
                         out.push(cleanup::copy(*dest,text));
                     }
+                    Cast{dest,src,kind:MirCastKind::Word,to:MirTy::NicheRes}
+                        if let Some((key,slot))=snapshot_output && objects.contains_key(src)
+                        && snapshot::vacant(self.shapes.get(&key)?) && rest.is_empty()
+                        && uses[dest.index()]==1 && matches!(b.term,Some(Terminator::Return{lo:Some(v),..}) if v==*dest)=>{
+                        let (actual,left)=objects.get_mut(src)?;
+                        if *actual!=key{return None}
+                        *left=left.checked_sub(1)?;
+                        payloads.publish(*dest,slot);
+                    }
                     Bin{op:MirBinOp::BitOr,ty:MirTy::NicheRes,dest,..}|Cast{kind:MirCastKind::Word,to:MirTy::NicheRes,dest,..}
                         if shape.is_some_and(|s|matches!(s.form,structured::Form::Text|structured::Form::ScalarRecord(_)|structured::Form::Snapshot(_)))&&rest.is_empty()&&uses[dest.index()]==1=>{
                         out.push(i.clone());
@@ -1951,16 +2024,22 @@ impl<'a> Pool<'a> {
                         ));
                     }
                     Cast { dest, src, kind: MirCastKind::Word, to: MirTy::NicheRes }
-                        if niche_result && self.checked_index && borrowed.contains(src)
+                        if niche_result && self.checked_index && (borrowed.contains(src) || owned.contains(src))
                             && rest.is_empty() && uses[dest.index()] == 1
                             && matches!(&b.term,Some(Terminator::Return{lo:Some(v),..}) if v==dest) =>
                     {
                         // Result payloads must be independent of the closing frame
                         // and aligned even when the incoming text was a literal.
+                        let transfer = owned.remove(src);
                         if !owned.is_empty() || !protected.is_empty() { return None; }
                         text_returns.insert(*dest);
                         f.types[dest.index()] = MirTy::I64;
-                        clone_text(&mut f.types, out, *src, *dest);
+                        if transfer {
+                            if uses[src.index()]!=1{return None}
+                            out.push(cleanup::copy(*dest,*src));
+                        } else {
+                            clone_text(&mut f.types, out, *src, *dest);
+                        }
                     }
                     Cast {
                         dest,
@@ -2013,11 +2092,18 @@ impl<'a> Pool<'a> {
                             rhs: *rhs,
                         });
                     }
+                    HostInvoke{dest,dest_hi:None,layout:0,args,..}
+                        if self.linux_gnu_x64 && host(i,"clock_wall_nanos") && args.is_empty()
+                        && f.types[dest.index()]==MirTy::I64 =>{
+                        self.wall_time=true;
+                        let zero=constant(&mut f.types,out,0);
+                        out.push(direct_with_word(*dest,"rf_wall_nanos",&[],zero));
+                    }
                     HostInvoke{dest,dest_hi:None,layout:2,args,..} if host(i,"fs_list_dir")=>{
                         let [path]=args.as_slice() else{return None};
                         let [Call{dest:id,target,args:params,dest_hi:None,dest_more}, Unary{dest:test,op:MirUnaryOp::Not,src}]=rest else{return None};
                         let Some(Terminator::Br{cond,not_taken,..})=b.term else{return None};
-                        if !self.allow_directory || !self.checked_index || !self.sync_output || !owned.is_empty()
+                        if !self.linux_gnu_x64 || !self.checked_index || !self.sync_output || !owned.is_empty()
                             || !borrowed.contains(path) || !dest_more.is_empty() || params.as_slice()!=[*dest]
                             || src!=id || *test!=cond || uses[dest.index()]!=1 || uses[id.index()]!=2
                             || preds[not_taken.index()]!=1 || not_taken.index()<=bid {return None}
@@ -2298,9 +2384,7 @@ impl<'a> Pool<'a> {
                         else {
                             return None;
                         };
-                        if dest != object || uses[v.index()] != 1 || uses[dest.index()] != 1 {
-                            return None;
-                        }
+                        if dest != object || uses[dest.index()] != 1 {return None;}
                         if *kinds == common::PackedKinds::from(common::WORD_POINTER) {
                             if row_inputs.contains(v) && self.checked_index {
                                 let slot=views.slot(&mut f.types);
@@ -2312,6 +2396,7 @@ impl<'a> Pool<'a> {
                             }
                             empty_rows.insert(*v);
                         }
+                        if uses[v.index()]!=1{return None}
                         empty.insert(*v);
                         body = tail;
                         continue;
@@ -2954,7 +3039,7 @@ impl<'a> Pool<'a> {
                                     let pin = fresh(&mut f.types);
                                     out.push(direct(pin, "rf_copy_view", &[slot, *array]));
                                     slices.insert(*dest);
-                                    pinned_rows.insert(*dest);
+                                    copyable_text.insert(*dest);
                                 } else {
                                     local.escape.insert(*array);
                                 }
@@ -3640,6 +3725,61 @@ impl<'a> Pool<'a> {
                         body = tail;
                         continue;
                     }
+                    Cow {src,dest,field:None,unique:false}
+                        if let Some(&(key,_))=objects.get(src) && self.indexed.contains(&key)
+                        && let [GcBarrier{object,dest:copy,kind:MirGcKind::Safepoint},tail @ ..]=rest
+                        && object==dest && uses[dest.index()]==1=>{
+                        let (_,left)=objects.get_mut(src)?;
+                        *left=left.checked_sub(1)?;
+                        objects.insert(*copy,(key,uses[copy.index()]));
+                        out.push(cleanup::copy(*copy,*src));
+                        body=tail;
+                        continue;
+                    }
+                    Unary{op:MirUnaryOp::Not,src,dest} if option_reads.contains_key(src)=>{
+                        let zero=constant(&mut f.types,out,0);
+                        out.push(Cmp{dest:*dest,lhs:*src,rhs:zero,op:MirCmpOp::Eq,ty:MirTy::I64});
+                    }
+                    Cast{dest,src,to:MirTy::HeapRef,kind:MirCastKind::Word} if option_reads.contains_key(src)=>{
+                        let (edge,key)=option_reads.remove(src)?;
+                        if edge!=b.id{return None}
+                        objects.insert(*dest,(key,uses[dest.index()]));
+                        out.push(cleanup::copy(*dest,*src));
+                    }
+                    Cast{dest,src,to:MirTy::NicheOpt,kind:MirCastKind::Word}
+                        if let Some(frame)=indexed_output && frame.optional && rest.is_empty()
+                        && matches!(b.term,Some(Terminator::Return{lo:Some(v),..}) if v==*dest)
+                        && uses[dest.index()]==1=>{
+                        let value=if constants.get(src)==Some(&0){*src}else{
+                            let (key,left)=objects.get_mut(src)?;
+                            if *key!=frame.key{return None}
+                            *left=left.checked_sub(1)?;
+                            frame.retain(self,&mut f.types,out,*src)?;
+                            frame.slot
+                        };
+                        f.types[dest.index()]=MirTy::I64;
+                        out.push(cleanup::copy(*dest,value));
+                        published.insert(*dest);
+                    }
+                    ProductLoad{object,slot:0,dest} if let Some(frame)=indexed_output && !frame.optional
+                        && let [Cow{src,dest:raw,unique:false,field:None},GcBarrier{dest:copy,object:obj,kind:MirGcKind::Safepoint},
+                            Call{target,args,dest:record,dest_hi:None,dest_more}]=rest
+                        && target.0==frame.key && args.len()==2 && args[0]==*copy && src==dest && raw==obj
+                        && dest_more.is_empty() && matches!(b.term,Some(Terminator::Return{lo:Some(v),..}) if v==*record)=>{
+                        if ![*dest,*raw,*copy,*record].iter().all(|id|uses[id.index()]==1) || f.types[args[1].index()]!=MirTy::I64{return None}
+                        let (owner,left)=objects.get_mut(object)?;
+                        if *owner!=frame.key{return None}
+                        *left=left.checked_sub(1)?;
+                        let managed::Field::Nested(child)=*self.shapes.get(owner)?.first()? else{return None};
+                        let at=constant(&mut f.types,out,0);
+                        let lane=constant(&mut f.types,out,-1);
+                        out.push(direct(*dest,"rf_lane",&[*object,at,lane]));
+                        let factory=&bodies.iter().find(|w|w.entry==Some(*target))?.mir;
+                        snapshot::Publication{factory,child,source:*dest,index:args[1],target:frame.slot,key:frame.key}.emit(self,&mut f.types,out)?;
+                        published.insert(*record);
+                        out.push(cleanup::copy(*record,frame.slot));
+                        break;
+                    }
                     ProductLoad {object,slot,dest} if let Some((key,ptr))=snapshot_output
                         && let [Cow{src,dest:raw,unique:false,field:None},GcBarrier{dest:copy,object:obj,kind:MirGcKind::Safepoint},
                                 Call{target,args,dest:record,dest_hi:None,dest_more},Cast{src:wrapped,dest:tag,kind:MirCastKind::Word,to:MirTy::NicheRes}]=rest
@@ -3657,6 +3797,7 @@ impl<'a> Pool<'a> {
                         out.push(direct(*dest,"rf_lane",&[*object,at,lane]));
                         let factory=&bodies.iter().find(|w|w.entry==Some(*target))?.mir;
                         snapshot::Publication{factory,child,source:*dest,index,target:ptr,key}.emit(self,&mut f.types,out)?;
+                        self.indexed.insert(key);
                         payloads.publish(*tag,ptr);
                         break;
                     }
@@ -3716,6 +3857,10 @@ impl<'a> Pool<'a> {
                                 text_tables_read.insert(*dest);
                                 body=rest;
                                 continue;
+                            }
+                            (managed::Field::Vacant, MirTy::HeapRef)
+                                if uses[dest.index()]==1 && matches!(rest.first(), Some(ArrayLen{array,..}) if array==dest)=>{
+                                arrays.insert(*dest);
                             }
                             (managed::Field::Empty, MirTy::HeapRef)
                                 if uses[dest.index()] == 1
@@ -4012,7 +4157,7 @@ impl<'a> Pool<'a> {
                                 local.managed.insert(a);
                             }
                         }
-                        if passes_record && !matches!(returned, Kind::Structured(_) | Kind::Word | Kind::Owned|Kind::Child|Kind::ExitCode) {
+                        if passes_record && !matches!(returned, Kind::Indexed{..} | Kind::Structured(_) | Kind::Word | Kind::Owned|Kind::Child|Kind::ExitCode) {
                             return None;
                         }
                         self.failure = format!(
@@ -4244,7 +4389,7 @@ impl<'a> Pool<'a> {
                                 if f.types[dest.index()] == MirTy::NicheOpt => {}
                             Kind::Pair | Kind::TextPair
                                 if f.types[dest.index()] == MirTy::NicheOpt => {}
-                            Kind::Word | Kind::ScalarPair | Kind::Structured(_) => (),
+                            Kind::Word | Kind::ScalarPair | Kind::Structured(_) | Kind::Indexed{..} => (),
                             Kind::Float if f.types[dest.index()]==MirTy::F64 => (),
                             // An immediate return of both arms transfers the
                             // same owner and tag. No unpack or second drop.
@@ -4411,6 +4556,23 @@ impl<'a> Pool<'a> {
                                     | Kind::ByteResult
                             ) {
                                 actual.push(views.slot(&mut f.types));
+                            }
+                        }
+                        if let Kind::Indexed{key,optional}=returned {
+                            if backedges.iter().any(|edge| edge.contains(&bid)){return None}
+                            let ptr=snapshot::reserve(self,key,&mut f.types,out,&mut views)?;
+                            let Call{args,..}=&mut call else{return None};
+                            args.push(ptr);
+                            if optional{
+                                let [Unary{op:MirUnaryOp::Not,src,dest:test}]=rest else{return None};
+                                let Some(Terminator::Br{cond,not_taken,taken})=b.term else{return None};
+                                if src!=dest || *test!=cond || uses[dest.index()]!=2 || preds[not_taken.index()]!=1
+                                    || not_taken==taken || not_taken.index()<=bid || f.types[dest.index()]!=MirTy::NicheOpt{return None}
+                                f.types[dest.index()]=MirTy::I64;
+                                option_reads.insert(*dest,(not_taken,key));
+                            }else{
+                                if f.types[dest.index()]!=MirTy::HeapRef{return None}
+                                objects.insert(*dest,(key,uses[dest.index()]));
                             }
                         }
                         let mut transfers = vec![];
@@ -5033,7 +5195,27 @@ impl<'a> Pool<'a> {
                     });
                     err_returns.insert(*v);
                 }
-                let kind = if launch == Some(*v) {
+                let kind = if let Some(frame) = indexed_output {
+                    if hi.is_some() || !owned.is_empty() || !protected.is_empty() {
+                        return None;
+                    }
+                    if !published.remove(v) {
+                        if frame.optional {
+                            return None;
+                        }
+                        let (key, left) = objects.get_mut(v)?;
+                        if *key != frame.key {
+                            return None;
+                        }
+                        *left = left.checked_sub(1)?;
+                        frame.retain(self, &mut f.types, out, *v)?;
+                        *v = frame.slot;
+                    }
+                    Kind::Indexed {
+                        key: frame.key,
+                        optional: frame.optional,
+                    }
+                } else if launch == Some(*v) {
                     Kind::Child
                 } else if hi.is_some_and(|tag| borrowed_tail == Some((*v, tag))) {
                     Kind::Tagged
@@ -5205,6 +5387,9 @@ impl<'a> Pool<'a> {
             return None;
         }
         self.failure = format!("{}: escaping or incomplete pair", f.name);
+        if !option_reads.is_empty() || !published.is_empty() {
+            return None;
+        }
         if !merged.is_empty()
             || !edge_owners.is_empty()
             || !copy_literal.is_empty()
@@ -5315,6 +5500,10 @@ impl<'a> Pool<'a> {
                 *v = fresh(&mut f.types);
                 clone_text(&mut f.types, out, source, *v);
             }
+        }
+        if let Some(frame) = indexed_output {
+            f.params.push(frame.slot);
+            f.ret_ty = Some(MirTy::I64);
         }
         if let Some((_, ptr)) = snapshot_output {
             f.params.push(ptr);

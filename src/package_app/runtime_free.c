@@ -15,6 +15,20 @@
 #include <stdlib.h>
 #include <stdatomic.h>
 
+#ifdef RF_WALL_TIME
+#include <time.h>
+// Match machine::clock::wall_nanos, including saturation of the
+// absolute duration before applying its sign for pre-epoch times.
+int64_t rf_wall_nanos(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_REALTIME, &t) != 0) abort();
+    __int128 ns = (__int128)t.tv_sec * 1000000000 + t.tv_nsec;
+    if (ns > INT64_MAX) return INT64_MAX;
+    if (ns < -INT64_MAX) return -INT64_MAX;
+    return (int64_t)ns;
+}
+#endif
+
 extern int64_t coil_bootstrap_rf_main(void);
 #ifdef RF_CHANNELS
 extern int64_t coil_bootstrap_rf_drain(int64_t);
