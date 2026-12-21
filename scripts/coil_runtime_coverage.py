@@ -8,6 +8,8 @@ prints how many programs need each entry and how many need none
 (docs/internals/coil-runtime-aot.md, step 0).
 """
 import collections
+import concurrent.futures
+import os
 import re
 import subprocess
 import sys
@@ -28,30 +30,42 @@ def programs(paths):
             yield p
 
 
+def check(coil, stdlib, src, tmp):
+    """What packaging `src` with `--runtime coil` still needs: a set of
+    names, None when nothing, or "failed" when it did not compile."""
+    out = Path(tmp) / src.stem / "app"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    p = subprocess.run(
+        [coil, "package", "--runtime", "coil", "--no-build-cache", "-A", "--root", stdlib, src, "-o", out],
+        capture_output=True, text=True, timeout=600)
+    lines = p.stderr.splitlines()
+    if p.returncode == 0:
+        return None
+    if not any(l.startswith("error: --runtime coil:") for l in lines):
+        return "failed"
+    seen = {m[1] for l in lines if (m := ENTRY.match(l))}
+    seen |= {f"host {m[1]}" for l in lines if (m := HOST.match(l))}
+    if any(REFUSED.match(l) for l in lines):
+        seen.add("<refused function>")
+    return seen
+
+
 def main():
     coil, stdlib, *paths = sys.argv[1:]
     need = collections.Counter()
-    clean, failed, total = [], [], 0
-    with tempfile.TemporaryDirectory() as tmp:
-        for src in programs(paths or ["examples"]):
-            total += 1
-            p = subprocess.run(
-                [coil, "package", "--runtime", "coil", "--no-build-cache", "-A", "--root", stdlib,
-                 src, "-o", Path(tmp) / "app"],
-                capture_output=True, text=True, timeout=600)
-            lines = p.stderr.splitlines()
-            if p.returncode == 0:
+    clean, failed = [], []
+    srcs = list(programs(paths or ["examples"]))
+    jobs = int(os.environ.get("JOBS", os.cpu_count() or 1))
+    with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        for src, seen in zip(srcs, pool.map(lambda s: check(coil, stdlib, s, tmp), srcs)):
+            if seen is None:
                 clean.append(src.name)
-                continue
-            if not any(l.startswith("error: --runtime coil:") for l in lines):
+            elif seen == "failed":
                 failed.append(src.name)
-                continue
-            seen = {m[1] for l in lines if (m := ENTRY.match(l))}
-            seen |= {f"host {m[1]}" for l in lines if (m := HOST.match(l))}
-            if any(REFUSED.match(l) for l in lines):
-                seen.add("<refused function>")
-            need.update(seen)
-    print(f"{len(clean)} of {total} programs need nothing from the Rust runtime")
+            else:
+                need.update(seen)
+            print(f"{src.name}: {'ok' if seen is None else seen}", file=sys.stderr, flush=True)
+    print(f"{len(clean)} of {len(srcs)} programs need nothing from the Rust runtime")
     if failed:
         print(f"{len(failed)} did not compile: {', '.join(failed)}")
     for name, count in need.most_common():
