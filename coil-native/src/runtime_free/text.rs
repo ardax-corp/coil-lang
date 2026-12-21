@@ -5228,6 +5228,17 @@ impl<'a> Pool<'a> {
                             ) => {
                                 borrowed.insert(*dest);
                                 slices.insert(*dest);
+                                // A record projection is valid until its owner changes.
+                                // Copy at the immediately following keep, before
+                                // any other user or replacement can intervene.
+                                if uses[dest.index()] == 1
+                                    && let [keep @ HostInvoke { dest: saved, args, dest_hi: None, .. },
+                                        ArrayPush { value, owned: None, .. }, ..] = rest
+                                    && host(keep, "string_keep") && args.as_slice() == [*dest]
+                                    && saved == value && uses[saved.index()] == 1
+                                {
+                                    copyable_text.insert(*dest);
+                                }
                                 projections.insert(*dest);
                             }
                             (managed::Field::Nested(key),MirTy::HeapRef)

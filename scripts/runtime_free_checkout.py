@@ -14,7 +14,7 @@ from runtime_free_discovery import HOST, PINS, REV, check
 from runtime_free_smoke import audit
 
 
-def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate, collect, tags, versions, revision, roundtrip, hooks):
+def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate, collect, tags, versions, revision, roundtrip, hooks, authors):
     with tempfile.TemporaryDirectory(dir=base, prefix="checkout π ") as tmp:
         root = Path(tmp)
         env = dict(PATH="/usr/bin", HOME=tmp, XDG_CACHE_HOME=tmp, GIT_ALLOW_PROTOCOL="",
@@ -33,6 +33,16 @@ def exercise(base, integrity, links, constraints, canon, root_cons, pin, predica
             result = subprocess.run([app, *args], cwd=root, env=env, capture_output=True, timeout=20)
             assert (result.returncode, result.stdout, result.stderr) == (status, output, b""), result
             assert marker.read_text() == "untouched"
+
+        for data in ("", "[package]", "[package]\nauthors=[]"):
+            run(authors, data)
+        run(authors, '[package]\nauthors=["π","two"]', output="π\ntwo\n".encode())
+        for value in ('["first",1]', "42"):
+            run(authors, "[package]\nauthors=" + value, status=23,
+                output=b"[package] authors must be an array of strings")
+        names = [f"row{n}" for n in range(100)]
+        run(authors, "[package]\nauthors=[" + ",".join(f'"{name}"' for name in names) + "]",
+            output="".join(name + "\n" for name in names).encode())
 
         run(hooks, *(["", "old", "-"] * 100), output=b"+o!" * 100)
         run(tags, "")
@@ -262,12 +272,12 @@ def gate(base, build, spool, deps, tls):
         roots.extend(["--root", deps / name / "src"])
     for mode in ("host", "strict"):
         apps = []
-        for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate", "collect", "tags", "versions", "revision", "roundtrip", "hooks"):
+        for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate", "collect", "tags", "versions", "revision", "roundtrip", "hooks", "authors"):
             source = base / (case + ".coil")
             source.write_bytes(Path(f"tests/runtime_free_checkout_{case}.coil.in").read_bytes())
             app = base / f"{case}-{mode}"
             flags = ["--allow-env", "--allow-read", "--allow-write", "--allow-exit"]
-            if case in ("root", "constraints", "pin", "predicate", "collect", "tags", "versions", "revision", "roundtrip", "hooks"):
+            if case in ("root", "constraints", "pin", "predicate", "collect", "tags", "versions", "revision", "roundtrip", "hooks", "authors"):
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls", "--dload-trusted", "tls"])
             if case == "integrity":
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls",
