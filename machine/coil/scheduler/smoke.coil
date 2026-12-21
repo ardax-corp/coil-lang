@@ -1,0 +1,111 @@
+use worker::{READY, CLOSED, CANCELLED, spawn, drive, ticket, wake, cancel, close_wait, current, park};
+use env::exit;
+use io::{stdout, write};
+use string::to_bytes;
+
+fn show(string s) {
+    let _ = write(stdout(), to_bytes(s));
+}
+
+class Token {
+    pub id: int,
+}
+
+impl Token {
+    fn drop() {
+        if self.id == 43 {
+            show("A");
+        } else {
+            show("B");
+        }
+    }
+}
+
+#[inline(never)]
+fn leaf(Vec<int> owner, int value, bool guarded) -> int {
+    let result = if guarded {
+        guarded_wait(value)
+    } else {
+        park()
+    };
+    if owner[0] + 42 != value {
+        exit(15);
+    }
+    return result;
+}
+
+#[inline(never)]
+fn middle(Vec<int> owner, bool guarded) -> int {
+    let saved = owner[0] + 42;
+    let result = leaf(owner, saved, guarded);
+    if saved != current() + 42 {
+        exit(16);
+    }
+    return result;
+}
+
+#[inline(never)]
+fn work(int id) {
+    let owner: Vec<int> = Vec::new();
+    owner.push(id);
+    if id == 1 {
+        show("a");
+        if middle(owner, false) != READY {
+            exit(17);
+        }
+        show("r");
+        if middle(owner, true) != CANCELLED {
+            exit(18);
+        }
+    } else {
+        show("b");
+        if middle(owner, true) != CLOSED {
+            exit(19);
+        }
+    }
+
+    if owner[0] != id {
+        exit(20);
+    }
+}
+
+fn main() {
+    if current() != 0 {
+        work(current());
+        return;
+    }
+    let a = spawn();
+    let b = spawn();
+    if a == 0 || b == 0 || drive() {
+        exit(10);
+    }
+    let first = ticket(a);
+    if !wake(a, first) || cancel(a, first) || drive() {
+        exit(11);
+    }
+    // Complete A first while B still owns a younger suspended vector.
+    // The global cleanup chain would abort here without a root exchange.
+    let second = ticket(a);
+    let closing = ticket(b);
+    if wake(a, first) ||
+       !cancel(a, second) ||
+       close_wait(a, second) ||
+       !close_wait(b, closing) ||
+       cancel(b, closing) {
+        exit(12);
+    }
+    if !drive() || wake(a, first) || !drive() {
+        exit(13);
+    }
+    show("!");
+}
+
+#[inline(never)]
+fn guarded_wait(int value) -> int {
+    let token = new Token(value);
+    let result = park();
+    if token.id != value {
+        return 0;
+    }
+    return result;
+}
