@@ -9005,7 +9005,7 @@ impl Compiler {
                 roots.extend(crate::macros::SLAB_HOOKS.into_iter().filter(|h| self.functions.contains_key(*h)).map(str::to_owned));
                 // And the runtime written in Coil's entries, which native
                 // code defines under their C symbols (`--runtime coil`).
-                roots.extend(common::RUNTIME_ENTRIES.iter().map(|(_, body)| body.to_string()).filter(|h| self.functions.contains_key(h)));
+                roots.extend(common::runtime_entries().map(|(_, body)| body.to_string()).filter(|h| self.functions.contains_key(h)));
                 roots.extend(common::RUNTIME_BODIES.iter().map(|body| body.to_string()).filter(|h| self.functions.contains_key(h)));
                 roots
             } else {

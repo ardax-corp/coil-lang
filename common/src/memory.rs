@@ -404,7 +404,10 @@ pub mod layout {
     /// string objects ([`CTX_STRING_CACHE`]).
     pub const CTX_STRINGS_LEN: i64 = 135;
     /// The number of entries.
-    pub const ENTRIES: i64 = 136;
+    /// The live native calls that recorded their site ([`CTX_TRACE`]'s
+    /// sites, while they run): what `contract_fail` names its caller by.
+    pub const CTX_CALLS: i64 = 136;
+    pub const ENTRIES: i64 = 137;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -544,6 +547,7 @@ pub mod layout {
         "CORO_STATE_AT",
         "CORO_DONE",
         "CTX_STRINGS_LEN",
+        "CTX_CALLS",
     ];
 }
 
@@ -568,7 +572,7 @@ macro_rules! slab_entries {
 /// calls that it implements, and the body of the embedded `coil_rt` module
 /// that implements it. The body takes the call's context first, then the
 /// entry's own arguments.
-pub const RUNTIME_ENTRIES: [(&str, &str); 46] = [
+pub const RUNTIME_ENTRIES: &[(&str, &str)] = &[
     ("coil_native_unwind", "coil_rt::unwind"),
     ("coil_native_string", "coil_rt::string"),
     ("coil_native_alloc", "coil_rt::alloc"),
@@ -580,12 +584,12 @@ pub const RUNTIME_ENTRIES: [(&str, &str); 46] = [
     ("coil_native_str_view", "coil_rt::str_view"),
     ("coil_native_enum_tag", "coil_rt::enum_tag"),
     ("coil_native_array_push", "coil_rt::push"),
+    ("coil_native_array_reserve", "coil_rt::array_room"),
     ("coil_native_panic", "coil_rt::panic"),
     ("coil_native_fn_entry", "coil_rt::fn_entry"),
     ("coil_native_fn_entry_pair", "coil_rt::fn_entry_pair"),
     ("coil_native_call_value", "coil_rt::call_value"),
     ("coil_native_defer", "coil_rt::defer"),
-    ("coil_native_host", "coil_rt::host"),
     ("coil_native_vector", "coil_rt::vector"),
     ("coil_native_stringify", "coil_rt::stringify"),
     ("coil_native_index", "coil_rt::index"),
@@ -617,71 +621,79 @@ pub const RUNTIME_ENTRIES: [(&str, &str); 46] = [
     ("coil_native_eq", "coil_rt::eq"),
 ];
 
-/// The host natives the embedded `coil_rt` module's `host` implements
-/// (`coil_native_host` on the runtime written in Coil): a program that
-/// calls another through the dispatcher is refused before it links.
-pub const RUNTIME_HOST_NATIVES: [&str; 61] = [
-    "stdout",
-    "stderr",
-    "write",
-    "await_writable",
-    "from_bytes",
-    "to_bytes",
-    "write_from",
-    "vec_with_capacity",
-    "vec_reserve",
-    "string_byte_at",
-    "vec_extend_range",
-    "string_concat",
-    "gc_register_finalizer",
-    "gc_collect",
-    "hash_string",
-    "vec_capacity",
-    "vec_clear",
-    "vec_pop",
-    "vec_insert",
-    "vec_remove",
-    "vec_from_array",
-    "map_table",
-    "map_find",
-    "map_upsert",
-    "map_probe",
-    "map_add",
-    "map_live",
-    "map_len",
-    "map_remove",
-    "map_compact",
-    "map_clear",
-    "map_put",
-    "map_word_mode",
-    "string_keep",
-    "vec_stamp",
-    "stdin",
-    "open",
-    "close",
-    "read",
-    "await_readable",
-    "coro_close",
-    "task_scope_open",
-    "task_scope_close",
-    "task_scope_error",
-    "task_spawn",
-    "task_join",
-    "task_error",
-    "task_sleep",
-    "task_yield",
-    "task_cancel",
-    "task_shield_enter",
-    "task_shield_exit",
-    "task_cond_new",
-    "task_cond_wait",
-    "task_cond_notify",
-    "clock_wall_nanos",
-    "clock_mono_nanos",
-    "clock_sleep_ms",
-    "startup_restore",
-    "io_wait_fd",
-    "io_wait_handle",
+/// The host natives the runtime written in Coil implements, by the body
+/// that dispatches them: the entry native code calls in place of
+/// `coil_native_host`, the body of the embedded `coil_rt` module, and the
+/// natives' names. A program carries only the families it calls, and one
+/// that calls a native of none is refused before it links.
+pub const RUNTIME_HOST_FAMILIES: &[(&str, &str, &[&str])] = &[
+    ("coil_native_host", "coil_rt::host", &[
+        "stdin", "stdout", "stderr", "open", "close", "read", "write", "await_readable", "await_writable",
+        "from_bytes", "from_bytes_take", "to_bytes", "write_from", "hash_string", "hash_combine", "ord",
+        "char", "gc_collect", "gc_register_finalizer", "vec_with_capacity", "vec_capacity", "vec_reserve",
+        "vec_clear", "vec_pop", "vec_insert", "vec_remove", "vec_from_array", "vec_extend_range", "vec_fill",
+        "vec_drain", "vec_rotate_in", "vec_stamp", "clock_wall_nanos", "clock_mono_nanos", "stream_fd",
+        "string_byte_at", "string_slice_bytes", "string_find_from", "string_rfind", "string_match_at",
+        "string_compare", "string_keep", "string_concat", "contract_fail", "black_box", "symbol_next_id",
+        "entropy_bytes", "ffi_f32_bits", "ffi_f32_from_bits", "ffi_take_c_string",
+       
+        "startup_restore", "io_wait_fd", "io_wait_handle",
+    ]),
+    ("coil_native_host_map", "coil_rt::host_map", &[
+        "map_table", "map_find", "map_upsert", "map_probe", "map_add", "map_live", "map_len", "map_remove",
+        "map_compact", "map_clear", "map_put", "map_word_mode",
+    ]),
+    ("coil_native_host_task", "coil_rt::host_task", &[
+        "clock_sleep_ms", "coro_close", "task_scope_open", "task_scope_close", "task_scope_error",
+        "task_spawn", "task_join", "task_error", "task_sleep", "task_yield", "task_cancel",
+        "task_shield_enter", "task_shield_exit", "task_cond_new", "task_cond_wait", "task_cond_notify",
+    ]),
+    ("coil_native_host_env", "coil_rt::host_env", &[
+        "env_args", "env_var", "env_set_var", "env_remove_var", "env_cwd", "env_set_cwd", "env_exit",
+    ]),
+    ("coil_native_host_fs", "coil_rt::host_fs", &[
+        "fs_exists", "fs_is_file", "fs_is_dir", "fs_is_symlink", "fs_metadata", "fs_create_dir",
+        "fs_create_dir_all", "fs_remove_file", "fs_remove_dir", "fs_remove_dir_all", "fs_rename", "fs_copy",
+        "fs_read_link", "fs_symlink", "fs_list_dir", "fs_realpath",
+    ]),
+];
+
+/// The entry of [`RUNTIME_HOST_FAMILIES`] that runs host native `name`.
+pub fn runtime_host_entry(name: &str) -> Option<&'static str> {
+    RUNTIME_HOST_FAMILIES.iter().find(|(_, _, names)| names.contains(&name)).map(|(symbol, ..)| *symbol)
+}
+
+/// Each entry of the runtime written in Coil with its body: the helpers
+/// ([`RUNTIME_ENTRIES`]) and the host families.
+pub fn runtime_entries() -> impl Iterator<Item = (&'static str, &'static str)> {
+    RUNTIME_ENTRIES.iter().copied().chain(RUNTIME_HOST_FAMILIES.iter().map(|&(symbol, body, _)| (symbol, body)))
+}
+
+/// The texts the runtime written in Coil prints or puts in a panic's
+/// message, each a constant `MSG_<name>` of the embedded `coil_rt` module
+/// (its index here). The executable carries them as C strings.
+pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
+    ("INSERT_AT", "Vec::insert: index "),
+    ("OUT_OF_BOUNDS", " out of bounds (len "),
+    ("CALLED_FROM", ", called from "),
+    ("NEGATIVE_COUNT", "entropy::bytes: negative count "),
+    ("NO_ENTROPY", "entropy::bytes: the OS random source failed"),
+    ("NOT_A_STRING", "expected string"),
+    ("EMPTY_STRING", "empty string"),
+    ("NOT_ONE_CHAR", "expected single character"),
+    ("CHAR_TOO_BIG", "character code out of byte range"),
+    ("BYTE_TOO_BIG", "byte out of range"),
+    ("RESUMED", "resumed after completion"),
+    ("EARLY_SEND", "cannot send before the first yield"),
+    ("BAD_HANDLE", "resumed invalid coroutine handle"),
+    ("HASH_SEED", "COIL_HASH_SEED"),
+    ("CANNOT_WAIT", "cannot wait for a task inside a native callback"),
+    ("SCOPE_NOT_OPEN", "task scope is not open"),
+    ("NOT_A_COROUTINE", "task spawn: not a coroutine"),
+    ("SPAWN_OUTSIDE", "spawn outside a task scope"),
+    ("SCOPE_ENDED", "spawn on a task scope that has ended"),
+    ("SCOPE_OWNER", "a task scope must end in the task that opened it"),
+    ("JOIN_ITSELF", "a task cannot join itself"),
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated

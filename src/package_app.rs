@@ -299,7 +299,7 @@ fn coil_runtime_gaps(bodies: &[compiler::native_mir::NativeBody], object: &coil_
         .iter()
         .filter_map(|(id, body)| {
             let name = names_of.get(&usize::from(*id)).copied().unwrap_or("?");
-            (!common::RUNTIME_HOST_NATIVES.contains(&name)).then_some((name, body.as_str()))
+            common::runtime_host_entry(name).is_none().then_some((name, body.as_str()))
         })
         .collect();
     if surface.is_empty() && object.refused.is_empty() && hosts.is_empty() {

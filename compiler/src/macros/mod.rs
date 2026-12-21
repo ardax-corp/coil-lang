@@ -255,9 +255,19 @@ pub fn mem_slab_module_path() -> PathBuf {
 /// takes it in ([`crate::mir::coil_runtime`]).
 pub const RT_MODULE: &str = "coil_rt";
 
-/// Source of the embedded [`RT_MODULE`] ([`with_layout`]).
+/// Source of the embedded [`RT_MODULE`] ([`with_layout`]), each
+/// `MSG_<name>` written as the index of its text
+/// ([`common::RUNTIME_TEXTS`]).
 pub fn rt_source() -> &'static str {
-    static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| with_layout(include_str!("../prelude/rt.coil")));
+    static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let mut src = with_layout(include_str!("../prelude/rt.coil"));
+        let mut names: Vec<(usize, &str)> = common::RUNTIME_TEXTS.iter().map(|(n, _)| *n).enumerate().collect();
+        names.sort_by_key(|(_, n)| std::cmp::Reverse(n.len()));
+        for (k, name) in names {
+            src = src.replace(&format!("MSG_{name}"), &k.to_string());
+        }
+        src
+    });
     SOURCE.as_str()
 }
 
