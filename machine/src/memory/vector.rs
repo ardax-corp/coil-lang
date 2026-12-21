@@ -454,7 +454,7 @@ mod tests {
         assert!(!packed.convert(&[Value::from(42i64), Value::from(256i64)]));
         assert_eq!(&*packed, &[255]);
         let mut words = Vector::<Value>::with_capacity(0);
-        assert!(words.convert(&*packed));
+        assert!(words.convert(&packed));
         assert_eq!(words[0].as_int(), 255);
     }
 }
