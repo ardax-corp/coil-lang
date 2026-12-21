@@ -54,7 +54,7 @@ pub fn fold(f: &mut MirFunc, identities: &BTreeSet<u32>, strings: &mut Vec<std::
             }
         }
         let mut subst = std::collections::HashMap::new();
-        for b in &mut f.blocks {
+        for b in f.blocks.iter_mut().filter(|b| failing(b)) {
             for i in &mut b.insts {
                 match i {
                     Call {
@@ -106,7 +106,7 @@ pub fn fold(f: &mut MirFunc, identities: &BTreeSet<u32>, strings: &mut Vec<std::
                 _ => None,
             })
             .collect();
-        for b in &f.blocks {
+        for b in f.blocks.iter().filter(|b| failing(b)) {
             for i in &b.insts {
                 if let Cast { dest, kind: MirCastKind::Word, to: MirTy::HeapRef, src } = i
                     && let Some(&x) = defs.get(src)
@@ -130,8 +130,18 @@ pub fn fold(f: &mut MirFunc, identities: &BTreeSet<u32>, strings: &mut Vec<std::
     }
 }
 
-/// Drop pure definitions nothing reads.
+/// A block that ends the program: a panic's report.
+fn failing(b: &MirBlock) -> bool {
+    matches!(b.term, Some(Terminator::Unreachable))
+}
+
+/// Drop pure definitions nothing reads, in failing blocks.
 fn sweep(f: &mut MirFunc) -> bool {
+    sweep_in(f, &|b| failing(b))
+}
+
+/// Drop pure definitions nothing reads, in the blocks `only` accepts.
+fn sweep_in(f: &mut MirFunc, only: &dyn Fn(&MirBlock) -> bool) -> bool {
     let mut changed = false;
     loop {
         let mut used = vec![0usize; f.types.len()];
@@ -148,7 +158,7 @@ fn sweep(f: &mut MirFunc) -> bool {
             }
         }
         let mut removed = false;
-        for b in &mut f.blocks {
+        for b in f.blocks.iter_mut().filter(|b| only(b)) {
             b.insts.retain(|i| {
                 let pure = matches!(i, String { .. } | Cast { .. } | Const { .. } | Phi { .. } | Unary { .. });
                 let keep = !pure || used[i.dest().index()] > 0;
@@ -194,7 +204,9 @@ fn thread(f: &mut MirFunc) -> bool {
         if src != join || cond != *test || none == b.id || some == b.id {
             continue;
         }
-        if preds[none.index()].len() != 1 || preds[some.index()].len() != 1 {
+        // Only an edge that fails (a result `main`'s Err report) changes:
+        // every other shape stays as the strict lowering expects it.
+        if preds[none.index()].len() != 1 || preds[some.index()].len() != 1 || !failing(&f.blocks[some.index()]) {
             continue;
         }
         // The join is read only by the test and by casts at the head of
@@ -282,6 +294,12 @@ fn thread(f: &mut MirFunc) -> bool {
         if payloads.len() > 1 {
             split_exit(f, some);
         }
+        // The optional words the join took are dead in their blocks now.
+        let sources: BTreeSet<_> = edges.iter().map(|&(pred, _)| pred).collect();
+        if let Some(Phi { args, .. }) = f.blocks[block.index()].insts.first_mut() {
+            args.clear();
+        }
+        sweep_in(f, &|b| sources.contains(&b.id) || b.id == block);
         // The test block has no predecessor left.
         let mut layout = Vec::new();
         let mut seen = vec![false; f.blocks.len()];
@@ -358,7 +376,7 @@ pub fn discarded_results(bodies: &mut [NativeBody], roots: &[u32]) {
                     Some(Cast { kind: MirCastKind::Word, to: MirTy::NicheOpt, src, .. })
                         if f.const_i64(*src) == Some(0) =>
                     {
-                        zeros.push((b.id, *src));
+                        zeros.push((b.id, *v, *src));
                         true
                     }
                     _ => false,
@@ -370,13 +388,18 @@ pub fn discarded_results(bodies: &mut [NativeBody], roots: &[u32]) {
         if !all {
             continue;
         }
-        for (b, zero) in zeros {
-            if let Some(Terminator::Return { lo, .. }) = &mut f.blocks[b.index()].term {
+        for (b, optional, zero) in zeros {
+            let block = &mut f.blocks[b.index()];
+            if let Some(Terminator::Return { lo, .. }) = &mut block.term {
                 *lo = Some(zero);
+            }
+            // The optional word was made only to be returned.
+            let read = block.insts.iter().any(|i| i.operands().contains(&optional));
+            if !read {
+                block.insts.retain(|i| i.dest() != optional);
             }
         }
         f.ret_ty = Some(MirTy::I64);
-        sweep(f);
         retyped.insert(label.0);
     }
     for body in bodies.iter_mut() {
