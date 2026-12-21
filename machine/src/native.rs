@@ -603,7 +603,7 @@ pub const WASM_LAYOUT_LEN: usize = 19;
 /// from the runner); the runner checks them against its own probe before
 /// it runs compiled code, and names the probed values when they differ:
 /// a change to an array's or a product's layout updates them.
-pub const WASM32_LAYOUT: [u32; WASM_LAYOUT_LEN] = [0, 6, 8, 0, 12, 20, 16, 38, 0, 2, 3, 8, 16, 0, 17, 24, 1, 20, 24];
+pub const WASM32_LAYOUT: [u32; WASM_LAYOUT_LEN] = [0, 6, 8, 0, 12, 16, 20, 38, 0, 2, 3, 8, 16, 0, 17, 24, 1, 20, 24];
 
 /// [`WASM_ABI`]'s first word: bumped when compiled wasm code and the
 /// runtime stop agreeing on anything it does not list.
