@@ -449,19 +449,13 @@ returns `Alloc Coro` of them; that shared body has the limits of "A value nobody
 produced" below, so a generator whose receive type is open is refused there (E0127,
 #2748).
 
-### Vec natives written out as MIR
+### Vector movement
 
-`vec_insert` and `vec_remove` return an `Option` or move elements of any type. In a
-captured body `compiler/src/mir/native_expand.rs` writes each `HostInvoke` of them out
-as the loop it stands for, over `ArrayLen` / `Index` / `StoreIndex` / `ArrayPush`.
-Element words are copied as they are (as an `i64` when the call does not say their
-type), so one expansion serves every element type. `vec_from_array` stays a call: it
-is the copy primitive, and keeps a packed byte or float source packed, which the MIR
-array ops cannot ask for. Two more things stay calls: `remove` rotates the element to
-the end and calls `vec_pop`, the shrink primitive, which also packs the `Option` in
-the call's layout; and `insert` out of range calls `vec_insert` itself, so the panic
-is the host native's (the message alone, no Coil frames). A call whose operand or
-result types the expansion does not cover stays a `HostInvoke`.
+Insert and remove use the same [Coil storage operations](vector-runtime.md)
+on every engine. A single overlap-safe move shifts the suffix without a
+safepoint or temporary element owners. The host ABI preserves the insert
+panic and the caller's Option layout. Lane insert moves a whole group after
+push, and lane removal roots the result before draining the group.
 
 ## Drops
 

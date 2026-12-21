@@ -333,10 +333,8 @@ in the header wins).
 
 **`COIL_MIR_VERIFY=1`** (any value but `0`) makes the compiler check every
 body with `MirFunc::verify` and `verify_dominance` as an engine gets it from
-lowering, after each pass of `optimize_mir`, and after `native_expand`
-(dominance only: an expansion's join block is laid out after the block
-that uses its result, which `verify` reads as a use before its
-definition). Debug builds already check after each pass; release builds do
+lowering, after each pass of `optimize_mir`, and after reference count insertion
+(dominance only). Debug builds already check after each pass; release builds do
 only under the variable, at about 1% of the corpus time (95.3 s against
 96.3 s of CPU on native, 2026-11-10). It works for any command that
 compiles (`coil`, `coil compile`, `coil test`):

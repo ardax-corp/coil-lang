@@ -41,9 +41,6 @@ each engine and level says something different:
 Generators and debugger or coverage builds keep their MIR as lowered at every
 level, as for native code.
 
-What still happens to any body is lowering, not optimization: `native_expand`
-writes some host calls out as MIR in every capture.
-
 `scripts/mir_diff.py` compares program by program (stdout and exit status, with
 timings masked). `tests/mir_interp_cli.rs` does the same for stderr on a few
 programs, and checks which levels run a loop as a vector op.

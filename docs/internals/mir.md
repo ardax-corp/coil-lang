@@ -14,9 +14,8 @@ here serves both. A body MIR cannot take is an internal error (`finalize_bodies`
 2. While a capture is open, `capture_native_bodies` (`native_capture.rs`) copies
    each body and runs `specialize::optimize_mir` on the copy, at the compile's
    `-O` level. A raw capture skips that ([mir-interp.md](mir-interp.md#the-reference-output)).
-3. `take_native_capture` hands the bodies to the engine, after `native_expand`
-   writes some host calls out as MIR
-   ([native.md](native.md#vec-natives-written-out-as-mir)).
+3. `take_native_capture` hands the bodies to the engine after ownership
+   insertion. Vector edits use the [shared Coil core](vector-runtime.md).
 
 Generators and debugger or coverage builds keep their MIR as lowered
 (`optimizable`). A body with a `defer` takes the passes: its cleanup pad reads only

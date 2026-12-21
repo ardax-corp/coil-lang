@@ -160,8 +160,7 @@ pub(super) fn check_after(func: &crate::mir::MirFunc, pass: &str) {
 }
 
 /// Verify a body after the count insertion ([`crate::mir::rc_insert::insert_rc_all`]),
-/// which runs on expanded bodies: dominance only, as [`check_expanded`],
-/// since an expansion's join block may follow its uses in block order.
+/// using dominance so block order does not constrain inserted edges.
 pub(super) fn check_after_rc(func: &crate::mir::MirFunc) {
     if (cfg!(debug_assertions) || verify_asked())
         && let Err(e) = func.verify_dominance()
@@ -175,19 +174,6 @@ pub(super) fn check_after_rc(func: &crate::mir::MirFunc) {
 pub(super) fn check_lowered(func: &crate::mir::MirFunc) {
     if verify_asked() {
         verify_or_panic(func, "lowering");
-    }
-}
-
-/// Under `COIL_MIR_VERIFY`, check that every use in an expanded body
-/// ([`crate::mir::native_expand`]) is dominated by its definition. Not
-/// [`crate::mir::MirFunc::verify`]: that one also wants a definition ahead
-/// of its uses in block order, and an expansion's join block, which defines
-/// the call's result, is laid out after the block that goes on to use it.
-pub(super) fn check_expanded(func: &crate::mir::MirFunc) {
-    if verify_asked()
-        && let Err(e) = func.verify_dominance()
-    {
-        panic!("MIR verify failed after native_expand in {}: {e}", func.name);
     }
 }
 
