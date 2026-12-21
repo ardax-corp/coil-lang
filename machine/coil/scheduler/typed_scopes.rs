@@ -64,6 +64,9 @@ fn channel(t: &Ty) -> bool {
     single(t, "task::Channel").is_some_and(|v| con(v, "int"))
 }
 enum Op {
+    SharedNew,
+    SharedGet(usize),
+    SharedSet(usize),
     Panic,
     InspectScope,
     ErrorPattern(&'static str),
@@ -78,6 +81,7 @@ enum Op {
 
 #[derive(Default)]
 struct Plan {
+    shared: HashMap<String, Vec<String>>,
     guards: HashMap<NodeId, usize>,
     templates: HashMap<usize, Node>,
     sites: HashMap<NodeId, Op>,
@@ -87,6 +91,149 @@ struct Plan {
 }
 
 impl Plan {
+    // The task tree is a lifetime proof only for nonescaping captures.
+    // Validate every use of each selected class before erasing any type.
+    fn shared_records(&mut self, module: &HirModule, ast: &Node, ck: &Checker) -> Check<()> {
+        let E::Program(items) = ast.1.as_ref() else {
+            return Err("expected program");
+        };
+        for item in items {
+            let E::Class {
+                name,
+                fields,
+                type_params,
+                invariants,
+                ..
+            } = item.1.as_ref()
+            else {
+                continue;
+            };
+            if !ck.is_shared_class(name)
+                || !module.bodies.iter().any(|b| {
+                    b.captures.iter().any(|(_, id)| {
+                        b.locals[id.0 as usize]
+                            .ty
+                            .as_ref()
+                            .is_some_and(|t| con(t, name))
+                    })
+                })
+            {
+                continue;
+            }
+            if fields.is_empty()
+                || !type_params.is_empty()
+                || !invariants.is_empty()
+                || ck.class_has_drop(name)
+                || items
+                    .iter()
+                    .any(|it| matches!(it.1.as_ref(),E::Implementation{owner,..} if owner==name))
+            {
+                return Err("shared capture requires a plain class without methods or drop");
+            }
+            let mut names = Vec::new();
+            for f in fields {
+                let E::Field {
+                    name,
+                    ty,
+                    modifier: parser::ast::FieldModifier::Instance,
+                    init: None,
+                    ..
+                } = f.1.as_ref()
+                else {
+                    return Err("expected shared instance field");
+                };
+                let E::Identifier(field) = name.1.as_ref() else {
+                    return Err("expected field name");
+                };
+                if !matches!(ty.1.as_ref(), E::Type("int")) {
+                    return Err("shared capture requires integer fields");
+                }
+                names.push(field.to_string());
+            }
+            self.shared.insert(name.to_string(), names);
+        }
+        if self.shared.is_empty() {
+            return Ok(());
+        }
+        for b in &module.bodies {
+            let layout = |id: HirId| match b.expr(id).ty.as_ref() {
+                Some(Ty::Con(c)) => self.shared.get(c),
+                _ => None,
+            };
+            let field = |id: HirId| -> Check<Option<usize>> {
+                let H::Field { base, name } = &b.expr(id).kind else {
+                    return Ok(None);
+                };
+                let Some(names) = layout(*base) else {
+                    return Ok(None);
+                };
+                if !matches!(b.expr(*base).kind, H::Local(_)) {
+                    return Err("expected shared local receiver");
+                }
+                Ok(Some(
+                    names
+                        .iter()
+                        .position(|f| f == name)
+                        .ok_or("unknown shared field")?,
+                ))
+            };
+            let mut stores = HashSet::new();
+            let mut allowed = HashSet::new();
+            for (i, e) in b.exprs.iter().enumerate() {
+                if let H::Assign { place, .. } = e.kind
+                    && let Some(offset) = field(place)?
+                {
+                    stores.insert(place);
+                    self.sites
+                        .insert(e.node.ok_or("missing shared store")?, Op::SharedSet(offset));
+                }
+                for c in b.children(HirId(i as u32)) {
+                    if layout(c).is_none() {
+                        continue;
+                    }
+                    match (&e.kind, &b.expr(c).kind) {
+                        (H::Field { base, .. }, H::Local(_)) if *base == c => {}
+                        (
+                            H::Let { init: Some(v), .. },
+                            H::Make {
+                                kind: hir::MakeKind::Class(_),
+                                ..
+                            },
+                        ) if *v == c => {}
+                        _ => return Err("shared capture escaped its task tree"),
+                    }
+                    allowed.insert(c);
+                }
+            }
+            for (i, e) in b.exprs.iter().enumerate() {
+                let id = HirId(i as u32);
+                if let Some(fields) = layout(id) {
+                    if !allowed.contains(&id) {
+                        return Err("shared capture escaped its task tree");
+                    }
+                    if let H::Make { args, .. } = &e.kind {
+                        if args.len() != fields.len()
+                            || args
+                                .iter()
+                                .any(|a| matches!(b.expr(*a).kind, H::Named { .. }))
+                        {
+                            return Err("expected positional shared fields");
+                        }
+                        self.sites
+                            .insert(e.node.ok_or("missing shared allocation")?, Op::SharedNew);
+                    }
+                }
+                if !stores.contains(&id)
+                    && let Some(offset) = field(id)?
+                {
+                    self.sites
+                        .insert(e.node.ok_or("missing shared load")?, Op::SharedGet(offset));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn analyze(&mut self, module: &HirModule, ast: &Node) -> Check<()> {
         let mut scopes = HashSet::new();
         let mut delays = HashSet::new();
@@ -423,7 +570,10 @@ impl Plan {
             let n = &l.name;
             let kind = if !child && single(t, "Vec").is_some_and(|v| con(v, "string")) {
                 "Vec<string>"
-            } else if con(t, "int") || channel(t) {
+            } else if con(t, "int")
+                || channel(t)
+                || matches!(t,Ty::Con(c) if self.shared.contains_key(c))
+            {
                 put += &format!("__sc_p.push({n});");
                 scalars += &format!("let {n}=__sc_p[{at}];");
                 at += " + 1";
@@ -608,6 +758,42 @@ fn rewrite(
     let Some(op) = plan.sites.remove(&key) else {
         return Ok(());
     };
+    if matches!(op, Op::SharedNew | Op::SharedGet(_) | Op::SharedSet(_)) {
+        let int = |v: usize| (n.0, Box::new(E::Integer(v as i64)));
+        let (target, args) = match (op, n.1.as_mut()) {
+            (Op::SharedNew, E::Instantiate(_, Some(values))) => {
+                // Thread a single ID through the field initializers in source order.
+                let call = |name, args| {
+                    (
+                        n.0,
+                        Box::new(E::Call {
+                            name: (n.0, Box::new(E::Identifier(name))),
+                            args: Some(args),
+                        }),
+                    )
+                };
+                let mut row = call("__sc_share", vec![int(values.len())]);
+                for (i, value) in values.drain(..).enumerate() {
+                    row = call("__sc_init", vec![row, int(i), value]);
+                }
+                *n = row;
+                return Ok(());
+            }
+            (Op::SharedGet(i), E::Access(base, _)) => ("__sc_get", vec![base.clone(), int(i)]),
+            (Op::SharedSet(i), E::Assignment(place, value)) => {
+                let E::Access(base, _) = place.1.as_ref() else {
+                    return Err("expected shared field assignment");
+                };
+                ("__sc_set", vec![base.clone(), int(i), value.clone()])
+            }
+            _ => return Err("unsupported shared operation"),
+        };
+        n.1 = Box::new(E::Call {
+            name: (n.0, Box::new(E::Identifier(target))),
+            args: Some(args),
+        });
+        return Ok(());
+    }
     if matches!(op, Op::Panic) {
         let E::Panic(msg) = n.1.as_ref() else {
             return Err("expected explicit panic");
@@ -796,7 +982,14 @@ fn rewrite(
                 "__sc_take"
             }));
         }
-        Op::InspectScope | Op::Panic | Op::ErrorPattern(_) | Op::Decode | Op::Delay => {
+        Op::SharedNew
+        | Op::SharedGet(_)
+        | Op::SharedSet(_)
+        | Op::InspectScope
+        | Op::Panic
+        | Op::ErrorPattern(_)
+        | Op::Decode
+        | Op::Delay => {
             unreachable!()
         }
     }
@@ -824,6 +1017,7 @@ pub(super) fn lower(cache: &mut CachedAst, module: &str, checker: &Checker) -> C
     }
     let hir = hir::build_module(&ck, &ck.typed_sidecar(), module, ast);
     let mut plan = Plan::default();
+    plan.shared_records(&hir, ast, &ck)?;
     plan.analyze(&hir, ast)?;
     if plan.dispatch.is_empty() {
         return Ok(());

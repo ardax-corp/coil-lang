@@ -480,6 +480,7 @@ fn returned(int ctx) {
         if context_read(node, CHILDREN) != 0 {
             return;
         }
+        release_records(node);
         let parent = context_read(node, OWNER);
         if parent == 0 {
             if context_free(node) != 0 {
@@ -506,4 +507,83 @@ fn returned(int ctx) {
         }
         node = parent;
     }
+}
+
+// A creator owns each shared record until all its descendants have drained.
+// Children borrow only the monotonic ID. No stack or managed pointer is
+// serialized, and failure to publish a child acquires no extra ownership.
+static let records_head: int = 0;
+
+static let next_record: int = 0;
+
+fn share_words(int count) -> int {
+    let owner_ctx = context_self();
+    if owner_ctx == 0 || count <= 0 || next_record == 9223372036854775807 {
+        exit(87);
+    }
+    let row = context_new(0, count);
+    if row == 0 {
+        exit(87);
+    }
+    next_record += 1;
+    context_write(row, ID, next_record);
+    context_write(row, OWNER, owner_ctx);
+    context_write(row, COUNT, count);
+    context_write(row, NEXT, records_head);
+    records_head = row;
+    return next_record;
+}
+
+fn owned_record(int key, int slot) -> int {
+    let row = records_head;
+    while row != 0 && context_read(row, ID) != key {
+        row = context_read(row, NEXT);
+    }
+    if row == 0 || slot < 0 || slot >= context_read(row, COUNT) {
+        exit(88);
+    }
+    let creator = context_read(row, OWNER);
+    let ancestor = context_self();
+    while ancestor != 0 && ancestor != creator {
+        ancestor = context_read(ancestor, OWNER);
+    }
+    if ancestor == 0 {
+        exit(88);
+    }
+    return row;
+}
+
+fn load_word(int key, int slot) -> int {
+    let row = owned_record(key, slot);
+    return context_read(row, ARGS + slot);
+}
+
+fn store_word(int key, int slot, int value) -> int {
+    let row = owned_record(key, slot);
+    context_write(row, ARGS + slot, value);
+    return value;
+}
+
+fn release_records(int creator) {
+    let row = records_head;
+    let prev = 0;
+    while row != 0 {
+        let next = context_read(row, NEXT);
+        if context_read(row, OWNER) == creator {
+            if prev == 0 {
+                records_head = next;
+            } else {
+                context_write(prev, NEXT, next);
+            }
+            context_dispose(row);
+        } else {
+            prev = row;
+        }
+        row = next;
+    }
+}
+
+fn init_word(int key, int slot, int value) -> int {
+    let _ = store_word(key, slot, value);
+    return key;
 }

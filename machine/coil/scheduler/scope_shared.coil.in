@@ -1,0 +1,97 @@
+use task::{scope, Scope, Channel, TaskError};
+use env::exit;
+use io::{write, stdout};
+use string::to_bytes;
+
+shared class Progress {
+    pub bytes: int,
+    pub attempts: int,
+}
+
+fn main() {
+    let state = new Progress(1, 0);
+    let ready: Channel<int> = task::channel(1);
+    let resume: Channel<int> = task::channel(1);
+    let r = scope(fn (Scope s) use (state, ready, resume) {
+        let first = s.spawn(fn () use (state, ready, resume) {
+            let count = 11;
+            state.bytes = state.bytes + count;
+            state.attempts = state.attempts + 1;
+            let _ = ready.send(1);
+            let ack = match resume.recv() {
+                Result::Ok(n) => n,
+                Result::Err(_) => 0,
+            };
+            if ack != 1 || state.bytes != 19 {
+                exit(31);
+            }
+            // Drop only this attempt's contribution. The sibling's seven survive.
+            state.bytes = state.bytes - count;
+            state.attempts = state.attempts + 1;
+            state.bytes = state.bytes + 13;
+            return state.bytes;
+        });
+        let second = s.spawn(fn () use (state, ready, resume) {
+            let go = match ready.recv() {
+                Result::Ok(n) => n,
+                Result::Err(_) => 0,
+            };
+            if go != 1 || state.bytes != 12 {
+                exit(32);
+            }
+            state.bytes = state.bytes + 7;
+            state.attempts = state.attempts + 1;
+            let _ = resume.send(1);
+            return 7;
+        });
+        let a = first.join().unwrap_or(0);
+        let b = second.join().unwrap_or(0);
+        if a != 21 || b != 7 || state.attempts != 3 {
+            exit(33);
+        }
+        let nested = scope(fn (Scope inner) use (state) {
+            let unjoined = inner
+                .spawn(
+                    fn () use (state) {
+                        task::yield_now();
+                        state.bytes = state.bytes + 2;
+                        return 2;
+                    },
+                );
+            return 1;
+        });
+        if nested.unwrap_or(0) != 1 || state.bytes != 23 {
+            exit(34);
+        }
+        let parked = s.spawn(fn () use (state, ready, resume) {
+            state.attempts = state.attempts + 1;
+            let _ = ready.send(1);
+            let n = match resume.recv() {
+                Result::Ok(n) => n,
+                Result::Err(_) => 0,
+            };
+            state.bytes = state.bytes + 100;
+            return n;
+        });
+        let token = match ready.recv() {
+            Result::Ok(n) => n,
+            Result::Err(_) => 0,
+        };
+        if token != 1 || state.attempts != 4 {
+            exit(35);
+        }
+        parked.cancel();
+        let cancelled = match parked.join() {
+            Result::Err(TaskError::Cancelled) => 1,
+            default => 0,
+        };
+        if cancelled != 1 {
+            exit(36);
+        }
+        return state.bytes;
+    });
+    if r.unwrap_or(0) != 23 || state.bytes != 23 || state.attempts != 4 {
+        exit(37);
+    }
+    let _ = write(stdout(), to_bytes("shared"));
+}

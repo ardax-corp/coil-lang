@@ -101,9 +101,14 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -DTRACK_OUTCOME -c "$src/probe_alloc.c" -o
 COIL_EXPERIMENTAL_SCOPES=1 package outcome_probe "${provider[@]}" --link-arg="$tmp/outcome_alloc.o" \
     --link-arg=-Wl,--wrap=context_new,--wrap=context_replace,--wrap=mmap,--wrap=calloc,--wrap=free
 printf cancelled | cmp - outcome_probe.out
+# Shared integer fields live in one record until the last descendant drains.
+cc -std=c11 -O2 -Wall -Wextra -Werror -DTRACK_SHARED -c "$src/probe_alloc.c" -o shared_alloc.o
+COIL_EXPERIMENTAL_SCOPES=1 package scope_shared "${provider[@]}" --link-arg="$tmp/shared_alloc.o" \
+    --link-arg=-Wl,--wrap=context_new,--wrap=mmap,--wrap=calloc,--wrap=free
+cmp "$src/scope_shared.expected" scope_shared.out
 # The failing sibling owns the first error until the scope drains its subtree.
 cc -std=c11 -O2 -Wall -Wextra -Werror -DTRACK_FAILURE -c "$src/probe_alloc.c" -o failure_alloc.o
 COIL_EXPERIMENTAL_SCOPES=1 package scope_failure "${provider[@]}" --link-arg="$tmp/failure_alloc.o" \
     --link-arg=-Wl,--wrap=context_new,--wrap=mmap,--wrap=calloc,--wrap=free
 cmp "$src/scope_failure.expected" scope_failure.out
-echo 'strict scheduler, joins, spawn failure, socket, stream, TCP, outcome, panic, reactor and plain controls passed'
+echo 'strict scheduler, joins, spawn failure, socket, stream, TCP, shared captures, outcome, panic, reactor and plain controls passed'
