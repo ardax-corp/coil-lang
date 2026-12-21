@@ -5634,6 +5634,32 @@ pub const HEAP_REGION_BUMPS_OFFSET: i32 = (std::mem::offset_of!(Heap, slab) + su
 /// 32-bit word.
 pub const HEADER_COUNT_OFFSET: i32 = std::mem::offset_of!(GcHeader, count) as i32;
 
+/// A string object holding `text` as an executable on the runtime written
+/// in Coil places it in its (writable) data (docs/internals/coil-runtime-aot.md):
+/// immortal and shared, so no count change touches it and a write copies
+/// it first, its hash not yet computed. Its bytes, and for a text too long
+/// to hold inline the offset of the word that holds the address of the
+/// text's bytes (the executable points it at its own copy).
+pub fn static_string_image(text: &str) -> (Vec<u8>, Option<usize>) {
+    let obj = GcData::new(ObjString::from_data(super::StrData::copy_of(text)));
+    obj.set_kind(KIND_STRING);
+    obj.header.count.store(COUNT_IMMORTAL, Ordering::Relaxed);
+    obj.header.set_flag(FLAG_SHARED, true);
+    let n = std::mem::size_of::<GcData<ObjString>>();
+    // SAFETY: `obj` is `n` initialized bytes (no padding in its layout
+    // that is read: the image is copied as the runtime would see it).
+    let bytes = unsafe { std::slice::from_raw_parts((&raw const obj).cast::<u8>(), n) }.to_vec();
+    let at = (text.len() > super::strbuf::INLINE_MAX).then(|| {
+        let ptr = obj.data.data.as_str().as_ptr() as u64;
+        bytes.chunks_exact(8).position(|w| u64::from_le_bytes(w.try_into().expect("a word")) == ptr).map(|i| 8 * i)
+    });
+    match at {
+        Some(None) => panic!("a string object's text has no address word"),
+        Some(Some(at)) => (bytes, Some(at)),
+        None => (bytes, None),
+    }
+}
+
 /// The value of layout entry `which` (`common::memory_layout`'s indices)
 /// in this runtime: what `mem::raw::layout(which)` gives a strategy's
 /// hooks, and what native code makes of it. `-1` for no entry.
@@ -5721,6 +5747,7 @@ pub fn layout_value(which: i64) -> i64 {
         l::BAIL_PANIC => n::BAIL_PANIC as i64,
         l::TRAP_HELPER => n::TRAP_HELPER as i64,
         l::NO_SITE => n::NO_SITE as i64,
+        l::CTX_STRING_CACHE => std::mem::offset_of!(n::NativeCtx, string_cache) as i64,
         _ => -1,
     }
 }

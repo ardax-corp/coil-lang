@@ -82,7 +82,9 @@ fn refused_exit(refused: &[(String, String)]) -> ! {
 /// The object for the program: native code, its tables and `package`.
 /// `Err` when the backend fails; a body it refuses ends the run.
 #[cfg(not(target_family = "wasm"))]
-fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8]) -> Result<coil_native::AotObject, String> {
+/// `strings` is the program's string table, which an executable on the
+/// runtime written in Coil carries as objects.
+fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], strings: &[String]) -> Result<coil_native::AotObject, String> {
     // The linked package carries only data. Check the code against its
     // selected strategy here, while the hook bodies are still available.
     let mut expected = compiler::macros::memory_hooks(pipeline.memory());
@@ -125,6 +127,7 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
         target_cpu: link.target_cpu.clone(),
         target: link.target.backend_triple(),
         coil_runtime: link.runtime == RuntimeKind::Coil,
+        strings: if link.runtime == RuntimeKind::Coil { strings.to_vec() } else { Vec::new() },
         report_debug: (link.runtime == RuntimeKind::Coil).then(|| {
             // The native start is a function of its own, no program's.
             let mut debug = debug.clone();
@@ -218,7 +221,7 @@ fn with_native_start(_: &mut Pipeline, bodies: &[compiler::native_mir::NativeBod
 /// package: the JIT runner is several times larger, so it is packaged only
 /// when asked for (`--no-aot`).
 #[cfg(not(target_family = "wasm"))]
-fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8]) -> Option<(Vec<u8>, usize, PathBuf)> {
+fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], strings: &[String]) -> Option<(Vec<u8>, usize, PathBuf)> {
     let fallback = |why: String| -> Option<(Vec<u8>, usize, PathBuf)> {
         // Static libraries link only into an AOT executable.
         if !link.statics.is_empty() {
@@ -231,7 +234,7 @@ fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
         exit(1);
     };
     if link.runtime == RuntimeKind::Coil {
-        let object = match aot_object(pipeline, bodies, link, package) {
+        let object = match aot_object(pipeline, bodies, link, package, strings) {
             Ok(o) => o,
             Err(e) => return fallback(e),
         };
@@ -259,7 +262,7 @@ fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
         Ok(p) => p,
         Err(e) => return fallback(e),
     };
-    let object = match aot_object(pipeline, bodies, link, package) {
+    let object = match aot_object(pipeline, bodies, link, package, strings) {
         Ok(o) => o,
         Err(e) => return fallback(e),
     };
@@ -308,15 +311,15 @@ fn coil_runtime_gaps(bodies: &[compiler::native_mir::NativeBody], object: &coil_
 }
 
 #[cfg(target_family = "wasm")]
-fn link_aot_executable(_: &Pipeline, _: &[compiler::native_mir::NativeBody], _: &LinkInputs, _: &[u8]) -> Option<(Vec<u8>, usize, PathBuf)> {
+fn link_aot_executable(_: &Pipeline, _: &[compiler::native_mir::NativeBody], _: &LinkInputs, _: &[u8], _: &[String]) -> Option<(Vec<u8>, usize, PathBuf)> {
     None
 }
 
 /// `--emit obj` and `--emit lib`: write what the caller's own link takes,
 /// and say how to link it.
 #[cfg(not(target_family = "wasm"))]
-fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], output: &str) {
-    let object = match aot_object(pipeline, bodies, link, package) {
+fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], strings: &[String], output: &str) {
+    let object = match aot_object(pipeline, bodies, link, package, strings) {
         Ok(o) => o,
         Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
     };
@@ -542,7 +545,7 @@ fn c_field_type(t: u32, aux: u32, struct_name: &impl Fn(u32) -> String) -> Strin
 }
 
 #[cfg(target_family = "wasm")]
-fn write_linkable(pipeline: &mut Pipeline, _: &[compiler::native_mir::NativeBody], _: &LinkInputs, _: &[u8], _: &str) {
+fn write_linkable(pipeline: &mut Pipeline, _: &[compiler::native_mir::NativeBody], _: &LinkInputs, _: &[u8], _: &[String], _: &str) {
     fail_and_exit(pipeline, ErrorCode::IoError, "`--emit` needs a native host".to_string())
 }
 
@@ -1495,10 +1498,10 @@ pub fn cmd_package(
         linked_package(&archive, lock.as_deref().map(str::as_bytes), flags, ARCHIVE_VERSION)
     });
     if link.emit != Emit::Exe {
-        write_linkable(pipeline, aot_bodies, link, package.as_deref().unwrap_or_default(), output);
+        write_linkable(pipeline, aot_bodies, link, package.as_deref().unwrap_or_default(), &program.strings, output);
         return;
     }
-    let linked = package.as_deref().and_then(|p| link_aot_executable(pipeline, aot_bodies, link, p));
+    let linked = package.as_deref().and_then(|p| link_aot_executable(pipeline, aot_bodies, link, p, &program.strings));
     if let Some((packaged, compiled, rt)) = linked {
         if let Err(e) = fs::write(output, &packaged) {
             fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot write packaged output `{}`: {e}", output));

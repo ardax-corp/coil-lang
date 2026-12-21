@@ -411,7 +411,11 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             (Some(debug), Some(_)) if entry.coil_runtime => Some(report_table(&mut module, &sites, debug)?),
             _ => None,
         };
-        define_entry_points(&mut module, entry, body_ids, start, CoilMain { statics: static_slots(bodies), report, texts })?;
+        let strings = match entry.coil_runtime {
+            true => Some((string_objects(&mut module, &entry.strings)?, entry.strings.len())),
+            false => None,
+        };
+        define_entry_points(&mut module, entry, body_ids, start, CoilMain { statics: static_slots(bodies), report, texts, strings })?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
         pad_text(&mut product.object);
@@ -498,6 +502,9 @@ pub struct AotEntryPoints {
     /// The program's debug tables, which the runtime written in Coil reads
     /// its panic report from (rendered when the object is written).
     pub report_debug: Option<common::ProgramDebug>,
+    /// The program's string table, which an executable on the runtime
+    /// written in Coil carries as objects.
+    pub strings: Vec<String>,
 }
 
 /// Define `entry`'s `main` and exports in `module`.
@@ -555,6 +562,41 @@ struct CoilMain {
     report: Option<FuncId>,
     /// Its table of texts (`coil_rt::report`'s doc).
     texts: Option<cranelift_module::DataId>,
+    /// The table of the program's string objects ([`string_objects`]) and
+    /// its length.
+    strings: Option<(cranelift_module::DataId, usize)>,
+}
+
+/// The program's `strings` as objects in the object's data
+/// ([`machine::static_string_image`]), and the table of their addresses,
+/// which the context names as its string cache.
+fn string_objects<M: Module>(module: &mut M, strings: &[String]) -> Result<cranelift_module::DataId, String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let mut table = cranelift_module::DataDescription::new();
+    table.define(vec![0u8; 8 * strings.len().max(1)].into_boxed_slice());
+    table.set_align(8);
+    for (i, text) in strings.iter().enumerate() {
+        let (image, at) = machine::static_string_image(text);
+        let mut d = cranelift_module::DataDescription::new();
+        d.define(image.into_boxed_slice());
+        d.set_align(16);
+        if let Some(at) = at {
+            let mut t = cranelift_module::DataDescription::new();
+            t.define(text.as_bytes().to_vec().into_boxed_slice());
+            let tid = module.declare_anonymous_data(false, false).map_err(e)?;
+            module.define_data(tid, &t).map_err(e)?;
+            let gv = module.declare_data_in_data(tid, &mut d);
+            d.write_data_addr(at as u32, gv, 0);
+        }
+        // Writable: the object's hash is computed in place.
+        let id = module.declare_anonymous_data(true, false).map_err(e)?;
+        module.define_data(id, &d).map_err(e)?;
+        let gv = module.declare_data_in_data(id, &mut table);
+        table.write_data_addr((8 * i) as u32, gv, 0);
+    }
+    let id = module.declare_data("coil_rt_strings", Linkage::Local, false, false).map_err(e)?;
+    module.define_data(id, &table).map_err(e)?;
+    Ok(id)
 }
 
 /// The panic report's table of texts (`coil_rt::report`'s doc): the fixed
@@ -660,6 +702,7 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     ctx.func.signature = sig;
     let callee = module.declare_func_in_func(start, &mut ctx.func);
     let report = coil.report.map(|r| module.declare_func_in_func(r, &mut ctx.func));
+    let strings = coil.strings.map(|(d, n)| (module.declare_data_in_func(d, &mut ctx.func), n));
     let texts = coil.texts.map(|d| module.declare_data_in_func(d, &mut ctx.func));
     let cg = module.declare_data_in_func(ctx_data, &mut ctx.func);
     let tg = module.declare_data_in_func(trace_data, &mut ctx.func);
@@ -676,6 +719,12 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     b.ins().store(t, st, cx, std::mem::offset_of!(NativeCtx, statics) as i32);
     let n = b.ins().iconst(types::I64, statics as i64);
     b.ins().store(t, n, cx, std::mem::offset_of!(NativeCtx, statics_len) as i32);
+    if let Some((table, len)) = strings {
+        let at = b.ins().symbol_value(types::I64, table);
+        b.ins().store(t, at, cx, std::mem::offset_of!(NativeCtx, string_cache) as i32);
+        let n = b.ins().iconst(types::I64, len as i64);
+        b.ins().store(t, n, cx, std::mem::offset_of!(NativeCtx, strings_len) as i32);
+    }
     let sp = b.ins().get_stack_pointer(types::I64);
     let limit = b.ins().iadd_imm_s(sp, -COIL_RT_STACK);
     b.ins().store(t, limit, cx, std::mem::offset_of!(NativeCtx, stack_limit) as i32);
@@ -1174,7 +1223,7 @@ fn jit_once(
     };
     let mut export_ids = Vec::new();
     if !exports.is_empty() {
-        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, report_debug: None };
+        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, report_debug: None, strings: Vec::new() };
         define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;

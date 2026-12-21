@@ -48,6 +48,15 @@ fn unwind(int ctx, int code, int site) {
     store32(trace, wrapping_add(n, 1));
 }
 
+// `coil_native_string(ctx, idx)`: the program's string `idx`. The
+// executable carries each as an object no count change touches, and the
+// context's table names them all.
+#[no_alloc]
+fn string(int ctx, int idx) -> int {
+    let table = load64(wrapping_add(ctx, LAYOUT_CTX_STRING_CACHE));
+    return load64(wrapping_add(table, wrapping_mul(idx, 8)));
+}
+
 // Standard error: the NUL-terminated text at `text` (none at 0).
 #[no_alloc]
 fn put(int text) {

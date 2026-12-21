@@ -328,8 +328,11 @@ pub mod layout {
     pub const BAIL_PANIC: i64 = 77;
     pub const TRAP_HELPER: i64 = 78;
     pub const NO_SITE: i64 = 79;
+    /// Byte offset in native code's context of its table of the program's
+    /// string objects.
+    pub const CTX_STRING_CACHE: i64 = 80;
     /// The number of entries.
-    pub const ENTRIES: i64 = 80;
+    pub const ENTRIES: i64 = 81;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -413,6 +416,7 @@ pub mod layout {
         "BAIL_PANIC",
         "TRAP_HELPER",
         "NO_SITE",
+        "CTX_STRING_CACHE",
     ];
 }
 
@@ -437,7 +441,7 @@ macro_rules! slab_entries {
 /// calls that it implements, and the body of the embedded `coil_rt` module
 /// that implements it. The body takes the call's context first, then the
 /// entry's own arguments.
-pub const RUNTIME_ENTRIES: [(&str, &str); 1] = [("coil_native_unwind", "coil_rt::unwind")];
+pub const RUNTIME_ENTRIES: [(&str, &str); 2] = [("coil_native_unwind", "coil_rt::unwind"), ("coil_native_string", "coil_rt::string")];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated
 /// `main` calls (by entry) on the runtime written in Coil: the panic
