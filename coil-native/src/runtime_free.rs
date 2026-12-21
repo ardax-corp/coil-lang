@@ -545,6 +545,8 @@ pub struct Startup {
     pub allow_children: bool,
     pub gnu_decimal: bool,
     pub sdl_owner: bool,
+    pub vulkan_loader: bool,
+    pub validation_callback: bool,
     pub buffers: buffers::Buffers,
     pub channels: BTreeSet<u32>,
     pub debug: common::ProgramDebug,

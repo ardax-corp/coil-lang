@@ -62,6 +62,16 @@ pub(super) fn package(
             && symbols.iter().any(|(lib, name)| {
                 name == "calloc" && symbols.iter().any(|(l, n)| n == "free" && l == lib)
             }),
+        // The pinned native getter returns the static C callback address.
+        // Driver-thread callbacks stay native throughout messenger lifetime.
+        validation_callback: link.statics.iter().any(|s| s.stem == "mainspring")
+            && symbols.iter().any(|(lib, name)| {
+                name == "ms_gfx_validation_callback" && machine::dload_request_stem(lib) == "mainspring"
+            }),
+        vulkan_loader: target.triple == "x86_64-unknown-linux-gnu"
+            && symbols.iter().any(|(lib, name)| {
+                name == "vkGetInstanceProcAddr" && machine::dload_request_stem(lib) == "vulkan"
+            }) && link.shared.iter().any(|s| s.stem == "vulkan"),
         sdl_owner: target.triple == "x86_64-unknown-linux-gnu"
             && symbols.iter().any(|(_, name)| name == "SDL_free")
             && symbols

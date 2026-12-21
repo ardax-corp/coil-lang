@@ -7,6 +7,7 @@ mod channel;
 mod child;
 mod file;
 mod image;
+mod loader;
 mod output;
 mod managed;
 mod native_owner;
@@ -40,6 +41,7 @@ pub(super) enum Kind {
     Vector,
     VectorResult,
     RowGroup(usize),
+    ProcTable([u32;2]),
     TextResult,
     ScalarTextResult,
     TwoTextResult,
@@ -342,7 +344,19 @@ impl<'a> Pool<'a> {
         }
         self.startup.registry.receiver(target, &mut f)?;
         let outer = std::mem::take(&mut self.owns);
-        let result = if let [kind @ Kind::Output(..),Kind::Bytes]=params.as_slice(){
+        let table=if self.startup.vulkan_loader && params==[Kind::Word] && f.ret_ty==Some(MirTy::HeapRef) && f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i,ExternCall{sig,..} if sig.ret==common::tag::PTR))) {
+            let mut probe=f.clone();
+            loader::table(&mut probe,self.strings).inspect(|_|{f=probe;})
+        }else{None};
+        let result = if let Some((slots,[create,destroy]))=table {
+            f.ret_ty=Some(MirTy::Bool);
+            if self.prepare(&mut f,bodies,&params,Some(target))?!=Kind::Word{return None}
+            let Some(Terminator::Return{hi,more,..})=&mut f.blocks.last_mut()?.term else{return None};
+            *hi=Some(create);
+            more.push(destroy);
+            f.set_wide_result(&[MirTy::Bool,MirTy::I64,MirTy::I64]);
+            Kind::ProcTable(slots)
+        }else if let [kind @ Kind::Output(..),Kind::Bytes]=params.as_slice(){
             self.failure=format!("{}: unsupported stream interface",f.name);
             if !self.sync_output || !self.checked_index{return None}
             self.retry_output=true;
@@ -646,6 +660,10 @@ impl<'a> Pool<'a> {
         let mut tables = BTreeSet::new();
         let mut text_tables = BTreeSet::new();
         let mut bindings = BTreeMap::new();
+        let mut proc_names = BTreeMap::new();
+        let mut global_procs = BTreeSet::new();
+        let mut instance_procs = BTreeMap::new();
+        let mut table_loads=BTreeSet::new();
         let mut cells = BTreeMap::new();
         let mut pending = BTreeMap::new();
         let mut constants = BTreeMap::new();
@@ -1356,6 +1374,8 @@ impl<'a> Pool<'a> {
         let mut borrowed_errors = Vec::new();
         let mut borrowed_text = Vec::new();
         let mut successes = std::collections::BTreeMap::new();
+        let successors:BTreeMap<_,_>=f.blocks.iter().filter(|b|self.startup.vulkan_loader && b.insts.iter().any(|i|matches!(i,ExternCall{sig,..} if sig.symbol.is_empty()))).map(|b|(b.id,b.insts.clone())).collect();
+        let factories=constructors.keys().copied().collect::<BTreeSet<_>>();
         for (bid, b) in f.blocks.iter_mut().enumerate() {
             let old = std::mem::take(&mut b.insts);
             let mut body = &old[..];
@@ -1896,8 +1916,13 @@ impl<'a> Pool<'a> {
                         }
                     }
                 }
+                if let ProductLoad{dest,..}=i && table_loads.remove(dest) {
+                    body=rest;
+                    continue;
+                }
                 if loans.pending() && !matches!(i, Const{..}|String{..}|ArrayLen{..}|LoadStatic{..}|ClearWord{..}
                      |HeapFieldStore{..}|Alloc{kind:MirAllocKind::Array,..}|Cow{..}|GcBarrier{..}|ExternCall{..})
+                     && (instance_procs.is_empty() || !matches!(i,Bin{..}|ProductLoad{..}))
                      && !matches!(i,Call{dest,..} if constructors.contains_key(dest)) {return None}
                 // Only read-only projections may observe frame-owned records.
                 // In particular they cannot become writable places or enter
@@ -2135,7 +2160,7 @@ impl<'a> Pool<'a> {
                 }
                 if let ExternCall { sig, .. } = i {
                     self.failure.push_str(" to ");
-                    self.failure.push_str(&sig.symbol);
+                    self.failure.push_str(if sig.symbol.is_empty() {"unverified indirect target or signature"}else{&sig.symbol});
                 }
                 // A watched message may feed mutually exclusive error exits.
                 // The cast is the text lane of a tagged return. Take the
@@ -3827,6 +3852,9 @@ impl<'a> Pool<'a> {
                         });
                     }
                     String { dest, idx } => {
+                        if self.startup.vulkan_loader {
+                            proc_names.insert(*dest, *idx);
+                        }
                         lengths.insert(*dest, self.strings.get(*idx as usize)?.len() as i64);
                         borrowed.insert(*dest);
                         self.literal(&mut f.types, out, *dest, *idx)?;
@@ -3926,10 +3954,69 @@ impl<'a> Pool<'a> {
                     {
                         out.push(i.clone())
                     }
+                    ExternCall { sig, args, dest } if sig.symbol.is_empty() => {
+                        if let Some(op)=instance_procs.remove(args.get(2)?) {
+                            loader::signature(op,sig)?;
+                            let mut inputs=args.clone();
+                            let addr=fresh(&mut f.types);
+                            out.push(direct(addr,"rf_require",&[args[2]]));
+                            inputs[2]=addr;
+                            if constants.get(&args[5])!=Some(&0){return None}
+                            if op==loader::Command::Create {
+                                let (_,id)=common::decode_tag_operand(sig.params[1]);
+                                loans.pack(args[4],&self.startup.layouts,sig.struct_layout(id)?,&mut f.types,out)?;
+                                if !matches!(cells.get(&args[6]),Some(0|8)){return None}
+                                cells.insert(args[6],8);
+                            }
+                            let call=crate::direct_extern(sig,self.abi)?;
+                            let (params,rets)=crate::c_shape(&call,sig.params.len());
+                            if call.image.is_some() || params.len()!=sig.params.len() || params.iter().any(|p|p.value_type!=I64) || rets.len()>1{return None}
+                            self.returns.insert(format!(":{}",sig.ret),rets.first().map(|t|(*t,true)));
+                            out.push(ExternCall{dest:*dest,sig:sig.clone(),args:inputs});
+                            body=rest;
+                            continue;
+                        }
+                        // Global commands obtained with VK_NULL_HANDLE live as
+                        // long as the linked loader. No instance or device
+                        // dispatch and no pointer supplied by an integer cast.
+                        let [_, _, addr, cell] = args.as_slice() else {return None};
+                        if !global_procs.remove(addr) || sig.variadic.is_some()
+                            || !sig.structs.is_empty() || sig.ret!=common::tag::INT32
+                            || sig.params!=[common::encode_tag_operand(common::tag::INTS,common::tag::UINT32)]
+                            || !matches!(cells.get(cell),Some(0|4))
+                        {return None}
+                        cells.insert(*cell,4);
+                        let call=crate::direct_extern(sig,self.abi)?;
+                        let (params,rets)=crate::c_shape(&call,1);
+                        if call.image.is_some() || params.len()!=1 || params[0].value_type!=I64
+                            || rets!=[cranelift_codegen::ir::types::I32] {return None}
+                        self.returns.insert(format!(":{}",sig.ret),Some((rets[0],true)));
+                        let checked=fresh(&mut f.types);
+                        out.push(direct(checked,"rf_require",&[*addr]));
+                        let mut inputs=args.clone();
+                        inputs[2]=checked;
+                        out.push(ExternCall{dest:*dest,sig:sig.clone(),args:inputs});
+                    }
                     ExternCall { sig, args, dest } => {
                         let symbol = sig.symbol.as_str();
 
                         use common::tag;
+                        // The generated SDK declares the same lookup as ptr
+                        // and int for its null probe. Normalize only this
+                        // verified loader declaration on the 64-bit ABI.
+                        let mut binding;
+                        let sig=if sig.ret==tag::PTR {
+                            let [_,_,_,instance,name]=args.as_slice() else{return None};
+                            if !self.startup.vulkan_loader || symbol!="vkGetInstanceProcAddr"
+                                || sig.params!=[tag::INT,tag::STRING] || !sig.structs.is_empty()
+                                || uses[dest.index()]!=1 || constants.get(instance)!=Some(&0)
+                                || self.strings.get(*proc_names.get(name)? as usize)?!="vkEnumerateInstanceVersion"
+                            {return None}
+                            global_procs.insert(*dest);
+                            binding=sig.clone();
+                            binding.ret=tag::INT;
+                            &binding
+                        }else{sig};
                         if args.len() != sig.params.len() + 3
                             || self.imports.is_empty()
                             || symbol.starts_with("rf_")
@@ -4063,7 +4150,7 @@ impl<'a> Pool<'a> {
                                 _ => return None,
                             }
                         }
-                        if loans.pending(){return None}
+                        if loans.pending() && !(!instance_procs.is_empty() && self.startup.validation_callback && symbol=="ms_gfx_validation_callback" && sig.params.is_empty() && sig.ret==tag::INT){return None}
                         let call = crate::direct_extern(sig, self.abi)?;
                         let (params, rets) = crate::c_shape(&call, sig.params.len());
                         if call.image.is_some()
@@ -4963,6 +5050,22 @@ impl<'a> Pool<'a> {
                         let mut ignored_edge = None;
                         let mut file_projection=None;
                         match returned {
+                            Kind::ProcTable(slots)=>{
+                                let [instance]=args.as_slice() else{return None};
+                                let [ProductLoad{dest:flag,object,slot:0}]=rest else{return None};
+                                let Some(Terminator::Br{cond,taken,..})=b.term else{return None};
+                                if *flag!=cond || object!=dest || uses[dest.index()]!=2 || preds[taken.index()]!=1
+                                    || taken.index()<=bid || dest_hi.is_some() || !dest_more.is_empty(){return None}
+                                self.failure=format!("{} block {bid}: dispatch table requires a guarded call on the same instance",f.name);
+                                let (op,addr)=loader::consumer(&old[..old.len()-2],successors.get(&taken)?,(*dest,*instance),slots,&uses,&factories,&self.startup.layouts)?;
+                                let spare=fresh(&mut f.types);
+                                let (create,destroy)=if op==loader::Command::Create{(addr,spare)}else{(spare,addr)};
+                                f.types[addr.index()]=MirTy::I64;
+                                instance_procs.insert(addr,op);
+                                table_loads.insert(addr);
+                                out.push(Call{dest:*flag,dest_hi:Some(create),dest_more:vec![destroy],target:*target,args:args.clone()});
+                                break;
+                            }
                             Kind::FileText if self.checked_index && f.types[dest.index()]==MirTy::NicheRes
                                 && uses[dest.index()]==1=>{
                                 // The error is opaque. Only eliminate an immediate,
@@ -6419,7 +6522,8 @@ impl<'a> Pool<'a> {
                 *t = MirTy::I64;
             }
         }
-        if !pending.is_empty()
+        if !instance_procs.is_empty() || !table_loads.is_empty() || !global_procs.is_empty()
+            || !pending.is_empty()
             || !bindings.is_empty()
             || !records.is_empty()
             || !successes.is_empty()

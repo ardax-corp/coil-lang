@@ -272,20 +272,29 @@ fn emit_body(
                         b.def_var(regs[dest.index()], addr);
                         continue;
                     }
+                    let indirect = symbol.is_empty().then(||format!(":{}",sig.ret));
                     let mut sig = m.make_signature();
                     sig.params.resize(inputs.len(), AbiParam::new(I64));
                     let result = app
                         .returns
-                        .get(symbol)
+                        .get(indirect.as_ref().unwrap_or(symbol))
                         .copied()
                         .unwrap_or(Some((I64, false)));
                     if let Some((ty, _)) = result {
                         sig.returns.push(AbiParam::new(ty));
                     }
-                    let id = m.declare_function(symbol, Linkage::Import, &sig).unwrap();
-                    let import = m.declare_func_in_func(id, b.func);
                     let params: Vec<_> = inputs.iter().map(|p| read!(p)).collect();
-                    let call = b.ins().call(import, &params);
+                    // As in hosted MIR, an empty symbol denotes a typed call
+                    // at operand 2. Only verified bindings enter this emitter.
+                    let call = if symbol.is_empty() {
+                        let address = read!(&args[2]);
+                        let signature = b.import_signature(sig);
+                        b.ins().call_indirect(signature, address, &params)
+                    } else {
+                        let id = m.declare_function(symbol, Linkage::Import, &sig).unwrap();
+                        let import = m.declare_func_in_func(id, b.func);
+                        b.ins().call(import, &params)
+                    };
                     let v = match result {
                         None => zero,
                         Some((I64, _)) => b.inst_results(call)[0],
