@@ -222,7 +222,7 @@ fn on_each(Vec<Signal> sigs, fn(Signal) -> Action handler) -> Result<Vec<Handler
 
 /// Remove every handler of `sig`, then let the OS discard it: the program
 /// goes on as if it never came. `Signal::Child` ignored on Unix also means
-/// ended children are not kept for `Child::wait`.
+/// ended children are not kept for `process::Child::wait`.
 ///
 /// # Errors
 ///
