@@ -134,6 +134,7 @@ def check_returned_values(base, build, deps):
         ("key", 82, ("--root", deps / "toml/src")),
         ("variant", 0, ()),
         ("enum_result", 1, ()),
+        ("tail_rows", 4, ()),
         ("packet", 31, ("--allow-dload", "packet", "--dload-trusted", "packet",
                           "--link-static", f"packet={base}/libpacket.a")),
         ("records", 29, ()),

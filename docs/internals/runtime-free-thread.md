@@ -812,3 +812,9 @@ a status and an independently owned text error. A checked success edge
 can unpack the enum or project a Boolean from a scalar result. Failure
 propagation moves the watched error once. Synchronous helpers may inspect
 inline record fields when their return cannot borrow those fields.
+
+An immediate return of a fallible string vector can pass the original
+caller output slot through to its producer. A tagged error passes through
+unchanged. For temporary text inputs, the verifier requires a producer
+whose rows own their contents. An input vector, a borrowed append or an
+unverified pass-through prevents that proof.

@@ -98,6 +98,7 @@ pub(super) struct Pool<'a> {
     pub returns: bootstrap_native::Returns,
     // Parameter positions proved to append owned strings, through a
     // caller-owned place. Cached calls must satisfy the same preconditions.
+    independent_results: BTreeSet<u32>,
     row_writers: BTreeMap<u32, Vec<usize>>,
     pub functions: BTreeMap<u32, (Vec<Kind>, Kind, MirFunc)>,
     pub failure: Text,
@@ -184,6 +185,7 @@ impl<'a> Pool<'a> {
             folded: BTreeMap::new(),
             // Parameter positions proved to append owned strings, through a
             // caller-owned place. Cached calls must satisfy the same preconditions.
+            independent_results: BTreeSet::new(),
             row_writers: BTreeMap::new(),
             functions: BTreeMap::new(),
             signatures: BTreeMap::new(),
@@ -4639,7 +4641,8 @@ impl<'a> Pool<'a> {
                             "{caller}: {returned:?} result use count {}",
                             uses[dest.index()]
                         );
-                        independent &=
+                        let detached_rows=returned==Kind::VectorResult && !may_store && self.independent_results.contains(&target.0);
+                        independent &= detached_rows ||
                             !matches!(returned, Kind::Vector | Kind::Rows | Kind::VectorResult);
                         // A private enum result copies every error before frame
                         // cleanup. Pin an indexed source through that copy.
@@ -4656,7 +4659,7 @@ impl<'a> Pool<'a> {
                         } else if may_store || returned != Kind::Owned {
                             local.escape.extend(indexed);
                         }
-                        if has_slice
+                        if has_slice && !detached_rows
                             // VariantText copies the error before returning and
                             // its success lanes contain only integer values.
                             && (may_store || !matches!(returned, Kind::Structured(s)
@@ -4891,7 +4894,7 @@ impl<'a> Pool<'a> {
                             Kind::Float if f.types[dest.index()]==MirTy::F64 => (),
                             // An immediate return of both arms transfers the
                             // same owner and tag. No unpack or second drop.
-                            Kind::TextResult
+                            Kind::TextResult | Kind::VectorResult
                                 if niche_result
                                     && consumed.is_empty()
                                     && rest.is_empty()
@@ -4900,13 +4903,18 @@ impl<'a> Pool<'a> {
                                     && f.types[dest.index()] == MirTy::NicheRes =>
                             {
                                 f.types[dest.index()] = MirTy::I64;
-                                text_returns.insert(*dest);
-                                forwards_text_result = true;
+                                if returned==Kind::VectorResult {
+                                    ok_returns.insert(*dest);
+                                    views.forwarded.insert(*dest);
+                                } else {
+                                    text_returns.insert(*dest);
+                                    forwards_text_result = true;
+                                }
                             }
                             // TextResult owns either payload independently. Consumed
                             // temporary arguments stay watched until the call returns.
                             Kind::VectorResult | Kind::TextResult | Kind::ScalarTextResult
-                                if (consumed.is_empty() || returned == Kind::TextResult)
+                                if (consumed.is_empty() || returned == Kind::TextResult || detached_rows)
                                     && self.checked_index
                                     && f.types[dest.index()] == MirTy::NicheRes =>
                             {
@@ -5058,7 +5066,11 @@ impl<'a> Pool<'a> {
                                     | Kind::VectorResult
                                     | Kind::ByteResult
                             ) {
-                                actual.push(views.slot(&mut f.types));
+                                if views.forwarded.contains(dest) {
+                                    actual.push(*views.output.get_or_insert_with(||fresh(&mut f.types)));
+                                } else {
+                                    actual.push(views.slot(&mut f.types));
+                                }
                             }
                         }
                         if let Kind::Indexed{key,optional}=returned {
@@ -5960,6 +5972,11 @@ impl<'a> Pool<'a> {
             }
             self.row_writers.insert(label?.0, writers);
         }
+        // Only a producer with no borrowed pushes, input vectors or
+        // pass-through views can outlive a temporary text argument.
+        if result == Some(Kind::VectorResult) && independent && borrowed_writes.is_empty() {
+            self.independent_results.insert(label?.0);
+        }
         if !returned_views.is_disjoint(&local.managed) {
             result = Some(if independent {
                 Kind::IndependentRows
@@ -5997,7 +6014,7 @@ impl<'a> Pool<'a> {
             f.ret_ty = Some(MirTy::I64);
         } else if niche_result {
             if ok_returns.is_empty() == text_returns.is_empty()
-                || (err_returns.is_empty() && !forwards_text_result)
+                || (err_returns.is_empty() && !forwards_text_result && views.forwarded.is_empty())
             {
                 return None;
             }
@@ -6563,6 +6580,10 @@ fn clone_text(types: &mut Vec<MirTy>, out: &mut Vec<MirInst>, src: ValueId, dest
 // A vector result is copied into caller storage before the frame releases it.
 #[derive(Default)]
 struct Views {
+    // A tail call can fill the caller's own result slot. Never treat
+    // its tagged error as a view or copy the success back onto itself.
+    output: Option<ValueId>,
+    forwarded: BTreeSet<ValueId>,
     records: Option<ValueId>,
     watches: Vec<ValueId>,
     slots: Vec<ValueId>,
@@ -6630,15 +6651,20 @@ impl Views {
         {
             return None;
         }
+        if self.output.is_some() && !vector {
+            return None;
+        }
         let ret = vector.then(|| {
-            let p = fresh(&mut f.types);
+            let p = self.output.unwrap_or_else(|| fresh(&mut f.types));
             f.params.push(p);
             p
         });
         f.blocks.first_mut()?.insts.splice(0..0, self.entry);
         for b in &mut f.blocks {
             if let Some(Terminator::Return { lo: Some(v), .. }) = &mut b.term {
-                if let Some(slot) = ret.filter(|_| !err_returns.contains(v)) {
+                if let Some(slot) =
+                    ret.filter(|_| !err_returns.contains(v) && !self.forwarded.contains(v))
+                {
                     let result = fresh(&mut f.types);
                     b.insts.push(direct(result, "rf_copy_view", &[slot, *v]));
                     *v = result;
