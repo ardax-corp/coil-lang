@@ -221,6 +221,8 @@ const ALLOC_ENUM = 2;
 
 const ALLOC_OBJECT = 3;
 
+const ALLOC_POLY_FN = 5;
+
 const ALLOC_FN = 4;
 
 const ALLOC_LANES = 8;
@@ -243,6 +245,10 @@ const ENTRY_READS = 6;
 
 const ENTRY_GENERATOR = 10;
 
+const ENTRY_RET_WORDS = 8;
+
+const ENTRY_TWIN = 12;
+
 const ENTRY_CODE = 16;
 
 // The words `coil_native_fn_entry` writes at most
@@ -260,7 +266,10 @@ const STREAM_FD = 8;
 
 // A function value (`ALLOC_FN`), in this runtime's layout: its entry, its
 // arity and flags, its filled mask, its words' packed kinds and count,
-// then the words (the captures, then the filled parameters).
+// then the words (the captures, then the filled parameters), in a block of
+// the C heap past `FN_INLINE_WORDS`. A generic function's value
+// (`ALLOC_POLY_FN`) has the flag `FN_POLY`, its parameter count in the
+// mask's place (0: unrecorded) and its dictionaries as the words.
 const FN_ENTRY = 8;
 
 const FN_ARITY = 12;
@@ -274,6 +283,13 @@ const FN_COUNT = 28;
 const FN_CAPTURES = 32;
 
 const FN_WORDS = 40;
+
+const FN_INLINE_WORDS = 27;
+
+// Flags beside the arity: a rest parameter, a generic function's value.
+const FN_REST = 256;
+
+const FN_POLY = 512;
 
 // `coil_native_unwind(ctx, code, site)`: a panic unwinds through a native
 // frame. The first frame records the trap (`code`, unless the helper that
@@ -874,6 +890,15 @@ fn retain_words(int ctx, int at, int n, int kinds) {
     }
 }
 
+// Where function value `o`'s words are.
+#[no_alloc]
+fn fn_words(int o) -> int {
+    if load32(wrapping_add(o, FN_COUNT)) > FN_INLINE_WORDS {
+        return load64(wrapping_add(o, FN_WORDS));
+    }
+    return wrapping_add(o, FN_WORDS);
+}
+
 // Free object `o`, whose last owner let go: what it owns loses an owner,
 // its buffers go back to the C library and its slot to its class.
 #[no_alloc]
@@ -961,10 +986,13 @@ fn free_one(int ctx, int o) {
     } else if kind == KIND_FN {
         drop_words(
             ctx,
-            wrapping_add(o, FN_WORDS),
+            fn_words(o),
             load32(wrapping_add(o, FN_COUNT)),
             load32(wrapping_add(o, FN_KINDS)),
         );
+        if load32(wrapping_add(o, FN_COUNT)) > FN_INLINE_WORDS {
+            free(fn_words(o));
+        }
     }
     free_slot(ctx, o);
 }
@@ -1148,6 +1176,46 @@ fn unit_enum(int ctx, int tag) -> int {
     return o;
 }
 
+// A new function value of body `entry` on the `count` words at `words`,
+// the first `caps` of them captures; each gains an owner.
+#[no_alloc]
+fn new_fn(
+    int ctx,
+    int entry,
+    int arity,
+    int mask,
+    int kinds,
+    int words,
+    int count,
+    int caps,
+) -> int {
+    let inline = count;
+    if count > FN_INLINE_WORDS {
+        inline = 1;
+    }
+    let o = new_object(
+        ctx,
+        generic_class(ctx, wrapping_add(FN_WORDS, wrapping_mul(inline, 8))),
+        KIND_FN,
+    );
+    store32(wrapping_add(o, FN_ENTRY), entry);
+    store32(wrapping_add(o, FN_ARITY), arity);
+    store64(wrapping_add(o, FN_MASK), mask);
+    store32(wrapping_add(o, FN_KINDS), kinds);
+    store32(wrapping_add(o, FN_COUNT), count);
+    store32(wrapping_add(o, FN_CAPTURES), caps);
+    if count > FN_INLINE_WORDS {
+        let block = malloc(wrapping_mul(count, 8));
+        if block == 0 {
+            out_of_memory();
+        }
+        store64(wrapping_add(o, FN_WORDS), block);
+    }
+    memcpy(fn_words(o), words, wrapping_mul(count, 8));
+    retain_words(ctx, fn_words(o), count, kinds);
+    return o;
+}
+
 // `coil_native_alloc(ctx, kind, words, n, extra)`: a new object of `kind`
 // from the `n` words at `words` (`machine::native::coil_native_alloc`).
 #[no_alloc]
@@ -1202,26 +1270,26 @@ fn alloc(int ctx, int kind, int words, int n, int extra) -> int {
             return bail(ctx);
         }
         let count = wrapping_sub(n, 1);
-        let class = generic_class(ctx, wrapping_add(FN_WORDS, wrapping_mul(count, 8)));
-        if class < 0 {
-            return bail(ctx);
-        }
         let op = (extra >> 32) & 4294967295;
         let filled = (op >> 8) & 255;
         let mask = load64(wrapping_add(words, wrapping_mul(count, 8)));
-        let o = new_object(ctx, class, KIND_FN);
-        store32(wrapping_add(o, FN_ENTRY), extra & 4294967295);
-        store32(wrapping_add(o, FN_ARITY), (op >> 16) & 511);
-        store64(wrapping_add(o, FN_MASK), mask & 4294967295);
-        store32(wrapping_add(o, FN_KINDS), (mask >> 32) & 4294967295);
-        store32(wrapping_add(o, FN_COUNT), count);
-        store32(wrapping_add(o, FN_CAPTURES), wrapping_sub(count, filled));
-        memcpy(wrapping_add(o, FN_WORDS), words, wrapping_mul(count, 8));
-        retain_words(ctx, wrapping_add(o, FN_WORDS), count, (mask >> 32) & 4294967295);
+        let o = new_fn(
+            ctx,
+            extra & 4294967295,
+            (op >> 16) & 511,
+            mask & 4294967295,
+            (mask >> 32) & 4294967295,
+            words,
+            count,
+            wrapping_sub(count, filled),
+        );
         if count == 0 {
             store32(wrapping_add(o, LAYOUT_HEADER_COUNT), LAYOUT_COUNT_IMMORTAL);
         }
         return o;
+    }
+    if kind == ALLOC_POLY_FN {
+        return new_fn(ctx, extra & 4294967295, FN_POLY, (extra >> 32) & 4294967295, 0, words, n, n);
     }
     return bail(ctx);
 }
@@ -3029,7 +3097,7 @@ fn call_words(int ctx, int callee, int args, int n, int out) -> int {
             return 0;
         }
         let arity = load32(wrapping_add(f, FN_ARITY));
-        if arity & 256 != 0 {
+        if arity & wrapping_add(FN_REST, FN_POLY) != 0 {
             return 0;
         }
         let caps = load32(wrapping_add(f, FN_CAPTURES));
@@ -3037,8 +3105,8 @@ fn call_words(int ctx, int callee, int args, int n, int out) -> int {
         if wrapping_add(caps, arity) > FN_ENTRY_WORDS {
             return 0;
         }
-        memcpy(out, wrapping_add(f, FN_WORDS), wrapping_mul(caps, 8));
-        let filled = wrapping_add(f, wrapping_add(FN_WORDS, wrapping_mul(caps, 8)));
+        memcpy(out, fn_words(f), wrapping_mul(caps, 8));
+        let filled = wrapping_add(fn_words(f), wrapping_mul(caps, 8));
         let given = 0;
         let i = 0;
         while i < arity {
@@ -3077,47 +3145,314 @@ fn call_words(int ctx, int callee, int args, int n, int out) -> int {
     return e;
 }
 
-// `coil_native_fn_entry(ctx, callee, args, n, out)`: the code native code
-// calls itself for `callee` on these words (written to `out`), or 0.
+// The table entry of the body native code enters itself for `callee` on
+// these words (written to `out`), or 0: a function value with nothing
+// filled, no rest parameter and exactly the words it takes. A generator's
+// body is entered by a resume.
 #[no_alloc]
-fn fn_entry(int ctx, int callee, int args, int n, int out) -> int {
-    let rt = state(ctx);
-    if callee < 0 || callee >= load64(wrapping_add(rt, RT_NPC)) {
+fn direct_entry(int ctx, int callee, int args, int n, int out) -> int {
+    if callee < 0 || callee >= load64(wrapping_add(state(ctx), RT_NPC)) {
         let f = object_of(ctx, callee);
         if f == 0 || load8(f) != KIND_FN || load64(wrapping_add(f, FN_MASK)) != 0 {
             return 0;
         }
     }
     let e = call_words(ctx, callee, args, n, out);
-    // A generator's body is entered by a resume.
     if e == 0 || load8(wrapping_add(e, ENTRY_GENERATOR)) != 0 {
+        return 0;
+    }
+    return e;
+}
+
+// `coil_native_fn_entry(ctx, callee, args, n, out)`: the code native code
+// calls itself for `callee` on these words (written to `out`), or 0.
+#[no_alloc]
+fn fn_entry(int ctx, int callee, int args, int n, int out) -> int {
+    let e = direct_entry(ctx, callee, args, n, out);
+    if e == 0 {
         return 0;
     }
     return load64(wrapping_add(e, ENTRY_CODE));
 }
 
+// `coil_native_fn_entry_pair(ctx, callee, args, n, out)`: `fn_entry` for a
+// call of a two-word result: the body's two-word twin when it has one,
+// with 1 in the word past `out`'s, else the body and 0 there.
+#[no_alloc]
+fn fn_entry_pair(int ctx, int callee, int args, int n, int out) -> int {
+    let gave = wrapping_add(out, wrapping_mul(FN_ENTRY_WORDS, 8));
+    store64(gave, 0);
+    let e = direct_entry(ctx, callee, args, n, out);
+    if e == 0 {
+        return 0;
+    }
+    let twin = load32(wrapping_add(e, ENTRY_TWIN));
+    if twin != 0 {
+        let t = entry_of(ctx, wrapping_sub(twin, 1));
+        if t != 0 && load8(wrapping_add(t, ENTRY_RET_WORDS)) == 2 {
+            store64(gave, 1);
+            return load64(wrapping_add(t, ENTRY_CODE));
+        }
+    }
+    return load64(wrapping_add(e, ENTRY_CODE));
+}
+
+// What a call of a function value comes to (`machine::apply::Apply`), in a
+// block of the C heap: the body's entry id (-1: a value at once), the
+// count of its words, the words an over-application still owes and their
+// count, the rest array it made (or the value), then the words.
+const APPLY_PC = 0;
+
+const APPLY_LEN = 8;
+
+const APPLY_EXTRAS = 16;
+
+const APPLY_NEXTRAS = 24;
+
+const APPLY_VALUE = 32;
+
+const APPLY_WORDS = 40;
+
+// The dictionaries of generic value `f` on a call of `take` arguments
+// (already at `out`), after them: each the captured one or the call's, of
+// `dicts` words at `given`.
+#[no_alloc]
+fn apply_dicts(int f, int given, int dicts, int out, int take) -> int {
+    let len = take;
+    // The call's word of its type's variables, last: it counts for a value
+    // made at a type of as many variables.
+    let last = 0;
+    if dicts > 0 {
+        last = load64(wrapping_add(given, wrapping_mul(wrapping_sub(dicts, 1), 8)));
+    }
+    let count = -1;
+    if last >= 0 {
+        count = (last >> 56) & 63;
+    }
+    let n = load32(wrapping_add(f, FN_COUNT));
+    let k = 0;
+    while k < n {
+        let w = load64(wrapping_add(fn_words(f), wrapping_mul(k, 8)));
+        // `common::kinds_from_call`: both bits of a parameter in the
+        // `kinds` word before it, from the call's.
+        if w & -262144 == 4611686018427387904 {
+            if len > 0 && count == ((w >> 12) & 63) {
+                let at = wrapping_add(out, wrapping_mul(wrapping_sub(len, 1), 8));
+                let bits = (last >> wrapping_mul(w & 63, 2)) & 3;
+                store64(at, load64(at) | (bits << wrapping_mul((w >> 6) & 63, 2)));
+            }
+        } else {
+            let from = -1;
+            if w == 0 {
+                from = k;
+            } else if w & -65536 == 6917529027641081856 {
+                // `common::dict_from_call`: a dictionary the call passes.
+                from = w & 65535;
+            }
+            if from >= 0 {
+                w = 0;
+                if from < dicts {
+                    w = load64(wrapping_add(given, wrapping_mul(from, 8)));
+                }
+            }
+            store64(wrapping_add(out, wrapping_mul(len, 8)), w);
+            len = wrapping_add(len, 1);
+        }
+        k = wrapping_add(k, 1);
+    }
+    return len;
+}
+
+// What a call of `callee` on the `n` words at `args`, the last `dicts` of
+// them dictionaries, comes to (`APPLY_*`), or 0 when it is no function.
+#[no_alloc]
+fn apply(int ctx, int callee, int args, int n, int dicts) -> int {
+    let f = 0;
+    let room = n;
+    if callee < 0 || callee >= load64(wrapping_add(state(ctx), RT_NPC)) {
+        f = object_of(ctx, callee);
+        if f == 0 || load8(f) != KIND_FN {
+            return 0;
+        }
+        room = wrapping_add(
+            wrapping_add(n, load32(wrapping_add(f, FN_COUNT))),
+            wrapping_add(load32(wrapping_add(f, FN_ARITY)) & 255, 1),
+        );
+    }
+    // The body's words end at `room`; the extras' copy follows.
+    let a = calloc(1, wrapping_add(APPLY_WORDS, wrapping_mul(wrapping_add(room, n), 8)));
+    if a == 0 {
+        out_of_memory();
+    }
+    let out = wrapping_add(a, APPLY_WORDS);
+    let extras = wrapping_add(out, wrapping_mul(room, 8));
+    store64(wrapping_add(a, APPLY_EXTRAS), extras);
+    if f == 0 {
+        memcpy(out, args, wrapping_mul(n, 8));
+        store64(a, callee);
+        store64(wrapping_add(a, APPLY_LEN), n);
+        return a;
+    }
+    let pc = load32(wrapping_add(f, FN_ENTRY));
+    store64(a, pc);
+    let values = wrapping_sub(n, dicts);
+    let flags = load32(wrapping_add(f, FN_ARITY));
+    if flags & FN_POLY != 0 {
+        // The arguments it declares (all when that is not recorded), then
+        // its dictionaries; its result takes the rest.
+        let take = values;
+        let declared = load64(wrapping_add(f, FN_MASK));
+        if declared > 0 && values > declared {
+            take = declared;
+        }
+        memcpy(out, args, wrapping_mul(take, 8));
+        let len = apply_dicts(f, wrapping_add(args, wrapping_mul(values, 8)), dicts, out, take);
+        store64(wrapping_add(a, APPLY_LEN), len);
+        let left = wrapping_sub(values, take);
+        memcpy(extras, wrapping_add(args, wrapping_mul(take, 8)), wrapping_mul(left, 8));
+        store64(wrapping_add(a, APPLY_NEXTRAS), left);
+        return a;
+    }
+    let arity = flags & 255;
+    let caps = load32(wrapping_add(f, FN_CAPTURES));
+    let mask = load64(wrapping_add(f, FN_MASK));
+    memcpy(out, fn_words(f), wrapping_mul(caps, 8));
+    let old = wrapping_add(fn_words(f), wrapping_mul(caps, 8));
+    // The new arguments fill the holes in order; the words stay packed.
+    let len = caps;
+    let given = 0;
+    let i = 0;
+    while i < arity {
+        let to = wrapping_add(out, wrapping_mul(len, 8));
+        if (mask >> i) & 1 != 0 {
+            store64(to, load64(old));
+            old = wrapping_add(old, 8);
+            len = wrapping_add(len, 1);
+        } else if given < values {
+            store64(to, load64(wrapping_add(args, wrapping_mul(given, 8))));
+            given = wrapping_add(given, 1);
+            mask = mask | (1 << i);
+            len = wrapping_add(len, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    if wrapping_sub(len, caps) < arity {
+        let kinds = 0;
+        if caps > 0 {
+            kinds = load32(wrapping_add(f, FN_KINDS));
+            if caps < 16 {
+                kinds = kinds & wrapping_sub(1 << wrapping_mul(caps, 2), 1);
+            }
+        }
+        let v = new_fn(ctx, pc, flags, mask, kinds, out, len, caps);
+        // A call's result is its caller's to own.
+        let _ = rc(ctx, v, 0);
+        store64(a, -1);
+        store64(wrapping_add(a, APPLY_VALUE), v);
+        return a;
+    }
+    let left = wrapping_sub(values, given);
+    let from = wrapping_add(args, wrapping_mul(given, 8));
+    if flags & FN_REST != 0 {
+        // The rest go in one array, unless the one extra is an array.
+        let rest = 0;
+        if left == 1 {
+            let o = object_of(ctx, load64(from));
+            if o != 0 && load8(o) == KIND_ARRAY {
+                rest = o;
+            }
+        }
+        if rest == 0 {
+            rest = new_array(ctx, from, left, 0);
+            let _ = rc(ctx, rest, 0);
+            store64(wrapping_add(a, APPLY_VALUE), rest);
+        }
+        store64(wrapping_add(out, wrapping_mul(len, 8)), rest);
+        len = wrapping_add(len, 1);
+        left = 0;
+    }
+    store64(wrapping_add(a, APPLY_LEN), len);
+    memcpy(extras, from, wrapping_mul(left, 8));
+    store64(wrapping_add(a, APPLY_NEXTRAS), left);
+    return a;
+}
+
+// Run the body `a` (`APPLY_*`) names on its words: a generator function's
+// call makes the generator. The result is the caller's to own.
+#[no_alloc]
+fn apply_run(int ctx, int a) -> int {
+    let e = entry_of(ctx, load64(a));
+    let len = load64(wrapping_add(a, APPLY_LEN));
+    if e == 0 || len < (load32(wrapping_add(e, ENTRY_ARITY)) >> 16) {
+        return bail(ctx);
+    }
+    let words = wrapping_add(a, APPLY_WORDS);
+    let arity = load32(wrapping_add(e, ENTRY_ARITY)) & 65535;
+    let block = 0;
+    if len < arity {
+        // The words past those given are 0, as the runtime passes them.
+        block = calloc(arity, 8);
+        if block == 0 {
+            out_of_memory();
+        }
+        memcpy(block, words, wrapping_mul(len, 8));
+        words = block;
+    }
+    let r = 0;
+    if load8(wrapping_add(e, ENTRY_GENERATOR)) != 0 {
+        r = new_coro(ctx, words, arity, load32(e));
+        let _ = rc(ctx, r, 0);
+    } else {
+        r = coil_rt_call2(load64(wrapping_add(e, ENTRY_CODE)), ctx, words);
+    }
+    if block != 0 {
+        free(block);
+    }
+    return r;
+}
+
 // `coil_native_call_value(ctx, callee, args, n, dicts)`: call `callee` on
-// the `n` words at `args`. A generic value's dictionaries are not this
-// runtime's yet: such a call panics.
+// the `n` words at `args`, the last `dicts` of them instance dictionaries
+// (`machine::apply`): a partial application makes a new function value, an
+// over-application calls the result with the words left.
 #[no_alloc]
 fn call_value(int ctx, int callee, int args, int n, int dicts) -> int {
-    if dicts != 0 {
-        return bail(ctx);
+    // The result of the call before, owned here until the next is done
+    // with it, and the block its words are in.
+    let between = 0;
+    let held = 0;
+    while true {
+        let a = apply(ctx, callee, args, n, dicts);
+        if held != 0 {
+            free(held);
+        }
+        held = a;
+        let r = 0;
+        let left = 0;
+        if a == 0 {
+            r = bail(ctx);
+        } else if load64(a) == -1 {
+            r = load64(wrapping_add(a, APPLY_VALUE));
+        } else {
+            r = apply_run(ctx, a);
+            let _ = rc(ctx, load64(wrapping_add(a, APPLY_VALUE)), 1);
+            left = load64(wrapping_add(a, APPLY_NEXTRAS));
+        }
+        let _ = rc(ctx, between, 1);
+        between = 0;
+        if left == 0 || load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
+            if held != 0 {
+                free(held);
+            }
+            return r;
+        }
+        between = r;
+        callee = r;
+        args = load64(wrapping_add(a, APPLY_EXTRAS));
+        n = left;
+        dicts = 0;
     }
-    let words = stack_words(ctx);
-    let e = call_words(ctx, callee, args, n, words);
-    if e == 0 {
-        return bail(ctx);
-    }
-    // A generator function's call makes the generator.
-    if load8(wrapping_add(e, ENTRY_GENERATOR)) != 0 {
-        let g = new_coro(ctx, words, load32(wrapping_add(e, ENTRY_ARITY)) & 65535, load32(e));
-        free(words);
-        return g;
-    }
-    let r = coil_rt_call2(load64(wrapping_add(e, ENTRY_CODE)), ctx, words);
-    free(words);
-    return r;
+    return 0;
 }
 
 // A buffer of `FN_ENTRY_WORDS` words for a call's arguments: one per
@@ -6010,11 +6345,43 @@ const GEN_GUARD = 65536;
 
 const GEN_STACK_ROOM = 65536;
 
-// Where a generator object's words start: the first word past the state
-// byte native code reads.
+// Where a generator object's words are: the first word past the state byte
+// native code reads, or the block of the C heap that word names past
+// `FN_ENTRY_WORDS`.
 #[no_alloc]
 fn coro_words(int o) -> int {
-    return wrapping_add(o, wrapping_add(LAYOUT_CORO_STATE_AT, 8) & -8);
+    let at = wrapping_add(o, wrapping_add(LAYOUT_CORO_STATE_AT, 8) & -8);
+    if load64(wrapping_add(o, CORO_COUNT)) > FN_ENTRY_WORDS {
+        return load64(at);
+    }
+    return at;
+}
+
+// Generator `o`'s words move to `to` and are its no more.
+#[no_alloc]
+fn coro_take_words(int o, int to) {
+    let n = load64(wrapping_add(o, CORO_COUNT));
+    let at = coro_words(o);
+    memcpy(to, at, wrapping_mul(n, 8));
+    if n > FN_ENTRY_WORDS {
+        free(at);
+    }
+    store64(wrapping_add(o, CORO_COUNT), 0);
+}
+
+// The bytes the words of body entry `e` on generator `o`'s take past the
+// `FN_ENTRY_WORDS` a record has room for.
+#[no_alloc]
+fn coro_extra(int o, int e) -> int {
+    let n = load64(wrapping_add(o, CORO_COUNT));
+    let arity = load32(wrapping_add(e, ENTRY_ARITY)) & 65535;
+    if arity > n {
+        n = arity;
+    }
+    if n <= FN_ENTRY_WORDS {
+        return 0;
+    }
+    return wrapping_mul(wrapping_sub(n, FN_ENTRY_WORDS), 8);
 }
 
 // Generator `o` takes state `st` (`CORO_*`); native code's byte follows
@@ -6031,16 +6398,22 @@ fn coro_set(int o, int st) {
 // words at `words`.
 #[no_alloc]
 fn new_coro(int ctx, int words, int n, int extra) -> int {
+    let inline = n;
     if n > FN_ENTRY_WORDS {
-        return bail(ctx);
+        inline = 1;
     }
-    let class = generic_class(ctx, wrapping_add(coro_words(0), wrapping_mul(n, 8)));
-    if class < 0 {
-        return bail(ctx);
-    }
+    let base = wrapping_add(LAYOUT_CORO_STATE_AT, 8) & -8;
+    let class = generic_class(ctx, wrapping_add(base, wrapping_mul(inline, 8)));
     let o = new_object(ctx, class, KIND_CORO);
     store32(wrapping_add(o, CORO_ENTRY), extra & 4294967295);
     store64(wrapping_add(o, CORO_COUNT), n);
+    if n > FN_ENTRY_WORDS {
+        let block = malloc(wrapping_mul(n, 8));
+        if block == 0 {
+            out_of_memory();
+        }
+        store64(wrapping_add(o, base), block);
+    }
     memcpy(coro_words(o), words, wrapping_mul(n, 8));
     // Each word that names an object gains an owner.
     retain_words(ctx, coro_words(o), n, 2863311530);
@@ -6184,15 +6557,14 @@ fn resume(int ctx, int handle, int send, int has_send) -> int {
         }
         let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
         let n = load64(wrapping_add(o, CORO_COUNT));
-        let arity = load32(wrapping_add(e, ENTRY_ARITY)) & 65535;
-        if e == 0 || arity > FN_ENTRY_WORDS || n < (load32(wrapping_add(e, ENTRY_ARITY)) >> 16) {
+        if e == 0 || n < (load32(wrapping_add(e, ENTRY_ARITY)) >> 16) {
             return bail(ctx);
         }
         let s = gen_stack(ctx);
         if s == 0 {
             return bail(ctx);
         }
-        let f = calloc(1, FIBER_BYTES);
+        let f = calloc(1, wrapping_add(FIBER_BYTES, coro_extra(o, e)));
         if f == 0 {
             out_of_memory();
         }
@@ -6200,8 +6572,7 @@ fn resume(int ctx, int handle, int send, int has_send) -> int {
         store64(wrapping_add(f, FIBER_CLEANUP), load8(wrapping_add(e, 11)));
         // The body owns its words from here on; those past them up to its
         // arity are 0, as the runtime passes them.
-        memcpy(wrapping_add(f, FIBER_WORDS), coro_words(o), wrapping_mul(n, 8));
-        store64(wrapping_add(o, CORO_COUNT), 0);
+        coro_take_words(o, wrapping_add(f, FIBER_WORDS));
         store64(wrapping_add(o, CORO_FIBER), f);
         return fiber_run(ctx, o, f, 1);
     }
@@ -6331,6 +6702,9 @@ fn coro_free(int ctx, int o) -> int {
     let st = load32(wrapping_add(o, CORO_STATE));
     if st == CORO_NEW {
         drop_words(ctx, coro_words(o), load64(wrapping_add(o, CORO_COUNT)), 2863311530);
+        if load64(wrapping_add(o, CORO_COUNT)) > FN_ENTRY_WORDS {
+            free(coro_words(o));
+        }
         return 0;
     }
     return coro_close(ctx, o);
@@ -7430,12 +7804,7 @@ fn task_run(int ctx, int s, int t) -> int {
         // The body owns its generator's words from here on.
         let o = load64(wrapping_add(t, T_CORO));
         let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
-        memcpy(
-            wrapping_add(t, T_WORDS),
-            coro_words(o),
-            wrapping_mul(load64(wrapping_add(o, CORO_COUNT)), 8),
-        );
-        store64(wrapping_add(o, CORO_COUNT), 0);
+        coro_take_words(o, wrapping_add(t, T_WORDS));
         store64(wrapping_add(t, T_CODE), load64(wrapping_add(e, ENTRY_CODE)));
         store64(wrapping_add(rt, RT_GEN), 0);
         store64(
@@ -7679,11 +8048,10 @@ fn task_spawn(int ctx, int s, int scope, int g) -> int {
     let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
     if e == 0 ||
        load32(wrapping_add(o, CORO_STATE)) != CORO_NEW ||
-       (load32(wrapping_add(e, ENTRY_ARITY)) & 65535) > FN_ENTRY_WORDS ||
        load64(wrapping_add(o, CORO_COUNT)) < (load32(wrapping_add(e, ENTRY_ARITY)) >> 16) {
         return bail(ctx);
     }
-    let t = calloc(1, T_BYTES);
+    let t = calloc(1, wrapping_add(T_BYTES, coro_extra(o, e)));
     if t == 0 {
         out_of_memory();
     }

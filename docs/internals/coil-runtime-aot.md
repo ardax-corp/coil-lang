@@ -129,6 +129,27 @@ of `examples/*.coil` that link with no Rust symbol.
     are removed once its own fixtures (`scripts/runtime_free_*.py`, the
     scheduler fixtures) pass in the new mode.
 
+### Status
+
+On Linux x86-64, `coil package --runtime coil` covers steps 0 to 6 and the
+task half of step 7: counts, copy on write, `drop`, strings, vectors, maps,
+file I/O, function values of every shape, generators, tasks (spawn, join,
+cancel, timers, channels), module values restored at startup and pending
+`defer`s after a panic. `tests/coil_runtime_cli.rs` holds the regression
+tests. A program that needs a helper or host native without a Coil body
+fails to package with the list.
+
+Not there yet:
+
+- Threads and auto-par (`thread_*`), sockets, the `gc_*` handles and packed
+  float math fail to package.
+- An I/O wait in a task blocks the other tasks.
+- **There is no cycle collector, and nothing refuses a program that can
+  make cycles**: a cycle is never freed and its `drop`s never run
+  (`tests/mem/cycle_roots.coil` shows it).
+- The AArch64 stack switch is compiled but has not been run; macOS and
+  Windows are not handled.
+
 ## Decisions taken in this plan (recommendations, adjustable)
 
 - The new mode links the C library and no Rust code. "Runtime-free" means
