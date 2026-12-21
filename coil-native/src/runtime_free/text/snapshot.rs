@@ -476,3 +476,32 @@ pub(super) fn empty_result(f: &MirFunc, bodies: &[NativeBody], registry: &Regist
         vacant(&managed::constructor(factory, bodies, registry, &[])?).then_some(target.0)
     })
 }
+
+// Dynamic nodes share the existing record header and view representation.
+// The parent points at a separately owned store. Publication acquires
+// each column through retain_store just as for a single static call.
+pub(super) fn repeated(
+    pool: &Pool<'_>,
+    key: u32,
+    types: &mut Vec<MirTy>,
+    out: &mut Vec<MirInst>,
+    views: &mut Views,
+) -> Option<ValueId> {
+    let shape = pool.shapes.get(&key)?;
+    let Field::Nested(child) = shape.first()? else {
+        return None;
+    };
+    let fields = pool.shapes.get(child)?;
+    let mut mask = 0;
+    for (k, field) in fields.iter().enumerate() {
+        match field {
+            Field::Scalar(_) => (),
+            Field::Empty | Field::Data(Kind::Words | Kind::Packed, _) => mask |= 1i64 << k,
+            _ => return None,
+        }
+    }
+    let store = views.record(types, out, fields.len(), mask)?;
+    let parent = views.record(types, out, shape.len(), 0)?;
+    Emitter { types, out }.set(parent, 0, store);
+    Some(parent)
+}

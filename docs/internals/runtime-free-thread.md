@@ -738,8 +738,21 @@ before exit. It does not create a graphics device.
 A constant record factory may return a fully initialized scalar record
 for a read-only local loan. All-zero scalar array literals in that record
 use independent word views. The compiler checks the packed field kinds
-and every element. Repeated construction inside a loop, storing records
-in a vector and foreign struct returns by value remain unsupported.
+and every element. Repeated zero-argument constructors with scalar and
+zero-array fields can populate a homogeneous, initially empty local
+vector. Its elements are pointers to independent frame-owned records.
+The compiler checks all aliases before lowering. Returning the vector,
+passing it to native code as contiguous C structs and receiving foreign
+structs by value remain unsupported.
+
+An indexed child read multiple times in a loop gets its own record and
+retained store columns. An immediate single read can still borrow the
+reusable destination. Only read-only projections and synchronous consumers
+with independent results may use these children. Optional repeated
+children and writable aliases remain unsupported. Coil registers each
+node before field initialization and drains the chain on return or fatal
+allocation failure. Storage grows with the number of constructions until
+the enclosing call finishes, even for children last used inside the loop.
 
 Single-threaded GNU Linux x64 programs may project `list_dir(path).ok()`
 or match the result directly. The adapter closes its cursor before

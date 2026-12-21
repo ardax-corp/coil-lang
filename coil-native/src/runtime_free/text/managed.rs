@@ -392,3 +392,154 @@ pub(super) fn nested(
     out.push(direct(*parent, "rf_record", &words));
     Some((*parent, shape))
 }
+
+// Repeated, fully initialized scalar records have frame lifetime. Every
+// invocation gets independent storage, including its zero-filled views.
+pub(super) fn repeated(
+    fields: &[Field],
+    types: &mut Vec<MirTy>,
+    out: &mut Vec<MirInst>,
+    views: &mut Views,
+    dest: ValueId,
+) -> Option<()> {
+    let mut mask = 0;
+    for (i, field) in fields.iter().enumerate() {
+        match field {
+            Field::Scalar(_) => (),
+            Field::ZeroWords(_) => mask |= 1i64 << i,
+            _ => return None,
+        }
+    }
+    let ptr = views.record(types, out, fields.len(), mask)?;
+    for (i, field) in fields.iter().enumerate() {
+        let index = constant(types, out, i as i64);
+        match *field {
+            Field::Scalar(n) => {
+                let value = constant(types, out, n);
+                out.push(direct(fresh(types), "rf_set_lane", &[ptr, index, value]));
+            }
+            Field::ZeroWords(length) => {
+                let lane = constant(types, out, -1);
+                let slot = fresh(types);
+                out.push(direct(slot, "rf_lane", &[ptr, index, lane]));
+                let n = constant(types, out, i64::try_from(length).ok()?);
+                out.push(direct(
+                    fresh(types),
+                    "coil_bootstrap_rf_zero_words",
+                    &[slot, n],
+                ));
+            }
+            _ => return None,
+        }
+    }
+    out.push(cleanup::copy(dest, ptr));
+    Some(())
+}
+
+// Resolve homogeneous local record vectors before lowering. Include all
+// phi and copy aliases in both directions, including the next iteration.
+// Only an empty literal may seed the component. Calls, returns and stores
+// cannot capture a borrowed pointer to a frame-owned node.
+pub(super) fn record_rows(
+    f: &MirFunc,
+    records: &BTreeMap<ValueId, u32>,
+    failure: &mut std::string::String,
+) -> Option<BTreeMap<ValueId, u32>> {
+    let mut rows = BTreeMap::new();
+    if records.is_empty() {
+        return Some(rows);
+    }
+    let mut links: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
+    let mut roots = BTreeSet::new();
+    let mut pending = Vec::new();
+    for b in &f.blocks {
+        for i in &b.insts {
+            let dest = i.dest();
+            let mut link = |source| {
+                links.entry(source).or_default().push(dest);
+                links.entry(dest).or_default().push(source);
+            };
+            match i {
+                Phi {
+                    args,
+                    ty: MirTy::HeapRef,
+                    ..
+                } => {
+                    for (_, v) in args {
+                        link(*v)
+                    }
+                }
+                GcBarrier { object, .. } => link(*object),
+                Cow {
+                    src, field: None, ..
+                } => link(*src),
+                ArrayPush { array, value, .. } => {
+                    link(*array);
+                    if let Some(key) = records.get(value) {
+                        pending.push((*array, *key));
+                    }
+                }
+                Alloc {
+                    kind: MirAllocKind::Array,
+                    elems,
+                    kinds,
+                    ..
+                } if elems.is_empty()
+                    && *kinds == common::PackedKinds::from(common::WORD_POINTER) =>
+                {
+                    roots.insert(dest);
+                }
+                _ => (),
+            }
+        }
+    }
+    while let Some((v, key)) = pending.pop() {
+        if let Some(old) = rows.insert(v, key) {
+            if old != key {
+                return None;
+            }
+            continue;
+        }
+        pending.extend(links.get(&v).into_iter().flatten().map(|&a| (a, key)));
+    }
+    if f.params.iter().any(|v| rows.contains_key(v)) {
+        return None;
+    }
+    for b in &f.blocks {
+        if b.term.as_ref()?.uses().any(|v| rows.contains_key(&v)) {
+            return None;
+        }
+        for i in &b.insts {
+            if !rows.contains_key(&i.dest()) && !i.operands().iter().any(|v| rows.contains_key(v)) {
+                continue;
+            }
+            match i {
+                Alloc { dest, .. } if roots.contains(dest) => (),
+                ArrayPush {
+                    array,
+                    value,
+                    owned: None,
+                    ..
+                } if rows.contains_key(array) && rows.get(array) == records.get(value) => (),
+                Phi {
+                    ty: MirTy::HeapRef, ..
+                }
+                | GcBarrier { .. }
+                | Cow { field: None, .. }
+                | ClearWord { .. }
+                | ArrayLen { .. } => (),
+                Index { array, dest, .. }
+                    if rows.contains_key(array) && f.ty(*dest) == MirTy::HeapRef => {}
+                ExternCall { sig, .. } => {
+                    *failure = format!(
+                        "{} requires a C-layout record vector for {}",
+                        f.name, sig.symbol
+                    );
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(rows)
+}

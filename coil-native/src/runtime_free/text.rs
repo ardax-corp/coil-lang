@@ -693,6 +693,7 @@ impl<'a> Pool<'a> {
             .map(|b| b.id)
             .collect();
         let mut checked_numbers = BTreeSet::new();
+        let mut repeated_records = BTreeSet::new();
         let mut short_loans = BTreeSet::new();
         let mut scalar_results = BTreeMap::new();
         let mut scalar_projections = BTreeMap::new();
@@ -1013,6 +1014,7 @@ impl<'a> Pool<'a> {
         // Protect temporary inputs as they are evaluated. A later argument
         // can fail before the constructor itself begins.
         let mut ctor_inputs = BTreeSet::new();
+        let mut dynamic_constructors = BTreeMap::new();
         let mut constructors = BTreeMap::new();
         for b in &f.blocks {
             for i in &b.insts {
@@ -1040,12 +1042,18 @@ impl<'a> Pool<'a> {
                     let mut seen = BTreeSet::new();
                     while let Some(next) = pending.pop() {
                         if next == b.id {
-                            self.failure = format!(
-                                "{} block {}: repeated aggregate constructor requires independent field storage",
-                                f.name,
-                                b.id.index()
-                            );
-                            return None;
+                            if !args.is_empty()
+                                || !shape.iter().all(|item| {
+                                    matches!(
+                                        item,
+                                        managed::Field::Scalar(_) | managed::Field::ZeroWords(_)
+                                    )
+                                })
+                            {
+                                return None;
+                            }
+                            dynamic_constructors.insert(*dest, target.0);
+                            break;
                         }
                         if seen.insert(next) {
                             pending.extend(f.blocks[next.index()].term.as_ref()?.successors());
@@ -1056,6 +1064,8 @@ impl<'a> Pool<'a> {
                 }
             }
         }
+        self.failure = format!("{}: unsupported record vector alias or escape", f.name);
+        let record_rows = managed::record_rows(f, &dynamic_constructors, &mut self.failure)?;
         let mut owners = BTreeMap::new();
         let allocation = if params.contains(&Kind::BlockList) {
             if params != [Kind::BlockList, Kind::Word, Kind::Word] {
@@ -1693,6 +1703,15 @@ impl<'a> Pool<'a> {
                             payloads.integer_use(v, b.id)?;
                         }
                     }
+                }
+                // Only read-only projections may observe frame-owned records.
+                // In particular they cannot become writable places or enter
+                // a vector that could outlive this frame.
+                if i.operands().iter().any(|v| repeated_records.contains(v))
+                    && !matches!(i, ProductLoad { .. } | Call { .. })
+                    && !matches!(i,ArrayPush{array,value,..} if record_rows.contains_key(array) && dynamic_constructors.contains_key(value))
+                {
+                    return None;
                 }
                 // Return Result<(int, string), string> in the tagged text
                 // convention plus one scalar lane. The keep must belong to
@@ -2812,6 +2831,19 @@ impl<'a> Pool<'a> {
                             rhs: args[0],
                         });
                     }
+                    ArrayPush{array,value,dest,owned:None} if record_rows.contains_key(array) && arrays.contains(array)=>{
+                        let [GcBarrier{dest:v,object,kind:MirGcKind::Safepoint},tail @ ..]=rest else{return None};
+                        let (key,left)=objects.get_mut(value)?;
+                        if *object!=*dest || uses[dest.index()]!=1 || Some(&*key)!=record_rows.get(array)
+                            || !owned.is_empty() {return None;}
+                        *left=left.checked_sub(1)?;
+                        let slot=views.slot(&mut f.types);
+                        let word=constant(&mut f.types,out,0);
+                        out.push(direct(*v,"coil_bootstrap_rf_append",&[slot,*array,*value,word]));
+                        arrays.insert(*v);
+                        body=tail;
+                        continue;
+                    }
                     ArrayPush {
                         array,
                         dest,
@@ -3198,6 +3230,15 @@ impl<'a> Pool<'a> {
                     }
                     ArrayLen { dest, array } if arrays.contains(array) => {
                         out.push(direct(*dest, "rf_view_length", &[*array]))
+                    }
+                    Index{dest,array,index,..} if let Some(key)=record_rows.get(array) && arrays.contains(array)=>{
+                        let loc=f.op_locs.get(dest).or_else(||f.value_locs.get(dest)).and_then(|l|self.startup.debug.location(*l));
+                        let id=constant(&mut f.types,out,Self::index_message(&mut self.values,&f.name,loc.as_deref())?);
+                        let msg=fresh(&mut f.types);
+                        out.push(direct(msg,"rf_literal",&[id]));
+                        out.push(direct(*dest,"rf_view_word",&[*array,*index,msg]));
+                        objects.insert(*dest,(*key,uses[dest.index()]));
+                        repeated_records.insert(*dest);
                     }
                     Index {
                         dest, array, index, ..
@@ -4256,15 +4297,20 @@ impl<'a> Pool<'a> {
                                     return None;
                                 }
                             }
-                            managed::construct(
-                                self,
-                                &shape,
-                                &mut f.types,
-                                out,
-                                &mut views,
-                                *dest,
-                                args,
-                            )?;
+                            if dynamic_constructors.contains_key(dest) {
+                                managed::repeated(&shape, &mut f.types, out, &mut views, *dest)?;
+                                repeated_records.insert(*dest);
+                            } else {
+                                managed::construct(
+                                    self,
+                                    &shape,
+                                    &mut f.types,
+                                    out,
+                                    &mut views,
+                                    *dest,
+                                    args,
+                                )?;
+                            }
                             for v in consumed.into_iter().rev() {
                                 out.push(direct(fresh(&mut f.types), "rf_unwatch", &[v]));
                             }
@@ -4335,7 +4381,8 @@ impl<'a> Pool<'a> {
                         let passes_record = kinds
                             .iter()
                             .any(|k| matches!(k, Kind::Record(_) | Kind::Exclusive(_)));
-                        let short_loan=args.iter().any(|a|short_loans.remove(a));
+                        let short_loan = args.iter().any(|a| short_loans.remove(a))
+                            || args.iter().any(|v| repeated_records.contains(v));
                         if short_loan && !kinds.iter().all(|kind| matches!(kind,Kind::Record(_)|Kind::Text|Kind::TextLen(_)|Kind::Word)){return None;}
                         let returned = self.function(*target, kinds, facts, bodies)?;
                         if short_loan && !matches!(returned,Kind::Word | Kind::Owned | Kind::TextResult){return None;}
@@ -4378,6 +4425,7 @@ impl<'a> Pool<'a> {
                             local.escape.extend(indexed);
                         }
                         if has_slice
+                            && (may_store || !matches!(returned, Kind::Structured(s) if s.form==structured::Form::Raw))
                             && !matches!(
                                 returned,
                                 Kind::Word
@@ -4770,16 +4818,17 @@ impl<'a> Pool<'a> {
                             }
                         }
                         if let Kind::Indexed{key,optional}=returned {
-                            if backedges.iter().any(|edge| edge.contains(&bid)){
-                                // A reusable destination may only lend the record to
-                                // the very next synchronous call. Its result must
-                                // carry no borrow and no writable arguments can
-                                // preserve a reference across the backedge.
-                                if optional || uses[dest.index()]!=1 ||
-                                    !matches!(rest.first(),Some(Call{args,..}) if args.contains(dest)){return None}
-                                short_loans.insert(*dest);
-                            }
-                            let ptr=snapshot::reserve(self,key,&mut f.types,out,&mut views)?;
+                            let repeated=backedges.iter().any(|edge| edge.contains(&bid));
+                            let ptr=if repeated {
+                                if optional {return None}
+                                if uses[dest.index()]==1 && matches!(rest.first(),Some(Call{args,..}) if args.contains(dest)){
+                                    short_loans.insert(*dest);
+                                    snapshot::reserve(self,key,&mut f.types,out,&mut views)?
+                                }else{
+                                    repeated_records.insert(*dest);
+                                    snapshot::repeated(self,key,&mut f.types,out,&mut views)?
+                                }
+                            }else{snapshot::reserve(self,key,&mut f.types,out,&mut views)?};
                             let Call{args,..}=&mut call else{return None};
                             args.push(ptr);
                             if optional{
@@ -6025,6 +6074,11 @@ pub(super) fn helpers(
                 "coil_bootstrap_rf_assign",
             ],
         ),
+        ("rf_new_record", &["coil_bootstrap_system_alloc", "rf_exit"]),
+        (
+            "rf_clear_records",
+            &["coil_bootstrap_rf_release", "coil_bootstrap_system_free"],
+        ),
         ("rf_assign", &["coil_bootstrap_rf_release"]),
         (
             "rf_append",
@@ -6244,11 +6298,42 @@ fn clone_text(types: &mut Vec<MirTy>, out: &mut Vec<MirInst>, src: ValueId, dest
 // A vector result is copied into caller storage before the frame releases it.
 #[derive(Default)]
 struct Views {
+    records: Option<ValueId>,
     watches: Vec<ValueId>,
     slots: Vec<ValueId>,
     entry: Vec<MirInst>,
 }
 impl Views {
+    fn record(
+        &mut self,
+        types: &mut Vec<MirTy>,
+        out: &mut Vec<MirInst>,
+        width: usize,
+        mask: i64,
+    ) -> Option<ValueId> {
+        if !(1..=common::PACKED_KIND_WORDS).contains(&width) {
+            return None;
+        }
+        let owner = if let Some(owner) = self.records {
+            owner
+        } else {
+            let slot = self.slot(types);
+            let owner = fresh(types);
+            self.entry.push(direct(owner, "rf_mark_records", &[slot]));
+            self.records = Some(owner);
+            owner
+        };
+        let n = constant(types, out, width as i64);
+        let bits = constant(types, out, mask);
+        let record = fresh(types);
+        out.push(direct(
+            record,
+            "coil_bootstrap_rf_new_record",
+            &[owner, n, bits],
+        ));
+        Some(record)
+    }
+
     fn watch_slot(&mut self, types: &mut Vec<MirTy>) -> ValueId {
         let z = constant(types, &mut self.entry, 0);
         let frame = fresh(types);

@@ -241,3 +241,54 @@ fn rf_update_text(int slot, int index, int value, int line, int scratch) -> int 
     coil_bootstrap_rf_assign(scratch, 0, 0);
     return 0;
 }
+
+// A frame owns a chain of independent records. Each node holds its link,
+// byte size, an rf_record header and lanes, then a View per lane. Only
+// lanes selected by the compiler layout point into the inline views.
+// Publish the zeroed node before any fallible field initialization.
+fn rf_new_record(int owner, int width, int mask) -> int {
+    if width <= 0 || width > 16 { return rf_exit(1); }
+    let size = wrapping_add(32, wrapping_add(width << 5, width << 3));
+    let node = coil_bootstrap_system_alloc(size);
+    if node == 0 { return rf_exit(1); }
+    store64(node, load64(owner));
+    store64(wrapping_add(node, 8), size);
+    let record = wrapping_add(node, 16);
+    store64(record, width);
+    store64(wrapping_add(record, 8), 1);
+    let fields = wrapping_add(record, 16);
+    let views = wrapping_add(fields, width << 3);
+    let i = 0;
+    while i < width {
+        let view = wrapping_add(views, i << 5);
+        store64(view, 0);
+        store64(wrapping_add(view, 8), 0);
+        store64(wrapping_add(view, 16), 0);
+        store64(wrapping_add(view, 24), 0);
+        let field = 0;
+        if ((mask >> i) & 1) != 0 { field = view; }
+        store64(wrapping_add(fields, i << 3), field);
+        i = wrapping_add(i, 1);
+    }
+    store64(owner, node);
+    return record;
+}
+
+fn rf_clear_records(int owner) -> int {
+    let node = load64(owner);
+    store64(owner, 0);
+    while node != 0 {
+        let next = load64(node);
+        let size = load64(wrapping_add(node, 8));
+        let width = load64(wrapping_add(node, 16));
+        let views = wrapping_add(wrapping_add(node, 32), width << 3);
+        let i = 0;
+        while i < width {
+            coil_bootstrap_rf_release(load64(wrapping_add(views, i << 5)));
+            i = wrapping_add(i, 1);
+        }
+        coil_bootstrap_system_free(node, size);
+        node = next;
+    }
+    return 0;
+}

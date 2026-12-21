@@ -280,12 +280,21 @@ int64_t rf_commit_block(int64_t ptr) {
     return 0;
 }
 #endif
+// The existing frame stack covers both normal returns and fatal exits.
+// Record chains are private owner slots, never forwarded as vector views.
+extern int64_t coil_bootstrap_rf_clear_records(int64_t);
+static View record_owner;
+int64_t rf_mark_records(int64_t slot) {
+    ((View *)(intptr_t)slot)->place = &record_owner;
+    return slot;
+}
 int64_t rf_close_view(int64_t slot) {
     if ((intptr_t)top != slot) abort();
 #ifdef RF_BLOCKS
     if (top->place == &native_owner) coil_bootstrap_rf_clear_blocks(slot);
 #endif
-    coil_bootstrap_rf_release(top->block);
+    if (top->place == &record_owner) coil_bootstrap_rf_clear_records(slot);
+    else coil_bootstrap_rf_release(top->block);
     top = top->prev;
     return 0;
 }
