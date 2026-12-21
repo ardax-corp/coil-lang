@@ -24,8 +24,7 @@ machine/coil/scheduler/scope_parity.sh ../strict-test/target/debug \
     --root "$PWD/../coil-stdlib/src" --require-strict --json /tmp/scheduler-parity.json
 ```
 
-Until #3490 merges into `codex/runtime-free-aot`, check out its head
-(`claude/project-thread-sjjgbu`) instead. The compiler's matching
+The compiler's matching
 libcoil.a supplies the hosted AOT negative controls. Strict builds point
 COIL_RT_LIB at a missing archive. No Spool source or default compiler
 changes are needed.
