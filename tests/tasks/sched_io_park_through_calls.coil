@@ -1,0 +1,235 @@
+// @needs sockets
+// Scheduler acceptance, ordinary I/O: a task parks in `io::sync::read_to_end`
+// two ordinary (non-`gen`) synchronous calls below its entry. Nothing in the
+// task's code names the scheduler: the read is the suspension point. Each
+// helper's locals stay live across the park, the bytes read flow back up
+// through both helpers, and each helper's `defer` runs exactly once, in order,
+// on completion, when the stream is closed under the parked read, and when
+// the task is cancelled while parked.
+//
+// Events are digits of `EV` (one per event, in order):
+//   1 outer entered   2 inner parks     3 inner resumed
+//   4 inner cleanup   5 outer resumed   6 outer cleanup
+//
+// The parked state is reached by explicit synchronization: the reader sends
+// on `ready` right before the read, and the root's `recv` of it returns only
+// once the reader has suspended (no preemption, so the reader runs on into
+// the read and parks there first). Every case runs under `task::timeout`, so
+// a read that is never woken fails the case instead of hanging it.
+use tests::assert;
+use task::{scope, Scope, TaskError, Channel, timeout};
+use io::close;
+use io::Stream;
+use io::net::tcp::connect;
+use io::net::tcp::listen;
+use io::net::tcp::local_addr;
+use io::net::tcp::shutdown;
+use io::sync::accept_wait;
+use io::sync::read_to_end;
+use io::sync::write_all;
+use string::to_bytes;
+
+static let EV: int = 0;
+
+static let OUTER_CLEAN: int = 0;
+
+static let INNER_CLEAN: int = 0;
+
+fn ev(int d) {
+    EV = EV * 10 + d;
+}
+
+fn events() -> int {
+    return EV;
+}
+
+fn reset() {
+    EV = 0;
+    OUTER_CLEAN = 0;
+    INNER_CLEAN = 0;
+}
+
+fn inner(Stream c, Channel<int> ready, int seed) -> int {
+    let b_local = seed * 5;
+    let b_tag = "in";
+    defer {
+        INNER_CLEAN = INNER_CLEAN + 1;
+        ev(4);
+    }
+    ev(2);
+    let _ = ready.send(EV);
+    let n = match read_to_end(c) {
+        Result::Ok(b) => b.len(),
+        Result::Err(_) => -1,
+    };
+    ev(3);
+    return n * 100 + b_local + b_tag.len();
+}
+
+fn outer(Stream c, Channel<int> ready, int seed) -> int {
+    let a_local = seed * 3;
+    defer {
+        OUTER_CLEAN = OUTER_CLEAN + 1;
+        ev(6);
+    }
+    ev(1);
+    let got = inner(c, ready, seed + 1);
+    ev(5);
+    return got * 1000 + a_local;
+}
+
+// What `outer` returns when the read yields `n` (-1: an error).
+fn expected(int n, int seed) -> int {
+    return (n * 100 + (seed + 1) * 5 + 2) * 1000 + seed * 3;
+}
+
+fn accept_one(Stream listener) -> Stream {
+    return match accept_wait(listener) {
+        Result::Ok(c) => c,
+        Result::Err(_) => panic "accept",
+    };
+}
+
+fn dial(int port) -> Stream {
+    return match connect("127.0.0.1", port) {
+        Result::Ok(c) => c,
+        Result::Err(_) => panic "connect",
+    };
+}
+
+fn ready_value(Channel<int> ready) -> int {
+    return match ready.recv() {
+        Result::Ok(v) => v,
+        Result::Err(_) => -1,
+    };
+}
+
+test("a task parked in a read two calls deep resumes with its locals and the bytes") {
+    reset();
+    let listener = listen("127.0.0.1", 0)?;
+    let port = local_addr(listener)?[1];
+    let ready: Channel<int> = task::channel(1);
+    let r = timeout(
+        5000,
+        fn () use (listener, port, ready) {
+            let got = scope(fn (Scope s) use (listener, port, ready) {
+                let t = s.spawn(
+                    fn () use (listener, ready) => outer(accept_one(listener), ready, 7),
+                );
+                let client = dial(port);
+                let parked = ready_value(ready);
+                // The reader is suspended in `read_to_end`; nothing after it ran.
+                let still = events();
+                match write_all(client, to_bytes("hello")) {
+                    Result::Ok(_) => {},
+                    Result::Err(_) => panic "write",
+                }
+                let _ = shutdown(client, 1);
+                let v = match t.join() {
+                    Result::Ok(n) => n,
+                    Result::Err(_) => -1,
+                };
+                let _ = close(client);
+                [parked, still, v]
+            });
+            match got {
+                Result::Ok(p) => p,
+                Result::Err(_) => [-1, -1, -1],
+            }
+        },
+    );
+    let p = match r {
+        Result::Ok(p) => p,
+        Result::Err(_) => [-2, -2, -2],
+    };
+    assert!(p[0] == 12 && p[1] == 12);
+    assert!(p[2] == expected(5, 7));
+    assert!(EV == 123456);
+    assert!(INNER_CLEAN == 1 && OUTER_CLEAN == 1);
+}
+
+test("a task cancelled while parked in a read runs each cleanup once") {
+    reset();
+    let listener = listen("127.0.0.1", 0)?;
+    let port = local_addr(listener)?[1];
+    let ready: Channel<int> = task::channel(1);
+    let r = timeout(
+        5000,
+        fn () use (listener, port, ready) {
+            let got = scope(fn (Scope s) use (listener, port, ready) {
+                let t = s.spawn(
+                    fn () use (listener, ready) => outer(accept_one(listener), ready, 7),
+                );
+                let client = dial(port);
+                let parked = ready_value(ready);
+                t.cancel();
+                let c = match t.join() {
+                    Result::Err(TaskError::Cancelled) => 1,
+                    default => 0,
+                };
+                // Data that arrives after the cancel wakes nothing.
+                let _ = write_all(client, to_bytes("late"));
+                let _ = close(client);
+                [parked, c]
+            });
+            match got {
+                Result::Ok(p) => p,
+                Result::Err(_) => [-1, -1],
+            }
+        },
+    );
+    let p = match r {
+        Result::Ok(p) => p,
+        Result::Err(_) => [-2, -2],
+    };
+    assert!(p[0] == 12 && p[1] == 1);
+    assert!(EV == 1246);
+    assert!(INNER_CLEAN == 1 && OUTER_CLEAN == 1);
+}
+
+test("closing the stream under a parked read ends the read, cleanup once") {
+    reset();
+    let listener = listen("127.0.0.1", 0)?;
+    let port = local_addr(listener)?[1];
+    let ready: Channel<int> = task::channel(1);
+    let conn: Channel<Stream> = task::channel(1);
+    let r = timeout(
+        5000,
+        fn () use (listener, port, ready, conn) {
+            let got = scope(fn (Scope s) use (listener, port, ready, conn) {
+                let t = s.spawn(fn () use (listener, ready, conn) {
+                    let c = accept_one(listener);
+                    let _ = conn.send(c);
+                    outer(c, ready, 7)
+                });
+                let client = dial(port);
+                let server_side = match conn.recv() {
+                    Result::Ok(c) => c,
+                    Result::Err(_) => panic "no stream",
+                };
+                let parked = ready_value(ready);
+                // Close the reader's own stream while it is parked on it.
+                let _ = close(server_side);
+                let v = match t.join() {
+                    Result::Ok(n) => n,
+                    Result::Err(_) => -100,
+                };
+                let _ = close(client);
+                [parked, v]
+            });
+            match got {
+                Result::Ok(p) => p,
+                Result::Err(_) => [-1, -1],
+            }
+        },
+    );
+    let p = match r {
+        Result::Ok(p) => p,
+        Result::Err(_) => [-2, -2],
+    };
+    assert!(p[0] == 12);
+    // The read reports an error (no bytes), and both helpers return normally.
+    assert!(p[1] == expected(-1, 7));
+    assert!(EV == 123456);
+    assert!(INNER_CLEAN == 1 && OUTER_CLEAN == 1);
+}
