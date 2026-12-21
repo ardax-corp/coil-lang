@@ -1,0 +1,22 @@
+// A defer in helpers whose bodies use checked integer arithmetic. An
+// arithmetic error ends a strict program without unwinding, so the defer
+// runs exactly on the normal exits, as in the hosted build.
+use io::sync::println;
+
+fn inner(int seed) -> int {
+    defer {
+        let _ = println("cleanup inner");
+    }
+    return seed * 5;
+}
+
+fn outer(int seed) -> int {
+    defer {
+        let _ = println("cleanup outer");
+    }
+    return inner(seed + 1) * 1000 + seed * 3;
+}
+
+fn main() {
+    let _ = println("result " + outer(7).show());
+}

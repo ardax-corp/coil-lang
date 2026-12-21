@@ -28,12 +28,30 @@ def discard_error(base, build, deps, case):
     print(f"{case} passed hosted and strict on five environment inputs")
 
 
+def parity(base, build, deps, case, expected):
+    """Hosted and strict builds of one program print the same bytes."""
+    src = base / f"{case}.coil"
+    src.write_bytes(Path(f"tests/runtime_free_{case}.coil.in").read_bytes())
+    outputs = []
+    for strict in (False, True):
+        exe = base / (case + ("_strict" if strict else "_host"))
+        env = dict(os.environ, COIL_RT_LIB=str(base / "missing.a" if strict else build / "libcoil.a"))
+        subprocess.run([build / "coil", "package", "--no-build-cache", "--root", deps / "stdlib/src",
+                        src, "-o", exe, *(["--runtime-free"] if strict else [])], check=True, env=env)
+        if strict:
+            audit(exe, threaded=False)
+        result = subprocess.run([exe], env={}, cwd=base, capture_output=True, timeout=10)
+        outputs.append((result.returncode, result.stdout, result.stderr))
+    assert outputs[0] == outputs[1] == (0, expected, b""), outputs
+    print(f"{case} passed hosted and strict")
+
 
 def main(build, deps):
     with tempfile.TemporaryDirectory() as folder:
         base = Path(folder)
         for case in ("discard_error", "project_ok"):
             discard_error(base, build, deps, case)
+        parity(base, build, deps, "defer_arith", b"cleanup inner\ncleanup outer\nresult 40021\n")
         for name, count in (("loop_error", 4), ("option_forward", 0),
                             ("parse_forward", 4), ("float_text", 8),
                             ("nested_update", 1), ("unit_bridge", 2)):
