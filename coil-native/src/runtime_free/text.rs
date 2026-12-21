@@ -695,6 +695,18 @@ impl<'a> Pool<'a> {
                     .flatten()
             })
             .collect();
+        // A returned loop phi can forward an earlier merge through a
+        // later loop. Its backedge may reference a watched concatenation
+        // defined after the header. Stage all borrowed text phis in this
+        // case and only return a copy from a verified snapshot.
+        let loop_result = helper
+            && self.checked_index
+            && f.ret_ty == Some(MirTy::HeapRef)
+            && f.blocks.iter().any(|b| {
+                matches!(b.term,
+                Some(Terminator::Return {lo:Some(v), hi:None,ref more})
+                if more.is_empty() && carried.iter().any(|(dest,_)| *dest == v))
+            });
         let mut snapshots = BTreeSet::new();
         let slicing = helper
             && self.checked_index
@@ -1649,6 +1661,7 @@ impl<'a> Pool<'a> {
                                 || host(i, "fs_create_dir_all")
                                 || host(i, "fs_list_dir")
                                 || host(i, "fs_rename")
+                                || host(i, "fs_remove_file")
                                 || ["fs_exists", "fs_is_file", "fs_is_dir", "fs_is_symlink"]
                                     .iter()
                                     .any(|name| host(i, name)) => {}
@@ -2020,18 +2033,19 @@ impl<'a> Pool<'a> {
                         ok_views.insert(not_taken,*id);
                         break;
                     }
-                    HostInvoke {dest,dest_hi:None,layout:1,args,..} if host(i,"fs_rename") => {
-                        // POSIX rename consumes neither path. Only a discarded
+                    HostInvoke {dest,dest_hi:None,layout:1,args,..} if host(i,"fs_rename") || host(i,"fs_remove_file") => {
+                        let (arity, symbol) = if host(i, "fs_rename") { (2, "rf_rename") } else { (1, "rf_unlink") };
+                        // Both operations borrow their paths. Only a discarded
                         // result or an immediate status test can omit IoError.
                         if !self.checked_index || matches!(self.abi, crate::CAbi::Win64)
-                            || args.len()!=2 || (uses[dest.index()]!=0 &&
+                            || args.len()!=arity || (uses[dest.index()]!=0 &&
                                 !(uses[dest.index()]==1 &&
                                   matches!((rest,&b.term),
                                     ([Unary{dest:test,src,op:MirUnaryOp::Not}],Some(Terminator::Br{cond,..}))
                                     if src==dest && test==cond))) {return None;}
                         self.metadata=true;
                         f.types[dest.index()]=MirTy::Bool;
-                        out.push(direct(*dest,"rf_rename",args));
+                        out.push(direct(*dest,symbol,args));
                         for v in args {
                             if owned.remove(v) {
                                 out.push(direct(fresh(&mut f.types),"coil_bootstrap_rf_drop",&[*v]));
@@ -4111,6 +4125,9 @@ impl<'a> Pool<'a> {
                                 f.types[dest.index()] = MirTy::I64;
                             }
                             Kind::ExitCode => {}
+                            // The verified writer returns only two scalar lanes. Keep
+                            // the call and argument drops even if neither lane is read.
+                            Kind::IoStatus if uses[dest.index()] == 0 && uses[(*dest_hi)?.index()] == 0 => {}
                             Kind::IoStatus => {
                                 let hi = (*dest_hi)?;
                                 if rest.is_empty()
@@ -4731,7 +4748,7 @@ impl<'a> Pool<'a> {
                     } if args.iter().any(|(_, v)| borrowed.contains(v)) => {
                         check_text.extend(args.iter().map(|(_, v)| *v));
                         borrowed.insert(*dest);
-                        let snapshot = (niche_result || returns_element || slices.contains(dest)) && self.checked_index
+                        let snapshot = (niche_result || returns_element || loop_result || slices.contains(dest)) && self.checked_index
                             && args.iter().any(|(pred, _)| pred.index() >= bid);
                         let raw = if snapshot { fresh(&mut f.types) } else { *dest };
                         out.push(Phi { dest: raw, ty: MirTy::I64, args: args.clone() });
@@ -5067,6 +5084,7 @@ impl<'a> Pool<'a> {
                     Kind::Owned
                 } else if projections.contains(v)
                     || (returns_element && slices.contains(v) && borrowed.contains(v))
+                    || (loop_result && snapshots.contains(v) && borrowed.contains(v))
                 {
                     let source = *v;
                     *v = fresh(&mut f.types);

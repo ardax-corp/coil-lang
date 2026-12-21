@@ -726,8 +726,16 @@ exclusive use. Recursive calls require the same checked signature on the
 backedge and a verified result on completion. Indexed text replacement
 builds a detached copy before publishing it, so failed construction can
 drain the initialized prefix. This costs a copy of the entire row vector
-on each replacement. POSIX rename currently accepts only ignored results
-and immediate success tests. Inspecting the error requires its full payload.
+on each replacement. POSIX rename and file removal currently accept
+only ignored results and immediate success tests. Removal uses unlink so
+empty directories survive. Discarding both verified writer status lanes
+still performs the write. Inspecting an error requires its full payload.
+
+When a function returns a loop-carried text value, each borrowed text
+merge in that loop profile stages a fresh copy before releasing the
+previous iteration. This also covers a result that passes through another
+loop. The returned copy remains valid after the frame closes. It can be
+expensive for long accumulators.
 
 A synchronous native string parameter may borrow a NUL-terminated
 temporary. The caller drops a unique argument after the call. Repeated

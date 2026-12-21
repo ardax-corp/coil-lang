@@ -126,6 +126,7 @@ def check_returned_values(base, build, deps):
         ("forward", 77, ("--root", deps / "toml/src")),
         ("propagate", 87, ("--root", deps / "toml/src")),
         ("order", 0, ()),
+        ("carry", 35, ("--allow-read",)),
         ("readopt", 26, ("--allow-read",)),
         ("sorted", 59, ("--allow-read",)),
         ("decode", 73, ("--root", deps / "toml/src")),
@@ -146,11 +147,14 @@ def gate(base, build, deps):
     check_temporary(base, build, deps)
     check_present(base, build, deps)
     for name, count in [("scanner", 4), ("rows", 15), ("numbers", 0),
-                        ("absent", 0), ("rotate", None), ("rename", None)]:
+                        ("absent", 0), ("rotate", None), ("rename", None), ("remove", None)]:
         src = base / f"{name}.coil"
         src.write_bytes(Path(f"tests/runtime_free_parser/{name}.coil.in").read_bytes())
         if count is not None:
             check_allocations(base, build, deps, src, count)
+        elif name == "remove":
+            check_files(base, build, deps, src, name,
+                        {"from π": b"a", "to 日": b"b", "keep": b"k"}, {"keep": b"k", "out": b"done"})
         elif name == "rotate":
             check_files(base, build, deps, src, name,
                         {"data": b"now", "data.1": b"old", "data.2": b"older"},

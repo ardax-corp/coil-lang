@@ -118,6 +118,11 @@ int64_t rf_mkdir_one(int64_t path) {
 #endif
 #ifdef RF_METADATA
 #include <stdio.h>
+#include <unistd.h>
+// POSIX remove() would also remove empty directories.
+int64_t rf_unlink(int64_t path) {
+    return unlink((const char *)(intptr_t)path) != 0;
+}
 int64_t rf_rename(int64_t from, int64_t to) {
     return rename((const char *)(intptr_t)from, (const char *)(intptr_t)to) != 0;
 }
