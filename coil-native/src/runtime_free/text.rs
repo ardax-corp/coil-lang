@@ -4796,7 +4796,11 @@ impl<'a> Pool<'a> {
                         // cleanup. Pin an indexed source through that copy.
                         let copies_error=shape.is_some_and(|s|s.form==structured::Form::VariantText)
                             && returned==Kind::Tagged && !backedges.iter().any(|edge|edge.contains(&bid));
-                        if !may_store && (copies_error || matches!(returned, Kind::OwnedTagged | Kind::TextResult | Kind::IndependentRows | Kind::ScalarTextResult | Kind::TwoTextResult) || matches!(returned,Kind::Structured(s) if s.form==structured::Form::Integer)) {
+                        // A unary synchronous status call cannot retain the indexed
+                        // row in its result or in another argument. Keep the backing
+                        // view pinned through every partial write and wait.
+                        let sync_borrow = self.sync_output && returned == Kind::IoStatus && args.len() == 1;
+                        if !may_store && (copies_error || sync_borrow || matches!(returned, Kind::OwnedTagged | Kind::TextResult | Kind::IndependentRows | Kind::ScalarTextResult | Kind::TwoTextResult) || matches!(returned,Kind::Structured(s) if s.form==structured::Form::Integer)) {
                             // The verified wide result transfers watched owners,
                             // never the indexed borrow. Pin the prefix across
                             // the call even if a receiver field gets replaced.

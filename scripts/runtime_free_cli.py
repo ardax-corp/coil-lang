@@ -236,8 +236,8 @@ def main():
                            env=dict(os.environ, COIL_RT_LIB=str(base / 'missing.a')))
             audit(trial, threaded=False)
             for app in (normal, trial):
-                for text in ('', 'π🍎', payload):
-                    assert run(app, [text]) == (0, b'', text.encode() + b'\n')
+                for text in ('', 'π🍎', 'a,,π,b', payload):
+                    assert run(app, [text]) == (0, b'', text.replace(',', '\n').encode() + b'\n')
                 for restore in (False, True):
                     reader, writer = os.pipe()
                     os.close(reader)
