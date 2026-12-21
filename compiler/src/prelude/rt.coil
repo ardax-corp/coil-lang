@@ -36,6 +36,8 @@ extern "c" {
     fn abort();
     fn coil_rt_call2(int f, int a, int b) -> int;
     fn __errno_location() -> int;
+    fn clock_gettime(int clock, int ts) -> int;
+    fn nanosleep(int req, int rem) -> int;
     // Compiled in place by the backend: float math on words, and the
     // integer operations a body may not spell because they could trap
     // (the caller rules the trap out).
@@ -163,6 +165,27 @@ const RT_NSTRINGS = 2592;
 // The pairs on the path of a structural `==` (`eq`): a list's buffer,
 // length and capacity.
 const RT_EQ = 2600;
+
+// The task scheduler (`sched_*`; 0 until a task scope opens), where a
+// task's stack starts (`task_main`, its address set by the executable's
+// entry) and the last task condition's id.
+const RT_SCHED = 2624;
+
+const RT_TASK_MAIN = 2632;
+
+const RT_CONDS = 2640;
+
+// The monotonic clock's first reading (`clock_mono_nanos` counts from it),
+// and whether there was one.
+const RT_MONO_ORIGIN = 2648;
+
+const RT_MONO_SET = 2656;
+
+// The program's constant pool (the snapshots `startup_restore` rebuilds)
+// and its length in words, set by the executable's entry.
+const RT_CONSTANTS = 2664;
+
+const RT_NCONSTANTS = 2672;
 
 // A chunk, the unit the region hands to a size class, and the region.
 const CHUNK = 65536;
@@ -5795,6 +5818,30 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     if id == 0 {
         return stream(ctx, RT_STDIN, 0);
     }
+    // `startup_restore(at)`: the snapshot at pool index `at`.
+    if id == 214 {
+        return snap_restore(ctx, a0);
+    }
+    // The scheduler natives and the clock.
+    if id >= 144 && id <= 158 {
+        return task_native(ctx, id, a0, a1);
+    }
+    if id == 121 {
+        return clock_nanos(ctx, 0);
+    }
+    if id == 122 {
+        let rt = state(ctx);
+        let now = clock_nanos(ctx, 1);
+        if load64(wrapping_add(rt, RT_MONO_SET)) == 0 {
+            store64(wrapping_add(rt, RT_MONO_SET), 1);
+            store64(wrapping_add(rt, RT_MONO_ORIGIN), now);
+        }
+        return wrapping_sub(now, load64(wrapping_add(rt, RT_MONO_ORIGIN)));
+    }
+    if id == 123 {
+        // Inside a scope it suspends the task, as `task::sleep` does.
+        return task_native(ctx, 150, a0, 0);
+    }
     // `coro_close(g)`: a loop left generator `g` early.
     if id == 189 {
         let o = coro_of(ctx, a0);
@@ -6561,4 +6608,1536 @@ fn eq_words(int ctx, int a, int b) -> int {
 #[no_alloc]
 fn eq(int ctx, int a, int b) -> int {
     return eq_words(ctx, a, b);
+}
+
+// ---------------------------------------------------------------------
+// Tasks (step 7 of the plan): `task::scope`, `spawn`, `join`, `sleep`,
+// `yield_now`, cancels, shields and conditions, scheduled as
+// `machine::task` and the driver schedule them. A child task runs on a
+// stack of its own; the root task never leaves its stack: where it waits,
+// it runs the other tasks until it is ready again, and a child task that
+// waits switches back to that loop. What a cancel does is the decision of
+// the cancellation state machine (`machine/coil/task_cancel.coil`),
+// spelled out here.
+
+// Where the clock's `timespec` goes in the number scratch.
+const NUM_TS = 3840;
+
+// A task's record, in the C heap: first what `coil_rt_fiber_start` keeps
+// (the scheduler's stack pointer, the task's, the result of `task_main`
+// and the done flag), then its stack, id, state, cancel progress, `shield`
+// depth, whether it ran, what it waits on and that wait's argument, the
+// word its wait returns, whether switching in delivers a cancel, its
+// generator object, its scope's id, its link on the run queue (and
+// whether it is on it), on a wait list (and that list's head, while it is
+// on one), the tasks joining it, its panic message, how it ends once the
+// tasks of its scopes have (that state + 1), its deadline and timer link
+// (and whether it is on the timer list), the running generator and stack
+// limit it waits with, its body's code, the next task of its scope, then
+// its body's words.
+const T_STACK = 32;
+
+const T_ID = 40;
+
+const T_STATE = 48;
+
+const T_CANCEL = 56;
+
+const T_SHIELD = 64;
+
+const T_STARTED = 72;
+
+const T_BLOCK = 80;
+
+const T_ARG = 88;
+
+const T_WAKE = 96;
+
+const T_DELIVER = 104;
+
+const T_CORO = 112;
+
+const T_SCOPE = 120;
+
+const T_NEXT_RUN = 128;
+
+const T_QUEUED = 136;
+
+const T_NEXT_WAIT = 144;
+
+const T_LINKED = 152;
+
+const T_JOINERS = 160;
+
+const T_PANIC = 168;
+
+const T_ENDING = 176;
+
+const T_DEADLINE = 184;
+
+const T_NEXT_TIMER = 192;
+
+const T_TIMER = 200;
+
+const T_GEN = 208;
+
+const T_LIMIT = 216;
+
+const T_CODE = 224;
+
+const T_SIBLING = 232;
+
+const T_WORDS = 240;
+
+const T_BYTES = 368;
+
+// A task's state (`machine::task::TaskState`, as the state machine codes
+// it).
+const TS_READY = 0;
+
+const TS_RUNNING = 1;
+
+const TS_BLOCKED = 2;
+
+const TS_DONE = 3;
+
+const TS_FAILED = 4;
+
+const TS_DROPPED = 5;
+
+const TS_ENDING = 6;
+
+// Cancel progress: none, requested, unwinding.
+const TC_NONE = 0;
+
+const TC_REQUESTED = 1;
+
+const TC_UNWINDING = 2;
+
+// What a blocked task waits on.
+const TB_NONE = 0;
+
+const TB_JOIN = 2;
+
+const TB_SCOPE = 3;
+
+const TB_SLEEP = 4;
+
+const TB_CANCEL = 5;
+
+const TB_COND = 6;
+
+// The status words the scheduler natives return (`task::status_*`).
+const ST_OK = 0;
+
+const ST_PANICKED = 1;
+
+const ST_CANCELLED = 2;
+
+const ST_DEADLOCK = 3;
+
+// A scope's record: the task that opened it, its count of unfinished
+// tasks, whether its body returned, its failure's message (0: none), its
+// first and last task.
+const SC_OWNER = 0;
+
+const SC_UNFINISHED = 8;
+
+const SC_CLOSED = 16;
+
+const SC_FAILED = 24;
+
+const SC_CHILDREN = 32;
+
+const SC_LAST = 40;
+
+const SC_BYTES = 48;
+
+// The scheduler: the running task, the run queue's ends, the tasks by id
+// and the scopes by id (each a buffer, a length and a capacity), the
+// sleeping tasks by deadline, the tasks waiting on a condition, the count
+// of tasks not finished, the root task and the count of open scopes.
+const S_CURRENT = 0;
+
+const S_RUN_HEAD = 8;
+
+const S_RUN_TAIL = 16;
+
+const S_TASKS = 24;
+
+const S_SCOPES = 48;
+
+const S_TIMERS = 72;
+
+const S_CONDS = 80;
+
+const S_LIVE = 88;
+
+const S_ROOT = 96;
+
+const S_OPEN = 104;
+
+const S_BYTES = 112;
+
+// The scheduler, or 0.
+#[no_alloc]
+fn sched(int ctx) -> int {
+    return load64(wrapping_add(state(ctx), RT_SCHED));
+}
+
+// Entry `id` of the table at `s + at`, or 0.
+#[no_alloc]
+fn sched_entry(int s, int at, int id) -> int {
+    if id < 0 || id >= load64(wrapping_add(s, wrapping_add(at, 8))) {
+        return 0;
+    }
+    return load64(wrapping_add(load64(wrapping_add(s, at)), wrapping_mul(id, 8)));
+}
+
+// Append `p` to the table at `s + at`: its index.
+#[no_alloc]
+fn sched_add(int s, int at, int p) -> int {
+    let list = wrapping_add(s, at);
+    let n = load64(wrapping_add(list, 8));
+    list_push(list, p);
+    return n;
+}
+
+// The current task's record.
+#[no_alloc]
+fn sched_current(int s) -> int {
+    return load64(wrapping_add(s, S_CURRENT));
+}
+
+// The monotonic (`which` 1) or wall (0) clock, in nanoseconds.
+#[no_alloc]
+fn clock_nanos(int ctx, int which) -> int {
+    let rt = state(ctx);
+    let ts = wrapping_add(load64(wrapping_add(rt, RT_NUMS)), NUM_TS);
+    let clock = 0;
+    if which != 0 {
+        clock = 1;
+        if load64(wrapping_add(rt, RT_OS)) == 1 {
+            clock = 6;
+        }
+    }
+    let _ = clock_gettime(clock, ts);
+    return wrapping_add(wrapping_mul(load64(ts), 1000000000), load64(wrapping_add(ts, 8)));
+}
+
+// Sleep `ns` nanoseconds (none when not above 0).
+#[no_alloc]
+fn sleep_nanos(int ctx, int ns) -> int {
+    if ns <= 0 {
+        return 0;
+    }
+    let ts = wrapping_add(load64(wrapping_add(state(ctx), RT_NUMS)), NUM_TS);
+    store64(ts, coil_rt_udiv(ns, 1000000000));
+    store64(wrapping_add(ts, 8), coil_rt_urem(ns, 1000000000));
+    let _ = nanosleep(ts, 0);
+    return 0;
+}
+
+// Put task `t` on the run queue (at its front, with `front`), unless it
+// is on it.
+#[no_alloc]
+fn run_push(int s, int t, bool front) -> int {
+    if load64(wrapping_add(t, T_QUEUED)) != 0 {
+        return 0;
+    }
+    store64(wrapping_add(t, T_QUEUED), 1);
+    store64(wrapping_add(t, T_NEXT_RUN), 0);
+    let tail = load64(wrapping_add(s, S_RUN_TAIL));
+    if front {
+        store64(wrapping_add(t, T_NEXT_RUN), load64(wrapping_add(s, S_RUN_HEAD)));
+        store64(wrapping_add(s, S_RUN_HEAD), t);
+        if tail == 0 {
+            store64(wrapping_add(s, S_RUN_TAIL), t);
+        }
+        return 0;
+    }
+    if tail == 0 {
+        store64(wrapping_add(s, S_RUN_HEAD), t);
+    } else {
+        store64(wrapping_add(tail, T_NEXT_RUN), t);
+    }
+    store64(wrapping_add(s, S_RUN_TAIL), t);
+    return 0;
+}
+
+// Take task `t` off the run queue.
+#[no_alloc]
+fn run_unlink(int s, int t) -> int {
+    if load64(wrapping_add(t, T_QUEUED)) == 0 {
+        return 0;
+    }
+    store64(wrapping_add(t, T_QUEUED), 0);
+    let prev = 0;
+    let p = load64(wrapping_add(s, S_RUN_HEAD));
+    while p != 0 && p != t {
+        prev = p;
+        p = load64(wrapping_add(p, T_NEXT_RUN));
+    }
+    if p == 0 {
+        return 0;
+    }
+    let next = load64(wrapping_add(t, T_NEXT_RUN));
+    if prev == 0 {
+        store64(wrapping_add(s, S_RUN_HEAD), next);
+    } else {
+        store64(wrapping_add(prev, T_NEXT_RUN), next);
+    }
+    if load64(wrapping_add(s, S_RUN_TAIL)) == t {
+        store64(wrapping_add(s, S_RUN_TAIL), prev);
+    }
+    return 0;
+}
+
+// The first ready task on the run queue, taken off it (those before it
+// that are not ready come off too), or 0.
+#[no_alloc]
+fn run_pop(int s) -> int {
+    while load64(wrapping_add(s, S_RUN_HEAD)) != 0 {
+        let t = load64(wrapping_add(s, S_RUN_HEAD));
+        let next = load64(wrapping_add(t, T_NEXT_RUN));
+        store64(wrapping_add(s, S_RUN_HEAD), next);
+        if next == 0 {
+            store64(wrapping_add(s, S_RUN_TAIL), 0);
+        }
+        store64(wrapping_add(t, T_QUEUED), 0);
+        if load64(wrapping_add(t, T_STATE)) == TS_READY {
+            return t;
+        }
+    }
+    return 0;
+}
+
+// Task `t` waits on the list whose head is at `head`, last.
+#[no_alloc]
+fn wait_append(int head, int t) -> int {
+    let p = head;
+    while load64(p) != 0 {
+        p = wrapping_add(load64(p), T_NEXT_WAIT);
+    }
+    store64(p, t);
+    store64(wrapping_add(t, T_NEXT_WAIT), 0);
+    store64(wrapping_add(t, T_LINKED), head);
+    return 0;
+}
+
+// Task `t` leaves the wait list it is on, if any.
+#[no_alloc]
+fn wait_unlink(int t) -> int {
+    let p = load64(wrapping_add(t, T_LINKED));
+    if p == 0 {
+        return 0;
+    }
+    store64(wrapping_add(t, T_LINKED), 0);
+    while load64(p) != 0 {
+        if load64(p) == t {
+            store64(p, load64(wrapping_add(t, T_NEXT_WAIT)));
+            return 0;
+        }
+        p = wrapping_add(load64(p), T_NEXT_WAIT);
+    }
+    return 0;
+}
+
+// Task `t` sleeps until `deadline`: on the timer list, after those due
+// no later.
+#[no_alloc]
+fn timer_add(int s, int t, int deadline) -> int {
+    store64(wrapping_add(t, T_DEADLINE), deadline);
+    let p = wrapping_add(s, S_TIMERS);
+    while load64(p) != 0 && load64(wrapping_add(load64(p), T_DEADLINE)) <= deadline {
+        p = wrapping_add(load64(p), T_NEXT_TIMER);
+    }
+    store64(wrapping_add(t, T_NEXT_TIMER), load64(p));
+    store64(p, t);
+    store64(wrapping_add(t, T_TIMER), 1);
+    return 0;
+}
+
+// Task `t` leaves the timer list, if it is on it.
+#[no_alloc]
+fn timer_unlink(int s, int t) -> int {
+    if load64(wrapping_add(t, T_TIMER)) == 0 {
+        return 0;
+    }
+    store64(wrapping_add(t, T_TIMER), 0);
+    let p = wrapping_add(s, S_TIMERS);
+    while load64(p) != 0 {
+        if load64(p) == t {
+            store64(p, load64(wrapping_add(t, T_NEXT_TIMER)));
+            return 0;
+        }
+        p = wrapping_add(load64(p), T_NEXT_TIMER);
+    }
+    return 0;
+}
+
+// Task `t` no longer waits where it did (`Scheduler::drop_wait`).
+#[no_alloc]
+fn drop_wait(int s, int t) -> int {
+    let _ = wait_unlink(t);
+    return timer_unlink(s, t);
+}
+
+// A blocked task `t` is ready to go on, its wait returning `wake`.
+#[no_alloc]
+fn make_ready(int s, int t, int wake) -> int {
+    if load64(wrapping_add(t, T_STATE)) != TS_BLOCKED {
+        return 0;
+    }
+    let _ = drop_wait(s, t);
+    store64(wrapping_add(t, T_STATE), TS_READY);
+    store64(wrapping_add(t, T_BLOCK), TB_NONE);
+    store64(wrapping_add(t, T_WAKE), wake);
+    return run_push(s, t, false);
+}
+
+#[no_alloc]
+fn task_finished(int st) -> bool {
+    return st == TS_DONE || st == TS_FAILED || st == TS_DROPPED;
+}
+
+// The status `join` reports for a task in state `st`.
+#[no_alloc]
+fn status_of(int st) -> int {
+    if st == TS_FAILED {
+        return ST_PANICKED;
+    }
+    if st == TS_DROPPED {
+        return ST_CANCELLED;
+    }
+    return ST_OK;
+}
+
+// Whether switching task `t` in delivers its cancel
+// (`task_cancel::on_switch_in`).
+#[no_alloc]
+fn cancel_due(int t) -> bool {
+    return load64(wrapping_add(t, T_CANCEL)) == TC_REQUESTED &&
+           load64(wrapping_add(t, T_SHIELD)) == 0;
+}
+
+// Whether every task of every scope task `t` opened has finished.
+#[no_alloc]
+fn owned_finished(int s, int t) -> bool {
+    let id = load64(wrapping_add(t, T_ID));
+    let n = load64(wrapping_add(s, wrapping_add(S_SCOPES, 8)));
+    let i = 1;
+    while i < n {
+        let sc = sched_entry(s, S_SCOPES, i);
+        if sc != 0 &&
+           load64(wrapping_add(sc, SC_OWNER)) == id &&
+           load64(wrapping_add(sc, SC_UNFINISHED)) != 0 {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+    return true;
+}
+
+// A stack a task or generator no longer runs on: the spare one, or
+// unmapped.
+#[no_alloc]
+fn stack_free(int ctx, int st) -> int {
+    let rt = state(ctx);
+    if st == 0 {
+        return 0;
+    }
+    if load64(wrapping_add(rt, RT_GEN_STACK)) == 0 {
+        store64(wrapping_add(rt, RT_GEN_STACK), st);
+    } else {
+        let _ = munmap(st, GEN_STACK_BYTES);
+    }
+    return 0;
+}
+
+// Forget task `t`: its generator and panic message lose the owner its
+// record was.
+#[no_alloc]
+fn task_free(int ctx, int s, int t) -> int {
+    let id = load64(wrapping_add(t, T_ID));
+    store64(wrapping_add(load64(wrapping_add(s, S_TASKS)), wrapping_mul(id, 8)), 0);
+    let _ = run_unlink(s, t);
+    let _ = drop_wait(s, t);
+    let _ = stack_free(ctx, load64(wrapping_add(t, T_STACK)));
+    let _ = rc(ctx, load64(wrapping_add(t, T_CORO)), 1);
+    let _ = rc(ctx, load64(wrapping_add(t, T_PANIC)), 1);
+    free(t);
+    return 0;
+}
+
+// Forget scope `id` and its tasks' records.
+#[no_alloc]
+fn scope_remove(int ctx, int s, int id) -> int {
+    let sc = sched_entry(s, S_SCOPES, id);
+    if sc == 0 {
+        return 0;
+    }
+    store64(wrapping_add(load64(wrapping_add(s, S_SCOPES)), wrapping_mul(id, 8)), 0);
+    store64(wrapping_add(s, S_OPEN), wrapping_sub(load64(wrapping_add(s, S_OPEN)), 1));
+    let c = load64(wrapping_add(sc, SC_CHILDREN));
+    while c != 0 {
+        let next = load64(wrapping_add(c, T_SIBLING));
+        let _ = task_free(ctx, s, c);
+        c = next;
+    }
+    let _ = rc(ctx, load64(wrapping_add(sc, SC_FAILED)), 1);
+    free(sc);
+    return 0;
+}
+
+// Forget the scheduler once no scope or task is left.
+#[no_alloc]
+fn sched_drop_idle(int ctx, int s) -> int {
+    let root = load64(wrapping_add(s, S_ROOT));
+    if load64(wrapping_add(s, S_LIVE)) != 0 ||
+       load64(wrapping_add(s, S_OPEN)) != 0 ||
+       sched_current(s) != root {
+        return 0;
+    }
+    free(root);
+    free(load64(wrapping_add(s, S_TASKS)));
+    free(load64(wrapping_add(s, S_SCOPES)));
+    free(s);
+    store64(wrapping_add(state(ctx), RT_SCHED), 0);
+    return 0;
+}
+
+// Wake the owner of scope `id` once its body returned and its every task
+// finished (`Scheduler::check_scope_done`).
+#[no_alloc]
+fn scope_check(int ctx, int s, int id) -> int {
+    let sc = sched_entry(s, S_SCOPES, id);
+    if sc == 0 ||
+       load64(wrapping_add(sc, SC_CLOSED)) == 0 ||
+       load64(wrapping_add(sc, SC_UNFINISHED)) != 0 {
+        return 0;
+    }
+    let owner = sched_entry(s, S_TASKS, load64(wrapping_add(sc, SC_OWNER)));
+    let status = ST_OK;
+    if load64(wrapping_add(sc, SC_FAILED)) != 0 {
+        status = ST_PANICKED;
+    }
+    if owner != 0 &&
+       load64(wrapping_add(owner, T_BLOCK)) == TB_SCOPE &&
+       load64(wrapping_add(owner, T_ARG)) == id {
+        // A failed scope stays for `task_scope_error`.
+        if status == ST_OK {
+            let _ = scope_remove(ctx, s, id);
+        }
+        return make_ready(s, owner, status);
+    }
+    return 0;
+}
+
+// Task `t` finishes as `st`: it forgets the scopes it opened and wakes
+// whoever waits for it (`Scheduler::finalize`, `after_finish`).
+#[no_alloc]
+fn task_finalize(int ctx, int s, int t, int st) -> int {
+    let was = task_finished(load64(wrapping_add(t, T_STATE)));
+    let id = load64(wrapping_add(t, T_ID));
+    let scope = load64(wrapping_add(t, T_SCOPE));
+    store64(wrapping_add(t, T_STATE), st);
+    store64(wrapping_add(t, T_ENDING), 0);
+    store64(wrapping_add(s, S_LIVE), wrapping_sub(load64(wrapping_add(s, S_LIVE)), 1));
+    let sc = sched_entry(s, S_SCOPES, scope);
+    if !was && task_finished(st) && sc != 0 {
+        store64(
+            wrapping_add(sc, SC_UNFINISHED),
+            wrapping_sub(load64(wrapping_add(sc, SC_UNFINISHED)), 1),
+        );
+    }
+    let n = load64(wrapping_add(s, wrapping_add(S_SCOPES, 8)));
+    let i = 1;
+    while i < n {
+        let owned = sched_entry(s, S_SCOPES, i);
+        if owned != 0 && load64(wrapping_add(owned, SC_OWNER)) == id {
+            let _ = scope_remove(ctx, s, i);
+        }
+        i = wrapping_add(i, 1);
+    }
+    // Those joining it.
+    let status = status_of(st);
+    let j = load64(wrapping_add(t, T_JOINERS));
+    store64(wrapping_add(t, T_JOINERS), 0);
+    while j != 0 {
+        let next = load64(wrapping_add(j, T_NEXT_WAIT));
+        store64(wrapping_add(j, T_LINKED), 0);
+        if load64(wrapping_add(j, T_BLOCK)) == TB_JOIN && load64(wrapping_add(j, T_ARG)) == id {
+            let _ = make_ready(s, j, status);
+        }
+        j = next;
+    }
+    let _ = scope_check(ctx, s, scope);
+    // Its scope's owner may wait for its tasks to stop: to unwind a
+    // cancel, or (its frames gone) to finish.
+    sc = sched_entry(s, S_SCOPES, scope);
+    if sc == 0 {
+        return 0;
+    }
+    let owner = sched_entry(s, S_TASKS, load64(wrapping_add(sc, SC_OWNER)));
+    if owner == 0 || !owned_finished(s, owner) {
+        return 0;
+    }
+    let ending = load64(wrapping_add(owner, T_ENDING));
+    if ending != 0 {
+        return task_finalize(ctx, s, owner, wrapping_sub(ending, 1));
+    }
+    if load64(wrapping_add(owner, T_BLOCK)) == TB_CANCEL {
+        return make_ready(s, owner, 0);
+    }
+    return 0;
+}
+
+// What a cancel request does to task `t`
+// (`task_cancel::on_request`): 0 nothing, 1 drop it, 2 mark it, 3 mark
+// it and take it out of its wait.
+#[no_alloc]
+fn cancel_action(int s, int t) -> int {
+    let st = load64(wrapping_add(t, T_STATE));
+    if t == load64(wrapping_add(s, S_ROOT)) ||
+       st >= TS_DONE ||
+       load64(wrapping_add(t, T_CANCEL)) != TC_NONE {
+        return 0;
+    }
+    if load64(wrapping_add(t, T_STARTED)) == 0 {
+        return 1;
+    }
+    if load64(wrapping_add(t, T_SHIELD)) > 0 || t == sched_current(s) || st != TS_BLOCKED {
+        return 2;
+    }
+    return 3;
+}
+
+// Cancel task `t` (`Runtime::task_request_cancel`).
+#[no_alloc]
+fn cancel_request(int ctx, int s, int t) -> int {
+    let action = cancel_action(s, t);
+    if action == 1 {
+        let _ = run_unlink(s, t);
+        return task_finalize(ctx, s, t, TS_DROPPED);
+    }
+    if action >= 2 {
+        store64(wrapping_add(t, T_CANCEL), TC_REQUESTED);
+        if action == 3 {
+            let _ = drop_wait(s, t);
+            store64(wrapping_add(t, T_STATE), TS_READY);
+            store64(wrapping_add(t, T_BLOCK), TB_NONE);
+            store64(wrapping_add(t, T_WAKE), 0);
+            let _ = run_push(s, t, false);
+        }
+    }
+    return 0;
+}
+
+// Cancel the tasks whose ids the list at `ids` holds, then free it.
+#[no_alloc]
+fn cancel_ids(int ctx, int s, int ids) -> int {
+    let n = load64(wrapping_add(ids, 8));
+    let i = 0;
+    while i < n {
+        let t = sched_entry(s, S_TASKS, load64(wrapping_add(load64(ids), wrapping_mul(i, 8))));
+        if t != 0 {
+            let _ = cancel_request(ctx, s, t);
+        }
+        i = wrapping_add(i, 1);
+    }
+    free(load64(ids));
+    free(ids);
+    return 0;
+}
+
+// A new list for `cancel_ids`.
+#[no_alloc]
+fn id_list() -> int {
+    let ids = calloc(1, 24);
+    if ids == 0 {
+        out_of_memory();
+    }
+    return ids;
+}
+
+// Add to `ids` the tasks of every scope task `t` opened (closing those
+// scopes, with `close`).
+#[no_alloc]
+fn owned_ids(int s, int t, int ids, bool close) -> int {
+    let id = load64(wrapping_add(t, T_ID));
+    let n = load64(wrapping_add(s, wrapping_add(S_SCOPES, 8)));
+    let i = 1;
+    while i < n {
+        let sc = sched_entry(s, S_SCOPES, i);
+        if sc != 0 && load64(wrapping_add(sc, SC_OWNER)) == id {
+            if close {
+                store64(wrapping_add(sc, SC_CLOSED), 1);
+            }
+            let c = load64(wrapping_add(sc, SC_CHILDREN));
+            while c != 0 {
+                list_push(ids, load64(wrapping_add(c, T_ID)));
+                c = load64(wrapping_add(c, T_SIBLING));
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    return 0;
+}
+
+// Task `t` stopped running as `st` (`Runtime::task_end`): a panic fails
+// its scope and cancels its siblings; the tasks of the scopes it opened
+// are cancelled, and it finishes once they have.
+#[no_alloc]
+fn task_end(int ctx, int s, int t, int st) -> int {
+    store64(wrapping_add(t, T_STATE), TS_ENDING);
+    store64(wrapping_add(t, T_ENDING), wrapping_add(st, 1));
+    let ids = id_list();
+    let sc = sched_entry(s, S_SCOPES, load64(wrapping_add(t, T_SCOPE)));
+    if st == TS_FAILED && sc != 0 {
+        if load64(wrapping_add(sc, SC_FAILED)) == 0 {
+            store64(
+                wrapping_add(sc, SC_FAILED),
+                string_copy(ctx, load64(wrapping_add(t, T_PANIC))),
+            );
+        }
+        let c = load64(wrapping_add(sc, SC_CHILDREN));
+        while c != 0 {
+            if c != t {
+                list_push(ids, load64(wrapping_add(c, T_ID)));
+            }
+            c = load64(wrapping_add(c, T_SIBLING));
+        }
+    }
+    let _ = owned_ids(s, t, ids, true);
+    let id = load64(wrapping_add(t, T_ID));
+    let _ = cancel_ids(ctx, s, ids);
+    t = sched_entry(s, S_TASKS, id);
+    if t != 0 && load64(wrapping_add(t, T_STATE)) == TS_ENDING && owned_finished(s, t) {
+        return task_finalize(ctx, s, t, st);
+    }
+    return 0;
+}
+
+// Task `t` is about to switch in with a cancel to deliver while the tasks
+// of its scopes still run: cancel them, and block until they have
+// stopped (`Runtime::task_cancel_waits_for_children`). 1 when it blocks.
+#[no_alloc]
+fn cancel_children_first(int ctx, int s, int t) -> int {
+    if !cancel_due(t) || owned_finished(s, t) {
+        return 0;
+    }
+    let ids = id_list();
+    let _ = owned_ids(s, t, ids, false);
+    let _ = cancel_ids(ctx, s, ids);
+    if owned_finished(s, t) {
+        return 0;
+    }
+    store64(wrapping_add(t, T_STATE), TS_BLOCKED);
+    store64(wrapping_add(t, T_BLOCK), TB_CANCEL);
+    return 1;
+}
+
+// A new string of string `m`'s bytes (empty for 0): a message the
+// scheduler keeps, or hands out, is never shared.
+#[no_alloc]
+fn string_copy(int ctx, int m) -> int {
+    if m == 0 || load8(m) != KIND_STRING {
+        return new_string(ctx, 0, 0);
+    }
+    return new_string(ctx, string_bytes(m), string_len(m));
+}
+
+// The message of a task's panic of trap `code`: the trap's text, or the
+// panic's own (`NativePanic::message`).
+#[no_alloc]
+fn task_message(int ctx, int code) -> int {
+    let rt = state(ctx);
+    let t = wrapping_add(load64(wrapping_add(rt, RT_NUMS)), NUM_TEXT);
+    let k = 0;
+    let table = load64(wrapping_add(rt, RT_REPORT));
+    let text = 0;
+    if table != 0 && code >= 0 && code < load64(wrapping_add(table, 64)) {
+        text = load64(wrapping_add(table, wrapping_add(72, wrapping_mul(code, 8))));
+    }
+    if text != 0 {
+        while load8(text) != 0 {
+            k = text_byte(t, k, load8(text));
+            text = wrapping_add(text, 1);
+        }
+        return new_string(ctx, t, k);
+    }
+    return string_copy(ctx, load64(wrapping_add(rt, RT_MESSAGE)));
+}
+
+// Clear the context's panic: its flag, trap, message and trace.
+#[no_alloc]
+fn clear_panic(int ctx) -> int {
+    store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
+    store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
+    store64(wrapping_add(state(ctx), RT_MESSAGE), 0);
+    let trace = load64(wrapping_add(ctx, LAYOUT_CTX_TRACE));
+    if trace != 0 {
+        store32(trace, 0);
+    }
+    return 0;
+}
+
+// Where a task's stack starts (`coil_rt_fiber_start`'s code, on the task's
+// record): run its body, then, if it unwound (a panic, or a cancel, trap
+// 11), its `defer`s. 1 when it unwound; its message (none for a cancel)
+// is in its record.
+#[no_alloc]
+fn task_main(int ctx, int t) -> int {
+    let r = coil_rt_call2(load64(wrapping_add(t, T_CODE)), ctx, wrapping_add(t, T_WORDS));
+    if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == 0 {
+        let _ = rc(ctx, r, 1);
+        return 0;
+    }
+    let code = load64(wrapping_add(ctx, LAYOUT_CTX_TRAP));
+    if code != 11 {
+        store64(wrapping_add(t, T_PANIC), task_message(ctx, code));
+    }
+    let _ = clear_panic(ctx);
+    // The `defer`s this unwind recorded are all the list holds: every
+    // other unwind ran its own before a task could switch.
+    if run_pads_after(ctx, 0) != 0 {
+        if load64(wrapping_add(t, T_PANIC)) == 0 {
+            store64(
+                wrapping_add(t, T_PANIC),
+                task_message(ctx, load64(wrapping_add(ctx, LAYOUT_CTX_TRAP))),
+            );
+        }
+        let _ = clear_panic(ctx);
+    }
+    return 1;
+}
+
+// Run task `t` on its stack (from its body's start the first time) until
+// it waits or its body is done. The running generator and stack check
+// follow it, and the views native code keeps go stale.
+#[no_alloc]
+fn task_run(int ctx, int s, int t) -> int {
+    let rt = state(ctx);
+    let gen = load64(wrapping_add(rt, RT_GEN));
+    let limit = load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT));
+    if load64(wrapping_add(t, T_STACK)) == 0 {
+        let st = gen_stack(ctx);
+        if st == 0 {
+            out_of_memory();
+        }
+        store64(wrapping_add(t, T_STACK), st);
+        // The body owns its generator's words from here on.
+        let o = load64(wrapping_add(t, T_CORO));
+        let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
+        memcpy(
+            wrapping_add(t, T_WORDS),
+            coro_words(o),
+            wrapping_mul(load64(wrapping_add(o, CORO_COUNT)), 8),
+        );
+        store64(wrapping_add(o, CORO_COUNT), 0);
+        store64(wrapping_add(t, T_CODE), load64(wrapping_add(e, ENTRY_CODE)));
+        store64(wrapping_add(rt, RT_GEN), 0);
+        store64(
+            wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT),
+            wrapping_add(st, wrapping_add(GEN_GUARD, GEN_STACK_ROOM)),
+        );
+        coil_rt_fiber_start(
+            t,
+            wrapping_add(st, GEN_STACK_BYTES),
+            load64(wrapping_add(rt, RT_TASK_MAIN)),
+            ctx,
+            t,
+        );
+    } else {
+        store64(wrapping_add(rt, RT_GEN), load64(wrapping_add(t, T_GEN)));
+        store64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT), load64(wrapping_add(t, T_LIMIT)));
+        coil_rt_fiber_switch(t, load64(wrapping_add(t, 8)));
+    }
+    store64(wrapping_add(rt, RT_GEN), gen);
+    store64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT), limit);
+    let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
+    store64(epoch, wrapping_add(load64(epoch), 1));
+    return 0;
+}
+
+// Wait for the earliest timer and wake the sleepers that are due. 0 when
+// nothing could wake a task.
+#[no_alloc]
+fn sched_events(int ctx, int s) -> int {
+    let first = load64(wrapping_add(s, S_TIMERS));
+    if first == 0 {
+        return 0;
+    }
+    let now = clock_nanos(ctx, 1);
+    let due = load64(wrapping_add(first, T_DEADLINE));
+    if due > now {
+        let _ = sleep_nanos(ctx, wrapping_sub(due, now));
+        now = clock_nanos(ctx, 1);
+    }
+    while load64(wrapping_add(s, S_TIMERS)) != 0 &&
+          load64(wrapping_add(load64(wrapping_add(s, S_TIMERS)), T_DEADLINE)) <= now {
+        let t = load64(wrapping_add(s, S_TIMERS));
+        let _ = timer_unlink(s, t);
+        let _ = make_ready(s, t, 0);
+    }
+    return 1;
+}
+
+// The root task waits: run the others until it is ready again; its wake.
+#[no_alloc]
+fn sched_loop(int ctx, int s) -> int {
+    let root = load64(wrapping_add(s, S_ROOT));
+    while true {
+        let t = run_pop(s);
+        if t == 0 {
+            if sched_events(ctx, s) == 0 {
+                // Every task waits on another: the root's wait reports it.
+                let _ = make_ready(s, root, ST_DEADLOCK);
+            }
+        } else if t == root {
+            store64(wrapping_add(s, S_CURRENT), root);
+            store64(wrapping_add(root, T_STATE), TS_RUNNING);
+            return load64(wrapping_add(root, T_WAKE));
+        } else if cancel_children_first(ctx, s, t) == 0 {
+            store64(wrapping_add(s, S_CURRENT), t);
+            store64(wrapping_add(t, T_STATE), TS_RUNNING);
+            store64(wrapping_add(t, T_STARTED), 1);
+            if cancel_due(t) {
+                store64(wrapping_add(t, T_CANCEL), TC_UNWINDING);
+                store64(wrapping_add(t, T_DELIVER), 1);
+            }
+            let _ = task_run(ctx, s, t);
+            store64(wrapping_add(s, S_CURRENT), root);
+            if load64(wrapping_add(t, FIBER_DONE)) != 0 {
+                // Its body returned, or unwound a panic or a cancel.
+                let _ = stack_free(ctx, load64(wrapping_add(t, T_STACK)));
+                store64(wrapping_add(t, T_STACK), 0);
+                let end = TS_DONE;
+                if load64(wrapping_add(t, FIBER_VALUE)) != 0 {
+                    end = TS_FAILED;
+                    if load64(wrapping_add(t, T_PANIC)) == 0 {
+                        if load64(wrapping_add(t, T_CANCEL)) == TC_UNWINDING {
+                            end = TS_DROPPED;
+                        } else {
+                            store64(wrapping_add(t, T_PANIC), new_string(ctx, 0, 0));
+                        }
+                    }
+                }
+                let _ = task_end(ctx, s, t, end);
+            }
+        }
+    }
+    return 0;
+}
+
+// The current task waits on `kind` (`TB_NONE`: it is ready again at
+// once) with argument `arg`: its wake, or 0 with a cancel delivered (it
+// unwinds from here). The root runs the other tasks meanwhile; a child
+// task switches back to the root's loop.
+#[no_alloc]
+fn sched_block(int ctx, int s, int kind, int arg) -> int {
+    let t = sched_current(s);
+    store64(wrapping_add(t, T_WAKE), 0);
+    if cancel_due(t) {
+        // A cancel waits here: switch out and straight back in, which
+        // delivers it.
+        store64(wrapping_add(t, T_STATE), TS_READY);
+        store64(wrapping_add(t, T_BLOCK), TB_NONE);
+        let _ = run_push(s, t, true);
+    } else if kind == TB_NONE {
+        store64(wrapping_add(t, T_STATE), TS_READY);
+        store64(wrapping_add(t, T_BLOCK), TB_NONE);
+        let _ = run_push(s, t, false);
+    } else {
+        store64(wrapping_add(t, T_STATE), TS_BLOCKED);
+        store64(wrapping_add(t, T_BLOCK), kind);
+        store64(wrapping_add(t, T_ARG), arg);
+        if kind == TB_JOIN {
+            let _ = wait_append(wrapping_add(sched_entry(s, S_TASKS, arg), T_JOINERS), t);
+        } else if kind == TB_COND {
+            let _ = wait_append(wrapping_add(s, S_CONDS), t);
+        } else if kind == TB_SLEEP {
+            let _ = timer_add(s, t, arg);
+        }
+    }
+    if t == load64(wrapping_add(s, S_ROOT)) {
+        return sched_loop(ctx, s);
+    }
+    let rt = state(ctx);
+    store64(wrapping_add(t, T_GEN), load64(wrapping_add(rt, RT_GEN)));
+    store64(wrapping_add(t, T_LIMIT), load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT)));
+    coil_rt_fiber_switch(wrapping_add(t, 8), load64(t));
+    let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
+    store64(epoch, wrapping_add(load64(epoch), 1));
+    if load64(wrapping_add(t, T_DELIVER)) != 0 {
+        store64(wrapping_add(t, T_DELIVER), 0);
+        store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
+        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
+        return 0;
+    }
+    return load64(wrapping_add(t, T_WAKE));
+}
+
+// A panic with the text of the up to seven chunks given (`text_chunk`).
+#[no_alloc]
+fn sched_panic(int ctx, int a, int b, int c, int d, int e, int f, int g) -> int {
+    let t = wrapping_add(load64(wrapping_add(state(ctx), RT_NUMS)), NUM_TEXT);
+    let k = text_chunk(t, 0, a);
+    k = text_chunk(t, k, b);
+    k = text_chunk(t, k, c);
+    k = text_chunk(t, k, d);
+    k = text_chunk(t, k, e);
+    k = text_chunk(t, k, f);
+    k = text_chunk(t, k, g);
+    store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 7);
+    store64(wrapping_add(state(ctx), RT_MESSAGE), new_string(ctx, t, k));
+    return bail(ctx);
+}
+
+// "cannot wait for a task inside a native callback"
+#[no_alloc]
+fn sched_cannot_wait(int ctx) -> int {
+    return sched_panic(
+        ctx,
+        9135221197660515,
+        31356011992932727,
+        32476773709062258,
+        28263442165604459,
+        32758222915969125,
+        30506375857927785,
+        461228827244,
+    );
+}
+
+// "task scope is not open"
+#[no_alloc]
+fn scope_not_open(int ctx) -> int {
+    return sched_panic(ctx, 27992605773226356, 9134094607020143, 28552595235958638, 110, 0, 0, 0);
+}
+
+// A new scheduler, with the root task running.
+#[no_alloc]
+fn sched_new(int ctx) -> int {
+    let s = calloc(1, S_BYTES);
+    let root = calloc(1, T_BYTES);
+    if s == 0 || root == 0 {
+        out_of_memory();
+    }
+    store64(wrapping_add(root, T_STATE), TS_RUNNING);
+    let _ = sched_add(s, S_TASKS, root);
+    // Scope ids start at 1.
+    let _ = sched_add(s, S_SCOPES, 0);
+    store64(wrapping_add(s, S_ROOT), root);
+    store64(wrapping_add(s, S_CURRENT), root);
+    store64(wrapping_add(state(ctx), RT_SCHED), s);
+    return s;
+}
+
+// `task_spawn(scope, g)`: generator `g`'s body becomes a task of scope
+// `scope`; its id.
+#[no_alloc]
+fn task_spawn(int ctx, int s, int scope, int g) -> int {
+    let o = coro_of(ctx, g);
+    if o == 0 {
+        return sched_panic(
+            ctx,
+            31651780470464884,
+            31364807113209697,
+            32210618880696436,
+            111524890047855,
+            0,
+            0,
+            0,
+        );
+    }
+    if s == 0 {
+        return sched_panic(
+            ctx,
+            31279381236248691,
+            9118681195050101,
+            9125342555152481,
+            435678045043,
+            0,
+            0,
+            0,
+        );
+    }
+    let sc = sched_entry(s, S_SCOPES, scope);
+    if sc == 0 || load64(wrapping_add(sc, SC_CLOSED)) != 0 {
+        return sched_panic(
+            ctx,
+            31279381236248691,
+            32476773709062254,
+            28552596359946347,
+            29309081800438816,
+            28539397953581921,
+            100,
+            0,
+        );
+    }
+    let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
+    if e == 0 ||
+       load32(wrapping_add(o, CORO_STATE)) != CORO_NEW ||
+       (load32(wrapping_add(e, ENTRY_ARITY)) & 65535) > FN_ENTRY_WORDS ||
+       load64(wrapping_add(o, CORO_COUNT)) < (load32(wrapping_add(e, ENTRY_ARITY)) >> 16) {
+        return bail(ctx);
+    }
+    let t = calloc(1, T_BYTES);
+    if t == 0 {
+        out_of_memory();
+    }
+    store64(wrapping_add(t, T_STATE), TS_READY);
+    store64(wrapping_add(t, T_SCOPE), scope);
+    store64(wrapping_add(t, T_CORO), o);
+    let id = sched_add(s, S_TASKS, t);
+    store64(wrapping_add(t, T_ID), id);
+    let last = load64(wrapping_add(sc, SC_LAST));
+    if last == 0 {
+        store64(wrapping_add(sc, SC_CHILDREN), t);
+    } else {
+        store64(wrapping_add(last, T_SIBLING), t);
+    }
+    store64(wrapping_add(sc, SC_LAST), t);
+    store64(
+        wrapping_add(sc, SC_UNFINISHED),
+        wrapping_add(load64(wrapping_add(sc, SC_UNFINISHED)), 1),
+    );
+    store64(wrapping_add(s, S_LIVE), wrapping_add(load64(wrapping_add(s, S_LIVE)), 1));
+    let _ = run_push(s, t, false);
+    // The record owns its generator until its scope goes.
+    let _ = rc(ctx, o, 0);
+    return id;
+}
+
+// `task_scope_close(id)`: the scope's body returned; wait for its tasks.
+#[no_alloc]
+fn task_scope_close(int ctx, int s, int id) -> int {
+    if s == 0 {
+        return scope_not_open(ctx);
+    }
+    let sc = sched_entry(s, S_SCOPES, id);
+    if sc == 0 {
+        return scope_not_open(ctx);
+    }
+    if load64(wrapping_add(sc, SC_OWNER)) != load64(wrapping_add(sched_current(s), T_ID)) {
+        return sched_panic(
+            ctx,
+            9125342555152481,
+            30716392511595379,
+            28268878286320501,
+            28543820617378080,
+            32686743167792160,
+            28552595235955048,
+            127994863838574,
+        );
+    }
+    store64(wrapping_add(sc, SC_CLOSED), 1);
+    if load64(wrapping_add(sc, SC_UNFINISHED)) == 0 {
+        if load64(wrapping_add(sc, SC_FAILED)) != 0 {
+            // `task_scope_error` reads the message, then forgets the scope.
+            return ST_PANICKED;
+        }
+        let _ = scope_remove(ctx, s, id);
+        let _ = sched_drop_idle(ctx, s);
+        return ST_OK;
+    }
+    if load64(wrapping_add(s, S_LIVE)) == 0 {
+        return sched_cannot_wait(ctx);
+    }
+    return sched_block(ctx, s, TB_SCOPE, id);
+}
+
+// `task_join(id)`: wait for task `id` to finish; its status.
+#[no_alloc]
+fn task_join(int ctx, int s, int id) -> int {
+    if s == 0 {
+        return ST_OK;
+    }
+    let t = sched_entry(s, S_TASKS, id);
+    if t == 0 {
+        return ST_OK;
+    }
+    let st = load64(wrapping_add(t, T_STATE));
+    if task_finished(st) {
+        return status_of(st);
+    }
+    if t == sched_current(s) {
+        return sched_panic(
+            ctx,
+            9125342555152481,
+            9135221197660515,
+            32766685310709610,
+            1718379891,
+            0,
+            0,
+            0,
+        );
+    }
+    if load64(wrapping_add(s, S_LIVE)) == 0 {
+        return sched_cannot_wait(ctx);
+    }
+    return sched_block(ctx, s, TB_JOIN, id);
+}
+
+// The scheduler natives (`HostOp::Task`, ids 144 to 158).
+#[no_alloc]
+fn task_native(int ctx, int id, int a0, int a1) -> int {
+    let s = sched(ctx);
+    if id == 144 {
+        if s == 0 {
+            s = sched_new(ctx);
+        }
+        let sc = calloc(1, SC_BYTES);
+        if sc == 0 {
+            out_of_memory();
+        }
+        store64(wrapping_add(sc, SC_OWNER), load64(wrapping_add(sched_current(s), T_ID)));
+        store64(wrapping_add(s, S_OPEN), wrapping_add(load64(wrapping_add(s, S_OPEN)), 1));
+        return sched_add(s, S_SCOPES, sc);
+    }
+    if id == 145 {
+        return task_scope_close(ctx, s, a0);
+    }
+    if id == 146 {
+        let msg = 0;
+        if s != 0 {
+            let sc = sched_entry(s, S_SCOPES, a0);
+            if sc != 0 {
+                msg = load64(wrapping_add(sc, SC_FAILED));
+                store64(wrapping_add(sc, SC_FAILED), 0);
+            }
+            let _ = scope_remove(ctx, s, a0);
+            let _ = sched_drop_idle(ctx, s);
+        }
+        if msg == 0 {
+            msg = new_string(ctx, 0, 0);
+        }
+        return msg;
+    }
+    if id == 147 {
+        return task_spawn(ctx, s, a0, a1);
+    }
+    if id == 148 {
+        return task_join(ctx, s, a0);
+    }
+    if id == 149 {
+        let msg = 0;
+        if s != 0 && sched_entry(s, S_TASKS, a0) != 0 {
+            msg = load64(wrapping_add(sched_entry(s, S_TASKS, a0), T_PANIC));
+        }
+        return string_copy(ctx, msg);
+    }
+    let live = s != 0 && load64(wrapping_add(s, S_LIVE)) > 0;
+    if id == 150 {
+        if !live {
+            return sleep_nanos(ctx, wrapping_mul(a0, 1000000));
+        }
+        let ms = a0;
+        if ms < 0 {
+            ms = 0;
+        }
+        return sched_block(
+            ctx,
+            s,
+            TB_SLEEP,
+            wrapping_add(clock_nanos(ctx, 1), wrapping_mul(ms, 1000000)),
+        );
+    }
+    if id == 151 {
+        if live && load64(wrapping_add(s, S_RUN_HEAD)) != 0 {
+            let _ = sched_block(ctx, s, TB_NONE, 0);
+        }
+        return 0;
+    }
+    if id == 153 {
+        if s != 0 && sched_entry(s, S_TASKS, a0) != 0 {
+            let _ = cancel_request(ctx, s, sched_entry(s, S_TASKS, a0));
+        }
+        return 0;
+    }
+    if id == 154 {
+        if s != 0 {
+            let t = sched_current(s);
+            store64(wrapping_add(t, T_SHIELD), wrapping_add(load64(wrapping_add(t, T_SHIELD)), 1));
+        }
+        return 0;
+    }
+    if id == 155 {
+        if s == 0 {
+            return 0;
+        }
+        let t = sched_current(s);
+        if load64(wrapping_add(t, T_SHIELD)) > 0 {
+            store64(wrapping_add(t, T_SHIELD), wrapping_sub(load64(wrapping_add(t, T_SHIELD)), 1));
+        }
+        // Leaving the last `shield` delivers a cancel that waited for it.
+        if live && t != load64(wrapping_add(s, S_ROOT)) && cancel_due(t) {
+            let _ = sched_block(ctx, s, TB_NONE, 0);
+        }
+        return 0;
+    }
+    if id == 156 {
+        let at = wrapping_add(state(ctx), RT_CONDS);
+        store64(at, wrapping_add(load64(at), 1));
+        return load64(at);
+    }
+    if id == 157 {
+        if !live {
+            return ST_DEADLOCK;
+        }
+        return sched_block(ctx, s, TB_COND, a0);
+    }
+    if id == 158 {
+        if s == 0 {
+            return 0;
+        }
+        // Wake every task waiting on condition `a0`, first come first.
+        let p = wrapping_add(s, S_CONDS);
+        while load64(p) != 0 {
+            let t = load64(p);
+            if load64(wrapping_add(t, T_ARG)) == a0 {
+                store64(p, load64(wrapping_add(t, T_NEXT_WAIT)));
+                store64(wrapping_add(t, T_LINKED), 0);
+                let _ = make_ready(s, t, ST_OK);
+            } else {
+                p = wrapping_add(t, T_NEXT_WAIT);
+            }
+        }
+        return 0;
+    }
+    return bail(ctx);
+}
+
+// ---------------------------------------------------------------------
+// Snapshots (`common::snapshot`): the values of `const`s computed at
+// compile time, which the startup rebuilds once
+// (`Heap::restore_snapshot`). Their objects live as long as the program.
+
+// `common::SNAPSHOT_MAGIC`.
+const SNAP_MAGIC = 6002807166313908556;
+
+// Where a snapshot's word list at `p` ends: its length, its 2-bit tags
+// (32 a word), then a word per entry.
+#[no_alloc]
+fn snap_list_end(int p) -> int {
+    let n = load64(p);
+    return wrapping_add(
+        p,
+        wrapping_mul(
+            wrapping_add(wrapping_add(1, (wrapping_add(n, 31) >> 5) & 576460752303423487), n),
+            8,
+        ),
+    );
+}
+
+// Entry `i` of the word list at `p`, its references resolved through the
+// snapshot's objects at `objs`.
+#[no_alloc]
+fn snap_word(int ctx, int objs, int p, int i) -> int {
+    let n = load64(p);
+    let tags = wrapping_add(p, 8);
+    let payload = wrapping_add(
+        tags,
+        wrapping_mul((wrapping_add(n, 31) >> 5) & 576460752303423487, 8),
+    );
+    let tag = (load64(wrapping_add(tags, wrapping_mul((i >> 5) & 576460752303423487, 8))) >>
+               wrapping_mul(i & 31, 2)) & 3;
+    let w = load64(wrapping_add(payload, wrapping_mul(i, 8)));
+    if tag == 1 {
+        return load64(wrapping_add(objs, wrapping_mul((w >> 1) & 9223372036854775807, 8))) |
+               (w & 1);
+    }
+    if tag == 2 {
+        let t = (w >> 1) & 4294967295;
+        if t == (LAYOUT_PRODUCT_TAG & 4294967295) {
+            return empty_tuple(ctx) | (w & 1);
+        }
+        return unit_enum(ctx, t) | (w & 1);
+    }
+    return w;
+}
+
+// The resolved words of the list at `p`, in a new buffer of the C heap.
+#[no_alloc]
+fn snap_words(int ctx, int objs, int p) -> int {
+    let n = load64(p);
+    let out = malloc(wrapping_mul(wrapping_add(n, 1), 8));
+    if out == 0 {
+        out_of_memory();
+    }
+    let i = 0;
+    while i < n {
+        store64(wrapping_add(out, wrapping_mul(i, 8)), snap_word(ctx, objs, p, i));
+        i = wrapping_add(i, 1);
+    }
+    return out;
+}
+
+// Where the snapshot object at `p` (its header word) ends.
+#[no_alloc]
+fn snap_next(int p) -> int {
+    let kind = load64(p) & 255;
+    if kind == 0 || kind == 1 {
+        let n = load64(wrapping_add(p, 8));
+        return wrapping_add(
+            p,
+            wrapping_mul(wrapping_add(2, (wrapping_add(n, 7) >> 3) & 2305843009213693951), 8),
+        );
+    }
+    if kind == 4 || kind == 7 {
+        return snap_list_end(wrapping_add(p, 16));
+    }
+    return snap_list_end(wrapping_add(p, 8));
+}
+
+// An object for the snapshot object at `p`: its kind and size, with its
+// words zero (`alloc_snapshot_shell`); a string or byte array whole.
+#[no_alloc]
+fn snap_shell(int ctx, int p) -> int {
+    let h = load64(p);
+    let kind = h & 255;
+    let aux = (h >> 8) & 16777215;
+    let extra = (h >> 32) & 4294967295;
+    let o = 0;
+    if kind == 0 {
+        o = new_string(ctx, wrapping_add(p, 16), load64(wrapping_add(p, 8)));
+    } else if kind == 1 {
+        let n = load64(wrapping_add(p, 8));
+        o = new_array(ctx, 0, 0, WORD_BYTE);
+        if n > 0 {
+            store64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT), copy_bytes(wrapping_add(p, 16), n));
+            store64(wrapping_add(o, LAYOUT_ARRAY_BYTES_LEN_AT), n);
+            store64(wrapping_add(o, LAYOUT_ARRAY_BYTES_CAP_AT), n);
+            store64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT), n);
+        }
+    } else if kind == 2 {
+        o = new_array(ctx, 0, 0, aux & 255);
+    } else if kind == 7 {
+        let n = load64(wrapping_add(p, 16));
+        let zero = calloc(wrapping_add(n, 1), 8);
+        if zero == 0 {
+            out_of_memory();
+        }
+        o = new_lanes(ctx, zero, n, aux & 255, load64(wrapping_add(p, 8)));
+        free(zero);
+    } else if kind == 4 {
+        o = new_object(ctx, LAYOUT_ENUM_CLASS, KIND_ENUM);
+        store32(wrapping_add(o, LAYOUT_ENUM_TAG_AT), extra);
+        store32(wrapping_add(o, LAYOUT_ENUM_TYPE_ID_AT), load64(wrapping_add(p, 8)) & 4294967295);
+    } else if kind == 5 {
+        let n = load64(wrapping_add(p, 8));
+        if n > 4 && n <= 8 {
+            o = new_object(ctx, LAYOUT_WIDE_CLASS, KIND_INSTANCE);
+        } else {
+            o = new_object(ctx, LAYOUT_INSTANCE_CLASS, KIND_INSTANCE);
+        }
+        store32(wrapping_add(o, LAYOUT_INSTANCE_TYPE_ID_AT), extra);
+    } else {
+        return 0;
+    }
+    store32(wrapping_add(o, LAYOUT_HEADER_COUNT), LAYOUT_COUNT_IMMORTAL);
+    return o;
+}
+
+// Fill object `o`, the shell of the snapshot object at `p`, with its
+// words.
+#[no_alloc]
+fn snap_fill(int ctx, int objs, int p, int o) -> int {
+    let h = load64(p);
+    let kind = h & 255;
+    let aux = (h >> 8) & 16777215;
+    if kind == 2 {
+        let list = wrapping_add(p, 8);
+        let n = load64(list);
+        if n > 0 {
+            store64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT), snap_words(ctx, objs, list));
+            store64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT), n);
+            store64(wrapping_add(o, LAYOUT_ARRAY_CAP_AT), wrapping_add(n, 1));
+            store64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(n, 8));
+            store8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT), 1);
+        }
+        return 0;
+    }
+    if kind == 7 {
+        let list = wrapping_add(p, 16);
+        let n = load64(list);
+        let k = aux & 255;
+        let buf = snap_words(ctx, objs, list);
+        let i = 0;
+        while wrapping_mul(i, k) < n {
+            lanes_set(ctx, o, i, wrapping_add(buf, wrapping_mul(wrapping_mul(i, k), 8)));
+            i = wrapping_add(i, 1);
+        }
+        free(buf);
+        return 0;
+    }
+    if kind == 4 || kind == 5 {
+        let list = wrapping_add(p, 8);
+        let kinds = aux;
+        let tail = 0;
+        if kind == 4 {
+            list = wrapping_add(p, 16);
+            kinds = aux | (((load64(wrapping_add(p, 8)) >> 32) & 255) << 24);
+        }
+        let n = load64(list);
+        if kind == 5 && n > 4 && n <= 8 {
+            tail = wrapping_add(o, LAYOUT_WIDE_TAIL_AT);
+        }
+        let buf = snap_words(ctx, objs, list);
+        fill_store(o, buf, n, kinds, tail);
+        free(buf);
+    }
+    return 0;
+}
+
+// `startup_restore(at)`: rebuild the snapshot at pool index `at` and store
+// its roots in their static slots.
+#[no_alloc]
+fn snap_restore(int ctx, int at) -> int {
+    let rt = state(ctx);
+    if at < 0 || at >= load64(wrapping_add(rt, RT_NCONSTANTS)) {
+        return bail(ctx);
+    }
+    let p = wrapping_add(load64(wrapping_add(rt, RT_CONSTANTS)), wrapping_mul(at, 8));
+    if load64(p) != SNAP_MAGIC {
+        return bail(ctx);
+    }
+    let count = load64(wrapping_add(p, 16));
+    let nstatics = load64(wrapping_add(p, 24));
+    let slots = wrapping_add(p, 32);
+    let roots = wrapping_add(slots, wrapping_mul(nstatics, 8));
+    let first = snap_list_end(roots);
+    let objs = malloc(wrapping_mul(wrapping_add(count, 1), 8));
+    if objs == 0 {
+        out_of_memory();
+    }
+    let q = first;
+    let i = 0;
+    while i < count {
+        let o = snap_shell(ctx, q);
+        if o == 0 {
+            free(objs);
+            return bail(ctx);
+        }
+        store64(wrapping_add(objs, wrapping_mul(i, 8)), o);
+        q = snap_next(q);
+        i = wrapping_add(i, 1);
+    }
+    q = first;
+    i = 0;
+    while i < count {
+        let _ = snap_fill(ctx, objs, q, load64(wrapping_add(objs, wrapping_mul(i, 8))));
+        q = snap_next(q);
+        i = wrapping_add(i, 1);
+    }
+    let statics = load64(wrapping_add(ctx, LAYOUT_CTX_STATICS));
+    i = 0;
+    while i < nstatics {
+        let slot = load64(wrapping_add(slots, wrapping_mul(i, 8)));
+        store64(wrapping_add(statics, wrapping_mul(slot, 8)), snap_word(ctx, objs, roots, i));
+        i = wrapping_add(i, 1);
+    }
+    free(objs);
+    return 0;
 }

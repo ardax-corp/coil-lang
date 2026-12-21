@@ -413,6 +413,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         let report = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[0]).copied();
         let init = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[1]).copied();
         let finish = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[2]).copied();
+        let task_main = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[3]).copied();
         let texts = match (&entry.report_debug, report) {
             (Some(debug), Some(_)) if entry.coil_runtime => Some(report_table(&mut module, &sites, debug)?),
             _ => None,
@@ -421,7 +422,19 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             true => Some((string_objects(&mut module, &entry.strings)?, entry.strings.len())),
             false => None,
         };
-        define_entry_points(&mut module, entry, body_ids, start, CoilMain { statics: static_slots(bodies), report: finish.and(report), init, texts, strings, entries: (table_id, count) })?;
+        // The constant pool, whose snapshots `startup_restore` rebuilds.
+        let constants = match entry.coil_runtime && !entry.constants.is_empty() {
+            true => {
+                let mut d = cranelift_module::DataDescription::new();
+                d.define(entry.constants.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>().into_boxed_slice());
+                d.set_align(8);
+                let id = module.declare_data("coil_rt_constants", Linkage::Local, false, false).map_err(|e| e.to_string())?;
+                module.define_data(id, &d).map_err(|e| e.to_string())?;
+                Some((id, entry.constants.len()))
+            }
+            false => None,
+        };
+        define_entry_points(&mut module, entry, body_ids, start, CoilMain { statics: static_slots(bodies), report: report.and(finish), init, task_main, texts, strings, constants, entries: (table_id, count) })?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
         pad_text(&mut product.object);
@@ -512,6 +525,9 @@ pub struct AotEntryPoints {
     /// The program's string table, which an executable on the runtime
     /// written in Coil carries as objects.
     pub strings: Vec<String>,
+    /// The program's constant pool (the snapshots its startup restores),
+    /// which an executable on the runtime written in Coil carries as data.
+    pub constants: Vec<u64>,
 }
 
 /// Define `entry`'s `main` and exports in `module`.
@@ -569,6 +585,9 @@ struct CoilMain {
     report: Option<FuncId>,
     /// `coil_rt::init`, the heap's setup.
     init: Option<FuncId>,
+    /// `coil_rt::task_main`, where a task's stack starts: its address goes
+    /// to the runtime's state (`RT_TASK_MAIN`).
+    task_main: Option<FuncId>,
     /// The program's table of entries (`coil_aot_entries`) and its length.
     entries: (cranelift_module::DataId, usize),
     /// Its table of texts (`coil_rt::report`'s doc).
@@ -576,6 +595,9 @@ struct CoilMain {
     /// The table of the program's string objects ([`string_objects`]) and
     /// its length.
     strings: Option<(cranelift_module::DataId, usize)>,
+    /// The program's constant pool and its length in words
+    /// (`RT_CONSTANTS` in `compiler/src/prelude/rt.coil`).
+    constants: Option<(cranelift_module::DataId, usize)>,
 }
 
 /// The program's `strings` as objects in the object's data
@@ -730,6 +752,8 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     let tg = module.declare_data_in_func(trace_data, &mut ctx.func);
     let sg = module.declare_data_in_func(statics_data, &mut ctx.func);
     let init = coil.init.map(|f| module.declare_func_in_func(f, &mut ctx.func));
+    let task_main = coil.task_main.map(|f| module.declare_func_in_func(f, &mut ctx.func));
+    let constants = coil.constants.map(|(d, n)| (module.declare_data_in_func(d, &mut ctx.func), n));
     let entries = (module.declare_data_in_func(coil.entries.0, &mut ctx.func), coil.entries.1);
     let blocks = [(rt_data, std::mem::offset_of!(NativeCtx, rt)), (heap_data, std::mem::offset_of!(NativeCtx, heap)), (counts_data, std::mem::offset_of!(NativeCtx, alloc_counts)), (bumps_data, std::mem::offset_of!(NativeCtx, alloc_bumps))]
         .map(|(d, at)| (module.declare_data_in_func(d, &mut ctx.func), at));
@@ -772,6 +796,22 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
         b.ins().store(t, table, rt, 88);
         let n = b.ins().iconst(types::I64, entries.1 as i64);
         b.ins().store(t, n, rt, 96);
+        // The report's texts (`RT_REPORT`), which name a task's panic, and
+        // where a task's stack starts (`RT_TASK_MAIN`).
+        if let Some(texts) = texts {
+            let tx = b.ins().symbol_value(types::I64, texts);
+            b.ins().store(t, tx, rt, 152);
+        }
+        if let Some(f) = task_main {
+            let at = b.ins().func_addr(types::I64, f);
+            b.ins().store(t, at, rt, COIL_RT_TASK_MAIN);
+        }
+        if let Some((pool, len)) = constants {
+            let at = b.ins().symbol_value(types::I64, pool);
+            b.ins().store(t, at, rt, COIL_RT_TASK_MAIN + 32);
+            let n = b.ins().iconst(types::I64, len as i64);
+            b.ins().store(t, n, rt, COIL_RT_TASK_MAIN + 40);
+        }
     }
     if let Some(init) = init {
         let params = b.block_params(blk).to_vec();
@@ -874,7 +914,10 @@ fn rt_builtin(symbol: &str) -> bool {
 const COIL_RT_CLASSES: usize = 2304;
 const COIL_RT_MAX_CLASSES: usize = 64;
 /// The bytes of the runtime's state past its size classes (`RT_GEN` on).
-const COIL_RT_TAIL: usize = 64;
+const COIL_RT_TAIL: usize = 128;
+/// Where the runtime's state keeps `coil_rt::task_main`'s address
+/// (`RT_TASK_MAIN`).
+const COIL_RT_TASK_MAIN: i32 = 2632;
 
 /// The slot size of each size class of the runtime written in Coil: the
 /// inline shapes' nursery classes, whose indexes native code bakes in,
@@ -1363,7 +1406,7 @@ fn jit_once(
     };
     let mut export_ids = Vec::new();
     if !exports.is_empty() {
-        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, report_debug: None, strings: Vec::new() };
+        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, report_debug: None, strings: Vec::new(), constants: Vec::new() };
         define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;

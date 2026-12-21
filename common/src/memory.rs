@@ -619,7 +619,7 @@ pub const RUNTIME_ENTRIES: [(&str, &str); 45] = [
 /// The host natives the embedded `coil_rt` module's `host` implements
 /// (`coil_native_host` on the runtime written in Coil): a program that
 /// calls another through the dispatcher is refused before it links.
-pub const RUNTIME_HOST_NATIVES: [&str; 41] = [
+pub const RUNTIME_HOST_NATIVES: [&str; 59] = [
     "stdout",
     "stderr",
     "write",
@@ -661,12 +661,31 @@ pub const RUNTIME_HOST_NATIVES: [&str; 41] = [
     "read",
     "await_readable",
     "coro_close",
+    "task_scope_open",
+    "task_scope_close",
+    "task_scope_error",
+    "task_spawn",
+    "task_join",
+    "task_error",
+    "task_sleep",
+    "task_yield",
+    "task_cancel",
+    "task_shield_enter",
+    "task_shield_exit",
+    "task_cond_new",
+    "task_cond_wait",
+    "task_cond_notify",
+    "clock_wall_nanos",
+    "clock_mono_nanos",
+    "clock_sleep_ms",
+    "startup_restore",
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated
 /// `main` calls (by entry) on the runtime written in Coil: the panic
-/// report and the heap's setup.
-pub const RUNTIME_BODIES: [&str; 3] = ["coil_rt::report", "coil_rt::init", "coil_rt::finish"];
+/// report, the heap's setup, the panic's cleanup and the body a task's
+/// stack starts in (whose address the runtime's state keeps).
+pub const RUNTIME_BODIES: [&str; 4] = ["coil_rt::report", "coil_rt::init", "coil_rt::finish", "coil_rt::task_main"];
 
 /// Whether `name` is a body of the embedded `coil_rt` module: native code
 /// compiles each as a plain C function of its own (an entry's under the
