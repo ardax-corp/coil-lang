@@ -1,5 +1,6 @@
 // Private targets for the opt-in scoped closure conversion.
-use worker::{current, spawn, spawn_owned, context_self, context_read, context_write, CHILDREN, SIBLING, ID, RETURNED, OUTCOME, TICKET, IO_ERROR, READY, CANCELLED, cancel, join, Joined, complete};
+use failure::{cancel_tree, launch_allowed};
+use worker::{STOP, STATUS, VALUE, current, spawn, spawn_owned, context_self, context_read, context_write, CHILDREN, SIBLING, ID, OUTCOME, IO_ERROR, READY, CANCELLED, join, Joined, complete};
 use reactor::{drive_io, retry_after};
 use string::from_bytes;
 use env::exit;
@@ -18,23 +19,6 @@ fn is_root() -> bool {
     return current() == root_id;
 }
 
-// Children are prepended. A lexical region remembers the old list head.
-// Handles cannot escape a region or be passed to another region.
-fn open_region() -> int {
-    return context_read(context_self(), CHILDREN);
-}
-
-fn close_region(int boundary) {
-    let node = open_region();
-    while node != boundary {
-        if node == 0 {
-            exit(81);
-        }
-        let _ = join(context_read(node, ID));
-        node = open_region();
-    }
-}
-
 fn take(int id) -> Result<int, int> {
     return match join(id) {
         Joined::Value(value) => Result::Ok(value),
@@ -47,17 +31,10 @@ fn take(int id) -> Result<int, int> {
 }
 
 fn stop(int id) {
-    let node = open_region();
+    let node = context_read(context_self(), CHILDREN);
     while node != 0 {
         if context_read(node, ID) == id {
-            if context_read(node, RETURNED) == 0 {
-                let generation = context_read(node, TICKET);
-                if generation == 0 {
-                    context_write(node, OUTCOME, CANCELLED);
-                } else {
-                    let _ = cancel(id, generation);
-                }
-            }
+            cancel_tree(node);
             return;
         }
         node = context_read(node, SIBLING);
@@ -65,7 +42,8 @@ fn stop(int id) {
 }
 
 fn stopped() -> bool {
-    return context_read(context_self(), OUTCOME) == CANCELLED;
+    return context_read(context_self(), STOP) != 0 ||
+           context_read(context_self(), OUTCOME) == CANCELLED;
 }
 
 fn pause(int ms) -> bool {
@@ -80,6 +58,9 @@ fn pause(int ms) -> bool {
 }
 
 fn finish_child(int value) {
+    if context_read(context_self(), STATUS) == 2 && context_read(context_self(), VALUE) < 0 {
+        return;
+    }
     if context_read(context_self(), OUTCOME) == IO_ERROR {
         exit(82);
     }
@@ -108,6 +89,9 @@ fn launch(Vec<int> packet) -> int {
     let id = spawn_owned(packet);
     if id == 0 {
         exit(83);
+    }
+    if !launch_allowed() {
+        stop(id);
     }
     return id;
 }

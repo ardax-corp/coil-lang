@@ -155,10 +155,10 @@ fn take_cancel(int id) -> Result<int, int> {
     return match join(id) {
         Joined::Value(n) => Result::Ok(n),
         Joined::Failed(code) => {
-            if code != CANCELLED {
+            if code > 0 && code != CANCELLED {
                 exit(100);
             }
-            Result::Err(CANCELLED)
+            Result::Err(code)
         },
         Joined::JoinError(_) => {
             exit(101);

@@ -17,7 +17,7 @@
 _Static_assert(sizeof(void *) == sizeof(int64_t), "LP64 context ABI required");
 extern void coil_task_entry(void);
 
-enum { CONTEXT_WORDS = 15 };
+enum { CONTEXT_WORDS = 18 };
 
 typedef struct {
     ucontext_t regs;

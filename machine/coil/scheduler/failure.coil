@@ -1,0 +1,160 @@
+// Region storage lives until the owner consumes its last child. A panic
+// message can be matched after that point, so give it a separate lifetime.
+use worker::{context_self, context_new, context_dispose, context_read, context_write, CHILDREN, SIBLING, OWNER, ID, ACTIVE, MEMBER, STOP, OUTCOME, JOINING, RETURNED, TICKET, STATUS, VALUE, COUNT, ARGS, CANCELLED, cancel, join};
+use string::{from_bytes, to_bytes};
+use prelude::num::{wrapping_add, wrapping_sub};
+
+extern "context" {
+    fn abort();
+}
+
+const OUTER = 0;
+
+const BOUNDARY = 1;
+
+const FIRST_ERROR = 2;
+
+static let messages: int = 0;
+
+static let sequence: int = 0;
+
+fn open_region() -> int {
+    let owner = context_self();
+    let region = context_new(0, 0);
+    if region == 0 {
+        abort();
+    }
+    context_write(region, OUTER, context_read(owner, ACTIVE));
+    context_write(region, BOUNDARY, context_read(owner, CHILDREN));
+    context_write(owner, ACTIVE, region);
+    return region;
+}
+
+fn close_region(int region, int value) -> Result<int, int> {
+    let owner = context_self();
+    if context_read(owner, ACTIVE) != region {
+        abort();
+    }
+    let boundary = context_read(region, BOUNDARY);
+    let node = context_read(owner, CHILDREN);
+    while node != boundary {
+        if node == 0 {
+            abort();
+        }
+        let _ = join(context_read(node, ID));
+        node = context_read(owner, CHILDREN);
+    }
+    let error = context_read(region, FIRST_ERROR);
+    context_write(owner, ACTIVE, context_read(region, OUTER));
+    context_dispose(region);
+    if error != 0 {
+        return Result::Err(error);
+    }
+    return Result::Ok(value);
+}
+
+// Walk only this subtree, without recursion or switching stacks. A parent
+// parked in join must finish draining. Its cancellation survives that wake.
+fn cancel_tree(int root) {
+    let node = root;
+    while true {
+        if context_read(node, RETURNED) == 0 && context_read(node, STOP) == 0 {
+            context_write(node, STOP, 1);
+            if context_read(node, JOINING) <= 0 {
+                let _ = cancel(context_read(node, ID), context_read(node, TICKET));
+                context_write(node, OUTCOME, CANCELLED);
+            }
+        }
+        let child = context_read(node, CHILDREN);
+        if child != 0 {
+            node = child;
+        } else {
+            while node != root && context_read(node, SIBLING) == 0 {
+                node = context_read(node, OWNER);
+            }
+            if node == root {
+                return;
+            }
+            node = context_read(node, SIBLING);
+        }
+    }
+}
+
+fn launch_allowed() -> bool {
+    let owner = context_self();
+    let region = context_read(owner, ACTIVE);
+    return context_read(owner, STOP) == 0 && region != 0 && context_read(region, FIRST_ERROR) == 0;
+}
+
+fn remember(string text) -> int {
+    let bytes = to_bytes(text);
+    let n = bytes.len();
+    let record = context_new(0, n);
+    if record == 0 {
+        abort();
+    }
+    let i = 0;
+    while i < n {
+        context_write(record, wrapping_add(ARGS, i), bytes[i] as int);
+        i = wrapping_add(i, 1);
+    }
+    // Negative IDs cannot collide with cancellation or IO errors.
+    sequence = wrapping_sub(sequence, 1);
+    context_write(record, COUNT, n);
+    context_write(record, ID, sequence);
+    context_write(record, SIBLING, messages);
+    messages = record;
+    return sequence;
+}
+
+fn fail(string text) -> int {
+    let ctx = context_self();
+    let region = context_read(ctx, MEMBER);
+    if region == 0 {
+        abort();
+    }
+    let key = context_read(region, FIRST_ERROR);
+    if key == 0 {
+        key = remember(text);
+        context_write(region, FIRST_ERROR, key);
+        let node = context_read(context_read(ctx, OWNER), CHILDREN);
+        while node != 0 {
+            if node != ctx && context_read(node, MEMBER) == region {
+                cancel_tree(node);
+            }
+            node = context_read(node, SIBLING);
+        }
+    }
+    context_write(ctx, STATUS, 2);
+    context_write(ctx, VALUE, key);
+    return 0;
+}
+
+fn message(int key) -> string {
+    let record = messages;
+    while record != 0 && context_read(record, ID) != key {
+        record = context_read(record, SIBLING);
+    }
+    if record == 0 {
+        abort();
+    }
+    let bytes: Vec<byte> = Vec::new();
+    let n = context_read(record, COUNT);
+    let i = 0;
+    while i < n {
+        bytes.push(context_read(record, ARGS + i) as byte);
+        i += 1;
+    }
+    return match from_bytes(bytes) {
+        Result::Ok(text) => text,
+        Result::Err(_) => "",
+    };
+}
+
+fn release_messages() {
+    while messages != 0 {
+        let record = messages;
+        messages = context_read(record, SIBLING);
+        context_dispose(record);
+    }
+}

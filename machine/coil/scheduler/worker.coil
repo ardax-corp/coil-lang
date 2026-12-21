@@ -77,7 +77,14 @@ const VALUE = 13;
 
 const COUNT = 14;
 
-const ARGS = 15;
+// The scope a child belongs to is distinct from an inner scope it opens.
+const MEMBER = 15;
+
+const ACTIVE = 16;
+
+const STOP = 17;
+
+const ARGS = 18;
 
 const TEXT_ERROR = 3;
 
@@ -337,6 +344,7 @@ fn spawn_owned(Vec<int> args) -> int {
     context_write(ctx, ID, next_id);
     context_write(ctx, PARENT, root_ctx);
     context_write(ctx, OWNER, parent);
+    context_write(ctx, MEMBER, context_read(parent, ACTIVE));
     context_write(ctx, SIBLING, context_read(parent, CHILDREN));
     context_write(parent, CHILDREN, ctx);
     enqueue(ctx);
