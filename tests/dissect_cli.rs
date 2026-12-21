@@ -352,11 +352,10 @@ fn dissect_expand_and_opt_stats_show_comptime() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// With the MIR lowering, `Vec::pop` is the `vec_pop` call itself, its
-/// Option in two words: no building the enum again (a `MakeEnum` per pop
-/// made tak_iter 2x slower). The wrapper inlines into its caller.
+/// The scalar result stays in two words. Neither the old Option-returning
+/// host call nor an enum allocation should survive lowering.
 #[test]
-fn dissect_vec_pop_returns_the_native_option_on_mir() {
+fn dissect_vec_pop_and_remove_keep_unboxed_options_on_mir() {
     ensure_coil_dissect();
     let bin = coil_bin();
     let dir = std::env::temp_dir().join(format!("coil_dissect_vec_pop_{}", std::process::id()));
@@ -365,7 +364,17 @@ fn dissect_vec_pop_returns_the_native_option_on_mir() {
     let entry = dir.join("pop.coil");
     std::fs::write(
         &entry,
-        "fn main() {\n    let v: Vec<int> = Vec::new();\n    v.push(1);\n    let _ = v.pop();\n}\n",
+        r#"fn main() {
+    let v: Vec<int> = Vec::new();
+    v.push(1);
+    v.push(2);
+    let x = v.remove(0);
+    let y = v.pop();
+    if x != Some(1) || y != Some(2) {
+        panic "bad vector results";
+    }
+}
+"#,
     )
     .unwrap();
     let out = coil_dissect(&bin, Some(&dir), &entry)
@@ -376,8 +385,9 @@ fn dissect_vec_pop_returns_the_native_option_on_mir() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let body = stdout.split(";; fn main").nth(1).expect("main body");
     let body = body.split(";; fn ").next().unwrap_or(body);
-    assert!(body.contains("host.vec_pop"), "{stdout}");
-    assert!(!body.contains("enum"), "Vec::pop rebuilds the Option: {stdout}");
+    assert!(!body.contains("host.vec_pop"), "{stdout}");
+    assert!(!body.contains("host.vec_remove"), "{stdout}");
+    assert!(!body.contains("alloc.enum"), "scalar vector result was boxed: {stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

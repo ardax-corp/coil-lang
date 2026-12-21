@@ -1,4 +1,4 @@
-// `Vec::insert` and `Vec::remove` move element words (`Vec::from` copies
+// `Vec::insert` and `Vec::remove` move element words. `Vec::from` copies them.
 // Both engines use Coil storage moves for scalar, packed and heap elements.
 use tests::assert;
 use thread::{join, spawn, ThreadError};
