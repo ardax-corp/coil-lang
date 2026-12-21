@@ -1,4 +1,5 @@
 use target;
+use prelude::num::{wrapping_add, wrapping_sub, wrapping_mul};
 
 /// Two double-precision lanes, in tuple order. Native code uses Cranelift
 /// f64x2 arithmetic. Interpreted code evaluates the same Coil expressions.
@@ -116,6 +117,277 @@ fn div(Vec<float> a, Vec<float> b) -> Vec<float> {
     return out;
 }
 
+/// 4 float lanes in tuple order (256 logical bits).
+type F64x4 = (float, float, float, float);
+
+/// 8 float lanes in tuple order (512 logical bits).
+type F64x8 = (float, float, float, float, float, float, float, float);
+
+/// 2 int lanes in tuple order (128 logical bits).
+type I64x2 = (int, int);
+
+/// 4 int lanes in tuple order (256 logical bits).
+type I64x4 = (int, int, int, int);
+
+/// 8 int lanes in tuple order (512 logical bits).
+type I64x8 = (int, int, int, int, int, int, int, int);
+
+/// Add corresponding lanes modulo 2^64.
+#[inline(never)]
+fn iadd2(I64x2 a, I64x2 b) -> I64x2 {
+    let (a0, a1) = a;
+    let (b0, b1) = b;
+    return (wrapping_add(a0, b0), wrapping_add(a1, b1));
+}
+
+/// Subtract corresponding lanes modulo 2^64.
+#[inline(never)]
+fn isub2(I64x2 a, I64x2 b) -> I64x2 {
+    let (a0, a1) = a;
+    let (b0, b1) = b;
+    return (wrapping_sub(a0, b0), wrapping_sub(a1, b1));
+}
+
+/// Multiply corresponding lanes modulo 2^64.
+#[inline(never)]
+fn imul2(I64x2 a, I64x2 b) -> I64x2 {
+    let (a0, a1) = a;
+    let (b0, b1) = b;
+    return (wrapping_mul(a0, b0), wrapping_mul(a1, b1));
+}
+
+/// Bitwise AND on corresponding lanes.
+#[inline(never)]
+fn iand2(I64x2 a, I64x2 b) -> I64x2 {
+    let (a0, a1) = a;
+    let (b0, b1) = b;
+    return (a0 & b0, a1 & b1);
+}
+
+/// Bitwise OR on corresponding lanes.
+#[inline(never)]
+fn ior2(I64x2 a, I64x2 b) -> I64x2 {
+    let (a0, a1) = a;
+    let (b0, b1) = b;
+    return (a0 | b0, a1 | b1);
+}
+
+/// Bitwise XOR on corresponding lanes.
+#[inline(never)]
+fn ixor2(I64x2 a, I64x2 b) -> I64x2 {
+    let (a0, a1) = a;
+    let (b0, b1) = b;
+    return (a0 ^ b0, a1 ^ b1);
+}
+
+/// Broadcast the low 32 bits to four packed lanes in two words.
+/// Each word holds two copies, including the sign bit.
+#[inline(never)]
+fn splat32(int x) -> I64x2 {
+    let n = wrapping_mul(x & 4294967295, 4294967297);
+    return (n, n);
+}
+
+/// Apply add2 to each consecutive lane pair.
+fn add4(F64x4 a, F64x4 b) -> F64x4 {
+    let (a0, a1, a2, a3) = a;
+    let (b0, b1, b2, b3) = b;
+    let (r0, r1) = add2((a0, a1), (b0, b1));
+    let (r2, r3) = add2((a2, a3), (b2, b3));
+    return (r0, r1, r2, r3);
+}
+
+/// Apply sub2 to each consecutive lane pair.
+fn sub4(F64x4 a, F64x4 b) -> F64x4 {
+    let (a0, a1, a2, a3) = a;
+    let (b0, b1, b2, b3) = b;
+    let (r0, r1) = sub2((a0, a1), (b0, b1));
+    let (r2, r3) = sub2((a2, a3), (b2, b3));
+    return (r0, r1, r2, r3);
+}
+
+/// Apply mul2 to each consecutive lane pair.
+fn mul4(F64x4 a, F64x4 b) -> F64x4 {
+    let (a0, a1, a2, a3) = a;
+    let (b0, b1, b2, b3) = b;
+    let (r0, r1) = mul2((a0, a1), (b0, b1));
+    let (r2, r3) = mul2((a2, a3), (b2, b3));
+    return (r0, r1, r2, r3);
+}
+
+/// Apply div2 to each consecutive lane pair.
+fn div4(F64x4 a, F64x4 b) -> F64x4 {
+    let (a0, a1, a2, a3) = a;
+    let (b0, b1, b2, b3) = b;
+    let (r0, r1) = div2((a0, a1), (b0, b1));
+    let (r2, r3) = div2((a2, a3), (b2, b3));
+    return (r0, r1, r2, r3);
+}
+
+/// Apply add2 to each consecutive lane pair.
+fn add8(F64x8 a, F64x8 b) -> F64x8 {
+    let (a0, a1, a2, a3, a4, a5, a6, a7) = a;
+    let (b0, b1, b2, b3, b4, b5, b6, b7) = b;
+    let (r0, r1) = add2((a0, a1), (b0, b1));
+    let (r2, r3) = add2((a2, a3), (b2, b3));
+    let (r4, r5) = add2((a4, a5), (b4, b5));
+    let (r6, r7) = add2((a6, a7), (b6, b7));
+    return (r0, r1, r2, r3, r4, r5, r6, r7);
+}
+
+/// Apply sub2 to each consecutive lane pair.
+fn sub8(F64x8 a, F64x8 b) -> F64x8 {
+    let (a0, a1, a2, a3, a4, a5, a6, a7) = a;
+    let (b0, b1, b2, b3, b4, b5, b6, b7) = b;
+    let (r0, r1) = sub2((a0, a1), (b0, b1));
+    let (r2, r3) = sub2((a2, a3), (b2, b3));
+    let (r4, r5) = sub2((a4, a5), (b4, b5));
+    let (r6, r7) = sub2((a6, a7), (b6, b7));
+    return (r0, r1, r2, r3, r4, r5, r6, r7);
+}
+
+/// Apply mul2 to each consecutive lane pair.
+fn mul8(F64x8 a, F64x8 b) -> F64x8 {
+    let (a0, a1, a2, a3, a4, a5, a6, a7) = a;
+    let (b0, b1, b2, b3, b4, b5, b6, b7) = b;
+    let (r0, r1) = mul2((a0, a1), (b0, b1));
+    let (r2, r3) = mul2((a2, a3), (b2, b3));
+    let (r4, r5) = mul2((a4, a5), (b4, b5));
+    let (r6, r7) = mul2((a6, a7), (b6, b7));
+    return (r0, r1, r2, r3, r4, r5, r6, r7);
+}
+
+/// Apply div2 to each consecutive lane pair.
+fn div8(F64x8 a, F64x8 b) -> F64x8 {
+    let (a0, a1, a2, a3, a4, a5, a6, a7) = a;
+    let (b0, b1, b2, b3, b4, b5, b6, b7) = b;
+    let (r0, r1) = div2((a0, a1), (b0, b1));
+    let (r2, r3) = div2((a2, a3), (b2, b3));
+    let (r4, r5) = div2((a4, a5), (b4, b5));
+    let (r6, r7) = div2((a6, a7), (b6, b7));
+    return (r0, r1, r2, r3, r4, r5, r6, r7);
+}
+
+/// Apply iadd2 to each consecutive lane pair.
+fn iadd4(I64x4 a, I64x4 b) -> I64x4 {
+    let (a0, a1, a2, a3) = a;
+    let (b0, b1, b2, b3) = b;
+    let (r0, r1) = iadd2((a0, a1), (b0, b1));
+    let (r2, r3) = iadd2((a2, a3), (b2, b3));
+    return (r0, r1, r2, r3);
+}
+
+/// Apply isub2 to each consecutive lane pair.
+fn isub4(I64x4 a, I64x4 b) -> I64x4 {
+    let (a0, a1, a2, a3) = a;
+    let (b0, b1, b2, b3) = b;
+    let (r0, r1) = isub2((a0, a1), (b0, b1));
+    let (r2, r3) = isub2((a2, a3), (b2, b3));
+    return (r0, r1, r2, r3);
+}
+
+/// Apply imul2 to each consecutive lane pair.
+fn imul4(I64x4 a, I64x4 b) -> I64x4 {
+    let (a0, a1, a2, a3) = a;
+    let (b0, b1, b2, b3) = b;
+    let (r0, r1) = imul2((a0, a1), (b0, b1));
+    let (r2, r3) = imul2((a2, a3), (b2, b3));
+    return (r0, r1, r2, r3);
+}
+
+/// Apply iand2 to each consecutive lane pair.
+fn iand4(I64x4 a, I64x4 b) -> I64x4 {
+    let (a0, a1, a2, a3) = a;
+    let (b0, b1, b2, b3) = b;
+    let (r0, r1) = iand2((a0, a1), (b0, b1));
+    let (r2, r3) = iand2((a2, a3), (b2, b3));
+    return (r0, r1, r2, r3);
+}
+
+/// Apply ior2 to each consecutive lane pair.
+fn ior4(I64x4 a, I64x4 b) -> I64x4 {
+    let (a0, a1, a2, a3) = a;
+    let (b0, b1, b2, b3) = b;
+    let (r0, r1) = ior2((a0, a1), (b0, b1));
+    let (r2, r3) = ior2((a2, a3), (b2, b3));
+    return (r0, r1, r2, r3);
+}
+
+/// Apply ixor2 to each consecutive lane pair.
+fn ixor4(I64x4 a, I64x4 b) -> I64x4 {
+    let (a0, a1, a2, a3) = a;
+    let (b0, b1, b2, b3) = b;
+    let (r0, r1) = ixor2((a0, a1), (b0, b1));
+    let (r2, r3) = ixor2((a2, a3), (b2, b3));
+    return (r0, r1, r2, r3);
+}
+
+/// Apply iadd2 to each consecutive lane pair.
+fn iadd8(I64x8 a, I64x8 b) -> I64x8 {
+    let (a0, a1, a2, a3, a4, a5, a6, a7) = a;
+    let (b0, b1, b2, b3, b4, b5, b6, b7) = b;
+    let (r0, r1) = iadd2((a0, a1), (b0, b1));
+    let (r2, r3) = iadd2((a2, a3), (b2, b3));
+    let (r4, r5) = iadd2((a4, a5), (b4, b5));
+    let (r6, r7) = iadd2((a6, a7), (b6, b7));
+    return (r0, r1, r2, r3, r4, r5, r6, r7);
+}
+
+/// Apply isub2 to each consecutive lane pair.
+fn isub8(I64x8 a, I64x8 b) -> I64x8 {
+    let (a0, a1, a2, a3, a4, a5, a6, a7) = a;
+    let (b0, b1, b2, b3, b4, b5, b6, b7) = b;
+    let (r0, r1) = isub2((a0, a1), (b0, b1));
+    let (r2, r3) = isub2((a2, a3), (b2, b3));
+    let (r4, r5) = isub2((a4, a5), (b4, b5));
+    let (r6, r7) = isub2((a6, a7), (b6, b7));
+    return (r0, r1, r2, r3, r4, r5, r6, r7);
+}
+
+/// Apply imul2 to each consecutive lane pair.
+fn imul8(I64x8 a, I64x8 b) -> I64x8 {
+    let (a0, a1, a2, a3, a4, a5, a6, a7) = a;
+    let (b0, b1, b2, b3, b4, b5, b6, b7) = b;
+    let (r0, r1) = imul2((a0, a1), (b0, b1));
+    let (r2, r3) = imul2((a2, a3), (b2, b3));
+    let (r4, r5) = imul2((a4, a5), (b4, b5));
+    let (r6, r7) = imul2((a6, a7), (b6, b7));
+    return (r0, r1, r2, r3, r4, r5, r6, r7);
+}
+
+/// Apply iand2 to each consecutive lane pair.
+fn iand8(I64x8 a, I64x8 b) -> I64x8 {
+    let (a0, a1, a2, a3, a4, a5, a6, a7) = a;
+    let (b0, b1, b2, b3, b4, b5, b6, b7) = b;
+    let (r0, r1) = iand2((a0, a1), (b0, b1));
+    let (r2, r3) = iand2((a2, a3), (b2, b3));
+    let (r4, r5) = iand2((a4, a5), (b4, b5));
+    let (r6, r7) = iand2((a6, a7), (b6, b7));
+    return (r0, r1, r2, r3, r4, r5, r6, r7);
+}
+
+/// Apply ior2 to each consecutive lane pair.
+fn ior8(I64x8 a, I64x8 b) -> I64x8 {
+    let (a0, a1, a2, a3, a4, a5, a6, a7) = a;
+    let (b0, b1, b2, b3, b4, b5, b6, b7) = b;
+    let (r0, r1) = ior2((a0, a1), (b0, b1));
+    let (r2, r3) = ior2((a2, a3), (b2, b3));
+    let (r4, r5) = ior2((a4, a5), (b4, b5));
+    let (r6, r7) = ior2((a6, a7), (b6, b7));
+    return (r0, r1, r2, r3, r4, r5, r6, r7);
+}
+
+/// Apply ixor2 to each consecutive lane pair.
+fn ixor8(I64x8 a, I64x8 b) -> I64x8 {
+    let (a0, a1, a2, a3, a4, a5, a6, a7) = a;
+    let (b0, b1, b2, b3, b4, b5, b6, b7) = b;
+    let (r0, r1) = ixor2((a0, a1), (b0, b1));
+    let (r2, r3) = ixor2((a2, a3), (b2, b3));
+    let (r4, r5) = ixor2((a4, a5), (b4, b5));
+    let (r6, r7) = ixor2((a6, a7), (b6, b7));
+    return (r0, r1, r2, r3, r4, r5, r6, r7);
+}
+
 comptime if target::arch() == "x86_64" {
     /// SSE2 packed doubles on x86_64. Equivalent to add2.
     fn mm_add_pd(F64x2 a, F64x2 b) -> F64x2 {
@@ -135,6 +407,141 @@ comptime if target::arch() == "x86_64" {
     /// SSE2 packed doubles on x86_64. Equivalent to div2.
     fn mm_div_pd(F64x2 a, F64x2 b) -> F64x2 {
         return div2(a, b);
+    }
+
+    /// 128-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm_add_epi64(I64x2 a, I64x2 b) -> I64x2 {
+        return iadd2(a, b);
+    }
+
+    /// 128-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm_sub_epi64(I64x2 a, I64x2 b) -> I64x2 {
+        return isub2(a, b);
+    }
+
+    /// 128-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm_mullo_epi64(I64x2 a, I64x2 b) -> I64x2 {
+        return imul2(a, b);
+    }
+
+    /// 128-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm_and_si128(I64x2 a, I64x2 b) -> I64x2 {
+        return iand2(a, b);
+    }
+
+    /// 128-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm_or_si128(I64x2 a, I64x2 b) -> I64x2 {
+        return ior2(a, b);
+    }
+
+    /// 128-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm_xor_si128(I64x2 a, I64x2 b) -> I64x2 {
+        return ixor2(a, b);
+    }
+
+    /// 256-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm256_add_pd(F64x4 a, F64x4 b) -> F64x4 {
+        return add4(a, b);
+    }
+
+    /// 256-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm256_sub_pd(F64x4 a, F64x4 b) -> F64x4 {
+        return sub4(a, b);
+    }
+
+    /// 256-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm256_mul_pd(F64x4 a, F64x4 b) -> F64x4 {
+        return mul4(a, b);
+    }
+
+    /// 256-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm256_div_pd(F64x4 a, F64x4 b) -> F64x4 {
+        return div4(a, b);
+    }
+
+    /// 256-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm256_add_epi64(I64x4 a, I64x4 b) -> I64x4 {
+        return iadd4(a, b);
+    }
+
+    /// 256-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm256_sub_epi64(I64x4 a, I64x4 b) -> I64x4 {
+        return isub4(a, b);
+    }
+
+    /// 256-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm256_mullo_epi64(I64x4 a, I64x4 b) -> I64x4 {
+        return imul4(a, b);
+    }
+
+    /// 256-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm256_and_si256(I64x4 a, I64x4 b) -> I64x4 {
+        return iand4(a, b);
+    }
+
+    /// 256-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm256_or_si256(I64x4 a, I64x4 b) -> I64x4 {
+        return ior4(a, b);
+    }
+
+    /// 256-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm256_xor_si256(I64x4 a, I64x4 b) -> I64x4 {
+        return ixor4(a, b);
+    }
+
+    /// 512-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm512_add_pd(F64x8 a, F64x8 b) -> F64x8 {
+        return add8(a, b);
+    }
+
+    /// 512-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm512_sub_pd(F64x8 a, F64x8 b) -> F64x8 {
+        return sub8(a, b);
+    }
+
+    /// 512-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm512_mul_pd(F64x8 a, F64x8 b) -> F64x8 {
+        return mul8(a, b);
+    }
+
+    /// 512-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm512_div_pd(F64x8 a, F64x8 b) -> F64x8 {
+        return div8(a, b);
+    }
+
+    /// 512-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm512_add_epi64(I64x8 a, I64x8 b) -> I64x8 {
+        return iadd8(a, b);
+    }
+
+    /// 512-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm512_sub_epi64(I64x8 a, I64x8 b) -> I64x8 {
+        return isub8(a, b);
+    }
+
+    /// 512-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm512_mullo_epi64(I64x8 a, I64x8 b) -> I64x8 {
+        return imul8(a, b);
+    }
+
+    /// 512-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm512_and_si512(I64x8 a, I64x8 b) -> I64x8 {
+        return iand8(a, b);
+    }
+
+    /// 512-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm512_or_si512(I64x8 a, I64x8 b) -> I64x8 {
+        return ior8(a, b);
+    }
+
+    /// 512-bit x86 lane semantics, lowered in 128-bit groups.
+    fn mm512_xor_si512(I64x8 a, I64x8 b) -> I64x8 {
+        return ixor8(a, b);
+    }
+
+    /// Broadcast the low 32 bits to four packed lanes.
+    fn mm_set1_epi32(int x) -> I64x2 {
+        return splat32(x);
     }
 }
 
@@ -157,5 +564,30 @@ comptime if target::arch() == "aarch64" {
     /// NEON packed doubles on aarch64. Equivalent to div2.
     fn vdivq_f64(F64x2 a, F64x2 b) -> F64x2 {
         return div2(a, b);
+    }
+
+    /// NEON integer lanes. Equivalent to iadd2.
+    fn vaddq_s64(I64x2 a, I64x2 b) -> I64x2 {
+        return iadd2(a, b);
+    }
+
+    /// NEON integer lanes. Equivalent to isub2.
+    fn vsubq_s64(I64x2 a, I64x2 b) -> I64x2 {
+        return isub2(a, b);
+    }
+
+    /// NEON integer lanes. Equivalent to iand2.
+    fn vandq_s64(I64x2 a, I64x2 b) -> I64x2 {
+        return iand2(a, b);
+    }
+
+    /// NEON integer lanes. Equivalent to ior2.
+    fn vorrq_s64(I64x2 a, I64x2 b) -> I64x2 {
+        return ior2(a, b);
+    }
+
+    /// NEON integer lanes. Equivalent to ixor2.
+    fn veorq_s64(I64x2 a, I64x2 b) -> I64x2 {
+        return ixor2(a, b);
     }
 }
