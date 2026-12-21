@@ -560,7 +560,7 @@ pub const WASM_ABI: [u32; WASM_ABI_HEAD + WASM_LAYOUT_LEN] = {
 /// What wasm code reads in place of the runtime's objects, probed from
 /// real objects as native code's offsets are ([`array_slots`],
 /// [`product_slots`]): an array's kind byte and kind, its storage's
-/// discriminant byte and word storage's, that `RawBuf`'s pointer, length and
+/// discriminant byte and word storage's, the vector descriptor's pointer, length and
 /// capacity, its `may_hold_refs` byte; a product's kind byte, an
 /// instance's and an enum's kind, an enum's tag, the storage's
 /// discriminant byte, inline storage's discriminant, length byte and
@@ -603,7 +603,7 @@ pub const WASM_LAYOUT_LEN: usize = 19;
 /// from the runner); the runner checks them against its own probe before
 /// it runs compiled code, and names the probed values when they differ:
 /// a change to an array's or a product's layout updates them.
-pub const WASM32_LAYOUT: [u32; WASM_LAYOUT_LEN] = [0, 6, 8, 0, 12, 20, 16, 38, 0, 2, 3, 8, 16, 0, 17, 24, 1, 20, 24];
+pub const WASM32_LAYOUT: [u32; WASM_LAYOUT_LEN] = [0, 6, 8, 0, 12, 16, 20, 38, 0, 2, 3, 8, 16, 0, 17, 24, 1, 20, 24];
 
 /// [`WASM_ABI`]'s first word: bumped when compiled wasm code and the
 /// runtime stop agreeing on anything it does not list.
@@ -2877,11 +2877,11 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
         if !n.is_multiple_of(k) {
             return unsafe { bail(ctx) };
         }
-        let mut elements = crate::memory::rawbuf::with_capacity(n);
+        let mut elements = crate::memory::Vector::with_capacity(n);
         if n != 0 {
             // SAFETY: the caller supplies n initialized words.
-            let src = unsafe { std::slice::from_raw_parts(words, n) };
-            elements.extend(src.iter().copied().map(common::Value::from));
+            let src = unsafe { std::slice::from_raw_parts(words.cast::<common::Value>(), n) };
+            elements.extend_from_slice(src);
         }
         let array = if k == 1 {
             let mut arr = ObjArray::from_raw_values(elements, heap);

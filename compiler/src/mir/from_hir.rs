@@ -2081,6 +2081,12 @@ fn lower_in(hir: &HirBody, cx: &dyn LowerCx, frame: &LocalFrame, sites: &Sites) 
     if cx.opaque_vars() {
         opaque_moves_only(hir, cx, sites)?;
         func.opaque_words = true;
+    } else if hir.span == crate::hir::synth::SPAN
+        && matches!(hir.name.strip_prefix(common::BUILTIN_VEC_TYPE), Some("::pop" | "::remove"))
+    {
+        // Indirect calls can still reach these erased entry points. Their
+        // int slot represents any T, including a managed pointer.
+        func.opaque_words = true;
     }
     // HIR emission packs a concrete value where a bare-class existential
     // is expected (`[boxed value, dictionary]`): with no program for a
@@ -3142,8 +3148,7 @@ impl Lower<'_> {
             };
         }
         // A host or call result that comes back boxed is its box already
-        // (`Vec::pop`'s thunk returns `vec_pop`'s word): no unboxing to a
-        // pair just to box it again.
+        // so avoid unboxing to a pair just to box it again.
         if self.host_pair(id) || self.boxed_call(id) {
             self.raw_host = true;
             let out = self.value(id);
@@ -7815,7 +7820,7 @@ impl Lower<'_> {
                 }
                 Ok(Val::V(arr))
             }
-            HirLaneCall::Pop | HirLaneCall::Remove => self.lane_take(id, args),
+            HirLaneCall::Pop | HirLaneCall::Remove => self.vector_take(id, args),
             HirLaneCall::Insert => self.lane_insert(id, args),
             HirLaneCall::Thunk => Err("lane thunk call".into()),
         }
@@ -7830,15 +7835,14 @@ impl Lower<'_> {
         }
     }
 
-    /// `v.pop()` or `v.remove(i)` on lane array `args[0]`: `None` when
-    /// there is no such element; else the element's words are read and
-    /// boxed, `vec_drain` takes it out of the array (the ones after it
-    /// move down), and the result is `Some` of the box in the call's
-    /// layout (a niche word, or the enum object a `Vec` thunk returns).
-    fn lane_take(&mut self, id: HirId, args: &[HirId]) -> Result<Val, Refusal> {
+    /// Take an element in the caller's Option layout. Construct the result
+    /// before the Coil drain retires the array's owner. Only the element
+    /// read depends on the array's physical representation.
+    fn vector_take(&mut self, id: HirId, args: &[HirId]) -> Result<Val, Refusal> {
         let raw = std::mem::take(&mut self.raw_host);
-        let lane = self.lane(args[0]).ok_or("lane receiver")?;
+        let lane = self.lane(args[0]);
         let elem = self.lane_elem_ty(args[0])?;
+        let pair = if raw || lane.is_some() { None } else { self.pair_tys(id) };
         let ty = self.expr_ty(id).ok_or("lane call type")?.clone();
         let niche = !raw && self.word_ty(&ty) == Some(MirTy::NicheOpt);
         let ret = if niche { MirTy::NicheOpt } else { MirTy::HeapRef };
@@ -7852,6 +7856,7 @@ impl Lower<'_> {
             },
             None => None,
         };
+        let tag = pair.map(|_| self.temp());
         let out = self.temp();
         let (some_b, none_b, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.at_expr(id, |l| {
@@ -7877,37 +7882,59 @@ impl Lower<'_> {
                     i
                 }
             };
-            let words = l.b.ins_lane_index_words(arr, i, &lane.tys(), lane.shape).map_err(mir)?;
-            // Boxed before the array drops it: a heap payload is then held
-            // by its box, a reference.
-            let boxed = if lane.is_wide() {
-                l.wide_tuple_at(&words, &lane.wide()?, &mut (0, 0))?
+            let payload = if let Some(lane) = lane {
+                let words = l.b.ins_lane_index_words(arr, i, &lane.tys(), lane.shape).map_err(mir)?;
+                if lane.is_wide() {
+                    l.wide_tuple_at(&words, &lane.wide()?, &mut (0, 0))?
+                } else {
+                    let Val::V(boxed) = l.box_pair_val(&elem, words[0], words[1])? else {
+                        return Err("lane element box".into());
+                    };
+                    boxed
+                }
             } else {
-                let Val::V(boxed) = l.box_pair_val(&elem, words[0], words[1])? else {
-                    return Err("lane element box".into());
-                };
+                let word = l.expr_ty(args[0]).and_then(|t| l.elem_word(t)).unwrap_or(MirTy::I64);
+                l.b.ins_index(arr, i, word, true).map_err(mir)?
+            };
+            let some = if let Some((lo, _)) = pair {
+                l.b.ins_word_as(payload, lo).map_err(mir)?
+            } else if niche {
+                l.b.ins_word_as(payload, MirTy::NicheOpt).map_err(mir)?
+            } else {
+                let boxed = l.make_enum(1, Some(payload))?;
+                l.stamp_product_from_kinds(boxed, &[Some(elem.clone())])?;
                 boxed
             };
             let next = l.b.ins_binop(MirBinOp::Add, i, one).map_err(mir)?;
             l.b.ins_host_invoke(common::VEC_DRAIN_ID, vec![arr, i, next]).map_err(mir)?;
-            let some = if niche {
-                l.b.ins_cast(MirCastKind::Word, MirTy::NicheOpt, boxed).map_err(mir)?
-            } else {
-                l.make_enum(1, Some(boxed))?
-            };
             l.b.def_local(out, some).map_err(mir)?;
+            if let Some(tag) = tag {
+                l.b.def_local(tag, one).map_err(mir)?;
+            }
             l.jump(join)?;
             l.switch(none_b);
-            let none = if niche {
-                l.b.ins_cast(MirCastKind::Word, MirTy::NicheOpt, zero).map_err(mir)?
+            let none = if let Some((lo, _)) = pair {
+                l.zero(lo)?
+            } else if niche {
+                l.zero(MirTy::NicheOpt)?
             } else {
                 l.make_enum(0, None)?
             };
             l.b.def_local(out, none).map_err(mir)?;
+            if let Some(tag) = tag {
+                l.b.def_local(tag, zero).map_err(mir)?;
+            }
             l.jump(join)?;
             l.switch(join);
             Ok(())
         })?;
+        if let (Some((lo, hi)), Some(tag)) = (pair, tag) {
+            let payload = self.b.use_local(out, lo).map_err(mir)?;
+            if self.heap_pair(id) {
+                self.b.mark_maybe_obj(payload);
+            }
+            return Ok(Val::Pair(payload, self.b.use_local(tag, hi).map_err(mir)?));
+        }
         Ok(Val::V(self.b.use_local(out, ret).map_err(mir)?))
     }
 
@@ -9033,6 +9060,11 @@ impl Lower<'_> {
             return self.lane_call(id, args, lane_call);
         }
         let (mut native, layout, unbox) = self.host_call(id).cloned().expect("host call");
+        // New code constructs Option at its typed call site. The old
+        // host entries remain available to archived MIR only.
+        if matches!(native, 115 | 117) {
+            return self.vector_take(id, args);
+        }
         // A `from_bytes` whose buffer is dead after it takes the bytes.
         if self.hir.expr(id).flags.contains(crate::hir::HirFlags::TAKE) && common::host_native_id("from_bytes") == Some(usize::from(native)) {
             native = common::FROM_BYTES_TAKE_ID;

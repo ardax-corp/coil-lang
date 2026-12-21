@@ -1,5 +1,5 @@
 // `Vec::pop` / `Vec::remove` of a scalar element return their `Option` as
-// two words from the host native (payload and tag), with no enum object:
+// two words (payload and tag), with no enum object:
 // matched, stored, passed on, compared and dropped.
 use tests::assert;
 

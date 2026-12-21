@@ -530,10 +530,8 @@ impl Heap {
         let (k, mask, kind) = (a.lanes(), a.tag_mask, a.gc_elem_kind());
         let Some(words) = a.gc_words() else { return };
         if k > 1 {
-            for i in (from * k).min(words.len())..words.len() {
-                if ObjArray::lane_pointer(words, k, mask, i) {
-                    self.rc_publish_fresh(self.rc_object_of_kind(words[i], common::WORD_POINTER));
-                }
+            for i in vector::edges(words, k, mask, from * k) {
+                self.rc_publish_fresh(self.rc_object_of_kind(words[i], common::WORD_POINTER));
             }
         } else {
             for &v in words.get(from..).unwrap_or(&[]) {
@@ -557,7 +555,7 @@ impl Heap {
         // Compare full words, including niche bits. Sample the far end
         // before scanning a potentially long repeated prefix.
         if rest.last() != Some(&value) || (value.heap_addr() & !1) == Object::Array(src).addr()
-            || !rest.iter().all(|&v| v == value)
+            || vector::owner_run(range) != range.len()
         {
             return None;
         }
@@ -594,8 +592,7 @@ impl Heap {
         let arr = array.as_mut();
         let ArrayData::Words(words) = &mut arr.data else { return None };
         if end > words.capacity() {
-            let grow = growth_extra(words, n, false)?;
-            words.try_reserve_exact(grow).ok()?;
+            words.try_reserve(n).then_some(())?;
         }
         // The local count and initialized suffix commit without allocation
         // or a callback. Value is Copy and resize publishes the final length.
@@ -775,7 +772,7 @@ impl Heap {
             None => return false,
         };
         arr.set_lanes(index, lanes);
-        for j in (0..k.min(common::PACKED_KIND_WORDS)).filter(|j| mask >> j & 1 == 1) {
+        for j in vector::edges(&old[..k.min(common::PACKED_KIND_WORDS)], k, mask, 0) {
             if old[j] == lanes[j] {
                 continue;
             }
@@ -790,9 +787,8 @@ impl Heap {
         let Object::Array(a) = o else { return Vec::new() };
         let a = a.as_ref();
         let (k, mask) = (a.lanes(), a.tag_mask);
-        let Some(words) = a.gc_words() else { return Vec::new() };
-        (index * k..(index * k + k).min(words.len()))
-            .filter(|&i| ObjArray::lane_pointer(words, k, mask, i))
+        let Some(words) = a.get_lanes(index) else { return Vec::new() };
+        vector::edges(words, k, mask, 0)
             .filter_map(|i| self.rc_object(words[i]))
             .map(|o| o.addr())
             .collect()
@@ -1217,11 +1213,9 @@ impl Heap {
         }
         let mut words = a.words()?;
         let mut freed = 0;
-        while let Some((&word, rest)) = words.split_first() {
-            let len = 1 + rest.iter().position(|&v| v != word).unwrap_or(rest.len());
-            // One singleton can separate runs. For a longer gap, stop
-            // looking for runs and release the remaining suffix once.
-            if len == 1 && !Self::following_run(rest) {
+        while let Some(&word) = words.first() {
+            let len = vector::owner_run(words);
+            if len == 0 {
                 return Some(freed + self.release_element_words(words, common::WORD_POINTER, stack));
             }
             let take = if len > 1 { self.retire_vector_run(word, len) } else { 0 };
@@ -1231,12 +1225,6 @@ impl Heap {
             words = &words[len..];
         }
         Some(freed)
-    }
-
-    #[inline]
-    fn following_run(rest: &[Value]) -> bool {
-        const LOOKAHEAD: u8 = include_bytes!(concat!(env!("OUT_DIR"), "/container_limits.bin"))[1];
-        LOOKAHEAD != 0 && rest.len() >= 2 && rest[0] == rest[1]
     }
 
     fn retire_vector_run(&self, word: Value, n: usize) -> usize {
@@ -1273,7 +1261,6 @@ impl Heap {
         // Look for a run at the front or just after a single leading
         // word. Vectors without repeats need no separate scan.
         if kind == common::WORD_POINTER && words.len() >= 2
-            && (words[0] == words[1] || Self::following_run(&words[1..]))
             && let Some(freed) = self.release_vector_runs(a, stack)
         {
             return freed;
@@ -2233,7 +2220,7 @@ impl TaggedTransfer {
             return None;
         }
         let owner = |words: &[Value]| -> Option<Option<Object>> {
-            if !ObjArray::lane_pointer(words, 2, mask, 0) || words[0].heap_addr() & !1 == 0 {
+            if vector::next_edge(words, 2, mask, 0) != 0 || words[0].heap_addr() & !1 == 0 {
                 return Some(None);
             }
             heap.rc_object(words[0]).filter(|&o| Self::local(heap, o)).map(Some)

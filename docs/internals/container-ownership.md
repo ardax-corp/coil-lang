@@ -2,14 +2,11 @@
 
 ## Growth
 
-The linked Coil `vector_capacity` planner runs only when a buffer lacks
-space. Its inputs are the current physical capacity and a request. Zero
-requests the next push into a full word vector. A negative request gives
-the required byte capacity by magnitude. A positive request counts words,
-lane words or single-precision elements. The host checks the resulting
-extent and uses exact reservation on the original typed allocator. The
-length and owner counts stay unchanged during preparation. Indexed
-writes that fit the current storage do not call the growth planner.
+The [Coil vector core](vector-runtime.md) grows a full word vector to at
+least eight slots on push. A bulk reserve takes the larger of twice the
+old capacity and the required physical count, with a minimum of eight
+bytes or four wider slots. A resize uses the allocating provider. Length
+and owner counts stay unchanged during preparation.
 
 The half-load threshold in `container_limits.coil` applies to occupied
 cells, including tombstones. The build checks compatibility with archived

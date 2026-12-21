@@ -1,6 +1,5 @@
-// `Vec::insert` / `Vec::remove` written out as MIR loops in native code
-// (`mir::native_expand`), once runtime natives. Front inserts and removes
-// on a short Vec, so the element shifting dominates.
+// Front inserts and removes on a short Vec exercise the overlap-safe suffix
+// move in the linked Coil vector core.
 // ITERS=1000000. Checksum 4000000.
 use io::sync::print;
 use string::format;

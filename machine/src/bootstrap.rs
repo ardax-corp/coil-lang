@@ -29,6 +29,10 @@ pub unsafe fn primitive(ctx: *const u64, id: u16, [a, b, c]: [u64; 3], atomic: b
                 (a as *mut u8).write(b as u8);
                 0
             }
+            common::MEM_STORE32_ID => {
+                (a as *mut u32).write_unaligned(b as u32);
+                0
+            }
             common::MEM_STORE64_ID => {
                 (a as *mut u64).write_unaligned(b);
                 0

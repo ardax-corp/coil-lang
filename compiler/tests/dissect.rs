@@ -182,8 +182,11 @@ fn main() {
     // `Vec::new()` of `Option<int>` is a lane array: the push keeps the
     // value's two words.
     assert_eq!(of("stored"), vec![], "{boxes:?}");
-    // A host result is still boxed where the native returns one word.
-    assert_eq!(of("Vec::pop"), vec![(compiler::BoxKind::HostResult, "vec_pop -> Option<int>")], "{boxes:?}");
+    // The vector thunks no longer receive a boxed Option from the host.
+    assert_eq!(of("Vec::pop"), vec![], "{boxes:?}");
+    assert_eq!(of("Vec::remove"), vec![], "{boxes:?}");
+    // Keep a positive check for a native that returns a boxed result.
+    assert_eq!(of("Stream::fd"), vec![(compiler::BoxKind::HostResult, "stream_fd -> Result<int, IoError>")], "{boxes:?}");
     assert!(boxes.iter().all(|b| b.site.starts_with("from_hir.rs:")), "{boxes:?}");
 }
 
@@ -270,10 +273,9 @@ fn main() {
     assert!(mine.is_empty(), "{mine:?}");
 }
 
-/// A host native's two-word result (`Vec::pop` of `Option<int>`) comes
-/// back as its two words: the caller boxes nothing.
+/// Popping an int builds the two words of Option<int> without a box.
 #[test]
-fn box_capture_host_pair_result_has_no_boxes() {
+fn box_capture_vector_pair_result_has_no_boxes() {
     let src = r#"
 fn drain(Vec<int> v) -> int {
     let s = 0;

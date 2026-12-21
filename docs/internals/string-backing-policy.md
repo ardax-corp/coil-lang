@@ -89,10 +89,9 @@ include the following.
   The marker and padded alignment select the same allocator for growth
   and release even if a driver or embedding provider binds later. Startup
   probes must not freeze provider registration.
-  The layout of owned strings uses the existing checked byte-array probe.
+  The layout of owned strings uses a separate checked buffer probe.
   Its real, nonempty `RawBuf<u8>` has distinct pointer, length and capacity
-  words. The array and string probes share only offsets, never a buffer or
-  an allocator binding. Either may run first. The probe runs outside the
+  words. Array offsets come from the Coil descriptor independently. Either may run first. The probe runs outside the
   initialization locks, so a concurrent cold start may repeat it. It can
   allocate globally before strategy binding. This remains a separate
   startup dependency, as do the word and float array layout probes.
