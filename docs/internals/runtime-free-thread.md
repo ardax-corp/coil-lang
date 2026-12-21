@@ -818,3 +818,21 @@ caller output slot through to its producer. A tagged error passes through
 unchanged. For temporary text inputs, the verifier requires a producer
 whose rows own their contents. An input vector, a borrowed append or an
 unverified pass-through prevents that proof.
+
+### Fallible text and discarded successes
+
+A checked record result can move its one owned text error into a
+scalar result on the proven failure edge. For a vector result with a
+discarded success, the caller keeps the output slot in its cleanup
+frame. The verifier distinguishes this case from a discarded error by
+checking the actual projections on both edges.
+
+A fallible pair ending in text uses the existing tagged text lane and
+one additional word. That word is either an integer or a second owned
+string on success and zero on failure. All successful returns must agree
+on its type. The caller watches both strings before reading the fields.
+The supported text pair requires a borrowed first element, a checked
+second keep, and immediate destructuring on the success path. A single
+unconditional forwarding jump is allowed when its target has no other
+predecessor. Other product layouts and general recursive enums still
+require separate ownership proofs.

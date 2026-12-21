@@ -145,6 +145,8 @@ def check_returned_values(base, build, deps):
         ("branch", 4, ()),
         ("zero", 2, ()),
         ("list", 16, ("--allow-read",)),
+        ("twotext", 6, ()),
+        ("discard", 10, ()),
         ("tuple", 12, ("--allow-read",)),
         ("empty", 0, ()),
         ("mount", 1, ()),

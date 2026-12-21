@@ -39,6 +39,7 @@ pub(super) enum Kind {
     VectorResult,
     TextResult,
     ScalarTextResult,
+    TwoTextResult,
     Rows,
     IndependentRows,
     Tagged,
@@ -666,6 +667,41 @@ impl<'a> Pool<'a> {
                 preds[t.index()] += 1;
             }
         }
+        // A checked ? may put the product cast on a forwarding edge and
+        // destructure in its sole successor. Keep both reads adjacent to
+        // the cast for the same ownership proof as a direct match. Nothing
+        // executes between them and the control-flow graph is unchanged.
+        for i in 0..f.blocks.len() {
+            let (prefix, suffix) = f.blocks.split_at_mut(i + 1);
+            let b = &mut prefix[i];
+            let Some(Terminator::Jump { dest: next }) = b.term else {
+                continue;
+            };
+            if next.index() <= i || preds[next.index()] != 1 {
+                continue;
+            }
+            let [
+                Cast {
+                    dest,
+                    src,
+                    kind: MirCastKind::Word,
+                    to: MirTy::HeapRef,
+                },
+            ] = b.insts.as_slice()
+            else {
+                continue;
+            };
+            if f.types[src.index()] != MirTy::NicheRes || uses[dest.index()] != 2 {
+                continue;
+            }
+            let successor = &mut suffix[next.index() - i - 1];
+            if matches!(successor.insts.as_slice(),[
+                ProductLoad{object:a,slot:0,..},ProductLoad{object:c,slot:1,..},..
+            ] if a==dest && c==dest)
+            {
+                b.insts.extend(successor.insts.drain(..2));
+            }
+        }
         let mut pending_options = result::fold_projections(f, bodies, &uses, &preds);
         // A single tail call can transfer the validated private result ABI
         // unchanged. Only accept it after the callee proves that ABI below.
@@ -732,6 +768,8 @@ impl<'a> Pool<'a> {
         let mut repeated_records = BTreeSet::new();
         let mut short_loans = BTreeSet::new();
         let mut scalar_results = BTreeMap::new();
+        let mut first_is_text = None;
+        let mut text_projections = BTreeSet::new();
         let mut scalar_projections = BTreeMap::new();
         let mut text_returns = BTreeSet::new();
         let mut discard_errors = BTreeMap::new();
@@ -1423,10 +1461,27 @@ impl<'a> Pool<'a> {
                     if a != dest
                         || c != dest
                         || uses[dest.index()] != 2
-                        || f.types[number.index()] != MirTy::I64
+                        || f.types[number.index()]
+                            != if text_projections.contains(&value) {
+                                MirTy::HeapRef
+                            } else {
+                                MirTy::I64
+                            }
                         || f.types[text.index()] != MirTy::HeapRef
                     {
                         return None;
+                    }
+                    if text_projections.remove(&value) {
+                        let first = views.watch_slot(&mut f.types);
+                        out.push(direct(
+                            fresh(&mut f.types),
+                            "coil_bootstrap_rf_replace",
+                            &[first, word],
+                        ));
+                        borrowed.insert(*number);
+                        slices.insert(*number);
+                        copyable_text.insert(*number);
+                        projections.insert(*number);
                     }
                     out.push(cleanup::copy(*number, word));
                     out.push(cleanup::copy(*text, value));
@@ -1822,8 +1877,8 @@ impl<'a> Pool<'a> {
                 {
                     return None;
                 }
-                // Return Result<(int, string), string> in the tagged text
-                // convention plus one scalar lane. The keep must belong to
+                // Return a fallible pair ending in text in the tagged text
+                // convention plus one scalar or owned text lane. The keep belongs to
                 // this exact tuple. Clone before releasing any frame watch.
                 if niche_result
                     && self.checked_index
@@ -1859,11 +1914,16 @@ impl<'a> Pool<'a> {
                     ] = rest
                     && let [number, message] = elems.as_slice()
                 {
-                    if !borrowed.contains(text)
-                        || !owned.is_empty()
+                    let pair = *kinds
+                        == common::pack_word_kinds([common::WORD_POINTER, common::WORD_POINTER]);
+                    if first_is_text.replace(pair).is_some_and(|old| old != pair)
                         || !protected.is_empty()
-                        || *kinds
-                            != common::pack_word_kinds([common::WORD_SCALAR, common::WORD_POINTER])
+                        || (!pair
+                            && *kinds
+                                != common::pack_word_kinds([
+                                    common::WORD_SCALAR,
+                                    common::WORD_POINTER,
+                                ]))
                         || kept != message
                         || raw != object
                         || product != src
@@ -1872,6 +1932,38 @@ impl<'a> Pool<'a> {
                             .any(|v| uses[v.index()] != 1)
                         || !matches!(b.term,Some(Terminator::Return{lo:Some(v),hi:None,ref more}) if v==*res && more.is_empty())
                     {
+                        return None;
+                    }
+                    if pair {
+                        // Pin the second owner across the first copy. An
+                        // allocation failure must drain both the pending
+                        // result and all active source views.
+                        if !borrowed.contains(number)
+                            || f.types[number.index()] != MirTy::HeapRef
+                            || f.types[text.index()] != MirTy::HeapRef
+                        {
+                            return None;
+                        }
+                        f.types[res.index()] = MirTy::I64;
+                        if borrowed.contains(text) {
+                            clone_text(&mut f.types, out, *text, *res);
+                        } else if owned.remove(text) && uses[text.index()] == 1 {
+                            out.push(cleanup::copy(*res, *text));
+                        } else {
+                            return None;
+                        }
+                        if !owned.is_empty() {
+                            return None;
+                        }
+                        watch(&mut f.types, out, *res);
+                        let first = fresh(&mut f.types);
+                        clone_text(&mut f.types, out, *number, first);
+                        out.push(direct(fresh(&mut f.types), "rf_disarm", &[*res]));
+                        text_returns.insert(*res);
+                        scalar_results.insert(*res, first);
+                        break;
+                    }
+                    if !borrowed.contains(text) || !owned.is_empty() {
                         return None;
                     }
                     if payloads.integer(*number) {
@@ -4665,7 +4757,7 @@ impl<'a> Pool<'a> {
                         // cleanup. Pin an indexed source through that copy.
                         let copies_error=shape.is_some_and(|s|s.form==structured::Form::VariantText)
                             && returned==Kind::Tagged && !backedges.iter().any(|edge|edge.contains(&bid));
-                        if !may_store && (copies_error || matches!(returned, Kind::OwnedTagged | Kind::TextResult | Kind::IndependentRows | Kind::ScalarTextResult) || matches!(returned,Kind::Structured(s) if s.form==structured::Form::Integer)) {
+                        if !may_store && (copies_error || matches!(returned, Kind::OwnedTagged | Kind::TextResult | Kind::IndependentRows | Kind::ScalarTextResult | Kind::TwoTextResult) || matches!(returned,Kind::Structured(s) if s.form==structured::Form::Integer)) {
                             // The verified wide result transfers watched owners,
                             // never the indexed borrow. Pin the prefix across
                             // the call even if a receiver field gets replaced.
@@ -4696,6 +4788,7 @@ impl<'a> Pool<'a> {
                                 returned,
                                 Kind::Word
                                     | Kind::ScalarTextResult
+                                    | Kind::TwoTextResult
                                     | Kind::TextResult
                                     | Kind::TextPair
                                     | Kind::IndependentRows
@@ -4941,8 +5034,8 @@ impl<'a> Pool<'a> {
                             }
                             // TextResult owns either payload independently. Consumed
                             // temporary arguments stay watched until the call returns.
-                            Kind::VectorResult | Kind::TextResult | Kind::ScalarTextResult
-                                if (consumed.is_empty() || returned == Kind::TextResult || detached_rows)
+                            Kind::VectorResult | Kind::TextResult | Kind::ScalarTextResult | Kind::TwoTextResult
+                                if (consumed.is_empty() || matches!(returned,Kind::TextResult | Kind::TwoTextResult | Kind::ScalarTextResult) || detached_rows)
                                     && self.checked_index
                                     && f.types[dest.index()] == MirTy::NicheRes =>
                             {
@@ -4990,7 +5083,8 @@ impl<'a> Pool<'a> {
                                     return None;
                                 }
                                 f.types[dest.index()] = MirTy::I64;
-                                if returned == Kind::ScalarTextResult {
+                                if matches!(returned,Kind::ScalarTextResult | Kind::TwoTextResult) {
+                                    if returned==Kind::TwoTextResult {text_projections.insert(*dest);}
                                     let word=fresh(&mut f.types);
                                     scalar_projections.insert(*dest,word);
                                     ok_texts.insert(*not_taken,*dest);
@@ -5006,7 +5100,7 @@ impl<'a> Pool<'a> {
                                 }
                                 if uses[dest.index()] == 2 && (returned!=Kind::VectorResult || view_projections.get(not_taken)==Some(dest)) {
                                     discard_errors.insert(*taken, *dest);
-                                } else if niche_result && matches!(returned,Kind::TextResult | Kind::ScalarTextResult)
+                                } else if niche_result && matches!(returned,Kind::TextResult | Kind::ScalarTextResult | Kind::TwoTextResult)
                                     && direct_returns.get(taken) == Some(dest) && taken.index() > bid {
                                     // The error arm of ? returns the tagged allocation intact.
                                     err_returns.insert(*dest);
@@ -6076,7 +6170,11 @@ impl<'a> Pool<'a> {
                 }
             }
             f.set_wide_result(&[MirTy::I64, MirTy::I64]);
-            result = Some(Kind::ScalarTextResult);
+            result = Some(if first_is_text? {
+                Kind::TwoTextResult
+            } else {
+                Kind::ScalarTextResult
+            });
         }
         // A single calling convention covers all error exits. When an
         // owning error can reach this caller, materialize borrowed errors
