@@ -1,0 +1,33 @@
+// Local Linux probe only. Both ends are nonblocking and close-on-exec.
+use ffi::types::Bytes;
+use env::exit;
+
+extern "context" {
+    fn pipe2(Vec<uint64> ends, int32 flags) -> int32;
+    fn write(int32 fd, string data, int n) -> int;
+    fn read(int32 fd, Bytes data, int n) -> int;
+}
+
+fn open_pipe() -> int {
+    let ends: Vec<int> = [0];
+    if pipe2(ends, 2048 | 524288) != 0 {
+        exit(21);
+    }
+    return ends[0];
+}
+
+fn send_byte(int fd) {
+    if write(fd, "Q", 1) != 1 {
+        exit(22);
+    }
+}
+
+fn check_byte(int fd) {
+    let data: Vec<byte> = [0 as byte];
+    if read(fd, data, 1) != 1 {
+        exit(23);
+    }
+    if (data[0] as int) != 81 {
+        exit(23);
+    }
+}

@@ -1,0 +1,220 @@
+use env::exit;
+use worker::{spawn, current, drive, wait_readable, ticket, read_owner, cancel, wake, READY, CANCELLED, CLOSED, BUSY};
+use reactor::{poll_once, drive_io, close_fd, close};
+use probe_pipe::{open_pipe, send_byte, check_byte};
+use io::{stdout, write};
+use string::to_bytes;
+
+const READY_FIRST = 1;
+
+const CANCEL_FIRST = 2;
+
+const HANGUP = 3;
+
+const LOCAL_CLOSE = 4;
+
+const BUFFERED = 5;
+
+const TIMEOUT = 6;
+
+const CAPACITY = 7;
+
+const INVALID = 8;
+
+const LATE_READY = 9;
+
+static let mode: int = 0;
+
+static let input: int = -1;
+
+static let output: int = -1;
+
+static let waiter: int = 0;
+
+static let generation: int = 0;
+
+static let resumed: int = 0;
+
+static let outcome: int = 0;
+
+fn show(string s) {
+    let _ = write(stdout(), to_bytes(s));
+}
+
+class Guard {
+    pub fd: int,
+}
+
+impl Guard {
+    fn drop() {
+        if self.fd >= 0 {
+            show("D");
+        }
+    }
+}
+
+#[inline(never)]
+fn guarded(int fd) -> int {
+    let guard = new Guard(fd);
+    let reason = wait_readable(fd);
+    if guard.fd != fd {
+        return 0;
+    }
+    return reason;
+}
+
+#[inline(never)]
+fn nested(Vec<int> owner) -> int {
+    let saved = owner[0];
+    let reason = guarded(saved);
+    if owner[0] != saved {
+        exit(24);
+    }
+    return reason;
+}
+
+#[inline(never)]
+fn consumer() {
+    let owner: Vec<int> = Vec::new();
+    owner.push(input);
+    show("a");
+    let reason = nested(owner);
+    if reason == READY {
+        check_byte(owner[0]);
+    }
+    resumed += 1;
+    outcome = reason;
+    show("r");
+}
+
+fn producer() {
+    generation = ticket(waiter);
+    if generation == 0 ||
+       read_owner() != waiter ||
+       resumed != 0 ||
+       wake(waiter, generation) ||
+       poll_once(0) {
+        exit(25);
+    }
+    show("b");
+    if mode == HANGUP {
+        if !close_fd(output) {
+            exit(26);
+        }
+        output = -1;
+        return;
+    }
+    if mode == LOCAL_CLOSE {
+        if !close_fd(input) {
+            exit(27);
+        }
+        // Linux allocates the lowest free descriptor. Reuse the number
+        // before the old waiter resumes and leave the new byte untouched.
+        let again = open_pipe();
+        if (again & 4294967295) != input {
+            exit(37);
+        }
+        send_byte(again >> 32);
+        if !close_fd(again >> 32) {
+            exit(38);
+        }
+        return;
+    }
+    if mode == INVALID {
+        // Test only: simulate an externally invalidated handle with no reuse.
+        if close(input) != 0 {
+            exit(39);
+        }
+        input = -1;
+        return;
+    }
+    if mode == TIMEOUT || mode == LATE_READY {
+        return;
+    }
+    if mode == CAPACITY {
+        if wait_readable(input) != BUSY || read_owner() != waiter {
+            exit(28);
+        }
+    }
+    send_byte(output);
+    if mode == CANCEL_FIRST {
+        if !cancel(waiter, generation) || cancel(waiter, generation) {
+            exit(29);
+        }
+    }
+    if mode == BUFFERED {
+        if !close_fd(output) {
+            exit(30);
+        }
+        output = -1;
+    }
+}
+
+extern fn coil_task_entry() {
+    if current() == waiter {
+        consumer();
+    } else {
+        producer();
+    }
+}
+
+fn exercise(int scenario, int expected) {
+    mode = scenario;
+    let ends = open_pipe();
+    input = ends & 4294967295;
+    output = ends >> 32;
+    resumed = 0;
+    outcome = 0;
+    waiter = spawn();
+    if waiter == 0 || spawn() == 0 {
+        exit(31);
+    }
+    if scenario == READY_FIRST {
+        if drive() || !poll_once(0) || cancel(waiter, generation) || poll_once(0) {
+            exit(32);
+        }
+    }
+    if scenario == TIMEOUT || scenario == LATE_READY {
+        if drive_io(1) || resumed != 0 || ticket(waiter) != generation {
+            exit(33);
+        }
+        if scenario == TIMEOUT {
+            if !cancel(waiter, generation) {
+                exit(40);
+            }
+        } else {
+            send_byte(output);
+        }
+    }
+    if !drive_io(10) ||
+       resumed != 1 ||
+       outcome != expected ||
+       read_owner() != 0 ||
+       ticket(waiter) != 0 ||
+       poll_once(0) ||
+       !drive() {
+        exit(34);
+    }
+    if scenario == CANCEL_FIRST || scenario == LOCAL_CLOSE {
+        check_byte(input);
+    }
+    if input >= 0 && !close_fd(input) {
+        exit(35);
+    }
+    if output >= 0 && !close_fd(output) {
+        exit(36);
+    }
+}
+
+fn main() {
+    exercise(READY_FIRST, READY);
+    exercise(CANCEL_FIRST, CANCELLED);
+    exercise(HANGUP, CLOSED);
+    exercise(LOCAL_CLOSE, CLOSED);
+    exercise(BUFFERED, READY);
+    exercise(TIMEOUT, CANCELLED);
+    exercise(CAPACITY, READY);
+    exercise(INVALID, CLOSED);
+    exercise(LATE_READY, READY);
+    show("!");
+}

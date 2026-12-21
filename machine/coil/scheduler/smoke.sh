@@ -28,7 +28,8 @@ printf plain | cmp - plain.out
 if grep -E 'coil_task_entry|coil_exchange_roots|context_(bind|new|free)|swapcontext|makecontext|libcontext\.a' plain.{map,symbols}; then
     exit 1
 fi
-package smoke --allow-dload context --dload-trusted context --link-static "context=$tmp/libcontext.a"
+provider=(--allow-dload context --dload-trusted context --link-static "context=$tmp/libcontext.a")
+package smoke "${provider[@]}"
 grep -q swapcontext smoke.symbols
 grep -q ' T coil_task_entry$' smoke.symbols
 nm -u context.o > context.imports
@@ -37,4 +38,16 @@ if grep -q coil_bootstrap_rf_main context.imports; then
     exit 1
 fi
 printf 'abrAB!' | cmp - smoke.out
-echo 'strict scheduler and plain controls passed'
+package reactor_probe "${provider[@]}"
+for symbol in pipe2 poll read write close swapcontext; do
+    grep -Eq " U $symbol(@|$)" reactor_probe.symbols
+done
+# The existing strict stdout adapter also imports poll for POLLOUT.
+if grep -Eq ' U pipe2(@|$)' plain.symbols smoke.symbols; then
+    exit 1
+fi
+# Each wait starts, yields to the producer, drops one guard and returns.
+printf 'abDr%.0s' {1..9} > expected
+printf '!' >> expected
+cmp expected reactor_probe.out
+echo 'strict scheduler, pipe reactor and plain controls passed'
