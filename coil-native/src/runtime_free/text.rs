@@ -12,6 +12,7 @@ mod keyed;
 mod output;
 mod product;
 mod managed;
+mod native_image;
 mod native_owner;
 mod read;
 mod result;
@@ -45,6 +46,7 @@ pub(super) enum Kind {
     Vector,
     VectorResult,
     RowGroup(usize),
+    NativeImage(u32),
     ProcTable([u32;2]),
     TextResult,
     ScalarTextResult,
@@ -635,6 +637,9 @@ impl<'a> Pool<'a> {
             self.provisional
                 .insert(label.0, (params.to_vec(), Kind::OwnedTagged));
         }
+        let native_output = (helper && self.checked_index && shape.is_none() && params.iter().all(|k| *k==Kind::Word))
+            .then(||native_image::output(f,bodies,&self.startup.layouts)).flatten();
+        let mut native_projections=native_image::Projections::default();
         let rows_output = shape
             .filter(|s| matches!(s.form,structured::Form::Rows|structured::Form::Words))
             .map(|_| fresh(&mut f.types));
@@ -805,6 +810,10 @@ impl<'a> Pool<'a> {
             .map(|b| b.id)
             .collect();
         let mut checked_numbers = BTreeSet::new();
+        // The same low word carries the error allocation on the other edge.
+        // Only pass it as a scalar where the tag-zero branch dominates.
+        let mut number_edges = BTreeMap::new();
+        let dominators = native_mir::Dominators::new(f, &f.preds());
         let mut repeated_records = BTreeSet::new();
         let mut short_loans = BTreeSet::new();
         let mut scalar_results = BTreeMap::new();
@@ -2340,6 +2349,11 @@ impl<'a> Pool<'a> {
                     }
                 }
                 match i {
+                    Call{dest,..} if native_output.is_some_and(|(v,_)|v==*dest)=>{}
+                    ProductLoad{dest,object,slot} if native_projections.has(object)=>{
+                        native_projections.load(&self.startup.layouts,*object,*slot as usize,*dest,&mut f.types,out,
+                            uses[dest.index()],&mut views,&mut scalars)?;
+                    }
                     Cast{kind:MirCastKind::Word,src,dest,to:MirTy::HeapRef} if payloads.variant_result(*src)=>{
                         payloads.variant_success(*src,*dest,b.id,uses[dest.index()])?;
                     }
@@ -4366,6 +4380,7 @@ impl<'a> Pool<'a> {
                                 {
                                     cells.insert(*v, if ty == tag::UINT32 { 4 } else { 8 });
                                 }
+                                (tag::STRUCT_MUT,id) if native_output==Some((*v,id))=>{}
                                 (tag::STRUCT_REF, id) if loans.contains(v) && sig.ret!=tag::STRING=>{
                                     loans.pack(*v,&self.startup.layouts,sig.struct_layout(id)?,&mut f.types,out)?;
                                 }
@@ -5027,6 +5042,14 @@ impl<'a> Pool<'a> {
                                 out.push(direct(*v,"rf_copy_view",&[slot,zero]));
                                 arrays.insert(*v);
                             }
+                            if f.types[v.index()] == MirTy::MaybeObj
+                                && number_edges.get(v).is_some_and(|&ok|dominators.dominates(ok,b.id))
+                            {
+                                let callee=&bodies.iter().find(|w|w.entry==Some(*target))?.mir;
+                                if callee.ty(*callee.params.get(kinds.len())?)!=MirTy::I64{return None}
+                                kinds.push(Kind::Word);
+                                continue;
+                            }
                             if let Some(&target)=keys.get(v){ kinds.push(Kind::Key(target));continue;}
                             if dynamic_tags.remove(v){kinds.push(Kind::DynamicTag);continue;}
                             if let Some(tag)=variants.remove(v) {
@@ -5358,6 +5381,9 @@ impl<'a> Pool<'a> {
                         let mut ignored_edge = None;
                         let mut file_projection=None;
                         match returned {
+                            Kind::NativeImage(id) if consumed.is_empty() && f.types[dest.index()]==MirTy::HeapRef => {
+                                native_projections.register(*dest,id,uses[dest.index()]);
+                            }
                             Kind::ProcTable(slots)=>{
                                 let [instance]=args.as_slice() else{return None};
                                 let [ProductLoad{dest:flag,object,slot:0}]=rest else{return None};
@@ -5548,11 +5574,15 @@ impl<'a> Pool<'a> {
                                     && f.ret_hi_ty==Some(MirTy::I64) && returned==Kind::OwnedTagged {
                                     error_words.insert(*dest);
                                     forwarded.insert(*dest);
+                                    if taken != not_taken && preds[taken.index()] == 1 {
+                                        number_edges.insert(*dest, *taken);
+                                    }
                                     checked_numbers.insert(*dest);
                                 }else if casts.get(not_taken) == Some(dest) {
                                     // The raw low word is an integer only after the
                                     // error edge has left this function.
                                     if terminal_blocks.contains(not_taken) {
+                                        if taken != not_taken && preds[taken.index()]==1 {number_edges.insert(*dest,*taken);}
                                         checked_numbers.insert(*dest);
                                     }
                                     // A borrowed error may alias a view released
@@ -5804,6 +5834,13 @@ impl<'a> Pool<'a> {
                                 actual[1]=ptr;
                                 actual.push(len);
                             }else{actual.extend(args.iter().filter_map(|v| bytes.get(v).copied()));}
+                            if let Kind::NativeImage(id)=returned {
+                                let z=constant(&mut f.types,out,0);
+                                let ptr=fresh(&mut f.types);
+                                let words=self.startup.layouts.get(id as usize)?.size.div_ceil(8) as usize;
+                                out.push(direct(ptr,"rf_record",&vec![z;words]));
+                                actual.push(ptr);
+                            }
                             if let Some(slots)=groups.get(dest){actual.extend_from_slice(slots);}
                             if matches!(
                                 returned,
@@ -6514,6 +6551,7 @@ impl<'a> Pool<'a> {
                         key: frame.key,
                         optional: frame.optional,
                     }
+                } else if let Some((slot,id))=native_output && *v==slot { Kind::NativeImage(id)
                 } else if launch == Some(*v) {
                     Kind::Child
                 } else if hi.is_some_and(|tag| borrowed_tail == Some((*v, tag))) {
@@ -6619,6 +6657,7 @@ impl<'a> Pool<'a> {
                 } else if let Some(tag) = *hi {
                     match constants.get(&tag)? {
                         0 if f.types[v.index()] == MirTy::I64 && !error_words.contains(v) => (),
+                        0 if f.types[v.index()] == MirTy::MaybeObj && number_edges.get(v).is_some_and(|&ok|dominators.dominates(ok,b.id)) => (),
                         1 if error_words.remove(v) => {
                             if forwarded.remove(v) {
                                 owning_errors = true;
@@ -6727,6 +6766,7 @@ impl<'a> Pool<'a> {
         if owners.values().any(|(_, n)| *n != 0) {
             return None;
         }
+        if !native_projections.complete(){return None}
         if !pair_rows.validate(&uses) {
             self.failure=format!("{}: incompatible pair vector use",f.name);
             return None
@@ -6876,6 +6916,7 @@ impl<'a> Pool<'a> {
             }
             f.params.extend(group_output);
         }
+        if let Some((slot,_))=native_output {f.params.push(slot);}
         if let Some(slot) = rows_output {
             if !independent || !borrowed_writes.is_empty() || !local.inputs.is_empty() {
                 return None;
@@ -7135,6 +7176,7 @@ pub(super) fn helpers(
                 "coil_bootstrap_system_alloc",
             ],
         ),
+        ("rf_expand_bytes",&["coil_bootstrap_rf_zero_words","rf_items"]),
         ("rf_reserve_words",&["rf_exit","coil_bootstrap_rf_byte_view"]),
         ("rf_detach_words",&["rf_view_length","rf_items","coil_bootstrap_rf_byte_view","memcpy","coil_bootstrap_rf_assign"]),
         ("rf_update_word",&["rf_view_length","rf_report_panic","coil_bootstrap_rf_detach_words","rf_items"]),

@@ -265,6 +265,15 @@ fn emit_body(
                         b.def_var(regs[dest.index()], result);
                         continue;
                     }
+                    if symbol == "rf_load_float32" && inputs.len() == 1 {
+                        use cranelift_codegen::ir::types::{F32, F64};
+                        let ptr = read!(&inputs[0]);
+                        let n = b.ins().load(F32, MemFlagsData::new(), ptr, 0);
+                        let n = b.ins().fpromote(F64, n);
+                        let result = b.ins().bitcast(I64, MemFlagsData::new(), n);
+                        b.def_var(regs[dest.index()], result);
+                        continue;
+                    }
                     if matches!(symbol.as_str(), "rf_out_cell" | "rf_record") {
                         let addr = addressable_words(&mut b, inputs.len(), |b, k| {
                             b.use_var(regs[inputs[k].index()])
@@ -360,7 +369,13 @@ fn emit_body(
                             let n = b.ins().bitcast(cranelift_codegen::ir::types::F64, MemFlagsData::new(), v);
                             number_cast(&mut b, *kind, n)
                         }
-                        RoundF32 => unreachable!(),
+                        RoundF32 => {
+                            use cranelift_codegen::ir::types::{F32, F64};
+                            let n = b.ins().bitcast(F64, MemFlagsData::new(), v);
+                            let narrow = b.ins().fdemote(F32, n);
+                            let n = b.ins().fpromote(F64, narrow);
+                            b.ins().bitcast(I64, MemFlagsData::new(), n)
+                        }
                     };
                     (dest, value)
                 }

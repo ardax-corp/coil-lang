@@ -374,6 +374,7 @@ fn specialize<'a>(
                         && matches!(
                             (kind, f.types[src.index()], to),
                             (MirCastKind::IntToFloat, MirTy::I64, MirTy::F64)
+                                | (MirCastKind::RoundF32, MirTy::F64, MirTy::F64)
                                 | (MirCastKind::FloatToInt, MirTy::F64, MirTy::I64)
                                 | (MirCastKind::Word, MirTy::F64, MirTy::I64)
                                 | (MirCastKind::Word, MirTy::I64, MirTy::F64)

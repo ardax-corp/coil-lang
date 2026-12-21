@@ -370,3 +370,14 @@ fn rf_pair_offset(int view, int index, int line) -> int {
     }
     return index << 1;
 }
+
+fn rf_expand_bytes(int slot, int ptr, int count) -> int {
+    coil_bootstrap_rf_zero_words(slot, count);
+    let items = rf_items(slot);
+    let i = 0;
+    while i < count {
+        store64(wrapping_add(items, i << 3), load8(wrapping_add(ptr, i)));
+        i = wrapping_add(i, 1);
+    }
+    return slot;
+}
