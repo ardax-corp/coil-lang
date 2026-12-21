@@ -596,7 +596,7 @@ pub const RUNTIME_ENTRIES: [(&str, &str); 40] = [
 /// The host natives the embedded `coil_rt` module's `host` implements
 /// (`coil_native_host` on the runtime written in Coil): a program that
 /// calls another through the dispatcher is refused before it links.
-pub const RUNTIME_HOST_NATIVES: [&str; 35] = [
+pub const RUNTIME_HOST_NATIVES: [&str; 40] = [
     "stdout",
     "stderr",
     "write",
@@ -632,6 +632,11 @@ pub const RUNTIME_HOST_NATIVES: [&str; 35] = [
     "map_word_mode",
     "string_keep",
     "vec_stamp",
+    "stdin",
+    "open",
+    "close",
+    "read",
+    "await_readable",
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated

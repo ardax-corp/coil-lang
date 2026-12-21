@@ -733,11 +733,14 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     let entries = (module.declare_data_in_func(coil.entries.0, &mut ctx.func), coil.entries.1);
     let blocks = [(rt_data, std::mem::offset_of!(NativeCtx, rt)), (heap_data, std::mem::offset_of!(NativeCtx, heap)), (counts_data, std::mem::offset_of!(NativeCtx, alloc_counts)), (bumps_data, std::mem::offset_of!(NativeCtx, alloc_bumps))]
         .map(|(d, at)| (module.declare_data_in_func(d, &mut ctx.func), at));
+    // The target's `mmap` flags for private, anonymous memory with no swap
+    // reserved, and above them which system it is (`RT_OS` in
+    // `compiler/src/prelude/rt.coil`: 0 Linux, 1 macOS, 2 another), whose
+    // C constants the runtime written in Coil then uses.
     let map_flags: i64 = match module.isa().triple().operating_system {
-        // Private, anonymous, no swap reserved.
         target_lexicon::OperatingSystem::Linux => 0x4022,
-        target_lexicon::OperatingSystem::Darwin(_) | target_lexicon::OperatingSystem::MacOSX(_) => 0x1042,
-        _ => 0x22,
+        target_lexicon::OperatingSystem::Darwin(_) | target_lexicon::OperatingSystem::MacOSX(_) => 0x1042 | 1 << 32,
+        _ => 0x22 | 2 << 32,
     };
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
     let blk = b.create_block();

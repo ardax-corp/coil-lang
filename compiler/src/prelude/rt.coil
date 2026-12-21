@@ -24,6 +24,10 @@ extern "c" {
     fn memmove(int to, int from, int n) -> int;
     fn memcmp(int a, int b, int n) -> int;
     fn getentropy(int buf, int n) -> int;
+    fn open(int path, int flags, int mode) -> int;
+    fn close(int fd) -> int;
+    fn read(int fd, int buf, int n) -> int;
+    fn poll(int fds, int n, int timeout) -> int;
     fn abort();
     fn coil_rt_call2(int f, int a, int b) -> int;
     fn __errno_location() -> int;
@@ -127,6 +131,12 @@ const IDENTITY_TYPE_FLAG = 131072;
 const RT_DUE = 192;
 
 const RT_DUE_BUSY = 216;
+
+// The target system (`define_entry_points`): 0 Linux, 1 macOS, 2 another.
+const RT_OS = 248;
+
+// The standard input stream, made on first use (as `RT_STDOUT`).
+const RT_STDIN = 240;
 
 const RT_UNITS = 256;
 
@@ -439,12 +449,15 @@ fn magic(int d) -> int {
 // Set the heap up: reserve the region and its chunk table, point the
 // strategy's heap at the region and open native code's inline paths.
 // `flags` are the platform's `mmap` flags for private, anonymous and
-// unreserved memory. 0 when the region cannot be reserved.
+// unreserved memory, the target system above bit 32 (`RT_OS`). 0 when
+// the region cannot be reserved.
 #[no_alloc]
 fn init(int ctx, int argc, int argv, int flags) -> int {
     let rt = state(ctx);
     store64(wrapping_add(rt, RT_ARGC), argc);
     store64(wrapping_add(rt, RT_ARGV), argv);
+    store64(wrapping_add(rt, RT_OS), (flags >> 32) & 255);
+    flags = flags & 4294967295;
     let lo = mmap(0, REGION, 3, flags, -1, 0);
     if lo == -1 {
         return 0;
@@ -816,6 +829,9 @@ fn retain_words(int ctx, int at, int n, int kinds) {
 #[no_alloc]
 fn free_one(int ctx, int o) {
     let kind = load8(o);
+    if kind == KIND_STREAM && load64(wrapping_add(o, STREAM_FD)) > 2 {
+        close(load64(wrapping_add(o, STREAM_FD)));
+    }
     if kind == KIND_INSTANCE && owes_drop(ctx, o) {
         list_push(wrapping_add(state(ctx), RT_DUE), o);
         return;
@@ -3153,6 +3169,12 @@ fn host_enum(int ctx, int how, int tag, int word, int has) -> int {
     return o;
 }
 
+// A C `int` result `r` (the low 32 bits of the word), sign-extended.
+#[no_alloc]
+fn c_int(int r) -> int {
+    return (r << 32) >> 32;
+}
+
 // The calling thread's C `errno`.
 #[no_alloc]
 fn errno_value() -> int {
@@ -5442,6 +5464,261 @@ fn host_map(int ctx, int id, int args, int n, int a0, int a1, int a2) -> int {
     return 0;
 }
 
+// ---------------------------------------------------------------------
+// Files (`machine::io`): a stream object holds its descriptor, -1 once
+// closed. A stream's last owner letting go closes it.
+
+// `IoError` variants (`machine::io::IoErrorTag`).
+const IO_ALREADY_CLOSED = 3;
+
+const IO_INVALID_INPUT = 4;
+
+// The C `open` flags of the target system (`RT_OS`): write only, read and
+// write, create, truncate, append, close on exec.
+#[no_alloc]
+fn open_flag(int ctx, int which) -> int {
+    let mac = load64(wrapping_add(state(ctx), RT_OS)) == 1;
+    if which == 0 {
+        return 1;
+    }
+    if which == 1 {
+        return 2;
+    }
+    if which == 2 {
+        if mac {
+            return 512;
+        }
+        return 64;
+    }
+    if which == 3 {
+        if mac {
+            return 1024;
+        }
+        return 512;
+    }
+    if which == 4 {
+        if mac {
+            return 8;
+        }
+        return 1024;
+    }
+    if mac {
+        return 16777216;
+    }
+    return 524288;
+}
+
+// The `open` flags of mode `m` (a string `r`, `w`, `a` or `rw`, or one
+// lowercase letter as a number), or -1.
+#[no_alloc]
+fn open_mode(int ctx, int m) -> int {
+    let a = 0;
+    let b = 0;
+    if m > 0 && m < 256 {
+        a = m;
+    } else {
+        if m == 0 || load8(m) != KIND_STRING {
+            return -1;
+        }
+        let n = string_len(m);
+        if n < 1 || n > 2 {
+            return -1;
+        }
+        a = load8(string_bytes(m));
+        if n == 2 {
+            b = load8(wrapping_add(string_bytes(m), 1));
+        }
+    }
+    let cloexec = open_flag(ctx, 5);
+    if a == 114 && b == 0 {
+        return cloexec;
+    }
+    if a == 119 && b == 0 {
+        return open_flag(ctx, 0) | open_flag(ctx, 2) | open_flag(ctx, 3) | cloexec;
+    }
+    if a == 97 && b == 0 {
+        return open_flag(ctx, 0) | open_flag(ctx, 2) | open_flag(ctx, 4) | cloexec;
+    }
+    if a == 114 && b == 119 {
+        return open_flag(ctx, 1) | open_flag(ctx, 2) | cloexec;
+    }
+    return -1;
+}
+
+// A new stream object of descriptor `fd`.
+#[no_alloc]
+fn new_stream(int ctx, int fd) -> int {
+    let o = new_object(ctx, generic_class(ctx, 16), KIND_STREAM);
+    store64(wrapping_add(o, STREAM_FD), fd);
+    return o;
+}
+
+// `io::open(path, mode) -> Result<Stream, IoError>`.
+#[no_alloc]
+fn host_open(int ctx, int how, int path, int mode) -> int {
+    if path == 0 || load8(path) != KIND_STRING {
+        return host_enum(ctx, how, 1, unit_enum(ctx, IO_INVALID_INPUT), 1);
+    }
+    let flags = open_mode(ctx, mode);
+    if flags < 0 {
+        return host_enum(ctx, how, 1, unit_enum(ctx, IO_INVALID_INPUT), 1);
+    }
+    let n = string_len(path);
+    let c = malloc(wrapping_add(n, 1));
+    if c == 0 {
+        out_of_memory();
+    }
+    memcpy(c, string_bytes(path), n);
+    store8(wrapping_add(c, n), 0);
+    let fd = c_int(open(c, flags, 438));
+    free(c);
+    if fd < 0 {
+        return io_result(ctx, how, fd);
+    }
+    return host_enum(ctx, how, 0, new_stream(ctx, fd), 1);
+}
+
+// The open descriptor of stream `s`, or -1 (not a stream, or closed).
+#[no_alloc]
+fn stream_fd(int s) -> int {
+    if s == 0 || load8(s) != KIND_STREAM {
+        return -1;
+    }
+    return load64(wrapping_add(s, STREAM_FD));
+}
+
+// `close(s) -> Result<unit, IoError>`: `AlreadyClosed` the second time.
+#[no_alloc]
+fn host_close(int ctx, int how, int s) -> int {
+    if s == 0 || load8(s) != KIND_STREAM {
+        return host_enum(ctx, how, 1, unit_enum(ctx, IO_INVALID_INPUT), 1);
+    }
+    let fd = stream_fd(s);
+    if fd < 0 {
+        return host_enum(ctx, how, 1, unit_enum(ctx, IO_ALREADY_CLOSED), 1);
+    }
+    store64(wrapping_add(s, STREAM_FD), -1);
+    if fd > 2 {
+        close(fd);
+    }
+    return host_enum(ctx, how, 0, 0, 1);
+}
+
+// `read(s, buf) -> Result<Option<int>, IoError>`, boxed: up to `buf.len()`
+// bytes into `buf`'s prefix, `None` at the end.
+#[no_alloc]
+fn host_read(int ctx, int s, int buf) -> int {
+    if buf == 0 || load8(buf) != KIND_ARRAY || lanes_k(buf) != 0 {
+        return io_err(ctx, IO_INVALID_INPUT);
+    }
+    if len(buf) == 0 {
+        return io_ok(ctx, new_some(ctx, 0));
+    }
+    if s == 0 || load8(s) != KIND_STREAM {
+        return io_err(ctx, IO_INVALID_INPUT);
+    }
+    if stream_fd(s) < 0 {
+        return io_err(ctx, IO_ALREADY_CLOSED);
+    }
+    let cap = len(buf);
+    let tag = load8(wrapping_add(buf, LAYOUT_ARRAY_DATA_AT));
+    let into = 0;
+    let tmp = 0;
+    if tag == LAYOUT_ARRAY_BYTES_TAG {
+        into = load64(wrapping_add(buf, LAYOUT_ARRAY_BYTES_PTR_AT));
+    } else {
+        tmp = malloc(cap);
+        if tmp == 0 {
+            out_of_memory();
+        }
+        into = tmp;
+    }
+    let r = read(stream_fd(s), into, cap);
+    if r > 0 && tmp != 0 {
+        let i = 0;
+        while i < r {
+            if tag == LAYOUT_ARRAY_WORDS_TAG {
+                wd_set(
+                    load64(wrapping_add(buf, LAYOUT_ARRAY_PTR_AT)),
+                    i,
+                    load8(wrapping_add(tmp, i)),
+                );
+            } else {
+                store32(
+                    wrapping_add(
+                        load64(wrapping_add(buf, LAYOUT_ARRAY_SINGLES_PTR_AT)),
+                        wrapping_mul(i, 4),
+                    ),
+                    coil_rt_narrow32(coil_rt_i2f(load8(wrapping_add(tmp, i)))),
+                );
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    if tmp != 0 {
+        free(tmp);
+    }
+    if r < 0 {
+        let e = io_error_tag(errno_value());
+        if errno_value() == 4 {
+            e = 0;
+        }
+        return io_err(ctx, e);
+    }
+    if r == 0 {
+        return io_ok(ctx, unit_enum(ctx, 0));
+    }
+    return io_ok(ctx, new_some(ctx, r));
+}
+
+// Boxed `Some(n)` of a number.
+#[no_alloc]
+fn new_some(int ctx, int n) -> int {
+    let o = new_enum(ctx, 1, 0, 1, WORD_SCALAR);
+    store64(store_at(o), n);
+    return o;
+}
+
+// Boxed `Ok(v)` of an object, and boxed `Err` of `IoError` variant `e`.
+#[no_alloc]
+fn io_ok(int ctx, int v) -> int {
+    let o = new_enum(ctx, 0, 0, 1, WORD_POINTER);
+    store64(store_at(o), v);
+    rc(ctx, v, 0);
+    return o;
+}
+
+#[no_alloc]
+fn io_err(int ctx, int e) -> int {
+    let o = new_enum(ctx, 1, 0, 1, WORD_POINTER);
+    store64(store_at(o), unit_enum(ctx, e));
+    return o;
+}
+
+// `await_readable(s)` / `await_writable(s)` outside a task: wait until the
+// descriptor is ready (`poll`), then `Ok(())`.
+#[no_alloc]
+fn host_await(int ctx, int how, int s, int events) -> int {
+    if s == 0 || load8(s) != KIND_STREAM {
+        return host_enum(ctx, how, 1, unit_enum(ctx, IO_INVALID_INPUT), 1);
+    }
+    let fd = stream_fd(s);
+    if fd < 0 {
+        return host_enum(ctx, how, 1, unit_enum(ctx, IO_ALREADY_CLOSED), 1);
+    }
+    let p = wrapping_add(state(ctx), RT_PAIR);
+    store32(p, fd);
+    store32(wrapping_add(p, 4), events);
+    let r = c_int(poll(p, 1, -1));
+    while r < 0 && errno_value() == 4 {
+        r = c_int(poll(p, 1, -1));
+    }
+    if r < 0 {
+        return io_result(ctx, how, r);
+    }
+    return host_enum(ctx, how, 0, 0, 1);
+}
+
 // `coil_native_host(ctx, id, how, args, n)`: host native `id` on the
 // `n` words at `args`. One this runtime does not have yet panics.
 #[no_alloc]
@@ -5463,6 +5740,21 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     }
     if id == 2 {
         return stream(ctx, RT_STDERR, 2);
+    }
+    if id == 0 {
+        return stream(ctx, RT_STDIN, 0);
+    }
+    if id == 3 {
+        return host_open(ctx, how, a0, a1);
+    }
+    if id == 4 {
+        return host_close(ctx, how, a0);
+    }
+    if id == 5 {
+        return host_read(ctx, a0, a1);
+    }
+    if id == 7 {
+        return host_await(ctx, how, a0, 1);
     }
     if id == 6 {
         return host_write(ctx, how, a0, a1, 0);
