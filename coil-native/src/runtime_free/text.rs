@@ -524,7 +524,11 @@ impl<'a> Pool<'a> {
             self.files=true;
             Some(output::resolve(f,bodies)?)
         } else { None };
-        let stream=stream::plan(f,bodies,self.strings)?;
+        let mut reason="open mode or result";
+        let stream=stream::plan(f,bodies,self.strings,&mut reason).or_else(|| {
+            self.failure=format!("{}: unsupported reader {reason}",f.name);
+            None
+        })?;
         // Every reachable body in this profile must run outside task
         // scopes. Never admit a scope alongside synchronous task::sleep.
         if f.blocks.iter().flat_map(|b|&b.insts).any(|i|host(i,"task_scope_open") || host(i,"task_spawn")) {
@@ -741,6 +745,7 @@ impl<'a> Pool<'a> {
         let mut text_fields = BTreeSet::new();
         let mut message_fields = BTreeSet::new();
         let mut text_tables_read = BTreeSet::new();
+        self.failure = format!("{}: unsupported finalizer or ownership flow", f.name);
         self.owns |= self.startup.registry.lower(
             f,
             matches!(
@@ -748,6 +753,7 @@ impl<'a> Pool<'a> {
                 Some(structured::Form::ScalarRecord(_))
             ),
         )?;
+        self.failure = format!("{}: unsupported projected object or result", f.name);
         let mut result = None;
         let mut streams = BTreeSet::new();
         let mut tables = BTreeSet::new();
@@ -2159,7 +2165,7 @@ impl<'a> Pool<'a> {
                             out.push(direct(*dest,"rf_reader_open",&[args[0],guard]));
                             let Some(Terminator::Br{cond,..})=b.term else{return None};
                             out.push(Cmp{dest:cond,op:MirCmpOp::Lt,ty:MirTy::I64,lhs:*dest,rhs:zero});
-                            directory_errors.insert(stream.failed?,*dest);
+                            if let Some(failed)=stream.failed {directory_errors.insert(failed,*dest);}
                             break;
                         }
                         Cast{dest,src,..} if stream.handles.contains(dest) => out.push(cleanup::copy(*dest,*src)),
@@ -2648,14 +2654,35 @@ impl<'a> Pool<'a> {
                 if helper && self.checked_index && f.ret_ty == Some(MirTy::HeapRef)
                     && f.ret_hi_ty.is_none() && terminal_blocks.len()==1 && shape.is_none()
                     && let Some(record)=managed::Returned::inspect(i,rest,&uses,&f.types,&self.startup.registry)
+                    && record.consumed==rest.len() && uses[record.value.index()]==record.fields.len()+1
                     && matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:None,more}) if *v==record.value && more.is_empty())
                 {
                     if !protected.is_empty() || flat_return.is_some() {return None;}
                     let key=label?.0;
-                    let slots=record.publish(&mut f.types,out,&borrowed,&mut owned)?;
+                    let slots=record.publish(&mut f.types,out,&borrowed,&mut owned,None)?;
                     if self.shapes.insert(key,record.fields).is_some(){return None;}
                     flat_return=Some((record.value,key,slots));
                     break;
+                }
+                // Reconstruct a flat record from pinned projections. Publish
+                // into independent local watches before allowing the source
+                // to expire. A repeated site would reuse its frame too soon.
+                if self.checked_index && matches!(i, Alloc{kind:MirAllocKind::Object{..},..})
+                    && !backedges.iter().any(|edge| edge.contains(&bid))
+                    && let Some(record)=managed::Returned::inspect(i,rest,&uses,&f.types,&self.startup.registry)
+                    && record.sources.iter().any(|v| projections.contains(v))
+                    && protected.is_empty() && owned.is_empty()
+                    && record.fields.iter().zip(&record.sources).all(|(field,v)|
+                        !matches!(field,managed::Field::Text) || borrowed.contains(v))
+                {
+                    let key = (0..=u32::MAX).rev().find(|k| {
+                        !self.shapes.contains_key(k) && !bodies.iter().any(|b| b.entry == Some(Label(*k)))
+                    })?;
+                    record.publish(&mut f.types,out,&borrowed,&mut owned,Some(&mut views))?;
+                    objects.insert(record.value,(key,uses[record.value.index()].checked_sub(record.fields.len())?));
+                    self.shapes.insert(key,record.fields);
+                    body=&rest[record.consumed..];
+                    continue;
                 }
                 // A replacement at the same static call site invalidates its
                 // previous borrows. No escapes, back edges or stores.
@@ -5845,6 +5872,14 @@ impl<'a> Pool<'a> {
                         if borrows_product && !kinds.iter().all(|k| matches!(k, Kind::Word | Kind::Text)) {
                             return None;
                         }
+                        // An owned tagged error has no borrow of its receiver.
+                        // Keep any writable or nested receiver on the stricter path.
+                        let read_only_record = passes_record && kinds.iter().all(|kind| match kind {
+                            Kind::Record(key) => self.shapes.get(key).is_some_and(|fields|
+                                fields.iter().all(|f| matches!(f, managed::Field::Text | managed::Field::Number(_)))),
+                            Kind::Word | Kind::Text => true,
+                            _ => false,
+                        });
                         let returned = self.function(*target, kinds, facts, bodies)?;
                         if borrows_product && !matches!(returned, Kind::Word | Kind::Owned | Kind::OwnedTagged | Kind::TextResult) {
                             return None;
@@ -5903,7 +5938,7 @@ impl<'a> Pool<'a> {
                                 local.managed.insert(a);
                             }
                         }
-                        if passes_record && !short_loan && !matches!(returned, Kind::RecordIdentity(_) | Kind::Indexed{..} | Kind::Structured(_) | Kind::Word | Kind::Owned|Kind::Child|Kind::ExitCode) {
+                        if passes_record && !short_loan && !(read_only_record && returned==Kind::OwnedTagged) && !matches!(returned, Kind::RecordIdentity(_) | Kind::Indexed{..} | Kind::Structured(_) | Kind::Word | Kind::Owned|Kind::Child|Kind::ExitCode) {
                             return None;
                         }
                         self.failure = format!(
@@ -6144,8 +6179,8 @@ impl<'a> Pool<'a> {
                                 let hi = (*dest_hi)?;
                                 let [
                                     Const {
-                                        dest: zero,
-                                        c: MirConst::I64(0),
+                                        dest: expected,
+                                        c: MirConst::I64(tag @ (0 | 1)),
                                     },
                                     Cmp {
                                         dest: test,
@@ -6164,8 +6199,13 @@ impl<'a> Pool<'a> {
                                 else {
                                     return None;
                                 };
+                                // Compare against either Result discriminant.
+                                // Only the error successor may observe the owner.
+                                let (taken,not_taken) = if *tag == 1 {
+                                    (not_taken,taken)
+                                } else { (taken,not_taken) };
                                 if *lhs != hi
-                                    || rhs != zero
+                                    || rhs != expected
                                     || cond != test
                                     || preds[not_taken.index()] != 1
                                     || uses[hi.index()] != 1
@@ -8102,7 +8142,7 @@ fn empty_view(target: Label, bodies: &[NativeBody]) -> Option<Kind> {
 // accompany these arguments only if the callee cannot store into them,
 // publish them to its caller or pass an alias to another helper.
 fn reads_only(f: &MirFunc, kinds: &[Kind]) -> bool {
-    let mut inputs: BTreeSet<_> = f
+    let inputs: BTreeSet<_> = f
         .params
         .iter()
         .zip(kinds)
@@ -8111,6 +8151,17 @@ fn reads_only(f: &MirFunc, kinds: &[Kind]) -> bool {
     if inputs.is_empty() || kinds.len() != f.params.len() {
         return false;
     }
+    observes_only(f, inputs, None)
+}
+
+// A loan on a refillable byte buffer must stay isolated across every
+// loop merge. Ordinary immutable row inputs may merge with other rows.
+fn observes_only(
+    f: &MirFunc,
+    mut inputs: BTreeSet<ValueId>,
+    mut loans: Option<&mut Vec<(Label,usize,usize)>>,
+) -> bool {
+    let isolated = loans.is_some();
     loop {
         let count = inputs.len();
         for b in &f.blocks {
@@ -8126,8 +8177,18 @@ fn reads_only(f: &MirFunc, kinds: &[Kind]) -> bool {
                     } => {
                         inputs.insert(*dest);
                     }
-                    ArrayLen { array, .. } | Index { array, .. } if inputs.contains(array) => (),
-                    KeepAlive { .. } | ClearWord { .. } => (),
+                    ArrayLen { array, .. } if inputs.contains(array) => (),
+                    Index { array, dest, .. } if inputs.contains(array)
+                        && (!isolated || matches!(f.ty(*dest), MirTy::Bool | MirTy::I64)) => (),
+                    Call {target, args, ..} if isolated => {
+                        let Some(pending) = loans.as_deref_mut() else {return false};
+                        let mut positions = args.iter().enumerate()
+                            .filter(|(_,v)| inputs.contains(*v)).map(|(k,_)| k);
+                        let Some(index) = positions.next() else {return false};
+                        if positions.next().is_some() {return false}
+                        if inputs.len()==count { pending.push((*target,args.len(),index)); }
+                    }
+                    KeepAlive { .. } | ClearWord { .. } if !isolated => (),
                     _ => return false,
                 }
             }
@@ -8139,7 +8200,11 @@ fn reads_only(f: &MirFunc, kinds: &[Kind]) -> bool {
             }
         }
         if inputs.len() == count {
-            return true;
+            return !isolated || f.blocks.iter().flat_map(|b| &b.insts).all(|i| match i {
+                Phi { dest, args, .. } if inputs.contains(dest) =>
+                    args.iter().all(|(_,v)| inputs.contains(v)),
+                _ => true,
+            });
         }
     }
 }

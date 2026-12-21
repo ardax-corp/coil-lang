@@ -647,6 +647,7 @@ pub(super) fn image_plan(
 // addressable frame. Each managed field has an independent caller watch.
 // Refuse foreign layouts, destructors and incomplete or overlapping stores.
 pub(super) struct Returned {
+    pub consumed: usize,
     pub value: ValueId,
     pub fields: Vec<Field>,
     pub sources: Vec<ValueId>,
@@ -685,7 +686,7 @@ impl Returned {
             || common::is_record_type_id(*type_id)
             || object != raw
             || uses[raw.index()] != 1
-            || uses[value.index()] != *nfields as usize + 1
+            || uses[value.index()] <= *nfields as usize
             || *nfields as usize > common::PACKED_KIND_WORDS
         {
             return None;
@@ -740,8 +741,7 @@ impl Returned {
             fields.push(field);
             sources.push(*src);
         }
-        if stores.next().is_some()
-            || !fields.iter().any(|f| matches!(f, Field::Text))
+        if !fields.iter().any(|f| matches!(f, Field::Text))
             || *kinds
                 != common::pack_word_kinds(fields.iter().map(|f| {
                     if matches!(f, Field::Text) {
@@ -754,6 +754,7 @@ impl Returned {
             return None;
         }
         Some(Self {
+            consumed: rest.len() - stores.len(),
             value: *value,
             fields,
             sources,
@@ -766,9 +767,20 @@ impl Returned {
         out: &mut Vec<MirInst>,
         borrowed: &BTreeSet<ValueId>,
         owned: &mut BTreeSet<ValueId>,
+        local: Option<&mut Views>,
     ) -> Option<Vec<ValueId>> {
-        let frame = fresh(types);
-        let mut slots = vec![frame];
+        let slots = if let Some(views) = local {
+            destination(&self.fields, types, out, views)
+        } else {
+            let owners = self
+                .fields
+                .iter()
+                .filter(|f| matches!(f, Field::Text))
+                .count();
+            (0..=owners).map(|_| fresh(types)).collect()
+        };
+        let frame = slots[0];
+        let mut watches = slots.iter().skip(1);
         // Arm all pending moves before the first fallible borrowed copy.
         for (&src, field) in self.sources.iter().zip(&self.fields).rev() {
             if matches!(field, Field::Text) && owned.contains(&src) {
@@ -778,8 +790,7 @@ impl Returned {
         for (index, (&src, field)) in self.sources.iter().zip(&self.fields).enumerate() {
             let mut word = src;
             if matches!(field, Field::Text) {
-                let owner = fresh(types);
-                slots.push(owner);
+                let owner = *watches.next()?;
                 if owned.remove(&src) {
                     out.push(direct(fresh(types), "rf_disarm", &[src]));
                 } else if borrowed.contains(&src) {

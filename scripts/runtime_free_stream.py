@@ -56,6 +56,29 @@ def check(base):
     buf = data.read_bytes()
     payload = f"{len(buf)} {sum(buf)}".encode()
     for mode in ("host", "strict", "probe"):
+        app = package("refill", mode)
+        args = dict(RF_PARSE_CASE="1", RF_RECORD_EXIT="1", RF_FAULT="0") if mode == "probe" else {}
+        for path, status, output in ((empty, 0, b"0 0"), (data, 0, payload),
+                                     (base, 23, b"broken"), (missing, 23, b"unavailable")):
+            run(app, output, status, [path], RF_OPEN=str(int(path != missing)), **args)
+    run(app, b"broken", 23, [data], RF_IO_ERROR="1", RF_OPEN="1", **args)
+    package("refill", "mutation", lambda s: s.replace("let j=0;", "buf.push(0); let j=0;"), True)
+    print("borrowed chunk across helper loop, wildcard errors, rollback and mutation rejection passed")
+
+    for name, expected, count in (("rebuild", "πvalue π!".encode(), 4),
+                                  ("record_error", b"rejected test", 5)):
+        for mode in ("host", "strict", "probe"):
+            app = package(name, mode)
+            run(app, expected, RF_PARSE_CASE="1", RF_FAULT="0")
+        # Each field must have its own armed watch when the next copy fails.
+        for n in range(1, count + 1):
+            run(app, b"", 1, RF_PARSE_CASE="1", RF_FAULT=str(n))
+        print(name, "hosted/strict parity and", count, "allocation failures passed")
+    for mode in ("host", "strict"):
+        run(package("record_error", mode, lambda s: s.replace("opts.n == 1", "opts.n == 2")), b"")
+    print("record receiver success passed")
+
+    for mode in ("host", "strict", "probe"):
         app = package("chunks", mode)
         env = dict(RF_PARSE_CASE="1", RF_RECORD_EXIT="1", RF_FAULT="0") if mode == "probe" else {}
         for path, status, output in ((empty, 0, b"0 0"), (data, 0, payload),

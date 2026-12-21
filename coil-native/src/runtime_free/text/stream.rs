@@ -18,7 +18,53 @@ pub(super) fn needed(f: &MirFunc) -> bool {
         .any(|i| host(i, "read"))
 }
 
-pub(super) fn plan(f: &mut MirFunc, bodies: &[NativeBody], strings: &[Text]) -> Option<Plan> {
+// Follow the loan through direct calls. Prove every reachable formal
+// before the next refill. The body still undergoes ordinary typed
+// lowering, including bounds checks and the recursion gate.
+fn observes(
+    target: Label,
+    args: &[ValueId],
+    data: ValueId,
+    bodies: &[NativeBody],
+    reason: &mut &'static str,
+) -> Option<()> {
+    *reason = "aliased buffer argument";
+    if args.iter().filter(|&&x| x == data).count() != 1 {
+        return None;
+    }
+    let mut pending = vec![(target, args.len(), args.iter().position(|&v| v == data)?)];
+    let mut visited = BTreeSet::new();
+    while let Some((target, arity, pos)) = pending.pop() {
+        if !visited.insert((target.0, arity, pos)) {
+            continue;
+        }
+        *reason = "buffer loan to a helper with an unsupported return or cleanup pad";
+        let callee = &bodies.iter().find(|b| b.entry == Some(target))?.mir;
+        if callee.params.len() != arity
+            || callee.cleanup.is_some()
+            || callee.ret_hi_ty.is_some()
+            || !callee.ret_more_tys.is_empty()
+            || !matches!(callee.ret_ty, Some(MirTy::I64 | MirTy::Bool) | None)
+        {
+            return None;
+        }
+        let input = *callee.params.get(pos)?;
+        *reason = "buffer alias, mutation or escape in helper";
+        if callee.ty(input) != MirTy::HeapRef
+            || !observes_only(callee, BTreeSet::from([input]), Some(&mut pending))
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+pub(super) fn plan(
+    f: &mut MirFunc,
+    bodies: &[NativeBody],
+    strings: &[Text],
+    reason: &mut &'static str,
+) -> Option<Plan> {
     let mut p = Plan::default();
     if !needed(f) {
         return Some(p);
@@ -85,7 +131,7 @@ pub(super) fn plan(f: &mut MirFunc, bodies: &[NativeBody], strings: &[Text]) -> 
         || strings.get(*idx as usize)?.as_str() != "r"
         || (dest, one, bit, zero, *test) != (lhs, rhs, x, y, cond)
         || fail == ok
-        || uses[dest.index()] != 3
+        || !matches!(uses[dest.index()], 2 | 3)
         || [mode, one, bit, zero, test]
             .iter()
             .any(|v| uses[v.index()] != 1)
@@ -105,7 +151,10 @@ pub(super) fn plan(f: &mut MirFunc, bodies: &[NativeBody], strings: &[Text]) -> 
         return None;
     }
     p.open = Some(*dest);
-    p.failed = Some(fail);
+    // A wildcard Err arm consumes no payload. Still emit its original
+    // control-flow edge so user cleanup and error translation run.
+    p.failed = (uses[dest.index()] == 3).then_some(fail);
+    *reason = "read or EOF result";
     p.handles.insert(*fd);
     let mut buffers = BTreeSet::new();
     let mut results = BTreeMap::new();
@@ -137,7 +186,8 @@ pub(super) fn plan(f: &mut MirFunc, bodies: &[NativeBody], strings: &[Text]) -> 
                 else {
                     return None;
                 };
-                if scrutinee != *dest || uses[dest.index()] != 3 || taken == not_taken {
+                if scrutinee != *dest || !matches!(uses[dest.index()], 2 | 3) || taken == not_taken
+                {
                     return None;
                 }
                 let [value] = payloads.as_slice() else {
@@ -154,18 +204,20 @@ pub(super) fn plan(f: &mut MirFunc, bodies: &[NativeBody], strings: &[Text]) -> 
                 if v != value || *s != scrutinee {
                     return None;
                 }
-                let Some(MatchPayload {
-                    dest: e,
-                    scrutinee: s,
-                    index: 0,
-                }) = f.blocks[not_taken.index()].insts.first()
-                else {
-                    return None;
-                };
-                if *s != scrutinee || uses[e.index()] != 1 {
-                    return None;
+                if uses[dest.index()] == 3 {
+                    let Some(MatchPayload {
+                        dest: e,
+                        scrutinee: s,
+                        index: 0,
+                    }) = f.blocks[not_taken.index()].insts.first()
+                    else {
+                        return None;
+                    };
+                    if *s != scrutinee || uses[e.index()] != 1 {
+                        return None;
+                    }
+                    p.errors.insert(*e);
                 }
-                p.errors.insert(*e);
                 p.values.insert(*value);
                 results.insert(b.id, scrutinee);
                 let next = &f.blocks[taken.index()];
@@ -225,6 +277,7 @@ pub(super) fn plan(f: &mut MirFunc, bodies: &[NativeBody], strings: &[Text]) -> 
             break;
         }
     }
+    *reason = "descriptor flow or close";
     let mut roots = 0;
     let mut state = BTreeMap::new();
     let mut work = vec![(f.entry, false)];
@@ -237,6 +290,7 @@ pub(super) fn plan(f: &mut MirFunc, bodies: &[NativeBody], strings: &[Text]) -> 
         }
         let b = &f.blocks[id.index()];
         for i in &b.insts {
+            *reason = "buffer allocation";
             if buffers.contains(&i.dest()) {
                 match i {
                     Call { target, .. } if capacity_view(*target, bodies, common::WORD_BYTE) => {
@@ -247,6 +301,7 @@ pub(super) fn plan(f: &mut MirFunc, bodies: &[NativeBody], strings: &[Text]) -> 
                 }
             }
             for v in i.operands() {
+                *reason = "descriptor use";
                 if p.handles.contains(&v) {
                     match i {
                         Phi { args, .. }
@@ -269,8 +324,10 @@ pub(super) fn plan(f: &mut MirFunc, bodies: &[NativeBody], strings: &[Text]) -> 
                         _ => return None,
                     }
                 } else if buffers.contains(&v) {
+                    *reason = "buffer escape or mutation";
                     match i {
                         Index { array, .. } | ArrayLen { array, .. } if *array == v => (),
+                        Call { target, args, .. } => observes(*target, args, v, bodies, reason)?,
                         Phi { .. } | GcBarrier { .. } | ArrayPush { .. }
                             if buffers.contains(&i.dest()) => {}
                         HostInvoke { args, .. }
@@ -282,6 +339,7 @@ pub(super) fn plan(f: &mut MirFunc, bodies: &[NativeBody], strings: &[Text]) -> 
                 }
             }
         }
+        *reason = "descriptor flow or close";
         let term = b.term.as_ref()?;
         if term
             .uses()
@@ -297,6 +355,7 @@ pub(super) fn plan(f: &mut MirFunc, bodies: &[NativeBody], strings: &[Text]) -> 
             work.push((next, live || next == ok));
         }
     }
+    *reason = "allocation count or unreachable block";
     if roots != 1 || state.len() != f.blocks.len() {
         return None;
     }
