@@ -2247,6 +2247,7 @@ int main(void) {
         let lib = dir.join("libgame.a");
         let src = r#"use mem::host::{alloc, resize, free};
 use mem::raw::{store64, load64};
+use string::{from_bytes, to_bytes};
 
 #[no_alloc]
 fn probe() -> int {
@@ -2272,6 +2273,20 @@ extern fn check_host() -> int {
     return probe();
 }
 
+extern fn roundtrip(int n) -> int {
+    let bytes: Vec<byte> = [];
+    for i in 0..n {
+        bytes.push(65 as byte);
+    }
+    let text = match from_bytes(bytes) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "invalid",
+    };
+    bytes[0] = 66 as byte;
+    let copy = to_bytes(text);
+    return (bytes[0] as int) + (copy[0] as int) + copy.len();
+}
+
 extern fn grow(int n) -> int {
     let xs: Vec<int> = Vec::new();
     let i = 0;
@@ -2289,8 +2304,11 @@ extern fn grow(int n) -> int {
 #include <stdio.h>
 #include "game.h"
 static int state, allocations, resizes, frees;
+// An owned 137-byte decode and its exact-size byte copy, plus the owner word.
+static int exact_allocs, exact_frees;
 static void *take(size_t n, void *u) {
     if (u != &state) abort();
+    if (n == 137 + 8) exact_allocs++;
     allocations++;
     return malloc(n);
 }
@@ -2302,6 +2320,7 @@ static void *change(void *p, size_t old, size_t n, void *u) {
 }
 static void give(void *p, size_t n, void *u) {
     if (u != &state || n == 0) abort();
+    if (n == 137 + 8) exact_frees++;
     frees++;
     free(p);
 }
@@ -2313,7 +2332,9 @@ int main(void) {
     if (coil_set_buffer_allocator(take, change, give, &state)) return 4;
     int a = allocations, r = resizes, f = frees;
     if (grow(10000) != 9999) return 5;
+    if (roundtrip(137) != 66 + 65 + 137) return 6;
     coil_runtime_free(rt);
+    if (exact_allocs < 2 || exact_frees != exact_allocs) return 7;
     printf("%d %d %d\n", allocations > a, resizes > r, frees > f);
     return 0;
 }

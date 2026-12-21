@@ -1,0 +1,32 @@
+// @output 9\nabcdefghijklmnopqrstuvwxyz0123456789é7\n
+use io::sync::println;
+use string::{from_bytes, to_bytes};
+
+#[inline(never)]
+fn keep(int n) -> string {
+    let source = "abcdefghijklmnopqrstuvwxyz0123456789é" + n.show();
+    let bytes = to_bytes(source);
+    let text = match from_bytes(bytes) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "decode failed",
+    };
+    bytes[0] = 33 as byte;
+    let rows: Vec<string> = Vec::with_capacity(1);
+    rows.push(text);
+    let saved = rows[0];
+    let alias = rows;
+    for i in 0..128 {
+        rows.push(source + i.show());
+    }
+    rows[0] = "replaced";
+    if alias[0] != source || alias.len() != 1 {
+        return "alias changed";
+    }
+    rows = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    let _ = println(rows[9]);
+    return saved;
+}
+
+fn main() {
+    let _ = println(keep(7));
+}

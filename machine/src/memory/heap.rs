@@ -3878,15 +3878,12 @@ impl ObjArray {
 
     /// Classify `elements` against `heap` up front.
     pub fn from_values(elements: Vec<Value>, heap: &Heap) -> Self {
+        Self::from_raw_values(rawbuf::from_vec(elements), heap)
+    }
+
+    pub(crate) fn from_raw_values(elements: RawBuf<Value>, heap: &Heap) -> Self {
         let may_hold_refs = elements.iter().any(|v| heap.may_be_ref(*v));
-        Self {
-            accounted: elements.capacity() * mem::size_of::<Value>(),
-            data: ArrayData::Words(rawbuf::from_vec(elements)),
-            may_hold_refs,
-            elem_kind: common::WORD_UNKNOWN,
-            stride: 1,
-            tag_mask: 0,
-        }
+        Self { may_hold_refs, ..Self::from_raw_words(elements) }
     }
 
     /// `self` stamped with element kind `kind` ([`Self::set_elem_kind`]),
@@ -3909,9 +3906,13 @@ impl ObjArray {
 
     /// A packed byte array (one byte per element).
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self::from_raw_bytes(rawbuf::from_vec(bytes))
+    }
+
+    pub(crate) fn from_raw_bytes(bytes: RawBuf<u8>) -> Self {
         Self {
             accounted: bytes.capacity(),
-            data: ArrayData::Bytes(rawbuf::from_vec(bytes)),
+            data: ArrayData::Bytes(bytes),
             may_hold_refs: false,
             elem_kind: common::WORD_UNKNOWN,
             stride: 1,
@@ -3947,11 +3948,15 @@ impl ObjArray {
 
     /// A lane array of the elements laid out in `words` (`k` each).
     pub fn from_lanes(words: Vec<Value>, k: usize, tag_mask: u64) -> Self {
+        Self::from_raw_lanes(rawbuf::from_vec(words), k, tag_mask)
+    }
+
+    pub(crate) fn from_raw_lanes(words: RawBuf<Value>, k: usize, tag_mask: u64) -> Self {
         assert!(k >= 2 && words.len().is_multiple_of(k), "lane words are whole elements");
         Self {
             accounted: words.capacity() * mem::size_of::<Value>(),
             may_hold_refs: tag_mask != 0 && !words.is_empty(),
-            data: ArrayData::Lanes { words: rawbuf::from_vec(words) },
+            data: ArrayData::Lanes { words },
             elem_kind: common::WORD_UNKNOWN,
             stride: Self::stride_of(k),
             tag_mask,

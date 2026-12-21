@@ -36,8 +36,7 @@ fn pack_vec_element(heap: &mut Heap, value: Option<Value>, kind: u8) -> Value {
 /// `Vec::with_capacity(n) -> Vec<T>` — empty growable array with reserved capacity.
 pub fn host_vec_with_capacity(heap: &mut Heap, args: &[Value]) -> Value {
     let n = args.first().map(|v| v.as_int()).unwrap_or(0).max(0) as usize;
-    let elements = Vec::with_capacity(n);
-    let (obj, _) = heap.alloc(ObjArray::new(elements), Object::Array);
+    let (obj, _) = heap.alloc(ObjArray::with_capacity(n), Object::Array);
     Value::from(obj.addr())
 }
 

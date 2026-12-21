@@ -1127,9 +1127,12 @@ embeddings with a custom chunk allocator still get dedicated mappings
 for requests above the slab limit.
 A resize within one small size class keeps the address. Other resizes copy
 the common prefix and release the old storage only after allocation succeeds.
-The runtime uses the system allocator for buffers created without an active
-strategy and for alignments above eight bytes. The owner word records that
-choice too. Runtime scratch space and the string intern table remain separate.
+Unbound buffers use Coil's linked system byte operations when available.
+They bypass provider selection so layout probes cannot preempt a later
+embedding registration. Alignments above eight bytes and unbound buffers
+on other builds use the Rust global allocator. The owner word and padded
+alignment determine the release path even after another strategy binds.
+Runtime scratch space and the string intern table remain separate.
 
 ## Checks
 

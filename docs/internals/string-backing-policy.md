@@ -21,6 +21,10 @@ string API nor the MIR archive or host native IDs.
   selects a shared copy. A long, valid slice of a shared value keeps its
   buffer with an offset and zero charge. A long slice of owned text starts
   a new shared buffer.
+- Owned and shared text both use the byte vector's storage. Shared text
+  reserves the existing atomic header at the front, then freezes the vector
+  with its actual capacity. Only the last owner reconstructs the allocation
+  for release. Readers only see validated UTF-8 in their immutable range.
 - A shared join asks the host to claim the tail using a checked atomic
   compare-and-exchange. A successful claim charges just the appended bytes.
   If the tail moved or space ran out, the machine consults the join row
@@ -79,7 +83,12 @@ include the following.
   restores the reference before entering ordinary release. The hook
   accounts for the slot and pushes it on the nursery free list only
   after acquiring permission to dispose of the payload.
-- `rawbuf.rs` still supports global backing when a pool is unavailable.
+- With no pool, the global marker selects the linked Coil system byte
+  operations for ordinary buffers on targets with `coil_linked_system_bytes`.
+  Over-aligned storage and other targets use the Rust global allocator.
+  The marker and padded alignment select the same allocator for growth
+  and release even if a driver or embedding provider binds later. Startup
+  probes must not freeze provider registration.
   The layout of owned strings uses the existing checked byte-array probe.
   Its real, nonempty `RawBuf<u8>` has distinct pointer, length and capacity
   words. The array and string probes share only offsets, never a buffer or
