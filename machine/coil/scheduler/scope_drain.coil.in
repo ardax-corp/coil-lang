@@ -1,0 +1,44 @@
+use task::{scope, Scope, Channel, ChannelError};
+use io::{write, stdout};
+use string::to_bytes;
+use env::exit;
+
+fn send_when_full(Channel<int> ch) -> int {
+    let result = match ch.send(3) {
+        Result::Err(ChannelError::Closed) => 1,
+        default => 0,
+    };
+    return result;
+}
+
+fn main() {
+    let ch: Channel<int> = task::channel(2);
+    let r = scope(fn (Scope s) use (ch) {
+        let _ = ch.send(1);
+        let _ = ch.send(2);
+        let t = s.spawn(fn () use (ch) {
+            return send_when_full(ch);
+        });
+        task::yield_now();
+        ch.close();
+        ch.close();
+        let shut = t.join().unwrap_or(0);
+        let a = match ch.recv() {
+            Result::Ok(n) => n,
+            Result::Err(_) => 0,
+        };
+        let b = match ch.recv() {
+            Result::Ok(n) => n,
+            Result::Err(_) => 0,
+        };
+        let empty = match ch.recv() {
+            Result::Err(ChannelError::Closed) => 4,
+            default => 0,
+        };
+        return shut * 1000 + a * 100 + b * 10 + empty;
+    });
+    if r.unwrap_or(0) != 1124 {
+        exit(53);
+    }
+    let _ = write(stdout(), to_bytes("drained"));
+}

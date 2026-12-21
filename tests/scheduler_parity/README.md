@@ -47,21 +47,23 @@ program uses tasks.
 
 See [the scheduler instructions](../../machine/coil/scheduler/README.md)
 for the exact revision, patches and `scope_parity.sh` command. This command
-runs each original source unchanged. It also exercises three typed
-scope controls and the `plain` app. These four cases require strict parity. They cannot satisfy
+runs each original source unchanged. It also exercises five typed
+scope controls and the `plain` app. These six cases require strict parity. They cannot satisfy
 the original fixtures below. A hosted binary may include both the
 scheduler and coil-rt, including in the no-task case.
 
 ## Pending
 
-The original `task_park` and `task_fail` currently stop at
-unsupported managed channel captures with the typed pass enabled. Channels, panicking sibling cancellation, general
-TaskError propagation and the helper-based spawn remain pending. The
-original `no_task` stops at the call to outer. Its defer and println
-path must pass unchanged. The hosted stream tests exercise read_to_end
+The original `task_park` reaches `Show__int__show` block 0. Strict AOT
+rejects its HeapRef return. A separate no-task function that calls
+`write(stdout(), to_bytes(n.show()))` reproduces that error. `task_fail`
+returns the full `t.join()` value from its scope, which the bounded join
+projection rejects. Panic propagation and sibling cancellation remain
+pending. The original `no_task` stops at the call to outer. Its defer
+and println path must pass unchanged. The hosted stream tests exercise read_to_end
 and local close. Closing a channel or stream gives the waiter an error
 and normal return, distinct from task cancellation. Strict read_to_end,
-channel and stream adapters remain pending. A raw descriptor CLOSED
+general channels and stream adapters remain pending. A raw descriptor CLOSED
 outcome alone does not establish this parity.
 
 A strict build the compiler refuses (the flag is unknown, or the profile

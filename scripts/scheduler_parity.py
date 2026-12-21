@@ -65,7 +65,11 @@ SCHEDULER_PATTERN = (
     r"|swapcontext|makecontext|libcontext\.a"
 )
 SCHEDULER = HERE / "machine" / "coil" / "scheduler"
-CONTROLS = {"scope_range": (True, True), "scope_probe": (True, True), "scope_vector": (True, True), "plain": (False, True)}
+CONTROLS = {
+    "scope_channel": (True, True), "scope_drain": (True, True),
+    "scope_range": (True, True), "scope_probe": (True, True),
+    "scope_vector": (True, True), "plain": (False, True),
+}
 
 
 PASS, FAIL, PENDING = "pass", "FAIL", "pending"

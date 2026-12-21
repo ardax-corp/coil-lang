@@ -1,0 +1,77 @@
+use prelude::num::wrapping_add;
+use task::{scope, Scope, Channel, ChannelError, Task, TaskError};
+use env::exit;
+use io::{write, stdout};
+use string::to_bytes;
+
+fn closed() {
+    let _ = write(stdout(), to_bytes("C"));
+}
+
+fn resumed() {
+    let _ = write(stdout(), to_bytes("r"));
+}
+
+class Guard {
+    pub n: int,
+}
+
+impl Guard {
+    fn drop() {
+        if self.n == 1 {
+            let _ = write(stdout(), to_bytes("i"));
+        } else {
+            let _ = write(stdout(), to_bytes("o"));
+        }
+    }
+}
+
+fn inner(Channel<int> ch, int seed) -> int {
+    let guard = new Guard(1);
+    let saved = wrapping_add(seed, seed);
+    let n = match ch.recv() {
+        Result::Ok(v) => v,
+        Result::Err(ChannelError::Closed) => {
+            closed();
+            2
+        },
+        default => -100,
+    };
+    return wrapping_add(wrapping_add(saved, n), guard.n);
+}
+
+fn outer(Channel<int> ch, int seed) -> int {
+    let guard = new Guard(2);
+    let n = inner(ch, seed);
+    resumed();
+    return wrapping_add(n, guard.n);
+}
+
+fn start(Scope s, Channel<int> ch, int seed) -> Task<int> {
+    return s.spawn(fn () use (ch, seed) => outer(ch, seed));
+}
+
+fn main() {
+    let a: Channel<int> = task::channel(1);
+    let b: Channel<int> = task::channel(1);
+    let c: Channel<int> = task::channel(1);
+    let r = scope(fn (Scope s) use (a, b, c) {
+        let x = start(s, a, 1);
+        let y = start(s, b, 2);
+        let z = start(s, c, 3);
+        task::yield_now();
+        y.cancel();
+        let cancelled = match y.join() {
+            Result::Err(TaskError::Cancelled) => 1,
+            default => 0,
+        };
+        c.close();
+        let closed = z.join().unwrap_or(-1);
+        let _ = a.send(4);
+        let ready = x.join().unwrap_or(-1);
+        return cancelled * 10000 + closed * 100 + ready;
+    });
+    if r.unwrap_or(0) != 11109 {
+        exit(51);
+    }
+}

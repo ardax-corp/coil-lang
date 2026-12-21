@@ -7,7 +7,7 @@ generator delegation, thread spawn or hosted task runtime is involved.
 
 ## Reproduce
 
-Main at 245fa67 lacks the strict package command. Apply the four integration
+Main at 245fa67 lacks the strict package command. Apply the five integration
 patches to a detached checkout of the pinned strict compiler. From the
 scheduler checkout with a matching Rust toolchain on PATH, run
 
@@ -18,6 +18,7 @@ git -C ../strict-test apply "$PWD/machine/coil/scheduler/strict-roots.patch" \
     "$PWD/machine/coil/scheduler/strict-entry.patch"
 git -C ../strict-test apply "$PWD/machine/coil/scheduler/strict-reactor.patch"
 git -C ../strict-test apply "$PWD/machine/coil/scheduler/strict-scopes.patch"
+git -C ../strict-test apply "$PWD/machine/coil/scheduler/strict-static-words.patch"
 cp machine/coil/scheduler/{typed_scopes.rs,entry.coil.in} ../strict-test/compiler/src/
 (cd ../strict-test && cargo build --locked -p coil -p coil-rt)
 machine/coil/scheduler/smoke.sh ../strict-test/target/debug/coil
@@ -243,10 +244,62 @@ join sites and aliases. It cannot prove linearity across arbitrary loops.
   reader verifies the byte and its local, and the root joins both tasks
   and closes the descriptors. This uses a private readiness hook.
 
+## Shared integer channels
+
+The typed pass recognizes `task::Channel<int>` in checked capture lists and
+method receivers. A root-lifetime registry owns one bounded ring per channel.
+It stores the ring in the provider's existing opaque word storage. Captures
+share a logical ID even when nested calls or child stacks outlive the
+creator's frame. Closing is idempotent and leaves buffered entries available.
+The driver frees the registry after all tasks and descendants return.
+Memory scales with all channels created in one run. A cycle of waits
+without a producer can stall the driver. Hosted deadlock diagnostics,
+reference counting and general shared object lifetimes remain pending.
+
+A negative JOINING key identifies the channel and direction while a task
+is on the ordinary wait list. Positive values are child IDs. A sender or
+receiver signals the oldest opposite waiter by task ID and ticket. Closing
+signals both directions. The resumed operation rechecks the ring before
+touching the payload. The single worker cannot switch between that check
+and the operation. The transient yield request (-1) rejoins the ready FIFO
+without entering the timer or descriptor list.
+
+In integer frames, a cancelled wait takes an early return before matching
+a channel result. An ordinary caller that binds the integer from a direct
+channel-taking helper checks cancellation before continuing. The task entry
+publishes cancellation only after lexical drops. A close instead returns
+the channel error to the match. The pass projects only the Closed and
+Cancelled patterns onto distinct worker words. General TaskError values,
+panic payloads, complex expressions and arbitrary stack unwinding are
+pending. Send values must already be locals or literals. This prototype
+assumes direct imported type names for helper signatures and a single
+active scope owner. The scope argument is erased to a placeholder word.
+The saved region boundary and current worker determine the real owner.
+
+* `scope_channel` uses a helper returning Task<int> and an arrow closure.
+  The expected trace `ioCiroiro` has three parts. Cancellation drops the
+  inner and outer guards once (`io`). Closed receive runs its error arm
+  and returns normally (`Ciro`). Value delivery resumes normally (`iro`).
+  A separate numeric check validates the saved locals and join results.
+* `scope_drain` fills a ring, parks another sender, closes twice, joins
+  the sender with Closed, drains in FIFO order and observes Closed on
+  the empty ring.
+
+The new compiler handoff is `strict-static-words.patch`. In the pinned
+compiler, src/package_app/runtime_free.rs emits rf_get_word and rf_set_word
+as direct loads and stores or relaxed atomics. Marking just these helpers
+non-unwinding in cleanup.rs permits static queue access from an owning
+frame. Otherwise even a valid guarded channel wait fails the no-unwind
+check. Checked arithmetic is still excluded in such frames. The comparison
+uses explicit wrapping arithmetic over small constants. There is no new
+native provider or runtime_free.c edit.
+
 ## Spool handoff
 
 Use the existing loopback `tests/fetch.coil` at Spool 3b19c404 with its
 locked dependencies. Its hosted behavior is the integration reference.
+Channel IDs do not supply the shared ownership and mutation contract
+for Meter. Matching Cancelled does not materialize a TaskError for format.
 Strict still needs shared Meter state, task error formatting, a string
 scope return, multi-module selection and the HTTP socket adapters. Retry
 nonblocking accept, connect, read and write with corresponding interests
