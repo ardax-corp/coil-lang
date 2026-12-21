@@ -281,6 +281,7 @@ fn emit_body(
                         b.def_var(regs[dest.index()], addr);
                         continue;
                     }
+                    let operands = &sig.params;
                     let indirect = symbol.is_empty().then(||format!(":{}",sig.ret));
                     let mut sig = m.make_signature();
                     sig.params.resize(inputs.len(), AbiParam::new(I64));
@@ -292,7 +293,16 @@ fn emit_body(
                     if let Some((ty, _)) = result {
                         sig.returns.push(AbiParam::new(ty));
                     }
-                    let params: Vec<_> = inputs.iter().map(|p| read!(p)).collect();
+                    // Match hosted CArg::Int for signed 32-bit C arguments.
+                    let params: Vec<_> = inputs.iter().enumerate().map(|(k, p)| {
+                        let value = read!(p);
+                        if operands.get(k) == Some(&common::tag::INT32) {
+                            let low = b.ins().ireduce(cranelift_codegen::ir::types::I32, value);
+                            b.ins().sextend(I64, low)
+                        } else {
+                            value
+                        }
+                    }).collect();
                     // As in hosted MIR, an empty symbol denotes a typed call
                     // at operand 2. Only verified bindings enter this emitter.
                     let call = if symbol.is_empty() {

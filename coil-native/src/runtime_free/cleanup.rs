@@ -354,7 +354,10 @@ pub(super) fn normal_edges(f: &mut MirFunc) -> Option<bool> {
             HomeStore { value, .. } if f.types[value.index()] == MirTy::Bool => {
                 has_flags = true;
             }
-            HomeStore { .. } | HomeLoad { .. } | ExternCall { .. } | Panic { .. } => return None,
+            // A `defer use (x)` capture: only the unwind pad reads the home.
+            // The normal edges read the value itself, so the store goes too.
+            HomeStore { .. } => (),
+            HomeLoad { .. } | ExternCall { .. } | Panic { .. } => return None,
             _ => (),
         }
     }
@@ -369,9 +372,14 @@ pub(super) fn normal_edges(f: &mut MirFunc) -> Option<bool> {
     Some(true)
 }
 
-// A positive proof for normal-only defer. This is separate from the
-// destructor check: unknown foreign calls and recursion are not eligible.
-// Fatal allocator failure aborts the program, it never unwinds a Coil pad.
+// A positive proof for normal-only defer: every exit of the frame is a
+// return the inlined defer runs on. Strict code never unwinds a Coil pad.
+// A failed allocation or check, an arithmetic error and a panic edge all
+// end the process through rf_exit (the hosted build runs the defers there,
+// see runtime-free-thread.md), and a foreign call cannot unwind Coil
+// frames in either build. So each instruction returns or ends the
+// process, and only calls need a proof: their callee must be verified
+// itself, which keeps recursion through a provisional edge out.
 pub(super) fn ordinary(f: &MirFunc, verified: &BTreeSet<u32>) -> bool {
     for block in &f.blocks {
         if !matches!(
@@ -381,49 +389,9 @@ pub(super) fn ordinary(f: &MirFunc, verified: &BTreeSet<u32>) -> bool {
             return false;
         }
         for inst in &block.insts {
-            let safe = match inst {
-                Const { .. }
-                | Cmp { .. }
-                | Phi { .. }
-                | KeepAlive { .. }
-                | Unary {
-                    op: MirUnaryOp::Not,
-                    ..
-                }
-                | Bin {
-                    op: MirBinOp::BitAnd | MirBinOp::BitOr,
-                    ..
-                } => true,
-                Call { target, .. } => verified.contains(&target.0),
-                // write_from returns at most length-offset (or a small negative status).
-                Bin {
-                    op: MirBinOp::Add,
-                    lhs,
-                    rhs,
-                    ..
-                } => matches!(f.def_of(*rhs),
-                    Some((_,ExternCall{sig,args,..})) if sig.symbol=="rf_write_from" && args.last()==Some(lhs)),
-                ExternCall { sig, .. } => matches!(
-                    sig.symbol.as_str(),
-                    "rf_literal"
-                        | "strlen"
-                        | "rf_record"
-                        | "rf_open_view"
-                        | "rf_close_view"
-                        | "rf_copy_view"
-                        | "rf_publish"
-                        | "rf_items"
-                        | "rf_view_length"
-                        | "rf_wait_output"
-                        | "rf_write_from"
-                        | "rf_write_failed"
-                        | "coil_bootstrap_rf_append"
-                        | "coil_bootstrap_rf_output"
-                        | "coil_bootstrap_rf_drop"
-                ),
-                _ => false,
-            };
-            if !safe {
+            if let Call { target, .. } = inst
+                && !verified.contains(&target.0)
+            {
                 return false;
             }
         }

@@ -110,7 +110,7 @@ impl Compiler {
             return Vec::new();
         }
         let tests_on = self.include_tests;
-        let mut roots = vec!["main".to_string()];
+        let mut roots = self.executable_roots();
         if tests_on {
             roots.extend(self.test_body_names());
         }
