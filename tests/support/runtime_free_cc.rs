@@ -17,6 +17,9 @@ fn main() {
         copy.arg("--redefine-sym")
             .arg(format!("{prefix}{name}={prefix}test_{name}"));
     }
+    if cfg!(target_os = "linux") && env::var_os("RF_BLOCK_PROBE").is_some() {
+        copy.args(["--redefine-sym", "calloc=test_calloc"]);
+    }
     assert!(copy.arg(obj).status().unwrap().success());
     let status = Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()))
         .arg("-include")

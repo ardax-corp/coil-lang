@@ -58,6 +58,10 @@ pub(super) fn package(
     }
     let mut startup = coil_native::runtime_free::Startup {
         debug: debug.clone(),
+        allow_blocks: target.triple == "x86_64-unknown-linux-gnu"
+            && symbols.iter().any(|(lib, name)| {
+                name == "calloc" && symbols.iter().any(|(l, n)| n == "free" && l == lib)
+            }),
         sdl_owner: target.triple == "x86_64-unknown-linux-gnu"
             && symbols.iter().any(|(_, name)| name == "SDL_free")
             && symbols
@@ -342,6 +346,7 @@ pub(super) fn package(
         children,
         metadata,
         directory,
+        blocks,
         string_hash,
         float_text,
         mkdir,
@@ -382,6 +387,9 @@ pub(super) fn package(
     }
     if string_hash {
         adapter.push_str("#define RF_STRING_HASH 1\n");
+    }
+    if blocks {
+        adapter.push_str("#define RF_BLOCKS 1\n");
     }
     if directory {
         adapter.push_str("#define RF_DIRECTORY 1\n");

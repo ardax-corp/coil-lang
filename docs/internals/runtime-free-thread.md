@@ -687,7 +687,32 @@ immutable indexed record and retains each initialized column of its
 nested store before the parser releases its own views. The lowering
 checks each field against the factory MIR. It rejects custom destructors,
 repeated execution of the same publication site and unverified escapes.
-Forwarding through a wrapper that changes the error type remains unsupported.
+A checked wrapper can pass the caller's destination through to a decoder
+when the success arm returns that same immutable record. The error arm
+may convert a scalar tagged error to watched text. Propagation with
+`?` moves the error into its destination and clears the source watch.
+Unproved aliases, repeated publication and optional record escapes
+remain unsupported.
+
+The NUL-free text subset supports unsigned byte ordering with prefix and
+equality checks. A sorted insertion can copy a watched row before replacing
+its slot. Immediate `read_text(path).ok()` uses the existing file reader
+and discards the error only at the explicit projection.
+
+On GNU Linux x64 an exclusive local owner of native blocks requires a
+verified empty constructor, matching libc calloc and free, a checked
+append and a registered destructor calling the same forward release loop
+as reset. A pending allocation stays guarded until the append commits.
+Passing the owner through arbitrary loop merges remains unsupported.
+Run the Linux SDK gate from the repository root with
+
+```
+python3 -Bu scripts/runtime_free_arena.py target/debug MAINSPRING VULKAN_LIB_DIR
+```
+
+MAINSPRING must have resolved stdlib and vulkan packages in `.spool/deps`.
+The gate exercises reset, growth, final drop and allocation failures
+before exit. It does not create a graphics device.
 
 A constant record factory may return a fully initialized scalar record
 for a read-only local loan. This does not support a foreign function

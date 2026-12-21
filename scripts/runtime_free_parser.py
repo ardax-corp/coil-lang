@@ -116,7 +116,18 @@ def check_returned_values(base, build, deps):
     folder.mkdir()
     for name in (".dot", *"abcdefghijk", "π", os.fsdecode(b"\xff")):
         (folder / name).touch()
+    three = base / "three"
+    three.mkdir()
+    (base / "content").write_text("hello π")
+    (base / "bad").write_bytes(b"\xff")
+    for item in ("a", "ab", "π"):
+        (three / item).touch()
     for name, count, extra in (
+        ("forward", 77, ("--root", deps / "toml/src")),
+        ("propagate", 87, ("--root", deps / "toml/src")),
+        ("order", 0, ()),
+        ("readopt", 26, ("--allow-read",)),
+        ("sorted", 59, ("--allow-read",)),
         ("decode", 73, ("--root", deps / "toml/src")),
         ("device", 0, ()),
         ("dir", 44, ("--allow-read",)),
@@ -124,6 +135,9 @@ def check_returned_values(base, build, deps):
     ):
         src = base / (name + ".coil")
         src.write_bytes(Path(f"tests/runtime_free_parser/{name}.coil.in").read_bytes())
+        if name == "propagate":
+            decoder = (base / "forward.coil").read_text().split("// TEST", 1)[0]
+            src.write_text(decoder + src.read_text())
         check_allocations(base, build, deps, src, count, extra=extra)
 
 

@@ -321,6 +321,7 @@ pub(super) fn no_unwind(f: &MirFunc, fallible: &BTreeSet<u32>) -> bool {
                     sig.symbol.as_str(),
                     "rf_literal"
                         | "rf_equal"
+                        | "rf_compare"
                         | "coil_bootstrap_rf_output"
                         | "coil_bootstrap_rf_drop"
                         | "strlen"

@@ -20,6 +20,12 @@ pub(in crate::runtime_free) struct Shape {
     variant: bool,
 }
 impl Shape {
+    pub(super) fn mapped(self) -> bool {
+        matches!(self.form, Form::Snapshot(_))
+            && self.width == 1
+            && self.texts == 1
+            && !self.variant
+    }
     fn offset(self) -> usize {
         match self.form {
             Form::Raw => 0,
@@ -191,8 +197,28 @@ pub(super) fn hint(f: &MirFunc, bodies: &[NativeBody], depth: usize) -> Option<S
                         {
                             break;
                         }
+                        // Forward an immutable success through a COW rewrap.
+                        // Error text is only a candidate layout until finish
+                        // checks the actual owner on each returning edge.
+                        if form == Form::Text
+                            && matches!(s.form, Form::Snapshot(_))
+                            && matches!(b.insts.as_slice(),[
+                                Cast{src,dest,to:MirTy::HeapRef,..},
+                                Cow{src:a,dest:c,unique:false,field:None},
+                                GcBarrier{object,dest:d,kind:MirGcKind::Safepoint},
+                                Cast{src:e,to:MirTy::NicheRes,..}
+                            ] if *src==v && dest==a && c==object && d==e)
+                        {
+                            return Some(Shape {
+                                form: s.form,
+                                width: 1,
+                                texts: 1,
+                                variant: false,
+                            });
+                        }
                         if matches!(s.form, Form::Snapshot(_))
                             && form == Form::Text
+                            && matches!(b.insts.last(),Some(Call{dest,..}) if *dest==v)
                             && matches!(b.term,Some(Terminator::Return{lo:Some(x),..}) if x==v)
                         {
                             return Some(s);
@@ -742,6 +768,46 @@ impl State {
         self.remaining.insert(dest, uses[dest.index()]);
         Some(())
     }
+    pub(super) fn variant(&self, id: ValueId) -> bool {
+        self.values
+            .get(&id)
+            .is_some_and(|p| p.status.is_none() && p.shape.variant)
+    }
+    pub(super) fn variant_words(&mut self, id: ValueId) -> Option<[ValueId; 3]> {
+        if !self.variant(id) {
+            return None;
+        }
+        self.consume(id)?.fields.try_into().ok()
+    }
+    pub(super) fn variant_input(&mut self, id: ValueId, f: &mut MirFunc, count: usize) {
+        f.types[id.index()] = MirTy::I64;
+        let fields = [fresh(&mut f.types), fresh(&mut f.types)];
+        f.params.extend(fields);
+        self.values.insert(
+            id,
+            Payload {
+                shape: Shape {
+                    form: Form::Raw,
+                    width: 3,
+                    variant: true,
+                    texts: 0,
+                },
+                fields: vec![id, fields[0], fields[1]],
+                slots: BTreeMap::new(),
+                status: None,
+            },
+        );
+        self.remaining.insert(id, count);
+    }
+    pub(super) fn error_slot(&mut self, id: ValueId, block: BlockId) -> Option<ValueId> {
+        if !self.mapped_error(id) || self.failed.get(&id) != Some(&block) {
+            return None;
+        }
+        self.failure(id, block)?.slots.get(&0).copied()
+    }
+    pub(super) fn mapped_error(&self, id: ValueId) -> bool {
+        self.values.get(&id).is_some_and(|p| p.shape.mapped())
+    }
     pub(super) fn match_fields(
         &mut self,
         body: &[MirInst],
@@ -927,7 +993,21 @@ impl State {
                             lhs,
                             rhs,
                         } if dest == *v && constants.get(&rhs) == Some(&1) => {
-                            payload = Some(self.consume(lhs)?);
+                            payload = Some(if shape.mapped() && !self.contains(&lhs) {
+                                if types[lhs.index()] != MirTy::HeapRef
+                                    || !(owned.contains(&lhs) || borrowed.contains(&lhs))
+                                {
+                                    return None;
+                                }
+                                Payload {
+                                    shape: shape.mode(Form::Raw),
+                                    fields: vec![lhs],
+                                    slots: BTreeMap::new(),
+                                    status: None,
+                                }
+                            } else {
+                                self.consume(lhs)?
+                            });
                             words.push(rhs);
                             words.push(constant(types, out, 0));
                         }

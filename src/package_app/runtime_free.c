@@ -240,8 +240,32 @@ int64_t rf_open_view(int64_t slot) {
     top = v;
     return slot;
 }
+#ifdef RF_BLOCKS
+// Only exclusive native-owner slots have this marker. They never
+// participate in vector forwarding or value copies.
+extern int64_t coil_bootstrap_rf_clear_blocks(int64_t);
+static View native_owner;
+static void *pending_block;
+int64_t rf_mark_blocks(int64_t slot) {
+    ((View *)(intptr_t)slot)->place = &native_owner;
+    return slot;
+}
+int64_t rf_pending_block(int64_t ptr) {
+    if (pending_block) abort();
+    pending_block = (void *)(intptr_t)ptr;
+    return 0;
+}
+int64_t rf_commit_block(int64_t ptr) {
+    if (!ptr || pending_block != (void *)(intptr_t)ptr) abort();
+    pending_block = NULL;
+    return 0;
+}
+#endif
 int64_t rf_close_view(int64_t slot) {
     if ((intptr_t)top != slot) abort();
+#ifdef RF_BLOCKS
+    if (top->place == &native_owner) coil_bootstrap_rf_clear_blocks(slot);
+#endif
     coil_bootstrap_rf_release(top->block);
     top = top->prev;
     return 0;
@@ -307,6 +331,14 @@ int64_t rf_exit(int64_t code) {
 #endif
     while (watched) rf_unwatch(watched->text);
     while (top) rf_close_view((intptr_t)top);
+    // Drain the committed prefix in source order before the final,
+    // uncommitted allocation.
+#ifdef RF_BLOCKS
+    if (pending_block) {
+        free(pending_block);
+        pending_block = NULL;
+    }
+#endif
     drain_channels();
     exit((int)code);
 }
@@ -516,8 +548,14 @@ int64_t rf_publish(int64_t slot, int64_t src) {
         coil_bootstrap_rf_assign((intptr_t)p, v->block, v->length);
     return slot;
 }
+// The text profile rejects embedded NUL. Normalize libc's unsigned-byte
+// ordering to the three values used by Coil string_compare.
+int64_t rf_compare(int64_t a, int64_t b) {
+    int order = strcmp((const char *)(intptr_t)a, (const char *)(intptr_t)b);
+    return (order > 0) - (order < 0);
+}
 int64_t rf_equal(int64_t a, int64_t b) {
-    return strcmp((const char *)(intptr_t)a, (const char *)(intptr_t)b) == 0;
+    return rf_compare(a, b) == 0;
 }
 #else
 #define rf_exit exit
@@ -685,7 +723,7 @@ static int compare_names(const void *a, const void *b) {
     intptr_t x, y;
     memcpy(&x, a, sizeof x);
     memcpy(&y, b, sizeof y);
-    return strcmp((const char *)x, (const char *)y);
+    return (int)rf_compare(x, y);
 }
 int64_t rf_dir_sort(int64_t slot) {
     qsort((void *)(intptr_t)rf_items(slot), view(slot)->length, sizeof(intptr_t), compare_names);

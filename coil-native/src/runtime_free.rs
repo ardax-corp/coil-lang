@@ -55,6 +55,7 @@ mod bootstrap_bytes {
             | "coil_bootstrap_rf_byte_view"
             | "coil_bootstrap_string_offset"
             | "rf_equal"
+            | "rf_compare"
             | "coil_bootstrap_rf_output"
             | "coil_bootstrap_rf_concat"
             | "coil_bootstrap_system_free"
@@ -191,7 +192,7 @@ fn specialize<'a>(
 ) -> Option<Vec<&'a MirFunc>> {
     use MirInst::*;
     // Signed remainder has no exceptional input with a positive divisor.
-    // Keep zero and variable divisors out until the runtime trap path is shared.
+    // Accept a dynamic divisor only on an incoming edge proving positivity.
     let positive: BTreeSet<_> = f
         .blocks
         .iter()
@@ -202,6 +203,34 @@ fn specialize<'a>(
                 c: MirConst::I64(n),
             } if *n > 0 => Some(*dest),
             _ => None,
+        })
+        .collect();
+    let preds = f.preds();
+    let guarded: BTreeSet<_> = f
+        .blocks
+        .iter()
+        .filter_map(|b| {
+            let Some(Terminator::Br {
+                cond,
+                taken,
+                not_taken,
+            }) = b.term
+            else {
+                return None;
+            };
+            if taken == not_taken || taken == f.entry || preds[taken.index()].as_slice() != [b.id] {
+                return None;
+            }
+            b.insts.iter().find_map(|i| match i {
+                Cmp {
+                    dest,
+                    op: MirCmpOp::Gt,
+                    ty: MirTy::I64,
+                    lhs,
+                    rhs,
+                } if *dest == cond && positive.contains(rhs) => Some((taken, *lhs)),
+                _ => None,
+            })
         })
         .collect();
     let mut workers: Vec<&MirFunc> = Vec::new();
@@ -371,7 +400,7 @@ fn specialize<'a>(
                     ty: MirTy::I64,
                     rhs,
                     ..
-                } if text && positive.contains(rhs) => {
+                } if text && (positive.contains(rhs) || guarded.contains(&(b.id, *rhs))) => {
                     public.extend(i.operands());
                     b.insts.push(i.clone());
                 }
@@ -504,6 +533,7 @@ fn check_worker(worker: &MirFunc) -> Result<(), String> {
 
 #[derive(Default)]
 pub struct Startup {
+    pub allow_blocks: bool,
     pub allow_children: bool,
     pub gnu_decimal: bool,
     pub sdl_owner: bool,
@@ -531,6 +561,7 @@ pub struct PackageObject {
     pub retry_output: bool,
     pub process_text: bool,
     pub metadata: bool,
+    pub blocks: bool,
     pub directory: bool,
     pub string_hash: bool,
     pub float_text: bool,
@@ -619,6 +650,7 @@ pub fn object(
             pool.files && pool.process_text,
             pool.mkdir,
             pool.directory,
+            pool.blocks,
             !startup.channels.is_empty(),
         )?;
         if pool.string_hash {
@@ -692,6 +724,7 @@ pub fn object(
         children: pool.children,
         metadata: pool.metadata,
         directory: pool.directory,
+        blocks: pool.blocks,
         string_hash: pool.string_hash,
         float_text: pool.float_text,
         mkdir: pool.mkdir,

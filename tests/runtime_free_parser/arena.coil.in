@@ -1,0 +1,20 @@
+use vk::mem::Arena;
+use env::exit;
+fn use_arena() -> int {
+    let a = Arena::new();
+    let p = a.alloc(16,8);
+    let q = a.alloc(32,8);
+    if p == 0 || q == 0 || p == q {return 1;}
+    // Force growth while the ninth allocation is still pending.
+    if a.alloc(2, 8) == 0 { return 3; }
+    if a.alloc(3, 8) == 0 { return 3; }
+    if a.alloc(4, 8) == 0 { return 3; }
+    if a.alloc(5, 8) == 0 { return 3; }
+    if a.alloc(6, 8) == 0 { return 3; }
+    if a.alloc(7, 8) == 0 { return 3; }
+    if a.alloc(8, 8) == 0 { return 3; }
+    a.reset();
+    if a.alloc(8,8) == 0 {return 2;}
+    return 0;
+}
+fn main(){exit(use_arena());}
