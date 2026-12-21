@@ -3703,11 +3703,24 @@ impl<'a> Pool<'a> {
                         if object != dest
                             || uses[dest.index()] != 1
                             || uses[a.index()] != 2
-                            || constants.get(init) != Some(&0)
+                            // A one-word in/out cell can start with a live
+                            // integer. Keep byte cells zero-initialized.
+                            || !(constants.get(init) == Some(&0)
+                                || (*kinds == 1 && f.types[init.index()] == MirTy::I64))
                         {
                             return None;
                         }
-                        pending.insert(*a, (*init, if *kinds == 1 { 0 } else { 1 }));
+                        let width = if *kinds == 1 { 0 } else { 1 };
+                        // A fresh exclusive cell can flow directly to the
+                        // native call when destprop removes the initial Cow.
+                        if matches!(tail.iter().find(|i| !matches!(i, LoadStatic { .. } | Const { .. })),
+                            Some(ExternCall { args, .. }) if args.get(3..)?.contains(a))
+                        {
+                            cells.insert(*a, width);
+                            out.push(direct(*a, "rf_out_cell", &[*init]));
+                        } else {
+                            pending.insert(*a, (*init, width));
+                        }
                         body = tail;
                         continue;
                     }
@@ -4843,7 +4856,7 @@ impl<'a> Pool<'a> {
                         let mut temporary_text = Vec::new();
                         for (k, (&enc, v)) in sig.params.iter().zip(&args[3..]).enumerate() {
                             match common::decode_tag_operand(enc) {
-                                (tag::INT, 0) if f.types[v.index()] == MirTy::I64 => (),
+                                (tag::INT | tag::INT32, 0) if f.types[v.index()] == MirTy::I64 => (),
                                 (tag::STRING, 0) if borrowed.contains(v) => (),
                                 // Keep a unique temporary alive through the synchronous C borrow.
                                 // A returned string might alias the argument.
