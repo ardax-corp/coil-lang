@@ -64,6 +64,8 @@ fn channel(t: &Ty) -> bool {
     single(t, "task::Channel").is_some_and(|v| con(v, "int"))
 }
 enum Op {
+    Panic,
+    InspectScope,
     ErrorPattern(&'static str),
     Direct(&'static str),
     Method(&'static str),
@@ -117,6 +119,23 @@ impl Plan {
             }
         }
         for (index, body) in module.bodies.iter().enumerate() {
+            // A lexical scope produces only Ok or Panicked in this profile.
+            // Never project a plain join this way, since it may be Cancelled.
+            let is_scope = |id: HirId| {
+                matches!(&body.expr(id).kind,
+                H::Call{callee:Callee::Named{name,..},..} if scopes.contains(name))
+            };
+            let scoped_results: HashSet<_> = body
+                .exprs
+                .iter()
+                .filter_map(|x| match x.kind {
+                    H::Let {
+                        local,
+                        init: Some(id),
+                    } if is_scope(id) => Some(local),
+                    _ => None,
+                })
+                .collect();
             let mut projections = HashMap::new();
             let mut cancellations = HashMap::new();
             for e in &body.exprs {
@@ -172,6 +191,33 @@ impl Plan {
                 _ => Err("expected a local task handle"),
             };
             for (pos, e) in body.exprs.iter().enumerate() {
+                if let H::Builtin {
+                    op: hir::Builtin::Panic { explicit: true },
+                    args,
+                } = &e.kind
+                    && children.contains(&index)
+                    && e.node.is_some()
+                {
+                    if args.len() != 1
+                        || !body
+                            .expr(args[0])
+                            .ty
+                            .as_ref()
+                            .is_some_and(|t| con(t, "string"))
+                        || !body.ret.as_ref().is_some_and(|t| con(t, "int"))
+                    {
+                        return Err("expected a text panic in an integer child");
+                    }
+                    self.sites.insert(e.node.unwrap(), Op::Panic);
+                    continue;
+                }
+                if let H::Match { scrutinee, .. } = e.kind
+                    && (is_scope(scrutinee)
+                        || matches!(body.expr(scrutinee).kind,H::Local(k) if scoped_results.contains(&k)))
+                    && let Some(node) = e.node
+                {
+                    self.sites.insert(node, Op::InspectScope);
+                }
                 let H::Call { callee, args } = &e.kind else {
                     if let H::ForIn {
                         pat: HirPat::Bind(_),
@@ -253,6 +299,14 @@ impl Plan {
                         continue;
                     }
                     (Callee::Named { name, .. }, [lambda]) if scopes.contains(name) => {
+                        // Cancellation while draining a nested scope waits for
+                        // the last child, then exits the parent through its drops.
+                        if children.contains(&index) && body.ret.as_ref().is_some_and(|t|con(t,"int"))
+                            && body.exprs.iter().any(|x|matches!(x.kind,H::Let{init:Some(v),..} if v==HirId(pos as u32))){
+                            let id=self.guards.len();
+                            self.guards.insert(e.node.ok_or("missing scope caller")?,id);
+                            self.adapters+=&format!("fn __sc_guard{id}(){{if __sc_stopped(){{return 0;}}}}");
+                        }
                         let H::Lambda { body: index } = body.expr(*lambda).kind else {
                             return Err("scope requires a closure");
                         };
@@ -405,13 +459,12 @@ impl Plan {
         let body_names = body_args.join(",");
         let params = decl.join(",");
         let names = args.join(",");
-        self.adapters += &format!(
-            "#[inline(never)] fn __sc_body{index}({body_params})->{result}{{}}
-            fn __sc_site{index}(){{ __sc_start{index}({names}); }}"
-        );
+        self.adapters +=
+            &format!("#[inline(never)] fn __sc_body{index}({body_params})->{result}{{}}");
         if child {
             self.adapters += &format!(
-                "fn __sc_start{index}({params})->int{{ {put} return __sc_launch(__sc_p); }}"
+                "fn __sc_site{index}(){{ __sc_start{index}({names}); }}
+                fn __sc_start{index}({params})->int{{ {put} return __sc_launch(__sc_p); }}"
             );
             let finish = if result == "int" {
                 format!("__sc_finish(__sc_body{index}({names}));")
@@ -428,9 +481,9 @@ impl Plan {
             );
         } else {
             self.adapters += &format!(
-                "fn __sc_start{index}({params})->Result<int,int>{{
-                let __sc_before=__sc_open();let __sc_value=__sc_body{index}({body_names});
-                __sc_close(__sc_before);return Result::Ok(__sc_value);}}"
+                // Evaluate arguments left to right. Only the lifted body takes
+                // captures. Result publication consumes two scalar words.
+                "fn __sc_site{index}(){{ __sc_close(__sc_open(), __sc_body{index}({body_names})); }}"
             );
         }
         Ok(Op::Lift(index))
@@ -486,7 +539,7 @@ fn rewrite(
                     .templates
                     .remove(&id)
                     .ok_or("missing channel guard body")?;
-                if plan.sites.contains_key(&key) {
+                if matches!(plan.sites.get(&key), Some(Op::Method(_))) {
                     out.push(guard)
                 } else {
                     after = Some(guard);
@@ -555,6 +608,73 @@ fn rewrite(
     let Some(op) = plan.sites.remove(&key) else {
         return Ok(());
     };
+    if matches!(op, Op::Panic) {
+        let E::Panic(msg) = n.1.as_ref() else {
+            return Err("expected explicit panic");
+        };
+        let call = E::Call {
+            name: (n.0, Box::new(E::Identifier("__sc_fail"))),
+            args: Some(vec![msg.clone()]),
+        };
+        n.1 = Box::new(E::Return((n.0, Box::new(call))));
+        return Ok(());
+    }
+    if matches!(op, Op::InspectScope) {
+        let E::Match { arms, .. } = n.1.as_mut() else {
+            return Err("expected scope match");
+        };
+        for arm in arms {
+            if let Pattern::Constructor {
+                variant_name: "Err",
+                payload: PatternPayload::Tuple(ps),
+                ..
+            } = &mut arm.pattern.1
+                && let [(_, inner)] = ps.as_mut_slice()
+            {
+                if matches!(inner, Pattern::Wildcard) {
+                    continue;
+                }
+                let Pattern::Constructor {
+                    variant_name: "Panicked",
+                    payload: PatternPayload::Tuple(payload),
+                    ..
+                } = inner
+                else {
+                    return Err("only a Panicked scope error can be inspected");
+                };
+                let [(span, binding)] = payload.as_slice() else {
+                    return Err("missing panic payload");
+                };
+                match binding {
+                    Pattern::Wildcard => *inner = Pattern::Wildcard,
+                    Pattern::Binding { name } => {
+                        let span = *span;
+                        let lhs = (span, Box::new(E::Variable(name, None)));
+                        let arg = (span, Box::new(E::Identifier("__sc_panic_id")));
+                        let call = (
+                            span,
+                            Box::new(E::Call {
+                                name: (span, Box::new(E::Identifier("__sc_message"))),
+                                args: Some(vec![arg]),
+                            }),
+                        );
+                        let bind = (span, Box::new(E::Fragment(vec![lhs, call])));
+                        *inner = Pattern::Binding {
+                            name: "__sc_panic_id",
+                        };
+                        if let E::Block(lines) = arm.body.1.as_mut() {
+                            lines.insert(0, bind);
+                        } else {
+                            arm.body =
+                                (arm.body.0, Box::new(E::Block(vec![bind, arm.body.clone()])));
+                        }
+                    }
+                    _ => return Err("unsupported panic binding"),
+                }
+            }
+        }
+        return Ok(());
+    }
     // The worker ABI uses distinct CLOSED and CANCELLED words. Keep the
     // caller's pattern test and both arms, without allocating a boxed enum.
     if let Op::ErrorPattern(wanted) = op {
@@ -676,7 +796,9 @@ fn rewrite(
                 "__sc_take"
             }));
         }
-        Op::ErrorPattern(_) | Op::Decode | Op::Delay => unreachable!(),
+        Op::InspectScope | Op::Panic | Op::ErrorPattern(_) | Op::Decode | Op::Delay => {
+            unreachable!()
+        }
     }
     Ok(())
 }
@@ -782,7 +904,15 @@ pub(super) fn lower(cache: &mut CachedAst, module: &str, checker: &Checker) -> C
             *name = "__sc_root"
         }
     }
-    helpers.append(program);
-    *program = helpers;
+    // Lifted bodies need the same module imports as their original closures.
+    fn is_import(n: &Node) -> bool {
+        match n.1.as_ref() {
+            E::Use { .. } => true,
+            E::Fragment(items) => items.iter().all(is_import),
+            _ => false,
+        }
+    }
+    let at = program.iter().take_while(|node| is_import(node)).count();
+    program.splice(at..at, helpers);
     Ok(())
 }
