@@ -1,0 +1,20 @@
+use env::{args, exit};
+use string::to_bytes;
+use io::{write, stdout};
+use argv::{parse_args, strs, strs2};
+
+fn parsed_count(Vec<string> rest) -> Result<int, string> {
+    let p = parse_args(rest, strs("--name"), strs2("--lib", "--no-git"))?;
+    return p.len();
+}
+
+fn main() {
+    let a = match args() { Result::Ok(v) => v, Result::Err(_) => Vec::new(), };
+    match parsed_count(a) {
+        Result::Ok(n) => exit(n),
+        Result::Err(e) => {
+            let _ = write(stdout(), to_bytes(e));
+            exit(22);
+        },
+    }
+}

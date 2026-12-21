@@ -1,0 +1,8 @@
+fn first(string doc, int n) -> string {
+    let root=match decode_manifest(doc) {Result::Ok(v)=>v,Result::Err(_)=>{return "";},};
+    return root.key_at(n);
+}
+fn main(){
+    if first("a=1\nb=2",1)!="b" || first("a=1",4)!="" {exit(1);}
+    exit(0);
+}

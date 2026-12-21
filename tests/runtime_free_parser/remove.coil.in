@@ -1,0 +1,20 @@
+use io::file::write_text;
+use io::fs::remove_file;
+use env::exit;
+fn removed(string src) -> bool {
+    return match remove_file(src) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+}
+fn discard(string suffix) {
+    let _ = remove_file("to " + suffix);
+}
+fn main() {
+    if !removed("from π") || removed("from π") { exit(4); }
+    if removed("directory") { exit(5); }
+    discard("日");
+    let _ = write_text("out", "done");
+    let _ = write_text("directory", "fail");
+    exit(0);
+}

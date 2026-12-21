@@ -1,0 +1,25 @@
+use env::exit;
+class Configuration { pub enabled: int, }
+class Problem { pub code: int, pub source: string, pub detail: string, }
+
+fn validate(int n, string name) -> Result<int, Problem> {
+    if n < 0 { raise new Problem(n, name, "invalid"); }
+    return n;
+}
+fn configure(int n, string name) -> Result<Configuration, Problem> {
+    let value = validate(n, name)?;
+    return new Configuration(value);
+}
+fn check(int n) -> int {
+    return match configure(n, "application") {
+        Result::Ok(c) => c.enabled,
+        Result::Err(e) => {
+            if e.source != "application" || e.detail != "invalid" { return 2; }
+            return e.code;
+        },
+    };
+}
+fn main() {
+    if check(0) != 0 || check(4294967555) != 4294967555 || check(-5) != -5 { exit(9); }
+    exit(0);
+}

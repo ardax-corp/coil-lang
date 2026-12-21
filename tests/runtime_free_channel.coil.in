@@ -1,0 +1,52 @@
+use thread::{Sender, Receiver, channel, send, try_recv, close, ChannelError, SharedBuffer};
+use env::exit;
+class Pcm {
+    pub slot: int,
+    pub generation: int,
+    pub samples: SharedBuffer<float>,
+}
+static let samples: SharedBuffer<float> = SharedBuffer::new(4);
+static let other: SharedBuffer<float> = SharedBuffer::new(2);
+static let pcm_link: Result<(Sender<Pcm>, Receiver<Pcm>), ChannelError> = channel();
+static let pending: Result<(Sender<Pcm>, Receiver<Pcm>), ChannelError> = channel();
+fn main() {
+    match pending {
+        Result::Ok(pair) => {
+            let (keep, _) = pair;
+            let _ = send(keep, new Pcm(11, 17, samples));
+        },
+        Result::Err(_) => exit(10),
+    }
+    match pcm_link {
+        Result::Ok(link) => {
+            let (tx, rx) = link;
+            match try_recv(rx) { Result::Ok(_) => exit(5), Result::Err(_) => {}, }
+            let _ = send(tx, new Pcm(4, 2, samples));
+            let _ = send(tx, new Pcm(5, 3, other));
+            other.set(1, 1.25);
+            samples.set(1, 5.5);
+            let _ = close(tx);
+            let _ = close(tx);
+            match send(tx, new Pcm(9, 0, samples)) { Result::Ok(_) => exit(11), Result::Err(_) => {}, }
+            match try_recv(rx) {
+                Result::Ok(p) => {
+                    if p.slot != 4 || p.generation != 2 || p.samples.get(1) != 5.5 { exit(2); }
+                },
+                Result::Err(_) => exit(3),
+            }
+            match try_recv(rx) {
+                Result::Ok(p) => {
+                    if p.slot != 5 || p.generation != 3 || p.samples.get(1) != 1.25 { exit(6); }
+                    p.samples.set(0, 7.25);
+                },
+                Result::Err(_) => exit(7),
+            }
+            if other.get(0) != 7.25 { exit(8); }
+            match try_recv(rx) {
+                Result::Ok(_) => exit(9),
+                Result::Err(_) => {},
+            }
+        },
+        Result::Err(_) => exit(4),
+    }
+}

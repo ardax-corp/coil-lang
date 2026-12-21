@@ -1,0 +1,22 @@
+use env::{args, exit};
+use io::sync::eprintln;
+use text::Searchable;
+
+fn main() {
+    match args() {
+        Result::Ok(a) => {
+            if a.len() != 2 { exit(64); }
+            let lines = a[1].split(",");
+            let i = 0;
+            while i < lines.len() {
+                match eprintln(lines[i]) {
+                    Result::Ok(_) => {},
+                    Result::Err(_) => exit(7),
+                }
+                i = i + 1;
+            }
+            exit(0);
+        },
+        Result::Err(_) => exit(64),
+    }
+}

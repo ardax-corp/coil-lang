@@ -1,0 +1,10 @@
+use io::fs::{exists, is_file, is_dir, is_symlink};
+use env::exit;
+fn main() {
+    let code = 0;
+    if match exists("item") { Result::Ok(v) => v, Result::Err(_) => {exit(64); false}, } { code = code + 1; }
+    if match is_file("item") { Result::Ok(v) => v, Result::Err(_) => {exit(65); false}, } { code = code + 2; }
+    if match is_dir("item") { Result::Ok(v) => v, Result::Err(_) => {exit(66); false}, } { code = code + 4; }
+    if match is_symlink("item") { Result::Ok(v) => v, Result::Err(_) => {exit(67); false}, } { code = code + 8; }
+    exit(code);
+}

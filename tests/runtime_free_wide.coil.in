@@ -1,0 +1,29 @@
+// D -> INT_MAX, E -> INT_MIN, F -> 0x1_0000_0103 (low DWORD STILL_ACTIVE).
+use prelude::num::{wrapping_add, wrapping_mul};
+use thread::{spawn, join};
+extern "c" {
+    fn getchar() -> int;
+    fn putchar(int v) -> int;
+}
+fn worker(int x) -> int {
+    let edge = wrapping_add(9223372036854775807, x & 1);
+    // F adds 2^63 + 4294967556 to INT_MAX, wrapping once.
+    return wrapping_add(edge, wrapping_mul(x & 2, 4611686020574871682));
+}
+fn main() {
+    let i = 0;
+    while i < 3 {
+        let answer = match spawn(worker, getchar()) {
+            Result::Ok(t) => match join(t) {
+                Result::Ok(n) => {
+                    let expected = if i == 0 { 9223372036854775807 } else if i == 1 { wrapping_add(9223372036854775807, 1) } else { 4294967555 };
+                    if n == expected { 89 } else { 78 }
+                },
+                Result::Err(_) => 63,
+            },
+            Result::Err(_) => 33,
+        };
+        let _ = putchar(answer);
+        i = wrapping_add(i, 1);
+    }
+}

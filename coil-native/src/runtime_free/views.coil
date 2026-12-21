@@ -1,0 +1,383 @@
+// Private word ABI. Each stack view owns a prefix of a backing block.
+// Views store block, length and a link for error cleanup. Null denotes
+// empty. A null block in a nonempty view borrows argv. All stored strings
+// outlive these views. A block stores owners, initialized length, capacity,
+// the head of the owned-string chain and then pointer words. Nothing here is exposed as a Coil object.
+
+extern "c" {
+    fn coil_bootstrap_rf_detach_words(int slot) -> int;
+    fn coil_bootstrap_rf_byte_view(int slot, int n) -> int;
+    fn coil_bootstrap_rf_release(int block) -> int;
+    fn coil_bootstrap_rf_assign(int slot, int block, int len) -> int;
+    fn rf_items(int view) -> int;
+    fn rf_view_length(int view) -> int;
+    fn rf_report_panic(int line) -> int;
+    fn rf_exit(int status) -> int;
+}
+
+fn rf_release(int block) -> int {
+    if block != 0 {
+        let refs = wrapping_sub(load64(block), 1);
+        if refs == 0 {
+            // Each chain link owns one string and one reference to its
+            // predecessor. A shared prefix ends the release walk.
+            let link = load64(wrapping_add(block, 24));
+            while link != 0 {
+                let count = wrapping_sub(load64(link), 1);
+                if count != 0 {
+                    store64(link, count);
+                    break;
+                }
+                let next = load64(wrapping_add(link, 8));
+                coil_bootstrap_rf_drop(load64(wrapping_add(link, 16)));
+                coil_bootstrap_system_free(link, 32);
+                link = next;
+            }
+            let capacity = load64(wrapping_add(block, 16));
+            return coil_bootstrap_system_free(block, wrapping_add(32, capacity << 3));
+        }
+        store64(block, refs);
+    }
+    return 0;
+}
+
+fn rf_assign(int slot, int block, int len) -> int {
+    // Acquire first, including when updating a view of the same block.
+    if block != 0 {
+        store64(block, wrapping_add(load64(block), 1));
+    }
+    coil_bootstrap_rf_release(load64(slot));
+    store64(slot, block);
+    store64(wrapping_add(slot, 8), len);
+    return slot;
+}
+
+// Reserve packed capacity only on a fresh view. As in vec_reserve,
+// nonpositive extra capacity is a no-op. The release ABI counts words.
+fn rf_byte_view(int slot, int n) -> int {
+    if n <= 0 { return coil_bootstrap_rf_assign(slot, 0, 0); }
+    if n > 9223372036854775768 { return rf_exit(1); }
+    let words = wrapping_add(n, 7) >> 3;
+    let block = coil_bootstrap_system_alloc(wrapping_add(32, words << 3));
+    if block == 0 { return rf_exit(1); }
+    store64(block, 0);
+    store64(wrapping_add(block, 8), 0);
+    store64(wrapping_add(block, 16), words);
+    store64(wrapping_add(block, 24), 0);
+    return coil_bootstrap_rf_assign(slot, block, 0);
+}
+
+// Scalar arrays use word counts for both the initialized prefix and the view.
+// Reserve the whole array before publishing any initialized elements.
+fn rf_zero_words(int slot, int count) -> int {
+    if count <= 0 || count > 1152921504606846971 { return rf_exit(1); }
+    let view = coil_bootstrap_rf_byte_view(slot, count << 3);
+    let block = load64(view);
+    let i = 0;
+    while i < count {
+        store64(wrapping_add(block, wrapping_add(32, i << 3)), 0);
+        i = wrapping_add(i, 1);
+    }
+    store64(wrapping_add(block, 8), count);
+    return coil_bootstrap_rf_assign(slot, block, count);
+}
+
+// The new slot is independent of the source. Publish the initialized
+// prefix only after the bytes have been copied, including on slot reuse.
+fn rf_copy_bytes(int slot, int data, int length) -> int {
+    let view = coil_bootstrap_rf_byte_view(slot, length);
+    if length == 0 { return view; }
+    let block = load64(view);
+    memcpy(wrapping_add(block, 32), data, length);
+    store64(wrapping_add(block, 8), length);
+    return coil_bootstrap_rf_assign(slot, block, length);
+}
+
+fn rf_reserve_words(int slot, int count) -> int {
+    if count <= 0 { return coil_bootstrap_rf_byte_view(slot, 0); }
+    if count > 1152921504606846971 { return rf_exit(1); }
+    return coil_bootstrap_rf_byte_view(slot, count << 3);
+}
+
+// The additional owner pins the old prefix while replacing the slot.
+fn rf_detach_words(int slot) -> int {
+    let n = rf_view_length(slot);
+    if n == 0 { return slot; }
+    if load64(load64(slot)) != 1 {
+        let old = rf_items(slot);
+        let bytes = n << 3;
+        coil_bootstrap_rf_byte_view(slot, bytes);
+        memcpy(rf_items(slot), old, bytes);
+        let block = load64(slot);
+        store64(wrapping_add(block, 8), n);
+        coil_bootstrap_rf_assign(slot, block, n);
+    }
+    return slot;
+}
+
+fn rf_update_word(int slot, int index, int value, int line) -> int {
+    let n = rf_view_length(slot);
+    if index < 0 || index >= n { return rf_report_panic(line); }
+    coil_bootstrap_rf_detach_words(slot);
+    store64(wrapping_add(rf_items(slot), index << 3), value);
+    return 0;
+}
+
+// Both layouts use the same aligned block and word capacity. Packed
+// views have no string chain. Their initialized length counts bytes.
+fn rf_append(int slot, int view, int text, int packed) -> int {
+    let n = rf_view_length(view);
+    let at = n << 3;
+    if packed != 0 { at = n; }
+    let block = 0;
+    if view != 0 {
+        block = load64(view);
+    }
+    // Only the unobservable tail can be extended in place. If a longer
+    // version exists, fork before writing even when capacity is available.
+    let grow = true;
+    if block != 0 {
+        if load64(wrapping_add(block, 8)) == n && at < (load64(wrapping_add(block, 16)) << 3) {
+            grow = false;
+        }
+    }
+    if grow {
+        // 32 + 16*n must fit the 64-bit aligned allocation layout.
+        if n > 576460752303423485 {
+            return rf_exit(1);
+        }
+        let capacity = 8;
+        if n > 4 {
+            capacity = n << 1;
+        }
+        if packed != 0 && capacity > 64 {
+            capacity = wrapping_add(capacity, 7) >> 3;
+        }
+        block = coil_bootstrap_system_alloc(wrapping_add(32, capacity << 3));
+        if block == 0 {
+            return rf_exit(1);
+        }
+        let head = 0;
+        if view != 0 {
+            let old = load64(view);
+            if old != 0 {
+                head = load64(wrapping_add(old, 24));
+                while head != 0 {
+                    if load64(wrapping_add(head, 24)) <= n {
+                        store64(head, wrapping_add(load64(head), 1));
+                        break;
+                    }
+                    head = load64(wrapping_add(head, 8));
+                }
+            }
+        }
+        store64(wrapping_add(block, 24), head);
+        store64(block, 0);
+        store64(wrapping_add(block, 16), capacity);
+        if n != 0 {
+            memcpy(wrapping_add(block, 32), rf_items(view), at);
+        }
+    }
+    let address = wrapping_add(wrapping_add(block, 32), at);
+    if packed == 0 { store64(address, text); } else { store8(address, text); }
+    let length = wrapping_add(n, 1);
+    store64(wrapping_add(block, 8), length);
+    return coil_bootstrap_rf_assign(slot, block, length);
+}
+
+// Move the caller's watched allocation into the block. On allocation
+// failure the watch still owns it and the view has not been published.
+fn rf_adopt(int slot, int text) -> int {
+    let link = coil_bootstrap_system_alloc(32);
+    if link == 0 {
+        return rf_exit(1);
+    }
+    let head = wrapping_add(load64(slot), 24);
+    store64(link, 1);
+    store64(wrapping_add(link, 8), load64(head));
+    store64(wrapping_add(link, 16), text);
+    store64(wrapping_add(link, 24), load64(wrapping_add(slot, 8)));
+    store64(head, link);
+    return slot;
+}
+
+extern "c" {
+    fn rf_valid_text(int ptr, int length) -> int;
+}
+
+fn rf_from_bytes(int data, int length) -> int {
+    let size = wrapping_add(length, 1);
+    let copy = coil_bootstrap_system_alloc(size);
+    if copy == 0 { return rf_exit(1); }
+    if length != 0 { memcpy(copy, data, length); }
+    store8(wrapping_add(copy, length), 0);
+    let status = rf_valid_text(copy, length);
+    if status == 1 { return copy; }
+    coil_bootstrap_system_free(copy, size);
+    // Embedded NUL cannot be represented by this profile. Never truncate.
+    if status < 0 { return rf_exit(65); }
+    return 1;
+}
+
+extern "c" {
+    fn coil_bootstrap_rf_adopt(int slot, int text) -> int;
+    fn coil_bootstrap_rf_slice(int src, int first, int last) -> int;
+}
+
+// The ownership chain is ordered by initialized prefix. Replacing an
+// arbitrary entry cannot append a link in place. Build a detached prefix
+// in an already tracked scratch view. Keep all old owners (including the
+// source of the new value) alive until publication. An empty link is safe
+// to drain if the following allocation fails.
+fn rf_update_text(int slot, int index, int value, int line, int scratch) -> int {
+    let n = rf_view_length(slot);
+    if index < 0 || index >= n { return rf_report_panic(line); }
+    if n > 1152921504606846970 { return rf_exit(1); }
+    coil_bootstrap_rf_byte_view(scratch, n << 3);
+    let block = load64(scratch);
+    let i = 0;
+    while i < n {
+        let src = load64(wrapping_add(rf_items(slot), i << 3));
+        if i == index { src = value; }
+        let length = wrapping_add(i, 1);
+        store64(wrapping_add(scratch, 8), length);
+        coil_bootstrap_rf_adopt(scratch, 0);
+        let copy = coil_bootstrap_rf_slice(src, 0, 9223372036854775807);
+        if copy <= 1 { return rf_exit(1); }
+        store64(wrapping_add(load64(wrapping_add(block, 24)), 16), copy);
+        store64(wrapping_add(wrapping_add(block, 32), i << 3), copy);
+        i = length;
+    }
+    store64(wrapping_add(block, 8), n);
+    coil_bootstrap_rf_assign(slot, block, n);
+    coil_bootstrap_rf_assign(scratch, 0, 0);
+    return 0;
+}
+
+// A frame owns a chain of independent records. Each node holds its link,
+// byte size, an rf_record header and lanes, then a View per lane. Only
+// lanes selected by the compiler layout point into the inline views.
+// Publish the zeroed node before any fallible field initialization.
+fn rf_new_record(int owner, int width, int mask) -> int {
+    if width <= 0 || width > 16 { return rf_exit(1); }
+    let size = wrapping_add(32, wrapping_add(width << 5, width << 3));
+    let node = coil_bootstrap_system_alloc(size);
+    if node == 0 { return rf_exit(1); }
+    store64(node, load64(owner));
+    store64(wrapping_add(node, 8), size);
+    let record = wrapping_add(node, 16);
+    store64(record, width);
+    store64(wrapping_add(record, 8), 1);
+    let fields = wrapping_add(record, 16);
+    let views = wrapping_add(fields, width << 3);
+    let i = 0;
+    while i < width {
+        let view = wrapping_add(views, i << 5);
+        store64(view, 0);
+        store64(wrapping_add(view, 8), 0);
+        store64(wrapping_add(view, 16), 0);
+        store64(wrapping_add(view, 24), 0);
+        let field = 0;
+        if ((mask >> i) & 1) != 0 { field = view; }
+        store64(wrapping_add(fields, i << 3), field);
+        i = wrapping_add(i, 1);
+    }
+    store64(owner, node);
+    return record;
+}
+
+fn rf_clear_records(int owner) -> int {
+    let node = load64(owner);
+    store64(owner, 0);
+    while node != 0 {
+        let next = load64(node);
+        let size = load64(wrapping_add(node, 8));
+        let width = load64(wrapping_add(node, 16));
+        let views = wrapping_add(wrapping_add(node, 32), width << 3);
+        let i = 0;
+        while i < width {
+            coil_bootstrap_rf_release(load64(wrapping_add(views, i << 5)));
+            i = wrapping_add(i, 1);
+        }
+        coil_bootstrap_system_free(node, size);
+        node = next;
+    }
+    return 0;
+}
+
+extern "c" {
+    fn coil_bootstrap_rf_zero_words(int slot, int count) -> int;
+}
+
+// Compiler-checked unsigned C lanes. The native data image is independent
+// of both the pointer vector and the frame-owned records. A nonempty
+// aligned scratch allocation also provides a valid empty-slice address.
+fn rf_struct_image(int slot, int rows, int plan, int writeback) -> int {
+    let n = rf_view_length(rows);
+    let stride = load64(plan);
+    let limit = load64(wrapping_add(plan, 8));
+    let lanes = load64(wrapping_add(plan, 16));
+    if n < 0 || n > limit { return rf_exit(1); }
+    if writeback == 0 {
+        let count = wrapping_add(wrapping_mul(stride, n), 7) >> 3;
+        if count == 0 { count = 1; }
+        coil_bootstrap_rf_zero_words(slot, count);
+    }
+    let start = rf_items(slot);
+    let data = start;
+    let i = 0;
+    while i < n {
+        let record = load64(wrapping_add(rf_items(rows), i << 3));
+        let field = wrapping_add(record, 16);
+        let spec = wrapping_add(plan, 24);
+        let j = 0;
+        while j < lanes {
+            let p = wrapping_add(data, load64(spec));
+            let width = load64(wrapping_add(spec, 8));
+            let count = load64(wrapping_add(spec, 16));
+            let src = field;
+            if count == 0 { count = 1; } else { src = rf_items(load64(field)); }
+            let k = 0;
+            while k < count {
+                let bits = 0;
+                if writeback == 0 { bits = load64(src); }
+                let b = 0;
+                while b < width {
+                    if writeback == 0 { store8(p, (bits >> (b << 3)) & 255); }
+                    else { bits = bits | (load8(p) << (b << 3)); }
+                    p = wrapping_add(p, 1);
+                    b = wrapping_add(b, 1);
+                }
+                if writeback != 0 { store64(src, bits); }
+                src = wrapping_add(src, 8);
+                k = wrapping_add(k, 1);
+            }
+            field = wrapping_add(field, 8);
+            spec = wrapping_add(spec, 24);
+            j = wrapping_add(j, 1);
+        }
+        data = wrapping_add(data, stride);
+        i = wrapping_add(i, 1);
+    }
+    return start;
+}
+
+// Pair views store two owned words per logical index. Check the index
+// before doubling so even the largest signed input cannot wrap to zero.
+fn rf_pair_offset(int view, int index, int line) -> int {
+    if index < 0 || index >= (rf_view_length(view) >> 1) {
+        return rf_report_panic(line);
+    }
+    return index << 1;
+}
+
+fn rf_expand_bytes(int slot, int ptr, int count) -> int {
+    coil_bootstrap_rf_zero_words(slot, count);
+    let items = rf_items(slot);
+    let i = 0;
+    while i < count {
+        store64(wrapping_add(items, i << 3), load8(wrapping_add(ptr, i)));
+        i = wrapping_add(i, 1);
+    }
+    return slot;
+}

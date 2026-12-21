@@ -1,0 +1,78 @@
+// Sequential, process-owned queue. Head, tail, closed, then scratch space
+// for a received record. The caller snapshots scratch immediately. Payload
+// word 2 is a static range descriptor or a negative dynamic block address.
+// Dynamic blocks use the existing view header and own no text chain.
+extern "c" {
+    fn rf_channel_poll(int empty, int closed) -> int;
+    fn coil_bootstrap_rf_pop(int q, int owner) -> int;
+}
+
+fn rf_samples(int owner, int n) -> int {
+    // The caller has proved a bounded nonnegative length.
+    let block = coil_bootstrap_system_alloc(wrapping_add(32, n << 3));
+    if block == 0 { return rf_exit(1); }
+    store64(block, 0);
+    store64(wrapping_add(block, 8), n);
+    store64(wrapping_add(block, 16), n);
+    store64(wrapping_add(block, 24), 0);
+    let i = 0;
+    while i < n {
+        store64(wrapping_add(wrapping_add(block, 32), i << 3), 0);
+        i = wrapping_add(i, 1);
+    }
+    coil_bootstrap_rf_assign(owner, block, n);
+    return wrapping_sub(0, block);
+}
+
+fn rf_push(int q, int a, int b, int buffer) -> int {
+    if load64(wrapping_add(q, 16)) != 0 { return 1; }
+    let node = coil_bootstrap_system_alloc(32);
+    if node == 0 { return rf_exit(1); }
+    // Publish only after the node exists. A failed send acquires nothing.
+    if buffer < 0 {
+        let block = wrapping_sub(0, buffer);
+        store64(block, wrapping_add(load64(block), 1));
+    }
+    store64(node, 0);
+    store64(wrapping_add(node, 8), a);
+    store64(wrapping_add(node, 16), b);
+    store64(wrapping_add(node, 24), buffer);
+    let tail = wrapping_add(q, 8);
+    let last = load64(tail);
+    if last == 0 { store64(q, node); } else { store64(last, node); }
+    store64(tail, node);
+    return 0;
+}
+
+fn rf_shut(int q) -> int {
+    store64(wrapping_add(q, 16), 1);
+    return 0;
+}
+
+fn rf_pop(int q, int owner) -> int {
+    let node = load64(q);
+    let empty = 0;
+    if node == 0 { empty = 1; }
+    let action = rf_channel_poll(empty, load64(wrapping_add(q, 16)));
+    if action != 0 { return action | 1; }
+    let next = load64(node);
+    store64(q, next);
+    if next == 0 { store64(wrapping_add(q, 8), 0); }
+    memcpy(wrapping_add(q, 24), wrapping_add(node, 8), 24);
+    let buffer = load64(wrapping_add(node, 24));
+    if buffer < 0 {
+        let block = wrapping_sub(0, buffer);
+        if owner != 0 {
+            coil_bootstrap_rf_assign(owner, block, load64(wrapping_add(block, 8)));
+        }
+        coil_bootstrap_rf_release(block);
+    }
+    coil_bootstrap_system_free(node, 32);
+    return 0;
+}
+
+fn rf_drain(int q) -> int {
+    store64(wrapping_add(q, 16), 1);
+    while load64(q) != 0 { coil_bootstrap_rf_pop(q, 0); }
+    return 0;
+}

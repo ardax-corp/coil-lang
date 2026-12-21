@@ -1,0 +1,33 @@
+use mainspring::native::ms_gfx_plugin_extensions;
+use vk::util::{physical_devices,device_properties,c_chars};
+use vk::sys::{new_VkInstanceCreateInfo,vkCreateInstance,vkDestroyInstance};
+use sdl3::sys::SDL_GetVersion;
+use env::exit;
+fn cycle(Vec<string> exts)->int{
+    let info=new_VkInstanceCreateInfo();
+    info.enabledExtensionCount=exts.len();
+    info.ppEnabledExtensionNames=exts;
+    let h:Vec<int>=[0];
+    if vkCreateInstance(info,0,h)!=0 {return 1;}
+    let instance=h[0];
+    match physical_devices(instance) {
+        Result::Ok(list)=>{
+            let ok=list.len()>0 && list[0]!=0;
+            if ok {
+                let props=device_properties(list[0]);
+                let named=c_chars(props.deviceName).len()>0;
+                ok=props.apiVersion>0 && props.limits.maxImageDimension2D>0 && named && props.limits.timestampPeriod>0.0;
+            }
+            vkDestroyInstance(instance,0);
+            if ok {return 0;}
+            return 2;
+        },
+        Result::Err(e)=>{vkDestroyInstance(instance,0);return 3;},
+    }
+}
+fn main(){
+    if SDL_GetVersion()<3000000 || ms_gfx_plugin_extensions(0,0,0)<0 {exit(4);}
+    let exts:Vec<string> = Vec::new();
+    exts.push("VK_EXT_debug_utils");
+    exit(cycle(exts));
+}

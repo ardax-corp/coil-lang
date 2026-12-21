@@ -1,0 +1,16 @@
+fn convert(string doc) -> Result<string,string> {
+    let v=decode_manifest(doc)?;
+    if v.is_table() {return "table";}
+    return "other";
+}
+fn check(string doc, bool valid, string expected) -> bool {
+    return match convert(doc) {
+        Result::Ok(s)=>valid && s==expected,
+        Result::Err(e)=>!valid && e==expected,
+    };
+}
+fn main(){
+    if !check("x=1",true,"table") || !check("bad=[",false,"invalid toml at 2:1"){exit(4);}
+    if !check("a = 9223372036854775808",false,"toml number at 1:5"){exit(5);}
+    exit(0);
+}

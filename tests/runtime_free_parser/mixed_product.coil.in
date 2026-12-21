@@ -1,0 +1,27 @@
+use env::exit;
+
+fn choose(string left, string right, string other) -> (string, string, bool) {
+    if right.len() == 0 { return (other, other, true); }
+    return (left, right, false);
+}
+
+fn forward(bool empty, string first, string second) -> (string, string, bool) {
+    if empty { return ("", "", false); }
+    return choose(first, second, first);
+}
+
+fn build(string text) -> (string, string, bool) {
+    return ("prefix " + text, text + " suffix", true);
+}
+
+fn main() {
+    let (one, two, same) = choose("", "", "same π");
+    let (p, q, changed) = forward(false, one, "next");
+    let (a, b, unused) = forward(true, p, q);
+    if !same || changed || unused { exit(1); }
+    if p != "same π" || q != "next" || one != two { exit(2); }
+    if a != "" || b != "" { exit(3); }
+    let (x, y, ok) = build(q);
+    if !ok || x != "prefix next" || y != "next suffix" { exit(4); }
+    exit(0);
+}

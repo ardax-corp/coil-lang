@@ -1,0 +1,9 @@
+use text::Searchable;
+use env::exit;
+fn main(){
+    let a="A,B".split(",");
+    let b="C::D".split("::");
+    let c="EπF".split("π");
+    if a[1]!="B" || b[1]!="D" || c[1]!="F" {exit(3);}
+    exit(0);
+}

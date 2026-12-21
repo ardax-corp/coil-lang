@@ -1,0 +1,35 @@
+// Try the complete path first. An existing directory is success. Only a
+// missing parent permits creating prefixes. Keep symlinks and '..' for
+// the OS to resolve and never edit a borrowed argument or literal.
+extern "c" {
+    fn rf_mkdir_one(int path) -> int;
+}
+
+fn rf_mkdir_all(int path) -> int {
+    let n = strlen(path);
+    if n == 0 { return 0; }
+    let first = rf_mkdir_one(path);
+    if first != 2 { return first; }
+    let size = wrapping_add(n, 1);
+    let buf = coil_bootstrap_system_alloc(size);
+    if buf == 0 { return 1; }
+    memcpy(buf, path, size);
+    let status = 0;
+    let i = 1;
+    while i <= n {
+        let end = wrapping_add(buf, i);
+        if i == n || load8(end) == 47 {
+            if load8(wrapping_sub(end, 1)) != 47 {
+                store8(end, 0);
+                if rf_mkdir_one(buf) != 0 {
+                    status = 1;
+                    break;
+                }
+                store8(end, 47);
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    coil_bootstrap_system_free(buf, size);
+    return status;
+}

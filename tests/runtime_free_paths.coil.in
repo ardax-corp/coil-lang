@@ -1,0 +1,31 @@
+use env::{cwd, exit, args};
+use string::to_bytes;
+use io::{write, stdout};
+use util::join2;
+
+fn current_dir() -> Result<string, string> {
+    return match cwd() {
+        Result::Ok(c) => c,
+        Result::Err(_) => raise "cannot read the current directory",
+    };
+}
+
+fn show(string name) -> Result<int, string> {
+    let dir = current_dir()?;
+    if name == "bad" { raise "usage"; }
+    if name == "fail" { raise name + ": invalid"; }
+    let path = join2(dir, name);
+    let _ = write(stdout(), to_bytes(path));
+    return 0;
+}
+
+fn main() {
+    let a = match args() { Result::Ok(v) => v, Result::Err(_) => Vec::new(), };
+    match show(a[1]) {
+        Result::Ok(n) => exit(n),
+        Result::Err(e) => {
+            let _ = write(stdout(), to_bytes(e));
+            exit(22);
+        },
+    }
+}

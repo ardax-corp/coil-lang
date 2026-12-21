@@ -1,0 +1,15 @@
+use env::exit;
+extern "reader" {
+    fn snapshot(int n) -> string;
+}
+fn main() {
+    let names:Vec<string> = Vec::new();
+    let i=0;
+    while i<3 {
+        let s=snapshot(i);
+        if s.len()>0 { names.push(s); }
+        i=i+1;
+    }
+    if names.len()!=3 || names[0]!="a" || names[1]!="b" || names[2]!="c" {exit(9);}
+    exit(0);
+}

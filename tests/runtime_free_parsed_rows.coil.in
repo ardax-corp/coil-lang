@@ -1,0 +1,25 @@
+use env::{args, exit};
+use string::to_bytes;
+use io::{write, stdout};
+use argv::{parse_args, strs, strs2, positionals, opt, at_most};
+
+fn parsed_count(Vec<string> rest) -> Result<int, string> {
+    let p = parse_args(rest, strs("--name"), strs2("--lib", "--no-git"))?;
+    let selected = opt(p, "--name");
+    let positional = positionals(p);
+    at_most(positional, 3, "tool NAME")?;
+    let n = 10 * positional.len() + selected.len();
+    if selected == "stop" { return 99; }
+    return n;
+}
+
+fn main() {
+    let a = match args() { Result::Ok(v) => v, Result::Err(_) => Vec::new(), };
+    match parsed_count(a) {
+        Result::Ok(n) => exit(n),
+        Result::Err(e) => {
+            let _ = write(stdout(), to_bytes(e));
+            exit(22);
+        },
+    }
+}

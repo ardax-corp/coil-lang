@@ -1,0 +1,33 @@
+use process::Command;
+use env::{args, exit};
+
+class Bag {
+    pub name: string,
+    pub items: Vec<string>,
+}
+
+impl Bag {
+    pub static fn new(string name) -> Bag {
+        let items: Vec<string> = Vec::new();
+        return new Bag(name, items);
+    }
+    pub fn add(Vec<string> values) {
+        for v in values {
+            self.items.push(v);
+        }
+    }
+}
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    let cmd = Command::new("echo");
+    cmd.args(a);
+    let b = Bag::new("abc");
+    b.add(a);
+    if b.items.len() != a.len() {
+        exit(17);
+    }
+}

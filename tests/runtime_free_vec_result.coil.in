@@ -1,0 +1,25 @@
+use env::{args,exit};
+use string::to_bytes;
+use io::{write,stdout};
+use text::Searchable;
+fn push_args(Vec<string> args) -> Result<Vec<string>,string>{
+ let out: Vec<string> = Vec::new();
+ let i=1;
+ while i<args.len() {
+     let s=args[i];
+     i=i+1;
+     if s=="bad" {raise "usage";}
+     if s=="oops" {raise "fail:" + s;}
+     let pair=match s.split_once("="){Option::Some(p)=>p,Option::None=>raise "no separator",};
+     let (k,v)=pair;
+     out.push(k+":"+v);
+ }
+ return out;
+}
+fn main(){
+ let a=match args(){Result::Ok(v)=>v,Result::Err(_)=>Vec::new(),};
+ match push_args(a){
+   Result::Ok(lines)=>{let i=0;while i<lines.len(){let _=write(stdout(),to_bytes(lines[i]));i=i+1;}},
+   Result::Err(e)=>{let _=write(stdout(),to_bytes(e));exit(2);},
+ }
+}

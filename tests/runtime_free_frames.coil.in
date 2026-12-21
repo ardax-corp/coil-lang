@@ -1,0 +1,18 @@
+use cli::progress::{spinner, dots, render_spinner};
+use clock::mono_nanos;
+use task::sleep;
+use env::exit;
+
+fn main() {
+    let frames = dots();
+    if render_spinner(frames, 1, "working", 0) != "⠙ working" { exit(2); }
+    if render_spinner(frames, 10, "working", 1500) != "⠋ working (1s)" { exit(3); }
+    let sp = spinner("work" + "ing", false);
+    sp.tick();
+    sp.finish("");
+    sleep(-1);
+    let start = mono_nanos();
+    sleep(10);
+    if mono_nanos() - start < 10000000 { exit(4); }
+    exit(0);
+}

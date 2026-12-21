@@ -1,0 +1,17 @@
+use env::exit;
+class Config {
+    pub message: string,
+    pub enabled: int,
+}
+fn build(string name, int mode) -> Config {
+    if mode == 0 { return new Config("unsupported", 0); }
+    let msg = name + " ready";
+    return new Config(msg, mode);
+}
+fn main() {
+    let a = build("old", 0);
+    let b = build("π", 27);
+    if a.message != "unsupported" || a.enabled != 0 { exit(2); }
+    if b.message != "π ready" || b.enabled != 27 { exit(3); }
+    exit(0);
+}

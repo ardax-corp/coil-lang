@@ -1,0 +1,12 @@
+use env::exit;
+use io::file::read_text;
+class Failure {pub kind:int,pub message:string,pub detail:int,}
+fn describe(string text)->Failure {
+    return new Failure(5,"pack: "+text,2);
+}
+fn test(string path)->bool {
+    let text=match read_text(path){Result::Ok(s)=>s,Result::Err(_)=>{return false;},};
+    let e=describe(text);
+    return e.kind==5 && e.message=="pack: hello π" && e.detail==2;
+}
+fn main(){if !test("content"){exit(2);}exit(0);}

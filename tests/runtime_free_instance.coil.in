@@ -1,0 +1,20 @@
+use env::exit;
+use vk::sys::{vkCreateInstance, vkDestroyInstance, VkInstanceCreateInfo};
+
+fn main() {
+    let info: VkInstanceCreateInfo = {
+        sType: 1,
+        pNext: 0,
+        flags: 0,
+        pApplicationInfo: [],
+        enabledLayerCount: 0,
+        ppEnabledLayerNames: [],
+        enabledExtensionCount: 0,
+        ppEnabledExtensionNames: [],
+    };
+    let h: Vec<int> = [0];
+    if vkCreateInstance(info, 0, h) != 0 {
+        exit(26);
+    }
+    vkDestroyInstance(h[0], 0);
+}

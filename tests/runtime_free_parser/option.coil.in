@@ -1,0 +1,23 @@
+fn table_get(TomlValue root, string key) -> Option<TomlValue> {
+    if root.is_table() == false {
+        return Option::None;
+    }
+    if root.has(key) == false {
+        return Option::None;
+    }
+    let v = root.get(key);
+    if v.is_table() {
+        return Option::Some(v);
+    }
+    return Option::None;
+}
+fn lookup(string doc,string key) -> int {
+    let root = match decode_manifest(doc) { Result::Ok(v)=>v,Result::Err(_)=>{return -2;}, };
+    return match table_get(root,key) { Option::Some(t)=>t.table_len(),Option::None=>-1, };
+}
+fn main(){
+    if lookup("[section]\na=1","section")!=1 {exit(1);}
+    if lookup("a=1","a")!=-1 {exit(2);}
+    if lookup("a=1","missing")!=-1 {exit(3);}
+    exit(0);
+}

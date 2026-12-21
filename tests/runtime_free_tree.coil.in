@@ -1,0 +1,14 @@
+use env::{args, exit};
+use util::{ensure_dir, join2};
+use io::{write, stdout};
+use string::to_bytes;
+fn main() {
+    let a = match args() { Result::Ok(v) => v, Result::Err(_) => Vec::new(), };
+    match ensure_dir(join2("", a[1])) {
+        Result::Ok(n) => exit(n),
+        Result::Err(e) => {
+            let _ = write(stdout(), to_bytes(e));
+            exit(22);
+        },
+    }
+}

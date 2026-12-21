@@ -26,6 +26,7 @@ struct Capture {
     bodies: Vec<NativeBody>,
     /// Keep each body as lowered, with no MIR pass run on it.
     raw: bool,
+    linear: bool,
 }
 
 thread_local! {
@@ -50,7 +51,7 @@ pub fn native_memory() -> common::MemoryStrategy {
 
 /// Start capturing for a backend that optimizes (drops an earlier capture).
 pub fn start_native_capture() {
-    NATIVE_CAPTURE.with(|c| *c.borrow_mut() = Some(Capture { bodies: Vec::new(), raw: false }));
+    NATIVE_CAPTURE.with(|c| *c.borrow_mut() = Some(Capture { bodies: Vec::new(), raw: false, linear: false }));
 }
 
 /// Start capturing bodies as lowered from HIR, with no MIR pass run on them
@@ -58,7 +59,17 @@ pub fn start_native_capture() {
 /// output is the reference the optimized engines are compared against. A
 /// bug in a pass cannot then hide on both sides of the comparison.
 pub fn start_raw_capture() {
-    NATIVE_CAPTURE.with(|c| *c.borrow_mut() = Some(Capture { bodies: Vec::new(), raw: true }));
+    NATIVE_CAPTURE.with(|c| *c.borrow_mut() = Some(Capture { bodies: Vec::new(), raw: true, linear: false }));
+}
+
+/// Capture uninstrumented bodies for the linear ownership checker. Keep
+/// this separate from the raw reference interpreter and nested macros.
+pub fn start_linear_capture() {
+    NATIVE_CAPTURE.with(|c| *c.borrow_mut() = Some(Capture { bodies: Vec::new(), raw: true, linear: true }));
+}
+
+pub(crate) fn linear_capture() -> bool {
+    NATIVE_CAPTURE.with(|c| c.borrow().as_ref().is_some_and(|cap| cap.linear))
 }
 
 /// Run `f` with the capture closed: a program compiled inside another
@@ -81,6 +92,16 @@ pub fn without_native_capture<R>(f: impl FnOnce() -> R) -> R {
 /// Any capture is open: the compile hands its bodies over.
 pub(crate) fn capture_open() -> bool {
     NATIVE_CAPTURE.with(|c| c.borrow().is_some())
+}
+
+/// Consume raw MIR for a backend with its own linear ownership check.
+/// These bodies must never enter the managed backend. They still contain
+/// unclassified allocations which the caller must prove safe or reject.
+pub fn take_linear_capture() -> Vec<NativeBody> {
+    let mut cap = NATIVE_CAPTURE.with(|c| c.borrow_mut().take()).expect("missing raw capture");
+    assert!(cap.raw);
+    super::native_expand::apply_all(cap.bodies.iter_mut().map(|b| &mut b.mir));
+    cap.bodies
 }
 
 /// End the capture and return its bodies.
@@ -156,7 +177,7 @@ impl ComptimeCapture {
     pub fn open() -> Self {
         let owner = !capture_open();
         if owner {
-            NATIVE_CAPTURE.with(|c| *c.borrow_mut() = Some(Capture { bodies: Vec::new(), raw: true }));
+            NATIVE_CAPTURE.with(|c| *c.borrow_mut() = Some(Capture { bodies: Vec::new(), raw: true, linear: false }));
         }
         Self { owner }
     }

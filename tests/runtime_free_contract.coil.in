@@ -1,0 +1,13 @@
+use text::Text;
+use env::{args,exit};
+use io::{write,stdout};
+use string::to_bytes;
+fn checked(string s) -> string
+    ensures result.len() > 0
+{
+    return s.trim();
+}
+fn main(){
+    let a = match args() {Result::Ok(v)=>v, Result::Err(_)=>Vec::new(),};
+    let _ = write(stdout(),to_bytes(checked(a[1])));
+}

@@ -1,0 +1,50 @@
+use clock::wall_nanos;use env::{exit,var};use io::fs::{exists,create_dir_all};use string::format;use text::{Searchable,Text};use io::{write,stdout};use string::to_bytes;
+fn join2(string a, string b) -> string {
+    if a.len() == 0 {
+        return b;
+    }
+    if b.len() == 0 {
+        return a;
+    }
+    if b.starts_with("/") {
+        return b;
+    }
+    if a.ends_with("/") {
+        return a + b;
+    }
+    return a + "/" + b;
+}
+fn home_dir() -> Result<string, string> {
+    return match var("HOME") {
+        Result::Ok(h) => h,
+        Result::Err(_) => raise "HOME is not set",
+    };
+}
+
+fn ensure_dir(string path) -> Result<int, string> {
+    let present = match exists(path) {
+        Result::Ok(v) => v,
+        Result::Err(_) => false,
+    };
+    if present {
+        return 0;
+    }
+    return match create_dir_all(path) {
+        Result::Ok(_) => 0,
+        Result::Err(_) => raise format("mkdir failed: %s", path),
+    };
+}
+fn scratch_file(string tag) -> Result<string, string> {
+    let base = "";
+    match home_dir() {
+        Result::Ok(h) => {
+            base = join2(h, ".cache/spool/tmp");
+        },
+        Result::Err(_) => {
+            base = "/tmp/spool";
+        },
+    };
+    ensure_dir(base)?;
+    return join2(base, format("%s-%i", tag, wall_nanos()));
+}
+fn main(){match scratch_file("test"){Result::Ok(s)=>{let _=write(stdout(),to_bytes(s));},Result::Err(_)=>exit(3),}}

@@ -22,7 +22,7 @@ const IO_REACTOR_HOOKS: [&str; 7] = ["register", "poll_set", "observe", "disarm"
 const TASK_PARK_HOOKS: [&str; 2] = ["park_wait", "settle_waits"];
 
 // Each planner's name in the build input and its `coil_bootstrap_` symbol.
-const PRIVATE_PLANS: [(&str, &str); 9] = [
+const PRIVATE_PLANS: [(&str, &str); 10] = [
     ("chunk_transition", "rc_chunk_transition"),
     ("detach_level", "rc_detach_level"),
     ("spill_plan", "rc_spill_plan"),
@@ -30,6 +30,7 @@ const PRIVATE_PLANS: [(&str, &str); 9] = [
     ("map_capacity", "rc_map_capacity"),
     ("vector_capacity", "rc_vector_capacity"),
     ("string_growth", "rc_string_growth"),
+    ("string_offset", "rc_string_offset"),
     ("string_retention", "rc_string_retention"),
     ("worker_plan", "thread_worker_plan"),
 ];
@@ -139,6 +140,15 @@ fn thread_handle_tables() {
 fn main() {
     scope_candidate();
     thread_wait_policy();
+    println!("cargo:rerun-if-changed=src/thread/channel_policy.coil");
+    let channel = include_str!("src/thread/channel_policy.coil");
+    let poll = (0..4).map(|i| {
+        let facts = [("EMPTY", i >> 1), ("CLOSED", i & 1)];
+        compiler::bootstrap_int_constant(channel, &facts, "POLL").expect("fold channel poll")
+    }).collect::<Vec<_>>();
+    assert_eq!(poll, [0, 0, 1, 2], "incompatible channel protocol");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("channel_poll.bin"), poll.into_iter().map(|v| v as u8).collect::<Vec<_>>()).unwrap();
     thread_handle_tables();
     println!("cargo:rerun-if-changed=src/memory/counting/container_limits.coil");
     let limits = include_str!("src/memory/counting/container_limits.coil");

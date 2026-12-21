@@ -925,7 +925,6 @@ impl<'a> Driver<'a> {
             return;
         }
         let loc = loc.filter(|_| !without_location);
-        let loc_suffix = loc.map(|l| format!(" at {l}")).unwrap_or_default();
         let show = !explicit || std::env::var("COIL_BACKTRACE").is_ok_and(|v| !v.is_empty() && v != "0");
         let mut lines: Vec<String> = Vec::new();
         let mut repeats = 0usize;
@@ -943,7 +942,7 @@ impl<'a> Driver<'a> {
         if repeats > 0 {
             lines.push(format!("  ... repeated {repeats} more times"));
         }
-        let mut text = format!("panic: {message}{loc_suffix}");
+        let mut text = common::panic_header(message, loc.as_deref());
         if !lines.is_empty() {
             text.push('\n');
             text.push_str(&lines.join("\n"));

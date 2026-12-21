@@ -17,6 +17,9 @@ use reporting::ErrorCode;
 use rkyv::rancor::Error;
 use sha2::{Digest, Sha256};
 
+#[cfg(not(target_family = "wasm"))]
+mod runtime_free;
+
 use crate::fail_and_exit;
 use crate::target::Target;
 #[cfg(not(target_family = "wasm"))]
@@ -497,6 +500,8 @@ pub struct LinkInputs {
     /// `--no-aot` itself: for `--target wasm32-wasip1`, a package with no
     /// compiled code (every body on the interpreter).
     pub no_aot: bool,
+    /// Experimental closed scalar thread profile, with a separate SDK link.
+    pub runtime_free: bool,
     /// What to write (`--emit`).
     pub emit: Emit,
     /// Static libraries for `extern` blocks (`--link-static`).
@@ -1235,7 +1240,7 @@ pub fn cmd_package(
     let aot = link.aot;
     let target = link.target;
     let wasi = target.os == crate::target::Os::Wasi;
-    if !target.is_host() && target.cross.is_none() && !wasi {
+    if !link.runtime_free && !target.is_host() && target.cross.is_none() && !wasi {
         let instead = match target.os {
             crate::target::Os::Windows => "x86_64-pc-windows-gnu",
             _ => "the musl target of the same architecture (a static executable for any Linux)",
@@ -1276,7 +1281,15 @@ pub fn cmd_package(
     #[cfg(not(target_family = "wasm"))]
     {
         pipeline.set_runs_mir();
-        compiler::native_mir::start_native_capture();
+        if link.runtime_free {
+            // Capture before optimization and ownership instrumentation.
+            // Preserve the user's contract policy across this internal opt-level change.
+            pipeline.set_contracts(pipeline.contracts());
+            pipeline.set_opt_level(compiler::OptLevel::None);
+            compiler::native_mir::start_linear_capture();
+        } else {
+            compiler::native_mir::start_native_capture();
+        }
     }
     let program = compile_program(pipeline, filename);
     // Notes below and errors go to a clean line.
@@ -1288,7 +1301,18 @@ pub fn cmd_package(
             exit(1);
         }
     };
-    let bodies = compiler::native_mir::take_native_capture();
+    let bodies = if cfg!(not(target_family = "wasm")) && link.runtime_free && aot {
+        compiler::native_mir::take_linear_capture()
+    } else {
+        compiler::native_mir::take_native_capture()
+    };
+    if link.runtime_free && (!aot || runner.is_some() || link.emit != Emit::Exe || link.target_cpu != common::TargetCpu::Baseline || target.os == crate::target::Os::Wasi) {
+        fail_and_exit(pipeline, ErrorCode::IoError, "--runtime-free requires a baseline native AOT executable");
+    }
+    #[cfg(target_family = "wasm")]
+    if link.runtime_free {
+        fail_and_exit(pipeline, ErrorCode::IoError, "--runtime-free requires a native compiler");
+    }
     let (uses_ffi, libraries) = compiler::native_mir::ffi_use(&bodies, &program.strings);
     let mut flags = 0u32;
     if uses_ffi {
@@ -1372,6 +1396,17 @@ pub fn cmd_package(
                 );
             }
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    if link.runtime_free {
+        if native_lock.entries.iter().any(|e| !link.shared.iter().any(|s| s.stem == e.stem) && !link.statics.iter().any(|s| s.stem == e.stem)) {
+            fail_and_exit(pipeline, ErrorCode::IoError, "--runtime-free cannot load dynamic native artifacts at runtime");
+        }
+        if let Err(msg) = runtime_free::package(pipeline, &program, bodies, link, output) {
+            fail_and_exit(pipeline, ErrorCode::IoError, format!("--runtime-free: {msg}"));
+        }
+        return;
     }
 
     // The executable the payload goes on: one linked from native code for

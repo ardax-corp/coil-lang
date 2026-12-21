@@ -1,0 +1,24 @@
+use env::exit;
+use text::Searchable;
+fn parse(string value) -> Result<(string, string, string), string> {
+    let fields = value.split("/");
+    if fields.len() < 3 { raise "bad: " + value; }
+    let n = fields.len();
+    return (fields[n - 3], fields[n - 2], fields[n - 1]);
+}
+fn owner(string url) -> Result<string,string>{
+    let triple = parse(url)?;
+    let (host,who,repo)=triple;
+    return host+"/"+who+"/"+repo;
+}
+fn main() {
+    match owner("one/π/three") {
+        Result::Ok(key)=>{if key!="one/π/three"{exit(2);}},
+        Result::Err(_)=>exit(3),
+    };
+    match owner("bad") {
+        Result::Ok(unexpected)=>exit(4+unexpected.len()),
+        Result::Err(msg)=>{if msg!="bad: bad"{exit(5);}},
+    };
+    exit(0);
+}

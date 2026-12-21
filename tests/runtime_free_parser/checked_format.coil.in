@@ -1,0 +1,26 @@
+use string::format;
+use env::exit;
+fn checked(int code)->Result<int,string> {
+    if code == 17 { raise "forwarded"; }
+    return code;
+}
+fn message(int input)->Result<int,string> {
+    let code=checked(input)?;
+    if code != 0 { raise format("%s exited %i", "π", code); }
+    return code;
+}
+fn check(int input, string expected)->bool {
+    match message(input) {
+        Result::Ok(code)=>{return code==0 && expected=="";},
+        Result::Err(e)=>{return e==expected;},
+    }
+}
+fn main(){
+    if !check(-9223372036854775807 - 1, "π exited -9223372036854775808") {exit(2);}
+    if !check(9223372036854775807, "π exited 9223372036854775807") {exit(3);}
+    if !check(-4294967555, "π exited -4294967555") {exit(4);}
+    if !check(259, "π exited 259") {exit(5);}
+    if !check(17, "forwarded") {exit(6);}
+    if !check(0, "") {exit(7);}
+    exit(0);
+}

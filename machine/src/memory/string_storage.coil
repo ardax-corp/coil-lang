@@ -22,3 +22,12 @@ fn string_retention(int view, int capacity) -> int {
     }
     return 2;
 }
+
+// slice_bytes clamps each offset before checking UTF-8 boundaries. A
+// reversed range ends at the clamped start, even for an empty result.
+#[no_alloc]
+fn string_offset(int index, int length) -> int {
+    if index < 0 { return 0; }
+    if index > length { return length; }
+    return index;
+}

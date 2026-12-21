@@ -1,0 +1,49 @@
+use io::file::read_text;use io::fs::remove_file;use process::exec;
+fn spawn(string program, Vec<string> argv) -> Result<int, string> {
+    return match exec(program, argv) {
+        Result::Ok(code) => code,
+        Result::Err(_) => raise format("failed to start %s", program),
+    };
+}
+fn sh_run(string script, Vec<string> args) -> Result<int, string> {
+    let argv: Vec<string> = Vec::new();
+    argv.push("-c");
+    argv.push(script);
+    argv.push("spool");
+    let i = 0;
+    while i < args.len() {
+        argv.push(args[i]);
+        i = i + 1;
+    }
+    return spawn("sh", argv)?;
+}
+fn sh_capture(string script, Vec<string> args) -> Result<(int, string), string> {
+    let out = scratch_file("out")?;
+    let a: Vec<string> = Vec::new();
+    a.push(out);
+    a.push(script);
+    let i = 0;
+    while i < args.len() {
+        a.push(args[i]);
+        i = i + 1;
+    }
+    let code = sh_run("o=\"$1\"; s=\"$2\"; shift 2; sh -c \"$s\" spool \"$@\" > \"$o\"", a)?;
+    let body = match read_text(out) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "",
+    };
+    match remove_file(out) {
+        Result::Ok(_) => 0,
+        Result::Err(_) => 0,
+    };
+    return (code, body);
+}
+fn main(){
+ let a: Vec<string> = Vec::new();
+ a.push("a b π");
+ match sh_capture("printf %s \"$1\"; exit 7",a){
+  Result::Ok(t)=>{let (code,text)=t;if code!=7 || text!="a b π"{exit(1);}},
+  Result::Err(_)=>exit(2),
+ }
+ exit(0);
+}

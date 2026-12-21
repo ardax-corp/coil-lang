@@ -1,0 +1,25 @@
+fn read(TomlValue value) -> Result<string,string> {
+    if value.is_string() == false {raise "wrong type";}
+    return value.s;
+}
+fn joined(string doc) -> Result<string,string> {
+    let root = decode_manifest(doc)?;
+    let text = "";
+    let i = 0;
+    while i < 2 {
+        let part = read(root.child(i))?;
+        text = text + part;
+        i = i + 1;
+    }
+    return text;
+}
+fn check(string doc, string expected, bool valid) -> bool {
+    return match joined(doc) {
+        Result::Ok(s)=>valid && s==expected,
+        Result::Err(e)=>!valid && e==expected,
+    };
+}
+fn main(){
+    if !check("a='one'\nb='π'","oneπ",true) || !check("a='x'\nb=7","wrong type",false) {exit(1);}
+    exit(0);
+}

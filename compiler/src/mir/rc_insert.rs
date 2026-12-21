@@ -430,6 +430,20 @@ fn wide_scalar_ret(f: &MirFunc) -> bool {
     !f.ret_more_tys.is_empty() && f.ret_ty.into_iter().chain(f.ret_hi_ty).chain(f.ret_more_tys.iter().copied()).all(|t| matches!(t, MirTy::I64 | MirTy::F64 | MirTy::Bool))
 }
 
+/// Can the native caller forward both result words without a heap root?
+/// No assumptions about unknown call results or the range of discriminants.
+pub fn scalar_return_pair(f: &MirFunc) -> bool {
+    if f.ret_ty != Some(MirTy::I64) || f.ret_hi_ty != Some(MirTy::I64) || !f.ret_more_tys.is_empty() {
+        return false;
+    }
+    let numbers = number_words(f, &HashSet::new(), &HashMap::new());
+    f.blocks.iter().all(|b| match &b.term {
+        Some(Terminator::Return { lo: Some(v), hi: Some(tag), more }) => more.is_empty() && numbers.contains(v) && numbers.contains(tag),
+        Some(Terminator::Return { .. }) => false,
+        _ => true,
+    })
+}
+
 /// The words of `func` that are numbers by their definition, a call of a
 /// body in `numbers` included, and the words of a wide result `wide` says
 /// are numbers (φs and bit ops optimistically).

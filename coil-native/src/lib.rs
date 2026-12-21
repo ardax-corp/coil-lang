@@ -16,6 +16,7 @@ mod gdb_jit;
 mod image;
 mod stub;
 pub use stub::install as install_call_stubs;
+pub mod runtime_free;
 pub mod section;
 
 pub use image::load as load_image;
@@ -4420,11 +4421,7 @@ fn const_i64(f: &MirFunc, v: ValueId) -> Option<i64> {
 enum CellsOp {
     Get(CellKind),
     Set(CellKind),
-    Load,
-    Store,
-    Add,
-    Swap,
-    Cas,
+    Atomic(runtime_free::AtomicWord),
 }
 
 /// How a `SharedBuffer` holds its elements, by `BufferElement::element_kind`:
@@ -4446,12 +4443,7 @@ fn cells_op(f: &MirFunc, native_id: u16, args: &[ValueId]) -> Option<CellsOp> {
     match (native_id, args.len()) {
         (common::THREAD_BUFFER_GET_ID, 3) => kind(2).map(CellsOp::Get),
         (common::THREAD_BUFFER_SET_ID, 4) => kind(3).map(CellsOp::Set),
-        (common::THREAD_ATOMIC_LOAD_ID, 1) => Some(CellsOp::Load),
-        (common::THREAD_ATOMIC_STORE_ID, 2) => Some(CellsOp::Store),
-        (common::THREAD_ATOMIC_ADD_ID, 2) => Some(CellsOp::Add),
-        (common::THREAD_ATOMIC_SWAP_ID, 2) => Some(CellsOp::Swap),
-        (common::THREAD_ATOMIC_CAS_ID, 3) => Some(CellsOp::Cas),
-        _ => None,
+        _ => runtime_free::AtomicWord::decode(native_id, args.len()).map(CellsOp::Atomic),
     }
 }
 
@@ -4847,9 +4839,11 @@ fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u64, aux: u64, e
     b.switch_to_block(blk);
     let params = b.block_params(blk).to_vec();
     let n = params.len();
-    let slot = b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, ((n + extra.len()).max(1) * 8) as u32, 3));
-    for (k, &p) in params.iter().enumerate() {
-        let w = match b.func.dfg.value_type(p) {
+    let at = runtime_free::addressable_words(b, n + extra.len(), |b, k| {
+        let Some(&p) = params.get(k) else {
+            return b.ins().iconst(types::I64, extra[k - n] as i64);
+        };
+        match b.func.dfg.value_type(p) {
             types::F64 => b.ins().bitcast(types::I64, MemFlagsData::new(), p),
             // A C `float`, widened exactly to the `float` coil takes.
             types::F32 => {
@@ -4861,14 +4855,8 @@ fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u64, aux: u64, e
                 b.ins().uextend(types::I64, nz)
             }
             _ => p,
-        };
-        b.ins().stack_store(types::I64, w, slot, (k * 8) as i32);
-    }
-    for (k, &w) in extra.iter().enumerate() {
-        let w = b.ins().iconst(types::I64, w as i64);
-        b.ins().stack_store(types::I64, w, slot, ((n + k) * 8) as i32);
-    }
-    let at = b.ins().stack_addr(types::I64, slot, 0);
+        }
+    });
     let pc = b.ins().iconst(types::I64, pc as i64);
     let aux = b.ins().iconst(types::I64, aux as i64);
     let n = b.ins().iconst(types::I64, n as i64);
@@ -8692,16 +8680,7 @@ impl<'a> Lower<'a> {
                 let a = self.get(f, *lhs);
                 let c = self.get(f, *rhs);
                 let t = if *ty == MirTy::F64 {
-                    let cc = match op {
-                        MirCmpOp::Lt => FloatCC::LessThan,
-                        MirCmpOp::Le => FloatCC::LessThanOrEqual,
-                        MirCmpOp::Gt => FloatCC::GreaterThan,
-                        MirCmpOp::Ge => FloatCC::GreaterThanOrEqual,
-                        MirCmpOp::Eq => FloatCC::Equal,
-                        // `!=` is true when unordered.
-                        MirCmpOp::Ne => FloatCC::NotEqual,
-                        MirCmpOp::ULt | MirCmpOp::ULe | MirCmpOp::UGt | MirCmpOp::UGe => return Err("unsigned float compare".into()),
-                    };
+                    let cc = runtime_free::float_condition(*op).ok_or("unsigned float compare")?;
                     self.b.ins().fcmp(cc, a, c)
                 } else {
                     self.b.ins().icmp(int_cc(*op), a, c)
@@ -8730,9 +8709,7 @@ impl<'a> Lower<'a> {
                 let a = self.get(f, *src);
                 let from = ty_of(f, *src);
                 let x = match kind {
-                    MirCastKind::IntToFloat => self.b.ins().fcvt_from_sint(types::F64, a),
-                    // Rust `as`: saturating, NaN is 0, as the runtime.
-                    MirCastKind::FloatToInt => self.b.ins().fcvt_to_sint_sat(types::I64, a),
+                    MirCastKind::IntToFloat | MirCastKind::FloatToInt => runtime_free::number_cast(&mut self.b, *kind, a),
                     MirCastKind::RoundF32 => {
                         let single = self.round_single(f, *src, a)?;
                         if let Some(var) = self.single_var(*dest) {
@@ -12755,10 +12732,7 @@ impl<'a> Lower<'a> {
     /// chunks folded in a loop, then the last 1 to 8 bytes as one word
     /// (unaligned loads inside the string's bytes only).
     fn inline_hash_bytes(&mut self, s: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
-        use machine::hash_seed::{COMBINE_K, MIX_K};
         let t = MemFlagsData::trusted();
-        let mut bytes = MemFlagsData::new();
-        bytes.set_notrap();
         let (p, n) = if machine::native::string_slots().inline_view {
             self.inline_str_view(s)
         } else {
@@ -12770,74 +12744,7 @@ impl<'a> Lower<'a> {
         };
         let cx = self.cx();
         let seed = self.b.ins().load(types::I64, t, cx, machine::native::NATIVE_CTX_HASH_SEED);
-        let key = self.b.ins().rotl_imm_u(seed, 32);
-        let key = self.b.ins().bxor_imm_s(key, COMBINE_K as i64);
-        let a0 = self.b.ins().bxor_imm_s(seed, MIX_K as i64);
-        let a0 = self.b.ins().bxor(a0, n);
-        let fold = |this: &mut Self, x: cranelift_codegen::ir::Value, k: cranelift_codegen::ir::Value| {
-            let lo = this.b.ins().imul(x, k);
-            let hi = this.b.ins().umulhi(x, k);
-            this.b.ins().bxor(lo, hi)
-        };
-        // while i + 8 < n: a = fold(a ^ word(i), key)
-        let (head, body, tail) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
-        self.b.append_block_param(head, types::I64);
-        self.b.append_block_param(head, types::I64);
-        self.b.append_block_param(tail, types::I64);
-        let zero = self.b.ins().iconst(types::I64, 0);
-        self.b.ins().jump(head, &[zero.into(), a0.into()]);
-        self.b.switch_to_block(head);
-        let (i, a) = (self.b.block_params(head)[0], self.b.block_params(head)[1]);
-        let i8 = self.b.ins().iadd_imm_s(i, 8);
-        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, i8, n);
-        self.b.ins().brif(more, body, &[], tail, &[a.into()]);
-        self.b.switch_to_block(body);
-        let at = self.b.ins().iadd(p, i);
-        let w = self.b.ins().load(types::I64, bytes, at, 0);
-        let x = self.b.ins().bxor(a, w);
-        let a1 = fold(self, x, key);
-        self.b.ins().jump(head, &[i8.into(), a1.into()]);
-        // The last word: 8+ bytes, 4 to 7, 1 to 3, or none.
-        self.b.switch_to_block(tail);
-        let a = self.b.block_params(tail)[0];
-        let (long, mid_or_short, mid, short_or_none, short, done) =
-            (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
-        self.b.append_block_param(done, types::I64);
-        let ge8 = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, 8);
-        self.b.ins().brif(ge8, long, &[], mid_or_short, &[]);
-        self.b.switch_to_block(long);
-        let end = self.b.ins().iadd(p, n);
-        let w = self.b.ins().load(types::I64, bytes, end, -8);
-        self.b.ins().jump(done, &[w.into()]);
-        self.b.switch_to_block(mid_or_short);
-        let ge4 = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, 4);
-        self.b.ins().brif(ge4, mid, &[], short_or_none, &[]);
-        self.b.switch_to_block(mid);
-        let lo = self.b.ins().uload32(bytes, p, 0);
-        let end = self.b.ins().iadd(p, n);
-        let hi = self.b.ins().uload32(bytes, end, -4);
-        let hi = self.b.ins().ishl_imm_u(hi, 32);
-        let w = self.b.ins().bor(lo, hi);
-        self.b.ins().jump(done, &[w.into()]);
-        self.b.switch_to_block(short_or_none);
-        self.b.ins().brif(n, short, &[], done, &[zero.into()]);
-        self.b.switch_to_block(short);
-        let b0 = self.b.ins().uload8(types::I64, bytes, p, 0);
-        let half = self.b.ins().ushr_imm_u(n, 1);
-        let at = self.b.ins().iadd(p, half);
-        let b1 = self.b.ins().uload8(types::I64, bytes, at, 0);
-        let b1 = self.b.ins().ishl_imm_u(b1, 8);
-        let end = self.b.ins().iadd(p, n);
-        let b2 = self.b.ins().uload8(types::I64, bytes, end, -1);
-        let b2 = self.b.ins().ishl_imm_u(b2, 16);
-        let w = self.b.ins().bor(b0, b1);
-        let w = self.b.ins().bor(w, b2);
-        self.b.ins().jump(done, &[w.into()]);
-        self.b.switch_to_block(done);
-        let w = self.b.block_params(done)[0];
-        let x = self.b.ins().bxor(a, w);
-        let h = fold(self, x, key);
-        self.b.ins().band_imm_u(h, 0xFFFF_FFFF)
+        emit_string_hash(&mut self.b, p, n, seed)
     }
 
     /// `hash_combine(acc, h)` in place, as `machine::hash_seed::combine`
@@ -13052,20 +12959,12 @@ impl<'a> Lower<'a> {
                 }
                 self.b.ins().iconst(types::I64, 0)
             }
-            CellsOp::Load => self.b.ins().atomic_load(types::I64, t, cells),
-            CellsOp::Store => {
-                let v = arg(self, 1);
-                self.b.ins().atomic_store(t, v, cells);
-                self.b.ins().iconst(types::I64, 0)
-            }
-            CellsOp::Add | CellsOp::Swap => {
-                let v = arg(self, 1);
-                let rmw = if matches!(op, CellsOp::Add) { AtomicRmwOp::Add } else { AtomicRmwOp::Xchg };
-                self.b.ins().atomic_rmw(types::I64, t, rmw, cells, v)
-            }
-            CellsOp::Cas => {
-                let (expected, new) = (arg(self, 1), arg(self, 2));
-                self.b.ins().atomic_cas(t, cells, expected, new)
+            CellsOp::Atomic(op) => {
+                let mut operands = [cells; 3];
+                for (i, word) in operands.iter_mut().enumerate().take(args.len()).skip(1) {
+                    *word = arg(self, i);
+                }
+                op.emit(&mut self.b, operands)
             }
         };
         self.set(f, dest, w);
@@ -14394,16 +14293,12 @@ impl<'a> Lower<'a> {
 
     fn fbin(&mut self, op: MirBinOp, a: cranelift_codegen::ir::Value, c: cranelift_codegen::ir::Value) -> Result<cranelift_codegen::ir::Value, String> {
         Ok(match op {
-            MirBinOp::Add => self.b.ins().fadd(a, c),
-            MirBinOp::Sub => self.b.ins().fsub(a, c),
-            MirBinOp::Mul => self.b.ins().fmul(a, c),
-            MirBinOp::Div => self.b.ins().fdiv(a, c),
             MirBinOp::Rem | MirBinOp::Pow => {
                 let f = if op == MirBinOp::Rem { self.fmod } else { self.powf };
                 let call = self.b.ins().call(f, &[a, c]);
                 self.b.inst_results(call)[0]
             }
-            _ => return Err("float bit op".into()),
+            _ => return runtime_free::float_binary(&mut self.b, op, a, c).ok_or_else(|| "float bit op".into()),
         })
     }
 
@@ -14985,6 +14880,87 @@ fn int_cc(op: MirCmpOp) -> IntCC {
         MirCmpOp::UGt => IntCC::UnsignedGreaterThan,
         MirCmpOp::UGe => IntCC::UnsignedGreaterThanOrEqual,
     }
+}
+
+/// Shared ObjString content hash for a validated byte view. The caller
+/// supplies the process seed and is responsible for any object cache.
+fn emit_string_hash(
+    b: &mut FunctionBuilder<'_>,
+    p: cranelift_codegen::ir::Value,
+    n: cranelift_codegen::ir::Value,
+    seed: cranelift_codegen::ir::Value,
+) -> cranelift_codegen::ir::Value {
+    use machine::hash_seed::{COMBINE_K, MIX_K};
+    let mut bytes = MemFlagsData::new();
+    bytes.set_notrap();
+    let key = b.ins().rotl_imm_u(seed, 32);
+    let key = b.ins().bxor_imm_s(key, COMBINE_K as i64);
+    let a0 = b.ins().bxor_imm_s(seed, MIX_K as i64);
+    let a0 = b.ins().bxor(a0, n);
+    let fold = |this: &mut FunctionBuilder<'_>, x: cranelift_codegen::ir::Value, k: cranelift_codegen::ir::Value| {
+        let lo = this.ins().imul(x, k);
+        let hi = this.ins().umulhi(x, k);
+        this.ins().bxor(lo, hi)
+    };
+    // while i + 8 < n: a = fold(a ^ word(i), key)
+    let (head, body, tail) = (b.create_block(), b.create_block(), b.create_block());
+    b.append_block_param(head, types::I64);
+    b.append_block_param(head, types::I64);
+    b.append_block_param(tail, types::I64);
+    let zero = b.ins().iconst(types::I64, 0);
+    b.ins().jump(head, &[zero.into(), a0.into()]);
+    b.switch_to_block(head);
+    let (i, a) = (b.block_params(head)[0], b.block_params(head)[1]);
+    let i8 = b.ins().iadd_imm_s(i, 8);
+    let more = b.ins().icmp(IntCC::UnsignedLessThan, i8, n);
+    b.ins().brif(more, body, &[], tail, &[a.into()]);
+    b.switch_to_block(body);
+    let at = b.ins().iadd(p, i);
+    let w = b.ins().load(types::I64, bytes, at, 0);
+    let x = b.ins().bxor(a, w);
+    let a1 = fold(b, x, key);
+    b.ins().jump(head, &[i8.into(), a1.into()]);
+    // The last word: 8+ bytes, 4 to 7, 1 to 3, or none.
+    b.switch_to_block(tail);
+    let a = b.block_params(tail)[0];
+    let (long, mid_or_short, mid, short_or_none, short, done) =
+        (b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block());
+    b.append_block_param(done, types::I64);
+    let ge8 = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, 8);
+    b.ins().brif(ge8, long, &[], mid_or_short, &[]);
+    b.switch_to_block(long);
+    let end = b.ins().iadd(p, n);
+    let w = b.ins().load(types::I64, bytes, end, -8);
+    b.ins().jump(done, &[w.into()]);
+    b.switch_to_block(mid_or_short);
+    let ge4 = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, 4);
+    b.ins().brif(ge4, mid, &[], short_or_none, &[]);
+    b.switch_to_block(mid);
+    let lo = b.ins().uload32(bytes, p, 0);
+    let end = b.ins().iadd(p, n);
+    let hi = b.ins().uload32(bytes, end, -4);
+    let hi = b.ins().ishl_imm_u(hi, 32);
+    let w = b.ins().bor(lo, hi);
+    b.ins().jump(done, &[w.into()]);
+    b.switch_to_block(short_or_none);
+    b.ins().brif(n, short, &[], done, &[zero.into()]);
+    b.switch_to_block(short);
+    let b0 = b.ins().uload8(types::I64, bytes, p, 0);
+    let half = b.ins().ushr_imm_u(n, 1);
+    let at = b.ins().iadd(p, half);
+    let b1 = b.ins().uload8(types::I64, bytes, at, 0);
+    let b1 = b.ins().ishl_imm_u(b1, 8);
+    let end = b.ins().iadd(p, n);
+    let b2 = b.ins().uload8(types::I64, bytes, end, -1);
+    let b2 = b.ins().ishl_imm_u(b2, 16);
+    let w = b.ins().bor(b0, b1);
+    let w = b.ins().bor(w, b2);
+    b.ins().jump(done, &[w.into()]);
+    b.switch_to_block(done);
+    let w = b.block_params(done)[0];
+    let x = b.ins().bxor(a, w);
+    let h = fold(b, x, key);
+    b.ins().band_imm_u(h, 0xFFFF_FFFF)
 }
 
 #[cfg(test)]

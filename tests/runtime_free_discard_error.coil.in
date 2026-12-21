@@ -1,0 +1,15 @@
+use env::{var, exit};
+use conv::parse_int;
+
+fn read_number(string name, int fallback) -> int {
+    let v = var(name).ok() ?? "";
+    if v == "" {
+        return fallback;
+    }
+    return match parse_int(v) {
+        Result::Ok(n) => n,
+        Result::Err(_) => fallback,
+    };
+}
+
+fn main() { exit(read_number("RF_VALUE", 7)); }
