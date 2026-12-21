@@ -1,14 +1,14 @@
 name: Runtime-free thread experiment
 on:
   pull_request:
-    branches: [codex/runtime-free-products]
+    branches: [codex/runtime-free-pair-merge]
 
 permissions:
   contents: read
 
 jobs:
   native:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-pair-merge'
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-sort'
     strategy:
       fail-fast: false
       matrix:
