@@ -950,6 +950,7 @@ impl<'a> Pool<'a> {
         let mut objects = BTreeMap::new();
         let mut exclusive = BTreeSet::new();
         let mut projections = BTreeSet::new();
+        let mut pinned_rows = BTreeSet::new();
         let mut bytes = BTreeMap::new();
         let mut packed = BTreeSet::new();
         let mut check_packed = BTreeSet::new();
@@ -1516,6 +1517,7 @@ impl<'a> Pool<'a> {
                     && host(i, "string_keep")
                     && let [text] = args.as_slice()
                     && slices.contains(text)
+                    && pinned_rows.contains(text)
                     && borrowed.contains(text)
                     && uses[dest.index()] == 1
                     && owned.is_empty()
@@ -2811,6 +2813,7 @@ impl<'a> Pool<'a> {
                                     let pin = fresh(&mut f.types);
                                     out.push(direct(pin, "rf_copy_view", &[slot, *array]));
                                     slices.insert(*dest);
+                                    pinned_rows.insert(*dest);
                                 } else {
                                     local.escape.insert(*array);
                                 }
