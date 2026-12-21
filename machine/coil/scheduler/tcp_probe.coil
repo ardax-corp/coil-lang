@@ -1,0 +1,174 @@
+// Only the peer and observations are test imports. The client uses libc directly.
+use task::{Scope, scope, TaskError};
+use worker::{current, ticket, now_ns, READY};
+use reactor::retry_after;
+use socket_stream::{connect_ipv4, close_stream, write_from, await_write, WOULD_BLOCK, CANCELLED_IO, REFUSED, TIMEOUT};
+use env::exit;
+use io::{stdout, write};
+use string::to_bytes;
+
+extern "context" {
+    fn probe_start(int mode) -> int;
+    fn probe_drain() -> int;
+    fn probe_finish() -> int;
+}
+
+static let child: int = 0;
+
+static let outcome: int = 0;
+
+fn parked() -> bool {
+    return ticket(child) != 0;
+}
+
+fn result_code() -> int {
+    return outcome;
+}
+
+fn dial(int port, int ms) -> int {
+    child = current();
+    outcome = connect_ipv4(2130706433, port, ms);
+    return outcome;
+}
+
+fn connect_case(int mode) {
+    let port = probe_start(mode);
+    let r = scope(fn (Scope s) use (port, mode) {
+        let ms = if mode == 3 {
+            5
+        } else {
+            1000
+        };
+        let t = s.spawn(fn () use (port, ms) => dial(port, ms));
+        task::yield_now();
+        if !parked() {
+            exit(31);
+        }
+        if mode == 2 {
+            t.cancel();
+        }
+        let cancelled = match t.join() {
+            Result::Err(TaskError::Cancelled) => 1,
+            default => 0,
+        };
+        if mode == 2 {
+            if cancelled != 1 || result_code() != CANCELLED_IO {
+                exit(32);
+            }
+        } else {
+            if cancelled != 0 {
+                exit(33);
+            }
+            if mode == 1 && result_code() != REFUSED {
+                exit(34);
+            }
+            if mode == 3 && result_code() != TIMEOUT {
+                exit(35);
+            }
+        }
+        return 1;
+    });
+    if r.unwrap_or(0) != 1 {
+        exit(36);
+    }
+    let _ = probe_finish();
+}
+
+// Same offset and WouldBlock loop as io::sync::write_all.
+fn transfer(int key, int mode) -> int {
+    let bytes: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < 131072 {
+        bytes.push((i % 251) as byte);
+        i += 1;
+    }
+    let offset = 0;
+    while offset < bytes.len() {
+        let count = write_from(key, bytes, offset);
+        if count == WOULD_BLOCK {
+            let deadline = if mode == 5 {
+                now_ns() + 5000000
+            } else {
+                0
+            };
+            let status = await_write(key, deadline);
+            if status != 0 {
+                return status;
+            }
+        } else {
+            if count <= 0 {
+                exit(37);
+            }
+            offset += count;
+        }
+    }
+    return offset;
+}
+
+fn writer(int key, int mode) -> int {
+    child = current();
+    outcome = transfer(key, mode);
+    return outcome;
+}
+
+fn drain() {
+    while probe_drain() < 131072 {
+        if retry_after(1) != READY {
+            exit(38);
+        }
+    }
+}
+
+fn write_case(int mode) {
+    let port = probe_start(mode);
+    let key = connect_ipv4(2130706433, port, 1000);
+    if key <= 0 {
+        exit(39);
+    }
+    let r = scope(fn (Scope s) use (key, mode) {
+        let t = s.spawn(fn () use (key, mode) => writer(key, mode));
+        task::yield_now();
+        if !parked() {
+            exit(40);
+        }
+        if mode == 4 {
+            drain();
+        } else if mode == 6 {
+            t.cancel();
+        }
+        let cancelled = match t.join() {
+            Result::Err(TaskError::Cancelled) => 1,
+            default => 0,
+        };
+        if mode == 6 {
+            if cancelled != 1 || result_code() != CANCELLED_IO {
+                exit(41);
+            }
+        } else {
+            if cancelled != 0 {
+                exit(42);
+            }
+            if mode == 4 && result_code() != 131072 {
+                exit(43);
+            }
+            if mode == 5 && result_code() != TIMEOUT {
+                exit(44);
+            }
+        }
+        return 1;
+    });
+    if r.unwrap_or(0) != 1 || !close_stream(key) || close_stream(key) {
+        exit(45);
+    }
+    let _ = probe_finish();
+}
+
+fn main() {
+    connect_case(1);
+    connect_case(2);
+    connect_case(3);
+    write_case(4);
+    write_case(5);
+    write_case(6);
+    let _ = write(stdout(), to_bytes("tcp"));
+}

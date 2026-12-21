@@ -1,8 +1,8 @@
-use ffi::types::Bytes;
+use ffi::types::{Bytes, ConstBytes};
 
 // Private Linux socket stream. Registration takes exclusive ownership of
 // the descriptor on success. The owner closes the key after its scope.
-use worker::{context_new, context_read, context_write, context_dispose, current, wait_readable, READY, CLOSED, CANCELLED, BUSY};
+use worker::{context_new, context_read, context_write, context_dispose, current, wait_readable, wait_writable_until, TIMED_OUT, IO_ERROR, now_ns, READY, CLOSED, CANCELLED, BUSY};
 use reactor::close_fd;
 use linux_errno::{errno_address, errno_value, EINTR, EAGAIN};
 use prelude::num::{wrapping_add, wrapping_sub};
@@ -13,7 +13,9 @@ extern "context" {
 
 const LOCAL_CLOSE = -2;
 
-const CANCELLED_READ = -3;
+const CANCELLED_IO = -3;
+
+const TIMEOUT = -11;
 
 const IN_USE = -4;
 
@@ -135,7 +137,7 @@ fn pump(int key, Vec<byte> out, int limit) -> int {
             }
             let reason = wait_readable(fd);
             if reason == CANCELLED {
-                return CANCELLED_READ;
+                return CANCELLED_IO;
             }
             if reason == BUSY {
                 return IN_USE;
@@ -181,4 +183,187 @@ fn read_to_end(int key, Vec<byte> out, int limit) -> int {
         context_write(live, READER, 0);
     }
     return result;
+}
+
+// Linux IPv4. The pending fd stays private until SO_ERROR confirms completion.
+
+extern "context" {
+    fn socket(int32 domain, int32 kind, int32 protocol) -> int32;
+    fn connect(int32 fd, Vec<uint64> addr, int32 size) -> int32;
+    fn getsockopt(int32 fd, int32 level, int32 opt, Vec<uint64> out, Vec<uint64> size) -> int32;
+    fn send(int32 fd, ConstBytes data, int size, int32 flags) -> int;
+}
+
+const CONNECT_ERROR = -7;
+
+const REFUSED = -8;
+
+const WRITE_ERROR = -9;
+
+const WOULD_BLOCK = -10;
+
+const EINPROGRESS = 115;
+
+const ECONNREFUSED = 111;
+
+const MSG_NOSIGNAL = 16384;
+
+#[inline(never)]
+fn address(int ip, int port) -> Vec<int> {
+    let words: Vec<int> = Vec::new();
+    let network = ((ip & 255) << 24) | ((ip & 65280) << 8) | ((ip >> 8) & 65280) |
+                  ((ip >> 24) & 255);
+    words.push(2 | ((port & 255) << 24) | ((port >> 8) << 16) | (network << 32));
+    words.push(0);
+    return words;
+}
+
+fn connect_status(int fd, int ep) -> int {
+    while true {
+        let error: Vec<int> = [0];
+        let size: Vec<int> = [4];
+        if getsockopt(fd, 1, 4, error, size) == 0 {
+            if size[0] != 4 {
+                return CONNECT_ERROR;
+            }
+            return error[0];
+        }
+        if errno_value(ep) != EINTR {
+            return CONNECT_ERROR;
+        }
+    }
+}
+
+fn establish(int fd, int ip, int port, int deadline) -> int {
+    let ep = errno_address();
+    let addr = address(ip, port);
+    if connect(fd, addr, 16) == 0 {
+        return 0;
+    }
+    let code = errno_value(ep);
+    if code == EINPROGRESS || code == EINTR {
+        let reason = wait_writable_until(fd, deadline);
+        if reason == TIMED_OUT {
+            return TIMEOUT;
+        }
+        if reason == CANCELLED {
+            return CANCELLED_IO;
+        }
+        if reason != READY && reason != CLOSED && reason != IO_ERROR {
+            return CONNECT_ERROR;
+        }
+        code = connect_status(fd, ep);
+        if code == 0 && reason == READY {
+            return 0;
+        }
+    }
+    if code == ECONNREFUSED {
+        return REFUSED;
+    }
+    return CONNECT_ERROR;
+}
+
+fn connect_ipv4(int ip, int port, int timeout_ms) -> int {
+    if current() == 0 || ip < 0 || ip > 4294967295 || port < 1 || port > 65535 {
+        return CONNECT_ERROR;
+    }
+    let deadline = 0;
+    if timeout_ms < 0 || timeout_ms > 2147483647 {
+        return CONNECT_ERROR;
+    }
+    if timeout_ms > 0 {
+        let now = now_ns();
+        if now <= 0 {
+            return CONNECT_ERROR;
+        }
+        deadline = now + timeout_ms * 1000000;
+    }
+    let fd = socket(2, 1 | 2048 | 524288, 0);
+    if fd < 0 {
+        return CONNECT_ERROR;
+    }
+    let status = establish(fd, ip, port, deadline);
+    if status == 0 {
+        let key = adopt(fd);
+        if key != 0 {
+            return key;
+        }
+        status = CONNECT_ERROR;
+    }
+    let _ = close_fd(fd);
+    return status;
+}
+
+#[inline(never)]
+fn window(Vec<byte> src, int offset, int count) -> Vec<byte> {
+    let data: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < count {
+        data.push(src[wrapping_add(offset, i)]);
+        i = wrapping_add(i, 1);
+    }
+    return data;
+}
+
+fn write_from(int key, Vec<byte> src, int offset) -> int {
+    let node = find(key);
+    if node == 0 {
+        return LOCAL_CLOSE;
+    }
+    if offset < 0 || offset > src.len() {
+        return WRITE_ERROR;
+    }
+    if offset == src.len() {
+        return 0;
+    }
+    let remaining = wrapping_sub(src.len(), offset);
+    let size = if remaining > 65536 {
+        65536
+    } else {
+        remaining
+    };
+    let fd = context_read(node, FD);
+    let ep = errno_address();
+    while true {
+        let flags = MSG_DONTWAIT | MSG_NOSIGNAL;
+        let data = window(src, offset, size);
+        let n = send(fd, data, size, flags);
+        if n > 0 {
+            return n;
+        }
+        if n == 0 {
+            return WRITE_ERROR;
+        }
+        let code = errno_value(ep);
+        if code == EAGAIN {
+            return WOULD_BLOCK;
+        }
+        if code != EINTR {
+            return WRITE_ERROR;
+        }
+    }
+}
+
+fn await_write(int key, int deadline) -> int {
+    let node = find(key);
+    if node == 0 {
+        return LOCAL_CLOSE;
+    }
+    let reason = wait_writable_until(context_read(node, FD), deadline);
+    if reason == TIMED_OUT {
+        return TIMEOUT;
+    }
+    if reason == CANCELLED {
+        return CANCELLED_IO;
+    }
+    if find(key) == 0 {
+        return LOCAL_CLOSE;
+    }
+    if reason == READY {
+        return 0;
+    }
+    if reason == BUSY {
+        return IN_USE;
+    }
+    return WRITE_ERROR;
 }

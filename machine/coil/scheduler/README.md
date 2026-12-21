@@ -311,8 +311,8 @@ The typed caller checks the bit on return from a directly bound nested
 scope. The owner drains unconsumed children before publishing its error.
 Messages use negative IDs distinct from cancellation. A scope match can
 recover Panicked(text) after the failing stack and region have retired.
-Message storage is retained until the root finishes. Context word count
-and the packet offset both move from 15 to 18. Rebuild the provider.
+Message storage is retained until the root finishes. Rebuild the provider
+with the matching packet offset described below.
 
 * `scope_sibling` parks a sibling under two guarded calls. Its cancelling
   join sees Cancelled and the scope recovers the first panic message.
@@ -345,7 +345,7 @@ and appends up to limit new bytes. A nonnegative result counts bytes added
 through peer EOF. At the limit a one-byte peek distinguishes EOF from
 overflow without consuming the next byte. This can park until data or EOF
 arrives. Discard partial output on error. LOCAL_CLOSE returns through the
-ordinary caller. CANCELLED_READ tells the caller to return immediately
+ordinary caller. CANCELLED_IO tells the caller to return immediately
 through cleanup so the consuming join sees Cancelled. IN_USE rejects a
 second reader. LIMIT and READ_ERROR distinguish overflow and I/O failure.
 
@@ -367,6 +367,62 @@ pending. The unchanged hosted TCP tests in sched_io_park_through_calls
 cover defer ordering. Direct strict packaging first stops at the channel
 send with “bind the send value before waiting”.
 
+## Outbound TCP on one worker
+
+`socket_stream::connect_ipv4(ip, port, timeout_ms)` takes a numeric IPv4
+address in host order (127.0.0.1 is 2130706433) and a host-order port.
+Zero disables the timeout. It opens a nonblocking close-on-exec socket.
+After EINPROGRESS or EINTR the fd stays private to the connecting task.
+A writable, error or hangup event triggers SO_ERROR inspection. Success
+publishes a positive key owned by the caller. Refusal, timeout, cancellation
+and registration failure close the unpublished socket. Close a published
+key once, including after a failed or cancelled transfer.
+
+`write_from(key, bytes, offset)` makes one logical send with MSG_DONTWAIT
+and MSG_NOSIGNAL. It retries EINTR and returns a partial count or WOULD_BLOCK.
+This strict ABI copies at most 64 KiB per attempt to pass the byte window
+as ConstBytes. A single writer must serialize a message. Advance only by
+the returned count. On WOULD_BLOCK call `await_write(key, deadline_ns)`
+and retry the same offset on success. Zero disables the deadline. The
+wait rechecks the key after a wake. Return through cleanup on CANCELLED_IO.
+
+Context word 18 now holds an optional absolute monotonic deadline, so both
+CONTEXT_WORDS and ARGS are **19**. Rebuild context.c alongside worker.coil.
+One ticket covers both the fd and its timer. The driver shortens the poll
+budget to the nearest deadline. Expiry wins a simultaneous readiness event
+in the same batch. Cancellation or close that already removed the ticket
+cannot enqueue a duplicate. The task clears the deadline on resumption.
+
+The Linux smoke test links a test-only loopback peer and GNU ld wrappers
+from probe_tcp.c. Six real TCP sockets enter EINPROGRESS. One reaches
+ECONNREFUSED on a bound non-listening port, one is cancelled before poll,
+and one has readiness masked by the wrapper for a real 5 ms deadline.
+Three connect successfully. Small kernel buffers force short sends and
+EAGAIN. The peer verifies 131072 bytes in order in the first transfer,
+then leaves the other two undrained for timeout and cancellation. Wrappers
+check all six client closes, peer cleanup and provider allocations. The
+client itself imports socket, connect, getsockopt and send directly.
+Synchronous connect success is handled but was not observed on loopback.
+
+## Public Stream and HTTP handoff
+
+* Map resolved IPv4 endpoints from io::net::tcp::connect_timeout to
+  connect_ipv4. A managed Stream needs one shared close state and the
+  opaque key. Map REFUSED, TIMEOUT, LOCAL_CLOSE and ordinary I/O failures
+  to IoError and keep task cancellation on the cleanup path. Hostname
+  resolution, IPv6 and the public Stream lowering remain open.
+* Route Stream's Write.write_from and wait_writable through the two
+  operations above. Map WOULD_BLOCK to IoError::WouldBlock. Reuse
+  io::sync::write_all in coil-stdlib/src/io/sync.coil. The private
+  read_to_end pump still needs a single-read primitive and readable wait
+  exposed through Read for streaming responses.
+* coil-http already calls connect_timeout in http/pool.coil and
+  http/proxy.coil. http/conn.coil forwards Write methods and
+  http/client.coil uses write_all. Keep the existing BodyStream for
+  response framing, pooling and keep-alive. Never read a Range body by
+  waiting for connection EOF. TLS still needs its existing transport
+  interface to work with managed Stream ownership and readiness.
+
 ## Spool handoff
 
 Use the existing loopback `tests/fetch.coil` at Spool 3b19c404 with its
@@ -374,12 +430,9 @@ locked dependencies. Its hosted behavior is the integration reference.
 Channel IDs do not supply the shared ownership and mutation contract
 for Meter. Matching Cancelled does not materialize a TaskError for format.
 Strict still needs shared Meter state, task error formatting, a string
-scope return, multi-module selection and the HTTP socket adapters. Retry
-nonblocking accept, connect and write with corresponding interests
-and check connect completion. The private EOF reader still needs public
-stream integration, TLS where applicable and bounded HTTP body framing
-for keep-alive connections. Verify Content-Range, retries, ordering and
-part-file cleanup with the pinned oracle. No Spool source or CI dependency is added.
+scope return, multi-module selection and the public transport binding.
+Verify Content-Range, retries, ordering and part-file cleanup with the
+pinned oracle. No Spool source or CI dependency is added.
 
 ## Production gates
 

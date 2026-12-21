@@ -62,7 +62,7 @@ done
 grep -q ' T coil_task_entry$' socket_probe.symbols
 printf socket | cmp - socket_probe.out
 COIL_EXPERIMENTAL_SCOPES=1 package stream_probe "${provider[@]}"
-for symbol in recv socketpair send shutdown memmove __errno_location poll swapcontext; do
+for symbol in recv socketpair sendto shutdown memmove __errno_location poll swapcontext; do
     grep -Eq " U $symbol(@|$)" stream_probe.symbols
 done
 printf streams | cmp - stream_probe.out
@@ -74,6 +74,16 @@ COIL_EXPERIMENTAL_SCOPES=1 package stream_probe "${provider[@]}" \
     --link-arg=-Wl,--wrap=context_new,--wrap=mmap,--wrap=calloc,--wrap=free \
     --link-arg=-Wl,--wrap=recv,--wrap=poll,--wrap=socketpair,--wrap=close,--wrap=rf_open_view,--wrap=rf_close_view
 printf streams | cmp - stream_probe.out
+# Real IPv4 loopback peer. Only the connect timeout case masks readiness.
+cc -std=c11 -O2 -Wall -Wextra -Werror -c "$src/probe_tcp.c" -o probe_tcp.o
+COIL_EXPERIMENTAL_SCOPES=1 package tcp_probe "${provider[@]}" \
+    --link-arg="$tmp/probe_tcp.o" --link-arg="$tmp/stream_alloc.o" \
+    --link-arg=-Wl,--wrap=context_new,--wrap=mmap,--wrap=calloc,--wrap=free \
+    --link-arg=-Wl,--wrap=socket,--wrap=connect,--wrap=poll,--wrap=close,--wrap=getsockopt,--wrap=send
+for symbol in socket connect getsockopt send poll close swapcontext; do
+    grep -Eq " U $symbol(@|$)" tcp_probe.symbols
+done
+printf tcp | cmp - tcp_probe.out
 package batch_probe "${provider[@]}"
 for symbol in poll clock_gettime pipe2 swapcontext; do
     grep -Eq " U $symbol(@|$)" batch_probe.symbols
@@ -96,4 +106,4 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -DTRACK_FAILURE -c "$src/probe_alloc.c" -o
 COIL_EXPERIMENTAL_SCOPES=1 package scope_failure "${provider[@]}" --link-arg="$tmp/failure_alloc.o" \
     --link-arg=-Wl,--wrap=context_new,--wrap=mmap,--wrap=calloc,--wrap=free
 cmp "$src/scope_failure.expected" scope_failure.out
-echo 'strict scheduler, joins, spawn failure, socket, stream, outcome, panic, reactor and plain controls passed'
+echo 'strict scheduler, joins, spawn failure, socket, stream, TCP, outcome, panic, reactor and plain controls passed'

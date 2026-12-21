@@ -1,5 +1,5 @@
 use task::{scope, Scope, TaskError};
-use socket_stream::{adopt, close_stream, read_to_end, LOCAL_CLOSE, CANCELLED_READ, IN_USE, LIMIT};
+use socket_stream::{adopt, close_stream, read_to_end, LOCAL_CLOSE, CANCELLED_IO, IN_USE, LIMIT};
 use worker::{current, ticket, READY, signal};
 use reactor::{close_fd, retry_after};
 use env::exit;
@@ -8,7 +8,7 @@ use string::to_bytes;
 
 extern "context" {
     fn socketpair(int32 family, int32 kind, int32 protocol, Vec<uint64> pair) -> int32;
-    fn send(int32 fd, string data, int n, int32 flags) -> int;
+    fn sendto(int32 fd, string data, int n, int32 flags, int address, int32 size) -> int;
     fn shutdown(int32 fd, int32 how) -> int32;
 }
 
@@ -25,7 +25,7 @@ fn pair_new() -> int {
 }
 
 fn put(int fd, string text, int n) {
-    if send(fd, text, n, 16384) != n {
+    if sendto(fd, text, n, 16384, 0, 0) != n {
         exit(32);
     }
 }
@@ -55,7 +55,7 @@ fn inner(int key, int seed) -> int {
     let data: Vec<byte> = Vec::new();
     events = 12;
     let n = read_to_end(key, data, 5);
-    if n == CANCELLED_READ {
+    if n == CANCELLED_IO {
         return 0;
     }
     events = 123;

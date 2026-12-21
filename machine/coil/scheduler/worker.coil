@@ -84,7 +84,12 @@ const ACTIVE = 16;
 
 const STOP = 17;
 
-const ARGS = 18;
+// Absolute monotonic ns attached to a single fd ticket. Zero disables it.
+const DEADLINE = 18;
+
+const ARGS = 19;
+
+const TIMED_OUT = 6;
 
 const TEXT_ERROR = 3;
 
@@ -250,6 +255,17 @@ fn wait_writable(int fd) -> int {
         return IO_ERROR;
     }
     return suspend(wrapping_add(3, wrapping_add(fd, fd)));
+}
+
+fn wait_writable_until(int fd, int deadline) -> int {
+    let ctx = context_self();
+    if ctx == 0 || deadline < 0 {
+        return IO_ERROR;
+    }
+    context_write(ctx, DEADLINE, deadline);
+    let reason = wait_writable(fd);
+    context_write(ctx, DEADLINE, 0);
+    return reason;
 }
 
 // A false result leaves parked stacks owned by this worker. Signal their

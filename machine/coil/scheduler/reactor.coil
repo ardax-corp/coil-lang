@@ -4,7 +4,7 @@ use linux_errno::{errno_address, errno_value, EINTR};
 // gathering the poll set and committing the entire batch.
 use prelude::num::wrapping_add;
 pub use worker::now_ns;
-use worker::{drive, TIMER_BASE, idle, first_wait, context_read, NEXT, PARKED, ID, TICKET, ticket, owner, signal, suspend, READY, CLOSED, IO_ERROR};
+use worker::{drive, TIMER_BASE, idle, first_wait, context_read, NEXT, PARKED, DEADLINE, TIMED_OUT, ID, TICKET, ticket, owner, signal, suspend, READY, CLOSED, IO_ERROR};
 
 extern "context" {
     fn poll(Vec<uint64> fds, int count, int32 timeout_ms) -> int32;
@@ -81,6 +81,10 @@ fn poll_once(int timeout_ms) -> bool {
     let node = first_wait();
     while node != 0 {
         let request = context_read(node, PARKED);
+        let until = context_read(node, DEADLINE);
+        if request > 1 && until > 0 && (deadline == 0 || until < deadline) {
+            deadline = until;
+        }
         if request < 0 && (deadline == 0 || 0 - request < deadline) {
             deadline = 0 - request;
         }
@@ -128,6 +132,15 @@ fn poll_once(int timeout_ms) -> bool {
             } else {
                 result(rows[index])
             };
+            // An expired deadline wins a tie with readiness in this batch.
+            let until = context_read(node, DEADLINE);
+            if until > 0 {
+                if now < 0 {
+                    reason = IO_ERROR;
+                } else if now >= until {
+                    reason = TIMED_OUT;
+                }
+            }
             index += 1;
         }
         if request < 0 {
