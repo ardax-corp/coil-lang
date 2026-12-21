@@ -241,6 +241,11 @@ pub(super) fn hint(f: &MirFunc, bodies: &[NativeBody], depth: usize) -> Option<S
                         break;
                     };
                     if let Some(s) = hint(&callee.mir, bodies, depth - 1) {
+                        // A propagated failure shares only the error lane. The
+                        // success product belongs to the called function.
+                        if s.form == Form::VariantText && !s.variant && form == Form::Text {
+                            break;
+                        }
                         // The success record of a niche Result cannot
                         // describe the propagated error of a scalar Result.
                         if form == Form::Integer && matches!(s.form, Form::Text | Form::VariantText)

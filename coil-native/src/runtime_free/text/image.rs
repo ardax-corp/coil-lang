@@ -28,15 +28,31 @@ impl Loans {
 
     // Only private, single-block records. No aliases, calls through unknown
     // code, or mutation of borrowed buffers between a store and the call.
-    pub(super) fn factory(rest: &[MirInst], id: ValueId, uses: usize) -> bool {
+    pub(super) fn factory(
+        rest: &[MirInst],
+        id: ValueId,
+        uses: usize,
+        copies: impl Fn(Label) -> bool,
+    ) -> bool {
         let mut left = uses;
-        for i in rest {
+        for (k, i) in rest.iter().enumerate() {
             if !i.operands().contains(&id) {
                 continue;
             }
             if matches!(i,HeapFieldStore{object,value,..} if *object==id && *value!=id) {
                 left = left.saturating_sub(1);
             } else {
+                if let Call { target, args, .. } = i {
+                    // Reassignment can leave one dead clear of the old
+                    // scalar image after the synchronous copy.
+                    let cleared = left == 2
+                        && rest[k + 1..]
+                            .iter()
+                            .any(|j| matches!(j,ClearWord{value,..} if *value==id));
+                    return (left == 1 || cleared)
+                        && matches!(args.as_slice(),[owner,v] if *v==id && *owner!=id)
+                        && copies(*target);
+                }
                 return left == 1
                     && matches!(i,Alloc{kind:MirAllocKind::Array,elems,..} if *elems==[id])
                     || left == 1

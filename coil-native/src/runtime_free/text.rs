@@ -141,6 +141,27 @@ fn constant(types: &mut Vec<MirTy>, out: &mut Vec<MirInst>, n: i64) -> ValueId {
     });
     dest
 }
+fn specialize_words(f: &mut MirFunc, facts: &[(usize, i64)]) -> Option<()> {
+    let mut defs = Vec::new();
+    for &(index, n) in facts {
+        let param = *f.params.get(index)?;
+        if f.types[param.index()] != MirTy::I64 {
+            return None;
+        }
+        let dest = fresh(&mut f.types);
+        f.map_values(|v| if v == param { dest } else { v });
+        defs.push(Const {
+            dest,
+            c: MirConst::I64(n),
+        });
+    }
+    f.blocks[f.entry.index()].insts.splice(0..0, defs);
+    native_mir::sccp(f);
+    f.verify().ok()?;
+    f.verify_dominance().ok()?;
+    Some(())
+}
+
 fn returns(b: &MirBlock, v: ValueId) -> bool {
     matches!(b.term,Some(Terminator::Return{lo:Some(x),hi:None,ref more}) if more.is_empty() && x==v)
 }
@@ -295,23 +316,7 @@ impl<'a> Pool<'a> {
                 .iter()
                 .any(|b| b.insts.iter().any(|i| matches!(i, Panic { .. })))
         {
-            let mut defs = Vec::new();
-            for &(index, n) in &facts {
-                let param = *f.params.get(index)?;
-                if f.types[param.index()] != MirTy::I64 {
-                    return None;
-                }
-                let dest = fresh(&mut f.types);
-                f.map_values(|v| if v == param { dest } else { v });
-                defs.push(Const {
-                    dest,
-                    c: MirConst::I64(n),
-                });
-            }
-            f.blocks[f.entry.index()].insts.splice(0..0, defs);
-            native_mir::sccp(&mut f);
-            f.verify().ok()?;
-            f.verify_dominance().ok()?;
+            specialize_words(&mut f, &facts)?;
             self.folded.insert(target.0, facts);
         }
         self.startup.registry.receiver(target, &mut f)?;
@@ -893,6 +898,14 @@ impl<'a> Pool<'a> {
         let mut independent = rebuild || !params
             .iter()
             .any(|k| matches!(k, Kind::Vector | Kind::Rows));
+        // A sole use can still be separated from its producer by a
+        // conditional probe. Watch the temporary on all intervening exits.
+        let call_inputs: BTreeMap<_,_> = f.blocks.iter().flat_map(|block| {
+            block.insts.iter().filter_map(|i| match i {
+                Call { args, .. } => Some(args),
+                _ => None,
+            }).flatten().map(move |v| (*v, block.id))
+        }).collect();
         let mut returned_views = BTreeSet::new();
         let mut lane_ids = BTreeSet::new();
         let mut slices = BTreeSet::new();
@@ -1221,7 +1234,8 @@ impl<'a> Pool<'a> {
         }
         self.failure = format!("{}: unsupported record vector alias or escape", f.name);
         let mut record_rows = managed::record_rows(f, &dynamic_constructors, &mut self.failure)?;
-        let mut owners = BTreeMap::new();
+        let mut owners = BTreeMap::<ValueId, (Label, usize)>::new();
+        let mut copied_images = BTreeSet::new();
         let allocation = if params.contains(&Kind::BlockList) {
             if params != [Kind::BlockList, Kind::Word, Kind::Word] {
                 return None;
@@ -1958,6 +1972,24 @@ impl<'a> Pool<'a> {
                     body=rest;
                     continue;
                 }
+                if let Call{target,args,dest,dest_hi:None,dest_more}=i
+                    && let [owner,record]=args.as_slice()
+                    && loans.contains(record) && dest_more.is_empty()
+                    && let Some((_,left))=owners.get_mut(owner)
+                    && let Some((allocate,native))=blocks::copy_plan(self,bodies,*target)
+                {
+                    if f.types[dest.index()]!=MirTy::I64 || !owned.is_empty() {return None}
+                    *left=left.checked_sub(1)?;
+                    copied_images.insert(*record);
+                    loans.pack(*record,&self.startup.layouts,native,&mut f.types,out)?;
+                    if loans.pending() || self.function(allocate,vec![Kind::BlockList,Kind::Word,Kind::Word],vec![],bodies)?!=Kind::Word{return None;}
+                    let n=constant(&mut f.types,out,i64::from(native.size));
+                    let a=constant(&mut f.types,out,i64::from(native.align));
+                    out.push(Call{target:allocate,args:vec![*owner,n,a],dest:*dest,dest_hi:None,dest_more:vec![]});
+                    out.push(direct(fresh(&mut f.types),"memcpy",&[*dest,*record,n]));
+                    body=rest;
+                    continue;
+                }
                 if loans.pending() && !matches!(i, Const{..}|String{..}|ArrayLen{..}|LoadStatic{..}|ClearWord{..}
                      |HeapFieldStore{..}|Alloc{kind:MirAllocKind::Array,..}|Cow{..}|GcBarrier{..}|ExternCall{..})
                      && (instance_procs.is_empty() || !matches!(i,Bin{..}|ProductLoad{..}))
@@ -2579,7 +2611,10 @@ impl<'a> Pool<'a> {
                     }
                     Call{target,dest,dest_hi:None,args,dest_more}
                         if self.startup.allow_blocks && self.checked_index && self.sync_output
-                        && b.id==f.entry && preds[bid]==0 && args.is_empty() && dest_more.is_empty()
+                        // The view is opened at entry but only marked when the
+                        // constructor executes. A backedge could reuse a live slot.
+                        && !backedges.iter().any(|edge|edge.contains(&bid))
+                        && args.is_empty() && dest_more.is_empty()
                         && let Some(reset)=blocks::factory(self,bodies,*target)=>{
                         self.blocks=true;
                         let slot=views.slot(&mut f.types);
@@ -3363,7 +3398,7 @@ impl<'a> Pool<'a> {
                         pair_rows.read(*value);
                     }
                     ClearWord { dest, value }
-                        if borrowed.contains(value) =>
+                        if borrowed.contains(value) || copied_images.remove(value) =>
                     {
                         if uses[dest.index()] != 0 {
                             return None;
@@ -3772,13 +3807,26 @@ impl<'a> Pool<'a> {
                     }
                     Call{dest,args,dest_hi:None,dest_more,..}
                         if args.is_empty() && dest_more.is_empty() && constructors.contains_key(dest)
-                        && image::Loans::factory(rest,*dest,uses[dest.index()])=>{
+                        && image::Loans::factory(rest,*dest,uses[dest.index()],|target|blocks::copy_plan(self,bodies,target).is_some())=>{
                         loans.start(self,*dest,constructors.remove(dest)?,&mut f.types,out)?;
+                    }
+                    // A native image can exceed the managed kind mask. Only a
+                    // fully scalar factory and a checked synchronous consumer
+                    // can use the wider limit (256 bytes of 32-bit lanes).
+                    Call{dest,target,args,dest_hi:None,dest_more}
+                        if self.checked_index && args.is_empty() && dest_more.is_empty()
+                        && f.types[dest.index()]==MirTy::HeapRef
+                        && let Some(fields)=bodies.iter().find(|w|w.entry==Some(*target)).and_then(|w|record::constants(&w.mir,64))
+                        && fields.len()>common::PACKED_KIND_WORDS
+                        && fields.iter().all(|(ty,_)|*ty==MirTy::I64)
+                        && image::Loans::factory(rest,*dest,uses[dest.index()],|target|blocks::copy_plan(self,bodies,target).is_some())=>{
+                        let fields=fields.into_iter().map(|(_,n)|managed::Field::Scalar(n)).collect();
+                        loans.start(self,*dest,fields,&mut f.types,out)?;
                     }
                     Call{dest,target,args,dest_hi:None,dest_more}
                         if self.checked_index && args.is_empty() && dest_more.is_empty()
                         && f.types[dest.index()]==MirTy::HeapRef
-                        && let Some(fields)=bodies.iter().find(|w|w.entry==Some(*target)).and_then(|w|record::constants(&w.mir))=>{
+                        && let Some(fields)=bodies.iter().find(|w|w.entry==Some(*target)).and_then(|w|record::constants(&w.mir,32))=>{
                         // Only a local immutable loan is allowed. No stack
                         // pointer may be returned or reach an extern as-is.
                         let mut words=vec![constant(&mut f.types,out,fields.len() as i64),constant(&mut f.types,out,1)];
@@ -6076,6 +6124,9 @@ impl<'a> Pool<'a> {
                         // still live. Keep each site in a separate frame slot.
                         if (row_algorithm && keys.values().any(|v| v==target) || Some(*dest) == replacement
                             || ctor_inputs.contains(dest)
+                            || (self.checked_index && !text_pair && uses[dest.index()] == 1
+                                && call_inputs.get(dest).is_some_and(|id| id.index() > bid)
+                                && !backedges.iter().any(|edge|edge.contains(&bid)))
                             // A bytes view borrows the returned allocation.
                             // Keep it alive through the caller's view frame.
                             || (self.checked_index && !text_pair && uses[dest.index()]==1
@@ -6155,6 +6206,9 @@ impl<'a> Pool<'a> {
                         }
                         if uses[dest.index()] > 1
                             || ctor_inputs.contains(dest)
+                            || (self.checked_index && !text_pair && uses[dest.index()] == 1
+                                && call_inputs.get(dest).is_some_and(|id| id.index() > bid)
+                                && !backedges.iter().any(|edge|edge.contains(&bid)))
                             // A bytes view borrows the returned allocation.
                             // Keep it alive through the caller's view frame.
                             || (self.checked_index && !text_pair && uses[dest.index()]==1
@@ -6516,7 +6570,7 @@ impl<'a> Pool<'a> {
                 // A ? edge can keep the same owned text error even when
                 // its success type changes. Move the watched allocation
                 // only on the proven failure edge, then restore its tag.
-                if niche_result && payloads.mapped_error(*v) {
+                if niche_result && (payloads.mapped_error(*v) || payloads.variant_result(*v)) {
                     if hi.is_some() || !owned.is_empty() || !protected.is_empty() {
                         return None;
                     }

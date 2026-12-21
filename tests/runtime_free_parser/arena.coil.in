@@ -1,9 +1,17 @@
 use vk::mem::Arena;
+use vk::sys::{new_VkPhysicalDeviceMeshShaderFeaturesEXT, put_VkPhysicalDeviceMeshShaderFeaturesEXT};
+use vk::sys::{new_VkPhysicalDeviceVulkan13Features, put_VkPhysicalDeviceVulkan13Features};
 use env::exit;
-fn use_arena() -> int {
+fn use_arena(int size) -> int {
+    if size == 0 { return 0; }
     let a = Arena::new();
-    let p = a.alloc(16,8);
-    let q = a.alloc(32,8);
+    let info = new_VkPhysicalDeviceMeshShaderFeaturesEXT();
+    info.taskShader = 1;
+    info.meshShader = 1;
+    let p = put_VkPhysicalDeviceMeshShaderFeaturesEXT(a, info);
+    let next = new_VkPhysicalDeviceVulkan13Features();
+    next.pNext = p;
+    let q = put_VkPhysicalDeviceVulkan13Features(a, next);
     if p == 0 || q == 0 || p == q {return 1;}
     // Force growth while the ninth allocation is still pending.
     if a.alloc(2, 8) == 0 { return 3; }
@@ -17,4 +25,7 @@ fn use_arena() -> int {
     if a.alloc(8,8) == 0 {return 2;}
     return 0;
 }
-fn main(){exit(use_arena());}
+fn main(){
+    if use_arena(0) != 0 { exit(4); }
+    exit(use_arena(16));
+}

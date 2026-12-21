@@ -154,6 +154,8 @@ def check_returned_values(base, build, deps):
         ("checked_format", 13, ()),
         ("text_first", 2, ()),
         ("tuple_text", 16, ()),
+        ("relay_key", 18, ()),
+        ("guarded", 3, ()),
         ("dynamic_split", 38, ()),
         ("split_lengths", 15, ()),
         ("record_identity", 1, ()),

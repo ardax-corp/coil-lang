@@ -45,7 +45,7 @@ pub(super) fn pack(
 // A complete, side-effect-free record factory can materialize its result
 // directly in the caller. Larger records have only a packed prefix, so
 // check every store against its MIR source, including the trailing fields.
-pub(super) fn constants(f: &MirFunc) -> Option<Vec<(MirTy, i64)>> {
+pub(super) fn constants(f: &MirFunc, limit: usize) -> Option<Vec<(MirTy, i64)>> {
     let [b] = f.blocks.as_slice() else {
         return None;
     };
@@ -96,7 +96,7 @@ pub(super) fn constants(f: &MirFunc) -> Option<Vec<(MirTy, i64)>> {
         || dest != object
         || v != *record
         || stores.len() != *nfields as usize
-        || !(1..=32).contains(&stores.len())
+        || !(1..=limit).contains(&stores.len())
         || *kinds
             != common::pack_word_kinds(std::iter::repeat_n(
                 common::WORD_SCALAR,

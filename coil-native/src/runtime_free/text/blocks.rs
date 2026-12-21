@@ -342,3 +342,111 @@ pub(super) fn allocation(f: &MirFunc, owner: ValueId) -> Option<ValueId> {
     }
     pointer.filter(|v| Some(*v) == terminal)
 }
+
+// Prove an entire synchronous allocation-and-copy wrapper. The caller
+// materializes the private record with the same layout verifier as a
+// STRUCT_REF argument. Only integer lanes can survive in copied storage.
+pub(super) fn copy_plan<'a>(
+    pool: &Pool<'_>,
+    bodies: &'a [NativeBody],
+    target: Label,
+) -> Option<(Label, &'a MirCStruct)> {
+    use common::tag;
+    let f = get(bodies, target)?;
+    let ([owner, record], [block]) = (f.params.as_slice(), f.blocks.as_slice()) else {
+        return None;
+    };
+    let [
+        Const {
+            dest: size,
+            c: MirConst::I64(n),
+        },
+        Const {
+            dest: align,
+            c: MirConst::I64(a),
+        },
+        Call {
+            target: allocate,
+            dest: ptr,
+            args: inputs,
+            dest_hi: None,
+            dest_more,
+        },
+        LoadStatic { dest: x, slot: i },
+        LoadStatic { dest: y, slot: j },
+        LoadStatic { dest: z, slot: k },
+        Const {
+            dest: count,
+            c: MirConst::I64(bytes),
+        },
+        ExternCall { sig, args, .. },
+        KeepAlive { value, .. },
+    ] = block.insts.as_slice()
+    else {
+        return None;
+    };
+    let [first, source, last] = sig.params.as_slice() else {
+        return None;
+    };
+    let (tag::STRUCT_REF, id) = common::decode_tag_operand(*source) else {
+        return None;
+    };
+    let native = sig.struct_layout(id)?;
+    if inputs.as_slice() != [*owner, *size, *align]
+        || !dest_more.is_empty()
+        || f.ret_ty != Some(MirTy::I64)
+        || f.ret_hi_ty.is_some()
+        || !f.ret_more_tys.is_empty()
+        || f.types[owner.index()] != MirTy::HeapRef
+        || f.types[record.index()] != MirTy::HeapRef
+        || !returns(block, *ptr)
+        || value != owner
+        || n != bytes
+        || i64::from(native.size) != *n
+        || i64::from(native.align) != *a
+        || native.align > 8
+        || !native
+            .fields
+            .iter()
+            .all(|(_, t)| matches!(*t, tag::INT | tag::UINT64 | tag::UINT32 | tag::INT32))
+        || *first != tag::INT
+        || *last != tag::INT
+        || sig.symbol != "memcpy"
+        || sig.ret != tag::INT
+        || sig.variadic.is_some()
+        || args.as_slice() != [*x, *y, *z, *ptr, *record, *count]
+        || !pool
+            .imports
+            .iter()
+            .zip(pool.slots)
+            .any(|(name, slots)| *name == "memcpy" && *slots == [*i, *j, *k])
+    {
+        return None;
+    }
+    // Reuse the original checked acquisition and append, including panic cleanup.
+    let method = get(bodies, *allocate)?;
+    allocation(method, *method.params.first()?)?;
+    // The append proof establishes provenance, but an arbitrary method
+    // can still allocate fewer bytes than its caller requested. Fold the
+    // actual arguments on a private copy and check the allocation itself.
+    if method.params.len() != 3 || *n <= 0 {
+        return None;
+    }
+    let mut proof = method.clone();
+    specialize_words(&mut proof, &[(1, *n), (2, *a)])?;
+    let mut calls = proof
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| match i {
+            ExternCall { sig, args, .. } if sig.symbol == "calloc" => Some(args.as_slice()),
+            _ => None,
+        });
+    let [_, _, _, count, size] = calls.next()? else {
+        return None;
+    };
+    if calls.next().is_some() || proof.const_i64(*count)? != 1 || proof.const_i64(*size)? != *n {
+        return None;
+    }
+    Some((*allocate, native))
+}
