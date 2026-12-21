@@ -1,0 +1,44 @@
+use vk::sys::{DebugUtilsEXT,new_VkDebugUtilsMessengerCreateInfoEXT,new_VkInstanceCreateInfo,vkCreateInstance,vkDestroyInstance};
+use mainspring::native::ms_gfx_validation_callback;
+use sdl3::sys::SDL_GetVersion;
+use env::exit;
+fn create_debug(int instance)->int{
+    let du=DebugUtilsEXT::load(instance);
+    if du.loaded {
+        let mi=new_VkDebugUtilsMessengerCreateInfoEXT();
+        mi.messageSeverity=256 | 4096;
+        mi.messageType=1 | 2 | 4;
+        mi.pfnUserCallback=ms_gfx_validation_callback();
+        let create=du.vkCreateDebugUtilsMessengerEXT;
+        let m:Vec<int>=[0];
+        create(instance,mi,0,m);
+        return m[0];
+    }
+    return 0;
+}
+fn close_debug(int instance,int messenger){
+    let du=DebugUtilsEXT::load(instance);
+    if du.loaded {
+        let destroy=du.vkDestroyDebugUtilsMessengerEXT;
+        destroy(instance,messenger,0);
+    }
+}
+fn cycle(Vec<string> exts)->int{
+    let info=new_VkInstanceCreateInfo();
+    info.enabledExtensionCount=exts.len();
+    info.ppEnabledExtensionNames=exts;
+    let h:Vec<int>=[0];
+    if vkCreateInstance(info,0,h)!=0 {return 1;}
+    let instance=h[0];
+    let messenger=create_debug(instance);
+    if messenger!=0 {close_debug(instance,messenger);}
+    vkDestroyInstance(instance,0);
+    if messenger==0 {return 2;}
+    return 0;
+}
+fn main(){
+    if SDL_GetVersion()<3000000 {exit(4);}
+    let exts:Vec<string> = Vec::new();
+    exts.push("VK_EXT_debug_utils");
+    exit(cycle(exts));
+}
