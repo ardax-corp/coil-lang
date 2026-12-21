@@ -113,9 +113,10 @@ of `examples/*.coil` that link with no Rust symbol.
 5. **Copy on write and field updates.** `cow`, `cow_field`, `cow_index`,
    `set_field`, `rc_take`, `rc_reuse`, `offer_slot`.
 6. **Generators.** `resume`, `yield`, `coro_done` on parked frames.
-7. **Tasks and threads.** The Coil scheduler from #3487 (context switch in
-   `context.c` today, the stack switch to move into the backend) and the
-   thread group. The scheduler parity fixtures run in this mode.
+7. **Tasks and threads.** The scheduler and the thread group in `rt.coil`,
+   on stacks the backend's own switch changes between. #3487 keeps its
+   stand-alone scheduler as a draft for reference; new scheduler work goes
+   here (Dimitar, 12-21).
 8. **The long tail of host groups.** Files, environment, processes, time,
    sockets, as Coil over the C library. Libraries that already wrap them
    (coil-http, coil-tls) need nothing new.
@@ -131,13 +132,16 @@ of `examples/*.coil` that link with no Rust symbol.
 
 ### Status
 
-On Linux x86-64, `coil package --runtime coil` covers steps 0 to 6 and the
-task half of step 7: counts, copy on write, `drop`, strings, vectors, maps,
-file I/O and the `fs` and `env` natives, contracts, function values of every shape, generators, tasks (spawn, join,
-cancel, timers, channels, I/O waits that park only their task), module values restored at startup and pending
-`defer`s after a panic. `tests/coil_runtime_cli.rs` holds the regression
-tests. A program that needs a helper or host native without a Coil body
-fails to package with the list.
+On Linux x86-64, `coil package --runtime coil` covers steps 0 to 7: counts,
+copy on write, `drop` (also of what is still live when `main` ends),
+strings, vectors, maps, matrix math, file I/O and the `fs` and `env`
+natives, contracts, function values of every shape, generators, tasks
+(spawn, join, cancel, timers, channels, I/O waits that park only their
+task), OS threads (spawn, join, cancel, channels, locks, atomics, shared
+buffers), auto-par, module values restored at startup and pending `defer`s
+after a panic. `tests/coil_runtime_cli.rs` holds the regression tests. A
+program that needs a helper or host native without a Coil body fails to
+package with the list.
 
 `common/src/memory.rs` lists what has a body: `RUNTIME_ENTRIES` the helpers,
 `RUNTIME_HOST_FAMILIES` the host natives. A family is one body that takes
@@ -150,10 +154,22 @@ no file code. `RUNTIME_TEXTS` holds the runtime's own messages, which
 stdout, stderr and the exit status; it counts the programs the Coil runtime
 refuses and what they need.
 
+Threads share one heap region. Each has its own context, statics, nursery
+and allocation cursors; a value crosses by pointer once everything it
+reaches is marked (`LAYOUT_FLAG_XHEAP`: counted atomically, copied before a
+write), or as a copy when it holds an object written in place. A slot freed
+on another thread than the one that made it joins the freeing thread's
+free list; a worker hands its lists to the pool between jobs. `main`, tasks
+and threads run on 256 MiB of reserved stack, so recursion goes as deep as
+on the ordinary runtime.
+
 Not there yet:
 
-- Threads and auto-par (`thread_*`), sockets, processes, the terminal, the
-  `gc_*` handles and packed math fail to package.
+- Sockets, processes, signals, the terminal, `io::capture`, the `gc_*`
+  handles, `mem::*` natives and extern calls the backend cannot make itself
+  (variadic ones, callbacks) fail to package.
+- A backtrace shows auto-par's worker frames site by site, where the
+  ordinary runtime merges them.
 - **There is no cycle collector, and nothing refuses a program that can
   make cycles**: a cycle is never freed and its `drop`s never run
   (`tests/mem/cycle_roots.coil` shows it).
@@ -177,8 +193,6 @@ Not there yet:
   roots for auto-par and finalizers. Step 2 covers counting without cycles
   first and refuses programs whose types can form cycles until the cycle
   collector moves (it is already partly Coil: `mem_gc`).
-- Auto-par spawns worker threads from the runtime. The new mode refuses
-  `--auto-par on` until step 7.
 - Debug and backtrace output: the hosted runtime prints a backtrace on
   some panics. The new mode prints the same header line first; backtraces
   follow in step 9 or later.
