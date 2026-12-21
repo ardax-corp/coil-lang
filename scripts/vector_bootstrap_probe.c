@@ -7,6 +7,9 @@
 typedef uint64_t word;
 typedef word (*provider)(word, word, word, word);
 extern word coil_bootstrap_vector_edit(const provider *, word, word);
+extern word coil_bootstrap_vector_edge(const provider *, word, word);
+extern word coil_bootstrap_vector_run(const provider *, word, word);
+extern word coil_bootstrap_rc_vector_release(const provider *, word, word);
 extern word coil_bootstrap_system_alloc(word);
 extern word coil_bootstrap_system_resize(word, word, word);
 extern word coil_bootstrap_system_free(word, word);
@@ -22,7 +25,7 @@ static word bytes(word op, word a, word b, word c) {
     }
 }
 
-enum { RESERVE, EXACT, SPLICE, FILL, WORD_PUSH, ROTATE, RELEASE };
+enum { RESERVE, EXACT, SPLICE, FILL, WORD_PUSH, ROTATE, RELEASE, RETAIN, READ, REMOVE, POP, CLEAR, STORE };
 
 static word edit(word *v, word shift, word op, word at, word remove, word add, void *p) {
     const provider services[2] = {bytes, NULL};
@@ -30,7 +33,39 @@ static word edit(word *v, word shift, word op, word at, word remove, word add, v
     return coil_bootstrap_vector_edit(services, (word)v, (word)request);
 }
 
+// A tiny object service. One address can occur in several tagged slots.
+// The final owner goes through cleanup individually.
+static void managed(void) {
+    word v[3] = {0}, owners = 0, drops = 0;
+    word tagged[] = {(word)&owners, 1, (word)&owners, 0, (word)&owners, 1};
+    assert(edit(v, 3, SPLICE, 0, 0, 6, tagged));
+    word shape[] = {v[0], v[1], 2, 1 << 1, 0};
+    for (word i = 0; (i = coil_bootstrap_vector_edge(NULL, (word)shape, i)) < v[1]; ++i) {
+        ++*(word *)((word *)v[0])[i];
+    }
+    assert(owners == 2);
+    word pair[2];
+    assert(edit(v, 3, REMOVE, 2, 2, 0, pair));
+    assert(pair[1] == 0 && owners == 2);
+    assert(edit(v, 3, POP, 0, 2, 0, pair));
+    assert(pair[0] == (word)&owners && pair[1] == 1);
+    assert(edit(v, 3, CLEAR, 0, 0, 0, NULL));
+    assert(--owners == 1);
+    if (--*(word *)pair[0] == 0) ++drops;
+    assert(drops == 1);
+    assert(edit(v, 3, FILL, 0, 0, 65, tagged));
+    owners = 65;
+    word run = coil_bootstrap_vector_run(NULL, v[0], v[1]);
+    assert(run == 65);
+    owners -= coil_bootstrap_rc_vector_release(NULL, owners, run);
+    assert(owners == 1);
+    if (--owners == 0) ++drops;
+    assert(drops == 2);
+    assert(edit(v, 3, RELEASE, 0, 0, 0, NULL));
+}
+
 int main(void) {
+    managed();
     word v[3] = {0};
     assert(edit(v, 0, RESERVE, 0, 0, 1, NULL));
     assert(v[1] == 0 && v[2] == 8);

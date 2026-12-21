@@ -530,10 +530,12 @@ impl Heap {
         let (k, mask, kind) = (a.lanes(), a.tag_mask, a.gc_elem_kind());
         let Some(words) = a.gc_words() else { return };
         if k > 1 {
-            for i in (from * k).min(words.len())..words.len() {
-                if ObjArray::lane_pointer(words, k, mask, i) {
-                    self.rc_publish_fresh(self.rc_object_of_kind(words[i], common::WORD_POINTER));
-                }
+            let mut first = from * k;
+            while first < words.len() {
+                let i = vector::next_edge(words, k, mask, first);
+                let Some(&v) = words.get(i) else { break };
+                self.rc_publish_fresh(self.rc_object_of_kind(v, common::WORD_POINTER));
+                first = i + 1;
             }
         } else {
             for &v in words.get(from..).unwrap_or(&[]) {
@@ -1216,11 +1218,9 @@ impl Heap {
         }
         let mut words = a.words()?;
         let mut freed = 0;
-        while let Some((&word, rest)) = words.split_first() {
-            let len = 1 + rest.iter().position(|&v| v != word).unwrap_or(rest.len());
-            // One singleton can separate runs. For a longer gap, stop
-            // looking for runs and release the remaining suffix once.
-            if len == 1 && !Self::following_run(rest) {
+        while let Some(&word) = words.first() {
+            let len = vector::owner_run(words);
+            if len == 0 {
                 return Some(freed + self.release_element_words(words, common::WORD_POINTER, stack));
             }
             let take = if len > 1 { self.retire_vector_run(word, len) } else { 0 };
@@ -1230,12 +1230,6 @@ impl Heap {
             words = &words[len..];
         }
         Some(freed)
-    }
-
-    #[inline]
-    fn following_run(rest: &[Value]) -> bool {
-        const LOOKAHEAD: u8 = include_bytes!(concat!(env!("OUT_DIR"), "/container_limits.bin"))[1];
-        LOOKAHEAD != 0 && rest.len() >= 2 && rest[0] == rest[1]
     }
 
     fn retire_vector_run(&self, word: Value, n: usize) -> usize {
@@ -1272,7 +1266,6 @@ impl Heap {
         // Look for a run at the front or just after a single leading
         // word. Vectors without repeats need no separate scan.
         if kind == common::WORD_POINTER && words.len() >= 2
-            && (words[0] == words[1] || Self::following_run(&words[1..]))
             && let Some(freed) = self.release_vector_runs(a, stack)
         {
             return freed;

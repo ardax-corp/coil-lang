@@ -29,10 +29,39 @@ enum Edit {
     Rotate,
     Release,
     Retain,
+    Read,
+    Remove,
+    Pop,
+    Clear,
+    Store,
 }
 
 unsafe extern "C" {
+    fn coil_bootstrap_vector_edge(ctx: *const u64, shape: u64, first: u64) -> u64;
+    fn coil_bootstrap_vector_run(ctx: *const u64, words: u64, len: u64) -> u64;
     fn coil_bootstrap_vector_edit(ctx: *const u64, header: u64, request: u64) -> u64;
+}
+
+pub(super) fn next_edge(words: &[common::Value], stride: usize, mask: u64, first: usize) -> usize {
+    let shape = [
+        words.as_ptr() as u64,
+        words.len() as u64,
+        stride as u64,
+        mask,
+        (first % stride) as u64,
+    ];
+    // SAFETY: the planner only reads the slice and its shape.
+    unsafe {
+        coil_bootstrap_vector_edge(std::ptr::null(), shape.as_ptr() as u64, first as u64) as usize
+    }
+}
+
+pub(super) fn owner_run(words: &[common::Value]) -> usize {
+    // SAFETY: the planner reads only this initialized prefix.
+    unsafe {
+        coil_bootstrap_vector_run(std::ptr::null(), words.as_ptr() as u64, words.len() as u64)
+            as usize
+    }
 }
 
 // Byte operations only. The linked Coil code supplies checked byte lengths,
@@ -91,6 +120,23 @@ impl<T: Copy> Vector<T> {
     }
 
     fn edit(&mut self, op: Edit, at: usize, remove: usize, add: usize, source: u64) -> bool {
+        let Some(header) = self.invoke(op, at, remove, add, source) else {
+            return false;
+        };
+        self.ptr = NonNull::new(header[0] as *mut T).unwrap_or_else(NonNull::dangling);
+        self.len = header[1] as usize;
+        self.cap = header[2] as usize;
+        true
+    }
+
+    fn invoke(
+        &self,
+        op: Edit,
+        at: usize,
+        remove: usize,
+        add: usize,
+        source: u64,
+    ) -> Option<[u64; 3]> {
         let services = [bytes::<T> as *const () as u64, 0];
         let mut header = [self.ptr.as_ptr() as u64, self.len as u64, self.cap as u64];
         let request = [
@@ -111,13 +157,48 @@ impl<T: Copy> Vector<T> {
                 request.as_ptr() as u64,
             )
         };
-        if ok == 0 {
-            return false;
+        (ok != 0).then_some(header)
+    }
+
+    pub(super) fn read_slot(&self, index: usize) -> Option<T> {
+        let mut out = std::mem::MaybeUninit::uninit();
+        self.invoke(Edit::Read, index, 1, 0, out.as_mut_ptr() as u64)?;
+        // SAFETY: a successful read wrote exactly one initialized slot.
+        Some(unsafe { out.assume_init() })
+    }
+
+    pub(super) fn store(&mut self, index: usize, src: &[T]) -> bool {
+        self.edit(
+            Edit::Store,
+            index,
+            src.len(),
+            src.len(),
+            src.as_ptr() as u64,
+        )
+    }
+
+    pub(super) fn take(&mut self, index: Option<usize>, out: &mut [T]) -> bool {
+        let op = if index.is_some() {
+            Edit::Remove
+        } else {
+            Edit::Pop
+        };
+        self.edit(
+            op,
+            index.unwrap_or(0),
+            out.len(),
+            0,
+            out.as_mut_ptr() as u64,
+        )
+    }
+
+    fn take_one(&mut self, op: Edit, index: usize) -> Option<T> {
+        let mut out = std::mem::MaybeUninit::uninit();
+        if !self.edit(op, index, 1, 0, out.as_mut_ptr() as u64) {
+            return None;
         }
-        self.ptr = NonNull::new(header[0] as *mut T).unwrap_or_else(NonNull::dangling);
-        self.len = header[1] as usize;
-        self.cap = header[2] as usize;
-        true
+        // SAFETY: the element was copied before the suffix moved.
+        Some(unsafe { out.assume_init() })
     }
 
     pub fn capacity(&self) -> usize {
@@ -145,7 +226,7 @@ impl<T: Copy> Vector<T> {
     }
 
     pub fn pop(&mut self) -> Option<T> {
-        Some(self.remove(self.len.checked_sub(1)?))
+        self.take_one(Edit::Pop, 0)
     }
 
     pub fn insert(&mut self, i: usize, value: T) {
@@ -164,9 +245,8 @@ impl<T: Copy> Vector<T> {
     }
 
     pub fn remove(&mut self, i: usize) -> T {
-        let value = self[i];
-        self.erase(i..i + 1);
-        value
+        self.take_one(Edit::Remove, i)
+            .expect("invalid vector index")
     }
 
     pub(super) fn erase(&mut self, r: Range<usize>) {
@@ -197,7 +277,7 @@ impl<T: Copy> Vector<T> {
     }
 
     pub fn clear(&mut self) {
-        self.truncate(0);
+        assert!(self.edit(Edit::Clear, 0, 0, 0, 0));
     }
 
     pub fn resize(&mut self, n: usize, value: T) {

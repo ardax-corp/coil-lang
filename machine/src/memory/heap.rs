@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use common::{promise, unlikely};
+use common::unlikely;
 
 use super::slab::Slab;
 use super::AddrHashBuilder;
@@ -3466,7 +3466,7 @@ impl From<&str> for ObjString {
 
 use super::{RawBuf, rawbuf};
 
-use super::Vector;
+use super::{Vector, vector};
 
 #[inline]
 pub(crate) fn reserve_elements<T: Copy>(buf: &mut Vector<T>, extra: usize) {
@@ -3993,10 +3993,8 @@ impl ObjArray {
         let ArrayData::Lanes { words } = &mut self.data else {
             panic!("set_lanes on an array of one-word elements");
         };
-        let Some(slot) = words.get_mut(i * *k..(i + 1) * *k) else {
-            return false;
-        };
-        slot.copy_from_slice(lanes);
+        assert_eq!(lanes.len(), *k);
+        if !words.store(i * *k, lanes) { return false; }
         if mask != 0 {
             self.note();
         }
@@ -4026,13 +4024,8 @@ impl ObjArray {
         let ArrayData::Lanes { words } = &mut self.data else {
             panic!("pop_lanes on an array of one-word elements");
         };
-        if words.len() < *k {
-            return false;
-        }
-        let at = words.len() - *k;
-        out.copy_from_slice(&words[at..]);
-        words.truncate(at);
-        true
+        assert_eq!(out.len(), *k);
+        words.take(None, out)
     }
 
     /// Insert one element at `i` of a lane array (caller checks `i <= len`).
@@ -4056,9 +4049,8 @@ impl ObjArray {
         let ArrayData::Lanes { words } = &mut self.data else {
             panic!("remove_lanes on an array of one-word elements");
         };
-        let at = i * *k;
-        out.copy_from_slice(&words[at..at + *k]);
-        words.erase(at..at + *k);
+        assert_eq!(out.len(), *k);
+        assert!(words.take(Some(i * *k), out));
     }
 
     /// Each stored word with the kind the collector reads it as: an
@@ -4320,23 +4312,16 @@ impl ObjArray {
     #[inline]
     pub fn get(&self, i: usize) -> Option<Value> {
         match &self.data {
-            ArrayData::Words(w) => w.get(i).copied(),
-            ArrayData::Bytes(b) => b.get(i).map(|b| word_of(*b)),
-            ArrayData::Singles(s) => s.get(i).map(|s| word_of_single(*s)),
+            ArrayData::Words(w) => w.read_slot(i),
+            ArrayData::Bytes(b) => b.read_slot(i).map(word_of),
+            ArrayData::Singles(s) => s.read_slot(i).map(word_of_single),
             ArrayData::Lanes { .. } => lane_misuse(),
         }
     }
 
-    /// `elements[index]` with the runtime's bounds rules: `unchecked` is a proven
-    /// index; otherwise out of range returns `None`.
     #[inline(always)]
-    pub fn read_indexed(&self, index: i64, unchecked: bool) -> Option<Value> {
-        match &self.data {
-            ArrayData::Words(w) => read_indexed_in(w, index, unchecked),
-            ArrayData::Bytes(b) => read_indexed_in(b, index, unchecked).map(word_of),
-            ArrayData::Singles(s) => read_indexed_in(s, index, unchecked).map(word_of_single),
-            ArrayData::Lanes { .. } => lane_misuse(),
-        }
+    pub fn read_indexed(&self, index: i64, _unchecked: bool) -> Option<Value> {
+        self.get(usize::try_from(index).ok()?)
     }
 
     #[inline]
@@ -4553,82 +4538,28 @@ impl ObjArray {
     /// Overwrite element `i` (caller checks bounds).
     #[inline]
     pub fn set(&mut self, i: usize, v: Value) {
-        match &mut self.data {
-            ArrayData::Words(w) => {
-                if !self.may_hold_refs {
-                    self.may_hold_refs = true;
-                }
-                w[i] = v;
-            }
-            ArrayData::Bytes(b) if let Some(byte) = byte_of(v) => b[i] = byte,
-            ArrayData::Singles(s) if let Some(single) = single_of(v) => s[i] = single,
-            _ => {
-                self.note();
-                self.words_vec()[i] = v;
-            }
-        }
+        assert!(self.store_indexed(i as i64, v, false));
     }
 
-    /// Unchecked [`Self::set`]; `i < len` is the caller's proof.
-    ///
     /// # Safety
-    /// `i` must be in bounds.
+    /// The caller has proved that the index is in bounds.
     #[inline]
     pub unsafe fn set_unchecked(&mut self, i: usize, v: Value) {
-        match &mut self.data {
-            ArrayData::Words(w) => {
-                if !self.may_hold_refs {
-                    self.may_hold_refs = true;
-                }
-                unsafe { *w.get_unchecked_mut(i) = v };
-            }
-            ArrayData::Bytes(b) if let Some(byte) = byte_of(v) => unsafe { *b.get_unchecked_mut(i) = byte },
-            ArrayData::Singles(s) if let Some(single) = single_of(v) => unsafe { *s.get_unchecked_mut(i) = single },
-            _ => {
-                self.note();
-                unsafe { *self.words_vec().get_unchecked_mut(i) = v };
-            }
-        }
+        self.set(i, v);
     }
 
-    /// `elements[index] = value` with the runtime's bounds rules: `unchecked` is a
-    /// proven index; otherwise out of range returns `false`.
-    #[inline(always)]
-    pub fn store_indexed(&mut self, index: i64, value: Value, unchecked: bool) -> bool {
-        let len = self.len();
-        let idx = index as usize;
-        if unchecked {
-            promise!(index >= 0);
-            promise!(idx < len);
-        } else if index < 0 || idx >= len {
-            return false;
-        }
+    #[inline]
+    pub fn store_indexed(&mut self, index: i64, value: Value, _unchecked: bool) -> bool {
+        let Ok(i) = usize::try_from(index) else { return false };
         match &mut self.data {
-            ArrayData::Words(elements) => {
-                unsafe {
-                    *elements.get_unchecked_mut(idx) = value;
-                }
-                if !self.may_hold_refs {
-                    self.may_hold_refs = true;
-                }
-            }
-            ArrayData::Bytes(b) => match byte_of(value) {
-                Some(byte) => unsafe { *b.get_unchecked_mut(idx) = byte },
-                None => {
-                    self.note();
-                    unsafe { *self.words_vec().get_unchecked_mut(idx) = value };
-                }
-            },
-            ArrayData::Singles(s) => match single_of(value) {
-                Some(single) => unsafe { *s.get_unchecked_mut(idx) = single },
-                None => {
-                    self.note();
-                    unsafe { *self.words_vec().get_unchecked_mut(idx) = value };
-                }
-            },
+            ArrayData::Bytes(b) if let Some(byte) = byte_of(value) => return b.store(i, &[byte]),
+            ArrayData::Singles(s) if let Some(single) = single_of(value) => return s.store(i, &[single]),
             ArrayData::Lanes { .. } => lane_misuse(),
+            _ => {}
         }
-        true
+        if i >= self.len() { return false; }
+        self.note();
+        self.words_vec().store(i, &[value])
     }
 
     /// Remove and return the last element.
@@ -4875,22 +4806,6 @@ impl ObjArray {
 #[track_caller]
 fn lane_misuse() -> ! {
     panic!("an array of two-word elements read or written one word per element")
-}
-
-/// Shared bounds rule of [`ObjArray::read_indexed`].
-#[inline(always)]
-fn read_indexed_in<T: Copy>(elements: &[T], index: i64, unchecked: bool) -> Option<T> {
-    let len = elements.len();
-    if unchecked {
-        let idx = index as usize;
-        promise!(index >= 0);
-        promise!(idx < len);
-        Some(unsafe { *elements.get_unchecked(idx) })
-    } else if index >= 0 && (index as usize) < len {
-        Some(unsafe { *elements.get_unchecked(index as usize) })
-    } else {
-        None
-    }
 }
 
 /// Suspended async function state: saved stack segment + call frames.

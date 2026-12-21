@@ -1,0 +1,37 @@
+use tests::assert;
+use gc::collect;
+
+test("vector edits preserve copied tagged elements across growth") {
+    let v: Vec<Option<string>> = Vec::with_capacity(2);
+    v.push(Some("left"));
+    v.push(None);
+    let saved = v;
+    for i in 0..65 {
+        v.insert(1, Some("slot-" + i.show()));
+    }
+    let removed = v.remove(2);
+    v[1] = None;
+    collect();
+    assert!(removed == Some(Some("slot-63")));
+    assert!(v.len() == 66 && v[0] == Some("left") && v[1] == None);
+    assert!(v.pop() == Some(None));
+    v.clear();
+    collect();
+    assert!(saved.len() == 2 && saved[0] == Some("left") && saved[1] == None);
+    assert!(removed == Some(Some("slot-63")));
+}
+
+test("vector edits move wide tuples as complete elements") {
+    let v: Vec<(int, string, int)> = Vec::new();
+    for i in 0..40 {
+        v.push((i, "v" + i.show(), 2 * i));
+    }
+    v.insert(1, (-1, "inserted", -2));
+    let last = v.pop();
+    let first = v.remove(0);
+    collect();
+    assert!(first == Some((0, "v0", 0)));
+    assert!(last == Some((39, "v39", 78)));
+    assert!(v[0] == (-1, "inserted", -2));
+    assert!(v[1] == (1, "v1", 2));
+}
