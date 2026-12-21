@@ -192,6 +192,14 @@ pub(super) fn hint(f: &MirFunc, bodies: &[NativeBody], depth: usize) -> Option<S
                 } => v = *src,
                 GcBarrier { object, .. } => v = *object,
                 Alloc { .. } => {
+                    // Pointer kinds alone cannot distinguish a product of
+                    // vectors from one of strings. Require actual retained
+                    // text lanes before selecting the text return convention.
+                    if let Alloc { kind: MirAllocKind::Enum { tag: common::PRODUCT_TAG }, elems, .. } = i
+                        && !elems.iter().all(|v| matches!(f.def_of(*v), Some((_, keep)) if host(keep, "string_keep")))
+                    {
+                        break;
+                    }
                     if let Some(s) = Shape::allocated(i) {
                         if form == Form::Text
                             && (s.variant
