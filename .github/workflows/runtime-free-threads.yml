@@ -1,7 +1,7 @@
 name: Runtime-free thread experiment
 on:
   pull_request:
-    branches: [codex/runtime-free-sort]
+    branches: [codex/runtime-free-properties]
 
 permissions:
   contents: read
