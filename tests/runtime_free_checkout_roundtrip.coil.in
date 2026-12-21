@@ -1,0 +1,15 @@
+use lock::{lock_read_or_empty, lock_write, lock_serialize};
+use env::exit;
+use io::{stdout, write};
+use string::to_bytes;
+fn main() {
+    let packages = match lock_read_or_empty("coil.lock") {
+        Result::Ok(v) => v,
+        Result::Err(_) => { exit(22); return; },
+    };
+    match lock_write("coil.lock", packages) {
+        Result::Ok(_) => {},
+        Result::Err(_) => { exit(23); return; },
+    }
+    let _ = write(stdout(), to_bytes(lock_serialize(packages)));
+}

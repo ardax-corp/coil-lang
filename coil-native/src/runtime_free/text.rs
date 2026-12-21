@@ -258,6 +258,33 @@ impl<'a> Pool<'a> {
             failure: Text::new(),
         }
     }
+    // An empty pointer vector has no observable element representation.
+    // Recover a *known* read-only layout through wrappers that only add
+    // default arguments. Never reinterpret a populated prefix, synthesize a
+    // writable place, or specialize a wrapper on the absence of elements.
+    fn empty_contract(&self, mut target: Label, mut arg: usize, bodies: &[NativeBody]) -> Option<Kind> {
+        let mut seen = BTreeSet::new();
+        while seen.insert(target.0) {
+            if let Some((inputs, _, _)) = self.functions.get(&target.0) {
+                if self.row_writers.contains_key(&target.0) || self.row_appends.contains_key(&target.0) {
+                    return None;
+                }
+                return inputs.get(arg).copied().filter(|k| matches!(k, Kind::Rows | Kind::PairRows));
+            }
+            let f = &bodies.iter().find(|b| b.entry == Some(target))?.mir;
+            let [block] = f.blocks.as_slice() else { return None };
+            let (Call { dest, target: next, args, .. }, prefix) = block.insts.split_last()? else { return None };
+            if !returns(block, *dest) || !prefix.iter().all(|i|
+                matches!(i, Call { target, args, .. } if args.is_empty() && empty_view(*target,bodies) == Some(Kind::Vector))) {
+                return None;
+            }
+            let source = f.params.get(arg)?;
+            if args.iter().filter(|v| *v == source).count() != 1 { return None; }
+            arg = args.iter().position(|v| v == source)?;
+            target = *next;
+        }
+        None
+    }
     fn function(
         &mut self,
         target: Label,
@@ -5495,6 +5522,14 @@ impl<'a> Pool<'a> {
                                         *kind = Kind::Rows;
                                     }
                                 }
+                            }
+                        }
+                        for (&j, &pos) in &candidates {
+                            if kinds[j] == Kind::Vector && uses[args[j].index()] == 1
+                                && matches!(&out[pos], Const { dest, c: MirConst::I64(0) } if *dest == args[j])
+                                && let Some(k) = self.empty_contract(*target, j, bodies)
+                            {
+                                kinds[j] = k;
                             }
                         }
                         // A backedge may reveal a managed input only after the
