@@ -818,7 +818,7 @@ const RT_INDIRECT: &str = "coil_rt_call";
 /// integer operations its bodies may not spell, which could trap: each
 /// compiles to its instructions in place ([`Lower::rt_op`]). No such
 /// symbol is linked.
-const RT_OPS: [(&str, usize); 18] = [
+const RT_OPS: [(&str, usize); 19] = [
     // Integer division and the high word of a product, which the caller
     // keeps from trapping (a divisor that is not 0, no `MIN / -1`).
     ("coil_rt_sdiv", 2),
@@ -845,6 +845,9 @@ const RT_OPS: [(&str, usize); 18] = [
     // `%` and `powf` are.
     ("coil_rt_fmod", 2),
     ("coil_rt_pow", 2),
+    // A string's hash of `(bytes, length, seed)`, as native code's inline
+    // `hash_string` computes it.
+    ("coil_rt_hash_bytes", 3),
 ];
 
 /// The C library function an [`RT_OPS`] entry calls on doubles, if any.
@@ -14425,6 +14428,7 @@ impl<'a> Lower<'a> {
             "coil_rt_udiv" => return self.b.ins().udiv(a[0], a[1]),
             "coil_rt_urem" => return self.b.ins().urem(a[0], a[1]),
             "coil_rt_umulh" => return self.b.ins().umulhi(a[0], a[1]),
+            "coil_rt_hash_bytes" => return emit_string_hash(&mut self.b, a[0], a[1], a[2]),
             _ => {}
         }
         match symbol {

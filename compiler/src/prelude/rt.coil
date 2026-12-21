@@ -21,6 +21,8 @@ extern "c" {
     fn free(int p);
     fn memcpy(int to, int from, int n) -> int;
     fn memset(int to, int c, int n) -> int;
+    fn memmove(int to, int from, int n) -> int;
+    fn getentropy(int buf, int n) -> int;
     fn abort();
     fn coil_rt_call2(int f, int a, int b) -> int;
     fn __errno_location() -> int;
@@ -45,6 +47,9 @@ extern "c" {
     fn coil_rt_umulh(int a, int b) -> int;
     fn coil_rt_fmod(int a, int b) -> int;
     fn coil_rt_pow(int a, int b) -> int;
+    // A string's hash of the `n` bytes at `p` under `seed`
+    // (`machine::hash_seed::hash_bytes`).
+    fn coil_rt_hash_bytes(int p, int n, int seed) -> int;
 }
 
 // The runtime's own state, a block the executable's entry owns
@@ -148,6 +153,8 @@ const WORD_SCALAR = 1;
 const WORD_POINTER = 2;
 
 const WORD_BYTE = 3;
+
+const WORD_F32 = 5;
 
 // `coil_native_alloc` kinds (`common::native_alloc`).
 const ALLOC_ARRAY = 0;
@@ -347,16 +354,16 @@ fn report(int ctx, int table) -> int {
     if msg != 0 && (code == 7 || code == 9) {
         put_bytes(string_bytes(msg), string_len(msg));
     }
-    let i = 0;
-    while i < n {
-        let s = load32(wrapping_add(trace, wrapping_add(8, wrapping_mul(i, 4))));
+    // The innermost frame's location, if it has one (a helper's own
+    // frame, such as `Vec::insert`'s, has none).
+    if n > 0 {
+        let s = load32(wrapping_add(trace, 8));
         if s < count && load64(wrapping_add(locs, wrapping_mul(s, 8))) != 0 {
             put(load64(wrapping_add(table, 8)));
             put(load64(wrapping_add(locs, wrapping_mul(s, 8))));
-            i = n;
         }
-        i = wrapping_add(i, 1);
     }
+    let i = 0;
     put(load64(wrapping_add(table, 16)));
     let explicit = code == load64(wrapping_add(table, 56));
     if explicit {
@@ -369,7 +376,6 @@ fn report(int ctx, int table) -> int {
     }
     let last = 0;
     let repeats = 0;
-    i = 0;
     while i < n {
         let s = load32(wrapping_add(trace, wrapping_add(8, wrapping_mul(i, 4))));
         let text = 0;
@@ -488,7 +494,102 @@ fn init(int ctx, int argc, int argv, int flags) -> int {
         return 0;
     }
     store64(wrapping_add(rt, RT_NUMS), nums);
+    store64(wrapping_add(ctx, LAYOUT_CTX_HASH_SEED), hash_seed(nums));
     return 1;
+}
+
+// Whether unsigned `a` is below unsigned `b`.
+#[no_alloc]
+fn ubelow(int a, int b) -> bool {
+    return (a ^ (1 << 63)) < (b ^ (1 << 63));
+}
+
+// The digit `c` stands for in base `base` (10 or 16), or -1.
+#[no_alloc]
+fn digit_of(int c, int base) -> int {
+    if c >= 48 && c <= 57 {
+        return wrapping_sub(c, 48);
+    }
+    if base == 16 && c >= 97 && c <= 102 {
+        return wrapping_sub(c, 87);
+    }
+    if base == 16 && c >= 65 && c <= 70 {
+        return wrapping_sub(c, 55);
+    }
+    return -1;
+}
+
+// Whether byte `c` is white space as `str::trim` takes it (ASCII).
+#[no_alloc]
+fn is_space(int c) -> bool {
+    return c == 32 || (c >= 9 && c <= 13);
+}
+
+// The unsigned number the C text at `c` spells, trimmed, in decimal or
+// after `0x` in hex (`machine::hash_seed::from_env`), to `out`; 0 when it
+// spells none.
+#[no_alloc]
+fn parse_seed(int c, int out) -> int {
+    let n = 0;
+    while load8(wrapping_add(c, n)) != 0 {
+        n = wrapping_add(n, 1);
+    }
+    while n > 0 && is_space(load8(c)) {
+        c = wrapping_add(c, 1);
+        n = wrapping_sub(n, 1);
+    }
+    while n > 0 && is_space(load8(wrapping_add(c, wrapping_sub(n, 1)))) {
+        n = wrapping_sub(n, 1);
+    }
+    let base = 10;
+    if n >= 2 &&
+       load8(c) == 48 &&
+       (load8(wrapping_add(c, 1)) == 120 || load8(wrapping_add(c, 1)) == 88) {
+        base = 16;
+        c = wrapping_add(c, 2);
+        n = wrapping_sub(n, 2);
+    }
+    if n > 0 && load8(c) == 43 {
+        c = wrapping_add(c, 1);
+        n = wrapping_sub(n, 1);
+    }
+    if n == 0 {
+        return 0;
+    }
+    let v = 0;
+    let i = 0;
+    while i < n {
+        let d = digit_of(load8(wrapping_add(c, i)), base);
+        if d < 0 || coil_rt_umulh(v, base) != 0 {
+            return 0;
+        }
+        let next = wrapping_add(wrapping_mul(v, base), d);
+        if ubelow(next, wrapping_mul(v, base)) {
+            return 0;
+        }
+        v = next;
+        i = wrapping_add(i, 1);
+    }
+    store64(out, v);
+    return 1;
+}
+
+// The process's hash seed (`machine::hash_seed::seed`): `COIL_HASH_SEED`
+// when it spells a number, else random. `t` is scratch text.
+#[no_alloc]
+fn hash_seed(int t) -> int {
+    let k = text_chunk(t, 0, 18375447625158467);
+    k = text_chunk(t, k, 19216462470137939);
+    store8(wrapping_add(t, k), 0);
+    let text = getenv(t);
+    if text != 0 && parse_seed(text, t) != 0 {
+        return load64(t);
+    }
+    store64(t, 0);
+    if getentropy(t, 8) != 0 {
+        abort();
+    }
+    return load64(t);
 }
 
 // Out of memory: the process cannot go on.
@@ -3725,6 +3826,282 @@ fn cow_index(int ctx, int addr, int index) -> int {
     return c;
 }
 
+// ---------------------------------------------------------------------
+// `Vec` natives (`machine::vec_ops`) on an array's packed storage: words,
+// bytes or singles. Lane arrays bail.
+
+// Where an array of storage tag `tag` keeps its pointer, length and
+// capacity, and each element's size; 0 for lanes.
+#[no_alloc]
+fn arr_ptr_at(int tag) -> int {
+    if tag == LAYOUT_ARRAY_WORDS_TAG {
+        return LAYOUT_ARRAY_PTR_AT;
+    }
+    if tag == LAYOUT_ARRAY_BYTES_TAG {
+        return LAYOUT_ARRAY_BYTES_PTR_AT;
+    }
+    if tag == LAYOUT_ARRAY_SINGLES_TAG {
+        return LAYOUT_ARRAY_SINGLES_PTR_AT;
+    }
+    return 0;
+}
+
+#[no_alloc]
+fn arr_len_at(int tag) -> int {
+    if tag == LAYOUT_ARRAY_WORDS_TAG {
+        return LAYOUT_ARRAY_LEN_AT;
+    }
+    if tag == LAYOUT_ARRAY_BYTES_TAG {
+        return LAYOUT_ARRAY_BYTES_LEN_AT;
+    }
+    return LAYOUT_ARRAY_SINGLES_LEN_AT;
+}
+
+#[no_alloc]
+fn arr_cap_at(int tag) -> int {
+    if tag == LAYOUT_ARRAY_WORDS_TAG {
+        return LAYOUT_ARRAY_CAP_AT;
+    }
+    if tag == LAYOUT_ARRAY_BYTES_TAG {
+        return LAYOUT_ARRAY_BYTES_CAP_AT;
+    }
+    return LAYOUT_ARRAY_SINGLES_CAP_AT;
+}
+
+#[no_alloc]
+fn arr_unit(int tag) -> int {
+    if tag == LAYOUT_ARRAY_WORDS_TAG {
+        return 8;
+    }
+    if tag == LAYOUT_ARRAY_BYTES_TAG {
+        return 1;
+    }
+    return 4;
+}
+
+// The storage tag of array `o`, or -1 for anything else (a lane array).
+#[no_alloc]
+fn arr_tag(int o) -> int {
+    if o == 0 || load8(o) != KIND_ARRAY {
+        return -1;
+    }
+    let tag = load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT));
+    if arr_ptr_at(tag) == 0 {
+        return -1;
+    }
+    return tag;
+}
+
+// The word kind an element taken out of array `o` of tag `tag` gives a
+// boxed `Some` (`machine::vec_ops::pack_vec_element`): a byte or a single
+// comes out a number; -1 keeps the call's own.
+#[no_alloc]
+fn element_kind(int o, int tag) -> int {
+    if tag != LAYOUT_ARRAY_WORDS_TAG {
+        return WORD_SCALAR;
+    }
+    let ek = load8(wrapping_add(o, LAYOUT_ARRAY_ELEM_KIND_AT));
+    if ek == WORD_SCALAR || ek == WORD_POINTER {
+        return ek;
+    }
+    if ek == WORD_BYTE || ek == WORD_F32 {
+        return WORD_SCALAR;
+    }
+    return -1;
+}
+
+// `Option<T>` in the call's layout `how` (`host_enum`): `Some(word)` when
+// `has`, its payload of kind `kind` when boxed (-1: the layout's own).
+#[no_alloc]
+fn host_option(int ctx, int how, int word, int has, int kind) -> int {
+    if has == 0 {
+        return host_enum(ctx, how, 0, 0, 0);
+    }
+    if how & 3 != 0 {
+        return host_enum(ctx, how, 1, word, 1);
+    }
+    if kind < 0 {
+        kind = (how >> 2) & 3;
+    }
+    let o = new_object(ctx, LAYOUT_ENUM_CLASS, KIND_ENUM);
+    store32(wrapping_add(o, LAYOUT_ENUM_TAG_AT), 1);
+    let cell = wrapping_add(ctx, LAYOUT_CTX_RET_HI);
+    store64(cell, word);
+    fill_store(o, cell, 1, kind, 0);
+    store64(cell, 0);
+    return o;
+}
+
+// Whether array `o` of tag `tag` owns what its words name.
+#[no_alloc]
+fn owns_elements(int o, int tag) -> bool {
+    return tag == LAYOUT_ARRAY_WORDS_TAG &&
+           load8(wrapping_add(o, LAYOUT_ARRAY_ELEM_KIND_AT)) != WORD_SCALAR &&
+           load8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT)) != 0;
+}
+
+// `v.capacity()`.
+#[no_alloc]
+fn vec_capacity(int ctx, int o) -> int {
+    let tag = arr_tag(o);
+    if tag < 0 {
+        return bail(ctx);
+    }
+    return load64(wrapping_add(o, arr_cap_at(tag)));
+}
+
+// `v.clear()`: the elements go, the buffer stays (as `machine`'s, which
+// leaves their counts to the collector, no `drop` runs here).
+#[no_alloc]
+fn vec_clear(int ctx, int o) -> int {
+    let tag = arr_tag(o);
+    if tag < 0 {
+        return bail(ctx);
+    }
+    store64(wrapping_add(o, arr_len_at(tag)), 0);
+    return 0;
+}
+
+// Take element `i` (in range) out of array `o` of tag `tag`: those after
+// it move down one.
+#[no_alloc]
+fn take_element(int o, int tag, int i) -> int {
+    let len_at = wrapping_add(o, arr_len_at(tag));
+    let n = load64(len_at);
+    let w = array_get(o, i);
+    let unit = arr_unit(tag);
+    let at = wrapping_add(load64(wrapping_add(o, arr_ptr_at(tag))), wrapping_mul(i, unit));
+    let rest = wrapping_mul(wrapping_sub(wrapping_sub(n, i), 1), unit);
+    if rest > 0 {
+        memmove(at, wrapping_add(at, unit), rest);
+    }
+    store64(len_at, wrapping_sub(n, 1));
+    return w;
+}
+
+// `v.pop()`: the last element, which the caller now owns.
+#[no_alloc]
+fn vec_pop(int ctx, int how, int o) -> int {
+    let tag = arr_tag(o);
+    if tag < 0 {
+        return bail(ctx);
+    }
+    let n = load64(wrapping_add(o, arr_len_at(tag)));
+    if n == 0 {
+        return host_option(ctx, how, 0, 0, -1);
+    }
+    let kind = element_kind(o, tag);
+    return host_option(ctx, how, take_element(o, tag, wrapping_sub(n, 1)), 1, kind);
+}
+
+// `v.remove(i)`: element `i`, `None` out of range.
+#[no_alloc]
+fn vec_remove(int ctx, int how, int o, int i) -> int {
+    let tag = arr_tag(o);
+    if tag < 0 {
+        return bail(ctx);
+    }
+    let n = load64(wrapping_add(o, arr_len_at(tag)));
+    if i < 0 || i >= n {
+        return host_option(ctx, how, 0, 0, -1);
+    }
+    let kind = element_kind(o, tag);
+    return host_option(ctx, how, take_element(o, tag, i), 1, kind);
+}
+
+// Append the bytes of `w` (up to seven, low first, ended by a zero byte)
+// to the text at `t` of length `n`.
+#[no_alloc]
+fn text_chunk(int t, int n, int w) -> int {
+    while w != 0 {
+        n = text_byte(t, n, w & 255);
+        w = w >> 8;
+    }
+    return n;
+}
+
+// `v.insert(i, x)`: `x` at `i`, those from `i` up one; out of range
+// panics with the runtime's message.
+#[no_alloc]
+fn vec_insert(int ctx, int o, int i, int x) -> int {
+    let tag = arr_tag(o);
+    if tag != LAYOUT_ARRAY_WORDS_TAG {
+        return bail(ctx);
+    }
+    let n = load64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT));
+    if i < 0 || i > n {
+        let t = load64(wrapping_add(state(ctx), RT_NUMS));
+        // `Vec::insert: index {i} out of bounds (len {n})`
+        let k = text_chunk(t, 0, 31077946246784342);
+        k = text_chunk(t, k, 29590307988465011);
+        k = text_chunk(t, k, 139458864238);
+        k = text_int(t, k, i);
+        k = text_chunk(t, k, 28832632807976736);
+        k = text_chunk(t, k, 32480047901139488);
+        k = text_chunk(t, k, 35658520078368);
+        k = text_int(t, k, n);
+        k = text_byte(t, k, 41);
+        // As `coil_native_panic` of the message (the builtin `panic` takes
+        // that name here).
+        store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 7);
+        store64(wrapping_add(state(ctx), RT_MESSAGE), new_string(ctx, t, k));
+        return bail(ctx);
+    }
+    reserve(o, 1);
+    let at = wrapping_add(load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(i, 8));
+    let rest = wrapping_mul(wrapping_sub(n, i), 8);
+    if rest > 0 {
+        memmove(wrapping_add(at, 8), at, rest);
+    }
+    store64(at, x);
+    store64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT), wrapping_add(n, 1));
+    store8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT), 1);
+    if load8(wrapping_add(o, LAYOUT_ARRAY_ELEM_KIND_AT)) != WORD_SCALAR {
+        rc(ctx, x, 0);
+    }
+    return 0;
+}
+
+// `Vec::from(a)`: a copy of array `a` in its own form, whose elements
+// gain an owner.
+#[no_alloc]
+fn vec_from_array(int ctx, int a) -> int {
+    let tag = arr_tag(a);
+    if tag < 0 {
+        return bail(ctx);
+    }
+    let c = copy_array(ctx, a);
+    if owns_elements(c, tag) {
+        retain_words(
+            ctx,
+            load64(wrapping_add(c, LAYOUT_ARRAY_PTR_AT)),
+            load64(wrapping_add(c, LAYOUT_ARRAY_LEN_AT)),
+            -1 << 32,
+        );
+    }
+    return c;
+}
+
+// `hash_string(s)`: a string's hash under the process's seed, cached in
+// the string as native code's inline path caches it.
+#[no_alloc]
+fn hash_string(int ctx, int s) -> int {
+    if s == 0 || load8(s) != KIND_STRING {
+        return bail(ctx);
+    }
+    let w = load64(wrapping_add(s, LAYOUT_STRING_HASH_AT));
+    if w & LAYOUT_STRING_HASH_SET != 0 {
+        return w & 4294967295;
+    }
+    let h = coil_rt_hash_bytes(
+        string_bytes(s),
+        string_len(s),
+        load64(wrapping_add(ctx, LAYOUT_CTX_HASH_SEED)),
+    );
+    store64(wrapping_add(s, LAYOUT_STRING_HASH_AT), LAYOUT_STRING_HASH_SET | h);
+    return h;
+}
+
 // `coil_native_host(ctx, id, how, args, n)`: host native `id` on the
 // `n` words at `args`. One this runtime does not have yet panics.
 #[no_alloc]
@@ -3788,6 +4165,27 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
             run_due(ctx);
         }
         return 0;
+    }
+    if id == 67 {
+        return hash_string(ctx, a0);
+    }
+    if id == 112 {
+        return vec_capacity(ctx, a0);
+    }
+    if id == 114 {
+        return vec_clear(ctx, a0);
+    }
+    if id == 115 {
+        return vec_pop(ctx, how, a0);
+    }
+    if id == 116 {
+        return vec_insert(ctx, a0, a1, a2);
+    }
+    if id == 117 {
+        return vec_remove(ctx, how, a0, a1);
+    }
+    if id == 118 {
+        return vec_from_array(ctx, a0);
     }
     // `vec_with_capacity(n)`, `vec_reserve(v, extra)`.
     if id == 111 {

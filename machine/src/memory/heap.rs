@@ -5818,6 +5818,8 @@ fn rt_layout_value(which: i64) -> i64 {
         l::FLAG_SHARED => return i64::from(FLAG_SHARED),
         l::FLAG_PINNED => return i64::from(FLAG_PINNED),
         l::FLAG_FINALIZED => return i64::from(FLAG_FINALIZED),
+        l::CTX_HASH_SEED => n::NATIVE_CTX_HASH_SEED as usize,
+        l::STRING_HASH_SET => return HASH_SET as i64,
         _ => return -1,
     };
     x as i64

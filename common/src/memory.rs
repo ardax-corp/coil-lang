@@ -387,8 +387,12 @@ pub mod layout {
     pub const FLAG_PINNED: i64 = 126;
     /// The header flag of an object whose `drop` ran.
     pub const FLAG_FINALIZED: i64 = 127;
+    /// Byte offset in native code's context of the process's hash seed,
+    /// and the bit of a string's hash word that says it is cached.
+    pub const CTX_HASH_SEED: i64 = 128;
+    pub const STRING_HASH_SET: i64 = 129;
     /// The number of entries.
-    pub const ENTRIES: i64 = 128;
+    pub const ENTRIES: i64 = 130;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -520,6 +524,8 @@ pub mod layout {
         "FLAG_SHARED",
         "FLAG_PINNED",
         "FLAG_FINALIZED",
+        "CTX_HASH_SEED",
+        "STRING_HASH_SET",
     ];
 }
 
@@ -581,7 +587,7 @@ pub const RUNTIME_ENTRIES: [(&str, &str); 31] = [
 /// The host natives the embedded `coil_rt` module's `host` implements
 /// (`coil_native_host` on the runtime written in Coil): a program that
 /// calls another through the dispatcher is refused before it links.
-pub const RUNTIME_HOST_NATIVES: [&str; 14] = [
+pub const RUNTIME_HOST_NATIVES: [&str; 21] = [
     "stdout",
     "stderr",
     "write",
@@ -596,6 +602,13 @@ pub const RUNTIME_HOST_NATIVES: [&str; 14] = [
     "string_concat",
     "gc_register_finalizer",
     "gc_collect",
+    "hash_string",
+    "vec_capacity",
+    "vec_clear",
+    "vec_pop",
+    "vec_insert",
+    "vec_remove",
+    "vec_from_array",
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated
