@@ -157,7 +157,7 @@ pub fn is_count_hook(name: &str) -> bool {
 /// Whether `name` is a strategy's hook: a body native code emits in place
 /// and no body calls.
 pub fn is_memory_hook(name: &str) -> bool {
-    STACK_HOOKS.contains(&name) || is_count_hook(name) || name == MEM_REGION_ALLOC || SLAB_HOOKS.contains(&name)
+    STACK_HOOKS.contains(&name) || is_count_hook(name) || name == MEM_REGION_ALLOC || SLAB_HOOKS.contains(&name) || common::is_runtime_body(name)
 }
 
 /// `src` with each `LAYOUT_<name>` written as `layout(index)`
@@ -247,6 +247,23 @@ pub fn mem_slab_source() -> &'static str {
 /// Pseudo path of the embedded [`MEM_SLAB_MODULE`].
 pub fn mem_slab_module_path() -> PathBuf {
     PathBuf::from("<coil>/mem/slab.coil")
+}
+
+/// Module path of the embedded runtime written in Coil
+/// (docs/internals/coil-runtime-aot.md): the bodies of
+/// [`common::RUNTIME_ENTRIES`]. Only a program built with `--runtime coil`
+/// takes it in ([`crate::mir::coil_runtime`]).
+pub const RT_MODULE: &str = "coil_rt";
+
+/// Source of the embedded [`RT_MODULE`] ([`with_layout`]).
+pub fn rt_source() -> &'static str {
+    static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| with_layout(include_str!("../prelude/rt.coil")));
+    SOURCE.as_str()
+}
+
+/// Pseudo path of the embedded [`RT_MODULE`].
+pub fn rt_module_path() -> PathBuf {
+    PathBuf::from("<coil>/coil_rt.coil")
 }
 
 /// Module path of the embedded `ffi::types::Float32Buf`, in Coil over the
@@ -463,6 +480,8 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
         Some(mem_region_source())
     } else if path == mem_slab_module_path() {
         Some(mem_slab_source())
+    } else if path == rt_module_path() {
+        Some(rt_source())
     } else if path == fmt_render_module_path() {
         Some(FMT_RENDER_SOURCE)
     } else {
@@ -471,7 +490,7 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
 }
 
 /// The modules the compiler embeds (`compiler/src/prelude/*.coil`).
-pub const EMBEDDED_MODULES: [&str; 17] = [
+pub const EMBEDDED_MODULES: [&str; 18] = [
     MEM_MODULE,
     MACRO_MODULE,
     DERIVE_MODULE,
@@ -489,6 +508,7 @@ pub const EMBEDDED_MODULES: [&str; 17] = [
     MEM_REGION_MODULE,
     MEM_SLAB_MODULE,
     FMT_RENDER_MODULE,
+    RT_MODULE,
 ];
 
 /// Module path of an embedded pseudo path.
@@ -525,6 +545,8 @@ pub fn embedded_module(path: &Path) -> Option<&'static str> {
         Some(MEM_REGION_MODULE)
     } else if path == mem_slab_module_path() {
         Some(MEM_SLAB_MODULE)
+    } else if path == rt_module_path() {
+        Some(RT_MODULE)
     } else if path == fmt_render_module_path() {
         Some(FMT_RENDER_MODULE)
     } else {

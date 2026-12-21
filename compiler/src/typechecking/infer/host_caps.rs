@@ -67,7 +67,8 @@ impl Checker {
             self.gate_dload_stem(raw, range);
             return;
         }
-        if self.host_grants.allow_libc {
+        // The runtime written in Coil is no program's code.
+        if self.host_grants.allow_libc || self.current_module() == crate::macros::RT_MODULE {
             return;
         }
         let what = if common::is_libc_alias(raw) || common::is_libc_alias(&common::dload_request_stem(raw)) {
@@ -97,6 +98,7 @@ impl Checker {
             || module == crate::macros::MEM_GC_MODULE
             || module == crate::macros::MEM_REGION_MODULE
             || module == crate::macros::MEM_SLAB_MODULE
+            || module == crate::macros::RT_MODULE
             || self.host_grants.allows_memory(&module)
         {
             return;

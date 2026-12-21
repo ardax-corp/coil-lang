@@ -271,6 +271,11 @@ enum RawCommand {
         /// Experimental restricted spawn/join executable without the Coil runtime (requires a target C compiler)
         #[arg(long, conflicts_with_all = ["runner", "no_aot", "include_tests"])]
         runtime_free: bool,
+        /// The runtime the AOT executable links: `rust` (default) the runtime
+        /// library, or `coil` (experimental) the runtime written in Coil; the
+        /// package fails naming what the program still needs from Rust
+        #[arg(long, value_name = "RUNTIME", value_enum, default_value_t, conflicts_with_all = ["runtime_free", "runner", "no_aot"])]
+        runtime: crate::package_app::RuntimeKind,
         /// What to write: `exe` (default) an executable, `obj` a relocatable
         /// object holding the program, `lib` a static library holding the
         /// program and the runtime. For `obj` and `lib` you run the link
@@ -781,6 +786,7 @@ impl RawCli {
                 check_native,
                 no_aot,
                 runtime_free,
+                runtime,
                 emit,
                 link_static,
                 link_arg,
@@ -813,7 +819,7 @@ impl RawCli {
                         Command::Package {
                             filename,
                             output: out,
-                            link: LinkInputs { aot: !no_aot && runner.is_none(), no_aot, runtime_free, emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
+                            link: LinkInputs { aot: !no_aot && runner.is_none(), no_aot, runtime_free, runtime, emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
                             runner,
                             natives: ffi_native,
                             check_native,

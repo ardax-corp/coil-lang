@@ -1,0 +1,370 @@
+//! `coil package --runtime coil`: the executable carries the runtime written
+//! in Coil (`compiler/src/prelude/rt.coil`) and no Rust runtime. Each program
+//! here must behave as it does on the ordinary runtime.
+#![cfg(target_os = "linux")]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn run_with(name: &str, source: &str) -> Output {
+    let dir = std::env::temp_dir().join(format!("coil_runtime_src_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("app.coil");
+    std::fs::write(&file, source).unwrap();
+    let run = run_file(name, &file);
+    let _ = std::fs::remove_dir_all(&dir);
+    run
+}
+
+/// Package `file` (its `test`s run as its `main` when it has none) and run
+/// the executable.
+fn run_file(name: &str, file: &Path) -> Output {
+    let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let dir = std::env::temp_dir().join(format!("coil_runtime_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cmd = Command::new(bin);
+    cmd.arg("package").arg(file).arg("--include-tests").args(["-A", "--runtime", "coil", "-o"]).arg(dir.join("app"));
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
+    }
+    let out = cmd.output().expect("spawn coil package");
+    assert!(out.status.success(), "package {name}: {}", String::from_utf8_lossy(&out.stderr));
+    let run = Command::new(dir.join("app")).output().expect("run the packaged program");
+    let _ = std::fs::remove_dir_all(&dir);
+    run
+}
+
+fn stdout(run: &Output) -> String {
+    String::from_utf8_lossy(&run.stdout).into_owned()
+}
+
+/// Spawn and join, a panic in a task, cancel with a `defer`, timers,
+/// `timeout`, channels and `shield`.
+#[test]
+fn tasks_run_on_the_coil_scheduler() {
+    let run = run_with("tasks", TASKS);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(stdout(&run), TASKS_OUT);
+}
+
+/// Module values folded at compile time come back from the constant pool.
+#[test]
+fn startup_values_are_restored() {
+    let run = run_with("startup", STARTUP);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(stdout(&run), "three\n42\n");
+}
+
+#[test]
+fn a_panic_runs_the_pending_defers() {
+    let run = run_with("defer", DEFER);
+    assert_eq!(run.status.code(), Some(1));
+    assert_eq!(stdout(&run), "x\ndefer ran\n");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("index out of bounds"), "{}", String::from_utf8_lossy(&run.stderr));
+}
+
+/// The language's own tests of calls through function values (partial
+/// applications, rest parameters, calls past the arity, generic values with
+/// their evidence, two-word results, generators of many parameters) and of
+/// `defer`s that panic.
+#[test]
+fn language_tests_pass() {
+    let tests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    for name in [
+        "control_flow/defer_panic_order",
+        "functions/closure_call_shapes",
+        "functions/closure_over_application",
+        "functions/fn_value_pair_return",
+        "functions/many_parameters",
+        "generics/polyfn_local_escape",
+        "tasks/gen_fn_value",
+    ] {
+        let run = run_file(&name.replace('/', "_"), &tests.join(format!("{name}.coil")));
+        assert!(run.status.success(), "{name}: {}{}", stdout(&run), String::from_utf8_lossy(&run.stderr));
+    }
+}
+
+/// A task parked in a stream read, two calls down, lets the others run; a
+/// write, a cancel, a timeout and a close each end the wait.
+#[test]
+fn a_parked_read_lets_other_tasks_run() {
+    let fifo = std::env::temp_dir().join(format!("coil_runtime_fifo_{}", std::process::id()));
+    let _ = std::fs::remove_file(&fifo);
+    assert!(Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success());
+    let run = run_with("io", &IO.replace("FIFO_PATH", &fifo.display().to_string()));
+    let _ = std::fs::remove_file(&fifo);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(
+        stdout(&run),
+        "tick 0\ntick 1\ntick 2\nread 3 first 65\ncancelled read's defer\ncancelled\ntimed out\nclosed\nbad fd\n"
+    );
+}
+
+const STARTUP: &str = r#"use io::sync::println;
+use string::format;
+
+const NAMES = ["one", "two", "three"];
+const NUMBERS = [40, 2];
+
+fn main() {
+    println(NAMES[2]);
+    println(format("%i", NUMBERS[0] + NUMBERS[1]));
+}
+"#;
+
+const IO: &str = r#"use io::{open, Stream, IoError, close, write, wait_fd};
+use io::sync::{println, read_exact};
+use string::format;
+use task::{scope, Scope, TaskError, sleep, timeout};
+
+fn helper_a(Stream s) -> string {
+    return helper_b(s);
+}
+
+fn helper_b(Stream s) -> string {
+    let buf: Vec<byte> = [0, 0, 0];
+    return match read_exact(s, buf) {
+        Result::Ok(Option::Some(n)) => format("read %i first %i", n, buf[0] as int),
+        Result::Ok(Option::None) => "eof",
+        Result::Err(IoError::AlreadyClosed) => "closed",
+        Result::Err(e) => "error",
+    };
+}
+
+fn opened(string path) -> Stream {
+    return match open(path, "rw") {
+        Result::Ok(s) => s,
+        default => panic "open",
+    };
+}
+
+fn main() {
+    let path = "FIFO_PATH";
+    let r = opened(path);
+    let w = opened(path);
+    let a = scope(fn (Scope s) use (r, w) {
+        let t = s.spawn(fn () use (r) => helper_a(r));
+        let u = s.spawn(fn () use (w) {
+            let i = 0;
+            while i < 3 {
+                sleep(10);
+                println(format("tick %i", i));
+                let _ = write(w, [65 + i as byte]);
+                i = i + 1;
+            }
+            return 0;
+        });
+        println(t.join().unwrap_or("failed"));
+        return 0;
+    });
+    // cancelled while parked
+    let b = scope(fn (Scope s) use (r) {
+        let t = s.spawn(fn () use (r) {
+            defer {
+                println("cancelled read's defer");
+            }
+            return helper_a(r);
+        });
+        sleep(10);
+        t.cancel();
+        match t.join() {
+            Result::Err(TaskError::Cancelled) => println("cancelled"),
+            default => println("not cancelled"),
+        }
+        return 0;
+    });
+    // timeout
+    match timeout(20, fn () use (r) => helper_a(r)) {
+        Result::Err(TaskError::TimedOut) => println("timed out"),
+        default => println("no timeout"),
+    }
+    // closed while parked
+    let c = scope(fn (Scope s) use (r) {
+        let t = s.spawn(fn () use (r) => helper_a(r));
+        sleep(10);
+        let _ = close(r);
+        println(t.join().unwrap_or("failed"));
+        return 0;
+    });
+    match wait_fd(-1, 10) {
+        Result::Err(IoError::InvalidInput) => println("bad fd"),
+        default => println("?"),
+    }
+}
+"#;
+
+const DEFER: &str = r#"use io::sync::println;
+
+fn f() {
+    defer {
+        println("defer ran");
+    }
+    let v = [1, 2];
+    let j = 4;
+    println("x");
+    let _ = v[j];
+}
+
+fn main() {
+    f();
+}
+"#;
+
+const TASKS: &str = r#"use io::sync::println;
+use string::format;
+use task::{scope, Scope, TaskError, sleep, yield_now, timeout, shield, channel, Channel};
+
+fn work(int n) -> int {
+    let i = 0;
+    let acc = 0;
+    while i < n {
+        acc = acc + i;
+        yield_now();
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn main() {
+    let r = scope(fn (Scope s) {
+        let a = s.spawn(fn () => work(10));
+        let b = s.spawn(fn () => work(20));
+        return a.join().unwrap_or(0) + b.join().unwrap_or(0);
+    });
+    println(format("sum %i", r.unwrap_or(-1)));
+    // interleaving
+    let r2 = scope(fn (Scope s) {
+        let x = s.spawn(fn () {
+            println("x1");
+            yield_now();
+            println("x2");
+            return 1;
+        });
+        let y = s.spawn(fn () {
+            println("y1");
+            yield_now();
+            println("y2");
+            return 2;
+        });
+        return x.join().unwrap_or(0) * 10 + y.join().unwrap_or(0);
+    });
+    println(format("r2 %i", r2.unwrap_or(-1)));
+    // panic in a task
+    let r3 = scope(fn (Scope s) {
+        let p = s.spawn(fn () {
+            panic "boom";
+            return 1;
+        });
+        return match p.join() {
+            Result::Ok(v) => v,
+            Result::Err(TaskError::Panicked(m)) => {
+                println(format("joined panic: %s", m));
+                -1
+            },
+            default => -2,
+        };
+    });
+    match r3 {
+        Result::Ok(v) => println(format("r3 ok %i", v)),
+        Result::Err(TaskError::Panicked(m)) => println(format("r3 panicked %s", m)),
+        default => println("r3 other"),
+    }
+    // cancel
+    let r4 = scope(fn (Scope s) {
+        let t = s.spawn(fn () {
+            defer {
+                println("deferred in cancelled");
+            }
+            sleep(1000);
+            return 5;
+        });
+        yield_now();
+        t.cancel();
+        return match t.join() {
+            Result::Err(TaskError::Cancelled) => 1,
+            default => 0,
+        };
+    });
+    println(format("r4 %i", r4.unwrap_or(-1)));
+    // sleep ordering
+    let r5 = scope(fn (Scope s) {
+        let a = s.spawn(fn () {
+            sleep(30);
+            println("slept 30");
+            return 0;
+        });
+        let b = s.spawn(fn () {
+            sleep(10);
+            println("slept 10");
+            return 0;
+        });
+        return 0;
+    });
+    println("r5 done");
+    // timeout
+    let r6 = timeout(20, fn () {
+        sleep(500);
+        return 1;
+    });
+    match r6 {
+        Result::Err(TaskError::TimedOut) => println("timed out"),
+        default => println("no timeout"),
+    }
+    // channel
+    let r7 = scope(fn (Scope s) {
+        let ch: Channel<int> = channel(2);
+        let p = s.spawn(fn () use (ch) {
+            let i = 0;
+            while i < 5 {
+                let _ = ch.send(i);
+                i = i + 1;
+            }
+            return 0;
+        });
+        let total = 0;
+        let k = 0;
+        while k < 5 {
+            total = total + ch.recv().unwrap_or(0);
+            k = k + 1;
+        }
+        return total;
+    });
+    println(format("r7 %i", r7.unwrap_or(-1)));
+    // index panic message
+    let r8 = scope(fn (Scope s) {
+        let t = s.spawn(fn () {
+            let v = [1, 2, 3];
+            let j = 5;
+            return v[j];
+        });
+        return 0;
+    });
+    match r8 {
+        Result::Err(TaskError::Panicked(m)) => println(format("r8 %s", m)),
+        default => println("r8 other"),
+    }
+    let r9 = shield(fn () => 9);
+    println(format("r9 %i", r9));
+}
+"#;
+
+const TASKS_OUT: &str = "\
+sum 235\n\
+x1\n\
+y1\n\
+x2\n\
+y2\n\
+r2 12\n\
+joined panic: boom\n\
+r3 panicked boom\n\
+deferred in cancelled\n\
+r4 1\n\
+slept 10\n\
+slept 30\n\
+r5 done\n\
+timed out\n\
+r7 10\n\
+r8 index out of bounds\n\
+r9 9\n";

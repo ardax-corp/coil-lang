@@ -306,6 +306,11 @@ impl MirBuilder {
         }
     }
 
+    /// The name of the body being built.
+    pub fn func_name(&self) -> &str {
+        &self.func.name
+    }
+
     pub fn ins_const(&mut self, c: MirConst) -> Result<ValueId, MirError> {
         let dest = self.alloc(c.ty());
         self.push(MirInst::Const { dest, c })?;

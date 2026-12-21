@@ -315,8 +315,96 @@ pub mod layout {
     pub const WIDE_SIZE: i64 = 70;
     /// Extra header flags that rule out a trailing release.
     pub const WIDE_EXCLUDED_FLAGS: i64 = 71;
+    /// Byte offsets in native code's context (`machine::native::NativeCtx`)
+    /// of its bail word, stack limit, trap code, unwind trace and statics,
+    /// for the runtime written in Coil (docs/internals/coil-runtime-aot.md).
+    pub const CTX_BAIL: i64 = 72;
+    pub const CTX_STACK_LIMIT: i64 = 73;
+    pub const CTX_TRAP: i64 = 74;
+    pub const CTX_TRACE: i64 = 75;
+    pub const CTX_STATICS: i64 = 76;
+    /// The bail word of a panic that unwinds, the trap code of a helper's
+    /// own panic, and the site of a frame that has none.
+    pub const BAIL_PANIC: i64 = 77;
+    pub const TRAP_HELPER: i64 = 78;
+    pub const NO_SITE: i64 = 79;
+    /// Byte offset in native code's context of its table of the program's
+    /// string objects.
+    pub const CTX_STRING_CACHE: i64 = 80;
+    /// The runtime written in Coil (docs/internals/coil-runtime-aot.md,
+    /// step 2): byte offsets in native code's context of its heap, count
+    /// block, nursery cursors, the Coil runtime's own state, the collection
+    /// flag and the second return word; then the object layouts its helpers
+    /// build and read (an array's storage, a string's content, an enum's
+    /// tag), and the number of nursery classes the inline shapes make.
+    pub const CTX_HEAP: i64 = 81;
+    pub const CTX_ALLOC_COUNTS: i64 = 82;
+    pub const CTX_ALLOC_BUMPS: i64 = 83;
+    pub const CTX_RT: i64 = 84;
+    pub const CTX_GC_DUE: i64 = 85;
+    pub const CTX_RET_HI: i64 = 86;
+    pub const GEN_YOUNG: i64 = 87;
+    pub const ARRAY_SIZE: i64 = 88;
+    pub const ARRAY_DATA_AT: i64 = 89;
+    pub const ARRAY_WORDS_TAG: i64 = 90;
+    pub const ARRAY_PTR_AT: i64 = 91;
+    pub const ARRAY_LEN_AT: i64 = 92;
+    pub const ARRAY_CAP_AT: i64 = 93;
+    pub const ARRAY_BYTES_TAG: i64 = 94;
+    pub const ARRAY_BYTES_PTR_AT: i64 = 95;
+    pub const ARRAY_BYTES_LEN_AT: i64 = 96;
+    pub const ARRAY_BYTES_CAP_AT: i64 = 97;
+    pub const ARRAY_SINGLES_TAG: i64 = 98;
+    pub const ARRAY_SINGLES_PTR_AT: i64 = 99;
+    pub const ARRAY_SINGLES_LEN_AT: i64 = 100;
+    pub const ARRAY_SINGLES_CAP_AT: i64 = 101;
+    pub const ARRAY_LANES_TAG: i64 = 102;
+    pub const ARRAY_LANES_PTR_AT: i64 = 103;
+    pub const ARRAY_LANES_LEN_AT: i64 = 104;
+    pub const ARRAY_LANES_CAP_AT: i64 = 105;
+    pub const ARRAY_REFS_AT: i64 = 106;
+    pub const ARRAY_ELEM_KIND_AT: i64 = 107;
+    pub const ARRAY_STRIDE_AT: i64 = 108;
+    pub const ARRAY_TAG_MASK_AT: i64 = 109;
+    pub const ARRAY_ACCOUNTED_AT: i64 = 110;
+    pub const STRING_HASH_AT: i64 = 111;
+    pub const STRING_INLINE_LEN_AT: i64 = 112;
+    pub const STRING_INLINE_BYTES_AT: i64 = 113;
+    pub const STRING_OWNED_TAG: i64 = 114;
+    pub const STRING_OWNED_PTR_AT: i64 = 115;
+    pub const STRING_OWNED_LEN_AT: i64 = 116;
+    pub const STRING_OWNED_CAP_AT: i64 = 117;
+    pub const STRING_SHARED_START_AT: i64 = 118;
+    pub const STRING_SHARED_LEN_AT: i64 = 119;
+    pub const STRING_SHARED_BYTES_AT: i64 = 120;
+    pub const STRING_INLINE_MAX: i64 = 121;
+    pub const ENUM_TAG_AT: i64 = 122;
+    pub const PRODUCT_TAG: i64 = 123;
+    pub const INLINE_CLASSES: i64 = 124;
+    /// The header flag a value share sets (copy-on-write), and the flag of
+    /// an object a name writes in place (a share copies it instead).
+    pub const FLAG_SHARED: i64 = 125;
+    pub const FLAG_PINNED: i64 = 126;
+    /// The header flag of an object whose `drop` ran.
+    pub const FLAG_FINALIZED: i64 = 127;
+    /// Byte offset in native code's context of the process's hash seed,
+    /// and the bit of a string's hash word that says it is cached.
+    pub const CTX_HASH_SEED: i64 = 128;
+    pub const STRING_HASH_SET: i64 = 129;
+    /// Byte offsets in native code's context of the epoch its views check,
+    /// and of the homes and mask a generator's yield hands over.
+    pub const CTX_GC_EPOCH: i64 = 130;
+    pub const CTX_GEN_HOMES: i64 = 131;
+    pub const CTX_GEN_MASK: i64 = 132;
+    /// Byte offset in a generator object of the state byte native code
+    /// reads after a resume, and the value that says it is done.
+    pub const CORO_STATE_AT: i64 = 133;
+    pub const CORO_DONE: i64 = 134;
+    /// Byte offset in native code's context of the length of its table of
+    /// string objects ([`CTX_STRING_CACHE`]).
+    pub const CTX_STRINGS_LEN: i64 = 135;
     /// The number of entries.
-    pub const ENTRIES: i64 = 72;
+    pub const ENTRIES: i64 = 136;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -392,6 +480,70 @@ pub mod layout {
         "WIDE_CLASS",
         "WIDE_SIZE",
         "WIDE_EXCLUDED_FLAGS",
+        "CTX_BAIL",
+        "CTX_STACK_LIMIT",
+        "CTX_TRAP",
+        "CTX_TRACE",
+        "CTX_STATICS",
+        "BAIL_PANIC",
+        "TRAP_HELPER",
+        "NO_SITE",
+        "CTX_STRING_CACHE",
+        "CTX_HEAP",
+        "CTX_ALLOC_COUNTS",
+        "CTX_ALLOC_BUMPS",
+        "CTX_RT",
+        "CTX_GC_DUE",
+        "CTX_RET_HI",
+        "GEN_YOUNG",
+        "ARRAY_SIZE",
+        "ARRAY_DATA_AT",
+        "ARRAY_WORDS_TAG",
+        "ARRAY_PTR_AT",
+        "ARRAY_LEN_AT",
+        "ARRAY_CAP_AT",
+        "ARRAY_BYTES_TAG",
+        "ARRAY_BYTES_PTR_AT",
+        "ARRAY_BYTES_LEN_AT",
+        "ARRAY_BYTES_CAP_AT",
+        "ARRAY_SINGLES_TAG",
+        "ARRAY_SINGLES_PTR_AT",
+        "ARRAY_SINGLES_LEN_AT",
+        "ARRAY_SINGLES_CAP_AT",
+        "ARRAY_LANES_TAG",
+        "ARRAY_LANES_PTR_AT",
+        "ARRAY_LANES_LEN_AT",
+        "ARRAY_LANES_CAP_AT",
+        "ARRAY_REFS_AT",
+        "ARRAY_ELEM_KIND_AT",
+        "ARRAY_STRIDE_AT",
+        "ARRAY_TAG_MASK_AT",
+        "ARRAY_ACCOUNTED_AT",
+        "STRING_HASH_AT",
+        "STRING_INLINE_LEN_AT",
+        "STRING_INLINE_BYTES_AT",
+        "STRING_OWNED_TAG",
+        "STRING_OWNED_PTR_AT",
+        "STRING_OWNED_LEN_AT",
+        "STRING_OWNED_CAP_AT",
+        "STRING_SHARED_START_AT",
+        "STRING_SHARED_LEN_AT",
+        "STRING_SHARED_BYTES_AT",
+        "STRING_INLINE_MAX",
+        "ENUM_TAG_AT",
+        "PRODUCT_TAG",
+        "INLINE_CLASSES",
+        "FLAG_SHARED",
+        "FLAG_PINNED",
+        "FLAG_FINALIZED",
+        "CTX_HASH_SEED",
+        "STRING_HASH_SET",
+        "CTX_GC_EPOCH",
+        "CTX_GEN_HOMES",
+        "CTX_GEN_MASK",
+        "CORO_STATE_AT",
+        "CORO_DONE",
+        "CTX_STRINGS_LEN",
     ];
 }
 
@@ -409,6 +561,140 @@ macro_rules! slab_entries {
             cycle_incoming, cycle_keep, release_due, cleanup_due, cycle_walk, cycle_cursor
         }
     };
+}
+
+/// The runtime written in Coil (`coil package --runtime coil`,
+/// docs/internals/coil-runtime-aot.md): each `libcoil.a` entry native code
+/// calls that it implements, and the body of the embedded `coil_rt` module
+/// that implements it. The body takes the call's context first, then the
+/// entry's own arguments.
+pub const RUNTIME_ENTRIES: [(&str, &str); 46] = [
+    ("coil_native_unwind", "coil_rt::unwind"),
+    ("coil_native_string", "coil_rt::string"),
+    ("coil_native_alloc", "coil_rt::alloc"),
+    ("coil_native_rc", "coil_rt::rc"),
+    ("coil_native_collect", "coil_rt::collect"),
+    ("coil_native_free_early", "coil_rt::free_early"),
+    ("coil_native_len", "coil_rt::len"),
+    ("coil_native_view", "coil_rt::view"),
+    ("coil_native_str_view", "coil_rt::str_view"),
+    ("coil_native_enum_tag", "coil_rt::enum_tag"),
+    ("coil_native_array_push", "coil_rt::push"),
+    ("coil_native_panic", "coil_rt::panic"),
+    ("coil_native_fn_entry", "coil_rt::fn_entry"),
+    ("coil_native_fn_entry_pair", "coil_rt::fn_entry_pair"),
+    ("coil_native_call_value", "coil_rt::call_value"),
+    ("coil_native_defer", "coil_rt::defer"),
+    ("coil_native_host", "coil_rt::host"),
+    ("coil_native_vector", "coil_rt::vector"),
+    ("coil_native_stringify", "coil_rt::stringify"),
+    ("coil_native_index", "coil_rt::index"),
+    ("coil_native_store_index", "coil_rt::store_index"),
+    ("coil_native_set_field", "coil_rt::set_field"),
+    ("coil_native_cow", "coil_rt::cow"),
+    ("coil_native_cow_field", "coil_rt::cow_field"),
+    ("coil_native_cow_index", "coil_rt::cow_index"),
+    ("coil_native_rc_reuse", "coil_rt::rc_reuse"),
+    ("coil_native_rc_take", "coil_rt::rc_take"),
+    ("coil_native_offer_slot", "coil_rt::offer_slot"),
+    ("coil_native_fmod", "coil_rt::float_rem"),
+    ("coil_native_powf", "coil_rt::float_pow"),
+    ("coil_native_ipow", "coil_rt::int_pow"),
+    ("coil_native_str_eq", "coil_rt::str_eq"),
+    ("coil_native_map_str_eq", "coil_rt::map_str_eq"),
+    ("coil_native_lane_view", "coil_rt::lanes_view"),
+    ("coil_native_lane_index", "coil_rt::lanes_index"),
+    ("coil_native_lane_store", "coil_rt::lanes_store"),
+    ("coil_native_lane_push", "coil_rt::lanes_push"),
+    ("coil_native_lane_index_wide", "coil_rt::lanes_index_wide"),
+    ("coil_native_lane_store_wide", "coil_rt::lanes_store_wide"),
+    ("coil_native_lane_push_wide", "coil_rt::lanes_push_wide"),
+    ("coil_native_lanes_to_words", "coil_rt::lanes_to_words"),
+    ("coil_native_resume", "coil_rt::resume"),
+    ("coil_native_coro_done", "coil_rt::coro_done"),
+    ("coil_native_yield", "coil_rt::gen_yield"),
+    ("coil_native_print", "coil_rt::print_str"),
+    ("coil_native_eq", "coil_rt::eq"),
+];
+
+/// The host natives the embedded `coil_rt` module's `host` implements
+/// (`coil_native_host` on the runtime written in Coil): a program that
+/// calls another through the dispatcher is refused before it links.
+pub const RUNTIME_HOST_NATIVES: [&str; 61] = [
+    "stdout",
+    "stderr",
+    "write",
+    "await_writable",
+    "from_bytes",
+    "to_bytes",
+    "write_from",
+    "vec_with_capacity",
+    "vec_reserve",
+    "string_byte_at",
+    "vec_extend_range",
+    "string_concat",
+    "gc_register_finalizer",
+    "gc_collect",
+    "hash_string",
+    "vec_capacity",
+    "vec_clear",
+    "vec_pop",
+    "vec_insert",
+    "vec_remove",
+    "vec_from_array",
+    "map_table",
+    "map_find",
+    "map_upsert",
+    "map_probe",
+    "map_add",
+    "map_live",
+    "map_len",
+    "map_remove",
+    "map_compact",
+    "map_clear",
+    "map_put",
+    "map_word_mode",
+    "string_keep",
+    "vec_stamp",
+    "stdin",
+    "open",
+    "close",
+    "read",
+    "await_readable",
+    "coro_close",
+    "task_scope_open",
+    "task_scope_close",
+    "task_scope_error",
+    "task_spawn",
+    "task_join",
+    "task_error",
+    "task_sleep",
+    "task_yield",
+    "task_cancel",
+    "task_shield_enter",
+    "task_shield_exit",
+    "task_cond_new",
+    "task_cond_wait",
+    "task_cond_notify",
+    "clock_wall_nanos",
+    "clock_mono_nanos",
+    "clock_sleep_ms",
+    "startup_restore",
+    "io_wait_fd",
+    "io_wait_handle",
+];
+
+/// Bodies of the embedded `coil_rt` module that an executable's generated
+/// `main` calls (by entry) on the runtime written in Coil: the panic
+/// report, the heap's setup, the panic's cleanup and the body a task's
+/// stack starts in (whose address the runtime's state keeps).
+pub const RUNTIME_BODIES: [&str; 4] = ["coil_rt::report", "coil_rt::init", "coil_rt::finish", "coil_rt::task_main"];
+
+/// Whether `name` is a body of the embedded `coil_rt` module: native code
+/// compiles each as a plain C function of its own (an entry's under the
+/// entry's symbol), never as a program body.
+pub fn is_runtime_body(name: &str) -> bool {
+    name.starts_with("coil_rt::")
 }
 
 /// Coil entries the runtime only ever runs from its build-time object

@@ -1148,6 +1148,12 @@ impl Pipeline {
             self.record_module_dep(from, &hooks);
             self.enqueue_file(hooks);
         }
+        // The runtime written in Coil, for a program that links it.
+        let rt = crate::macros::rt_module_path();
+        if crate::mir::coil_runtime() && from != rt {
+            self.record_module_dep(from, &rt);
+            self.enqueue_file(rt);
+        }
     }
 
     /// [`Self::record_module_dep`] of a `use` / `mod` at `range` in `from`.

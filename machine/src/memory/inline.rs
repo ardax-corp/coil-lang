@@ -73,6 +73,19 @@ fn inline_class_indices() -> [usize; 4] {
     })
 }
 
+/// The slot size of each nursery class the inline shapes make, by cursor
+/// index: the classes a new heap makes first ([`make_inline_classes`]).
+#[must_use]
+pub fn inline_class_slots() -> Vec<u32> {
+    let keys = inline_layouts().map(Slab::class_of);
+    let classes = inline_class_indices();
+    let mut slots = vec![0; classes.iter().max().map_or(0, |m| m + 1)];
+    for (k, c) in keys.iter().zip(classes) {
+        slots[c] = k.0;
+    }
+    slots
+}
+
 /// Offset of `field` within `base`, both inside one object.
 fn off<A, B>(base: &A, field: &B) -> usize {
     std::ptr::from_ref(field) as usize - std::ptr::from_ref(base) as usize
