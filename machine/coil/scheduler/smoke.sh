@@ -11,10 +11,15 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -c "$src/context.c" -o context.o
 ar rcs libcontext.a context.o
 package() {
     local app=$1
+    local source="$src/$app.coil"
+    if [[ -f "$source.in" ]]; then
+        cp "$source.in" "$tmp/$app.coil"
+        source="$tmp/$app.coil"
+    fi
     shift
     "$coil" package --runtime-free --no-build-cache --strip-symbols none \
         --root "$src" --allow-exit --allow-write --fold-calls off \
-        --link-arg="-Wl,-Map,$tmp/$app.map" "$@" "$src/$app.coil" -o "$app"
+        --link-arg="-Wl,-Map,$tmp/$app.map" "$@" "$source" -o "$app"
     nm "$app" > "$app.symbols"
     readelf -d "$app" > "$app.dynamic"
     grep -q coil_bootstrap_rf_main "$app.symbols"
@@ -73,4 +78,9 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -DTRACK_OUTCOME -c "$src/probe_alloc.c" -o
 COIL_EXPERIMENTAL_SCOPES=1 package outcome_probe "${provider[@]}" --link-arg="$tmp/outcome_alloc.o" \
     --link-arg=-Wl,--wrap=context_new,--wrap=context_replace,--wrap=mmap,--wrap=calloc,--wrap=free
 printf cancelled | cmp - outcome_probe.out
-echo 'strict scheduler, joins, spawn failure, socket, outcome, reactor and plain controls passed'
+# The failing sibling owns the first error until the scope drains its subtree.
+cc -std=c11 -O2 -Wall -Wextra -Werror -DTRACK_FAILURE -c "$src/probe_alloc.c" -o failure_alloc.o
+COIL_EXPERIMENTAL_SCOPES=1 package scope_failure "${provider[@]}" --link-arg="$tmp/failure_alloc.o" \
+    --link-arg=-Wl,--wrap=context_new,--wrap=mmap,--wrap=calloc,--wrap=free
+cmp "$src/scope_failure.expected" scope_failure.out
+echo 'strict scheduler, joins, spawn failure, socket, outcome, panic, reactor and plain controls passed'

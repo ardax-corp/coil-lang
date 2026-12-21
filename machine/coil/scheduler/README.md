@@ -31,7 +31,7 @@ libcoil.a supplies the hosted AOT negative controls. Strict builds point
 COIL_RT_LIB at a missing archive. All changes to the compiler checkout
 are temporary. No Spool source or default compiler changes are needed.
 
-The existing smoke control packages seven apps with `--runtime-free` and
+The existing smoke control packages eight apps with `--runtime-free` and
 a missing `COIL_RT_LIB`. It checks link maps, symbols and dependencies,
 then runs each app in an empty environment. The plain app has no task
 entry or context provider. The task trace is `abrAB!`. A and B park in
@@ -219,7 +219,7 @@ join sites and aliases. It cannot prove linearity across arbitrary loops.
   excluded. Low-level spawn failure rolls back. Scoped launch treats it
   as fatal until the public error path exists.
 * The typed entry runs main on a root task and dispatches each child to
-  its lifted body. On normal scope return `scoped.coil` drains children
+  its lifted body. On normal scope return `failure.coil` drains children
   created since the saved list head. Cancellation before first dispatch
   skips the body. A direct sleep in an integer child resumes on cancellation
   and returns through lexical cleanup. This does not unwind arbitrary calls.
@@ -237,7 +237,7 @@ join sites and aliases. It cannot prove linearity across arbitrary loops.
   with a copy of the error bytes. The driver retires the stack and retains
   the payload until a consuming join reconstructs it or scope drain frees it.
   `outcome_probe` cancels one task before dispatch, leaves a sibling error
-  unjoined and checks all seven provider allocations via linker wrappers.
+  unjoined and checks all eight provider allocations via linker wrappers.
 * `socket_probe.coil` creates a nonblocking Linux Unix-domain stream pair
   through libc. A nested reader parks with a live vector. The writer
   checks the reader's ticket before sending a byte. The driver polls, the
@@ -268,9 +268,9 @@ In integer frames, a cancelled wait takes an early return before matching
 a channel result. An ordinary caller that binds the integer from a direct
 channel-taking helper checks cancellation before continuing. The task entry
 publishes cancellation only after lexical drops. A close instead returns
-the channel error to the match. The pass projects only the Closed and
+the channel error to the match. The pass projects the Closed and
 Cancelled patterns onto distinct worker words. General TaskError values,
-panic payloads, complex expressions and arbitrary stack unwinding are
+complex expressions and arbitrary stack unwinding are
 pending. Send values must already be locals or literals. This prototype
 assumes direct imported type names for helper signatures and a single
 active scope owner. The scope argument is erased to a placeholder word.
@@ -293,6 +293,41 @@ frame. Otherwise even a valid guarded channel wait fails the no-unwind
 check. Checked arithmetic is still excluded in such frames. The comparison
 uses explicit wrapping arithmetic over small constants. There is no new
 native provider or runtime_free.c edit.
+
+## Failure and descendant drain
+
+The typed pass recognizes explicit text panics in an integer child. It
+substitutes a return through the ordinary lexical cleanup path. An explicit
+panic with a trailing dummy value may produce an unreachable-code warning
+during strict packaging. There is no trap handler or cross-stack unwind.
+
+`failure.coil` stores an active region and the child's membership separately.
+The first panicking child records a copied message and requests cancellation
+only for siblings in that region. A depth-first walk marks their descendants
+without switching stacks. It wakes channel and timer waits by ticket, skips
+unstarted children and leaves positive child joins parked until their
+descendants finish. A cancellation bit survives that final ready wake.
+The typed caller checks the bit on return from a directly bound nested
+scope. The owner drains unconsumed children before publishing its error.
+Messages use negative IDs distinct from cancellation. A scope match can
+recover Panicked(text) after the failing stack and region have retired.
+Message storage is retained until the root finishes. Context word count
+and the packet offset both move from 15 to 18. Rebuild the provider.
+
+* `scope_sibling` parks a sibling under two guarded calls. Its cancelling
+  join sees Cancelled and the scope recovers the first panic message.
+* `scope_failure` parks a descendant while its parent drains a nested
+  scope. Both cases expect `piosibling failed`. The leaf prints p, the
+  inner and outer guards each drop once, and the owner prints the error.
+  A test-only linker wrapper checks 14 provider allocations and releases
+  in the nested case.
+* `scope_isolation` schedules two panicking tasks in an inner region.
+  Only the first message is returned. An enclosing channel waiter survives.
+
+These cases exercise scoped failure and cancellation on one worker.
+Arbitrary helper panics, runtime faults, shielding, general join payloads,
+full defer lowering and error-returning main remain outside this slice.
+See [compiler-only reproducers](compiler-handoff/README.md) for #3488.
 
 ## Spool handoff
 

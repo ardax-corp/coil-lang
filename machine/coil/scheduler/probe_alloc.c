@@ -15,7 +15,7 @@ static void *live[16];
 
 int64_t __wrap_context_new(int64_t parent, int64_t count) {
     creating = 1;
-#ifndef TRACK_OUTCOME
+#if !defined(TRACK_OUTCOME) && !defined(TRACK_FAILURE)
     inject = count > 0 && !failed;
 #endif
     int64_t ctx = __real_context_new(parent, count);
@@ -68,9 +68,12 @@ void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off
 }
 
 __attribute__((destructor)) static void check(void) {
-#ifdef TRACK_OUTCOME
-    // Driver, root, two children with packets and one unjoined error.
-    if (replacements != 1 || allocations != 7 || releases != allocations) abort();
+#ifdef TRACK_FAILURE
+    // Driver, root, two regions, a channel, three children and one panic.
+    if (failed || allocations != 14 || releases != allocations) abort();
+#elif defined(TRACK_OUTCOME)
+    // Driver, root, region, two children with packets and one unjoined error.
+    if (replacements != 1 || allocations != 8 || releases != allocations) abort();
 #else
     // Driver, parent, five captured children and one failed attempt.
     if (failed != 1 || allocations != 14 || releases != allocations) abort();

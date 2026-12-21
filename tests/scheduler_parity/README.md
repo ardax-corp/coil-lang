@@ -47,8 +47,8 @@ program uses tasks.
 
 See [the scheduler instructions](../../machine/coil/scheduler/README.md)
 for the exact revision, patches and `scope_parity.sh` command. This command
-runs each original source unchanged. It also exercises five typed
-scope controls and the `plain` app. These six cases require strict parity. They cannot satisfy
+runs each original source unchanged. It also exercises eight typed
+scope controls and the `plain` app. These nine cases require strict parity. They cannot satisfy
 the original fixtures below. A hosted binary may include both the
 scheduler and coil-rt, including in the no-task case.
 
@@ -58,8 +58,10 @@ The original `task_park` reaches `Show__int__show` block 0. Strict AOT
 rejects its HeapRef return. A separate no-task function that calls
 `write(stdout(), to_bytes(n.show()))` reproduces that error. `task_fail`
 returns the full `t.join()` value from its scope, which the bounded join
-projection rejects. Panic propagation and sibling cancellation remain
-pending. The original `no_task` stops at the call to outer. Its defer
+projection rejects. The separate scope_failure, scope_sibling and scope_isolation controls
+cover explicit child panics, sibling and descendant cancellation and
+message recovery. They do not cover the full join or error-returning main.
+See [compiler reproducers](../../machine/coil/scheduler/compiler-handoff/README.md). The original `no_task` stops at the call to outer. Its defer
 and println path must pass unchanged. The hosted stream tests exercise read_to_end
 and local close. Closing a channel or stream gives the waiter an error
 and normal return, distinct from task cancellation. Strict read_to_end,

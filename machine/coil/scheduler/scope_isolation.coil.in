@@ -1,0 +1,42 @@
+use task::{scope, Scope, TaskError, Channel};
+use env::exit;
+use io::{write, stdout};
+use string::to_bytes;
+
+fn main() {
+    let ch: Channel<int> = task::channel(1);
+    let top = scope(fn (Scope s) use (ch) {
+        let survivor = s.spawn(fn () use (ch) {
+            let n = match ch.recv() {
+                Result::Ok(v) => v,
+                Result::Err(_) => 0,
+            };
+            return n;
+        });
+        task::yield_now();
+        let result = scope(fn (Scope sub) {
+            let first = sub.spawn(fn () {
+                panic "first";
+                0
+            });
+            let next = sub.spawn(fn () {
+                panic "second";
+                0
+            });
+            return 8;
+        });
+        let observed = match result {
+            Result::Err(TaskError::Panicked(text)) => {
+                let _ = write(stdout(), to_bytes(text));
+                1
+            },
+            default => 0,
+        };
+        let _ = ch.send(9);
+        let n = survivor.join().unwrap_or(0);
+        return n + observed;
+    });
+    if top.unwrap_or(0) != 10 {
+        exit(63);
+    }
+}

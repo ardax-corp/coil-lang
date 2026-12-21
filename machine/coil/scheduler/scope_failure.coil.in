@@ -1,0 +1,73 @@
+use task::{scope, Scope, Channel, TaskError};
+use env::exit;
+use io::{stdout, write};
+use string::to_bytes;
+
+class Guard {
+    pub tag: int,
+}
+
+impl Guard {
+    fn drop() {
+        if self.tag == 1 {
+            let _ = write(stdout(), to_bytes("i"));
+        } else {
+            let _ = write(stdout(), to_bytes("o"));
+        }
+    }
+}
+
+fn inner(Channel<int> ch) -> int {
+    let guard = new Guard(1);
+    let _ = write(stdout(), to_bytes("p"));
+    let v = match ch.recv() {
+        Result::Ok(v) => v,
+        Result::Err(_) => 0,
+    };
+    return guard.tag;
+}
+
+fn outer(Channel<int> ch) -> int {
+    let guard = new Guard(2);
+    let n = inner(ch);
+    let _ = write(stdout(), to_bytes("unexpected"));
+    return guard.tag;
+}
+
+fn main() {
+    let ch: Channel<int> = task::channel(1);
+    let r = scope(fn (Scope s) use (ch) {
+        let t = s.spawn(fn () use (ch) {
+            let child = scope(fn (Scope sub) use (ch) {
+                let inner_task = sub.spawn(fn () use (ch) => outer(ch));
+                return 7;
+            });
+            let _ = write(stdout(), to_bytes("resumed cancelled parent"));
+            return child.unwrap_or(0);
+        });
+        task::yield_now();
+        let detail = "sibling " + "failed";
+        let bad = s.spawn(fn () use (detail) {
+            panic detail;
+            0
+        });
+        let n = match t.join() {
+            Result::Err(TaskError::Cancelled) => 1,
+            default => 0,
+        };
+        if n != 1 {
+            exit(55);
+        }
+        return n;
+    });
+    let ok = match r {
+        Result::Err(TaskError::Panicked(text)) => {
+            let _ = write(stdout(), to_bytes(text));
+            1
+        },
+        default => 0,
+    };
+    if ok != 1 {
+        exit(56);
+    }
+}
