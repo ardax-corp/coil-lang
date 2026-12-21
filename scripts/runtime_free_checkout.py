@@ -14,7 +14,7 @@ from runtime_free_discovery import HOST, PINS, REV, check
 from runtime_free_smoke import audit
 
 
-def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate, collect, tags, versions):
+def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate, collect, tags, versions, revision):
     with tempfile.TemporaryDirectory(dir=base, prefix="checkout π ") as tmp:
         root = Path(tmp)
         env = dict(PATH="/usr/bin", HOME=tmp, XDG_CACHE_HOME=tmp, GIT_ALLOW_PROTOCOL="",
@@ -55,6 +55,24 @@ def exercise(base, integrity, links, constraints, canon, root_cons, pin, predica
         git("-c", "user.name=Test", "-c", "user.email=local@example.invalid", "commit", "-qm", "local")
         rev = git("rev-parse", "HEAD")
         tree = git("rev-parse", "HEAD^{tree}")
+        # Only the isolated Git helper may use the file transport. Exercise
+        # a fresh checkout, an existing tree, failure and recovery.
+        cache = root / "revision cache π"
+        cache.mkdir()
+        offline = dict(env, GIT_ALLOW_PROTOCOL="file", HOME=str(cache),
+                       XDG_CACHE_HOME=str(cache), LC_ALL="C")
+        checkout = cache / "coil/git/checkouts"
+        for ref in (rev, "HEAD", "missing", "HEAD"):
+            url = work.as_uri()
+            r = subprocess.run([revision, url, ref], cwd=cache, env=offline,
+                               capture_output=True, timeout=20)
+            if ref == "missing":
+                assert r.returncode == 23 and b"missing" in r.stderr, r
+                assert r.stdout == f"git checkout of {url} at missing failed (exit 4)".encode(), r
+            else:
+                assert (r.returncode, r.stdout, r.stderr) == (0, tree.encode(), b""), r
+            assert (checkout / tree / "src/app.coil").read_text() == "fn main() {}\n"
+            assert not list(checkout.glob(".tmp-*"))
         (work / "outside").symlink_to(marker.parent)
         for valid in (True, False):
             expected = tree if valid else "1" * 40
@@ -225,12 +243,12 @@ def gate(base, build, spool, deps, tls):
         roots.extend(["--root", deps / name / "src"])
     for mode in ("host", "strict"):
         apps = []
-        for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate", "collect", "tags", "versions"):
+        for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate", "collect", "tags", "versions", "revision"):
             source = base / (case + ".coil")
             source.write_bytes(Path(f"tests/runtime_free_checkout_{case}.coil.in").read_bytes())
             app = base / f"{case}-{mode}"
             flags = ["--allow-env", "--allow-read", "--allow-write", "--allow-exit"]
-            if case in ("root", "constraints", "pin", "predicate", "collect", "tags", "versions"):
+            if case in ("root", "constraints", "pin", "predicate", "collect", "tags", "versions", "revision"):
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls", "--dload-trusted", "tls"])
             if case == "integrity":
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls",

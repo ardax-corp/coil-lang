@@ -1227,6 +1227,7 @@ impl<'a> Pool<'a> {
         // for every use so an alias, store or escape cannot slip through.
         let mut scalar_reads = BTreeMap::new();
         let mut transferable = BTreeMap::new();
+        let mut delayed_push = BTreeSet::new();
         let mut borrowed_writes = BTreeSet::new();
         local.escape.extend(f.params.iter().copied());
         let mut check_text = vec![];
@@ -1543,6 +1544,14 @@ impl<'a> Pool<'a> {
         let factories=constructors.keys().copied().collect::<BTreeSet<_>>();
         for (bid, b) in f.blocks.iter_mut().enumerate() {
             let old = std::mem::take(&mut b.insts);
+            // Keep the analysis linear even for long argument lists.
+            let pushes: BTreeSet<_> = old.windows(2).filter_map(|pair| {
+                let [keep @ HostInvoke { dest, args, dest_hi: None, .. },
+                     ArrayPush { value, owned: None, .. }] = pair else { return None; };
+                let [src] = args.as_slice() else { return None; };
+                (host(keep, "string_keep") && dest == value && uses[dest.index()] == 1)
+                    .then_some(*src)
+            }).collect();
             let mut body = &old[..];
             if let Some((v, h)) = processes.failures.remove(&b.id) {
                 body = &[];
@@ -2399,7 +2408,7 @@ impl<'a> Pool<'a> {
                     && let [text] = args.as_slice()
                     && let Some(&(next, slot)) = transferable.get(text)
                     && next == b.id
-                    && body.len() == old.len()
+                    && (body.len() == old.len() || delayed_push.remove(text))
                     && uses[dest.index()] == 1
                     && owned.is_empty()
                     && matches!(rest.first(),Some(ArrayPush{value,..}) if value==dest)
@@ -6489,7 +6498,19 @@ impl<'a> Pool<'a> {
                         // the borrow over a back edge.
                         // A new key evaluation may allocate while its peer is
                         // still live. Keep each site in a separate frame slot.
-                        if (row_algorithm && keys.values().any(|v| v==target) || Some(*dest) == replacement
+                        // A helper result can wait behind other fallible
+                        // pushes in this block. Arm it immediately, then
+                        // move it only into its unique adjacent keep/push.
+                        if self.checked_index && returned == Kind::Owned && !text_pair
+                            && uses[dest.index()] == 1 && pushes.contains(dest)
+                            && !rest.first().is_some_and(|i| host(i, "string_keep") && i.operands().contains(dest))
+                        {
+                            if !owned.remove(dest) { return None; }
+                            let slot = views.watch_slot(&mut f.types);
+                            out.push(direct(fresh(&mut f.types), "coil_bootstrap_rf_replace", &[slot, *dest]));
+                            transferable.insert(*dest, (b.id, slot));
+                            delayed_push.insert(*dest);
+                        } else if (row_algorithm && keys.values().any(|v| v==target) || Some(*dest) == replacement
                             || ctor_inputs.contains(dest)
                             || (self.checked_index && !text_pair && uses[dest.index()] == 1
                                 && call_inputs.get(dest).is_some_and(|id| id.index() > bid)
@@ -7161,7 +7182,7 @@ impl<'a> Pool<'a> {
             }
         }
         payloads.finish_merges(f)?;
-        if !directory_errors.is_empty()
+        if !delayed_push.is_empty() || !directory_errors.is_empty()
             || !dynamic_tags.is_empty()
             || !variants.is_empty()
             || !pending_options.is_empty()
