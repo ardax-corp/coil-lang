@@ -29,28 +29,30 @@ At **c19cafb**, only the focused `scope_shared.coil.in` comparison completed on 
 
 **Task-lifetime retention review.** Records are freed only when the creating task returns with no live children. A long-running creator, such as the root task or a server loop, keeps every record it ever created, so memory grows with the number of `new` calls on shared classes until it returns. Hosted code frees each one at its last reference. Every `load_word` and `store_word` walks the global record list (`owned_record`), so a field access costs O(live records). Before accepting this beyond the experiment, tie a record's release to the end of the creator's lexical scope (the compiler knows it) and index records by ID or keep them per creator.
 
-## Pending original gates
+## Original gates
 
-| Source | Last observed strict blocker |
+With the compiler from #3490 (`claude/project-thread-sjjgbu` 9c442ac, into `codex/runtime-free-aot`) and this branch with no patches applied, `scope_parity.sh <bin> --root <stdlib> --require-strict` passes all 14 fixtures in every column (hosted JIT, hosted AOT, negative control, strict), along with every rejection check. `smoke.sh` passes in full (Claude, 2026-12-21).
+
+| Source | Strict status |
 | --- | --- |
-| `tests/scheduler_parity/task_park.coil` | `Show__int__show` block 0 returns a managed HeapRef |
-| `tests/scheduler_parity/task_fail.coil` | The scope returns the full consuming join result including TaskError. Only limited projections are supported |
-| `tests/scheduler_parity/no_task.coil` | Main block 0 rejects the call to outer with defer and println |
-| `tests/tasks/sched_io_park_through_calls.coil` | Direct packaging stopped at “bind the send value before waiting”. Public Stream, managed byte results and defer parity remain open |
+| `tests/scheduler_parity/task_park.coil` | pass (#3490: defer captures, any-return frames) |
+| `tests/scheduler_parity/task_fail.coil` | pass (#3490: scope body returning `t.join()`, result main) |
+| `tests/scheduler_parity/no_task.coil` | pass (#3490: checked arithmetic in defer frames) |
+| `tests/tasks/sched_io_park_through_calls.coil` | pending: a `test` file (`--runtime-free` refuses `--include-tests`) that needs the public Stream binding, managed byte results and defer parity |
 
 Use the original sources unchanged. A successful plain control does not clear no_task. Channel and stream close deliver an error to a live waiter. Cancellation exits through cleanup. Keep the independent generator ordering issue #3489 separate.
 
 ## Ownership and compiler boundary
 
-The five patches in this directory and the two copied compiler inputs below are the integration seam. The compiler owns typed task entry, checked-HIR closure conversion, managed value representation and cleanup. The private context adapter exchanges paired cleanup heads and guarded stacks. Rebuild its 19-word header with the matching worker. Coil owns queueing, scope drain, timer arbitration and socket readiness. See [the switch and transport contracts](README.md) and [compiler-only reproducers](compiler-handoff/README.md).
+The integration seam lives in the strict compiler on `codex/runtime-free-aot` (#3488, through #3490): typed task entry, root exchange, reactor FFI widths and `compiler/src/typed_scopes.rs` with `compiler/src/entry.coil.in`. This branch carries no compiler code or patches. The compiler owns typed task entry, checked-HIR closure conversion, managed value representation and cleanup. The private context adapter exchanges paired cleanup heads and guarded stacks. Rebuild its 19-word header with the matching worker. Coil owns queueing, scope drain, timer arbitration and socket readiness. See [the switch and transport contracts](README.md) and [compiler-only reproducers](compiler-handoff/README.md).
 
-The checkpoint narrows the earlier README exclusion of shared objects. In `typed_scopes.rs`, the checked plan recognizes local, nonescaping shared classes with positional integer fields and no methods or finalizers. It lowers construction and field operations to `share_words`, `init_word`, `load_word` and `store_word`. One creator-owned record lives through descendant drain. Child packets carry only a logical ID. Lookup checks ancestry and bounds. Failed publication acquires no child ownership. `worker::returned` releases the creator's records after its children finish. This is an experimental task-lifetime restriction. It does not cover arbitrary class aliases, nested managed fields or Spool's Meter and Bar.
+The checkpoint narrows the earlier README exclusion of shared objects. In the compiler's `typed_scopes.rs`, the checked plan recognizes local, nonescaping shared classes with positional integer fields and no methods or finalizers. It lowers construction and field operations to `share_words`, `init_word`, `load_word` and `store_word`. One creator-owned record lives through descendant drain. Child packets carry only a logical ID. Lookup checks ancestry and bounds. Failed publication acquires no child ownership. `worker::returned` releases the creator's records after its children finish. This is an experimental task-lifetime restriction. It does not cover arbitrary class aliases, nested managed fields or Spool's Meter and Bar.
 
 The #3488 track owns the common string and vector layer. Coordinate its representation, retain and release operations, partially initialized payload rollback, root exchange and typed result cleanup before extending captures. The current text and vector snapshots cannot provide shared identity. Do not place borrowed stack pointers in packets or add a private Meter implementation.
 
 ## Replay after resumption
 
-Run from the feature checkout with the pinned sibling coil-stdlib checkout, Rust toolchain, C compiler, GNU linker and binutils. Use a fresh detached worktree for the compiler. These commands leave the strict branch untouched.
+The strict-*.patch files and the copied `typed_scopes.rs` / `entry.coil.in` were removed from this branch once #3490 carried them into the compiler as code. Run from the feature checkout with the pinned sibling coil-stdlib checkout, Rust toolchain, C compiler, GNU linker and binutils. Use a fresh detached worktree for the compiler. These commands leave the strict branch untouched.
 
 ```bash
 set -euo pipefail
@@ -58,18 +60,14 @@ src="$PWD/machine/coil/scheduler"
 stdlib="$PWD/../coil-stdlib/src"
 tmp=$(mktemp -d)
 strict="$tmp/compiler"
-base=140aeefa9b358d5f3b2898b8ba2b0e3d292b2582
-git cat-file -e "$base^{commit}" || git fetch origin "$base"
-git worktree add --detach "$strict" "$base"
-for patch in roots entry reactor scopes static-words
-do
-    git -C "$strict" apply "$src/strict-$patch.patch"
-done
-cp "$src/typed_scopes.rs" "$src/entry.coil.in" "$strict/compiler/src/"
+# codex/runtime-free-aot once #3490 merges; until then its head branch.
+compiler=origin/codex/runtime-free-aot
+git fetch origin codex/runtime-free-aot claude/project-thread-sjjgbu
+git worktree add --detach "$strict" "$compiler"
 (cd "$strict" && CARGO_TARGET_DIR="$tmp/target" cargo build --locked -p coil -p coil-rt)
 bin="$tmp/target/debug"
 "$src/smoke.sh" "$bin/coil"
-"$src/scope_parity.sh" "$bin" --root "$stdlib" --json "$tmp/parity.json"
+"$src/scope_parity.sh" "$bin" --root "$stdlib" --require-strict --json "$tmp/parity.json"
 "$bin/coil" test --root "$stdlib" --allow-net tests/tasks/sched_*.coil \
     tests/host/io_park_policy.coil tests/memory/rc_io_wait_owners.coil
 ```
