@@ -2101,6 +2101,9 @@ impl<'a> Pool<'a> {
                         } if niche_result && rest.is_empty() => (),
                         StoreIndex { array, .. }
                             if writing == Some(*array) && text_update.is_some() => {}
+                        ArrayPush{array,value,owned:None,..} if self.checked_index
+                            && arrays.contains(array) && !slices.contains(array) && borrowed.contains(value)
+                            && slices.contains(value) && owned.is_empty() => (),
                         ArrayLen { .. } | StrEq { .. } | ClearWord { .. } | Call { .. } => (),
                         // A watched text stays pinned during the synchronous
                         // borrow. Never expose a slice as a writable pointer,
@@ -3141,6 +3144,16 @@ impl<'a> Pool<'a> {
                         if object != dest || uses[dest.index()] != 1 {
                             return None;
                         }
+                        // A read-only loop can carry a watched value to a later
+                        // conditional push without an explicit keep. At the push
+                        // the new prefix needs its own reference before growth.
+                        let copy;
+                        let value=if slices.contains(value) {
+                            copy=fresh(&mut f.types);
+                            clone_text(&mut f.types,out,*value,copy);
+                            owned.insert(copy);
+                            &copy
+                        } else {value};
                         let slot = views.slot(&mut f.types);
                         arrays.insert(*v);
                         local.edges.push((*v, *array));
@@ -3537,8 +3550,10 @@ impl<'a> Pool<'a> {
                             } else if uses[dest.index()] == 1
                                 && matches!(rest.iter().find(|i|!matches!(i,Const{..}|String{..})),
                                 Some(HostInvoke{native_id:common::STRING_CONCAT_ID,args,..}) if args.contains(dest))
+                                || (uses[dest.index()] == 1 && matches!(rest.first(),
+                                    Some(StrEq { strings: true, lhs, rhs, .. }) if dest == lhs || dest == rhs))
                             {
-                                // Concatenation copies the row before any mutation.
+                                // Equality and concatenation consume the borrow before any mutation.
                             } else if !(returns_element
                                 && rest.is_empty()
                                 && matches!(&b.term,Some(Terminator::Return{lo:Some(v),..}) if v==dest))
