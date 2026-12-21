@@ -741,8 +741,8 @@ use independent word views. The compiler checks the packed field kinds
 and every element. Repeated zero-argument constructors with scalar and
 zero-array fields can populate a homogeneous, initially empty local
 vector. Its elements are pointers to independent frame-owned records.
-The compiler checks all aliases before lowering. Returning the vector,
-passing it to native code as contiguous C structs and receiving foreign
+The compiler checks all aliases before lowering. Returning the record vector,
+passing its internal pointers directly to C and receiving foreign
 structs by value remain unsupported.
 
 An indexed child read multiple times in a loop gets its own record and
@@ -786,3 +786,23 @@ temporary. The caller drops a unique argument after the call. Repeated
 reads use the existing watched slot and its enclosing cleanup. Neither
 case permits returning an alias through a native string result. Native
 functions must honor the call-scoped borrow.
+
+### Typed enum calls and contiguous native output
+
+The opt-in scalar call path carries an enum discriminant and two or
+three integer payloads in checked MIR lanes. Cranelift assigns arguments
+and results. Optional scalar pairs can be forwarded through a helper
+with a single returning tail call. The compiler verifies recursive edges
+against the completed signature.
+
+An exclusive local vector of factory records may cross a synchronous
+mutable C struct-array boundary. Coil allocates a separate aligned image,
+copies in the caller's fields and writes changes back before releasing the
+temporary on frame cleanup. The compiler checks the archived C offsets
+and flattened native signature. The supported fields are unsigned integer
+scalars and fixed unsigned integer arrays. The pointer is borrowed only
+for the call. A count query can pass a proven literal null before a typed
+fill call. Other conflicting signatures are rejected. A read-only Coil
+helper may inspect the records and return independently owned names.
+Borrowed row pointers cannot escape. Successful text vectors and structured
+errors use the existing wide result convention and caller-owned views.

@@ -1,0 +1,19 @@
+use env::exit;
+enum Point { Vertex(int, int, int), Edge(int, int, int), }
+fn check(Point p, Point q) -> int {
+    let x = match p {
+        Point::Vertex(a,b,c) => a*100+b*10+c,
+        Point::Edge(a,b,c) => a+b+c,
+    };
+    return match q {
+        Point::Vertex(a,b,c) => x+a+b+c,
+        Point::Edge(a,b,c) => x-a-b-c,
+    };
+}
+fn main() {
+    if check(Point::Vertex(1,2,3),Point::Edge(1,1,1))!=120 ||
+       check(Point::Edge(4294967296,1,2),Point::Vertex(3,4,5))!=4294967311 {
+        exit(1);
+    }
+    exit(0);
+}

@@ -520,7 +520,16 @@ pub(super) fn record_rows(
                     value,
                     owned: None,
                     ..
-                } if rows.contains_key(array) && rows.get(array) == records.get(value) => (),
+                } if rows.contains_key(array) && rows.get(array) == records.get(value) => {
+                    // Never insert the same node on two visits to a push.
+                    if !b
+                        .insts
+                        .iter()
+                        .any(|i| matches!(i,Call{dest,..} if dest==value))
+                    {
+                        return None;
+                    }
+                }
                 Phi {
                     ty: MirTy::HeapRef, ..
                 }
@@ -530,16 +539,93 @@ pub(super) fn record_rows(
                 | ArrayLen { .. } => (),
                 Index { array, dest, .. }
                     if rows.contains_key(array) && f.ty(*dest) == MirTy::HeapRef => {}
-                ExternCall { sig, .. } => {
-                    *failure = format!(
-                        "{} requires a C-layout record vector for {}",
-                        f.name, sig.symbol
-                    );
-                    return None;
+                Call { args, .. } if args.len() == 1 && rows.contains_key(&args[0]) => (),
+                ExternCall { sig, args, .. } => {
+                    // Only the post-Cow SSA name can be read after native
+                    // mutation. No earlier element loan may survive it.
+                    let mut values = args.iter().filter(|v| rows.contains_key(v));
+                    let row = *values.next()?;
+                    // An index may observe only the new name and only
+                    // after the synchronous call. Reject pre-call loans.
+                    if b.insts
+                        .iter()
+                        .take_while(|op| op.dest() != i.dest())
+                        .any(|op| matches!(op,Index{array,..} if *array==row))
+                    {
+                        return None;
+                    }
+                    if values.next().is_some()
+                        || f.blocks
+                            .iter()
+                            .flat_map(|b| &b.insts)
+                            .any(|inst| match inst {
+                                Index { array, .. } => rows.contains_key(array) && *array != row,
+                                ExternCall { dest, args, .. } => {
+                                    *dest != i.dest() && args.iter().any(|v| rows.contains_key(v))
+                                }
+                                _ => false,
+                            })
+                    {
+                        *failure = format!(
+                            "{} requires exclusive record storage for {}",
+                            f.name, sig.symbol
+                        );
+                        return None;
+                    }
                 }
                 _ => return None,
             }
         }
     }
     Some(rows)
+}
+
+// The archive provides declaration order and offsets. The native signature
+// independently describes the flattened image. Only accept a matching
+// layout and a complete unsigned integer/inline-array factory.
+pub(super) fn image_plan(
+    layouts: &[common::CStructLayout],
+    id: u32,
+    native: &compiler::native_mir::MirCStruct,
+    fields: &[Field],
+) -> Option<Vec<i64>> {
+    use common::tag;
+    let layout = layouts.get(id as usize)?;
+    if layout.size == 0
+        || layout.align > 8
+        || layout.size != native.size
+        || layout.align != native.align
+        || layout.fields.len() != fields.len()
+        || layout.offsets.len() != fields.len()
+        || common::flat_c_struct_fields(layouts, id)? != native.fields
+    {
+        return None;
+    }
+    let stride = i64::from(layout.size);
+    let mut plan = vec![stride, (i64::MAX - 40) / stride, fields.len() as i64];
+    let mut lanes: Vec<_> = layout.fields.iter().zip(&layout.offsets).collect();
+    lanes.sort_by_key(|((name, _), _)| name);
+    for (((_, code), offset), field) in lanes.into_iter().zip(fields) {
+        let (ty, aux) = common::decode_tag_operand(*code);
+        let (elem, n) = match (ty, field) {
+            (tag::ARRAY, Field::ZeroWords(len)) => {
+                let (elem, n) = common::decode_array_aux(aux);
+                if n == 0 || n as usize != *len {
+                    return None;
+                }
+                (elem, n)
+            }
+            (_, Field::Scalar(_)) if aux == 0 => (ty, 0),
+            _ => return None,
+        };
+        if !matches!(elem, tag::UINT8 | tag::UINT16 | tag::UINT32 | tag::UINT64) {
+            return None;
+        }
+        let width = common::sized_int_bytes(elem)? as i64;
+        if i64::from(*offset) + width * i64::from(n.max(1)) > stride {
+            return None;
+        }
+        plan.extend([i64::from(*offset), width, i64::from(n)]);
+    }
+    Some(plan)
 }

@@ -11,6 +11,7 @@ pub(in crate::runtime_free) enum Form {
     Text,
     ScalarRecord(MirTy),
     Snapshot(u32),
+    Rows,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::runtime_free) struct Shape {
@@ -30,7 +31,9 @@ impl Shape {
         match self.form {
             Form::Raw => 0,
             Form::Unit => 1,
-            Form::Text | Form::Integer | Form::ScalarRecord(_) | Form::Snapshot(_) => 2,
+            Form::Rows | Form::Text | Form::Integer | Form::ScalarRecord(_) | Form::Snapshot(_) => {
+                2
+            }
         }
     }
     fn text(self, i: usize) -> bool {
@@ -39,6 +42,10 @@ impl Shape {
     fn mode(mut self, form: Form) -> Self {
         self.form = form;
         self
+    }
+    pub(super) fn local_variant(i: &MirInst) -> bool {
+        matches!(i, Alloc {kind:MirAllocKind::Enum{tag},..} if *tag!=common::PRODUCT_TAG)
+            && Self::allocated(i).is_some()
     }
     fn allocated(i: &MirInst) -> Option<Self> {
         let Alloc {
@@ -49,10 +56,11 @@ impl Shape {
         };
         let (width, variant) = match kind {
             MirAllocKind::Enum { .. }
-                if elems.len() == 2
-                    && *kinds == common::pack_word_kinds([common::WORD_SCALAR; 2]) =>
+                if (2..=3).contains(&elems.len())
+                    && *kinds
+                        == common::pack_word_kinds(elems.iter().map(|_| common::WORD_SCALAR)) =>
             {
-                (3, true)
+                (elems.len() + 1, true)
             }
             MirAllocKind::Object { nfields, .. }
                 if elems.is_empty()
@@ -194,6 +202,11 @@ pub(super) fn hint(f: &MirFunc, bodies: &[NativeBody], depth: usize) -> Option<S
                         break;
                     };
                     if let Some(s) = hint(&callee.mir, bodies, depth - 1) {
+                        // The success record of a niche Result cannot
+                        // describe the propagated error of a scalar Result.
+                        if form == Form::Integer && s.form == Form::Text {
+                            break;
+                        }
                         // A wide direct return might instead be a tagged string
                         // or a scalar pair. Only follow the checked error path.
                         if dest_hi.is_some()
@@ -446,7 +459,7 @@ impl State {
                 Some(id)
             }
             Form::Integer => Some((*dest_hi)?),
-            Form::Text | Form::ScalarRecord(_) | Form::Snapshot(_) => {
+            Form::Rows | Form::Text | Form::ScalarRecord(_) | Form::Snapshot(_) => {
                 types[id.index()] = MirTy::I64;
                 Some(id)
             }
@@ -456,7 +469,7 @@ impl State {
             Form::Raw => vec![],
             Form::Unit => vec![id],
             Form::Integer => vec![id, (*dest_hi)?],
-            Form::Snapshot(_) => {
+            Form::Rows | Form::Snapshot(_) => {
                 let value = fresh(types);
                 self.scalars.insert(id, (value, MirTy::HeapRef));
                 vec![id, value]
@@ -539,6 +552,11 @@ impl State {
     }
     pub(super) fn niche(&self, id: ValueId) -> bool {
         self.texts.contains_key(&id) || self.scalars.contains_key(&id)
+    }
+    pub(super) fn rows(&self, id: ValueId) -> bool {
+        self.values
+            .get(&id)
+            .is_some_and(|p| p.shape.form == Form::Rows)
     }
     pub(super) fn snapshot(&self, id: ValueId) -> Option<u32> {
         let Form::Snapshot(key) = self.values.get(&id)?.shape.form else {
@@ -780,26 +798,33 @@ impl State {
             .get(&id)
             .is_some_and(|p| p.status.is_none() && p.shape.variant)
     }
-    pub(super) fn variant_words(&mut self, id: ValueId) -> Option<[ValueId; 3]> {
+    pub(super) fn variant_words(&mut self, id: ValueId) -> Option<Vec<ValueId>> {
         if !self.variant(id) {
             return None;
         }
-        self.consume(id)?.fields.try_into().ok()
+        Some(self.consume(id)?.fields)
     }
-    pub(super) fn variant_input(&mut self, id: ValueId, f: &mut MirFunc, count: usize) {
+    pub(super) fn variant_input(
+        &mut self,
+        id: ValueId,
+        f: &mut MirFunc,
+        count: usize,
+        width: usize,
+    ) {
         f.types[id.index()] = MirTy::I64;
-        let fields = [fresh(&mut f.types), fresh(&mut f.types)];
-        f.params.extend(fields);
+        let mut fields = vec![id];
+        fields.extend((1..width).map(|_| fresh(&mut f.types)));
+        f.params.extend_from_slice(&fields[1..]);
         self.values.insert(
             id,
             Payload {
                 shape: Shape {
                     form: Form::Raw,
-                    width: 3,
+                    width,
                     variant: true,
                     texts: 0,
                 },
-                fields: vec![id, fields[0], fields[1]],
+                fields,
                 slots: BTreeMap::new(),
                 status: None,
             },
@@ -835,7 +860,7 @@ impl State {
         let p = self.consume(*scrutinee)?;
         if !p.shape.variant
             || p.status.is_some()
-            || payloads.len() != 2
+            || payloads.len() + 1 != p.shape.width
             || body.len() != payloads.len()
         {
             return None;
@@ -946,10 +971,11 @@ impl State {
                     words.push(flag);
                 }
             }
-            Form::Text | Form::ScalarRecord(_) | Form::Snapshot(_) => {
+            Form::Rows | Form::Text | Form::ScalarRecord(_) | Form::Snapshot(_) => {
                 if let Some(&(value, ty)) = self.scalars.get(v) {
                     if shape.form != Form::ScalarRecord(ty)
-                        && !(matches!(shape.form, Form::Snapshot(_)) && ty == MirTy::HeapRef)
+                        && !(matches!(shape.form, Form::Rows | Form::Snapshot(_))
+                            && ty == MirTy::HeapRef)
                     {
                         return None;
                     }
@@ -1142,4 +1168,23 @@ impl Shape {
     pub(super) fn matching(self, i: &MirInst) -> bool {
         Self::allocated(i).is_some_and(|s| s.mode(self.form) == self)
     }
+}
+
+// A shape hint only. The caller verifies that each published row owns
+// its backing and that no borrowed elements escape the callee.
+pub(super) fn returns_rows(f: &MirFunc, bodies: &[NativeBody]) -> bool {
+    let from_push = |body: &MirFunc, v| {
+        matches!(body.def_of(v),Some((_,Phi{args,..}))
+        if args.iter().any(|(_,v)| matches!(body.def_of(*v),Some((_,GcBarrier{object,..}))
+            if matches!(body.def_of(*object),Some((_,ArrayPush{..}))))))
+    };
+    f.blocks.iter().any(|b| {
+        let Some(Cast{dest,src,to:MirTy::NicheRes,kind:MirCastKind::Word})=b.insts.last()
+            else {return false};
+        if !returns(b,*dest){return false;}
+        if from_push(f,*src){return true;}
+        let Some((_,Call{target,..}))=f.def_of(*src) else{return false};
+        bodies.iter().find(|w|w.entry==Some(*target)).is_some_and(|w|
+            w.mir.blocks.iter().any(|b|matches!(b.term,Some(Terminator::Return{lo:Some(v),..}) if from_push(&w.mir,v))))
+    })
 }

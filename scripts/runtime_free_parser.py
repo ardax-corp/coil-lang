@@ -113,6 +113,10 @@ fn main() {
 
 
 def check_returned_values(base, build, deps):
+    # Padded C records with field order different from Coil slot order.
+    sp.run(["cc", "-c", "tests/runtime_free_parser/packet.c", "-o", base / "packet.o"],
+           check=True)
+    sp.run(["ar", "rcs", base / "libpacket.a", base / "packet.o"], check=True)
     folder = base / "entries"
     folder.mkdir()
     for name in (".dot", *"abcdefghijk", "π", os.fsdecode(b"\xff")):
@@ -128,6 +132,9 @@ def check_returned_values(base, build, deps):
         ("propagate", 87, ("--root", deps / "toml/src")),
         ("lookup", 211, ("--root", deps / "toml/src")),
         ("key", 82, ("--root", deps / "toml/src")),
+        ("variant", 0, ()),
+        ("packet", 31, ("--allow-dload", "packet", "--dload-trusted", "packet",
+                          "--link-static", f"packet={base}/libpacket.a")),
         ("records", 29, ()),
         ("multiple", 277, ("--root", deps / "toml/src")),
         ("error_input", 10, ("--allow-read",)),

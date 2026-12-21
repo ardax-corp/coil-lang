@@ -53,6 +53,7 @@ mod bootstrap_bytes {
             "rf_arg"
             | "coil_bootstrap_rf_adopt"
             | "coil_bootstrap_rf_byte_view"
+            | "coil_bootstrap_rf_zero_words"
             | "coil_bootstrap_string_offset"
             | "rf_equal"
             | "rf_compare"

@@ -1,6 +1,6 @@
 // Private 64-bit text operations. Input strings are immutable NUL-free
 // UTF-8 from argv or the literal table. Owned strings include a terminator.
-use prelude::num::{wrapping_add, wrapping_sub};
+use prelude::num::{wrapping_add, wrapping_sub, wrapping_mul};
 
 extern "c" {
     fn coil_bootstrap_system_alloc(int n) -> int;

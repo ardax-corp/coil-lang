@@ -292,3 +292,60 @@ fn rf_clear_records(int owner) -> int {
     }
     return 0;
 }
+
+extern "c" {
+    fn coil_bootstrap_rf_zero_words(int slot, int count) -> int;
+}
+
+// Compiler-checked unsigned C lanes. The native data image is independent
+// of both the pointer vector and the frame-owned records. A nonempty
+// aligned scratch allocation also provides a valid empty-slice address.
+fn rf_struct_image(int slot, int rows, int plan, int writeback) -> int {
+    let n = rf_view_length(rows);
+    let stride = load64(plan);
+    let limit = load64(wrapping_add(plan, 8));
+    let lanes = load64(wrapping_add(plan, 16));
+    if n < 0 || n > limit { return rf_exit(1); }
+    if writeback == 0 {
+        let count = wrapping_add(wrapping_mul(stride, n), 7) >> 3;
+        if count == 0 { count = 1; }
+        coil_bootstrap_rf_zero_words(slot, count);
+    }
+    let start = rf_items(slot);
+    let data = start;
+    let i = 0;
+    while i < n {
+        let record = load64(wrapping_add(rf_items(rows), i << 3));
+        let field = wrapping_add(record, 16);
+        let spec = wrapping_add(plan, 24);
+        let j = 0;
+        while j < lanes {
+            let p = wrapping_add(data, load64(spec));
+            let width = load64(wrapping_add(spec, 8));
+            let count = load64(wrapping_add(spec, 16));
+            let src = field;
+            if count == 0 { count = 1; } else { src = rf_items(load64(field)); }
+            let k = 0;
+            while k < count {
+                let bits = 0;
+                if writeback == 0 { bits = load64(src); }
+                let b = 0;
+                while b < width {
+                    if writeback == 0 { store8(p, (bits >> (b << 3)) & 255); }
+                    else { bits = bits | (load8(p) << (b << 3)); }
+                    p = wrapping_add(p, 1);
+                    b = wrapping_add(b, 1);
+                }
+                if writeback != 0 { store64(src, bits); }
+                src = wrapping_add(src, 8);
+                k = wrapping_add(k, 1);
+            }
+            field = wrapping_add(field, 8);
+            spec = wrapping_add(spec, 24);
+            j = wrapping_add(j, 1);
+        }
+        data = wrapping_add(data, stride);
+        i = wrapping_add(i, 1);
+    }
+    return start;
+}
