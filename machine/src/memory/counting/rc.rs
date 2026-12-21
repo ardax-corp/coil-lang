@@ -530,12 +530,8 @@ impl Heap {
         let (k, mask, kind) = (a.lanes(), a.tag_mask, a.gc_elem_kind());
         let Some(words) = a.gc_words() else { return };
         if k > 1 {
-            let mut first = from * k;
-            while first < words.len() {
-                let i = vector::next_edge(words, k, mask, first);
-                let Some(&v) = words.get(i) else { break };
-                self.rc_publish_fresh(self.rc_object_of_kind(v, common::WORD_POINTER));
-                first = i + 1;
+            for i in vector::edges(words, k, mask, from * k) {
+                self.rc_publish_fresh(self.rc_object_of_kind(words[i], common::WORD_POINTER));
             }
         } else {
             for &v in words.get(from..).unwrap_or(&[]) {
@@ -776,7 +772,7 @@ impl Heap {
             None => return false,
         };
         arr.set_lanes(index, lanes);
-        for j in (0..k.min(common::PACKED_KIND_WORDS)).filter(|j| mask >> j & 1 == 1) {
+        for j in vector::edges(&old[..k.min(common::PACKED_KIND_WORDS)], k, mask, 0) {
             if old[j] == lanes[j] {
                 continue;
             }
@@ -791,9 +787,8 @@ impl Heap {
         let Object::Array(a) = o else { return Vec::new() };
         let a = a.as_ref();
         let (k, mask) = (a.lanes(), a.tag_mask);
-        let Some(words) = a.gc_words() else { return Vec::new() };
-        (index * k..(index * k + k).min(words.len()))
-            .filter(|&i| ObjArray::lane_pointer(words, k, mask, i))
+        let Some(words) = a.get_lanes(index) else { return Vec::new() };
+        vector::edges(words, k, mask, 0)
             .filter_map(|i| self.rc_object(words[i]))
             .map(|o| o.addr())
             .collect()
@@ -2225,7 +2220,7 @@ impl TaggedTransfer {
             return None;
         }
         let owner = |words: &[Value]| -> Option<Option<Object>> {
-            if !ObjArray::lane_pointer(words, 2, mask, 0) || words[0].heap_addr() & !1 == 0 {
+            if vector::next_edge(words, 2, mask, 0) != 0 || words[0].heap_addr() & !1 == 0 {
                 return Some(None);
             }
             heap.rc_object(words[0]).filter(|&o| Self::local(heap, o)).map(Some)

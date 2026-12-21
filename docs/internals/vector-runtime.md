@@ -63,7 +63,9 @@ A move within a buffer transfers existing owners. A copy adds owners.
 A removed element is copied out before the suffix moves. The normal
 host call boundary keeps operands rooted and reconciles managed edges.
 `vector_edge` enumerates tagged and wide pointer slots for appended
-elements. `vector_run` finds equal consecutive owners for release.
+elements, replacement, tracing and snapshots. A two-word element uses
+the second word as a tag. Wider tuples use one mask bit per lane.
+`vector_run` finds equal consecutive owners for copying and release.
 `vector_release` in `counting/spill.coil` leaves the terminal decrement to
 the heap's ordered cleanup. The generic collector still supplies object
 validation, reference counts, barriers, tracing and finalizers.
@@ -81,7 +83,7 @@ scripts/check_vector_bootstrap.sh "$archive"
 The [driver](../../scripts/vector_bootstrap_probe.c) supplies a C byte
 provider and a small owner-count fixture. It links without runtime stubs.
 It checks overlap in both directions, overflow, declined resize, whole
-groups, tagged edges, repeated owners, packed conversions and method
+groups, forced relocation, tagged and wide edges, repeated owners, packed conversions and method
 bounds. It does not exercise the machine's collector. For integration,
 run `tests/memory/vector_edits.coil`, `collection_backing.coil`,
 `vector_release.coil`, `mixed_vector_release.coil`, the lane tests,

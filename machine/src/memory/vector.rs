@@ -57,6 +57,22 @@ pub(super) fn next_edge(words: &[common::Value], stride: usize, mask: u64, first
     }
 }
 
+pub(super) fn edges(
+    words: &[common::Value],
+    stride: usize,
+    mask: u64,
+    mut first: usize,
+) -> impl Iterator<Item = usize> + '_ {
+    std::iter::from_fn(move || {
+        if first >= words.len() {
+            return None;
+        }
+        let i = next_edge(words, stride, mask, first);
+        first = i + 1;
+        (i < words.len()).then_some(i)
+    })
+}
+
 pub(super) fn owner_run(words: &[common::Value]) -> usize {
     // SAFETY: the planner reads only this initialized prefix.
     unsafe {

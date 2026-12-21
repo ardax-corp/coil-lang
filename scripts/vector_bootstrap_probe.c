@@ -55,6 +55,15 @@ static void managed(void) {
         ++*(word *)((word *)v[0])[i];
     }
     assert(owners == 2);
+    // Resume after the payload, skip an immediate and find the next owner.
+    assert(coil_bootstrap_vector_edge(NULL, (word)shape, 1) == 4);
+    word wide[] = {v[0], v[1], 3, 5, 1};
+    assert(coil_bootstrap_vector_edge(NULL, (word)wide, 1) == 2);
+    wide[4] = 0;
+    assert(coil_bootstrap_vector_edge(NULL, (word)wide, 3) == 3);
+    wide[4] = 1;
+    assert(coil_bootstrap_vector_edge(NULL, (word)wide, 4) == 5);
+    assert(coil_bootstrap_vector_edge(NULL, (word)wide, 6) == 6);
     word old = v[0];
     relocate = 1;
     assert(edit(v, 3, RESERVE, v[1], 0, 64, NULL));

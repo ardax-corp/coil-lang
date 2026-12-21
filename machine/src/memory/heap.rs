@@ -2453,10 +2453,10 @@ macro_rules! walk_slots {
                     let (k, mask, kind) = (a.lanes(), a.tag_mask, a.gc_elem_kind());
                     if let Some(words) = a.$gc_words() {
                         if k > 1 {
-                            for i in 0..words.len() {
-                                if ObjArray::lane_pointer(words, k, mask, i) {
-                                    f.word(& $($m)? words[i], common::WORD_POINTER);
-                                }
+                            let mut i = vector::next_edge(words, k, mask, 0);
+                            while i < words.len() {
+                                f.word(& $($m)? words[i], common::WORD_POINTER);
+                                i = vector::next_edge(words, k, mask, i + 1);
                             }
                         } else {
                             for v in words.$iter() {
@@ -4064,25 +4064,17 @@ impl ObjArray {
             ArrayData::Lanes { words } => (words, *k, common::WORD_SCALAR),
         };
         let mask = self.tag_mask;
-        words.iter().enumerate().map(move |(i, &v)| {
-            if k == 1 {
-                return (v, kind);
+        let mut next = if k > 1 { vector::next_edge(words, k, mask, 0) } else { words.len() };
+        let mut iter = words.iter().enumerate();
+        std::iter::from_fn(move || {
+            let (i, &v) = iter.next()?;
+            if i == next {
+                next = vector::next_edge(words, k, mask, i + 1);
+                Some((v, common::WORD_POINTER))
+            } else {
+                Some((v, kind))
             }
-            (v, if Self::lane_pointer(words, k, mask, i) { common::WORD_POINTER } else { common::WORD_SCALAR })
         })
-    }
-
-    /// Whether word `i` of lane words `words` (`k` per element) is a
-    /// reference: of a two-word element, lane 0 of an element whose tag
-    /// (lane 1) is in `mask`; of a wide element (`k` > 2), lane `j` when
-    /// bit `j` of `mask` is set (a heap leaf of its tuple).
-    #[inline]
-    pub(crate) fn lane_pointer(words: &[Value], k: usize, mask: u64, i: usize) -> bool {
-        let lane = i % k;
-        if k > 2 {
-            return mask >> lane & 1 == 1;
-        }
-        lane == 0 && words.get(i + 1).is_some_and(|t| t.bits() < 64 && mask >> t.bits() & 1 == 1)
     }
 
     /// Element word kind (`common::WORD_*`).
