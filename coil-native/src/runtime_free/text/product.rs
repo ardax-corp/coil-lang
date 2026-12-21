@@ -264,3 +264,143 @@ pub(super) fn append(
     }
     out.push(direct(dest, "rf_publish", &[view, source]));
 }
+
+// Scalar replacement of a projected pair selected between an optional
+// success and a pure fallback. Project only in the proven success block.
+// The fallback stores must completely initialize a drop-free scalar object.
+pub(super) fn distribute_default(f: &mut MirFunc, registry: &Registry) -> Option<()> {
+    let uses = |v| {
+        f.blocks
+            .iter()
+            .map(|b| {
+                b.insts
+                    .iter()
+                    .flat_map(|i| i.operands())
+                    .chain(b.term.iter().flat_map(|t| t.uses()))
+                    .filter(|x| *x == v)
+                    .count()
+            })
+            .sum::<usize>()
+    };
+    for b in &f.blocks {
+        let Some(Phi {
+            dest,
+            ty: MirTy::HeapRef,
+            args,
+        }) = b.insts.first()
+        else {
+            continue;
+        };
+        let [(yes, src), (no, fallback)] = args[..] else {
+            continue;
+        };
+        let good = &f.blocks[yes.index()];
+        let bad = &f.blocks[no.index()];
+        if !matches!(good.insts.as_slice(),[Cast{dest,kind:MirCastKind::Word,to:MirTy::HeapRef,src:v}] if *dest==src && f.ty(*v)==MirTy::NicheOpt)
+            || ![good, bad]
+                .iter()
+                .all(|p| matches!(p.term,Some(Terminator::Jump{dest}) if dest==b.id))
+        {
+            continue;
+        }
+        let [
+            prefix @ ..,
+            Alloc {
+                dest: raw,
+                kind:
+                    MirAllocKind::Object {
+                        type_id,
+                        nfields: 2,
+                    },
+                kinds,
+                elems,
+            },
+            GcBarrier {
+                object,
+                dest: obj,
+                kind: MirGcKind::Safepoint,
+            },
+            HeapFieldStore {
+                object: a,
+                index: 0,
+                value: x,
+                scalar: true,
+                owned: None,
+                dest: sa,
+            },
+            HeapFieldStore {
+                object: c,
+                index: 1,
+                value: y,
+                scalar: true,
+                owned: None,
+                dest: sb,
+            },
+        ] = bad.insts.as_slice()
+        else {
+            continue;
+        };
+        if registry.has_drop(*type_id)
+            || *kinds != common::pack_word_kinds([common::WORD_SCALAR; 2])
+            || !elems.is_empty()
+            || object != raw
+            || *obj != fallback
+            || a != obj
+            || c != obj
+            || uses(*raw) != 1
+            || uses(*obj) != 3
+            || uses(src) != 1
+            || uses(*sa) != 0
+            || uses(*sb) != 0
+            || f.ty(*x) != MirTy::I64
+            || f.ty(*y) != MirTy::I64
+        {
+            continue;
+        }
+        let mut loads = vec![];
+        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            if let ProductLoad {
+                object,
+                slot,
+                dest: v,
+            } = i
+                && object == dest
+                && *slot < 2
+                && f.ty(*v) == MirTy::I64
+            {
+                loads.push((*v, *slot as usize));
+            }
+        }
+        if loads.len() != uses(*dest) || loads.is_empty() {
+            continue;
+        }
+        let id = b.id;
+        let keep = prefix.len();
+        let defaults = [*x, *y];
+        let mut lanes = vec![];
+        for (slot, default) in defaults.into_iter().enumerate() {
+            let projected = fresh(&mut f.types);
+            f.blocks[yes.index()].insts.push(ProductLoad {
+                object: src,
+                slot: slot as u32,
+                dest: projected,
+            });
+            lanes.push(Phi {
+                dest: fresh(&mut f.types),
+                ty: MirTy::I64,
+                args: vec![(yes, projected), (no, default)],
+            });
+        }
+        for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+            if let Some(&(_, k)) = loads.iter().find(|(v, _)| *v == i.dest()) {
+                *i = cleanup::copy(i.dest(), lanes[k].dest());
+            }
+        }
+        f.blocks[no.index()].insts.truncate(keep);
+        f.blocks[id.index()].insts.splice(..1, lanes);
+        f.verify().ok()?;
+        f.verify_dominance().ok()?;
+        break;
+    }
+    Some(())
+}

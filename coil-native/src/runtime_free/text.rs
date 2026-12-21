@@ -39,7 +39,7 @@ pub(super) enum Kind {
     Float,
     NativeOwner,
     Text,
-    TextLen(i64),
+    Method(i64, Label),
     Table,
     Bytes,
     Owned,
@@ -280,28 +280,6 @@ impl<'a> Pool<'a> {
                 boxed::specialize_tag(&mut f, input, *tag)?;
             }
         }
-        // Fold only a proven UTF-8 byte length. The parameter is still
-        // passed normally, and the function cache checks the length on reuse.
-        let mut folded_length = false;
-        for block in &mut f.blocks {
-            for inst in &mut block.insts {
-                if let ArrayLen { dest, array } = inst
-                    && let Some(pos) = f.params.iter().position(|p| p == array)
-                    && let Kind::TextLen(n) = params[pos]
-                {
-                    *inst = Const {
-                        dest: *dest,
-                        c: MirConst::I64(n),
-                    };
-                    folded_length = true;
-                }
-            }
-        }
-        if folded_length {
-            native_mir::sccp(&mut f);
-            f.verify().ok()?;
-            f.verify_dominance().ok()?;
-        }
         // A dictionary guard can have an unreachable panic edge. Keep the
         // ordinary ABI and let the compiler prove dead edges from call-site
         // literals. Every subsequent use of this body must agree with them.
@@ -350,6 +328,11 @@ impl<'a> Pool<'a> {
             more.push(destroy);
             f.set_wide_result(&[MirTy::Bool,MirTy::I64,MirTy::I64]);
             Kind::ProcTable(slots)
+        }else if let [Kind::Method(abi,method),Kind::Text]=params.as_slice(){
+            self.failure=format!("{}: unverified dictionary method",f.name);
+            output::specialize_method(&mut f,*abi,*method,bodies)?;
+            product::distribute_default(&mut f,&self.startup.registry)?;
+            self.prepare(&mut f,bodies,&[Kind::Text,Kind::Text],Some(target))?
         }else if let [kind @ Kind::Output(..),Kind::Bytes]=params.as_slice(){
             self.failure=format!("{}: unsupported stream interface",f.name);
             if !self.sync_output || !self.checked_index{return None}
@@ -677,7 +660,6 @@ impl<'a> Pool<'a> {
         let mut cells = BTreeMap::new();
         let mut pending = BTreeMap::new();
         let mut constants = BTreeMap::new();
-        let mut lengths = BTreeMap::new();
         let mut empty = BTreeSet::new();
         let mut empty_rows = BTreeSet::new();
         let mut variants = BTreeMap::new();
@@ -948,13 +930,13 @@ impl<'a> Pool<'a> {
             && f.blocks.iter().any(|b| {
                 matches!(b.term,
                 Some(Terminator::Return {lo:Some(v), hi:None,ref more})
-                if more.is_empty() && carried.iter().any(|(dest,_)| *dest == v) && text_seed(f, v))
+                if more.is_empty() && carried.iter().any(|(dest,_)| *dest == v) && text_seed(f, params, v))
             });
         // A final concatenation can consume a loop accumulator without
         // returning the phi itself. Its incoming watched allocation will
         // be replaced on the next iteration, so stage it like a returned phi.
         let accumulators: BTreeSet<_> = carried.iter().filter_map(|&(dest, src)| {
-            (helper && self.checked_index && text_seed(f,dest)
+            (helper && self.checked_index && text_seed(f, params, dest)
                 && matches!(f.def_inst(src), Some(i) if host(i,"string_concat")))
                 .then_some(dest)
         }).collect();
@@ -1344,10 +1326,6 @@ impl<'a> Pool<'a> {
                     let len = fresh(&mut f.types);
                     f.params.push(len);
                     bytes.insert(v, len);
-                }
-                (Kind::TextLen(n), MirTy::HeapRef) => {
-                    lengths.insert(v, *n);
-                    borrowed.insert(v);
                 }
                 (Kind::Text, MirTy::HeapRef) => {
                     borrowed.insert(v);
@@ -2010,6 +1988,26 @@ impl<'a> Pool<'a> {
                     product_returns.insert(*dest);
                     break;
                 }
+                // A run of keeps immediately consumed by a returned product
+                // can defer copying pinned rows to the staged return transfer.
+                // No mutation or call can intervene before finish clones them.
+                if self.checked_index && host(i,"string_keep")
+                    && let HostInvoke{dest,args,dest_hi:None,..}=i
+                    && let [src]=args.as_slice()
+                    && borrowed.contains(src) && copyable_text.contains(src)
+                    && uses[dest.index()]==1
+                    && let [keeps @ .., product @ Alloc{kind:MirAllocKind::Enum{tag:common::PRODUCT_TAG},elems,..},
+                        GcBarrier{dest:id,object,..},Cast{dest:result,src:value,to:MirTy::NicheRes,kind:MirCastKind::Word}]=rest
+                    && shape.is_some_and(|s|s.matching(product))
+                    && *object==product.dest() && value==id && elems.contains(dest)
+                    && keeps.iter().all(|j|matches!(j,HostInvoke{..}) && host(j,"string_keep"))
+                    && matches!(b.term,Some(Terminator::Return{lo:Some(v),..}) if v==*result)
+                {
+                    borrowed.insert(*dest);
+                    out.push(cleanup::copy(*dest,*src));
+                    body=rest;
+                    continue;
+                }
                 // A kept projection stays borrowed only until the immediate
                 // pair push. The push copies both lanes into owned backing.
                 if pair_builder && host(i,"string_keep")
@@ -2357,7 +2355,7 @@ impl<'a> Pool<'a> {
                     Cast{kind:MirCastKind::Word,src,dest,to:MirTy::HeapRef} if payloads.variant_result(*src)=>{
                         payloads.variant_success(*src,*dest,b.id,uses[dest.index()])?;
                     }
-                    Bin{op:MirBinOp::Xor,ty:MirTy::NicheRes,lhs,rhs,dest} if payloads.variant_result(*lhs) || (payloads.mapped_error(*lhs) && matches!(rest.first(),Some(Cast{to:MirTy::I64,..})))=>{
+                    Bin{op:MirBinOp::Xor,ty:MirTy::NicheRes,lhs,rhs,dest} if (payloads.variant_result(*lhs) || payloads.mapped_error(*lhs)) && matches!(rest.first(),Some(Cast{to:MirTy::I64,..}))=>{
                         let [Cast{kind:MirCastKind::Word,to:MirTy::I64,src,dest:word},
                             Const{dest:tag,c:MirConst::I64(1)}]=rest else{return None};
                         if src!=dest || constants.get(rhs)!=Some(&1) || uses[dest.index()]!=1
@@ -2387,7 +2385,13 @@ impl<'a> Pool<'a> {
                         }
                         let [Cast{kind:MirCastKind::Word,to:MirTy::HeapRef,src,dest:alias},tail @ ..]=rest else{return None;};
                         if constants.get(rhs)!=Some(&1)||src!=dest||uses[dest.index()]!=1{return None;}
-                        if payloads.mapped_error(*lhs) {
+                        if payloads.variant_result(*lhs) {
+                            let word=payloads.borrow_error(*lhs,b.id)?;
+                            borrowed.insert(*alias);
+                            slices.insert(*alias);
+                            projections.insert(*alias);
+                            out.push(cleanup::copy(*alias,word));
+                        } else if payloads.mapped_error(*lhs) {
                             payloads.alias(*lhs,*alias,b.id,&uses)?;
                             if uses[alias.index()]!=1{return None}
                             let (word,true)=payloads.project(*alias,0,MirTy::HeapRef)? else{return None};
@@ -4095,7 +4099,7 @@ impl<'a> Pool<'a> {
                         if self.startup.vulkan_loader {
                             proc_names.insert(*dest, *idx);
                         }
-                        lengths.insert(*dest, self.strings.get(*idx as usize)?.len() as i64);
+
                         borrowed.insert(*dest);
                         self.literal(&mut f.types, out, *dest, *idx)?;
                     }
@@ -5236,17 +5240,6 @@ impl<'a> Pool<'a> {
                                 return None;
                             }
                         }
-                        if args.iter().any(|v| lengths.contains_key(v)) {
-                            let callee = &bodies.iter().find(|b| b.entry == Some(*target))?.mir;
-                            for (j, v) in args.iter().enumerate() {
-                                if let Some(&n) = lengths.get(v)
-                                    && kinds[j] == Kind::Text
-                                    && dispatch_length(callee, j, bodies)
-                                {
-                                    kinds[j] = Kind::TextLen(n);
-                                }
-                            }
-                        }
                         let may_store =
                             kinds.iter().any(|k| matches!(k, Kind::Vector | Kind::Rows));
                         let mut guard = None;
@@ -5270,10 +5263,13 @@ impl<'a> Pool<'a> {
                             .any(|k| matches!(k, Kind::Record(_) | Kind::Exclusive(_)));
                         let short_loan = args.iter().any(|a| short_loans.remove(a))
                             || args.iter().any(|v| repeated_records.contains(v));
-                        if short_loan && !kinds.iter().all(|kind| matches!(kind,Kind::Record(_)|Kind::Text|Kind::TextLen(_)|Kind::Word|Kind::Words)){return None;}
+                        if short_loan && !kinds.iter().all(|kind| matches!(kind,Kind::Record(_)|Kind::Text|Kind::Word|Kind::Words)){return None;}
                         let borrows_records=kinds.iter().any(|k|matches!(k,Kind::RecordRows(_)) || matches!(k,Kind::Inline(s) if !s.is_variant()));
                         let mut packed_output=None;
-                        if let Some(&kind)=outputs.get(dest) {
+                        if let Some(&kind @ Kind::Method(..))=outputs.get(dest) {
+                            if kinds != [Kind::Text, Kind::Text] {return None}
+                            kinds[0]=kind;
+                        }else if let Some(&kind)=outputs.get(dest) {
                             if kinds==[Kind::Stream,Kind::Packed] {
                                 let ptr=fresh(&mut f.types);
                                 let len=fresh(&mut f.types);
@@ -5348,7 +5344,8 @@ impl<'a> Pool<'a> {
                                     _=>true,
                                 }
                             });
-                        if has_slice && returned!=Kind::ErrorOnly && !detached_rows && !literal_result
+                        // Optional scalar pairs carry no reference back into the input.
+                        if has_slice && (may_store || returned!=Kind::Pair) && returned!=Kind::ErrorOnly && !detached_rows && !literal_result
                             // VariantText copies the error before returning and
                             // its success lanes contain only integer values.
                             && (may_store || !matches!(returned, Kind::Structured(s)
@@ -5525,7 +5522,7 @@ impl<'a> Pool<'a> {
                             Kind::Tagged if helper && single_block && !has_slice && consumed.is_empty()
                                 && rest.is_empty() && uses[dest.index()]==1 && uses[(*dest_hi)?.index()]==1
                                 && args.iter().all(|v| f.params.contains(v) || constants.contains_key(v))
-                                && params.iter().all(|p| matches!(p, Kind::Word|Kind::Text|Kind::TextLen(_)))
+                                && params.iter().all(|p| matches!(p, Kind::Word|Kind::Text))
                                 && matches!(b.term,Some(Terminator::Return{lo:Some(v),hi:Some(h),ref more})
                                     if v==*dest && Some(h)==*dest_hi && more.is_empty()) => {
                                 borrowed_tail=Some((*dest,(*dest_hi)?));
@@ -6147,7 +6144,15 @@ impl<'a> Pool<'a> {
                                 return None;
                             }
                         }
+                        // Earlier argument expressions can still own temporary
+                        // strings. A failed concatenation exits before the call
+                        // would normally arm their cleanup watches.
+                        let pending:Vec<_>=owned.iter().copied().filter(|v| !protected.contains(v)).collect();
+                        for v in &pending {watch(&mut f.types,out,*v);}
                         out.push(direct(*dest, "rf_require", &[tmp]));
+                        for v in pending.into_iter().rev() {
+                            out.push(direct(fresh(&mut f.types),"rf_disarm",&[v]));
+                        }
                         if uses[dest.index()] > 1
                             || ctor_inputs.contains(dest)
                             // A bytes view borrows the returned allocation.
@@ -7388,16 +7393,18 @@ fn reads_only(f: &MirFunc, kinds: &[Kind]) -> bool {
 // HeapRef also represents a vector. Only select the text snapshot
 // proof for a return whose phi chain has a verified text input. The
 // lowering still validates every incoming value, including backedges.
-fn text_seed(f: &MirFunc, result: ValueId) -> bool {
+fn text_seed(f: &MirFunc, params: &[Kind], result: ValueId) -> bool {
     let mut pending = vec![result];
     let mut seen = BTreeSet::new();
     while let Some(id) = pending.pop() {
+        if f.params.iter().zip(params).any(|(v,k)| *v==id && *k==Kind::Text) { return true; }
         if !seen.insert(id) {
             continue;
         }
         for inst in f.blocks.iter().flat_map(|b| &b.insts) {
             match inst {
                 String { dest, .. } if *dest == id => return true,
+                HostInvoke { dest, native_id: common::STRING_CONCAT_ID, .. } if *dest == id => return true,
                 Phi {
                     dest,
                     args,
@@ -7575,35 +7582,6 @@ impl LocalRows {
             }
         }
     }
-}
-
-// Specialize length-dependent dispatch, including a single forwarding
-// wrapper. Keep ordinary text helpers reusable for unrelated lengths.
-fn dispatch_length(f: &MirFunc, index: usize, bodies: &[NativeBody]) -> bool {
-    fn tests_length(f: &MirFunc, index: usize) -> bool {
-        let Some(&v) = f.params.get(index) else {
-            return false;
-        };
-        let mut ops = f.blocks.iter().flat_map(|b| &b.insts);
-        ops.clone()
-            .any(|i| matches!(i,ArrayLen{array,..} if *array==v))
-            && ops.any(|i| matches!(i, LoadStatic { .. }))
-    }
-    let Some(&v) = f.params.get(index) else {
-        return false;
-    };
-    tests_length(f, index)
-        || f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            let Call { target, args, .. } = i else {
-                return false;
-            };
-            args.iter().enumerate().any(|(n, x)| {
-                *x == v
-                    && bodies
-                        .iter()
-                        .any(|b| b.entry == Some(*target) && tests_length(&b.mir, n))
-            })
-        })
 }
 
 // A loop accumulator selects either its previous string or the latest

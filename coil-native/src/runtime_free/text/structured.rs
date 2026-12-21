@@ -37,7 +37,8 @@ impl Shape {
             Form::Raw => 0,
             Form::Unit => 1,
             Form::VariantText
-            | Form::Rows | Form::Words
+            | Form::Rows
+            | Form::Words
             | Form::Text
             | Form::Integer
             | Form::ScalarRecord(_)
@@ -63,6 +64,13 @@ impl Shape {
             return None;
         };
         let (width, variant) = match kind {
+            MirAllocKind::Enum {
+                tag: common::PRODUCT_TAG,
+            } if elems.len() == 3
+                && *kinds == common::pack_word_kinds([common::WORD_POINTER; 3]) =>
+            {
+                (3, false)
+            }
             MirAllocKind::Enum { .. }
                 if (2..=3).contains(&elems.len())
                     && *kinds
@@ -71,20 +79,13 @@ impl Shape {
                 (elems.len() + 1, true)
             }
             MirAllocKind::Object { nfields, .. }
-                if elems.is_empty()
-                    && ((3..=4).contains(nfields)
-                        || (*nfields == 2
-                            && *kinds
-                                == common::pack_word_kinds([
-                                    common::WORD_SCALAR,
-                                    common::WORD_POINTER,
-                                ]))) =>
+                if elems.is_empty() && (2..=4).contains(nfields) =>
             {
                 (*nfields as usize, false)
             }
             _ => return None,
         };
-        let mut texts = 0;
+        let mut texts = 0u16;
         if !variant {
             for k in 0..width {
                 match common::packed_word_kind(*kinds, k) {
@@ -93,7 +94,7 @@ impl Shape {
                     _ => return None,
                 }
             }
-            if texts == 0 {
+            if texts == 0 || (width == 2 && texts.count_ones() != 1) {
                 return None;
             }
         }
@@ -193,7 +194,16 @@ pub(super) fn hint(f: &MirFunc, bodies: &[NativeBody], depth: usize) -> Option<S
                 Alloc { .. } => {
                     if let Some(s) = Shape::allocated(i) {
                         if form == Form::Text
-                            && s.variant
+                            && (s.variant
+                                || matches!(
+                                    i,
+                                    Alloc {
+                                        kind: MirAllocKind::Enum {
+                                            tag: common::PRODUCT_TAG
+                                        },
+                                        ..
+                                    }
+                                ))
                             && matches!(
                                 b.insts.last(),
                                 Some(Cast {
@@ -376,6 +386,14 @@ impl State {
         let mut fields = vec![];
         let mut used = 1;
         match kind {
+            MirAllocKind::Enum {
+                tag: common::PRODUCT_TAG,
+            } if !shape.variant => {
+                if elems.iter().any(|v| types[v.index()] != MirTy::HeapRef) {
+                    return None;
+                }
+                fields.extend_from_slice(elems);
+            }
             MirAllocKind::Enum { tag } => {
                 if elems.iter().any(|v| types[v.index()] != MirTy::I64) {
                     return None;
@@ -439,7 +457,13 @@ impl State {
             }
             _ => return None,
         }
-        if uses[id.index()] != 1 + if shape.variant { 0 } else { shape.width } {
+        if uses[id.index()]
+            != 1 + if matches!(kind, MirAllocKind::Enum { .. }) {
+                0
+            } else {
+                shape.width
+            }
+        {
             return None;
         }
         self.remaining.insert(*id, 1);
@@ -482,7 +506,8 @@ impl State {
             }
             Form::Integer => Some((*dest_hi)?),
             Form::VariantText
-            | Form::Rows | Form::Words
+            | Form::Rows
+            | Form::Words
             | Form::Text
             | Form::ScalarRecord(_)
             | Form::Snapshot(_) => {
@@ -887,6 +912,14 @@ impl State {
         );
         self.remaining.insert(id, count);
     }
+    // Leave the text in its watched slot while the caller inspects it.
+    pub(super) fn borrow_error(&mut self, id: ValueId, block: BlockId) -> Option<ValueId> {
+        if !self.variant_result(id) || self.failed.get(&id) != Some(&block) {
+            return None;
+        }
+        self.consume(id)?;
+        Some(self.texts.get(&id)?.0)
+    }
     pub(super) fn error_slot(&mut self, id: ValueId, block: BlockId) -> Option<ValueId> {
         // Only a proven failure edge owns this slot. An enum stores its
         // error in the dedicated text lane, a snapshot in field zero.
@@ -1000,11 +1033,8 @@ impl State {
         let mut payload = None;
         match shape.form {
             // Private result lanes are status, owned error (zero on
-            // success), then enum tag and inline integer fields.
+            // success), then the success payload fields.
             Form::VariantText => {
-                if !owned.is_empty() {
-                    return None;
-                }
                 let pos = out.iter().rposition(|i| !matches!(i, KeepAlive { .. }))?;
                 if out[pos + 1..].iter().any(|i| i.operands().contains(v)) {
                     return None;
@@ -1028,10 +1058,18 @@ impl State {
                         ty: MirTy::NicheRes,
                     } if dest == *v
                         && constants.get(&rhs) == Some(&1)
-                        && borrowed.contains(&lhs) =>
+                        && (borrowed.contains(&lhs) || owned.contains(&lhs)) =>
                     {
-                        let copy = fresh(types);
-                        clone_text(types, out, lhs, copy);
+                        let copy = if owned.remove(&lhs) {
+                            lhs
+                        } else {
+                            let copy = fresh(types);
+                            clone_text(types, out, lhs, copy);
+                            copy
+                        };
+                        if !owned.is_empty() {
+                            return None;
+                        }
                         words.extend([rhs, copy]);
                     }
                     _ => return None,

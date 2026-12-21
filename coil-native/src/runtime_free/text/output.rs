@@ -1,4 +1,4 @@
-//! Resolve compiler-generated, closed stream dictionaries before codegen.
+//! Resolve compiler-generated, closed dictionaries before codegen.
 //! Keep the original writer's control flow, including its retry and error edges.
 use super::*;
 
@@ -51,16 +51,7 @@ pub(super) fn resolve(f: &mut MirFunc) -> Option<BTreeMap<ValueId, Kind>> {
             continue;
         }
         let [
-            CodePtr { dest: a, .. },
-            CodePtr {
-                dest: b1,
-                target: wait,
-            },
-            CodePtr {
-                dest: c,
-                target: write,
-            },
-            CodePtr { dest: d, .. },
+            methods @ ..,
             Const {
                 dest: key,
                 c: MirConst::I64(_),
@@ -101,7 +92,7 @@ pub(super) fn resolve(f: &mut MirFunc) -> Option<BTreeMap<ValueId, Kind>> {
             },
             Call {
                 dest,
-                dest_hi: Some(_),
+                dest_hi,
                 args,
                 ..
             },
@@ -116,7 +107,16 @@ pub(super) fn resolve(f: &mut MirFunc) -> Option<BTreeMap<ValueId, Kind>> {
             || slot != set
             || value != table
             || object != obj
-            || *elems != [*a, *b1, *c, *d, *key]
+            || elems.len() != methods.len() + 1
+            || elems.last() != Some(key)
+            || uses(f, *tag) != 1
+            || !methods
+                .iter()
+                .zip(elems)
+                .all(|(i, v)| matches!(i,CodePtr{dest,..} if dest==v) && uses(f, *v) == 1)
+            || uses(f, *key) != 1
+            || uses(f, *table) != 2
+            || uses(f, *obj) != 1
             || !hit.insts.is_empty()
             || !matches!(hit.term,Some(Terminator::Jump{dest}) if dest==join)
             || edges.len() != 2
@@ -126,7 +126,6 @@ pub(super) fn resolve(f: &mut MirFunc) -> Option<BTreeMap<ValueId, Kind>> {
             || args[..2].contains(dict)
             || uses(f, *prior) != 2
             || uses(f, *dict) != 1
-            || uses(f, *tag) != 1
             || uses(f, *sink) != 0
             || uses(f, *test) != 1
             || uses(f, *zero) != 1
@@ -140,7 +139,20 @@ pub(super) fn resolve(f: &mut MirFunc) -> Option<BTreeMap<ValueId, Kind>> {
         {
             return None;
         }
-        calls.insert(*dest, Kind::Output(*abi, *wait, *write));
+        let kind = match (methods, dest_hi) {
+            (
+                [
+                    _,
+                    CodePtr { target: wait, .. },
+                    CodePtr { target: write, .. },
+                    _,
+                ],
+                Some(_),
+            ) => Kind::Output(*abi, *wait, *write),
+            ([CodePtr { target, .. }, ..], None) => Kind::Method(*abi, *target),
+            _ => return None,
+        };
+        calls.insert(*dest, kind);
         let keep = prefix.len();
         let m = &mut f.blocks[join.index()];
         m.insts.drain(..2);
@@ -546,4 +558,101 @@ fn error_return(b: &MirBlock, error: ValueId) -> bool {
     };
     *src == error
         && matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:Some(t),more}) if v==dest && t==tag && more.is_empty())
+}
+
+// A closed dictionary whose consumer only calls its first method. The
+// dictionary is never exposed as a value. Fold the ABI guard with the
+// caller's exact descriptor, then recheck all uses and the typed target.
+pub(super) fn specialize_method(
+    f: &mut MirFunc,
+    abi: i64,
+    method: Label,
+    bodies: &[NativeBody],
+) -> Option<()> {
+    let [receiver, hay, dict, tag] = f.params[..] else {
+        return None;
+    };
+    if f.cleanup.is_some()
+        || f.ty(dict) != MirTy::HeapRef
+        || f.ty(receiver) != MirTy::I64
+        || f.ty(hay) != MirTy::HeapRef
+        || f.ty(tag) != MirTy::I64
+        || f.ret_ty != Some(MirTy::HeapRef)
+        || f.ret_hi_ty.is_some()
+    {
+        return None;
+    }
+    f.params.truncate(3);
+    f.blocks[f.entry.index()].insts.insert(
+        0,
+        Const {
+            dest: tag,
+            c: MirConst::I64(abi),
+        },
+    );
+    native_mir::sccp(f);
+    native_mir::destprop(f);
+    let g = &bodies.iter().find(|w| w.entry == Some(method))?.mir;
+    // The dictionary word is a hidden operand, not a fourth method
+    // parameter. Check the typed entry before replacing the call.
+    let [pat, input, from] = g.params[..] else {
+        return None;
+    };
+    if g.ty(pat) != MirTy::HeapRef
+        || g.ty(input) != MirTy::HeapRef
+        || g.ty(from) != MirTy::I64
+        || g.ret_hi_ty.is_some()
+        || !g.ret_more_tys.is_empty()
+        || uses(f, dict) != 2
+        || uses(f, receiver) != 1
+    {
+        return None;
+    }
+    for n in 0..f.blocks.len() {
+        let b = &f.blocks[n];
+        let [
+            ProductLoad {
+                dest: ptr,
+                object,
+                slot: 0,
+            },
+            CallIndirect {
+                dest,
+                callee,
+                args,
+                dicts: 0,
+                pair: None,
+            },
+            ..,
+        ] = b.insts.as_slice()
+        else {
+            continue;
+        };
+        if g.ret_ty != Some(f.ty(*dest))
+            || *object != dict
+            || ptr != callee
+            || uses(f, *ptr) != 1
+            || args.len() != 4
+            || args[0] != receiver
+            || args[1] != hay
+            || f.ty(args[2]) != MirTy::I64
+            || args[3] != dict
+        {
+            return None;
+        }
+        let call = Call {
+            dest: *dest,
+            target: method,
+            args: args[..3].to_vec(),
+            dest_hi: None,
+            dest_more: vec![],
+        };
+        f.types[receiver.index()] = MirTy::HeapRef;
+        f.params.truncate(2);
+        f.blocks[n].insts.splice(..2, [call]);
+        f.verify().ok()?;
+        f.verify_dominance().ok()?;
+        return Some(());
+    }
+    None
 }
