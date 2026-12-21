@@ -97,3 +97,8 @@ fn rf_move_text(int slot) -> int {
     store64(slot, 0);
     return owner;
 }
+
+// A projection borrows the watch until its caller closes the frame.
+fn rf_borrow_text(int slot) -> int {
+    return load64(slot);
+}
