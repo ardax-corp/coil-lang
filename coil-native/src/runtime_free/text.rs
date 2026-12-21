@@ -2761,6 +2761,14 @@ impl<'a> Pool<'a> {
                         if shape.is_some_and(|s|matches!(s.form,structured::Form::Text|structured::Form::ScalarRecord(_)|structured::Form::Snapshot(_)|structured::Form::Rows|structured::Form::VariantText))&&rest.is_empty()&&uses[dest.index()]==1=>{
                         out.push(i.clone());
                     }
+                    Phi { dest, ty: MirTy::HeapRef, args }
+                        if args.iter().any(|(_, v)| payloads.variant(*v)) => {
+                        payloads.reserve_merge(*dest, args, uses[dest.index()], &mut f.types)?;
+                        out.push(i.clone());
+                    }
+                    ClearWord { dest, value } if payloads.variant(*value) && uses[dest.index()] == 0 => {
+                        payloads.variant_words(*value)?;
+                    }
                     Phi{dest,ty:MirTy::MaybeObj,args}
                         if shape.is_some_and(|s|s.form==structured::Form::VariantText)
                         && args.iter().all(|(_,v)|checked_numbers.contains(v)||constants.contains_key(v))=>{
@@ -7152,6 +7160,7 @@ impl<'a> Pool<'a> {
                 payloads.integer_use(word, pred)?;
             }
         }
+        payloads.finish_merges(f)?;
         if !directory_errors.is_empty()
             || !dynamic_tags.is_empty()
             || !variants.is_empty()
@@ -7273,6 +7282,12 @@ impl<'a> Pool<'a> {
                 Some(all)
             })
         {
+            // A helper may return a view derived from its input. When every
+            // path traces back to a local owner, even across a loop, the
+            // outer result is independent of this frame and its arguments.
+            if !ok_returns.is_empty() && inputs.is_empty() {
+                self.independent_results.insert(label?.0);
+            }
             self.row_sources.insert(label?.0, inputs);
         }
         if result == Some(Kind::VectorResult) && independent && borrowed_writes.is_empty() {

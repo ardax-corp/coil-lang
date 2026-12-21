@@ -14,7 +14,7 @@ from runtime_free_discovery import HOST, PINS, REV, check
 from runtime_free_smoke import audit
 
 
-def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate, collect, tags):
+def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate, collect, tags, versions):
     with tempfile.TemporaryDirectory(dir=base, prefix="checkout π ") as tmp:
         root = Path(tmp)
         env = dict(PATH="/usr/bin", HOME=tmp, XDG_CACHE_HOME=tmp, GIT_ALLOW_PROTOCOL="",
@@ -40,6 +40,13 @@ def exercise(base, integrity, links, constraints, canon, root_cons, pin, predica
         run(tags, "a\trefs/tags/vπ\nb refs/tags/vπ^{}\n", output="vπ\tb\n".encode())
         run(tags, "".join(f"{i}  refs/tags/v{i%10}^{{}}\n" for i in range(100)),
             output="".join(f"v{i}\t{90+i}\n" for i in range(10)).encode())
+
+        run(versions, "^1.0.0", "v1.2.3", "v1.5.2", "v1.2.9", output=b"v1.5.2")
+        run(versions, "^1.0.0", status=23, output=b"no tag matches requirement ^1.0.0")
+        run(versions, "^1.1", "v1.1", "v1.3.4", "v1.3.5-rc", output=b"v1.3.4")
+        run(versions, "^2.0", "v1.9.0", "v2.0", "v2.0.1", output=b"v2.0.1")
+        run(versions, "^1.0.0", *(f"v1.{i%40}.{i}" for i in range(100)), output=b"v1.39.79")
+        run(versions, "bad", "v1.2.3", status=23, output=b"invalid integer")
 
         git("init", "-q")
         (work / "src").mkdir()
@@ -218,12 +225,12 @@ def gate(base, build, spool, deps, tls):
         roots.extend(["--root", deps / name / "src"])
     for mode in ("host", "strict"):
         apps = []
-        for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate", "collect", "tags"):
+        for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate", "collect", "tags", "versions"):
             source = base / (case + ".coil")
             source.write_bytes(Path(f"tests/runtime_free_checkout_{case}.coil.in").read_bytes())
             app = base / f"{case}-{mode}"
             flags = ["--allow-env", "--allow-read", "--allow-write", "--allow-exit"]
-            if case in ("root", "constraints", "pin", "predicate", "collect", "tags"):
+            if case in ("root", "constraints", "pin", "predicate", "collect", "tags", "versions"):
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls", "--dload-trusted", "tls"])
             if case == "integrity":
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls",

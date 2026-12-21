@@ -321,6 +321,7 @@ pub(super) struct State {
     pub(super) converted: BTreeSet<ValueId>,
     values: BTreeMap<ValueId, Payload>,
     remaining: BTreeMap<ValueId, usize>,
+    merges: BTreeSet<ValueId>,
     // A checked failed edge is the only place the payload can be projected.
     failed: BTreeMap<ValueId, BlockId>,
     // Tag, success value and error lanes travel separately. No pointers are tagged.
@@ -894,6 +895,78 @@ impl State {
             return None;
         }
         Some(self.consume(id)?.fields)
+    }
+    // Never let a raw enum pointer escape into native phis. Reserve the
+    // scalar destinations now so uses in the loop body can be checked.
+    // Backedge operands are resolved after every producer is known.
+    pub(super) fn reserve_merge(
+        &mut self,
+        dest: ValueId,
+        args: &[(BlockId, ValueId)],
+        uses: usize,
+        types: &mut Vec<MirTy>,
+    ) -> Option<()> {
+        let shape = args.iter().find_map(|(_, v)| self.inline_shape(*v))?;
+        if !shape.variant || shape.texts != 0 {
+            return None;
+        }
+        let fields = (0..shape.width).map(|_| fresh(types)).collect();
+        self.values.insert(
+            dest,
+            Payload {
+                shape,
+                fields,
+                slots: BTreeMap::new(),
+                status: None,
+            },
+        );
+        self.remaining.insert(dest, uses);
+        self.merges.insert(dest);
+        Some(())
+    }
+
+    pub(super) fn finish_merges(&mut self, f: &mut MirFunc) -> Option<()> {
+        if self.merges.is_empty() {
+            return Some(());
+        }
+        for block in &mut f.blocks {
+            let out = &mut block.insts;
+            for inst in std::mem::take(out) {
+                let Phi { dest, args, .. } = &inst else {
+                    out.push(inst);
+                    continue;
+                };
+                if !self.merges.remove(dest) {
+                    out.push(inst);
+                    continue;
+                }
+                let target = self.values.get(dest)?.clone();
+                let mut lanes = vec![Vec::new(); target.fields.len()];
+                for &(pred, id) in args {
+                    if self.inline_shape(id)? != target.shape {
+                        return None;
+                    }
+                    let words = self.variant_words(id)?;
+                    if words.len() != lanes.len() {
+                        return None;
+                    }
+                    for (lane, word) in lanes.iter_mut().zip(words) {
+                        if f.types[word.index()] != MirTy::I64 {
+                            return None;
+                        }
+                        lane.push((pred, word));
+                    }
+                }
+                for (dest, args) in target.fields.into_iter().zip(lanes) {
+                    out.push(Phi {
+                        dest,
+                        args,
+                        ty: MirTy::I64,
+                    });
+                }
+            }
+        }
+        self.merges.is_empty().then_some(())
     }
     pub(super) fn inline_shape(&self, id: ValueId) -> Option<Shape> {
         let p = self.values.get(&id)?;
