@@ -15,7 +15,10 @@ static void *live[64];
 
 int64_t __wrap_context_new(int64_t parent, int64_t count) {
     creating = 1;
-#if !defined(TRACK_OUTCOME) && !defined(TRACK_FAILURE) && !defined(TRACK_STREAM) && !defined(TRACK_SHARED)
+#if defined(TRACK_SHARED_FAIL)
+    // Fail the first child stack after its packet; shared rows have no parent.
+    inject = parent != 0 && count > 0 && !failed;
+#elif !defined(TRACK_OUTCOME) && !defined(TRACK_FAILURE) && !defined(TRACK_STREAM) && !defined(TRACK_SHARED) && !defined(TRACK_SHARED_CANCEL)
     inject = count > 0 && !failed;
 #endif
     int64_t ctx = __real_context_new(parent, count);
@@ -68,7 +71,15 @@ void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off
 }
 
 __attribute__((destructor)) static void check(void) {
-#ifdef TRACK_SHARED
+#ifdef TRACK_SHARED_CANCEL
+    // Driver and root, one shared row, a region and two children with
+    // capture packets; the cancelled child never dispatched.
+    if (failed || allocations != 9 || releases != allocations) abort();
+#elif defined(TRACK_SHARED_FAIL)
+    // The failed child's descriptor and packet are released before the
+    // fatal launch exit; it acquired no record ownership and never ran.
+    if (failed != 1 || releases != 2) abort();
+#elif defined(TRACK_SHARED)
     // Driver and root, one shared row and payload, two channels and
     // rings, two regions and four children with capture packets.
     if (failed || allocations != 18 || releases != allocations) abort();

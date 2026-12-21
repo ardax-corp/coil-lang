@@ -67,6 +67,7 @@ SCHEDULER_PATTERN = (
 SCHEDULER = HERE / "machine" / "coil" / "scheduler"
 CONTROLS = {
     "scope_shared": (True, True),
+    "scope_shared_cancel": (True, True),
     "scope_failure": (True, True), "scope_isolation": (True, True), "scope_sibling": (True, True),
     "scope_channel": (True, True), "scope_drain": (True, True),
     "scope_range": (True, True), "scope_probe": (True, True),
