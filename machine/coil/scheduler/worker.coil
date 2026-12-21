@@ -1,7 +1,7 @@
 use env::exit;
 
 extern "context" {
-    fn context_bind(int ctx);
+    fn context_bind(int from_ctx, int to_ctx);
     fn context_self() -> int;
     fn context_new(int parent) -> int;
     fn swapcontext(int from_ctx, int to_ctx) -> int32;
@@ -154,13 +154,16 @@ fn drive() -> bool {
         if head == 0 {
             tail = 0;
         }
-        context_bind(ctx);
         context_write(ctx, PARKED, 0);
-        if swapcontext(root_ctx, ctx) != 0 {
-            context_bind(0);
+        // No allocation or host call between binding and switching.
+        // Restore the driver before handling either completion or a failure.
+        let driver = root_ctx;
+        context_bind(0, ctx);
+        let status = swapcontext(driver, ctx);
+        context_bind(ctx, 0);
+        if status != 0 {
             exit(73);
         }
-        context_bind(0);
         if context_read(ctx, PARKED) != 0 {
             context_write(ctx, TICKET, context_read(ctx, TICKET) + 1);
             context_write(ctx, NEXT, waiting);

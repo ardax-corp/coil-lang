@@ -25,10 +25,16 @@ package() {
 }
 package plain
 printf plain | cmp - plain.out
-if grep -E 'coil_exchange_roots|context_(bind|new|free)|swapcontext|makecontext|libcontext\.a' plain.{map,symbols}; then
+if grep -E 'coil_task_entry|coil_exchange_roots|context_(bind|new|free)|swapcontext|makecontext|libcontext\.a' plain.{map,symbols}; then
     exit 1
 fi
-package smoke --link-arg=-DCOIL_STACK_CONTEXT --allow-dload context --dload-trusted context --link-static "context=$tmp/libcontext.a"
+package smoke --allow-dload context --dload-trusted context --link-static "context=$tmp/libcontext.a"
 grep -q swapcontext smoke.symbols
+grep -q ' T coil_task_entry$' smoke.symbols
+nm -u context.o > context.imports
+grep -q ' U coil_task_entry$' context.imports
+if grep -q coil_bootstrap_rf_main context.imports; then
+    exit 1
+fi
 printf 'abrAB!' | cmp - smoke.out
 echo 'strict scheduler and plain controls passed'

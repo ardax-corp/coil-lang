@@ -15,12 +15,7 @@
 #include <unistd.h>
 
 _Static_assert(sizeof(void *) == sizeof(int64_t), "LP64 context ABI required");
-extern int64_t coil_bootstrap_rf_main(void);
-
-static void enter(void) {
-    // Re-enter only the compiled Coil body, never process/static setup.
-    (void)coil_bootstrap_rf_main();
-}
+extern void coil_task_entry(void);
 
 enum { CONTEXT_WORDS = 6 };
 
@@ -32,6 +27,10 @@ typedef struct {
     void *views, *watches;
 } Context;
 _Static_assert(offsetof(Context, regs) == 0, "swapcontext takes the first field");
+
+// Zero denotes the driver. A task can park from an ordinary call with
+// no explicit context argument.
+static _Thread_local int64_t current_context;
 
 int64_t context_new(int64_t parent) {
     Context *ctx = calloc(1, sizeof *ctx);
@@ -52,7 +51,7 @@ int64_t context_new(int64_t parent) {
             goto fail;
         }
         ctx->regs.uc_link = &((Context *)parent)->regs;
-        makecontext(&ctx->regs, enter, 0);
+        makecontext(&ctx->regs, coil_task_entry, 0);
     }
     return (intptr_t)ctx;
 fail:
@@ -62,7 +61,7 @@ fail:
 
 int64_t context_free(int64_t address) {
     Context *ctx = (Context *)address;
-    if (ctx->views || ctx->watches) abort();
+    if (current_context || ctx->views || ctx->watches) abort();
     int result = ctx->mapping ? munmap(ctx->mapping, ctx->bytes) : 0;
     free(ctx);
     return result;
@@ -79,18 +78,16 @@ void context_write(int64_t address, int64_t slot, int64_t value) {
     ((Context *)address)->words[slot] = value;
 }
 
-// Current stack for ordinary calls that park without an explicit handle.
-static _Thread_local int64_t current_context;
-
 extern void coil_exchange_roots(void **views, void **watches);
 
-void context_bind(int64_t ctx) {
+void context_bind(int64_t from, int64_t to) {
     // Exactly one side is the driver. On entry, save its roots in the
     // task's context. On return the same exchange restores the driver.
-    if (!!current_context == !!ctx) abort();
-    Context *task = (Context *)(ctx ? ctx : current_context);
+    if (from != current_context || !!from == !!to) abort();
+    Context *task = (Context *)(to ? to : from);
+    if (!task->mapping) abort();
     coil_exchange_roots(&task->views, &task->watches);
-    current_context = ctx;
+    current_context = to;
 }
 
 int64_t context_self(void) {

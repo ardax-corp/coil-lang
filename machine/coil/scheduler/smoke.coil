@@ -69,11 +69,11 @@ fn work(int id) {
     }
 }
 
+extern fn coil_task_entry() {
+    work(current());
+}
+
 fn main() {
-    if current() != 0 {
-        work(current());
-        return;
-    }
     let a = spawn();
     let b = spawn();
     if a == 0 || b == 0 || drive() {
