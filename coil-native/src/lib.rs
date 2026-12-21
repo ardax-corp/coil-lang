@@ -649,7 +649,7 @@ fn report_table<M: Module>(module: &mut M, sites: &[machine::native::NativeSite]
     for (_, lines) in &rendered {
         words.push(match lines.is_empty() {
             true => Ok(0),
-            false => Err(text(module, lines.iter().flat_map(|l| l.bytes().chain([b'\n'])).collect())?),
+            false => Err(text(module, lines.iter().flat_map(|l| l.bytes().chain(*b"\n")).collect())?),
         });
     }
     let mut table = cranelift_module::DataDescription::new();

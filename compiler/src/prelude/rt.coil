@@ -8,14 +8,7 @@
 //
 // In this runtime the context's `trace` is a buffer the executable's entry
 // owns: its count of sites, its capacity, then the sites (`u32` each).
-use mem::raw::layout;
-use mem::raw::load8;
-use mem::raw::load32;
-use mem::raw::load64;
-use mem::raw::store8;
-use mem::raw::store32;
-use mem::raw::store64;
-use mem::raw::fetch_add64;
+use mem::raw::{layout, load8, load32, load64, store8, store32, store64, fetch_add64};
 use prelude::num::{wrapping_add, wrapping_mul, wrapping_sub};
 
 extern "c" {
@@ -37,50 +30,83 @@ extern "c" {
 // program's arguments, the panic's message, the shared unit variants and
 // the slot size of each class.
 const RT_LO = 0;
+
 const RT_HI = 8;
+
 const RT_NEXT = 16;
+
 const RT_SIDE = 24;
+
 const RT_NCLASS = 32;
+
 const RT_WORK = 40;
+
 const RT_WORK_LEN = 48;
+
 const RT_WORK_CAP = 56;
+
 const RT_MESSAGE = 64;
+
 const RT_ARGC = 72;
+
 const RT_ARGV = 80;
+
 const RT_UNITS = 256;
+
 const RT_CLASSES = 2304;
+
 // A chunk, the unit the region hands to a size class, and the region.
 const CHUNK = 65536;
+
 const REGION = 68719476736;
+
 // Header kinds (`machine::memory::Object::kind`).
 const KIND_STRING = 1;
+
 const KIND_INSTANCE = 2;
+
 const KIND_ENUM = 3;
+
 const KIND_ARRAY = 6;
+
 const KIND_FN = 12;
+
 // Packed word kinds (`common::WORD_*`).
 const WORD_SCALAR = 1;
+
 const WORD_POINTER = 2;
+
 const WORD_BYTE = 3;
+
 // `coil_native_alloc` kinds (`common::native_alloc`).
 const ALLOC_ARRAY = 0;
+
 const ALLOC_ENUM = 2;
+
 const ALLOC_OBJECT = 3;
+
 const ALLOC_FN = 4;
+
 // The generic size classes after the inline shapes' classes: an array's
 // slot, then slots of 32 to 256 bytes.
 const GENERIC_SLOTS = 6;
+
 // A function value (`ALLOC_FN`), in this runtime's layout: its entry, its
 // arity and flags, its filled mask, its words' packed kinds and count,
 // then the words (the captures, then the filled parameters).
 const FN_ENTRY = 8;
-const FN_ARITY = 12;
-const FN_MASK = 16;
-const FN_KINDS = 24;
-const FN_COUNT = 28;
-const FN_CAPTURES = 32;
-const FN_WORDS = 40;
 
+const FN_ARITY = 12;
+
+const FN_MASK = 16;
+
+const FN_KINDS = 24;
+
+const FN_COUNT = 28;
+
+const FN_CAPTURES = 32;
+
+const FN_WORDS = 40;
 
 // `coil_native_unwind(ctx, code, site)`: a panic unwinds through a native
 // frame. The first frame records the trap (`code`, unless the helper that
@@ -239,7 +265,9 @@ fn report(int ctx, int table) -> int {
     let explicit = code == load64(wrapping_add(table, 56));
     if explicit {
         let wanted = getenv(load64(wrapping_add(table, 40)));
-        if wanted == 0 || load8(wanted) == 0 || (load8(wanted) == 48 && load8(wrapping_add(wanted, 1)) == 0) {
+        if wanted == 0 ||
+           load8(wanted) == 0 ||
+           (load8(wanted) == 48 && load8(wrapping_add(wanted, 1)) == 0) {
             return 1;
         }
     }
@@ -354,7 +382,10 @@ fn slot(int ctx, int class) -> int {
     }
     let free = load64(wrapping_add(cursor, LAYOUT_BUMP_FREE));
     if free != 0 {
-        store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), load64(wrapping_add(free, LAYOUT_BUMP_FREE_LINK)));
+        store64(
+            wrapping_add(cursor, LAYOUT_BUMP_FREE),
+            load64(wrapping_add(free, LAYOUT_BUMP_FREE_LINK)),
+        );
         return free;
     }
     let chunk = load64(wrapping_add(rt, RT_NEXT));
@@ -572,7 +603,12 @@ fn free_one(int ctx, int o) {
             free(ptr);
         }
     } else if kind == KIND_FN {
-        drop_words(ctx, wrapping_add(o, FN_WORDS), load32(wrapping_add(o, FN_COUNT)), load32(wrapping_add(o, FN_KINDS)));
+        drop_words(
+            ctx,
+            wrapping_add(o, FN_WORDS),
+            load32(wrapping_add(o, FN_COUNT)),
+            load32(wrapping_add(o, FN_KINDS)),
+        );
     }
     free_slot(ctx, o);
 }
@@ -585,7 +621,10 @@ fn release_object(int ctx, int o) {
     while load64(wrapping_add(rt, RT_WORK_LEN)) > 0 {
         let top = wrapping_sub(load64(wrapping_add(rt, RT_WORK_LEN)), 1);
         store64(wrapping_add(rt, RT_WORK_LEN), top);
-        free_one(ctx, load64(wrapping_add(load64(wrapping_add(rt, RT_WORK)), wrapping_mul(top, 8))));
+        free_one(
+            ctx,
+            load64(wrapping_add(load64(wrapping_add(rt, RT_WORK)), wrapping_mul(top, 8))),
+        );
     }
 }
 
@@ -821,7 +860,10 @@ fn string_bytes(int s) -> int {
     }
     return wrapping_add(
         load64(wrapping_add(s, LAYOUT_STRING_BUF_AT)),
-        wrapping_add(LAYOUT_STRING_SHARED_BYTES_AT, load64(wrapping_add(s, LAYOUT_STRING_SHARED_START_AT))),
+        wrapping_add(
+            LAYOUT_STRING_SHARED_BYTES_AT,
+            load64(wrapping_add(s, LAYOUT_STRING_SHARED_START_AT)),
+        ),
     );
 }
 
@@ -856,7 +898,8 @@ fn len(int addr) -> int {
     if kind == KIND_STRING {
         return string_len(addr);
     }
-    if kind == KIND_INSTANCE || (kind == KIND_ENUM && load32(wrapping_add(addr, LAYOUT_ENUM_TAG_AT)) == LAYOUT_PRODUCT_TAG) {
+    if kind == KIND_INSTANCE ||
+       (kind == KIND_ENUM && load32(wrapping_add(addr, LAYOUT_ENUM_TAG_AT)) == LAYOUT_PRODUCT_TAG) {
         if load8(wrapping_add(addr, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
             return load8(wrapping_add(addr, LAYOUT_STORE_LEN_AT));
         }
@@ -1007,7 +1050,10 @@ fn push(int ctx, int addr, int value) -> int {
         store64(wrapping_add(addr, LAYOUT_ARRAY_CAP_AT), grown);
         store64(wrapping_add(addr, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(grown, 8));
     }
-    store64(wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(used, 8)), value);
+    store64(
+        wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(used, 8)),
+        value,
+    );
     store64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT), wrapping_add(used, 1));
     store8(wrapping_add(addr, LAYOUT_ARRAY_REFS_AT), 1);
     return addr;
