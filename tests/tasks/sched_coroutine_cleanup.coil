@@ -1,0 +1,124 @@
+// Scheduler acceptance, independently resumable coroutines (kept apart from
+// tasks that park on ordinary I/O, `sched_*park_through_calls.coil`). A
+// coroutine suspends only where its own body, or a `gen fn` it delegates to
+// with `yield from`, says `yield`: an ordinary helper cannot suspend it
+// (`compile_fail/yield_outside_gen.coil`), so delegation here does not stand
+// in for suspension through ordinary calls. What the hosted API can express:
+// locals live across a suspension, values resumed in flow back out, and each
+// armed `defer` runs exactly once on completion and on close while suspended,
+// innermost first through a delegation chain on completion. Closing a chain
+// suspended inside `yield from` runs the cleanups outer-first on native code
+// (#3489); that case waits in tests/scheduler_parity/pending/.
+//
+// Events are digits of `EV`, one per event, in order.
+use tests::assert;
+
+static let EV: int = 0;
+
+static let CLEAN: int = 0;
+
+fn ev(int d) {
+    EV = EV * 10 + d;
+}
+
+fn reset() {
+    EV = 0;
+    CLEAN = 0;
+}
+
+fn reply(Option<int> r) -> int {
+    return match r {
+        Some(n) => n,
+        None => -1,
+    };
+}
+
+// 1 entered, 2 first resume back, 3 second resume back, 4 cleanup.
+gen fn worker(int seed) -> coroutine<int, int, int> {
+    let local = seed * 7;
+    let names: Vec<string> = Vec::new();
+    names.push("w");
+    defer {
+        CLEAN = CLEAN + 1;
+        ev(4);
+    }
+    ev(1);
+    let a = reply(yield local);
+    ev(2);
+    names.push("x");
+    let b = reply(yield a + local);
+    ev(3);
+    return a * 100 + b * 10 + names.len() + local;
+}
+
+test("a coroutine keeps its locals across suspensions and returns resumed values") {
+    reset();
+    let h = worker(3);
+    assert!((resume h).expect_yield() == 21);
+    assert!(EV == 1);
+    assert!((resume h with 4).expect_yield() == 25);
+    assert!(EV == 12);
+    assert!((resume h with 5).expect_return() == 400 + 50 + 2 + 21);
+    assert!(EV == 1234);
+    assert!(CLEAN == 1);
+}
+
+test("two handles of the same coroutine keep separate frames") {
+    reset();
+    let a = worker(1);
+    let b = worker(2);
+    assert!((resume a).expect_yield() == 7);
+    assert!((resume b).expect_yield() == 14);
+    assert!((resume b with 1).expect_yield() == 15);
+    assert!((resume a with 2).expect_yield() == 9);
+    assert!((resume b with 3).expect_return() == 100 + 30 + 2 + 14);
+    assert!((resume a with 4).expect_return() == 200 + 40 + 2 + 7);
+    assert!(CLEAN == 2);
+}
+
+test("closing a suspended coroutine runs its cleanup once and nothing after the yield") {
+    reset();
+    let first = 0;
+    for v in worker(3) {
+        first = v;
+        break;
+    }
+    assert!(first == 21);
+    assert!(EV == 14);
+    assert!(CLEAN == 1);
+}
+
+// Delegation chain: 5 leaf entered, 6 leaf cleanup, 7 mid entered,
+// 8 mid cleanup, 9 mid resumed after the leaf returned.
+gen fn leaf() -> coroutine<int, int, int> {
+    defer {
+        CLEAN = CLEAN + 1;
+        ev(6);
+    }
+    ev(5);
+    let r = reply(yield 1);
+    let s = reply(yield r + 1);
+    return r + s;
+}
+
+gen fn mid() -> coroutine<int, int, int> {
+    let base = 1000;
+    defer {
+        CLEAN = CLEAN + 1;
+        ev(8);
+    }
+    ev(7);
+    let got = yield from leaf();
+    ev(9);
+    return got + base;
+}
+
+test("a delegation chain completes with each cleanup once, innermost first") {
+    reset();
+    let h = mid();
+    assert!((resume h).expect_yield() == 1);
+    assert!((resume h with 10).expect_yield() == 11);
+    assert!((resume h with 20).expect_return() == 1030);
+    assert!(EV == 75698);
+    assert!(CLEAN == 2);
+}

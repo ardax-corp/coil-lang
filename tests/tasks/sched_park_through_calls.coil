@@ -1,0 +1,295 @@
+// Scheduler acceptance: a task parks on a `task::channel` two ordinary
+// (non-`gen`) synchronous calls below its entry. Each helper's locals stay
+// live across the park, the resumed value flows back up through both
+// helpers, and each helper's `defer` runs exactly once, in order, whether the
+// task completes, its channel closes, or it is cancelled while parked.
+//
+// Events are digits of `EV` (one digit per event, in order):
+//   1 outer entered   2 inner parks     3 inner resumed
+//   4 inner cleanup   5 outer resumed   6 outer cleanup
+// so a full run logs 123456 and a cancel while parked logs 1246.
+// The parked state is observed through explicit synchronization (a yield the
+// child must park in, then a check of `EV`), never by sleeping. Every case
+// but the root-task one runs under `task::timeout`, so a scheduler that never
+// wakes the task fails the case instead of hanging it.
+use tests::assert;
+use task::{scope, Scope, Task, TaskError, Channel, timeout};
+
+static let EV: int = 0;
+
+static let OUTER_CLEAN: int = 0;
+
+static let INNER_CLEAN: int = 0;
+
+fn ev(int d) {
+    EV = EV * 10 + d;
+}
+
+fn events() -> int {
+    return EV;
+}
+
+fn reset() {
+    EV = 0;
+    OUTER_CLEAN = 0;
+    INNER_CLEAN = 0;
+}
+
+fn cancelled<T>(Result<T, TaskError> r) -> bool {
+    return match r {
+        Result::Err(TaskError::Cancelled) => true,
+        default => false,
+    };
+}
+
+fn inner(Channel<int> ch, int seed) -> int {
+    let b_local = seed * 5;
+    let b_items: Vec<int> = Vec::new();
+    b_items.push(seed);
+    b_items.push(seed + 1);
+    defer {
+        INNER_CLEAN = INNER_CLEAN + 1;
+        ev(4);
+    }
+    ev(2);
+    let v = match ch.recv() {
+        Result::Ok(v) => v,
+        Result::Err(_) => -1,
+    };
+    ev(3);
+    return v * 100 + b_local + b_items.len() + b_items[1] - seed;
+}
+
+fn outer(Channel<int> ch, int seed) -> int {
+    let a_local = seed * 3;
+    let a_name = "outer";
+    defer {
+        OUTER_CLEAN = OUTER_CLEAN + 1;
+        ev(6);
+    }
+    ev(1);
+    let got = inner(ch, seed + 1);
+    ev(5);
+    return got * 1000 + a_local * 10 + a_name.len();
+}
+
+// What `outer(ch, seed)` returns when the channel delivers `v`.
+fn expected(int v, int seed) -> int {
+    let s = seed + 1;
+    return (v * 100 + s * 5 + 2 + 1) * 1000 + seed * 3 * 10 + 5;
+}
+
+fn spawn_outer(Scope s, Channel<int> ch, int seed) -> Task<int> {
+    return s.spawn(fn () use (ch, seed) => outer(ch, seed));
+}
+
+test("a task parked two calls deep resumes with its locals and the sent value") {
+    reset();
+    let ch: Channel<int> = task::channel(1);
+    let r = timeout(
+        5000,
+        fn () use (ch) {
+            let got = scope(fn (Scope s) use (ch) {
+                let t = spawn_outer(s, ch, 7);
+                task::yield_now();
+                // The child ran to the park in `inner` and nothing after it.
+                let parked = events();
+                let _ = ch.send(4);
+                let v = match t.join() {
+                    Result::Ok(n) => n,
+                    Result::Err(_) => -1,
+                };
+                [parked, v]
+            });
+            match got {
+                Result::Ok(p) => p,
+                Result::Err(_) => [-1, -1],
+            }
+        },
+    );
+    let p = match r {
+        Result::Ok(p) => p,
+        Result::Err(_) => [-2, -2],
+    };
+    assert!(p[0] == 12);
+    assert!(p[1] == expected(4, 7));
+    assert!(EV == 123456);
+    assert!(INNER_CLEAN == 1 && OUTER_CLEAN == 1);
+}
+
+test("two tasks parked in the same helpers keep separate frames") {
+    reset();
+    let first: Channel<int> = task::channel(1);
+    let second: Channel<int> = task::channel(1);
+    let r = timeout(
+        5000,
+        fn () use (first, second) {
+            let got = scope(fn (Scope s) use (first, second) {
+                let a = spawn_outer(s, first, 3);
+                let b = spawn_outer(s, second, 11);
+                task::yield_now();
+                let parked = events();
+                // Wake the second-parked task first.
+                let _ = second.send(9);
+                let vb = match b.join() {
+                    Result::Ok(n) => n,
+                    Result::Err(_) => -1,
+                };
+                let _ = first.send(2);
+                let va = match a.join() {
+                    Result::Ok(n) => n,
+                    Result::Err(_) => -1,
+                };
+                [parked, va, vb]
+            });
+            match got {
+                Result::Ok(p) => p,
+                Result::Err(_) => [-1, -1, -1],
+            }
+        },
+    );
+    let p = match r {
+        Result::Ok(p) => p,
+        Result::Err(_) => [-2, -2, -2],
+    };
+    // Both entered and parked before either resumed.
+    assert!(p[0] == 1212);
+    assert!(p[1] == expected(2, 3));
+    assert!(p[2] == expected(9, 11));
+    // b resumed and cleaned up first, then a.
+    assert!(EV == 121234563456);
+    assert!(INNER_CLEAN == 2 && OUTER_CLEAN == 2);
+}
+
+test("a task cancelled while parked two calls deep runs each cleanup once") {
+    reset();
+    let ch: Channel<int> = task::channel(1);
+    let r = timeout(
+        5000,
+        fn () use (ch) {
+            let got = scope(fn (Scope s) use (ch) {
+                let t = spawn_outer(s, ch, 7);
+                task::yield_now();
+                let parked = events();
+                t.cancel();
+                let c = cancelled(t.join());
+                [
+                    parked,
+                    if c {
+                        1
+                    } else {
+                        0
+                    },
+                ]
+            });
+            match got {
+                Result::Ok(p) => p,
+                Result::Err(_) => [-1, -1],
+            }
+        },
+    );
+    let p = match r {
+        Result::Ok(p) => p,
+        Result::Err(_) => [-2, -2],
+    };
+    assert!(p[0] == 12);
+    assert!(p[1] == 1);
+    // Inner cleanup, then outer cleanup; neither resume event ran.
+    assert!(EV == 1246);
+    assert!(INNER_CLEAN == 1 && OUTER_CLEAN == 1);
+    // The channel is untouched and nothing runs the task's code again.
+    let _ = ch.send(5);
+    assert!(ch.len() == 1);
+    assert!(EV == 1246);
+    assert!(INNER_CLEAN == 1 && OUTER_CLEAN == 1);
+}
+
+test("closing the channel a task is parked on completes it normally, cleanup once") {
+    reset();
+    let ch: Channel<int> = task::channel(1);
+    let r = timeout(
+        5000,
+        fn () use (ch) {
+            let got = scope(fn (Scope s) use (ch) {
+                let t = spawn_outer(s, ch, 7);
+                task::yield_now();
+                let parked = events();
+                ch.close();
+                let v = match t.join() {
+                    Result::Ok(n) => n,
+                    Result::Err(_) => -100,
+                };
+                [parked, v]
+            });
+            match got {
+                Result::Ok(p) => p,
+                Result::Err(_) => [-1, -1],
+            }
+        },
+    );
+    let p = match r {
+        Result::Ok(p) => p,
+        Result::Err(_) => [-2, -2],
+    };
+    assert!(p[0] == 12);
+    assert!(p[1] == expected(-1, 7));
+    assert!(EV == 123456);
+    assert!(INNER_CLEAN == 1 && OUTER_CLEAN == 1);
+}
+
+test("a scope that fails cancels a sibling parked two calls deep, cleanup once") {
+    reset();
+    let ch: Channel<int> = task::channel(1);
+    let r = timeout(
+        5000,
+        fn () use (ch) {
+            let got = scope(fn (Scope s) use (ch) {
+                let t = spawn_outer(s, ch, 7);
+                task::yield_now();
+                s.spawn(fn () {
+                    panic "sibling failed";
+                    0
+                });
+                t.join()
+            });
+            match got {
+                Result::Err(TaskError::Panicked(_)) => 1,
+                default => 0,
+            }
+        },
+    );
+    assert!(r == Result::Ok(1));
+    assert!(EV == 1246);
+    assert!(INNER_CLEAN == 1 && OUTER_CLEAN == 1);
+}
+
+test("the root task parks two calls deep while a child sends") {
+    // Not under `timeout`: that would make the body a child task, and this
+    // case is about the root task, which waits by running the scheduler in
+    // place. A regression here deadlocks (a `task deadlock` panic) or hits
+    // the runner's wall timeout.
+    reset();
+    let ch: Channel<int> = task::channel(1);
+    let got = scope(fn (Scope s) use (ch) {
+        let sender = s.spawn(fn () use (ch) {
+            // Runs only once the root parked in `inner`.
+            let seen = events();
+            let _ = ch.send(6);
+            seen
+        });
+        let v = outer(ch, 2);
+        let seen = match sender.join() {
+            Result::Ok(n) => n,
+            Result::Err(_) => -1,
+        };
+        [seen, v]
+    });
+    let p = match got {
+        Result::Ok(p) => p,
+        Result::Err(_) => [-2, -2],
+    };
+    assert!(p[0] == 12);
+    assert!(p[1] == expected(6, 2));
+    assert!(EV == 123456);
+    assert!(INNER_CLEAN == 1 && OUTER_CLEAN == 1);
+}
