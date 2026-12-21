@@ -47,9 +47,9 @@ fn layout(n: u64) -> Option<Layout> {
 
 #[cfg(coil_linked_system_bytes)]
 unsafe extern "C" {
-    fn coil_bootstrap_system_alloc(size: u64) -> u64;
-    fn coil_bootstrap_system_resize(addr: u64, old: u64, size: u64) -> u64;
-    fn coil_bootstrap_system_free(addr: u64, old: u64) -> u64;
+    pub(crate) fn coil_bootstrap_system_alloc(size: u64) -> u64;
+    pub(crate) fn coil_bootstrap_system_resize(addr: u64, old: u64, size: u64) -> u64;
+    pub(crate) fn coil_bootstrap_system_free(addr: u64, old: u64) -> u64;
 }
 
 fn provider() -> Option<&'static Provider> {

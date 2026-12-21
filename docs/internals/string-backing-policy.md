@@ -79,7 +79,12 @@ include the following.
   restores the reference before entering ordinary release. The hook
   accounts for the slot and pushes it on the nursery free list only
   after acquiring permission to dispose of the payload.
-- `rawbuf.rs` still supports global backing when a pool is unavailable.
+- With no pool, the global marker selects the linked Coil system byte
+  operations for ordinary buffers on targets with `coil_linked_system_bytes`.
+  Over-aligned storage and other targets use the Rust global allocator.
+  The marker and padded alignment select the same allocator for growth
+  and release even if a driver or embedding provider binds later. Startup
+  probes must not freeze provider registration.
   The layout of owned strings uses the existing checked byte-array probe.
   Its real, nonempty `RawBuf<u8>` has distinct pointer, length and capacity
   words. The array and string probes share only offsets, never a buffer or

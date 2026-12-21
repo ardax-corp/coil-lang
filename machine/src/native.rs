@@ -2860,6 +2860,44 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
         return unsafe { bail(ctx) };
     };
     let n = n as usize;
+    // Write literal and lane words straight into the array's owning buffer.
+    // Empty literals may supply a null pointer.
+    if matches!(kind, ALLOC_ARRAY | ALLOC_LANES | ALLOC_WIDE_LANES) {
+        let (k, mask) = match kind {
+            ALLOC_ARRAY => (1, 0),
+            ALLOC_LANES => (2, extra),
+            _ => {
+                let k = (extra & 0xff) as usize;
+                if !(3..=common::PACKED_KIND_WORDS).contains(&k) {
+                    return unsafe { bail(ctx) };
+                }
+                (k, extra >> 8)
+            }
+        };
+        if !n.is_multiple_of(k) {
+            return unsafe { bail(ctx) };
+        }
+        let mut elements = crate::memory::rawbuf::with_capacity(n);
+        if n != 0 {
+            // SAFETY: the caller supplies n initialized words.
+            let src = unsafe { std::slice::from_raw_parts(words, n) };
+            elements.extend(src.iter().copied().map(common::Value::from));
+        }
+        let array = if k == 1 {
+            let mut arr = ObjArray::from_raw_values(elements, heap);
+            if extra != 0 {
+                arr.set_elem_kind(extra as u8 & 0x7);
+                // Not allocated yet: the allocation counts the packed size.
+                let _ = arr.take_resize();
+            }
+            arr
+        } else {
+            ObjArray::from_raw_lanes(elements, k, mask)
+        };
+        let addr = heap.alloc(array, Object::Array).0.addr();
+        unsafe { note_alloc(ctx, heap) };
+        return addr;
+    }
     // The words, on the stack when few: an enum or a closure copies them
     // into its own storage, so most allocations need no buffer on the heap.
     let mut buf = [common::Value::default(); 8];
@@ -2880,30 +2918,6 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
         }
     };
     let addr = match kind {
-        ALLOC_ARRAY => {
-            let mut arr = ObjArray::from_values(values.to_vec(), heap);
-            if extra != 0 {
-                arr.set_elem_kind(extra as u8 & 0x7);
-                // Not allocated yet: the allocation counts the packed size.
-                let _ = arr.take_resize();
-            }
-            heap.alloc(arr, Object::Array).0.addr()
-        }
-        ALLOC_LANES => {
-            if !n.is_multiple_of(2) {
-                return unsafe { bail(ctx) };
-            }
-            heap.alloc(ObjArray::from_lanes(values.to_vec(), 2, extra), Object::Array).0.addr()
-        }
-        // A lane array of wide elements: `extra & 0xff` words each, the
-        // lanes whose bits `extra >> 8` sets heap words.
-        ALLOC_WIDE_LANES => {
-            let (k, mask) = ((extra & 0xff) as usize, extra >> 8);
-            if !(3..=common::PACKED_KIND_WORDS).contains(&k) || !n.is_multiple_of(k) {
-                return unsafe { bail(ctx) };
-            }
-            heap.alloc(ObjArray::from_lanes(values.to_vec(), k, mask), Object::Array).0.addr()
-        }
         ALLOC_DROP_ENUM => {
             let Some((&type_id, payload)) = values.split_last() else {
                 return unsafe { bail(ctx) };
