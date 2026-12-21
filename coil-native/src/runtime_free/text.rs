@@ -871,6 +871,7 @@ impl<'a> Pool<'a> {
         let mut returned_views = BTreeSet::new();
         let mut lane_ids = BTreeSet::new();
         let mut slices = BTreeSet::new();
+        let mut error_watches = BTreeMap::new();
         let mut watched_results = BTreeMap::new();
         // Values carried around a loop can outlive a result slot's next
         // invocation. Include aliases defined later than their consuming phi.
@@ -2135,6 +2136,22 @@ impl<'a> Pool<'a> {
                 if let ExternCall { sig, .. } = i {
                     self.failure.push_str(" to ");
                     self.failure.push_str(&sig.symbol);
+                }
+                // A watched message may feed mutually exclusive error exits.
+                // The cast is the text lane of a tagged return. Take the
+                // watch on the returning edge only. Normal exits still drain it.
+                if let Cast{dest,src,kind:MirCastKind::Word,to:MirTy::I64}=i
+                    && let Some(slot)=error_watches.get(src)
+                    && uses[dest.index()]==1
+                    && let [Const{dest:tag,c:MirConst::I64(1)}]=rest
+                    && matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:Some(t),more})
+                        if v==dest && t==tag && more.is_empty())
+                {
+                    error_words.insert(*dest);
+                    forwarded.insert(*dest);
+                    out.push(direct(*dest,"coil_bootstrap_rf_move_text",&[*slot]));
+                    body=rest;
+                    continue;
                 }
                 // A replacement at the same static call site invalidates its
                 // previous borrows. No escapes, back edges or stores.
@@ -5654,6 +5671,12 @@ impl<'a> Pool<'a> {
                                 "coil_bootstrap_rf_replace",
                                 &[slot, *dest],
                             ));
+                            if helper && f.ret_ty == Some(MirTy::I64)
+                                && f.ret_hi_ty == Some(MirTy::I64)
+                                && !backedges.iter().any(|edge|edge.contains(&bid))
+                            {
+                                error_watches.insert(*dest, slot);
+                            }
                             // The watch owns the concatenation through any
                             // conditional probes. A direct return of that SSA
                             // value moves the owner, leaving other exits armed.
