@@ -1,0 +1,171 @@
+use env::exit;
+use worker::{spawn, current, drive, ticket, cancel, close_wait, wake, park, spawn_owned, arguments, complete, join, Joined, READY, CANCELLED, CLOSED, NO_CHILD};
+use io::{stdout, write};
+use string::to_bytes;
+
+static let parent: int = 0;
+
+static let first: int = 0;
+
+static let second: int = 0;
+
+static let third: int = 0;
+
+static let nested: int = 0;
+
+static let leaf: int = 0;
+
+static let finished: int = 0;
+
+class Guard {
+    pub value: int,
+}
+
+impl Guard {
+    fn drop() {
+        if self.value == 20 {
+            let _ = write(stdout(), to_bytes("A"));
+        } else if self.value == 30 {
+            let _ = write(stdout(), to_bytes("B"));
+        } else if self.value == 40 {
+            let _ = write(stdout(), to_bytes("C"));
+        } else {
+            let _ = write(stdout(), to_bytes("D"));
+        }
+    }
+}
+
+#[inline(never)]
+fn guarded(int saved) -> int {
+    let guard = new Guard(saved);
+    let reason = park();
+    if saved != guard.value {
+        return 0;
+    }
+    return reason;
+}
+
+fn start(int value) -> int {
+    let args: Vec<int> = Vec::new();
+    args.push(value);
+    args.push(value + 1);
+    let id = spawn_owned(args);
+    // A failed allocation leaves the source intact for a retry.
+    if id == 0 {
+        if args[0] != value || args[1] != value + 1 {
+            exit(66);
+        }
+        return spawn_owned(args);
+    }
+    return id;
+}
+
+fn owner() {
+    first = start(20);
+    second = start(30);
+    third = start(40);
+    nested = start(50);
+    if first == 0 || second == 0 || third == 0 || nested == 0 {
+        exit(60);
+    }
+    let interrupted = match join(first) {
+        Joined::JoinError(e) => e,
+        default => 0,
+    };
+    if interrupted != CANCELLED {
+        exit(67);
+    }
+    let value = match join(first) {
+        Joined::Value(n) => n,
+        default => 0,
+    };
+    let error = match join(second) {
+        Joined::Failed(e) => e,
+        default => 0,
+    };
+    let duplicate = match join(first) {
+        Joined::JoinError(e) => e,
+        default => 0,
+    };
+    if value != 41 || error != CLOSED || duplicate != NO_CHILD {
+        exit(61);
+    }
+    let cancelled = match join(third) {
+        Joined::Failed(e) => e,
+        default => 0,
+    };
+    let drained = match join(nested) {
+        Joined::Value(n) => n,
+        default => 0,
+    };
+    if cancelled != CANCELLED || drained != 51 {
+        exit(68);
+    }
+    finished += 1;
+}
+
+#[inline(never)]
+fn child(Vec<int> args) {
+    let before = args[0];
+    if before == 30 {
+        let foreign = match join(first) {
+            Joined::JoinError(e) => e,
+            default => 0,
+        };
+        if foreign != NO_CHILD {
+            exit(70);
+        }
+    }
+    if before == 50 {
+        // Return with an unjoined child. The result must stay private
+        // until that child has resumed and dropped its guard.
+        leaf = start(60);
+        complete(Result::Ok(args[1]));
+        return;
+    }
+    let reason = guarded(before);
+    if args[0] != before || args[1] != before + 1 {
+        exit(62);
+    }
+    if reason == READY {
+        complete(Result::Ok(args[0] + args[1]));
+    } else {
+        complete(Result::Err(reason));
+    }
+}
+
+extern fn coil_task_entry() {
+    if current() == parent {
+        owner();
+    } else {
+        child(arguments());
+    }
+}
+
+fn main() {
+    parent = spawn();
+    if parent == 0 || drive() || wake(parent, ticket(parent)) {
+        exit(63);
+    }
+    let initial = ticket(parent);
+    if !cancel(parent, initial) || drive() || cancel(parent, initial) {
+        exit(69);
+    }
+    if !close_wait(second, ticket(second)) ||
+       !cancel(third, ticket(third)) ||
+       drive() ||
+       finished != 0 {
+        exit(64);
+    }
+    if !wake(first, ticket(first)) ||
+       drive() ||
+       finished != 0 ||
+       leaf == 0 ||
+       ticket(parent) == 0 ||
+       !cancel(leaf, ticket(leaf)) ||
+       !drive() ||
+       finished != 1 {
+        exit(65);
+    }
+    let _ = write(stdout(), to_bytes("joined!"));
+}

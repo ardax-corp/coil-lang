@@ -21,7 +21,12 @@ git -C ../strict-test apply "$PWD/machine/coil/scheduler/strict-reactor.patch"
 machine/coil/scheduler/smoke.sh ../strict-test/target/debug/coil
 ```
 
-The existing smoke control packages all four apps with `--runtime-free` and
+The same three patches and smoke command also passed against a temporary
+copy of #3488 at `140aeefa9b358d5f3b2898b8ba2b0e3d292b2582` on Linux.
+The compiler owner can repeat this using that revision in a separate
+checkout. No changes to the Spool branch are required for this check.
+
+The existing smoke control packages all five apps with `--runtime-free` and
 a missing `COIL_RT_LIB`. It checks link maps, symbols and dependencies,
 then runs each app in an empty environment. The plain app has no task
 entry or context provider. The task trace is `abrAB!`. A and B park in
@@ -53,7 +58,8 @@ coil test --root ../coil-stdlib/src --allow-net tests/host/io_park_policy.coil t
   context provider. Ordinary strict ownership lowering checks its body.
   Cranelift emits a C `void(void)` wrapper that discards the internal unit
   word. Every fresh stack starts there once. The application selects work
-  using `current()`. Main only runs on the driver. There are no captures.
+  using `current()` or the owned arguments. Main only runs on the driver.
+  The callback itself still takes no ABI arguments.
 * The existing `strict-roots.patch` exposes one cleanup-chain exchange in
   the strict C adapter. The packager enables it only for the typed task
   entry. Without the exchange, closing an older vector while a younger
@@ -68,8 +74,8 @@ coil test --root ../coil-stdlib/src --allow-net tests/host/io_park_policy.coil t
 * Coil calls `swapcontext` directly through Cranelift with two pointer-sized
   words and an `int32` result. The native provider isolates the platform
   layout of `ucontext_t`, the variadic `makecontext` call, guard mapping,
-  and storage attached to that context. Only Coil interprets the six
-  payload words. The native binding exposes the current stack to deep
+  and storage attached to that context. Only Coil interprets the fifteen
+  fixed words and optional variable-length argument buffer. The native binding exposes the current stack to deep
   calls and couples it to its cleanup state.
 
 ## Switch contract
@@ -89,6 +95,45 @@ coil test --root ../coil-stdlib/src --allow-net tests/host/io_park_policy.coil t
    invalid park or switch failure. Returning normally runs lexical drops
    and transfers control through `uc_link`. Only the driver can unmap a
    finished stack, after checking both saved chains are empty.
+
+## Owned child tasks
+
+A task can call `spawn_owned(Vec<int>)` to start a child. This private
+slice supports scalar vectors. A successful spawn moves ownership of a
+fresh snapshot into the child before enqueueing. The worker copies the
+words, so the source vector follows its normal Coil lifetime and can be
+dropped immediately. No caller view, borrowed pointer or cleanup chain
+is transferred. Zero means there was no active task or creation failed.
+The provider releases partial storage on failure. No ID is published
+and the caller can retry with the same vector.
+
+The typed entry can read `arguments()` into a task-local vector. The raw
+snapshot stays attached through parking, cancellation and close. The local
+vector is subject to the usual cleanup-root switch. A child stages one
+`complete(Result<int, int>)`. Returning from the entry runs lexical drops.
+The driver drains any unjoined children before publishing the result.
+This gives each task an implicit child scope. A parked descendant keeps
+the scope open until resumed, including by cancellation or close. There
+is no automatic cancellation or escape of borrowed parent data.
+
+Only the spawning task may `join(id)`. It parks on a live child and can
+collect an already finished child immediately. Manual wake cannot satisfy
+a join. An interrupted join reports `Joined::JoinError` and leaves the
+handle available to retry. The driver unmaps the finished child stack and
+frees argument storage before waking a waiting parent. The retired
+descriptor holds the outcome until consumed once or discarded during
+scope drain. `Joined::Value` and `Joined::Failed` represent the two child
+outcomes. Missing completion, foreign handles and duplicate joins produce
+`JoinError`. A second call to complete is a fatal contract violation.
+
+The join probe expects `BCADjoined!`. It interrupts and retries the parent
+join, rejects a sibling's join, closes B, cancels C, wakes A and cancels
+an unjoined grandchild D.
+Each letter is a guard drop. A nested result stays pending until D exits.
+A second build links test-only wrappers that fail the first child's stack
+map after both allocations, check rollback before retry and verify all
+fourteen provider allocations are released. Production apps and the
+ordinary join run have no wrappers.
 
 ## Single-worker reactor
 
@@ -140,12 +185,16 @@ imports poll for output. Neither baseline app imports pipe2.
 
 Use the existing loopback `tests/fetch.coil` at Spool 3b19c404 with its
 locked dependencies. The hosted result establishes expected behavior.
-Strict integration still needs nested scopes for the server and download
-tasks, a typed entry with owned captures (URL, bounds, path and meter),
-and a completion record that outlives the stack. A join must consume the
-typed result once, distinguish task failure from the inner download
-result and wake a parked parent by ticket. Scope exit must drain children
-before releasing captures. Socket adapters must retry nonblocking
+The private worker now has implicit descendant drain and a scalar result
+that outlives its stack. Strict integration still needs compiler lowering
+for task::scope, captured closures with managed URL, path and meter
+values, typed handles and a generic nested result. The pinned compiler
+rejects a nested Result return as an unsupported HeapRef. The private
+three-variant Joined enum preserves the distinction between a child
+error and a join error without changing compiler eligibility. No new
+compiler patch is required for this slice.
+
+Socket adapters must retry nonblocking
 accept, connect, read and write with the corresponding interest and
 check connect completion. Backoff can use the timer wait. No Spool
 dependency is added to the scheduler smoke script.

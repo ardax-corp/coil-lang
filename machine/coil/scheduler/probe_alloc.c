@@ -1,0 +1,58 @@
+// Test-only linker wrappers. Fail the first captured child's stack map,
+// after its descriptor and argument buffer have both been allocated.
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+
+extern int64_t __real_context_new(int64_t, int64_t);
+extern void *__real_calloc(size_t, size_t);
+extern void __real_free(void *);
+extern void *__real_mmap(void *, size_t, int, int, int, off_t);
+
+static int creating, inject, failed, allocations, releases;
+static void *live[16];
+
+int64_t __wrap_context_new(int64_t parent, int64_t count) {
+    creating = 1;
+    inject = count > 0 && !failed;
+    int64_t ctx = __real_context_new(parent, count);
+    if (inject && (ctx || !failed || releases != 2)) abort();
+    creating = inject = 0;
+    return ctx;
+}
+
+void *__wrap_calloc(size_t count, size_t size) {
+    void *p = __real_calloc(count, size);
+    if (creating && p) {
+        if (allocations >= 16) abort();
+        live[allocations++] = p;
+    }
+    return p;
+}
+
+void __wrap_free(void *p) {
+    if (p) {
+        for (int i = 0; i < allocations; i++) {
+            if (live[i] == p) {
+                live[i] = NULL;
+                releases++;
+                break;
+            }
+        }
+    }
+    __real_free(p);
+}
+
+void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+    if (inject) {
+        failed++;
+        return MAP_FAILED;
+    }
+    return __real_mmap(addr, len, prot, flags, fd, off);
+}
+
+__attribute__((destructor)) static void check(void) {
+    // Driver, parent, five captured children and one failed attempt.
+    if (failed != 1 || allocations != 14 || releases != allocations) abort();
+}
