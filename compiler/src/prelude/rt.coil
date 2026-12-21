@@ -43,6 +43,8 @@ extern "c" {
     fn coil_rt_udiv(int a, int b) -> int;
     fn coil_rt_urem(int a, int b) -> int;
     fn coil_rt_umulh(int a, int b) -> int;
+    fn coil_rt_fmod(int a, int b) -> int;
+    fn coil_rt_pow(int a, int b) -> int;
 }
 
 // The runtime's own state, a block the executable's entry owns
@@ -99,6 +101,26 @@ const LANE_SCRATCH = 8192;
 const RT_NUMS = 168;
 
 const NUM_SCRATCH = 4096;
+
+// Each class's copy-on-write and `drop` facts by type id
+// (`gc_register_finalizer`): a table of words, `pc | flags << 32`, and
+// its length.
+const RT_TYPES = 176;
+
+const RT_NTYPES = 184;
+
+// A type's word in the table: an identity (copy-on-write never copies
+// it), one that may close a cycle, and one whose `drop` may run early.
+const TYPE_IDENTITY = 4294967296;
+
+// `common::IDENTITY_TYPE_FLAG`, on a registered type id.
+const IDENTITY_TYPE_FLAG = 131072;
+
+// The objects a release left for their `drop` (as `RT_WORK`), run in
+// order once the release is done, and whether they are running.
+const RT_DUE = 192;
+
+const RT_DUE_BUSY = 216;
 
 const RT_UNITS = 256;
 
@@ -593,22 +615,29 @@ fn generic_class(int ctx, int n) -> int {
     return -1;
 }
 
-// Push object `o` on the release work list.
+// Push `o` on the list whose buffer, length and capacity are the words
+// at `list` in the runtime's state.
 #[no_alloc]
-fn work_push(int rt, int o) {
-    let top = load64(wrapping_add(rt, RT_WORK_LEN));
-    let cap = load64(wrapping_add(rt, RT_WORK_CAP));
+fn list_push(int list, int o) {
+    let top = load64(wrapping_add(list, 8));
+    let cap = load64(wrapping_add(list, 16));
     if top == cap {
         let grown = wrapping_mul(wrapping_add(cap, 32), 2);
-        let buf = realloc(load64(wrapping_add(rt, RT_WORK)), wrapping_mul(grown, 8));
+        let buf = realloc(load64(list), wrapping_mul(grown, 8));
         if buf == 0 {
             out_of_memory();
         }
-        store64(wrapping_add(rt, RT_WORK), buf);
-        store64(wrapping_add(rt, RT_WORK_CAP), grown);
+        store64(list, buf);
+        store64(wrapping_add(list, 16), grown);
     }
-    store64(wrapping_add(load64(wrapping_add(rt, RT_WORK)), wrapping_mul(top, 8)), o);
-    store64(wrapping_add(rt, RT_WORK_LEN), wrapping_add(top, 1));
+    store64(wrapping_add(load64(list), wrapping_mul(top, 8)), o);
+    store64(wrapping_add(list, 8), wrapping_add(top, 1));
+}
+
+// Push object `o` on the release work list.
+#[no_alloc]
+fn work_push(int rt, int o) {
+    list_push(wrapping_add(rt, RT_WORK), o);
 }
 
 // Word `w` of an object being freed loses its owner: an object whose last
@@ -631,9 +660,38 @@ fn drop_word(int ctx, int w) {
 }
 
 // The `n` words at `at` lose their owner, by their packed kinds `kinds`
-// (two bits a word): a scalar or a byte owns nothing.
+// (two bits a word): a scalar or a byte owns nothing. The work list then
+// frees them first to last.
 #[no_alloc]
 fn drop_words(int ctx, int at, int n, int kinds) {
+    let i = n;
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        let k = WORD_POINTER;
+        if i < 16 {
+            k = (kinds >> wrapping_mul(i, 2)) & 3;
+        }
+        if k != WORD_SCALAR && k != WORD_BYTE {
+            drop_word(ctx, load64(wrapping_add(at, wrapping_mul(i, 8))));
+        }
+    }
+}
+
+// An array's `n` elements at `at` lose their owner: the work list then
+// frees them last to first, as the runtime's release does.
+#[no_alloc]
+fn drop_elements(int ctx, int at, int n) {
+    let i = 0;
+    while i < n {
+        drop_word(ctx, load64(wrapping_add(at, wrapping_mul(i, 8))));
+        i = wrapping_add(i, 1);
+    }
+}
+
+// The `n` words at `at` gain an owner, by their packed kinds `kinds`, as
+// a new object takes them (`drop_words` is the other way).
+#[no_alloc]
+fn retain_words(int ctx, int at, int n, int kinds) {
     let i = 0;
     while i < n {
         let k = WORD_POINTER;
@@ -641,7 +699,7 @@ fn drop_words(int ctx, int at, int n, int kinds) {
             k = (kinds >> wrapping_mul(i, 2)) & 3;
         }
         if k != WORD_SCALAR && k != WORD_BYTE {
-            drop_word(ctx, load64(wrapping_add(at, wrapping_mul(i, 8))));
+            rc(ctx, load64(wrapping_add(at, wrapping_mul(i, 8))), 0);
         }
         i = wrapping_add(i, 1);
     }
@@ -652,6 +710,10 @@ fn drop_words(int ctx, int at, int n, int kinds) {
 #[no_alloc]
 fn free_one(int ctx, int o) {
     let kind = load8(o);
+    if kind == KIND_INSTANCE && owes_drop(ctx, o) {
+        list_push(wrapping_add(state(ctx), RT_DUE), o);
+        return;
+    }
     if kind == KIND_STRING {
         let tag = load8(wrapping_add(o, LAYOUT_STRING_TAG_AT));
         if tag == LAYOUT_STRING_OWNED_TAG {
@@ -694,13 +756,13 @@ fn free_one(int ctx, int o) {
             cap = load64(wrapping_add(o, LAYOUT_ARRAY_CAP_AT));
             let ek = load8(wrapping_add(o, LAYOUT_ARRAY_ELEM_KIND_AT));
             if ek != WORD_SCALAR && load8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT)) != 0 {
-                drop_words(ctx, ptr, load64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT)), -1 << 32);
+                drop_elements(ctx, ptr, load64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT)));
             }
         } else if tag == LAYOUT_ARRAY_LANES_TAG {
             ptr = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT));
             cap = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_CAP_AT));
             if load64(wrapping_add(o, LAYOUT_ARRAY_TAG_MASK_AT)) != 0 {
-                drop_words(ctx, ptr, load64(wrapping_add(o, LAYOUT_ARRAY_LANES_LEN_AT)), -1 << 32);
+                drop_elements(ctx, ptr, load64(wrapping_add(o, LAYOUT_ARRAY_LANES_LEN_AT)));
             }
         } else if tag == LAYOUT_ARRAY_BYTES_TAG {
             ptr = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT));
@@ -727,14 +789,21 @@ fn free_one(int ctx, int o) {
 #[no_alloc]
 fn release_object(int ctx, int o) {
     let rt = state(ctx);
+    // A `drop` this release runs may release more: that release takes
+    // only what it pushes.
+    let base = load64(wrapping_add(rt, RT_WORK_LEN));
     work_push(rt, o);
-    while load64(wrapping_add(rt, RT_WORK_LEN)) > 0 {
+    while load64(wrapping_add(rt, RT_WORK_LEN)) > base {
         let top = wrapping_sub(load64(wrapping_add(rt, RT_WORK_LEN)), 1);
         store64(wrapping_add(rt, RT_WORK_LEN), top);
         free_one(
             ctx,
             load64(wrapping_add(load64(wrapping_add(rt, RT_WORK)), wrapping_mul(top, 8))),
         );
+    }
+    if load64(wrapping_add(rt, RT_DUE_BUSY)) == 0 &&
+       load64(wrapping_add(rt, wrapping_add(RT_DUE, 8))) > 0 {
+        run_due(ctx);
     }
 }
 
@@ -769,10 +838,17 @@ fn collect(int ctx) {
     store64(wrapping_add(ctx, LAYOUT_CTX_GC_DUE), 0);
 }
 
-// `coil_native_free_early(ctx, word, deep)`: counts free what dies, and a
-// program on this runtime has no `drop` to run early.
+// `coil_native_free_early(ctx, word, deep)`: counts free what dies; a
+// scope's end runs the `drop`s its owner's last decrement will owe.
 #[no_alloc]
 fn free_early(int ctx, int word, int deep) -> int {
+    if load64(wrapping_add(state(ctx), RT_NTYPES)) == 0 {
+        return 0;
+    }
+    let o = object_of(ctx, word);
+    if o != 0 {
+        scope_drops(ctx, o);
+    }
     return 0;
 }
 
@@ -816,6 +892,9 @@ fn new_array(int ctx, int words, int n, int ek) -> int {
         }
         memcpy(ptr, words, wrapping_mul(n, 8));
         store8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT), 1);
+        if ek != WORD_SCALAR {
+            retain_words(ctx, ptr, n, -1 << 32);
+        }
     }
     store8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT), LAYOUT_ARRAY_WORDS_TAG);
     store64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT), ptr);
@@ -900,6 +979,7 @@ fn alloc(int ctx, int kind, int words, int n, int extra) -> int {
         let o = new_object(ctx, LAYOUT_ENUM_CLASS, KIND_ENUM);
         store32(wrapping_add(o, LAYOUT_ENUM_TAG_AT), tag);
         fill_store(o, words, n, (extra >> 32) & 4294967295, 0);
+        retain_words(ctx, store_at(o), n, (extra >> 32) & 4294967295);
         return o;
     }
     if kind == ALLOC_OBJECT {
@@ -937,6 +1017,7 @@ fn alloc(int ctx, int kind, int words, int n, int extra) -> int {
         store32(wrapping_add(o, FN_COUNT), count);
         store32(wrapping_add(o, FN_CAPTURES), wrapping_sub(count, filled));
         memcpy(wrapping_add(o, FN_WORDS), words, wrapping_mul(count, 8));
+        retain_words(ctx, wrapping_add(o, FN_WORDS), count, (mask >> 32) & 4294967295);
         if count == 0 {
             store32(wrapping_add(o, LAYOUT_HEADER_COUNT), LAYOUT_COUNT_IMMORTAL);
         }
@@ -2267,7 +2348,6 @@ fn new_string(int ctx, int src, int n) -> int {
     store64(wrapping_add(o, LAYOUT_STRING_OWNED_PTR_AT), ptr);
     store64(wrapping_add(o, LAYOUT_STRING_OWNED_LEN_AT), n);
     store64(wrapping_add(o, LAYOUT_STRING_OWNED_CAP_AT), n);
-    store64(wrapping_add(o, LAYOUT_STRING_ACCOUNTED_AT), n);
     return o;
 }
 
@@ -2673,7 +2753,6 @@ fn concat(int ctx, int a, int b) -> int {
     store64(wrapping_add(o, LAYOUT_STRING_OWNED_PTR_AT), ptr);
     store64(wrapping_add(o, LAYOUT_STRING_OWNED_LEN_AT), n);
     store64(wrapping_add(o, LAYOUT_STRING_OWNED_CAP_AT), n);
-    store64(wrapping_add(o, LAYOUT_STRING_ACCOUNTED_AT), n);
     return o;
 }
 
@@ -3073,6 +3152,579 @@ fn to_bytes(int ctx, int s) -> int {
     return o;
 }
 
+// ---------------------------------------------------------------------
+// Fields and copy-on-write (`machine::native`'s `SetField` and `Cow*`
+// helpers): a class instance or an array a value share marked is copied
+// before a write while another owner still names it.
+
+// Note what `gc_register_finalizer(type_id, pc)` says of a class: its
+// `drop` entry and its flags, by type id.
+#[no_alloc]
+fn register_type(int ctx, int word, int pc) -> int {
+    let rt = state(ctx);
+    let ty = word & 32767;
+    if ty == 0 {
+        return 0;
+    }
+    let n = load64(wrapping_add(rt, RT_NTYPES));
+    if ty >= n {
+        let grown = wrapping_add(ty, 64);
+        let table = realloc(load64(wrapping_add(rt, RT_TYPES)), wrapping_mul(grown, 8));
+        if table == 0 {
+            out_of_memory();
+        }
+        memset(wrapping_add(table, wrapping_mul(n, 8)), 0, wrapping_mul(wrapping_sub(grown, n), 8));
+        store64(wrapping_add(rt, RT_TYPES), table);
+        store64(wrapping_add(rt, RT_NTYPES), grown);
+    }
+    let flags = 0;
+    if word & IDENTITY_TYPE_FLAG != 0 {
+        flags = TYPE_IDENTITY;
+    }
+    store64(
+        wrapping_add(load64(wrapping_add(rt, RT_TYPES)), wrapping_mul(ty, 8)),
+        (pc & 4294967295) | flags,
+    );
+    return 0;
+}
+
+// Type `ty`'s word in the table (0: nothing registered).
+#[no_alloc]
+fn type_word(int ctx, int ty) -> int {
+    let rt = state(ctx);
+    if ty <= 0 || ty >= load64(wrapping_add(rt, RT_NTYPES)) {
+        return 0;
+    }
+    return load64(wrapping_add(load64(wrapping_add(rt, RT_TYPES)), wrapping_mul(ty, 8)));
+}
+
+// Whether copy-on-write leaves objects of type `ty` as they are: no type,
+// a `shared class` or a class with a `drop`.
+#[no_alloc]
+fn never_copied(int ctx, int ty) -> bool {
+    if ty == 0 {
+        return true;
+    }
+    let w = type_word(ctx, ty);
+    return w & TYPE_IDENTITY != 0 || w & 4294967295 != 0;
+}
+
+// The address of a product object's first stored word.
+#[no_alloc]
+fn store_at(int o) -> int {
+    if load8(wrapping_add(o, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
+        return wrapping_add(o, LAYOUT_STORE_SLOTS_AT);
+    }
+    return load64(wrapping_add(o, LAYOUT_STORE_SPILL_PTR_AT));
+}
+
+// A product object's stored word count.
+#[no_alloc]
+fn store_len(int o) -> int {
+    if load8(wrapping_add(o, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
+        return load8(wrapping_add(o, LAYOUT_STORE_LEN_AT));
+    }
+    return load64(wrapping_add(o, LAYOUT_STORE_SPILL_LEN_AT));
+}
+
+// A product object's packed word kinds.
+#[no_alloc]
+fn store_kinds(int o) -> int {
+    if load8(wrapping_add(o, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
+        return load32(wrapping_add(o, LAYOUT_STORE_KINDS_AT));
+    }
+    return load32(wrapping_add(o, LAYOUT_STORE_SPILL_KINDS_AT));
+}
+
+// The address of the words of object `o` that may name objects (an
+// instance's fields, a word or lane array's elements), and their count
+// in `*out`; 0 when it holds none.
+#[no_alloc]
+fn ref_words(int o, int out) -> int {
+    store64(out, 0);
+    let kind = load8(o);
+    if kind == KIND_INSTANCE || kind == KIND_ENUM {
+        store64(out, store_len(o));
+        return store_at(o);
+    }
+    if kind != KIND_ARRAY {
+        return 0;
+    }
+    let tag = load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT));
+    if tag == LAYOUT_ARRAY_WORDS_TAG {
+        if load8(wrapping_add(o, LAYOUT_ARRAY_ELEM_KIND_AT)) == WORD_SCALAR ||
+           load8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT)) == 0 {
+            return 0;
+        }
+        store64(out, load64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT)));
+        return load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT));
+    }
+    if tag == LAYOUT_ARRAY_LANES_TAG && load64(wrapping_add(o, LAYOUT_ARRAY_TAG_MASK_AT)) != 0 {
+        store64(out, load64(wrapping_add(o, LAYOUT_ARRAY_LANES_LEN_AT)));
+        return load64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT));
+    }
+    return 0;
+}
+
+// Whether word `i` of object `o`'s `ref_words` may name an object: an
+// instance's packed kinds say a scalar or a byte names none.
+#[no_alloc]
+fn may_name(int o, int i) -> bool {
+    let kind = load8(o);
+    if (kind != KIND_INSTANCE && kind != KIND_ENUM) || i >= 16 {
+        return true;
+    }
+    let k = (store_kinds(o) >> wrapping_mul(i, 2)) & 3;
+    return k != WORD_SCALAR && k != WORD_BYTE;
+}
+
+// A copy of the `n` bytes at `from` in a new C buffer (8, a dangling
+// non-null address, for none).
+#[no_alloc]
+fn copy_bytes(int from, int n) -> int {
+    if n <= 0 {
+        return 8;
+    }
+    let to = malloc(n);
+    if to == 0 {
+        out_of_memory();
+    }
+    memcpy(to, from, n);
+    return to;
+}
+
+// A shallow copy of array `o`: its own buffer, its fields as they were.
+#[no_alloc]
+fn copy_array(int ctx, int o) -> int {
+    let c = new_object(ctx, LAYOUT_INLINE_CLASSES, KIND_ARRAY);
+    memcpy(wrapping_add(c, 8), wrapping_add(o, 8), wrapping_sub(LAYOUT_ARRAY_SIZE, 8));
+    let tag = load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT));
+    let ptr_at = LAYOUT_ARRAY_PTR_AT;
+    let len_at = LAYOUT_ARRAY_LEN_AT;
+    let cap_at = LAYOUT_ARRAY_CAP_AT;
+    let unit = 8;
+    if tag == LAYOUT_ARRAY_BYTES_TAG {
+        ptr_at = LAYOUT_ARRAY_BYTES_PTR_AT;
+        len_at = LAYOUT_ARRAY_BYTES_LEN_AT;
+        cap_at = LAYOUT_ARRAY_BYTES_CAP_AT;
+        unit = 1;
+    } else if tag == LAYOUT_ARRAY_SINGLES_TAG {
+        ptr_at = LAYOUT_ARRAY_SINGLES_PTR_AT;
+        len_at = LAYOUT_ARRAY_SINGLES_LEN_AT;
+        cap_at = LAYOUT_ARRAY_SINGLES_CAP_AT;
+        unit = 4;
+    } else if tag == LAYOUT_ARRAY_LANES_TAG {
+        ptr_at = LAYOUT_ARRAY_LANES_PTR_AT;
+        len_at = LAYOUT_ARRAY_LANES_LEN_AT;
+        cap_at = LAYOUT_ARRAY_LANES_CAP_AT;
+    }
+    let n = load64(wrapping_add(o, len_at));
+    let bytes = wrapping_mul(n, unit);
+    store64(wrapping_add(c, ptr_at), copy_bytes(load64(wrapping_add(o, ptr_at)), bytes));
+    store64(wrapping_add(c, cap_at), n);
+    store64(wrapping_add(c, LAYOUT_ARRAY_ACCOUNTED_AT), bytes);
+    return c;
+}
+
+// A shallow copy of instance `o` (0 for a class copy-on-write never
+// copies).
+#[no_alloc]
+fn copy_instance(int ctx, int o) -> int {
+    let ty = load32(wrapping_add(o, LAYOUT_INSTANCE_TYPE_ID_AT));
+    if never_copied(ctx, ty) {
+        return 0;
+    }
+    let n = store_len(o);
+    let kinds = store_kinds(o);
+    let c = alloc(ctx, ALLOC_OBJECT, 0, n, ty | (kinds << 32));
+    memcpy(store_at(c), store_at(o), wrapping_mul(n, 8));
+    return c;
+}
+
+// A shallow copy of `o`, a class instance or an array, that both it and
+// the copy's children name: each child gains the copy as an owner and is
+// marked shared, or, pinned (a name writes it in place), is copied for
+// the copy in turn. 0 when `o` is not copied.
+#[no_alloc]
+fn cow_copy(int ctx, int o) -> int {
+    let c = 0;
+    if load8(o) == KIND_INSTANCE {
+        c = copy_instance(ctx, o);
+    } else if load8(o) == KIND_ARRAY {
+        c = copy_array(ctx, o);
+    }
+    if c == 0 {
+        return 0;
+    }
+    let count = stack_words(ctx);
+    let at = ref_words(c, count);
+    let n = load64(count);
+    free(count);
+    let i = 0;
+    while i < n {
+        let w = load64(wrapping_add(at, wrapping_mul(i, 8)));
+        let child = 0;
+        if may_name(c, i) {
+            child = object_of(ctx, w);
+        }
+        if child != 0 {
+            let k = load8(child);
+            let flags = load8(wrapping_add(child, LAYOUT_HEADER_FLAGS));
+            let copied = 0;
+            if (k == KIND_INSTANCE || k == KIND_ARRAY) && flags & LAYOUT_FLAG_PINNED != 0 {
+                copied = cow_copy(ctx, child);
+            }
+            if copied != 0 {
+                store64(wrapping_add(at, wrapping_mul(i, 8)), copied);
+                rc(ctx, copied, 0);
+            } else {
+                if k == KIND_INSTANCE || k == KIND_ARRAY {
+                    store8(wrapping_add(child, LAYOUT_HEADER_FLAGS), flags | LAYOUT_FLAG_SHARED);
+                }
+                rc(ctx, w, 0);
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    return c;
+}
+
+// `coil_native_cow(ctx, word, unique)`: a share of `word` (`unique` 0)
+// marks its object shared, or hands a pinned one's copy to the new name;
+// before a write (`unique` 1) a shared object another owner still names
+// is copied. Anything but a class instance or an array is left alone.
+#[no_alloc]
+fn cow(int ctx, int word, int unique) -> int {
+    let o = object_of(ctx, word);
+    if o == 0 {
+        return word;
+    }
+    let k = load8(o);
+    if k != KIND_INSTANCE && k != KIND_ARRAY {
+        return word;
+    }
+    let flags = load8(wrapping_add(o, LAYOUT_HEADER_FLAGS));
+    if unique == 0 {
+        if flags & LAYOUT_FLAG_PINNED != 0 {
+            let c = cow_copy(ctx, o);
+            if c != 0 {
+                return c;
+            }
+        }
+        store8(wrapping_add(o, LAYOUT_HEADER_FLAGS), flags | LAYOUT_FLAG_SHARED);
+        return word;
+    }
+    if flags & LAYOUT_FLAG_SHARED == 0 {
+        return word;
+    }
+    let count = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+    if count != LAYOUT_COUNT_IMMORTAL && count <= 1 {
+        return word;
+    }
+    let c = cow_copy(ctx, o);
+    if c == 0 {
+        return word;
+    }
+    return c;
+}
+
+// Call the `drop` instance `o`'s class owes it, unless it ran: 1 when
+// it ran now. The call holds an owner of `o` while it runs.
+#[no_alloc]
+fn call_drop(int ctx, int o) -> int {
+    let flags = load8(wrapping_add(o, LAYOUT_HEADER_FLAGS));
+    if flags & LAYOUT_FLAG_FINALIZED != 0 {
+        return 0;
+    }
+    let pc = type_word(ctx, load32(wrapping_add(o, LAYOUT_INSTANCE_TYPE_ID_AT))) & 4294967295;
+    if pc == 0 {
+        return 0;
+    }
+    let e = entry_of(ctx, pc);
+    if e == 0 {
+        return 0;
+    }
+    store8(wrapping_add(o, LAYOUT_HEADER_FLAGS), flags | LAYOUT_FLAG_FINALIZED);
+    let c = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+    store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_add(c, 1));
+    let words = stack_words(ctx);
+    store64(words, o);
+    let _ = coil_rt_call2(load64(wrapping_add(e, ENTRY_CODE)), ctx, words);
+    free(words);
+    store32(
+        wrapping_add(o, LAYOUT_HEADER_COUNT),
+        wrapping_sub(load32(wrapping_add(o, LAYOUT_HEADER_COUNT)), 1),
+    );
+    return 1;
+}
+
+// Whether instance `o` owes its class's `drop` (one that has not run).
+#[no_alloc]
+fn owes_drop(int ctx, int o) -> bool {
+    if load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_FINALIZED != 0 {
+        return false;
+    }
+    let pc = type_word(ctx, load32(wrapping_add(o, LAYOUT_INSTANCE_TYPE_ID_AT))) & 4294967295;
+    return pc != 0 && entry_of(ctx, pc) != 0;
+}
+
+// Run the `drop`s releases left, in the order they were left (those the
+// `drop`s leave join the end), then free each object no `drop` kept.
+#[no_alloc]
+fn run_due(int ctx) {
+    let rt = state(ctx);
+    let list = wrapping_add(rt, RT_DUE);
+    store64(wrapping_add(rt, RT_DUE_BUSY), 1);
+    let i = 0;
+    while i < load64(wrapping_add(list, 8)) {
+        let o = load64(wrapping_add(load64(list), wrapping_mul(i, 8)));
+        i = wrapping_add(i, 1);
+        store32(wrapping_add(o, LAYOUT_HEADER_COUNT), 0);
+        call_drop(ctx, o);
+        let c = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+        if c == 0 {
+            store32(wrapping_add(o, LAYOUT_HEADER_COUNT), 1);
+            release_object(ctx, o);
+        }
+    }
+    store64(wrapping_add(list, 8), 0);
+    store64(wrapping_add(rt, RT_DUE_BUSY), 0);
+}
+
+// The `drop`s a scope's end owes as it lets go of `o`: `o`'s when that
+// is its last owner, then those of each object only a doomed one owns,
+// parents first.
+#[no_alloc]
+fn scope_drops(int ctx, int o) -> int {
+    let c = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+    if c > 1 || c == LAYOUT_COUNT_IMMORTAL {
+        return 0;
+    }
+    let kind = load8(o);
+    if kind == KIND_INSTANCE {
+        call_drop(ctx, o);
+    }
+    let count = stack_words(ctx);
+    let at = ref_words(o, count);
+    let n = load64(count);
+    free(count);
+    let i = 0;
+    while i < n {
+        if may_name(o, i) {
+            let child = object_of(ctx, load64(wrapping_add(at, wrapping_mul(i, 8))));
+            if child != 0 && child != o {
+                scope_drops(ctx, child);
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    return 0;
+}
+
+// Slot `slot` of instance `o` takes `value`: the value gains the slot as
+// an owner and the word it held loses it.
+#[no_alloc]
+fn put_slot(int ctx, int o, int slot, int value) {
+    let at = wrapping_add(store_at(o), wrapping_mul(slot, 8));
+    let old = load64(at);
+    store64(at, value);
+    if may_name(o, slot) && object_of(ctx, old) != object_of(ctx, value) {
+        rc(ctx, value, 0);
+        rc(ctx, old, 1);
+    }
+}
+
+// `coil_native_rc_reuse(ctx, word, moved)` and `coil_native_rc_take`:
+// `word` loses an owner. The words of its payload that `moved` marks (bit
+// `i`: word `i`) were moved out by the body, so they gain the owner it
+// did not count. No slot is kept for the next allocation: 0.
+#[no_alloc]
+fn rc_reuse(int ctx, int word, int moved) -> int {
+    let o = object_of(ctx, word);
+    if o == 0 {
+        return 0;
+    }
+    let kind = load8(o);
+    if moved != 0 && (kind == KIND_ENUM || kind == KIND_INSTANCE) {
+        let at = store_at(o);
+        let n = store_len(o);
+        let i = 0;
+        while i < n && i < 32 {
+            if (moved >> i) & 1 != 0 && may_name(o, i) {
+                rc(ctx, load64(wrapping_add(at, wrapping_mul(i, 8))), 0);
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    rc(ctx, word, 1);
+    return 0;
+}
+
+// `coil_native_rc_take(ctx, word, moved)`: as `rc_reuse`.
+#[no_alloc]
+fn rc_take(int ctx, int word, int moved) -> int {
+    return rc_reuse(ctx, word, moved);
+}
+
+// `coil_native_offer_slot(ctx, slot)`: `rc_reuse` keeps no slot.
+#[no_alloc]
+fn offer_slot(int ctx, int slot) -> int {
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// Arithmetic native code leaves to a call.
+
+// `coil_native_fmod(a, b)`: `float %`, the C library's `fmod`.
+#[no_alloc]
+fn float_rem(int a, int b) -> int {
+    return coil_rt_fmod(a, b);
+}
+
+// `coil_native_powf(a, b)`: `float **`, the C library's `pow`.
+#[no_alloc]
+fn float_pow(int a, int b) -> int {
+    return coil_rt_pow(a, b);
+}
+
+// `coil_native_ipow(a, b, out)`: `int **` to `*out` by squaring, as
+// `common::int_arith::pow`; returns 0, or the trap of its failure (3: a
+// negative exponent, 1: overflow).
+#[no_alloc]
+fn int_pow(int a, int b, int out) -> int {
+    if b < 0 {
+        return 3;
+    }
+    if a == 0 {
+        if b == 0 {
+            store64(out, 1);
+        } else {
+            store64(out, 0);
+        }
+        return 0;
+    }
+    if a == 1 {
+        store64(out, 1);
+        return 0;
+    }
+    if a == -1 {
+        if b & 1 == 0 {
+            store64(out, 1);
+        } else {
+            store64(out, -1);
+        }
+        return 0;
+    }
+    if b > 4294967295 {
+        return 1;
+    }
+    if b == 0 {
+        store64(out, 1);
+        return 0;
+    }
+    let acc = 1;
+    let base = a;
+    let e = b;
+    while e > 1 {
+        if e & 1 != 0 {
+            if !mul_fits(acc, base) {
+                return 1;
+            }
+            acc = wrapping_mul(acc, base);
+        }
+        e = e >> 1;
+        if !mul_fits(base, base) {
+            return 1;
+        }
+        base = wrapping_mul(base, base);
+    }
+    if !mul_fits(acc, base) {
+        return 1;
+    }
+    store64(out, wrapping_mul(acc, base));
+    return 0;
+}
+
+// `coil_native_str_eq(ctx, a, b)`: two strings by their bytes.
+#[no_alloc]
+fn str_eq(int ctx, int a, int b) -> int {
+    if a == b {
+        return 1;
+    }
+    let x = object_of(ctx, a);
+    let y = object_of(ctx, b);
+    if x == 0 && a != 0 && a & 7 == 0 && load8(a) == KIND_STRING {
+        x = a;
+    }
+    if y == 0 && b != 0 && b & 7 == 0 && load8(b) == KIND_STRING {
+        y = b;
+    }
+    if x == 0 || y == 0 || load8(x) != KIND_STRING || load8(y) != KIND_STRING {
+        return bail(ctx);
+    }
+    let n = string_len(x);
+    if n != string_len(y) {
+        return 0;
+    }
+    let p = string_bytes(x);
+    let q = string_bytes(y);
+    let i = 0;
+    while i < n {
+        if load8(wrapping_add(p, i)) != load8(wrapping_add(q, i)) {
+            return 0;
+        }
+        i = wrapping_add(i, 1);
+    }
+    return 1;
+}
+
+// `coil_native_set_field(ctx, addr, index, value)`: `SetField` of slot
+// `index` of an instance; returns `value`.
+#[no_alloc]
+fn set_field(int ctx, int addr, int index, int value) -> int {
+    let o = object_of(ctx, addr);
+    if o == 0 || load8(o) != KIND_INSTANCE || index < 0 || index >= store_len(o) {
+        return bail(ctx);
+    }
+    put_slot(ctx, o, index, value);
+    return value;
+}
+
+// `coil_native_cow_field(ctx, obj, field)`: field `field` of instance
+// `obj` made unique in place; returns `obj`.
+#[no_alloc]
+fn cow_field(int ctx, int obj, int field) -> int {
+    let o = object_of(ctx, obj);
+    if o == 0 || load8(o) != KIND_INSTANCE || field < 0 || field >= store_len(o) {
+        return obj;
+    }
+    let v = load64(wrapping_add(store_at(o), wrapping_mul(field, 8)));
+    let c = cow(ctx, v, 1);
+    if c != v {
+        put_slot(ctx, o, field, c);
+    }
+    return obj;
+}
+
+// `coil_native_cow_index(ctx, addr, index)`: element `index` of array
+// `addr` made unique in place; returns the element after it.
+#[no_alloc]
+fn cow_index(int ctx, int addr, int index) -> int {
+    if addr == 0 || load8(addr) != KIND_ARRAY {
+        return bail(ctx);
+    }
+    if index < 0 || index >= len(addr) {
+        store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 5);
+        return bail(ctx);
+    }
+    let old = array_get(addr, index);
+    let c = cow(ctx, old, 1);
+    if c != old {
+        store_index(ctx, addr, index, c);
+    }
+    return c;
+}
+
 // `coil_native_host(ctx, id, how, args, n)`: host native `id` on the
 // `n` words at `args`. One this runtime does not have yet panics.
 #[no_alloc]
@@ -3125,6 +3777,17 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     }
     if id == 269 {
         return concat(ctx, a0, a1);
+    }
+    if id == 101 {
+        return register_type(ctx, a0, a1);
+    }
+    // `gc_collect()`: no cycle collector; the `drop`s releases left run.
+    if id == 100 {
+        if load64(wrapping_add(state(ctx), wrapping_add(RT_DUE, 8))) > 0 &&
+           load64(wrapping_add(state(ctx), RT_DUE_BUSY)) == 0 {
+            run_due(ctx);
+        }
+        return 0;
     }
     // `vec_with_capacity(n)`, `vec_reserve(v, extra)`.
     if id == 111 {

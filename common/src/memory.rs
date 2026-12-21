@@ -381,8 +381,14 @@ pub mod layout {
     pub const ENUM_TAG_AT: i64 = 122;
     pub const PRODUCT_TAG: i64 = 123;
     pub const INLINE_CLASSES: i64 = 124;
+    /// The header flag a value share sets (copy-on-write), and the flag of
+    /// an object a name writes in place (a share copies it instead).
+    pub const FLAG_SHARED: i64 = 125;
+    pub const FLAG_PINNED: i64 = 126;
+    /// The header flag of an object whose `drop` ran.
+    pub const FLAG_FINALIZED: i64 = 127;
     /// The number of entries.
-    pub const ENTRIES: i64 = 125;
+    pub const ENTRIES: i64 = 128;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -511,6 +517,9 @@ pub mod layout {
         "ENUM_TAG_AT",
         "PRODUCT_TAG",
         "INLINE_CLASSES",
+        "FLAG_SHARED",
+        "FLAG_PINNED",
+        "FLAG_FINALIZED",
     ];
 }
 
@@ -535,7 +544,7 @@ macro_rules! slab_entries {
 /// calls that it implements, and the body of the embedded `coil_rt` module
 /// that implements it. The body takes the call's context first, then the
 /// entry's own arguments.
-pub const RUNTIME_ENTRIES: [(&str, &str); 20] = [
+pub const RUNTIME_ENTRIES: [(&str, &str); 31] = [
     ("coil_native_unwind", "coil_rt::unwind"),
     ("coil_native_string", "coil_rt::string"),
     ("coil_native_alloc", "coil_rt::alloc"),
@@ -556,12 +565,23 @@ pub const RUNTIME_ENTRIES: [(&str, &str); 20] = [
     ("coil_native_stringify", "coil_rt::stringify"),
     ("coil_native_index", "coil_rt::index"),
     ("coil_native_store_index", "coil_rt::store_index"),
+    ("coil_native_set_field", "coil_rt::set_field"),
+    ("coil_native_cow", "coil_rt::cow"),
+    ("coil_native_cow_field", "coil_rt::cow_field"),
+    ("coil_native_cow_index", "coil_rt::cow_index"),
+    ("coil_native_rc_reuse", "coil_rt::rc_reuse"),
+    ("coil_native_rc_take", "coil_rt::rc_take"),
+    ("coil_native_offer_slot", "coil_rt::offer_slot"),
+    ("coil_native_fmod", "coil_rt::float_rem"),
+    ("coil_native_powf", "coil_rt::float_pow"),
+    ("coil_native_ipow", "coil_rt::int_pow"),
+    ("coil_native_str_eq", "coil_rt::str_eq"),
 ];
 
 /// The host natives the embedded `coil_rt` module's `host` implements
 /// (`coil_native_host` on the runtime written in Coil): a program that
 /// calls another through the dispatcher is refused before it links.
-pub const RUNTIME_HOST_NATIVES: [&str; 12] = [
+pub const RUNTIME_HOST_NATIVES: [&str; 14] = [
     "stdout",
     "stderr",
     "write",
@@ -574,6 +594,8 @@ pub const RUNTIME_HOST_NATIVES: [&str; 12] = [
     "string_byte_at",
     "vec_extend_range",
     "string_concat",
+    "gc_register_finalizer",
+    "gc_collect",
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated

@@ -5815,6 +5815,9 @@ fn rt_layout_value(which: i64) -> i64 {
         l::ENUM_TAG_AT => inline::product_slots().enum_tag_at as usize,
         l::PRODUCT_TAG => return i64::from(common::PRODUCT_TAG),
         l::INLINE_CLASSES => inline::inline_class_slots().len(),
+        l::FLAG_SHARED => return i64::from(FLAG_SHARED),
+        l::FLAG_PINNED => return i64::from(FLAG_PINNED),
+        l::FLAG_FINALIZED => return i64::from(FLAG_FINALIZED),
         _ => return -1,
     };
     x as i64

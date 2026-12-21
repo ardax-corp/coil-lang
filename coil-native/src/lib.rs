@@ -818,7 +818,7 @@ const RT_INDIRECT: &str = "coil_rt_call";
 /// integer operations its bodies may not spell, which could trap: each
 /// compiles to its instructions in place ([`Lower::rt_op`]). No such
 /// symbol is linked.
-const RT_OPS: [(&str, usize); 16] = [
+const RT_OPS: [(&str, usize); 18] = [
     // Integer division and the high word of a product, which the caller
     // keeps from trapping (a divisor that is not 0, no `MIN / -1`).
     ("coil_rt_sdiv", 2),
@@ -841,7 +841,20 @@ const RT_OPS: [(&str, usize); 16] = [
     // The double of a single's 32 bits, and a double's nearest single's.
     ("coil_rt_widen32", 1),
     ("coil_rt_narrow32", 1),
+    // The C library's `fmod` and `pow` of two doubles' bits, as Rust's
+    // `%` and `powf` are.
+    ("coil_rt_fmod", 2),
+    ("coil_rt_pow", 2),
 ];
+
+/// The C library function an [`RT_OPS`] entry calls on doubles, if any.
+fn rt_libm(symbol: &str) -> Option<&'static str> {
+    match symbol {
+        "coil_rt_fmod" => Some("fmod"),
+        "coil_rt_pow" => Some("pow"),
+        _ => None,
+    }
+}
 
 /// Whether `symbol` is one the runtime written in Coil declares for the
 /// backend to compile in place ([`RT_INDIRECT`], [`RT_OPS`]).
@@ -5488,6 +5501,15 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
                     if args.len() != 3 + n || sig.params.len() != n || !rt_c_word(sig.ret, &sig.symbol)? {
                         return Err(format!("`{}` takes {n} word(s) and returns a word", sig.symbol));
                     }
+                    if let Some(c) = rt_libm(&sig.symbol)
+                        && !c_calls.contains_key(c)
+                    {
+                        let mut d = module.make_signature();
+                        d.params.extend((0..n).map(|_| AbiParam::new(types::F64)));
+                        d.returns.push(AbiParam::new(types::F64));
+                        let callee = module.declare_function(c, Linkage::Import, &d).map_err(e)?;
+                        c_calls.insert(c.to_string(), (module.declare_func_in_func(callee, &mut ctx.func), true));
+                    }
                 }
                 MirInst::ExternCall { sig, args, .. } if !c_calls.contains_key(&sig.symbol) => {
                     let word = rt_c_word(sig.ret, &sig.symbol)?;
@@ -5519,17 +5541,34 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
             let params = lower.b.block_params(entry_block).to_vec();
             // An entry is called with the context as an argument; the
             // runtime's own functions name no context.
+            // A double the entry takes or returns is a word's bits in the
+            // body.
+            let params: Vec<_> = params
+                .into_iter()
+                .map(|p| match lower.b.func.dfg.value_type(p) {
+                    types::F64 => lower.b.ins().bitcast(types::I64, MemFlagsData::new(), p),
+                    _ => p,
+                })
+                .collect();
+            let float_ret = lower.b.func.signature.returns.first().is_some_and(|r| r.value_type == types::F64);
             lower.ctx = params.first().copied().unwrap_or_else(|| lower.b.ins().iconst(types::I64, 0));
             lower.pinned = false;
             let args: Vec<_> = params.iter().map(|&p| (p, None)).collect();
             match lower.emit_hook_body(&f.mir, ret, &args, None) {
+                Some(r) if ret && float_ret => {
+                    let r = lower.b.ins().bitcast(types::F64, MemFlagsData::new(), r);
+                    lower.b.ins().return_(&[r])
+                }
                 Some(r) if ret => lower.b.ins().return_(&[r]),
                 _ if ret => return Err(format!("runtime function `{}` returns no word", f.name)),
                 _ => lower.b.ins().return_(&[]),
             };
             // Nothing bails in the runtime: the bail block only returns.
             lower.b.switch_to_block(lower.bail);
-            if ret {
+            if ret && float_ret {
+                let zero = lower.b.ins().f64const(0.0);
+                lower.b.ins().return_(&[zero]);
+            } else if ret {
                 let zero = lower.b.ins().iconst(types::I64, 0);
                 lower.b.ins().return_(&[zero]);
             } else {
@@ -14373,6 +14412,13 @@ impl<'a> Lower<'a> {
         let t = MemFlagsData::new();
         let f = |this: &mut Self, x| this.b.ins().bitcast(types::F64, t, x);
         let w = |this: &mut Self, x| this.b.ins().bitcast(types::I64, t, x);
+        if let Some(c) = rt_libm(symbol) {
+            let (callee, _) = self.c_calls[c];
+            let xs: Vec<_> = a.iter().map(|&x| f(self, x)).collect();
+            let call = self.b.ins().call(callee, &xs);
+            let r = self.b.inst_results(call)[0];
+            return w(self, r);
+        }
         match symbol {
             "coil_rt_sdiv" => return self.b.ins().sdiv(a[0], a[1]),
             "coil_rt_srem" => return self.b.ins().srem(a[0], a[1]),
