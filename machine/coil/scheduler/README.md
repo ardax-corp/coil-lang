@@ -7,29 +7,28 @@ generator delegation, thread spawn or hosted task runtime is involved.
 
 ## Reproduce
 
-Main at 245fa67 lacks the strict package command. Apply the five integration
-patches to a detached checkout of the pinned strict compiler. From the
-scheduler checkout with a matching Rust toolchain on PATH, run
+Main lacks the strict package command. The strict compiler, including the
+scheduler seam (typed task entry, root exchange, reactor FFI widths and the
+opt-in scope pass in `compiler/src/typed_scopes.rs` with its
+`compiler/src/entry.coil.in` adapter), lives on the #3488 branch
+`codex/runtime-free-aot`. Build it in a separate checkout; this branch
+carries no compiler code or patches. From the scheduler checkout, with a
+matching Rust toolchain on PATH, run
 
 ```sh
-git fetch origin refs/pull/3488/head
-git worktree add --detach ../strict-test 140aeefa9b358d5f3b2898b8ba2b0e3d292b2582
-git -C ../strict-test apply "$PWD/machine/coil/scheduler/strict-roots.patch" \
-    "$PWD/machine/coil/scheduler/strict-entry.patch"
-git -C ../strict-test apply "$PWD/machine/coil/scheduler/strict-reactor.patch"
-git -C ../strict-test apply "$PWD/machine/coil/scheduler/strict-scopes.patch"
-git -C ../strict-test apply "$PWD/machine/coil/scheduler/strict-static-words.patch"
-cp machine/coil/scheduler/{typed_scopes.rs,entry.coil.in} ../strict-test/compiler/src/
+git fetch origin codex/runtime-free-aot
+git worktree add --detach ../strict-test origin/codex/runtime-free-aot
 (cd ../strict-test && cargo build --locked -p coil -p coil-rt)
 machine/coil/scheduler/smoke.sh ../strict-test/target/debug/coil
 machine/coil/scheduler/scope_parity.sh ../strict-test/target/debug \
-    --root "$PWD/../coil-stdlib/src" --json /tmp/scheduler-parity.json
+    --root "$PWD/../coil-stdlib/src" --require-strict --json /tmp/scheduler-parity.json
 ```
 
-The tested integration uses #3488 at the revision above. Its matching
+Until #3490 merges into `codex/runtime-free-aot`, check out its head
+(`claude/project-thread-sjjgbu`) instead. The compiler's matching
 libcoil.a supplies the hosted AOT negative controls. Strict builds point
-COIL_RT_LIB at a missing archive. All changes to the compiler checkout
-are temporary. No Spool source or default compiler changes are needed.
+COIL_RT_LIB at a missing archive. No Spool source or default compiler
+changes are needed.
 
 The existing smoke control packages eight apps with `--runtime-free` and
 a missing `COIL_RT_LIB`. It checks link maps, symbols and dependencies,
@@ -55,9 +54,9 @@ Run the hosted controls independently with the main toolkit.
 coil test --root ../coil-stdlib/src --allow-net tests/host/io_park_policy.coil tests/memory/rc_io_wait_owners.coil
 ```
 
-## Boundary for the strict compiler owner
+## Boundary with the strict compiler (#3488)
 
-* `strict-entry.patch` retains exports during strict MIR capture and checks
+* The typed entry seam retains exports during strict MIR capture and checks
   their capabilities from the same roots. The strict packager accepts one
   `extern fn coil_task_entry()` with no arguments or result for the Linux
   context provider. Ordinary strict ownership lowering checks its body.
@@ -65,17 +64,15 @@ coil test --root ../coil-stdlib/src --allow-net tests/host/io_park_policy.coil t
   word. Every fresh stack starts there once. The application selects work
   using `current()` or the owned arguments. Main only runs on the driver.
   The callback itself still takes no ABI arguments.
-* The existing `strict-roots.patch` exposes one cleanup-chain exchange in
+* The root seam exposes one cleanup-chain exchange in
   the strict C adapter. The packager enables it only for the typed task
   entry. Without the exchange, closing an older vector while a younger
-  owner is suspended aborts in `rf_close_view`. The original root patch
-  and typed entry patch are unchanged.
-* `strict-reactor.patch` extends strict native lowering for signed 32-bit
+  owner is suspended aborts in `rf_close_view`.
+* The reactor seam extends strict native lowering for signed 32-bit
   arguments and exclusive one-word FFI buffers. It follows the hosted
   integer conversion and supports a fresh buffer passed directly to the
-  call or through copy-on-write lowering. Apply this after the entry patch.
-  The patches are for review by the strict compiler owner. The default
-  compiler and hosted path on this branch are unchanged.
+  call or through copy-on-write lowering. The default compiler and hosted
+  path are unchanged.
 * Coil calls `swapcontext` directly through Cranelift with two pointer-sized
   words and an `int32` result. The native provider isolates the platform
   layout of `ucontext_t`, the variadic `makecontext` call, guard mapping,
@@ -193,8 +190,8 @@ strict packaging sets `COIL_EXPERIMENTAL_SCOPES=1`, always with
 `--no-build-cache`. Use a clean build until cache identity includes the
 experiment. The standalone source converter has been removed.
 
-`strict-scopes.patch` is the #3488 pipeline handoff. It discovers the
-entry adapter's imports and invokes `typed_scopes.rs` after expansion in
+The #3488 pipeline discovers the
+entry adapter's imports and invokes `compiler/src/typed_scopes.rs` after expansion in
 linear MIR capture mode. A cloned checker checks the original program.
 The pass identifies receivers, result shapes and captured locals in HIR,
 then moves original closure bodies by node identity. The generated adapter
@@ -285,14 +282,10 @@ The saved region boundary and current worker determine the real owner.
   the sender with Closed, drains in FIFO order and observes Closed on
   the empty ring.
 
-The new compiler handoff is `strict-static-words.patch`. In the pinned
-compiler, src/package_app/runtime_free.rs emits rf_get_word and rf_set_word
-as direct loads and stores or relaxed atomics. Marking just these helpers
-non-unwinding in cleanup.rs permits static queue access from an owning
-frame. Otherwise even a valid guarded channel wait fails the no-unwind
-check. Checked arithmetic is still excluded in such frames. The comparison
-uses explicit wrapping arithmetic over small constants. There is no new
-native provider or runtime_free.c edit.
+Static queue access from an owning frame relies on the strict compiler
+classifying `rf_get_word` and `rf_set_word` (direct loads and stores or
+relaxed atomics) as non-unwinding; #3488 does so without a separate change.
+Checked arithmetic is still excluded in such frames.
 
 ## Failure and descendant drain
 
