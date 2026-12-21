@@ -50,9 +50,14 @@ in-capacity pushes, indexed accesses and borrowed views. Changes to
 storage must preserve the layout fingerprint and refresh views across
 relocation.
 
-The archive host IDs remain stable. The compiler emits the ordinary
-array operations and the existing method calls. The adapters in
-`machine/src/vec_ops.rs` bridge heap handles, errors and Option layouts.
+The archive host IDs remain stable. New MIR lowers `pop` and `remove`
+to a checked choice of element, a typed read and a one-element drain.
+The compiler builds the caller's Option before the drain releases the
+array's owner. A scalar pair needs no enum allocation. A pointer may
+use a niche, and a boxed payload keeps the element's word kind for
+tracing. The old Option-returning host entries (115 and 117) in
+`machine/src/vec_ops.rs` serve archived MIR. Other host calls bridge
+heap handles, allocation accounting and errors to the linked core.
 `vector_method` handles signed method arguments before narrowing to the
 target width. Insertion permits the end index and removal there yields
 None. A range extension on the same object falls back to the scalar loop.

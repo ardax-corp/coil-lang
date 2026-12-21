@@ -262,9 +262,9 @@ move. A `HostInvoke` carries a layout for `Option` / `Result` results (`0` boxed
 `Result`, `3` two words), and natives build that layout once through
 `machine::host_enum`. A boxed layout's higher bits give the word kinds of the
 `Some` / `Ok` and `Err` payloads, from the call's type in a ground body
-(`common::host_layout_with_kinds`, read back with `host_enum::host_payload_kind`);
-`Vec::pop` / `remove`, one thunk for every `T`, take theirs from the array's
-element kind.
+(`common::host_layout_with_kinds`, read back with `host_enum::host_payload_kind`).
+Archived calls to `vec_pop` and `vec_remove` take their payload kinds from
+the array. New code constructs these results before draining the slot.
 
 A native with a plain function (`machine::native::direct_host_natives`, resolved at
 compile time since ids are frozen) is called straight from `coil_native_host`. One
@@ -454,8 +454,8 @@ produced" below, so a generator whose receive type is open is refused there (E01
 Insert and remove use the same [Coil storage operations](vector-runtime.md)
 on every engine. A single overlap-safe move shifts the suffix without a
 safepoint or temporary element owners. The host ABI preserves the insert
-panic and the caller's Option layout. Lane insert moves a whole group after
-push, and lane removal roots the result before draining the group.
+panic. Lane insert moves a whole group after push. The compiler builds
+the Option in its caller's layout and roots it before draining the group.
 
 ## Drops
 
