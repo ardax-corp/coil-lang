@@ -1,38 +1,82 @@
-// One Linux x86-64 pipe registration. Only the idle driver may poll.
-// The synchronous call borrows one local pollfd until it returns.
-use worker::{drive, idle, ticket, read_owner, read_fd, signal, READY, CLOSED, IO_ERROR};
+// Single-threaded Linux x86-64 driver. No task code runs between
+// gathering the poll set and committing the entire batch.
+use worker::{drive, idle, first_wait, context_read, NEXT, PARKED, ID, TICKET, ticket, owner, signal, suspend, READY, CLOSED, IO_ERROR};
 
 extern "context" {
     fn poll(Vec<uint64> fds, int count, int32 timeout_ms) -> int32;
+    fn clock_gettime(int32 clock, Vec<uint64> ts) -> int32;
     fn close(int32 fd) -> int32;
 }
 
 const POLLIN = 1;
 
+const POLLOUT = 4;
+
+const POLLERR = 8;
+
 const POLLHUP = 16;
 
 const POLLNVAL = 32;
 
-// Linux little-endian pollfd is { int fd, short events, short revents }.
-// The one-word cell is kept live across the native call only.
-fn poll_read(int fd, int timeout_ms) -> int {
-    let record: Vec<int> = [fd | (POLLIN << 32)];
-    let n = poll(record, 1, timeout_ms);
-    if n < 0 {
+fn now_ns() -> int {
+    let ts: Vec<int> = [0, 0];
+    if clock_gettime(1, ts) != 0 {
+        return -1;
+    }
+    return ts[0] * 1000000000 + ts[1];
+}
+
+fn retry_after(int ms) -> int {
+    if ms < 0 || ms > 2147483647 {
         return IO_ERROR;
     }
-    if n == 0 {
+    let now = now_ns();
+    if now <= 0 {
+        return IO_ERROR;
+    }
+    return suspend(0 - (now + ms * 1000000));
+}
+
+// Return a fresh owned vector for the synchronous native borrow.
+// Linux little-endian pollfd is { int fd, short events, short revents }.
+#[inline(never)]
+fn records() -> Vec<int> {
+    let rows: Vec<int> = Vec::new();
+    let node = first_wait();
+    while node != 0 {
+        let request = context_read(node, PARKED);
+        if request > 1 {
+            let interest = if (request & 1) == 0 {
+                POLLIN
+            } else {
+                POLLOUT
+            };
+            rows.push(((request - 2) >> 1) | (interest << 32));
+        }
+        node = context_read(node, NEXT);
+    }
+    return rows;
+}
+
+fn result(int row) -> int {
+    let events = row >> 48;
+    if events == 0 {
         return 0;
     }
-    let events = record[0] >> 48;
-    // A closed writer can still leave buffered bytes for the reader.
+    // Read buffered data even after hangup. A broken pipe can report
+    // POLLOUT together with POLLERR and must not invite a write.
     if (events & POLLIN) != 0 {
         return READY;
     }
     if (events & (POLLHUP | POLLNVAL)) != 0 {
         return CLOSED;
     }
-    // POLLERR and unexpected event masks cannot satisfy the read.
+    if (events & POLLERR) != 0 {
+        return IO_ERROR;
+    }
+    if (events & POLLOUT) != 0 {
+        return READY;
+    }
     return IO_ERROR;
 }
 
@@ -40,20 +84,71 @@ fn poll_once(int timeout_ms) -> bool {
     if !idle() || timeout_ms < 0 || timeout_ms > 2147483647 {
         return false;
     }
-    let id = read_owner();
-    if id == 0 {
+    let deadline = 0;
+    let node = first_wait();
+    while node != 0 {
+        let request = context_read(node, PARKED);
+        if request < 0 && (deadline == 0 || 0 - request < deadline) {
+            deadline = 0 - request;
+        }
+        node = context_read(node, NEXT);
+    }
+    let rows = records();
+    let count = rows.len();
+    if count == 0 && deadline == 0 {
         return false;
     }
-    let generation = ticket(id);
-    let reason = poll_read(read_fd(), timeout_ms);
-    if reason == 0 {
-        return false;
+    let budget = timeout_ms;
+    let now = 0;
+    if deadline != 0 {
+        now = now_ns();
+        if now < 0 || now >= deadline {
+            budget = 0;
+        } else {
+            let remaining = (deadline - now + 999999) / 1000000;
+            if remaining < budget {
+                budget = remaining;
+            }
+        }
     }
-    return signal(id, generation, reason);
+    let n = poll(rows, count, budget);
+    if deadline != 0 && now >= 0 {
+        now = now_ns();
+    }
+    // signal unlinks the node and overwrites NEXT. Save the successor
+    // first. The waiting list pins each (id, ticket) until this pass.
+    let index = 0;
+    let queued = false;
+    node = first_wait();
+    while node != 0 {
+        let next = context_read(node, NEXT);
+        let request = context_read(node, PARKED);
+        let reason = 0;
+        if request > 1 {
+            reason = if n < 0 {
+                IO_ERROR
+            } else {
+                result(rows[index])
+            };
+            index += 1;
+        }
+        if request < 0 {
+            if now < 0 || n < 0 {
+                reason = IO_ERROR;
+            } else if now >= 0 - request {
+                reason = READY;
+            }
+        }
+        if reason != 0 {
+            if signal(context_read(node, ID), context_read(node, TICKET), reason) {
+                queued = true;
+            }
+        }
+        node = next;
+    }
+    return queued;
 }
 
-// Drain runnable tasks, spend at most one poll budget, then drain the
-// resulting ready queue. A timeout leaves the wait armed.
 fn drive_io(int timeout_ms) -> bool {
     if drive() {
         return true;
@@ -64,16 +159,17 @@ fn drive_io(int timeout_ms) -> bool {
     return false;
 }
 
-// All local closes go through this path before the fd can be reused.
 fn close_fd(int fd) -> bool {
     if fd < 0 || fd > 2147483647 {
         return false;
     }
-    if read_fd() == fd {
-        let id = read_owner();
-        if !signal(id, ticket(id), CLOSED) {
-            return false;
-        }
+    let id = owner(2 + fd * 2);
+    if id != 0 && !signal(id, ticket(id), CLOSED) {
+        return false;
+    }
+    id = owner(3 + fd * 2);
+    if id != 0 && !signal(id, ticket(id), CLOSED) {
+        return false;
     }
     return close(fd) == 0;
 }

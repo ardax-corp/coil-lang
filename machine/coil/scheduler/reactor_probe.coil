@@ -1,5 +1,5 @@
 use env::exit;
-use worker::{spawn, current, drive, wait_readable, ticket, read_owner, cancel, wake, READY, CANCELLED, CLOSED, BUSY};
+use worker::{spawn, current, drive, wait_readable, ticket, owner, cancel, wake, READY, CANCELLED, CLOSED, BUSY};
 use reactor::{poll_once, drive_io, close_fd, close};
 use probe_pipe::{open_pipe, send_byte, check_byte};
 use io::{stdout, write};
@@ -90,7 +90,7 @@ fn consumer() {
 fn producer() {
     generation = ticket(waiter);
     if generation == 0 ||
-       read_owner() != waiter ||
+       owner(2 + input * 2) != waiter ||
        resumed != 0 ||
        wake(waiter, generation) ||
        poll_once(0) {
@@ -132,7 +132,7 @@ fn producer() {
         return;
     }
     if mode == CAPACITY {
-        if wait_readable(input) != BUSY || read_owner() != waiter {
+        if wait_readable(input) != BUSY || owner(2 + input * 2) != waiter {
             exit(28);
         }
     }
@@ -189,7 +189,7 @@ fn exercise(int scenario, int expected) {
     if !drive_io(10) ||
        resumed != 1 ||
        outcome != expected ||
-       read_owner() != 0 ||
+       owner(2 + input * 2) != 0 ||
        ticket(waiter) != 0 ||
        poll_once(0) ||
        !drive() {

@@ -21,15 +21,14 @@ static let tail: int = 0;
 
 static let waiting: int = 0;
 
-// The one read registration points into waiting. Clear it on every
-// winning event, before the context can run or its descriptor be reused.
-static let reader: int = 0;
+static let wait_tail: int = 0;
 
 static let next_id: int = 0;
 
 const PARENT = 4;
 
-// PARKED holds zero while running, one for a manual wait, or fd + 2.
+// Zero while running, one for manual waits, negative monotonic ns
+// for timers, otherwise 2 + fd * 2 + direction (read 0, write 1).
 const PARKED = 5;
 
 const ID = 0;
@@ -54,18 +53,19 @@ fn idle() -> bool {
     return context_self() == 0 && head == 0;
 }
 
-fn read_owner() -> int {
-    if reader == 0 {
-        return 0;
-    }
-    return context_read(reader, ID);
+fn first_wait() -> int {
+    return waiting;
 }
 
-fn read_fd() -> int {
-    if reader == 0 {
-        return -1;
+fn owner(int request) -> int {
+    let node = waiting;
+    while node != 0 {
+        if context_read(node, PARKED) == request {
+            return context_read(node, ID);
+        }
+        node = context_read(node, NEXT);
     }
-    return context_read(reader, PARKED) - 2;
+    return 0;
 }
 
 fn current() -> int {
@@ -132,8 +132,8 @@ fn signal(int id, int generation, int reason) -> bool {
             } else {
                 context_write(prev, NEXT, next);
             }
-            if node == reader {
-                reader = 0;
+            if node == wait_tail {
+                wait_tail = prev;
             }
             context_write(node, OUTCOME, reason);
             enqueue(node);
@@ -146,10 +146,17 @@ fn signal(int id, int generation, int reason) -> bool {
 }
 
 fn wake(int id, int generation) -> bool {
-    if id == read_owner() {
-        return false;
+    let node = waiting;
+    while node != 0 {
+        if context_read(node, ID) == id {
+            if context_read(node, PARKED) != 1 {
+                return false;
+            }
+            return signal(id, generation, READY);
+        }
+        node = context_read(node, NEXT);
     }
-    return signal(id, generation, READY);
+    return false;
 }
 
 fn cancel(int id, int generation) -> bool {
@@ -184,7 +191,14 @@ fn wait_readable(int fd) -> int {
     if fd < 0 || fd > 2147483647 {
         return IO_ERROR;
     }
-    return suspend(wrapping_add(fd, 2));
+    return suspend(wrapping_add(2, wrapping_add(fd, fd)));
+}
+
+fn wait_writable(int fd) -> int {
+    if fd < 0 || fd > 2147483647 {
+        return IO_ERROR;
+    }
+    return suspend(wrapping_add(3, wrapping_add(fd, fd)));
 }
 
 // A false result leaves parked stacks owned by this worker. Signal their
@@ -211,18 +225,20 @@ fn drive() -> bool {
         }
         let request = context_read(ctx, PARKED);
         if request != 0 {
-            if request > 1 && reader != 0 {
-                // No second registration. Resume this task on its own
+            if request > 1 && owner(request) != 0 {
+                // One waiter per fd and direction. Resume this task on its own
                 // stack so its caller can handle capacity and clean up.
                 context_write(ctx, OUTCOME, BUSY);
                 enqueue(ctx);
             } else {
                 context_write(ctx, TICKET, context_read(ctx, TICKET) + 1);
-                context_write(ctx, NEXT, waiting);
-                waiting = ctx;
-                if request > 1 {
-                    reader = ctx;
+                context_write(ctx, NEXT, 0);
+                if wait_tail == 0 {
+                    waiting = ctx;
+                } else {
+                    context_write(wait_tail, NEXT, ctx);
                 }
+                wait_tail = ctx;
             }
         } else {
             if context_free(ctx) != 0 {
