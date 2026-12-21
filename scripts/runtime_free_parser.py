@@ -55,6 +55,7 @@ def check_temporary(base, build, deps):
     src.write_bytes(Path("tests/runtime_free_parser/temporary.coil.in").read_bytes())
     (base / "reader.c").write_text(
         '#include <stdint.h>\n#include <string.h>\n'
+        'const char *snapshot(int64_t n) {static char buf[2];buf[0]=(char)(97+n);return buf;}\n'
         'const char *borrow(const char *p) {return p;}\n'
         'int64_t read_path(const char *p) {return strcmp(p, "log π.txt") ? -1 : 0;}\n')
     sp.run(["cc", "-c", "reader.c"], cwd=base, check=True)
@@ -110,6 +111,11 @@ fn main() {
         assert result.returncode and b"ExternCall to borrow" in result.stderr, result
         assert not rejected.exists()
     print("unique and watched native string aliases correctly rejected")
+    snapshot = base / "foreign_rows.coil"
+    snapshot.write_bytes(Path("tests/runtime_free_parser/foreign_rows.coil.in").read_bytes())
+    check_allocations(base, build, deps, snapshot, 13, extra=(
+        "--allow-dload", "reader", "--dload-trusted", "reader", "--link-static",
+        f"reader={base}/libreader.a"))
 
 
 def check_returned_values(base, build, deps):
@@ -148,6 +154,7 @@ def check_returned_values(base, build, deps):
         ("twotext", 6, ()),
         ("discard", 10, ()),
         ("unique", 39, ()),
+        ("relay", 5, ()),
         ("tuple", 12, ("--allow-read",)),
         ("empty", 0, ()),
         ("mount", 1, ()),

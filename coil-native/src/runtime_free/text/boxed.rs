@@ -152,6 +152,15 @@ fn projection(f: &MirFunc, b: &MirBlock, result: ValueId) -> Option<Projection> 
 }
 
 fn boxed(i: &[MirInst], tag: u32) -> Option<(ValueId, ValueId)> {
+    if tag == 0 {
+        return plain_box(i, tag);
+    }
+    check_box(i, tag, common::pack_word_kinds([common::WORD_POINTER]))
+}
+pub(super) fn plain_box(i: &[MirInst], tag: u32) -> Option<(ValueId, ValueId)> {
+    check_box(i, tag, 0)
+}
+fn check_box(i: &[MirInst], tag: u32, expected: common::PackedKinds) -> Option<(ValueId, ValueId)> {
     let [
         Alloc {
             dest: raw,
@@ -171,15 +180,7 @@ fn boxed(i: &[MirInst], tag: u32) -> Option<(ValueId, ValueId)> {
     let [payload] = elems.as_slice() else {
         return None;
     };
-    (*t == tag
-        && raw == object
-        && *kinds
-            == if tag == 0 {
-                0
-            } else {
-                common::pack_word_kinds([common::WORD_POINTER])
-            })
-    .then_some((*dest, *payload))
+    (*t == tag && raw == object && *kinds == expected).then_some((*dest, *payload))
 }
 
 // Read through straight-line blocks only, rejecting cycles and effects

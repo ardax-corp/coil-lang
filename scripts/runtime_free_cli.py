@@ -227,6 +227,26 @@ def main():
                     assert (result.returncode, result.stderr) == (-signal.SIGPIPE if restore else 1, b''), result
             print('Spool terminal output, retry and closed pipes matched')
 
+            # Exercise the stdlib Write dictionary and both write_all calls
+            # (the body and the separately allocated newline).
+            src.write_bytes(Path('tests/runtime_free_sync.coil.in').read_bytes())
+            subprocess.run([*cmd, '-o', normal], check=True,
+                           env=dict(os.environ, COIL_RT_LIB=str(build / 'libcoil.a')))
+            subprocess.run([*cmd, '--runtime-free', '-o', trial], check=True,
+                           env=dict(os.environ, COIL_RT_LIB=str(base / 'missing.a')))
+            audit(trial, threaded=False)
+            for app in (normal, trial):
+                for text in ('', 'π🍎', payload):
+                    assert run(app, [text]) == (0, b'', text.encode() + b'\n')
+                for restore in (False, True):
+                    reader, writer = os.pipe()
+                    os.close(reader)
+                    with os.fdopen(writer, 'wb') as output:
+                        result = subprocess.run([app, 'closed'], stderr=output, stdout=subprocess.PIPE,
+                                                restore_signals=restore, cwd=base, timeout=20, env={})
+                    assert (result.returncode, result.stdout) == (-signal.SIGPIPE if restore else 7, b''), result
+            print('Synchronous stream dictionary, short writes and closed pipes matched')
+
         # Exercise the pinned Spool parser, including the format expressions in
         # its real error arms. Keep the public package defaults as the oracle.
         src.write_bytes(Path('tests/runtime_free_parse.coil.in').read_bytes())

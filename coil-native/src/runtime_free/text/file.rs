@@ -12,6 +12,7 @@ impl Pool<'_> {
         if f.cleanup.is_some() || !f.ret_more_tys.is_empty() || f.entry.index() != 0 {
             return None;
         }
+        let stream = matches!(params.first(), Some(Kind::Output(..)));
         let reading = params == [Kind::Text];
         let owns = reading || params == [Kind::Text, Kind::Bytes];
         let result_slot = reading.then(|| {
@@ -139,9 +140,13 @@ impl Pool<'_> {
                         if fd.contains(value) && uses[dest.index()] == 0 => {}
                     Phi {
                         dest,
-                        ty: MirTy::HeapRef,
+                        ty: MirTy::HeapRef | MirTy::I64,
                         args,
-                    } if !owns => {
+                    } if !owns
+                        && args
+                            .iter()
+                            .any(|(_, v)| fd.contains(v) || bytes.contains(v)) =>
+                    {
                         let set = if args.iter().any(|(_, v)| fd.contains(v)) {
                             &mut fd
                         } else {
@@ -245,14 +250,27 @@ impl Pool<'_> {
                         args,
                         ..
                     } if host(i, "write_from")
-                        && params == [Kind::Writer, Kind::Bytes, Kind::Word]
-                        && *args == f.params[..3] =>
+                        && ((params == [Kind::Writer, Kind::Bytes, Kind::Word]
+                            && *args == f.params[..3])
+                            || (stream
+                                && args.len() == 3
+                                && fd.contains(&args[0])
+                                && bytes.contains(&args[1])
+                                && !fd.contains(&args[2])
+                                && !bytes.contains(&args[2]))) =>
                     {
                         out.push(direct(
                             *dest,
-                            "rf_file_write",
+                            if stream {
+                                "rf_write_from"
+                            } else {
+                                "rf_file_write"
+                            },
                             &[args[0], args[1], len, args[2]],
                         ));
+                        if stream {
+                            failures.insert(*dest);
+                        }
                         out.push(direct(*tag, "rf_write_failed", &[*dest]));
                     }
                     HostInvoke {
@@ -262,10 +280,22 @@ impl Pool<'_> {
                         args,
                         ..
                     } if host(i, "await_writable")
-                        && params == [Kind::Writer]
-                        && *args == f.params =>
+                        && (params == [Kind::Writer] || stream)
+                        && args.len() == 1
+                        && fd.contains(&args[0]) =>
                     {
-                        out.push(direct(*dest, "rf_file_wait", args));
+                        if stream {
+                            tags.insert(*dest);
+                        }
+                        out.push(direct(
+                            *dest,
+                            if stream {
+                                "rf_wait_output"
+                            } else {
+                                "rf_file_wait"
+                            },
+                            args,
+                        ));
                     }
                     HostInvoke {
                         dest,

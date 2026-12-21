@@ -1,0 +1,15 @@
+use env::{args, exit};
+use io::sync::eprintln;
+
+fn main() {
+    match args() {
+        Result::Ok(a) => {
+            if a.len() != 2 { exit(64); }
+            match eprintln(a[1]) {
+                Result::Ok(_) => exit(0),
+                Result::Err(_) => exit(7),
+            }
+        },
+        Result::Err(_) => exit(64),
+    }
+}

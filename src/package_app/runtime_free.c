@@ -159,13 +159,14 @@ int64_t rf_metadata_error(int64_t result) { return result < 0; }
 // Match stream_stdout and alloc_stream. A discarded write may be short.
 static int64_t write_stream(int stream,int64_t buf, int64_t n) {
     int fd = dup(stream);
-    if (fd < 0) return -1;
+    if (fd < 0) return -2;
     int flags = fcntl(fd, F_GETFL);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
         close(fd);
-        return -1;
+        return -2;
     }
     ssize_t written = write(fd, (const void *)(intptr_t)buf, (size_t)n);
+    if (written < 0) written = errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? -1 : -2;
     close(fd);
     return written;
 }
@@ -173,7 +174,7 @@ int64_t rf_write(int64_t buf,int64_t n) {
     return write_stream(STDOUT_FILENO,buf,n);
 }
 int64_t rf_write_from(int64_t stream,int64_t buf,int64_t n,int64_t off) {
-    if (off < 0 || off > n) return -1;
+    if (off < 0 || off > n) return -2;
     return write_stream((int)stream,(intptr_t)((char *)(intptr_t)buf+off),n-off);
 }
 int64_t rf_write_failed(int64_t result) { return result < 0; }

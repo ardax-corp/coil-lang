@@ -6,6 +6,7 @@ mod boxed;
 mod channel;
 mod child;
 mod file;
+mod output;
 mod managed;
 mod native_owner;
 mod read;
@@ -55,6 +56,7 @@ pub(super) enum Kind {
     Exclusive(u32),
     Presence,
     Stream,
+    Output(i64,Label,Label),
     Writer,
     Reader,
     ByteResult,
@@ -225,8 +227,8 @@ impl<'a> Pool<'a> {
         // pin indexed owners, copy kept strings, reject stores and aliases.
         if params.contains(&Kind::Vector) {
             let f = &bodies.iter().find(|b| b.entry == Some(target))?.mir;
-            if f.ret_ty == Some(MirTy::I64)
-                && f.ret_hi_ty == Some(MirTy::I64)
+            if matches!((f.ret_ty,f.ret_hi_ty),
+                (Some(MirTy::I64),Some(MirTy::I64)) | (Some(MirTy::Bool),None))
                 && reads_only(f, &params)
             {
                 for kind in &mut params {
@@ -338,7 +340,14 @@ impl<'a> Pool<'a> {
         }
         self.startup.registry.receiver(target, &mut f)?;
         let outer = std::mem::take(&mut self.owns);
-        let result = if params == [Kind::Reader] {
+        let result = if let [kind @ Kind::Output(..),Kind::Bytes]=params.as_slice(){
+            self.failure=format!("{}: unsupported stream interface",f.name);
+            if !self.sync_output || !self.checked_index{return None}
+            self.retry_output=true;
+            output::writer(&mut f,*kind,bodies)?;
+            self.file_body(&mut f,bodies,&params)?;
+            Kind::IoStatus
+        } else if params == [Kind::Reader] {
             self.failure = format!("{}: unsupported reader", f.name);
             read::lower(&mut f, bodies, &mut self.failure)?;
             Kind::ByteResult
@@ -451,6 +460,7 @@ impl<'a> Pool<'a> {
         label: Option<Label>,
     ) -> Option<Kind> {
         let helper = label.is_some();
+        let outputs=output::resolve(f)?;
         if f.cleanup.is_some()
             || f.params.len() != params.len()
             || (f.ret_hi_ty.is_some()
@@ -1330,6 +1340,7 @@ impl<'a> Pool<'a> {
         let mut process_returns = BTreeMap::new();
         let mut scalar_success = BTreeMap::new();
         let mut io_returns = BTreeMap::new();
+        let forwarded_io=output::forwarded(f);
         let mut owning_errors = false;
         let mut borrowed_errors = Vec::new();
         let mut borrowed_text = Vec::new();
@@ -4014,6 +4025,8 @@ impl<'a> Pool<'a> {
                                 watched_results.insert(*dest, slot);
                             }
                             borrowed.insert(*dest);
+                            // The watch owns a snapshot, never the native buffer.
+                            copyable_text.insert(*dest);
                             slices.insert(*dest);
                         } else {
                             out.push(ExternCall {
@@ -4737,6 +4750,17 @@ impl<'a> Pool<'a> {
                             || args.iter().any(|v| repeated_records.contains(v));
                         if short_loan && !kinds.iter().all(|kind| matches!(kind,Kind::Record(_)|Kind::Text|Kind::TextLen(_)|Kind::Word|Kind::Words)){return None;}
                         let borrows_records=kinds.iter().any(|k|matches!(k,Kind::RecordRows(_)) || matches!(k,Kind::Inline(s) if !s.is_variant()));
+                        let mut packed_output=None;
+                        if let Some(&kind)=outputs.get(dest) {
+                            if kinds==[Kind::Stream,Kind::Packed] {
+                                let ptr=fresh(&mut f.types);
+                                let len=fresh(&mut f.types);
+                                out.push(direct(ptr,"rf_items",&[args[1]]));
+                                out.push(direct(len,"rf_view_length",&[args[1]]));
+                                packed_output=Some((ptr,len));
+                            } else if kinds!=[Kind::Stream,Kind::Bytes]{return None}
+                            kinds=vec![kind,Kind::Bytes];
+                        }
                         let returned = self.function(*target, kinds, facts, bodies)?;
                         if borrows_records && !matches!(returned,Kind::IndependentRows|Kind::Word|Kind::Owned){return None;}
                         if short_loan && !matches!(returned,Kind::Word | Kind::Owned | Kind::TextResult){return None;}
@@ -4906,6 +4930,7 @@ impl<'a> Pool<'a> {
                                     io_returns.insert(*dest, hi);
                                 } else {
                                     // No host error payload crosses into general text code.
+                                    if let Some(tag)=forwarded_io.get(dest) && uses[dest.index()]==1{io_returns.insert(*dest,*tag);}
                                     let [
                                         Const {
                                             dest: zero,
@@ -4924,7 +4949,7 @@ impl<'a> Pool<'a> {
                                     };
                                     if *lhs != hi
                                         || rhs != zero
-                                        || uses[dest.index()] != 0
+                                        || uses[dest.index()] != usize::from(io_returns.contains_key(dest))
                                         || uses[hi.index()] != 1
                                         || !matches!(b.term,Some(Terminator::Br{cond,..}) if cond==*test)
                                     {
@@ -5115,7 +5140,7 @@ impl<'a> Pool<'a> {
                                 }
                                 if uses[dest.index()] == 2 && (returned!=Kind::VectorResult || view_projections.get(not_taken)==Some(dest)) {
                                     discard_errors.insert(*taken, *dest);
-                                } else if niche_result && matches!(returned,Kind::TextResult | Kind::ScalarTextResult | Kind::TwoTextResult)
+                                } else if niche_result && matches!(returned,Kind::VectorResult | Kind::TextResult | Kind::ScalarTextResult | Kind::TwoTextResult)
                                     && direct_returns.get(taken) == Some(dest) && taken.index() > bid {
                                     // The error arm of ? returns the tagged allocation intact.
                                     err_returns.insert(*dest);
@@ -5188,6 +5213,7 @@ impl<'a> Pool<'a> {
                                 // MIR passes a packed place directly when its
                                 // owner is unique. A preceding Cow already
                                 // detached any value copy from the source.
+                                if packed_output.is_some() && position == 1 {continue;}
                                 if self.row_writers.get(&target.0).is_some_and(|w|w.contains(&position))
                                     || unique.contains(a) || packed.contains(a) || scalars.contains(a) {
                                     let place = fresh(&mut f.types);
@@ -5199,7 +5225,10 @@ impl<'a> Pool<'a> {
                                     *a = place;
                                 }
                             }
-                            actual.extend(args.iter().filter_map(|v| bytes.get(v).copied()));
+                            if let Some((ptr,len))=packed_output {
+                                actual[1]=ptr;
+                                actual.push(len);
+                            }else{actual.extend(args.iter().filter_map(|v| bytes.get(v).copied()));}
                             if matches!(
                                 returned,
                                 Kind::Words | Kind::Packed | Kind::Vector
