@@ -133,17 +133,27 @@ of `examples/*.coil` that link with no Rust symbol.
 
 On Linux x86-64, `coil package --runtime coil` covers steps 0 to 6 and the
 task half of step 7: counts, copy on write, `drop`, strings, vectors, maps,
-file I/O, function values of every shape, generators, tasks (spawn, join,
+file I/O and the `fs` and `env` natives, contracts, function values of every shape, generators, tasks (spawn, join,
 cancel, timers, channels, I/O waits that park only their task), module values restored at startup and pending
 `defer`s after a panic. `tests/coil_runtime_cli.rs` holds the regression
 tests. A program that needs a helper or host native without a Coil body
 fails to package with the list.
 
+`common/src/memory.rs` lists what has a body: `RUNTIME_ENTRIES` the helpers,
+`RUNTIME_HOST_FAMILIES` the host natives. A family is one body that takes
+the native's id and arguments (`host_fs(ctx, id, how, args, n)`), and only
+the families a program calls are linked, so a program with no files carries
+no file code. `RUNTIME_TEXTS` holds the runtime's own messages, which
+`rt.coil` names as `MSG_<name>`.
+
+`scripts/coil_runtime_parity.py` packages programs both ways and compares
+stdout, stderr and the exit status; it counts the programs the Coil runtime
+refuses and what they need.
+
 Not there yet:
 
-- Threads and auto-par (`thread_*`), sockets, the `gc_*` handles and packed
-  float math fail to package. So does a program with contracts
-  (`contract_fail`).
+- Threads and auto-par (`thread_*`), sockets, processes, the terminal, the
+  `gc_*` handles and packed math fail to package.
 - **There is no cycle collector, and nothing refuses a program that can
   make cycles**: a cycle is never freed and its `drop`s never run
   (`tests/mem/cycle_roots.coil` shows it).
