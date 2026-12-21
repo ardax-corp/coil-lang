@@ -12,14 +12,75 @@ use mem::raw::layout;
 use mem::raw::load8;
 use mem::raw::load32;
 use mem::raw::load64;
+use mem::raw::store8;
 use mem::raw::store32;
 use mem::raw::store64;
+use mem::raw::fetch_add64;
 use prelude::num::{wrapping_add, wrapping_mul, wrapping_sub};
 
 extern "c" {
     fn write(int fd, int buf, int n) -> int;
     fn getenv(int name) -> int;
+    fn mmap(int addr, int len, int prot, int flags, int fd, int off) -> int;
+    fn malloc(int n) -> int;
+    fn calloc(int n, int size) -> int;
+    fn realloc(int p, int n) -> int;
+    fn free(int p);
+    fn memcpy(int to, int from, int n) -> int;
+    fn memset(int to, int c, int n) -> int;
+    fn abort();
 }
+
+// The runtime's own state, a block the executable's entry owns
+// (`ctx.rt`): the heap region's bounds and its next unused chunk, the
+// chunk table, the number of size classes, the release work list, the
+// program's arguments, the panic's message, the shared unit variants and
+// the slot size of each class.
+const RT_LO = 0;
+const RT_HI = 8;
+const RT_NEXT = 16;
+const RT_SIDE = 24;
+const RT_NCLASS = 32;
+const RT_WORK = 40;
+const RT_WORK_LEN = 48;
+const RT_WORK_CAP = 56;
+const RT_MESSAGE = 64;
+const RT_ARGC = 72;
+const RT_ARGV = 80;
+const RT_UNITS = 256;
+const RT_CLASSES = 2304;
+// A chunk, the unit the region hands to a size class, and the region.
+const CHUNK = 65536;
+const REGION = 68719476736;
+// Header kinds (`machine::memory::Object::kind`).
+const KIND_STRING = 1;
+const KIND_INSTANCE = 2;
+const KIND_ENUM = 3;
+const KIND_ARRAY = 6;
+const KIND_FN = 12;
+// Packed word kinds (`common::WORD_*`).
+const WORD_SCALAR = 1;
+const WORD_POINTER = 2;
+const WORD_BYTE = 3;
+// `coil_native_alloc` kinds (`common::native_alloc`).
+const ALLOC_ARRAY = 0;
+const ALLOC_ENUM = 2;
+const ALLOC_OBJECT = 3;
+const ALLOC_FN = 4;
+// The generic size classes after the inline shapes' classes: an array's
+// slot, then slots of 32 to 256 bytes.
+const GENERIC_SLOTS = 6;
+// A function value (`ALLOC_FN`), in this runtime's layout: its entry, its
+// arity and flags, its filled mask, its words' packed kinds and count,
+// then the words (the captures, then the filled parameters).
+const FN_ENTRY = 8;
+const FN_ARITY = 12;
+const FN_MASK = 16;
+const FN_KINDS = 24;
+const FN_COUNT = 28;
+const FN_CAPTURES = 32;
+const FN_WORDS = 40;
+
 
 // `coil_native_unwind(ctx, code, site)`: a panic unwinds through a native
 // frame. The first frame records the trap (`code`, unless the helper that
@@ -74,6 +135,19 @@ fn put(int text) {
             return;
         }
         at = wrapping_add(at, w);
+    }
+}
+
+// Standard error: the `n` bytes at `at`.
+#[no_alloc]
+fn put_bytes(int at, int n) {
+    let done = 0;
+    while done < n {
+        let w = write(2, wrapping_add(at, done), wrapping_sub(n, done));
+        if w <= 0 {
+            return;
+        }
+        done = wrapping_add(done, w);
     }
 }
 
@@ -147,6 +221,10 @@ fn report(int ctx, int table) -> int {
     if code < traps {
         put(load64(wrapping_add(table, wrapping_add(72, wrapping_mul(code, 8)))));
     }
+    let msg = load64(wrapping_add(state(ctx), RT_MESSAGE));
+    if msg != 0 && (code == 7 || code == 9) {
+        put_bytes(string_bytes(msg), string_len(msg));
+    }
     let i = 0;
     while i < n {
         let s = load32(wrapping_add(trace, wrapping_add(8, wrapping_mul(i, 4))));
@@ -188,4 +266,764 @@ fn report(int ctx, int table) -> int {
     }
     put_repeats(table, repeats);
     return 1;
+}
+
+// ---------------------------------------------------------------------
+// The heap (docs/internals/coil-runtime-aot.md, step 2). Objects keep the
+// Rust runtime's layouts, which native code reads in place. Every object
+// lives in one reserved region, carved into chunks of one size class
+// each; a class's nursery cursor (`ctx.alloc_bumps`) is the one native
+// code's inline allocation bumps, so both allocate from the same chunks.
+// The chunk table holds, per chunk, its slot size, its class and the
+// multiplier that divides an offset in it by the slot size.
+
+#[no_alloc]
+fn state(int ctx) -> int {
+    return load64(wrapping_add(ctx, LAYOUT_CTX_RT));
+}
+
+// `ceil(2**32 / d)` for a slot size `d` (16 to 65535), by long division:
+// runtime code has no division, which may trap.
+#[no_alloc]
+fn magic(int d) -> int {
+    let n = wrapping_add(4294967296, wrapping_sub(d, 1));
+    let q = 0;
+    let r = 0;
+    let bit = 33;
+    while bit >= 0 {
+        r = (r << 1) | ((n >> bit) & 1);
+        if r >= d {
+            r = wrapping_sub(r, d);
+            q = q | (1 << bit);
+        }
+        bit = wrapping_sub(bit, 1);
+    }
+    return q;
+}
+
+// Set the heap up: reserve the region and its chunk table, point the
+// strategy's heap at the region and open native code's inline paths.
+// `flags` are the platform's `mmap` flags for private, anonymous and
+// unreserved memory. 0 when the region cannot be reserved.
+#[no_alloc]
+fn init(int ctx, int argc, int argv, int flags) -> int {
+    let rt = state(ctx);
+    store64(wrapping_add(rt, RT_ARGC), argc);
+    store64(wrapping_add(rt, RT_ARGV), argv);
+    let lo = mmap(0, REGION, 3, flags, -1, 0);
+    if lo == -1 {
+        return 0;
+    }
+    let side = mmap(0, REGION >> 13, 3, flags, -1, 0);
+    if side == -1 {
+        return 0;
+    }
+    store64(wrapping_add(rt, RT_LO), lo);
+    store64(wrapping_add(rt, RT_HI), wrapping_add(lo, REGION));
+    store64(wrapping_add(rt, RT_NEXT), lo);
+    store64(wrapping_add(rt, RT_SIDE), side);
+    let h = load64(wrapping_add(ctx, LAYOUT_CTX_HEAP));
+    store64(wrapping_add(h, LAYOUT_HEAP_SLAB_LO), lo);
+    store64(wrapping_add(h, LAYOUT_HEAP_SLAB_HI), wrapping_add(lo, REGION));
+    store8(wrapping_add(h, LAYOUT_HEAP_FREE_GATE), 1);
+    let counts = load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_COUNTS));
+    store64(wrapping_add(counts, LAYOUT_COUNTS_GATE), 1);
+    return 1;
+}
+
+// Out of memory: the process cannot go on.
+#[no_alloc]
+fn out_of_memory() {
+    abort();
+}
+
+// A slot of size class `class`: the class's cursor, then its freed slots,
+// then a new chunk of the region. Its bytes are whatever they were.
+#[no_alloc]
+fn slot(int ctx, int class) -> int {
+    let rt = state(ctx);
+    let cursor = wrapping_add(
+        load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_BUMPS)),
+        wrapping_mul(class, LAYOUT_BUMP_BYTES),
+    );
+    let size = load32(wrapping_add(rt, wrapping_add(RT_CLASSES, wrapping_mul(class, 4))));
+    let at = load64(wrapping_add(cursor, LAYOUT_BUMP_NEXT));
+    if at != 0 && wrapping_add(at, size) <= load64(wrapping_add(cursor, LAYOUT_BUMP_END)) {
+        store64(wrapping_add(cursor, LAYOUT_BUMP_NEXT), wrapping_add(at, size));
+        return at;
+    }
+    let free = load64(wrapping_add(cursor, LAYOUT_BUMP_FREE));
+    if free != 0 {
+        store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), load64(wrapping_add(free, LAYOUT_BUMP_FREE_LINK)));
+        return free;
+    }
+    let chunk = load64(wrapping_add(rt, RT_NEXT));
+    if wrapping_add(chunk, CHUNK) > load64(wrapping_add(rt, RT_HI)) {
+        out_of_memory();
+        return 0;
+    }
+    store64(wrapping_add(rt, RT_NEXT), wrapping_add(chunk, CHUNK));
+    let m = magic(size);
+    let count = wrapping_mul(CHUNK, m) >> 32;
+    let index = wrapping_sub(chunk, load64(wrapping_add(rt, RT_LO))) >> 16;
+    store64(
+        wrapping_add(load64(wrapping_add(rt, RT_SIDE)), wrapping_mul(index, 8)),
+        size | (class << 16) | (m << 32),
+    );
+    store64(wrapping_add(cursor, LAYOUT_BUMP_NEXT), wrapping_add(chunk, size));
+    store64(wrapping_add(cursor, LAYOUT_BUMP_END), wrapping_add(chunk, wrapping_mul(count, size)));
+    return chunk;
+}
+
+// The chunk table's entry for the slot at `o` (0: none).
+#[no_alloc]
+fn chunk_entry(int rt, int o) -> int {
+    let index = wrapping_sub(o, load64(wrapping_add(rt, RT_LO))) >> 16;
+    return load64(wrapping_add(load64(wrapping_add(rt, RT_SIDE)), wrapping_mul(index, 8)));
+}
+
+// Give the slot of object `o` back to its class's freed slots.
+#[no_alloc]
+fn free_slot(int ctx, int o) {
+    let rt = state(ctx);
+    let class = (chunk_entry(rt, o) >> 16) & 255;
+    let cursor = wrapping_add(
+        load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_BUMPS)),
+        wrapping_mul(class, LAYOUT_BUMP_BYTES),
+    );
+    store64(o, 0);
+    store64(wrapping_add(o, LAYOUT_BUMP_FREE_LINK), load64(wrapping_add(cursor, LAYOUT_BUMP_FREE)));
+    store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), o);
+}
+
+// The object word `w` names, or 0: a tagged word, an address outside the
+// region, one that is not a slot's start, or a free slot names none.
+#[no_alloc]
+fn object_of(int ctx, int w) -> int {
+    if w & 6 != 0 {
+        return 0;
+    }
+    let o = w & -2;
+    let rt = state(ctx);
+    let lo = load64(wrapping_add(rt, RT_LO));
+    if o < lo || o >= load64(wrapping_add(rt, RT_NEXT)) {
+        return 0;
+    }
+    let e = chunk_entry(rt, o);
+    if e == 0 {
+        return 0;
+    }
+    let size = e & 65535;
+    let off = wrapping_sub(o, lo) & 65535;
+    let index = wrapping_mul(off, e >> 32) >> 32;
+    if wrapping_mul(index, size) != off {
+        return 0;
+    }
+    if load8(o) == 0 {
+        return 0;
+    }
+    return o;
+}
+
+// A new object of size class `class` with header kind `kind`, its slot's
+// `size` bytes zero but the header: born with no owner, young.
+#[no_alloc]
+fn new_object(int ctx, int class, int kind) -> int {
+    let o = slot(ctx, class);
+    let size = load32(wrapping_add(state(ctx), wrapping_add(RT_CLASSES, wrapping_mul(class, 4))));
+    memset(o, 0, size);
+    store8(o, kind);
+    store8(wrapping_add(o, 2), LAYOUT_GEN_YOUNG);
+    return o;
+}
+
+// The class of the generic slots that hold `n` bytes, or -1.
+#[no_alloc]
+fn generic_class(int ctx, int n) -> int {
+    let rt = state(ctx);
+    let c = wrapping_add(LAYOUT_INLINE_CLASSES, 1);
+    let end = wrapping_add(LAYOUT_INLINE_CLASSES, GENERIC_SLOTS);
+    while c < end {
+        if load32(wrapping_add(rt, wrapping_add(RT_CLASSES, wrapping_mul(c, 4)))) >= n {
+            return c;
+        }
+        c = wrapping_add(c, 1);
+    }
+    return -1;
+}
+
+// Push object `o` on the release work list.
+#[no_alloc]
+fn work_push(int rt, int o) {
+    let top = load64(wrapping_add(rt, RT_WORK_LEN));
+    let cap = load64(wrapping_add(rt, RT_WORK_CAP));
+    if top == cap {
+        let grown = wrapping_mul(wrapping_add(cap, 32), 2);
+        let buf = realloc(load64(wrapping_add(rt, RT_WORK)), wrapping_mul(grown, 8));
+        if buf == 0 {
+            out_of_memory();
+        }
+        store64(wrapping_add(rt, RT_WORK), buf);
+        store64(wrapping_add(rt, RT_WORK_CAP), grown);
+    }
+    store64(wrapping_add(load64(wrapping_add(rt, RT_WORK)), wrapping_mul(top, 8)), o);
+    store64(wrapping_add(rt, RT_WORK_LEN), wrapping_add(top, 1));
+}
+
+// Word `w` of an object being freed loses its owner: an object whose last
+// owner it was joins the work list.
+#[no_alloc]
+fn drop_word(int ctx, int w) {
+    let o = object_of(ctx, w);
+    if o == 0 {
+        return;
+    }
+    let c = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+    if c == LAYOUT_COUNT_IMMORTAL {
+        return;
+    }
+    if c > 1 {
+        store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_sub(c, 1));
+        return;
+    }
+    work_push(state(ctx), o);
+}
+
+// The `n` words at `at` lose their owner, by their packed kinds `kinds`
+// (two bits a word): a scalar or a byte owns nothing.
+#[no_alloc]
+fn drop_words(int ctx, int at, int n, int kinds) {
+    let i = 0;
+    while i < n {
+        let k = WORD_POINTER;
+        if i < 16 {
+            k = (kinds >> wrapping_mul(i, 2)) & 3;
+        }
+        if k != WORD_SCALAR && k != WORD_BYTE {
+            drop_word(ctx, load64(wrapping_add(at, wrapping_mul(i, 8))));
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// Free object `o`, whose last owner let go: what it owns loses an owner,
+// its buffers go back to the C library and its slot to its class.
+#[no_alloc]
+fn free_one(int ctx, int o) {
+    let kind = load8(o);
+    if kind == KIND_STRING {
+        let tag = load8(wrapping_add(o, LAYOUT_STRING_TAG_AT));
+        if tag == LAYOUT_STRING_OWNED_TAG {
+            if load64(wrapping_add(o, LAYOUT_STRING_OWNED_CAP_AT)) != 0 {
+                free(load64(wrapping_add(o, LAYOUT_STRING_OWNED_PTR_AT)));
+            }
+        } else if tag == LAYOUT_STRING_SHARED_TAG {
+            let buf = load64(wrapping_add(o, LAYOUT_STRING_BUF_AT));
+            if fetch_add64(wrapping_add(buf, LAYOUT_STRING_REFS_AT), -1) == 1 {
+                free(buf);
+            }
+        }
+    } else if kind == KIND_ENUM || kind == KIND_INSTANCE {
+        let tag = load8(wrapping_add(o, LAYOUT_STORE_TAG_AT));
+        if tag == LAYOUT_STORE_INLINE_TAG {
+            drop_words(
+                ctx,
+                wrapping_add(o, LAYOUT_STORE_SLOTS_AT),
+                load8(wrapping_add(o, LAYOUT_STORE_LEN_AT)),
+                load32(wrapping_add(o, LAYOUT_STORE_KINDS_AT)),
+            );
+        } else {
+            let ptr = load64(wrapping_add(o, LAYOUT_STORE_SPILL_PTR_AT));
+            drop_words(
+                ctx,
+                ptr,
+                load64(wrapping_add(o, LAYOUT_STORE_SPILL_LEN_AT)),
+                load32(wrapping_add(o, LAYOUT_STORE_SPILL_KINDS_AT)),
+            );
+            if load64(wrapping_add(o, LAYOUT_STORE_SPILL_CAP_AT)) != 0 {
+                free(ptr);
+            }
+        }
+    } else if kind == KIND_ARRAY {
+        let tag = load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT));
+        let ptr = 0;
+        let cap = 0;
+        if tag == LAYOUT_ARRAY_WORDS_TAG {
+            ptr = load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT));
+            cap = load64(wrapping_add(o, LAYOUT_ARRAY_CAP_AT));
+            let ek = load8(wrapping_add(o, LAYOUT_ARRAY_ELEM_KIND_AT));
+            if ek != WORD_SCALAR && load8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT)) != 0 {
+                drop_words(ctx, ptr, load64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT)), -1 << 32);
+            }
+        } else if tag == LAYOUT_ARRAY_LANES_TAG {
+            ptr = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT));
+            cap = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_CAP_AT));
+            if load64(wrapping_add(o, LAYOUT_ARRAY_TAG_MASK_AT)) != 0 {
+                drop_words(ctx, ptr, load64(wrapping_add(o, LAYOUT_ARRAY_LANES_LEN_AT)), -1 << 32);
+            }
+        } else if tag == LAYOUT_ARRAY_BYTES_TAG {
+            ptr = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT));
+            cap = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_CAP_AT));
+        } else {
+            ptr = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT));
+            cap = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_CAP_AT));
+        }
+        if cap != 0 {
+            free(ptr);
+        }
+    } else if kind == KIND_FN {
+        drop_words(ctx, wrapping_add(o, FN_WORDS), load32(wrapping_add(o, FN_COUNT)), load32(wrapping_add(o, FN_KINDS)));
+    }
+    free_slot(ctx, o);
+}
+
+// Object `o`'s last owner let go: free it and every object only it kept.
+#[no_alloc]
+fn release_object(int ctx, int o) {
+    let rt = state(ctx);
+    work_push(rt, o);
+    while load64(wrapping_add(rt, RT_WORK_LEN)) > 0 {
+        let top = wrapping_sub(load64(wrapping_add(rt, RT_WORK_LEN)), 1);
+        store64(wrapping_add(rt, RT_WORK_LEN), top);
+        free_one(ctx, load64(wrapping_add(load64(wrapping_add(rt, RT_WORK)), wrapping_mul(top, 8))));
+    }
+}
+
+// `coil_native_rc(ctx, word, how)`: `word` gains an owner (`how` 0) or
+// loses one (1; 3: the strategy found it the last owner of an object).
+#[no_alloc]
+fn rc(int ctx, int word, int how) -> int {
+    let o = object_of(ctx, word);
+    if o == 0 {
+        return 0;
+    }
+    let c = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+    if c == LAYOUT_COUNT_IMMORTAL {
+        return 0;
+    }
+    if how == 0 {
+        store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_add(c, 1));
+        return 0;
+    }
+    if c > 1 {
+        store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_sub(c, 1));
+        return 0;
+    }
+    release_object(ctx, o);
+    return 0;
+}
+
+// `coil_native_collect(ctx)`: nothing to collect without a cycle
+// collector; the poll's flag goes down.
+#[no_alloc]
+fn collect(int ctx) {
+    store64(wrapping_add(ctx, LAYOUT_CTX_GC_DUE), 0);
+}
+
+// `coil_native_free_early(ctx, word, deep)`: counts free what dies, and a
+// program on this runtime has no `drop` to run early.
+#[no_alloc]
+fn free_early(int ctx, int word, int deep) -> int {
+    return 0;
+}
+
+// Set the bail flag of a helper that cannot go on; 0 for its result.
+#[no_alloc]
+fn bail(int ctx) -> int {
+    store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 1);
+    return 0;
+}
+
+// A new array of the `n` words at `words`, of element kind `ek`: packed
+// bytes for `WORD_BYTE`, words otherwise.
+#[no_alloc]
+fn new_array(int ctx, int words, int n, int ek) -> int {
+    let o = new_object(ctx, LAYOUT_INLINE_CLASSES, KIND_ARRAY);
+    store8(wrapping_add(o, LAYOUT_ARRAY_STRIDE_AT), 1);
+    let ptr = 8;
+    if ek == WORD_BYTE {
+        if n > 0 {
+            ptr = malloc(n);
+            if ptr == 0 {
+                out_of_memory();
+            }
+            let i = 0;
+            while i < n {
+                store8(wrapping_add(ptr, i), load64(wrapping_add(words, wrapping_mul(i, 8))));
+                i = wrapping_add(i, 1);
+            }
+        }
+        store8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT), LAYOUT_ARRAY_BYTES_TAG);
+        store64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT), ptr);
+        store64(wrapping_add(o, LAYOUT_ARRAY_BYTES_LEN_AT), n);
+        store64(wrapping_add(o, LAYOUT_ARRAY_BYTES_CAP_AT), n);
+        store64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT), n);
+        return o;
+    }
+    if n > 0 {
+        ptr = malloc(wrapping_mul(n, 8));
+        if ptr == 0 {
+            out_of_memory();
+        }
+        memcpy(ptr, words, wrapping_mul(n, 8));
+        store8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT), 1);
+    }
+    store8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT), LAYOUT_ARRAY_WORDS_TAG);
+    store64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT), ptr);
+    store64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT), n);
+    store64(wrapping_add(o, LAYOUT_ARRAY_CAP_AT), n);
+    store64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(n, 8));
+    if ek == WORD_SCALAR || ek == WORD_POINTER {
+        store8(wrapping_add(o, LAYOUT_ARRAY_ELEM_KIND_AT), ek);
+    }
+    return o;
+}
+
+// The store of a product object `o` (an enum's payload, an instance's
+// fields): `n` words from `words` (zero when `words` is 0), packed kinds
+// `kinds`. Up to four inline; a wide instance's (`tail`) in its slot's
+// tail; more in a buffer.
+#[no_alloc]
+fn fill_store(int o, int words, int n, int kinds, int tail) {
+    let at = 0;
+    if n <= 4 {
+        store8(wrapping_add(o, LAYOUT_STORE_TAG_AT), LAYOUT_STORE_INLINE_TAG);
+        store8(wrapping_add(o, LAYOUT_STORE_LEN_AT), n);
+        store32(wrapping_add(o, LAYOUT_STORE_KINDS_AT), kinds);
+        at = wrapping_add(o, LAYOUT_STORE_SLOTS_AT);
+    } else {
+        at = tail;
+        let cap = 0;
+        if at == 0 {
+            at = malloc(wrapping_mul(n, 8));
+            if at == 0 {
+                out_of_memory();
+            }
+            cap = n;
+        }
+        store8(wrapping_add(o, LAYOUT_STORE_TAG_AT), LAYOUT_STORE_SPILL_TAG);
+        store64(wrapping_add(o, LAYOUT_STORE_SPILL_PTR_AT), at);
+        store64(wrapping_add(o, LAYOUT_STORE_SPILL_LEN_AT), n);
+        store64(wrapping_add(o, LAYOUT_STORE_SPILL_CAP_AT), cap);
+        store32(wrapping_add(o, LAYOUT_STORE_SPILL_KINDS_AT), kinds);
+    }
+    if words == 0 {
+        memset(at, 0, wrapping_mul(n, 8));
+    } else {
+        memcpy(at, words, wrapping_mul(n, 8));
+    }
+}
+
+// The shared variant of tag `tag` with no payload: one immortal object
+// per tag, made on first use (tags past the table each make their own).
+#[no_alloc]
+fn unit_enum(int ctx, int tag) -> int {
+    let rt = state(ctx);
+    let cell = 0;
+    if tag >= 0 && tag < 256 {
+        cell = wrapping_add(rt, wrapping_add(RT_UNITS, wrapping_mul(tag, 8)));
+        if load64(cell) != 0 {
+            return load64(cell);
+        }
+    }
+    let o = new_object(ctx, LAYOUT_ENUM_CLASS, KIND_ENUM);
+    store32(wrapping_add(o, LAYOUT_HEADER_COUNT), LAYOUT_COUNT_IMMORTAL);
+    store32(wrapping_add(o, LAYOUT_ENUM_TAG_AT), tag);
+    fill_store(o, 0, 0, 0, 0);
+    if cell != 0 {
+        store64(cell, o);
+    }
+    return o;
+}
+
+// `coil_native_alloc(ctx, kind, words, n, extra)`: a new object of `kind`
+// from the `n` words at `words` (`machine::native::coil_native_alloc`).
+#[no_alloc]
+fn alloc(int ctx, int kind, int words, int n, int extra) -> int {
+    if kind == ALLOC_ARRAY {
+        return new_array(ctx, words, n, extra & 7);
+    }
+    if kind == ALLOC_ENUM {
+        let tag = extra & 4294967295;
+        if n == 0 {
+            return unit_enum(ctx, tag);
+        }
+        let o = new_object(ctx, LAYOUT_ENUM_CLASS, KIND_ENUM);
+        store32(wrapping_add(o, LAYOUT_ENUM_TAG_AT), tag);
+        fill_store(o, words, n, (extra >> 32) & 4294967295, 0);
+        return o;
+    }
+    if kind == ALLOC_OBJECT {
+        let o = 0;
+        let tail = 0;
+        if n <= 4 {
+            o = new_object(ctx, LAYOUT_INSTANCE_CLASS, KIND_INSTANCE);
+        } else if n <= 8 {
+            o = new_object(ctx, LAYOUT_WIDE_CLASS, KIND_INSTANCE);
+            tail = wrapping_add(o, LAYOUT_WIDE_TAIL_AT);
+        } else {
+            o = new_object(ctx, LAYOUT_INSTANCE_CLASS, KIND_INSTANCE);
+        }
+        store32(wrapping_add(o, LAYOUT_INSTANCE_TYPE_ID_AT), extra & 4294967295);
+        fill_store(o, 0, n, (extra >> 32) & 4294967295, tail);
+        return o;
+    }
+    if kind == ALLOC_FN {
+        if n == 0 {
+            return bail(ctx);
+        }
+        let count = wrapping_sub(n, 1);
+        let class = generic_class(ctx, wrapping_add(FN_WORDS, wrapping_mul(count, 8)));
+        if class < 0 {
+            return bail(ctx);
+        }
+        let op = (extra >> 32) & 4294967295;
+        let filled = (op >> 8) & 255;
+        let mask = load64(wrapping_add(words, wrapping_mul(count, 8)));
+        let o = new_object(ctx, class, KIND_FN);
+        store32(wrapping_add(o, FN_ENTRY), extra & 4294967295);
+        store32(wrapping_add(o, FN_ARITY), (op >> 16) & 511);
+        store64(wrapping_add(o, FN_MASK), mask & 4294967295);
+        store32(wrapping_add(o, FN_KINDS), (mask >> 32) & 4294967295);
+        store32(wrapping_add(o, FN_COUNT), count);
+        store32(wrapping_add(o, FN_CAPTURES), wrapping_sub(count, filled));
+        memcpy(wrapping_add(o, FN_WORDS), words, wrapping_mul(count, 8));
+        if count == 0 {
+            store32(wrapping_add(o, LAYOUT_HEADER_COUNT), LAYOUT_COUNT_IMMORTAL);
+        }
+        return o;
+    }
+    return bail(ctx);
+}
+
+// A string object's byte length.
+#[no_alloc]
+fn string_len(int s) -> int {
+    let tag = load8(wrapping_add(s, LAYOUT_STRING_TAG_AT));
+    if tag == LAYOUT_STRING_INLINE_TAG {
+        return load8(wrapping_add(s, LAYOUT_STRING_INLINE_LEN_AT));
+    }
+    if tag == LAYOUT_STRING_OWNED_TAG {
+        return load64(wrapping_add(s, LAYOUT_STRING_OWNED_LEN_AT));
+    }
+    return load32(wrapping_add(s, LAYOUT_STRING_SHARED_LEN_AT));
+}
+
+// A string object's first byte's address.
+#[no_alloc]
+fn string_bytes(int s) -> int {
+    let tag = load8(wrapping_add(s, LAYOUT_STRING_TAG_AT));
+    if tag == LAYOUT_STRING_INLINE_TAG {
+        return wrapping_add(s, LAYOUT_STRING_INLINE_BYTES_AT);
+    }
+    if tag == LAYOUT_STRING_OWNED_TAG {
+        return load64(wrapping_add(s, LAYOUT_STRING_OWNED_PTR_AT));
+    }
+    return wrapping_add(
+        load64(wrapping_add(s, LAYOUT_STRING_BUF_AT)),
+        wrapping_add(LAYOUT_STRING_SHARED_BYTES_AT, load64(wrapping_add(s, LAYOUT_STRING_SHARED_START_AT))),
+    );
+}
+
+// `coil_native_len(addr)`: an array's, a tuple's or a string's length, an
+// instance's field count; 0 for anything else.
+#[no_alloc]
+fn len(int addr) -> int {
+    if addr == 0 {
+        return 0;
+    }
+    let kind = load8(addr);
+    if kind == KIND_ARRAY {
+        let tag = load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT));
+        if tag == LAYOUT_ARRAY_WORDS_TAG {
+            return load64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT));
+        }
+        if tag == LAYOUT_ARRAY_BYTES_TAG {
+            return load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_LEN_AT));
+        }
+        if tag == LAYOUT_ARRAY_SINGLES_TAG {
+            return load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_LEN_AT));
+        }
+        let k = load8(wrapping_add(addr, LAYOUT_ARRAY_STRIDE_AT));
+        let words = load64(wrapping_add(addr, LAYOUT_ARRAY_LANES_LEN_AT));
+        let n = 0;
+        while words >= k && k > 0 {
+            words = wrapping_sub(words, k);
+            n = wrapping_add(n, 1);
+        }
+        return n;
+    }
+    if kind == KIND_STRING {
+        return string_len(addr);
+    }
+    if kind == KIND_INSTANCE || (kind == KIND_ENUM && load32(wrapping_add(addr, LAYOUT_ENUM_TAG_AT)) == LAYOUT_PRODUCT_TAG) {
+        if load8(wrapping_add(addr, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
+            return load8(wrapping_add(addr, LAYOUT_STORE_LEN_AT));
+        }
+        return load64(wrapping_add(addr, LAYOUT_STORE_SPILL_LEN_AT));
+    }
+    return 0;
+}
+
+// `coil_native_view(addr, for_store, out)`: an array's storage in place,
+// `(pointer, length)` to `out`, and its state (`machine::VIEW_*`); 0 for
+// anything else.
+#[no_alloc]
+fn view(int addr, int for_store, int out) -> int {
+    if addr == 0 || load8(addr) != KIND_ARRAY {
+        return 0;
+    }
+    let tag = load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT));
+    if tag == LAYOUT_ARRAY_WORDS_TAG {
+        store64(out, load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)));
+        store64(wrapping_add(out, 8), load64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT)));
+        if for_store != 0 {
+            store8(wrapping_add(addr, LAYOUT_ARRAY_REFS_AT), 1);
+        }
+        return 1;
+    }
+    if tag == LAYOUT_ARRAY_BYTES_TAG {
+        store64(out, load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_PTR_AT)));
+        store64(wrapping_add(out, 8), load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_LEN_AT)));
+        return -2;
+    }
+    if tag == LAYOUT_ARRAY_SINGLES_TAG {
+        store64(out, load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_PTR_AT)));
+        store64(wrapping_add(out, 8), load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_LEN_AT)));
+        return -3;
+    }
+    return 0;
+}
+
+// `coil_native_str_view(addr, out)`: a string's bytes, `(pointer,
+// length)` to `out`; `(0, 0)` for anything else.
+#[no_alloc]
+fn str_view(int addr, int out) -> int {
+    if addr == 0 || load8(addr) != KIND_STRING {
+        store64(out, 0);
+        store64(wrapping_add(out, 8), 0);
+        return 0;
+    }
+    store64(out, string_bytes(addr));
+    store64(wrapping_add(out, 8), string_len(addr));
+    return 0;
+}
+
+// `coil_native_enum_tag(addr)`: an enum object's `tag | payload length <<
+// 32`, else `machine::native::NOT_AN_ENUM`.
+#[no_alloc]
+fn enum_tag(int addr) -> int {
+    if addr == 0 || load8(addr) != KIND_ENUM {
+        return -1;
+    }
+    let n = 0;
+    if load8(wrapping_add(addr, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
+        n = load8(wrapping_add(addr, LAYOUT_STORE_LEN_AT));
+    } else {
+        n = load64(wrapping_add(addr, LAYOUT_STORE_SPILL_LEN_AT));
+    }
+    return load32(wrapping_add(addr, LAYOUT_ENUM_TAG_AT)) | (n << 32);
+}
+
+// Move a byte array's storage to words, one word per byte.
+#[no_alloc]
+fn unpack_bytes(int addr) {
+    let bytes = load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_PTR_AT));
+    let n = load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_LEN_AT));
+    let bcap = load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_CAP_AT));
+    let cap = wrapping_add(n, 4);
+    let ptr = malloc(wrapping_mul(cap, 8));
+    if ptr == 0 {
+        out_of_memory();
+    }
+    let i = 0;
+    while i < n {
+        store64(wrapping_add(ptr, wrapping_mul(i, 8)), load8(wrapping_add(bytes, i)));
+        i = wrapping_add(i, 1);
+    }
+    if bcap != 0 {
+        free(bytes);
+    }
+    store8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT), LAYOUT_ARRAY_WORDS_TAG);
+    store64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT), ptr);
+    store64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT), n);
+    store64(wrapping_add(addr, LAYOUT_ARRAY_CAP_AT), cap);
+    store64(wrapping_add(addr, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(cap, 8));
+    store8(wrapping_add(addr, LAYOUT_ARRAY_ELEM_KIND_AT), WORD_SCALAR);
+}
+
+// `coil_native_array_push(ctx, addr, value)`: append `value` to array
+// `addr`; returns `addr`. Packed bytes take a byte; a word that is not one
+// moves them to words.
+#[no_alloc]
+fn push(int ctx, int addr, int value) -> int {
+    if addr == 0 || load8(addr) != KIND_ARRAY {
+        return bail(ctx);
+    }
+    let tag = load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT));
+    if tag == LAYOUT_ARRAY_BYTES_TAG && value >= 0 && value < 256 {
+        let used = load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_LEN_AT));
+        let cap = load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_CAP_AT));
+        if used == cap {
+            let grown = wrapping_add(wrapping_mul(cap, 2), 8);
+            let ptr = 0;
+            if cap == 0 {
+                ptr = malloc(grown);
+            } else {
+                ptr = realloc(load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_PTR_AT)), grown);
+            }
+            if ptr == 0 {
+                out_of_memory();
+            }
+            store64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_PTR_AT), ptr);
+            store64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_CAP_AT), grown);
+            store64(wrapping_add(addr, LAYOUT_ARRAY_ACCOUNTED_AT), grown);
+        }
+        store8(wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_PTR_AT)), used), value);
+        store64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_LEN_AT), wrapping_add(used, 1));
+        return addr;
+    }
+    if tag == LAYOUT_ARRAY_BYTES_TAG {
+        unpack_bytes(addr);
+        tag = LAYOUT_ARRAY_WORDS_TAG;
+    }
+    if tag != LAYOUT_ARRAY_WORDS_TAG {
+        return bail(ctx);
+    }
+    let used = load64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT));
+    let cap = load64(wrapping_add(addr, LAYOUT_ARRAY_CAP_AT));
+    if used == cap {
+        let grown = wrapping_add(wrapping_mul(cap, 2), 4);
+        let ptr = 0;
+        if cap == 0 {
+            ptr = malloc(wrapping_mul(grown, 8));
+        } else {
+            ptr = realloc(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(grown, 8));
+        }
+        if ptr == 0 {
+            out_of_memory();
+        }
+        store64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT), ptr);
+        store64(wrapping_add(addr, LAYOUT_ARRAY_CAP_AT), grown);
+        store64(wrapping_add(addr, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(grown, 8));
+    }
+    store64(wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(used, 8)), value);
+    store64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT), wrapping_add(used, 1));
+    store8(wrapping_add(addr, LAYOUT_ARRAY_REFS_AT), 1);
+    return addr;
+}
+
+// `coil_native_panic(ctx, msg, explicit)`: a panic with the message
+// string `msg`; its report prints it.
+#[no_alloc]
+fn panic(int ctx, int msg, int explicit) -> int {
+    if msg != 0 && load8(msg) == KIND_STRING {
+        let code = 7;
+        if explicit != 0 {
+            code = 9;
+        }
+        store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), code);
+        store64(wrapping_add(state(ctx), RT_MESSAGE), msg);
+    }
+    return bail(ctx);
 }

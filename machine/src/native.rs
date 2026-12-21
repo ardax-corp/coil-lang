@@ -130,6 +130,10 @@ pub struct NativeCtx {
     /// The process's hash seed (`crate::hash_seed::seed`), which inline
     /// `hash_combine` mixes with.
     pub hash_seed: u64,
+    /// The state of the runtime written in Coil
+    /// (docs/internals/coil-runtime-aot.md): its heap region, size classes
+    /// and tables. Null under this runtime.
+    pub rt: *mut u8,
 }
 
 /// Slots of [`NativeCtx::fn_cache`].
@@ -750,6 +754,7 @@ impl NativeCtx {
             fast_len: 0,
             fn_cache: [[0; 2]; FN_CACHE_SLOTS],
             hash_seed: crate::hash_seed::seed(),
+            rt: std::ptr::null_mut(),
         }
     }
 

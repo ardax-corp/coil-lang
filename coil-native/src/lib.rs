@@ -407,6 +407,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         let entry_of = |name: &str| bodies.iter().position(|b| b.name == name).and_then(|i| ids.entry.get(&i).copied());
         let start = entry_of(START_NAME);
         let report = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[0]).copied();
+        let init = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[1]).copied();
         let texts = match (&entry.report_debug, report) {
             (Some(debug), Some(_)) if entry.coil_runtime => Some(report_table(&mut module, &sites, debug)?),
             _ => None,
@@ -415,7 +416,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             true => Some((string_objects(&mut module, &entry.strings)?, entry.strings.len())),
             false => None,
         };
-        define_entry_points(&mut module, entry, body_ids, start, CoilMain { statics: static_slots(bodies), report, texts, strings })?;
+        define_entry_points(&mut module, entry, body_ids, start, CoilMain { statics: static_slots(bodies), report, init, texts, strings })?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
         pad_text(&mut product.object);
@@ -560,6 +561,8 @@ struct CoilMain {
     statics: usize,
     /// `coil_rt::report`, the panic report.
     report: Option<FuncId>,
+    /// `coil_rt::init`, the heap's setup.
+    init: Option<FuncId>,
     /// Its table of texts (`coil_rt::report`'s doc).
     texts: Option<cranelift_module::DataId>,
     /// The table of the program's string objects ([`string_objects`]) and
@@ -692,6 +695,17 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     trace[4..8].copy_from_slice(&COIL_RT_TRACE_SITES.to_le_bytes());
     let trace_data = zeroed(module, "coil_rt_trace", trace)?;
     let statics_data = zeroed(module, "coil_rt_statics", vec![0; 8 * statics.max(1)])?;
+    // The runtime's state (`compiler/src/prelude/rt.coil`, `RT_*`) with
+    // the slot size of each size class, the heap the strategy hooks read,
+    // its count block and the nursery cursors.
+    let mut rt = vec![0u8; COIL_RT_CLASSES + 4 * COIL_RT_MAX_CLASSES];
+    for (i, size) in coil_rt_class_slots().into_iter().enumerate() {
+        rt[COIL_RT_CLASSES + 4 * i..][..4].copy_from_slice(&size.to_le_bytes());
+    }
+    let rt_data = zeroed(module, "coil_rt_state", rt)?;
+    let heap_data = zeroed(module, "coil_rt_heap", vec![0; std::mem::size_of::<machine::Heap>()])?;
+    let counts_data = zeroed(module, "coil_rt_counts", vec![0; std::mem::size_of::<machine::HeapCounts>()])?;
+    let bumps_data = zeroed(module, "coil_rt_bumps", vec![0; COIL_RT_MAX_CLASSES * std::mem::size_of::<machine::Bump>()])?;
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
@@ -707,6 +721,15 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     let cg = module.declare_data_in_func(ctx_data, &mut ctx.func);
     let tg = module.declare_data_in_func(trace_data, &mut ctx.func);
     let sg = module.declare_data_in_func(statics_data, &mut ctx.func);
+    let init = coil.init.map(|f| module.declare_func_in_func(f, &mut ctx.func));
+    let blocks = [(rt_data, std::mem::offset_of!(NativeCtx, rt)), (heap_data, std::mem::offset_of!(NativeCtx, heap)), (counts_data, std::mem::offset_of!(NativeCtx, alloc_counts)), (bumps_data, std::mem::offset_of!(NativeCtx, alloc_bumps))]
+        .map(|(d, at)| (module.declare_data_in_func(d, &mut ctx.func), at));
+    let map_flags: i64 = match module.isa().triple().operating_system {
+        // Private, anonymous, no swap reserved.
+        target_lexicon::OperatingSystem::Linux => 0x4022,
+        target_lexicon::OperatingSystem::Darwin(_) | target_lexicon::OperatingSystem::MacOSX(_) => 0x1042,
+        _ => 0x22,
+    };
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
     let blk = b.create_block();
     b.append_block_params_for_function_params(blk);
@@ -724,6 +747,23 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
         b.ins().store(t, at, cx, std::mem::offset_of!(NativeCtx, string_cache) as i32);
         let n = b.ins().iconst(types::I64, len as i64);
         b.ins().store(t, n, cx, std::mem::offset_of!(NativeCtx, strings_len) as i32);
+    }
+    for (gv, at) in blocks {
+        let addr = b.ins().symbol_value(types::I64, gv);
+        b.ins().store(t, addr, cx, at as i32);
+    }
+    if let Some(init) = init {
+        let params = b.block_params(blk).to_vec();
+        let argc = b.ins().sextend(types::I64, params[0]);
+        let flags = b.ins().iconst(types::I64, map_flags);
+        let call = b.ins().call(init, &[cx, argc, params[1], flags]);
+        let ok = b.inst_results(call)[0];
+        let (go, fail) = (b.create_block(), b.create_block());
+        b.ins().brif(ok, go, &[], fail, &[]);
+        b.switch_to_block(fail);
+        let one = b.ins().iconst(types::I32, 1);
+        b.ins().return_(&[one]);
+        b.switch_to_block(go);
     }
     let sp = b.ins().get_stack_pointer(types::I64);
     let limit = b.ins().iadd_imm_s(sp, -COIL_RT_STACK);
@@ -748,6 +788,23 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     b.finalize(fcfg);
     module.define_function(main, &mut ctx).map_err(|e| format!("cranelift main: {e:?}"))?;
     Ok(())
+}
+
+/// Where the runtime written in Coil keeps its size classes' slot sizes
+/// in its state (`RT_CLASSES` in `compiler/src/prelude/rt.coil`), and how
+/// many there may be.
+const COIL_RT_CLASSES: usize = 2304;
+const COIL_RT_MAX_CLASSES: usize = 64;
+
+/// The slot size of each size class of the runtime written in Coil: the
+/// inline shapes' nursery classes, whose indexes native code bakes in,
+/// then an array's slot and the generic slots (`GENERIC_SLOTS` in
+/// `compiler/src/prelude/rt.coil`).
+fn coil_rt_class_slots() -> Vec<u32> {
+    let mut slots = machine::inline_class_slots();
+    let array = machine::layout_value(common::memory_layout::ARRAY_SIZE) as u32;
+    slots.extend([array.next_multiple_of(16), 32, 64, 96, 128, 256]);
+    slots
 }
 
 /// The static slots `bodies` read or write: one past the last.

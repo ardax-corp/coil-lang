@@ -331,8 +331,58 @@ pub mod layout {
     /// Byte offset in native code's context of its table of the program's
     /// string objects.
     pub const CTX_STRING_CACHE: i64 = 80;
+    /// The runtime written in Coil (docs/internals/coil-runtime-aot.md,
+    /// step 2): byte offsets in native code's context of its heap, count
+    /// block, nursery cursors, the Coil runtime's own state, the collection
+    /// flag and the second return word; then the object layouts its helpers
+    /// build and read (an array's storage, a string's content, an enum's
+    /// tag), and the number of nursery classes the inline shapes make.
+    pub const CTX_HEAP: i64 = 81;
+    pub const CTX_ALLOC_COUNTS: i64 = 82;
+    pub const CTX_ALLOC_BUMPS: i64 = 83;
+    pub const CTX_RT: i64 = 84;
+    pub const CTX_GC_DUE: i64 = 85;
+    pub const CTX_RET_HI: i64 = 86;
+    pub const GEN_YOUNG: i64 = 87;
+    pub const ARRAY_SIZE: i64 = 88;
+    pub const ARRAY_DATA_AT: i64 = 89;
+    pub const ARRAY_WORDS_TAG: i64 = 90;
+    pub const ARRAY_PTR_AT: i64 = 91;
+    pub const ARRAY_LEN_AT: i64 = 92;
+    pub const ARRAY_CAP_AT: i64 = 93;
+    pub const ARRAY_BYTES_TAG: i64 = 94;
+    pub const ARRAY_BYTES_PTR_AT: i64 = 95;
+    pub const ARRAY_BYTES_LEN_AT: i64 = 96;
+    pub const ARRAY_BYTES_CAP_AT: i64 = 97;
+    pub const ARRAY_SINGLES_TAG: i64 = 98;
+    pub const ARRAY_SINGLES_PTR_AT: i64 = 99;
+    pub const ARRAY_SINGLES_LEN_AT: i64 = 100;
+    pub const ARRAY_SINGLES_CAP_AT: i64 = 101;
+    pub const ARRAY_LANES_TAG: i64 = 102;
+    pub const ARRAY_LANES_PTR_AT: i64 = 103;
+    pub const ARRAY_LANES_LEN_AT: i64 = 104;
+    pub const ARRAY_LANES_CAP_AT: i64 = 105;
+    pub const ARRAY_REFS_AT: i64 = 106;
+    pub const ARRAY_ELEM_KIND_AT: i64 = 107;
+    pub const ARRAY_STRIDE_AT: i64 = 108;
+    pub const ARRAY_TAG_MASK_AT: i64 = 109;
+    pub const ARRAY_ACCOUNTED_AT: i64 = 110;
+    pub const STRING_HASH_AT: i64 = 111;
+    pub const STRING_INLINE_LEN_AT: i64 = 112;
+    pub const STRING_INLINE_BYTES_AT: i64 = 113;
+    pub const STRING_OWNED_TAG: i64 = 114;
+    pub const STRING_OWNED_PTR_AT: i64 = 115;
+    pub const STRING_OWNED_LEN_AT: i64 = 116;
+    pub const STRING_OWNED_CAP_AT: i64 = 117;
+    pub const STRING_SHARED_START_AT: i64 = 118;
+    pub const STRING_SHARED_LEN_AT: i64 = 119;
+    pub const STRING_SHARED_BYTES_AT: i64 = 120;
+    pub const STRING_INLINE_MAX: i64 = 121;
+    pub const ENUM_TAG_AT: i64 = 122;
+    pub const PRODUCT_TAG: i64 = 123;
+    pub const INLINE_CLASSES: i64 = 124;
     /// The number of entries.
-    pub const ENTRIES: i64 = 81;
+    pub const ENTRIES: i64 = 125;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -417,6 +467,50 @@ pub mod layout {
         "TRAP_HELPER",
         "NO_SITE",
         "CTX_STRING_CACHE",
+        "CTX_HEAP",
+        "CTX_ALLOC_COUNTS",
+        "CTX_ALLOC_BUMPS",
+        "CTX_RT",
+        "CTX_GC_DUE",
+        "CTX_RET_HI",
+        "GEN_YOUNG",
+        "ARRAY_SIZE",
+        "ARRAY_DATA_AT",
+        "ARRAY_WORDS_TAG",
+        "ARRAY_PTR_AT",
+        "ARRAY_LEN_AT",
+        "ARRAY_CAP_AT",
+        "ARRAY_BYTES_TAG",
+        "ARRAY_BYTES_PTR_AT",
+        "ARRAY_BYTES_LEN_AT",
+        "ARRAY_BYTES_CAP_AT",
+        "ARRAY_SINGLES_TAG",
+        "ARRAY_SINGLES_PTR_AT",
+        "ARRAY_SINGLES_LEN_AT",
+        "ARRAY_SINGLES_CAP_AT",
+        "ARRAY_LANES_TAG",
+        "ARRAY_LANES_PTR_AT",
+        "ARRAY_LANES_LEN_AT",
+        "ARRAY_LANES_CAP_AT",
+        "ARRAY_REFS_AT",
+        "ARRAY_ELEM_KIND_AT",
+        "ARRAY_STRIDE_AT",
+        "ARRAY_TAG_MASK_AT",
+        "ARRAY_ACCOUNTED_AT",
+        "STRING_HASH_AT",
+        "STRING_INLINE_LEN_AT",
+        "STRING_INLINE_BYTES_AT",
+        "STRING_OWNED_TAG",
+        "STRING_OWNED_PTR_AT",
+        "STRING_OWNED_LEN_AT",
+        "STRING_OWNED_CAP_AT",
+        "STRING_SHARED_START_AT",
+        "STRING_SHARED_LEN_AT",
+        "STRING_SHARED_BYTES_AT",
+        "STRING_INLINE_MAX",
+        "ENUM_TAG_AT",
+        "PRODUCT_TAG",
+        "INLINE_CLASSES",
     ];
 }
 
@@ -441,12 +535,25 @@ macro_rules! slab_entries {
 /// calls that it implements, and the body of the embedded `coil_rt` module
 /// that implements it. The body takes the call's context first, then the
 /// entry's own arguments.
-pub const RUNTIME_ENTRIES: [(&str, &str); 2] = [("coil_native_unwind", "coil_rt::unwind"), ("coil_native_string", "coil_rt::string")];
+pub const RUNTIME_ENTRIES: [(&str, &str); 12] = [
+    ("coil_native_unwind", "coil_rt::unwind"),
+    ("coil_native_string", "coil_rt::string"),
+    ("coil_native_alloc", "coil_rt::alloc"),
+    ("coil_native_rc", "coil_rt::rc"),
+    ("coil_native_collect", "coil_rt::collect"),
+    ("coil_native_free_early", "coil_rt::free_early"),
+    ("coil_native_len", "coil_rt::len"),
+    ("coil_native_view", "coil_rt::view"),
+    ("coil_native_str_view", "coil_rt::str_view"),
+    ("coil_native_enum_tag", "coil_rt::enum_tag"),
+    ("coil_native_array_push", "coil_rt::push"),
+    ("coil_native_panic", "coil_rt::panic"),
+];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated
 /// `main` calls (by entry) on the runtime written in Coil: the panic
-/// report.
-pub const RUNTIME_BODIES: [&str; 1] = ["coil_rt::report"];
+/// report and the heap's setup.
+pub const RUNTIME_BODIES: [&str; 2] = ["coil_rt::report", "coil_rt::init"];
 
 /// Whether `name` is a body of the embedded `coil_rt` module: native code
 /// compiles each as a plain C function of its own (an entry's under the
