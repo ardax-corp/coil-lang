@@ -1,0 +1,184 @@
+use env::exit;
+
+extern "context" {
+    fn context_bind(int ctx);
+    fn context_self() -> int;
+    fn context_new(int parent) -> int;
+    fn swapcontext(int from_ctx, int to_ctx) -> int32;
+    fn context_free(int ctx) -> int;
+    fn context_read(int ctx, int slot) -> int;
+    fn context_write(int ctx, int slot, int value);
+}
+
+// One OS thread. The active context, ready FIFO and wait list are
+// disjoint. List nodes are embedded in their task's context.
+static let root_ctx: int = 0;
+
+static let head: int = 0;
+
+static let tail: int = 0;
+
+static let waiting: int = 0;
+
+static let next_id: int = 0;
+
+const PARENT = 4;
+
+const PARKED = 5;
+
+const ID = 0;
+
+const NEXT = 1;
+
+const TICKET = 2;
+
+const OUTCOME = 3;
+
+const READY = 1;
+
+const CLOSED = 2;
+
+const CANCELLED = 3;
+
+fn current() -> int {
+    let ctx = context_self();
+    if ctx == 0 {
+        return 0;
+    }
+    return context_read(ctx, ID);
+}
+
+fn enqueue(int ctx) {
+    context_write(ctx, NEXT, 0);
+    if tail == 0 {
+        head = ctx;
+    } else {
+        context_write(tail, NEXT, ctx);
+    }
+    tail = ctx;
+}
+
+fn spawn() -> int {
+    if root_ctx == 0 {
+        root_ctx = context_new(0);
+        if root_ctx == 0 {
+            return 0;
+        }
+    }
+    let ctx = context_new(root_ctx);
+    if ctx == 0 {
+        if head == 0 && waiting == 0 && context_self() == 0 {
+            if context_free(root_ctx) != 0 {
+                exit(76);
+            }
+            root_ctx = 0;
+        }
+        return 0;
+    }
+    next_id += 1;
+    context_write(ctx, ID, next_id);
+    context_write(ctx, PARENT, root_ctx);
+    enqueue(ctx);
+    return next_id;
+}
+
+fn ticket(int id) -> int {
+    let node = waiting;
+    while node != 0 {
+        if context_read(node, ID) == id {
+            return context_read(node, TICKET);
+        }
+        node = context_read(node, NEXT);
+    }
+    return 0;
+}
+
+fn signal(int id, int generation, int reason) -> bool {
+    let node = waiting;
+    let prev = 0;
+    while node != 0 {
+        let next = context_read(node, NEXT);
+        if context_read(node, ID) == id && context_read(node, TICKET) == generation {
+            if prev == 0 {
+                waiting = next;
+            } else {
+                context_write(prev, NEXT, next);
+            }
+            context_write(node, OUTCOME, reason);
+            enqueue(node);
+            return true;
+        }
+        prev = node;
+        node = next;
+    }
+    return false;
+}
+
+fn wake(int id, int generation) -> bool {
+    return signal(id, generation, READY);
+}
+
+fn cancel(int id, int generation) -> bool {
+    return signal(id, generation, CANCELLED);
+}
+
+fn close_wait(int id, int generation) -> bool {
+    return signal(id, generation, CLOSED);
+}
+
+// Zero means no active task or a failed switch. A successful wait
+// returns READY, CLOSED or CANCELLED on this same stack.
+#[inline(never)]
+fn park() -> int {
+    let ctx = context_self();
+    if ctx == 0 {
+        return 0;
+    }
+    context_write(ctx, PARKED, 1);
+    if swapcontext(ctx, context_read(ctx, PARENT)) != 0 {
+        context_write(ctx, PARKED, 0);
+        return 0;
+    }
+    return context_read(ctx, OUTCOME);
+}
+
+// A false result leaves parked stacks owned by this worker. Signal their
+// current tickets and drive again. Always free from the caller stack.
+fn drive() -> bool {
+    if context_self() != 0 {
+        exit(72);
+    }
+    while head != 0 {
+        let ctx = head;
+        head = context_read(ctx, NEXT);
+        if head == 0 {
+            tail = 0;
+        }
+        context_bind(ctx);
+        context_write(ctx, PARKED, 0);
+        if swapcontext(root_ctx, ctx) != 0 {
+            context_bind(0);
+            exit(73);
+        }
+        context_bind(0);
+        if context_read(ctx, PARKED) != 0 {
+            context_write(ctx, TICKET, context_read(ctx, TICKET) + 1);
+            context_write(ctx, NEXT, waiting);
+            waiting = ctx;
+        } else {
+            if context_free(ctx) != 0 {
+                exit(74);
+            }
+        }
+    }
+    if waiting != 0 {
+        return false;
+    }
+    if root_ctx != 0 {
+        if context_free(root_ctx) != 0 {
+            exit(75);
+        }
+        root_ctx = 0;
+    }
+    return true;
+}
