@@ -22,6 +22,8 @@ extern "c" {
     fn memcpy(int to, int from, int n) -> int;
     fn memset(int to, int c, int n) -> int;
     fn abort();
+    fn coil_rt_call2(int f, int a, int b) -> int;
+    fn __errno_location() -> int;
 }
 
 // The runtime's own state, a block the executable's entry owns
@@ -50,6 +52,24 @@ const RT_MESSAGE = 64;
 const RT_ARGC = 72;
 
 const RT_ARGV = 80;
+
+const RT_ENTRIES = 88;
+
+const RT_NENTRIES = 96;
+
+const RT_BY_PC = 104;
+
+const RT_NPC = 112;
+
+const RT_PADS = 120;
+
+const RT_PADS_END = 128;
+
+const RT_STDOUT = 136;
+
+const RT_STDERR = 144;
+
+const RT_REPORT = 152;
 
 const RT_UNITS = 256;
 
@@ -90,6 +110,31 @@ const ALLOC_FN = 4;
 // The generic size classes after the inline shapes' classes: an array's
 // slot, then slots of 32 to 256 bytes.
 const GENERIC_SLOTS = 6;
+
+// An entry of the program's table (`machine::native::AotEntry`): its
+// entry id, arity, parameters read, result words, flags, twin and code.
+const ENTRY_BYTES = 24;
+
+const ENTRY_ARITY = 4;
+
+const ENTRY_READS = 6;
+
+const ENTRY_GENERATOR = 10;
+
+const ENTRY_CODE = 16;
+
+// The words `coil_native_fn_entry` writes at most
+// (`machine::native::FN_ENTRY_WORDS`).
+const FN_ENTRY_WORDS = 16;
+
+// Entry ids the table indexes; the runtime's reserved ones, far above,
+// are never a function value's.
+const MAX_INDEXED_PC = 16777216;
+
+// A stream object: its kind byte, then its file descriptor.
+const KIND_STREAM = 13;
+
+const STREAM_FD = 8;
 
 // A function value (`ALLOC_FN`), in this runtime's layout: its entry, its
 // arity and flags, its filled mask, its words' packed kinds and count,
@@ -356,6 +401,32 @@ fn init(int ctx, int argc, int argv, int flags) -> int {
     store8(wrapping_add(h, LAYOUT_HEAP_FREE_GATE), 1);
     let counts = load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_COUNTS));
     store64(wrapping_add(counts, LAYOUT_COUNTS_GATE), 1);
+    // The program's entries by entry id.
+    let entries = load64(wrapping_add(rt, RT_ENTRIES));
+    let n = load64(wrapping_add(rt, RT_NENTRIES));
+    let npc = 0;
+    let i = 0;
+    while i < n {
+        let pc = load32(wrapping_add(entries, wrapping_mul(i, ENTRY_BYTES)));
+        if pc >= npc && pc < MAX_INDEXED_PC {
+            npc = wrapping_add(pc, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    let by_pc = calloc(wrapping_add(npc, 1), 8);
+    if by_pc == 0 {
+        return 0;
+    }
+    i = 0;
+    while i < n {
+        let e = wrapping_add(entries, wrapping_mul(i, ENTRY_BYTES));
+        if load32(e) < MAX_INDEXED_PC {
+            store64(wrapping_add(by_pc, wrapping_mul(load32(e), 8)), e);
+        }
+        i = wrapping_add(i, 1);
+    }
+    store64(wrapping_add(rt, RT_BY_PC), by_pc);
+    store64(wrapping_add(rt, RT_NPC), npc);
     return 1;
 }
 
@@ -1070,6 +1141,404 @@ fn panic(int ctx, int msg, int explicit) -> int {
         }
         store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), code);
         store64(wrapping_add(state(ctx), RT_MESSAGE), msg);
+    }
+    return bail(ctx);
+}
+
+// ---------------------------------------------------------------------
+// Calls of function values (step 4 of the plan, brought forward for
+// `println`).
+
+// The table entry of entry id `pc`, or 0.
+#[no_alloc]
+fn entry_of(int ctx, int pc) -> int {
+    let rt = state(ctx);
+    if pc < 0 || pc >= load64(wrapping_add(rt, RT_NPC)) {
+        return 0;
+    }
+    return load64(wrapping_add(load64(wrapping_add(rt, RT_BY_PC)), wrapping_mul(pc, 8)));
+}
+
+// The body words of a call of `callee` on the `n` words at `args`, to
+// `out` (room for `FN_ENTRY_WORDS`): a code offset's are the arguments; a
+// function value's its captures, then its parameters, the filled ones
+// from the value and the rest from `args`. Returns the body's table
+// entry, or 0 when the call is not one this runtime makes (a rest
+// parameter, a generator, a wrong count of words).
+#[no_alloc]
+fn call_words(int ctx, int callee, int args, int n, int out) -> int {
+    let rt = state(ctx);
+    let e = 0;
+    let len = 0;
+    if callee >= 0 && callee < load64(wrapping_add(rt, RT_NPC)) {
+        if n > FN_ENTRY_WORDS {
+            return 0;
+        }
+        e = entry_of(ctx, callee);
+        memcpy(out, args, wrapping_mul(n, 8));
+        len = n;
+    } else {
+        let f = object_of(ctx, callee);
+        if f == 0 || load8(f) != KIND_FN {
+            return 0;
+        }
+        let arity = load32(wrapping_add(f, FN_ARITY));
+        if arity & 256 != 0 {
+            return 0;
+        }
+        let caps = load32(wrapping_add(f, FN_CAPTURES));
+        let mask = load64(wrapping_add(f, FN_MASK));
+        if wrapping_add(caps, arity) > FN_ENTRY_WORDS {
+            return 0;
+        }
+        memcpy(out, wrapping_add(f, FN_WORDS), wrapping_mul(caps, 8));
+        let filled = wrapping_add(f, wrapping_add(FN_WORDS, wrapping_mul(caps, 8)));
+        let given = 0;
+        let i = 0;
+        while i < arity {
+            let to = wrapping_add(out, wrapping_mul(wrapping_add(caps, i), 8));
+            if (mask >> i) & 1 != 0 {
+                store64(to, load64(filled));
+                filled = wrapping_add(filled, 8);
+            } else {
+                if given >= n {
+                    return 0;
+                }
+                store64(to, load64(wrapping_add(args, wrapping_mul(given, 8))));
+                given = wrapping_add(given, 1);
+            }
+            i = wrapping_add(i, 1);
+        }
+        if given != n {
+            return 0;
+        }
+        e = entry_of(ctx, load32(wrapping_add(f, FN_ENTRY)));
+        len = wrapping_add(caps, arity);
+    }
+    if e == 0 || load8(wrapping_add(e, ENTRY_GENERATOR)) != 0 {
+        return 0;
+    }
+    let arity = load32(wrapping_add(e, ENTRY_ARITY)) & 65535;
+    if len < (load32(wrapping_add(e, ENTRY_ARITY)) >> 16) || arity > FN_ENTRY_WORDS {
+        return 0;
+    }
+    // The words past `len` up to its arity are 0, as the runtime passes
+    // them.
+    while len < arity {
+        store64(wrapping_add(out, wrapping_mul(len, 8)), 0);
+        len = wrapping_add(len, 1);
+    }
+    return e;
+}
+
+// `coil_native_fn_entry(ctx, callee, args, n, out)`: the code native code
+// calls itself for `callee` on these words (written to `out`), or 0.
+#[no_alloc]
+fn fn_entry(int ctx, int callee, int args, int n, int out) -> int {
+    let rt = state(ctx);
+    if callee < 0 || callee >= load64(wrapping_add(rt, RT_NPC)) {
+        let f = object_of(ctx, callee);
+        if f == 0 || load8(f) != KIND_FN || load64(wrapping_add(f, FN_MASK)) != 0 {
+            return 0;
+        }
+    }
+    let e = call_words(ctx, callee, args, n, out);
+    if e == 0 {
+        return 0;
+    }
+    return load64(wrapping_add(e, ENTRY_CODE));
+}
+
+// `coil_native_call_value(ctx, callee, args, n, dicts)`: call `callee` on
+// the `n` words at `args`. A generic value's dictionaries are not this
+// runtime's yet: such a call panics.
+#[no_alloc]
+fn call_value(int ctx, int callee, int args, int n, int dicts) -> int {
+    if dicts != 0 {
+        return bail(ctx);
+    }
+    let words = stack_words(ctx);
+    let e = call_words(ctx, callee, args, n, words);
+    if e == 0 {
+        return bail(ctx);
+    }
+    let r = coil_rt_call2(load64(wrapping_add(e, ENTRY_CODE)), ctx, words);
+    free(words);
+    return r;
+}
+
+// A buffer of `FN_ENTRY_WORDS` words for a call's arguments: one per
+// nesting of calls, kept on a list in the C heap.
+#[no_alloc]
+fn stack_words(int ctx) -> int {
+    let w = malloc(wrapping_mul(FN_ENTRY_WORDS, 8));
+    if w == 0 {
+        out_of_memory();
+    }
+    return w;
+}
+
+// ---------------------------------------------------------------------
+// Cleanup on a panic: each frame a panic unwinds records its pad and a
+// copy of its homes (`coil_native_defer`); once the panic is reported the
+// pads run, innermost first, each on a fresh unwind.
+
+// `coil_native_defer(ctx, func, homes, n)`.
+#[no_alloc]
+fn defer(int ctx, int func, int homes, int n) {
+    if func == 0 || load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != LAYOUT_BAIL_PANIC {
+        return;
+    }
+    let rt = state(ctx);
+    let pad = malloc(wrapping_add(24, wrapping_mul(n, 8)));
+    if pad == 0 {
+        out_of_memory();
+    }
+    store64(pad, 0);
+    store64(wrapping_add(pad, 8), func);
+    store64(wrapping_add(pad, 16), n);
+    memcpy(wrapping_add(pad, 24), homes, wrapping_mul(n, 8));
+    let end = load64(wrapping_add(rt, RT_PADS_END));
+    if end == 0 {
+        store64(wrapping_add(rt, RT_PADS), pad);
+    } else {
+        store64(end, pad);
+    }
+    store64(wrapping_add(rt, RT_PADS_END), pad);
+}
+
+// The program's start returned with a panic: report it, then run the
+// pads it left, reporting a panic in one, and return the exit status.
+#[no_alloc]
+fn finish(int ctx, int table) -> int {
+    let rt = state(ctx);
+    report(ctx, table);
+    let trace = load64(wrapping_add(ctx, LAYOUT_CTX_TRACE));
+    while load64(wrapping_add(rt, RT_PADS)) != 0 {
+        let pad = load64(wrapping_add(rt, RT_PADS));
+        store64(wrapping_add(rt, RT_PADS), load64(pad));
+        if load64(pad) == 0 {
+            store64(wrapping_add(rt, RT_PADS_END), 0);
+        }
+        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
+        store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
+        store64(wrapping_add(rt, RT_MESSAGE), 0);
+        store32(trace, 0);
+        let _ = coil_rt_call2(load64(wrapping_add(pad, 8)), ctx, wrapping_add(pad, 24));
+        free(pad);
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == LAYOUT_BAIL_PANIC {
+            report(ctx, table);
+        }
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------------
+// Host natives (`coil_native_host`): what the program calls through the
+// virtual modules, as the Rust runtime's host groups do. A result enum is
+// made in the call's layout (`common::HOST_ENUM_LAYOUT_*`).
+
+// Variant `tag` (0: `Ok` / `None`, 1: `Err` / `Some`) of a host result
+// with payload `word` (`has` 0: none), in `how`; `option` for an
+// `Option`.
+#[no_alloc]
+fn host_enum(int ctx, int how, int tag, int word, int has) -> int {
+    let shape = how & 3;
+    if shape == 3 {
+        store64(wrapping_add(ctx, LAYOUT_CTX_RET_HI), tag);
+        if has == 0 {
+            return 0;
+        }
+        return word;
+    }
+    if shape == 2 {
+        if tag == 0 {
+            return word;
+        }
+        return word | 1;
+    }
+    if shape == 1 {
+        if has == 0 {
+            return 0;
+        }
+        return word;
+    }
+    if has == 0 {
+        return unit_enum(ctx, tag);
+    }
+    let kind = (how >> 2) & 3;
+    if tag == 1 {
+        kind = (how >> 4) & 3;
+    }
+    let o = new_object(ctx, LAYOUT_ENUM_CLASS, KIND_ENUM);
+    store32(wrapping_add(o, LAYOUT_ENUM_TAG_AT), tag);
+    let cell = wrapping_add(ctx, LAYOUT_CTX_RET_HI);
+    store64(cell, word);
+    fill_store(o, cell, 1, kind, 0);
+    store64(cell, 0);
+    return o;
+}
+
+// The calling thread's C `errno`.
+#[no_alloc]
+fn errno_value() -> int {
+    return load32(__errno_location());
+}
+
+// `Result<int, IoError>` of a C call's result `r` (negative: an error, as
+// `errno` says).
+#[no_alloc]
+fn io_result(int ctx, int how, int r) -> int {
+    if r >= 0 {
+        return host_enum(ctx, how, 0, r, 1);
+    }
+    return host_enum(ctx, how, 1, unit_enum(ctx, io_error_tag(errno_value())), 1);
+}
+
+// The `IoError` variant of C `errno` value `e` (`machine::io::IoErrorTag`).
+#[no_alloc]
+fn io_error_tag(int e) -> int {
+    if e == 11 || e == 35 {
+        return 0;
+    }
+    if e == 2 {
+        return 1;
+    }
+    if e == 1 || e == 13 {
+        return 2;
+    }
+    if e == 9 || e == 32 {
+        return 3;
+    }
+    if e == 22 {
+        return 4;
+    }
+    if e == 20 {
+        return 6;
+    }
+    if e == 17 {
+        return 7;
+    }
+    if e == 110 || e == 60 {
+        return 8;
+    }
+    if e == 24 || e == 23 {
+        return 11;
+    }
+    return 5;
+}
+
+// A stream object on descriptor `fd`, which lives as long as the program.
+#[no_alloc]
+fn stream(int ctx, int cell, int fd) -> int {
+    let at = wrapping_add(state(ctx), cell);
+    if load64(at) != 0 {
+        return load64(at);
+    }
+    let class = generic_class(ctx, 16);
+    let o = new_object(ctx, class, KIND_STREAM);
+    store32(wrapping_add(o, LAYOUT_HEADER_COUNT), LAYOUT_COUNT_IMMORTAL);
+    store64(wrapping_add(o, STREAM_FD), fd);
+    store64(at, o);
+    return o;
+}
+
+// The bytes of array `a` from `offset`, to `out` as `(pointer, length)`;
+// 0 when `a` is not an array of bytes or `offset` is past its end.
+#[no_alloc]
+fn bytes_from(int a, int offset, int out) -> int {
+    if a == 0 ||
+       load8(a) != KIND_ARRAY ||
+       load8(wrapping_add(a, LAYOUT_ARRAY_DATA_AT)) != LAYOUT_ARRAY_BYTES_TAG {
+        return 0;
+    }
+    let n = load64(wrapping_add(a, LAYOUT_ARRAY_BYTES_LEN_AT));
+    if offset < 0 || offset > n {
+        return 0;
+    }
+    store64(out, wrapping_add(load64(wrapping_add(a, LAYOUT_ARRAY_BYTES_PTR_AT)), offset));
+    store64(wrapping_add(out, 8), wrapping_sub(n, offset));
+    return 1;
+}
+
+// `host.write_from(stream, buf, offset)`: write what it can of `buf` from
+// `offset` to the stream's descriptor.
+#[no_alloc]
+fn host_write(int ctx, int how, int s, int buf, int offset) -> int {
+    if s == 0 || load8(s) != KIND_STREAM {
+        return host_enum(ctx, how, 1, unit_enum(ctx, 3), 1);
+    }
+    let view = wrapping_add(ctx, LAYOUT_CTX_RET_HI);
+    let words = stack_words(ctx);
+    if bytes_from(buf, offset, words) == 0 {
+        free(words);
+        return host_enum(ctx, how, 1, unit_enum(ctx, 4), 1);
+    }
+    let r = write(
+        load64(wrapping_add(s, STREAM_FD)),
+        load64(words),
+        load64(wrapping_add(words, 8)),
+    );
+    free(words);
+    store64(view, 0);
+    return io_result(ctx, how, r);
+}
+
+// A new array of string `s`'s bytes.
+#[no_alloc]
+fn to_bytes(int ctx, int s) -> int {
+    let o = new_array(ctx, 0, 0, WORD_BYTE);
+    if s == 0 || load8(s) != KIND_STRING {
+        return o;
+    }
+    let n = string_len(s);
+    if n > 0 {
+        let ptr = malloc(n);
+        if ptr == 0 {
+            out_of_memory();
+        }
+        memcpy(ptr, string_bytes(s), n);
+        store64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT), ptr);
+        store64(wrapping_add(o, LAYOUT_ARRAY_BYTES_LEN_AT), n);
+        store64(wrapping_add(o, LAYOUT_ARRAY_BYTES_CAP_AT), n);
+        store64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT), n);
+    }
+    return o;
+}
+
+// `coil_native_host(ctx, id, how, args, n)`: host native `id` on the
+// `n` words at `args`. One this runtime does not have yet panics.
+#[no_alloc]
+fn host(int ctx, int id, int how, int args, int n) -> int {
+    let a0 = 0;
+    let a1 = 0;
+    let a2 = 0;
+    if n > 0 {
+        a0 = load64(args);
+    }
+    if n > 1 {
+        a1 = load64(wrapping_add(args, 8));
+    }
+    if n > 2 {
+        a2 = load64(wrapping_add(args, 16));
+    }
+    if id == 1 {
+        return stream(ctx, RT_STDOUT, 1);
+    }
+    if id == 2 {
+        return stream(ctx, RT_STDERR, 2);
+    }
+    if id == 6 {
+        return host_write(ctx, how, a0, a1, 0);
+    }
+    if id == 93 {
+        return host_write(ctx, how, a0, a1, a2);
+    }
+    if id == 8 {
+        return host_enum(ctx, how, 0, 0, 1);
+    }
+    if id == 11 {
+        return to_bytes(ctx, a0);
     }
     return bail(ctx);
 }

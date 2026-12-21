@@ -408,6 +408,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         let start = entry_of(START_NAME);
         let report = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[0]).copied();
         let init = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[1]).copied();
+        let finish = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[2]).copied();
         let texts = match (&entry.report_debug, report) {
             (Some(debug), Some(_)) if entry.coil_runtime => Some(report_table(&mut module, &sites, debug)?),
             _ => None,
@@ -416,7 +417,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             true => Some((string_objects(&mut module, &entry.strings)?, entry.strings.len())),
             false => None,
         };
-        define_entry_points(&mut module, entry, body_ids, start, CoilMain { statics: static_slots(bodies), report, init, texts, strings })?;
+        define_entry_points(&mut module, entry, body_ids, start, CoilMain { statics: static_slots(bodies), report: finish.and(report), init, texts, strings, entries: (table_id, count) })?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
         pad_text(&mut product.object);
@@ -559,10 +560,12 @@ const COIL_RT_STACK: i64 = 7 << 20;
 struct CoilMain {
     /// The program's count of static slots.
     statics: usize,
-    /// `coil_rt::report`, the panic report.
+    /// `coil_rt::finish`, the panic report and the cleanup pads.
     report: Option<FuncId>,
     /// `coil_rt::init`, the heap's setup.
     init: Option<FuncId>,
+    /// The program's table of entries (`coil_aot_entries`) and its length.
+    entries: (cranelift_module::DataId, usize),
     /// Its table of texts (`coil_rt::report`'s doc).
     texts: Option<cranelift_module::DataId>,
     /// The table of the program's string objects ([`string_objects`]) and
@@ -722,6 +725,7 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     let tg = module.declare_data_in_func(trace_data, &mut ctx.func);
     let sg = module.declare_data_in_func(statics_data, &mut ctx.func);
     let init = coil.init.map(|f| module.declare_func_in_func(f, &mut ctx.func));
+    let entries = (module.declare_data_in_func(coil.entries.0, &mut ctx.func), coil.entries.1);
     let blocks = [(rt_data, std::mem::offset_of!(NativeCtx, rt)), (heap_data, std::mem::offset_of!(NativeCtx, heap)), (counts_data, std::mem::offset_of!(NativeCtx, alloc_counts)), (bumps_data, std::mem::offset_of!(NativeCtx, alloc_bumps))]
         .map(|(d, at)| (module.declare_data_in_func(d, &mut ctx.func), at));
     let map_flags: i64 = match module.isa().triple().operating_system {
@@ -751,6 +755,15 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     for (gv, at) in blocks {
         let addr = b.ins().symbol_value(types::I64, gv);
         b.ins().store(t, addr, cx, at as i32);
+    }
+    {
+        // The entries, for calls of function values (`RT_ENTRIES`,
+        // `RT_NENTRIES` in `compiler/src/prelude/rt.coil`).
+        let rt = b.ins().load(types::I64, t, cx, std::mem::offset_of!(NativeCtx, rt) as i32);
+        let table = b.ins().symbol_value(types::I64, entries.0);
+        b.ins().store(t, table, rt, 88);
+        let n = b.ins().iconst(types::I64, entries.1 as i64);
+        b.ins().store(t, n, rt, 96);
     }
     if let Some(init) = init {
         let params = b.block_params(blk).to_vec();
@@ -789,6 +802,11 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     module.define_function(main, &mut ctx).map_err(|e| format!("cranelift main: {e:?}"))?;
     Ok(())
 }
+
+/// The prefix of the C functions the runtime written in Coil declares to
+/// call a native function through a pointer: `coil_rt_call2(f, a, b)` is
+/// `f(a, b)`. No such symbol is linked.
+const RT_INDIRECT: &str = "coil_rt_call";
 
 /// Where the runtime written in Coil keeps its size classes' slot sizes
 /// in its state (`RT_CLASSES` in `compiler/src/prelude/rt.coil`), and how
@@ -1028,6 +1046,9 @@ pub fn used_host_groups(bodies: &[NativeBody]) -> Vec<usize> {
 /// `coil_static_sym_count`.
 fn static_symbol_table(module: &mut cranelift_object::ObjectModule, statics: &[(String, String)]) -> Result<(), String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
+    // The runtime written in Coil's calls through a pointer name no C
+    // function.
+    let statics: Vec<&(String, String)> = statics.iter().filter(|(_, sym)| !sym.starts_with(RT_INDIRECT)).collect();
     const RECORD: usize = std::mem::size_of::<machine::StaticSymbol>();
     let mut table = cranelift_module::DataDescription::new();
     table.define(vec![0u8; RECORD * statics.len().max(1)].into_boxed_slice());
@@ -5399,12 +5420,25 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
         ctx.func.signature = module.declarations().get_function_decl(id).signature.clone();
         let mut rt_calls = HashMap::default();
         let mut c_calls = HashMap::default();
+        let mut rt_indirect = HashMap::default();
         for inst in f.mir.blocks.iter().flat_map(|b| &b.insts) {
             match inst {
                 MirInst::Call { target, .. } => {
                     let &(callee, word) = by_label.get(target).ok_or_else(|| format!("`{}` calls a function outside the runtime written in Coil", f.name))?;
                     rt_calls.insert(*target, (module.declare_func_in_func(callee, &mut ctx.func), word));
                 }
+                MirInst::ExternCall { sig, args, .. } if sig.symbol.starts_with(RT_INDIRECT) && !rt_indirect.contains_key(&sig.symbol) => {
+                    // `coil_rt_call<N>(f, words...)`: a call of the native
+                    // function `f` on the words, returning one.
+                    if args.len() != 3 + sig.params.len() || sig.params.is_empty() || !rt_c_word(sig.ret, &sig.symbol)? {
+                        return Err(format!("`{}`: a call through a pointer takes the pointer, then words, and returns a word", sig.symbol));
+                    }
+                    let mut c = module.make_signature();
+                    c.params.extend((1..sig.params.len()).map(|_| AbiParam::new(types::I64)));
+                    c.returns.push(AbiParam::new(types::I64));
+                    rt_indirect.insert(sig.symbol.clone(), ctx.func.import_signature(c));
+                }
+                MirInst::ExternCall { sig, .. } if sig.symbol.starts_with(RT_INDIRECT) => {}
                 MirInst::ExternCall { sig, args, .. } if !c_calls.contains_key(&sig.symbol) => {
                     let word = rt_c_word(sig.ret, &sig.symbol)?;
                     let mut c = module.make_signature();
@@ -5430,6 +5464,7 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
             let mut lower = Lower::new(module, &mut ctx.func, &mut fbc, ids, plan, &mut sites, &f.mir);
             lower.rt_calls = rt_calls;
             lower.c_calls = c_calls;
+            lower.rt_indirect = rt_indirect;
             let entry_block = lower.b.current_block().expect("entry block");
             let params = lower.b.block_params(entry_block).to_vec();
             // An entry is called with the context as an argument; the
@@ -5838,6 +5873,10 @@ struct Lower<'a> {
     /// calls, by symbol; each with whether it returns a word.
     rt_calls: HashMap<compiler::native_mir::Label, (FuncRef, bool)>,
     c_calls: HashMap<String, (FuncRef, bool)>,
+    /// The runtime's calls through a function pointer: each
+    /// `coil_rt_call<N>` it declares, by symbol, the signature of the
+    /// function its first argument names ([`RT_INDIRECT`]).
+    rt_indirect: HashMap<String, cranelift_codegen::ir::SigRef>,
     /// The source locations its instructions carry: a `SourceLoc` is an
     /// index into it ([`Lower::at`]).
     src_locs: Vec<common::DebugLoc>,
@@ -6238,6 +6277,7 @@ impl<'a> Lower<'a> {
             runtime_ffi: false,
             rt_calls: HashMap::default(),
             c_calls: HashMap::default(),
+            rt_indirect: HashMap::default(),
             cow,
             cow_field,
             cow_index,
@@ -14560,6 +14600,11 @@ impl<'a> Lower<'a> {
                         let call = self.b.ins().call(callee, &a);
                         let x = if word { self.b.inst_results(call)[0] } else { self.b.ins().iconst(types::I64, 0) };
                         (*dest, x)
+                    }
+                    MirInst::ExternCall { dest, sig, args } if self.rt_indirect.contains_key(&sig.symbol) => {
+                        let a: Vec<_> = args[3..].iter().map(v).collect();
+                        let call = self.b.ins().call_indirect(self.rt_indirect[&sig.symbol], a[0], &a[1..]);
+                        (*dest, self.b.inst_results(call)[0])
                     }
                     MirInst::ExternCall { dest, sig, args } if self.c_calls.contains_key(&sig.symbol) => {
                         let (callee, word) = self.c_calls[&sig.symbol];

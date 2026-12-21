@@ -535,7 +535,7 @@ macro_rules! slab_entries {
 /// calls that it implements, and the body of the embedded `coil_rt` module
 /// that implements it. The body takes the call's context first, then the
 /// entry's own arguments.
-pub const RUNTIME_ENTRIES: [(&str, &str); 12] = [
+pub const RUNTIME_ENTRIES: [(&str, &str); 16] = [
     ("coil_native_unwind", "coil_rt::unwind"),
     ("coil_native_string", "coil_rt::string"),
     ("coil_native_alloc", "coil_rt::alloc"),
@@ -548,12 +548,16 @@ pub const RUNTIME_ENTRIES: [(&str, &str); 12] = [
     ("coil_native_enum_tag", "coil_rt::enum_tag"),
     ("coil_native_array_push", "coil_rt::push"),
     ("coil_native_panic", "coil_rt::panic"),
+    ("coil_native_fn_entry", "coil_rt::fn_entry"),
+    ("coil_native_call_value", "coil_rt::call_value"),
+    ("coil_native_defer", "coil_rt::defer"),
+    ("coil_native_host", "coil_rt::host"),
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated
 /// `main` calls (by entry) on the runtime written in Coil: the panic
 /// report and the heap's setup.
-pub const RUNTIME_BODIES: [&str; 2] = ["coil_rt::report", "coil_rt::init"];
+pub const RUNTIME_BODIES: [&str; 3] = ["coil_rt::report", "coil_rt::init", "coil_rt::finish"];
 
 /// Whether `name` is a body of the embedded `coil_rt` module: native code
 /// compiles each as a plain C function of its own (an entry's under the
