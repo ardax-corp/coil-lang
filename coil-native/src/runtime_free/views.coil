@@ -5,6 +5,7 @@
 // the head of the owned-string chain and then pointer words. Nothing here is exposed as a Coil object.
 
 extern "c" {
+    fn coil_bootstrap_rf_detach_words(int slot) -> int;
     fn coil_bootstrap_rf_byte_view(int slot, int n) -> int;
     fn coil_bootstrap_rf_release(int block) -> int;
     fn coil_bootstrap_rf_assign(int slot, int block, int len) -> int;
@@ -92,12 +93,16 @@ fn rf_copy_bytes(int slot, int data, int length) -> int {
     return coil_bootstrap_rf_assign(slot, block, length);
 }
 
-// An exclusive field can still share its backing with a snapshot.
-// Check before allocation. A second owner pins the old prefix through
-// the copy, even after rf_byte_view replaces the field.
-fn rf_update_word(int slot, int index, int value, int line) -> int {
+fn rf_reserve_words(int slot, int count) -> int {
+    if count <= 0 { return coil_bootstrap_rf_byte_view(slot, 0); }
+    if count > 1152921504606846971 { return rf_exit(1); }
+    return coil_bootstrap_rf_byte_view(slot, count << 3);
+}
+
+// The additional owner pins the old prefix while replacing the slot.
+fn rf_detach_words(int slot) -> int {
     let n = rf_view_length(slot);
-    if index < 0 || index >= n { return rf_report_panic(line); }
+    if n == 0 { return slot; }
     if load64(load64(slot)) != 1 {
         let old = rf_items(slot);
         let bytes = n << 3;
@@ -107,6 +112,13 @@ fn rf_update_word(int slot, int index, int value, int line) -> int {
         store64(wrapping_add(block, 8), n);
         coil_bootstrap_rf_assign(slot, block, n);
     }
+    return slot;
+}
+
+fn rf_update_word(int slot, int index, int value, int line) -> int {
+    let n = rf_view_length(slot);
+    if index < 0 || index >= n { return rf_report_panic(line); }
+    coil_bootstrap_rf_detach_words(slot);
     store64(wrapping_add(rf_items(slot), index << 3), value);
     return 0;
 }

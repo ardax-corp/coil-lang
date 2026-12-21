@@ -12,6 +12,7 @@ pub(in crate::runtime_free) enum Form {
     ScalarRecord(MirTy),
     Snapshot(u32),
     Rows,
+    Words,
     VariantText,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +37,7 @@ impl Shape {
             Form::Raw => 0,
             Form::Unit => 1,
             Form::VariantText
-            | Form::Rows
+            | Form::Rows | Form::Words
             | Form::Text
             | Form::Integer
             | Form::ScalarRecord(_)
@@ -481,7 +482,7 @@ impl State {
             }
             Form::Integer => Some((*dest_hi)?),
             Form::VariantText
-            | Form::Rows
+            | Form::Rows | Form::Words
             | Form::Text
             | Form::ScalarRecord(_)
             | Form::Snapshot(_) => {
@@ -494,7 +495,7 @@ impl State {
             Form::Raw => vec![],
             Form::Unit => vec![id],
             Form::Integer => vec![id, (*dest_hi)?],
-            Form::Rows | Form::Snapshot(_) => {
+            Form::Rows | Form::Words | Form::Snapshot(_) => {
                 let value = fresh(types);
                 self.scalars.insert(id, (value, MirTy::HeapRef));
                 vec![id, value]
@@ -599,6 +600,11 @@ impl State {
         self.values.insert(dest, p);
         self.remaining.insert(dest, count);
         Some(())
+    }
+    pub(super) fn words(&self, id: ValueId) -> bool {
+        self.values
+            .get(&id)
+            .is_some_and(|p| p.shape.form == Form::Words)
     }
     pub(super) fn rows(&self, id: ValueId) -> bool {
         self.values
@@ -1068,10 +1074,10 @@ impl State {
                     words.push(flag);
                 }
             }
-            Form::Rows | Form::Text | Form::ScalarRecord(_) | Form::Snapshot(_) => {
+            Form::Rows | Form::Words | Form::Text | Form::ScalarRecord(_) | Form::Snapshot(_) => {
                 if let Some(&(value, ty)) = self.scalars.get(v) {
                     if shape.form != Form::ScalarRecord(ty)
-                        && !(matches!(shape.form, Form::Rows | Form::Snapshot(_))
+                        && !(matches!(shape.form, Form::Rows | Form::Words | Form::Snapshot(_))
                             && ty == MirTy::HeapRef)
                     {
                         return None;

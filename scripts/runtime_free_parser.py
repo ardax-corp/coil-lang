@@ -150,6 +150,7 @@ def check_returned_values(base, build, deps):
         ("early_return", 5, ()),
         ("mixed_product", 10, ()),
         ("pair_rows", 45, ()),
+        ("sort_key", 60, ()),
         ("record_identity", 1, ()),
         ("config", 1, ("--allow-dload", "cfg", "--dload-trusted", "cfg",
                        "--link-static", f"cfg={base}/libcfg.a")),
