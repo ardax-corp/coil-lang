@@ -60,6 +60,10 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
             (symbol, m.declare_func_in_func(id, &mut ctx.func))
         })
         .collect();
+    let mut provider = m.make_signature();
+    provider.params.extend([AbiParam::new(I64); 4]);
+    provider.returns.push(AbiParam::new(I64));
+    let provider = ctx.func.import_signature(provider);
     let mut fb = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb);
     let regs: Vec<_> = f.types.iter().map(|_| b.declare_var(I64)).collect();
@@ -225,6 +229,15 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
                         common::NUM_WRAPPING_ADD_ID => b.ins().iadd(a[0], a[1]),
                         common::NUM_WRAPPING_SUB_ID => b.ins().isub(a[0], a[1]),
                         common::NUM_WRAPPING_MUL_ID => b.ins().imul(a[0], a[1]),
+                        // This private object must link with only a byte provider.
+                        id if name == "vector_edit" => {
+                            assert!(matches!(id, common::MEM_COPY_ID | common::MEM_HOST_ALLOC_ID |
+                                common::MEM_HOST_RESIZE_ID | common::MEM_HOST_FREE_ID));
+                            let op = b.ins().iconst(I64, i64::from(id));
+                            let function = b.ins().load(I64, mem, args[0], 0);
+                            let call = b.ins().call_indirect(provider, function, &[op, a[0], a[1], a[2]]);
+                            b.inst_results(call)[0]
+                        }
                         id => {
                             let op = b.ins().iconst(I64, i64::from(id));
                             let call = b
@@ -288,8 +301,10 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
     m.define_function(id, &mut ctx).unwrap();
 }
 
-pub fn finish(m: ObjectModule, out: &std::path::Path) {
+pub fn finish(m: ObjectModule, vectors: ObjectModule, out: &std::path::Path) {
     let path = out.join("coil_bootstrap.o");
     std::fs::write(&path, m.finish().emit().unwrap()).unwrap();
-    cc::Build::new().object(path).compile("coil_bootstrap");
+    let core = out.join("coil_vectors.o");
+    std::fs::write(&core, vectors.finish().emit().unwrap()).unwrap();
+    cc::Build::new().object(path).object(core).compile("coil_bootstrap");
 }

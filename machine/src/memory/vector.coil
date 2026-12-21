@@ -1,0 +1,126 @@
+// Private bootstrap ABI. Header words are [address, length, capacity] in
+// physical units. Request words are [log2(width), operation, index,
+// removed, added, source, maximum units]. The caller supplies initialized
+// external source storage and holds exclusive access through publication.
+use mem::raw::copy;
+use mem::host::alloc as vector_alloc;
+use mem::host::resize as vector_resize;
+use mem::host::free as vector_free;
+
+const V_RESERVE = 0;
+
+const V_EXACT = 1;
+
+const V_SPLICE = 2;
+
+const V_FILL = 3;
+
+const V_WORD_PUSH = 4;
+
+const V_ROTATE = 5;
+
+const V_RELEASE = 6;
+
+#[no_alloc]
+fn vector_edit(int header, int request) -> int {
+    let data = load64(header);
+    let len_at = wrapping_add(header, 8);
+    let cap_at = wrapping_add(header, 16);
+    let len = load64(len_at);
+    let cap = load64(cap_at);
+    let shift = load64(request);
+    let op = load64(wrapping_add(request, 8));
+    let at = load64(wrapping_add(request, 16));
+    let removed = load64(wrapping_add(request, 24));
+    let added = load64(wrapping_add(request, 32));
+    let source = load64(wrapping_add(request, 40));
+    let limit = load64(wrapping_add(request, 48));
+    if shift < 0 || shift > 3 || op < 0 || op > V_RELEASE || len < 0 || cap < len || cap > limit {
+        return 0;
+    }
+    if op == V_RELEASE {
+        if cap > 0 {
+            vector_free(data, cap << shift);
+        }
+        store64(header, 0);
+        store64(len_at, 0);
+        store64(cap_at, 0);
+        return 1;
+    }
+    if at < 0 || at > len || removed < 0 || removed > wrapping_sub(len, at) || added < 0 {
+        return 0;
+    }
+    let keep = wrapping_sub(len, removed);
+    if added > wrapping_sub(limit, keep) {
+        return 0;
+    }
+    let need = wrapping_add(keep, added);
+    if op == V_ROTATE {
+        // The last group moves into the gap. Source is caller scratch.
+        if removed != added || source == 0 {
+            return 0;
+        }
+        let dst = wrapping_add(data, at << shift);
+        copy(source, wrapping_add(data, keep << shift), added << shift);
+        copy(wrapping_add(dst, added << shift), dst, wrapping_sub(keep, at) << shift);
+        copy(dst, source, added << shift);
+        return 1;
+    }
+    if op >= V_SPLICE && added > 0 && source == 0 {
+        return 0;
+    }
+    if need > cap {
+        let target = need;
+        if op != V_EXACT {
+            let floor = 4;
+            if shift == 0 || (op == V_WORD_PUSH && cap < 8) {
+                floor = 8;
+            }
+            if cap <= (limit >> 1) && (cap << 1) > target && !(op == V_WORD_PUSH && cap < 8) {
+                target = cap << 1;
+            }
+            if target < floor {
+                target = floor;
+            }
+        }
+        if target > limit {
+            return 0;
+        }
+        let next = 0;
+        if cap == 0 {
+            next = vector_alloc(target << shift);
+        } else {
+            next = vector_resize(data, cap << shift, target << shift);
+        }
+        if next == 0 {
+            return 0;
+        }
+        data = next;
+        store64(header, data);
+        store64(cap_at, target);
+    }
+    if op == V_RESERVE || op == V_EXACT {
+        return 1;
+    }
+    let dst = wrapping_add(data, at << shift);
+    let tail = wrapping_sub(keep, at);
+    if tail > 0 && removed != added {
+        copy(wrapping_add(dst, added << shift), wrapping_add(dst, removed << shift), tail << shift);
+    }
+    if op == V_FILL && added > 0 {
+        copy(dst, source, 1 << shift);
+        let done = 1;
+        while done < added {
+            let count = wrapping_sub(added, done);
+            if count > done {
+                count = done;
+            }
+            copy(wrapping_add(dst, done << shift), dst, count << shift);
+            done = wrapping_add(done, count);
+        }
+    } else if added > 0 {
+        copy(dst, source, added << shift);
+    }
+    store64(len_at, need);
+    return 1;
+}

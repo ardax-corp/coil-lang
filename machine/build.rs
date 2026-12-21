@@ -22,12 +22,13 @@ const IO_REACTOR_HOOKS: [&str; 7] = ["register", "poll_set", "observe", "disarm"
 const TASK_PARK_HOOKS: [&str; 2] = ["park_wait", "settle_waits"];
 
 // Each planner's name in the build input and its `coil_bootstrap_` symbol.
-const PRIVATE_PLANS: [(&str, &str); 9] = [
+const PRIVATE_PLANS: [(&str, &str); 10] = [
     ("chunk_transition", "rc_chunk_transition"),
     ("detach_level", "rc_detach_level"),
     ("spill_plan", "rc_spill_plan"),
     ("vector_release", "rc_vector_release"),
     ("map_capacity", "rc_map_capacity"),
+    ("vector_edit", "vector_edit"),
     ("vector_capacity", "rc_vector_capacity"),
     ("string_growth", "rc_string_growth"),
     ("string_retention", "rc_string_retention"),
@@ -189,6 +190,7 @@ fn main() {
     println!("cargo:rerun-if-changed=bootstrap_native.rs");
     println!("cargo:rerun-if-changed=bootstrap_wasm.rs");
     println!("cargo:rerun-if-changed=../coil-wasm/src/enc.rs");
+    println!("cargo:rerun-if-changed=src/memory/vector.coil");
     println!("cargo:rerun-if-changed=src/memory/counting/spill.coil");
     println!("cargo:rerun-if-changed=src/memory/slab/lifecycle.coil");
     println!("cargo:rerun-if-changed=src/memory/string_storage.coil");
@@ -217,7 +219,7 @@ fn main() {
                     include_str!("src/memory/string_storage.coil"), "\n",
                     include_str!("src/thread/startup.coil"), "\n",
                     include_str!("src/io/reactor.coil"), "\n",
-                    include_str!("src/task/park.coil")
+                    include_str!("src/task/park.coil"), "\n", include_str!("src/memory/vector.coil")
                 ))
                 .expect("compile bootstrap slab");
             let bodies = native_mir::take_native_capture();
@@ -265,11 +267,13 @@ fn main() {
         bootstrap_wasm::emit(&hooks, &plans, &runtime, &out);
     } else {
         let mut m = bootstrap_native::module(&std::env::var("TARGET").unwrap());
+        let mut vectors = bootstrap_native::module(&std::env::var("TARGET").unwrap());
         for f in hooks {
             bootstrap_native::emit(&mut m, f, f.name.strip_prefix("mem::slab::").unwrap());
         }
         for ((_, symbol), plan) in PRIVATE_PLANS.into_iter().zip(plans) {
-            bootstrap_native::emit(&mut m, plan, symbol);
+            let module = if symbol.contains("vector") { &mut vectors } else { &mut m };
+            bootstrap_native::emit(module, plan, symbol);
         }
         for (name, hook) in IO_REACTOR_HOOKS.into_iter().zip(io_reactor) {
             bootstrap_native::emit(&mut m, hook, &format!("io_reactor_{name}"));
@@ -278,7 +282,7 @@ fn main() {
             bootstrap_native::emit(&mut m, hook, &format!("task_park_{name}"));
         }
         if let Some((platform, bytes)) = bytes {
-            bootstrap_bytes::emit(&mut m, platform, &bytes);
+            bootstrap_bytes::emit(&mut vectors, platform, &bytes);
             println!("cargo:rustc-cfg=coil_linked_system_bytes");
             if !matches!(platform, bootstrap_bytes::Platform::Windows) {
                 println!("cargo:rustc-cfg=coil_linked_system_pages");
@@ -288,7 +292,7 @@ fn main() {
             bootstrap_lifetime::emit(&mut m, &lifetime);
             println!("cargo:rustc-cfg=coil_linked_lifetime");
         }
-        bootstrap_native::finish(m, &out);
+        bootstrap_native::finish(m, vectors, &out);
     }
 }
 

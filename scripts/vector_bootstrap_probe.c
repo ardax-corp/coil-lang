@@ -1,54 +1,61 @@
-// Linux x86-64 link experiment. See docs/internals/vector-runtime.md.
+// Linux x86-64. Link the private Coil object with no Rust runtime.
+#include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-extern uint64_t coil_bootstrap_rc_vector_capacity(const uint64_t *, uint64_t, int64_t);
-extern uint64_t coil_bootstrap_system_alloc(uint64_t);
-extern uint64_t coil_bootstrap_system_resize(uint64_t, uint64_t, uint64_t);
-extern uint64_t coil_bootstrap_system_free(uint64_t, uint64_t);
+typedef uint64_t word;
+typedef word (*provider)(word, word, word, word);
+extern word coil_bootstrap_vector_edit(const provider *, word, word);
+extern word coil_bootstrap_system_alloc(word);
+extern word coil_bootstrap_system_resize(word, word, word);
+extern word coil_bootstrap_system_free(word, word);
 
-#ifdef TRAP_UNRELATED_HOOKS
-// The current archive puts the slab and cleanup hooks in the same object.
-// Fail immediately if this test actually reaches either service.
-uint64_t coil_bootstrap_primitive(const uint64_t *ctx, uint64_t id, uint64_t a,
-                                  uint64_t b, uint64_t c, uint64_t atomic) {
-    (void)ctx;
-    (void)id;
-    (void)a;
-    (void)b;
-    (void)c;
-    (void)atomic;
-    abort();
+static int decline;
+static word bytes(word op, word a, word b, word c) {
+    switch (op) {
+    case 280: memmove((void *)a, (void *)b, c); return 0;
+    case 299: return coil_bootstrap_system_alloc(a);
+    case 300: return decline ? 0 : coil_bootstrap_system_resize(a, b, c);
+    case 301: return coil_bootstrap_system_free(a, b);
+    default: abort();
+    }
 }
 
-uint64_t coil_cleanup_host(uint64_t context, uint64_t op, size_t index) {
-    (void)context;
-    (void)op;
-    (void)index;
-    abort();
+enum { RESERVE, EXACT, SPLICE, FILL, WORD_PUSH, ROTATE, RELEASE };
+
+static word edit(word *v, word shift, word op, word at, word remove, word add, void *p) {
+    const provider services[2] = {bytes, NULL};
+    word request[] = {shift, op, at, remove, add, (word)p, INT64_MAX >> shift};
+    return coil_bootstrap_vector_edit(services, (word)v, (word)request);
 }
-#endif
 
 int main(void) {
-    const char data[] = "abcdefgh";
-    uint64_t cap = coil_bootstrap_rc_vector_capacity(NULL, 0, -1);
-    if (cap != sizeof(data) - 1) return 1;
-    uint64_t addr = coil_bootstrap_system_alloc(cap);
-    if (!addr) return 2;
-    memcpy((void *)addr, data, cap);
+    word v[3] = {0};
+    assert(edit(v, 0, RESERVE, 0, 0, 1, NULL));
+    assert(v[1] == 0 && v[2] == 8);
+    assert(edit(v, 0, SPLICE, 0, 0, 8, "abcdefgh"));
+    word saved[3];
+    memcpy(saved, v, sizeof v);
+    decline = 1;
+    assert(!edit(v, 0, SPLICE, 0, 0, 1, "x"));
+    assert(!edit(v, 0, RESERVE, 0, 0, INT64_MAX, NULL));
+    assert(!memcmp(saved, v, sizeof v) && !memcmp((void *)v[0], "abcdefgh", 8));
+    decline = 0;
+    assert(edit(v, 0, SPLICE, 1, 0, 1, "x"));
+    assert(v[2] == 16 && !memcmp((void *)v[0], "axbcdefgh", 9));
+    assert(edit(v, 0, SPLICE, 1, 3, 0, NULL));
+    assert(v[1] == 6 && !memcmp((void *)v[0], "adefgh", 6));
+    assert(edit(v, 0, RELEASE, 0, 0, 0, NULL));
+    assert(!v[0] && !v[1] && !v[2]);
 
-    uint64_t next = coil_bootstrap_rc_vector_capacity(NULL, cap, -9);
-    if (next != 16) {
-        coil_bootstrap_system_free(addr, cap);
-        return 3;
-    }
-    uint64_t grown = coil_bootstrap_system_resize(addr, cap, next);
-    if (!grown) {
-        coil_bootstrap_system_free(addr, cap);
-        return 4;
-    }
-    int changed = memcmp((const void *)grown, data, cap);
-    coil_bootstrap_system_free(grown, next);
-    return changed ? 5 : 0;
+    word lanes[] = {1, 2, 3, 4, 5, 6}, scratch[2];
+    assert(edit(v, 3, SPLICE, 0, 0, 6, lanes));
+    assert(edit(v, 3, ROTATE, 0, 2, 2, scratch));
+    word expected[] = {5, 6, 1, 2, 3, 4};
+    assert(!memcmp((void *)v[0], expected, sizeof expected));
+    assert(edit(v, 3, FILL, 6, 0, 17, lanes));
+    for (int i = 6; i < 23; ++i) assert(((word *)v[0])[i] == 1);
+    assert(edit(v, 3, RELEASE, 0, 0, 0, NULL));
+    return 0;
 }
