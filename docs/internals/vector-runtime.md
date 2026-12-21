@@ -1,143 +1,89 @@
-# Moving `Vec<T>` into Coil
+# Coil vector storage
 
-Proposal based on [#3492](https://github.com/ardax-corp/coil-lang/pull/3492).
-Keep the existing syntax, value semantics and optimized access to elements.
-Move the implementation into a private Coil module compiled with the program
-and available to the bootstrap runtime. The first deliverable should be a
-vector core that can run in a small executable linked without the Rust
-runtime. A normal Coil program still needs services for other language
-features. Prove these two properties separately.
+The vector core lives in [vector.coil](../../machine/src/memory/vector.coil).
+The machine build compiles the same source with the bootstrap compiler for
+native and Wasm targets. The native object is a separate archive member.
+A C program can use the core with a byte provider and no Rust library.
+The normal Coil executable still uses the machine for managed objects,
+program roots, allocation strategy selection and the host ABI.
 
-## What the merge gives us
+## Storage and failure
 
-* [Heap buffers](memory.md#heap-buffers) already carry the allocator owner
-  through resize and free. In `machine/src/memory/rawbuf.rs`, `RawBuf<T>`
-  is still `allocator_api2::vec::Vec<T, ByteAllocator>`. Rust manages its
-  initialized prefix, capacity and destruction. The linked system allocator
-  is target dependent. A bound pool can retain Rust state across driver exit.
-* `machine/src/memory/counting/spill.coil` already chooses growth targets
-  (`vector_capacity`) and how many repeated edges can retire together
-  (`vector_release`). Rust checks the result, reserves storage and performs
-  the final release. Reuse these rules.
-* The compiler gives fixed arrays and vectors the same `ObjArray` in
-  `machine/src/memory/heap.rs`. Its four storage forms are words, bytes,
-  float32 singles and groups of words (lanes). The stdlib's
-  `collections::vec` methods already compose these primitives. Implementing
-  a wrapper there would still call the same primitives, including during
-  compiler-generated copies and literal construction.
+The descriptor contains a data address, initialized length and capacity.
+The fields are target-sized in memory. The bootstrap call passes them as
+three 64-bit words, including on wasm32. Counts use physical units. A
+three-word product at logical index 2 starts at word 6. Removing it moves
+the suffix starting at word 9 down to word 6 and subtracts three words
+from the initialized count.
 
-## Standalone link experiment
+[vector.rs](../../machine/src/memory/vector.rs) supplies typed borrows and
+the provider for this heap. The provider implements allocation, resize,
+release and overlap-safe copy. Native code lowers moves to memmove.
+[Heap buffers](memory.md#heap-buffers) describes the allocator prefix
+that keeps the original pool alive after a driver exits. The caller
+must hold exclusive access through an edit. A source, output or scratch
+span must be disjoint from the backing allocation and valid for the call.
 
-On Linux x86-64, a C driver linked against the rebuilt debug
-`libcoil_bootstrap.a` failed even with `-Wl,--gc-sections`. The archive
-includes one object. Its slab and cleanup functions require
-`coil_bootstrap_primitive` and `coil_cleanup_host`. With aborting definitions
-for those two symbols, the driver ran without Rust. It asked
-`coil_bootstrap_rc_vector_capacity` for space for one byte, allocated eight
-bytes, wrote eight distinct values, requested space for nine bytes, resized
-to 16, verified the original eight bytes and freed the block. Neither trap
-ran. This tests the growth planner and unbound system bytes only.
+`vector_edit` receives the header and a seven-word request. In order the
+request gives the log2 slot width, operation, starting offset, number of
+slots removed, number added, external address and maximum slot count.
+A zero result rejects the operation. Growth checks the required extent
+before shifting it to bytes. A failed resize preserves the old allocation
+and all three descriptor fields. Edits publish the initialized length
+after moving the suffix and writing the incoming slots. A rotation uses
+scratch for one complete group. A fill copies the initialized prefix
+repeatedly. Map compaction provides a live word per slot.
 
-To reproduce, set `archive` to the desired build's `libcoil_bootstrap.a`
-under `target/debug/build`. Run from the repository root. Omit
-`-DTRAP_UNRELATED_HOOKS` to check for a clean link.
+`vector_convert` copies between word and packed storage. Byte narrowing
+accepts 0 through 255. Single-precision narrowing requires an exact
+round trip, including the sign of zero. Partial output from a failed
+conversion stays outside the initialized prefix. The original word
+array remains live until a successful conversion replaces it.
+
+## Runtime boundary
+
+Fixed arrays and vectors share `ObjArray`. The heap wrapper carries the
+storage tag, stride, element kind, pointer mask, reference hint and byte
+accounting. The descriptor has explicit offsets. Owned strings still use
+their own RawBuf layout probe. Native and compiled Wasm retain direct
+in-capacity pushes, indexed accesses and borrowed views. Changes to
+storage must preserve the layout fingerprint and refresh views across
+relocation.
+
+The archive host IDs remain stable. The compiler emits the ordinary
+array operations and the existing method calls. The adapters in
+`machine/src/vec_ops.rs` bridge heap handles, errors and Option layouts.
+`vector_method` handles signed method arguments before narrowing to the
+target width. Insertion permits the end index and removal there yields
+None. A range extension on the same object falls back to the scalar loop.
+The shared stamp operation also handles tuples, enums, closures and
+instances. Its non-array cases remain object services.
+
+A move within a buffer transfers existing owners. A copy adds owners.
+A removed element is copied out before the suffix moves. The normal
+host call boundary keeps operands rooted and reconciles managed edges.
+`vector_edge` enumerates tagged and wide pointer slots for appended
+elements. `vector_run` finds equal consecutive owners for release.
+`vector_release` in `counting/spill.coil` leaves the terminal decrement to
+the heap's ordered cleanup. The generic collector still supplies object
+validation, reference counts, barriers, tracing and finalizers.
+
+## Independent link check
+
+On Linux x86-64, build the toolkit and select the archive from that build.
 
 ```sh
-cc -std=c11 -Wall -Wextra -Werror -Wl,--gc-sections -DTRAP_UNRELATED_HOOKS \
-  scripts/vector_bootstrap_probe.c "$archive" -o /tmp/vector-probe
-/tmp/vector-probe && nm -u /tmp/vector-probe
+cargo build -p coil -p coil-test -p coil-dissect
+archive=$(ls -t target/debug/build/machine/*/out/libcoil_bootstrap.a | head -1)
+scripts/check_vector_bootstrap.sh "$archive"
 ```
 
-The build explains the link failure. In `machine/build.rs`, the native
-branch emits hooks, private plans, system bytes and lifetime code into one
-module before `bootstrap_native::finish`. Emit the vector core and its
-standalone dependencies in separate archive members so the same test can
-link without either trap. Keep a second integration test for bound pools,
-where bypassing the original allocator would be incorrect.
-
-## Proposed boundary
-
-Define an explicit target-sized data pointer, initialized count and capacity.
-Keep counts in physical units initially, as the inline code does today.
-A three-word product at logical index 2 starts at word 6. Removing it moves
-the suffix starting at word 9 down to word 6, then subtracts three words
-from the initialized count. The tuple is one logical owner transfer.
-Keep storage tag, stride, element kind, pointer masks and heap accounting
-alongside this descriptor. Preserve the 64-byte limit for the full 64-bit
-GC object and the allocator owner before the payload.
-
-Use restricted Coil code with integer arguments and raw memory operations.
-It must be possible to construct the first vector without allocating another
-managed vector, formatting a panic or invoking a user callback. Give the
-core generic byte allocation, resize, free and overlap-safe move operations.
-Keep raw access private to the bootstrap build. The current native byte
-provider has a per-entry import allowlist (`machine/bootstrap_bytes.rs`).
-The Wasm bootstrap emitter has its own restricted instruction set. Both need
-an explicit path for moves and descriptor access.
-
-For managed elements, pass layout facts and use the same generic object
-services as other containers for allocation, roots, barriers and edge
-transfer. Coil decides which edges move, disappear or are duplicated.
-A move within the same vector changes no counts. A copy adds owners.
-A pop transfers ownership to the result. A clear releases the live prefix
-once. Keep removed values rooted across safepoints and publish a consistent
-length before running finalizers. Preserve copy-on-write detachment where
-required and refresh borrowed views after a possible relocation.
-
-## Order of work
-
-1. **Prove the storage core independently.** Start with byte and word
-   reserve, push, drain, rotate and free on Linux x86-64. Build a private
-   object with the bootstrap compiler. Link it to a tiny test driver with
-   only platform allocation and memory primitives. Inspect undefined symbols
-   and run the executable without `machine`, `coil-rt` or Rust allocation
-   helpers. Exercise zero capacity, overlapping shifts, overflow and injected
-   resize failure. On failure the original pointer, contents, length,
-   capacity and owner must remain valid. Compare with the existing growth
-   tests in `heap.rs`. This step can run alongside the existing runtime.
-2. **Replace array storage.** Switch only `ArrayData` to the descriptor.
-   Keep strings, map cells and enum spills on their existing buffers.
-   Split the layout probes first. In `heap.rs`, `string_slots()` passes
-   `byte_array_layout().words` to `strbuf::view_layout` because both use
-   the same Rust buffer today. Probe owned text separately before changing
-   the array fields. Transfer buffers at a single ownership boundary, with
-   one eventual free.
-   Cover single-precision round trips, packed values that must widen to words,
-   whole-lane moves, fixed-array copies and heap byte deltas. Update
-   `array_slots()`, the layout fingerprint, native and Wasm access together.
-   Preserve the in-capacity push and indexed access fast paths.
-3. **Move managed operations and method bodies.** Port construction,
-   stamping of arrays, indexing, stores, range extension, fill and release
-   with the ownership rules above. Include map fast paths, shared generic
-   bodies and tracing. Lower public methods to typed Coil bodies so the
-   compiler constructs the right Option representation. Preserve empty pop
-   and invalid remove as None, the existing insert panic, and scalar fallback
-   on an aliased range extension. Retire duplicated insert/remove loops in
-   `compiler/src/mir/native_expand.rs` once parity holds.
-4. **Remove remaining vector dispatch.** Audit `compiler/src/codegen/compiler.rs`,
-   `compiler/src/mir/from_hir.rs`, `machine/src/vec_ops.rs` and
-   `machine/src/native.rs`. Route the interpreter's `ArrayPush` and lane
-   helpers, native slow paths and compiled Wasm through the same Coil core.
-   Keep host IDs 111–118, 174–175, 212–213 and 215 reserved in
-   `common/src/host.rs`. ID 215 also stamps enums, closures and instances.
-   Preserve those uses. Handle old archives through adapters or an explicit
-   version transition under the [archive rules](archive-history.md).
-5. **Verify independence on every supported target.** A standalone scalar
-   test proves the core only. Add a managed-element driver with a non-Rust
-   implementation of the generic object services. Exercise repeated owners,
-   tagged lanes, last-owner cleanup and relocation. In integrated builds,
-   disable the legacy vector entry points and run MIR, JIT, packaged AOT
-   and Wasm, including bootstrap and archive paths. A target that falls back
-   to Rust vector operations remains unfinished.
-
-## Verification
-
-Start with `tests/collections/vec_api_edges.coil`, `vec_insert_out_of_range`,
-`vec_pop_two_words`, `vec_pop_boxed_option`, `float32_vec`, `byte_scan_vec`
-and `vec_view_after_drop`. In `tests/memory`, use `collection_backing`,
-`for_mut_shared_vector`, `vector_release` and `mixed_vector_release`.
-Keep the allocator tests for declined growth and cross-thread resize after
-driver exit. Run the extended memory strategy and reference count checks in
-CI. Compare release builds of `examples/perf/cow_walk_grow_vec.coil`,
-`cow_walk_write_vec.coil` and `mixed_vector_release.coil` with call folding
-disabled. Check a small in-capacity push loop separately from forced growth.
+The [driver](../../scripts/vector_bootstrap_probe.c) supplies a C byte
+provider and a small owner-count fixture. It links without runtime stubs.
+It checks overlap in both directions, overflow, declined resize, whole
+groups, tagged edges, repeated owners, packed conversions and method
+bounds. It does not exercise the machine's collector. For integration,
+run `tests/memory/vector_edits.coil`, `collection_backing.coil`,
+`vector_release.coil`, `mixed_vector_release.coil`, the lane tests,
+`tests/collections/vec_api_edges.coil`, `vec_insert_remove_words.coil`,
+`float32_vec.coil`, `key_index.coil` and `map_table.coil` on both engines.

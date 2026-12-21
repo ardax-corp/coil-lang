@@ -5,8 +5,8 @@
 
 ## Storage
 
-`ObjArray` (`machine/src/memory/heap.rs`) holds `ArrayData::Words(Vec<Value>)`
-or `ArrayData::Bytes(Vec<u8>)`. Nothing outside the type sees the raw vector:
+`ObjArray` (`machine/src/memory/heap.rs`) holds `ArrayData::Words(Vector<Value>)`
+or `ArrayData::Bytes(Vector<u8>)`. Nothing outside the type sees the raw vector:
 callers use `len` / `get` / `iter` / `read_indexed` / `store_indexed` /
 `push` / `insert` / `remove` / `pop`, or the byte copies `to_byte_vec` /
 `write_bytes_at`. Fast paths that handle both storages read `words()` or

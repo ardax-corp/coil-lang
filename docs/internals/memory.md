@@ -1110,9 +1110,10 @@ interpreter (see "Regions" above).
 
 ### Heap buffers
 
-Arrays, map cells, enum spills and owned strings store their bytes in
-`RawBuf<T>` (`machine/src/memory/rawbuf.rs`). Shared string blocks use the
-same allocator. The compiler probes the three buffer words for native access.
+Arrays and map cells use [Coil vector storage](vector-runtime.md).
+Enum spills and owned strings use `RawBuf<T>` in
+`machine/src/memory/rawbuf.rs`. Shared string blocks use the same allocator.
+Native array access uses the explicit three-word descriptor offsets.
 The word immediately before the data keeps the allocating pool alive, so a
 receiver can grow or release a buffer even after its original driver exits.
 
