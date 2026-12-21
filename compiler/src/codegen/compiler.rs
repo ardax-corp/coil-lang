@@ -9006,7 +9006,7 @@ impl Compiler {
                 // And the runtime written in Coil's entries, which native
                 // code defines under their C symbols (`--runtime coil`).
                 roots.extend(common::runtime_entries().map(|(_, body)| body.to_string()).filter(|h| self.functions.contains_key(h)));
-                roots.extend(common::RUNTIME_BODIES.iter().map(|body| body.to_string()).filter(|h| self.functions.contains_key(h)));
+                roots.extend(common::RUNTIME_BODIES.iter().chain(&common::RUNTIME_THREAD_BODIES).map(|body| body.to_string()).filter(|h| self.functions.contains_key(h)));
                 roots
             } else {
                 self.functions.keys().filter(|name| !no_mir.contains(*name)).cloned().collect()
