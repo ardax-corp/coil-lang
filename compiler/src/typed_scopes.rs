@@ -53,6 +53,10 @@ fn single<'a>(t: &'a Ty, name: &str) -> Option<&'a Ty> {
 fn outcome(t: &Ty) -> bool {
     matches!(t,Ty::App(c,args) if con(c,"Result") && matches!(&args[..],[a,b] if con(a,"int")&&con(b,"string")))
 }
+/// `Result<int, TaskError>`: a join's own value.
+fn task_result(t: &Ty) -> bool {
+    matches!(t,Ty::App(c,args) if con(c,"Result") && matches!(&args[..],[a,b] if con(a,"int")&&con(b,"task::TaskError")))
+}
 fn task(t: &Ty) -> bool {
     single(t, "task::Task").is_some_and(|elem| con(elem, "int") || outcome(elem))
 }
@@ -74,6 +78,7 @@ enum Op {
     Method(&'static str),
     Lift(usize),
     Take,
+    TypedJoin,
     Decode,
     Stop,
     Delay,
@@ -358,11 +363,22 @@ impl Plan {
                     self.sites.insert(e.node.unwrap(), Op::Panic);
                     continue;
                 }
-                if let H::Match { scrutinee, .. } = e.kind
+                if let H::Match { scrutinee, ref arms } = e.kind
                     && (is_scope(scrutinee)
                         || matches!(body.expr(scrutinee).kind,H::Local(k) if scoped_results.contains(&k)))
                     && let Some(node) = e.node
                 {
+                    // A scope that returns a join's typed value keeps only
+                    // its success word: its own `Ok` payload is not read.
+                    if let Some(Ty::App(_, args)) = body.expr(scrutinee).ty.as_ref()
+                        && args.first().is_some_and(task_result)
+                        && arms.iter().any(|arm| {
+                            matches!(&arm.pat, HirPat::Variant { variant, fields: HirPatFields::Tuple(p), .. }
+                                if variant == "Ok" && !matches!(p.as_slice(), [HirPat::Wild]))
+                        })
+                    {
+                        return Err("a typed scope value can only be matched as Ok(_)");
+                    }
                     self.sites.insert(node, Op::InspectScope);
                 }
                 let H::Call { callee, args } = &e.kind else {
@@ -495,9 +511,24 @@ impl Plan {
                                     );
                                     continue;
                                 }
-                                let edge = projections
-                                    .get(&HirId(pos as u32))
-                                    .ok_or("expected unwrap_or or match ignoring TaskError")?;
+                                let Some(edge) = projections.get(&HirId(pos as u32)) else {
+                                    // A scope body returning the join's typed
+                                    // value, Result<int, TaskError>, as is.
+                                    if single(ty(*handle)?, "task::Task").is_some_and(|t| con(t, "int"))
+                                        && e.ty.as_ref().is_some_and(task_result)
+                                        && !children.contains(&index)
+                                        && body.ret.as_ref().is_some_and(task_result)
+                                        && { eprintln!("TMP {} {:?} {pos} {:?}", children.contains(&index), body.ret, body.exprs.iter().enumerate().filter(|(_,x)| matches!(x.kind, H::Return(_)|H::Block{..})).map(|(i,x)| format!("{i}:{:?}", x.kind)).collect::<Vec<_>>()); true }
+                                        && (body.exprs.iter().any(|x| matches!(x.kind, H::Return(Some(v)) if v == HirId(pos as u32)))
+                                            || body.root.is_some_and(|r| {
+                                                matches!(body.expr(r).kind, H::Block { tail: Some(v), .. } if v == HirId(pos as u32))
+                                            }))&& { eprintln!("TMPPOS {pos}"); true }
+                                    {
+                                        self.sites.insert(e.node.ok_or("missing join")?, Op::TypedJoin);
+                                        continue;
+                                    }
+                                    return Err("expected unwrap_or or match ignoring TaskError");
+                                };
                                 if single(ty(*handle)?, "task::Task").is_some_and(outcome) {
                                     self.sites.insert(
                                         edge.ok_or("nested result requires Ok(value) => value")?,
@@ -551,6 +582,9 @@ impl Plan {
             "int"
         } else if child && b.ret.as_ref().is_some_and(outcome) {
             "Result<int,string>"
+        } else if !child && b.ret.as_ref().is_some_and(task_result) {
+            // Its typed joins publish only the success word (`TypedJoin`).
+            "int"
         } else {
             return Err("unsupported scope/child result");
         };
@@ -672,6 +706,21 @@ fn guard_site(n: &Node, ck: &Checker, plan: &Plan) -> Option<NodeId> {
     }
 }
 
+/// A rewritten child panic, `return __sc_fail(message)`.
+fn failing(n: &Node) -> bool {
+    let mut current = n;
+    loop {
+        match current.1.as_ref() {
+            E::Expr(x) | E::ExprStatement(x) | E::Statement(x) => current = x,
+            E::Return(x) => {
+                return matches!(x.1.as_ref(), E::Call { name, .. }
+                    if matches!(name.1.as_ref(), E::Identifier("__sc_fail")));
+            }
+            _ => return false,
+        }
+    }
+}
+
 fn rewrite(
     n: &mut Node,
     ck: &Checker,
@@ -680,24 +729,37 @@ fn rewrite(
     delay: &Node,
 ) -> Check<()> {
     if let E::Block(lines) = n.1.as_mut() {
-        let mut out = Vec::new();
-        for mut line in std::mem::take(lines) {
-            let mut after = None;
-            if let Some(key) = guard_site(&line, ck, plan) {
+        // Rewrite each line where it is: the checker keys nodes by address,
+        // and a line moved out first (a tail `t.join()`) would lose its key.
+        let mut guards = Vec::with_capacity(lines.len());
+        for line in lines.iter_mut() {
+            let (mut before, mut after) = (None, None);
+            if let Some(key) = guard_site(line, ck, plan) {
                 let id = plan.guards.remove(&key).ok_or("missing channel guard")?;
                 let guard = plan
                     .templates
                     .remove(&id)
                     .ok_or("missing channel guard body")?;
                 if matches!(plan.sites.get(&key), Some(Op::Method(_))) {
-                    out.push(guard)
+                    before = Some(guard);
                 } else {
                     after = Some(guard);
                 }
             }
-            rewrite(&mut line, ck, plan, calls, delay)?;
+            rewrite(line, ck, plan, calls, delay)?;
+            guards.push((before, after));
+        }
+        let mut out = Vec::with_capacity(lines.len());
+        for (line, (before, after)) in std::mem::take(lines).into_iter().zip(guards) {
+            out.extend(before);
+            let fails = failing(&line);
             out.push(line);
             out.extend(after);
+            // A child's panic became `return __sc_fail(..)`: the lines
+            // after it were already unreachable, and now would warn.
+            if fails {
+                break;
+            }
         }
         *lines = out;
         return Ok(());
@@ -707,9 +769,9 @@ fn rewrite(
             name: "Channel" | "Task",
             args,
         } if args.len() == 1 && matches!(*args[0].1, E::Type("int")) => {
-            n.1 = Box::new(E::Type("int"))
+            *n.1 = E::Type("int")
         }
-        E::Type("Scope") => n.1 = Box::new(E::Type("int")),
+        E::Type("Scope") => *n.1 = E::Type("int"),
         _ => {}
     }
     let mut status = Ok(());
@@ -788,10 +850,10 @@ fn rewrite(
             }
             _ => return Err("unsupported shared operation"),
         };
-        n.1 = Box::new(E::Call {
+        *n.1 = E::Call {
             name: (n.0, Box::new(E::Identifier(target))),
             args: Some(args),
-        });
+        };
         return Ok(());
     }
     if matches!(op, Op::Panic) {
@@ -802,7 +864,7 @@ fn rewrite(
             name: (n.0, Box::new(E::Identifier("__sc_fail"))),
             args: Some(vec![msg.clone()]),
         };
-        n.1 = Box::new(E::Return((n.0, Box::new(call))));
+        *n.1 = E::Return((n.0, Box::new(call)));
         return Ok(());
     }
     if matches!(op, Op::InspectScope) {
@@ -928,13 +990,13 @@ fn rewrite(
         return Err("expected original typed call");
     };
     match op {
-        Op::Direct(target) => name.1 = Box::new(E::Identifier(target)),
+        Op::Direct(target) => *name.1 = E::Identifier(target),
         Op::Method(target) => {
             let E::Access(recv, _) = name.1.as_ref() else {
                 return Err("missing method receiver");
             };
             args.get_or_insert_with(Vec::new).insert(0, recv.clone());
-            name.1 = Box::new(E::Identifier(target));
+            *name.1 = E::Identifier(target);
         }
         Op::Lift(index) => {
             let mut lambda = args
@@ -971,16 +1033,16 @@ fn rewrite(
             );
             *n = calls.remove(&index).ok_or("missing generated site")?;
         }
-        Op::Stop | Op::Take => {
+        Op::Stop | Op::Take | Op::TypedJoin => {
             let E::Access(recv, _) = name.1.as_ref() else {
                 return Err("task operation requires a receiver");
             };
             *args = Some(vec![recv.clone()]);
-            name.1 = Box::new(E::Identifier(if matches!(op, Op::Stop) {
-                "__sc_stop"
-            } else {
-                "__sc_take"
-            }));
+            *name.1 = E::Identifier(match op {
+                Op::Stop => "__sc_stop",
+                Op::Take => "__sc_take",
+                _ => "__sc_join_value",
+            });
         }
         Op::SharedNew
         | Op::SharedGet(_)
@@ -1088,11 +1150,9 @@ pub(super) fn lower(cache: &mut CachedAst, module: &str, checker: &Checker) -> C
         return Err("expected program");
     };
     for it in program.iter_mut() {
-        if let E::Function {
-            name,
-            returns: None,
-            ..
-        } = it.1.as_mut()
+        // A `main` returning Result keeps its Err report: HIR treats
+        // `__sc_root` as the program's main (`is_result_main`).
+        if let E::Function { name, .. } = it.1.as_mut()
             && *name == "main"
         {
             *name = "__sc_root"

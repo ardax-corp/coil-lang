@@ -14,10 +14,19 @@ fn main() {
 
 extern fn coil_task_entry() {
     if __sc_is_root() {
-        __sc_root();
+        let _ = __sc_root();
     } else if __sc_stopped() {
         __sc_finish(0);
     } else {
         __sc_dispatch(__sc_args());
     }
+}
+
+// A join whose typed value the scope returns unread: take the child's
+// result and keep only its success word.
+fn __sc_join_value(int id) -> int {
+    return match __sc_take(id) {
+        Result::Ok(value) => value,
+        Result::Err(_) => 0,
+    };
 }
