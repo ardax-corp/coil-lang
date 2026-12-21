@@ -1,0 +1,20 @@
+use toml::{Parser, Store};
+use env::{args,exit};
+use io::file::read_bytes;
+
+fn validate(Vec<byte> bytes) -> int {
+    let parser = new Parser(bytes,0,1,1,Store::new(),-1,-1);
+    return match parser.parse_document() {
+        Result::Ok(root) => if root == 0 { 0 } else { 1 },
+        Result::Err(_) => 2,
+    };
+}
+
+fn main() {
+    let a = match args() { Result::Ok(v)=>v, Result::Err(_)=>Vec::new(), };
+    if a.len() != 2 { exit(64); }
+    match read_bytes(a[1]) {
+        Result::Ok(b) => exit(validate(b)),
+        Result::Err(_) => exit(3),
+    }
+}

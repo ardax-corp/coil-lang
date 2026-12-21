@@ -666,3 +666,36 @@ locale and rounding mode. It searches for a shortest round-tripping decimal
 using libc in caller storage. The existing string copy and cleanup routines
 own the escaping text. This conservative conversion prioritizes agreement
 with hosted output over throughput.
+
+### Parsing a local dependency
+
+On x86-64 GNU Linux, use matching CLI and hosted archive builds, the pinned
+stdlib and TOML checkouts under DEPS and the hosted Spool binary identified
+in `scripts/runtime_free_spool.py`.
+
+```sh
+python3 -Bu scripts/runtime_free_parser.py target/debug DEPS
+python3 -Bu scripts/runtime_free_toml.py target/debug DEPS /absolute/path/to/spool
+```
+
+The validator reads one file and calls the dependency's full
+`Parser::parse_document`. It exits with 0 for a valid document, 2 for a
+parse error, 3 for a read error or 64 for incorrect usage. The test uses
+a disposable project, replays the native build arguments as arrays, checks
+the strict link map and injects allocation failures. The parser owns the
+store until validation finishes. Returning that store inside a wrapped
+`TomlValue` still requires additional aggregate ownership support.
+
+MIR destination propagation removes trivial receiver merges before checking
+exclusive use. Recursive calls require the same checked signature on the
+backedge and a verified result on completion. Indexed text replacement
+builds a detached copy before publishing it, so failed construction can
+drain the initialized prefix. This costs a copy of the entire row vector
+on each replacement. POSIX rename currently accepts only ignored results
+and immediate success tests. Inspecting the error requires its full payload.
+
+A synchronous native string parameter may borrow a NUL-terminated
+temporary. The caller drops a unique argument after the call. Repeated
+reads use the existing watched slot and its enclosing cleanup. Neither
+case permits returning an alias through a native string result. Native
+functions must honor the call-scoped borrow.

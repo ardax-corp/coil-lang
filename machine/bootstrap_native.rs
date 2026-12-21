@@ -25,6 +25,22 @@ pub(crate) fn number_cast(
     }
 }
 
+pub(crate) fn float_binary(
+    b: &mut FunctionBuilder<'_>,
+    op: native_mir::MirBinOp,
+    a: cranelift_codegen::ir::Value,
+    c: cranelift_codegen::ir::Value,
+) -> Option<cranelift_codegen::ir::Value> {
+    use native_mir::MirBinOp::*;
+    Some(match op {
+        Add => b.ins().fadd(a, c),
+        Sub => b.ins().fsub(a, c),
+        Mul => b.ins().fmul(a, c),
+        Div => b.ins().fdiv(a, c),
+        _ => return None,
+    })
+}
+
 pub(crate) fn float_condition(op: native_mir::MirCmpOp) -> Option<cranelift_codegen::ir::condcodes::FloatCC> {
     use cranelift_codegen::ir::condcodes::FloatCC;
     use native_mir::MirCmpOp::*;
@@ -376,6 +392,17 @@ fn emit_body(
                     } else {
                         (dest, b.ins().ineg(x))
                     }
+                }
+                MirInst::Bin {dest, op, lhs, rhs, ty: native_mir::MirTy::F64}
+                    if words.is_some() && matches!(op, native_mir::MirBinOp::Add | native_mir::MirBinOp::Sub
+                        | native_mir::MirBinOp::Mul | native_mir::MirBinOp::Div) =>
+                {
+                    use cranelift_codegen::ir::types::F64;
+                    let (l, r) = (read!(lhs), read!(rhs));
+                    let l = b.ins().bitcast(F64, MemFlagsData::new(), l);
+                    let r = b.ins().bitcast(F64, MemFlagsData::new(), r);
+                    let result = float_binary(&mut b, *op, l, r).expect("verified float operation");
+                    (dest, b.ins().bitcast(I64, MemFlagsData::new(), result))
                 }
                 MirInst::Bin {
                     dest, op, lhs, rhs, ..

@@ -591,6 +591,23 @@ impl State {
         uses: &[usize],
         returns: &BTreeMap<BlockId, ValueId>,
     ) -> Option<()> {
+        // Both lanes may pass through together without observing either.
+        // finish checks the complete shape before moving the watched fields.
+        if tail.is_empty()
+            && let Terminator::Return {
+                lo: Some(v),
+                hi: Some(h),
+                more,
+            } = term
+            && *v == id
+            && self.values.get(&id)?.status == Some(*h)
+            && more.is_empty()
+            && uses[id.index()] == 1
+            && uses[h.index()] == 1
+        {
+            self.remaining.insert(id, 1);
+            return Some(());
+        }
         let [
             Const {
                 dest: z,
@@ -906,6 +923,11 @@ impl State {
                         _ => return None,
                     }
                 }
+            }
+            Form::Integer if self.integer(*v) && self.values.get(v)?.status == *hi => {
+                let p = self.consume(*v)?;
+                words.extend([*v, p.status?]);
+                payload = Some(p);
             }
             Form::Integer => {
                 let tag = (*hi)?;

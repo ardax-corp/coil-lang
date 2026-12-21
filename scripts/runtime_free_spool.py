@@ -24,8 +24,8 @@ EXT = ".exe" if WINDOWS else ""
 STDLIB = "597d093c9d316048b9e3587e828ef391006555b1"
 
 
-def check_link(report, app, host):
-    audit(app)
+def check_link(report, app, host, *, threaded=True, defines=()):
+    audit(app, threaded=threaded)
     args = (report / "link.argv").read_text(encoding="utf-8").split("\0")
     print("strict link argv", json.dumps(args))
     assert (report / "linked.bin").read_bytes() == app.read_bytes()
@@ -37,7 +37,7 @@ def check_link(report, app, host):
         "x86_64-apple-darwin": "-DRF_INTEL",
         "aarch64-apple-darwin": "-DRF_ARM",
         "x86_64-pc-windows-gnu": "-DRF_WIN",
-    }[host], "-DRF_TEXT"]
+    }[host], *defines, *([] if threaded else ["-DRF_SINGLE"]), "-DRF_TEXT"]
     if WINDOWS:
         flags.append("-municode")
     elif sys.platform == "linux":

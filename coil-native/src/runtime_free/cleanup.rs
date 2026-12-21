@@ -327,6 +327,11 @@ pub(super) fn no_unwind(f: &MirFunc, fallible: &BTreeSet<u32>) -> bool {
                 )
         }
         Bin {
+            ty: MirTy::F64,
+            op: MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Div,
+            ..
+        } => true,
+        Bin {
             op: MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Div,
             ..
         } => false,

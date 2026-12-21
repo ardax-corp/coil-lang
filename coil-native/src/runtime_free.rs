@@ -10,7 +10,9 @@ use std::collections::BTreeSet;
 #[allow(dead_code)]
 #[path = "../../machine/bootstrap_native.rs"]
 mod bootstrap_native;
-pub(crate) use bootstrap_native::{AtomicWord, addressable_words, float_condition, number_cast};
+pub(crate) use bootstrap_native::{
+    AtomicWord, addressable_words, float_binary, float_condition, number_cast,
+};
 
 mod buffers;
 mod cleanup;
@@ -42,11 +44,14 @@ mod bootstrap_bytes {
             | "rf_report_panic"
             | "rf_exit" => (&[I64], Some(I64)),
             "free" => (&[I64], None),
-            "memcpy" | "coil_bootstrap_rf_assign" => (&[I64, I64, I64], Some(I64)),
+            "memcpy" | "coil_bootstrap_rf_slice" | "coil_bootstrap_rf_assign" => {
+                (&[I64, I64, I64], Some(I64))
+            }
             "coil_bootstrap_rf_pop" | "rf_valid_text" | "rf_channel_poll" | "rf_write" => {
                 (&[I64, I64], Some(I64))
             }
             "rf_arg"
+            | "coil_bootstrap_rf_adopt"
             | "coil_bootstrap_rf_byte_view"
             | "coil_bootstrap_string_offset"
             | "rf_equal"
@@ -329,6 +334,8 @@ fn specialize<'a>(
                             (kind, f.types[src.index()], to),
                             (MirCastKind::IntToFloat, MirTy::I64, MirTy::F64)
                                 | (MirCastKind::FloatToInt, MirTy::F64, MirTy::I64)
+                                | (MirCastKind::Word, MirTy::F64, MirTy::I64)
+                                | (MirCastKind::Word, MirTy::I64, MirTy::F64)
                         ) =>
                 {
                     public.insert(*src);
@@ -341,6 +348,20 @@ fn specialize<'a>(
                     ..
                 } if text && f.types[src.index()] == MirTy::Bool => {
                     public.insert(*src);
+                    b.insts.push(i.clone());
+                }
+                Bin {
+                    dest,
+                    lhs,
+                    rhs,
+                    ty: MirTy::F64,
+                    op: MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Div,
+                } if text
+                    && [dest, lhs, rhs]
+                        .iter()
+                        .all(|v| f.types[v.index()] == MirTy::F64) =>
+                {
+                    public.extend(i.operands());
                     b.insts.push(i.clone());
                 }
                 Bin {
@@ -608,7 +629,7 @@ pub fn object(
             let mut sig = crate::impl_signature(&module, body, false);
             // Local strict calls carry float bits in word registers, as do
             // their scalar-vector lanes. Never change native extern signatures.
-            for param in &mut sig.params {
+            for param in sig.params.iter_mut().chain(&mut sig.returns) {
                 if param.value_type == cranelift_codegen::ir::types::F64 {
                     param.value_type = I64;
                 }

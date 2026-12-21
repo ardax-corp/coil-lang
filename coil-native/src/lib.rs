@@ -14293,16 +14293,12 @@ impl<'a> Lower<'a> {
 
     fn fbin(&mut self, op: MirBinOp, a: cranelift_codegen::ir::Value, c: cranelift_codegen::ir::Value) -> Result<cranelift_codegen::ir::Value, String> {
         Ok(match op {
-            MirBinOp::Add => self.b.ins().fadd(a, c),
-            MirBinOp::Sub => self.b.ins().fsub(a, c),
-            MirBinOp::Mul => self.b.ins().fmul(a, c),
-            MirBinOp::Div => self.b.ins().fdiv(a, c),
             MirBinOp::Rem | MirBinOp::Pow => {
                 let f = if op == MirBinOp::Rem { self.fmod } else { self.powf };
                 let call = self.b.ins().call(f, &[a, c]);
                 self.b.inst_results(call)[0]
             }
-            _ => return Err("float bit op".into()),
+            _ => return runtime_free::float_binary(&mut self.b, op, a, c).ok_or_else(|| "float bit op".into()),
         })
     }
 

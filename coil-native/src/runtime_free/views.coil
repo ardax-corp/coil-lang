@@ -191,3 +191,38 @@ fn rf_from_bytes(int data, int length) -> int {
     if status < 0 { return rf_exit(65); }
     return 1;
 }
+
+extern "c" {
+    fn coil_bootstrap_rf_adopt(int slot, int text) -> int;
+    fn coil_bootstrap_rf_slice(int src, int first, int last) -> int;
+}
+
+// The ownership chain is ordered by initialized prefix. Replacing an
+// arbitrary entry cannot append a link in place. Build a detached prefix
+// in an already tracked scratch view. Keep all old owners (including the
+// source of the new value) alive until publication. An empty link is safe
+// to drain if the following allocation fails.
+fn rf_update_text(int slot, int index, int value, int line, int scratch) -> int {
+    let n = rf_view_length(slot);
+    if index < 0 || index >= n { return rf_report_panic(line); }
+    if n > 1152921504606846970 { return rf_exit(1); }
+    coil_bootstrap_rf_byte_view(scratch, n << 3);
+    let block = load64(scratch);
+    let i = 0;
+    while i < n {
+        let src = load64(wrapping_add(rf_items(slot), i << 3));
+        if i == index { src = value; }
+        let length = wrapping_add(i, 1);
+        store64(wrapping_add(scratch, 8), length);
+        coil_bootstrap_rf_adopt(scratch, 0);
+        let copy = coil_bootstrap_rf_slice(src, 0, 9223372036854775807);
+        if copy <= 1 { return rf_exit(1); }
+        store64(wrapping_add(load64(wrapping_add(block, 24)), 16), copy);
+        store64(wrapping_add(wrapping_add(block, 32), i << 3), copy);
+        i = length;
+    }
+    store64(wrapping_add(block, 8), n);
+    coil_bootstrap_rf_assign(slot, block, n);
+    coil_bootstrap_rf_assign(scratch, 0, 0);
+    return 0;
+}

@@ -1,0 +1,134 @@
+"""Linux x64 regressions. Run at repo root with BUILD and DEPS."""
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+import tempfile
+
+from runtime_free_discovery import check_allocations
+from runtime_free_smoke import audit
+
+
+def check_files(base, build, deps, src, name, before, after):
+    for strict in (False, True):
+        folder = base / f"{name}-{strict}"
+        folder.mkdir()
+        (folder / "directory").mkdir()
+        for filename, data in before.items():
+            (folder / filename).write_bytes(data)
+        exe = base / f"{name}-{strict}.bin"
+        archive = base / "missing.a" if strict else build / "libcoil.a"
+        sp.run([build / "coil", "package", "--no-build-cache", "--allow-exit",
+                "--allow-read", "--allow-write", "--root", deps / "stdlib/src",
+                src, "-o", exe, *(["--runtime-free"] if strict else [])],
+               check=True, env=dict(os.environ, COIL_RT_LIB=str(archive)))
+        if strict:
+            audit(exe, threaded=False)
+        sp.run([exe], cwd=folder, env={}, timeout=10, check=True)
+        assert (folder / "directory").is_dir()
+        assert {f.name: f.read_bytes() for f in folder.iterdir() if f.is_file()} == after
+    print(name, "hosted and strict filesystem effects matched")
+
+
+def check_present(base, build, deps):
+    # A payload-bearing callback must never take the absent specialization.
+    src = base / "present.coil"
+    src.write_bytes(Path("tests/runtime_free_parser/present.coil.in").read_bytes())
+    cmd = [build / "coil", "package", "--no-build-cache", "--allow-exit",
+           "--root", deps / "stdlib/src", src]
+    hosted = base / "present-host"
+    sp.run([*cmd, "-o", hosted], check=True,
+           env=dict(os.environ, COIL_RT_LIB=str(build / "libcoil.a")))
+    assert sp.run([hosted], cwd=base, env={}, timeout=10).returncode == 1
+    strict = base / "present-free"
+    result = sp.run([*cmd, "--runtime-free", "-o", strict], capture_output=True,
+                    env=dict(os.environ, COIL_RT_LIB=str(base / "missing.a")))
+    assert result.returncode and b"E0900" in result.stderr and not strict.exists(), result
+    print("payload callback correctly rejected")
+
+
+def check_temporary(base, build, deps):
+    # A synchronous C reader borrows the formatted path. Its return status
+    # must survive the drop, including when it reports an ordinary error.
+    src = base / "temporary.coil"
+    src.write_bytes(Path("tests/runtime_free_parser/temporary.coil.in").read_bytes())
+    (base / "reader.c").write_text(
+        '#include <stdint.h>\n#include <string.h>\n'
+        'const char *borrow(const char *p) {return p;}\n'
+        'int64_t read_path(const char *p) {return strcmp(p, "log π.txt") ? -1 : 0;}\n')
+    sp.run(["cc", "-c", "reader.c"], cwd=base, check=True)
+    sp.run(["ar", "rcs", "libreader.a", "reader.o"], cwd=base, check=True)
+    cmd = [build / "coil", "package", "--no-build-cache", "--allow-exit", "--allow-env",
+           "--allow-dload", "reader", "--dload-trusted", "reader",
+           "--link-static", f"reader={base}/libreader.a", "--root", deps / "stdlib/src", src]
+    cc = base / "reader-cc"
+    sp.run(["rustc", "tests/support/runtime_free_cc.rs", "-o", cc], check=True)
+    for mode in ("host", "free", "probe"):
+        exe = base / f"reader-{mode}"
+        archive = build / "libcoil.a" if mode == "host" else base / "missing.a"
+        env = dict(os.environ, COIL_RT_LIB=str(archive))
+        if mode == "probe":
+            env.update(CC_x86_64_unknown_linux_gnu=str(cc), RF_OBJCOPY="objcopy",
+                       RF_HEADER=str(Path("tests/runtime_free_text_faults.h").resolve()))
+        sp.run([*cmd, "-o", exe, *([] if mode == "host" else ["--runtime-free"])],
+               check=True, env=env)
+        if mode == "free":
+            audit(exe, threaded=False)
+        for name, status in [("log π", 0), ("bad", 7)]:
+            for n in range(32 if mode == "probe" else 1):
+                run = sp.run([exe], cwd=base, timeout=10, capture_output=True,
+                             env=dict(LOG_NAME=name, RF_PARSE_CASE="1", RF_RECORD_EXIT="1",
+                                      RF_FAULT=str(n)))
+                assert not run.stdout and not run.stderr, run
+                if not n:
+                    assert run.returncode == status, run
+                elif run.returncode == status:
+                    assert n > 1
+                    print(name, n - 1, "native text allocation failures passed")
+                    break
+                else:
+                    assert run.returncode == 1, run
+            else:
+                assert mode != "probe"
+    # A returned pointer can alias either a unique or a watched argument.
+    # Neither may be interpreted as a separately owned native result.
+    for rhs in ('""', "path"):
+        src.write_text('''use env::{exit, var};
+use string::format;
+extern "reader" { fn borrow(string path) -> string; }
+fn main() {
+    let stem = var("LOG_NAME").ok() ?? "log π";
+    let path = format("%s.txt", stem);
+    if borrow(path) == ''' + rhs + ''' { exit(7); }
+    exit(0);
+}
+''')
+        rejected = base / "alias"
+        result = sp.run([*cmd, "--runtime-free", "-o", rejected], capture_output=True,
+                        env=dict(os.environ, COIL_RT_LIB=str(base / "missing.a")))
+        assert result.returncode and b"ExternCall to borrow" in result.stderr, result
+        assert not rejected.exists()
+    print("unique and watched native string aliases correctly rejected")
+
+
+def gate(base, build, deps):
+    check_temporary(base, build, deps)
+    check_present(base, build, deps)
+    for name, count in [("scanner", 4), ("rows", 15), ("numbers", 0),
+                        ("absent", 0), ("rotate", None), ("rename", None)]:
+        src = base / f"{name}.coil"
+        src.write_bytes(Path(f"tests/runtime_free_parser/{name}.coil.in").read_bytes())
+        if count is not None:
+            check_allocations(base, build, deps, src, count)
+        elif name == "rotate":
+            check_files(base, build, deps, src, name,
+                        {"data": b"now", "data.1": b"old", "data.2": b"older"},
+                        {"data.1": b"now", "data.2": b"old"})
+        else:
+            check_files(base, build, deps, src, name,
+                        {"from π": b"new", "to 日": b"old"}, {"to 日": b"new"})
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as folder:
+        gate(Path(folder), *(Path(a).resolve() for a in sys.argv[1:]))

@@ -878,3 +878,46 @@ fn test_input(f: &mut MirFunc, head: BlockId, n: usize, input: ValueId, ok: Bloc
         not_taken: bad,
     });
 }
+
+// Only a known fieldless constructor may lose its allocation. Expose
+// the match as a constant branch to the existing MIR dead-edge pass.
+// An escaping value or a reachable payload read still requires a box.
+pub(super) fn specialize_tag(f: &mut MirFunc, input: ValueId, known: u32) -> Option<()> {
+    if f.cleanup.is_some() || f.types[input.index()] != MirTy::HeapRef {
+        return None;
+    }
+    let mut changed = false;
+    for b in &mut f.blocks {
+        if let Some(Terminator::JumpIfMatch {
+            scrutinee,
+            tag,
+            taken,
+            not_taken,
+            ref payloads,
+        }) = b.term
+            && scrutinee == input
+        {
+            if tag == known && !payloads.is_empty() {
+                return None;
+            }
+            let cond = fresh(&mut f.types);
+            f.types[cond.index()] = MirTy::Bool;
+            b.insts.push(Const {
+                dest: cond,
+                c: MirConst::Bool(tag == known),
+            });
+            b.term = Some(Terminator::Br {
+                cond,
+                taken,
+                not_taken,
+            });
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    native_mir::sccp(f);
+    f.verify().ok()?;
+    f.verify_dominance().ok()
+}
