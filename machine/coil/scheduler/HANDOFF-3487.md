@@ -39,6 +39,7 @@ With the compiler from #3490 (merged into `codex/runtime-free-aot` as e29ffd3) a
 | `tests/scheduler_parity/task_fail.coil` | pass (#3490: scope body returning `t.join()`, result main) |
 | `tests/scheduler_parity/no_task.coil` | pass (#3490: checked arithmetic in defer frames) |
 | `tests/tasks/sched_io_park_through_calls.coil` | pending: a `test` file (`--runtime-free` refuses `--include-tests`) that needs the public Stream binding, managed byte results and defer parity |
+| `tests/scheduler_parity/io_park.coil` | not run on this scheduler: `--runtime-free` refuses its Stream captures. Passes with `coil package --runtime coil` (#3495), which schedules tasks in `rt.coil` instead (`scheduler_parity.py --runtime-coil`) |
 
 Use the original sources unchanged. A successful plain control does not clear no_task. Channel and stream close deliver an error to a live waiter. Cancellation exits through cleanup. Keep the independent generator ordering issue #3489 separate.
 

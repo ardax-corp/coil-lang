@@ -34,6 +34,14 @@ Usage:
       [--strict-flag=--runtime-free --strict-flag=--strip-symbols=none]
       [--scheduler-pattern REGEX] [--json OUT.json] [--require-strict]
 
+`--runtime-coil` audits the general Coil runtime (`coil package --runtime
+coil`) in the strict column instead of the `--runtime-free` profile. It adds
+`io_park`, which needs public Stream reads. That build schedules tasks with
+the runtime's own scheduler (rt.coil), not machine/coil/scheduler, so a pass
+there says nothing about the #3487 worker. Its bodies carry numbered names
+(`coil_rt_fn_N`), so this mode audits the Rust runtime's absence only: it
+cannot tell whether the no-task binary contains the scheduler.
+
 The strict defaults preserve symbols for the #3487 / #3488 link audit.
 Use the scheduler's scope_parity.sh to include the opt-in lowering cases.
 """
@@ -57,7 +65,16 @@ CASES = {
     "no_task": (False, True),
 }
 
+# Run with --runtime-coil only: the --runtime-free profile has no Stream binding.
+RUNTIME_COIL_CASES = {"io_park": (True, True)}
+# Grants a fixture needs, and the FIFOs it opens in its working directory.
+CASE_FLAGS = {"io_park": ["--allow-read", "--allow-write"]}
+CASE_FIFOS = {"io_park": ["park.fifo"]}
+
 RUNTIME_PATTERN = r"libcoil(_rt|_load)?\.(?:a|so|dylib)|coil[_-]rt|coil_rt_|rust_eh_personality|__rust_|rust_begin_unwind|\.rlib\b"
+# The Coil runtime names its own bodies `coil_rt_*`, so only the Rust runtime's
+# library and symbols count against it. Every hosted build must still match.
+RUST_RUNTIME_PATTERN = r"libcoil(_rt|_load)?\.(?:a|so|dylib)|rust_eh_personality|__rust_|rust_begin_unwind|\.rlib\b"
 # Match symbols, not the task_park fixture path in a link command.
 SCHEDULER_PATTERN = (
     r"coil_bootstrap_task_|task_wait_events|\d+machine\d+task\d|machine::task::"
@@ -205,18 +222,24 @@ def main():
     ap.add_argument("--strict-flag", action="append", dest="strict_flags")
     ap.add_argument("--flag", action="append", default=[], help="grant or flag for every build, hosted and strict")
     ap.add_argument("--scheduler-pattern", default=SCHEDULER_PATTERN)
-    ap.add_argument("--runtime-pattern", default=RUNTIME_PATTERN)
+    ap.add_argument("--runtime-pattern")
     ap.add_argument("--timeout", type=int, default=60, help="seconds per program run")
     ap.add_argument("--json")
     ap.add_argument("--require-strict", action="store_true")
     ap.add_argument("--typed-scopes", action="store_true", help="enable experimental strict compiler task lowering")
+    ap.add_argument("--runtime-coil", action="store_true",
+                    help="audit `coil package --runtime coil` in the strict column, with the Stream fixtures")
     ap.add_argument("--context-lib", type=Path, help="local #3487 provider archive")
     ap.add_argument("--only", action="append", help="fixture names to run")
     ap.add_argument("--fixtures", default=str(FIXTURES), help="fixture directory (default tests/scheduler_parity)")
     ap.add_argument("--case", action="append", metavar="NAME[:notask][:fail]",
                     help="run these fixtures instead of the built-in list (a self-check against another profile)")
     a = ap.parse_args()
-    strict_flags = a.strict_flags or ["--runtime-free", "--strip-symbols=none", "--fold-calls=off"]
+    if a.runtime_coil and a.typed_scopes:
+        ap.error("--runtime-coil has its own scheduler and cannot use --typed-scopes")
+    a.runtime_pattern = a.runtime_pattern or (RUST_RUNTIME_PATTERN if a.runtime_coil else RUNTIME_PATTERN)
+    profile = "--runtime=coil" if a.runtime_coil else "--runtime-free"
+    strict_flags = a.strict_flags or [profile, "--strip-symbols=none", "--fold-calls=off"]
     suffix = ".exe" if os.name == "nt" else ""
     cli = Path(a.bin).resolve() / ("coil" + suffix)
     real_cc = os.environ.get("CC", "cc")
@@ -227,6 +250,8 @@ def main():
         if not a.context_lib or a.case:
             ap.error("--typed-scopes requires --context-lib and the built-in cases")
         cases = {**CASES, **CONTROLS}
+    if a.runtime_coil:
+        cases = {**CASES, **RUNTIME_COIL_CASES}
     if a.only and not a.case and set(a.only) - cases.keys():
         ap.error("unknown fixture")
     if a.case:
@@ -255,9 +280,12 @@ def main():
             row = {"fixture": name, "tasks": uses_tasks,
                    "strict_path": "original source, typed pass enabled" if a.typed_scopes else "original source"}
             notes = []
+            flags = [*a.flag, *CASE_FLAGS.get(name, [])]
+            for fifo in CASE_FIFOS.get(name, []):
+                os.mkfifo(work / fifo)
 
             # Hosted, JIT.
-            cmd = [str(cli), *a.flag] + (["--root", a.root] if a.root else []) + [src.name]
+            cmd = [str(cli), *flags] + (["--root", a.root] if a.root else []) + [src.name]
             jit = outcome(*run(cmd, cwd=tmp, timeout=a.timeout, input=stdin))
 
             def hosted_ok(o, label):
@@ -277,7 +305,7 @@ def main():
 
             # Hosted, AOT with libcoil.a (also the negative control).
             app = work / ("hosted-" + name + suffix)
-            code, log, links = package(cli, src, app, a.flag, a.root, work, real_cc)
+            code, log, links = package(cli, src, app, flags, a.root, work, real_cc)
             if code != 0:
                 row["hosted_aot"] = PENDING
                 notes.append("hosted-aot: package failed: " + (log.strip().splitlines() or ["?"])[-1])
@@ -312,7 +340,7 @@ def main():
                 # The GNU map lists dynamic imports in its cross references.
                 extra = ["--link-arg=-Wl,--cref", "--root", str(SCHEDULER), "--allow-dload", "context",
                          "--dload-trusted", "context", "--link-static", f"context={a.context_lib.resolve()}"]
-            code, log, links = package(cli, src, sapp, [*a.flag, *strict_flags, *extra],
+            code, log, links = package(cli, src, sapp, [*flags, *strict_flags, *extra],
                                        a.root, work, real_cc, missing_rt=True, typed_scopes=a.typed_scopes)
             if code != 0:
                 row["strict"] = PENDING
@@ -330,7 +358,7 @@ def main():
                     problems.append(f"links the runtime: {rt}")
                 if not uses_tasks and sch:
                     problems.append(f"no-task binary contains the scheduler: {sch}")
-                if uses_tasks:
+                if uses_tasks and not a.runtime_coil:
                     for symbol in ("coil_task_entry", "coil_exchange_roots", "context_bind", "swapcontext"):
                         if not re.search(rf"\b{symbol}\b", au["symbols"]) or symbol not in au["link_map"]:
                             problems.append(f"missing scheduler symbol or map entry: {symbol}")

@@ -19,6 +19,7 @@ the `cleanup ...` event lines; hosted results must also match
 | `task_park` | yes | 0 | a child parks on a channel two ordinary calls deep, resumes with its locals and the sent value; a sibling is cancelled while parked there |
 | `task_fail` | yes | non-zero | a sibling panic cancels a child parked two calls deep; `main` ends with `Err` |
 | `no_task` | no | 0 | the same helper and `defer` shape without the `task` module |
+| `io_park` | yes | 0 | a child parks in a `Stream` read two ordinary calls deep: it resumes with its locals and the bytes, is cancelled there, and has its stream closed there (`--runtime-coil` only) |
 
 ## Link audit
 
@@ -51,6 +52,19 @@ runs each original source unchanged. It also exercises eight typed
 scope controls and the `plain` app. These nine cases require strict parity. They cannot satisfy
 the original fixtures below. A hosted binary may include both the
 scheduler and coil-rt, including in the no-task case.
+
+## The general Coil runtime
+
+`--runtime-coil` builds the strict column with `coil package --runtime coil`
+(#3495 on `codex/runtime-free-aot`) and adds `io_park`, which reads a FIFO
+the harness makes. All four fixtures pass there at fc8fd01, on Linux x86-64.
+
+This mode does not exercise `machine/coil/scheduler`: the runtime schedules
+tasks itself, in `compiler/src/prelude/rt.coil`. The audit checks that no
+Rust runtime is linked. It cannot check that `no_task` leaves the scheduler
+out, because that runtime's functions carry numbered names. The mode refuses
+sockets, so `tests/tasks/sched_io_park_through_calls.coil` still runs on the
+hosted engines only.
 
 ## Pending
 
@@ -85,6 +99,9 @@ COIL_RT_PLAIN=1 sh scripts/build_runtime.sh   # libcoil.a for hosted-aot
 python3 scripts/scheduler_parity.py --bin target/release \
   --root ../coil-stdlib/src --json /tmp/parity.json
 ```
+
+With a compiler built from `codex/runtime-free-aot`, add `--runtime-coil
+--require-strict` for the general Coil runtime.
 
 Self-check of the strict path against another profile's fixtures:
 `--fixtures DIR --case NAME[:notask][:fail]` (repeatable). A `<name>.stdin`

@@ -1,0 +1,88 @@
+// A task parks in a stream read two ordinary calls below its entry. The
+// harness makes `park.fifo` in the working directory; both ends are opened
+// read-write, so the read waits for bytes and never sees an end of file.
+// `yield_now` runs each new task up to its read, with no sleeps.
+use io::open;
+use io::Stream;
+use io::IoError;
+use io::close;
+use io::write;
+use io::sync::eprintln;
+use io::sync::println;
+use io::sync::read_exact;
+use task::{scope, Scope, Task, TaskError};
+use string::to_bytes;
+
+fn opened() -> Stream {
+    return match open("park.fifo", "rw") {
+        Result::Ok(s) => s,
+        Result::Err(_) => panic "open",
+    };
+}
+
+fn inner(Stream c, int seed, string who) -> int {
+    let b_local = seed * 5;
+    defer use (who) {
+        let _ = println("cleanup inner " + who);
+    }
+    let buf: Vec<byte> = [0, 0, 0];
+    let _ = println("park " + who);
+    let n = match read_exact(c, buf) {
+        Result::Ok(Option::Some(n)) => n * 100 + buf[0] as int,
+        Result::Ok(Option::None) => 0,
+        Result::Err(IoError::AlreadyClosed) => -1,
+        Result::Err(_) => -2,
+    };
+    let _ = println("resume " + who);
+    return n * 100 + b_local;
+}
+
+fn outer(Stream c, int seed, string who) -> int {
+    let a_local = seed * 3;
+    defer use (who) {
+        let _ = println("cleanup outer " + who);
+    }
+    let _ = println("enter " + who);
+    let got = inner(c, seed + 1, who);
+    let _ = println("return " + who);
+    return got * 1000 + a_local;
+}
+
+fn start(Scope s, Stream c, int seed, string who) -> Task<int> {
+    return s.spawn(fn () use (c, seed, who) => outer(c, seed, who));
+}
+
+fn joined(Task<int> t) -> string {
+    return match t.join() {
+        Result::Ok(n) => n.show(),
+        Result::Err(TaskError::Cancelled) => "cancelled",
+        Result::Err(_) => "failed",
+    };
+}
+
+fn main() {
+    let r = opened();
+    let w = opened();
+    let _ = scope(fn (Scope s) use (r, w) {
+        let a = start(s, r, 7, "a");
+        task::yield_now();
+        let _ = println("a parked");
+        let _ = write(w, to_bytes("ABC"));
+        let _ = println("a " + joined(a));
+
+        let b = start(s, r, 2, "b");
+        task::yield_now();
+        let _ = println("b parked");
+        b.cancel();
+        let _ = println("b " + joined(b));
+
+        let c = start(s, r, 4, "c");
+        task::yield_now();
+        let _ = println("c parked");
+        let _ = close(r);
+        let _ = println("c " + joined(c));
+        return 0;
+    });
+    let _ = close(w);
+    let _ = eprintln("stderr done");
+}
