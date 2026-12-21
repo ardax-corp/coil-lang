@@ -594,8 +594,7 @@ impl Heap {
         let arr = array.as_mut();
         let ArrayData::Words(words) = &mut arr.data else { return None };
         if end > words.capacity() {
-            let grow = growth_extra(words, n, false)?;
-            words.try_reserve_exact(grow).ok()?;
+            words.try_reserve(n).then_some(())?;
         }
         // The local count and initialized suffix commit without allocation
         // or a callback. Value is Copy and resize publishes the final length.

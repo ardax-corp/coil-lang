@@ -21,6 +21,8 @@ const V_ROTATE = 5;
 
 const V_RELEASE = 6;
 
+const V_RETAIN = 7;
+
 #[no_alloc]
 fn vector_edit(int header, int request) -> int {
     let data = load64(header);
@@ -35,8 +37,27 @@ fn vector_edit(int header, int request) -> int {
     let added = load64(wrapping_add(request, 32));
     let source = load64(wrapping_add(request, 40));
     let limit = load64(wrapping_add(request, 48));
-    if shift < 0 || shift > 3 || op < 0 || op > V_RELEASE || len < 0 || cap < len || cap > limit {
+    if shift < 0 || shift > 3 || op < 0 || op > V_RETAIN || len < 0 || cap < len || cap > limit {
         return 0;
+    }
+    if op == V_RETAIN {
+        let i = 0;
+        let kept = 0;
+        while i < len {
+            if load64(wrapping_add(source, i << 3)) != 0 {
+                if kept != i {
+                    copy(
+                        wrapping_add(data, kept << shift),
+                        wrapping_add(data, i << shift),
+                        1 << shift,
+                    );
+                }
+                kept = wrapping_add(kept, 1);
+            }
+            i = wrapping_add(i, 1);
+        }
+        store64(len_at, kept);
+        return 1;
     }
     if op == V_RELEASE {
         if cap > 0 {

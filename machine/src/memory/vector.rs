@@ -1,0 +1,279 @@
+//! Typed views of the private Coil vector descriptor. Only the heap adapter
+//! converts between allocator-owned buffers and a descriptor. T is a physical
+//! slot (u8, f32 or Value), never a Rust owner of a managed object.
+use super::{ByteAllocator, RawBuf};
+use allocator_api2::alloc::Allocator;
+use std::alloc::Layout;
+use std::ops::{Deref, DerefMut, Range};
+use std::ptr::NonNull;
+
+#[repr(C)]
+pub struct Vector<T: Copy> {
+    ptr: NonNull<T>,
+    len: usize,
+    cap: usize,
+}
+
+// Like a boxed slice, the descriptor uniquely owns the allocation. Its prefix
+// keeps the allocating pool live across thread handoffs.
+unsafe impl<T: Copy + Send> Send for Vector<T> {}
+unsafe impl<T: Copy + Sync> Sync for Vector<T> {}
+
+#[repr(u64)]
+enum Edit {
+    Reserve,
+    Exact,
+    Splice,
+    Fill,
+    WordPush,
+    Rotate,
+    Release,
+    Retain,
+}
+
+unsafe extern "C" {
+    fn coil_bootstrap_vector_edit(ctx: *const u64, header: u64, request: u64) -> u64;
+}
+
+// Byte operations only. The linked Coil code supplies checked byte lengths,
+// the original allocation size and the initialized ranges to move.
+unsafe extern "C" fn bytes<T>(op: u64, a: u64, b: u64, c: u64) -> u64 {
+    let layout = |n| Layout::from_size_align(n as usize, align_of::<T>()).unwrap();
+    unsafe {
+        let block = match op as u16 {
+            common::MEM_HOST_ALLOC_ID => ByteAllocator.allocate(layout(a)),
+            common::MEM_HOST_RESIZE_ID => {
+                ByteAllocator.grow(NonNull::new_unchecked(a as *mut u8), layout(b), layout(c))
+            }
+            common::MEM_HOST_FREE_ID => {
+                ByteAllocator.deallocate(NonNull::new_unchecked(a as *mut u8), layout(b));
+                return 0;
+            }
+            common::MEM_COPY_ID => {
+                std::ptr::copy(b as *const u8, a as *mut u8, c as usize);
+                return 0;
+            }
+            _ => unreachable!(),
+        };
+        block.map_or(0, |p| p.cast::<u8>().as_ptr() as u64)
+    }
+}
+
+impl<T: Copy> Vector<T> {
+    pub(super) const OFFSETS: [u32; 3] = [
+        std::mem::offset_of!(Self, ptr) as u32,
+        std::mem::offset_of!(Self, len) as u32,
+        std::mem::offset_of!(Self, cap) as u32,
+    ];
+
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        const {
+            assert!(matches!(size_of::<T>(), 1 | 4 | 8));
+        }
+        let mut v = Self {
+            ptr: NonNull::dangling(),
+            len: 0,
+            cap: 0,
+        };
+        if cap != 0 {
+            assert!(
+                v.edit(Edit::Exact, 0, 0, cap, 0),
+                "vector allocation failed"
+            );
+        }
+        v
+    }
+
+    pub(crate) fn from_slice(src: &[T], cap: usize) -> Self {
+        let mut v = Self::with_capacity(cap);
+        v.extend_from_slice(src);
+        v
+    }
+
+    fn edit(&mut self, op: Edit, at: usize, remove: usize, add: usize, source: u64) -> bool {
+        let services = [bytes::<T> as *const () as u64, 0];
+        let mut header = [self.ptr.as_ptr() as u64, self.len as u64, self.cap as u64];
+        let request = [
+            size_of::<T>().trailing_zeros() as u64,
+            op as u64,
+            at as u64,
+            remove as u64,
+            add as u64,
+            source,
+            (isize::MAX as usize / size_of::<T>()) as u64,
+        ];
+        // SAFETY: the two arrays and any source/scratch are live through this
+        // synchronous call. The Coil function checks bounds before mutation.
+        let ok = unsafe {
+            coil_bootstrap_vector_edit(
+                services.as_ptr(),
+                header.as_mut_ptr() as u64,
+                request.as_ptr() as u64,
+            )
+        };
+        if ok == 0 {
+            return false;
+        }
+        self.ptr = NonNull::new(header[0] as *mut T).unwrap_or_else(NonNull::dangling);
+        self.len = header[1] as usize;
+        self.cap = header[2] as usize;
+        true
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    pub fn reserve(&mut self, extra: usize) {
+        assert!(self.try_reserve(extra), "vector capacity overflow");
+    }
+
+    pub(super) fn try_reserve(&mut self, extra: usize) -> bool {
+        extra <= self.cap - self.len || self.edit(Edit::Reserve, self.len, 0, extra, 0)
+    }
+
+    pub(super) fn push_slot(&mut self, value: T, word: bool) {
+        let op = if word { Edit::WordPush } else { Edit::Splice };
+        assert!(
+            self.edit(op, self.len, 0, 1, &value as *const T as u64),
+            "vector push failed"
+        );
+    }
+
+    pub fn push(&mut self, value: T) {
+        self.push_slot(value, false);
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        Some(self.remove(self.len.checked_sub(1)?))
+    }
+
+    pub fn insert(&mut self, i: usize, value: T) {
+        self.insert_slice(i, &[value]);
+    }
+
+    pub(super) fn insert_slice(&mut self, i: usize, src: &[T]) {
+        assert!(
+            self.edit(Edit::Splice, i, 0, src.len(), src.as_ptr() as u64),
+            "vector insert failed"
+        );
+    }
+
+    pub fn extend_from_slice(&mut self, src: &[T]) {
+        self.insert_slice(self.len, src);
+    }
+
+    pub fn remove(&mut self, i: usize) -> T {
+        let value = self[i];
+        self.erase(i..i + 1);
+        value
+    }
+
+    pub(super) fn erase(&mut self, r: Range<usize>) {
+        assert!(self.edit(
+            Edit::Splice,
+            r.start,
+            r.end.checked_sub(r.start).unwrap(),
+            0,
+            0
+        ));
+    }
+
+    pub(super) fn rotate_last(&mut self, i: usize, width: usize) {
+        let mut tmp = [std::mem::MaybeUninit::<T>::uninit(); 255];
+        assert!(width <= tmp.len());
+        assert!(self.edit(Edit::Rotate, i, width, width, tmp.as_mut_ptr() as u64));
+    }
+
+    pub(crate) fn retain_live(&mut self, live: &[common::Value]) {
+        assert_eq!(self.len, live.len());
+        assert!(self.edit(Edit::Retain, 0, 0, 0, live.as_ptr() as u64));
+    }
+
+    pub fn truncate(&mut self, n: usize) {
+        if n < self.len {
+            self.erase(n..self.len);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.truncate(0);
+    }
+
+    pub fn resize(&mut self, n: usize, value: T) {
+        if n > self.len {
+            assert!(self.edit(
+                Edit::Fill,
+                self.len,
+                0,
+                n - self.len,
+                &value as *const T as u64
+            ));
+        } else {
+            self.truncate(n);
+        }
+    }
+
+    pub(crate) fn into_raw(self) -> RawBuf<T> {
+        let v = std::mem::ManuallyDrop::new(self);
+        // SAFETY: transfers the only owner, preserving layout and allocator.
+        unsafe { RawBuf::from_raw_parts_in(v.ptr.as_ptr(), v.len, v.cap, ByteAllocator) }
+    }
+}
+
+impl<T: Copy> From<RawBuf<T>> for Vector<T> {
+    fn from(v: RawBuf<T>) -> Self {
+        const {
+            assert!(matches!(size_of::<T>(), 1 | 4 | 8));
+        }
+        let (ptr, len, cap, _) = v.into_raw_parts_with_alloc();
+        Self {
+            ptr: NonNull::new(ptr).unwrap(),
+            len,
+            cap,
+        }
+    }
+}
+
+impl<T: Copy> Drop for Vector<T> {
+    fn drop(&mut self) {
+        if self.cap != 0 {
+            assert!(self.edit(Edit::Release, 0, 0, 0, 0));
+        }
+    }
+}
+
+impl<T: Copy> Deref for Vector<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        // SAFETY: the initialized prefix belongs to this descriptor.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+impl<T: Copy> DerefMut for Vector<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        // SAFETY: the exclusive borrow covers the initialized prefix.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+impl<T: Copy> Clone for Vector<T> {
+    fn clone(&self) -> Self {
+        let mut v = Self::with_capacity(self.len);
+        v.extend_from_slice(self);
+        v
+    }
+}
+impl<T: Copy> Extend<T> for Vector<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        for value in iter {
+            self.push(value);
+        }
+    }
+}
+impl<'a, T: Copy> IntoIterator for &'a Vector<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}

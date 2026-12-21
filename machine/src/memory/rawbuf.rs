@@ -454,7 +454,7 @@ mod tests {
         s.rc_inc();
         let word = Value::from(s.addr());
         words.push(word);
-        let rows = ObjArray::from_raw_words(words).of_kind(common::WORD_POINTER);
+        let rows = ObjArray::from_raw_words(words.into()).of_kind(common::WORD_POINTER);
         let (holder, mut array) = heap.alloc(rows, Object::Array);
         holder.rc_inc();
         assert_eq!(heap.rc_fill_words(array, word, 4), None);

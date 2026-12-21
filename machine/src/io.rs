@@ -1570,7 +1570,7 @@ pub fn to_bytes(heap: &mut Heap, s: Value) -> Value {
     // One pass over the string's bytes (no intermediate `String` copy).
     let text = heap.str_at(s.bits());
     let src = text.as_ref().map_or(&[][..], |gc| gc.as_ref().data.as_bytes());
-    let mut bytes = crate::memory::rawbuf::with_capacity(src.len());
+    let mut bytes = crate::memory::Vector::with_capacity(src.len());
     bytes.extend_from_slice(src);
     let (obj, _) = heap.alloc(ObjArray::from_raw_bytes(bytes), Object::Array);
     Value::from(obj.addr())

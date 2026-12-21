@@ -22,14 +22,13 @@ const IO_REACTOR_HOOKS: [&str; 7] = ["register", "poll_set", "observe", "disarm"
 const TASK_PARK_HOOKS: [&str; 2] = ["park_wait", "settle_waits"];
 
 // Each planner's name in the build input and its `coil_bootstrap_` symbol.
-const PRIVATE_PLANS: [(&str, &str); 10] = [
+const PRIVATE_PLANS: [(&str, &str); 9] = [
     ("chunk_transition", "rc_chunk_transition"),
     ("detach_level", "rc_detach_level"),
     ("spill_plan", "rc_spill_plan"),
     ("vector_release", "rc_vector_release"),
     ("map_capacity", "rc_map_capacity"),
     ("vector_edit", "vector_edit"),
-    ("vector_capacity", "rc_vector_capacity"),
     ("string_growth", "rc_string_growth"),
     ("string_retention", "rc_string_retention"),
     ("worker_plan", "thread_worker_plan"),

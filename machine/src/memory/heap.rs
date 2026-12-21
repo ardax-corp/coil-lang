@@ -3466,46 +3466,11 @@ impl From<&str> for ObjString {
 
 use super::{RawBuf, rawbuf};
 
-/// Size a managed vector in physical elements. The caller retains the
-/// original allocator and publishes no length change until growth succeeds.
-#[inline]
-fn growth_extra<T>(buf: &RawBuf<T>, extra: usize, word_push: bool) -> Option<usize> {
-    unsafe extern "C" {
-        fn coil_bootstrap_rc_vector_capacity(ctx: *const u64, current: u64, request: i64) -> u64;
-    }
-    let need = buf.len().checked_add(extra)?;
-    let required = i64::try_from(need).ok()?;
-    let request = if word_push { 0 } else if size_of::<T>() == 1 { -required } else { required };
-    // SAFETY: a private, pure scalar function. The capacity is bounded
-    // by the live allocation and no pointer or allocator crosses the call.
-    let cap = unsafe { coil_bootstrap_rc_vector_capacity(std::ptr::null(), buf.capacity() as u64, request) };
-    let cap = usize::try_from(cap).ok()?;
-    if cap < need || cap > isize::MAX as usize / size_of::<T>() {
-        return None;
-    }
-    Some(cap - buf.len())
-}
-
-#[cold]
-#[inline(never)]
-fn grow_elements<T>(buf: &mut RawBuf<T>, extra: usize, word_push: bool) {
-    let grow = growth_extra(buf, extra, word_push).expect("vector capacity overflow");
-    buf.reserve_exact(grow);
-}
+use super::Vector;
 
 #[inline]
-pub(crate) fn reserve_elements<T>(buf: &mut RawBuf<T>, extra: usize) {
-    if extra > buf.capacity() - buf.len() {
-        grow_elements(buf, extra, false);
-    }
-}
-
-#[inline]
-fn push_element<T>(buf: &mut RawBuf<T>, value: T, word_push: bool) {
-    if let Err(value) = buf.push_within_capacity(value) {
-        grow_elements(buf, 1, word_push);
-        assert!(buf.push_within_capacity(value).is_ok(), "missing reserved vector slot");
-    }
+pub(crate) fn reserve_elements<T: Copy>(buf: &mut Vector<T>, extra: usize) {
+    buf.reserve(extra);
 }
 
 /// Element storage of an [`ObjArray`].
@@ -3521,20 +3486,20 @@ fn push_element<T>(buf: &mut RawBuf<T>, value: T, word_push: bool) {
 #[repr(u8)]
 enum ArrayData {
     /// One word per element.
-    Words(RawBuf<Value>),
-    Bytes(RawBuf<u8>),
+    Words(Vector<Value>),
+    Bytes(Vector<u8>),
     /// `k` words per element, element `i` at `words[i * k..][..k]`: a
     /// `Vec` of a two-word type (`Option<int>`, `(int, float)`) keeps
     /// both words in place (`MakeArrayK` stamps it from the element
     /// layout). One-word reads and writes refuse it: only the lane API
     /// below and code that knows the stride touch it.
     /// `k` is [`ObjArray::stride`].
-    Lanes { words: RawBuf<Value> },
+    Lanes { words: Vector<Value> },
     /// One `f32` per element (a `Vec<float32>`, stamped
     /// [`common::WORD_F32`]). Lossless like `Bytes`: it holds only words
     /// that are a double whose value an `f32` holds exactly (every
     /// `float32`), and a read widens the single back to that same word.
-    Singles(RawBuf<f32>),
+    Singles(Vector<f32>),
 }
 
 /// `coil_native_view`'s state for a view (`0`: no view): loads and
@@ -3736,12 +3701,14 @@ pub fn string_slots() -> StringSlots {
     }
     // Obtain the checked byte-vector offsets before entering the string
     // initializer. No allocator or strategy callback runs inside it.
-    let bytes = byte_array_layout();
+    let mut text = rawbuf::with_capacity(5);
+    text.push(1u8);
+    let offsets = vec_slots(std::ptr::from_ref(&text).cast(), &text);
     *SLOTS.get_or_init(|| {
         let header = GcHeader::new();
         let kind_at = (header.kind.as_ptr() as usize - std::ptr::from_ref(&header) as usize) as u32;
         let d = (std::mem::offset_of!(GcData<ObjString>, data) + std::mem::offset_of!(ObjString, data)) as u32;
-        let v = super::strbuf::view_layout(bytes.words);
+        let v = super::strbuf::view_layout(offsets);
         StringSlots {
             kind_at,
             kind: KIND_STRING,
@@ -3783,8 +3750,11 @@ fn vec_slots<T>(base: *const u8, v: &RawBuf<T>) -> [u32; 3] {
     [ptr, len, cap].map(|i| at as u32 + i * std::mem::size_of::<usize>() as u32)
 }
 
-/// The byte array and OwnedText contain exactly the same RawBuf<u8>.
-/// Keep the vector-relative offsets, independent of the containing tag.
+fn vector_slots<T: Copy>(base: *const u8, v: &Vector<T>) -> [u32; 3] {
+    let at = std::ptr::from_ref(v) as usize - base as usize;
+    Vector::<T>::OFFSETS.map(|o| at as u32 + o)
+}
+
 #[derive(Clone, Copy)]
 struct ByteArrayLayout {
     tag: u8,
@@ -3808,7 +3778,7 @@ fn byte_array_layout() -> ByteArrayLayout {
         // SAFETY: ArrayData is repr(u8), with the tag at byte zero.
         tag: unsafe { *std::ptr::from_ref(&b.data).cast::<u8>() },
         field: (base as usize - std::ptr::from_ref(&b) as usize) as u32,
-        words: vec_slots(base, bv),
+        words: vector_slots(base, bv),
     };
     #[cfg(feature = "string-audit")]
     // SAFETY: bv holds a nonempty byte allocation from ByteAllocator.
@@ -3828,14 +3798,14 @@ pub fn array_slots() -> ArraySlots {
     a.push(Value::from(1_i64));
     let base = std::ptr::from_ref(&a).cast::<u8>();
     let ArrayData::Words(v) = &a.data else { unreachable!("a new array holds words") };
-    let [ptr_at, len_at, cap_at] = vec_slots(base, v).map(|o| data + o);
+    let [ptr_at, len_at, cap_at] = vector_slots(base, v).map(|o| data + o);
     let bytes = byte_array_layout();
     let [bytes_ptr_at, bytes_len_at, bytes_cap_at] = bytes.words.map(|o| data + bytes.field + o);
     let mut singles = Vec::with_capacity(5);
     singles.push(1.0f32);
     let s = ObjArray::from_singles(singles);
     let ArrayData::Singles(sv) = &s.data else { unreachable!("an array from singles holds singles") };
-    let [singles_ptr_at, singles_len_at, singles_cap_at] = vec_slots(std::ptr::from_ref(&s).cast(), sv).map(|o| data + o);
+    let [singles_ptr_at, singles_len_at, singles_cap_at] = vector_slots(std::ptr::from_ref(&s).cast(), sv).map(|o| data + o);
     ArraySlots {
         kind_at: at(std::ptr::from_ref(&header).cast(), header.kind.as_ptr()),
         kind: KIND_ARRAY,
@@ -3861,10 +3831,10 @@ pub fn array_slots() -> ArraySlots {
 impl ObjArray {
     /// Conservative: any element may be a reference.
     pub fn new(elements: Vec<Value>) -> Self {
-        Self::from_raw_words(rawbuf::from_vec(elements))
+        Self::from_raw_words(Vector::from_slice(&elements, elements.capacity()))
     }
 
-    pub(crate) fn from_raw_words(elements: RawBuf<Value>) -> Self {
+    pub(crate) fn from_raw_words(elements: Vector<Value>) -> Self {
         let may_hold_refs = !elements.is_empty();
         Self {
             accounted: elements.capacity() * mem::size_of::<Value>(),
@@ -3878,10 +3848,10 @@ impl ObjArray {
 
     /// Classify `elements` against `heap` up front.
     pub fn from_values(elements: Vec<Value>, heap: &Heap) -> Self {
-        Self::from_raw_values(rawbuf::from_vec(elements), heap)
+        Self::from_raw_values(Vector::from_slice(&elements, elements.capacity()), heap)
     }
 
-    pub(crate) fn from_raw_values(elements: RawBuf<Value>, heap: &Heap) -> Self {
+    pub(crate) fn from_raw_values(elements: Vector<Value>, heap: &Heap) -> Self {
         let may_hold_refs = elements.iter().any(|v| heap.may_be_ref(*v));
         Self { may_hold_refs, ..Self::from_raw_words(elements) }
     }
@@ -3896,7 +3866,7 @@ impl ObjArray {
     pub fn with_capacity(n: usize) -> Self {
         Self {
             accounted: n * mem::size_of::<Value>(),
-            data: ArrayData::Words(rawbuf::with_capacity(n)),
+            data: ArrayData::Words(Vector::with_capacity(n)),
             may_hold_refs: false,
             elem_kind: common::WORD_UNKNOWN,
             stride: 1,
@@ -3906,10 +3876,10 @@ impl ObjArray {
 
     /// A packed byte array (one byte per element).
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
-        Self::from_raw_bytes(rawbuf::from_vec(bytes))
+        Self::from_raw_bytes(Vector::from_slice(&bytes, bytes.capacity()))
     }
 
-    pub(crate) fn from_raw_bytes(bytes: RawBuf<u8>) -> Self {
+    pub(crate) fn from_raw_bytes(bytes: Vector<u8>) -> Self {
         Self {
             accounted: bytes.capacity(),
             data: ArrayData::Bytes(bytes),
@@ -3924,7 +3894,7 @@ impl ObjArray {
     pub fn from_singles(singles: Vec<f32>) -> Self {
         Self {
             accounted: singles.capacity() * mem::size_of::<f32>(),
-            data: ArrayData::Singles(rawbuf::from_vec(singles)),
+            data: ArrayData::Singles(Vector::from_slice(&singles, singles.capacity())),
             may_hold_refs: false,
             elem_kind: common::WORD_SCALAR,
             stride: 1,
@@ -3938,7 +3908,7 @@ impl ObjArray {
         assert!(k >= 2, "a lane array has two or more words per element");
         Self {
             accounted: n * k * mem::size_of::<Value>(),
-            data: ArrayData::Lanes { words: rawbuf::with_capacity(n * k) },
+            data: ArrayData::Lanes { words: Vector::with_capacity(n * k) },
             may_hold_refs: tag_mask != 0,
             elem_kind: common::WORD_UNKNOWN,
             stride: Self::stride_of(k),
@@ -3948,15 +3918,15 @@ impl ObjArray {
 
     /// A lane array of the elements laid out in `words` (`k` each).
     pub fn from_lanes(words: Vec<Value>, k: usize, tag_mask: u64) -> Self {
-        Self::from_raw_lanes(rawbuf::from_vec(words), k, tag_mask)
+        Self::from_raw_lanes(Vector::from_slice(&words, words.capacity()), k, tag_mask)
     }
 
-    pub(crate) fn from_raw_lanes(words: RawBuf<Value>, k: usize, tag_mask: u64) -> Self {
+    pub(crate) fn from_raw_lanes(words: Vector<Value>, k: usize, tag_mask: u64) -> Self {
         assert!(k >= 2 && words.len().is_multiple_of(k), "lane words are whole elements");
         Self {
             accounted: words.capacity() * mem::size_of::<Value>(),
             may_hold_refs: tag_mask != 0 && !words.is_empty(),
-            data: ArrayData::Lanes { words },
+            data: ArrayData::Lanes { words: words },
             elem_kind: common::WORD_UNKNOWN,
             stride: Self::stride_of(k),
             tag_mask,
@@ -3975,7 +3945,7 @@ impl ObjArray {
     pub fn lanes_into_words(&mut self, boxes: Vec<Value>) {
         debug_assert_eq!(boxes.len(), self.len(), "a box per element");
         self.may_hold_refs = !boxes.is_empty();
-        self.data = ArrayData::Words(rawbuf::from_vec(boxes));
+        self.data = ArrayData::Words(Vector::from_slice(&boxes, boxes.capacity()));
         self.stride = 1;
         self.elem_kind = common::WORD_POINTER;
         self.tag_mask = 0;
@@ -4074,7 +4044,7 @@ impl ObjArray {
         };
         let at = i * *k;
         reserve_elements(words, lanes.len());
-        words.splice(at..at, lanes.iter().copied());
+        words.insert_slice(at, lanes);
         if mask != 0 {
             self.note();
         }
@@ -4088,7 +4058,7 @@ impl ObjArray {
         };
         let at = i * *k;
         out.copy_from_slice(&words[at..at + *k]);
-        words.drain(at..at + *k);
+        words.erase(at..at + *k);
     }
 
     /// Each stored word with the kind the collector reads it as: an
@@ -4176,7 +4146,7 @@ impl ObjArray {
         let ArrayData::Words(words) = &self.data else {
             return;
         };
-        let mut singles = rawbuf::with_capacity(words.capacity());
+        let mut singles = Vector::with_capacity(words.capacity());
         for v in words {
             match single_of(*v) {
                 Some(s) => singles.push(s),
@@ -4199,7 +4169,7 @@ impl ObjArray {
     /// `f32` storage for in-place writes of singles (no unpack, no new
     /// references).
     #[inline]
-    pub fn singles_mut(&mut self) -> Option<&mut RawBuf<f32>> {
+    pub fn singles_mut(&mut self) -> Option<&mut Vector<f32>> {
         match &mut self.data {
             ArrayData::Singles(s) => Some(s),
             _ => None,
@@ -4227,7 +4197,7 @@ impl ObjArray {
         let ArrayData::Words(words) = &self.data else {
             return;
         };
-        let mut bytes = rawbuf::with_capacity(words.capacity());
+        let mut bytes = Vector::with_capacity(words.capacity());
         for v in words {
             match byte_of(*v) {
                 Some(b) => bytes.push(b),
@@ -4244,12 +4214,12 @@ impl ObjArray {
     fn unpack(&mut self) {
         match &self.data {
             ArrayData::Bytes(bytes) => {
-                let mut words = rawbuf::with_capacity(bytes.capacity());
+                let mut words = Vector::with_capacity(bytes.capacity());
                 words.extend(bytes.iter().map(|b| word_of(*b)));
                 self.data = ArrayData::Words(words);
             }
             ArrayData::Singles(singles) => {
-                let mut words = rawbuf::with_capacity(singles.capacity());
+                let mut words = Vector::with_capacity(singles.capacity());
                 words.extend(singles.iter().map(|s| word_of_single(*s)));
                 self.data = ArrayData::Words(words);
             }
@@ -4259,7 +4229,7 @@ impl ObjArray {
 
     /// Word storage, unpacking first when needed.
     #[inline]
-    fn words_vec(&mut self) -> &mut RawBuf<Value> {
+    fn words_vec(&mut self) -> &mut Vector<Value> {
         if let ArrayData::Bytes(_) | ArrayData::Singles(_) = self.data {
             self.unpack();
         }
@@ -4290,7 +4260,7 @@ impl ObjArray {
 
     /// Packed bytes for in-place byte writes (no unpack, no new references).
     #[inline]
-    pub fn bytes_mut(&mut self) -> Option<&mut RawBuf<u8>> {
+    pub fn bytes_mut(&mut self) -> Option<&mut Vector<u8>> {
         match &mut self.data {
             ArrayData::Words(..) | ArrayData::Singles(_) | ArrayData::Lanes { .. } => None,
             ArrayData::Bytes(b) => Some(b),
@@ -4522,7 +4492,7 @@ impl ObjArray {
             if !self.may_hold_refs {
                 self.may_hold_refs = true;
             }
-            push_element(w, v, true);
+            w.push_slot(v, true);
         } else {
             self.push_packed(v);
         }
@@ -4534,18 +4504,18 @@ impl ObjArray {
         if let ArrayData::Bytes(b) = &mut self.data
             && let Some(byte) = byte_of(v)
         {
-            push_element(b, byte, false);
+            b.push_slot(byte, false);
             return;
         }
         if let ArrayData::Singles(s) = &mut self.data
             && let Some(single) = single_of(v)
         {
-            push_element(s, single, false);
+            s.push_slot(single, false);
             return;
         }
         self.note();
         let words = self.words_vec();
-        push_element(words, v, false);
+        words.push_slot(v, false);
     }
 
     /// How many words the elements take: one per element, `k` per element
@@ -4711,10 +4681,10 @@ impl ObjArray {
         let to = to.min(self.len());
         let from = from.min(to);
         match &mut self.data {
-            ArrayData::Words(w) => drop(w.drain(from..to)),
-            ArrayData::Bytes(b) => drop(b.drain(from..to)),
-            ArrayData::Singles(s) => drop(s.drain(from..to)),
-            ArrayData::Lanes { words } => drop(words.drain(from * *k..to * *k)),
+            ArrayData::Words(w) => w.erase(from..to),
+            ArrayData::Bytes(b) => b.erase(from..to),
+            ArrayData::Singles(s) => s.erase(from..to),
+            ArrayData::Lanes { words } => words.erase(from * *k..to * *k),
         }
     }
 
@@ -4726,10 +4696,10 @@ impl ObjArray {
             return;
         }
         match &mut self.data {
-            ArrayData::Words(w) => w[i..].rotate_right(1),
-            ArrayData::Bytes(b) => b[i..].rotate_right(1),
-            ArrayData::Singles(s) => s[i..].rotate_right(1),
-            ArrayData::Lanes { words } => words[i * *k..].rotate_right(*k),
+            ArrayData::Words(w) => w.rotate_last(i, 1),
+            ArrayData::Bytes(b) => b.rotate_last(i, 1),
+            ArrayData::Singles(s) => s.rotate_last(i, 1),
+            ArrayData::Lanes { words } => words.rotate_last(i * *k, *k),
         }
     }
 
@@ -4823,13 +4793,13 @@ impl ObjArray {
     pub fn take_bytes(&mut self) -> Option<RawBuf<u8>> {
         match &mut self.data {
             ArrayData::Words(..) | ArrayData::Singles(_) | ArrayData::Lanes { .. } => None,
-            ArrayData::Bytes(b) => Some(std::mem::replace(b, rawbuf::with_capacity(0))),
+            ArrayData::Bytes(b) => Some(std::mem::replace(b, Vector::with_capacity(0)).into_raw()),
         }
     }
 
     /// Put back the bytes [`Self::take_bytes`] took.
     pub fn restore_bytes(&mut self, bytes: RawBuf<u8>) {
-        self.data = ArrayData::Bytes(bytes);
+        self.data = ArrayData::Bytes(bytes.into());
     }
 
     pub fn to_byte_vec(&self) -> Vec<u8> {
@@ -4874,7 +4844,7 @@ impl ObjArray {
     /// byte array and marks the array as possibly holding references
     /// (always safe).
     #[inline(always)]
-    pub fn words_mut(&mut self) -> &mut RawBuf<Value> {
+    pub fn words_mut(&mut self) -> &mut Vector<Value> {
         self.may_hold_refs = true;
         if let ArrayData::Bytes(_) | ArrayData::Singles(_) = self.data {
             self.unpack();
@@ -6742,9 +6712,9 @@ mod tests {
             }
             assert_eq!(words.capacity(), if start < 8 { 8 } else { 2 * start });
             for extra in [1, 4, 9, 37] {
-                let mut bytes = rawbuf::with_capacity::<u8>(start);
-                let mut single = rawbuf::with_capacity::<f32>(start);
-                let mut wide = rawbuf::with_capacity::<Value>(start);
+                let mut bytes = Vector::<u8>::with_capacity(start);
+                let mut single = Vector::<f32>::with_capacity(start);
+                let mut wide = Vector::<Value>::with_capacity(start);
                 bytes.resize(start, 0);
                 single.resize(start, 0.0);
                 wide.resize(start, Value::default());
