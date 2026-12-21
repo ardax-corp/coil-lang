@@ -600,13 +600,6 @@ impl State {
         self.remaining.insert(dest, count);
         Some(())
     }
-    pub(super) fn variant_error(&mut self, id: ValueId, block: BlockId) -> Option<ValueId> {
-        if self.failed.get(&id) != Some(&block) {
-            return None;
-        }
-        self.consume(id)?;
-        Some(self.texts.get(&id)?.1)
-    }
     pub(super) fn rows(&self, id: ValueId) -> bool {
         self.values
             .get(&id)
@@ -889,7 +882,16 @@ impl State {
         self.remaining.insert(id, count);
     }
     pub(super) fn error_slot(&mut self, id: ValueId, block: BlockId) -> Option<ValueId> {
-        if !self.mapped_error(id) || self.failed.get(&id) != Some(&block) {
+        // Only a proven failure edge owns this slot. An enum stores its
+        // error in the dedicated text lane, a snapshot in field zero.
+        if self.failed.get(&id) != Some(&block) {
+            return None;
+        }
+        if self.variant_result(id) {
+            self.consume(id)?;
+            return Some(self.texts.get(&id)?.1);
+        }
+        if !self.mapped_error(id) {
             return None;
         }
         self.failure(id, block)?.slots.get(&0).copied()

@@ -523,12 +523,12 @@ impl<'a> Pool<'a> {
             // backedges. Fold only compiler-proven trivial merges before
             // counting exclusive uses and checking field updates.
             // This also applies to a receiver obtained from an optional
-            // projection before the loop, rather than a parameter.
+            // or fallible projection before the loop.
             if (params
                 .iter()
                 .any(|p| matches!(p, Kind::Exclusive(_) | Kind::Record(_) | Kind::Inline(_)))
                 || f.blocks.iter().flat_map(|b| &b.insts).any(|i|matches!(i,
-                    Cast{kind:MirCastKind::Word,to:MirTy::HeapRef,src,..} if f.ty(*src)==MirTy::NicheOpt)))
+                    Cast{kind:MirCastKind::Word,to:MirTy::HeapRef,src,..} if matches!(f.ty(*src),MirTy::NicheOpt | MirTy::NicheRes))))
                 && f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
                     matches!(
                         i,
@@ -741,6 +741,21 @@ impl<'a> Pool<'a> {
         let mut err_returns = BTreeSet::new();
         let mut directory_errors = BTreeMap::new();
         let mut dynamic_tags = BTreeSet::new();
+        // Two uses can mean a discarded error OR an ignored success
+        // followed by error propagation. Require the actual edge projection.
+        let view_projections: BTreeMap<_, _> = f
+            .blocks
+            .iter()
+            .filter_map(|b| match b.insts.first()? {
+                Cast {
+                    kind: MirCastKind::Word,
+                    to: MirTy::HeapRef,
+                    src,
+                    ..
+                } => Some((b.id, *src)),
+                _ => None,
+            })
+            .collect();
         let mut ok_views = BTreeMap::new();
         // An empty pointer array feeding one or more vector phis
         // needs a resettable view even if the append is in a later block.
@@ -2030,13 +2045,13 @@ impl<'a> Pool<'a> {
                     Cast{kind:MirCastKind::Word,src,dest,to:MirTy::HeapRef} if payloads.variant_result(*src)=>{
                         payloads.variant_success(*src,*dest,b.id,uses[dest.index()])?;
                     }
-                    Bin{op:MirBinOp::Xor,ty:MirTy::NicheRes,lhs,rhs,dest} if payloads.variant_result(*lhs)=>{
+                    Bin{op:MirBinOp::Xor,ty:MirTy::NicheRes,lhs,rhs,dest} if payloads.variant_result(*lhs) || (payloads.mapped_error(*lhs) && matches!(rest.first(),Some(Cast{to:MirTy::I64,..})))=>{
                         let [Cast{kind:MirCastKind::Word,to:MirTy::I64,src,dest:word},
                             Const{dest:tag,c:MirConst::I64(1)}]=rest else{return None};
                         if src!=dest || constants.get(rhs)!=Some(&1) || uses[dest.index()]!=1
                             || !matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:Some(h),more})
                                 if v==word && h==tag && more.is_empty()){return None;}
-                        let slot=payloads.variant_error(*lhs,b.id)?;
+                        let slot=payloads.error_slot(*lhs,b.id)?;
                         out.push(direct(*word,"coil_bootstrap_rf_move_text",&[slot]));
                         error_words.insert(*word);
                         forwarded.insert(*word);
@@ -2402,7 +2417,9 @@ impl<'a> Pool<'a> {
                         rhs,
                     } if niche_result
                         && constants.get(rhs) == Some(&1)
-                        && rest.is_empty()
+                        // Preserve the trailing native owner release. Its own
+                        // lowering verifies a terminal, unused keep.
+                        && (rest.is_empty() || matches!(rest,[KeepAlive{value,..}] if owners.contains_key(value)))
                         && uses[dest.index()] == 1
                         && matches!(&b.term,Some(Terminator::Return{lo:Some(v),..}) if v==dest) =>
                     {
@@ -4648,7 +4665,7 @@ impl<'a> Pool<'a> {
                         // cleanup. Pin an indexed source through that copy.
                         let copies_error=shape.is_some_and(|s|s.form==structured::Form::VariantText)
                             && returned==Kind::Tagged && !backedges.iter().any(|edge|edge.contains(&bid));
-                        if !may_store && (copies_error || returned==Kind::OwnedTagged || matches!(returned,Kind::Structured(s) if s.form==structured::Form::Integer)) {
+                        if !may_store && (copies_error || matches!(returned, Kind::OwnedTagged | Kind::TextResult | Kind::IndependentRows | Kind::ScalarTextResult) || matches!(returned,Kind::Structured(s) if s.form==structured::Form::Integer)) {
                             // The verified wide result transfers watched owners,
                             // never the indexed borrow. Pin the prefix across
                             // the call even if a receiver field gets replaced.
@@ -4659,7 +4676,18 @@ impl<'a> Pool<'a> {
                         } else if may_store || returned != Kind::Owned {
                             local.escape.extend(indexed);
                         }
-                        if has_slice && !detached_rows
+                        // The callee must return a static literal on every
+                        // returning edge. No argument can own that storage.
+                        let literal_result = returned==Kind::Text && !may_store &&
+                            bodies.iter().find(|w|w.entry==Some(*target))?.mir.blocks.iter().all(|block| {
+                                match block.term {
+                                    Some(Terminator::Return{lo:Some(v),hi:None,..}) =>
+                                        block.insts.iter().any(|i|matches!(i,String{dest,..} if *dest==v)),
+                                    Some(Terminator::Return{..})=>false,
+                                    _=>true,
+                                }
+                            });
+                        if has_slice && !detached_rows && !literal_result
                             // VariantText copies the error before returning and
                             // its success lanes contain only integer values.
                             && (may_store || !matches!(returned, Kind::Structured(s)
@@ -4968,10 +4996,15 @@ impl<'a> Pool<'a> {
                                     ok_texts.insert(*not_taken,*dest);
                                 } else if returned == Kind::TextResult {
                                     ok_texts.insert(*not_taken, *dest);
+                                } else if uses[dest.index()]==2 && view_projections.get(not_taken)!=Some(dest) {
+                                    // The view stays in its caller-owned slot for cleanup.
+                                    // err_texts verifies the only remaining use is a
+                                    // checked projection in this single-pass error arm.
+                                    if taken.index()<=bid || backedges.iter().any(|edge|edge.contains(&bid)){return None}
                                 } else {
                                     ok_views.insert(*not_taken, *dest);
                                 }
-                                if uses[dest.index()] == 2 {
+                                if uses[dest.index()] == 2 && (returned!=Kind::VectorResult || view_projections.get(not_taken)==Some(dest)) {
                                     discard_errors.insert(*taken, *dest);
                                 } else if niche_result && matches!(returned,Kind::TextResult | Kind::ScalarTextResult)
                                     && direct_returns.get(taken) == Some(dest) && taken.index() > bid {
@@ -4997,7 +5030,7 @@ impl<'a> Pool<'a> {
                             Kind::Vector if consumed.is_empty() => {
                                 arrays.insert(*dest);
                             }
-                            Kind::Text if consumed.is_empty() => {
+                            Kind::Text if consumed.is_empty() || literal_result => {
                                 borrowed.insert(*dest);
                             }
                             Kind::Owned
