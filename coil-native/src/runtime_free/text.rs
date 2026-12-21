@@ -39,6 +39,7 @@ pub(super) enum Kind {
     Owned,
     Vector,
     VectorResult,
+    RowGroup(usize),
     TextResult,
     ScalarTextResult,
     TwoTextResult,
@@ -806,6 +807,9 @@ impl<'a> Pool<'a> {
             })
             .collect();
         let mut ok_views = BTreeMap::new();
+        let mut group_output = Vec::new();
+        let mut groups = BTreeMap::<ValueId, Vec<ValueId>>::new();
+        let mut projections_left = BTreeMap::<ValueId, Vec<Option<ValueId>>>::new();
         // An empty pointer array feeding one or more vector phis
         // needs a resettable view even if the append is in a later block.
         let row_inputs: BTreeSet<_> = f
@@ -1605,9 +1609,14 @@ impl<'a> Pool<'a> {
                 if *src != value {
                     return None;
                 }
-                arrays.insert(*dest);
-                local.managed.insert(*dest);
-                out.push(cleanup::copy(*dest, value));
+                if let Some(slots) = groups.remove(&value) {
+                    if uses[dest.index()] as usize != slots.len() {return None}
+                    projections_left.insert(*dest, slots.into_iter().map(Some).collect());
+                } else {
+                    arrays.insert(*dest);
+                    local.managed.insert(*dest);
+                    out.push(cleanup::copy(*dest, value));
+                }
                 body = tail;
             }
             if let Some(value) = directory_errors.remove(&b.id) {
@@ -1897,6 +1906,31 @@ impl<'a> Pool<'a> {
                     && !matches!(i,ArrayPush{array,value,..} if record_rows.contains_key(array) && dynamic_constructors.contains_key(value))
                 {
                     return None;
+                }
+                // A successful product of owned text vectors never exposes the
+                // product pointer. Publish one retained view per field before
+                // closing the frame. The ordinary tagged error path is unchanged.
+                if niche_result && self.checked_index
+                    && let Alloc{dest:raw,kind:MirAllocKind::Enum{tag:common::PRODUCT_TAG},elems,kinds}=i
+                    && let [GcBarrier{dest:product,object,kind:MirGcKind::Safepoint},
+                        Cast{dest:res,src,to:MirTy::NicheRes,kind:MirCastKind::Word}]=rest
+                    && (2..=common::PACKED_KIND_WORDS).contains(&elems.len())
+                    && *kinds==common::pack_word_kinds(std::iter::repeat_n(common::WORD_POINTER,elems.len()))
+                    && elems.iter().all(|v|arrays.contains(v) && !record_rows.contains_key(v))
+                {
+                    if !group_output.is_empty() || raw!=object || product!=src
+                        || [raw,product,res].iter().any(|v|uses[v.index()]!=1)
+                        || !matches!(b.term,Some(Terminator::Return{lo:Some(v),hi:None,ref more}) if v==*res && more.is_empty())
+                        || !owned.is_empty() || !protected.is_empty() {return None}
+                    for value in elems {
+                        let slot=fresh(&mut f.types);
+                        group_output.push(slot);
+                        out.push(direct(fresh(&mut f.types),"rf_copy_view",&[slot,*value]));
+                    }
+                    f.types[res.index()]=MirTy::I64;
+                    out.push(cleanup::copy(*res,group_output[0]));
+                    ok_returns.insert(*res);
+                    break;
                 }
                 // Return a fallible pair ending in text in the tagged text
                 // convention plus one scalar or owned text lane. The keep belongs to
@@ -2248,6 +2282,12 @@ impl<'a> Pool<'a> {
                         }else{
                             scalar_reads.insert(*dest,(projection,uses[dest.index()]));
                         }
+                    }
+                    ProductLoad{object,slot,dest} if projections_left.contains_key(object)=>{
+                        let value=projections_left.get_mut(object)?.get_mut(*slot as usize)?.take()?;
+                        arrays.insert(*dest);
+                        local.managed.insert(*dest);
+                        out.push(cleanup::copy(*dest,value));
                     }
                     ProductLoad{object,slot:0,dest:field} if scalar_reads.contains_key(object)=>{
                         let &mut ((value,ty),ref mut remaining)=scalar_reads.get_mut(object)?;
@@ -4597,9 +4637,7 @@ impl<'a> Pool<'a> {
                             if let Some(array) = indexed_calls.remove(a) {
                                 indexed.push(array);
                             }
-                            if !local.managed.contains(a) {
-                                local.escape.insert(*a);
-                            } else if unique.contains(a) {
+                            if local.managed.contains(a) && unique.contains(a) {
                                 return None;
                             }
                         }
@@ -4680,6 +4718,14 @@ impl<'a> Pool<'a> {
                             && kinds.iter().all(|k| matches!(k,Kind::Vector|Kind::Rows|Kind::Text));
                         if row_call {
                             for k in &mut kinds { if *k==Kind::Vector { *k=Kind::Rows; } }
+                        }
+                        // A backedge may reveal a managed input only after the
+                        // call. The Rows contract already forbids escaping or
+                        // mutating it. Record every other potential escape.
+                        for (a, kind) in args.iter().zip(&kinds) {
+                            if !local.managed.contains(a) && *kind != Kind::Rows {
+                                local.escape.insert(*a);
+                            }
                         }
                         // A temporary argument cannot be retained by a caller-visible vector.
                         if !consumed.is_empty()
@@ -5125,7 +5171,7 @@ impl<'a> Pool<'a> {
                             }
                             // TextResult owns either payload independently. Consumed
                             // temporary arguments stay watched until the call returns.
-                            Kind::VectorResult | Kind::TextResult | Kind::ScalarTextResult | Kind::TwoTextResult
+                            Kind::RowGroup(_) | Kind::VectorResult | Kind::TextResult | Kind::ScalarTextResult | Kind::TwoTextResult
                                 if (consumed.is_empty() || matches!(returned,Kind::TextResult | Kind::TwoTextResult | Kind::ScalarTextResult) || detached_rows)
                                     && self.checked_index
                                     && f.types[dest.index()] == MirTy::NicheRes =>
@@ -5174,7 +5220,13 @@ impl<'a> Pool<'a> {
                                     return None;
                                 }
                                 f.types[dest.index()] = MirTy::I64;
-                                if matches!(returned,Kind::ScalarTextResult | Kind::TwoTextResult) {
+                                if let Kind::RowGroup(width)=returned {
+                                    if !niche_result || uses[dest.index()]!=3 || direct_returns.get(taken)!=Some(dest)
+                                        || taken.index()<=bid || not_taken.index()<=bid
+                                        || backedges.iter().any(|edge|edge.contains(&bid)) {return None}
+                                    groups.insert(*dest,(0..width).map(|_|views.slot(&mut f.types)).collect());
+                                    ok_views.insert(*not_taken,*dest);
+                                } else if matches!(returned,Kind::ScalarTextResult | Kind::TwoTextResult) {
                                     if returned==Kind::TwoTextResult {text_projections.insert(*dest);}
                                     let word=fresh(&mut f.types);
                                     scalar_projections.insert(*dest,word);
@@ -5191,7 +5243,7 @@ impl<'a> Pool<'a> {
                                 }
                                 if uses[dest.index()] == 2 && (returned!=Kind::VectorResult || view_projections.get(not_taken)==Some(dest)) {
                                     discard_errors.insert(*taken, *dest);
-                                } else if niche_result && matches!(returned,Kind::VectorResult | Kind::TextResult | Kind::ScalarTextResult | Kind::TwoTextResult)
+                                } else if niche_result && matches!(returned,Kind::RowGroup(_) | Kind::VectorResult | Kind::TextResult | Kind::ScalarTextResult | Kind::TwoTextResult)
                                     && direct_returns.get(taken) == Some(dest) && taken.index() > bid {
                                     // The error arm of ? returns the tagged allocation intact.
                                     err_returns.insert(*dest);
@@ -5280,6 +5332,7 @@ impl<'a> Pool<'a> {
                                 actual[1]=ptr;
                                 actual.push(len);
                             }else{actual.extend(args.iter().filter_map(|v| bytes.get(v).copied()));}
+                            if let Some(slots)=groups.get(dest){actual.extend_from_slice(slots);}
                             if matches!(
                                 returned,
                                 Kind::Words | Kind::Packed | Kind::Vector
@@ -6039,7 +6092,7 @@ impl<'a> Pool<'a> {
                         }
                         continue;
                     } else if ok_returns.contains(v) {
-                        Kind::VectorResult
+                        if group_output.is_empty(){Kind::VectorResult}else{Kind::RowGroup(group_output.len())}
                     } else {
                         return None;
                     }
@@ -6296,6 +6349,14 @@ impl<'a> Pool<'a> {
         if let Some(frame) = indexed_output {
             f.params.push(frame.slot);
             f.ret_ty = Some(MirTy::I64);
+        }
+        if !groups.is_empty() || projections_left.values().flatten().any(Option::is_some) {return None}
+        if !group_output.is_empty() {
+            if ok_returns.len()!=1 || !independent || !borrowed_writes.is_empty() || !local.inputs.is_empty(){
+                self.failure=format!("{}: vector product requires independently owned fields",f.name);
+                return None
+            }
+            f.params.extend(group_output);
         }
         if let Some(slot) = rows_output {
             if !independent || !borrowed_writes.is_empty() || !local.inputs.is_empty() {
