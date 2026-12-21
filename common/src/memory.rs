@@ -550,7 +550,7 @@ macro_rules! slab_entries {
 /// calls that it implements, and the body of the embedded `coil_rt` module
 /// that implements it. The body takes the call's context first, then the
 /// entry's own arguments.
-pub const RUNTIME_ENTRIES: [(&str, &str); 31] = [
+pub const RUNTIME_ENTRIES: [(&str, &str); 32] = [
     ("coil_native_unwind", "coil_rt::unwind"),
     ("coil_native_string", "coil_rt::string"),
     ("coil_native_alloc", "coil_rt::alloc"),
@@ -582,12 +582,13 @@ pub const RUNTIME_ENTRIES: [(&str, &str); 31] = [
     ("coil_native_powf", "coil_rt::float_pow"),
     ("coil_native_ipow", "coil_rt::int_pow"),
     ("coil_native_str_eq", "coil_rt::str_eq"),
+    ("coil_native_map_str_eq", "coil_rt::map_str_eq"),
 ];
 
 /// The host natives the embedded `coil_rt` module's `host` implements
 /// (`coil_native_host` on the runtime written in Coil): a program that
 /// calls another through the dispatcher is refused before it links.
-pub const RUNTIME_HOST_NATIVES: [&str; 21] = [
+pub const RUNTIME_HOST_NATIVES: [&str; 34] = [
     "stdout",
     "stderr",
     "write",
@@ -609,6 +610,19 @@ pub const RUNTIME_HOST_NATIVES: [&str; 21] = [
     "vec_insert",
     "vec_remove",
     "vec_from_array",
+    "map_table",
+    "map_find",
+    "map_upsert",
+    "map_probe",
+    "map_add",
+    "map_live",
+    "map_len",
+    "map_remove",
+    "map_compact",
+    "map_clear",
+    "map_put",
+    "map_word_mode",
+    "string_keep",
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated

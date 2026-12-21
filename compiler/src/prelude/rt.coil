@@ -22,6 +22,7 @@ extern "c" {
     fn memcpy(int to, int from, int n) -> int;
     fn memset(int to, int c, int n) -> int;
     fn memmove(int to, int from, int n) -> int;
+    fn memcmp(int a, int b, int n) -> int;
     fn getentropy(int buf, int n) -> int;
     fn abort();
     fn coil_rt_call2(int f, int a, int b) -> int;
@@ -4102,6 +4103,583 @@ fn hash_string(int ctx, int s) -> int {
     return h;
 }
 
+// ---------------------------------------------------------------------
+// The map table natives (`machine::map_table`, `key_index::map_*`): a
+// table is a `Vec<int>` of words, `mask`, cells in use, live entries and
+// its seed, then `mask + 1` cells (`tag << 32 | slot + 1`; 0 empty,
+// `MAP_TOMB_CELL` removed), then a word per slot (its cell, -1 removed).
+
+const MAP_HEADER = 4;
+
+const MAP_TOMB_CELL = 4294967295;
+
+// `machine::hash_seed::MIX_K` and `COMBINE_K`.
+const MIX_K = -7046029254386353131;
+
+const COMBINE_K = 5871781006564002453;
+
+// `MAP_LOAD_SHIFT` (`machine/src/memory/counting/container_limits.coil`):
+// a table rebuilds above half full, tombstones counted.
+const MAP_LOAD_SHIFT = 1;
+
+// The low and high words of the 128-bit product of `a` and `b`, xored.
+#[no_alloc]
+fn fold_mul(int a, int b) -> int {
+    return wrapping_mul(a, b) ^ coil_rt_umulh(a, b);
+}
+
+// `w` turned half way round.
+#[no_alloc]
+fn rotate32(int w) -> int {
+    return (w << 32) | ((w >> 32) & 4294967295);
+}
+
+// The tag of hash `h` in a table seeded with `seed`
+// (`machine::map_table::tag`).
+#[no_alloc]
+fn map_tag(int h, int seed) -> int {
+    let m = fold_mul(fold_mul(h ^ seed, MIX_K) ^ rotate32(seed), COMBINE_K);
+    return (m >> 32) & 4294967295;
+}
+
+// The cells a table for `n` entries takes, at least `current`
+// (`map_capacity` of the container limits).
+#[no_alloc]
+fn map_cap_for(int n, int current) -> int {
+    let cap = current;
+    if cap < 8 {
+        cap = 8;
+    }
+    let need = wrapping_add(n, 1) << MAP_LOAD_SHIFT;
+    while cap < need {
+        cap = cap << 1;
+    }
+    return cap;
+}
+
+// The words of array `o` when it holds words, else 0.
+#[no_alloc]
+fn words_of(int o) -> int {
+    if o == 0 ||
+       load8(o) != KIND_ARRAY ||
+       load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT)) != LAYOUT_ARRAY_WORDS_TAG {
+        return 0;
+    }
+    return load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT));
+}
+
+#[no_alloc]
+fn words_len(int o) -> int {
+    return load64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT));
+}
+
+// The cell count of table `o` when it is well formed, else 0.
+#[no_alloc]
+fn map_cap(int o) -> int {
+    let ix = words_of(o);
+    if ix == 0 || words_len(o) < MAP_HEADER {
+        return 0;
+    }
+    let mask = load64(ix);
+    if mask < 0 || mask > 4294967295 {
+        return 0;
+    }
+    let cap = wrapping_add(mask, 1);
+    if cap & mask != 0 || words_len(o) < wrapping_add(MAP_HEADER, cap) {
+        return 0;
+    }
+    return cap;
+}
+
+// Word `i` of the words at `ix`, and its store.
+#[no_alloc]
+fn wd(int ix, int i) -> int {
+    return load64(wrapping_add(ix, wrapping_mul(i, 8)));
+}
+
+#[no_alloc]
+fn wd_set(int ix, int i, int v) {
+    store64(wrapping_add(ix, wrapping_mul(i, 8)), v);
+}
+
+// Give words array `o` the buffer `ptr` of `len` words and room for `cap`.
+#[no_alloc]
+fn words_replace(int o, int ptr, int len, int cap) {
+    if load64(wrapping_add(o, LAYOUT_ARRAY_CAP_AT)) > 0 {
+        free(load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT)));
+    }
+    store64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT), ptr);
+    store64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT), len);
+    store64(wrapping_add(o, LAYOUT_ARRAY_CAP_AT), cap);
+    store64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(cap, 8));
+}
+
+// A fresh table's words: `cap` empty cells, room for `room` slots past
+// them, seeded with `seed`; its length is the header and cells.
+#[no_alloc]
+fn map_fresh(int cap, int room, int seed) -> int {
+    let len = wrapping_add(MAP_HEADER, cap);
+    let ix = malloc(wrapping_mul(wrapping_add(len, room), 8));
+    if ix == 0 {
+        out_of_memory();
+    }
+    memset(ix, 0, wrapping_mul(len, 8));
+    wd_set(ix, 0, wrapping_sub(cap, 1));
+    wd_set(ix, 3, seed);
+    return ix;
+}
+
+// `map_table(n)`: an empty table with room for `n` entries.
+#[no_alloc]
+fn map_table(int ctx, int n) -> int {
+    if n < 0 {
+        n = 0;
+    }
+    if n > 268435456 {
+        n = 268435456;
+    }
+    let cap = map_cap_for(n, 0);
+    let ix = map_fresh(cap, n, load64(wrapping_add(ctx, LAYOUT_CTX_HASH_SEED)));
+    let o = new_array(ctx, 0, 0, WORD_SCALAR);
+    words_replace(
+        o,
+        ix,
+        wrapping_add(MAP_HEADER, cap),
+        wrapping_add(wrapping_add(MAP_HEADER, cap), n),
+    );
+    return o;
+}
+
+// Whether heap words `a` and `b` (or 0) are strings of the same bytes.
+#[no_alloc]
+fn same_text(int a, int b) -> bool {
+    if a == 0 || b == 0 || load8(a) != KIND_STRING || load8(b) != KIND_STRING {
+        return false;
+    }
+    let n = string_len(a);
+    if n != string_len(b) {
+        return false;
+    }
+    return memcmp(string_bytes(a), string_bytes(b), n) == 0;
+}
+
+// `coil_native_map_str_eq(a, b)`: a map probe's string keys compared.
+#[no_alloc]
+fn map_str_eq(int a, int b) -> int {
+    if same_text(a, b) {
+        return 1;
+    }
+    return 0;
+}
+
+// Whether key words `a` and `b` are equal under `mode` (`KEY_EQ_*`).
+#[no_alloc]
+fn same_key(int ctx, int mode, int a, int b) -> bool {
+    if mode == 1 {
+        return a == b;
+    }
+    if mode == 2 {
+        return a == b || same_text(a, b);
+    }
+    if mode == 3 {
+        if a == b {
+            return true;
+        }
+        let x = object_of(ctx, a);
+        let y = object_of(ctx, b);
+        return x != 0 &&
+               y != 0 &&
+               load8(x) == KIND_ENUM &&
+               load8(y) == KIND_ENUM &&
+               load32(wrapping_add(x, LAYOUT_ENUM_TAG_AT)) ==
+               load32(wrapping_add(y, LAYOUT_ENUM_TAG_AT));
+    }
+    return false;
+}
+
+// The slot of the key equal to `k` (hash `h`) among the words of `keys`,
+// or -1.
+#[no_alloc]
+fn map_find_in(int ctx, int t, int cap, int keys, int h, int k, int mode) -> int {
+    let ix = words_of(t);
+    let kw = words_of(keys);
+    let nk = 0;
+    if kw != 0 {
+        nk = words_len(keys);
+    }
+    let mask = wrapping_sub(cap, 1);
+    let tg = map_tag(h, wd(ix, 3));
+    let i = tg & mask;
+    let n = 0;
+    while n < cap {
+        let c = wd(ix, wrapping_add(MAP_HEADER, i));
+        if c == 0 {
+            return -1;
+        }
+        let r = c & MAP_TOMB_CELL;
+        if ((c >> 32) & 4294967295) == tg && r != MAP_TOMB_CELL {
+            let s = wrapping_sub(r, 1);
+            if s < nk && same_key(ctx, mode, wd(kw, s), k) {
+                return s;
+            }
+        }
+        i = wrapping_add(i, 1) & mask;
+        n = wrapping_add(n, 1);
+    }
+    return -1;
+}
+
+// `map_find(ix, keys, h, k, mode)`.
+#[no_alloc]
+fn map_find(int ctx, int t, int keys, int h, int k, int mode) -> int {
+    let cap = map_cap(t);
+    if cap == 0 || words_of(keys) == 0 {
+        return -1;
+    }
+    return map_find_in(ctx, t, cap, keys, h, k, mode);
+}
+
+// Rebuild the cells of table `t` at `cap` cells over its live slots; with
+// `renumber`, removed slots go and the live ones number from 0.
+#[no_alloc]
+fn map_rebuild(int t, int old_cap, int cap, bool renumber) {
+    let ix = words_of(t);
+    let tail = wrapping_add(MAP_HEADER, old_cap);
+    let slots = wrapping_sub(words_len(t), tail);
+    let room = cap >> MAP_LOAD_SHIFT;
+    if room < wrapping_add(slots, 1) {
+        room = wrapping_add(slots, 1);
+    }
+    let out = map_fresh(cap, room, wd(ix, 3));
+    let mask = wrapping_sub(cap, 1);
+    let at = wrapping_add(MAP_HEADER, cap);
+    let used = 0;
+    let s = 0;
+    while s < slots {
+        let c = wd(ix, wrapping_add(tail, s));
+        if c < 0 {
+            if !renumber {
+                wd_set(out, at, -1);
+                at = wrapping_add(at, 1);
+            }
+        } else {
+            let tg = (wd(ix, wrapping_add(MAP_HEADER, c)) >> 32) & 4294967295;
+            let i = tg & mask;
+            while wd(out, wrapping_add(MAP_HEADER, i)) != 0 {
+                i = wrapping_add(i, 1) & mask;
+            }
+            let slot = wrapping_sub(at, wrapping_add(MAP_HEADER, cap));
+            wd_set(out, wrapping_add(MAP_HEADER, i), (tg << 32) | wrapping_add(slot, 1));
+            wd_set(out, at, i);
+            at = wrapping_add(at, 1);
+            used = wrapping_add(used, 1);
+        }
+        s = wrapping_add(s, 1);
+    }
+    wd_set(out, 1, used);
+    wd_set(out, 2, used);
+    words_replace(t, out, at, wrapping_add(wrapping_add(MAP_HEADER, cap), room));
+}
+
+// A new slot for a key of hash `h` the caller found absent; grows the
+// table past half full. Returns the slot.
+#[no_alloc]
+fn map_add_slot(int t, int cap, int h) -> int {
+    let used = wd(words_of(t), 1);
+    if used < 0 {
+        used = 0;
+    }
+    if wrapping_add(used, 1) << MAP_LOAD_SHIFT > cap {
+        let live = wd(words_of(t), 2);
+        if live < 0 {
+            live = 0;
+        }
+        let grown = map_cap_for(wrapping_add(live, 1), cap);
+        map_rebuild(t, cap, grown, false);
+        cap = grown;
+    }
+    reserve(t, 1);
+    let ix = words_of(t);
+    let mask = wrapping_sub(cap, 1);
+    let tg = map_tag(h, wd(ix, 3));
+    let i = tg & mask;
+    while true {
+        let c = wd(ix, wrapping_add(MAP_HEADER, i));
+        if c == 0 || c & MAP_TOMB_CELL == MAP_TOMB_CELL {
+            let n = words_len(t);
+            let s = wrapping_sub(n, wrapping_add(MAP_HEADER, cap));
+            wd_set(ix, wrapping_add(MAP_HEADER, i), (tg << 32) | wrapping_add(s, 1));
+            if c == 0 {
+                wd_set(ix, 1, wrapping_add(wd(ix, 1), 1));
+            }
+            wd_set(ix, 2, wrapping_add(wd(ix, 2), 1));
+            wd_set(ix, n, i);
+            store64(wrapping_add(t, LAYOUT_ARRAY_LEN_AT), wrapping_add(n, 1));
+            return s;
+        }
+        i = wrapping_add(i, 1) & mask;
+    }
+    return -1;
+}
+
+// `map_add(ix, h)`.
+#[no_alloc]
+fn map_add(int t, int h) -> int {
+    let cap = map_cap(t);
+    if cap == 0 {
+        return -1;
+    }
+    return map_add_slot(t, cap, h);
+}
+
+// `map_upsert(ix, keys, h, k, mode)`: the slot of `k`, else `-1 - s` for
+// a new slot `s`.
+#[no_alloc]
+fn map_upsert(int ctx, int t, int keys, int h, int k, int mode) -> int {
+    if t == keys {
+        return -1;
+    }
+    let cap = map_cap(t);
+    if cap == 0 || words_of(keys) == 0 {
+        return -1;
+    }
+    let found = map_find_in(ctx, t, cap, keys, h, k, mode);
+    if found >= 0 {
+        return found;
+    }
+    return wrapping_sub(-1, map_add_slot(t, cap, h));
+}
+
+// `map_probe(ix, h, after)`: the next live slot of hash `h` in probe
+// order after slot `after` (-1: from the first), or -1.
+#[no_alloc]
+fn map_probe(int t, int h, int after) -> int {
+    let cap = map_cap(t);
+    if cap == 0 {
+        return -1;
+    }
+    let ix = words_of(t);
+    let mask = wrapping_sub(cap, 1);
+    let tg = map_tag(h, wd(ix, 3));
+    let i = tg & mask;
+    let past = after < 0;
+    let n = 0;
+    while n < cap {
+        let c = wd(ix, wrapping_add(MAP_HEADER, i));
+        if c == 0 {
+            return -1;
+        }
+        let r = c & MAP_TOMB_CELL;
+        if r != MAP_TOMB_CELL {
+            let s = wrapping_sub(r, 1);
+            if past {
+                if ((c >> 32) & 4294967295) == tg {
+                    return s;
+                }
+            } else if s == after {
+                past = true;
+            }
+        }
+        i = wrapping_add(i, 1) & mask;
+        n = wrapping_add(n, 1);
+    }
+    return -1;
+}
+
+// Slot `s`'s cell when the slot is live, else -1.
+#[no_alloc]
+fn map_live_cell(int t, int cap, int s) -> int {
+    let at = wrapping_add(wrapping_add(MAP_HEADER, cap), s);
+    if s < 0 || at >= words_len(t) {
+        return -1;
+    }
+    let c = wd(words_of(t), at);
+    if c < 0 || c >= cap {
+        return -1;
+    }
+    return c;
+}
+
+// `map_live(ix, s)`.
+#[no_alloc]
+fn map_live(int t, int s) -> int {
+    let cap = map_cap(t);
+    if cap == 0 || map_live_cell(t, cap, s) < 0 {
+        return 0;
+    }
+    return 1;
+}
+
+// `map_len(ix)`.
+#[no_alloc]
+fn map_len(int t) -> int {
+    if map_cap(t) == 0 {
+        return 0;
+    }
+    return wd(words_of(t), 2);
+}
+
+// `map_remove(ix, s)`: a tombstone in its cell; other slots keep theirs.
+#[no_alloc]
+fn map_remove(int t, int s) -> int {
+    let cap = map_cap(t);
+    if cap == 0 {
+        return 0;
+    }
+    let c = map_live_cell(t, cap, s);
+    if c < 0 {
+        return 0;
+    }
+    let ix = words_of(t);
+    wd_set(ix, wrapping_add(MAP_HEADER, c), MAP_TOMB_CELL);
+    wd_set(ix, wrapping_add(wrapping_add(MAP_HEADER, cap), s), -1);
+    wd_set(ix, 2, wrapping_sub(wd(ix, 2), 1));
+    return 1;
+}
+
+// `map_compact(ix)`: removed slots go, the live ones number from 0.
+#[no_alloc]
+fn map_compact(int t) -> int {
+    let cap = map_cap(t);
+    if cap == 0 {
+        return -1;
+    }
+    map_rebuild(t, cap, cap, true);
+    return wd(words_of(t), 2);
+}
+
+// `map_clear(ix)`: no entries or slots; the cells stay.
+#[no_alloc]
+fn map_clear(int t) -> int {
+    let cap = map_cap(t);
+    if cap == 0 {
+        return 0;
+    }
+    let ix = words_of(t);
+    memset(wrapping_add(ix, 8), 0, wrapping_mul(wrapping_add(cap, 3), 8));
+    store64(wrapping_add(t, LAYOUT_ARRAY_LEN_AT), wrapping_add(MAP_HEADER, cap));
+    return 0;
+}
+
+// Field `i` of map instance `m` made unique for a write; its array.
+#[no_alloc]
+fn map_field(int ctx, int m, int i) -> int {
+    cow_field(ctx, m, i);
+    return object_of(ctx, load64(wrapping_add(store_at(object_of(ctx, m)), wrapping_mul(i, 8))));
+}
+
+// Whether array `o` may own what its words name.
+#[no_alloc]
+fn may_own(int o) -> bool {
+    let ek = load8(wrapping_add(o, LAYOUT_ARRAY_ELEM_KIND_AT));
+    return ek == WORD_POINTER || ek == 0;
+}
+
+// `map_put(m, h, k, v, mode, vmode, replace)`: the slot of `k` in map `m`
+// (its value set to `v` first when `replace`), or `-1 - s` for `k` added
+// with `v` in a new slot `s`. -1 for a malformed map.
+#[no_alloc]
+fn map_put(int ctx, int m, int h, int k, int v, int mode, int replace) -> int {
+    if mode < 1 || mode > 3 {
+        return -1;
+    }
+    let mo = object_of(ctx, m);
+    if mo == 0 || load8(mo) != KIND_INSTANCE || store_len(mo) < 3 {
+        return -1;
+    }
+    let f = store_at(mo);
+    let t = load64(f);
+    let kv = load64(wrapping_add(f, 8));
+    let vv = load64(wrapping_add(f, 16));
+    if t == kv || t == vv || kv == vv {
+        return -1;
+    }
+    let cap = map_cap(t);
+    if cap == 0 || words_of(kv) == 0 || words_of(vv) == 0 {
+        return -1;
+    }
+    let found = map_find_in(ctx, t, cap, kv, h, k, mode);
+    if found >= 0 {
+        if replace != 0 {
+            let va = map_field(ctx, m, 2);
+            if found >= words_len(va) {
+                return -1;
+            }
+            let at = wrapping_add(words_of(va), wrapping_mul(found, 8));
+            let old = load64(at);
+            store64(at, v);
+            if may_own(va) {
+                rc(ctx, v, 0);
+                rc(ctx, old, 1);
+            }
+        }
+        return found;
+    }
+    let slots = wrapping_sub(words_len(t), wrapping_add(MAP_HEADER, cap));
+    if words_len(kv) != slots || words_len(vv) != slots {
+        return -1;
+    }
+    let ta = map_field(ctx, m, 0);
+    let ka = map_field(ctx, m, 1);
+    let va = map_field(ctx, m, 2);
+    let s = map_add_slot(ta, map_cap(ta), h);
+    push(ctx, ka, k);
+    push(ctx, va, v);
+    return wrapping_sub(-1, s);
+}
+
+// The map table natives, ids 217 to 228 (`common::MAP_*_ID`).
+#[no_alloc]
+fn host_map(int ctx, int id, int args, int n, int a0, int a1, int a2) -> int {
+    let a3 = 0;
+    let a4 = 0;
+    let a6 = 0;
+    if n > 3 {
+        a3 = load64(wrapping_add(args, 24));
+    }
+    if n > 4 {
+        a4 = load64(wrapping_add(args, 32));
+    }
+    if n > 6 {
+        a6 = load64(wrapping_add(args, 48));
+    }
+    if id == 217 {
+        return map_table(ctx, a0);
+    }
+    if id == 218 {
+        return map_find(ctx, a0, a1, a2, a3, a4);
+    }
+    if id == 219 {
+        return map_upsert(ctx, a0, a1, a2, a3, a4);
+    }
+    if id == 220 {
+        return map_probe(a0, a1, a2);
+    }
+    if id == 221 {
+        return map_add(a0, a1);
+    }
+    if id == 222 {
+        return map_live(a0, a1);
+    }
+    if id == 223 {
+        return map_len(a0);
+    }
+    if id == 224 {
+        return map_remove(a0, a1);
+    }
+    if id == 225 {
+        return map_compact(a0);
+    }
+    if id == 226 {
+        return map_clear(a0);
+    }
+    if id == 227 {
+        return map_put(ctx, a0, a1, a2, a3, a4, a6);
+    }
+    // `map_word_mode`: one the compiler did not fold.
+    return 0;
+}
+
 // `coil_native_host(ctx, id, how, args, n)`: host native `id` on the
 // `n` words at `args`. One this runtime does not have yet panics.
 #[no_alloc]
@@ -4168,6 +4746,14 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     }
     if id == 67 {
         return hash_string(ctx, a0);
+    }
+    // `string_keep(s)`: this runtime makes no views that pin a larger
+    // buffer, so a string is kept as it is.
+    if id == 245 {
+        return a0;
+    }
+    if id >= 217 && id <= 228 {
+        return host_map(ctx, id, args, n, a0, a1, a2);
     }
     if id == 112 {
         return vec_capacity(ctx, a0);
