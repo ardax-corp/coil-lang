@@ -2,6 +2,7 @@ use env::exit;
 use prelude::num::wrapping_add;
 
 extern "context" {
+    fn clock_gettime(int32 clock, Vec<uint64> ts) -> int32;
     fn context_bind(int from_ctx, int to_ctx);
     fn context_self() -> int;
     fn context_new(int parent, int count) -> int;
@@ -32,6 +33,10 @@ const PARENT = 4;
 // Zero while running, one for manual waits, negative monotonic ns
 // for timers, otherwise 2 + fd * 2 + direction (read 0, write 1).
 const PARKED = 5;
+
+// First word above the largest fd and direction pair. Relative delays
+// only exist in transit. The wait list always stores absolute deadlines.
+const TIMER_BASE = 4294967298;
 
 const ID = 0;
 
@@ -76,6 +81,14 @@ const ARGS = 15;
 const NO_CHILD = 10;
 
 const NO_RESULT = 11;
+
+fn now_ns() -> int {
+    let ts: Vec<int> = [0, 0];
+    if clock_gettime(1, ts) != 0 {
+        return -1;
+    }
+    return ts[0] * 1000000000 + ts[1];
+}
 
 fn idle() -> bool {
     return context_self() == 0 && head == 0;
@@ -252,6 +265,16 @@ fn drive() -> bool {
             exit(73);
         }
         let request = context_read(ctx, PARKED);
+        if request >= TIMER_BASE {
+            let now = now_ns();
+            if now <= 0 {
+                context_write(ctx, OUTCOME, IO_ERROR);
+                enqueue(ctx);
+                continue;
+            }
+            request = 0 - (now + (request - TIMER_BASE) * 1000000);
+            context_write(ctx, PARKED, request);
+        }
         if request != 0 {
             if request > 1 && owner(request) != 0 {
                 // One waiter per fd and direction. Resume this task on its own

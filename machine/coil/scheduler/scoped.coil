@@ -1,0 +1,124 @@
+// Private targets for the opt-in scoped closure conversion.
+use worker::{current, spawn, spawn_owned, context_self, context_read, context_write, CHILDREN, SIBLING, ID, RETURNED, OUTCOME, TICKET, IO_ERROR, READY, CANCELLED, cancel, join, Joined, complete};
+use reactor::{drive_io, retry_after};
+use string::from_bytes;
+use env::exit;
+
+static let root_id: int = 0;
+
+fn run_root() {
+    root_id = spawn();
+    if root_id == 0 {
+        exit(80);
+    }
+    while !drive_io(1000) {}
+}
+
+fn is_root() -> bool {
+    return current() == root_id;
+}
+
+// Children are prepended. A lexical region remembers the old list head.
+// Handles cannot escape a region or be passed to another region.
+fn open_region() -> int {
+    return context_read(context_self(), CHILDREN);
+}
+
+fn close_region(int boundary) {
+    let node = open_region();
+    while node != boundary {
+        if node == 0 {
+            exit(81);
+        }
+        let _ = join(context_read(node, ID));
+        node = open_region();
+    }
+}
+
+fn take(int id) -> Result<int, int> {
+    return match join(id) {
+        Joined::Value(value) => Result::Ok(value),
+        Joined::Failed(error) => Result::Err(error),
+        Joined::JoinError(code) => {
+            exit(85);
+            Result::Err(code)
+        },
+    };
+}
+
+fn stop(int id) {
+    let node = open_region();
+    while node != 0 {
+        if context_read(node, ID) == id {
+            if context_read(node, RETURNED) == 0 {
+                let generation = context_read(node, TICKET);
+                if generation == 0 {
+                    context_write(node, OUTCOME, CANCELLED);
+                } else {
+                    let _ = cancel(id, generation);
+                }
+            }
+            return;
+        }
+        node = context_read(node, SIBLING);
+    }
+}
+
+fn stopped() -> bool {
+    return context_read(context_self(), OUTCOME) == CANCELLED;
+}
+
+fn pause(int ms) -> bool {
+    if ms <= 0 {
+        return true;
+    }
+    let reason = retry_after(ms);
+    if reason != READY && reason != CANCELLED {
+        context_write(context_self(), OUTCOME, IO_ERROR);
+    }
+    return reason == READY;
+}
+
+fn finish_child(int value) {
+    if context_read(context_self(), OUTCOME) == IO_ERROR {
+        exit(82);
+    }
+    if stopped() {
+        complete(Result::Err(CANCELLED));
+    } else {
+        complete(Result::Ok(value));
+    }
+}
+
+fn get_text(Vec<int> packet, int pos) -> string {
+    let bytes: Vec<byte> = Vec::new();
+    let n = packet[pos];
+    let i = 0;
+    while i < n {
+        bytes.push(packet[pos + 1 + i] as byte);
+        i += 1;
+    }
+    return match from_bytes(bytes) {
+        Result::Ok(text) => text,
+        Result::Err(_) => "",
+    };
+}
+
+fn launch(Vec<int> packet) -> int {
+    let id = spawn_owned(packet);
+    if id == 0 {
+        exit(83);
+    }
+    return id;
+}
+
+fn get_words(Vec<int> packet, int pos) -> Vec<int> {
+    let values: Vec<int> = Vec::new();
+    let n = packet[pos];
+    let i = 0;
+    while i < n {
+        values.push(packet[pos + 1 + i]);
+        i += 1;
+    }
+    return values;
+}

@@ -1,10 +1,11 @@
 // Single-threaded Linux x86-64 driver. No task code runs between
 // gathering the poll set and committing the entire batch.
-use worker::{drive, idle, first_wait, context_read, NEXT, PARKED, ID, TICKET, ticket, owner, signal, suspend, READY, CLOSED, IO_ERROR};
+use prelude::num::wrapping_add;
+pub use worker::now_ns;
+use worker::{drive, TIMER_BASE, idle, first_wait, context_read, NEXT, PARKED, ID, TICKET, ticket, owner, signal, suspend, READY, CLOSED, IO_ERROR};
 
 extern "context" {
     fn poll(Vec<uint64> fds, int count, int32 timeout_ms) -> int32;
-    fn clock_gettime(int32 clock, Vec<uint64> ts) -> int32;
     fn close(int32 fd) -> int32;
 }
 
@@ -18,23 +19,13 @@ const POLLHUP = 16;
 
 const POLLNVAL = 32;
 
-fn now_ns() -> int {
-    let ts: Vec<int> = [0, 0];
-    if clock_gettime(1, ts) != 0 {
-        return -1;
-    }
-    return ts[0] * 1000000000 + ts[1];
-}
-
 fn retry_after(int ms) -> int {
     if ms < 0 || ms > 2147483647 {
         return IO_ERROR;
     }
-    let now = now_ns();
-    if now <= 0 {
-        return IO_ERROR;
-    }
-    return suspend(0 - (now + ms * 1000000));
+    // The driver samples the clock on receipt. No checked arithmetic
+    // or temporary native buffer is needed on a frame with live drops.
+    return suspend(wrapping_add(TIMER_BASE, ms));
 }
 
 // Return a fresh owned vector for the synchronous native borrow.
