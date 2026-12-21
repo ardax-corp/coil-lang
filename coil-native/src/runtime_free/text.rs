@@ -705,7 +705,7 @@ impl<'a> Pool<'a> {
             && f.blocks.iter().any(|b| {
                 matches!(b.term,
                 Some(Terminator::Return {lo:Some(v), hi:None,ref more})
-                if more.is_empty() && carried.iter().any(|(dest,_)| *dest == v))
+                if more.is_empty() && carried.iter().any(|(dest,_)| *dest == v) && text_seed(f, v))
             });
         let mut snapshots = BTreeSet::new();
         let slicing = helper
@@ -5755,6 +5755,34 @@ fn reads_only(f: &MirFunc, kinds: &[Kind]) -> bool {
             return true;
         }
     }
+}
+
+// HeapRef also represents a vector. Only select the text snapshot
+// proof for a return whose phi chain has a verified text input. The
+// lowering still validates every incoming value, including backedges.
+fn text_seed(f: &MirFunc, result: ValueId) -> bool {
+    let mut pending = vec![result];
+    let mut seen = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+            match inst {
+                String { dest, .. } if *dest == id => return true,
+                Phi {
+                    dest,
+                    args,
+                    ty: MirTy::HeapRef,
+                } if *dest == id => {
+                    pending.extend(args.iter().map(|(_, v)| *v));
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 fn clone_text(types: &mut Vec<MirTy>, out: &mut Vec<MirInst>, src: ValueId, dest: ValueId) {
