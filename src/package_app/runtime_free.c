@@ -488,6 +488,7 @@ int64_t rf_items(int64_t id) {
     const View *v = view(id);
     return v->block ? v->block + 32 : (intptr_t)arguments;
 }
+int64_t rf_string_items(int64_t id) { return view(id)->length ? rf_items(id) : 0; }
 // Empty mutable slices get separate, non-dangling call-local storage.
 int64_t rf_writable(int64_t id, int64_t scratch) {
     return view(id)->length ? rf_items(id) : scratch;

@@ -37,6 +37,7 @@ mod bootstrap_bytes {
             | "coil_bootstrap_rf_drop"
             | "rf_literal"
             | "rf_items"
+            | "rf_string_items"
             | "rf_view_length"
             | "coil_bootstrap_rf_release"
             | "rf_mkdir_one"

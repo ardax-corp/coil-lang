@@ -123,6 +123,9 @@ def check_returned_values(base, build, deps):
     sp.run(["cc", "-c", "tests/runtime_free_parser/packet.c", "-o", base / "packet.o"],
            check=True)
     sp.run(["ar", "rcs", base / "libpacket.a", base / "packet.o"], check=True)
+    sp.run(["cc", "-c", "tests/runtime_free_parser/config.c", "-o", base / "config.o"],
+           check=True)
+    sp.run(["ar", "rcs", base / "libcfg.a", base / "config.o"], check=True)
     folder = base / "entries"
     folder.mkdir()
     for name in (".dot", *"abcdefghijk", "π", os.fsdecode(b"\xff")):
@@ -141,6 +144,8 @@ def check_returned_values(base, build, deps):
         ("variant", 0, ()),
         ("enum_result", 1, ()),
         ("tail_rows", 4, ()),
+        ("config", 1, ("--allow-dload", "cfg", "--dload-trusted", "cfg",
+                       "--link-static", f"cfg={base}/libcfg.a")),
         ("packet", 31, ("--allow-dload", "packet", "--dload-trusted", "packet",
                           "--link-static", f"packet={base}/libpacket.a")),
         ("records", 29, ()),

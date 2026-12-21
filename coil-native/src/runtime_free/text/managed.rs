@@ -190,6 +190,12 @@ pub(super) fn constructor(
             _ => return None,
         }
     }
+    if params.is_empty()
+        && result.iter().any(|x| matches!(x, Field::Literal(_)))
+        && !common::is_record_type_id(*type_id)
+    {
+        return None;
+    }
     if !values.is_empty()
         || result.len() != *nfields as usize
         || !(params.is_empty()
@@ -197,6 +203,7 @@ pub(super) fn constructor(
                 matches!(
                     x,
                     Field::Scalar(_)
+                        | Field::Literal(_)
                         | Field::Empty
                         | Field::Vacant
                         | Field::ZeroWords(_)

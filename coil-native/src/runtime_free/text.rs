@@ -6,6 +6,7 @@ mod boxed;
 mod channel;
 mod child;
 mod file;
+mod image;
 mod output;
 mod managed;
 mod native_owner;
@@ -1855,6 +1856,7 @@ impl<'a> Pool<'a> {
                 }
                 body = &body[1..];
             }
+            let mut loans=image::Loans::default();
             let mut writing = None;
             let mut text_update = None;
             while let Some((i, rest)) = body.split_first() {
@@ -1884,6 +1886,9 @@ impl<'a> Pool<'a> {
                         }
                     }
                 }
+                if loans.pending() && !matches!(i, Const{..}|String{..}|ArrayLen{..}|LoadStatic{..}|ClearWord{..}
+                     |HeapFieldStore{..}|Alloc{kind:MirAllocKind::Array,..}|Cow{..}|GcBarrier{..}|ExternCall{..})
+                     && !matches!(i,Call{dest,..} if constructors.contains_key(dest)) {return None}
                 // Only read-only projections may observe frame-owned records.
                 // In particular they cannot become writable places or enter
                 // a vector that could outlive this frame.
@@ -2939,6 +2944,20 @@ impl<'a> Pool<'a> {
                         body = &tail[n..];
                         continue;
                     }
+                    HeapFieldStore{object,value,index,dest,scalar,owned:None} if loans.contains(object)=>{
+                        if uses[dest.index()]!=0 || (*scalar && f.types[value.index()]!=MirTy::I64){return None}
+                        loans.store(*object,*index as usize,*value,*scalar,
+                            old.iter().any(|i|matches!(i,String{dest,..} if dest==value)),
+                            arrays.contains(value) && !record_rows.contains_key(value))?;
+                    }
+                    Alloc{dest,kind:MirAllocKind::Array,elems,kinds:2}
+                        if elems.len()==1 && loans.contains(&elems[0])=>{
+                        let [GcBarrier{object,dest:v,kind:MirGcKind::Safepoint},tail @ ..]=rest else{return None};
+                        if object!=dest || uses[dest.index()]!=1 || uses[v.index()]!=1{return None}
+                        loans.child(elems[0],*v)?;
+                        body=tail;
+                        continue;
+                    }
                     // A fixed integer literal uses the same owned word backing
                     // as a dynamically appended vector. Start from an empty
                     // view on every execution, including loop backedges.
@@ -3464,6 +3483,11 @@ impl<'a> Pool<'a> {
                         let read = if packed.contains(array) { "rf_view_byte" } else { "rf_view_word" };
                         out.push(direct(*dest, read, &[*array, *index, msg]));
                     }
+                    Call{dest,args,dest_hi:None,dest_more,..}
+                        if args.is_empty() && dest_more.is_empty() && constructors.contains_key(dest)
+                        && image::Loans::factory(rest,*dest,uses[dest.index()])=>{
+                        loans.start(self,*dest,constructors.remove(dest)?,&mut f.types,out)?;
+                    }
                     Call{dest,target,args,dest_hi:None,dest_more}
                         if self.checked_index && args.is_empty() && dest_more.is_empty()
                         && f.types[dest.index()]==MirTy::HeapRef
@@ -3962,6 +3986,9 @@ impl<'a> Pool<'a> {
                                 {
                                     cells.insert(*v, if ty == tag::UINT32 { 4 } else { 8 });
                                 }
+                                (tag::STRUCT_REF, id) if loans.contains(v) && sig.ret!=tag::STRING=>{
+                                    loans.pack(*v,&self.startup.layouts,sig.struct_layout(id)?,&mut f.types,out)?;
+                                }
                                 (tag::STRUCT_REF, id) => {
                                     let layout = self.startup.layouts.get(id as usize)?;
                                     let values = record::pack(
@@ -3979,6 +4006,7 @@ impl<'a> Pool<'a> {
                                 _ => return None,
                             }
                         }
+                        if loans.pending(){return None}
                         let call = crate::direct_extern(sig, self.abi)?;
                         let (params, rets) = crate::c_shape(&call, sig.params.len());
                         if call.image.is_some()
@@ -5859,6 +5887,7 @@ impl<'a> Pool<'a> {
                 }
                 body = rest;
             }
+            if loans.pending(){return None}
             if writing.is_some() {
                 return None;
             }
