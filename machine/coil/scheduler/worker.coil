@@ -6,7 +6,8 @@ extern "context" {
     fn context_bind(int from_ctx, int to_ctx);
     fn context_self() -> int;
     fn context_new(int parent, int count) -> int;
-    fn context_retire(int ctx) -> int;
+    fn context_replace(int ctx, int count) -> int;
+    fn context_retire(int ctx, int retain) -> int;
     fn context_dispose(int ctx);
     fn swapcontext(int from_ctx, int to_ctx) -> int32;
     fn context_free(int ctx) -> int;
@@ -77,6 +78,8 @@ const VALUE = 13;
 const COUNT = 14;
 
 const ARGS = 15;
+
+const TEXT_ERROR = 3;
 
 const NO_CHILD = 10;
 
@@ -364,14 +367,13 @@ fn complete(Result<int, int> result) {
     }
 }
 
-fn unlink_child(int parent, int prev, int child) {
+fn detach_child(int parent, int prev, int child) {
     let next = context_read(child, SIBLING);
     if prev == 0 {
         context_write(parent, CHILDREN, next);
     } else {
         context_write(prev, SIBLING, next);
     }
-    context_dispose(child);
 }
 
 enum Joined {
@@ -381,10 +383,10 @@ enum Joined {
 }
 
 #[inline(never)]
-fn join(int id) -> Joined {
+fn take_node(int id) -> int {
     let parent = context_self();
     if parent == 0 {
-        return Joined::JoinError(NO_CHILD);
+        return 0 - NO_CHILD;
     }
     let node = context_read(parent, CHILDREN);
     let prev = 0;
@@ -395,27 +397,36 @@ fn join(int id) -> Joined {
                 let reason = park();
                 context_write(parent, JOINING, 0);
                 if reason != READY {
-                    return Joined::JoinError(reason);
+                    return 0 - reason;
                 }
             }
             if context_read(node, DONE) == 0 {
                 exit(78);
             }
-            let status = context_read(node, STATUS);
-            let value = context_read(node, VALUE);
-            unlink_child(parent, prev, node);
-            if status == 1 {
-                return Joined::Value(value);
-            }
-            if status == 2 {
-                return Joined::Failed(value);
-            }
-            return Joined::JoinError(NO_RESULT);
+            detach_child(parent, prev, node);
+            return node;
         }
         prev = node;
         node = context_read(node, SIBLING);
     }
-    return Joined::JoinError(NO_CHILD);
+    return 0 - NO_CHILD;
+}
+
+fn join(int id) -> Joined {
+    let node = take_node(id);
+    if node <= 0 {
+        return Joined::JoinError(0 - node);
+    }
+    let status = context_read(node, STATUS);
+    let value = context_read(node, VALUE);
+    context_dispose(node);
+    if status == 1 {
+        return Joined::Value(value);
+    }
+    if status == 2 {
+        return Joined::Failed(value);
+    }
+    return Joined::JoinError(NO_RESULT);
 }
 
 // Driver only. A returning parent drains unjoined children. Its record
@@ -430,7 +441,8 @@ fn returned(int ctx) {
         while child != 0 {
             let next = context_read(child, SIBLING);
             if context_read(child, DONE) != 0 {
-                unlink_child(node, prev, child);
+                detach_child(node, prev, child);
+                context_dispose(child);
             } else {
                 prev = child;
             }
@@ -446,7 +458,14 @@ fn returned(int ctx) {
             }
             return;
         }
-        if context_retire(node) != 0 {
+        if context_retire(
+            node,
+            if context_read(node, STATUS) == TEXT_ERROR {
+                1
+            } else {
+                0
+            },
+        ) != 0 {
             exit(74);
         }
         context_write(node, DONE, 1);

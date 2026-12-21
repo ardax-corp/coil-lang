@@ -1,0 +1,57 @@
+use worker::{take_node, context_self, context_replace, context_dispose, context_read, context_write, STATUS, VALUE, COUNT, ARGS, TEXT_ERROR, CANCELLED};
+
+use string::{to_bytes, from_bytes};
+use env::exit;
+
+fn save_error(string text) {
+    let node = context_self();
+    let data = to_bytes(text);
+    if context_replace(node, data.len()) == 0 {
+        exit(94);
+    }
+    let i = 0;
+    while i < data.len() {
+        context_write(node, ARGS + i, data[i] as int);
+        i += 1;
+    }
+    context_write(node, COUNT, data.len());
+    context_write(node, STATUS, TEXT_ERROR);
+}
+
+fn take_result(int id, string cancelled) -> Result<int, string> {
+    let node = take_node(id);
+    if node <= 0 {
+        exit(93);
+    }
+    let status = context_read(node, STATUS);
+    let value = context_read(node, VALUE);
+    if status == 2 && value == CANCELLED {
+        context_dispose(node);
+        return Result::Err(cancelled);
+    }
+    if status == TEXT_ERROR {
+        return Result::Err(read_error(node));
+    }
+    context_dispose(node);
+
+    if status != 1 {
+        exit(92);
+    }
+    return Result::Ok(value);
+}
+
+#[inline(never)]
+fn read_error(int node) -> string {
+    let bytes: Vec<byte> = Vec::new();
+    let n = context_read(node, COUNT);
+    let i = 0;
+    while i < n {
+        bytes.push(context_read(node, ARGS + i) as byte);
+        i += 1;
+    }
+    context_dispose(node);
+    return match from_bytes(bytes) {
+        Result::Ok(text) => text,
+        Result::Err(_) => "invalid text",
+    };
+}

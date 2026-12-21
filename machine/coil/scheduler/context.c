@@ -67,27 +67,43 @@ fail:
     return 0;
 }
 
-int64_t context_retire(int64_t address) {
+// Replace an active task's private variable-length storage. The owner
+// requests replacement only after the captured arguments have been read.
+int64_t context_replace(int64_t address, int64_t count) {
+    Context *ctx = (Context *)address;
+    if (!address || current_context != address || count < 0) abort();
+    int64_t *data = count ? calloc(count, sizeof *data) : NULL;
+    if (count && !data) return 0;
+    free(ctx->extra);
+    ctx->extra = data;
+    ctx->count = count;
+    return 1;
+}
+
+int64_t context_retire(int64_t address, int64_t retain) {
     Context *ctx = (Context *)address;
     if (current_context || ctx->views || ctx->watches) abort();
     int result = ctx->mapping ? munmap(ctx->mapping, ctx->bytes) : 0;
     ctx->mapping = NULL;
-    free(ctx->extra);
-    ctx->extra = NULL;
-    ctx->count = 0;
+    if (!retain) {
+        free(ctx->extra);
+        ctx->extra = NULL;
+        ctx->count = 0;
+    }
     return result;
 }
 
 // A parent may discard a retired descriptor on its own stack.
 void context_dispose(int64_t address) {
     Context *ctx = (Context *)address;
-    if (address == current_context || ctx->mapping || ctx->extra ||
+    if (address == current_context || ctx->mapping ||
         ctx->views || ctx->watches) abort();
+    free(ctx->extra);
     free(ctx);
 }
 
 int64_t context_free(int64_t address) {
-    int64_t status = context_retire(address);
+    int64_t status = context_retire(address, 0);
     context_dispose(address);
     return status;
 }
