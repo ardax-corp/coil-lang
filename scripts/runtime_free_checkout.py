@@ -15,7 +15,7 @@ from runtime_free_smoke import audit
 
 
 def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate,
-             collect, tags, versions, revision, roundtrip, hooks, authors, modules, project_roots):
+             collect, tags, versions, revision, roundtrip, hooks, authors, modules, project_roots, status):
     with tempfile.TemporaryDirectory(dir=base, prefix="checkout π ") as tmp:
         root = Path(tmp)
         env = dict(PATH="/usr/bin", HOME=tmp, XDG_CACHE_HOME=tmp, GIT_ALLOW_PROTOCOL="",
@@ -34,6 +34,17 @@ def exercise(base, integrity, links, constraints, canon, root_cons, pin, predica
             result = subprocess.run([app, *args], cwd=root, env=env, capture_output=True, timeout=20)
             assert (result.returncode, result.stdout, result.stderr) == (status, output, b""), result
             assert marker.read_text() == "untouched"
+
+        kit = root / "kit π"
+        kit.mkdir()
+        run(status, str(kit), "host", "v1", status=1, output=f"no kit.toml in {kit}".encode())
+        (kit / "kit.toml").write_text('triple = "host"\ncoil_build_id = "v1"\n')
+        run(status, str(kit), "wrong", "v1", status=1, output=b"kit.toml names host, not wrong")
+        run(status, str(kit), "host", "", status=1,
+            output=b"this coil does not build for other targets; `spool self-update`")
+        run(status, str(kit), "host", "old", status=1,
+            output=b"from another coil build; `spool target add host` refreshes it")
+        run(status, str(kit), "host", "v1", output=str(kit).encode())
 
         project = root / "project π"
         project.mkdir()
@@ -297,16 +308,15 @@ def gate(base, build, spool, deps, tls):
         apps = []
         for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate",
                      "collect", "tags", "versions", "revision", "roundtrip", "hooks", "authors",
-                     "modules", "project_roots"):
+                     "modules", "project_roots", "status"):
             source = base / (case + ".coil")
             source.write_bytes(Path(f"tests/runtime_free_checkout_{case}.coil.in").read_bytes())
             app = base / f"{case}-{mode}"
             flags = ["--allow-env", "--allow-read", "--allow-write", "--allow-exit"]
-            if case not in ("links", "canon", "integrity"):
+            if case not in ("links", "canon"):
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls", "--dload-trusted", "tls"])
-            if case == "integrity":
-                flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls",
-                              "--dload-trusted", "tls", "--link-static", f"tls={tls}"])
+            if case in ("integrity", "status"):
+                flags.extend(["--link-static", f"tls={tls}"])
             archive = build / "libcoil.a"
             if mode == "strict":
                 archive = base / "missing.a"

@@ -54,7 +54,7 @@ pub(super) enum Kind {
     ScalarTextResult,
     TwoTextResult,
     TextBoolResult,
-    TextProduct,
+    TextProduct(product::Layout),
     PairRows,
     RecordIdentity(usize),
     ErrorOnly,
@@ -258,33 +258,6 @@ impl<'a> Pool<'a> {
             failure: Text::new(),
         }
     }
-    // An empty pointer vector has no observable element representation.
-    // Recover a *known* read-only layout through wrappers that only add
-    // default arguments. Never reinterpret a populated prefix, synthesize a
-    // writable place, or specialize a wrapper on the absence of elements.
-    fn empty_contract(&self, mut target: Label, mut arg: usize, bodies: &[NativeBody]) -> Option<Kind> {
-        let mut seen = BTreeSet::new();
-        while seen.insert(target.0) {
-            if let Some((inputs, _, _)) = self.functions.get(&target.0) {
-                if self.row_writers.contains_key(&target.0) || self.row_appends.contains_key(&target.0) {
-                    return None;
-                }
-                return inputs.get(arg).copied().filter(|k| matches!(k, Kind::Rows | Kind::PairRows));
-            }
-            let f = &bodies.iter().find(|b| b.entry == Some(target))?.mir;
-            let [block] = f.blocks.as_slice() else { return None };
-            let (Call { dest, target: next, args, .. }, prefix) = block.insts.split_last()? else { return None };
-            if !returns(block, *dest) || !prefix.iter().all(|i|
-                matches!(i, Call { target, args, .. } if args.is_empty() && empty_view(*target,bodies) == Some(Kind::Vector))) {
-                return None;
-            }
-            let source = f.params.get(arg)?;
-            if args.iter().filter(|v| *v == source).count() != 1 { return None; }
-            arg = args.iter().position(|v| v == source)?;
-            target = *next;
-        }
-        None
-    }
     fn function(
         &mut self,
         target: Label,
@@ -447,6 +420,34 @@ impl<'a> Pool<'a> {
         self.active.remove(&target.0);
         self.functions.insert(target.0, (params, result, f));
         Some(result)
+    }
+
+    // An empty pointer vector has no observable element representation.
+    // Recover a *known* read-only layout through wrappers that only add
+    // default arguments. Never reinterpret a populated prefix, synthesize a
+    // writable place, or specialize a wrapper on the absence of elements.
+    fn empty_contract(&self, mut target: Label, mut arg: usize, bodies: &[NativeBody]) -> Option<Kind> {
+        let mut seen = BTreeSet::new();
+        while seen.insert(target.0) {
+            if let Some((inputs, _, _)) = self.functions.get(&target.0) {
+                if self.row_writers.contains_key(&target.0) || self.row_appends.contains_key(&target.0) {
+                    return None;
+                }
+                return inputs.get(arg).copied().filter(|k| matches!(k, Kind::Rows | Kind::PairRows));
+            }
+            let f = &bodies.iter().find(|b| b.entry == Some(target))?.mir;
+            let [block] = f.blocks.as_slice() else { return None };
+            let (Call { dest, target: next, args, .. }, prefix) = block.insts.split_last()? else { return None };
+            if !returns(block, *dest) || !prefix.iter().all(|i|
+                matches!(i, Call { target, args, .. } if args.is_empty() && empty_view(*target,bodies) == Some(Kind::Vector))) {
+                return None;
+            }
+            let source = f.params.get(arg)?;
+            if args.iter().filter(|v| *v == source).count() != 1 { return None; }
+            arg = args.iter().position(|v| v == source)?;
+            target = *next;
+        }
+        None
     }
 
     fn literal(
@@ -925,8 +926,9 @@ impl<'a> Pool<'a> {
         // address never escapes and a failing second copy drains the first.
         let mut pair_rows=product::Rows::default();
         let mut product_output = None;
+        let mut product_layout = None;
         let mut product_returns = BTreeSet::new();
-        let mut products = BTreeMap::<ValueId, ([ValueId; 2], usize)>::new();
+        let mut products = BTreeMap::<ValueId, (product::Layout, Vec<ValueId>, usize)>::new();
         let mut group_output = Vec::new();
         let mut group_fields = Vec::new();
         let mut origins = origins::Origins::default();
@@ -1003,11 +1005,11 @@ impl<'a> Pool<'a> {
             .any(|k| matches!(k, Kind::Vector | Kind::Rows));
         // A sole use can still be separated from its producer by a
         // conditional probe. Watch the temporary on all intervening exits.
-        let call_inputs: BTreeMap<_,_> = f.blocks.iter().flat_map(|block| {
-            block.insts.iter().filter_map(|i| match i {
-                Call { args, .. } => Some(args),
-                _ => None,
-            }).flatten().map(move |v| (*v, block.id))
+        let borrow_inputs: BTreeMap<_,_> = f.blocks.iter().flat_map(|block| {
+            block.insts.iter()
+                .filter(|i| matches!(i, Call { .. } | StrEq { strings: true, .. }))
+                .flat_map(|i| i.operands())
+                .map(move |v| (v, block.id))
         }).collect();
         // A loop-local owner used only as a concatenation operand can
         // stay in one frame slot until replacement. No phi or retained
@@ -2184,16 +2186,20 @@ impl<'a> Pool<'a> {
                 if let Alloc {dest: raw,..} = i
                     && let [GcBarrier {dest,object,..}] = rest
                     && object == raw
-                    && let Some((texts,flag)) = product_plan.fields(*dest)
+                    && let Some((layout,texts,scalar)) = product_plan.fields(*dest)
                 {
-                    let slots = *product_output.get_or_insert_with(|| [fresh(&mut f.types), fresh(&mut f.types)]);
-                    for (text,slot) in texts.into_iter().zip(slots) {
+                    if product_layout.replace(layout).is_some_and(|old| old != layout) { return None; }
+                    let slots = product_output.get_or_insert_with(|| (0..layout.text_count()).map(|_| fresh(&mut f.types)).collect::<Vec<_>>());
+                    for (text,slot) in texts.into_iter().zip(slots.iter().copied()) {
                         if !borrowed.contains(&text) {return None}
                         let copy=fresh(&mut f.types);
                         clone_text(&mut f.types,out,text,copy);
                         out.push(direct(fresh(&mut f.types),"coil_bootstrap_rf_replace",&[slot,copy]));
                     }
-                    out.push(Cast{dest:*dest,kind:MirCastKind::Word,to:MirTy::I64,src:flag});
+                    match layout {
+                        product::Layout::TextTextBool => out.push(Cast{dest:*dest,kind:MirCastKind::Word,to:MirTy::I64,src:scalar}),
+                        product::Layout::IntText => out.push(cleanup::copy(*dest,scalar)),
+                    }
                     f.types[dest.index()]=MirTy::I64;
                     product_returns.insert(*dest);
                     break;
@@ -5324,17 +5330,19 @@ impl<'a> Pool<'a> {
                         out.push(direct(*dest, "rf_lane", &[*object, at, lane]));
                     }
                     ProductLoad { object, slot, dest } if products.contains_key(object) => {
-                        let (slots,left)=products.get_mut(object)?;
+                        let (layout,slots,left)=products.get_mut(object)?;
                         *left=left.checked_sub(1)?;
                         match (*slot,f.types[dest.index()]) {
-                            (0 | 1, MirTy::HeapRef) => {
-                                out.push(direct(*dest,"coil_bootstrap_rf_borrow_text",&[slots[*slot as usize]]));
+                            (0, MirTy::I64) if *layout == product::Layout::IntText => out.push(cleanup::copy(*dest,*object)),
+                            (_, MirTy::HeapRef) => {
+                                let lane = layout.text_lane(*slot as usize)?;
+                                out.push(direct(*dest,"coil_bootstrap_rf_borrow_text",&[slots[lane]]));
                                 borrowed.insert(*dest);
                                 slices.insert(*dest);
                                 projections.insert(*dest);
                                 copyable_text.insert(*dest);
                             }
-                            (2, MirTy::Bool) => {let zero=constant(&mut f.types,out,0); out.push(Cmp{dest:*dest,op:MirCmpOp::Ne,ty:MirTy::I64,lhs:*object,rhs:zero});}
+                            (2, MirTy::Bool) if *layout == product::Layout::TextTextBool => {let zero=constant(&mut f.types,out,0); out.push(Cmp{dest:*dest,op:MirCmpOp::Ne,ty:MirTy::I64,lhs:*object,rhs:zero});}
                             _=>return None,
                         }
                     }
@@ -5828,7 +5836,7 @@ impl<'a> Pool<'a> {
                                     | Kind::ScalarTextResult
                                     | Kind::TwoTextResult | Kind::TextBoolResult
                                     | Kind::TextResult
-                                    | Kind::TextProduct
+                                    | Kind::TextProduct(_)
                                     | Kind::PairRows
                                     | Kind::TextPair
                                     | Kind::IndependentRows
@@ -6073,7 +6081,7 @@ impl<'a> Pool<'a> {
                                 if f.types[dest.index()] == MirTy::NicheOpt => {}
                             Kind::Pair | Kind::TextPair
                                 if f.types[dest.index()] == MirTy::NicheOpt => {}
-                            Kind::TextProduct | Kind::Word | Kind::ScalarPair | Kind::Structured(_) | Kind::Indexed{..} => (),
+                            Kind::TextProduct(_) | Kind::Word | Kind::ScalarPair | Kind::Structured(_) | Kind::Indexed{..} => (),
                             Kind::Float if f.types[dest.index()]==MirTy::F64 => (),
                             Kind::ErrorOnly if niche_result && !may_store && rest.is_empty()
                                 && f.types[dest.index()]==MirTy::NicheRes && uses[dest.index()]==1
@@ -6246,7 +6254,7 @@ impl<'a> Pool<'a> {
                             _ => return None,
                         }
                         let mut call = i.clone();
-                        if returned==Kind::TextProduct {
+                        if let Kind::TextProduct(layout) = returned {
                             if dest_hi.is_some() || f.types[dest.index()] != MirTy::HeapRef { return None; }
                             // The caller slots are replaced at the next visit.
                             // Require immediate projection and only synchronous
@@ -6257,7 +6265,7 @@ impl<'a> Pool<'a> {
                                 for inst in rest.get(..n)? {
                                     let ProductLoad { object, slot, dest: v } = inst else { return None; };
                                     if object != dest { return None; }
-                                    if *slot < 2 {
+                                    if layout.text_lane(*slot as usize).is_some() {
                                         if uses[v.index()] != product_reads[v.index()] { return None; }
                                         product_loans.insert(*v);
                                     }
@@ -6268,10 +6276,11 @@ impl<'a> Pool<'a> {
                                 && f.ret_ty==Some(MirTy::HeapRef) && f.ret_hi_ty.is_none()
                                 && matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:None,more}) if v==dest && more.is_empty()) {
                                 product_returns.insert(*dest);
-                                *product_output.get_or_insert_with(|| [fresh(&mut f.types),fresh(&mut f.types)])
+                                if product_layout.replace(layout).is_some_and(|old| old != layout) { return None; }
+                                product_output.get_or_insert_with(|| (0..layout.text_count()).map(|_| fresh(&mut f.types)).collect()).clone()
                             } else {
-                                let slots=[views.watch_slot(&mut f.types),views.watch_slot(&mut f.types)];
-                                products.insert(*dest,(slots,uses[dest.index()]));
+                                let slots: Vec<_> = (0..layout.text_count()).map(|_| views.watch_slot(&mut f.types)).collect();
+                                products.insert(*dest,(layout,slots.clone(),uses[dest.index()]));
                                 slots
                             };
                             args.extend(slots);
@@ -6601,7 +6610,7 @@ impl<'a> Pool<'a> {
                         } else if (row_algorithm && keys.values().any(|v| v==target) || Some(*dest) == replacement
                             || ctor_inputs.contains(dest)
                             || (self.checked_index && !text_pair && uses[dest.index()] == 1
-                                && call_inputs.get(dest).is_some_and(|id| id.index() > bid)
+                                && borrow_inputs.get(dest).is_some_and(|id| id.index() > bid)
                                 && !backedges.iter().any(|edge|edge.contains(&bid)))
                             // A bytes view borrows the returned allocation.
                             // Keep it alive through the caller's view frame.
@@ -6689,7 +6698,7 @@ impl<'a> Pool<'a> {
                         if uses[dest.index()] > 1
                             || ctor_inputs.contains(dest)
                             || (self.checked_index && !text_pair && uses[dest.index()] == 1
-                                && call_inputs.get(dest).is_some_and(|id| id.index() > bid)
+                                && borrow_inputs.get(dest).is_some_and(|id| id.index() > bid)
                                 && !backedges.iter().any(|edge|edge.contains(&bid)))
                             // A bytes view borrows the returned allocation.
                             // Keep it alive through the caller's view frame.
@@ -7091,7 +7100,7 @@ impl<'a> Pool<'a> {
                     err_returns.insert(*v);
                 }
                 let kind = if product_returns.remove(v) {
-                    Kind::TextProduct
+                    Kind::TextProduct(product_layout?)
                 } else if let Some(frame) = indexed_output {
                     if hi.is_some() || !owned.is_empty() || !protected.is_empty() {
                         return None;
@@ -7506,9 +7515,9 @@ impl<'a> Pool<'a> {
             f.params.push(frame.slot);
             f.ret_ty = Some(MirTy::I64);
         }
-        if !product_returns.is_empty() || products.values().any(|(_,left)|*left!=0) {return None}
+        if !product_returns.is_empty() || products.values().any(|(_,_,left)|*left!=0) {return None}
         if let Some(slots)=product_output {
-            if result!=Some(Kind::TextProduct){return None}
+            if result!=Some(Kind::TextProduct(product_layout?)){return None}
             f.params.extend(slots);
         }
         if !groups.is_empty() || projections_left.values().any(|(n, _)| *n != 0) {return None}

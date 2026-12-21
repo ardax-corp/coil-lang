@@ -1,0 +1,10 @@
+use targets::kit_status;
+use env::{args, exit};
+use io::{stdout, write};
+use string::to_bytes;
+fn main() {
+    let a = match args() { Result::Ok(v) => v, Result::Err(_) => Vec::new(), };
+    let (code, text) = kit_status(a[1], a[2], a[3]);
+    let _ = write(stdout(), to_bytes(text));
+    exit(code);
+}

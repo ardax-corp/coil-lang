@@ -1,10 +1,33 @@
-//! Return two owned text projections and a Boolean without exposing a
-//! stack record. Each caller watch is armed before either copy can fail.
+//! Return a scalar with owned text projections without exposing a stack
+//! record. Each caller watch is armed before the next copy can fail.
 use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::runtime_free) enum Layout {
+    TextTextBool,
+    IntText,
+}
+
+impl Layout {
+    pub(super) fn text_count(self) -> usize {
+        match self {
+            Self::TextTextBool => 2,
+            Self::IntText => 1,
+        }
+    }
+
+    pub(super) fn text_lane(self, slot: usize) -> Option<usize> {
+        match (self, slot) {
+            (Self::TextTextBool, 0 | 1) => Some(slot),
+            (Self::IntText, 1) => Some(0),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Plan {
-    fields: BTreeMap<ValueId, ([ValueId; 2], ValueId)>,
+    fields: BTreeMap<ValueId, (Layout, Vec<ValueId>, ValueId)>,
     keeps: BTreeSet<ValueId>,
 }
 
@@ -35,27 +58,40 @@ impl Plan {
             else {
                 continue;
             };
-            let [a, c, flag] = elems.as_slice() else {
-                continue;
+            let (layout, texts, scalar) = match elems.as_slice() {
+                [a, c, flag]
+                    if f.ty(*flag) == MirTy::Bool
+                        && *kinds
+                            == common::pack_word_kinds([
+                                common::WORD_POINTER,
+                                common::WORD_POINTER,
+                                common::WORD_SCALAR,
+                            ]) =>
+                {
+                    (Layout::TextTextBool, vec![*a, *c], *flag)
+                }
+                [code, text]
+                    if f.ty(*code) == MirTy::I64
+                        && *kinds
+                            == common::pack_word_kinds([
+                                common::WORD_SCALAR,
+                                common::WORD_POINTER,
+                            ]) =>
+                {
+                    (Layout::IntText, vec![*text], *code)
+                }
+                _ => continue,
             };
             if raw != object
                 || uses[raw.index()] != 1
                 || uses[dest.index()] != 1
-                || *kinds
-                    != common::pack_word_kinds([
-                        common::WORD_POINTER,
-                        common::WORD_POINTER,
-                        common::WORD_SCALAR,
-                    ])
-                || f.ty(*flag) != MirTy::Bool
-                || f.ty(*a) != MirTy::HeapRef
-                || f.ty(*c) != MirTy::HeapRef
+                || texts.iter().any(|v| f.ty(*v) != MirTy::HeapRef)
                 || !matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:None,more}) if v==dest && more.is_empty())
             {
                 continue;
             }
             // Protect temporaries during evaluation of later fields.
-            for value in [a, c] {
+            for value in &texts {
                 inputs.insert(*value);
                 if let Some((_, i @ HostInvoke { args, .. })) = f.def_of(*value)
                     && host(i, "string_keep")
@@ -66,7 +102,7 @@ impl Plan {
                     plan.keeps.insert(*value);
                 }
             }
-            plan.fields.insert(*dest, ([*a, *c], *flag));
+            plan.fields.insert(*dest, (layout, texts, scalar));
         }
         plan
     }
@@ -75,8 +111,8 @@ impl Plan {
         self.keeps.contains(&dest)
     }
 
-    pub fn fields(&self, dest: ValueId) -> Option<([ValueId; 2], ValueId)> {
-        self.fields.get(&dest).copied()
+    pub fn fields(&self, dest: ValueId) -> Option<(Layout, Vec<ValueId>, ValueId)> {
+        self.fields.get(&dest).cloned()
     }
 }
 
