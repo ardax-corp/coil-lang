@@ -535,7 +535,7 @@ macro_rules! slab_entries {
 /// calls that it implements, and the body of the embedded `coil_rt` module
 /// that implements it. The body takes the call's context first, then the
 /// entry's own arguments.
-pub const RUNTIME_ENTRIES: [(&str, &str); 16] = [
+pub const RUNTIME_ENTRIES: [(&str, &str); 20] = [
     ("coil_native_unwind", "coil_rt::unwind"),
     ("coil_native_string", "coil_rt::string"),
     ("coil_native_alloc", "coil_rt::alloc"),
@@ -552,6 +552,28 @@ pub const RUNTIME_ENTRIES: [(&str, &str); 16] = [
     ("coil_native_call_value", "coil_rt::call_value"),
     ("coil_native_defer", "coil_rt::defer"),
     ("coil_native_host", "coil_rt::host"),
+    ("coil_native_vector", "coil_rt::vector"),
+    ("coil_native_stringify", "coil_rt::stringify"),
+    ("coil_native_index", "coil_rt::index"),
+    ("coil_native_store_index", "coil_rt::store_index"),
+];
+
+/// The host natives the embedded `coil_rt` module's `host` implements
+/// (`coil_native_host` on the runtime written in Coil): a program that
+/// calls another through the dispatcher is refused before it links.
+pub const RUNTIME_HOST_NATIVES: [&str; 12] = [
+    "stdout",
+    "stderr",
+    "write",
+    "await_writable",
+    "from_bytes",
+    "to_bytes",
+    "write_from",
+    "vec_with_capacity",
+    "vec_reserve",
+    "string_byte_at",
+    "vec_extend_range",
+    "string_concat",
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated

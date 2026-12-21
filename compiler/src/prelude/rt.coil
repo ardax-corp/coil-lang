@@ -9,7 +9,7 @@
 // In this runtime the context's `trace` is a buffer the executable's entry
 // owns: its count of sites, its capacity, then the sites (`u32` each).
 use mem::raw::{layout, load8, load32, load64, store8, store32, store64, fetch_add64};
-use prelude::num::{wrapping_add, wrapping_mul, wrapping_sub};
+use prelude::num::{mul_fits, wrapping_add, wrapping_mul, wrapping_neg, wrapping_sub};
 
 extern "c" {
     fn write(int fd, int buf, int n) -> int;
@@ -24,6 +24,25 @@ extern "c" {
     fn abort();
     fn coil_rt_call2(int f, int a, int b) -> int;
     fn __errno_location() -> int;
+    // Compiled in place by the backend: float math on words, and the
+    // integer operations a body may not spell because they could trap
+    // (the caller rules the trap out).
+    fn coil_rt_fadd(int a, int b) -> int;
+    fn coil_rt_fsub(int a, int b) -> int;
+    fn coil_rt_fmul(int a, int b) -> int;
+    fn coil_rt_fdiv(int a, int b) -> int;
+    fn coil_rt_fneg(int a) -> int;
+    fn coil_rt_fcmp(int a, int b) -> int;
+    fn coil_rt_i2f(int a) -> int;
+    fn coil_rt_f2i(int a) -> int;
+    fn coil_rt_round32(int a) -> int;
+    fn coil_rt_widen32(int a) -> int;
+    fn coil_rt_narrow32(int a) -> int;
+    fn coil_rt_sdiv(int a, int b) -> int;
+    fn coil_rt_srem(int a, int b) -> int;
+    fn coil_rt_udiv(int a, int b) -> int;
+    fn coil_rt_urem(int a, int b) -> int;
+    fn coil_rt_umulh(int a, int b) -> int;
 }
 
 // The runtime's own state, a block the executable's entry owns
@@ -70,6 +89,16 @@ const RT_STDOUT = 136;
 const RT_STDERR = 144;
 
 const RT_REPORT = 152;
+
+// The lane loops' scratch (`LANE_*`), which `init` allocates.
+const RT_LANES = 160;
+
+const LANE_SCRATCH = 8192;
+
+// Number text's scratch (`NUM_*`), which `init` allocates.
+const RT_NUMS = 168;
+
+const NUM_SCRATCH = 4096;
 
 const RT_UNITS = 256;
 
@@ -427,6 +456,16 @@ fn init(int ctx, int argc, int argv, int flags) -> int {
     }
     store64(wrapping_add(rt, RT_BY_PC), by_pc);
     store64(wrapping_add(rt, RT_NPC), npc);
+    let lanes = calloc(LANE_SCRATCH, 1);
+    if lanes == 0 {
+        return 0;
+    }
+    store64(wrapping_add(rt, RT_LANES), lanes);
+    let nums = calloc(NUM_SCRATCH, 1);
+    if nums == 0 {
+        return 0;
+    }
+    store64(wrapping_add(rt, RT_NUMS), nums);
     return 1;
 }
 
@@ -1127,7 +1166,1535 @@ fn push(int ctx, int addr, int value) -> int {
     );
     store64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT), wrapping_add(used, 1));
     store8(wrapping_add(addr, LAYOUT_ARRAY_REFS_AT), 1);
+    // The array owns what it holds; the caller keeps its own count.
+    if load8(wrapping_add(addr, LAYOUT_ARRAY_ELEM_KIND_AT)) != WORD_SCALAR {
+        rc(ctx, value, 0);
+    }
     return addr;
+}
+
+// Element `index` of the array `addr`, in range (a byte widened, a single
+// as its double); 0 for lanes.
+#[no_alloc]
+fn array_get(int addr, int index) -> int {
+    let tag = load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT));
+    if tag == LAYOUT_ARRAY_WORDS_TAG {
+        return load64(
+            wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(index, 8)),
+        );
+    }
+    if tag == LAYOUT_ARRAY_BYTES_TAG {
+        return load8(wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_PTR_AT)), index));
+    }
+    if tag == LAYOUT_ARRAY_SINGLES_TAG {
+        return coil_rt_widen32(
+            load32(
+                wrapping_add(
+                    load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_PTR_AT)),
+                    wrapping_mul(index, 4),
+                ),
+            ),
+        );
+    }
+    return 0;
+}
+
+// Whether `addr` is a tuple: an enum of the product tag.
+#[no_alloc]
+fn is_tuple(int addr) -> bool {
+    return load8(addr) == KIND_ENUM &&
+           load32(wrapping_add(addr, LAYOUT_ENUM_TAG_AT)) == LAYOUT_PRODUCT_TAG;
+}
+
+// `coil_native_index(ctx, addr, index)`: element `index` of an array or a
+// tuple; out of range panics.
+#[no_alloc]
+fn index(int ctx, int addr, int at) -> int {
+    if addr == 0 {
+        return bail(ctx);
+    }
+    let kind = load8(addr);
+    if kind == KIND_ARRAY &&
+       load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT)) != LAYOUT_ARRAY_LANES_TAG {
+        if at >= 0 && at < len(addr) {
+            return array_get(addr, at);
+        }
+    } else if is_tuple(addr) {
+        if at >= 0 && at < len(addr) {
+            if load8(wrapping_add(addr, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
+                return load64(
+                    wrapping_add(wrapping_add(addr, LAYOUT_STORE_SLOTS_AT), wrapping_mul(at, 8)),
+                );
+            }
+            return load64(
+                wrapping_add(
+                    load64(wrapping_add(addr, LAYOUT_STORE_SPILL_PTR_AT)),
+                    wrapping_mul(at, 8),
+                ),
+            );
+        }
+    } else {
+        return bail(ctx);
+    }
+    store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 5);
+    return bail(ctx);
+}
+
+// ---------------------------------------------------------------------
+// Lane loops (`coil_native_vector`, step 3 of the plan): a `VScan` or a
+// `VLoop` body (`common::lane`) native code could not run itself. A scan
+// may stop where it starts, and the scalar loop after it takes the lanes,
+// so the scan here runs none: native code tests the bytes faster than
+// this runtime would decode them. A loop runs its lanes one at a time in
+// order, each whole or not at all (`machine::lanes::vloop_lanes`): its
+// registers hold the lane's value, its stores and appends wait until the
+// lane's other words ran, and a lane that traps restores the folds it
+// changed.
+
+// The scratch: the registers, the trap a lane hit, the stores a lane
+// holds back (array, index or -1 to append, value), the folds it changed
+// (slot, value).
+const LANE_REGS = 0;
+
+const LANE_TRAP = 64;
+
+const LANE_NPENDING = 72;
+
+const LANE_NSAVED = 80;
+
+const LANE_PENDING = 96;
+
+const LANE_SAVED = 4096;
+
+const LANE_NREGS = 8;
+
+const LANE_MAX_BODY = 127;
+
+const OP_VLOAD = 0;
+
+const OP_VSTORE = 1;
+
+const OP_VBIN = 2;
+
+const OP_VFMA = 3;
+
+const OP_VREDUCE = 4;
+
+const TY_I64 = 1;
+
+const TY_F64 = 3;
+
+const TY_U8 = 8;
+
+const STORE_PUSH = 128;
+
+const LOOP_POS = 128;
+
+const LOOP_STOP = 2;
+
+const K_IADD = 0;
+
+const K_ISUB = 1;
+
+const K_IMUL = 2;
+
+const K_IDIV = 3;
+
+const K_IAND = 5;
+
+const K_IOR = 6;
+
+const K_IXOR = 7;
+
+const K_FADD = 10;
+
+const K_FSUB = 11;
+
+const K_FMUL = 12;
+
+const K_FDIV = 13;
+
+const K_SPLAT_I64 = 32;
+
+const K_SPLAT_F64 = 33;
+
+const K_IOTA_I64 = 34;
+
+const K_IOTA_F64 = 35;
+
+const K_INEG = 36;
+
+const K_FNEG = 37;
+
+const K_I2F = 38;
+
+const K_F2I = 39;
+
+const K_BYTE_LO = 40;
+
+const K_BYTE_HI = 62;
+
+const K_ICMP = 64;
+
+const K_FCMP = 72;
+
+const K_SELECT = 80;
+
+const K_ROUND32 = 81;
+
+const FOLD_ADD = 0;
+
+const FOLD_MUL = 1;
+
+const FOLD_AND = 2;
+
+const FOLD_OR = 3;
+
+const FOLD_XOR = 4;
+
+const FOLD_ADD32 = 5;
+
+const FOLD_MUL32 = 6;
+
+const FOLD_TAKE = 8;
+
+const TRAP_OVERFLOW = 1;
+
+const TRAP_DIV_ZERO = 2;
+
+const TRAP_OUT_OF_BOUNDS = 5;
+
+// The float 1.0's bits.
+const ONE_F64 = 4607182418800017408;
+
+// Record that a lane trapped with `code`; 0 for its value.
+#[no_alloc]
+fn lane_trap(int s, int code) -> int {
+    if load64(wrapping_add(s, LANE_TRAP)) == 0 {
+        store64(wrapping_add(s, LANE_TRAP), code);
+    }
+    return 0;
+}
+
+// Whether the order `ord` (-1, 0, 1; 2 unordered) satisfies `pred`
+// (`common::dense::CMP_*`), as 1 or 0.
+#[no_alloc]
+fn lane_holds(int pred, int ord) -> int {
+    if ord == 2 {
+        if pred == 5 {
+            return 1;
+        }
+        return 0;
+    }
+    if (pred == 0 && ord < 0) ||
+       (pred == 1 && ord <= 0) ||
+       (pred == 2 && ord > 0) ||
+       (pred == 3 && ord >= 0) ||
+       (pred == 4 && ord == 0) ||
+       (pred == 5 && ord != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+// The order of two ints, -1, 0 or 1.
+#[no_alloc]
+fn int_order(int a, int b) -> int {
+    if a < b {
+        return -1;
+    }
+    if a > b {
+        return 1;
+    }
+    return 0;
+}
+
+// `a + b`, `a - b`, `a * b` and `a / b` on ints as the scalar ops do: an
+// overflow or a zero divisor traps (`common::int_arith`).
+#[no_alloc]
+fn lane_iadd(int s, int a, int b) -> int {
+    let r = wrapping_add(a, b);
+    if ((a ^ r) & (b ^ r)) < 0 {
+        return lane_trap(s, TRAP_OVERFLOW);
+    }
+    return r;
+}
+
+#[no_alloc]
+fn lane_isub(int s, int a, int b) -> int {
+    let r = wrapping_sub(a, b);
+    if ((a ^ b) & (a ^ r)) < 0 {
+        return lane_trap(s, TRAP_OVERFLOW);
+    }
+    return r;
+}
+
+#[no_alloc]
+fn lane_imul(int s, int a, int b) -> int {
+    if !mul_fits(a, b) {
+        return lane_trap(s, TRAP_OVERFLOW);
+    }
+    return wrapping_mul(a, b);
+}
+
+#[no_alloc]
+fn lane_idiv(int s, int a, int b) -> int {
+    if b == 0 {
+        return lane_trap(s, TRAP_DIV_ZERO);
+    }
+    if b == -1 && a == wrapping_sub(-9223372036854775807, 1) {
+        return lane_trap(s, TRAP_OVERFLOW);
+    }
+    return coil_rt_sdiv(a, b);
+}
+
+// One `VBin` of lane `j` (`machine::simd::eval_vbin`): `x` and `y` its
+// registers, `scalar` the frame word a splat reads.
+#[no_alloc]
+fn lane_bin(int s, int kind, int x, int y, int scalar, int j) -> int {
+    if kind == K_IADD {
+        return lane_iadd(s, x, y);
+    }
+    if kind == K_ISUB {
+        return lane_isub(s, x, y);
+    }
+    if kind == K_IMUL {
+        return lane_imul(s, x, y);
+    }
+    if kind == K_IDIV {
+        return lane_idiv(s, x, y);
+    }
+    if kind == K_IAND {
+        return x & y;
+    }
+    if kind == K_IOR {
+        return x | y;
+    }
+    if kind == K_IXOR {
+        return x ^ y;
+    }
+    if kind == K_FADD {
+        return coil_rt_fadd(x, y);
+    }
+    if kind == K_FSUB {
+        return coil_rt_fsub(x, y);
+    }
+    if kind == K_FMUL {
+        return coil_rt_fmul(x, y);
+    }
+    if kind == K_FDIV {
+        return coil_rt_fdiv(x, y);
+    }
+    if kind == K_SPLAT_I64 || kind == K_SPLAT_F64 {
+        return scalar;
+    }
+    if kind == K_IOTA_I64 {
+        return j;
+    }
+    if kind == K_IOTA_F64 {
+        return coil_rt_i2f(j);
+    }
+    if kind == K_INEG {
+        if x == wrapping_sub(-9223372036854775807, 1) {
+            return lane_trap(s, TRAP_OVERFLOW);
+        }
+        return wrapping_neg(x);
+    }
+    if kind == K_FNEG {
+        return coil_rt_fneg(x);
+    }
+    if kind == K_I2F {
+        return coil_rt_i2f(x);
+    }
+    if kind == K_F2I {
+        return coil_rt_f2i(x);
+    }
+    if kind == K_ROUND32 {
+        return coil_rt_round32(x);
+    }
+    if kind >= K_ICMP && kind < wrapping_add(K_ICMP, 6) {
+        return lane_holds(wrapping_sub(kind, K_ICMP), int_order(x, y));
+    }
+    if kind >= K_FCMP && kind < wrapping_add(K_FCMP, 6) {
+        return lane_holds(wrapping_sub(kind, K_FCMP), coil_rt_fcmp(x, y));
+    }
+    return 0;
+}
+
+// `acc` folded with lane value `x` (`machine::simd::eval_vreduce` of one
+// lane, the rest its identity).
+#[no_alloc]
+fn lane_fold(int s, int ty, int acc, int x, int fold) -> int {
+    let float = ty == TY_F64;
+    if fold >= FOLD_TAKE {
+        let ord = 0;
+        if float {
+            ord = coil_rt_fcmp(x, acc);
+        } else {
+            ord = int_order(x, acc);
+        }
+        if lane_holds(wrapping_sub(fold, FOLD_TAKE), ord) == 1 {
+            return x;
+        }
+        return acc;
+    }
+    if !float && fold == FOLD_AND {
+        return acc & x;
+    }
+    if !float && fold == FOLD_OR {
+        return acc | x;
+    }
+    if !float && fold == FOLD_XOR {
+        return acc ^ x;
+    }
+    if !float && fold == FOLD_MUL {
+        return lane_imul(s, acc, x);
+    }
+    if float && fold == FOLD_ADD32 {
+        return coil_rt_round32(coil_rt_fadd(acc, x));
+    }
+    if float && fold == FOLD_MUL32 {
+        return coil_rt_round32(coil_rt_fmul(acc, x));
+    }
+    if float && fold == FOLD_MUL {
+        return coil_rt_fmul(acc, x);
+    }
+    if !float {
+        return lane_iadd(s, acc, x);
+    }
+    if float {
+        return coil_rt_fadd(acc, x);
+    }
+    return acc;
+}
+
+// `dest = a * b + dest` (`machine::simd::eval_vfma`: two roundings; int
+// lanes trap).
+#[no_alloc]
+fn lane_fma(int s, int ty, int a, int b, int d) -> int {
+    if ty == TY_I64 {
+        return lane_iadd(s, lane_imul(s, a, b), d);
+    }
+    if ty == TY_F64 {
+        return coil_rt_fadd(coil_rt_fmul(a, b), d);
+    }
+    return d;
+}
+
+// The elements a lane load reads: an array's, or a string's bytes; -1 for
+// anything else.
+#[no_alloc]
+fn lane_source_len(int o) -> int {
+    if o == 0 {
+        return -1;
+    }
+    let kind = load8(o);
+    if kind == KIND_ARRAY {
+        return len(o);
+    }
+    if kind == KIND_STRING {
+        return string_len(o);
+    }
+    return -1;
+}
+
+// Element `i` of the array or string `o` as a lane word (a byte as an
+// int, a single widened to its double); the caller checked `i`. -1 with
+// the trap set for storage a lane cannot read.
+#[no_alloc]
+fn lane_load(int s, int o, int i) -> int {
+    if load8(o) == KIND_STRING {
+        return load8(wrapping_add(string_bytes(o), i));
+    }
+    let tag = load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT));
+    if tag == LAYOUT_ARRAY_WORDS_TAG {
+        return load64(
+            wrapping_add(load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(i, 8)),
+        );
+    }
+    if tag == LAYOUT_ARRAY_BYTES_TAG {
+        return load8(wrapping_add(load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT)), i));
+    }
+    if tag == LAYOUT_ARRAY_SINGLES_TAG {
+        return coil_rt_widen32(
+            load32(
+                wrapping_add(
+                    load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT)),
+                    wrapping_mul(i, 4),
+                ),
+            ),
+        );
+    }
+    return lane_trap(s, TRAP_OUT_OF_BOUNDS);
+}
+
+// Move a single array's storage to words, each single widened.
+#[no_alloc]
+fn unpack_singles(int addr) {
+    let singles = load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_PTR_AT));
+    let n = load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_LEN_AT));
+    let scap = load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_CAP_AT));
+    let cap = wrapping_add(n, 4);
+    let ptr = malloc(wrapping_mul(cap, 8));
+    if ptr == 0 {
+        out_of_memory();
+    }
+    let i = 0;
+    while i < n {
+        store64(
+            wrapping_add(ptr, wrapping_mul(i, 8)),
+            coil_rt_widen32(load32(wrapping_add(singles, wrapping_mul(i, 4)))),
+        );
+        i = wrapping_add(i, 1);
+    }
+    if scap != 0 {
+        free(singles);
+    }
+    store8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT), LAYOUT_ARRAY_WORDS_TAG);
+    store64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT), ptr);
+    store64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT), n);
+    store64(wrapping_add(addr, LAYOUT_ARRAY_CAP_AT), cap);
+    store64(wrapping_add(addr, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(cap, 8));
+    store8(wrapping_add(addr, LAYOUT_ARRAY_ELEM_KIND_AT), WORD_SCALAR);
+}
+
+// Whether the word `v` is a single's double, bit for bit.
+#[no_alloc]
+fn is_single(int v) -> bool {
+    return coil_rt_widen32(coil_rt_narrow32(v)) == v;
+}
+
+// Store the numeric word `v` at element `i` of array `o` (the caller
+// checked `i`): packed storage keeps a byte or a single that fits, and
+// moves to words for one that does not.
+#[no_alloc]
+fn lane_store(int o, int i, int v) {
+    let tag = load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT));
+    if tag == LAYOUT_ARRAY_BYTES_TAG {
+        if v >= 0 && v < 256 {
+            store8(wrapping_add(load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT)), i), v);
+            return;
+        }
+        unpack_bytes(o);
+    }
+    if tag == LAYOUT_ARRAY_SINGLES_TAG {
+        if is_single(v) {
+            store32(
+                wrapping_add(
+                    load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT)),
+                    wrapping_mul(i, 4),
+                ),
+                coil_rt_narrow32(v),
+            );
+            return;
+        }
+        unpack_singles(o);
+    }
+    store64(wrapping_add(load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(i, 8)), v);
+}
+
+// `coil_native_store_index(ctx, addr, index, value)`: store `value` at
+// element `index` of the array `addr`, which then owns it in place of the
+// word it held; out of range panics. Returns `value`.
+#[no_alloc]
+fn store_index(int ctx, int addr, int at, int value) -> int {
+    if addr == 0 ||
+       load8(addr) != KIND_ARRAY ||
+       load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT)) == LAYOUT_ARRAY_LANES_TAG {
+        return bail(ctx);
+    }
+    if at < 0 || at >= len(addr) {
+        store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 5);
+        return bail(ctx);
+    }
+    let old = array_get(addr, at);
+    lane_store(addr, at, value);
+    if load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT)) == LAYOUT_ARRAY_WORDS_TAG {
+        store8(wrapping_add(addr, LAYOUT_ARRAY_REFS_AT), 1);
+        if load8(wrapping_add(addr, LAYOUT_ARRAY_ELEM_KIND_AT)) != WORD_SCALAR &&
+           object_of(ctx, old) != object_of(ctx, value) {
+            rc(ctx, value, 0);
+            rc(ctx, old, 1);
+        }
+    }
+    return value;
+}
+
+// Append the numeric word `v` to array `o`, as `lane_store` keeps it.
+#[no_alloc]
+fn lane_push(int ctx, int o, int v) {
+    if load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT)) == LAYOUT_ARRAY_SINGLES_TAG {
+        let used = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_LEN_AT));
+        let cap = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_CAP_AT));
+        if !is_single(v) {
+            unpack_singles(o);
+        } else {
+            if used == cap {
+                let grown = wrapping_add(wrapping_mul(cap, 2), 8);
+                let ptr = 0;
+                if cap == 0 {
+                    ptr = malloc(wrapping_mul(grown, 4));
+                } else {
+                    ptr = realloc(
+                        load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT)),
+                        wrapping_mul(grown, 4),
+                    );
+                }
+                if ptr == 0 {
+                    out_of_memory();
+                }
+                store64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT), ptr);
+                store64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_CAP_AT), grown);
+                store64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(grown, 4));
+            }
+            store32(
+                wrapping_add(
+                    load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT)),
+                    wrapping_mul(used, 4),
+                ),
+                coil_rt_narrow32(v),
+            );
+            store64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_LEN_AT), wrapping_add(used, 1));
+            return;
+        }
+    }
+    push(ctx, o, v);
+}
+
+// Lane `p` of a `VLoop` body (`nbody` words at `body`) over frame
+// `slots`, lane `j` of its block: 1 when it ran, 0 when it trapped (the
+// trap in the scratch, nothing stored, its folds as they were).
+#[no_alloc]
+fn lane_run(int ctx, int s, int body, int nbody, int slots, int p, int j) -> int {
+    let regs = wrapping_add(s, LANE_REGS);
+    store64(wrapping_add(s, LANE_TRAP), 0);
+    let npending = 0;
+    let nsaved = 0;
+    let k = 0;
+    while k < nbody {
+        let w = load64(wrapping_add(body, wrapping_mul(k, 8)));
+        let op = w & 255;
+        let kind = (w >> 56) & 255;
+        let d = (w >> 48) & 255;
+        let a = (w >> 40) & 255;
+        let b = (w >> 32) & 255;
+        if op == OP_VLOAD {
+            let o = load64(wrapping_add(slots, wrapping_mul(a, 8)));
+            let i = wrapping_add(
+                wrapping_add(p, j),
+                load64(wrapping_add(slots, wrapping_mul(b, 8))),
+            );
+            let n = lane_source_len(o);
+            if i < 0 || i >= n {
+                lane_trap(s, TRAP_OUT_OF_BOUNDS);
+                k = nbody;
+            } else {
+                store64(wrapping_add(regs, wrapping_mul(d, 8)), lane_load(s, o, i));
+            }
+        } else if op == OP_VSTORE {
+            let at = wrapping_add(s, wrapping_add(LANE_PENDING, wrapping_mul(npending, 24)));
+            store64(at, load64(wrapping_add(slots, wrapping_mul(a, 8))));
+            if (kind & STORE_PUSH) != 0 {
+                store64(wrapping_add(at, 8), -1);
+            } else {
+                store64(
+                    wrapping_add(at, 8),
+                    wrapping_add(
+                        wrapping_add(p, j),
+                        load64(wrapping_add(slots, wrapping_mul(b, 8))),
+                    ),
+                );
+            }
+            store64(wrapping_add(at, 16), load64(wrapping_add(regs, wrapping_mul(d, 8))));
+            npending = wrapping_add(npending, 1);
+        } else if op == OP_VBIN && kind == K_SELECT {
+            let m = load64(wrapping_add(regs, wrapping_mul(d, 8)));
+            let r = a;
+            if m == 0 {
+                r = b;
+            }
+            store64(
+                wrapping_add(regs, wrapping_mul(d, 8)),
+                load64(wrapping_add(regs, wrapping_mul(r, 8))),
+            );
+        } else if op == OP_VBIN {
+            let scalar = 0;
+            if kind == K_SPLAT_I64 || kind == K_SPLAT_F64 {
+                scalar = load64(wrapping_add(slots, wrapping_mul(a, 8)));
+            }
+            let x = load64(wrapping_add(regs, wrapping_mul(a & 7, 8)));
+            let y = load64(wrapping_add(regs, wrapping_mul(b & 7, 8)));
+            store64(wrapping_add(regs, wrapping_mul(d, 8)), lane_bin(s, kind, x, y, scalar, j));
+        } else if op == OP_VFMA {
+            let x = load64(wrapping_add(regs, wrapping_mul(a, 8)));
+            let y = load64(wrapping_add(regs, wrapping_mul(b, 8)));
+            let at = wrapping_add(regs, wrapping_mul(d, 8));
+            store64(at, lane_fma(s, kind, x, y, load64(at)));
+        } else if op == OP_VREDUCE {
+            let slot = wrapping_add(slots, wrapping_mul(d, 8));
+            let saved = wrapping_add(s, wrapping_add(LANE_SAVED, wrapping_mul(nsaved, 16)));
+            store64(saved, slot);
+            store64(wrapping_add(saved, 8), load64(slot));
+            nsaved = wrapping_add(nsaved, 1);
+            store64(
+                slot,
+                lane_fold(s, kind, load64(slot), load64(wrapping_add(regs, wrapping_mul(a, 8))), b),
+            );
+        }
+        if load64(wrapping_add(s, LANE_TRAP)) != 0 {
+            k = nbody;
+        }
+        k = wrapping_add(k, 1);
+    }
+    if load64(wrapping_add(s, LANE_TRAP)) != 0 {
+        while nsaved > 0 {
+            nsaved = wrapping_sub(nsaved, 1);
+            let saved = wrapping_add(s, wrapping_add(LANE_SAVED, wrapping_mul(nsaved, 16)));
+            store64(load64(saved), load64(wrapping_add(saved, 8)));
+        }
+        return 0;
+    }
+    let i = 0;
+    while i < npending {
+        let at = wrapping_add(s, wrapping_add(LANE_PENDING, wrapping_mul(i, 24)));
+        let o = load64(at);
+        let x = load64(wrapping_add(at, 8));
+        let v = load64(wrapping_add(at, 16));
+        if x == -1 {
+            lane_push(ctx, o, v);
+        } else if x < 0 || x >= len(o) {
+            lane_trap(s, TRAP_OUT_OF_BOUNDS);
+            return 0;
+        } else {
+            lane_store(o, x, v);
+        }
+        i = wrapping_add(i, 1);
+    }
+    return 1;
+}
+
+// Whether a `VLoop` body (`nbody` words at `body`) is one this runtime
+// runs: every word an op of a loop, registers in range, every array an
+// array.
+#[no_alloc]
+fn lane_body_ok(int body, int nbody, int slots) -> bool {
+    if nbody > LANE_MAX_BODY {
+        return false;
+    }
+    let k = 0;
+    while k < nbody {
+        let w = load64(wrapping_add(body, wrapping_mul(k, 8)));
+        let op = w & 255;
+        let kind = (w >> 56) & 255;
+        let d = (w >> 48) & 255;
+        let a = (w >> 40) & 255;
+        let b = (w >> 32) & 255;
+        if op > OP_VREDUCE || (d >= LANE_NREGS && op != OP_VREDUCE) {
+            return false;
+        }
+        if op == OP_VLOAD &&
+           (kind == TY_U8 || lane_source_len(load64(wrapping_add(slots, wrapping_mul(a, 8)))) < 0) {
+            return false;
+        }
+        if op == OP_VSTORE {
+            let o = load64(wrapping_add(slots, wrapping_mul(a, 8)));
+            if o == 0 || load8(o) != KIND_ARRAY {
+                return false;
+            }
+        }
+        if op == OP_VBIN && kind >= K_BYTE_LO && kind < K_BYTE_HI {
+            return false;
+        }
+        if op == OP_VBIN && kind == K_SELECT && (a >= LANE_NREGS || b >= LANE_NREGS) {
+            return false;
+        }
+        if (op == OP_VFMA || op == OP_VREDUCE) && a >= LANE_NREGS {
+            return false;
+        }
+        if op == OP_VFMA && b >= LANE_NREGS {
+            return false;
+        }
+        k = wrapping_add(k, 1);
+    }
+    return true;
+}
+
+// `coil_native_vector(ctx, kind, flags, body, nbody, slots, nslots, from,
+// bound)`: a `VScan` (`kind & 1` clear) or a `VLoop` over the frame
+// `slots` (`machine::native::coil_native_vector`). A loop returns where it
+// stopped: `bound` when every lane ran, or with `LOOP_STOP` the lane that
+// would trap; a lane that traps without it panics.
+#[no_alloc]
+fn vector(
+    int ctx,
+    int kind,
+    int flags,
+    int body,
+    int nbody,
+    int slots,
+    int nslots,
+    int from,
+    int bound,
+) -> int {
+    if (kind & 1) == 0 {
+        return from;
+    }
+    let s = load64(wrapping_add(state(ctx), RT_LANES));
+    if from > bound || !lane_body_ok(body, nbody, slots) {
+        return bail(ctx);
+    }
+    let pos = (flags & LOOP_POS) != 0;
+    let p = from;
+    while p < bound {
+        if pos {
+            store64(wrapping_add(slots, 8), p);
+        }
+        let left = wrapping_sub(bound, p);
+        let count = 8;
+        if left >= 0 && left < 8 {
+            count = left;
+        }
+        let j = 0;
+        while j < count {
+            if lane_run(ctx, s, body, nbody, slots, p, j) == 0 {
+                if (kind & LOOP_STOP) != 0 &&
+                   load64(wrapping_add(s, LANE_TRAP)) != TRAP_OUT_OF_BOUNDS {
+                    return wrapping_add(p, j);
+                }
+                store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), load64(wrapping_add(s, LANE_TRAP)));
+                return bail(ctx);
+            }
+            j = wrapping_add(j, 1);
+        }
+        if count < 8 {
+            return bound;
+        }
+        p = wrapping_add(p, 8);
+    }
+    return bound;
+}
+
+// ---------------------------------------------------------------------
+// Text of numbers (`coil_native_stringify`, step 3 of the plan): an int
+// in decimal, a bool, and a float as Rust's `{:?}` writes it, the
+// shortest digits that read back as the same float (Steele and White's
+// method on big integers, as `core::num::flt2dec::strategy::dragon`
+// finds them), in decimal between 1e-4 and 1e16 and as `1e16` past that.
+
+// The scratch: eight big integers of 40 32-bit limbs (a word each), then
+// the digits, then the text.
+const NUM_BIG = 328;
+
+const NUM_LIMBS = 40;
+
+const NUM_DIGITS = 2688;
+
+const NUM_TEXT = 2816;
+
+const NUM_TEXT_MAX = 1024;
+
+const LIMB = 4294967295;
+
+#[no_alloc]
+fn big(int s, int i) -> int {
+    return wrapping_add(s, wrapping_mul(i, NUM_BIG));
+}
+
+#[no_alloc]
+fn big_set(int b, int x) {
+    memset(b, 0, NUM_BIG);
+    store64(b, x & LIMB);
+    store64(wrapping_add(b, 8), (x >> 32) & LIMB);
+}
+
+#[no_alloc]
+fn big_copy(int d, int b) {
+    memcpy(d, b, NUM_BIG);
+}
+
+// `b * k`, for `k` below 2**31.
+#[no_alloc]
+fn big_mul_small(int b, int k) {
+    let carry = 0;
+    let i = 0;
+    while i < NUM_LIMBS {
+        let at = wrapping_add(b, wrapping_mul(i, 8));
+        let t = wrapping_add(wrapping_mul(load64(at), k), carry);
+        store64(at, t & LIMB);
+        carry = (t >> 32) & LIMB;
+        i = wrapping_add(i, 1);
+    }
+}
+
+// `b * 2**n`.
+#[no_alloc]
+fn big_mul_pow2(int b, int n) {
+    let q = n >> 5;
+    if q > 0 {
+        let i = wrapping_sub(NUM_LIMBS, 1);
+        while i >= 0 {
+            let v = 0;
+            if i >= q {
+                v = load64(wrapping_add(b, wrapping_mul(wrapping_sub(i, q), 8)));
+            }
+            store64(wrapping_add(b, wrapping_mul(i, 8)), v);
+            i = wrapping_sub(i, 1);
+        }
+    }
+    let r = n & 31;
+    if r > 0 {
+        big_mul_small(b, 1 << r);
+    }
+}
+
+// `b * 10**n`.
+#[no_alloc]
+fn big_mul_pow10(int b, int n) {
+    while n >= 9 {
+        big_mul_small(b, 1000000000);
+        n = wrapping_sub(n, 9);
+    }
+    if n > 0 {
+        big_mul_small(b, power_of_ten(n));
+    }
+}
+
+// `d = d + b`.
+#[no_alloc]
+fn big_add(int d, int b) {
+    let carry = 0;
+    let i = 0;
+    while i < NUM_LIMBS {
+        let at = wrapping_add(d, wrapping_mul(i, 8));
+        let t = wrapping_add(
+            wrapping_add(load64(at), load64(wrapping_add(b, wrapping_mul(i, 8)))),
+            carry,
+        );
+        store64(at, t & LIMB);
+        carry = (t >> 32) & LIMB;
+        i = wrapping_add(i, 1);
+    }
+}
+
+// `d = d - b`, for `d >= b`.
+#[no_alloc]
+fn big_sub(int d, int b) {
+    let borrow = 0;
+    let i = 0;
+    while i < NUM_LIMBS {
+        let at = wrapping_add(d, wrapping_mul(i, 8));
+        let t = wrapping_sub(
+            wrapping_sub(load64(at), load64(wrapping_add(b, wrapping_mul(i, 8)))),
+            borrow,
+        );
+        borrow = 0;
+        if t < 0 {
+            t = wrapping_add(t, 4294967296);
+            borrow = 1;
+        }
+        store64(at, t);
+        i = wrapping_add(i, 1);
+    }
+}
+
+// -1, 0 or 1 as `a` is below, equal to or above `b`.
+#[no_alloc]
+fn big_cmp(int a, int b) -> int {
+    let i = wrapping_sub(NUM_LIMBS, 1);
+    while i >= 0 {
+        let x = load64(wrapping_add(a, wrapping_mul(i, 8)));
+        let y = load64(wrapping_add(b, wrapping_mul(i, 8)));
+        if x < y {
+            return -1;
+        }
+        if x > y {
+            return 1;
+        }
+        i = wrapping_sub(i, 1);
+    }
+    return 0;
+}
+
+// Whether the order `c` passes the rounding test: below, or below or
+// equal when the interval's ends count (`inclusive`).
+#[no_alloc]
+fn below(int c, bool inclusive) -> bool {
+    if inclusive {
+        return c <= 0;
+    }
+    return c < 0;
+}
+
+// The shortest digits of `mant * 2**exp` that read back as it, between
+// `(mant - minus) * 2**exp` and `(mant + plus) * 2**exp` (`core`'s
+// `Decoded`): the digits to the scratch's `NUM_DIGITS`, their count to
+// its first word past them; returns `k`, the value being `0.d1d2.. *
+// 10**k`.
+#[no_alloc]
+fn shortest(int s, int mant, int minus, int plus, int exp, bool inclusive) -> int {
+    let m = big(s, 0);
+    let lo = big(s, 1);
+    let hi = big(s, 2);
+    let scale = big(s, 3);
+    let scale2 = big(s, 4);
+    let scale4 = big(s, 5);
+    let scale8 = big(s, 6);
+    let t = big(s, 7);
+    // `core`'s estimate of `k`, which is right or one low.
+    let top = wrapping_sub(wrapping_add(mant, plus), 1);
+    let nbits = 0;
+    while nbits < 63 && (top >> nbits) != 0 {
+        nbits = wrapping_add(nbits, 1);
+    }
+    let k = wrapping_mul(wrapping_add(nbits, exp), 1292913986) >> 32;
+    big_set(m, mant);
+    big_set(lo, minus);
+    big_set(hi, plus);
+    big_set(scale, 1);
+    if exp < 0 {
+        big_mul_pow2(scale, wrapping_neg(exp));
+    } else {
+        big_mul_pow2(m, exp);
+        big_mul_pow2(lo, exp);
+        big_mul_pow2(hi, exp);
+    }
+    if k >= 0 {
+        big_mul_pow10(scale, k);
+    } else {
+        big_mul_pow10(m, wrapping_neg(k));
+        big_mul_pow10(lo, wrapping_neg(k));
+        big_mul_pow10(hi, wrapping_neg(k));
+    }
+    big_copy(t, m);
+    big_add(t, hi);
+    if below(big_cmp(scale, t), inclusive) {
+        k = wrapping_add(k, 1);
+    } else {
+        big_mul_small(m, 10);
+        big_mul_small(lo, 10);
+        big_mul_small(hi, 10);
+    }
+    big_copy(scale2, scale);
+    big_mul_small(scale2, 2);
+    big_copy(scale4, scale);
+    big_mul_small(scale4, 4);
+    big_copy(scale8, scale);
+    big_mul_small(scale8, 8);
+    let digits = wrapping_add(s, NUM_DIGITS);
+    let n = 0;
+    let down = false;
+    let up = false;
+    let going = true;
+    while going {
+        let d = 0;
+        if big_cmp(m, scale8) >= 0 {
+            big_sub(m, scale8);
+            d = 8;
+        }
+        if big_cmp(m, scale4) >= 0 {
+            big_sub(m, scale4);
+            d = wrapping_add(d, 4);
+        }
+        if big_cmp(m, scale2) >= 0 {
+            big_sub(m, scale2);
+            d = wrapping_add(d, 2);
+        }
+        if big_cmp(m, scale) >= 0 {
+            big_sub(m, scale);
+            d = wrapping_add(d, 1);
+        }
+        store8(wrapping_add(digits, n), wrapping_add(48, d));
+        n = wrapping_add(n, 1);
+        down = below(big_cmp(m, lo), inclusive);
+        big_copy(t, m);
+        big_add(t, hi);
+        up = below(big_cmp(scale, t), inclusive);
+        if down || up || n >= 100 {
+            going = false;
+        } else {
+            big_mul_small(m, 10);
+            big_mul_small(lo, 10);
+            big_mul_small(hi, 10);
+        }
+    }
+    big_copy(t, m);
+    big_mul_small(t, 2);
+    if up && (!down || big_cmp(t, scale) >= 0) {
+        // Round the digits up (`core::num::flt2dec::round_up`).
+        let i = wrapping_sub(n, 1);
+        while i >= 0 && load8(wrapping_add(digits, i)) == 57 {
+            i = wrapping_sub(i, 1);
+        }
+        if i >= 0 {
+            store8(wrapping_add(digits, i), wrapping_add(load8(wrapping_add(digits, i)), 1));
+            let j = wrapping_add(i, 1);
+            while j < n {
+                store8(wrapping_add(digits, j), 48);
+                j = wrapping_add(j, 1);
+            }
+        } else {
+            store8(digits, 49);
+            let j = 1;
+            while j < n {
+                store8(wrapping_add(digits, j), 48);
+                j = wrapping_add(j, 1);
+            }
+            store8(wrapping_add(digits, n), 48);
+            n = wrapping_add(n, 1);
+            k = wrapping_add(k, 1);
+        }
+    }
+    store64(wrapping_add(digits, 120), n);
+    return k;
+}
+
+// A new string of the `n` bytes at `src`.
+#[no_alloc]
+fn new_string(int ctx, int src, int n) -> int {
+    let o = new_object(ctx, LAYOUT_STRING_CLASS, KIND_STRING);
+    if n <= LAYOUT_STRING_INLINE_MAX {
+        store8(wrapping_add(o, LAYOUT_STRING_TAG_AT), LAYOUT_STRING_INLINE_TAG);
+        store8(wrapping_add(o, LAYOUT_STRING_INLINE_LEN_AT), n);
+        memcpy(wrapping_add(o, LAYOUT_STRING_INLINE_BYTES_AT), src, n);
+        return o;
+    }
+    let ptr = malloc(n);
+    if ptr == 0 {
+        out_of_memory();
+    }
+    memcpy(ptr, src, n);
+    store8(wrapping_add(o, LAYOUT_STRING_TAG_AT), LAYOUT_STRING_OWNED_TAG);
+    store64(wrapping_add(o, LAYOUT_STRING_OWNED_PTR_AT), ptr);
+    store64(wrapping_add(o, LAYOUT_STRING_OWNED_LEN_AT), n);
+    store64(wrapping_add(o, LAYOUT_STRING_OWNED_CAP_AT), n);
+    store64(wrapping_add(o, LAYOUT_STRING_ACCOUNTED_AT), n);
+    return o;
+}
+
+// Append byte `b` to the text at `t` of length `n`; the new length.
+#[no_alloc]
+fn text_byte(int t, int n, int b) -> int {
+    if n < NUM_TEXT_MAX {
+        store8(wrapping_add(t, n), b);
+        return wrapping_add(n, 1);
+    }
+    return n;
+}
+
+// Append `v` in decimal.
+#[no_alloc]
+fn text_int(int t, int n, int v) -> int {
+    let neg = v < 0;
+    if !neg {
+        v = wrapping_neg(v);
+    }
+    // Digits of the value kept negative, so int's least value has digits.
+    let tmp = wrapping_add(t, wrapping_sub(NUM_TEXT_MAX, 32));
+    let k = 0;
+    while k == 0 || v != 0 {
+        store8(wrapping_add(tmp, k), wrapping_sub(48, coil_rt_srem(v, 10)));
+        v = coil_rt_sdiv(v, 10);
+        k = wrapping_add(k, 1);
+    }
+    if neg {
+        n = text_byte(t, n, 45);
+    }
+    while k > 0 {
+        k = wrapping_sub(k, 1);
+        n = text_byte(t, n, load8(wrapping_add(tmp, k)));
+    }
+    return n;
+}
+
+// Append the C text at `c`.
+#[no_alloc]
+fn text_str(int t, int n, int c) -> int {
+    let i = 0;
+    while load8(wrapping_add(c, i)) != 0 {
+        n = text_byte(t, n, load8(wrapping_add(c, i)));
+        i = wrapping_add(i, 1);
+    }
+    return n;
+}
+
+// Append a float decoded as `core` does (`frac`, the raw `exponent`; `bits`
+// of fraction, `bias` its offset): its shortest digits, in decimal or in
+// exponent form as `{:?}` picks.
+#[no_alloc]
+fn text_float(int s, int t, int n, int frac, int raw, int bits, int bias, bool exp_form) -> int {
+    let mant = 0;
+    let exp = 0;
+    if raw == 0 {
+        mant = frac << 1;
+        exp = wrapping_sub(0, bias);
+    } else {
+        mant = frac | (1 << bits);
+        exp = wrapping_sub(raw, bias);
+    }
+    let even = (mant & 1) == 0;
+    let k = 0;
+    if raw == 0 {
+        k = shortest(s, mant, 1, 1, exp, even);
+    } else if mant == (1 << bits) {
+        k = shortest(s, mant << 2, 1, 2, wrapping_sub(exp, 2), even);
+    } else {
+        k = shortest(s, mant << 1, 1, 1, wrapping_sub(exp, 1), even);
+    }
+    let digits = wrapping_add(s, NUM_DIGITS);
+    let nd = load64(wrapping_add(digits, 120));
+    if exp_form {
+        n = text_byte(t, n, load8(digits));
+        if nd > 1 {
+            n = text_byte(t, n, 46);
+            let i = 1;
+            while i < nd {
+                n = text_byte(t, n, load8(wrapping_add(digits, i)));
+                i = wrapping_add(i, 1);
+            }
+        }
+        n = text_byte(t, n, 101);
+        return text_int(t, n, wrapping_sub(k, 1));
+    }
+    if k <= 0 {
+        n = text_byte(t, n, 48);
+        n = text_byte(t, n, 46);
+        let z = 0;
+        while z < wrapping_neg(k) {
+            n = text_byte(t, n, 48);
+            z = wrapping_add(z, 1);
+        }
+        let i = 0;
+        while i < nd {
+            n = text_byte(t, n, load8(wrapping_add(digits, i)));
+            i = wrapping_add(i, 1);
+        }
+        return n;
+    }
+    let i = 0;
+    while i < nd {
+        if i == k {
+            n = text_byte(t, n, 46);
+        }
+        n = text_byte(t, n, load8(wrapping_add(digits, i)));
+        i = wrapping_add(i, 1);
+    }
+    if k >= nd {
+        while i < k {
+            n = text_byte(t, n, 48);
+            i = wrapping_add(i, 1);
+        }
+        n = text_byte(t, n, 46);
+        n = text_byte(t, n, 48);
+    }
+    return n;
+}
+
+// Append the float of `bits` (a single's 32 when `single`) as `{:?}`
+// writes it.
+#[no_alloc]
+fn text_float_bits(int s, int t, int n, int bits, bool single) -> int {
+    let fbits = 52;
+    let ebits = 2047;
+    let bias = 1075;
+    let sign = bits < 0;
+    let raw = (bits >> 52) & 2047;
+    let frac = bits & 4503599627370495;
+    let wide = bits;
+    if single {
+        fbits = 23;
+        ebits = 255;
+        bias = 150;
+        sign = ((bits >> 31) & 1) == 1;
+        raw = (bits >> 23) & 255;
+        frac = bits & 8388607;
+        wide = coil_rt_widen32(bits);
+    }
+    if raw == ebits {
+        if frac != 0 {
+            n = text_byte(t, n, 78);
+            n = text_byte(t, n, 97);
+            return text_byte(t, n, 78);
+        }
+        if sign {
+            n = text_byte(t, n, 45);
+        }
+        n = text_byte(t, n, 105);
+        n = text_byte(t, n, 110);
+        return text_byte(t, n, 102);
+    }
+    if sign {
+        n = text_byte(t, n, 45);
+    }
+    if raw == 0 && frac == 0 {
+        n = text_byte(t, n, 48);
+        n = text_byte(t, n, 46);
+        return text_byte(t, n, 48);
+    }
+    // `{:?}` writes `1e-5` below 1e-4 and `1e16` from 1e16 up (compared
+    // as the float's own type: a single's bounds are singles).
+    let small = 4547007122018943789;
+    let large = 4846369599423283200;
+    if single {
+        small = coil_rt_widen32(953267991);
+        large = coil_rt_widen32(1510874058);
+    }
+    let abs = wide & 9223372036854775807;
+    let exp_form = coil_rt_fcmp(abs, small) < 0 || coil_rt_fcmp(abs, large) >= 0;
+    return text_float(s, t, n, frac, raw, fbits, bias, exp_form);
+}
+
+// `coil_native_stringify(ctx, word, tag)`: `word` as text, by the type
+// its `STRINGIFY` operand `tag` names (`machine::format`): 0 none, else
+// one more than a `common::ValueTag`, or one more than 256 for a single.
+#[no_alloc]
+fn stringify(int ctx, int word, int tag) -> int {
+    let s = load64(wrapping_add(state(ctx), RT_NUMS));
+    let t = wrapping_add(s, NUM_TEXT);
+    let n = 0;
+    if tag == 257 {
+        n = text_float_bits(s, t, 0, coil_rt_narrow32(word), true);
+    } else if tag == 2 {
+        n = text_float_bits(s, t, 0, word, false);
+    } else if tag == 3 {
+        if word != 0 {
+            n = text_byte(t, text_byte(t, text_byte(t, text_byte(t, 0, 116), 114), 117), 101);
+        } else {
+            n = text_byte(
+                t,
+                text_byte(t, text_byte(t, text_byte(t, text_byte(t, 0, 102), 97), 108), 115),
+                101,
+            );
+        }
+    } else if tag == 12 {
+        n = text_byte(t, text_byte(t, 0, 40), 41);
+    } else if tag == 0 && word != 0 && object_of(ctx, word) == word && load8(word) == KIND_STRING {
+        return new_string(ctx, string_bytes(word), string_len(word));
+    } else {
+        n = text_int(t, 0, word);
+    }
+    return new_string(ctx, t, n);
+}
+
+// Room for `extra` more elements in array `o` (words, bytes or singles).
+#[no_alloc]
+fn reserve(int o, int extra) {
+    if o == 0 || load8(o) != KIND_ARRAY || extra <= 0 {
+        return;
+    }
+    let tag = load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT));
+    let ptr_at = LAYOUT_ARRAY_PTR_AT;
+    let len_at = LAYOUT_ARRAY_LEN_AT;
+    let cap_at = LAYOUT_ARRAY_CAP_AT;
+    let size = 8;
+    if tag == LAYOUT_ARRAY_BYTES_TAG {
+        ptr_at = LAYOUT_ARRAY_BYTES_PTR_AT;
+        len_at = LAYOUT_ARRAY_BYTES_LEN_AT;
+        cap_at = LAYOUT_ARRAY_BYTES_CAP_AT;
+        size = 1;
+    } else if tag == LAYOUT_ARRAY_SINGLES_TAG {
+        ptr_at = LAYOUT_ARRAY_SINGLES_PTR_AT;
+        len_at = LAYOUT_ARRAY_SINGLES_LEN_AT;
+        cap_at = LAYOUT_ARRAY_SINGLES_CAP_AT;
+        size = 4;
+    } else if tag != LAYOUT_ARRAY_WORDS_TAG {
+        return;
+    }
+    let want = wrapping_add(load64(wrapping_add(o, len_at)), extra);
+    let cap = load64(wrapping_add(o, cap_at));
+    if want <= cap {
+        return;
+    }
+    let ptr = 0;
+    if cap == 0 {
+        ptr = malloc(wrapping_mul(want, size));
+    } else {
+        ptr = realloc(load64(wrapping_add(o, ptr_at)), wrapping_mul(want, size));
+    }
+    if ptr == 0 {
+        out_of_memory();
+    }
+    store64(wrapping_add(o, ptr_at), ptr);
+    store64(wrapping_add(o, cap_at), want);
+    store64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(want, size));
+}
+
+// ---------------------------------------------------------------------
+// Strings from bytes and of strings (host natives).
+
+// The length of the UTF-8 sequence that starts at `at` of the `n` bytes at
+// `p`, or 0 when none does (`core::str::from_utf8`'s rules: no overlong
+// forms, no surrogates, nothing past U+10FFFF).
+#[no_alloc]
+fn utf8_step(int p, int at, int n) -> int {
+    let b = load8(wrapping_add(p, at));
+    if b < 128 {
+        return 1;
+    }
+    let need = 0;
+    let lo = 128;
+    let hi = 191;
+    if b >= 194 && b <= 223 {
+        need = 1;
+    } else if b == 224 {
+        need = 2;
+        lo = 160;
+    } else if (b >= 225 && b <= 236) || b == 238 || b == 239 {
+        need = 2;
+    } else if b == 237 {
+        need = 2;
+        hi = 159;
+    } else if b == 240 {
+        need = 3;
+        lo = 144;
+    } else if b >= 241 && b <= 243 {
+        need = 3;
+    } else if b == 244 {
+        need = 3;
+        hi = 143;
+    } else {
+        return 0;
+    }
+    if wrapping_add(at, need) >= n {
+        return 0;
+    }
+    let c = load8(wrapping_add(p, wrapping_add(at, 1)));
+    if c < lo || c > hi {
+        return 0;
+    }
+    let k = 2;
+    while k <= need {
+        c = load8(wrapping_add(p, wrapping_add(at, k)));
+        if c < 128 || c > 191 {
+            return 0;
+        }
+        k = wrapping_add(k, 1);
+    }
+    return wrapping_add(need, 1);
+}
+
+// Whether the `n` bytes at `p` are UTF-8.
+#[no_alloc]
+fn is_utf8(int p, int n) -> bool {
+    let at = 0;
+    while at < n {
+        let step = utf8_step(p, at, n);
+        if step == 0 {
+            return false;
+        }
+        at = wrapping_add(at, step);
+    }
+    return true;
+}
+
+// `from_bytes(buf) -> Result<string, StringError>`: a new string of the
+// bytes of `buf` (an array of bytes, or of words that are bytes), or
+// `Err(InvalidUtf8)`.
+#[no_alloc]
+fn from_bytes(int ctx, int how, int buf) -> int {
+    if buf == 0 || load8(buf) != KIND_ARRAY {
+        return host_enum(ctx, how, 1, unit_enum(ctx, 0), 1);
+    }
+    let tag = load8(wrapping_add(buf, LAYOUT_ARRAY_DATA_AT));
+    if tag == LAYOUT_ARRAY_BYTES_TAG {
+        let p = load64(wrapping_add(buf, LAYOUT_ARRAY_BYTES_PTR_AT));
+        let n = load64(wrapping_add(buf, LAYOUT_ARRAY_BYTES_LEN_AT));
+        if !is_utf8(p, n) {
+            return host_enum(ctx, how, 1, unit_enum(ctx, 0), 1);
+        }
+        return host_enum(ctx, how, 0, new_string(ctx, p, n), 1);
+    }
+    if tag != LAYOUT_ARRAY_WORDS_TAG {
+        return host_enum(ctx, how, 1, unit_enum(ctx, 0), 1);
+    }
+    let words = load64(wrapping_add(buf, LAYOUT_ARRAY_PTR_AT));
+    let n = load64(wrapping_add(buf, LAYOUT_ARRAY_LEN_AT));
+    let p = malloc(wrapping_add(n, 1));
+    if p == 0 {
+        out_of_memory();
+    }
+    let i = 0;
+    let ok = true;
+    while i < n && ok {
+        let w = load64(wrapping_add(words, wrapping_mul(i, 8)));
+        if w < 0 || w > 255 {
+            ok = false;
+        } else {
+            store8(wrapping_add(p, i), w);
+        }
+        i = wrapping_add(i, 1);
+    }
+    let r = 0;
+    if ok && is_utf8(p, n) {
+        r = host_enum(ctx, how, 0, new_string(ctx, p, n), 1);
+    } else {
+        r = host_enum(ctx, how, 1, unit_enum(ctx, 0), 1);
+    }
+    free(p);
+    return r;
+}
+
+// A string word's byte length and bytes, a word that names none as "".
+#[no_alloc]
+fn text_len(int s) -> int {
+    if s == 0 || load8(s) != KIND_STRING {
+        return 0;
+    }
+    return string_len(s);
+}
+
+#[no_alloc]
+fn text_bytes(int s) -> int {
+    if s == 0 || load8(s) != KIND_STRING {
+        return 0;
+    }
+    return string_bytes(s);
+}
+
+// `string_concat(a, b) -> string`: a new string of `a`'s bytes then `b`'s.
+#[no_alloc]
+fn concat(int ctx, int a, int b) -> int {
+    let na = text_len(a);
+    let nb = text_len(b);
+    let n = wrapping_add(na, nb);
+    if n <= LAYOUT_STRING_INLINE_MAX {
+        let t = wrapping_add(load64(wrapping_add(state(ctx), RT_NUMS)), NUM_TEXT);
+        memcpy(t, text_bytes(a), na);
+        memcpy(wrapping_add(t, na), text_bytes(b), nb);
+        return new_string(ctx, t, n);
+    }
+    let o = new_object(ctx, LAYOUT_STRING_CLASS, KIND_STRING);
+    let ptr = malloc(n);
+    if ptr == 0 {
+        out_of_memory();
+    }
+    memcpy(ptr, text_bytes(a), na);
+    memcpy(wrapping_add(ptr, na), text_bytes(b), nb);
+    store8(wrapping_add(o, LAYOUT_STRING_TAG_AT), LAYOUT_STRING_OWNED_TAG);
+    store64(wrapping_add(o, LAYOUT_STRING_OWNED_PTR_AT), ptr);
+    store64(wrapping_add(o, LAYOUT_STRING_OWNED_LEN_AT), n);
+    store64(wrapping_add(o, LAYOUT_STRING_OWNED_CAP_AT), n);
+    store64(wrapping_add(o, LAYOUT_STRING_ACCOUNTED_AT), n);
+    return o;
+}
+
+// `vec_extend_range(dst, src, from, to) -> int`: append the bytes
+// `from..to` of the string `src` to `dst` and return `to`; anything else
+// appends nothing and returns `from`, for the loop to run scalar.
+#[no_alloc]
+fn extend_range(int ctx, int dst, int src, int from, int to) -> int {
+    if dst == src || dst == 0 || load8(dst) != KIND_ARRAY || src == 0 || load8(src) != KIND_STRING {
+        return from;
+    }
+    if from < 0 || from > to || to > string_len(src) {
+        return from;
+    }
+    let p = string_bytes(src);
+    let i = from;
+    while i < to {
+        push(ctx, dst, load8(wrapping_add(p, i)));
+        i = wrapping_add(i, 1);
+    }
+    return to;
 }
 
 // `coil_native_panic(ctx, msg, explicit)`: a panic with the message
@@ -1539,6 +3106,35 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     }
     if id == 11 {
         return to_bytes(ctx, a0);
+    }
+    if id == 10 {
+        return from_bytes(ctx, how, a0);
+    }
+    if id == 139 {
+        if a1 < 0 || a1 >= text_len(a0) {
+            return -1;
+        }
+        return load8(wrapping_add(text_bytes(a0), a1));
+    }
+    if id == 174 {
+        let a3 = 0;
+        if n > 3 {
+            a3 = load64(wrapping_add(args, 24));
+        }
+        return extend_range(ctx, a0, a1, a2, a3);
+    }
+    if id == 269 {
+        return concat(ctx, a0, a1);
+    }
+    // `vec_with_capacity(n)`, `vec_reserve(v, extra)`.
+    if id == 111 {
+        let o = new_array(ctx, 0, 0, 0);
+        reserve(o, a0);
+        return o;
+    }
+    if id == 113 {
+        reserve(a0, a1);
+        return 0;
     }
     return bail(ctx);
 }

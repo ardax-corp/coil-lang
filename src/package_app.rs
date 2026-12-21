@@ -292,18 +292,31 @@ fn coil_runtime_gaps(bodies: &[compiler::native_mir::NativeBody], object: &coil_
         Ok(s) => s,
         Err(e) => return Some(e),
     };
-    if surface.is_empty() && object.refused.is_empty() {
+    let names_of: std::collections::HashMap<usize, &str> = common::host_native_ids().map(|(n, id)| (id, n)).collect();
+    let hosts: Vec<(&str, &str)> = object
+        .host_calls
+        .iter()
+        .filter_map(|(id, body)| {
+            let name = names_of.get(&usize::from(*id)).copied().unwrap_or("?");
+            (!common::RUNTIME_HOST_NATIVES.contains(&name)).then_some((name, body.as_str()))
+        })
+        .collect();
+    if surface.is_empty() && object.refused.is_empty() && hosts.is_empty() {
         return None;
     }
     let mut why = format!(
-        "--runtime coil: {} runtime entries have no Coil implementation yet",
-        surface.len()
+        "--runtime coil: {} runtime entries and {} host natives have no Coil implementation yet",
+        surface.len(),
+        hosts.len()
     );
     if !object.refused.is_empty() {
         why += &format!(" and {} functions have no native code", object.refused.len());
     }
     why += ":\n";
     why += &coil_native::runtime_surface::report(&surface, 4);
+    for (name, body) in &hosts {
+        why += &format!("  host native `{name}` (in {body})\n");
+    }
     for (name, reason) in &object.refused {
         why += &format!("  {name}: {reason}\n");
     }
