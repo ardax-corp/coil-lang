@@ -268,6 +268,11 @@ fn drive() -> bool {
             exit(73);
         }
         let request = context_read(ctx, PARKED);
+        if request == -1 {
+            context_write(ctx, OUTCOME, READY);
+            enqueue(ctx);
+            continue;
+        }
         if request >= TIMER_BASE {
             let now = now_ns();
             if now <= 0 {

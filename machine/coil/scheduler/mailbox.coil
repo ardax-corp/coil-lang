@@ -1,0 +1,168 @@
+use prelude::num::{wrapping_add, wrapping_sub};
+
+// Single-worker, root-lifetime storage. Captures share a logical ID,
+// never a pointer into another stack or a snapshot of the ring.
+use worker::{context_new, context_dispose, context_read, context_write, context_self, first_wait, signal, park, suspend, NEXT, ID, TICKET, JOINING, READY, CLOSED, CANCELLED, ARGS};
+
+use worker::{join, Joined};
+use env::exit;
+
+extern "context" {
+    fn abort();
+}
+
+static let channels: int = 0;
+
+static let serial: int = 0;
+
+const LINK = 0;
+
+const KEY = 1;
+
+const CAP = 2;
+
+const FIRST = 3;
+
+const SIZE = 4;
+
+const SHUT = 5;
+
+fn create(int capacity) -> int {
+    if capacity < 1 || capacity > 2147483647 {
+        exit(96);
+    }
+    let node = context_new(0, capacity);
+    if node == 0 {
+        exit(97);
+    }
+    serial += 2;
+    context_write(node, LINK, channels);
+    context_write(node, KEY, serial);
+    context_write(node, CAP, capacity);
+    channels = node;
+    return serial;
+}
+
+fn release_all() {
+    while channels != 0 {
+        let node = channels;
+        channels = context_read(node, LINK);
+        context_dispose(node);
+    }
+}
+
+fn lookup(int key) -> int {
+    let node = channels;
+    while node != 0 {
+        if context_read(node, KEY) == key {
+            return node;
+        }
+        node = context_read(node, LINK);
+    }
+    abort();
+    return 0;
+}
+
+fn yield_once() {
+    let _ = suspend(-1);
+}
+
+// Positive JOINING is reserved for a child ID. Negative keys identify
+// a channel direction. A wake means recheck, never ownership of a value.
+fn notify(int key, bool all) {
+    let node = first_wait();
+    while node != 0 {
+        let next = context_read(node, NEXT);
+        if context_read(node, JOINING) == wrapping_sub(0, key) {
+            let _ = signal(context_read(node, ID), context_read(node, TICKET), READY);
+            if !all {
+                return;
+            }
+        }
+        node = next;
+    }
+}
+
+fn wait_for(int key, bool writing) -> bool {
+    let node = lookup(key);
+    let task_id = context_self();
+    let direction = if writing {
+        wrapping_add(key, 1)
+    } else {
+        key
+    };
+    while context_read(node, SHUT) == 0 {
+        let size = context_read(node, SIZE);
+        if writing && size < context_read(node, CAP) || !writing && size > 0 {
+            return true;
+        }
+        context_write(task_id, JOINING, wrapping_sub(0, direction));
+        let reason = park();
+        context_write(task_id, JOINING, 0);
+        if reason == CANCELLED {
+            return false;
+        }
+        if reason != READY {
+            abort();
+        }
+    }
+    return true;
+}
+
+fn receive(int key) -> Result<int, int> {
+    let node = lookup(key);
+    let size = context_read(node, SIZE);
+    if size == 0 {
+        return Result::Err(CLOSED);
+    }
+    let first = context_read(node, FIRST);
+    let value = context_read(node, wrapping_add(ARGS, first));
+    let next = wrapping_add(first, 1);
+    if next == context_read(node, CAP) {
+        next = 0;
+    }
+    context_write(node, FIRST, next);
+    context_write(node, SIZE, wrapping_sub(size, 1));
+    notify(wrapping_add(key, 1), false);
+    return Result::Ok(value);
+}
+
+fn send(int key, int value) -> Result<int, int> {
+    let node = lookup(key);
+    if context_read(node, SHUT) != 0 {
+        return Result::Err(CLOSED);
+    }
+    let size = context_read(node, SIZE);
+    let at = wrapping_add(context_read(node, FIRST), size);
+    let cap = context_read(node, CAP);
+    if at >= cap {
+        at = wrapping_sub(at, cap);
+    }
+    context_write(node, wrapping_add(ARGS, at), value);
+    context_write(node, SIZE, wrapping_add(size, 1));
+    notify(key, false);
+    return Result::Ok(1);
+}
+
+fn close(int key) {
+    let node = lookup(key);
+    context_write(node, SHUT, 1);
+    notify(key, true);
+    notify(wrapping_add(key, 1), true);
+}
+
+fn take_cancel(int id) -> Result<int, int> {
+    return match join(id) {
+        Joined::Value(n) => Result::Ok(n),
+        Joined::Failed(code) => {
+            if code != CANCELLED {
+                exit(100);
+            }
+            Result::Err(CANCELLED)
+        },
+        Joined::JoinError(_) => {
+            exit(101);
+            Result::Err(CANCELLED)
+        },
+    };
+}
