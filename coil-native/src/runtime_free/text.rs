@@ -5352,7 +5352,16 @@ impl<'a> Pool<'a> {
                                     scalar_projections.insert(*dest,word);
                                     ok_texts.insert(*not_taken,*dest);
                                 } else if returned == Kind::TextResult {
-                                    ok_texts.insert(*not_taken, *dest);
+                                    if niche_result && direct_returns.get(not_taken)==Some(dest)
+                                        && uses[dest.index()]==2 && not_taken.index()>bid
+                                    {
+                                        // A direct success return transfers the same tagged
+                                        // allocation. The other edge alone drops its error.
+                                        text_returns.insert(*dest);
+                                        forwards_text_result=true;
+                                    } else {
+                                        ok_texts.insert(*not_taken, *dest);
+                                    }
                                 } else if uses[dest.index()]==2 && view_projections.get(not_taken)!=Some(dest) {
                                     // The view stays in its caller-owned slot for cleanup.
                                     // err_texts verifies the only remaining use is a

@@ -1,0 +1,31 @@
+use env::exit;
+
+fn lookup(bool found, string source) -> Result<string, string> {
+    if found { return "found " + source; }
+    raise "missing " + source;
+}
+
+fn prefer(bool found, string source) -> Result<string, string> {
+    match lookup(found, source) {
+        Result::Ok(value) => { return value; },
+        Result::Err(_) => 0,
+    }
+    if source.len() == 0 { raise "no fallback"; }
+    return "default " + source;
+}
+
+fn main() {
+    match prefer(true, "π") {
+        Result::Ok(value) => { if value != "found π" { exit(2); } },
+        Result::Err(_) => exit(3),
+    }
+    match prefer(false, "a") {
+        Result::Ok(value) => { if value != "default a" { exit(4); } },
+        Result::Err(_) => exit(5),
+    }
+    match prefer(false, "") {
+        Result::Ok(value) => exit(6 + value.len()),
+        Result::Err(e) => { if e != "no fallback" { exit(7); } },
+    }
+    exit(0);
+}
