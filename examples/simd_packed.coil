@@ -1,0 +1,17 @@
+// @output 136\n
+use io::sync::println;
+use string::format;
+use simd::{load_bytes, store_bytes, add_i8x16, reverse_i8x16, splat8, sum_i8x16};
+
+fn main() {
+    let bytes: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < 16 {
+        bytes.push(i as byte);
+        i += 1;
+    }
+    let block = load_bytes(bytes, 0);
+    let next = add_i8x16(reverse_i8x16(block), splat8(1));
+    store_bytes(bytes, 0, next);
+    let _ = println(format("%i", sum_i8x16(load_bytes(bytes, 0))));
+}
