@@ -416,6 +416,12 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         let init = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[1]).copied();
         let finish = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[2]).copied();
         let task_main = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[3]).copied();
+        let shutdown = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[4]).copied();
+        // Only a program that calls a thread native carries the threads.
+        let threaded = plan.rt_host_calls.borrow().keys().any(|&id| {
+            common::host_native_ids().any(|(name, n)| n == usize::from(id) && common::runtime_host_entry(name) == Some(common::RUNTIME_THREAD_ENTRY))
+        });
+        let threads = common::RUNTIME_THREAD_BODIES.map(|body| ids.rt_ids.borrow().get(body).copied().filter(|_| threaded));
         let texts = match (&entry.report_debug, report) {
             (Some(debug), Some(_)) if entry.coil_runtime => Some(report_table(&mut module, &sites, debug)?),
             _ => None,
@@ -440,7 +446,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             }
             false => None,
         };
-        define_entry_points(&mut module, entry, body_ids, start, CoilMain { statics: static_slots(bodies), report: report.and(finish), init, task_main, texts, messages, strings, constants, entries: (table_id, count) })?;
+        define_entry_points(&mut module, entry, body_ids, start, CoilMain { statics: static_slots(bodies), report: report.and(finish), init, task_main, shutdown, threads, texts, messages, strings, constants, entries: (table_id, count) })?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
         pad_text(&mut product.object);
@@ -579,8 +585,8 @@ fn define_entry_points<M: Module>(module: &mut M, entry: &AotEntryPoints, body_i
 const COIL_RT_TRACE_SITES: u32 = 256;
 
 /// Stack the runtime written in Coil leaves native code below `main`'s
-/// frame before it traps (a main thread's stack is 8 MiB on Linux and
-/// macOS).
+/// frame before it traps, when it could reserve no deep stack (a main
+/// thread's stack is 8 MiB on Linux and macOS).
 const COIL_RT_STACK: i64 = 7 << 20;
 
 /// What `main` on the runtime written in Coil needs besides the start.
@@ -594,6 +600,12 @@ struct CoilMain {
     /// `coil_rt::task_main`, where a task's stack starts: its address goes
     /// to the runtime's state (`RT_TASK_MAIN`).
     task_main: Option<FuncId>,
+    /// `coil_rt::shutdown`, the `drop`s owed at the program's end.
+    shutdown: Option<FuncId>,
+    /// `coil_rt::thread_main`, `thread_free` and `thread_exit`, in a
+    /// program that calls a thread native: the state keeps the first two
+    /// (`RT_THREAD_MAIN`, `RT_THREAD_FREE`), and `main` ends with the last.
+    threads: [Option<FuncId>; 3],
     /// The program's table of entries (`coil_aot_entries`) and its length.
     entries: (cranelift_module::DataId, usize),
     /// Its table of texts (`coil_rt::report`'s doc).
@@ -780,8 +792,21 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     let cg = module.declare_data_in_func(ctx_data, &mut ctx.func);
     let tg = module.declare_data_in_func(trace_data, &mut ctx.func);
     let sg = module.declare_data_in_func(statics_data, &mut ctx.func);
+    // Defined with the runtime's bodies (`define_fibers`).
+    let fibers = matches!(module.isa().triple().architecture, target_lexicon::Architecture::X86_64 | target_lexicon::Architecture::Aarch64(_));
+    let fiber_start = match coil.init.filter(|_| fibers) {
+        Some(_) => {
+            let mut sig = module.make_signature();
+            sig.params.extend((0..5).map(|_| AbiParam::new(types::I64)));
+            let id = module.declare_function("coil_rt_fiber_start", Linkage::Local, &sig).map_err(e)?;
+            Some(module.declare_func_in_func(id, &mut ctx.func))
+        }
+        None => None,
+    };
     let init = coil.init.map(|f| module.declare_func_in_func(f, &mut ctx.func));
     let task_main = coil.task_main.map(|f| module.declare_func_in_func(f, &mut ctx.func));
+    let shutdown = coil.shutdown.map(|f| module.declare_func_in_func(f, &mut ctx.func));
+    let [thread_main, thread_free, thread_exit] = coil.threads.map(|f| f.map(|f| module.declare_func_in_func(f, &mut ctx.func)));
     let constants = coil.constants.map(|(d, n)| (module.declare_data_in_func(d, &mut ctx.func), n));
     let entries = (module.declare_data_in_func(coil.entries.0, &mut ctx.func), coil.entries.1);
     let blocks = [(rt_data, std::mem::offset_of!(NativeCtx, rt)), (heap_data, std::mem::offset_of!(NativeCtx, heap)), (counts_data, std::mem::offset_of!(NativeCtx, alloc_counts)), (bumps_data, std::mem::offset_of!(NativeCtx, alloc_bumps))]
@@ -839,6 +864,12 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
             let at = b.ins().func_addr(types::I64, f);
             b.ins().store(t, at, rt, COIL_RT_TASK_MAIN);
         }
+        for (f, at) in [(thread_free, COIL_RT_THREADS), (thread_main, COIL_RT_THREADS + 8)] {
+            if let Some(f) = f {
+                let code = b.ins().func_addr(types::I64, f);
+                b.ins().store(t, code, rt, at);
+            }
+        }
         if let Some((pool, len)) = constants {
             let at = b.ins().symbol_value(types::I64, pool);
             b.ins().store(t, at, rt, COIL_RT_TASK_MAIN + 32);
@@ -863,7 +894,30 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     let limit = b.ins().iadd_imm_s(sp, -COIL_RT_STACK);
     b.ins().store(t, limit, cx, std::mem::offset_of!(NativeCtx, stack_limit) as i32);
     let none = b.ins().iconst(types::I64, 0);
+    // On the deep stack `init` reserved, so recursion goes as deep as on
+    // the ordinary runtime; else on this one.
+    let (own, deep, ran) = (b.create_block(), b.create_block(), b.create_block());
+    let rt = b.ins().load(types::I64, t, cx, std::mem::offset_of!(NativeCtx, rt) as i32);
+    let base = b.ins().load(types::I64, t, rt, COIL_RT_MAIN_STACK);
+    match fiber_start {
+        Some(_) => b.ins().brif(base, deep, &[], own, &[]),
+        None => b.ins().jump(own, &[]),
+    };
+    b.switch_to_block(own);
     b.ins().call(callee, &[cx, none]);
+    b.ins().jump(ran, &[]);
+    b.switch_to_block(deep);
+    if let Some(start) = fiber_start {
+        let limit = b.ins().iadd_imm_s(base, COIL_RT_STACK_ROOM);
+        b.ins().store(t, limit, cx, std::mem::offset_of!(NativeCtx, stack_limit) as i32);
+        let record = b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 32, 4));
+        let record = b.ins().stack_addr(types::I64, record, 0);
+        let top = b.ins().iadd_imm_s(base, COIL_RT_DEEP_STACK);
+        let code = b.ins().func_addr(types::I64, callee);
+        b.ins().call(start, &[record, top, code, cx, none]);
+    }
+    b.ins().jump(ran, &[]);
+    b.switch_to_block(ran);
     let bail = b.ins().load(types::I64, t, cx, std::mem::offset_of!(NativeCtx, bail) as i32);
     let panicked = b.ins().icmp_imm_u(IntCC::NotEqual, bail, 0);
     let code = b.ins().uextend(types::I32, panicked);
@@ -876,6 +930,15 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
         b.ins().call(report, &[cx, tx]);
         b.ins().jump(done, &[]);
         b.switch_to_block(done);
+    }
+    // What is still live is cleaned up, on this stack.
+    if let Some(f) = shutdown {
+        b.ins().store(t, limit, cx, std::mem::offset_of!(NativeCtx, stack_limit) as i32);
+        b.ins().call(f, &[cx]);
+    }
+    // The threads the program neither joined nor detached run to their end.
+    if let Some(exit) = thread_exit {
+        b.ins().call(exit, &[cx]);
     }
     b.ins().return_(&[code]);
     b.seal_all_blocks();
@@ -951,6 +1014,15 @@ const COIL_RT_TAIL: usize = 512;
 /// Where the runtime's state keeps `coil_rt::task_main`'s address
 /// (`RT_TASK_MAIN`).
 const COIL_RT_TASK_MAIN: i32 = 2632;
+/// Where it keeps `coil_rt::thread_free`'s address, then `thread_main`'s
+/// (`RT_THREAD_FREE`, `RT_THREAD_MAIN`).
+const COIL_RT_THREADS: i32 = 2728;
+/// Where it keeps the stack `init` reserved for the program's start (0:
+/// none), that stack's size and what the stack check leaves at its low
+/// end (`RT_MAIN_STACK`, `DEEP_STACK_BYTES`, `GEN_GUARD` + `GEN_STACK_ROOM`).
+const COIL_RT_MAIN_STACK: i32 = 2920;
+const COIL_RT_DEEP_STACK: i64 = 256 << 20;
+const COIL_RT_STACK_ROOM: i64 = 128 << 10;
 
 /// The slot size of each size class of the runtime written in Coil: the
 /// inline shapes' nursery classes, whose indexes native code bakes in,
