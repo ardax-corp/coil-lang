@@ -14,7 +14,7 @@ from runtime_free_discovery import HOST, PINS, REV, check
 from runtime_free_smoke import audit
 
 
-def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate, collect):
+def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate, collect, tags):
     with tempfile.TemporaryDirectory(dir=base, prefix="checkout π ") as tmp:
         root = Path(tmp)
         env = dict(PATH="/usr/bin", HOME=tmp, XDG_CACHE_HOME=tmp, GIT_ALLOW_PROTOCOL="",
@@ -33,6 +33,13 @@ def exercise(base, integrity, links, constraints, canon, root_cons, pin, predica
             result = subprocess.run([app, *args], cwd=root, env=env, capture_output=True, timeout=20)
             assert (result.returncode, result.stdout, result.stderr) == (status, output, b""), result
             assert marker.read_text() == "untouched"
+
+        run(tags, "")
+        run(tags, "bad", status=23, output=b"expected sha and ref")
+        run(tags, "a refs/heads/x")
+        run(tags, "a\trefs/tags/vπ\nb refs/tags/vπ^{}\n", output="vπ\tb\n".encode())
+        run(tags, "".join(f"{i}  refs/tags/v{i%10}^{{}}\n" for i in range(100)),
+            output="".join(f"v{i}\t{90+i}\n" for i in range(10)).encode())
 
         git("init", "-q")
         (work / "src").mkdir()
@@ -211,12 +218,12 @@ def gate(base, build, spool, deps, tls):
         roots.extend(["--root", deps / name / "src"])
     for mode in ("host", "strict"):
         apps = []
-        for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate", "collect"):
+        for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate", "collect", "tags"):
             source = base / (case + ".coil")
             source.write_bytes(Path(f"tests/runtime_free_checkout_{case}.coil.in").read_bytes())
             app = base / f"{case}-{mode}"
             flags = ["--allow-env", "--allow-read", "--allow-write", "--allow-exit"]
-            if case in ("root", "constraints", "pin", "predicate", "collect"):
+            if case in ("root", "constraints", "pin", "predicate", "collect", "tags"):
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls", "--dload-trusted", "tls"])
             if case == "integrity":
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls",
@@ -233,6 +240,28 @@ def gate(base, build, spool, deps, tls):
                 inputs = link_map.read_text()
                 assert all(name not in inputs for name in ("libcoil.a", "coil_rt_", "coil_native_run", ".rlib"))
                 print(case, "link map clean")
+                if case == "tags":
+                    # Test both text lanes, watched replacements and the failure
+                    # arm. The adapter verifies that all owners have drained.
+                    env = dict(os.environ, COIL_RT_LIB=str(archive),
+                               CC_x86_64_unknown_linux_gnu=str(base / "product-cc"), RF_OBJCOPY="objcopy",
+                               RF_HEADER=str(Path("tests/runtime_free_text_faults.h").resolve()))
+                    probe = base / "tags-probe"
+                    subprocess.run([build / "coil", "package", *roots, *flags[:-1],
+                                    "--no-build-cache", source, "-o", probe], env=env, check=True)
+                    for arg, count, status, expected in (
+                        ("a\trefs/tags/vπ\nb refs/tags/vπ^{}\n", 45, 0, "vπ\tb\n".encode()),
+                        ("bad", 6, 23, b"expected sha and ref"),
+                        ("a refs/heads/x", 10, 0, b""),
+                    ):
+                        for n in range(count + 2):
+                            result = subprocess.run([probe, arg], cwd=base, timeout=10, capture_output=True,
+                                                    env=dict(RF_FAULT=str(n), RF_PARSE_CASE="1", RF_RECORD_EXIT="1"))
+                            # Only the discarded write result is nonfatal.
+                            code = status if n in (0, count + 1) or n == count and expected else 1
+                            output = expected if n in (0, count + 1) else b""
+                            assert (result.returncode, result.stdout, result.stderr) == (code, output, b""), (n, result)
+                    print("61 tag parser allocation failures passed")
             apps.append(app)
         exercise(base, *apps)
         print(mode, "offline populated lock, mismatch cleanup, link replacement and root constraints passed")
