@@ -6,8 +6,8 @@ tmp=$(mktemp -d)
 trap 'rm -f "$tmp/probe"; rmdir "$tmp"' EXIT
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "$(dirname "$0")/vector_bootstrap_probe.c" "$archive" -o "$tmp/probe"
 "$tmp/probe"
-symbols=$(nm -u "$tmp/probe")
-if grep -E 'coil_|__rust_|rust_eh_personality' <<<"$symbols"; then
+symbols=$(nm -u "$tmp/probe" "$(dirname "$archive")/coil_vectors.o")
+if grep -E 'U (coil_|__rust_|rust_eh_personality)' <<<"$symbols"; then
     echo "unexpected runtime imports in the standalone vector core" >&2
     exit 1
 fi

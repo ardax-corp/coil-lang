@@ -41,13 +41,9 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
     let id = m
         .declare_function(&symbol, Linkage::Export, &ctx.func.signature)
         .unwrap();
-    let mut sig = m.make_signature();
-    sig.params.extend([AbiParam::new(I64); 6]);
-    sig.returns.push(AbiParam::new(I64));
-    let service = m
-        .declare_function("coil_bootstrap_primitive", Linkage::Import, &sig)
-        .unwrap();
-    let service = m.declare_func_in_func(service, &mut ctx.func);
+    // Declare the generic service only on a real use. An unused import
+    // still appears in the relocatable object's undefined symbol table.
+    let mut service = None;
     let imports: Vec<_> = linked
         .unwrap_or_default()
         .iter()
@@ -247,6 +243,14 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
                             b.inst_results(call)[0]
                         }
                         id => {
+                            assert!(!vector_symbol(name), "unexpected vector primitive {id}");
+                            let service = *service.get_or_insert_with(|| {
+                                let mut sig = m.make_signature();
+                                sig.params.extend([AbiParam::new(I64); 6]);
+                                sig.returns.push(AbiParam::new(I64));
+                                let id = m.declare_function("coil_bootstrap_primitive", Linkage::Import, &sig).unwrap();
+                                m.declare_func_in_func(id, b.func)
+                            });
                             let op = b.ins().iconst(I64, i64::from(id));
                             let call = b
                                 .ins()
@@ -309,10 +313,17 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
     m.define_function(id, &mut ctx).unwrap();
 }
 
-pub fn finish(m: ObjectModule, vectors: ObjectModule, out: &std::path::Path) {
+pub fn finish(m: ObjectModule, vectors: ObjectModule, system: Option<ObjectModule>, out: &std::path::Path) {
     let path = out.join("coil_bootstrap.o");
     std::fs::write(&path, m.finish().emit().unwrap()).unwrap();
     let core = out.join("coil_vectors.o");
     std::fs::write(&core, vectors.finish().emit().unwrap()).unwrap();
-    cc::Build::new().object(path).object(core).compile("coil_bootstrap");
+    let mut archive = cc::Build::new();
+    archive.object(path).object(core);
+    if let Some(system) = system {
+        let path = out.join("coil_system_bytes.o");
+        std::fs::write(&path, system.finish().emit().unwrap()).unwrap();
+        archive.object(path);
+    }
+    archive.compile("coil_bootstrap");
 }
