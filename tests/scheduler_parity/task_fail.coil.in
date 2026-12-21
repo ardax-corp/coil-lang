@@ -1,0 +1,41 @@
+// Scheduler parity fixture (task-using, failing): a child parked two calls
+// deep is cancelled when a sibling panics; the scope fails and `main` ends
+// with an Err, so the program exits non-zero with the error on stderr.
+use io::sync::println;
+use task::{scope, Scope, Channel};
+
+fn inner(Channel<int> ch) -> int {
+    defer {
+        let _ = println("cleanup inner");
+    }
+    let _ = println("park");
+    return match ch.recv() {
+        Result::Ok(v) => v,
+        Result::Err(_) => -1,
+    };
+}
+
+fn outer(Channel<int> ch) -> int {
+    defer {
+        let _ = println("cleanup outer");
+    }
+    return inner(ch) + 1;
+}
+
+fn main() -> Result<unit, string> {
+    let ch: Channel<int> = task::channel(1);
+    let r = scope(fn (Scope s) use (ch) {
+        let t = s.spawn(fn () use (ch) => outer(ch));
+        task::yield_now();
+        s.spawn(fn () {
+            panic "sibling failed";
+            0
+        });
+        t.join()
+    });
+    let _ = println("scope ended");
+    return match r {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(_) => Result::Err("scope failed"),
+    };
+}

@@ -1,0 +1,38 @@
+// Pending (#3489): closing a coroutine suspended inside `yield from` must run
+// the delegate's cleanup before the delegating coroutine's, exactly once
+// each. The MIR interpreter prints 7568; native code (JIT and AOT) prints
+// 7586 on main 245fa67. Move this into tests/tasks/ as a `test` once fixed.
+use io::sync::println;
+
+static let EV: int = 0;
+
+fn ev(int d) {
+    EV = EV * 10 + d;
+}
+
+gen fn leaf() -> coroutine<int, int, int> {
+    defer {
+        ev(6);
+    }
+    ev(5);
+    let r = yield 1;
+    return 0;
+}
+
+gen fn mid() -> coroutine<int, int, int> {
+    defer {
+        ev(8);
+    }
+    ev(7);
+    let got = yield from leaf();
+    ev(9);
+    return got;
+}
+
+fn main() {
+    for v in mid() {
+        break;
+    }
+    // Expected 7568: leaf entered, mid entered, leaf cleanup, mid cleanup.
+    let _ = println(EV.show());
+}
