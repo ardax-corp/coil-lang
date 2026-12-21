@@ -310,7 +310,9 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             && common::supports_linked_lifetime(&isa.triple().to_string());
         plan.wait_records = plan.active_records;
         let compile_isa = isa.clone();
-        let builder = cranelift_object::ObjectBuilder::new(isa, "coil_aot", default_libcall_names()).map_err(|e| e.to_string())?;
+        let mut builder = cranelift_object::ObjectBuilder::new(isa, "coil_aot", default_libcall_names()).map_err(|e| e.to_string())?;
+        // The runtime written in Coil: the link keeps only what is reached.
+        builder.per_function_section(entry.coil_runtime);
         let mut module = cranelift_object::ObjectModule::new(builder);
         let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*compile_isa, None, &debug_locals(entry.debug.as_ref()))? {
             Ok(done) => done,
@@ -418,6 +420,10 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             (Some(debug), Some(_)) if entry.coil_runtime => Some(report_table(&mut module, &sites, debug)?),
             _ => None,
         };
+        let messages = match entry.coil_runtime {
+            true => Some(runtime_texts(&mut module)?),
+            false => None,
+        };
         let strings = match entry.coil_runtime {
             true => Some((string_objects(&mut module, &entry.strings)?, entry.strings.len())),
             false => None,
@@ -434,7 +440,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             }
             false => None,
         };
-        define_entry_points(&mut module, entry, body_ids, start, CoilMain { statics: static_slots(bodies), report: report.and(finish), init, task_main, texts, strings, constants, entries: (table_id, count) })?;
+        define_entry_points(&mut module, entry, body_ids, start, CoilMain { statics: static_slots(bodies), report: report.and(finish), init, task_main, texts, messages, strings, constants, entries: (table_id, count) })?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
         pad_text(&mut product.object);
@@ -592,6 +598,8 @@ struct CoilMain {
     entries: (cranelift_module::DataId, usize),
     /// Its table of texts (`coil_rt::report`'s doc).
     texts: Option<cranelift_module::DataId>,
+    /// The table of the runtime's own texts ([`runtime_texts`]).
+    messages: Option<cranelift_module::DataId>,
     /// The table of the program's string objects ([`string_objects`]) and
     /// its length.
     strings: Option<(cranelift_module::DataId, usize)>,
@@ -628,6 +636,26 @@ fn string_objects<M: Module>(module: &mut M, strings: &[String]) -> Result<crane
         table.write_data_addr((8 * i) as u32, gv, 0);
     }
     let id = module.declare_data("coil_rt_strings", Linkage::Local, false, false).map_err(e)?;
+    module.define_data(id, &table).map_err(e)?;
+    Ok(id)
+}
+
+/// The table of [`common::RUNTIME_TEXTS`] as C strings (`RT_TEXTS` in
+/// `compiler/src/prelude/rt.coil`).
+fn runtime_texts<M: Module>(module: &mut M) -> Result<cranelift_module::DataId, String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let mut table = cranelift_module::DataDescription::new();
+    table.define(vec![0u8; 8 * common::RUNTIME_TEXTS.len()].into_boxed_slice());
+    table.set_align(8);
+    for (i, (_, text)) in common::RUNTIME_TEXTS.iter().enumerate() {
+        let mut d = cranelift_module::DataDescription::new();
+        d.define(text.bytes().chain([0]).collect::<Vec<u8>>().into_boxed_slice());
+        let id = module.declare_anonymous_data(false, false).map_err(e)?;
+        module.define_data(id, &d).map_err(e)?;
+        let gv = module.declare_data_in_data(id, &mut table);
+        table.write_data_addr((8 * i) as u32, gv, 0);
+    }
+    let id = module.declare_data("coil_rt_texts", Linkage::Local, false, false).map_err(e)?;
     module.define_data(id, &table).map_err(e)?;
     Ok(id)
 }
@@ -748,6 +776,7 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     let report = coil.report.map(|r| module.declare_func_in_func(r, &mut ctx.func));
     let strings = coil.strings.map(|(d, n)| (module.declare_data_in_func(d, &mut ctx.func), n));
     let texts = coil.texts.map(|d| module.declare_data_in_func(d, &mut ctx.func));
+    let messages = coil.messages.map(|d| module.declare_data_in_func(d, &mut ctx.func));
     let cg = module.declare_data_in_func(ctx_data, &mut ctx.func);
     let tg = module.declare_data_in_func(trace_data, &mut ctx.func);
     let sg = module.declare_data_in_func(statics_data, &mut ctx.func);
@@ -801,6 +830,10 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
         if let Some(texts) = texts {
             let tx = b.ins().symbol_value(types::I64, texts);
             b.ins().store(t, tx, rt, 152);
+        }
+        if let Some(messages) = messages {
+            let at = b.ins().symbol_value(types::I64, messages);
+            b.ins().store(t, at, rt, COIL_RT_TASK_MAIN + 48);
         }
         if let Some(f) = task_main {
             let at = b.ins().func_addr(types::I64, f);
@@ -914,7 +947,7 @@ fn rt_builtin(symbol: &str) -> bool {
 const COIL_RT_CLASSES: usize = 2304;
 const COIL_RT_MAX_CLASSES: usize = 64;
 /// The bytes of the runtime's state past its size classes (`RT_GEN` on).
-const COIL_RT_TAIL: usize = 128;
+const COIL_RT_TAIL: usize = 512;
 /// Where the runtime's state keeps `coil_rt::task_main`'s address
 /// (`RT_TASK_MAIN`).
 const COIL_RT_TASK_MAIN: i32 = 2632;
@@ -2591,7 +2624,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
         .map(|b| RtFunc {
             name: b.name.clone(),
             label: b.entry,
-            symbol: common::RUNTIME_ENTRIES.iter().find(|(_, body)| *body == b.name).map(|(symbol, _)| *symbol),
+            symbol: common::runtime_entries().find(|(_, body)| *body == b.name).map(|(symbol, _)| symbol),
             mir: b.mir.clone(),
         })
         .collect();
@@ -4179,6 +4212,9 @@ struct Ids {
     print: FuncId,
     /// Direct host natives.
     host: FuncId,
+    /// The entry of each host native the runtime written in Coil has
+    /// (`common::RUNTIME_HOST_FAMILIES`); empty on another.
+    host_families: HashMap<u16, FuncId>,
     ffi: FuncId,
     /// `ByteScan` / `VecLoop` (`coil_native_vector`).
     vector: FuncId,
@@ -5115,6 +5151,14 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
     let unwind = module.declare_function("coil_native_unwind", Linkage::Import, &s3v).map_err(e)?;
     let print = module.declare_function("coil_native_print", Linkage::Import, &s2).map_err(e)?;
     let host = module.declare_function("coil_native_host", Linkage::Import, &s5).map_err(e)?;
+    // The other host families of the runtime written in Coil.
+    let mut host_families = HashMap::default();
+    if !plan.rt_funcs.is_empty() {
+        for (symbol, _, names) in common::RUNTIME_HOST_FAMILIES {
+            let id = module.declare_function(symbol, Linkage::Import, &s5).map_err(e)?;
+            host_families.extend(names.iter().filter_map(|n| Some((common::host_native_id(n)? as u16, id))));
+        }
+    }
     let ffi = module.declare_function("coil_native_ffi", Linkage::Import, &s5).map_err(e)?;
     let mut s9 = module.make_signature();
     s9.params.extend((0..9).map(|_| AbiParam::new(types::I64)));
@@ -5193,6 +5237,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         unwind,
         print,
         host,
+        host_families,
         ffi,
         vector,
         call_value,
@@ -6136,6 +6181,8 @@ struct Lower<'a> {
     unwind: FuncRef,
     print: FuncRef,
     host: FuncRef,
+    /// [`Ids::host_families`] in this body.
+    host_families: HashMap<u16, FuncRef>,
     ffi: FuncRef,
     vector: FuncRef,
     call_value: FuncRef,
@@ -6410,6 +6457,12 @@ impl<'a> Lower<'a> {
         let unwind = module.declare_func_in_func(ids.unwind, func);
         let print = module.declare_func_in_func(ids.print, func);
         let host = module.declare_func_in_func(ids.host, func);
+        let mut family_refs = HashMap::default();
+        let host_families = ids
+            .host_families
+            .iter()
+            .map(|(&native, &id)| (native, *family_refs.entry(id).or_insert_with(|| module.declare_func_in_func(id, func))))
+            .collect();
         let ffi = module.declare_func_in_func(ids.ffi, func);
         let vector = module.declare_func_in_func(ids.vector, func);
         let call_value = module.declare_func_in_func(ids.call_value, func);
@@ -6531,6 +6584,7 @@ impl<'a> Lower<'a> {
             unwind,
             print,
             host,
+            host_families,
             ffi,
             vector,
             call_value,
@@ -13386,7 +13440,8 @@ impl<'a> Lower<'a> {
         let roots = if collect { self.epoch_mark() } else { None };
         let prev = if collect { Some(self.push_record(wait)) } else { None };
         let cx = self.cx();
-        let call = self.b.ins().call(self.host, &[cx, fp, lay, p, n]);
+        let host = self.host_families.get(&native_id).copied().unwrap_or(self.host);
+        let call = self.b.ins().call(host, &[cx, fp, lay, p, n]);
         let w = self.b.inst_results(call)[0];
         if let Some(prev) = prev {
             self.pop_call(prev);

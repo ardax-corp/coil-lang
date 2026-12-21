@@ -25,7 +25,7 @@ fn run_file(name: &str, file: &Path) -> Output {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut cmd = Command::new(bin);
-    cmd.arg("package").arg(file).arg("--include-tests").args(["-A", "--runtime", "coil", "-o"]).arg(dir.join("app"));
+    cmd.arg("package").arg(file).arg("--include-tests").args(["-A", "--contracts", "all", "--runtime", "coil", "-o"]).arg(dir.join("app"));
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
@@ -68,22 +68,39 @@ fn a_panic_runs_the_pending_defers() {
 /// The language's own tests of calls through function values (partial
 /// applications, rest parameters, calls past the arity, generic values with
 /// their evidence, two-word results, generators of many parameters) and of
-/// `defer`s that panic.
+/// `defer`s that panic; of strings, vectors, files, the environment and
+/// contracts, whose natives have bodies of their own here.
 #[test]
 fn language_tests_pass() {
     let tests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
-    for name in [
+    let names = [
+        "collections/vec_insert_out_of_range",
+        "contracts/contract_failure_messages",
         "control_flow/defer_panic_order",
+        "data/enum_methods_drop",
         "functions/closure_call_shapes",
         "functions/closure_over_application",
         "functions/fn_value_pair_return",
         "functions/many_parameters",
         "generics/polyfn_local_escape",
+        "host/env_vars_and_cwd",
+        "host/fs_copy_result",
+        "host/fs_tree_round_trip",
+        "strings/ord_char",
+        "strings/string_building",
         "tasks/gen_fn_value",
-    ] {
-        let run = run_file(&name.replace('/', "_"), &tests.join(format!("{name}.coil")));
-        assert!(run.status.success(), "{name}: {}{}", stdout(&run), String::from_utf8_lossy(&run.stderr));
-    }
+    ];
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some(name) = names.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let run = run_file(&name.replace('/', "_"), &tests.join(format!("{name}.coil")));
+                    assert!(run.status.success(), "{name}: {}{}", stdout(&run), String::from_utf8_lossy(&run.stderr));
+                }
+            });
+        }
+    });
 }
 
 /// A task parked in a stream read, two calls down, lets the others run; a

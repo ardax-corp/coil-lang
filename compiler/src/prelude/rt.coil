@@ -39,6 +39,24 @@ extern "c" {
     fn __errno_location() -> int;
     fn clock_gettime(int clock, int ts) -> int;
     fn nanosleep(int req, int rem) -> int;
+    fn memmem(int at, int n, int what, int k) -> int;
+    fn setenv(int name, int value, int over) -> int;
+    fn unsetenv(int name) -> int;
+    fn getcwd(int buf, int n) -> int;
+    fn chdir(int path) -> int;
+    fn exit(int code);
+    fn statx(int dir, int path, int flags, int mask, int buf) -> int;
+    fn mkdir(int path, int mode) -> int;
+    fn unlink(int path) -> int;
+    fn rmdir(int path) -> int;
+    fn rename(int from, int to) -> int;
+    fn readlink(int path, int buf, int n) -> int;
+    fn symlink(int target, int link) -> int;
+    fn realpath(int path, int buf) -> int;
+    fn opendir(int path) -> int;
+    fn readdir(int dir) -> int;
+    fn closedir(int dir) -> int;
+    fn fchmod(int fd, int mode) -> int;
     // Compiled in place by the backend: float math on words, and the
     // integer operations a body may not spell because they could trap
     // (the caller rules the trap out).
@@ -188,6 +206,18 @@ const RT_CONSTANTS = 2664;
 
 const RT_NCONSTANTS = 2672;
 
+// The runtime's own texts (`MSG_*`, `common::RUNTIME_TEXTS`), the last
+// `symbol::next_id`, and whether the panic's message already says where
+// (`contract_fail`).
+const RT_TEXTS = 2680;
+
+const RT_SYMBOLS = 2688;
+
+const RT_PLACED = 2696;
+
+// Two words of scratch for a two-word element.
+const RT_PAIR = 232;
+
 // A chunk, the unit the region hands to a size class, and the region.
 const CHUNK = 65536;
 
@@ -223,6 +253,8 @@ const ALLOC_ENUM = 2;
 const ALLOC_OBJECT = 3;
 
 const ALLOC_POLY_FN = 5;
+
+const ALLOC_DROP_ENUM = 6;
 
 const ALLOC_FN = 4;
 
@@ -455,7 +487,7 @@ fn report(int ctx, int table) -> int {
     }
     // The innermost frame's location, if it has one (a helper's own
     // frame, such as `Vec::insert`'s, has none).
-    if n > 0 {
+    if n > 0 && load64(wrapping_add(state(ctx), RT_PLACED)) == 0 {
         let s = load32(wrapping_add(trace, 8));
         if s < count && load64(wrapping_add(locs, wrapping_mul(s, 8))) != 0 {
             put(load64(wrapping_add(table, 8)));
@@ -597,7 +629,7 @@ fn init(int ctx, int argc, int argv, int flags) -> int {
         return 0;
     }
     store64(wrapping_add(rt, RT_NUMS), nums);
-    store64(wrapping_add(ctx, LAYOUT_CTX_HASH_SEED), hash_seed(nums));
+    store64(wrapping_add(ctx, LAYOUT_CTX_HASH_SEED), hash_seed(ctx, nums));
     return sorted_strings(ctx);
 }
 
@@ -680,11 +712,8 @@ fn parse_seed(int c, int out) -> int {
 // The process's hash seed (`machine::hash_seed::seed`): `COIL_HASH_SEED`
 // when it spells a number, else random. `t` is scratch text.
 #[no_alloc]
-fn hash_seed(int t) -> int {
-    let k = text_chunk(t, 0, 18375447625158467);
-    k = text_chunk(t, k, 19216462470137939);
-    store8(wrapping_add(t, k), 0);
-    let text = getenv(t);
+fn hash_seed(int ctx, int t) -> int {
+    let text = getenv(msg_text(ctx, MSG_HASH_SEED));
     if text != 0 && parse_seed(text, t) != 0 {
         return load64(t);
     }
@@ -929,7 +958,7 @@ fn free_one(int ctx, int o) {
     if kind == KIND_STREAM && load64(wrapping_add(o, STREAM_FD)) > 2 {
         close(load64(wrapping_add(o, STREAM_FD)));
     }
-    if kind == KIND_INSTANCE && owes_drop(ctx, o) {
+    if (kind == KIND_INSTANCE || kind == KIND_ENUM) && owes_drop(ctx, o) {
         list_push(wrapping_add(state(ctx), RT_DUE), o);
         return;
     }
@@ -1255,13 +1284,23 @@ fn alloc(int ctx, int kind, int words, int n, int extra) -> int {
         }
         return new_lanes(ctx, words, n, k, (extra >> 8) & 72057594037927935);
     }
-    if kind == ALLOC_ENUM {
+    if kind == ALLOC_ENUM || kind == ALLOC_DROP_ENUM {
+        // The last word of an enum with a `drop` is its type.
+        if kind == ALLOC_DROP_ENUM {
+            n = wrapping_sub(n, 1);
+        }
         let tag = extra & 4294967295;
         if n == 0 {
             return unit_enum(ctx, tag);
         }
         let o = new_object(ctx, LAYOUT_ENUM_CLASS, KIND_ENUM);
         store32(wrapping_add(o, LAYOUT_ENUM_TAG_AT), tag);
+        if kind == ALLOC_DROP_ENUM {
+            store32(
+                wrapping_add(o, LAYOUT_ENUM_TYPE_ID_AT),
+                load64(wrapping_add(words, wrapping_mul(n, 8))) & 4294967295,
+            );
+        }
         fill_store(o, words, n, (extra >> 32) & 4294967295, 0);
         retain_words(ctx, store_at(o), n, (extra >> 32) & 4294967295);
         return o;
@@ -2684,6 +2723,56 @@ fn text_str(int t, int n, int c) -> int {
     return n;
 }
 
+// The buffer a runtime message is put together in (`NUM_TEXT_MAX` bytes).
+#[no_alloc]
+fn text_at(int ctx) -> int {
+    return wrapping_add(load64(wrapping_add(state(ctx), RT_NUMS)), NUM_TEXT);
+}
+
+// The C text `m` of the runtime's own (`MSG_*`).
+#[no_alloc]
+fn msg_text(int ctx, int m) -> int {
+    return load64(wrapping_add(load64(wrapping_add(state(ctx), RT_TEXTS)), wrapping_mul(m, 8)));
+}
+
+// Append the text `m` of the runtime's own.
+#[no_alloc]
+fn text_msg(int ctx, int t, int n, int m) -> int {
+    return text_str(t, n, msg_text(ctx, m));
+}
+
+// The length of the C text at `c`.
+#[no_alloc]
+fn c_len(int c) -> int {
+    let n = 0;
+    while load8(wrapping_add(c, n)) != 0 {
+        n = wrapping_add(n, 1);
+    }
+    return n;
+}
+
+// A new string of the runtime's text `m`.
+#[no_alloc]
+fn msg_string(int ctx, int m) -> int {
+    let c = msg_text(ctx, m);
+    return new_string(ctx, c, c_len(c));
+}
+
+// Panic with the string `m`, as `coil_native_panic` of it (the builtin
+// `panic` takes that name here).
+#[no_alloc]
+fn fail_string(int ctx, int m) -> int {
+    store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 7);
+    store64(wrapping_add(state(ctx), RT_MESSAGE), m);
+    return bail(ctx);
+}
+
+// Panic with the `n` bytes at `t`.
+#[no_alloc]
+fn fail_text(int ctx, int t, int n) -> int {
+    return fail_string(ctx, new_string(ctx, t, n));
+}
+
 // Append a float decoded as `core` does (`frac`, the raw `exponent`; `bits`
 // of fraction, `bias` its offset): its shortest digits, in decimal or in
 // exponent form as `{:?}` picks.
@@ -2844,7 +2933,7 @@ fn stringify(int ctx, int word, int tag) -> int {
 
 // Room for `extra` more elements in array `o` (words, bytes or singles).
 #[no_alloc]
-fn reserve(int o, int extra) {
+fn reserve(int o, int extra, bool exact) {
     if o == 0 || load8(o) != KIND_ARRAY || extra <= 0 {
         return;
     }
@@ -2870,6 +2959,20 @@ fn reserve(int o, int extra) {
     let cap = load64(wrapping_add(o, cap_at));
     if want <= cap {
         return;
+    }
+    // Twice the room at least, but what an empty array asks for exactly
+    // (`Vec::with_capacity`).
+    if !exact {
+        let twice = wrapping_mul(cap, 2);
+        if twice < 4 {
+            twice = 4;
+        }
+        if size == 1 && twice < 8 {
+            twice = 8;
+        }
+        if want < twice {
+            want = twice;
+        }
     }
     let ptr = 0;
     if cap == 0 {
@@ -3015,6 +3118,320 @@ fn text_bytes(int s) -> int {
         return 0;
     }
     return string_bytes(s);
+}
+
+// `string_slice_bytes(s, start, end) -> Result<string, StringError>`: the
+// offsets cut to the string; `NotCharBoundary` inside a character.
+#[no_alloc]
+fn string_slice(int ctx, int how, int s, int from, int to) -> int {
+    let n = text_len(s);
+    let p = text_bytes(s);
+    if from < 0 {
+        from = 0;
+    }
+    if from > n {
+        from = n;
+    }
+    if to > n {
+        to = n;
+    }
+    if to < from {
+        to = from;
+    }
+    if (from < n && load8(wrapping_add(p, from)) & 192 == 128) ||
+       (to < n && load8(wrapping_add(p, to)) & 192 == 128) {
+        return host_enum(ctx, how, 1, unit_enum(ctx, 1), 1);
+    }
+    return host_enum(
+        ctx,
+        how,
+        0,
+        new_string(ctx, wrapping_add(p, from), wrapping_sub(to, from)),
+        1,
+    );
+}
+
+// `string_find_from(s, what, start) -> int`: where `what` first is at or
+// after `start`, or -1.
+#[no_alloc]
+fn string_find(int s, int what, int start) -> int {
+    let n = text_len(s);
+    let k = text_len(what);
+    if start < 0 {
+        start = 0;
+    }
+    if start > n {
+        start = n;
+    }
+    if k == 0 {
+        return start;
+    }
+    let p = text_bytes(s);
+    let at = memmem(wrapping_add(p, start), wrapping_sub(n, start), text_bytes(what), k);
+    if at == 0 {
+        return -1;
+    }
+    return wrapping_sub(at, p);
+}
+
+// `string_rfind(s, what) -> int`: where `what` is last, or -1.
+#[no_alloc]
+fn string_rfind(int s, int what) -> int {
+    let k = text_len(what);
+    let at = wrapping_sub(text_len(s), k);
+    if k == 0 {
+        return at;
+    }
+    let p = text_bytes(s);
+    let w = text_bytes(what);
+    let first = load8(w);
+    while at >= 0 {
+        if load8(wrapping_add(p, at)) == first && c_int(memcmp(wrapping_add(p, at), w, k)) == 0 {
+            return at;
+        }
+        at = wrapping_sub(at, 1);
+    }
+    return -1;
+}
+
+// `string_match_at(s, what, at) -> bool`.
+#[no_alloc]
+fn string_match(int s, int what, int at) -> int {
+    let k = text_len(what);
+    if at < 0 || at > wrapping_sub(text_len(s), k) {
+        return 0;
+    }
+    if k > 0 && c_int(memcmp(wrapping_add(text_bytes(s), at), text_bytes(what), k)) != 0 {
+        return 0;
+    }
+    return 1;
+}
+
+// `string_compare(a, b) -> int`: -1, 0 or 1 by their bytes, a prefix first.
+#[no_alloc]
+fn string_order(int a, int b) -> int {
+    let na = text_len(a);
+    let nb = text_len(b);
+    let n = na;
+    if nb < n {
+        n = nb;
+    }
+    let c = 0;
+    if n > 0 {
+        c = c_int(memcmp(text_bytes(a), text_bytes(b), n));
+    }
+    if c == 0 {
+        c = wrapping_sub(na, nb);
+    }
+    if c < 0 {
+        return -1;
+    }
+    if c > 0 {
+        return 1;
+    }
+    return 0;
+}
+
+// The bytes at `p` that are one ill-formed piece where no character starts
+// at `at` of `n` (`core::str::Utf8Chunks`): the longest start of a
+// character, at least one byte.
+#[no_alloc]
+fn utf8_bad(int p, int at, int n) -> int {
+    let b = load8(wrapping_add(p, at));
+    let need = 0;
+    let lo = 128;
+    let hi = 191;
+    if b >= 194 && b <= 223 {
+        need = 1;
+    } else if b >= 224 && b <= 239 {
+        need = 2;
+        if b == 224 {
+            lo = 160;
+        }
+        if b == 237 {
+            hi = 159;
+        }
+    } else if b >= 240 && b <= 244 {
+        need = 3;
+        if b == 240 {
+            lo = 144;
+        }
+        if b == 244 {
+            hi = 143;
+        }
+    }
+    let k = 1;
+    while k <= need && wrapping_add(at, k) < n {
+        let c = load8(wrapping_add(p, wrapping_add(at, k)));
+        if c < lo || c > hi {
+            return k;
+        }
+        lo = 128;
+        hi = 191;
+        k = wrapping_add(k, 1);
+    }
+    return k;
+}
+
+// A new string of the `n` bytes at `p`, U+FFFD for each piece that is not
+// UTF-8 (`String::from_utf8_lossy`).
+#[no_alloc]
+fn lossy_string(int ctx, int p, int n) -> int {
+    if is_utf8(p, n) {
+        return new_string(ctx, p, n);
+    }
+    let out = malloc(wrapping_mul(n, 3));
+    if out == 0 {
+        out_of_memory();
+    }
+    let at = 0;
+    let k = 0;
+    while at < n {
+        let step = utf8_step(p, at, n);
+        if step > 0 {
+            memcpy(wrapping_add(out, k), wrapping_add(p, at), step);
+            k = wrapping_add(k, step);
+            at = wrapping_add(at, step);
+        } else {
+            store8(wrapping_add(out, k), 239);
+            store8(wrapping_add(out, wrapping_add(k, 1)), 191);
+            store8(wrapping_add(out, wrapping_add(k, 2)), 189);
+            k = wrapping_add(k, 3);
+            at = wrapping_add(at, utf8_bad(p, at, n));
+        }
+    }
+    let s = new_string(ctx, out, k);
+    free(out);
+    return s;
+}
+
+// A new string of the C text at `c`.
+#[no_alloc]
+fn c_string(int ctx, int c) -> int {
+    return lossy_string(ctx, c, c_len(c));
+}
+
+// `Err` of the runtime's text `m`, a string.
+#[no_alloc]
+fn err_text(int ctx, int how, int m) -> int {
+    return host_enum(ctx, how, 1, msg_string(ctx, m), 1);
+}
+
+// `ord(s) -> Result<byte, string>`: the code of the one character of `s`.
+#[no_alloc]
+fn host_ord(int ctx, int how, int s) -> int {
+    if s == 0 || load8(s) != KIND_STRING {
+        return err_text(ctx, how, MSG_NOT_A_STRING);
+    }
+    let n = string_len(s);
+    if n == 0 {
+        return err_text(ctx, how, MSG_EMPTY_STRING);
+    }
+    let p = string_bytes(s);
+    let step = utf8_step(p, 0, n);
+    if step < n {
+        return err_text(ctx, how, MSG_NOT_ONE_CHAR);
+    }
+    let b = load8(p);
+    if step == 1 {
+        return host_enum(ctx, how, 0, b, 1);
+    }
+    // U+0080 to U+00FF: two bytes, the first 0xC2 or 0xC3.
+    if step == 2 && b < 196 {
+        return host_enum(ctx, how, 0, ((b & 3) << 6) | (load8(wrapping_add(p, 1)) & 63), 1);
+    }
+    return err_text(ctx, how, MSG_CHAR_TOO_BIG);
+}
+
+// `char(b) -> Result<string, string>`: the character of code `b`.
+#[no_alloc]
+fn host_char(int ctx, int how, int b) -> int {
+    if b < 0 || b > 255 {
+        return err_text(ctx, how, MSG_BYTE_TOO_BIG);
+    }
+    let t = text_at(ctx);
+    let n = 1;
+    store8(t, b);
+    if b > 127 {
+        store8(t, 192 | (b >> 6));
+        store8(wrapping_add(t, 1), 128 | (b & 63));
+        n = 2;
+    }
+    return host_enum(ctx, how, 0, new_string(ctx, t, n), 1);
+}
+
+// `entropy_bytes(n) -> Vec<byte>`, from the system's random source.
+#[no_alloc]
+fn entropy(int ctx, int n) -> int {
+    if n < 0 {
+        let t = text_at(ctx);
+        let k = text_msg(ctx, t, 0, MSG_NEGATIVE_COUNT);
+        return fail_text(ctx, t, text_int(t, k, n));
+    }
+    let o = new_array(ctx, 0, 0, WORD_BYTE);
+    if n == 0 {
+        return o;
+    }
+    reserve(o, n, true);
+    let p = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT));
+    // `getentropy` gives at most 256 bytes a call.
+    let at = 0;
+    while at < n {
+        let k = wrapping_sub(n, at);
+        if k > 256 {
+            k = 256;
+        }
+        if c_int(getentropy(wrapping_add(p, at), k)) != 0 {
+            return fail_string(ctx, msg_string(ctx, MSG_NO_ENTROPY));
+        }
+        at = wrapping_add(at, k);
+    }
+    store64(wrapping_add(o, LAYOUT_ARRAY_BYTES_LEN_AT), n);
+    return o;
+}
+
+// `contract_fail(m)`: a failed `requires` blames the caller, so the
+// message names the call site of the function that checks it: the first
+// frame below the innermost with a location.
+#[no_alloc]
+fn contract_failed(int ctx, int m) -> int {
+    let table = load64(wrapping_add(state(ctx), RT_REPORT));
+    store64(wrapping_add(state(ctx), RT_PLACED), 1);
+    let at = load64(wrapping_add(ctx, LAYOUT_CTX_CALLS));
+    if at != 0 {
+        at = load64(at);
+    }
+    let place = 0;
+    if table != 0 {
+        let sites = wrapping_add(
+            table,
+            wrapping_add(72, wrapping_mul(load64(wrapping_add(table, 64)), 8)),
+        );
+        while at != 0 && place == 0 {
+            let site = load64(wrapping_add(at, 8));
+            if site >= 0 && site < load64(sites) {
+                place = load64(wrapping_add(sites, wrapping_add(8, wrapping_mul(site, 8))));
+            }
+            at = load64(at);
+        }
+    }
+    let n = text_len(m);
+    if place == 0 {
+        return fail_text(ctx, text_bytes(m), n);
+    }
+    let said = msg_text(ctx, MSG_CALLED_FROM);
+    let ns = c_len(said);
+    let np = c_len(place);
+    let t = malloc(wrapping_add(n, wrapping_add(ns, np)));
+    if t == 0 {
+        out_of_memory();
+    }
+    memcpy(t, text_bytes(m), n);
+    memcpy(wrapping_add(t, n), said, ns);
+    memcpy(wrapping_add(t, wrapping_add(n, ns)), place, np);
+    let s = new_string(ctx, t, wrapping_add(n, wrapping_add(ns, np)));
+    free(t);
+    return fail_string(ctx, s);
 }
 
 // `string_concat(a, b) -> string`: a new string of `a`'s bytes then `b`'s.
@@ -4017,7 +4434,16 @@ fn cow(int ctx, int word, int unique) -> int {
     return c;
 }
 
-// Call the `drop` instance `o`'s class owes it, unless it ran: 1 when
+// The type of instance or enum `o` (0: an enum with no `drop`).
+#[no_alloc]
+fn drop_type(int o) -> int {
+    if load8(o) == KIND_ENUM {
+        return load32(wrapping_add(o, LAYOUT_ENUM_TYPE_ID_AT));
+    }
+    return load32(wrapping_add(o, LAYOUT_INSTANCE_TYPE_ID_AT));
+}
+
+// Call the `drop` object `o`'s type owes it, unless it ran: 1 when
 // it ran now. The call holds an owner of `o` while it runs.
 #[no_alloc]
 fn call_drop(int ctx, int o) -> int {
@@ -4025,7 +4451,7 @@ fn call_drop(int ctx, int o) -> int {
     if flags & LAYOUT_FLAG_FINALIZED != 0 {
         return 0;
     }
-    let pc = type_word(ctx, load32(wrapping_add(o, LAYOUT_INSTANCE_TYPE_ID_AT))) & 4294967295;
+    let pc = type_word(ctx, drop_type(o)) & 4294967295;
     if pc == 0 {
         return 0;
     }
@@ -4047,13 +4473,13 @@ fn call_drop(int ctx, int o) -> int {
     return 1;
 }
 
-// Whether instance `o` owes its class's `drop` (one that has not run).
+// Whether object `o` owes its type's `drop` (one that has not run).
 #[no_alloc]
 fn owes_drop(int ctx, int o) -> bool {
     if load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_FINALIZED != 0 {
         return false;
     }
-    let pc = type_word(ctx, load32(wrapping_add(o, LAYOUT_INSTANCE_TYPE_ID_AT))) & 4294967295;
+    let pc = type_word(ctx, drop_type(o)) & 4294967295;
     return pc != 0 && entry_of(ctx, pc) != 0;
 }
 
@@ -4090,7 +4516,7 @@ fn scope_drops(int ctx, int o) -> int {
         return 0;
     }
     let kind = load8(o);
-    if kind == KIND_INSTANCE {
+    if kind == KIND_INSTANCE || kind == KIND_ENUM {
         call_drop(ctx, o);
     }
     let count = stack_words(ctx);
@@ -4497,17 +4923,6 @@ fn vec_remove(int ctx, int how, int o, int i) -> int {
     return host_option(ctx, how, take_element(o, tag, i), 1, kind);
 }
 
-// Append the bytes of `w` (up to seven, low first, ended by a zero byte)
-// to the text at `t` of length `n`.
-#[no_alloc]
-fn text_chunk(int t, int n, int w) -> int {
-    while w != 0 {
-        n = text_byte(t, n, w & 255);
-        w = w >> 8;
-    }
-    return n;
-}
-
 // `v.insert(i, x)`: `x` at `i`, those from `i` up one; out of range
 // panics with the runtime's message.
 #[no_alloc]
@@ -4518,24 +4933,16 @@ fn vec_insert(int ctx, int o, int i, int x) -> int {
     }
     let n = load64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT));
     if i < 0 || i > n {
-        let t = load64(wrapping_add(state(ctx), RT_NUMS));
         // `Vec::insert: index {i} out of bounds (len {n})`
-        let k = text_chunk(t, 0, 31077946246784342);
-        k = text_chunk(t, k, 29590307988465011);
-        k = text_chunk(t, k, 139458864238);
+        let t = text_at(ctx);
+        let k = text_msg(ctx, t, 0, MSG_INSERT_AT);
         k = text_int(t, k, i);
-        k = text_chunk(t, k, 28832632807976736);
-        k = text_chunk(t, k, 32480047901139488);
-        k = text_chunk(t, k, 35658520078368);
+        k = text_msg(ctx, t, k, MSG_OUT_OF_BOUNDS);
         k = text_int(t, k, n);
         k = text_byte(t, k, 41);
-        // As `coil_native_panic` of the message (the builtin `panic` takes
-        // that name here).
-        store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 7);
-        store64(wrapping_add(state(ctx), RT_MESSAGE), new_string(ctx, t, k));
-        return bail(ctx);
+        return fail_text(ctx, t, k);
     }
-    reserve(o, 1);
+    reserve(o, 1, false);
     let at = wrapping_add(load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(i, 8));
     let rest = wrapping_mul(wrapping_sub(n, i), 8);
     if rest > 0 {
@@ -4548,6 +4955,117 @@ fn vec_insert(int ctx, int o, int i, int x) -> int {
         rc(ctx, x, 0);
     }
     return 0;
+}
+
+// `vec_fill(o, x, n)`: append `x` `n` times.
+#[no_alloc]
+fn vec_fill(int ctx, int o, int x, int n) -> int {
+    let tag = arr_tag(o);
+    if tag < 0 || n <= 0 {
+        return 0;
+    }
+    if tag == LAYOUT_ARRAY_BYTES_TAG && x >= 0 && x < 256 {
+        reserve(o, n, false);
+        let len = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_LEN_AT));
+        memset(wrapping_add(load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT)), len), x, n);
+        store64(wrapping_add(o, LAYOUT_ARRAY_BYTES_LEN_AT), wrapping_add(len, n));
+        return 0;
+    }
+    if tag == LAYOUT_ARRAY_WORDS_TAG {
+        reserve(o, n, false);
+    }
+    while n > 0 {
+        let _ = push(ctx, o, x);
+        n = wrapping_sub(n, 1);
+    }
+    return 0;
+}
+
+// Where array `o`'s elements are and how many (its length's cell) and how
+// wide they are, in any form, to `out`; 0 for anything else.
+#[no_alloc]
+fn elements_of(int o, int out) -> int {
+    let k = lanes_k(o);
+    if k != 0 {
+        store64(out, load64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT)));
+        store64(wrapping_add(out, 8), lanes_len(o));
+        return wrapping_mul(k, 8);
+    }
+    let tag = arr_tag(o);
+    if tag < 0 {
+        return 0;
+    }
+    store64(out, load64(wrapping_add(o, arr_ptr_at(tag))));
+    store64(wrapping_add(out, 8), load64(wrapping_add(o, arr_len_at(tag))));
+    return arr_unit(tag);
+}
+
+// `vec_drain(o, from, to)`: take elements `from..to` out, which the caller
+// has let go or taken.
+#[no_alloc]
+fn vec_drain(int ctx, int o, int from, int to) -> int {
+    let pair = wrapping_add(state(ctx), RT_PAIR);
+    let unit = elements_of(o, pair);
+    let n = load64(wrapping_add(pair, 8));
+    if from < 0 {
+        from = 0;
+    }
+    if to > n {
+        to = n;
+    }
+    if unit == 0 || from >= to {
+        return 0;
+    }
+    let p = load64(pair);
+    memmove(
+        wrapping_add(p, wrapping_mul(from, unit)),
+        wrapping_add(p, wrapping_mul(to, unit)),
+        wrapping_mul(wrapping_sub(n, to), unit),
+    );
+    n = wrapping_sub(n, wrapping_sub(to, from));
+    if lanes_k(o) != 0 {
+        store64(wrapping_add(o, LAYOUT_ARRAY_LANES_LEN_AT), wrapping_mul(n, lanes_k(o)));
+    } else {
+        store64(wrapping_add(o, arr_len_at(arr_tag(o))), n);
+    }
+    return 0;
+}
+
+// `vec_rotate_in(o, i)`: the last element goes to `i`, those from `i` up
+// one.
+#[no_alloc]
+fn vec_rotate_in(int ctx, int o, int i) -> int {
+    let pair = wrapping_add(state(ctx), RT_PAIR);
+    let unit = elements_of(o, pair);
+    let n = load64(wrapping_add(pair, 8));
+    if i < 0 {
+        i = 0;
+    }
+    if unit == 0 || i >= wrapping_sub(n, 1) {
+        return 0;
+    }
+    let at = wrapping_add(load64(pair), wrapping_mul(i, unit));
+    let last = wrapping_add(load64(pair), wrapping_mul(wrapping_sub(n, 1), unit));
+    let kept = copy_bytes(last, unit);
+    memmove(wrapping_add(at, unit), at, wrapping_sub(last, at));
+    memcpy(at, kept, unit);
+    free(kept);
+    return 0;
+}
+
+// `coil_native_array_reserve(ctx, o, extra)`: room for `extra` more
+// elements of array `o`, for native code's appends in place; `o`.
+#[no_alloc]
+fn array_room(int ctx, int o, int extra) -> int {
+    if o == 0 || load8(o) != KIND_ARRAY {
+        return bail(ctx);
+    }
+    if lanes_k(o) != 0 {
+        let _ = lanes_reserve(o, wrapping_mul(extra, lanes_k(o)));
+    } else {
+        reserve(o, extra, false);
+    }
+    return o;
 }
 
 // `Vec::from(a)`: a copy of array `a` in its own form, whose elements
@@ -4676,9 +5194,6 @@ fn vec_stamp(int ctx, int v, int kinds) -> int {
 
 // The empty tuple every boxed unit payload names (`RT_EMPTY_TUPLE`).
 const RT_EMPTY_TUPLE = 224;
-
-// Two words of scratch for a two-word element.
-const RT_PAIR = 232;
 
 // Whether word `i` of the lane words at `words` (`k` per element, tag
 // mask `mask`) names an object (`ObjArray::lane_pointer`).
@@ -5622,7 +6137,7 @@ fn map_add_slot(int t, int cap, int h) -> int {
         map_rebuild(t, cap, grown, false);
         cap = grown;
     }
-    reserve(t, 1);
+    reserve(t, 1, false);
     let ix = words_of(t);
     let mask = wrapping_sub(cap, 1);
     let tg = map_tag(h, wd(ix, 3));
@@ -5856,7 +6371,16 @@ fn map_put(int ctx, int m, int h, int k, int v, int mode, int replace) -> int {
 
 // The map table natives, ids 217 to 228 (`common::MAP_*_ID`).
 #[no_alloc]
-fn host_map(int ctx, int id, int args, int n, int a0, int a1, int a2) -> int {
+fn host_map(int ctx, int id, int how, int args, int n) -> int {
+    let a0 = load64(args);
+    let a1 = 0;
+    let a2 = 0;
+    if n > 1 {
+        a1 = load64(wrapping_add(args, 8));
+    }
+    if n > 2 {
+        a2 = load64(wrapping_add(args, 16));
+    }
     let a3 = 0;
     let a4 = 0;
     let a6 = 0;
@@ -6439,10 +6963,6 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     if id == 214 {
         return snap_restore(ctx, a0);
     }
-    // The scheduler natives and the clock.
-    if id >= 144 && id <= 158 {
-        return task_native(ctx, id, a0, a1);
-    }
     if id == 121 {
         return clock_nanos(ctx, 0);
     }
@@ -6454,18 +6974,6 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
             store64(wrapping_add(rt, RT_MONO_ORIGIN), now);
         }
         return wrapping_sub(now, load64(wrapping_add(rt, RT_MONO_ORIGIN)));
-    }
-    if id == 123 {
-        // Inside a scope it suspends the task, as `task::sleep` does.
-        return task_native(ctx, 150, a0, 0);
-    }
-    // `coro_close(g)`: a loop left generator `g` early.
-    if id == 189 {
-        let o = coro_of(ctx, a0);
-        if o != 0 {
-            let _ = coro_close(ctx, o);
-        }
-        return 0;
     }
     if id == 3 {
         return host_open(ctx, how, a0, a1);
@@ -6539,9 +7047,6 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     if id == 215 {
         return vec_stamp(ctx, a0, a1);
     }
-    if id >= 217 && id <= 228 {
-        return host_map(ctx, id, args, n, a0, a1, a2);
-    }
     if id == 112 {
         return vec_capacity(ctx, a0);
     }
@@ -6563,14 +7068,706 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     // `vec_with_capacity(n)`, `vec_reserve(v, extra)`.
     if id == 111 {
         let o = new_array(ctx, 0, 0, 0);
-        reserve(o, a0);
+        reserve(o, a0, true);
         return o;
     }
     if id == 113 {
-        reserve(a0, a1);
+        if lanes_k(a0) != 0 {
+            let _ = lanes_reserve(a0, wrapping_mul(a1, lanes_k(a0)));
+        } else {
+            reserve(a0, a1, false);
+        }
         return 0;
     }
+    if id == 140 {
+        return string_slice(ctx, how, a0, a1, a2);
+    }
+    if id == 141 {
+        return string_find(a0, a1, a2);
+    }
+    if id == 142 {
+        return string_rfind(a0, a1);
+    }
+    if id == 143 {
+        return string_match(a0, a1, a2);
+    }
+    if id == 162 {
+        return string_order(a0, a1);
+    }
+    if id == 65 {
+        return host_ord(ctx, how, a0);
+    }
+    if id == 66 {
+        return host_char(ctx, how, a0);
+    }
+    if id == 159 {
+        return contract_failed(ctx, a0);
+    }
+    if id == 163 {
+        return a0;
+    }
+    if id == 175 {
+        return vec_fill(ctx, a0, a1, a2);
+    }
+    if id == 212 {
+        return vec_drain(ctx, a0, a1, a2);
+    }
+    if id == 213 {
+        return vec_rotate_in(ctx, a0, a1);
+    }
+    if id == 138 {
+        return stream_fd(a0);
+    }
+    if id == 190 {
+        return entropy(ctx, a0);
+    }
+    // `symbol::next_id()`: 1 first.
+    if id == 179 {
+        return wrapping_add(fetch_add64(wrapping_add(state(ctx), RT_SYMBOLS), 1), 1);
+    }
+    // `from_bytes_take(v)`: the string takes the bytes, the array is left
+    // empty; on bytes that are not UTF-8 it keeps them.
+    if id == 176 {
+        let r = from_bytes(ctx, how, a0);
+        if arr_tag(a0) == LAYOUT_ARRAY_BYTES_TAG &&
+           is_utf8(
+            load64(wrapping_add(a0, LAYOUT_ARRAY_BYTES_PTR_AT)),
+            load64(wrapping_add(a0, LAYOUT_ARRAY_BYTES_LEN_AT)),
+        ) {
+            store64(wrapping_add(a0, LAYOUT_ARRAY_BYTES_LEN_AT), 0);
+        }
+        return r;
+    }
+    // `hash_combine(acc, h)` (`machine::hash_seed::combine`).
+    if id == 246 {
+        let seed = load64(wrapping_add(ctx, LAYOUT_CTX_HASH_SEED));
+        let m = fold_mul(a0 ^ seed ^ MIX_K, a1 ^ rotate32(seed) ^ COMBINE_K);
+        return (m >> 11) & 9007199254740991;
+    }
+    // `f32_bits(x)`, `f32_from_bits(b)`.
+    if id == 230 {
+        return coil_rt_narrow32(a0) & 4294967295;
+    }
+    if id == 231 {
+        return coil_rt_widen32(a0 & 4294967295);
+    }
+    // `ffi_take_c_string(p, release)`: the C string `p` copied, then freed.
+    if id == 232 {
+        if a0 == 0 {
+            return 0;
+        }
+        let text = c_string(ctx, a0);
+        if a1 == 0 {
+            free(a0);
+        } else {
+            let _ = coil_rt_call2(a1, a0, 0);
+        }
+        return text;
+    }
     return bail(ctx);
+}
+
+// ---------------------------------------------------------------------
+// The process's environment (`machine::env`).
+
+const ENV_INVALID_INPUT = 0;
+
+const ENV_NOT_FOUND = 1;
+
+const ENV_OTHER = 2;
+
+// A copy of string `s` as a C text (`free` it), or 0 when `s` is no string
+// or has a NUL.
+#[no_alloc]
+fn c_text(int s) -> int {
+    if s == 0 || load8(s) != KIND_STRING {
+        return 0;
+    }
+    let n = string_len(s);
+    let p = string_bytes(s);
+    let c = malloc(wrapping_add(n, 1));
+    if c == 0 {
+        out_of_memory();
+    }
+    memcpy(c, p, n);
+    store8(wrapping_add(c, n), 0);
+    if c_len(c) != n {
+        free(c);
+        return 0;
+    }
+    return c;
+}
+
+// `Err` of the unit variant `e`.
+#[no_alloc]
+fn unit_err(int ctx, int how, int e) -> int {
+    return host_enum(ctx, how, 1, unit_enum(ctx, e), 1);
+}
+
+// The current directory, a C text to `free`, or 0 (`errno` says why).
+#[no_alloc]
+fn current_dir() -> int {
+    let size = 512;
+    while true {
+        let p = malloc(size);
+        if p == 0 {
+            out_of_memory();
+        }
+        if getcwd(p, size) != 0 {
+            return p;
+        }
+        let e = errno_value();
+        free(p);
+        store32(__errno_location(), e);
+        // `ERANGE`: more room.
+        if e != 34 {
+            return 0;
+        }
+        size = wrapping_mul(size, 2);
+    }
+}
+
+// `coil_native_host_env`: `env_args` to `env_exit`.
+#[no_alloc]
+fn host_env(int ctx, int id, int how, int args, int n) -> int {
+    let a0 = 0;
+    if n > 0 {
+        a0 = load64(args);
+    }
+    if id == 57 {
+        let rt = state(ctx);
+        let o = new_array(ctx, 0, 0, WORD_POINTER);
+        let count = load64(wrapping_add(rt, RT_ARGC));
+        let argv = load64(wrapping_add(rt, RT_ARGV));
+        let i = 0;
+        while i < count {
+            let _ = push(ctx, o, c_string(ctx, wd(argv, i)));
+            i = wrapping_add(i, 1);
+        }
+        return host_enum(ctx, how, 0, o, 1);
+    }
+    if id == 61 {
+        let p = current_dir();
+        if p == 0 {
+            return unit_err(ctx, how, ENV_OTHER);
+        }
+        let s = c_string(ctx, p);
+        free(p);
+        return host_enum(ctx, how, 0, s, 1);
+    }
+    if id == 63 {
+        exit(a0);
+        return 0;
+    }
+    let name = c_text(a0);
+    if name == 0 {
+        return unit_err(ctx, how, ENV_INVALID_INPUT);
+    }
+    if id == 58 {
+        let v = getenv(name);
+        free(name);
+        if v == 0 {
+            return unit_err(ctx, how, ENV_NOT_FOUND);
+        }
+        let len = c_len(v);
+        if !is_utf8(v, len) {
+            return unit_err(ctx, how, ENV_OTHER);
+        }
+        return host_enum(ctx, how, 0, new_string(ctx, v, len), 1);
+    }
+    let r = 0;
+    let e = ENV_INVALID_INPUT;
+    if id == 59 {
+        let value = c_text(load64(wrapping_add(args, 8)));
+        if value == 0 {
+            r = -1;
+        } else {
+            r = c_int(setenv(name, value, 1));
+            free(value);
+        }
+    } else if id == 60 {
+        r = c_int(unsetenv(name));
+    } else {
+        r = c_int(chdir(name));
+        e = ENV_OTHER;
+    }
+    free(name);
+    if r != 0 {
+        return unit_err(ctx, how, e);
+    }
+    return host_enum(ctx, how, 0, 0, 1);
+}
+
+// ---------------------------------------------------------------------
+// The file system (`machine::fs`).
+
+// A `statx` record: its size and where the mode, the size and the
+// modified time are.
+const STAT_BYTES = 256;
+
+const STAT_MODE = 28;
+
+const STAT_SIZE = 40;
+
+const STAT_MODIFIED = 112;
+
+const MODE_TYPE = 61440;
+
+const MODE_DIR = 16384;
+
+const MODE_FILE = 32768;
+
+const MODE_LINK = 40960;
+
+// `struct dirent`'s name.
+const DIRENT_NAME = 19;
+
+// What `path` names, a record to `free` (itself where it is a link and
+// `follow` is not set), or 0 (`errno` says why).
+#[no_alloc]
+fn stat_of(int path, bool follow) -> int {
+    let st = calloc(1, STAT_BYTES);
+    if st == 0 {
+        out_of_memory();
+    }
+    let flags = 256;
+    if follow {
+        flags = 0;
+    }
+    if c_int(statx(-100, path, flags, 2047, st)) != 0 {
+        let e = errno_value();
+        free(st);
+        store32(__errno_location(), e);
+        return 0;
+    }
+    return st;
+}
+
+#[no_alloc]
+fn stat_mode(int st) -> int {
+    return load32(wrapping_add(st, STAT_MODE)) & 65535;
+}
+
+// The kind (`MODE_*`) of what `path` names, or -1.
+#[no_alloc]
+fn path_kind(int path, bool follow) -> int {
+    let st = stat_of(path, follow);
+    if st == 0 {
+        return -1;
+    }
+    let mode = stat_mode(st);
+    free(st);
+    return mode & MODE_TYPE;
+}
+
+// `Err` of C `errno` value `e`.
+#[no_alloc]
+fn errno_err(int ctx, int how, int e) -> int {
+    return unit_err(ctx, how, io_error_tag(e));
+}
+
+// `fs::exists` and `fs::is_*`: false where there is nothing.
+#[no_alloc]
+fn path_is(int ctx, int how, int path, int id) -> int {
+    let kind = path_kind(path, id != 28);
+    if kind < 0 {
+        let e = errno_value();
+        if e == 2 {
+            return host_enum(ctx, how, 0, 0, 1);
+        }
+        return errno_err(ctx, how, e);
+    }
+    let yes = 0;
+    if id == 25 ||
+       (id == 26 && kind == MODE_FILE) ||
+       (id == 27 && kind == MODE_DIR) ||
+       (id == 28 && kind == MODE_LINK) {
+        yes = 1;
+    }
+    return host_enum(ctx, how, 0, yes, 1);
+}
+
+// `fs::metadata`: a record of the type `common::FS_METADATA_TYPE_ID`, its
+// fields in order of name (`is_dir`, `is_file`, `is_symlink`,
+// `modified_unix`, `size`), all numbers.
+#[no_alloc]
+fn metadata(int ctx, int how, int path) -> int {
+    let st = stat_of(path, false);
+    if st == 0 {
+        return errno_err(ctx, how, errno_value());
+    }
+    let kind = stat_mode(st) & MODE_TYPE;
+    let modified = load64(wrapping_add(st, STAT_MODIFIED));
+    if modified < 0 {
+        modified = 0;
+    }
+    let size = load64(wrapping_add(st, STAT_SIZE));
+    free(st);
+    let o = alloc(ctx, ALLOC_OBJECT, 0, 5, 65532 | (341 << 32));
+    let at = store_at(o);
+    if kind == MODE_DIR {
+        store64(at, 1);
+    }
+    if kind == MODE_FILE {
+        store64(wrapping_add(at, 8), 1);
+    }
+    if kind == MODE_LINK {
+        store64(wrapping_add(at, 16), 1);
+    }
+    store64(wrapping_add(at, 24), modified);
+    store64(wrapping_add(at, 32), size);
+    return host_enum(ctx, how, 0, o, 1);
+}
+
+// Make directory `path` and those above it that are missing. 0, or
+// `errno`.
+#[no_alloc]
+fn make_dirs(int path) -> int {
+    let i = 0;
+    while true {
+        while load8(wrapping_add(path, i)) == 47 {
+            i = wrapping_add(i, 1);
+        }
+        if load8(wrapping_add(path, i)) == 0 {
+            return 0;
+        }
+        while load8(wrapping_add(path, i)) != 47 && load8(wrapping_add(path, i)) != 0 {
+            i = wrapping_add(i, 1);
+        }
+        let end = load8(wrapping_add(path, i));
+        store8(wrapping_add(path, i), 0);
+        let e = 0;
+        if c_int(mkdir(path, 511)) != 0 {
+            e = errno_value();
+            if path_kind(path, true) == MODE_DIR {
+                e = 0;
+            }
+        }
+        store8(wrapping_add(path, i), end);
+        if e != 0 {
+            return e;
+        }
+    }
+}
+
+// The path of `name` in directory `dir`, a C text to `free`.
+#[no_alloc]
+fn path_join(int dir, int name) -> int {
+    let nd = c_len(dir);
+    let nn = c_len(name);
+    let p = malloc(wrapping_add(wrapping_add(nd, nn), 2));
+    if p == 0 {
+        out_of_memory();
+    }
+    memcpy(p, dir, nd);
+    store8(wrapping_add(p, nd), 47);
+    memcpy(wrapping_add(p, wrapping_add(nd, 1)), name, wrapping_add(nn, 1));
+    return p;
+}
+
+// Whether `name` is `.` or `..`.
+#[no_alloc]
+fn dots(int name) -> bool {
+    if load8(name) != 46 {
+        return false;
+    }
+    let b = load8(wrapping_add(name, 1));
+    return b == 0 || (b == 46 && load8(wrapping_add(name, 2)) == 0);
+}
+
+// The next entry's name in the open directory `d`, or 0 at the end or on
+// an error (`errno`, which is 0 at the end).
+#[no_alloc]
+fn next_name(int d) -> int {
+    while true {
+        store32(__errno_location(), 0);
+        let entry = readdir(d);
+        if entry == 0 {
+            return 0;
+        }
+        if !dots(wrapping_add(entry, DIRENT_NAME)) {
+            return wrapping_add(entry, DIRENT_NAME);
+        }
+    }
+}
+
+// Remove `path` and, where it is a directory (not a link to one), all in
+// it. 0, or `errno`.
+#[no_alloc]
+fn remove_tree(int path) -> int {
+    let kind = path_kind(path, false);
+    if kind < 0 {
+        return errno_value();
+    }
+    if kind != MODE_DIR {
+        if c_int(unlink(path)) != 0 {
+            return errno_value();
+        }
+        return 0;
+    }
+    let d = opendir(path);
+    if d == 0 {
+        return errno_value();
+    }
+    let e = 0;
+    let name = next_name(d);
+    while name != 0 && e == 0 {
+        let inner = path_join(path, name);
+        e = remove_tree(inner);
+        free(inner);
+        // Gone already: as good as removed.
+        if e == 2 {
+            e = 0;
+        }
+        if e == 0 {
+            name = next_name(d);
+        }
+    }
+    if name == 0 {
+        e = errno_value();
+    }
+    closedir(d);
+    if e == 0 && c_int(rmdir(path)) != 0 {
+        e = errno_value();
+    }
+    return e;
+}
+
+// Copy the bytes and permissions of file `from` to file `to`. 0, or
+// `errno`.
+#[no_alloc]
+fn copy_file(int ctx, int from, int to) -> int {
+    let cloexec = open_flag(ctx, 5);
+    let a = c_int(open(from, cloexec, 0));
+    if a < 0 {
+        return errno_value();
+    }
+    let st = stat_of(from, true);
+    if st == 0 {
+        let e = errno_value();
+        close(a);
+        return e;
+    }
+    let mode = stat_mode(st);
+    free(st);
+    // Only a file is copied: `EINVAL`.
+    if mode & MODE_TYPE != MODE_FILE {
+        close(a);
+        return 22;
+    }
+    let flags = open_flag(ctx, 0) | open_flag(ctx, 2) | open_flag(ctx, 3) | cloexec;
+    let b = c_int(open(to, flags, mode & 4095));
+    if b < 0 {
+        let e = errno_value();
+        close(a);
+        return e;
+    }
+    let e = 0;
+    if path_kind(to, true) == MODE_FILE && c_int(fchmod(b, mode & 4095)) != 0 {
+        e = errno_value();
+    }
+    let buf = malloc(65536);
+    if buf == 0 {
+        out_of_memory();
+    }
+    let more = e == 0;
+    while more {
+        let n = read(a, buf, 65536);
+        if n < 0 && errno_value() != 4 {
+            e = errno_value();
+        }
+        more = n > 0 || (n < 0 && e == 0);
+        let at = 0;
+        while at < n && e == 0 {
+            let w = write(b, wrapping_add(buf, at), wrapping_sub(n, at));
+            if w >= 0 {
+                at = wrapping_add(at, w);
+            } else if errno_value() != 4 {
+                e = errno_value();
+                more = false;
+            }
+        }
+    }
+    free(buf);
+    close(a);
+    if c_int(close(b)) != 0 && e == 0 {
+        e = errno_value();
+    }
+    return e;
+}
+
+// Put the `n` strings at `at` in order of their bytes (a merge sort).
+#[no_alloc]
+fn sort_strings(int at, int n) -> int {
+    if n < 2 {
+        return 0;
+    }
+    let tmp = malloc(wrapping_mul(n, 8));
+    if tmp == 0 {
+        out_of_memory();
+    }
+    let run = 1;
+    while run < n {
+        let lo = 0;
+        while lo < n {
+            let mid = wrapping_add(lo, run);
+            if mid > n {
+                mid = n;
+            }
+            let hi = wrapping_add(mid, run);
+            if hi > n {
+                hi = n;
+            }
+            let i = lo;
+            let j = mid;
+            let k = lo;
+            while k < hi {
+                let left = i < mid;
+                if left && j < hi {
+                    left = string_order(wd(at, i), wd(at, j)) <= 0;
+                }
+                if left {
+                    wd_set(tmp, k, wd(at, i));
+                    i = wrapping_add(i, 1);
+                } else {
+                    wd_set(tmp, k, wd(at, j));
+                    j = wrapping_add(j, 1);
+                }
+                k = wrapping_add(k, 1);
+            }
+            lo = hi;
+        }
+        memcpy(at, tmp, wrapping_mul(n, 8));
+        run = wrapping_mul(run, 2);
+    }
+    free(tmp);
+    return 0;
+}
+
+// `fs::list_dir`: the names in directory `path`, in order.
+#[no_alloc]
+fn list_dir(int ctx, int how, int path) -> int {
+    let d = opendir(path);
+    if d == 0 {
+        return errno_err(ctx, how, errno_value());
+    }
+    let o = new_array(ctx, 0, 0, WORD_POINTER);
+    let name = next_name(d);
+    while name != 0 {
+        let _ = push(ctx, o, c_string(ctx, name));
+        name = next_name(d);
+    }
+    let e = errno_value();
+    closedir(d);
+    if e != 0 {
+        rc(ctx, o, 1);
+        return errno_err(ctx, how, e);
+    }
+    let _ = sort_strings(
+        load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT)),
+        load64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT)),
+    );
+    return host_enum(ctx, how, 0, o, 1);
+}
+
+// `fs::read_link` and `fs::realpath`.
+#[no_alloc]
+fn resolved(int ctx, int how, int path, int id) -> int {
+    if id == 40 {
+        let p = realpath(path, 0);
+        if p == 0 {
+            return errno_err(ctx, how, errno_value());
+        }
+        let s = c_string(ctx, p);
+        free(p);
+        return host_enum(ctx, how, 0, s, 1);
+    }
+    let size = 256;
+    while true {
+        let p = malloc(size);
+        if p == 0 {
+            out_of_memory();
+        }
+        let n = readlink(path, p, size);
+        if n < 0 {
+            let e = errno_value();
+            free(p);
+            return errno_err(ctx, how, e);
+        }
+        if n < size {
+            let s = lossy_string(ctx, p, n);
+            free(p);
+            return host_enum(ctx, how, 0, s, 1);
+        }
+        free(p);
+        size = wrapping_mul(size, 2);
+    }
+}
+
+// One of the natives on the C path `path` (`to` its second one, or 0).
+#[no_alloc]
+fn fs_run(int ctx, int id, int how, int path, int to) -> int {
+    if id <= 28 {
+        return path_is(ctx, how, path, id);
+    }
+    if id == 29 {
+        return metadata(ctx, how, path);
+    }
+    if id == 39 {
+        return list_dir(ctx, how, path);
+    }
+    if id == 37 || id == 40 {
+        return resolved(ctx, how, path, id);
+    }
+    let r = 0;
+    let e = 0;
+    if id == 30 {
+        r = c_int(mkdir(path, 511));
+    } else if id == 31 {
+        e = make_dirs(path);
+    } else if id == 32 {
+        r = c_int(unlink(path));
+    } else if id == 33 {
+        r = c_int(rmdir(path));
+    } else if id == 34 {
+        e = remove_tree(path);
+    } else if id == 35 {
+        r = c_int(rename(path, to));
+    } else if id == 36 {
+        e = copy_file(ctx, path, to);
+    } else {
+        r = c_int(symlink(path, to));
+    }
+    if r != 0 {
+        e = errno_value();
+    }
+    if e != 0 {
+        return errno_err(ctx, how, e);
+    }
+    return host_enum(ctx, how, 0, 0, 1);
+}
+
+// `coil_native_host_fs`: `fs_exists` to `fs_realpath`.
+#[no_alloc]
+fn host_fs(int ctx, int id, int how, int args, int n) -> int {
+    let path = c_text(load64(args));
+    let to = 0;
+    if n > 1 {
+        to = c_text(load64(wrapping_add(args, 8)));
+    }
+    let r = 0;
+    if path == 0 || (n > 1 && to == 0) {
+        r = unit_err(ctx, how, IO_INVALID_INPUT);
+    } else {
+        r = fs_run(ctx, id, how, path, to);
+    }
+    if path != 0 {
+        free(path);
+    }
+    if to != 0 {
+        free(to);
+    }
+    return r;
 }
 
 // ---------------------------------------------------------------------
@@ -6719,36 +7916,6 @@ fn coro_of(int ctx, int h) -> int {
     return o;
 }
 
-// Panic with message `which` (0: resumed after completion, 1: a send
-// before the first yield, 2: an invalid handle), as the runtime's resume
-// does.
-#[no_alloc]
-fn coro_refuse(int ctx, int which) -> int {
-    let t = wrapping_add(load64(wrapping_add(state(ctx), RT_NUMS)), NUM_TEXT);
-    let k = 0;
-    if which == 0 {
-        k = text_chunk(t, k, 28259018467403122);
-        k = text_chunk(t, k, 9132979324870944);
-        k = text_chunk(t, k, 32762613715529571);
-        k = text_chunk(t, k, 7237481);
-    } else if which == 1 {
-        k = text_chunk(t, k, 9135221197660515);
-        k = text_chunk(t, k, 28536863911208307);
-        k = text_chunk(t, k, 29401080067682150);
-        k = text_chunk(t, k, 32778032530202725);
-        k = text_chunk(t, k, 110416720656672);
-    } else {
-        k = text_chunk(t, k, 28259018467403122);
-        k = text_chunk(t, k, 29674038409193760);
-        k = text_chunk(t, k, 33055109560868964);
-        k = text_chunk(t, k, 27417561090910580);
-        k = text_chunk(t, k, 1701602414);
-    }
-    store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 7);
-    store64(wrapping_add(state(ctx), RT_MESSAGE), new_string(ctx, t, k));
-    return bail(ctx);
-}
-
 // A stack for a generator: the spare one, or a new mapping with its guard
 // at the low end. 0 when none can be mapped.
 #[no_alloc]
@@ -6834,15 +8001,15 @@ fn fiber_run(int ctx, int o, int f, int first) -> int {
 fn resume(int ctx, int handle, int send, int has_send) -> int {
     let o = coro_of(ctx, handle);
     if o == 0 || load32(wrapping_add(o, CORO_STATE)) == CORO_RUNNING {
-        return coro_refuse(ctx, 2);
+        return fail_msg(ctx, MSG_BAD_HANDLE);
     }
     let st = load32(wrapping_add(o, CORO_STATE));
     if st == CORO_DONE {
-        return coro_refuse(ctx, 0);
+        return fail_msg(ctx, MSG_RESUMED);
     }
     if st == CORO_NEW {
         if has_send != 0 {
-            return coro_refuse(ctx, 1);
+            return fail_msg(ctx, MSG_EARLY_SEND);
         }
         let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
         let n = load64(wrapping_add(o, CORO_COUNT));
@@ -7900,6 +9067,7 @@ fn clear_panic(int ctx) -> int {
     store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
     store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
     store64(wrapping_add(state(ctx), RT_MESSAGE), 0);
+    store64(wrapping_add(state(ctx), RT_PLACED), 0);
     let trace = load64(wrapping_add(ctx, LAYOUT_CTX_TRACE));
     if trace != 0 {
         store32(trace, 0);
@@ -8197,41 +9365,10 @@ fn sched_block(int ctx, int s, int kind, int arg) -> int {
     return load64(wrapping_add(t, T_WAKE));
 }
 
-// A panic with the text of the up to seven chunks given (`text_chunk`).
+// A panic with the runtime's text `m`.
 #[no_alloc]
-fn sched_panic(int ctx, int a, int b, int c, int d, int e, int f, int g) -> int {
-    let t = wrapping_add(load64(wrapping_add(state(ctx), RT_NUMS)), NUM_TEXT);
-    let k = text_chunk(t, 0, a);
-    k = text_chunk(t, k, b);
-    k = text_chunk(t, k, c);
-    k = text_chunk(t, k, d);
-    k = text_chunk(t, k, e);
-    k = text_chunk(t, k, f);
-    k = text_chunk(t, k, g);
-    store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 7);
-    store64(wrapping_add(state(ctx), RT_MESSAGE), new_string(ctx, t, k));
-    return bail(ctx);
-}
-
-// "cannot wait for a task inside a native callback"
-#[no_alloc]
-fn sched_cannot_wait(int ctx) -> int {
-    return sched_panic(
-        ctx,
-        9135221197660515,
-        31356011992932727,
-        32476773709062258,
-        28263442165604459,
-        32758222915969125,
-        30506375857927785,
-        461228827244,
-    );
-}
-
-// "task scope is not open"
-#[no_alloc]
-fn scope_not_open(int ctx) -> int {
-    return sched_panic(ctx, 27992605773226356, 9134094607020143, 28552595235958638, 110, 0, 0, 0);
+fn fail_msg(int ctx, int m) -> int {
+    return fail_string(ctx, msg_string(ctx, m));
 }
 
 // A new scheduler, with the root task running.
@@ -8258,41 +9395,14 @@ fn sched_new(int ctx) -> int {
 fn task_spawn(int ctx, int s, int scope, int g) -> int {
     let o = coro_of(ctx, g);
     if o == 0 {
-        return sched_panic(
-            ctx,
-            31651780470464884,
-            31364807113209697,
-            32210618880696436,
-            111524890047855,
-            0,
-            0,
-            0,
-        );
+        return fail_msg(ctx, MSG_NOT_A_COROUTINE);
     }
     if s == 0 {
-        return sched_panic(
-            ctx,
-            31279381236248691,
-            9118681195050101,
-            9125342555152481,
-            435678045043,
-            0,
-            0,
-            0,
-        );
+        return fail_msg(ctx, MSG_SPAWN_OUTSIDE);
     }
     let sc = sched_entry(s, S_SCOPES, scope);
     if sc == 0 || load64(wrapping_add(sc, SC_CLOSED)) != 0 {
-        return sched_panic(
-            ctx,
-            31279381236248691,
-            32476773709062254,
-            28552596359946347,
-            29309081800438816,
-            28539397953581921,
-            100,
-            0,
-        );
+        return fail_msg(ctx, MSG_SCOPE_ENDED);
     }
     let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
     if e == 0 ||
@@ -8331,23 +9441,14 @@ fn task_spawn(int ctx, int s, int scope, int g) -> int {
 #[no_alloc]
 fn task_scope_close(int ctx, int s, int id) -> int {
     if s == 0 {
-        return scope_not_open(ctx);
+        return fail_msg(ctx, MSG_SCOPE_NOT_OPEN);
     }
     let sc = sched_entry(s, S_SCOPES, id);
     if sc == 0 {
-        return scope_not_open(ctx);
+        return fail_msg(ctx, MSG_SCOPE_NOT_OPEN);
     }
     if load64(wrapping_add(sc, SC_OWNER)) != load64(wrapping_add(sched_current(s), T_ID)) {
-        return sched_panic(
-            ctx,
-            9125342555152481,
-            30716392511595379,
-            28268878286320501,
-            28543820617378080,
-            32686743167792160,
-            28552595235955048,
-            127994863838574,
-        );
+        return fail_msg(ctx, MSG_SCOPE_OWNER);
     }
     store64(wrapping_add(sc, SC_CLOSED), 1);
     if load64(wrapping_add(sc, SC_UNFINISHED)) == 0 {
@@ -8360,7 +9461,7 @@ fn task_scope_close(int ctx, int s, int id) -> int {
         return ST_OK;
     }
     if load64(wrapping_add(s, S_LIVE)) == 0 {
-        return sched_cannot_wait(ctx);
+        return fail_msg(ctx, MSG_CANNOT_WAIT);
     }
     return sched_block(ctx, s, TB_SCOPE, id);
 }
@@ -8380,24 +9481,41 @@ fn task_join(int ctx, int s, int id) -> int {
         return status_of(st);
     }
     if t == sched_current(s) {
-        return sched_panic(
-            ctx,
-            9125342555152481,
-            9135221197660515,
-            32766685310709610,
-            1718379891,
-            0,
-            0,
-            0,
-        );
+        return fail_msg(ctx, MSG_JOIN_ITSELF);
     }
     if load64(wrapping_add(s, S_LIVE)) == 0 {
-        return sched_cannot_wait(ctx);
+        return fail_msg(ctx, MSG_CANNOT_WAIT);
     }
     return sched_block(ctx, s, TB_JOIN, id);
 }
 
 // The scheduler natives (`HostOp::Task`, ids 144 to 158).
+#[no_alloc]
+fn host_task(int ctx, int id, int how, int args, int n) -> int {
+    let a0 = 0;
+    let a1 = 0;
+    if n > 0 {
+        a0 = load64(args);
+    }
+    if n > 1 {
+        a1 = load64(wrapping_add(args, 8));
+    }
+    // `clock_sleep_ms(ms)`: inside a scope it suspends the task, as
+    // `task::sleep` does.
+    if id == 123 {
+        return task_native(ctx, 150, a0, 0);
+    }
+    // `coro_close(g)`: a loop left generator `g` early.
+    if id == 189 {
+        let o = coro_of(ctx, a0);
+        if o != 0 {
+            let _ = coro_close(ctx, o);
+        }
+        return 0;
+    }
+    return task_native(ctx, id, a0, a1);
+}
+
 #[no_alloc]
 fn task_native(int ctx, int id, int a0, int a1) -> int {
     let s = sched(ctx);
