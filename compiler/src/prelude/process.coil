@@ -20,7 +20,7 @@ enum Stdio {
 /// Why a process call failed.
 #[derive(Show, Eq)]
 enum ProcessError {
-    /// The program could not be started: `IoError::NotFound` when there is
+    /// The program could not be started: `io::IoError::NotFound` when there is
     /// no such program, `PermissionDenied` when it is not executable,
     /// `InvalidInput` for a NUL byte in the program, an argument or the
     /// environment.

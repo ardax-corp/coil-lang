@@ -218,7 +218,7 @@ fn atomic_add(Mutex<int> cell, int delta) -> int {}
 /// ```
 fn atomic_swap(Mutex<int> cell, int value) -> int {}
 
-/// Stores `new` in the atomic `cell` if it holds `expected`; returns the value it held. Low-level: use `thread::Atomic::compare_and_swap`.
+/// Stores `new` in the atomic `cell` if it holds `expected`; returns the value it held. For the high-level API, use `thread::Atomic::compare_exchange`.
 ///
 /// # Examples
 ///
