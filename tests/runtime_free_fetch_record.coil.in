@@ -1,0 +1,9 @@
+use fetch::fetch_opts;
+use env::exit;
+use io::{stdout,write};
+use string::to_bytes;
+fn main(){
+    let f = fetch_opts("range");
+    if f.jobs == 4 {let _=write(stdout(),to_bytes(f.label));exit(0);}
+    exit(1);
+}

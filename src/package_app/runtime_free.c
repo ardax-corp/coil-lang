@@ -322,24 +322,48 @@ int64_t rf_wait_output(int64_t stream) {
     do { rc=poll(&p,1,-1); } while (rc<0 && errno==EINTR);
     return rc<0 || !(p.revents & POLLOUT);
 }
+#if defined(RF_FILES) || defined(RF_DIRECTORY)
+// Valid userspace addresses are positive on GNU Linux x64. On failure
+// return ~tag so even the first IoError is distinct from end of stream.
+static int64_t rf_io_error(int code) {
+    switch (code) {
+    case EAGAIN: return ~RF_IO_WouldBlock;
+    case ENOENT: return ~RF_IO_NotFound;
+    case EACCES: case EPERM: return ~RF_IO_PermissionDenied;
+    case EINVAL: return ~RF_IO_InvalidInput;
+    case ENOTDIR: return ~RF_IO_NotADirectory;
+    case EEXIST: return ~RF_IO_AlreadyExists;
+    case ETIMEDOUT: return ~RF_IO_TimedOut;
+    case EMFILE: case ENFILE: return ~RF_IO_TooManyOpenFiles;
+    default: return ~RF_IO_Other;
+    }
+}
+#endif
 #ifdef RF_FILES
 // A successful descriptor is encoded as an even word. Only a checked
 // ownership edge may use it. The stdlib retains the write and wait loop.
 // The verifier admits no nested opens. Keep the active descriptor
 // reachable during a controlled exit from a growing byte view.
 static int active_file = -1;
-int64_t rf_file_open(int64_t path, int64_t append) {
-    if (active_file >= 0) abort();
+static int rf_open_fd(int64_t path, int64_t append) {
     int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC);
     if (append == 2) flags = O_RDONLY | O_CLOEXEC;
     int fd;
     do { fd = open((const char *)(intptr_t)path, flags, 0666); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return 1;
+    if (fd < 0) return -1;
     int current = fcntl(fd, F_GETFL);
     if (current < 0 || fcntl(fd, F_SETFL, current | O_NONBLOCK) < 0) {
+        int error = errno;
         close(fd);
-        return 1;
+        errno = error;
+        return -1;
     }
+    return fd;
+}
+int64_t rf_file_open(int64_t path, int64_t append) {
+    if (active_file >= 0) abort();
+    int fd = rf_open_fd(path, append);
+    if (fd < 0) return 1;
     active_file = fd;
     return (int64_t)fd * 2;
 }
@@ -355,6 +379,29 @@ int64_t rf_file_read(int64_t stream, int64_t ptr, int64_t n) {
     do { rc = read(stream / 2, (void *)(intptr_t)ptr, (size_t)n); } while (rc < 0 && errno == EINTR);
     if (rc >= 0) return rc;
     return errno == EAGAIN || errno == EWOULDBLOCK ? -1 : -2;
+}
+// A reader owns a frame-local guard until its checked close edge.
+typedef struct Reader { struct Reader *prev; int64_t stream; } Reader;
+static Reader *readers;
+int64_t rf_reader_open(int64_t path, int64_t slot) {
+    int fd = rf_open_fd(path, 2);
+    if (fd < 0) return rf_io_error(errno);
+    Reader *guard = (Reader *)(intptr_t)slot;
+    guard->prev = readers;
+    guard->stream = (int64_t)fd * 2;
+    readers = guard;
+    return guard->stream;
+}
+int64_t rf_reader_read(int64_t stream, int64_t ptr, int64_t n) {
+    if (!readers || readers->stream != stream) abort();
+    int64_t count = rf_file_read(stream, ptr, n);
+    return count < 0 ? rf_io_error(errno) : count;
+}
+int64_t rf_reader_close(int64_t stream) {
+    if (!readers || readers->stream != stream) abort();
+    readers = readers->prev;
+    close((int)(stream / 2));
+    return 0;
 }
 int64_t rf_wait_read(int64_t stream) {
     struct pollfd p = {(int)(stream / 2),POLLIN,0};
@@ -501,6 +548,7 @@ int64_t rf_exit(int64_t code) {
     }
 #endif
 #ifdef RF_FILES
+    while (readers) rf_reader_close(readers->stream);
     if (active_file >= 0) rf_file_close(2LL * active_file);
 #endif
     while (watched) rf_unwatch(watched->text);
@@ -522,6 +570,10 @@ int64_t rf_exit(int64_t code) {
 #include <io.h>
 #endif
 #ifdef RF_FLOAT_TEXT
+int64_t rf_i64_text(int64_t storage, int64_t bits) {
+    int n = snprintf((char *)(intptr_t)storage, 32, "%lld", (long long)bits);
+    return n > 0 && n < 32 ? storage : rf_exit(1);
+}
 // Binary64 conversion at the libc boundary. Keep storage owned by the
 // caller. The C numeric locale is unchanged by the argv adapter.
 int64_t rf_f64_text(int64_t storage, int64_t bits) {
@@ -875,25 +927,10 @@ int64_t rf_copy_cstr(int64_t ptr) {
 }
 #ifdef RF_DIRECTORY
 // Strict single-threaded calls never yield or reenter while a DIR is open.
-// Valid userspace addresses are positive on GNU Linux x64. On failure
-// return ~tag so even the first IoError is distinct from end of stream.
-static int64_t dir_error(int code) {
-    switch (code) {
-    case EAGAIN: return ~RF_IO_WouldBlock;
-    case ENOENT: return ~RF_IO_NotFound;
-    case EACCES: case EPERM: return ~RF_IO_PermissionDenied;
-    case EINVAL: return ~RF_IO_InvalidInput;
-    case ENOTDIR: return ~RF_IO_NotADirectory;
-    case EEXIST: return ~RF_IO_AlreadyExists;
-    case ETIMEDOUT: return ~RF_IO_TimedOut;
-    case EMFILE: case ENFILE: return ~RF_IO_TooManyOpenFiles;
-    default: return ~RF_IO_Other;
-    }
-}
 int64_t rf_dir_open(int64_t path) {
     if (active_dir) abort();
     active_dir = opendir((const char *)(intptr_t)path);
-    return active_dir ? (intptr_t)active_dir : dir_error(errno);
+    return active_dir ? (intptr_t)active_dir : rf_io_error(errno);
 }
 int64_t rf_dir_next(int64_t cursor) {
     if (!active_dir || (intptr_t)active_dir != cursor) abort();
@@ -901,7 +938,7 @@ int64_t rf_dir_next(int64_t cursor) {
         errno = 0;
         struct dirent *entry = readdir(active_dir);
         if (!entry) {
-            int64_t failed = errno ? dir_error(errno) : 0;
+            int64_t failed = errno ? rf_io_error(errno) : 0;
             closedir(active_dir);
             active_dir = NULL;
             return failed;

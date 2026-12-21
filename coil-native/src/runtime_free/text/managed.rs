@@ -6,6 +6,7 @@ use super::*;
 
 #[derive(Clone, Copy)]
 pub(super) enum Field {
+    Text,
     Input(usize),
     Bound(usize, Kind),
     Literal(u32),
@@ -241,7 +242,7 @@ pub(super) fn construct(
     ];
     for field in fields {
         let input = match *field {
-            Field::Nested(_) | Field::Number(_) => return None,
+            Field::Text | Field::Nested(_) | Field::Number(_) => return None,
             Field::Scalar(n) => {
                 words.push(constant(types, out, n));
                 continue;
@@ -640,4 +641,182 @@ pub(super) fn image_plan(
         plan.extend([i64::from(*offset), width, i64::from(n)]);
     }
     Some(plan)
+}
+
+// A flat, fully initialized record can be published into the caller's
+// addressable frame. Each managed field has an independent caller watch.
+// Refuse foreign layouts, destructors and incomplete or overlapping stores.
+pub(super) struct Returned {
+    pub value: ValueId,
+    pub fields: Vec<Field>,
+    pub sources: Vec<ValueId>,
+}
+
+impl Returned {
+    pub fn inspect(
+        alloc: &MirInst,
+        rest: &[MirInst],
+        uses: &[usize],
+        types: &[MirTy],
+        registry: &Registry,
+    ) -> Option<Self> {
+        let Alloc {
+            dest: raw,
+            kind: MirAllocKind::Object { type_id, nfields },
+            elems,
+            kinds,
+        } = alloc
+        else {
+            return None;
+        };
+        let [
+            GcBarrier {
+                dest: value,
+                object,
+                kind: MirGcKind::Safepoint,
+            },
+            stores @ ..,
+        ] = rest
+        else {
+            return None;
+        };
+        if !elems.is_empty()
+            || registry.has_drop(*type_id)
+            || common::is_record_type_id(*type_id)
+            || object != raw
+            || uses[raw.index()] != 1
+            || uses[value.index()] != *nfields as usize + 1
+            || *nfields as usize > common::PACKED_KIND_WORDS
+        {
+            return None;
+        }
+        let mut fields = Vec::new();
+        let mut sources = Vec::new();
+        let mut stores = stores.iter().peekable();
+        for slot in 0..*nfields as usize {
+            let mut keep = None;
+            if let Some(
+                inst @ HostInvoke {
+                    dest,
+                    args,
+                    dest_hi: None,
+                    ..
+                },
+            ) = stores.peek().copied()
+                && host(inst, "string_keep")
+                && uses[dest.index()] == 1
+                && args.len() == 1
+            {
+                keep = Some((*dest, args[0]));
+                stores.next();
+            }
+            let inst = stores.next()?;
+            let HeapFieldStore {
+                dest,
+                object,
+                index,
+                scalar,
+                value: src,
+                owned: None,
+            } = inst
+            else {
+                return None;
+            };
+            if uses[dest.index()] != 0 || object != value || *index as usize != slot {
+                return None;
+            }
+            // A single-use keep immediately before the store transfers its
+            // source. publish moves a pending owner or copies a borrowed one.
+            let src = match keep {
+                Some((id, ref input)) if !scalar && id == *src => input,
+                None => src,
+                _ => return None,
+            };
+            let field = match (*scalar, types[src.index()]) {
+                (true, ty @ (MirTy::I64 | MirTy::Bool)) => Field::Number(ty),
+                (false, MirTy::HeapRef) => Field::Text,
+                _ => return None,
+            };
+            fields.push(field);
+            sources.push(*src);
+        }
+        if stores.next().is_some()
+            || !fields.iter().any(|f| matches!(f, Field::Text))
+            || *kinds
+                != common::pack_word_kinds(fields.iter().map(|f| {
+                    if matches!(f, Field::Text) {
+                        common::WORD_POINTER
+                    } else {
+                        common::WORD_SCALAR
+                    }
+                }))
+        {
+            return None;
+        }
+        Some(Self {
+            value: *value,
+            fields,
+            sources,
+        })
+    }
+
+    pub fn publish(
+        &self,
+        types: &mut Vec<MirTy>,
+        out: &mut Vec<MirInst>,
+        borrowed: &BTreeSet<ValueId>,
+        owned: &mut BTreeSet<ValueId>,
+    ) -> Option<Vec<ValueId>> {
+        let frame = fresh(types);
+        let mut slots = vec![frame];
+        // Arm all pending moves before the first fallible borrowed copy.
+        for (&src, field) in self.sources.iter().zip(&self.fields).rev() {
+            if matches!(field, Field::Text) && owned.contains(&src) {
+                watch(types, out, src);
+            }
+        }
+        for (index, (&src, field)) in self.sources.iter().zip(&self.fields).enumerate() {
+            let mut word = src;
+            if matches!(field, Field::Text) {
+                let owner = fresh(types);
+                slots.push(owner);
+                if owned.remove(&src) {
+                    out.push(direct(fresh(types), "rf_disarm", &[src]));
+                } else if borrowed.contains(&src) {
+                    word = fresh(types);
+                    clone_text(types, out, src, word);
+                } else {
+                    return None;
+                }
+                out.push(direct(
+                    fresh(types),
+                    "coil_bootstrap_rf_replace",
+                    &[owner, word],
+                ));
+            }
+            let at = constant(types, out, index as i64);
+            out.push(direct(fresh(types), "rf_set_lane", &[frame, at, word]));
+        }
+        if !owned.is_empty() {
+            return None;
+        }
+        out.push(cleanup::copy(self.value, frame));
+        Some(slots)
+    }
+}
+
+pub(super) fn destination(
+    fields: &[Field],
+    types: &mut Vec<MirTy>,
+    out: &mut Vec<MirInst>,
+    views: &mut Views,
+) -> Vec<ValueId> {
+    let zero = constant(types, out, 0);
+    let mut args = vec![snapshot::frame(types, out, vec![zero; fields.len()])];
+    for f in fields {
+        if matches!(f, Field::Text) {
+            args.push(views.watch_slot(types));
+        }
+    }
+    args
 }

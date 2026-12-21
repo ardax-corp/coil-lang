@@ -599,9 +599,9 @@ pub fn object(
     crate::stack_probes(&mut flags)?;
     crate::wide_returns(&mut flags)?;
     let mut module = bootstrap_native::configured_module(target, flags);
-    if main.cleanup.is_some() {
+    let Some(deferred) = cleanup::normal_edges(&mut main) else {
         return Err("unsupported cleanup pad".into());
-    }
+    };
     if !startup.channels.is_empty() && text::spawns(&main) {
         return Err("shared channels require scheduler-aware waits".into());
     }
@@ -653,6 +653,9 @@ pub fn object(
     let workers = specialize(&mut main, bodies, imports, text, false).ok_or(
         "expected direct spawn matches and exactly one join per successful handle on every path",
     )?;
+    if deferred && !cleanup::ordinary(&main, &pool.ordinary) {
+        return Err("unsupported unwinding defer".into());
+    }
     if pool.owns && !cleanup::no_unwind(&main, &pool.fallible) {
         return Err("unsupported potentially unwinding operation in owning frame".into());
     }

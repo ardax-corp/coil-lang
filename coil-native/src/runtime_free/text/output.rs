@@ -15,8 +15,9 @@ fn uses(f: &MirFunc, v: ValueId) -> usize {
         .count()
 }
 
-pub(super) fn resolve(f: &mut MirFunc) -> Option<BTreeMap<ValueId, Kind>> {
+pub(super) fn resolve(f: &mut MirFunc, bodies: &[NativeBody]) -> Option<BTreeMap<ValueId, Kind>> {
     let mut calls = BTreeMap::new();
+    let mut changed = false;
     for n in 0..f.blocks.len() {
         let b = &f.blocks[n];
         let [
@@ -86,21 +87,38 @@ pub(super) fn resolve(f: &mut MirFunc) -> Option<BTreeMap<ValueId, Kind>> {
                 args: edges,
                 ..
             },
-            Const {
-                dest: tag,
-                c: MirConst::I64(abi),
-            },
-            Call {
-                dest,
-                dest_hi,
-                args,
-                ..
-            },
-            ..,
+            tail @ ..,
         ] = merge.insts.as_slice()
         else {
             return None;
         };
+        // A closed unary method may already have a direct call target.
+        // Erase only the redundant dictionary operand when the selected
+        // method and the native body agree on the complete unary ABI.
+        let direct = matches!((methods, tail),
+        (
+            [CodePtr { target, .. }],
+            [
+                Call {
+                    target: callee,
+                    dest_hi: None,
+                    dest_more,
+                    args,
+                    ..
+                },
+                ..,
+            ],
+        ) if callee == target
+            && dest_more.is_empty()
+            && args.len() == 2
+            && args[1] == *dict
+            && args[0] != *dict
+            && bodies.iter().any(|b| {
+                b.entry == Some(*target)
+                    && b.mir.params.len() == 1
+                    && b.mir.ret_hi_ty.is_none()
+                    && b.mir.ret_more_tys.is_empty()
+            }));
         if prior != lhs
             || rhs != zero
             || *test != cond
@@ -109,7 +127,6 @@ pub(super) fn resolve(f: &mut MirFunc) -> Option<BTreeMap<ValueId, Kind>> {
             || object != obj
             || elems.len() != methods.len() + 1
             || elems.last() != Some(key)
-            || uses(f, *tag) != 1
             || !methods
                 .iter()
                 .zip(elems)
@@ -122,8 +139,6 @@ pub(super) fn resolve(f: &mut MirFunc) -> Option<BTreeMap<ValueId, Kind>> {
             || edges.len() != 2
             || !edges.contains(&(taken, *table))
             || !edges.contains(&(not_taken, *prior))
-            || args.get(2..)? != [*dict, *tag]
-            || args[..2].contains(dict)
             || uses(f, *prior) != 2
             || uses(f, *dict) != 1
             || uses(f, *sink) != 0
@@ -139,27 +154,57 @@ pub(super) fn resolve(f: &mut MirFunc) -> Option<BTreeMap<ValueId, Kind>> {
         {
             return None;
         }
-        let kind = match (methods, dest_hi) {
-            (
-                [
-                    _,
-                    CodePtr { target: wait, .. },
-                    CodePtr { target: write, .. },
-                    _,
-                ],
-                Some(_),
-            ) => Kind::Output(*abi, *wait, *write),
-            ([CodePtr { target, .. }, ..], None) => Kind::Method(*abi, *target),
-            _ => return None,
-        };
-        calls.insert(*dest, kind);
         let keep = prefix.len();
-        let m = &mut f.blocks[join.index()];
-        m.insts.drain(..2);
-        let Call { args, .. } = &mut m.insts[0] else {
-            return None;
-        };
-        args.truncate(2);
+        if direct {
+            let m = &mut f.blocks[join.index()];
+            m.insts.remove(0);
+            let Call { args, .. } = &mut m.insts[0] else {
+                return None;
+            };
+            args.truncate(1);
+        } else {
+            let [
+                Const {
+                    dest: tag,
+                    c: MirConst::I64(abi),
+                },
+                Call {
+                    dest,
+                    dest_hi,
+                    args,
+                    ..
+                },
+                ..,
+            ] = tail
+            else {
+                return None;
+            };
+            if uses(f, *tag) != 1 || args.get(2..)? != [*dict, *tag] || args[..2].contains(dict) {
+                return None;
+            }
+            let kind = match (methods, dest_hi) {
+                (
+                    [
+                        _,
+                        CodePtr { target: wait, .. },
+                        CodePtr { target: write, .. },
+                        _,
+                    ],
+                    Some(_),
+                ) => Kind::Output(*abi, *wait, *write),
+                ([CodePtr { target, .. }, ..], None) => Kind::Method(*abi, *target),
+                _ => return None,
+            };
+            calls.insert(*dest, kind);
+
+            let m = &mut f.blocks[join.index()];
+            m.insts.drain(..2);
+            let Call { args, .. } = &mut m.insts[0] else {
+                return None;
+            };
+            args.truncate(2);
+        }
+        changed = true;
         f.blocks[n].insts.truncate(keep);
         // Both cache paths now yield the same statically selected methods.
         f.blocks[taken.index()].insts.clear();
@@ -168,7 +213,7 @@ pub(super) fn resolve(f: &mut MirFunc) -> Option<BTreeMap<ValueId, Kind>> {
             c: MirConst::Bool(false),
         });
     }
-    if !calls.is_empty() {
+    if changed {
         native_mir::sccp(f);
         f.verify().ok()?;
         f.verify_dominance().ok()?;

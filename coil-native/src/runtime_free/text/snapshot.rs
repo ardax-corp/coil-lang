@@ -49,7 +49,7 @@ pub(super) fn hint(f: &MirFunc, bodies: &[NativeBody]) -> Option<u32> {
     })
 }
 
-fn frame(types: &mut Vec<MirTy>, out: &mut Vec<MirInst>, fields: Vec<ValueId>) -> ValueId {
+pub(super) fn frame(types: &mut Vec<MirTy>, out: &mut Vec<MirInst>, fields: Vec<ValueId>) -> ValueId {
     let mut args = vec![
         constant(types, out, fields.len() as i64),
         constant(types, out, 1),

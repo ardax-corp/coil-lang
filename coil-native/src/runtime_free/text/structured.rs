@@ -56,6 +56,28 @@ impl Shape {
         matches!(i, Alloc {kind:MirAllocKind::Enum{tag},..} if *tag!=common::PRODUCT_TAG)
             && Self::allocated(i).is_some()
     }
+    // A split integer Result may have a tagged error carrying one text.
+    // Fieldless siblings have the same ABI with an absent owner lane.
+    fn message(i: &MirInst, empty: bool) -> Option<Self> {
+        let Alloc {
+            kind: MirAllocKind::Enum { tag },
+            elems,
+            kinds,
+            ..
+        } = i
+        else {
+            return None;
+        };
+        (*tag != common::PRODUCT_TAG
+            && ((elems.len() == 1 && *kinds == common::WORD_POINTER as u32)
+                || (empty && elems.is_empty() && *kinds == 0)))
+            .then_some(Self {
+                form: Form::Raw,
+                width: 2,
+                texts: 2,
+                variant: true,
+            })
+    }
     fn allocated(i: &MirInst) -> Option<Self> {
         let Alloc {
             kind, elems, kinds, ..
@@ -199,6 +221,11 @@ pub(super) fn hint(f: &MirFunc, bodies: &[NativeBody], depth: usize) -> Option<S
                         && !elems.iter().all(|v| matches!(f.def_of(*v), Some((_, keep)) if host(keep, "string_keep")))
                     {
                         break;
+                    }
+                    if form == Form::Integer
+                        && let Some(s) = Shape::message(i, false)
+                    {
+                        return Some(s.mode(form));
                     }
                     if let Some(s) = Shape::allocated(i) {
                         if form == Form::Text
@@ -373,7 +400,7 @@ impl State {
         uses: &[usize],
         registry: &Registry,
     ) -> Option<usize> {
-        let shape = Shape::allocated(i)?;
+        let shape = Shape::allocated(i).or_else(|| Shape::message(i, true))?;
         let Alloc {
             dest: raw,
             kind,
@@ -409,7 +436,14 @@ impl State {
                 fields.extend_from_slice(elems);
             }
             MirAllocKind::Enum { tag } => {
-                if elems.iter().any(|v| types[v.index()] != MirTy::I64) {
+                if elems.iter().any(|v| {
+                    types[v.index()]
+                        != if shape.text(1) {
+                            MirTy::HeapRef
+                        } else {
+                            MirTy::I64
+                        }
+                }) {
                     return None;
                 }
                 fields.push(constant(types, out, i64::from(*tag)));
@@ -780,7 +814,7 @@ impl State {
         let [
             Const {
                 dest: z,
-                c: MirConst::I64(0),
+                c: MirConst::I64(tag @ (0 | 1)),
             },
             Cmp {
                 dest: test,
@@ -800,6 +834,11 @@ impl State {
         } = term
         else {
             return None;
+        };
+        let (taken, not_taken) = if *tag == 1 {
+            (not_taken, taken)
+        } else {
+            (taken, not_taken)
         };
         if Some(*lhs) != self.values.get(&id)?.status
             || z != rhs
@@ -1030,6 +1069,7 @@ impl State {
         term: &mut Terminator,
         types: &mut Vec<MirTy>,
         out: &mut Vec<MirInst>,
+        texts: &mut Vec<ValueId>,
     ) -> Option<()> {
         let Terminator::JumpIfMatch {
             scrutinee,
@@ -1051,9 +1091,18 @@ impl State {
         }
         for (j, (i, &v)) in body.iter().zip(payloads.iter()).enumerate() {
             if !matches!(i,MatchPayload{dest,scrutinee:s,index} if *dest==v && s==scrutinee && *index as usize==j)
-                || types[v.index()] != MirTy::I64
+                || types[v.index()]
+                    != if p.shape.text(j + 1) {
+                        MirTy::HeapRef
+                    } else {
+                        MirTy::I64
+                    }
             {
                 return None;
+            }
+            if p.shape.text(j + 1) {
+                p.slots.get(&(j + 1))?;
+                texts.push(v);
             }
             self.consume(*scrutinee)?;
             out.push(cleanup::copy(v, p.fields[j + 1]));
@@ -1330,6 +1379,16 @@ impl State {
             if p.shape.mode(shape.form) != shape || (p.status.is_some() && p.shape != shape) {
                 return None;
             }
+            if shape.variant && shape.text(1) && p.fields.len() == 1 {
+                if !owned.is_empty() {
+                    return None;
+                }
+                words.extend([p.fields[0], constant(types, out, 0)]);
+                *v = words[0];
+                *hi = Some(words[1]);
+                *more = words[2..].to_vec();
+                return Some(());
+            }
             // Stage all owned inputs before the first fallible copy. Do not
             // move any watched owner out until every lane is initialized.
             let mut slots = p.slots;
@@ -1393,7 +1452,9 @@ impl Shape {
         f.set_wide_result(&types);
     }
     pub(super) fn matching(self, i: &MirInst) -> bool {
-        Self::allocated(i).is_some_and(|s| s.mode(self.form) == self)
+        Self::allocated(i)
+            .or_else(|| Self::message(i, true))
+            .is_some_and(|s| s.mode(self.form) == self)
     }
 }
 

@@ -321,6 +321,8 @@ pub(super) fn no_unwind(f: &MirFunc, fallible: &BTreeSet<u32>) -> bool {
                     sig.symbol.as_str(),
                     "rf_literal"
                         | "rf_equal"
+                        | "rf_get_word"
+                        | "rf_set_word"
                         | "rf_compare"
                         | "coil_bootstrap_rf_output"
                         | "coil_bootstrap_rf_drop"
@@ -338,4 +340,93 @@ pub(super) fn no_unwind(f: &MirFunc, fallible: &BTreeSet<u32>) -> bool {
         } => false,
         _ => true,
     })
+}
+
+// For a non-unwinding body the ordinary MIR already runs each defer on
+// all normal exits. Only the exceptional pad needs its armed bits.
+pub(super) fn normal_edges(f: &mut MirFunc) -> Option<bool> {
+    if f.cleanup.is_none() {
+        return Some(false);
+    }
+    let mut has_flags = false;
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        match i {
+            HomeStore { value, .. } if f.types[value.index()] == MirTy::Bool => {
+                has_flags = true;
+            }
+            HomeStore { .. } | HomeLoad { .. } | ExternCall { .. } | Panic { .. } => return None,
+            _ => (),
+        }
+    }
+    if !has_flags {
+        return None;
+    }
+    for b in &mut f.blocks {
+        b.insts.retain(|i| !matches!(i, HomeStore { .. }));
+    }
+    f.cleanup = None;
+    f.verify().ok()?;
+    Some(true)
+}
+
+// A positive proof for normal-only defer. This is separate from the
+// destructor check: unknown foreign calls and recursion are not eligible.
+// Fatal allocator failure aborts the program, it never unwinds a Coil pad.
+pub(super) fn ordinary(f: &MirFunc, verified: &BTreeSet<u32>) -> bool {
+    for block in &f.blocks {
+        if !matches!(
+            block.term,
+            Some(Terminator::Br { .. } | Terminator::Jump { .. } | Terminator::Return { .. })
+        ) {
+            return false;
+        }
+        for inst in &block.insts {
+            let safe = match inst {
+                Const { .. }
+                | Cmp { .. }
+                | Phi { .. }
+                | KeepAlive { .. }
+                | Unary {
+                    op: MirUnaryOp::Not,
+                    ..
+                }
+                | Bin {
+                    op: MirBinOp::BitAnd | MirBinOp::BitOr,
+                    ..
+                } => true,
+                Call { target, .. } => verified.contains(&target.0),
+                // write_from returns at most length-offset (or a small negative status).
+                Bin {
+                    op: MirBinOp::Add,
+                    lhs,
+                    rhs,
+                    ..
+                } => matches!(f.def_of(*rhs),
+                    Some((_,ExternCall{sig,args,..})) if sig.symbol=="rf_write_from" && args.last()==Some(lhs)),
+                ExternCall { sig, .. } => matches!(
+                    sig.symbol.as_str(),
+                    "rf_literal"
+                        | "strlen"
+                        | "rf_record"
+                        | "rf_open_view"
+                        | "rf_close_view"
+                        | "rf_copy_view"
+                        | "rf_publish"
+                        | "rf_items"
+                        | "rf_view_length"
+                        | "rf_wait_output"
+                        | "rf_write_from"
+                        | "rf_write_failed"
+                        | "coil_bootstrap_rf_append"
+                        | "coil_bootstrap_rf_output"
+                        | "coil_bootstrap_rf_drop"
+                ),
+                _ => false,
+            };
+            if !safe {
+                return false;
+            }
+        }
+    }
+    true
 }

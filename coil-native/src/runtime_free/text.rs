@@ -20,6 +20,7 @@ mod read;
 mod result;
 mod snapshot;
 mod structured;
+mod stream;
 use MirInst::*;
 use cranelift_object::ObjectModule;
 use std::string::String as Text;
@@ -57,6 +58,7 @@ pub(super) enum Kind {
     TextProduct(product::Layout),
     PairRows,
     RecordIdentity(usize),
+    ReturnedRecord(u32),
     ErrorOnly,
     Rows,
     IndependentRows,
@@ -102,6 +104,7 @@ pub(super) struct Pool<'a> {
     pub mkdir: bool,
     pub files: bool,
     pub fallible: BTreeSet<u32>,
+    pub ordinary: BTreeSet<u32>,
     pub strings: &'a [Text],
     pub values: Vec<Text>,
 
@@ -234,6 +237,7 @@ impl<'a> Pool<'a> {
             mkdir: false,
             files: false,
             fallible: BTreeSet::new(),
+            ordinary:BTreeSet::new(),
             strings,
 
             imports,
@@ -346,6 +350,7 @@ impl<'a> Pool<'a> {
             self.folded.insert(target.0, facts);
         }
         self.startup.registry.receiver(target, &mut f)?;
+        let deferred=cleanup::normal_edges(&mut f)?;
         let outer = std::mem::take(&mut self.owns);
         let table=if self.startup.vulkan_loader && params==[Kind::Word] && f.ret_ty==Some(MirTy::HeapRef) && f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i,ExternCall{sig,..} if sig.ret==common::tag::PTR))) {
             let mut probe=f.clone();
@@ -376,7 +381,7 @@ impl<'a> Pool<'a> {
             read::lower(&mut f, bodies, &mut self.failure)?;
             Kind::ByteResult
         } else if matches!(params.first(), Some(Kind::Writer))
-            || ((params == [Kind::Text, Kind::Bytes] || params == [Kind::Text])
+            || (!stream::needed(&f) && (params == [Kind::Text, Kind::Bytes] || params == [Kind::Text])
                 && f.blocks
                     .iter()
                     .flat_map(|b| &b.insts)
@@ -401,6 +406,7 @@ impl<'a> Pool<'a> {
             f.name
         );
         specialize(&mut f, bodies, &[], true, true)?;
+        if cleanup::ordinary(&f,&self.ordinary){self.ordinary.insert(target.0);}else if deferred{return None}
         if !cleanup::no_unwind(&f, &self.fallible) {
             if self.owns {
                 self.failure = format!(
@@ -512,6 +518,13 @@ impl<'a> Pool<'a> {
         label: Option<Label>,
     ) -> Option<Kind> {
         let helper = label.is_some();
+        let early_output=if stream::needed(f) {
+            self.failure=format!("{}: unsupported descriptor or buffer lifetime",f.name);
+            if !self.linux_gnu_x64 || !self.sync_output || !self.checked_index {return None;}
+            self.files=true;
+            Some(output::resolve(f,bodies)?)
+        } else { None };
+        let stream=stream::plan(f,bodies,self.strings)?;
         // Every reachable body in this profile must run outside task
         // scopes. Never admit a scope alongside synchronous task::sleep.
         if f.blocks.iter().flat_map(|b|&b.insts).any(|i|host(i,"task_scope_open") || host(i,"task_spawn")) {
@@ -544,8 +557,8 @@ impl<'a> Pool<'a> {
             || params.contains(&Kind::Rows) && keyed::reserves(f,bodies);
         if row_algorithm && keys.is_empty() { native_mir::destprop(f); }
         if row_algorithm && !self.checked_index {return None}
+        let outputs=match early_output { Some(m)=>m, None=>output::resolve(f,bodies)? };
 
-        let outputs=output::resolve(f)?;
         if f.cleanup.is_some()
             || f.params.len() != params.len()
             || (f.ret_hi_ty.is_some()
@@ -751,6 +764,7 @@ impl<'a> Pool<'a> {
         let mut empty_rows = BTreeSet::new();
         let mut variants = BTreeMap::new();
         let mut records = BTreeMap::new();
+        let mut flat_return = None;
 
         // Loop headers can precede the call in traversal order. Account
         // for incoming words only after validating the exact success edge.
@@ -2133,6 +2147,43 @@ impl<'a> Pool<'a> {
                     self.failure.push(' ');
                     self.failure.push_str(h.name);
                 }
+                if stream.open.is_some() {
+                    let mut handled=true;
+                    match i {
+                        HostInvoke{dest,args,..} if Some(*dest)==stream.open => {
+                            if !borrowed.contains(&args[0]) || !owned.is_empty() {return None;}
+                            let zero=constant(&mut f.types,out,0);
+                            let guard=fresh(&mut f.types);
+                            f.types[dest.index()]=MirTy::I64;
+                            out.push(direct(guard,"rf_record",&[zero,zero]));
+                            out.push(direct(*dest,"rf_reader_open",&[args[0],guard]));
+                            let Some(Terminator::Br{cond,..})=b.term else{return None};
+                            out.push(Cmp{dest:cond,op:MirCmpOp::Lt,ty:MirTy::I64,lhs:*dest,rhs:zero});
+                            directory_errors.insert(stream.failed?,*dest);
+                            break;
+                        }
+                        Cast{dest,src,..} if stream.handles.contains(dest) => out.push(cleanup::copy(*dest,*src)),
+                        HostInvoke{dest,args,..} if host(i,"read") => {
+                            if !packed.contains(&args[1]) || !owned.is_empty(){return None;}
+                            let ptr=fresh(&mut f.types);
+                            let len=fresh(&mut f.types);
+                            out.push(direct(ptr,"rf_items",&[args[1]]));
+                            out.push(direct(len,"rf_view_length",&[args[1]]));
+                            out.push(direct(*dest,"rf_reader_read",&[args[0],ptr,len]));
+                        }
+                        HostInvoke{dest,args,..} if host(i,"close") && stream.handles.contains(&args[0]) =>
+                            out.push(direct(*dest,"rf_reader_close",args)),
+                        MatchPayload{dest,scrutinee,..} if stream.values.contains(dest) =>
+                            out.push(cleanup::copy(*dest,*scrutinee)),
+                        MatchPayload{dest,scrutinee,..} if stream.errors.contains(dest) => {
+                            let mask=constant(&mut f.types,out,-1);
+                            out.push(Bin{dest:*dest,op:MirBinOp::Xor,ty:MirTy::I64,lhs:*scrutinee,rhs:mask});
+                            dynamic_tags.insert(*dest);
+                        }
+                        _=>handled=false,
+                    }
+                    if handled{body=rest;continue;}
+                }
                 if let Phi {
                     ty: MirTy::I64,
                     args,
@@ -2594,6 +2645,18 @@ impl<'a> Pool<'a> {
                     body = tail;
                     continue;
                 }
+                if helper && self.checked_index && f.ret_ty == Some(MirTy::HeapRef)
+                    && f.ret_hi_ty.is_none() && terminal_blocks.len()==1 && shape.is_none()
+                    && let Some(record)=managed::Returned::inspect(i,rest,&uses,&f.types,&self.startup.registry)
+                    && matches!(&b.term,Some(Terminator::Return{lo:Some(v),hi:None,more}) if *v==record.value && more.is_empty())
+                {
+                    if !protected.is_empty() || flat_return.is_some() {return None;}
+                    let key=label?.0;
+                    let slots=record.publish(&mut f.types,out,&borrowed,&mut owned)?;
+                    if self.shapes.insert(key,record.fields).is_some(){return None;}
+                    flat_return=Some((record.value,key,slots));
+                    break;
+                }
                 // A replacement at the same static call site invalidates its
                 // previous borrows. No escapes, back edges or stores.
                 if i.operands().iter().any(|v| slices.contains(v)) {
@@ -2891,7 +2954,7 @@ impl<'a> Pool<'a> {
                         out.push(cleanup::copy(*dest,*fields.get(*index as usize+1)?));
                     }
                     MatchPayload{scrutinee,..} if payloads.contains(scrutinee)=>{
-                        payloads.match_fields(body,b.term.as_mut()?,&mut f.types,out)?;
+                        let mut texts=Vec::new();payloads.match_fields(body,b.term.as_mut()?,&mut f.types,out,&mut texts)?;for text in texts {borrowed.insert(text);slices.insert(text);projections.insert(text);}
                         break;
                     }
                     ProductLoad{object,slot,dest} if payloads.contains(object)=>{
@@ -4362,19 +4425,19 @@ impl<'a> Pool<'a> {
                     // Display of a proven borrowed string preserves its bytes and
                     // lifetime. No allocation or managed read barrier is needed.
                     Stringify {dest,src,tag:Some(tag)} if self.startup.gnu_decimal
-                        && *tag==common::ValueTag::Float as u32 && f.types[src.index()]==MirTy::F64 => {
+                        && ((*tag==common::ValueTag::Float as u32 && f.types[src.index()]==MirTy::F64) || (*tag==common::ValueTag::Int as u32 && f.types[src.index()]==MirTy::I64)) => {
                         let [GcBarrier{dest:text,object,kind:MirGcKind::Safepoint},tail @ ..]=rest else{return None};
                         if object!=dest || uses[dest.index()]!=1 || !owned.is_empty() {
                             return None;
                         }
-                        // The word ABI already carries the exact binary64 bits.
+                        // The word ABI carries all signed or binary64 bits.
                         // Only the copied, Coil-owned string can leave this frame.
                         self.float_text=true;
                         let zero=constant(&mut f.types,out,0);
                         let storage=fresh(&mut f.types);
                         out.push(direct(storage,"rf_record",&[zero;4]));
                         let rendered=fresh(&mut f.types);
-                        out.push(direct(rendered,"rf_f64_text",&[storage,*src]));
+                        out.push(direct(rendered,if f.types[src.index()]==MirTy::I64 {"rf_i64_text"}else{"rf_f64_text"},&[storage,*src]));
                         clone_text(&mut f.types,out,rendered,*text);
                         owned.insert(*text);
                         body=tail;
@@ -5274,7 +5337,7 @@ impl<'a> Pool<'a> {
                             f.types[dest.index()],
                         ) {
                             (
-                                managed::Field::Input(_) | managed::Field::Literal(_),
+                                managed::Field::Input(_) | managed::Field::Literal(_) | managed::Field::Text,
                                 MirTy::HeapRef,
                             ) => {
                                 borrowed.insert(*dest);
@@ -6149,7 +6212,7 @@ impl<'a> Pool<'a> {
                                 if f.types[dest.index()] == MirTy::NicheOpt => {}
                             Kind::Pair | Kind::TextPair
                                 if f.types[dest.index()] == MirTy::NicheOpt => {}
-                            Kind::TextProduct(_) | Kind::Word | Kind::ScalarPair | Kind::Structured(_) | Kind::Indexed{..} => (),
+                            Kind::ReturnedRecord(_) | Kind::TextProduct(_) | Kind::Word | Kind::ScalarPair | Kind::Structured(_) | Kind::Indexed{..} => (),
                             Kind::Float if f.types[dest.index()]==MirTy::F64 => (),
                             Kind::ErrorOnly if niche_result && !may_store && rest.is_empty()
                                 && f.types[dest.index()]==MirTy::NicheRes && uses[dest.index()]==1
@@ -6322,6 +6385,13 @@ impl<'a> Pool<'a> {
                             _ => return None,
                         }
                         let mut call = i.clone();
+                        if let Kind::ReturnedRecord(key)=returned {
+                            if dest_hi.is_some() || backedges.iter().any(|edge|edge.contains(&bid))
+                                || f.types[dest.index()]!=MirTy::HeapRef {return None;}
+                            let Call{args,..}=&mut call else{return None};
+                            args.extend(managed::destination(self.shapes.get(&key)?,&mut f.types,out,&mut views));
+                            objects.insert(*dest,(key,uses[dest.index()]));
+                        }
                         if let Kind::TextProduct(layout) = returned {
                             if dest_hi.is_some() || f.types[dest.index()] != MirTy::HeapRef { return None; }
                             // The caller slots are replaced at the next visit.
@@ -7229,6 +7299,8 @@ impl<'a> Pool<'a> {
                         }
                     }
                     plan.kind
+                } else if let Some((object,key,_))=&flat_return && object==v {
+                    Kind::ReturnedRecord(*key)
                 } else if io_returns.contains_key(v) && io_returns.get(v) == hi.as_ref() {
                     Kind::IoStatus
                 } else if let Some(slot) = watched_results.get(v) {
@@ -7602,6 +7674,7 @@ impl<'a> Pool<'a> {
             }
             f.params.extend(group_output);
         }
+        if let Some((_,_,slots))=flat_return { f.params.extend(slots); }
         if let Some((slot,_))=native_output {f.params.push(slot);}
         if let Some(slot) = rows_output {
             if !independent || !borrowed_writes.is_empty() || !local.inputs.is_empty() {
