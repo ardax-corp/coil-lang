@@ -7768,8 +7768,11 @@ impl Compiler {
                         self.extern_runtime_libs.insert(library.clone(), slot);
                         slot
                     };
+                // The runtime written in Coil calls its C functions by
+                // symbol: no setup loads or declares them.
+                let in_rt = self.checker.current_module() == crate::macros::RT_MODULE;
                 // dlopen once per library short name for the compile unit.
-                if !self.extern_runtime_libs_loaded.contains(library.as_str()) {
+                if !in_rt && !self.extern_runtime_libs_loaded.contains(library.as_str()) {
                     self.extern_runtime_libs_loaded.insert(library.clone());
                     let name = self.intern_string(unescape_coil_string(library));
                     self.setup_steps
@@ -7899,15 +7902,17 @@ impl Compiler {
                             structs,
                         }, addr_slot),
                     );
-                    self.setup_steps.push(module_setup::SetupStep::Declare {
-                        lib_slot,
-                        name: sym_idx,
-                        args: tag_words,
-                        ret: encode_tag_operand(ret_tag, ret_aux),
-                        operand,
-                        slot: fn_id_slot,
-                        addr_slot,
-                    });
+                    if !in_rt {
+                        self.setup_steps.push(module_setup::SetupStep::Declare {
+                            lib_slot,
+                            name: sym_idx,
+                            args: tag_words,
+                            ret: encode_tag_operand(ret_tag, ret_aux),
+                            operand,
+                            slot: fn_id_slot,
+                            addr_slot,
+                        });
+                    }
                     // A closure callback: where its userdata goes, and the callback.
                     if let Expression::Fragment(items) = decl.args.1.as_ref() {
                         let tys: Vec<_> = items
@@ -8998,6 +9003,10 @@ impl Compiler {
                 // And the slab's nursery refill, which native code
                 // compiles as an entry the runtime calls (step 9a).
                 roots.extend(crate::macros::SLAB_HOOKS.into_iter().filter(|h| self.functions.contains_key(*h)).map(str::to_owned));
+                // And the runtime written in Coil's entries, which native
+                // code defines under their C symbols (`--runtime coil`).
+                roots.extend(common::RUNTIME_ENTRIES.iter().map(|(_, body)| body.to_string()).filter(|h| self.functions.contains_key(h)));
+                roots.extend(common::RUNTIME_BODIES.iter().map(|body| body.to_string()).filter(|h| self.functions.contains_key(h)));
                 roots
             } else {
                 self.functions.keys().filter(|name| !no_mir.contains(*name)).cloned().collect()

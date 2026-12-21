@@ -124,6 +124,15 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
         debug: dwarf.then(|| debug.clone()),
         target_cpu: link.target_cpu.clone(),
         target: link.target.backend_triple(),
+        coil_runtime: link.runtime == RuntimeKind::Coil,
+        report_debug: (link.runtime == RuntimeKind::Coil).then(|| {
+            // The native start is a function of its own, no program's.
+            let mut debug = debug.clone();
+            if let Some(&id) = pcs.get(coil_native::START_NAME) {
+                debug.fn_symbols.push(common::FnDebugSym { name: coil_native::START_NAME.to_string(), body_id: id });
+            }
+            debug
+        }),
     };
     let object = coil_native::aot(bodies, &pcs, &linked, linked.len() == declared, package, &entry).map_err(|e| format!("native code for the package failed ({e})"))?;
     if std::env::var_os("COIL_NATIVE_STATS").is_some_and(|v| v == "2") {
@@ -221,6 +230,24 @@ fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
         }
         exit(1);
     };
+    if link.runtime == RuntimeKind::Coil {
+        let object = match aot_object(pipeline, bodies, link, package) {
+            Ok(o) => o,
+            Err(e) => return fallback(e),
+        };
+        // Nothing falls back: not the runtime library, not the JIT runner.
+        if let Some(gaps) = coil_runtime_gaps(bodies, &object) {
+            eprintln!("error: {gaps}");
+            exit(1);
+        }
+        if !link.target.is_host() {
+            return fallback("--runtime coil links for the host only so far".to_string());
+        }
+        return match link_with_cc(&object.bytes, None, link) {
+            Ok(exe) => Some((exe, object.compiled.len(), PathBuf::from("coil"))),
+            Err(e) => fallback(e),
+        };
+    }
     let kit = match link.target.is_host() {
         true => None,
         false => match Kit::find(link.target) {
@@ -244,12 +271,40 @@ fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
     }
     let linked = match &kit {
         Some(kit) => link_with_lld(&object.bytes, kit, link),
-        None => link_with_cc(&object.bytes, &rt, link),
+        None => link_with_cc(&object.bytes, Some(&rt), link),
     };
     match linked {
         Ok(exe) => Some((exe, object.compiled.len(), rt)),
         Err(e) => fallback(e),
     }
+}
+
+/// `--runtime coil`: what the object still needs from the Rust runtime,
+/// as the error that stops the package (`None`: nothing). Nothing falls
+/// back to Rust: a body left to the interpreter needs it too.
+#[cfg(not(target_family = "wasm"))]
+fn coil_runtime_gaps(bodies: &[compiler::native_mir::NativeBody], object: &coil_native::AotObject) -> Option<String> {
+    let names: Vec<&str> = bodies.iter().map(|b| b.name.as_str()).collect();
+    let surface = match coil_native::runtime_surface::runtime_imports(&object.bytes, &names) {
+        Ok(s) => s,
+        Err(e) => return Some(e),
+    };
+    if surface.is_empty() && object.refused.is_empty() {
+        return None;
+    }
+    let mut why = format!(
+        "--runtime coil: {} runtime entries have no Coil implementation yet",
+        surface.len()
+    );
+    if !object.refused.is_empty() {
+        why += &format!(" and {} functions have no native code", object.refused.len());
+    }
+    why += ":\n";
+    why += &coil_native::runtime_surface::report(&surface, 4);
+    for (name, reason) in &object.refused {
+        why += &format!("  {name}: {reason}\n");
+    }
+    Some(why.trim_end().to_string())
 }
 
 #[cfg(target_family = "wasm")]
@@ -502,6 +557,8 @@ pub struct LinkInputs {
     pub no_aot: bool,
     /// Experimental closed scalar thread profile, with a separate SDK link.
     pub runtime_free: bool,
+    /// The runtime an AOT executable links (`--runtime`).
+    pub runtime: RuntimeKind,
     /// What to write (`--emit`).
     pub emit: Emit,
     /// Static libraries for `extern` blocks (`--link-static`).
@@ -518,6 +575,19 @@ pub struct LinkInputs {
     /// What the package is for (`--target`): the host, or a target linked
     /// with its kit.
     pub target: Target,
+}
+
+/// The runtime an AOT executable links (`--runtime`,
+/// docs/internals/coil-runtime-aot.md).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum RuntimeKind {
+    /// The runtime library (`libcoil.a`).
+    #[default]
+    Rust,
+    /// The runtime written in Coil, with no Rust code linked. Experimental:
+    /// the package fails, naming every runtime entry the program still
+    /// needs from Rust.
+    Coil,
 }
 
 /// What `coil package` writes (`--emit`).
@@ -697,9 +767,10 @@ fn link_dir() -> Result<PathBuf, String> {
 }
 
 /// `cc OBJECT STATIC-LIBS RUNTIME -o EXE LINK-ARGS` with the system
-/// libraries the runtime needs.
+/// libraries the runtime needs. `rt`: `None` on the runtime written in
+/// Coil, which the object holds.
 #[cfg(not(target_family = "wasm"))]
-fn link_with_cc(object: &[u8], rt: &Path, link: &LinkInputs) -> Result<Vec<u8>, String> {
+fn link_with_cc(object: &[u8], rt: Option<&Path>, link: &LinkInputs) -> Result<Vec<u8>, String> {
     let dir = link_dir()?;
     let obj = dir.join("program.o");
     // Named as the linker names it: gcc on Windows adds `.exe` to any other.
@@ -712,7 +783,7 @@ fn link_with_cc(object: &[u8], rt: &Path, link: &LinkInputs) -> Result<Vec<u8>, 
                 .arg(&obj)
                 .args(link.statics.iter().map(|s| &s.path))
                 .args(shared_cc_args(&link.shared))
-                .arg(rt)
+                .args(rt)
                 .arg("-o")
                 .arg(&exe)
                 .args(linker)
@@ -1290,6 +1361,8 @@ pub fn cmd_package(
         } else {
             compiler::native_mir::start_native_capture();
         }
+        // The runtime written in Coil compiles with the program.
+        compiler::native_mir::set_coil_runtime(link.runtime == RuntimeKind::Coil);
     }
     let program = compile_program(pipeline, filename);
     // Notes below and errors go to a clean line.

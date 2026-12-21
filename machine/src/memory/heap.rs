@@ -5713,6 +5713,14 @@ pub fn layout_value(which: i64) -> i64 {
         l::CHUNK_LINK => super::slab::CHUNK_LINK_OFFSET as i64,
         l::CHUNK_FIRST => super::slab::CHUNK_FIRST_OFFSET as i64,
         l::CHUNK_END => super::slab::CHUNK_END_OFFSET as i64,
+        l::CTX_BAIL => std::mem::offset_of!(n::NativeCtx, bail) as i64,
+        l::CTX_STACK_LIMIT => std::mem::offset_of!(n::NativeCtx, stack_limit) as i64,
+        l::CTX_TRAP => std::mem::offset_of!(n::NativeCtx, trap) as i64,
+        l::CTX_TRACE => std::mem::offset_of!(n::NativeCtx, trace) as i64,
+        l::CTX_STATICS => std::mem::offset_of!(n::NativeCtx, statics) as i64,
+        l::BAIL_PANIC => n::BAIL_PANIC as i64,
+        l::TRAP_HELPER => n::TRAP_HELPER as i64,
+        l::NO_SITE => n::NO_SITE as i64,
         _ => -1,
     }
 }

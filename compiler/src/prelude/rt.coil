@@ -1,0 +1,182 @@
+// The runtime written in Coil (docs/internals/coil-runtime-aot.md): what an
+// AOT executable built with `--runtime coil` links in place of each
+// `libcoil.a` entry native code calls. Each function here is one entry:
+// native code defines the entry's C symbol (`common::RUNTIME_ENTRIES`) as
+// this body compiled in place, with the call's context as the first
+// argument. A layout name is the compiler's `layout(index)`, as in
+// `mem_rc`.
+//
+// In this runtime the context's `trace` is a buffer the executable's entry
+// owns: its count of sites, its capacity, then the sites (`u32` each).
+use mem::raw::layout;
+use mem::raw::load8;
+use mem::raw::load32;
+use mem::raw::load64;
+use mem::raw::store32;
+use mem::raw::store64;
+use prelude::num::{wrapping_add, wrapping_mul, wrapping_sub};
+
+extern "c" {
+    fn write(int fd, int buf, int n) -> int;
+    fn getenv(int name) -> int;
+}
+
+// `coil_native_unwind(ctx, code, site)`: a panic unwinds through a native
+// frame. The first frame records the trap (`code`, unless the helper that
+// panicked set its own) and starts the unwind; each frame with a site
+// adds it to the trace, innermost first.
+#[no_alloc]
+fn unwind(int ctx, int code, int site) {
+    if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != LAYOUT_BAIL_PANIC {
+        if code != LAYOUT_TRAP_HELPER {
+            store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), code);
+        }
+        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
+    }
+    if site == LAYOUT_NO_SITE {
+        return;
+    }
+    let trace = load64(wrapping_add(ctx, LAYOUT_CTX_TRACE));
+    if trace == 0 {
+        return;
+    }
+    let n = load32(trace);
+    if n >= load32(wrapping_add(trace, 4)) {
+        return;
+    }
+    store32(wrapping_add(trace, wrapping_add(8, wrapping_mul(n, 4))), site);
+    store32(trace, wrapping_add(n, 1));
+}
+
+// Standard error: the NUL-terminated text at `text` (none at 0).
+#[no_alloc]
+fn put(int text) {
+    if text == 0 {
+        return;
+    }
+    let n = 0;
+    while load8(wrapping_add(text, n)) != 0 {
+        n = wrapping_add(n, 1);
+    }
+    let at = 0;
+    while at < n {
+        let w = write(2, wrapping_add(text, at), wrapping_sub(n, at));
+        if w <= 0 {
+            return;
+        }
+        at = wrapping_add(at, w);
+    }
+}
+
+// 10 to the power `k`.
+#[no_alloc]
+fn power_of_ten(int k) -> int {
+    let p = 1;
+    while k > 0 {
+        p = wrapping_mul(p, 10);
+        k = wrapping_sub(k, 1);
+    }
+    return p;
+}
+
+// `n` (at least 1) in decimal, from the report table's digits. Runtime
+// code has no division, which may trap: each digit counts subtractions.
+#[no_alloc]
+fn put_count(int digits, int n) {
+    let k = 0;
+    while k < 18 && power_of_ten(wrapping_add(k, 1)) <= n {
+        k = wrapping_add(k, 1);
+    }
+    while k >= 0 {
+        let p = power_of_ten(k);
+        let d = 0;
+        while n >= p {
+            n = wrapping_sub(n, p);
+            d = wrapping_add(d, 1);
+        }
+        put(wrapping_add(digits, wrapping_mul(d, 2)));
+        k = wrapping_sub(k, 1);
+    }
+}
+
+// The `count` repeats of the frame line before, as the Rust runtime
+// reports them.
+#[no_alloc]
+fn put_repeats(int table, int count) {
+    if count == 0 {
+        return;
+    }
+    put(load64(wrapping_add(table, 24)));
+    put_count(load64(wrapping_add(table, 48)), count);
+    put(load64(wrapping_add(table, 32)));
+    put(load64(wrapping_add(table, 16)));
+}
+
+// A panic unwound out of the program's start (`ctx`'s trace holds its
+// native frames' sites, innermost first): report it on standard error as
+// the Rust runtime does, `panic: message at path:line:col`, then a line
+// per frame. An explicit `panic` shows its frames only under
+// `COIL_BACKTRACE`. `table`, which the packager writes, holds the texts:
+// words 0-4 the fixed pieces (`panic: `, ` at `, a newline, `  ... repeated
+// `, ` more times`), 5 the name `COIL_BACKTRACE`, 6 the digits (`0` to
+// `9`, two bytes each), 7 the explicit panic's trap code, 8 the count of
+// trap codes and then each one's message (0: the panic's own text), then
+// the count of sites, each site's location and each site's frame lines
+// (0: none). A site whose lines read the same as another's has the same
+// address.
+#[no_alloc]
+fn report(int ctx, int table) -> int {
+    let trace = load64(wrapping_add(ctx, LAYOUT_CTX_TRACE));
+    let n = load32(trace);
+    let code = load64(wrapping_add(ctx, LAYOUT_CTX_TRAP));
+    let traps = load64(wrapping_add(table, 64));
+    let sites = wrapping_add(table, wrapping_add(72, wrapping_mul(traps, 8)));
+    let count = load64(sites);
+    let locs = wrapping_add(sites, 8);
+    let lines = wrapping_add(locs, wrapping_mul(count, 8));
+    put(load64(table));
+    if code < traps {
+        put(load64(wrapping_add(table, wrapping_add(72, wrapping_mul(code, 8)))));
+    }
+    let i = 0;
+    while i < n {
+        let s = load32(wrapping_add(trace, wrapping_add(8, wrapping_mul(i, 4))));
+        if s < count && load64(wrapping_add(locs, wrapping_mul(s, 8))) != 0 {
+            put(load64(wrapping_add(table, 8)));
+            put(load64(wrapping_add(locs, wrapping_mul(s, 8))));
+            i = n;
+        }
+        i = wrapping_add(i, 1);
+    }
+    put(load64(wrapping_add(table, 16)));
+    let explicit = code == load64(wrapping_add(table, 56));
+    if explicit {
+        let wanted = getenv(load64(wrapping_add(table, 40)));
+        if wanted == 0 || load8(wanted) == 0 || (load8(wanted) == 48 && load8(wrapping_add(wanted, 1)) == 0) {
+            return 1;
+        }
+    }
+    let last = 0;
+    let repeats = 0;
+    i = 0;
+    while i < n {
+        let s = load32(wrapping_add(trace, wrapping_add(8, wrapping_mul(i, 4))));
+        let text = 0;
+        if s < count {
+            text = load64(wrapping_add(lines, wrapping_mul(s, 8)));
+        }
+        if text != 0 {
+            if text == last {
+                repeats = wrapping_add(repeats, 1);
+            } else {
+                put_repeats(table, repeats);
+                repeats = 0;
+                put(text);
+                last = text;
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    put_repeats(table, repeats);
+    return 1;
+}

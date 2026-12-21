@@ -315,8 +315,21 @@ pub mod layout {
     pub const WIDE_SIZE: i64 = 70;
     /// Extra header flags that rule out a trailing release.
     pub const WIDE_EXCLUDED_FLAGS: i64 = 71;
+    /// Byte offsets in native code's context (`machine::native::NativeCtx`)
+    /// of its bail word, stack limit, trap code, unwind trace and statics,
+    /// for the runtime written in Coil (docs/internals/coil-runtime-aot.md).
+    pub const CTX_BAIL: i64 = 72;
+    pub const CTX_STACK_LIMIT: i64 = 73;
+    pub const CTX_TRAP: i64 = 74;
+    pub const CTX_TRACE: i64 = 75;
+    pub const CTX_STATICS: i64 = 76;
+    /// The bail word of a panic that unwinds, the trap code of a helper's
+    /// own panic, and the site of a frame that has none.
+    pub const BAIL_PANIC: i64 = 77;
+    pub const TRAP_HELPER: i64 = 78;
+    pub const NO_SITE: i64 = 79;
     /// The number of entries.
-    pub const ENTRIES: i64 = 72;
+    pub const ENTRIES: i64 = 80;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -392,6 +405,14 @@ pub mod layout {
         "WIDE_CLASS",
         "WIDE_SIZE",
         "WIDE_EXCLUDED_FLAGS",
+        "CTX_BAIL",
+        "CTX_STACK_LIMIT",
+        "CTX_TRAP",
+        "CTX_TRACE",
+        "CTX_STATICS",
+        "BAIL_PANIC",
+        "TRAP_HELPER",
+        "NO_SITE",
     ];
 }
 
@@ -409,6 +430,25 @@ macro_rules! slab_entries {
             cycle_incoming, cycle_keep, release_due, cleanup_due, cycle_walk, cycle_cursor
         }
     };
+}
+
+/// The runtime written in Coil (`coil package --runtime coil`,
+/// docs/internals/coil-runtime-aot.md): each `libcoil.a` entry native code
+/// calls that it implements, and the body of the embedded `coil_rt` module
+/// that implements it. The body takes the call's context first, then the
+/// entry's own arguments.
+pub const RUNTIME_ENTRIES: [(&str, &str); 1] = [("coil_native_unwind", "coil_rt::unwind")];
+
+/// Bodies of the embedded `coil_rt` module that an executable's generated
+/// `main` calls (by entry) on the runtime written in Coil: the panic
+/// report.
+pub const RUNTIME_BODIES: [&str; 1] = ["coil_rt::report"];
+
+/// Whether `name` is a body of the embedded `coil_rt` module: native code
+/// compiles each as a plain C function of its own (an entry's under the
+/// entry's symbol), never as a program body.
+pub fn is_runtime_body(name: &str) -> bool {
+    name.starts_with("coil_rt::")
 }
 
 /// Coil entries the runtime only ever runs from its build-time object

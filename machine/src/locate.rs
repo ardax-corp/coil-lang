@@ -118,3 +118,20 @@ impl Locator<'_> {
         lines
     }
 }
+
+/// What a panic report shows for native site `site` (`None` and no lines
+/// for the native start, which is no function of the program): its
+/// `path:line:col`, and its backtrace lines (`  in name at loc`, one per
+/// inline scope too). An executable on the runtime written in Coil
+/// renders them when it is packaged (docs/internals/coil-runtime-aot.md).
+pub fn native_site_report(debug: &ProgramDebug, site: crate::native::NativeSite) -> (Option<String>, Vec<String>) {
+    let at = Locator { debug };
+    let name = at.fn_symbol_at(site.body_id as usize).unwrap_or("<unknown>");
+    if name == common::NATIVE_START_NAME {
+        return (None, Vec::new());
+    }
+    let loc = at.location(site.loc);
+    let mut lines = Vec::new();
+    at.frames_at(name, loc.as_ref().map(|_| site.loc), None, &mut lines);
+    (loc, lines)
+}
