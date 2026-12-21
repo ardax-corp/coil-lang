@@ -31,7 +31,7 @@ At **c19cafb**, only the focused `scope_shared.coil.in` comparison completed on 
 
 ## Original gates
 
-With the compiler from #3490 (`claude/project-thread-sjjgbu` 9c442ac, into `codex/runtime-free-aot`) and this branch with no patches applied, `scope_parity.sh <bin> --root <stdlib> --require-strict` passes all 14 fixtures in every column (hosted JIT, hosted AOT, negative control, strict), along with every rejection check. `smoke.sh` passes in full (Claude, 2026-12-21).
+With the compiler from #3490 (merged into `codex/runtime-free-aot` as e29ffd3) and this branch with no patches applied, `scope_parity.sh <bin> --root <stdlib> --require-strict` passes all 14 fixtures in every column (hosted JIT, hosted AOT, negative control, strict), along with every rejection check. `smoke.sh` passes in full (Claude, 2026-12-21).
 
 | Source | Strict status |
 | --- | --- |
@@ -60,9 +60,8 @@ src="$PWD/machine/coil/scheduler"
 stdlib="$PWD/../coil-stdlib/src"
 tmp=$(mktemp -d)
 strict="$tmp/compiler"
-# codex/runtime-free-aot once #3490 merges; until then its head branch.
 compiler=origin/codex/runtime-free-aot
-git fetch origin codex/runtime-free-aot claude/project-thread-sjjgbu
+git fetch origin codex/runtime-free-aot
 git worktree add --detach "$strict" "$compiler"
 (cd "$strict" && CARGO_TARGET_DIR="$tmp/target" cargo build --locked -p coil -p coil-rt)
 bin="$tmp/target/debug"
