@@ -35,3 +35,25 @@ test("vector edits move wide tuples as complete elements") {
     assert!(v[0] == (-1, "inserted", -2));
     assert!(v[1] == (1, "v1", 2));
 }
+
+#[inline(never)]
+fn take_first<T>(Vec<T> xs) -> Option<T> {
+    return xs.remove(0);
+}
+
+test("removed payload survives its last array owner and a collection") {
+    let v: Vec<string> = Vec::new();
+    for i in 0..3 {
+        v.push("payload-" + i.show());
+    }
+    let first = take_first(v);
+    let last = v.pop();
+    v.clear();
+    collect();
+    assert!(first == Some("payload-0"));
+    assert!(last == Some("payload-2"));
+    assert!(take_first(v) == None);
+    assert!(v.pop() == None);
+    let numbers = Vec::from([0.25, 0.5]);
+    assert!(take_first(numbers) == Some(0.25));
+}
