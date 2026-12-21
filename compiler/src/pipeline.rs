@@ -16,6 +16,9 @@ use crate::module_roots::{
 };
 use crate::Compiler;
 
+#[path = "typed_scopes.rs"]
+mod typed_scopes;
+
 #[path = "pipeline_macros.rs"]
 mod macros;
 
@@ -1611,6 +1614,13 @@ impl Pipeline {
             let expand = crate::attrs::expand_source_in(ast, module);
             compiler.apply_expand_result(expand, module);
         }
+        if self.entry_file.as_deref() == Some(file)
+            && typed_scopes::enabled()
+            && let Err(reason) = typed_scopes::lower(cached, module, compiler.checker())
+        {
+            self.emit_spanless_error(ErrorCode::IoError, format!("strict task scope: {reason}"));
+            return false;
+        }
         if let Some(ast) = cached.ast_mut() {
             let templates = compiler.typecheck_module_with(module, ast, &foreign);
             if !module.is_empty() && !templates.is_empty() {
@@ -1691,7 +1701,14 @@ impl Pipeline {
             if let Some(ptr) = ast_ptr {
                 // SAFETY: enqueue_uses mutates worklist / processed / deps / the
                 // sink, not `ast_cache`. The pointer stays valid for this call.
-                self.enqueue_uses(&file, &src, unsafe { &*ptr });
+                let tree = unsafe { &*ptr };
+                self.enqueue_uses(&file, &src, tree);
+                if self.entry_file.as_ref() == Some(&file) && typed_scopes::enabled()
+                    && typed_scopes::uses_scope(tree)
+                {
+                    let deps = parser::Pratt::default().parse(typed_scopes::ENTRY).expect("scope entry");
+                    self.enqueue_uses(&file, &src, &deps);
+                }
             }
             self.enqueue_core(&file);
             self.enqueue_mem_hooks(&file);
