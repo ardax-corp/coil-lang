@@ -140,9 +140,10 @@ def check_returned_values(base, build, deps):
         ("status", 10, ()),
         ("vkerr", 3, ()),
         ("order", 0, ()),
-        ("carry", 35, ("--allow-read",)),
+        # Trivial heap merges fold before lowering the two traversal loops.
+        ("carry", 30, ("--allow-read",)),
         ("readopt", 26, ("--allow-read",)),
-        ("sorted", 59, ("--allow-read",)),
+        ("sorted", 53, ("--allow-read",)),
         ("decode", 73, ("--root", deps / "toml/src")),
         ("device", 0, ()),
         ("dir", 44, ("--allow-read",)),
