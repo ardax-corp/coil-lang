@@ -568,7 +568,7 @@ macro_rules! slab_entries {
 /// calls that it implements, and the body of the embedded `coil_rt` module
 /// that implements it. The body takes the call's context first, then the
 /// entry's own arguments.
-pub const RUNTIME_ENTRIES: [(&str, &str); 44] = [
+pub const RUNTIME_ENTRIES: [(&str, &str); 45] = [
     ("coil_native_unwind", "coil_rt::unwind"),
     ("coil_native_string", "coil_rt::string"),
     ("coil_native_alloc", "coil_rt::alloc"),
@@ -613,6 +613,7 @@ pub const RUNTIME_ENTRIES: [(&str, &str); 44] = [
     ("coil_native_coro_done", "coil_rt::coro_done"),
     ("coil_native_yield", "coil_rt::gen_yield"),
     ("coil_native_print", "coil_rt::print_str"),
+    ("coil_native_eq", "coil_rt::eq"),
 ];
 
 /// The host natives the embedded `coil_rt` module's `host` implements

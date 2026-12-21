@@ -160,6 +160,10 @@ const RT_STRINGS = 2584;
 
 const RT_NSTRINGS = 2592;
 
+// The pairs on the path of a structural `==` (`eq`): a list's buffer,
+// length and capacity.
+const RT_EQ = 2600;
+
 // A chunk, the unit the region hands to a size class, and the region.
 const CHUNK = 65536;
 
@@ -4159,6 +4163,17 @@ fn vec_insert(int ctx, int o, int i, int x) -> int {
 // gain an owner.
 #[no_alloc]
 fn vec_from_array(int ctx, int a) -> int {
+    if a != 0 &&
+       load8(a) == KIND_ARRAY &&
+       load8(wrapping_add(a, LAYOUT_ARRAY_DATA_AT)) == LAYOUT_ARRAY_LANES_TAG {
+        return new_lanes(
+            ctx,
+            load64(wrapping_add(a, LAYOUT_ARRAY_LANES_PTR_AT)),
+            load64(wrapping_add(a, LAYOUT_ARRAY_LANES_LEN_AT)),
+            lanes_k(a),
+            load64(wrapping_add(a, LAYOUT_ARRAY_TAG_MASK_AT)),
+        );
+    }
     let tag = arr_tag(a);
     if tag < 0 {
         return bail(ctx);
@@ -6372,4 +6387,178 @@ fn is_string(int ctx, int w) -> int {
         }
     }
     return 0;
+}
+
+// ---------------------------------------------------------------------
+// Structural `==` (`coil_native_eq`, `machine::value_eq`): strings by
+// content, arrays element by element, enum objects of one tag and records
+// slot by slot; anything else by its word. A cycle compares by the
+// pairing of addresses on the walk's path.
+
+// The object word `w` names for `==`: one in the heap or one of the
+// program's strings; 0 for none.
+#[no_alloc]
+fn eq_object(int ctx, int w) -> int {
+    let o = object_of(ctx, w);
+    if o != 0 {
+        return o;
+    }
+    if is_string(ctx, w) != 0 {
+        return w;
+    }
+    return 0;
+}
+
+// Whether the `n` stored words at `x` and at `y` are equal, each pair by
+// `eq_words`.
+#[no_alloc]
+fn eq_slots(int ctx, int x, int y, int n) -> int {
+    let i = 0;
+    while i < n {
+        if eq_words(
+            ctx,
+            load64(wrapping_add(x, wrapping_mul(i, 8))),
+            load64(wrapping_add(y, wrapping_mul(i, 8))),
+        ) == 0 {
+            return 0;
+        }
+        i = wrapping_add(i, 1);
+    }
+    return 1;
+}
+
+// Whether objects `a` and `b` (both named, neither on the path) are equal.
+#[no_alloc]
+fn eq_objects(int ctx, int a, int b) -> int {
+    let ka = load8(a);
+    if ka != load8(b) {
+        return 0;
+    }
+    if ka == KIND_STRING {
+        let n = string_len(a);
+        if n != string_len(b) {
+            return 0;
+        }
+        if n == 0 || memcmp(string_bytes(a), string_bytes(b), n) == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    if ka == KIND_ARRAY {
+        let n = len(a);
+        if n != len(b) {
+            return 0;
+        }
+        let ta = load8(wrapping_add(a, LAYOUT_ARRAY_DATA_AT));
+        let tb = load8(wrapping_add(b, LAYOUT_ARRAY_DATA_AT));
+        if ta == LAYOUT_ARRAY_LANES_TAG || tb == LAYOUT_ARRAY_LANES_TAG {
+            if ta != tb || lanes_k(a) != lanes_k(b) {
+                return 0;
+            }
+            return eq_slots(
+                ctx,
+                load64(wrapping_add(a, LAYOUT_ARRAY_LANES_PTR_AT)),
+                load64(wrapping_add(b, LAYOUT_ARRAY_LANES_PTR_AT)),
+                load64(wrapping_add(a, LAYOUT_ARRAY_LANES_LEN_AT)),
+            );
+        }
+        if ta == tb && ta == LAYOUT_ARRAY_BYTES_TAG {
+            if n == 0 ||
+               memcmp(
+                load64(wrapping_add(a, LAYOUT_ARRAY_BYTES_PTR_AT)),
+                load64(wrapping_add(b, LAYOUT_ARRAY_BYTES_PTR_AT)),
+                n,
+            ) == 0 {
+                return 1;
+            }
+            return 0;
+        }
+        let i = 0;
+        while i < n {
+            if eq_words(ctx, array_get(a, i), array_get(b, i)) == 0 {
+                return 0;
+            }
+            i = wrapping_add(i, 1);
+        }
+        return 1;
+    }
+    if ka == KIND_ENUM {
+        if load32(wrapping_add(a, LAYOUT_ENUM_TAG_AT)) !=
+           load32(wrapping_add(b, LAYOUT_ENUM_TAG_AT)) {
+            return 0;
+        }
+    } else if ka == KIND_INSTANCE {
+        let ta = load32(wrapping_add(a, LAYOUT_INSTANCE_TYPE_ID_AT));
+        let tb = load32(wrapping_add(b, LAYOUT_INSTANCE_TYPE_ID_AT));
+        if record_type(ta) == 0 || record_type(tb) == 0 {
+            return 0;
+        }
+    } else {
+        return 0;
+    }
+    let n = store_len(a);
+    if n != store_len(b) {
+        return 0;
+    }
+    return eq_slots(ctx, store_at(a), store_at(b), n);
+}
+
+// Whether type id `t` names a record (`common::is_record_type_id`).
+#[no_alloc]
+fn record_type(int t) -> int {
+    if (t >= 32768 && t < 65280) || t == 65532 || t == 65531 {
+        return 1;
+    }
+    return 0;
+}
+
+// Whether words `a` and `b` are equal as `==` compares them.
+#[no_alloc]
+fn eq_words(int ctx, int a, int b) -> int {
+    if a == b {
+        return 1;
+    }
+    if a == 0 || b == 0 || a & 1 != b & 1 {
+        return 0;
+    }
+    // A heap `Err` is its payload's word with the low bit set.
+    if a & 1 != 0 {
+        a = a & -2;
+        b = b & -2;
+        if a == b {
+            return 1;
+        }
+    }
+    let oa = eq_object(ctx, a);
+    let ob = eq_object(ctx, b);
+    if oa == 0 || ob == 0 {
+        return 0;
+    }
+    let path = wrapping_add(state(ctx), RT_EQ);
+    let n = load64(wrapping_add(path, 8));
+    let i = 0;
+    while i < n {
+        let at = wrapping_add(load64(path), wrapping_mul(i, 8));
+        if load64(at) == oa {
+            if load64(wrapping_add(at, 8)) == ob {
+                return 1;
+            }
+            return 0;
+        }
+        if load64(wrapping_add(at, 8)) == ob {
+            return 0;
+        }
+        i = wrapping_add(i, 2);
+    }
+    list_push(path, oa);
+    list_push(path, ob);
+    let r = eq_objects(ctx, oa, ob);
+    store64(wrapping_add(path, 8), n);
+    return r;
+}
+
+// `coil_native_eq(ctx, a, b)`: 1 when `a == b` structurally.
+#[no_alloc]
+fn eq(int ctx, int a, int b) -> int {
+    return eq_words(ctx, a, b);
 }
