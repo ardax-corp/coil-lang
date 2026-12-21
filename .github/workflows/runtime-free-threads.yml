@@ -1,4 +1,4 @@
-name: Runtime-free thread experiment
+name: Runtime-free AOT
 on:
   pull_request:
     branches: [codex/runtime-free-owners]
