@@ -12,6 +12,7 @@ pub(super) enum Field {
     Data(Kind, Option<(Label, i64)>),
     Scalar(i64),
     Nested(u32),
+    Number(MirTy),
 }
 
 pub(super) fn constructor(
@@ -173,7 +174,7 @@ pub(super) fn construct(
     ];
     for field in fields {
         let input = match *field {
-            Field::Nested(_) => return None,
+            Field::Nested(_) | Field::Number(_) => return None,
             Field::Scalar(n) => {
                 words.push(constant(types, out, n));
                 continue;

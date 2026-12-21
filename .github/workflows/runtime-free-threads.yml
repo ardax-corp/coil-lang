@@ -1,14 +1,14 @@
 name: Runtime-free thread experiment
 on:
   pull_request:
-    branches: [codex/runtime-free-control]
+    branches: [codex/runtime-free-toml]
 
 permissions:
   contents: read
 
 jobs:
   native:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-toml'
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-snapshots'
     strategy:
       fail-fast: false
       matrix:

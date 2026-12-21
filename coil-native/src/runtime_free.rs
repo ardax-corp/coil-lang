@@ -59,7 +59,9 @@ mod bootstrap_bytes {
             | "coil_bootstrap_rf_concat"
             | "coil_bootstrap_system_free"
             | "rf_start" => (&[I64, I64], Some(I64)),
-            "rf_wait" | "rf_take" | "rf_started" => (&[I64], Some(I64)),
+            "coil_bootstrap_rf_append" => (&[I64, I64, I64, I64], Some(I64)),
+            "rf_dir_open" | "rf_dir_next" | "rf_dir_sort" | "rf_wait" | "rf_take"
+            | "rf_started" => (&[I64], Some(I64)),
             _ => unreachable!(),
         }
     }
@@ -529,6 +531,7 @@ pub struct PackageObject {
     pub retry_output: bool,
     pub process_text: bool,
     pub metadata: bool,
+    pub directory: bool,
     pub string_hash: bool,
     pub float_text: bool,
     pub mkdir: bool,
@@ -584,6 +587,7 @@ pub fn object(
         statics::lower(&mut main, &startup.empty_vectors)
             .ok_or("unsupported static vector mutation or element lifetime")?;
     }
+    pool.allow_directory = target == "x86_64-unknown-linux-gnu";
     pool.checked_index = !text::spawns(&main);
     if text {
         pool.prepare(&mut main, bodies, &[], None).ok_or_else(|| {
@@ -614,6 +618,7 @@ pub fn object(
             target == "x86_64-pc-windows-gnu",
             pool.files && pool.process_text,
             pool.mkdir,
+            pool.directory,
             !startup.channels.is_empty(),
         )?;
         if pool.string_hash {
@@ -686,6 +691,7 @@ pub fn object(
         process_text: pool.process_text,
         children: pool.children,
         metadata: pool.metadata,
+        directory: pool.directory,
         string_hash: pool.string_hash,
         float_text: pool.float_text,
         mkdir: pool.mkdir,

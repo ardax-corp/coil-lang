@@ -9,6 +9,7 @@ mod managed;
 mod native_owner;
 mod read;
 mod result;
+mod snapshot;
 mod structured;
 use MirInst::*;
 use cranelift_object::ObjectModule;
@@ -65,6 +66,8 @@ pub(super) struct Pool<'a> {
     pub children: bool,
     pub process_text: bool,
     pub metadata: bool,
+    pub directory: bool,
+    pub allow_directory: bool,
     pub string_hash: bool,
     pub float_text: bool,
     pub mkdir: bool,
@@ -118,6 +121,19 @@ pub(super) fn spawns(f: &MirFunc) -> bool {
         .any(|b| b.insts.iter().any(|i| host(i, "thread_spawn")))
 }
 impl<'a> Pool<'a> {
+    fn index_message(values: &mut Vec<Text>, name: &str, loc: Option<&str>) -> Option<i64> {
+        let mut line = common::panic_header("index out of bounds", loc);
+        if let Some(loc) = loc {
+            line.push_str(&format!("\n  in {name} at {loc}"));
+        }
+        if line.contains('\0') {
+            return None;
+        }
+        let key = values.len() as i64;
+        values.push(line);
+        Some(key)
+    }
+
     pub(super) fn new(
         startup: &'a Startup,
         strings: &'a [Text],
@@ -135,6 +151,8 @@ impl<'a> Pool<'a> {
             children: false,
             process_text: false,
             metadata: false,
+            directory: false,
+            allow_directory: false,
             string_hash: false,
             float_text: false,
             mkdir: false,
@@ -489,7 +507,7 @@ impl<'a> Pool<'a> {
         self.startup.buffers.lower(f, bodies)?;
         let atomic_calls = self.startup.buffers.lower_atomics(f, bodies)?;
         let shape = if helper && self.checked_index {
-            structured::hint(f, bodies, 4)
+            structured::hint(f, bodies, 5)
         } else {
             None
         };
@@ -503,6 +521,10 @@ impl<'a> Pool<'a> {
             self.provisional
                 .insert(label.0, (params.to_vec(), Kind::Structured(s)));
         }
+        let snapshot_output = match shape.map(|s| s.form) {
+            Some(structured::Form::Snapshot(key)) => Some((key, fresh(&mut f.types))),
+            _ => None,
+        };
         let mut payloads = structured::State::for_body(f);
         let record_plan = if helper && shape.is_none() {
             result::lower(f, &self.startup.registry)
@@ -598,6 +620,23 @@ impl<'a> Pool<'a> {
         let mut ok_returns = BTreeSet::new();
         let mut err_returns = BTreeSet::new();
         let mut ok_views = BTreeMap::new();
+        // A one-use pointer array flowing directly into a vector phi
+        // needs a resettable view even if the append is in a later block.
+        let row_inputs: BTreeSet<_> = f
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|i| match i {
+                Phi {
+                    ty: MirTy::HeapRef,
+                    args,
+                    ..
+                } => Some(args),
+                _ => None,
+            })
+            .flatten()
+            .map(|(_, v)| *v)
+            .collect();
         let mut ok_bytes = BTreeMap::new();
         let mut opaque_errors = BTreeSet::new();
         let mut invalid_blocks = BTreeSet::new();
@@ -1464,6 +1503,34 @@ impl<'a> Pool<'a> {
                     body = rest;
                     continue;
                 }
+                // A projected name can outlive its source vector after
+                // append. Copy before growth and let the usual watched
+                // append own both the new allocation and its failure edge.
+                if let HostInvoke {
+                    args,
+                    dest,
+                    dest_hi: None,
+                    ..
+                } = i
+                    && self.checked_index
+                    && host(i, "string_keep")
+                    && let [text] = args.as_slice()
+                    && slices.contains(text)
+                    && borrowed.contains(text)
+                    && uses[dest.index()] == 1
+                    && owned.is_empty()
+                    && matches!(rest.first(),Some(ArrayPush{value,array,owned:None,..})
+                        if value==dest && arrays.contains(array))
+                {
+                    let zero = constant(&mut f.types, out, 0);
+                    let end = constant(&mut f.types, out, i64::MAX);
+                    let tmp = fresh(&mut f.types);
+                    out.push(direct(tmp, "coil_bootstrap_rf_slice", &[*text, zero, end]));
+                    out.push(direct(*dest, "rf_require", &[tmp]));
+                    owned.insert(*dest);
+                    body = rest;
+                    continue;
+                }
                 if let ExternCall { sig, .. } = i {
                     self.failure.push_str(" to ");
                     self.failure.push_str(&sig.symbol);
@@ -1508,6 +1575,7 @@ impl<'a> Pool<'a> {
                                 || host(i, "string_concat")
                                 || host(i, "hash_string")
                                 || host(i, "fs_create_dir_all")
+                                || host(i, "fs_list_dir")
                                 || host(i, "fs_rename")
                                 || ["fs_exists", "fs_is_file", "fs_is_dir", "fs_is_symlink"]
                                     .iter()
@@ -1559,7 +1627,13 @@ impl<'a> Pool<'a> {
                     }
                     Cast{kind:MirCastKind::Word,src,dest,to:MirTy::HeapRef} if payloads.is_scalar(*src)=>{
                         let projection=payloads.scalar_projection(*src,b.id)?;
-                        scalar_reads.insert(*dest,(projection,uses[dest.index()]));
+                        if let Some(key)=payloads.snapshot(*src){
+                            if projection.1!=MirTy::HeapRef{return None}
+                            objects.insert(*dest,(key,uses[dest.index()]));
+                            out.push(cleanup::copy(*dest,projection.0));
+                        }else{
+                            scalar_reads.insert(*dest,(projection,uses[dest.index()]));
+                        }
                     }
                     ProductLoad{object,slot:0,dest:field} if scalar_reads.contains_key(object)=>{
                         let &mut ((value,ty),ref mut remaining)=scalar_reads.get_mut(object)?;
@@ -1583,7 +1657,7 @@ impl<'a> Pool<'a> {
                         out.push(cleanup::copy(*dest,text));
                     }
                     Bin{op:MirBinOp::BitOr,ty:MirTy::NicheRes,dest,..}|Cast{kind:MirCastKind::Word,to:MirTy::NicheRes,dest,..}
-                        if shape.is_some_and(|s|matches!(s.form,structured::Form::Text|structured::Form::ScalarRecord(_)))&&rest.is_empty()&&uses[dest.index()]==1=>{
+                        if shape.is_some_and(|s|matches!(s.form,structured::Form::Text|structured::Form::ScalarRecord(_)|structured::Form::Snapshot(_)))&&rest.is_empty()&&uses[dest.index()]==1=>{
                         out.push(i.clone());
                     }
                     Alloc{..} if shape.is_some_and(|s|s.matching(i))=>{
@@ -1797,6 +1871,26 @@ impl<'a> Pool<'a> {
                             lhs: text,
                             rhs: *rhs,
                         });
+                    }
+                    HostInvoke{dest,dest_hi:None,layout:2,args,..} if host(i,"fs_list_dir")=>{
+                        let [path]=args.as_slice() else{return None};
+                        let [Call{dest:id,target,args:params,dest_hi:None,dest_more}, Unary{dest:test,op:MirUnaryOp::Not,src}]=rest else{return None};
+                        let Some(Terminator::Br{cond,not_taken,..})=b.term else{return None};
+                        if !self.allow_directory || !self.checked_index || !self.sync_output || !owned.is_empty()
+                            || !borrowed.contains(path) || !dest_more.is_empty() || params.as_slice()!=[*dest]
+                            || src!=id || *test!=cond || uses[dest.index()]!=1 || uses[id.index()]!=2
+                            || preds[not_taken.index()]!=1 || not_taken.index()<=bid {return None}
+                        result::projects_ok(bodies,*target)?;
+                        self.process_text=true;
+                        self.directory=true;
+                        let slot=views.slot(&mut f.types);
+                        let watch=views.watch_slot(&mut f.types);
+                        f.types[id.index()]=MirTy::I64;
+                        out.push(direct(*id,"coil_bootstrap_rf_directory",&[*path,slot,watch]));
+                        let zero=constant(&mut f.types,out,0);
+                        out.push(Cmp{dest:*test,op:MirCmpOp::Eq,ty:MirTy::I64,lhs:*id,rhs:zero});
+                        ok_views.insert(not_taken,*id);
+                        break;
                     }
                     HostInvoke {dest,dest_hi:None,layout:1,args,..} if host(i,"fs_rename") => {
                         // POSIX rename consumes neither path. Only a discarded
@@ -2065,7 +2159,17 @@ impl<'a> Pool<'a> {
                         if dest != object || uses[v.index()] != 1 || uses[dest.index()] != 1 {
                             return None;
                         }
-                        if *kinds == common::PackedKinds::from(common::WORD_POINTER) { empty_rows.insert(*v); }
+                        if *kinds == common::PackedKinds::from(common::WORD_POINTER) {
+                            if row_inputs.contains(v) && self.checked_index {
+                                let slot=views.slot(&mut f.types);
+                                let zero=constant(&mut f.types,out,0);
+                                out.push(direct(*v,"rf_copy_view",&[slot,zero]));
+                                arrays.insert(*v);
+                                body=tail;
+                                continue;
+                            }
+                            empty_rows.insert(*v);
+                        }
                         empty.insert(*v);
                         body = tail;
                         continue;
@@ -2580,15 +2684,8 @@ impl<'a> Pool<'a> {
                             .get(dest)
                             .or_else(|| f.value_locs.get(dest))
                             .and_then(|l| self.startup.debug.location(*l));
-                        let mut line = common::panic_header("index out of bounds", loc.as_deref());
-                        if let Some(loc) = loc {
-                            line.push_str(&format!("\n  in {} at {loc}", f.name));
-                        }
-                        if line.contains('\0') {
-                            return None;
-                        }
-                        let key = constant(&mut f.types, out, self.values.len() as i64);
-                        self.values.push(line);
+                        let id = Self::index_message(&mut self.values,&f.name,loc.as_deref())?;
+                        let key = constant(&mut f.types, out, id);
                         let msg = fresh(&mut f.types);
                         out.push(direct(msg, "rf_literal", &[key]));
                         if let StoreIndex{value,scalar,..}=i {
@@ -2606,6 +2703,22 @@ impl<'a> Pool<'a> {
                         }
                         let read = if packed.contains(array) { "rf_view_byte" } else { "rf_view_word" };
                         out.push(direct(*dest, read, &[*array, *index, msg]));
+                    }
+                    Call{dest,target,args,dest_hi:None,dest_more}
+                        if self.checked_index && args.is_empty() && dest_more.is_empty()
+                        && f.types[dest.index()]==MirTy::HeapRef
+                        && let Some(fields)=bodies.iter().find(|w|w.entry==Some(*target)).and_then(|w|record::constants(&w.mir))=>{
+                        // Only a local immutable loan is allowed. No stack
+                        // pointer may be returned or reach an extern as-is.
+                        let mut words=vec![constant(&mut f.types,out,fields.len() as i64),constant(&mut f.types,out,1)];
+                        let mut layout=Vec::new();
+                        for (ty,n) in fields {
+                            words.push(constant(&mut f.types,out,n));
+                            layout.push(managed::Field::Number(ty));
+                        }
+                        out.push(direct(*dest,"rf_record",&words));
+                        self.shapes.insert(target.0,layout);
+                        objects.insert(*dest,(target.0,uses[dest.index()]));
                     }
                     // Zero denotes a view with no backing allocation.
                     Call {
@@ -3378,6 +3491,26 @@ impl<'a> Pool<'a> {
                         body = tail;
                         continue;
                     }
+                    ProductLoad {object,slot,dest} if let Some((key,ptr))=snapshot_output
+                        && let [Cow{src,dest:raw,unique:false,field:None},GcBarrier{dest:copy,object:obj,kind:MirGcKind::Safepoint},
+                                Call{target,args,dest:record,dest_hi:None,dest_more},Cast{src:wrapped,dest:tag,kind:MirCastKind::Word,to:MirTy::NicheRes}]=rest
+                        && target.0==key && args.len()==2 && args[0]==*copy && src==dest && raw==obj && wrapped==record
+                        && dest_more.is_empty() && matches!(b.term,Some(Terminator::Return{lo:Some(v),hi:None,..}) if v==*tag) => {
+                        if ![*dest,*raw,*copy,*record,*tag].iter().all(|id|uses[id.index()]==1) || !owned.is_empty(){return None}
+                        let (owner,left)=objects.get_mut(object)?;
+                        *left=left.checked_sub(1)?;
+                        let managed::Field::Nested(child)=*self.shapes.get(owner)?.get(*slot as usize)? else{return None};
+                        let index=args[1];
+                        if payloads.integer(index){payloads.integer_use(index,b.id)?;}
+                        else if f.types[index.index()]!=MirTy::I64{return None}
+                        let at=constant(&mut f.types,out,*slot as i64);
+                        let lane=constant(&mut f.types,out,-1);
+                        out.push(direct(*dest,"rf_lane",&[*object,at,lane]));
+                        let factory=&bodies.iter().find(|w|w.entry==Some(*target))?.mir;
+                        snapshot::Publication{factory,child,source:*dest,index,target:ptr,key}.emit(self,&mut f.types,out)?;
+                        payloads.publish(*tag,ptr);
+                        break;
+                    }
                     ProductLoad { object, slot, dest } if objects.contains_key(object) => {
                         let (key, left) = objects.get_mut(object)?;
                         *left = left.checked_sub(1)?;
@@ -3394,13 +3527,14 @@ impl<'a> Pool<'a> {
                                 projections.insert(*dest);
                             }
                             (managed::Field::Nested(key),MirTy::HeapRef)
-                                if uses[dest.index()]==1 && (matches!(rest.iter().find(|i| !matches!(i, Const{..})),
+                                if uses[dest.index()]==1 && (matches!(rest.iter().find(|i| !matches!(i, Const{..}) && !matches!(i,ProductLoad{object:other,..} if other==object)),
                                     Some(Call{args,..}) if args.contains(dest))
                                     || matches!(rest.first(),Some(ProductLoad {object,..}) if object==dest)) =>
                             {
                                 objects.insert(*dest,(*key,1));
                             }
                             (managed::Field::Scalar(_), MirTy::I64 | MirTy::Bool) => (),
+                            (managed::Field::Number(expected),ty) if *expected==ty => (),
                             (managed::Field::Data(layout, _), MirTy::HeapRef)
                                 if uses[dest.index()] == 1 && (
                                     // Index arithmetic cannot rebind the projected field.
@@ -4101,6 +4235,18 @@ impl<'a> Pool<'a> {
                         }
                         let mut transfers = vec![];
                         if let Kind::Structured(layout)=returned{
+                            if let structured::Form::Snapshot(key)=layout.form{
+                                let ptr=if let Some((outer,ptr))=snapshot_output{
+                                    if outer!=key || !rest.is_empty() || !matches!(b.term,Some(Terminator::Return{lo:Some(v),..}) if v==*dest){return None}
+                                    ptr
+                                }else{
+                                    // A second execution could invalidate a prior projection.
+                                    if b.id!=f.entry || preds[bid]!=0{return None}
+                                    snapshot::reserve(self,key,&mut f.types,out,&mut views)?
+                                };
+                                let Call{args,..}=&mut call else{return None};
+                                args.push(ptr);
+                            }
                             payloads.receive(layout,&mut call,&mut f.types,&mut transfers,&mut views,&uses)?;
                             if payloads.niche(*dest){payloads.niche_test(*dest,rest,b.term.as_ref()?,&preds)?;}
                             if layout.form==structured::Form::Integer{
@@ -4949,6 +5095,9 @@ impl<'a> Pool<'a> {
                 clone_text(&mut f.types, out, source, *v);
             }
         }
+        if let Some((_, ptr)) = snapshot_output {
+            f.params.push(ptr);
+        }
         self.failure = format!("{}: invalid result frame", f.name);
         views.finish(
             f,
@@ -4990,6 +5139,7 @@ pub(super) fn helpers(
     windows: bool,
     files: bool,
     mkdir: bool,
+    directory: bool,
     channels: bool,
 ) -> Result<(), Text> {
     native_mir::start_native_capture();
@@ -5026,6 +5176,8 @@ pub(super) fn helpers(
             "\n",
             include_str!("views.coil"),
             "\n",
+            include_str!("directory.coil"),
+            "\n",
             include_str!("paths.coil"),
             "\n",
             include_str!("channel.coil")
@@ -5048,6 +5200,27 @@ pub(super) fn helpers(
                 "memcpy",
                 "rf_valid_text",
                 "rf_exit",
+            ],
+        );
+    }
+    if directory {
+        let body = bodies
+            .iter()
+            .find(|b| b.name == "rf_directory")
+            .ok_or("missing directory helper")?;
+        bootstrap_native::emit_linked(
+            module,
+            &body.mir,
+            &body.name,
+            &[
+                "rf_dir_open",
+                "rf_dir_next",
+                "rf_dir_sort",
+                "rf_items",
+                "rf_view_length",
+                "coil_bootstrap_rf_assign",
+                "coil_bootstrap_rf_append",
+                "coil_bootstrap_rf_adopt",
             ],
         );
     }

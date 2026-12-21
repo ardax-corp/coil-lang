@@ -111,7 +111,24 @@ fn main() {
     print("unique and watched native string aliases correctly rejected")
 
 
+def check_returned_values(base, build, deps):
+    folder = base / "entries"
+    folder.mkdir()
+    for name in (".dot", *"abcdefghijk", "π", os.fsdecode(b"\xff")):
+        (folder / name).touch()
+    for name, count, extra in (
+        ("decode", 73, ("--root", deps / "toml/src")),
+        ("device", 0, ()),
+        ("dir", 44, ("--allow-read",)),
+        ("filter", 47, ("--allow-read",)),
+    ):
+        src = base / (name + ".coil")
+        src.write_bytes(Path(f"tests/runtime_free_parser/{name}.coil.in").read_bytes())
+        check_allocations(base, build, deps, src, count, extra=extra)
+
+
 def gate(base, build, deps):
+    check_returned_values(base, build, deps)
     check_temporary(base, build, deps)
     check_present(base, build, deps)
     for name, count in [("scanner", 4), ("rows", 15), ("numbers", 0),

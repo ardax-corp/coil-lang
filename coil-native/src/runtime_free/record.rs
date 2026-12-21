@@ -41,3 +41,89 @@ pub(super) fn pack(
         .map(|b| Some(i64::from_le_bytes(*b)))
         .collect()
 }
+
+// A complete, side-effect-free record factory can materialize its result
+// directly in the caller. Larger records have only a packed prefix, so
+// check every store against its MIR source, including the trailing fields.
+pub(super) fn constants(f: &MirFunc) -> Option<Vec<(MirTy, i64)>> {
+    let [b] = f.blocks.as_slice() else {
+        return None;
+    };
+    if !f.params.is_empty() || f.cleanup.is_some() || f.ret_ty != Some(MirTy::HeapRef) {
+        return None;
+    }
+    let Some(Terminator::Return {
+        lo: Some(v),
+        hi: None,
+        ref more,
+    }) = b.term
+    else {
+        return None;
+    };
+    if !more.is_empty() {
+        return None;
+    }
+    let mut values = BTreeMap::new();
+    let mut body = b.insts.as_slice();
+    while let [Const { dest, c }, rest @ ..] = body {
+        let n = match c {
+            MirConst::I64(n) => *n,
+            MirConst::Bool(b) => i64::from(*b),
+            MirConst::F64(bits) => *bits as i64,
+        };
+        values.insert(*dest, (c.ty(), n));
+        body = rest;
+    }
+    let [
+        Alloc {
+            dest,
+            kind: MirAllocKind::Object { type_id, nfields },
+            kinds,
+            elems,
+        },
+        GcBarrier {
+            object,
+            dest: record,
+            kind: MirGcKind::Safepoint,
+        },
+        stores @ ..,
+    ] = body
+    else {
+        return None;
+    };
+    if !common::is_record_type_id(*type_id)
+        || !elems.is_empty()
+        || dest != object
+        || v != *record
+        || stores.len() != *nfields as usize
+        || !(1..=32).contains(&stores.len())
+        || *kinds
+            != common::pack_word_kinds(std::iter::repeat_n(
+                common::WORD_SCALAR,
+                stores.len().min(common::PACKED_KIND_WORDS),
+            ))
+    {
+        return None;
+    }
+    stores
+        .iter()
+        .enumerate()
+        .map(|(slot, i)| {
+            let HeapFieldStore {
+                object,
+                index,
+                value,
+                scalar: true,
+                owned: None,
+                ..
+            } = i
+            else {
+                return None;
+            };
+            if object != record || *index as usize != slot {
+                return None;
+            }
+            values.get(value).copied()
+        })
+        .collect()
+}

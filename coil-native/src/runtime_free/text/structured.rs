@@ -10,6 +10,7 @@ pub(in crate::runtime_free) enum Form {
     Integer,
     Text,
     ScalarRecord(MirTy),
+    Snapshot(u32),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::runtime_free) struct Shape {
@@ -23,7 +24,7 @@ impl Shape {
         match self.form {
             Form::Raw => 0,
             Form::Unit => 1,
-            Form::Text | Form::Integer | Form::ScalarRecord(_) => 2,
+            Form::Text | Form::Integer | Form::ScalarRecord(_) | Form::Snapshot(_) => 2,
         }
     }
     fn text(self, i: usize) -> bool {
@@ -85,35 +86,37 @@ pub(super) fn hint(f: &MirFunc, bodies: &[NativeBody], depth: usize) -> Option<S
         (MirTy::NicheRes, None) => {
             // The success arm may contain a single scalar record. Treat
             // this only as a hint and validate every constructor below.
-            f.blocks
-                .iter()
-                .find_map(|b| {
-                    let [
-                        ..,
-                        HeapFieldStore {
-                            object,
-                            value,
-                            index: 0,
-                            scalar: true,
-                            ..
-                        },
-                        Cast {
-                            src,
-                            to: MirTy::NicheRes,
-                            kind: MirCastKind::Word,
-                            ..
-                        },
-                    ] = b.insts.as_slice()
-                    else {
-                        return None;
-                    };
-                    let ty = match f.types[value.index()] {
-                        // Only a checked integer success may specialize this
-                        // ambiguous low lane. scalar_return proves its origin.
-                        MirTy::MaybeObj => MirTy::I64,
-                        ty => ty,
-                    };
-                    (object == src).then_some(Form::ScalarRecord(ty))
+            snapshot::hint(f, bodies)
+                .map(Form::Snapshot)
+                .or_else(|| {
+                    f.blocks.iter().find_map(|b| {
+                        let [
+                            ..,
+                            HeapFieldStore {
+                                object,
+                                value,
+                                index: 0,
+                                scalar: true,
+                                ..
+                            },
+                            Cast {
+                                src,
+                                to: MirTy::NicheRes,
+                                kind: MirCastKind::Word,
+                                ..
+                            },
+                        ] = b.insts.as_slice()
+                        else {
+                            return None;
+                        };
+                        let ty = match f.types[value.index()] {
+                            // Only a checked integer success may specialize this
+                            // ambiguous low lane. scalar_return proves its origin.
+                            MirTy::MaybeObj => MirTy::I64,
+                            ty => ty,
+                        };
+                        (object == src).then_some(Form::ScalarRecord(ty))
+                    })
                 })
                 .unwrap_or(Form::Text)
         }
@@ -169,7 +172,10 @@ pub(super) fn hint(f: &MirFunc, bodies: &[NativeBody], depth: usize) -> Option<S
                     target, dest_hi, ..
                 } if form != Form::Raw
                     && (dest_hi.is_none()
-                        || matches!(form, Form::ScalarRecord(_) | Form::Integer)) =>
+                        || matches!(
+                            form,
+                            Form::ScalarRecord(_) | Form::Snapshot(_) | Form::Integer
+                        )) =>
                 {
                     let Some(callee) = bodies.iter().find(|w| w.entry == Some(*target)) else {
                         break;
@@ -184,6 +190,12 @@ pub(super) fn hint(f: &MirFunc, bodies: &[NativeBody], depth: usize) -> Option<S
                                 if matches!(f.def_of(tag),Some((_,Const{c:MirConst::I64(1),..})))))
                         {
                             break;
+                        }
+                        if matches!(s.form, Form::Snapshot(_))
+                            && form == Form::Text
+                            && matches!(b.term,Some(Terminator::Return{lo:Some(x),..}) if x==v)
+                        {
+                            return Some(s);
                         }
                         return Some(s.mode(form));
                     }
@@ -401,7 +413,7 @@ impl State {
                 Some(id)
             }
             Form::Integer => Some((*dest_hi)?),
-            Form::Text | Form::ScalarRecord(_) => {
+            Form::Text | Form::ScalarRecord(_) | Form::Snapshot(_) => {
                 types[id.index()] = MirTy::I64;
                 Some(id)
             }
@@ -411,6 +423,11 @@ impl State {
             Form::Raw => vec![],
             Form::Unit => vec![id],
             Form::Integer => vec![id, (*dest_hi)?],
+            Form::Snapshot(_) => {
+                let value = fresh(types);
+                self.scalars.insert(id, (value, MirTy::HeapRef));
+                vec![id, value]
+            }
             Form::ScalarRecord(ty) => {
                 let value = fresh(types);
                 self.scalars.insert(id, (value, ty));
@@ -489,6 +506,15 @@ impl State {
     }
     pub(super) fn niche(&self, id: ValueId) -> bool {
         self.texts.contains_key(&id) || self.scalars.contains_key(&id)
+    }
+    pub(super) fn snapshot(&self, id: ValueId) -> Option<u32> {
+        let Form::Snapshot(key) = self.values.get(&id)?.shape.form else {
+            return None;
+        };
+        Some(key)
+    }
+    pub(super) fn publish(&mut self, id: ValueId, slot: ValueId) {
+        self.scalars.insert(id, (slot, MirTy::HeapRef));
     }
     pub(super) fn scalar_projection(
         &mut self,
@@ -847,9 +873,11 @@ impl State {
                     words.push(flag);
                 }
             }
-            Form::Text | Form::ScalarRecord(_) => {
+            Form::Text | Form::ScalarRecord(_) | Form::Snapshot(_) => {
                 if let Some(&(value, ty)) = self.scalars.get(v) {
-                    if shape.form != Form::ScalarRecord(ty) {
+                    if shape.form != Form::ScalarRecord(ty)
+                        && !(matches!(shape.form, Form::Snapshot(_)) && ty == MirTy::HeapRef)
+                    {
                         return None;
                     }
                     if self.values.contains_key(v) {

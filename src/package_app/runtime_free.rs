@@ -60,11 +60,22 @@ pub(super) fn package(
         debug: debug.clone(),
         sdl_owner: target.triple == "x86_64-unknown-linux-gnu"
             && symbols.iter().any(|(_, name)| name == "SDL_free")
-            && symbols.iter().filter(|(_, name)| matches!(name.as_str(),
-                "SDL_free" | "SDL_GetPrefPath" | "SDL_GetClipboardText" | "SDL_memcpy" | "SDL_strlen"))
+            && symbols
+                .iter()
+                .filter(|(_, name)| {
+                    matches!(
+                        name.as_str(),
+                        "SDL_free"
+                            | "SDL_GetPrefPath"
+                            | "SDL_GetClipboardText"
+                            | "SDL_memcpy"
+                            | "SDL_strlen"
+                    )
+                })
                 .all(|(lib, _)| machine::dload_request_stem(lib) == "SDL3"),
         gnu_decimal: target.triple == "x86_64-unknown-linux-gnu",
-        allow_children: target.triple == "x86_64-unknown-linux-gnu" && pipeline.host_grants().allow_exec,
+        allow_children: target.triple == "x86_64-unknown-linux-gnu"
+            && pipeline.host_grants().allow_exec,
         layouts: program.struct_layouts.clone(),
         ..Default::default()
     };
@@ -330,6 +341,7 @@ pub(super) fn package(
         process_text,
         children,
         metadata,
+        directory,
         string_hash,
         float_text,
         mkdir,
@@ -370,6 +382,9 @@ pub(super) fn package(
     }
     if string_hash {
         adapter.push_str("#define RF_STRING_HASH 1\n");
+    }
+    if directory {
+        adapter.push_str("#define RF_DIRECTORY 1\n");
     }
     if metadata {
         adapter.push_str("#define RF_METADATA 1\n");

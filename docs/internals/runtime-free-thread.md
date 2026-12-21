@@ -678,13 +678,23 @@ python3 -Bu scripts/runtime_free_parser.py target/debug DEPS
 python3 -Bu scripts/runtime_free_toml.py target/debug DEPS /absolute/path/to/spool
 ```
 
-The validator reads one file and calls the dependency's full
-`Parser::parse_document`. It exits with 0 for a valid document, 2 for a
+The validator reads one file and calls `Toml::decode` from the dependency.
+It inspects the table returned on the success arm. It exits with 0 for a valid document, 2 for a
 parse error, 3 for a read error or 64 for incorrect usage. The test uses
 a disposable project, replays the native build arguments as arrays, checks
-the strict link map and injects allocation failures. The parser owns the
-store until validation finishes. Returning that store inside a wrapped
-`TomlValue` still requires additional aggregate ownership support.
+the strict link map and injects allocation failures. The caller reserves slots for an
+immutable indexed record and retains each initialized column of its
+nested store before the parser releases its own views. The lowering
+checks each field against the factory MIR. It rejects custom destructors,
+repeated execution of the same publication site and unverified escapes.
+Forwarding through a wrapper that changes the error type remains unsupported.
+
+A constant record factory may return a fully initialized scalar record
+for a read-only local loan. This does not support a foreign function
+returning a struct by value. Single-threaded GNU Linux x64 programs may
+also project `list_dir(path).ok()`. The adapter closes its cursor before
+return or fatal allocation exit. Coil owns the sorted vector and its
+UTF-8 names. Inspecting an error still requires a full IoError payload.
 
 MIR destination propagation removes trivial receiver merges before checking
 exclusive use. Recursive calls require the same checked signature on the

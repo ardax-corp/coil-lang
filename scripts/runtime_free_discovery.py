@@ -117,12 +117,12 @@ def check_store(base, build, deps):
     check_allocations(base, build, deps, keys, 22)
 
 
-def check_allocations(base, build, deps, src, count):
+def check_allocations(base, build, deps, src, count, *, extra=()):
     for strict in (False, True):
         exe = base / (src.stem + ("-free" if strict else "-host"))
         archive = base / "missing.a" if strict else build / "libcoil.a"
         subprocess.run([build / "coil", "package", "--allow-exit", "--no-build-cache",
-                        "--root", deps / "stdlib/src", src, "-o", exe,
+                        "--root", deps / "stdlib/src", *extra, src, "-o", exe,
                         *(["--runtime-free"] if strict else [])],
                        check=True, env=dict(os.environ, COIL_RT_LIB=str(archive)))
         if strict:
@@ -137,7 +137,7 @@ def check_allocations(base, build, deps, src, count):
                RF_HEADER=str(Path("tests/runtime_free_text_faults.h").resolve()))
     probe = base / (src.stem + "-probe")
     subprocess.run([build / "coil", "package", "--runtime-free", "--allow-exit", "--no-build-cache",
-                    "--root", deps / "stdlib/src", src, "-o", probe], check=True, env=env)
+                    "--root", deps / "stdlib/src", *extra, src, "-o", probe], check=True, env=env)
     for n in range(count + 2):
         run = subprocess.run([probe], cwd=base, timeout=10, capture_output=True,
                              env=dict(RF_PARSE_CASE="1", RF_RECORD_EXIT="1", RF_FAULT=str(n)))

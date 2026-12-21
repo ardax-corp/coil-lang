@@ -283,7 +283,18 @@ int64_t rf_disarm_native(int64_t ptr) {
     return 0;
 }
 #endif
+#ifdef RF_DIRECTORY
+#include <dirent.h>
+#include <errno.h>
+static DIR *active_dir;
+#endif
 int64_t rf_exit(int64_t code) {
+#ifdef RF_DIRECTORY
+    if (active_dir) {
+        closedir(active_dir);
+        active_dir = NULL;
+    }
+#endif
 #ifdef RF_SDL_OWNER
     if (pending_native) {
         int64_t ptr = pending_native;
@@ -645,6 +656,42 @@ int64_t rf_copy_cstr(int64_t ptr) {
     free(buf);
     return result;
 }
+#ifdef RF_DIRECTORY
+// Strict single-threaded calls never yield or reenter while a DIR is open.
+int64_t rf_dir_open(int64_t path) {
+    if (active_dir) abort();
+    active_dir = opendir((const char *)(intptr_t)path);
+    return (intptr_t)active_dir;
+}
+int64_t rf_dir_next(int64_t cursor) {
+    if (!active_dir || (intptr_t)active_dir != cursor) abort();
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(active_dir);
+        if (!entry) {
+            int failed = errno != 0;
+            closedir(active_dir);
+            active_dir = NULL;
+            return failed;
+        }
+        const char *name = entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        int64_t text = rf_copy_cstr((intptr_t)name);
+        if (!text) return rf_exit(1);
+        return text;
+    }
+}
+static int compare_names(const void *a, const void *b) {
+    intptr_t x, y;
+    memcpy(&x, a, sizeof x);
+    memcpy(&y, b, sizeof y);
+    return strcmp((const char *)x, (const char *)y);
+}
+int64_t rf_dir_sort(int64_t slot) {
+    qsort((void *)(intptr_t)rf_items(slot), view(slot)->length, sizeof(intptr_t), compare_names);
+    return 0;
+}
+#endif
 static int64_t process_text(void *unused) {
     (void)unused;
     char *path;
