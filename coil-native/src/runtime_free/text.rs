@@ -962,6 +962,7 @@ impl<'a> Pool<'a> {
         let mut merged = BTreeSet::new();
         let mut edge_owners = BTreeSet::new();
         let mut copy_literal = BTreeSet::new();
+        let mut static_text = BTreeSet::new();
         // Returning an element outlives its view. Normalize all borrowed
         // text return arms to an owning copy before closing local views.
         let returns_element = helper
@@ -3796,8 +3797,12 @@ impl<'a> Pool<'a> {
                         if local.managed.contains(array) || owned.contains(value) {local.managed.insert(*v);}
                         local.writes.insert(*array);
                         let adopt = owned.remove(value);
-                        if adopt { origins.define(*v, [*array]); } else {borrowed_writes.insert(*array);}
-                        independent &= adopt;
+                        // rf_literal points at immutable program storage. A
+                        // prefix can outlive this frame without adopting or
+                        // subsequently freeing the literal itself.
+                        let stable = adopt || static_text.contains(value);
+                        if stable { origins.define(*v, [*array]); } else { borrowed_writes.insert(*array); }
+                        independent &= stable;
                         if adopt {
                             local.managed.insert(*array);
                             watch(&mut f.types, out, *value);
@@ -4470,6 +4475,7 @@ impl<'a> Pool<'a> {
                         }
 
                         borrowed.insert(*dest);
+                        static_text.insert(*dest);
                         self.literal(&mut f.types, out, *dest, *idx)?;
                     }
                     LoadStatic { dest, slot }

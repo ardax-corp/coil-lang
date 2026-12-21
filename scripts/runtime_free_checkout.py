@@ -14,7 +14,7 @@ from runtime_free_discovery import HOST, PINS, REV, check
 from runtime_free_smoke import audit
 
 
-def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate, collect, tags, versions, revision, roundtrip, hooks, authors):
+def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate, collect, tags, versions, revision, roundtrip, hooks, authors, modules):
     with tempfile.TemporaryDirectory(dir=base, prefix="checkout π ") as tmp:
         root = Path(tmp)
         env = dict(PATH="/usr/bin", HOME=tmp, XDG_CACHE_HOME=tmp, GIT_ALLOW_PROTOCOL="",
@@ -34,6 +34,10 @@ def exercise(base, integrity, links, constraints, canon, root_cons, pin, predica
             assert (result.returncode, result.stdout, result.stderr) == (status, output, b""), result
             assert marker.read_text() == "untouched"
 
+        run(modules, "", output=b"./src\n")
+        run(modules, "[module]\nroots=[]", output=b"./src\n")
+        run(modules, '[module]\nroots=["./π","./two"]', output="./π\n./two\n".encode())
+        run(modules, "[module]\nroots=[123]", status=23, output=b"[module] roots must be an array of strings")
         for data in ("", "[package]", "[package]\nauthors=[]"):
             run(authors, data)
         run(authors, '[package]\nauthors=["π","two"]', output="π\ntwo\n".encode())
@@ -272,12 +276,12 @@ def gate(base, build, spool, deps, tls):
         roots.extend(["--root", deps / name / "src"])
     for mode in ("host", "strict"):
         apps = []
-        for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate", "collect", "tags", "versions", "revision", "roundtrip", "hooks", "authors"):
+        for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate", "collect", "tags", "versions", "revision", "roundtrip", "hooks", "authors", "modules"):
             source = base / (case + ".coil")
             source.write_bytes(Path(f"tests/runtime_free_checkout_{case}.coil.in").read_bytes())
             app = base / f"{case}-{mode}"
             flags = ["--allow-env", "--allow-read", "--allow-write", "--allow-exit"]
-            if case in ("root", "constraints", "pin", "predicate", "collect", "tags", "versions", "revision", "roundtrip", "hooks", "authors"):
+            if case in ("root", "constraints", "pin", "predicate", "collect", "tags", "versions", "revision", "roundtrip", "hooks", "authors", "modules"):
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls", "--dload-trusted", "tls"])
             if case == "integrity":
                 flags.extend(["--allow-exec", "--allow-net", "--allow-dload", "tls",
