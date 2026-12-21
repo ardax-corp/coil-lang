@@ -15,7 +15,7 @@ from runtime_free_smoke import audit
 
 
 def exercise(base, integrity, links, constraints, canon, root_cons, pin, predicate,
-             collect, tags, versions, revision, roundtrip, hooks, authors, modules, project_roots, status, search):
+             collect, tags, versions, revision, roundtrip, hooks, authors, modules, project_roots, status, search, trusted):
     with tempfile.TemporaryDirectory(dir=base, prefix="checkout π ") as tmp:
         root = Path(tmp)
         env = dict(PATH="/usr/bin", HOME=tmp, XDG_CACHE_HOME=tmp, GIT_ALLOW_PROTOCOL="",
@@ -34,6 +34,15 @@ def exercise(base, integrity, links, constraints, canon, root_cons, pin, predica
             result = subprocess.run([app, *args], cwd=root, env=env, capture_output=True, timeout=20)
             assert (result.returncode, result.stdout, result.stderr) == (status, output, b""), result
             assert marker.read_text() == "untouched"
+
+        run(trusted, "")
+        deps = "[dependencies]\n"
+        run(trusted, deps + 'a={trusted=true}\nb={trusted=1}', status=23,
+            output=b"dependency b key trusted must be a bool")
+        variants = ("{trusted=true}", "{trusted=false}", '{path="local"}', '"v1"')
+        rows = [f"dep{n}={variants[n % 4]}" for n in range(96)]
+        run(trusted, deps + "\n".join(rows),
+            output="".join(f"dep{n}\n" for n in range(0, 96, 4)).encode())
 
         kit = root / "kit π"
         kit.mkdir()
@@ -320,7 +329,7 @@ def gate(base, build, spool, deps, tls):
         apps = []
         for case in ("integrity", "links", "constraints", "canon", "root", "pin", "predicate",
                      "collect", "tags", "versions", "revision", "roundtrip", "hooks", "authors",
-                     "modules", "project_roots", "status", "search"):
+                     "modules", "project_roots", "status", "search", "trusted"):
             source = base / (case + ".coil")
             source.write_bytes(Path(f"tests/runtime_free_checkout_{case}.coil.in").read_bytes())
             app = base / f"{case}-{mode}"
@@ -341,7 +350,7 @@ def gate(base, build, spool, deps, tls):
                 inputs = link_map.read_text()
                 assert all(name not in inputs for name in ("libcoil.a", "coil_rt_", "coil_native_run", ".rlib"))
                 print(case, "link map clean")
-                if case in ("tags", "hooks"):
+                if case in ("tags", "hooks", "trusted"):
                     # Test both text lanes, watched replacements and the failure
                     # arm. The adapter verifies that all owners have drained.
                     env = dict(os.environ, COIL_RT_LIB=str(archive),
@@ -350,6 +359,21 @@ def gate(base, build, spool, deps, tls):
                     probe = base / f"{case}-probe"
                     subprocess.run([build / "coil", "package", *roots, *flags[:-1],
                                     "--no-build-cache", source, "-o", probe], env=env, check=True)
+                if case == "trusted":
+                    # A second retained lookup follows a successful append.
+                    # Only the final discarded write can fail nonfatally.
+                    for flag, count, status, expected in (
+                        ("false", 119, 0, b"a\n"),
+                        ("1", 120, 23, b"dependency b key trusted must be a bool"),
+                    ):
+                        arg = "[dependencies]\na={trusted=true}\nb={trusted=" + flag + "}"
+                        for n in range(count + 2):
+                            result = subprocess.run([probe, arg], cwd=base, timeout=10, capture_output=True,
+                                                    env=dict(RF_FAULT=str(n), RF_PARSE_CASE="1", RF_RECORD_EXIT="1"))
+                            code = status if n in (0, count, count + 1) else 1
+                            output = expected if n in (0, count + 1) else b""
+                            assert (result.returncode, result.stdout, result.stderr) == (code, output, b""), (n, result)
+                    print("239 nested lookup allocation failures passed")
                 if case == "hooks":
                     # Each visit allocates two result lanes, then writes a
                     # marker. Only discarded write failures are recoverable.

@@ -5682,8 +5682,17 @@ impl<'a> Pool<'a> {
                         let passes_record = kinds
                             .iter()
                             .any(|k| matches!(k, Kind::Record(_) | Kind::Exclusive(_)));
-                        let short_loan = args.iter().any(|a| short_loans.remove(a))
-                            || args.iter().any(|v| repeated_records.contains(v));
+                        let immediate = args.iter().any(|a| short_loans.remove(a));
+                        let short_loan = immediate || args.iter().any(|v| repeated_records.contains(v));
+                        // A repeated, independently rooted snapshot can be the
+                        // receiver of another retained lookup. Do not extend
+                        // the single-call loan from a reused scratch slot.
+                        let nested_key = match kinds.as_slice() {
+                            [Kind::Record(key), Kind::Text | Kind::Word]
+                                if !immediate && repeated_records.contains(&args[0])
+                                    && backedges.iter().any(|edge| edge.contains(&bid)) => Some(*key),
+                            _ => None,
+                        };
                         if short_loan && !kinds.iter().all(|kind| matches!(kind,Kind::Record(_)|Kind::Text|Kind::Word|Kind::Words)){return None;}
                         let borrows_records=kinds.iter().any(|k|matches!(k,Kind::RecordRows(_)) || matches!(k,Kind::Inline(s) if !s.is_variant()));
                         let mut packed_output=None;
@@ -5740,7 +5749,10 @@ impl<'a> Pool<'a> {
                             return None;
                         }
                         if borrows_records && !matches!(returned,Kind::IndependentRows|Kind::Word|Kind::Owned){return None;}
-                        if short_loan && !matches!(returned,Kind::Word | Kind::Owned | Kind::TextResult){return None;}
+                        if short_loan && !matches!(returned,Kind::Word | Kind::Owned | Kind::TextResult)
+                            && !matches!(returned, Kind::Indexed { key, optional: false } if nested_key == Some(key)) {
+                            return None;
+                        }
                         if pending_options.remove(dest) && !matches!(returned,Kind::Tagged|Kind::OwnedTagged){return None;}
                         if returned==Kind::ScalarPair {
                             pending_pairs.remove(&(*dest,(*dest_hi)?));
