@@ -395,6 +395,14 @@ pub(super) fn ordinary(f: &MirFunc, verified: &BTreeSet<u32>) -> bool {
                     ..
                 } => true,
                 Call { target, .. } => verified.contains(&target.0),
+                // A checked integer error ends the process through rf_exit
+                // with status 1, like allocator failure: it never unwinds a
+                // Coil pad, so it cannot skip a defer that would have run.
+                Bin {
+                    op: MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul,
+                    ty: MirTy::I64,
+                    ..
+                } => true,
                 // write_from returns at most length-offset (or a small negative status).
                 Bin {
                     op: MirBinOp::Add,

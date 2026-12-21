@@ -205,6 +205,12 @@ prints the hosted first line with its source location and exits through
 the active text and vector cleanup chain. No backtrace, catches, general
 panic unwinding or checks across live finalizer owners are supported.
 
+A `defer` runs on the normal exits of its frame only. The compiler inlines
+it there and accepts the frame when nothing in it can unwind: verified
+calls and checked integer arithmetic, whose error ends the process like
+allocator failure. The hosted build prints the panic and runs the defers
+on such an error; the strict one exits with status 1 without them.
+
 The strict backend consumes typed MIR before the managed backend's
 reference-count pass. It borrows arguments, literals and read-only
 one- and two-lane raw tables restored from the compiler snapshot. Only length
