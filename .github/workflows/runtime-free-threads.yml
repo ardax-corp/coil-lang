@@ -1,14 +1,14 @@
 name: Runtime-free AOT
 on:
   pull_request:
-    branches: [codex/runtime-free-owners]
+    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
   native:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-queries'
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-aot'
     strategy:
       fail-fast: false
       matrix:
