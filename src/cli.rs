@@ -570,6 +570,12 @@ fn cli_from(
     }
 }
 
+/// The `--root` directories; `--package` / `--dep` go to every pipeline.
+fn take_roots(roots: RootFlags) -> Result<Vec<PathBuf>, String> {
+    roots.install_packages()?;
+    Ok(roots.root)
+}
+
 fn require_hy_entry(filename: &str) -> Result<(), String> {
     if filename.is_empty() {
         Err("missing input file (pass a .coil file or `--entry`)".into())
@@ -619,7 +625,7 @@ impl RawCli {
                         self.opt,
                         self.profile,
                         self.grants,
-                        self.roots.root,
+                        take_roots(self.roots)?,
                     )
                 };
                 CliArgs { opt_level: mir_level.unwrap_or(cli.opt_level), ..cli }
@@ -739,7 +745,7 @@ impl RawCli {
                         opt,
                         profile,
                         grants,
-                        roots.root,
+                        take_roots(roots)?,
                     )
                 }
             }
@@ -817,7 +823,7 @@ impl RawCli {
                         opt,
                         profile,
                         grants,
-                        roots.root,
+                        take_roots(roots)?,
                     )
                 };
                 // `comptime if` decides for the target the package is for.
@@ -877,7 +883,7 @@ impl RawCli {
                     opt,
                     profile,
                     grants,
-                    roots.root,
+                    take_roots(roots)?,
                 )
             }
             Some(RawCommand::Debug {
@@ -925,7 +931,7 @@ impl RawCli {
                     OptLevelFlags::default(),
                     CompileProfileFlags::default(),
                     grants,
-                    roots.root,
+                    take_roots(roots)?,
                 )
             }
         })

@@ -419,11 +419,30 @@ pub struct RootFlags {
     /// Extra module search directory (repeatable). Default is `src` under cwd.
     #[arg(long = "root", value_name = "DIR", action = clap::ArgAction::Append)]
     pub root: Vec<PathBuf>,
+    /// Module root of dependency package NAME (repeatable). With any
+    /// `--package`, each package resolves `use` on its own: see `--dep`.
+    #[arg(long = "package", value_name = "NAME=DIR", action = clap::ArgAction::Append)]
+    pub package: Vec<String>,
+    /// The project (or package FROM) imports package NAME, under PREFIX
+    /// when given (`use PREFIX::module`). Repeatable.
+    #[arg(long = "dep", value_name = "[FROM/]NAME[:PREFIX]", action = clap::ArgAction::Append)]
+    pub dep: Vec<String>,
 }
 
 impl RootFlags {
     pub fn is_set(&self) -> bool {
-        !self.root.is_empty()
+        !self.root.is_empty() || !self.package.is_empty() || !self.dep.is_empty()
+    }
+
+    /// Hand `--package` / `--dep` to every pipeline of this process.
+    pub fn install_packages(&self) -> Result<(), String> {
+        if self.package.is_empty() && self.dep.is_empty() {
+            return Ok(());
+        }
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let packages = compiler::Packages::parse(&self.package, &self.dep, &cwd)?;
+        compiler::install_cli_packages(packages);
+        Ok(())
     }
 }
 

@@ -13,7 +13,7 @@ use std::{
 use reporting::Message;
 
 use crate::{
-    default_module_roots, module_roots::namespace_of_in_roots, BareCases, Checker, DefId, ModuleId,
+    default_module_roots, BareCases, Checker, DefId, ModuleId,
     Pipeline, SymbolIndex, SymbolKind,
 };
 
@@ -222,12 +222,7 @@ impl ProjectIndex {
         let ns = if self.pipeline.entry_file() == Some(path) {
             String::new()
         } else {
-            namespace_of_in_roots(
-                self.pipeline.module_roots(),
-                self.pipeline.project_root(),
-                path,
-            )
-            .unwrap_or_default()
+            self.pipeline.module_namespace(path).unwrap_or_default()
         };
         self.checker().def_interner().module_id(&ns)
     }

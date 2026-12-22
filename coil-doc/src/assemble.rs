@@ -42,6 +42,8 @@ pub fn module_id(lib: &str, module: &str) -> String {
 struct Index {
     keys: HashMap<String, String>,
     deps: Vec<String>,
+    /// Prefix -> library key of a dependency imported under a prefix.
+    prefixes: std::collections::BTreeMap<String, String>,
     /// Module paths that exist (for parent-relative lookups).
     modules: Vec<String>,
 }
@@ -73,7 +75,7 @@ impl Resolver {
         let mut libs = HashMap::new();
         for lib in &set.libraries {
             let key = &lib.key;
-            let mut idx = Index { keys: HashMap::new(), deps: lib.deps.clone(), modules: lib.modules.iter().map(|m| m.path.clone()).collect() };
+            let mut idx = Index { keys: HashMap::new(), deps: lib.deps.clone(), prefixes: lib.prefixes.clone(), modules: lib.modules.iter().map(|m| m.path.clone()).collect() };
             if let Some(types) = lib.modules.iter().find(|m| m.path == "types" && m.origin == model::Origin::Builtin) {
                 for it in &types.items {
                     idx.put(it.name.clone(), it.id.clone());
@@ -127,8 +129,22 @@ impl Resolver {
         if !ok {
             return None;
         }
+        let here = self.libs.get(cx.lib);
+        // `stdlib::io::sync` where this library imports the stdlib under
+        // `stdlib`: that library's `io::sync`, and nothing else.
+        if let Some((head, rest)) = c.split_once("::")
+            && let Some(dep) = here.and_then(|l| l.prefixes.get(head))
+        {
+            let lib = self.libs.get(dep)?;
+            let id = lib.keys.get(rest)?;
+            return (id != cx.this).then(|| id.clone());
+        }
         let mut order = vec![cx.lib.to_owned()];
-        order.extend(self.libs.get(cx.lib).map(|l| l.deps.clone()).unwrap_or_default());
+        // A prefixed dependency is reached through its prefix only.
+        order.extend(
+            here.map(|l| l.deps.iter().filter(|d| !l.prefixes.values().any(|p| p == *d)).cloned().collect::<Vec<_>>())
+                .unwrap_or_default(),
+        );
         let libs: Vec<&Index> = order.iter().filter_map(|k| self.libs.get(k)).collect();
         let mut tries = Vec::new();
         if let Some(ty) = cx.ty {
@@ -215,7 +231,7 @@ pub fn assemble(libs: &[BuiltLibrary]) -> DocSet {
     let mut resolver = Resolver { libs: HashMap::new() };
     for lib in libs {
         let key = &lib.spec.key;
-        let mut idx = Index { keys: HashMap::new(), deps: lib.spec.deps.clone(), modules: lib.modules.iter().map(|m| m.path.clone()).collect() };
+        let mut idx = Index { keys: HashMap::new(), deps: lib.spec.deps.clone(), prefixes: lib.spec.prefixes.clone(), modules: lib.modules.iter().map(|m| m.path.clone()).collect() };
         // Primitive type names win over same-named modules (`string`).
         if let Some(types) = lib.modules.iter().find(|m| m.path == "types" && m.origin == model::Origin::Builtin) {
             for it in &types.items {
@@ -307,6 +323,7 @@ pub fn assemble(libs: &[BuiltLibrary]) -> DocSet {
             repo: lib.spec.repo.clone(),
             commit: lib.spec.commit.clone(),
             deps: lib.spec.deps.clone(),
+            prefixes: lib.spec.prefixes.clone(),
             modules,
             out: lib.spec.out.clone(),
             base_url: lib.spec.base_url.clone(),

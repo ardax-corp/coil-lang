@@ -23,7 +23,7 @@ pub(crate) fn rich_hover(
         return macro_hover(state, uri, text, name);
     }
     if after.starts_with("::")
-        && let Some(markdown) = module_hover(state, text, range)
+        && let Some(markdown) = module_hover(state, uri, text, range)
     {
         return Some(markdown);
     }
@@ -182,7 +182,7 @@ fn declaration_hover(
     let decl = find_decl(ast, &source, name, at)?;
     // A local function's name hovered bare is the only form `use` can name.
     let import = (bare && decl.top_level && location.uri != *from)
-        .then(|| import_line(state, &path, name))
+        .then(|| import_line(state, from, &path, name))
         .flatten();
     let hover = hover_text(&decl.signature, import.as_deref(), decl.docs.as_deref());
     Some(match coverage_note(state, &path, &source, name, at) {
@@ -326,34 +326,56 @@ fn field_decl(field: &Output<'_>, source: &str, name: &str, at: usize) -> Option
 /// (`geo/Point.coil` holds `geo::Point`).
 /// A module segment of a `use` path (`fs` in `use io::fs::{read}`): the
 /// module's `//!` docs, when a workspace file is that module and has some.
-fn module_hover(state: &ServerState, text: &str, range: &Range<usize>) -> Option<String> {
+fn module_hover(state: &ServerState, uri: &Uri, text: &str, range: &Range<usize>) -> Option<String> {
     let line_start = text[..range.start].rfind('\n').map_or(0, |n| n + 1);
     let head = &text[line_start..range.end];
     let path = head.rsplit_once("use ")?.1.trim();
     if path.is_empty() || !path.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':') {
         return None;
     }
-    let segments: Vec<&str> = path.split("::").collect();
-    let root = state.workspace_root.as_ref()?;
-    for module_root in lsp_module_roots(root, &state.extra_roots) {
-        let module_root = if module_root.is_absolute() { module_root } else { root.join(module_root) };
-        let base = segments.iter().fold(module_root, |p, s| p.join(s));
-        for ext in ["coil", "hy"] {
-            let file = base.with_extension(ext);
-            let Ok(source) = std::fs::read_to_string(&file) else { continue };
-            let docs = parser::doc_examples::module_docs(&source);
-            if docs.is_empty() {
-                return None;
-            }
-            return Some(hover_text(&format!("module {path}"), None, Some(&docs)));
-        }
+    let segments: Vec<String> = path.split("::").map(str::to_owned).collect();
+    let (last, module) = segments.split_last()?;
+    let file = use_target(state, uri, module, last)?;
+    // `a::b` is a module when its own file is `a/b.coil`, not an item of `a.coil`.
+    if file.file_stem().and_then(|s| s.to_str()) != Some(last.as_str()) {
+        return None;
     }
-    None
+    let source = std::fs::read_to_string(&file).ok()?;
+    let docs = parser::doc_examples::module_docs(&source);
+    if docs.is_empty() {
+        return None;
+    }
+    Some(hover_text(&format!("module {path}"), None, Some(&docs)))
 }
 
-fn import_line(state: &ServerState, file: &Path, name: &str) -> Option<String> {
+/// The file `use path::name` imports when written in the file `uri`: the
+/// way the build resolves it, through that file's package and its prefixes.
+pub(crate) fn use_target(state: &ServerState, uri: &Uri, path: &[String], name: &str) -> Option<PathBuf> {
+    let from = uri_path(uri).unwrap_or_default();
+    if let Some(index) = &state.project_index {
+        return index.pipeline().import_target(&from, path, name);
+    }
     let root = state.workspace_root.as_ref()?;
-    let module = module_roots_of(root, &state.extra_roots)
+    compiler::resolve_use_in_roots(&module_roots_of(root, &state.extra_roots), root, path, name)
+}
+
+fn import_line(state: &ServerState, from: &Uri, file: &Path, name: &str) -> Option<String> {
+    let module = module_spelling(state, &uri_path(from).unwrap_or_default(), file)?;
+    let mut segments: Vec<&str> = module.split("::").collect();
+    if segments.last() != Some(&name) {
+        segments.push(name);
+    }
+    Some(format!("use {};", segments.join("::")))
+}
+
+/// How `from` names the module `file` in a `use` (with the prefix its
+/// project imports that package under); `None` when it cannot import it.
+pub(crate) fn module_spelling(state: &ServerState, from: &Path, file: &Path) -> Option<String> {
+    if let Some(index) = &state.project_index {
+        return index.pipeline().import_spelling(from, file);
+    }
+    let root = state.workspace_root.as_ref()?;
+    module_roots_of(root, &state.extra_roots)
         .iter()
         .filter_map(|module_root| file.strip_prefix(module_root).ok())
         .map(|rel| {
@@ -361,13 +383,9 @@ fn import_line(state: &ServerState, file: &Path, name: &str) -> Option<String> {
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
+                .join("::")
         })
-        .min_by_key(|segments| segments.join("::").len())?;
-    let mut segments = module;
-    if segments.last().map(String::as_str) != Some(name) {
-        segments.push(name.to_owned());
-    }
-    Some(format!("use {};", segments.join("::")))
+        .min_by_key(|module| module.len())
 }
 
 /// `name!` hover: every `macro name(…)` overload's signature and docs from
@@ -383,9 +401,7 @@ fn macro_hover(state: &ServerState, uri: &Uri, text: &str, name: &str) -> Option
     });
     let (source, file, macro_name) = match target {
         Some((path, item)) => {
-            let root = state.workspace_root.as_ref()?;
-            let roots = module_roots_of(root, &state.extra_roots);
-            let file = compiler::resolve_use_in_roots(&roots, root, &path, &item)?;
+            let file = use_target(state, uri, &path, &item)?;
             (std::fs::read_to_string(&file).ok()?, Some(file), item)
         }
         // Declared in this file.
@@ -413,7 +429,7 @@ fn macro_hover(state: &ServerState, uri: &Uri, text: &str, name: &str) -> Option
     }
     let import = file
         .filter(|file| uri_path(uri).as_ref() != Some(file))
-        .and_then(|file| import_line(state, &file, &macro_name));
+        .and_then(|file| import_line(state, uri, &file, &macro_name));
     Some(hover_text(&signatures.join("\n"), import.as_deref(), Some(&docs.join("\n\n"))))
 }
 

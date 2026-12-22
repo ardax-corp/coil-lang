@@ -110,6 +110,10 @@ fn main() {
             exit(1);
         }
     };
+    if let Err(msg) = cli.roots.install_packages() {
+        print_cli_error(&msg);
+        exit(1);
+    }
     let filename = match merge_entry(cli.file.clone(), cli.entry_flag.entry.clone()) {
         Ok(name) if !name.is_empty() => name,
         Ok(_) => {

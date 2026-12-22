@@ -31,6 +31,7 @@ fn sample_set(dir: &Path) -> DocSet {
         source_url: Some("https://example.com/{commit}/{path}#L{line}".into()),
         intros: None,
         deps: Vec::new(),
+        prefixes: Default::default(),
         builtins: None,
         all: false,
         auto_modules: Vec::new(),
