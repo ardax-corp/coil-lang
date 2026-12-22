@@ -645,6 +645,9 @@ pub struct Checker {
     /// Bare constructor patterns (`Some(v)`, `None`, `Red`) resolved to their
     /// enum's registry key, by pattern span (#1352).
     bare_patterns_by_span: HashMap<(usize, usize), String>,
+    /// Pattern names that name an integer `const` (#3503), by span: the
+    /// arm matches the const's value.
+    const_patterns_by_span: HashMap<(usize, usize), i64>,
 
     /// The stub the impl pre-pass registered for each `impl Trait for ..`,
     /// by module, trait and the impl's span (in source order where a macro

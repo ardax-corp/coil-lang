@@ -231,6 +231,28 @@ impl Checker {
                         &unit_pattern
                     }
                     BarePattern::Failed => return expected_ty.clone(),
+                    // A `const` in scope matches its value (#3503).
+                    BarePattern::Binding if self.is_const_binding(name) => {
+                        match self.const_fold_env.get(*name).copied() {
+                            Some(crate::typechecking::const_eval::ConstVal::Int(v)) => {
+                                self.record_bare_case(span);
+                                self.const_patterns_by_span.insert((span.start, span.end), v);
+                                unit_pattern = Pattern::Integer(v);
+                                &unit_pattern
+                            }
+                            _ => {
+                                let mut msg = Message::error(
+                                    ErrorCode::ConstNotComputable,
+                                    format!("a match arm can name only an integer `const` known at compile time, and `{name}` is not one"),
+                                    pattern_range.clone(),
+                                );
+                                msg.with_help(format!("compare with `==` in an `if`, or bind another name than `{name}`"));
+                                self.messages.push(msg);
+                                self.record_bare_case(span);
+                                return expected_ty.clone();
+                            }
+                        }
+                    }
                     BarePattern::Binding => &pattern.1,
                 }
             }
