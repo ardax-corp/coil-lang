@@ -205,8 +205,9 @@ on the ordinary runtime.
 
 Not there yet:
 
-- C functions have to be linked into the executable (`--link-static`,
-  `--link-shared` or the C library). A library that is only opened at run time is refused.
+- C functions have to be linked into the executable (`--ffi-native`,
+  `--link-static` or the C library). A program that names a system library
+  of another system is refused, where the ordinary runtime panics at start.
 - `extern fn` exports and the C embedding API (`--emit lib|obj`).
 - `--memory gc` is refused (there is no tracing collector), and so is a
   strategy that overrides the runtime's hooks (`examples/collector`).

@@ -414,7 +414,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             let bound: HashSet<&str> = statics.iter().map(|(_, sym)| sym.as_str()).collect();
             let missing: std::collections::BTreeSet<&str> = extern_symbols(bodies, &plan).into_iter().filter(|s| !bound.contains(s)).collect();
             return Err(format!(
-                "--runtime coil calls only C functions linked into the executable, and the program loads others when it starts ({}): link their library with `--link-static` or `--link-shared`",
+                "--runtime coil calls only C functions linked into the executable, and the program loads others when it starts ({}): link their library with `--ffi-native` or `--link-static`",
                 missing.into_iter().collect::<Vec<_>>().join(", ")
             ));
         }
