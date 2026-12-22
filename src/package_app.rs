@@ -127,6 +127,7 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
         target_cpu: link.target_cpu.clone(),
         target: link.target.backend_triple(),
         coil_runtime: link.runtime == RuntimeKind::Coil,
+        memory_options: pipeline.memory_options(),
         strings: if link.runtime == RuntimeKind::Coil { program.strings.clone() } else { Vec::new() },
         constants: if link.runtime == RuntimeKind::Coil { program.constants.clone() } else { Vec::new() },
         report_debug: (link.runtime == RuntimeKind::Coil).then(|| {
@@ -235,6 +236,10 @@ fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
         exit(1);
     };
     if link.runtime == RuntimeKind::Coil {
+        if let Some(hooks) = pipeline.strategy_overrides() {
+            eprintln!("error: --runtime coil has its own collector and no strategy hooks: the program's strategy overrides {hooks}");
+            exit(1);
+        }
         let object = match aot_object(pipeline, bodies, link, package, program) {
             Ok(o) => o,
             Err(e) => return fallback(e),

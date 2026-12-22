@@ -376,7 +376,9 @@ pub fn vector_op(inst: &super::MirInst) -> Option<VectorOp> {
 pub fn ffi_use(bodies: &[NativeBody], strings: &[String]) -> (bool, Vec<String>) {
     let mut uses = false;
     let mut names: Vec<String> = Vec::new();
-    for b in bodies {
+    // The runtime written in Coil calls the C library, no library of the
+    // program's.
+    for b in bodies.iter().filter(|b| !common::is_runtime_body(&b.name)) {
         let literals: std::collections::HashMap<super::ValueId, u32> = b
             .mir
             .blocks
