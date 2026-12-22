@@ -34,6 +34,11 @@ lock records the target's OS and architecture, and `--ffi-native` rows name
 the target's library files (`tls.dll`, `libtls.dylib`). `--check-native` is
 skipped for another target (it looks on this machine).
 
+With `--runtime coil` ([coil-runtime-aot.md](coil-runtime-aot.md)) the object
+holds its runtime, so any C compiler for the target links it: set `CC`
+(`CC=aarch64-linux-gnu-gcc`, also for the glibc targets). Without `CC` the
+target's kit links it, minus the kit's `libcoil.a`; `--emit` needs neither.
+
 ## Where kits and lld are found
 
 A kit is a directory `targets/<triple>/`, looked for under, in order
