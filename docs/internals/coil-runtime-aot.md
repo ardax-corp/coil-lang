@@ -158,6 +158,14 @@ the families a program calls are linked, so a program with no files carries
 no file code. `RUNTIME_TEXTS` holds the runtime's own messages, which
 `rt.coil` names as `MSG_<name>`.
 
+The runtime compiles as a program of its own
+(`src/package_app/coil_runtime.rs`), always optimized, and its MIR joins the
+program's when the object is made. None of the program's flags reaches it,
+so its MIR is kept in `~/.cache/coil/runtime`, named by the compiler build,
+the runtime's source and the target. The first package for a target compiles
+it (about 5 s); later ones read it, and spend most of their time on the
+program.
+
 `scripts/coil_runtime_parity.py` packages programs both ways and compares
 stdout, stderr and the exit status; it counts the programs the Coil runtime
 refuses and what they need. Its `--target`, `--cc` and `--runner` options

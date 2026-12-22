@@ -18,6 +18,8 @@ use rkyv::rancor::Error;
 use sha2::{Digest, Sha256};
 
 #[cfg(not(target_family = "wasm"))]
+mod coil_runtime;
+#[cfg(not(target_family = "wasm"))]
 mod runtime_free;
 
 use crate::fail_and_exit;
@@ -186,10 +188,11 @@ fn framework_link_args(target: Target, externs: &[(String, String)]) -> Vec<Stri
     args
 }
 
-/// The body id of an AOT executable's `__start`: past every body's.
+/// The body id of an AOT executable's `__start`: past every body's of the
+/// program.
 #[cfg(not(target_family = "wasm"))]
 fn start_id(bodies: &[compiler::native_mir::NativeBody]) -> u32 {
-    bodies.iter().filter_map(|b| b.entry).map(|l| l.0 + 1).max().unwrap_or(0) + 1
+    bodies.iter().filter(|b| !common::is_runtime_body(&b.name)).filter_map(|b| b.entry).map(|l| l.0 + 1).max().unwrap_or(0) + 1
 }
 
 /// What an AOT executable is made from: `bodies` with `__start`
@@ -293,6 +296,10 @@ fn coil_runtime_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
     if let Some(hooks) = pipeline.strategy_overrides() {
         return Err(format!("--runtime coil has its own collector and no strategy hooks: the program's strategy overrides {hooks}"));
     }
+    let mut all = bodies.to_vec();
+    // Past the program's labels, and its start's id ([`start_id`]).
+    all.extend(coil_runtime::bodies(link.target, start_id(bodies) + 1)?);
+    let bodies = &all[..];
     let object = aot_object(pipeline, bodies, link, package, program)?;
     if let Some(gaps) = coil_runtime_gaps(bodies, &object) {
         return Err(gaps);
@@ -1429,8 +1436,6 @@ pub fn cmd_package(
         } else {
             compiler::native_mir::start_native_capture();
         }
-        // The runtime written in Coil compiles with the program.
-        compiler::native_mir::set_coil_runtime(link.runtime == RuntimeKind::Coil);
     }
     let program = compile_program(pipeline, filename);
     // Notes below and errors go to a clean line.

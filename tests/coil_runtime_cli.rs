@@ -67,8 +67,7 @@ fn tasks_run_on_the_coil_scheduler() {
     assert_eq!(stdout(&run), TASKS_OUT);
 }
 
-/// The runtime is compiled at the program's optimization level, so its
-/// `#[no_alloc]` bodies must hold without the optimizer too.
+/// The runtime stays optimized when the program is not.
 #[test]
 fn an_unoptimized_program_runs_the_same() {
     let dir = std::env::temp_dir().join(format!("coil_runtime_src_o0_{}", std::process::id()));
@@ -79,6 +78,36 @@ fn an_unoptimized_program_runs_the_same() {
     let run = run_flags("o0", &file, &["-O0"], |app| Command::new(app));
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
     assert_eq!(stdout(&run), TASKS_OUT);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The runtime's MIR is kept between packages; an entry that does not read
+/// is compiled again.
+#[test]
+fn the_compiled_runtime_is_cached() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let dir = std::env::temp_dir().join(format!("coil_runtime_cache_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("app.coil"), "fn main() {\n    panic \"hi\";\n}\n").unwrap();
+    let package = || {
+        let app = dir.join("app");
+        let mut cmd = Command::new(&bin);
+        cmd.arg("package").arg(dir.join("app.coil")).args(["--runtime", "coil", "-o"]).arg(&app);
+        let made = cmd.env("XDG_CACHE_HOME", dir.join("cache")).output().expect("spawn coil package");
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let run = Command::new(&app).output().expect("run the packaged program");
+        assert!(String::from_utf8_lossy(&run.stderr).starts_with("panic: hi"));
+        let entries: Vec<PathBuf> = std::fs::read_dir(dir.join("cache/coil/runtime")).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        entries[0].clone()
+    };
+    let entry = package();
+    let bytes = std::fs::read(&entry).unwrap();
+    std::fs::write(&entry, &bytes[..bytes.len() / 2]).unwrap();
+    assert_eq!(package(), entry);
+    assert_eq!(std::fs::read(&entry).unwrap(), bytes);
+    assert_eq!(package(), entry);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
