@@ -378,6 +378,14 @@ those buffers keep their existing allocation paths. Use
 Guarded stacks require OS protection. Neither interface replaces the
 collectors or the compiler's ownership rules.
 
+### The runtime written in Coil
+
+`coil package --emit lib --runtime coil` puts the runtime written in Coil in
+the library, so the host links no `libcoil.a`
+([coil-runtime-aot.md](coil-runtime-aot.md)). The header and the behaviour
+are the same, but `coil_set_chunk_allocator` returns 0: that heap is one
+reserved range of addresses. Supply byte storage and threads as above.
+
 ## Phase 6: building for a host, and native debuggers
 
 - **spool.** `[package] kind = "lib"` makes `spool build` run `coil package

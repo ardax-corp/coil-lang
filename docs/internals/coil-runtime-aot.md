@@ -143,9 +143,11 @@ arena regions, `io::capture`, `#[realtime]` checks, module values restored
 at startup, pending `defer`s after a panic, the terminal (`io::tty`), child
 processes, signals, TCP and UDP sockets with name lookup, and calls to C
 libraries (variadic ones, structs by value, function pointers, callbacks,
-also from a thread C started).
-`tests/coil_runtime_cli.rs` holds the regression
-tests; `tests/signal_handlers_cli.rs` runs its programs on both runtimes. A
+also from a thread C started), and libraries for a C host
+(`--emit lib|obj`, `extern fn`, the embedding API).
+`tests/coil_runtime_cli.rs` holds the regression tests;
+`tests/signal_handlers_cli.rs` and the embedding tests of
+`tests/package_cli.rs` run their programs on both runtimes. A
 program that needs a helper or host native without a Coil body fails to
 package with the list.
 
@@ -198,6 +200,17 @@ thread C started. A panic in a callback returns zero to C and goes on when
 the C call returns to Coil, with the whole trace; on a thread C started it
 ends the program.
 
+A library for a C host ([embedding.md](embedding.md)) holds its runtime in
+the same object: no `libcoil.a` to link. `RUNTIME_EMBED_ENTRIES` names the
+body of each C API function. `coil_runtime_new` copies the context the
+library was built with into a runtime of its own (heap, statics, pool,
+handles), runs the startup on that runtime's stack and attaches it to the
+thread. An `extern fn`'s wrapper calls `export` with its signature word: the
+arguments become Coil values, the function runs on the runtime's stack, and
+a panic leaves the runtime panicked instead of ending the process. The
+runtime's own buffers go through `em_malloc` and its siblings, which use the
+host's byte allocator when it gave one.
+
 Functions and tables get a section each, so the link drops what a program
 does not reach. The executable carries no archive, only the native lock
 `coil natives dump` reads: a stripped hello world is 190 KB, against 1.5 MB
@@ -208,7 +221,11 @@ Not there yet:
 - C functions have to be linked into the executable (`--ffi-native`,
   `--link-static` or the C library). A program that names a system library
   of another system is refused, where the ordinary runtime panics at start.
-- `extern fn` exports and the C embedding API (`--emit lib|obj`).
+- `coil_set_chunk_allocator` is refused: the heap is one reserved range of
+  addresses, not chunks a host could map. `coil_runtime_load` belongs to the
+  JIT and is not in such a library.
+- In a library, `env::args` reads `/proc/self/cmdline`; off Linux it is
+  empty.
 - `--memory gc` is refused (there is no tracing collector), and so is a
   strategy that overrides the runtime's hooks (`examples/collector`).
 - The cycle collector stops only what does not run: it waits while another
