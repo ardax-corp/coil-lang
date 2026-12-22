@@ -188,23 +188,44 @@ fn programs_built_for_aarch64_run_the_same() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// What the runtime written in Coil does not do is refused, not ignored:
-/// a strategy's own hooks.
+/// A strategy's own hooks decide what the cycle pass keeps and where young
+/// slots come from.
+#[test]
+fn a_strategys_hooks_run() {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    for (dir, main, memory, out) in [
+        ("collector", "main", "fan_in", "2\n4\n"),
+        ("graph_collector", "main", "long_cycles", "2\ncut\n8\n10\n"),
+        ("closed_collector", "main", "root_dfs", "8\ngone\n8\n10\n"),
+        ("memory-demo", "custom", "bump", "sum 16129\nreleased slots available\nsecond list advanced cursor\n"),
+        ("memory-demo", "custom", "recycle", "sum 16129\nreleased slots available\nsecond list reused slots\n"),
+    ] {
+        let dir = examples.join(dir);
+        let flags = ["--memory", memory, "--allow-memory", "--fold-calls", "off", "--root", dir.to_str().unwrap()];
+        let run = run_flags(memory, &dir.join(format!("{main}.coil")), &flags, |app| Command::new(app));
+        assert!(run.status.success(), "{memory}: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(stdout(&run), out, "{memory}");
+    }
+}
+
+/// What the runtime written in Coil does not do is refused, not ignored: a
+/// hook that works on the tables of the ordinary runtime's slab.
 #[test]
 fn a_strategy_it_cannot_run_is_refused() {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
-    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/collector");
     let dir = std::env::temp_dir().join(format!("coil_runtime_refused_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let custom = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/memory-demo/custom.coil")).unwrap();
+    let hook = "impl Bump {\n    #[no_alloc]\n    pub static fn next_slot(int at, int slot) -> int {\n        return 0;\n    }\n";
+    std::fs::write(dir.join("app.coil"), custom.replacen("impl Bump {\n", hook, 1)).unwrap();
     let mut cmd = Command::new(&bin);
-    cmd.arg("package").arg(examples.join("main.coil")).args(["--runtime", "coil", "--memory", "fan_in", "--allow-memory"]);
-    cmd.arg("--root").arg(&examples).arg("-o").arg(dir.join("app"));
+    cmd.arg("package").arg(dir.join("app.coil")).args(["--runtime", "coil", "--memory", "bump", "--allow-memory", "-o"]).arg(dir.join("app"));
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
     let out = cmd.output().expect("spawn coil package");
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && err.contains("`mem::slab::cycle_keep`"), "{err}");
+    assert!(!out.status.success() && err.contains("`mem::slab::next_slot`"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -313,6 +334,8 @@ fn language_tests_pass() {
         "host/tty_natives",
         "mem/arena_drops",
         "mem/cycle_roots",
+        "mem/custom_bytes",
+        "mem/own_hooks",
         "mem/marksweep",
         "mem/marksweep_collect",
         "mem/marksweep_task_wait",
