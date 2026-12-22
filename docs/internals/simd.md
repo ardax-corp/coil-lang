@@ -4,6 +4,216 @@ Stable-Rust helpers over [`std::arch`](https://doc.rust-lang.org/stable/std/arch
 for dense numeric and byte kernels. Coil does **not** use nightly
 `portable_simd`.
 
+## Using SIMD from Coil
+
+`use simd::{add, sub, mul, div};` imports elementwise arithmetic on
+`Vec<float>`. The inputs must have equal lengths. Each function returns a
+fresh vector, processes two elements at a time and handles an odd final
+element with ordinary float arithmetic. Empty inputs produce an empty
+vector. Unequal lengths panic.
+
+For manual SIMD, `F64x2` is a pair of 64-bit floats in tuple order. Load
+lanes with a tuple expression and destructure the result to store them.
+For example, this function scales a pair and adds an offset.
+
+```coil
+use simd::{F64x2, add2, mul2};
+
+fn transform(F64x2 x, float scale, F64x2 offset) -> F64x2 {
+    return add2(mul2(x, (scale, scale)), offset);
+}
+```
+
+The low-level spellings below are available only on the indicated build
+target. Use `comptime if target::arch() == "x86_64"` or
+`comptime if target::arch() == "aarch64"` around their imports.
+All three columns take two `F64x2` arguments and return an `F64x2`.
+
+| Portable | x86-64 SSE2 | AArch64 NEON |
+| --- | --- | --- |
+| `add2` | `mm_add_pd` | `vaddq_f64` |
+| `sub2` | `mm_sub_pd` | `vsubq_f64` |
+| `mul2` | `mm_mul_pd` | `vmulq_f64` |
+| `div2` | `mm_div_pd` | `vdivq_f64` |
+
+These names specify the operation and lane layout. Cranelift chooses
+the instruction encoding for the target CPU. There is no runtime ISA
+probe. Run [the example](../../examples/simd.coil) with
+`coil --root ../coil-stdlib/src examples/simd.coil` to compare portable and
+target-specific code.
+
+### Wider vectors and integer lanes
+
+A fixed-width value is a flat tuple. The suffix on a portable operation
+gives its lane count. These operations preserve lane order.
+
+| Logical width | Float type | Integer type | Cranelift groups |
+| --- | --- | --- | --- |
+| 128 bits | `F64x2` | `I64x2` | 1 |
+| 256 bits | `F64x4` | `I64x4` | 2 |
+| 512 bits | `F64x8` | `I64x8` | 4 |
+
+For each width, append `2`, `4` or `8` to `add`, `sub`, `mul`, or `div`
+for floats. Integer `iadd`, `isub`, and `imul` with the same suffixes
+wrap each result modulo 2^64. The bitwise forms are `iand`, `ior` and
+`ixor`. Ordinary Coil `int` operators keep their overflow checks.
+
+```coil
+use simd::{I64x4, iadd4, imul4};
+
+fn double_product(I64x4 a, I64x4 b) -> I64x4 {
+    return imul4(iadd4(a, a), b);
+}
+```
+
+[The wide example](../../examples/simd_wide.coil) also shows how to select
+platform spellings with `comptime if`. On x86-64, use `mm_`, `mm256_`, or
+`mm512_` with the conventional operation suffix. For example,
+`mm256_add_pd` takes two `F64x4` values and `mm512_mullo_epi64` takes two
+`I64x8` values. Integer bitwise names include the width, as in
+`mm256_xor_si256`. On AArch64 the integer pair operations include
+`vaddq_s64`, `vsubq_s64`, `vandq_s64`, `vorrq_s64`, and `veorq_s64`.
+
+`splat32(x)` (x86-64 `mm_set1_epi32`) copies the low 32 bits of `x` into
+four packed 32-bit lanes. The result is an `I64x2` containing two copies
+per word. For example, `splat32(1)` returns `(4294967297, 4294967297)`.
+
+### Packed integer vectors
+
+For 128 bits of data, choose a lane layout at the operation. The packed
+types alias the same pair of words, so changing the layout just
+reinterprets the bits. Lane 0 starts at the least significant bit of the
+first word. There is no implicit lane conversion.
+
+| Layout | Pack a tuple | Broadcast | Unpack to signed integers |
+| --- | --- | --- | --- |
+| `I8x16` | `pack8` | `splat8` | `unpack8` |
+| `I16x8` | `pack16` | `splat16` | `unpack16` |
+| `I32x4` | `pack32` | `splat32` | `unpack32` |
+| `I64x2` | `(x, y)` | `(x, x)` | destructure the pair |
+
+Packing and broadcasting truncate to the lane width. For example,
+`unpack8(splat8(255))` yields sixteen copies of -1. Mask a sign-extended
+lane with 255 to read it as an unsigned byte. Keep intermediate values
+packed in hot code. A 16-element Coil tuple can allocate.
+
+```coil
+use simd::{I16x8, lt_i16x8, select_bits, splat16, sum_i16x8};
+
+fn sum_positive(I16x8 values) -> int {
+    let zero = splat16(0);
+    let positive = lt_i16x8(zero, values);
+    return sum_i16x8(select_bits(positive, values, zero));
+}
+```
+
+| Operation | Example | Semantics |
+| --- | --- | --- |
+| Arithmetic | `add_i8x16`, `sub_i16x8`, `mul_i32x4` | Wrap independently. For 64-bit lanes use `iadd2`, `isub2`, `imul2`. |
+| Compare | `eq_i32x4`, `lt_i32x4`, `ult_i32x4` | Equality, signed less than, unsigned less than. True sets every bit in that lane. |
+| Mask | `any_bits`, `all_bits`, `select_bits(mask, yes, no)` | Test or select individual bits. Comparison masks select whole lanes. |
+| Shuffle | `reverse_i8x16`, `zip_low_i8x16`, `zip_high_i8x16` | Reverse all lanes or interleave the low or high halves of two inputs, starting with the first input. |
+| Reduce | `sum_i16x8` | Sum signed lanes as an `int`. Only `sum_i64x2` can overflow and wraps. |
+
+The comparison, shuffle and sum suffixes also accept `i64x2`. For the
+platform spelling, x86-64 offers e.g. `mm_add_epi8`, `mm_cmpgt_epi16`
+and `mm_unpackhi_epi32`. AArch64 offers `vaddq_s8`, `vcltq_s16` and
+`vzip2q_s32`. Reverse the arguments when translating greater than to
+less than. All use the same packed layout.
+
+### Contiguous access
+
+| Storage | Load | Store | Elements touched |
+| --- | --- | --- | --- |
+| `Vec<byte>` | `load_bytes` | `store_bytes` | 16 bytes, least significant byte first |
+| `Vec<int>` | `iload2` | `istore2` | 2 words, any packed layout |
+| `Vec<float>` | `load2` | `store2` | 2 doubles |
+
+Pass the vector and a zero-based element index, then the packed value
+for a store. No 16-byte alignment is required. An invalid range panics.
+The store functions in the table check the full range before writing.
+Coil's copy-on-write rules still apply. The [byte example](../../examples/simd_packed.coil)
+reverses and increments one block in place. Handle a short tail separately.
+
+### Instruction selection
+
+Cranelift 0.138's x64 arithmetic lowering uses 128-bit XMM registers.
+The width in a name describes the value. Wider operations split into
+independent groups and may require tuple packing at call boundaries.
+The current backend does not emit YMM or ZMM arithmetic for these calls.
+
+`coil package --target-cpu` controls the available instructions. Only run
+the resulting binary on a compatible CPU. The JIT uses the host CPU.
+On x86-64 the following operations illustrate the available encodings.
+
+| CPU feature | Operation | Example instruction |
+| --- | --- | --- |
+| AVX | `add2` | `vaddpd` |
+| AVX2 | `splat32` | `vpbroadcastd` |
+| AVX-512DQ and VL | `imul2` | `vpmullq` |
+
+After building the release compiler, run
+`python3 scripts/check_simd_codegen.py` with an x86-64-capable `objdump`
+on PATH. It compiles the same Coil program for `x86-64`, `sandybridge`,
+`x86-64-v3`, and `x86-64-v4` and checks instruction selection without
+executing the generated objects. Use `--objdump` to select a cross tool.
+
+### Lowering
+
+The embedded [simd module](../../compiler/src/prelude/simd.coil) implements
+both APIs in Coil. The pair functions keep a separate MIR body with
+`#[inline(never)]` so their two arithmetic expressions stay together.
+The MIR interpreter and wasm can run these expressions as written.
+
+The native backend recognizes a single-block function taking four
+unboxed 64-bit floats or integers and returning exactly
+`(a0 op b0, a1 op b1)`. The two operations and their operand order must
+match. This also applies to
+equivalent user-defined functions. Cranelift builds two `f64x2` or `i64x2` operands,
+performs one packed operation and extracts both results into the normal
+two-word ABI. Direct calls with unboxed arguments can emit the operation
+at the call site. Other shapes retain normal Coil lowering. Constant
+folding may eliminate the work entirely.
+
+For narrow lanes, [the packed matcher](../../coil-native/src/packed.rs)
+checks the shifts, masks, operand order and complete set of instructions
+in the body. Cranelift lowers recognized expressions to packed arithmetic,
+comparisons or a constant byte shuffle. The byte product uses two
+halfword products to keep adjacent bytes independent. Signed reductions
+widen before adding. On x86-64 without SSSE3 the shuffle uses its Coil
+definition to avoid a helper call. The same applies to 64-bit comparisons
+without SSE4.2. The checked-in unrolled definitions can be regenerated with
+`python3 scripts/gen_simd_lanes.py` after building `coil-fmt`.
+
+Contiguous accesses test the array representation and both endpoints.
+The fast path emits one unaligned Cranelift vector load or store. The
+original checked operations handle a missed guard, including a different
+storage representation. Byte stores use this fast path only in builds
+that allow direct access to array storage.
+
+Direct calls to recognized loads and stores reuse the caller's array
+view. Within a basic block, the backend tracks the Cranelift vector for
+each exact pair of MIR values. Chained operations can consume the vector
+directly. A floating-point accumulator updated as a pair can carry its
+vector across the loop back edge while retaining scalar uses at exit.
+The compiler also records both words of an immediate integer
+tuple result as scalars before inserting reference counting.
+
+For a simple loop over array parameters with `i + 1 < n` and `i += 2`
+(or offset 15 and stride 16 for bytes), the backend can emit two copies.
+The fast copy requires a nonnegative start, a bounded limit, and compatible
+views covering the entire range through `n - 1`. Its body may only advance
+the index, define constants and run recognized block operations. Other
+calls could invalidate the views. A failed guard runs the original loop,
+so an unused partial block can still be shorter than the limit. The
+caller handles the scalar tail. See the [bulk benchmarks](../../scripts/bench_simd/README.md).
+
+The interpreter uses the existing scalar `prelude::num` wrapping
+primitives. Native code lowers these primitives directly and uses
+Cranelift splats for broadcasts. This API introduces no new
+runtime calls or vector type. The Rust kernels below serve existing
+compiler and runtime paths independently of this module.
+
 ## Why a workspace crate
 
 HostInvoke packed linear algebra (`machine/src/packed_la.rs`) batches matrix

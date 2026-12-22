@@ -1,0 +1,6 @@
+// @expected E0102 — mixing register widths in a single packed operation.
+use simd::iadd4;
+
+fn main() {
+    let _ = iadd4((1, 2), (3, 4, 5, 6));
+}

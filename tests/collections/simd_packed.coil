@@ -1,0 +1,196 @@
+use tests::assert;
+use target;
+use task::{scope, Scope, TaskError};
+use simd::{load_bytes, store_bytes, I8x16, I16x8, I32x4, pack8, unpack8, pack16, unpack16, pack32, unpack32, splat8, splat16, splat32, add_i8x16, sub_i8x16, mul_i8x16, add_i16x8, sub_i16x8, mul_i16x8, add_i32x4, sub_i32x4, mul_i32x4, lt_i8x16, ult_i8x16, eq_i8x16, eq_i16x8, lt_i16x8, ult_i16x8, eq_i32x4, lt_i32x4, ult_i32x4, eq_i64x2, lt_i64x2, ult_i64x2, any_bits, all_bits, select_bits, reverse_i8x16, reverse_i16x8, reverse_i32x4, reverse_i64x2, zip_low_i8x16, zip_high_i8x16, zip_low_i16x8, zip_high_i16x8, zip_low_i32x4, zip_high_i32x4, zip_low_i64x2, zip_high_i64x2, sum_i8x16, sum_i16x8, sum_i32x4, sum_i64x2, iload2, istore2, load2, store2};
+
+comptime if target::arch() == "x86_64" {
+    use simd::mm_add_epi8;
+    use simd::mm_cmpgt_epi16;
+    use simd::mm_unpackhi_epi32;
+} else if target::arch() == "aarch64" {
+    use simd::vaddq_s8;
+    use simd::vcltq_s16;
+    use simd::vzip2q_s32;
+}
+
+test("byte arithmetic truncates without carry between lanes") {
+    let a: I8x16 = pack8((black_box(127), 128, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 268));
+    let b = splat8(1);
+    assert!(unpack8(add_i8x16(a, b)) == (-128, -127, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13));
+    assert!(sub_i8x16(add_i8x16(a, b), b) == a);
+    assert!(
+        unpack8(mul_i8x16(a, a)) == (1, 0, 1, 0, 1, 4, 9, 16, 25, 36, 49, 64, 81, 100, 121, -112),
+    );
+    assert!(sum_i8x16(a) == 76);
+    assert!(sum_i8x16(splat8(black_box(128))) == -2048);
+    assert!(unpack8(reverse_i8x16(a)) == (12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, -1, -128, 127));
+    assert!(unpack8(zip_low_i8x16(a, b)) == (127, 1, -128, 1, -1, 1, 0, 1, 1, 1, 2, 1, 3, 1, 4, 1));
+    assert!(unpack8(zip_high_i8x16(a, b)) == (5, 1, 6, 1, 7, 1, 8, 1, 9, 1, 10, 1, 11, 1, 12, 1));
+    assert!(sum_i8x16(lt_i8x16(a, b)) == -3);
+    assert!(sum_i8x16(ult_i8x16(a, b)) == -1);
+    assert!(sum_i8x16(eq_i8x16(a, b)) == -1);
+    comptime if target::arch() == "x86_64" {
+        assert!(mm_add_epi8(a, b) == add_i8x16(a, b));
+    } else if target::arch() == "aarch64" {
+        assert!(vaddq_s8(a, b) == add_i8x16(a, b));
+    }
+}
+
+test("halfword masks, shuffles and widened sums") {
+    let a: I16x8 = pack16((black_box(-32768), 32767, 1, -2, 3, 4, 5, -6));
+    let b = splat16(1);
+    assert!(unpack16(add_i16x8(a, b)) == (-32767, -32768, 2, -1, 4, 5, 6, -5));
+    assert!(unpack16(sub_i16x8(a, b)) == (32767, 32766, 0, -3, 2, 3, 4, -7));
+    assert!(unpack16(mul_i16x8(a, a)) == (0, 1, 1, 4, 9, 16, 25, 36));
+    assert!(sum_i16x8(splat16(black_box(32767))) == 262136);
+    assert!(unpack16(reverse_i16x8(a)) == (-6, 5, 4, 3, -2, 1, 32767, -32768));
+    assert!(unpack16(zip_low_i16x8(a, b)) == (-32768, 1, 32767, 1, 1, 1, -2, 1));
+    assert!(unpack16(zip_high_i16x8(a, b)) == (3, 1, 4, 1, 5, 1, -6, 1));
+    assert!(!any_bits(ult_i16x8(a, b)));
+    assert!(all_bits(eq_i16x8(a, a)));
+    assert!(unpack16(select_bits(lt_i16x8(a, b), a, b)) == (-32768, 1, 1, -2, 1, 1, 1, -6));
+    comptime if target::arch() == "x86_64" {
+        assert!(mm_cmpgt_epi16(b, a) == lt_i16x8(a, b));
+    } else if target::arch() == "aarch64" {
+        assert!(vcltq_s16(a, b) == lt_i16x8(a, b));
+    }
+}
+
+test("dword multiply and signed and unsigned comparisons") {
+    let a: I32x4 = pack32((black_box(-2147483648), 2147483647, -1, 2));
+    let b = splat32(1);
+    assert!(unpack32(add_i32x4(a, b)) == (-2147483647, -2147483648, 0, 3));
+    assert!(unpack32(sub_i32x4(a, b)) == (2147483647, 2147483646, -2, 1));
+    assert!(unpack32(mul_i32x4(a, a)) == (0, 1, 1, 4));
+    assert!(sum_i32x4(splat32(black_box(-2147483648))) == -8589934592);
+    assert!(unpack32(reverse_i32x4(a)) == (2, -1, 2147483647, -2147483648));
+    assert!(unpack32(zip_low_i32x4(a, b)) == (-2147483648, 1, 2147483647, 1));
+    assert!(unpack32(zip_high_i32x4(a, b)) == (-1, 1, 2, 1));
+    assert!(unpack32(lt_i32x4(a, b)) == (-1, 0, -1, 0));
+    assert!(unpack32(ult_i32x4(b, a)) == (-1, -1, -1, -1));
+    assert!(!any_bits(eq_i32x4(a, b)));
+    comptime if target::arch() == "x86_64" {
+        assert!(mm_unpackhi_epi32(a, b) == zip_high_i32x4(a, b));
+    } else if target::arch() == "aarch64" {
+        assert!(vzip2q_s32(a, b) == zip_high_i32x4(a, b));
+    }
+}
+
+test("full word masks and wrapping reduction") {
+    let a = (black_box(-1), 2);
+    let b = (0, 2);
+    assert!(eq_i64x2(a, b) == (0, -1));
+    assert!(lt_i64x2(a, b) == (-1, 0));
+    assert!(ult_i64x2(a, b) == (0, 0));
+    assert!(reverse_i64x2(a) == (2, -1));
+    assert!(zip_low_i64x2(a, b) == (-1, 0));
+    assert!(zip_high_i64x2(a, b) == (2, 2));
+    assert!(sum_i64x2((black_box(9223372036854775807), 1)) == -9223372036854775807 - 1);
+}
+
+test("unaligned vector access preserves neighbors and aliases") {
+    let a = Vec::from([10, 20, 30, 40]);
+    let alias = a;
+    let i = black_box(1);
+    istore2(a, i, reverse_i64x2(iload2(alias, i)));
+    assert!(iload2(alias, 0) == (10, 20));
+    assert!(iload2(a, 0) == (10, 30));
+    assert!(iload2(a, 2) == (20, 40));
+    let b = Vec::from([0.5, 1.25, 2.5, 3.75]);
+    store2(b, i, load2(b, 2));
+    assert!(load2(b, 0) == (0.5, 2.5));
+    assert!(load2(b, 2) == (3.75, 3.75));
+}
+
+test("byte blocks allow unaligned overlapping reads and writes") {
+    let data: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < 18 {
+        data.push((i + 120) as byte);
+        i += 1;
+    }
+    let offset = black_box(1);
+    let before = data;
+    let block = load_bytes(data, offset);
+    assert!(
+        unpack8(block) ==
+        (121, 122, 123, 124, 125, 126, 127, -128, -127, -126, -125, -124, -123, -122, -121, -120),
+    );
+    store_bytes(data, offset, reverse_i8x16(block));
+    assert!(load_bytes(before, offset) == block);
+    assert!(data[0] as int == 120);
+    assert!(data[17] as int == 137);
+    i = 1;
+    while i <= 16 {
+        assert!(data[i] as int == 137 - i);
+        i += 1;
+    }
+    store_bytes(data, 2, load_bytes(data, 0));
+    assert!(data[2] as int == 120);
+    assert!(data[17] as int == 122);
+}
+
+test("a short destination or negative index traps") {
+    let result = scope(fn (Scope s) {
+        let _ = s.spawn(fn () {
+            istore2(Vec::from([1]), 0, (1, 2));
+            return 0;
+        });
+        0
+    });
+    assert!(
+        match result {
+            Result::Err(TaskError::Panicked(_)) => true,
+            default => false,
+        },
+    );
+    let bad = scope(fn (Scope s) {
+        let _ = s.spawn(fn () {
+            let (x, y) = load2(Vec::from([0.0, 1.0]), -1);
+            return x + y;
+        });
+        0
+    });
+    assert!(
+        match bad {
+            Result::Err(TaskError::Panicked(_)) => true,
+            default => false,
+        },
+    );
+}
+
+test("byte access checks both ends before using packed storage") {
+    let bad_read = scope(fn (Scope s) {
+        let _ = s.spawn(fn () {
+            let b: Vec<byte> = Vec::new();
+            let i = 0;
+            while i < 16 {
+                b.push(0 as byte);
+                i += 1;
+            }
+            let (lo, hi) = load_bytes(b, black_box(-1));
+            return lo | hi;
+        });
+        0
+    });
+    assert!(
+        match bad_read {
+            Result::Err(TaskError::Panicked(_)) => true,
+            default => false,
+        },
+    );
+    let bad_write = scope(fn (Scope s) {
+        let _ = s.spawn(fn () {
+            let b: Vec<byte> = Vec::new();
+            store_bytes(b, black_box(9223372036854775807), (1, 2));
+            return 0;
+        });
+        0
+    });
+    assert!(
+        match bad_write {
+            Result::Err(TaskError::Panicked(_)) => true,
+            default => false,
+        },
+    );
+}

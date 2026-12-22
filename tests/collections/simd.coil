@@ -1,0 +1,89 @@
+use tests::assert;
+use simd::{F64x2, add2, sub2, mul2, div2, add, sub, mul, div};
+use task::{scope, Scope, TaskError};
+
+use target;
+
+comptime if target::arch() == "x86_64" {
+    use simd::mm_add_pd;
+    use simd::mm_sub_pd;
+    use simd::mm_mul_pd;
+    use simd::mm_div_pd;
+} else if target::arch() == "aarch64" {
+    use simd::vaddq_f64;
+    use simd::vsubq_f64;
+    use simd::vmulq_f64;
+    use simd::vdivq_f64;
+}
+
+test("portable float operations return fresh vectors and handle empty inputs") {
+    let a = Vec::from([1.0, -2.0, 3.0]);
+    let b = Vec::from([2.0, 4.0, 0.5]);
+    assert!(add(a, b) == Vec::from([3.0, 2.0, 3.5]));
+    assert!(sub(a, b) == Vec::from([-1.0, -6.0, 2.5]));
+    assert!(mul(a, b) == Vec::from([2.0, -8.0, 1.5]));
+    assert!(div(a, b) == Vec::from([0.5, -0.5, 6.0]));
+    let doubled = add(a, a);
+    doubled[0] = 100.0;
+    assert!(a[0] == 1.0);
+    let empty: Vec<float> = Vec::new();
+    assert!(add(empty, empty).len() == 0);
+}
+
+test("pair arithmetic preserves lane order and composes") {
+    let a: F64x2 = (black_box(2.0), -6.0);
+    let b: F64x2 = (black_box(4.0), 3.0);
+    assert!(add2(a, b) == (6.0, -3.0));
+    assert!(sub2(a, b) == (-2.0, -9.0));
+    assert!(mul2(a, b) == (8.0, -18.0));
+    assert!(div2(a, b) == (0.5, -2.0));
+    comptime if target::arch() == "x86_64" {
+        assert!(mm_add_pd(a, b) == add2(a, b));
+        assert!(mm_sub_pd(a, b) == sub2(a, b));
+        assert!(mm_mul_pd(a, b) == mul2(a, b));
+        assert!(mm_div_pd(a, b) == div2(a, b));
+    } else if target::arch() == "aarch64" {
+        assert!(vaddq_f64(a, b) == add2(a, b));
+        assert!(vsubq_f64(a, b) == sub2(a, b));
+        assert!(vmulq_f64(a, b) == mul2(a, b));
+        assert!(vdivq_f64(a, b) == div2(a, b));
+    }
+    assert!(mul2(add2(a, b), b) == (24.0, -9.0));
+}
+
+test("multiple pairs and a scalar tail agree with scalar arithmetic") {
+    let a: Vec<float> = Vec::new();
+    let b: Vec<float> = Vec::new();
+    let i = 0;
+    while i < 259 {
+        a.push((i as float) - 8.0);
+        b.push(2.0);
+        i += 1;
+    }
+    let sums = add(a, b);
+    let diffs = sub(a, b);
+    let products = mul(a, b);
+    let ratios = div(a, b);
+    assert!(sums.len() == a.len());
+    i = 0;
+    while i < a.len() {
+        assert!(sums[i] == a[i] + b[i]);
+        assert!(diffs[i] == a[i] - b[i]);
+        assert!(products[i] == a[i] * b[i]);
+        assert!(ratios[i] == a[i] / b[i]);
+        i += 1;
+    }
+}
+
+test("unequal lengths panic instead of truncating") {
+    let result = scope(fn (Scope s) {
+        let _ = s.spawn(fn () => add(Vec::from([1.0]), Vec::from([1.0, 2.0])).len());
+        0
+    });
+    assert!(
+        match result {
+            Result::Err(TaskError::Panicked(_)) => true,
+            default => false,
+        },
+    );
+}

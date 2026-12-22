@@ -6263,6 +6263,18 @@ impl Lower<'_> {
         if dest_hi.is_some() && self.heap_pair(id) {
             self.b.mark_maybe_obj(dest);
         }
+        // A numeric tuple returned in two registers bypasses value_level's
+        // single-word proof. Preserve both scalar facts before RC insertion
+        // so packed integers do not acquire unwind homes or release calls.
+        if let Some(hi) = dest_hi
+            && self.b.value_ty(dest) == MirTy::I64 && self.b.value_ty(hi) == MirTy::I64
+            && let Some(ty) = self.expr_ty(id)
+            && matches!(strip_readonly(ty), Ty::Tuple(items) if items.len() == 2)
+            && self.cx.scalar_pair(ty)
+        {
+            self.b.mark_scalar_word(dest);
+            self.b.mark_scalar_word(hi);
+        }
         Ok(match dest_hi {
             Some(hi) => Val::Pair(dest, hi),
             None if unit => Val::Unit,
