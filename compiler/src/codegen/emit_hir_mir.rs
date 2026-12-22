@@ -2448,16 +2448,7 @@ impl Compiler {
         for name in ["begin", "int_arg", "bool_arg", "float_arg", "str_arg", "finish", "literal"] {
             entries.push(self.named_entry_target(&format!("{module}::{name}"), true)?);
         }
-        // A literal interleaved with %s needs no mutable byte builder.
-        // Escapes, unknown letters and non-string conversions stay with Coil.
-        let pieces = if crate::mir::linear_capture() && fmt.contains("%s")
-            && !fmt.split("%s").any(|part| part.contains('%'))
-        {
-            Some(fmt.split("%s").map(|s| (!s.is_empty()).then(|| self.intern_string(s))).collect())
-        } else {
-            None
-        };
-        Some(crate::mir::HirFormatCoil { entries: entries.try_into().ok()?, head, letters, pieces })
+        Some(crate::mir::HirFormatCoil { entries: entries.try_into().ok()?, head, letters })
     }
 
     /// How a `format` shows `arg`: a bound dictionary's method

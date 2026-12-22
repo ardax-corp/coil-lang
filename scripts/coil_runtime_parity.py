@@ -19,6 +19,16 @@ Two header lines name this cell (`coil-runtime`), beside `coil test`'s own
     // @xfail coil-runtime #<issue> <why>  a known difference: it must differ,
                                            and the run fails once it does not
 
+A program with a `main` runs once with no argument, or as each of its `@run`
+lines says: the arguments, then what else that run has.
+
+    // @run ["--name", "π"]
+    // @run ["in", "out"] {"files": {"in": "text"}, "env": {"X": "1"}, "stdin": "abc"}
+
+Each run starts in an empty directory with those files (a name that ends in
+`/` is a directory) and, but for `env`,
+no environment of its own; what it leaves there is compared too.
+
     scripts/coil_runtime_parity.py target/release/coil tests \\
         --target aarch64-unknown-linux-gnu --cc aarch64-linux-gnu-gcc \\
         --runner 'qemu-aarch64 -L /usr/aarch64-linux-gnu' -- -A
@@ -27,10 +37,12 @@ Two header lines name this cell (`coil-runtime`), beside `coil test`'s own
 import argparse
 import collections
 import concurrent.futures
+import json
 import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,7 +51,7 @@ MISSING = re.compile(r"^\s+(?:host native `(\w+)`|(coil_\w+)) \(in ", re.M)
 CELL = "coil-runtime"
 DIRECTIVE = re.compile(r"^//\s*@([A-Za-z0-9_-]+):?\s?(.*)$")
 # What `// @needs` may ask for here.
-NEEDS = {"sockets", "symlinks", "ffi", "processes", *(["unix"] if os.name == "posix" else [])}
+NEEDS = {"threads", "fibers", "word64", "sockets", "symlinks", "ffi", "processes", *(["unix"] if os.name == "posix" else [])}
 EXE = ".exe" if os.name == "nt" else ""
 
 
@@ -48,8 +60,10 @@ def sources(paths):
         if path.is_file():
             yield path
             continue
-        for file in sorted(path.rglob("*.coil")):
-            if "compile_fail" not in file.parts:
+        for file in sorted([*path.rglob("*.coil"), *path.rglob("*.coil.in")]):
+            # A `.coil.in` is another harness's, but for this script's own.
+            ours = file.suffix == ".coil" or file.parent.name == "programs"
+            if ours and "compile_fail" not in file.parts:
                 yield file
 
 
@@ -106,7 +120,7 @@ class Cross:
 
 def compare(coil, file, extra, timeout, cross):
     """`(verdict, detail)` of one program."""
-    head = header(file.read_text(errors="replace"))
+    head = header(file.read_text(encoding="utf-8", errors="replace"))
     lacks = [n for v in head.get("needs", []) for n in v.split() if n not in NEEDS]
     if lacks:
         return "skipped", f"needs {' '.join(lacks)}"
@@ -142,16 +156,54 @@ def observe(coil, file, head, extra, timeout, cross):
                     return "refused", sorted({a or b for a, b in needs})
                 return ("failed" if mode else "skipped"), text.strip()[-600:]
             apps.append(app)
-        ends = [run([apps[0]], timeout), run([*cross.runner, apps[1]], timeout)]
-        if ends[0] is None:
-            return "skipped", "the hosted executable timed out"
-        if ends[1] is None:
-            return "differs", "timed out"
-        for what in ("returncode", "stdout", "stderr"):
-            a, b = (getattr(e, what) for e in ends)
-            if a != b and not (what == "stderr" and same_panic(a, b)):
-                return "differs", f"{what}: hosted {a!r:.300}, coil {b!r:.300}"
+        for args, given in runs(head.get("run", [])):
+            given["dir"] = os.path.join(tmp, "work") if "run" in head else None
+            ends = [once([*cross.runner * i, app], args, given, timeout) for i, app in enumerate(apps)]
+            told = f"with {args}: " if args else ""
+            if ends[0] is None:
+                return "skipped", f"{told}the hosted executable timed out"
+            if ends[1] is None:
+                return "differs", f"{told}timed out"
+            for what in ends[0]:
+                a, b = (e[what] for e in ends)
+                if a != b and not (what == "stderr" and same_panic(a, b)):
+                    return "differs", f"{told}{what}: hosted {a!r:.300}, coil {b!r:.300}"
         return "same", ""
+
+
+def runs(lines):
+    """`(arguments, what else)` of each `@run` line; one plain run without."""
+    for line in lines or ["[]"]:
+        args, end = json.JSONDecoder().raw_decode(line)
+        yield args, json.loads(line[end:].strip() or "{}")
+
+
+def once(cmd, args, given, timeout):
+    """What one run of an executable gives: its status, output and files."""
+    work = given["dir"]
+    env = None
+    if work:
+        os.mkdir(work)
+        for name, text in given.get("files", {}).items():
+            path = Path(work, name)
+            if name.endswith("/"):
+                path.mkdir(parents=True, exist_ok=True)
+            else:
+                path.write_text(text, encoding="utf-8")
+        kept = ("PATH", "SYSTEMROOT", "TEMP", "TMP", "COIL_HASH_SEED")
+        env = {**{k: v for k, v in os.environ.items() if k.upper() in kept}, **given.get("env", {})}
+    given_in = {"input": given["stdin"].encode()} if "stdin" in given else {"stdin": subprocess.DEVNULL}
+    try:
+        out = subprocess.run([*cmd, *args], capture_output=True, timeout=timeout, env=env, cwd=work, **given_in)
+        end = {"returncode": out.returncode, "stdout": out.stdout, "stderr": out.stderr}
+        if work:
+            end["files"] = {str(p.relative_to(work)): p.read_bytes() if p.is_file() else None for p in sorted(Path(work).rglob("*"))}
+        return end
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        if work:
+            shutil.rmtree(work)
 
 
 def main():

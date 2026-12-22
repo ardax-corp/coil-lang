@@ -1,9 +1,0 @@
-use io::fs::{create_dir_all,exists};
-use env::{var,exit};
-fn ok_dir(string p) -> bool {
-    return match create_dir_all(p) {
-        Result::Ok(_) => true,
-        Result::Err(_) => exists(p).ok() ?? false,
-    };
-}
-fn main() { if ok_dir(var("RF_DIR").ok() ?? "") { exit(0); } exit(1); }

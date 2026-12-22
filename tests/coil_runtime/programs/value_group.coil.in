@@ -1,0 +1,43 @@
+use env::exit;
+
+fn rows(bool valid, string input) -> Result<(Vec<string>, Vec<string>, Vec<string>), string> {
+    let left: Vec<string> = Vec::new();
+    let center: Vec<string> = Vec::new();
+    let right: Vec<string> = Vec::new();
+    left.push("discard " + input);
+    if !valid {
+        raise "bad " + input;
+    }
+    center.push("keep " + input);
+    right.push("other " + input);
+    return (left, center, right);
+}
+
+fn select(bool valid, string input) -> Result<Vec<string>, string> {
+    let group = rows(valid, input)?;
+    let (left, center, right) = group;
+    if left.len() == right.len() {
+        return center;
+    }
+    return left;
+}
+
+fn main() {
+    match select(true, "π") {
+        Result::Ok(v) => {
+            if v.len() != 1 || v[0] != "keep π" {
+                exit(2);
+            }
+        },
+        Result::Err(_) => exit(3),
+    }
+    match select(false, "input") {
+        Result::Ok(v) => exit(4 + v.len()),
+        Result::Err(e) => {
+            if e != "bad input" {
+                exit(5);
+            }
+        },
+    }
+    exit(0);
+}

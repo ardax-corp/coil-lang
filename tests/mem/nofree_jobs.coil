@@ -1,3 +1,4 @@
+// @skip coil-runtime threads share one heap: a job's objects last until the program ends
 // Under `NoFree` (memory strategies, step 4b) nothing is freed before its
 // heap ends, so a job's result is copied out of the job's heap, which goes
 // when the job ends, and nothing is shared by pointer with another thread.

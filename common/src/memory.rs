@@ -808,6 +808,7 @@ owns it over a channel";
 /// message, each a constant `MSG_<name>` of the embedded `coil_rt` module
 /// (its index here). The executable carries them as C strings.
 pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
+    ("OUT_OF_MEMORY", "out of memory\n"),
     ("FFI_NUL", "FFI string contains an interior NUL"),
     ("FFI_CONST_BYTES", "unsupported FFI signature: ConstBytes argument must be a string or Vec<byte>"),
     ("FFI_BYTES", "unsupported FFI signature: Bytes argument must be a Vec<byte>"),

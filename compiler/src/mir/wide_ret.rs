@@ -1560,7 +1560,10 @@ impl<'a> Program<'a> {
                 };
                 f.blocks[bi].term = Some(Terminator::Return { lo: Some(ws[0]), hi: Some(ws[1]), more: ws[2..].to_vec() });
             }
-            f.set_wide_result(tys.as_ref());
+            f.ret_ty = Some(tys[0]);
+            f.ret_hi_ty = Some(tys[1]);
+            f.ret_more_tys = tys[2..].to_vec();
+            f.ret_layout = crate::layout::MirLayout::TwoSlot;
         }
         for (bi, consts) in tail {
             f.blocks[bi].insts.extend(consts);

@@ -1,0 +1,20 @@
+use env::exit;
+
+fn calc(float x, float y) -> float {
+    return (x + y) * (x - y) / y;
+}
+
+fn div(float x, float y) -> float {
+    return x / y;
+}
+
+fn main() {
+    if calc(3.0, 2.0) != 2.5 || calc(-4.0, -2.0) != -6.0 {
+        exit(1);
+    }
+    let n = div(0.0, 0.0);
+    if n == n || div(1.0, 0.0) <= 1.0 || div(1.0, -0.0) >= 0.0 {
+        exit(2);
+    }
+    exit(0);
+}

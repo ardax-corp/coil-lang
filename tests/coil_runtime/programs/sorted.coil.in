@@ -1,0 +1,24 @@
+use io::fs::list_dir;
+use env::exit;
+
+fn run(string dir) -> int {
+    let names = list_dir(dir).ok() ?? [];
+    let sorted: Vec<string> = [];
+    for n in names {
+        let i = sorted.len();
+        sorted.push(n);
+        while i > 0 && sorted[i - 1] < n {
+            sorted[i] = sorted[i - 1];
+            i -= 1;
+        }
+        sorted[i] = n;
+    }
+    if sorted.len() != 3 || sorted[0] != "π" || sorted[1] != "ab" || sorted[2] != "a" {
+        return 1;
+    }
+    return 0;
+}
+
+fn main() {
+    exit(run("three"));
+}

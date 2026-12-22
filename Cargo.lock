@@ -484,7 +484,6 @@ dependencies = [
 name = "coil-native"
 version = "0.1.0"
 dependencies = [
- "cc",
  "common",
  "compiler",
  "cranelift-codegen",

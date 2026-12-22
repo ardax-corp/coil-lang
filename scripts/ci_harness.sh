@@ -108,6 +108,14 @@ cell() {
     # program whose output depends on time or scheduling, and
     # `// @xfail auto-par #issue` lists a known difference.
     auto-par) python3 scripts/auto_par_diff.py --bin harness-bin -- $FLAGS ;;
+    # Every program, packaged on both runtimes and run: the one written in
+    # Coil (`--runtime coil`, docs/internals/coil-runtime-aot.md) must do what
+    # the ordinary one does. `// @skip coil-runtime <why>` and
+    # `// @xfail coil-runtime #issue` as for the cells above. In quarters, as
+    # each program is linked twice.
+    coil-runtime-[1-4])
+      python3 scripts/coil_runtime_parity.py harness-bin/coil tests examples \
+        --shard "${variant##*-}/4" --max-refused 0 -- -A --allow-libc --allow-memory $FLAGS ;;
     # Every corpus in a program of the `Arena` strategy
     # (`docs/internals/memory-strategy.md`): only resource objects are
     # counted and the rest goes at heap end. A file about counting

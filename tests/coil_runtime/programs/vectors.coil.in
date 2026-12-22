@@ -1,0 +1,55 @@
+use env::{args, exit};
+use io::{stdout, write};
+use string::to_bytes;
+
+fn push_all(Vec<string> dst, Vec<string> src) -> Vec<string> {
+    let i = 0;
+    while i < src.len() {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+    return dst;
+}
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    let rest: Vec<string> = Vec::new();
+    let leading: Vec<string> = Vec::new();
+    let found = false;
+    let cmd = "";
+    let i = 1;
+    while i < a.len() {
+        let arg = a[i];
+        i = i + 1;
+        if found {
+            rest.push(arg);
+        } else {
+            if arg == "-v" || arg == "-q" {
+                leading.push(arg);
+            } else {
+                cmd = arg;
+                found = true;
+            }
+        }
+    }
+    let merged = push_all(rest, leading);
+    let fork = push_all(rest, leading);
+    if fork.len() != merged.len() + leading.len() {
+        exit(71);
+    }
+    if fork.len() != rest.len() {
+        exit(72);
+    }
+    let _ = write(stdout(), to_bytes(cmd));
+    let j = 0;
+    while j < merged.len() {
+        let _ = write(stdout(), to_bytes(merged[j]));
+        j = j + 1;
+    }
+    if !found {
+        exit(23);
+    }
+}

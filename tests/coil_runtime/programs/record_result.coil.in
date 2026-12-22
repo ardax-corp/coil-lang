@@ -1,0 +1,69 @@
+// @run ["a"]
+// @run ["🍎"]
+// @run ["fail"]
+// @run [""]
+use env::{args, exit};
+
+class Audio {
+    pub rate: int,
+}
+
+enum Failure {
+    Io,
+    Audio,
+}
+
+class Problem {
+    pub kind: Failure,
+    pub message: string,
+}
+
+fn open(int n) -> Result<Audio, Problem> {
+    if n == 0 {
+        raise new Problem(Failure::Io, "oops");
+    }
+    return new Audio(n);
+}
+
+fn run_game(string s) -> Result<(), Problem> {
+    let o = open(s.len())?;
+    if o.rate != s.len() {
+        exit(8);
+    }
+    if s == "fail" {
+        raise new Problem(Failure::Io, "bad " + s);
+    }
+    return;
+}
+
+fn relay(string s) -> Result<(), Problem> {
+    run_game(s)?;
+    return;
+}
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    match open(48000) {
+        Result::Ok(v) => {
+            if v.rate != 48000 {
+                exit(2);
+            }
+        },
+        Result::Err(_) => exit(3),
+    }
+    match relay(a[1]) {
+        Result::Ok(_) => exit(0),
+        Result::Err(e) => {
+            if e.message == "bad fail" {
+                exit(4);
+            }
+            if e.message == "oops" {
+                exit(5);
+            }
+            exit(6);
+        },
+    }
+}

@@ -17,7 +17,6 @@ mod image;
 mod packed;
 mod stub;
 pub use stub::install as install_call_stubs;
-pub mod runtime_free;
 pub mod runtime_surface;
 pub mod section;
 
@@ -5443,7 +5442,11 @@ fn const_i64(f: &MirFunc, v: ValueId) -> Option<i64> {
 enum CellsOp {
     Get(CellKind),
     Set(CellKind),
-    Atomic(runtime_free::AtomicWord),
+    Load,
+    Store,
+    Add,
+    Swap,
+    Cas,
 }
 
 /// How a `SharedBuffer` holds its elements, by `BufferElement::element_kind`:
@@ -5465,7 +5468,12 @@ fn cells_op(f: &MirFunc, native_id: u16, args: &[ValueId]) -> Option<CellsOp> {
     match (native_id, args.len()) {
         (common::THREAD_BUFFER_GET_ID, 3) => kind(2).map(CellsOp::Get),
         (common::THREAD_BUFFER_SET_ID, 4) => kind(3).map(CellsOp::Set),
-        _ => runtime_free::AtomicWord::decode(native_id, args.len()).map(CellsOp::Atomic),
+        (common::THREAD_ATOMIC_LOAD_ID, 1) => Some(CellsOp::Load),
+        (common::THREAD_ATOMIC_STORE_ID, 2) => Some(CellsOp::Store),
+        (common::THREAD_ATOMIC_ADD_ID, 2) => Some(CellsOp::Add),
+        (common::THREAD_ATOMIC_SWAP_ID, 2) => Some(CellsOp::Swap),
+        (common::THREAD_ATOMIC_CAS_ID, 3) => Some(CellsOp::Cas),
+        _ => None,
     }
 }
 
@@ -5906,11 +5914,9 @@ fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u64, aux: u64, e
     b.switch_to_block(blk);
     let params = b.block_params(blk).to_vec();
     let n = params.len();
-    let at = runtime_free::addressable_words(b, n + extra.len(), |b, k| {
-        let Some(&p) = params.get(k) else {
-            return b.ins().iconst(types::I64, extra[k - n] as i64);
-        };
-        match b.func.dfg.value_type(p) {
+    let slot = b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, ((n + extra.len()).max(1) * 8) as u32, 3));
+    for (k, &p) in params.iter().enumerate() {
+        let w = match b.func.dfg.value_type(p) {
             types::F64 => b.ins().bitcast(types::I64, MemFlagsData::new(), p),
             // A C `float`, widened exactly to the `float` coil takes.
             types::F32 => {
@@ -5922,8 +5928,14 @@ fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u64, aux: u64, e
                 b.ins().uextend(types::I64, nz)
             }
             _ => p,
-        }
-    });
+        };
+        b.ins().stack_store(types::I64, w, slot, (k * 8) as i32);
+    }
+    for (k, &w) in extra.iter().enumerate() {
+        let w = b.ins().iconst(types::I64, w as i64);
+        b.ins().stack_store(types::I64, w, slot, ((n + k) * 8) as i32);
+    }
+    let at = b.ins().stack_addr(types::I64, slot, 0);
     let pc = b.ins().iconst(types::I64, pc as i64);
     let aux = b.ins().iconst(types::I64, aux as i64);
     let n = b.ins().iconst(types::I64, n as i64);
@@ -10199,7 +10211,16 @@ impl<'a> Lower<'a> {
                 let a = self.get(f, *lhs);
                 let c = self.get(f, *rhs);
                 let t = if *ty == MirTy::F64 {
-                    let cc = runtime_free::float_condition(*op).ok_or("unsigned float compare")?;
+                    let cc = match op {
+                        MirCmpOp::Lt => FloatCC::LessThan,
+                        MirCmpOp::Le => FloatCC::LessThanOrEqual,
+                        MirCmpOp::Gt => FloatCC::GreaterThan,
+                        MirCmpOp::Ge => FloatCC::GreaterThanOrEqual,
+                        MirCmpOp::Eq => FloatCC::Equal,
+                        // `!=` is true when unordered.
+                        MirCmpOp::Ne => FloatCC::NotEqual,
+                        MirCmpOp::ULt | MirCmpOp::ULe | MirCmpOp::UGt | MirCmpOp::UGe => return Err("unsigned float compare".into()),
+                    };
                     self.b.ins().fcmp(cc, a, c)
                 } else {
                     self.b.ins().icmp(int_cc(*op), a, c)
@@ -10228,7 +10249,9 @@ impl<'a> Lower<'a> {
                 let a = self.get(f, *src);
                 let from = ty_of(f, *src);
                 let x = match kind {
-                    MirCastKind::IntToFloat | MirCastKind::FloatToInt => runtime_free::number_cast(&mut self.b, *kind, a),
+                    MirCastKind::IntToFloat => self.b.ins().fcvt_from_sint(types::F64, a),
+                    // Rust `as`: saturating, NaN is 0, as the runtime.
+                    MirCastKind::FloatToInt => self.b.ins().fcvt_to_sint_sat(types::I64, a),
                     MirCastKind::RoundF32 => {
                         let single = self.round_single(f, *src, a)?;
                         if let Some(var) = self.single_var(*dest) {
@@ -14567,12 +14590,20 @@ impl<'a> Lower<'a> {
                 }
                 self.b.ins().iconst(types::I64, 0)
             }
-            CellsOp::Atomic(op) => {
-                let mut operands = [cells; 3];
-                for (i, word) in operands.iter_mut().enumerate().take(args.len()).skip(1) {
-                    *word = arg(self, i);
-                }
-                op.emit(&mut self.b, operands)
+            CellsOp::Load => self.b.ins().atomic_load(types::I64, t, cells),
+            CellsOp::Store => {
+                let v = arg(self, 1);
+                self.b.ins().atomic_store(t, v, cells);
+                self.b.ins().iconst(types::I64, 0)
+            }
+            CellsOp::Add | CellsOp::Swap => {
+                let v = arg(self, 1);
+                let rmw = if matches!(op, CellsOp::Add) { AtomicRmwOp::Add } else { AtomicRmwOp::Xchg };
+                self.b.ins().atomic_rmw(types::I64, t, rmw, cells, v)
+            }
+            CellsOp::Cas => {
+                let (expected, new) = (arg(self, 1), arg(self, 2));
+                self.b.ins().atomic_cas(t, cells, expected, new)
             }
         };
         self.set(f, dest, w);
@@ -16023,12 +16054,16 @@ impl<'a> Lower<'a> {
 
     fn fbin(&mut self, op: MirBinOp, a: cranelift_codegen::ir::Value, c: cranelift_codegen::ir::Value) -> Result<cranelift_codegen::ir::Value, String> {
         Ok(match op {
+            MirBinOp::Add => self.b.ins().fadd(a, c),
+            MirBinOp::Sub => self.b.ins().fsub(a, c),
+            MirBinOp::Mul => self.b.ins().fmul(a, c),
+            MirBinOp::Div => self.b.ins().fdiv(a, c),
             MirBinOp::Rem | MirBinOp::Pow => {
                 let f = if op == MirBinOp::Rem { self.fmod } else { self.powf };
                 let call = self.b.ins().call(f, &[a, c]);
                 self.b.inst_results(call)[0]
             }
-            _ => return runtime_free::float_binary(&mut self.b, op, a, c).ok_or_else(|| "float bit op".into()),
+            _ => return Err("float bit op".into()),
         })
     }
 

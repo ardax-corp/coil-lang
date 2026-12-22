@@ -1,0 +1,32 @@
+use env::{args, exit};
+use io::{stdout, write};
+use string::to_bytes;
+
+fn push_dispatch(string cmd, Vec<string> rest) -> Result<int, string> {
+    if cmd == "hello" {
+        return 4294967296 + rest.len();
+    }
+    return Result::Err(cmd);
+}
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    if a.len() < 2 {
+        exit(75);
+    }
+    match push_dispatch(a[1], a) {
+        Result::Ok(code) => {
+            if code < 4294967296 {
+                exit(76);
+            }
+            exit(code - 4294967296);
+        },
+        Result::Err(e) => {
+            let _ = write(stdout(), to_bytes(e));
+            exit(1);
+        },
+    }
+}
