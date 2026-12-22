@@ -30,6 +30,7 @@ extern "c" {
     fn poll(int fds, int n, int timeout) -> int;
     fn fcntl(int fd, int cmd, int arg) -> int;
     fn munmap(int addr, int len) -> int;
+    fn madvise(int addr, int len, int advice) -> int;
     fn mprotect(int addr, int len, int prot) -> int;
     // Defined by the backend in machine code: a generator's stack switch.
     fn coil_rt_fiber_start(int rec, int top, int code, int ctx, int words);
@@ -168,8 +169,20 @@ const RT_NTYPES = 184;
 // it), one that may close a cycle, and one whose `drop` may run early.
 const TYPE_IDENTITY = 4294967296;
 
-// `common::IDENTITY_TYPE_FLAG`, on a registered type id.
+// Its objects can close a reference cycle.
+const TYPE_CYCLIC = 8589934592;
+
+// `common::CYCLIC_TYPE_FLAG` and `IDENTITY_TYPE_FLAG`, on a registered
+// type id.
+const CYCLIC_TYPE_FLAG = 65536;
+
 const IDENTITY_TYPE_FLAG = 131072;
+
+// The least a thread allocates between collections, and before it looks
+// again when other threads kept it from one.
+const GC_LEAST = 1048576;
+
+const GC_AGAIN = 262144;
 
 // The objects a release left for their `drop` (as `RT_WORK`), run in
 // order once the release is done, and whether they are running.
@@ -297,6 +310,80 @@ const RT_CLOSEABLE = 2936;
 // of it (`shutdown`).
 const CHUNK_MIXED = 16777216;
 
+// The header flag of an object a `gc::Weak` handle names.
+const FLAG_WEAK_TARGET = 32;
+
+// The live `gc::Weak` handles (a list), the open `io::capture_begin()`s
+// (the innermost first), the `#[realtime]` calls that run (likewise),
+// what the runtime allocated, freed and grew meanwhile, the C strings that
+// name the host natives such a call should not make (by id; `main`'s
+// state has it), the functions that ran once (a list) and those reported
+// (`main`'s: a list, and its lock).
+const RT_WEAKS = 2944;
+
+const RT_CAPTURE = 2968;
+
+const RT_REALTIME = 2976;
+
+const RT_ALLOCS = 2984;
+
+const RT_FREES = 2992;
+
+const RT_GROWS = 3000;
+
+const RT_BLOCKING = 3008;
+
+const RT_WARM = 3016;
+
+const RT_REPORTED = 3040;
+
+const RT_REPORT_SPIN = 3064;
+
+// The function values that capture nothing, by entry (`plain_cell`).
+const RT_PLAIN = 3072;
+
+// The objects the open `#[memory(Arena)]` regions made, a list whose
+// words of 0 start a region, and how many are open.
+const RT_REGION = 3080;
+
+const RT_REGIONS = 3104;
+
+// The cycle collector's entry (`cycles`; `main`'s state, 0 in a program
+// whose types close no cycle), the bytes this thread may allocate before
+// the next collection, and whether only `gc::collect()` makes one.
+const RT_CYCLES = 3112;
+
+const RT_GC_ROOM = 3120;
+
+const RT_GC_OFF = 3128;
+
+// The strategy's settings (`common::MemoryOptions`; `main`'s state, 0: the
+// default): the most bytes the heap may hold, the least a collection waits
+// for, what the live bytes grow by before the next, and how deep a
+// collection walks from a candidate.
+const RT_CAPACITY = 3136;
+
+const RT_GC_LEAST = 3144;
+
+const RT_GROWTH = 3152;
+
+const RT_MAX_DEPTH = 3160;
+
+// A `#[realtime]` call that runs: the one around it, its function's name,
+// the counts at its start, the first host native it called that may block
+// and how many.
+const RF_NAME = 8;
+
+const RF_ALLOCS = 16;
+
+const RF_FREES = 24;
+
+const RF_GROWS = 32;
+
+const RF_BLOCKED = 40;
+
+const RF_BLOCKS = 48;
+
 // The stack the program's start, a task or a thread runs on: reserved, so
 // its pages are the ones used (`machine::stacks::FIBER_STACK_BYTES`).
 const DEEP_STACK_BYTES = 268435456;
@@ -304,7 +391,7 @@ const DEEP_STACK_BYTES = 268435456;
 const GEN_GUARD = 65536;
 
 // The state's size, and the sites its trace keeps.
-const RT_BYTES = 3072;
+const RT_BYTES = 3200;
 
 const TRACE_SITES = 256;
 
@@ -734,10 +821,16 @@ fn init(int ctx, int argc, int argv, int flags) -> int {
     store64(wrapping_add(rt, RT_HI), wrapping_add(lo, REGION));
     store64(wrapping_add(rt, RT_NEXT), lo);
     store64(wrapping_add(rt, RT_SIDE), side);
+    store64(wrapping_add(rt, RT_GC_ROOM), gc_room(ctx, 0));
     let h = load64(wrapping_add(ctx, LAYOUT_CTX_HEAP));
     store64(wrapping_add(h, LAYOUT_HEAP_SLAB_LO), lo);
     store64(wrapping_add(h, LAYOUT_HEAP_SLAB_HI), wrapping_add(lo, REGION));
     store8(wrapping_add(h, LAYOUT_HEAP_FREE_GATE), 1);
+    let spent = calloc(64, LAYOUT_BUMP_BYTES);
+    if spent == 0 {
+        return 0;
+    }
+    store64(wrapping_add(h, LAYOUT_HEAP_REGION_BUMPS), spent);
     store64(wrapping_add(h, LAYOUT_HEAP_PUBLISHED_SPAN), wrapping_add(rt, RT_SPAN));
     let counts = load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_COUNTS));
     store64(wrapping_add(counts, LAYOUT_COUNTS_GATE), 1);
@@ -878,11 +971,27 @@ fn out_of_memory() {
     abort();
 }
 
+// This thread allocated `n` bytes: with its room spent, the next safepoint
+// collects (`collect`).
+#[no_alloc]
+fn gc_spend(int ctx, int n) -> int {
+    let at = wrapping_add(state(ctx), RT_GC_ROOM);
+    let left = wrapping_sub(load64(at), n);
+    store64(at, left);
+    if left < 0 {
+        store64(wrapping_add(ctx, LAYOUT_CTX_GC_DUE), 1);
+    }
+    return 0;
+}
+
 // A slot of size class `class`: the class's cursor, then its freed slots,
 // then a new chunk of the region. Its bytes are whatever they were.
 #[no_alloc]
 fn slot(int ctx, int class) -> int {
     let rt = state(ctx);
+    if load64(wrapping_add(rt, RT_REALTIME)) != 0 {
+        store64(wrapping_add(rt, RT_ALLOCS), wrapping_add(load64(wrapping_add(rt, RT_ALLOCS)), 1));
+    }
     let cursor = wrapping_add(
         load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_BUMPS)),
         wrapping_mul(class, LAYOUT_BUMP_BYTES),
@@ -919,6 +1028,7 @@ fn slot(int ctx, int class) -> int {
         out_of_memory();
         return 0;
     }
+    let _ = gc_spend(ctx, CHUNK);
     let m = magic(size);
     let count = wrapping_mul(CHUNK, m) >> 32;
     let index = wrapping_sub(chunk, load64(wrapping_add(rt, RT_LO))) >> 16;
@@ -942,10 +1052,31 @@ fn chunk_entry(int rt, int o) -> int {
     return load64(wrapping_add(load64(wrapping_add(rt, RT_SIDE)), wrapping_mul(index, 8)));
 }
 
+// Clear the `gc::Weak` handles that name `o`, which goes.
+#[no_alloc]
+fn weaks_clear(int rt, int o) {
+    let list = wrapping_add(rt, RT_WEAKS);
+    let i = 0;
+    while i < load64(wrapping_add(list, 8)) {
+        let w = load64(wrapping_add(load64(list), wrapping_mul(i, 8)));
+        if load64(wrapping_add(w, 8)) & -2 == o {
+            store64(wrapping_add(w, 8), 0);
+            store64(wrapping_add(w, 16), 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
 // Give the slot of object `o` back to its class's freed slots.
 #[no_alloc]
 fn free_slot(int ctx, int o) {
     let rt = state(ctx);
+    if load64(wrapping_add(rt, RT_REALTIME)) != 0 {
+        store64(wrapping_add(rt, RT_FREES), wrapping_add(load64(wrapping_add(rt, RT_FREES)), 1));
+    }
+    if load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & FLAG_WEAK_TARGET != 0 {
+        weaks_clear(rt, o);
+    }
     let entry = chunk_entry(rt, o);
     if entry & CHUNK_MIXED == 0 && load64(wrapping_add(rt, RT_HOME)) != 0 {
         let index = wrapping_sub(o, load64(wrapping_add(rt, RT_LO))) >> 16;
@@ -1132,6 +1263,59 @@ fn fn_words(int o) -> int {
     return wrapping_add(o, FN_WORDS);
 }
 
+// Weak handle `o` goes: it leaves the list, and the object of other
+// threads it kept alive loses the owner it was.
+#[no_alloc]
+fn weak_gone(int ctx, int o) {
+    let list = wrapping_add(state(ctx), RT_WEAKS);
+    let n = load64(wrapping_add(list, 8));
+    let i = 0;
+    while i < n {
+        let cell = wrapping_add(load64(list), wrapping_mul(i, 8));
+        if load64(cell) == o {
+            n = wrapping_sub(n, 1);
+            store64(cell, load64(wrapping_add(load64(list), wrapping_mul(n, 8))));
+            store64(wrapping_add(list, 8), n);
+        }
+        i = wrapping_add(i, 1);
+    }
+    if load64(wrapping_add(o, 24)) != 0 {
+        drop_word(ctx, load64(wrapping_add(o, 8)));
+    }
+}
+
+// The elements of array `o` lose their owner.
+#[no_alloc]
+fn drop_array(int ctx, int o) {
+    let tag = load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT));
+    if tag == LAYOUT_ARRAY_WORDS_TAG {
+        let ek = load8(wrapping_add(o, LAYOUT_ARRAY_ELEM_KIND_AT));
+        if ek != WORD_SCALAR && load8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT)) != 0 {
+            drop_elements(
+                ctx,
+                load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT)),
+                load64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT)),
+            );
+        }
+    }
+    let mask = 0;
+    if tag == LAYOUT_ARRAY_LANES_TAG {
+        mask = load64(wrapping_add(o, LAYOUT_ARRAY_TAG_MASK_AT));
+    }
+    if mask != 0 {
+        let ptr = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT));
+        let k = lanes_k(o);
+        let n = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_LEN_AT));
+        let i = 0;
+        while i < n {
+            if lane_is_ref(ptr, k, mask, i) {
+                drop_word(ctx, wd(ptr, i));
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+}
+
 // Free object `o`, whose last owner let go: what it owns loses an owner,
 // its buffers go back to the C library and its slot to its class.
 #[no_alloc]
@@ -1150,6 +1334,13 @@ fn free_one(int ctx, int o) {
     if (kind == KIND_INSTANCE || kind == KIND_ENUM) && owes_drop(ctx, o) {
         list_push(wrapping_add(state(ctx), RT_DUE), o);
         return;
+    }
+    if kind == KIND_ROOT && load64(wrapping_add(o, 16)) == 0 {
+        // It holds its value until `unroot`, whoever names the handle.
+        return;
+    }
+    if kind == KIND_WEAK {
+        weak_gone(ctx, o);
     }
     if kind == KIND_STRING {
         let tag = load8(wrapping_add(o, LAYOUT_STRING_TAG_AT));
@@ -1191,25 +1382,11 @@ fn free_one(int ctx, int o) {
         if tag == LAYOUT_ARRAY_WORDS_TAG {
             ptr = load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT));
             cap = load64(wrapping_add(o, LAYOUT_ARRAY_CAP_AT));
-            let ek = load8(wrapping_add(o, LAYOUT_ARRAY_ELEM_KIND_AT));
-            if ek != WORD_SCALAR && load8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT)) != 0 {
-                drop_elements(ctx, ptr, load64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT)));
-            }
+            drop_array(ctx, o);
         } else if tag == LAYOUT_ARRAY_LANES_TAG {
             ptr = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT));
             cap = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_CAP_AT));
-            let mask = load64(wrapping_add(o, LAYOUT_ARRAY_TAG_MASK_AT));
-            if mask != 0 {
-                let k = lanes_k(o);
-                let n = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_LEN_AT));
-                let i = 0;
-                while i < n {
-                    if lane_is_ref(ptr, k, mask, i) {
-                        drop_word(ctx, wd(ptr, i));
-                    }
-                    i = wrapping_add(i, 1);
-                }
-            }
+            drop_array(ctx, o);
         } else if tag == LAYOUT_ARRAY_BYTES_TAG {
             ptr = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT));
             cap = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_CAP_AT));
@@ -1256,6 +1433,20 @@ fn release_object(int ctx, int o) {
     }
 }
 
+// Free what was put on the work list past its length `base`.
+#[no_alloc]
+fn drain_work(int ctx, int base) {
+    let rt = state(ctx);
+    while load64(wrapping_add(rt, RT_WORK_LEN)) > base {
+        let top = wrapping_sub(load64(wrapping_add(rt, RT_WORK_LEN)), 1);
+        store64(wrapping_add(rt, RT_WORK_LEN), top);
+        release_object(
+            ctx,
+            load64(wrapping_add(load64(wrapping_add(rt, RT_WORK)), wrapping_mul(top, 8))),
+        );
+    }
+}
+
 // `coil_native_rc(ctx, word, how)`: `word` gains an owner (`how` 0) or
 // loses one (1; 3: the strategy found it the last owner of an object).
 #[no_alloc]
@@ -1294,11 +1485,66 @@ fn rc(int ctx, int word, int how) -> int {
     return 0;
 }
 
-// `coil_native_collect(ctx)`: nothing to collect without a cycle
-// collector; the poll's flag goes down.
+// `coil_native_collect(ctx)`, at a safepoint that found `gc_due`: this
+// thread allocated its room, so free the cycles counts cannot (`cycles`).
 #[no_alloc]
 fn collect(int ctx) {
     store64(wrapping_add(ctx, LAYOUT_CTX_GC_DUE), 0);
+    let rt = state(ctx);
+    let f = load64(wrapping_add(home(rt), RT_CYCLES));
+    if f == 0 || load64(wrapping_add(rt, RT_GC_OFF)) != 0 {
+        // Never, or until it is on again.
+        store64(wrapping_add(rt, RT_GC_ROOM), 1 << 62);
+    } else {
+        let _ = coil_rt_call2(f, ctx, 0);
+    }
+    let cap = load64(wrapping_add(home(rt), RT_CAPACITY));
+    if cap != 0 && load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == 0 {
+        let _ = under_cap(ctx, cap);
+    }
+}
+
+// The heap may hold `cap` bytes: it panics past them, and looks again once
+// this thread allocated what is left.
+#[no_alloc]
+fn under_cap(int ctx, int cap) -> int {
+    let left = wrapping_sub(cap, heap_bytes(ctx));
+    if left < 0 {
+        return fail_msg(ctx, MSG_HEAP_CAP);
+    }
+    let room = wrapping_add(state(ctx), RT_GC_ROOM);
+    if left < load64(room) {
+        store64(room, left);
+    }
+    return 0;
+}
+
+// The bytes this thread may allocate before a collection when the heap
+// holds `live`: what lets it grow by the program's factor, and no less than
+// its least (`mem::slab::next_threshold`).
+#[no_alloc]
+fn gc_room(int ctx, int live) -> int {
+    let from = home(state(ctx));
+    let least = load64(wrapping_add(from, RT_GC_LEAST));
+    let cap = load64(wrapping_add(from, RT_CAPACITY));
+    let growth = load64(wrapping_add(from, RT_GROWTH));
+    if least == 0 {
+        least = GC_LEAST;
+    }
+    if growth < 2 {
+        growth = 2;
+    }
+    let next = least;
+    if live > 0 && growth < coil_rt_udiv(1 << 62, live) {
+        next = wrapping_mul(live, wrapping_sub(growth, 1));
+    }
+    if next < least {
+        next = least;
+    }
+    if cap != 0 && next > cap {
+        next = cap;
+    }
+    return next;
 }
 
 // `coil_native_free_early(ctx, word, deep)`: counts free what dies; a
@@ -1349,6 +1595,7 @@ fn new_array(int ctx, int words, int n, int ek) -> int {
         return o;
     }
     if n > 0 {
+        let _ = gc_spend(ctx, wrapping_mul(n, 8));
         ptr = malloc(wrapping_mul(n, 8));
         if ptr == 0 {
             out_of_memory();
@@ -1467,6 +1714,26 @@ fn new_fn(
     return o;
 }
 
+// Where this thread keeps the function value of `entry` that captures and
+// fills nothing (0: nowhere).
+#[no_alloc]
+fn plain_cell(int ctx, int entry) -> int {
+    let rt = state(ctx);
+    let n = load64(wrapping_add(rt, RT_NPC));
+    if entry < 0 || entry >= n {
+        return 0;
+    }
+    let table = load64(wrapping_add(rt, RT_PLAIN));
+    if table == 0 {
+        table = calloc(n, 8);
+        if table == 0 {
+            return 0;
+        }
+        store64(wrapping_add(rt, RT_PLAIN), table);
+    }
+    return wrapping_add(table, wrapping_mul(entry, 8));
+}
+
 // `coil_native_alloc(ctx, kind, words, n, extra)`: a new object of `kind`
 // from the `n` words at `words` (`machine::native::coil_native_alloc`).
 #[no_alloc]
@@ -1534,6 +1801,20 @@ fn alloc(int ctx, int kind, int words, int n, int extra) -> int {
         let op = (extra >> 32) & 4294967295;
         let filled = (op >> 8) & 255;
         let mask = load64(wrapping_add(words, wrapping_mul(count, 8)));
+        // A value that captures and fills nothing is one object an entry.
+        let cell = 0;
+        if count == 0 {
+            cell = plain_cell(ctx, extra & 4294967295);
+            let was = 0;
+            if cell != 0 {
+                was = load64(cell);
+            }
+            if was != 0 &&
+               load32(wrapping_add(was, FN_ARITY)) == (op >> 16) & 511 &&
+               load64(wrapping_add(was, FN_MASK)) == mask & 4294967295 {
+                return was;
+            }
+        }
         let o = new_fn(
             ctx,
             extra & 4294967295,
@@ -1546,6 +1827,9 @@ fn alloc(int ctx, int kind, int words, int n, int extra) -> int {
         );
         if count == 0 {
             store32(wrapping_add(o, LAYOUT_HEADER_COUNT), LAYOUT_COUNT_IMMORTAL);
+            if cell != 0 {
+                store64(cell, o);
+            }
         }
         return o;
     }
@@ -1741,6 +2025,7 @@ fn push(int ctx, int addr, int value) -> int {
             store64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_PTR_AT), ptr);
             store64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_CAP_AT), grown);
             store64(wrapping_add(addr, LAYOUT_ARRAY_ACCOUNTED_AT), grown);
+            let _ = note_grow(ctx, wrapping_sub(grown, cap));
         }
         store8(wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_PTR_AT)), used), value);
         store64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_LEN_AT), wrapping_add(used, 1));
@@ -1769,6 +2054,7 @@ fn push(int ctx, int addr, int value) -> int {
         store64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT), ptr);
         store64(wrapping_add(addr, LAYOUT_ARRAY_CAP_AT), grown);
         store64(wrapping_add(addr, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(grown, 8));
+        let _ = note_grow(ctx, wrapping_mul(wrapping_sub(grown, cap), 8));
     }
     store64(
         wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(used, 8)),
@@ -1781,6 +2067,17 @@ fn push(int ctx, int addr, int value) -> int {
         rc(ctx, value, 0);
     }
     return addr;
+}
+
+// An array grew by `n` bytes: a `#[realtime]` call counts it.
+#[no_alloc]
+fn note_grow(int ctx, int n) -> int {
+    let _ = gc_spend(ctx, n);
+    let rt = state(ctx);
+    if load64(wrapping_add(rt, RT_REALTIME)) != 0 {
+        store64(wrapping_add(rt, RT_GROWS), wrapping_add(load64(wrapping_add(rt, RT_GROWS)), 1));
+    }
+    return 0;
 }
 
 // Element `index` of the array `addr`, in range (a byte widened, a single
@@ -2868,6 +3165,7 @@ fn new_string(int ctx, int src, int n) -> int {
         memcpy(wrapping_add(o, LAYOUT_STRING_INLINE_BYTES_AT), src, n);
         return o;
     }
+    let _ = gc_spend(ctx, n);
     let ptr = malloc(n);
     if ptr == 0 {
         out_of_memory();
@@ -4324,6 +4622,80 @@ fn bytes_from(int a, int offset, int out) -> int {
     return 1;
 }
 
+// Keep the `n` bytes at `p`, written to descriptor `fd`, in the innermost
+// open `io::capture_begin()`: 0 when there is none, or `fd` is neither
+// standard output nor standard error.
+#[no_alloc]
+fn captured(int ctx, int fd, int p, int n) -> int {
+    let c = load64(wrapping_add(state(ctx), RT_CAPTURE));
+    if c == 0 || (fd != 1 && fd != 2) {
+        return 0;
+    }
+    let at = wrapping_add(c, wrapping_sub(wrapping_mul(fd, 24), 16));
+    let len = load64(wrapping_add(at, 8));
+    let want = wrapping_add(len, n);
+    if want > load64(wrapping_add(at, 16)) {
+        let cap = wrapping_add(wrapping_mul(want, 2), 64);
+        let buf = realloc(load64(at), cap);
+        if buf == 0 {
+            out_of_memory();
+        }
+        store64(at, buf);
+        store64(wrapping_add(at, 16), cap);
+    }
+    memcpy(wrapping_add(load64(at), len), p, n);
+    store64(wrapping_add(at, 8), want);
+    return 1;
+}
+
+// `io_capture_begin()`: keep what this thread writes to its standard
+// output and error from here on, until the matching end. They nest.
+#[no_alloc]
+fn capture_begin(int ctx) -> int {
+    let cell = wrapping_add(state(ctx), RT_CAPTURE);
+    let c = calloc(1, 56);
+    if c == 0 {
+        out_of_memory();
+    }
+    store64(c, load64(cell));
+    store64(cell, c);
+    return 0;
+}
+
+// The buffer at `at` as a string (bytes that are not UTF-8 replaced, as
+// `from_utf8_lossy` does), freed.
+#[no_alloc]
+fn capture_text(int ctx, int at) -> int {
+    let s = lossy_string(ctx, load64(at), load64(wrapping_add(at, 8)));
+    free(load64(at));
+    return s;
+}
+
+// `io_capture_end() -> (string, string)`: what the innermost capture kept
+// of standard output and of standard error.
+#[no_alloc]
+fn capture_end(int ctx) -> int {
+    let cell = wrapping_add(state(ctx), RT_CAPTURE);
+    let c = load64(cell);
+    let out = 0;
+    let err = 0;
+    if c == 0 {
+        out = new_string(ctx, 0, 0);
+        err = new_string(ctx, 0, 0);
+    } else {
+        store64(cell, load64(c));
+        out = capture_text(ctx, wrapping_add(c, 8));
+        err = capture_text(ctx, wrapping_add(c, 32));
+        free(c);
+    }
+    let t = new_enum(ctx, LAYOUT_PRODUCT_TAG, 0, 2, WORD_POINTER | (WORD_POINTER << 2));
+    rc(ctx, out, 0);
+    store64(store_at(t), out);
+    rc(ctx, err, 0);
+    store64(wrapping_add(store_at(t), 8), err);
+    return t;
+}
+
 // `host.write_from(stream, buf, offset)`: write what it can of `buf` from
 // `offset` to the stream's descriptor.
 #[no_alloc]
@@ -4337,11 +4709,11 @@ fn host_write(int ctx, int how, int s, int buf, int offset) -> int {
         free(words);
         return host_enum(ctx, how, 1, unit_enum(ctx, 4), 1);
     }
-    let r = write(
-        load64(wrapping_add(s, STREAM_FD)),
-        load64(words),
-        load64(wrapping_add(words, 8)),
-    );
+    let fd = load64(wrapping_add(s, STREAM_FD));
+    let r = load64(wrapping_add(words, 8));
+    if captured(ctx, fd, load64(words), r) == 0 {
+        r = write(fd, load64(words), r);
+    }
     free(words);
     store64(view, 0);
     return io_result(ctx, how, r);
@@ -4403,6 +4775,9 @@ fn register_type(int ctx, int word, int pc) -> int {
     let flags = 0;
     if word & IDENTITY_TYPE_FLAG != 0 {
         flags = TYPE_IDENTITY;
+    }
+    if word & CYCLIC_TYPE_FLAG != 0 {
+        flags = flags | TYPE_CYCLIC;
     }
     store64(
         wrapping_add(load64(wrapping_add(rt, RT_TYPES)), wrapping_mul(ty, 8)),
@@ -5108,15 +5483,19 @@ fn vec_capacity(int ctx, int o) -> int {
 // leaves their counts to the collector, no `drop` runs here).
 #[no_alloc]
 fn vec_clear(int ctx, int o) -> int {
+    let base = load64(wrapping_add(state(ctx), RT_WORK_LEN));
     if lanes_k(o) != 0 {
+        drop_array(ctx, o);
         store64(wrapping_add(o, LAYOUT_ARRAY_LANES_LEN_AT), 0);
-        return 0;
+    } else {
+        let tag = arr_tag(o);
+        if tag < 0 {
+            return bail(ctx);
+        }
+        drop_array(ctx, o);
+        store64(wrapping_add(o, arr_len_at(tag)), 0);
     }
-    let tag = arr_tag(o);
-    if tag < 0 {
-        return bail(ctx);
-    }
-    store64(wrapping_add(o, arr_len_at(tag)), 0);
+    drain_work(ctx, base);
     return 0;
 }
 
@@ -5308,10 +5687,15 @@ fn array_room(int ctx, int o, int extra) -> int {
     if o == 0 || load8(o) != KIND_ARRAY {
         return bail(ctx);
     }
+    let was = load64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT));
     if lanes_k(o) != 0 {
         let _ = lanes_reserve(o, wrapping_mul(extra, lanes_k(o)));
     } else {
         reserve(o, extra, false);
+    }
+    let now = load64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT));
+    if now != was {
+        let _ = note_grow(ctx, wrapping_sub(now, was));
     }
     return o;
 }
@@ -7206,6 +7590,7 @@ fn unsent(int ctx, int id, int s) -> bool {
 // `n` words at `args`. One this runtime does not have yet panics.
 #[no_alloc]
 fn host(int ctx, int id, int how, int args, int n) -> int {
+    let _ = note_host(ctx, id);
     let a0 = 0;
     let a1 = 0;
     let a2 = 0;
@@ -7299,13 +7684,24 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     if id == 101 {
         return register_type(ctx, a0, a1);
     }
-    // `gc_collect()`: no cycle collector; the `drop`s releases left run.
+    // `gc_collect()`: the `drop`s releases left run, then the cycles go;
+    // the bytes that freed.
     if id == 100 {
         if load64(wrapping_add(state(ctx), wrapping_add(RT_DUE, 8))) > 0 &&
            load64(wrapping_add(state(ctx), RT_DUE_BUSY)) == 0 {
             run_due(ctx);
         }
-        return 0;
+        let f = load64(wrapping_add(home(state(ctx)), RT_CYCLES));
+        if f == 0 {
+            return 0;
+        }
+        let before = heap_bytes(ctx);
+        let _ = coil_rt_call2(f, ctx, 1);
+        let freed = wrapping_sub(before, heap_bytes(ctx));
+        if freed < 0 {
+            freed = 0;
+        }
+        return freed;
     }
     if id == 67 {
         return hash_string(ctx, a0);
@@ -7376,6 +7772,12 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     }
     if id == 163 {
         return a0;
+    }
+    if id == 164 {
+        return capture_begin(ctx);
+    }
+    if id == 165 {
+        return capture_end(ctx);
     }
     if id == 124 {
         if a0 < 0 {
@@ -7511,6 +7913,7 @@ fn current_dir() -> int {
 // `coil_native_host_env`: `env_args` to `env_exit`.
 #[no_alloc]
 fn host_env(int ctx, int id, int how, int args, int n) -> int {
+    let _ = note_host(ctx, id);
     let a0 = 0;
     if n > 0 {
         a0 = load64(args);
@@ -8031,6 +8434,7 @@ fn fs_run(int ctx, int id, int how, int path, int to) -> int {
 // `coil_native_host_fs`: `fs_exists` to `fs_realpath`.
 #[no_alloc]
 fn host_fs(int ctx, int id, int how, int args, int n) -> int {
+    let _ = note_host(ctx, id);
     let path = c_text(load64(args));
     let to = 0;
     if n > 1 {
@@ -8082,8 +8486,9 @@ const CORO_DONE = 3;
 // fiber's, the word a yield or the body's return gave, the done flag (the
 // first four are `coil_rt_fiber_start`'s), its stack, the word a resume
 // sends, whether it sent none, whether the resume closes it, the fiber
-// that ran before it, whether its body has `defer`s, then its body's
-// words.
+// that ran before it, whether its body has `defer`s, the counted words of
+// the frame it waits in as its yield gave them (their address, 0 when the
+// body cannot say, and which), then its body's words.
 const FIBER_VALUE = 16;
 
 const FIBER_DONE = 24;
@@ -8100,9 +8505,13 @@ const FIBER_PREV = 64;
 
 const FIBER_CLEANUP = 72;
 
-const FIBER_WORDS = 80;
+const FIBER_HOMES = 80;
 
-const FIBER_BYTES = 208;
+const FIBER_MASK = 88;
+
+const FIBER_WORDS = 96;
+
+const FIBER_BYTES = 224;
 
 // A generator's stack (`machine::stacks::GEN_STACK_BYTES`), the guard at
 // its low end and the room native code's stack check keeps above it.
@@ -8355,6 +8764,8 @@ fn gen_yield(int ctx, int value) -> int {
         return bail(ctx);
     }
     store64(wrapping_add(f, FIBER_VALUE), value);
+    store64(wrapping_add(f, FIBER_HOMES), load64(wrapping_add(ctx, LAYOUT_CTX_GEN_HOMES)));
+    store64(wrapping_add(f, FIBER_MASK), load64(wrapping_add(ctx, LAYOUT_CTX_GEN_MASK)));
     store64(wrapping_add(ctx, LAYOUT_CTX_GEN_HOMES), 0);
     store64(wrapping_add(ctx, LAYOUT_CTX_GEN_MASK), 0);
     coil_rt_fiber_switch(wrapping_add(f, 8), load64(f));
@@ -8482,6 +8893,29 @@ fn coro_free(int ctx, int o) -> int {
     return coro_close(ctx, o);
 }
 
+// Host native `id` is called: a `#[realtime]` call that runs notes one
+// that may block.
+#[no_alloc]
+fn note_host(int ctx, int id) -> int {
+    let rt = state(ctx);
+    let frame = load64(wrapping_add(rt, RT_REALTIME));
+    if frame == 0 {
+        return 0;
+    }
+    let names = load64(wrapping_add(home(rt), RT_BLOCKING));
+    if names == 0 || wd(names, id) == 0 {
+        return 0;
+    }
+    if load64(wrapping_add(frame, RF_BLOCKED)) == 0 {
+        store64(wrapping_add(frame, RF_BLOCKED), wd(names, id));
+    }
+    store64(
+        wrapping_add(frame, RF_BLOCKS),
+        wrapping_add(load64(wrapping_add(frame, RF_BLOCKS)), 1),
+    );
+    return 0;
+}
+
 // Whether any type has a `drop` or a generator with cleanup ran.
 #[no_alloc]
 fn owes_cleanup(int ctx) -> bool {
@@ -8577,6 +9011,9 @@ fn print_str(int ctx, int word) -> int {
     let p = string_bytes(word);
     let n = string_len(word);
     let at = 0;
+    if captured(ctx, 1, p, n) != 0 {
+        return 0;
+    }
     while at < n {
         let w = write_some(1, wrapping_add(p, at), wrapping_sub(n, at));
         if w <= 0 {
@@ -8592,8 +9029,7 @@ fn print_str(int ctx, int word) -> int {
 // region: a word that may be anything is one of them when it is in their
 // table, which `init` sorts by address.
 
-// Sort the context's table of string objects into a copy in the C heap
-// (shell sort); 1, or 0 when there is no room.
+// Sort the context's table of string objects into a copy in the C heap; 1, or 0 when there is no room.
 #[no_alloc]
 fn sorted_strings(int ctx) -> int {
     let rt = state(ctx);
@@ -8607,6 +9043,15 @@ fn sorted_strings(int ctx) -> int {
         return 0;
     }
     memcpy(a, table, wrapping_mul(n, 8));
+    let _ = sort_words(a, n);
+    store64(wrapping_add(rt, RT_STRINGS), a);
+    store64(wrapping_add(rt, RT_NSTRINGS), n);
+    return 1;
+}
+
+// Sort the `n` words at `a` (shell sort).
+#[no_alloc]
+fn sort_words(int a, int n) -> int {
     let gap = 1;
     while gap < n {
         gap = wrapping_add(wrapping_mul(gap, 3), 1);
@@ -8628,9 +9073,7 @@ fn sorted_strings(int ctx) -> int {
             i = wrapping_add(i, 1);
         }
     }
-    store64(wrapping_add(rt, RT_STRINGS), a);
-    store64(wrapping_add(rt, RT_NSTRINGS), n);
-    return 1;
+    return 0;
 }
 
 // Whether word `w` is a string object: one in the heap, or one of the
@@ -9891,6 +10334,7 @@ fn task_join(int ctx, int s, int id) -> int {
 // The scheduler natives (`HostOp::Task`, ids 144 to 158).
 #[no_alloc]
 fn host_task(int ctx, int id, int how, int args, int n) -> int {
+    let _ = note_host(ctx, id);
     let a0 = 0;
     let a1 = 0;
     if n > 0 {
@@ -10338,6 +10782,11 @@ const P_SPIN = 264;
 
 const P_LIMIT = 272;
 
+// A thread collects, so no other goes on running, and `main` is blocked.
+const P_STOP = 280;
+
+const P_MAIN = 288;
+
 const P_SLOTS = 384;
 
 const P_BYTES = 896;
@@ -10653,6 +11102,7 @@ fn th_context(int ctx) -> int {
     store64(wrapping_add(rt, RT_LANES), lanes);
     store64(wrapping_add(rt, RT_NUMS), nums);
     store64(wrapping_add(rt, RT_HOME), from);
+    store64(wrapping_add(rt, RT_GC_ROOM), gc_room(ctx, 0));
     store64(wrapping_add(rt, RT_THREAD_FREE), load64(wrapping_add(from, RT_THREAD_FREE)));
     store32(wrapping_add(c, wrapping_add(at_trace, 4)), TRACE_SITES);
     store64(wrapping_add(c, LAYOUT_CTX_TRACE), wrapping_add(c, at_trace));
@@ -10716,17 +11166,31 @@ fn th_start(int ctx) -> int {
     return 0;
 }
 
+// While another thread collects, wait: the caller, which holds the pool's
+// lock and holds it again after, is about to run.
+#[no_alloc]
+fn pool_stopped(int p) -> int {
+    while load64(wrapping_add(p, P_STOP)) != 0 {
+        let _ = pthread_mutex_unlock(p);
+        let _ = sched_yield();
+        let _ = pthread_mutex_lock(p);
+    }
+    return 0;
+}
+
 // This thread is about to block (`on` 1) or done blocking: a blocked
 // worker makes room for another, so queued jobs always get to run.
 #[no_alloc]
 fn pool_blocked(int ctx, int on) -> int {
-    if !is_worker(ctx) {
-        return 0;
-    }
     let p = th_pool(ctx);
     let run = wrapping_add(p, P_RUN);
     let _ = pthread_mutex_lock(p);
     if on == 0 {
+        let _ = pool_stopped(p);
+    }
+    if !is_worker(ctx) {
+        store64(wrapping_add(p, P_MAIN), on);
+    } else if on == 0 {
         store64(run, wrapping_add(load64(run), 1));
     } else {
         store64(run, wrapping_sub(load64(run), 1));
@@ -11375,6 +11839,7 @@ fn thread_main(int ctx) -> int {
             if load64(head) == 0 {
                 let _ = pthread_cond_wait(wrapping_add(p, P_IDLE), p);
             }
+            let _ = pool_stopped(p);
             store64(idle, wrapping_sub(load64(idle), 1));
             store64(run, wrapping_add(load64(run), 1));
         } else {
@@ -12288,6 +12753,7 @@ fn thread_free(int ctx, int o) -> int {
 // The thread natives (`HostOp::Thread`).
 #[no_alloc]
 fn host_thread(int ctx, int id, int how, int args, int n) -> int {
+    let _ = note_host(ctx, id);
     let a0 = 0;
     let a1 = 0;
     if n > 0 {
@@ -12311,6 +12777,10 @@ fn host_thread(int ctx, int id, int how, int args, int n) -> int {
     // `par_room()`: whether the pool has a worker free for a fork-join.
     if id == 216 {
         let p = th_pool(ctx);
+        // A `#[realtime]` call never waits for the pool.
+        if load64(wrapping_add(state(ctx), RT_REALTIME)) != 0 {
+            return 0;
+        }
         if load64(wrapping_add(p, P_INFLIGHT)) < load64(wrapping_add(p, P_CAP)) {
             return 1;
         }
@@ -13192,6 +13662,1132 @@ fn host_key_index(int ctx, int id, int how, int args, int n) -> int {
     }
     if c != t && c != 0 {
         let _ = vec_clear(ctx, c);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// `gc` handles (`machine::gc_handles`): a `Root` is `[header][value]` and
+// owns its value; a `Weak` is `[header][value][cleared][whether it owns
+// the value, an object of other threads]`.
+
+// `coil_native_claim(ctx, pc, word)`: before a call of the body at `pc` on
+// `word`: whether to make it (0: a `drop` that ran already).
+#[no_alloc]
+fn claim(int ctx, int pc, int word) -> int {
+    let o = object_of(ctx, word);
+    if o == 0 || (load8(o) != KIND_INSTANCE && load8(o) != KIND_ENUM) {
+        return 1;
+    }
+    let drop = type_word(ctx, drop_type(o)) & 4294967295;
+    if drop == 0 || drop != pc & 4294967295 {
+        return 1;
+    }
+    let at = wrapping_add(o, LAYOUT_HEADER_FLAGS);
+    let flags = load8(at);
+    if flags & LAYOUT_FLAG_FINALIZED != 0 {
+        return 0;
+    }
+    store8(at, flags | LAYOUT_FLAG_FINALIZED);
+    return 1;
+}
+
+// The bytes of the live objects and their buffers.
+#[no_alloc]
+fn heap_bytes(int ctx) -> int {
+    let rt = state(ctx);
+    let total = 0;
+    let lo = load64(wrapping_add(rt, RT_LO));
+    let chunk = load64(wrapping_add(home(rt), RT_NEXT));
+    while chunk > lo {
+        chunk = wrapping_sub(chunk, CHUNK);
+        let size = chunk_entry(rt, chunk) & 65535;
+        let o = chunk;
+        if size != 0 {
+            o = wrapping_add(chunk, wrapping_mul(coil_rt_udiv(CHUNK, size), size));
+        }
+        while o > chunk {
+            o = wrapping_sub(o, size);
+            let kind = load8(o);
+            if kind != 0 {
+                total = wrapping_add(total, size);
+            }
+            if kind == KIND_ARRAY {
+                total = wrapping_add(total, load64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT)));
+            } else if kind == KIND_STRING &&
+                      load8(wrapping_add(o, LAYOUT_STRING_TAG_AT)) == LAYOUT_STRING_OWNED_TAG {
+                total = wrapping_add(total, load64(wrapping_add(o, LAYOUT_STRING_OWNED_CAP_AT)));
+            }
+        }
+    }
+    return total;
+}
+
+// `Some(v)` for a value a handle still names: a boxed one owns it too.
+#[no_alloc]
+fn some_of(int ctx, int how, int v) -> int {
+    if how & 3 == 0 {
+        rc(ctx, v, 0);
+    }
+    return host_option(ctx, how, v, 1, -1);
+}
+
+// `coil_native_host_gc`.
+#[no_alloc]
+fn host_gc(int ctx, int id, int how, int args, int n) -> int {
+    let a0 = 0;
+    if n > 0 {
+        a0 = load64(args);
+    }
+    // `gc_root(v)`.
+    if id == 94 {
+        let o = new_object(ctx, generic_class(ctx, 16), KIND_ROOT);
+        store64(wrapping_add(o, 8), a0);
+        rc(ctx, a0, 0);
+        return o;
+    }
+    let h = object_of(ctx, a0);
+    // `gc_unroot(root)`: its value, which the caller now owns; `gc_get`.
+    if id == 95 || id == 96 {
+        if h == 0 || load8(h) != KIND_ROOT {
+            return host_option(ctx, how, 0, 0, -1);
+        }
+        let v = load64(wrapping_add(h, 8));
+        if load64(wrapping_add(h, 16)) != 0 {
+            return host_option(ctx, how, 0, 0, -1);
+        }
+        if id == 95 {
+            store64(wrapping_add(h, 8), 0);
+            store64(wrapping_add(h, 16), 1);
+            // A boxed `Some` takes the owner the handle was.
+            if how & 3 != 0 {
+                let _ = unown(ctx, v);
+            }
+            return host_option(ctx, how, v, 1, -1);
+        }
+        return some_of(ctx, how, v);
+    }
+    // `gc_weak(v)`.
+    if id == 97 {
+        let o = new_object(ctx, generic_class(ctx, 32), KIND_WEAK);
+        store64(wrapping_add(o, 8), a0);
+        if h != 0 {
+            let flags = wrapping_add(h, LAYOUT_HEADER_FLAGS);
+            if load8(flags) & LAYOUT_FLAG_XHEAP != 0 {
+                // Another thread may free it, which clears no handle here.
+                store64(wrapping_add(o, 24), 1);
+                rc(ctx, a0, 0);
+            } else {
+                store8(flags, load8(flags) | FLAG_WEAK_TARGET);
+            }
+        }
+        list_push(wrapping_add(state(ctx), RT_WEAKS), o);
+        return o;
+    }
+    // `gc_upgrade(weak)`.
+    if id == 98 {
+        if h == 0 || load8(h) != KIND_WEAK || load64(wrapping_add(h, 16)) != 0 {
+            return host_option(ctx, how, 0, 0, -1);
+        }
+        return some_of(ctx, how, load64(wrapping_add(h, 8)));
+    }
+    if id == 99 {
+        return heap_bytes(ctx);
+    }
+    // `gc_set_auto_collect(on)`: whether it was on.
+    if id == 247 {
+        let rt = state(ctx);
+        let was = 1 ^ load64(wrapping_add(rt, RT_GC_OFF));
+        store64(wrapping_add(rt, RT_GC_OFF), (a0 ^ 1) & 1);
+        store64(wrapping_add(rt, RT_GC_ROOM), gc_room(ctx, 0));
+        return was;
+    }
+    return 0;
+}
+
+// The value a handle let go is a result with no owner counted.
+#[no_alloc]
+fn unown(int ctx, int w) -> int {
+    let o = object_of(ctx, w);
+    if o == 0 {
+        return 0;
+    }
+    let at = wrapping_add(o, LAYOUT_HEADER_COUNT);
+    let c = load32(at);
+    if c != LAYOUT_COUNT_IMMORTAL && c > 0 {
+        if load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP != 0 {
+            let _ = fetch_add64(o, -ONE_OWNER);
+        } else {
+            store32(at, wrapping_sub(c, 1));
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// The cycle collector (`machine::memory::counting::cycles`). Counts free
+// every object but those that own each other, and a cycle always has an
+// object of a type the compiler marked (`TYPE_CYCLIC`). From each of those
+// it walks what they reach and takes the owners it finds off each object's
+// count: one with owners left has one outside the heap (a frame, a
+// static, the runtime) and lives, with all it reaches. The rest own only
+// each other and go.
+//
+// The heap is one region every thread allocates in, so a thread collects
+// only while no other runs (`cycles_alone`), and what other threads may
+// name stays.
+
+// Offsets in the walk's block: the objects (a list), what is left of each
+// one's count (a list; `CY_LIVES`: it stays), those whose words are still
+// to be looked at (a list), and the table that finds an object's place in
+// the first list, by chunk and slot.
+const CY_COUNTS = 24;
+
+const CY_WORK = 48;
+
+const CY_TABLE = 72;
+
+const CY_BYTES = 80;
+
+// What a yield gives for the words of a frame that has none
+// (`machine::native::GEN_FRAME_EMPTY`).
+const GEN_NO_HOMES = 8;
+
+const CY_LIVES = 1152921504606846976;
+
+const CY_STAYS = 1152921504606846977;
+
+// The cell of slot `o`'s place, plus one, in the walk's first list (0: not
+// on it).
+#[no_alloc]
+fn cy_cell(int ctx, int w, int o) -> int {
+    let rt = state(ctx);
+    let e = chunk_entry(rt, o);
+    let off = wrapping_sub(o, load64(wrapping_add(rt, RT_LO)));
+    let at = wrapping_add(load64(wrapping_add(w, CY_TABLE)), wrapping_mul(off >> 16, 8));
+    if load64(at) == 0 {
+        let cells = calloc(wrapping_add(wrapping_mul(CHUNK, e >> 32) >> 32, 1), 4);
+        if cells == 0 {
+            out_of_memory();
+        }
+        store64(at, cells);
+    }
+    let index = wrapping_mul(off & 65535, e >> 32) >> 32;
+    return wrapping_add(load64(at), wrapping_mul(index, 4));
+}
+
+// The place of object `o` on the list, which it joins when it is new.
+#[no_alloc]
+fn cy_place(int ctx, int w, int o) -> int {
+    let cell = cy_cell(ctx, w, o);
+    let i = load32(cell);
+    if i != 0 {
+        return wrapping_sub(i, 1);
+    }
+    i = load64(wrapping_add(w, 8));
+    store32(cell, wrapping_add(i, 1));
+    list_push(w, o);
+    let count = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+    if count == 0 {
+        count = CY_LIVES;
+    }
+    list_push(wrapping_add(w, CY_COUNTS), count);
+    return i;
+}
+
+// The fiber of generator `o` when it waits at a yield that told which words
+// of its frame own objects, or 0.
+#[no_alloc]
+fn cy_fiber(int o) -> int {
+    let f = load64(wrapping_add(o, CORO_FIBER));
+    if load32(wrapping_add(o, CORO_STATE)) != CORO_SUSPENDED || f == 0 {
+        return 0;
+    }
+    let homes = load64(wrapping_add(f, FIBER_HOMES));
+    if homes == 0 || (homes == GEN_NO_HOMES && load64(wrapping_add(f, FIBER_MASK)) != 0) {
+        return 0;
+    }
+    return f;
+}
+
+// The object word `i` of `o`'s words at `at` owns, or 0; an immortal one is
+// owned by no count.
+#[no_alloc]
+fn cy_child(int ctx, int o, int at, int i) -> int {
+    if load8(o) == KIND_CORO {
+        if (load64(wrapping_add(load64(wrapping_add(o, CORO_FIBER)), FIBER_MASK)) >> i) & 1 == 0 {
+            return 0;
+        }
+    } else if !x_names(o, i) {
+        return 0;
+    }
+    let c = object_of(ctx, load64(wrapping_add(at, wrapping_mul(i, 8))));
+    if c == 0 || load32(wrapping_add(c, LAYOUT_HEADER_COUNT)) == LAYOUT_COUNT_IMMORTAL {
+        return 0;
+    }
+    return c;
+}
+
+// The words of `o` (`x_words`), a `gc::Root`'s and a waiting generator's
+// frame's too, and their count to the state's scratch word.
+#[no_alloc]
+fn cy_words(int ctx, int o) -> int {
+    if load8(o) == KIND_ROOT {
+        store64(wrapping_add(state(ctx), RT_XCOUNT), 1);
+        return wrapping_add(o, 8);
+    }
+    if load8(o) == KIND_CORO {
+        let f = cy_fiber(o);
+        let n = 0;
+        let at = 0;
+        if f != 0 {
+            at = load64(wrapping_add(f, FIBER_HOMES));
+            if load64(wrapping_add(f, FIBER_MASK)) != 0 {
+                n = 64;
+            }
+        }
+        store64(wrapping_add(state(ctx), RT_XCOUNT), n);
+        return at;
+    }
+    return x_words(ctx, o);
+}
+
+// Whether the collector may free `o`, or close it, once nothing outside
+// owns it.
+#[no_alloc]
+fn cy_goes(int o) -> bool {
+    let k = load8(o);
+    if k == KIND_CORO && cy_fiber(o) == 0 {
+        return false;
+    }
+    if k != KIND_CORO &&
+       k != KIND_INSTANCE &&
+       k != KIND_ENUM &&
+       k != KIND_ARRAY &&
+       k != KIND_FN &&
+       k != KIND_STRING &&
+       k != KIND_ROOT &&
+       k != KIND_WEAK {
+        return false;
+    }
+    return load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & (LAYOUT_FLAG_XHEAP | LAYOUT_FLAG_PINNED) ==
+           0;
+}
+
+// Whether garbage `o` runs code as it goes: a `drop`, or the unwind that
+// closes a generator.
+#[no_alloc]
+fn cy_owes(int ctx, int o) -> bool {
+    let k = load8(o);
+    if k == KIND_CORO {
+        return load32(wrapping_add(o, CORO_STATE)) == CORO_SUSPENDED;
+    }
+    return (k == KIND_INSTANCE || k == KIND_ENUM) && owes_drop(ctx, o);
+}
+
+// The object at place `i` lives: its words are to be looked at, unless
+// they were.
+#[no_alloc]
+fn cy_live(int w, int i) -> int {
+    let at = wrapping_add(load64(wrapping_add(w, CY_COUNTS)), wrapping_mul(i, 8));
+    if load64(at) < CY_LIVES {
+        store64(at, CY_LIVES);
+        list_push(wrapping_add(w, CY_WORK), i);
+    }
+    return 0;
+}
+
+// A job still runs elsewhere, and a `drop` that is owed may be its to run:
+// the garbage that owes one stays, with all it is linked to.
+#[no_alloc]
+fn cy_keep_drops(int ctx, int w) -> int {
+    let counts = load64(wrapping_add(w, CY_COUNTS));
+    let changed = true;
+    while changed {
+        changed = false;
+        // What owns another comes before it, mostly.
+        let i = load64(wrapping_add(w, 8));
+        while i > 0 {
+            i = wrapping_sub(i, 1);
+            let o = load64(wrapping_add(load64(w), wrapping_mul(i, 8)));
+            let cell = wrapping_add(counts, wrapping_mul(i, 8));
+            let left = load64(cell);
+            let stays = left == CY_STAYS;
+            if left == 0 && cy_owes(ctx, o) {
+                stays = true;
+            }
+            let at = cy_words(ctx, o);
+            let n = load64(wrapping_add(state(ctx), RT_XCOUNT));
+            let j = 0;
+            while left == 0 && !stays && j < n {
+                let c = cy_child(ctx, o, at, j);
+                stays = c != 0 &&
+                        load64(wrapping_add(counts, wrapping_mul(cy_place(ctx, w, c), 8))) ==
+                        CY_STAYS;
+                j = wrapping_add(j, 1);
+            }
+            if stays && left == 0 {
+                store64(cell, CY_STAYS);
+                changed = true;
+            }
+            j = 0;
+            while stays && j < n {
+                let c = cy_child(ctx, o, at, j);
+                if c != 0 {
+                    let to = wrapping_add(counts, wrapping_mul(cy_place(ctx, w, c), 8));
+                    if load64(to) == 0 {
+                        store64(to, CY_STAYS);
+                        changed = true;
+                    }
+                }
+                j = wrapping_add(j, 1);
+            }
+        }
+    }
+    return 0;
+}
+
+// Look into the objects from place `from` on and what they reach: the
+// owners each has in those come off its count. With `steps` not 0, what is
+// that many links away is not looked into, and lives.
+#[no_alloc]
+fn cy_expand(int ctx, int w, int from, int steps) -> int {
+    let xcount = wrapping_add(state(ctx), RT_XCOUNT);
+    let level = load64(wrapping_add(w, 8));
+    let left = steps;
+    let i = from;
+    while i < load64(wrapping_add(w, 8)) {
+        if i == level {
+            left = wrapping_sub(left, 1);
+            level = load64(wrapping_add(w, 8));
+        }
+        let o = load64(wrapping_add(load64(w), wrapping_mul(i, 8)));
+        let at = cy_words(ctx, o);
+        let n = load64(xcount);
+        if steps != 0 && left <= 0 {
+            let cell = wrapping_add(load64(wrapping_add(w, CY_COUNTS)), wrapping_mul(i, 8));
+            store64(cell, wrapping_add(load64(cell), 1 << 40));
+            n = 0;
+        }
+        let j = 0;
+        while j < n {
+            let c = cy_child(ctx, o, at, j);
+            if c != 0 {
+                let k = cy_place(ctx, w, c);
+                let cell = wrapping_add(load64(wrapping_add(w, CY_COUNTS)), wrapping_mul(k, 8));
+                store64(cell, wrapping_sub(load64(cell), 1));
+            }
+            j = wrapping_add(j, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    return 0;
+}
+
+// Walk the heap: a block whose list holds the garbage, by address. With
+// `shared` 1 a job runs elsewhere (`cy_keep_drops`).
+#[no_alloc]
+fn cy_walk(int ctx, int shared) -> int {
+    let rt = state(ctx);
+    let lo = load64(wrapping_add(rt, RT_LO));
+    let chunks = wrapping_sub(load64(wrapping_add(home(rt), RT_NEXT)), lo) >> 16;
+    let w = calloc(1, CY_BYTES);
+    if w == 0 {
+        out_of_memory();
+    }
+    let table = calloc(wrapping_add(chunks, 1), 8);
+    if table == 0 {
+        out_of_memory();
+    }
+    store64(wrapping_add(w, CY_TABLE), table);
+    let steps = load64(wrapping_add(home(rt), RT_MAX_DEPTH));
+    let c = 0;
+    while c < chunks {
+        let chunk = wrapping_add(lo, c << 16);
+        let size = chunk_entry(rt, chunk) & 65535;
+        let left = 0;
+        if size != 0 {
+            left = coil_rt_udiv(CHUNK, size);
+        }
+        let o = chunk;
+        while left > 0 {
+            if load8(o) == KIND_INSTANCE && type_word(ctx, drop_type(o)) & TYPE_CYCLIC != 0 {
+                let count = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+                if count != 0 && count != LAYOUT_COUNT_IMMORTAL {
+                    let from = load64(wrapping_add(w, 8));
+                    let _ = cy_place(ctx, w, o);
+                    if steps != 0 {
+                        let _ = cy_expand(ctx, w, from, steps);
+                    }
+                }
+            }
+            o = wrapping_add(o, size);
+            left = wrapping_sub(left, 1);
+        }
+        c = wrapping_add(c, 1);
+    }
+    if steps == 0 {
+        let _ = cy_expand(ctx, w, 0, 0);
+    }
+    let xcount = wrapping_add(rt, RT_XCOUNT);
+    let i = 0;
+    // One with an owner left lives, and one named by a static.
+    let total = load64(wrapping_add(w, 8));
+    i = 0;
+    while i < total {
+        let o = load64(wrapping_add(load64(w), wrapping_mul(i, 8)));
+        let left = load64(wrapping_add(load64(wrapping_add(w, CY_COUNTS)), wrapping_mul(i, 8)));
+        if left != 0 || !cy_goes(o) {
+            store64(wrapping_add(load64(wrapping_add(w, CY_COUNTS)), wrapping_mul(i, 8)), 0);
+            let _ = cy_live(w, i);
+        }
+        i = wrapping_add(i, 1);
+    }
+    i = 0;
+    while i < load64(wrapping_add(ctx, LAYOUT_CTX_STATICS_LEN)) {
+        let o = object_of(
+            ctx,
+            load64(wrapping_add(load64(wrapping_add(ctx, LAYOUT_CTX_STATICS)), wrapping_mul(i, 8))),
+        );
+        if o != 0 && load32(cy_cell(ctx, w, o)) != 0 {
+            let _ = cy_live(w, wrapping_sub(load32(cy_cell(ctx, w, o)), 1));
+        }
+        i = wrapping_add(i, 1);
+    }
+    let work = wrapping_add(w, CY_WORK);
+    while load64(wrapping_add(work, 8)) > 0 {
+        let top = wrapping_sub(load64(wrapping_add(work, 8)), 1);
+        store64(wrapping_add(work, 8), top);
+        let o = load64(
+            wrapping_add(
+                load64(w),
+                wrapping_mul(load64(wrapping_add(load64(work), wrapping_mul(top, 8))), 8),
+            ),
+        );
+        let at = cy_words(ctx, o);
+        let n = load64(xcount);
+        let j = 0;
+        while j < n {
+            let c = cy_child(ctx, o, at, j);
+            if c != 0 {
+                let _ = cy_live(w, cy_place(ctx, w, c));
+            }
+            j = wrapping_add(j, 1);
+        }
+    }
+    if shared != 0 {
+        let _ = cy_keep_drops(ctx, w);
+    }
+    c = 0;
+    while c < chunks {
+        free(load64(wrapping_add(table, wrapping_mul(c, 8))));
+        c = wrapping_add(c, 1);
+    }
+    free(table);
+    // The garbage alone, by address.
+    let kept = 0;
+    i = 0;
+    while i < total {
+        if load64(wrapping_add(load64(wrapping_add(w, CY_COUNTS)), wrapping_mul(i, 8))) == 0 {
+            store64(
+                wrapping_add(load64(w), wrapping_mul(kept, 8)),
+                load64(wrapping_add(load64(w), wrapping_mul(i, 8))),
+            );
+            kept = wrapping_add(kept, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    store64(wrapping_add(w, 8), kept);
+    let _ = sort_words(load64(w), kept);
+    free(load64(wrapping_add(w, CY_COUNTS)));
+    free(load64(wrapping_add(w, CY_WORK)));
+    return w;
+}
+
+// Whether address `o` is one of the `n` sorted words at `at`.
+#[no_alloc]
+fn sorted_has(int at, int n, int o) -> bool {
+    let lo = 0;
+    while lo < n {
+        let mid = wrapping_add(lo, n) >> 1;
+        let v = load64(wrapping_add(at, wrapping_mul(mid, 8)));
+        if v == o {
+            return true;
+        }
+        if v < o {
+            lo = wrapping_add(mid, 1);
+        } else {
+            n = mid;
+        }
+    }
+    return false;
+}
+
+// Free the `n` objects at `all`, a dead set sorted by address: what they
+// own outside it loses an owner first, while they are whole.
+#[no_alloc]
+fn free_dead(int ctx, int all, int n) -> int {
+    let rt = state(ctx);
+    let base = load64(wrapping_add(rt, RT_WORK_LEN));
+    let i = 0;
+    while i < n {
+        let o = load64(wrapping_add(all, wrapping_mul(i, 8)));
+        let at = cy_words(ctx, o);
+        let words = load64(wrapping_add(rt, RT_XCOUNT));
+        let j = 0;
+        while j < words {
+            let c = cy_child(ctx, o, at, j);
+            if c != 0 && !sorted_has(all, n, c) {
+                drop_word(ctx, c);
+            }
+            j = wrapping_add(j, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    i = 0;
+    while i < n {
+        let o = load64(wrapping_add(all, wrapping_mul(i, 8)));
+        if load8(o) == KIND_WEAK {
+            weak_gone(ctx, o);
+        }
+        let _ = free_buffer(o);
+        free_slot(ctx, o);
+        i = wrapping_add(i, 1);
+    }
+    drain_work(ctx, base);
+    return 0;
+}
+
+// Stop the other threads: 0 when one runs, else 1 with a job in flight, 2
+// with none. `cycles_resume` lets them go on.
+#[no_alloc]
+fn cycles_alone(int ctx) -> int {
+    let rt = state(ctx);
+    let p = load64(wrapping_add(home(rt), RT_POOL));
+    if p == 0 {
+        return 2;
+    }
+    let _ = pthread_mutex_lock(p);
+    let runs = load64(wrapping_add(p, P_RUN));
+    let worker = is_worker(ctx);
+    if worker {
+        runs = wrapping_sub(runs, 1);
+    }
+    let answer = 0;
+    if runs == 0 &&
+       load64(wrapping_add(p, P_STOP)) == 0 &&
+       (!worker || load64(wrapping_add(p, P_MAIN)) != 0) {
+        store64(wrapping_add(p, P_STOP), 1);
+        answer = 2;
+        if worker || load64(wrapping_add(p, P_INFLIGHT)) > 0 {
+            answer = 1;
+        }
+    }
+    let _ = pthread_mutex_unlock(p);
+    return answer;
+}
+
+#[no_alloc]
+fn cycles_resume(int ctx) -> int {
+    let p = load64(wrapping_add(home(state(ctx)), RT_POOL));
+    if p != 0 {
+        let _ = pthread_mutex_lock(p);
+        store64(wrapping_add(p, P_STOP), 0);
+        let _ = pthread_mutex_unlock(p);
+    }
+    return 0;
+}
+
+// Collect the cycles nothing outside owns. Their `drop`s run first, all of
+// them owned meanwhile; what is garbage still after goes in a second pass.
+// `ask` 1: `gc::collect()`, which gives threads that end a moment to.
+#[no_alloc]
+fn cycles(int ctx, int ask) -> int {
+    let rt = state(ctx);
+    let room = wrapping_add(rt, RT_GC_ROOM);
+    let pass = 0;
+    while pass < 2 {
+        pass = wrapping_add(pass, 1);
+        let alone = cycles_alone(ctx);
+        let tries = 0;
+        while alone == 0 && ask != 0 && tries < 1000 {
+            let _ = sched_yield();
+            alone = cycles_alone(ctx);
+            tries = wrapping_add(tries, 1);
+        }
+        if alone == 0 {
+            store64(room, GC_AGAIN);
+            return 0;
+        }
+        let shared = 0;
+        if alone == 1 {
+            shared = 1;
+        }
+        let w = cy_walk(ctx, shared);
+        let all = load64(w);
+        let n = load64(wrapping_add(w, 8));
+        free(w);
+        let owed = 0;
+        let i = 0;
+        while i < n {
+            let o = load64(wrapping_add(all, wrapping_mul(i, 8)));
+            if cy_owes(ctx, o) {
+                owed = 1;
+            }
+            i = wrapping_add(i, 1);
+        }
+        if owed == 0 {
+            let _ = free_dead(ctx, all, n);
+            free(all);
+            pass = 2;
+        }
+        let _ = cycles_resume(ctx);
+        if owed != 0 {
+            i = 0;
+            while i < n {
+                rc(ctx, load64(wrapping_add(all, wrapping_mul(i, 8))), 0);
+                i = wrapping_add(i, 1);
+            }
+            i = 0;
+            while i < n && load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == 0 {
+                let o = load64(wrapping_add(all, wrapping_mul(i, 8)));
+                let k = load8(o);
+                if k == KIND_INSTANCE || k == KIND_ENUM {
+                    let _ = call_drop(ctx, o);
+                } else if k == KIND_CORO {
+                    // Its frame's words lose their owner as it unwinds.
+                    let _ = coro_close(ctx, o);
+                }
+                i = wrapping_add(i, 1);
+            }
+            if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
+                free(all);
+                return 0;
+            }
+            i = 0;
+            while i < n {
+                rc(ctx, load64(wrapping_add(all, wrapping_mul(i, 8))), 1);
+                i = wrapping_add(i, 1);
+            }
+            free(all);
+        }
+    }
+    store64(room, gc_room(ctx, heap_bytes(ctx)));
+    store64(wrapping_add(ctx, LAYOUT_CTX_GC_DUE), 0);
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// `#[memory(Arena)] region { }` (`machine::memory::region`). Native code
+// bumps the cursors the heap block points to and asks for a slot when one
+// is spent. Those cursors are shared by every thread and stay spent, so
+// each object asks: its slot is the heap's, on the region's list.
+
+// The buffer of object `o`, whose words let go already.
+#[no_alloc]
+fn free_buffer(int o) -> int {
+    let k = load8(o);
+    if k == KIND_FN {
+        if load32(wrapping_add(o, FN_COUNT)) > FN_INLINE_WORDS {
+            free(fn_words(o));
+        }
+    } else if k == KIND_STRING {
+        let tag = load8(wrapping_add(o, LAYOUT_STRING_TAG_AT));
+        if tag == LAYOUT_STRING_OWNED_TAG {
+            if load64(wrapping_add(o, LAYOUT_STRING_OWNED_CAP_AT)) != 0 {
+                free(load64(wrapping_add(o, LAYOUT_STRING_OWNED_PTR_AT)));
+            }
+        } else if tag == LAYOUT_STRING_SHARED_TAG {
+            let buf = load64(wrapping_add(o, LAYOUT_STRING_BUF_AT));
+            if fetch_add64(wrapping_add(buf, LAYOUT_STRING_REFS_AT), -1) == 1 {
+                free(buf);
+            }
+        }
+    } else if k == KIND_ENUM || k == KIND_INSTANCE {
+        if load8(wrapping_add(o, LAYOUT_STORE_TAG_AT)) != LAYOUT_STORE_INLINE_TAG &&
+           load64(wrapping_add(o, LAYOUT_STORE_SPILL_CAP_AT)) != 0 {
+            free(load64(wrapping_add(o, LAYOUT_STORE_SPILL_PTR_AT)));
+        }
+    } else if k == KIND_ARRAY {
+        let tag = load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT));
+        let ptr = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT));
+        let cap = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_CAP_AT));
+        if tag == LAYOUT_ARRAY_WORDS_TAG {
+            ptr = load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT));
+            cap = load64(wrapping_add(o, LAYOUT_ARRAY_CAP_AT));
+        } else if tag == LAYOUT_ARRAY_LANES_TAG {
+            ptr = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT));
+            cap = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_CAP_AT));
+        } else if tag == LAYOUT_ARRAY_BYTES_TAG {
+            ptr = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT));
+            cap = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_CAP_AT));
+        }
+        if cap != 0 {
+            free(ptr);
+        }
+    }
+    return 0;
+}
+
+// A slot of class `class` for an object of the open region; 0 when none
+// is open, and the object is then the heap's.
+#[no_alloc]
+fn region_slot(int ctx, int class) -> int {
+    let rt = state(ctx);
+    if load64(wrapping_add(rt, RT_REGIONS)) == 0 {
+        return 0;
+    }
+    let o = slot(ctx, class);
+    list_push(wrapping_add(rt, RT_REGION), o);
+    return o;
+}
+
+#[no_alloc]
+fn region_enter(int ctx) {
+    let rt = state(ctx);
+    list_push(wrapping_add(rt, RT_REGION), 0);
+    store64(wrapping_add(rt, RT_REGIONS), wrapping_add(load64(wrapping_add(rt, RT_REGIONS)), 1));
+}
+
+// The innermost region ends: what its objects hold of the heap's loses an
+// owner first, while they are whole, as a `drop` that runs then may read
+// them. Then they go.
+#[no_alloc]
+fn region_exit(int ctx) {
+    let rt = state(ctx);
+    let open = load64(wrapping_add(rt, RT_REGIONS));
+    if open == 0 {
+        return;
+    }
+    let list = wrapping_add(rt, RT_REGION);
+    let from = load64(wrapping_add(list, 8));
+    while load64(wrapping_add(load64(list), wrapping_mul(wrapping_sub(from, 1), 8))) != 0 {
+        from = wrapping_sub(from, 1);
+    }
+    let end = load64(wrapping_add(list, 8));
+    let base = load64(wrapping_add(rt, RT_WORK_LEN));
+    let at = from;
+    while at < end {
+        let o = load64(wrapping_add(load64(list), wrapping_mul(at, 8)));
+        let k = load8(o);
+        if k == KIND_INSTANCE || k == KIND_ENUM || k == KIND_ARRAY || k == KIND_FN {
+            let words = x_words(ctx, o);
+            let n = load64(wrapping_add(rt, RT_XCOUNT));
+            let i = 0;
+            while i < n {
+                if x_names(o, i) {
+                    drop_word(ctx, load64(wrapping_add(words, wrapping_mul(i, 8))));
+                }
+                i = wrapping_add(i, 1);
+            }
+        }
+        at = wrapping_add(at, 1);
+    }
+    drain_work(ctx, base);
+    at = from;
+    while at < end {
+        let o = load64(wrapping_add(load64(list), wrapping_mul(at, 8)));
+        if load8(o) != 0 {
+            let _ = free_buffer(o);
+            free_slot(ctx, o);
+        }
+        at = wrapping_add(at, 1);
+    }
+    store64(wrapping_add(list, 8), wrapping_sub(from, 1));
+    store64(wrapping_add(rt, RT_REGIONS), wrapping_sub(open, 1));
+}
+
+// ---------------------------------------------------------------------
+// Memory natives (`machine::raw_mem`) a call in native code does not make
+// in place: `mem::raw::copy`, `mem::counting`, `mem::os`, `mem::host`.
+
+// `coil_native_host_mem`.
+#[no_alloc]
+fn host_mem(int ctx, int id, int how, int args, int n) -> int {
+    let a0 = 0;
+    let a1 = 0;
+    let a2 = 0;
+    if n > 0 {
+        a0 = load64(args);
+    }
+    if n > 1 {
+        a1 = load64(wrapping_add(args, 8));
+    }
+    if n > 2 {
+        a2 = load64(wrapping_add(args, 16));
+    }
+    if id == 280 {
+        if a2 > 0 {
+            memmove(a0, a1, a2);
+        }
+        return 0;
+    }
+    if id == 281 {
+        return state(ctx);
+    }
+    if id == 282 {
+        return 1;
+    }
+    if id == 283 {
+        return rc(ctx, a0, a1);
+    }
+    if id == 284 || id == 296 || id == 297 {
+        return rc(ctx, a0, 1);
+    }
+    if id == 285 {
+        return load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_COUNTS));
+    }
+    if id == 286 {
+        return load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_BUMPS));
+    }
+    if id == 287 {
+        return layout_value(a0);
+    }
+    if id == 288 {
+        region_enter(ctx);
+        return 0;
+    }
+    if id == 289 {
+        region_exit(ctx);
+        return 0;
+    }
+    if id == 290 {
+        return region_slot(ctx, a0);
+    }
+    // `mem::os`: `map(len)`, `unmap(at, len)`, `release(at, len)`,
+    // `protect(at, len, access)`, `page_size()`.
+    let name = 30;
+    if load64(wrapping_add(state(ctx), RT_OS)) == 1 {
+        name = 29;
+    }
+    let page = sysconf(name);
+    if id == 291 {
+        if a0 <= 0 {
+            return 0;
+        }
+        let at = mmap(0, a0, 3, load64(wrapping_add(state(ctx), RT_MAP_FLAGS)), -1, 0);
+        if at == -1 {
+            return 0;
+        }
+        return at;
+    }
+    if id == 292 {
+        if a0 != 0 && a1 > 0 {
+            let _ = munmap(a0, a1);
+        }
+        return 0;
+    }
+    if id == 293 {
+        if a0 != 0 && a1 > 0 {
+            // The whole pages in the range go back and read as zeros.
+            memset(a0, 0, a1);
+            let from = wrapping_add(a0, wrapping_sub(page, 1)) & wrapping_neg(page);
+            let to = wrapping_add(a0, a1) & wrapping_neg(page);
+            if to > from {
+                let _ = madvise(from, wrapping_sub(to, from), 4);
+            }
+        }
+        return 0;
+    }
+    if id == 294 {
+        if a0 == 0 || a1 <= 0 || a0 & wrapping_sub(page, 1) != 0 || a2 < 0 || a2 > 2 {
+            return 0;
+        }
+        let access = a2;
+        if a2 == 2 {
+            access = 3;
+        }
+        if c_int(mprotect(a0, a1, access)) == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    if id == 295 {
+        return page;
+    }
+    // `mem::host`: no embedding's allocator, so the C library's.
+    if id == 299 && a0 > 0 {
+        return malloc(a0);
+    }
+    if id == 300 && a0 != 0 && a1 > 0 && a2 > 0 {
+        return realloc(a0, a2);
+    }
+    if id == 301 && a0 != 0 && a1 > 0 {
+        free(a0);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// `#[realtime]` functions (`machine::realtime`): what one did that it
+// should not is reported once per function and kind.
+
+// Set `on` (1) or lift (0) native code's gate for allocating in place.
+#[no_alloc]
+fn allocates_inline(int ctx, int on) {
+    store64(
+        wrapping_add(load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_COUNTS)), LAYOUT_COUNTS_GATE),
+        on,
+    );
+}
+
+// Whether `list` has the string `name`, by its bytes: its index, or -1.
+// An entry is `step` words, the name's first.
+#[no_alloc]
+fn list_name(int list, int name, int step) -> int {
+    let i = 0;
+    while i < load64(wrapping_add(list, 8)) {
+        let s = load64(wrapping_add(load64(list), wrapping_mul(i, 8)));
+        if text_len(s) == text_len(name) &&
+           memcmp(text_bytes(s), text_bytes(name), text_len(name)) == 0 {
+            return i;
+        }
+        i = wrapping_add(i, step);
+    }
+    return -1;
+}
+
+// Append ` <text>`'s part of a report to the text at `t`: `, ` first when
+// it is not the first, then `m`, the count and `tail` (plural past one).
+#[no_alloc]
+fn text_kind(int ctx, int t, int k, int first, int m, int count, int tail) -> int {
+    if first == 0 {
+        k = text_byte(t, k, 44);
+        k = text_byte(t, k, 32);
+    }
+    k = text_msg(ctx, t, k, m);
+    k = text_int(t, k, count);
+    k = text_msg(ctx, t, k, tail);
+    if count != 1 {
+        k = text_byte(t, k, 115);
+    }
+    return k;
+}
+
+// The outermost call `f` returns: report what it did, `made`, `freed`,
+// `grown` and the host calls it noted.
+#[no_alloc]
+fn realtime_report(int ctx, int f, int made, int freed, int grown) {
+    let blocks = load64(wrapping_add(f, RF_BLOCKS));
+    let kinds = 0;
+    if made > 0 {
+        kinds = 1;
+    }
+    if freed > 0 {
+        kinds = kinds | 2;
+    }
+    if grown > 0 {
+        kinds = kinds | 4;
+    }
+    if blocks > 0 {
+        kinds = kinds | 8;
+    }
+    if kinds == 0 {
+        return;
+    }
+    let name = load64(wrapping_add(f, RF_NAME));
+    let at = home(state(ctx));
+    let spin = wrapping_add(at, RT_REPORT_SPIN);
+    while cas64(spin, 0, 1) != 0 {
+        let _ = sched_yield();
+    }
+    let list = wrapping_add(at, RT_REPORTED);
+    let i = list_name(list, name, 2);
+    if i < 0 {
+        i = load64(wrapping_add(list, 8));
+        list_push(list, name);
+        list_push(list, 0);
+    }
+    let seen = wrapping_add(load64(list), wrapping_mul(wrapping_add(i, 1), 8));
+    kinds = kinds & (15 ^ load64(seen));
+    store64(seen, load64(seen) | kinds);
+    let _ = cas64(spin, 1, 0);
+    if kinds == 0 {
+        return;
+    }
+    let t = text_at(ctx);
+    let k = text_msg(ctx, t, 0, MSG_RT_FN);
+    let c = 0;
+    while c < text_len(name) {
+        k = text_byte(t, k, load8(wrapping_add(text_bytes(name), c)));
+        c = wrapping_add(c, 1);
+    }
+    k = text_byte(t, k, 96);
+    k = text_byte(t, k, 32);
+    let first = 1;
+    if kinds & 1 != 0 {
+        k = text_kind(ctx, t, k, first, MSG_RT_MADE, made, MSG_RT_OBJECT);
+        first = 0;
+    }
+    if kinds & 2 != 0 {
+        k = text_kind(ctx, t, k, first, MSG_RT_FREED, freed, MSG_RT_OBJECT);
+        first = 0;
+    }
+    if kinds & 4 != 0 {
+        k = text_kind(ctx, t, k, first, MSG_RT_GREW, grown, MSG_RT_TIME);
+        first = 0;
+    }
+    if kinds & 8 != 0 {
+        k = text_kind(ctx, t, k, first, MSG_RT_DID, blocks, MSG_RT_CALL);
+        k = text_msg(ctx, t, k, MSG_RT_FIRST);
+        k = text_str(t, k, load64(wrapping_add(f, RF_BLOCKED)));
+        k = text_byte(t, k, 96);
+        k = text_byte(t, k, 41);
+    }
+    k = text_msg(ctx, t, k, MSG_RT_ONCE);
+    put_bytes(t, k);
+}
+
+// `coil_native_host_realtime`: `realtime_enter(name)`, whose token
+// `realtime_exit(token)` takes.
+#[no_alloc]
+fn host_realtime(int ctx, int id, int how, int args, int n) -> int {
+    let a0 = load64(args);
+    let rt = state(ctx);
+    let cell = wrapping_add(rt, RT_REALTIME);
+    if id == 248 {
+        let f = calloc(1, 56);
+        if f == 0 {
+            out_of_memory();
+        }
+        store64(f, load64(cell));
+        store64(wrapping_add(f, RF_NAME), a0);
+        store64(wrapping_add(f, RF_ALLOCS), load64(wrapping_add(rt, RT_ALLOCS)));
+        store64(wrapping_add(f, RF_FREES), load64(wrapping_add(rt, RT_FREES)));
+        store64(wrapping_add(f, RF_GROWS), load64(wrapping_add(rt, RT_GROWS)));
+        store64(cell, f);
+        allocates_inline(ctx, 0);
+        return f;
+    }
+    // The calls a panic left above it go with it.
+    let f = load64(cell);
+    while f != 0 && f != a0 {
+        let next = load64(f);
+        free(f);
+        f = next;
+    }
+    if f == 0 {
+        store64(cell, 0);
+        allocates_inline(ctx, 1);
+        return 0;
+    }
+    store64(cell, load64(f));
+    let made = wrapping_sub(
+        load64(wrapping_add(rt, RT_ALLOCS)),
+        load64(wrapping_add(f, RF_ALLOCS)),
+    );
+    let freed = wrapping_sub(load64(wrapping_add(rt, RT_FREES)), load64(wrapping_add(f, RF_FREES)));
+    let grown = wrapping_sub(load64(wrapping_add(rt, RT_GROWS)), load64(wrapping_add(f, RF_GROWS)));
+    // A function's first call on a thread may warm up.
+    let warm = wrapping_add(rt, RT_WARM);
+    if list_name(warm, load64(wrapping_add(f, RF_NAME)), 1) < 0 {
+        list_push(warm, load64(wrapping_add(f, RF_NAME)));
+    } else {
+        realtime_report(ctx, f, made, freed, grown);
+    }
+    free(f);
+    if load64(cell) == 0 {
+        allocates_inline(ctx, 1);
     }
     return 0;
 }
