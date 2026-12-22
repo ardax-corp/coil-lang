@@ -25,6 +25,14 @@ fn run_file(name: &str, file: &Path) -> Output {
 
 /// [`run_file`], in a directory `before` set up.
 fn run_in(name: &str, file: &Path, before: impl Fn(&Path)) -> Output {
+    run_command(name, file, |app| {
+        before(app.parent().unwrap());
+        Command::new(app)
+    })
+}
+
+/// [`run_file`], as the command `start` makes of the executable.
+fn run_command(name: &str, file: &Path, start: impl Fn(&Path) -> Command) -> Output {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
     let dir = std::env::temp_dir().join(format!("coil_runtime_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -36,8 +44,7 @@ fn run_in(name: &str, file: &Path, before: impl Fn(&Path)) -> Output {
     }
     let out = cmd.output().expect("spawn coil package");
     assert!(out.status.success(), "package {name}: {}", String::from_utf8_lossy(&out.stderr));
-    before(&dir);
-    let run = Command::new(dir.join("app")).current_dir(&dir).output().expect("run the packaged program");
+    let run = start(&dir.join("app")).current_dir(&dir).output().expect("run the packaged program");
     let _ = std::fs::remove_dir_all(&dir);
     run
 }
@@ -90,6 +97,26 @@ fn a_heap_past_its_capacity_panics() {
     assert!(err.contains("heap limit exceeded: live objects outgrew the memory cap"), "{err}");
 }
 
+/// Raw mode on a real terminal (`script` gives it one), left as found when
+/// the program ends without leaving it.
+#[test]
+fn a_terminal_goes_raw_and_back() {
+    let dir = std::env::temp_dir().join(format!("coil_runtime_tty_src_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("app.coil"), TERMINAL).unwrap();
+    let run = run_command("tty", &dir.join("app.coil"), |app| {
+        let mut cmd = Command::new("script");
+        cmd.args(["-qec", &format!("{} && stty -a", app.display()), "/dev/null"]);
+        cmd
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = stdout(&run).replace("\r\n", "\n");
+    let (app, stty) = out.split_once("done\n").unwrap_or_else(|| panic!("{out:?}"));
+    assert_eq!(app.replace('\r', ""), "true false\nOk(()) true\nOk(()) false\nOk(())\n");
+    assert!(stty.contains(" icanon") && !stty.contains("-icanon") && !stty.contains("-echo "), "{stty}");
+}
+
 /// Module values folded at compile time come back from the constant pool.
 #[test]
 fn startup_values_are_restored() {
@@ -133,6 +160,9 @@ fn language_tests_pass() {
         "host/env_vars_and_cwd",
         "host/fs_copy_result",
         "host/fs_tree_round_trip",
+        "host/process_spawn",
+        "host/process_unix",
+        "host/tty_natives",
         "mem/cycle_roots",
         "mem/region_arena",
         "memory/cycle_finalizer_sequence",
@@ -211,6 +241,20 @@ fn a_parked_read_lets_other_tasks_run() {
         "tick 0\ntick 1\ntick 2\nread 3 first 65\ncancelled read's defer\ncancelled\ntimed out\nclosed\nbad fd\n"
     );
 }
+
+const TERMINAL: &str = r#"use io::sync::println;
+use io::{stdin, stdout};
+use io::tty::{enter_raw, is_raw, is_tty, leave_raw};
+use string::format;
+
+fn main() {
+    println(format("%v %v", is_tty(stdin()), is_raw(stdin())));
+    println(format("%v %v", enter_raw(stdin(), false, false), is_raw(stdin())));
+    println(format("%v %v", leave_raw(stdin()), is_raw(stdin())));
+    println(format("%v", enter_raw(stdin(), false, false)));
+    println("done");
+}
+"#;
 
 const STARTUP: &str = r#"use io::sync::println;
 use string::format;
