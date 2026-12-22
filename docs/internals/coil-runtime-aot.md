@@ -69,6 +69,9 @@ The parity script (below) counts the programs the Coil runtime
 refuses and what they need. Its `--target`, `--cc` and `--runner` options
 build the Coil side for another target and run it under an emulator.
 
+The heap region is 64 GiB of reserved addresses, or what half of that and
+so on fits under an address limit (`ulimit -v`), down to 16 MiB.
+
 Threads share one heap region. Each has its own context, statics, nursery
 and allocation cursors; a value crosses by pointer once everything it
 reaches is marked (`LAYOUT_FLAG_XHEAP`: counted atomically, copied before a
@@ -92,6 +95,16 @@ the owners it finds off each count, and what has none left outside goes: a
 the set is closed, and what is still garbage after that is freed. The
 settings of `#[allocator(Counting, ..)]` (`capacity`, `gc_threshold`,
 `growth_factor`, `max_depth`) are in the state block the object carries.
+The heap is every thread's, so the others stand still while it looks. A
+thread stops at a safepoint; a long loop without one (`long_headers`) polls
+`G_STILL`, which says a collector waits, in a program that spawns threads and
+has a collector (`Plan::stills`). One that blocks in C stands still already.
+A thread that cannot be stopped in 10 ms puts the collection off;
+`gc::collect()` keeps trying for a second. The `drop` of a garbage object (and
+the defers of a generator) run on the thread that made it, whose number is in
+the object's header (`HEADER_OWNER`): another thread's collection leaves it to
+that one, or to whoever collects once no job is in flight. The list of
+`gc::Weak` handles is one for all threads.
 Objects of a `#[memory(Arena)]` region are ordinary slots on the region's
 list, which its end frees.
 
@@ -108,8 +121,7 @@ through `gc_malloc` and the like in such a program (`RUNTIME_TRACE_ALLOC`):
 what `calloc` gives is on a list and is looked at, what `malloc` gives is an
 object's buffer. The sweep clears weak handles, takes the owner a dead
 object was off each resource it held, and runs their `drop`s once the other
-threads go on. A thread that cannot be stopped in 2 ms puts the collection
-off to a later safepoint; `gc::collect()` keeps trying.
+threads go on.
 
 Strings share buffers as in `machine::memory::strbuf`: an append at the end of
 a buffer's taken bytes claims the next ones (`concat`), a slice is a view
@@ -213,11 +225,10 @@ memory natives (`st_service`).
   `--link-static` or the C library). A program that names a system library
   of another system is refused, where the ordinary runtime panics at start.
 - `coil_runtime_load` belongs to the JIT and is not in such a library.
-- A strategy's `alloc_old`, `free`, `refill`, `scan` and `next_slot` are
-  refused: they work on the tables of the ordinary runtime's slab.
-- The cycle collector stops only what does not run: it waits while another
-  thread runs Coil code, and garbage that owes a `drop` stays until no job
-  is in flight.
+- A strategy's `alloc_old`, `free`, `scan` and `next_slot` are never called
+  (the build says so): this heap has no old space and gives no pages back.
+- Garbage that owes a `drop` stays while a job is in flight when the thread
+  that made it does not collect, or was past the heap's 255th.
 - Under `--memory gc` the threads share one heap, so a job's garbage goes at
   a collection: a `join` collects once the threads that ended allocated
   512 KiB (and half of what lives).

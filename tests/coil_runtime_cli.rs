@@ -208,10 +208,10 @@ fn a_strategys_hooks_run() {
     }
 }
 
-/// What the runtime written in Coil does not do is refused, not ignored: a
-/// hook that works on the tables of the ordinary runtime's slab.
+/// A hook for a step the runtime written in Coil does not have is named when
+/// the program is packaged, and the program runs.
 #[test]
-fn a_strategy_it_cannot_run_is_refused() {
+fn a_hook_without_a_step_is_named() {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
     let dir = std::env::temp_dir().join(format!("coil_runtime_refused_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -219,14 +219,35 @@ fn a_strategy_it_cannot_run_is_refused() {
     let hook = "impl Bump {\n    #[no_alloc]\n    pub static fn next_slot(int at, int slot) -> int {\n        return 0;\n    }\n";
     std::fs::write(dir.join("app.coil"), custom.replacen("impl Bump {\n", hook, 1)).unwrap();
     let mut cmd = Command::new(&bin);
-    cmd.arg("package").arg(dir.join("app.coil")).args(["--runtime", "coil", "--memory", "bump", "--allow-memory", "-o"]).arg(dir.join("app"));
+    cmd.arg("package").arg(dir.join("app.coil")).args(["--runtime", "coil", "--memory", "bump", "--allow-memory", "--fold-calls", "off", "-o"]).arg(exe(&dir, "app"));
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
     let out = cmd.output().expect("spawn coil package");
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && err.contains("`mem::slab::next_slot`"), "{err}");
+    assert!(out.status.success() && err.contains("never calls the strategy's `mem::slab::next_slot`"), "{err}");
+    let run = output_in_time("hook_without_a_step", &mut Command::new(exe(&dir, "app")));
+    assert_eq!(stdout(&run), "sum 16129\nreleased slots available\nsecond list advanced cursor\n");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A process that may not have the heap's usual 64 GiB of addresses gets a
+/// smaller region, and one that may have next to none says so.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_starts_under_an_address_limit() {
+    let limited = |kib: u32| move |app: &Path| {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(format!("ulimit -v {kib}; exec \"$0\"")).arg(app);
+        cmd
+    };
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/memory-demo/custom.coil");
+    let flags = ["--memory", "bump", "--allow-memory"];
+    let run = run_flags("limited", &file, &flags, limited(1_000_000));
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert!(stdout(&run).starts_with("sum 16129\n"), "{}", stdout(&run));
+    let run = run_flags("too_limited", &file, &flags, limited(16_000));
+    assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains("out of memory"), "{run:?}");
 }
 
 /// `#[allocator(..)]` settings reach the runtime: past its capacity the

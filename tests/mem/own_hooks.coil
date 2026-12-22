@@ -3,6 +3,7 @@
 // @flags --allow-memory
 // @memory own_hooks
 use mem::Strategy;
+use mem::counting::bumps;
 use mem::host::alloc;
 use mem::host::free;
 use mem::host::resize;
@@ -11,9 +12,10 @@ use mem::os::page_size;
 use mem::os::protect;
 use mem::os::unmap;
 use mem::raw::layout;
+use mem::raw::load32;
 use mem::raw::load64;
 use mem::raw::store64;
-use prelude::num::wrapping_add;
+use prelude::num::{wrapping_add, wrapping_mul};
 use gc::collect;
 use string::format;
 use task::{scope, yield_now, Scope};
@@ -74,6 +76,27 @@ impl OwnHooks {
         store64(wrapping_add(addr, layout(16)), load64(head));
         store64(head, addr);
         return 0;
+    }
+
+    // The class's spare chunk is the current one.
+    #[no_alloc]
+    pub static fn refill(int class, int slot) -> int {
+        let cursor = wrapping_add(bumps(), wrapping_mul(class, layout(15)));
+        let chunk = load64(wrapping_add(cursor, layout(49)));
+        if chunk == 0 {
+            return 0;
+        }
+        store64(wrapping_add(cursor, layout(49)), load64(wrapping_add(chunk, layout(51))));
+        store64(wrapping_add(chunk, layout(51)), load64(wrapping_add(cursor, layout(48))));
+        store64(wrapping_add(cursor, layout(48)), chunk);
+        let base = load64(wrapping_add(chunk, layout(50)));
+        let first = wrapping_add(base, load32(wrapping_add(chunk, layout(52))));
+        store64(cursor, wrapping_add(first, slot));
+        store64(
+            wrapping_add(cursor, layout(13)),
+            wrapping_add(base, load32(wrapping_add(chunk, layout(53)))),
+        );
+        return first;
     }
 
     #[no_alloc]

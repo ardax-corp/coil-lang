@@ -287,12 +287,13 @@ pub fn rt_source() -> &'static str {
 
 /// The strategy hooks a program may replace on the runtime written in Coil,
 /// each with the constant of [`RT_MODULE`] that turns its call on. The
-/// other hooks work on the Rust slab's own tables, which that runtime does
-/// not have.
-pub const RT_HOOKS: [(&str, &str); 10] = [
+/// other hooks do steps of the Rust slab that runtime has not: its old
+/// space, and the walks that give empty pages back.
+pub const RT_HOOKS: [(&str, &str); 11] = [
     ("alloc", "HOOK_ALLOC"),
     ("take_young", "HOOK_TAKE"),
     ("free_young", "HOOK_GIVE"),
+    ("refill", "HOOK_REFILL"),
     ("alloc_bytes", "HOOK_BYTES"),
     ("realloc_bytes", "HOOK_BYTES"),
     ("free_bytes", "HOOK_BYTES"),

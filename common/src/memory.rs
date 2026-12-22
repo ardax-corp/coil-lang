@@ -591,6 +591,7 @@ pub const RUNTIME_ENTRIES: &[(&str, &str)] = &[
     ("coil_native_alloc", "coil_rt::alloc"),
     ("coil_native_rc", "coil_rt::rc"),
     ("coil_native_collect", "coil_rt::collect"),
+    ("coil_native_still", "coil_rt::still"),
     ("coil_native_free_early", "coil_rt::free_early"),
     ("coil_native_len", "coil_rt::len"),
     ("coil_native_view", "coil_rt::view"),
