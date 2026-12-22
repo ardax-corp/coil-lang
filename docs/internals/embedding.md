@@ -383,8 +383,9 @@ collectors or the compiler's ownership rules.
 `coil package --emit lib --runtime coil` puts the runtime written in Coil in
 the library, so the host links no `libcoil.a`
 ([coil-runtime-aot.md](coil-runtime-aot.md)). The header and the behaviour
-are the same, but `coil_set_chunk_allocator` returns 0: that heap is one
-reserved range of addresses. Supply byte storage and threads as above.
+are the same. Of a host's chunk allocator it asks for 17 times 64 KiB at a
+time, which holds 16 aligned chunks wherever it starts; at the end of the
+runtime all of it goes back.
 
 ## Phase 6: building for a host, and native debuggers
 
