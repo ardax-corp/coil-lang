@@ -531,7 +531,11 @@ fn apply_deps(libs: &mut [LibraryConfig], deps: &[String]) -> Result<(), String>
 /// items answer to the rest.
 fn find_prefixed(set: &DocSet, name: &str, deps: &[String]) -> Result<Vec<String>, String> {
     for spec in deps {
-        let (_, lib, prefix) = parse_dep(spec)?;
+        let (from, lib, prefix) = parse_dep(spec)?;
+        // Only the project's prefixes name things in a query.
+        if !from.is_empty() {
+            continue;
+        }
         let Some(rest) = name.trim().strip_prefix(&format!("{prefix}::")) else {
             continue;
         };
