@@ -60,7 +60,7 @@ jobs:
       - name: Build
         run: |
           rustc -vV | tr -d '\r' | grep -Fx "host: $EXPECTED_HOST"
-          cargo build --release --locked --bins -p coil -p coil-rt -p coil-test
+          cargo build --release --locked -p coil -p coil-rt -p coil-test
       - name: Tests
         run: |
           ulimit -n 65536 || true
@@ -70,6 +70,11 @@ jobs:
         run: |
           python3 scripts/coil_runtime_parity.py target/release/coil tests/coil_runtime/programs \
             --max-refused 0 -- -A --root .deps/coil-stdlib/src
+      - name: Programs under the tracing collector
+        if: ${{ !cancelled() }}
+        run: |
+          python3 scripts/coil_runtime_parity.py target/release/coil tests/coil_runtime/programs tests/mem tests/memory \
+            --max-refused 0 -- -A --allow-libc --allow-memory --memory gc --root .deps/coil-stdlib/src
       - name: Spool on both runtimes
         if: ${{ !cancelled() }}
         run: python3 scripts/coil_runtime_spool.py target/release .deps/spool "$EXPECTED_HOST"
