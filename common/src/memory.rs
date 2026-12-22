@@ -648,6 +648,51 @@ pub const RUNTIME_CALLBACK_ENTRIES: &[(&str, &str)] = &[
     ("coil_native_cb_enter", "coil_rt::cb_enter"),
     ("coil_native_cb_leave", "coil_rt::cb_leave"),
     ("coil_native_callback", "coil_rt::callback"),
+    // What an `extern fn`'s C entry calls (docs/internals/embedding.md).
+    ("coil_native_export", "coil_rt::export"),
+];
+
+/// The embedding API (`coil.h`, docs/internals/embedding.md) that a
+/// library on the runtime written in Coil defines for its host: each C
+/// function, the body it calls and how many words that takes. A C `int`
+/// argument's high half is whatever C left there. `coil_runtime_new` is
+/// the backend's, which passes the program's tables to
+/// [`RUNTIME_EMBED_NEW`].
+pub const RUNTIME_EMBED_ENTRIES: &[(&str, &str, usize)] = &[
+    ("coil_runtime_free", "coil_rt::em_free_runtime", 1),
+    ("coil_runtime_panicked", "coil_rt::em_panicked", 1),
+    ("coil_runtime_clear_panic", "coil_rt::em_clear_panic", 1),
+    ("coil_runtime_set_heap_limit", "coil_rt::em_set_heap_limit", 2),
+    ("coil_runtime_stats", "coil_rt::em_stats", 2),
+    ("coil_runtime_collect", "coil_rt::em_collect", 1),
+    ("coil_runtime_set_auto_collect", "coil_rt::em_set_auto_collect", 2),
+    ("coil_runtime_lookup", "coil_rt::em_runtime_lookup", 2),
+    ("coil_export_lookup", "coil_rt::em_lookup", 1),
+    ("coil_thread_attach", "coil_rt::em_attach", 1),
+    ("coil_thread_detach", "coil_rt::em_detach", 0),
+    ("coil_last_error", "coil_rt::em_last_error", 0),
+    ("coil_handle_release", "coil_rt::em_handle_release", 1),
+    ("coil_set_buffer_allocator", "coil_rt::em_set_buffer_allocator", 4),
+    ("coil_set_chunk_allocator", "coil_rt::em_set_chunk_allocator", 3),
+    ("coil_set_thread_starter", "coil_rt::em_set_thread_starter", 2),
+    ("coil_set_worker_threads", "coil_rt::em_set_worker_threads", 1),
+    ("coil_signal_forward", "coil_rt::em_signal_forward", 1),
+    ("coil_signal_deliver", "coil_rt::em_signal_deliver", 1),
+    ("coil_signal_stop_status", "coil_rt::em_signal_stop_status", 0),
+];
+
+/// The body `coil_runtime_new` calls.
+pub const RUNTIME_EMBED_NEW: &str = "coil_rt::em_new";
+
+/// The C allocator's functions as a library on the runtime written in Coil
+/// calls them: the bodies that go through the host's byte allocator
+/// (`coil_set_buffer_allocator`). Bodies whose name starts with
+/// `coil_rt::clib_` and these call C's own.
+pub const RUNTIME_EMBED_ALLOC: [(&str, &str); 4] = [
+    ("malloc", "coil_rt::em_malloc"),
+    ("calloc", "coil_rt::em_calloc"),
+    ("realloc", "coil_rt::em_realloc"),
+    ("free", "coil_rt::em_free"),
 ];
 
 /// The entry of the runtime written in Coil that runs the thread natives:
@@ -837,6 +882,29 @@ pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
     ("RT_CALL", " host call"),
     ("RT_FIRST", " that may block or do IO (first: `"),
     ("RT_ONCE", " in one call (reported once)\n"),
+    // The embedding API's errors (`coil_last_error`).
+    ("EM_NO_RUNTIME", "a Coil function was called on a thread with no Coil runtime attached (coil_runtime_new, coil_thread_attach)"),
+    ("EM_BUSY", "a Coil function was called while the runtime ran another call, from outside a C call that call made"),
+    ("EM_EARLIER", "a Coil call panicked earlier; clear it with coil_runtime_clear_panic"),
+    ("EM_PANICKED", "a Coil call panicked"),
+    ("EM_HANDLE", "coil_handle "),
+    ("EM_NOT_LIVE", " is not a live handle"),
+    ("EM_STRUCT_IN", "an extern struct argument was null, or not a struct of its fields"),
+    ("EM_STRUCT_OUT", "an extern fn's struct result had a null `out`, or was not a struct of its fields"),
+    ("EM_NO_HANDLE", "no handle could hold the result"),
+    ("EM_START", "coil_runtime_new: the system gave no memory for a runtime, or 65535 started already"),
+    ("EM_ALLOC_ALL", "coil_set_buffer_allocator needs all three callbacks"),
+    ("EM_ALLOC_LATE", "coil_set_buffer_allocator: allocator already in use"),
+    ("EM_CHUNK_BOTH", "coil_set_chunk_allocator needs both functions"),
+    ("EM_CHUNK_NONE", "coil_set_chunk_allocator: this runtime reserves its heap as one range of addresses, which no allocator of the host's provides"),
+    ("EM_STARTER_NONE", "coil_set_thread_starter needs a function"),
+    ("EM_STARTER_SET", "coil_set_thread_starter: a thread starter was set already"),
+    ("EM_WORKERS_LATE", "coil_set_worker_threads: a runtime already started, or it was set"),
+    ("EM_FORWARD", "coil_signal_forward: no handler may take this signal here"),
+    ("EM_WORKER_NAME", "coil-reactor-"),
+    ("EM_SPARE_NAME", "coil-reactor-spare"),
+    ("EM_RESOLVER_NAME", "coil-resolve"),
+    ("EM_CMDLINE", "/proc/self/cmdline"),
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated
@@ -854,10 +922,15 @@ pub const RUNTIME_BODIES: [&str; 6] = ["coil_rt::report", "coil_rt::init", "coil
 pub const RUNTIME_THREAD_BODIES: [&str; 3] = ["coil_rt::thread_main", "coil_rt::thread_free", "coil_rt::thread_exit"];
 
 /// Bodies whose address another body takes (`coil_rt_code_<name>`): signal
-/// handlers, `atexit` hooks and the bodies of threads of the runtime's own.
+/// handlers, `atexit` hooks, the bodies of threads of the runtime's own and of
+/// a host's, and what runs on a library's own stack.
 pub const RUNTIME_CODE_BODIES: &[&str] = &[
     "coil_rt::sig_note", "coil_rt::sig_main", "coil_rt::tty_winch", "coil_rt::tty_signal", "coil_rt::tty_exit",
     "coil_rt::tied_exit", "coil_rt::reap_main", "coil_rt::lookup_main",
+    // A library for a host (`RUNTIME_EMBED_ENTRIES`): a call on the
+    // runtime's own stack, the end of a thread that used the API, a thread
+    // of the host's and the body it runs.
+    "coil_rt::em_body", "coil_rt::em_leave", "coil_rt::em_thread",
 ];
 
 /// Whether `name` is a body of the embedded `coil_rt` module: native code

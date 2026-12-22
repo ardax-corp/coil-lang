@@ -237,22 +237,14 @@ fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
         exit(1);
     };
     if link.runtime == RuntimeKind::Coil {
-        if let Some(hooks) = pipeline.strategy_overrides() {
-            eprintln!("error: --runtime coil has its own collector and no strategy hooks: the program's strategy overrides {hooks}");
-            exit(1);
-        }
-        let object = match aot_object(pipeline, bodies, link, package, program) {
+        let object = match coil_runtime_object(pipeline, bodies, link, package, program) {
             Ok(o) => o,
-            Err(e) => return fallback(e),
+            // Nothing falls back: not the runtime library, not the JIT runner.
+            Err(e) => {
+                eprintln!("error: {e}");
+                exit(1);
+            }
         };
-        // Nothing falls back: not the runtime library, not the JIT runner.
-        if let Some(gaps) = coil_runtime_gaps(bodies, &object) {
-            eprintln!("error: {gaps}");
-            exit(1);
-        }
-        if !link.target.is_host() {
-            return fallback("--runtime coil links for the host only so far".to_string());
-        }
         return match link_with_cc(&object.bytes, None, link) {
             Ok(exe) => Some((exe, object.compiled.len(), PathBuf::from("coil"))),
             Err(e) => fallback(e),
@@ -287,6 +279,23 @@ fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
         Ok(exe) => Some((exe, object.compiled.len(), rt)),
         Err(e) => fallback(e),
     }
+}
+
+/// [`aot_object`] with the runtime written in Coil (`--runtime coil`), or
+/// why the program cannot have it.
+#[cfg(not(target_family = "wasm"))]
+fn coil_runtime_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], program: &ArchivedProgram) -> Result<coil_native::AotObject, String> {
+    if let Some(hooks) = pipeline.strategy_overrides() {
+        return Err(format!("--runtime coil has its own collector and no strategy hooks: the program's strategy overrides {hooks}"));
+    }
+    let object = aot_object(pipeline, bodies, link, package, program)?;
+    if let Some(gaps) = coil_runtime_gaps(bodies, &object) {
+        return Err(gaps);
+    }
+    if !link.target.is_host() {
+        return Err("--runtime coil links for the host only so far".to_string());
+    }
+    Ok(object)
 }
 
 /// `--runtime coil`: what the object still needs from the Rust runtime,
@@ -339,7 +348,13 @@ fn link_aot_executable(_: &Pipeline, _: &[compiler::native_mir::NativeBody], _: 
 /// and say how to link it.
 #[cfg(not(target_family = "wasm"))]
 fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], program: &ArchivedProgram, output: &str) {
-    let object = match aot_object(pipeline, bodies, link, package, program) {
+    // The object holds its runtime: no library, no kit.
+    let own_runtime = link.runtime == RuntimeKind::Coil;
+    let object = match own_runtime {
+        true => coil_runtime_object(pipeline, bodies, link, package, program),
+        false => aot_object(pipeline, bodies, link, package, program),
+    };
+    let object = match object {
         Ok(o) => o,
         Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
     };
@@ -358,16 +373,17 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
         },
     };
     let rt = match (&kit, &kit_missing) {
-        (_, Some(_)) => Ok(PathBuf::new()),
-        (Some(kit), None) => kit_runtime(kit, link.target),
-        (None, None) => runtime_library(),
+        _ if own_runtime => Ok(None),
+        (_, Some(_)) => Ok(None),
+        (Some(kit), None) => kit_runtime(kit, link.target).map(Some),
+        (None, None) => runtime_library().map(Some),
     };
     let rt = match rt {
         Ok(p) => p,
         Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
     };
     let bytes = match link.emit {
-        Emit::Lib => match static_library(&object.bytes, &rt, link.target) {
+        Emit::Lib => match static_library(&object.bytes, rt.as_deref(), link.target) {
             Ok(b) => b,
             Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
         },
@@ -410,7 +426,7 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
         return;
     }
     let statics: Vec<String> = link.statics.iter().map(|s| s.path.display().to_string()).collect();
-    let runtime = if link.emit == Emit::Lib { Vec::new() } else { vec![rt.display().to_string()] };
+    let runtime = rt.filter(|_| link.emit != Emit::Lib).map(|rt| rt.display().to_string()).into_iter().collect();
     let shared = shared_cc_args(&link.shared);
     let line = [vec!["cc".to_string(), output.to_string()], statics, shared, runtime, vec!["-o".to_string(), "app".to_string()], link.target.cc_system_libs().iter().map(|l| (*l).to_string()).collect()].concat();
     eprintln!("link it with: {}", line.join(" "));
@@ -883,15 +899,17 @@ fn archiver(target: Target) -> std::ffi::OsString {
 }
 
 /// The runtime library `rt` with `object` added (`ar`, or `AR`; see
-/// [`archiver`]).
+/// [`archiver`]), or `object` alone when it holds its runtime.
 #[cfg(not(target_family = "wasm"))]
-fn static_library(object: &[u8], rt: &Path, target: Target) -> Result<Vec<u8>, String> {
+fn static_library(object: &[u8], rt: Option<&Path>, target: Target) -> Result<Vec<u8>, String> {
     let dir = link_dir()?;
     let obj = dir.join("coil_program.o");
     let lib = dir.join("libprogram.a");
     let out = (|| {
         fs::write(&obj, object).map_err(|e| format!("cannot write `{}`: {e}", obj.display()))?;
-        fs::copy(rt, &lib).map_err(|e| format!("cannot copy `{}`: {e}", rt.display()))?;
+        if let Some(rt) = rt {
+            fs::copy(rt, &lib).map_err(|e| format!("cannot copy `{}`: {e}", rt.display()))?;
+        }
         let ar = archiver(target);
         let run = std::process::Command::new(&ar)
             .arg("rs")

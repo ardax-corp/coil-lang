@@ -315,6 +315,12 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         // What the Rust runtime reads (its tables, the archive) goes too.
         builder.per_function_section(entry.coil_runtime).per_data_object_section(entry.coil_runtime);
         let mut module = cranelift_object::ObjectModule::new(builder);
+        // A library on the runtime written in Coil: its host has the `main`.
+        plan.embed = entry.coil_runtime && !entry.main;
+        if entry.coil_runtime && !entry.exports.is_empty() {
+            // The runtime defines it as a body ([`define_runtime`]).
+            declare_export_call(&mut module)?;
+        }
         let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*compile_isa, None, &debug_locals(entry.debug.as_ref()))? {
             Ok(done) => done,
             Err(failed) => {
@@ -446,7 +452,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             common::host_native_ids().any(|(name, n)| n == usize::from(id) && matches!(common::runtime_host_entry(name), Some(common::RUNTIME_THREAD_ENTRY | common::RUNTIME_SIGNAL_ENTRY)))
         });
         // C may run a callback on a thread of its own.
-        let threaded = threaded || ids.cb.is_some();
+        let threaded = threaded || ids.cb.is_some() || plan.embed;
         let threads = common::RUNTIME_THREAD_BODIES.map(|body| ids.rt_ids.borrow().get(body).copied().filter(|_| threaded));
         let texts = match (&entry.report_debug, report) {
             (Some(debug), Some(_)) if entry.coil_runtime => Some(report_table(&mut module, &sites, debug)?),
@@ -480,7 +486,10 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             true => coil_ffi_tables(&mut module, entry, statics, bodies, &plan, &ids)?,
             false => CoilFfi::default(),
         };
-        define_entry_points(&mut module, entry, body_ids, start, CoilMain { ffi, statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), init, task_main, shutdown, cycles, threads, texts, messages, blocking, strings, constants, entries: (table_id, count) })?;
+        if plan.embed {
+            define_embed_api(&mut module, &ids)?;
+        }
+        define_entry_points(&mut module, entry, body_ids, start, CoilMain { ffi, statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), embed: plan.embed.then(|| ids.rt_ids.borrow().get(common::RUNTIME_EMBED_NEW).copied()).flatten(), init, task_main, shutdown, cycles, threads, texts, messages, blocking, strings, constants, entries: (table_id, count) })?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
         pad_text(&mut product.object);
@@ -590,7 +599,7 @@ fn define_entry_points<M: Module>(module: &mut M, entry: &AotEntryPoints, body_i
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
-    if entry.main && entry.coil_runtime {
+    if entry.coil_runtime && (entry.main || coil.embed.is_some()) {
         define_coil_main(module, start.ok_or("the program has no native start")?, coil)?;
     } else if entry.main {
         // int main(int argc, char **argv) { return coil_rt_main(argc, argv); }
@@ -637,6 +646,9 @@ struct CoilMain {
     options: common::MemoryOptions,
     /// `coil_rt::finish`, the panic report and the cleanup pads.
     report: Option<FuncId>,
+    /// In a library for a host: `coil_rt::em_new`, which
+    /// `coil_runtime_new` calls in place of the start.
+    embed: Option<FuncId>,
     /// `coil_rt::init`, the heap's setup.
     init: Option<FuncId>,
     /// `coil_rt::task_main`, where a task's stack starts: its address goes
@@ -698,7 +710,8 @@ fn extern_symbols<'b>(bodies: &'b [NativeBody], plan: &Plan) -> HashSet<&'b str>
 /// The program's [`CoilFfi`].
 fn coil_ffi_tables<M: Module>(module: &mut M, entry: &AotEntryPoints, statics: &[(String, String)], bodies: &[NativeBody], plan: &Plan, ids: &Ids) -> Result<CoilFfi, String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
-    if !uses_ffi(bodies) && !plan.compile.iter().any(|&i| bodies[i].mir.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::ExternCall { .. }))) {
+    // An `extern fn` may take or return a C struct.
+    if entry.exports.is_empty() && !uses_ffi(bodies) && !plan.compile.iter().any(|&i| bodies[i].mir.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::ExternCall { .. }))) {
         return Ok(CoilFfi::default());
     }
     let words = |module: &mut M, words: &[u64]| -> Result<cranelift_module::DataId, String> {
@@ -919,6 +932,11 @@ fn report_table<M: Module>(module: &mut M, sites: &[machine::native::NativeSite]
 /// context and calls the program's start (`start`, an entry). When a panic
 /// unwound out of it, it clears the bail, calls the panic report and
 /// returns `1`; else `0`.
+///
+/// A library for a host ([`CoilMain::embed`]) has `coil_runtime_new`
+/// instead: that context is what each runtime's own is copied from, so it
+/// fills it, the same every time, and passes it to `coil_rt::em_new` with
+/// the start and the size of the block the strategy hooks read.
 fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) -> Result<(), String> {
     let statics = coil.statics;
     use machine::native::NativeCtx;
@@ -957,11 +975,21 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
     let mut sig = module.make_signature();
-    sig.params.extend([AbiParam::new(types::I32), AbiParam::new(types::I64)]);
-    sig.returns.push(AbiParam::new(types::I32));
-    let main = module.declare_function("main", Linkage::Export, &sig).map_err(e)?;
+    let name = match coil.embed {
+        Some(_) => {
+            sig.returns.push(AbiParam::new(types::I64));
+            "coil_runtime_new"
+        }
+        None => {
+            sig.params.extend([AbiParam::new(types::I32), AbiParam::new(types::I64)]);
+            sig.returns.push(AbiParam::new(types::I32));
+            "main"
+        }
+    };
+    let main = module.declare_function(name, Linkage::Export, &sig).map_err(e)?;
     ctx.func.signature = sig;
     let callee = module.declare_func_in_func(start, &mut ctx.func);
+    let embed = coil.embed.map(|f| module.declare_func_in_func(f, &mut ctx.func));
     let report = coil.report.map(|r| module.declare_func_in_func(r, &mut ctx.func));
     let strings = coil.strings.map(|(d, n)| (module.declare_data_in_func(d, &mut ctx.func), n));
     let texts = coil.texts.map(|d| module.declare_data_in_func(d, &mut ctx.func));
@@ -1067,6 +1095,17 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
             b.ins().store(t, n, rt, off + 8);
         }
     }
+    if let Some(new) = embed {
+        let flags = b.ins().iconst(types::I64, map_flags);
+        let code = b.ins().func_addr(types::I64, callee);
+        let heap = b.ins().iconst(types::I64, std::mem::size_of::<machine::Heap>() as i64);
+        let call = b.ins().call(new, &[cx, flags, code, heap]);
+        let r = b.inst_results(call)[0];
+        b.ins().return_(&[r]);
+        b.seal_all_blocks();
+        b.finalize(fcfg);
+        return module.define_function(main, &mut ctx).map_err(|e| format!("cranelift coil_runtime_new: {e:?}"));
+    }
     if let Some(init) = init {
         let params = b.block_params(blk).to_vec();
         let argc = b.ins().sextend(types::I64, params[0]);
@@ -1152,8 +1191,14 @@ const RT_CODE: &str = "coil_rt_code_";
 const RT_GLOBAL: &str = "coil_rt_global";
 const RT_GLOBAL_BYTES: usize = 1024;
 
-/// The C function it declares for the address of the C variable `environ`.
-const RT_ENVIRON: &str = "coil_rt_environ";
+/// The other data whose address it asks for by a C function's name: the C
+/// variable `environ`, the program's exports ([`export_name_table`]) and
+/// its own texts ([`runtime_texts`]).
+const RT_DATA: [(&str, &str, Linkage, bool); 3] = [
+    ("coil_rt_environ", "environ", Linkage::Import, true),
+    ("coil_rt_exports", "coil_aot_exports", Linkage::Import, false),
+    ("coil_rt_messages", "coil_rt_texts", Linkage::Local, false),
+];
 
 /// The C functions the runtime written in Coil declares for float math on
 /// words (`coil_rt_fadd(a, b)` is the bits of `f64(a) + f64(b)`) and the
@@ -1203,9 +1248,9 @@ fn rt_libm(symbol: &str) -> Option<&'static str> {
 
 /// Whether `symbol` is one the runtime written in Coil declares for the
 /// backend to compile in place ([`RT_INDIRECT`], [`RT_CODE`],
-/// [`RT_GLOBAL`], [`RT_ENVIRON`], [`RT_OPS`]).
+/// [`RT_GLOBAL`], [`RT_DATA`], [`RT_OPS`]).
 fn rt_builtin(symbol: &str) -> bool {
-    symbol.starts_with(RT_INDIRECT) || symbol.starts_with(RT_CODE) || symbol == RT_GLOBAL || symbol == RT_ENVIRON || RT_OPS.iter().any(|(s, _)| *s == symbol)
+    symbol.starts_with(RT_INDIRECT) || symbol.starts_with(RT_CODE) || symbol == RT_GLOBAL || RT_DATA.iter().any(|(s, ..)| *s == symbol) || RT_OPS.iter().any(|(s, _)| *s == symbol)
 }
 
 /// Where the runtime written in Coil keeps its size classes' slot sizes
@@ -1214,7 +1259,7 @@ fn rt_builtin(symbol: &str) -> bool {
 const COIL_RT_CLASSES: usize = 2304;
 const COIL_RT_MAX_CLASSES: usize = 64;
 /// The bytes of the runtime's state past its size classes (`RT_GEN` on).
-const COIL_RT_TAIL: usize = 704;
+const COIL_RT_TAIL: usize = 768;
 /// Where the runtime's state keeps `coil_rt::task_main`'s address
 /// (`RT_TASK_MAIN`).
 const COIL_RT_TASK_MAIN: i32 = 2632;
@@ -1290,16 +1335,53 @@ fn export_name_table<M: Module>(module: &mut M, defined: &[(String, cranelift_mo
     module.define_data(id, &table).map_err(e)
 }
 
+/// Declare `coil_native_export(pc, signature, words, n)`, which every
+/// `extern fn`'s C entry calls.
+fn declare_export_call<M: Module>(module: &mut M) -> Result<FuncId, String> {
+    let mut words = module.make_signature();
+    words.params.extend((0..4).map(|_| AbiParam::new(types::I64)));
+    words.returns.push(AbiParam::new(types::I64));
+    module.declare_function("coil_native_export", Linkage::Import, &words).map_err(|e| e.to_string())
+}
+
+/// The C functions a host calls on the runtime written in Coil
+/// ([`common::RUNTIME_EMBED_ENTRIES`]): each calls its body on its words.
+fn define_embed_api<M: Module>(module: &mut M, ids: &Ids) -> Result<(), String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let fcfg = module.isa().frontend_config();
+    let mut fbc = FunctionBuilderContext::new();
+    let mut ctx = module.make_context();
+    for &(symbol, body, n) in common::RUNTIME_EMBED_ENTRIES {
+        let id = ids.rt_ids.borrow().get(body).copied().ok_or_else(|| format!("the runtime written in Coil has no `{body}`"))?;
+        let mut sig = module.make_signature();
+        sig.params.extend((0..n).map(|_| AbiParam::new(types::I64)));
+        sig.returns.push(AbiParam::new(types::I64));
+        let f = module.declare_function(symbol, Linkage::Export, &sig).map_err(e)?;
+        ctx.func.signature = sig;
+        let callee = module.declare_func_in_func(id, &mut ctx.func);
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+        let blk = b.create_block();
+        b.append_block_params_for_function_params(blk);
+        b.switch_to_block(blk);
+        let params = b.block_params(blk).to_vec();
+        let call = b.ins().call(callee, &params);
+        let r = b.inst_results(call)[0];
+        b.ins().return_(&[r]);
+        b.seal_all_blocks();
+        b.finalize(fcfg);
+        module.define_function(f, &mut ctx).map_err(|err| format!("cranelift `{symbol}`: {err:?}"))?;
+        module.clear_context(&mut ctx);
+    }
+    Ok(())
+}
+
 /// Define each of `entry`'s exports, adding its name and id to `defined`.
 fn define_exports<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &StdHashMap<String, u32>, defined: &mut Vec<(String, cranelift_module::FuncId)>) -> Result<(), String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
-    let mut words = module.make_signature();
-    words.params.extend((0..4).map(|_| AbiParam::new(types::I64)));
-    words.returns.push(AbiParam::new(types::I64));
-    let export_call = module.declare_function("coil_native_export", Linkage::Import, &words).map_err(e)?;
+    let export_call = declare_export_call(module)?;
     for x in &entry.exports {
         let pc = *body_ids.get(&x.function).ok_or_else(|| format!("`extern fn {}` has no body", x.symbol))?;
         let word = x.sig.encode().ok_or_else(|| format!("`extern fn {}` has no C signature", x.symbol))?;
@@ -1813,6 +1895,9 @@ fn jit_reserve(bodies: &[NativeBody], plan: &Plan) -> usize {
 // Which bodies compile
 
 struct Plan {
+    /// A library on the runtime written in Coil: its host calls the
+    /// embedding API ([`common::RUNTIME_EMBED_ENTRIES`]).
+    embed: bool,
     wait_records: bool,
     active_records: bool,
     /// Indices into `bodies` that compile.
@@ -2917,7 +3002,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, region_alloc }
+    Plan { embed: false, wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -5852,6 +5937,16 @@ fn rt_c_word(tag: u32, what: &str) -> Result<bool, String> {
     }
 }
 
+/// The body that body `of` of the runtime written in Coil calls for the C
+/// allocator's `symbol` in a library ([`common::RUNTIME_EMBED_ALLOC`]).
+fn embed_alloc(plan: &Plan, of: &str, symbol: &str) -> Option<&'static str> {
+    let own = of.starts_with("coil_rt::clib_") || common::RUNTIME_EMBED_ALLOC.iter().any(|(_, body)| *body == of);
+    if !plan.embed || own {
+        return None;
+    }
+    common::RUNTIME_EMBED_ALLOC.iter().find(|(s, _)| *s == symbol).map(|(_, body)| *body)
+}
+
 /// Define the runtime written in Coil ([`Plan::rt_funcs`], `--runtime
 /// coil`): each `coil_rt` body as a plain C function, compiled in place as
 /// a hook is ([`Lower::emit_hook_body`]). An entry's under its C symbol, in
@@ -5864,7 +5959,7 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
     let mut funcs = Vec::with_capacity(plan.rt_funcs.len());
     for (k, f) in plan.rt_funcs.iter().enumerate() {
         // Native code that makes no call back names no callback entry.
-        let named = |symbol: &&str| ids.cb.is_some() || !common::RUNTIME_CALLBACK_ENTRIES.iter().any(|(s, _)| s == symbol);
+        let named = |symbol: &&str| module.get_name(symbol).is_some() || !common::RUNTIME_CALLBACK_ENTRIES.iter().any(|(s, _)| s == symbol);
         let (name, sig) = match f.symbol.filter(named) {
             Some(symbol) => {
                 let Some(cranelift_module::FuncOrDataId::Func(id)) = module.get_name(symbol) else {
@@ -5922,8 +6017,8 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
                     global = Some(id);
                     rt_data.insert(sig.symbol.clone(), module.declare_data_in_func(id, &mut ctx.func));
                 }
-                MirInst::ExternCall { sig, .. } if sig.symbol == RT_ENVIRON => {
-                    let id = module.declare_data("environ", Linkage::Import, true, false).map_err(e)?;
+                MirInst::ExternCall { sig, .. } if let Some(&(_, data, linkage, writable)) = RT_DATA.iter().find(|(s, ..)| *s == sig.symbol) => {
+                    let id = module.declare_data(data, linkage, writable, false).map_err(e)?;
                     rt_data.insert(sig.symbol.clone(), module.declare_data_in_func(id, &mut ctx.func));
                 }
                 MirInst::ExternCall { sig, .. } if let Some(name) = sig.symbol.strip_prefix(RT_CODE) => {
@@ -5945,6 +6040,12 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
                         let callee = module.declare_function(c, Linkage::Import, &d).map_err(e)?;
                         c_calls.insert(c.to_string(), (module.declare_func_in_func(callee, &mut ctx.func), true));
                     }
+                }
+                // A library's bytes come from its host, once that says so.
+                MirInst::ExternCall { sig, .. } if let Some(body) = embed_alloc(plan, &f.name, &sig.symbol) => {
+                    let id = ids.rt_ids.borrow().get(body).copied().ok_or_else(|| format!("the runtime written in Coil has no `{body}`"))?;
+                    let word = rt_c_word(sig.ret, &sig.symbol)?;
+                    c_calls.insert(sig.symbol.clone(), (module.declare_func_in_func(id, &mut ctx.func), word));
                 }
                 MirInst::ExternCall { sig, args, .. } if !c_calls.contains_key(&sig.symbol) => {
                     let word = rt_c_word(sig.ret, &sig.symbol)?;
@@ -6505,7 +6606,7 @@ struct Lower<'a> {
     /// function its first argument names ([`RT_INDIRECT`]).
     rt_indirect: HashMap<String, cranelift_codegen::ir::SigRef>,
     /// The data a body of the runtime names, by the C function that gives
-    /// its address ([`RT_GLOBAL`], [`RT_ENVIRON`]).
+    /// its address ([`RT_GLOBAL`], [`RT_DATA`]).
     rt_data: HashMap<String, cranelift_codegen::ir::GlobalValue>,
     /// The source locations its instructions carry: a `SourceLoc` is an
     /// index into it ([`Lower::at`]).
