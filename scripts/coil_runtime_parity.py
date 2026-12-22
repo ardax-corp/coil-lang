@@ -8,6 +8,13 @@ needs. Give the roots and grants the programs need after `--`:
 
     scripts/coil_runtime_parity.py target/release/coil tests examples -- \\
         -A --root examples/src --root ../coil-stdlib/src
+
+`--target` builds the Coil side for another target, linked by `--cc` and run
+by `--runner`; the ordinary side stays the host's:
+
+    scripts/coil_runtime_parity.py target/release/coil tests \\
+        --target aarch64-unknown-linux-gnu --cc aarch64-linux-gnu-gcc \\
+        --runner 'qemu-aarch64 -L /usr/aarch64-linux-gnu' -- -A
 """
 
 import argparse
@@ -16,6 +23,7 @@ import concurrent.futures
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -34,14 +42,23 @@ def sources(paths):
                 yield file
 
 
-def run(cmd, timeout, cwd=None):
+def run(cmd, timeout, env=None):
     try:
-        return subprocess.run(cmd, capture_output=True, timeout=timeout, cwd=cwd, stdin=subprocess.DEVNULL)
+        return subprocess.run(cmd, capture_output=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return None
 
 
-def compare(coil, file, extra, timeout):
+class Cross:
+    """How the Coil side is built and run."""
+
+    def __init__(self, target, cc, runner):
+        self.flags = ["--target", target] if target else []
+        self.env = {**os.environ, "CC": cc} if cc else None
+        self.runner = shlex.split(runner)
+
+
+def compare(coil, file, extra, timeout, cross):
     """`(verdict, detail)` of one program."""
     text = file.read_text()
     head = re.search(r"^// @flags(.*)$", text, re.M)
@@ -51,16 +68,16 @@ def compare(coil, file, extra, timeout):
     with tempfile.TemporaryDirectory(prefix="coil-parity-") as tmp:
         base = [coil, "package", str(file), "--include-tests", "--contracts", "all", *flags, *extra]
         apps = []
-        for name, mode in (("hosted", []), ("coil", ["--runtime", "coil"])):
+        for name, mode, env in (("hosted", [], None), ("coil", ["--runtime", "coil", *cross.flags], cross.env)):
             app = os.path.join(tmp, name)
-            out = run([*base, *mode, "-o", app], 600)
+            out = run([*base, *mode, "-o", app], 600, env)
             if out is None or out.returncode or not os.path.exists(app):
                 text = out.stderr.decode(errors="replace") if out else "packaging timed out"
                 if mode and (needs := MISSING.findall(text)):
                     return "refused", sorted({a or b for a, b in needs})
                 return ("failed" if mode else "skipped"), text.strip()[-600:]
             apps.append(app)
-        ends = [run([app], timeout) for app in apps]
+        ends = [run([apps[0]], timeout), run([*cross.runner, apps[1]], timeout)]
         if ends[0] is None:
             return "skipped", "the hosted executable timed out"
         if ends[1] is None:
@@ -81,11 +98,15 @@ def main():
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count())
     parser.add_argument("--timeout", type=float, default=30, help="seconds an executable may run")
     parser.add_argument("--max-refused", type=int, help="fail when more programs are refused")
+    parser.add_argument("--target", help="the target of the Coil side (default: the host)")
+    parser.add_argument("--cc", help="the C compiler that links for --target")
+    parser.add_argument("--runner", default="", help="the command that runs its executables")
     args = parser.parse_args(argv[: argv.index("--")] if "--" in argv else argv)
 
+    cross = Cross(args.target, args.cc, args.runner)
     counts, needs, alone = collections.Counter(), collections.Counter(), collections.Counter()
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        jobs = {pool.submit(compare, args.coil, f, extra, args.timeout): f for f in sources(args.paths)}
+        jobs = {pool.submit(compare, args.coil, f, extra, args.timeout, cross): f for f in sources(args.paths)}
         for job in concurrent.futures.as_completed(jobs):
             verdict, detail = job.result()
             counts[verdict] += 1
