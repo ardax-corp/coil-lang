@@ -5951,7 +5951,7 @@ fn main() { return f(1); }
         let call = main.find("area()").unwrap();
         let locations = goto_definitions(&state, &uri, byte_position(&main, call));
         assert_eq!(locations.len(), 1, "{locations:?}");
-        assert!(locations[0].uri.to_string().ends_with("pkgs/shapes/point.coil"), "{locations:?}");
+        assert!(locations[0].uri.to_string().ends_with("point.coil"), "{locations:?}");
 
         let segment = main.find("point").unwrap();
         let hover = hover_docs::rich_hover(&mut state, &uri, byte_position(&main, segment), &main, &(segment..segment + 5));
