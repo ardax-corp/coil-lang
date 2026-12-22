@@ -75,6 +75,24 @@ jobs:
         run: |
           python3 scripts/coil_runtime_parity.py target/release/coil tests/coil_runtime/programs tests/mem tests/memory \
             --max-refused 0 -- -A --allow-libc --allow-memory --memory gc --root .deps/coil-stdlib/src
+      - name: Programs where nothing is freed one by one
+        if: ${{ !cancelled() }}
+        run: |
+          for memory in none arena; do
+            python3 scripts/coil_runtime_parity.py target/release/coil tests/coil_runtime/programs tests/mem tests/tasks \
+              --max-refused 0 -- -A --allow-libc --allow-memory --memory "$memory" --root .deps/coil-stdlib/src
+          done
+      # The ordinary runtime as it ships: GNU ld does not link two unmerged
+      # copies of Rust's standard library, coil-tls's and this one's.
+      - name: Build the ordinary runtime for Spool
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+          CARGO_TARGET_DIR: target/shipped
+        run: |
+          cargo build --release --locked -p coil-rt
+          echo "COIL_RT_LIB=$PWD/target/shipped/release/libcoil.a" >> "$GITHUB_ENV"
       - name: Spool on both runtimes
         if: ${{ !cancelled() }}
         run: python3 scripts/coil_runtime_spool.py target/release .deps/spool "$EXPECTED_HOST"

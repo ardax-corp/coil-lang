@@ -21,6 +21,7 @@ import tomllib
 EXE = ".exe" if os.name == "nt" else ""
 GRANTS = [f"--allow-{g}" for g in ("read", "write", "net", "env", "exec", "exit")]
 TIMES = re.compile(rb"\b\d+(\.\d+)?\s?(ns|us|ms|s)\b")
+SEED = re.compile(rb"\bseed 0x[0-9a-f]+")
 
 
 def clone(deps, table):
@@ -58,7 +59,7 @@ def session(app, build, stdlib):
             texts = [end.stdout, end.stderr]
             for path in (tmp, tmp.replace("\\", "/"), str(app)):
                 texts = [t.replace(path.encode(), b"TMP") for t in texts]
-            steps.append((args, end.returncode, *(TIMES.sub(b"T", t) for t in texts)))
+            steps.append((args, end.returncode, *(SEED.sub(b"seed", TIMES.sub(b"T", t)) for t in texts)))
 
         step(work, "--version")
         step(work, "--help")
