@@ -117,9 +117,8 @@ pub(crate) fn capture_open() -> bool {
 /// These bodies must never enter the managed backend. They still contain
 /// unclassified allocations which the caller must prove safe or reject.
 pub fn take_linear_capture() -> Vec<NativeBody> {
-    let mut cap = NATIVE_CAPTURE.with(|c| c.borrow_mut().take()).expect("missing raw capture");
+    let cap = NATIVE_CAPTURE.with(|c| c.borrow_mut().take()).expect("missing raw capture");
     assert!(cap.raw);
-    super::native_expand::apply_all(cap.bodies.iter_mut().map(|b| &mut b.mir));
     cap.bodies
 }
 

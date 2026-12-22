@@ -21,10 +21,6 @@ const IO_REACTOR_HOOKS: [&str; 7] = ["register", "poll_set", "observe", "disarm"
 // `coil_bootstrap_task_park_<name>`.
 const TASK_PARK_HOOKS: [&str; 2] = ["park_wait", "settle_waits"];
 
-fn vector_symbol(name: &str) -> bool {
-    name.starts_with("vector_") || name == "rc_vector_release"
-}
-
 // Each planner's name in the build input and its `coil_bootstrap_` symbol.
 const PRIVATE_PLANS: [(&str, &str); 14] = [
     ("chunk_transition", "rc_chunk_transition"),
@@ -289,7 +285,7 @@ fn main() {
             bootstrap_native::emit(&mut m, f, f.name.strip_prefix("mem::slab::").unwrap());
         }
         for ((_, symbol), plan) in PRIVATE_PLANS.into_iter().zip(plans) {
-            let module = if vector_symbol(symbol) { &mut vectors } else { &mut m };
+            let module = if bootstrap_native::vector_symbol(symbol) { &mut vectors } else { &mut m };
             bootstrap_native::emit(module, plan, symbol);
         }
         for (name, hook) in IO_REACTOR_HOOKS.into_iter().zip(io_reactor) {

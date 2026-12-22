@@ -5733,7 +5733,7 @@ fn rt_lanes_slots() -> (u8, [u32; 3]) {
     // SAFETY: `repr(u8)`: the discriminant is the first byte.
     let tag = unsafe { *std::ptr::from_ref(&a.data).cast::<u8>() };
     let ArrayData::Lanes { words } = &a.data else { unreachable!("a lane array") };
-    (tag, vec_slots(std::ptr::from_ref(&a).cast(), words).map(|o| data + o))
+    (tag, vector_slots(std::ptr::from_ref(&a).cast(), words).map(|o| data + o))
 }
 
 // Native code reads and writes the kind and the flags as bytes.

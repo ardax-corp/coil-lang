@@ -9,6 +9,12 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
+// The vector bodies: they go into their own object, which links with
+// only a byte provider.
+pub(crate) fn vector_symbol(name: &str) -> bool {
+    name.starts_with("vector_") || name == "rc_vector_release"
+}
+
 // Hosted code uses native floating registers. The restricted word ABI
 // bitcasts at its boundary only. Both use the same signed conversion
 // (saturating on overflow, NaN to zero) and unordered comparison rules.
