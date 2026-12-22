@@ -1,3 +1,4 @@
+// @needs threads
 // @skip memory-none nothing is freed
 // @skip memory-arena cycles go with the heap
 // @skip memory-gc a weak clears at a given collect only under precise liveness; the stack scan is conservative
