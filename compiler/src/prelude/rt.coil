@@ -186,17 +186,17 @@ comptime if target::os() == "macos" {
         }
 
         #[no_alloc]
-fn open(int path, int flags, int mode) -> int {
+        fn open(int path, int flags, int mode) -> int {
             return c_open(path, flags, 0, 0, 0, 0, 0, 0, mode);
         }
 
         #[no_alloc]
-fn fcntl(int fd, int cmd, int arg) -> int {
+        fn fcntl(int fd, int cmd, int arg) -> int {
             return c_fcntl(fd, cmd, 0, 0, 0, 0, 0, 0, arg);
         }
 
         #[no_alloc]
-fn ioctl(int fd, int request, int arg) -> int {
+        fn ioctl(int fd, int request, int arg) -> int {
             return c_ioctl(fd, request, 0, 0, 0, 0, 0, 0, arg);
         }
     } else {
@@ -289,7 +289,7 @@ fn ioctl(int fd, int request, int arg) -> int {
 
     // `stat` (a link itself without `follow`) of `path` to `st`.
     #[no_alloc]
-fn path_stat(int path, bool follow, int st) -> int {
+    fn path_stat(int path, bool follow, int st) -> int {
         if follow {
             return fstatat(-2, path, st, 0);
         }
@@ -297,18 +297,18 @@ fn path_stat(int path, bool follow, int st) -> int {
     }
 
     #[no_alloc]
-fn fd_stat(int fd, int st) -> int {
+    fn fd_stat(int fd, int st) -> int {
         return fstat(fd, st);
     }
 
     #[no_alloc]
-fn stat_dev(int st) -> int {
+    fn stat_dev(int st) -> int {
         return load32(st);
     }
 
     // The lowest address and the size of this thread's stack go to `at`.
     #[no_alloc]
-fn own_stack(int at) -> bool {
+    fn own_stack(int at) -> bool {
         let size = pthread_get_stacksize_np(pthread_self());
         store64(at, wrapping_sub(pthread_get_stackaddr_np(pthread_self()), size));
         store64(wrapping_add(at, 8), size);
@@ -388,7 +388,7 @@ fn own_stack(int at) -> bool {
     const THREAD_DETACHED = 1;
 
     #[no_alloc]
-fn path_stat(int path, bool follow, int st) -> int {
+    fn path_stat(int path, bool follow, int st) -> int {
         if follow {
             return statx(-100, path, 0, 2047, st);
         }
@@ -397,17 +397,17 @@ fn path_stat(int path, bool follow, int st) -> int {
 
     // The empty path past the record: the descriptor itself.
     #[no_alloc]
-fn fd_stat(int fd, int st) -> int {
+    fn fd_stat(int fd, int st) -> int {
         return statx(fd, wrapping_add(st, 256), 4096, 2047, st);
     }
 
     #[no_alloc]
-fn stat_dev(int st) -> int {
+    fn stat_dev(int st) -> int {
         return load64(wrapping_add(st, 136));
     }
 
     #[no_alloc]
-fn own_stack(int at) -> bool {
+    fn own_stack(int at) -> bool {
         let a = calloc(1, 64);
         if a == 0 || (pthread_getattr_np(pthread_self(), a) << 32) != 0 {
             free(a);
