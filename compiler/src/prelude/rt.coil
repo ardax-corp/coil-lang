@@ -6550,6 +6550,17 @@ fn nest_sym(int lo, int hi, int k, int i) -> int {
     return (hi >> wrapping_mul(wrapping_sub(i, 32), 2)) & 3;
 }
 
+// Word `i` of the words at `ix`, and its store.
+#[no_alloc]
+fn wd(int ix, int i) -> int {
+    return load64(wrapping_add(ix, wrapping_mul(i, 8)));
+}
+
+#[no_alloc]
+fn wd_set(int ix, int i, int v) {
+    store64(wrapping_add(ix, wrapping_mul(i, 8)), v);
+}
+
 // The tuple of the wide element words at `words` from the nesting's
 // cursor `cur` (symbol, leaf), word `j` a pointer item when bit `j` of
 // `mask` is set; a nested one ends at its closing symbol.
@@ -6904,17 +6915,6 @@ fn map_cap(int o) -> int {
         return 0;
     }
     return cap;
-}
-
-// Word `i` of the words at `ix`, and its store.
-#[no_alloc]
-fn wd(int ix, int i) -> int {
-    return load64(wrapping_add(ix, wrapping_mul(i, 8)));
-}
-
-#[no_alloc]
-fn wd_set(int ix, int i, int v) {
-    store64(wrapping_add(ix, wrapping_mul(i, 8)), v);
 }
 
 // Give words array `o` the buffer `ptr` of `len` words and room for `cap`.
