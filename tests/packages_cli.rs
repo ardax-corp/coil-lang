@@ -36,7 +36,13 @@ fn project(name: &str) -> PathBuf {
         "use shapes::{Point};\nuse io::sync;\n\nfn corner() -> Point {\n    let _ = io::sync::println(\"geo: corner\");\n    return new shapes::Point(3, 4);\n}\n",
     );
     // The project's own `io` module: no clash with the prefixed stdlib's.
-    write(&dir, "app/io/local.coil", "fn seven() -> int {\n    return 7;\n}\n");
+    write(&dir, "app/io/local.coil", "fn seven() -> int {\n    return 7;\n}\n\nfn name() -> string {\n    return \"seven\";\n}\n");
+    // A macro whose output names a module as `geo` sees it.
+    write(
+        &dir,
+        "geo/greet.coil",
+        "use macro::{Code, Expr};\n\nmacro shout(Expr e) -> Code {\n    return quote expr {\n        io::sync::println(${e})\n    };\n}\n\nmacro total(Expr p) -> Code {\n    return quote expr {\n        sh::shapes::sum(${p})\n    };\n}\n",
+    );
     dir
 }
 
@@ -95,4 +101,17 @@ fn two_unprefixed_packages_with_one_module_name_fail() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(stderr.contains("more than one package"), "{stderr}");
+}
+
+/// A package's macro output names modules the way that package sees them,
+/// and the caller's arguments the way the caller does.
+#[test]
+fn macro_output_resolves_in_the_providers_view() {
+    let dir = project("macro_view");
+    let main = "use stdlib::io::sync::{println};\nuse string::{format};\nuse greet::{shout, total};\nuse io::local;\nuse pkg::shapes::{Point};\n\nfn main() {\n    let _ = shout!(io::local::name());\n    let _ = println(format(\"%i\", total!(new pkg::shapes::Point(3, 4))));\n}\n";
+    // `geo` imports `shapes` under `sh`, the project under `pkg`.
+    let out = run(&dir, main, &["--dep", "stdlib:stdlib", "--dep", "geo", "--dep", "shapes:pkg", "--dep", "geo/shapes:sh"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "coil failed: {}{}", stdout, String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout, "seven\n7\n");
 }
