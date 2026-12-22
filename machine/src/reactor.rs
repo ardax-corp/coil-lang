@@ -873,6 +873,12 @@ impl Reactor {
         let mut job = job_from_spawn_context(ctx, case.entry, Vec::new(), Arc::clone(&state));
         job.reactor = Arc::clone(self);
         job.shared_print = Some(print);
+        // A file's `main` case is a program: the threads it leaves are
+        // joined before its output is checked (#3418), so they register
+        // apart from the threads of the file's other cases.
+        if !case.expect_ok_result {
+            job.live_threads = crate::thread::new_live_thread_registry();
+        }
         job.test = Some(TestJob {
             expect_ok_result: case.expect_ok_result,
             coverage: case.coverage,
@@ -909,6 +915,12 @@ pub(crate) fn test_on_driver(d: &mut crate::driver::Driver<'_>, entry: u32, test
     }
     let ret = d.call(entry as usize, &[]);
     if !test.expect_ok_result {
+        // As `coil FILE` ends (`start::finish`): the threads `main` left
+        // finish before the finalizers run and the output is read (#3418).
+        let reactor = Arc::clone(&d.rt.reactor);
+        crate::thread::join_undetached_threads_with(&d.rt.live_threads, |state| {
+            let _ = reactor.wait_join(state);
+        });
         d.run_remaining_finalizers();
     }
     ret.map(|(lo, _)| common::Value::from(lo))

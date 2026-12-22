@@ -128,6 +128,14 @@ fn register_live_thread(registry: &LiveThreadRegistry, state: Arc<JoinState>) {
 /// Loops until the registry drains: a worker may `spawn` nested threads onto
 /// the same registry while we wait, and those must be joined too.
 pub fn join_undetached_threads(registry: &LiveThreadRegistry) {
+    join_undetached_threads_with(registry, |state| {
+        let _ = state.wait_result();
+    });
+}
+
+/// [`join_undetached_threads`], waiting for each thread with `wait`: a
+/// pool worker (a `coil test` case) helps the reactor while it waits.
+pub fn join_undetached_threads_with(registry: &LiveThreadRegistry, wait: impl Fn(&JoinState)) {
     loop {
         let threads = match registry.lock() {
             Ok(mut g) => std::mem::take(&mut *g),
@@ -140,7 +148,7 @@ pub fn join_undetached_threads(registry: &LiveThreadRegistry) {
             if state.life.step(Event::Claim, || false) == Reply::Skip {
                 continue;
             }
-            let _ = state.wait_result();
+            wait(&state);
             if let Some(h) = state
                 .join_handle
                 .lock()
