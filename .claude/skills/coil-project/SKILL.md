@@ -34,6 +34,10 @@ checkout build before changing code to satisfy an older diagnostic.
    containing the first path component. Check the spelling and any `pub use`
    re-export if the module loads but the item is missing. A plain `use` is local.
    Avoid pulling in an unrelated root to silence a missing name.
+4. With `--package NAME=DIR` each dependency is its own namespace: the
+   project sees only its `--dep NAME[:PREFIX]` packages, a prefixed one as
+   `use PREFIX::module` (`prefix = "…"` in coil.toml). `spool flags` prints
+   what spool passes. See `docs/internals/packages.md`.
 
 From coil-lang with a sibling [coil-stdlib](https://github.com/ardax-corp/coil-stdlib)
 checkout (substitute `.deps/coil-stdlib/src` for the CI layout) run
