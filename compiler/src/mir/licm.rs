@@ -374,6 +374,24 @@ pub fn spin_headers(func: &MirFunc) -> HashSet<BlockId> {
     out
 }
 
+/// Headers of the loops that may keep a thread for long: all but the counted
+/// loops with no loop in them. Native code on the runtime written in Coil
+/// polls there for a collector on another thread that waits for this one.
+pub fn long_headers(func: &MirFunc) -> HashSet<BlockId> {
+    let Some(LoopAnalysis { loops, preds, dom }) = loop_analysis(func) else {
+        return HashSet::new();
+    };
+    let defs = func.defs();
+    loops
+        .iter()
+        .filter(|lp| {
+            let outer = loops.iter().any(|l| l.header != lp.header && lp.blocks.contains(&l.header));
+            outer || !counted(func, lp, &loops, &preds, &dom, &defs)
+        })
+        .map(|lp| lp.header)
+        .collect()
+}
+
 /// The sign of `v` (`1` or `-1`), for a value [`counted`] steps by: a
 /// non-zero constant, or the counter of a loop in `loops` that starts at
 /// constants of one sign and steps away from zero by constants. `None`

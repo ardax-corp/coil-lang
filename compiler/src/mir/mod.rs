@@ -80,7 +80,7 @@ pub(crate) use native_capture::capture_open;
 pub use native_capture::{ComptimeCapture, ConstArg, ConstCall, ConstResult, NativeBody, VectorOp, ffi_use, capture_const_calls, replace_const_calls, capture_native_bodies, vector_op, peek_native_capture, start_native_capture, start_raw_capture, take_native_capture, without_native_capture, set_native_memory, native_memory, set_coil_runtime, coil_runtime};
 pub(crate) use native_capture::finish_for_check;
 pub use instcombine::{instcombine, };
-pub use licm::{licm, mark_frozen_arrays, spin_headers};
+pub use licm::{licm, long_headers, mark_frozen_arrays, spin_headers};
 pub use cow_motion::{dedup_cow_checks, drop_read_only_uniques, hoist_cow_checks};
 pub use sccp::sccp;
 pub use sroa::{forward_tuple_loads, sroa};

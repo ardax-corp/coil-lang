@@ -439,11 +439,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         let shutdown = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[4]).copied();
         // Only a program with a type that can close a reference cycle
         // carries the cycle collector.
-        let register = common::host_native_id("gc_register_finalizer").map(|id| id as u16);
-        let cyclic = bodies.iter().any(|b| b.mir.blocks.iter().flat_map(|block| &block.insts).any(|inst| {
-            matches!(inst, MirInst::HostInvoke { native_id, args, .. } if Some(native_id) == register.as_ref()
-                && args.first().and_then(|&a| const_i64(&b.mir, a)).is_none_or(|w| w & i64::from(common::CYCLIC_TYPE_FLAG) != 0))
-        }));
+        let cyclic = may_cycle(bodies);
         let cycles = match plan.born_traced {
             true => ids.rt_ids.borrow().get(common::RUNTIME_BODIES[6]).copied(),
             false => ids.rt_ids.borrow().get(common::RUNTIME_BODIES[5]).copied().filter(|_| cyclic),
@@ -1226,6 +1222,9 @@ const RT_CODE: &str = "coil_rt_code_";
 const RT_GLOBAL: &str = "coil_rt_global";
 const RT_GLOBAL_BYTES: usize = 1088;
 
+/// Where in it is how many collectors wait for other threads (`G_STILL`).
+const RT_GLOBAL_STILL: i32 = 976;
+
 /// The other data whose address it asks for by a C function's name: the C
 /// variable `environ`, the program's exports ([`export_name_table`]) and
 /// its own texts ([`runtime_texts`]).
@@ -1294,10 +1293,14 @@ fn rt_builtin(symbol: &str) -> bool {
 const COIL_RT_CLASSES: usize = 2304;
 const COIL_RT_MAX_CLASSES: usize = 64;
 /// The bytes of the runtime's state past its size classes (`RT_GEN` on).
-const COIL_RT_TAIL: usize = 912;
+const COIL_RT_TAIL: usize = 928;
 /// Where the runtime's state keeps `coil_rt::task_main`'s address
 /// (`RT_TASK_MAIN`).
 const COIL_RT_TASK_MAIN: i32 = 2632;
+/// Where it keeps the thread's number (`RT_NUMBER`), and the header byte of
+/// an object with a `drop` that names its thread (`HEADER_OWNER`).
+const COIL_RT_NUMBER: i32 = 3472;
+const COIL_HEADER_OWNER: i32 = 3;
 /// Where it keeps `coil_rt::thread_free`'s address, then `thread_main`'s
 /// (`RT_THREAD_FREE`, `RT_THREAD_MAIN`).
 const COIL_RT_THREADS: i32 = 2728;
@@ -2024,6 +2027,14 @@ struct Plan {
     /// collector's (memory strategies step 5a): born with the traced mark
     /// of its header as well as the immortal count.
     born_traced: bool,
+    /// Whether long loops poll for a collector on another thread
+    /// ([`Lower::still_poll`]): in a program on the runtime written in Coil,
+    /// whose threads share one heap, that spawns threads and has a collector.
+    stills: bool,
+    /// In such a program, the types with a `drop`: a new object of one names
+    /// the thread that made it, which runs its `drop` when a collection
+    /// finds it garbage ([`COIL_HEADER_OWNER`]).
+    owned_types: HashSet<u32>,
     /// An arena region's `alloc` hook (`mem_region::alloc`, memory
     /// strategies step 4c), for the allocations a region of a counting
     /// program makes ([`MirFunc::region_allocs`]): bumped into the region's
@@ -3050,6 +3061,12 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     // in it (step 4c): none under the arena, where every object is born
     // immortal already.
     let region_alloc = if arena { None } else { hook(compiler::macros::MEM_REGION_ALLOC) };
+    let calls = |name: &str| {
+        let id = common::host_native_id(name).map(|id| id as u16);
+        bodies.iter().any(|b| b.mir.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::HostInvoke { native_id, .. } if Some(*native_id) == id)))
+    };
+    let stills = bodies.iter().any(|b| common::is_runtime_body(&b.name)) && (born_traced || may_cycle(bodies)) && calls("thread_spawn");
+    let owned_types = if stills && !born_traced { types_with_drop(bodies) } else { HashSet::default() };
     let rt_funcs = bodies
         .iter()
         .filter(|b| common::is_runtime_body(&b.name))
@@ -3060,7 +3077,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { embed: false, byte_hooks: false, wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, region_alloc }
+    Plan { embed: false, byte_hooks: false, wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -3245,6 +3262,33 @@ fn pin_reach(bodies: &[NativeBody], by_label: &HashMap<Label, usize>) -> HashSet
         }
     }
     reach
+}
+
+/// Whether the program has a type that can close a reference cycle.
+fn may_cycle(bodies: &[NativeBody]) -> bool {
+    let register = common::host_native_id("gc_register_finalizer").map(|id| id as u16);
+    bodies.iter().any(|b| b.mir.blocks.iter().flat_map(|block| &block.insts).any(|inst| {
+        matches!(inst, MirInst::HostInvoke { native_id, args, .. } if Some(native_id) == register.as_ref()
+            && args.first().and_then(|&a| const_i64(&b.mir, a)).is_none_or(|w| w & i64::from(common::CYCLIC_TYPE_FLAG) != 0))
+    }))
+}
+
+/// The ids of the types registered with a `drop`.
+fn types_with_drop(bodies: &[NativeBody]) -> HashSet<u32> {
+    let register = common::host_native_id("gc_register_finalizer").map(|id| id as u16);
+    let mut types = HashSet::default();
+    for b in bodies {
+        for inst in b.mir.blocks.iter().flat_map(|block| &block.insts) {
+            let MirInst::HostInvoke { native_id, args, .. } = inst else { continue };
+            if Some(*native_id) == register
+                && let Some(word) = args.first().and_then(|&a| const_i64(&b.mir, a))
+                && args.get(1).and_then(|&a| const_i64(&b.mir, a)) != Some(0)
+            {
+                types.insert(word as u32 & (common::EARLY_DROP_FLAG - 1));
+            }
+        }
+    }
+    types
 }
 
 /// Whether every view holds across a call to host native `id`: a leaf
@@ -3611,6 +3655,7 @@ struct BlockCx<'a> {
     preds: &'a [Vec<BlockId>],
     headers: &'a HashSet<BlockId>,
     spins: &'a HashSet<BlockId>,
+    stills: &'a HashSet<BlockId>,
     dropped_in: &'a HashMap<BlockId, HashSet<ValueId>>,
     viewed: &'a HashSet<ValueId>,
 }
@@ -4762,6 +4807,9 @@ struct Ids {
     gen_yield: FuncId,
     /// Collections at safepoints.
     collect: FuncId,
+    /// What a long loop calls while a collector on another thread waits for
+    /// this one, and the block with its word ([`Plan::stills`]).
+    still: Option<(FuncId, cranelift_module::DataId)>,
     /// Explicit `panic`.
     panic: FuncId,
     ffi_arg: FuncId,
@@ -5724,6 +5772,13 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
     let mut s1v2 = module.make_signature();
     s1v2.params.push(AbiParam::new(types::I64));
     let collect = module.declare_function("coil_native_collect", Linkage::Import, &s1v2).map_err(e)?;
+    let still = match plan.rt_funcs.is_empty() {
+        true => None,
+        false => {
+            let still = module.declare_function("coil_native_still", Linkage::Import, &s1v2).map_err(e)?;
+            Some((still, module.declare_data(RT_GLOBAL, Linkage::Local, true, false).map_err(e)?))
+        }
+    };
     let panic = module.declare_function("coil_native_panic", Linkage::Import, &s3).map_err(e)?;
     let ffi_arg = module.declare_function("coil_native_ffi_arg", Linkage::Import, &s4).map_err(e)?;
     let ffi_done = module.declare_function("coil_native_ffi_done", Linkage::Import, &s1v2).map_err(e)?;
@@ -5800,6 +5855,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         coro_done,
         gen_yield,
         collect,
+        still,
         panic,
         ffi_arg,
         ffi_done,
@@ -6914,6 +6970,7 @@ struct Lower<'a> {
     coro_done: FuncRef,
     gen_yield: FuncRef,
     collect: FuncRef,
+    still: Option<(FuncRef, cranelift_codegen::ir::GlobalValue)>,
     panic: FuncRef,
     ffi_arg: FuncRef,
     ffi_done: FuncRef,
@@ -7201,6 +7258,7 @@ impl<'a> Lower<'a> {
         let coro_done = module.declare_func_in_func(ids.coro_done, func);
         let gen_yield = module.declare_func_in_func(ids.gen_yield, func);
         let collect = module.declare_func_in_func(ids.collect, func);
+        let still = ids.still.filter(|_| plan.stills).map(|(f, global)| (module.declare_func_in_func(f, func), module.declare_data_in_func(global, func)));
         let panic = module.declare_func_in_func(ids.panic, func);
         let ffi_arg = module.declare_func_in_func(ids.ffi_arg, func);
         let ffi_done = module.declare_func_in_func(ids.ffi_done, func);
@@ -7324,6 +7382,7 @@ impl<'a> Lower<'a> {
         coro_done,
         gen_yield,
             collect,
+            still,
             panic,
             ffi_arg,
             ffi_done,
@@ -7545,6 +7604,30 @@ impl<'a> Lower<'a> {
         self.drop_views();
         // A heap still over its cap after a full collection stops the call.
         self.bail_on_helper();
+        self.b.ins().jump(go, &[]);
+        self.b.switch_to_block(go);
+    }
+
+    /// At the header of a long loop with no safepoint: while a collector on
+    /// another thread waits, stand still for it. Nothing runs here
+    /// meanwhile, and only garbage goes.
+    fn still_poll(&mut self) {
+        let Some((still, global)) = self.still else { return };
+        let at = self.b.ins().symbol_value(types::I64, global);
+        let at = self.b.ins().iadd_imm_s(at, i64::from(RT_GLOBAL_STILL));
+        let waits = self.b.ins().atomic_load(types::I64, MemFlagsData::trusted(), at);
+        let cold = self.b.create_block();
+        let go = self.b.create_block();
+        self.b.ins().brif(waits, cold, &[], go, &[]);
+        self.b.set_cold_block(cold);
+        self.b.switch_to_block(cold);
+        let cx = self.cx();
+        self.b.ins().call(still, &[cx]);
+        if self.plan.born_traced {
+            // The collector sees this frame's words: the arrays are among
+            // them, not only their storage.
+            self.drop_views();
+        }
         self.b.ins().jump(go, &[]);
         self.b.switch_to_block(go);
     }
@@ -9915,6 +9998,10 @@ impl<'a> Lower<'a> {
         } else {
             HashSet::default()
         };
+        let stills: HashSet<BlockId> = match self.still {
+            Some(_) => compiler::native_mir::long_headers(f).into_iter().filter(|h| !headers.contains(h)).collect(),
+            None => HashSet::default(),
+        };
         let mut fixed: Vec<ValueId> = self.fixed_strs.iter().copied().collect();
         fixed.sort_unstable();
         for s in fixed {
@@ -9937,7 +10024,7 @@ impl<'a> Lower<'a> {
         let guards = if array_slots().inline_view { guard_loops(f, &preds, &viewed, &self.singles, Some(self)) } else { Vec::new() };
         let dispatch: Vec<Block> = guards.iter().map(|_| self.b.create_block()).collect();
         let slow_headers: Vec<Block> = guards.iter().map(|g| self.blocks[g.header.index()]).collect();
-        let cx_blocks = BlockCx { bound_array: None, preds: &preds, headers: &headers, spins: &spins, dropped_in: &dropped_in, viewed: &viewed };
+        let cx_blocks = BlockCx { bound_array: None, preds: &preds, headers: &headers, spins: &spins, stills: &stills, dropped_in: &dropped_in, viewed: &viewed };
         for blk in &f.blocks {
             for (k, g) in guards.iter().enumerate() {
                 let to = if g.body.contains(&blk.id) { slow_headers[k] } else { dispatch[k] };
@@ -10100,6 +10187,8 @@ impl<'a> Lower<'a> {
         if headers.contains(&blk.id) {
             self.at(None);
             self.safepoint();
+        } else if cx.stills.contains(&blk.id) {
+            self.still_poll();
         }
         // A `MatchPayload` of a payload the block's `JumpIfMatch` binds
         // belongs to the taken edge, where the terminator binds it: run here, it would read the payload
@@ -12563,6 +12652,15 @@ impl<'a> Lower<'a> {
                 None => self.b.ins().iconst(types::I64, born_image(img, i, born, born_count, traced) as i64),
             };
             self.b.ins().store(mem, x, at, (i * 8) as i32);
+        }
+        if !region
+            && let MirAllocKind::Object { type_id, .. } = kind
+            && self.plan.owned_types.contains(&type_id)
+        {
+            let cx = self.cx();
+            let rt = self.b.ins().load(types::I64, mem, cx, std::mem::offset_of!(machine::native::NativeCtx, rt) as i32);
+            let number = self.b.ins().uload8(types::I32, mem, rt, COIL_RT_NUMBER);
+            self.b.ins().istore8(mem, number, at, COIL_HEADER_OWNER);
         }
         // Each payload word that names an object gains an owner, as the
         // runtime's allocation counts them (an instance's fields are stored

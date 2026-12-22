@@ -296,7 +296,7 @@ fn coil_runtime_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
     let hooks = pipeline.strategy_overrides();
     let none: Vec<String> = hooks.iter().filter(|h| !compiler::macros::RT_HOOKS.iter().any(|(name, _)| h.rsplit("::").next() == Some(name))).map(|h| format!("`{h}`")).collect();
     if !none.is_empty() {
-        return Err(format!("--runtime coil has no use for a strategy's {}: they work on the tables of the ordinary runtime's slab", none.join(", ")));
+        eprintln!("note: --runtime coil never calls the strategy's {}: its heap has no old space and gives no pages back", none.join(", "));
     }
     let mut all = bodies.to_vec();
     // Past the program's labels, and its start's id ([`start_id`]).
