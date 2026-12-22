@@ -410,12 +410,22 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         if !entry.coil_runtime {
             host_group_table(&mut module, bodies)?;
         }
+        if entry.coil_runtime && !all_linked && uses_ffi(bodies) {
+            let bound: HashSet<&str> = statics.iter().map(|(_, sym)| sym.as_str()).collect();
+            let missing: std::collections::BTreeSet<&str> = extern_symbols(bodies, &plan).into_iter().filter(|s| !bound.contains(s)).collect();
+            return Err(format!(
+                "--runtime coil calls only C functions linked into the executable, and the program loads others when it starts ({}): link their library with `--link-static` or `--link-shared`",
+                missing.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
         // An executable has no code generator to make the runtime's call
         // stubs: every extern call must be one native code makes itself.
         if let Some(why) = runtime_extern_call(bodies, ids.runtime_ffi.get()) {
             return Err(format!("{why} goes through the runtime, which has no C call stubs in an AOT executable"));
         }
-        ffi_link_table(&mut module, bodies, all_linked)?;
+        if !entry.coil_runtime {
+            ffi_link_table(&mut module, bodies, all_linked)?;
+        }
         let entry_of = |name: &str| bodies.iter().position(|b| b.name == name).and_then(|i| ids.entry.get(&i).copied());
         let start = entry_of(START_NAME);
         let report = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[0]).copied();
@@ -435,6 +445,8 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         let threaded = plan.rt_host_calls.borrow().keys().any(|&id| {
             common::host_native_ids().any(|(name, n)| n == usize::from(id) && matches!(common::runtime_host_entry(name), Some(common::RUNTIME_THREAD_ENTRY | common::RUNTIME_SIGNAL_ENTRY)))
         });
+        // C may run a callback on a thread of its own.
+        let threaded = threaded || ids.cb.is_some();
         let threads = common::RUNTIME_THREAD_BODIES.map(|body| ids.rt_ids.borrow().get(body).copied().filter(|_| threaded));
         let texts = match (&entry.report_debug, report) {
             (Some(debug), Some(_)) if entry.coil_runtime => Some(report_table(&mut module, &sites, debug)?),
@@ -464,7 +476,11 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             }
             false => None,
         };
-        define_entry_points(&mut module, entry, body_ids, start, CoilMain { statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), init, task_main, shutdown, cycles, threads, texts, messages, blocking, strings, constants, entries: (table_id, count) })?;
+        let ffi = match entry.coil_runtime {
+            true => coil_ffi_tables(&mut module, entry, statics, bodies, &plan, &ids)?,
+            false => CoilFfi::default(),
+        };
+        define_entry_points(&mut module, entry, body_ids, start, CoilMain { ffi, statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), init, task_main, shutdown, cycles, threads, texts, messages, blocking, strings, constants, entries: (table_id, count) })?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
         pad_text(&mut product.object);
@@ -561,6 +577,9 @@ pub struct AotEntryPoints {
     /// The program's constant pool (the snapshots its startup restores),
     /// which an executable on the runtime written in Coil carries as data.
     pub constants: Vec<u64>,
+    /// The program's `extern struct`s, by id, which an executable on the
+    /// runtime written in Coil carries as data.
+    pub structs: Vec<common::CStructLayout>,
 }
 
 /// Define `entry`'s `main` and exports in `module`.
@@ -646,6 +665,118 @@ struct CoilMain {
     /// The program's constant pool and its length in words
     /// (`RT_CONSTANTS` in `compiler/src/prelude/rt.coil`).
     constants: Option<(cranelift_module::DataId, usize)>,
+    /// What its calls of C functions read.
+    ffi: CoilFfi,
+}
+
+/// The tables the runtime written in Coil's calls of C functions read, each
+/// only in a program that needs it.
+#[derive(Default)]
+struct CoilFfi {
+    /// The addresses of the C struct layouts, by id (`RT_STRUCTS` in
+    /// `compiler/src/prelude/rt.coil`).
+    structs: Option<cranelift_module::DataId>,
+    /// The linked functions and their count (`RT_LINKED`).
+    linked: Option<(cranelift_module::DataId, usize)>,
+    /// The C function pointers of functions passed as values, and their
+    /// count (`RT_THUNKS`).
+    thunks: Option<(cranelift_module::DataId, usize)>,
+}
+
+/// The C functions `bodies` call.
+fn extern_symbols<'b>(bodies: &'b [NativeBody], plan: &Plan) -> HashSet<&'b str> {
+    plan.compile
+        .iter()
+        .flat_map(|&i| bodies[i].mir.blocks.iter().flat_map(|b| &b.insts))
+        .filter_map(|i| match i {
+            MirInst::ExternCall { sig, .. } => Some(sig.symbol.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The program's [`CoilFfi`].
+fn coil_ffi_tables<M: Module>(module: &mut M, entry: &AotEntryPoints, statics: &[(String, String)], bodies: &[NativeBody], plan: &Plan, ids: &Ids) -> Result<CoilFfi, String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    if !uses_ffi(bodies) && !plan.compile.iter().any(|&i| bodies[i].mir.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::ExternCall { .. }))) {
+        return Ok(CoilFfi::default());
+    }
+    let words = |module: &mut M, words: &[u64]| -> Result<cranelift_module::DataId, String> {
+        let mut d = cranelift_module::DataDescription::new();
+        d.define(words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>().into_boxed_slice());
+        d.set_align(8);
+        let id = module.declare_anonymous_data(false, false).map_err(e)?;
+        module.define_data(id, &d).map_err(e)?;
+        Ok(id)
+    };
+    let mut out = CoilFfi::default();
+    if !entry.structs.is_empty() {
+        let mut table = cranelift_module::DataDescription::new();
+        table.define(vec![0u8; 8 * entry.structs.len()].into_boxed_slice());
+        table.set_align(8);
+        for (i, s) in entry.structs.iter().enumerate() {
+            // A record keeps its fields by name.
+            let mut names: Vec<&str> = s.fields.iter().map(|(n, _)| n.as_str()).collect();
+            names.sort_unstable();
+            let mut row = vec![u64::from(s.size), s.fields.len() as u64];
+            for ((name, enc), &off) in s.fields.iter().zip(&s.offsets) {
+                let (tag, aux) = common::decode_tag_operand(*enc);
+                let slot = names.binary_search(&name.as_str()).expect("a field of the struct");
+                row.extend([u64::from(tag), u64::from(aux), u64::from(off), slot as u64]);
+            }
+            let id = words(module, &row)?;
+            let gv = module.declare_data_in_data(id, &mut table);
+            table.write_data_addr((8 * i) as u32, gv, 0);
+        }
+        let id = module.declare_data("coil_rt_structs", Linkage::Local, false, false).map_err(e)?;
+        module.define_data(id, &table).map_err(e)?;
+        out.structs = Some(id);
+    }
+    // The functions the program's startup looks up, not the runtime's own.
+    let named: HashSet<&str> = entry.strings.iter().map(String::as_str).collect();
+    let linked: Vec<&(String, String)> = statics.iter().filter(|(_, sym)| named.contains(sym.as_str()) && !rt_builtin(sym)).collect();
+    if uses_ffi(bodies) && !linked.is_empty() {
+        let mut table = cranelift_module::DataDescription::new();
+        table.define(vec![0u8; 24 * linked.len()].into_boxed_slice());
+        table.set_align(8);
+        for (i, (lib, sym)) in linked.iter().enumerate() {
+            for (k, text) in [lib, sym].into_iter().enumerate() {
+                let mut d = cranelift_module::DataDescription::new();
+                d.define(text.bytes().chain([0]).collect::<Vec<u8>>().into_boxed_slice());
+                let id = module.declare_anonymous_data(false, false).map_err(e)?;
+                module.define_data(id, &d).map_err(e)?;
+                let gv = module.declare_data_in_data(id, &mut table);
+                table.write_data_addr((24 * i + 8 * k) as u32, gv, 0);
+            }
+            let id = match module.get_name(sym) {
+                Some(cranelift_module::FuncOrDataId::Func(id)) => id,
+                _ => {
+                    let sig = module.make_signature();
+                    module.declare_function(sym, Linkage::Import, &sig).map_err(e)?
+                }
+            };
+            let f = module.declare_func_in_data(id, &mut table);
+            table.write_function_addr((24 * i + 16) as u32, f);
+        }
+        let id = module.declare_data("coil_rt_linked", Linkage::Local, false, false).map_err(e)?;
+        module.define_data(id, &table).map_err(e)?;
+        out.linked = Some((id, linked.len()));
+    }
+    if let Some(cb) = &ids.cb
+        && !cb.values.is_empty()
+    {
+        let mut table = cranelift_module::DataDescription::new();
+        table.define(cb.values.iter().flat_map(|&(pc, aux)| [u64::from(pc), u64::from(aux), 0]).flat_map(u64::to_le_bytes).collect::<Vec<u8>>().into_boxed_slice());
+        table.set_align(8);
+        for (i, key) in cb.values.iter().enumerate() {
+            let f = module.declare_func_in_data(cb.thunks[key], &mut table);
+            table.write_function_addr((24 * i + 16) as u32, f);
+        }
+        let id = module.declare_data("coil_rt_thunks", Linkage::Local, false, false).map_err(e)?;
+        module.define_data(id, &table).map_err(e)?;
+        out.thunks = Some((id, cb.values.len()));
+    }
+    Ok(out)
 }
 
 /// The program's `strings` as objects in the object's data
@@ -856,6 +987,8 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     let cycles = coil.cycles.map(|f| module.declare_func_in_func(f, &mut ctx.func));
     let [thread_main, thread_free, thread_exit] = coil.threads.map(|f| f.map(|f| module.declare_func_in_func(f, &mut ctx.func)));
     let constants = coil.constants.map(|(d, n)| (module.declare_data_in_func(d, &mut ctx.func), n));
+    let structs = coil.ffi.structs.map(|d| module.declare_data_in_func(d, &mut ctx.func));
+    let [linked, thunks] = [coil.ffi.linked, coil.ffi.thunks].map(|t| t.map(|(d, n)| (module.declare_data_in_func(d, &mut ctx.func), n)));
     let entries = (module.declare_data_in_func(coil.entries.0, &mut ctx.func), coil.entries.1);
     let blocks = [(rt_data, std::mem::offset_of!(NativeCtx, rt)), (heap_data, std::mem::offset_of!(NativeCtx, heap)), (counts_data, std::mem::offset_of!(NativeCtx, alloc_counts)), (bumps_data, std::mem::offset_of!(NativeCtx, alloc_bumps))]
         .map(|(d, at)| (module.declare_data_in_func(d, &mut ctx.func), at));
@@ -922,11 +1055,16 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
                 b.ins().store(t, code, rt, at);
             }
         }
-        if let Some((pool, len)) = constants {
-            let at = b.ins().symbol_value(types::I64, pool);
-            b.ins().store(t, at, rt, COIL_RT_TASK_MAIN + 32);
+        if let Some(structs) = structs {
+            let at = b.ins().symbol_value(types::I64, structs);
+            b.ins().store(t, at, rt, COIL_RT_STRUCTS);
+        }
+        for (table, off) in [(constants, COIL_RT_TASK_MAIN + 32), (linked, COIL_RT_LINKED), (thunks, COIL_RT_THUNKS)] {
+            let Some((table, len)) = table else { continue };
+            let at = b.ins().symbol_value(types::I64, table);
+            b.ins().store(t, at, rt, off);
             let n = b.ins().iconst(types::I64, len as i64);
-            b.ins().store(t, n, rt, COIL_RT_TASK_MAIN + 40);
+            b.ins().store(t, n, rt, off + 8);
         }
     }
     if let Some(init) = init {
@@ -1076,7 +1214,7 @@ fn rt_builtin(symbol: &str) -> bool {
 const COIL_RT_CLASSES: usize = 2304;
 const COIL_RT_MAX_CLASSES: usize = 64;
 /// The bytes of the runtime's state past its size classes (`RT_GEN` on).
-const COIL_RT_TAIL: usize = 640;
+const COIL_RT_TAIL: usize = 704;
 /// Where the runtime's state keeps `coil_rt::task_main`'s address
 /// (`RT_TASK_MAIN`).
 const COIL_RT_TASK_MAIN: i32 = 2632;
@@ -1095,6 +1233,11 @@ const COIL_RT_CYCLES: i32 = 3112;
 /// Where the state keeps the strategy's settings (`RT_CAPACITY`,
 /// `RT_GC_LEAST`, `RT_GROWTH`, `RT_MAX_DEPTH`).
 const COIL_RT_OPTIONS: usize = 3136;
+/// Where it keeps the tables its calls of C functions read ([`CoilFfi`];
+/// `RT_STRUCTS`, `RT_LINKED`, `RT_THUNKS`).
+const COIL_RT_STRUCTS: i32 = 3208;
+const COIL_RT_LINKED: i32 = 3216;
+const COIL_RT_THUNKS: i32 = 3248;
 const COIL_RT_DEEP_STACK: i64 = 256 << 20;
 const COIL_RT_STACK_ROOM: i64 = 128 << 10;
 
@@ -1585,7 +1728,7 @@ fn jit_once(
     };
     let mut export_ids = Vec::new();
     if !exports.is_empty() {
-        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, memory_options: Default::default(), report_debug: None, strings: Vec::new(), constants: Vec::new() };
+        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, memory_options: Default::default(), report_debug: None, strings: Vec::new(), constants: Vec::new(), structs: Vec::new() };
         define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
@@ -4478,6 +4621,9 @@ struct CbIds {
     /// A C-convention thunk per callback: the coil function's body id and
     /// the callback signature ([`machine::native::coil_native_callback`]).
     thunks: HashMap<(u32, u32), FuncId>,
+    /// Those of the functions an executable on the runtime written in Coil
+    /// may be passed as a value, which `coil_native_cb_fn` finds there.
+    values: Vec<(u32, u32)>,
     enter: FuncId,
     leave: FuncId,
     callback: FuncId,
@@ -5427,6 +5573,7 @@ fn declare_callbacks(module: &mut impl Module, bodies: &[NativeBody], plan: &Pla
     let abi = CAbi::of(module.isa());
     let mut shapes = HashSet::default();
     let mut callbacks = HashSet::default();
+    let mut by_value = HashSet::default();
     for &i in &plan.compile {
         let f = &bodies[i].mir;
         let pcs = code_ptr_pcs(f, plan);
@@ -5435,13 +5582,24 @@ fn declare_callbacks(module: &mut impl Module, bodies: &[NativeBody], plan: &Pla
             let Some(call) = direct_extern(sig, abi) else { continue };
             shapes.insert(c_shape(&call, sig.params.len()));
             for (k, p) in call.params.iter().enumerate() {
-                if let CArg::Callback(aux) = *p
-                    && let Some(key) = thunk_key(aux, args.get(3 + k).and_then(|a| pcs.get(a)).copied())
-                {
-                    callbacks.insert(key);
+                let CArg::Callback(aux) = *p else { continue };
+                match thunk_key(aux, args.get(3 + k).and_then(|a| pcs.get(a)).copied()) {
+                    Some(key) => _ = callbacks.insert(key),
+                    None => _ = by_value.insert(aux),
                 }
             }
         }
+    }
+    let mut values = Vec::new();
+    if !plan.rt_funcs.is_empty() && !by_value.is_empty() {
+        let taken = value_functions(bodies, plan);
+        for &aux in &by_value {
+            // A function of no parameter takes the unit word.
+            let Some(arity) = callback_c_types(aux).map(|(ps, _)| ps.len().max(1)) else { continue };
+            values.extend(taken.iter().filter(|(_, n)| *n == arity).map(|&(pc, _)| (pc, aux)));
+        }
+        values.sort_unstable();
+        callbacks.extend(&values);
     }
     let mut shapes: Vec<CShape> = shapes.into_iter().collect();
     shapes.sort_by_key(|(p, r)| (p.iter().map(|t| t.to_string()).collect::<Vec<_>>(), r.iter().map(|t| t.to_string()).collect::<Vec<_>>()));
@@ -5467,10 +5625,27 @@ fn declare_callbacks(module: &mut impl Module, bodies: &[NativeBody], plan: &Pla
     Ok(CbIds {
         calls,
         thunks,
+        values,
         enter: module.declare_function("coil_native_cb_enter", Linkage::Import, &s1).map_err(e)?,
         leave: module.declare_function("coil_native_cb_leave", Linkage::Import, &s2).map_err(e)?,
         callback: module.declare_function("coil_native_callback", Linkage::Import, &s4).map_err(e)?,
     })
+}
+
+/// The functions the program uses as values without anything captured: each
+/// one's body id and parameter count.
+fn value_functions(bodies: &[NativeBody], plan: &Plan) -> HashSet<(u32, usize)> {
+    let count: HashMap<u32, usize> = plan.compile.iter().filter_map(|&i| Some((plan.pcs.get(&bodies[i].entry?).copied()?, bodies[i].mir.params.len()))).collect();
+    plan.compile
+        .iter()
+        .flat_map(|&i| bodies[i].mir.blocks.iter().flat_map(|b| &b.insts))
+        .filter_map(|i| match i {
+            MirInst::CodePtr { target, .. }
+            | MirInst::Alloc { kind: MirAllocKind::Fn { target, .. } | MirAllocKind::PolyFn { target }, .. } => plan.pcs.get(target).copied(),
+            _ => None,
+        })
+        .filter_map(|pc| Some((pc, *count.get(&pc)?)))
+        .collect()
 }
 
 /// A [`CbIds::calls`] trampoline's signature: the context, the C
@@ -5688,7 +5863,9 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let mut funcs = Vec::with_capacity(plan.rt_funcs.len());
     for (k, f) in plan.rt_funcs.iter().enumerate() {
-        let (name, sig) = match f.symbol {
+        // Native code that makes no call back names no callback entry.
+        let named = |symbol: &&str| ids.cb.is_some() || !common::RUNTIME_CALLBACK_ENTRIES.iter().any(|(s, _)| s == symbol);
+        let (name, sig) = match f.symbol.filter(named) {
             Some(symbol) => {
                 let Some(cranelift_module::FuncOrDataId::Func(id)) = module.get_name(symbol) else {
                     return Err(format!("runtime entry `{symbol}` is not one native code calls"));
@@ -5879,6 +6056,20 @@ fn define_fibers<M: Module>(module: &mut M) -> Result<(), String> {
         sig.params.extend((0..params).map(|_| AbiParam::new(types::I64)));
         let id = module.declare_function(name, Linkage::Local, &sig).map_err(e)?;
         module.define_function_bytes(id, 16, bytes, &[]).map_err(e)?;
+    }
+    // Variadic calls on x86-64 System V (`machine::native::coil_native_va_call`
+    // and its kin): the C function's address from `r9`, `xmm7` or `r15` to
+    // `r11`, eight vector registers in use (`mov al, 8`), `jmp r11`.
+    if matches!(module.isa().triple().architecture, target_lexicon::Architecture::X86_64) {
+        for (name, bytes) in [
+            ("coil_native_va_call", &[0x4d, 0x89, 0xcb, 0xb0, 0x08, 0x41, 0xff, 0xe3][..]),
+            ("coil_native_va_call_f", &[0x66, 0x49, 0x0f, 0x7e, 0xfb, 0xb0, 0x08, 0x41, 0xff, 0xe3]),
+            ("coil_native_va_call_p", &[0x4d, 0x89, 0xfb, 0xb0, 0x08, 0x41, 0xff, 0xe3]),
+        ] {
+            let sig = module.make_signature();
+            let id = module.declare_function(name, Linkage::Local, &sig).map_err(e)?;
+            module.define_function_bytes(id, 16, bytes, &[]).map_err(e)?;
+        }
     }
     Ok(())
 }

@@ -36,6 +36,7 @@ extern "c" {
     fn coil_rt_fiber_start(int rec, int top, int code, int ctx, int words);
     fn coil_rt_fiber_switch(int slot, int sp);
     fn abort();
+    fn strcmp(int a, int b) -> int;
     fn coil_rt_call2(int f, int a, int b) -> int;
     fn __errno_location() -> int;
     fn clock_gettime(int clock, int ts) -> int;
@@ -87,6 +88,11 @@ extern "c" {
     fn kill(int pid, int sig) -> int;
     fn pthread_sigmask(int how, int set, int old) -> int;
     fn pthread_attr_setstacksize(int attr, int n) -> int;
+    fn pthread_getattr_np(int thread, int attr) -> int;
+    fn pthread_attr_getstack(int attr, int at, int n) -> int;
+    fn pthread_key_create(int key, int drop) -> int;
+    fn pthread_getspecific(int key) -> int;
+    fn pthread_setspecific(int key, int value) -> int;
     fn waitpid(int pid, int status, int flags) -> int;
     fn waitid(int which, int id, int info, int flags) -> int;
     fn socket(int family, int kind, int protocol) -> int;
@@ -447,7 +453,7 @@ const DEEP_STACK_BYTES = 268435456;
 const GEN_GUARD = 65536;
 
 // The state's size, and the sites its trace keeps.
-const RT_BYTES = 3200;
+const RT_BYTES = 3264;
 
 // The stack limit the running stack would have were nothing stopped
 // (`limit_set`; 0: no call runs here), whether a `signal` stop took the
@@ -457,6 +463,29 @@ const RT_REAL = 3168;
 const RT_STOPPED = 3176;
 
 const RT_NEXT_CTX = 3184;
+
+// Calls of C functions: the copies the running one made (`FC_*`), whether
+// a callback of it panicked, the tables of C struct layouts and
+// of the linked functions with that one's length, a word that stays 0,
+// whether C started this thread (1; 2 while it runs Coil), and the C
+// function pointers made with the executable with their count.
+const RT_FFI = 3192;
+
+const RT_CB_PANIC = 3200;
+
+const RT_STRUCTS = 3208;
+
+const RT_LINKED = 3216;
+
+const RT_NLINKED = 3224;
+
+const RT_ZERO = 3232;
+
+const RT_FOREIGN = 3240;
+
+const RT_THUNKS = 3248;
+
+const RT_NTHUNKS = 3256;
 
 // The block every thread and signal handler shares (`coil_rt_global`): a
 // spin lock, whether the terminal was resized, what was installed
@@ -493,6 +522,15 @@ const G_CHILDREN = 88;
 const G_IDS = 96;
 
 const G_ARMED = 104;
+
+// The handle of the thread's context for callbacks, plus 1 (0: no call that
+// can call back was made yet); the context that made it and a copy of its
+// statics then, which another thread's start from.
+const G_CB_KEY = 112;
+
+const G_CB_CTX = 120;
+
+const G_CB_STATICS = 128;
 
 const G_TTYS = 256;
 
@@ -8123,6 +8161,9 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     }
     if id == 231 {
         return coil_rt_widen32(a0 & 4294967295);
+    }
+    if id == 160 {
+        return ffi_read(ctx, how, a0, a1, a2);
     }
     // `ffi_take_c_string(p, release)`: the C string `p` copied, then freed.
     if id == 232 {
@@ -17845,4 +17886,1302 @@ fn host_net(int ctx, int id, int how, int args, int n) -> int {
         return udp_recv(ctx, how, a0, a1);
     }
     return udp_port(ctx, how, a0);
+}
+
+// ---------------------------------------------------------------------
+// The C FFI (`coil_native_ffi_*`): what native code's direct calls of
+// `extern` functions leave to the runtime. The pointers a call passes are
+// lent in place or copies, which `ffi_done` writes back after the call.
+
+// A copy one call made (`RT_FFI` lists them, the last one first): the
+// next, how it goes back, the object it came from, its elements, their
+// C size, the C buffer, the bytes C was given and a struct's id or an
+// integer's tag.
+const FC_NEXT = 0;
+
+const FC_HOW = 8;
+
+const FC_ADDR = 16;
+
+const FC_LEN = 24;
+
+const FC_SIZE = 32;
+
+const FC_BUF = 40;
+
+const FC_WAS = 48;
+
+const FC_ID = 56;
+
+const FC_BYTES = 64;
+
+// How a copy goes back: not at all, as words, as bytes, as singles, as
+// sized integers, as new records, or into the fields of the one record.
+const FB_NONE = 0;
+
+const FB_WORDS = 1;
+
+const FB_BYTES = 2;
+
+const FB_SINGLES = 3;
+
+const FB_INTS = 4;
+
+const FB_STRUCTS = 5;
+
+const FB_RECORD = 6;
+
+// How native code asks for an argument (`machine::native::FFI_ARG_*`).
+const FA_CSTR = 0;
+
+const FA_CONST_BYTES = 1;
+
+const FA_BYTES = 2;
+
+const FA_FLOATS32 = 4;
+
+const FA_STRUCTS = 5;
+
+const FA_INTS = 6;
+
+const FA_STRINGS = 7;
+
+const FA_SHARED = 256;
+
+const FA_CONST = 512;
+
+const FA_ONE = 1024;
+
+// The type tags of a struct's fields (`common::ffi::tag`).
+const FT_INT = 0;
+
+const FT_FLOAT = 1;
+
+const FT_STRING = 2;
+
+const FT_BOOL = 4;
+
+const FT_INT8 = 5;
+
+const FT_INT16 = 6;
+
+const FT_INT32 = 7;
+
+const FT_UINT8 = 8;
+
+const FT_UINT16 = 9;
+
+const FT_UINT32 = 10;
+
+const FT_UINT64 = 11;
+
+const FT_PTR = 12;
+
+const FT_CALLBACK = 13;
+
+const FT_STRUCT = 14;
+
+const FT_CONST_BYTES = 16;
+
+const FT_FLOAT32 = 17;
+
+const FT_ARRAY = 18;
+
+const FT_FLOATS32 = 20;
+
+const FT_STRUCT_REF = 22;
+
+const FT_CONST_STRUCTS = 24;
+
+const FT_INTS = 25;
+
+const FT_STRINGS = 26;
+
+// A struct's layout (`coil_rt_structs`, by id): its C size and its count of
+// fields, then for each its tag, the tag's aux, its offset and the slot of
+// a record it is.
+const FL_FIELDS = 16;
+
+const FL_BYTES = 32;
+
+// The type of a record made of a C struct (`common::FFI_STRUCT_TYPE_ID`).
+const FFI_STRUCT_TYPE = 65531;
+
+// Room for `n` zeroed bytes, never none.
+#[no_alloc]
+fn ffi_room(int n) -> int {
+    let p = calloc(wrapping_add(n, 8), 1);
+    if p == 0 {
+        out_of_memory();
+    }
+    return p;
+}
+
+// Keep buffer `buf` of `len` elements of `size` bytes until the call is
+// done, to go back into `addr` as `how` says.
+#[no_alloc]
+fn ffi_keep(int ctx, int how, int addr, int len, int size, int buf, int id) -> int {
+    let c = ffi_room(FC_BYTES);
+    let list = wrapping_add(state(ctx), RT_FFI);
+    store64(c, load64(list));
+    store64(wrapping_add(c, FC_HOW), how);
+    store64(wrapping_add(c, FC_ADDR), addr);
+    store64(wrapping_add(c, FC_LEN), len);
+    store64(wrapping_add(c, FC_SIZE), size);
+    store64(wrapping_add(c, FC_BUF), buf);
+    store64(wrapping_add(c, FC_ID), id);
+    if how >= FB_INTS {
+        let n = wrapping_mul(len, size);
+        let was = ffi_room(n);
+        memcpy(was, buf, n);
+        store64(wrapping_add(c, FC_WAS), was);
+    }
+    store64(list, c);
+    return buf;
+}
+
+// Free the copies on the list `c`.
+#[no_alloc]
+fn ffi_free(int c) -> int {
+    while c != 0 {
+        let next = load64(c);
+        free(load64(wrapping_add(c, FC_BUF)));
+        free(load64(wrapping_add(c, FC_WAS)));
+        free(c);
+        c = next;
+    }
+    return 0;
+}
+
+// An argument that cannot be passed: drop the call's copies and panic with
+// the runtime's text `m`.
+#[no_alloc]
+fn ffi_fail(int ctx, int m) -> int {
+    let list = wrapping_add(state(ctx), RT_FFI);
+    let c = load64(list);
+    store64(list, 0);
+    let _ = ffi_free(c);
+    return fail_msg(ctx, m);
+}
+
+// The object `w` names, a string of the program's own text too.
+#[no_alloc]
+fn ffi_object(int ctx, int w) -> int {
+    if is_string(ctx, w) != 0 {
+        return w;
+    }
+    return object_of(ctx, w);
+}
+
+// The string `word` with a NUL after it (empty for anything else), or 0
+// when it holds one itself.
+#[no_alloc]
+fn ffi_text(int ctx, int word) -> int {
+    let o = ffi_object(ctx, word);
+    if o == 0 || load8(o) != KIND_STRING {
+        return ffi_keep(ctx, FB_NONE, 0, 0, 1, ffi_room(0), 0);
+    }
+    let n = string_len(o);
+    let p = ffi_room(n);
+    memcpy(p, string_bytes(o), n);
+    if c_len(p) != n {
+        free(p);
+        return 0;
+    }
+    return ffi_keep(ctx, FB_NONE, 0, n, 1, p, 0);
+}
+
+// The elements an argument's words come from: an array's or a tuple's
+// count, or -1 for anything else.
+#[no_alloc]
+fn ffi_len(int o) -> int {
+    if o == 0 {
+        return -1;
+    }
+    if arr_tag(o) >= 0 {
+        return len(o);
+    }
+    if is_tuple(o) {
+        return store_len(o);
+    }
+    return -1;
+}
+
+// Element `i` of such an array or tuple.
+#[no_alloc]
+fn ffi_element(int o, int i) -> int {
+    if load8(o) == KIND_ARRAY {
+        return array_get(o, i);
+    }
+    return load64(wrapping_add(store_at(o), wrapping_mul(i, 8)));
+}
+
+// The `n` low bytes of `v` at `at`.
+#[no_alloc]
+fn ffi_put(int at, int n, int v) -> int {
+    if n == 8 {
+        store64(at, v);
+    } else if n == 4 {
+        store32(at, v);
+    } else {
+        store8(at, v);
+        if n == 2 {
+            store8(wrapping_add(at, 1), v >> 8);
+        }
+    }
+    return 0;
+}
+
+// A sized integer's C size, by its tag.
+#[no_alloc]
+fn ffi_int_size(int tag) -> int {
+    if tag == FT_INT8 || tag == FT_UINT8 || tag == FT_BOOL {
+        return 1;
+    }
+    if tag == FT_INT16 || tag == FT_UINT16 {
+        return 2;
+    }
+    if tag == FT_INT32 || tag == FT_UINT32 || tag == FT_FLOAT32 {
+        return 4;
+    }
+    return 8;
+}
+
+// The number, bool or address of tag `tag` at `at`, as a word.
+#[no_alloc]
+fn ffi_take(int tag, int at) -> int {
+    if tag == FT_BOOL {
+        if load8(at) != 0 {
+            return 1;
+        }
+        return 0;
+    }
+    if tag == FT_FLOAT32 {
+        return coil_rt_widen32(load32(at));
+    }
+    let n = ffi_int_size(tag);
+    if n == 8 {
+        return load64(at);
+    }
+    let v = load8(at);
+    if n == 4 {
+        v = load32(at);
+    } else if n == 2 {
+        v = v | (load8(wrapping_add(at, 1)) << 8);
+    }
+    if tag == FT_INT8 || tag == FT_INT16 || tag == FT_INT32 {
+        let up = wrapping_sub(64, wrapping_mul(n, 8));
+        return (v << up) >> up;
+    }
+    return v;
+}
+
+// A byte view of `word`: a string or a packed array in place when it may
+// be `lend`, else a copy, which goes back when `writable`. 0 for anything
+// else.
+#[no_alloc]
+fn ffi_bytes(int ctx, int word, int writable, int lend) -> int {
+    let nothing = wrapping_add(state(ctx), RT_ZERO);
+    if word == 0 && writable == 0 {
+        return nothing;
+    }
+    let o = ffi_object(ctx, word);
+    if o != 0 && load8(o) == KIND_STRING && writable == 0 {
+        if string_len(o) == 0 {
+            return nothing;
+        }
+        return string_bytes(o);
+    }
+    let n = ffi_len(o);
+    if n < 0 {
+        return 0;
+    }
+    let how = FB_NONE;
+    if load8(o) == KIND_ARRAY {
+        if lend != 0 && n > 0 && arr_tag(o) == LAYOUT_ARRAY_BYTES_TAG {
+            return load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT));
+        }
+        if writable != 0 {
+            how = FB_BYTES;
+        }
+    }
+    let p = ffi_room(n);
+    if arr_tag(o) == LAYOUT_ARRAY_BYTES_TAG {
+        memcpy(p, load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT)), n);
+    } else {
+        let i = 0;
+        while i < n {
+            store8(wrapping_add(p, i), ffi_element(o, i));
+            i = wrapping_add(i, 1);
+        }
+    }
+    return ffi_keep(ctx, how, o, n, 1, p, 0);
+}
+
+// A `Vec<float32>` as `float *`, in place or a copy as `ffi_bytes`.
+#[no_alloc]
+fn ffi_singles(int ctx, int word, int lend) -> int {
+    let o = ffi_object(ctx, word);
+    let n = ffi_len(o);
+    if n < 0 {
+        return 0;
+    }
+    let how = FB_NONE;
+    if load8(o) == KIND_ARRAY {
+        if lend != 0 && n > 0 && arr_tag(o) == LAYOUT_ARRAY_SINGLES_TAG {
+            return load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT));
+        }
+        how = FB_SINGLES;
+    }
+    let p = ffi_room(wrapping_mul(n, 4));
+    let i = 0;
+    while i < n {
+        store32(wrapping_add(p, wrapping_mul(i, 4)), coil_rt_narrow32(ffi_element(o, i)));
+        i = wrapping_add(i, 1);
+    }
+    return ffi_keep(ctx, how, o, n, 4, p, 0);
+}
+
+// A `ptr` argument: an array of numbers in place, one that may hold more
+// or a tuple as a copy of its words, anything else as the address it is.
+#[no_alloc]
+fn ffi_words(int ctx, int word, int lend) -> int {
+    let o = ffi_object(ctx, word);
+    let n = ffi_len(o);
+    if n <= 0 {
+        return word;
+    }
+    let how = FB_NONE;
+    if load8(o) == KIND_ARRAY {
+        if lend != 0 &&
+           arr_tag(o) == LAYOUT_ARRAY_WORDS_TAG &&
+           (load8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT)) == 0 ||
+            load8(wrapping_add(o, LAYOUT_ARRAY_ELEM_KIND_AT)) == WORD_SCALAR) {
+            return load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT));
+        }
+        how = FB_WORDS;
+    }
+    let p = ffi_room(wrapping_mul(n, 8));
+    let i = 0;
+    while i < n {
+        store64(wrapping_add(p, wrapping_mul(i, 8)), ffi_element(o, i));
+        i = wrapping_add(i, 1);
+    }
+    return ffi_keep(ctx, how, o, n, 8, p, 0);
+}
+
+// A `Vec` of the sized integer `tag` as a packed C array, which goes back
+// unless `fixed`.
+#[no_alloc]
+fn ffi_ints(int ctx, int word, int tag, bool fixed) -> int {
+    let o = ffi_object(ctx, word);
+    if arr_tag(o) < 0 {
+        return 0;
+    }
+    let n = len(o);
+    let size = ffi_int_size(tag);
+    let p = ffi_room(wrapping_mul(n, size));
+    let i = 0;
+    while i < n {
+        let _ = ffi_put(wrapping_add(p, wrapping_mul(i, size)), size, array_get(o, i));
+        i = wrapping_add(i, 1);
+    }
+    let how = FB_INTS;
+    if fixed {
+        how = FB_NONE;
+    }
+    return ffi_keep(ctx, how, o, n, size, p, tag);
+}
+
+// A `Vec<string>` as `const char *const *`: 0 when it is none, -1 when a
+// string holds a NUL.
+#[no_alloc]
+fn ffi_strings(int ctx, int word) -> int {
+    let o = ffi_object(ctx, word);
+    if arr_tag(o) < 0 {
+        return 0;
+    }
+    let n = len(o);
+    let p = ffi_keep(ctx, FB_NONE, 0, n, 8, ffi_room(wrapping_mul(n, 8)), 0);
+    let i = 0;
+    while i < n {
+        let text = ffi_text(ctx, array_get(o, i));
+        if text == 0 {
+            return -1;
+        }
+        store64(wrapping_add(p, wrapping_mul(i, 8)), text);
+        i = wrapping_add(i, 1);
+    }
+    return p;
+}
+
+// The layout of struct `id`.
+#[no_alloc]
+fn ffi_layout(int ctx, int id) -> int {
+    let table = load64(wrapping_add(home(state(ctx)), RT_STRUCTS));
+    return load64(wrapping_add(table, wrapping_mul(id, 8)));
+}
+
+// The C size of a field of tag `tag` and aux `aux`.
+#[no_alloc]
+fn ffi_size(int ctx, int tag, int aux) -> int {
+    if tag == FT_STRUCT {
+        return load64(ffi_layout(ctx, aux));
+    }
+    return ffi_int_size(tag);
+}
+
+// The record `word` as struct `id`'s C bytes at `to`; what its `string` and
+// lending fields point at lives until the call is done. 0 when it is no
+// such record.
+#[no_alloc]
+fn ffi_pack(int ctx, int id, int word, int to) -> int {
+    let o = ffi_object(ctx, word);
+    if o == 0 || load8(o) != KIND_INSTANCE {
+        return 0;
+    }
+    let at = ffi_layout(ctx, id);
+    let left = load64(wrapping_add(at, 8));
+    at = wrapping_add(at, FL_FIELDS);
+    while left > 0 {
+        let slot = load64(wrapping_add(at, 24));
+        if slot >= store_len(o) {
+            return 0;
+        }
+        let v = load64(wrapping_add(store_at(o), wrapping_mul(slot, 8)));
+        let there = wrapping_add(to, load64(wrapping_add(at, 16)));
+        if ffi_pack_field(ctx, load64(at), load64(wrapping_add(at, 8)), v, there) == 0 {
+            return 0;
+        }
+        at = wrapping_add(at, FL_BYTES);
+        left = wrapping_sub(left, 1);
+    }
+    return 1;
+}
+
+// The `n` records of array `o` (the record `o` itself with `one`) as a
+// packed C array the call keeps, to go back as `how` says; 0 when one is no
+// such record, its index then in `RT_PAIR`.
+#[no_alloc]
+fn ffi_records(int ctx, int id, int o, int n, bool one, int how) -> int {
+    let size = load64(ffi_layout(ctx, id));
+    let p = ffi_room(wrapping_mul(n, size));
+    let i = 0;
+    while i < n {
+        let r = o;
+        if !one {
+            r = array_get(o, i);
+        }
+        if ffi_pack(ctx, id, r, wrapping_add(p, wrapping_mul(i, size))) == 0 {
+            free(p);
+            store64(wrapping_add(state(ctx), RT_PAIR), i);
+            return 0;
+        }
+        i = wrapping_add(i, 1);
+    }
+    return ffi_keep(ctx, how, o, n, size, p, id);
+}
+
+// One field's value `v` as its C bytes at `to`; 0 when it has none.
+#[no_alloc]
+fn ffi_pack_field(int ctx, int tag, int aux, int v, int to) -> int {
+    if tag == FT_STRUCT {
+        return ffi_pack(ctx, aux, v, to);
+    }
+    if tag == FT_FLOAT32 {
+        store32(to, coil_rt_narrow32(v));
+        return 1;
+    }
+    if tag == FT_BOOL {
+        store8(to, v & 1);
+        return 1;
+    }
+    if tag == FT_ARRAY {
+        let o = ffi_object(ctx, v);
+        let n = aux >> 5;
+        if arr_tag(o) < 0 || len(o) != n {
+            return 0;
+        }
+        let elem = aux & 31;
+        let size = ffi_int_size(elem);
+        let i = 0;
+        while i < n {
+            let there = wrapping_add(to, wrapping_mul(i, size));
+            let _ = ffi_pack_field(ctx, elem, 0, array_get(o, i), there);
+            i = wrapping_add(i, 1);
+        }
+        return 1;
+    }
+    let p = v;
+    if tag == FT_STRING {
+        p = ffi_text(ctx, v);
+        if p == 0 {
+            return 0;
+        }
+    } else if tag == FT_STRUCT_REF {
+        p = ffi_records(ctx, aux, ffi_object(ctx, v), 1, true, FB_NONE);
+        if p == 0 {
+            return 0;
+        }
+    } else if tag >= FT_CONST_BYTES && tag != FT_FLOAT32 {
+        // The others lend a `Vec`, an empty one as `NULL`.
+        let o = ffi_object(ctx, v);
+        if v == 0 || (arr_tag(o) >= 0 && len(o) == 0) {
+            p = 0;
+        } else {
+            if tag == FT_CONST_BYTES {
+                p = ffi_bytes(ctx, v, 0, 0);
+            } else if tag == FT_FLOATS32 {
+                p = ffi_singles(ctx, v, 0);
+            } else if tag == FT_INTS {
+                p = ffi_ints(ctx, v, aux & 31, true);
+            } else if tag == FT_STRINGS {
+                p = ffi_strings(ctx, v);
+            } else if arr_tag(o) >= 0 {
+                p = ffi_records(ctx, aux, o, len(o), false, FB_NONE);
+            } else {
+                p = 0;
+            }
+            if p == 0 || p == -1 {
+                return 0;
+            }
+        }
+    }
+    let _ = ffi_put(to, ffi_int_size(tag), p);
+    return 1;
+}
+
+// Whether a record can be made of struct `id`'s C bytes: a field that lent
+// C data names no Coil value.
+#[no_alloc]
+fn ffi_readable(int ctx, int id) -> bool {
+    let at = ffi_layout(ctx, id);
+    let left = load64(wrapping_add(at, 8));
+    at = wrapping_add(at, FL_FIELDS);
+    while left > 0 {
+        let tag = load64(at);
+        if tag == FT_STRUCT {
+            if !ffi_readable(ctx, load64(wrapping_add(at, 8))) {
+                return false;
+            }
+        } else if tag >= FT_CONST_BYTES && tag != FT_FLOAT32 && tag != FT_ARRAY {
+            return false;
+        }
+        at = wrapping_add(at, FL_BYTES);
+        left = wrapping_sub(left, 1);
+    }
+    return true;
+}
+
+// The word kind of a field of tag `tag`.
+#[no_alloc]
+fn ffi_kind(int tag) -> int {
+    if tag == FT_STRING || tag == FT_STRUCT || tag >= FT_CONST_BYTES && tag != FT_FLOAT32 {
+        return WORD_POINTER;
+    }
+    return WORD_SCALAR;
+}
+
+// A new value of the field of tag `tag` and aux `aux` from its C bytes at
+// `at`.
+#[no_alloc]
+fn ffi_value(int ctx, int tag, int aux, int at) -> int {
+    if tag == FT_STRUCT {
+        return ffi_record(ctx, aux, at);
+    }
+    if tag == FT_STRING {
+        let c = load64(at);
+        if c == 0 {
+            c = wrapping_add(state(ctx), RT_ZERO);
+        }
+        return c_string(ctx, c);
+    }
+    if tag != FT_ARRAY {
+        return ffi_take(tag, at);
+    }
+    let elem = aux & 31;
+    let n = aux >> 5;
+    let size = ffi_int_size(elem);
+    let words = ffi_room(wrapping_mul(n, 8));
+    let i = 0;
+    while i < n {
+        store64(
+            wrapping_add(words, wrapping_mul(i, 8)),
+            ffi_take(elem, wrapping_add(at, wrapping_mul(i, size))),
+        );
+        i = wrapping_add(i, 1);
+    }
+    let o = new_array(ctx, words, n, WORD_SCALAR);
+    free(words);
+    return o;
+}
+
+// A new record of struct `id`'s C bytes at `buf`.
+#[no_alloc]
+fn ffi_record(int ctx, int id, int buf) -> int {
+    let at = ffi_layout(ctx, id);
+    let n = load64(wrapping_add(at, 8));
+    at = wrapping_add(at, FL_FIELDS);
+    let kinds = 0;
+    let i = 0;
+    while i < n {
+        let f = wrapping_add(at, wrapping_mul(i, FL_BYTES));
+        let slot = load64(wrapping_add(f, 24));
+        if slot < 16 {
+            kinds = kinds | (ffi_kind(load64(f)) << wrapping_mul(slot, 2));
+        }
+        i = wrapping_add(i, 1);
+    }
+    let o = alloc(ctx, ALLOC_OBJECT, 0, n, FFI_STRUCT_TYPE | (kinds << 32));
+    // Its owner while the fields are made.
+    rc(ctx, o, 0);
+    i = 0;
+    while i < n {
+        let f = wrapping_add(at, wrapping_mul(i, FL_BYTES));
+        let v = ffi_value(
+            ctx,
+            load64(f),
+            load64(wrapping_add(f, 8)),
+            wrapping_add(buf, load64(wrapping_add(f, 16))),
+        );
+        put_slot(ctx, o, load64(wrapping_add(f, 24)), v);
+        i = wrapping_add(i, 1);
+    }
+    store32(wrapping_add(o, LAYOUT_HEADER_COUNT), 0);
+    return o;
+}
+
+// What C wrote to struct `id`'s bytes at `buf` (`was` before) into the
+// fields of the record `word`: a nested record is filled in place, a C
+// array field gets a new array, and one that lent data keeps it.
+#[no_alloc]
+fn ffi_fill(int ctx, int id, int word, int buf, int was) -> int {
+    let o = ffi_object(ctx, word);
+    if o == 0 || load8(o) != KIND_INSTANCE {
+        return 0;
+    }
+    let at = ffi_layout(ctx, id);
+    let left = load64(wrapping_add(at, 8));
+    at = wrapping_add(at, FL_FIELDS);
+    while left > 0 {
+        let tag = load64(at);
+        let aux = load64(wrapping_add(at, 8));
+        let off = load64(wrapping_add(at, 16));
+        let slot = load64(wrapping_add(at, 24));
+        let from = wrapping_add(buf, off);
+        if slot >= store_len(o) {
+            return 0;
+        }
+        if tag == FT_STRUCT {
+            let inner = load64(wrapping_add(store_at(o), wrapping_mul(slot, 8)));
+            let _ = ffi_fill(ctx, aux, inner, from, wrapping_add(was, off));
+        } else if tag == FT_STRING && load64(from) == load64(wrapping_add(was, off)) {} else if tag < FT_CONST_BYTES ||
+                                                                                                tag == FT_FLOAT32 ||
+                                                                                                tag == FT_ARRAY {
+            // The string C was lent.
+
+            put_slot(ctx, o, slot, ffi_value(ctx, tag, aux, from));
+        }
+        at = wrapping_add(at, FL_BYTES);
+        left = wrapping_sub(left, 1);
+    }
+    return 1;
+}
+
+// Write copy `c` back into the object it came from.
+#[no_alloc]
+fn ffi_back(int ctx, int c) -> int {
+    let how = load64(wrapping_add(c, FC_HOW));
+    if how == FB_NONE {
+        return 0;
+    }
+    let o = ffi_object(ctx, load64(wrapping_add(c, FC_ADDR)));
+    let n = load64(wrapping_add(c, FC_LEN));
+    let size = load64(wrapping_add(c, FC_SIZE));
+    let buf = load64(wrapping_add(c, FC_BUF));
+    let was = load64(wrapping_add(c, FC_WAS));
+    let id = load64(wrapping_add(c, FC_ID));
+    if o == 0 || (was != 0 && memcmp(buf, was, wrapping_mul(n, size)) & 4294967295 == 0) {
+        return 0;
+    }
+    if how == FB_RECORD {
+        return ffi_fill(ctx, id, o, buf, was);
+    }
+    if arr_tag(o) < 0 || (how == FB_STRUCTS && !ffi_readable(ctx, id)) {
+        return 0;
+    }
+    if len(o) < n {
+        // A callback changed it.
+        n = len(o);
+    }
+    if how == FB_BYTES && arr_tag(o) == LAYOUT_ARRAY_BYTES_TAG {
+        memcpy(load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT)), buf, n);
+        return 0;
+    }
+    let i = 0;
+    while i < n {
+        let off = wrapping_mul(i, size);
+        let from = wrapping_add(buf, off);
+        if how == FB_STRUCTS {
+            if memcmp(from, wrapping_add(was, off), size) & 4294967295 != 0 {
+                let _ = store_index(ctx, o, i, ffi_record(ctx, id, from));
+            }
+        } else if how == FB_WORDS {
+            lane_store(o, i, load64(from));
+        } else if how == FB_BYTES {
+            lane_store(o, i, load8(from));
+        } else if how == FB_SINGLES {
+            lane_store(o, i, coil_rt_widen32(load32(from)));
+        } else {
+            lane_store(o, i, ffi_take(id, from));
+        }
+        i = wrapping_add(i, 1);
+    }
+    return 0;
+}
+
+// `coil_native_ffi_done(ctx)`, after a call that passed a pointer: its
+// copies go back, in the order they were made, and are freed.
+#[no_alloc]
+fn ffi_done(int ctx) {
+    let list = wrapping_add(state(ctx), RT_FFI);
+    let c = load64(list);
+    store64(list, 0);
+    let first = 0;
+    while c != 0 {
+        let next = load64(c);
+        store64(c, first);
+        first = c;
+        c = next;
+    }
+    c = first;
+    while c != 0 {
+        let _ = ffi_back(ctx, c);
+        c = load64(c);
+    }
+    let _ = ffi_free(first);
+}
+
+// `coil_native_ffi_arg(ctx, kind, word, out)`: the C pointer a call passes
+// for `word`, to `out`; 0, with the panic raised, when there is none.
+#[no_alloc]
+fn ffi_arg(int ctx, int kind, int word, int out) -> int {
+    store64(out, 0);
+    if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
+        // An argument before it failed.
+        return 0;
+    }
+    let how = kind & 255;
+    let lend = 0;
+    if kind & FA_SHARED == 0 {
+        lend = 1;
+    }
+    let p = 0;
+    let bad = 0;
+    if how == FA_CSTR {
+        p = ffi_text(ctx, word);
+        bad = MSG_FFI_NUL;
+    } else if how == FA_CONST_BYTES {
+        p = ffi_bytes(ctx, word, 0, lend);
+        bad = MSG_FFI_CONST_BYTES;
+    } else if how == FA_BYTES {
+        p = ffi_bytes(ctx, word, 1, lend);
+        bad = MSG_FFI_BYTES;
+    } else if how == FA_FLOATS32 {
+        p = ffi_singles(ctx, word, lend);
+        bad = MSG_FFI_SINGLES;
+    } else if how == FA_INTS {
+        let tag = (kind >> 16) & 65535;
+        p = ffi_ints(ctx, word, tag & 31, tag & 32 != 0);
+        bad = MSG_FFI_INTS;
+    } else if how == FA_STRINGS {
+        p = ffi_strings(ctx, word);
+        bad = MSG_FFI_STRINGS;
+        if p == -1 {
+            p = 0;
+            bad = MSG_FFI_NUL;
+        }
+    } else if how == FA_STRUCTS {
+        let one = kind & FA_ONE != 0;
+        let back = FB_NONE;
+        if kind & FA_CONST == 0 {
+            back = FB_STRUCTS;
+            if one {
+                back = FB_RECORD;
+            }
+        }
+        let o = ffi_object(ctx, word);
+        let n = 1;
+        if !one {
+            n = 0;
+            if arr_tag(o) < 0 {
+                return ffi_fail(ctx, MSG_FFI_RECORDS);
+            }
+            n = len(o);
+        }
+        p = ffi_records(ctx, (kind >> 16) & 65535, o, n, one, back);
+        bad = MSG_FFI_RECORD;
+        if p == 0 && !one {
+            let i = load64(wrapping_add(state(ctx), RT_PAIR));
+            let list = wrapping_add(state(ctx), RT_FFI);
+            let _ = ffi_free(load64(list));
+            store64(list, 0);
+            let t = text_at(ctx);
+            let k = text_msg(ctx, t, 0, MSG_FFI_ELEMENT);
+            k = text_int(t, k, i);
+            return fail_text(ctx, t, text_msg(ctx, t, k, MSG_FFI_OF_ARRAY));
+        }
+    } else {
+        store64(out, ffi_words(ctx, word, lend));
+        return 1;
+    }
+    if p == 0 {
+        return ffi_fail(ctx, bad);
+    }
+    store64(out, p);
+    return 1;
+}
+
+// `coil_native_ffi_str(ctx, ptr)`: C's string result, 0 for a null one.
+#[no_alloc]
+fn ffi_str(int ctx, int p) -> int {
+    if p == 0 {
+        return 0;
+    }
+    return c_string(ctx, p);
+}
+
+// `coil_native_ffi_struct_in(ctx, id, word, buf)`: a struct argument.
+#[no_alloc]
+fn ffi_struct_in(int ctx, int id, int word, int buf) -> int {
+    if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
+        return 0;
+    }
+    memset(buf, 0, load64(ffi_layout(ctx, id)));
+    if ffi_pack(ctx, id, word, buf) == 0 {
+        return ffi_fail(ctx, MSG_FFI_RECORD);
+    }
+    return 1;
+}
+
+// `coil_native_ffi_struct_out(ctx, id, buf)`: a struct result.
+#[no_alloc]
+fn ffi_struct_out(int ctx, int id, int buf) -> int {
+    if !ffi_readable(ctx, id) {
+        return bail(ctx);
+    }
+    return ffi_record(ctx, id, buf);
+}
+
+// The linked library's name in the string `s` (`dload_request_stem`): its
+// file's, without `lib` before it and `.so`, `.so.N`, `.dylib` or `.dll`
+// after. C text, the caller's to free.
+#[no_alloc]
+fn ffi_stem(int ctx, int s) -> int {
+    let p = ffi_room(0);
+    if s == 0 || load8(s) != KIND_STRING {
+        return p;
+    }
+    free(p);
+    let n = string_len(s);
+    p = ffi_room(n);
+    memcpy(p, string_bytes(s), n);
+    let from = n;
+    while from > 0 && load8(wrapping_add(p, wrapping_sub(from, 1))) != 47 {
+        from = wrapping_sub(from, 1);
+    }
+    n = wrapping_sub(n, from);
+    memmove(p, wrapping_add(p, from), wrapping_add(n, 1));
+    let cut = n;
+    let i = 0;
+    while i < n && cut == n {
+        // `.so.` anywhere, or `.so`, `.dll` or `.dylib` at the end.
+        let four = load32(wrapping_add(p, i));
+        if four == 779055918 ||
+           (four == 7303982 && wrapping_add(i, 3) == n) ||
+           (four == 1819042862 && wrapping_add(i, 4) == n) ||
+           (four == 1819894830 &&
+            wrapping_add(i, 6) == n &&
+            load32(wrapping_add(p, wrapping_add(i, 2))) == 1651076217) {
+            cut = i;
+        }
+        i = wrapping_add(i, 1);
+    }
+    store8(wrapping_add(p, cut), 0);
+    if load32(p) & 16777215 == 6449516 && load8(wrapping_add(p, 3)) != 0 {
+        memmove(p, wrapping_add(p, 3), wrapping_sub(cut, 2));
+    }
+    return p;
+}
+
+// Append the `len` bytes at `at` to the text at `t` of length `n`.
+#[no_alloc]
+fn text_bytes_at(int t, int n, int at, int len) -> int {
+    let i = 0;
+    while i < len {
+        n = text_byte(t, n, load8(wrapping_add(at, i)));
+        i = wrapping_add(i, 1);
+    }
+    return n;
+}
+
+// `Err(ffi::Error)` of kind `kind` with the text of length `n` at `t`.
+#[no_alloc]
+fn ffi_error(int ctx, int how, int kind, int t, int n) -> int {
+    let words = wrapping_add(state(ctx), RT_PAIR);
+    let m = new_string(ctx, t, n);
+    store64(words, unit_enum(ctx, kind));
+    store64(wrapping_add(words, 8), m);
+    let e = new_enum(ctx, 0, words, 2, WORD_POINTER | (WORD_POINTER << 2));
+    return new_result(ctx, how, 1, e);
+}
+
+// `coil_native_ffi(ctx, op, operand, args, n)`: a program's `extern`
+// blocks look their functions up as it starts, in the table of those the
+// executable links (`coil_rt_linked`: each one's library, name and
+// address). A library's handle is the row of its first function, from 1,
+// and a function's id its row.
+#[no_alloc]
+fn ffi(int ctx, int op, int operand, int args, int n) -> int {
+    let from = home(state(ctx));
+    let table = load64(wrapping_add(from, RT_LINKED));
+    let rows = load64(wrapping_add(from, RT_NLINKED));
+    // A boxed `Result`: a number, or an object.
+    let how = 36;
+    let t = text_at(ctx);
+    let first = load64(args);
+    let i = 0;
+    if op & 255 == 0 {
+        let name = ffi_object(ctx, first);
+        let stem = ffi_stem(ctx, name);
+        while i < rows &&
+              strcmp(load64(wrapping_add(table, wrapping_mul(i, 24))), stem) & 4294967295 != 0 {
+            i = wrapping_add(i, 1);
+        }
+        free(stem);
+        if i < rows {
+            return host_enum(ctx, how, 0, wrapping_add(i, 1), 1);
+        }
+        let k = text_msg(ctx, t, 0, MSG_FFI_LIBRARY);
+        if name != 0 && load8(name) == KIND_STRING {
+            k = text_bytes_at(t, k, string_bytes(name), string_len(name));
+        }
+        return ffi_error(ctx, how, 0, t, text_msg(ctx, t, k, MSG_FFI_NOT_LINKED));
+    }
+    if op & 255 == 1 {
+        let name = ffi_object(ctx, load64(wrapping_add(args, 8)));
+        if first < 1 || first > rows || name == 0 || load8(name) != KIND_STRING {
+            return ffi_error(ctx, how, 5, t, text_msg(ctx, t, 0, MSG_FFI_HANDLE));
+        }
+        let library = load64(wrapping_add(table, wrapping_mul(wrapping_sub(first, 1), 24)));
+        let size = string_len(name);
+        while i < rows {
+            let row = wrapping_add(table, wrapping_mul(i, 24));
+            let symbol = load64(wrapping_add(row, 8));
+            if c_len(symbol) == size &&
+               memcmp(symbol, string_bytes(name), size) & 4294967295 == 0 &&
+               strcmp(load64(row), library) & 4294967295 == 0 {
+                return host_enum(ctx, how, 0, i, 1);
+            }
+            i = wrapping_add(i, 1);
+        }
+        let k = text_msg(ctx, t, 0, MSG_FFI_SYMBOL);
+        k = text_bytes_at(t, k, string_bytes(name), size);
+        return ffi_error(ctx, how, 1, t, text_msg(ctx, t, k, MSG_FFI_NOT_FOUND));
+    }
+    let id = load64(wrapping_add(args, 8));
+    if op & 255 != 4 {
+        return bail(ctx);
+    }
+    if id < 0 || id >= rows {
+        return ffi_error(ctx, how, 5, t, text_msg(ctx, t, 0, MSG_FFI_ID));
+    }
+    return host_enum(
+        ctx,
+        how,
+        0,
+        load64(wrapping_add(table, wrapping_add(wrapping_mul(id, 24), 16))),
+        1,
+    );
+}
+
+// `ffi::read_ints(lib, ptr, count)`: C's words at `ptr`, copied.
+#[no_alloc]
+fn ffi_read(int ctx, int how, int lib, int p, int n) -> int {
+    let t = text_at(ctx);
+    if lib < 1 || lib > load64(wrapping_add(home(state(ctx)), RT_NLINKED)) {
+        return ffi_error(ctx, how, 5, t, text_msg(ctx, t, 0, MSG_READ_INTS_LIB));
+    }
+    if n < 0 || n > 1048576 {
+        let k = text_int(t, text_msg(ctx, t, 0, MSG_READ_INTS_COUNT), n);
+        return ffi_error(ctx, how, 6, t, text_msg(ctx, t, k, MSG_READ_INTS_RANGE));
+    }
+    if n > 0 && p == 0 {
+        return ffi_error(ctx, how, 6, t, text_msg(ctx, t, 0, MSG_READ_INTS_NULL));
+    }
+    return new_result(ctx, how, 0, new_array(ctx, p, n, WORD_SCALAR));
+}
+
+// ---------------------------------------------------------------------
+// C callbacks: a function pointer C was given runs Coil in the call that
+// C runs in, on the context the thread keeps (`G_CB_KEY`). On a thread of
+// C's own it runs on a context made for that thread.
+
+// Make the key; the first call that can call back does, before C can hold
+// a callback.
+#[no_alloc]
+fn cb_key(int ctx) -> int {
+    let g = coil_rt_global();
+    let at = wrapping_add(state(ctx), RT_PAIR);
+    let statics = sig_statics(ctx, load64(wrapping_add(ctx, LAYOUT_CTX_STATICS)));
+    let _ = th_pool(ctx);
+    let _ = g_lock(1);
+    let key = load64(wrapping_add(g, G_CB_KEY));
+    if key == 0 {
+        store64(at, 0);
+        if c_int(pthread_key_create(at, 0)) != 0 {
+            out_of_memory();
+        }
+        key = wrapping_add(load32(at), 1);
+        store64(wrapping_add(g, G_CB_CTX), ctx);
+        store64(wrapping_add(g, G_CB_STATICS), statics);
+        store64(wrapping_add(g, G_CB_KEY), key);
+    }
+    let _ = g_lock(0);
+    return key;
+}
+
+// `coil_native_cb_enter(ctx)`, before a call that can call back.
+#[no_alloc]
+fn cb_enter(int ctx) -> int {
+    let key = load64(wrapping_add(coil_rt_global(), G_CB_KEY));
+    if key == 0 {
+        key = cb_key(ctx);
+    }
+    // A callback may allocate and collect.
+    let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
+    store64(epoch, wrapping_add(load64(epoch), 1));
+    // The thread keeps it: only calls like this one run C.
+    if pthread_getspecific(wrapping_sub(key, 1)) == 0 {
+        let _ = pthread_setspecific(wrapping_sub(key, 1), ctx);
+    }
+    return 0;
+}
+
+// `coil_native_cb_leave(ctx, saved)`, after it: go on with the panic a
+// callback stopped at, whose message, trace and `defer`s are kept.
+#[no_alloc]
+fn cb_leave(int ctx, int saved) -> int {
+    let at = wrapping_add(state(ctx), RT_CB_PANIC);
+    if load64(at) != 0 {
+        store64(at, 0);
+        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
+    }
+    return 0;
+}
+
+// Run body `pc` (the closure C passes back, for a signature that has one)
+// of callback signature `aux` (`common::encode_callback_sig`) on C's `n`
+// argument words at `words`, in place: its C result word.
+#[no_alloc]
+fn cb_run(int ctx, int pc, int aux, int words, int n) -> int {
+    let rt = state(ctx);
+    if load64(wrapping_add(rt, RT_CB_PANIC)) != 0 {
+        // An earlier one of this C call panicked: run no more.
+        return 0;
+    }
+    // Its parameters' types are digits, its result's the lowest.
+    let base = 6;
+    let rets = 5;
+    let code = wrapping_sub(aux, 1);
+    if aux >= 65536 {
+        base = 8;
+        rets = 6;
+        code = wrapping_sub(aux, 65537);
+        code = wrapping_sub(code, code >> 16);
+    } else if aux == 0 {
+        // `int (*)(int64_t)`.
+        code = 6;
+    }
+    let ret = coil_rt_urem(code, rets);
+    code = coil_rt_udiv(code, rets);
+    let made = 0;
+    let given = 0;
+    let i = 0;
+    while i < n && code != 0 {
+        let d = coil_rt_urem(code, base);
+        code = coil_rt_udiv(code, base);
+        let w = load64(wrapping_add(words, wrapping_mul(i, 8)));
+        if d == 7 {
+            pc = w;
+        } else {
+            if d == 5 {
+                if w == 0 {
+                    w = wrapping_add(rt, RT_ZERO);
+                }
+                w = c_string(ctx, w);
+                made = made | (1 << given);
+            }
+            store64(wrapping_add(words, wrapping_mul(given, 8)), w);
+            given = wrapping_add(given, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    if given == 0 {
+        // `fn() -> T` takes the unit word.
+        words = wrapping_add(rt, RT_ZERO);
+        given = 1;
+    }
+    // The call C is in keeps its copies for after it.
+    let copies = load64(wrapping_add(rt, RT_FFI));
+    store64(wrapping_add(rt, RT_FFI), 0);
+    let r = 0;
+    let e = entry_of(ctx, pc);
+    if e != 0 &&
+       load32(wrapping_add(e, ENTRY_ARITY)) & 65535 == given &&
+       load8(wrapping_add(e, ENTRY_GENERATOR)) == 0 {
+        r = coil_rt_call2(load64(wrapping_add(e, ENTRY_CODE)), ctx, words);
+    } else {
+        r = call_value(ctx, pc, words, given, 0);
+    }
+    if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
+        // No frame of C unwinds: it goes on once C returned.
+        store64(wrapping_add(rt, RT_CB_PANIC), 1);
+        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
+        r = 0;
+    }
+    store64(wrapping_add(rt, RT_FFI), copies);
+    i = 0;
+    while made != 0 {
+        if made & 1 != 0 {
+            rc(ctx, load64(wrapping_add(words, wrapping_mul(i, 8))), 1);
+        }
+        made = made >> 1;
+        i = wrapping_add(i, 1);
+    }
+    if ret == 0 {
+        return 0;
+    }
+    if ret == 3 {
+        return r & 1;
+    }
+    return r;
+}
+
+// Say the runtime's text `m` and end the program at once.
+#[no_alloc]
+fn cb_abort(int m) -> int {
+    put(m);
+    abort();
+    return 0;
+}
+
+// A context for this thread, which C started: the program's, with its
+// statics as they were when a callback could first be made.
+#[no_alloc]
+fn cb_context(int from) -> int {
+    let g = coil_rt_global();
+    let c = th_context(from);
+    let rt = state(c);
+    store64(wrapping_add(rt, RT_TYPES), load64(wrapping_add(state(from), RT_TYPES)));
+    store64(wrapping_add(rt, RT_NTYPES), load64(wrapping_add(state(from), RT_NTYPES)));
+    // The thread's stack, less what a call needs below the check.
+    let a = ffi_room(80);
+    let limit = 0;
+    if c_int(pthread_getattr_np(pthread_self(), a)) == 0 {
+        if c_int(pthread_attr_getstack(a, wrapping_add(a, 64), wrapping_add(a, 72))) == 0 {
+            limit = wrapping_add(
+                load64(wrapping_add(a, 64)),
+                wrapping_add(coil_rt_udiv(load64(wrapping_add(a, 72)), 8), 16384),
+            );
+        }
+        let _ = pthread_attr_destroy(a);
+    }
+    free(a);
+    store64(wrapping_add(rt, RT_LIMIT), limit);
+    store64(wrapping_add(c, LAYOUT_CTX_STACK_LIMIT), limit);
+    // One at a time: the copies come from the same objects.
+    let _ = g_lock(1);
+    let to = sig_statics(c, load64(wrapping_add(g, G_CB_STATICS)));
+    let _ = g_lock(0);
+    memcpy(
+        load64(wrapping_add(c, LAYOUT_CTX_STATICS)),
+        to,
+        wrapping_mul(load64(wrapping_add(c, LAYOUT_CTX_STATICS_LEN)), 8),
+    );
+    free(to);
+    store64(wrapping_add(rt, RT_FOREIGN), 1);
+    let _ = pthread_setspecific(wrapping_sub(load64(wrapping_add(g, G_CB_KEY)), 1), c);
+    return c;
+}
+
+// `coil_native_callback(pc, aux, words, n)`, which a C function pointer
+// made of a Coil function calls.
+#[no_alloc]
+fn callback(int pc, int aux, int words, int n) -> int {
+    let g = coil_rt_global();
+    let key = load64(wrapping_add(g, G_CB_KEY));
+    let ctx = 0;
+    if key != 0 {
+        ctx = pthread_getspecific(wrapping_sub(key, 1));
+    }
+    if ctx != 0 && load64(wrapping_add(state(ctx), RT_FOREIGN)) != 1 {
+        return cb_run(ctx, pc, aux, words, n);
+    }
+    // C called it on a thread of its own.
+    let from = load64(wrapping_add(g, G_CB_CTX));
+    if from == 0 {
+        abort();
+    }
+    if aux >= 65536 {
+        let code = wrapping_sub(aux, 65537);
+        code = coil_rt_udiv(wrapping_sub(code, code >> 16), 6);
+        while code != 0 {
+            if code & 7 == 7 {
+                // Its closure lives on the heap of the thread that passed it.
+                return cb_abort(msg_text(from, MSG_CB_CLOSURE));
+            }
+            code = code >> 3;
+        }
+    }
+    if ctx == 0 {
+        ctx = cb_context(from);
+    }
+    let foreign = wrapping_add(state(ctx), RT_FOREIGN);
+    store64(foreign, 2);
+    let _ = pool_blocked(ctx, 0);
+    let r = cb_run(ctx, pc, aux, words, n);
+    let _ = slots_give(ctx, th_pool(ctx));
+    let _ = pool_blocked(ctx, 1);
+    store64(foreign, 1);
+    if load64(wrapping_add(state(ctx), RT_CB_PANIC)) != 0 {
+        // No Coil call is under it to unwind.
+        let _ = finish(ctx, load64(wrapping_add(state(ctx), RT_REPORT)));
+        put(msg_text(from, MSG_CB_PANIC));
+        exit(101);
+    }
+    return r;
+}
+
+// `coil_native_cb_fn(ctx, pc, aux)`: the C function pointer for a function
+// known only now, among those made with the executable (`coil_rt_thunks`:
+// each one's body, signature and address).
+#[no_alloc]
+fn cb_fn(int ctx, int f, int aux) -> int {
+    let from = home(state(ctx));
+    let at = load64(wrapping_add(from, RT_THUNKS));
+    let left = load64(wrapping_add(from, RT_NTHUNKS));
+    // A function value that holds nothing is its body.
+    let o = ffi_object(ctx, f);
+    if o != 0 && load8(o) == KIND_FN && load32(wrapping_add(o, FN_COUNT)) == 0 {
+        f = load32(wrapping_add(o, FN_ENTRY));
+    }
+    while left > 0 {
+        if load64(at) == f && load64(wrapping_add(at, 8)) == aux {
+            return load64(wrapping_add(at, 16));
+        }
+        at = wrapping_add(at, 24);
+        left = wrapping_sub(left, 1);
+    }
+    return ffi_fail(ctx, MSG_CB_NONE);
 }

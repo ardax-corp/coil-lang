@@ -36,7 +36,7 @@ pub use ffi::*;
 pub use host::*;
 pub use interner::*;
 pub use lane::*;
-pub use memory::{MemoryCapabilities, MemoryOptions, MemoryStrategy, BOOTSTRAP_HOOKS, RUNTIME_ENTRIES, RUNTIME_BODIES, RUNTIME_CODE_BODIES, RUNTIME_HOST_FAMILIES, RUNTIME_SIGNAL_ENTRY, RUNTIME_TEXTS, RUNTIME_THREAD_BODIES, RUNTIME_THREAD_ENTRY, UNSENT_STREAM_PANIC, is_runtime_body, runtime_entries, runtime_host_entry, SLAB_HOOKS, SLAB_SYMBOLS, layout as memory_layout};
+pub use memory::{MemoryCapabilities, MemoryOptions, MemoryStrategy, BOOTSTRAP_HOOKS, RUNTIME_ENTRIES, RUNTIME_BODIES, RUNTIME_CALLBACK_ENTRIES, RUNTIME_CODE_BODIES, RUNTIME_HOST_FAMILIES, RUNTIME_SIGNAL_ENTRY, RUNTIME_TEXTS, RUNTIME_THREAD_BODIES, RUNTIME_THREAD_ENTRY, UNSENT_STREAM_PANIC, is_runtime_body, runtime_entries, runtime_host_entry, SLAB_HOOKS, SLAB_SYMBOLS, layout as memory_layout};
 pub use package::*;
 pub use seekable_iter::*;
 pub use snapshot::*;
