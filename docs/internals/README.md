@@ -5,6 +5,7 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 | Document | Contents |
 |----------|----------|
 | [Pipeline](pipeline.md) | Parse → typecheck → HIR (inline, optimize) → MIR for every body → archive → native code or the MIR interpreter |
+| [Packages and namespace prefixes](packages.md) | `--package` / `--dep`: each dependency resolves `use` through its own view, prefixes the project chooses (`use stdlib::io::sync`), one module name per module, clash errors |
 | [Archive history](archive-history.md) | Major 8 (the 2026-11 cleanup), major 7 (MIR and data only) and older minors (5–37) |
 | [Dictionary passing](dictionary-passing.md) | Calling convention for trait-bounded generics that are not monomorphized |
 | [Type unification](type-unification.md) | Unification rules of the checker, by type shape |

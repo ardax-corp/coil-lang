@@ -59,6 +59,11 @@ pub struct Library {
     /// Libraries whose items this one's docs may link to, tried in order
     /// after its own.
     pub deps: Vec<String>,
+    /// Dependencies this library imports under a prefix: prefix to library
+    /// key (`stdlib` for `use stdlib::io::sync`). Its docs reach such a
+    /// library only through the prefix.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub prefixes: std::collections::BTreeMap<String, String>,
     pub modules: Vec<Module>,
     /// Output subdirectory of the library's pages (empty: the output root).
     pub out: String,

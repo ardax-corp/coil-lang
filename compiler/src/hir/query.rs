@@ -147,6 +147,7 @@ pub fn stack_arrays(body: &HirBody, checker: &Checker) -> StackArrays {
         Copy(LocalId, HirId),
     }
     let mut cands: HashMap<u32, Init> = HashMap::new();
+    let mut aliased: HashSet<u32> = HashSet::new();
     for e in &body.exprs {
         let HirKind::Block { stmts, .. } = &e.kind else {
             continue;
@@ -169,6 +170,12 @@ pub fn stack_arrays(body: &HirBody, checker: &Checker) -> StackArrays {
                 } if (1..=32).contains(&args.len()) => {
                     cands.insert(local.0, Init::Literal(args.len()));
                 }
+                // A borrow (`let m = mut a`, or a parameter the inliner
+                // binds that the callee writes) shares `a`'s object: a copy
+                // of its slots would take the writes away from `a` (#3409).
+                HirKind::Local(src) if body.local(local).borrow => {
+                    aliased.insert(src.0);
+                }
                 HirKind::Local(src) => {
                     cands.insert(local.0, Init::Copy(*src, init));
                 }
@@ -176,6 +183,7 @@ pub fn stack_arrays(body: &HirBody, checker: &Checker) -> StackArrays {
             }
         }
     }
+    cands.retain(|l, _| !aliased.contains(l));
     // A function or coroutine element stays in the array object: its
     // closure or handle word has no slot type (#1331). So does a `()`,
     // which no local holds as a word.

@@ -12,7 +12,7 @@ use reporting::{
 };
 use crate::host_grants::HostGrants;
 use crate::module_roots::{
-    default_module_roots, namespace_of_in_roots, resolve_mod_in_roots, resolve_use_in_roots,
+    default_module_roots,
 };
 use crate::Compiler;
 
@@ -24,6 +24,9 @@ mod contracts;
 
 #[path = "pipeline_reexports.rs"]
 mod reexports;
+
+#[path = "pipeline_packages.rs"]
+mod packages;
 
 #[path = "pipeline_contract_tests.rs"]
 mod contract_tests;
@@ -120,6 +123,12 @@ pub struct Pipeline {
     project_root: PathBuf,
     /// `use`/`mod` search roots, relative to [`Self::project_root`] or absolute.
     roots: Vec<PathBuf>,
+    /// Dependency packages and their prefixes (`--package`, `--dep`);
+    /// `None`: the roots are one namespace.
+    packages: Option<std::sync::Arc<crate::packages::Packages>>,
+    /// Mistakes in `use` paths [`Self::canonicalize_uses`] found per file,
+    /// reported when discovery reaches the file.
+    package_errors: HashMap<PathBuf, Vec<Message>>,
     /// Set of files already visited (used to short-circuit
     /// diamond dependencies in the worklist).
     ///
@@ -397,7 +406,7 @@ impl Pipeline {
             } else {
                 item.namespace
                     .or_else(|| {
-                        namespace_of_in_roots(&self.roots, &self.project_root, &item.file)
+                        self.module_namespace(&item.file)
                     })
                     .unwrap_or_default()
             };
@@ -665,6 +674,8 @@ impl Pipeline {
             failed: false,
             project_root: cwd,
             roots: default_module_roots(),
+            packages: crate::packages::cli_packages(),
+            package_errors: HashMap::new(),
             processed: Vec::new(),
             worklist: VecDeque::new(),
             module_deps: HashMap::new(),
@@ -830,8 +841,8 @@ impl Pipeline {
         if let Some((name, span, _)) = attr {
             let ast = self.ast_cache.get(entry).and_then(|c| c.ast());
             let qualified = ast.and_then(|a| crate::strategy::imported(a, name)).and_then(|(parts, original)| {
-                let file = resolve_use_in_roots(&self.roots, &self.project_root, parts, original)?;
-                let module = namespace_of_in_roots(&self.roots, &self.project_root, &file)?;
+                let file = self.resolve_use(parts, original)?;
+                let module = self.module_namespace(&file)?;
                 Some(format!("{module}::{original}"))
             });
             let ty = qualified.as_deref().unwrap_or(name);
@@ -1024,7 +1035,7 @@ impl Pipeline {
                 }
                 // A module that uses `io` gets its traits and `Stream`'s
                 // impls of them, so `s.read(buf)` needs no import.
-                if path.first().map(String::as_str).unwrap_or(name) == "io" {
+                if self.top_module(path, name) == "io" {
                     let file = crate::macros::stream_io_module_path();
                     if parent_file != file {
                         self.record_use_dep(parent_file, &file, use_range.clone());
@@ -1046,7 +1057,7 @@ impl Pipeline {
                         let mut segments = segments;
                         segments.pop();
                         if let Some(file) =
-                            resolve_use_in_roots(&self.roots, &self.project_root, &segments, &last)
+                            self.resolve_use(&segments, &last)
                         {
                             self.record_use_dep(parent_file, &file, use_range.clone());
                             self.enqueue_file(file);
@@ -1059,7 +1070,7 @@ impl Pipeline {
                             );
                         }
                     } else if let Some(file) =
-                        resolve_mod_in_roots(&self.roots, &self.project_root, "*")
+                        self.resolve_mod(parent_file, "*")
                     {
                         self.record_use_dep(parent_file, &file, use_range.clone());
                         self.enqueue_file(file);
@@ -1067,7 +1078,7 @@ impl Pipeline {
                         self.emit_module_not_found(parent_file, parent_src, use_range, "`use *`");
                     }
                 } else if let Some(file) =
-                    resolve_use_in_roots(&self.roots, &self.project_root, path, name)
+                    self.resolve_use(path, name)
                 {
                     self.record_use_dep(parent_file, &file, use_range.clone());
                     self.enqueue_file(file);
@@ -1090,7 +1101,7 @@ impl Pipeline {
                 }
             }
             Expression::Module(name, _body) => {
-                if let Some(file) = resolve_mod_in_roots(&self.roots, &self.project_root, name) {
+                if let Some(file) = self.resolve_mod(parent_file, name) {
                     self.record_use_dep(parent_file, &file, use_range.clone());
                     self.enqueue_file(file);
                 } else {
@@ -1383,7 +1394,7 @@ impl Pipeline {
         // module takes in) has its own name wherever the roots are.
         let ns = match crate::macros::embedded_module(&file) {
             Some(module) => Some(module.to_string()),
-            None => namespace_of_in_roots(&self.roots, &self.project_root, &file),
+            None => self.module_namespace(&file),
         };
         self.processed.push(file.clone());
         self.worklist.push_back(WorkItem {
@@ -1433,6 +1444,7 @@ impl Pipeline {
 
     fn reset_session(&mut self) {
         self.failed = false;
+        self.package_errors.clear();
         self.processed.clear();
         self.worklist.clear();
         self.module_deps.clear();
@@ -1567,6 +1579,14 @@ impl Pipeline {
                 crate::macros::strip_compile_time_items(ast, &source, &decls);
             }
         }
+        if self.packages.is_some()
+            && let Some(ast) = cached.ast_mut()
+        {
+            let errors = self.canonicalize_uses(file, ast);
+            if !errors.is_empty() {
+                self.package_errors.insert(file.to_path_buf(), errors);
+            }
+        }
         self.ast_cache.insert(file.to_path_buf(), cached);
     }
 
@@ -1692,6 +1712,10 @@ impl Pipeline {
             // pass can topo-sort dependencies ahead of callers.
             self.worklist.push_back(item);
             let src = self.ast_cache.get(&file).unwrap().source().to_string();
+            for msg in self.package_errors.remove(&file).unwrap_or_default() {
+                self.emit_message(&file, &src, &msg);
+                self.failed = true;
+            }
             let ast_ptr = self
                 .ast_cache
                 .get(&file)

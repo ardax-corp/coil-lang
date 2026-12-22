@@ -45,6 +45,7 @@ mod host_grants;
 mod local_scopes;
 pub mod macros;
 mod module_roots;
+mod packages;
 mod monomorphize;
 mod pipeline;
 mod project_index;
@@ -63,6 +64,7 @@ mod codegen;
 pub use dissect::{DissectArtifacts, FnSym, format_symbol_index, matches_fn_pat};
 pub use host_grants::{ComptimeGrants, ComptimeLimits, HostGrants, Scoped};
 pub use module_roots::{default_module_roots, resolve_use_in_roots};
+pub use packages::{install_cli_packages, Packages};
 pub use pipeline::*;
 pub use project_index::ProjectIndex;
 

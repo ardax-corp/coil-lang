@@ -40,6 +40,8 @@ fn eval_expr_level<'a>(
         Expression::Group(inner) | Expression::Expr(inner) | Expression::Statement(inner) => {
             eval_expr(inner, env)
         }
+        // A group's inner expression is a one-part fragment (#3419).
+        Expression::Fragment(parts) if parts.len() == 1 => eval_expr(&parts[0], env),
         Expression::Positive(inner) => eval_expr(inner, env),
         Expression::Negate(inner) => {
             let v = eval_expr(inner, env)?;
@@ -340,6 +342,16 @@ mod tests {
         assert_eq!(fold("const INPUT = 0; const PLAN = INPUT;"), None);
         assert_eq!(fold("const PLAN = 1; const PLAN = 2;"), None);
         assert_eq!(fold("const PLAN = 1; fn main() {}"), None);
+    }
+
+    /// A parenthesized subexpression folds as its inner expression (#3419).
+    #[test]
+    fn bootstrap_int_constant_folds_groups() {
+        let fold = |src| bootstrap_int_constant(src, &[("A", 1), ("B", 0)], "OUT");
+        assert_eq!(fold("const OUT = A * 2 + B;"), Some(2));
+        assert_eq!(fold("const OUT = (A ^ 1) * 2;"), Some(0));
+        assert_eq!(fold("const C = A & B;\nconst OUT = A * (C * 2);"), Some(0));
+        assert_eq!(fold("const OUT = (A + 1) * (B + 3);"), Some(6));
     }
     use parser::ast::Expression;
 
