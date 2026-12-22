@@ -487,6 +487,9 @@ pub const NATIVE_CTX_RET_HI: i32 = std::mem::offset_of!(NativeCtx, ret_hi) as i3
 /// Byte offset of [`NativeCtx::bail`].
 pub const NATIVE_CTX_BAIL: i32 = 0;
 
+/// Byte offset of [`NativeCtx::trap`].
+pub const NATIVE_CTX_TRAP: i32 = std::mem::offset_of!(NativeCtx, trap) as i32;
+
 /// What wasm code compiled for this runtime reads at fixed places, as this
 /// build lays them out: the version of the layout, then the [`NativeCtx`]
 /// offsets of `bail`, `ret_hi`, `gc_due`, `statics` and `statics_len`,
