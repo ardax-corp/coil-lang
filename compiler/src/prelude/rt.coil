@@ -76,6 +76,43 @@ extern "c" {
     fn sched_yield() -> int;
     fn sysconf(int name) -> int;
     fn pipe(int fds) -> int;
+    fn isatty(int fd) -> int;
+    fn ioctl(int fd, int request, int arg) -> int;
+    fn tcgetattr(int fd, int to) -> int;
+    fn tcsetattr(int fd, int when, int from) -> int;
+    fn atexit(int code) -> int;
+    fn sigaction(int sig, int act, int old) -> int;
+    fn pthread_self() -> int;
+    fn pthread_kill(int thread, int sig) -> int;
+    fn kill(int pid, int sig) -> int;
+    fn pthread_sigmask(int how, int set, int old) -> int;
+    fn pthread_attr_setstacksize(int attr, int n) -> int;
+    fn waitpid(int pid, int status, int flags) -> int;
+    fn waitid(int which, int id, int info, int flags) -> int;
+    fn posix_spawn(int pid, int path, int actions, int attr, int argv, int envp) -> int;
+    fn posix_spawn_file_actions_init(int a) -> int;
+    fn posix_spawn_file_actions_destroy(int a) -> int;
+    fn posix_spawn_file_actions_adddup2(int a, int fd, int to) -> int;
+    fn posix_spawn_file_actions_addopen(int a, int fd, int path, int flags, int mode) -> int;
+    fn posix_spawn_file_actions_addchdir_np(int a, int path) -> int;
+    fn posix_spawnattr_init(int a) -> int;
+    fn posix_spawnattr_destroy(int a) -> int;
+    fn posix_spawnattr_setflags(int a, int flags) -> int;
+    fn posix_spawnattr_setpgroup(int a, int group) -> int;
+    fn posix_spawnattr_setsigdefault(int a, int set) -> int;
+    fn posix_spawnattr_setsigmask(int a, int set) -> int;
+    // Compiled in place by the backend: the runtime's one global block
+    // (`G_*`), the C variable `environ`, and where bodies of this module
+    // start (`common::RUNTIME_CODE_BODIES`).
+    fn coil_rt_global() -> int;
+    fn coil_rt_environ() -> int;
+    fn coil_rt_code_sig_note() -> int;
+    fn coil_rt_code_sig_main() -> int;
+    fn coil_rt_code_tty_winch() -> int;
+    fn coil_rt_code_tty_signal() -> int;
+    fn coil_rt_code_tty_exit() -> int;
+    fn coil_rt_code_tied_exit() -> int;
+    fn coil_rt_code_reap_main() -> int;
     // Compiled in place by the backend: float math on words, and the
     // integer operations a body may not spell because they could trap
     // (the caller rules the trap out).
@@ -393,6 +430,76 @@ const GEN_GUARD = 65536;
 // The state's size, and the sites its trace keeps.
 const RT_BYTES = 3200;
 
+// The stack limit the running stack would have were nothing stopped
+// (`limit_set`; 0: no call runs here), whether a `signal` stop took the
+// calls of this thread, and the worker started before this one.
+const RT_REAL = 3168;
+
+const RT_STOPPED = 3176;
+
+const RT_NEXT_CTX = 3184;
+
+// The block every thread and signal handler shares (`coil_rt_global`): a
+// spin lock, whether the terminal was resized, what was installed
+// (`GI_*`), the signal pipe's write end (0: none) and read end, how far a
+// stop is (0 none, 1 asked for, 2 every thread was told), how it ends the
+// process (0 an exit, 1 a signal) and with what, the signal handlers, the
+// last token, the actions signals had before, the child processes, the
+// last child's id, whether a handler was ever registered, then the
+// terminals in raw mode.
+const G_LOCK = 0;
+
+const G_RESIZED = 8;
+
+const G_INSTALLED = 16;
+
+const G_PIPE = 24;
+
+const G_PIPE_READ = 32;
+
+const G_STOP = 40;
+
+const G_HOW = 48;
+
+const G_CODE = 56;
+
+const G_HANDLERS = 64;
+
+const G_TOKENS = 72;
+
+const G_SAVED = 80;
+
+const G_CHILDREN = 88;
+
+const G_IDS = 96;
+
+const G_ARMED = 104;
+
+const G_TTYS = 256;
+
+// Room for the action a signal handler sets, and each signal's number as a
+// byte.
+const G_SCRATCH = 640;
+
+const G_NUMBERS = 800;
+
+const GI_RESTORE = 1;
+
+const GI_WINCH = 2;
+
+const GI_TIED = 4;
+
+// The trap of a cancel's unwind, which no report shows; a stop's too.
+const TRAP_CANCEL = 11;
+
+const TRAP_STACK = 6;
+
+// How long a wait that a stop must reach goes without a look, in
+// nanoseconds and milliseconds.
+const STOP_SLICE = 10000000;
+
+const STOP_MILLIS = 10;
+
 const TRACE_SITES = 256;
 
 // In the pool block (`P_*`): whether `main` panicked, and the lock a
@@ -542,6 +649,82 @@ const FN_REST = 256;
 
 const FN_POLY = 512;
 
+// ---------------------------------------------------------------------
+// Stopping (`machine::thread::stop_calls`): once a `signal` handler ends
+// the program, every thread's stack limit is -1 (`stop_request`), so
+// what it runs traps at its next call or loop header and unwinds, each
+// wait returns early, and the `defer`s run with the real limit back.
+
+// Whether a handler was ever registered: waits then look for a stop.
+#[no_alloc]
+fn stop_armed() -> bool {
+    return load64(wrapping_add(coil_rt_global(), G_ARMED)) != 0;
+}
+
+// Whether a stop was asked for, and whether every thread was told.
+#[no_alloc]
+fn stop_asked() -> bool {
+    return fetch_add64(wrapping_add(coil_rt_global(), G_STOP), 0) != 0;
+}
+
+#[no_alloc]
+fn stopping() -> bool {
+    return load64(wrapping_add(coil_rt_global(), G_STOP)) == 2;
+}
+
+// Whether a stop is still to unwind the frames of the running stack.
+#[no_alloc]
+fn limit_stopped(int ctx) -> bool {
+    return load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT)) == -1 &&
+           load64(wrapping_add(state(ctx), RT_STOPPED)) != 0;
+}
+
+// The running stack's limit as it is with nothing stopped.
+#[no_alloc]
+fn limit_real(int ctx) -> int {
+    let real = load64(wrapping_add(state(ctx), RT_REAL));
+    if real != 0 {
+        return real;
+    }
+    return load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT));
+}
+
+// This thread goes on with a stack of limit `limit` (`real` with nothing
+// stopped), left while `RT_STOPPED` was `was`: a stop since then is to
+// unwind it too.
+#[no_alloc]
+fn limit_set(int ctx, int limit, int real, int was) -> int {
+    let rt = state(ctx);
+    let at = wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT);
+    store64(wrapping_add(rt, RT_REAL), real);
+    store64(at, limit);
+    if fetch_add64(wrapping_add(rt, RT_STOPPED), 0) != was {
+        store64(at, -1);
+    }
+    return 0;
+}
+
+// The `defer`s of what a stop unwound run.
+#[no_alloc]
+fn limit_lift(int ctx) -> int {
+    let rt = state(ctx);
+    if load64(wrapping_add(rt, RT_STOPPED)) != 0 {
+        store64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT), load64(wrapping_add(rt, RT_REAL)));
+    }
+    return 0;
+}
+
+// After a wait: whether the caller unwinds for a stop, which is armed.
+#[no_alloc]
+fn stop_due(int ctx) -> bool {
+    if !stopping() || !limit_stopped(ctx) {
+        return false;
+    }
+    store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), TRAP_CANCEL);
+    store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
+    return true;
+}
+
 // `coil_native_unwind(ctx, code, site)`: a panic unwinds through a native
 // frame. The first frame records the trap (`code`, unless the helper that
 // panicked set its own) and starts the unwind; each frame with a site
@@ -549,6 +732,9 @@ const FN_POLY = 512;
 #[no_alloc]
 fn unwind(int ctx, int code, int site) {
     if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != LAYOUT_BAIL_PANIC {
+        if code == TRAP_STACK && limit_stopped(ctx) {
+            code = TRAP_CANCEL;
+        }
         if code != LAYOUT_TRAP_HELPER {
             store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), code);
         }
@@ -4454,7 +4640,9 @@ fn finish(int ctx, int table) -> int {
         // Threads that wait for a message stop waiting.
         store64(wrapping_add(load64(wrapping_add(rt, RT_POOL)), P_PANICKED), 1);
     }
-    let _ = report_alone(ctx, table);
+    if load64(wrapping_add(ctx, LAYOUT_CTX_TRAP)) != TRAP_CANCEL {
+        let _ = report_alone(ctx, table);
+    }
     let trace = load64(wrapping_add(ctx, LAYOUT_CTX_TRACE));
     while load64(wrapping_add(rt, RT_PADS)) != 0 {
         let pad = load64(wrapping_add(rt, RT_PADS));
@@ -4466,9 +4654,11 @@ fn finish(int ctx, int table) -> int {
         store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
         store64(wrapping_add(rt, RT_MESSAGE), 0);
         store32(trace, 0);
+        let _ = limit_lift(ctx);
         let _ = coil_rt_call2(load64(wrapping_add(pad, 8)), ctx, wrapping_add(pad, 24));
         free(pad);
-        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == LAYOUT_BAIL_PANIC {
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == LAYOUT_BAIL_PANIC &&
+           load64(wrapping_add(ctx, LAYOUT_CTX_TRAP)) != TRAP_CANCEL {
             let _ = report_alone(ctx, table);
         }
     }
@@ -7136,9 +7326,14 @@ const T_EVENTS = 240;
 
 const T_UNTIL = 248;
 
-const T_WORDS = 256;
+// With `T_LIMIT`: the state's `RT_REAL` and `RT_STOPPED` where it waits.
+const T_REAL = 256;
 
-const T_BYTES = 384;
+const T_STOPPED = 264;
+
+const T_WORDS = 272;
+
+const T_BYTES = 400;
 
 // A task's state (`machine::task::TaskState`, as the state machine codes
 // it).
@@ -7238,7 +7433,10 @@ const S_FDS_CAP = 128;
 
 const S_TURNS = 136;
 
-const S_BYTES = 144;
+// Whether a `signal` stop cancelled the tasks.
+const S_STOPPED = 144;
+
+const S_BYTES = 152;
 
 // `IoError` variants (`machine::io::IoErrorTag`).
 const IO_ALREADY_CLOSED = 3;
@@ -7391,23 +7589,23 @@ fn host_close(int ctx, int how, int s) -> int {
     return host_enum(ctx, how, 0, 0, 1);
 }
 
-// `read(s, buf) -> Result<Option<int>, IoError>`, boxed: up to `buf.len()`
-// bytes into `buf`'s prefix, `None` at the end.
+// Read up to `buf.len()` bytes of stream `s` into `buf`'s prefix: how
+// many, -1 at the end, or `-2 - e` for `IoError` variant `e`.
 #[no_alloc]
-fn host_read(int ctx, int s, int buf) -> int {
+fn read_some(int ctx, int s, int buf) -> int {
     if buf == 0 || load8(buf) != KIND_ARRAY || lanes_k(buf) != 0 {
-        return io_err(ctx, IO_INVALID_INPUT);
-    }
-    if len(buf) == 0 {
-        return io_ok(ctx, new_some(ctx, 0));
-    }
-    if s == 0 || load8(s) != KIND_STREAM {
-        return io_err(ctx, IO_INVALID_INPUT);
-    }
-    if stream_fd(s) < 0 {
-        return io_err(ctx, IO_ALREADY_CLOSED);
+        return wrapping_sub(-2, IO_INVALID_INPUT);
     }
     let cap = len(buf);
+    if cap == 0 {
+        return 0;
+    }
+    if s == 0 || load8(s) != KIND_STREAM {
+        return wrapping_sub(-2, IO_INVALID_INPUT);
+    }
+    if stream_fd(s) < 0 {
+        return wrapping_sub(-2, IO_ALREADY_CLOSED);
+    }
     let tag = load8(wrapping_add(buf, LAYOUT_ARRAY_DATA_AT));
     let into = 0;
     let tmp = 0;
@@ -7421,6 +7619,10 @@ fn host_read(int ctx, int s, int buf) -> int {
         into = tmp;
     }
     let r = read(stream_fd(s), into, cap);
+    let e = 0;
+    if r < 0 && errno_value() != 4 {
+        e = io_error_tag(errno_value());
+    }
     if r > 0 && tmp != 0 {
         let i = 0;
         while i < r {
@@ -7446,13 +7648,23 @@ fn host_read(int ctx, int s, int buf) -> int {
         free(tmp);
     }
     if r < 0 {
-        let e = io_error_tag(errno_value());
-        if errno_value() == 4 {
-            e = 0;
-        }
-        return io_err(ctx, e);
+        return wrapping_sub(-2, e);
     }
     if r == 0 {
+        return -1;
+    }
+    return r;
+}
+
+// `read(s, buf) -> Result<Option<int>, IoError>`, boxed: up to `buf.len()`
+// bytes into `buf`'s prefix, `None` at the end.
+#[no_alloc]
+fn host_read(int ctx, int s, int buf) -> int {
+    let r = read_some(ctx, s, buf);
+    if r < -1 {
+        return io_err(ctx, wrapping_sub(-2, r));
+    }
+    if r < 0 {
         return io_ok(ctx, unit_enum(ctx, 0));
     }
     return io_ok(ctx, new_some(ctx, r));
@@ -7482,6 +7694,20 @@ fn io_err(int ctx, int e) -> int {
     return o;
 }
 
+// What a stop makes of a wait for I/O: 0 nothing, `IW_CANCELLED` (the
+// unwind is armed), or `IW_FAILED` in a `defer`.
+#[no_alloc]
+fn stop_wait(int ctx) -> int {
+    if !stopping() {
+        return 0;
+    }
+    if stop_due(ctx) {
+        return IW_CANCELLED;
+    }
+    store32(__errno_location(), 5);
+    return IW_FAILED;
+}
+
 // Wait until descriptor `fd` is ready for `events` (`poll`'s), at most `ms`
 // milliseconds (negative: no limit): a task parks, a lone thread blocks.
 // `IW_READY`, `IW_CLOSED`, `IW_TIMED_OUT`, `IW_CANCELLED` (the unwind is
@@ -7505,6 +7731,10 @@ fn io_wait(int ctx, int fd, int events, int ms) -> int {
                 return IW_FAILED;
             }
             return IW_READY;
+        }
+        let stop = stop_wait(ctx);
+        if stop != 0 {
+            return stop;
         }
         if r < 0 && errno_value() != 4 {
             return IW_FAILED;
@@ -7530,6 +7760,9 @@ fn io_wait(int ctx, int fd, int events, int ms) -> int {
                 return IW_TIMED_OUT;
             }
             limit = poll_millis(left);
+        }
+        if stop_armed() && (limit < 0 || limit > STOP_MILLIS) {
+            limit = STOP_MILLIS;
         }
     }
 }
@@ -8647,14 +8880,14 @@ fn fiber_free(int ctx, int f) -> int {
 fn fiber_run(int ctx, int o, int f, int first) -> int {
     let rt = state(ctx);
     let limit = load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT));
+    let real = limit_real(ctx);
+    let was = load64(wrapping_add(rt, RT_STOPPED));
     store64(wrapping_add(f, FIBER_PREV), load64(wrapping_add(rt, RT_GEN)));
     store64(wrapping_add(rt, RT_GEN), f);
     coro_set(o, CORO_RUNNING);
     let base = load64(wrapping_add(f, FIBER_STACK));
-    store64(
-        wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT),
-        wrapping_add(base, wrapping_add(GEN_GUARD, GEN_STACK_ROOM)),
-    );
+    let own = wrapping_add(base, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
+    let _ = limit_set(ctx, own, own, was);
     if first != 0 {
         let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
         coil_rt_fiber_start(
@@ -8667,7 +8900,7 @@ fn fiber_run(int ctx, int o, int f, int first) -> int {
     } else {
         coil_rt_fiber_switch(f, load64(wrapping_add(f, 8)));
     }
-    store64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT), limit);
+    let _ = limit_set(ctx, limit, real, was);
     let job = load64(wrapping_add(rt, RT_JOB));
     if job != 0 && fetch_add64(wrapping_add(job, J_CANCEL), 0) != 0 {
         // The job was stopped meanwhile (`job_cancel`).
@@ -8802,7 +9035,11 @@ fn run_pads_after(int ctx, int mark) -> int {
     let panicked = 0;
     let trap = 0;
     let message = 0;
+    let limit = load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT));
+    let real = limit_real(ctx);
+    let was = load64(wrapping_add(rt, RT_STOPPED));
     while pad != 0 {
+        let _ = limit_lift(ctx);
         store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
         store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
         store64(wrapping_add(rt, RT_MESSAGE), 0);
@@ -8821,6 +9058,10 @@ fn run_pads_after(int ctx, int mark) -> int {
         let next = load64(pad);
         free(pad);
         pad = next;
+    }
+    if load64(wrapping_add(rt, RT_STOPPED)) != 0 {
+        // The frames the caller goes back to are still to stop.
+        let _ = limit_set(ctx, limit, real, was);
     }
     if panicked != 0 {
         store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
@@ -9348,10 +9589,52 @@ fn sleep_nanos(int ctx, int ns) -> int {
         return 0;
     }
     let ts = wrapping_add(load64(wrapping_add(state(ctx), RT_NUMS)), NUM_TS);
+    if stop_armed() {
+        // In slices, so a stop ends it.
+        let until = wrapping_add(clock_nanos(ctx, 1), ns);
+        while ns > 0 && !stopping() {
+            if ns > STOP_SLICE {
+                ns = STOP_SLICE;
+            }
+            store64(ts, 0);
+            store64(wrapping_add(ts, 8), ns);
+            let _ = nanosleep(ts, 0);
+            ns = wrapping_sub(until, clock_nanos(ctx, 1));
+        }
+        return 0;
+    }
     store64(ts, coil_rt_udiv(ns, 1000000000));
     store64(wrapping_add(ts, 8), coil_rt_urem(ns, 1000000000));
     let _ = nanosleep(ts, 0);
     return 0;
+}
+
+// Cancel every task once, the root last, for a stop, and wake those that
+// wait and no cancel wakes: their calls are stopped, so they unwind.
+#[no_alloc]
+fn stop_tasks(int ctx, int s) -> int {
+    store64(wrapping_add(s, S_STOPPED), 1);
+    let n = load64(wrapping_add(s, wrapping_add(S_TASKS, 8)));
+    let i = 1;
+    while i <= n {
+        // The root is task 0.
+        let id = i;
+        if i == n {
+            id = 0;
+        }
+        let t = sched_entry(s, S_TASKS, id);
+        if t != 0 {
+            let _ = cancel_request(ctx, s, t);
+        }
+        t = sched_entry(s, S_TASKS, id);
+        if t != 0 &&
+           load64(wrapping_add(t, T_STATE)) == TS_BLOCKED &&
+           load64(wrapping_add(t, T_BLOCK)) != TB_CANCEL {
+            let _ = make_ready(s, t, 0);
+        }
+        i = wrapping_add(i, 1);
+    }
+    return 1;
 }
 
 // Put task `t` on the run queue (at its front, with `front`), unless it
@@ -9955,6 +10238,8 @@ fn task_run(int ctx, int s, int t) -> int {
     let rt = state(ctx);
     let gen = load64(wrapping_add(rt, RT_GEN));
     let limit = load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT));
+    let real = limit_real(ctx);
+    let was = load64(wrapping_add(rt, RT_STOPPED));
     if load64(wrapping_add(t, T_STACK)) == 0 {
         let st = deep_stack(ctx);
         if st == 0 {
@@ -9967,10 +10252,8 @@ fn task_run(int ctx, int s, int t) -> int {
         coro_take_words(o, wrapping_add(t, T_WORDS));
         store64(wrapping_add(t, T_CODE), load64(wrapping_add(e, ENTRY_CODE)));
         store64(wrapping_add(rt, RT_GEN), 0);
-        store64(
-            wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT),
-            wrapping_add(st, wrapping_add(GEN_GUARD, GEN_STACK_ROOM)),
-        );
+        let own = wrapping_add(st, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
+        let _ = limit_set(ctx, own, own, was);
         coil_rt_fiber_start(
             t,
             wrapping_add(st, DEEP_STACK_BYTES),
@@ -9980,11 +10263,16 @@ fn task_run(int ctx, int s, int t) -> int {
         );
     } else {
         store64(wrapping_add(rt, RT_GEN), load64(wrapping_add(t, T_GEN)));
-        store64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT), load64(wrapping_add(t, T_LIMIT)));
+        let _ = limit_set(
+            ctx,
+            load64(wrapping_add(t, T_LIMIT)),
+            load64(wrapping_add(t, T_REAL)),
+            load64(wrapping_add(t, T_STOPPED)),
+        );
         coil_rt_fiber_switch(t, load64(wrapping_add(t, 8)));
     }
     store64(wrapping_add(rt, RT_GEN), gen);
-    store64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT), limit);
+    let _ = limit_set(ctx, limit, real, was);
     let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
     store64(epoch, wrapping_add(load64(epoch), 1));
     return 0;
@@ -10065,6 +10353,10 @@ fn io_poll(int s, int ms) -> int {
 // could wake a task.
 #[no_alloc]
 fn sched_events(int ctx, int s, bool wait) -> int {
+    if stopping() && load64(wrapping_add(s, S_STOPPED)) == 0 {
+        return stop_tasks(ctx, s);
+    }
+    let slices = wait && stop_armed();
     let first = load64(wrapping_add(s, S_TIMERS));
     let parked = load64(wrapping_add(s, S_IO)) != 0;
     if first == 0 && !parked {
@@ -10080,6 +10372,9 @@ fn sched_events(int ctx, int s, bool wait) -> int {
             ms = -1;
         } else if left > 0 {
             ms = poll_millis(left);
+        }
+        if slices && (ms < 0 || ms > STOP_MILLIS) {
+            ms = STOP_MILLIS;
         }
         let _ = io_poll(s, ms);
     } else if left > 0 {
@@ -10190,11 +10485,17 @@ fn sched_block(int ctx, int s, int kind, int arg) -> int {
         }
     }
     if t == load64(wrapping_add(s, S_ROOT)) {
-        return sched_loop(ctx, s);
+        let wake = sched_loop(ctx, s);
+        if stop_due(ctx) {
+            return 0;
+        }
+        return wake;
     }
     let rt = state(ctx);
     store64(wrapping_add(t, T_GEN), load64(wrapping_add(rt, RT_GEN)));
     store64(wrapping_add(t, T_LIMIT), load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT)));
+    store64(wrapping_add(t, T_REAL), limit_real(ctx));
+    store64(wrapping_add(t, T_STOPPED), load64(wrapping_add(rt, RT_STOPPED)));
     coil_rt_fiber_switch(wrapping_add(t, 8), load64(t));
     let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
     store64(epoch, wrapping_add(load64(epoch), 1));
@@ -10202,6 +10503,9 @@ fn sched_block(int ctx, int s, int kind, int arg) -> int {
         store64(wrapping_add(t, T_DELIVER), 0);
         store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
         store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
+        return 0;
+    }
+    if stop_due(ctx) {
         return 0;
     }
     return load64(wrapping_add(t, T_WAKE));
@@ -10409,7 +10713,9 @@ fn task_native(int ctx, int id, int a0, int a1) -> int {
     let live = s != 0 && load64(wrapping_add(s, S_LIVE)) > 0;
     if id == 150 {
         if !live {
-            return sleep_nanos(ctx, wrapping_mul(a0, 1000000));
+            let _ = sleep_nanos(ctx, wrapping_mul(a0, 1000000));
+            let _ = stop_due(ctx);
+            return 0;
         }
         let ms = a0;
         if ms < 0 {
@@ -10787,6 +11093,11 @@ const P_STOP = 280;
 
 const P_MAIN = 288;
 
+// `main`'s context, and the workers' (`RT_NEXT_CTX`).
+const P_CTX = 296;
+
+const P_CTXS = 304;
+
 const P_SLOTS = 384;
 
 const P_BYTES = 896;
@@ -10822,6 +11133,10 @@ const J_WORDS = 216;
 const J_COUNT = 224;
 
 const J_STATICS = 232;
+
+// Whether a stop does not reach it: a signal handler's, or one that what
+// a stop unwinds started.
+const J_LATE = 248;
 
 const J_BYTES = 256;
 
@@ -10999,6 +11314,7 @@ fn th_pool(int ctx) -> int {
         cap = 64;
     }
     store64(wrapping_add(p, P_LIMIT), cap);
+    store64(wrapping_add(p, P_CTX), ctx);
     store64(cell, p);
     return p;
 }
@@ -11129,6 +11445,20 @@ fn th_context(int ctx) -> int {
 // pool's lock and counts it as running.
 #[no_alloc]
 fn th_start(int ctx) -> int {
+    let c = th_launch(ctx, load64(wrapping_add(home(state(ctx)), RT_THREAD_MAIN)));
+    if c == 0 {
+        return 0;
+    }
+    let first = wrapping_add(load64(wrapping_add(home(state(ctx)), RT_POOL)), P_CTXS);
+    store64(wrapping_add(state(c), RT_NEXT_CTX), load64(first));
+    store64(first, c);
+    return 1;
+}
+
+// Start a detached thread that runs `code` on a context of its own, which
+// is the result; 0 when the system refuses.
+#[no_alloc]
+fn th_launch(int ctx, int code) -> int {
     let from = state(ctx);
     let s = mmap(0, DEEP_STACK_BYTES, 3, load64(wrapping_add(from, RT_MAP_FLAGS)), -1, 0);
     if s == -1 {
@@ -11150,13 +11480,11 @@ fn th_start(int ctx) -> int {
     let _ = pthread_attr_init(a);
     let _ = pthread_attr_setstack(a, s, DEEP_STACK_BYTES);
     let _ = pthread_attr_setdetachstate(a, detached);
-    let r = c_int(
-        pthread_create(wrapping_add(a, 96), a, load64(wrapping_add(home(from), RT_THREAD_MAIN)), c),
-    );
+    let r = c_int(pthread_create(wrapping_add(a, 96), a, code, c));
     let _ = pthread_attr_destroy(a);
     free(a);
     if r == 0 {
-        return 1;
+        return c;
     }
     let crt = load64(wrapping_add(c, LAYOUT_CTX_RT));
     free(load64(wrapping_add(crt, RT_LANES)));
@@ -11211,6 +11539,9 @@ fn pool_blocked(int ctx, int on) -> int {
 #[no_alloc]
 fn w_wait(int ctx, int w, int ns) -> int {
     let rt = state(ctx);
+    if stop_due(ctx) {
+        return 0;
+    }
     if sched(ctx) != 0 {
         let t = load64(wrapping_add(rt, RT_PIPES));
         if t != 0 {
@@ -11232,7 +11563,7 @@ fn w_wait(int ctx, int w, int ns) -> int {
         store64(wrapping_add(w, W_TASKS), t);
         let _ = pthread_mutex_unlock(w);
         let ms = -1;
-        if ns > 0 {
+        if ns > 0 && !stopping() {
             ms = poll_millis(ns);
         }
         let _ = io_wait(ctx, load64(wrapping_add(t, TW_READ)), 1, ms);
@@ -11253,6 +11584,9 @@ fn w_wait(int ctx, int w, int ns) -> int {
         return 1;
     }
     let _ = pool_blocked(ctx, 1);
+    if stop_armed() && (ns == 0 || ns > STOP_SLICE) {
+        ns = STOP_SLICE;
+    }
     if ns > 0 {
         let ts = wrapping_add(rt, RT_XTIME);
         let until = wrapping_add(clock_nanos(ctx, 0), ns);
@@ -11263,6 +11597,9 @@ fn w_wait(int ctx, int w, int ns) -> int {
         let _ = pthread_cond_wait(wrapping_add(w, W_COND), w);
     }
     let _ = pool_blocked(ctx, 0);
+    if stop_due(ctx) {
+        return 0;
+    }
     return 1;
 }
 
@@ -11744,10 +12081,18 @@ fn job_run(int ctx, int j) -> int {
     let limit = wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT);
     let _ = pthread_mutex_lock(j);
     let stopped = load64(wrapping_add(j, J_CANCEL)) != 0;
-    store64(limit, load64(wrapping_add(rt, RT_LIMIT)));
+    let own = load64(wrapping_add(rt, RT_LIMIT));
+    store64(wrapping_add(rt, RT_STOPPED), 0);
+    let _ = limit_set(ctx, own, own, 0);
+    if stop_asked() && load64(wrapping_add(j, J_LATE)) == 0 {
+        // The stop came before this call.
+        store64(wrapping_add(rt, RT_STOPPED), 1);
+        store64(limit, -1);
+    }
     store64(wrapping_add(j, J_CTX), ctx);
     let _ = pthread_mutex_unlock(j);
     if stopped {
+        store64(wrapping_add(rt, RT_REAL), 0);
         let _ = job_release(ctx, j);
         return job_end(ctx, j, JE_FAILED, 0, 0);
     }
@@ -11809,6 +12154,7 @@ fn job_run(int ctx, int j) -> int {
     }
     let _ = job_release(ctx, j);
     let _ = x_settle(ctx);
+    store64(wrapping_add(rt, RT_REAL), 0);
     store64(wrapping_add(rt, RT_HELD), 0);
     let _ = slots_give(ctx, load64(wrapping_add(from, RT_POOL)));
     return job_end(ctx, j, end, r, message);
@@ -11926,6 +12272,9 @@ fn thread_spawn(int ctx, int how, int args, int n, int spec) -> int {
     store64(wrapping_add(j, J_WORDS), words);
     store64(wrapping_add(j, J_REFS), 2);
     store64(wrapping_add(j, J_SPEC), spec);
+    if load64(wrapping_add(state(ctx), RT_STOPPED)) != 0 && !limit_stopped(ctx) {
+        store64(wrapping_add(j, J_LATE), 1);
+    }
     let i = 0;
     let ok = true;
     while ok && i < n {
@@ -12155,7 +12504,13 @@ fn thread_exit(int ctx) -> int {
         let _ = pthread_cond_wait(wrapping_add(p, P_DONE), p);
     }
     let _ = pthread_mutex_unlock(p);
-    return cleanup_rest(ctx, 1);
+    let _ = cleanup_rest(ctx, 1);
+    if stop_asked() {
+        // A handler stopped the program: it ends as the handler said.
+        let g = coil_rt_global();
+        return stop_end(load64(wrapping_add(g, G_HOW)), load64(wrapping_add(g, G_CODE)));
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------
@@ -12295,6 +12650,9 @@ fn chan_recv(int ctx, int how, int rx, int wait) -> int {
         } else if wait == 0 {
             e = CE_EMPTY;
         } else if p != 0 && load64(wrapping_add(p, P_PANICKED)) != 0 {
+            e = CE_CLOSED;
+        } else if stopping() && !limit_stopped(ctx) {
+            // What a stop unwinds waits for nobody.
             e = CE_CLOSED;
         }
         if e >= 0 {
@@ -14790,4 +15148,1807 @@ fn host_realtime(int ctx, int id, int how, int args, int n) -> int {
         allocates_inline(ctx, 1);
     }
     return 0;
+}
+
+// ---------------------------------------------------------------------
+// The global block's users. Nothing else runs while one holds the lock.
+
+// Hold the global block's lock (`on` 1), or let it go.
+#[no_alloc]
+fn g_lock(int on) -> int {
+    let g = coil_rt_global();
+    if on == 0 {
+        let _ = cas64(g, 1, 0);
+        return 0;
+    }
+    let tries = 0;
+    while cas64(g, 0, 1) != 0 {
+        tries = wrapping_add(tries, 1);
+        if tries & 63 == 0 {
+            let _ = sched_yield();
+        }
+    }
+    return 0;
+}
+
+// Set the `GI_*` bit `bit`: 1 when this call is the one that did.
+#[no_alloc]
+fn g_once(int bit) -> bool {
+    let at = wrapping_add(coil_rt_global(), G_INSTALLED);
+    let was = load64(at);
+    while was & bit == 0 {
+        let seen = cas64(at, was, was | bit);
+        if seen == was {
+            return true;
+        }
+        was = seen;
+    }
+    return false;
+}
+
+// `struct sigaction` on Linux: the handler, the blocked signals, the
+// flags.
+const SA_BYTES = 152;
+
+const SA_FLAGS = 136;
+
+const SA_RESTART = 268435456;
+
+// The current handler of signal `sig` (0 the default, 1 ignored), or -1
+// when the system has no such signal.
+#[no_alloc]
+fn sig_handler(int sig) -> int {
+    let old = calloc(1, SA_BYTES);
+    if old == 0 {
+        out_of_memory();
+    }
+    let h = -1;
+    if c_int(sigaction(sig, 0, old)) == 0 {
+        h = load64(old);
+    }
+    free(old);
+    return h;
+}
+
+// Have signal `sig` run `handler`: 0 when the system did.
+#[no_alloc]
+fn sig_set(int sig, int handler, int flags) -> int {
+    let act = calloc(1, SA_BYTES);
+    if act == 0 {
+        out_of_memory();
+    }
+    store64(act, handler);
+    store32(wrapping_add(act, SA_FLAGS), flags);
+    let r = c_int(sigaction(sig, act, 0));
+    free(act);
+    return r;
+}
+
+// Signal `sig` again with its default action, unblocked: the process ends
+// as it would have. Returns when the default is to ignore it. A signal
+// handler may call it, so it allocates nothing: the action goes on the
+// block's scratch.
+#[no_alloc]
+fn sig_reraise(int sig) -> int {
+    let act = wrapping_add(coil_rt_global(), G_SCRATCH);
+    memset(act, 0, SA_BYTES);
+    let _ = sigaction(sig, act, 0);
+    store64(wrapping_add(act, 8), 1 << wrapping_sub(sig, 1));
+    let _ = pthread_sigmask(1, wrapping_add(act, 8), 0);
+    let _ = pthread_kill(pthread_self(), sig);
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// The terminal (`machine::tty`). Raw mode is the terminal device's: a slot
+// per device keeps its settings from before and a descriptor of its own to
+// put them back with.
+
+// A slot: its descriptor and 1 (0: free), the device and its settings.
+const TTY_SLOTS = 8;
+
+const TTY_SLOT = 32;
+
+const TTY_DEV = 8;
+
+const TTY_INO = 16;
+
+const TTY_SAVED = 24;
+
+// `struct termios` on Linux: four flag words, then a byte for the line
+// and the control characters.
+const TIOS_BYTES = 128;
+
+const TIOS_CC = 17;
+
+// Where a `statx` record has the inode and the device.
+const STAT_INO = 32;
+
+const STAT_DEV = 136;
+
+#[no_alloc]
+fn tty_slot(int i) -> int {
+    return wrapping_add(coil_rt_global(), wrapping_add(G_TTYS, wrapping_mul(i, TTY_SLOT)));
+}
+
+// The device behind descriptor `fd` goes to `out` (two words): 1 when it
+// has one.
+#[no_alloc]
+fn tty_device(int fd, int out) -> int {
+    let st = calloc(1, wrapping_add(STAT_BYTES, 8));
+    if st == 0 {
+        out_of_memory();
+    }
+    // The empty path past the record: the descriptor itself.
+    let r = c_int(statx(fd, wrapping_add(st, STAT_BYTES), 4096, 2047, st));
+    if r == 0 {
+        store64(out, load64(wrapping_add(st, STAT_DEV)));
+        store64(wrapping_add(out, 8), load64(wrapping_add(st, STAT_INO)));
+    }
+    let e = errno_value();
+    free(st);
+    store32(__errno_location(), e);
+    if r != 0 {
+        return 0;
+    }
+    return 1;
+}
+
+// The slot of device `(dev, ino)`, or 0. The caller holds the lock.
+#[no_alloc]
+fn tty_find(int dev, int ino) -> int {
+    let i = 0;
+    while i < TTY_SLOTS {
+        let s = tty_slot(i);
+        if load64(s) != 0 &&
+           load64(wrapping_add(s, TTY_DEV)) == dev &&
+           load64(wrapping_add(s, TTY_INO)) == ino {
+            return s;
+        }
+        i = wrapping_add(i, 1);
+    }
+    return 0;
+}
+
+// Put slot `s`'s terminal back as it was, once: 1 unless the system
+// refused. A signal handler may call it.
+#[no_alloc]
+fn tty_restore(int s) -> int {
+    let fd = load64(s);
+    while fd != 0 {
+        let seen = cas64(s, fd, 0);
+        if seen == fd {
+            fd = wrapping_sub(fd, 1);
+            let r = c_int(tcsetattr(fd, 0, load64(wrapping_add(s, TTY_SAVED))));
+            close(fd);
+            if r != 0 {
+                return 0;
+            }
+            return 1;
+        }
+        fd = seen;
+    }
+    return 1;
+}
+
+#[no_alloc]
+fn tty_restore_all() -> int {
+    let i = 0;
+    while i < TTY_SLOTS {
+        let _ = tty_restore(tty_slot(i));
+        i = wrapping_add(i, 1);
+    }
+    return 0;
+}
+
+// The process ends (`atexit`).
+#[no_alloc]
+fn tty_exit(int a) -> int {
+    return tty_restore_all();
+}
+
+// A signal that ends the process: put the terminals back first.
+#[no_alloc]
+fn tty_signal(int sig) -> int {
+    let _ = tty_restore_all();
+    return sig_reraise(c_int(sig));
+}
+
+// The terminal was resized (`SIGWINCH`).
+#[no_alloc]
+fn tty_winch(int sig) -> int {
+    store64(wrapping_add(coil_rt_global(), G_RESIZED), 1);
+    return 0;
+}
+
+// Without `SA_RESTART`, so a `read_timeout` that waits returns at once.
+#[no_alloc]
+fn tty_watch() -> int {
+    if g_once(GI_WINCH) {
+        let h = sig_handler(28);
+        if h == 0 || h == 1 {
+            let _ = sig_set(28, coil_rt_code_tty_winch(), 0);
+        }
+    }
+    return 0;
+}
+
+// Put terminals back at the process's end, and at the signals that end it
+// and still have their default action.
+#[no_alloc]
+fn tty_guard() -> int {
+    if !g_once(GI_RESTORE) {
+        return 0;
+    }
+    let _ = atexit(coil_rt_code_tty_exit());
+    let i = 0;
+    while i < 4 {
+        // `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGTERM`.
+        let sig = wrapping_add(i, 1);
+        if i == 3 {
+            sig = 15;
+        }
+        if sig_handler(sig) == 0 {
+            let _ = sig_set(sig, coil_rt_code_tty_signal(), 0);
+        }
+        i = wrapping_add(i, 1);
+    }
+    return 0;
+}
+
+// Change the flag word at `at`: those in `off` go, those in `on` come.
+#[no_alloc]
+fn tios_flags(int at, int off, int on) -> int {
+    store32(at, (load32(at) & (off ^ 4294967295)) | on);
+    return 0;
+}
+
+// `io::tty::enter_raw`: 0, or the `errno` of what failed.
+#[no_alloc]
+fn tty_enter(int ctx, int fd, int keep_signals, int keep_output) -> int {
+    let dev = wrapping_add(state(ctx), RT_PAIR);
+    if tty_device(fd, dev) == 0 {
+        return errno_value();
+    }
+    let _ = tty_guard();
+    let _ = tty_watch();
+    let t = calloc(1, TIOS_BYTES);
+    if t == 0 {
+        out_of_memory();
+    }
+    let _ = g_lock(1);
+    let e = 0;
+    let s = tty_find(load64(dev), load64(wrapping_add(dev, 8)));
+    if s == 0 {
+        let i = 0;
+        while i < TTY_SLOTS && load64(tty_slot(i)) != 0 {
+            i = wrapping_add(i, 1);
+        }
+        if c_int(tcgetattr(fd, t)) != 0 {
+            e = errno_value();
+        } else if i == TTY_SLOTS {
+            // `Other`.
+            e = 5;
+        } else {
+            // `F_DUPFD_CLOEXEC`, past the standard streams.
+            let own = c_int(fcntl(fd, 1030, 3));
+            if own < 0 {
+                e = errno_value();
+            } else {
+                s = tty_slot(i);
+                if load64(wrapping_add(s, TTY_SAVED)) == 0 {
+                    let saved = calloc(1, TIOS_BYTES);
+                    if saved == 0 {
+                        out_of_memory();
+                    }
+                    store64(wrapping_add(s, TTY_SAVED), saved);
+                }
+                memcpy(load64(wrapping_add(s, TTY_SAVED)), t, TIOS_BYTES);
+                store64(wrapping_add(s, TTY_DEV), load64(dev));
+                store64(wrapping_add(s, TTY_INO), load64(wrapping_add(dev, 8)));
+                // Published last: a signal handler reads the slot.
+                let _ = cas64(s, 0, wrapping_add(own, 1));
+            }
+        }
+    } else {
+        // Already raw: the new flags apply to the settings saved first.
+        memcpy(t, load64(wrapping_add(s, TTY_SAVED)), TIOS_BYTES);
+    }
+    if e == 0 {
+        // `BRKINT`, `ICRNL`, `INPCK`, `ISTRIP`, `IXON`.
+        let _ = tios_flags(t, 1330, 0);
+        if keep_output == 0 {
+            let _ = tios_flags(wrapping_add(t, 4), 1, 0);
+        }
+        // Eight bits, no parity.
+        let _ = tios_flags(wrapping_add(t, 8), 304, 48);
+        // `ECHO`, `ICANON`, `IEXTEN`; `ISIG`.
+        let _ = tios_flags(wrapping_add(t, 12), 32778, 0);
+        if keep_signals == 0 {
+            let _ = tios_flags(wrapping_add(t, 12), 1, 0);
+        }
+        store8(wrapping_add(t, wrapping_add(TIOS_CC, 6)), 1);
+        store8(wrapping_add(t, wrapping_add(TIOS_CC, 5)), 0);
+        if c_int(tcsetattr(fd, 0, t)) != 0 {
+            e = errno_value();
+            let _ = tty_restore(s);
+        }
+    }
+    let _ = g_lock(0);
+    free(t);
+    return e;
+}
+
+// `io::tty::leave_raw`: 0, or the `errno` of what failed.
+#[no_alloc]
+fn tty_leave(int ctx, int fd) -> int {
+    let dev = wrapping_add(state(ctx), RT_PAIR);
+    if tty_device(fd, dev) == 0 {
+        return 0;
+    }
+    let _ = g_lock(1);
+    let s = tty_find(load64(dev), load64(wrapping_add(dev, 8)));
+    let e = 0;
+    if s != 0 && tty_restore(s) == 0 {
+        e = errno_value();
+    }
+    let _ = g_lock(0);
+    return e;
+}
+
+// The columns and rows of the terminal on `fd` go to `out` (two words): 1
+// when it says.
+#[no_alloc]
+fn tty_window(int fd, int out) -> int {
+    let w = calloc(1, 16);
+    if w == 0 {
+        out_of_memory();
+    }
+    let r = c_int(ioctl(fd, 21523, w));
+    let rows = load32(w) & 65535;
+    let cols = (load32(w) >> 16) & 65535;
+    free(w);
+    if r != 0 || rows == 0 || cols == 0 {
+        return 0;
+    }
+    store64(out, cols);
+    store64(wrapping_add(out, 8), rows);
+    return 1;
+}
+
+// A `TtyError`: `NotATerminal` for `e` -1, else `Io` of `IoError` variant
+// `e`.
+#[no_alloc]
+fn tty_error(int ctx, int e) -> int {
+    if e < 0 {
+        return unit_enum(ctx, 0);
+    }
+    let o = new_enum(ctx, 1, 0, 1, WORD_POINTER);
+    store64(store_at(o), unit_enum(ctx, e));
+    return o;
+}
+
+// A host result's variant `tag` with new object `o`, which a boxed result
+// keeps.
+#[no_alloc]
+fn new_result(int ctx, int how, int tag, int o) -> int {
+    if how & 3 == 0 {
+        rc(ctx, o, 0);
+    }
+    return host_enum(ctx, how, tag, o, 1);
+}
+
+// `Result<unit, TtyError>` of `errno` value `e` (0: none).
+#[no_alloc]
+fn tty_done(int ctx, int how, int e) -> int {
+    if e == 0 {
+        return host_enum(ctx, how, 0, 0, 1);
+    }
+    return new_result(ctx, how, 1, tty_error(ctx, io_error_tag(e)));
+}
+
+// `io::tty::read_timeout(s, buf, ms)`, boxed: `Some(0)` when no input
+// came in time or the wait was cut short, `None` at the input's end.
+#[no_alloc]
+fn tty_read(int ctx, int s, int buf, int ms) -> int {
+    let fd = stream_fd(s);
+    if fd < 0 {
+        return io_ok_err(ctx, IO_ALREADY_CLOSED);
+    }
+    let _ = tty_watch();
+    let p = wrapping_add(state(ctx), RT_PAIR);
+    let until = 0;
+    if ms > 2147483647 {
+        ms = 2147483647;
+    }
+    if ms > 0 {
+        until = wrapping_add(clock_nanos(ctx, 1), wrapping_mul(ms, 1000000));
+    }
+    let r = 0;
+    let waits = true;
+    while waits {
+        store32(p, fd);
+        store32(wrapping_add(p, 4), 1);
+        let slice = ms;
+        if stop_armed() && (ms < 0 || ms > STOP_MILLIS) {
+            slice = STOP_MILLIS;
+        }
+        r = c_int(poll(p, 1, slice));
+        if stop_due(ctx) {
+            return 0;
+        }
+        waits = r == 0 && slice != ms && !stopping();
+        if waits && ms > 0 {
+            ms = poll_millis(wrapping_sub(until, clock_nanos(ctx, 1)));
+            waits = clock_nanos(ctx, 1) < until;
+        }
+    }
+    if r < 0 && errno_value() != 4 {
+        return io_ok_err(ctx, io_error_tag(errno_value()));
+    }
+    if r <= 0 {
+        return io_ok(ctx, new_some(ctx, 0));
+    }
+    let seen = load32(wrapping_add(p, 4)) >> 16;
+    if seen & 32 != 0 {
+        return io_ok_err(ctx, IO_ALREADY_CLOSED);
+    }
+    if seen & 1 == 0 && seen & 16 != 0 {
+        return io_ok(ctx, unit_enum(ctx, 0));
+    }
+    r = read_some(ctx, s, buf);
+    if r == -1 {
+        return io_ok(ctx, unit_enum(ctx, 0));
+    }
+    if r == -2 {
+        r = 0;
+    }
+    if r < 0 {
+        return io_ok_err(ctx, wrapping_sub(-2, r));
+    }
+    return io_ok(ctx, new_some(ctx, r));
+}
+
+// Boxed `Err` of the `TtyError` for `IoError` variant `e`.
+#[no_alloc]
+fn io_ok_err(int ctx, int e) -> int {
+    let o = new_enum(ctx, 1, 0, 1, WORD_POINTER);
+    let v = tty_error(ctx, e);
+    store64(store_at(o), v);
+    rc(ctx, v, 0);
+    return o;
+}
+
+// `coil_native_host_tty`: ids 166 to 173.
+#[no_alloc]
+fn host_tty(int ctx, int id, int how, int args, int n) -> int {
+    let _ = note_host(ctx, id);
+    if id == 172 {
+        let _ = tty_watch();
+        let at = wrapping_add(coil_rt_global(), G_RESIZED);
+        return cas64(at, 1, 0);
+    }
+    let s = load64(args);
+    let fd = stream_fd(s);
+    if id == 166 {
+        if fd < 0 || ((fd == 1 || fd == 2) && load64(wrapping_add(state(ctx), RT_CAPTURE)) != 0) {
+            return 0;
+        }
+        return c_int(isatty(fd));
+    }
+    if id == 171 {
+        return tty_read(ctx, s, load64(wrapping_add(args, 8)), load64(wrapping_add(args, 16)));
+    }
+    let out = wrapping_add(state(ctx), RT_PAIR);
+    if id == 170 {
+        if fd < 0 || tty_device(fd, out) == 0 {
+            return 0;
+        }
+        let _ = g_lock(1);
+        let found = tty_find(load64(out), load64(wrapping_add(out, 8)));
+        let _ = g_lock(0);
+        if found != 0 {
+            return 1;
+        }
+        return 0;
+    }
+    if id == 173 {
+        if fd < 0 {
+            return 0;
+        }
+        return 1;
+    }
+    if fd < 0 {
+        return new_result(ctx, how, 1, tty_error(ctx, IO_ALREADY_CLOSED));
+    }
+    if id == 169 {
+        return tty_done(ctx, how, tty_leave(ctx, fd));
+    }
+    if id == 168 {
+        if c_int(isatty(fd)) != 1 {
+            return new_result(ctx, how, 1, tty_error(ctx, -1));
+        }
+        return tty_done(
+            ctx,
+            how,
+            tty_enter(ctx, fd, load64(wrapping_add(args, 8)), load64(wrapping_add(args, 16))),
+        );
+    }
+    // The size; a standard stream that is no terminal takes another's.
+    let ok = tty_window(fd, out);
+    if fd <= 2 {
+        if ok == 0 {
+            ok = tty_window(1, out);
+        }
+        if ok == 0 {
+            ok = tty_window(0, out);
+        }
+        if ok == 0 {
+            ok = tty_window(2, out);
+        }
+    }
+    if ok == 0 {
+        return new_result(ctx, how, 1, tty_error(ctx, -1));
+    }
+    let cols = load64(out);
+    let rows = load64(wrapping_add(out, 8));
+    let t = new_enum(ctx, LAYOUT_PRODUCT_TAG, 0, 2, 0);
+    store64(store_at(t), cols);
+    store64(wrapping_add(store_at(t), 8), rows);
+    return new_result(ctx, how, 0, t);
+}
+
+// ---------------------------------------------------------------------
+// Child processes (`machine::process`). A record per child, on the global
+// block's list from its start until it was both released and reaped.
+
+const CP_NEXT = 0;
+
+const CP_ID = 8;
+
+const CP_PID = 16;
+
+// How it ended (`waitpid`'s status), and whether it did.
+const CP_STATUS = 24;
+
+const CP_ENDED = 32;
+
+// Its three pipes' ends here, each a descriptor and 1 (0: none).
+const CP_PIPES = 40;
+
+// Whether it ends when this program does; the natives at work on it; and
+// whether its handle is gone.
+const CP_TIED = 64;
+
+const CP_BUSY = 72;
+
+const CP_GONE = 80;
+
+const CP_BYTES = 88;
+
+// Child `id`'s record, kept until `child_leave`, or 0.
+#[no_alloc]
+fn child_enter(int id) -> int {
+    let _ = g_lock(1);
+    let c = load64(wrapping_add(coil_rt_global(), G_CHILDREN));
+    while c != 0 && (load64(wrapping_add(c, CP_ID)) != id || load64(wrapping_add(c, CP_GONE)) != 0) {
+        c = load64(c);
+    }
+    if c != 0 {
+        store64(wrapping_add(c, CP_BUSY), wrapping_add(load64(wrapping_add(c, CP_BUSY)), 1));
+    }
+    let _ = g_lock(0);
+    return c;
+}
+
+// Note how child `c` ended, if it has: whether it has. The caller holds
+// the lock, so its pid is not another process's while a signal is sent.
+#[no_alloc]
+fn child_ended(int c) -> bool {
+    if load64(wrapping_add(c, CP_ENDED)) != 0 {
+        return true;
+    }
+    let at = wrapping_add(c, CP_STATUS);
+    store64(at, 0);
+    let r = c_int(waitpid(load64(wrapping_add(c, CP_PID)), at, 1));
+    if r == 0 || (r < 0 && errno_value() == 4) {
+        return false;
+    }
+    if r < 0 {
+        // Something else waited for it: how it ended is lost.
+        store64(at, 65280);
+    }
+    store64(wrapping_add(c, CP_ENDED), 1);
+    return true;
+}
+
+// The exit code of ended child `c`, or 128 and the signal that ended it.
+#[no_alloc]
+fn child_code(int c) -> int {
+    let st = load64(wrapping_add(c, CP_STATUS));
+    if st & 127 != 0 {
+        return wrapping_add(128, st & 127);
+    }
+    return (st >> 8) & 255;
+}
+
+// Close child `c`'s pipe `which` held here.
+#[no_alloc]
+fn child_shut(int c, int which) -> int {
+    let at = wrapping_add(c, wrapping_add(CP_PIPES, wrapping_mul(which, 8)));
+    let fd = load64(at);
+    if fd != 0 {
+        store64(at, 0);
+        close(wrapping_sub(fd, 1));
+    }
+    return 0;
+}
+
+// A native is done with child `c`. The last one, with the handle gone,
+// lets go of the record, or has a thread reap the child when it ends.
+#[no_alloc]
+fn child_leave(int c) -> int {
+    let _ = g_lock(1);
+    let busy = wrapping_sub(load64(wrapping_add(c, CP_BUSY)), 1);
+    store64(wrapping_add(c, CP_BUSY), busy);
+    if busy != 0 || load64(wrapping_add(c, CP_GONE)) == 0 {
+        return g_lock(0);
+    }
+    let i = 0;
+    while i < 3 {
+        let _ = child_shut(c, i);
+        i = wrapping_add(i, 1);
+    }
+    if child_ended(c) {
+        let at = wrapping_add(coil_rt_global(), G_CHILDREN);
+        while load64(at) != c {
+            at = load64(at);
+        }
+        store64(at, load64(c));
+        free(c);
+        return g_lock(0);
+    }
+    let _ = g_lock(0);
+    let a = calloc(1, 128);
+    if a == 0 {
+        out_of_memory();
+    }
+    let _ = pthread_attr_init(a);
+    let _ = pthread_attr_setstacksize(a, 131072);
+    let _ = pthread_attr_setdetachstate(a, 1);
+    // Refused: the system reaps it when this process ends.
+    let _ = pthread_create(wrapping_add(a, 96), a, coil_rt_code_reap_main(), c);
+    let _ = pthread_attr_destroy(a);
+    free(a);
+    return 0;
+}
+
+// Sleep until child `c` ends, without reaping it.
+#[no_alloc]
+fn child_sleep(int c) -> int {
+    let info = calloc(1, 256);
+    if info == 0 {
+        out_of_memory();
+    }
+    // `P_PID`; `WEXITED | WNOWAIT`.
+    let pid = load64(wrapping_add(c, CP_PID));
+    let r = -1;
+    while r != 0 {
+        r = c_int(waitid(1, pid, info, 16777220));
+        if r != 0 && errno_value() != 4 {
+            r = 0;
+        }
+    }
+    free(info);
+    return 0;
+}
+
+// A thread that waits for released child `c`, so it is not left a zombie.
+#[no_alloc]
+fn reap_main(int c) -> int {
+    let _ = child_sleep(c);
+    let _ = g_lock(1);
+    store64(wrapping_add(c, CP_BUSY), 1);
+    let _ = child_ended(c);
+    let _ = g_lock(0);
+    return child_leave(c);
+}
+
+// Ask the children tied to this program to end, once each.
+#[no_alloc]
+fn tied_stop() -> int {
+    let _ = g_lock(1);
+    let c = load64(wrapping_add(coil_rt_global(), G_CHILDREN));
+    while c != 0 {
+        if load64(wrapping_add(c, CP_TIED)) != 0 && !child_ended(c) {
+            let _ = kill(load64(wrapping_add(c, CP_PID)), 15);
+        }
+        store64(wrapping_add(c, CP_TIED), 0);
+        c = load64(c);
+    }
+    return g_lock(0);
+}
+
+// The process ends (`atexit`).
+#[no_alloc]
+fn tied_exit(int a) -> int {
+    return tied_stop();
+}
+
+// The strings of array `a` as C texts, an array that ends with 0 (after
+// the text `first`, if there is one): `texts_free` it. 0 when one is no
+// string or has a NUL.
+#[no_alloc]
+fn c_texts(int a, int first) -> int {
+    let n = 0;
+    if a != 0 && load8(a) == KIND_ARRAY {
+        n = len(a);
+    }
+    let out = calloc(wrapping_add(n, 2), 8);
+    if out == 0 {
+        out_of_memory();
+    }
+    let at = 0;
+    if first != 0 {
+        store64(out, first);
+        at = 1;
+    }
+    let i = 0;
+    while i < n {
+        let c = c_text(wd(load64(wrapping_add(a, LAYOUT_ARRAY_PTR_AT)), i));
+        if c == 0 {
+            let _ = texts_free(out);
+            return 0;
+        }
+        wd_set(out, at, c);
+        at = wrapping_add(at, 1);
+        i = wrapping_add(i, 1);
+    }
+    return out;
+}
+
+#[no_alloc]
+fn texts_free(int t) -> int {
+    let i = 0;
+    while t != 0 && wd(t, i) != 0 {
+        free(wd(t, i));
+        i = wrapping_add(i, 1);
+    }
+    free(t);
+    return 0;
+}
+
+// The value in environment entry `e` when it is `key`'s, or 0.
+#[no_alloc]
+fn env_value(int e, int key) -> int {
+    let n = c_len(key);
+    let i = 0;
+    while i < n {
+        if load8(wrapping_add(e, i)) != load8(wrapping_add(key, i)) {
+            return 0;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if load8(wrapping_add(e, n)) != 61 {
+        return 0;
+    }
+    return wrapping_add(e, wrapping_add(n, 1));
+}
+
+// The first `n` entries of environment `env` without `key`'s: how many.
+#[no_alloc]
+fn env_without(int env, int n, int key) -> int {
+    let i = 0;
+    let to = 0;
+    while i < n {
+        let e = wd(env, i);
+        if env_value(e, key) == 0 {
+            wd_set(env, to, e);
+            to = wrapping_add(to, 1);
+        } else {
+            free(e);
+        }
+        i = wrapping_add(i, 1);
+    }
+    i = to;
+    while i < n {
+        wd_set(env, i, 0);
+        i = wrapping_add(i, 1);
+    }
+    return to;
+}
+
+// A copy of the `n` bytes at `p`, then `extra` more zero bytes.
+#[no_alloc]
+fn text_copy(int p, int n, int extra) -> int {
+    let c = calloc(1, wrapping_add(n, wrapping_add(extra, 1)));
+    if c == 0 {
+        out_of_memory();
+    }
+    memcpy(c, p, n);
+    return c;
+}
+
+// A child's environment: this process's (none with `clear`) without the
+// keys `without` names, with the pairs of `pairs` set (`texts_free` it).
+#[no_alloc]
+fn child_env(int clear, int without, int pairs) -> int {
+    let from = load64(coil_rt_environ());
+    let n = 0;
+    while clear == 0 && from != 0 && wd(from, n) != 0 {
+        n = wrapping_add(n, 1);
+    }
+    let more = 0;
+    while wd(pairs, more) != 0 {
+        more = wrapping_add(more, 1);
+    }
+    let env = calloc(wrapping_add(n, wrapping_add(more, 1)), 8);
+    if env == 0 {
+        out_of_memory();
+    }
+    let i = 0;
+    while i < n {
+        wd_set(env, i, text_copy(wd(from, i), c_len(wd(from, i)), 0));
+        i = wrapping_add(i, 1);
+    }
+    i = 0;
+    while wd(without, i) != 0 {
+        n = env_without(env, n, wd(without, i));
+        i = wrapping_add(i, 1);
+    }
+    i = 0;
+    while wrapping_add(i, 1) < more {
+        let key = wd(pairs, i);
+        let v = wd(pairs, wrapping_add(i, 1));
+        n = env_without(env, n, key);
+        let k = c_len(key);
+        let e = text_copy(key, k, wrapping_add(c_len(v), 1));
+        store8(wrapping_add(e, k), 61);
+        memcpy(wrapping_add(e, wrapping_add(k, 1)), v, c_len(v));
+        wd_set(env, n, e);
+        n = wrapping_add(n, 1);
+        i = wrapping_add(i, 2);
+    }
+    return env;
+}
+
+// Start `argv` with `posix_spawn`: 0, or the `errno` it failed with. A
+// name without a slash is looked for in the child's `PATH`.
+#[no_alloc]
+fn spawn_search(int ctx, int pid, int actions, int attr, int argv, int env) -> int {
+    let name = load64(argv);
+    let n = c_len(name);
+    let i = 0;
+    while i < n && load8(wrapping_add(name, i)) != 47 {
+        i = wrapping_add(i, 1);
+    }
+    if i < n || n == 0 {
+        if n == 0 {
+            return 2;
+        }
+        return c_int(posix_spawn(pid, name, actions, attr, argv, env));
+    }
+    let path = msg_text(ctx, MSG_DEFAULT_PATH);
+    i = 0;
+    while wd(env, i) != 0 {
+        let v = env_value(wd(env, i), msg_text(ctx, MSG_PATH));
+        if v != 0 {
+            path = v;
+        }
+        i = wrapping_add(i, 1);
+    }
+    let e = 2;
+    let denied = false;
+    let more = true;
+    while more {
+        let k = 0;
+        while load8(wrapping_add(path, k)) != 0 && load8(wrapping_add(path, k)) != 58 {
+            k = wrapping_add(k, 1);
+        }
+        let file = text_copy(path, k, wrapping_add(n, 1));
+        // An empty entry is the current directory.
+        let at = k;
+        if k > 0 {
+            store8(wrapping_add(file, k), 47);
+            at = wrapping_add(k, 1);
+        }
+        memcpy(wrapping_add(file, at), name, n);
+        e = c_int(posix_spawn(pid, file, actions, attr, argv, env));
+        free(file);
+        if e == 13 {
+            denied = true;
+        }
+        more = (e == 2 || e == 13 || e == 20) && load8(wrapping_add(path, k)) != 0;
+        path = wrapping_add(path, wrapping_add(k, 1));
+    }
+    if denied && (e == 2 || e == 20) {
+        return 13;
+    }
+    return e;
+}
+
+// Child stream `which` as `mode` says (0 this process's, 1 a pipe, 2
+// `/dev/null`), in `actions`; a pipe's end here goes to `ends` as a
+// descriptor and 1, the child's to `ends + 24`. 0, or an `errno`.
+#[no_alloc]
+fn spawn_stream(int ctx, int actions, int which, int mode, int ends) -> int {
+    if mode == 0 {
+        return 0;
+    }
+    if mode == 2 {
+        let null = msg_text(ctx, MSG_DEV_NULL);
+        return c_int(posix_spawn_file_actions_addopen(actions, which, null, 2, 0));
+    }
+    if mode != 1 {
+        return 22;
+    }
+    let at = wrapping_add(ends, wrapping_mul(which, 8));
+    if c_int(pipe(wrapping_add(ends, 48))) != 0 {
+        return errno_value();
+    }
+    let both = load64(wrapping_add(ends, 48));
+    let out = both & 4294967295;
+    let into = (both >> 32) & 4294967295;
+    // `F_SETFD`, `FD_CLOEXEC`: neither end leaks into another child.
+    let _ = fcntl(out, 2, 1);
+    let _ = fcntl(into, 2, 1);
+    let mine = out;
+    let theirs = into;
+    if which == 0 {
+        mine = into;
+        theirs = out;
+    }
+    store64(at, wrapping_add(mine, 1));
+    store64(wrapping_add(at, 24), wrapping_add(theirs, 1));
+    return c_int(posix_spawn_file_actions_adddup2(actions, theirs, which));
+}
+
+// Start `argv` with environment `env` in directory `cwd` (0: this one's)
+// as `flags` say: the child's id, or `-1 - errno`. Bits 0 to 5 of the
+// flags are the streams', two each; 7 is a process group of its own, 8
+// that it ends with this program.
+#[no_alloc]
+fn child_start(int ctx, int argv, int env, int cwd, int flags) -> int {
+    let actions = calloc(1, 512);
+    let attr = calloc(1, 512);
+    let c = calloc(1, CP_BYTES);
+    let ends = calloc(1, 64);
+    if actions == 0 || attr == 0 || c == 0 || ends == 0 {
+        out_of_memory();
+    }
+    let _ = posix_spawn_file_actions_init(actions);
+    let _ = posix_spawnattr_init(attr);
+    // One child starts at a time, so no pipe end leaks into another.
+    let _ = g_lock(1);
+    let e = 0;
+    let i = 0;
+    while i < 3 && e == 0 {
+        e = spawn_stream(ctx, actions, i, (flags >> wrapping_mul(i, 2)) & 3, ends);
+        i = wrapping_add(i, 1);
+    }
+    if e == 0 && cwd != 0 {
+        e = c_int(posix_spawn_file_actions_addchdir_np(actions, cwd));
+    }
+    // The child takes no signal mask of ours, and `SIGPIPE`'s default.
+    let how = 12;
+    let set = wrapping_add(attr, 376);
+    let _ = posix_spawnattr_setsigmask(attr, set);
+    store64(set, 4096);
+    let _ = posix_spawnattr_setsigdefault(attr, set);
+    if (flags >> 7) & 1 != 0 {
+        how = 14;
+        let _ = posix_spawnattr_setpgroup(attr, 0);
+    }
+    let _ = posix_spawnattr_setflags(attr, how);
+    if e == 0 {
+        e = spawn_search(ctx, wrapping_add(c, CP_PID), actions, attr, argv, env);
+    }
+    i = 0;
+    while i < 3 {
+        let at = wrapping_add(ends, wrapping_mul(i, 8));
+        let theirs = load64(wrapping_add(at, 24));
+        if theirs != 0 {
+            close(wrapping_sub(theirs, 1));
+        }
+        store64(wrapping_add(c, wrapping_add(CP_PIPES, wrapping_mul(i, 8))), load64(at));
+        i = wrapping_add(i, 1);
+    }
+    let id = wrapping_sub(-1, e);
+    if e == 0 {
+        let g = coil_rt_global();
+        id = wrapping_add(load64(wrapping_add(g, G_IDS)), 1);
+        store64(wrapping_add(g, G_IDS), id);
+        store64(wrapping_add(c, CP_ID), id);
+        store64(wrapping_add(c, CP_PID), c_int(load64(wrapping_add(c, CP_PID))));
+        store64(wrapping_add(c, CP_TIED), (flags >> 8) & 1);
+        store64(c, load64(wrapping_add(g, G_CHILDREN)));
+        store64(wrapping_add(g, G_CHILDREN), c);
+    } else {
+        i = 0;
+        while i < 3 {
+            let _ = child_shut(c, i);
+            i = wrapping_add(i, 1);
+        }
+        free(c);
+    }
+    let _ = g_lock(0);
+    if e == 0 && (flags >> 8) & 1 != 0 && g_once(GI_TIED) {
+        let _ = atexit(coil_rt_code_tied_exit());
+    }
+    let _ = posix_spawn_file_actions_destroy(actions);
+    let _ = posix_spawnattr_destroy(attr);
+    free(actions);
+    free(attr);
+    free(ends);
+    return id;
+}
+
+// `process_spawn(program, args, env, env_remove, cwd, flags)`.
+#[no_alloc]
+fn child_spawn(int ctx, int how, int args) -> int {
+    let program = c_text(load64(args));
+    let cwd = c_text(load64(wrapping_add(args, 32)));
+    let pairs = c_texts(load64(wrapping_add(args, 16)), 0);
+    let without = c_texts(load64(wrapping_add(args, 24)), 0);
+    let argv = 0;
+    if program != 0 {
+        argv = c_texts(load64(wrapping_add(args, 8)), program);
+    }
+    let flags = load64(wrapping_add(args, 40));
+    let id = -23;
+    if argv != 0 && cwd != 0 && pairs != 0 && without != 0 {
+        let env = child_env((flags >> 6) & 1, without, pairs);
+        let dir = cwd;
+        if load8(cwd) == 0 {
+            dir = 0;
+        }
+        id = child_start(ctx, argv, env, dir, flags);
+        let _ = texts_free(env);
+    }
+    let _ = texts_free(argv);
+    let _ = texts_free(pairs);
+    let _ = texts_free(without);
+    free(cwd);
+    if id < 0 {
+        return errno_err(ctx, how, wrapping_sub(-1, id));
+    }
+    return host_enum(ctx, how, 0, id, 1);
+}
+
+// This thread blocks outside the pool's sight (`on` 1), or is done to.
+#[no_alloc]
+fn blocking(int ctx, int on) -> int {
+    if load64(wrapping_add(home(state(ctx)), RT_POOL)) != 0 {
+        return pool_blocked(ctx, on);
+    }
+    return 0;
+}
+
+// Wait for child `c` to end: 1 once it has, 0 when a stop cut it short.
+#[no_alloc]
+fn child_wait(int ctx, int c) -> int {
+    let _ = blocking(ctx, 1);
+    let ended = 0;
+    let waits = true;
+    while waits {
+        if !stop_armed() {
+            let _ = child_sleep(c);
+        }
+        let _ = g_lock(1);
+        if child_ended(c) {
+            ended = 1;
+        }
+        let _ = g_lock(0);
+        waits = ended == 0 && !stopping();
+        if waits && stop_armed() {
+            let _ = sleep_nanos(ctx, STOP_SLICE);
+        }
+    }
+    let _ = blocking(ctx, 0);
+    return ended;
+}
+
+// Read what comes on child `c`'s output and error pipes to their ends, to
+// the buffers at `to` (three words each: the bytes, how many, the room).
+// 0, an `errno`, or -1 when a stop cut it short.
+#[no_alloc]
+fn child_drain(int ctx, int c, int to) -> int {
+    let p = calloc(2, 8);
+    if p == 0 {
+        out_of_memory();
+    }
+    let e = 0;
+    let left = 1;
+    while left != 0 && e == 0 {
+        left = 0;
+        let i = 0;
+        while i < 2 {
+            let fd = load64(
+                wrapping_add(c, wrapping_add(wrapping_add(CP_PIPES, 8), wrapping_mul(i, 8))),
+            );
+            store32(wrapping_add(p, wrapping_mul(i, 8)), wrapping_sub(fd, 1));
+            store32(wrapping_add(p, wrapping_add(4, wrapping_mul(i, 8))), 1);
+            if fd != 0 {
+                left = 1;
+            }
+            i = wrapping_add(i, 1);
+        }
+        let ms = -1;
+        if stop_armed() {
+            ms = STOP_MILLIS;
+        }
+        let r = 0;
+        if left != 0 {
+            r = c_int(poll(p, 2, ms));
+        }
+        if r < 0 && errno_value() != 4 {
+            e = errno_value();
+        }
+        if stopping() {
+            e = -1;
+        }
+        i = 0;
+        while i < 2 && r > 0 && e == 0 {
+            if load32(wrapping_add(p, wrapping_add(4, wrapping_mul(i, 8)))) >> 16 != 0 {
+                let b = wrapping_add(to, wrapping_mul(i, 24));
+                let used = load64(wrapping_add(b, 8));
+                if wrapping_sub(load64(wrapping_add(b, 16)), used) < 4096 {
+                    let room = wrapping_add(wrapping_mul(used, 2), 8192);
+                    let grown = realloc(load64(b), room);
+                    if grown == 0 {
+                        out_of_memory();
+                    }
+                    store64(b, grown);
+                    store64(wrapping_add(b, 16), room);
+                }
+                let got = read(
+                    load32(wrapping_add(p, wrapping_mul(i, 8))),
+                    wrapping_add(load64(b), used),
+                    wrapping_sub(load64(wrapping_add(b, 16)), used),
+                );
+                if got > 0 {
+                    store64(wrapping_add(b, 8), wrapping_add(used, got));
+                } else if got == 0 {
+                    let _ = child_shut(c, wrapping_add(i, 1));
+                } else if errno_value() != 4 && errno_value() != 11 {
+                    e = errno_value();
+                }
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    free(p);
+    return e;
+}
+
+// `process_output(id)`: read both pipes to their ends, then wait.
+#[no_alloc]
+fn child_output(int ctx, int how, int c) -> int {
+    let to = calloc(6, 8);
+    if to == 0 {
+        out_of_memory();
+    }
+    let _ = child_shut(c, 0);
+    let _ = blocking(ctx, 1);
+    let e = child_drain(ctx, c, to);
+    let _ = blocking(ctx, 0);
+    if e == 0 && child_wait(ctx, c) == 0 {
+        e = -1;
+    }
+    let out = load64(to);
+    let err = load64(wrapping_add(to, 24));
+    if e != 0 {
+        free(out);
+        free(err);
+        free(to);
+        if stop_due(ctx) {
+            return 0;
+        }
+        if e < 0 {
+            e = 5;
+        }
+        return errno_err(ctx, how, e);
+    }
+    let a = lossy_string(ctx, out, load64(wrapping_add(to, 8)));
+    rc(ctx, a, 0);
+    let b = lossy_string(ctx, err, load64(wrapping_add(to, 32)));
+    rc(ctx, b, 0);
+    free(out);
+    free(err);
+    free(to);
+    let t = new_enum(ctx, LAYOUT_PRODUCT_TAG, 0, 3, (WORD_POINTER << 2) | (WORD_POINTER << 4));
+    store64(store_at(t), child_code(c));
+    store64(wrapping_add(store_at(t), 8), a);
+    store64(wrapping_add(store_at(t), 16), b);
+    return new_result(ctx, how, 0, t);
+}
+
+// The natives on child `c`, ids 181 to 188.
+#[no_alloc]
+fn child_native(int ctx, int id, int how, int c, int a1) -> int {
+    if id == 181 {
+        let o = 0;
+        if a1 >= 0 && a1 <= 2 {
+            let at = wrapping_add(c, wrapping_add(CP_PIPES, wrapping_mul(a1, 8)));
+            let _ = g_lock(1);
+            let fd = load64(at);
+            store64(at, 0);
+            let _ = g_lock(0);
+            if fd != 0 {
+                o = new_stream(ctx, wrapping_sub(fd, 1));
+            }
+        }
+        if o == 0 {
+            return host_option(ctx, how, 0, 0, -1);
+        }
+        return some_of(ctx, how, o);
+    }
+    if id == 182 {
+        let _ = child_shut(c, 0);
+        if child_wait(ctx, c) == 0 {
+            if stop_due(ctx) {
+                return 0;
+            }
+            return errno_err(ctx, how, 5);
+        }
+        if stop_due(ctx) {
+            return 0;
+        }
+        return host_enum(ctx, how, 0, child_code(c), 1);
+    }
+    if id == 184 {
+        return child_output(ctx, how, c);
+    }
+    if id == 187 {
+        return host_enum(ctx, how, 0, load64(wrapping_add(c, CP_PID)), 1);
+    }
+    let _ = g_lock(1);
+    let ended = child_ended(c);
+    let e = 0;
+    if id == 185 || id == 186 {
+        let sig = 9;
+        if id == 186 {
+            sig = a1;
+        }
+        if ended || sig != c_int(sig) {
+            // `kill` on one that ended is not an error.
+            if id == 186 {
+                e = 22;
+            }
+        } else if c_int(kill(load64(wrapping_add(c, CP_PID)), sig)) != 0 {
+            e = errno_value();
+        }
+    } else if id == 188 {
+        store64(wrapping_add(c, CP_GONE), 1);
+    }
+    let _ = g_lock(0);
+    if id == 183 {
+        if ended {
+            return io_ok(ctx, new_some(ctx, child_code(c)));
+        }
+        return io_ok(ctx, unit_enum(ctx, 0));
+    }
+    if id == 188 {
+        return 0;
+    }
+    if e != 0 {
+        return errno_err(ctx, how, e);
+    }
+    return host_enum(ctx, how, 0, 0, 1);
+}
+
+// `coil_native_host_process`: ids 180 to 188.
+#[no_alloc]
+fn host_process(int ctx, int id, int how, int args, int n) -> int {
+    let _ = note_host(ctx, id);
+    if id == 180 {
+        return child_spawn(ctx, how, args);
+    }
+    let a1 = 0;
+    if n > 1 {
+        a1 = load64(wrapping_add(args, 8));
+    }
+    let c = child_enter(load64(args));
+    if c == 0 {
+        if id == 188 {
+            return 0;
+        }
+        if id == 181 {
+            return host_option(ctx, how, 0, 0, -1);
+        }
+        if id == 183 {
+            return io_err(ctx, IO_ALREADY_CLOSED);
+        }
+        return host_enum(ctx, how, 1, unit_enum(ctx, IO_ALREADY_CLOSED), 1);
+    }
+    let r = child_native(ctx, id, how, c, a1);
+    let _ = child_leave(c);
+    return r;
+}
+
+// ---------------------------------------------------------------------
+// Signals (`machine::signals`, docs/internals/signals.md). The handler the
+// system calls only writes the signal's number to a pipe; one thread reads
+// it and runs the program's handlers, each as a job of its own.
+
+// A handler: the next one, its token, its signal, the function and the
+// statics it starts with, how many hold it and whether it was removed.
+const SH_TOKEN = 8;
+
+const SH_SIG = 16;
+
+const SH_WORD = 24;
+
+const SH_STATICS = 32;
+
+const SH_REFS = 40;
+
+const SH_GONE = 48;
+
+const SH_BYTES = 56;
+
+// `common::SIGNAL_*`.
+const SIG_FORBIDDEN = -1;
+
+const SIG_UNSUPPORTED = -2;
+
+const SIG_IN_USE = -3;
+
+const SIG_CONTINUE = -1;
+
+// The process's handler of a signal with registered ones.
+#[no_alloc]
+fn sig_note(int sig) -> int {
+    let errno = __errno_location();
+    let was = load32(errno);
+    let g = coil_rt_global();
+    let n = c_int(sig);
+    if n == 28 {
+        store64(wrapping_add(g, G_RESIZED), 1);
+    }
+    let fd = load64(wrapping_add(g, G_PIPE));
+    if fd != 0 {
+        // One word per signal holds its number as a byte.
+        let at = wrapping_add(g, wrapping_add(G_NUMBERS, n));
+        store8(at, n);
+        let _ = write(wrapping_sub(fd, 1), at, 1);
+    }
+    store32(errno, was);
+    return 0;
+}
+
+// End the process: exit with `code` (`how` 0), or as signal `code` would.
+#[no_alloc]
+fn stop_end(int how, int code) -> int {
+    let _ = tied_stop();
+    if how == 0 {
+        exit(code);
+        return 0;
+    }
+    let _ = tty_restore_all();
+    let _ = sig_reraise(code);
+    // Its default is to ignore it: as a shell reports a signal.
+    exit(wrapping_add(128, code));
+    return 0;
+}
+
+// Take the calls the thread of context `c` runs, if it runs any.
+#[no_alloc]
+fn stop_thread(int c) -> int {
+    let rt = state(c);
+    if load64(wrapping_add(rt, RT_REAL)) == 0 {
+        return 0;
+    }
+    let _ = cas64(wrapping_add(rt, RT_STOPPED), 0, 1);
+    store64(wrapping_add(c, LAYOUT_CTX_STACK_LIMIT), -1);
+    return 0;
+}
+
+// A handler ends the program (`stop_end`): every thread unwinds first. A
+// second request ends it at once.
+#[no_alloc]
+fn stop_request(int ctx, int how, int code) -> int {
+    let g = coil_rt_global();
+    let _ = g_lock(1);
+    if load64(wrapping_add(g, G_STOP)) != 0 {
+        let _ = g_lock(0);
+        return stop_end(how, code);
+    }
+    store64(wrapping_add(g, G_HOW), how);
+    store64(wrapping_add(g, G_CODE), code);
+    let _ = cas64(wrapping_add(g, G_STOP), 0, 1);
+    let _ = g_lock(0);
+    let p = th_pool(ctx);
+    let _ = pthread_mutex_lock(p);
+    let _ = stop_thread(load64(wrapping_add(p, P_CTX)));
+    let c = load64(wrapping_add(p, P_CTXS));
+    while c != 0 {
+        let _ = stop_thread(c);
+        c = load64(wrapping_add(state(c), RT_NEXT_CTX));
+    }
+    let _ = pthread_mutex_unlock(p);
+    // Waits return early from here on.
+    let _ = cas64(wrapping_add(g, G_STOP), 1, 2);
+    return 0;
+}
+
+// Copy statics `from` for a job, as `thread::spawn` does.
+#[no_alloc]
+fn sig_statics(int ctx, int from) -> int {
+    let n = load64(wrapping_add(ctx, LAYOUT_CTX_STATICS_LEN));
+    let to = calloc(wrapping_add(n, 1), 8);
+    if to == 0 {
+        out_of_memory();
+    }
+    let i = 0;
+    while i < n {
+        wd_set(to, i, x_cross(ctx, wd(from, i), 1));
+        i = wrapping_add(i, 1);
+    }
+    return to;
+}
+
+// Handler `h` loses an owner.
+#[no_alloc]
+fn sig_let_go(int ctx, int h) -> int {
+    if fetch_add64(wrapping_add(h, SH_REFS), -1) != 1 {
+        return 0;
+    }
+    rc(ctx, load64(wrapping_add(h, SH_WORD)), 1);
+    let statics = load64(wrapping_add(h, SH_STATICS));
+    let i = load64(wrapping_add(ctx, LAYOUT_CTX_STATICS_LEN));
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        rc(ctx, wd(statics, i), 1);
+    }
+    free(statics);
+    free(h);
+    return 0;
+}
+
+// Run handler `h` for signal `sig` here, on the signal thread, and do what
+// it says: go on, exit with a code, or end by the signal (also when it
+// panicked).
+#[no_alloc]
+fn sig_run(int ctx, int h, int sig) -> int {
+    let g = coil_rt_global();
+    if load64(wrapping_add(g, G_STOP)) != 0 {
+        // The program unwinds for an earlier one: this ends it now.
+        return stop_end(1, sig);
+    }
+    let from = home(state(ctx));
+    store64(wrapping_add(state(ctx), RT_TYPES), load64(wrapping_add(from, RT_TYPES)));
+    store64(wrapping_add(state(ctx), RT_NTYPES), load64(wrapping_add(from, RT_NTYPES)));
+    let j = calloc(1, J_BYTES);
+    let words = calloc(2, 8);
+    if j == 0 || words == 0 {
+        out_of_memory();
+    }
+    let _ = w_init(j);
+    wd_set(words, 0, x_cross(ctx, load64(wrapping_add(h, SH_WORD)), 0));
+    wd_set(words, 1, sig);
+    store64(wrapping_add(j, J_WORDS), words);
+    store64(wrapping_add(j, J_COUNT), 2);
+    store64(wrapping_add(j, J_REFS), 1);
+    store64(wrapping_add(j, J_LATE), 1);
+    store64(wrapping_add(j, J_STATICS), sig_statics(ctx, load64(wrapping_add(h, SH_STATICS))));
+    let _ = job_run(ctx, j);
+    let end = load64(wrapping_add(j, J_END));
+    let r = load64(wrapping_add(j, J_RESULT));
+    let _ = job_drop(ctx, j);
+    if end == JE_OK && r == SIG_CONTINUE {
+        return 0;
+    }
+    if end == JE_OK && r >= 0 {
+        return stop_request(ctx, 0, r);
+    }
+    return stop_request(ctx, 1, sig);
+}
+
+// Run the handlers registered for `sig` now, in order.
+#[no_alloc]
+fn sig_dispatch(int ctx, int sig) -> int {
+    let head = wrapping_add(coil_rt_global(), G_HANDLERS);
+    let _ = g_lock(1);
+    let n = 0;
+    let h = load64(head);
+    while h != 0 {
+        n = wrapping_add(n, 1);
+        h = load64(h);
+    }
+    let list = calloc(wrapping_add(n, 1), 8);
+    if list == 0 {
+        out_of_memory();
+    }
+    n = 0;
+    h = load64(head);
+    while h != 0 {
+        if load64(wrapping_add(h, SH_SIG)) == sig {
+            let _ = fetch_add64(wrapping_add(h, SH_REFS), 1);
+            wd_set(list, n, h);
+            n = wrapping_add(n, 1);
+        }
+        h = load64(h);
+    }
+    let _ = g_lock(0);
+    let i = 0;
+    while i < n {
+        let _ = sig_run(ctx, wd(list, i), sig);
+        let _ = sig_let_go(ctx, wd(list, i));
+        i = wrapping_add(i, 1);
+    }
+    free(list);
+    return 0;
+}
+
+// The signal thread, on its context. It counts as a blocked worker while
+// it waits for a signal.
+#[no_alloc]
+fn sig_main(int ctx) -> int {
+    let fd = load64(wrapping_add(coil_rt_global(), G_PIPE_READ));
+    let at = wrapping_add(state(ctx), RT_PAIR);
+    while true {
+        let r = read(fd, at, 1);
+        if r == 1 {
+            let sig = load8(at);
+            let _ = pool_blocked(ctx, 0);
+            let _ = sig_dispatch(ctx, sig);
+            let _ = pool_blocked(ctx, 1);
+        } else if r == 0 || errno_value() != 4 {
+            return 0;
+        }
+    }
+}
+
+// Start the signal thread, once: 1 when it runs. The caller holds the
+// lock.
+#[no_alloc]
+fn sig_thread(int ctx) -> int {
+    let g = coil_rt_global();
+    if load64(wrapping_add(g, G_PIPE)) != 0 {
+        return 1;
+    }
+    let ends = wrapping_add(state(ctx), RT_PAIR);
+    if c_int(pipe(ends)) != 0 {
+        return 0;
+    }
+    let both = load64(ends);
+    let out = both & 4294967295;
+    let into = (both >> 32) & 4294967295;
+    let _ = fcntl(out, 2, 1);
+    let _ = fcntl(into, 2, 1);
+    // The write end never blocks the handler.
+    set_nonblocking(ctx, into);
+    store64(wrapping_add(g, G_PIPE_READ), out);
+    if th_launch(ctx, coil_rt_code_sig_main()) == 0 {
+        close(out);
+        close(into);
+        return 0;
+    }
+    store64(wrapping_add(g, G_PIPE), wrapping_add(into, 1));
+    return 1;
+}
+
+// 0, or why signal `sig` cannot be handled (`SIG_*`).
+#[no_alloc]
+fn sig_check(int sig) -> int {
+    if sig <= 0 || sig > 64 {
+        return SIG_UNSUPPORTED;
+    }
+    if sig == 9 || sig == 19 || sig == 11 || sig == 7 || sig == 8 || sig == 4 || sig == 5 {
+        return SIG_FORBIDDEN;
+    }
+    if sig_handler(sig) == -1 {
+        return SIG_UNSUPPORTED;
+    }
+    return 0;
+}
+
+// Whether handler address `h` is one the terminal natives installed.
+#[no_alloc]
+fn tty_owns(int h) -> bool {
+    return h == coil_rt_code_tty_signal() || h == coil_rt_code_tty_winch();
+}
+
+// The actions signals had before their first handler: one record each,
+// then a word whether it holds one. The caller holds the lock.
+#[no_alloc]
+fn sig_saved(int sig) -> int {
+    let cell = wrapping_add(coil_rt_global(), G_SAVED);
+    if load64(cell) == 0 {
+        let all = calloc(65, wrapping_add(SA_BYTES, 8));
+        if all == 0 {
+            out_of_memory();
+        }
+        store64(cell, all);
+    }
+    return wrapping_add(load64(cell), wrapping_mul(sig, wrapping_add(SA_BYTES, 8)));
+}
+
+// Install the process's handler for `sig`: 0 or `SIG_*`.
+#[no_alloc]
+fn sig_install(int sig) -> int {
+    let h = sig_handler(sig);
+    if h != 0 && h != 1 && !tty_owns(h) {
+        return SIG_IN_USE;
+    }
+    let old = sig_saved(sig);
+    let _ = sigaction(sig, 0, old);
+    if sig_set(sig, coil_rt_code_sig_note(), SA_RESTART) != 0 {
+        return SIG_UNSUPPORTED;
+    }
+    store64(wrapping_add(old, SA_BYTES), 1);
+    return 0;
+}
+
+// Give `sig` back the action it had.
+#[no_alloc]
+fn sig_uninstall(int sig) -> int {
+    let old = sig_saved(sig);
+    if load64(wrapping_add(old, SA_BYTES)) != 0 {
+        store64(wrapping_add(old, SA_BYTES), 0);
+        let _ = sigaction(sig, old, 0);
+    }
+    return 0;
+}
+
+// Whether `sig` has a handler. The caller holds the lock.
+#[no_alloc]
+fn sig_handled(int sig) -> bool {
+    let h = load64(wrapping_add(coil_rt_global(), G_HANDLERS));
+    while h != 0 {
+        if load64(wrapping_add(h, SH_SIG)) == sig {
+            return true;
+        }
+        h = load64(h);
+    }
+    return false;
+}
+
+// Remove the handlers with token `token`, or (0) those of `sig`; the last
+// one of a signal gives it its action back.
+#[no_alloc]
+fn sig_remove(int ctx, int token, int sig) -> int {
+    let gone = 0;
+    let _ = g_lock(1);
+    let at = wrapping_add(coil_rt_global(), G_HANDLERS);
+    while load64(at) != 0 {
+        let h = load64(at);
+        if (token != 0 && load64(wrapping_add(h, SH_TOKEN)) == token) ||
+           (token == 0 && load64(wrapping_add(h, SH_SIG)) == sig) {
+            store64(at, load64(h));
+            sig = load64(wrapping_add(h, SH_SIG));
+            store64(h, gone);
+            gone = h;
+        } else {
+            at = h;
+        }
+    }
+    if gone != 0 && !sig_handled(sig) {
+        let _ = sig_uninstall(sig);
+    }
+    let _ = g_lock(0);
+    while gone != 0 {
+        let next = load64(gone);
+        let _ = sig_let_go(ctx, gone);
+        gone = next;
+    }
+    return 0;
+}
+
+// `signal_on(sig, handler) -> int`: the handler's token, or `SIG_*`.
+#[no_alloc]
+fn sig_on(int ctx, int sig, int f) -> int {
+    let bad = sig_check(sig);
+    if bad != 0 {
+        return bad;
+    }
+    let h = calloc(1, SH_BYTES);
+    if h == 0 {
+        out_of_memory();
+    }
+    let w = x_cross(ctx, f, 0);
+    if x_failed(ctx) {
+        free(h);
+        return SIG_UNSUPPORTED;
+    }
+    store64(wrapping_add(h, SH_SIG), sig);
+    store64(wrapping_add(h, SH_WORD), w);
+    store64(
+        wrapping_add(h, SH_STATICS),
+        sig_statics(ctx, load64(wrapping_add(ctx, LAYOUT_CTX_STATICS))),
+    );
+    store64(wrapping_add(h, SH_REFS), 1);
+    let p = th_pool(ctx);
+    // `main`'s stack limit, unless it went to another stack since.
+    let m = load64(wrapping_add(p, P_CTX));
+    let _ = cas64(
+        wrapping_add(state(m), RT_REAL),
+        0,
+        load64(wrapping_add(m, LAYOUT_CTX_STACK_LIMIT)),
+    );
+    let g = coil_rt_global();
+    store64(wrapping_add(g, G_ARMED), 1);
+    let _ = g_lock(1);
+    let r = 0;
+    if !sig_handled(sig) {
+        if sig_thread(ctx) == 0 {
+            r = SIG_UNSUPPORTED;
+        } else {
+            r = sig_install(sig);
+        }
+    }
+    if r == 0 {
+        r = wrapping_add(load64(wrapping_add(g, G_TOKENS)), 1);
+        store64(wrapping_add(g, G_TOKENS), r);
+        store64(wrapping_add(h, SH_TOKEN), r);
+        let at = wrapping_add(g, G_HANDLERS);
+        while load64(at) != 0 {
+            at = load64(at);
+        }
+        store64(at, h);
+    }
+    let _ = g_lock(0);
+    if r < 0 {
+        let _ = sig_let_go(ctx, h);
+    }
+    return r;
+}
+
+// `signal_disposition(sig, ignore) -> int`: 0 or `SIG_*`.
+#[no_alloc]
+fn sig_disposition(int ctx, int sig, int ignore) -> int {
+    let bad = sig_check(sig);
+    if bad != 0 {
+        return bad;
+    }
+    let _ = sig_remove(ctx, 0, sig);
+    let h = sig_handler(sig);
+    let tty = tty_owns(h);
+    if h != 0 && h != 1 && !tty {
+        return SIG_IN_USE;
+    }
+    // The terminal's handler restores it, then does as the default does.
+    if ignore == 0 && tty {
+        return 0;
+    }
+    if sig_set(sig, ignore, 0) != 0 {
+        return SIG_UNSUPPORTED;
+    }
+    return 0;
+}
+
+// `coil_native_host_signal`: ids 250 to 254.
+#[no_alloc]
+fn host_signal(int ctx, int id, int how, int args, int n) -> int {
+    let _ = note_host(ctx, id);
+    if id == 252 {
+        if stopping() {
+            return 1;
+        }
+        return 0;
+    }
+    let a0 = load64(args);
+    if id == 251 {
+        if a0 > 0 {
+            return sig_remove(ctx, a0, 0);
+        }
+        return 0;
+    }
+    if id == 253 {
+        // `SIGINT`, `TERM`, `HUP`, `QUIT`, `USR1`, `USR2`, `WINCH`, `CHLD`,
+        // then `PIPE`, `ALRM`, `CONT`, a byte each.
+        if a0 >= 0 && a0 < 8 {
+            return (1232873635132280578 >> wrapping_mul(a0, 8)) & 255;
+        }
+        if a0 >= 8 && a0 < 11 {
+            return (1183245 >> wrapping_mul(wrapping_sub(a0, 8), 8)) & 255;
+        }
+        return -1;
+    }
+    let a1 = load64(wrapping_add(args, 8));
+    if id == 254 {
+        return sig_disposition(ctx, a0, a1);
+    }
+    return sig_on(ctx, a0, a1);
 }

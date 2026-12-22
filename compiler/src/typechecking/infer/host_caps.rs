@@ -31,7 +31,9 @@ impl Checker {
         bind_name: &str,
         range: Range<usize>,
     ) {
-        if !common::is_ffi_exec_symbol(symbol) {
+        // The runtime written in Coil is no program's code: what starts a
+        // process there is the granted `process::Command`.
+        if !common::is_ffi_exec_symbol(symbol) || self.current_module() == crate::macros::RT_MODULE {
             return;
         }
         self.ffi_exec_names.insert(bind_name.to_string());
@@ -47,7 +49,10 @@ impl Checker {
     }
 
     pub(super) fn gate_ffi_exec_call(&mut self, ident: &str, range: Range<usize>) {
-        if self.host_grants.allow_ffi_exec || !self.ffi_exec_names.contains(ident) {
+        if self.host_grants.allow_ffi_exec
+            || !self.ffi_exec_names.contains(ident)
+            || self.current_module() == crate::macros::RT_MODULE
+        {
             return;
         }
         let _ = self.error_with_help(
