@@ -1,0 +1,69 @@
+// A string built piece by piece shares one growing buffer: what is appended
+// to one prefix never shows in another string of the buffer, and a slice
+// kept past its string still reads its own bytes.
+use string::slice_bytes;
+use tests::assert;
+
+fn cut(string s, int from, int to) -> string {
+    return match slice_bytes(s, from, to) {
+        Result::Ok(part) => part,
+        Result::Err(_) => "",
+    };
+}
+
+fn built(int n) -> string {
+    let s = "";
+    let i = 0;
+    while i < n {
+        s = s + "0123456789";
+        i += 1;
+    }
+    return s;
+}
+
+test("two strings grow from one prefix") {
+    let s = built(20);
+    let a = s + "left";
+    let b = s + "right";
+    let c = a + "!";
+    assert!(s.len() == 200 && a.len() == 204 && b.len() == 205);
+    assert!(cut(a, 198, 204) == "89left");
+    assert!(cut(b, 198, 205) == "89right");
+    assert!(cut(c, 198, 205) == "89left!");
+    assert!(s + s == built(40));
+}
+
+test("a slice grows without changing what it is of") {
+    let s = built(20);
+    let head = cut(s, 0, 50);
+    let more = head + "abc";
+    assert!(cut(s, 48, 54) == "890123");
+    assert!(cut(more, 48, 53) == "89abc");
+    let tail = cut(s, 150, 200);
+    let after = tail + "xyz";
+    let next = s + "XYZ";
+    assert!(cut(after, 48, 53) == "89xyz");
+    assert!(cut(next, 198, 203) == "89XYZ");
+}
+
+test("a kept slice outlives its string") {
+    let kept: Vec<string> = [];
+    let i = 0;
+    while i < 50 {
+        kept.push(cut(built(1000), 100, 140));
+        i += 1;
+    }
+    for k in kept {
+        assert!(k == built(4));
+    }
+}
+
+test("consuming a string from the front ends") {
+    let rest = built(2000);
+    let n = 0;
+    while rest.len() > 0 {
+        rest = cut(rest, 1, rest.len());
+        n += 1;
+    }
+    assert!(n == 20000);
+}

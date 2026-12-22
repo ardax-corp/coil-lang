@@ -7,7 +7,7 @@
 //! of the compiler build, the runtime's source and the target, which is all
 //! its MIR depends on: no flag of the program's reaches it. A strategy with
 //! hooks of its own turns their calls on in the source
-//! (`compiler::macros::set_rt_hooks`), so it has an entry of its own.
+//! (`compiler::macros::set_rt_strategy`), so it has an entry of its own.
 use std::path::{Path, PathBuf};
 
 use compiler::native_mir::{self, MirInst, NativeBody, archive};
@@ -23,9 +23,9 @@ const FORMAT: u64 = 1;
 const MAX_ENTRIES: usize = 16;
 
 /// The runtime's bodies for `target`, with labels from `first_label` up, so
-/// they join a program's. They call the strategy's `hooks`.
-pub(super) fn bodies(target: Target, first_label: u32, hooks: &[&str]) -> Result<Vec<NativeBody>, String> {
-    compiler::macros::set_rt_hooks(hooks);
+/// they join a program's under `memory`. They call its strategy's `hooks`.
+pub(super) fn bodies(target: Target, first_label: u32, memory: common::MemoryStrategy, hooks: &[&str]) -> Result<Vec<NativeBody>, String> {
+    compiler::macros::set_rt_strategy(memory, hooks);
     let cached = cache_file(target);
     let stored = cached.as_deref().and_then(|p| std::fs::read(p).ok()).and_then(|b| archive::decode(&b).ok());
     let mut bodies = match stored {

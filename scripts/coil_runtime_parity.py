@@ -18,6 +18,7 @@ Two header lines name this cell (`coil-runtime`), beside `coil test`'s own
     // @skip coil-runtime <why>            not run
     // @xfail coil-runtime #<issue> <why>  a known difference: it must differ,
                                            and the run fails once it does not
+                                           (under `--memory` it may match)
 
 With `--memory NAME` after the `--`, `// @skip memory-NAME` lines count too,
 and a file's own `// @memory` wins.
@@ -144,6 +145,9 @@ def compare(coil, file, extra, timeout, cross):
         return "failed", f"`// @xfail {CELL}` names no issue"
     verdict, detail = observe(coil, file, head, extra, timeout, cross)
     if verdict == "same":
+        if memory:
+            # Known under the default strategy; this one may not have it.
+            return verdict, detail
         return "failed", f"the same now, but `// @xfail {CELL} {known}` lists it: remove that line"
     return ("known", known) if verdict == "differs" else (verdict, detail)
 

@@ -215,7 +215,7 @@ fn a_strategy_it_cannot_run_is_refused() {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
     let dir = std::env::temp_dir().join(format!("coil_runtime_refused_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let custom = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/memory-demo/custom.coil")).unwrap();
+    let custom = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/memory-demo/custom.coil")).unwrap().replace("\r\n", "\n");
     let hook = "impl Bump {\n    #[no_alloc]\n    pub static fn next_slot(int at, int slot) -> int {\n        return 0;\n    }\n";
     std::fs::write(dir.join("app.coil"), custom.replacen("impl Bump {\n", hook, 1)).unwrap();
     let mut cmd = Command::new(&bin);
@@ -340,6 +340,7 @@ fn language_tests_pass() {
         "mem/marksweep_collect",
         "mem/marksweep_task_wait",
         "mem/no_alloc",
+        "mem/nofree_jobs",
         "mem/raw_memory",
         "mem/region_arena",
         "memory/cycle_finalizer_sequence",
