@@ -57,6 +57,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ runner.os == 'Windows' && 'stable-x86_64-pc-windows-gnu' || 'stable' }}
+          # scripts/build_runtime.sh rebuilds std on Linux.
+          components: rust-src
       - name: Build
         run: |
           rustc -vV | tr -d '\r' | grep -Fx "host: $EXPECTED_HOST"
@@ -82,8 +84,9 @@ jobs:
             python3 scripts/coil_runtime_parity.py target/release/coil tests/coil_runtime/programs tests/mem tests/tasks \
               --max-refused 0 -- -A --allow-libc --allow-memory --memory "$memory" --root .deps/coil-stdlib/src
           done
-      # The ordinary runtime as it ships: GNU ld does not link two unmerged
-      # copies of Rust's standard library, coil-tls's and this one's.
+      # The ordinary runtime as it ships, with no unwind tables: GNU ld does
+      # not link two copies of Rust's standard library that both name the
+      # unwinder's personality, coil-tls's and this one's.
       - name: Build the ordinary runtime for Spool
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
@@ -91,7 +94,7 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
           CARGO_TARGET_DIR: target/shipped
         run: |
-          cargo build --release --locked -p coil-rt
+          scripts/build_runtime.sh
           echo "COIL_RT_LIB=$PWD/target/shipped/release/libcoil.a" >> "$GITHUB_ENV"
       - name: Spool on both runtimes
         if: ${{ !cancelled() }}
