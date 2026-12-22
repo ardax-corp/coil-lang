@@ -1108,7 +1108,7 @@ impl<'s> Formatter<'s> {
             }
             Expression::Constant(name, ty, docs, attrs) => {
                 self.fmt_docs(docs);
-                self.fmt_member_attrs(attrs);
+                self.fmt_attrs(attrs);
                 self.push_str("const ");
                 self.fmt_output(name);
                 if let Some(t) = ty {
@@ -1510,7 +1510,7 @@ impl<'s> Formatter<'s> {
                 discriminant,
             } => {
                 self.fmt_docs(docs);
-                self.fmt_member_attrs(attrs);
+                self.fmt_attrs(attrs);
                 self.push_str(name);
                 self.fmt_enum_variant_payload(payload);
                 if let Some(disc) = discriminant {
@@ -1567,7 +1567,7 @@ impl<'s> Formatter<'s> {
                 self.fmt_docs(docs);
                 let borrow = attrs.iter().any(|a| a.name == "mut");
                 let others: Vec<Attribute<'_>> = attrs.iter().filter(|a| a.name != "mut").cloned().collect();
-                self.fmt_member_attrs(&others);
+                self.fmt_attrs(&others);
                 self.fmt_visibility(*visibility);
                 if borrow {
                     self.push_str("mut ");
@@ -1586,7 +1586,7 @@ impl<'s> Formatter<'s> {
                 let mut bare = func.clone();
                 if let Expression::Function { docs, attrs, .. } = bare.1.as_mut() {
                     self.fmt_docs(docs);
-                    self.fmt_member_attrs(attrs);
+                    self.fmt_attrs(attrs);
                     attrs.clear();
                 }
                 self.fmt_visibility(*visibility);
@@ -2014,7 +2014,7 @@ impl<'s> Formatter<'s> {
             }
             Expression::Constant(name, ty, docs, attrs) => {
                 self.fmt_docs(docs);
-                self.fmt_member_attrs(attrs);
+                self.fmt_attrs(attrs);
                 self.push_str("const ");
                 self.fmt_output(name);
                 if let Some(t) = ty {
@@ -2159,7 +2159,7 @@ impl<'s> Formatter<'s> {
     }
 
     fn fmt_extern_function(&mut self, decl: &ExternFunction<'_>) {
-        self.fmt_member_attrs(&decl.attrs);
+        self.fmt_attrs(&decl.attrs);
         self.push_str("fn ");
         self.push_str(decl.name);
         match decl.args.1.as_ref() {
@@ -2687,15 +2687,8 @@ impl<'s> Formatter<'s> {
         }
     }
 
+    /// Attributes, one per line, then the indent of what they are on.
     fn fmt_attrs(&mut self, attrs: &[Attribute<'_>]) {
-        for attr in attrs {
-            self.push_str(&attr.to_string());
-            self.newline();
-        }
-    }
-
-    /// Attributes on a field / variant: one per line at the member's indent.
-    fn fmt_member_attrs(&mut self, attrs: &[Attribute<'_>]) {
         for attr in attrs {
             self.push_str(&attr.to_string());
             self.newline();
@@ -3283,7 +3276,7 @@ mod tests {
     #[test]
     fn comptime_if_indents_items_with_attributes() {
         let src = "comptime if target::os() == \"linux\" {\n    #[no_alloc]\n    fn f() -> int {\n        return 1;\n    }\n\n    #[derive(Show)]\n    class C {\n        pub x: int,\n    }\n}\n";
-        assert_eq!(fmt(src), src);
+        assert_eq!(format_source(src).unwrap(), src);
     }
 
     /// `extern` blocks and structs in a `comptime if` body stay items: no
