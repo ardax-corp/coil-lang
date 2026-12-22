@@ -13,9 +13,6 @@ use target;
 use prelude::num::{mul_fits, wrapping_add, wrapping_mul, wrapping_neg, wrapping_sub};
 
 extern "c" {
-    fn write(int fd, int buf, int n) -> int;
-    fn getenv(int name) -> int;
-    fn mmap(int addr, int len, int prot, int flags, int fd, int off) -> int;
     fn malloc(int n) -> int;
     fn calloc(int n, int size) -> int;
     fn realloc(int p, int n) -> int;
@@ -24,99 +21,14 @@ extern "c" {
     fn memset(int to, int c, int n) -> int;
     fn memmove(int to, int from, int n) -> int;
     fn memcmp(int a, int b, int n) -> int;
-    fn getentropy(int buf, int n) -> int;
-    fn close(int fd) -> int;
-    fn read(int fd, int buf, int n) -> int;
-    fn poll(int fds, int n, int timeout) -> int;
-    fn munmap(int addr, int len) -> int;
-    fn madvise(int addr, int len, int advice) -> int;
-    fn mprotect(int addr, int len, int prot) -> int;
     // Defined by the backend in machine code: a generator's stack switch.
     fn coil_rt_fiber_start(int rec, int top, int code, int ctx, int words);
     fn coil_rt_fiber_switch(int slot, int sp);
     fn abort();
     fn strcmp(int a, int b) -> int;
     fn coil_rt_call2(int f, int a, int b) -> int;
-    fn clock_gettime(int clock, int ts) -> int;
-    fn nanosleep(int req, int rem) -> int;
-    fn memmem(int at, int n, int what, int k) -> int;
-    fn setenv(int name, int value, int over) -> int;
-    fn unsetenv(int name) -> int;
-    fn getcwd(int buf, int n) -> int;
-    fn chdir(int path) -> int;
     fn exit(int code);
-    fn mkdir(int path, int mode) -> int;
-    fn unlink(int path) -> int;
-    fn rmdir(int path) -> int;
-    fn rename(int from, int to) -> int;
-    fn readlink(int path, int buf, int n) -> int;
-    fn symlink(int target, int link) -> int;
-    fn closedir(int dir) -> int;
-    fn fchmod(int fd, int mode) -> int;
-    fn pthread_create(int id, int attr, int start, int arg) -> int;
-    fn pthread_attr_init(int attr) -> int;
-    fn pthread_attr_setstack(int attr, int at, int n) -> int;
-    fn pthread_attr_setdetachstate(int attr, int how) -> int;
-    fn pthread_attr_destroy(int attr) -> int;
-    fn pthread_mutex_init(int m, int attr) -> int;
-    fn pthread_mutex_lock(int m) -> int;
-    fn pthread_mutex_unlock(int m) -> int;
-    fn pthread_mutex_destroy(int m) -> int;
-    fn pthread_cond_init(int c, int attr) -> int;
-    fn pthread_cond_wait(int c, int m) -> int;
-    fn pthread_cond_timedwait(int c, int m, int until) -> int;
-    fn pthread_cond_signal(int c) -> int;
-    fn pthread_cond_broadcast(int c) -> int;
-    fn pthread_cond_destroy(int c) -> int;
-    fn sched_yield() -> int;
-    fn sysconf(int name) -> int;
-    fn pipe(int fds) -> int;
-    fn isatty(int fd) -> int;
-    fn tcgetattr(int fd, int to) -> int;
-    fn tcsetattr(int fd, int when, int from) -> int;
     fn atexit(int code) -> int;
-    fn sigaction(int sig, int act, int old) -> int;
-    fn pthread_self() -> int;
-    fn pthread_kill(int thread, int sig) -> int;
-    fn kill(int pid, int sig) -> int;
-    fn pthread_sigmask(int how, int set, int old) -> int;
-    fn pthread_attr_setstacksize(int attr, int n) -> int;
-    fn pthread_key_create(int key, int drop) -> int;
-    fn pthread_getspecific(int key) -> int;
-    fn pthread_setspecific(int key, int value) -> int;
-    fn pthread_join(int thread, int out) -> int;
-    fn waitpid(int pid, int status, int flags) -> int;
-    fn waitid(int which, int id, int info, int flags) -> int;
-    fn socket(int family, int kind, int protocol) -> int;
-    fn connect(int fd, int a, int n) -> int;
-    fn bind(int fd, int a, int n) -> int;
-    fn listen(int fd, int backlog) -> int;
-    fn accept(int fd, int a, int n) -> int;
-    #[symbol("shutdown")]
-    fn socket_shutdown(int fd, int how) -> int;
-    fn send(int fd, int p, int n, int flags) -> int;
-    fn sendto(int fd, int p, int n, int flags, int a, int len) -> int;
-    fn recvfrom(int fd, int p, int n, int flags, int a, int len) -> int;
-    fn setsockopt(int fd, int level, int name, int p, int n) -> int;
-    fn getsockopt(int fd, int level, int name, int p, int n) -> int;
-    fn getsockname(int fd, int a, int n) -> int;
-    fn getpeername(int fd, int a, int n) -> int;
-    fn getaddrinfo(int name, int service, int hints, int out) -> int;
-    fn freeaddrinfo(int list);
-    fn inet_pton(int family, int text, int to) -> int;
-    fn inet_ntop(int family, int a, int to, int n) -> int;
-    fn posix_spawn(int pid, int path, int actions, int attr, int argv, int envp) -> int;
-    fn posix_spawn_file_actions_init(int a) -> int;
-    fn posix_spawn_file_actions_destroy(int a) -> int;
-    fn posix_spawn_file_actions_adddup2(int a, int fd, int to) -> int;
-    fn posix_spawn_file_actions_addopen(int a, int fd, int path, int flags, int mode) -> int;
-    fn posix_spawn_file_actions_addchdir_np(int a, int path) -> int;
-    fn posix_spawnattr_init(int a) -> int;
-    fn posix_spawnattr_destroy(int a) -> int;
-    fn posix_spawnattr_setflags(int a, int flags) -> int;
-    fn posix_spawnattr_setpgroup(int a, int group) -> int;
-    fn posix_spawnattr_setsigdefault(int a, int set) -> int;
-    fn posix_spawnattr_setsigmask(int a, int set) -> int;
     // Compiled in place by the backend: the runtime's one global block
     // (`G_*`), the C variable `environ`, and where bodies of this module
     // start (`common::RUNTIME_CODE_BODIES`).
@@ -128,6 +40,7 @@ extern "c" {
     fn coil_rt_code_tty_exit() -> int;
     fn coil_rt_code_tied_exit() -> int;
     fn coil_rt_code_reap_main() -> int;
+    fn coil_rt_code_sig_ctrl() -> int;
     fn coil_rt_code_lookup_main() -> int;
     fn coil_rt_code_em_body() -> int;
     fn coil_rt_code_em_leave() -> int;
@@ -164,9 +77,115 @@ extern "c" {
     fn coil_rt_hash_bytes(int p, int n, int seed) -> int;
 }
 
+// A file's mode: its kind.
+const MODE_TYPE = 61440;
+
+const MODE_DIR = 16384;
+
+const MODE_FILE = 32768;
+
+const MODE_LINK = 40960;
+
+// The guard at the low end of a stack.
+const GEN_GUARD = 65536;
+
 // ---------------------------------------------------------------------
-// The target system: what its C library calls differ in. macOS has the
-// first branch, Linux the second.
+// The target system. What POSIX has comes first, then what the systems'
+// C libraries differ in, and Windows with functions of the same names;
+// last what POSIX does in another way than Windows.
+comptime if target::os() != "windows" {
+    extern "c" {
+        fn write(int fd, int buf, int n) -> int;
+        fn getenv(int name) -> int;
+        fn mmap(int addr, int len, int prot, int flags, int fd, int off) -> int;
+        fn getentropy(int buf, int n) -> int;
+        fn close(int fd) -> int;
+        fn read(int fd, int buf, int n) -> int;
+        fn poll(int fds, int n, int timeout) -> int;
+        fn munmap(int addr, int len) -> int;
+        fn madvise(int addr, int len, int advice) -> int;
+        fn mprotect(int addr, int len, int prot) -> int;
+        fn clock_gettime(int clock, int ts) -> int;
+        fn nanosleep(int req, int rem) -> int;
+        fn memmem(int at, int n, int what, int k) -> int;
+        fn setenv(int name, int value, int over) -> int;
+        fn unsetenv(int name) -> int;
+        fn getcwd(int buf, int n) -> int;
+        fn chdir(int path) -> int;
+        fn mkdir(int path, int mode) -> int;
+        fn unlink(int path) -> int;
+        fn rmdir(int path) -> int;
+        fn rename(int from, int to) -> int;
+        fn readlink(int path, int buf, int n) -> int;
+        fn symlink(int target, int link) -> int;
+        fn closedir(int dir) -> int;
+        fn fchmod(int fd, int mode) -> int;
+        fn pthread_create(int id, int attr, int start, int arg) -> int;
+        fn pthread_attr_init(int attr) -> int;
+        fn pthread_attr_setstack(int attr, int at, int n) -> int;
+        fn pthread_attr_setdetachstate(int attr, int how) -> int;
+        fn pthread_attr_destroy(int attr) -> int;
+        fn pthread_mutex_init(int m, int attr) -> int;
+        fn pthread_mutex_lock(int m) -> int;
+        fn pthread_mutex_unlock(int m) -> int;
+        fn pthread_mutex_destroy(int m) -> int;
+        fn pthread_cond_init(int c, int attr) -> int;
+        fn pthread_cond_wait(int c, int m) -> int;
+        fn pthread_cond_timedwait(int c, int m, int until) -> int;
+        fn pthread_cond_signal(int c) -> int;
+        fn pthread_cond_broadcast(int c) -> int;
+        fn pthread_cond_destroy(int c) -> int;
+        fn sched_yield() -> int;
+        fn sysconf(int name) -> int;
+        fn pipe(int fds) -> int;
+        fn isatty(int fd) -> int;
+        fn tcgetattr(int fd, int to) -> int;
+        fn tcsetattr(int fd, int when, int from) -> int;
+        fn sigaction(int sig, int act, int old) -> int;
+        fn pthread_self() -> int;
+        fn pthread_kill(int thread, int sig) -> int;
+        fn kill(int pid, int sig) -> int;
+        fn pthread_sigmask(int how, int set, int old) -> int;
+        fn pthread_attr_setstacksize(int attr, int n) -> int;
+        fn pthread_key_create(int key, int drop) -> int;
+        fn pthread_getspecific(int key) -> int;
+        fn pthread_setspecific(int key, int value) -> int;
+        fn pthread_join(int thread, int out) -> int;
+        fn waitpid(int pid, int status, int flags) -> int;
+        fn waitid(int which, int id, int info, int flags) -> int;
+        fn socket(int family, int kind, int protocol) -> int;
+        fn connect(int fd, int a, int n) -> int;
+        fn bind(int fd, int a, int n) -> int;
+        fn listen(int fd, int backlog) -> int;
+        fn accept(int fd, int a, int n) -> int;
+        #[symbol("shutdown")]
+        fn socket_shutdown(int fd, int how) -> int;
+        fn send(int fd, int p, int n, int flags) -> int;
+        fn sendto(int fd, int p, int n, int flags, int a, int len) -> int;
+        fn recvfrom(int fd, int p, int n, int flags, int a, int len) -> int;
+        fn setsockopt(int fd, int level, int name, int p, int n) -> int;
+        fn getsockopt(int fd, int level, int name, int p, int n) -> int;
+        fn getsockname(int fd, int a, int n) -> int;
+        fn getpeername(int fd, int a, int n) -> int;
+        fn getaddrinfo(int name, int service, int hints, int out) -> int;
+        fn freeaddrinfo(int list);
+        fn inet_pton(int family, int text, int to) -> int;
+        fn inet_ntop(int family, int a, int to, int n) -> int;
+        fn posix_spawn(int pid, int path, int actions, int attr, int argv, int envp) -> int;
+        fn posix_spawn_file_actions_init(int a) -> int;
+        fn posix_spawn_file_actions_destroy(int a) -> int;
+        fn posix_spawn_file_actions_adddup2(int a, int fd, int to) -> int;
+        fn posix_spawn_file_actions_addopen(int a, int fd, int path, int flags, int mode) -> int;
+        fn posix_spawn_file_actions_addchdir_np(int a, int path) -> int;
+        fn posix_spawnattr_init(int a) -> int;
+        fn posix_spawnattr_destroy(int a) -> int;
+        fn posix_spawnattr_setflags(int a, int flags) -> int;
+        fn posix_spawnattr_setpgroup(int a, int group) -> int;
+        fn posix_spawnattr_setsigdefault(int a, int set) -> int;
+        fn posix_spawnattr_setsigmask(int a, int set) -> int;
+    }
+}
+
 comptime if target::os() == "macos" {
     // Arguments past the named ones of a C function go on the stack on
     // Apple's AArch64: past the eight that go in registers.
@@ -287,6 +306,65 @@ comptime if target::os() == "macos" {
 
     const THREAD_DETACHED = 2;
 
+    // `mmap`'s flags for private, anonymous memory with no swap reserved.
+    const MAP_FLAGS = 4162;
+
+    // `open`'s, and `fcntl`'s that a descriptor does not block.
+    const OPEN_CREATE = 512;
+
+    const OPEN_TRUNCATE = 1024;
+
+    const OPEN_APPEND = 8;
+
+    const OPEN_CLOEXEC = 16777216;
+
+    const FD_NO_WAIT = 4;
+
+    const CLOCK_MONO = 6;
+
+    // `sysconf`'s names of the page size and the processors.
+    const SC_PAGE = 29;
+
+    const SC_CPUS = 58;
+
+    // Sockets: the family of IPv6, `SOL_SOCKET` and options of it, the flags
+    // of a send, `EAI_SYSTEM`, `EINPROGRESS`, and where a `struct addrinfo`
+    // has its address.
+    const NET_V6 = 30;
+
+    const NET_LEVEL = 65535;
+
+    const NET_REUSE = 4;
+
+    const NET_ERROR = 4103;
+
+    const NET_SEND = 0;
+
+    const NET_SYSTEM = 11;
+
+    const NET_UNDER_WAY = 36;
+
+    const NET_INFO_ADDR = 32;
+
+    // The family of address record `a` (after its length), and its setting.
+    #[no_alloc]
+    fn addr_family(int a) -> int {
+        return load8(wrapping_add(a, 1));
+    }
+
+    #[no_alloc]
+    fn addr_set_family(int a, int family, int n) -> int {
+        store8(a, n);
+        store8(wrapping_add(a, 1), family);
+        return 0;
+    }
+
+    // `SO_NOSIGPIPE`: a send cannot say so itself.
+    #[no_alloc]
+    fn net_quiet(int fd) -> int {
+        return net_option(fd, NET_LEVEL, 4130, 1);
+    }
+
     // `stat` (a link itself without `follow`) of `path` to `st`.
     #[no_alloc]
     fn path_stat(int path, bool follow, int st) -> int {
@@ -313,6 +391,1971 @@ comptime if target::os() == "macos" {
         store64(at, wrapping_sub(pthread_get_stackaddr_np(pthread_self()), size));
         store64(wrapping_add(at, 8), size);
         return true;
+    }
+} else if target::os() == "windows" {
+    // Windows has neither the calls nor the descriptors: those the runtime
+    // makes are functions here, over kernel32, Winsock and the C library.
+    // A descriptor is 0 to 2 for the standard streams, a handle (a multiple
+    // of 4), or a socket and 1.
+    extern "c" {
+        #[symbol("_errno")]
+        fn errno_at() -> int;
+        fn memchr(int p, int c, int n) -> int;
+        fn GetLastError() -> int;
+        fn VirtualAlloc(int at, int n, int how, int access) -> int;
+        fn VirtualFree(int at, int n, int how) -> int;
+        fn VirtualProtect(int at, int n, int access, int old) -> int;
+        fn GetSystemInfo(int to);
+        fn GetStdHandle(int which) -> int;
+        fn GetFileType(int h) -> int;
+        fn CloseHandle(int h) -> int;
+        fn ReadFile(int h, int p, int n, int got, int o) -> int;
+        fn WriteFile(int h, int p, int n, int put, int o) -> int;
+        fn PeekNamedPipe(int h, int p, int n, int got, int left, int more) -> int;
+        fn SetNamedPipeHandleState(int h, int mode, int most, int wait) -> int;
+        fn CreatePipe(int out, int into, int sa, int n) -> int;
+        fn DuplicateHandle(int p, int h, int to, int out, int access, int inherit, int how) -> int;
+        fn GetCurrentProcess() -> int;
+        fn CreateFileW(int name, int access, int share, int sa, int how, int flags, int h) -> int;
+        fn CopyFileW(int from, int to, int keep) -> int;
+        fn DeleteFileW(int name) -> int;
+        fn MoveFileExW(int from, int to, int flags) -> int;
+        fn CreateDirectoryW(int name, int sa) -> int;
+        fn RemoveDirectoryW(int name) -> int;
+        fn CreateSymbolicLinkW(int link, int target, int flags) -> int;
+        fn DeviceIoControl(int h, int code, int p, int n, int to, int room, int got, int o) -> int;
+        fn GetFinalPathNameByHandleW(int h, int to, int n, int flags) -> int;
+        fn GetFullPathNameW(int name, int n, int to, int part) -> int;
+        fn GetFileInformationByHandle(int h, int to) -> int;
+        fn GetFileInformationByHandleEx(int h, int which, int to, int n) -> int;
+        fn FindFirstFileW(int name, int to) -> int;
+        fn FindNextFileW(int h, int to) -> int;
+        fn FindClose(int h) -> int;
+        fn GetCurrentDirectoryW(int n, int to) -> int;
+        fn SetCurrentDirectoryW(int name) -> int;
+        fn MultiByteToWideChar(int page, int flags, int p, int n, int to, int room) -> int;
+        fn WideCharToMultiByte(int page, int flags, int p, int n, int to, int room, int d, int used) -> int;
+        fn GetEnvironmentVariableW(int name, int to, int n) -> int;
+        fn SetEnvironmentVariableW(int name, int value) -> int;
+        fn GetEnvironmentStringsW() -> int;
+        fn FreeEnvironmentStringsW(int p) -> int;
+        fn GetCommandLineW() -> int;
+        fn GetModuleFileNameW(int m, int to, int n) -> int;
+        fn GetSystemDirectoryW(int to, int n) -> int;
+        fn GetWindowsDirectoryW(int to, int n) -> int;
+        fn SearchPathW(int path, int name, int ext, int n, int to, int part) -> int;
+        fn CreateProcessW(
+            int app,
+            int line,
+            int pa,
+            int ta,
+            int inherit,
+            int flags,
+            int env,
+            int dir,
+            int start,
+            int info,
+        ) -> int;
+        fn GetExitCodeProcess(int h, int to) -> int;
+        fn TerminateProcess(int h, int code) -> int;
+        fn GenerateConsoleCtrlEvent(int event, int group) -> int;
+        fn SetConsoleCtrlHandler(int code, int on) -> int;
+        fn WaitForSingleObject(int h, int ms) -> int;
+        fn Sleep(int ms);
+        fn CreateWaitableTimerExW(int sa, int name, int flags, int access) -> int;
+        fn SetWaitableTimer(int h, int due, int again, int f, int a, int wake) -> int;
+        fn GetTickCount64() -> int;
+        fn QueryPerformanceCounter(int to) -> int;
+        fn QueryPerformanceFrequency(int to) -> int;
+        fn GetSystemTimePreciseAsFileTime(int to);
+        #[symbol("SystemFunction036")]
+        fn RtlGenRandom(int p, int n) -> int;
+        fn CreateThread(int sa, int stack, int code, int arg, int flags, int id) -> int;
+        fn SwitchToThread() -> int;
+        fn GetCurrentThreadStackLimits(int lo, int hi);
+        fn AcquireSRWLockExclusive(int m);
+        fn ReleaseSRWLockExclusive(int m);
+        fn SleepConditionVariableSRW(int c, int m, int ms, int flags) -> int;
+        fn WakeConditionVariable(int c);
+        fn WakeAllConditionVariable(int c);
+        fn FlsAlloc(int drop) -> int;
+        fn FlsGetValue(int key) -> int;
+        fn FlsSetValue(int key, int value) -> int;
+        fn GetConsoleMode(int h, int to) -> int;
+        fn SetConsoleMode(int h, int mode) -> int;
+        fn GetConsoleScreenBufferInfo(int h, int to) -> int;
+        fn GetNumberOfConsoleInputEvents(int h, int to) -> int;
+        fn PeekConsoleInputW(int h, int to, int n, int got) -> int;
+        fn ReadConsoleInputW(int h, int to, int n, int got) -> int;
+        fn WSAStartup(int version, int to) -> int;
+        fn WSAGetLastError() -> int;
+        fn WSAPoll(int fds, int n, int ms) -> int;
+        fn closesocket(int s) -> int;
+        fn ioctlsocket(int s, int cmd, int arg) -> int;
+        #[symbol("socket")]
+        fn ws_socket(int family, int kind, int protocol) -> int;
+        #[symbol("connect")]
+        fn ws_connect(int s, int a, int n) -> int;
+        #[symbol("bind")]
+        fn ws_bind(int s, int a, int n) -> int;
+        #[symbol("listen")]
+        fn ws_listen(int s, int backlog) -> int;
+        #[symbol("accept")]
+        fn ws_accept(int s, int a, int n) -> int;
+        #[symbol("shutdown")]
+        fn ws_shutdown(int s, int how) -> int;
+        #[symbol("send")]
+        fn ws_send(int s, int p, int n, int flags) -> int;
+        #[symbol("recv")]
+        fn ws_recv(int s, int p, int n, int flags) -> int;
+        #[symbol("sendto")]
+        fn ws_sendto(int s, int p, int n, int flags, int a, int len) -> int;
+        #[symbol("recvfrom")]
+        fn ws_recvfrom(int s, int p, int n, int flags, int a, int len) -> int;
+        #[symbol("setsockopt")]
+        fn ws_setsockopt(int s, int level, int name, int p, int n) -> int;
+        #[symbol("getsockopt")]
+        fn ws_getsockopt(int s, int level, int name, int p, int n) -> int;
+        #[symbol("getsockname")]
+        fn ws_getsockname(int s, int a, int n) -> int;
+        #[symbol("getpeername")]
+        fn ws_getpeername(int s, int a, int n) -> int;
+        #[symbol("getaddrinfo")]
+        fn ws_getaddrinfo(int name, int service, int hints, int out) -> int;
+        fn freeaddrinfo(int list);
+        #[symbol("inet_pton")]
+        fn ws_pton(int family, int text, int to) -> int;
+        #[symbol("inet_ntop")]
+        fn ws_ntop(int family, int a, int to, int n) -> int;
+    }
+
+    // The record `path_stat` fills: the mode, the volume, the file's number
+    // on it, its size and the seconds it was last written at.
+    const STAT_BYTES = 40;
+
+    const PATH_SEP = 92;
+
+    const STAT_MODE = 0;
+
+    const STAT_DEV = 8;
+
+    const STAT_INO = 16;
+
+    const STAT_SIZE = 24;
+
+    const STAT_MODIFIED = 32;
+
+    // An open directory (`opendir`): its search handle, whether the entry
+    // there is yet to be read, that `WIN32_FIND_DATAW` and its name.
+    const DIR_FIRST = 8;
+
+    const DIR_DATA = 16;
+
+    const DIR_NAME = 616;
+
+    const DIR_BYTES = 1416;
+
+    const DIRENT_NAME = 0;
+
+    // `sigaction`'s record: the handler, the flags.
+    const SA_BYTES = 16;
+
+    const SA_FLAGS = 8;
+
+    const SA_RESTART = 0;
+
+    const SIGNAL_STOP = 19;
+
+    const SIGNAL_BUS = 7;
+
+    // `SIGINT`, `TERM`, `HUP` and `QUIT` have console events.
+    const SIGNAL_NUMBERS = 50401026;
+
+    const SIGNAL_NUMBERS_MORE = 0;
+
+    // A terminal's settings: the console's input mode, its output mode and
+    // whether that is one.
+    const TIOS_BYTES = 16;
+
+    const TTY_GET_SIZE = 1;
+
+    const FD_DUP_CLOEXEC = 1030;
+
+    const FD_NO_WAIT = 2048;
+
+    const THREAD_DETACHED = 1;
+
+    const OPEN_CREATE = 64;
+
+    const OPEN_TRUNCATE = 512;
+
+    const OPEN_APPEND = 1024;
+
+    const OPEN_CLOEXEC = 0;
+
+    const CLOCK_MONO = 1;
+
+    const SC_PAGE = 30;
+
+    const SC_CPUS = 84;
+
+    const NET_V6 = 23;
+
+    const NET_LEVEL = 65535;
+
+    // None: Windows' own lets another process take the port.
+    const NET_REUSE = 0;
+
+    const NET_ERROR = 4103;
+
+    const NET_SEND = 0;
+
+    const NET_SYSTEM = -1;
+
+    const NET_UNDER_WAY = 115;
+
+    const NET_INFO_ADDR = 32;
+
+    // On the global block: the handlers of `SIGHUP`, `INT`, `QUIT` and
+    // `TERM`, whether the console's handler is set, whether Winsock was
+    // started and the console's last size.
+    const G_CTRL = 880;
+
+    const G_CTRL_SET = 912;
+
+    const G_WINSOCK = 920;
+
+    const G_CONSOLE_SIZE = 928;
+
+    // `n` zeroed bytes to `free`.
+    #[no_alloc]
+    fn win_room(int n) -> int {
+        let p = calloc(1, n);
+        if p == 0 {
+            abort();
+        }
+        return p;
+    }
+
+    // C's `errno` value for system error `e` (`GetLastError`,
+    // `WSAGetLastError`), as Linux numbers them.
+    #[no_alloc]
+    fn win_errno(int e) -> int {
+        e = e & 4294967295;
+        if e == 2 || e == 3 || e == 15 || e == 53 || e == 67 {
+            return 2;
+        }
+        if e == 5 || e == 10013 {
+            return 13;
+        }
+        if e == 6 || e == 10038 {
+            return 9;
+        }
+        if e == 80 || e == 183 {
+            return 17;
+        }
+        if e == 87 || e == 10022 {
+            return 22;
+        }
+        if e == 109 || e == 232 {
+            return 32;
+        }
+        if e == 121 || e == 258 || e == 995 || e == 10060 {
+            return 110;
+        }
+        if e == 267 {
+            return 20;
+        }
+        if e == 4 || e == 10024 {
+            return 24;
+        }
+        if e == 10035 {
+            return 11;
+        }
+        if e == 10004 {
+            return 4;
+        }
+        if e == 10048 {
+            return 98;
+        }
+        if e == 10053 {
+            return 103;
+        }
+        if e == 10054 {
+            return 104;
+        }
+        if e == 10061 {
+            return 111;
+        }
+        return 5;
+    }
+
+    // `errno` is `e`; -1, what a C call then returns.
+    #[no_alloc]
+    fn win_error(int e) -> int {
+        store32(errno_at(), e);
+        return -1;
+    }
+
+    #[no_alloc]
+    fn win_fail() -> int {
+        return win_error(win_errno(GetLastError()));
+    }
+
+    // A kernel call's `BOOL`: 0, or -1 and `errno`.
+    #[no_alloc]
+    fn win_done(int ok) -> int {
+        if c_int(ok) == 0 {
+            return win_fail();
+        }
+        return 0;
+    }
+
+    // C text `c` in UTF-16 with a NUL, to `free`.
+    #[no_alloc]
+    fn win_wide(int c) -> int {
+        let n = c_int(MultiByteToWideChar(65001, 0, c, -1, 0, 0));
+        let w = win_room(wrapping_add(wrapping_mul(n, 2), 2));
+        let _ = MultiByteToWideChar(65001, 0, c, -1, w, n);
+        return w;
+    }
+
+    // UTF-16 text `w` as a C text to `free`.
+    #[no_alloc]
+    fn win_text(int w) -> int {
+        let n = c_int(WideCharToMultiByte(65001, 0, w, -1, 0, 0, 0, 0));
+        let c = win_room(wrapping_add(n, 1));
+        let _ = WideCharToMultiByte(65001, 0, w, -1, c, n, 0, 0);
+        return c;
+    }
+
+    // UTF-16 text's length.
+    #[no_alloc]
+    fn win_len(int w) -> int {
+        let n = 0;
+        while load32(wrapping_add(w, wrapping_mul(n, 2))) & 65535 != 0 {
+            n = wrapping_add(n, 1);
+        }
+        return n;
+    }
+
+    #[no_alloc]
+    fn win_put(int w, int i, int unit) -> int {
+        let at = wrapping_add(w, wrapping_mul(i, 2));
+        store8(at, unit & 255);
+        store8(wrapping_add(at, 1), (unit >> 8) & 255);
+        return wrapping_add(i, 1);
+    }
+
+    // C path `c` for a system call. A long one goes in the form that has no
+    // limit of 260 characters.
+    #[no_alloc]
+    fn win_path(int c) -> int {
+        let w = win_wide(c);
+        let n = win_len(w);
+        if n < 247 || (load32(w) == 6029404 && load32(wrapping_add(w, 4)) == 6029375) {
+            return w;
+        }
+        let room = c_int(GetFullPathNameW(w, 0, 0, 0));
+        let full = win_room(wrapping_mul(wrapping_add(room, 8), 2));
+        let at = wrapping_add(full, 8);
+        // `\\server\share` becomes `\\?\UNC\server\share`.
+        if load32(w) == 6029404 {
+            at = wrapping_add(full, 14);
+        }
+        let _ = GetFullPathNameW(w, room, at, 0);
+        free(w);
+        let i = win_put(full, 0, 92);
+        i = win_put(full, i, 92);
+        i = win_put(full, i, 63);
+        i = win_put(full, i, 92);
+        if at != wrapping_add(full, 8) {
+            i = win_put(full, i, 85);
+            i = win_put(full, i, 78);
+            i = win_put(full, i, 67);
+            let _ = win_put(full, i, 92);
+        }
+        return full;
+    }
+
+    // The handle behind descriptor `fd`, 0 when there is none.
+    #[no_alloc]
+    fn win_handle(int fd) -> int {
+        let h = c_int(fd);
+        if h >= 0 && h <= 2 {
+            h = GetStdHandle(wrapping_sub(-10, h));
+        }
+        if h == -1 {
+            return 0;
+        }
+        return h;
+    }
+
+    #[no_alloc]
+    fn win_is_socket(int fd) -> bool {
+        return fd > 2 && fd & 1 != 0;
+    }
+
+    // The duplicate of handle `h`, which children inherit when `inherit` is
+    // set; 0 when the system refuses.
+    #[no_alloc]
+    fn win_dup(int h, int inherit) -> int {
+        let to = win_room(8);
+        let p = GetCurrentProcess();
+        if c_int(DuplicateHandle(p, h, p, to, 0, inherit, 2)) == 0 {
+            store64(to, 0);
+        }
+        let d = load64(to);
+        free(to);
+        return d;
+    }
+
+    // -----------------------------------------------------------------
+    // Memory and stacks.
+
+    // `n` bytes of address space, whose memory `region_use` takes; 0: none.
+    #[no_alloc]
+    fn region_new(int n) -> int {
+        return VirtualAlloc(0, n, 8192, 4);
+    }
+
+    #[no_alloc]
+    fn region_use(int at, int n) -> bool {
+        return VirtualAlloc(at, n, 4096, 4) != 0;
+    }
+
+    // `n` bytes of zeroed memory, or 0.
+    #[no_alloc]
+    fn map_new(int n) -> int {
+        return VirtualAlloc(0, n, 12288, 4);
+    }
+
+    #[no_alloc]
+    fn munmap(int at, int n) -> int {
+        return win_done(VirtualFree(at, 0, 32768));
+    }
+
+    // The memory of whole pages goes back, and reads as zeros after.
+    #[no_alloc]
+    fn madvise(int at, int n, int advice) -> int {
+        let _ = VirtualFree(at, n, 16384);
+        if VirtualAlloc(at, n, 4096, 4) == 0 {
+            return win_fail();
+        }
+        return 0;
+    }
+
+    #[no_alloc]
+    fn mprotect(int at, int n, int access) -> int {
+        let how = 4;
+        if access == 0 {
+            how = 1;
+        } else if access == 1 {
+            how = 2;
+        }
+        let old = win_room(8);
+        let r = win_done(VirtualProtect(at, n, how, old));
+        free(old);
+        return r;
+    }
+
+    #[no_alloc]
+    fn sysconf(int name) -> int {
+        let p = win_room(64);
+        GetSystemInfo(p);
+        let r = load32(wrapping_add(p, 4));
+        if name == SC_CPUS {
+            r = load32(wrapping_add(p, 32));
+        }
+        free(p);
+        return r;
+    }
+
+    // A stack of `n` bytes, or 0: address space whose memory the system
+    // takes page by page, as a guard page below what is used is touched.
+    // For that it reads the thread's bounds, which the stack switch sets
+    // from the stack's top two words: where it starts and what is taken
+    // (`coil_rt_fiber_start`).
+    #[no_alloc]
+    fn stack_new(int n) -> int {
+        let s = VirtualAlloc(0, n, 8192, 4);
+        if s == 0 {
+            return 0;
+        }
+        let top = wrapping_add(s, n);
+        let limit = wrapping_sub(top, 65536);
+        if VirtualAlloc(limit, 65536, 4096, 4) == 0 ||
+           VirtualAlloc(wrapping_sub(limit, 4096), 4096, 4096, 260) == 0 {
+            let _ = VirtualFree(s, 0, 32768);
+            return 0;
+        }
+        store64(wrapping_sub(top, 16), s);
+        store64(wrapping_sub(top, 8), limit);
+        return s;
+    }
+
+    // The lowest address and the size of this thread's stack go to `at`.
+    #[no_alloc]
+    fn own_stack(int at) -> bool {
+        GetCurrentThreadStackLimits(at, wrapping_add(at, 8));
+        store64(wrapping_add(at, 8), wrapping_sub(load64(wrapping_add(at, 8)), load64(at)));
+        return true;
+    }
+
+    // -----------------------------------------------------------------
+    // Time, random bytes and text.
+
+    #[no_alloc]
+    fn clock_gettime(int clock, int ts) -> int {
+        let n = 0;
+        if clock == CLOCK_MONO {
+            let _ = QueryPerformanceFrequency(wrapping_add(ts, 8));
+            let _ = QueryPerformanceCounter(ts);
+            let f = load64(wrapping_add(ts, 8));
+            let c = load64(ts);
+            store64(ts, coil_rt_udiv(c, f));
+            store64(
+                wrapping_add(ts, 8),
+                coil_rt_udiv(wrapping_mul(coil_rt_urem(c, f), 1000000000), f),
+            );
+            return 0;
+        }
+        // In 100 ns from 1601.
+        GetSystemTimePreciseAsFileTime(ts);
+        n = wrapping_sub(load64(ts), 116444736000000000);
+        store64(ts, coil_rt_udiv(n, 10000000));
+        store64(wrapping_add(ts, 8), wrapping_mul(coil_rt_urem(n, 10000000), 100));
+        return 0;
+    }
+
+    // Sleep `ns` nanoseconds, on a timer finer than the system's tick
+    // where there are such (Windows 10 on).
+    #[no_alloc]
+    fn win_sleep(int ns) -> int {
+        let h = CreateWaitableTimerExW(0, 0, 2, 2031619);
+        if h != 0 {
+            let due = win_room(8);
+            store64(due, wrapping_neg(coil_rt_udiv(wrapping_add(ns, 99), 100)));
+            let ok = c_int(SetWaitableTimer(h, due, 0, 0, 0, 0)) != 0;
+            free(due);
+            if ok {
+                let _ = WaitForSingleObject(h, -1);
+            }
+            let _ = CloseHandle(h);
+            if ok {
+                return 0;
+            }
+        }
+        Sleep(coil_rt_udiv(wrapping_add(ns, 999999), 1000000));
+        return 0;
+    }
+
+    #[no_alloc]
+    fn nanosleep(int ts, int left) -> int {
+        return win_sleep(
+            wrapping_add(wrapping_mul(load64(ts), 1000000000), load64(wrapping_add(ts, 8))),
+        );
+    }
+
+    #[no_alloc]
+    fn getentropy(int p, int n) -> int {
+        if RtlGenRandom(p, n) & 255 == 0 {
+            return -1;
+        }
+        return 0;
+    }
+
+    #[no_alloc]
+    fn memmem(int at, int n, int what, int k) -> int {
+        let end = wrapping_add(at, wrapping_sub(n, k));
+        let first = load8(what);
+        while at <= end {
+            at = memchr(at, first, wrapping_add(wrapping_sub(end, at), 1));
+            if at == 0 {
+                return 0;
+            }
+            if c_int(memcmp(at, what, k)) == 0 {
+                return at;
+            }
+            at = wrapping_add(at, 1);
+        }
+        return 0;
+    }
+
+    // -----------------------------------------------------------------
+    // The environment and the arguments.
+
+    // Variable `name`'s value, 0 when it has none: a text `env_done` frees.
+    #[no_alloc]
+    fn getenv(int name) -> int {
+        let w = win_wide(name);
+        let n = GetEnvironmentVariableW(w, 0, 0) & 4294967295;
+        let v = 0;
+        while v == 0 && n != 0 {
+            let to = win_room(wrapping_mul(wrapping_add(n, 1), 2));
+            let got = GetEnvironmentVariableW(w, to, n) & 4294967295;
+            // Longer since: again.
+            if got < n {
+                v = win_text(to);
+            } else {
+                n = got;
+            }
+            free(to);
+        }
+        free(w);
+        return v;
+    }
+
+    #[no_alloc]
+    fn env_done(int v) -> int {
+        free(v);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn setenv(int name, int value, int over) -> int {
+        let w = win_wide(name);
+        let v = win_wide(value);
+        let r = win_done(SetEnvironmentVariableW(w, v));
+        free(w);
+        free(v);
+        return r;
+    }
+
+    #[no_alloc]
+    fn unsetenv(int name) -> int {
+        let w = win_wide(name);
+        let r = 0;
+        // `ERROR_ENVVAR_NOT_FOUND` is as good.
+        if c_int(SetEnvironmentVariableW(w, 0)) == 0 && c_int(GetLastError()) != 203 {
+            r = win_fail();
+        }
+        free(w);
+        return r;
+    }
+
+    // The variables, a list of `key=value` texts that ends with 0;
+    // `env_list_done` frees it.
+    #[no_alloc]
+    fn env_list() -> int {
+        let all = GetEnvironmentStringsW();
+        let n = 0;
+        let at = all;
+        while at != 0 && load32(at) & 65535 != 0 {
+            n = wrapping_add(n, 1);
+            at = wrapping_add(at, wrapping_mul(wrapping_add(win_len(at), 1), 2));
+        }
+        let list = win_room(wrapping_mul(wrapping_add(n, 1), 8));
+        at = all;
+        let i = 0;
+        while i < n {
+            store64(wrapping_add(list, wrapping_mul(i, 8)), win_text(at));
+            at = wrapping_add(at, wrapping_mul(wrapping_add(win_len(at), 1), 2));
+            i = wrapping_add(i, 1);
+        }
+        if all != 0 {
+            let _ = FreeEnvironmentStringsW(all);
+        }
+        return list;
+    }
+
+    #[no_alloc]
+    fn env_list_done(int list) -> int {
+        return texts_free(list);
+    }
+
+    // Bytes `a` and `b` of two variables' names: case does not count.
+    #[no_alloc]
+    fn env_same(int a, int b) -> bool {
+        if a >= 97 && a <= 122 {
+            a = wrapping_sub(a, 32);
+        }
+        if b >= 97 && b <= 122 {
+            b = wrapping_sub(b, 32);
+        }
+        return a == b;
+    }
+
+    // The process's arguments, split as the C library does: the list goes
+    // to `list`, the texts it points into to `texts`, both to `free`. How
+    // many.
+    #[no_alloc]
+    fn win_args(int list, int texts) -> int {
+        let line = win_text(GetCommandLineW());
+        let n = c_len(line);
+        let out = win_room(wrapping_add(n, 2));
+        let argv = win_room(wrapping_mul(wrapping_add(n, 2), 8));
+        store64(argv, out);
+        let count = 1;
+        let i = 0;
+        let to = 0;
+        // The program's name: quotes only pair.
+        let quoted = false;
+        while i < n &&
+              (quoted || (load8(wrapping_add(line, i)) != 32 && load8(wrapping_add(line, i)) != 9)) {
+            let b = load8(wrapping_add(line, i));
+            if b == 34 {
+                quoted = !quoted;
+            } else {
+                store8(wrapping_add(out, to), b);
+                to = wrapping_add(to, 1);
+            }
+            i = wrapping_add(i, 1);
+        }
+        to = wrapping_add(to, 1);
+        while i < n {
+            while load8(wrapping_add(line, i)) == 32 || load8(wrapping_add(line, i)) == 9 {
+                i = wrapping_add(i, 1);
+            }
+            if i < n {
+                store64(wrapping_add(argv, wrapping_mul(count, 8)), wrapping_add(out, to));
+                count = wrapping_add(count, 1);
+                quoted = false;
+                let more = true;
+                while more {
+                    let slashes = 0;
+                    while load8(wrapping_add(line, i)) == 92 {
+                        slashes = wrapping_add(slashes, 1);
+                        i = wrapping_add(i, 1);
+                    }
+                    let b = load8(wrapping_add(line, i));
+                    let odd = slashes & 1 != 0;
+                    if b == 34 {
+                        slashes = slashes >> 1;
+                    }
+                    while slashes > 0 {
+                        store8(wrapping_add(out, to), 92);
+                        to = wrapping_add(to, 1);
+                        slashes = wrapping_sub(slashes, 1);
+                    }
+                    if b == 34 && !odd {
+                        if quoted && load8(wrapping_add(line, wrapping_add(i, 1))) == 34 {
+                            // Two in quotes are one.
+                            store8(wrapping_add(out, to), 34);
+                            to = wrapping_add(to, 1);
+                            i = wrapping_add(i, 1);
+                        } else {
+                            quoted = !quoted;
+                        }
+                        i = wrapping_add(i, 1);
+                    } else if b == 0 || (!quoted && (b == 32 || b == 9)) {
+                        more = false;
+                    } else {
+                        store8(wrapping_add(out, to), b);
+                        to = wrapping_add(to, 1);
+                        i = wrapping_add(i, 1);
+                    }
+                }
+                to = wrapping_add(to, 1);
+            }
+        }
+        free(line);
+        store64(list, argv);
+        store64(texts, out);
+        return count;
+    }
+
+    // -----------------------------------------------------------------
+    // Descriptors.
+
+    #[no_alloc]
+    fn open(int path, int flags, int mode) -> int {
+        let access = 2147483648;
+        if flags & 1 != 0 {
+            access = 1073741824;
+        }
+        if flags & 2 != 0 {
+            access = 3221225472;
+        }
+        if flags & OPEN_APPEND != 0 {
+            // All of writing but `FILE_WRITE_DATA`: each goes to the end.
+            access = 1179924;
+        }
+        let how = 3;
+        if flags & OPEN_TRUNCATE != 0 {
+            how = 2;
+        } else if flags & OPEN_CREATE != 0 {
+            how = 4;
+        }
+        let w = win_path(path);
+        let h = CreateFileW(w, access, 7, 0, how, 128, 0);
+        let e = GetLastError();
+        free(w);
+        if h == -1 {
+            return win_error(win_errno(e));
+        }
+        return h;
+    }
+
+    #[no_alloc]
+    fn close(int fd) -> int {
+        fd = c_int(fd);
+        if win_is_socket(fd) {
+            return c_int(closesocket(fd ^ 1));
+        }
+        if fd >= 0 && fd <= 2 {
+            return 0;
+        }
+        return win_done(CloseHandle(fd));
+    }
+
+    // `F_DUPFD_CLOEXEC`; the rest is as it should be.
+    #[no_alloc]
+    fn fcntl(int fd, int cmd, int arg) -> int {
+        if cmd == 3 {
+            return -1;
+        }
+        if cmd == FD_DUP_CLOEXEC {
+            let h = win_dup(win_handle(fd), 0);
+            if h == 0 {
+                return win_fail();
+            }
+            return h;
+        }
+        return 0;
+    }
+
+    // What a pipe holds now: how many bytes, -1 when its writer is gone, or
+    // -2 when `h` is no pipe to read.
+    #[no_alloc]
+    fn win_waiting(int h) -> int {
+        let left = win_room(8);
+        let r = -2;
+        if c_int(PeekNamedPipe(h, 0, 0, 0, left, 0)) != 0 {
+            r = load32(left);
+        } else if c_int(GetLastError()) == 109 {
+            r = -1;
+        }
+        free(left);
+        return r;
+    }
+
+    // Reads never wait on an empty pipe or socket (`EAGAIN`).
+    #[no_alloc]
+    fn read(int fd, int p, int n) -> int {
+        fd = c_int(fd);
+        if n > 1073741824 {
+            n = 1073741824;
+        }
+        if win_is_socket(fd) {
+            let r = c_int(ws_recv(fd ^ 1, p, n, 0));
+            if r < 0 && c_int(WSAGetLastError()) == 10058 {
+                return 0;
+            }
+            return win_net(r);
+        }
+        let h = win_handle(fd);
+        if c_int(GetFileType(h)) == 3 {
+            let left = win_waiting(h);
+            if left == -1 {
+                return 0;
+            }
+            if left == 0 {
+                return win_error(11);
+            }
+        }
+        let got = win_room(8);
+        let r = win_done(ReadFile(h, p, n, got, 0));
+        if r == 0 {
+            r = load32(got);
+        } else if load32(errno_at()) == 32 {
+            r = 0;
+        }
+        free(got);
+        return r;
+    }
+
+    #[no_alloc]
+    fn write(int fd, int p, int n) -> int {
+        fd = c_int(fd);
+        if n > 1073741824 {
+            n = 1073741824;
+        }
+        if win_is_socket(fd) {
+            return win_net(c_int(ws_send(fd ^ 1, p, n, 0)));
+        }
+        let done = win_room(8);
+        let h = win_handle(fd);
+        let r = win_done(WriteFile(h, p, n, done, 0));
+        if r == 0 {
+            r = load32(done);
+            if r == 0 && n > 4096 && c_int(GetFileType(h)) == 3 {
+                // More than the pipe holds may be nothing it takes.
+                r = win_done(WriteFile(h, p, 4096, done, 0));
+                if r == 0 {
+                    r = load32(done);
+                }
+            }
+        }
+        free(done);
+        if r == 0 && n > 0 && c_int(GetFileType(h)) == 3 {
+            // A full pipe. The system does not say when there is room, so
+            // the caller may be back at once.
+            let _ = win_sleep(1000000);
+            return win_error(11);
+        }
+        return r;
+    }
+
+    #[no_alloc]
+    fn isatty(int fd) -> int {
+        let mode = win_room(8);
+        let r = 0;
+        if !win_is_socket(fd) && c_int(GetConsoleMode(win_handle(fd), mode)) != 0 {
+            r = 1;
+        }
+        free(mode);
+        return r;
+    }
+
+    // Whether console `h` has a key press, for which a read may wait. Other
+    // events before one are dropped, so that no wait spins on them.
+    #[no_alloc]
+    fn win_key(int h) -> bool {
+        let got = win_room(8);
+        let n = 0;
+        if c_int(GetNumberOfConsoleInputEvents(h, got)) != 0 {
+            n = load32(got);
+        }
+        let found = false;
+        if n > 0 {
+            // `INPUT_RECORD`: its kind (1: a key), whether that is down and
+            // the character it makes.
+            let all = win_room(wrapping_mul(n, 20));
+            let _ = PeekConsoleInputW(h, all, n, got);
+            n = load32(got);
+            let i = 0;
+            while i < n && !found {
+                let r = wrapping_add(all, wrapping_mul(i, 20));
+                found = load32(r) & 65535 == 1 &&
+                        load32(wrapping_add(r, 4)) != 0 &&
+                        load32(wrapping_add(r, 14)) & 65535 != 0;
+                i = wrapping_add(i, 1);
+            }
+            if !found && n > 0 {
+                let _ = ReadConsoleInputW(h, all, n, got);
+            }
+            free(all);
+        }
+        free(got);
+        return found;
+    }
+
+    // What of `events` (`poll`'s) descriptor `fd`, no socket, is ready for.
+    #[no_alloc]
+    fn win_ready(int fd, int events) -> int {
+        let h = win_handle(fd);
+        if h == 0 {
+            return 32;
+        }
+        let kind = c_int(GetFileType(h));
+        if kind == 3 {
+            let r = events & 4;
+            if events & 1 != 0 {
+                let left = win_waiting(h);
+                if left == -1 {
+                    return 16;
+                }
+                if left != 0 {
+                    r = r | 1;
+                }
+            }
+            return r;
+        }
+        if kind == 2 && events & 1 != 0 && isatty(fd) != 0 && !win_key(h) {
+            return events & 4;
+        }
+        if kind == 0 {
+            // An event, a process: one to wait on.
+            let r = c_int(WaitForSingleObject(h, 0));
+            if r == 258 {
+                return 0;
+            }
+            if r != 0 {
+                return 32;
+            }
+        }
+        return events & 5;
+    }
+
+    // Winsock waits for sockets; the other descriptors have no such call,
+    // and are looked at every few milliseconds.
+    #[no_alloc]
+    fn poll(int fds, int n, int ms) -> int {
+        ms = c_int(ms);
+        if n == 0 {
+            return win_sleep(wrapping_mul(ms, 1000000));
+        }
+        let until = 0;
+        if ms > 0 {
+            until = wrapping_add(GetTickCount64(), ms);
+        }
+        let ws = win_room(wrapping_mul(n, 16));
+        let slice = 1;
+        while true {
+            let socks = 0;
+            let others = 0;
+            let ready = 0;
+            let i = 0;
+            while i < n {
+                let at = wrapping_add(fds, wrapping_mul(i, 8));
+                let fd = c_int(load32(at));
+                let events = load32(wrapping_add(at, 4)) & 65535;
+                let seen = 0;
+                if win_is_socket(fd) {
+                    let w = wrapping_add(ws, wrapping_mul(socks, 16));
+                    store64(w, fd ^ 1);
+                    // `POLLRDNORM | POLLRDBAND`, `POLLWRNORM`.
+                    store64(
+                        wrapping_add(w, 8),
+                        wrapping_mul(events & 1, 768) | wrapping_mul((events >> 2) & 1, 16),
+                    );
+                    socks = wrapping_add(socks, 1);
+                } else if fd >= 0 {
+                    others = wrapping_add(others, 1);
+                    seen = win_ready(fd, events);
+                    if seen != 0 {
+                        ready = wrapping_add(ready, 1);
+                    }
+                }
+                store32(wrapping_add(at, 4), events | (seen << 16));
+                i = wrapping_add(i, 1);
+            }
+            let left = ms;
+            if ms > 0 {
+                left = wrapping_sub(until, GetTickCount64());
+                if left < 0 {
+                    left = 0;
+                }
+            }
+            let last = left == 0;
+            if ready != 0 {
+                left = 0;
+            } else if others != 0 && (left < 0 || left > slice) {
+                left = slice;
+                if slice < 10 {
+                    slice = wrapping_add(slice, 1);
+                }
+            }
+            if socks != 0 {
+                let r = c_int(WSAPoll(ws, socks, left));
+                if r < 0 {
+                    free(ws);
+                    return win_net(-1);
+                }
+                i = 0;
+                let w = ws;
+                while r > 0 && i < n {
+                    let at = wrapping_add(fds, wrapping_mul(i, 8));
+                    if win_is_socket(c_int(load32(at))) {
+                        let got = load32(wrapping_add(w, 8)) >> 16;
+                        let seen = 0;
+                        if got & 768 != 0 {
+                            seen = 1;
+                        }
+                        if got & 16 != 0 {
+                            seen = seen | 4;
+                        }
+                        // `POLLERR`, `POLLHUP`, `POLLNVAL`.
+                        seen = seen | ((got & 7) << 3);
+                        if seen != 0 {
+                            ready = wrapping_add(ready, 1);
+                            let e = load32(wrapping_add(at, 4));
+                            store32(wrapping_add(at, 4), e | (seen << 16));
+                        }
+                        w = wrapping_add(w, 16);
+                    }
+                    i = wrapping_add(i, 1);
+                }
+            } else if left != 0 {
+                let _ = win_sleep(wrapping_mul(left, 1000000));
+            }
+            if ready != 0 || last {
+                free(ws);
+                return ready;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Files.
+
+    #[no_alloc]
+    fn win_stat(int h, int st) -> int {
+        let p = win_room(64);
+        let r = win_done(GetFileInformationByHandle(h, p));
+        if r == 0 {
+            let a = load32(p);
+            let mode = 32768;
+            if a & 16 != 0 {
+                mode = 16384;
+            }
+            if a & 1024 != 0 {
+                // `FileAttributeTagInfo`: a link when it stands for another.
+                let tag = wrapping_add(p, 56);
+                if c_int(GetFileInformationByHandleEx(h, 9, tag, 8)) != 0 &&
+                   load32(wrapping_add(tag, 4)) & 536870912 != 0 {
+                    mode = 40960;
+                }
+            }
+            if a & 1 != 0 {
+                mode = mode | 292;
+            } else {
+                mode = mode | 438;
+            }
+            store32(wrapping_add(st, STAT_MODE), mode);
+            store64(wrapping_add(st, STAT_DEV), load32(wrapping_add(p, 28)));
+            store64(
+                wrapping_add(st, STAT_INO),
+                load32(wrapping_add(p, 48)) | (load32(wrapping_add(p, 44)) << 32),
+            );
+            store64(
+                wrapping_add(st, STAT_SIZE),
+                load32(wrapping_add(p, 36)) | (load32(wrapping_add(p, 32)) << 32),
+            );
+            let t = load32(wrapping_add(p, 20)) | (load32(wrapping_add(p, 24)) << 32);
+            store64(
+                wrapping_add(st, STAT_MODIFIED),
+                wrapping_sub(coil_rt_udiv(t, 10000000), 11644473600),
+            );
+        }
+        free(p);
+        return r;
+    }
+
+    // A handle for the facts of `path`, or -1.
+    #[no_alloc]
+    fn win_look(int path, bool follow) -> int {
+        // `FILE_FLAG_BACKUP_SEMANTICS`, `FILE_FLAG_OPEN_REPARSE_POINT`.
+        let flags = 33554432;
+        if !follow {
+            flags = 35651584;
+        }
+        let w = win_path(path);
+        let h = CreateFileW(w, 128, 7, 0, 3, flags, 0);
+        let e = GetLastError();
+        free(w);
+        if h == -1 {
+            return win_error(win_errno(e));
+        }
+        return h;
+    }
+
+    #[no_alloc]
+    fn path_stat(int path, bool follow, int st) -> int {
+        let h = win_look(path, follow);
+        if h == -1 {
+            return -1;
+        }
+        let r = win_stat(h, st);
+        let _ = CloseHandle(h);
+        return r;
+    }
+
+    #[no_alloc]
+    fn fd_stat(int fd, int st) -> int {
+        return win_stat(win_handle(fd), st);
+    }
+
+    #[no_alloc]
+    fn stat_dev(int st) -> int {
+        return load64(wrapping_add(st, STAT_DEV));
+    }
+
+    #[no_alloc]
+    fn path_mark(int b) -> bool {
+        return b == 47 || b == 92;
+    }
+
+    // `\\server\share` and `\\?\C:` are there or not.
+    #[no_alloc]
+    fn path_root(int path) -> int {
+        if !path_mark(load8(path)) || !path_mark(load8(wrapping_add(path, 1))) {
+            return 0;
+        }
+        let names = 2;
+        if load32(wrapping_add(path, 2)) & 65535 == 23615 &&
+           load32(wrapping_add(path, 4)) == 1547914837 {
+            // `?\UNC\`.
+            names = 4;
+        }
+        let i = 2;
+        while names > 0 {
+            while !path_mark(load8(wrapping_add(path, i))) && load8(wrapping_add(path, i)) != 0 {
+                i = wrapping_add(i, 1);
+            }
+            while path_mark(load8(wrapping_add(path, i))) {
+                i = wrapping_add(i, 1);
+            }
+            names = wrapping_sub(names, 1);
+        }
+        return i;
+    }
+
+    #[no_alloc]
+    fn mkdir(int path, int mode) -> int {
+        let w = win_path(path);
+        let r = win_done(CreateDirectoryW(w, 0));
+        free(w);
+        return r;
+    }
+
+    #[no_alloc]
+    fn unlink(int path) -> int {
+        let w = win_path(path);
+        let r = win_done(DeleteFileW(w));
+        free(w);
+        return r;
+    }
+
+    #[no_alloc]
+    fn rmdir(int path) -> int {
+        let w = win_path(path);
+        let r = win_done(RemoveDirectoryW(w));
+        free(w);
+        return r;
+    }
+
+    // Remove what is no directory: a link to one goes as directories do.
+    #[no_alloc]
+    fn unlink_any(int path) -> int {
+        if unlink(path) == 0 {
+            return 0;
+        }
+        let e = load32(errno_at());
+        if rmdir(path) == 0 {
+            return 0;
+        }
+        return win_error(e);
+    }
+
+    #[no_alloc]
+    fn rename(int from, int to) -> int {
+        let a = win_path(from);
+        let b = win_path(to);
+        let r = win_done(MoveFileExW(a, b, 1));
+        free(a);
+        free(b);
+        return r;
+    }
+
+    // Copy file `from` with what it is to `to`: 0, or `errno`.
+    #[no_alloc]
+    fn copy_file(int ctx, int from, int to) -> int {
+        let a = win_path(from);
+        let b = win_path(to);
+        let r = win_done(CopyFileW(a, b, 0));
+        free(a);
+        free(b);
+        if r != 0 {
+            return load32(errno_at());
+        }
+        return 0;
+    }
+
+    // A link says whether it is to a directory, so its target, from where
+    // the link is, has to exist.
+    #[no_alloc]
+    fn symlink(int target, int link) -> int {
+        let at = target;
+        let b = load8(target);
+        let made = 0;
+        if !path_mark(b) && (b == 0 || load8(wrapping_add(target, 1)) != 58) {
+            let n = c_len(link);
+            while n > 0 && !path_mark(load8(wrapping_add(link, wrapping_sub(n, 1)))) {
+                n = wrapping_sub(n, 1);
+            }
+            made = win_room(wrapping_add(wrapping_add(n, c_len(target)), 1));
+            memcpy(made, link, n);
+            memcpy(wrapping_add(made, n), target, c_len(target));
+            at = made;
+        }
+        let kind = path_kind(at, true);
+        free(made);
+        if kind < 0 {
+            return -1;
+        }
+        let a = win_wide(link);
+        let to = win_wide(target);
+        // Without the right to, where the system's settings allow it.
+        let flags = 2;
+        if kind == MODE_DIR {
+            flags = 3;
+        }
+        let r = win_done(CreateSymbolicLinkW(a, to, flags) & 255);
+        free(a);
+        free(to);
+        return r;
+    }
+
+    // The target of link `path` as a C text to `free`, or 0.
+    #[no_alloc]
+    fn link_text(int path) -> int {
+        let h = win_look(path, false);
+        if h == -1 {
+            return 0;
+        }
+        // `REPARSE_DATA_BUFFER`: the kind, then where the name is (past the
+        // flags a symbolic link has) and its length.
+        let p = win_room(16392);
+        let t = 0;
+        let r = win_done(DeviceIoControl(h, 589992, 0, 0, p, 16384, wrapping_add(p, 16384), 0));
+        let _ = CloseHandle(h);
+        if r == 0 {
+            let names = 0;
+            if load32(p) == 2684354572 {
+                names = wrapping_add(p, 20);
+            } else if load32(p) == 2684354563 {
+                names = wrapping_add(p, 16);
+            }
+            if names != 0 {
+                let w = wrapping_add(names, load32(wrapping_add(p, 8)) & 65535);
+                let n = (load32(wrapping_add(p, 8)) >> 16) & 65535;
+                let _ = win_put(w, n >> 1, 0);
+                // `\??\` is the kernel's.
+                if n >= 8 && load32(w) == 4128860 && load32(wrapping_add(w, 4)) == 6029375 {
+                    w = wrapping_add(w, 8);
+                }
+                t = win_text(w);
+            } else {
+                let _ = win_error(22);
+            }
+        }
+        free(p);
+        return t;
+    }
+
+    #[no_alloc]
+    fn realpath(int path, int to) -> int {
+        let h = win_look(path, true);
+        if h == -1 {
+            return 0;
+        }
+        let t = 0;
+        let n = c_int(GetFinalPathNameByHandleW(h, 0, 0, 0));
+        if n > 0 {
+            let w = win_room(wrapping_mul(wrapping_add(n, 1), 2));
+            if c_int(GetFinalPathNameByHandleW(h, w, n, 0)) != 0 {
+                t = win_text(w);
+            }
+            free(w);
+        }
+        if t == 0 {
+            let _ = win_fail();
+        }
+        let _ = CloseHandle(h);
+        return t;
+    }
+
+    #[no_alloc]
+    fn opendir(int path) -> int {
+        let n = c_len(path);
+        let all = win_room(wrapping_add(n, 3));
+        memcpy(all, path, n);
+        store8(wrapping_add(all, n), 92);
+        store8(wrapping_add(all, wrapping_add(n, 1)), 42);
+        let w = win_path(all);
+        free(all);
+        let d = win_room(DIR_BYTES);
+        let h = FindFirstFileW(w, wrapping_add(d, DIR_DATA));
+        let e = GetLastError();
+        free(w);
+        if h == -1 {
+            free(d);
+            let _ = win_error(win_errno(e));
+            return 0;
+        }
+        store64(d, h);
+        store64(wrapping_add(d, DIR_FIRST), 1);
+        return d;
+    }
+
+    #[no_alloc]
+    fn readdir(int d) -> int {
+        let data = wrapping_add(d, DIR_DATA);
+        if load64(wrapping_add(d, DIR_FIRST)) != 0 {
+            store64(wrapping_add(d, DIR_FIRST), 0);
+        } else if c_int(FindNextFileW(load64(d), data)) == 0 {
+            // `ERROR_NO_MORE_FILES`.
+            if c_int(GetLastError()) != 18 {
+                let _ = win_fail();
+            }
+            return 0;
+        }
+        let name = wrapping_add(d, DIR_NAME);
+        let _ = WideCharToMultiByte(65001, 0, wrapping_add(data, 44), -1, name, 800, 0, 0);
+        return name;
+    }
+
+    #[no_alloc]
+    fn closedir(int d) -> int {
+        let _ = FindClose(load64(d));
+        free(d);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn getcwd(int to, int room) -> int {
+        let n = c_int(GetCurrentDirectoryW(0, 0));
+        let w = win_room(wrapping_mul(wrapping_add(n, 1), 2));
+        let _ = GetCurrentDirectoryW(n, w);
+        let c = win_text(w);
+        free(w);
+        let len = c_len(c);
+        if len < room {
+            memcpy(to, c, wrapping_add(len, 1));
+        } else {
+            let _ = win_error(34);
+            to = 0;
+        }
+        free(c);
+        return to;
+    }
+
+    #[no_alloc]
+    fn chdir(int path) -> int {
+        let w = win_wide(path);
+        let r = win_done(SetCurrentDirectoryW(w));
+        free(w);
+        return r;
+    }
+
+    // -----------------------------------------------------------------
+    // Threads, on the kernel's own locks (zeroed words) and fiber storage.
+
+    // A thread starts on a small stack of its own; one that runs the
+    // program's code moves to the stack made for it (`em_thread`).
+    const THREADS_MOVE = true;
+
+    #[no_alloc]
+    fn pthread_attr_init(int a) -> int {
+        store64(a, 0);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_attr_setstack(int a, int at, int n) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_attr_setstacksize(int a, int n) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_attr_setdetachstate(int a, int how) -> int {
+        store64(a, how);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_attr_destroy(int a) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_create(int id, int a, int code, int arg) -> int {
+        let h = CreateThread(0, 262144, code, arg, 65536, 0);
+        if h == 0 {
+            return 11;
+        }
+        if load64(a) == THREAD_DETACHED {
+            let _ = CloseHandle(h);
+        }
+        store64(id, h);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_join(int h, int out) -> int {
+        let _ = WaitForSingleObject(h, -1);
+        let _ = CloseHandle(h);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn sched_yield() -> int {
+        let _ = SwitchToThread();
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_mutex_init(int m, int attr) -> int {
+        store64(m, 0);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_mutex_destroy(int m) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_mutex_lock(int m) -> int {
+        AcquireSRWLockExclusive(m);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_mutex_unlock(int m) -> int {
+        ReleaseSRWLockExclusive(m);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_cond_init(int c, int attr) -> int {
+        store64(c, 0);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_cond_destroy(int c) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_cond_wait(int c, int m) -> int {
+        let _ = SleepConditionVariableSRW(c, m, -1, 0);
+        return 0;
+    }
+
+    // Until the wall clock says `ts`.
+    #[no_alloc]
+    fn pthread_cond_timedwait(int c, int m, int ts) -> int {
+        let now = win_room(16);
+        let _ = clock_gettime(0, now);
+        let ns = wrapping_add(
+            wrapping_mul(wrapping_sub(load64(ts), load64(now)), 1000000000),
+            wrapping_sub(load64(wrapping_add(ts, 8)), load64(wrapping_add(now, 8))),
+        );
+        free(now);
+        let ms = 0;
+        if ns > 0 {
+            ms = coil_rt_udiv(wrapping_add(ns, 999999), 1000000);
+        }
+        if ms > 1000000000 {
+            ms = 1000000000;
+        }
+        let _ = SleepConditionVariableSRW(c, m, ms, 0);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_cond_signal(int c) -> int {
+        WakeConditionVariable(c);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_cond_broadcast(int c) -> int {
+        WakeAllConditionVariable(c);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_key_create(int key, int drop) -> int {
+        let k = c_int(FlsAlloc(drop));
+        if k == -1 {
+            return 11;
+        }
+        store32(key, k);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_getspecific(int key) -> int {
+        return FlsGetValue(key);
+    }
+
+    #[no_alloc]
+    fn pthread_setspecific(int key, int value) -> int {
+        let _ = FlsSetValue(key, value);
+        return 0;
+    }
+
+    // -----------------------------------------------------------------
+    // Console events, as the signals they are like.
+
+    // The cell of signal `sig`'s handler, or 0.
+    #[no_alloc]
+    fn win_signal(int sig) -> int {
+        let at = wrapping_add(coil_rt_global(), G_CTRL);
+        if sig >= 1 && sig <= 3 {
+            return wrapping_add(at, wrapping_mul(wrapping_sub(sig, 1), 8));
+        }
+        if sig == 15 {
+            return wrapping_add(at, 24);
+        }
+        return 0;
+    }
+
+    // The system calls it, on a thread of its own: whether the event was
+    // seen to (else the default ends the process).
+    #[no_alloc]
+    fn sig_ctrl(int event) -> int {
+        event = c_int(event);
+        // Ctrl+C, Ctrl+Break, the window closes, the user logs off.
+        let sig = 15;
+        if event == 0 {
+            sig = 2;
+        } else if event == 1 {
+            sig = 3;
+        } else if event == 2 {
+            sig = 1;
+        }
+        let h = load64(win_signal(sig));
+        if h == 0 {
+            return 0;
+        }
+        if h != 1 {
+            let _ = coil_rt_call2(h, sig, 0);
+            if event > 1 {
+                // The process ends once this returns: leave its handlers
+                // the time the system does.
+                let _ = win_sleep(10000000000);
+            }
+        }
+        return 1;
+    }
+
+    #[no_alloc]
+    fn sigaction(int sig, int act, int old) -> int {
+        let at = win_signal(sig);
+        if at == 0 {
+            return win_error(22);
+        }
+        if old != 0 {
+            store64(old, load64(at));
+        }
+        if act != 0 {
+            store64(at, load64(act));
+            if cas64(wrapping_add(coil_rt_global(), G_CTRL_SET), 0, 1) == 0 {
+                let _ = SetConsoleCtrlHandler(coil_rt_code_sig_ctrl(), 1);
+            }
+        }
+        return 0;
+    }
+
+    // End the process as the event's default does.
+    #[no_alloc]
+    fn sig_reraise(int sig) -> int {
+        if sig == 2 || sig == 3 {
+            // `STATUS_CONTROL_C_EXIT`.
+            exit(3221225786);
+        }
+        exit(1);
+        return 0;
+    }
+
+    // -----------------------------------------------------------------
+    // The console.
+
+    #[no_alloc]
+    fn tcgetattr(int fd, int t) -> int {
+        if c_int(GetConsoleMode(GetStdHandle(-10), t)) == 0 {
+            return win_fail();
+        }
+        store64(wrapping_add(t, 8), 0);
+        if c_int(GetConsoleMode(GetStdHandle(-11), wrapping_add(t, 4))) != 0 {
+            store64(wrapping_add(t, 8), 1);
+        }
+        return 0;
+    }
+
+    #[no_alloc]
+    fn tcsetattr(int fd, int when, int t) -> int {
+        let r = win_done(SetConsoleMode(GetStdHandle(-10), load32(t)));
+        if load64(wrapping_add(t, 8)) != 0 &&
+           c_int(SetConsoleMode(GetStdHandle(-11), load32(wrapping_add(t, 4)))) == 0 {
+            return win_fail();
+        }
+        return r;
+    }
+
+    // The settings of raw mode, made of those at `t`: input as it comes, in
+    // terminal sequences, which the output takes too.
+    #[no_alloc]
+    fn tty_raw(int t, int keep_signals, int keep_output) -> int {
+        let mode = (load32(t) | 519) ^ 7;
+        if keep_signals != 0 {
+            mode = mode | 1;
+        }
+        store32(t, mode);
+        store32(wrapping_add(t, 4), load32(wrapping_add(t, 4)) | 5);
+        return 0;
+    }
+
+    // Every descriptor of a console is the process's one console.
+    #[no_alloc]
+    fn tty_device(int fd, int out) -> int {
+        if isatty(fd) == 0 {
+            let _ = win_error(25);
+            return 0;
+        }
+        store64(out, 1);
+        store64(wrapping_add(out, 8), 1);
+        return 1;
+    }
+
+    #[no_alloc]
+    fn ioctl(int fd, int request, int to) -> int {
+        // `CONSOLE_SCREEN_BUFFER_INFO`: the window's edges are at 10.
+        let p = win_room(24);
+        let r = -1;
+        if !win_is_socket(fd) {
+            r = win_done(GetConsoleScreenBufferInfo(win_handle(fd), p));
+        }
+        let a = load32(wrapping_add(p, 10));
+        let b = load32(wrapping_add(p, 14));
+        free(p);
+        if r == 0 {
+            let cols = wrapping_add(wrapping_sub(b & 65535, a & 65535), 1);
+            let rows = wrapping_add(wrapping_sub(b >> 16, a >> 16), 1);
+            store32(to, rows | (cols << 16));
+        }
+        return r;
+    }
+
+    // Nothing tells of a new size: whether it is another than the last time.
+    #[no_alloc]
+    fn tty_resized() -> int {
+        let p = win_room(8);
+        if ioctl(1, TTY_GET_SIZE, p) != 0 {
+            let _ = ioctl(2, TTY_GET_SIZE, p);
+        }
+        let now = load32(p);
+        free(p);
+        let cell = wrapping_add(coil_rt_global(), G_CONSOLE_SIZE);
+        let was = load64(cell);
+        if now == 0 {
+            return 0;
+        }
+        store64(cell, now);
+        if was != 0 && was != now {
+            return 1;
+        }
+        return 0;
+    }
+
+    // Whether output on `fd` takes terminal sequences, which it then does.
+    #[no_alloc]
+    fn tty_sequences(int fd) -> int {
+        let h = win_handle(fd);
+        let mode = win_room(8);
+        let r = 0;
+        if !win_is_socket(fd) &&
+           c_int(GetConsoleMode(h, mode)) != 0 &&
+           c_int(SetConsoleMode(h, load32(mode) | 5)) != 0 {
+            r = 1;
+        }
+        free(mode);
+        return r;
+    }
+
+    // -----------------------------------------------------------------
+    // Sockets.
+
+    // A Winsock call's result: below 0 with `errno`.
+    #[no_alloc]
+    fn win_net(int r) -> int {
+        if r < 0 {
+            return win_error(win_errno(WSAGetLastError()));
+        }
+        return r;
+    }
+
+    #[no_alloc]
+    fn win_net_start() -> int {
+        let cell = wrapping_add(coil_rt_global(), G_WINSOCK);
+        if load64(cell) == 0 {
+            let p = win_room(512);
+            let _ = WSAStartup(514, p);
+            free(p);
+            store64(cell, 1);
+        }
+        return 0;
+    }
+
+    // Socket `s` as a descriptor that does not block, or -1.
+    #[no_alloc]
+    fn win_socket(int s) -> int {
+        if s == -1 {
+            return win_net(-1);
+        }
+        let on = win_room(8);
+        store64(on, 1);
+        let _ = ioctlsocket(s, 2147772030, on);
+        free(on);
+        return s | 1;
+    }
+
+    #[no_alloc]
+    fn socket(int family, int kind, int protocol) -> int {
+        let _ = win_net_start();
+        return win_socket(ws_socket(family, kind, protocol));
+    }
+
+    #[no_alloc]
+    fn connect(int fd, int a, int n) -> int {
+        let r = win_net(c_int(ws_connect(fd ^ 1, a, n)));
+        if r < 0 && load32(errno_at()) == 11 {
+            return win_error(NET_UNDER_WAY);
+        }
+        return r;
+    }
+
+    #[no_alloc]
+    fn bind(int fd, int a, int n) -> int {
+        return win_net(c_int(ws_bind(fd ^ 1, a, n)));
+    }
+
+    #[no_alloc]
+    fn listen(int fd, int backlog) -> int {
+        return win_net(c_int(ws_listen(fd ^ 1, backlog)));
+    }
+
+    #[no_alloc]
+    fn accept(int fd, int a, int n) -> int {
+        return win_socket(ws_accept(fd ^ 1, a, n));
+    }
+
+    #[no_alloc]
+    fn socket_shutdown(int fd, int how) -> int {
+        return win_net(c_int(ws_shutdown(fd ^ 1, how)));
+    }
+
+    #[no_alloc]
+    fn send(int fd, int p, int n, int flags) -> int {
+        return write(fd, p, n);
+    }
+
+    #[no_alloc]
+    fn sendto(int fd, int p, int n, int flags, int a, int len) -> int {
+        return win_net(c_int(ws_sendto(fd ^ 1, p, n, flags, a, len)));
+    }
+
+    #[no_alloc]
+    fn recvfrom(int fd, int p, int n, int flags, int a, int len) -> int {
+        let r = c_int(ws_recvfrom(fd ^ 1, p, n, flags, a, len));
+        // `WSAEMSGSIZE`: the rest of a longer one is lost, as elsewhere.
+        if r < 0 && c_int(WSAGetLastError()) == 10040 {
+            return n;
+        }
+        return win_net(r);
+    }
+
+    #[no_alloc]
+    fn setsockopt(int fd, int level, int name, int p, int n) -> int {
+        if name == NET_REUSE {
+            return 0;
+        }
+        return win_net(c_int(ws_setsockopt(fd ^ 1, level, name, p, n)));
+    }
+
+    #[no_alloc]
+    fn getsockopt(int fd, int level, int name, int p, int n) -> int {
+        let r = win_net(c_int(ws_getsockopt(fd ^ 1, level, name, p, n)));
+        if r == 0 && name == NET_ERROR && load32(p) != 0 {
+            store32(p, win_errno(load32(p)));
+        }
+        return r;
+    }
+
+    #[no_alloc]
+    fn getsockname(int fd, int a, int n) -> int {
+        return win_net(c_int(ws_getsockname(fd ^ 1, a, n)));
+    }
+
+    #[no_alloc]
+    fn getpeername(int fd, int a, int n) -> int {
+        return win_net(c_int(ws_getpeername(fd ^ 1, a, n)));
+    }
+
+    #[no_alloc]
+    fn getaddrinfo(int name, int service, int hints, int out) -> int {
+        let _ = win_net_start();
+        return ws_getaddrinfo(name, service, hints, out);
+    }
+
+    #[no_alloc]
+    fn inet_pton(int family, int text, int to) -> int {
+        let _ = win_net_start();
+        return ws_pton(family, text, to);
+    }
+
+    #[no_alloc]
+    fn inet_ntop(int family, int a, int to, int n) -> int {
+        return ws_ntop(family, a, to, n);
+    }
+
+    #[no_alloc]
+    fn addr_family(int a) -> int {
+        return load8(a);
+    }
+
+    #[no_alloc]
+    fn addr_set_family(int a, int family, int n) -> int {
+        store8(a, family);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn net_quiet(int fd) -> int {
+        return 0;
+    }
+
+    // Two connected sockets for `pipe`'s two ends: `poll` waits on them.
+    #[no_alloc]
+    fn pipe(int ends) -> int {
+        let a = win_room(48);
+        let n = wrapping_add(a, 32);
+        let own = wrapping_add(a, 16);
+        let done = false;
+        let _ = win_net_start();
+        // It blocks: `accept` waits for the connection.
+        let at = ws_socket(2, 1, 0);
+        if at != -1 {
+            at = at | 1;
+        }
+        // 127.0.0.1, any port.
+        store32(a, 2);
+        store32(wrapping_add(a, 4), 16777343);
+        store32(n, 16);
+        if at != -1 && bind(at, a, 16) == 0 && listen(at, 1) == 0 && getsockname(at, a, n) == 0 {
+            let s = ws_socket(2, 1, 0);
+            if s != -1 && c_int(ws_connect(s, a, 16)) == 0 {
+                let into = win_socket(s);
+                store32(n, 16);
+                let _ = getsockname(into, own, n);
+                let out = accept(at, a, n);
+                // Another process may have been first.
+                while !done && out != -1 {
+                    done = load64(a) == load64(own);
+                    if !done {
+                        close(out);
+                        out = accept(at, a, n);
+                    }
+                }
+                if done {
+                    let _ = net_option(into, 6, 1, 1);
+                    store32(ends, out);
+                    store32(wrapping_add(ends, 4), into);
+                } else {
+                    close(into);
+                }
+            } else if s != -1 {
+                let _ = closesocket(s);
+            }
+        }
+        if at != -1 {
+            close(at);
+        }
+        free(a);
+        if done {
+            return 0;
+        }
+        return win_error(24);
     }
 } else {
     extern "c" {
@@ -387,6 +2430,57 @@ comptime if target::os() == "macos" {
 
     const THREAD_DETACHED = 1;
 
+    const MAP_FLAGS = 16418;
+
+    const OPEN_CREATE = 64;
+
+    const OPEN_TRUNCATE = 512;
+
+    const OPEN_APPEND = 1024;
+
+    const OPEN_CLOEXEC = 524288;
+
+    const FD_NO_WAIT = 2048;
+
+    const CLOCK_MONO = 1;
+
+    const SC_PAGE = 30;
+
+    const SC_CPUS = 84;
+
+    const NET_V6 = 10;
+
+    const NET_LEVEL = 1;
+
+    const NET_REUSE = 2;
+
+    const NET_ERROR = 4;
+
+    // `MSG_NOSIGNAL`: a peer that is gone is an error, not `SIGPIPE`.
+    const NET_SEND = 16384;
+
+    const NET_SYSTEM = -11;
+
+    const NET_UNDER_WAY = 115;
+
+    const NET_INFO_ADDR = 24;
+
+    #[no_alloc]
+    fn addr_family(int a) -> int {
+        return load8(a);
+    }
+
+    #[no_alloc]
+    fn addr_set_family(int a, int family, int n) -> int {
+        store8(a, family);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn net_quiet(int fd) -> int {
+        return 0;
+    }
+
     #[no_alloc]
     fn path_stat(int path, bool follow, int st) -> int {
         if follow {
@@ -417,6 +2511,116 @@ comptime if target::os() == "macos" {
         let _ = pthread_attr_destroy(a);
         free(a);
         return r == 0;
+    }
+}
+
+comptime if target::os() != "windows" {
+    // What runs the program's code gets its stack from the start.
+    const THREADS_MOVE = false;
+
+    const PATH_SEP = 47;
+
+    // `n` bytes of address space, whose memory `region_use` takes; 0: none.
+    #[no_alloc]
+    fn region_new(int n) -> int {
+        let at = mmap(0, n, 3, MAP_FLAGS, -1, 0);
+        if at == -1 {
+            return 0;
+        }
+        return at;
+    }
+
+    // The system takes the memory as it is written to.
+    #[no_alloc]
+    fn region_use(int at, int n) -> bool {
+        return true;
+    }
+
+    // `n` bytes of zeroed memory, or 0.
+    #[no_alloc]
+    fn map_new(int n) -> int {
+        return region_new(n);
+    }
+
+    // A stack of `n` bytes with its guard at the low end, or 0.
+    #[no_alloc]
+    fn stack_new(int n) -> int {
+        let at = region_new(n);
+        if at != 0 && c_int(mprotect(at, GEN_GUARD, 0)) != 0 {
+            let _ = munmap(at, n);
+            return 0;
+        }
+        return at;
+    }
+
+    #[no_alloc]
+    fn sig_ctrl(int event) -> int {
+        return 0;
+    }
+
+    // `getenv`'s value is the C library's.
+    #[no_alloc]
+    fn env_done(int v) -> int {
+        return 0;
+    }
+
+    // The process's variables, a list of `key=value` texts that ends with 0.
+    #[no_alloc]
+    fn env_list() -> int {
+        return load64(environ_at());
+    }
+
+    #[no_alloc]
+    fn env_list_done(int list) -> int {
+        return 0;
+    }
+
+    // Whether bytes `a` and `b` of two variables' names are the same.
+    #[no_alloc]
+    fn env_same(int a, int b) -> bool {
+        return a == b;
+    }
+
+    // Whether byte `b` parts a path's names, and where the first name of
+    // `path` that can be made starts.
+    #[no_alloc]
+    fn path_mark(int b) -> bool {
+        return b == 47;
+    }
+
+    #[no_alloc]
+    fn path_root(int path) -> int {
+        return 0;
+    }
+
+    // Remove what is no directory.
+    #[no_alloc]
+    fn unlink_any(int path) -> int {
+        return unlink(path);
+    }
+
+    // The target of link `path` as a C text to `free`, or 0.
+    #[no_alloc]
+    fn link_text(int path) -> int {
+        let size = 256;
+        while true {
+            let p = calloc(1, size);
+            if p == 0 {
+                abort();
+            }
+            let n = readlink(path, p, size);
+            if n < 0 {
+                let e = errno_value();
+                free(p);
+                store32(errno_at(), e);
+                return 0;
+            }
+            if n < size {
+                return p;
+            }
+            free(p);
+            size = wrapping_mul(size, 2);
+        }
     }
 }
 
@@ -508,9 +2712,6 @@ const RT_DUE = 192;
 
 const RT_DUE_BUSY = 216;
 
-// The target system (`define_entry_points`): 0 Linux, 1 macOS, 2 another.
-const RT_OS = 248;
-
 // Whether standard input was made ready (as `RT_STDOUT`).
 const RT_STDIN = 240;
 
@@ -519,12 +2720,10 @@ const RT_UNITS = 256;
 const RT_CLASSES = 2304;
 
 // Past the size classes' slot sizes (64 of them): the running generator's
-// fiber record, a spare generator stack and the flags `mmap` takes.
+// fiber record and a spare generator stack.
 const RT_GEN = 2560;
 
 const RT_GEN_STACK = 2568;
-
-const RT_MAP_FLAGS = 2576;
 
 // The program's string objects by address (`sorted_strings`), and how many.
 const RT_STRINGS = 2584;
@@ -705,8 +2904,6 @@ const RF_BLOCKS = 48;
 // The stack the program's start, a task or a thread runs on: reserved, so
 // its pages are the ones used (`machine::stacks::FIBER_STACK_BYTES`).
 const DEEP_STACK_BYTES = 268435456;
-
-const GEN_GUARD = 65536;
 
 // The state's size, and the sites its trace keeps.
 const RT_BYTES = 3328;
@@ -1351,31 +3548,31 @@ fn magic(int d) -> int {
 
 // Set the heap up: reserve the region and its chunk table, point the
 // strategy's heap at the region and open native code's inline paths.
-// `flags` are the platform's `mmap` flags for private, anonymous and
-// unreserved memory, the target system above bit 32 (`RT_OS`). 0 when
-// the region cannot be reserved.
+// 0 when the region cannot be reserved.
 #[no_alloc]
-fn init(int ctx, int argc, int argv, int flags) -> int {
+fn init(int ctx, int argc, int argv) -> int {
     let rt = state(ctx);
     store64(wrapping_add(rt, RT_ARGC), argc);
     store64(wrapping_add(rt, RT_ARGV), argv);
-    store64(wrapping_add(rt, RT_OS), (flags >> 32) & 255);
-    flags = flags & 4294967295;
-    store64(wrapping_add(rt, RT_MAP_FLAGS), flags);
-    let lo = mmap(0, REGION, 3, flags, -1, 0);
-    if lo == -1 {
+    comptime if target::os() == "windows" {
+        // `main`'s are not in UTF-8.
+        if load64(wrapping_add(rt, RT_EMBED)) == 0 {
+            let bytes = calloc(1, 8);
+            let n = win_args(wrapping_add(rt, RT_ARGV), bytes);
+            store64(wrapping_add(rt, RT_ARGC), n);
+            free(bytes);
+        }
+    }
+    let lo = region_new(REGION);
+    if lo == 0 {
         return 0;
     }
-    let side = mmap(0, REGION >> 13, 3, flags, -1, 0);
-    if side == -1 {
+    let side = map_new(REGION >> 13);
+    if side == 0 {
         return 0;
     }
     // Without one the program runs on the stack `main` has.
-    let deep = mmap(0, DEEP_STACK_BYTES, 3, flags, -1, 0);
-    if deep != -1 {
-        let _ = mprotect(deep, GEN_GUARD, 0);
-        store64(wrapping_add(rt, RT_MAIN_STACK), deep);
-    }
+    store64(wrapping_add(rt, RT_MAIN_STACK), stack_new(DEEP_STACK_BYTES));
     store64(wrapping_add(rt, RT_LO), lo);
     store64(wrapping_add(rt, RT_HI), wrapping_add(lo, REGION));
     store64(wrapping_add(rt, RT_NEXT), lo);
@@ -1583,7 +3780,7 @@ fn slot(int ctx, int class) -> int {
         }
     }
     let chunk = fetch_add64(wrapping_add(from, RT_NEXT), CHUNK);
-    if wrapping_add(chunk, CHUNK) > load64(wrapping_add(rt, RT_HI)) {
+    if wrapping_add(chunk, CHUNK) > load64(wrapping_add(rt, RT_HI)) || !region_use(chunk, CHUNK) {
         out_of_memory();
         return 0;
     }
@@ -5143,13 +7340,9 @@ fn io_error_tag(int e) -> int {
 // runtime's streams never do: a call that would answers `WouldBlock`.
 #[no_alloc]
 fn set_nonblocking(int ctx, int fd) {
-    let flag = 2048;
-    if load64(wrapping_add(state(ctx), RT_OS)) == 1 {
-        flag = 4;
-    }
     let was = c_int(fcntl(fd, 3, 0));
-    if was >= 0 && was & flag == 0 {
-        let _ = fcntl(fd, 4, was | flag);
+    if was >= 0 && was & FD_NO_WAIT == 0 {
+        let _ = fcntl(fd, 4, was | FD_NO_WAIT);
     }
 }
 
@@ -5289,12 +7482,7 @@ fn host_write(int ctx, int how, int s, int buf, int offset) -> int {
         return host_enum(ctx, how, 1, unit_enum(ctx, 4), 1);
     }
     if socket_kind != 0 {
-        // `MSG_NOSIGNAL`: a peer that is gone is an error, not `SIGPIPE`.
-        let flags = 16384;
-        if load64(wrapping_add(state(ctx), RT_OS)) == 1 {
-            flags = 0;
-        }
-        r = send(fd, load64(words), r, flags);
+        r = send(fd, load64(words), r, NET_SEND);
     } else if captured(ctx, fd, load64(words), r) == 0 {
         r = write(fd, load64(words), r);
     }
@@ -7856,41 +10044,6 @@ const IW_CANCELLED = 3;
 
 const IW_FAILED = 4;
 
-// The C `open` flags of the target system (`RT_OS`): write only, read and
-// write, create, truncate, append, close on exec.
-#[no_alloc]
-fn open_flag(int ctx, int which) -> int {
-    let mac = load64(wrapping_add(state(ctx), RT_OS)) == 1;
-    if which == 0 {
-        return 1;
-    }
-    if which == 1 {
-        return 2;
-    }
-    if which == 2 {
-        if mac {
-            return 512;
-        }
-        return 64;
-    }
-    if which == 3 {
-        if mac {
-            return 1024;
-        }
-        return 512;
-    }
-    if which == 4 {
-        if mac {
-            return 8;
-        }
-        return 1024;
-    }
-    if mac {
-        return 16777216;
-    }
-    return 524288;
-}
-
 // The `open` flags of mode `m` (a string `r`, `w`, `a` or `rw`, or one
 // lowercase letter as a number), or -1.
 #[no_alloc]
@@ -7912,18 +10065,17 @@ fn open_mode(int ctx, int m) -> int {
             b = load8(wrapping_add(string_bytes(m), 1));
         }
     }
-    let cloexec = open_flag(ctx, 5);
     if a == 114 && b == 0 {
-        return cloexec;
+        return OPEN_CLOEXEC;
     }
     if a == 119 && b == 0 {
-        return open_flag(ctx, 0) | open_flag(ctx, 2) | open_flag(ctx, 3) | cloexec;
+        return 1 | OPEN_CREATE | OPEN_TRUNCATE | OPEN_CLOEXEC;
     }
     if a == 97 && b == 0 {
-        return open_flag(ctx, 0) | open_flag(ctx, 2) | open_flag(ctx, 4) | cloexec;
+        return 1 | OPEN_CREATE | OPEN_APPEND | OPEN_CLOEXEC;
     }
     if a == 114 && b == 119 {
-        return open_flag(ctx, 1) | open_flag(ctx, 2) | cloexec;
+        return 2 | OPEN_CREATE | OPEN_CLOEXEC;
     }
     return -1;
 }
@@ -8600,9 +10752,12 @@ fn host_env(int ctx, int id, int how, int args, int n) -> int {
         }
         let len = c_len(v);
         if !is_utf8(v, len) {
+            let _ = env_done(v);
             return unit_err(ctx, how, ENV_OTHER);
         }
-        return host_enum(ctx, how, 0, new_string(ctx, v, len), 1);
+        let s = new_string(ctx, v, len);
+        let _ = env_done(v);
+        return host_enum(ctx, how, 0, s, 1);
     }
     let r = 0;
     let e = ENV_INVALID_INPUT;
@@ -8629,16 +10784,6 @@ fn host_env(int ctx, int id, int how, int args, int n) -> int {
 
 // ---------------------------------------------------------------------
 // The file system (`machine::fs`).
-
-// A `statx` record: its size and where the mode, the size and the
-// modified time are.
-const MODE_TYPE = 61440;
-
-const MODE_DIR = 16384;
-
-const MODE_FILE = 32768;
-
-const MODE_LINK = 40960;
 
 // What `path` names, a record to `free` (itself where it is a link and
 // `follow` is not set), or 0 (`errno` says why).
@@ -8737,15 +10882,15 @@ fn metadata(int ctx, int how, int path) -> int {
 // `errno`.
 #[no_alloc]
 fn make_dirs(int path) -> int {
-    let i = 0;
+    let i = path_root(path);
     while true {
-        while load8(wrapping_add(path, i)) == 47 {
+        while path_mark(load8(wrapping_add(path, i))) {
             i = wrapping_add(i, 1);
         }
         if load8(wrapping_add(path, i)) == 0 {
             return 0;
         }
-        while load8(wrapping_add(path, i)) != 47 && load8(wrapping_add(path, i)) != 0 {
+        while !path_mark(load8(wrapping_add(path, i))) && load8(wrapping_add(path, i)) != 0 {
             i = wrapping_add(i, 1);
         }
         let end = load8(wrapping_add(path, i));
@@ -8774,7 +10919,7 @@ fn path_join(int dir, int name) -> int {
         out_of_memory();
     }
     memcpy(p, dir, nd);
-    store8(wrapping_add(p, nd), 47);
+    store8(wrapping_add(p, nd), PATH_SEP);
     memcpy(wrapping_add(p, wrapping_add(nd, 1)), name, wrapping_add(nn, 1));
     return p;
 }
@@ -8814,7 +10959,7 @@ fn remove_tree(int path) -> int {
         return errno_value();
     }
     if kind != MODE_DIR {
-        if c_int(unlink(path)) != 0 {
+        if c_int(unlink_any(path)) != 0 {
             return errno_value();
         }
         return 0;
@@ -8847,67 +10992,68 @@ fn remove_tree(int path) -> int {
     return e;
 }
 
-// Copy the bytes and permissions of file `from` to file `to`. 0, or
-// `errno`.
-#[no_alloc]
-fn copy_file(int ctx, int from, int to) -> int {
-    let cloexec = open_flag(ctx, 5);
-    let a = c_int(open(from, cloexec, 0));
-    if a < 0 {
-        return errno_value();
-    }
-    let st = stat_of(from, true);
-    if st == 0 {
-        let e = errno_value();
-        close(a);
-        return e;
-    }
-    let mode = stat_mode(st);
-    free(st);
-    // Only a file is copied: `EINVAL`.
-    if mode & MODE_TYPE != MODE_FILE {
-        close(a);
-        return 22;
-    }
-    let flags = open_flag(ctx, 0) | open_flag(ctx, 2) | open_flag(ctx, 3) | cloexec;
-    let b = c_int(open(to, flags, mode & 4095));
-    if b < 0 {
-        let e = errno_value();
-        close(a);
-        return e;
-    }
-    let e = 0;
-    if path_kind(to, true) == MODE_FILE && c_int(fchmod(b, mode & 4095)) != 0 {
-        e = errno_value();
-    }
-    let buf = malloc(65536);
-    if buf == 0 {
-        out_of_memory();
-    }
-    let more = e == 0;
-    while more {
-        let n = read(a, buf, 65536);
-        if n < 0 && errno_value() != 4 {
+comptime if target::os() != "windows" {
+    // Copy the bytes and permissions of file `from` to file `to`. 0, or
+    // `errno`.
+    #[no_alloc]
+    fn copy_file(int ctx, int from, int to) -> int {
+        let a = c_int(open(from, OPEN_CLOEXEC, 0));
+        if a < 0 {
+            return errno_value();
+        }
+        let st = stat_of(from, true);
+        if st == 0 {
+            let e = errno_value();
+            close(a);
+            return e;
+        }
+        let mode = stat_mode(st);
+        free(st);
+        // Only a file is copied: `EINVAL`.
+        if mode & MODE_TYPE != MODE_FILE {
+            close(a);
+            return 22;
+        }
+        let flags = 1 | OPEN_CREATE | OPEN_TRUNCATE | OPEN_CLOEXEC;
+        let b = c_int(open(to, flags, mode & 4095));
+        if b < 0 {
+            let e = errno_value();
+            close(a);
+            return e;
+        }
+        let e = 0;
+        if path_kind(to, true) == MODE_FILE && c_int(fchmod(b, mode & 4095)) != 0 {
             e = errno_value();
         }
-        more = n > 0 || (n < 0 && e == 0);
-        let at = 0;
-        while at < n && e == 0 {
-            let w = write(b, wrapping_add(buf, at), wrapping_sub(n, at));
-            if w >= 0 {
-                at = wrapping_add(at, w);
-            } else if errno_value() != 4 {
+        let buf = malloc(65536);
+        if buf == 0 {
+            out_of_memory();
+        }
+        let more = e == 0;
+        while more {
+            let n = read(a, buf, 65536);
+            if n < 0 && errno_value() != 4 {
                 e = errno_value();
-                more = false;
+            }
+            more = n > 0 || (n < 0 && e == 0);
+            let at = 0;
+            while at < n && e == 0 {
+                let w = write(b, wrapping_add(buf, at), wrapping_sub(n, at));
+                if w >= 0 {
+                    at = wrapping_add(at, w);
+                } else if errno_value() != 4 {
+                    e = errno_value();
+                    more = false;
+                }
             }
         }
+        free(buf);
+        close(a);
+        if c_int(close(b)) != 0 && e == 0 {
+            e = errno_value();
+        }
+        return e;
     }
-    free(buf);
-    close(a);
-    if c_int(close(b)) != 0 && e == 0 {
-        e = errno_value();
-    }
-    return e;
 }
 
 // Put the `n` strings at `at` in order of their bytes (a merge sort).
@@ -8987,35 +11133,19 @@ fn list_dir(int ctx, int how, int path) -> int {
 // `fs::read_link` and `fs::realpath`.
 #[no_alloc]
 fn resolved(int ctx, int how, int path, int id) -> int {
+    let p = 0;
     if id == 40 {
-        let p = realpath(path, 0);
-        if p == 0 {
-            return errno_err(ctx, how, errno_value());
-        }
-        let s = c_string(ctx, p);
-        free(p);
-        return host_enum(ctx, how, 0, s, 1);
+        p = realpath(path, 0);
+    } else {
+        p = link_text(path);
     }
-    let size = 256;
-    while true {
-        let p = malloc(size);
-        if p == 0 {
-            out_of_memory();
-        }
-        let n = readlink(path, p, size);
-        if n < 0 {
-            let e = errno_value();
-            free(p);
-            return errno_err(ctx, how, e);
-        }
-        if n < size {
-            let s = lossy_string(ctx, p, n);
-            free(p);
-            return host_enum(ctx, how, 0, s, 1);
-        }
-        free(p);
-        size = wrapping_mul(size, 2);
+    if p == 0 {
+        return errno_err(ctx, how, errno_value());
     }
+    let s = c_string(ctx, p);
+    // `realpath`'s is the C library's own allocation.
+    let _ = clib_free(p);
+    return host_enum(ctx, how, 0, s, 1);
 }
 
 // One of the natives on the C path `path` (`to` its second one, or 0).
@@ -9244,12 +11374,7 @@ fn gen_stack(int ctx) -> int {
         store64(wrapping_add(rt, RT_GEN_STACK), 0);
         return s;
     }
-    s = mmap(0, GEN_STACK_BYTES, 3, load64(wrapping_add(rt, RT_MAP_FLAGS)), -1, 0);
-    if s == -1 {
-        return 0;
-    }
-    let _ = mprotect(s, GEN_GUARD, 0);
-    return s;
+    return stack_new(GEN_STACK_BYTES);
 }
 
 // Fiber record `f` will not run again: its stack becomes the spare one
@@ -9973,10 +12098,7 @@ fn clock_nanos(int ctx, int which) -> int {
     let ts = wrapping_add(load64(wrapping_add(rt, RT_NUMS)), NUM_TS);
     let clock = 0;
     if which != 0 {
-        clock = 1;
-        if load64(wrapping_add(rt, RT_OS)) == 1 {
-            clock = 6;
-        }
+        clock = CLOCK_MONO;
     }
     let _ = clock_gettime(clock, ts);
     return wrapping_add(wrapping_mul(load64(ts), 1000000000), load64(wrapping_add(ts, 8)));
@@ -10248,12 +12370,7 @@ fn deep_stack(int ctx) -> int {
         store64(wrapping_add(rt, RT_DEEP_STACK), 0);
         return s;
     }
-    s = mmap(0, DEEP_STACK_BYTES, 3, load64(wrapping_add(rt, RT_MAP_FLAGS)), -1, 0);
-    if s == -1 {
-        return 0;
-    }
-    let _ = mprotect(s, GEN_GUARD, 0);
-    return s;
+    return stack_new(DEEP_STACK_BYTES);
 }
 
 // A stack a task no longer runs on: the spare one, or unmapped.
@@ -11713,11 +13830,7 @@ fn th_pool(int ctx) -> int {
         }
     }
     if !given {
-        let name = 84;
-        if load64(wrapping_add(state(ctx), RT_OS)) == 1 {
-            name = 58;
-        }
-        cap = sysconf(name);
+        cap = sysconf(SC_CPUS);
         least = 2;
     }
     if cap < least {
@@ -11829,9 +13942,8 @@ fn th_context(int ctx) -> int {
     memcpy(rt, from, RT_WORK);
     memcpy(wrapping_add(rt, RT_ARGC), wrapping_add(from, RT_ARGC), 48);
     store64(wrapping_add(rt, RT_REPORT), load64(wrapping_add(from, RT_REPORT)));
-    store64(wrapping_add(rt, RT_OS), load64(wrapping_add(from, RT_OS)));
     memcpy(wrapping_add(rt, RT_CLASSES), wrapping_add(from, RT_CLASSES), 256);
-    memcpy(wrapping_add(rt, RT_MAP_FLAGS), wrapping_add(from, RT_MAP_FLAGS), 24);
+    memcpy(wrapping_add(rt, RT_STRINGS), wrapping_add(from, RT_STRINGS), 16);
     store64(wrapping_add(rt, RT_TASK_MAIN), load64(wrapping_add(from, RT_TASK_MAIN)));
     memcpy(wrapping_add(rt, RT_CONSTANTS), wrapping_add(from, RT_CONSTANTS), 24);
     store64(wrapping_add(rt, RT_LANES), lanes);
@@ -11888,11 +14000,10 @@ fn th_start(int ctx) -> int {
 fn th_launch(int ctx, int code, int worker) -> int {
     let from = state(ctx);
     let embed = worker != 0 && load64(wrapping_add(home(from), RT_EMBED)) != 0;
-    let s = mmap(0, DEEP_STACK_BYTES, 3, load64(wrapping_add(from, RT_MAP_FLAGS)), -1, 0);
-    if s == -1 {
+    let s = stack_new(DEEP_STACK_BYTES);
+    if s == 0 {
         return 0;
     }
-    let _ = mprotect(s, GEN_GUARD, 0);
     let c = th_context(ctx);
     let limit = wrapping_add(s, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
     store64(wrapping_add(load64(wrapping_add(c, LAYOUT_CTX_RT)), RT_LIMIT), limit);
@@ -11909,12 +14020,16 @@ fn th_launch(int ctx, int code, int worker) -> int {
     } else {
         let _ = pthread_attr_init(a);
         let _ = pthread_attr_setstack(a, s, DEEP_STACK_BYTES);
-        if !embed {
+        if !embed || THREADS_MOVE {
             let _ = pthread_attr_setdetachstate(a, THREAD_DETACHED);
+        }
+        if THREADS_MOVE {
+            store64(wrapping_add(state(c), RT_THREAD), code);
+            code = coil_rt_code_em_thread();
         }
         r = c_int(pthread_create(wrapping_add(a, 96), a, code, c));
         let _ = pthread_attr_destroy(a);
-        if r == 0 && embed {
+        if r == 0 && embed && !THREADS_MOVE {
             store64(wrapping_add(state(c), RT_THREAD), load64(wrapping_add(a, 96)));
         }
     }
@@ -15385,20 +17500,12 @@ fn host_mem(int ctx, int id, int how, int args, int n) -> int {
     }
     // `mem::os`: `map(len)`, `unmap(at, len)`, `release(at, len)`,
     // `protect(at, len, access)`, `page_size()`.
-    let name = 30;
-    if load64(wrapping_add(state(ctx), RT_OS)) == 1 {
-        name = 29;
-    }
-    let page = sysconf(name);
+    let page = sysconf(SC_PAGE);
     if id == 291 {
         if a0 <= 0 {
             return 0;
         }
-        let at = mmap(0, a0, 3, load64(wrapping_add(state(ctx), RT_MAP_FLAGS)), -1, 0);
-        if at == -1 {
-            return 0;
-        }
-        return at;
+        return map_new(a0);
     }
     if id == 292 {
         if a0 != 0 && a1 > 0 {
@@ -15691,19 +17798,21 @@ fn sig_set(int sig, int handler, int flags) -> int {
     return r;
 }
 
-// Signal `sig` again with its default action, unblocked: the process ends
-// as it would have. Returns when the default is to ignore it. A signal
-// handler may call it, so it allocates nothing: the action goes on the
-// block's scratch.
-#[no_alloc]
-fn sig_reraise(int sig) -> int {
-    let act = wrapping_add(coil_rt_global(), G_SCRATCH);
-    memset(act, 0, SA_BYTES);
-    let _ = sigaction(sig, act, 0);
-    store64(wrapping_add(act, 8), 1 << wrapping_sub(sig, 1));
-    let _ = pthread_sigmask(SIGNAL_UNBLOCK, wrapping_add(act, 8), 0);
-    let _ = pthread_kill(pthread_self(), sig);
-    return 0;
+comptime if target::os() != "windows" {
+    // Signal `sig` again with its default action, unblocked: the process ends
+    // as it would have. Returns when the default is to ignore it. A signal
+    // handler may call it, so it allocates nothing: the action goes on the
+    // block's scratch.
+    #[no_alloc]
+    fn sig_reraise(int sig) -> int {
+        let act = wrapping_add(coil_rt_global(), G_SCRATCH);
+        memset(act, 0, SA_BYTES);
+        let _ = sigaction(sig, act, 0);
+        store64(wrapping_add(act, 8), 1 << wrapping_sub(sig, 1));
+        let _ = pthread_sigmask(SIGNAL_UNBLOCK, wrapping_add(act, 8), 0);
+        let _ = pthread_kill(pthread_self(), sig);
+        return 0;
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -15727,26 +17836,28 @@ fn tty_slot(int i) -> int {
     return wrapping_add(coil_rt_global(), wrapping_add(G_TTYS, wrapping_mul(i, TTY_SLOT)));
 }
 
-// The device behind descriptor `fd` goes to `out` (two words): 1 when it
-// has one.
-#[no_alloc]
-fn tty_device(int fd, int out) -> int {
-    let st = calloc(1, STAT_BYTES);
-    if st == 0 {
-        out_of_memory();
+comptime if target::os() != "windows" {
+    // The device behind descriptor `fd` goes to `out` (two words): 1 when it
+    // has one.
+    #[no_alloc]
+    fn tty_device(int fd, int out) -> int {
+        let st = calloc(1, STAT_BYTES);
+        if st == 0 {
+            out_of_memory();
+        }
+        let r = c_int(fd_stat(fd, st));
+        if r == 0 {
+            store64(out, stat_dev(st));
+            store64(wrapping_add(out, 8), load64(wrapping_add(st, STAT_INO)));
+        }
+        let e = errno_value();
+        free(st);
+        store32(errno_at(), e);
+        if r != 0 {
+            return 0;
+        }
+        return 1;
     }
-    let r = c_int(fd_stat(fd, st));
-    if r == 0 {
-        store64(out, stat_dev(st));
-        store64(wrapping_add(out, 8), load64(wrapping_add(st, STAT_INO)));
-    }
-    let e = errno_value();
-    free(st);
-    store32(errno_at(), e);
-    if r != 0 {
-        return 0;
-    }
-    return 1;
 }
 
 // The slot of device `(dev, ino)`, or 0. The caller holds the lock.
@@ -15851,11 +17962,50 @@ fn tty_guard() -> int {
     return 0;
 }
 
-// Change the flag word at `at`: those in `off` go, those in `on` come.
-#[no_alloc]
-fn tios_flags(int at, int off, int on) -> int {
-    store32(at, (load32(at) & (off ^ 4294967295)) | on);
-    return 0;
+comptime if target::os() != "windows" {
+    // Change the flag word at `at`: those in `off` go, those in `on` come.
+    #[no_alloc]
+    fn tios_flags(int at, int off, int on) -> int {
+        store32(at, (load32(at) & (off ^ 4294967295)) | on);
+        return 0;
+    }
+
+    // The settings of raw mode, made of those at `t`.
+    #[no_alloc]
+    fn tty_raw(int t, int keep_signals, int keep_output) -> int {
+        // `BRKINT`, `ICRNL`, `INPCK`, `ISTRIP`, `IXON`.
+        let _ = tios_flags(t, TIOS_IN_OFF, 0);
+        if keep_output == 0 {
+            let _ = tios_flags(wrapping_add(t, TIOS_FLAG), 1, 0);
+        }
+        // Eight bits, no parity.
+        let _ = tios_flags(
+            wrapping_add(t, wrapping_mul(TIOS_FLAG, 2)),
+            TIOS_BITS_OFF,
+            TIOS_BITS_ON,
+        );
+        // `ECHO`, `ICANON`, `IEXTEN`; `ISIG`.
+        let _ = tios_flags(wrapping_add(t, wrapping_mul(TIOS_FLAG, 3)), TIOS_LOCAL_OFF, 0);
+        if keep_signals == 0 {
+            let _ = tios_flags(wrapping_add(t, wrapping_mul(TIOS_FLAG, 3)), TIOS_SIGNALS, 0);
+        }
+        store8(wrapping_add(t, TIOS_MIN), 1);
+        store8(wrapping_add(t, TIOS_TIME), 0);
+        return 0;
+    }
+
+    // Whether a terminal was resized since the last call.
+    #[no_alloc]
+    fn tty_resized() -> int {
+        let _ = tty_watch();
+        return cas64(wrapping_add(coil_rt_global(), G_RESIZED), 1, 0);
+    }
+
+    // Whether output on `fd` takes terminal sequences.
+    #[no_alloc]
+    fn tty_sequences(int fd) -> int {
+        return 1;
+    }
 }
 
 // `io::tty::enter_raw`: 0, or the `errno` of what failed.
@@ -15910,24 +18060,7 @@ fn tty_enter(int ctx, int fd, int keep_signals, int keep_output) -> int {
         memcpy(t, load64(wrapping_add(s, TTY_SAVED)), TIOS_BYTES);
     }
     if e == 0 {
-        // `BRKINT`, `ICRNL`, `INPCK`, `ISTRIP`, `IXON`.
-        let _ = tios_flags(t, TIOS_IN_OFF, 0);
-        if keep_output == 0 {
-            let _ = tios_flags(wrapping_add(t, TIOS_FLAG), 1, 0);
-        }
-        // Eight bits, no parity.
-        let _ = tios_flags(
-            wrapping_add(t, wrapping_mul(TIOS_FLAG, 2)),
-            TIOS_BITS_OFF,
-            TIOS_BITS_ON,
-        );
-        // `ECHO`, `ICANON`, `IEXTEN`; `ISIG`.
-        let _ = tios_flags(wrapping_add(t, wrapping_mul(TIOS_FLAG, 3)), TIOS_LOCAL_OFF, 0);
-        if keep_signals == 0 {
-            let _ = tios_flags(wrapping_add(t, wrapping_mul(TIOS_FLAG, 3)), TIOS_SIGNALS, 0);
-        }
-        store8(wrapping_add(t, TIOS_MIN), 1);
-        store8(wrapping_add(t, TIOS_TIME), 0);
+        let _ = tty_raw(t, keep_signals, keep_output);
         if c_int(tcsetattr(fd, 0, t)) != 0 {
             e = errno_value();
             let _ = tty_restore(s);
@@ -16083,9 +18216,7 @@ fn io_ok_err(int ctx, int e) -> int {
 fn host_tty(int ctx, int id, int how, int args, int n) -> int {
     let _ = note_host(ctx, id);
     if id == 172 {
-        let _ = tty_watch();
-        let at = wrapping_add(coil_rt_global(), G_RESIZED);
-        return cas64(at, 1, 0);
+        return tty_resized();
     }
     let s = load64(args);
     let fd = stream_fd(s);
@@ -16115,7 +18246,7 @@ fn host_tty(int ctx, int id, int how, int args, int n) -> int {
         if fd < 0 {
             return 0;
         }
-        return 1;
+        return tty_sequences(fd);
     }
     if fd < 0 {
         return new_result(ctx, how, 1, tty_error(ctx, IO_ALREADY_CLOSED));
@@ -16183,7 +18314,10 @@ const CP_BUSY = 72;
 
 const CP_GONE = 80;
 
-const CP_BYTES = 88;
+// The system's handle of it, where it has one.
+const CP_HANDLE = 88;
+
+const CP_BYTES = 96;
 
 // Child `id`'s record, kept until `child_leave`, or 0.
 #[no_alloc]
@@ -16200,35 +18334,37 @@ fn child_enter(int id) -> int {
     return c;
 }
 
-// Note how child `c` ended, if it has: whether it has. The caller holds
-// the lock, so its pid is not another process's while a signal is sent.
-#[no_alloc]
-fn child_ended(int c) -> bool {
-    if load64(wrapping_add(c, CP_ENDED)) != 0 {
+comptime if target::os() != "windows" {
+    // Note how child `c` ended, if it has: whether it has. The caller holds
+    // the lock, so its pid is not another process's while a signal is sent.
+    #[no_alloc]
+    fn child_ended(int c) -> bool {
+        if load64(wrapping_add(c, CP_ENDED)) != 0 {
+            return true;
+        }
+        let at = wrapping_add(c, CP_STATUS);
+        store64(at, 0);
+        let r = c_int(waitpid(load64(wrapping_add(c, CP_PID)), at, 1));
+        if r == 0 || (r < 0 && errno_value() == 4) {
+            return false;
+        }
+        if r < 0 {
+            // Something else waited for it: how it ended is lost.
+            store64(at, 65280);
+        }
+        store64(wrapping_add(c, CP_ENDED), 1);
         return true;
     }
-    let at = wrapping_add(c, CP_STATUS);
-    store64(at, 0);
-    let r = c_int(waitpid(load64(wrapping_add(c, CP_PID)), at, 1));
-    if r == 0 || (r < 0 && errno_value() == 4) {
-        return false;
-    }
-    if r < 0 {
-        // Something else waited for it: how it ended is lost.
-        store64(at, 65280);
-    }
-    store64(wrapping_add(c, CP_ENDED), 1);
-    return true;
-}
 
-// The exit code of ended child `c`, or 128 and the signal that ended it.
-#[no_alloc]
-fn child_code(int c) -> int {
-    let st = load64(wrapping_add(c, CP_STATUS));
-    if st & 127 != 0 {
-        return wrapping_add(128, st & 127);
+    // The exit code of ended child `c`, or 128 and the signal that ended it.
+    #[no_alloc]
+    fn child_code(int c) -> int {
+        let st = load64(wrapping_add(c, CP_STATUS));
+        if st & 127 != 0 {
+            return wrapping_add(128, st & 127);
+        }
+        return (st >> 8) & 255;
     }
-    return (st >> 8) & 255;
 }
 
 // Close child `c`'s pipe `which` held here.
@@ -16264,6 +18400,7 @@ fn child_leave(int c) -> int {
             at = load64(at);
         }
         store64(at, load64(c));
+        let _ = child_gone(c);
         free(c);
         return g_lock(0);
     }
@@ -16282,24 +18419,38 @@ fn child_leave(int c) -> int {
     return 0;
 }
 
-// Sleep until child `c` ends, without reaping it.
-#[no_alloc]
-fn child_sleep(int c) -> int {
-    let info = calloc(1, 256);
-    if info == 0 {
-        out_of_memory();
-    }
-    // `P_PID`; `WEXITED | WNOWAIT`.
-    let pid = load64(wrapping_add(c, CP_PID));
-    let r = -1;
-    while r != 0 {
-        r = c_int(waitid(1, pid, info, WAIT_ENDED));
-        if r != 0 && errno_value() != 4 {
-            r = 0;
+comptime if target::os() != "windows" {
+    // Sleep until child `c` ends, without reaping it.
+    #[no_alloc]
+    fn child_sleep(int c) -> int {
+        let info = calloc(1, 256);
+        if info == 0 {
+            out_of_memory();
         }
+        // `P_PID`; `WEXITED | WNOWAIT`.
+        let pid = load64(wrapping_add(c, CP_PID));
+        let r = -1;
+        while r != 0 {
+            r = c_int(waitid(1, pid, info, WAIT_ENDED));
+            if r != 0 && errno_value() != 4 {
+                r = 0;
+            }
+        }
+        free(info);
+        return 0;
     }
-    free(info);
-    return 0;
+
+    // Send child `c`, which has not ended, signal `sig`.
+    #[no_alloc]
+    fn child_kill(int c, int sig) -> int {
+        return c_int(kill(load64(wrapping_add(c, CP_PID)), sig));
+    }
+
+    // The record of child `c`, which ended, goes.
+    #[no_alloc]
+    fn child_gone(int c) -> int {
+        return 0;
+    }
 }
 
 // A thread that waits for released child `c`, so it is not left a zombie.
@@ -16320,7 +18471,7 @@ fn tied_stop() -> int {
     let c = load64(wrapping_add(coil_rt_global(), G_CHILDREN));
     while c != 0 {
         if load64(wrapping_add(c, CP_TIED)) != 0 && !child_ended(c) {
-            let _ = kill(load64(wrapping_add(c, CP_PID)), 15);
+            let _ = child_kill(c, 15);
         }
         store64(wrapping_add(c, CP_TIED), 0);
         c = load64(c);
@@ -16383,7 +18534,7 @@ fn env_value(int e, int key) -> int {
     let n = c_len(key);
     let i = 0;
     while i < n {
-        if load8(wrapping_add(e, i)) != load8(wrapping_add(key, i)) {
+        if !env_same(load8(wrapping_add(e, i)), load8(wrapping_add(key, i))) {
             return 0;
         }
         i = wrapping_add(i, 1);
@@ -16432,7 +18583,7 @@ fn text_copy(int p, int n, int extra) -> int {
 // keys `without` names, with the pairs of `pairs` set (`texts_free` it).
 #[no_alloc]
 fn child_env(int clear, int without, int pairs) -> int {
-    let from = load64(environ_at());
+    let from = env_list();
     let n = 0;
     while clear == 0 && from != 0 && wd(from, n) != 0 {
         n = wrapping_add(n, 1);
@@ -16450,6 +18601,7 @@ fn child_env(int clear, int without, int pairs) -> int {
         wd_set(env, i, text_copy(wd(from, i), c_len(wd(from, i)), 0));
         i = wrapping_add(i, 1);
     }
+    let _ = env_list_done(from);
     i = 0;
     while wd(without, i) != 0 {
         n = env_without(env, n, wd(without, i));
@@ -16471,147 +18623,10 @@ fn child_env(int clear, int without, int pairs) -> int {
     return env;
 }
 
-// Start `argv` with `posix_spawn`: 0, or the `errno` it failed with. A
-// name without a slash is looked for in the child's `PATH`.
+// Child record `c` was started as `flags` say, or was not (`errno` value
+// `e`): `child_start`'s result. Lets go of the lock.
 #[no_alloc]
-fn spawn_search(int ctx, int pid, int actions, int attr, int argv, int env) -> int {
-    let name = load64(argv);
-    let n = c_len(name);
-    let i = 0;
-    while i < n && load8(wrapping_add(name, i)) != 47 {
-        i = wrapping_add(i, 1);
-    }
-    if i < n || n == 0 {
-        if n == 0 {
-            return 2;
-        }
-        return c_int(posix_spawn(pid, name, actions, attr, argv, env));
-    }
-    let path = msg_text(ctx, MSG_DEFAULT_PATH);
-    i = 0;
-    while wd(env, i) != 0 {
-        let v = env_value(wd(env, i), msg_text(ctx, MSG_PATH));
-        if v != 0 {
-            path = v;
-        }
-        i = wrapping_add(i, 1);
-    }
-    let e = 2;
-    let denied = false;
-    let more = true;
-    while more {
-        let k = 0;
-        while load8(wrapping_add(path, k)) != 0 && load8(wrapping_add(path, k)) != 58 {
-            k = wrapping_add(k, 1);
-        }
-        let file = text_copy(path, k, wrapping_add(n, 1));
-        // An empty entry is the current directory.
-        let at = k;
-        if k > 0 {
-            store8(wrapping_add(file, k), 47);
-            at = wrapping_add(k, 1);
-        }
-        memcpy(wrapping_add(file, at), name, n);
-        e = c_int(posix_spawn(pid, file, actions, attr, argv, env));
-        free(file);
-        if e == 13 {
-            denied = true;
-        }
-        more = (e == 2 || e == 13 || e == 20) && load8(wrapping_add(path, k)) != 0;
-        path = wrapping_add(path, wrapping_add(k, 1));
-    }
-    if denied && (e == 2 || e == 20) {
-        return 13;
-    }
-    return e;
-}
-
-// Child stream `which` as `mode` says (0 this process's, 1 a pipe, 2
-// `/dev/null`), in `actions`; a pipe's end here goes to `ends` as a
-// descriptor and 1, the child's to `ends + 24`. 0, or an `errno`.
-#[no_alloc]
-fn spawn_stream(int ctx, int actions, int which, int mode, int ends) -> int {
-    if mode == 0 {
-        return 0;
-    }
-    if mode == 2 {
-        let null = msg_text(ctx, MSG_DEV_NULL);
-        return c_int(posix_spawn_file_actions_addopen(actions, which, null, 2, 0));
-    }
-    if mode != 1 {
-        return 22;
-    }
-    let at = wrapping_add(ends, wrapping_mul(which, 8));
-    if c_int(pipe(wrapping_add(ends, 48))) != 0 {
-        return errno_value();
-    }
-    let both = load64(wrapping_add(ends, 48));
-    let out = both & 4294967295;
-    let into = (both >> 32) & 4294967295;
-    // `F_SETFD`, `FD_CLOEXEC`: neither end leaks into another child.
-    let _ = fcntl(out, 2, 1);
-    let _ = fcntl(into, 2, 1);
-    let mine = out;
-    let theirs = into;
-    if which == 0 {
-        mine = into;
-        theirs = out;
-    }
-    store64(at, wrapping_add(mine, 1));
-    store64(wrapping_add(at, 24), wrapping_add(theirs, 1));
-    return c_int(posix_spawn_file_actions_adddup2(actions, theirs, which));
-}
-
-// Start `argv` with environment `env` in directory `cwd` (0: this one's)
-// as `flags` say: the child's id, or `-1 - errno`. Bits 0 to 5 of the
-// flags are the streams', two each; 7 is a process group of its own, 8
-// that it ends with this program.
-#[no_alloc]
-fn child_start(int ctx, int argv, int env, int cwd, int flags) -> int {
-    let actions = calloc(1, 512);
-    let attr = calloc(1, 512);
-    let c = calloc(1, CP_BYTES);
-    let ends = calloc(1, 64);
-    if actions == 0 || attr == 0 || c == 0 || ends == 0 {
-        out_of_memory();
-    }
-    let _ = posix_spawn_file_actions_init(actions);
-    let _ = posix_spawnattr_init(attr);
-    // One child starts at a time, so no pipe end leaks into another.
-    let _ = g_lock(1);
-    let e = 0;
-    let i = 0;
-    while i < 3 && e == 0 {
-        e = spawn_stream(ctx, actions, i, (flags >> wrapping_mul(i, 2)) & 3, ends);
-        i = wrapping_add(i, 1);
-    }
-    if e == 0 && cwd != 0 {
-        e = c_int(posix_spawn_file_actions_addchdir_np(actions, cwd));
-    }
-    // The child takes no signal mask of ours, and `SIGPIPE`'s default.
-    let how = 12;
-    let set = wrapping_add(attr, 376);
-    let _ = posix_spawnattr_setsigmask(attr, set);
-    store64(set, 4096);
-    let _ = posix_spawnattr_setsigdefault(attr, set);
-    if (flags >> 7) & 1 != 0 {
-        how = 14;
-        let _ = posix_spawnattr_setpgroup(attr, 0);
-    }
-    let _ = posix_spawnattr_setflags(attr, how);
-    if e == 0 {
-        e = spawn_search(ctx, wrapping_add(c, CP_PID), actions, attr, argv, env);
-    }
-    i = 0;
-    while i < 3 {
-        let at = wrapping_add(ends, wrapping_mul(i, 8));
-        let theirs = load64(wrapping_add(at, 24));
-        if theirs != 0 {
-            close(wrapping_sub(theirs, 1));
-        }
-        store64(wrapping_add(c, wrapping_add(CP_PIPES, wrapping_mul(i, 8))), load64(at));
-        i = wrapping_add(i, 1);
-    }
+fn child_note(int c, int e, int flags) -> int {
     let id = wrapping_sub(-1, e);
     if e == 0 {
         let g = coil_rt_global();
@@ -16623,7 +18638,7 @@ fn child_start(int ctx, int argv, int env, int cwd, int flags) -> int {
         store64(c, load64(wrapping_add(g, G_CHILDREN)));
         store64(wrapping_add(g, G_CHILDREN), c);
     } else {
-        i = 0;
+        let i = 0;
         while i < 3 {
             let _ = child_shut(c, i);
             i = wrapping_add(i, 1);
@@ -16634,12 +18649,576 @@ fn child_start(int ctx, int argv, int env, int cwd, int flags) -> int {
     if e == 0 && (flags >> 8) & 1 != 0 && g_once(GI_TIED) {
         let _ = atexit(coil_rt_code_tied_exit());
     }
-    let _ = posix_spawn_file_actions_destroy(actions);
-    let _ = posix_spawnattr_destroy(attr);
-    free(actions);
-    free(attr);
-    free(ends);
     return id;
+}
+
+comptime if target::os() != "windows" {
+    // Start `argv` with `posix_spawn`: 0, or the `errno` it failed with. A
+    // name without a slash is looked for in the child's `PATH`.
+    #[no_alloc]
+    fn spawn_search(int ctx, int pid, int actions, int attr, int argv, int env) -> int {
+        let name = load64(argv);
+        let n = c_len(name);
+        let i = 0;
+        while i < n && load8(wrapping_add(name, i)) != 47 {
+            i = wrapping_add(i, 1);
+        }
+        if i < n || n == 0 {
+            if n == 0 {
+                return 2;
+            }
+            return c_int(posix_spawn(pid, name, actions, attr, argv, env));
+        }
+        let path = msg_text(ctx, MSG_DEFAULT_PATH);
+        i = 0;
+        while wd(env, i) != 0 {
+            let v = env_value(wd(env, i), msg_text(ctx, MSG_PATH));
+            if v != 0 {
+                path = v;
+            }
+            i = wrapping_add(i, 1);
+        }
+        let e = 2;
+        let denied = false;
+        let more = true;
+        while more {
+            let k = 0;
+            while load8(wrapping_add(path, k)) != 0 && load8(wrapping_add(path, k)) != 58 {
+                k = wrapping_add(k, 1);
+            }
+            let file = text_copy(path, k, wrapping_add(n, 1));
+            // An empty entry is the current directory.
+            let at = k;
+            if k > 0 {
+                store8(wrapping_add(file, k), 47);
+                at = wrapping_add(k, 1);
+            }
+            memcpy(wrapping_add(file, at), name, n);
+            e = c_int(posix_spawn(pid, file, actions, attr, argv, env));
+            free(file);
+            if e == 13 {
+                denied = true;
+            }
+            more = (e == 2 || e == 13 || e == 20) && load8(wrapping_add(path, k)) != 0;
+            path = wrapping_add(path, wrapping_add(k, 1));
+        }
+        if denied && (e == 2 || e == 20) {
+            return 13;
+        }
+        return e;
+    }
+
+    // Child stream `which` as `mode` says (0 this process's, 1 a pipe, 2
+    // `/dev/null`), in `actions`; a pipe's end here goes to `ends` as a
+    // descriptor and 1, the child's to `ends + 24`. 0, or an `errno`.
+    #[no_alloc]
+    fn spawn_stream(int ctx, int actions, int which, int mode, int ends) -> int {
+        if mode == 0 {
+            return 0;
+        }
+        if mode == 2 {
+            let null = msg_text(ctx, MSG_DEV_NULL);
+            return c_int(posix_spawn_file_actions_addopen(actions, which, null, 2, 0));
+        }
+        if mode != 1 {
+            return 22;
+        }
+        let at = wrapping_add(ends, wrapping_mul(which, 8));
+        if c_int(pipe(wrapping_add(ends, 48))) != 0 {
+            return errno_value();
+        }
+        let both = load64(wrapping_add(ends, 48));
+        let out = both & 4294967295;
+        let into = (both >> 32) & 4294967295;
+        // `F_SETFD`, `FD_CLOEXEC`: neither end leaks into another child.
+        let _ = fcntl(out, 2, 1);
+        let _ = fcntl(into, 2, 1);
+        let mine = out;
+        let theirs = into;
+        if which == 0 {
+            mine = into;
+            theirs = out;
+        }
+        store64(at, wrapping_add(mine, 1));
+        store64(wrapping_add(at, 24), wrapping_add(theirs, 1));
+        return c_int(posix_spawn_file_actions_adddup2(actions, theirs, which));
+    }
+
+    // Start `argv` with environment `env` in directory `cwd` (0: this one's)
+    // as `flags` say: the child's id, or `-1 - errno`. Bits 0 to 5 of the
+    // flags are the streams', two each; 7 is a process group of its own, 8
+    // that it ends with this program.
+    #[no_alloc]
+    fn child_start(int ctx, int argv, int env, int cwd, int flags) -> int {
+        let actions = calloc(1, 512);
+        let attr = calloc(1, 512);
+        let c = calloc(1, CP_BYTES);
+        let ends = calloc(1, 64);
+        if actions == 0 || attr == 0 || c == 0 || ends == 0 {
+            out_of_memory();
+        }
+        let _ = posix_spawn_file_actions_init(actions);
+        let _ = posix_spawnattr_init(attr);
+        // One child starts at a time, so no pipe end leaks into another.
+        let _ = g_lock(1);
+        let e = 0;
+        let i = 0;
+        while i < 3 && e == 0 {
+            e = spawn_stream(ctx, actions, i, (flags >> wrapping_mul(i, 2)) & 3, ends);
+            i = wrapping_add(i, 1);
+        }
+        if e == 0 && cwd != 0 {
+            e = c_int(posix_spawn_file_actions_addchdir_np(actions, cwd));
+        }
+        // The child takes no signal mask of ours, and `SIGPIPE`'s default.
+        let how = 12;
+        let set = wrapping_add(attr, 376);
+        let _ = posix_spawnattr_setsigmask(attr, set);
+        store64(set, 4096);
+        let _ = posix_spawnattr_setsigdefault(attr, set);
+        if (flags >> 7) & 1 != 0 {
+            how = 14;
+            let _ = posix_spawnattr_setpgroup(attr, 0);
+        }
+        let _ = posix_spawnattr_setflags(attr, how);
+        if e == 0 {
+            e = spawn_search(ctx, wrapping_add(c, CP_PID), actions, attr, argv, env);
+        }
+        i = 0;
+        while i < 3 {
+            let at = wrapping_add(ends, wrapping_mul(i, 8));
+            let theirs = load64(wrapping_add(at, 24));
+            if theirs != 0 {
+                close(wrapping_sub(theirs, 1));
+            }
+            store64(wrapping_add(c, wrapping_add(CP_PIPES, wrapping_mul(i, 8))), load64(at));
+            i = wrapping_add(i, 1);
+        }
+        let id = child_note(c, e, flags);
+        let _ = posix_spawn_file_actions_destroy(actions);
+        let _ = posix_spawnattr_destroy(attr);
+        free(actions);
+        free(attr);
+        free(ends);
+        return id;
+    }
+} else {
+    // Whether `c`, which ended or not, did; how goes to its record.
+    #[no_alloc]
+    fn child_ended(int c) -> bool {
+        if load64(wrapping_add(c, CP_ENDED)) != 0 {
+            return true;
+        }
+        let h = load64(wrapping_add(c, CP_HANDLE));
+        if c_int(WaitForSingleObject(h, 0)) != 0 {
+            return false;
+        }
+        let _ = GetExitCodeProcess(h, wrapping_add(c, CP_STATUS));
+        store64(wrapping_add(c, CP_ENDED), 1);
+        return true;
+    }
+
+    #[no_alloc]
+    fn child_code(int c) -> int {
+        return c_int(load64(wrapping_add(c, CP_STATUS)));
+    }
+
+    // Sleep until child `c` ends.
+    #[no_alloc]
+    fn child_sleep(int c) -> int {
+        let _ = WaitForSingleObject(load64(wrapping_add(c, CP_HANDLE)), -1);
+        return 0;
+    }
+
+    // What signals `SIGKILL` and `SIGTERM` do ends the child; `SIGINT` and
+    // `SIGQUIT` are Ctrl+Break for a process group of its own.
+    #[no_alloc]
+    fn child_kill(int c, int sig) -> int {
+        if sig == 9 || sig == 15 {
+            return win_done(TerminateProcess(load64(wrapping_add(c, CP_HANDLE)), 1));
+        }
+        if sig == 2 || sig == 3 {
+            return win_done(GenerateConsoleCtrlEvent(1, load64(wrapping_add(c, CP_PID))));
+        }
+        return win_error(22);
+    }
+
+    #[no_alloc]
+    fn child_gone(int c) -> int {
+        let _ = CloseHandle(load64(wrapping_add(c, CP_HANDLE)));
+        return 0;
+    }
+
+    // Append argument `arg` to the command line at `to`, `n` bytes long, as
+    // the C library takes it apart: the new length. Without `to` only that.
+    #[no_alloc]
+    fn line_add(int to, int n, int arg, bool quote) -> int {
+        let i = 0;
+        let b = load8(arg);
+        if b == 0 {
+            quote = true;
+        }
+        while b != 0 {
+            if b == 32 || b == 9 {
+                quote = true;
+            }
+            i = wrapping_add(i, 1);
+            b = load8(wrapping_add(arg, i));
+        }
+        if quote {
+            n = line_byte(to, n, 34);
+        }
+        let slashes = 0;
+        i = 0;
+        let more = true;
+        while more {
+            b = load8(wrapping_add(arg, i));
+            if b == 92 {
+                slashes = wrapping_add(slashes, 1);
+            } else {
+                if b == 34 {
+                    // Each before a quote twice, and one for the quote.
+                    slashes = wrapping_add(slashes, 1);
+                } else if b != 0 || !quote {
+                    slashes = 0;
+                }
+                while slashes > 0 {
+                    n = line_byte(to, n, 92);
+                    slashes = wrapping_sub(slashes, 1);
+                }
+            }
+            if b == 0 {
+                more = false;
+            } else {
+                n = line_byte(to, n, b);
+            }
+            i = wrapping_add(i, 1);
+        }
+        if quote {
+            n = line_byte(to, n, 34);
+        }
+        return n;
+    }
+
+    #[no_alloc]
+    fn line_byte(int to, int n, int b) -> int {
+        if to != 0 {
+            store8(wrapping_add(to, n), b);
+        }
+        return wrapping_add(n, 1);
+    }
+
+    // The command line of `argv`, in UTF-16, to `free`.
+    #[no_alloc]
+    fn line_of(int argv) -> int {
+        let to = 0;
+        while true {
+            let n = line_add(to, 0, load64(argv), true);
+            let i = 1;
+            while wd(argv, i) != 0 {
+                n = line_byte(to, n, 32);
+                n = line_add(to, n, wd(argv, i), false);
+                i = wrapping_add(i, 1);
+            }
+            if to != 0 {
+                let w = win_wide(to);
+                free(to);
+                return w;
+            }
+            to = win_room(wrapping_add(n, 1));
+        }
+    }
+
+    // Whether path `name` ends in `.bat` or `.cmd`.
+    #[no_alloc]
+    fn is_batch(int name) -> bool {
+        let n = c_len(name);
+        if n < 4 {
+            return false;
+        }
+        let end = load32(wrapping_add(name, wrapping_sub(n, 4))) | 538976256;
+        return end == 1952539182 || end == 1684890414;
+    }
+
+    // Whether the command interpreter takes `argv`'s arguments for no more
+    // than that.
+    #[no_alloc]
+    fn batch_safe(int argv) -> bool {
+        let i = 1;
+        while wd(argv, i) != 0 {
+            let at = wd(argv, i);
+            let b = load8(at);
+            while b != 0 {
+                // `"`, `%`, `&`, `<`, `>`, `^`, `|`, `!`, ends of lines.
+                if b == 34 ||
+                   b == 37 ||
+                   b == 38 ||
+                   b == 60 ||
+                   b == 62 ||
+                   b == 94 ||
+                   b == 124 ||
+                   b == 33 ||
+                   b == 10 ||
+                   b == 13 {
+                    return false;
+                }
+                at = wrapping_add(at, 1);
+                b = load8(at);
+            }
+            i = wrapping_add(i, 1);
+        }
+        return true;
+    }
+
+    // The file that program `name` is in directories `dirs` (UTF-16, parted
+    // by `;`), `.exe` where it has no ending: UTF-16 to `free`, or 0.
+    #[no_alloc]
+    fn program_in(int dirs, int name) -> int {
+        let ext = win_room(16);
+        store64(ext, 28429488050470958);
+        let n = c_int(SearchPathW(dirs, name, ext, 0, 0, 0));
+        let to = 0;
+        if n > 0 {
+            to = win_room(wrapping_mul(wrapping_add(n, 1), 2));
+            if c_int(SearchPathW(dirs, name, ext, n, to, 0)) == 0 {
+                free(to);
+                to = 0;
+            }
+        }
+        free(ext);
+        return to;
+    }
+
+    // Where the program `argv` names is, given the child's environment, in
+    // UTF-16 to `free`, or 0: a path as it is, a name in the child's `PATH`
+    // where that is not ours, beside this program, in the system's
+    // directories, then in our `PATH`.
+    #[no_alloc]
+    fn program_path(int ctx, int argv, int env) -> int {
+        let name = load64(argv);
+        let i = 0;
+        let marked = false;
+        let ending = false;
+        let b = load8(name);
+        if b == 0 {
+            return 0;
+        }
+        while b != 0 {
+            if path_mark(b) {
+                marked = true;
+                ending = false;
+            }
+            if b == 46 {
+                ending = true;
+            }
+            i = wrapping_add(i, 1);
+            b = load8(wrapping_add(name, i));
+        }
+        if marked {
+            if !ending {
+                let n = c_len(name);
+                let exe = text_copy(name, n, 4);
+                store32(wrapping_add(exe, n), 1702389038);
+                if path_kind(exe, true) >= 0 {
+                    let w = win_path(exe);
+                    free(exe);
+                    return w;
+                }
+                free(exe);
+            }
+            return win_path(name);
+        }
+        let w = win_wide(name);
+        let ours = getenv(msg_text(ctx, MSG_PATH));
+        let theirs = 0;
+        i = 0;
+        while wd(env, i) != 0 {
+            let v = env_value(wd(env, i), msg_text(ctx, MSG_PATH));
+            if v != 0 {
+                theirs = v;
+            }
+            i = wrapping_add(i, 1);
+        }
+        let found = 0;
+        if theirs != 0 && (ours == 0 || c_int(strcmp(ours, theirs)) != 0) {
+            let dirs = win_wide(theirs);
+            found = program_in(dirs, w);
+            free(dirs);
+        }
+        let dir = win_room(65540);
+        i = 0;
+        while i < 3 && found == 0 {
+            if i == 0 {
+                let n = c_int(GetModuleFileNameW(0, dir, 32768));
+                while n > 0 && load8(wrapping_add(dir, wrapping_mul(n, 2))) != 92 {
+                    n = wrapping_sub(n, 1);
+                }
+                let _ = win_put(dir, n, 0);
+            } else if i == 1 {
+                let _ = GetSystemDirectoryW(dir, 32768);
+            } else {
+                let _ = GetWindowsDirectoryW(dir, 32768);
+            }
+            found = program_in(dir, w);
+            i = wrapping_add(i, 1);
+        }
+        free(dir);
+        if found == 0 && ours != 0 {
+            let dirs = win_wide(ours);
+            found = program_in(dirs, w);
+            free(dirs);
+        }
+        let _ = env_done(ours);
+        free(w);
+        return found;
+    }
+
+    // Environment `env` as `CreateProcessW` takes it, to `free`.
+    #[no_alloc]
+    fn env_words(int env) -> int {
+        let n = 2;
+        let i = 0;
+        while wd(env, i) != 0 {
+            n = wrapping_add(n, wrapping_add(c_len(wd(env, i)), 1));
+            i = wrapping_add(i, 1);
+        }
+        let all = win_room(wrapping_mul(n, 2));
+        let at = all;
+        i = 0;
+        while wd(env, i) != 0 {
+            let w = win_wide(wd(env, i));
+            let size = wrapping_mul(wrapping_add(win_len(w), 1), 2);
+            memcpy(at, w, size);
+            at = wrapping_add(at, size);
+            free(w);
+            i = wrapping_add(i, 1);
+        }
+        return all;
+    }
+
+    // Child stream `which` as `mode` says (0 this process's, 1 a pipe, 2
+    // nothing): the handle the child inherits goes to `ends + 24`, a pipe's
+    // end here to `ends` as a descriptor and 1. 0, or an `errno`.
+    #[no_alloc]
+    fn spawn_stream(int which, int mode, int ends) -> int {
+        let at = wrapping_add(ends, wrapping_mul(which, 8));
+        let theirs = 0;
+        if mode == 0 {
+            theirs = win_handle(which);
+            if theirs == 0 {
+                return 0;
+            }
+            theirs = win_dup(theirs, 1);
+        } else if mode == 1 {
+            let both = wrapping_add(ends, 48);
+            if c_int(CreatePipe(both, wrapping_add(ends, 56), 0, 65536)) == 0 {
+                return win_errno(GetLastError());
+            }
+            let mine = load64(both);
+            theirs = load64(wrapping_add(both, 8));
+            if which == 0 {
+                mine = theirs;
+                theirs = load64(both);
+                // Writes on it take what there is room for.
+                store64(both, 1);
+                let _ = SetNamedPipeHandleState(mine, both, 0, 0);
+            }
+            store64(at, wrapping_add(mine, 1));
+            let own = theirs;
+            theirs = win_dup(own, 1);
+            let _ = CloseHandle(own);
+        } else if mode == 2 {
+            let null = win_room(8);
+            store64(null, 326423085134);
+            let own = CreateFileW(null, 3221225472, 3, 0, 3, 0, 0);
+            free(null);
+            theirs = win_dup(own, 1);
+            let _ = CloseHandle(own);
+        } else {
+            return 22;
+        }
+        store64(wrapping_add(at, 24), theirs);
+        if theirs == 0 {
+            return win_errno(GetLastError());
+        }
+        return 0;
+    }
+
+    // Start `argv` with the streams `ends` has for it, for record `c`: 0,
+    // or an `errno`.
+    #[no_alloc]
+    fn spawn_run(int ctx, int c, int argv, int env, int cwd, int flags, int ends) -> int {
+        let file = program_path(ctx, argv, env);
+        if file == 0 {
+            return 2;
+        }
+        let name = win_text(file);
+        let batch = is_batch(name);
+        free(name);
+        if batch && !batch_safe(argv) {
+            free(file);
+            return 22;
+        }
+        let line = line_of(argv);
+        let words = env_words(env);
+        let dir = 0;
+        if cwd != 0 {
+            dir = win_wide(cwd);
+        }
+        // `STARTUPINFOW` with its handles in use, `PROCESS_INFORMATION`.
+        let info = win_room(128);
+        store32(info, 104);
+        store32(wrapping_add(info, 60), 256);
+        memcpy(wrapping_add(info, 80), wrapping_add(ends, 24), 24);
+        let out = wrapping_add(info, 104);
+        // `CREATE_UNICODE_ENVIRONMENT`, `CREATE_NEW_PROCESS_GROUP`.
+        let how = 1024;
+        if (flags >> 7) & 1 != 0 {
+            how = 1536;
+        }
+        let e = 0;
+        if c_int(CreateProcessW(file, line, 0, 0, 1, how, words, dir, info, out)) == 0 {
+            e = win_errno(GetLastError());
+        } else {
+            store64(wrapping_add(c, CP_HANDLE), load64(out));
+            let _ = CloseHandle(load64(wrapping_add(out, 8)));
+            store64(wrapping_add(c, CP_PID), load32(wrapping_add(out, 16)));
+        }
+        free(info);
+        free(dir);
+        free(words);
+        free(line);
+        free(file);
+        return e;
+    }
+
+    #[no_alloc]
+    fn child_start(int ctx, int argv, int env, int cwd, int flags) -> int {
+        let c = win_room(CP_BYTES);
+        let ends = win_room(64);
+        // One child starts at a time, so none inherits another's streams.
+        let _ = g_lock(1);
+        let e = 0;
+        let i = 0;
+        while i < 3 && e == 0 {
+            e = spawn_stream(i, (flags >> wrapping_mul(i, 2)) & 3, ends);
+            i = wrapping_add(i, 1);
+        }
+        if e == 0 {
+            e = spawn_run(ctx, c, argv, env, cwd, flags, ends);
+        }
+        i = 0;
+        while i < 3 {
+            let at = wrapping_add(ends, wrapping_mul(i, 8));
+            if load64(wrapping_add(at, 24)) != 0 {
+                let _ = CloseHandle(load64(wrapping_add(at, 24)));
+            }
+            store64(wrapping_add(c, wrapping_add(CP_PIPES, wrapping_mul(i, 8))), load64(at));
+            i = wrapping_add(i, 1);
+        }
+        free(ends);
+        return child_note(c, e, flags);
+    }
 }
 
 // `process_spawn(program, args, env, env_remove, cwd, flags)`.
@@ -16874,7 +19453,7 @@ fn child_native(int ctx, int id, int how, int c, int a1) -> int {
             if id == 186 {
                 e = 22;
             }
-        } else if c_int(kill(load64(wrapping_add(c, CP_PID)), sig)) != 0 {
+        } else if child_kill(c, sig) != 0 {
             e = errno_value();
         }
     } else if id == 188 {
@@ -17212,6 +19791,11 @@ fn sig_main(int ctx) -> int {
                 let _ = sig_dispatch(ctx, sig);
                 let _ = pool_blocked(ctx, 1);
             }
+        } else if r < 0 && errno_value() == 11 {
+            // Where a pipe's reads do not block.
+            store32(at, fd);
+            store32(wrapping_add(at, 4), 1);
+            let _ = poll(at, 1, -1);
         } else if r == 0 || errno_value() != 4 {
             return 0;
         }
@@ -17250,7 +19834,7 @@ fn sig_thread(int ctx) -> int {
 // 0, or why signal `sig` cannot be handled (`SIG_*`).
 #[no_alloc]
 fn sig_check(int sig) -> int {
-    if sig <= 0 || sig > 64 {
+    if sig <= 0 || sig > 64 || sig_handler(sig) == -1 {
         return SIG_UNSUPPORTED;
     }
     if sig == 9 ||
@@ -17261,9 +19845,6 @@ fn sig_check(int sig) -> int {
        sig == 4 ||
        sig == 5 {
         return SIG_FORBIDDEN;
-    }
-    if sig_handler(sig) == -1 {
-        return SIG_UNSUPPORTED;
     }
     return 0;
 }
@@ -17494,15 +20075,20 @@ fn host_signal(int ctx, int id, int how, int args, int n) -> int {
         return 0;
     }
     if id == 253 {
+        n = 0;
         // `SIGINT`, `TERM`, `HUP`, `QUIT`, `USR1`, `USR2`, `WINCH`, `CHLD`,
         // then `PIPE`, `ALRM`, `CONT`, a byte each.
         if a0 >= 0 && a0 < 8 {
-            return (SIGNAL_NUMBERS >> wrapping_mul(a0, 8)) & 255;
+            n = (SIGNAL_NUMBERS >> wrapping_mul(a0, 8)) & 255;
         }
         if a0 >= 8 && a0 < 11 {
-            return (SIGNAL_NUMBERS_MORE >> wrapping_mul(wrapping_sub(a0, 8), 8)) & 255;
+            n = (SIGNAL_NUMBERS_MORE >> wrapping_mul(wrapping_sub(a0, 8), 8)) & 255;
         }
-        return -1;
+        // The system has no such signal.
+        if n == 0 {
+            return -1;
+        }
+        return n;
     }
     let a1 = load64(wrapping_add(args, 8));
     if id == 254 {
@@ -17522,7 +20108,7 @@ const ADDR_LEN = 32;
 
 // A name lookup on its own thread, for a task that waits for it: its two
 // owners (the one that lets go last frees it), its pipe's writing end, the
-// name, the port, the target system, and the answer (`net_lookup`'s).
+// name, the port, and the answer (`net_lookup`'s).
 const LK_DONE = 0;
 
 const LK_FD = 8;
@@ -17531,25 +20117,9 @@ const LK_NAME = 16;
 
 const LK_PORT = 24;
 
-const LK_MAC = 32;
+const LK_ANSWER = 32;
 
-const LK_ANSWER = 40;
-
-const LK_BYTES = 48;
-
-#[no_alloc]
-fn is_mac(int ctx) -> bool {
-    return load64(wrapping_add(state(ctx), RT_OS)) == 1;
-}
-
-// A C socket constant of the target system.
-#[no_alloc]
-fn by_os(bool mac, int linux, int other) -> int {
-    if mac {
-        return other;
-    }
-    return linux;
-}
+const LK_BYTES = 40;
 
 // `Err` of `IoError` variant `e`, in the call's layout.
 #[no_alloc]
@@ -17563,15 +20133,7 @@ fn net_errno(int ctx, int how) -> int {
     return net_err(ctx, how, io_error_tag(errno_value()));
 }
 
-// The family and the port of address record `a`.
-#[no_alloc]
-fn addr_family(int a, bool mac) -> int {
-    if mac {
-        return load8(wrapping_add(a, 1));
-    }
-    return load8(a) | (load8(wrapping_add(a, 1)) << 8);
-}
-
+// The port of address record `a`.
 #[no_alloc]
 fn addr_port(int a) -> int {
     return (load8(wrapping_add(a, 2)) << 8) | load8(wrapping_add(a, 3));
@@ -17586,21 +20148,15 @@ fn addr_set_port(int a, int port) -> int {
 
 // The family and length of the (zeroed) address record `a`.
 #[no_alloc]
-fn addr_start(int a, bool v6, bool mac) -> int {
+fn addr_start(int a, bool v6) -> int {
     let family = 2;
     let n = 16;
     if v6 {
-        family = by_os(mac, 10, 30);
+        family = NET_V6;
         n = 28;
     }
     store64(wrapping_add(a, ADDR_LEN), n);
-    if mac {
-        store8(a, n);
-        store8(wrapping_add(a, 1), family);
-    } else {
-        store8(a, family);
-    }
-    return 0;
+    return addr_set_family(a, family, n);
 }
 
 // Answers are a block: the count of address records, then those. `-1 - e`
@@ -17609,7 +20165,7 @@ fn addr_start(int a, bool v6, bool mac) -> int {
 // The addresses of name `c` (a C string) for `port`, asked of the system:
 // it blocks.
 #[no_alloc]
-fn net_lookup(int c, int port, bool mac) -> int {
+fn net_lookup(int c, int port) -> int {
     let hints = calloc(1, 64);
     if hints == 0 {
         out_of_memory();
@@ -17620,7 +20176,7 @@ fn net_lookup(int c, int port, bool mac) -> int {
     let r = c_int(getaddrinfo(c, 0, hints, out));
     if r != 0 {
         let e = 5;
-        if r == by_os(mac, -11, 11) {
+        if r == NET_SYSTEM {
             e = io_error_tag(errno_value());
         }
         free(hints);
@@ -17628,7 +20184,6 @@ fn net_lookup(int c, int port, bool mac) -> int {
     }
     let first = load64(out);
     free(hints);
-    let at = by_os(mac, 24, 32);
     let count = 0;
     let i = first;
     while i != 0 {
@@ -17644,9 +20199,9 @@ fn net_lookup(int c, int port, bool mac) -> int {
     while i != 0 {
         let family = load32(wrapping_add(i, 4));
         let len = load32(wrapping_add(i, 16));
-        if (family == 2 || family == by_os(mac, 10, 30)) && len <= ADDR_LEN {
+        if (family == 2 || family == NET_V6) && len <= ADDR_LEN {
             let a = wrapping_add(wrapping_add(list, 8), wrapping_mul(n, ADDR_BYTES));
-            memcpy(a, load64(wrapping_add(i, at)), len);
+            memcpy(a, load64(wrapping_add(i, NET_INFO_ADDR)), len);
             store64(wrapping_add(a, ADDR_LEN), len);
             let _ = addr_set_port(a, port);
             n = wrapping_add(n, 1);
@@ -17677,8 +20232,7 @@ fn lookup_free(int l) -> int {
 #[no_alloc]
 fn lookup_main(int l) -> int {
     let fd = load64(wrapping_add(l, LK_FD));
-    let mac = load64(wrapping_add(l, LK_MAC)) == 1;
-    let r = net_lookup(load64(wrapping_add(l, LK_NAME)), load64(wrapping_add(l, LK_PORT)), mac);
+    let r = net_lookup(load64(wrapping_add(l, LK_NAME)), load64(wrapping_add(l, LK_PORT)));
     store64(wrapping_add(l, LK_ANSWER), r);
     if fetch_add64(l, 1) != 0 {
         let _ = lookup_free(l);
@@ -17720,9 +20274,6 @@ fn lookup_wait(int ctx, int c, int port, int deadline) -> int {
         store64(wrapping_add(l, LK_FD), w);
         store64(wrapping_add(l, LK_NAME), c);
         store64(wrapping_add(l, LK_PORT), port);
-        if is_mac(ctx) {
-            store64(wrapping_add(l, LK_MAC), 1);
-        }
         let _ = pthread_attr_init(a);
         let _ = pthread_attr_setstacksize(a, 262144);
         let _ = pthread_attr_setdetachstate(a, THREAD_DETACHED);
@@ -17744,7 +20295,7 @@ fn lookup_wait(int ctx, int c, int port, int deadline) -> int {
     free(a);
     if started < 0 {
         free(l);
-        let r = net_lookup(c, port, is_mac(ctx));
+        let r = net_lookup(c, port);
         free(c);
         return r;
     }
@@ -17785,17 +20336,16 @@ fn net_addrs(int ctx, int host, int port, int deadline) -> int {
         memmove(c, wrapping_add(c, 1), n);
         store8(wrapping_add(c, n), 0);
     }
-    let mac = is_mac(ctx);
     let list = calloc(1, wrapping_add(8, ADDR_BYTES));
     if list == 0 {
         out_of_memory();
     }
     let a = wrapping_add(list, 8);
     let v4 = c_int(inet_pton(2, c, wrapping_add(a, 4))) == 1;
-    if v4 || c_int(inet_pton(by_os(mac, 10, 30), c, wrapping_add(a, 8))) == 1 {
+    if v4 || c_int(inet_pton(NET_V6, c, wrapping_add(a, 8))) == 1 {
         free(c);
         store64(list, 1);
-        let _ = addr_start(a, !v4, mac);
+        let _ = addr_start(a, !v4);
         let _ = addr_set_port(a, port);
         return list;
     }
@@ -17804,7 +20354,7 @@ fn net_addrs(int ctx, int host, int port, int deadline) -> int {
         return lookup_wait(ctx, c, port, deadline);
     }
     let _ = blocking(ctx, 1);
-    let r = net_lookup(c, port, mac);
+    let r = net_lookup(c, port);
     let _ = blocking(ctx, 0);
     free(c);
     return r;
@@ -17814,8 +20364,7 @@ fn net_addrs(int ctx, int host, int port, int deadline) -> int {
 // address `a`, or -1.
 #[no_alloc]
 fn net_socket(int ctx, int a, int kind) -> int {
-    let mac = is_mac(ctx);
-    let fd = c_int(socket(addr_family(a, mac), kind, 0));
+    let fd = c_int(socket(addr_family(a), kind, 0));
     if fd >= 0 {
         let _ = net_ready(ctx, fd);
     }
@@ -17828,10 +20377,7 @@ fn net_socket(int ctx, int a, int kind) -> int {
 fn net_ready(int ctx, int fd) -> int {
     let _ = fcntl(fd, 2, 1);
     set_nonblocking(ctx, fd);
-    if is_mac(ctx) {
-        let _ = net_option(fd, 65535, 4130, 1);
-    }
-    return 0;
+    return net_quiet(fd);
 }
 
 // Set `int` option `name` of `fd` to `v`.
@@ -17855,8 +20401,7 @@ fn net_error(int ctx, int fd) -> int {
         out_of_memory();
     }
     store32(wrapping_add(p, 4), 4);
-    let mac = is_mac(ctx);
-    let r = c_int(getsockopt(fd, by_os(mac, 1, 65535), by_os(mac, 4, 4103), p, wrapping_add(p, 4)));
+    let r = c_int(getsockopt(fd, NET_LEVEL, NET_ERROR, p, wrapping_add(p, 4)));
     let e = load32(p);
     free(p);
     if r != 0 {
@@ -17897,7 +20442,7 @@ fn net_connect(int ctx, int a, int deadline) -> int {
     let r = c_int(connect(fd, a, load64(wrapping_add(a, ADDR_LEN))));
     let e = errno_value();
     // `EINTR`, `EINPROGRESS`: under way.
-    if r != 0 && e != 4 && e != by_os(is_mac(ctx), 115, 36) {
+    if r != 0 && e != 4 && e != NET_UNDER_WAY {
         let _ = net_close(fd);
         return -1;
     }
@@ -17976,7 +20521,6 @@ fn net_bind(int ctx, int how, int host, int port, int kind) -> int {
         return net_err(ctx, how, wrapping_sub(-1, list));
     }
     let a = wrapping_add(list, 8);
-    let mac = is_mac(ctx);
     let type = 2;
     if kind == SOCK_LISTENER {
         type = 1;
@@ -17988,7 +20532,7 @@ fn net_bind(int ctx, int how, int host, int port, int kind) -> int {
     }
     let r = 0;
     if type == 1 {
-        r = net_option(fd, by_os(mac, 1, 65535), by_os(mac, 2, 4), 1);
+        r = net_option(fd, NET_LEVEL, NET_REUSE, 1);
     }
     if r == 0 {
         r = c_int(bind(fd, a, load64(wrapping_add(a, ADDR_LEN))));
@@ -18019,7 +20563,7 @@ fn udp_connect(int ctx, int how, int host, int port) -> int {
     if own == 0 {
         out_of_memory();
     }
-    let _ = addr_start(own, false, is_mac(ctx));
+    let _ = addr_start(own, false);
     let fd = net_socket(ctx, own, 2);
     let r = fd;
     if fd >= 0 {
@@ -18079,8 +20623,7 @@ fn tcp_accept(int ctx, int how, int s) -> int {
 // `marks`.
 #[no_alloc]
 fn addr_host(int ctx, int a, bool marks) -> int {
-    let mac = is_mac(ctx);
-    let family = addr_family(a, mac);
+    let family = addr_family(a);
     let t = calloc(1, 80);
     if t == 0 {
         out_of_memory();
@@ -20381,62 +22924,86 @@ fn em_call(int ctx, int op) -> int {
     return load64(wrapping_add(rec, 16));
 }
 
-// The process's arguments, for `env::args` (Linux: elsewhere a library is
-// told none).
-#[no_alloc]
-fn em_args(int ctx, int em) -> int {
-    let name = clib_alloc(32);
-    let _ = text_str(name, 0, em_text(MSG_EM_CMDLINE));
-    let fd = c_int(open(name, 0, 0));
-    let _ = clib_free(name);
-    if fd < 0 {
-        return 0;
+comptime if target::os() == "macos" {
+    extern "c" {
+        fn _NSGetArgc() -> int;
+        fn _NSGetArgv() -> int;
     }
-    let cap = 4096;
-    let n = 0;
-    let p = malloc(wrapping_add(cap, 1));
-    let got = 1;
-    while p != 0 && got > 0 {
-        if n == cap {
-            cap = wrapping_mul(cap, 2);
-            p = realloc(p, wrapping_add(cap, 1));
+
+    // The process's arguments, for `env::args`.
+    #[no_alloc]
+    fn em_args(int ctx, int em) -> int {
+        let count = load32(_NSGetArgc());
+        let from = load64(_NSGetArgv());
+        let argv = ffi_room(wrapping_mul(count, 8));
+        let i = 0;
+        while i < count {
+            wd_set(argv, i, load64(wrapping_add(from, wrapping_mul(i, 8))));
+            i = wrapping_add(i, 1);
         }
-        if p == 0 {
-            out_of_memory();
-        }
-        got = read(fd, wrapping_add(p, n), wrapping_sub(cap, n));
-        if got > 0 {
-            n = wrapping_add(n, got);
-        }
+        store64(wrapping_add(em, EM_ARGV), argv);
+        return count;
     }
-    close(fd);
-    let count = 0;
-    let i = 0;
-    while i < n {
-        if load8(wrapping_add(p, i)) == 0 {
-            count = wrapping_add(count, 1);
+} else if target::os() != "windows" {
+    #[no_alloc]
+    fn em_args(int ctx, int em) -> int {
+        let name = clib_alloc(32);
+        let _ = text_str(name, 0, em_text(MSG_EM_CMDLINE));
+        let fd = c_int(open(name, 0, 0));
+        let _ = clib_free(name);
+        if fd < 0 {
+            return 0;
         }
-        i = wrapping_add(i, 1);
+        let cap = 4096;
+        let n = 0;
+        let p = malloc(wrapping_add(cap, 1));
+        let got = 1;
+        while p != 0 && got > 0 {
+            if n == cap {
+                cap = wrapping_mul(cap, 2);
+                p = realloc(p, wrapping_add(cap, 1));
+            }
+            if p == 0 {
+                out_of_memory();
+            }
+            got = read(fd, wrapping_add(p, n), wrapping_sub(cap, n));
+            if got > 0 {
+                n = wrapping_add(n, got);
+            }
+        }
+        close(fd);
+        let count = 0;
+        let i = 0;
+        while i < n {
+            if load8(wrapping_add(p, i)) == 0 {
+                count = wrapping_add(count, 1);
+            }
+            i = wrapping_add(i, 1);
+        }
+        let argv = ffi_room(wrapping_mul(count, 8));
+        let at = p;
+        i = 0;
+        while i < count {
+            wd_set(argv, i, at);
+            at = wrapping_add(at, wrapping_add(c_len(at), 1));
+            i = wrapping_add(i, 1);
+        }
+        store64(wrapping_add(em, EM_ARGV), argv);
+        store64(wrapping_add(em, EM_ARG_BYTES), p);
+        return count;
     }
-    let argv = ffi_room(wrapping_mul(count, 8));
-    let at = p;
-    i = 0;
-    while i < count {
-        wd_set(argv, i, at);
-        at = wrapping_add(at, wrapping_add(c_len(at), 1));
-        i = wrapping_add(i, 1);
+} else {
+    #[no_alloc]
+    fn em_args(int ctx, int em) -> int {
+        return win_args(wrapping_add(em, EM_ARGV), wrapping_add(em, EM_ARG_BYTES));
     }
-    store64(wrapping_add(em, EM_ARGV), argv);
-    store64(wrapping_add(em, EM_ARG_BYTES), p);
-    return count;
 }
 
 // `coil_runtime_new()`: a runtime of its own, whose tables are those of
-// `t`, the context the library was made with. `flags` is `init`'s, `start`
-// the program's startup and `heap` the size of the block the strategy's
-// hooks read.
+// `t`, the context the library was made with. `start` is the program's
+// startup and `heap` the size of the block the strategy's hooks read.
 #[no_alloc]
-fn em_new(int t, int flags, int start, int heap) -> int {
+fn em_new(int t, int start, int heap) -> int {
     let g = coil_rt_global();
     let _ = em_block();
     let _ = g_lock(1);
@@ -20473,11 +23040,8 @@ fn em_new(int t, int flags, int start, int heap) -> int {
     store64(wrapping_add(em, EM_ID), id);
     store64(wrapping_add(em, EM_START), start);
     store64(wrapping_add(rt, RT_EMBED), em);
-    let argc = 0;
-    if (flags >> 32) & 255 == 0 {
-        argc = em_args(ctx, em);
-    }
-    if init(ctx, argc, load64(wrapping_add(em, EM_ARGV)), flags) == 0 ||
+    let argc = em_args(ctx, em);
+    if init(ctx, argc, load64(wrapping_add(em, EM_ARGV))) == 0 ||
        load64(wrapping_add(rt, RT_MAIN_STACK)) == 0 {
         let _ = em_gone(ctx);
         return em_fail(MSG_EM_START);
@@ -21116,7 +23680,7 @@ fn em_threads_end(int ctx) -> int {
     let c = load64(wrapping_add(p, P_CTXS));
     while c != 0 {
         let rt = state(c);
-        if load64(wrapping_add(rt, RT_EXITED)) == 0 && !host {
+        if load64(wrapping_add(rt, RT_EXITED)) == 0 && !host && !THREADS_MOVE {
             let _ = pthread_join(load64(wrapping_add(rt, RT_THREAD)), 0);
         } else {
             while fetch_add64(wrapping_add(rt, RT_EXITED), 0) == 0 {

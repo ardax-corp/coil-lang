@@ -927,6 +927,8 @@ pub const RUNTIME_THREAD_BODIES: [&str; 3] = ["coil_rt::thread_main", "coil_rt::
 pub const RUNTIME_CODE_BODIES: &[&str] = &[
     "coil_rt::sig_note", "coil_rt::sig_main", "coil_rt::tty_winch", "coil_rt::tty_signal", "coil_rt::tty_exit",
     "coil_rt::tied_exit", "coil_rt::reap_main", "coil_rt::lookup_main",
+    // What the Windows console calls for its events (elsewhere nothing).
+    "coil_rt::sig_ctrl",
     // A library for a host (`RUNTIME_EMBED_ENTRIES`): a call on the
     // runtime's own stack, the end of a thread that used the API, a thread
     // of the host's and the body it runs.
