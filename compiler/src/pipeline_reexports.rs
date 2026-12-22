@@ -186,6 +186,38 @@ fn rewrite_paths(
     });
 }
 
+/// [`rewrite_paths`] for macro output before it is spliced: `canonical`
+/// gets each path and the address of the text it was parsed from (the
+/// owner's, for an `owner::member` pair), and the new text is
+/// [`RenamedPaths::own`]ed, so no later run puts the old spelling back.
+pub(super) fn own_paths(
+    ast: &mut Output<'static>,
+    renamed: &mut RenamedPaths,
+    canonical: &mut dyn FnMut(usize, &str) -> Option<String>,
+) {
+    for_each_path(ast, &mut |field| match field {
+        PathField::Whole(s) => {
+            if let Some(to) = canonical(s.as_ptr() as usize, s) {
+                *s = renamed.own(&to);
+            }
+        }
+        PathField::Split(owner, member) => {
+            let Some(to) = canonical(owner.as_ptr() as usize, &format!("{owner}::{member}")) else {
+                return;
+            };
+            let Some((to_owner, to_member)) = to.rsplit_once("::") else {
+                return;
+            };
+            if to_owner != *owner {
+                *owner = renamed.own(to_owner);
+            }
+            if to_member != *member {
+                *member = renamed.own(to_member);
+            }
+        }
+    });
+}
+
 /// Put back the spelling of every path an earlier [`rewrite_paths`] changed.
 fn restore_paths(ast: &mut Output<'static>, renamed: &RenamedPaths) {
     if renamed.is_empty() {

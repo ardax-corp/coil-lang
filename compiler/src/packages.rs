@@ -350,6 +350,20 @@ impl Packages {
         UseOutcome::Keep
     }
 
+    /// The module name `segments`, written in `file`, has in the build when
+    /// `file`'s view has that module; `None` when it does not.
+    pub(crate) fn view_use(&self, roots: &[PathBuf], project_root: &Path, file: &Path, segments: &[String]) -> Option<Vec<String>> {
+        match self.canonical_use(roots, project_root, file, segments) {
+            UseOutcome::Rewrite(to) => Some(to),
+            UseOutcome::Keep
+                if self.owner(file) == Owner::Project && find_in_dirs(roots, project_root, segments).is_some() =>
+            {
+                Some(segments.to_vec())
+            }
+            _ => None,
+        }
+    }
+
     /// How `from` spells the module `file` in a `use`, in its own view:
     /// `stdlib::io::sync` in a project that imports the stdlib under
     /// `stdlib`, `io::sync` in a package that imports it unprefixed. `None`

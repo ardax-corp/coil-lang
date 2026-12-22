@@ -52,6 +52,61 @@ impl UseLookup {
     pub(super) fn resolve_use(&self, path: &[String], name: &str) -> Option<PathBuf> {
         resolve_use_with(self.packages.as_deref(), &self.roots, &self.project_root, path, name)
     }
+
+    /// The build's name for module `segments` in the first of `views` (files)
+    /// that has it.
+    fn in_views(&self, views: &[&Path], segments: &[String]) -> Option<Vec<String>> {
+        let packages = self.packages.as_deref()?;
+        views.iter().find_map(|v| packages.view_use(&self.roots, &self.project_root, v, segments))
+    }
+
+    /// `use path::name` of macro output, named in the first of `views` that
+    /// has the module; `None` when it keeps its spelling.
+    pub(super) fn view_use(&self, views: &[&Path], path: &[String], name: &str) -> Option<(Vec<String>, String)> {
+        if crate::macros::embedded_use(path, name).is_some()
+            || crate::typechecking::VirtualModules::new().resolves_use(path, name)
+        {
+            return None;
+        }
+        let glob = name == "*";
+        let mut segments = path.to_vec();
+        if !glob {
+            segments.push(name.to_string());
+        }
+        let mut to = self.in_views(views, &segments)?;
+        if to == segments {
+            return None;
+        }
+        let name = if glob { name.to_string() } else { to.pop()? };
+        Some((to, name))
+    }
+
+    /// A qualified path of macro output (`io::sync::println`), named in the
+    /// first of `views` that has its module; `None` when it keeps its
+    /// spelling.
+    pub(super) fn view_path(&self, views: &[&Path], path: &str) -> Option<String> {
+        if !path.contains("::") {
+            return None;
+        }
+        let segments: Vec<String> = path.split("::").map(str::to_string).collect();
+        let virtual_modules = crate::typechecking::VirtualModules::new();
+        for k in (1..segments.len()).rev() {
+            let module = &segments[..k];
+            let (last, head) = module.split_last()?;
+            if virtual_modules.resolves_use(head, last) || crate::macros::embedded_use(head, last).is_some() {
+                return None;
+            }
+            if let Some(to) = self.in_views(views, module) {
+                if to == module {
+                    return None;
+                }
+                let mut out = to;
+                out.extend(segments[k..].iter().cloned());
+                return Some(out.join("::"));
+            }
+        }
+        None
+    }
 }
 
 fn resolve_use_with(

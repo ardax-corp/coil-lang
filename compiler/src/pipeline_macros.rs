@@ -55,6 +55,9 @@ struct Job {
     /// Report-text stretches the input carries as written (the body, the
     /// declaration), by start offset: output that copies them keeps their spans.
     verbatim: Vec<(usize, String)>,
+    /// What the caller wrote that the output may copy: `verbatim`, or a
+    /// call's arguments. Paths in it are the caller's ([`name_output_paths`]).
+    caller_text: Vec<(usize, String)>,
 }
 
 /// The expansion program of a `comptime { … }` block: the file's `use`
@@ -203,6 +206,7 @@ impl Pipeline {
                             provider_module: module.clone(),
                             input: String::new(),
                             verbatim: Vec::new(),
+                            caller_text: Vec::new(),
                             block: Some(block),
                         }),
                         None => errors.push(Message::error(
@@ -243,6 +247,14 @@ impl Pipeline {
                             Ok(input) => file_jobs.push(Job {
                                 verbatim: match decl.input {
                                     MacroInput::Exprs => Vec::new(),
+                                    _ => cached
+                                        .and_then(|c| c.ast())
+                                        .and_then(|ast| find_target(ast, &p))
+                                        .map(|node| verbatim_pieces(node, &report))
+                                        .unwrap_or_default(),
+                                },
+                                caller_text: match decl.input {
+                                    MacroInput::Exprs => call.map(|c| argument_pieces(c, &report)).unwrap_or_default(),
                                     _ => cached
                                         .and_then(|c| c.ast())
                                         .and_then(|ast| find_target(ast, &p))
@@ -1307,6 +1319,7 @@ impl Pipeline {
         } else {
             text.to_string()
         };
+        let lookup = self.qualified_path_lookup();
         let Some(cached) = self.ast_cache.get_mut(&job.file) else {
             return messages;
         };
@@ -1322,6 +1335,7 @@ impl Pipeline {
                 return vec![msg];
             }
         };
+        name_output_paths(lookup.as_ref(), cached, job, &mut generated, &snippet, range.start);
         self.generated_ranges.push(GeneratedRange {
             file: job.file.clone(),
             verbatim: verbatim_segments(&snippet, range.start, &job.verbatim),
@@ -1444,6 +1458,7 @@ impl Pipeline {
         } else {
             format!("fn __coil_m() {{\nreturn (\n{text}\n);\n}}")
         };
+        let lookup = self.qualified_path_lookup();
         let Some(cached) = self.ast_cache.get_mut(&job.file) else {
             return messages;
         };
@@ -1464,6 +1479,7 @@ impl Pipeline {
                 return vec![msg];
             }
         };
+        name_output_paths(lookup.as_ref(), cached, job, &mut generated, &snippet, range.start);
         self.generated_ranges.push(GeneratedRange {
             file: job.file.clone(),
             range,
@@ -1607,6 +1623,71 @@ fn verbatim_pieces(node: &Output<'_>, source: &str) -> Vec<(usize, String)> {
     }
     out.retain(|(_, t)| !t.trim().is_empty());
     out
+}
+
+/// The text of each argument of the macro call `call`, by start offset.
+fn argument_pieces(call: &Output<'_>, source: &str) -> Vec<(usize, String)> {
+    let Expression::MacroCall { args, .. } = call.1.as_ref() else {
+        return Vec::new();
+    };
+    args.iter()
+        .filter_map(|a| source.get(a.0.into_range()).map(|t| (a.0.start, t.to_string())))
+        .filter(|(_, t)| !t.trim().is_empty())
+        .collect()
+}
+
+/// Name the module paths of macro output the way the package that wrote
+/// them sees them, before the output joins the caller's file: a package's
+/// `io::sync::println` is the stdlib's even where the project imports the
+/// stdlib under a prefix. Text the output copied from the caller (the
+/// item, a call's arguments) is read in the caller's view first; anything
+/// one view does not have is read in the other.
+fn name_output_paths(
+    lookup: Option<&super::packages::UseLookup>,
+    cached: &mut crate::ast_cache::CachedAst,
+    job: &Job,
+    generated: &mut Output<'static>,
+    snippet: &str,
+    offset: usize,
+) {
+    let Some(lookup) = lookup else {
+        return;
+    };
+    if job.provider_file == job.file || crate::macros::embedded_module(&job.provider_file).is_some() {
+        return;
+    }
+    let caller_text = verbatim_segments(snippet, offset, &job.caller_text);
+    let (provider, caller) = (job.provider_file.as_path(), job.file.as_path());
+    let views = |at: usize| -> [&Path; 2] {
+        if caller_text.iter().any(|(seg, _)| seg.contains(&at)) { [caller, provider] } else { [provider, caller] }
+    };
+    name_output_uses(generated, lookup, &views);
+    let (renamed, text) = cached.renamed_paths_and_last_generated();
+    let (base, len) = text.map_or((0, 0), |t| (t.as_ptr() as usize, t.len()));
+    super::reexports::own_paths(generated, renamed, &mut |ptr, path| {
+        // Where the string sits in the snippet; a string the parser did not
+        // take from it counts as the provider's.
+        let at = if (base..base + len).contains(&ptr) { offset + (ptr - base) } else { usize::MAX };
+        lookup.view_path(&views(at), path)
+    });
+}
+
+/// The `use` items of macro output, for [`name_output_paths`].
+fn name_output_uses<'v>(node: &mut Output<'static>, lookup: &super::packages::UseLookup, views: &dyn Fn(usize) -> [&'v Path; 2]) {
+    let at = node.0.start;
+    match node.1.as_mut() {
+        Expression::Program(children) | Expression::Fragment(children) | Expression::Block(children) => {
+            for child in children {
+                name_output_uses(child, lookup, views);
+            }
+        }
+        Expression::Use { path, name, .. } => {
+            if let Some((to, to_name)) = lookup.view_use(&views(at), path, name) {
+                (*path, *name) = (to, to_name);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Where `pieces` occur in `snippet` (which starts at `offset`): each

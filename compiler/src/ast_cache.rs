@@ -196,6 +196,12 @@ impl CachedAst {
         Some((self.ast.as_mut()?, &mut self.renamed_paths))
     }
 
+    /// The renamed-path texts, and the text [`Self::parse_generated`] parsed
+    /// last (the strings of the tree it returned point into it).
+    pub fn renamed_paths_and_last_generated(&mut self) -> (&mut RenamedPaths, Option<&str>) {
+        (&mut self.renamed_paths, self.generated.last().map(|t| &**t))
+    }
+
     /// Expand attributes in place (module path `""`). Idempotent.
     pub fn expand_if_needed(&mut self) -> &ExpandResult {
         self.expand_in("")
@@ -312,6 +318,10 @@ pub struct RenamedPaths {
     texts: std::collections::HashMap<(usize, usize, Box<str>), Pin<Box<str>>>,
     /// A replacement's address -> the string as written.
     written: std::collections::HashMap<usize, &'static str>,
+    /// Texts with no spelling to go back to ([`Self::own`]); held so the
+    /// AST may borrow them.
+    #[allow(dead_code)]
+    owned: Vec<Pin<Box<str>>>,
 }
 
 impl RenamedPaths {
@@ -323,6 +333,17 @@ impl RenamedPaths {
         // SAFETY: the text is pinned in `texts`, never removed, and dropped
         // only with the cache entry, after the `ast` that borrows it.
         unsafe { std::mem::transmute::<&str, &'static str>(&**text) }
+    }
+
+    /// `to` as text the AST may borrow, that no later run puts back (macro
+    /// output named in its provider's view, before it is spliced).
+    pub fn own(&mut self, to: &str) -> &'static str {
+        let text = Pin::from(Box::<str>::from(to));
+        // SAFETY: as in `rename`: pinned, never removed, dropped with the
+        // cache entry after the `ast` that borrows it.
+        let out = unsafe { std::mem::transmute::<&str, &'static str>(&*text) };
+        self.owned.push(text);
+        out
     }
 
     /// The string as written, when `s` is a replacement [`Self::rename`]
