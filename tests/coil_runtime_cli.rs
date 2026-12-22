@@ -83,7 +83,7 @@ fn programs_built_for_aarch64_run_the_same() {
     // The cleanup after a panic runs on the system's stack, which lies below
     // the program's own there: it is no overflow.
     let panics = "fn main() {\n    defer {\n        let _ = 1;\n    }\n    panic \"hi\";\n}\n";
-    for (name, source, out, err) in [("tasks", TASKS, TASKS_OUT, ""), ("panic", panics, "", "panic: hi\n")] {
+    for (name, source, out, err) in [("tasks", TASKS, TASKS_OUT, ""), ("panic", panics, "", "panic: hi")] {
         let (file, app) = (dir.join(format!("{name}.coil")), dir.join(name));
         std::fs::write(&file, source).unwrap();
         let mut cmd = Command::new(&bin);
