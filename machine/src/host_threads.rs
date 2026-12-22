@@ -124,13 +124,28 @@ unsafe extern "C" fn run_host_job(arg: *mut c_void) {
     done.cvar.notify_all();
 }
 
+/// What each thread the runtime starts itself runs first
+/// ([`set_thread_start`]).
+static THREAD_START: OnceLock<fn()> = OnceLock::new();
+
+/// Run `f` first on every thread the runtime starts from here on, unless the
+/// host starts them. The first call wins.
+pub fn set_thread_start(f: fn()) {
+    let _ = THREAD_START.set(f);
+}
+
 /// Start `work` on a new thread: the host's, when it set a starter.
 pub(crate) fn spawn(name: &str, stack: usize, work: impl FnOnce() + Send + 'static) -> std::io::Result<Joiner> {
     let Some(s) = STARTER.get() else {
         return std::thread::Builder::new()
             .name(name.to_string())
             .stack_size(stack)
-            .spawn(work)
+            .spawn(move || {
+                if let Some(f) = THREAD_START.get() {
+                    f();
+                }
+                work()
+            })
             .map(Joiner::Os);
     };
     let done = Arc::new(Done::default());

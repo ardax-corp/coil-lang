@@ -26,6 +26,7 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -55,6 +56,14 @@ def shard(names, spec):
     if not 1 <= i <= n:
         sys.exit(f"bad --shard {spec}")
     return names[i - 1 :: n]
+
+
+def ended(code):
+    """How a process ended, by its return code (negative: a signal's)."""
+    try:
+        return signal.Signals(-code).name if code < 0 else f"exit {code}"
+    except ValueError:
+        return f"signal {-code}"
 
 
 def main():
@@ -150,7 +159,7 @@ def main():
         if timed_out:
             summary = f"timed out after {args.timeout:.0f}s"
         else:
-            summary = f"{m.group(2)} passed, {m.group(3)} failed" if m else "no summary"
+            summary = f"{m.group(2)} passed, {m.group(3)} failed" if m else f"no summary, {ended(code)}"
         # Files that failed as their `// @xfail` line for the run's `--cell` says.
         k = re.search(r"; (\d+) known failures? \(", text)
         known = int(k.group(1)) if k else 0

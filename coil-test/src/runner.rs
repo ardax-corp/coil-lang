@@ -1761,6 +1761,8 @@ fn run_parallel(run: &Run<'_>, files: &[Target], jobs: usize) -> SuiteResult {
                 // Deep ASTs recurse in the front end; match the main thread.
                 .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
+                    #[cfg(unix)]
+                    crate::crash::signal_stack();
                     loop {
                         let index = {
                             let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
