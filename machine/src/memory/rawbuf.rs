@@ -3,6 +3,8 @@
 //! pool. The array itself stays three machine words for inline access.
 
 use super::slab::{Slab, SpareMapping};
+#[cfg(coil_linked_system_bytes)]
+use crate::host_allocator::{coil_bootstrap_system_alloc, coil_bootstrap_system_free, coil_bootstrap_system_resize};
 use crate::native::NativeCode;
 use allocator_api2::alloc::{AllocError, Allocator};
 use parking_lot::Mutex;
@@ -123,7 +125,7 @@ unsafe extern "C" fn provide(id: u64, a: u64, b: u64, arg: u64) -> u64 {
     0
 }
 
-const PREFIX: usize = 8;
+pub(super) const PREFIX: usize = 8;
 const SLAB_LIMIT: usize = 32 * 1024;
 const WITH_OWNER: usize = SLAB_LIMIT + PREFIX;
 
@@ -157,7 +159,12 @@ fn padded(layout: Layout) -> Result<(Layout, usize), AllocError> {
     ))
 }
 
+// None means no strategy was bound. In this case the layout and target
+// uniquely determine the backing for the entire lifetime, even after a
+// driver binds or an embedding installs its provider. Calling provider()
+// here would freeze registration during pre-driver layout probes.
 type Owner = Option<Arc<Pool>>;
+
 const _: () = assert!(size_of::<Owner>() <= PREFIX && align_of::<Owner>() <= PREFIX);
 
 /// Read-only provenance probe for live string backing in audit builds.
@@ -193,6 +200,11 @@ unsafe impl Allocator for ByteAllocator {
                     full.size() as u64,
                 );
             } else {
+                #[cfg(coil_linked_system_bytes)]
+                if offset == PREFIX {
+                    coil_bootstrap_system_free(base.as_ptr() as u64, full.size() as u64);
+                    return;
+                }
                 alloc::dealloc(base.as_ptr(), full);
             }
         }
@@ -235,6 +247,8 @@ impl ByteAllocator {
                     ) as *mut u8
                 }
             }
+            #[cfg(coil_linked_system_bytes)]
+            None if offset == PREFIX => unsafe { coil_bootstrap_system_alloc(full.size() as u64) as *mut u8 },
             None => unsafe { alloc::alloc(full) },
         };
         let base = NonNull::new(raw).ok_or(AllocError)?;
@@ -267,16 +281,21 @@ impl ByteAllocator {
             // The hook moves the owning word with the data. A failed
             // resize leaves both the word and the old allocation intact.
             let keep = base.cast::<Owner>().as_ref().clone();
-            let raw = if let Some(pool) = keep {
-                let grow = pool.code.strategy().realloc_bytes.expect("buffer resize");
-                let sizes = [before.size() as u64, after.size() as u64];
-                grow.call(
-                    pool.services().as_ptr(),
-                    base.as_ptr() as u64,
-                    sizes.as_ptr() as u64,
-                ) as *mut u8
-            } else {
-                alloc::realloc(base.as_ptr(), before, after.size())
+            let raw = match keep {
+                Some(pool) => {
+                    let grow = pool.code.strategy().realloc_bytes.expect("buffer resize");
+                    let sizes = [before.size() as u64, after.size() as u64];
+                    grow.call(
+                        pool.services().as_ptr(),
+                        base.as_ptr() as u64,
+                        sizes.as_ptr() as u64,
+                    ) as *mut u8
+                }
+                #[cfg(coil_linked_system_bytes)]
+                None if off == PREFIX => {
+                    coil_bootstrap_system_resize(base.as_ptr() as u64, before.size() as u64, after.size() as u64) as *mut u8
+                }
+                None => alloc::realloc(base.as_ptr(), before, after.size()),
             };
             let base = NonNull::new(raw).ok_or(AllocError)?;
             Ok(slice(base.add(next), new.size()))
@@ -287,6 +306,28 @@ impl ByteAllocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unbound_bytes_keep_their_owner_across_resize_and_alignment_changes() {
+        let small = Layout::array::<u8>(37).unwrap();
+        let big = Layout::array::<u8>(4097).unwrap();
+        let wide = Layout::from_size_align(8192, 64).unwrap();
+        let impossible = Layout::array::<u8>(isize::MAX as usize).unwrap();
+        let p = ByteAllocator::allocate_in(small, || None).unwrap().cast::<u8>();
+        // SAFETY: only the initialized common prefix is read. Failed
+        // growth leaves p live, each success consumes the old block.
+        unsafe {
+            p.as_ptr().write_bytes(0xa5, small.size());
+            assert!(ByteAllocator.grow(p, small, impossible).is_err());
+            let q = ByteAllocator.grow(p, small, big).unwrap().cast::<u8>();
+            let r = ByteAllocator.grow(q, big, wide).unwrap().cast::<u8>();
+            assert_eq!(r.as_ptr().addr() % wide.align(), 0);
+            let s = ByteAllocator.shrink(r, wide, big).unwrap().cast::<u8>();
+            let t = ByteAllocator.shrink(s, big, small).unwrap().cast::<u8>();
+            assert_eq!(std::slice::from_raw_parts(t.as_ptr(), small.size()), &[0xa5; 37]);
+            ByteAllocator.deallocate(t, small);
+        }
+    }
 
     #[test]
     fn padded_buffers_keep_the_same_class_on_both_providers() {
@@ -413,7 +454,7 @@ mod tests {
         s.rc_inc();
         let word = Value::from(s.addr());
         words.push(word);
-        let rows = ObjArray::from_raw_words(words).of_kind(common::WORD_POINTER);
+        let rows = ObjArray::from_raw_words(words.into()).of_kind(common::WORD_POINTER);
         let (holder, mut array) = heap.alloc(rows, Object::Array);
         holder.rc_inc();
         assert_eq!(heap.rc_fill_words(array, word, 4), None);

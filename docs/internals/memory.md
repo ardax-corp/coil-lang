@@ -1110,9 +1110,10 @@ interpreter (see "Regions" above).
 
 ### Heap buffers
 
-Arrays, map cells, enum spills and owned strings store their bytes in
-`RawBuf<T>` (`machine/src/memory/rawbuf.rs`). Shared string blocks use the
-same allocator. The compiler probes the three buffer words for native access.
+Arrays and map cells use [Coil vector storage](vector-runtime.md).
+Enum spills and owned strings use `RawBuf<T>` in
+`machine/src/memory/rawbuf.rs`. Shared string blocks use the same allocator.
+Native array access uses the explicit three-word descriptor offsets.
 The word immediately before the data keeps the allocating pool alive, so a
 receiver can grow or release a buffer even after its original driver exits.
 
@@ -1127,9 +1128,12 @@ embeddings with a custom chunk allocator still get dedicated mappings
 for requests above the slab limit.
 A resize within one small size class keeps the address. Other resizes copy
 the common prefix and release the old storage only after allocation succeeds.
-The runtime uses the system allocator for buffers created without an active
-strategy and for alignments above eight bytes. The owner word records that
-choice too. Runtime scratch space and the string intern table remain separate.
+Unbound buffers use Coil's linked system byte operations when available.
+They bypass provider selection so layout probes cannot preempt a later
+embedding registration. Alignments above eight bytes and unbound buffers
+on other builds use the Rust global allocator. The owner word and padded
+alignment determine the release path even after another strategy binds.
+Runtime scratch space and the string intern table remain separate.
 
 ## Checks
 

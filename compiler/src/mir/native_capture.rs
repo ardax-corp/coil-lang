@@ -147,7 +147,6 @@ fn finished(mut bodies: Vec<NativeBody>, raw: bool, memory: common::MemoryStrate
         super::wide_ret::wide_call_twins(&mut bodies);
         super::generator_protocol::specialize(&mut bodies);
     }
-    super::native_expand::apply_all(bodies.iter_mut().map(|b| &mut b.mir));
     // Frames own their words (reference counts plan step 4); a tail call
     // enters its callee's twin that owns its parameters.
     let policy = crate::bootstrap_memory_capabilities(memory);
@@ -171,9 +170,6 @@ fn finished(mut bodies: Vec<NativeBody>, raw: bool, memory: common::MemoryStrate
     }
     for body in &bodies {
         super::specialize::check_after_rc(&body.mir);
-    }
-    for body in &bodies {
-        super::specialize::check_expanded(&body.mir);
     }
     bodies
 }

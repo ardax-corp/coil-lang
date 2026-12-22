@@ -76,7 +76,6 @@ pub use native_alloc::{AllocCall, alloc_call};
 mod native_capture;
 mod generator_protocol;
 pub mod coverage;
-pub mod native_expand;
 pub use frame_words::{allocates, barrier_pairs, heap_word, is_generator, numeric, opaque_words, pointer_words, root_handles, scalar, ty_of, used_params, word_kind, maybe_obj_words};
 pub(crate) use native_capture::{capture_open, linear_capture};
 pub use native_capture::{ComptimeCapture, ConstArg, ConstCall, ConstResult, NativeBody, VectorOp, ffi_use, capture_const_calls, replace_const_calls, capture_native_bodies, vector_op, peek_native_capture, start_native_capture, start_raw_capture, start_linear_capture, take_native_capture, take_linear_capture, without_native_capture, set_native_memory, native_memory, set_coil_runtime, coil_runtime};

@@ -47,8 +47,7 @@ pub enum MirTy {
     Value,
     /// An `i64` word that is an immediate or a heap pointer, decided at run
     /// time: the low word of a pair whose payload may be an object (a call's
-    /// result, a parameter, a host call's), and an element a `Vec`
-    /// expansion holds across its loop (`native_expand`). In registers,
+    /// result, a parameter, a host call's). In registers,
     /// frames and every operand position it is an `i64` ([`Self::is_int`],
     /// [`Self::word_class`]); reference counting counts it, testing the
     /// address at run time, where a plain `i64` it counts only when it is

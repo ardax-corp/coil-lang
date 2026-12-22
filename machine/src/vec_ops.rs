@@ -1,13 +1,24 @@
-//! Host natives for builtin `Vec<T>` methods (pop/insert/remove/clear/…).
-//!
-//! Push uses the existing `ArrayPush` opcode; construction uses `MakeArray`.
-//! Runtime representation is [`crate::memory::ObjArray`] (same as fixed
-//! arrays until stack multi-slot lands).
+//! Archive ABI adapters for the linked Coil vector implementation.
+//! The adapters keep heap handles rooted and marshal Option results and
+//! diagnostics. The method contract and storage edits live in memory/vector.coil.
 
 use common::Value;
 
 use crate::host_enum::pack_option_edge;
 use crate::memory::{Heap, ObjArray, Object};
+
+// Host IDs are frozen in common/src/host.rs. Keep the arguments signed
+// until the method has validated them, including on wasm32.
+fn method(id: u16, len: usize, a: i64, b: i64) -> (i64, i64) {
+    unsafe extern "C" {
+        fn coil_bootstrap_vector_method(ctx: *const u64, id: u64, args: u64) -> i64;
+    }
+    let mut args = [len as i64, a, b];
+    // SAFETY: the bootstrap function reads these three words and can
+    // normalize the start of a drain in the second word. It never allocates.
+    let result = unsafe { coil_bootstrap_vector_method(std::ptr::null(), id.into(), args.as_mut_ptr() as u64) };
+    (result, args[1])
+}
 
 fn pack_vec_option(heap: &mut Heap, value: Option<Value>) -> Value {
     pack_option_edge(heap, value).unwrap_or_else(|e| {
@@ -35,9 +46,8 @@ fn pack_vec_element(heap: &mut Heap, value: Option<Value>, kind: u8) -> Value {
 
 /// `Vec::with_capacity(n) -> Vec<T>` — empty growable array with reserved capacity.
 pub fn host_vec_with_capacity(heap: &mut Heap, args: &[Value]) -> Value {
-    let n = args.first().map(|v| v.as_int()).unwrap_or(0).max(0) as usize;
-    let elements = Vec::with_capacity(n);
-    let (obj, _) = heap.alloc(ObjArray::new(elements), Object::Array);
+    let n = method(111, 0, args.first().map_or(0, |v| v.as_int()), 0).0 as usize;
+    let (obj, _) = heap.alloc(ObjArray::with_capacity(n), Object::Array);
     Value::from(obj.addr())
 }
 
@@ -54,7 +64,7 @@ pub fn host_vec_capacity(heap: &mut Heap, args: &[Value]) -> Value {
 /// `v.reserve(additional) -> ()` — ensure capacity for `len + additional`.
 pub fn host_vec_reserve(heap: &mut Heap, args: &[Value]) -> Value {
     let handle = args.first().copied().unwrap_or(Value::from(0i64));
-    let extra = args.get(1).map(|v| v.as_int()).unwrap_or(0).max(0) as usize;
+    let extra = method(113, 0, args.get(1).map_or(0, |v| v.as_int()), 0).0 as usize;
     if let Some(mut gc) = heap.array_at(handle.bits()) {
         gc.as_mut().reserve(extra);
         heap.account_array(gc.as_mut());
@@ -93,7 +103,7 @@ pub fn host_vec_insert(heap: &mut Heap, args: &[Value]) -> Result<Value, String>
         return Err("Vec::insert on non-array".to_string());
     };
     let len = gc.as_ref().len();
-    if index < 0 || (index as usize) > len {
+    if method(116, len, index, 0).0 < 0 {
         return Err(format!("Vec::insert: index {index} out of bounds (len {len})"));
     }
     gc.as_mut().insert(index as usize, value);
@@ -108,7 +118,7 @@ pub fn host_vec_remove(heap: &mut Heap, args: &[Value]) -> Value {
     match heap.array_at(handle.bits()) {
         Some(mut gc) => {
             let len = gc.as_ref().len();
-            if index < 0 || (index as usize) >= len {
+            if method(117, len, index, 0).0 < 0 {
                 pack_vec_option(heap, None)
             } else {
                 let kind = gc.as_ref().elem_kind();
@@ -125,10 +135,12 @@ pub fn host_vec_remove(heap: &mut Heap, args: &[Value]) -> Value {
 /// take the element out with it; a range past the end is cut to it.
 pub fn host_vec_drain(heap: &mut Heap, args: &[Value]) -> Value {
     let handle = args.first().copied().unwrap_or(Value::from(0i64));
-    let from = args.get(1).map(|v| v.as_int()).unwrap_or(0).max(0) as usize;
-    let to = args.get(2).map(|v| v.as_int()).unwrap_or(0).max(0) as usize;
     if let Some(mut gc) = heap.array_at(handle.bits()) {
-        gc.as_mut().drain_range(from, to);
+        let (n, start) = method(common::VEC_DRAIN_ID, gc.as_ref().len(),
+            args.get(1).map_or(0, |v| v.as_int()), args.get(2).map_or(0, |v| v.as_int()));
+        if n > 0 {
+            gc.as_mut().drain_range(start as usize, (start + n) as usize);
+        }
     }
     Value::from(0i64)
 }
@@ -139,9 +151,9 @@ pub fn host_vec_drain(heap: &mut Heap, args: &[Value]) -> Value {
 /// nothing.
 pub fn host_vec_rotate_in(heap: &mut Heap, args: &[Value]) -> Value {
     let handle = args.first().copied().unwrap_or(Value::from(0i64));
-    let i = args.get(1).map(|v| v.as_int()).unwrap_or(0).max(0) as usize;
     if let Some(mut gc) = heap.array_at(handle.bits()) {
-        gc.as_mut().rotate_last_to(i);
+        let (at, _) = method(common::VEC_ROTATE_IN_ID, gc.as_ref().len(), args.get(1).map_or(0, |v| v.as_int()), 0);
+        if at >= 0 { gc.as_mut().rotate_last_to(at as usize); }
     }
     Value::from(0i64)
 }
@@ -166,12 +178,10 @@ pub fn host_vec_stamp(heap: &mut Heap, args: &[Value]) -> Value {
 fn stamp(heap: &mut Heap, handle: Value, kinds: i64) {
     match heap.find_object_by_addr(handle.bits()) {
         Some(Object::Array(mut gc)) => {
-            if let Ok(kind @ (common::WORD_SCALAR | common::WORD_POINTER)) = u8::try_from(kinds)
-                && gc.as_ref().elem_kind() == common::WORD_UNKNOWN
-            {
+            let current = gc.as_ref().elem_kind();
+            let (stamp, _) = method(common::VEC_STAMP_ID, 0, kinds, current.into());
+            if let Ok(kind) = u8::try_from(stamp) {
                 gc.as_mut().set_elem_kind(kind);
-            } else if kinds == i64::from(common::WORD_F32) {
-                gc.as_mut().set_elem_kind(common::WORD_F32);
             }
         }
         Some(Object::Enum(mut gc)) => {
@@ -211,7 +221,7 @@ pub fn host_vec_from_array(heap: &mut Heap, args: &[Value]) -> Value {
     let handle = args.first().copied().unwrap_or(Value::from(0i64));
     let arr = match heap.array_at(handle.bits()) {
         Some(gc) => gc.as_ref().copy(),
-        _ => ObjArray::new(Vec::new()),
+        _ => ObjArray::with_capacity(0),
     };
     let (obj, _) = heap.alloc(arr, Object::Array);
     Value::from(obj.addr())
@@ -239,7 +249,7 @@ pub fn host_vec_extend_range(heap: &mut Heap, args: &[Value]) -> Value {
     let had = out.as_ref().len();
     // `src` is an array or a string: one header kind says which.
     if let Some(inp) = heap.array_at(src) {
-        if lo > hi || hi > inp.as_ref().len() {
+        if method(common::VEC_EXTEND_RANGE_ID, inp.as_ref().len(), from, to).0 < 0 {
             return Value::from(from);
         }
         if heap.rc_copy_uniform_words(out, inp, lo, hi).is_some() {
@@ -265,7 +275,7 @@ pub fn host_vec_extend_range(heap: &mut Heap, args: &[Value]) -> Value {
 /// fill loop the compiler rewrote).
 pub fn host_vec_fill(heap: &mut Heap, args: &[Value]) -> Value {
     let arg = |i: usize| args.get(i).copied().unwrap_or(Value::from(0i64));
-    let n = usize::try_from(arg(2).as_int()).unwrap_or(0);
+    let n = usize::try_from(method(common::VEC_FILL_ID, 0, arg(2).as_int(), 0).0).unwrap_or(0);
     if let Some(mut out) = heap.array_at(arg(0).bits()) {
         let value = arg(1);
         if heap.rc_fill_words(out, value, n).is_none() {

@@ -808,8 +808,9 @@ from `value_layout` of the invoke's result type: `1` for
 `NicheOption` / `NicheUnitResult` (`Ok` = `0`), `2` for `NicheResult`,
 `3` (pair) for a two-word `Option` / `Result` with a scalar payload
 (`Option<int>`, `Option<float>`, `Result<int, IoError>`), `0` (boxed)
-otherwise and whenever the type is unsure. `Vec::pop` / `remove` of a heap
-element and `gc::get` / `unroot` / `upgrade` pack once. Under the pair
+otherwise and whenever the type is unsure. `Vec::pop` and `remove` build
+their Option directly in MIR. The host calls `gc::get`, `unroot` and
+`upgrade` pack once. Under the pair
 layout a native returns the payload word (`0` for a variant without one)
 and the runtime leaves the tag in `NativeCtx::ret_hi`, which native code
 and the MIR interpreter read into `HostInvoke`'s `dest_hi`; no enum object

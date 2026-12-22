@@ -204,6 +204,10 @@ fn emit_body(
             (symbol, m.declare_func_in_func(id, &mut ctx.func))
         })
         .collect();
+    let mut provider = m.make_signature();
+    provider.params.extend([AbiParam::new(I64); 4]);
+    provider.returns.push(AbiParam::new(I64));
+    let provider = ctx.func.import_signature(provider);
     let mut fb = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb);
     let regs: Vec<_> = f.types.iter().map(|_| b.declare_var(I64)).collect();
@@ -529,6 +533,10 @@ fn emit_body(
                             b.ins().istore8(mem, a[1], a[0], 0);
                             zero
                         }
+                        common::MEM_STORE32_ID => {
+                            b.ins().istore32(mem, a[1], a[0], 0);
+                            zero
+                        }
                         common::MEM_STORE64_ID => {
                             b.ins().store(mem, a[1], a[0], 0);
                             zero
@@ -540,7 +548,21 @@ fn emit_body(
                         common::NUM_WRAPPING_ADD_ID => b.ins().iadd(a[0], a[1]),
                         common::NUM_WRAPPING_SUB_ID => b.ins().isub(a[0], a[1]),
                         common::NUM_WRAPPING_MUL_ID => b.ins().imul(a[0], a[1]),
+                        common::MEM_COPY_ID if name == "vector_edit" => {
+                            b.call_memmove(m.target_config(), a[0], a[1], a[2]);
+                            zero
+                        }
+                        // This private object must link with only a byte provider.
+                        id if name == "vector_edit" => {
+                            assert!(matches!(id, common::MEM_HOST_ALLOC_ID |
+                                common::MEM_HOST_RESIZE_ID | common::MEM_HOST_FREE_ID));
+                            let op = b.ins().iconst(I64, i64::from(id));
+                            let function = b.ins().load(I64, mem, args[0], 0);
+                            let call = b.ins().call_indirect(provider, function, &[op, a[0], a[1], a[2]]);
+                            b.inst_results(call)[0]
+                        }
                         id => {
+                            assert!(!vector_symbol(name), "unexpected vector primitive {id}");
                             let service = *service.get_or_insert_with(|| {
                                 let mut sig = m.make_signature();
                                 sig.params.extend([AbiParam::new(I64); 6]);
@@ -625,8 +647,17 @@ fn emit_body(
     m.define_function(id, &mut ctx).unwrap();
 }
 
-pub fn finish(m: ObjectModule, out: &std::path::Path) {
+pub fn finish(m: ObjectModule, vectors: ObjectModule, system: Option<ObjectModule>, out: &std::path::Path) {
     let path = out.join("coil_bootstrap.o");
     std::fs::write(&path, m.finish().emit().unwrap()).unwrap();
-    cc::Build::new().object(path).compile("coil_bootstrap");
+    let core = out.join("coil_vectors.o");
+    std::fs::write(&core, vectors.finish().emit().unwrap()).unwrap();
+    let mut archive = cc::Build::new();
+    archive.object(path).object(core);
+    if let Some(system) = system {
+        let path = out.join("coil_system_bytes.o");
+        std::fs::write(&path, system.finish().emit().unwrap()).unwrap();
+        archive.object(path);
+    }
+    archive.compile("coil_bootstrap");
 }

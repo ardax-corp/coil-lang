@@ -1518,17 +1518,15 @@ pub fn value_as_bytes(heap: &Heap, v: Value) -> Result<Vec<u8>, IoErrorTag> {
 /// ([`StrData::sliceable`]), so its slices are views.
 pub fn from_bytes(heap: &mut Heap, buf: Value) -> Result<Value, crate::str_bytes::StringErrorTag> {
     use crate::str_bytes::StringErrorTag;
-    let packed = heap.array_at(buf.bits()).and_then(|arr| {
-        let b = arr.as_ref().bytes()?;
-        Some(std::str::from_utf8(b).map(StrData::decode))
-    });
-    let data = match packed {
-        Some(Ok(data)) => data,
-        Some(Err(_)) => return Err(StringErrorTag::InvalidUtf8),
-        None => {
-            let bytes = value_as_bytes(heap, buf).map_err(|_| StringErrorTag::InvalidUtf8)?;
-            StrData::sliceable(String::from_utf8(bytes).map_err(|_| StringErrorTag::InvalidUtf8)?)
-        }
+    let gc = heap.array_at(buf.bits()).ok_or(StringErrorTag::InvalidUtf8)?;
+    let arr = gc.as_ref();
+    let data = if let Some(bytes) = arr.bytes() {
+        StrData::decode(std::str::from_utf8(bytes).map_err(|_| StringErrorTag::InvalidUtf8)?)
+    } else {
+        // Narrow the words into the same storage that an owned decode takes.
+        let mut bytes = crate::memory::rawbuf::with_capacity(arr.len());
+        bytes.extend(arr.iter().map(|v| v.as_int() as u8));
+        StrData::take_utf8(bytes).map_err(|_| StringErrorTag::InvalidUtf8)?
     };
     let (gc, _) = heap.alloc(ObjString::from_data(data), Object::String);
     Ok(Value::from(gc.addr()))
@@ -1566,11 +1564,11 @@ pub fn from_bytes_take(heap: &mut Heap, buf: Value) -> Result<Value, crate::str_
 /// rejects this case).
 pub fn to_bytes(heap: &mut Heap, s: Value) -> Value {
     // One pass over the string's bytes (no intermediate `String` copy).
-    let bytes: Vec<u8> = match heap.str_at(s.bits()) {
-        Some(gc) => gc.as_ref().data.as_bytes().to_vec(),
-        _ => Vec::new(),
-    };
-    let (obj, _) = heap.alloc(ObjArray::from_bytes(bytes), Object::Array);
+    let text = heap.str_at(s.bits());
+    let src = text.as_ref().map_or(&[][..], |gc| gc.as_ref().data.as_bytes());
+    let mut bytes = crate::memory::Vector::with_capacity(src.len());
+    bytes.extend_from_slice(src);
+    let (obj, _) = heap.alloc(ObjArray::from_raw_bytes(bytes), Object::Array);
     Value::from(obj.addr())
 }
 

@@ -17,6 +17,8 @@ pub(crate) mod rawbuf;
 pub use rawbuf::{ByteAllocator, RawBuf};
 mod slab;
 mod strbuf;
+mod vector;
+pub use vector::Vector;
 
 pub use addr_hash::*;
 pub use heap::*;

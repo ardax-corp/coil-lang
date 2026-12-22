@@ -162,7 +162,7 @@ pub fn string_concat(heap: &mut Heap, args: &[Value]) -> Value {
     let tail = string(args[1]).map_or("", |t| unsafe { &*std::ptr::from_ref(t.as_ref().data.as_str()) });
     let joined = match string(args[0]) {
         Some(head) => head.as_ref().concat(tail),
-        None => ObjString::new(tail.to_owned()),
+        None => ObjString::from(tail),
     };
     Value::from(heap.alloc(joined, Object::String).0.addr())
 }

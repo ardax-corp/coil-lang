@@ -564,7 +564,7 @@ pub const WASM_ABI: [u32; WASM_ABI_HEAD + WASM_LAYOUT_LEN] = {
 /// What wasm code reads in place of the runtime's objects, probed from
 /// real objects as native code's offsets are ([`array_slots`],
 /// [`product_slots`]): an array's kind byte and kind, its storage's
-/// discriminant byte and word storage's, that `RawBuf`'s pointer, length and
+/// discriminant byte and word storage's, the vector descriptor's pointer, length and
 /// capacity, its `may_hold_refs` byte; a product's kind byte, an
 /// instance's and an enum's kind, an enum's tag, the storage's
 /// discriminant byte, inline storage's discriminant, length byte and
@@ -607,7 +607,7 @@ pub const WASM_LAYOUT_LEN: usize = 19;
 /// from the runner); the runner checks them against its own probe before
 /// it runs compiled code, and names the probed values when they differ:
 /// a change to an array's or a product's layout updates them.
-pub const WASM32_LAYOUT: [u32; WASM_LAYOUT_LEN] = [0, 6, 8, 0, 12, 20, 16, 38, 0, 2, 3, 8, 16, 0, 17, 24, 1, 20, 24];
+pub const WASM32_LAYOUT: [u32; WASM_LAYOUT_LEN] = [0, 6, 8, 0, 12, 16, 20, 38, 0, 2, 3, 8, 16, 0, 17, 24, 1, 20, 24];
 
 /// [`WASM_ABI`]'s first word: bumped when compiled wasm code and the
 /// runtime stop agreeing on anything it does not list.
@@ -2871,6 +2871,44 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
         return unsafe { bail(ctx) };
     };
     let n = n as usize;
+    // Write literal and lane words straight into the array's owning buffer.
+    // Empty literals may supply a null pointer.
+    if matches!(kind, ALLOC_ARRAY | ALLOC_LANES | ALLOC_WIDE_LANES) {
+        let (k, mask) = match kind {
+            ALLOC_ARRAY => (1, 0),
+            ALLOC_LANES => (2, extra),
+            _ => {
+                let k = (extra & 0xff) as usize;
+                if !(3..=common::PACKED_KIND_WORDS).contains(&k) {
+                    return unsafe { bail(ctx) };
+                }
+                (k, extra >> 8)
+            }
+        };
+        if !n.is_multiple_of(k) {
+            return unsafe { bail(ctx) };
+        }
+        let mut elements = crate::memory::Vector::with_capacity(n);
+        if n != 0 {
+            // SAFETY: the caller supplies n initialized words.
+            let src = unsafe { std::slice::from_raw_parts(words.cast::<common::Value>(), n) };
+            elements.extend_from_slice(src);
+        }
+        let array = if k == 1 {
+            let mut arr = ObjArray::from_raw_values(elements, heap);
+            if extra != 0 {
+                arr.set_elem_kind(extra as u8 & 0x7);
+                // Not allocated yet: the allocation counts the packed size.
+                let _ = arr.take_resize();
+            }
+            arr
+        } else {
+            ObjArray::from_raw_lanes(elements, k, mask)
+        };
+        let addr = heap.alloc(array, Object::Array).0.addr();
+        unsafe { note_alloc(ctx, heap) };
+        return addr;
+    }
     // The words, on the stack when few: an enum or a closure copies them
     // into its own storage, so most allocations need no buffer on the heap.
     let mut buf = [common::Value::default(); 8];
@@ -2891,30 +2929,6 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
         }
     };
     let addr = match kind {
-        ALLOC_ARRAY => {
-            let mut arr = ObjArray::from_values(values.to_vec(), heap);
-            if extra != 0 {
-                arr.set_elem_kind(extra as u8 & 0x7);
-                // Not allocated yet: the allocation counts the packed size.
-                let _ = arr.take_resize();
-            }
-            heap.alloc(arr, Object::Array).0.addr()
-        }
-        ALLOC_LANES => {
-            if !n.is_multiple_of(2) {
-                return unsafe { bail(ctx) };
-            }
-            heap.alloc(ObjArray::from_lanes(values.to_vec(), 2, extra), Object::Array).0.addr()
-        }
-        // A lane array of wide elements: `extra & 0xff` words each, the
-        // lanes whose bits `extra >> 8` sets heap words.
-        ALLOC_WIDE_LANES => {
-            let (k, mask) = ((extra & 0xff) as usize, extra >> 8);
-            if !(3..=common::PACKED_KIND_WORDS).contains(&k) || !n.is_multiple_of(k) {
-                return unsafe { bail(ctx) };
-            }
-            heap.alloc(ObjArray::from_lanes(values.to_vec(), k, mask), Object::Array).0.addr()
-        }
         ALLOC_DROP_ENUM => {
             let Some((&type_id, payload)) = values.split_last() else {
                 return unsafe { bail(ctx) };

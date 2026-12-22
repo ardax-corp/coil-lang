@@ -51,7 +51,7 @@ fn array(heap: &Heap, v: Value) -> Option<Gc<ObjArray>> {
 }
 
 /// The word elements of an unpacked array (an `int` `Vec` never packs).
-fn words(gc: &Gc<ObjArray>) -> Option<&mut crate::RawBuf<Value>> {
+fn words(gc: &Gc<ObjArray>) -> Option<&mut crate::memory::Vector<Value>> {
     gc.as_ref().words()?;
     Some(gc.payload_mut().words_mut())
 }
@@ -200,7 +200,7 @@ fn place(table: &mut [Value], cap: usize, h: i64, s: usize) -> bool {
 
 /// Rebuild `table` over the live slots at the size that keeps `extra` more
 /// entries under half full.
-fn rebuild(table: &mut crate::RawBuf<Value>, hashes: &[Value], live: &[Value], extra: usize) {
+fn rebuild(table: &mut crate::memory::Vector<Value>, hashes: &[Value], live: &[Value], extra: usize) {
     let n = live.iter().filter(|v| v.bits() != 0).count();
     let cap = cap_for(n + extra);
     let extra_words = (cap + 1).saturating_sub(table.len());
@@ -319,21 +319,12 @@ pub fn host_retain(heap: &mut Heap, args: &[Value]) -> Value {
     if arr.len() != live.len() {
         return Value::from(-1i64);
     }
-    let keep = |i: usize| live[i].bits() != 0;
     let n = if let Some(bytes) = arr.bytes_mut() {
-        let mut i = 0;
-        bytes.retain(|_| {
-            i += 1;
-            keep(i - 1)
-        });
+        bytes.retain_live(live);
         bytes.len()
     } else {
         let w = arr.words_mut();
-        let mut i = 0;
-        w.retain(|_| {
-            i += 1;
-            keep(i - 1)
-        });
+        w.retain_live(live);
         w.len()
     };
     Value::from(n as i64)
@@ -357,11 +348,7 @@ pub fn host_compact(heap: &mut Heap, args: &[Value]) -> Value {
     if cells(table).is_none() || hashes.len() != live.len() {
         return Value::from(-1i64);
     }
-    let mut i = 0;
-    hashes.retain(|_| {
-        i += 1;
-        live[i - 1].bits() != 0
-    });
+    hashes.retain_live(live);
     live.clear();
     live.resize(hashes.len(), Value::from(1i64));
     rebuild(table, hashes, live, 0);

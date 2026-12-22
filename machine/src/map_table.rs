@@ -124,7 +124,7 @@ fn array(heap: &Heap, v: Value) -> Option<Gc<ObjArray>> {
 }
 
 /// The words of a well-formed table, for writing, and its cell count.
-fn table_mut(gc: &Gc<ObjArray>) -> Option<(&mut crate::RawBuf<Value>, usize)> {
+fn table_mut(gc: &Gc<ObjArray>) -> Option<(&mut crate::memory::Vector<Value>, usize)> {
     let cap = table_cap(gc.as_ref().words()?)?;
     Some((gc.payload_mut().words_mut(), cap))
 }
@@ -132,9 +132,9 @@ fn table_mut(gc: &Gc<ObjArray>) -> Option<(&mut crate::RawBuf<Value>, usize)> {
 /// A fresh table with `cap` cells and room for `room` slots before its
 /// storage grows, seeded with `seed`. A recycled small buffer may still
 /// contain old bytes. Initialize only the header and cells, leaving the slot room spare.
-fn fresh(cap: usize, room: usize, seed: u64) -> crate::RawBuf<Value> {
+fn fresh(cap: usize, room: usize, seed: u64) -> crate::memory::Vector<Value> {
     let len = HEADER + cap;
-    let mut ix = crate::memory::rawbuf::with_capacity(len + room);
+    let mut ix = crate::memory::Vector::with_capacity(len + room);
     ix.resize(len, Value::from(0u64));
     ix[0] = Value::from((cap - 1) as i64);
     ix[SEED] = Value::from(seed as i64);
@@ -211,7 +211,7 @@ pub fn host_map_find(heap: &mut Heap, args: &[Value]) -> Value {
 /// Rebuild the cells of `ix` at `cap` cells over the live slots. With
 /// `renumber`, the removed slots are dropped and the live ones numbered
 /// from `0` in order; otherwise every slot keeps its number.
-fn rebuild(ix: &mut crate::RawBuf<Value>, old_cap: usize, cap: usize, renumber: bool) {
+fn rebuild(ix: &mut crate::memory::Vector<Value>, old_cap: usize, cap: usize, renumber: bool) {
     let tail = HEADER + old_cap;
     let slots = ix.len() - tail;
     // Room for the slots the new cells take before they grow again.
@@ -251,7 +251,7 @@ fn rebuild(ix: &mut crate::RawBuf<Value>, old_cap: usize, cap: usize, renumber: 
 /// Register a new slot with hash `h` (the caller has checked its key is
 /// absent): grow when the cells would pass half full, take the first empty
 /// or tombstone cell of its probe sequence. Returns the slot.
-fn add(ix: &mut crate::RawBuf<Value>, cap: usize, h: i64) -> i64 {
+fn add(ix: &mut crate::memory::Vector<Value>, cap: usize, h: i64) -> i64 {
     let used = ix[1].as_int().max(0) as usize;
     let cap = if (used + 1) << LOAD_SHIFT > cap {
         let live = ix[2].as_int().max(0) as usize;
