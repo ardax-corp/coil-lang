@@ -4,7 +4,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos", all(windows, target_env = "gnu")))]
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn run_with(name: &str, source: &str) -> Output {
     let dir = std::env::temp_dir().join(format!("coil_runtime_src_{name}_{}", std::process::id()));
@@ -49,9 +49,41 @@ fn run_flags(name: &str, file: &Path, flags: &[&str], start: impl Fn(&Path) -> C
     }
     let out = cmd.output().expect("spawn coil package");
     assert!(out.status.success(), "package {name}: {}", String::from_utf8_lossy(&out.stderr));
-    let run = start(&exe(&dir, "app")).current_dir(&dir).output().expect("run the packaged program");
+    let run = output_in_time(name, start(&exe(&dir, "app")).current_dir(&dir));
     let _ = std::fs::remove_dir_all(&dir);
     run
+}
+
+/// [`Command::output`] of a program that has to end: one that hangs fails
+/// with its name, what it printed and, on a Mac, where its threads are.
+fn output_in_time(name: &str, cmd: &mut Command) -> Output {
+    use std::io::Read;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("run the packaged program");
+    fn reader(mut from: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = from.read_to_end(&mut all);
+            all
+        })
+    }
+    let (out, err) = (reader(child.stdout.take().unwrap()), reader(child.stderr.take().unwrap()));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(240);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for the program") {
+            break status;
+        }
+        if std::time::Instant::now() > end {
+            let threads = match cfg!(target_os = "macos") {
+                true => Command::new("sample").args([&child.id().to_string(), "1", "-mayDie"]).output().map(|o| stdout(&o)).unwrap_or_default(),
+                false => String::new(),
+            };
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{name} hangs: {}{}{threads}", String::from_utf8_lossy(&out.join().unwrap()), String::from_utf8_lossy(&err.join().unwrap()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    Output { status, stdout: out.join().unwrap(), stderr: err.join().unwrap() }
 }
 
 /// MinGW has no `cc`.
@@ -219,7 +251,9 @@ fn a_terminal_goes_raw_and_back() {
     let (app, stty) = out.split_once("done\n").unwrap_or_else(|| panic!("{out:?}"));
     // macOS' `script` shows the end of its own input.
     assert_eq!(app.trim_start_matches("^D\u{8}\u{8}").replace('\r', ""), "true false\nOk(()) true\nOk(()) false\nOk(())\n");
-    assert!(stty.contains(" icanon") && !stty.contains("-icanon") && !stty.contains("-echo "), "{stty}");
+    // One line of them, or one each where the terminal has no size.
+    let modes: Vec<&str> = stty.split_whitespace().collect();
+    assert!(modes.contains(&"icanon") && !modes.contains(&"-icanon") && !modes.contains(&"-echo"), "{stty}");
 }
 
 /// Module values folded at compile time come back from the constant pool.
