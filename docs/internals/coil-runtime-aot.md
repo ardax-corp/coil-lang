@@ -105,6 +105,28 @@ object was off each resource it held, and runs their `drop`s once the other
 threads go on. A thread that cannot be stopped in 2 ms puts the collection
 off to a later safepoint; `gc::collect()` keeps trying.
 
+Strings share buffers as in `machine::memory::strbuf`: an append at the end of
+a buffer's taken bytes claims the next ones (`concat`), a slice is a view
+(`string_part`), and a small view that would keep a large buffer alive is
+copied where it is stored (`string_keep`).
+
+Under `--memory none` nothing is counted, freed or collected: the count
+operations are left out of the runtime (`KEEPS_ALL`), a write to a shared
+value always copies it, and native code's own frees stay off
+(`LAYOUT_HEAP_FREE_GATE`). A scope's end still runs the `drop`s its value
+owes, by the ordinary runtime's rule (`early_drops`): all of them, or none
+when one may keep a part of what it drops. `gc::collect()` does nothing there
+and under `--memory arena` (`NO_COLLECT`).
+
+Under both (`JOB_HEAPS`) a thread's job allocates in chunks of its own, which
+go back to the pool with all that is in them when the job ends
+(`job_heap_new`, `job_heap_end`): its result is copied out first, and what it
+sends or a cell keeps is copied out of its heap as it crosses (`x_cross`). A
+job that opened a library or left something running keeps its chunks. The
+jobs of a `task::scope` or of auto-par, whose caller waits, lend their values
+by pointer (`x_lend`). A strategy with slot hooks of its own has one heap for
+all threads.
+
 A signal's C handler (`sig_note`) only writes its number to a pipe; a
 thread of the runtime reads it and runs the program's handlers. When one
 asks for a stop, that thread sets every context's stack limit to -1, so
@@ -156,7 +178,7 @@ A `#[memory_strategy(..)]` class may bring hooks of its own
 (`define_strategy_entries`), as it does for the ordinary runtime, and
 `rt.coil` calls it where a `HOOK_*` constant is `true`. All are `false` in
 the source. For a program with hooks the runtime is compiled with theirs on
-(`compiler::macros::set_rt_hooks`), as a cache entry of its own, so any other
+(`compiler::macros::set_rt_strategy`), as a cache entry of its own, so any other
 program pays nothing.
 
 | Hooks | Called for |
@@ -184,10 +206,9 @@ memory natives (`st_service`).
 - The cycle collector stops only what does not run: it waits while another
   thread runs Coil code, and garbage that owes a `drop` stays until no job
   is in flight.
-- Under `--memory none` and `arena` a thread's objects last until the
-  program ends, as the threads share one heap; the ordinary runtime gives a
-  job's heap back when the job ends. Under `gc` a `join` collects once the
-  threads that ended allocated 512 KiB (and half of what lives).
+- Under `--memory gc` the threads share one heap, so a job's garbage goes at
+  a collection: a `join` collects once the threads that ended allocated
+  512 KiB (and half of what lives).
 - A backtrace shows auto-par's worker frames site by site, where the
   ordinary runtime merges them.
 - AArch64 Linux has run under qemu only. On Windows only the MinGW target is
@@ -205,7 +226,8 @@ memory natives (`st_service`).
   environment of each run on `// @run` lines.
 - `harness coil-runtime` (opt-in CI, [test-runner.md](test-runner.md)): that
   script over `tests/` and `examples/`.
-  With `--memory gc` after its `--` it compares them under that strategy.
+  With `--memory gc` (or `none`, `arena`) after its `--` it compares them
+  under that strategy.
 - `scripts/coil_runtime_spool.py`: the whole of Spool, built and used on both.
 - The `Coil runtime` workflow runs the first two and Spool on Linux, Windows
   and both kinds of Mac, for #3488 only.
