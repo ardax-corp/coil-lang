@@ -943,6 +943,8 @@ pub const RUNTIME_CODE_BODIES: &[&str] = &[
     // runtime's own stack, the end of a thread that used the API, a thread
     // of the host's and the body it runs.
     "coil_rt::em_body", "coil_rt::em_leave", "coil_rt::em_thread",
+    // What the strategy's hooks call for their memory natives.
+    "coil_rt::st_service",
 ];
 
 /// Whether `name` is a body of the embedded `coil_rt` module: native code

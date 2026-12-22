@@ -317,6 +317,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         let mut module = cranelift_object::ObjectModule::new(builder);
         // A library on the runtime written in Coil: its host has the `main`.
         plan.embed = entry.coil_runtime && !entry.main;
+        plan.byte_hooks = entry.coil_runtime && entry.byte_hooks;
         if entry.coil_runtime && !entry.exports.is_empty() {
             // The runtime defines it as a body ([`define_runtime`]).
             declare_export_call(&mut module)?;
@@ -575,6 +576,9 @@ pub struct AotEntryPoints {
     /// itself and calls the program's start, and no runtime table is
     /// written.
     pub coil_runtime: bool,
+    /// The strategy has byte hooks of its own: they give the runtime
+    /// written in Coil its blocks.
+    pub byte_hooks: bool,
     /// The strategy's settings, which the runtime written in Coil keeps in
     /// its state.
     pub memory_options: common::MemoryOptions,
@@ -1812,7 +1816,7 @@ fn jit_once(
     };
     let mut export_ids = Vec::new();
     if !exports.is_empty() {
-        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, memory_options: Default::default(), report_debug: None, strings: Vec::new(), constants: Vec::new(), structs: Vec::new() };
+        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, byte_hooks: false, memory_options: Default::default(), report_debug: None, strings: Vec::new(), constants: Vec::new(), structs: Vec::new() };
         define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
@@ -1900,6 +1904,9 @@ struct Plan {
     /// A library on the runtime written in Coil: its host calls the
     /// embedding API ([`common::RUNTIME_EMBED_ENTRIES`]).
     embed: bool,
+    /// The runtime written in Coil takes its blocks from the strategy's byte
+    /// hooks ([`AotEntryPoints::byte_hooks`]).
+    byte_hooks: bool,
     wait_records: bool,
     active_records: bool,
     /// Indices into `bodies` that compile.
@@ -3019,7 +3026,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { embed: false, wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, region_alloc }
+    Plan { embed: false, byte_hooks: false, wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -6080,12 +6087,12 @@ fn rt_c_word(tag: u32, what: &str) -> Result<bool, String> {
 
 /// The body that body `of` of the runtime written in Coil calls for the C
 /// allocator's `symbol` in a program that traces
-/// ([`common::RUNTIME_TRACE_ALLOC`]) or a library
-/// ([`common::RUNTIME_EMBED_ALLOC`]).
+/// ([`common::RUNTIME_TRACE_ALLOC`]), or in a library or one whose strategy
+/// has byte hooks ([`common::RUNTIME_EMBED_ALLOC`]).
 fn own_alloc(plan: &Plan, of: &str, symbol: &str) -> Option<&'static str> {
     // `mem::host`'s blocks are the program's.
     let own = ["coil_rt::clib_", "coil_rt::host_alloc_"].iter().any(|p| of.starts_with(p)) || common::RUNTIME_EMBED_ALLOC.iter().any(|(_, body)| *body == of);
-    let table = match (plan.born_traced, plan.embed) {
+    let table = match (plan.born_traced, plan.embed || plan.byte_hooks) {
         _ if own => return None,
         (true, _) => common::RUNTIME_TRACE_ALLOC,
         (false, true) => common::RUNTIME_EMBED_ALLOC,

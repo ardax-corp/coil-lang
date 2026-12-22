@@ -48,6 +48,20 @@ extern "c" {
     fn coil_rt_code_em_body() -> int;
     fn coil_rt_code_em_leave() -> int;
     fn coil_rt_code_em_thread() -> int;
+    fn coil_rt_code_st_service() -> int;
+    // The strategy's own hooks (`HOOK_*`), defined by the backend from the
+    // program's bodies (`define_strategy_entries`).
+    fn coil_strategy_alloc(int ctx, int class, int slot) -> int;
+    fn coil_strategy_take_young(int ctx, int cursor, int slot) -> int;
+    fn coil_strategy_free_young(int ctx, int head, int at) -> int;
+    fn coil_strategy_alloc_bytes(int services, int size, int align) -> int;
+    fn coil_strategy_realloc_bytes(int services, int at, int sizes) -> int;
+    fn coil_strategy_free_bytes(int services, int at, int size) -> int;
+    fn coil_strategy_stack(int service, int size, int none) -> int;
+    fn coil_strategy_free_stack(int service, int at, int size) -> int;
+    fn coil_strategy_cycle_keep(int none, int owners, int incoming) -> int;
+    fn coil_strategy_cycle_walk(int none, int command, int reply) -> int;
+    fn coil_strategy_cycle_cursor(int none, int frame, int op) -> int;
     // The program's table of `extern fn`s, and its texts (`MSG_*`).
     fn coil_rt_exports() -> int;
     fn coil_rt_messages() -> int;
@@ -91,6 +105,23 @@ const MODE_LINK = 40960;
 
 // The guard at the low end of a stack.
 const GEN_GUARD = 65536;
+
+// Which hooks the program's memory strategy replaces. The runtime a program
+// with some takes is compiled with those `true`
+// (`compiler::macros::RT_HOOKS`).
+const HOOK_ALLOC = false;
+
+const HOOK_TAKE = false;
+
+const HOOK_GIVE = false;
+
+const HOOK_BYTES = false;
+
+const HOOK_STACK = false;
+
+const HOOK_KEEP = false;
+
+const HOOK_WALK = false;
 
 // ---------------------------------------------------------------------
 // The target system. What POSIX has comes first, then what the systems'
@@ -895,6 +926,15 @@ comptime if target::os() == "macos" {
         store64(wrapping_sub(top, 16), s);
         store64(wrapping_sub(top, 8), limit);
         return s;
+    }
+
+    // The same words on a stack of the strategy's, whose memory is all
+    // there but for its guard page.
+    #[no_alloc]
+    fn stack_ready(int s, int n) {
+        let top = wrapping_add(s, n);
+        store64(wrapping_sub(top, 16), s);
+        store64(wrapping_sub(top, 8), wrapping_add(s, 4096));
     }
 
     // The lowest address and the size of this thread's stack go to `at`.
@@ -2551,6 +2591,10 @@ comptime if target::os() != "windows" {
         return region_new(n);
     }
 
+    // A stack of the strategy's is ready as it is.
+    #[no_alloc]
+    fn stack_ready(int s, int n) {}
+
     // A stack of `n` bytes with its guard at the low end, or 0.
     #[no_alloc]
     fn stack_new(int n) -> int {
@@ -3097,6 +3141,10 @@ const G_STACKS = 1048;
 const G_NSTACKS = 1056;
 
 const G_STACKS_CAP = 1064;
+
+// What the strategy's byte hooks take as their context: the function that
+// runs their memory natives (`st_service`), and a word they do not use.
+const G_SERVICES = 1072;
 
 const GI_RESTORE = 1;
 
@@ -3867,13 +3915,27 @@ fn slot(int ctx, int class) -> int {
     );
     let size = load32(wrapping_add(rt, wrapping_add(RT_CLASSES, wrapping_mul(class, 4))));
     let _ = made(ctx, size);
+    if HOOK_ALLOC {
+        let own = coil_strategy_alloc(ctx, class, size);
+        if own != 0 {
+            return own;
+        }
+    }
+    if HOOK_TAKE {
+        let own = coil_strategy_take_young(0, cursor, size);
+        if own != 0 {
+            return own;
+        }
+    }
     let at = load64(wrapping_add(cursor, LAYOUT_BUMP_NEXT));
-    if at != 0 && wrapping_add(at, size) <= load64(wrapping_add(cursor, LAYOUT_BUMP_END)) {
+    if !HOOK_TAKE &&
+       at != 0 &&
+       wrapping_add(at, size) <= load64(wrapping_add(cursor, LAYOUT_BUMP_END)) {
         store64(wrapping_add(cursor, LAYOUT_BUMP_NEXT), wrapping_add(at, size));
         return at;
     }
     let free = load64(wrapping_add(cursor, LAYOUT_BUMP_FREE));
-    if free != 0 {
+    if free != 0 && !HOOK_TAKE {
         store64(
             wrapping_add(cursor, LAYOUT_BUMP_FREE),
             load64(wrapping_add(free, LAYOUT_BUMP_FREE_LINK)),
@@ -3883,9 +3945,15 @@ fn slot(int ctx, int class) -> int {
     // Slots other threads freed, once there are any.
     let from = home(rt);
     let p = load64(wrapping_add(from, RT_POOL));
-    if p != 0 {
+    if p != 0 && (!HOOK_TAKE || free == 0) {
         free = slots_take(p, class);
-        if free != 0 {
+        if free != 0 && HOOK_TAKE {
+            store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), free);
+            free = coil_strategy_take_young(0, cursor, size);
+            if free != 0 {
+                return free;
+            }
+        } else if free != 0 {
             store64(
                 wrapping_add(cursor, LAYOUT_BUMP_FREE),
                 load64(wrapping_add(free, LAYOUT_BUMP_FREE_LINK)),
@@ -3910,8 +3978,15 @@ fn slot(int ctx, int class) -> int {
         wrapping_add(load64(wrapping_add(rt, RT_SIDE)), wrapping_mul(index, 8)),
         size | (class << 16) | mixed | (m << 32),
     );
-    store64(wrapping_add(cursor, LAYOUT_BUMP_NEXT), wrapping_add(chunk, size));
     store64(wrapping_add(cursor, LAYOUT_BUMP_END), wrapping_add(chunk, wrapping_mul(count, size)));
+    if HOOK_TAKE {
+        store64(wrapping_add(cursor, LAYOUT_BUMP_NEXT), chunk);
+        let own = coil_strategy_take_young(0, cursor, size);
+        if own != 0 {
+            return own;
+        }
+    }
+    store64(wrapping_add(cursor, LAYOUT_BUMP_NEXT), wrapping_add(chunk, size));
     return chunk;
 }
 
@@ -3961,6 +4036,10 @@ fn free_slot(int ctx, int o) {
         wrapping_mul(class, LAYOUT_BUMP_BYTES),
     );
     store64(o, 0);
+    if HOOK_GIVE {
+        let _ = coil_strategy_free_young(0, wrapping_add(cursor, LAYOUT_BUMP_FREE), o);
+        return;
+    }
     store64(wrapping_add(o, LAYOUT_BUMP_FREE_LINK), load64(wrapping_add(cursor, LAYOUT_BUMP_FREE)));
     store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), o);
 }
@@ -17303,6 +17382,137 @@ fn cy_expand(int ctx, int w, int from, int steps) -> int {
     return 0;
 }
 
+// Whether the strategy keeps `o`, which has `left` owners outside the walk
+// (`cycle_keep(owners, incoming)`).
+#[no_alloc]
+fn cy_kept(int o, int left) -> bool {
+    let owners = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+    return coil_strategy_cycle_keep(0, owners, wrapping_sub(owners, left)) != 0;
+}
+
+// The commands of the strategy's `cycle_walk` its cursor does not answer
+// alone: a walk that starts with `CW_ROOTS` decides what lives.
+const CW_ROOTS = 5;
+
+// What a graph's row holds for the cursor (`mem::slab::cycle_cursor`): its
+// first edge, the end of them and whether it lives.
+const CR_FIRST = 8;
+
+const CR_END = 16;
+
+const CR_LIVE = 24;
+
+// Let the strategy walk the graph on list `w`, whose seeds are known: it
+// sees its last command and the cursor's answer, never an address. What it
+// marks lives; a walk that breaks the rules keeps everything.
+#[no_alloc]
+fn cy_policy(int ctx, int w) -> int {
+    let command = coil_strategy_cycle_walk(0, 0, 0);
+    let n = load64(wrapping_add(w, 8));
+    if command == 0 || n == 0 {
+        return 0;
+    }
+    let decides = command == CW_ROOTS;
+    let xcount = wrapping_add(state(ctx), RT_XCOUNT);
+    let counts = load64(wrapping_add(w, CY_COUNTS));
+    // The rows, the depth labels, the walk's stack and the cursor's frame.
+    let rows = calloc(wrapping_add(wrapping_mul(n, 7), 8), 8);
+    let edges = calloc(1, 24);
+    if rows == 0 || edges == 0 {
+        out_of_memory();
+    }
+    let labels = wrapping_add(rows, wrapping_mul(n, 32));
+    let frame = wrapping_add(rows, wrapping_mul(n, 56));
+    let i = 0;
+    while i < n {
+        let o = load64(wrapping_add(load64(w), wrapping_mul(i, 8)));
+        let row = wrapping_add(rows, wrapping_mul(i, 32));
+        store64(wrapping_add(row, CR_FIRST), load64(wrapping_add(edges, 8)));
+        if load64(wrapping_add(counts, wrapping_mul(i, 8))) == CY_LIVES {
+            store64(wrapping_add(row, CR_LIVE), 1);
+        }
+        let at = cy_words(ctx, o);
+        let words = load64(xcount);
+        let j = 0;
+        while j < words {
+            let c = cy_child(ctx, o, at, j);
+            if c != 0 {
+                // One past the depth limit is on no list; its owner lives.
+                let place = load32(cy_cell(ctx, w, c));
+                if place != 0 {
+                    list_push(edges, wrapping_sub(place, 1));
+                }
+            }
+            j = wrapping_add(j, 1);
+        }
+        store64(wrapping_add(row, CR_END), load64(wrapping_add(edges, 8)));
+        i = wrapping_add(i, 1);
+    }
+    store64(frame, rows);
+    store64(wrapping_add(frame, 8), load64(edges));
+    store64(wrapping_add(frame, 16), wrapping_add(labels, wrapping_mul(n, 8)));
+    store64(wrapping_add(frame, 24), labels);
+    store64(wrapping_add(frame, 32), n);
+    store64(wrapping_add(frame, 56), n);
+    // A whole walk takes no more steps than this.
+    let budget = wrapping_add(
+        wrapping_add(wrapping_mul(n, 4), wrapping_mul(load64(wrapping_add(edges, 8)), 2)),
+        1,
+    );
+    let sound = false;
+    while budget > 0 {
+        budget = wrapping_sub(budget, 1);
+        if command & 7 == CW_ROOTS && !decides {
+            break;
+        }
+        let reply = coil_strategy_cycle_cursor(0, frame, command & 7);
+        if reply == -3 {
+            break;
+        }
+        command = coil_strategy_cycle_walk(0, command, reply);
+        if command == 0 {
+            sound = true;
+            break;
+        }
+    }
+    // What it decided must hold every seed and all those own.
+    i = 0;
+    while sound && decides && i < n {
+        let row = wrapping_add(rows, wrapping_mul(i, 32));
+        let label = load64(wrapping_add(labels, wrapping_mul(i, 8)));
+        if label == 0 {
+            sound = load64(wrapping_add(row, CR_LIVE)) == 0;
+        } else if label != -1 {
+            sound = false;
+        } else {
+            let j = load64(wrapping_add(row, CR_FIRST));
+            while j < load64(wrapping_add(row, CR_END)) {
+                let c = load64(wrapping_add(load64(edges), wrapping_mul(j, 8)));
+                if load64(wrapping_add(labels, wrapping_mul(c, 8))) != -1 {
+                    sound = false;
+                }
+                j = wrapping_add(j, 1);
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    i = 0;
+    while i < n {
+        let lives = load64(wrapping_add(wrapping_add(rows, wrapping_mul(i, 32)), CR_LIVE)) != 0;
+        if decides {
+            lives = load64(wrapping_add(labels, wrapping_mul(i, 8))) != 0;
+        }
+        if lives || !sound {
+            let _ = cy_live(w, i);
+        }
+        i = wrapping_add(i, 1);
+    }
+    free(load64(edges));
+    free(edges);
+    free(rows);
+    return 0;
+}
+
 // Walk the heap: a block whose list holds the garbage, by address. With
 // `shared` 1 a job runs elsewhere (`cy_keep_drops`).
 #[no_alloc]
@@ -17356,7 +17566,7 @@ fn cy_walk(int ctx, int shared) -> int {
     while i < total {
         let o = load64(wrapping_add(load64(w), wrapping_mul(i, 8)));
         let left = load64(wrapping_add(load64(wrapping_add(w, CY_COUNTS)), wrapping_mul(i, 8)));
-        if left != 0 || !cy_goes(o) {
+        if left != 0 || !cy_goes(o) || (HOOK_KEEP && cy_kept(o, left)) {
             store64(wrapping_add(load64(wrapping_add(w, CY_COUNTS)), wrapping_mul(i, 8)), 0);
             let _ = cy_live(w, i);
         }
@@ -17372,6 +17582,9 @@ fn cy_walk(int ctx, int shared) -> int {
             let _ = cy_live(w, wrapping_sub(load32(cy_cell(ctx, w, o)), 1));
         }
         i = wrapping_add(i, 1);
+    }
+    if HOOK_WALK {
+        let _ = cy_policy(ctx, w);
     }
     let work = wrapping_add(w, CY_WORK);
     while load64(wrapping_add(work, 8)) > 0 {
@@ -17765,7 +17978,16 @@ fn stack_place(int at) -> int {
 // A stack of `n` bytes (`stack_new`), which the collector knows.
 #[no_alloc]
 fn stack_make(int n) -> int {
-    let s = stack_new(n);
+    let s = 0;
+    if HOOK_STACK {
+        // The hook adds the page of its guard to the bytes asked for.
+        s = coil_strategy_stack(coil_rt_code_st_service(), wrapping_sub(n, sysconf(SC_PAGE)), 0);
+        if s != 0 {
+            stack_ready(s, n);
+        }
+    } else {
+        s = stack_new(n);
+    }
     if s == 0 || !traces() {
         return s;
     }
@@ -17811,6 +18033,14 @@ fn stack_drop(int s, int n) -> int {
             store64(wrapping_add(g, G_NSTACKS), count);
         }
         let _ = gc_lock(0);
+    }
+    if HOOK_STACK {
+        let _ = coil_strategy_free_stack(
+            coil_rt_code_st_service(),
+            s,
+            wrapping_sub(n, sysconf(SC_PAGE)),
+        );
+        return 0;
     }
     let _ = munmap(s, n);
     return 0;
@@ -18380,6 +18610,25 @@ fn host_mem(int ctx, int id, int how, int args, int n) -> int {
     if id == 290 {
         return region_slot(ctx, a0);
     }
+    return os_call(id, a0, a1, a2);
+}
+
+// A memory native a hook of the strategy calls: the hooks that take it know
+// no context, only this function.
+#[no_alloc]
+fn st_service(int id, int a0, int a1, int a2) -> int {
+    if id == 280 {
+        if a2 > 0 {
+            memmove(a0, a1, a2);
+        }
+        return 0;
+    }
+    return os_call(id, a0, a1, a2);
+}
+
+// Native `id` of `mem::os` and `mem::host`.
+#[no_alloc]
+fn os_call(int id, int a0, int a1, int a2) -> int {
     // `mem::os`: `map(len)`, `unmap(at, len)`, `release(at, len)`,
     // `protect(at, len, access)`, `page_size()`.
     let page = sysconf(SC_PAGE);
@@ -23134,6 +23383,20 @@ fn clib_free(int p) -> int {
     return 0;
 }
 
+// The strategy's own byte hooks (`HOOK_BYTES`): the runtime's blocks are
+// theirs, each with its size ahead of it, and the size it is to have while
+// it is resized.
+const HB_AHEAD = 16;
+
+#[no_alloc]
+fn hb_services() -> int {
+    let at = wrapping_add(coil_rt_global(), G_SERVICES);
+    if load64(at) == 0 {
+        store64(at, coil_rt_code_st_service());
+    }
+    return at;
+}
+
 // The host's byte allocator, or (0) none: then the C library gives the
 // bytes, and it is too late for one (`em_set_buffer_allocator`). A block of
 // the host's starts with its size, which it wants back.
@@ -23150,6 +23413,15 @@ fn em_allocator(int g) -> int {
 #[inline(never)]
 fn em_malloc(int n) -> int {
     let g = coil_rt_global();
+    if HOOK_BYTES {
+        let size = wrapping_add(n, HB_AHEAD);
+        let p = coil_strategy_alloc_bytes(hb_services(), size, 16);
+        if p == 0 {
+            return 0;
+        }
+        store64(p, size);
+        return wrapping_add(p, HB_AHEAD);
+    }
     let f = em_allocator(g);
     if f == 0 {
         return malloc(n);
@@ -23166,7 +23438,7 @@ fn em_malloc(int n) -> int {
 #[no_alloc]
 #[inline(never)]
 fn em_calloc(int n, int size) -> int {
-    if em_allocator(coil_rt_global()) == 0 {
+    if !HOOK_BYTES && em_allocator(coil_rt_global()) == 0 {
         return calloc(n, size);
     }
     let p = em_malloc(wrapping_mul(n, size));
@@ -23180,6 +23452,20 @@ fn em_calloc(int n, int size) -> int {
 #[inline(never)]
 fn em_realloc(int p, int n) -> int {
     let g = coil_rt_global();
+    if HOOK_BYTES {
+        if p == 0 {
+            return em_malloc(n);
+        }
+        let from = wrapping_sub(p, HB_AHEAD);
+        let size = wrapping_add(n, HB_AHEAD);
+        store64(wrapping_add(from, 8), size);
+        let q = coil_strategy_realloc_bytes(hb_services(), from, from);
+        if q == 0 {
+            return 0;
+        }
+        store64(q, size);
+        return wrapping_add(q, HB_AHEAD);
+    }
     if em_allocator(g) == 0 {
         return realloc(p, n);
     }
@@ -23201,6 +23487,13 @@ fn em_realloc(int p, int n) -> int {
 #[inline(never)]
 fn em_free(int p) -> int {
     let g = coil_rt_global();
+    if HOOK_BYTES {
+        if p != 0 {
+            let from = wrapping_sub(p, HB_AHEAD);
+            let _ = coil_strategy_free_bytes(hb_services(), from, load64(from));
+        }
+        return 0;
+    }
     if em_allocator(g) == 0 {
         free(p);
         return 0;
