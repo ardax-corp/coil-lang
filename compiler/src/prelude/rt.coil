@@ -89,6 +89,24 @@ extern "c" {
     fn pthread_attr_setstacksize(int attr, int n) -> int;
     fn waitpid(int pid, int status, int flags) -> int;
     fn waitid(int which, int id, int info, int flags) -> int;
+    fn socket(int family, int kind, int protocol) -> int;
+    fn connect(int fd, int a, int n) -> int;
+    fn bind(int fd, int a, int n) -> int;
+    fn listen(int fd, int backlog) -> int;
+    fn accept(int fd, int a, int n) -> int;
+    #[symbol("shutdown")]
+    fn socket_shutdown(int fd, int how) -> int;
+    fn send(int fd, int p, int n, int flags) -> int;
+    fn sendto(int fd, int p, int n, int flags, int a, int len) -> int;
+    fn recvfrom(int fd, int p, int n, int flags, int a, int len) -> int;
+    fn setsockopt(int fd, int level, int name, int p, int n) -> int;
+    fn getsockopt(int fd, int level, int name, int p, int n) -> int;
+    fn getsockname(int fd, int a, int n) -> int;
+    fn getpeername(int fd, int a, int n) -> int;
+    fn getaddrinfo(int name, int service, int hints, int out) -> int;
+    fn freeaddrinfo(int list);
+    fn inet_pton(int family, int text, int to) -> int;
+    fn inet_ntop(int family, int a, int to, int n) -> int;
     fn posix_spawn(int pid, int path, int actions, int attr, int argv, int envp) -> int;
     fn posix_spawn_file_actions_init(int a) -> int;
     fn posix_spawn_file_actions_destroy(int a) -> int;
@@ -113,6 +131,7 @@ extern "c" {
     fn coil_rt_code_tty_exit() -> int;
     fn coil_rt_code_tied_exit() -> int;
     fn coil_rt_code_reap_main() -> int;
+    fn coil_rt_code_lookup_main() -> int;
     // Compiled in place by the backend: float math on words, and the
     // integer operations a body may not spell because they could trap
     // (the caller rules the trap out).
@@ -617,6 +636,16 @@ const MAX_INDEXED_PC = 16777216;
 const KIND_STREAM = 13;
 
 const STREAM_FD = 8;
+
+// What the descriptor is: 0 a file, a pipe or a terminal, else a socket's
+// kind (`SOCK_*`).
+const STREAM_KIND = 16;
+
+const SOCK_TCP = 1;
+
+const SOCK_LISTENER = 2;
+
+const SOCK_UDP = 3;
 
 // The descriptor of a stream a thread was handed in a static: another
 // thread's file or socket, whose use panics.
@@ -4745,7 +4774,7 @@ fn io_error_tag(int e) -> int {
     if e == 1 || e == 13 {
         return 2;
     }
-    if e == 9 || e == 32 {
+    if e == 9 {
         return 3;
     }
     if e == 22 {
@@ -4789,8 +4818,9 @@ fn stream(int ctx, int cell, int fd) -> int {
         store64(at, 1);
         set_nonblocking(ctx, fd);
     }
-    let o = new_object(ctx, generic_class(ctx, 16), KIND_STREAM);
+    let o = new_object(ctx, generic_class(ctx, 24), KIND_STREAM);
     store64(wrapping_add(o, STREAM_FD), fd);
+    store64(wrapping_add(o, STREAM_KIND), 0);
     return o;
 }
 
@@ -4798,10 +4828,17 @@ fn stream(int ctx, int cell, int fd) -> int {
 // 0 when `a` is not an array of bytes or `offset` is past its end.
 #[no_alloc]
 fn bytes_from(int a, int offset, int out) -> int {
-    if a == 0 ||
-       load8(a) != KIND_ARRAY ||
-       load8(wrapping_add(a, LAYOUT_ARRAY_DATA_AT)) != LAYOUT_ARRAY_BYTES_TAG {
+    if a == 0 || load8(a) != KIND_ARRAY {
         return 0;
+    }
+    if load8(wrapping_add(a, LAYOUT_ARRAY_DATA_AT)) != LAYOUT_ARRAY_BYTES_TAG {
+        // An empty one may not hold bytes yet.
+        if lanes_k(a) != 0 || len(a) != 0 || offset != 0 {
+            return 0;
+        }
+        store64(out, 0);
+        store64(wrapping_add(out, 8), 0);
+        return 1;
     }
     let n = load64(wrapping_add(a, LAYOUT_ARRAY_BYTES_LEN_AT));
     if offset < 0 || offset > n {
@@ -4900,8 +4937,20 @@ fn host_write(int ctx, int how, int s, int buf, int offset) -> int {
         return host_enum(ctx, how, 1, unit_enum(ctx, 4), 1);
     }
     let fd = load64(wrapping_add(s, STREAM_FD));
+    let socket_kind = load64(wrapping_add(s, STREAM_KIND));
     let r = load64(wrapping_add(words, 8));
-    if captured(ctx, fd, load64(words), r) == 0 {
+    if socket_kind == SOCK_LISTENER {
+        free(words);
+        return host_enum(ctx, how, 1, unit_enum(ctx, 4), 1);
+    }
+    if socket_kind != 0 {
+        // `MSG_NOSIGNAL`: a peer that is gone is an error, not `SIGPIPE`.
+        let flags = 16384;
+        if load64(wrapping_add(state(ctx), RT_OS)) == 1 {
+            flags = 0;
+        }
+        r = send(fd, load64(words), r, flags);
+    } else if captured(ctx, fd, load64(words), r) == 0 {
         r = write(fd, load64(words), r);
     }
     free(words);
@@ -7532,8 +7581,9 @@ fn open_mode(int ctx, int m) -> int {
 #[no_alloc]
 fn new_stream(int ctx, int fd) -> int {
     set_nonblocking(ctx, fd);
-    let o = new_object(ctx, generic_class(ctx, 16), KIND_STREAM);
+    let o = new_object(ctx, generic_class(ctx, 24), KIND_STREAM);
     store64(wrapping_add(o, STREAM_FD), fd);
+    store64(wrapping_add(o, STREAM_KIND), 0);
     return o;
 }
 
@@ -7559,7 +7609,7 @@ fn host_open(int ctx, int how, int path, int mode) -> int {
     if fd < 0 {
         return io_result(ctx, how, fd);
     }
-    return host_enum(ctx, how, 0, new_stream(ctx, fd), 1);
+    return new_result(ctx, how, 0, new_stream(ctx, fd));
 }
 
 // The open descriptor of stream `s`, or -1 (not a stream, or closed).
@@ -7589,6 +7639,32 @@ fn host_close(int ctx, int how, int s) -> int {
     return host_enum(ctx, how, 0, 0, 1);
 }
 
+// The `n` bytes at `from` to array `buf`'s prefix.
+#[no_alloc]
+fn array_put(int buf, int from, int n) -> int {
+    let tag = load8(wrapping_add(buf, LAYOUT_ARRAY_DATA_AT));
+    if tag == LAYOUT_ARRAY_BYTES_TAG {
+        memcpy(load64(wrapping_add(buf, LAYOUT_ARRAY_BYTES_PTR_AT)), from, n);
+        return 0;
+    }
+    let i = 0;
+    while i < n {
+        if tag == LAYOUT_ARRAY_WORDS_TAG {
+            wd_set(load64(wrapping_add(buf, LAYOUT_ARRAY_PTR_AT)), i, load8(wrapping_add(from, i)));
+        } else {
+            store32(
+                wrapping_add(
+                    load64(wrapping_add(buf, LAYOUT_ARRAY_SINGLES_PTR_AT)),
+                    wrapping_mul(i, 4),
+                ),
+                coil_rt_narrow32(coil_rt_i2f(load8(wrapping_add(from, i)))),
+            );
+        }
+        i = wrapping_add(i, 1);
+    }
+    return 0;
+}
+
 // Read up to `buf.len()` bytes of stream `s` into `buf`'s prefix: how
 // many, -1 at the end, or `-2 - e` for `IoError` variant `e`.
 #[no_alloc]
@@ -7605,6 +7681,9 @@ fn read_some(int ctx, int s, int buf) -> int {
     }
     if stream_fd(s) < 0 {
         return wrapping_sub(-2, IO_ALREADY_CLOSED);
+    }
+    if load64(wrapping_add(s, STREAM_KIND)) == SOCK_LISTENER {
+        return wrapping_sub(-2, IO_INVALID_INPUT);
     }
     let tag = load8(wrapping_add(buf, LAYOUT_ARRAY_DATA_AT));
     let into = 0;
@@ -7624,25 +7703,7 @@ fn read_some(int ctx, int s, int buf) -> int {
         e = io_error_tag(errno_value());
     }
     if r > 0 && tmp != 0 {
-        let i = 0;
-        while i < r {
-            if tag == LAYOUT_ARRAY_WORDS_TAG {
-                wd_set(
-                    load64(wrapping_add(buf, LAYOUT_ARRAY_PTR_AT)),
-                    i,
-                    load8(wrapping_add(tmp, i)),
-                );
-            } else {
-                store32(
-                    wrapping_add(
-                        load64(wrapping_add(buf, LAYOUT_ARRAY_SINGLES_PTR_AT)),
-                        wrapping_mul(i, 4),
-                    ),
-                    coil_rt_narrow32(coil_rt_i2f(load8(wrapping_add(tmp, i)))),
-                );
-            }
-            i = wrapping_add(i, 1);
-        }
+        let _ = array_put(buf, tmp, r);
     }
     if tmp != 0 {
         free(tmp);
@@ -7725,11 +7786,7 @@ fn io_wait(int ctx, int fd, int events, int ms) -> int {
         store32(wrapping_add(p, 4), events);
         let r = c_int(poll(p, 1, limit));
         if r > 0 {
-            // `POLLNVAL`: no open descriptor.
-            if (load32(wrapping_add(p, 4)) >> 16) & 32 != 0 {
-                store32(__errno_location(), 9);
-                return IW_FAILED;
-            }
+            // Also for no open descriptor: the read or write says so.
             return IW_READY;
         }
         let stop = stop_wait(ctx);
@@ -11805,12 +11862,13 @@ fn x_copy(int ctx, int w, int mode, int depth) -> int {
     let k = load8(o);
     let flags = wrapping_add(o, LAYOUT_HEADER_FLAGS);
     if k == KIND_STREAM && mode == 1 {
-        let c = new_object(ctx, generic_class(ctx, 16), KIND_STREAM);
+        let c = new_object(ctx, generic_class(ctx, 24), KIND_STREAM);
         let fd = load64(wrapping_add(o, STREAM_FD));
         if fd > 2 {
             fd = STREAM_UNSENT;
         }
         store64(wrapping_add(c, STREAM_FD), fd);
+        store64(wrapping_add(c, STREAM_KIND), 0);
         store32(wrapping_add(c, LAYOUT_HEADER_COUNT), 1);
         return c;
     }
@@ -16951,4 +17009,840 @@ fn host_signal(int ctx, int id, int how, int args, int n) -> int {
         return sig_disposition(ctx, a0, a1);
     }
     return sig_on(ctx, a0, a1);
+}
+
+// ---------------------------------------------------------------------
+// Sockets (`io::net::tcp`, `io::net::udp`). A stream that is a socket says
+// so (`STREAM_KIND`). An address is a record: its C `sockaddr` (32 bytes),
+// then the length of that.
+
+const ADDR_BYTES = 40;
+
+const ADDR_LEN = 32;
+
+// A name lookup on its own thread, for a task that waits for it: its two
+// owners (the one that lets go last frees it), its pipe's writing end, the
+// name, the port, the target system, and the answer (`net_lookup`'s).
+const LK_DONE = 0;
+
+const LK_FD = 8;
+
+const LK_NAME = 16;
+
+const LK_PORT = 24;
+
+const LK_MAC = 32;
+
+const LK_ANSWER = 40;
+
+const LK_BYTES = 48;
+
+#[no_alloc]
+fn is_mac(int ctx) -> bool {
+    return load64(wrapping_add(state(ctx), RT_OS)) == 1;
+}
+
+// A C socket constant of the target system.
+#[no_alloc]
+fn by_os(bool mac, int linux, int other) -> int {
+    if mac {
+        return other;
+    }
+    return linux;
+}
+
+// `Err` of `IoError` variant `e`, in the call's layout.
+#[no_alloc]
+fn net_err(int ctx, int how, int e) -> int {
+    return host_enum(ctx, how, 1, unit_enum(ctx, e), 1);
+}
+
+// The number that `errno` holds, as the program's error.
+#[no_alloc]
+fn net_errno(int ctx, int how) -> int {
+    return net_err(ctx, how, io_error_tag(errno_value()));
+}
+
+// The family and the port of address record `a`.
+#[no_alloc]
+fn addr_family(int a, bool mac) -> int {
+    if mac {
+        return load8(wrapping_add(a, 1));
+    }
+    return load8(a) | (load8(wrapping_add(a, 1)) << 8);
+}
+
+#[no_alloc]
+fn addr_port(int a) -> int {
+    return (load8(wrapping_add(a, 2)) << 8) | load8(wrapping_add(a, 3));
+}
+
+#[no_alloc]
+fn addr_set_port(int a, int port) -> int {
+    store8(wrapping_add(a, 2), (port >> 8) & 255);
+    store8(wrapping_add(a, 3), port & 255);
+    return 0;
+}
+
+// The family and length of the (zeroed) address record `a`.
+#[no_alloc]
+fn addr_start(int a, bool v6, bool mac) -> int {
+    let family = 2;
+    let n = 16;
+    if v6 {
+        family = by_os(mac, 10, 30);
+        n = 28;
+    }
+    store64(wrapping_add(a, ADDR_LEN), n);
+    if mac {
+        store8(a, n);
+        store8(wrapping_add(a, 1), family);
+    } else {
+        store8(a, family);
+    }
+    return 0;
+}
+
+// Answers are a block: the count of address records, then those. `-1 - e`
+// is `IoError` variant `e`.
+
+// The addresses of name `c` (a C string) for `port`, asked of the system:
+// it blocks.
+#[no_alloc]
+fn net_lookup(int c, int port, bool mac) -> int {
+    let hints = calloc(1, 64);
+    if hints == 0 {
+        out_of_memory();
+    }
+    // `SOCK_STREAM`, so each address comes once.
+    store32(wrapping_add(hints, 8), 1);
+    let out = wrapping_add(hints, 48);
+    let r = c_int(getaddrinfo(c, 0, hints, out));
+    if r != 0 {
+        let e = 5;
+        if r == by_os(mac, -11, 11) {
+            e = io_error_tag(errno_value());
+        }
+        free(hints);
+        return wrapping_sub(-1, e);
+    }
+    let first = load64(out);
+    free(hints);
+    let at = by_os(mac, 24, 32);
+    let count = 0;
+    let i = first;
+    while i != 0 {
+        count = wrapping_add(count, 1);
+        i = load64(wrapping_add(i, 40));
+    }
+    let list = calloc(1, wrapping_add(8, wrapping_mul(count, ADDR_BYTES)));
+    if list == 0 {
+        out_of_memory();
+    }
+    let n = 0;
+    i = first;
+    while i != 0 {
+        let family = load32(wrapping_add(i, 4));
+        let len = load32(wrapping_add(i, 16));
+        if (family == 2 || family == by_os(mac, 10, 30)) && len <= ADDR_LEN {
+            let a = wrapping_add(wrapping_add(list, 8), wrapping_mul(n, ADDR_BYTES));
+            memcpy(a, load64(wrapping_add(i, at)), len);
+            store64(wrapping_add(a, ADDR_LEN), len);
+            let _ = addr_set_port(a, port);
+            n = wrapping_add(n, 1);
+        }
+        i = load64(wrapping_add(i, 40));
+    }
+    freeaddrinfo(first);
+    if n == 0 {
+        free(list);
+        // `IoError::NotFound`.
+        return -2;
+    }
+    store64(list, n);
+    return list;
+}
+
+#[no_alloc]
+fn lookup_free(int l) -> int {
+    if load64(wrapping_add(l, LK_ANSWER)) > 0 {
+        free(load64(wrapping_add(l, LK_ANSWER)));
+    }
+    free(load64(wrapping_add(l, LK_NAME)));
+    free(l);
+    return 0;
+}
+
+// The thread of lookup `l`: closing its end of the pipe tells the task.
+#[no_alloc]
+fn lookup_main(int l) -> int {
+    let fd = load64(wrapping_add(l, LK_FD));
+    let mac = load64(wrapping_add(l, LK_MAC)) == 1;
+    let r = net_lookup(load64(wrapping_add(l, LK_NAME)), load64(wrapping_add(l, LK_PORT)), mac);
+    store64(wrapping_add(l, LK_ANSWER), r);
+    if fetch_add64(l, 1) != 0 {
+        let _ = lookup_free(l);
+    }
+    close(fd);
+    return 0;
+}
+
+// What is left of `deadline` (nanoseconds; 0: none) in milliseconds, -1
+// for no limit, or 0 once it passed.
+#[no_alloc]
+fn net_left(int ctx, int deadline) -> int {
+    if deadline == 0 {
+        return -1;
+    }
+    let left = wrapping_sub(deadline, clock_nanos(ctx, 1));
+    if left <= 0 {
+        return 0;
+    }
+    return poll_millis(left);
+}
+
+// `net_lookup` of `c` (taken over) on a thread while only this task waits.
+// 0: cancelled.
+#[no_alloc]
+fn lookup_wait(int ctx, int c, int port, int deadline) -> int {
+    let fds = calloc(1, 8);
+    let l = calloc(1, LK_BYTES);
+    let a = calloc(1, 128);
+    if fds == 0 || l == 0 || a == 0 {
+        out_of_memory();
+    }
+    let started = -1;
+    if c_int(pipe(fds)) == 0 {
+        let r = c_int(load32(fds));
+        let w = c_int(load32(wrapping_add(fds, 4)));
+        let _ = fcntl(r, 2, 1);
+        let _ = fcntl(w, 2, 1);
+        store64(wrapping_add(l, LK_FD), w);
+        store64(wrapping_add(l, LK_NAME), c);
+        store64(wrapping_add(l, LK_PORT), port);
+        if is_mac(ctx) {
+            store64(wrapping_add(l, LK_MAC), 1);
+        }
+        let _ = pthread_attr_init(a);
+        let _ = pthread_attr_setstacksize(a, 262144);
+        let _ = pthread_attr_setdetachstate(a, by_os(is_mac(ctx), 1, 2));
+        if c_int(pthread_create(wrapping_add(a, 96), a, coil_rt_code_lookup_main(), l)) == 0 {
+            started = r;
+        } else {
+            close(r);
+            close(w);
+        }
+        let _ = pthread_attr_destroy(a);
+    }
+    free(fds);
+    free(a);
+    if started < 0 {
+        free(l);
+        let r = net_lookup(c, port, is_mac(ctx));
+        free(c);
+        return r;
+    }
+    let end = io_wait(ctx, started, 1, net_left(ctx, deadline));
+    let answer = 0;
+    if end == IW_READY {
+        answer = load64(wrapping_add(l, LK_ANSWER));
+        store64(wrapping_add(l, LK_ANSWER), 0);
+        let _ = lookup_free(l);
+    } else {
+        if fetch_add64(l, 1) != 0 {
+            let _ = lookup_free(l);
+        }
+        if end == IW_TIMED_OUT {
+            answer = wrapping_sub(-1, IO_TIMED_OUT);
+        } else if end != IW_CANCELLED {
+            answer = wrapping_sub(-1, io_error_tag(errno_value()));
+        }
+    }
+    close(started);
+    return answer;
+}
+
+// The addresses of string `host` (an IP address, IPv6 in brackets or not,
+// or a name) and `port`. 0: the task was cancelled while it waited.
+#[no_alloc]
+fn net_addrs(int ctx, int host, int port, int deadline) -> int {
+    if port < 0 || port > 65535 {
+        return wrapping_sub(-1, IO_INVALID_INPUT);
+    }
+    let c = c_text(host);
+    if c == 0 {
+        return wrapping_sub(-1, IO_INVALID_INPUT);
+    }
+    let n = c_len(c);
+    if n > 1 && load8(c) == 91 && load8(wrapping_add(c, wrapping_sub(n, 1))) == 93 {
+        n = wrapping_sub(n, 2);
+        memmove(c, wrapping_add(c, 1), n);
+        store8(wrapping_add(c, n), 0);
+    }
+    let mac = is_mac(ctx);
+    let list = calloc(1, wrapping_add(8, ADDR_BYTES));
+    if list == 0 {
+        out_of_memory();
+    }
+    let a = wrapping_add(list, 8);
+    let v4 = c_int(inet_pton(2, c, wrapping_add(a, 4))) == 1;
+    if v4 || c_int(inet_pton(by_os(mac, 10, 30), c, wrapping_add(a, 8))) == 1 {
+        free(c);
+        store64(list, 1);
+        let _ = addr_start(a, !v4, mac);
+        let _ = addr_set_port(a, port);
+        return list;
+    }
+    free(list);
+    if sched(ctx) != 0 {
+        return lookup_wait(ctx, c, port, deadline);
+    }
+    let _ = blocking(ctx, 1);
+    let r = net_lookup(c, port, mac);
+    let _ = blocking(ctx, 0);
+    free(c);
+    return r;
+}
+
+// A new non-blocking socket of `kind` (1: TCP, 2: UDP) for the family of
+// address `a`, or -1.
+#[no_alloc]
+fn net_socket(int ctx, int a, int kind) -> int {
+    let mac = is_mac(ctx);
+    let fd = c_int(socket(addr_family(a, mac), kind, 0));
+    if fd >= 0 {
+        let _ = net_ready(ctx, fd);
+    }
+    return fd;
+}
+
+// Descriptor `fd` closed on `exec`, non-blocking, and without a `SIGPIPE`
+// (where a send cannot say so itself).
+#[no_alloc]
+fn net_ready(int ctx, int fd) -> int {
+    let _ = fcntl(fd, 2, 1);
+    set_nonblocking(ctx, fd);
+    if is_mac(ctx) {
+        let _ = net_option(fd, 65535, 4130, 1);
+    }
+    return 0;
+}
+
+// Set `int` option `name` of `fd` to `v`.
+#[no_alloc]
+fn net_option(int fd, int level, int name, int v) -> int {
+    let p = malloc(4);
+    if p == 0 {
+        out_of_memory();
+    }
+    store32(p, v);
+    let r = c_int(setsockopt(fd, level, name, p, 4));
+    free(p);
+    return r;
+}
+
+// The error socket `fd` keeps (`SO_ERROR`), 0 for none.
+#[no_alloc]
+fn net_error(int ctx, int fd) -> int {
+    let p = calloc(1, 8);
+    if p == 0 {
+        out_of_memory();
+    }
+    store32(wrapping_add(p, 4), 4);
+    let mac = is_mac(ctx);
+    let r = c_int(getsockopt(fd, by_os(mac, 1, 65535), by_os(mac, 4, 4103), p, wrapping_add(p, 4)));
+    let e = load32(p);
+    free(p);
+    if r != 0 {
+        return errno_value();
+    }
+    return e;
+}
+
+// Close `fd`, keeping `errno`.
+#[no_alloc]
+fn net_close(int fd) -> int {
+    let e = errno_value();
+    close(fd);
+    store32(__errno_location(), e);
+    return 0;
+}
+
+// `Ok` of a new stream on socket `fd`.
+#[no_alloc]
+fn net_stream(int ctx, int how, int fd, int kind) -> int {
+    let s = new_stream(ctx, fd);
+    store64(wrapping_add(s, STREAM_KIND), kind);
+    return new_result(ctx, how, 0, s);
+}
+
+// Connect to address `a`: the socket, or -1 (`errno` says why), -2 past the
+// deadline, -3 cancelled. Only the calling task waits.
+#[no_alloc]
+fn net_connect(int ctx, int a, int deadline) -> int {
+    let left = net_left(ctx, deadline);
+    if left == 0 {
+        return -2;
+    }
+    let fd = net_socket(ctx, a, 1);
+    if fd < 0 {
+        return -1;
+    }
+    let r = c_int(connect(fd, a, load64(wrapping_add(a, ADDR_LEN))));
+    let e = errno_value();
+    // `EINTR`, `EINPROGRESS`: under way.
+    if r != 0 && e != 4 && e != by_os(is_mac(ctx), 115, 36) {
+        let _ = net_close(fd);
+        return -1;
+    }
+    let end = io_wait(ctx, fd, 4, left);
+    if end == IW_READY {
+        e = net_error(ctx, fd);
+        if e == 0 {
+            return fd;
+        }
+        close(fd);
+        store32(__errno_location(), e);
+        return -1;
+    }
+    let _ = net_close(fd);
+    if end == IW_CANCELLED {
+        return -3;
+    }
+    if end == IW_TIMED_OUT {
+        return -2;
+    }
+    return -1;
+}
+
+// `connect_timeout(host, port, ms)`: each address in turn, under one
+// deadline.
+#[no_alloc]
+fn tcp_connect(int ctx, int how, int host, int port, int ms) -> int {
+    let deadline = 0;
+    if ms > 0 && ms < 9000000000000 {
+        deadline = wrapping_add(clock_nanos(ctx, 1), wrapping_mul(ms, 1000000));
+    }
+    let list = net_addrs(ctx, host, port, deadline);
+    if list == 0 {
+        return 0;
+    }
+    if list < 0 {
+        return net_err(ctx, how, wrapping_sub(-1, list));
+    }
+    let n = load64(list);
+    let i = 0;
+    let fd = -1;
+    let e = 5;
+    while i < n && fd == -1 {
+        fd = net_connect(
+            ctx,
+            wrapping_add(wrapping_add(list, 8), wrapping_mul(i, ADDR_BYTES)),
+            deadline,
+        );
+        if fd == -1 {
+            e = io_error_tag(errno_value());
+        }
+        i = wrapping_add(i, 1);
+    }
+    free(list);
+    if fd == -3 {
+        return 0;
+    }
+    if fd == -2 {
+        e = IO_TIMED_OUT;
+    }
+    if fd < 0 {
+        return net_err(ctx, how, e);
+    }
+    return net_stream(ctx, how, fd, SOCK_TCP);
+}
+
+// A socket of `kind` bound to the first address of `host` and `port`; a
+// TCP one listens.
+#[no_alloc]
+fn net_bind(int ctx, int how, int host, int port, int kind) -> int {
+    let list = net_addrs(ctx, host, port, 0);
+    if list == 0 {
+        return 0;
+    }
+    if list < 0 {
+        return net_err(ctx, how, wrapping_sub(-1, list));
+    }
+    let a = wrapping_add(list, 8);
+    let mac = is_mac(ctx);
+    let type = 2;
+    if kind == SOCK_LISTENER {
+        type = 1;
+    }
+    let fd = net_socket(ctx, a, type);
+    if fd < 0 {
+        free(list);
+        return net_errno(ctx, how);
+    }
+    let r = 0;
+    if type == 1 {
+        r = net_option(fd, by_os(mac, 1, 65535), by_os(mac, 2, 4), 1);
+    }
+    if r == 0 {
+        r = c_int(bind(fd, a, load64(wrapping_add(a, ADDR_LEN))));
+    }
+    if r == 0 && type == 1 {
+        r = c_int(listen(fd, 128));
+    }
+    free(list);
+    if r != 0 {
+        let _ = net_close(fd);
+        return net_errno(ctx, how);
+    }
+    return net_stream(ctx, how, fd, kind);
+}
+
+// `udp::connect(host, port)`: a socket on a port of its own whose peer is
+// that address.
+#[no_alloc]
+fn udp_connect(int ctx, int how, int host, int port) -> int {
+    let list = net_addrs(ctx, host, port, 0);
+    if list == 0 {
+        return 0;
+    }
+    if list < 0 {
+        return net_err(ctx, how, wrapping_sub(-1, list));
+    }
+    let own = calloc(1, ADDR_BYTES);
+    if own == 0 {
+        out_of_memory();
+    }
+    let _ = addr_start(own, false, is_mac(ctx));
+    let fd = net_socket(ctx, own, 2);
+    let r = fd;
+    if fd >= 0 {
+        r = c_int(bind(fd, own, 16));
+    }
+    if r >= 0 {
+        let a = wrapping_add(list, 8);
+        r = c_int(connect(fd, a, load64(wrapping_add(a, ADDR_LEN))));
+    }
+    free(own);
+    free(list);
+    if r < 0 {
+        if fd >= 0 {
+            let _ = net_close(fd);
+        }
+        return net_errno(ctx, how);
+    }
+    return net_stream(ctx, how, fd, SOCK_UDP);
+}
+
+// The kind of socket stream `s` is, `-1 - e` when it is closed or none.
+#[no_alloc]
+fn net_kind(int s) -> int {
+    if s == 0 || load8(s) != KIND_STREAM {
+        return wrapping_sub(-1, IO_INVALID_INPUT);
+    }
+    if stream_fd(s) < 0 {
+        return wrapping_sub(-1, IO_ALREADY_CLOSED);
+    }
+    return load64(wrapping_add(s, STREAM_KIND));
+}
+
+// `accept(listener)`: a waiting connection, or `WouldBlock`.
+#[no_alloc]
+fn tcp_accept(int ctx, int how, int s) -> int {
+    let k = net_kind(s);
+    if k < 0 {
+        return net_err(ctx, how, wrapping_sub(-1, k));
+    }
+    if k != SOCK_LISTENER {
+        return net_err(ctx, how, IO_INVALID_INPUT);
+    }
+    let fd = -1;
+    let again = true;
+    while again {
+        fd = c_int(accept(stream_fd(s), 0, 0));
+        again = fd < 0 && errno_value() == 4;
+    }
+    if fd < 0 {
+        return net_errno(ctx, how);
+    }
+    let _ = net_ready(ctx, fd);
+    return net_stream(ctx, how, fd, SOCK_TCP);
+}
+
+// The text of address record `a`'s host; `[…]` around an IPv6 one when
+// `marks`.
+#[no_alloc]
+fn addr_host(int ctx, int a, bool marks) -> int {
+    let mac = is_mac(ctx);
+    let family = addr_family(a, mac);
+    let t = calloc(1, 80);
+    if t == 0 {
+        out_of_memory();
+    }
+    let from = wrapping_add(a, 8);
+    if family == 2 {
+        from = wrapping_add(a, 4);
+        marks = false;
+    }
+    let _ = inet_ntop(family, from, wrapping_add(t, 1), 64);
+    let n = c_len(wrapping_add(t, 1));
+    let first = 1;
+    if marks {
+        store8(t, 91);
+        store8(wrapping_add(t, wrapping_add(n, 1)), 93);
+        n = wrapping_add(n, 2);
+        first = 0;
+    }
+    let o = new_string(ctx, wrapping_add(t, first), n);
+    free(t);
+    return o;
+}
+
+// The local or the peer's address record of socket `fd` (the caller frees
+// it), 0 when the system says no.
+#[no_alloc]
+fn net_name(int fd, bool peer) -> int {
+    let a = calloc(1, 144);
+    if a == 0 {
+        out_of_memory();
+    }
+    store32(wrapping_add(a, 128), 128);
+    let r = 0;
+    if peer {
+        r = c_int(getpeername(fd, a, wrapping_add(a, 128)));
+    } else {
+        r = c_int(getsockname(fd, a, wrapping_add(a, 128)));
+    }
+    if r != 0 {
+        free(a);
+        return 0;
+    }
+    return a;
+}
+
+// `peer_addr(s)` / `local_addr(s) -> Result<(string, int), IoError>`.
+#[no_alloc]
+fn tcp_addr(int ctx, int how, int s, bool peer) -> int {
+    let k = net_kind(s);
+    if k < 0 {
+        return net_err(ctx, how, wrapping_sub(-1, k));
+    }
+    if k != SOCK_TCP && (peer || k != SOCK_LISTENER) {
+        return net_err(ctx, how, IO_INVALID_INPUT);
+    }
+    let a = net_name(stream_fd(s), peer);
+    if a == 0 {
+        return net_errno(ctx, how);
+    }
+    let host = addr_host(ctx, a, true);
+    let port = addr_port(a);
+    free(a);
+    rc(ctx, host, 0);
+    let t = new_enum(ctx, LAYOUT_PRODUCT_TAG, 0, 2, WORD_POINTER | (WORD_SCALAR << 2));
+    store64(store_at(t), host);
+    store64(wrapping_add(store_at(t), 8), port);
+    return new_result(ctx, how, 0, t);
+}
+
+// `Result<unit, IoError>` of a C call's result `r`.
+#[no_alloc]
+fn net_done(int ctx, int how, int r) -> int {
+    if r != 0 {
+        return net_errno(ctx, how);
+    }
+    return host_enum(ctx, how, 0, 0, 1);
+}
+
+// `set_nodelay(s, on)` (`shut` false), `shutdown(s, v)`.
+#[no_alloc]
+fn tcp_set(int ctx, int how, int s, int v, bool shut) -> int {
+    if shut && (v < 0 || v > 2) {
+        return net_err(ctx, how, IO_INVALID_INPUT);
+    }
+    let k = net_kind(s);
+    if k < 0 {
+        return net_err(ctx, how, wrapping_sub(-1, k));
+    }
+    if k != SOCK_TCP {
+        return net_err(ctx, how, IO_INVALID_INPUT);
+    }
+    if shut {
+        return net_done(ctx, how, c_int(socket_shutdown(stream_fd(s), v)));
+    }
+    return net_done(ctx, how, net_option(stream_fd(s), 6, 1, v & 1));
+}
+
+// Whether stream `s` is an open UDP socket; else the variant of its error.
+#[no_alloc]
+fn udp_error(int s) -> int {
+    let k = net_kind(s);
+    if k == SOCK_UDP {
+        return -1;
+    }
+    if k < 0 {
+        return wrapping_sub(-1, k);
+    }
+    return IO_ALREADY_CLOSED;
+}
+
+// `udp::local_port(s)`.
+#[no_alloc]
+fn udp_port(int ctx, int how, int s) -> int {
+    let e = udp_error(s);
+    if e >= 0 {
+        return net_err(ctx, how, e);
+    }
+    let a = net_name(stream_fd(s), false);
+    if a == 0 {
+        return net_errno(ctx, how);
+    }
+    let port = addr_port(a);
+    free(a);
+    return host_enum(ctx, how, 0, port, 1);
+}
+
+// `send_to(s, buf, host, port)`: how many bytes went.
+#[no_alloc]
+fn udp_send(int ctx, int how, int s, int buf, int host, int port) -> int {
+    let list = net_addrs(ctx, host, port, 0);
+    if list == 0 {
+        return 0;
+    }
+    if list < 0 {
+        return net_err(ctx, how, wrapping_sub(-1, list));
+    }
+    let words = stack_words(ctx);
+    let e = IO_INVALID_INPUT;
+    let r = 0;
+    if bytes_from(buf, 0, words) != 0 {
+        e = udp_error(s);
+    }
+    if e < 0 {
+        let a = wrapping_add(list, 8);
+        r = sendto(
+            stream_fd(s),
+            load64(words),
+            load64(wrapping_add(words, 8)),
+            0,
+            a,
+            load64(wrapping_add(a, ADDR_LEN)),
+        );
+    }
+    free(words);
+    free(list);
+    if e >= 0 {
+        return net_err(ctx, how, e);
+    }
+    if r < 0 && errno_value() == 4 {
+        return net_err(ctx, how, 0);
+    }
+    return io_result(ctx, how, r);
+}
+
+// `recv_from(s, buf) -> Result<(int, string, int), IoError>`: a datagram
+// into `buf`'s prefix, its size and who sent it.
+#[no_alloc]
+fn udp_recv(int ctx, int how, int s, int buf) -> int {
+    if buf == 0 || load8(buf) != KIND_ARRAY || lanes_k(buf) != 0 {
+        return net_err(ctx, how, IO_INVALID_INPUT);
+    }
+    let cap = len(buf);
+    let n = 0;
+    let port = 0;
+    let host = 0;
+    if cap == 0 {
+        host = new_string(ctx, 0, 0);
+    } else {
+        let e = udp_error(s);
+        if e >= 0 {
+            return net_err(ctx, how, e);
+        }
+        let a = calloc(1, 144);
+        let into = malloc(cap);
+        if a == 0 || into == 0 {
+            out_of_memory();
+        }
+        store32(wrapping_add(a, 128), 128);
+        n = recvfrom(stream_fd(s), into, cap, 0, a, wrapping_add(a, 128));
+        if n < 0 {
+            e = io_error_tag(errno_value());
+            if errno_value() == 4 {
+                e = 0;
+            }
+            free(a);
+            free(into);
+            return net_err(ctx, how, e);
+        }
+        let _ = array_put(buf, into, n);
+        host = addr_host(ctx, a, false);
+        port = addr_port(a);
+        free(a);
+        free(into);
+    }
+    rc(ctx, host, 0);
+    let t = new_enum(
+        ctx,
+        LAYOUT_PRODUCT_TAG,
+        0,
+        3,
+        WORD_SCALAR | (WORD_POINTER << 2) | (WORD_SCALAR << 4),
+    );
+    store64(store_at(t), n);
+    store64(wrapping_add(store_at(t), 8), host);
+    store64(wrapping_add(store_at(t), 16), port);
+    return new_result(ctx, how, 0, t);
+}
+
+// `coil_native_host_net(ctx, id, how, args, n)`: the `tcp_*` and `udp_*`
+// natives.
+#[no_alloc]
+fn host_net(int ctx, int id, int how, int args, int n) -> int {
+    let _ = note_host(ctx, id);
+    let a0 = load64(args);
+    let a1 = 0;
+    let a2 = 0;
+    let a3 = 0;
+    if n > 1 {
+        a1 = load64(wrapping_add(args, 8));
+    }
+    if n > 2 {
+        a2 = load64(wrapping_add(args, 16));
+    }
+    if n > 3 {
+        a3 = load64(wrapping_add(args, 24));
+    }
+    if id == 12 || id == 13 {
+        return tcp_connect(ctx, how, a0, a1, a2);
+    }
+    if id == 14 {
+        return net_bind(ctx, how, a0, a1, SOCK_LISTENER);
+    }
+    if id == 15 {
+        return tcp_accept(ctx, how, a0);
+    }
+    if id == 16 {
+        return tcp_addr(ctx, how, a0, true);
+    }
+    if id == 17 {
+        return tcp_addr(ctx, how, a0, false);
+    }
+    if id == 18 {
+        return tcp_set(ctx, how, a0, a1, false);
+    }
+    if id == 19 {
+        return tcp_set(ctx, how, a0, a1, true);
+    }
+    if id == 20 {
+        return net_bind(ctx, how, a0, a1, SOCK_UDP);
+    }
+    if id == 21 {
+        return udp_connect(ctx, how, a0, a1);
+    }
+    if id == 22 {
+        return udp_send(ctx, how, a0, a1, a2, a3);
+    }
+    if id == 23 {
+        return udp_recv(ctx, how, a0, a1);
+    }
+    return udp_port(ctx, how, a0);
 }

@@ -691,6 +691,11 @@ pub const RUNTIME_HOST_FAMILIES: &[(&str, &str, &[&str])] = &[
         "mem_os_unmap", "mem_os_release", "mem_os_protect", "mem_os_page_size", "mem_release_word",
         "mem_release_tree", "mem_host_available", "mem_host_alloc", "mem_host_resize", "mem_host_free",
     ]),
+    ("coil_native_host_net", "coil_rt::host_net", &[
+        "tcp_connect", "tcp_connect_timeout", "tcp_listen", "tcp_accept", "tcp_peer_addr", "tcp_local_addr",
+        "tcp_set_nodelay", "tcp_shutdown", "udp_bind", "udp_connect", "udp_send_to", "udp_recv_from",
+        "udp_local_port",
+    ]),
     ("coil_native_host_tty", "coil_rt::host_tty", &[
         "tty_is_tty", "tty_size", "tty_enter_raw", "tty_leave_raw", "tty_is_raw", "tty_read_timeout",
         "tty_resized", "tty_enable_vt",
@@ -815,7 +820,7 @@ pub const RUNTIME_THREAD_BODIES: [&str; 3] = ["coil_rt::thread_main", "coil_rt::
 /// handlers, `atexit` hooks and the bodies of threads of the runtime's own.
 pub const RUNTIME_CODE_BODIES: &[&str] = &[
     "coil_rt::sig_note", "coil_rt::sig_main", "coil_rt::tty_winch", "coil_rt::tty_signal", "coil_rt::tty_exit",
-    "coil_rt::tied_exit", "coil_rt::reap_main",
+    "coil_rt::tied_exit", "coil_rt::reap_main", "coil_rt::lookup_main",
 ];
 
 /// Whether `name` is a body of the embedded `coil_rt` module: native code
