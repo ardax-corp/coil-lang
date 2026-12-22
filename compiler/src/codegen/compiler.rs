@@ -8940,17 +8940,6 @@ impl Compiler {
         self.bodies.install_hooks(hooks)
     }
 
-    // Strict native callbacks enter from outside the Coil call graph.
-    // Retain and capability-check the same roots. The packager separately
-    // validates the permitted export set and its exact ABI.
-    pub(super) fn executable_roots(&self) -> Vec<String> {
-        let mut roots = vec!["main".to_string()];
-        if crate::mir::linear_capture() {
-            roots.extend(self.exports.iter().map(|e| e.function.clone()));
-        }
-        roots
-    }
-
     /// Resolve labels and link the bodies into program code.
     ///
     /// Called once after multi-file linking by the pipeline, or at the end
@@ -8988,7 +8977,7 @@ impl Compiler {
         let has_main = self.functions.contains_key("main");
         if has_main || !no_mir.is_empty() {
             let mut roots = if has_main {
-                let mut roots = self.executable_roots();
+                let mut roots = vec!["main".to_string()];
                 // Startup calls these; no body does.
                 roots.extend(self.startup_steps.iter().map(|s| s.body.clone()));
                 if let Some(keep) = &self.keep_fns_in {

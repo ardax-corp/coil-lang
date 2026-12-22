@@ -1259,59 +1259,6 @@ mod linked {
         dir
     }
 
-    #[test]
-    #[cfg(any(
-        all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"),
-        all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"),
-        all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64"))
-    ))]
-    fn runtime_free_scalar_threads() {
-        // Deliberately avoid package_to, which builds a runtime archive.
-        let dir = temp_dir("runtime_free");
-        let source = dir.join("main.coil");
-        let exe = dir.join("app.exe");
-        let package = |src: &str| {
-            std::fs::write(&source, src).unwrap();
-            let mut cmd = Command::new(std::env::var("CARGO_BIN_EXE_coil").unwrap());
-            cmd.args(["package", "--runtime-free", "--allow-libc"]);
-            for root in compiler::Pipeline::workspace_language_extra_roots() {
-                cmd.arg("--root").arg(root);
-            }
-            cmd.arg(&source).arg("-o").arg(&exe).env("COIL_RT_LIB", dir.join("missing.a"));
-            cmd
-        };
-        let src = include_str!("runtime_free.coil.in");
-        let handles = include_str!("runtime_free_handles.coil.in");
-        // Unsupported worker code must fail before the C driver runs.
-        for (bad, expected) in [
-            (handles.replace("let _ = join(a); 49", "49"), "exactly one join"),
-            (src.replace("(x ^ 37) & 127", "x + 1"), "worker must be"),
-            (src.replace("Result::Ok(n) => n,", "Result::Ok(n) => { let _ = join(t); n },"), "exactly one join"),
-        ] {
-            let refused = package(&bad).env("CC", dir.join("missing-cc")).output().unwrap();
-            assert!(!refused.status.success() && !exe.exists());
-            let err = String::from_utf8_lossy(&refused.stderr);
-            assert!(err.contains(expected), "{err}");
-        }
-        let check = |program: &str, input: &[u8], expected: &[u8]| {
-            let built = package(program).output().unwrap();
-            assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-            std::fs::write(dir.join("in"), input).unwrap();
-            let mut run = Command::new(&exe);
-            run.current_dir(&dir).env_clear().stdin(std::fs::File::open(dir.join("in")).unwrap());
-            let output = run_command_with_timeout(run, RUN_SECS);
-            assert!(output.status.success());
-            assert_eq!(output.stdout, expected);
-        };
-        let input = b"ABCDEFGHIJKLMNOP";
-        check(&src.replace("1024", "16"), input, &input.iter().map(|b| b ^ 37).collect::<Vec<_>>());
-        check(handles, b"", b"AB");
-        // Each byte reports a full i64 comparison in Coil, including a
-        // result whose low DWORD alone would mean STILL_ACTIVE on Windows.
-        check(include_str!("runtime_free_wide.coil.in"), b"DEF", b"YYY");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
     const HELLO: &str = "use io::sync::println;\nfn main() { let _ = println(\"hello\"); }\n";
 
     #[test]

@@ -1,8 +1,0 @@
-use env::{var, exit};
-
-fn main() {
-    let s = var("SAMPLE").ok() ?? "empty";
-    if s == "empty" {
-        exit(7);
-    }
-}

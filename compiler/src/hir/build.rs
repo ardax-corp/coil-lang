@@ -4039,9 +4039,7 @@ mod tests;
 /// The program's `main` in result mode: it returns a `Result` no caller
 /// sees.
 fn is_result_main(b: &BodyBuilder) -> bool {
-    // `__sc_root` is `main` renamed by the strict task-scope pass
-    // (`typed_scopes.rs`), which the scheduler's entry calls.
-    matches!(b.body.name.as_str(), "main" | "__sc_root") && b.body.kind == BodyKind::Function && b.body.result_mode && !b.body.is_coro
+    b.body.name == "main" && b.body.kind == BodyKind::Function && b.body.result_mode && !b.body.is_coro
 }
 
 fn miss_ret(b: &BodyBuilder) -> Option<Ty> {

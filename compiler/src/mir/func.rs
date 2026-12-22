@@ -190,17 +190,6 @@ fn resolve_cycle(subst: &HashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
 }
 
 impl MirFunc {
-    /// Set the result signature of a scalar-replaced aggregate. The caller
-    /// rewrites each Return to provide the words in the same order.
-    pub fn set_wide_result(&mut self, tys: &[MirTy]) {
-        assert!((2..=2 + crate::mir::MAX_RET_MORE).contains(&tys.len()));
-        self.ret_ty = Some(tys[0]);
-        self.ret_hi_ty = Some(tys[1]);
-        self.ret_more_tys = tys[2..].to_vec();
-        self.ret_layout = MirLayout::TwoSlot;
-    }
-
-
     /// A frame whose only operation is an explicit collection. Its one
     /// register is the result, still undefined when the host is entered.
     pub fn is_collect_leaf(&self) -> bool {

@@ -1,7 +1,0 @@
-fn version() -> string {
-    return "0.1.0";
-}
-
-fn decorate(string s) -> string {
-    return "label: " + s;
-}

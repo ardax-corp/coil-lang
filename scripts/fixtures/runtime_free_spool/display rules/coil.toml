@@ -1,7 +1,0 @@
-[package]
-name = "rules"
-version = "0.1.0"
-kind = "lib"
-
-[module]
-roots = ["src"]

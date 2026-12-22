@@ -1,6 +1,0 @@
-use env::{args,exit};
-use io::file::write_text;
-fn main(){
-    let a = match args() {Result::Ok(v)=>v, Result::Err(_)=>Vec::new(),};
-    match write_text(a[1],a[2]) {Result::Ok(_) => exit(0),Result::Err(_)=>exit(23),}
-}
