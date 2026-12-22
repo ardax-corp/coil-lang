@@ -14725,6 +14725,9 @@ const P_SPARES = 344;
 // Workers a host's own function was asked to start.
 const P_STARTED = 352;
 
+// Workers that count as running and run no job: they start, or theirs ended.
+const P_LEAVING = 376;
+
 const P_SLOTS = 384;
 
 const P_BYTES = 960;
@@ -14765,7 +14768,10 @@ const J_STATICS = 232;
 // a stop unwinds started.
 const J_LATE = 248;
 
-const J_BYTES = 256;
+// The pool whose worker runs it (`P_LEAVING`).
+const J_POOL = 256;
+
+const J_BYTES = 272;
 
 const JS_QUEUED = 0;
 
@@ -15088,7 +15094,9 @@ fn th_start(int ctx) -> int {
     if c == 0 {
         return 0;
     }
-    let first = wrapping_add(load64(wrapping_add(home(state(ctx)), RT_POOL)), P_CTXS);
+    let p = load64(wrapping_add(home(state(ctx)), RT_POOL));
+    let _ = fetch_add64(wrapping_add(p, P_LEAVING), 1);
+    let first = wrapping_add(p, P_CTXS);
     store64(wrapping_add(state(c), RT_NEXT_CTX), load64(first));
     store64(first, c);
     return 1;
@@ -15776,6 +15784,12 @@ fn job_release(int ctx, int j) -> int {
 // who joins it.
 #[no_alloc]
 fn job_end(int ctx, int j, int end, int result, int message) -> int {
+    // Before a join can see the end: a collection it asks for then waits
+    // for the worker to be idle.
+    let p = load64(wrapping_add(j, J_POOL));
+    if p != 0 {
+        let _ = fetch_add64(wrapping_add(p, P_LEAVING), 1);
+    }
     let _ = pthread_mutex_lock(j);
     store64(wrapping_add(j, J_CTX), 0);
     store64(wrapping_add(j, J_RESULT), result);
@@ -16007,6 +16021,7 @@ fn thread_main(int ctx) -> int {
     let idle = wrapping_add(p, P_NIDLE);
     let run = wrapping_add(p, P_RUN);
     let _ = pthread_mutex_lock(p);
+    let _ = fetch_add64(wrapping_add(p, P_LEAVING), -1);
     while true {
         let j = load64(head);
         if j == 0 && load64(wrapping_add(p, P_QUIT)) != 0 {
@@ -16033,6 +16048,7 @@ fn thread_main(int ctx) -> int {
         } else {
             let _ = queue_take(p, j);
             let _ = pthread_mutex_unlock(p);
+            store64(wrapping_add(j, J_POOL), p);
             let _ = job_run(ctx, j);
             let _ = pthread_mutex_lock(p);
             let _ = job_uncount(p, j);
@@ -16041,6 +16057,7 @@ fn thread_main(int ctx) -> int {
             let _ = pthread_mutex_unlock(p);
             let _ = job_drop(ctx, j);
             let _ = pthread_mutex_lock(p);
+            let _ = fetch_add64(wrapping_add(p, P_LEAVING), -1);
         }
     }
 }
@@ -18724,6 +18741,10 @@ fn cycles_resume(int ctx) -> int {
     return 0;
 }
 
+// How long `gc::collect()` waits for workers that start or whose jobs
+// ended, in nanoseconds.
+const LEAVE_WAIT = 1000000000;
+
 // Collect the cycles nothing outside owns. Their `drop`s run first, all of
 // them owned meanwhile; what is garbage still after goes in a second pass.
 // `ask` 1: `gc::collect()`, which gives threads that end a moment to.
@@ -18741,10 +18762,16 @@ fn cycles(int ctx, int ask) -> int {
         pass = wrapping_add(pass, 1);
         let alone = cycles_alone(ctx);
         let tries = 0;
-        while alone == 0 && ask != 0 && tries < 1000 {
-            let _ = sched_yield();
-            alone = cycles_alone(ctx);
-            tries = wrapping_add(tries, 1);
+        if alone == 0 && ask != 0 {
+            let leaving = wrapping_add(load64(wrapping_add(home(rt), RT_POOL)), P_LEAVING);
+            let until = wrapping_add(clock_nanos(ctx, 1), LEAVE_WAIT);
+            while alone == 0 && tries < 1000 {
+                let _ = sched_yield();
+                alone = cycles_alone(ctx);
+                if load64(leaving) == 0 || clock_nanos(ctx, 1) > until {
+                    tries = wrapping_add(tries, 1);
+                }
+            }
         }
         if alone == 0 {
             store64(room, GC_AGAIN);
