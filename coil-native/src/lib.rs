@@ -1086,6 +1086,7 @@ struct Plan {
     used_params: HashMap<usize, usize>,
     /// Pure two-lane arithmetic bodies, also lowered at their direct calls.
     pair_ops: HashMap<usize, PairOp>,
+    pair_access: HashMap<Label, packed::Access>,
     /// Bodies that may be a type's `drop` (a call claims its finalizer).
     drops: HashSet<usize>,
     /// The blocks of each body that end in a tail call ([`tail_sites`]).
@@ -2065,6 +2066,17 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     }
     let used_params = compile_used_params(bodies, ok.keys());
     let pair_ops = ok.keys().filter_map(|&i| pair_op(&bodies[i].mir).map(|op| (i, op))).collect();
+    let mut pair_access = HashMap::default();
+    for (&label, &i) in &by_label {
+        if ok.contains_key(&i) && let Some(op) = packed::Access::recognize(&bodies[i].mir) {
+            pair_access.insert(label, op);
+        }
+    }
+    let stores: Vec<_> = by_label.iter().filter_map(|(&label, &i)| {
+        if !ok.contains_key(&i) { return None; }
+        packed::Access::checked_store(&bodies[i].mir, &pair_access).map(|op| (label, op))
+    }).collect();
+    pair_access.extend(stores);
     let tail_sites = tail_sites(bodies, &ok, &by_label, &drops);
     let mut tail_conv: HashSet<usize> = tail_sites.keys().copied().collect();
     // A body that returns more than two words: the platform's convention
@@ -2106,7 +2118,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     // in it (step 4c): none under the arena, where every object is born
     // immortal already.
     let region_alloc = if arena { None } else { hook(compiler::macros::MEM_REGION_ALLOC) };
-    Plan { wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), born_count, born_traced, region_alloc }
+    Plan { wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), born_count, born_traced, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -2653,6 +2665,7 @@ fn drop_transfer(inst: &MirInst, viewed: &HashSet<ValueId>, lazy: &HashSet<Value
 
 /// What [`Lower::lower_block`] reads of the body's lowering.
 struct BlockCx<'a> {
+    bound_array: Option<ValueId>,
     preds: &'a [Vec<BlockId>],
     headers: &'a HashSet<BlockId>,
     spins: &'a HashSet<BlockId>,
@@ -2690,6 +2703,8 @@ const GUARD_MAX: i64 = 1 << 40;
 /// copy of the loop runs with no per-access check; otherwise the loop as
 /// it is (as a vector loop's guard does, [`Lower::lanes_guard`]).
 struct GuardLoop {
+    packed: bool,
+    bound_array: Option<ValueId>,
     header: BlockId,
     body: HashSet<BlockId>,
     iv: ValueId,
@@ -2805,7 +2820,7 @@ fn never_returns(f: &MirFunc, by_id: &HashMap<BlockId, &compiler::native_mir::Mi
 /// leaves on the other edge, `iv` a φ stepping by one, and whose blocks hold
 /// only ops that leave arrays where they are. `viewed` are the arrays
 /// with views.
-fn guard_loops(f: &MirFunc, preds: &[Vec<BlockId>], viewed: &HashSet<ValueId>, singles: &SingleValues) -> Vec<GuardLoop> {
+fn guard_loops(f: &MirFunc, preds: &[Vec<BlockId>], viewed: &HashSet<ValueId>, singles: &SingleValues, lower: Option<&Lower<'_>>) -> Vec<GuardLoop> {
     const MAX_COEF: i64 = 1 << 16;
     const MAX_OFF: i64 = 1 << 20;
     const MAX_TERMS: usize = 4;
@@ -2866,9 +2881,16 @@ fn guard_loops(f: &MirFunc, preds: &[Vec<BlockId>], viewed: &HashSet<ValueId>, s
             continue;
         }
         let Some(MirInst::Cmp { op: MirCmpOp::Lt, ty: MirTy::I64, lhs: iv, rhs: bound, .. }) = defs.get(cond).copied() else { continue };
-        if !outside(bound) || def_block.get(iv) != Some(&header) {
+        if def_block.get(iv) != Some(&header) {
             continue;
         }
+        if body.len() == 2 && preds[latch.index()].as_slice() == [header]
+            && let Some(g) = lower.and_then(|lower| lower.block_loop(f, header, *latch, *bound, *iv, outside(bound)))
+        {
+            out.push(g);
+            continue;
+        }
+        if !outside(bound) { continue; }
         // `iv` steps by one along the back edge, and only there.
         let Some(MirInst::Phi { args, .. }) = defs.get(iv).copied() else { continue };
         let step = args.iter().find(|(from, _)| from == latch).map(|(_, v)| *v);
@@ -2987,7 +3009,7 @@ fn guard_loops(f: &MirFunc, preds: &[Vec<BlockId>], viewed: &HashSet<ValueId>, s
         bounds.dedup();
         terms.sort_unstable();
         terms.dedup();
-        out.push(GuardLoop { header, body, iv: *iv, bound: *bound, arrays: list, covered, checks, bounds, terms, no_overflow });
+        out.push(GuardLoop { packed: false, bound_array: None, header, body, iv: *iv, bound: *bound, arrays: list, covered, checks, bounds, terms, no_overflow });
     }
     out.sort_by_key(|g| g.header);
     out
@@ -5569,6 +5591,11 @@ struct Lower<'a> {
     anchor_slots: HashMap<ValueId, cranelift_codegen::ir::StackSlot>,
     /// The values the block being lowered has anchored.
     anchored: HashSet<ValueId>,
+    /// Exact SSA lane pairs defined in this MIR block. Reuse the vector
+    /// across adjacent operations, retaining scalar definitions for other uses.
+    vectors: HashMap<(ValueId, ValueId), cranelift_codegen::ir::Value>,
+    /// Two numeric loop phis updated together by a packed operation.
+    vector_phis: HashMap<(ValueId, ValueId), Variable>,
     homes_ptr: Option<cranelift_codegen::ir::Value>,
     /// The [`Self::push_call`] record of this frame.
     calls_slot: Option<cranelift_codegen::ir::StackSlot>,
@@ -5926,6 +5953,8 @@ impl<'a> Lower<'a> {
             active_mask: 0,
             anchor_slots: HashMap::default(),
             anchored: HashSet::default(),
+            vectors: HashMap::default(),
+            vector_phis: HashMap::default(),
             homes_ptr: None,
             root_handles: Vec::new(),
             keep_slot: None,
@@ -8386,6 +8415,16 @@ impl<'a> Lower<'a> {
                     }
                 }
                 let array = match inst {
+                    MirInst::Call { target, args, dest, dest_hi, dest_more } if dest_more.is_empty() => {
+                        let Some(&access) = self.plan.pair_access.get(target) else { continue };
+                        if !access.accepts(f, args, *dest, *dest_hi) { continue; }
+                        let array = args[0];
+                        self.indexed.insert(array);
+                        if access.store {
+                            self.stored.insert(array);
+                        }
+                        array
+                    }
                     MirInst::ArrayLen { array, .. } => *array,
                     MirInst::Index { array, .. } | MirInst::CowIndex { array, .. } => {
                         self.indexed.insert(*array);
@@ -8485,6 +8524,7 @@ impl<'a> Lower<'a> {
         let viewed: HashSet<ValueId> = self.views.keys().copied().collect();
         self.byte_views = byte_views(f, &viewed, &self.byte_read);
         self.singles = single_values(f);
+        self.declare_vector_phis(f, &preds);
         self.loop_refills = loop_refills(f, refills, &viewed, &self.lazy_views);
         self.def_blocks = f.blocks.iter().flat_map(|b| b.insts.iter().map(move |i| (i.dest(), b.id))).collect();
         self.mir_dom = Some(compiler::native_mir::Dominators::new(f, &preds));
@@ -8493,10 +8533,10 @@ impl<'a> Lower<'a> {
         // Loops checked once on the way in ([`GuardLoop`]): an edge into
         // the header goes to a block that runs the check and picks the
         // loop or its copy with no per-access checks.
-        let guards = if array_slots().inline_view { guard_loops(f, &preds, &viewed, &self.singles) } else { Vec::new() };
+        let guards = if array_slots().inline_view { guard_loops(f, &preds, &viewed, &self.singles, Some(self)) } else { Vec::new() };
         let dispatch: Vec<Block> = guards.iter().map(|_| self.b.create_block()).collect();
         let slow_headers: Vec<Block> = guards.iter().map(|g| self.blocks[g.header.index()]).collect();
-        let cx_blocks = BlockCx { preds: &preds, headers: &headers, spins: &spins, dropped_in: &dropped_in, viewed: &viewed };
+        let cx_blocks = BlockCx { bound_array: None, preds: &preds, headers: &headers, spins: &spins, dropped_in: &dropped_in, viewed: &viewed };
         for blk in &f.blocks {
             for (k, g) in guards.iter().enumerate() {
                 let to = if g.body.contains(&blk.id) { slow_headers[k] } else { dispatch[k] };
@@ -8522,8 +8562,10 @@ impl<'a> Lower<'a> {
             self.known_arms = g.checks.clone();
             let in_range = self.in_range.clone();
             self.in_range.extend(g.no_overflow.iter().copied());
+            let no_polls = HashSet::default();
+            let fast_cx = BlockCx { bound_array: g.bound_array, headers: if g.packed { &no_polls } else { &headers }, ..cx_blocks };
             for blk in f.blocks.iter().filter(|b| g.body.contains(&b.id)) {
-                self.lower_block(f, blk, &cx_blocks, Some(&g.covered))?;
+                self.lower_block(f, blk, &fast_cx, Some(&g.covered))?;
             }
             self.in_range = in_range;
             self.known_arms.clear();
@@ -8565,7 +8607,12 @@ impl<'a> Lower<'a> {
     fn guard_check(&mut self, f: &MirFunc, g: &GuardLoop, dropped: &HashSet<ValueId>) -> cranelift_codegen::ir::Value {
         let s = self.get(f, g.iv);
         let s = self.coerce(s, types::I64);
-        let n = self.get(f, g.bound);
+        let n = if let Some(array) = g.bound_array {
+            self.ensure_view(f, array);
+            self.view_len(self.views[&array])
+        } else {
+            self.get(f, g.bound)
+        };
         let n = self.coerce(n, types::I64);
         let s_ok = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, s, 0);
         let runs = self.b.ins().icmp(IntCC::SignedGreaterThan, n, s);
@@ -8605,7 +8652,7 @@ impl<'a> Lower<'a> {
             all = self.b.ins().band(all, lt);
         }
         for (array, view, cks) in &g.arrays {
-            if dropped.contains(array) {
+            if g.packed || dropped.contains(array) {
                 self.ensure_view(f, *array);
             }
             let vars = self.views[array];
@@ -8663,6 +8710,7 @@ impl<'a> Lower<'a> {
         let tail = self.body_index.is_some_and(|i| self.plan.tail_sites.get(&i).is_some_and(|b| b.contains(&blk.id)));
         let segments = if array_slots().inline_view { rmw_segments(f, blk, &self.singles, viewed) } else { HashMap::default() };
         self.anchored.clear();
+        self.vectors.clear();
         let mut ii = 0;
         let memory_join = self.pair_memory(f);
         if self.packed_sum(f) {
@@ -8724,6 +8772,14 @@ impl<'a> Lower<'a> {
                 ii += 1;
                 continue;
             }
+            if let MirInst::ArrayLen { dest, array } = inst
+                && cx.bound_array == Some(*array)
+            {
+                let n = self.view_len(self.views[array]);
+                self.set(f, *dest, n);
+                ii += 1;
+                continue;
+            }
             self.lower_inst(f, inst, covered, None, viewed, edge_bound)?;
             // A successful resume validated and rooted this handle. Snapshot
             // its tag before another call can advance it. The payload already
@@ -8775,6 +8831,17 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         self.at(Some(f.op_loc(inst.dest())));
+        if let Some(covered) = covered
+            && let MirInst::Call { target, args, dest, dest_hi, dest_more } = inst
+            && let Some(&op) = self.plan.pair_access.get(target)
+            && dest_more.is_empty() && op.accepts(f, args, *dest, *dest_hi)
+            && covered.contains(&(args[0], args[1]))
+        {
+            if let Some(v) = self.vector_access(f, op, args, *dest) {
+                self.set_pair(f, *dest, dest_hi.unwrap(), v);
+            }
+            return Ok(());
+        }
         self.guarded_now = match inst {
             MirInst::Index { array, index, .. } | MirInst::StoreIndex { array, index, .. }
                 if covered.is_some_and(|c| c.contains(&(*array, *index))) || unchecked == Some((*array, *index)) =>
@@ -10756,8 +10823,29 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Keep the ordinary scalar-pair ABI. In a chain, Cranelift can see
-    /// both the extracts and the next inserts without an intervening call.
+    fn pair_value(&mut self, f: &MirFunc, lo: ValueId, hi: ValueId) -> cranelift_codegen::ir::Value {
+        if let Some(&v) = self.vectors.get(&(lo, hi)) {
+            return v;
+        }
+        if let Some(&var) = self.vector_phis.get(&(lo, hi)) {
+            return self.b.use_var(var);
+        }
+        let ty = Self::vec_ty(cl_ty(ty_of(f, lo)));
+        let (a, b) = (self.get(f, lo), self.get(f, hi));
+        let v = self.b.ins().scalar_to_vector(ty, a);
+        self.b.ins().insertlane(v, b, 1)
+    }
+
+    fn set_pair(&mut self, f: &MirFunc, lo: ValueId, hi: ValueId, result: cranelift_codegen::ir::Value) {
+        if ty_of(f, lo) == ty_of(f, hi) && self.b.func.dfg.value_type(result).lane_type() == cl_ty(ty_of(f, lo)) {
+            self.vectors.insert((lo, hi), result);
+        }
+        let x = self.b.ins().extractlane(result, 0);
+        let y = self.b.ins().extractlane(result, 1);
+        self.set(f, lo, x);
+        self.set(f, hi, y);
+    }
+
     fn emit_pair_op(&mut self, f: &MirFunc, op: PairOp, args: &[ValueId], lo: ValueId, hi: ValueId) -> Result<(), String> {
         if let PairOp::Splat(width) = op {
             let x = self.get(f, args[0]);
@@ -10777,15 +10865,8 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        let ty = Self::vec_ty(cl_ty(op.lane()));
-        let mut pack = |i: usize| {
-            let a = self.get(f, args[i]);
-            let b = self.get(f, args[i + 1]);
-            let v = self.b.ins().scalar_to_vector(ty, a);
-            self.b.ins().insertlane(v, b, 1)
-        };
-        let a = pack(0);
-        let b = if args.len() == 2 { a } else { pack(2) };
+        let a = self.pair_value(f, args[0], args[1]);
+        let b = if args.len() == 2 { a } else { self.pair_value(f, args[2], args[3]) };
         let result = match op {
             PairOp::Packed(width, kind) => self.packed(width, kind, a, b),
             PairOp::Float(bin) => self.fbin(bin, a, b)?,
@@ -10797,10 +10878,7 @@ impl<'a> Lower<'a> {
             PairOp::Xor => self.b.ins().bxor(a, b),
             PairOp::Splat(_) => unreachable!(),
         };
-        let x = self.b.ins().extractlane(result, 0);
-        let y = self.b.ins().extractlane(result, 1);
-        self.set(f, lo, x);
-        self.set(f, hi, y);
+        self.set_pair(f, lo, hi, result);
         Ok(())
     }
 
@@ -10814,6 +10892,13 @@ impl<'a> Lower<'a> {
         {
             return self.emit_pair_op(f, op, args, dest, hi);
         }
+        let join = if dest_more.is_empty() && !self.is_pad
+            && let Some(&access) = self.plan.pair_access.get(&target)
+            && access.accepts(f, args, dest, dest_hi)
+            && self.views.contains_key(&args[0])
+        {
+            Some(self.emit_access(f, access, args, dest, dest_hi, true))
+        } else { None };
         let (dest, dest_hi) = (&dest, &dest_hi);
         let (callee, fref, vals) = self.call_words(f, target, args)?;
         let roots = if self.plan.may_gc.contains(&callee) { self.epoch_mark() } else { None };
@@ -10848,6 +10933,17 @@ impl<'a> Lower<'a> {
             }
             for (w, &x) in dest_more.iter().zip(&results[2..]) {
                 self.set(f, *w, x);
+            }
+        }
+        if let Some(join) = join {
+            if let Some(hi) = *dest_hi {
+                let v = self.pair_value(f, *dest, hi);
+                self.b.ins().jump(join, &[v.into()]);
+                self.b.switch_to_block(join);
+                self.set_pair(f, *dest, hi, self.b.block_params(join)[0]);
+            } else {
+                self.b.ins().jump(join, &[]);
+                self.b.switch_to_block(join);
             }
         }
         self.view_of(f, *dest);
@@ -14664,6 +14760,20 @@ impl<'a> Lower<'a> {
                 moves.push((*dest, *v));
             }
         }
+        // Preserve the packed value on both edges of an accumulator.
+        // Read before defining any destination (parallel phi moves).
+        let mut packed = Vec::new();
+        if !self.vector_phis.is_empty() {
+            for pair in moves.windows(2) {
+                let [(lo, a), (hi, b)] = pair else { unreachable!() };
+                if let Some(&var) = self.vector_phis.get(&(*lo, *hi)) {
+                    packed.push((var, self.pair_value(f, *a, *b)));
+                }
+            }
+        }
+        for (var, value) in packed {
+            self.b.def_var(var, value);
+        }
         // Read every source first: one φ may read another φ of this block.
         let vals: Vec<_> = moves.iter().map(|&(_, v)| self.get(f, v)).collect();
         // A viewed φ takes its source's word view along the edge (no
@@ -15631,7 +15741,7 @@ mod tests {
         f.blocks[2].term = Some(Terminator::Jump { dest: b(1) });
         f.blocks[3].term = Some(Terminator::Return { lo: None, hi: None, more: vec![] });
         let viewed = HashSet::from_iter([v(0), v(1)]);
-        let guarded = |f: &MirFunc| guard_loops(f, &f.preds(), &viewed, &single_values(f)).iter().any(|g| g.covered.contains(&(v(0), v(5))));
+        let guarded = |f: &MirFunc| guard_loops(f, &f.preds(), &viewed, &single_values(f), None).iter().any(|g| g.covered.contains(&(v(0), v(5))));
         assert!(guarded(&f));
         // A different parameter could alias the array being read.
         f.blocks[2].insts.push(MirInst::StoreIndex {

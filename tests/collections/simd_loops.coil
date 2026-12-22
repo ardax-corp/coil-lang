@@ -1,0 +1,85 @@
+use tests::assert;
+use task::{scope, Scope, TaskError};
+use simd::{load2, store2, add2, mul2, iload2, istore2, imul2};
+
+#[inline(never)]
+fn pairs(Vec<float> a, Vec<float> b, Vec<float> out, int start, int end) -> Vec<float> {
+    let i = start;
+    while i + 1 < end {
+        let v = load2(a, i);
+        store2(out, i, add2(mul2(v, v), load2(b, i)));
+        i += 2;
+    }
+    return out;
+}
+
+test("guarded pairs respect offsets, tails and short views") {
+    let a = Vec::from([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let b = Vec::from([0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+    let out = pairs(a, b, a, black_box(1), 6);
+    assert!(load2(out, 0) == (1.0, 5.0));
+    assert!(load2(out, 2) == (11.0, 19.0));
+    assert!(load2(out, 4) == (29.0, 6.0));
+    // The guard fails but the last incomplete pair is never accessed.
+    let short = Vec::from([0.0, 1.0]);
+    assert!(load2(pairs(b, short, short, 0, black_box(3)), 0) == (0.0, 2.0));
+}
+
+test("an invalid second block traps on the checked path") {
+    let bad = scope(fn (Scope s) {
+        let _ = s.spawn(fn () {
+            let a = Vec::from([1.0, 2.0, 3.0, 4.0]);
+            let short = Vec::from([1.0, 2.0, 3.0]);
+            let _ = pairs(a, a, short, 0, black_box(4));
+            return 0;
+        });
+        0
+    });
+    assert!(
+        match bad {
+            Result::Err(TaskError::Panicked(_)) => true,
+            default => false,
+        },
+    );
+}
+
+#[inline(never)]
+fn scan_pairs(Vec<float> a, int start) -> (float, float) {
+    let acc = (1.0, -1.0);
+    let i = start;
+    while i + 1 < a.len() {
+        acc = add2(acc, load2(a, i));
+        i += 2;
+    }
+    return acc;
+}
+
+test("a pair accumulator keeps both lanes across the loop and the exit") {
+    let a = Vec::from([1.0, 3.0, 5.0, 7.0, 9.0]);
+    assert!(scan_pairs(a, black_box(0)) == (7.0, 9.0));
+    assert!(scan_pairs(a, black_box(1)) == (11.0, 13.0));
+    assert!(scan_pairs(a, black_box(4)) == (1.0, -1.0));
+}
+
+#[inline(never)]
+fn scale_pairs(Vec<int> a) -> Vec<int> {
+    let i = 0;
+    while i + 1 < a.len() {
+        istore2(a, i, imul2(iload2(a, i), (2, -1)));
+        i += 2;
+    }
+    return a;
+}
+
+test("integer pair updates wrap and preserve the original vector") {
+    let max = black_box(9223372036854775807);
+    let min = 0 - max - 1;
+    let a = Vec::from([max, min, 7, 9, 5]);
+    let original = a;
+    let b = scale_pairs(a);
+    assert!(iload2(b, 0) == (-2, min));
+    assert!(iload2(b, 2) == (14, -9));
+    assert!(b[4] == 5);
+    assert!(iload2(original, 0) == (max, min));
+    assert!(iload2(a, 0) == (-2, min));
+}

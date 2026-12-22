@@ -347,15 +347,21 @@ impl Lower<'_> {
         self.set(f, dest, result);
         true
     }
+}
 
-    // Only complete word-pair and byte-block bodies. A view guarantees
-    // unboxed contiguous storage. Any other representation, negative
-    // index or short tail executes the original checked instructions.
-    pub(super) fn pair_memory(&mut self, f: &MirFunc) -> Option<Block> {
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Access {
+    pub(super) store: bool,
+    bytes: bool,
+    lane: MirTy,
+}
+
+impl Access {
+    fn body(f: &MirFunc) -> Option<(Self, ValueId, ValueId, ValueId)> {
         let [block] = f.blocks.as_slice() else {
             return None;
         };
-        if self.is_pad || f.cleanup.is_some() || !f.homes.is_empty() || is_generator(f) {
+        if f.cleanup.is_some() || !f.homes.is_empty() || is_generator(f) {
             return None;
         }
         let [array, i, args @ ..] = f.params.as_slice() else {
@@ -404,27 +410,104 @@ impl Lower<'_> {
             }
         };
         let ty = ty_of(f, x);
-        if ty != ty_of(f, y)
-            || !matches!(ty, MirTy::I64 | MirTy::F64)
-            || !self.views.contains_key(array)
-            || self.singles.loads.contains_key(&x)
-            || self.singles.loads.contains_key(&y)
+        if ty != ty_of(f, y) || !matches!(ty, MirTy::I64 | MirTy::F64) {
+            return None;
+        }
+        Some((Self { store, bytes, lane: ty }, *lo, x, y))
+    }
+
+    pub(super) fn recognize(f: &MirFunc) -> Option<Self> {
+        let (op, _, x, y) = Self::body(f)?;
+        let singles = single_values(f);
+        (!singles.loads.contains_key(&x) && !singles.loads.contains_key(&y)).then_some(op)
+    }
+
+    // Only substitute the path for a valid range. Prove it does exactly
+    // one recognized write, passing the parameters unchanged. Out-of-range
+    // calls still run the original body, including its panic and cleanup.
+    pub(super) fn checked_store(f: &MirFunc, writers: &HashMap<Label, Self>) -> Option<Self> {
+        let [entry, check, write, _] = f.blocks.as_slice() else {
+            return None;
+        };
+        let [array, index, _, _] = f.params.as_slice() else {
+            return None;
+        };
+        if entry.id != f.entry || is_generator(f) {
+            return None;
+        }
+        let [
+            MirInst::Const { dest: zero, c: MirConst::I64(0) },
+            MirInst::Cmp { dest: neg, op: MirCmpOp::Lt, ty: MirTy::I64, lhs: i, rhs: z },
+            MirInst::Const { c: MirConst::Bool(true), .. },
+        ] = entry.insts.as_slice()
+        else {
+            return None;
+        };
+        if i != index || z != zero || !matches!(entry.term, Some(Terminator::Br { cond, not_taken, .. }) if cond == *neg && not_taken == check.id) {
+            return None;
+        }
+        let [
+            MirInst::ArrayLen { dest: len, array: a },
+            MirInst::Const { dest: count, c: MirConst::I64(width) },
+            MirInst::Bin { dest: limit, op: MirBinOp::Sub, ty: MirTy::I64, lhs: n, rhs: k },
+            MirInst::Cmp { dest: past, op: MirCmpOp::Gt, ty: MirTy::I64, lhs: j, rhs: end },
+        ] = check.insts.as_slice()
+        else {
+            return None;
+        };
+        if a != array
+            || n != len
+            || k != count
+            || j != index
+            || end != limit
+            || !matches!(check.term, Some(Terminator::Br { cond, not_taken, .. }) if cond == *past && not_taken == write.id)
         {
             return None;
         }
+        let [MirInst::Call { target, args, dest_hi: None, dest_more, .. }, MirInst::Const { dest, c: MirConst::I64(0) }] = write.insts.as_slice() else {
+            return None;
+        };
+        let op = *writers.get(target)?;
+        (op.store
+            && *width == if op.bytes { 16 } else { 2 }
+            && args == &f.params
+            && dest_more.is_empty()
+            && matches!(&write.term, Some(Terminator::Return { lo: Some(ret), hi: None, more }) if ret == dest && more.is_empty()))
+        .then_some(op)
+    }
+
+    pub(super) fn accepts(self, f: &MirFunc, args: &[ValueId], dest: ValueId, hi: Option<ValueId>) -> bool {
+        let [array, index, rest @ ..] = args else {
+            return false;
+        };
+        ty_of(f, *array) == MirTy::HeapRef
+            && ty_of(f, *index) == MirTy::I64
+            && if self.store {
+                hi.is_none() && ty_of(f, dest) == MirTy::I64 && rest.len() == 2 && rest.iter().all(|&x| ty_of(f, x) == self.lane)
+            } else {
+                rest.is_empty() && ty_of(f, dest) == self.lane && hi.is_some_and(|x| ty_of(f, x) == self.lane)
+            }
+    }
+}
+
+impl Lower<'_> {
+    pub(super) fn pair_memory(&mut self, f: &MirFunc) -> Option<Block> {
+        let (access, lo, x, y) = Access::body(f)?;
+        if self.is_pad || !self.views.contains_key(&f.params[0]) || self.singles.loads.contains_key(&x) || self.singles.loads.contains_key(&y) {
+            return None;
+        }
+        Some(self.emit_access(f, access, &f.params, lo, Some(y), false))
+    }
+
+    // Emit the fast path against the caller's cached view. Leave the builder
+    // on the slow edge for either the original call or the checked MIR.
+    pub(super) fn emit_access(&mut self, f: &MirFunc, access: Access, args: &[ValueId], lo: ValueId, hi: Option<ValueId>, at_call: bool) -> Block {
+        let Access { bytes, lane: ty, .. } = access;
+        let (array, i) = (&args[0], &args[1]);
         self.ensure_view(f, *array);
         let i = self.get(f, *i);
         let view = self.views[array];
-        // For stores the byte view returned by the generic helper is
-        // read-only. Read the backing pointer from the array itself,
-        // as in bytes_store_guard, after the write view notes the edit.
-        let (ptr, n) = if bytes && store {
-            let array = self.get(f, *array);
-            let [_, p, _, len, _] = self.inline_view(array);
-            (p, len)
-        } else {
-            (self.b.use_var(view.ptr), self.b.use_var(if bytes { view.bytes } else { view.words }))
-        };
+        let n = self.b.use_var(if bytes { view.bytes } else { view.words });
         let j = self.b.ins().iadd_imm_s(i, if bytes { 15 } else { 1 });
         let first = self.b.ins().icmp(IntCC::UnsignedLessThan, i, n);
         let last = self.b.ins().icmp(IntCC::UnsignedLessThan, j, n);
@@ -432,26 +515,166 @@ impl Lower<'_> {
         let (fast, slow, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.ins().brif(fits, fast, &[], slow, &[]);
         self.b.switch_to_block(fast);
-        let addr = if bytes { self.b.ins().iadd(ptr, i) } else { self.element(*array, i) };
+        if let Some(v) = self.vector_access(f, access, args, lo) {
+            if at_call {
+                self.b.append_block_param(join, Self::vec_ty(cl_ty(ty)));
+                self.b.ins().jump(join, &[v.into()]);
+            } else {
+                let a = self.b.ins().extractlane(v, 0);
+                let b = self.b.ins().extractlane(v, 1);
+                self.set(f, lo, a);
+                self.set(f, hi.unwrap(), b);
+                self.b.ins().jump(join, &[]);
+            }
+        } else {
+            self.b.ins().jump(join, &[]);
+        }
+        self.b.set_cold_block(slow);
+        self.b.switch_to_block(slow);
+        join
+    }
+    pub(super) fn vector_access(&mut self, f: &MirFunc, access: Access, args: &[ValueId], lo: ValueId) -> Option<Value> {
+        let Access { store, bytes, lane: ty } = access;
+        let array = &args[0];
+        let i = self.get(f, args[1]);
+        let view = self.views[array];
+        let addr = if bytes {
+            // The read view proves the byte layout and range. As in
+            // bytes_store_guard, derive the writable pointer from the array.
+            let ptr = if store {
+                let a = self.get(f, *array);
+                self.b.ins().load(types::I64, MemFlagsData::trusted(), a, array_slots().bytes_ptr_at as i32)
+            } else {
+                self.b.use_var(view.ptr)
+            };
+            self.b.ins().iadd(ptr, i)
+        } else {
+            self.element(*array, i)
+        };
         let flags = MemFlagsData::new().with_notrap();
         let vt = Self::vec_ty(cl_ty(ty));
         if store {
-            let (a, b) = (self.get(f, x), self.get(f, y));
-            let v = self.b.ins().scalar_to_vector(vt, a);
-            let v = self.b.ins().insertlane(v, b, 1);
+            let v = self.pair_value(f, args[2], args[3]);
             self.b.ins().store(flags, v, addr, 0);
             let zero = self.b.ins().iconst(types::I64, 0);
-            self.set(f, *lo, zero);
+            self.set(f, lo, zero);
+            None
         } else {
-            let v = self.b.ins().load(vt, flags, addr, 0);
-            let a = self.b.ins().extractlane(v, 0);
-            let b = self.b.ins().extractlane(v, 1);
-            self.set(f, x, a);
-            self.set(f, y, b);
+            Some(self.b.ins().load(vt, flags, addr, 0))
         }
-        self.b.ins().jump(join, &[]);
-        self.b.switch_to_block(slow);
-        Some(join)
+    }
+
+    // Keep a vector alongside consecutive float phis of a recurrent pair
+    // operation. Only unconditional incoming edges use edge_phis on every
+    // path. Scalar uses and exits still read the ordinary MIR variables.
+    pub(super) fn declare_vector_phis(&mut self, f: &MirFunc, preds: &[Vec<BlockId>]) {
+        for (header, latch) in back_edges(preds) {
+            if header == f.entry
+                || preds[header.index()].len() != 2
+                || !preds[header.index()].iter().all(|&b| matches!(f.block(b).term, Some(Terminator::Jump { dest }) if dest == header))
+            {
+                continue;
+            }
+            let update = |inst: &MirInst| {
+                let MirInst::Phi { dest, ty: MirTy::F64, args } = inst else { return None };
+                if self.singles.vars.contains(dest) || args.iter().any(|(_, v)| ty_of(f, *v) != MirTy::F64 || self.singles.vars.contains(v)) {
+                    return None;
+                }
+                Some((*dest, args.iter().find(|(b, _)| *b == latch)?.1))
+            };
+            for pair in f.block(header).insts.windows(2) {
+                let (Some((lo, x)), Some((hi, y))) = (update(&pair[0]), update(&pair[1])) else { continue };
+                if f.block(latch).insts.iter().any(|i| {
+                    let MirInst::Call { dest, dest_hi: Some(second), dest_more, target, args } = i else { return false };
+                    *dest == x
+                        && *second == y
+                        && dest_more.is_empty()
+                        && args.as_chunks::<2>().0.contains(&[lo, hi])
+                        && self
+                            .by_label
+                            .get(target)
+                            .and_then(|i| self.plan.pair_ops.get(i))
+                            .is_some_and(|op| matches!(op, PairOp::Float(_)) && op.accepts(f, args))
+                }) {
+                    self.vector_phis.insert((lo, hi), self.b.declare_var(types::F64X2));
+                }
+            }
+        }
+    }
+
+    // A block loop checks its last lane (i + W - 1 < n) and advances
+    // by W. The ordinary loop guard proves [start,n) fits every view.
+    // Only non-allocating operations survive in the checked copy. No
+    // resizing, unknown calls or intermediate polls can invalidate it.
+    pub(super) fn block_loop(&self, f: &MirFunc, header: BlockId, latch: BlockId, bound: ValueId, last: ValueId, invariant: bool) -> Option<GuardLoop> {
+        let h = f.block(header);
+        let l = f.block(latch);
+        let [prefix @ .., MirInst::Cmp { dest: cmp, .. }] = h.insts.as_slice() else { return None };
+        let (prefix, bound_array) = match prefix {
+            [rest @ .., MirInst::ArrayLen { dest, array }] if *dest == bound && f.params.contains(array) => (rest, Some(*array)),
+            _ if invariant => (prefix, None),
+            _ => return None,
+        };
+        let [phis @ .., MirInst::Bin { dest, op: MirBinOp::Add, ty: MirTy::I64, lhs: iv, rhs: offset }] = prefix else { return None };
+        if *dest != last
+            || !matches!(h.term, Some(Terminator::Br { cond, taken, .. }) if cond == *cmp && taken == latch)
+            || !matches!(l.term, Some(Terminator::Jump { dest }) if dest == header)
+            || !phis.iter().all(|i| matches!(i, MirInst::Phi { .. }))
+        {
+            return None;
+        }
+        let MirInst::Phi { args, .. } = phis.iter().find(|i| i.dest() == *iv)? else { return None };
+        let step = args.iter().find(|(from, _)| *from == latch)?.1;
+        let width = const_i64(f, *offset)?.checked_add(1)?;
+        if !matches!(width, 2 | 16) {
+            return None;
+        }
+        let mut arrays = Vec::new();
+        let mut covered = HashSet::default();
+        for inst in &l.insts {
+            match inst {
+                MirInst::Bin { dest, op: MirBinOp::Add, ty: MirTy::I64, lhs, rhs } if *dest == step && lhs == iv && const_i64(f, *rhs) == Some(width) => {}
+                MirInst::Const { .. } if inst.dest() != step => {}
+                MirInst::Call { target, args, dest, dest_hi, dest_more } if dest_more.is_empty() && *dest != step && *dest_hi != Some(step) => {
+                    if let Some(&op) = self.plan.pair_access.get(target) {
+                        if !op.accepts(f, args, *dest, *dest_hi)
+                            || args[1] != *iv
+                            || !f.params.contains(&args[0])
+                            || !self.views.contains_key(&args[0])
+                            || op.bytes != (width == 16)
+                        {
+                            return None;
+                        }
+                        let view = if op.bytes { GuardView::Bytes } else { GuardView::Words { store: op.store } };
+                        arrays.push((args[0], view, vec![Affine { c: 1, k: 0, terms: vec![] }]));
+                        covered.insert((args[0], *iv));
+                    } else {
+                        let op = *self.plan.pair_ops.get(self.by_label.get(target)?)?;
+                        if dest_hi.is_none() || !self.supports_pair(op) || !op.accepts(f, args) {
+                            return None;
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if self.is_pad || arrays.is_empty() || bound_array.is_some_and(|a| !covered.contains(&(a, *iv))) || !l.insts.iter().any(|i| i.dest() == step) {
+            return None;
+        }
+        Some(GuardLoop {
+            header,
+            body: HashSet::from_iter([header, latch]),
+            iv: *iv,
+            bound,
+            arrays,
+            covered,
+            checks: HashMap::default(),
+            bounds: vec![],
+            terms: vec![],
+            no_overflow: HashSet::from_iter([last, step]),
+            packed: true,
+            bound_array,
+        })
     }
 }
 
