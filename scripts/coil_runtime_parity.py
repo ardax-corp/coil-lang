@@ -31,7 +31,7 @@ lines says: the arguments, then what else that run has.
 
 Each run starts in an empty directory with those files (a name that ends in
 `/` is a directory) and, but for `env`,
-no environment of its own; what it leaves there is compared too.
+no environment of its own but the hash seed; what it leaves there is compared too.
 
     scripts/coil_runtime_parity.py target/release/coil tests \\
         --target aarch64-unknown-linux-gnu --cc aarch64-linux-gnu-gcc \\
@@ -239,6 +239,8 @@ def main():
     parser.add_argument("--runner", default="", help="the command that runs its executables")
     args = parser.parse_args(argv[: argv.index("--")] if "--" in argv else argv)
 
+    # Both executables hash with one seed: a program may print a hash.
+    os.environ.setdefault("COIL_HASH_SEED", "1")
     part, of = map(int, args.shard.split("/"))
     files = list(sources(args.paths))[part - 1 :: of]
     cross = Cross(args.target, args.cc, args.runner)
