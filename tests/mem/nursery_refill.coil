@@ -1,3 +1,4 @@
+// @skip coil-runtime reads the ordinary runtime's chunk lists
 // The nursery refill in Coil (docs/internals/memory-in-coil.md, step 9a):
 // a young size class whose chunk is spent takes its next chunk through the
 // slab's `refill` (`mem::slab::refill`), which moves a spare chunk to the

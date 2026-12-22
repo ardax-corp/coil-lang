@@ -1,0 +1,22 @@
+use env::exit;
+
+class Codec {
+    pub spec: int,
+}
+
+impl Codec {
+    pub static fn v1() -> Codec {
+        return new Codec(1);
+    }
+
+    pub fn version() -> int {
+        return self.spec;
+    }
+}
+
+fn main() {
+    let c = Codec::v1();
+    if c.version() != 1 || c.spec != 1 {
+        exit(23);
+    }
+}

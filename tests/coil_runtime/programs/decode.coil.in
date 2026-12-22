@@ -1,0 +1,29 @@
+// @run []
+// @run ["x"]
+// @run ["x", "x"]
+// @run ["x", "x", "x"]
+use env::args;
+use io::{write, stdout};
+use string::to_bytes;
+
+fn decode(Vec<byte> data) -> string {
+    return string::from_bytes(data).ok() ?? "invalid";
+}
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    let b: Vec<byte> = Vec::with_capacity(4);
+    if a.len() > 1 {
+        b.push(207 as byte);
+    }
+    if a.len() > 2 {
+        b.push(128 as byte);
+    }
+    if a.len() > 3 {
+        b.push(0 as byte);
+    }
+    let _ = write(stdout(), to_bytes(decode(b)));
+}

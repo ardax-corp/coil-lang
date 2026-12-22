@@ -1,0 +1,25 @@
+// @needs unix
+// @run ["/usr/bin/printf", "<%s>", "a b", "π🍎", "$HOME", "; echo bad", "*.coil", "", "\"quoted\""]
+// @run ["/bin/sh", "-c", "exit 37"]
+// @run ["/bin/sh", "-c", "kill -TERM $$"]
+// @run ["./missing"]
+use process::exec;
+use env::{args, exit};
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    let v: Vec<string> = Vec::new();
+    let i = 2;
+    while i < a.len() {
+        v.push(a[i]);
+        i += 1;
+    }
+    let n = match exec(a[1], v) {
+        Result::Ok(x) => x,
+        Result::Err(_) => 71,
+    };
+    exit(n);
+}

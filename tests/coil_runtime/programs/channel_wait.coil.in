@@ -1,0 +1,73 @@
+// @run [] {"env": {"COIL_MAX_WORKER_THREADS": "2"}}
+use thread::{Sender, Receiver, channel, send, recv, try_recv, close, ChannelError, SharedBuffer, spawn, join};
+
+class Pcm {
+    pub slot: int,
+    pub generation: int,
+    pub samples: SharedBuffer<float>,
+}
+
+static let pcm_link: Result<(Sender<Pcm>, Receiver<Pcm>), ChannelError> = channel();
+
+fn wait_closed((Receiver<int>, Sender<int>) ends) -> int {
+    let _ = send(ends[1], 1);
+    return match recv(ends[0]) {
+        Result::Ok(_) => 1,
+        Result::Err(e) => match e {
+            ChannelError::Closed => 0,
+            default => 2,
+        },
+    };
+}
+
+fn main() {
+    let (tx, rx) = pcm_link?;
+    let empty = match try_recv(rx) {
+        Result::Ok(_) => false,
+        Result::Err(e) => match e {
+            ChannelError::Empty => true,
+            default => false,
+        },
+    };
+    if !empty {
+        panic "new queue";
+    }
+    let b: SharedBuffer<float> = SharedBuffer::new(3);
+    send(tx, new Pcm(7, 13, b))?;
+    send(tx, new Pcm(8, 14, b))?;
+    b.set(0, 1.5);
+    close(tx)?;
+    close(tx)?;
+    let p = try_recv(rx)?;
+    if p.slot != 7 || p.generation != 13 || p.samples.get(0) != 1.5 {
+        panic "pcm";
+    }
+    p.samples.set(1, 2.5);
+    let q = recv(rx)?;
+    if q.slot != 8 || q.samples.get(1) != 2.5 {
+        panic "fifo";
+    }
+    match send(tx, q) {
+        Result::Ok(_) => panic "closed send",
+        Result::Err(_) => {},
+    }
+    match try_recv(rx) {
+        Result::Ok(_) => panic "closed recv",
+        Result::Err(_) => {},
+    }
+    let (stop, wait) = channel()?;
+    let (notify, ready) = channel()?;
+    let worker = match spawn(wait_closed, (wait, notify)) {
+        Result::Ok(t) => t,
+        Result::Err(_) => panic "spawn",
+    };
+    let _ = recv(ready)?;
+    close(stop)?;
+    let code = match join(worker) {
+        Result::Ok(n) => n,
+        Result::Err(_) => panic "join",
+    };
+    if code != 0 {
+        panic "wait";
+    }
+}

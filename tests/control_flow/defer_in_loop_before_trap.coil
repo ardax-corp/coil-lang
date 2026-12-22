@@ -1,3 +1,4 @@
+// @skip coil-runtime string appends do not grow in place there yet: the realtime report counts one more object
 // A `defer` armed in a loop runs when code after it in the same iteration
 // panics, also once the loop's invariant code moves ahead of the loop: a
 // division by a loop-invariant zero stays behind the `defer` (#3201).

@@ -1,0 +1,22 @@
+// @run []
+// @run [] {"env": {"APP_VALUE": ""}}
+// @run [] {"env": {"APP_VALUE": "bad"}}
+// @run [] {"env": {"APP_VALUE": "42"}}
+// @run [] {"env": {"APP_VALUE": "0"}}
+use env::{var, exit};
+use conv::parse_int;
+
+fn read_number(string name, int fallback) -> int {
+    let v = var(name).ok() ?? "";
+    if v == "" {
+        return fallback;
+    }
+    return match parse_int(v) {
+        Result::Ok(n) => n,
+        Result::Err(_) => fallback,
+    };
+}
+
+fn main() {
+    exit(read_number("APP_VALUE", 7));
+}

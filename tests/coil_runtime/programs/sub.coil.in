@@ -1,0 +1,23 @@
+// @run [""]
+// @run ["abc"]
+// @run ["π"]
+use env::{args, exit};
+use io::{stdout, write};
+use string::to_bytes;
+use text::Text;
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    match a[1].slice(0, 1) {
+        Result::Ok(x) => {
+            let _ = write(stdout(), to_bytes(x));
+        },
+        Result::Err(e) => {
+            let _ = write(stdout(), to_bytes(e));
+            exit(22);
+        },
+    }
+}

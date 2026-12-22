@@ -1,0 +1,34 @@
+use env::exit;
+
+class Group {
+    pub values: Vec<int>,
+    pub more: Vec<string>,
+}
+
+impl Group {
+    pub static fn sized(int n) -> Group {
+        let cap = n;
+        if cap < 4 {
+            cap = 4;
+        }
+        return new Group(Vec::with_capacity(cap), Vec::new());
+    }
+}
+
+static let g: readonly Group = readonly Group::sized(0);
+
+class Token {
+    pub id: int,
+}
+
+impl Token {
+    fn drop() {
+        let _ = self.id;
+    }
+}
+
+fn main() {
+    if g.values.len() != 0 || g.more.len() != 0 {
+        exit(22);
+    }
+}

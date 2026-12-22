@@ -1,0 +1,30 @@
+use io::{write, stdout};
+use string::to_bytes;
+use env::exit;
+
+static let state: int = 7;
+
+class Guard {
+    pub n: int,
+}
+
+impl Guard {
+    fn drop() {
+        let _ = write(stdout(), to_bytes("released"));
+    }
+}
+
+#[inline(never)]
+fn update(int next) -> int {
+    let guard = new Guard(next);
+    let old = state;
+    state = guard.n;
+    return old;
+}
+
+fn main() {
+    let prev = update(9);
+    if prev != 7 || state != 9 {
+        exit(67);
+    }
+}

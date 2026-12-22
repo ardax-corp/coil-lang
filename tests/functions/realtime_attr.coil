@@ -1,3 +1,4 @@
+// @skip coil-runtime its strings are made before main: no realtime report counts them
 // `#[realtime]` changes no result: every return path, a `?`, a panic-free
 // nested call and a method leave through its exit, and its loops run on
 // the calling thread.

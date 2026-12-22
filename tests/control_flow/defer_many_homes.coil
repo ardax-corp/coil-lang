@@ -1,3 +1,4 @@
+// @xfail coil-runtime #3525 the ordinary runtime loses the panic
 // A body with more than 64 `defer` homes (each capture of each `defer` is
 // one): native code compiles it, and each home, heap words among them,
 // survives a collection before the defers run (#2307).

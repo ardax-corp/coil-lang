@@ -1,0 +1,34 @@
+use env::exit;
+
+static let labels: Vec<string> = ["a", "β", "c"];
+
+static let data: Vec<byte> = Vec::new();
+
+static let ready: bool = false;
+
+static let code: int = -1;
+
+fn set(bool value, int n) {
+    ready = value;
+    code = n;
+}
+
+fn main() {
+    if labels.len() != 3 || data.len() != 0 {
+        exit(19);
+    }
+    if !(labels[1] == "β") {
+        exit(20);
+    }
+    if ready || code != -1 {
+        exit(21);
+    }
+    set(true, 4294967555);
+    if !ready || code != 4294967555 {
+        exit(22);
+    }
+    set(false, -1);
+    if ready || code != -1 {
+        exit(23);
+    }
+}

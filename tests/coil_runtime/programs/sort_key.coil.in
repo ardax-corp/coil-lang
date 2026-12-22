@@ -1,0 +1,29 @@
+use text::{Searchable, Text};
+use collections::sort_by;
+use env::exit;
+
+fn prefix(string row) -> string {
+    let parts = row.split("\t");
+    if parts.len() > 0 {
+        return parts[0];
+    }
+    return "";
+}
+
+fn main() {
+    let rows: Vec<string> = Vec::new();
+    rows.push("π\tfirst");
+    rows.push("a\tmiddle");
+    rows.push("π\tlast");
+    let output = sort_by(rows, prefix);
+    if output.len() != 3 || output[0] != "a\tmiddle" {
+        exit(2);
+    }
+    if output[1] != "π\tfirst" || output[2] != "π\tlast" {
+        exit(3);
+    }
+    if rows[0] != "π\tfirst" {
+        exit(4);
+    }
+    exit(0);
+}

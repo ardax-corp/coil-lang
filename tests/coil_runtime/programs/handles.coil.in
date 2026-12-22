@@ -1,0 +1,64 @@
+// @flags --allow-libc
+// Two different workers, both handles live before either join.
+use thread::{spawn, join};
+use prelude::num::wrapping_add;
+
+extern "c" {
+    fn putchar(int v) -> int;
+}
+
+fn high(int x) -> int {
+    return x | 4294967296;
+}
+
+fn low(int x) -> int {
+    return x ^ 1;
+}
+
+fn main() {
+    let i = 0;
+    while i < 2 {
+        let answer = match spawn(high, 259) {
+            Result::Ok(a) => match spawn(low, 64) {
+                Result::Ok(b) => {
+                    if i == 0 {
+                        let x = match join(a) {
+                            Result::Ok(v) => v,
+                            Result::Err(_) => 0,
+                        };
+                        let y = match join(b) {
+                            Result::Ok(v) => v,
+                            Result::Err(_) => 0,
+                        };
+                        if x == 4294967555 {
+                            y
+                        } else {
+                            63
+                        }
+                    } else {
+                        let y = match join(b) {
+                            Result::Ok(v) => v,
+                            Result::Err(_) => 0,
+                        };
+                        let x = match join(a) {
+                            Result::Ok(v) => v,
+                            Result::Err(_) => 0,
+                        };
+                        if x == 4294967555 {
+                            wrapping_add(y, 1)
+                        } else {
+                            63
+                        }
+                    }
+                },
+                Result::Err(_) => {
+                    let _ = join(a);
+                    49
+                },
+            },
+            Result::Err(_) => 48,
+        };
+        let _ = putchar(answer);
+        i = wrapping_add(i, 1);
+    }
+}

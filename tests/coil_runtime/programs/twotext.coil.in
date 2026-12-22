@@ -1,0 +1,52 @@
+use env::exit;
+use text::Text;
+
+fn fields(string input, bool valid) -> Result<(string, string), string> {
+    if !valid {
+        raise "missing";
+    }
+
+    return (input, input.trim());
+}
+
+fn verify(string s, bool ok) -> bool {
+    return match fields(s, ok) {
+        Result::Ok(pair) => {
+            let (name, value) = pair;
+            name == " π " && value == "π"
+        },
+        Result::Err(e) => !ok && e == "missing",
+    };
+}
+
+fn via_call(string s, bool ok) -> Result<int, string> {
+    let p = fields(s, ok)?;
+    let (a, b) = p;
+    if a != " π " || b != "π" {
+        return 1;
+    }
+    return 0;
+}
+
+fn main() {
+    if !verify(" π ", true) || !verify("", false) {
+        exit(5);
+    }
+    match via_call(" π ", true) {
+        Result::Ok(n) => {
+            if n != 0 {
+                exit(1);
+            }
+        },
+        Result::Err(_) => exit(2),
+    }
+    match via_call("", false) {
+        Result::Ok(n) => exit(3 + n),
+        Result::Err(e) => {
+            if e != "missing" {
+                exit(4);
+            }
+        },
+    }
+    exit(0);
+}

@@ -1,3 +1,4 @@
+// @skip coil-runtime no tracing collector yet
 // The tracing collector (memory strategies, steps 5b and 5c): `collect`
 // marks what the roots and every stack word reach, and frees the traced
 // objects left unmarked. What live locals name stays, also inside a loop
