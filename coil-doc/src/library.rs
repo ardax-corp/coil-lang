@@ -179,6 +179,7 @@ fn builtin_files(source: &BuiltinSource) -> Result<Vec<BuiltinFile>, String> {
                 (m::DERIVE_MODULE, m::DERIVE_SOURCE, "derive"),
                 (m::TASK_MODULE, m::TASK_SOURCE, "task"),
                 (m::PROCESS_MODULE, m::PROCESS_SOURCE, "process"),
+                (m::SIMD_MODULE, m::SIMD_SOURCE, "simd"),
                 (m::SIGNAL_MODULE, m::SIGNAL_SOURCE, "signal"),
                 (m::ARBITRARY_MODULE, m::ARBITRARY_SOURCE, "arbitrary"),
                 (m::CORE_MODULE, m::CORE_SOURCE, "core"),

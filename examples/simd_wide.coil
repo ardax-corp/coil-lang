@@ -1,0 +1,18 @@
+// @output 32 42 56 60\n
+use io::sync::println;
+use string::format;
+use simd::{I64x4, iadd4};
+use target;
+
+comptime if target::arch() == "x86_64" {
+    use simd::mm256_mullo_epi64 as multiply;
+} else {
+    use simd::imul4 as multiply;
+}
+
+fn main() {
+    let a: I64x4 = (black_box(2), 3, 4, 5);
+    let b: I64x4 = (8, 7, 7, 6);
+    let (w, x, y, z) = multiply(iadd4(a, a), b);
+    let _ = println(format("%i %i %i %i", w, x, y, z));
+}
