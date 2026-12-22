@@ -639,6 +639,10 @@ pub const RUNTIME_ENTRIES: &[(&str, &str)] = &[
 /// an executable that calls it also carries [`RUNTIME_THREAD_BODIES`].
 pub const RUNTIME_THREAD_ENTRY: &str = "coil_native_host_thread";
 
+/// The entry that runs the signal natives, whose handlers run on a thread:
+/// it carries [`RUNTIME_THREAD_BODIES`] too.
+pub const RUNTIME_SIGNAL_ENTRY: &str = "coil_native_host_signal";
+
 /// The host natives the runtime written in Coil implements, by the body
 /// that dispatches them: the entry native code calls in place of
 /// `coil_native_host`, the body of the embedded `coil_rt` module, and the
@@ -687,6 +691,17 @@ pub const RUNTIME_HOST_FAMILIES: &[(&str, &str, &[&str])] = &[
         "mem_os_unmap", "mem_os_release", "mem_os_protect", "mem_os_page_size", "mem_release_word",
         "mem_release_tree", "mem_host_available", "mem_host_alloc", "mem_host_resize", "mem_host_free",
     ]),
+    ("coil_native_host_tty", "coil_rt::host_tty", &[
+        "tty_is_tty", "tty_size", "tty_enter_raw", "tty_leave_raw", "tty_is_raw", "tty_read_timeout",
+        "tty_resized", "tty_enable_vt",
+    ]),
+    ("coil_native_host_process", "coil_rt::host_process", &[
+        "process_spawn", "process_take_pipe", "process_wait", "process_try_wait", "process_output",
+        "process_kill", "process_signal", "process_pid", "process_release",
+    ]),
+    (RUNTIME_SIGNAL_ENTRY, "coil_rt::host_signal", &[
+        "signal_on", "signal_remove", "signal_stopping", "signal_number", "signal_disposition",
+    ]),
     ("coil_native_host_realtime", "coil_rt::host_realtime", &["realtime_enter", "realtime_exit"]),
     ("coil_native_host_key_index", "coil_rt::host_key_index", &[
         "key_index_table", "key_index_probe", "key_index_insert", "key_index_remove", "key_index_compact",
@@ -729,6 +744,9 @@ owns it over a channel";
 /// message, each a constant `MSG_<name>` of the embedded `coil_rt` module
 /// (its index here). The executable carries them as C strings.
 pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
+    ("DEFAULT_PATH", "/bin:/usr/bin"),
+    ("PATH", "PATH"),
+    ("DEV_NULL", "/dev/null"),
     ("HEAP_CAP", "heap limit exceeded: live objects outgrew the memory cap"),
     ("INSERT_AT", "Vec::insert: index "),
     ("OUT_OF_BOUNDS", " out of bounds (len "),
@@ -795,7 +813,10 @@ pub const RUNTIME_THREAD_BODIES: [&str; 3] = ["coil_rt::thread_main", "coil_rt::
 
 /// Bodies whose address another body takes (`coil_rt_code_<name>`): signal
 /// handlers, `atexit` hooks and the bodies of threads of the runtime's own.
-pub const RUNTIME_CODE_BODIES: &[&str] = &[];
+pub const RUNTIME_CODE_BODIES: &[&str] = &[
+    "coil_rt::sig_note", "coil_rt::sig_main", "coil_rt::tty_winch", "coil_rt::tty_signal", "coil_rt::tty_exit",
+    "coil_rt::tied_exit", "coil_rt::reap_main",
+];
 
 /// Whether `name` is a body of the embedded `coil_rt` module: native code
 /// compiles each as a plain C function of its own (an entry's under the

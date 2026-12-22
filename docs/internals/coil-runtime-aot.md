@@ -139,8 +139,10 @@ natives, contracts, function values of every shape, generators, tasks
 (spawn, join, cancel, timers, channels, I/O waits that park only their
 task), OS threads (spawn, join, cancel, channels, locks, atomics, shared
 buffers), auto-par, the cycle collector, `gc` handles, the `mem` natives,
-arena regions, `io::capture`, `#[realtime]` checks, module values restored at startup and pending `defer`s
-after a panic. `tests/coil_runtime_cli.rs` holds the regression tests. A
+arena regions, `io::capture`, `#[realtime]` checks, module values restored
+at startup, pending `defer`s after a panic, the terminal (`io::tty`), child
+processes and signals. `tests/coil_runtime_cli.rs` holds the regression
+tests; `tests/signal_handlers_cli.rs` runs its programs on both runtimes. A
 program that needs a helper or host native without a Coil body fails to
 package with the list.
 
@@ -175,10 +177,24 @@ settings of `#[allocator(Counting, ..)]` (`capacity`, `gc_threshold`,
 Objects of a `#[memory(Arena)]` region are ordinary slots on the region's
 list, which its end frees.
 
+A signal's C handler (`sig_note`) only writes its number to a pipe; a
+thread of the runtime reads it and runs the program's handlers. When one
+asks for a stop, that thread sets every context's stack limit to -1, so
+each running function unwinds through its cleanup at its next check, and
+waits (streams, channels, children, tasks) look at the stop too. Bodies C
+calls (`RUNTIME_CODE_BODIES`: signal handlers, `atexit` functions, the
+thread that reaps children) take their address from the backend
+(`coil_rt_code_<name>`).
+
+Functions and tables get a section each, so the link drops what a program
+does not reach. The executable carries no archive, only the native lock
+`coil natives dump` reads: a stripped hello world is 190 KB, against 1.5 MB
+on the ordinary runtime.
+
 Not there yet:
 
-- Sockets, processes, signals, the terminal and extern calls the backend
-  cannot make itself (variadic ones, callbacks) fail to package.
+- Sockets and extern calls the backend cannot make itself (variadic ones,
+  callbacks) fail to package.
 - `--memory gc` is refused (there is no tracing collector), and so is a
   strategy that overrides the runtime's hooks (`examples/collector`).
 - The cycle collector stops only what does not run: it waits while another
