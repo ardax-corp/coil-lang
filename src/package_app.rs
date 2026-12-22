@@ -1512,7 +1512,8 @@ pub fn cmd_package(
     let start = aot.then(|| with_native_start(pipeline, &bodies, &program));
     let aot_bodies = start.as_ref().map_or(&[][..], |(b, _)| b.as_slice());
     let package = start.as_ref().map(|(_, data)| {
-        let archive = payload_bytes(pipeline, data);
+        // The runtime written in Coil reads no archive.
+        let archive = if link.runtime == RuntimeKind::Coil { Vec::new() } else { payload_bytes(pipeline, data) };
         let lock = (!native_lock.entries.is_empty()).then(|| native_lock.to_json());
         linked_package(&archive, lock.as_deref().map(str::as_bytes), flags, ARCHIVE_VERSION)
     });

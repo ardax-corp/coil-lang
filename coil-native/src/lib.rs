@@ -312,7 +312,8 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         let compile_isa = isa.clone();
         let mut builder = cranelift_object::ObjectBuilder::new(isa, "coil_aot", default_libcall_names()).map_err(|e| e.to_string())?;
         // The runtime written in Coil: the link keeps only what is reached.
-        builder.per_function_section(entry.coil_runtime);
+        // What the Rust runtime reads (its tables, the archive) goes too.
+        builder.per_function_section(entry.coil_runtime).per_data_object_section(entry.coil_runtime);
         let mut module = cranelift_object::ObjectModule::new(builder);
         let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*compile_isa, None, &debug_locals(entry.debug.as_ref()))? {
             Ok(done) => done,
@@ -377,6 +378,8 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         data.define(package.to_vec().into_boxed_slice());
         // Its archive is read in place, which rkyv's alignment asks of it.
         data.set_align(16);
+        // Tools read it in the executable (`coil natives dump`).
+        data.set_used(entry.coil_runtime);
         let id = module.declare_data("coil_aot_package", Linkage::Export, false, false).map_err(e)?;
         module.define_data(id, &data).map_err(e)?;
         let mut words = |name: &str, data: Vec<u8>| -> Result<(), String> {
@@ -430,7 +433,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         let cycles = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[5]).copied().filter(|_| cyclic);
         // Only a program that calls a thread native carries the threads.
         let threaded = plan.rt_host_calls.borrow().keys().any(|&id| {
-            common::host_native_ids().any(|(name, n)| n == usize::from(id) && common::runtime_host_entry(name) == Some(common::RUNTIME_THREAD_ENTRY))
+            common::host_native_ids().any(|(name, n)| n == usize::from(id) && matches!(common::runtime_host_entry(name), Some(common::RUNTIME_THREAD_ENTRY | common::RUNTIME_SIGNAL_ENTRY)))
         });
         let threads = common::RUNTIME_THREAD_BODIES.map(|body| ids.rt_ids.borrow().get(body).copied().filter(|_| threaded));
         let texts = match (&entry.report_debug, report) {
@@ -1011,6 +1014,9 @@ const RT_CODE: &str = "coil_rt_code_";
 const RT_GLOBAL: &str = "coil_rt_global";
 const RT_GLOBAL_BYTES: usize = 1024;
 
+/// The C function it declares for the address of the C variable `environ`.
+const RT_ENVIRON: &str = "coil_rt_environ";
+
 /// The C functions the runtime written in Coil declares for float math on
 /// words (`coil_rt_fadd(a, b)` is the bits of `f64(a) + f64(b)`) and the
 /// integer operations its bodies may not spell, which could trap: each
@@ -1059,9 +1065,9 @@ fn rt_libm(symbol: &str) -> Option<&'static str> {
 
 /// Whether `symbol` is one the runtime written in Coil declares for the
 /// backend to compile in place ([`RT_INDIRECT`], [`RT_CODE`],
-/// [`RT_GLOBAL`], [`RT_OPS`]).
+/// [`RT_GLOBAL`], [`RT_ENVIRON`], [`RT_OPS`]).
 fn rt_builtin(symbol: &str) -> bool {
-    symbol.starts_with(RT_INDIRECT) || symbol.starts_with(RT_CODE) || symbol == RT_GLOBAL || RT_OPS.iter().any(|(s, _)| *s == symbol)
+    symbol.starts_with(RT_INDIRECT) || symbol.starts_with(RT_CODE) || symbol == RT_GLOBAL || symbol == RT_ENVIRON || RT_OPS.iter().any(|(s, _)| *s == symbol)
 }
 
 /// Where the runtime written in Coil keeps its size classes' slot sizes
@@ -5715,7 +5721,7 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
         let mut rt_calls = HashMap::default();
         let mut c_calls = HashMap::default();
         let mut rt_indirect = HashMap::default();
-        let mut rt_global = None;
+        let mut rt_data = HashMap::default();
         for inst in f.mir.blocks.iter().flat_map(|b| &b.insts) {
             match inst {
                 MirInst::Call { target, .. } => {
@@ -5737,7 +5743,11 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
                 MirInst::ExternCall { sig, .. } if sig.symbol == RT_GLOBAL => {
                     let id = module.declare_data(RT_GLOBAL, Linkage::Local, true, false).map_err(e)?;
                     global = Some(id);
-                    rt_global = Some(module.declare_data_in_func(id, &mut ctx.func));
+                    rt_data.insert(sig.symbol.clone(), module.declare_data_in_func(id, &mut ctx.func));
+                }
+                MirInst::ExternCall { sig, .. } if sig.symbol == RT_ENVIRON => {
+                    let id = module.declare_data("environ", Linkage::Import, true, false).map_err(e)?;
+                    rt_data.insert(sig.symbol.clone(), module.declare_data_in_func(id, &mut ctx.func));
                 }
                 MirInst::ExternCall { sig, .. } if let Some(name) = sig.symbol.strip_prefix(RT_CODE) => {
                     let id = ids.rt_ids.borrow().get(&format!("coil_rt::{name}")).copied();
@@ -5785,7 +5795,7 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
             lower.rt_calls = rt_calls;
             lower.c_calls = c_calls;
             lower.rt_indirect = rt_indirect;
-            lower.rt_global = rt_global;
+            lower.rt_data = rt_data;
             let entry_block = lower.b.current_block().expect("entry block");
             let params = lower.b.block_params(entry_block).to_vec();
             // An entry is called with the context as an argument; the
@@ -6303,8 +6313,9 @@ struct Lower<'a> {
     /// `coil_rt_call<N>` it declares, by symbol, the signature of the
     /// function its first argument names ([`RT_INDIRECT`]).
     rt_indirect: HashMap<String, cranelift_codegen::ir::SigRef>,
-    /// The runtime's global block ([`RT_GLOBAL`]), in a body that uses it.
-    rt_global: Option<cranelift_codegen::ir::GlobalValue>,
+    /// The data a body of the runtime names, by the C function that gives
+    /// its address ([`RT_GLOBAL`], [`RT_ENVIRON`]).
+    rt_data: HashMap<String, cranelift_codegen::ir::GlobalValue>,
     /// The source locations its instructions carry: a `SourceLoc` is an
     /// index into it ([`Lower::at`]).
     src_locs: Vec<common::DebugLoc>,
@@ -6714,7 +6725,7 @@ impl<'a> Lower<'a> {
             rt_calls: HashMap::default(),
             c_calls: HashMap::default(),
             rt_indirect: HashMap::default(),
-            rt_global: None,
+            rt_data: HashMap::default(),
             cow,
             cow_field,
             cow_index,
@@ -15136,9 +15147,8 @@ impl<'a> Lower<'a> {
                         let call = self.b.ins().call_indirect(self.rt_indirect[&sig.symbol], a[0], &a[1..]);
                         (*dest, self.b.inst_results(call)[0])
                     }
-                    MirInst::ExternCall { dest, sig, .. } if sig.symbol == RT_GLOBAL => {
-                        let global = self.rt_global.expect("declared above");
-                        (*dest, self.b.ins().symbol_value(types::I64, global))
+                    MirInst::ExternCall { dest, sig, .. } if self.rt_data.contains_key(&sig.symbol) => {
+                        (*dest, self.b.ins().symbol_value(types::I64, self.rt_data[&sig.symbol]))
                     }
                     MirInst::ExternCall { dest, sig, .. } if sig.symbol.starts_with(RT_CODE) => {
                         (*dest, self.b.ins().func_addr(types::I64, self.c_calls[&sig.symbol].0))
