@@ -245,7 +245,12 @@ fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
                 exit(1);
             }
         };
-        return match link_with_cc(&object.bytes, None, link) {
+        let linked = match coil_runtime_kit(link.target) {
+            Ok(None) => link_with_cc(&object.bytes, None, link),
+            Ok(Some(kit)) => link_with_lld(&object.bytes, &kit, link),
+            Err(e) => Err(e),
+        };
+        return match linked {
             Ok(exe) => Some((exe, object.compiled.len(), PathBuf::from("coil"))),
             Err(e) => fallback(e),
         };
@@ -292,10 +297,30 @@ fn coil_runtime_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
     if let Some(gaps) = coil_runtime_gaps(bodies, &object) {
         return Err(gaps);
     }
-    if !link.target.is_host() {
-        return Err("--runtime coil links for the host only so far".to_string());
-    }
     Ok(object)
+}
+
+/// What links an object that holds its runtime for `target`: a C compiler
+/// (`None`: the host's `cc`, or the one `CC` names for another target), or
+/// the target's kit without the Rust runtime in it.
+#[cfg(not(target_family = "wasm"))]
+fn coil_runtime_kit(target: Target) -> Result<Option<Kit>, String> {
+    if target.is_host() || std::env::var_os("CC").is_some_and(|cc| !cc.is_empty()) {
+        return Ok(None);
+    }
+    let why = "set `CC` to a C compiler for that target";
+    if target.cross.is_none() {
+        return Err(format!("nothing here links for `{target}`: {why}"));
+    }
+    let mut kit = Kit::find(target).map_err(|e| format!("{e}; or {why}"))?;
+    kit.libs.retain(|l| !is_runtime_lib(l, target));
+    Ok(Some(kit))
+}
+
+/// Whether a kit's library `name` is the Rust runtime.
+#[cfg(not(target_family = "wasm"))]
+fn is_runtime_lib(name: &str, target: Target) -> bool {
+    Path::new(name).file_name().is_some_and(|f| f == target.runtime_lib())
 }
 
 /// `--runtime coil`: what the object still needs from the Rust runtime,
@@ -361,7 +386,7 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
     // Another target's object needs no kit to be written, only to be
     // linked: without one, say where it comes from.
     let mut kit_missing = None;
-    let kit = match link.target.is_host() {
+    let kit = match link.target.is_host() || own_runtime {
         true => None,
         false => match Kit::find(link.target) {
             Ok(kit) => Some(kit),
@@ -417,7 +442,7 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
         // already holds it.
         let mut kit = kit.clone();
         if link.emit == Emit::Lib {
-            kit.libs.retain(|l| !Path::new(l.as_str()).file_name().is_some_and(|f| f == link.target.runtime_lib()));
+            kit.libs.retain(|l| !is_runtime_lib(l, link.target));
         }
         let objects: Vec<PathBuf> = std::iter::once(PathBuf::from(output)).chain(link.statics.iter().map(|s| s.path.clone())).collect();
         let lld = crate::target::find_lld().map_or_else(|_| "ld.lld".to_string(), |p| p.display().to_string());
@@ -1352,7 +1377,9 @@ pub fn cmd_package(
     let aot = link.aot;
     let target = link.target;
     let wasi = target.os == crate::target::Os::Wasi;
-    if !link.runtime_free && !target.is_host() && target.cross.is_none() && !wasi {
+    // An object that holds its runtime needs only a C compiler to link.
+    let own_runtime = link.runtime_free || link.runtime == RuntimeKind::Coil;
+    if !own_runtime && !target.is_host() && target.cross.is_none() && !wasi {
         let instead = match target.os {
             crate::target::Os::Windows => "x86_64-pc-windows-gnu",
             _ => "the musl target of the same architecture (a static executable for any Linux)",

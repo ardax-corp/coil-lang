@@ -132,7 +132,7 @@ of `examples/*.coil` that link with no Rust symbol.
 
 ### Status
 
-On Linux x86-64, `coil package --runtime coil` covers steps 0 to 7: counts,
+On Linux (x86-64 and AArch64), `coil package --runtime coil` covers steps 0 to 7: counts,
 copy on write, `drop` (also of what is still live when `main` ends),
 strings, vectors, maps, matrix math, file I/O and the `fs` and `env`
 natives, contracts, function values of every shape, generators, tasks
@@ -160,7 +160,8 @@ no file code. `RUNTIME_TEXTS` holds the runtime's own messages, which
 
 `scripts/coil_runtime_parity.py` packages programs both ways and compares
 stdout, stderr and the exit status; it counts the programs the Coil runtime
-refuses and what they need.
+refuses and what they need. Its `--target`, `--cc` and `--runner` options
+build the Coil side for another target and run it under an emulator.
 
 Threads share one heap region. Each has its own context, statics, nursery
 and allocation cursors; a value crosses by pointer once everything it
@@ -236,8 +237,8 @@ Not there yet:
   job's heap back when the job ends.
 - A backtrace shows auto-par's worker frames site by site, where the
   ordinary runtime merges them.
-- The AArch64 stack switch is compiled but has not been run; macOS and
-  Windows are not handled.
+- AArch64 Linux has run under qemu only. macOS has not been built or run,
+  and Windows is not handled.
 
 ## Decisions taken in this plan (recommendations, adjustable)
 

@@ -67,6 +67,43 @@ fn tasks_run_on_the_coil_scheduler() {
     assert_eq!(stdout(&run), TASKS_OUT);
 }
 
+/// Another target needs only a C compiler to link (`CC`): the same programs
+/// on AArch64, under qemu. Skipped where either is not installed.
+#[test]
+fn programs_built_for_aarch64_run_the_same() {
+    let has = |tool: &str| Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success());
+    if !has("aarch64-linux-gnu-gcc") || !has("qemu-aarch64") {
+        eprintln!("skipped: no aarch64-linux-gnu-gcc or qemu-aarch64");
+        return;
+    }
+    let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let dir = std::env::temp_dir().join(format!("coil_runtime_arm_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // The cleanup after a panic runs on the system's stack, which lies below
+    // the program's own there: it is no overflow.
+    let panics = "fn main() {\n    defer {\n        let _ = 1;\n    }\n    panic \"hi\";\n}\n";
+    for (name, source, out, err) in [("tasks", TASKS, TASKS_OUT, ""), ("panic", panics, "", "panic: hi")] {
+        let (file, app) = (dir.join(format!("{name}.coil")), dir.join(name));
+        std::fs::write(&file, source).unwrap();
+        let mut cmd = Command::new(&bin);
+        cmd.arg("package").arg(&file).args(["-A", "--runtime", "coil", "--target", "aarch64-unknown-linux-gnu", "-o"]).arg(&app);
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        let made = cmd.env("CC", "aarch64-linux-gnu-gcc").output().expect("spawn coil package");
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let run = Command::new("qemu-aarch64").args(["-L", "/usr/aarch64-linux-gnu"]).arg(&app).output().expect("run under qemu");
+        assert_eq!(run.status.success(), err.is_empty(), "{name}");
+        assert_eq!(stdout(&run), out, "{name}");
+        assert!(String::from_utf8_lossy(&run.stderr).starts_with(err), "{name}");
+        if !err.is_empty() {
+            assert_eq!(String::from_utf8_lossy(&run.stderr).matches("panic:").count(), 1, "{name}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the runtime written in Coil does not do is refused, not ignored:
 /// the tracing collector, and a strategy's own hooks.
 #[test]

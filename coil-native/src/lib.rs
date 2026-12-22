@@ -1147,6 +1147,9 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     }
     b.ins().jump(ran, &[]);
     b.switch_to_block(ran);
+    // Cleanup runs on this stack, which may lie below the program's own.
+    b.ins().store(t, limit, cx, std::mem::offset_of!(NativeCtx, stack_limit) as i32);
+    b.ins().store(t, limit, rt, COIL_RT_REAL);
     let bail = b.ins().load(types::I64, t, cx, std::mem::offset_of!(NativeCtx, bail) as i32);
     let panicked = b.ins().icmp_imm_u(IntCC::NotEqual, bail, 0);
     let code = b.ins().uextend(types::I32, panicked);
@@ -1160,9 +1163,8 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
         b.ins().jump(done, &[]);
         b.switch_to_block(done);
     }
-    // What is still live is cleaned up, on this stack.
+    // What is still live is cleaned up.
     if let Some(f) = shutdown {
-        b.ins().store(t, limit, cx, std::mem::offset_of!(NativeCtx, stack_limit) as i32);
         b.ins().call(f, &[cx]);
     }
     // The threads the program neither joined nor detached run to their end.
@@ -1270,6 +1272,9 @@ const COIL_RT_THREADS: i32 = 2728;
 /// none), that stack's size and what the stack check leaves at its low
 /// end (`RT_MAIN_STACK`, `DEEP_STACK_BYTES`, `GEN_GUARD` + `GEN_STACK_ROOM`).
 const COIL_RT_MAIN_STACK: i32 = 2920;
+/// Where it keeps the running stack's limit while a stop holds the
+/// context's at -1 (`RT_REAL`).
+const COIL_RT_REAL: i32 = 3168;
 /// Where the state names the natives a `#[realtime]` call should not make
 /// (`RT_BLOCKING`).
 const COIL_RT_BLOCKING: i32 = 3008;
