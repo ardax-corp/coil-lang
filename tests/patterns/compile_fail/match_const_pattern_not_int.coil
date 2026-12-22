@@ -1,0 +1,10 @@
+// @expected E0134 — a match arm can name only an integer const
+const NAME: string = "a";
+
+fn main() {
+    let s = "a";
+    let _ = match s {
+        NAME => 1,
+        default => 2,
+    };
+}

@@ -487,6 +487,9 @@ pub const NATIVE_CTX_RET_HI: i32 = std::mem::offset_of!(NativeCtx, ret_hi) as i3
 /// Byte offset of [`NativeCtx::bail`].
 pub const NATIVE_CTX_BAIL: i32 = 0;
 
+/// Byte offset of [`NativeCtx::trap`].
+pub const NATIVE_CTX_TRAP: i32 = std::mem::offset_of!(NativeCtx, trap) as i32;
+
 /// What wasm code compiled for this runtime reads at fixed places, as this
 /// build lays them out: the version of the layout, then the [`NativeCtx`]
 /// offsets of `bail`, `ret_hi`, `gc_due`, `statics` and `statics_len`,
@@ -2415,6 +2418,10 @@ pub(crate) fn host_writes_words(id: u64) -> bool {
         (0..n)
             .map(|i| match common::HOST_NATIVES.get(i).filter(|n| usize::from(n.id) == i) {
                 _ if exempt(i as u64) => false,
+                // Natives that take elements out or move them count the
+                // elements they drop themselves (`Heap::rc_removed`): a diff
+                // would walk the whole array on every call (#3446).
+                Some(n) if matches!(n.name, "vec_pop" | "vec_remove" | "vec_clear" | "vec_drain" | "vec_rotate_in") => false,
                 Some(n) => {
                     let e = n.effects;
                     [E::HEAP_MUT, E::UNKNOWN, E::FFI, E::GC, E::THREAD, E::YIELD, E::SUSPEND, E::ATTACH_PARK].iter().any(|&b| e.contains(b))

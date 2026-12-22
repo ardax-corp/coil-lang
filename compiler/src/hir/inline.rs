@@ -1381,6 +1381,11 @@ impl Inliner<'_> {
                 self.tombstone(a);
             } else {
                 let local = LocalId(p.0 + loff);
+                // A local argument the callee writes through is the
+                // caller's object, as `let m = mut a` borrows it (#3409).
+                if matches!(self.body.expr(a).kind, HirKind::Local(_)) && rebinds(callee, p) {
+                    self.body.locals[local.0 as usize].borrow = true;
+                }
                 let bind = self.body.push_new(HirKind::Let { local, init: Some(a) }, Some(ty::unit()), span);
                 self.body.exprs[bind.0 as usize].scope = call_scope;
                 hoisted.push(bind);

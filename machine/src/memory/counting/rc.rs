@@ -540,6 +540,32 @@ impl Heap {
         }
     }
 
+    /// The objects elements `from..to` of array `a` name, as a
+    /// [`Self::rc_before`] / [`Self::rc_after`] diff around their removal
+    /// would find them gone (#3446): a native that drops or takes elements
+    /// out counts them itself with [`Self::rc_release_removed`], without
+    /// walking the elements that stay. Empty when counts are off.
+    pub fn rc_removed(&self, a: &ObjArray, from: usize, to: usize) -> Vec<Object> {
+        if !self.rc_counting() || a.holds_no_refs() || from >= to {
+            return Vec::new();
+        }
+        let (k, mask, kind) = (a.lanes(), a.tag_mask, a.gc_elem_kind());
+        let Some(words) = a.gc_words() else { return Vec::new() };
+        let end = to.saturating_mul(k).min(words.len());
+        if k > 1 {
+            vector::edges(&words[..end], k, mask, from * k).filter_map(|i| self.rc_object_of_kind(words[i], common::WORD_POINTER)).collect()
+        } else {
+            words.get(from..end).unwrap_or(&[]).iter().filter_map(|&v| self.rc_object_of_kind(v, kind)).collect()
+        }
+    }
+
+    /// Each object [`Self::rc_removed`] found loses the owner the array was.
+    pub fn rc_release_removed(&self, removed: Vec<Object>) {
+        for o in removed {
+            self.rc_dec_pending(o);
+        }
+    }
+
     /// Reduce a uniform range of live pointer words to one counted fill.
     /// Distinct arrays own separate buffers. No source borrow crosses growth.
     pub(crate) fn rc_copy_uniform_words(&self, dst: Gc<ObjArray>, src: Gc<ObjArray>, lo: usize, hi: usize) -> Option<()> {

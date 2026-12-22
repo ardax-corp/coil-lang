@@ -76,7 +76,9 @@ pub fn host_vec_reserve(heap: &mut Heap, args: &[Value]) -> Value {
 pub fn host_vec_clear(heap: &mut Heap, args: &[Value]) -> Value {
     let handle = args.first().copied().unwrap_or(Value::from(0i64));
     if let Some(mut gc) = heap.array_at(handle.bits()) {
+        let removed = heap.rc_removed(gc.as_ref(), 0, gc.as_ref().len());
         gc.as_mut().clear();
+        heap.rc_release_removed(removed);
     }
     Value::from(0i64)
 }
@@ -87,8 +89,12 @@ pub fn host_vec_pop(heap: &mut Heap, args: &[Value]) -> Value {
     match heap.array_at(handle.bits()) {
         Some(mut gc) => {
             let kind = gc.as_ref().elem_kind();
+            let len = gc.as_ref().len();
+            let removed = heap.rc_removed(gc.as_ref(), len.saturating_sub(1), len);
             let v = gc.as_mut().pop();
-            pack_vec_element(heap, v, kind)
+            let out = pack_vec_element(heap, v, kind);
+            heap.rc_release_removed(removed);
+            out
         }
         _ => pack_vec_option(heap, None),
     }
@@ -122,8 +128,11 @@ pub fn host_vec_remove(heap: &mut Heap, args: &[Value]) -> Value {
                 pack_vec_option(heap, None)
             } else {
                 let kind = gc.as_ref().elem_kind();
+                let removed = heap.rc_removed(gc.as_ref(), index as usize, index as usize + 1);
                 let v = gc.as_mut().remove(index as usize);
-                pack_vec_element(heap, Some(v), kind)
+                let out = pack_vec_element(heap, Some(v), kind);
+                heap.rc_release_removed(removed);
+                out
             }
         }
         _ => pack_vec_option(heap, None),
@@ -139,7 +148,9 @@ pub fn host_vec_drain(heap: &mut Heap, args: &[Value]) -> Value {
         let (n, start) = method(common::VEC_DRAIN_ID, gc.as_ref().len(),
             args.get(1).map_or(0, |v| v.as_int()), args.get(2).map_or(0, |v| v.as_int()));
         if n > 0 {
+            let removed = heap.rc_removed(gc.as_ref(), start as usize, (start + n) as usize);
             gc.as_mut().drain_range(start as usize, (start + n) as usize);
+            heap.rc_release_removed(removed);
         }
     }
     Value::from(0i64)

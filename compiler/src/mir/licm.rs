@@ -667,7 +667,10 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, preserve_fields: &HashSet<Label
     }
 
     // Values that move behind the guard, and everything that reads one.
-    let mut guarded: HashSet<ValueId> = HashSet::new();
+    // An object φ an earlier guard made ([`guard_hoisted`]) reads a dummy
+    // zero on the path where its loop runs no iteration: what reads
+    // through it moves only behind a guard again (#3501).
+    let mut guarded: HashSet<ValueId> = guard_dummy_phis(func);
     let mut todo: Vec<ValueId> = Vec::new();
     loop {
         let mut found = None;
@@ -705,7 +708,7 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, preserve_fields: &HashSet<Label
                     Motion::Traps if !behind && b.id == lp.header && nothing_observable_before(func, &b.insts[..idx]) => Some(false),
                     Motion::Traps if numeric && guard.is_some() && every.contains(&b.id) && !pad_stores => Some(true),
                     Motion::Traps => None,
-                    Motion::Free if behind => numeric.then_some(true),
+                    Motion::Free if behind => (numeric && guard.is_some()).then_some(true),
                     Motion::Free => Some(false),
                 };
                 if let Some(g) = place {
@@ -763,6 +766,31 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, preserve_fields: &HashSet<Label
     }
     lay_out_new_blocks(func, old_len, pre, lp.header);
     n
+}
+
+/// The object φs a guard made ([`guard_hoisted`]): an object word on one
+/// side, on another the dummy zero, which no load may read through.
+fn guard_dummy_phis(func: &MirFunc) -> HashSet<ValueId> {
+    let mut zero: HashSet<ValueId> = HashSet::new();
+    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+        match inst {
+            MirInst::Const { dest, c: super::inst::MirConst::I64(0) } => {
+                zero.insert(*dest);
+            }
+            MirInst::Cast { dest, kind: super::inst::MirCastKind::Word, src, .. } if zero.contains(src) => {
+                zero.insert(*dest);
+            }
+            _ => {}
+        }
+    }
+    func.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| match i {
+            MirInst::Phi { dest, ty, args } if !ty.is_numeric() && args.iter().any(|(_, v)| zero.contains(v)) => Some(*dest),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The blocks from `old_len` on, which hoisting out of the loop at `header`

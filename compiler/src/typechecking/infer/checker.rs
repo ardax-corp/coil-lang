@@ -258,6 +258,7 @@ impl Checker {
             field_value_calls_by_span: HashMap::new(),
             static_method_values_by_span: HashMap::new(),
             bare_patterns_by_span: HashMap::new(),
+            const_patterns_by_span: HashMap::new(),
             impl_stubs: HashMap::new(),
             bare_cases_by_module: HashMap::new(),
             pending_exhaustive: Vec::new(),
@@ -1900,6 +1901,7 @@ impl Checker {
         self.field_value_calls_by_span.clear();
         self.static_method_values_by_span.clear();
         self.bare_patterns_by_span.clear();
+        self.const_patterns_by_span.clear();
         // `extern struct`s stay for later modules, which name them through
         // `use` (their ids index one table for the whole program).
         self.c_structs_this_module.clear();
@@ -20205,7 +20207,10 @@ impl Checker {
                     variant_name: name,
                     payload: PatternPayload::Unit,
                 }),
-                None => Cow::Borrowed(pat),
+                None => match self.const_patterns_by_span.get(&(span.start, span.end)) {
+                    Some(&v) => Cow::Owned(Pattern::Integer(v)),
+                    None => Cow::Borrowed(pat),
+                },
             },
             _ => Cow::Borrowed(pat),
         }

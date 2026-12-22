@@ -46,8 +46,8 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
 use machine::native::{
     NATIVE_CTX_BAIL, NATIVE_CTX_HEAP, NATIVE_CTX_RET_HI, NATIVE_CTX_GC_DUE, NATIVE_CTX_GC_EPOCH, NATIVE_CTX_HAS_FINALIZERS, NATIVE_CTX_STATICS, NATIVE_CTX_STATICS_LEN, NATIVE_CTX_STACK_LIMIT, NATIVE_CTX_CALLS,
-    NATIVE_CTX_GEN_HOMES, NATIVE_CTX_GEN_MASK,
-    NativeEntry, NativeEntryFn, NativeSite, NO_SITE, TRAP_DIV_ZERO, TRAP_HELPER, TRAP_OVERFLOW, TRAP_SHIFT, TRAP_STACK,
+    NATIVE_CTX_GEN_HOMES, NATIVE_CTX_GEN_MASK, NATIVE_CTX_TRAP,
+    BAIL_PANIC, NativeEntry, NativeEntryFn, NativeSite, NO_SITE, TRAP_CLOSE, TRAP_DIV_ZERO, TRAP_HELPER, TRAP_OVERFLOW, TRAP_SHIFT, TRAP_STACK,
 };
 
 // Probing creates representative objects. All lowering workers use
@@ -8221,6 +8221,37 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// After a `yield from`'s own yield: when the yield came back with a
+    /// close ([`TRAP_CLOSE`]), close the delegate `h` first, so its
+    /// `defer`s run before this frame's, innermost first, as the MIR
+    /// interpreter's parked frames unwind (#3489). The close then goes on
+    /// from this frame. A panic in a delegate's `defer` leaves as one.
+    fn close_delegate(&mut self, f: &MirFunc, h: ValueId) {
+        let t = MemFlagsData::trusted();
+        let cx = self.cx();
+        let bail = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_BAIL);
+        let trap = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_TRAP);
+        let bailing = self.b.ins().icmp_imm_s(IntCC::NotEqual, bail, 0);
+        let closing = self.b.ins().icmp_imm_s(IntCC::Equal, trap, TRAP_CLOSE as i64);
+        let both = self.b.ins().band(bailing, closing);
+        let (close, next) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(both, close, &[], next, &[]);
+        self.b.set_cold_block(close);
+        self.b.switch_to_block(close);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let cx = self.cx();
+        self.b.ins().store(t, zero, cx, NATIVE_CTX_BAIL);
+        self.b.ins().store(t, zero, cx, NATIVE_CTX_TRAP);
+        self.host_call_with_wait(f, common::CORO_CLOSE_ID, 0, &[h], None);
+        let cx = self.cx();
+        let bail = self.b.ins().iconst(types::I64, BAIL_PANIC as i64);
+        let trap = self.b.ins().iconst(types::I64, TRAP_CLOSE as i64);
+        self.b.ins().store(t, bail, cx, NATIVE_CTX_BAIL);
+        self.b.ins().store(t, trap, cx, NATIVE_CTX_TRAP);
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(next);
+    }
+
     /// Leave through the bail block when the last helper set the
     /// context's bail flag.
     fn bail_on_helper(&mut self) {
@@ -9284,7 +9315,9 @@ impl<'a> Lower<'a> {
                 let missing = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_RET_HI);
                 let has = self.b.ins().bxor_imm_u(missing, 1);
                 self.epoch_check(roots);
-                // A close unwinds from the yield (`coil_native_yield`).
+                // A close unwinds from the yield (`coil_native_yield`),
+                // the delegate suspended above this frame first.
+                self.close_delegate(f, *value);
                 self.bail_on_helper();
                 self.drop_views();
                 self.b.ins().jump(lp, &[sent.into(), has.into()]);
