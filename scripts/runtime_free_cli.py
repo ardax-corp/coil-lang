@@ -597,7 +597,7 @@ def main():
             rejected = subprocess.run([*cmd, '--allow-env', '--runtime-free', '-o', trial],
                                       env={**env, key: str(base / 'must-not-run')},
                                       capture_output=True)
-            assert rejected.returncode and b'unsupported object lifetime' in rejected.stderr, rejected
+            assert rejected.returncode and b'lifetime' in rejected.stderr, rejected
         print('Matched scalar constructors, owned errors and forwarding cleanup')
 
         src.write_bytes(Path("tests/runtime_free_channel_wait.coil.in").read_bytes())

@@ -2,7 +2,7 @@
 //! program, every running function's `defer`s run, and the process ends with
 //! the exit code or by the signal itself (docs/internals/signals.md). Each
 //! case starts `coil`, waits for the program's `ready` line, signals it and
-//! checks what it printed and how it ended. On Linux each program also runs
+//! checks what it printed and how it ended. Each program also runs
 //! packaged with the runtime written in Coil (`--runtime coil`), which must
 //! behave the same.
 #![cfg(unix)]
@@ -34,7 +34,7 @@ enum On {
     Packaged,
 }
 
-const ALL: &[On] = if cfg!(target_os = "linux") { &[On::Run, On::Packaged] } else { &[On::Run] };
+const ALL: &[On] = &[On::Run, On::Packaged];
 
 /// Run `src`; once it printed `ready`, send it each of `signals` in turn
 /// (by name, `pause` apart). Its whole stdout after `ready` and how it ended.

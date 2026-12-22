@@ -5535,14 +5535,18 @@ pub fn static_string_image(text: &str) -> (Vec<u8>, Option<usize>) {
     let n = std::mem::size_of::<GcData<ObjString>>();
     // SAFETY: `obj` is `n` initialized bytes (no padding in its layout
     // that is read: the image is copied as the runtime would see it).
-    let bytes = unsafe { std::slice::from_raw_parts((&raw const obj).cast::<u8>(), n) }.to_vec();
+    let mut bytes = unsafe { std::slice::from_raw_parts((&raw const obj).cast::<u8>(), n) }.to_vec();
     let at = (text.len() > super::strbuf::INLINE_MAX).then(|| {
         let ptr = obj.data.data.as_str().as_ptr() as u64;
         bytes.as_chunks::<8>().0.iter().position(|w| u64::from_le_bytes(*w) == ptr).map(|i| 8 * i)
     });
     match at {
         Some(None) => panic!("a string object's text has no address word"),
-        Some(Some(at)) => (bytes, Some(at)),
+        Some(Some(at)) => {
+            // COFF adds the word to the address its relocation stands for.
+            bytes[at..at + 8].fill(0);
+            (bytes, Some(at))
+        }
         None => (bytes, None),
     }
 }

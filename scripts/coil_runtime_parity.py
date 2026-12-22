@@ -10,7 +10,14 @@ needs. Give the roots and grants the programs need after `--`:
         -A --root examples/src --root ../coil-stdlib/src
 
 `--target` builds the Coil side for another target, linked by `--cc` and run
-by `--runner`; the ordinary side stays the host's:
+by `--runner`; the ordinary side stays the host's.
+
+Two header lines name this cell (`coil-runtime`), beside `coil test`'s own
+`// @flags`, `// @memory` and `// @needs`:
+
+    // @skip coil-runtime <why>            not run
+    // @xfail coil-runtime #<issue> <why>  a known difference: it must differ,
+                                           and the run fails once it does not
 
     scripts/coil_runtime_parity.py target/release/coil tests \\
         --target aarch64-unknown-linux-gnu --cc aarch64-linux-gnu-gcc \\
@@ -29,7 +36,11 @@ import sys
 import tempfile
 
 MISSING = re.compile(r"^\s+(?:host native `(\w+)`|(coil_\w+)) \(in ", re.M)
-SKIP = re.compile(r"^// @skip\b", re.M)
+CELL = "coil-runtime"
+DIRECTIVE = re.compile(r"^//\s*@([A-Za-z0-9_-]+):?\s?(.*)$")
+# What `// @needs` may ask for here.
+NEEDS = {"sockets", "symlinks", "ffi", "processes", *(["unix"] if os.name == "posix" else [])}
+EXE = ".exe" if os.name == "nt" else ""
 
 
 def sources(paths):
@@ -38,8 +49,28 @@ def sources(paths):
             yield path
             continue
         for file in sorted(path.rglob("*.coil")):
-            if "compile_fail" not in file.parts and not SKIP.search(file.read_text()[:2000]):
+            if "compile_fail" not in file.parts:
                 yield file
+
+
+def header(text):
+    """`{name: [values]}` of the `// @name value` lines before the code."""
+    found = {}
+    for line in text.splitlines():
+        if not line.startswith("//"):
+            break
+        if m := DIRECTIVE.match(line):
+            found.setdefault(m[1].lower(), []).append(m[2].strip())
+    return found
+
+
+def for_cell(values):
+    """The text after `coil-runtime` on the first line that names it."""
+    for value in values:
+        name, _, why = value.partition(" ")
+        if name == CELL:
+            return why.strip()
+    return None
 
 
 def run(cmd, timeout, env=None):
@@ -75,18 +106,35 @@ class Cross:
 
 def compare(coil, file, extra, timeout, cross):
     """`(verdict, detail)` of one program."""
-    text = file.read_text()
-    head = re.search(r"^// @flags(.*)$", text, re.M)
-    flags = head[1].split() if head else []
+    head = header(file.read_text(errors="replace"))
+    lacks = [n for v in head.get("needs", []) for n in v.split() if n not in NEEDS]
+    if lacks:
+        return "skipped", f"needs {' '.join(lacks)}"
+    if (why := for_cell(head.get("skip", []))) is not None:
+        return ("skipped", why) if why else ("failed", f"`// @skip {CELL}` gives no reason")
+    known = for_cell(head.get("xfail", []))
+    if known is None:
+        return observe(coil, file, head, extra, timeout, cross)
+    if not re.search(r"#\d+\b", known):
+        return "failed", f"`// @xfail {CELL}` names no issue"
+    verdict, detail = observe(coil, file, head, extra, timeout, cross)
+    if verdict == "same":
+        return "failed", f"the same now, but `// @xfail {CELL} {known}` lists it: remove that line"
+    return ("known", known) if verdict == "differs" else (verdict, detail)
+
+
+def observe(coil, file, head, extra, timeout, cross):
+    """[`compare`], without what the header says of this cell."""
+    flags = [w for v in head.get("flags", []) for w in v.split()]
     # A grant given for every program is given once.
     flags = [f for f in flags if f not in extra or f not in ("-A", "--allow-libc", "--allow-memory")]
-    if memory := re.search(r"^// @memory (\S+)", text, re.M):
-        flags += ["--memory", memory[1]]
+    if memory := head.get("memory"):
+        flags += ["--memory", memory[0].split()[0]]
     with tempfile.TemporaryDirectory(prefix="coil-parity-") as tmp:
         base = [coil, "package", str(file), "--include-tests", "--contracts", "all", *flags, *extra]
         apps = []
         for name, mode, env in (("hosted", [], None), ("coil", ["--runtime", "coil", *cross.flags], cross.env)):
-            app = os.path.join(tmp, name)
+            app = os.path.join(tmp, name + EXE)
             out = run([*base, *mode, "-o", app], 600, env)
             if out is None or out.returncode or not os.path.exists(app):
                 text = out.stderr.decode(errors="replace") if out else "packaging timed out"
@@ -115,15 +163,18 @@ def main():
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count())
     parser.add_argument("--timeout", type=float, default=30, help="seconds an executable may run")
     parser.add_argument("--max-refused", type=int, help="fail when more programs are refused")
+    parser.add_argument("--shard", default="1/1", metavar="I/N", help="only every Nth program, from the Ith")
     parser.add_argument("--target", help="the target of the Coil side (default: the host)")
     parser.add_argument("--cc", help="the C compiler that links for --target")
     parser.add_argument("--runner", default="", help="the command that runs its executables")
     args = parser.parse_args(argv[: argv.index("--")] if "--" in argv else argv)
 
+    part, of = map(int, args.shard.split("/"))
+    files = list(sources(args.paths))[part - 1 :: of]
     cross = Cross(args.target, args.cc, args.runner)
     counts, needs, alone = collections.Counter(), collections.Counter(), collections.Counter()
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        jobs = {pool.submit(compare, args.coil, f, extra, args.timeout, cross): f for f in sources(args.paths)}
+        jobs = {pool.submit(compare, args.coil, f, extra, args.timeout, cross): f for f in files}
         for job in concurrent.futures.as_completed(jobs):
             verdict, detail = job.result()
             counts[verdict] += 1

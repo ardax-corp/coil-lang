@@ -711,7 +711,7 @@ pub const RUNTIME_SIGNAL_ENTRY: &str = "coil_native_host_signal";
 pub const RUNTIME_HOST_FAMILIES: &[(&str, &str, &[&str])] = &[
     ("coil_native_host", "coil_rt::host", &[
         "stdin", "stdout", "stderr", "open", "close", "read", "write", "await_readable", "await_writable",
-        "from_bytes", "from_bytes_take", "to_bytes", "write_from", "hash_string", "hash_combine", "ord",
+        "drive", "wait_ready", "from_bytes", "from_bytes_take", "to_bytes", "write_from", "hash_string", "hash_combine", "ord",
         "char", "gc_collect", "gc_register_finalizer", "vec_with_capacity", "vec_capacity", "vec_reserve",
         "vec_clear", "vec_pop", "vec_insert", "vec_remove", "vec_from_array", "vec_extend_range", "vec_fill",
         "vec_drain", "vec_rotate_in", "vec_stamp", "clock_wall_nanos", "clock_mono_nanos", "stream_fd",
@@ -927,6 +927,8 @@ pub const RUNTIME_THREAD_BODIES: [&str; 3] = ["coil_rt::thread_main", "coil_rt::
 pub const RUNTIME_CODE_BODIES: &[&str] = &[
     "coil_rt::sig_note", "coil_rt::sig_main", "coil_rt::tty_winch", "coil_rt::tty_signal", "coil_rt::tty_exit",
     "coil_rt::tied_exit", "coil_rt::reap_main", "coil_rt::lookup_main",
+    // What the Windows console calls for its events (elsewhere nothing).
+    "coil_rt::sig_ctrl",
     // A library for a host (`RUNTIME_EMBED_ENTRIES`): a call on the
     // runtime's own stack, the end of a thread that used the API, a thread
     // of the host's and the body it runs.

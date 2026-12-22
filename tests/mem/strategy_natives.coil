@@ -36,7 +36,7 @@ test("the layout names the runtime's offsets") {
         i += 1;
     }
     // Unknown names are -1.
-    assert!(layout(72) == -1 && layout(-1) == -1);
+    assert!(layout(1000) == -1 && layout(-1) == -1);
     let k = 4;
     assert!(layout(k) == layout(4));
 }
