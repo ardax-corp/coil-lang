@@ -1,0 +1,53 @@
+// `pop`, `remove`, a dropped `pop` (a drain), `insert` and `clear` on a Vec
+// of strings and of class instances: each element taken out is the one
+// expected and still usable, and the rest stay (#3446: these count only
+// the elements they take out).
+use tests::assert;
+use string::format;
+
+class Rec {
+    pub name: string,
+    pub x: int,
+}
+
+test("pop and remove strings") {
+    let v: Vec<string> = [];
+    for i in 0..6 {
+        v.push(format("s%i", i));
+    }
+    assert!(v.pop() == Some("s5"));
+    let _ = v.pop();
+    assert!(v.remove(1) == Some("s1"));
+    assert!(v.len() == 3);
+    assert!(v[0] == "s0" && v[1] == "s2" && v[2] == "s3");
+    v.insert(1, "x");
+    assert!(v[1] == "x" && v[2] == "s2");
+    v.clear();
+    assert!(v.len() == 0);
+    assert!(v.pop() == None);
+}
+
+test("pop records until empty") {
+    let v: Vec<Rec> = [];
+    for i in 0..50 {
+        v.push(new Rec(format("r%i", i), i));
+    }
+    let sum = 0;
+    while v.len() > 0 {
+        match v.pop() {
+            Some(r) => {
+                sum += r.x;
+                assert!(r.name == format("r%i", r.x));
+            },
+            None => {},
+        }
+    }
+    assert!(sum == 1225);
+    for i in 0..10 {
+        v.push(new Rec("k", i));
+    }
+    while v.len() > 0 {
+        let _ = v.pop();
+    }
+    assert!(v.len() == 0);
+}
