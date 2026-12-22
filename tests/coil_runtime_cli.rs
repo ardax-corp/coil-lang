@@ -1,7 +1,7 @@
 //! `coil package --runtime coil`: the executable carries the runtime written
 //! in Coil (`compiler/src/prelude/rt.coil`) and no Rust runtime. Each program
 //! here must behave as it does on the ordinary runtime.
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![cfg(any(target_os = "linux", target_os = "macos", all(windows, target_env = "gnu")))]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -43,15 +43,23 @@ fn run_flags(name: &str, file: &Path, flags: &[&str], start: impl Fn(&Path) -> C
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut cmd = Command::new(bin);
-    cmd.arg("package").arg(file).arg("--include-tests").args(["-A", "--contracts", "all", "--runtime", "coil", "-o"]).arg(dir.join("app")).args(flags);
+    cmd.arg("package").arg(file).arg("--include-tests").args(["-A", "--contracts", "all", "--runtime", "coil", "-o"]).arg(exe(&dir, "app")).args(flags);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
     let out = cmd.output().expect("spawn coil package");
     assert!(out.status.success(), "package {name}: {}", String::from_utf8_lossy(&out.stderr));
-    let run = start(&dir.join("app")).current_dir(&dir).output().expect("run the packaged program");
+    let run = start(&exe(&dir, "app")).current_dir(&dir).output().expect("run the packaged program");
     let _ = std::fs::remove_dir_all(&dir);
     run
+}
+
+/// MinGW has no `cc`.
+const CC: &str = if cfg!(windows) { "gcc" } else { "cc" };
+
+/// The executable `name` in `dir`.
+fn exe(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn stdout(run: &Output) -> String {
@@ -91,7 +99,7 @@ fn the_compiled_runtime_is_cached() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("app.coil"), "fn main() {\n    panic \"hi\";\n}\n").unwrap();
     let package = || {
-        let app = dir.join("app");
+        let app = exe(&dir, "app");
         let mut cmd = Command::new(&bin);
         cmd.arg("package").arg(dir.join("app.coil")).args(["--runtime", "coil", "-o"]).arg(&app);
         let made = cmd.env("XDG_CACHE_HOME", dir.join("cache")).output().expect("spawn coil package");
@@ -185,6 +193,7 @@ fn a_heap_past_its_capacity_panics() {
 
 /// Raw mode on a real terminal (`script` gives it one), left as found when
 /// the program ends without leaving it.
+#[cfg(unix)]
 #[test]
 fn a_terminal_goes_raw_and_back() {
     let dir = std::env::temp_dir().join(format!("coil_runtime_tty_src_{}", std::process::id()));
@@ -204,7 +213,8 @@ fn a_terminal_goes_raw_and_back() {
     let _ = std::fs::remove_dir_all(&dir);
     let out = stdout(&run).replace("\r\n", "\n");
     let (app, stty) = out.split_once("done\n").unwrap_or_else(|| panic!("{out:?}"));
-    assert_eq!(app.replace('\r', ""), "true false\nOk(()) true\nOk(()) false\nOk(())\n");
+    // macOS' `script` shows the end of its own input.
+    assert_eq!(app.trim_start_matches("^D\u{8}\u{8}").replace('\r', ""), "true false\nOk(()) true\nOk(()) false\nOk(())\n");
     assert!(stty.contains(" icanon") && !stty.contains("-icanon") && !stty.contains("-echo "), "{stty}");
 }
 
@@ -300,6 +310,11 @@ fn language_tests_pass() {
                     // The grants its `@flags` line asks for.
                     let file = tests.join(format!("{name}.coil"));
                     let text = std::fs::read_to_string(&file).unwrap();
+                    let needs = |what: &str| text.lines().filter_map(|l| l.strip_prefix("// @needs ")).flat_map(str::split_whitespace).any(|n| n == what);
+                    // `processes` tests start a shell's programs.
+                    if cfg!(windows) && (needs("unix") || needs("processes")) {
+                        continue;
+                    }
                     let flags: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("// @flags ")).flat_map(str::split_whitespace).collect();
                     let run = run_flags(&name.replace('/', "_"), &file, &flags, |app| Command::new(app));
                     assert!(run.status.success(), "{name}: {}{}", stdout(&run), String::from_utf8_lossy(&run.stderr));
@@ -315,11 +330,15 @@ fn language_tests_pass() {
 fn scheduler_fixtures_match() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/scheduler_parity");
     for (name, ok) in [("task_park", true), ("task_fail", false), ("no_task", true), ("io_park", true)] {
+        if cfg!(windows) && name == "io_park" {
+            continue;
+        }
         let run = run_in(name, &dir.join(format!("{name}.coil.in")), |cwd| {
-            assert!(Command::new("mkfifo").arg(cwd.join("park.fifo")).status().unwrap().success());
+            assert!(cfg!(windows) || Command::new("mkfifo").arg(cwd.join("park.fifo")).status().unwrap().success());
         });
         assert_eq!(run.status.success(), ok, "{name}: {}", String::from_utf8_lossy(&run.stderr));
-        assert_eq!(stdout(&run), std::fs::read_to_string(dir.join(format!("{name}.expected"))).unwrap(), "{name}");
+        let expected = std::fs::read_to_string(dir.join(format!("{name}.expected"))).unwrap();
+        assert_eq!(stdout(&run), expected.replace("\r\n", "\n"), "{name}");
     }
 }
 
@@ -333,7 +352,7 @@ fn c_libraries_are_called() {
     let tmp = std::env::temp_dir().join(format!("coil_runtime_clib_{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
     let (object, library) = (tmp.join("calls.o"), tmp.join("libcalls.a"));
-    assert!(Command::new("cc").args(["-O2", "-c"]).arg(dir.join("calls.c")).arg("-o").arg(&object).status().expect("cc").success());
+    assert!(Command::new(CC).args(["-O2", "-c"]).arg(dir.join("calls.c")).arg("-o").arg(&object).status().expect("cc").success());
     assert!(Command::new("ar").arg("rcs").arg(&library).arg(&object).status().expect("ar").success());
     let flags = ["--allow-dload", "calls", "--link-static", library.to_str().unwrap()];
     let run = run_flags("calls", &dir.join("calls.coil.in"), &flags, |app| Command::new(app));
@@ -345,6 +364,18 @@ fn c_libraries_are_called() {
     let err = String::from_utf8_lossy(&run.stderr);
     assert!(err.starts_with("panic: index out of bounds") && err.contains("in main at") && !err.contains("bad callback"), "{err}");
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A program starts itself again: arguments the child reads back as they were
+/// given, its environment, 200 kB through its pipes, a child that is killed,
+/// and a program that is not there.
+#[test]
+fn child_processes_run() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/coil_runtime/children.coil.in");
+    let run = run_flags("children", &file, &["--allow-exec"], |app| Command::new(app));
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let expected = std::fs::read_to_string(file.with_file_name("children.expected")).unwrap();
+    assert_eq!(stdout(&run), expected.replace("\r\n", "\n"));
 }
 
 /// The `drop`s of objects still live when `main` ends run; one that panics
@@ -359,6 +390,7 @@ fn the_end_cleans_up_what_is_live() {
 
 /// A task parked in a stream read, two calls down, lets the others run; a
 /// write, a cancel, a timeout and a close each end the wait.
+#[cfg(unix)]
 #[test]
 fn a_parked_read_lets_other_tasks_run() {
     let fifo = std::env::temp_dir().join(format!("coil_runtime_fifo_{}", std::process::id()));
@@ -373,6 +405,7 @@ fn a_parked_read_lets_other_tasks_run() {
     );
 }
 
+#[cfg(unix)]
 const TERMINAL: &str = r#"use io::sync::println;
 use io::{stdin, stdout};
 use io::tty::{enter_raw, is_raw, is_tty, leave_raw};
@@ -399,6 +432,7 @@ fn main() {
 }
 "#;
 
+#[cfg(unix)]
 const IO: &str = r#"use io::{open, Stream, IoError, close, write, wait_fd};
 use io::sync::{println, read_exact};
 use string::format;
