@@ -2,13 +2,13 @@
 //!
 //! A fault in native code or in the runtime ends the process, and with it
 //! every case in flight: without a report the log names neither the signal
-//! nor a case (#3544). The handler writes the signal and the address, notes
-//! the return addresses on the crashed thread's stack, and lets the watchdog
-//! thread (`crate::watchdog`) print the rest: resolving names and listing the
-//! cases allocate and need more stack than a signal handler has. The process
+//! nor a case (#3544). The handler writes the signal and the address and
+//! lets the watchdog thread (`crate::watchdog`) print the rest, which
+//! allocates: first the cases, then the return addresses on the crashed
+//! thread's stack, since walking that stack may fault in turn. The process
 //! then dies of the signal, as it would have.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
 const SIGNALS: [(i32, &str); 4] =
@@ -19,13 +19,21 @@ const FRAMES: usize = 64;
 
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 static STACK: [AtomicUsize; FRAMES] = [const { AtomicUsize::new(0) }; FRAMES];
-/// The handler is done noting: the report may start.
-static NOTED: AtomicBool = AtomicBool::new(false);
-static REPORTED: AtomicBool = AtomicBool::new(false);
+/// How far the report is: the handler and the watchdog thread take turns.
+static STEP: AtomicU8 = AtomicU8::new(NONE);
+const NONE: u8 = 0;
+/// Crashed: the watchdog lists the cases.
+const CASES: u8 = 1;
+/// The handler walks the stack.
+const WALK: u8 = 2;
+/// The watchdog names the frames.
+const NAMES: u8 = 3;
+/// All is printed.
+const DONE: u8 = 4;
 /// A watchdog thread runs, so the handler waits for its report.
 static WATCHED: AtomicBool = AtomicBool::new(false);
 
-/// How long the crashed thread waits for the report.
+/// How long either thread waits for the other's part of the report.
 const PATIENCE: Duration = Duration::from_secs(20);
 
 struct Old(std::cell::UnsafeCell<[Option<libc::sigaction>; SIGNALS.len()]>);
@@ -33,11 +41,39 @@ struct Old(std::cell::UnsafeCell<[Option<libc::sigaction>; SIGNALS.len()]>);
 unsafe impl Sync for Old {}
 static OLD: Old = Old(std::cell::UnsafeCell::new([None; SIGNALS.len()]));
 
-/// Report crashes from here on. A watchdog thread that calls [`take`] must run.
+/// Bytes of a thread's signal stack. Rust's own is as small as the registers
+/// the kernel saves on it allow (12 KiB where those take 11 KiB), too small
+/// to walk a stack on.
+const SIGNAL_STACK: usize = 256 * 1024;
+
+/// Give this thread a signal stack the handler has room on. The runtime's
+/// threads call it as they start.
+pub fn signal_stack() {
+    thread_local!(static BYTES: std::cell::OnceCell<Vec<u8>> = const { std::cell::OnceCell::new() });
+    BYTES.with(|bytes| {
+        bytes.get_or_init(|| {
+            let mut bytes: Vec<u8> = Vec::with_capacity(SIGNAL_STACK);
+            let stack = libc::stack_t {
+                ss_sp: bytes.as_mut_ptr().cast(),
+                ss_flags: 0,
+                ss_size: SIGNAL_STACK,
+            };
+            // SAFETY: the buffer lives until the thread's locals go, and
+            // Rust turns the signal stack off before that on a thread it
+            // started. The main thread's locals go with the process.
+            unsafe { libc::sigaltstack(&stack, std::ptr::null_mut()) };
+            bytes
+        });
+    });
+}
+
+/// Report crashes from here on. A watchdog thread that calls [`poll`] must run.
 pub fn install() {
     if WATCHED.swap(true, Ordering::SeqCst) {
         return;
     }
+    signal_stack();
+    machine::host_threads::set_thread_start(signal_stack);
     for (i, (sig, _)) in SIGNALS.iter().enumerate() {
         // SAFETY: plain sigaction calls; the old action of a signal is
         // written before its handler can run.
@@ -96,6 +132,7 @@ extern "C" fn on_crash(sig: i32, info: *mut libc::siginfo_t, context: *mut libc:
     // SAFETY: the kernel passes the signal's information.
     say(hex(unsafe { (*info).si_addr() } as usize, &mut [0; 18]));
     say(b"\n");
+    hand_over(CASES, WALK);
     let mut n = 0;
     // SAFETY: one thread at a time gets here.
     unsafe {
@@ -105,13 +142,7 @@ extern "C" fn on_crash(sig: i32, info: *mut libc::siginfo_t, context: *mut libc:
             n < FRAMES
         });
     }
-    NOTED.store(true, Ordering::SeqCst);
-    let step = Duration::from_millis(50);
-    let mut waited = Duration::ZERO;
-    while !REPORTED.load(Ordering::SeqCst) && waited < PATIENCE {
-        std::thread::sleep(step);
-        waited += step;
-    }
+    hand_over(NAMES, DONE);
     // What would have happened without this handler: Rust's own says a
     // thread overflowed its stack, or the process dies of the signal.
     // SAFETY: `install` wrote the old actions before setting this handler.
@@ -122,21 +153,57 @@ extern "C" fn on_crash(sig: i32, info: *mut libc::siginfo_t, context: *mut libc:
             let f: extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) = std::mem::transmute(handler);
             f(sig, info, context);
         }
+    }
+    die(sig);
+}
+
+/// End the process with `sig`.
+fn die(sig: i32) {
+    // SAFETY: plain signal calls.
+    unsafe {
         let mut act: libc::sigaction = std::mem::zeroed();
         act.sa_sigaction = libc::SIG_DFL;
         libc::sigaction(sig, &act, std::ptr::null_mut());
-        // Blocked while the handler runs, so it ends the process on return,
-        // also when the fault does not come again (`raise`).
+        // Blocked while the handler runs: there it ends the process on
+        // return, also when the fault does not come again (`raise`).
         libc::raise(sig);
     }
 }
 
-/// The stack of a crash not yet reported, one line per frame. Call
-/// [`reported`] once it is printed.
-pub fn take() -> Option<String> {
-    if !NOTED.load(Ordering::SeqCst) || REPORTED.load(Ordering::SeqCst) {
-        return None;
+/// Let the other thread do `step`, and wait until it sets `next`. False when
+/// it does not in time.
+fn hand_over(step: u8, next: u8) -> bool {
+    STEP.store(step, Ordering::SeqCst);
+    let nap = Duration::from_millis(20);
+    let mut waited = Duration::ZERO;
+    while STEP.load(Ordering::SeqCst) != next {
+        if waited >= PATIENCE {
+            return false;
+        }
+        std::thread::sleep(nap);
+        waited += nap;
     }
+    true
+}
+
+/// For the watchdog thread: report the crash, if there was one. `cases` lists
+/// the cases not finished, `print` takes each part.
+pub fn poll(cases: impl FnOnce() -> String, print: impl Fn(&str)) {
+    if STEP.load(Ordering::SeqCst) != CASES {
+        return;
+    }
+    print(&cases());
+    // The process ends in here when the walk faults.
+    if !hand_over(WALK, NAMES) {
+        print("the crashed thread's stack could not be read");
+        die(SIGNAL.load(Ordering::SeqCst));
+    }
+    print(&stack());
+    STEP.store(DONE, Ordering::SeqCst);
+}
+
+/// The crashed thread's stack, one line per frame.
+fn stack() -> String {
     let mut text = String::from("stack of the crashed thread:");
     for ip in STACK.iter().map(|ip| ip.load(Ordering::Relaxed)).take_while(|&ip| ip != 0) {
         let mut names = Vec::new();
@@ -155,12 +222,7 @@ pub fn take() -> Option<String> {
             text.push_str(&format!("\n    {ip:#x} {name}"));
         }
     }
-    Some(text)
-}
-
-/// The report is out: the crashed thread may end the process.
-pub fn reported() {
-    REPORTED.store(true, Ordering::SeqCst);
+    text
 }
 
 #[cfg(test)]

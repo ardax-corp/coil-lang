@@ -240,7 +240,7 @@ worker count and the number of compile threads.
   spawned (wasm32-wasip1) the run goes unwatched, with a warning.
 - **A crash of the harness** (a fault in native code or the runtime) ends the
   process as before, but first the log gets the signal and the address, the
-  stack of the crashed thread, the cases not finished and the seed
+  cases not finished, the seed and the stack of the crashed thread
   (`coil-test/src/crash.rs`; not on Windows and wasm, nor with
   `--wall-timeout 0`: the watchdog thread prints it). The stack ends at the first
   frame of generated code. CI's harness builds keep function names for it.

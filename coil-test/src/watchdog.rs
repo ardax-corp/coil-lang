@@ -171,10 +171,7 @@ impl Inner {
                 return;
             }
             #[cfg(unix)]
-            if let Some(stack) = crate::crash::take() {
-                self.report_crash(&stack);
-                crate::crash::reported();
-            }
+            crate::crash::poll(|| self.unfinished(), |text| self.say(text));
             let stuck = self.stuck();
             if !stuck.is_empty() {
                 self.report(&stuck);
@@ -186,8 +183,8 @@ impl Inner {
     /// The cases a crash took with it: any of them may be the one that
     /// crashed, or have left what did.
     #[cfg(unix)]
-    fn report_crash(&self, stack: &str) {
-        let mut text = format!("{stack}\ncases not finished:");
+    fn unfinished(&self) -> String {
+        let mut text = String::from("cases not finished:");
         // The crashed thread may hold the lock.
         if let Ok(cases) = self.cases.try_lock() {
             for w in cases.values().filter(|w| w.probe.as_ref().is_none_or(|p| !p.finished())) {
@@ -197,8 +194,14 @@ impl Inner {
         if let Some(seed) = &self.seed {
             text.push_str(&format!("\nrerun in this order with `--seed {seed}`"));
         }
+        text
+    }
+
+    /// Print a part of a crash's report.
+    #[cfg(unix)]
+    fn say(&self, text: &str) {
         if self.json {
-            crate::events::emit_error(&text);
+            crate::events::emit_error(text);
         } else {
             eprintln!("{text}");
         }
