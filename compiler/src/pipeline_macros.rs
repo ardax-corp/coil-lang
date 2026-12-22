@@ -12,7 +12,6 @@ use crate::macros::encode::{self, Strip};
 use crate::macros::{
     CallPosition, MacroArg, MacroDecl, MacroInput, MacroKind, PendingMacro, lower::is_synthetic,
 };
-use crate::module_roots::resolve_use_in_roots;
 
 /// Where generated code landed in a file's report text, for diagnostics.
 #[derive(Clone, Debug)]
@@ -445,7 +444,7 @@ impl Pipeline {
         if let Some(module) = crate::macros::embedded_module(file) {
             return module.to_string();
         }
-        super::namespace_of_in_roots(&self.roots, &self.project_root, file).unwrap_or_else(|| {
+        self.module_namespace(file).unwrap_or_else(|| {
             file.file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("anonymous")
@@ -489,7 +488,7 @@ impl Pipeline {
         let resolve = |path: &[String], name: &str| {
             crate::macros::embedded_use(path, name)
                 .map(|(file, _)| file)
-                .or_else(|| resolve_use_in_roots(&self.roots, &self.project_root, path, name))
+                .or_else(|| self.resolve_use(path, name))
         };
         // Declarations of `p` that the top-level `use` items `uses` import,
         // one per providing module.
@@ -571,7 +570,7 @@ impl Pipeline {
         let resolve = |path: &[String], item: &str| {
             crate::macros::embedded_use(path, item)
                 .map(|(file, _)| file)
-                .or_else(|| resolve_use_in_roots(&self.roots, &self.project_root, path, item))
+                .or_else(|| self.resolve_use(path, item))
         };
         uses.iter()
             .filter_map(|(path, item, alias)| {
@@ -948,7 +947,7 @@ impl Pipeline {
         for (path, name, alias) in top_level_uses(ast) {
             let provider = crate::macros::embedded_use(&path, &name)
                 .map(|(file, _)| file)
-                .or_else(|| resolve_use_in_roots(&self.roots, &self.project_root, &path, &name));
+                .or_else(|| self.resolve_use(&path, &name));
             if let Some(provider) = provider
                 && self.provider_decls(&provider).iter().any(|d| d.name == name)
             {

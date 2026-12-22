@@ -18,7 +18,6 @@ use parser::ast::{Contract, Expression, MatchArm, Output, Pattern, PatternOutput
 
 use super::Pipeline;
 use crate::ast_cache::RenamedPaths;
-use crate::module_roots::resolve_use_in_roots;
 
 /// An imported item: its module path and name.
 type ItemPath = (Vec<String>, String);
@@ -32,6 +31,7 @@ impl Pipeline {
     pub(super) fn resolve_reexports(&mut self) {
         let files: Vec<PathBuf> = self.worklist.iter().map(|w| w.file.clone()).collect();
         let mut exports: HashMap<PathBuf, Exports> = HashMap::new();
+        let packages = self.qualified_path_lookup();
         for file in &files {
             let Some((ast, renamed)) = self.ast_cache.get_mut(file).and_then(|c| c.ast_and_renamed_paths_mut())
             else {
@@ -39,6 +39,16 @@ impl Pipeline {
             };
             restore_written(ast);
             restore_paths(ast, renamed);
+            // A qualified path names a module the way the file's package
+            // sees it: give it the module's name in the build.
+            if let Some(lookup) = &packages
+                && crate::macros::embedded_module(file).is_none()
+            {
+                let mut memo: HashMap<String, Option<String>> = HashMap::new();
+                rewrite_paths(ast, renamed, &mut |path| {
+                    memo.entry(path.to_string()).or_insert_with(|| lookup.qualified_path(file, path)).clone()
+                });
+            }
             let mut out = Exports::new();
             collect_exports(ast, &mut out);
             if !out.is_empty() {
@@ -49,6 +59,7 @@ impl Pipeline {
             return;
         }
         let virtual_modules = crate::typechecking::VirtualModules::new();
+        let lookup = self.use_lookup();
         let resolve = |path: &[String], name: &str| -> Option<ItemPath> {
             let mut at = (path.to_vec(), name.to_string());
             let mut moved = false;
@@ -61,7 +72,7 @@ impl Pipeline {
                 // A module embedded in the compiler (`task`) or a file on the roots.
                 let file = crate::macros::embedded_use(&at.0, &at.1)
                     .map(|(file, _)| file)
-                    .or_else(|| resolve_use_in_roots(&self.roots, &self.project_root, &at.0, &at.1));
+                    .or_else(|| lookup.resolve_use(&at.0, &at.1));
                 let Some(file) = file else {
                     break;
                 };
