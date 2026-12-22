@@ -711,7 +711,7 @@ pub const RUNTIME_SIGNAL_ENTRY: &str = "coil_native_host_signal";
 pub const RUNTIME_HOST_FAMILIES: &[(&str, &str, &[&str])] = &[
     ("coil_native_host", "coil_rt::host", &[
         "stdin", "stdout", "stderr", "open", "close", "read", "write", "await_readable", "await_writable",
-        "from_bytes", "from_bytes_take", "to_bytes", "write_from", "hash_string", "hash_combine", "ord",
+        "drive", "wait_ready", "from_bytes", "from_bytes_take", "to_bytes", "write_from", "hash_string", "hash_combine", "ord",
         "char", "gc_collect", "gc_register_finalizer", "vec_with_capacity", "vec_capacity", "vec_reserve",
         "vec_clear", "vec_pop", "vec_insert", "vec_remove", "vec_from_array", "vec_extend_range", "vec_fill",
         "vec_drain", "vec_rotate_in", "vec_stamp", "clock_wall_nanos", "clock_mono_nanos", "stream_fd",

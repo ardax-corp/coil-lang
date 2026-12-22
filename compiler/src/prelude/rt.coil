@@ -10445,6 +10445,11 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     if id == 8 {
         return host_await(ctx, how, a0, 4);
     }
+    // `io::drive()` and `io::wait_ready()`, deprecated: they poll waits that
+    // no task parks on, and there are none.
+    if id == 9 || id == 92 {
+        return 0;
+    }
     // `io_wait_fd(fd, ms)`, `io_wait_handle(handle, ms)`.
     if id == 267 || id == 268 {
         if a0 < 0 || a0 > 2147483647 {
