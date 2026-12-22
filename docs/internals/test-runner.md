@@ -238,6 +238,12 @@ worker count and the number of compile threads.
   ends, not the case; in CI that fails the harness cell with a named
   culprit instead of holding it until the job limit. Where no thread can be
   spawned (wasm32-wasip1) the run goes unwatched, with a warning.
+- **A crash of the harness** (a fault in native code or the runtime) ends the
+  process as before, but first the log gets the signal and the address, the
+  stack of the crashed thread, the cases not finished and the seed
+  (`coil-test/src/crash.rs`; not on Windows and wasm, nor with
+  `--wall-timeout 0`: the watchdog thread prints it). The stack ends at the first
+  frame of generated code. CI's harness builds keep function names for it.
 - **Leak smoke** (CI's `harness` leak-smoke cell) runs `-j 1` with
   `MALLOC_ARENA_MAX=1` under `scripts/test_corpora.py --limit-as-kb` (the
   code size plus 256 MiB), on `--engine mir` with `COIL_NO_FIBERS=1`: one

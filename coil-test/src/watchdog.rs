@@ -8,7 +8,8 @@
 //! prints the cases that are stuck (file, case, elapsed time, what the case
 //! printed so far) and the seed that reruns the same order, then exits with
 //! [`WALL_TIMEOUT_EXIT`]. Nothing else can stop a runtime that does not come back
-//! to a safepoint, so the process ends, not the case.
+//! to a safepoint, so the process ends, not the case. The same thread prints
+//! what a crash of the process leaves (`crate::crash`).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -86,10 +87,14 @@ impl Watchdog {
             .name("coil-test-watchdog".into())
             .spawn(move || worker.run());
         match spawned {
-            Ok(thread) => Watchdog {
-                inner: Some(inner),
-                thread: Some(thread),
-            },
+            Ok(thread) => {
+                #[cfg(unix)]
+                crate::crash::install();
+                Watchdog {
+                    inner: Some(inner),
+                    thread: Some(thread),
+                }
+            }
             Err(e) => {
                 let message = format!("--wall-timeout: no watchdog thread ({e}); a case that never returns is not caught");
                 if json {
@@ -165,11 +170,37 @@ impl Inner {
             if *stop {
                 return;
             }
+            #[cfg(unix)]
+            if let Some(stack) = crate::crash::take() {
+                self.report_crash(&stack);
+                crate::crash::reported();
+            }
             let stuck = self.stuck();
             if !stuck.is_empty() {
                 self.report(&stuck);
                 std::process::exit(WALL_TIMEOUT_EXIT);
             }
+        }
+    }
+
+    /// The cases a crash took with it: any of them may be the one that
+    /// crashed, or have left what did.
+    #[cfg(unix)]
+    fn report_crash(&self, stack: &str) {
+        let mut text = format!("{stack}\ncases not finished:");
+        // The crashed thread may hold the lock.
+        if let Ok(cases) = self.cases.try_lock() {
+            for w in cases.values().filter(|w| w.probe.as_ref().is_none_or(|p| !p.finished())) {
+                text.push_str(&format!("\n    {}: {} ({}s)", w.file, w.case, w.started.elapsed().as_secs()));
+            }
+        }
+        if let Some(seed) = &self.seed {
+            text.push_str(&format!("\nrerun in this order with `--seed {seed}`"));
+        }
+        if self.json {
+            crate::events::emit_error(&text);
+        } else {
+            eprintln!("{text}");
         }
     }
 

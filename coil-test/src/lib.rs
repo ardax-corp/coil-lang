@@ -6,6 +6,8 @@
 
 pub mod args;
 pub mod coverage;
+#[cfg(unix)]
+pub mod crash;
 pub mod events;
 pub mod mutate;
 pub mod order;

@@ -28,6 +28,11 @@ coil-mir-interp = { path = "../coil-mir-interp" }
 coil-wasm = { path = "../coil-wasm" }
 clap = { version = "4.5", features = ["derive"] }
 
+# The report of a crash of the harness itself (`src/crash.rs`).
+[target.'cfg(unix)'.dependencies]
+backtrace = "0.3"
+libc = "0.2"
+
 [features]
 default = []
 # The cycle collector and a check of every count at each safepoint
