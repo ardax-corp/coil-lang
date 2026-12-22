@@ -55,6 +55,41 @@ fn tasks_run_on_the_coil_scheduler() {
     assert_eq!(stdout(&run), TASKS_OUT);
 }
 
+/// What the runtime written in Coil does not do is refused, not ignored:
+/// the tracing collector, and a strategy's own hooks.
+#[test]
+fn a_strategy_it_cannot_run_is_refused() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/collector");
+    let dir = std::env::temp_dir().join(format!("coil_runtime_refused_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("app.coil"), "fn main() {}\n").unwrap();
+    for (file, flags, why) in [
+        (dir.join("app.coil"), &["--memory", "gc"][..], "no tracing collector"),
+        (examples.join("main.coil"), &["--memory", "fan_in", "--allow-memory"][..], "`mem::slab::cycle_keep`"),
+    ] {
+        let mut cmd = Command::new(&bin);
+        cmd.arg("package").arg(&file).args(["--runtime", "coil"]).args(flags).arg("--root").arg(&examples).arg("-o").arg(dir.join("app"));
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        let out = cmd.output().expect("spawn coil package");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(why), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `#[allocator(..)]` settings reach the runtime: past its capacity the
+/// heap panics.
+#[test]
+fn a_heap_past_its_capacity_panics() {
+    let run = run_with("capacity", CAPACITY);
+    assert!(!run.status.success());
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(err.contains("heap limit exceeded: live objects outgrew the memory cap"), "{err}");
+}
+
 /// Module values folded at compile time come back from the constant pool.
 #[test]
 fn startup_values_are_restored() {
@@ -98,7 +133,20 @@ fn language_tests_pass() {
         "host/env_vars_and_cwd",
         "host/fs_copy_result",
         "host/fs_tree_round_trip",
+        "mem/cycle_roots",
+        "mem/region_arena",
+        "memory/cycle_finalizer_sequence",
+        "memory/gc_collect_frees_garbage",
+        "memory/gc_finalizer_nested_collect",
+        "memory/gc_frame_maps_collect",
+        "memory/gc_root_weak_semantics",
+        "memory/gc_set_auto_collect",
+        "memory/gc_suspended_holders",
         "memory/lane_vec_methods",
+        "memory/map_key_retention",
+        "memory/rc_cycles_collected_on_pressure",
+        "memory/rc_graph_disposition",
+        "memory/rc_suspended_generator_frees",
         "programs/matrix_and_tuples",
         "strings/ord_char",
         "strings/string_building",
@@ -451,5 +499,21 @@ static let kept: Vec<Res> = [];
 fn main() {
     kept.push(new Res("a"));
     let _ = println("main");
+}
+"#;
+
+const CAPACITY: &str = r#"
+class Node {
+    pub id: int,
+}
+
+#[allocator(Counting, capacity = 4194304)]
+fn main() {
+    let keep: Vec<Node> = Vec::new();
+    let i = 0;
+    while i < 1000000 {
+        keep.push(new Node(i));
+        i += 1;
+    }
 }
 "#;
