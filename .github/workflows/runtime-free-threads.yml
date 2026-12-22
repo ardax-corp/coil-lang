@@ -22,7 +22,7 @@ jobs:
           - os: macos-15
             host: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
@@ -70,6 +70,16 @@ jobs:
           cargo build --release --locked -p coil -p coil-rt
           python3 scripts/runtime_free_smoke.py target/release .deps/coil-stdlib/src
           python3 scripts/runtime_free_cli.py target/release .deps/coil-stdlib/src .deps/spool/src
+      # `coil package --runtime coil`: the general path, whose C library calls
+      # are per system.
+      - name: Coil runtime on host
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -eu
+          if [[ "$RUNNER_OS" == Windows ]]; then export CC=gcc; fi
+          ulimit -n 65536 || true
+          cargo test --release --locked -p coil --test coil_runtime_cli
       - name: Compare Spool build, hosted replay and runtime-free replay
         shell: bash
         env:
