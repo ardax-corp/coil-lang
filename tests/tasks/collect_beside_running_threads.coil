@@ -1,0 +1,146 @@
+// @skip memory-none nothing is freed
+// @skip memory-arena cycles go with the heap
+// @skip memory-gc a weak clears at a given collect only under precise liveness; the stack scan is conservative
+// A thread that runs on does not keep the garbage of the others:
+// `gc::collect()` and the collector's own rounds free cycles meanwhile.
+use gc::{collect, heap_bytes, upgrade, weak, Weak};
+use tests::assert;
+use thread::{join, spawn, Atomic, Thread, ThreadError};
+
+shared class Node {
+    pub next: Option<Node>,
+    pub id: int,
+}
+
+fn ring(int id) -> Weak<Node> {
+    let a = new Node(Option::None, id);
+    let b = new Node(Option::Some(a), id);
+    a.next = Option::Some(b);
+    return weak(a);
+}
+
+fn spin(Atomic stop) -> int {
+    let n = 1;
+    while stop.load() == 0 {
+        n = (n * 31 + 7) % 1000003;
+    }
+    return n;
+}
+
+fn beside(int threads) -> Result<bool, ThreadError> {
+    let stop = Atomic::new(0);
+    let ts: Vec<Thread<int>> = [];
+    let i = 0;
+    while i < threads {
+        ts.push(spawn(fn (Atomic stop) => spin(stop), stop)?);
+        i += 1;
+    }
+    let seen = ring(1);
+    collect();
+    let gone = match upgrade(seen) {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    // Without a word from the program, too.
+    let most = 0;
+    let n = 0;
+    while n < 800000 {
+        let _ = ring(n);
+        if n % 1000 == 0 && heap_bytes() > most {
+            most = heap_bytes();
+        }
+        n += 1;
+    }
+    stop.store(1);
+    for t in ts {
+        let _ = join(t)?;
+    }
+    return gone && most < 80000000;
+}
+
+test("gc::collect() frees a cycle beside a running thread") {
+    assert!(beside(1)?);
+}
+
+test("gc::collect() frees a cycle beside several") {
+    assert!(beside(3)?);
+}
+
+fn churn(int n) -> int {
+    let i = 0;
+    while i < n {
+        let _ = ring(i);
+        i += 1;
+    }
+    collect();
+    return n;
+}
+
+// Whichever thread frees it, a handle to it is empty after.
+test("a weak handle is cleared by another thread's collection") {
+    let seen = ring(1);
+    let kept = new Node(Option::None, 7);
+    let held = weak(kept);
+    assert!(join(spawn(churn, 1000)?)? == 1000);
+    collect();
+    assert!(
+        match upgrade(seen) {
+            Option::Some(_) => false,
+            Option::None => true,
+        },
+    );
+    assert!(
+        match upgrade(held) {
+            Option::Some(n) => n.id == 7,
+            Option::None => false,
+        },
+    );
+    assert!(kept.id == 7);
+}
+
+static let drops: int = 0;
+
+shared class Closer {
+    pub other: Option<Closer>,
+}
+
+impl Closer {
+    fn drop() {
+        drops += 1;
+    }
+}
+
+fn dropped() -> int {
+    return drops;
+}
+
+fn pair() {
+    let a = new Closer(Option::None);
+    let b = new Closer(Option::Some(a));
+    a.other = Option::Some(b);
+}
+
+// Rings of its own, `at` 1 once they are garbage, until it is 2.
+fn pairs(Atomic at) -> int {
+    let i = 0;
+    while i < 10 {
+        pair();
+        i += 1;
+    }
+    at.store(1);
+    while at.load() == 1 {}
+    collect();
+    return dropped();
+}
+
+test("a thread's garbage runs its drops on that thread, while others run on") {
+    let at = Atomic::new(0);
+    let t = spawn(pairs, at)?;
+    while at.load() == 0 {}
+    pair();
+    collect();
+    assert!(dropped() == 2);
+    at.store(2);
+    let _ = join(t)?;
+    assert!(dropped() == 2);
+}
