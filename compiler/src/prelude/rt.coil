@@ -93,6 +93,7 @@ extern "c" {
     fn pthread_key_create(int key, int drop) -> int;
     fn pthread_getspecific(int key) -> int;
     fn pthread_setspecific(int key, int value) -> int;
+    fn pthread_join(int thread, int out) -> int;
     fn waitpid(int pid, int status, int flags) -> int;
     fn waitid(int which, int id, int info, int flags) -> int;
     fn socket(int family, int kind, int protocol) -> int;
@@ -138,6 +139,15 @@ extern "c" {
     fn coil_rt_code_tied_exit() -> int;
     fn coil_rt_code_reap_main() -> int;
     fn coil_rt_code_lookup_main() -> int;
+    fn coil_rt_code_em_body() -> int;
+    fn coil_rt_code_em_leave() -> int;
+    fn coil_rt_code_em_thread() -> int;
+    // The program's table of `extern fn`s, and its texts (`MSG_*`).
+    fn coil_rt_exports() -> int;
+    fn coil_rt_messages() -> int;
+    fn coil_rt_call3(int f, int a, int b, int c) -> int;
+    fn coil_rt_call4(int f, int a, int b, int c, int d) -> int;
+    fn coil_rt_call5(int f, int a, int b, int c, int d, int e) -> int;
     // Compiled in place by the backend: float math on words, and the
     // integer operations a body may not spell because they could trap
     // (the caller rules the trap out).
@@ -453,7 +463,7 @@ const DEEP_STACK_BYTES = 268435456;
 const GEN_GUARD = 65536;
 
 // The state's size, and the sites its trace keeps.
-const RT_BYTES = 3264;
+const RT_BYTES = 3328;
 
 // The stack limit the running stack would have were nothing stopped
 // (`limit_set`; 0: no call runs here), whether a `signal` stop took the
@@ -486,6 +496,22 @@ const RT_FOREIGN = 3240;
 const RT_THUNKS = 3248;
 
 const RT_NTHUNKS = 3256;
+
+// A library's runtime, which a host started (`em_*`): its block (`EM_*`;
+// 0 in an executable) and the context its signal handlers run on. In a
+// thread's state: its C thread (or the body a host's thread runs), its
+// stack, and whether it ended. The collections that ran.
+const RT_EMBED = 3264;
+
+const RT_SIG_CTX = 3272;
+
+const RT_THREAD = 3280;
+
+const RT_STACK = 3288;
+
+const RT_EXITED = 3296;
+
+const RT_COLLECTIONS = 3304;
 
 // The block every thread and signal handler shares (`coil_rt_global`): a
 // spin lock, whether the terminal was resized, what was installed
@@ -531,6 +557,40 @@ const G_CB_KEY = 112;
 const G_CB_CTX = 120;
 
 const G_CB_STATICS = 128;
+
+// Runtimes a host started: the handle of each thread's block (`TB_*`) plus
+// 1, the contexts by runtime id and the next id, whether there was one;
+// the signals the host forwards and those with a handler (bit n: signal
+// n), its thread starter with its argument, the workers it asked for plus
+// 1, its byte allocator with its argument, and whether the C library gave
+// bytes already.
+const G_EM_KEY = 136;
+
+const G_EM_TABLE = 144;
+
+const G_EM_NEXT = 152;
+
+const G_HOSTED = 160;
+
+const G_FORWARD = 176;
+
+const G_SIGNALS = 184;
+
+const G_STARTER = 192;
+
+const G_STARTER_USER = 200;
+
+const G_WORKERS = 208;
+
+const G_ALLOC = 216;
+
+const G_RESIZE = 224;
+
+const G_FREE = 232;
+
+const G_ALLOC_USER = 240;
+
+const G_ALLOCATED = 248;
 
 const G_TTYS = 256;
 
@@ -4852,7 +4912,8 @@ fn set_nonblocking(int ctx, int fd) {
 #[no_alloc]
 fn stream(int ctx, int cell, int fd) -> int {
     let at = wrapping_add(state(ctx), cell);
-    if load64(at) == 0 {
+    // A host's own are left as it has them.
+    if load64(at) == 0 && load64(wrapping_add(home(state(ctx)), RT_EMBED)) == 0 {
         store64(at, 1);
         set_nonblocking(ctx, fd);
     }
@@ -8172,7 +8233,7 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
         }
         let text = c_string(ctx, a0);
         if a1 == 0 {
-            free(a0);
+            let _ = clib_free(a0);
         } else {
             let _ = coil_rt_call2(a1, a0, 0);
         }
@@ -8267,7 +8328,8 @@ fn host_env(int ctx, int id, int how, int args, int n) -> int {
             return unit_err(ctx, how, ENV_OTHER);
         }
         let s = c_string(ctx, p);
-        free(p);
+        // The C library's own allocation.
+        let _ = clib_free(p);
         return host_enum(ctx, how, 0, s, 1);
     }
     if id == 63 {
@@ -9325,7 +9387,10 @@ fn cleanup_rest(int ctx, int late) -> int {
         }
         if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == LAYOUT_BAIL_PANIC {
             let _ = finish(ctx, load64(wrapping_add(rt, RT_REPORT)));
-            exit(1);
+            if load64(wrapping_add(rt, RT_EMBED)) == 0 {
+                exit(1);
+            }
+            let _ = clear_panic(ctx);
         }
         i = wrapping_add(i, 1);
     }
@@ -11196,6 +11261,17 @@ const P_CTX = 296;
 
 const P_CTXS = 304;
 
+// Whether the workers end, the contexts made for threads of C's, and the
+// free ones of jobs a thread ran where it waited (`run_queued`).
+const P_QUIT = 328;
+
+const P_FOREIGN = 336;
+
+const P_SPARES = 344;
+
+// Workers a host's own function was asked to start.
+const P_STARTED = 352;
+
 const P_SLOTS = 384;
 
 const P_BYTES = 896;
@@ -11391,6 +11467,14 @@ fn th_pool(int ctx) -> int {
         }
     }
     let least = 1;
+    let asked = load64(wrapping_add(coil_rt_global(), G_WORKERS));
+    if asked != 0 {
+        given = true;
+        cap = wrapping_sub(asked, 1);
+        if cap == 0 {
+            least = 0;
+        }
+    }
     if !given {
         let name = 84;
         if load64(wrapping_add(state(ctx), RT_OS)) == 1 {
@@ -11539,11 +11623,18 @@ fn th_context(int ctx) -> int {
     return c;
 }
 
+// Whether a host's own function starts the workers.
+#[no_alloc]
+fn host_starts(int ctx) -> bool {
+    return load64(wrapping_add(home(state(ctx)), RT_EMBED)) != 0 &&
+           load64(wrapping_add(coil_rt_global(), G_STARTER)) != 0;
+}
+
 // Start a worker thread; 0 when the system refuses. The caller holds the
 // pool's lock and counts it as running.
 #[no_alloc]
 fn th_start(int ctx) -> int {
-    let c = th_launch(ctx, load64(wrapping_add(home(state(ctx)), RT_THREAD_MAIN)));
+    let c = th_launch(ctx, load64(wrapping_add(home(state(ctx)), RT_THREAD_MAIN)), 1);
     if c == 0 {
         return 0;
     }
@@ -11554,10 +11645,12 @@ fn th_start(int ctx) -> int {
 }
 
 // Start a detached thread that runs `code` on a context of its own, which
-// is the result; 0 when the system refuses.
+// is the result; 0 when the system refuses. A runtime a host started joins
+// its workers (`worker` 1) at its end, and starts them as the host says.
 #[no_alloc]
-fn th_launch(int ctx, int code) -> int {
+fn th_launch(int ctx, int code, int worker) -> int {
     let from = state(ctx);
+    let embed = worker != 0 && load64(wrapping_add(home(from), RT_EMBED)) != 0;
     let s = mmap(0, DEEP_STACK_BYTES, 3, load64(wrapping_add(from, RT_MAP_FLAGS)), -1, 0);
     if s == -1 {
         return 0;
@@ -11566,6 +11659,7 @@ fn th_launch(int ctx, int code) -> int {
     let c = th_context(ctx);
     let limit = wrapping_add(s, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
     store64(wrapping_add(load64(wrapping_add(c, LAYOUT_CTX_RT)), RT_LIMIT), limit);
+    store64(wrapping_add(load64(wrapping_add(c, LAYOUT_CTX_RT)), RT_STACK), s);
     // The thread's attributes take at most 64 bytes, its id 8.
     let a = calloc(1, 128);
     if a == 0 {
@@ -11575,11 +11669,22 @@ fn th_launch(int ctx, int code) -> int {
     if load64(wrapping_add(from, RT_OS)) == 1 {
         detached = 2;
     }
-    let _ = pthread_attr_init(a);
-    let _ = pthread_attr_setstack(a, s, DEEP_STACK_BYTES);
-    let _ = pthread_attr_setdetachstate(a, detached);
-    let r = c_int(pthread_create(wrapping_add(a, 96), a, code, c));
-    let _ = pthread_attr_destroy(a);
+    let r = 0;
+    if embed && host_starts(ctx) {
+        store64(wrapping_add(state(c), RT_THREAD), code);
+        r = host_start(ctx, coil_rt_code_em_thread(), c, 1);
+    } else {
+        let _ = pthread_attr_init(a);
+        let _ = pthread_attr_setstack(a, s, DEEP_STACK_BYTES);
+        if !embed {
+            let _ = pthread_attr_setdetachstate(a, detached);
+        }
+        r = c_int(pthread_create(wrapping_add(a, 96), a, code, c));
+        let _ = pthread_attr_destroy(a);
+        if r == 0 && embed {
+            store64(wrapping_add(state(c), RT_THREAD), load64(wrapping_add(a, 96)));
+        }
+    }
     free(a);
     if r == 0 {
         return c;
@@ -11680,6 +11785,15 @@ fn w_wait(int ctx, int w, int ns) -> int {
             return 0;
         }
         return 1;
+    }
+    if no_workers(ctx) {
+        // A job that waits to run is what this may wait for.
+        let _ = pthread_mutex_unlock(w);
+        let ran = run_queued(ctx);
+        let _ = pthread_mutex_lock(w);
+        if ran != 0 {
+            return 1;
+        }
     }
     let _ = pool_blocked(ctx, 1);
     if stop_armed() && (ns == 0 || ns > STOP_SLICE) {
@@ -12270,6 +12384,10 @@ fn thread_main(int ctx) -> int {
     let _ = pthread_mutex_lock(p);
     while true {
         let j = load64(head);
+        if j == 0 && load64(wrapping_add(p, P_QUIT)) != 0 {
+            let _ = pthread_mutex_unlock(p);
+            return 0;
+        }
         if j == 0 {
             store64(run, wrapping_sub(load64(run), 1));
             store64(idle, wrapping_add(load64(idle), 1));
@@ -12281,7 +12399,7 @@ fn thread_main(int ctx) -> int {
                 i = wrapping_add(i, 1);
             }
             let _ = pthread_mutex_lock(p);
-            if load64(head) == 0 {
+            if load64(head) == 0 && load64(wrapping_add(p, P_QUIT)) == 0 {
                 let _ = pthread_cond_wait(wrapping_add(p, P_IDLE), p);
             }
             let _ = pool_stopped(p);
@@ -12343,7 +12461,15 @@ fn job_submit(int ctx, int p, int j) -> int {
     store64(wrapping_add(p, P_QLEN), queued);
     store64(wrapping_add(p, P_INFLIGHT), wrapping_add(load64(wrapping_add(p, P_INFLIGHT)), 1));
     let run = wrapping_add(p, P_RUN);
-    if load64(wrapping_add(p, P_NIDLE)) < queued && load64(run) < load64(wrapping_add(p, P_LIMIT)) {
+    if load64(wrapping_add(p, P_STARTED)) == 0 && host_starts(ctx) {
+        // A host that gives the threads gives them all at once.
+        let left = load64(wrapping_add(p, P_CAP));
+        while left > 0 && th_start(ctx) != 0 {
+            store64(run, wrapping_add(load64(run), 1));
+            left = wrapping_sub(left, 1);
+        }
+    } else if load64(wrapping_add(p, P_NIDLE)) < queued &&
+              load64(run) < load64(wrapping_add(p, P_LIMIT)) {
         if th_start(ctx) != 0 {
             store64(run, wrapping_add(load64(run), 1));
         } else if load64(run) == 0 && load64(wrapping_add(p, P_NIDLE)) == 0 {
@@ -12534,6 +12660,10 @@ fn thread_join(int ctx, int how, int h) -> int {
             let _ = jobs_abandon(ctx);
             return x_err(ctx, how, TE_JOIN_FAILED);
         }
+        if waits_for_none(ctx) {
+            let _ = pthread_mutex_unlock(j);
+            return x_err(ctx, how, TE_JOIN_FAILED);
+        }
         if w_wait(ctx, j, slice) == 0 {
             store64(wrapping_add(j, J_LIFE), 0);
             let _ = pthread_mutex_unlock(j);
@@ -12598,13 +12728,19 @@ fn thread_exit(int ctx) -> int {
     if p == 0 {
         return 0;
     }
+    if no_workers(ctx) {
+        let ran = 1;
+        while ran != 0 {
+            ran = run_queued(ctx);
+        }
+    }
     let _ = pthread_mutex_lock(p);
     while load64(wrapping_add(p, P_LIVE)) > 0 {
         let _ = pthread_cond_wait(wrapping_add(p, P_DONE), p);
     }
     let _ = pthread_mutex_unlock(p);
     let _ = cleanup_rest(ctx, 1);
-    if stop_asked() {
+    if stop_asked() && !hosted() {
         // A handler stopped the program: it ends as the handler said.
         let g = coil_rt_global();
         return stop_end(load64(wrapping_add(g, G_HOW)), load64(wrapping_add(g, G_CODE)));
@@ -12752,6 +12888,8 @@ fn chan_recv(int ctx, int how, int rx, int wait) -> int {
             e = CE_CLOSED;
         } else if stopping() && !limit_stopped(ctx) {
             // What a stop unwinds waits for nobody.
+            e = CE_CLOSED;
+        } else if waits_for_none(ctx) {
             e = CE_CLOSED;
         }
         if e >= 0 {
@@ -14761,6 +14899,7 @@ fn cycles_resume(int ctx) -> int {
 #[no_alloc]
 fn cycles(int ctx, int ask) -> int {
     let rt = state(ctx);
+    let _ = fetch_add64(wrapping_add(home(rt), RT_COLLECTIONS), 1);
     let room = wrapping_add(rt, RT_GC_ROOM);
     let pass = 0;
     while pass < 2 {
@@ -15062,15 +15201,19 @@ fn host_mem(int ctx, int id, int how, int args, int n) -> int {
     if id == 295 {
         return page;
     }
-    // `mem::host`: no embedding's allocator, so the C library's.
+    // `mem::host`: a host program's allocator when it gave one, else the C
+    // library's.
+    if id == 298 {
+        return host_alloc_given();
+    }
     if id == 299 && a0 > 0 {
-        return malloc(a0);
+        return host_alloc_new(a0);
     }
     if id == 300 && a0 != 0 && a1 > 0 && a2 > 0 {
-        return realloc(a0, a2);
+        return host_alloc_resize(a0, a1, a2);
     }
     if id == 301 && a0 != 0 && a1 > 0 {
-        free(a0);
+        return host_alloc_free(a0, a1);
     }
     return 0;
 }
@@ -16584,7 +16727,10 @@ const SH_REFS = 40;
 
 const SH_GONE = 48;
 
-const SH_BYTES = 56;
+// The context it runs on, in a runtime a host started.
+const SH_CTX = 56;
+
+const SH_BYTES = 64;
 
 // `common::SIGNAL_*`.
 const SIG_FORBIDDEN = -1;
@@ -16643,6 +16789,28 @@ fn stop_thread(int c) -> int {
     return 0;
 }
 
+// Take the calls every thread of the program that started on context `c`
+// runs (0: none).
+#[no_alloc]
+fn stop_threads(int c) -> int {
+    if c == 0 {
+        return 0;
+    }
+    let _ = stop_thread(c);
+    let p = load64(wrapping_add(state(c), RT_POOL));
+    if p == 0 {
+        return 0;
+    }
+    let _ = pthread_mutex_lock(p);
+    c = load64(wrapping_add(p, P_CTXS));
+    while c != 0 {
+        let _ = stop_thread(c);
+        c = load64(wrapping_add(state(c), RT_NEXT_CTX));
+    }
+    let _ = pthread_mutex_unlock(p);
+    return 0;
+}
+
 // A handler ends the program (`stop_end`): every thread unwinds first. A
 // second request ends it at once.
 #[no_alloc]
@@ -16651,21 +16819,28 @@ fn stop_request(int ctx, int how, int code) -> int {
     let _ = g_lock(1);
     if load64(wrapping_add(g, G_STOP)) != 0 {
         let _ = g_lock(0);
+        if hosted() {
+            // The host decides how its process ends.
+            return 0;
+        }
         return stop_end(how, code);
     }
     store64(wrapping_add(g, G_HOW), how);
     store64(wrapping_add(g, G_CODE), code);
     let _ = cas64(wrapping_add(g, G_STOP), 0, 1);
-    let _ = g_lock(0);
-    let p = th_pool(ctx);
-    let _ = pthread_mutex_lock(p);
-    let _ = stop_thread(load64(wrapping_add(p, P_CTX)));
-    let c = load64(wrapping_add(p, P_CTXS));
-    while c != 0 {
-        let _ = stop_thread(c);
-        c = load64(wrapping_add(state(c), RT_NEXT_CTX));
+    let table = load64(wrapping_add(g, G_EM_TABLE));
+    if table != 0 {
+        // Every runtime of the host's: none goes while the lock is held.
+        let i = 0;
+        while i < load64(wrapping_add(g, G_EM_NEXT)) {
+            let _ = stop_threads(wd(table, i));
+            i = wrapping_add(i, 1);
+        }
+        let _ = g_lock(0);
+    } else {
+        let _ = g_lock(0);
+        let _ = stop_threads(load64(wrapping_add(th_pool(ctx), P_CTX)));
     }
-    let _ = pthread_mutex_unlock(p);
     // Waits return early from here on.
     let _ = cas64(wrapping_add(g, G_STOP), 1, 2);
     return 0;
@@ -16687,6 +16862,18 @@ fn sig_statics(int ctx, int from) -> int {
     return to;
 }
 
+// Free the copy `statics` (`sig_statics`), whose words lose their owner.
+#[no_alloc]
+fn statics_free(int ctx, int statics) -> int {
+    let i = load64(wrapping_add(ctx, LAYOUT_CTX_STATICS_LEN));
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        rc(ctx, wd(statics, i), 1);
+    }
+    free(statics);
+    return 0;
+}
+
 // Handler `h` loses an owner.
 #[no_alloc]
 fn sig_let_go(int ctx, int h) -> int {
@@ -16694,13 +16881,7 @@ fn sig_let_go(int ctx, int h) -> int {
         return 0;
     }
     rc(ctx, load64(wrapping_add(h, SH_WORD)), 1);
-    let statics = load64(wrapping_add(h, SH_STATICS));
-    let i = load64(wrapping_add(ctx, LAYOUT_CTX_STATICS_LEN));
-    while i > 0 {
-        i = wrapping_sub(i, 1);
-        rc(ctx, wd(statics, i), 1);
-    }
-    free(statics);
+    let _ = statics_free(ctx, load64(wrapping_add(h, SH_STATICS)));
     free(h);
     return 0;
 }
@@ -16713,6 +16894,9 @@ fn sig_run(int ctx, int h, int sig) -> int {
     let g = coil_rt_global();
     if load64(wrapping_add(g, G_STOP)) != 0 {
         // The program unwinds for an earlier one: this ends it now.
+        if hosted() {
+            return 0;
+        }
         return stop_end(1, sig);
     }
     let from = home(state(ctx));
@@ -16771,9 +16955,23 @@ fn sig_dispatch(int ctx, int sig) -> int {
     }
     let _ = g_lock(0);
     let i = 0;
+    let ctx_for = ctx;
     while i < n {
-        let _ = sig_run(ctx, wd(list, i), sig);
-        let _ = sig_let_go(ctx, wd(list, i));
+        let h = wd(list, i);
+        let c = load64(wrapping_add(h, SH_CTX));
+        if c == 0 {
+            let _ = sig_run(ctx, h, sig);
+        } else {
+            // Its runtime waits for it before it goes (`em_signals_end`).
+            store64(wrapping_add(state(c), RT_LIMIT), load64(wrapping_add(state(ctx), RT_LIMIT)));
+            let _ = pool_blocked(c, 0);
+            let _ = sig_run(c, h, sig);
+            let _ = slots_give(c, th_pool(c));
+            let _ = pool_blocked(c, 1);
+            ctx_for = c;
+        }
+        let _ = sig_let_go(ctx_for, h);
+        ctx_for = ctx;
         i = wrapping_add(i, 1);
     }
     free(list);
@@ -16790,9 +16988,13 @@ fn sig_main(int ctx) -> int {
         let r = read(fd, at, 1);
         if r == 1 {
             let sig = load8(at);
-            let _ = pool_blocked(ctx, 0);
-            let _ = sig_dispatch(ctx, sig);
-            let _ = pool_blocked(ctx, 1);
+            if hosted() {
+                let _ = sig_dispatch(ctx, sig);
+            } else {
+                let _ = pool_blocked(ctx, 0);
+                let _ = sig_dispatch(ctx, sig);
+                let _ = pool_blocked(ctx, 1);
+            }
         } else if r == 0 || errno_value() != 4 {
             return 0;
         }
@@ -16819,7 +17021,7 @@ fn sig_thread(int ctx) -> int {
     // The write end never blocks the handler.
     set_nonblocking(ctx, into);
     store64(wrapping_add(g, G_PIPE_READ), out);
-    if th_launch(ctx, coil_rt_code_sig_main()) == 0 {
+    if th_launch(ctx, coil_rt_code_sig_main(), 0) == 0 {
         close(out);
         close(into);
         return 0;
@@ -16864,9 +17066,33 @@ fn sig_saved(int sig) -> int {
     return wrapping_add(load64(cell), wrapping_mul(sig, wrapping_add(SA_BYTES, 8)));
 }
 
+// Whether the host passes signal `sig` on itself (`coil_signal_forward`).
+#[no_alloc]
+fn sig_forwarded(int sig) -> bool {
+    return (load64(wrapping_add(coil_rt_global(), G_FORWARD)) >> (sig & 63)) & 1 != 0;
+}
+
+// Note whether signal `sig` has a handler, for `em_signal_deliver`. The
+// caller holds the lock.
+#[no_alloc]
+fn sig_mark(int sig, int on) -> int {
+    let at = wrapping_add(coil_rt_global(), G_SIGNALS);
+    let bit = 1 << (sig & 63);
+    let v = load64(at) | bit;
+    if on == 0 {
+        v = v ^ bit;
+    }
+    store64(at, v);
+    return 0;
+}
+
 // Install the process's handler for `sig`: 0 or `SIG_*`.
 #[no_alloc]
 fn sig_install(int sig) -> int {
+    if sig_forwarded(sig) {
+        // The host has the handler, and passes the signal on.
+        return 0;
+    }
     let h = sig_handler(sig);
     if h != 0 && h != 1 && !tty_owns(h) {
         return SIG_IN_USE;
@@ -16924,6 +17150,7 @@ fn sig_remove(int ctx, int token, int sig) -> int {
         }
     }
     if gone != 0 && !sig_handled(sig) {
+        let _ = sig_mark(sig, 0);
         let _ = sig_uninstall(sig);
     }
     let _ = g_lock(0);
@@ -16961,11 +17188,16 @@ fn sig_on(int ctx, int sig, int f) -> int {
     let p = th_pool(ctx);
     // `main`'s stack limit, unless it went to another stack since.
     let m = load64(wrapping_add(p, P_CTX));
-    let _ = cas64(
-        wrapping_add(state(m), RT_REAL),
-        0,
-        load64(wrapping_add(m, LAYOUT_CTX_STACK_LIMIT)),
-    );
+    if hosted() {
+        // It has one while it runs a call.
+        store64(wrapping_add(h, SH_CTX), em_sig_context(m));
+    } else {
+        let _ = cas64(
+            wrapping_add(state(m), RT_REAL),
+            0,
+            load64(wrapping_add(m, LAYOUT_CTX_STACK_LIMIT)),
+        );
+    }
     let g = coil_rt_global();
     store64(wrapping_add(g, G_ARMED), 1);
     let _ = g_lock(1);
@@ -16986,6 +17218,7 @@ fn sig_on(int ctx, int sig, int f) -> int {
             at = load64(at);
         }
         store64(at, h);
+        let _ = sig_mark(sig, 1);
     }
     let _ = g_lock(0);
     if r < 0 {
@@ -17002,6 +17235,9 @@ fn sig_disposition(int ctx, int sig, int ignore) -> int {
         return bad;
     }
     let _ = sig_remove(ctx, 0, sig);
+    if sig_forwarded(sig) {
+        return 0;
+    }
     let h = sig_handler(sig);
     let tty = tty_owns(h);
     if h != 0 && h != 1 && !tty {
@@ -17267,7 +17503,13 @@ fn lookup_wait(int ctx, int c, int port, int deadline) -> int {
         let _ = pthread_attr_init(a);
         let _ = pthread_attr_setstacksize(a, 262144);
         let _ = pthread_attr_setdetachstate(a, by_os(is_mac(ctx), 1, 2));
-        if c_int(pthread_create(wrapping_add(a, 96), a, coil_rt_code_lookup_main(), l)) == 0 {
+        let on = -1;
+        if load64(wrapping_add(coil_rt_global(), G_STARTER)) != 0 {
+            on = host_start(ctx, coil_rt_code_lookup_main(), l, 0);
+        } else {
+            on = c_int(pthread_create(wrapping_add(a, 96), a, coil_rt_code_lookup_main(), l));
+        }
+        if on == 0 {
             started = r;
         } else {
             close(r);
@@ -18927,42 +19169,63 @@ fn ffi_read(int ctx, int how, int lib, int p, int n) -> int {
 // C runs in, on the context the thread keeps (`G_CB_KEY`). On a thread of
 // C's own it runs on a context made for that thread.
 
-// Make the key; the first call that can call back does, before C can hold
-// a callback.
+// The key plus 1, made on first use.
 #[no_alloc]
-fn cb_key(int ctx) -> int {
+fn cb_make_key() -> int {
     let g = coil_rt_global();
-    let at = wrapping_add(state(ctx), RT_PAIR);
-    let statics = sig_statics(ctx, load64(wrapping_add(ctx, LAYOUT_CTX_STATICS)));
-    let _ = th_pool(ctx);
-    let _ = g_lock(1);
     let key = load64(wrapping_add(g, G_CB_KEY));
+    if key != 0 {
+        return key;
+    }
+    let at = ffi_room(8);
+    let _ = g_lock(1);
+    key = load64(wrapping_add(g, G_CB_KEY));
     if key == 0 {
-        store64(at, 0);
         if c_int(pthread_key_create(at, 0)) != 0 {
             out_of_memory();
         }
         key = wrapping_add(load32(at), 1);
-        store64(wrapping_add(g, G_CB_CTX), ctx);
-        store64(wrapping_add(g, G_CB_STATICS), statics);
         store64(wrapping_add(g, G_CB_KEY), key);
     }
     let _ = g_lock(0);
+    free(at);
+    return key;
+}
+
+// Make the key and keep `ctx`'s statics for threads of C's; the first call
+// that can call back does, before C can hold a callback.
+#[no_alloc]
+fn cb_key(int ctx) -> int {
+    let g = coil_rt_global();
+    let statics = sig_statics(ctx, load64(wrapping_add(ctx, LAYOUT_CTX_STATICS)));
+    let _ = th_pool(ctx);
+    let key = cb_make_key();
+    let _ = g_lock(1);
+    if load64(wrapping_add(g, G_CB_CTX)) == 0 {
+        store64(wrapping_add(g, G_CB_STATICS), statics);
+        store64(wrapping_add(g, G_CB_CTX), ctx);
+        statics = 0;
+    }
+    let _ = g_lock(0);
+    if statics != 0 {
+        let _ = statics_free(ctx, statics);
+    }
     return key;
 }
 
 // `coil_native_cb_enter(ctx)`, before a call that can call back.
 #[no_alloc]
 fn cb_enter(int ctx) -> int {
-    let key = load64(wrapping_add(coil_rt_global(), G_CB_KEY));
-    if key == 0 {
+    let g = coil_rt_global();
+    let key = load64(wrapping_add(g, G_CB_KEY));
+    if key == 0 || load64(wrapping_add(g, G_CB_CTX)) == 0 {
         key = cb_key(ctx);
     }
     // A callback may allocate and collect.
     let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
     store64(epoch, wrapping_add(load64(epoch), 1));
     // The thread keeps it: only calls like this one run C.
-    if pthread_getspecific(wrapping_sub(key, 1)) == 0 {
+    if pthread_getspecific(wrapping_sub(key, 1)) != ctx {
         let _ = pthread_setspecific(wrapping_sub(key, 1), ctx);
     }
     return 0;
@@ -19111,6 +19374,11 @@ fn cb_context(int from) -> int {
     );
     free(to);
     store64(wrapping_add(rt, RT_FOREIGN), 1);
+    let p = th_pool(from);
+    let _ = pthread_mutex_lock(p);
+    store64(wrapping_add(rt, RT_NEXT_CTX), load64(wrapping_add(p, P_FOREIGN)));
+    store64(wrapping_add(p, P_FOREIGN), c);
+    let _ = pthread_mutex_unlock(p);
     let _ = pthread_setspecific(wrapping_sub(load64(wrapping_add(g, G_CB_KEY)), 1), c);
     return c;
 }
@@ -19125,7 +19393,7 @@ fn callback(int pc, int aux, int words, int n) -> int {
     if key != 0 {
         ctx = pthread_getspecific(wrapping_sub(key, 1));
     }
-    if ctx != 0 && load64(wrapping_add(state(ctx), RT_FOREIGN)) != 1 {
+    if ctx != 0 && load64(wrapping_add(state(ctx), RT_FOREIGN)) & 1 == 0 {
         return cb_run(ctx, pc, aux, words, n);
     }
     // C called it on a thread of its own.
@@ -19143,6 +19411,11 @@ fn callback(int pc, int aux, int words, int n) -> int {
             }
             code = code >> 3;
         }
+    }
+    if ctx != 0 && load64(wrapping_add(state(ctx), RT_FOREIGN)) == 3 {
+        // The runtime it was made for is gone.
+        let _ = ctx_free(ctx);
+        ctx = 0;
     }
     if ctx == 0 {
         ctx = cb_context(from);
@@ -19184,4 +19457,1504 @@ fn cb_fn(int ctx, int f, int aux) -> int {
         left = wrapping_sub(left, 1);
     }
     return ffi_fail(ctx, MSG_CB_NONE);
+}
+
+// ---------------------------------------------------------------------
+// A library for a host (docs/internals/embedding.md): the C functions of
+// `coil.h` (`common::RUNTIME_EMBED_ENTRIES`) and the program's `extern
+// fn`s. A `coil_runtime *` is the runtime's first context. Its calls run
+// on a stack of its own, on whichever thread it is attached to.
+
+// The C allocator's functions themselves. In a library every other body's
+// `malloc` and its kin are the `em_` ones below, which ask the host.
+#[no_alloc]
+#[inline(never)]
+fn clib_alloc(int n) -> int {
+    let p = calloc(n, 1);
+    if p == 0 {
+        out_of_memory();
+    }
+    return p;
+}
+
+#[no_alloc]
+#[inline(never)]
+fn clib_free(int p) -> int {
+    free(p);
+    return 0;
+}
+
+// The host's byte allocator, or (0) none: then the C library gives the
+// bytes, and it is too late for one (`em_set_buffer_allocator`). A block of
+// the host's starts with its size, which it wants back.
+#[no_alloc]
+fn em_allocator(int g) -> int {
+    let f = load64(wrapping_add(g, G_ALLOC));
+    if f == 0 && load64(wrapping_add(g, G_ALLOCATED)) == 0 {
+        store64(wrapping_add(g, G_ALLOCATED), 1);
+    }
+    return f;
+}
+
+#[no_alloc]
+#[inline(never)]
+fn em_malloc(int n) -> int {
+    let g = coil_rt_global();
+    let f = em_allocator(g);
+    if f == 0 {
+        return malloc(n);
+    }
+    let size = wrapping_add(n, 8);
+    let p = coil_rt_call2(f, size, load64(wrapping_add(g, G_ALLOC_USER)));
+    if p == 0 {
+        return 0;
+    }
+    store64(p, size);
+    return wrapping_add(p, 8);
+}
+
+#[no_alloc]
+#[inline(never)]
+fn em_calloc(int n, int size) -> int {
+    if em_allocator(coil_rt_global()) == 0 {
+        return calloc(n, size);
+    }
+    let p = em_malloc(wrapping_mul(n, size));
+    if p != 0 {
+        memset(p, 0, wrapping_mul(n, size));
+    }
+    return p;
+}
+
+#[no_alloc]
+#[inline(never)]
+fn em_realloc(int p, int n) -> int {
+    let g = coil_rt_global();
+    if em_allocator(g) == 0 {
+        return realloc(p, n);
+    }
+    if p == 0 {
+        return em_malloc(n);
+    }
+    let from = wrapping_sub(p, 8);
+    let size = wrapping_add(n, 8);
+    let user = load64(wrapping_add(g, G_ALLOC_USER));
+    let q = coil_rt_call4(load64(wrapping_add(g, G_RESIZE)), from, load64(from), size, user);
+    if q == 0 {
+        return 0;
+    }
+    store64(q, size);
+    return wrapping_add(q, 8);
+}
+
+#[no_alloc]
+#[inline(never)]
+fn em_free(int p) -> int {
+    let g = coil_rt_global();
+    if em_allocator(g) == 0 {
+        free(p);
+        return 0;
+    }
+    if p == 0 {
+        return 0;
+    }
+    let from = wrapping_sub(p, 8);
+    let user = load64(wrapping_add(g, G_ALLOC_USER));
+    // It returns nothing: the word is whatever was left.
+    let _ = coil_rt_call3(load64(wrapping_add(g, G_FREE)), from, load64(from), user);
+    return 0;
+}
+
+// `mem::host`'s allocations: the host's own functions, with no size kept
+// before the bytes.
+#[no_alloc]
+fn host_alloc_given() -> int {
+    if em_allocator(coil_rt_global()) != 0 {
+        return 1;
+    }
+    return 0;
+}
+
+#[no_alloc]
+fn host_alloc_new(int n) -> int {
+    let g = coil_rt_global();
+    let f = em_allocator(g);
+    if f == 0 {
+        return malloc(n);
+    }
+    return coil_rt_call2(f, n, load64(wrapping_add(g, G_ALLOC_USER)));
+}
+
+#[no_alloc]
+fn host_alloc_resize(int p, int from, int to) -> int {
+    let g = coil_rt_global();
+    if em_allocator(g) == 0 {
+        return realloc(p, to);
+    }
+    return coil_rt_call4(
+        load64(wrapping_add(g, G_RESIZE)),
+        p,
+        from,
+        to,
+        load64(wrapping_add(g, G_ALLOC_USER)),
+    );
+}
+
+#[no_alloc]
+fn host_alloc_free(int p, int size) -> int {
+    let g = coil_rt_global();
+    if em_allocator(g) == 0 {
+        free(p);
+        return 0;
+    }
+    let _ = coil_rt_call3(
+        load64(wrapping_add(g, G_FREE)),
+        p,
+        size,
+        load64(wrapping_add(g, G_ALLOC_USER)),
+    );
+    return 0;
+}
+
+// What a thread that uses the API keeps: the runtime attached to it, its
+// last error, the last string an `extern fn` returned to it (a block of
+// the C library's), and room for an error put together.
+const TB_ATTACHED = 0;
+
+const TB_ERROR = 8;
+
+const TB_RESULT = 16;
+
+const TB_TEXT = 24;
+
+const TB_BYTES = 128;
+
+// The calling thread's block.
+#[no_alloc]
+fn em_block() -> int {
+    let g = coil_rt_global();
+    let at = wrapping_add(g, G_EM_KEY);
+    if load64(at) == 0 {
+        let cell = clib_alloc(8);
+        let _ = g_lock(1);
+        if load64(at) == 0 {
+            if c_int(pthread_key_create(cell, coil_rt_code_em_leave())) != 0 {
+                out_of_memory();
+            }
+            store64(at, wrapping_add(load32(cell), 1));
+        }
+        let _ = g_lock(0);
+        let _ = clib_free(cell);
+    }
+    let key = wrapping_sub(load64(at), 1);
+    let b = pthread_getspecific(key);
+    if b == 0 {
+        b = clib_alloc(TB_BYTES);
+        let _ = pthread_setspecific(key, b);
+    }
+    return b;
+}
+
+// A thread with block `b` ends.
+#[no_alloc]
+fn em_leave(int b) -> int {
+    let _ = clib_free(load64(wrapping_add(b, TB_RESULT)));
+    return clib_free(b);
+}
+
+// The runtime's text `m`, with no context to find it by.
+#[no_alloc]
+fn em_text(int m) -> int {
+    return load64(wrapping_add(coil_rt_messages(), wrapping_mul(m, 8)));
+}
+
+// The thread's last error is the text `m`; 0, a failed call's result.
+#[no_alloc]
+fn em_fail(int m) -> int {
+    store64(wrapping_add(em_block(), TB_ERROR), em_text(m));
+    return 0;
+}
+
+// Its last error is that `h` is no live handle.
+#[no_alloc]
+fn em_fail_handle(int h) -> int {
+    let b = em_block();
+    let t = wrapping_add(b, TB_TEXT);
+    let k = text_str(t, 0, em_text(MSG_EM_HANDLE));
+    let ten = 1;
+    while coil_rt_udiv(h, ten) != 0 && !ubelow(coil_rt_udiv(h, ten), 10) {
+        ten = wrapping_mul(ten, 10);
+    }
+    while ten != 0 {
+        k = text_byte(t, k, wrapping_add(48, coil_rt_urem(coil_rt_udiv(h, ten), 10)));
+        ten = coil_rt_udiv(ten, 10);
+    }
+    k = text_str(t, k, em_text(MSG_EM_NOT_LIVE));
+    store8(wrapping_add(t, k), 0);
+    store64(wrapping_add(b, TB_ERROR), t);
+    return 0;
+}
+
+// Whether a host started a runtime: its process is not the program's to
+// end.
+#[no_alloc]
+fn hosted() -> bool {
+    return load64(wrapping_add(coil_rt_global(), G_HOSTED)) != 0;
+}
+
+// A runtime's block: its id, whether a call panicked, whether one runs,
+// its handles (`HS_*`) with their count and room, the first free one plus
+// 1, the objects of those let go (a list), the live ones, the record of
+// the stack a call runs on, the call's arguments, the program's start, and
+// the process's arguments.
+const EM_ID = 0;
+
+const EM_PANICKED = 8;
+
+const EM_BUSY = 16;
+
+const EM_HANDLES = 24;
+
+const EM_COUNT = 32;
+
+const EM_CAP = 40;
+
+const EM_FREE = 48;
+
+const EM_RELEASED = 56;
+
+const EM_LIVE = 80;
+
+const EM_RECORD = 88;
+
+const EM_ARGS = 120;
+
+const EM_START = 152;
+
+const EM_ARGV = 160;
+
+const EM_ARG_BYTES = 168;
+
+const EM_BYTES = 176;
+
+// A handle: its slot's generation, the object (0: free) and the next free
+// one plus 1. The word a host holds is the slot's number plus 1, the
+// generation above it and the runtime's id on top.
+const HS_BYTES = 24;
+
+const HANDLE_BITS = 24;
+
+const HANDLE_MASK = 16777215;
+
+const MAX_RUNTIMES = 65535;
+
+// What a call does (`em_body`).
+const EO_START = 0;
+
+const EO_EXPORT = 1;
+
+const EO_COLLECT = 2;
+
+const EO_RELEASE = 3;
+
+const EO_END = 4;
+
+#[no_alloc]
+fn em_of(int ctx) -> int {
+    return load64(wrapping_add(state(ctx), RT_EMBED));
+}
+
+// The slot of handle `h` in runtime `em`, or 0 when it is not live. The
+// caller holds the lock.
+#[no_alloc]
+fn handle_slot(int em, int h) -> int {
+    let i = h & HANDLE_MASK;
+    if i == 0 ||
+       i > load64(wrapping_add(em, EM_COUNT)) ||
+       (h >> 48) & 65535 != load64(wrapping_add(em, EM_ID)) {
+        return 0;
+    }
+    let s = wrapping_add(
+        load64(wrapping_add(em, EM_HANDLES)),
+        wrapping_mul(wrapping_sub(i, 1), HS_BYTES),
+    );
+    if load64(s) != (h >> HANDLE_BITS) & HANDLE_MASK || load64(wrapping_add(s, 8)) == 0 {
+        return 0;
+    }
+    return s;
+}
+
+// A new handle that holds object `v`, whose owner it takes; 0 when there is
+// room for no more.
+#[no_alloc]
+fn handle_new(int em, int v) -> int {
+    let _ = g_lock(1);
+    let i = load64(wrapping_add(em, EM_FREE));
+    if i == 0 {
+        i = wrapping_add(load64(wrapping_add(em, EM_COUNT)), 1);
+        if i >= HANDLE_MASK {
+            return g_lock(0);
+        }
+        if i > load64(wrapping_add(em, EM_CAP)) {
+            let cap = wrapping_mul(i, 2);
+            let to = realloc(load64(wrapping_add(em, EM_HANDLES)), wrapping_mul(cap, HS_BYTES));
+            if to == 0 {
+                return g_lock(0);
+            }
+            store64(wrapping_add(em, EM_HANDLES), to);
+            store64(wrapping_add(em, EM_CAP), cap);
+        }
+        store64(wrapping_add(em, EM_COUNT), i);
+        memset(
+            wrapping_add(
+                load64(wrapping_add(em, EM_HANDLES)),
+                wrapping_mul(wrapping_sub(i, 1), HS_BYTES),
+            ),
+            0,
+            HS_BYTES,
+        );
+    }
+    let s = wrapping_add(
+        load64(wrapping_add(em, EM_HANDLES)),
+        wrapping_mul(wrapping_sub(i, 1), HS_BYTES),
+    );
+    store64(wrapping_add(em, EM_FREE), load64(wrapping_add(s, 16)));
+    let gen = wrapping_add(load64(s), 1) & HANDLE_MASK;
+    if gen == 0 {
+        gen = 1;
+    }
+    store64(s, gen);
+    store64(wrapping_add(s, 8), v);
+    store64(wrapping_add(em, EM_LIVE), wrapping_add(load64(wrapping_add(em, EM_LIVE)), 1));
+    let _ = g_lock(0);
+    return i | (gen << HANDLE_BITS) | (load64(wrapping_add(em, EM_ID)) << 48);
+}
+
+// Slot `s` lets its object go, which waits for a call. The caller holds
+// the lock.
+#[no_alloc]
+fn handle_empty(int em, int s) -> int {
+    let list = wrapping_add(em, EM_RELEASED);
+    list_push(list, load64(wrapping_add(s, 8)));
+    store64(wrapping_add(s, 8), 0);
+    store64(wrapping_add(s, 16), load64(wrapping_add(em, EM_FREE)));
+    let i = coil_rt_udiv(wrapping_sub(s, load64(wrapping_add(em, EM_HANDLES))), HS_BYTES);
+    store64(wrapping_add(em, EM_FREE), wrapping_add(i, 1));
+    store64(wrapping_add(em, EM_LIVE), wrapping_sub(load64(wrapping_add(em, EM_LIVE)), 1));
+    return 1;
+}
+
+// The objects of the handles let go lose the owner they were.
+#[no_alloc]
+fn handles_drop(int ctx, int em) -> int {
+    let list = wrapping_add(em, EM_RELEASED);
+    if load64(wrapping_add(list, 8)) == 0 {
+        return 0;
+    }
+    let _ = g_lock(1);
+    let all = load64(list);
+    let n = load64(wrapping_add(list, 8));
+    memset(list, 0, 24);
+    let _ = g_lock(0);
+    let i = 0;
+    while i < n {
+        rc(ctx, wd(all, i), 1);
+        i = wrapping_add(i, 1);
+    }
+    free(all);
+    return 0;
+}
+
+// Copy the string object `s` for C, until this thread's next one.
+#[no_alloc]
+fn em_result(int ctx, int s) -> int {
+    let n = 0;
+    let p = 0;
+    if ffi_object(ctx, s) != 0 && load8(s) == KIND_STRING {
+        n = string_len(s);
+        p = string_bytes(s);
+    }
+    let to = clib_alloc(wrapping_add(n, 1));
+    memcpy(to, p, n);
+    let i = 0;
+    while i < n {
+        if load8(wrapping_add(to, i)) == 0 {
+            store8(wrapping_add(to, i), 32);
+        }
+        i = wrapping_add(i, 1);
+    }
+    let cell = wrapping_add(em_block(), TB_RESULT);
+    let _ = clib_free(load64(cell));
+    store64(cell, to);
+    return to;
+}
+
+// Drop those of the `n` words at `words` that `made` has a bit for.
+#[no_alloc]
+fn words_drop(int ctx, int words, int made) -> int {
+    let i = 0;
+    while made != 0 {
+        if made & 1 != 0 {
+            rc(ctx, wd(words, i), 1);
+        }
+        made = made >> 1;
+        i = wrapping_add(i, 1);
+    }
+    return 0;
+}
+
+// Run the `extern fn` with body `pc` and signature `sig`
+// (`common::ExportSig::encode`) on C's words at `words`: its result as C's
+// word, 0 when it panicked. The `n` words are the parameters and a struct
+// result's address; the ids of the structs it names follow.
+#[no_alloc]
+fn export_run(int ctx, int pc, int sig, int words, int n) -> int {
+    let em = em_of(ctx);
+    if em != 0 {
+        let _ = handles_drop(ctx, em);
+    }
+    let ret = sig & 7;
+    let count = (sig >> 3) & 31;
+    let ids = wrapping_add(words, wrapping_mul(n, 8));
+    let out = 0;
+    if ret == 7 {
+        out = wd(words, count);
+    }
+    let made = 0;
+    let wrong = 0;
+    let i = 0;
+    while i < count && wrong == 0 {
+        let t = (sig >> wrapping_add(8, wrapping_mul(i, 3))) & 7;
+        let w = wd(words, i);
+        if t == 5 {
+            if w == 0 {
+                w = wrapping_add(state(ctx), RT_ZERO);
+            }
+            w = c_string(ctx, w);
+            rc(ctx, w, 0);
+            made = made | (1 << i);
+        } else if t == 6 {
+            let s = 0;
+            if em != 0 {
+                let _ = g_lock(1);
+                s = handle_slot(em, w);
+                if s != 0 {
+                    s = load64(wrapping_add(s, 8));
+                }
+                let _ = g_lock(0);
+            }
+            if s == 0 {
+                let _ = em_fail_handle(w);
+                wrong = 1;
+            }
+            w = s;
+        } else if t == 7 {
+            let id = load64(ids);
+            ids = wrapping_add(ids, 8);
+            if w == 0 || !ffi_readable(ctx, id) {
+                wrong = em_fail(MSG_EM_STRUCT_IN);
+                wrong = 1;
+            } else {
+                w = ffi_record(ctx, id, w);
+                rc(ctx, w, 0);
+                made = made | (1 << i);
+            }
+        } else if t == 3 {
+            w = w & 255;
+            if w != 0 {
+                w = 1;
+            }
+        }
+        if wrong == 0 {
+            wd_set(words, i, w);
+            i = wrapping_add(i, 1);
+        }
+    }
+    if wrong != 0 {
+        return words_drop(ctx, words, made);
+    }
+    let args = words;
+    if count == 0 {
+        // `fn() -> T` takes the unit word.
+        args = wrapping_add(state(ctx), RT_ZERO);
+        count = 1;
+    }
+    let r = 0;
+    let e = entry_of(ctx, pc);
+    if e != 0 && load32(wrapping_add(e, ENTRY_ARITY)) & 65535 == count {
+        r = coil_rt_call2(load64(wrapping_add(e, ENTRY_CODE)), ctx, args);
+    } else {
+        r = call_value(ctx, pc, args, count, 0);
+    }
+    let bad = load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0;
+    if made != 0 {
+        if bad {
+            // A `drop` may run: the panic it goes on with is kept.
+            let _ = words_drop_kept(ctx, words, made);
+        } else {
+            let _ = words_drop(ctx, words, made);
+        }
+    }
+    if bad || ret == 0 {
+        return 0;
+    }
+    if ret == 3 {
+        return r & 1;
+    }
+    if ret == 5 {
+        let c = em_result(ctx, r);
+        rc(ctx, r, 1);
+        return c;
+    }
+    if ret == 6 {
+        let h = 0;
+        if em != 0 {
+            h = handle_new(em, r);
+        }
+        if h == 0 {
+            let _ = em_fail(MSG_EM_NO_HANDLE);
+            rc(ctx, r, 1);
+        }
+        return h;
+    }
+    if ret == 7 {
+        let id = load64(ids);
+        if out != 0 {
+            memset(out, 0, load64(ffi_layout(ctx, id)));
+        }
+        if out == 0 || ffi_pack(ctx, id, r, out) == 0 {
+            let _ = em_fail(MSG_EM_STRUCT_OUT);
+        }
+        rc(ctx, r, 1);
+        return 0;
+    }
+    return r;
+}
+
+// `words_drop` while a panic is on its way: it is as it was after.
+#[no_alloc]
+fn words_drop_kept(int ctx, int words, int made) -> int {
+    let bail = load64(wrapping_add(ctx, LAYOUT_CTX_BAIL));
+    store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
+    let _ = words_drop(ctx, words, made);
+    store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), bail);
+    return 0;
+}
+
+// `coil_native_export(pc, signature, words, n)`, which each `extern fn`'s C
+// entry calls. Inside a C call of Coil's it is a callback of that call;
+// else it runs on the runtime attached to the thread.
+#[no_alloc]
+fn export(int pc, int sig, int words, int n) -> int {
+    let key = load64(wrapping_add(coil_rt_global(), G_CB_KEY));
+    let ctx = 0;
+    if key != 0 {
+        ctx = pthread_getspecific(wrapping_sub(key, 1));
+    }
+    if ctx != 0 && load64(wrapping_add(state(ctx), RT_FOREIGN)) & 1 == 0 {
+        let panicked = wrapping_add(state(ctx), RT_CB_PANIC);
+        if load64(panicked) != 0 {
+            return 0;
+        }
+        let copies = wrapping_add(state(ctx), RT_FFI);
+        let was = load64(copies);
+        store64(copies, 0);
+        let r = export_run(ctx, pc, sig, words, n);
+        store64(copies, was);
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
+            // No frame of C unwinds: it goes on once C returned.
+            store64(panicked, 1);
+            store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
+            r = 0;
+        }
+        return r;
+    }
+    ctx = load64(em_block());
+    if ctx == 0 {
+        return em_fail(MSG_EM_NO_RUNTIME);
+    }
+    let em = em_of(ctx);
+    if load64(wrapping_add(em, EM_BUSY)) != 0 {
+        return em_fail(MSG_EM_BUSY);
+    }
+    if load64(wrapping_add(em, EM_PANICKED)) != 0 {
+        return em_fail(MSG_EM_EARLIER);
+    }
+    wd_set(wrapping_add(em, EM_ARGS), 0, pc);
+    wd_set(wrapping_add(em, EM_ARGS), 1, sig);
+    wd_set(wrapping_add(em, EM_ARGS), 2, words);
+    wd_set(wrapping_add(em, EM_ARGS), 3, n);
+    let r = em_call(ctx, EO_EXPORT);
+    if load64(wrapping_add(em, EM_PANICKED)) != 0 {
+        return em_fail(MSG_EM_PANICKED);
+    }
+    return r;
+}
+
+// What a call on the runtime's stack does (`em_call`).
+#[no_alloc]
+fn em_body(int ctx, int op) -> int {
+    let em = em_of(ctx);
+    let r = 0;
+    if op == EO_EXPORT {
+        let a = wrapping_add(em, EM_ARGS);
+        r = export_run(ctx, wd(a, 0), wd(a, 1), wd(a, 2), wd(a, 3));
+    } else if op == EO_START {
+        r = coil_rt_call2(load64(wrapping_add(em, EM_START)), ctx, 0);
+    } else {
+        let _ = handles_drop(ctx, em);
+    }
+    if op == EO_COLLECT {
+        let f = load64(wrapping_add(state(ctx), RT_CYCLES));
+        if f != 0 {
+            let _ = coil_rt_call2(f, ctx, 1);
+        } else {
+            let _ = fetch_add64(wrapping_add(state(ctx), RT_COLLECTIONS), 1);
+        }
+    }
+    if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
+        let _ = finish(ctx, load64(wrapping_add(state(ctx), RT_REPORT)));
+        let _ = clear_panic(ctx);
+        store64(wrapping_add(em, EM_PANICKED), 1);
+        r = 0;
+    }
+    if op == EO_END {
+        let _ = cleanup_rest(ctx, 0);
+        let _ = thread_exit(ctx);
+    }
+    return r;
+}
+
+// Run `op` (`EO_*`) on runtime `ctx`, on its own stack: the result.
+#[no_alloc]
+fn em_call(int ctx, int op) -> int {
+    let rt = state(ctx);
+    let em = em_of(ctx);
+    let key = wrapping_sub(cb_make_key(), 1);
+    let was = pthread_getspecific(key);
+    let _ = pthread_setspecific(key, ctx);
+    store64(wrapping_add(em, EM_BUSY), 1);
+    let base = load64(wrapping_add(rt, RT_MAIN_STACK));
+    let own = wrapping_add(base, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
+    store64(wrapping_add(rt, RT_STOPPED), 0);
+    store64(wrapping_add(rt, RT_CB_PANIC), 0);
+    let _ = limit_set(ctx, own, own, 0);
+    if stop_asked() && op != EO_END {
+        // A handler stopped the program before this call.
+        store64(wrapping_add(rt, RT_STOPPED), 1);
+        store64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT), -1);
+    }
+    let p = load64(wrapping_add(rt, RT_POOL));
+    if p != 0 {
+        let _ = pool_blocked(ctx, 0);
+    }
+    let rec = wrapping_add(em, EM_RECORD);
+    coil_rt_fiber_start(rec, wrapping_add(base, DEEP_STACK_BYTES), coil_rt_code_em_body(), ctx, op);
+    p = load64(wrapping_add(rt, RT_POOL));
+    if p != 0 {
+        let _ = slots_give(ctx, p);
+        let _ = pool_blocked(ctx, 1);
+    }
+    store64(wrapping_add(rt, RT_REAL), 0);
+    store64(wrapping_add(em, EM_BUSY), 0);
+    let _ = pthread_setspecific(key, was);
+    return load64(wrapping_add(rec, 16));
+}
+
+// The process's arguments, for `env::args` (Linux: elsewhere a library is
+// told none).
+#[no_alloc]
+fn em_args(int ctx, int em) -> int {
+    let name = clib_alloc(32);
+    let _ = text_str(name, 0, em_text(MSG_EM_CMDLINE));
+    let fd = c_int(open(name, 0, 0));
+    let _ = clib_free(name);
+    if fd < 0 {
+        return 0;
+    }
+    let cap = 4096;
+    let n = 0;
+    let p = malloc(wrapping_add(cap, 1));
+    let got = 1;
+    while p != 0 && got > 0 {
+        if n == cap {
+            cap = wrapping_mul(cap, 2);
+            p = realloc(p, wrapping_add(cap, 1));
+        }
+        if p == 0 {
+            out_of_memory();
+        }
+        got = read(fd, wrapping_add(p, n), wrapping_sub(cap, n));
+        if got > 0 {
+            n = wrapping_add(n, got);
+        }
+    }
+    close(fd);
+    let count = 0;
+    let i = 0;
+    while i < n {
+        if load8(wrapping_add(p, i)) == 0 {
+            count = wrapping_add(count, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    let argv = ffi_room(wrapping_mul(count, 8));
+    let at = p;
+    i = 0;
+    while i < count {
+        wd_set(argv, i, at);
+        at = wrapping_add(at, wrapping_add(c_len(at), 1));
+        i = wrapping_add(i, 1);
+    }
+    store64(wrapping_add(em, EM_ARGV), argv);
+    store64(wrapping_add(em, EM_ARG_BYTES), p);
+    return count;
+}
+
+// `coil_runtime_new()`: a runtime of its own, whose tables are those of
+// `t`, the context the library was made with. `flags` is `init`'s, `start`
+// the program's startup and `heap` the size of the block the strategy's
+// hooks read.
+#[no_alloc]
+fn em_new(int t, int flags, int start, int heap) -> int {
+    let g = coil_rt_global();
+    let _ = em_block();
+    let _ = g_lock(1);
+    store64(wrapping_add(g, G_HOSTED), 1);
+    let table = load64(wrapping_add(g, G_EM_TABLE));
+    if table == 0 {
+        table = clib_alloc(wrapping_mul(wrapping_add(MAX_RUNTIMES, 1), 8));
+        store64(wrapping_add(g, G_EM_TABLE), table);
+    }
+    let id = load64(wrapping_add(g, G_EM_NEXT));
+    if id >= MAX_RUNTIMES {
+        let _ = g_lock(0);
+        return em_fail(MSG_EM_START);
+    }
+    store64(wrapping_add(g, G_EM_NEXT), wrapping_add(id, 1));
+    let _ = g_lock(0);
+    let ctx = th_context(t);
+    let rt = state(ctx);
+    let from = state(t);
+    free(load64(wrapping_add(rt, RT_LANES)));
+    free(load64(wrapping_add(rt, RT_NUMS)));
+    store64(wrapping_add(rt, RT_LANES), 0);
+    store64(wrapping_add(rt, RT_NUMS), 0);
+    store64(wrapping_add(rt, RT_HOME), 0);
+    store64(wrapping_add(rt, RT_THREAD_MAIN), load64(wrapping_add(from, RT_THREAD_MAIN)));
+    store64(wrapping_add(rt, RT_BLOCKING), load64(wrapping_add(from, RT_BLOCKING)));
+    store64(wrapping_add(rt, RT_CYCLES), load64(wrapping_add(from, RT_CYCLES)));
+    // The strategy's settings, then the tables of C calls.
+    memcpy(wrapping_add(rt, RT_CAPACITY), wrapping_add(from, RT_CAPACITY), 32);
+    memcpy(wrapping_add(rt, RT_STRUCTS), wrapping_add(from, RT_STRUCTS), 24);
+    memcpy(wrapping_add(rt, RT_THUNKS), wrapping_add(from, RT_THUNKS), 16);
+    store64(wrapping_add(ctx, LAYOUT_CTX_HEAP), ffi_room(heap));
+    let em = ffi_room(EM_BYTES);
+    store64(wrapping_add(em, EM_ID), id);
+    store64(wrapping_add(em, EM_START), start);
+    store64(wrapping_add(rt, RT_EMBED), em);
+    let argc = 0;
+    if (flags >> 32) & 255 == 0 {
+        argc = em_args(ctx, em);
+    }
+    if init(ctx, argc, load64(wrapping_add(em, EM_ARGV)), flags) == 0 ||
+       load64(wrapping_add(rt, RT_MAIN_STACK)) == 0 {
+        let _ = em_gone(ctx);
+        return em_fail(MSG_EM_START);
+    }
+    let _ = g_lock(1);
+    wd_set(table, id, ctx);
+    let _ = g_lock(0);
+    store64(em_block(), ctx);
+    let _ = em_call(ctx, EO_START);
+    return ctx;
+}
+
+// The embedding API. `ctx` is a live runtime the host passes, with no call
+// running on it where that matters.
+
+#[no_alloc]
+fn em_panicked(int ctx) -> int {
+    if ctx == 0 {
+        return 0;
+    }
+    return load64(wrapping_add(em_of(ctx), EM_PANICKED));
+}
+
+#[no_alloc]
+fn em_clear_panic(int ctx) -> int {
+    if ctx == 0 {
+        return 0;
+    }
+    store64(wrapping_add(em_of(ctx), EM_PANICKED), 0);
+    let p = load64(wrapping_add(state(ctx), RT_POOL));
+    if p != 0 {
+        store64(wrapping_add(p, P_PANICKED), 0);
+    }
+    store64(wrapping_add(state(ctx), RT_GC_ROOM), gc_room(ctx, 0));
+    return 0;
+}
+
+#[no_alloc]
+fn em_set_heap_limit(int ctx, int bytes) -> int {
+    if ctx == 0 {
+        return 0;
+    }
+    if bytes < 0 {
+        bytes = 0;
+    }
+    store64(wrapping_add(state(ctx), RT_CAPACITY), bytes);
+    let room = gc_room(ctx, 0);
+    if bytes != 0 {
+        let left = wrapping_sub(bytes, heap_bytes(ctx));
+        if left < 0 {
+            left = 0;
+        }
+        if left < room {
+            room = left;
+        }
+    }
+    store64(wrapping_add(state(ctx), RT_GC_ROOM), room);
+    return 0;
+}
+
+// The objects that live in runtime `ctx`.
+#[no_alloc]
+fn heap_objects(int ctx) -> int {
+    let rt = state(ctx);
+    let total = 0;
+    let lo = load64(wrapping_add(rt, RT_LO));
+    let chunk = load64(wrapping_add(rt, RT_NEXT));
+    while chunk > lo {
+        chunk = wrapping_sub(chunk, CHUNK);
+        let size = chunk_entry(rt, chunk) & 65535;
+        let left = 0;
+        if size != 0 {
+            left = coil_rt_udiv(CHUNK, size);
+        }
+        while left > 0 {
+            left = wrapping_sub(left, 1);
+            if load8(wrapping_add(chunk, wrapping_mul(left, size))) != 0 {
+                total = wrapping_add(total, 1);
+            }
+        }
+    }
+    return total;
+}
+
+// `coil_runtime_stats(rt, out)`, a `coil_stats` of five words.
+#[no_alloc]
+fn em_stats(int ctx, int out) -> int {
+    if ctx == 0 || out == 0 {
+        return 0;
+    }
+    wd_set(out, 0, heap_bytes(ctx));
+    wd_set(out, 1, load64(wrapping_add(state(ctx), RT_CAPACITY)));
+    wd_set(out, 2, heap_objects(ctx));
+    wd_set(out, 3, load64(wrapping_add(state(ctx), RT_COLLECTIONS)));
+    wd_set(out, 4, load64(wrapping_add(em_of(ctx), EM_LIVE)));
+    return 0;
+}
+
+// Whether runtime `ctx` can run a call now.
+#[no_alloc]
+fn em_free_now(int ctx) -> bool {
+    if ctx == 0 {
+        return false;
+    }
+    let em = em_of(ctx);
+    return load64(wrapping_add(em, EM_BUSY)) == 0 && load64(wrapping_add(em, EM_PANICKED)) == 0;
+}
+
+#[no_alloc]
+fn em_collect(int ctx) -> int {
+    if !em_free_now(ctx) {
+        return 0;
+    }
+    let _ = em_call(ctx, EO_COLLECT);
+    return 1;
+}
+
+#[no_alloc]
+fn em_set_auto_collect(int ctx, int on) -> int {
+    if ctx == 0 {
+        return 0;
+    }
+    let off = 0;
+    if c_int(on) == 0 {
+        off = 1;
+    }
+    store64(wrapping_add(state(ctx), RT_GC_OFF), off);
+    store64(wrapping_add(state(ctx), RT_GC_ROOM), gc_room(ctx, 0));
+    return 0;
+}
+
+// The C entry of the `extern fn` called `name`, or 0.
+#[no_alloc]
+fn em_lookup(int name) -> int {
+    if name == 0 {
+        return 0;
+    }
+    let at = coil_rt_exports();
+    let left = load64(at);
+    at = wrapping_add(at, 8);
+    while left > 0 {
+        if c_int(strcmp(load64(at), name)) == 0 {
+            return load64(wrapping_add(at, 8));
+        }
+        at = wrapping_add(at, 16);
+        left = wrapping_sub(left, 1);
+    }
+    return 0;
+}
+
+#[no_alloc]
+fn em_runtime_lookup(int ctx, int name) -> int {
+    if ctx == 0 {
+        return 0;
+    }
+    return em_lookup(name);
+}
+
+#[no_alloc]
+fn em_attach(int ctx) -> int {
+    store64(em_block(), ctx);
+    return 0;
+}
+
+#[no_alloc]
+fn em_detach() -> int {
+    store64(em_block(), 0);
+    return 0;
+}
+
+#[no_alloc]
+fn em_last_error() -> int {
+    return load64(wrapping_add(em_block(), TB_ERROR));
+}
+
+#[no_alloc]
+fn em_handle_release(int h) -> int {
+    if h == 0 {
+        return 1;
+    }
+    let table = load64(wrapping_add(coil_rt_global(), G_EM_TABLE));
+    let done = 0;
+    let _ = g_lock(1);
+    if table != 0 && wd(table, (h >> 48) & 65535) != 0 {
+        let em = em_of(wd(table, (h >> 48) & 65535));
+        let s = handle_slot(em, h);
+        if s != 0 {
+            done = handle_empty(em, s);
+        }
+    }
+    let _ = g_lock(0);
+    if done == 0 {
+        return em_fail_handle(h);
+    }
+    let ctx = load64(em_block());
+    if em_free_now(ctx) && load64(wrapping_add(em_of(ctx), wrapping_add(EM_RELEASED, 8))) != 0 {
+        let _ = em_call(ctx, EO_RELEASE);
+    }
+    return 1;
+}
+
+#[no_alloc]
+fn em_set_buffer_allocator(int take, int change, int give, int user) -> int {
+    if take == 0 || change == 0 || give == 0 {
+        return em_fail(MSG_EM_ALLOC_ALL);
+    }
+    let g = coil_rt_global();
+    if load64(wrapping_add(g, G_ALLOC)) != 0 || load64(wrapping_add(g, G_ALLOCATED)) != 0 {
+        return em_fail(MSG_EM_ALLOC_LATE);
+    }
+    store64(wrapping_add(g, G_RESIZE), change);
+    store64(wrapping_add(g, G_FREE), give);
+    store64(wrapping_add(g, G_ALLOC_USER), user);
+    store64(wrapping_add(g, G_ALLOC), take);
+    return 1;
+}
+
+#[no_alloc]
+fn em_set_chunk_allocator(int map, int unmap, int user) -> int {
+    if map == 0 || unmap == 0 {
+        return em_fail(MSG_EM_CHUNK_BOTH);
+    }
+    return em_fail(MSG_EM_CHUNK_NONE);
+}
+
+#[no_alloc]
+fn em_set_thread_starter(int start, int user) -> int {
+    if start == 0 {
+        return em_fail(MSG_EM_STARTER_NONE);
+    }
+    let g = coil_rt_global();
+    if load64(wrapping_add(g, G_STARTER)) != 0 {
+        return em_fail(MSG_EM_STARTER_SET);
+    }
+    store64(wrapping_add(g, G_STARTER_USER), user);
+    store64(wrapping_add(g, G_STARTER), start);
+    return 1;
+}
+
+#[no_alloc]
+fn em_set_worker_threads(int n) -> int {
+    n = n & 4294967295;
+    let g = coil_rt_global();
+    if load64(wrapping_add(g, G_WORKERS)) != 0 || load64(wrapping_add(g, G_EM_NEXT)) != 0 {
+        return em_fail(MSG_EM_WORKERS_LATE);
+    }
+    if n > 512 {
+        n = 512;
+    }
+    store64(wrapping_add(g, G_WORKERS), wrapping_add(n, 1));
+    return 1;
+}
+
+// ---------------------------------------------------------------------
+// The threads of a runtime a host started.
+
+// Have the host's starter run `code(arg)` on a new thread: 0 when it did.
+#[no_alloc]
+fn host_start(int ctx, int code, int arg, int worker) -> int {
+    let g = coil_rt_global();
+    let f = load64(wrapping_add(g, G_STARTER));
+    let user = load64(wrapping_add(g, G_STARTER_USER));
+    let p = load64(wrapping_add(home(state(ctx)), RT_POOL));
+    let t = ffi_room(NUM_TEXT_MAX);
+    let k = 0;
+    let i = 0;
+    if worker != 0 {
+        // `coil-reactor-0` and on; one past the asked count is a spare.
+        i = load64(wrapping_add(p, P_STARTED));
+        store64(wrapping_add(p, P_STARTED), wrapping_add(i, 1));
+    }
+    if worker == 0 {
+        k = text_str(t, 0, em_text(MSG_EM_RESOLVER_NAME));
+    } else if i < load64(wrapping_add(p, P_CAP)) {
+        k = text_int(t, text_str(t, 0, em_text(MSG_EM_WORKER_NAME)), i);
+    } else {
+        k = text_str(t, 0, em_text(MSG_EM_SPARE_NAME));
+    }
+    store8(wrapping_add(t, k), 0);
+    let r = c_int(coil_rt_call5(f, code, arg, t, 1048576, user));
+    free(t);
+    return r;
+}
+
+// A worker on a thread of the host's, whose stack may be small: it runs on
+// the one made for it.
+#[no_alloc]
+fn em_thread(int c) -> int {
+    let rt = state(c);
+    let rec = ffi_room(32);
+    let top = wrapping_add(load64(wrapping_add(rt, RT_STACK)), DEEP_STACK_BYTES);
+    coil_rt_fiber_start(rec, top, load64(wrapping_add(rt, RT_THREAD)), c, 0);
+    free(rec);
+    // Its context goes from here on.
+    let _ = cas64(wrapping_add(rt, RT_EXITED), 0, 1);
+    return 0;
+}
+
+// Whether the host asked for no worker threads.
+#[no_alloc]
+fn no_workers(int ctx) -> bool {
+    return load64(wrapping_add(coil_rt_global(), G_WORKERS)) == 1;
+}
+
+// Whether a wait on another thread would never end: none runs, no job is
+// queued and no other task is there to go on.
+#[no_alloc]
+fn waits_for_none(int ctx) -> bool {
+    if !no_workers(ctx) || sched(ctx) != 0 {
+        return false;
+    }
+    return load64(wrapping_add(th_pool(ctx), P_HEAD)) == 0;
+}
+
+// Run the first queued job here, on a worker's context: 0 when there is
+// none.
+#[no_alloc]
+fn run_queued(int ctx) -> int {
+    let p = th_pool(ctx);
+    let run = wrapping_add(p, P_RUN);
+    let inflight = wrapping_add(p, P_INFLIGHT);
+    let _ = pthread_mutex_lock(p);
+    let j = load64(wrapping_add(p, P_HEAD));
+    if j == 0 {
+        let _ = pthread_mutex_unlock(p);
+        return 0;
+    }
+    let _ = queue_take(p, j);
+    let c = load64(wrapping_add(p, P_SPARES));
+    if c != 0 {
+        store64(wrapping_add(p, P_SPARES), load64(wrapping_add(state(c), RT_THREAD)));
+    }
+    let _ = pthread_mutex_unlock(p);
+    if c == 0 {
+        c = th_context(ctx);
+        store64(wrapping_add(state(c), RT_EXITED), 1);
+        let _ = pthread_mutex_lock(p);
+        store64(wrapping_add(state(c), RT_NEXT_CTX), load64(wrapping_add(p, P_CTXS)));
+        store64(wrapping_add(p, P_CTXS), c);
+        let _ = pthread_mutex_unlock(p);
+    }
+    let rt = state(c);
+    store64(wrapping_add(rt, RT_LIMIT), limit_real(ctx));
+    let _ = slots_give(ctx, p);
+    let _ = pool_blocked(ctx, 1);
+    let _ = pool_blocked(c, 0);
+    let _ = job_run(c, j);
+    let _ = pthread_mutex_lock(p);
+    let _ = job_uncount(p, j);
+    store64(inflight, wrapping_sub(load64(inflight), 1));
+    let _ = pthread_mutex_unlock(p);
+    let _ = job_drop(c, j);
+    let _ = slots_give(c, p);
+    let _ = pool_blocked(c, 1);
+    let _ = pool_blocked(ctx, 0);
+    let key = load64(wrapping_add(coil_rt_global(), G_CB_KEY));
+    if key != 0 && pthread_getspecific(wrapping_sub(key, 1)) == c {
+        let _ = pthread_setspecific(wrapping_sub(key, 1), ctx);
+    }
+    let _ = pthread_mutex_lock(p);
+    store64(wrapping_add(rt, RT_THREAD), load64(wrapping_add(p, P_SPARES)));
+    store64(wrapping_add(p, P_SPARES), c);
+    let _ = pthread_mutex_unlock(p);
+    return 1;
+}
+
+// ---------------------------------------------------------------------
+// Signals in a host's process (docs/internals/signals.md).
+
+// The context the handlers of the runtime that started on `m` run on.
+#[no_alloc]
+fn em_sig_context(int m) -> int {
+    let cell = wrapping_add(state(m), RT_SIG_CTX);
+    if load64(cell) == 0 {
+        let c = th_context(m);
+        let was = cas64(cell, 0, c);
+        if was != 0 {
+            let _ = ctx_free(c);
+        }
+    }
+    return load64(cell);
+}
+
+#[no_alloc]
+fn em_signal_forward(int sig) -> int {
+    sig = c_int(sig);
+    if sig_check(sig) != 0 {
+        return em_fail(MSG_EM_FORWARD);
+    }
+    let at = wrapping_add(coil_rt_global(), G_FORWARD);
+    let _ = g_lock(1);
+    if !sig_forwarded(sig) {
+        store64(at, load64(at) | (1 << (sig & 63)));
+        let _ = sig_uninstall(sig);
+    }
+    let _ = g_lock(0);
+    return 1;
+}
+
+// Safe in a signal handler: `sig_note` writes to a pipe.
+#[no_alloc]
+fn em_signal_deliver(int sig) -> int {
+    sig = c_int(sig);
+    if sig <= 0 ||
+       sig > 64 ||
+       (load64(wrapping_add(coil_rt_global(), G_SIGNALS)) >> (sig & 63)) & 1 == 0 {
+        return 0;
+    }
+    let _ = sig_note(sig);
+    return 1;
+}
+
+#[no_alloc]
+fn em_signal_stop_status() -> int {
+    let g = coil_rt_global();
+    if !stop_asked() {
+        return -1;
+    }
+    let code = load64(wrapping_add(g, G_CODE));
+    if load64(wrapping_add(g, G_HOW)) == 0 {
+        return code;
+    }
+    return wrapping_add(128, code);
+}
+
+// Remove runtime `ctx`'s handlers, once none of them runs.
+#[no_alloc]
+fn em_signals_end(int ctx) -> int {
+    let c = load64(wrapping_add(state(ctx), RT_SIG_CTX));
+    if c == 0 {
+        return 0;
+    }
+    let gone = 0;
+    let _ = g_lock(1);
+    let at = wrapping_add(coil_rt_global(), G_HANDLERS);
+    while load64(at) != 0 {
+        let h = load64(at);
+        if load64(wrapping_add(h, SH_CTX)) == c {
+            store64(at, load64(h));
+            let sig = load64(wrapping_add(h, SH_SIG));
+            store64(h, gone);
+            gone = h;
+            if !sig_handled(sig) {
+                let _ = sig_mark(sig, 0);
+                let _ = sig_uninstall(sig);
+            }
+        } else {
+            at = h;
+        }
+    }
+    let _ = g_lock(0);
+    while gone != 0 {
+        let next = load64(gone);
+        while fetch_add64(wrapping_add(gone, SH_REFS), 0) != 1 {
+            let _ = poll(0, 0, 1);
+        }
+        let _ = sig_let_go(ctx, gone);
+        gone = next;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// The end of a runtime a host started: its memory goes back.
+
+#[no_alloc]
+fn unmap(int at, int n) -> int {
+    if at != 0 {
+        let _ = munmap(at, n);
+    }
+    return 0;
+}
+
+// Free the lists of thread state `rt`, its scratch and spare stacks, and
+// the context `c` it is in.
+#[no_alloc]
+fn ctx_free(int c) -> int {
+    let rt = state(c);
+    free(load64(wrapping_add(rt, RT_WORK)));
+    free(load64(wrapping_add(rt, RT_DUE)));
+    free(load64(wrapping_add(rt, RT_EQ)));
+    free(load64(wrapping_add(rt, RT_OUT)));
+    free(load64(wrapping_add(rt, RT_XLEFT)));
+    free(load64(wrapping_add(rt, RT_XMARKED)));
+    free(load64(wrapping_add(rt, RT_WEAKS)));
+    free(load64(wrapping_add(rt, RT_WARM)));
+    free(load64(wrapping_add(rt, RT_REPORTED)));
+    free(load64(wrapping_add(rt, RT_REGION)));
+    free(load64(wrapping_add(rt, RT_PLAIN)));
+    free(load64(wrapping_add(rt, RT_LANES)));
+    free(load64(wrapping_add(rt, RT_NUMS)));
+    let pad = load64(wrapping_add(rt, RT_PADS));
+    while pad != 0 {
+        let next = load64(pad);
+        free(pad);
+        pad = next;
+    }
+    let t = load64(wrapping_add(rt, RT_PIPES));
+    while t != 0 {
+        let next = load64(wrapping_add(t, TW_NEXT));
+        close(load64(wrapping_add(t, TW_READ)));
+        close(load64(wrapping_add(t, TW_WRITE)));
+        free(t);
+        t = next;
+    }
+    let _ = unmap(load64(wrapping_add(rt, RT_GEN_STACK)), GEN_STACK_BYTES);
+    let _ = unmap(load64(wrapping_add(rt, RT_DEEP_STACK)), DEEP_STACK_BYTES);
+    let _ = unmap(load64(wrapping_add(rt, RT_STACK)), DEEP_STACK_BYTES);
+    free(c);
+    return 0;
+}
+
+// Object `o` goes with the heap: free what it has outside.
+#[no_alloc]
+fn obj_gone(int o) -> int {
+    let k = load8(o);
+    if k == KIND_STREAM {
+        if load64(wrapping_add(o, STREAM_FD)) > 2 {
+            close(load64(wrapping_add(o, STREAM_FD)));
+        }
+        return 0;
+    }
+    if k == KIND_CORO {
+        if load64(wrapping_add(o, CORO_COUNT)) > FN_ENTRY_WORDS {
+            free(coro_words(o));
+        }
+        let f = load64(wrapping_add(o, CORO_FIBER));
+        if f != 0 {
+            let _ = unmap(load64(wrapping_add(f, FIBER_STACK)), GEN_STACK_BYTES);
+            free(f);
+        }
+        return 0;
+    }
+    if k == KIND_THREAD {
+        let j = load64(wrapping_add(o, X_INNER));
+        if fetch_add64(wrapping_add(j, J_REFS), -1) == 1 {
+            free(load64(wrapping_add(j, J_WORDS)));
+            free(load64(wrapping_add(j, J_STATICS)));
+            let _ = w_drop(j);
+        }
+        return 0;
+    }
+    if k > KIND_THREAD && k <= KIND_RWLOCK {
+        let x = load64(wrapping_add(o, X_INNER));
+        if fetch_add64(wrapping_add(x, X_REFS), -1) == 1 {
+            if k == KIND_SENDER || k == KIND_RECEIVER {
+                free(load64(wrapping_add(x, CH_RING)));
+            }
+            let _ = w_drop(x);
+        }
+        return 0;
+    }
+    return free_buffer(o);
+}
+
+// Give back everything runtime `ctx` has. No thread of its runs any more.
+#[no_alloc]
+fn em_gone(int ctx) -> int {
+    let rt = state(ctx);
+    let lo = load64(wrapping_add(rt, RT_LO));
+    let chunk = load64(wrapping_add(rt, RT_NEXT));
+    while chunk > lo {
+        chunk = wrapping_sub(chunk, CHUNK);
+        let size = chunk_entry(rt, chunk) & 65535;
+        let left = 0;
+        if size != 0 {
+            left = coil_rt_udiv(CHUNK, size);
+        }
+        while left > 0 {
+            left = wrapping_sub(left, 1);
+            let o = wrapping_add(chunk, wrapping_mul(left, size));
+            if load8(o) != 0 {
+                let _ = obj_gone(o);
+            }
+        }
+    }
+    let _ = unmap(lo, REGION);
+    let _ = unmap(load64(wrapping_add(rt, RT_SIDE)), REGION >> 13);
+    let _ = unmap(load64(wrapping_add(rt, RT_MAIN_STACK)), DEEP_STACK_BYTES);
+    let p = load64(wrapping_add(rt, RT_POOL));
+    if p != 0 {
+        let c = load64(wrapping_add(p, P_CTXS));
+        while c != 0 {
+            let next = load64(wrapping_add(state(c), RT_NEXT_CTX));
+            let _ = ctx_free(c);
+            c = next;
+        }
+        let _ = pthread_cond_destroy(wrapping_add(p, P_DONE));
+        let _ = pthread_mutex_destroy(wrapping_add(p, P_REPORT));
+        let _ = pthread_cond_destroy(wrapping_add(p, P_IDLE));
+        let _ = pthread_mutex_destroy(p);
+        free(p);
+    }
+    if load64(wrapping_add(rt, RT_SIG_CTX)) != 0 {
+        let _ = ctx_free(load64(wrapping_add(rt, RT_SIG_CTX)));
+    }
+    let h = load64(wrapping_add(ctx, LAYOUT_CTX_HEAP));
+    free(load64(wrapping_add(h, LAYOUT_HEAP_REGION_BUMPS)));
+    free(h);
+    free(load64(wrapping_add(rt, RT_TYPES)));
+    free(load64(wrapping_add(rt, RT_BY_PC)));
+    free(load64(wrapping_add(rt, RT_STRINGS)));
+    let em = em_of(ctx);
+    free(load64(wrapping_add(em, EM_HANDLES)));
+    free(load64(wrapping_add(em, EM_RELEASED)));
+    free(load64(wrapping_add(em, EM_ARGV)));
+    free(load64(wrapping_add(em, EM_ARG_BYTES)));
+    free(em);
+    return ctx_free(ctx);
+}
+
+// End runtime `ctx`'s workers and wait for them: 0 when one still runs a
+// thread the program detached.
+#[no_alloc]
+fn em_threads_end(int ctx) -> int {
+    let p = load64(wrapping_add(state(ctx), RT_POOL));
+    if p == 0 {
+        return 1;
+    }
+    let tries = 0;
+    let _ = pthread_mutex_lock(p);
+    while load64(wrapping_add(p, P_INFLIGHT)) != 0 && tries < 100 {
+        let _ = pthread_mutex_unlock(p);
+        let _ = poll(0, 0, 1);
+        tries = wrapping_add(tries, 1);
+        let _ = pthread_mutex_lock(p);
+    }
+    let left = load64(wrapping_add(p, P_INFLIGHT));
+    store64(wrapping_add(p, P_QUIT), 1);
+    let _ = pthread_cond_broadcast(wrapping_add(p, P_IDLE));
+    let _ = pthread_mutex_unlock(p);
+    if left != 0 {
+        return 0;
+    }
+    let host = load64(wrapping_add(coil_rt_global(), G_STARTER)) != 0;
+    let c = load64(wrapping_add(p, P_CTXS));
+    while c != 0 {
+        let rt = state(c);
+        if load64(wrapping_add(rt, RT_EXITED)) == 0 && !host {
+            let _ = pthread_join(load64(wrapping_add(rt, RT_THREAD)), 0);
+        } else {
+            while fetch_add64(wrapping_add(rt, RT_EXITED), 0) == 0 {
+                let _ = poll(0, 0, 1);
+            }
+        }
+        c = load64(wrapping_add(rt, RT_NEXT_CTX));
+    }
+    // A thread of C's that ran a callback may still run: it gets another
+    // context when it runs one again.
+    c = load64(wrapping_add(p, P_FOREIGN));
+    while c != 0 {
+        let next = load64(wrapping_add(state(c), RT_NEXT_CTX));
+        store64(wrapping_add(state(c), RT_FOREIGN), 3);
+        c = next;
+    }
+    return 1;
+}
+
+// `coil_runtime_free(rt)`.
+#[no_alloc]
+fn em_free_runtime(int ctx) -> int {
+    if ctx == 0 {
+        return 0;
+    }
+    let g = coil_rt_global();
+    if load64(em_block()) == ctx {
+        store64(em_block(), 0);
+    }
+    let rt = state(ctx);
+    let em = em_of(ctx);
+    let _ = em_signals_end(ctx);
+    // Its handles go first; the limits stop none of its `drop`s.
+    let _ = g_lock(1);
+    let i = 0;
+    while i < load64(wrapping_add(em, EM_COUNT)) {
+        let s = wrapping_add(load64(wrapping_add(em, EM_HANDLES)), wrapping_mul(i, HS_BYTES));
+        if load64(wrapping_add(s, 8)) != 0 {
+            let _ = handle_empty(em, s);
+        }
+        i = wrapping_add(i, 1);
+    }
+    let _ = g_lock(0);
+    let _ = em_clear_panic(ctx);
+    let _ = em_set_heap_limit(ctx, 0);
+    let _ = em_call(ctx, EO_END);
+    let ended = em_threads_end(ctx);
+    let _ = g_lock(1);
+    wd_set(load64(wrapping_add(g, G_EM_TABLE)), load64(wrapping_add(em, EM_ID)), 0);
+    if load64(wrapping_add(g, G_CB_CTX)) == ctx {
+        store64(wrapping_add(g, G_CB_CTX), 0);
+        free(load64(wrapping_add(g, G_CB_STATICS)));
+        store64(wrapping_add(g, G_CB_STATICS), 0);
+    }
+    let _ = g_lock(0);
+    if ended == 0 {
+        // What still runs keeps its memory.
+        return 0;
+    }
+    return em_gone(ctx);
 }
