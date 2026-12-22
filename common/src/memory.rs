@@ -695,6 +695,15 @@ pub const RUNTIME_EMBED_ALLOC: [(&str, &str); 4] = [
     ("free", "coil_rt::em_free"),
 ];
 
+/// The same in a program that traces: the collector looks for objects in
+/// the runtime's own blocks.
+pub const RUNTIME_TRACE_ALLOC: [(&str, &str); 4] = [
+    ("malloc", "coil_rt::gc_malloc"),
+    ("calloc", "coil_rt::gc_calloc"),
+    ("realloc", "coil_rt::gc_realloc"),
+    ("free", "coil_rt::gc_free"),
+];
+
 /// The entry of the runtime written in Coil that runs the thread natives:
 /// an executable that calls it also carries [`RUNTIME_THREAD_BODIES`].
 pub const RUNTIME_THREAD_ENTRY: &str = "coil_native_host_thread";
@@ -712,7 +721,7 @@ pub const RUNTIME_HOST_FAMILIES: &[(&str, &str, &[&str])] = &[
     ("coil_native_host", "coil_rt::host", &[
         "stdin", "stdout", "stderr", "open", "close", "read", "write", "await_readable", "await_writable",
         "drive", "wait_ready", "from_bytes", "from_bytes_take", "to_bytes", "write_from", "hash_string", "hash_combine", "ord",
-        "char", "gc_collect", "gc_register_finalizer", "vec_with_capacity", "vec_capacity", "vec_reserve",
+        "char", "gc_register_finalizer", "vec_with_capacity", "vec_capacity", "vec_reserve",
         "vec_clear", "vec_pop", "vec_insert", "vec_remove", "vec_from_array", "vec_extend_range", "vec_fill",
         "vec_drain", "vec_rotate_in", "vec_stamp", "clock_wall_nanos", "clock_mono_nanos", "stream_fd",
         "string_byte_at", "string_slice_bytes", "string_find_from", "string_rfind", "string_match_at",
@@ -741,7 +750,7 @@ pub const RUNTIME_HOST_FAMILIES: &[(&str, &str, &[&str])] = &[
         "packed_dot", "packed_matmul", "packed_matrix_zip", "packed_matrix_neg", "packed_vec_arith",
     ]),
     ("coil_native_host_gc", "coil_rt::host_gc", &[
-        "gc_root", "gc_unroot", "gc_get", "gc_weak", "gc_upgrade", "gc_heap_bytes", "gc_region_enter",
+        "gc_collect", "gc_root", "gc_unroot", "gc_get", "gc_weak", "gc_upgrade", "gc_heap_bytes", "gc_region_enter",
         "gc_region_exit", "gc_set_auto_collect",
     ]),
     ("coil_native_host_mem", "coil_rt::host_mem", &[
@@ -914,7 +923,7 @@ pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
 /// starts in (whose address the runtime's state keeps), the `drop`s owed at
 /// the program's end and the cycle collector (its address too, in a program
 /// whose types can close a cycle).
-pub const RUNTIME_BODIES: [&str; 6] = ["coil_rt::report", "coil_rt::init", "coil_rt::finish", "coil_rt::task_main", "coil_rt::shutdown", "coil_rt::cycles"];
+pub const RUNTIME_BODIES: [&str; 7] = ["coil_rt::report", "coil_rt::init", "coil_rt::finish", "coil_rt::task_main", "coil_rt::shutdown", "coil_rt::cycles", "coil_rt::trace"];
 
 /// Bodies a program that calls [`RUNTIME_THREAD_ENTRY`] also carries: a
 /// worker thread's, the one that frees a thread's, channel's or lock's
