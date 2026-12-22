@@ -321,6 +321,9 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
                 continue;
             }
         };
+        if entry.coil_runtime && plan.born_traced {
+            return Err("--runtime coil has no tracing collector: build with `--memory rc` or `--memory arena`".to_string());
+        }
         let e = |e: cranelift_module::ModuleError| e.to_string();
         // The entry table: `machine::native::AotEntry` records.
         const ENTRY_BYTES: usize = std::mem::size_of::<machine::native::AotEntry>();
@@ -417,6 +420,14 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         let finish = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[2]).copied();
         let task_main = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[3]).copied();
         let shutdown = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[4]).copied();
+        // Only a program with a type that can close a reference cycle
+        // carries the cycle collector.
+        let register = common::host_native_id("gc_register_finalizer").map(|id| id as u16);
+        let cyclic = bodies.iter().any(|b| b.mir.blocks.iter().flat_map(|block| &block.insts).any(|inst| {
+            matches!(inst, MirInst::HostInvoke { native_id, args, .. } if Some(native_id) == register.as_ref()
+                && args.first().and_then(|&a| const_i64(&b.mir, a)).is_none_or(|w| w & i64::from(common::CYCLIC_TYPE_FLAG) != 0))
+        }));
+        let cycles = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[5]).copied().filter(|_| cyclic);
         // Only a program that calls a thread native carries the threads.
         let threaded = plan.rt_host_calls.borrow().keys().any(|&id| {
             common::host_native_ids().any(|(name, n)| n == usize::from(id) && common::runtime_host_entry(name) == Some(common::RUNTIME_THREAD_ENTRY))
@@ -428,6 +439,10 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         };
         let messages = match entry.coil_runtime {
             true => Some(runtime_texts(&mut module)?),
+            false => None,
+        };
+        let blocking = match plan.rt_host_calls.borrow().contains_key(&common::REALTIME_ENTER_ID) {
+            true => Some(blocking_names(&mut module)?),
             false => None,
         };
         let strings = match entry.coil_runtime {
@@ -446,7 +461,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             }
             false => None,
         };
-        define_entry_points(&mut module, entry, body_ids, start, CoilMain { statics: static_slots(bodies), report: report.and(finish), init, task_main, shutdown, threads, texts, messages, strings, constants, entries: (table_id, count) })?;
+        define_entry_points(&mut module, entry, body_ids, start, CoilMain { statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), init, task_main, shutdown, cycles, threads, texts, messages, blocking, strings, constants, entries: (table_id, count) })?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
         pad_text(&mut product.object);
@@ -531,6 +546,9 @@ pub struct AotEntryPoints {
     /// itself and calls the program's start, and no runtime table is
     /// written.
     pub coil_runtime: bool,
+    /// The strategy's settings, which the runtime written in Coil keeps in
+    /// its state.
+    pub memory_options: common::MemoryOptions,
     /// The program's debug tables, which the runtime written in Coil reads
     /// its panic report from (rendered when the object is written).
     pub report_debug: Option<common::ProgramDebug>,
@@ -593,6 +611,8 @@ const COIL_RT_STACK: i64 = 7 << 20;
 struct CoilMain {
     /// The program's count of static slots.
     statics: usize,
+    /// The strategy's settings.
+    options: common::MemoryOptions,
     /// `coil_rt::finish`, the panic report and the cleanup pads.
     report: Option<FuncId>,
     /// `coil_rt::init`, the heap's setup.
@@ -600,8 +620,13 @@ struct CoilMain {
     /// `coil_rt::task_main`, where a task's stack starts: its address goes
     /// to the runtime's state (`RT_TASK_MAIN`).
     task_main: Option<FuncId>,
+    /// In a program with a `#[realtime]` function: the host natives one
+    /// should not call ([`blocking_names`]).
+    blocking: Option<cranelift_module::DataId>,
     /// `coil_rt::shutdown`, the `drop`s owed at the program's end.
     shutdown: Option<FuncId>,
+    /// `coil_rt::cycles`, in a program whose types can close a cycle.
+    cycles: Option<FuncId>,
     /// `coil_rt::thread_main`, `thread_free` and `thread_exit`, in a
     /// program that calls a thread native: the state keeps the first two
     /// (`RT_THREAD_MAIN`, `RT_THREAD_FREE`), and `main` ends with the last.
@@ -655,11 +680,24 @@ fn string_objects<M: Module>(module: &mut M, strings: &[String]) -> Result<crane
 /// The table of [`common::RUNTIME_TEXTS`] as C strings (`RT_TEXTS` in
 /// `compiler/src/prelude/rt.coil`).
 fn runtime_texts<M: Module>(module: &mut M) -> Result<cranelift_module::DataId, String> {
+    text_table(module, "coil_rt_texts", common::RUNTIME_TEXTS.iter().map(|(_, text)| Some(*text)))
+}
+
+/// The host natives a `#[realtime]` call should not make, by id: each one's
+/// name, or no text (`RT_BLOCKING` in `compiler/src/prelude/rt.coil`).
+fn blocking_names<M: Module>(module: &mut M) -> Result<cranelift_module::DataId, String> {
+    text_table(module, "coil_rt_blocking", (0..common::HOST_NATIVES.len()).map(machine::realtime::blocking_native))
+}
+
+/// The table `name` of the addresses of `texts` as C strings (0: none).
+fn text_table<'t, M: Module>(module: &mut M, name: &str, texts: impl Iterator<Item = Option<&'t str>>) -> Result<cranelift_module::DataId, String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
+    let texts: Vec<Option<&str>> = texts.collect();
     let mut table = cranelift_module::DataDescription::new();
-    table.define(vec![0u8; 8 * common::RUNTIME_TEXTS.len()].into_boxed_slice());
+    table.define(vec![0u8; 8 * texts.len()].into_boxed_slice());
     table.set_align(8);
-    for (i, (_, text)) in common::RUNTIME_TEXTS.iter().enumerate() {
+    for (i, text) in texts.into_iter().enumerate() {
+        let Some(text) = text else { continue };
         let mut d = cranelift_module::DataDescription::new();
         d.define(text.bytes().chain([0]).collect::<Vec<u8>>().into_boxed_slice());
         let id = module.declare_anonymous_data(false, false).map_err(e)?;
@@ -667,7 +705,7 @@ fn runtime_texts<M: Module>(module: &mut M) -> Result<cranelift_module::DataId, 
         let gv = module.declare_data_in_data(id, &mut table);
         table.write_data_addr((8 * i) as u32, gv, 0);
     }
-    let id = module.declare_data("coil_rt_texts", Linkage::Local, false, false).map_err(e)?;
+    let id = module.declare_data(name, Linkage::Local, false, false).map_err(e)?;
     module.define_data(id, &table).map_err(e)?;
     Ok(id)
 }
@@ -772,6 +810,11 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     for (i, size) in coil_rt_class_slots().into_iter().enumerate() {
         rt[COIL_RT_CLASSES + 4 * i..][..4].copy_from_slice(&size.to_le_bytes());
     }
+    let o = coil.options;
+    for (i, v) in [o.capacity, o.gc_threshold, o.growth_factor, o.max_depth].into_iter().enumerate() {
+        // Past what an address space holds, it is no limit.
+        rt[COIL_RT_OPTIONS + 8 * i..][..8].copy_from_slice(&v.min(1 << 62).to_le_bytes());
+    }
     let rt_data = zeroed(module, "coil_rt_state", rt)?;
     let heap_data = zeroed(module, "coil_rt_heap", vec![0; std::mem::size_of::<machine::Heap>()])?;
     let counts_data = zeroed(module, "coil_rt_counts", vec![0; std::mem::size_of::<machine::HeapCounts>()])?;
@@ -789,6 +832,7 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     let strings = coil.strings.map(|(d, n)| (module.declare_data_in_func(d, &mut ctx.func), n));
     let texts = coil.texts.map(|d| module.declare_data_in_func(d, &mut ctx.func));
     let messages = coil.messages.map(|d| module.declare_data_in_func(d, &mut ctx.func));
+    let blocking = coil.blocking.map(|d| module.declare_data_in_func(d, &mut ctx.func));
     let cg = module.declare_data_in_func(ctx_data, &mut ctx.func);
     let tg = module.declare_data_in_func(trace_data, &mut ctx.func);
     let sg = module.declare_data_in_func(statics_data, &mut ctx.func);
@@ -806,6 +850,7 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     let init = coil.init.map(|f| module.declare_func_in_func(f, &mut ctx.func));
     let task_main = coil.task_main.map(|f| module.declare_func_in_func(f, &mut ctx.func));
     let shutdown = coil.shutdown.map(|f| module.declare_func_in_func(f, &mut ctx.func));
+    let cycles = coil.cycles.map(|f| module.declare_func_in_func(f, &mut ctx.func));
     let [thread_main, thread_free, thread_exit] = coil.threads.map(|f| f.map(|f| module.declare_func_in_func(f, &mut ctx.func)));
     let constants = coil.constants.map(|(d, n)| (module.declare_data_in_func(d, &mut ctx.func), n));
     let entries = (module.declare_data_in_func(coil.entries.0, &mut ctx.func), coil.entries.1);
@@ -860,11 +905,15 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
             let at = b.ins().symbol_value(types::I64, messages);
             b.ins().store(t, at, rt, COIL_RT_TASK_MAIN + 48);
         }
+        if let Some(names) = blocking {
+            let at = b.ins().symbol_value(types::I64, names);
+            b.ins().store(t, at, rt, COIL_RT_BLOCKING);
+        }
         if let Some(f) = task_main {
             let at = b.ins().func_addr(types::I64, f);
             b.ins().store(t, at, rt, COIL_RT_TASK_MAIN);
         }
-        for (f, at) in [(thread_free, COIL_RT_THREADS), (thread_main, COIL_RT_THREADS + 8)] {
+        for (f, at) in [(thread_free, COIL_RT_THREADS), (thread_main, COIL_RT_THREADS + 8), (cycles, COIL_RT_CYCLES)] {
             if let Some(f) = f {
                 let code = b.ins().func_addr(types::I64, f);
                 b.ins().store(t, code, rt, at);
@@ -952,6 +1001,16 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
 /// `f(a, b)`. No such symbol is linked.
 const RT_INDIRECT: &str = "coil_rt_call";
 
+/// The prefix of the C functions the runtime written in Coil declares for
+/// the address of one of its own: `coil_rt_code_f()` is where
+/// `coil_rt::f` starts, for a signal handler or a thread.
+const RT_CODE: &str = "coil_rt_code_";
+
+/// The C function it declares for the address of its one global, a zeroed
+/// block of [`RT_GLOBAL_BYTES`]: all a signal handler can reach.
+const RT_GLOBAL: &str = "coil_rt_global";
+const RT_GLOBAL_BYTES: usize = 1024;
+
 /// The C functions the runtime written in Coil declares for float math on
 /// words (`coil_rt_fadd(a, b)` is the bits of `f64(a) + f64(b)`) and the
 /// integer operations its bodies may not spell, which could trap: each
@@ -999,9 +1058,10 @@ fn rt_libm(symbol: &str) -> Option<&'static str> {
 }
 
 /// Whether `symbol` is one the runtime written in Coil declares for the
-/// backend to compile in place ([`RT_INDIRECT`], [`RT_OPS`]).
+/// backend to compile in place ([`RT_INDIRECT`], [`RT_CODE`],
+/// [`RT_GLOBAL`], [`RT_OPS`]).
 fn rt_builtin(symbol: &str) -> bool {
-    symbol.starts_with(RT_INDIRECT) || RT_OPS.iter().any(|(s, _)| *s == symbol)
+    symbol.starts_with(RT_INDIRECT) || symbol.starts_with(RT_CODE) || symbol == RT_GLOBAL || RT_OPS.iter().any(|(s, _)| *s == symbol)
 }
 
 /// Where the runtime written in Coil keeps its size classes' slot sizes
@@ -1010,7 +1070,7 @@ fn rt_builtin(symbol: &str) -> bool {
 const COIL_RT_CLASSES: usize = 2304;
 const COIL_RT_MAX_CLASSES: usize = 64;
 /// The bytes of the runtime's state past its size classes (`RT_GEN` on).
-const COIL_RT_TAIL: usize = 512;
+const COIL_RT_TAIL: usize = 640;
 /// Where the runtime's state keeps `coil_rt::task_main`'s address
 /// (`RT_TASK_MAIN`).
 const COIL_RT_TASK_MAIN: i32 = 2632;
@@ -1021,6 +1081,14 @@ const COIL_RT_THREADS: i32 = 2728;
 /// none), that stack's size and what the stack check leaves at its low
 /// end (`RT_MAIN_STACK`, `DEEP_STACK_BYTES`, `GEN_GUARD` + `GEN_STACK_ROOM`).
 const COIL_RT_MAIN_STACK: i32 = 2920;
+/// Where the state names the natives a `#[realtime]` call should not make
+/// (`RT_BLOCKING`).
+const COIL_RT_BLOCKING: i32 = 3008;
+/// Where the state keeps `coil_rt::cycles`'s address (`RT_CYCLES`).
+const COIL_RT_CYCLES: i32 = 3112;
+/// Where the state keeps the strategy's settings (`RT_CAPACITY`,
+/// `RT_GC_LEAST`, `RT_GROWTH`, `RT_MAX_DEPTH`).
+const COIL_RT_OPTIONS: usize = 3136;
 const COIL_RT_DEEP_STACK: i64 = 256 << 20;
 const COIL_RT_STACK_ROOM: i64 = 128 << 10;
 
@@ -1511,7 +1579,7 @@ fn jit_once(
     };
     let mut export_ids = Vec::new();
     if !exports.is_empty() {
-        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, report_debug: None, strings: Vec::new(), constants: Vec::new() };
+        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, memory_options: Default::default(), report_debug: None, strings: Vec::new(), constants: Vec::new() };
         define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
@@ -5640,12 +5708,14 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
         plan.rt_funcs.iter().zip(&funcs).filter_map(|(f, &id)| Some((f.label?, id))).collect();
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
+    let mut global = None;
     for (f, &(id, ret)) in plan.rt_funcs.iter().zip(&funcs) {
         let mut ctx = module.make_context();
         ctx.func.signature = module.declarations().get_function_decl(id).signature.clone();
         let mut rt_calls = HashMap::default();
         let mut c_calls = HashMap::default();
         let mut rt_indirect = HashMap::default();
+        let mut rt_global = None;
         for inst in f.mir.blocks.iter().flat_map(|b| &b.insts) {
             match inst {
                 MirInst::Call { target, .. } => {
@@ -5664,6 +5734,16 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
                     rt_indirect.insert(sig.symbol.clone(), ctx.func.import_signature(c));
                 }
                 MirInst::ExternCall { sig, .. } if sig.symbol.starts_with(RT_INDIRECT) => {}
+                MirInst::ExternCall { sig, .. } if sig.symbol == RT_GLOBAL => {
+                    let id = module.declare_data(RT_GLOBAL, Linkage::Local, true, false).map_err(e)?;
+                    global = Some(id);
+                    rt_global = Some(module.declare_data_in_func(id, &mut ctx.func));
+                }
+                MirInst::ExternCall { sig, .. } if let Some(name) = sig.symbol.strip_prefix(RT_CODE) => {
+                    let id = ids.rt_ids.borrow().get(&format!("coil_rt::{name}")).copied();
+                    let id = id.ok_or_else(|| format!("`{}`: the runtime written in Coil has no `{name}`", sig.symbol))?;
+                    c_calls.insert(sig.symbol.clone(), (module.declare_func_in_func(id, &mut ctx.func), true));
+                }
                 MirInst::ExternCall { sig, args, .. } if rt_builtin(&sig.symbol) => {
                     let &(_, n) = RT_OPS.iter().find(|(s, _)| *s == sig.symbol).expect("a runtime op");
                     if args.len() != 3 + n || sig.params.len() != n || !rt_c_word(sig.ret, &sig.symbol)? {
@@ -5705,6 +5785,7 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
             lower.rt_calls = rt_calls;
             lower.c_calls = c_calls;
             lower.rt_indirect = rt_indirect;
+            lower.rt_global = rt_global;
             let entry_block = lower.b.current_block().expect("entry block");
             let params = lower.b.block_params(entry_block).to_vec();
             // An entry is called with the context as an argument; the
@@ -5750,6 +5831,12 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
             r.add(func);
         }
         module.clear_context(&mut ctx);
+    }
+    if let Some(global) = global {
+        let mut data = cranelift_module::DataDescription::new();
+        data.define_zeroinit(RT_GLOBAL_BYTES);
+        data.set_align(16);
+        module.define_data(global, &data).map_err(e)?;
     }
     if plan.rt_funcs.is_empty() {
         return Ok(());
@@ -6216,6 +6303,8 @@ struct Lower<'a> {
     /// `coil_rt_call<N>` it declares, by symbol, the signature of the
     /// function its first argument names ([`RT_INDIRECT`]).
     rt_indirect: HashMap<String, cranelift_codegen::ir::SigRef>,
+    /// The runtime's global block ([`RT_GLOBAL`]), in a body that uses it.
+    rt_global: Option<cranelift_codegen::ir::GlobalValue>,
     /// The source locations its instructions carry: a `SourceLoc` is an
     /// index into it ([`Lower::at`]).
     src_locs: Vec<common::DebugLoc>,
@@ -6625,6 +6714,7 @@ impl<'a> Lower<'a> {
             rt_calls: HashMap::default(),
             c_calls: HashMap::default(),
             rt_indirect: HashMap::default(),
+            rt_global: None,
             cow,
             cow_field,
             cow_index,
@@ -15022,7 +15112,8 @@ impl<'a> Lower<'a> {
                                 let lay = self.b.ins().iconst(types::I64, i64::from(*layout));
                                 let n = self.b.ins().iconst(types::I64, a.len() as i64);
                                 let cx = self.cx();
-                                let call = self.b.ins().call(self.host, &[cx, fp, lay, p, n]);
+                                let host = self.host_families.get(native_id).copied().unwrap_or(self.host);
+                                let call = self.b.ins().call(host, &[cx, fp, lay, p, n]);
                                 self.b.inst_results(call)[0]
                             }
                             id => panic!("hook {}: host native {id} is not a hook's", hook.name),
@@ -15044,6 +15135,13 @@ impl<'a> Lower<'a> {
                         let a: Vec<_> = args[3..].iter().map(v).collect();
                         let call = self.b.ins().call_indirect(self.rt_indirect[&sig.symbol], a[0], &a[1..]);
                         (*dest, self.b.inst_results(call)[0])
+                    }
+                    MirInst::ExternCall { dest, sig, .. } if sig.symbol == RT_GLOBAL => {
+                        let global = self.rt_global.expect("declared above");
+                        (*dest, self.b.ins().symbol_value(types::I64, global))
+                    }
+                    MirInst::ExternCall { dest, sig, .. } if sig.symbol.starts_with(RT_CODE) => {
+                        (*dest, self.b.ins().func_addr(types::I64, self.c_calls[&sig.symbol].0))
                     }
                     MirInst::ExternCall { dest, sig, args } if rt_builtin(&sig.symbol) => {
                         let a: Vec<_> = args[3..].iter().map(v).collect();
