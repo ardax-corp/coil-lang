@@ -157,27 +157,22 @@ fn programs_built_for_aarch64_run_the_same() {
 }
 
 /// What the runtime written in Coil does not do is refused, not ignored:
-/// the tracing collector, and a strategy's own hooks.
+/// a strategy's own hooks.
 #[test]
 fn a_strategy_it_cannot_run_is_refused() {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/collector");
     let dir = std::env::temp_dir().join(format!("coil_runtime_refused_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("app.coil"), "fn main() {}\n").unwrap();
-    for (file, flags, why) in [
-        (dir.join("app.coil"), &["--memory", "gc"][..], "no tracing collector"),
-        (examples.join("main.coil"), &["--memory", "fan_in", "--allow-memory"][..], "`mem::slab::cycle_keep`"),
-    ] {
-        let mut cmd = Command::new(&bin);
-        cmd.arg("package").arg(&file).args(["--runtime", "coil"]).args(flags).arg("--root").arg(&examples).arg("-o").arg(dir.join("app"));
-        for root in compiler::Pipeline::workspace_language_extra_roots() {
-            cmd.arg("--root").arg(root);
-        }
-        let out = cmd.output().expect("spawn coil package");
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success() && err.contains(why), "{err}");
+    let mut cmd = Command::new(&bin);
+    cmd.arg("package").arg(examples.join("main.coil")).args(["--runtime", "coil", "--memory", "fan_in", "--allow-memory"]);
+    cmd.arg("--root").arg(&examples).arg("-o").arg(dir.join("app"));
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
     }
+    let out = cmd.output().expect("spawn coil package");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("`mem::slab::cycle_keep`"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -248,8 +243,8 @@ fn a_panic_runs_the_pending_defers() {
 /// their evidence, two-word results, generators of many parameters) and of
 /// `defer`s that panic; of strings, vectors, files, the environment and
 /// contracts, whose natives have bodies of their own here; of sockets, threads,
-/// channels, locks, atomics and auto-par; of deep recursion, matrix math
-/// and what the program's end cleans up.
+/// channels, locks, atomics and auto-par; of deep recursion, matrix math,
+/// what the program's end cleans up, the arena and the tracing collector.
 #[test]
 fn language_tests_pass() {
     let tests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
@@ -282,7 +277,11 @@ fn language_tests_pass() {
         "host/tcp_helpers_on_file_error",
         "host/tcp_http_close_churn",
         "host/tty_natives",
+        "mem/arena_drops",
         "mem/cycle_roots",
+        "mem/marksweep",
+        "mem/marksweep_collect",
+        "mem/marksweep_task_wait",
         "mem/no_alloc",
         "mem/raw_memory",
         "mem/region_arena",
@@ -324,7 +323,10 @@ fn language_tests_pass() {
                     if cfg!(windows) && (needs("unix") || needs("processes")) {
                         continue;
                     }
-                    let flags: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("// @flags ")).flat_map(str::split_whitespace).collect();
+                    let mut flags: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("// @flags ")).flat_map(str::split_whitespace).collect();
+                    if let Some(memory) = text.lines().find_map(|l| l.strip_prefix("// @memory ")) {
+                        flags.extend(["--memory", memory]);
+                    }
                     let run = run_flags(&name.replace('/', "_"), &file, &flags, |app| Command::new(app));
                     assert!(run.status.success(), "{name}: {}{}", stdout(&run), String::from_utf8_lossy(&run.stderr));
                 }

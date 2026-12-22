@@ -1,4 +1,3 @@
-// @skip coil-runtime no tracing collector yet
 // The tracing collector reads a waiting task's stack (memory strategies,
 // step 6a): a task that waits inside a generator it resumed suspends with
 // it, and both fibers' stacks stay roots until the task runs again. What
