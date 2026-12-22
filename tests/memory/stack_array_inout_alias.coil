@@ -1,0 +1,38 @@
+// An array literal local that a callee writes through an inout parameter,
+// or that a `let m = mut a` borrows, sees the write (#3409). The literal is
+// one object the two names share; held in frame slots, the borrow or the
+// inlined parameter used to write its own copy.
+use tests::assert;
+
+fn set_i(Vec<int> m) {
+    m[2] = 5;
+}
+
+fn set_f(Vec<float> m) {
+    m[2] = 5.0;
+}
+
+fn set_then_push(Vec<int> m) {
+    m[0] = 9;
+    m.push(1);
+}
+
+test("inlined callee writes the caller's literal") {
+    let a: Vec<int> = [0, 0, 0];
+    set_i(a);
+    assert!(a[2] == 5);
+    let b: Vec<float> = [0.0, 0.0, 0.0];
+    set_f(b);
+    assert!(b[2] == 5.0);
+    let c: Vec<int> = [0];
+    set_then_push(c);
+    assert!(c[0] == 9);
+    assert!(c.len() == 2);
+}
+
+test("a mut borrow writes the borrowed literal") {
+    let a: Vec<int> = [0, 0, 0];
+    let m = mut a;
+    m[2] = 5;
+    assert!(a[2] == 5);
+}
