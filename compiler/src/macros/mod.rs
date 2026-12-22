@@ -517,7 +517,7 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
 }
 
 /// The modules the compiler embeds (`compiler/src/prelude/*.coil`).
-pub const EMBEDDED_MODULES: [&str; 18] = [
+pub const EMBEDDED_MODULES: [&str; 19] = [
     MEM_MODULE,
     MACRO_MODULE,
     DERIVE_MODULE,
