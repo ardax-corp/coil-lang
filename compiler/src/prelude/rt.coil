@@ -123,6 +123,15 @@ const HOOK_KEEP = false;
 
 const HOOK_WALK = false;
 
+// The strategy counts nothing and frees nothing (`none`), and whether what
+// a thread's job makes goes when the job ends (also under the arena).
+const KEEPS_ALL = false;
+
+const JOB_HEAPS = false;
+
+// Nothing collects (`none`, `arena`).
+const NO_COLLECT = false;
+
 // ---------------------------------------------------------------------
 // The target system. What POSIX has comes first, then what the systems'
 // C libraries differ in, and Windows with functions of the same names;
@@ -342,6 +351,11 @@ comptime if target::os() == "macos" {
 
     // `mmap`'s flags for private, anonymous memory with no swap reserved.
     const MAP_FLAGS = 4162;
+
+    // No core dump unless asked for.
+    const NO_DUMP = 0;
+
+    const DUMP = 0;
 
     // `open`'s, and `fcntl`'s that a descriptor does not block.
     const OPEN_CREATE = 512;
@@ -671,6 +685,25 @@ comptime if target::os() == "macos" {
         return p;
     }
 
+    // The same of the C library itself, for what a strategy's byte hooks
+    // ask the system: theirs would call them again.
+    #[no_alloc]
+    #[inline(never)]
+    fn clib_room(int n) -> int {
+        let p = calloc(1, n);
+        if p == 0 {
+            abort();
+        }
+        return p;
+    }
+
+    #[no_alloc]
+    #[inline(never)]
+    fn clib_done(int p) -> int {
+        free(p);
+        return 0;
+    }
+
     // C's `errno` value for system error `e` (`GetLastError`,
     // `WSAGetLastError`), as Linux numbers them.
     #[no_alloc]
@@ -887,21 +920,21 @@ comptime if target::os() == "macos" {
         } else if access == 1 {
             how = 2;
         }
-        let old = win_room(8);
+        let old = clib_room(8);
         let r = win_done(VirtualProtect(at, n, how, old));
-        free(old);
+        let _ = clib_done(old);
         return r;
     }
 
     #[no_alloc]
     fn sysconf(int name) -> int {
-        let p = win_room(64);
+        let p = clib_room(64);
         GetSystemInfo(p);
         let r = load32(wrapping_add(p, 4));
         if name == SC_CPUS {
             r = load32(wrapping_add(p, 32));
         }
-        free(p);
+        let _ = clib_done(p);
         return r;
     }
 
@@ -2481,6 +2514,12 @@ comptime if target::os() == "macos" {
 
     const MAP_FLAGS = 16418;
 
+    // `madvise`: a core dump leaves the pages out (a handler that reads the
+    // core through a pipe gets all of the address space otherwise), or not.
+    const NO_DUMP = 16;
+
+    const DUMP = 17;
+
     const OPEN_CREATE = 64;
 
     const OPEN_TRUNCATE = 512;
@@ -2569,9 +2608,9 @@ comptime if target::os() != "windows" {
 
     const PATH_SEP = 47;
 
-    // `n` bytes of address space, whose memory `region_use` takes; 0: none.
+    // `n` bytes of zeroed memory, or 0.
     #[no_alloc]
-    fn region_new(int n) -> int {
+    fn map_new(int n) -> int {
         let at = mmap(0, n, 3, MAP_FLAGS, -1, 0);
         if at == -1 {
             return 0;
@@ -2579,16 +2618,25 @@ comptime if target::os() != "windows" {
         return at;
     }
 
-    // The system takes the memory as it is written to.
+    // `n` bytes of address space, whose memory `region_use` takes; 0: none.
     #[no_alloc]
-    fn region_use(int at, int n) -> bool {
-        return true;
+    fn region_new(int n) -> int {
+        let at = map_new(n);
+        if at != 0 && NO_DUMP != 0 {
+            let _ = madvise(at, n, NO_DUMP);
+            let _ = madvise(at, 1048576, DUMP);
+        }
+        return at;
     }
 
-    // `n` bytes of zeroed memory, or 0.
+    // The system takes the memory as it is written to. The first of each
+    // MiB's chunks puts it in a core dump.
     #[no_alloc]
-    fn map_new(int n) -> int {
-        return region_new(n);
+    fn region_use(int at, int n) -> bool {
+        if DUMP != 0 && at & 1048575 == 0 {
+            let _ = madvise(at, 1048576, DUMP);
+        }
+        return true;
     }
 
     // A stack of the strategy's is ready as it is.
@@ -2598,7 +2646,7 @@ comptime if target::os() != "windows" {
     // A stack of `n` bytes with its guard at the low end, or 0.
     #[no_alloc]
     fn stack_new(int n) -> int {
-        let at = region_new(n);
+        let at = map_new(n);
         if at != 0 && c_int(mprotect(at, GEN_GUARD, 0)) != 0 {
             let _ = munmap(at, n);
             return 0;
@@ -2753,8 +2801,13 @@ const TYPE_IDENTITY = 4294967296;
 // Its objects can close a reference cycle.
 const TYPE_CYCLIC = 8589934592;
 
-// `common::CYCLIC_TYPE_FLAG` and `IDENTITY_TYPE_FLAG`, on a registered
-// type id.
+// Its `drop` keeps nothing of the object: it may run at a scope's end.
+const TYPE_EARLY = 17179869184;
+
+// `common::EARLY_DROP_FLAG`, `CYCLIC_TYPE_FLAG` and `IDENTITY_TYPE_FLAG`,
+// on a registered type id.
+const EARLY_DROP_FLAG = 32768;
+
 const CYCLIC_TYPE_FLAG = 65536;
 
 const IDENTITY_TYPE_FLAG = 131072;
@@ -2886,6 +2939,9 @@ const RT_CLOSEABLE = 2936;
 // of it (`shutdown`).
 const CHUNK_MIXED = 16777216;
 
+// The chunk is of the heap of a job that runs (`RT_JOB_HEAP`).
+const CHUNK_JOB = 33554432;
+
 // The header flag of an object a `gc::Weak` handle names.
 const FLAG_WEAK_TARGET = 32;
 
@@ -2966,6 +3022,23 @@ const DEEP_STACK_BYTES = 268435456;
 
 // The state's size, and the sites its trace keeps.
 const RT_BYTES = 3472;
+
+// The heap of the job this thread runs (`JH_*`), once it had one.
+const RT_JOB_HEAP = 3464;
+
+// A job's heap: its own cursors, the thread's own ones while it is on, the
+// list of its chunks, whether it is on and whether its chunks must stay.
+const JH_CURSORS = 0;
+
+const JH_THREADS = 4096;
+
+const JH_CHUNKS = 4104;
+
+const JH_ON = 4128;
+
+const JH_STAYS = 4136;
+
+const JH_BYTES = 4144;
 
 // The stack limit the running stack would have were nothing stopped
 // (`limit_set`; 0: no call runs here), whether a `signal` stop took the
@@ -3169,7 +3242,10 @@ const TRACE_SITES = 256;
 // panic's report holds. In a job (`J_*`): whether it was stopped.
 const P_PANICKED = 240;
 
-const P_REPORT = 320;
+const P_REPORT = 896;
+
+// The first chunk jobs that ended gave back (0: none; in the pool).
+const P_CHUNKS = 360;
 
 const J_CANCEL = 240;
 
@@ -3728,7 +3804,9 @@ fn init(int ctx, int argc, int argv) -> int {
     let h = load64(wrapping_add(ctx, LAYOUT_CTX_HEAP));
     store64(wrapping_add(h, LAYOUT_HEAP_SLAB_LO), lo);
     store64(wrapping_add(h, LAYOUT_HEAP_SLAB_HI), wrapping_add(lo, REGION));
-    store8(wrapping_add(h, LAYOUT_HEAP_FREE_GATE), 1);
+    if !KEEPS_ALL {
+        store8(wrapping_add(h, LAYOUT_HEAP_FREE_GATE), 1);
+    }
     let spent = calloc(64, LAYOUT_BUMP_BYTES);
     if spent == 0 {
         return 0;
@@ -3901,6 +3979,84 @@ fn gc_spend(int ctx, int n) -> int {
     return 0;
 }
 
+// The heap of the job this thread runs while objects are made in it, or 0.
+#[no_alloc]
+fn job_heap(int rt) -> int {
+    let h = load64(wrapping_add(rt, RT_JOB_HEAP));
+    if h != 0 && load64(wrapping_add(h, JH_ON)) == 0 {
+        return 0;
+    }
+    return h;
+}
+
+// What this thread makes from here on outlives the job it runs: the heap to
+// go back to (`job_heap_in`), or 0.
+#[no_alloc]
+fn job_heap_out(int ctx) -> int {
+    let h = 0;
+    if JOB_HEAPS {
+        h = job_heap(state(ctx));
+        if h != 0 {
+            store64(wrapping_add(h, JH_ON), 0);
+            store64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_BUMPS), load64(wrapping_add(h, JH_THREADS)));
+        }
+    }
+    return h;
+}
+
+#[no_alloc]
+fn job_heap_in(int ctx, int h) -> int {
+    if h != 0 {
+        store64(wrapping_add(h, JH_ON), 1);
+        store64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_BUMPS), wrapping_add(h, JH_CURSORS));
+    }
+    return 0;
+}
+
+// Whether object `o` goes when the job this thread runs ends.
+#[no_alloc]
+fn jobs_own(int ctx, int o) -> bool {
+    return JOB_HEAPS && chunk_entry(state(ctx), o) & CHUNK_JOB != 0;
+}
+
+// The next chunk of the pool `p`'s list of those jobs gave back: its table
+// entry holds the one after it, above the size (0) of what is in it.
+#[no_alloc]
+fn chunk_take(int rt, int p) -> int {
+    let first = wrapping_add(p, P_CHUNKS);
+    if load64(first) == 0 {
+        return 0;
+    }
+    let _ = pool_spin(p, 1);
+    let chunk = load64(first);
+    if chunk != 0 {
+        let next = chunk_entry(rt, chunk) >> 32;
+        if next != 0 {
+            next = wrapping_add(load64(wrapping_add(rt, RT_LO)), wrapping_sub(next, 1) << 16);
+        }
+        store64(first, next);
+    }
+    let _ = pool_spin(p, 0);
+    return chunk;
+}
+
+// Job chunk `chunk`, whose slots are zero again, is free for another job.
+#[no_alloc]
+fn chunk_give(int rt, int p, int chunk) -> int {
+    let lo = load64(wrapping_add(rt, RT_LO));
+    let first = wrapping_add(p, P_CHUNKS);
+    let _ = pool_spin(p, 1);
+    let next = load64(first);
+    if next != 0 {
+        next = wrapping_add(wrapping_sub(next, lo) >> 16, 1);
+    }
+    let index = wrapping_sub(chunk, lo) >> 16;
+    store64(wrapping_add(load64(wrapping_add(rt, RT_SIDE)), wrapping_mul(index, 8)), next << 32);
+    store64(first, chunk);
+    let _ = pool_spin(p, 0);
+    return 0;
+}
+
 // A slot of size class `class`: the class's cursor, then its freed slots,
 // then a new chunk of the region. Its bytes are whatever they were.
 #[no_alloc]
@@ -3945,7 +4101,11 @@ fn slot(int ctx, int class) -> int {
     // Slots other threads freed, once there are any.
     let from = home(rt);
     let p = load64(wrapping_add(from, RT_POOL));
-    if p != 0 && (!HOOK_TAKE || free == 0) {
+    let job = 0;
+    if JOB_HEAPS {
+        job = job_heap(rt);
+    }
+    if p != 0 && job == 0 && (!HOOK_TAKE || free == 0) {
         free = slots_take(p, class);
         if free != 0 && HOOK_TAKE {
             store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), free);
@@ -3961,10 +4121,16 @@ fn slot(int ctx, int class) -> int {
             return free;
         }
     }
-    let chunk = fetch_add64(wrapping_add(from, RT_NEXT), CHUNK);
-    if wrapping_add(chunk, CHUNK) > load64(wrapping_add(rt, RT_HI)) || !region_use(chunk, CHUNK) {
-        out_of_memory();
-        return 0;
+    let chunk = 0;
+    if JOB_HEAPS && p != 0 {
+        chunk = chunk_take(rt, p);
+    }
+    if chunk == 0 {
+        chunk = fetch_add64(wrapping_add(from, RT_NEXT), CHUNK);
+        if wrapping_add(chunk, CHUNK) > load64(wrapping_add(rt, RT_HI)) || !region_use(chunk, CHUNK) {
+            out_of_memory();
+            return 0;
+        }
     }
     let _ = gc_spend(ctx, CHUNK);
     let m = magic(size);
@@ -3973,6 +4139,10 @@ fn slot(int ctx, int class) -> int {
     let mixed = 0;
     if load64(wrapping_add(rt, RT_HOME)) != 0 {
         mixed = CHUNK_MIXED;
+    }
+    if job != 0 {
+        mixed = mixed | CHUNK_JOB;
+        list_push(wrapping_add(job, JH_CHUNKS), chunk);
     }
     store64(
         wrapping_add(load64(wrapping_add(rt, RT_SIDE)), wrapping_mul(index, 8)),
@@ -4031,10 +4201,18 @@ fn free_slot(int ctx, int o) {
         );
     }
     let class = (entry >> 16) & 255;
-    let cursor = wrapping_add(
-        load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_BUMPS)),
-        wrapping_mul(class, LAYOUT_BUMP_BYTES),
-    );
+    let cursors = load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_BUMPS));
+    if JOB_HEAPS {
+        // The slot goes back to the heap it is of.
+        let h = load64(wrapping_add(rt, RT_JOB_HEAP));
+        if entry & CHUNK_JOB == 0 && h != 0 {
+            cursors = load64(wrapping_add(h, JH_THREADS));
+        } else if entry & CHUNK_JOB != 0 && job_heap(rt) == 0 {
+            store64(o, 0);
+            return;
+        }
+    }
+    let cursor = wrapping_add(cursors, wrapping_mul(class, LAYOUT_BUMP_BYTES));
     store64(o, 0);
     if HOOK_GIVE {
         let _ = coil_strategy_free_young(0, wrapping_add(cursor, LAYOUT_BUMP_FREE), o);
@@ -4122,6 +4300,9 @@ fn frozen(int o) -> int {
 // New object `o` has one owner, if it is counted.
 #[no_alloc]
 fn owned_once(int o) -> int {
+    if KEEPS_ALL {
+        return 0;
+    }
     let at = wrapping_add(o, LAYOUT_HEADER_COUNT);
     if load32(at) != LAYOUT_COUNT_IMMORTAL {
         store32(at, 1);
@@ -4180,6 +4361,9 @@ fn shared_drop(int o) -> bool {
 // owner it was joins the work list.
 #[no_alloc]
 fn drop_word(int ctx, int w) {
+    if KEEPS_ALL {
+        return;
+    }
     let o = object_of(ctx, w);
     if o == 0 {
         return;
@@ -4444,6 +4628,9 @@ fn drain_work(int ctx, int base) {
 // loses one (1; 3: the strategy found it the last owner of an object).
 #[no_alloc]
 fn rc(int ctx, int word, int how) -> int {
+    if KEEPS_ALL {
+        return 0;
+    }
     let o = object_of(ctx, word);
     if o == 0 {
         return 0;
@@ -4548,7 +4735,12 @@ fn free_early(int ctx, int word, int deep) -> int {
         return 0;
     }
     let o = object_of(ctx, word);
-    if o != 0 {
+    if o == 0 {
+        return 0;
+    }
+    if KEEPS_ALL {
+        early_drops(ctx, o, deep);
+    } else {
         scope_drops(ctx, o);
     }
     return 0;
@@ -4657,7 +4849,9 @@ fn unit_enum(int ctx, int tag) -> int {
             return load64(cell);
         }
     }
+    let job = job_heap_out(ctx);
     let o = new_object(ctx, LAYOUT_ENUM_CLASS, KIND_ENUM);
+    let _ = job_heap_in(ctx, job);
     let _ = frozen(o);
     store32(wrapping_add(o, LAYOUT_ENUM_TAG_AT), tag);
     fill_store(o, 0, 0, 0, 0);
@@ -4810,6 +5004,10 @@ fn alloc(int ctx, int kind, int words, int n, int extra) -> int {
                 return was;
             }
         }
+        let job = 0;
+        if count == 0 {
+            job = job_heap_out(ctx);
+        }
         let o = new_fn(
             ctx,
             extra & 4294967295,
@@ -4820,6 +5018,7 @@ fn alloc(int ctx, int kind, int words, int n, int extra) -> int {
             count,
             wrapping_sub(count, filled),
         );
+        let _ = job_heap_in(ctx, job);
         if count == 0 {
             let _ = frozen(o);
             if cell != 0 {
@@ -6150,11 +6349,22 @@ fn shortest(int s, int mant, int minus, int plus, int exp, bool inclusive) -> in
     return k;
 }
 
+// The string of the `n` bytes at `ptr`, a block it takes.
+#[no_alloc]
+fn owned_string(int ctx, int ptr, int n) -> int {
+    let o = new_object(ctx, LAYOUT_STRING_CLASS, KIND_STRING);
+    store8(wrapping_add(o, LAYOUT_STRING_TAG_AT), LAYOUT_STRING_OWNED_TAG);
+    store64(wrapping_add(o, LAYOUT_STRING_OWNED_PTR_AT), ptr);
+    store64(wrapping_add(o, LAYOUT_STRING_OWNED_LEN_AT), n);
+    store64(wrapping_add(o, LAYOUT_STRING_OWNED_CAP_AT), n);
+    return o;
+}
+
 // A new string of the `n` bytes at `src`.
 #[no_alloc]
 fn new_string(int ctx, int src, int n) -> int {
-    let o = new_object(ctx, LAYOUT_STRING_CLASS, KIND_STRING);
     if n <= LAYOUT_STRING_INLINE_MAX {
+        let o = new_object(ctx, LAYOUT_STRING_CLASS, KIND_STRING);
         store8(wrapping_add(o, LAYOUT_STRING_TAG_AT), LAYOUT_STRING_INLINE_TAG);
         store8(wrapping_add(o, LAYOUT_STRING_INLINE_LEN_AT), n);
         memcpy(wrapping_add(o, LAYOUT_STRING_INLINE_BYTES_AT), src, n);
@@ -6166,11 +6376,68 @@ fn new_string(int ctx, int src, int n) -> int {
         out_of_memory();
     }
     memcpy(ptr, src, n);
-    store8(wrapping_add(o, LAYOUT_STRING_TAG_AT), LAYOUT_STRING_OWNED_TAG);
-    store64(wrapping_add(o, LAYOUT_STRING_OWNED_PTR_AT), ptr);
-    store64(wrapping_add(o, LAYOUT_STRING_OWNED_LEN_AT), n);
-    store64(wrapping_add(o, LAYOUT_STRING_OWNED_CAP_AT), n);
+    return owned_string(ctx, ptr, n);
+}
+
+// A buffer several strings share (`machine::memory::strbuf`): how many do,
+// how many of its bytes are taken and how many it holds, then the bytes.
+// Taken bytes are never written again.
+const SB_USED = 8;
+
+const SB_CAP = 16;
+
+const SB_MAX = 4294967295;
+
+// Text read as a whole from this length on is in such a buffer, so its
+// slices are views of it.
+const SLICEABLE = 4096;
+
+// A buffer for `cap` bytes, `used` of them taken, with one string's share.
+#[no_alloc]
+fn shared_buffer(int ctx, int cap, int used) -> int {
+    let _ = gc_spend(ctx, cap);
+    let buf = malloc(wrapping_add(cap, LAYOUT_STRING_SHARED_BYTES_AT));
+    if buf == 0 {
+        out_of_memory();
+    }
+    store64(wrapping_add(buf, LAYOUT_STRING_REFS_AT), 1);
+    store64(wrapping_add(buf, SB_USED), used);
+    store64(wrapping_add(buf, SB_CAP), cap);
+    return buf;
+}
+
+// The string of `n` bytes from `start` on in `buf`, whose share it takes.
+// It is charged with `charge` of the buffer's bytes.
+#[no_alloc]
+fn shared_string(int ctx, int buf, int start, int n, int charge) -> int {
+    let o = new_object(ctx, LAYOUT_STRING_CLASS, KIND_STRING);
+    store8(wrapping_add(o, LAYOUT_STRING_TAG_AT), LAYOUT_STRING_SHARED_TAG);
+    store64(wrapping_add(o, LAYOUT_STRING_BUF_AT), buf);
+    store64(wrapping_add(o, LAYOUT_STRING_SHARED_START_AT), start);
+    store32(wrapping_add(o, LAYOUT_STRING_SHARED_LEN_AT), n);
+    store32(wrapping_add(o, LAYOUT_STRING_ACCOUNTED_AT), charge);
     return o;
+}
+
+// A string of the `n` bytes at `src`, more than fit in the object, in a
+// buffer its slices share.
+#[no_alloc]
+fn sliceable(int ctx, int src, int n) -> int {
+    if n <= LAYOUT_STRING_INLINE_MAX || n > SB_MAX {
+        return new_string(ctx, src, n);
+    }
+    let buf = shared_buffer(ctx, n, n);
+    memcpy(wrapping_add(buf, LAYOUT_STRING_SHARED_BYTES_AT), src, n);
+    return shared_string(ctx, buf, 0, n, n);
+}
+
+// The same of text decoded from bytes: a short one's slices are copies.
+#[no_alloc]
+fn decoded(int ctx, int src, int n) -> int {
+    if n < SLICEABLE {
+        return new_string(ctx, src, n);
+    }
+    return sliceable(ctx, src, n);
 }
 
 // Append byte `b` to the text at `t` of length `n`; the new length.
@@ -6263,10 +6530,18 @@ fn fail_string(int ctx, int m) -> int {
     return bail(ctx);
 }
 
+// The last object made is the runtime's: no `#[realtime]` call counts it.
+#[no_alloc]
+fn not_counted(int ctx, int o) -> int {
+    let at = wrapping_add(state(ctx), RT_ALLOCS);
+    store64(at, wrapping_sub(load64(at), 1));
+    return o;
+}
+
 // Panic with the `n` bytes at `t`.
 #[no_alloc]
 fn fail_text(int ctx, int t, int n) -> int {
-    return fail_string(ctx, new_string(ctx, t, n));
+    return fail_string(ctx, not_counted(ctx, new_string(ctx, t, n)));
 }
 
 // Append a float decoded as `core` does (`frac`, the raw `exponent`; `bits`
@@ -6567,7 +6842,7 @@ fn from_bytes(int ctx, int how, int buf) -> int {
         if !is_utf8(p, n) {
             return host_enum(ctx, how, 1, unit_enum(ctx, 0), 1);
         }
-        return host_enum(ctx, how, 0, new_string(ctx, p, n), 1);
+        return host_enum(ctx, how, 0, decoded(ctx, p, n), 1);
     }
     if tag != LAYOUT_ARRAY_WORDS_TAG {
         return host_enum(ctx, how, 1, unit_enum(ctx, 0), 1);
@@ -6591,7 +6866,7 @@ fn from_bytes(int ctx, int how, int buf) -> int {
     }
     let r = 0;
     if ok && is_utf8(p, n) {
-        r = host_enum(ctx, how, 0, new_string(ctx, p, n), 1);
+        r = host_enum(ctx, how, 0, decoded(ctx, p, n), 1);
     } else {
         r = host_enum(ctx, how, 1, unit_enum(ctx, 0), 1);
     }
@@ -6616,6 +6891,43 @@ fn text_bytes(int s) -> int {
     return string_bytes(s);
 }
 
+// The bytes `from..to` of string `s`: a view of its buffer when it has one
+// to share, else a copy, in a buffer slices of it share in turn.
+#[no_alloc]
+fn string_part(int ctx, int s, int from, int to) -> int {
+    let n = wrapping_sub(to, from);
+    if n > LAYOUT_STRING_INLINE_MAX &&
+       load8(wrapping_add(s, LAYOUT_STRING_TAG_AT)) == LAYOUT_STRING_SHARED_TAG {
+        let buf = load64(wrapping_add(s, LAYOUT_STRING_BUF_AT));
+        let _ = fetch_add64(wrapping_add(buf, LAYOUT_STRING_REFS_AT), 1);
+        let start = load64(wrapping_add(s, LAYOUT_STRING_SHARED_START_AT));
+        return shared_string(ctx, buf, wrapping_add(start, from), n, 0);
+    }
+    return sliceable(ctx, wrapping_add(text_bytes(s), from), n);
+}
+
+// `string_keep(s)`, as a place that outlives its body takes `s` and its
+// owner: a view of a buffer more than eight times its size is copied, so
+// that it does not keep the rest of a file alive.
+#[no_alloc]
+fn string_keep(int ctx, int s) -> int {
+    if s == 0 ||
+       load8(s) != KIND_STRING ||
+       load8(wrapping_add(s, LAYOUT_STRING_TAG_AT)) != LAYOUT_STRING_SHARED_TAG ||
+       load32(wrapping_add(s, LAYOUT_STRING_ACCOUNTED_AT)) != 0 {
+        return s;
+    }
+    let n = load32(wrapping_add(s, LAYOUT_STRING_SHARED_LEN_AT));
+    let buf = load64(wrapping_add(s, LAYOUT_STRING_BUF_AT));
+    if wrapping_mul(n, 8) >= load64(wrapping_add(buf, SB_CAP)) {
+        return s;
+    }
+    let c = sliceable(ctx, string_bytes(s), n);
+    let _ = owned_once(c);
+    rc(ctx, s, 1);
+    return c;
+}
+
 // `string_slice_bytes(s, start, end) -> Result<string, StringError>`: the
 // offsets cut to the string; `NotCharBoundary` inside a character.
 #[no_alloc]
@@ -6638,13 +6950,7 @@ fn string_slice(int ctx, int how, int s, int from, int to) -> int {
        (to < n && load8(wrapping_add(p, to)) & 192 == 128) {
         return host_enum(ctx, how, 1, unit_enum(ctx, 1), 1);
     }
-    return host_enum(
-        ctx,
-        how,
-        0,
-        new_string(ctx, wrapping_add(p, from), wrapping_sub(to, from)),
-        1,
-    );
+    return host_enum(ctx, how, 0, string_part(ctx, s, from, to), 1);
 }
 
 // `string_find_from(s, what, start) -> int`: where `what` first is at or
@@ -6931,6 +7237,8 @@ fn contract_failed(int ctx, int m) -> int {
 }
 
 // `string_concat(a, b) -> string`: a new string of `a`'s bytes then `b`'s.
+// Where `a` ends its shared buffer's taken bytes and `b` fits after them it
+// goes there, so a string built piece by piece copies each piece once.
 #[no_alloc]
 fn concat(int ctx, int a, int b) -> int {
     let na = text_len(a);
@@ -6942,18 +7250,41 @@ fn concat(int ctx, int a, int b) -> int {
         memcpy(wrapping_add(t, na), text_bytes(b), nb);
         return new_string(ctx, t, n);
     }
-    let o = new_object(ctx, LAYOUT_STRING_CLASS, KIND_STRING);
-    let ptr = malloc(n);
-    if ptr == 0 {
-        out_of_memory();
+    if n <= SB_MAX &&
+       na > 0 &&
+       load8(wrapping_add(a, LAYOUT_STRING_TAG_AT)) == LAYOUT_STRING_SHARED_TAG {
+        let buf = load64(wrapping_add(a, LAYOUT_STRING_BUF_AT));
+        let start = load64(wrapping_add(a, LAYOUT_STRING_SHARED_START_AT));
+        let at = wrapping_add(start, na);
+        let end = wrapping_add(at, nb);
+        // `b` may lie in the same buffer: its bytes were taken before.
+        if end <= load64(wrapping_add(buf, SB_CAP)) &&
+           cas64(wrapping_add(buf, SB_USED), at, end) == at {
+            memcpy(
+                wrapping_add(buf, wrapping_add(LAYOUT_STRING_SHARED_BYTES_AT, at)),
+                text_bytes(b),
+                nb,
+            );
+            let _ = fetch_add64(wrapping_add(buf, LAYOUT_STRING_REFS_AT), 1);
+            return shared_string(ctx, buf, start, n, nb);
+        }
     }
-    memcpy(ptr, text_bytes(a), na);
-    memcpy(wrapping_add(ptr, na), text_bytes(b), nb);
-    store8(wrapping_add(o, LAYOUT_STRING_TAG_AT), LAYOUT_STRING_OWNED_TAG);
-    store64(wrapping_add(o, LAYOUT_STRING_OWNED_PTR_AT), ptr);
-    store64(wrapping_add(o, LAYOUT_STRING_OWNED_LEN_AT), n);
-    store64(wrapping_add(o, LAYOUT_STRING_OWNED_CAP_AT), n);
-    return o;
+    let cap = wrapping_mul(n, 2);
+    if cap > SB_MAX {
+        // Too long for a view's length and charge.
+        let ptr = malloc(n);
+        if ptr == 0 {
+            out_of_memory();
+        }
+        memcpy(ptr, text_bytes(a), na);
+        memcpy(wrapping_add(ptr, na), text_bytes(b), nb);
+        return owned_string(ctx, ptr, n);
+    }
+    let buf = shared_buffer(ctx, cap, n);
+    let to = wrapping_add(buf, LAYOUT_STRING_SHARED_BYTES_AT);
+    memcpy(to, text_bytes(a), na);
+    memcpy(wrapping_add(to, na), text_bytes(b), nb);
+    return shared_string(ctx, buf, 0, n, cap);
 }
 
 // `vec_extend_range(dst, src, from, to) -> int`: append the bytes
@@ -7839,6 +8170,9 @@ fn register_type(int ctx, int word, int pc) -> int {
     if word & CYCLIC_TYPE_FLAG != 0 {
         flags = flags | TYPE_CYCLIC;
     }
+    if word & EARLY_DROP_FLAG != 0 {
+        flags = flags | TYPE_EARLY;
+    }
     store64(
         wrapping_add(load64(wrapping_add(rt, RT_TYPES)), wrapping_mul(ty, 8)),
         (pc & 4294967295) | flags,
@@ -8087,7 +8421,7 @@ fn cow(int ctx, int word, int unique) -> int {
     }
     let count = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
     // One other threads named is written in place only by its one owner.
-    if count == 1 || (count == 0 && flags & LAYOUT_FLAG_XHEAP == 0) {
+    if !KEEPS_ALL && (count == 1 || (count == 0 && flags & LAYOUT_FLAG_XHEAP == 0)) {
         if flags & LAYOUT_FLAG_XHEAP != 0 {
             // Its last owner is this thread: it is this thread's alone
             // again, once the others' last use is seen.
@@ -8204,6 +8538,93 @@ fn scope_drops(int ctx, int o) -> int {
         }
         i = wrapping_add(i, 1);
     }
+    return 0;
+}
+
+// Marks the count of an object `early_drops` reached; an immortal one has
+// it already.
+const EARLY_REACHED = 1073741824;
+
+// Note object `o` as reached by the walk whose list is at `list`, once.
+#[no_alloc]
+fn early_reach(int list, int o) -> int {
+    let count = wrapping_add(o, LAYOUT_HEADER_COUNT);
+    let kind = load8(o);
+    if load32(count) & EARLY_REACHED != 0 ||
+       load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP != 0 ||
+       (kind != KIND_INSTANCE && kind != KIND_ENUM && kind != KIND_ARRAY) {
+        return 0;
+    }
+    store32(count, load32(count) | EARLY_REACHED);
+    list_push(list, o);
+    return 0;
+}
+
+// The `drop`s a scope's end owes as it lets go of `o`, where nothing is
+// counted: those of every object the free would give back, parents first,
+// and none at all when one of them may keep a part of what it drops.
+#[no_alloc]
+fn early_drops(int ctx, int o, int deep) -> int {
+    let list = malloc(32);
+    if list == 0 {
+        out_of_memory();
+    }
+    store64(list, 0);
+    store64(wrapping_add(list, 8), 0);
+    store64(wrapping_add(list, 16), 0);
+    let count = wrapping_add(list, 24);
+    let _ = early_reach(list, o);
+    let runs = 0;
+    let refused = false;
+    let i = 0;
+    while i < load64(wrapping_add(list, 8)) {
+        let at = load64(wrapping_add(load64(list), wrapping_mul(i, 8)));
+        i = wrapping_add(i, 1);
+        let kind = load8(at);
+        if (kind == KIND_INSTANCE || kind == KIND_ENUM) && owes_drop(ctx, at) {
+            runs = wrapping_add(runs, 1);
+            if type_word(ctx, drop_type(at)) & TYPE_EARLY == 0 {
+                refused = true;
+            }
+        }
+        if deep != 0 {
+            let words = ref_words(at, count);
+            let n = load64(count);
+            let j = 0;
+            while j < n {
+                if may_name(at, j) {
+                    let child = object_of(ctx, load64(wrapping_add(words, wrapping_mul(j, 8))));
+                    if child != 0 {
+                        let _ = early_reach(list, child);
+                    }
+                }
+                j = wrapping_add(j, 1);
+            }
+        }
+    }
+    let n = load64(wrapping_add(list, 8));
+    i = 0;
+    while i < n {
+        let reached = wrapping_add(
+            load64(wrapping_add(load64(list), wrapping_mul(i, 8))),
+            LAYOUT_HEADER_COUNT,
+        );
+        store32(reached, load32(reached) ^ EARLY_REACHED);
+        i = wrapping_add(i, 1);
+    }
+    i = 0;
+    while runs != 0 && !refused && i < n && load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == 0 {
+        let at = load64(wrapping_add(load64(list), wrapping_mul(i, 8)));
+        i = wrapping_add(i, 1);
+        let kind = load8(at);
+        if kind == KIND_INSTANCE || kind == KIND_ENUM {
+            let _ = call_drop(ctx, at);
+        }
+    }
+    if load64(list) != 0 {
+        free(load64(list));
+    }
+    free(list);
     return 0;
 }
 
@@ -8995,7 +9416,9 @@ fn empty_tuple(int ctx) -> int {
     if load64(cell) != 0 {
         return load64(cell);
     }
+    let job = job_heap_out(ctx);
     let o = new_object(ctx, LAYOUT_ENUM_CLASS, KIND_ENUM);
+    let _ = job_heap_in(ctx, job);
     let _ = frozen(o);
     store32(wrapping_add(o, LAYOUT_ENUM_TAG_AT), LAYOUT_PRODUCT_TAG);
     fill_store(o, 0, 0, 0, 0);
@@ -10773,10 +11196,8 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     if id == 67 {
         return hash_string(ctx, a0);
     }
-    // `string_keep(s)`: this runtime makes no views that pin a larger
-    // buffer, so a string is kept as it is.
     if id == 245 {
-        return a0;
+        return string_keep(ctx, a0);
     }
     if id == 215 {
         return vec_stamp(ctx, a0, a1);
@@ -11995,25 +12416,43 @@ fn cleanup_rest(int ctx, int late) -> int {
     let chunk = load64(wrapping_add(rt, RT_NEXT));
     while chunk > lo {
         chunk = wrapping_sub(chunk, CHUNK);
-        let e = chunk_entry(rt, chunk);
-        let size = e & 65535;
-        let o = chunk;
-        if size != 0 && (late != 0 || !threads || e & CHUNK_MIXED == 0) {
-            o = wrapping_add(chunk, wrapping_mul(coil_rt_udiv(CHUNK, size), size));
-        }
-        while o > chunk {
-            o = wrapping_sub(o, size);
-            let kind = load8(o);
-            let own = late != 0 ||
-                      load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP == 0;
-            if own && (kind == KIND_INSTANCE || kind == KIND_ENUM) && owes_drop(ctx, o) {
-                list_push(list, o);
-            }
-            if own && kind == KIND_CORO && closeable(o) {
-                list_push(list, o);
-            }
+        if late != 0 || !threads || chunk_entry(rt, chunk) & CHUNK_MIXED == 0 {
+            let _ = cleanup_plan(ctx, list, chunk, late);
         }
     }
+    let _ = cleanup_run(ctx, list);
+    free(load64(list));
+    free(list);
+    return 0;
+}
+
+// What chunk `chunk` holds that owes cleanup joins `list`; `late` 0 leaves
+// objects other threads may name.
+#[no_alloc]
+fn cleanup_plan(int ctx, int list, int chunk, int late) -> int {
+    let size = chunk_entry(state(ctx), chunk) & 65535;
+    let o = chunk;
+    if size != 0 {
+        o = wrapping_add(chunk, wrapping_mul(coil_rt_udiv(CHUNK, size), size));
+    }
+    while o > chunk {
+        o = wrapping_sub(o, size);
+        let kind = load8(o);
+        let own = late != 0 || load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP == 0;
+        if own && (kind == KIND_INSTANCE || kind == KIND_ENUM) && owes_drop(ctx, o) {
+            list_push(list, o);
+        }
+        if own && kind == KIND_CORO && closeable(o) {
+            list_push(list, o);
+        }
+    }
+    return 0;
+}
+
+// Clean up the objects on `list`, in its order.
+#[no_alloc]
+fn cleanup_run(int ctx, int list) -> int {
+    let rt = state(ctx);
     let n = load64(wrapping_add(list, 8));
     let i = 0;
     while i < n {
@@ -12034,8 +12473,6 @@ fn cleanup_rest(int ctx, int late) -> int {
         }
         i = wrapping_add(i, 1);
     }
-    free(load64(list));
-    free(list);
     return 0;
 }
 
@@ -12976,9 +13413,9 @@ fn task_message(int ctx, int code) -> int {
             k = text_byte(t, k, load8(text));
             text = wrapping_add(text, 1);
         }
-        return new_string(ctx, t, k);
+        return not_counted(ctx, new_string(ctx, t, k));
     }
-    return string_copy(ctx, load64(wrapping_add(rt, RT_MESSAGE)));
+    return not_counted(ctx, string_copy(ctx, load64(wrapping_add(rt, RT_MESSAGE))));
 }
 
 // Clear the context's panic: its flag, trap, message and trace.
@@ -13311,7 +13748,7 @@ fn sched_block(int ctx, int s, int kind, int arg) -> int {
 // A panic with the runtime's text `m`.
 #[no_alloc]
 fn fail_msg(int ctx, int m) -> int {
-    return fail_string(ctx, msg_string(ctx, m));
+    return fail_string(ctx, not_counted(ctx, msg_string(ctx, m)));
 }
 
 // A new scheduler, with the root task running.
@@ -13909,7 +14346,7 @@ const P_STARTED = 352;
 
 const P_SLOTS = 384;
 
-const P_BYTES = 896;
+const P_BYTES = 960;
 
 // A job: a waitable block, the next in the queue, whether it runs
 // (`JS_*`), what became of its handle (0 open, 1 joined, 2 detached), its
@@ -14529,6 +14966,10 @@ fn x_visit(int ctx, int w, int flags) -> int {
     if load32(wrapping_add(o, LAYOUT_HEADER_COUNT)) == LAYOUT_COUNT_IMMORTAL && !loose(ctx, o) {
         return 1;
     }
+    if JOB_HEAPS && jobs_own(ctx, o) && job_heap(state(ctx)) == 0 {
+        // Lent by a job that runs: it goes when that ends.
+        return 0;
+    }
     let was = load8(wrapping_add(o, LAYOUT_HEADER_FLAGS));
     if was & LAYOUT_FLAG_XHEAP != 0 {
         return 1;
@@ -14651,7 +15092,8 @@ fn x_failed(int ctx) -> bool {
 // other threads name already are taken by pointer. `mode` 1: one of the
 // spawner's statics, whose streams the copy opens again (a standard one)
 // or leaves unusable. `mode` 2: a `thread::Shared`'s value, all of it
-// copied and never freed.
+// copied and never freed. What goes with this thread's job is copied,
+// whatever it is.
 #[no_alloc]
 fn x_copy(int ctx, int w, int mode, int depth) -> int {
     let o = object_of(ctx, w);
@@ -14679,19 +15121,47 @@ fn x_copy(int ctx, int w, int mode, int depth) -> int {
        k == KIND_THREAD {
         return x_fail(ctx);
     }
-    if load32(wrapping_add(o, LAYOUT_HEADER_COUNT)) == LAYOUT_COUNT_IMMORTAL && !loose(ctx, o) {
+    let goes = jobs_own(ctx, o);
+    if load32(wrapping_add(o, LAYOUT_HEADER_COUNT)) == LAYOUT_COUNT_IMMORTAL &&
+       !loose(ctx, o) &&
+       !goes {
         return w;
     }
-    if x_handle(k) ||
-       k == KIND_LIBRARY ||
-       (mode != 2 && (k == KIND_STRING || load8(flags) & LAYOUT_FLAG_XHEAP != 0)) {
+    if goes && job_heap(state(ctx)) != 0 {
+        // A copy for the job itself (`lock_load`).
+        goes = false;
+    }
+    if goes && k == KIND_LIBRARY {
+        let h = load64(wrapping_add(state(ctx), RT_JOB_HEAP));
+        if h != 0 {
+            store64(wrapping_add(h, JH_STAYS), 1);
+        }
+        goes = false;
+    }
+    if goes && x_handle(k) {
+        let x = load64(wrapping_add(o, X_INNER));
+        let _ = fetch_add64(wrapping_add(x, X_REFS), 1);
+        let h = x_handle_of(ctx, k, x);
+        store8(wrapping_add(h, LAYOUT_HEADER_FLAGS), LAYOUT_FLAG_XHEAP);
+        let _ = owned_once(h);
+        return h;
+    }
+    if !goes &&
+       (x_handle(k) ||
+        k == KIND_LIBRARY ||
+        (mode != 2 && (k == KIND_STRING || load8(flags) & LAYOUT_FLAG_XHEAP != 0))) {
         store8(flags, load8(flags) | LAYOUT_FLAG_XHEAP);
         rc(ctx, w, 0);
         return w;
     }
     if k == KIND_STRING {
         let s = new_string(ctx, string_bytes(o), string_len(o));
-        let _ = frozen(s);
+        if mode == 2 {
+            let _ = frozen(s);
+        } else {
+            store8(wrapping_add(s, LAYOUT_HEADER_FLAGS), LAYOUT_FLAG_XHEAP);
+            let _ = owned_once(s);
+        }
         return s;
     }
     // On the path from the root already: a cycle.
@@ -14736,6 +15206,25 @@ fn x_copy(int ctx, int w, int mode, int depth) -> int {
 // (`mode` 1) is always one. `x_failed` when it can be neither.
 #[no_alloc]
 fn x_cross(int ctx, int w, int mode) -> int {
+    let job = job_heap_out(ctx);
+    if job == 0 {
+        return x_lend(ctx, w, mode);
+    }
+    // Nothing of the job's crosses itself, and nobody writes in place what
+    // may later hold something of another job's.
+    store64(wrapping_add(state(ctx), RT_XFAILED), 0);
+    let c = x_copy(ctx, w, mode, 0);
+    if mode == 0 && !x_failed(ctx) {
+        let _ = x_share(ctx, c, 1);
+    }
+    let _ = job_heap_in(ctx, job);
+    return c;
+}
+
+// `x_cross` for a job this thread waits for: it may name what goes with
+// the job this thread runs.
+#[no_alloc]
+fn x_lend(int ctx, int w, int mode) -> int {
     store64(wrapping_add(state(ctx), RT_XFAILED), 0);
     if object_of(ctx, w) == 0 {
         return w;
@@ -14862,6 +15351,10 @@ fn job_cancel(int j) -> int {
 fn jobs_abandon(int ctx) -> int {
     let out = wrapping_add(state(ctx), RT_OUT);
     let n = load64(wrapping_add(out, 8));
+    if JOB_HEAPS && n > 0 && job_heap(state(ctx)) != 0 {
+        // They may still read what this thread's job made.
+        store64(wrapping_add(job_heap(state(ctx)), JH_STAYS), 1);
+    }
     store64(wrapping_add(out, 8), 0);
     let i = 0;
     while i < n {
@@ -14925,6 +15418,98 @@ fn job_uncount(int p, int j) -> int {
     return 0;
 }
 
+// What this thread makes from here on goes when the job it runs ends.
+#[no_alloc]
+fn job_heap_new(int ctx) -> int {
+    let cell = wrapping_add(state(ctx), RT_JOB_HEAP);
+    let h = load64(cell);
+    if h == 0 {
+        h = calloc(1, JH_BYTES);
+        if h == 0 {
+            out_of_memory();
+        }
+        store64(cell, h);
+    }
+    store64(wrapping_add(h, JH_THREADS), load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_BUMPS)));
+    store64(wrapping_add(h, JH_STAYS), 0);
+    return job_heap_in(ctx, h);
+}
+
+// The job this thread ran ended: what it made owes its cleanup, then all of
+// it goes, and its chunks are the next jobs'.
+#[no_alloc]
+fn job_heap_end(int ctx) -> int {
+    let rt = state(ctx);
+    let h = job_heap(rt);
+    if h == 0 {
+        return 0;
+    }
+    let chunks = wrapping_add(h, JH_CHUNKS);
+    if owes_cleanup(ctx) {
+        let list = calloc(1, 24);
+        if list == 0 {
+            out_of_memory();
+        }
+        let i = load64(wrapping_add(chunks, 8));
+        while i > 0 {
+            i = wrapping_sub(i, 1);
+            let _ = cleanup_plan(ctx, list, wd(load64(chunks), i), 1);
+        }
+        let _ = cleanup_run(ctx, list);
+        free(load64(list));
+        free(list);
+        let _ = jobs_abandon(ctx);
+        let _ = x_settle(ctx);
+    }
+    let _ = job_heap_out(ctx);
+    let stays = load64(wrapping_add(h, JH_STAYS)) != 0;
+    let p = load64(wrapping_add(home(rt), RT_POOL));
+    let i = load64(wrapping_add(chunks, 8));
+    store64(wrapping_add(chunks, 8), 0);
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        let chunk = wd(load64(chunks), i);
+        let e = chunk_entry(rt, chunk);
+        if stays {
+            let index = wrapping_sub(chunk, load64(wrapping_add(rt, RT_LO))) >> 16;
+            store64(
+                wrapping_add(load64(wrapping_add(rt, RT_SIDE)), wrapping_mul(index, 8)),
+                e & (-1 ^ CHUNK_JOB),
+            );
+        } else {
+            let size = e & 65535;
+            let end = wrapping_add(chunk, wrapping_mul(coil_rt_udiv(CHUNK, size), size));
+            // The last chunk of its class is used up to the cursor.
+            let next = load64(
+                wrapping_add(
+                    wrapping_add(h, wrapping_mul((e >> 16) & 255, LAYOUT_BUMP_BYTES)),
+                    LAYOUT_BUMP_NEXT,
+                ),
+            );
+            if next >= chunk && next < end {
+                end = next;
+            }
+            let o = chunk;
+            while o < end {
+                let k = load8(o);
+                if k == KIND_WEAK {
+                    weak_gone(ctx, o);
+                } else if k >= KIND_THREAD && k <= KIND_RWLOCK {
+                    // A block of its own, whose last owner may be this.
+                    let _ = coil_rt_call2(load64(wrapping_add(home(rt), RT_THREAD_FREE)), ctx, o);
+                } else if k != 0 {
+                    let _ = obj_gone(o);
+                }
+                o = wrapping_add(o, size);
+            }
+            memset(chunk, 0, wrapping_sub(end, chunk));
+            let _ = chunk_give(rt, p, chunk);
+        }
+    }
+    memset(h, 0, wrapping_mul(64, LAYOUT_BUMP_BYTES));
+    return 0;
+}
+
 // Run job `j` on this worker.
 #[no_alloc]
 fn job_run(int ctx, int j) -> int {
@@ -14959,6 +15544,9 @@ fn job_run(int ctx, int j) -> int {
     if nstatics > 0 {
         memcpy(statics, load64(wrapping_add(j, J_STATICS)), wrapping_mul(nstatics, 8));
     }
+    if JOB_HEAPS && spec == 0 {
+        let _ = job_heap_new(ctx);
+    }
     let words = load64(wrapping_add(j, J_WORDS));
     let n = load64(wrapping_add(j, J_COUNT));
     // A callee writes its parameters in place: its callers make them
@@ -14987,8 +15575,10 @@ fn job_run(int ctx, int j) -> int {
         end = JE_PANICKED;
         r = 0;
         if spec == 0 {
+            let job = job_heap_out(ctx);
             message = task_message(ctx, load64(wrapping_add(ctx, LAYOUT_CTX_TRAP)));
             rc(ctx, message, 0);
+            let _ = job_heap_in(ctx, job);
             let _ = finish(ctx, load64(wrapping_add(rt, RT_REPORT)));
         } else {
             store64(wrapping_add(rt, RT_JOB), 0);
@@ -14999,7 +15589,10 @@ fn job_run(int ctx, int j) -> int {
     }
     store64(wrapping_add(rt, RT_JOB), 0);
     let _ = jobs_abandon(ctx);
-    if end == JE_OK && spec == 0 && object_of(ctx, r) != 0 && x_share(ctx, r, 0) == 0 {
+    if end == JE_OK &&
+       spec == 0 &&
+       object_of(ctx, r) != 0 &&
+       (job_heap(rt) != 0 || x_share(ctx, r, 0) == 0) {
         // What it holds may be this thread's: the joiner gets a copy.
         let c = x_cross(ctx, r, 0);
         rc(ctx, r, 1);
@@ -15015,6 +15608,9 @@ fn job_run(int ctx, int j) -> int {
     }
     let _ = job_release(ctx, j);
     let _ = x_settle(ctx);
+    if JOB_HEAPS {
+        let _ = job_heap_end(ctx);
+    }
     store64(wrapping_add(rt, RT_REAL), 0);
     store64(wrapping_add(rt, RT_HELD), 0);
     let _ = slots_give(ctx, load64(wrapping_add(from, RT_POOL)));
@@ -15151,7 +15747,12 @@ fn thread_spawn(int ctx, int how, int args, int n, int spec) -> int {
     let i = 0;
     let ok = true;
     while ok && i < n {
-        let w = x_cross(ctx, load64(wrapping_add(args, wrapping_mul(i, 8))), 0);
+        let w = load64(wrapping_add(args, wrapping_mul(i, 8)));
+        if spec != 0 {
+            w = x_lend(ctx, w, 0);
+        } else {
+            w = x_cross(ctx, w, 0);
+        }
         if x_failed(ctx) {
             ok = false;
         } else {
@@ -15178,9 +15779,11 @@ fn thread_spawn(int ctx, int how, int args, int n, int spec) -> int {
             let w = load64(wrapping_add(from, wrapping_mul(i, 8)));
             let c = 0;
             if spec != 0 {
-                c = x_cross(ctx, w, 0);
-            }
-            if spec == 0 || x_failed(ctx) {
+                c = x_lend(ctx, w, 0);
+                if x_failed(ctx) {
+                    c = x_lend(ctx, w, 1);
+                }
+            } else {
                 c = x_cross(ctx, w, 1);
             }
             // One that cannot cross (a cycle) is left out.
@@ -16979,9 +17582,19 @@ fn heap_bytes(int ctx) -> int {
             }
             if kind == KIND_ARRAY {
                 total = wrapping_add(total, load64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT)));
-            } else if kind == KIND_STRING &&
-                      load8(wrapping_add(o, LAYOUT_STRING_TAG_AT)) == LAYOUT_STRING_OWNED_TAG {
-                total = wrapping_add(total, load64(wrapping_add(o, LAYOUT_STRING_OWNED_CAP_AT)));
+            } else if kind == KIND_STRING {
+                let tag = load8(wrapping_add(o, LAYOUT_STRING_TAG_AT));
+                if tag == LAYOUT_STRING_OWNED_TAG {
+                    total = wrapping_add(
+                        total,
+                        load64(wrapping_add(o, LAYOUT_STRING_OWNED_CAP_AT)),
+                    );
+                } else if tag == LAYOUT_STRING_SHARED_TAG {
+                    total = wrapping_add(
+                        total,
+                        load32(wrapping_add(o, LAYOUT_STRING_ACCOUNTED_AT)),
+                    );
+                }
             }
         }
     }
@@ -17735,6 +18348,10 @@ fn cycles_resume(int ctx) -> int {
 // `ask` 1: `gc::collect()`, which gives threads that end a moment to.
 #[no_alloc]
 fn cycles(int ctx, int ask) -> int {
+    if NO_COLLECT {
+        store64(wrapping_add(state(ctx), RT_GC_ROOM), 1 << 62);
+        return 0;
+    }
     let rt = state(ctx);
     let _ = fetch_add64(wrapping_add(home(rt), RT_COLLECTIONS), 1);
     let room = wrapping_add(rt, RT_GC_ROOM);
@@ -18631,7 +19248,10 @@ fn st_service(int id, int a0, int a1, int a2) -> int {
 fn os_call(int id, int a0, int a1, int a2) -> int {
     // `mem::os`: `map(len)`, `unmap(at, len)`, `release(at, len)`,
     // `protect(at, len, access)`, `page_size()`.
-    let page = sysconf(SC_PAGE);
+    let page = 0;
+    if id >= 293 && id <= 295 {
+        page = sysconf(SC_PAGE);
+    }
     if id == 291 {
         if a0 <= 0 {
             return 0;
@@ -24712,6 +25332,11 @@ fn ctx_free(int c) -> int {
     free(load64(wrapping_add(rt, RT_REPORTED)));
     free(load64(wrapping_add(rt, RT_REGION)));
     free(load64(wrapping_add(rt, RT_PLAIN)));
+    if JOB_HEAPS && load64(wrapping_add(rt, RT_JOB_HEAP)) != 0 {
+        let h = load64(wrapping_add(rt, RT_JOB_HEAP));
+        free(load64(wrapping_add(h, JH_CHUNKS)));
+        free(h);
+    }
     free(load64(wrapping_add(rt, RT_LANES)));
     free(load64(wrapping_add(rt, RT_NUMS)));
     let pad = load64(wrapping_add(rt, RT_PADS));

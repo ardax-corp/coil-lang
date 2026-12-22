@@ -303,15 +303,27 @@ pub const RT_HOOKS: [(&str, &str); 10] = [
 ];
 
 std::thread_local! {
-    /// [`rt_source`] with hooks on ([`set_rt_hooks`]).
+    /// [`rt_source`] with the program's constants set ([`set_rt_strategy`]).
     static RT_HOOKED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
-/// The runtime this thread compiles next calls the strategy's `hooks`
-/// (their qualified names, [`RT_HOOKS`]).
-pub fn set_rt_hooks(hooks: &[&str]) {
+/// The runtime this thread compiles next is for a program under `memory`
+/// and calls its strategy's `hooks` (their qualified names, [`RT_HOOKS`]).
+pub fn set_rt_strategy(memory: common::MemoryStrategy, hooks: &[&str]) {
+    let policy = crate::bootstrap_memory_capabilities(memory);
     let mut on: Vec<&str> = RT_HOOKS.iter().filter(|(name, _)| hooks.iter().any(|h| h.rsplit("::").next() == Some(name))).map(|(_, flag)| *flag).collect();
     on.dedup();
+    if !policy.counts {
+        on.push("KEEPS_ALL");
+    }
+    if !policy.collects {
+        on.push("NO_COLLECT");
+    }
+    // What such a strategy keeps goes with the job that made it. A strategy
+    // that hands out the slots itself knows no job.
+    if !policy.counts_all && !policy.traces && !on.iter().any(|flag| matches!(*flag, "HOOK_ALLOC" | "HOOK_TAKE" | "HOOK_GIVE")) {
+        on.push("JOB_HEAPS");
+    }
     RT_HOOKED.set(None);
     if on.is_empty() {
         return;

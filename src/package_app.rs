@@ -299,7 +299,7 @@ fn coil_runtime_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
     }
     let mut all = bodies.to_vec();
     // Past the program's labels, and its start's id ([`start_id`]).
-    all.extend(coil_runtime::bodies(link.target, start_id(bodies) + 1, hooks)?);
+    all.extend(coil_runtime::bodies(link.target, start_id(bodies) + 1, pipeline.memory(), hooks)?);
     let bodies = &all[..];
     let object = aot_object(pipeline, bodies, link, package, program)?;
     if let Some(gaps) = coil_runtime_gaps(bodies, &object) {
