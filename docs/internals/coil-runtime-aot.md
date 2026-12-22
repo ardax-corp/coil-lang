@@ -127,6 +127,14 @@ jobs of a `task::scope` or of auto-par, whose caller waits, lend their values
 by pointer (`x_lend`). A strategy with slot hooks of its own has one heap for
 all threads.
 
+A few operations take the ordinary runtime's shortcuts. `RcReuse` leaves a
+last owner's slot for the allocation that follows (`take`). `vec_fill` and
+`vec_extend_range` copy in one step, and equal words next to each other gain
+or lose their owners at once (`own_words`, `drop_elements`). A `Vec<float32>`
+packs its elements (`pack_singles`). Native code frees an instance in place
+when the object's class tables (`coil_rt_classes`, `class_plans`) know its
+fields; registering a class's `drop` takes it out of them (`class_by_call`).
+
 A signal's C handler (`sig_note`) only writes its number to a pipe; a
 thread of the runtime reads it and runs the program's handlers. When one
 asks for a stop, that thread sets every context's stack limit to -1, so
