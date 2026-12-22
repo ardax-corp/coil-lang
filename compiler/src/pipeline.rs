@@ -177,6 +177,8 @@ pub struct Pipeline {
     /// Qualified strategy type, independent of the runtime policy it uses.
     registered_strategy: Option<(String, String)>,
     allocator_hooks: crate::strategy::Overrides,
+    /// The runtime's hooks the program's strategy replaced.
+    strategy_overrides: Vec<&'static str>,
     memory_options: common::MemoryOptions,
     /// `--memory` as given ([`Self::set_memory`]): `#[memory(...)]` on the
     /// entry module's `fn main` may name the same strategy, no other.
@@ -687,6 +689,7 @@ impl Pipeline {
             memory: common::MemoryStrategy::Counting,
             registered_strategy: None,
             allocator_hooks: Vec::new(),
+            strategy_overrides: Vec::new(),
             memory_options: Default::default(),
             memory_flag: None,
             extra_dload_grants: Vec::new(),
@@ -2240,6 +2243,7 @@ impl Pipeline {
         // Link every module's bodies once: tree-shake and resolve labels.
         self.step(CompileStep::Link);
         let hooks = std::mem::take(&mut self.allocator_hooks);
+        self.strategy_overrides = hooks.iter().map(|(name, _)| *name).collect();
         if let Err(text) = self.compiler_lazy_mut().install_allocator_hooks(&hooks) {
             self.emit_spanless_error(ErrorCode::MemoryStrategy, text);
             return Err(CompileFail);
@@ -2409,6 +2413,13 @@ impl Pipeline {
     /// The selected user strategy's qualified type and registration key.
     pub fn registered_strategy(&self) -> Option<&(String, String)> {
         self.registered_strategy.as_ref()
+    }
+
+    /// The hooks the program's strategy replaced, for a message (`None`:
+    /// none).
+    pub fn strategy_overrides(&self) -> Option<String> {
+        let names: Vec<String> = self.strategy_overrides.iter().map(|n| format!("`{n}`")).collect();
+        (!names.is_empty()).then(|| names.join(", "))
     }
 
     pub fn memory_options(&self) -> common::MemoryOptions {

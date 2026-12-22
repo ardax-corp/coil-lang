@@ -43,8 +43,11 @@ def run(cmd, timeout, cwd=None):
 
 def compare(coil, file, extra, timeout):
     """`(verdict, detail)` of one program."""
-    head = re.search(r"^// @flags(.*)$", file.read_text(), re.M)
+    text = file.read_text()
+    head = re.search(r"^// @flags(.*)$", text, re.M)
     flags = head[1].split() if head else []
+    if memory := re.search(r"^// @memory (\S+)", text, re.M):
+        flags += ["--memory", memory[1]]
     with tempfile.TemporaryDirectory(prefix="coil-parity-") as tmp:
         base = [coil, "package", str(file), "--include-tests", "--contracts", "all", *flags, *extra]
         apps = []

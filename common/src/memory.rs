@@ -632,6 +632,7 @@ pub const RUNTIME_ENTRIES: &[(&str, &str)] = &[
     ("coil_native_yield", "coil_rt::gen_yield"),
     ("coil_native_print", "coil_rt::print_str"),
     ("coil_native_eq", "coil_rt::eq"),
+    ("coil_native_claim", "coil_rt::claim"),
 ];
 
 /// The entry of the runtime written in Coil that runs the thread natives:
@@ -652,7 +653,7 @@ pub const RUNTIME_HOST_FAMILIES: &[(&str, &str, &[&str])] = &[
         "vec_drain", "vec_rotate_in", "vec_stamp", "clock_wall_nanos", "clock_mono_nanos", "stream_fd",
         "string_byte_at", "string_slice_bytes", "string_find_from", "string_rfind", "string_match_at",
         "string_compare", "string_keep", "string_concat", "contract_fail", "black_box", "symbol_next_id",
-        "result_unit_probe", "entropy_bytes", "ffi_f32_bits", "ffi_f32_from_bits", "ffi_take_c_string",
+        "result_unit_probe", "io_capture_begin", "io_capture_end", "entropy_bytes", "ffi_f32_bits", "ffi_f32_from_bits", "ffi_take_c_string",
        
         "startup_restore", "io_wait_fd", "io_wait_handle",
     ]),
@@ -676,6 +677,17 @@ pub const RUNTIME_HOST_FAMILIES: &[(&str, &str, &[&str])] = &[
     ("coil_native_host_packed", "coil_rt::host_packed", &[
         "packed_dot", "packed_matmul", "packed_matrix_zip", "packed_matrix_neg", "packed_vec_arith",
     ]),
+    ("coil_native_host_gc", "coil_rt::host_gc", &[
+        "gc_root", "gc_unroot", "gc_get", "gc_weak", "gc_upgrade", "gc_heap_bytes", "gc_region_enter",
+        "gc_region_exit", "gc_set_auto_collect",
+    ]),
+    ("coil_native_host_mem", "coil_rt::host_mem", &[
+        "mem_copy", "mem_heap", "mem_shares", "mem_count_shared", "mem_release_last", "mem_counters",
+        "mem_bumps", "mem_layout", "mem_region_enter", "mem_region_exit", "mem_region_refill", "mem_os_map",
+        "mem_os_unmap", "mem_os_release", "mem_os_protect", "mem_os_page_size", "mem_release_word",
+        "mem_release_tree", "mem_host_available", "mem_host_alloc", "mem_host_resize", "mem_host_free",
+    ]),
+    ("coil_native_host_realtime", "coil_rt::host_realtime", &["realtime_enter", "realtime_exit"]),
     ("coil_native_host_key_index", "coil_rt::host_key_index", &[
         "key_index_table", "key_index_probe", "key_index_insert", "key_index_remove", "key_index_compact",
         "key_index_retain", "key_index_clear", "key_index_find", "key_index_eq_mode",
@@ -717,6 +729,7 @@ owns it over a channel";
 /// message, each a constant `MSG_<name>` of the embedded `coil_rt` module
 /// (its index here). The executable carries them as C strings.
 pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
+    ("HEAP_CAP", "heap limit exceeded: live objects outgrew the memory cap"),
     ("INSERT_AT", "Vec::insert: index "),
     ("OUT_OF_BOUNDS", " out of bounds (len "),
     ("CALLED_FROM", ", called from "),
@@ -753,20 +766,36 @@ pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
     ("WRITE_FROM", "write_from: "),
     ("STREAM_FD", "stream_fd: "),
     ("UNSENT", UNSENT_STREAM_PANIC),
+    // What a `#[realtime]` call did (`machine::realtime`).
+    ("RT_FN", "coil: realtime fn `"),
+    ("RT_MADE", "allocated "),
+    ("RT_FREED", "freed "),
+    ("RT_GREW", "grew array storage "),
+    ("RT_DID", "made "),
+    ("RT_OBJECT", " object"),
+    ("RT_TIME", " time"),
+    ("RT_CALL", " host call"),
+    ("RT_FIRST", " that may block or do IO (first: `"),
+    ("RT_ONCE", " in one call (reported once)\n"),
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated
 /// `main` calls (by entry) on the runtime written in Coil: the panic
 /// report, the heap's setup, the panic's cleanup, the body a task's stack
-/// starts in (whose address the runtime's state keeps) and the `drop`s
-/// owed at the program's end.
-pub const RUNTIME_BODIES: [&str; 5] = ["coil_rt::report", "coil_rt::init", "coil_rt::finish", "coil_rt::task_main", "coil_rt::shutdown"];
+/// starts in (whose address the runtime's state keeps), the `drop`s owed at
+/// the program's end and the cycle collector (its address too, in a program
+/// whose types can close a cycle).
+pub const RUNTIME_BODIES: [&str; 6] = ["coil_rt::report", "coil_rt::init", "coil_rt::finish", "coil_rt::task_main", "coil_rt::shutdown", "coil_rt::cycles"];
 
 /// Bodies a program that calls [`RUNTIME_THREAD_ENTRY`] also carries: a
 /// worker thread's, the one that frees a thread's, channel's or lock's
 /// handle (the runtime's state keeps both addresses) and the wait for the
 /// threads left at the program's end.
 pub const RUNTIME_THREAD_BODIES: [&str; 3] = ["coil_rt::thread_main", "coil_rt::thread_free", "coil_rt::thread_exit"];
+
+/// Bodies whose address another body takes (`coil_rt_code_<name>`): signal
+/// handlers, `atexit` hooks and the bodies of threads of the runtime's own.
+pub const RUNTIME_CODE_BODIES: &[&str] = &[];
 
 /// Whether `name` is a body of the embedded `coil_rt` module: native code
 /// compiles each as a plain C function of its own (an entry's under the

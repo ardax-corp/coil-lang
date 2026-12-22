@@ -68,21 +68,26 @@ fn blocking(effects: EffectFlags) -> bool {
     .any(|&b| effects.contains(b))
 }
 
-/// A host call `id` made while this thread's heap watches: note it when it
-/// may block. `thread::Atomic` / `SharedBuffer` cells are fine (one atomic
-/// load or store); other thread natives (spawn, join, channels, locks) wait.
-pub fn note_host(id: usize) {
-    let Some(native) = common::HOST_NATIVES.get(id) else { return };
+/// The name of host native `id` when it may block. `thread::Atomic` /
+/// `SharedBuffer` cells are fine (one atomic load or store); other thread
+/// natives (spawn, join, channels, locks) wait.
+pub fn blocking_native(id: usize) -> Option<&'static str> {
+    let native = common::HOST_NATIVES.get(id)?;
     let cells = usize::from(common::THREAD_ATOMIC_NEW_ID)..=usize::from(common::THREAD_BUFFER_COPY_FROM_ID);
     let thread = native.effects.contains(EffectFlags::THREAD) && !cells.contains(&id);
     let sleep = id == usize::from(common::CLOCK_SLEEP_MS_ID);
-    if !(thread || sleep || blocking(native.effects)) || id == usize::from(common::REALTIME_EXIT_ID) {
-        return;
-    }
+    let blocks = thread || sleep || blocking(native.effects);
+    (blocks && id != usize::from(common::REALTIME_EXIT_ID)).then_some(native.name)
+}
+
+/// A host call `id` made while this thread's heap watches: note it when it
+/// may block.
+pub fn note_host(id: usize) {
+    let Some(name) = blocking_native(id) else { return };
     FRAMES.with(|f| {
         if let Some(top) = f.borrow_mut().last_mut() {
             top.blocks = top.blocks.saturating_add(1);
-            top.blocked.get_or_insert(native.name);
+            top.blocked.get_or_insert(name);
         }
     });
 }

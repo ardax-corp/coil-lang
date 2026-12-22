@@ -138,7 +138,8 @@ strings, vectors, maps, matrix math, file I/O and the `fs` and `env`
 natives, contracts, function values of every shape, generators, tasks
 (spawn, join, cancel, timers, channels, I/O waits that park only their
 task), OS threads (spawn, join, cancel, channels, locks, atomics, shared
-buffers), auto-par, module values restored at startup and pending `defer`s
+buffers), auto-par, the cycle collector, `gc` handles, the `mem` natives,
+arena regions, `io::capture`, `#[realtime]` checks, module values restored at startup and pending `defer`s
 after a panic. `tests/coil_runtime_cli.rs` holds the regression tests. A
 program that needs a helper or host native without a Coil body fails to
 package with the list.
@@ -163,16 +164,31 @@ free list; a worker hands its lists to the pool between jobs. `main`, tasks
 and threads run on 256 MiB of reserved stack, so recursion goes as deep as
 on the ordinary runtime.
 
+The cycle collector (`cycles`) is linked when a type of the program can
+close a cycle. A thread that allocated its room asks for it at the next
+safepoint. It walks the shared heap from the objects of such types, takes
+the owners it finds off each count, and what has none left outside goes: a
+`drop` first runs with the whole set still owned, a generator suspended in
+the set is closed, and what is still garbage after that is freed. The
+settings of `#[allocator(Counting, ..)]` (`capacity`, `gc_threshold`,
+`growth_factor`, `max_depth`) are in the state block the object carries.
+Objects of a `#[memory(Arena)]` region are ordinary slots on the region's
+list, which its end frees.
+
 Not there yet:
 
-- Sockets, processes, signals, the terminal, `io::capture`, the `gc_*`
-  handles, `mem::*` natives and extern calls the backend cannot make itself
-  (variadic ones, callbacks) fail to package.
+- Sockets, processes, signals, the terminal and extern calls the backend
+  cannot make itself (variadic ones, callbacks) fail to package.
+- `--memory gc` is refused (there is no tracing collector), and so is a
+  strategy that overrides the runtime's hooks (`examples/collector`).
+- The cycle collector stops only what does not run: it waits while another
+  thread runs Coil code, and garbage that owes a `drop` stays until no job
+  is in flight.
+- Under `--memory none` and `arena` a thread's objects last until the
+  program ends, as the threads share one heap; the ordinary runtime gives a
+  job's heap back when the job ends.
 - A backtrace shows auto-par's worker frames site by site, where the
   ordinary runtime merges them.
-- **There is no cycle collector, and nothing refuses a program that can
-  make cycles**: a cycle is never freed and its `drop`s never run
-  (`tests/mem/cycle_roots.coil` shows it).
 - The AArch64 stack switch is compiled but has not been run; macOS and
   Windows are not handled.
 
@@ -190,9 +206,9 @@ Not there yet:
 ## Risks
 
 - The Rust heap does more than allocate: the cycle collector, conservative
-  roots for auto-par and finalizers. Step 2 covers counting without cycles
-  first and refuses programs whose types can form cycles until the cycle
-  collector moves (it is already partly Coil: `mem_gc`).
+  roots for auto-par and finalizers. The Coil collector takes over the
+  first and the last; conservative roots belong to the tracing strategy,
+  which is still refused.
 - Debug and backtrace output: the hosted runtime prints a backtrace on
   some panics. The new mode prints the same header line first; backtraces
   follow in step 9 or later.
