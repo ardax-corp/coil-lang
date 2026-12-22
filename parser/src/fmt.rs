@@ -3279,6 +3279,13 @@ mod tests {
         assert_eq!(format_source(src).unwrap(), src);
     }
 
+    /// An item in a `comptime if` body keeps its indent after its attributes.
+    #[test]
+    fn comptime_if_indents_items_with_attributes() {
+        let src = "comptime if target::os() == \"linux\" {\n    #[no_alloc]\n    fn f() -> int {\n        return 1;\n    }\n\n    #[derive(Show)]\n    class C {\n        pub x: int,\n    }\n}\n";
+        assert_eq!(fmt(src), src);
+    }
+
     /// `extern` blocks and structs in a `comptime if` body stay items: no
     /// `;` after the block's `}`.
     #[test]
