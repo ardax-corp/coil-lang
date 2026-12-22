@@ -46,11 +46,30 @@ different users.
 Scoped grants match module names, so spool scopes a prefixed package's
 `[comptime]` grants as `PREFIX::module=`.
 
-## Limits
+## Macro output
 
-- `coil lsp` takes the flags, but go-to-definition and hover look modules up
-  through the roots only, not the packages.
-- `coil doc` (`coil-doc`) keeps its own `--root [NAME=]DIR` and documents
-  packages under their unprefixed names.
-- Macro output is not rewritten: a package's macro that spells a module path
-  in its output gets the caller's view.
+A macro's output joins the caller's file, but its module paths are the
+provider's: `io::sync::println` in a library's macro means the stdlib's
+module even where the project imports the stdlib under a prefix. Before the
+output is spliced (`name_output_paths` in `pipeline_macros.rs`), its `use`
+items and qualified paths get the build's names as the provider's package
+sees them (`Packages::view_use`); a path the provider's view does not have is
+read in the caller's. Text the output copied from the caller (the item a
+derive or attribute macro rewrites, a function macro's arguments) is read
+the other way round, caller first. A rewritten path's text is owned by the
+file's `RenamedPaths` with no spelling to restore, so the caller's own pass
+in `resolve_reexports` leaves it as it is.
+
+## Tools
+
+- `coil lsp` (spool passes the flags): go-to-definition follows the checker;
+  module and macro hover look a `use` path up through the file's view
+  (`Pipeline::import_target`), and import rows and quick fixes spell a module
+  the way the file would import it (`Pipeline::import_spelling`), scanning
+  the package directories too (`Pipeline::module_dirs`).
+- `coil doc` documents each `--root NAME=DIR` as a library under its own,
+  unprefixed names. `--dep [FROM/]NAME:PREFIX` records that FROM (the
+  project when left out) imports NAME under PREFIX: FROM's docs link
+  `PREFIX::io::sync` into NAME and reach NAME through the prefix only, and
+  `coil doc show PREFIX::…` looks in NAME. In `coil-doc.toml` a library's
+  `prefixes` table does the same (`stdlib = "stdlib"`).
