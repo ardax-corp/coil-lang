@@ -1,4 +1,3 @@
-// @skip coil-runtime no tracing collector yet
 // The tracing collector (memory strategies, step 5a): as under the arena,
 // only resource objects are counted, so a `drop` runs when the last owner of
 // its object goes, also after the object left the scope that made it; every

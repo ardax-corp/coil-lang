@@ -317,6 +317,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         let mut module = cranelift_object::ObjectModule::new(builder);
         // A library on the runtime written in Coil: its host has the `main`.
         plan.embed = entry.coil_runtime && !entry.main;
+        plan.byte_hooks = entry.coil_runtime && entry.byte_hooks;
         if entry.coil_runtime && !entry.exports.is_empty() {
             // The runtime defines it as a body ([`define_runtime`]).
             declare_export_call(&mut module)?;
@@ -328,9 +329,6 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
                 continue;
             }
         };
-        if entry.coil_runtime && plan.born_traced {
-            return Err("--runtime coil has no tracing collector: build with `--memory rc` or `--memory arena`".to_string());
-        }
         let e = |e: cranelift_module::ModuleError| e.to_string();
         // The entry table: `machine::native::AotEntry` records.
         const ENTRY_BYTES: usize = std::mem::size_of::<machine::native::AotEntry>();
@@ -446,7 +444,11 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             matches!(inst, MirInst::HostInvoke { native_id, args, .. } if Some(native_id) == register.as_ref()
                 && args.first().and_then(|&a| const_i64(&b.mir, a)).is_none_or(|w| w & i64::from(common::CYCLIC_TYPE_FLAG) != 0))
         }));
-        let cycles = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[5]).copied().filter(|_| cyclic);
+        let cycles = match plan.born_traced {
+            true => ids.rt_ids.borrow().get(common::RUNTIME_BODIES[6]).copied(),
+            false => ids.rt_ids.borrow().get(common::RUNTIME_BODIES[5]).copied().filter(|_| cyclic),
+        };
+        let born = if plan.born_traced { 2 } else { i64::from(plan.born_count != 0) };
         // Only a program that calls a thread native carries the threads.
         let threaded = plan.rt_host_calls.borrow().keys().any(|&id| {
             common::host_native_ids().any(|(name, n)| n == usize::from(id) && matches!(common::runtime_host_entry(name), Some(common::RUNTIME_THREAD_ENTRY | common::RUNTIME_SIGNAL_ENTRY)))
@@ -489,7 +491,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         if plan.embed {
             define_embed_api(&mut module, &ids)?;
         }
-        define_entry_points(&mut module, entry, body_ids, start, CoilMain { ffi, statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), embed: plan.embed.then(|| ids.rt_ids.borrow().get(common::RUNTIME_EMBED_NEW).copied()).flatten(), init, task_main, shutdown, cycles, threads, texts, messages, blocking, strings, constants, entries: (table_id, count) })?;
+        define_entry_points(&mut module, entry, body_ids, start, CoilMain { ffi, statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), embed: plan.embed.then(|| ids.rt_ids.borrow().get(common::RUNTIME_EMBED_NEW).copied()).flatten(), init, task_main, shutdown, cycles, born, threads, texts, messages, blocking, strings, constants, entries: (table_id, count) })?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
         pad_text(&mut product.object);
@@ -574,6 +576,9 @@ pub struct AotEntryPoints {
     /// itself and calls the program's start, and no runtime table is
     /// written.
     pub coil_runtime: bool,
+    /// The strategy has byte hooks of its own: they give the runtime
+    /// written in Coil its blocks.
+    pub byte_hooks: bool,
     /// The strategy's settings, which the runtime written in Coil keeps in
     /// its state.
     pub memory_options: common::MemoryOptions,
@@ -659,8 +664,12 @@ struct CoilMain {
     blocking: Option<cranelift_module::DataId>,
     /// `coil_rt::shutdown`, the `drop`s owed at the program's end.
     shutdown: Option<FuncId>,
-    /// `coil_rt::cycles`, in a program whose types can close a cycle.
+    /// `coil_rt::cycles`, in a program whose types can close a cycle, or
+    /// `coil_rt::trace` in one that traces.
     cycles: Option<FuncId>,
+    /// How the objects native code makes are born (`RT_BORN`): 0 counted, 1
+    /// immortal ([`Plan::born_count`]), 2 also traced ([`Plan::born_traced`]).
+    born: i64,
     /// `coil_rt::thread_main`, `thread_free` and `thread_exit`, in a
     /// program that calls a thread native: the state keeps the first two
     /// (`RT_THREAD_MAIN`, `RT_THREAD_FREE`), and `main` ends with the last.
@@ -967,6 +976,7 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
         // Past what an address space holds, it is no limit.
         rt[COIL_RT_OPTIONS + 8 * i..][..8].copy_from_slice(&v.min(1 << 62).to_le_bytes());
     }
+    rt[COIL_RT_BORN..][..8].copy_from_slice(&coil.born.to_le_bytes());
     let rt_data = zeroed(module, "coil_rt_state", rt)?;
     let heap_data = zeroed(module, "coil_rt_heap", vec![0; std::mem::size_of::<machine::Heap>()])?;
     let counts_data = zeroed(module, "coil_rt_counts", vec![0; std::mem::size_of::<machine::HeapCounts>()])?;
@@ -1180,7 +1190,7 @@ const RT_CODE: &str = "coil_rt_code_";
 /// The C function it declares for the address of its one global, a zeroed
 /// block of [`RT_GLOBAL_BYTES`]: all a signal handler can reach.
 const RT_GLOBAL: &str = "coil_rt_global";
-const RT_GLOBAL_BYTES: usize = 1024;
+const RT_GLOBAL_BYTES: usize = 1088;
 
 /// The other data whose address it asks for by a C function's name: the C
 /// variable `environ`, the program's exports ([`export_name_table`]) and
@@ -1250,7 +1260,7 @@ fn rt_builtin(symbol: &str) -> bool {
 const COIL_RT_CLASSES: usize = 2304;
 const COIL_RT_MAX_CLASSES: usize = 64;
 /// The bytes of the runtime's state past its size classes (`RT_GEN` on).
-const COIL_RT_TAIL: usize = 768;
+const COIL_RT_TAIL: usize = 912;
 /// Where the runtime's state keeps `coil_rt::task_main`'s address
 /// (`RT_TASK_MAIN`).
 const COIL_RT_TASK_MAIN: i32 = 2632;
@@ -1269,6 +1279,8 @@ const COIL_RT_REAL: i32 = 3168;
 const COIL_RT_BLOCKING: i32 = 3008;
 /// Where the state keeps `coil_rt::cycles`'s address (`RT_CYCLES`).
 const COIL_RT_CYCLES: i32 = 3112;
+/// Where the state says how objects are born (`RT_BORN`).
+const COIL_RT_BORN: usize = 3312;
 /// Where the state keeps the strategy's settings (`RT_CAPACITY`,
 /// `RT_GC_LEAST`, `RT_GROWTH`, `RT_MAX_DEPTH`).
 const COIL_RT_OPTIONS: usize = 3136;
@@ -1804,7 +1816,7 @@ fn jit_once(
     };
     let mut export_ids = Vec::new();
     if !exports.is_empty() {
-        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, memory_options: Default::default(), report_debug: None, strings: Vec::new(), constants: Vec::new(), structs: Vec::new() };
+        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, byte_hooks: false, memory_options: Default::default(), report_debug: None, strings: Vec::new(), constants: Vec::new(), structs: Vec::new() };
         define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
@@ -1892,6 +1904,9 @@ struct Plan {
     /// A library on the runtime written in Coil: its host calls the
     /// embedding API ([`common::RUNTIME_EMBED_ENTRIES`]).
     embed: bool,
+    /// The runtime written in Coil takes its blocks from the strategy's byte
+    /// hooks ([`AotEntryPoints::byte_hooks`]).
+    byte_hooks: bool,
     wait_records: bool,
     active_records: bool,
     /// Indices into `bodies` that compile.
@@ -3011,7 +3026,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { embed: false, wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, region_alloc }
+    Plan { embed: false, byte_hooks: false, wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -6071,13 +6086,19 @@ fn rt_c_word(tag: u32, what: &str) -> Result<bool, String> {
 }
 
 /// The body that body `of` of the runtime written in Coil calls for the C
-/// allocator's `symbol` in a library ([`common::RUNTIME_EMBED_ALLOC`]).
-fn embed_alloc(plan: &Plan, of: &str, symbol: &str) -> Option<&'static str> {
-    let own = of.starts_with("coil_rt::clib_") || common::RUNTIME_EMBED_ALLOC.iter().any(|(_, body)| *body == of);
-    if !plan.embed || own {
-        return None;
-    }
-    common::RUNTIME_EMBED_ALLOC.iter().find(|(s, _)| *s == symbol).map(|(_, body)| *body)
+/// allocator's `symbol` in a program that traces
+/// ([`common::RUNTIME_TRACE_ALLOC`]), or in a library or one whose strategy
+/// has byte hooks ([`common::RUNTIME_EMBED_ALLOC`]).
+fn own_alloc(plan: &Plan, of: &str, symbol: &str) -> Option<&'static str> {
+    // `mem::host`'s blocks are the program's.
+    let own = ["coil_rt::clib_", "coil_rt::host_alloc_"].iter().any(|p| of.starts_with(p)) || common::RUNTIME_EMBED_ALLOC.iter().any(|(_, body)| *body == of);
+    let table = match (plan.born_traced, plan.embed || plan.byte_hooks) {
+        _ if own => return None,
+        (true, _) => common::RUNTIME_TRACE_ALLOC,
+        (false, true) => common::RUNTIME_EMBED_ALLOC,
+        (false, false) => return None,
+    };
+    table.iter().find(|(s, _)| *s == symbol).map(|(_, body)| *body)
 }
 
 /// Define the runtime written in Coil ([`Plan::rt_funcs`], `--runtime
@@ -6174,8 +6195,9 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
                         c_calls.insert(c.to_string(), (module.declare_func_in_func(callee, &mut ctx.func), true));
                     }
                 }
-                // A library's bytes come from its host, once that says so.
-                MirInst::ExternCall { sig, .. } if let Some(body) = embed_alloc(plan, &f.name, &sig.symbol) => {
+                // A library's bytes come from its host, once that says so,
+                // and the tracing collector looks at the runtime's blocks.
+                MirInst::ExternCall { sig, .. } if let Some(body) = own_alloc(plan, &f.name, &sig.symbol) => {
                     let id = ids.rt_ids.borrow().get(body).copied().ok_or_else(|| format!("the runtime written in Coil has no `{body}`"))?;
                     let word = rt_c_word(sig.ret, &sig.symbol)?;
                     c_calls.insert(sig.symbol.clone(), (module.declare_func_in_func(id, &mut ctx.func), word));
@@ -6277,17 +6299,18 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
 /// stores the result in `rec[2]`, sets `rec[3]` and goes back to the stack
 /// in `rec[0]`, as from a switch. `coil_rt_fiber_switch(slot, sp)` saves
 /// the registers, keeps the stack pointer in `*slot`, and goes on with the
-/// stack at `sp`.
+/// stack at `sp`. `coil_rt_save(at)` leaves the stack pointer and the
+/// callee-saved registers at `at`, for the tracing collector.
 fn define_fibers<M: Module>(module: &mut M) -> Result<(), String> {
     let windows = module.isa().triple().operating_system == target_lexicon::OperatingSystem::Windows;
-    let (start, switch): (&[u8], &[u8]) = match module.isa().triple().architecture {
-        target_lexicon::Architecture::X86_64 if windows => (&FIBER_START_WIN64, &FIBER_SWITCH_WIN64),
-        target_lexicon::Architecture::X86_64 => (&FIBER_START_X64, &FIBER_SWITCH_X64),
-        target_lexicon::Architecture::Aarch64(_) => (&FIBER_START_A64, &FIBER_SWITCH_A64),
+    let (start, switch, save): (&[u8], &[u8], &[u8]) = match module.isa().triple().architecture {
+        target_lexicon::Architecture::X86_64 if windows => (&FIBER_START_WIN64, &FIBER_SWITCH_WIN64, &SAVE_WIN64),
+        target_lexicon::Architecture::X86_64 => (&FIBER_START_X64, &FIBER_SWITCH_X64, &SAVE_X64),
+        target_lexicon::Architecture::Aarch64(_) => (&FIBER_START_A64, &FIBER_SWITCH_A64, &SAVE_A64),
         _ => return Ok(()),
     };
     let e = |e: cranelift_module::ModuleError| e.to_string();
-    for (name, params, bytes) in [("coil_rt_fiber_start", 5, start), ("coil_rt_fiber_switch", 2, switch)] {
+    for (name, params, bytes) in [("coil_rt_fiber_start", 5, start), ("coil_rt_fiber_switch", 2, switch), ("coil_rt_save", 1, save)] {
         let mut sig = module.make_signature();
         sig.params.extend((0..params).map(|_| AbiParam::new(types::I64)));
         let id = module.declare_function(name, Linkage::Local, &sig).map_err(e)?;
@@ -6341,6 +6364,22 @@ fn define_fibers<M: Module>(module: &mut M) -> Result<(), String> {
 //           mov x10, #1; str x10, [x9, #24]; ldr x10, [x9];
 //           mov sp, x10; restore
 //   switch: save; mov x9, sp; str x9, [x0]; mov sp, x1; restore
+// and `save`, the stack pointer first:
+//   x86-64:  mov [rdi], rsp, then rbx, rbp, r12-r15; ret
+//   Windows: mov [rcx], rsp, then rbx, rbp, r12-r15, rsi, rdi; ret
+//   AArch64: mov x9, sp; str x9, [x0]; stp x19..x30 to [x0, #8]; ret
+const SAVE_X64: [u8; 28] = [
+    0x48, 0x89, 0x27, 0x48, 0x89, 0x5f, 0x08, 0x48, 0x89, 0x6f, 0x10, 0x4c, 0x89, 0x67, 0x18, 0x4c, 0x89, 0x6f, 0x20, 0x4c,
+    0x89, 0x77, 0x28, 0x4c, 0x89, 0x7f, 0x30, 0xc3,
+];
+const SAVE_WIN64: [u8; 36] = [
+    0x48, 0x89, 0x21, 0x48, 0x89, 0x59, 0x08, 0x48, 0x89, 0x69, 0x10, 0x4c, 0x89, 0x61, 0x18, 0x4c, 0x89, 0x69, 0x20, 0x4c,
+    0x89, 0x71, 0x28, 0x4c, 0x89, 0x79, 0x30, 0x48, 0x89, 0x71, 0x38, 0x48, 0x89, 0x79, 0x40, 0xc3,
+];
+const SAVE_A64: [u8; 36] = [
+    0xe9, 0x03, 0x00, 0x91, 0x09, 0x00, 0x00, 0xf9, 0x13, 0xd0, 0x00, 0xa9, 0x15, 0xd8, 0x01, 0xa9, 0x17, 0xe0, 0x02, 0xa9,
+    0x19, 0xe8, 0x03, 0xa9, 0x1b, 0xf0, 0x04, 0xa9, 0x1d, 0xf8, 0x05, 0xa9, 0xc0, 0x03, 0x5f, 0xd6,
+];
 const FIBER_START_X64: [u8; 62] = [
     0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x89, 0x27, 0x48, 0x89, 0xf4,
     0x57, 0x48, 0x83, 0xec, 0x08, 0x31, 0xed, 0x48, 0x89, 0xcf, 0x4c, 0x89, 0xc6, 0xff, 0xd2, 0x48,

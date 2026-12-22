@@ -4,7 +4,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos", all(windows, target_env = "gnu")))]
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn run_with(name: &str, source: &str) -> Output {
     let dir = std::env::temp_dir().join(format!("coil_runtime_src_{name}_{}", std::process::id()));
@@ -49,9 +49,41 @@ fn run_flags(name: &str, file: &Path, flags: &[&str], start: impl Fn(&Path) -> C
     }
     let out = cmd.output().expect("spawn coil package");
     assert!(out.status.success(), "package {name}: {}", String::from_utf8_lossy(&out.stderr));
-    let run = start(&exe(&dir, "app")).current_dir(&dir).output().expect("run the packaged program");
+    let run = output_in_time(name, start(&exe(&dir, "app")).current_dir(&dir));
     let _ = std::fs::remove_dir_all(&dir);
     run
+}
+
+/// [`Command::output`] of a program that has to end: one that hangs fails
+/// with its name, what it printed and, on a Mac, where its threads are.
+fn output_in_time(name: &str, cmd: &mut Command) -> Output {
+    use std::io::Read;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("run the packaged program");
+    fn reader(mut from: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = from.read_to_end(&mut all);
+            all
+        })
+    }
+    let (out, err) = (reader(child.stdout.take().unwrap()), reader(child.stderr.take().unwrap()));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(240);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for the program") {
+            break status;
+        }
+        if std::time::Instant::now() > end {
+            let threads = match cfg!(target_os = "macos") {
+                true => Command::new("sample").args([&child.id().to_string(), "1", "-mayDie"]).output().map(|o| stdout(&o)).unwrap_or_default(),
+                false => String::new(),
+            };
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{name} hangs: {}{}{threads}", String::from_utf8_lossy(&out.join().unwrap()), String::from_utf8_lossy(&err.join().unwrap()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    Output { status, stdout: out.join().unwrap(), stderr: err.join().unwrap() }
 }
 
 /// MinGW has no `cc`.
@@ -156,28 +188,44 @@ fn programs_built_for_aarch64_run_the_same() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// What the runtime written in Coil does not do is refused, not ignored:
-/// the tracing collector, and a strategy's own hooks.
+/// A strategy's own hooks decide what the cycle pass keeps and where young
+/// slots come from.
+#[test]
+fn a_strategys_hooks_run() {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    for (dir, main, memory, out) in [
+        ("collector", "main", "fan_in", "2\n4\n"),
+        ("graph_collector", "main", "long_cycles", "2\ncut\n8\n10\n"),
+        ("closed_collector", "main", "root_dfs", "8\ngone\n8\n10\n"),
+        ("memory-demo", "custom", "bump", "sum 16129\nreleased slots available\nsecond list advanced cursor\n"),
+        ("memory-demo", "custom", "recycle", "sum 16129\nreleased slots available\nsecond list reused slots\n"),
+    ] {
+        let dir = examples.join(dir);
+        let flags = ["--memory", memory, "--allow-memory", "--fold-calls", "off", "--root", dir.to_str().unwrap()];
+        let run = run_flags(memory, &dir.join(format!("{main}.coil")), &flags, |app| Command::new(app));
+        assert!(run.status.success(), "{memory}: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(stdout(&run), out, "{memory}");
+    }
+}
+
+/// What the runtime written in Coil does not do is refused, not ignored: a
+/// hook that works on the tables of the ordinary runtime's slab.
 #[test]
 fn a_strategy_it_cannot_run_is_refused() {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
-    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/collector");
     let dir = std::env::temp_dir().join(format!("coil_runtime_refused_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("app.coil"), "fn main() {}\n").unwrap();
-    for (file, flags, why) in [
-        (dir.join("app.coil"), &["--memory", "gc"][..], "no tracing collector"),
-        (examples.join("main.coil"), &["--memory", "fan_in", "--allow-memory"][..], "`mem::slab::cycle_keep`"),
-    ] {
-        let mut cmd = Command::new(&bin);
-        cmd.arg("package").arg(&file).args(["--runtime", "coil"]).args(flags).arg("--root").arg(&examples).arg("-o").arg(dir.join("app"));
-        for root in compiler::Pipeline::workspace_language_extra_roots() {
-            cmd.arg("--root").arg(root);
-        }
-        let out = cmd.output().expect("spawn coil package");
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success() && err.contains(why), "{err}");
+    let custom = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/memory-demo/custom.coil")).unwrap();
+    let hook = "impl Bump {\n    #[no_alloc]\n    pub static fn next_slot(int at, int slot) -> int {\n        return 0;\n    }\n";
+    std::fs::write(dir.join("app.coil"), custom.replacen("impl Bump {\n", hook, 1)).unwrap();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("package").arg(dir.join("app.coil")).args(["--runtime", "coil", "--memory", "bump", "--allow-memory", "-o"]).arg(dir.join("app"));
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
     }
+    let out = cmd.output().expect("spawn coil package");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("`mem::slab::next_slot`"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -224,7 +272,9 @@ fn a_terminal_goes_raw_and_back() {
     let (app, stty) = out.split_once("done\n").unwrap_or_else(|| panic!("{out:?}"));
     // macOS' `script` shows the end of its own input.
     assert_eq!(app.trim_start_matches("^D\u{8}\u{8}").replace('\r', ""), "true false\nOk(()) true\nOk(()) false\nOk(())\n");
-    assert!(stty.contains(" icanon") && !stty.contains("-icanon") && !stty.contains("-echo "), "{stty}");
+    // One line of them, or one each where the terminal has no size.
+    let modes: Vec<&str> = stty.split_whitespace().collect();
+    assert!(modes.contains(&"icanon") && !modes.contains(&"-icanon") && !modes.contains(&"-echo"), "{stty}");
 }
 
 /// Module values folded at compile time come back from the constant pool.
@@ -248,8 +298,8 @@ fn a_panic_runs_the_pending_defers() {
 /// their evidence, two-word results, generators of many parameters) and of
 /// `defer`s that panic; of strings, vectors, files, the environment and
 /// contracts, whose natives have bodies of their own here; of sockets, threads,
-/// channels, locks, atomics and auto-par; of deep recursion, matrix math
-/// and what the program's end cleans up.
+/// channels, locks, atomics and auto-par; of deep recursion, matrix math,
+/// what the program's end cleans up, the arena and the tracing collector.
 #[test]
 fn language_tests_pass() {
     let tests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
@@ -282,7 +332,13 @@ fn language_tests_pass() {
         "host/tcp_helpers_on_file_error",
         "host/tcp_http_close_churn",
         "host/tty_natives",
+        "mem/arena_drops",
         "mem/cycle_roots",
+        "mem/custom_bytes",
+        "mem/own_hooks",
+        "mem/marksweep",
+        "mem/marksweep_collect",
+        "mem/marksweep_task_wait",
         "mem/no_alloc",
         "mem/raw_memory",
         "mem/region_arena",
@@ -324,7 +380,10 @@ fn language_tests_pass() {
                     if cfg!(windows) && (needs("unix") || needs("processes")) {
                         continue;
                     }
-                    let flags: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("// @flags ")).flat_map(str::split_whitespace).collect();
+                    let mut flags: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("// @flags ")).flat_map(str::split_whitespace).collect();
+                    if let Some(memory) = text.lines().find_map(|l| l.strip_prefix("// @memory ")) {
+                        flags.extend(["--memory", memory]);
+                    }
                     let run = run_flags(&name.replace('/', "_"), &file, &flags, |app| Command::new(app));
                     assert!(run.status.success(), "{name}: {}{}", stdout(&run), String::from_utf8_lossy(&run.stderr));
                 }

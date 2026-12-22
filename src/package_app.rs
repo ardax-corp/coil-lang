@@ -127,6 +127,7 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
         target_cpu: link.target_cpu.clone(),
         target: link.target.backend_triple(),
         coil_runtime: link.runtime == RuntimeKind::Coil,
+        byte_hooks: pipeline.strategy_overrides().iter().any(|h| h.ends_with("::alloc_bytes")),
         memory_options: pipeline.memory_options(),
         strings: if link.runtime == RuntimeKind::Coil { program.strings.clone() } else { Vec::new() },
         structs: if link.runtime == RuntimeKind::Coil { pipeline.archived_struct_layouts() } else { Vec::new() },
@@ -291,12 +292,14 @@ fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
 /// why the program cannot have it.
 #[cfg(not(target_family = "wasm"))]
 fn coil_runtime_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], program: &ArchivedProgram) -> Result<coil_native::AotObject, String> {
-    if let Some(hooks) = pipeline.strategy_overrides() {
-        return Err(format!("--runtime coil has its own collector and no strategy hooks: the program's strategy overrides {hooks}"));
+    let hooks = pipeline.strategy_overrides();
+    let none: Vec<String> = hooks.iter().filter(|h| !compiler::macros::RT_HOOKS.iter().any(|(name, _)| h.rsplit("::").next() == Some(name))).map(|h| format!("`{h}`")).collect();
+    if !none.is_empty() {
+        return Err(format!("--runtime coil has no use for a strategy's {}: they work on the tables of the ordinary runtime's slab", none.join(", ")));
     }
     let mut all = bodies.to_vec();
     // Past the program's labels, and its start's id ([`start_id`]).
-    all.extend(coil_runtime::bodies(link.target, start_id(bodies) + 1)?);
+    all.extend(coil_runtime::bodies(link.target, start_id(bodies) + 1, hooks)?);
     let bodies = &all[..];
     let object = aot_object(pipeline, bodies, link, package, program)?;
     if let Some(gaps) = coil_runtime_gaps(bodies, &object) {

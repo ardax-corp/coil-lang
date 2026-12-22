@@ -2398,11 +2398,9 @@ impl Pipeline {
         self.registered_strategy.as_ref()
     }
 
-    /// The hooks the program's strategy replaced, for a message (`None`:
-    /// none).
-    pub fn strategy_overrides(&self) -> Option<String> {
-        let names: Vec<String> = self.strategy_overrides.iter().map(|n| format!("`{n}`")).collect();
-        (!names.is_empty()).then(|| names.join(", "))
+    /// The hooks the program's strategy replaced.
+    pub fn strategy_overrides(&self) -> &[&'static str] {
+        &self.strategy_overrides
     }
 
     pub fn memory_options(&self) -> common::MemoryOptions {

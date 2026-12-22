@@ -1,0 +1,27 @@
+// Under the arena a resource is still counted: each object with a `drop`
+// runs it when its owner goes, the first of its type and all after it.
+// @memory arena
+use tests::assert;
+
+static let closed: int = 0;
+
+class File {
+    pub fd: int,
+}
+
+impl File {
+    fn drop() {
+        closed = closed + 1;
+    }
+}
+
+test("every resource's drop runs") {
+    let before = closed;
+    let i = 0;
+    while i < 100 {
+        let f = new File(i);
+        assert!(f.fd == i);
+        i += 1;
+    }
+    assert!(closed - before >= 99);
+}

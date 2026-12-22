@@ -19,6 +19,9 @@ Two header lines name this cell (`coil-runtime`), beside `coil test`'s own
     // @xfail coil-runtime #<issue> <why>  a known difference: it must differ,
                                            and the run fails once it does not
 
+With `--memory NAME` after the `--`, `// @skip memory-NAME` lines count too,
+and a file's own `// @memory` wins.
+
 A program with a `main` runs once with no argument, or as each of its `@run`
 lines says: the arguments, then what else that run has.
 
@@ -78,13 +81,18 @@ def header(text):
     return found
 
 
-def for_cell(values):
-    """The text after `coil-runtime` on the first line that names it."""
+def for_cell(values, cell=CELL):
+    """The text after `cell` on the first line that names it."""
     for value in values:
         name, _, why = value.partition(" ")
-        if name == CELL:
+        if name == cell:
             return why.strip()
     return None
+
+
+def strategy(extra):
+    """The memory strategy the grants after `--` ask for, or None."""
+    return extra[extra.index("--memory") + 1] if "--memory" in extra else None
 
 
 def run(cmd, timeout, env=None):
@@ -126,6 +134,9 @@ def compare(coil, file, extra, timeout, cross):
         return "skipped", f"needs {' '.join(lacks)}"
     if (why := for_cell(head.get("skip", []))) is not None:
         return ("skipped", why) if why else ("failed", f"`// @skip {CELL}` gives no reason")
+    if (memory := strategy(extra)) and "memory" not in head:
+        if (why := for_cell(head.get("skip", []), f"memory-{memory}")) is not None:
+            return "skipped", why
     known = for_cell(head.get("xfail", []))
     if known is None:
         return observe(coil, file, head, extra, timeout, cross)
@@ -144,6 +155,9 @@ def observe(coil, file, head, extra, timeout, cross):
     flags = [f for f in flags if f not in extra or f not in ("-A", "--allow-libc", "--allow-memory")]
     if memory := head.get("memory"):
         flags += ["--memory", memory[0].split()[0]]
+        if strategy(extra):
+            at = extra.index("--memory")
+            extra = extra[:at] + extra[at + 2 :]
     with tempfile.TemporaryDirectory(prefix="coil-parity-") as tmp:
         base = [coil, "package", str(file), "--include-tests", "--contracts", "all", *flags, *extra]
         apps = []
@@ -242,6 +256,9 @@ def main():
         print(f"  {n:4} programs need {name} ({alone[name]} only that)")
     bad = counts["differs"] + counts["failed"]
     if args.max_refused is not None and counts["refused"] > args.max_refused:
+        bad += 1
+    if files and not counts["same"] + counts["known"] + bad:
+        print("no program ran on both runtimes")
         bad += 1
     return 1 if bad else 0
 

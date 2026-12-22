@@ -263,6 +263,9 @@ pub const RT_MODULE: &str = "coil_rt";
 /// `MSG_<name>` written as the index of its text
 /// ([`common::RUNTIME_TEXTS`]).
 pub fn rt_source() -> &'static str {
+    if let Some(hooked) = RT_HOOKED.get() {
+        return hooked;
+    }
     static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         let mut src = with_layout(include_str!("../prelude/rt.coil"));
         let mut names: Vec<(usize, &str)> = common::RUNTIME_TEXTS.iter().map(|(n, _)| *n).enumerate().collect();
@@ -280,6 +283,47 @@ pub fn rt_source() -> &'static str {
         src
     });
     SOURCE.as_str()
+}
+
+/// The strategy hooks a program may replace on the runtime written in Coil,
+/// each with the constant of [`RT_MODULE`] that turns its call on. The
+/// other hooks work on the Rust slab's own tables, which that runtime does
+/// not have.
+pub const RT_HOOKS: [(&str, &str); 10] = [
+    ("alloc", "HOOK_ALLOC"),
+    ("take_young", "HOOK_TAKE"),
+    ("free_young", "HOOK_GIVE"),
+    ("alloc_bytes", "HOOK_BYTES"),
+    ("realloc_bytes", "HOOK_BYTES"),
+    ("free_bytes", "HOOK_BYTES"),
+    ("stack", "HOOK_STACK"),
+    ("free_stack", "HOOK_STACK"),
+    ("cycle_keep", "HOOK_KEEP"),
+    ("cycle_walk", "HOOK_WALK"),
+];
+
+std::thread_local! {
+    /// [`rt_source`] with hooks on ([`set_rt_hooks`]).
+    static RT_HOOKED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// The runtime this thread compiles next calls the strategy's `hooks`
+/// (their qualified names, [`RT_HOOKS`]).
+pub fn set_rt_hooks(hooks: &[&str]) {
+    let mut on: Vec<&str> = RT_HOOKS.iter().filter(|(name, _)| hooks.iter().any(|h| h.rsplit("::").next() == Some(name))).map(|(_, flag)| *flag).collect();
+    on.dedup();
+    RT_HOOKED.set(None);
+    if on.is_empty() {
+        return;
+    }
+    let mut src = rt_source().to_string();
+    for flag in on {
+        let off = format!("const {flag} = false;");
+        assert!(src.contains(&off), "`coil_rt` has no `{flag}`");
+        src = src.replacen(&off, &format!("const {flag} = true;"), 1);
+    }
+    // One package has one strategy.
+    RT_HOOKED.set(Some(Box::leak(src.into_boxed_str())));
 }
 
 /// Pseudo path of the embedded [`RT_MODULE`].

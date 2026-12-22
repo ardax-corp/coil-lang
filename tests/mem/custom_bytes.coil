@@ -1,4 +1,3 @@
-// @skip coil-runtime no strategy hooks for bytes yet
 // @flags --allow-memory
 // @memory batch
 use mem::Strategy;
