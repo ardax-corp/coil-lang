@@ -1,0 +1,62 @@
+// #3489: closing a generator suspended inside a `yield from` delegate
+// unwinds the innermost frame first, as a panic through the same frames
+// would: the delegate's `defer` runs before the delegator's.
+use tests::assert;
+
+static let EV: int = 0;
+
+fn ev(int d) {
+    EV = EV * 10 + d;
+}
+
+gen fn leaf() -> coroutine<int, int, int> {
+    defer {
+        ev(6);
+    }
+    ev(5);
+    let r = yield 1;
+    return r.unwrap_or(0);
+}
+
+gen fn mid() -> coroutine<int, int, int> {
+    defer {
+        ev(8);
+    }
+    ev(7);
+    let got = yield from leaf();
+    ev(9);
+    return got;
+}
+
+gen fn top() -> coroutine<int, int, int> {
+    defer {
+        ev(4);
+    }
+    ev(3);
+    let got = yield from mid();
+    return got;
+}
+
+test("break out of a delegating loop closes the delegate first") {
+    EV = 0;
+    for v in mid() {
+        break;
+    }
+    assert!(EV == 7568);
+}
+
+test("a three-level chain closes innermost first") {
+    EV = 0;
+    for v in top() {
+        break;
+    }
+    assert!(EV == 375684);
+}
+
+test("without delegation the defer runs once") {
+    EV = 0;
+    for v in leaf() {
+        break;
+    }
+    assert!(EV == 56);
+}
