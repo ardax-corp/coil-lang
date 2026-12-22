@@ -132,7 +132,7 @@ of `examples/*.coil` that link with no Rust symbol.
 
 ### Status
 
-On Linux (x86-64 and AArch64), `coil package --runtime coil` covers steps 0 to 7: counts,
+On Linux, macOS (both x86-64 and AArch64) and Windows (x86-64, MinGW), `coil package --runtime coil` covers steps 0 to 7: counts,
 copy on write, `drop` (also of what is still live when `main` ends),
 strings, vectors, maps, matrix math, file I/O and the `fs` and `env`
 natives, contracts, function values of every shape, generators, tasks
@@ -225,6 +225,16 @@ does not reach. The executable carries no archive, only the native lock
 `coil natives dump` reads: a stripped hello world is 190 KB, against 1.5 MB
 on the ordinary runtime.
 
+What differs between systems is in one part of `rt.coil`, "The target
+system", as top-level `comptime if target::os()` blocks: the C functions
+declared, the constants and a few helpers of one name each. The POSIX
+systems share most of it. Windows has versions of its own on `kernel32`,
+`ws2_32` and `bcrypt`: reserved address space, waits on handles and
+sockets, console modes and events, `CreateProcessW` with quoted arguments.
+A `comptime if` block sees only the names of blocks before it; ordinary
+functions see all. The fibers' machine code follows each C ABI, and on
+Windows it also moves the thread's stack bounds, which the system checks.
+
 Not there yet:
 
 - C functions have to be linked into the executable (`--ffi-native`,
@@ -233,8 +243,6 @@ Not there yet:
 - `coil_set_chunk_allocator` is refused: the heap is one reserved range of
   addresses, not chunks a host could map. `coil_runtime_load` belongs to the
   JIT and is not in such a library.
-- In a library, `env::args` reads `/proc/self/cmdline`; off Linux it is
-  empty.
 - `--memory gc` is refused (there is no tracing collector), and so is a
   strategy that overrides the runtime's hooks (`examples/collector`).
 - The cycle collector stops only what does not run: it waits while another
@@ -245,9 +253,9 @@ Not there yet:
   job's heap back when the job ends.
 - A backtrace shows auto-par's worker frames site by site, where the
   ordinary runtime merges them.
-- AArch64 Linux has run under qemu only. macOS is built and run by the
-  `Runtime-free AOT` workflow (`tests/coil_runtime_cli.rs`). Windows is not
-  handled.
+- AArch64 Linux has run under qemu only. macOS and Windows are built and run
+  by the `Runtime-free AOT` workflow (`tests/coil_runtime_cli.rs`). On
+  Windows only the MinGW target is handled.
 
 ## Decisions taken in this plan (recommendations, adjustable)
 
