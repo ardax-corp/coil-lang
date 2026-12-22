@@ -3736,6 +3736,117 @@ fn put_repeats(int table, int count) {
     put(load64(wrapping_add(table, 16)));
 }
 
+// What a site's frame is: of a cold helper cut out of the function its
+// lines name, of an auto-par loop's body (its lines name the function the
+// loop is written in by the byte `SITE_CALLER`), of a recursive fork-join's
+// worker (`machine::SiteReport`).
+const SITE_COLD = 1;
+
+const SITE_WORKER = 2;
+
+const SITE_FORK = 4;
+
+const SITE_CALLER = 1;
+
+// A backtrace on its way out: the last line, its length, how often it came
+// again, and whether the frame before was a cold helper's (its function is
+// the last line's).
+const BT_LEN = 8;
+
+const BT_REPEATS = 16;
+
+const BT_COLD = 24;
+
+const BT_BYTES = 32;
+
+// The length of the name in the frame line at `l` of `n` bytes (`  in name
+// at loc`, or no ` at loc`).
+#[no_alloc]
+fn bt_name(int l, int n) -> int {
+    let i = 5;
+    while i < n {
+        if wrapping_add(i, 4) <= n && load32(wrapping_add(l, i)) == 544497952 {
+            return wrapping_sub(i, 5);
+        }
+        i = wrapping_add(i, 1);
+    }
+    return wrapping_sub(n, 5);
+}
+
+// Print the frame lines `text`, for `SITE_CALLER` the name the last of the
+// lines `of` has, as `machine::locate`'s `backtrace` does: the function a
+// cold helper was cut out of is not shown again, a stub that calls the
+// shared body stands for that call, and a line that repeats is counted.
+#[no_alloc]
+fn bt_frame(int table, int bt, int text, int of, int cold) -> int {
+    let first = true;
+    let who = 0;
+    let who_n = 0;
+    if of != 0 {
+        let end = wrapping_sub(c_len(of), 1);
+        let from = end;
+        while from > 0 && load8(wrapping_add(of, wrapping_sub(from, 1))) != 10 {
+            from = wrapping_sub(from, 1);
+        }
+        who = wrapping_add(wrapping_add(of, from), 5);
+        who_n = bt_name(wrapping_add(of, from), wrapping_sub(end, from));
+    }
+    while load8(text) != 0 {
+        let n = 0;
+        while load8(wrapping_add(text, n)) != 10 {
+            n = wrapping_add(n, 1);
+        }
+        let l = malloc(wrapping_add(wrapping_add(n, who_n), 2));
+        if l == 0 {
+            return 0;
+        }
+        let k = 0;
+        let i = 0;
+        while i < n {
+            let c = load8(wrapping_add(text, i));
+            if c == SITE_CALLER {
+                memcpy(wrapping_add(l, k), who, who_n);
+                k = wrapping_add(k, who_n);
+            } else {
+                store8(wrapping_add(l, k), c);
+                k = wrapping_add(k, 1);
+            }
+            i = wrapping_add(i, 1);
+        }
+        store8(wrapping_add(l, k), 10);
+        text = wrapping_add(text, wrapping_add(n, 1));
+        let was = load64(bt);
+        let was_n = load64(wrapping_add(bt, BT_LEN));
+        let name = bt_name(l, k);
+        let same = was != 0 &&
+                   bt_name(was, was_n) == name &&
+                   memcmp(wrapping_add(was, 5), wrapping_add(l, 5), name) == 0;
+        let hides = first && same && load64(wrapping_add(bt, BT_COLD)) != 0;
+        if !hides && same && wrapping_add(name, 5) == k && wrapping_add(name, 5) < was_n {
+            hides = true;
+        }
+        first = false;
+        if hides {
+            free(l);
+        } else if was != 0 && was_n == k && memcmp(was, l, k) == 0 {
+            store64(
+                wrapping_add(bt, BT_REPEATS),
+                wrapping_add(load64(wrapping_add(bt, BT_REPEATS)), 1),
+            );
+            free(l);
+        } else {
+            put_repeats(table, load64(wrapping_add(bt, BT_REPEATS)));
+            store64(wrapping_add(bt, BT_REPEATS), 0);
+            put_bytes(l, wrapping_add(k, 1));
+            free(was);
+            store64(bt, l);
+            store64(wrapping_add(bt, BT_LEN), k);
+        }
+    }
+    store64(wrapping_add(bt, BT_COLD), cold);
+    return 1;
+}
+
 // A panic unwound out of the program's start (`ctx`'s trace holds its
 // native frames' sites, innermost first): report it on standard error as
 // the Rust runtime does, `panic: message at path:line:col`, then a line
@@ -3746,8 +3857,7 @@ fn put_repeats(int table, int count) {
 // `9`, two bytes each), 7 the explicit panic's trap code, 8 the count of
 // trap codes and then each one's message (0: the panic's own text), then
 // the count of sites, each site's location and each site's frame lines
-// (0: none). A site whose lines read the same as another's has the same
-// address.
+// (0: none), and what its frame is (`SITE_*`).
 #[no_alloc]
 fn report(int ctx, int table) -> int {
     let trace = load64(wrapping_add(ctx, LAYOUT_CTX_TRACE));
@@ -3786,27 +3896,39 @@ fn report(int ctx, int table) -> int {
             return 1;
         }
     }
-    let last = 0;
-    let repeats = 0;
+    let bt = calloc(1, BT_BYTES);
+    if bt == 0 {
+        return 1;
+    }
+    let kinds = wrapping_add(lines, wrapping_mul(count, 8));
+    // The innermost loop body's lines, until the loop's function.
+    let body = 0;
     while i < n {
         let s = load32(wrapping_add(trace, wrapping_add(8, wrapping_mul(i, 4))));
-        let text = 0;
         if s < count {
-            text = load64(wrapping_add(lines, wrapping_mul(s, 8)));
-        }
-        if text != 0 {
-            if text == last {
-                repeats = wrapping_add(repeats, 1);
-            } else {
-                put_repeats(table, repeats);
-                repeats = 0;
-                put(text);
-                last = text;
+            let text = load64(wrapping_add(lines, wrapping_mul(s, 8)));
+            let kind = load64(wrapping_add(kinds, wrapping_mul(s, 8)));
+            if kind & SITE_WORKER != 0 {
+                if body == 0 {
+                    body = text;
+                }
+            } else if text != 0 {
+                let of = text;
+                if kind & SITE_FORK == 0 && body != 0 {
+                    text = body;
+                    body = 0;
+                }
+                let _ = bt_frame(table, bt, text, of, kind & SITE_COLD);
             }
         }
         i = wrapping_add(i, 1);
     }
-    put_repeats(table, repeats);
+    if body != 0 {
+        let _ = bt_frame(table, bt, body, 0, 0);
+    }
+    put_repeats(table, load64(wrapping_add(bt, BT_REPEATS)));
+    free(load64(bt));
+    free(bt);
     return 1;
 }
 
@@ -7700,8 +7822,9 @@ fn contract_failed(int ctx, int m) -> int {
             wrapping_add(72, wrapping_mul(load64(wrapping_add(table, 64)), 8)),
         );
         while at != 0 && place == 0 {
-            let site = load64(wrapping_add(at, 8));
-            if site >= 0 && site < load64(sites) {
+            // Its upper bits say what the record holds.
+            let site = load32(wrapping_add(at, 8));
+            if site < load64(sites) {
                 place = load64(wrapping_add(sites, wrapping_add(8, wrapping_mul(site, 8))));
             }
             at = load64(at);

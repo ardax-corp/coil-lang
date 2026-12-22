@@ -314,6 +314,26 @@ fn a_panic_runs_the_pending_defers() {
     assert!(String::from_utf8_lossy(&run.stderr).contains("index out of bounds"), "{}", String::from_utf8_lossy(&run.stderr));
 }
 
+/// A backtrace names the functions of the program, not the workers auto-par
+/// makes for a recursive call, and a failed `requires` the call it blames.
+#[test]
+fn a_backtrace_reads_as_the_program_is_written() {
+    let source = "fn f(int n) -> int {\n    if n <= 1 {\n        return 4611686018427387904;\n    }\n    return f(n - 1) + f(n - 2);\n}\n\nfn main() {\n    let r = f(25);\n}\n";
+    let run = run_with("fork_frames", source);
+    let err = String::from_utf8_lossy(&run.stderr).replace('\\', "/");
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 4, "{err}");
+    assert!(lines[1].starts_with("  in f at ") && lines[1].ends_with("app.coil:5:11"), "{err}");
+    assert_eq!(lines[2], "  ... repeated 23 more times");
+    assert!(lines[3].starts_with("  in main at ") && lines[3].ends_with("app.coil:9:12"), "{err}");
+
+    let source = "fn f(int n) -> int\n    requires n != 27\n{\n    if n <= 2 {\n        return 1;\n    }\n    return f(n - 1) + f(n - 2);\n}\n\nfn main() {\n    let r = f(27);\n}\n";
+    let run = run_with("contract_caller", source);
+    let err = String::from_utf8_lossy(&run.stderr).replace('\\', "/");
+    let first = err.lines().next().unwrap_or_default();
+    assert!(first.contains("requires n != 27 in f, called from ") && first.ends_with("app.coil:11:12"), "{err}");
+}
+
 /// The language's own tests of calls through function values (partial
 /// applications, rest parameters, calls past the arity, generic values with
 /// their evidence, two-word results, generators of many parameters) and of

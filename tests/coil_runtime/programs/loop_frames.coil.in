@@ -1,0 +1,26 @@
+
+use io::{stdout, write};
+use string::to_bytes;
+
+fn step(int i) -> int {
+    if i == 5 {
+        return 9223372036854775807;
+    }
+    if i > 399990 {
+        return (i - 399990) * 4611686018427387904;
+    }
+    return 0;
+}
+
+fn run() -> int {
+    let total = 0;
+    for i in 0..400000 {
+        total = total + step(i);
+    }
+    return total;
+}
+
+fn main() {
+    let r = run();
+    let _ = write(stdout(), to_bytes(r.show()));
+}
