@@ -191,6 +191,23 @@ original checked operations handle a missed guard, including a different
 storage representation. Byte stores use this fast path only in builds
 that allow direct access to array storage.
 
+Direct calls to recognized loads and stores reuse the caller's array
+view. Within a basic block, the backend tracks the Cranelift vector for
+each exact pair of MIR values. Chained operations can consume the vector
+directly. A floating-point accumulator updated as a pair can carry its
+vector across the loop back edge while retaining scalar uses at exit.
+The compiler also records both words of an immediate integer
+tuple result as scalars before inserting reference counting.
+
+For a simple loop over array parameters with `i + 1 < n` and `i += 2`
+(or offset 15 and stride 16 for bytes), the backend can emit two copies.
+The fast copy requires a nonnegative start, a bounded limit, and compatible
+views covering the entire range through `n - 1`. Its body may only advance
+the index, define constants and run recognized block operations. Other
+calls could invalidate the views. A failed guard runs the original loop,
+so an unused partial block can still be shorter than the limit. The
+caller handles the scalar tail. See the [bulk benchmarks](../../scripts/bench_simd/README.md).
+
 The interpreter uses the existing scalar `prelude::num` wrapping
 primitives. Native code lowers these primitives directly and uses
 Cranelift splats for broadcasts. This API introduces no new

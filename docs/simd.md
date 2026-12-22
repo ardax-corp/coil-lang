@@ -8,8 +8,12 @@ description: Process blocks of numbers or bytes with the portable simd module an
 SIMD applies one operation to several values, called lanes. Coil's built-in
 `simd` module gives you a choice of whole-vector helpers, manual blocks and
 target-specific names. Use plain Coil for a baseline and measure before
-changing a hot loop. Explicit blocks can cost more than scalar indexing,
-especially for pairs of doubles.
+changing a hot loop. The native compiler can check the range and storage
+once for a simple loop over full blocks. For example, start at zero,
+test `i + 1 < a.len()`, use `load2` and `store2` at index `i`, then advance
+by two. Handle an odd final element after the loop. For bytes, test
+`i + 15 < a.len()` and advance by 16. Calls that can resize a vector or
+unrecognized loop shapes can leave checks inside the loop.
 
 ## Add two vectors
 
