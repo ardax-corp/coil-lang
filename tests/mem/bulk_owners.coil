@@ -1,0 +1,145 @@
+// Runs of one object in an array gain and lose their owners together: the
+// object stays while one is left, and its `drop` runs once. Packed `byte`
+// and `float32` elements widen when a bulk append brings another value.
+// @skip memory-none drops of objects nothing frees
+// @skip memory-gc drops run at the next collection under MarkSweep
+// @skip memory-arena drops of objects an Arena program frees at heap end
+use tests::assert;
+
+static let DROPS: int = 0;
+
+class Token {
+    pub id: int,
+}
+
+impl Token {
+    fn drop() {
+        DROPS += self.id;
+    }
+}
+
+shared class Row {
+    pub token: Token,
+    pub name: string,
+}
+
+// Six fields: a slot with a tail of its own.
+class Wide {
+    pub a: int,
+    pub b: string,
+    pub c: Row,
+    pub d: float,
+    pub e: string,
+    pub f: int,
+}
+
+#[inline(never)]
+fn filled(Row row, int n) -> Vec<Row> {
+    let out: Vec<Row> = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(row);
+        i += 1;
+    }
+    return out;
+}
+
+#[inline(never)]
+fn part(Vec<Row> src, int from, int to) -> Vec<Row> {
+    let out: Vec<Row> = Vec::new();
+    let i = from;
+    while i < to {
+        out.push(src[i]);
+        i += 1;
+    }
+    return out;
+}
+
+#[inline(never)]
+fn rows() -> int {
+    let kept: Vec<Row> = Vec::new();
+    {
+        let one = filled(new Row(new Token(1), "one"), 100);
+        let two = filled(new Row(new Token(10), "two"), 3);
+        let i = 0;
+        while i < 100 {
+            two.push(one[i]);
+            i += 1;
+        }
+        kept = part(two, 1, 60);
+    }
+    let sum = 0;
+    for r in kept {
+        sum += r.token.id;
+    }
+    return sum;
+}
+
+test("a run's last owner lets go once") {
+    DROPS = 0;
+    assert!(rows() == 2 * 10 + 57);
+    assert!(DROPS == 11);
+}
+
+#[inline(never)]
+fn wides(int n) -> int {
+    let sum = 0;
+    let i = 0;
+    while i < n {
+        let w = new Wide(i, "b", new Row(new Token(1), "w"), 0.5, "e", 2);
+        sum += w.c.token.id + w.f + w.b.len() + w.e.len();
+        i += 1;
+    }
+    return sum;
+}
+
+test("a wide object lets go of what it holds") {
+    DROPS = 0;
+    assert!(wides(50) == 250);
+    assert!(DROPS == 50);
+}
+
+#[inline(never)]
+fn join(Vec<int> dst, Vec<int> src) -> Vec<int> {
+    let out: Vec<int> = Vec::new();
+    let i = 0;
+    while i < dst.len() {
+        out.push(dst[i]);
+        i += 1;
+    }
+    i = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1;
+    }
+    return out;
+}
+
+test("a wider value moves small ones along") {
+    let small: Vec<int> = [1, 2, 3];
+    let big: Vec<int> = [4, 5, 1000, -1];
+    let a = join(small, big);
+    assert!(a.len() == 7 && a[0] == 1 && a[3] == 4 && a[5] == 1000 && a[6] == -1);
+    let b = join(big, small);
+    assert!(b.len() == 7 && b[2] == 1000 && b[4] == 1 && b[6] == 3);
+    assert!(small.len() == 3 && big.len() == 4);
+}
+
+#[inline(never)]
+fn scaled(Vec<float32> xs, float32 by) -> Vec<float32> {
+    let out: Vec<float32> = Vec::with_capacity(xs.len());
+    for x in xs {
+        out.push(x * by);
+    }
+    out.insert(1, 9.5);
+    out[0] = out[0] + 0.25;
+    return out;
+}
+
+test("float32 elements") {
+    let xs: Vec<float32> = [0.5, 1.5, -2.0];
+    let ys = scaled(xs, 3.0);
+    assert!(ys.len() == 4 && ys[0] == 1.75 && ys[1] == 9.5 && ys[2] == 4.5 && ys[3] == -6.0);
+    assert!(ys.pop().unwrap_or(0.0) == -6.0);
+    assert!(xs[0] == 0.5);
+}
