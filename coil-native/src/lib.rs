@@ -491,7 +491,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         if plan.embed {
             define_embed_api(&mut module, &ids)?;
         }
-        define_entry_points(&mut module, entry, body_ids, start, CoilMain { ffi, statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), embed: plan.embed.then(|| ids.rt_ids.borrow().get(common::RUNTIME_EMBED_NEW).copied()).flatten(), init, task_main, shutdown, cycles, born, threads, texts, messages, blocking, strings, constants, entries: (table_id, count) })?;
+        define_entry_points(&mut module, entry, body_ids, start, CoilMain { classes: &entry.class_kinds, ffi, statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), embed: plan.embed.then(|| ids.rt_ids.borrow().get(common::RUNTIME_EMBED_NEW).copied()).flatten(), init, task_main, shutdown, cycles, born, threads, texts, messages, blocking, strings, constants, entries: (table_id, count) })?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
         pad_text(&mut product.object);
@@ -594,6 +594,38 @@ pub struct AotEntryPoints {
     /// The program's `extern struct`s, by id, which an executable on the
     /// runtime written in Coil carries as data.
     pub structs: Vec<common::CStructLayout>,
+    /// The word kinds of its classes' fields, which an executable on the
+    /// runtime written in Coil carries as the tables the release hooks read
+    /// ([`class_tables`]).
+    pub class_kinds: Vec<common::ClassWordKinds>,
+}
+
+/// The heap the strategy hooks read, for the runtime written in Coil: zero
+/// but for its tables of plain and wide classes (`HEAP_CLASS_PLAIN`,
+/// `HEAP_CLASS_WIDE`), by which a release frees an instance in place. The
+/// runtime clears a class's entries when the program registers its `drop`.
+fn coil_heap<M: Module>(module: &mut M, classes: &[common::ClassWordKinds]) -> Result<cranelift_module::DataId, String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let mut heap = cranelift_module::DataDescription::new();
+    let mut bytes = vec![0; std::mem::size_of::<machine::Heap>()];
+    let (plain, wide) = machine::class_plans(classes);
+    if !plain.is_empty() {
+        let [at, wide_at, len] = machine::HEAP_CLASS_TABLES.map(|o| o as usize);
+        bytes[len..][..8].copy_from_slice(&(plain.len() as u64).to_le_bytes());
+        let mut table = cranelift_module::DataDescription::new();
+        table.define(plain.iter().chain(&wide).flat_map(|w| w.to_le_bytes()).collect());
+        table.set_align(8);
+        let id = module.declare_data("coil_rt_classes", Linkage::Local, true, false).map_err(e)?;
+        module.define_data(id, &table).map_err(e)?;
+        let gv = module.declare_data_in_data(id, &mut heap);
+        heap.write_data_addr(at as u32, gv, 0);
+        heap.write_data_addr(wide_at as u32, gv, 4 * plain.len() as i64);
+    }
+    heap.define(bytes.into_boxed_slice());
+    heap.set_align(16);
+    let id = module.declare_data("coil_rt_heap", Linkage::Local, true, false).map_err(e)?;
+    module.define_data(id, &heap).map_err(e)?;
+    Ok(id)
 }
 
 /// Define `entry`'s `main` and exports in `module`.
@@ -644,7 +676,9 @@ const COIL_RT_TRACE_SITES: u32 = 256;
 const COIL_RT_STACK: i64 = 7 << 20;
 
 /// What `main` on the runtime written in Coil needs besides the start.
-struct CoilMain {
+struct CoilMain<'a> {
+    /// [`AotEntryPoints::class_kinds`].
+    classes: &'a [common::ClassWordKinds],
     /// The program's count of static slots.
     statics: usize,
     /// The strategy's settings.
@@ -978,7 +1012,7 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     }
     rt[COIL_RT_BORN..][..8].copy_from_slice(&coil.born.to_le_bytes());
     let rt_data = zeroed(module, "coil_rt_state", rt)?;
-    let heap_data = zeroed(module, "coil_rt_heap", vec![0; std::mem::size_of::<machine::Heap>()])?;
+    let heap_data = coil_heap(module, coil.classes)?;
     let counts_data = zeroed(module, "coil_rt_counts", vec![0; std::mem::size_of::<machine::HeapCounts>()])?;
     let bumps_data = zeroed(module, "coil_rt_bumps", vec![0; COIL_RT_MAX_CLASSES * std::mem::size_of::<machine::Bump>()])?;
     let fcfg = module.isa().frontend_config();
@@ -1816,7 +1850,7 @@ fn jit_once(
     };
     let mut export_ids = Vec::new();
     if !exports.is_empty() {
-        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, byte_hooks: false, memory_options: Default::default(), report_debug: None, strings: Vec::new(), constants: Vec::new(), structs: Vec::new() };
+        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, byte_hooks: false, memory_options: Default::default(), report_debug: None, strings: Vec::new(), constants: Vec::new(), structs: Vec::new(), class_kinds: Vec::new() };
         define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;

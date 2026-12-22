@@ -2794,6 +2794,9 @@ const RT_TYPES = 176;
 
 const RT_NTYPES = 184;
 
+// Whether any of them has a `drop`.
+const RT_DROPS = 232;
+
 // A type's word in the table: an identity (copy-on-write never copies
 // it), one that may close a cycle, and one whose `drop` may run early.
 const TYPE_IDENTITY = 4294967296;
@@ -3732,6 +3735,7 @@ fn report(int ctx, int table) -> int {
 // The chunk table holds, per chunk, its slot size, its class and the
 // multiplier that divides an offset in it by the slot size.
 
+#[inline(always)]
 #[no_alloc]
 fn state(int ctx) -> int {
     return load64(wrapping_add(ctx, LAYOUT_CTX_RT));
@@ -3955,6 +3959,7 @@ fn out_of_memory() {
 }
 
 // `n` bytes of a new object join those native code counts itself.
+#[inline(always)]
 #[no_alloc]
 fn made(int ctx, int n) -> int {
     let at = wrapping_add(
@@ -4161,6 +4166,7 @@ fn slot(int ctx, int class) -> int {
 }
 
 // The chunk table's entry for the slot at `o` (0: none).
+#[inline(always)]
 #[no_alloc]
 fn chunk_entry(int rt, int o) -> int {
     let index = wrapping_sub(o, load64(wrapping_add(rt, RT_LO))) >> 16;
@@ -4222,33 +4228,29 @@ fn free_slot(int ctx, int o) {
     store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), o);
 }
 
+// `object_of` in the heap state `rt`, in its caller's code.
+#[inline(always)]
+#[no_alloc]
+fn find_object(int rt, int w) -> int {
+    let o = w & -2;
+    let lo = load64(wrapping_add(rt, RT_LO));
+    if w & 6 != 0 || o < lo || o >= load64(wrapping_add(rt, RT_HI)) {
+        return 0;
+    }
+    let e = chunk_entry(rt, o);
+    let off = wrapping_sub(o, lo) & 65535;
+    let index = wrapping_mul(off, e >> 32) >> 32;
+    if e == 0 || wrapping_mul(index, e & 65535) != off || load8(o) == 0 {
+        return 0;
+    }
+    return o;
+}
+
 // The object word `w` names, or 0: a tagged word, an address outside the
 // region, one that is not a slot's start, or a free slot names none.
 #[no_alloc]
 fn object_of(int ctx, int w) -> int {
-    if w & 6 != 0 {
-        return 0;
-    }
-    let o = w & -2;
-    let rt = state(ctx);
-    let lo = load64(wrapping_add(rt, RT_LO));
-    if o < lo || o >= load64(wrapping_add(rt, RT_HI)) {
-        return 0;
-    }
-    let e = chunk_entry(rt, o);
-    if e == 0 {
-        return 0;
-    }
-    let size = e & 65535;
-    let off = wrapping_sub(o, lo) & 65535;
-    let index = wrapping_mul(off, e >> 32) >> 32;
-    if wrapping_mul(index, size) != off {
-        return 0;
-    }
-    if load8(o) == 0 {
-        return 0;
-    }
-    return o;
+    return find_object(state(ctx), w);
 }
 
 // A new object of size class `class` with header kind `kind`, its slot's
@@ -4269,11 +4271,14 @@ fn new_object(int ctx, int class, int kind) -> int {
 // is one, but its type is not known yet: `born_typed`).
 #[no_alloc]
 fn born(int ctx, int o) -> int {
-    if load64(wrapping_add(state(ctx), RT_BORN)) == BORN_TRACED {
+    let how = load64(wrapping_add(state(ctx), RT_BORN));
+    if how != 0 {
         let k = load8(o);
         if k <= KIND_ENUM || k == KIND_ARRAY || k == KIND_FN {
             store32(wrapping_add(o, LAYOUT_HEADER_COUNT), LAYOUT_COUNT_IMMORTAL);
-            store8(wrapping_add(o, HEADER_TRACED), TRACED);
+            if how == BORN_TRACED {
+                store8(wrapping_add(o, HEADER_TRACED), TRACED);
+            }
         }
     }
     return 0;
@@ -4282,7 +4287,8 @@ fn born(int ctx, int o) -> int {
 // New product object `o` has its type: with a `drop` it is counted.
 #[no_alloc]
 fn born_typed(int ctx, int o) -> int {
-    if load8(wrapping_add(o, HEADER_TRACED)) != 0 && type_word(ctx, drop_type(o)) & 4294967295 != 0 {
+    if load64(wrapping_add(state(ctx), RT_BORN)) != 0 &&
+       type_word(ctx, drop_type(o)) & 4294967295 != 0 {
         store32(wrapping_add(o, LAYOUT_HEADER_COUNT), 0);
         store8(wrapping_add(o, HEADER_TRACED), 0);
     }
@@ -4364,7 +4370,7 @@ fn drop_word(int ctx, int w) {
     if KEEPS_ALL {
         return;
     }
-    let o = object_of(ctx, w);
+    let o = find_object(state(ctx), w);
     if o == 0 {
         return;
     }
@@ -4387,12 +4393,11 @@ fn drop_word(int ctx, int w) {
 
 // The `n` words at `at` lose their owner, by their packed kinds `kinds`
 // (two bits a word): a scalar or a byte owns nothing. The work list then
-// frees them first to last.
+// frees them last to first.
 #[no_alloc]
 fn drop_words(int ctx, int at, int n, int kinds) {
-    let i = n;
-    while i > 0 {
-        i = wrapping_sub(i, 1);
+    let i = 0;
+    while i < n {
         let k = WORD_POINTER;
         if i < 16 {
             k = (kinds >> wrapping_mul(i, 2)) & 3;
@@ -4400,17 +4405,58 @@ fn drop_words(int ctx, int at, int n, int kinds) {
         if k != WORD_SCALAR && k != WORD_BYTE {
             drop_word(ctx, load64(wrapping_add(at, wrapping_mul(i, 8))));
         }
+        i = wrapping_add(i, 1);
     }
+}
+
+// The object the word `w` names loses `n` owners at once, when this
+// thread's count says others are left; returns how many it lost.
+#[no_alloc]
+fn drop_owners(int ctx, int w, int n) -> int {
+    if KEEPS_ALL {
+        return n;
+    }
+    let o = object_of(ctx, w);
+    if o == 0 {
+        return n;
+    }
+    let c = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+    if c == LAYOUT_COUNT_IMMORTAL {
+        return n;
+    }
+    if c <= n || load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP != 0 {
+        return 0;
+    }
+    store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_sub(c, n));
+    return n;
 }
 
 // An array's `n` elements at `at` lose their owner: the work list then
 // frees them last to first, as the runtime's release does.
 #[no_alloc]
 fn drop_elements(int ctx, int at, int n) {
+    let rt = state(ctx);
+    let lo = load64(wrapping_add(rt, RT_LO));
+    let hi = load64(wrapping_add(rt, RT_HI));
     let i = 0;
     while i < n {
-        drop_word(ctx, load64(wrapping_add(at, wrapping_mul(i, 8))));
+        let w = load64(wrapping_add(at, wrapping_mul(i, 8)));
         i = wrapping_add(i, 1);
+        if w >= lo && w < hi {
+            let from = i;
+            while i < n && load64(wrapping_add(at, wrapping_mul(i, 8))) == w {
+                i = wrapping_add(i, 1);
+            }
+            // Of equal words, all but the last leave the object an owner.
+            let more = wrapping_sub(i, from);
+            if more > 0 {
+                more = wrapping_sub(more, drop_owners(ctx, w, more));
+            }
+            while more >= 0 {
+                drop_word(ctx, w);
+                more = wrapping_sub(more, 1);
+            }
+        }
     }
 }
 
@@ -4588,14 +4634,10 @@ fn free_one(int ctx, int o) {
     free_slot(ctx, o);
 }
 
-// Object `o`'s last owner let go: free it and every object only it kept.
+// Free what the worklist holds past `base`, and run the `drop`s left due.
 #[no_alloc]
-fn release_object(int ctx, int o) {
+fn release_to(int ctx, int base) {
     let rt = state(ctx);
-    // A `drop` this release runs may release more: that release takes
-    // only what it pushes.
-    let base = load64(wrapping_add(rt, RT_WORK_LEN));
-    work_push(rt, o);
     while load64(wrapping_add(rt, RT_WORK_LEN)) > base {
         let top = wrapping_sub(load64(wrapping_add(rt, RT_WORK_LEN)), 1);
         store64(wrapping_add(rt, RT_WORK_LEN), top);
@@ -4608,6 +4650,17 @@ fn release_object(int ctx, int o) {
        load64(wrapping_add(rt, wrapping_add(RT_DUE, 8))) > 0 {
         run_due(ctx);
     }
+}
+
+// Object `o`'s last owner let go: free it and every object only it kept.
+#[no_alloc]
+fn release_object(int ctx, int o) {
+    let rt = state(ctx);
+    // A `drop` this release runs may release more: that release takes
+    // only what it pushes.
+    let base = load64(wrapping_add(rt, RT_WORK_LEN));
+    free_one(ctx, o);
+    release_to(ctx, base);
 }
 
 // Free what was put on the work list past its length `base`.
@@ -4631,7 +4684,7 @@ fn rc(int ctx, int word, int how) -> int {
     if KEEPS_ALL {
         return 0;
     }
-    let o = object_of(ctx, word);
+    let o = find_object(state(ctx), word);
     if o == 0 {
         return 0;
     }
@@ -4662,6 +4715,55 @@ fn rc(int ctx, int word, int how) -> int {
         return 0;
     }
     release_object(ctx, o);
+    return 0;
+}
+
+// The object the word `w` names gains `n` owners.
+#[no_alloc]
+fn own_times(int ctx, int w, int n) -> int {
+    if KEEPS_ALL || n <= 0 {
+        return 0;
+    }
+    let o = object_of(ctx, w);
+    if o == 0 {
+        return 0;
+    }
+    let c = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+    if c == LAYOUT_COUNT_IMMORTAL {
+        return 0;
+    }
+    if load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP != 0 {
+        // The first may be the owner a native passed on.
+        rc(ctx, w, 0);
+        let _ = fetch_add64(o, wrapping_mul(ONE_OWNER, wrapping_sub(n, 1)));
+        return 0;
+    }
+    store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_add(c, n));
+    return 0;
+}
+
+// What the `n` words at `at` name gains an owner each, equal words that
+// follow each other at once.
+#[no_alloc]
+fn own_words(int ctx, int at, int n) -> int {
+    if KEEPS_ALL {
+        return 0;
+    }
+    let rt = state(ctx);
+    let lo = load64(wrapping_add(rt, RT_LO));
+    let hi = load64(wrapping_add(rt, RT_HI));
+    let i = 0;
+    while i < n {
+        let w = load64(wrapping_add(at, wrapping_mul(i, 8)));
+        let from = i;
+        i = wrapping_add(i, 1);
+        if w >= lo && w < hi {
+            while i < n && load64(wrapping_add(at, wrapping_mul(i, 8))) == w {
+                i = wrapping_add(i, 1);
+            }
+            let _ = own_times(ctx, w, wrapping_sub(i, from));
+        }
+    }
     return 0;
 }
 
@@ -4731,7 +4833,7 @@ fn gc_room(int ctx, int live) -> int {
 // scope's end runs the `drop`s its owner's last decrement will owe.
 #[no_alloc]
 fn free_early(int ctx, int word, int deep) -> int {
-    if load64(wrapping_add(state(ctx), RT_NTYPES)) == 0 {
+    if load64(wrapping_add(state(ctx), RT_DROPS)) == 0 {
         return 0;
     }
     let o = object_of(ctx, word);
@@ -4787,8 +4889,8 @@ fn new_array(int ctx, int words, int n, int ek) -> int {
         }
         memcpy(ptr, words, wrapping_mul(n, 8));
         store8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT), 1);
-        if ek != WORD_SCALAR {
-            retain_words(ctx, ptr, n, -1 << 32);
+        if ek != WORD_SCALAR && ek != WORD_F32 {
+            let _ = own_words(ctx, ptr, n);
         }
     }
     store8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT), LAYOUT_ARRAY_WORDS_TAG);
@@ -4798,6 +4900,8 @@ fn new_array(int ctx, int words, int n, int ek) -> int {
     store64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(n, 8));
     if ek == WORD_SCALAR || ek == WORD_POINTER {
         store8(wrapping_add(o, LAYOUT_ARRAY_ELEM_KIND_AT), ek);
+    } else if ek == WORD_F32 {
+        let _ = pack_singles(o);
     }
     return o;
 }
@@ -5086,12 +5190,10 @@ fn len(int addr) -> int {
         }
         let k = load8(wrapping_add(addr, LAYOUT_ARRAY_STRIDE_AT));
         let words = load64(wrapping_add(addr, LAYOUT_ARRAY_LANES_LEN_AT));
-        let n = 0;
-        while words >= k && k > 0 {
-            words = wrapping_sub(words, k);
-            n = wrapping_add(n, 1);
+        if k == 2 {
+            return words >> 1;
         }
-        return n;
+        return coil_rt_udiv(words, k);
     }
     if kind == KIND_STRING {
         return string_len(addr);
@@ -5193,6 +5295,119 @@ fn unpack_bytes(int addr) {
     store8(wrapping_add(addr, LAYOUT_ARRAY_ELEM_KIND_AT), WORD_SCALAR);
 }
 
+// Move a single array's storage to words, each single widened.
+#[no_alloc]
+fn unpack_singles(int addr) {
+    let singles = load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_PTR_AT));
+    let n = load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_LEN_AT));
+    let scap = load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_CAP_AT));
+    let cap = wrapping_add(n, 4);
+    let ptr = malloc(wrapping_mul(cap, 8));
+    if ptr == 0 {
+        out_of_memory();
+    }
+    let i = 0;
+    while i < n {
+        store64(
+            wrapping_add(ptr, wrapping_mul(i, 8)),
+            coil_rt_widen32(load32(wrapping_add(singles, wrapping_mul(i, 4)))),
+        );
+        i = wrapping_add(i, 1);
+    }
+    if scap != 0 {
+        free(singles);
+    }
+    store8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT), LAYOUT_ARRAY_WORDS_TAG);
+    store64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT), ptr);
+    store64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT), n);
+    store64(wrapping_add(addr, LAYOUT_ARRAY_CAP_AT), cap);
+    store64(wrapping_add(addr, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(cap, 8));
+    store8(wrapping_add(addr, LAYOUT_ARRAY_ELEM_KIND_AT), WORD_SCALAR);
+}
+
+// Whether the word `v` is a single's double, bit for bit.
+#[no_alloc]
+fn is_single(int v) -> bool {
+    return coil_rt_widen32(coil_rt_narrow32(v)) == v;
+}
+
+// Append the single `v` to array `o` of singles.
+#[no_alloc]
+fn push_single(int ctx, int o, int v) -> int {
+    let used = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_LEN_AT));
+    let cap = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_CAP_AT));
+    if used == cap {
+        let grown = wrapping_add(wrapping_mul(cap, 2), 4);
+        let ptr = 0;
+        if cap == 0 {
+            ptr = malloc(wrapping_mul(grown, 4));
+        } else {
+            ptr = realloc(
+                load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT)),
+                wrapping_mul(grown, 4),
+            );
+        }
+        if ptr == 0 {
+            out_of_memory();
+        }
+        store64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT), ptr);
+        store64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_CAP_AT), grown);
+        store64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(grown, 4));
+        let _ = note_grow(ctx, wrapping_mul(wrapping_sub(grown, cap), 4));
+    }
+    store32(
+        wrapping_add(load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT)), wrapping_mul(used, 4)),
+        coil_rt_narrow32(v),
+    );
+    store64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_LEN_AT), wrapping_add(used, 1));
+    return o;
+}
+
+// Word array `o` holds `float32`s: four bytes each when every element is
+// one, and its words name nothing either way.
+#[no_alloc]
+fn pack_singles(int o) -> int {
+    store8(wrapping_add(o, LAYOUT_ARRAY_ELEM_KIND_AT), WORD_SCALAR);
+    if load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT)) != LAYOUT_ARRAY_WORDS_TAG {
+        return 0;
+    }
+    let words = load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT));
+    let n = load64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT));
+    let cap = load64(wrapping_add(o, LAYOUT_ARRAY_CAP_AT));
+    let i = 0;
+    while i < n {
+        if !is_single(load64(wrapping_add(words, wrapping_mul(i, 8)))) {
+            return 0;
+        }
+        i = wrapping_add(i, 1);
+    }
+    let ptr = 4;
+    if cap > 0 {
+        ptr = malloc(wrapping_mul(cap, 4));
+        if ptr == 0 {
+            out_of_memory();
+        }
+    }
+    i = 0;
+    while i < n {
+        store32(
+            wrapping_add(ptr, wrapping_mul(i, 4)),
+            coil_rt_narrow32(load64(wrapping_add(words, wrapping_mul(i, 8)))),
+        );
+        i = wrapping_add(i, 1);
+    }
+    if cap > 0 {
+        free(words);
+    }
+    store8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT), LAYOUT_ARRAY_SINGLES_TAG);
+    store8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT), 0);
+    store64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT), ptr);
+    store64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_LEN_AT), n);
+    store64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_CAP_AT), cap);
+    store64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(cap, 4));
+    return 0;
+}
+
 // `coil_native_array_push(ctx, addr, value)`: append `value` to array
 // `addr`; returns `addr`. Packed bytes take a byte; a word that is not one
 // moves them to words.
@@ -5227,6 +5442,13 @@ fn push(int ctx, int addr, int value) -> int {
     }
     if tag == LAYOUT_ARRAY_BYTES_TAG {
         unpack_bytes(addr);
+        tag = LAYOUT_ARRAY_WORDS_TAG;
+    }
+    if tag == LAYOUT_ARRAY_SINGLES_TAG {
+        if is_single(value) {
+            return push_single(ctx, addr, value);
+        }
+        unpack_singles(addr);
         tag = LAYOUT_ARRAY_WORDS_TAG;
     }
     if tag != LAYOUT_ARRAY_WORDS_TAG {
@@ -5729,42 +5951,6 @@ fn lane_load(int s, int o, int i) -> int {
     return lane_trap(s, TRAP_OUT_OF_BOUNDS);
 }
 
-// Move a single array's storage to words, each single widened.
-#[no_alloc]
-fn unpack_singles(int addr) {
-    let singles = load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_PTR_AT));
-    let n = load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_LEN_AT));
-    let scap = load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_CAP_AT));
-    let cap = wrapping_add(n, 4);
-    let ptr = malloc(wrapping_mul(cap, 8));
-    if ptr == 0 {
-        out_of_memory();
-    }
-    let i = 0;
-    while i < n {
-        store64(
-            wrapping_add(ptr, wrapping_mul(i, 8)),
-            coil_rt_widen32(load32(wrapping_add(singles, wrapping_mul(i, 4)))),
-        );
-        i = wrapping_add(i, 1);
-    }
-    if scap != 0 {
-        free(singles);
-    }
-    store8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT), LAYOUT_ARRAY_WORDS_TAG);
-    store64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT), ptr);
-    store64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT), n);
-    store64(wrapping_add(addr, LAYOUT_ARRAY_CAP_AT), cap);
-    store64(wrapping_add(addr, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(cap, 8));
-    store8(wrapping_add(addr, LAYOUT_ARRAY_ELEM_KIND_AT), WORD_SCALAR);
-}
-
-// Whether the word `v` is a single's double, bit for bit.
-#[no_alloc]
-fn is_single(int v) -> bool {
-    return coil_rt_widen32(coil_rt_narrow32(v)) == v;
-}
-
 // Store the numeric word `v` at element `i` of array `o` (the caller
 // checked `i`): packed storage keeps a byte or a single that fits, and
 // moves to words for one that does not.
@@ -5819,47 +6005,6 @@ fn store_index(int ctx, int addr, int at, int value) -> int {
         }
     }
     return value;
-}
-
-// Append the numeric word `v` to array `o`, as `lane_store` keeps it.
-#[no_alloc]
-fn lane_push(int ctx, int o, int v) {
-    if load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT)) == LAYOUT_ARRAY_SINGLES_TAG {
-        let used = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_LEN_AT));
-        let cap = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_CAP_AT));
-        if !is_single(v) {
-            unpack_singles(o);
-        } else {
-            if used == cap {
-                let grown = wrapping_add(wrapping_mul(cap, 2), 8);
-                let ptr = 0;
-                if cap == 0 {
-                    ptr = malloc(wrapping_mul(grown, 4));
-                } else {
-                    ptr = realloc(
-                        load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT)),
-                        wrapping_mul(grown, 4),
-                    );
-                }
-                if ptr == 0 {
-                    out_of_memory();
-                }
-                store64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT), ptr);
-                store64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_CAP_AT), grown);
-                store64(wrapping_add(o, LAYOUT_ARRAY_ACCOUNTED_AT), wrapping_mul(grown, 4));
-            }
-            store32(
-                wrapping_add(
-                    load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT)),
-                    wrapping_mul(used, 4),
-                ),
-                coil_rt_narrow32(v),
-            );
-            store64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_LEN_AT), wrapping_add(used, 1));
-            return;
-        }
-    }
-    push(ctx, o, v);
 }
 
 // Lane `p` of a `VLoop` body (`nbody` words at `body`) over frame
@@ -5962,7 +6107,7 @@ fn lane_run(int ctx, int s, int body, int nbody, int slots, int p, int j) -> int
         let x = load64(wrapping_add(at, 8));
         let v = load64(wrapping_add(at, 16));
         if x == -1 {
-            lane_push(ctx, o, v);
+            let _ = push(ctx, o, v);
         } else if x < 0 || x >= len(o) {
             lane_trap(s, TRAP_OUT_OF_BOUNDS);
             return 0;
@@ -7287,26 +7432,6 @@ fn concat(int ctx, int a, int b) -> int {
     return shared_string(ctx, buf, 0, n, cap);
 }
 
-// `vec_extend_range(dst, src, from, to) -> int`: append the bytes
-// `from..to` of the string `src` to `dst` and return `to`; anything else
-// appends nothing and returns `from`, for the loop to run scalar.
-#[no_alloc]
-fn extend_range(int ctx, int dst, int src, int from, int to) -> int {
-    if dst == src || dst == 0 || load8(dst) != KIND_ARRAY || src == 0 || load8(src) != KIND_STRING {
-        return from;
-    }
-    if from < 0 || from > to || to > string_len(src) {
-        return from;
-    }
-    let p = string_bytes(src);
-    let i = from;
-    while i < to {
-        push(ctx, dst, load8(wrapping_add(p, i)));
-        i = wrapping_add(i, 1);
-    }
-    return to;
-}
-
 // `coil_native_panic(ctx, msg, explicit)`: a panic with the message
 // string `msg`; its report prints it.
 #[no_alloc]
@@ -7327,6 +7452,7 @@ fn panic(int ctx, int msg, int explicit) -> int {
 // `println`).
 
 // The table entry of entry id `pc`, or 0.
+#[inline(always)]
 #[no_alloc]
 fn entry_of(int ctx, int pc) -> int {
     let rt = state(ctx);
@@ -7419,6 +7545,42 @@ fn direct_entry(int ctx, int callee, int args, int n, int out) -> int {
         if f == 0 || load8(f) != KIND_FN || load64(wrapping_add(f, FN_MASK)) != 0 {
             return 0;
         }
+        let caps = load32(wrapping_add(f, FN_CAPTURES));
+        let len = wrapping_add(caps, n);
+        // Any flag of the arity makes it another number.
+        if load32(wrapping_add(f, FN_ARITY)) != n || len > FN_ENTRY_WORDS {
+            return 0;
+        }
+        let e = entry_of(ctx, load32(wrapping_add(f, FN_ENTRY)));
+        if e == 0 || load8(wrapping_add(e, ENTRY_GENERATOR)) != 0 {
+            return 0;
+        }
+        let takes = load32(wrapping_add(e, ENTRY_ARITY));
+        if len < (takes >> 16) || takes & 65535 > FN_ENTRY_WORDS {
+            return 0;
+        }
+        // Word by word: a call passes few.
+        let from = fn_words(f);
+        let i = 0;
+        while i < caps {
+            store64(
+                wrapping_add(out, wrapping_mul(i, 8)),
+                load64(wrapping_add(from, wrapping_mul(i, 8))),
+            );
+            i = wrapping_add(i, 1);
+        }
+        while i < len {
+            store64(
+                wrapping_add(out, wrapping_mul(i, 8)),
+                load64(wrapping_add(args, wrapping_mul(wrapping_sub(i, caps), 8))),
+            );
+            i = wrapping_add(i, 1);
+        }
+        while i < takes & 65535 {
+            store64(wrapping_add(out, wrapping_mul(i, 8)), 0);
+            i = wrapping_add(i, 1);
+        }
+        return e;
     }
     let e = call_words(ctx, callee, args, n, out);
     if e == 0 || load8(wrapping_add(e, ENTRY_GENERATOR)) != 0 {
@@ -8110,6 +8272,7 @@ fn types_from(int ctx, int from) -> int {
     let n = load64(wrapping_add(from, RT_NTYPES));
     store64(wrapping_add(rt, RT_TYPES), table);
     store64(wrapping_add(rt, RT_NTYPES), n);
+    store64(wrapping_add(rt, RT_DROPS), load64(wrapping_add(from, RT_DROPS)));
     if n != 0 && load64(wrapping_add(rt, RT_BORN)) != 0 {
         let counts = load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_COUNTS));
         store64(
@@ -8117,6 +8280,19 @@ fn types_from(int ctx, int from) -> int {
             wrapping_add(table, wrapping_mul(n, 8)),
         );
         store64(wrapping_add(counts, LAYOUT_COUNTS_FIN_LEN), wrapping_add(n >> 6, 1));
+    }
+    return 0;
+}
+
+// A release calls the runtime for an instance of class `ty`, which leaves
+// the heap's table at `table` (the plain or the wide classes').
+#[no_alloc]
+fn class_by_call(int ctx, int ty, int table) -> int {
+    let h = load64(wrapping_add(ctx, LAYOUT_CTX_HEAP));
+    // Two rows a type id: a class's, a record's.
+    let row = wrapping_mul(ty, 2);
+    if row < load64(wrapping_add(h, LAYOUT_HEAP_CLASS_PLAIN_LEN)) {
+        store32(wrapping_add(load64(wrapping_add(h, table)), wrapping_mul(row, 4)), 0);
     }
     return 0;
 }
@@ -8162,10 +8338,14 @@ fn register_type(int ctx, int word, int pc) -> int {
     }
     if pc & 4294967295 != 0 {
         let _ = drop_bit(rt, ty);
+        store64(wrapping_add(rt, RT_DROPS), 1);
+        let _ = class_by_call(ctx, ty, LAYOUT_HEAP_CLASS_PLAIN);
+        let _ = class_by_call(ctx, ty, LAYOUT_HEAP_CLASS_WIDE);
     }
     let flags = 0;
     if word & IDENTITY_TYPE_FLAG != 0 {
         flags = TYPE_IDENTITY;
+        let _ = class_by_call(ctx, ty, LAYOUT_HEAP_CLASS_WIDE);
     }
     if word & CYCLIC_TYPE_FLAG != 0 {
         flags = flags | TYPE_CYCLIC;
@@ -8360,11 +8540,14 @@ fn cow_copy(int ctx, int o) -> int {
     let at = ref_words(c, count);
     let n = load64(count);
     free(count);
+    let rt = state(ctx);
+    let lo = load64(wrapping_add(rt, RT_LO));
+    let hi = load64(wrapping_add(rt, RT_HI));
     let i = 0;
     while i < n {
         let w = load64(wrapping_add(at, wrapping_mul(i, 8)));
         let child = 0;
-        if may_name(c, i) {
+        if w >= lo && w < hi && may_name(c, i) {
             child = object_of(ctx, w);
         }
         if child != 0 {
@@ -8438,6 +8621,7 @@ fn cow(int ctx, int word, int unique) -> int {
 }
 
 // The type of instance or enum `o` (0: an enum with no `drop`).
+#[inline(always)]
 #[no_alloc]
 fn drop_type(int o) -> int {
     if load8(o) == KIND_ENUM {
@@ -8509,35 +8693,67 @@ fn run_due(int ctx) {
     store64(wrapping_add(rt, RT_DUE_BUSY), 0);
 }
 
-// The `drop`s a scope's end owes as it lets go of `o`: `o`'s when that
-// is its last owner, then those of each object only a doomed one owns,
-// parents first.
+// The `drop`s a scope's end owes as it lets go of `o`: `o`'s when that is
+// its last owner, then, breadth first, those of each object only a doomed
+// one owns (`Heap::rc_doomed_drops`). All are found before the first runs,
+// and stay until the last has.
 #[no_alloc]
 fn scope_drops(int ctx, int o) -> int {
     let c = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
-    if c > 1 ||
-       c == LAYOUT_COUNT_IMMORTAL ||
-       load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP != 0 {
+    if c > 1 || load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP != 0 {
         return 0;
     }
-    let kind = load8(o);
-    if kind == KIND_INSTANCE || kind == KIND_ENUM {
-        call_drop(ctx, o);
+    // Two lists, the doomed objects and those with a `drop`, and a count.
+    let doomed = calloc(1, 56);
+    if doomed == 0 {
+        out_of_memory();
     }
-    let count = stack_words(ctx);
-    let at = ref_words(o, count);
-    let n = load64(count);
-    free(count);
+    let drops = wrapping_add(doomed, 24);
+    let count = wrapping_add(doomed, 48);
+    list_push(doomed, o);
     let i = 0;
-    while i < n {
-        if may_name(o, i) {
-            let child = object_of(ctx, load64(wrapping_add(at, wrapping_mul(i, 8))));
-            if child != 0 && child != o {
-                scope_drops(ctx, child);
-            }
+    while i < load64(wrapping_add(doomed, 8)) {
+        let at = load64(wrapping_add(load64(doomed), wrapping_mul(i, 8)));
+        i = wrapping_add(i, 1);
+        let kind = load8(at);
+        if (kind == KIND_INSTANCE || kind == KIND_ENUM) && owes_drop(ctx, at) {
+            list_push(drops, at);
         }
+        let words = ref_words(at, count);
+        let n = load64(count);
+        let j = 0;
+        while j < n {
+            let child = 0;
+            if may_name(at, j) {
+                child = object_of(ctx, load64(wrapping_add(words, wrapping_mul(j, 8))));
+            }
+            if child != 0 &&
+               load32(wrapping_add(child, LAYOUT_HEADER_COUNT)) == 1 &&
+               load8(wrapping_add(child, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP == 0 {
+                list_push(doomed, child);
+            }
+            j = wrapping_add(j, 1);
+        }
+    }
+    let n = load64(wrapping_add(drops, 8));
+    i = 0;
+    while i < n {
+        rc(ctx, load64(wrapping_add(load64(drops), wrapping_mul(i, 8))), 0);
         i = wrapping_add(i, 1);
     }
+    i = 0;
+    while i < n && load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == 0 {
+        let _ = call_drop(ctx, load64(wrapping_add(load64(drops), wrapping_mul(i, 8))));
+        i = wrapping_add(i, 1);
+    }
+    i = 0;
+    while i < n {
+        rc(ctx, load64(wrapping_add(load64(drops), wrapping_mul(i, 8))), 1);
+        i = wrapping_add(i, 1);
+    }
+    free(load64(doomed));
+    free(load64(drops));
+    free(doomed);
     return 0;
 }
 
@@ -8641,41 +8857,87 @@ fn put_slot(int ctx, int o, int slot, int value) {
     }
 }
 
-// `coil_native_rc_reuse(ctx, word, moved)` and `coil_native_rc_take`:
 // `word` loses an owner. The words of its payload that `moved` marks (bit
-// `i`: word `i`) were moved out by the body, so they gain the owner it
-// did not count. No slot is kept for the next allocation: 0.
+// `i`: word `i`) were moved out by the body: they gain the owner it did
+// not count, or, when this owner was the last, keep the one the object
+// held. Such an object of one slot is left there empty, a placeholder of
+// one owner for the allocation that follows, and its address returned
+// (`Heap::rc_take_slot`); any other gives 0.
+#[no_alloc]
+fn take(int ctx, int word, int o, int moved) -> int {
+    let kind = load8(o);
+    if kind != KIND_ENUM && kind != KIND_INSTANCE {
+        rc(ctx, word, 1);
+        return 0;
+    }
+    let at = store_at(o);
+    let n = store_len(o);
+    let kinds = store_kinds(o);
+    let keep = load32(wrapping_add(o, LAYOUT_HEADER_COUNT)) <= 1 &&
+               load8(wrapping_add(o, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG &&
+               load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) &
+               (LAYOUT_FLAG_XHEAP | LAYOUT_FLAG_PINNED | FLAG_WEAK_TARGET) == 0 &&
+               (kind == KIND_INSTANCE || n > 0) &&
+               !KEEPS_ALL &&
+               !JOB_HEAPS &&
+               (load64(wrapping_add(state(ctx), RT_DROPS)) == 0 || !owes_drop(ctx, o));
+    if !keep {
+        let i = 0;
+        while moved >> i != 0 && i < n && i < 32 {
+            if (moved >> i) & 1 != 0 && may_name(o, i) {
+                rc(ctx, load64(wrapping_add(at, wrapping_mul(i, 8))), 0);
+            }
+            i = wrapping_add(i, 1);
+        }
+        rc(ctx, word, 1);
+        return 0;
+    }
+    let rt = state(ctx);
+    let base = load64(wrapping_add(rt, RT_WORK_LEN));
+    let i = 0;
+    while i < n {
+        let k = (kinds >> wrapping_mul(i, 2)) & 3;
+        if (moved >> i) & 1 == 0 && k != WORD_SCALAR && k != WORD_BYTE {
+            drop_word(ctx, load64(wrapping_add(at, wrapping_mul(i, 8))));
+        }
+        i = wrapping_add(i, 1);
+    }
+    store8(o, KIND_INSTANCE);
+    store32(wrapping_add(o, LAYOUT_HEADER_COUNT), 1);
+    store32(wrapping_add(o, LAYOUT_INSTANCE_TYPE_ID_AT), 0);
+    store8(wrapping_add(o, LAYOUT_STORE_LEN_AT), 0);
+    store32(wrapping_add(o, LAYOUT_STORE_KINDS_AT), 0);
+    if load64(wrapping_add(rt, RT_WORK_LEN)) > base {
+        release_to(ctx, base);
+    }
+    return o;
+}
+
+// `coil_native_rc_reuse(ctx, word, moved)`: `take` of any word.
 #[no_alloc]
 fn rc_reuse(int ctx, int word, int moved) -> int {
     let o = object_of(ctx, word);
     if o == 0 {
         return 0;
     }
-    let kind = load8(o);
-    if moved != 0 && (kind == KIND_ENUM || kind == KIND_INSTANCE) {
-        let at = store_at(o);
-        let n = store_len(o);
-        let i = 0;
-        while i < n && i < 32 {
-            if (moved >> i) & 1 != 0 && may_name(o, i) {
-                rc(ctx, load64(wrapping_add(at, wrapping_mul(i, 8))), 0);
-            }
-            i = wrapping_add(i, 1);
-        }
-    }
-    rc(ctx, word, 1);
-    return 0;
+    return take(ctx, word, o, moved & 4294967295);
 }
 
-// `coil_native_rc_take(ctx, word, moved)`: as `rc_reuse`.
+// `coil_native_rc_take(ctx, word, moved)`: `take` of a word native code
+// read as an object of this heap whose owner is its last.
 #[no_alloc]
 fn rc_take(int ctx, int word, int moved) -> int {
-    return rc_reuse(ctx, word, moved);
+    return take(ctx, word, word & -2, moved & 4294967295);
 }
 
-// `coil_native_offer_slot(ctx, slot)`: `rc_reuse` keeps no slot.
+// `coil_native_offer_slot(ctx, slot)`: the allocation that follows did not
+// take the slot `take` kept: the placeholder goes, so it is the next free
+// one of its class.
 #[no_alloc]
 fn offer_slot(int ctx, int slot) -> int {
+    if slot != 0 {
+        free_slot(ctx, slot);
+    }
     return 0;
 }
 
@@ -9071,6 +9333,37 @@ fn vec_insert(int ctx, int o, int i, int x) -> int {
     return 0;
 }
 
+// Whether an array of form `tag` can hold the word `w` as it is.
+#[no_alloc]
+fn fits(int tag, int w) -> bool {
+    if tag == LAYOUT_ARRAY_BYTES_TAG {
+        return w >= 0 && w < 256;
+    }
+    return tag != LAYOUT_ARRAY_SINGLES_TAG || is_single(w);
+}
+
+// Array `o` of form `tag` moves to words.
+#[no_alloc]
+fn widen(int o, int tag) {
+    if tag == LAYOUT_ARRAY_BYTES_TAG {
+        unpack_bytes(o);
+    } else if tag == LAYOUT_ARRAY_SINGLES_TAG {
+        unpack_singles(o);
+    }
+}
+
+// Room for `n` more elements in array `o` of form `tag`; what it grows by
+// is counted as `push` counts it.
+#[no_alloc]
+fn make_room(int ctx, int o, int tag, int n) {
+    let cap = load64(wrapping_add(o, arr_cap_at(tag)));
+    reserve(o, n, false);
+    let now = load64(wrapping_add(o, arr_cap_at(tag)));
+    if now != cap {
+        let _ = note_grow(ctx, wrapping_mul(wrapping_sub(now, cap), arr_unit(tag)));
+    }
+}
+
 // `vec_fill(o, x, n)`: append `x` `n` times.
 #[no_alloc]
 fn vec_fill(int ctx, int o, int x, int n) -> int {
@@ -9078,21 +9371,109 @@ fn vec_fill(int ctx, int o, int x, int n) -> int {
     if tag < 0 || n <= 0 {
         return 0;
     }
-    if tag == LAYOUT_ARRAY_BYTES_TAG && x >= 0 && x < 256 {
-        reserve(o, n, false);
-        let len = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_LEN_AT));
-        memset(wrapping_add(load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT)), len), x, n);
-        store64(wrapping_add(o, LAYOUT_ARRAY_BYTES_LEN_AT), wrapping_add(len, n));
-        return 0;
+    if !fits(tag, x) {
+        widen(o, tag);
+        tag = LAYOUT_ARRAY_WORDS_TAG;
     }
-    if tag == LAYOUT_ARRAY_WORDS_TAG {
-        reserve(o, n, false);
+    make_room(ctx, o, tag, n);
+    let len = load64(wrapping_add(o, arr_len_at(tag)));
+    let unit = arr_unit(tag);
+    let to = wrapping_add(load64(wrapping_add(o, arr_ptr_at(tag))), wrapping_mul(len, unit));
+    if tag == LAYOUT_ARRAY_BYTES_TAG {
+        memset(to, x, n);
+    } else {
+        if tag == LAYOUT_ARRAY_WORDS_TAG {
+            store64(to, x);
+            store8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT), 1);
+            if load8(wrapping_add(o, LAYOUT_ARRAY_ELEM_KIND_AT)) != WORD_SCALAR {
+                let _ = own_times(ctx, x, n);
+            }
+        } else {
+            store32(to, coil_rt_narrow32(x));
+        }
+        // What is filled doubles.
+        let done = 1;
+        while done < n {
+            let more = wrapping_sub(n, done);
+            if more > done {
+                more = done;
+            }
+            memcpy(wrapping_add(to, wrapping_mul(done, unit)), to, wrapping_mul(more, unit));
+            done = wrapping_add(done, more);
+        }
     }
-    while n > 0 {
-        let _ = push(ctx, o, x);
-        n = wrapping_sub(n, 1);
-    }
+    store64(wrapping_add(o, arr_len_at(tag)), wrapping_add(len, n));
     return 0;
+}
+
+// `vec_extend_range(dst, src, from, to) -> int`: append the elements
+// `from..to` of the array `src`, or the bytes of a string, to `dst` and
+// return `to`. The same array on both sides, or a range `src` does not
+// have, appends nothing and returns `from`: the loop then runs scalar.
+#[no_alloc]
+fn extend_range(int ctx, int dst, int src, int from, int to) -> int {
+    let tag = arr_tag(dst);
+    if dst == src || tag < 0 || src == 0 || from < 0 || from > to {
+        return from;
+    }
+    let n = wrapping_sub(to, from);
+    let have = -1;
+    let at = 0;
+    if load8(src) == KIND_STRING {
+        if to > string_len(src) {
+            return from;
+        }
+        have = LAYOUT_ARRAY_BYTES_TAG;
+        at = string_bytes(src);
+    } else {
+        have = arr_tag(src);
+        if have < 0 || to > load64(wrapping_add(src, arr_len_at(have))) {
+            return from;
+        }
+        at = load64(wrapping_add(src, arr_ptr_at(have)));
+    }
+    if n == 0 {
+        return to;
+    }
+    if tag != have && have == LAYOUT_ARRAY_WORDS_TAG {
+        // One word that does not fit widens what `dst` has.
+        let i = from;
+        while i < to && fits(tag, load64(wrapping_add(at, wrapping_mul(i, 8)))) {
+            i = wrapping_add(i, 1);
+        }
+        if i < to {
+            widen(dst, tag);
+            tag = have;
+        }
+    }
+    if tag != have {
+        // The forms differ: `push` packs or widens each element.
+        make_room(ctx, dst, tag, n);
+        while from < to {
+            let w = 0;
+            if load8(src) == KIND_STRING {
+                w = load8(wrapping_add(at, from));
+            } else {
+                w = array_get(src, from);
+            }
+            let _ = push(ctx, dst, w);
+            from = wrapping_add(from, 1);
+        }
+        return to;
+    }
+    make_room(ctx, dst, tag, n);
+    let unit = arr_unit(tag);
+    let len = load64(wrapping_add(dst, arr_len_at(tag)));
+    let into = wrapping_add(load64(wrapping_add(dst, arr_ptr_at(tag))), wrapping_mul(len, unit));
+    memcpy(into, wrapping_add(at, wrapping_mul(from, unit)), wrapping_mul(n, unit));
+    store64(wrapping_add(dst, arr_len_at(tag)), wrapping_add(len, n));
+    if tag == LAYOUT_ARRAY_WORDS_TAG && load8(wrapping_add(src, LAYOUT_ARRAY_REFS_AT)) != 0 {
+        store8(wrapping_add(dst, LAYOUT_ARRAY_REFS_AT), 1);
+        if load8(wrapping_add(dst, LAYOUT_ARRAY_ELEM_KIND_AT)) != WORD_SCALAR {
+            let _ = own_words(ctx, into, n);
+        }
+    }
+    return to;
 }
 
 // Where array `o`'s elements are and how many (its length's cell) and how
@@ -9275,7 +9656,7 @@ fn vec_stamp(int ctx, int v, int kinds) -> int {
         if (kinds == WORD_SCALAR || kinds == WORD_POINTER) && load8(ek) == 0 {
             store8(ek, kinds);
         } else if kinds == WORD_F32 {
-            store8(ek, WORD_F32);
+            let _ = pack_singles(o);
         }
         return 0;
     }
@@ -17378,8 +17759,8 @@ fn ki_insert(int ctx, int t, int hashes, int live, int h) -> int {
     if wrapping_add(used, 1) << MAP_LOAD_SHIFT > cap {
         cap = ki_rebuild(ctx, t, hashes, live, 1);
     }
-    lane_push(ctx, hashes, h);
-    lane_push(ctx, live, 1);
+    let _ = push(ctx, hashes, h);
+    let _ = push(ctx, live, 1);
     if ki_place(ctx, t, cap, h, s) == 1 {
         let _ = ki_set(t, cap, wrapping_add(ki_word(t, cap), 1));
     }

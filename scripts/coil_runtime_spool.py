@@ -13,6 +13,7 @@ it in a directory of its own: output, exit status and files must match.
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -86,7 +87,8 @@ def main():
     table = tomllib.loads((spool / "coil.toml").read_text(encoding="utf-8"))["dependencies"]
     roots = clone(deps, table)
     if not (spool / ".bootstrap/tls-native/native/libtls.a").exists():
-        subprocess.run(["bash", "scripts/fetch_tls.sh", triple], cwd=spool, check=True)
+        # By its path: Windows looks in System32, where `bash` is WSL's, first.
+        subprocess.run([shutil.which("bash"), "scripts/fetch_tls.sh", triple], cwd=spool, check=True)
     ends = []
     for name, mode in (("hosted", []), ("coil", ["--runtime", "coil"])):
         out = spool / f"spool-{name}{EXE}"

@@ -1,0 +1,58 @@
+// The order of the `drop`s a value owes when its scope ends, and when its
+// strategy leaves them for the program's end: of fields, of objects those
+// hold and of elements.
+use io::sync::print;
+use string::format;
+
+class Leaf {
+    pub id: int,
+}
+
+impl Leaf {
+    fn drop() {
+        let _ = print(format("drop %i\n", self.id));
+    }
+}
+
+class Branch {
+    pub leaf: Leaf,
+    pub x: int,
+}
+
+class Tree {
+    pub branch: Branch,
+    pub leaf: Leaf,
+    pub more: Vec<Leaf>,
+    pub maybe: Option<Leaf>,
+}
+
+#[inline(never)]
+fn grow(int n) -> Tree {
+    return new Tree(
+        new Branch(new Leaf(n + 1), 2),
+        new Leaf(n + 2),
+        [new Leaf(n + 3), new Leaf(n + 4)],
+        Some(new Leaf(n + 5)),
+    );
+}
+
+#[inline(never)]
+fn fields(int n) -> int {
+    let t = grow(n);
+    return t.leaf.id + t.branch.x;
+}
+
+#[inline(never)]
+fn elements(int n) -> int {
+    let all: Vec<Tree> = [grow(n), grow(n + 10)];
+    let first = all[0];
+    all.push(first);
+    return all.len() + first.leaf.id;
+}
+
+fn main() {
+    let a = fields(0);
+    let _ = print(format("fields %i\n", a));
+    let b = elements(20);
+    let _ = print(format("elements %i\n", b));
+}
