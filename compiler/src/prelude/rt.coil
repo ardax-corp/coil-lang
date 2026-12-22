@@ -132,6 +132,10 @@ const JOB_HEAPS = false;
 // Nothing collects (`none`, `arena`).
 const NO_COLLECT = false;
 
+// The program is a library, whose host may map the heap's chunks itself
+// (`coil_set_chunk_allocator`).
+const HOST_CHUNKS = false;
+
 // ---------------------------------------------------------------------
 // The target system. What POSIX has comes first, then what the systems'
 // C libraries differ in, and Windows with functions of the same names;
@@ -2621,8 +2625,17 @@ comptime if target::os() != "windows" {
     // `n` bytes of address space, whose memory `region_use` takes; 0: none.
     #[no_alloc]
     fn region_new(int n) -> int {
-        let at = map_new(n);
-        if at != 0 && NO_DUMP != 0 {
+        // It starts where a chunk does.
+        let all = map_new(wrapping_add(n, 65536));
+        if all == 0 {
+            return 0;
+        }
+        let at = wrapping_add(all, 65535) & -65536;
+        if at != all {
+            let _ = munmap(all, wrapping_sub(at, all));
+        }
+        let _ = munmap(wrapping_add(at, n), wrapping_sub(wrapping_add(all, 65536), at));
+        if NO_DUMP != 0 {
             let _ = madvise(at, n, NO_DUMP);
             let _ = madvise(at, 1048576, DUMP);
         }
@@ -2829,6 +2842,9 @@ const RT_DUE_BUSY = 216;
 
 // Whether standard input was made ready (as `RT_STDOUT`).
 const RT_STDIN = 240;
+
+// The heap's chunks of the host's own (`HC_*`; 0: the region's).
+const RT_HOST = 248;
 
 const RT_UNITS = 256;
 
@@ -3222,6 +3238,16 @@ const G_STACKS_CAP = 1064;
 // runs their memory natives (`st_service`), and a word they do not use.
 const G_SERVICES = 1072;
 
+// The host's functions for heap chunks and their `user`, and whether a heap
+// took its first.
+const G_CHUNK_MAP = 944;
+
+const G_CHUNK_UNMAP = 952;
+
+const G_CHUNK_USER = 960;
+
+const G_CHUNKED = 968;
+
 const GI_RESTORE = 1;
 
 const GI_WINCH = 2;
@@ -3260,6 +3286,36 @@ const FREE_BATCH = 16;
 const CHUNK = 65536;
 
 const REGION = 68719476736;
+
+// The chunks a host maps: how many addresses they may be in, how many bytes
+// one mapping has (16 chunks, wherever it starts) and how many the heap
+// takes.
+const HOST_SPAN = 281474976710656;
+
+const HOST_MAP = 1114112;
+
+const HOST_MAX = 1048576;
+
+// Of such a heap: the chunks in the order they came (`RT_NEXT` counts
+// them), what is left of the last mapping, a list of the mappings, the lock
+// of these, and the chunk table over all addresses, followed by each
+// chunk's number. On Windows a byte per 32 MiB tells which of its pages
+// can be read.
+const HC_CHUNKS = 0;
+
+const HC_FROM = 8;
+
+const HC_END = 16;
+
+const HC_MAPS = 24;
+
+const HC_LOCK = 48;
+
+const HC_TABLE = 56;
+
+const HC_READY = 64;
+
+const HC_BYTES = 72;
 
 // Header kinds (`machine::memory::Object::kind`).
 // The head of a listed block: the next, the one before, what it is (`BT_*`)
@@ -3790,24 +3846,33 @@ fn init(int ctx, int argc, int argv) -> int {
     if load64(wrapping_add(rt, RT_BORN)) == BORN_TRACED {
         store64(wrapping_add(coil_rt_global(), G_TRACE), 1);
     }
-    let lo = region_new(REGION);
-    if lo == 0 {
-        return 0;
-    }
-    let side = map_new(REGION >> 13);
-    if side == 0 {
-        return 0;
+    let lo = CHUNK;
+    let span = HOST_SPAN;
+    let next = 0;
+    let side = 0;
+    if HOST_CHUNKS && host_heap(rt) != 0 {
+        side = load64(wrapping_add(load64(wrapping_add(rt, RT_HOST)), HC_TABLE));
+    } else {
+        span = REGION;
+        lo = region_new(REGION);
+        next = lo;
+        side = map_new(REGION >> 13);
+        if lo == 0 || side == 0 {
+            return 0;
+        }
+        // An entry is found by the address alone.
+        side = wrapping_sub(side, wrapping_mul(lo >> 16, 8));
     }
     // Without one the program runs on the stack `main` has.
     store64(wrapping_add(rt, RT_MAIN_STACK), stack_make(DEEP_STACK_BYTES));
     store64(wrapping_add(rt, RT_LO), lo);
-    store64(wrapping_add(rt, RT_HI), wrapping_add(lo, REGION));
-    store64(wrapping_add(rt, RT_NEXT), lo);
+    store64(wrapping_add(rt, RT_HI), wrapping_add(lo, span));
+    store64(wrapping_add(rt, RT_NEXT), next);
     store64(wrapping_add(rt, RT_SIDE), side);
     store64(wrapping_add(rt, RT_GC_ROOM), gc_room(ctx, 0));
     let h = load64(wrapping_add(ctx, LAYOUT_CTX_HEAP));
     store64(wrapping_add(h, LAYOUT_HEAP_SLAB_LO), lo);
-    store64(wrapping_add(h, LAYOUT_HEAP_SLAB_HI), wrapping_add(lo, REGION));
+    store64(wrapping_add(h, LAYOUT_HEAP_SLAB_HI), wrapping_add(lo, span));
     if !KEEPS_ALL {
         store8(wrapping_add(h, LAYOUT_HEAP_FREE_GATE), 1);
     }
@@ -4035,11 +4100,7 @@ fn chunk_take(int rt, int p) -> int {
     let _ = pool_spin(p, 1);
     let chunk = load64(first);
     if chunk != 0 {
-        let next = chunk_entry(rt, chunk) >> 32;
-        if next != 0 {
-            next = wrapping_add(load64(wrapping_add(rt, RT_LO)), wrapping_sub(next, 1) << 16);
-        }
-        store64(first, next);
+        store64(first, ((chunk_entry(rt, chunk) >> 32) & 4294967295) << 16);
     }
     let _ = pool_spin(p, 0);
     return chunk;
@@ -4048,15 +4109,9 @@ fn chunk_take(int rt, int p) -> int {
 // Job chunk `chunk`, whose slots are zero again, is free for another job.
 #[no_alloc]
 fn chunk_give(int rt, int p, int chunk) -> int {
-    let lo = load64(wrapping_add(rt, RT_LO));
     let first = wrapping_add(p, P_CHUNKS);
     let _ = pool_spin(p, 1);
-    let next = load64(first);
-    if next != 0 {
-        next = wrapping_add(wrapping_sub(next, lo) >> 16, 1);
-    }
-    let index = wrapping_sub(chunk, lo) >> 16;
-    store64(wrapping_add(load64(wrapping_add(rt, RT_SIDE)), wrapping_mul(index, 8)), next << 32);
+    store64(chunk_cell(rt, chunk), (load64(first) >> 16) << 32);
     store64(first, chunk);
     let _ = pool_spin(p, 0);
     return 0;
@@ -4131,8 +4186,8 @@ fn slot(int ctx, int class) -> int {
         chunk = chunk_take(rt, p);
     }
     if chunk == 0 {
-        chunk = fetch_add64(wrapping_add(from, RT_NEXT), CHUNK);
-        if wrapping_add(chunk, CHUNK) > load64(wrapping_add(rt, RT_HI)) || !region_use(chunk, CHUNK) {
+        chunk = chunk_new(from);
+        if chunk == 0 {
             out_of_memory();
             return 0;
         }
@@ -4140,7 +4195,6 @@ fn slot(int ctx, int class) -> int {
     let _ = gc_spend(ctx, CHUNK);
     let m = magic(size);
     let count = wrapping_mul(CHUNK, m) >> 32;
-    let index = wrapping_sub(chunk, load64(wrapping_add(rt, RT_LO))) >> 16;
     let mixed = 0;
     if load64(wrapping_add(rt, RT_HOME)) != 0 {
         mixed = CHUNK_MIXED;
@@ -4149,10 +4203,7 @@ fn slot(int ctx, int class) -> int {
         mixed = mixed | CHUNK_JOB;
         list_push(wrapping_add(job, JH_CHUNKS), chunk);
     }
-    store64(
-        wrapping_add(load64(wrapping_add(rt, RT_SIDE)), wrapping_mul(index, 8)),
-        size | (class << 16) | mixed | (m << 32),
-    );
+    store64(chunk_cell(rt, chunk), size | (class << 16) | mixed | (m << 32));
     store64(wrapping_add(cursor, LAYOUT_BUMP_END), wrapping_add(chunk, wrapping_mul(count, size)));
     if HOOK_TAKE {
         store64(wrapping_add(cursor, LAYOUT_BUMP_NEXT), chunk);
@@ -4165,12 +4216,27 @@ fn slot(int ctx, int class) -> int {
     return chunk;
 }
 
+// Where the chunk table's entry for the slot at `o` is.
+#[inline(always)]
+#[no_alloc]
+fn chunk_cell(int rt, int o) -> int {
+    return wrapping_add(load64(wrapping_add(rt, RT_SIDE)), wrapping_mul(o >> 16, 8));
+}
+
 // The chunk table's entry for the slot at `o` (0: none).
 #[inline(always)]
 #[no_alloc]
 fn chunk_entry(int rt, int o) -> int {
-    let index = wrapping_sub(o, load64(wrapping_add(rt, RT_LO))) >> 16;
-    return load64(wrapping_add(load64(wrapping_add(rt, RT_SIDE)), wrapping_mul(index, 8)));
+    comptime if target::os() == "windows" {
+        // A table over all addresses can be read where chunks are.
+        let h = load64(wrapping_add(rt, RT_HOST));
+        if HOST_CHUNKS &&
+           h != 0 &&
+           load8(wrapping_add(load64(wrapping_add(h, HC_READY)), o >> 25)) == 0 {
+            return 0;
+        }
+    }
+    return load64(chunk_cell(rt, o));
 }
 
 // Clear the `gc::Weak` handles that name `o`, which goes.
@@ -4200,11 +4266,7 @@ fn free_slot(int ctx, int o) {
     }
     let entry = chunk_entry(rt, o);
     if entry & CHUNK_MIXED == 0 && load64(wrapping_add(rt, RT_HOME)) != 0 {
-        let index = wrapping_sub(o, load64(wrapping_add(rt, RT_LO))) >> 16;
-        store64(
-            wrapping_add(load64(wrapping_add(rt, RT_SIDE)), wrapping_mul(index, 8)),
-            entry | CHUNK_MIXED,
-        );
+        store64(chunk_cell(rt, o), entry | CHUNK_MIXED);
     }
     let class = (entry >> 16) & 255;
     let cursors = load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_BUMPS));
@@ -4238,7 +4300,7 @@ fn find_object(int rt, int w) -> int {
         return 0;
     }
     let e = chunk_entry(rt, o);
-    let off = wrapping_sub(o, lo) & 65535;
+    let off = o & 65535;
     let index = wrapping_mul(off, e >> 32) >> 32;
     if e == 0 || wrapping_mul(index, e & 65535) != off || load8(o) == 0 {
         return 0;
@@ -4348,6 +4410,162 @@ fn list_push(int list, int o) {
     }
     store64(wrapping_add(load64(list), wrapping_mul(top, 8)), o);
     store64(wrapping_add(list, 8), wrapping_add(top, 1));
+}
+
+// The heap's chunks are its host's when it set an allocator: 0 when it has
+// not. The first heap settles it for the process.
+#[no_alloc]
+fn host_heap(int rt) -> int {
+    let g = coil_rt_global();
+    let _ = g_lock(1);
+    store64(wrapping_add(g, G_CHUNKED), 1);
+    let _ = g_lock(0);
+    if load64(wrapping_add(g, G_CHUNK_MAP)) == 0 {
+        return 0;
+    }
+    let h = calloc(1, HC_BYTES);
+    if h == 0 {
+        out_of_memory();
+    }
+    let chunks = map_new(wrapping_mul(HOST_MAX, 8));
+    let table = region_new(HOST_SPAN >> 12);
+    if chunks == 0 || table == 0 {
+        out_of_memory();
+    }
+    store64(wrapping_add(h, HC_CHUNKS), chunks);
+    store64(wrapping_add(h, HC_TABLE), table);
+    comptime if target::os() == "windows" {
+        let ready = map_new(HOST_SPAN >> 25);
+        if ready == 0 {
+            out_of_memory();
+        }
+        store64(wrapping_add(h, HC_READY), ready);
+    }
+    store64(wrapping_add(rt, RT_HOST), h);
+    return h;
+}
+
+// The next chunk the host maps for the heap `h` of state `rt`, or 0.
+#[no_alloc]
+fn host_chunk(int rt, int h) -> int {
+    let at = load64(wrapping_add(h, HC_FROM));
+    if wrapping_add(at, CHUNK) > load64(wrapping_add(h, HC_END)) {
+        let g = coil_rt_global();
+        let m = coil_rt_call2(
+            load64(wrapping_add(g, G_CHUNK_MAP)),
+            HOST_MAP,
+            load64(wrapping_add(g, G_CHUNK_USER)),
+        );
+        if m <= 0 || wrapping_add(m, HOST_MAP) > HOST_SPAN {
+            return 0;
+        }
+        list_push(wrapping_add(h, HC_MAPS), m);
+        at = wrapping_add(m, 65535) & -65536;
+        store64(wrapping_add(h, HC_END), wrapping_add(m, HOST_MAP));
+    }
+    store64(wrapping_add(h, HC_FROM), wrapping_add(at, CHUNK));
+    let k = load64(wrapping_add(rt, RT_NEXT));
+    if k >= HOST_MAX {
+        return 0;
+    }
+    let number = wrapping_add(host_numbers(h), wrapping_mul(at >> 16, 8));
+    comptime if target::os() == "windows" {
+        let ready = wrapping_add(load64(wrapping_add(h, HC_READY)), at >> 25);
+        if load8(ready) == 0 {
+            let table = load64(wrapping_add(h, HC_TABLE));
+            let page = (at >> 25) << 12;
+            if !region_use(wrapping_add(table, page), 4096) ||
+               !region_use(wrapping_add(host_numbers(h), page), 4096) {
+                return 0;
+            }
+            store8(ready, 1);
+        }
+    }
+    store64(number, k);
+    store64(wrapping_add(load64(wrapping_add(h, HC_CHUNKS)), wrapping_mul(k, 8)), at);
+    let _ = fetch_add64(wrapping_add(rt, RT_NEXT), 1);
+    return at;
+}
+
+// Where the numbers of heap `h`'s chunks are, by address as its table.
+#[no_alloc]
+fn host_numbers(int h) -> int {
+    return wrapping_add(load64(wrapping_add(h, HC_TABLE)), HOST_SPAN >> 13);
+}
+
+// Give heap `h`'s mappings back to the host, and what it kept of them.
+#[no_alloc]
+fn host_gone(int h) -> int {
+    let g = coil_rt_global();
+    let maps = load64(wrapping_add(h, HC_MAPS));
+    let n = load64(wrapping_add(h, wrapping_add(HC_MAPS, 8)));
+    while n > 0 {
+        n = wrapping_sub(n, 1);
+        let _ = coil_rt_call3(
+            load64(wrapping_add(g, G_CHUNK_UNMAP)),
+            load64(wrapping_add(maps, wrapping_mul(n, 8))),
+            HOST_MAP,
+            load64(wrapping_add(g, G_CHUNK_USER)),
+        );
+    }
+    free(maps);
+    let _ = unmap(load64(wrapping_add(h, HC_CHUNKS)), wrapping_mul(HOST_MAX, 8));
+    let _ = unmap(load64(wrapping_add(h, HC_TABLE)), HOST_SPAN >> 12);
+    if load64(wrapping_add(h, HC_READY)) != 0 {
+        let _ = unmap(load64(wrapping_add(h, HC_READY)), HOST_SPAN >> 25);
+    }
+    free(h);
+    return 0;
+}
+
+// The heap a new chunk of `CHUNK` bytes is for is that of home state `rt`;
+// 0: there is none to be had.
+#[no_alloc]
+fn chunk_new(int rt) -> int {
+    let h = load64(wrapping_add(rt, RT_HOST));
+    if HOST_CHUNKS && h != 0 {
+        while cas64(wrapping_add(h, HC_LOCK), 0, 1) != 0 {
+            let _ = sched_yield();
+        }
+        let chunk = host_chunk(rt, h);
+        let _ = cas64(wrapping_add(h, HC_LOCK), 1, 0);
+        return chunk;
+    }
+    let chunk = fetch_add64(wrapping_add(rt, RT_NEXT), CHUNK);
+    if wrapping_add(chunk, CHUNK) > load64(wrapping_add(rt, RT_HI)) || !region_use(chunk, CHUNK) {
+        return 0;
+    }
+    return chunk;
+}
+
+// How many chunks the heap of home state `rt` has.
+#[no_alloc]
+fn chunk_count(int rt) -> int {
+    let next = load64(wrapping_add(rt, RT_NEXT));
+    if HOST_CHUNKS && load64(wrapping_add(rt, RT_HOST)) != 0 {
+        return next;
+    }
+    return wrapping_sub(next, load64(wrapping_add(rt, RT_LO))) >> 16;
+}
+
+// Chunk number `k` of them.
+#[no_alloc]
+fn chunk_at(int rt, int k) -> int {
+    let h = load64(wrapping_add(rt, RT_HOST));
+    if HOST_CHUNKS && h != 0 {
+        return load64(wrapping_add(load64(wrapping_add(h, HC_CHUNKS)), wrapping_mul(k, 8)));
+    }
+    return wrapping_add(load64(wrapping_add(rt, RT_LO)), k << 16);
+}
+
+// The number of the chunk that slot `o` is in.
+#[no_alloc]
+fn chunk_number(int rt, int o) -> int {
+    let h = load64(wrapping_add(rt, RT_HOST));
+    if HOST_CHUNKS && h != 0 {
+        return load64(wrapping_add(host_numbers(h), wrapping_mul(o >> 16, 8)));
+    }
+    return wrapping_sub(o, load64(wrapping_add(rt, RT_LO))) >> 16;
 }
 
 // Push object `o` on the release work list.
@@ -12793,10 +13011,10 @@ fn cleanup_rest(int ctx, int late) -> int {
     if list == 0 {
         out_of_memory();
     }
-    let lo = load64(wrapping_add(rt, RT_LO));
-    let chunk = load64(wrapping_add(rt, RT_NEXT));
-    while chunk > lo {
-        chunk = wrapping_sub(chunk, CHUNK);
+    let chunks = chunk_count(rt);
+    while chunks > 0 {
+        chunks = wrapping_sub(chunks, 1);
+        let chunk = chunk_at(rt, chunks);
         if late != 0 || !threads || chunk_entry(rt, chunk) & CHUNK_MIXED == 0 {
             let _ = cleanup_plan(ctx, list, chunk, late);
         }
@@ -15045,6 +15263,7 @@ fn th_context(int ctx) -> int {
     let rt = wrapping_add(c, at_state);
     // The heap's bounds and tables, the entries, the types, the texts.
     memcpy(rt, from, RT_WORK);
+    store64(wrapping_add(rt, RT_HOST), load64(wrapping_add(from, RT_HOST)));
     memcpy(wrapping_add(rt, RT_ARGC), wrapping_add(from, RT_ARGC), 48);
     store64(wrapping_add(rt, RT_REPORT), load64(wrapping_add(from, RT_REPORT)));
     memcpy(wrapping_add(rt, RT_CLASSES), wrapping_add(from, RT_CLASSES), 256);
@@ -15866,11 +16085,7 @@ fn job_heap_end(int ctx) -> int {
         let chunk = wd(load64(chunks), i);
         let e = chunk_entry(rt, chunk);
         if stays {
-            let index = wrapping_sub(chunk, load64(wrapping_add(rt, RT_LO))) >> 16;
-            store64(
-                wrapping_add(load64(wrapping_add(rt, RT_SIDE)), wrapping_mul(index, 8)),
-                e & (-1 ^ CHUNK_JOB),
-            );
+            store64(chunk_cell(rt, chunk), e & (-1 ^ CHUNK_JOB));
         } else {
             let size = e & 65535;
             let end = wrapping_add(chunk, wrapping_mul(coil_rt_udiv(CHUNK, size), size));
@@ -17963,10 +18178,10 @@ fn claim(int ctx, int pc, int word) -> int {
 fn heap_bytes(int ctx) -> int {
     let rt = state(ctx);
     let total = 0;
-    let lo = load64(wrapping_add(rt, RT_LO));
-    let chunk = load64(wrapping_add(home(rt), RT_NEXT));
-    while chunk > lo {
-        chunk = wrapping_sub(chunk, CHUNK);
+    let chunks = chunk_count(home(rt));
+    while chunks > 0 {
+        chunks = wrapping_sub(chunks, 1);
+        let chunk = chunk_at(home(rt), chunks);
         let size = chunk_entry(rt, chunk) & 65535;
         let o = chunk;
         if size != 0 {
@@ -18172,8 +18387,7 @@ const CY_STAYS = 1152921504606846977;
 fn cy_cell(int ctx, int w, int o) -> int {
     let rt = state(ctx);
     let e = chunk_entry(rt, o);
-    let off = wrapping_sub(o, load64(wrapping_add(rt, RT_LO)));
-    let at = wrapping_add(load64(wrapping_add(w, CY_TABLE)), wrapping_mul(off >> 16, 8));
+    let at = wrapping_add(load64(wrapping_add(w, CY_TABLE)), wrapping_mul(chunk_number(rt, o), 8));
     if load64(at) == 0 {
         let cells = calloc(wrapping_add(wrapping_mul(CHUNK, e >> 32) >> 32, 1), 4);
         if cells == 0 {
@@ -18181,7 +18395,7 @@ fn cy_cell(int ctx, int w, int o) -> int {
         }
         store64(at, cells);
     }
-    let index = wrapping_mul(off & 65535, e >> 32) >> 32;
+    let index = wrapping_mul(o & 65535, e >> 32) >> 32;
     return wrapping_add(load64(at), wrapping_mul(index, 4));
 }
 
@@ -18529,8 +18743,7 @@ fn cy_policy(int ctx, int w) -> int {
 #[no_alloc]
 fn cy_walk(int ctx, int shared) -> int {
     let rt = state(ctx);
-    let lo = load64(wrapping_add(rt, RT_LO));
-    let chunks = wrapping_sub(load64(wrapping_add(home(rt), RT_NEXT)), lo) >> 16;
+    let chunks = chunk_count(home(rt));
     let w = calloc(1, CY_BYTES);
     if w == 0 {
         out_of_memory();
@@ -18543,7 +18756,7 @@ fn cy_walk(int ctx, int shared) -> int {
     let steps = load64(wrapping_add(home(rt), RT_MAX_DEPTH));
     let c = 0;
     while c < chunks {
-        let chunk = wrapping_add(lo, c << 16);
+        let chunk = chunk_at(home(rt), c);
         let size = chunk_entry(rt, chunk) & 65535;
         let left = 0;
         if size != 0 {
@@ -19088,19 +19301,20 @@ fn tr_mark(int m, int o) -> int {
 fn tr_range(int ctx, int m, int from, int to) -> int {
     let rt = state(ctx);
     let lo = load64(wrapping_add(rt, RT_LO));
-    let hi = load64(wrapping_add(home(rt), RT_NEXT));
-    let side = load64(wrapping_add(rt, RT_SIDE));
+    let hi = load64(wrapping_add(rt, RT_HI));
+    if load64(wrapping_add(rt, RT_HOST)) == 0 {
+        hi = load64(wrapping_add(home(rt), RT_NEXT));
+    }
     let at = wrapping_add(from, 7) & -8;
     to = wrapping_sub(to, 7);
     while at < to {
         let w = load64(at);
         at = wrapping_add(at, 8);
         if w >= lo && w < hi {
-            let off = wrapping_sub(w, lo);
-            let e = load64(wrapping_add(side, wrapping_mul(off >> 16, 8)));
+            let e = chunk_entry(rt, w);
             if e != 0 {
-                let i = wrapping_mul(off & 65535, e >> 32) >> 32;
-                let o = wrapping_add(wrapping_add(lo, off & -65536), wrapping_mul(i, e & 65535));
+                let i = wrapping_mul(w & 65535, e >> 32) >> 32;
+                let o = wrapping_add(w & -65536, wrapping_mul(i, e & 65535));
                 if load8(o) != 0 {
                     let _ = tr_mark(m, o);
                 }
@@ -19229,12 +19443,12 @@ fn tr_object(int ctx, int m, int o) -> int {
 #[no_alloc]
 fn tr_heap(int ctx, int m, int weaks, int how) -> int {
     let rt = state(ctx);
-    let lo = load64(wrapping_add(rt, RT_LO));
-    let chunk = load64(wrapping_add(home(rt), RT_NEXT));
+    let chunks = chunk_count(home(rt));
     let xcount = wrapping_add(rt, RT_XCOUNT);
     let counted = 0;
-    while chunk > lo {
-        chunk = wrapping_sub(chunk, CHUNK);
+    while chunks > 0 {
+        chunks = wrapping_sub(chunks, 1);
+        let chunk = chunk_at(home(rt), chunks);
         let size = chunk_entry(rt, chunk) & 65535;
         let o = chunk;
         let end = chunk;
@@ -19660,14 +19874,32 @@ fn os_call(int id, int a0, int a1, int a2) -> int {
     if id >= 293 && id <= 295 {
         page = sysconf(SC_PAGE);
     }
+    // A host that maps the heap's chunks maps these too. It cannot be asked
+    // to take pages back or to protect them.
+    let g = coil_rt_global();
+    let hosts = HOST_CHUNKS && load64(wrapping_add(g, G_CHUNK_MAP)) != 0;
     if id == 291 {
         if a0 <= 0 {
             return 0;
         }
+        if hosts {
+            return coil_rt_call2(
+                load64(wrapping_add(g, G_CHUNK_MAP)),
+                a0,
+                load64(wrapping_add(g, G_CHUNK_USER)),
+            );
+        }
         return map_new(a0);
     }
     if id == 292 {
-        if a0 != 0 && a1 > 0 {
+        if hosts && a0 != 0 && a1 > 0 {
+            let _ = coil_rt_call3(
+                load64(wrapping_add(g, G_CHUNK_UNMAP)),
+                a0,
+                a1,
+                load64(wrapping_add(g, G_CHUNK_USER)),
+            );
+        } else if a0 != 0 && a1 > 0 {
             let _ = munmap(a0, a1);
         }
         return 0;
@@ -19678,14 +19910,14 @@ fn os_call(int id, int a0, int a1, int a2) -> int {
             memset(a0, 0, a1);
             let from = wrapping_add(a0, wrapping_sub(page, 1)) & wrapping_neg(page);
             let to = wrapping_add(a0, a1) & wrapping_neg(page);
-            if to > from {
+            if to > from && !hosts {
                 let _ = madvise(from, wrapping_sub(to, from), 4);
             }
         }
         return 0;
     }
     if id == 294 {
-        if a0 == 0 || a1 <= 0 || a0 & wrapping_sub(page, 1) != 0 || a2 < 0 || a2 > 2 {
+        if hosts || a0 == 0 || a1 <= 0 || a0 & wrapping_sub(page, 1) != 0 || a2 < 0 || a2 > 2 {
             return 0;
         }
         let access = a2;
@@ -25315,10 +25547,10 @@ fn em_set_heap_limit(int ctx, int bytes) -> int {
 fn heap_objects(int ctx) -> int {
     let rt = state(ctx);
     let total = 0;
-    let lo = load64(wrapping_add(rt, RT_LO));
-    let chunk = load64(wrapping_add(rt, RT_NEXT));
-    while chunk > lo {
-        chunk = wrapping_sub(chunk, CHUNK);
+    let chunks = chunk_count(rt);
+    while chunks > 0 {
+        chunks = wrapping_sub(chunks, 1);
+        let chunk = chunk_at(rt, chunks);
         let size = chunk_entry(rt, chunk) & 65535;
         let left = 0;
         if size != 0 {
@@ -25472,7 +25704,19 @@ fn em_set_chunk_allocator(int map, int unmap, int user) -> int {
     if map == 0 || unmap == 0 {
         return em_fail(MSG_EM_CHUNK_BOTH);
     }
-    return em_fail(MSG_EM_CHUNK_NONE);
+    let g = coil_rt_global();
+    let _ = g_lock(1);
+    let late = load64(wrapping_add(g, G_CHUNKED)) != 0 || load64(wrapping_add(g, G_CHUNK_MAP)) != 0;
+    if !late {
+        store64(wrapping_add(g, G_CHUNK_USER), user);
+        store64(wrapping_add(g, G_CHUNK_UNMAP), unmap);
+        store64(wrapping_add(g, G_CHUNK_MAP), map);
+    }
+    let _ = g_lock(0);
+    if late {
+        return em_fail(MSG_EM_CHUNK_LATE);
+    }
+    return 1;
 }
 
 #[no_alloc]
@@ -25815,10 +26059,10 @@ fn obj_gone(int o) -> int {
 #[no_alloc]
 fn em_gone(int ctx) -> int {
     let rt = state(ctx);
-    let lo = load64(wrapping_add(rt, RT_LO));
-    let chunk = load64(wrapping_add(rt, RT_NEXT));
-    while chunk > lo {
-        chunk = wrapping_sub(chunk, CHUNK);
+    let chunks = chunk_count(rt);
+    while chunks > 0 {
+        chunks = wrapping_sub(chunks, 1);
+        let chunk = chunk_at(rt, chunks);
         let size = chunk_entry(rt, chunk) & 65535;
         let left = 0;
         if size != 0 {
@@ -25832,8 +26076,13 @@ fn em_gone(int ctx) -> int {
             }
         }
     }
-    let _ = unmap(lo, REGION);
-    let _ = unmap(load64(wrapping_add(rt, RT_SIDE)), REGION >> 13);
+    if load64(wrapping_add(rt, RT_HOST)) != 0 {
+        let _ = host_gone(load64(wrapping_add(rt, RT_HOST)));
+    } else {
+        let lo = load64(wrapping_add(rt, RT_LO));
+        let _ = unmap(lo, REGION);
+        let _ = unmap(chunk_cell(rt, lo), REGION >> 13);
+    }
     let _ = stack_drop(load64(wrapping_add(rt, RT_MAIN_STACK)), DEEP_STACK_BYTES);
     let p = load64(wrapping_add(rt, RT_POOL));
     if p != 0 {

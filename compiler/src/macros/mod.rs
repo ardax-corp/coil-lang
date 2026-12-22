@@ -309,7 +309,8 @@ std::thread_local! {
 
 /// The runtime this thread compiles next is for a program under `memory`
 /// and calls its strategy's `hooks` (their qualified names, [`RT_HOOKS`]).
-pub fn set_rt_strategy(memory: common::MemoryStrategy, hooks: &[&str]) {
+/// A `library`'s heap may be the host's memory.
+pub fn set_rt_strategy(memory: common::MemoryStrategy, hooks: &[&str], library: bool) {
     let policy = crate::bootstrap_memory_capabilities(memory);
     let mut on: Vec<&str> = RT_HOOKS.iter().filter(|(name, _)| hooks.iter().any(|h| h.rsplit("::").next() == Some(name))).map(|(_, flag)| *flag).collect();
     on.dedup();
@@ -323,6 +324,9 @@ pub fn set_rt_strategy(memory: common::MemoryStrategy, hooks: &[&str]) {
     // that hands out the slots itself knows no job.
     if !policy.counts_all && !policy.traces && !on.iter().any(|flag| matches!(*flag, "HOOK_ALLOC" | "HOOK_TAKE" | "HOOK_GIVE")) {
         on.push("JOB_HEAPS");
+    }
+    if library {
+        on.push("HOST_CHUNKS");
     }
     RT_HOOKED.set(None);
     if on.is_empty() {
