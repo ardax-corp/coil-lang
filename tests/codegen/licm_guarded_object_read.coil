@@ -1,0 +1,42 @@
+// A pair loop (`j = i + 1`) reading a field of an element's field at -O2:
+// the element read moves out of the inner loop behind its guard, and the
+// field read through it stays behind that guard too, where the loop runs
+// no iteration on the last `i` (#3501).
+use tests::assert;
+
+class V {
+    pub x: float,
+}
+
+class P {
+    pub pos: V,
+}
+
+fn least(Vec<P> s) -> float {
+    let best = 1000.0;
+    let i = 0;
+    while i < s.len() {
+        let j = i + 1;
+        while j < s.len() {
+            let a = s[i].pos;
+            let b = s[j].pos;
+            let d = b.x - a.x;
+            if d < best {
+                best = d;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return best;
+}
+
+test("pair loop over nested fields") {
+    let v: Vec<P> = [];
+    let i = 0;
+    while i < 3 {
+        v.push(new P(new V(i as float)));
+        i += 1;
+    }
+    assert!(least(v) == 1.0);
+}
