@@ -90,6 +90,10 @@ pub struct LibraryConfig {
     /// Keys of libraries this one's docs may link to.
     #[serde(default)]
     pub deps: Vec<String>,
+    /// Dependencies imported under a prefix: prefix = library key
+    /// (`stdlib = "stdlib"` for `use stdlib::io::sync`).
+    #[serde(default)]
+    pub prefixes: BTreeMap<String, String>,
     /// `true`: the compiler's builtin modules embedded in coil-doc; a path:
     /// read them from that coil-lang checkout.
     pub builtins: Option<BuiltinsSetting>,

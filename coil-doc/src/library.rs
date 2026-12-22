@@ -27,6 +27,8 @@ pub struct LibrarySpec {
     /// Module intro files: `<dir>/<a>/<b>.md` for module `a::b`.
     pub intros: Option<PathBuf>,
     pub deps: Vec<String>,
+    /// Prefix -> library key, for dependencies imported under a prefix.
+    pub prefixes: BTreeMap<String, String>,
     /// Builtins: the compiler's virtual modules, primitive types and
     /// keywords (embedded in this binary, or read from a coil-lang checkout).
     pub builtins: Option<BuiltinSource>,

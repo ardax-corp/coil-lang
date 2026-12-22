@@ -128,6 +128,12 @@ struct BuildArgs {
     /// from the documentation of the PATHs
     #[arg(long = "root", value_name = "[NAME=]DIR", value_hint = clap::ValueHint::DirPath)]
     roots: Vec<String>,
+    /// A dependency imported under a prefix, `[FROM/]NAME:PREFIX`
+    /// (repeatable): the library NAME (a `--root NAME=DIR`) as FROM's docs
+    /// name it (`use PREFIX::io::sync`); FROM is a `--root` name, or the
+    /// project when left out
+    #[arg(long = "dep", value_name = "[FROM/]NAME:PREFIX")]
+    deps: Vec<String>,
     /// Open the HTML index in a browser afterwards
     #[arg(long)]
     open: bool,
@@ -144,6 +150,10 @@ struct ShowArgs {
     /// (repeatable)
     #[arg(long = "root", value_name = "[NAME=]DIR", value_hint = clap::ValueHint::DirPath)]
     roots: Vec<String>,
+    /// A dependency the project imports under a prefix, `NAME:PREFIX`
+    /// (repeatable): `PREFIX::io::sync::println` names an item of NAME
+    #[arg(long = "dep", value_name = "NAME:PREFIX")]
+    deps: Vec<String>,
     /// Leave out the compiler's builtin modules
     #[arg(long)]
     no_builtins: bool,
@@ -166,6 +176,10 @@ struct SearchArgs {
     /// (repeatable)
     #[arg(long = "root", value_name = "[NAME=]DIR", value_hint = clap::ValueHint::DirPath)]
     roots: Vec<String>,
+    /// A dependency the project imports under a prefix, `NAME:PREFIX`
+    /// (repeatable): `PREFIX::io::sync::println` names an item of NAME
+    #[arg(long = "dep", value_name = "NAME:PREFIX")]
+    deps: Vec<String>,
     /// Leave out the compiler's builtin modules
     #[arg(long)]
     no_builtins: bool,
@@ -279,6 +293,7 @@ fn spec_of(c: &LibraryConfig, single: bool, all: bool) -> Result<LibrarySpec, St
         source_url: c.source_url.clone(),
         intros: c.intros.clone(),
         deps: c.deps.clone(),
+        prefixes: c.prefixes.clone(),
         builtins: c.builtins.as_ref().and_then(builtin_source),
         all: c.all.unwrap_or(all),
         auto_modules: c.auto_modules.clone(),
@@ -366,6 +381,7 @@ fn build(a: BuildArgs) -> Result<i32, String> {
             }
         }
         libs.insert(0, lib);
+        apply_deps(&mut libs, &a.deps)?;
     }
     let single = libs.len() == 1;
     let specs = libs.iter().map(|c| spec_of(c, single, all)).collect::<Result<Vec<_>, _>>()?;
@@ -466,6 +482,68 @@ fn open(path: &Path) {
 /// A library for `--root [NAME=]DIR`; the name defaults to the directory
 /// that holds the root (the repository or package), and the key avoids
 /// `taken`.
+/// `[FROM/]NAME:PREFIX`: (FROM, NAME, PREFIX), FROM empty for the project.
+fn parse_dep(spec: &str) -> Result<(String, String, String), String> {
+    let (from, rest) = match spec.split_once('/') {
+        Some((f, r)) => (f.to_owned(), r),
+        None => (String::new(), spec),
+    };
+    let Some((name, prefix)) = rest.split_once(':') else {
+        return Err(format!("--dep {spec}: expected [FROM/]NAME:PREFIX"));
+    };
+    let ident = |s: &str| {
+        s.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if name.is_empty() || !ident(prefix) {
+        return Err(format!("--dep {spec}: expected [FROM/]NAME:PREFIX, the prefix one identifier"));
+    }
+    Ok((from, name.to_owned(), prefix.to_owned()))
+}
+
+/// The key of the library named `name` (`--root NAME=DIR`, or its key).
+fn library_key(libs: &[LibraryConfig], name: &str) -> Option<String> {
+    libs.iter().find(|l| l.name.as_deref() == Some(name) || l.key == name || l.key == key_of(name)).map(|l| l.key.clone())
+}
+
+/// Record each `--dep` prefix on the library that imports it (the first,
+/// the project, when it names none).
+fn apply_deps(libs: &mut [LibraryConfig], deps: &[String]) -> Result<(), String> {
+    for spec in deps {
+        let (from, name, prefix) = parse_dep(spec)?;
+        let dep = library_key(libs, &name).ok_or_else(|| format!("--dep {spec}: no --root library named `{name}`"))?;
+        let at = if from.is_empty() {
+            0
+        } else {
+            let key = library_key(libs, &from).ok_or_else(|| format!("--dep {spec}: no --root library named `{from}`"))?;
+            libs.iter().position(|l| l.key == key).unwrap_or(0)
+        };
+        let lib = &mut libs[at];
+        if !lib.deps.contains(&dep) {
+            lib.deps.push(dep.clone());
+        }
+        lib.prefixes.insert(prefix, dep);
+    }
+    Ok(())
+}
+
+/// [`find::find`], where a name may start with the prefix the project
+/// imports a library under (`--dep NAME:PREFIX`): then only that library's
+/// items answer to the rest.
+fn find_prefixed(set: &DocSet, name: &str, deps: &[String]) -> Result<Vec<String>, String> {
+    for spec in deps {
+        let (_, lib, prefix) = parse_dep(spec)?;
+        let Some(rest) = name.trim().strip_prefix(&format!("{prefix}::")) else {
+            continue;
+        };
+        let Some(key) = set.libraries.iter().find(|l| l.name == lib || l.key == lib || l.key == key_of(&lib)).map(|l| l.key.clone()) else {
+            continue;
+        };
+        let mine = format!("{key}/");
+        return Ok(find::find(set, rest).into_iter().filter(|id| id.starts_with(&mine)).collect());
+    }
+    Ok(find::find(set, name))
+}
+
 fn root_library(arg: &str, i: usize, taken: &[String]) -> Result<LibraryConfig, String> {
     let (name, dir) = match arg.split_once('=') {
         Some((n, d)) if !n.is_empty() && !n.contains(['/', '\\']) => (Some(n.to_owned()), PathBuf::from(d)),
@@ -508,7 +586,7 @@ fn lookup_set(roots: &[String], builtins: bool) -> Result<DocSet, String> {
 
 fn show(a: ShowArgs) -> Result<i32, String> {
     let set = lookup_set(&a.roots, !a.no_builtins)?;
-    let ids = find::find(&set, &a.name);
+    let ids = find_prefixed(&set, &a.name, &a.deps)?;
     let id = match ids.as_slice() {
         [] => {
             let near = find::search(&set, &a.name, 8);
@@ -589,3 +667,7 @@ fn search(a: SearchArgs) -> Result<i32, String> {
     }
     Ok(0)
 }
+
+#[cfg(test)]
+#[path = "app.tests.rs"]
+mod tests;
