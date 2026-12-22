@@ -122,6 +122,49 @@ impl Pipeline {
         }
     }
 
+    /// The file `use path::name`, written in `from`, imports: through
+    /// `from`'s view when the build has packages. For tools that look a
+    /// module up from source text (the editor's hover and navigation).
+    pub fn import_target(&self, from: &Path, path: &[String], name: &str) -> Option<PathBuf> {
+        let Some(packages) = &self.packages else {
+            return resolve_use_in_roots(&self.roots, &self.project_root, path, name);
+        };
+        let mut segments = path.to_vec();
+        segments.push(name.to_string());
+        let canonical = match packages.canonical_use(&self.roots, &self.project_root, from, &segments) {
+            UseOutcome::Keep => segments,
+            UseOutcome::Rewrite(to) => to,
+            UseOutcome::Error(..) => return None,
+        };
+        packages.resolve(&self.roots, &self.project_root, &canonical)
+    }
+
+    /// How `from` spells the module `file` in a `use` (`stdlib::io::sync`
+    /// where the project imports the stdlib under `stdlib`); `None` when
+    /// `from` cannot import it.
+    pub fn import_spelling(&self, from: &Path, file: &Path) -> Option<String> {
+        match &self.packages {
+            None => namespace_of_in_roots(&self.roots, &self.project_root, file),
+            Some(p) => p.spelling(&self.roots, &self.project_root, from, file),
+        }
+    }
+
+    /// Every directory modules are read from: the roots, then each
+    /// package's directories.
+    pub fn module_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> =
+            self.roots.iter().map(|r| if r.is_absolute() { r.clone() } else { self.project_root.join(r) }).collect();
+        if let Some(p) = &self.packages {
+            for dir in p.dirs() {
+                let dir = if dir.is_absolute() { dir.to_path_buf() } else { self.project_root.join(dir) };
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+        }
+        dirs
+    }
+
     /// Rewrite each top-level `use` of `ast` (the file `file`) to the name
     /// the build gives the module it imports. Returns the mistakes found.
     pub(super) fn canonicalize_uses(&self, file: &Path, ast: &mut Output<'_>) -> Vec<Message> {

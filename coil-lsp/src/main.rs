@@ -3082,10 +3082,11 @@ fn modules_declaring(state: &ServerState, from: &Path, name: &str) -> Vec<String
     let Some(root) = &state.workspace_root else {
         return Vec::new();
     };
-    let module_roots: Vec<PathBuf> = lsp_module_roots(root, &state.extra_roots)
-        .into_iter()
-        .map(|r| if r.is_absolute() { r } else { root.join(r) })
-        .collect();
+    // The roots, and the packages' directories when the build has packages.
+    let module_roots: Vec<PathBuf> = match &state.project_index {
+        Some(index) => index.pipeline().module_dirs(),
+        None => hover_docs::module_roots_of(root, &state.extra_roots),
+    };
     let mut files = Vec::new();
     for module_root in &module_roots {
         collect_hy_files(module_root, &mut files);
@@ -3110,19 +3111,9 @@ fn modules_declaring(state: &ServerState, from: &Path, name: &str) -> Vec<String
         {
             continue;
         }
-        // Shortest spelling across the module roots.
-        let module = module_roots
-            .iter()
-            .filter_map(|module_root| file.strip_prefix(module_root).ok())
-            .map(|rel| {
-                rel.with_extension("")
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("::")
-            })
-            .min_by_key(|module| module.len());
-        if let Some(module) = module
+        // As `from` spells it: a prefixed package's module with its prefix;
+        // a module `from` cannot import is left out.
+        if let Some(module) = hover_docs::module_spelling(state, from, &file)
             && !modules.contains(&module)
         {
             modules.push(module);
@@ -5922,6 +5913,51 @@ fn main() { return f(1); }
             "expected unopened lib.coil, got {:?}",
             locations[0].uri
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A project that imports package `shapes` under the prefix `sh`:
+    /// navigation, module hover and import fixes follow the prefix.
+    #[test]
+    fn prefixed_package_navigation_hover_and_imports() {
+        let dir = std::env::temp_dir().join(format!("coil-lsp-packages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_hy_project(
+            &dir,
+            &[
+                ("pkgs/shapes/point.coil", "//! Points and their areas.\n\n/// The area.\nfn area() -> int { return 4; }\n"),
+                ("app/main.coil", "use sh::point::{area};\nfn main() { let x = area(); return; }\n"),
+            ],
+        );
+        let app = dir.join("app");
+        let packages = compiler::Packages::parse(
+            &[format!("shapes={}", dir.join("pkgs/shapes").display())],
+            &["shapes:sh".to_string()],
+            &app,
+        )
+        .unwrap();
+        let mut state = ServerState {
+            workspace_root: Some(app.clone()),
+            project_index: Some(ProjectIndex::with_roots(app.clone(), vec![PathBuf::from(".")])),
+            ..ServerState::default()
+        };
+        state.project_index.as_mut().unwrap().pipeline_mut().set_packages(Some(packages));
+        let main_path = app.join("main.coil");
+        let main = std::fs::read_to_string(&main_path).unwrap();
+        let uri = path_to_uri(&main_path).unwrap();
+        state.documents.insert(uri.clone(), Document { text: main.clone(), version: 1, last_good: None, ..Document::default() });
+        refresh_project(&mut state, &main_path);
+
+        let call = main.find("area()").unwrap();
+        let locations = goto_definitions(&state, &uri, byte_position(&main, call));
+        assert_eq!(locations.len(), 1, "{locations:?}");
+        assert!(locations[0].uri.to_string().ends_with("pkgs/shapes/point.coil"), "{locations:?}");
+
+        let segment = main.find("point").unwrap();
+        let hover = hover_docs::rich_hover(&mut state, &uri, byte_position(&main, segment), &main, &(segment..segment + 5));
+        assert!(hover.as_deref().is_some_and(|h| h.contains("Points and their areas")), "{hover:?}");
+
+        assert_eq!(modules_declaring(&state, &main_path, "area"), vec!["sh::point".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

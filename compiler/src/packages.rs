@@ -350,6 +350,36 @@ impl Packages {
         UseOutcome::Keep
     }
 
+    /// How `from` spells the module `file` in a `use`, in its own view:
+    /// `stdlib::io::sync` in a project that imports the stdlib under
+    /// `stdlib`, `io::sync` in a package that imports it unprefixed. `None`
+    /// when `from` cannot see `file` (the project's modules from a package,
+    /// a package the project does not declare).
+    pub fn spelling(&self, roots: &[PathBuf], project_root: &Path, from: &Path, file: &Path) -> Option<String> {
+        let target = self.owner(file);
+        let viewer = self.owner(from);
+        let rel = match target {
+            Owner::Project => namespace_of_in_roots(roots, project_root, file)?,
+            Owner::Package(i) => namespace_of_in_roots(&self.packages[i].dirs, project_root, file)?,
+        };
+        if target == viewer {
+            return Some(rel);
+        }
+        let Owner::Package(i) = target else {
+            return None;
+        };
+        match self.deps(viewer).iter().find(|d| d.package == i) {
+            Some(Dep { prefix: Some(prefix), .. }) => Some(format!("{prefix}::{rel}")),
+            Some(_) => Some(rel),
+            None => matches!(viewer, Owner::Package(_)).then_some(rel),
+        }
+    }
+
+    /// Every package's module directories.
+    pub fn dirs(&self) -> impl Iterator<Item = &Path> {
+        self.packages.iter().flat_map(|p| p.dirs.iter().map(PathBuf::as_path))
+    }
+
     /// `segments` of package `i`, under its module name; an error when
     /// another module already has that name.
     fn target(&self, roots: &[PathBuf], project_root: &Path, i: usize, segments: &[String]) -> UseOutcome {
