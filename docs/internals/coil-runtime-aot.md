@@ -149,6 +149,28 @@ A `comptime if` block sees only the names of blocks before it; ordinary
 functions see all. The fibers' machine code follows each C ABI, and on
 Windows it also moves the thread's stack bounds, which the system checks.
 
+## A strategy's own hooks
+
+A `#[memory_strategy(..)]` class may bring hooks of its own
+([memory.md](memory.md)). The backend defines each as `coil_strategy_<name>`
+(`define_strategy_entries`), as it does for the ordinary runtime, and
+`rt.coil` calls it where a `HOOK_*` constant is `true`. All are `false` in
+the source. For a program with hooks the runtime is compiled with theirs on
+(`compiler::macros::set_rt_hooks`), as a cache entry of its own, so any other
+program pays nothing.
+
+| Hooks | Called for |
+|-------|------------|
+| `alloc`, `take_young`, `free_young` | an object's slot (`slot`, `free_slot`) |
+| `alloc_bytes`, `realloc_bytes`, `free_bytes` | every block the runtime would take from `malloc`, its own too |
+| `stack`, `free_stack` | the stacks of generators, tasks and lookups |
+| `cycle_keep`, `cycle_walk` | the cycle pass, once the owners outside it are known (`cy_kept`, `cy_policy`) |
+
+`cycle_walk` drives the cursor of `mem::slab` (`cycle_cursor`) over rows and
+edges as the ordinary runtime does. A walk that breaks its rules keeps
+everything. A hook that takes no context gets the function that runs its
+memory natives (`st_service`).
+
 ## Not there yet
 
 - C functions have to be linked into the executable (`--ffi-native`,
@@ -157,8 +179,8 @@ Windows it also moves the thread's stack bounds, which the system checks.
 - `coil_set_chunk_allocator` is refused: the heap is one reserved range of
   addresses, not chunks a host could map. `coil_runtime_load` belongs to the
   JIT and is not in such a library.
-- A strategy that overrides the runtime's hooks is refused
-  (`examples/collector`).
+- A strategy's `alloc_old`, `free`, `refill`, `scan` and `next_slot` are
+  refused: they work on the tables of the ordinary runtime's slab.
 - The cycle collector stops only what does not run: it waits while another
   thread runs Coil code, and garbage that owes a `drop` stays until no job
   is in flight.
