@@ -633,6 +633,21 @@ pub const RUNTIME_ENTRIES: &[(&str, &str)] = &[
     ("coil_native_print", "coil_rt::print_str"),
     ("coil_native_eq", "coil_rt::eq"),
     ("coil_native_claim", "coil_rt::claim"),
+    ("coil_native_ffi", "coil_rt::ffi"),
+    ("coil_native_ffi_arg", "coil_rt::ffi_arg"),
+    ("coil_native_ffi_done", "coil_rt::ffi_done"),
+    ("coil_native_ffi_str", "coil_rt::ffi_str"),
+    ("coil_native_ffi_struct_in", "coil_rt::ffi_struct_in"),
+    ("coil_native_ffi_struct_out", "coil_rt::ffi_struct_out"),
+    ("coil_native_cb_fn", "coil_rt::cb_fn"),
+];
+
+/// The entries a C call that may call back takes: as [`RUNTIME_ENTRIES`],
+/// but only native code of a program with such a call names them.
+pub const RUNTIME_CALLBACK_ENTRIES: &[(&str, &str)] = &[
+    ("coil_native_cb_enter", "coil_rt::cb_enter"),
+    ("coil_native_cb_leave", "coil_rt::cb_leave"),
+    ("coil_native_callback", "coil_rt::callback"),
 ];
 
 /// The entry of the runtime written in Coil that runs the thread natives:
@@ -657,8 +672,7 @@ pub const RUNTIME_HOST_FAMILIES: &[(&str, &str, &[&str])] = &[
         "vec_drain", "vec_rotate_in", "vec_stamp", "clock_wall_nanos", "clock_mono_nanos", "stream_fd",
         "string_byte_at", "string_slice_bytes", "string_find_from", "string_rfind", "string_match_at",
         "string_compare", "string_keep", "string_concat", "contract_fail", "black_box", "symbol_next_id",
-        "result_unit_probe", "io_capture_begin", "io_capture_end", "entropy_bytes", "ffi_f32_bits", "ffi_f32_from_bits", "ffi_take_c_string",
-       
+        "result_unit_probe", "io_capture_begin", "io_capture_end", "entropy_bytes", "ffi_f32_bits", "ffi_f32_from_bits", "ffi_take_c_string", "ffi_read_ints",
         "startup_restore", "io_wait_fd", "io_wait_handle",
     ]),
     ("coil_native_host_map", "coil_rt::host_map", &[
@@ -732,9 +746,9 @@ pub fn runtime_host_entry(name: &str) -> Option<&'static str> {
 }
 
 /// Each entry of the runtime written in Coil with its body: the helpers
-/// ([`RUNTIME_ENTRIES`]) and the host families.
+/// ([`RUNTIME_ENTRIES`], [`RUNTIME_CALLBACK_ENTRIES`]) and the host families.
 pub fn runtime_entries() -> impl Iterator<Item = (&'static str, &'static str)> {
-    RUNTIME_ENTRIES.iter().copied().chain(RUNTIME_HOST_FAMILIES.iter().map(|&(symbol, body, _)| (symbol, body)))
+    RUNTIME_ENTRIES.iter().chain(RUNTIME_CALLBACK_ENTRIES).copied().chain(RUNTIME_HOST_FAMILIES.iter().map(|&(symbol, body, _)| (symbol, body)))
 }
 
 /// The panic for using a stream of another thread, reached through one of
@@ -749,6 +763,29 @@ owns it over a channel";
 /// message, each a constant `MSG_<name>` of the embedded `coil_rt` module
 /// (its index here). The executable carries them as C strings.
 pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
+    ("FFI_NUL", "FFI string contains an interior NUL"),
+    ("FFI_CONST_BYTES", "unsupported FFI signature: ConstBytes argument must be a string or Vec<byte>"),
+    ("FFI_BYTES", "unsupported FFI signature: Bytes argument must be a Vec<byte>"),
+    ("FFI_SINGLES", "unsupported FFI signature: a float * argument must be a Vec<float32>"),
+    ("FFI_INTS", "unsupported FFI signature: a C array of sized integers must be a Vec<int>"),
+    ("FFI_STRINGS", "unsupported FFI signature: a const char ** must be a Vec<string>"),
+    ("FFI_RECORDS", "unsupported FFI signature: an array of extern structs must be a Vec of its records"),
+    ("FFI_RECORD", "an extern struct argument is not a record of its fields"),
+    ("FFI_ELEMENT", "element "),
+    ("FFI_OF_ARRAY", " of an extern struct array is not a record of its fields"),
+    ("FFI_LIBRARY", "FFI library `"),
+    ("FFI_NOT_LINKED", "` is not linked into this executable"),
+    ("FFI_HANDLE", "invalid library handle"),
+    ("FFI_SYMBOL", "FFI symbol `"),
+    ("FFI_NOT_FOUND", "` not found in library"),
+    ("FFI_ID", "function id out of range"),
+    ("READ_INTS_LIB", "read_ints: first argument is not a dload library handle"),
+    ("READ_INTS_COUNT", "read_ints: count "),
+    ("READ_INTS_RANGE", " is outside 0..=1048576"),
+    ("READ_INTS_NULL", "read_ints: null pointer"),
+    ("CB_CLOSURE", "coil: a closure callback ran on a thread coil did not start; only a named function can run there\n"),
+    ("CB_PANIC", "coil: a C callback panicked on a thread coil did not start\n"),
+    ("CB_NONE", "cannot make a C callback: the function's type does not match its C signature"),
     ("DEFAULT_PATH", "/bin:/usr/bin"),
     ("PATH", "PATH"),
     ("DEV_NULL", "/dev/null"),

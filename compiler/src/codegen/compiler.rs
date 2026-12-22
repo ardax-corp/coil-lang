@@ -7803,6 +7803,9 @@ impl Compiler {
                     } else {
                         fn_name.clone()
                     };
+                    // The runtime's own declaration of a C function is not
+                    // the program's, whose setup and types it would hide.
+                    let table_name = if in_rt { format!("{}::{table_name}", crate::macros::RT_MODULE) } else { table_name };
                     // First-wins on the same table key across blocks.
                     if self.extern_runtime_functions.contains_key(&table_name) {
                         continue;

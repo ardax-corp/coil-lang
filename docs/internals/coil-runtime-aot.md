@@ -141,7 +141,9 @@ task), OS threads (spawn, join, cancel, channels, locks, atomics, shared
 buffers), auto-par, the cycle collector, `gc` handles, the `mem` natives,
 arena regions, `io::capture`, `#[realtime]` checks, module values restored
 at startup, pending `defer`s after a panic, the terminal (`io::tty`), child
-processes, signals, and TCP and UDP sockets with name lookup.
+processes, signals, TCP and UDP sockets with name lookup, and calls to C
+libraries (variadic ones, structs by value, function pointers, callbacks,
+also from a thread C started).
 `tests/coil_runtime_cli.rs` holds the regression
 tests; `tests/signal_handlers_cli.rs` runs its programs on both runtimes. A
 program that needs a helper or host native without a Coil body fails to
@@ -187,6 +189,15 @@ calls (`RUNTIME_CODE_BODIES`: signal handlers, `atexit` functions, the
 thread that reaps children) take their address from the backend
 (`coil_rt_code_<name>`).
 
+A C call the backend cannot make itself goes through `ffi`, which reads the
+program's own tables (extern signatures, struct layouts) and places the
+arguments, then through a short piece of machine code of the backend.
+A callback C receives is a thunk of the backend; `cb_enter` finds the
+context of the thread through a thread-specific key and makes one for a
+thread C started. A panic in a callback returns zero to C and goes on when
+the C call returns to Coil, with the whole trace; on a thread C started it
+ends the program.
+
 Functions and tables get a section each, so the link drops what a program
 does not reach. The executable carries no archive, only the native lock
 `coil natives dump` reads: a stripped hello world is 190 KB, against 1.5 MB
@@ -194,8 +205,10 @@ on the ordinary runtime.
 
 Not there yet:
 
-- Extern calls the backend cannot make itself (variadic ones, callbacks)
-  fail to package.
+- C functions have to be linked into the executable (`--ffi-native`,
+  `--link-static` or the C library). A program that names a system library
+  of another system is refused, where the ordinary runtime panics at start.
+- `extern fn` exports and the C embedding API (`--emit lib|obj`).
 - `--memory gc` is refused (there is no tracing collector), and so is a
   strategy that overrides the runtime's hooks (`examples/collector`).
 - The cycle collector stops only what does not run: it waits while another

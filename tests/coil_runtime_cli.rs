@@ -33,12 +33,17 @@ fn run_in(name: &str, file: &Path, before: impl Fn(&Path)) -> Output {
 
 /// [`run_file`], as the command `start` makes of the executable.
 fn run_command(name: &str, file: &Path, start: impl Fn(&Path) -> Command) -> Output {
+    run_flags(name, file, &[], start)
+}
+
+/// [`run_command`], packaged with `flags` too.
+fn run_flags(name: &str, file: &Path, flags: &[&str], start: impl Fn(&Path) -> Command) -> Output {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
     let dir = std::env::temp_dir().join(format!("coil_runtime_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut cmd = Command::new(bin);
-    cmd.arg("package").arg(file).arg("--include-tests").args(["-A", "--contracts", "all", "--runtime", "coil", "-o"]).arg(dir.join("app"));
+    cmd.arg("package").arg(file).arg("--include-tests").args(["-A", "--contracts", "all", "--runtime", "coil", "-o"]).arg(dir.join("app")).args(flags);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
@@ -158,6 +163,10 @@ fn language_tests_pass() {
         "functions/many_parameters",
         "generics/polyfn_local_escape",
         "host/env_vars_and_cwd",
+        "host/extern_libc",
+        "host/extern_static_method",
+        "host/extern_variadic_in_module",
+        "host/extern_variadic_libc",
         "host/fs_copy_result",
         "host/fs_tree_round_trip",
         "host/io_park_policy",
@@ -169,6 +178,8 @@ fn language_tests_pass() {
         "host/tcp_http_close_churn",
         "host/tty_natives",
         "mem/cycle_roots",
+        "mem/no_alloc",
+        "mem/raw_memory",
         "mem/region_arena",
         "memory/cycle_finalizer_sequence",
         "memory/gc_collect_frees_garbage",
@@ -200,7 +211,11 @@ fn language_tests_pass() {
         for _ in 0..4 {
             scope.spawn(|| {
                 while let Some(name) = names.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    let run = run_file(&name.replace('/', "_"), &tests.join(format!("{name}.coil")));
+                    // The grants its `@flags` line asks for.
+                    let file = tests.join(format!("{name}.coil"));
+                    let text = std::fs::read_to_string(&file).unwrap();
+                    let flags: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("// @flags ")).flat_map(str::split_whitespace).collect();
+                    let run = run_flags(&name.replace('/', "_"), &file, &flags, |app| Command::new(app));
                     assert!(run.status.success(), "{name}: {}{}", stdout(&run), String::from_utf8_lossy(&run.stderr));
                 }
             });
@@ -220,6 +235,30 @@ fn scheduler_fixtures_match() {
         assert_eq!(run.status.success(), ok, "{name}: {}", String::from_utf8_lossy(&run.stderr));
         assert_eq!(stdout(&run), std::fs::read_to_string(dir.join(format!("{name}.expected"))).unwrap(), "{name}");
     }
+}
+
+/// Calls of a C library linked into the executable: strings, buffers,
+/// `extern struct`s by value, by pointer and in arrays, results C makes or
+/// frees, and callbacks (functions, closures, one that parks its task);
+/// then callbacks that panic, whose C frames return first.
+#[test]
+fn c_libraries_are_called() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/c_calls");
+    let tmp = std::env::temp_dir().join(format!("coil_runtime_clib_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (object, library) = (tmp.join("calls.o"), tmp.join("libcalls.a"));
+    assert!(Command::new("cc").args(["-O2", "-c"]).arg(dir.join("calls.c")).arg("-o").arg(&object).status().expect("cc").success());
+    assert!(Command::new("ar").arg("rcs").arg(&library).arg(&object).status().expect("ar").success());
+    let flags = ["--allow-dload", "calls", "--link-static", library.to_str().unwrap()];
+    let run = run_flags("calls", &dir.join("calls.coil.in"), &flags, |app| Command::new(app));
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(stdout(&run), "4000000680\n8000002212400 2001\nOk(Ok(27) Ok(243))\n");
+    let run = run_flags("call_panics", &dir.join("panics.coil.in"), &flags, |app| Command::new(app));
+    assert_eq!(run.status.code(), Some(1));
+    assert_eq!(stdout(&run), "20\ncb defer 3\ncb defer 4\ndeep defer\nErr(TaskError::Panicked)\nmain defer\n");
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(err.starts_with("panic: index out of bounds") && err.contains("in main at") && !err.contains("bad callback"), "{err}");
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// The `drop`s of objects still live when `main` ends run; one that panics

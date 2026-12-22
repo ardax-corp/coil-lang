@@ -129,6 +129,7 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
         coil_runtime: link.runtime == RuntimeKind::Coil,
         memory_options: pipeline.memory_options(),
         strings: if link.runtime == RuntimeKind::Coil { program.strings.clone() } else { Vec::new() },
+        structs: if link.runtime == RuntimeKind::Coil { pipeline.archived_struct_layouts() } else { Vec::new() },
         constants: if link.runtime == RuntimeKind::Coil { program.constants.clone() } else { Vec::new() },
         report_debug: (link.runtime == RuntimeKind::Coil).then(|| {
             // The native start is a function of its own, no program's.
