@@ -40,7 +40,8 @@ strings, vectors, maps, matrix math, file I/O and the `fs` and `env`
 natives, contracts, function values of every shape, generators, tasks
 (spawn, join, cancel, timers, channels, I/O waits that park only their
 task), OS threads (spawn, join, cancel, channels, locks, atomics, shared
-buffers), auto-par, the cycle collector, `gc` handles, the `mem` natives,
+buffers), auto-par, the cycle collector, the tracing collector
+(`--memory gc`), `gc` handles, the `mem` natives,
 arena regions, `io::capture`, `#[realtime]` checks, module values restored
 at startup, pending `defer`s after a panic, the terminal (`io::tty`), child
 processes, signals, TCP and UDP sockets with name lookup, and calls to C
@@ -87,6 +88,22 @@ settings of `#[allocator(Counting, ..)]` (`capacity`, `gc_threshold`,
 `growth_factor`, `max_depth`) are in the state block the object carries.
 Objects of a `#[memory(Arena)]` region are ordinary slots on the region's
 list, which its end frees.
+
+The tracing collector (`trace`, `--memory gc`) marks and sweeps the shared
+heap while every other thread stands still: `all_still` asks each for its
+next safepoint, and one that blocks in C stands still already. Objects are
+born with the immortal count and a mark byte in the header; one of a type
+with a `drop` is counted as ever and is a root. The other roots are the
+statics, every object that is not the collector's, and, word by word, the
+stacks of threads, tasks and generators from where they stand (`coil_rt_save`
+notes the stack pointer and the registers a callee keeps) and the runtime's
+own blocks. For the last, the runtime's calls of `malloc` and its siblings go
+through `gc_malloc` and the like in such a program (`RUNTIME_TRACE_ALLOC`):
+what `calloc` gives is on a list and is looked at, what `malloc` gives is an
+object's buffer. The sweep clears weak handles, takes the owner a dead
+object was off each resource it held, and runs their `drop`s once the other
+threads go on. A thread that cannot be stopped in 2 ms puts the collection
+off to a later safepoint; `gc::collect()` keeps trying.
 
 A signal's C handler (`sig_note`) only writes its number to a pipe; a
 thread of the runtime reads it and runs the program's handlers. When one
@@ -140,14 +157,15 @@ Windows it also moves the thread's stack bounds, which the system checks.
 - `coil_set_chunk_allocator` is refused: the heap is one reserved range of
   addresses, not chunks a host could map. `coil_runtime_load` belongs to the
   JIT and is not in such a library.
-- `--memory gc` is refused (there is no tracing collector), and so is a
-  strategy that overrides the runtime's hooks (`examples/collector`).
+- A strategy that overrides the runtime's hooks is refused
+  (`examples/collector`).
 - The cycle collector stops only what does not run: it waits while another
   thread runs Coil code, and garbage that owes a `drop` stays until no job
   is in flight.
 - Under `--memory none` and `arena` a thread's objects last until the
   program ends, as the threads share one heap; the ordinary runtime gives a
-  job's heap back when the job ends.
+  job's heap back when the job ends. Under `gc` a `join` collects once the
+  threads that ended allocated 512 KiB (and half of what lives).
 - A backtrace shows auto-par's worker frames site by site, where the
   ordinary runtime merges them.
 - AArch64 Linux has run under qemu only. On Windows only the MinGW target is
@@ -165,6 +183,7 @@ Windows it also moves the thread's stack bounds, which the system checks.
   environment of each run on `// @run` lines.
 - `harness coil-runtime` (opt-in CI, [test-runner.md](test-runner.md)): that
   script over `tests/` and `examples/`.
+  With `--memory gc` after its `--` it compares them under that strategy.
 - `scripts/coil_runtime_spool.py`: the whole of Spool, built and used on both.
 - The `Coil runtime` workflow runs the first two and Spool on Linux, Windows
   and both kinds of Mac, for #3488 only.
