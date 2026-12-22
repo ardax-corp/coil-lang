@@ -2,6 +2,8 @@
 // stacks and the cycle pass, under generators, tasks and threads.
 // @flags --allow-memory
 // @memory own_hooks
+// @skip memory-gc its own policy decides which cycles go
+// @skip memory-arena its own policy decides which cycles go
 use mem::Strategy;
 use mem::counting::bumps;
 use mem::host::alloc;
