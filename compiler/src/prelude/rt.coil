@@ -9,6 +9,7 @@
 // In this runtime the context's `trace` is a buffer the executable's entry
 // owns: its count of sites, its capacity, then the sites (`u32` each).
 use mem::raw::{layout, load8, load32, load64, store8, store32, store64, cas64, fetch_add64};
+use target;
 use prelude::num::{mul_fits, wrapping_add, wrapping_mul, wrapping_neg, wrapping_sub};
 
 extern "c" {
@@ -24,11 +25,9 @@ extern "c" {
     fn memmove(int to, int from, int n) -> int;
     fn memcmp(int a, int b, int n) -> int;
     fn getentropy(int buf, int n) -> int;
-    fn open(int path, int flags, int mode) -> int;
     fn close(int fd) -> int;
     fn read(int fd, int buf, int n) -> int;
     fn poll(int fds, int n, int timeout) -> int;
-    fn fcntl(int fd, int cmd, int arg) -> int;
     fn munmap(int addr, int len) -> int;
     fn madvise(int addr, int len, int advice) -> int;
     fn mprotect(int addr, int len, int prot) -> int;
@@ -38,7 +37,6 @@ extern "c" {
     fn abort();
     fn strcmp(int a, int b) -> int;
     fn coil_rt_call2(int f, int a, int b) -> int;
-    fn __errno_location() -> int;
     fn clock_gettime(int clock, int ts) -> int;
     fn nanosleep(int req, int rem) -> int;
     fn memmem(int at, int n, int what, int k) -> int;
@@ -47,16 +45,12 @@ extern "c" {
     fn getcwd(int buf, int n) -> int;
     fn chdir(int path) -> int;
     fn exit(int code);
-    fn statx(int dir, int path, int flags, int mask, int buf) -> int;
     fn mkdir(int path, int mode) -> int;
     fn unlink(int path) -> int;
     fn rmdir(int path) -> int;
     fn rename(int from, int to) -> int;
     fn readlink(int path, int buf, int n) -> int;
     fn symlink(int target, int link) -> int;
-    fn realpath(int path, int buf) -> int;
-    fn opendir(int path) -> int;
-    fn readdir(int dir) -> int;
     fn closedir(int dir) -> int;
     fn fchmod(int fd, int mode) -> int;
     fn pthread_create(int id, int attr, int start, int arg) -> int;
@@ -78,7 +72,6 @@ extern "c" {
     fn sysconf(int name) -> int;
     fn pipe(int fds) -> int;
     fn isatty(int fd) -> int;
-    fn ioctl(int fd, int request, int arg) -> int;
     fn tcgetattr(int fd, int to) -> int;
     fn tcsetattr(int fd, int when, int from) -> int;
     fn atexit(int code) -> int;
@@ -88,8 +81,6 @@ extern "c" {
     fn kill(int pid, int sig) -> int;
     fn pthread_sigmask(int how, int set, int old) -> int;
     fn pthread_attr_setstacksize(int attr, int n) -> int;
-    fn pthread_getattr_np(int thread, int attr) -> int;
-    fn pthread_attr_getstack(int attr, int at, int n) -> int;
     fn pthread_key_create(int key, int drop) -> int;
     fn pthread_getspecific(int key) -> int;
     fn pthread_setspecific(int key, int value) -> int;
@@ -130,7 +121,6 @@ extern "c" {
     // (`G_*`), the C variable `environ`, and where bodies of this module
     // start (`common::RUNTIME_CODE_BODIES`).
     fn coil_rt_global() -> int;
-    fn coil_rt_environ() -> int;
     fn coil_rt_code_sig_note() -> int;
     fn coil_rt_code_sig_main() -> int;
     fn coil_rt_code_tty_winch() -> int;
@@ -172,6 +162,262 @@ extern "c" {
     // A string's hash of the `n` bytes at `p` under `seed`
     // (`machine::hash_seed::hash_bytes`).
     fn coil_rt_hash_bytes(int p, int n, int seed) -> int;
+}
+
+// ---------------------------------------------------------------------
+// The target system: what its C library calls differ in. macOS has the
+// first branch, Linux the second.
+comptime if target::os() == "macos" {
+    // Arguments past the named ones of a C function go on the stack on
+    // Apple's AArch64: past the eight that go in registers.
+    comptime if target::arch() == "aarch64" {
+        extern "c" {
+            #[symbol("open")]
+            fn c_open(int path, int flags, int a, int b, int c, int d, int e, int f, int mode) -> int;
+            #[symbol("fcntl")]
+            fn c_fcntl(int fd, int cmd, int a, int b, int c, int d, int e, int f, int arg) -> int;
+            #[symbol("ioctl")]
+            fn c_ioctl(int fd, int request, int a, int b, int c, int d, int e, int f, int arg) -> int;
+            fn fstat(int fd, int buf) -> int;
+            fn fstatat(int dir, int path, int buf, int flags) -> int;
+            fn opendir(int path) -> int;
+            fn readdir(int dir) -> int;
+            fn realpath(int path, int buf) -> int;
+        }
+
+        #[no_alloc]
+        fn open(int path, int flags, int mode) -> int {
+            return c_open(path, flags, 0, 0, 0, 0, 0, 0, mode);
+        }
+
+        #[no_alloc]
+        fn fcntl(int fd, int cmd, int arg) -> int {
+            return c_fcntl(fd, cmd, 0, 0, 0, 0, 0, 0, arg);
+        }
+
+        #[no_alloc]
+        fn ioctl(int fd, int request, int arg) -> int {
+            return c_ioctl(fd, request, 0, 0, 0, 0, 0, 0, arg);
+        }
+    } else {
+        // Intel's library keeps old versions under the plain names.
+        extern "c" {
+            fn open(int path, int flags, int mode) -> int;
+            fn fcntl(int fd, int cmd, int arg) -> int;
+            fn ioctl(int fd, int request, int arg) -> int;
+            #[symbol("fstat$INODE64")]
+            fn fstat(int fd, int buf) -> int;
+            #[symbol("fstatat$INODE64")]
+            fn fstatat(int dir, int path, int buf, int flags) -> int;
+            #[symbol("opendir$INODE64")]
+            fn opendir(int path) -> int;
+            #[symbol("readdir$INODE64")]
+            fn readdir(int dir) -> int;
+            #[symbol("realpath$DARWIN_EXTSN")]
+            fn realpath(int path, int buf) -> int;
+        }
+    }
+
+    extern "c" {
+        #[symbol("__error")]
+        fn errno_at() -> int;
+        #[symbol("_NSGetEnviron")]
+        fn environ_at() -> int;
+        fn pthread_get_stackaddr_np(int thread) -> int;
+        fn pthread_get_stacksize_np(int thread) -> int;
+    }
+
+    // `struct stat`.
+    const STAT_BYTES = 144;
+
+    const STAT_MODE = 4;
+
+    const STAT_INO = 8;
+
+    const STAT_MODIFIED = 48;
+
+    const STAT_SIZE = 96;
+
+    // `struct dirent`'s name.
+    const DIRENT_NAME = 21;
+
+    // `struct sigaction`: the handler, the blocked signals, the flags.
+    const SA_BYTES = 16;
+
+    const SA_FLAGS = 12;
+
+    const SA_RESTART = 2;
+
+    const SIGNAL_UNBLOCK = 2;
+
+    const SIGNAL_STOP = 17;
+
+    const SIGNAL_BUS = 10;
+
+    // The numbers of the `signal::Signal` variants (`host_signal`).
+    const SIGNAL_NUMBERS = 1449067393866338050;
+
+    const SIGNAL_NUMBERS_MORE = 1248781;
+
+    // `struct termios`: four flag words of `TIOS_FLAG` bytes, then the
+    // control characters.
+    const TIOS_BYTES = 72;
+
+    const TIOS_FLAG = 8;
+
+    const TIOS_IN_OFF = 818;
+
+    const TIOS_BITS_OFF = 4864;
+
+    const TIOS_BITS_ON = 768;
+
+    const TIOS_LOCAL_OFF = 1288;
+
+    const TIOS_SIGNALS = 128;
+
+    const TIOS_MIN = 48;
+
+    const TIOS_TIME = 49;
+
+    const TTY_GET_SIZE = 1074295912;
+
+    const FD_DUP_CLOEXEC = 67;
+
+    const WAIT_ENDED = 36;
+
+    const THREAD_DETACHED = 2;
+
+    // `stat` (a link itself without `follow`) of `path` to `st`.
+    #[no_alloc]
+    fn path_stat(int path, bool follow, int st) -> int {
+        if follow {
+            return fstatat(-2, path, st, 0);
+        }
+        return fstatat(-2, path, st, 32);
+    }
+
+    #[no_alloc]
+    fn fd_stat(int fd, int st) -> int {
+        return fstat(fd, st);
+    }
+
+    #[no_alloc]
+    fn stat_dev(int st) -> int {
+        return load32(st);
+    }
+
+    // The lowest address and the size of this thread's stack go to `at`.
+    #[no_alloc]
+    fn own_stack(int at) -> bool {
+        let size = pthread_get_stacksize_np(pthread_self());
+        store64(at, wrapping_sub(pthread_get_stackaddr_np(pthread_self()), size));
+        store64(wrapping_add(at, 8), size);
+        return true;
+    }
+} else {
+    extern "c" {
+        fn open(int path, int flags, int mode) -> int;
+        fn fcntl(int fd, int cmd, int arg) -> int;
+        fn ioctl(int fd, int request, int arg) -> int;
+        fn statx(int dir, int path, int flags, int mask, int buf) -> int;
+        fn opendir(int path) -> int;
+        fn readdir(int dir) -> int;
+        fn realpath(int path, int buf) -> int;
+        #[symbol("__errno_location")]
+        fn errno_at() -> int;
+        // The C variable `environ`, compiled in place by the backend.
+        #[symbol("coil_rt_environ")]
+        fn environ_at() -> int;
+        fn pthread_getattr_np(int thread, int attr) -> int;
+        fn pthread_attr_getstack(int attr, int at, int n) -> int;
+    }
+
+    // `struct statx`, and a zero byte past it.
+    const STAT_BYTES = 264;
+
+    const STAT_MODE = 28;
+
+    const STAT_INO = 32;
+
+    const STAT_SIZE = 40;
+
+    const STAT_MODIFIED = 112;
+
+    const DIRENT_NAME = 19;
+
+    const SA_BYTES = 152;
+
+    const SA_FLAGS = 136;
+
+    const SA_RESTART = 268435456;
+
+    const SIGNAL_UNBLOCK = 1;
+
+    const SIGNAL_STOP = 19;
+
+    const SIGNAL_BUS = 7;
+
+    const SIGNAL_NUMBERS = 1232873635132280578;
+
+    const SIGNAL_NUMBERS_MORE = 1183245;
+
+    const TIOS_BYTES = 128;
+
+    const TIOS_FLAG = 4;
+
+    const TIOS_IN_OFF = 1330;
+
+    const TIOS_BITS_OFF = 304;
+
+    const TIOS_BITS_ON = 48;
+
+    const TIOS_LOCAL_OFF = 32778;
+
+    const TIOS_SIGNALS = 1;
+
+    const TIOS_MIN = 23;
+
+    const TIOS_TIME = 22;
+
+    const TTY_GET_SIZE = 21523;
+
+    const FD_DUP_CLOEXEC = 1030;
+
+    const WAIT_ENDED = 16777220;
+
+    const THREAD_DETACHED = 1;
+
+    #[no_alloc]
+    fn path_stat(int path, bool follow, int st) -> int {
+        if follow {
+            return statx(-100, path, 0, 2047, st);
+        }
+        return statx(-100, path, 256, 2047, st);
+    }
+
+    // The empty path past the record: the descriptor itself.
+    #[no_alloc]
+    fn fd_stat(int fd, int st) -> int {
+        return statx(fd, wrapping_add(st, 256), 4096, 2047, st);
+    }
+
+    #[no_alloc]
+    fn stat_dev(int st) -> int {
+        return load64(wrapping_add(st, 136));
+    }
+
+    #[no_alloc]
+    fn own_stack(int at) -> bool {
+        let a = calloc(1, 64);
+        if a == 0 || (pthread_getattr_np(pthread_self(), a) << 32) != 0 {
+            free(a);
+            return false;
+        }
+        let r = pthread_attr_getstack(a, at, wrapping_add(at, 8)) << 32;
+        let _ = pthread_attr_destroy(a);
+        free(a);
+        return r == 0;
+    }
 }
 
 // The runtime's own state, a block the executable's entry owns
@@ -900,7 +1146,7 @@ fn write_some(int fd, int p, int n) -> int {
         if w >= 0 {
             return w;
         }
-        let e = load32(__errno_location());
+        let e = load32(errno_at());
         if e == 11 || e == 35 {
             let _ = poll(0, 0, 1);
         } else if e != 4 {
@@ -4847,7 +5093,7 @@ fn c_int(int r) -> int {
 // The calling thread's C `errno`.
 #[no_alloc]
 fn errno_value() -> int {
-    return load32(__errno_location());
+    return load32(errno_at());
 }
 
 // `Result<int, IoError>` of a C call's result `r` (negative: an error, as
@@ -7870,7 +8116,7 @@ fn stop_wait(int ctx) -> int {
     if stop_due(ctx) {
         return IW_CANCELLED;
     }
-    store32(__errno_location(), 5);
+    store32(errno_at(), 5);
     return IW_FAILED;
 }
 
@@ -8299,7 +8545,7 @@ fn current_dir() -> int {
         }
         let e = errno_value();
         free(p);
-        store32(__errno_location(), e);
+        store32(errno_at(), e);
         // `ERANGE`: more room.
         if e != 34 {
             return 0;
@@ -8386,14 +8632,6 @@ fn host_env(int ctx, int id, int how, int args, int n) -> int {
 
 // A `statx` record: its size and where the mode, the size and the
 // modified time are.
-const STAT_BYTES = 256;
-
-const STAT_MODE = 28;
-
-const STAT_SIZE = 40;
-
-const STAT_MODIFIED = 112;
-
 const MODE_TYPE = 61440;
 
 const MODE_DIR = 16384;
@@ -8401,9 +8639,6 @@ const MODE_DIR = 16384;
 const MODE_FILE = 32768;
 
 const MODE_LINK = 40960;
-
-// `struct dirent`'s name.
-const DIRENT_NAME = 19;
 
 // What `path` names, a record to `free` (itself where it is a link and
 // `follow` is not set), or 0 (`errno` says why).
@@ -8413,14 +8648,10 @@ fn stat_of(int path, bool follow) -> int {
     if st == 0 {
         out_of_memory();
     }
-    let flags = 256;
-    if follow {
-        flags = 0;
-    }
-    if c_int(statx(-100, path, flags, 2047, st)) != 0 {
+    if c_int(path_stat(path, follow, st)) != 0 {
         let e = errno_value();
         free(st);
-        store32(__errno_location(), e);
+        store32(errno_at(), e);
         return 0;
     }
     return st;
@@ -8563,7 +8794,7 @@ fn dots(int name) -> bool {
 #[no_alloc]
 fn next_name(int d) -> int {
     while true {
-        store32(__errno_location(), 0);
+        store32(errno_at(), 0);
         let entry = readdir(d);
         if entry == 0 {
             return 0;
@@ -11671,10 +11902,6 @@ fn th_launch(int ctx, int code, int worker) -> int {
     if a == 0 {
         out_of_memory();
     }
-    let detached = 1;
-    if load64(wrapping_add(from, RT_OS)) == 1 {
-        detached = 2;
-    }
     let r = 0;
     if embed && host_starts(ctx) {
         store64(wrapping_add(state(c), RT_THREAD), code);
@@ -11683,7 +11910,7 @@ fn th_launch(int ctx, int code, int worker) -> int {
         let _ = pthread_attr_init(a);
         let _ = pthread_attr_setstack(a, s, DEEP_STACK_BYTES);
         if !embed {
-            let _ = pthread_attr_setdetachstate(a, detached);
+            let _ = pthread_attr_setdetachstate(a, THREAD_DETACHED);
         }
         r = c_int(pthread_create(wrapping_add(a, 96), a, code, c));
         let _ = pthread_attr_destroy(a);
@@ -15434,14 +15661,6 @@ fn g_once(int bit) -> bool {
     return false;
 }
 
-// `struct sigaction` on Linux: the handler, the blocked signals, the
-// flags.
-const SA_BYTES = 152;
-
-const SA_FLAGS = 136;
-
-const SA_RESTART = 268435456;
-
 // The current handler of signal `sig` (0 the default, 1 ignored), or -1
 // when the system has no such signal.
 #[no_alloc]
@@ -15482,7 +15701,7 @@ fn sig_reraise(int sig) -> int {
     memset(act, 0, SA_BYTES);
     let _ = sigaction(sig, act, 0);
     store64(wrapping_add(act, 8), 1 << wrapping_sub(sig, 1));
-    let _ = pthread_sigmask(1, wrapping_add(act, 8), 0);
+    let _ = pthread_sigmask(SIGNAL_UNBLOCK, wrapping_add(act, 8), 0);
     let _ = pthread_kill(pthread_self(), sig);
     return 0;
 }
@@ -15503,17 +15722,6 @@ const TTY_INO = 16;
 
 const TTY_SAVED = 24;
 
-// `struct termios` on Linux: four flag words, then a byte for the line
-// and the control characters.
-const TIOS_BYTES = 128;
-
-const TIOS_CC = 17;
-
-// Where a `statx` record has the inode and the device.
-const STAT_INO = 32;
-
-const STAT_DEV = 136;
-
 #[no_alloc]
 fn tty_slot(int i) -> int {
     return wrapping_add(coil_rt_global(), wrapping_add(G_TTYS, wrapping_mul(i, TTY_SLOT)));
@@ -15523,19 +15731,18 @@ fn tty_slot(int i) -> int {
 // has one.
 #[no_alloc]
 fn tty_device(int fd, int out) -> int {
-    let st = calloc(1, wrapping_add(STAT_BYTES, 8));
+    let st = calloc(1, STAT_BYTES);
     if st == 0 {
         out_of_memory();
     }
-    // The empty path past the record: the descriptor itself.
-    let r = c_int(statx(fd, wrapping_add(st, STAT_BYTES), 4096, 2047, st));
+    let r = c_int(fd_stat(fd, st));
     if r == 0 {
-        store64(out, load64(wrapping_add(st, STAT_DEV)));
+        store64(out, stat_dev(st));
         store64(wrapping_add(out, 8), load64(wrapping_add(st, STAT_INO)));
     }
     let e = errno_value();
     free(st);
-    store32(__errno_location(), e);
+    store32(errno_at(), e);
     if r != 0 {
         return 0;
     }
@@ -15679,7 +15886,7 @@ fn tty_enter(int ctx, int fd, int keep_signals, int keep_output) -> int {
             e = 5;
         } else {
             // `F_DUPFD_CLOEXEC`, past the standard streams.
-            let own = c_int(fcntl(fd, 1030, 3));
+            let own = c_int(fcntl(fd, FD_DUP_CLOEXEC, 3));
             if own < 0 {
                 e = errno_value();
             } else {
@@ -15704,19 +15911,23 @@ fn tty_enter(int ctx, int fd, int keep_signals, int keep_output) -> int {
     }
     if e == 0 {
         // `BRKINT`, `ICRNL`, `INPCK`, `ISTRIP`, `IXON`.
-        let _ = tios_flags(t, 1330, 0);
+        let _ = tios_flags(t, TIOS_IN_OFF, 0);
         if keep_output == 0 {
-            let _ = tios_flags(wrapping_add(t, 4), 1, 0);
+            let _ = tios_flags(wrapping_add(t, TIOS_FLAG), 1, 0);
         }
         // Eight bits, no parity.
-        let _ = tios_flags(wrapping_add(t, 8), 304, 48);
+        let _ = tios_flags(
+            wrapping_add(t, wrapping_mul(TIOS_FLAG, 2)),
+            TIOS_BITS_OFF,
+            TIOS_BITS_ON,
+        );
         // `ECHO`, `ICANON`, `IEXTEN`; `ISIG`.
-        let _ = tios_flags(wrapping_add(t, 12), 32778, 0);
+        let _ = tios_flags(wrapping_add(t, wrapping_mul(TIOS_FLAG, 3)), TIOS_LOCAL_OFF, 0);
         if keep_signals == 0 {
-            let _ = tios_flags(wrapping_add(t, 12), 1, 0);
+            let _ = tios_flags(wrapping_add(t, wrapping_mul(TIOS_FLAG, 3)), TIOS_SIGNALS, 0);
         }
-        store8(wrapping_add(t, wrapping_add(TIOS_CC, 6)), 1);
-        store8(wrapping_add(t, wrapping_add(TIOS_CC, 5)), 0);
+        store8(wrapping_add(t, TIOS_MIN), 1);
+        store8(wrapping_add(t, TIOS_TIME), 0);
         if c_int(tcsetattr(fd, 0, t)) != 0 {
             e = errno_value();
             let _ = tty_restore(s);
@@ -15752,7 +15963,7 @@ fn tty_window(int fd, int out) -> int {
     if w == 0 {
         out_of_memory();
     }
-    let r = c_int(ioctl(fd, 21523, w));
+    let r = c_int(ioctl(fd, TTY_GET_SIZE, w));
     let rows = load32(w) & 65535;
     let cols = (load32(w) >> 16) & 65535;
     free(w);
@@ -16063,7 +16274,7 @@ fn child_leave(int c) -> int {
     }
     let _ = pthread_attr_init(a);
     let _ = pthread_attr_setstacksize(a, 131072);
-    let _ = pthread_attr_setdetachstate(a, 1);
+    let _ = pthread_attr_setdetachstate(a, THREAD_DETACHED);
     // Refused: the system reaps it when this process ends.
     let _ = pthread_create(wrapping_add(a, 96), a, coil_rt_code_reap_main(), c);
     let _ = pthread_attr_destroy(a);
@@ -16082,7 +16293,7 @@ fn child_sleep(int c) -> int {
     let pid = load64(wrapping_add(c, CP_PID));
     let r = -1;
     while r != 0 {
-        r = c_int(waitid(1, pid, info, 16777220));
+        r = c_int(waitid(1, pid, info, WAIT_ENDED));
         if r != 0 && errno_value() != 4 {
             r = 0;
         }
@@ -16221,7 +16432,7 @@ fn text_copy(int p, int n, int extra) -> int {
 // keys `without` names, with the pairs of `pairs` set (`texts_free` it).
 #[no_alloc]
 fn child_env(int clear, int without, int pairs) -> int {
-    let from = load64(coil_rt_environ());
+    let from = load64(environ_at());
     let n = 0;
     while clear == 0 && from != 0 && wd(from, n) != 0 {
         n = wrapping_add(n, 1);
@@ -16558,7 +16769,7 @@ fn child_drain(int ctx, int c, int to) -> int {
                     store64(wrapping_add(b, 8), wrapping_add(used, got));
                 } else if got == 0 {
                     let _ = child_shut(c, wrapping_add(i, 1));
-                } else if errno_value() != 4 && errno_value() != 11 {
+                } else if errno_value() != 4 && io_error_tag(errno_value()) != 0 {
                     e = errno_value();
                 }
             }
@@ -16750,7 +16961,7 @@ const SIG_CONTINUE = -1;
 // The process's handler of a signal with registered ones.
 #[no_alloc]
 fn sig_note(int sig) -> int {
-    let errno = __errno_location();
+    let errno = errno_at();
     let was = load32(errno);
     let g = coil_rt_global();
     let n = c_int(sig);
@@ -17042,7 +17253,13 @@ fn sig_check(int sig) -> int {
     if sig <= 0 || sig > 64 {
         return SIG_UNSUPPORTED;
     }
-    if sig == 9 || sig == 19 || sig == 11 || sig == 7 || sig == 8 || sig == 4 || sig == 5 {
+    if sig == 9 ||
+       sig == SIGNAL_STOP ||
+       sig == 11 ||
+       sig == SIGNAL_BUS ||
+       sig == 8 ||
+       sig == 4 ||
+       sig == 5 {
         return SIG_FORBIDDEN;
     }
     if sig_handler(sig) == -1 {
@@ -17280,10 +17497,10 @@ fn host_signal(int ctx, int id, int how, int args, int n) -> int {
         // `SIGINT`, `TERM`, `HUP`, `QUIT`, `USR1`, `USR2`, `WINCH`, `CHLD`,
         // then `PIPE`, `ALRM`, `CONT`, a byte each.
         if a0 >= 0 && a0 < 8 {
-            return (1232873635132280578 >> wrapping_mul(a0, 8)) & 255;
+            return (SIGNAL_NUMBERS >> wrapping_mul(a0, 8)) & 255;
         }
         if a0 >= 8 && a0 < 11 {
-            return (1183245 >> wrapping_mul(wrapping_sub(a0, 8), 8)) & 255;
+            return (SIGNAL_NUMBERS_MORE >> wrapping_mul(wrapping_sub(a0, 8), 8)) & 255;
         }
         return -1;
     }
@@ -17508,7 +17725,7 @@ fn lookup_wait(int ctx, int c, int port, int deadline) -> int {
         }
         let _ = pthread_attr_init(a);
         let _ = pthread_attr_setstacksize(a, 262144);
-        let _ = pthread_attr_setdetachstate(a, by_os(is_mac(ctx), 1, 2));
+        let _ = pthread_attr_setdetachstate(a, THREAD_DETACHED);
         let on = -1;
         if load64(wrapping_add(coil_rt_global(), G_STARTER)) != 0 {
             on = host_start(ctx, coil_rt_code_lookup_main(), l, 0);
@@ -17653,7 +17870,7 @@ fn net_error(int ctx, int fd) -> int {
 fn net_close(int fd) -> int {
     let e = errno_value();
     close(fd);
-    store32(__errno_location(), e);
+    store32(errno_at(), e);
     return 0;
 }
 
@@ -17691,7 +17908,7 @@ fn net_connect(int ctx, int a, int deadline) -> int {
             return fd;
         }
         close(fd);
-        store32(__errno_location(), e);
+        store32(errno_at(), e);
         return -1;
     }
     let _ = net_close(fd);
@@ -19355,18 +19572,15 @@ fn cb_context(int from) -> int {
     store64(wrapping_add(rt, RT_TYPES), load64(wrapping_add(state(from), RT_TYPES)));
     store64(wrapping_add(rt, RT_NTYPES), load64(wrapping_add(state(from), RT_NTYPES)));
     // The thread's stack, less what a call needs below the check.
-    let a = ffi_room(80);
+    let at = ffi_room(16);
     let limit = 0;
-    if c_int(pthread_getattr_np(pthread_self(), a)) == 0 {
-        if c_int(pthread_attr_getstack(a, wrapping_add(a, 64), wrapping_add(a, 72))) == 0 {
-            limit = wrapping_add(
-                load64(wrapping_add(a, 64)),
-                wrapping_add(coil_rt_udiv(load64(wrapping_add(a, 72)), 8), 16384),
-            );
-        }
-        let _ = pthread_attr_destroy(a);
+    if own_stack(at) {
+        limit = wrapping_add(
+            load64(at),
+            wrapping_add(coil_rt_udiv(load64(wrapping_add(at, 8)), 8), 16384),
+        );
     }
-    free(a);
+    free(at);
     store64(wrapping_add(rt, RT_LIMIT), limit);
     store64(wrapping_add(c, LAYOUT_CTX_STACK_LIMIT), limit);
     // One at a time: the copies come from the same objects.

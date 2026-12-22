@@ -49,6 +49,21 @@ def run(cmd, timeout, env=None):
         return None
 
 
+def same_panic(hosted, coil):
+    """Whether two stderrs differ only in backtrace frames the ordinary
+    runtime leaves out: a call that was inlined into its caller."""
+    (a, frames), (b, more) = map(split_frames, (hosted, coil))
+    more = iter(more)
+    return a == b and all(f in more for f in frames)
+
+
+def split_frames(err):
+    """The lines that are no backtrace frame, and the frames' functions."""
+    lines = err.splitlines()
+    frames = [x.split(b" at ")[0] for x in lines if x.startswith(b"  in ")]
+    return [x for x in lines if not x.startswith(b"  in ")], frames
+
+
 class Cross:
     """How the Coil side is built and run."""
 
@@ -63,6 +78,8 @@ def compare(coil, file, extra, timeout, cross):
     text = file.read_text()
     head = re.search(r"^// @flags(.*)$", text, re.M)
     flags = head[1].split() if head else []
+    # A grant given for every program is given once.
+    flags = [f for f in flags if f not in extra or f not in ("-A", "--allow-libc", "--allow-memory")]
     if memory := re.search(r"^// @memory (\S+)", text, re.M):
         flags += ["--memory", memory[1]]
     with tempfile.TemporaryDirectory(prefix="coil-parity-") as tmp:
@@ -84,7 +101,7 @@ def compare(coil, file, extra, timeout, cross):
             return "differs", "timed out"
         for what in ("returncode", "stdout", "stderr"):
             a, b = (getattr(e, what) for e in ends)
-            if a != b:
+            if a != b and not (what == "stderr" and same_panic(a, b)):
                 return "differs", f"{what}: hosted {a!r:.300}, coil {b!r:.300}"
         return "same", ""
 

@@ -5538,7 +5538,7 @@ pub fn static_string_image(text: &str) -> (Vec<u8>, Option<usize>) {
     let bytes = unsafe { std::slice::from_raw_parts((&raw const obj).cast::<u8>(), n) }.to_vec();
     let at = (text.len() > super::strbuf::INLINE_MAX).then(|| {
         let ptr = obj.data.data.as_str().as_ptr() as u64;
-        bytes.chunks_exact(8).position(|w| u64::from_le_bytes(w.try_into().expect("a word")) == ptr).map(|i| 8 * i)
+        bytes.as_chunks::<8>().0.iter().position(|w| u64::from_le_bytes(*w) == ptr).map(|i| 8 * i)
     });
     match at {
         Some(None) => panic!("a string object's text has no address word"),

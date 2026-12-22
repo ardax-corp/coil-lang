@@ -245,8 +245,9 @@ Not there yet:
   job's heap back when the job ends.
 - A backtrace shows auto-par's worker frames site by site, where the
   ordinary runtime merges them.
-- AArch64 Linux has run under qemu only. macOS has not been built or run,
-  and Windows is not handled.
+- AArch64 Linux has run under qemu only. macOS is built and run by the
+  `Runtime-free AOT` workflow (`tests/coil_runtime_cli.rs`). Windows is not
+  handled.
 
 ## Decisions taken in this plan (recommendations, adjustable)
 
