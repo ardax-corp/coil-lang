@@ -1,0 +1,48 @@
+// A name in a match arm that names an integer `const` matches the const's
+// value, like an integer literal; it does not bind a new name (#3503).
+use tests::assert;
+
+const LOW: int = 0;
+
+const HIGH: int = 2;
+
+const NEG: int = -3;
+
+fn name_of(int op) -> string {
+    return match op {
+        LOW => "low",
+        HIGH => "high",
+        NEG => "neg",
+        other => "other " + other.show(),
+    };
+}
+
+fn in_option(Option<int> o) -> int {
+    return match o {
+        Some(HIGH) => 1,
+        Some(_) => 2,
+        None => 3,
+    };
+}
+
+test("const arms compare against the value") {
+    assert!(name_of(0) == "low");
+    assert!(name_of(2) == "high");
+    assert!(name_of(-3) == "neg");
+    assert!(name_of(9) == "other 9");
+}
+
+test("a const inside a payload pattern") {
+    assert!(in_option(Some(2)) == 1);
+    assert!(in_option(Some(5)) == 2);
+    assert!(in_option(None) == 3);
+}
+
+test("a function-local const") {
+    const LIMIT: int = 7;
+    let hit = match 7 {
+        LIMIT => true,
+        default => false,
+    };
+    assert!(hit);
+}
