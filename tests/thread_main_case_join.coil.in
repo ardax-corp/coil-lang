@@ -1,0 +1,25 @@
+// A `coil test` `main` case whose thread writes after `main` returns
+// (tests/thread_one_worker_cli.rs): the harness joins it before it checks
+// the output, as `coil FILE` does (#3418).
+// @output main worker
+use thread::{channel, recv, send, spawn};
+use io::{stdout, write};
+use string::to_bytes;
+
+fn worker(Receiver rx) -> int {
+    let _ = recv(rx);
+    let _ = write(stdout(), to_bytes(" worker"));
+    return 0;
+}
+
+fn main() {
+    let ends = match channel() {
+        Result::Ok(e) => e,
+        Result::Err(_) => {
+            return;
+        },
+    };
+    let _ = spawn(worker, ends[1]);
+    let _ = write(stdout(), to_bytes("main"));
+    let _ = send(ends[0], 1);
+}
