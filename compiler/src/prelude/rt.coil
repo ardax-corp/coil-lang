@@ -5903,9 +5903,15 @@ fn vec_insert(int ctx, int o, int i, int x) -> int {
         k = text_byte(t, k, 41);
         return fail_text(ctx, t, k);
     }
+    let tag = arr_tag(o);
     // Lane code only calls for the panic.
-    if arr_tag(o) != LAYOUT_ARRAY_WORDS_TAG {
+    if lanes_k(o) != 0 || tag < 0 {
         return bail(ctx);
+    }
+    // Packed elements: appended, then moved in place.
+    if tag != LAYOUT_ARRAY_WORDS_TAG {
+        let _ = push(ctx, o, x);
+        return vec_rotate_in(ctx, o, i);
     }
     reserve(o, 1, false);
     let at = wrapping_add(load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(i, 8));
