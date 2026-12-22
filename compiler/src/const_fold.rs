@@ -40,6 +40,8 @@ fn eval_expr_level<'a>(
         Expression::Group(inner) | Expression::Expr(inner) | Expression::Statement(inner) => {
             eval_expr(inner, env)
         }
+        // A group's inner expression is a one-part fragment (#3419).
+        Expression::Fragment(parts) if parts.len() == 1 => eval_expr(&parts[0], env),
         Expression::Positive(inner) => eval_expr(inner, env),
         Expression::Negate(inner) => {
             let v = eval_expr(inner, env)?;
