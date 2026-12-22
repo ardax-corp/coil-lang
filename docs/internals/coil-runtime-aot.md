@@ -141,7 +141,8 @@ task), OS threads (spawn, join, cancel, channels, locks, atomics, shared
 buffers), auto-par, the cycle collector, `gc` handles, the `mem` natives,
 arena regions, `io::capture`, `#[realtime]` checks, module values restored
 at startup, pending `defer`s after a panic, the terminal (`io::tty`), child
-processes and signals. `tests/coil_runtime_cli.rs` holds the regression
+processes, signals, and TCP and UDP sockets with name lookup.
+`tests/coil_runtime_cli.rs` holds the regression
 tests; `tests/signal_handlers_cli.rs` runs its programs on both runtimes. A
 program that needs a helper or host native without a Coil body fails to
 package with the list.
@@ -193,8 +194,8 @@ on the ordinary runtime.
 
 Not there yet:
 
-- Sockets and extern calls the backend cannot make itself (variadic ones,
-  callbacks) fail to package.
+- Extern calls the backend cannot make itself (variadic ones, callbacks)
+  fail to package.
 - `--memory gc` is refused (there is no tracing collector), and so is a
   strategy that overrides the runtime's hooks (`examples/collector`).
 - The cycle collector stops only what does not run: it waits while another

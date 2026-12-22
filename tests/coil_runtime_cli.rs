@@ -137,7 +137,7 @@ fn a_panic_runs_the_pending_defers() {
 /// applications, rest parameters, calls past the arity, generic values with
 /// their evidence, two-word results, generators of many parameters) and of
 /// `defer`s that panic; of strings, vectors, files, the environment and
-/// contracts, whose natives have bodies of their own here; of threads,
+/// contracts, whose natives have bodies of their own here; of sockets, threads,
 /// channels, locks, atomics and auto-par; of deep recursion, matrix math
 /// and what the program's end cleans up.
 #[test]
@@ -160,8 +160,13 @@ fn language_tests_pass() {
         "host/env_vars_and_cwd",
         "host/fs_copy_result",
         "host/fs_tree_round_trip",
+        "host/io_park_policy",
+        "host/net_localhost_round_trip",
         "host/process_spawn",
         "host/process_unix",
+        "host/tcp_connect_past_backlog",
+        "host/tcp_helpers_on_file_error",
+        "host/tcp_http_close_churn",
         "host/tty_natives",
         "mem/cycle_roots",
         "mem/region_arena",
@@ -176,6 +181,7 @@ fn language_tests_pass() {
         "memory/map_key_retention",
         "memory/rc_cycles_collected_on_pressure",
         "memory/rc_graph_disposition",
+        "memory/rc_io_wait_owners",
         "memory/rc_suspended_generator_frees",
         "programs/matrix_and_tuples",
         "strings/ord_char",
