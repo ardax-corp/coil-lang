@@ -2795,7 +2795,7 @@ const RT_TYPES = 176;
 const RT_NTYPES = 184;
 
 // Whether any of them has a `drop`.
-const RT_DROPS = 3480;
+const RT_DROPS = 232;
 
 // A type's word in the table: an identity (copy-on-write never copies
 // it), one that may close a cycle, and one whose `drop` may run early.
@@ -4271,11 +4271,14 @@ fn new_object(int ctx, int class, int kind) -> int {
 // is one, but its type is not known yet: `born_typed`).
 #[no_alloc]
 fn born(int ctx, int o) -> int {
-    if load64(wrapping_add(state(ctx), RT_BORN)) == BORN_TRACED {
+    let how = load64(wrapping_add(state(ctx), RT_BORN));
+    if how != 0 {
         let k = load8(o);
         if k <= KIND_ENUM || k == KIND_ARRAY || k == KIND_FN {
             store32(wrapping_add(o, LAYOUT_HEADER_COUNT), LAYOUT_COUNT_IMMORTAL);
-            store8(wrapping_add(o, HEADER_TRACED), TRACED);
+            if how == BORN_TRACED {
+                store8(wrapping_add(o, HEADER_TRACED), TRACED);
+            }
         }
     }
     return 0;
@@ -4284,7 +4287,8 @@ fn born(int ctx, int o) -> int {
 // New product object `o` has its type: with a `drop` it is counted.
 #[no_alloc]
 fn born_typed(int ctx, int o) -> int {
-    if load8(wrapping_add(o, HEADER_TRACED)) != 0 && type_word(ctx, drop_type(o)) & 4294967295 != 0 {
+    if load64(wrapping_add(state(ctx), RT_BORN)) != 0 &&
+       type_word(ctx, drop_type(o)) & 4294967295 != 0 {
         store32(wrapping_add(o, LAYOUT_HEADER_COUNT), 0);
         store8(wrapping_add(o, HEADER_TRACED), 0);
     }
@@ -4389,12 +4393,11 @@ fn drop_word(int ctx, int w) {
 
 // The `n` words at `at` lose their owner, by their packed kinds `kinds`
 // (two bits a word): a scalar or a byte owns nothing. The work list then
-// frees them first to last.
+// frees them last to first.
 #[no_alloc]
 fn drop_words(int ctx, int at, int n, int kinds) {
-    let i = n;
-    while i > 0 {
-        i = wrapping_sub(i, 1);
+    let i = 0;
+    while i < n {
         let k = WORD_POINTER;
         if i < 16 {
             k = (kinds >> wrapping_mul(i, 2)) & 3;
@@ -4402,6 +4405,7 @@ fn drop_words(int ctx, int at, int n, int kinds) {
         if k != WORD_SCALAR && k != WORD_BYTE {
             drop_word(ctx, load64(wrapping_add(at, wrapping_mul(i, 8))));
         }
+        i = wrapping_add(i, 1);
     }
 }
 
@@ -8689,35 +8693,67 @@ fn run_due(int ctx) {
     store64(wrapping_add(rt, RT_DUE_BUSY), 0);
 }
 
-// The `drop`s a scope's end owes as it lets go of `o`: `o`'s when that
-// is its last owner, then those of each object only a doomed one owns,
-// parents first.
+// The `drop`s a scope's end owes as it lets go of `o`: `o`'s when that is
+// its last owner, then, breadth first, those of each object only a doomed
+// one owns (`Heap::rc_doomed_drops`). All are found before the first runs,
+// and stay until the last has.
 #[no_alloc]
 fn scope_drops(int ctx, int o) -> int {
     let c = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
-    if c > 1 ||
-       c == LAYOUT_COUNT_IMMORTAL ||
-       load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP != 0 {
+    if c > 1 || load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP != 0 {
         return 0;
     }
-    let kind = load8(o);
-    if kind == KIND_INSTANCE || kind == KIND_ENUM {
-        call_drop(ctx, o);
+    // Two lists, the doomed objects and those with a `drop`, and a count.
+    let doomed = calloc(1, 56);
+    if doomed == 0 {
+        out_of_memory();
     }
-    let count = stack_words(ctx);
-    let at = ref_words(o, count);
-    let n = load64(count);
-    free(count);
+    let drops = wrapping_add(doomed, 24);
+    let count = wrapping_add(doomed, 48);
+    list_push(doomed, o);
     let i = 0;
-    while i < n {
-        if may_name(o, i) {
-            let child = object_of(ctx, load64(wrapping_add(at, wrapping_mul(i, 8))));
-            if child != 0 && child != o {
-                scope_drops(ctx, child);
-            }
+    while i < load64(wrapping_add(doomed, 8)) {
+        let at = load64(wrapping_add(load64(doomed), wrapping_mul(i, 8)));
+        i = wrapping_add(i, 1);
+        let kind = load8(at);
+        if (kind == KIND_INSTANCE || kind == KIND_ENUM) && owes_drop(ctx, at) {
+            list_push(drops, at);
         }
+        let words = ref_words(at, count);
+        let n = load64(count);
+        let j = 0;
+        while j < n {
+            let child = 0;
+            if may_name(at, j) {
+                child = object_of(ctx, load64(wrapping_add(words, wrapping_mul(j, 8))));
+            }
+            if child != 0 &&
+               load32(wrapping_add(child, LAYOUT_HEADER_COUNT)) == 1 &&
+               load8(wrapping_add(child, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP == 0 {
+                list_push(doomed, child);
+            }
+            j = wrapping_add(j, 1);
+        }
+    }
+    let n = load64(wrapping_add(drops, 8));
+    i = 0;
+    while i < n {
+        rc(ctx, load64(wrapping_add(load64(drops), wrapping_mul(i, 8))), 0);
         i = wrapping_add(i, 1);
     }
+    i = 0;
+    while i < n && load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == 0 {
+        let _ = call_drop(ctx, load64(wrapping_add(load64(drops), wrapping_mul(i, 8))));
+        i = wrapping_add(i, 1);
+    }
+    i = 0;
+    while i < n {
+        rc(ctx, load64(wrapping_add(load64(drops), wrapping_mul(i, 8))), 1);
+        i = wrapping_add(i, 1);
+    }
+    free(load64(doomed));
+    free(load64(drops));
+    free(doomed);
     return 0;
 }
 
