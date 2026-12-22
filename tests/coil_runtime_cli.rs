@@ -1,7 +1,7 @@
 //! `coil package --runtime coil`: the executable carries the runtime written
 //! in Coil (`compiler/src/prelude/rt.coil`) and no Rust runtime. Each program
 //! here must behave as it does on the ordinary runtime.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -192,8 +192,13 @@ fn a_terminal_goes_raw_and_back() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("app.coil"), TERMINAL).unwrap();
     let run = run_command("tty", &dir.join("app.coil"), |app| {
+        let line = format!("{} && stty -a", app.display());
         let mut cmd = Command::new("script");
-        cmd.args(["-qec", &format!("{} && stty -a", app.display()), "/dev/null"]);
+        if cfg!(target_os = "macos") {
+            cmd.args(["-q", "/dev/null", "sh", "-c", &line]);
+        } else {
+            cmd.args(["-qec", &line, "/dev/null"]);
+        }
         cmd
     });
     let _ = std::fs::remove_dir_all(&dir);
