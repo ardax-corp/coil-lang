@@ -613,7 +613,7 @@ fn c_field_type(t: u32, aux: u32, struct_name: &impl Fn(u32) -> String) -> Strin
 }
 
 #[cfg(target_family = "wasm")]
-fn write_linkable(pipeline: &mut Pipeline, _: &[compiler::native_mir::NativeBody], _: &LinkInputs, _: &[u8], _: &[String], _: &str) {
+fn write_linkable(pipeline: &mut Pipeline, _: &[compiler::native_mir::NativeBody], _: &LinkInputs, _: &[u8], _: &ArchivedProgram, _: &str) {
     fail_and_exit(pipeline, ErrorCode::IoError, "`--emit` needs a native host".to_string())
 }
 
@@ -844,8 +844,8 @@ fn link_dir() -> Result<PathBuf, String> {
 fn link_with_cc(object: &[u8], rt: Option<&Path>, link: &LinkInputs) -> Result<Vec<u8>, String> {
     let dir = link_dir()?;
     let obj = dir.join("program.o");
-    // Named as the linker names it: gcc on Windows adds `.exe` to any other.
-    let exe = dir.join(format!("program{}", std::env::consts::EXE_SUFFIX));
+    // Named as the linker names it: gcc for Windows adds `.exe` to any other.
+    let exe = dir.join(format!("program{}", link.target.exe_suffix()));
     let out = (|| {
         fs::write(&obj, object).map_err(|e| format!("cannot write `{}`: {e}", obj.display()))?;
         let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
