@@ -897,8 +897,8 @@ fn text_table<'t, M: Module>(module: &mut M, name: &str, texts: impl Iterator<It
 }
 
 /// The panic report's table of texts (`coil_rt::report`'s doc): the fixed
-/// pieces, the trap messages, and each of `sites`' location and frame
-/// lines as `debug` renders them.
+/// pieces, the trap messages, and each of `sites`' location, frame
+/// lines and kind ([`machine::SiteReport`]) as `debug` renders them.
 fn report_table<M: Module>(module: &mut M, sites: &[machine::native::NativeSite], debug: &common::ProgramDebug) -> Result<cranelift_module::DataId, String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let mut texts: HashMap<Vec<u8>, cranelift_module::DataId> = HashMap::default();
@@ -934,17 +934,21 @@ fn report_table<M: Module>(module: &mut M, sites: &[machine::native::NativeSite]
     }
     words.push(Ok(sites.len() as u64));
     let rendered: Vec<_> = sites.iter().map(|&s| machine::native_site_report(debug, s)).collect();
-    for (loc, _) in &rendered {
-        words.push(match loc {
+    for r in &rendered {
+        words.push(match &r.loc {
             Some(l) => Err(text(module, l.as_bytes().to_vec())?),
             None => Ok(0),
         });
     }
-    for (_, lines) in &rendered {
-        words.push(match lines.is_empty() {
+    for r in &rendered {
+        words.push(match r.lines.is_empty() {
             true => Ok(0),
-            false => Err(text(module, lines.iter().flat_map(|l| l.bytes().chain(*b"\n")).collect())?),
+            false => Err(text(module, r.lines.iter().flat_map(|l| l.bytes().chain(*b"\n")).collect())?),
         });
+    }
+    // `SITE_COLD`, `SITE_WORKER`, `SITE_FORK`.
+    for r in &rendered {
+        words.push(Ok(u64::from(r.cold) | u64::from(r.worker) << 1 | u64::from(r.fork) << 2));
     }
     let mut table = cranelift_module::DataDescription::new();
     let mut bytes = vec![0u8; 8 * words.len()];
