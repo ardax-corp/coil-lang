@@ -1,138 +1,40 @@
-# AOT without the Rust runtime (plan, #3488)
+# AOT without the Rust runtime (`--runtime coil`)
 
-Status: plan, 2026-12-21. Route chosen by Dimitar on 12-21 ("both: closed
-profile until replaced"). The closed `--runtime-free` profile
-(`coil-native/src/runtime_free/`, [runtime-free-thread.md](runtime-free-thread.md))
-keeps building the programs it already proves. Beside it, the ordinary
-native backend learns to link against a runtime written in Coil instead of
-`libcoil.a`. Once that path builds and passes every fixture the closed
-profile has, the closed profile is retired.
+`coil package --runtime coil` links a program with a runtime written in Coil
+(`compiler/src/prelude/rt.coil`) instead of `libcoil.a`: the same backend,
+the same object layouts, no Rust code in the executable, only the C library
+(`kernel32`, `ws2_32` and `bcrypt` on Windows). The ordinary runtime stays
+the default. Experimental (#3488).
 
-## Why a second path
+## Shape
 
-The closed profile is a separate verifier and lowering (about 33,000 lines)
-that admits only MIR shapes it has a proof for. Each new program shape
-needs new pattern code, which is how the scheduler fixtures went: three
-fixtures needed four fixes in shape matching, not in semantics. It cannot
-become the general path, because every program that uses one more
-construct is refused until someone writes its pattern.
-
-The ordinary backend already compiles every program. What makes its output
-need Rust is a small, measurable set of imported symbols. Replacing those
-symbols one family at a time, in Coil, keeps every program compiling and
-moves the boundary in steps that can each be measured.
-
-## What hosted AOT needs from Rust today
-
-`coil package --emit obj` on the 115 programs in `examples/` (release
-build of 4aa92d3), counting the relocations in `.text`:
-
-- Every program also links `coil_rt_main`: it installs the linked code,
-  decodes the embedded package (strings, statics, entry tables) and runs
-  `main` on a `machine::Runtime` with a Rust heap.
-- Helpers (`machine::native::helper_symbols`, 64 in all): 33 distinct ones
-  appear. The common core used by more than 98 of 115 programs is `unwind`,
-  `store_index`, `rc`, `index`, `defer`, `collect`, `string`, `host`,
-  `view`, `len`, `alloc`, `enum_tag`, `free_early`, `fn_entry`,
-  `call_value`, `panic`, `array_push`, `vector`, `str_view`,
-  `array_reserve` and `stringify` (21). Then `cow` (15), `set_field` (13),
-  `resume` / `yield` / `coro_done` (10), `rc_take` / `rc_reuse` /
-  `offer_slot` (4), `ipow` (2), `fn_entry_pair` (1).
-- Host groups (`coil_host_group_K`): 39 distinct. The common core used by
-  more than 98 programs is groups 1, 6, 8, 10, 11, 32, 33, 34, 36, 45, 47,
-  57, 59 and 82 (14): I/O kinds, GC and heap host operations, vectors,
-  string bytes, unwind resume, bulk vector operations and regions. Then
-  84 (11), 3-7 and 29-30 (5-7: files, threads), and a long tail of 21
-  groups used by one program each.
-- A program uses 12 to 42 of these symbols, median 35.
-
-So a hello world and a typical program need the same core of about 35
-symbols plus startup. That core is the first target.
-
-## Shape of the Coil runtime
-
-- **Where it lives.** Compiler virtual modules under
-  `compiler/src/prelude/rt/`, as `mem/slab.coil` and `mem_rc.coil` already
-  are. They use the same raw primitives (`mem::raw::load64` / `store64`,
-  `mem::os::map`) and the same `LAYOUT_*` constants, which the Rust runtime
-  also reads, so both runtimes agree on every object layout while both
-  exist.
-- **How native code reaches it.** The backend already compiles memory
-  strategy hooks into the program object (`define_strategy_entries`). The
-  runtime modules compile the same way, and in the new mode each
-  `coil_native_*` / `coil_host_group_K` import resolves to the Coil body
-  that implements it, defined in the same object. Helpers stay ordinary
-  functions, so cross-module inlining can take the small ones.
+- **One module.** `rt.coil` is an embedded module, as `mem/slab.coil` is.
+  It uses the raw memory primitives and the `LAYOUT_*` constants the Rust
+  runtime also reads (`common/src/memory.rs`), so both agree on every object
+  layout. Each body is a plain function with the context first, `#[no_alloc]`
+  and on whole words.
+- **How native code reaches it.** Each `coil_native_*` helper and host
+  group the ordinary runtime exports resolves to the Coil body that
+  implements it, defined in the same object.
 - **The context.** Native code keeps `NativeCtx` in its pinned register.
-  The Coil runtime allocates one per thread and fills the fields native
-  code reads (`bail`, `stack_limit`, `statics`, `strings`, allocation
-  cursors). Fields only the Rust runtime reads stay zero.
-- **Unwinding.** A panic in native code is already a calling convention:
+  The runtime makes one per thread and fills the fields native code reads
+  (`bail`, `stack_limit`, `statics`, `strings`, allocation cursors); its own
+  state is behind the `rt` field.
+- **Unwinding.** A panic is the calling convention native code already has:
   a helper sets `ctx.bail`, every frame returns through its cleanup pads,
-  and the runtime reports at the top. The Coil runtime does the same: its
-  `panic` sets the flag and records the message, its entry reports
-  `panic: <message> at <location>` from the site table and exits 1.
-- **System calls.** The runtime calls the C library through `extern "c"`
-  declarations (`write`, `read`, `mmap`, `exit`, `clock_gettime`, ...) on
-  Linux and macOS and `kernel32` on Windows, the boundary the wire watch
-  plan already approved. No Rust code and no `libcoil.a` is linked.
-- **Startup.** The packager writes the string table, static initial values
-  and site table into the object as data. A generated `main(argc, argv)`
-  stores the arguments, sets up the context and heap, runs the static
-  initializer and the program's `main`, flushes output and exits with its
+  and the entry reports `panic: <message> at <location>` with the backtrace
+  lines the packager wrote out.
+- **Startup.** The packager writes the string table, constants, static
+  values and the site table into the object as data. The generated `main`
+  sets up the context and the heap, runs the program and exits with its
   status.
-- **Fail closed.** After compiling, the packager scans the object's
-  undefined symbols. Any `coil_native_*`, `coil_host_group_*` or
-  `coil_rt_*` symbol that no Coil body defines stops the build with a list
-  of the missing symbols and the source functions that use them. Nothing
-  falls back to Rust.
+- **Fail closed.** After compiling, the packager reads the object's undefined
+  symbols. Any runtime symbol without a Coil body stops the build with a list
+  of the symbols and the functions that use them. Nothing falls back to Rust.
 
-## Steps
+## What it covers
 
-Each step is one PR against `codex/runtime-free-aot` with a test that
-packages programs in the new mode and compares stdout, stderr and the exit
-status with hosted AOT. The coverage number after each step is the share
-of `examples/*.coil` that link with no Rust symbol.
-
-0. **Surface report.** `coil package --runtime coil --report` lists the
-   Rust symbols a program still needs and where they come from, and the
-   fail-closed check above. A script prints the coverage table for
-   `examples/`. Expected coverage: 0.
-1. **Startup, text out, exit.** Generated `main`, context, string table as
-   data, `string`, `str_view`, `len`, the I/O write group, `panic` with
-   report, exit status. First program: `println("hello")`.
-2. **Memory.** `alloc`, `rc`, `free_early`, `collect` on the existing Coil
-   slab and `mem_rc` release glue, called directly instead of through the
-   Rust `Heap`. Statics as data.
-3. **Arrays, vectors, strings.** `index`, `store_index`, `array_push`,
-   `array_reserve`, `vector`, `view`, `stringify`, `enum_tag`, the string
-   byte group and the bulk vector group.
-   Expected coverage after this step: most single-threaded examples.
-4. **Calls and cleanup.** `fn_entry`, `call_value`, `defer`, `unwind`,
-   unwind resume group, regions.
-5. **Copy on write and field updates.** `cow`, `cow_field`, `cow_index`,
-   `set_field`, `rc_take`, `rc_reuse`, `offer_slot`.
-6. **Generators.** `resume`, `yield`, `coro_done` on parked frames.
-7. **Tasks and threads.** The scheduler and the thread group in `rt.coil`,
-   on stacks the backend's own switch changes between. #3487 keeps its
-   stand-alone scheduler as a draft for reference; new scheduler work goes
-   here (Dimitar, 12-21).
-8. **The long tail of host groups.** Files, environment, processes, time,
-   sockets, as Coil over the C library. Libraries that already wrap them
-   (coil-http, coil-tls) need nothing new.
-9. **FFI callbacks and exports.** `cb_*`, `export`, the C embedding API
-   where it applies.
-10. **Gate.** A CI job runs the whole `.coil` corpus and `examples/` in the
-    new mode against hosted AOT, as `scripts/scheduler_parity.py` does for
-    the scheduler fixtures, on Linux, macOS and Windows.
-11. **Retire the closed profile.** `--runtime-free` selects the new mode;
-    `coil-native/src/runtime_free/` and `src/package_app/runtime_free.*`
-    are removed once its own fixtures (`scripts/runtime_free_*.py`, the
-    scheduler fixtures) pass in the new mode.
-
-### Status
-
-On Linux, macOS (both x86-64 and AArch64) and Windows (x86-64, MinGW), `coil package --runtime coil` covers steps 0 to 7: counts,
+On Linux, macOS (both x86-64 and AArch64) and Windows (x86-64, MinGW), `coil package --runtime coil` covers counts,
 copy on write, `drop` (also of what is still live when `main` ends),
 strings, vectors, maps, matrix math, file I/O and the `fs` and `env`
 natives, contracts, function values of every shape, generators, tasks
@@ -144,12 +46,8 @@ at startup, pending `defer`s after a panic, the terminal (`io::tty`), child
 processes, signals, TCP and UDP sockets with name lookup, and calls to C
 libraries (variadic ones, structs by value, function pointers, callbacks,
 also from a thread C started), and libraries for a C host
-(`--emit lib|obj`, `extern fn`, the embedding API).
-`tests/coil_runtime_cli.rs` holds the regression tests;
-`tests/signal_handlers_cli.rs` and the embedding tests of
-`tests/package_cli.rs` run their programs on both runtimes. A
-program that needs a helper or host native without a Coil body fails to
-package with the list.
+(`--emit lib|obj`, `extern fn`, the embedding API). A program that needs a
+helper or host native without a Coil body fails to package with the list.
 
 `common/src/memory.rs` lists what has a body: `RUNTIME_ENTRIES` the helpers,
 `RUNTIME_HOST_FAMILIES` the host natives. A family is one body that takes
@@ -166,8 +64,7 @@ the runtime's source and the target. The first package for a target compiles
 it (about 5 s); later ones read it, and spend most of their time on the
 program.
 
-`scripts/coil_runtime_parity.py` packages programs both ways and compares
-stdout, stderr and the exit status; it counts the programs the Coil runtime
+The parity script (below) counts the programs the Coil runtime
 refuses and what they need. Its `--target`, `--cc` and `--runner` options
 build the Coil side for another target and run it under an emulator.
 
@@ -235,7 +132,7 @@ A `comptime if` block sees only the names of blocks before it; ordinary
 functions see all. The fibers' machine code follows each C ABI, and on
 Windows it also moves the thread's stack bounds, which the system checks.
 
-Not there yet:
+## Not there yet
 
 - C functions have to be linked into the executable (`--ffi-native`,
   `--link-static` or the C library). A program that names a system library
@@ -253,27 +150,27 @@ Not there yet:
   job's heap back when the job ends.
 - A backtrace shows auto-par's worker frames site by site, where the
   ordinary runtime merges them.
-- AArch64 Linux has run under qemu only. macOS and Windows are built and run
-  by the `Runtime-free AOT` workflow (`tests/coil_runtime_cli.rs`). On
-  Windows only the MinGW target is handled.
+- AArch64 Linux has run under qemu only. On Windows only the MinGW target is
+  handled.
 
-## Decisions taken in this plan (recommendations, adjustable)
+## Tests
 
-- The new mode links the C library and no Rust code. "Runtime-free" means
-  no Rust runtime, as the closed profile already does with its C adapter.
-- The runtime is compiler virtual modules, not a stdlib package, because
-  every program needs it and the compiler must know its symbols.
-- One runtime for all engines is out of scope: the JIT and the MIR
-  interpreter keep the Rust runtime until the new mode passes the gate.
-- Object layouts do not change for this work. Both runtimes read the same
-  `LAYOUT_*` constants; a layout change is a separate archive-versioned PR.
+- `tests/coil_runtime_cli.rs`: regression tests, part of the workspace suite
+  on every system. `tests/signal_handlers_cli.rs`, `tests/hir_ffi_cli.rs` and
+  the embedding tests of `tests/package_cli.rs` run their programs on both
+  runtimes.
+- `scripts/coil_runtime_parity.py`: packages programs on both and compares
+  stdout, stderr, the exit status and the files left. `tests/coil_runtime/programs/`
+  is its own corpus: small programs, with the arguments, files and
+  environment of each run on `// @run` lines.
+- `harness coil-runtime` (opt-in CI, [test-runner.md](test-runner.md)): that
+  script over `tests/` and `examples/`.
+- `scripts/coil_runtime_spool.py`: the whole of Spool, built and used on both.
+- The `Coil runtime` workflow runs the first two and Spool on Linux, Windows
+  and both kinds of Mac, for #3488 only.
 
-## Risks
+## Limits by design
 
-- The Rust heap does more than allocate: the cycle collector, conservative
-  roots for auto-par and finalizers. The Coil collector takes over the
-  first and the last; conservative roots belong to the tracing strategy,
-  which is still refused.
-- Debug and backtrace output: the hosted runtime prints a backtrace on
-  some panics. The new mode prints the same header line first; backtraces
-  follow in step 9 or later.
+- The JIT and the MIR interpreter keep the Rust runtime.
+- Object layouts are shared: a layout change is a separate, archive-versioned
+  change to both runtimes.
