@@ -1996,24 +1996,8 @@ impl Heap {
             .iter()
             .enumerate()
             .map(|(index, row)| {
-                let type_id = if index % 2 == 1 { common::RECORD_TYPE_ID_BASE + (index / 2) as u32 } else { (index / 2) as u32 };
-                if row.is_empty() || type_id == 0 || row.len() > INSTANCE_WIDE_FIELDS || self.has_finalizer(type_id) {
-                    return (0, 0);
-                }
-                let mut packed = 0u32;
-                for (i, &k) in row.iter().enumerate() {
-                    if !matches!(k, common::WORD_SCALAR | common::WORD_BYTE | common::WORD_POINTER) {
-                        return (0, 0);
-                    }
-                    packed |= u32::from(k) << (2 * i);
-                }
-                if row.len() <= INSTANCE_INLINE_FIELDS {
-                    (packed, 0)
-                } else if self.never_copied(type_id) {
-                    (0, 0)
-                } else {
-                    (0, packed | ((row.len() as u32) << 16))
-                }
+                let type_id = common::type_of_kinds_index(index);
+                class_plan(type_id, row, self.has_finalizer(type_id), self.never_copied(type_id))
             })
             .unzip();
         self.class_wide = wide;
@@ -5492,6 +5476,47 @@ pub const HEADER_KIND_OFFSET: i32 = std::mem::offset_of!(GcHeader, kind) as i32;
 /// inline share sets [`FLAG_SHARED`] there, and its `CowPin` / `CowUnpin`
 /// set and clear [`FLAG_PINNED`].
 pub const HEADER_FLAGS_OFFSET: i32 = std::mem::offset_of!(GcHeader, flags) as i32;
+
+/// How a release frees an instance of `type_id` in place, its fields of
+/// these word kinds: `(plain, wide)`, an inline one's packed kinds or a
+/// wide one's with its count of fields above them; `0` when the runtime
+/// frees it (a kind unknown, a `drop`).
+fn class_plan(type_id: u32, row: &[u8], drops: bool, never_copied: bool) -> (u32, u32) {
+    if row.is_empty() || type_id == 0 || row.len() > INSTANCE_WIDE_FIELDS || drops {
+        return (0, 0);
+    }
+    let mut packed = 0u32;
+    for (i, &k) in row.iter().enumerate() {
+        if !matches!(k, common::WORD_SCALAR | common::WORD_BYTE | common::WORD_POINTER) {
+            return (0, 0);
+        }
+        packed |= u32::from(k) << (2 * i);
+    }
+    if row.len() <= INSTANCE_INLINE_FIELDS {
+        (packed, 0)
+    } else if never_copied {
+        (0, 0)
+    } else {
+        (0, packed | ((row.len() as u32) << 16))
+    }
+}
+
+/// The tables of plain and wide classes of a program, by type index, before
+/// any type is registered: what an executable on the runtime written in
+/// Coil carries.
+pub fn class_plans(classes: &[common::ClassWordKinds]) -> (Vec<u32>, Vec<u32>) {
+    let len = classes.iter().map(|c| common::type_kinds_index(c.type_id) + 1).max().unwrap_or(0);
+    let (mut plain, mut wide) = (vec![0; len], vec![0; len]);
+    for c in classes {
+        let at = common::type_kinds_index(c.type_id);
+        (plain[at], wide[at]) = class_plan(c.type_id, &c.kinds, false, false);
+    }
+    (plain, wide)
+}
+
+/// Offsets in a heap of its plain table's and its wide table's address and
+/// of their length.
+pub const HEAP_CLASS_TABLES: [i32; 3] = [HEAP_CLASS_PLAIN_OFFSET, std::mem::offset_of!(Heap, class_wide_at) as i32, HEAP_CLASS_PLAIN_LEN_OFFSET];
 
 /// Byte offset of [`Heap`]'s inline free gate, a byte (`Heap::free_gate`):
 /// native code frees a string inline only while it is non-zero.
