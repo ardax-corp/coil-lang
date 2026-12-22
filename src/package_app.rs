@@ -837,6 +837,22 @@ fn link_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Added to GNU ld's own script: the bitcode sections of its inputs go.
+#[cfg(not(target_family = "wasm"))]
+const NO_BITCODE: &str = "SECTIONS { /DISCARD/ : { *(.llvmbc) *(.llvmcmd) } } INSERT BEFORE .text;\n";
+
+/// Whether a Windows executable has a section of LLVM bitcode.
+#[cfg(not(target_family = "wasm"))]
+fn keeps_bitcode(pe: &[u8]) -> bool {
+    let word = |at: usize, n: usize| Some(pe.get(at..at + n)?.iter().rev().fold(0usize, |v, &b| v << 8 | usize::from(b)));
+    let sections = || {
+        let head = word(0x3c, 4)?;
+        let (count, optional) = (word(head + 6, 2)?, word(head + 20, 2)?);
+        pe.get(head + 24 + optional..)?.get(..count * 40)
+    };
+    sections().is_some_and(|table| table.chunks(40).any(|s| s.starts_with(b".llvmbc\0")))
+}
+
 /// `cc OBJECT STATIC-LIBS RUNTIME -o EXE LINK-ARGS` with the system
 /// libraries the runtime needs. `rt`: `None` on the runtime written in
 /// Coil, which the object holds.
@@ -873,6 +889,16 @@ fn link_with_cc(object: &[u8], rt: Option<&Path>, link: &LinkInputs) -> Result<V
         let run = match lld.then(|| cc_run(&["-fuse-ld=lld"])) {
             Some(Ok(run)) if run.status.success() => run,
             _ => cc_run(&[])?,
+        };
+        // gcc may take GNU ld when it was asked for an lld it does not
+        // find, and that keeps the bitcode a Rust static library carries in
+        // a section below the image, which Windows does not load.
+        let run = if run.status.success() && link.target.os == crate::target::Os::Windows && fs::read(&exe).is_ok_and(|pe| keeps_bitcode(&pe)) {
+            let script = dir.join("no-bitcode.ld");
+            fs::write(&script, NO_BITCODE).map_err(|e| format!("cannot write `{}`: {e}", script.display()))?;
+            cc_run(&[&format!("-Wl,-T,{}", script.display())])?
+        } else {
+            run
         };
         if !run.status.success() {
             let err = String::from_utf8_lossy(&run.stderr);
@@ -1643,6 +1669,25 @@ pub fn cmd_package(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitcode_in_a_windows_executable_is_seen() {
+        let pe = |names: [&[u8]; 2]| {
+            let mut pe = vec![0u8; 0x80 + 24 + 16];
+            pe[0x3c] = 0x80;
+            pe[0x80 + 6] = 2;
+            pe[0x80 + 20] = 16;
+            for name in names {
+                let mut section = name.to_vec();
+                section.resize(40, 0);
+                pe.extend(section);
+            }
+            pe
+        };
+        assert!(keeps_bitcode(&pe([b".text", b".llvmbc"])));
+        assert!(!keeps_bitcode(&pe([b".text", b".data"])));
+        assert!(!keeps_bitcode(b"MZ"));
+    }
 
     #[test]
     fn static_link_stem_comes_from_the_file_or_the_flag() {

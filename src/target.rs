@@ -240,7 +240,7 @@ impl Target {
     pub fn cc_system_libs(self) -> &'static [&'static str] {
         match self.os {
             Os::Macos => &["-Wl,-dead_strip", "-liconv", "-lSystem", "-lc", "-lm"],
-            Os::Windows => &["-Wl,--gc-sections", "-lkernel32", "-lntdll", "-luserenv", "-lws2_32", "-ldbghelp", "-lbcrypt"],
+            Os::Windows => &["-Wl,--gc-sections", "-lkernel32", "-lntdll", "-luserenv", "-lws2_32", "-ldbghelp", "-lbcrypt", "-lsynchronization"],
             _ => &["-Wl,--gc-sections", "-ldl", "-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-lc"],
         }
     }
@@ -708,11 +708,14 @@ mod tests {
 
     /// A host link on windows-gnu names what the link kits import: a static
     /// native built with Rust's `ring` (coil-tls's libtls.a) calls
-    /// `BCryptGenRandom`, and its `.a` does not carry the import library.
+    /// `BCryptGenRandom`, and its standard library's locks `WaitOnAddress`.
+    /// Its `.a` carries neither import library, and only the ordinary
+    /// runtime brings the second along.
     #[test]
-    fn windows_host_link_names_bcrypt() {
+    fn windows_host_link_names_what_a_rust_static_imports() {
         let win = Target::parse("x86_64-pc-windows-gnu").unwrap();
         assert!(win.cc_system_libs().contains(&"-lbcrypt"));
+        assert!(win.cc_system_libs().contains(&"-lsynchronization"));
     }
 
     #[test]
