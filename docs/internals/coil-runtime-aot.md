@@ -78,6 +78,12 @@ free list; a worker hands its lists to the pool between jobs. `main`, tasks
 and threads run on 256 MiB of reserved stack, so recursion goes as deep as
 on the ordinary runtime.
 
+In a library (`--emit lib`, `HOST_CHUNKS`) whose host called
+`coil_set_chunk_allocator`, the chunks are the host's and lie anywhere
+(`host_chunk`). The table of chunks is indexed by address in both cases, over
+all 48 bits of it here, with each chunk's number beside it for what walks the
+heap in order. `mem::os` maps through the host as well.
+
 The cycle collector (`cycles`) is linked when a type of the program can
 close a cycle. A thread that allocated its room asks for it at the next
 safepoint. It walks the shared heap from the objects of such types, takes
@@ -206,9 +212,7 @@ memory natives (`st_service`).
 - C functions have to be linked into the executable (`--ffi-native`,
   `--link-static` or the C library). A program that names a system library
   of another system is refused, where the ordinary runtime panics at start.
-- `coil_set_chunk_allocator` is refused: the heap is one reserved range of
-  addresses, not chunks a host could map. `coil_runtime_load` belongs to the
-  JIT and is not in such a library.
+- `coil_runtime_load` belongs to the JIT and is not in such a library.
 - A strategy's `alloc_old`, `free`, `refill`, `scan` and `next_slot` are
   refused: they work on the tables of the ordinary runtime's slab.
 - The cycle collector stops only what does not run: it waits while another

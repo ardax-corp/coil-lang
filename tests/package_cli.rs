@@ -2516,14 +2516,139 @@ int main(void) {
         let exe = dir.join("host");
         link(&[&c, &lib], &exe);
         let run = run_with_timeout(&exe, RUN_SECS);
-        // The runtime written in Coil has no chunks: it refuses the host's.
-        let own = if runtime.is_empty() { 1 } else { 0 };
         assert_eq!(
             c_stdout(&run),
-            format!("alloc {own}\nlate 0\nheld 1 1000 1 limit 1 auto 1\ncollect 1\nafter 1 0 ran 1 maps {own}\n"),
+            "alloc 1\nlate 0\nheld 1 1000 1 limit 1 auto 1\ncollect 1\nafter 1 0 ran 1 maps 1\n",
             "stderr: {}",
             String::from_utf8_lossy(&run.stderr)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The host's chunks lie anywhere: a heap of many of them, which tasks
+    /// on other threads fill too, reads back whole and is collected, twice
+    /// over, and a runtime that ends gives chunks back.
+    #[test]
+    fn a_heap_of_host_chunks_grows_is_collected_and_given_back() {
+        on_each_runtime(a_heap_of_host_chunks_grows_is_collected_and_given_back_on);
+    }
+
+    fn a_heap_of_host_chunks_grows_is_collected_and_given_back_on(runtime: &[&str]) {
+        let dir = temp_dir("embed_chunks");
+        let lib = dir.join("libheap.a");
+        let src = r#"use mem::os::{map, protect, release, unmap};
+use mem::raw::{load64, store64};
+use string::format;
+use task::{scope, Scope};
+
+class Node {
+    pub name: string,
+    pub next: Option<Node>,
+}
+
+fn sum(int from, int n) -> int {
+    let all: Vec<Node> = Vec::new();
+    let i = 0;
+    while i < n {
+        all.push(new Node(format("node number %i", from + i), None));
+        i += 1;
+    }
+    let total = 0;
+    for node in all {
+        total += node.name.len();
+    }
+    return total;
+}
+
+extern fn fill(int n) -> int {
+    return scope(fn (Scope s) use (n) {
+        let a = s.spawn(fn () use (n) => sum(1000000, n));
+        let b = s.spawn(fn () use (n) => sum(2000000, n));
+        return sum(3000000, n) + a.join().unwrap_or(0) + b.join().unwrap_or(0);
+    }).unwrap_or(0);
+}
+
+extern fn rings(int n) -> int {
+    let i = 0;
+    while i < n {
+        let a = new Node(format("ring %i", i), None);
+        let b = new Node("other", Some(a));
+        a.next = Some(b);
+        i += 1;
+    }
+    return i;
+}
+
+// The host maps these too: they read as zeros, and it has no way to
+// protect them.
+extern fn pages() -> int {
+    let at = map(65536);
+    let zero = load64(at + 65528);
+    store64(at + 65528, 7);
+    release(at, 65536);
+    zero += load64(at + 65528);
+    if protect(at, 4096, 0) {
+        zero += 1;
+    }
+    unmap(at, 65536);
+    return zero;
+}
+"#;
+        let o = package_to(&dir, &lib, src, &[&["--emit", "lib", "--allow-memory"], runtime].concat());
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let host = dir.join("host.c");
+        std::fs::write(&host, r#"#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "heap.h"
+static int user, taken, given;
+static size_t held;
+// Each mapping goes to another place, with a gap after the one before.
+static void *map(size_t n, void *u) {
+    if (u != &user) abort();
+    char *all = malloc(2 * n + 8192 + 4096 * (size_t)(taken % 13));
+    char *at = (char *)(((size_t)all + 8191 + 4096 * (size_t)(taken % 13)) / 4096 * 4096);
+    memset(at, 0, n);
+    ((void **)at)[-1] = all;
+    __atomic_add_fetch(&taken, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&held, n, __ATOMIC_SEQ_CST);
+    return at;
+}
+static void unmap(void *at, size_t n, void *u) {
+    if (u != &user) abort();
+    __atomic_add_fetch(&given, 1, __ATOMIC_SEQ_CST);
+    __atomic_sub_fetch(&held, n, __ATOMIC_SEQ_CST);
+    free(((void **)at)[-1]);
+}
+int main(void) {
+    if (!coil_set_chunk_allocator(map, unmap, &user)) return 2;
+    if (coil_set_chunk_allocator(map, unmap, &user)) return 3;
+    for (int round = 0; round < 2; round++) {
+        coil_runtime *rt = coil_runtime_new();
+        if (!rt) return 4;
+        printf("%lld %lld", (long long)fill(40000), (long long)rings(20000));
+        int had = taken, gave = given;
+        if (pages() != 0 || taken != had + 1 || given != gave + 1) return 5;
+        coil_stats before, after;
+        coil_runtime_stats(rt, &before);
+        coil_runtime_collect(rt);
+        coil_runtime_stats(rt, &after);
+        printf(" %d", after.live_objects < 1000 && after.live_objects <= before.live_objects);
+        coil_runtime_free(rt);
+    }
+    fprintf(stderr, "%d of %d given back, %zu bytes held\n", given, taken, held);
+    printf(" %d %d\n", taken > 2, given > 2);
+    return 0;
+}
+"#).unwrap();
+        let exe = dir.join("host");
+        link(&[&host, &lib], &exe);
+        let run = run_with_timeout(&exe, RUN_SECS);
+        assert!(run.status.success(), "{run:?}");
+        assert_eq!(c_stdout(&run), "2280000 20000 12280000 20000 1 1 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        // The ordinary runtime keeps some for the next one.
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(runtime.is_empty() || err.contains(" 0 bytes held"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

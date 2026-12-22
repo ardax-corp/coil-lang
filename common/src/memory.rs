@@ -906,7 +906,7 @@ pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
     ("EM_ALLOC_ALL", "coil_set_buffer_allocator needs all three callbacks"),
     ("EM_ALLOC_LATE", "coil_set_buffer_allocator: allocator already in use"),
     ("EM_CHUNK_BOTH", "coil_set_chunk_allocator needs both functions"),
-    ("EM_CHUNK_NONE", "coil_set_chunk_allocator: this runtime reserves its heap as one range of addresses, which no allocator of the host's provides"),
+    ("EM_CHUNK_LATE", "coil_set_chunk_allocator: a heap chunk was already mapped, or an allocator was set"),
     ("EM_STARTER_NONE", "coil_set_thread_starter needs a function"),
     ("EM_STARTER_SET", "coil_set_thread_starter: a thread starter was set already"),
     ("EM_WORKERS_LATE", "coil_set_worker_threads: a runtime already started, or it was set"),
