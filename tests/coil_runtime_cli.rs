@@ -67,6 +67,21 @@ fn tasks_run_on_the_coil_scheduler() {
     assert_eq!(stdout(&run), TASKS_OUT);
 }
 
+/// The runtime is compiled at the program's optimization level, so its
+/// `#[no_alloc]` bodies must hold without the optimizer too.
+#[test]
+fn an_unoptimized_program_runs_the_same() {
+    let dir = std::env::temp_dir().join(format!("coil_runtime_src_o0_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("app.coil");
+    std::fs::write(&file, TASKS).unwrap();
+    let run = run_flags("o0", &file, &["-O0"], |app| Command::new(app));
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(stdout(&run), TASKS_OUT);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Another target needs only a C compiler to link (`CC`): the same programs
 /// on AArch64, under qemu. Skipped where either is not installed.
 #[test]
