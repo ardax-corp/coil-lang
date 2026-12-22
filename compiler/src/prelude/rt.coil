@@ -3724,6 +3724,8 @@ fn hash_seed(int ctx, int t) -> int {
 // Out of memory: the process cannot go on.
 #[no_alloc]
 fn out_of_memory() {
+    let m = load64(wrapping_add(coil_rt_messages(), wrapping_mul(MSG_OUT_OF_MEMORY, 8)));
+    let _ = write(2, m, c_len(m));
     abort();
 }
 

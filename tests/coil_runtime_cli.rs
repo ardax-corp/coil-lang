@@ -191,6 +191,15 @@ fn a_heap_past_its_capacity_panics() {
     assert!(err.contains("heap limit exceeded: live objects outgrew the memory cap"), "{err}");
 }
 
+/// An allocation the system cannot give ends the program, and says why.
+#[test]
+fn a_block_too_large_is_out_of_memory() {
+    let run = run_with("too_large", "fn main() {\n    let b: Vec<byte> = Vec::with_capacity(9223372036854775807);\n    b.push(1);\n}\n");
+    assert!(!run.status.success());
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(err.contains("out of memory"), "{err}");
+}
+
 /// Raw mode on a real terminal (`script` gives it one), left as found when
 /// the program ends without leaving it.
 #[cfg(unix)]
