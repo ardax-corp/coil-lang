@@ -103,7 +103,10 @@ fn parse_args(args: &[String]) -> Result<Option<(ReportConfig, DissectArgs)>, St
             fn_pat: cli.fn_pat,
             show_ast: cli.ast,
             show_expand: cli.expand,
-            extra_roots: cli.roots.root,
+            extra_roots: {
+                cli.roots.install_packages()?;
+                cli.roots.root
+            },
             grants: cli.grants.into_grants(),
             show_hir: cli.hir,
             show_effects: cli.effects,

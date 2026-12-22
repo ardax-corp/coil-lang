@@ -64,6 +64,7 @@ fn parse_args(args: &[String]) -> Result<Option<Parsed>, String> {
     let Some(cli) = parse_with::<DebugCli>(command(), args)? else {
         return Ok(None);
     };
+    cli.roots.install_packages()?;
     if cli.dap {
         if cli.file.is_some() || cli.script.is_some() || cli.batch || cli.log.is_set() || cli.memory.is_some() {
             return Err("--dap cannot be combined with REPL flags or a positional file".into());

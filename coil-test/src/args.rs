@@ -402,7 +402,10 @@ fn assemble(parts: RunParts) -> Result<(ReportConfig, Box<TestOptions>), String>
             memory: parts.opt.memory,
             contract_runs: parts.contract_runs,
             grants: parts.grants.into_grants(),
-            extra_roots: parts.roots.root,
+            extra_roots: {
+                parts.roots.install_packages()?;
+                parts.roots.root
+            },
             report: if parts.json {
                 Report::Json
             } else {

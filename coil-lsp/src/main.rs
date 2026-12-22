@@ -163,6 +163,7 @@ fn parse_options(
         .into_iter()
         .map(|path| cwd.join(path))
         .collect();
+    cli.roots.install_packages()?;
     Ok(Some(LspOptions {
         extra_roots: cli.roots.root.into_iter().map(|path| cwd.join(path)).collect(),
         grants,
