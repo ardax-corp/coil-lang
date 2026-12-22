@@ -232,8 +232,6 @@ memory natives (`st_service`).
 - Under `--memory gc` the threads share one heap, so a job's garbage goes at
   a collection: a `join` collects once the threads that ended allocated
   512 KiB (and half of what lives).
-- A backtrace shows auto-par's worker frames site by site, where the
-  ordinary runtime merges them.
 - AArch64 Linux has run under qemu only. On Windows only the MinGW target is
   handled.
 
