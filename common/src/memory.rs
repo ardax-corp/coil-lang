@@ -420,7 +420,12 @@ pub mod layout {
     /// thread's open region bumps (one [`BUMP_BYTES`] cursor per young
     /// size class), or 0 when it has none.
     pub const COUNTS_REGION_BUMPS: i64 = 141;
-    pub const ENTRIES: i64 = 142;
+    /// Byte offset in a heap's allocation counters of the word that says
+    /// the open region's end has work for each object: non-zero once one
+    /// of its objects may hold an object of the heap's, is not an enum
+    /// built in place, or is a weak reference's target.
+    pub const COUNTS_REGION_DIRTY: i64 = 142;
+    pub const ENTRIES: i64 = 143;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -566,6 +571,7 @@ pub mod layout {
         "CTX_STATICS_LEN",
         "MUTEX_CELLS",
         "COUNTS_REGION_BUMPS",
+        "COUNTS_REGION_DIRTY",
     ];
 }
 

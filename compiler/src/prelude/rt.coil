@@ -18563,6 +18563,10 @@ fn gc_native(int ctx, int id, int how, int args, int n) -> int {
                 rc(ctx, a0, 0);
             } else {
                 store8(flags, load8(flags) | FLAG_WEAK_TARGET);
+                // A region's object: its end clears the handle.
+                if load32(wrapping_add(h, LAYOUT_HEADER_COUNT)) == LAYOUT_COUNT_IMMORTAL {
+                    store64(region_dirty(ctx), 1);
+                }
             }
         }
         let _ = weak_lock(1);
@@ -20140,13 +20144,29 @@ fn region_slot(int ctx, int class) -> int {
     return chunk;
 }
 
+// The word that says the open region's end has work for each of its
+// objects (`LAYOUT_COUNTS_REGION_DIRTY`): native code sets it for an
+// object that may hold one of the heap's, or is no enum, and `gc_weak` for
+// a weak reference's target.
+#[no_alloc]
+fn region_dirty(int ctx) -> int {
+    return wrapping_add(
+        load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_COUNTS)),
+        LAYOUT_COUNTS_REGION_DIRTY,
+    );
+}
+
 // A region opens: the cursors of the one around it, if any, are set aside
 // until it ends.
 #[no_alloc]
 fn region_enter(int ctx) {
     let rt = state(ctx);
     let list = wrapping_add(rt, RT_REGION);
-    region_note(list, 0, 0, 0, 0);
+    // The marker keeps whether the region around this one has work at
+    // its end; this one has none yet.
+    let dirty = region_dirty(ctx);
+    region_note(list, 0, load64(dirty), 0, 0);
+    store64(dirty, 0);
     let mask = load64(wrapping_add(rt, RT_REGION_MASK));
     if mask != 0 {
         let cursors = region_cursors(ctx);
@@ -20238,9 +20258,11 @@ fn region_exit(int ctx) {
         from = wrapping_sub(from, RE_WORDS);
     }
     let end = load64(wrapping_add(list, 8));
+    let dirty = region_dirty(ctx);
+    let busy = load64(dirty) != 0;
     let base = load64(wrapping_add(rt, RT_WORK_LEN));
     let at = from;
-    while at < end {
+    while busy && at < end {
         let e = wrapping_add(load64(list), wrapping_mul(at, 8));
         if load64(e) & 255 == RE_CHUNK {
             let chunk = load64(wrapping_add(e, 8));
@@ -20261,7 +20283,17 @@ fn region_exit(int ctx) {
     at = from;
     while at < end {
         let e = wrapping_add(load64(list), wrapping_mul(at, 8));
-        if load64(e) & 255 == RE_CHUNK {
+        if load64(e) & 255 == RE_CHUNK && !busy {
+            // Enums of numbers and immortal objects only, no weak target:
+            // the chunk is cleared up to its end, for its next region.
+            let chunk = load64(wrapping_add(e, 8));
+            memset(
+                chunk,
+                0,
+                wrapping_sub(region_end(ctx, rt, chunk, (load64(e) >> 8) & 255), chunk),
+            );
+            list_push(wrapping_add(rt, RT_REGION_SPARE), chunk);
+        } else if load64(e) & 255 == RE_CHUNK {
             let chunk = load64(wrapping_add(e, 8));
             let size = chunk_entry(rt, chunk) & 65535;
             let stop = region_end(ctx, rt, chunk, (load64(e) >> 8) & 255);
@@ -20314,6 +20346,16 @@ fn region_exit(int ctx) {
         at = wrapping_add(at, RE_WORDS);
     }
     store64(wrapping_add(rt, RT_REGION_MASK), mask);
+    // Whether the region around it has work at its end comes back too.
+    store64(
+        dirty,
+        load64(
+            wrapping_add(
+                load64(list),
+                wrapping_mul(wrapping_sub(from, wrapping_sub(RE_WORDS, 1)), 8),
+            ),
+        ),
+    );
     store64(wrapping_add(list, 8), wrapping_sub(from, RE_WORDS));
     store64(wrapping_add(rt, RT_REGIONS), wrapping_sub(depth, 1));
 }

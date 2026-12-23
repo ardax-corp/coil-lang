@@ -12747,8 +12747,62 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        if region {
+            self.region_dirty_marks(f, kind, words, extra);
+        }
         self.b.ins().jump(join, &[at.into()]);
         self.b.switch_to_block(slow);
+    }
+
+    /// For a region's new object: mark the region's end as having work for
+    /// each object (`COUNTS_REGION_DIRTY`) unless the object is an enum
+    /// whose words each are a number or an immortal object (another of a
+    /// region's, a unit variant). An enum is not changed in place after it
+    /// is built, so what it holds then is what the end finds; anything else
+    /// may be.
+    fn region_dirty_marks(&mut self, f: &MirFunc, kind: MirAllocKind, words: &[ValueId], extra: u64) {
+        let t = MemFlagsData::trusted();
+        let mem = MemFlagsData::trusted();
+        let cx = self.cx();
+        let counts = self.b.ins().load(types::I64, t, cx, machine::native::NATIVE_CTX_ALLOC_COUNTS);
+        let at = machine::layout_value(common::memory_layout::COUNTS_REGION_DIRTY) as i32;
+        let mut checks = Vec::new();
+        let mut dirty = !matches!(kind, MirAllocKind::Enum { .. });
+        if !dirty {
+            let kinds = (extra >> 32) as u32;
+            for (k, &v) in words.iter().enumerate() {
+                let word_kind = if k < 16 { ((kinds >> (2 * k)) & 3) as u8 } else { common::WORD_UNKNOWN };
+                let vt = ty_of(f, v);
+                if matches!(word_kind, common::WORD_SCALAR | common::WORD_BYTE) || matches!(vt, MirTy::F64 | MirTy::Bool) {
+                    continue;
+                }
+                if !counted_inline(vt) {
+                    dirty = true;
+                    break;
+                }
+                checks.push(v);
+            }
+        }
+        if dirty {
+            let one = self.b.ins().iconst(types::I64, 1);
+            self.b.ins().store(mem, one, counts, at);
+            return;
+        }
+        for v in checks {
+            let x = self.get(f, v);
+            let x = self.coerce(x, types::I64);
+            let (object, done) = self.maybe_object(x);
+            self.b.switch_to_block(object);
+            let o = self.b.ins().band_imm_u(x, !1i64);
+            let c = self.b.ins().uload32(t, o, machine::HEADER_COUNT_OFFSET);
+            let mortal = self.b.ins().icmp_imm_s(IntCC::NotEqual, c, i64::from(machine::COUNT_IMMORTAL));
+            let mortal = self.b.ins().uextend(types::I64, mortal);
+            let was = self.b.ins().load(types::I64, mem, counts, at);
+            let now = self.b.ins().bor(was, mortal);
+            self.b.ins().store(mem, now, counts, at);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+        }
     }
 
     /// Before a return: use every `gc::root` handle, so each one stays

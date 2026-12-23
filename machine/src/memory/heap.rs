@@ -127,6 +127,10 @@ pub struct HeapCounts {
     /// The cursors the open region bumps: the slab's region cursors, which
     /// never move ([`super::Slab::region_bumps`]).
     pub region_bumps: u64,
+    /// Non-zero once the open region's end has work for each of its
+    /// objects (`memory_layout::COUNTS_REGION_DIRTY`). The runtime in
+    /// Coil reads it; this runtime's region end walks its objects anyway.
+    pub region_dirty: u64,
 }
 
 /// `$body` with `$r` bound to `$obj`'s handle, whatever its kind.
@@ -5762,6 +5766,7 @@ fn rt_layout_value(which: i64) -> i64 {
         l::CTX_STATICS_LEN => std::mem::offset_of!(n::NativeCtx, statics_len),
         l::MUTEX_CELLS => MUTEX_CELLS_OFFSET as usize,
         l::COUNTS_REGION_BUMPS => std::mem::offset_of!(HeapCounts, region_bumps),
+        l::COUNTS_REGION_DIRTY => std::mem::offset_of!(HeapCounts, region_dirty),
         _ => return -1,
     };
     x as i64

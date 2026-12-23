@@ -72,6 +72,29 @@ result-feeding calls retargeted to their own clones. Only code inside a
 region calls a clone, so the region hook always has the right region open.
 A temporary of the clone that is not a result site stays in the heap.
 
+As built: `hir::region::mark_clone` flags every `Make` and fresh-result
+call of the body that nothing lets escape but through its result
+(`hir::region::mark` flags the calls of a region's own code the same
+way). Codegen emits the clone right after the function
+(`flush_region_clone`, under the function's own state), and a flagged
+call's `Call` (`MirFunc::region_calls`, never archived) goes to the
+callee's clone once the caller's MIR is attached. A callee compiled after
+its caller has no clone yet, so that call stays on the heap path. An early
+free (`FreeEarly`) of a flagged object is dropped, as the region ends it;
+a site that a free may meet beside a heap object stays the heap's.
+
+Region end: native code marks the region *dirty*
+(`COUNTS_REGION_DIRTY`) for an object that is not an enum, or an enum
+with a word that is not a number or an immortal object, and `gc_weak`
+marks it for a weak target. A clean region's end skips the walk that lets
+go of children: its chunks are cleared and kept. The runtime in Coil reads
+the mark; the Rust runtime's end walks its objects as before.
+
+Binary trees (depth 16, `bottom_up` inside `#[memory(Arena)] region`,
+AOT on the runtime in Coil, callgrind): 4.21 billion instructions on the
+heap, 3.30 billion through the clone (-21%). `coil_rc_tree` falls from
+1.71 billion to 45 million.
+
 ### 4. Region inference (callers)
 
 A statement, or a loop body's iteration, becomes a region when a call of a
