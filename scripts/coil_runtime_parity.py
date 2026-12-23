@@ -171,9 +171,13 @@ def observe(coil, file, head, extra, timeout, cross):
             out = run([*base, *mode, "-o", app], 600, env)
             if out is None or out.returncode or not os.path.exists(app):
                 text = out.stderr.decode(errors="replace") if out else "packaging timed out"
-                if mode and (needs := MISSING.findall(text)):
+                # What the Rust runtime does not package either (a file that
+                # needs module roots of its own) is not for this comparison.
+                if name == "rust":
+                    return "skipped", text.strip()[-600:]
+                if needs := MISSING.findall(text):
                     return "refused", sorted({a or b for a, b in needs})
-                return ("failed" if mode else "skipped"), text.strip()[-600:]
+                return "failed", text.strip()[-600:]
             apps.append(app)
         for args, given in runs(head.get("run", [])):
             given["dir"] = os.path.join(tmp, "work") if "run" in head else None
