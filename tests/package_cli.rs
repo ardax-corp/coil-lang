@@ -2784,11 +2784,10 @@ int main(void) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// On ELF hosts an AOT executable links an `extern` block's shared
-    /// library by name: the loader finds it in the executable's `lib/`, a
-    /// rebuilt copy is trusted at start, a missing one stops the start, and
-    /// a library that does not match its pin fails the package.
-    #[cfg(all(unix, not(target_os = "macos")))]
+    /// An AOT executable links an `extern` block's shared library by name:
+    /// the loader finds it in the executable's `lib/` (on Windows beside
+    /// it), a rebuilt copy is trusted at start, a missing one stops the
+    /// start, and a library that does not match its pin fails the package.
     #[test]
     fn an_aot_executable_links_its_shared_libraries_by_name() {
         let dir = temp_dir("aot_shared_link");
@@ -2798,7 +2797,7 @@ int main(void) {
         std::fs::write(&c, "long long sum_add(long long a, long long b) { return a + b; }\n").unwrap();
         build_shared_library(&c, &lib_dir, "sum");
         let src = "use io::sync::println;\nuse string::format;\nextern \"sum\" {\n    fn sum_add(int a, int b) -> int;\n}\nfn main() { let _ = println(format(\"%i\", sum_add(40, 2))); }\n";
-        let exe = dir.join("app");
+        let exe = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
         let row = format!("name=sum,version=1.0.0,path={}", lib_dir.display());
         let zeros = format!("sum={}", "0".repeat(64));
         let o = package_to(&dir, &exe, src, &["--allow-dload", "sum", "--dload-pin", &zeros, "--ffi-native", &row]);
@@ -2813,20 +2812,23 @@ int main(void) {
             run_command_with_timeout(run, RUN_SECS)
         };
         // The library is not beside it, in its `lib/` or on the system path.
+        // The loader says so on macOS too when the library names itself by
+        // the path it was built at, which is still there.
         let run = run_app();
         assert_ne!(run.status.code(), Some(0));
         assert!(run.stdout.is_empty());
-        std::fs::create_dir_all(dir.join("lib")).unwrap();
-        std::fs::copy(lib_dir.join(&lib), dir.join("lib").join(&lib)).unwrap();
+        let beside = if cfg!(windows) { dir.clone() } else { dir.join("lib") };
+        std::fs::create_dir_all(&beside).unwrap();
+        std::fs::copy(lib_dir.join(&lib), beside.join(&lib)).unwrap();
         let run = run_app();
         assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
         // Another build of the library: the loader binds it by name, with no
         // hash check at start.
-        let mut bytes = std::fs::read(dir.join("lib").join(&lib)).unwrap();
-        bytes.push(0);
-        std::fs::write(dir.join("lib").join(&lib), bytes).unwrap();
+        std::fs::write(&c, "long long sum_add(long long a, long long b) { return a + b + 1; }\n").unwrap();
+        std::fs::remove_file(beside.join(&lib)).unwrap();
+        build_shared_library(&c, &beside, "sum");
         let run = run_app();
-        assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "43\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

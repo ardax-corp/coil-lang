@@ -229,10 +229,16 @@ impl Target {
     }
 
     /// Whether an AOT executable links a library an `extern` block names by
-    /// name (ELF `DT_NEEDED` with a run path); elsewhere it is opened at
-    /// start. A static musl executable loads no shared library at all.
-    pub fn links_shared_libraries(self) -> bool {
-        self.os == Os::Linux && self.env != Env::Musl
+    /// name, for the OS loader to bind at start: ELF `DT_NEEDED` with a run
+    /// path. On macOS (`@rpath`) and Windows (the import table) only the
+    /// runtime written in Coil does: the Rust one opens it at start. A
+    /// static musl executable loads no shared library at all.
+    pub fn links_shared_libraries(self, coil_runtime: bool) -> bool {
+        match self.os {
+            Os::Linux => self.env != Env::Musl,
+            Os::Macos | Os::Windows => coil_runtime,
+            _ => false,
+        }
     }
 
     /// The system libraries the runtime needs on a host link (`cc`), and
@@ -742,7 +748,7 @@ mod tests {
         assert_eq!(win.shared_lib_filename("tls"), "tls.dll");
         assert_eq!(mac.shared_lib_filename("tls"), "libtls.dylib");
         assert_eq!(musl.shared_lib_filename("tls"), "libtls.so");
-        assert!(!musl.links_shared_libraries());
+        assert!(!musl.links_shared_libraries(true));
         assert_eq!(Target::find("x86_64-pc-windows-msvc").unwrap().runtime_lib(), "coil.lib");
         assert_eq!(Target::find("x86_64-pc-windows-msvc").unwrap().cross, None);
         assert_eq!(Target::find("x86_64-unknown-linux-gnu").unwrap().cross, None);
