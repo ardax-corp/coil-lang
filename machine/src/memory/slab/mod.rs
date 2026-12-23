@@ -6,7 +6,7 @@
 
 use std::alloc::Layout;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, Ordering};
 
 const CHUNK: usize = 64 * 1024;
 /// Entries of [`Slab::chunk_for`]'s recent-chunk cache.
@@ -28,11 +28,33 @@ struct Chunk {
     /// Its index in the table ([`ChunkTable::push`] sets it).
     index: u64,
     meta: PageMeta,
+    /// While the chunk is released: the record heading the next size
+    /// class of its slab's released lists, if this one heads its own
+    /// (`mem::slab::release_push`).
+    class_link: AtomicU64,
+    /// Bit 0: inactive (released or retired), bit 1: retired, so no
+    /// longer this slab's (`chunk_transition` in `lifecycle.coil`).
+    state: AtomicU8,
+    /// Whether the chunk holds an open region's objects.
+    region: AtomicU8,
 }
 
 impl Chunk {
     fn new(ptr: *mut u8, meta: PageMeta) -> Self {
-        Self { ptr, #[cfg(target_pointer_width = "32")] ptr_high: 0, link: AtomicU64::new(0), index: 0, meta }
+        Self {
+            ptr, #[cfg(target_pointer_width = "32")] ptr_high: 0, link: AtomicU64::new(0), index: 0, meta,
+            class_link: AtomicU64::new(0), state: AtomicU8::new(0), region: AtomicU8::new(0),
+        }
+    }
+
+    /// Whether the chunk is still its slab's (not retired).
+    fn owned(&self) -> bool {
+        self.state.load(Ordering::Relaxed) & 2 == 0
+    }
+
+    /// Whether the chunk is released or retired: out of the slot walk.
+    fn inactive(&self) -> bool {
+        self.state.load(Ordering::Relaxed) & 1 != 0
     }
 }
 
@@ -197,6 +219,11 @@ pub(crate) const TABLE_ROOT: usize = std::mem::offset_of!(ChunkTable, dir) + std
 pub(crate) const CHUNK_BYTES: usize = std::mem::size_of::<Chunk>();
 pub(crate) const CHUNK_INDEX: usize = std::mem::offset_of!(Chunk, index);
 pub(crate) const CHUNK_SLOT_SIZE: usize = std::mem::offset_of!(Chunk, meta) + std::mem::offset_of!(PageMeta, slot_size);
+pub(crate) const CHUNK_CLASS_LINK: usize = std::mem::offset_of!(Chunk, class_link);
+pub(crate) const CHUNK_STATE: usize = std::mem::offset_of!(Chunk, state);
+// `release_push` reads a record's class as one word: size, then alignment.
+const _: () = assert!(std::mem::offset_of!(PageMeta, slot_align) == std::mem::offset_of!(PageMeta, slot_size) + 4);
+const _: () = assert!(CHUNK_BYTES.is_multiple_of(8));
 
 /// The input record and up to two newly mapped leaf slots (one-based).
 #[repr(C)]
@@ -600,49 +627,38 @@ enum ChunkEvent {
     Retire = 2,
 }
 
-#[derive(Default)]
-struct ChunkStates {
-    flags: Vec<u8>,
-    inactive: usize,
-}
-
-impl ChunkStates {
-    fn owns(&self, i: usize) -> bool {
-        self.flags.get(i).is_none_or(|flags| flags & 2 == 0)
-    }
-
-    fn inactive(&self, i: usize) -> bool {
-        self.flags.get(i).is_some_and(|flags| flags & 1 != 0)
-    }
-
-    fn transition(&mut self, i: usize, event: ChunkEvent) {
-        if self.flags.len() <= i {
-            self.flags.resize(i + 1, 0);
-        }
-        let request = [std::ptr::from_mut(&mut self.flags[i]) as u64, self.inactive as u64];
-        // SAFETY: the request and the exclusive byte it names are live
-        // throughout this call. Only the byte can be modified.
-        let count = unsafe { coil_bootstrap_rc_chunk_transition(std::ptr::null(), request.as_ptr() as u64, event as u64) };
-        assert!(count <= self.flags.len() as u64, "invalid slab transition for chunk {i}");
-        self.inactive = count as usize;
-    }
+/// Move chunk record `c` through its lifecycle (`chunk_transition` in
+/// `lifecycle.coil` writes its state byte) and return the new count of
+/// inactive chunks, given the old one.
+fn transition(c: &Chunk, inactive: usize, event: ChunkEvent) -> usize {
+    let request = [c.state.as_ptr() as u64, inactive as u64];
+    // SAFETY: the request and the record's state byte are live throughout
+    // this call; only the slab's writer changes it. Only the byte can be
+    // modified.
+    let count = unsafe { coil_bootstrap_rc_chunk_transition(std::ptr::null(), request.as_ptr() as u64, event as u64) };
+    assert!(count <= inactive as u64 + 1, "invalid slab transition for chunk {}", c.index);
+    count as usize
 }
 
 pub struct Slab {
     chunks: ChunkTable,
     /// Lazily allocated. Most nursery-only jobs never need an old table.
     old: Option<Box<OldSpace>>,
-    /// Empty chunks whose pages went back to the OS, by `(slot_size, align)`.
-    /// They stay mapped (zero pages read as poisoned headers) and are
-    /// re-carved before a new chunk is mapped. Chunk indices.
-    released: Vec<((u32, u32), Vec<usize>)>,
+    /// Empty chunks whose pages went back to the OS, one list per
+    /// `(slot_size, align)`: the first class head's record, `0` when none
+    /// (`mem::slab::release_push`, `release_take`). They stay mapped (zero
+    /// pages read as poisoned headers) and are re-carved before a new chunk
+    /// is mapped.
+    released: u64,
     /// Entries of the chunks that last contained a lookup, one per 64 KiB
     /// window of the address (`addr >> 16`, mod [`RECENT`]): a loop reading
     /// strings of a few size classes touches a few chunks, and one entry
     /// alone missed on every switch. Entries never move, so each word stays
     /// valid and a racing update cannot tear it.
     recent: [AtomicPtr<Chunk>; RECENT],
-    states: ChunkStates,
+    /// How many chunks are inactive (released or retired); each record
+    /// carries its own state.
+    inactive: usize,
     /// Nursery state per size class.
     young: Vec<YoungClass>,
     /// Index + 1 in [`Self::young`] of the small 8-aligned classes, as
@@ -662,8 +678,6 @@ pub struct Slab {
     region_saved: Vec<SavedRegion>,
     /// How many regions are open.
     region_depth: usize,
-    /// Per chunk index: the chunk holds a region's objects.
-    region_mask: Vec<bool>,
 }
 
 /// Nursery size classes a slab can have: one per nursery object type at
@@ -798,8 +812,8 @@ impl Slab {
             let id = global::alloc_id(self.hooks().heap_id);
             global::remote_list(id).lock().unwrap_or_else(|e| e.into_inner()).set_code(self.code());
             self.chunks.published = id;
-            for (i, c) in self.chunks.segments().flatten().enumerate() {
-                if self.states.owns(i) {
+            for c in self.chunks.segments().flatten() {
+                if c.owned() {
                     global::insert(id, c, self.hooks().publish);
                 }
             }
@@ -872,8 +886,10 @@ impl Slab {
         // Each of its chunks' index here; a chunk it retired comes along
         // no more than its memory does.
         let mut at = Vec::with_capacity(other.chunks.len());
-        for (i, c) in other.chunks.segments().flatten().enumerate() {
-            if !other.states.owns(i) {
+        let mut inactive = Vec::with_capacity(other.chunks.len());
+        for c in other.chunks.segments().flatten() {
+            inactive.push(c.inactive());
+            if !c.owned() {
                 at.push(usize::MAX);
                 continue;
             }
@@ -902,17 +918,31 @@ impl Slab {
             }
             group = old.overflow.as_deref();
         }
-        for i in 0..other.states.flags.len() {
-            if other.states.inactive(i) && let Some(j) = own(i) {
-                self.states.transition(j, ChunkEvent::Release);
+        for (i, &was) in inactive.iter().enumerate() {
+            if was && let Some(j) = own(i) {
+                self.transition(j, ChunkEvent::Release);
             }
         }
-        for (key, list) in std::mem::take(&mut other.released) {
-            let list = list.into_iter().filter_map(own);
-            match self.released.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, mine)) => mine.extend(list),
-                None => self.released.push((key, list.collect())),
+        // Its released lists join ours, its newest chunk of a class first.
+        let mut taken = Vec::new();
+        let mut head = std::mem::take(&mut other.released);
+        while head != 0 {
+            // SAFETY: a released list holds records of `other`'s table,
+            // which lives until `other` drops below.
+            let h = unsafe { record(head) };
+            let mut c = head;
+            let mut class = Vec::new();
+            while c != 0 {
+                // SAFETY: as above.
+                let r = unsafe { record(c) };
+                class.push(r.index as usize);
+                c = r.link.load(Ordering::Relaxed);
             }
+            taken.extend(class.into_iter().rev());
+            head = h.class_link.load(Ordering::Relaxed);
+        }
+        for j in taken.into_iter().filter_map(own) {
+            self.push_released(j);
         }
         for class in std::mem::take(&mut other.young) {
             // Its records are still mapped: `other` drops below.
@@ -943,9 +973,9 @@ impl Slab {
         Self {
             chunks: ChunkTable::new(),
             old: None,
-            released: Vec::new(),
+            released: 0,
             recent: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
-            states: ChunkStates::default(),
+            inactive: 0,
             young: Vec::new(),
             young_small: [0; SMALL_CLASSES],
             bumps: Box::new([Bump::default(); YOUNG_CLASSES]),
@@ -953,7 +983,6 @@ impl Slab {
             region_used: Vec::new(),
             region_saved: Vec::new(),
             region_depth: 0,
-            region_mask: Vec::new(),
         }
     }
 
@@ -1068,37 +1097,41 @@ impl Slab {
         (tag as usize).checked_sub(1)
     }
 
-    /// Shared slow path for old, nursery and region refills. Pass only
-    /// scalar observations to Coil, never a Rust Vec or a page address.
+    /// Shared slow path for old, nursery and region refills: the newest
+    /// released chunk of class `key`, carved again.
     fn take_released(&mut self, key: (u32, u32)) -> Option<(usize, *mut u8)> {
-        const BATCH: usize = 16;
-        let pack = |(size, align): (u32, u32)| u64::from(size) | (u64::from(align) << 32);
-        for batch in self.released.chunks_mut(BATCH) {
-            let mut rows = [[0u64; 2]; BATCH];
-            for (row, (class, list)) in rows.iter_mut().zip(batch.iter()) {
-                *row = [pack(*class), list.len() as u64];
-            }
-            let request = [pack(key), batch.len() as u64];
-            // SAFETY: both inputs live through the call. The helper reads
-            // only the initialized prefix and returns a scalar tag.
-            let tag = unsafe {
-                crate::native::bootstrap::refill_candidate(
-                    std::ptr::null(), rows.as_ptr() as u64, request.as_ptr() as u64,
-                )
-            };
-            if tag == 0 {
-                continue;
-            }
-            let (_, list) = batch.get_mut(usize::try_from(tag - 1).ok()?)?;
-            let &i = list.last()?;
-            let chunk = self.chunks.get(i)?;
-            assert_eq!((chunk.meta.slot_size, chunk.meta.slot_align), key);
-            let ptr = chunk.ptr;
-            self.states.transition(i, ChunkEvent::Recarve);
-            list.pop();
-            return Some((i, ptr));
+        let packed = u64::from(key.0) | (u64::from(key.1) << 32);
+        // SAFETY: the lists hold this table's records, which never move,
+        // and the head word is this slab's, exclusive through the call.
+        let rec = unsafe {
+            crate::native::bootstrap::release_take(std::ptr::null(), std::ptr::from_mut(&mut self.released) as u64, packed)
+        };
+        if rec == 0 {
+            return None;
         }
-        None
+        // SAFETY: a record of this table.
+        let chunk = unsafe { record(rec) };
+        let i = chunk.index as usize;
+        assert!(std::ptr::eq(self.chunks.get(i)?, chunk), "released record of another table");
+        assert_eq!((chunk.meta.slot_size, chunk.meta.slot_align), key);
+        let ptr = chunk.ptr;
+        self.transition(i, ChunkEvent::Recarve);
+        Some((i, ptr))
+    }
+
+    /// Put released chunk `i` at the head of its class's released list.
+    fn push_released(&mut self, i: usize) {
+        let rec = self.record_addr(i);
+        // SAFETY: as in `take_released`; chunk `i` is on no nursery list.
+        unsafe {
+            crate::native::bootstrap::release_push(std::ptr::null(), std::ptr::from_mut(&mut self.released) as u64, rec);
+        }
+    }
+
+    /// Move chunk `i` through its lifecycle ([`transition`]).
+    fn transition(&mut self, i: usize, event: ChunkEvent) {
+        let c = self.chunks.get(i).expect("a chunk of this table");
+        self.inactive = transition(c, self.inactive, event);
     }
 
     /// A chunk of the class for the nursery: a released one of that class,
@@ -1251,10 +1284,9 @@ impl Slab {
             Some(i) => i,
             None => self.map_young_chunk(slot_size, align),
         };
-        if self.region_mask.len() <= i {
-            self.region_mask.resize(i + 1, false);
+        if let Some(c) = self.chunks.get(i) {
+            c.region.store(1, Ordering::Relaxed);
         }
-        self.region_mask[i] = true;
         self.region_used.push((class, i));
         let refill = self.hooks().region_refill.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::region_refill));
         let rec = self.record_addr(i);
@@ -1286,7 +1318,9 @@ impl Slab {
     pub fn region_close(&mut self) {
         debug_assert!(self.region_depth > 0, "no region to close");
         for (class, i) in std::mem::take(&mut self.region_used) {
-            self.region_mask[i] = false;
+            if let Some(c) = self.chunks.get(i) {
+                c.region.store(0, Ordering::Relaxed);
+            }
             self.push_spare(class, i);
         }
         self.region_depth = self.region_depth.saturating_sub(1);
@@ -1303,7 +1337,7 @@ impl Slab {
     /// around it).
     pub fn in_region_chunk(&self, addr: u64) -> bool {
         self.region_depth > 0
-            && self.chunks.position(addr).is_some_and(|i| self.region_mask.get(i).copied().unwrap_or(false))
+            && self.chunks.position(addr).and_then(|i| self.chunks.get(i)).is_some_and(|c| c.region.load(Ordering::Relaxed) != 0)
     }
 
     /// Next slot address of the walk, or `None` past the last chunk. Chunks
@@ -1333,7 +1367,7 @@ impl Slab {
             let Some(c) = self.chunks.get(i) else {
                 continue;
             };
-            if self.states.inactive(i) {
+            if c.inactive() {
                 continue;
             }
             let enter = self.hooks().next_slot.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::next_slot));
@@ -1456,7 +1490,7 @@ impl Slab {
 
     /// Mapped bytes less the chunks whose pages went back to the OS.
     pub fn resident_bytes(&self) -> usize {
-        (self.chunks.len() - self.states.inactive) * CHUNK
+        (self.chunks.len() - self.inactive) * CHUNK
     }
 
     /// Give back the pages of every chunk with no live slot: its free
@@ -1482,7 +1516,7 @@ impl Slab {
     /// ([`reuse`]), for the next heap a job makes to take: a heap that takes
     /// over job heaps ([`Self::absorb`]) would otherwise keep every chunk
     /// they mapped while new jobs map fresh ones (#2927). A chunk handed on
-    /// leaves this slab for good ([`Self::states`]). Returns how many went.
+    /// leaves this slab for good (its record's state). Returns how many went.
     pub fn give_back_empty_chunks(&mut self, max: usize) -> usize {
         let room = reuse::return_budget(max);
         if room == 0 {
@@ -1496,7 +1530,7 @@ impl Slab {
         let cursors = &self.bumps[..self.young.len()];
         let request = [
             free.len() as u64, cursors.as_ptr() as u64, cursors.len() as u64,
-            self.states.flags.as_ptr() as u64, self.states.flags.len() as u64,
+            std::ptr::from_ref(&self.chunks) as u64,
         ];
         // SAFETY: the writer holds all linked spare records stable. Coil
         // checks each record index before writing the exclusive tally.
@@ -1623,15 +1657,12 @@ impl Slab {
                 continue;
             }
             let Some(c) = self.chunks.get(i) else { continue };
-            let (ptr, key) = (c.ptr, (c.meta.slot_size, c.meta.slot_align));
+            let ptr = c.ptr;
             let release = self.hooks().release_pages.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::release_pages));
             // SAFETY: the scan removed all links to this empty chunk.
             unsafe { release.call(services(None).as_ptr(), ptr as u64, CHUNK as u64) };
-            self.states.transition(i, ChunkEvent::Release);
-            match self.released.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, list)) => list.push(i),
-                None => self.released.push((key, vec![i])),
-            }
+            self.transition(i, ChunkEvent::Release);
+            self.push_released(i);
         }
         bytes
     }
@@ -1652,7 +1683,7 @@ impl Slab {
             let _ = self.recent[Self::recent_index(addr)].compare_exchange(entry, std::ptr::null_mut(), Ordering::Relaxed, Ordering::Relaxed);
         }
         let ptr = c.ptr;
-        self.states.transition(i, ChunkEvent::Retire);
+        self.transition(i, ChunkEvent::Retire);
         reuse::give(reuse::Kind::Chunk, ptr, self.hooks().stock);
     }
 
@@ -1765,17 +1796,16 @@ impl Slab {
 impl Drop for Slab {
     fn drop(&mut self) {
         let id = self.chunks.published;
-        let own = |i: usize| self.states.owns(i);
         if id != 0 {
-            for (i, c) in self.chunks.segments().flatten().enumerate() {
-                if own(i) {
+            for c in self.chunks.segments().flatten() {
+                if c.owned() {
                     global::remove(c, self.hooks().publish);
                 }
             }
             global::free_id(id, self.hooks().heap_id);
         }
-        for (i, c) in self.chunks.segments().flatten().enumerate() {
-            if own(i) {
+        for c in self.chunks.segments().flatten() {
+            if c.owned() {
                 reuse::give(reuse::Kind::Chunk, c.ptr, self.hooks().stock);
             }
         }
@@ -1794,7 +1824,7 @@ pub(super) use reuse::SpareMapping;
 /// The segments of dropped chunk tables, by segment number, for later
 /// tables. They are never unmapped: a lookup on another thread may be
 /// reading a record ([`global`]). What stays is what the heaps alive at one
-/// time needed at most, 48 bytes per 64 KiB chunk.
+/// time needed at most, 64 bytes per 64 KiB chunk.
 mod records {
     use super::SEGS;
     use std::sync::Mutex;

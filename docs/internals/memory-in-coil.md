@@ -306,13 +306,16 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
        The snapshot reserves nothing. The existing `stock` hook rechecks
        capacity on each push. Released lists transferred with a heap
        remain local, retain their order and have no stock limit.
-     - `refill_candidate` selects a nonempty released list with the
-       requested size and alignment. Old, nursery and region refills
-       share this slow path after local slots and any spares run out.
-       The host verifies the newest chunk's record and class before
-       committing the transition and popping its index.
+     - `release_push` and `release_take` keep the released chunks in
+       Coil lists through the chunk records: class heads linked through
+       `CHUNK_CLASS_LINK` from the slab's one `released` word, each
+       class's records newest first through `CHUNK_LINK`. Old, nursery and
+       region refills share `release_take` after local slots and any
+       spares run out. The host verifies the record and class before
+       committing the transition.
      - `chunk_transition` in `machine/src/memory/slab/lifecycle.coil`
-       changes one writer-owned byte per chunk and returns the updated
+       changes the state byte in each chunk's record (`CHUNK_STATE`;
+       `prepare_scan` reads it there) and returns the updated
        inactive count. Both released and retired records leave the slot
        walk. Released records remain owned and may be carved again.
        Retired records permanently leave publication, transfer and drop,

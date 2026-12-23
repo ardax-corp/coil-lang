@@ -264,10 +264,14 @@ fn scan_preparation_marks_all_classes_after_the_last_tally_batch() {
     occupancy.flush();
     slab.prepare_scan(&mut free);
     assert_eq!(free, [u64::MAX, u64::MAX, u64::MAX, ROW_BATCH as u64 + 1]);
-    // Simulate stale spare markers and a shorter disposition array.
-    slab.states.flags = vec![1, 3];
+    // Simulate stale spare markers on inactive records.
+    for (i, state) in [(0, 1), (1, 3)] {
+        slab.chunks.get(i).unwrap().state.store(state, Ordering::Relaxed);
+    }
     slab.prepare_scan(&mut free);
-    slab.states.flags.clear();
+    for i in 0..2 {
+        slab.chunks.get(i).unwrap().state.store(0, Ordering::Relaxed);
+    }
     assert_eq!(free, [u64::MAX - 1, u64::MAX - 1, u64::MAX, ROW_BATCH as u64 + 1]);
     #[cfg(unix)]
     {

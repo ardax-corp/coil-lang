@@ -5653,6 +5653,8 @@ pub fn layout_value(which: i64) -> i64 {
         l::CHUNK_BYTES => super::slab::CHUNK_BYTES as i64,
         l::CHUNK_INDEX => super::slab::CHUNK_INDEX as i64,
         l::CHUNK_SLOT_SIZE => super::slab::CHUNK_SLOT_SIZE as i64,
+        l::CHUNK_CLASS_LINK => super::slab::CHUNK_CLASS_LINK as i64,
+        l::CHUNK_STATE => super::slab::CHUNK_STATE as i64,
         l::BUMP_USED => std::mem::offset_of!(super::Bump, used) as i64,
         l::BUMP_SPARE => std::mem::offset_of!(super::Bump, spare) as i64,
         l::CHUNK_PTR => super::slab::CHUNK_PTR_OFFSET as i64,

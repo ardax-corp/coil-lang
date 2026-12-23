@@ -453,20 +453,54 @@ fn region_refill(int cursor, int rec) -> int {
     return first;
 }
 
-// Reuse only a nonempty list of the exact size and alignment. Rows are
-// [packed class key, released count]. Return a one-based row or zero.
-// The host owns the lists and pops the newest chunk after validation.
+// Released chunks wait for reuse in one list per size class. The class
+// heads are linked through CHUNK_CLASS_LINK, starting at the slab's word
+// `list`, and each class's records, newest first, through CHUNK_LINK. A
+// record's class is the 64-bit word at CHUNK_SLOT_SIZE (size, then
+// alignment). A released chunk is on no nursery list, so its link is free.
 #[no_alloc]
-fn refill_candidate(int rows, int request) -> int {
-    let key = load64(request);
-    let count = load64(wrapping_add(request, 8));
-    let i = 0;
-    while i < count {
-        if load64(rows) == key && load64(wrapping_add(rows, 8)) != 0 {
-            return wrapping_add(i, 1);
+fn release_push(int list, int rec) -> int {
+    let key = load64(wrapping_add(rec, LAYOUT_CHUNK_SLOT_SIZE));
+    let at = list;
+    let head = load64(at);
+    while head != 0 {
+        if load64(wrapping_add(head, LAYOUT_CHUNK_SLOT_SIZE)) == key {
+            store64(wrapping_add(rec, LAYOUT_CHUNK_LINK), head);
+            store64(wrapping_add(rec, LAYOUT_CHUNK_CLASS_LINK), load64(wrapping_add(head, LAYOUT_CHUNK_CLASS_LINK)));
+            store64(at, rec);
+            return 0;
         }
-        rows = wrapping_add(rows, 16);
-        i = wrapping_add(i, 1);
+        at = wrapping_add(head, LAYOUT_CHUNK_CLASS_LINK);
+        head = load64(at);
+    }
+    store64(wrapping_add(rec, LAYOUT_CHUNK_LINK), 0);
+    store64(wrapping_add(rec, LAYOUT_CHUNK_CLASS_LINK), 0);
+    store64(at, rec);
+    return 0;
+}
+
+// Take the newest released record of class `key` (size, then alignment
+// above bit 32) off its list, or return zero. The host validates the
+// record and marks it carved again.
+#[no_alloc]
+fn release_take(int list, int key) -> int {
+    let at = list;
+    let head = load64(at);
+    while head != 0 {
+        let up = load64(wrapping_add(head, LAYOUT_CHUNK_CLASS_LINK));
+        if load64(wrapping_add(head, LAYOUT_CHUNK_SLOT_SIZE)) == key {
+            let next = load64(wrapping_add(head, LAYOUT_CHUNK_LINK));
+            if next != 0 {
+                store64(wrapping_add(next, LAYOUT_CHUNK_CLASS_LINK), up);
+                store64(at, next);
+            } else {
+                store64(at, up);
+            }
+            store64(wrapping_add(head, LAYOUT_CHUNK_LINK), 0);
+            return head;
+        }
+        at = wrapping_add(head, LAYOUT_CHUNK_CLASS_LINK);
+        head = up;
     }
     return 0;
 }
@@ -488,14 +522,13 @@ fn count_free_slots(int rows, int request) -> int {
 
 // Finalize the whole tally once, before the first segment scan. Reset
 // spares have no free slots linked. Inactive records always win, even
-// over a spare marker. Missing flag bytes mean resident and owned.
+// over a spare marker. A record's state byte is zero until a transition.
 #[no_alloc]
 fn prepare_scan(int tally, int request) -> int {
     let chunks = load64(request);
     let cursor = load64(wrapping_add(request, 8));
     let classes = load64(wrapping_add(request, 16));
-    let flags = load64(wrapping_add(request, 24));
-    let count = load64(wrapping_add(request, 32));
+    let table = load64(wrapping_add(request, 24));
     while classes != 0 {
         let rec = load64(wrapping_add(cursor, LAYOUT_BUMP_SPARE));
         while rec != 0 {
@@ -509,12 +542,27 @@ fn prepare_scan(int tally, int request) -> int {
         cursor = wrapping_add(cursor, LAYOUT_BUMP_BYTES);
         classes = wrapping_sub(classes, 1);
     }
+    // Inactive records override spare markers. Walk the table's segments
+    // (segment `k` holds 64 << k records) as `add_chunk` lays them out.
     let i = 0;
-    while i < count && i < chunks {
-        if load8(wrapping_add(flags, i)) & 1 != 0 {
-            store64(wrapping_add(tally, i << 3), -2);
+    let n = 64;
+    let cell = wrapping_add(table, LAYOUT_TABLE_SEGS);
+    if load64(wrapping_add(table, LAYOUT_TABLE_LEN)) < chunks {
+        chunks = load64(wrapping_add(table, LAYOUT_TABLE_LEN));
+    }
+    while i < chunks {
+        let segment = load64(cell);
+        let off = 0;
+        while off < n && i < chunks {
+            let rec = wrapping_add(segment, wrapping_mul(off, LAYOUT_CHUNK_BYTES));
+            if load8(wrapping_add(rec, LAYOUT_CHUNK_STATE)) & 1 != 0 {
+                store64(wrapping_add(tally, i << 3), -2);
+            }
+            off = wrapping_add(off, 1);
+            i = wrapping_add(i, 1);
         }
-        i = wrapping_add(i, 1);
+        n = n << 1;
+        cell = wrapping_add(cell, 8);
     }
     return 0;
 }

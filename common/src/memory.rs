@@ -416,7 +416,12 @@ pub mod layout {
     /// Byte offset in a lock's handle of the address of its cells, which
     /// native code reads and writes in place.
     pub const MUTEX_CELLS: i64 = 140;
-    pub const ENTRIES: i64 = 141;
+    /// Byte offsets in a chunk's record of the next class head of its
+    /// slab's released lists, and of its state byte (bit 0 inactive, bit 1
+    /// retired), which `mem::slab::release_push` / `prepare_scan` read.
+    pub const CHUNK_CLASS_LINK: i64 = 141;
+    pub const CHUNK_STATE: i64 = 142;
+    pub const ENTRIES: i64 = 143;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -561,6 +566,8 @@ pub mod layout {
         "COUNTS_BYTES",
         "CTX_STATICS_LEN",
         "MUTEX_CELLS",
+        "CHUNK_CLASS_LINK",
+        "CHUNK_STATE",
     ];
 }
 
@@ -959,14 +966,15 @@ pub fn is_runtime_body(name: &str) -> bool {
 /// (`machine/build.rs`): trusted host-side policy no strategy overrides
 /// and no program or archive carries, so they cost a program nothing and
 /// are not part of the archive format.
-pub const BOOTSTRAP_HOOKS: [&str; 11] = [
+pub const BOOTSTRAP_HOOKS: [&str; 12] = [
     "mem::slab::root_set",
     "mem::slab::next_threshold",
     "mem::slab::count_free_slots",
     "mem::slab::prepare_scan",
     "mem::slab::filter_free_slots",
     "mem::slab::prune_nursery_chunks",
-    "mem::slab::refill_candidate",
+    "mem::slab::release_push",
+    "mem::slab::release_take",
     "mem::slab::adoptable",
     "mem::slab::adoption_counts",
     "mem::slab::stock_limits",
