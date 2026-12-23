@@ -46,7 +46,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
 use machine::native::{
-    NATIVE_CTX_BAIL, NATIVE_CTX_HEAP, NATIVE_CTX_RET_HI, NATIVE_CTX_GC_DUE, NATIVE_CTX_GC_EPOCH, NATIVE_CTX_HAS_FINALIZERS, NATIVE_CTX_STATICS, NATIVE_CTX_STATICS_LEN, NATIVE_CTX_STACK_LIMIT, NATIVE_CTX_CALLS,
+    NATIVE_CTX_BAIL, NATIVE_CTX_HEAP, NATIVE_CTX_RT, NATIVE_CTX_RET_HI, NATIVE_CTX_GC_DUE, NATIVE_CTX_GC_EPOCH, NATIVE_CTX_HAS_FINALIZERS, NATIVE_CTX_STATICS, NATIVE_CTX_STATICS_LEN, NATIVE_CTX_STACK_LIMIT, NATIVE_CTX_CALLS,
     NATIVE_CTX_GEN_HOMES, NATIVE_CTX_GEN_MASK, NATIVE_CTX_TRAP,
     BAIL_PANIC, NativeEntry, NativeEntryFn, NativeSite, NO_SITE, TRAP_CLOSE, TRAP_DIV_ZERO, TRAP_HELPER, TRAP_OVERFLOW, TRAP_SHIFT, TRAP_STACK,
 };
@@ -318,6 +318,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         // A library on the runtime written in Coil: its host has the `main`.
         plan.embed = entry.coil_runtime && !entry.main;
         plan.byte_hooks = entry.coil_runtime && entry.byte_hooks;
+        plan.coil_rt = entry.coil_runtime;
         if entry.coil_runtime && !entry.exports.is_empty() {
             // The runtime defines it as a body ([`define_runtime`]).
             declare_export_call(&mut module)?;
@@ -675,6 +676,12 @@ fn define_entry_points<M: Module>(module: &mut M, entry: &AotEntryPoints, body_i
 
 /// How many trace sites the runtime written in Coil keeps for a panic.
 const COIL_RT_TRACE_SITES: u32 = 256;
+
+/// Byte offset in the state of the runtime written in Coil of its table of
+/// shared unit variants, and the table's length (`RT_UNITS` and
+/// `unit_enum` in `compiler/src/prelude/rt.coil`).
+const COIL_RT_UNITS: i32 = 256;
+const COIL_RT_UNITS_LEN: usize = 256;
 
 /// Stack the runtime written in Coil leaves native code below `main`'s
 /// frame before it traps, when it could reserve no deep stack (a main
@@ -1958,6 +1965,10 @@ struct Plan {
     /// The runtime written in Coil takes its blocks from the strategy's byte
     /// hooks ([`AotEntryPoints::byte_hooks`]).
     byte_hooks: bool,
+    /// The program runs on the runtime written in Coil
+    /// ([`AotEntryPoints::coil_runtime`]): its tables are in the thread's
+    /// state (`NativeCtx::rt`), not the Rust heap's.
+    coil_rt: bool,
     wait_records: bool,
     active_records: bool,
     /// Indices into `bodies` that compile.
@@ -3091,7 +3102,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { embed: false, byte_hooks: false, wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc }
+    Plan { embed: false, byte_hooks: false, coil_rt: false, wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -11305,16 +11316,22 @@ impl<'a> Lower<'a> {
                     })?;
                 // A unit variant is one shared immortal object per tag: read
                 // from the heap's table once it exists, without a call.
+                // Under the runtime written in Coil the table is its
+                // thread state's (`coil_rt::unit_enum`).
+                let units = match self.plan.coil_rt {
+                    true => (NATIVE_CTX_RT, COIL_RT_UNITS, COIL_RT_UNITS_LEN),
+                    false => (NATIVE_CTX_HEAP, machine::HEAP_UNIT_ENUMS_OFFSET, machine::UNIT_ENUM_FAST),
+                };
                 let unit_join = match kind {
-                    MirAllocKind::Enum { tag } if words.is_empty() && reuse.is_none() && (*tag as usize) < machine::UNIT_ENUM_FAST => {
+                    MirAllocKind::Enum { tag } if words.is_empty() && reuse.is_none() && (*tag as usize) < units.2 => {
                         let t = MemFlagsData::trusted();
                         let (have_heap, hit, slow, uj) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
                         self.b.append_block_param(uj, types::I64);
                         let cx = self.cx();
-                        let heap = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_HEAP);
+                        let heap = self.b.ins().load(types::I64, t, cx, units.0);
                         self.b.ins().brif(heap, have_heap, &[], slow, &[]);
                         self.b.switch_to_block(have_heap);
-                        let at = machine::HEAP_UNIT_ENUMS_OFFSET + 8 * (*tag as i32);
+                        let at = units.1 + 8 * (*tag as i32);
                         let w = self.b.ins().load(types::I64, t, heap, at);
                         self.b.ins().brif(w, hit, &[], slow, &[]);
                         self.b.switch_to_block(hit);
@@ -16974,6 +16991,15 @@ mod tests {
     use super::*;
     use compiler::native_mir::{MirBlock, Terminator};
     use machine::native::{NATIVE_STACK_BUDGET, NativeCtx};
+
+    /// [`COIL_RT_UNITS`] and [`COIL_RT_UNITS_LEN`] name the table
+    /// `coil_rt::unit_enum` fills.
+    #[test]
+    fn unit_variant_table_matches_the_coil_runtime() {
+        let rt = include_str!("../../compiler/src/prelude/rt.coil");
+        assert!(rt.contains(&format!("\nconst RT_UNITS = {COIL_RT_UNITS};\n")));
+        assert!(rt.contains(&format!("if tag >= 0 && tag < {COIL_RT_UNITS_LEN} {{\n        cell = wrapping_add(rt, wrapping_add(RT_UNITS,")));
+    }
 
     #[test]
     fn float_pair_checks_both_lanes_and_their_order() {
