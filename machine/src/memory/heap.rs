@@ -2905,6 +2905,12 @@ impl Default for ObjInstance {
 }
 
 impl ObjInstance {
+    /// Whether the fields are inline in the slot (no spill).
+    #[inline]
+    pub(crate) fn is_inline(&self) -> bool {
+        self.storage.is_inline()
+    }
+
     /// `nfields` dense slots, zeroed. Counts ≤ [`INSTANCE_INLINE_FIELDS`]
     /// stay in the header; larger spill.
     #[must_use]
