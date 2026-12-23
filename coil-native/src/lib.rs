@@ -17112,7 +17112,8 @@ mod tests {
     /// `coil_rt::unit_enum` fills.
     #[test]
     fn unit_variant_table_matches_the_coil_runtime() {
-        let rt = include_str!("../../compiler/src/prelude/rt.coil");
+        // A Windows checkout may end its lines with `\r\n`.
+        let rt = include_str!("../../compiler/src/prelude/rt.coil").replace("\r\n", "\n");
         assert!(rt.contains(&format!("\nconst RT_UNITS = {COIL_RT_UNITS};\n")));
         assert!(rt.contains(&format!("if tag >= 0 && tag < {COIL_RT_UNITS_LEN} {{\n        cell = wrapping_add(rt, wrapping_add(RT_UNITS,")));
     }
