@@ -78,6 +78,15 @@ jobs:
             [[ "$triple" == lld ]] && continue
             ext=""; [[ "$triple" == *windows* ]] && ext=".exe"
             echo "::group::$triple"
+            if [[ "$triple" == *-android ]]; then
+              # An Android kit links the library an app loads.
+              mkdir -p "out/$triple"
+              "$COIL" package --target "$triple" --emit shared --root .deps/coil-stdlib/src \
+                scripts/android/game.coil -o "out/$triple/libgame.so"
+              file "out/$triple/libgame.so"
+              echo "::endgroup::"
+              continue
+            fi
             "$COIL" package --target "$triple" --root .deps/coil-stdlib/src \
               scripts/kit_hello.coil -o "out/hello-$triple$ext"
             file "out/hello-$triple$ext"
@@ -118,6 +127,58 @@ jobs:
           name: cross-hello
           path: out/*
           retention-days: 7
+
+  # Android on an x86_64 emulator at the oldest API level the kits link for
+  # (scripts/build_target_kit.py, ANDROID_API): the kit's library opened by
+  # a host the NDK's clang builds, and hello world linked by that clang.
+  android:
+    name: cross (run on x86_64-linux-android, emulator)
+    needs: linux
+    if: needs.linux.outputs.ran == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/checkout@v4
+        with:
+          repository: ardax-corp/coil-stdlib
+          path: .deps/coil-stdlib
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binaries-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: cross-hello
+          path: out
+      - name: Build the host and hello world with the NDK
+        run: |
+          tar -xzf dist/coil-x86_64-unknown-linux-gnu.tar.gz
+          coil="$PWD/coil-x86_64-unknown-linux-gnu/coil"
+          clang="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android28-clang"
+          mkdir -p run
+          cp out/x86_64-linux-android/libgame.so run/
+          "$clang" scripts/android/host.c -o run/host
+          CC="$clang" "$coil" package --target x86_64-linux-android --root .deps/coil-stdlib/src \
+            scripts/kit_hello.coil -o run/hello
+          file run/*
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 28
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          script: sh scripts/android/emulator_check.sh run
 
   run:
     name: cross (run on ${{ matrix.triple }})
