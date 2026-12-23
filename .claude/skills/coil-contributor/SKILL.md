@@ -40,7 +40,10 @@ coil/
 ├── machine/         # Runtime: driver, heap (counts, cycle collector), tasks, reactor, FFI, host natives, native ABI
 ├── coil-native/     # MIR to Cranelift: JIT, AOT objects
 ├── coil-mir-interp/ # MIR interpreter
-├── coil-rt/         # Runtime library AOT executables link
+├── coil-rt/         # libcoil.a, the Rust runtime `coil package --runtime rust` links (the default runtime is Coil: compiler/src/prelude/rt.coil)
+├── coil-wasm/       # MIR to wasm for `coil package --target wasm32-wasip1`
+├── coil-load/       # Static library for a host application that loads .ccoil on the JIT
+├── comptime/        # Compile-time evaluation, macros and their IO gate
 ├── coil-embed/      # JIT runner for packaged apps
 ├── coil-simd/       # Stable std::arch SIMD kernels (packed LA, bytes)
 ├── src/main.rs      # CLI: run, compile, test, debug, dissect
