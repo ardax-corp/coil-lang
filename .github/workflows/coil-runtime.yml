@@ -1,19 +1,43 @@
 name: Coil runtime
 # `coil package --runtime coil` on each system it has a layer for: its tests,
 # the programs of tests/coil_runtime/programs against the ordinary runtime,
-# and the whole of Spool built and used on both. Only for the branch that
-# brings the runtime in (#3488): macOS runners never start on their own
-# elsewhere. `harness coil-runtime` (ci-extended.yml) compares the corpus.
+# and the whole of Spool built and used on both. `harness coil-runtime`
+# (ci-extended.yml) compares the corpus, on Linux.
+#
+# Asked for as in ci-extended.yml: Linux and Windows with the label
+# `ci:extended`, every night on main or from Actions; both kinds of Mac only
+# with the label `ci:macos` or the `macos` input.
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    - cron: "47 2 * * *"
+  workflow_dispatch:
+    inputs:
+      extended:
+        description: "Linux and Windows"
+        type: boolean
+        default: true
+      macos:
+        description: "macOS, Intel and Apple silicon"
+        type: boolean
+        default: false
+
+# As in ci-extended.yml: another label leaves a running run alone.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ (github.event.action == 'labeled' && !startsWith(github.event.label.name, 'ci:')) && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
   native:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/runtime-free-aot'
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.extended) ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:extended'))
     strategy:
       fail-fast: false
       matrix:
@@ -22,23 +46,19 @@ jobs:
             host: x86_64-unknown-linux-gnu
           - os: windows-latest
             host: x86_64-pc-windows-gnu
-          - os: macos-15-intel
-            host: x86_64-apple-darwin
-          - os: macos-15
-            host: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    env:
+    env: &env
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
       EXPECTED_HOST: ${{ matrix.host }}
       CC: ${{ matrix.os == 'windows-latest' && 'gcc' || 'cc' }}
       PYTHONUTF8: "1"
-    defaults:
+    defaults: &defaults
       run:
         shell: bash
-    steps:
+    steps: &steps
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -46,13 +66,11 @@ jobs:
         with:
           persist-credentials: false
           repository: ardax-corp/coil-stdlib
-          ref: 597d093c9d316048b9e3587e828ef391006555b1
           path: .deps/coil-stdlib
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           repository: ardax-corp/spool
-          ref: 3b19c4041f6878cba18a96b9eea3d4ea518e594e
           path: .deps/spool
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -102,3 +120,21 @@ jobs:
       - name: Spool on both runtimes
         if: ${{ !cancelled() }}
         run: python3 scripts/coil_runtime_spool.py target/release .deps/spool "$EXPECTED_HOST"
+
+  macos:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.macos) ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:macos'))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            host: x86_64-apple-darwin
+          - os: macos-15
+            host: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env: *env
+    defaults: *defaults
+    steps: *steps
