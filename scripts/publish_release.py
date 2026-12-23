@@ -15,8 +15,8 @@ order, and some may never come. Hence:
   asset, so no platform can leave them without another's files.
 - An older commit does not replace a newer one's files.
 
-Needs `gh` with GH_TOKEN and GH_REPO, and for `edge` a checkout that can push
-the tag.
+Needs `gh` with GH_TOKEN and GH_REPO, and for `edge` a checkout to push the tag
+from.
 """
 
 import argparse
@@ -60,7 +60,7 @@ class GitHub:
         self.tag = tag
 
     def gh(self, *args, check=True):
-        r = subprocess.run(["gh", *args], capture_output=True, text=True)
+        r = subprocess.run(["gh", *args], capture_output=True, encoding="utf-8")
         if check and r.returncode:
             raise RuntimeError(f"gh {' '.join(args[:4])}: {r.stderr.strip()}")
         return r
@@ -109,7 +109,9 @@ class GitHub:
         return json.loads(r.stdout)["sha"] if r.returncode == 0 else None
 
     def move_tag(self, commit):
-        subprocess.run(["git", "push", "-f", "origin", f"{commit}:refs/tags/{self.tag}"], check=True)
+        # The checkout holds no credentials: `gh` answers for GH_TOKEN.
+        auth = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
+        subprocess.run(["git", *auth, "push", "-f", "origin", f"{commit}:refs/tags/{self.tag}"], check=True)
 
 
 def attempt(what, act, tries=6, wait=5):

@@ -32,7 +32,7 @@ permissions:
 jobs:
   build:
     uses: ./.github/workflows/release-binaries.yml
-    # The called workflow's publish job (skipped here) asks for contents: write.
+    # The called workflow's publish step (skipped here) asks for contents: write.
     permissions:
       contents: write
 
