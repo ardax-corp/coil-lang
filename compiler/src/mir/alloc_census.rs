@@ -86,10 +86,9 @@ fn fate(f: &MirFunc, uses: &HashMap<ValueId, Vec<(usize, Option<usize>)>>, root:
     while let Some(v) = work.pop() {
         for &(b, at) in uses.get(&v).map_or(&[][..], Vec::as_slice) {
             let Some(i) = at else {
-                match f.blocks[b].term.as_ref() {
-                    Some(Terminator::Return { .. }) => worst = worst.max(Fate::Returned),
-                    // A test of its tag, or of the word itself.
-                    _ => {}
+                // Any other terminator tests its tag, or the word itself.
+                if let Some(Terminator::Return { .. }) = f.blocks[b].term.as_ref() {
+                    worst = worst.max(Fate::Returned);
                 }
                 continue;
             };
@@ -197,7 +196,7 @@ pub mod tally {
             }
         }
         let mut r = REASONS.lock().unwrap().clone();
-        r.sort_by(|a, b| b.1.cmp(&a.1));
+        r.sort_by_key(|b| std::cmp::Reverse(b.1));
         for (w, n) in r.iter().take(25) {
             eprintln!("  why {n}: {w}");
         }
