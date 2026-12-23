@@ -1391,6 +1391,45 @@ int main(void) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `--emit shared`: a shared library a host opens at run time, with the
+    /// program's `extern fn`s and the embedding API exported and the
+    /// runtime's own symbols hidden.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_host_opens_a_shared_library_and_calls_its_extern_fns() {
+        let dir = temp_dir("emit_shared");
+        let lib = dir.join("libgame.so");
+        let src = "use io::sync::println;\nuse string::format;\nstatic let total: int = 0;\n\
+                   extern fn update(int frame) -> int {\n    total = total + frame;\n    return total;\n}\n\
+                   extern fn greet(string name) {\n    let _ = println(format(\"hello, %s\", name));\n}\n";
+        let o = package_to(&dir, &lib, src, &["--emit", "shared"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(
+            &c,
+            "#include <dlfcn.h>\n#include <stdint.h>\n#include <stdio.h>\n\
+             int main(int argc, char **argv) {\n    setvbuf(stdout, NULL, _IONBF, 0);\n\
+                 void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);\n    if (!h) { printf(\"dlopen: %s\\n\", dlerror()); return 1; }\n\
+                 void *(*rt_new)(void) = (void *(*)(void))dlsym(h, \"coil_runtime_new\");\n\
+                 int64_t (*update)(int64_t) = (int64_t (*)(int64_t))dlsym(h, \"update\");\n\
+                 void (*greet)(const char *) = (void (*)(const char *))dlsym(h, \"greet\");\n\
+                 if (!rt_new || !update || !greet) { printf(\"missing export\\n\"); return 1; }\n\
+                 if (!rt_new()) { printf(\"no runtime\\n\"); return 1; }\n\
+                 int64_t t = 0;\n    for (int f = 0; f < 4; f++) t = update(f);\n    printf(\"total %lld\\n\", (long long)t);\n\
+                 greet(\"host\");\n\
+                 printf(\"hidden %d\\n\", dlsym(h, \"coil_strategy_alloc\") == NULL);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let exe = dir.join("host");
+        let cc = Command::new("cc").arg(&c).arg("-o").arg(&exe).arg("-ldl").output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let mut cmd = Command::new(&exe);
+        cmd.arg(&lib);
+        let run = run_command_with_timeout(cmd, RUN_SECS);
+        assert_eq!(c_stdout(&run), "total 6\nhello, host\nhidden 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A program with both `main` and an `extern fn` defines both: the
     /// desktop runs `main`, a host calls the export (#3512).
     #[test]

@@ -249,7 +249,11 @@ fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
                 exit(1);
             }
         };
+        // An Android kit links shared libraries only: an executable (a
+        // test, a tool for `adb shell`) links with the NDK's clang in `CC`.
+        let android_cc = link.target.os == crate::target::Os::Android && std::env::var_os("CC").is_some_and(|cc| !cc.is_empty());
         let linked = match coil_runtime_kit(link.target) {
+            _ if android_cc => link_with_cc(&object.bytes, None, link),
             Ok(None) => link_with_cc(&object.bytes, None, link),
             Ok(Some(kit)) => link_with_lld(&object.bytes, &kit, link),
             Err(e) => Err(e),
@@ -436,11 +440,20 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
         Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
     };
     let bytes = match link.emit {
-        Emit::Lib => match static_library(&object.bytes, rt.as_deref(), link.target) {
-            Ok(b) => b,
-            Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
+        Emit::Lib => static_library(&object.bytes, rt.as_deref(), link.target),
+        Emit::Shared => match &kit_missing {
+            // A shared library is linked here: it needs the kit, or `CC`.
+            Some(why) => Err(why.clone()),
+            None => {
+                let name = Path::new(output).file_name().and_then(|n| n.to_str()).unwrap_or("libcoil.so");
+                shared_library(&object.bytes, kit.as_ref(), link, name, &shared_exports(&pipeline.exports(), program.main.is_some()))
+            }
         },
-        _ => object.bytes,
+        _ => Ok(object.bytes),
+    };
+    let bytes = match bytes {
+        Ok(b) => b,
+        Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
     };
     if let Err(e) = fs::write(output, &bytes) {
         fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot write `{output}`: {e}"));
@@ -461,6 +474,9 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
         bytes.len(),
         object.compiled.len()
     );
+    if link.emit == Emit::Shared {
+        return;
+    }
     if let Some(why) = kit_missing {
         eprintln!("note: to link it, install the target's kit: {why}");
         return;
@@ -474,7 +490,7 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
         }
         let objects: Vec<PathBuf> = std::iter::once(PathBuf::from(output)).chain(link.statics.iter().map(|s| s.path.clone())).chain(link.shared.iter().map(|s| s.path.clone())).collect();
         let lld = crate::target::find_lld().map_or_else(|_| "ld.lld".to_string(), |p| p.display().to_string());
-        let args = crate::target::lld_args(link.target, &kit, &objects, Path::new(&format!("app{}", link.target.exe_suffix())), None, &[]);
+        let args = crate::target::lld_args(link.target, &kit, &objects, Path::new(&format!("app{}", link.target.exe_suffix())), crate::target::LldOutput::Exe, None, &[]);
         eprintln!("link it with: {lld} {}", args.join(" "));
         return;
     }
@@ -484,6 +500,97 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
     let shared = shared_cc_args(link.target, &link.shared, &files);
     let line = [vec!["cc".to_string(), output.to_string()], statics, shared, runtime, vec!["-o".to_string(), "app".to_string()], link.target.cc_system_libs().iter().map(|l| (*l).to_string()).collect()].concat();
     eprintln!("link it with: {}", line.join(" "));
+}
+
+/// What a shared library (`--emit shared`) exports: the program's `extern
+/// fn`s, the embedding API, and `main` when the program has one. Every
+/// other symbol, the runtime's included, stays inside it.
+#[cfg(not(target_family = "wasm"))]
+fn shared_exports(exports: &[common::ExportedFn], main: bool) -> Vec<String> {
+    let mut names: Vec<String> = exports.iter().map(|x| x.symbol.clone()).collect();
+    names.push("coil_runtime_new".to_string());
+    names.extend(common::RUNTIME_EMBED_ENTRIES.iter().map(|&(symbol, _, _)| symbol.to_string()));
+    if main {
+        names.push("main".to_string());
+    }
+    names
+}
+
+/// An ELF version script that exports `names` and hides the rest.
+#[cfg(not(target_family = "wasm"))]
+fn version_script(names: &[String]) -> String {
+    let mut out = String::from("{\n  global:\n");
+    for n in names {
+        out.push_str(&format!("    {n};\n"));
+    }
+    out.push_str("  local:\n    *;\n};\n");
+    out
+}
+
+/// Link `object`, which holds its runtime, into the shared library `name`
+/// exporting `exported`: with the target's kit and lld, or with `cc` (the
+/// host's, or `CC`).
+#[cfg(not(target_family = "wasm"))]
+fn shared_library(object: &[u8], kit: Option<&Kit>, link: &LinkInputs, name: &str, exported: &[String]) -> Result<Vec<u8>, String> {
+    let dir = link_dir()?;
+    let obj = dir.join("program.o");
+    let script = dir.join("exports.map");
+    let lib = dir.join(name);
+    let out = (|| {
+        fs::write(&obj, object).map_err(|e| format!("cannot write `{}`: {e}", obj.display()))?;
+        fs::write(&script, version_script(exported)).map_err(|e| format!("cannot write `{}`: {e}", script.display()))?;
+        let strip = match link.strip {
+            StripSymbols::None => None,
+            StripSymbols::Debug => Some(false),
+            StripSymbols::All => Some(true),
+        };
+        let run = match kit {
+            Some(kit) => {
+                let lld = crate::target::find_lld()?;
+                let objects: Vec<PathBuf> = std::iter::once(obj.clone()).chain(link.statics.iter().map(|s| s.path.clone())).chain(link.shared.iter().map(|s| s.path.clone())).collect();
+                let output = crate::target::LldOutput::Shared { soname: name, version_script: &script };
+                let args = crate::target::lld_args(link.target, kit, &objects, &lib, output, strip, &link.args);
+                let run = std::process::Command::new(&lld).args(&args).output().map_err(|e| format!("cannot run `{}` to link ({e})", lld.display()))?;
+                (lld.display().to_string(), run)
+            }
+            None => {
+                let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+                let shared = shared_cc_args(link.target, &link.shared, &[]);
+                let cc_run = |linker: &[&str]| {
+                    std::process::Command::new(&cc)
+                        .arg("-shared")
+                        .arg(&obj)
+                        .args(link.statics.iter().map(|s| &s.path))
+                        .args(&shared)
+                        .arg("-o")
+                        .arg(&lib)
+                        .arg(format!("-Wl,-soname,{name}"))
+                        .arg(format!("-Wl,--version-script={}", script.display()))
+                        .args(linker)
+                        .args(&link.args)
+                        .args(link.target.cc_system_libs())
+                        .args(link.strip.cc_args())
+                        .output()
+                        .map_err(|e| format!("cannot run `{}` to link ({e})", cc.to_string_lossy()))
+                };
+                let lld = link.target.cc_tries_lld() && !link.args.iter().any(|a| a.contains("-fuse-ld"));
+                let run = match lld.then(|| cc_run(&["-fuse-ld=lld"])) {
+                    Some(Ok(run)) if run.status.success() => run,
+                    _ => cc_run(&[])?,
+                };
+                (cc.to_string_lossy().into_owned(), run)
+            }
+        };
+        let (linker, run) = run;
+        if !run.status.success() {
+            let err = String::from_utf8_lossy(&run.stderr);
+            let shown: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).take(8).collect();
+            return Err(format!("linking `{name}` with `{linker}` failed:\n{}", if shown.is_empty() { "no output".to_string() } else { shown.join("\n") }));
+        }
+        fs::read(&lib).map_err(|e| format!("cannot read `{}`: {e}", lib.display()))
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    out
 }
 
 /// Where `--emit` writes the header for `output`: beside it, named after it
@@ -694,6 +801,10 @@ pub enum Emit {
     Obj,
     /// A static library holding the program and the runtime.
     Lib,
+    /// A shared library (`lib<name>.so`) holding the program and the
+    /// runtime, exporting the program's `extern fn`s and the embedding API
+    /// (Linux and Android; what an Android app loads).
+    Shared,
 }
 
 /// What `coil package` strips from an AOT executable (`--strip-symbols`):
@@ -940,6 +1051,12 @@ fn link_with_cc(object: &[u8], rt: Option<&Path>, link: &LinkInputs) -> Result<V
 /// and libraries.
 #[cfg(not(target_family = "wasm"))]
 fn link_with_lld(object: &[u8], kit: &Kit, link: &LinkInputs) -> Result<Vec<u8>, String> {
+    if link.target.os == crate::target::Os::Android {
+        return Err(format!(
+            "an Android app loads a shared library, and the kit links no executable: pass `--emit shared` (or set `CC` to the NDK's clang for `{}` to link an executable)",
+            link.target.triple
+        ));
+    }
     let lld = crate::target::find_lld()?;
     let dir = link_dir()?;
     let obj = dir.join("program.o");
@@ -959,7 +1076,7 @@ fn link_with_lld(object: &[u8], kit: &Kit, link: &LinkInputs) -> Result<Vec<u8>,
             StripSymbols::Debug => Some(false),
             StripSymbols::All => Some(true),
         };
-        let args = crate::target::lld_args(link.target, kit, &objects, &exe, strip, &extra);
+        let args = crate::target::lld_args(link.target, kit, &objects, &exe, crate::target::LldOutput::Exe, strip, &extra);
         let run = std::process::Command::new(&lld).args(&args).output().map_err(|e| format!("cannot run `{}` to link ({e})", lld.display()))?;
         if !run.status.success() {
             let err = String::from_utf8_lossy(&run.stderr);
@@ -1514,8 +1631,16 @@ pub fn cmd_package(
     {
         fail_and_exit(pipeline, ErrorCode::IoError, e);
     }
-    if link.emit != Emit::Exe && !link.args.is_empty() {
-        fail_and_exit(pipeline, ErrorCode::IoError, "`--link-arg` goes to the link of an executable; `--emit` leaves that link to you".to_string());
+    if matches!(link.emit, Emit::Obj | Emit::Lib) && !link.args.is_empty() {
+        fail_and_exit(pipeline, ErrorCode::IoError, "`--link-arg` goes to the link of an executable or a shared library; `--emit obj` and `lib` leave that link to you".to_string());
+    }
+    if link.emit == Emit::Shared {
+        if !matches!(target.os, crate::target::Os::Linux | crate::target::Os::Android) {
+            fail_and_exit(pipeline, ErrorCode::IoError, format!("`--emit shared` links an ELF shared library, for Linux and Android; for `{target}` use `--emit lib` and link it yourself"));
+        }
+        if link.runtime != RuntimeKind::Coil {
+            fail_and_exit(pipeline, ErrorCode::IoError, "`--emit shared` links the runtime written in Coil; it cannot be used with `--runtime rust`".to_string());
+        }
     }
     if !aot && !link.statics.is_empty() {
         fail_and_exit(
