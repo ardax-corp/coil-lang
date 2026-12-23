@@ -90,6 +90,8 @@ pub struct Job {
     /// arm): its panic fails the join and is not reported, since the
     /// spawner then runs the same code itself and reports what that does.
     pub speculative: bool,
+    /// The spawner's drop and cyclic-type registry (#3538).
+    pub finalizers: Arc<Vec<(u32, u32)>>,
 }
 
 /// A `test("…")` case (or a case-less file's `main`) run as a reactor job.
@@ -986,6 +988,7 @@ pub fn job_from_spawn_context(
         statics: None,
         native: ctx.native,
         speculative: false,
+        finalizers: ctx.finalizers,
     }
 }
 
@@ -1061,6 +1064,7 @@ mod tests {
             statics: None,
             native: const_code(imm),
             speculative: false,
+            finalizers: Arc::default(),
         };
         reactor.submit(job);
         state
@@ -1097,6 +1101,7 @@ mod tests {
             ffi_recipes: Default::default(),
             statics: Arc::default(),
             native: None,
+            finalizers: Arc::default(),
         }
     }
 
@@ -1321,6 +1326,7 @@ mod tests {
             statics: None,
             native: None,
             speculative: false,
+            finalizers: Arc::default(),
         };
         // Must not push onto owner's deque — job goes to `foreign`'s injector.
         assert!(

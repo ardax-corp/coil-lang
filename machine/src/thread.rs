@@ -2310,6 +2310,9 @@ pub struct ThreadSpawnContext {
     pub statics: Arc<Vec<u64>>,
     /// The parent's native code (`None`: interpreter only).
     pub native: Option<Arc<crate::native::NativeCode>>,
+    /// The parent program's drop and cyclic-type registry
+    /// ([`crate::runtime::Runtime::adopt_finalizers`], #3538).
+    pub finalizers: Arc<Vec<(u32, u32)>>,
 }
 
 impl Clone for ThreadSpawnContext {
@@ -2331,6 +2334,7 @@ impl Clone for ThreadSpawnContext {
             ffi_recipes: Arc::clone(&self.ffi_recipes),
             statics: Arc::clone(&self.statics),
             native: self.native.clone(),
+            finalizers: Arc::clone(&self.finalizers),
         }
     }
 }

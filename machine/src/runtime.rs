@@ -43,6 +43,10 @@ pub(crate) struct Runtime {
     pub(crate) finalizer_by_type: std::collections::HashMap<u32, u32, AddrHashBuilder>,
     /// Drop body ids (for explicit `obj.drop()` once-bit intercept).
     pub(crate) finalizer_pcs: std::collections::HashSet<u32, AddrHashBuilder>,
+    /// Every [`Self::register_finalizer`] call as made (flagged `type_id`,
+    /// drop PC): a thread this runtime spawns replays them, since a job
+    /// does not run the program's startup (#3538).
+    pub(crate) finalizer_registrations: Arc<Vec<(u32, u32)>>,
     /// Where `print` writes instead of the process's stdout.
     pub(crate) output: Option<OutputSink>,
     /// What of `shared_print` is stdout: panic messages and stderr writes
@@ -187,6 +191,7 @@ impl Runtime {
         // different one next, where the same `type_id` names another type.
         self.finalizer_by_type.clear();
         self.finalizer_pcs.clear();
+        self.finalizer_registrations = Arc::default();
         self.closeables = false;
         self.gc_in_progress = false;
         self.gc_deferred = false;
@@ -252,7 +257,7 @@ impl Runtime {
     pub(crate) fn new() -> Self {
         let mut heap = crate::memory::HeapSlot::default();
         heap.get_mut().set_nursery(true);
-        Self { heap, natives: crate::ffi::Natives::new(), sched: None, reactor: crate::reactor::Reactor::new(0), io_reactor: crate::io_reactor::IoReactor::new(), live_threads: crate::thread::new_live_thread_registry(), worker_cap: crate::thread::WorkerCap::new(), statics: Vec::new(), program_strings: Arc::new(Vec::new()), program_string_cache: Vec::new(), native_roots: Vec::new(), ffi_arg_roots: Vec::new(), finalizer_by_type: std::collections::HashMap::default(), finalizer_pcs: std::collections::HashSet::default(), output: None, shared_stdout: None, shared_stderr: None, ffi: FfiState::default(), native: None, closeables: false, gc_in_progress: false, gc_deferred: false, speculative_out: crate::thread::SpeculativeOut::default(), probes: Vec::new(), fuel: u64::MAX, step_budget_hit: false, fuel_start: u64::MAX, heap_cap: usize::MAX, heap_cap_hit: false }
+        Self { heap, natives: crate::ffi::Natives::new(), sched: None, reactor: crate::reactor::Reactor::new(0), io_reactor: crate::io_reactor::IoReactor::new(), live_threads: crate::thread::new_live_thread_registry(), worker_cap: crate::thread::WorkerCap::new(), statics: Vec::new(), program_strings: Arc::new(Vec::new()), program_string_cache: Vec::new(), native_roots: Vec::new(), ffi_arg_roots: Vec::new(), finalizer_by_type: std::collections::HashMap::default(), finalizer_pcs: std::collections::HashSet::default(), finalizer_registrations: Arc::default(), output: None, shared_stdout: None, shared_stderr: None, ffi: FfiState::default(), native: None, closeables: false, gc_in_progress: false, gc_deferred: false, speculative_out: crate::thread::SpeculativeOut::default(), probes: Vec::new(), fuel: u64::MAX, step_budget_hit: false, fuel_start: u64::MAX, heap_cap: usize::MAX, heap_cap_hit: false }
     }
 }
 
@@ -318,12 +323,24 @@ impl Runtime {
             ffi_recipes: Arc::clone(&self.ffi.recipes),
             statics: self.static_words(),
             native: self.native.as_ref().map(|t| Arc::clone(&t.code)),
+            finalizers: Arc::clone(&self.finalizer_registrations),
         })
+    }
+
+    /// Install the registry a spawning runtime's program set up
+    /// ([`Self::finalizer_registrations`]): a job's runtime does not run
+    /// `__module_setup`, yet its heap frees, drops and collects the same
+    /// types (#3538).
+    pub(crate) fn adopt_finalizers(&mut self, registrations: &[(u32, u32)]) {
+        for &(type_id, pc) in registrations {
+            self.register_finalizer(type_id, pc);
+        }
     }
 
     /// Module setup's finalizer registry (`__module_setup`): `type_id`'s
     /// drop method runs at `pc` (`EARLY_DROP_FLAG`: freed early too).
     pub(crate) fn register_finalizer(&mut self, type_id: u32, pc: u32) {
+        Arc::make_mut(&mut self.finalizer_registrations).push((type_id, pc));
         let early = type_id & common::EARLY_DROP_FLAG != 0;
         let cyclic = type_id & common::CYCLIC_TYPE_FLAG != 0;
         let identity = type_id & common::IDENTITY_TYPE_FLAG != 0;

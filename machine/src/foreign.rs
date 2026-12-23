@@ -116,6 +116,7 @@ fn start() -> Option<Box<Foreign>> {
         ffi_recipes,
         statics: _,
         native,
+        finalizers,
     } = ctx;
     let native = native.filter(|n| n.is_complete())?;
     let mut rt = Runtime::new();
@@ -123,6 +124,7 @@ fn start() -> Option<Box<Foreign>> {
     rt.heap.owned_mut().set_class_word_kinds(Arc::clone(&program.class_word_kinds));
     rt.heap.owned_mut().set_memory(program.memory);
     rt.heap.owned_mut().set_memory_options(program.memory_options);
+    rt.adopt_finalizers(&finalizers);
     crate::collect::swap_static_word_kinds(Arc::clone(&program.static_word_kinds));
     rt.live_threads = live_threads;
     rt.worker_cap = crate::thread::WorkerCap::from_count(reactor.worker_count());

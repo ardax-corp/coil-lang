@@ -80,6 +80,7 @@ fn run_on(rt: &mut Runtime, job: Job) {
         statics,
         native,
         speculative,
+        finalizers,
     } = job;
     // Cancelled before it started: nothing to run (#2442).
     if state.cancelled() {
@@ -111,6 +112,10 @@ fn run_on(rt: &mut Runtime, job: Job) {
         rt.heap.owned_mut().set_memory(program.memory);
         rt.heap.owned_mut().set_memory_options(program.memory_options);
         rt.heap.owned_mut().publish_for_threads();
+        // What `__module_setup` registered on the spawner: a job runs no
+        // startup, yet its objects owe the same drops and close the same
+        // cycles (#3538).
+        rt.adopt_finalizers(&finalizers);
         rt.live_threads = Arc::clone(&live_threads);
         rt.reactor = Arc::clone(&reactor);
         rt.io_reactor = Arc::clone(&io_reactor);
