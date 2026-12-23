@@ -250,8 +250,9 @@ memory natives (`st_service`).
   With `--memory gc` (or `none`, `arena`) after its `--` it compares them
   under that strategy.
 - `scripts/coil_runtime_spool.py`: the whole of Spool, built and used on both.
-- The `Coil runtime` workflow runs the first two and Spool on Linux, Windows
-  and both kinds of Mac, for #3488 only.
+- The `Coil runtime` workflow runs the first two and Spool on Linux and
+  Windows (label `ci:extended`, nightly on main) and on both kinds of Mac
+  (label `ci:macos` only).
 
 ## Limits by design
 
