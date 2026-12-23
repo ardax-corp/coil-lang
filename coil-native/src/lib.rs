@@ -370,11 +370,24 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         if bytes.is_empty() {
             bytes.resize(ENTRY_BYTES, 0);
         }
+        // Tools read the package in the executable (`coil natives dump`), the
+        // runtime written in Coil does not: this word past the entries, which
+        // every program uses, keeps it where a linker drops unused sections.
+        // An ELF flag would do for lld, but GNU ld drops it anyway.
+        let keep = bytes.len();
+        if entry.coil_runtime {
+            bytes.resize(keep + 8, 0);
+        }
+        let package_id = module.declare_data("coil_aot_package", Linkage::Export, false, false).map_err(e)?;
         table.define(bytes.into_boxed_slice());
         table.set_align(8);
         for (off, id) in relocs {
             let f = module.declare_func_in_data(id, &mut table);
             table.write_function_addr(off as u32, f);
+        }
+        if entry.coil_runtime {
+            let package = module.declare_data_in_data(package_id, &mut table);
+            table.write_data_addr(keep as u32, package, 0);
         }
         let table_id = module.declare_data("coil_aot_entries", Linkage::Export, false, false).map_err(e)?;
         module.define_data(table_id, &table).map_err(e)?;
@@ -382,10 +395,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         data.define(package.to_vec().into_boxed_slice());
         // Its archive is read in place, which rkyv's alignment asks of it.
         data.set_align(16);
-        // Tools read it in the executable (`coil natives dump`).
-        data.set_used(entry.coil_runtime);
-        let id = module.declare_data("coil_aot_package", Linkage::Export, false, false).map_err(e)?;
-        module.define_data(id, &data).map_err(e)?;
+        module.define_data(package_id, &data).map_err(e)?;
         let mut words = |name: &str, data: Vec<u8>| -> Result<(), String> {
             let mut d = cranelift_module::DataDescription::new();
             d.define(data.into_boxed_slice());
