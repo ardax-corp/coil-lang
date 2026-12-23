@@ -775,3 +775,45 @@ fn a_cell_list_applies_every_names_lines() {
     assert_eq!((result.skipped, result.known_failures), (1, 0), "only slow's lines apply");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn spill_budgets_parse_and_fail_past_their_most() {
+    let src = "// @spills sum 0\n// @spills walk 3\nfn sum() {}\n";
+    assert_eq!(declared_spill_budgets(src).unwrap(), [("sum".to_string(), 0), ("walk".to_string(), 3)]);
+    assert!(declared_spill_budgets("// @spills sum\n").unwrap_err().contains("@spills <fn> <most>"));
+    assert!(declared_spill_budgets("// @spills sum many\n").is_err());
+    let count = |name: &str, part, spills, reloads| coil_native::SpillCount { name: name.to_string(), part, spills, reloads };
+    let counts = [count("sum", "", 0, 0), count("walk", "", 2, 1), count("walk", " pad", 9, 9)];
+    let budgets = declared_spill_budgets(src).unwrap();
+    assert_eq!(spill_budget_failure(&budgets, &counts), None, "the pad is not the body");
+    let tight = [("walk".to_string(), 2)];
+    let why = spill_budget_failure(&tight, &counts).unwrap();
+    assert!(why.contains("2 spills and 1 reloads") && why.contains("allows 2"), "{why}");
+    let why = spill_budget_failure(&[("gone".to_string(), 0)], &counts).unwrap();
+    assert!(why.contains("names no function"), "{why}");
+}
+
+/// A body that keeps eight call results live across later calls spills on x86-64
+/// (five callee-saved registers), so a budget of 0 fails the file, and one
+/// that allows it passes. Outside the default configuration the line is
+/// not checked.
+#[test]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
+fn a_spill_budget_fails_a_file_that_spills_past_it() {
+    let root = unique_tmp("spills");
+    std::fs::create_dir_all(&root).unwrap();
+    let calls: String = (1..=8).map(|k| format!("  let b{k} = tick(a + {k});\n")).collect();
+    let body = format!("\n#[inline(never)]\nfn tick(int x) -> int {{\n  return x + 1;\n}}\n\n#[inline(never)]\nfn heavy(int a) -> int {{\n{calls}  return b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8;\n}}\n\ntest(\"heavy\") {{\n  if heavy(1) != 52 {{\n    raise \"wrong\";\n  }}\n}}\n");
+    std::fs::write(root.join("tight.coil"), format!("// @spills heavy 0{body}")).unwrap();
+    std::fs::write(root.join("loose.coil"), format!("// @spills heavy 1000{body}")).unwrap();
+    // Calls folded at compile time would leave `heavy` uncalled.
+    let base = TestOptions { fold_calls: Some(false), ..options(&root, false) };
+    let result = run_test_suite(ReportConfig::default(), &base).expect("suite runs");
+    let text = result.failures.join("\n");
+    assert_eq!(result.failed, 1, "{text}");
+    assert!(text.contains("tight.coil") && text.contains("`// @spills` allows 0"), "{text}");
+    let in_cell = TestOptions { cell: Some("other".to_string()), ..base };
+    let result = run_test_suite(ReportConfig::default(), &in_cell).expect("suite runs");
+    assert_eq!(result.failed, 0, "{}", result.failures.join("\n"));
+    let _ = std::fs::remove_dir_all(&root);
+}

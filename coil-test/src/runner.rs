@@ -191,7 +191,13 @@ fn jitted_code(_: &[compiler::native_mir::NativeBody], _: &std::collections::Has
 /// JIT `bodies`.
 #[cfg(not(target_family = "wasm"))]
 fn jitted_code(bodies: &[compiler::native_mir::NativeBody], pcs: &std::collections::HashMap<String, u32>, file: &str) -> Option<Arc<machine::native::NativeCode>> {
-    let program = match coil_native::jit(bodies, pcs) {
+    // A program that goes through a code image is not counted: the image
+    // check is the point of that run.
+    let image_check = std::env::var_os("COIL_CODE_IMAGE_CHECK").is_some();
+    let report = std::env::var_os("COIL_NATIVE_SPILLS").filter(|_| !image_check);
+    let count = !image_check && (report.is_some() || SPILLS.with(|s| s.borrow().is_some()));
+    let compiled = if count { coil_native::jit_counting_spills(bodies, pcs) } else { coil_native::jit(bodies, pcs) };
+    let mut program = match compiled {
         Ok(p) => p,
         Err(e) => {
             inventory(&format!("failed\t{file}\t{e}"));
@@ -210,9 +216,37 @@ fn jitted_code(bodies: &[compiler::native_mir::NativeBody], pcs: &std::collectio
             }
         }
     }
+    if let Some(path) = report {
+        report_spills(&path, file, &program.spills);
+    }
+    SPILLS.with(|s| {
+        let mut wanted = s.borrow_mut();
+        // Not counted: no budget is checked.
+        *wanted = wanted.take().filter(|_| count).map(|_| std::mem::take(&mut program.spills));
+    });
     let complete = program.refused.is_empty();
     let code = machine::native::NativeCode::new(program.entries, program.sites).with_complete(complete).with_keep(program.keep);
     (!code.is_empty()).then(|| Arc::new(code))
+}
+
+/// Append each function's spills and reloads to the file
+/// `COIL_NATIVE_SPILLS` names, one tab-separated line each:
+/// `file`, function (with its part, `f pad`), spills, reloads.
+/// `scripts/spill_report.py` sums and compares them.
+#[cfg(not(target_family = "wasm"))]
+fn report_spills(path: &std::ffi::OsStr, file: &str, counts: &[coil_native::SpillCount]) {
+    use std::io::Write;
+    let mut text = String::new();
+    for c in counts.iter().filter(|c| c.moves() > 0) {
+        text.push_str(&format!("{file}\t{}{}\t{}\t{}\n", c.name.replace(['\t', '\n'], " "), c.part, c.spills, c.reloads));
+    }
+    // One `write` per compile on an append-mode file, so the compile
+    // threads and the corpus processes sharing it never interleave lines.
+    if !text.is_empty()
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+    {
+        let _ = f.write_all(text.as_bytes());
+    }
 }
 
 /// Append one line to the native inventory file, `COIL_NATIVE_INVENTORY`
@@ -386,6 +420,51 @@ pub fn missing_platform_feature(src: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The spill budgets a file declares on its `// @spills <fn> <most>` lines:
+/// at most `most` spills and reloads together in the native code of body
+/// `fn` (`coil_native::SpillCount`). Checked on `--engine native` only, and
+/// only where `coil_native::spills_counted` (x86-64 System V); elsewhere the
+/// lines are ignored. A budget is for a loop whose point is to keep its
+/// values in registers, not a pin of the code: write the most it may take.
+pub fn declared_spill_budgets(src: &str) -> Result<Vec<(String, u32)>, String> {
+    test_headers::values(src, "spills")
+        .map(|line| {
+            let mut words = line.split_whitespace();
+            match (words.next(), words.next().map(str::parse::<u32>), words.next()) {
+                (Some(name), Some(Ok(most)), None) => Ok((name.to_string(), most)),
+                _ => Err(format!("bad `// @spills {}` header: write `// @spills <fn> <most>`", line.trim())),
+            }
+        })
+        .collect()
+}
+
+/// Whether this run checks `// @spills` budgets: native code at the default
+/// level and strategy, outside any `--cell` (whose settings change the code
+/// the budgets were written for), on a host that counts spills.
+fn spill_budgets_apply(options: &TestOptions) -> bool {
+    options.engine == Engine::Native
+        && options.opt_level == OptLevel::Standard
+        && options.memory.is_none()
+        && options.cell.is_none()
+        && coil_native::spills_counted()
+}
+
+/// Why `counts` break `budgets` ([`declared_spill_budgets`]), or `None`.
+pub fn spill_budget_failure(budgets: &[(String, u32)], counts: &[coil_native::SpillCount]) -> Option<String> {
+    for (name, most) in budgets {
+        let Some(count) = counts.iter().find(|c| c.part.is_empty() && &c.name == name) else {
+            return Some(format!("`// @spills {name}` names no function compiled to native code"));
+        };
+        if count.moves() > *most {
+            return Some(format!(
+                "`{name}` has {} spills and {} reloads, `// @spills` allows {most}",
+                count.spills, count.reloads
+            ));
+        }
+    }
+    None
 }
 
 /// Why a file is a known failure in the configuration `cell` names: the
@@ -976,6 +1055,9 @@ impl Prepared {
 thread_local! {
     /// The file this thread is compiling, for [`note_compiler_panics`].
     static COMPILING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Spill counts of the file this thread compiles, when its
+    /// `// @spills` lines ask ([`jitted_code`] fills them).
+    static SPILLS: std::cell::RefCell<Option<Vec<coil_native::SpillCount>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Make a panic inside a compile name the file being compiled. A release
@@ -1092,6 +1174,12 @@ pub(crate) fn compile_test_file(
     if native {
         options.engine.start_capture(options.opt_level);
     }
+    let budgets = match header.as_deref().map(declared_spill_budgets) {
+        Some(Ok(b)) if native && spill_budgets_apply(options) => b,
+        Some(Err(why)) => return Compiled::Decided(false, Some(format!("> Test \"{display}\" failed ({why})"))),
+        _ => Vec::new(),
+    };
+    SPILLS.with(|s| *s.borrow_mut() = (!budgets.is_empty()).then(Vec::new));
     note_compiler_panics();
     COMPILING.with(|c| *c.borrow_mut() = Some(display.clone()));
     let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1106,6 +1194,12 @@ pub(crate) fn compile_test_file(
         }
     };
     let (native, probes) = native;
+    let counts = SPILLS.with(|s| s.borrow_mut().take());
+    if let (Some(counts), Some(_)) = (counts, &native)
+        && let Some(why) = spill_budget_failure(&budgets, &counts)
+    {
+        return Compiled::Decided(false, Some(format!("> Test \"{display}\" failed ({why})")));
+    }
     let mut cases: Vec<(String, u32)> = pipeline.test_cases().to_vec();
     if contract_source {
         cases.retain(|(name, _)| name.starts_with(compiler::CONTRACT_CASE_PREFIX));
