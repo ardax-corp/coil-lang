@@ -50,6 +50,39 @@ static PAYLOAD: PayloadSlot = PayloadSlot { magic: *b"coil-wasm-pkg:v1", at: PAY
 #[cfg(target_family = "wasm")]
 static CODE: PayloadSlot = PayloadSlot { magic: *b"coil-wasm-cod:v1", at: PAYLOAD_NONE.0, len: PAYLOAD_NONE.1 };
 
+/// Whether the program has `extern fn`s, which packaging exports from the
+/// module (#3516): then `main` keeps the runtime for the host's calls once
+/// the program's `main` returned, and returns instead of exiting. Packaging
+/// writes the count in `len`.
+#[cfg(target_family = "wasm")]
+static EXPORTS: PayloadSlot = PayloadSlot { magic: *b"coil-wasm-exp:v1", at: PAYLOAD_NONE.0, len: PAYLOAD_NONE.1 };
+
+/// `n` bytes for the host to pass a string or a struct to an exported
+/// `extern fn` (8-aligned; 0 when there is no room). Free it with
+/// [`coil_wasm_free`].
+#[cfg(target_family = "wasm")]
+#[unsafe(no_mangle)]
+pub extern "C" fn coil_wasm_alloc(n: usize) -> *mut u8 {
+    match std::alloc::Layout::from_size_align(n.max(1), 8) {
+        // SAFETY: the layout's size is not zero.
+        Ok(l) => unsafe { std::alloc::alloc(l) },
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Free `n` bytes at `p` from [`coil_wasm_alloc`].
+///
+/// # Safety
+/// `p` came from `coil_wasm_alloc(n)` and is not used again.
+#[cfg(target_family = "wasm")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_wasm_free(p: *mut u8, n: usize) {
+    if let (false, Ok(l)) = (p.is_null(), std::alloc::Layout::from_size_align(n.max(1), 8)) {
+        // SAFETY: as the caller promises.
+        unsafe { std::alloc::dealloc(p, l) };
+    }
+}
+
 // Optional synchronous-drop proof. Two lengths within CODE, never an address.
 #[cfg(target_family = "wasm")]
 static PROOF: PayloadSlot = PayloadSlot { magic: *b"coil-wasm-npk:v1", at: PAYLOAD_NONE.0, len: PAYLOAD_NONE.1 };
@@ -87,6 +120,7 @@ fn main() {
     std::hint::black_box(RUNNER_MARKER);
     std::hint::black_box(&PAYLOAD.magic);
     std::hint::black_box(&CODE.magic);
+    std::hint::black_box(&EXPORTS.magic);
     // Packaging changes these after the build: never fold them.
     let at = unsafe { std::ptr::read_volatile(&PAYLOAD.at) };
     let len = unsafe { std::ptr::read_volatile(&PAYLOAD.len) };
@@ -149,6 +183,29 @@ fn main() {
             None => coil_mir_interp::install_section(bytes, memory),
         }
     };
+    // SAFETY: as for the payload slot.
+    if unsafe { std::ptr::read_volatile(&EXPORTS.at) } != PAYLOAD_NONE.0 {
+        // The program's `main` (or its startup alone) runs now; the runtime
+        // stays attached for the host's calls into its `extern fn`s, which
+        // go through `coil_native_export`.
+        match coil_cli::start_package_in_memory(data, exe.into(), install) {
+            Ok(Some(e)) => {
+                if e.panicked() {
+                    exit(1);
+                }
+                machine::embed::attach(Box::into_raw(e));
+                return;
+            }
+            Ok(None) => {
+                eprintln!("coil-embed: the packaged program is corrupt");
+                exit(1);
+            }
+            Err(msg) => {
+                eprintln!("{msg}");
+                exit(1);
+            }
+        }
+    }
     match coil_cli::run_package_in_memory(data, exe.into(), install) {
         Some(panicked) => exit(if panicked { 1 } else { 0 }),
         None => {
