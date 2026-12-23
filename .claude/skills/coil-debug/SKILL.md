@@ -39,7 +39,7 @@ quit
 CMDS
 ```
 
-Confirm a stop in `fib` and a value for `n`. Quoting the delimiter preserves
+Confirm a stop in `fib` and a value for `n`. Auto-par splits recursion even at `-O0`, so `bt` can show `__coil_par_fib` frames between the `fib` calls. Quoting the delimiter preserves
 slot names like `$0`. Use `-x path/to/commands --batch` to replay a file.
 A failed command leaves the rest of the script running but makes the final
 status nonzero. A script ending in `quit` at a breakpoint only proves that
