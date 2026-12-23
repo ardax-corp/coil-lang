@@ -351,7 +351,9 @@ pub(crate) mod os {
 
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
+    #[cfg(not(coil_linked_windows_pages))]
     const MEM_DECOMMIT: u32 = 0x4000;
+    #[cfg(not(coil_linked_windows_pages))]
     const MEM_RELEASE: u32 = 0x8000;
     const PAGE_NOACCESS: u32 = 0x01;
     const PAGE_READONLY: u32 = 0x02;
@@ -374,6 +376,7 @@ pub(crate) mod os {
 
     unsafe extern "system" {
         fn VirtualAlloc(addr: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
+        #[cfg(not(coil_linked_windows_pages))]
         fn VirtualFree(addr: *mut u8, size: usize, kind: u32) -> i32;
         fn VirtualProtect(addr: *mut u8, size: usize, protect: u32, old: *mut u32) -> i32;
         fn GetSystemInfo(info: *mut SystemInfo);
@@ -431,17 +434,48 @@ pub(crate) mod os {
         }
     }
 
+    #[cfg(coil_linked_windows_pages)]
+    mod linked {
+        // Fixed private Coil entries (`pages_windows64.coil`).
+        unsafe extern "C" {
+            pub(super) fn coil_bootstrap_system_map(len: usize) -> *mut u8;
+            pub(super) fn coil_bootstrap_system_unmap(ptr: *mut u8, len: usize) -> usize;
+            pub(super) fn coil_bootstrap_system_release(ptr: *mut u8, len: usize, mask: usize) -> usize;
+        }
+    }
+
+    #[cfg(coil_linked_windows_pages)]
+    pub(super) fn map(len: usize) -> *mut u8 {
+        // SAFETY: a fresh reservation names no existing memory.
+        unsafe { linked::coil_bootstrap_system_map(len) }
+    }
+
+    #[cfg(coil_linked_windows_pages)]
+    pub(super) fn unmap(ptr: *mut u8, len: usize) {
+        // SAFETY: the caller returned an entire live reservation.
+        unsafe { linked::coil_bootstrap_system_unmap(ptr, len) };
+    }
+
+    #[cfg(coil_linked_windows_pages)]
+    pub(super) fn release(ptr: *mut u8, len: usize) {
+        // SAFETY: the caller owns this unused writable range.
+        unsafe { linked::coil_bootstrap_system_release(ptr, len, super::page_size() - 1) };
+    }
+
+    #[cfg(not(coil_linked_windows_pages))]
     pub(super) fn map(len: usize) -> *mut u8 {
         // SAFETY: a fresh reservation names no existing memory; committed
         // pages read as zeros.
         unsafe { VirtualAlloc(std::ptr::null_mut(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }
     }
 
+    #[cfg(not(coil_linked_windows_pages))]
     pub(super) fn unmap(ptr: *mut u8, _len: usize) {
         // SAFETY: the base of a reservation of ours.
         unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
     }
 
+    #[cfg(not(coil_linked_windows_pages))]
     pub(super) fn release(ptr: *mut u8, len: usize) {
         // Decommit then commit again: the pages go back and read as zeros.
         // SAFETY: a range of a reservation of ours.
@@ -525,11 +559,12 @@ mod os {
 mod tests {
     use super::*;
 
-    #[cfg(coil_linked_system_pages)]
+    #[cfg(any(coil_linked_system_pages, coil_linked_windows_pages))]
     #[test]
     fn release_clears_only_the_requested_writable_range() {
         let page = page_size();
         // SAFETY: query the target independently of the bootstrap import.
+        #[cfg(coil_linked_system_pages)]
         assert_eq!(page, unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize);
         let p = try_map(2 * page);
         assert!(!p.is_null());

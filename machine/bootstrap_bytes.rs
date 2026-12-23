@@ -48,7 +48,11 @@ pub fn compile(platform: Platform) -> Vec<native_mir::NativeBody> {
     let source = match platform {
         Platform::Linux => unix(include_str!("src/memory/pages_linux.coil")),
         Platform::Darwin => unix(include_str!("src/memory/pages_darwin.coil")),
-        Platform::Windows => include_str!("src/memory/bytes_windows64.coil").to_owned(),
+        Platform::Windows => format!(
+            "{}\n{}",
+            include_str!("src/memory/bytes_windows64.coil"),
+            include_str!("src/memory/pages_windows64.coil"),
+        ),
     };
     pipeline
         .compile_src(&source)
@@ -67,6 +71,13 @@ pub fn emit(module: &mut ObjectModule, platform: Platform, bodies: &[native_mir:
                 ("system_free", 2, "HeapFree"),
             ] {
                 emit_entry(module, bodies, name, arity, &["GetProcessHeap", op], None);
+            }
+            for (name, arity, imports) in [
+                ("system_map", 1, &["VirtualAlloc"][..]),
+                ("system_unmap", 2, &["VirtualFree"]),
+                ("system_release", 3, &["VirtualFree", "VirtualAlloc", "memset"]),
+            ] {
+                emit_entry(module, bodies, name, arity, imports, None);
             }
             return;
         }
@@ -185,6 +196,8 @@ pub fn abi(symbol: &str) -> (&'static [Type], Option<Type>) {
         "HeapAlloc" => (&[I64, I32, I64], Some(I64)),
         "HeapReAlloc" => (&[I64, I32, I64, I64], Some(I64)),
         "HeapFree" => (&[I64, I32, I64], Some(I32)),
+        "VirtualAlloc" => (&[I64, I64, I32, I32], Some(I64)),
+        "VirtualFree" => (&[I64, I64, I32], Some(I32)),
         "getpagesize" => (&[], Some(I32)),
         "malloc" => (&[I64], Some(I64)),
         "realloc" => (&[I64, I64], Some(I64)),

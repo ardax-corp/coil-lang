@@ -167,8 +167,13 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      `pages_darwin.coil`. Partial ranges are cleared locally. Whole pages
      use the Darwin adapter for `MADV_ZERO`, explicit clearing on failure
      and the final `MADV_DONTNEED` hint. Windows GNU uses the process heap
-     via `bytes_windows64.coil`. Windows pages, stacks and backing classes
-     are unchanged. Installed embedding allocators still take priority.
+     via `bytes_windows64.coil`. Its page mapping, unmapping and release
+     are Coil too (`pages_windows64.coil`, #3382): one reservation
+     committed whole, released by decommitting and committing again, with
+     a range that is not whole pages zeroed in place so its neighbours
+     keep their bytes. Page size and protection stay in Rust (both need an
+     out-parameter), as do stacks and backing classes. Installed
+     embedding allocators still take priority.
    - To restore the previous desktop allocator and lifetime paths, build
      with `COIL_DESKTOP_MEMORY=0 cargo build --release -p coil -p coil-rt`.
      Unset or `1` selects the default. Other values fail the build. This is

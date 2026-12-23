@@ -1,0 +1,49 @@
+// Private x64 Windows pages. A mapping is one reservation committed
+// whole; committed pages read as zeros. The host passes its page mask to
+// release. Page size and protection stay with the host: both need a
+// writable out-parameter, which these entries do not have. Commit and
+// reserve together are 12288.
+
+const MEM_COMMIT = 4096;
+const MEM_RESERVE = 8192;
+const MEM_DECOMMIT = 16384;
+const MEM_RELEASE = 32768;
+const PAGE_READWRITE = 4;
+
+extern "c" {
+    fn VirtualAlloc(int addr, int len, int kind, int protect) -> int;
+    fn VirtualFree(int addr, int len, int kind) -> int;
+    fn memset(int addr, int value, int len) -> int;
+}
+
+fn system_map(int len) -> int {
+    if len <= 0 {
+        return 0;
+    }
+    return VirtualAlloc(0, len, 12288, PAGE_READWRITE);
+}
+
+// Only the base of a whole reservation goes back.
+fn system_unmap(int addr, int len) -> int {
+    if addr == 0 || len <= 0 {
+        return 0;
+    }
+    return VirtualFree(addr, 0, MEM_RELEASE);
+}
+
+// Decommit and commit again: the pages go back and read as zeros. A
+// range that is not whole pages is zeroed in place, so its neighbors keep
+// their bytes; so is one whose commit failed.
+fn system_release(int addr, int len, int mask) -> int {
+    if addr == 0 || len <= 0 {
+        return 0;
+    }
+    if ((addr | len) & mask) == 0 {
+        if VirtualFree(addr, len, MEM_DECOMMIT) != 0 {
+            if VirtualAlloc(addr, len, MEM_COMMIT, PAGE_READWRITE) != 0 {
+                return 0;
+            }
+        }
+    }
+    return memset(addr, 0, len);
+}

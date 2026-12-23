@@ -193,6 +193,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../compiler/src/prelude");
     println!("cargo:rustc-check-cfg=cfg(coil_linked_system_bytes)");
     println!("cargo:rustc-check-cfg=cfg(coil_linked_system_pages)");
+    println!("cargo:rustc-check-cfg=cfg(coil_linked_windows_pages)");
     println!("cargo:rerun-if-changed=bootstrap_lifetime.rs");
     println!("cargo:rerun-if-changed=src/lifetime.coil");
     println!("cargo:rustc-check-cfg=cfg(coil_linked_lifetime)");
@@ -203,6 +204,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/memory/pages_darwin.coil");
     println!("cargo:rerun-if-env-changed=COIL_DESKTOP_MEMORY");
     println!("cargo:rerun-if-changed=src/memory/bytes_windows64.coil");
+    println!("cargo:rerun-if-changed=src/memory/pages_windows64.coil");
     println!("cargo:rerun-if-env-changed=COIL_TEST_WINDOWS_BYTES");
     println!("cargo:rerun-if-changed=bootstrap_native.rs");
     println!("cargo:rerun-if-changed=bootstrap_wasm.rs");
@@ -302,7 +304,9 @@ fn main() {
             let mut system = bootstrap_native::module(&std::env::var("TARGET").unwrap());
             bootstrap_bytes::emit(&mut system, platform, &bytes);
             println!("cargo:rustc-cfg=coil_linked_system_bytes");
-            if !matches!(platform, bootstrap_bytes::Platform::Windows) {
+            if matches!(platform, bootstrap_bytes::Platform::Windows) {
+                println!("cargo:rustc-cfg=coil_linked_windows_pages");
+            } else {
                 println!("cargo:rustc-cfg=coil_linked_system_pages");
             }
             system
