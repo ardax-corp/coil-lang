@@ -1,6 +1,6 @@
 name: Coil runtime
 # `coil package --runtime coil` on each system it has a layer for: its tests,
-# the programs of tests/coil_runtime/programs against the ordinary runtime,
+# the programs of tests/coil_runtime/programs against the Rust runtime,
 # and the whole of Spool built and used on both. `harness coil-runtime`
 # (ci-extended.yml) compares the corpus, on Linux.
 #
@@ -102,11 +102,11 @@ jobs:
             python3 scripts/coil_runtime_parity.py target/release/coil tests/coil_runtime/programs tests/mem tests/tasks \
               --max-refused 0 -- -A --allow-libc --allow-memory --memory "$memory" --root .deps/coil-stdlib/src
           done
-      # The ordinary runtime as it ships, with no unwind tables: GNU ld does
+      # The Rust runtime as it ships, with no unwind tables: GNU ld does
       # not link two copies of Rust's standard library that both name the
       # unwinder's personality, coil-tls's and this one's, and MinGW's none
       # that both define it.
-      - name: Build the ordinary runtime for Spool
+      - name: Build the Rust runtime for Spool
         if: ${{ !cancelled() && runner.os != 'macOS' }}
         env:
           CARGO_PROFILE_RELEASE_LTO: fat

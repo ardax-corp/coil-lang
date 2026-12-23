@@ -41,7 +41,7 @@ def check(coil, stdlib, src, tmp):
     lines = p.stderr.splitlines()
     if p.returncode == 0:
         return None
-    if not any(l.startswith("error: --runtime coil:") for l in lines):
+    if not any(l.startswith("error: the program needs ") for l in lines):
         return "failed"
     seen = {m[1] for l in lines if (m := ENTRY.match(l))}
     seen |= {f"host {m[1]}" for l in lines if (m := HOST.match(l))}

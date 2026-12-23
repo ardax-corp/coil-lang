@@ -47,7 +47,7 @@ jobs:
             id=$("$coil" targets --build-id)
             test -n "$id"
             python3 -c 'import pathlib, sys; assert sys.argv[1].encode() in pathlib.Path("target/release/libcoil.a").read_bytes()' "$id"
-            "$coil" package --allow-memory --include-tests --no-build-cache --fold-calls off --strip-symbols none \
+            "$coil" package --runtime rust --allow-memory --include-tests --no-build-cache --fold-calls off --strip-symbols none \
               --root .deps/coil-stdlib/src tests/mem/host_allocator.coil -o "bytes$ext"
             nm "bytes$ext" >symbols.txt
             "./bytes$ext"

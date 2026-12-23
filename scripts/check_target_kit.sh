@@ -23,17 +23,21 @@ tar -xzf "dist/coil-target-$triple.tar.gz" -C "$work"
 kit="$work/$triple"
 cat "$kit/kit.toml"
 
-COIL_RT_LIB="$kit/libcoil.a" "$coil" package --root .deps/coil-stdlib/src \
-  scripts/kit_hello.coil --emit obj -o "$work/hello.o"
-"$py" scripts/kit_link.py --kit "$kit" --lld "$lld" -o "$work/hello$ext" "$work/hello.o"
-ls -l "$work/hello$ext"
-
-got="$("$work/hello$ext" | tr -d '\r')"
 want="hello from coil: fib(20)=6765 words=2 f=7.25"
-if [ "$got" != "$want" ]; then
-  echo "error: the kit's hello world printed:" >&2
-  echo "$got" >&2
-  echo "expected: $want" >&2
-  exit 1
-fi
+# On both runtimes: the one in the program's object and the kit's `libcoil.a`.
+for runtime in coil rust; do
+  hello="$work/hello-$runtime"
+  "$coil" package --runtime "$runtime" --root .deps/coil-stdlib/src \
+    scripts/kit_hello.coil --emit obj -o "$hello.o"
+  "$py" scripts/kit_link.py --kit "$kit" --lld "$lld" -o "$hello$ext" "$hello.o"
+  ls -l "$hello$ext"
+
+  got="$("$hello$ext" | tr -d '\r')"
+  if [ "$got" != "$want" ]; then
+    echo "error: the kit's hello world ($runtime runtime) printed:" >&2
+    echo "$got" >&2
+    echo "expected: $want" >&2
+    exit 1
+  fi
+done
 echo "kit $triple: linked with lld alone and ran"

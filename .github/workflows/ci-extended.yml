@@ -7,7 +7,7 @@ name: CI extended
 #              count at each safepoint, `Heap::rc_check`; rc-check-gc and
 #              rc-check-arena under those strategies), auto-par, mir-opt,
 #              mir-verify, mir-parked, clone-budget-0, memory-arena, memory-gc,
-#              coil-runtime (`--runtime coil` against the ordinary runtime), and the
+#              coil-runtime (`--runtime coil` against `--runtime rust`), and the
 #              debug O0 and leak-smoke cells. Windows: the corpus-wide tests
 #              (HIR and the `coil fmt` round trip). macOS: rc-check (only with `macos`).
 #   macos      macOS (aarch64): the workspace suite with the corpus-wide

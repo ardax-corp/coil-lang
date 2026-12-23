@@ -268,9 +268,9 @@ enum RawCommand {
         /// `--target wasm32-wasip1`, leave every body on the interpreter
         #[arg(long)]
         no_aot: bool,
-        /// The runtime the AOT executable links: `rust` (default) the runtime
-        /// library, or `coil` (experimental) the runtime written in Coil; the
-        /// package fails naming what the program still needs from Rust
+        /// The runtime the AOT code links: `coil` (default) the one written
+        /// in Coil, in the same object, or `rust` the runtime library
+        /// (`libcoil.a`), which can also open C libraries at run time
         #[arg(long, value_name = "RUNTIME", value_enum, default_value_t, conflicts_with_all = ["runner", "no_aot"])]
         runtime: crate::package_app::RuntimeKind,
         /// What to write: `exe` (default) an executable, `obj` a relocatable

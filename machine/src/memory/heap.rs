@@ -5570,6 +5570,10 @@ pub fn static_string_image(text: &str) -> (Vec<u8>, Option<usize>) {
         Some(Some(at)) => {
             // COFF adds the word to the address its relocation stands for.
             bytes[at..at + 8].fill(0);
+            // What follows the variant's tag is padding: whatever this
+            // process had there, so two builds of a program would differ.
+            let tag = (&raw const obj.data.data).addr() - (&raw const obj).addr();
+            bytes[tag + 1..tag + std::mem::align_of::<super::StrData>()].fill(0);
             (bytes, Some(at))
         }
         None => (bytes, None),

@@ -61,7 +61,7 @@ for mode in real refused; do
     set --
     if [[ -n $root ]]; then set -- --root "$root"; fi
     if [[ $mode == refused ]]; then set -- "$@" --link-arg "$tmp/refuse.o"; fi
-    "$coil" package --no-build-cache --fold-calls off --allow-memory --strip-symbols none \
+    "$coil" package --runtime rust --no-build-cache --fold-calls off --allow-memory --strip-symbols none \
         "$@" "$tmp/pages.coil" -o "$tmp/$mode"
     nm "$tmp/$mode" >"$tmp/symbols"
     grep ' T _coil_bootstrap_system_release$' "$tmp/symbols"

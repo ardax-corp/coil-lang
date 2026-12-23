@@ -109,8 +109,8 @@ cell() {
     # `// @xfail auto-par #issue` lists a known difference.
     auto-par) python3 scripts/auto_par_diff.py --bin harness-bin -- $FLAGS ;;
     # Every program, packaged on both runtimes and run: the one written in
-    # Coil (`--runtime coil`, docs/internals/coil-runtime-aot.md) must do what
-    # the ordinary one does. `// @skip coil-runtime <why>` and
+    # Coil (the default, docs/internals/coil-runtime-aot.md) must do what
+    # the Rust one (`--runtime rust`) does. `// @skip coil-runtime <why>` and
     # `// @xfail coil-runtime #issue` as for the cells above. In quarters, as
     # each program is linked twice.
     coil-runtime-[1-4])
@@ -150,9 +150,11 @@ status=$?
 if [ "$variant" = native ]; then
   mkdir -p target/native-hello
   printf 'use io::sync::println;\nfn main() {\n    let _ = println("hello");\n}\n' > target/native-hello/hello.coil
-  COIL_RT_LIB=harness-bin/libcoil.a harness-bin/coil package --root .deps/coil-stdlib/src \
-    target/native-hello/hello.coil -o target/native-hello/hello || status=1
-  ls -l target/native-hello/hello || status=1
+  for runtime in coil rust; do
+    COIL_RT_LIB=harness-bin/libcoil.a harness-bin/coil package --runtime "$runtime" --root .deps/coil-stdlib/src \
+      target/native-hello/hello.coil -o "target/native-hello/hello-$runtime" || status=1
+    ls -l "target/native-hello/hello-$runtime" || status=1
+  done
   python3 scripts/native_inventory.py target/native-inventory.tsv --max refused=0 --max failed=0 || status=1
 fi
 

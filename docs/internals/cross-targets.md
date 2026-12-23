@@ -16,8 +16,9 @@ one table, `src/target.rs` (`Target`, `TARGETS`):
    ([native.md](native.md), "AOT `coil package`"). Another target links with
    lld, which `coil` runs itself (`target::lld_args`, `package_app::link_with_lld`):
    no C compiler, sysroot or SDK, only lld and the target's link kit.
-3. The runtime and the JIT runner. Both come from the kit: `libcoil.a` among
-   its `libs`, `coil-embed[.exe]` beside `kit.toml` for `--no-aot`.
+3. The runtime and the JIT runner. The runtime written in Coil is in the
+   program's object. The kit has the Rust one for `--runtime rust`, `libcoil.a`
+   among its `libs`, and `coil-embed[.exe]` beside `kit.toml` for `--no-aot`.
 
 | Target | From another host | lld | Notes |
 |--------|-------------------|-----|-------|
@@ -34,10 +35,10 @@ lock records the target's OS and architecture, and `--ffi-native` rows name
 the target's library files (`tls.dll`, `libtls.dylib`). `--check-native` is
 skipped for another target (it looks on this machine).
 
-With `--runtime coil` ([coil-runtime-aot.md](coil-runtime-aot.md)) the object
-holds its runtime, so any C compiler for the target links it: set `CC`
-(`CC=aarch64-linux-gnu-gcc`, also for the glibc targets). Without `CC` the
-target's kit links it, minus the kit's `libcoil.a`; `--emit` needs neither.
+As the object holds its runtime ([coil-runtime-aot.md](coil-runtime-aot.md)),
+the target's kit links it without the kit's `libcoil.a`, and with no kit any C
+compiler for the target does: set `CC` (`CC=aarch64-linux-gnu-gcc`, also for
+the glibc targets). `--runtime rust` needs the kit.
 
 ## Where kits and lld are found
 
