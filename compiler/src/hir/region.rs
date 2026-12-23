@@ -19,6 +19,12 @@
 //! flow-insensitive, as the escape facts are: a local read anywhere outside
 //! the region counts, before it or after it. A site past the escape facts'
 //! first 63 shares their facts with others, so it is never flagged.
+//!
+//! A call whose result is fresh is a site too (`docs/internals/auto-regions.md`):
+//! flagged as a `Make` is, it may call the callee's region clone, whose
+//! own objects that reach nothing but its result are the region's
+//! ([`mark_clone`]). Codegen calls the clone where it made one, and the
+//! callee itself anywhere else, whose objects are then the heap's.
 
 use std::collections::HashSet;
 
@@ -52,18 +58,23 @@ pub(super) fn mark(module: &HirModule, body: &HirBody, lookup: &CallLookup<'_>) 
             }
         }
     }
-    let makes: Vec<(HirId, usize)> = (0..body.exprs.len())
-        .filter_map(|i| {
+    // The region's objects first: they take the first bits, those it
+    // makes before the calls that may.
+    let mut makes: Vec<(HirId, usize)> = Vec::new();
+    for make in [true, false] {
+        for (i, k) in home.iter().enumerate() {
             let id = HirId(i as u32);
-            matches!(body.expr(id).kind, HirKind::Make { .. }).then_some(())?;
-            home[i].map(|k| (id, k))
-        })
-        .collect();
+            let kind = &body.expr(id).kind;
+            let site = if make { matches!(kind, HirKind::Make { .. }) } else { matches!(kind, HirKind::Call { .. }) };
+            if site && let Some(k) = *k {
+                makes.push((id, k));
+            }
+        }
+    }
     if makes.is_empty() {
         return None;
     }
     let mut e = Escape::new(module, body, lookup);
-    // The region's objects first: they take the first bits.
     for &(m, _) in &makes {
         e.src(m);
     }
@@ -75,7 +86,11 @@ pub(super) fn mark(module: &HirModule, body: &HirBody, lookup: &CallLookup<'_>) 
         .map(|nodes| {
             let (mut escaped, mut returned) = (Src::EMPTY, Src::EMPTY);
             for &id in nodes {
-                e.sink(id, &mut escaped, &mut returned);
+                // An early free lets nothing escape: one of a region's
+                // object goes ([`drop_region_frees`]).
+                if !is_free(body, id) {
+                    e.sink(id, &mut escaped, &mut returned);
+                }
             }
             let mut out = escaped.union(returned);
             for i in 0..body.exprs.len() {
@@ -94,14 +109,104 @@ pub(super) fn mark(module: &HirModule, body: &HirBody, lookup: &CallLookup<'_>) 
         .filter(|&(m, k)| e.site_of(m).is_some_and(|bit| bit != SHARED_BIT && left[k].sites & (1 << bit) == 0))
         .map(|(m, _)| m)
         .collect();
+    flag(body, &e, flagged)
+}
+
+/// Whether node `id` is an early free ([`Builtin::FreeEarly`]).
+fn is_free(body: &HirBody, id: HirId) -> bool {
+    matches!(body.expr(id).kind, HirKind::Builtin { op: Builtin::FreeEarly { .. }, .. })
+}
+
+/// `body` with `flagged` marked [`HirFlags::REGION`] and the early frees
+/// of their objects dropped, since the region ends them. A site whose
+/// object an early free may meet along with something the region does
+/// not own stays the heap's, and so does what such a free may reach
+/// with it. `None` when nothing is left flagged.
+fn flag(body: &HirBody, e: &Escape<'_, '_>, mut flagged: Vec<HirId>) -> Option<HirBody> {
+    let frees: Vec<(HirId, Src)> = (0..body.exprs.len())
+        .map(|i| HirId(i as u32))
+        .filter(|&id| is_free(body, id))
+        .filter_map(|id| match &body.expr(id).kind {
+            HirKind::Builtin { args, .. } => {
+                let s = args.iter().fold(Src::EMPTY, |m, a| m.union(e.src_of(*a)));
+                Some((id, e.close(s)))
+            }
+            _ => None,
+        })
+        .collect();
+    let mask = |flagged: &[HirId]| {
+        flagged.iter().filter_map(|&m| e.site_of(m)).fold(0u64, |m, bit| m | 1 << bit)
+    };
+    loop {
+        let owned = mask(&flagged);
+        let mixed = frees
+            .iter()
+            .filter(|(_, s)| s.sites & owned != 0 && (s.sites & !owned != 0 || s.params != 0 || s.other))
+            .fold(0u64, |m, (_, s)| m | s.sites);
+        if mixed & owned == 0 {
+            break;
+        }
+        flagged.retain(|&m| e.site_of(m).is_some_and(|bit| mixed & (1 << bit) == 0));
+    }
     if flagged.is_empty() {
         return None;
     }
+    let owned = mask(&flagged);
     let mut out = body.clone();
+    for (id, s) in frees {
+        if s.sites & owned != 0 {
+            out.exprs[id.0 as usize].kind = HirKind::Block { stmts: Vec::new(), tail: None };
+        }
+    }
     for m in flagged {
         out.exprs[m.0 as usize].flags.insert(HirFlags::REGION);
     }
     Some(out)
+}
+
+/// Function `body` as its region clone runs it, inside a region of its
+/// caller's that its result does not outlive: each object it makes, and
+/// each fresh result of a call, that nothing reaches but its result and
+/// its own locals flagged [`HirFlags::REGION`]. What it lets escape (a
+/// store into a parameter's object or a static, a callee that keeps it, a
+/// capture) stays the heap's. `None` for a body a clone does not suit: a
+/// coroutine, one with lambdas or a region of its own.
+pub(super) fn mark_clone(module: &HirModule, body: &HirBody, lookup: &CallLookup<'_>) -> Option<HirBody> {
+    if body.is_coro
+        || body.exprs.iter().any(|x| {
+            matches!(x.kind, HirKind::Lambda { .. } | HirKind::Builtin { op: Builtin::RegionEnter, .. })
+        })
+    {
+        return None;
+    }
+    let sites: Vec<HirId> = [true, false]
+        .into_iter()
+        .flat_map(|make| {
+            (0..body.exprs.len()).map(|i| HirId(i as u32)).filter(move |&id| {
+                let kind = &body.expr(id).kind;
+                if make { matches!(kind, HirKind::Make { .. }) } else { matches!(kind, HirKind::Call { .. }) }
+            })
+        })
+        .collect();
+    let mut e = Escape::new(module, body, lookup);
+    for &m in &sites {
+        e.src(m);
+    }
+    e.solve_locals();
+    // What it hands back is the region's: only what escapes is not.
+    let (mut escaped, mut returned) = (Src::EMPTY, Src::EMPTY);
+    for i in 0..body.exprs.len() {
+        let id = HirId(i as u32);
+        if !is_free(body, id) {
+            e.sink(id, &mut escaped, &mut returned);
+        }
+    }
+    let left = e.close(escaped);
+    let flagged = sites
+        .into_iter()
+        .filter(|&m| e.site_of(m).is_some_and(|bit| bit != SHARED_BIT && left.sites & (1 << bit) == 0))
+        .collect();
+    flag(body, &e, flagged)
 }
 
 /// The nodes of each region of `body`: what runs between a
