@@ -710,6 +710,8 @@ fn main() {
     assert_eq!(String::from_utf8_lossy(&jit_run.stderr), String::from_utf8_lossy(&aot_run.stderr));
     assert_eq!(jit_run.status.code(), aot_run.status.code());
     assert!(String::from_utf8_lossy(&aot_run.stderr).contains("index out of bounds"));
+    // The Rust runtime does the same, and tells of the native code it ran.
+    let _ = package(&aot, &["--runtime", "rust"]);
     let mut stats = Command::new(&aot);
     stats.env("COIL_NATIVE_STATS", "1");
     let stats = run_command_with_timeout(stats, RUN_SECS);
@@ -1109,7 +1111,7 @@ fn aot_package_takes_a_target_cpu() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A program with no FFI call links none of the runtime's FFI code: the
+/// A program with no FFI call links none of the Rust runtime's FFI code: the
 /// link drops the functions nothing reaches. On windows-gnu that takes lld
 /// and a runtime built with a section per function (`--gc-sections` under
 /// GNU ld keeps every function there: it keeps every `.pdata` entry).
@@ -1130,7 +1132,7 @@ fn aot_package_drops_unreached_runtime_code() {
     }
     // The default keeps the symbol table, which names every function the
     // executable keeps, and drops the debug info, which names the rest too.
-    cmd.arg(&entry).arg("-o").arg(&out).env("COIL_RT_LIB", &rt);
+    cmd.arg(&entry).arg("-o").arg(&out).args(["--runtime", "rust"]).env("COIL_RT_LIB", &rt);
     assert_linked_native_code(&cmd.output().expect("spawn coil package"));
     let run = run_with_timeout(&out, RUN_SECS);
     assert_eq!(String::from_utf8_lossy(&run.stdout), "no ffi\n");
@@ -1216,13 +1218,11 @@ mod linked {
         cmd.output().expect("spawn coil package")
     }
 
-    /// Run `test` with the flags of each runtime a program links: the Rust
-    /// one, and where it is supported the one written in Coil.
+    /// Run `test` with the flags of each runtime a program links: the one
+    /// written in Coil, which is the default, and the Rust one.
     fn on_each_runtime(test: fn(&[&str])) {
         test(&[]);
-        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            test(&["--runtime", "coil"]);
-        }
+        test(&["--runtime", "rust"]);
     }
 
     /// The C host of a loaded `.ccoil`, for the same program linked in.
@@ -1239,7 +1239,7 @@ mod linked {
         let libs: &[&str] = if cfg!(target_os = "macos") {
             &["-liconv", "-lSystem", "-lc", "-lm"]
         } else if cfg!(windows) {
-            &["-lkernel32", "-lntdll", "-luserenv", "-lws2_32", "-ldbghelp"]
+            &["-lkernel32", "-lntdll", "-luserenv", "-lws2_32", "-ldbghelp", "-lbcrypt", "-lsynchronization"]
         } else {
             &["-ldl", "-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-lc"]
         };
@@ -1346,13 +1346,22 @@ int main(void) {
     fn a_package_is_found_inside_an_aot_executable() {
         let dir = temp_dir("aot_find");
         let exe = dir.join("app");
-        let o = package_to(&dir, &exe, HELLO, &[]);
+        let o = package_to(&dir, &exe, HELLO, &["--runtime", "rust"]);
         assert_linked_native_code(&o);
         let data = std::fs::read(&exe).unwrap();
         let package = common::find_linked_package(&data).expect("a linked package");
         let trailer = common::read_package_trailer(package).expect("its trailer");
         assert!(trailer.is_linked());
         assert!(common::embedded_archive_slice(package, trailer).is_some_and(|a| !a.is_empty()));
+        // The runtime written in Coil runs without the archive, so the
+        // executable has only what `coil natives dump` reads.
+        let o = package_to(&dir, &exe, HELLO, &[]);
+        assert_linked_native_code(&o);
+        let data = std::fs::read(&exe).unwrap();
+        let package = common::find_linked_package(&data).expect("a linked package");
+        let trailer = common::read_package_trailer(package).expect("its trailer");
+        assert!(trailer.is_linked());
+        assert!(common::embedded_archive_slice(package, trailer).is_none_or(<[u8]>::is_empty));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1372,7 +1381,7 @@ int main(void) {
         let rt = build_matching_coil_rt(Path::new(&bin));
         let exe = dir.join("app");
         // The runtime written in Coil is in the object.
-        if runtime.is_empty() {
+        if runtime.contains(&"rust") {
             link(&[&obj, &rt], &exe);
         } else {
             link(&[&obj], &exe);
@@ -1397,10 +1406,8 @@ int main(void) {
         assert!(has(b"debug_line") && has(b"debug_info"), "no DWARF sections");
         assert!(has(b"app.coil"), "the line table does not name app.coil");
         assert!(has(b"twice_it\0"), "no subprogram for twice_it");
-        let bin = std::env::var("CARGO_BIN_EXE_coil").unwrap();
-        let rt = build_matching_coil_rt(Path::new(&bin));
         let exe = dir.join("app");
-        link(&[&obj, &rt], &exe);
+        link(&[&obj], &exe);
         let run = run_with_timeout(&exe, RUN_SECS);
         assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n", "{}", String::from_utf8_lossy(&run.stderr));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2646,9 +2653,9 @@ int main(void) {
         let run = run_with_timeout(&exe, RUN_SECS);
         assert!(run.status.success(), "{run:?}");
         assert_eq!(c_stdout(&run), "2280000 20000 12280000 20000 1 1 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
-        // The ordinary runtime keeps some for the next one.
+        // The Rust runtime keeps some for the next one.
         let err = String::from_utf8_lossy(&run.stderr);
-        assert!(runtime.is_empty() || err.contains(" 0 bytes held"), "{err}");
+        assert!(runtime.contains(&"rust") || err.contains(" 0 bytes held"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2910,7 +2917,8 @@ fn aot_package_keeps_live_owners_and_claims_each_drop_once() {
     std::fs::write(&entry, include_str!("aot_lifetime.coil.in")).unwrap();
     let exe = dir.join("app");
     let mut cmd = Command::new(bin);
-    cmd.arg("package");
+    // `COIL_ROOT_PARITY` is the Rust runtime's.
+    cmd.args(["package", "--runtime", "rust"]);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
@@ -2942,7 +2950,8 @@ fn aot_package_retires_blocked_and_notified_children_after_root_panic() {
         std::fs::write(&entry, include_str!("stopped_child.coil.in").replace("// SIGNAL", signal)).unwrap();
         let exe = dir.join(format!("app_{notify}"));
         let mut cmd = Command::new(&bin);
-        cmd.args(["package", "--memory", "rc"]);
+        // `COIL_ROOT_PARITY` and `COIL_RC_LEAKS` are the Rust runtime's.
+        cmd.args(["package", "--runtime", "rust", "--memory", "rc"]);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
         }
@@ -2978,7 +2987,8 @@ fn aot_package_rechecks_a_child_claim_and_closes_an_abandoned_generator_once() {
     std::fs::write(&entry, include_str!("aot_pending.coil.in")).unwrap();
     let exe = dir.join("app");
     let mut cmd = Command::new(bin);
-    cmd.args(["package", "--memory", "rc"]);
+    // `COIL_RC_LEAKS` is the Rust runtime's.
+    cmd.args(["package", "--runtime", "rust", "--memory", "rc"]);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }

@@ -245,6 +245,7 @@ fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
             // Nothing falls back: not the runtime library, not the JIT runner.
             Err(e) => {
                 eprintln!("error: {e}");
+                eprintln!("  help: {USE_RUST}");
                 exit(1);
             }
         };
@@ -296,7 +297,7 @@ fn coil_runtime_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
     let hooks = pipeline.strategy_overrides();
     let none: Vec<String> = hooks.iter().filter(|h| !compiler::macros::RT_HOOKS.iter().any(|(name, _)| h.rsplit("::").next() == Some(name))).map(|h| format!("`{h}`")).collect();
     if !none.is_empty() {
-        eprintln!("note: --runtime coil never calls the strategy's {}: its heap has no old space and gives no pages back", none.join(", "));
+        eprintln!("note: the Coil runtime never calls the strategy's {}: its heap has no old space and gives no pages back", none.join(", "));
     }
     let mut all = bodies.to_vec();
     // Past the program's labels, and its start's id ([`start_id`]).
@@ -309,21 +310,35 @@ fn coil_runtime_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
     Ok(object)
 }
 
-/// What links an object that holds its runtime for `target`: a C compiler
-/// (`None`: the host's `cc`, or the one `CC` names for another target), or
-/// the target's kit without the Rust runtime in it.
+/// Why `target` has no kit.
+fn only_on_its_host(target: Target) -> String {
+    let instead = match target.os {
+        crate::target::Os::Windows => "x86_64-pc-windows-gnu",
+        _ => "the musl target of the same architecture (a static executable for any Linux)",
+    };
+    format!("`{target}` builds only on a `{target}` host (its libraries are that system's own); from here use {instead}")
+}
+
+/// What links an object that holds its runtime for `target`: the target's
+/// kit without the Rust runtime in it, or a C compiler (`None`: the host's
+/// `cc`, or the one `CC` names for a target with no kit here).
 #[cfg(not(target_family = "wasm"))]
 fn coil_runtime_kit(target: Target) -> Result<Option<Kit>, String> {
-    if target.is_host() || std::env::var_os("CC").is_some_and(|cc| !cc.is_empty()) {
+    if target.is_host() {
         return Ok(None);
     }
-    let why = "set `CC` to a C compiler for that target";
-    if target.cross.is_none() {
-        return Err(format!("nothing here links for `{target}`: {why}"));
+    let kit = match target.cross.is_some() {
+        true => Kit::find(target),
+        false => Err(only_on_its_host(target)),
+    };
+    match kit {
+        Ok(mut kit) => {
+            kit.libs.retain(|l| !is_runtime_lib(l, target));
+            Ok(Some(kit))
+        }
+        Err(_) if std::env::var_os("CC").is_some_and(|cc| !cc.is_empty()) => Ok(None),
+        Err(e) => Err(format!("{e}; or set `CC` to a C compiler for that target")),
     }
-    let mut kit = Kit::find(target).map_err(|e| format!("{e}; or {why}"))?;
-    kit.libs.retain(|l| !is_runtime_lib(l, target));
-    Ok(Some(kit))
 }
 
 /// Whether a kit's library `name` is the Rust runtime.
@@ -355,7 +370,7 @@ fn coil_runtime_gaps(bodies: &[compiler::native_mir::NativeBody], object: &coil_
         return None;
     }
     let mut why = format!(
-        "--runtime coil: {} runtime entries and {} host natives have no Coil implementation yet",
+        "the program needs {} runtime entries and {} host natives the Coil runtime does not have",
         surface.len(),
         hosts.len()
     );
@@ -390,21 +405,25 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
     };
     let object = match object {
         Ok(o) => o,
+        Err(e) if own_runtime => fail_and_exit(pipeline, ErrorCode::IoError, format!("{e}\n  help: {USE_RUST}")),
         Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
     };
     // Another target's object needs no kit to be written, only to be
     // linked: without one, say where it comes from.
     let mut kit_missing = None;
-    let kit = match link.target.is_host() || own_runtime {
-        true => None,
-        false => match Kit::find(link.target) {
-            Ok(kit) => Some(kit),
-            Err(e) if link.emit == Emit::Obj => {
-                kit_missing = Some(e);
-                None
-            }
-            Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
-        },
+    let kit = match (own_runtime, link.target.is_host()) {
+        (true, _) => coil_runtime_kit(link.target),
+        (false, true) => Ok(None),
+        (false, false) => Kit::find(link.target).map(Some),
+    };
+    let kit = match kit {
+        Ok(kit) => kit,
+        // A library of the Rust runtime takes it from the kit.
+        Err(e) if own_runtime || link.emit == Emit::Obj => {
+            kit_missing = Some(e);
+            None
+        }
+        Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
     };
     let rt = match (&kit, &kit_missing) {
         _ if own_runtime => Ok(None),
@@ -652,14 +671,17 @@ pub struct LinkInputs {
 /// docs/internals/coil-runtime-aot.md).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum RuntimeKind {
-    /// The runtime library (`libcoil.a`).
+    /// The runtime written in Coil, with no Rust code linked. A program that
+    /// needs something it does not have fails to package.
     #[default]
-    Rust,
-    /// The runtime written in Coil, with no Rust code linked. Experimental:
-    /// the package fails, naming every runtime entry the program still
-    /// needs from Rust.
     Coil,
+    /// The runtime library (`libcoil.a`).
+    Rust,
 }
+
+/// What a program the runtime written in Coil cannot run is told.
+#[cfg(not(target_family = "wasm"))]
+const USE_RUST: &str = "pass `--runtime rust` to link the Rust runtime instead";
 
 /// What `coil package` writes (`--emit`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -1411,17 +1433,9 @@ pub fn cmd_package(
     let target = link.target;
     let wasi = target.os == crate::target::Os::Wasi;
     // An object that holds its runtime needs only a C compiler to link.
-    let own_runtime = link.runtime == RuntimeKind::Coil;
+    let own_runtime = aot && link.runtime == RuntimeKind::Coil;
     if !own_runtime && !target.is_host() && target.cross.is_none() && !wasi {
-        let instead = match target.os {
-            crate::target::Os::Windows => "x86_64-pc-windows-gnu",
-            _ => "the musl target of the same architecture (a static executable for any Linux)",
-        };
-        fail_and_exit(
-            pipeline,
-            ErrorCode::IoError,
-            format!("`{target}` builds only on a `{target}` host (its libraries are that system's own); from here use {instead}"),
-        );
+        fail_and_exit(pipeline, ErrorCode::IoError, only_on_its_host(target));
     }
     if link.emit != Emit::Exe && !aot {
         fail_and_exit(pipeline, ErrorCode::IoError, "`--emit` needs native code; it cannot be used with `--no-aot` or `--runner`".to_string());

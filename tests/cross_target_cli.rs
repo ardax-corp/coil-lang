@@ -54,7 +54,9 @@ fn temp_dir(name: &str) -> PathBuf {
 /// (`COIL_TARGETS_DIR`), a home without `.coil`.
 fn isolated(dir: &Path, targets: &Path) -> Command {
     let mut cmd = Command::new(coil());
-    cmd.env("COIL_TARGETS_DIR", targets).env("HOME", dir).env("USERPROFILE", dir).env_remove("COIL_HOME");
+    // The compiled runtime of each target is kept across tests.
+    cmd.env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR"));
+    cmd.env("COIL_TARGETS_DIR", targets).env("HOME", dir).env("USERPROFILE", dir).env_remove("COIL_HOME").env_remove("CC");
     cmd
 }
 
@@ -137,13 +139,17 @@ fn a_link_without_a_kit_says_where_to_get_one() {
     let json = String::from_utf8(isolated(&dir, &none).args(["targets", "--json"]).output().unwrap().stdout).unwrap();
     // Another target than the host's.
     let triple = if json.contains("\"host\":\"aarch64-apple-darwin\"") { "x86_64-pc-windows-gnu" } else { "aarch64-apple-darwin" };
-    for extra in [&[][..], &["--no-aot"], &["--emit", "lib"]] {
+    for extra in [&[][..], &["--no-aot"], &["--runtime", "rust"], &["--runtime", "rust", "--emit", "lib"]] {
         let args = [&["--target", triple][..], extra].concat();
         let o = package(&dir, &none, &dir.join("app"), &args);
         let stderr = String::from_utf8_lossy(&o.stderr);
         assert!(!o.status.success(), "{extra:?}");
         assert!(stderr.contains(triple) && stderr.contains(&none.display().to_string()), "{extra:?}: {stderr}");
     }
+    // A library that holds its runtime needs a kit only for the host's link.
+    let o = package(&dir, &none, &dir.join("libapp.a"), &["--target", triple, "--emit", "lib"]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && stderr.contains("install the target's kit"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -158,9 +164,11 @@ fn targets_that_do_not_cross_build_are_refused() {
         if host.contains(&format!("\"host\":\"{triple}\"")) {
             continue;
         }
-        let o = package(&dir, &none, &dir.join("app"), &["--target", triple]);
-        let stderr = String::from_utf8_lossy(&o.stderr);
-        assert!(!o.status.success() && stderr.contains("builds only on"), "{triple}: {stderr}");
+        for runtime in ["coil", "rust"] {
+            let o = package(&dir, &none, &dir.join("app"), &["--target", triple, "--runtime", runtime]);
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            assert!(!o.status.success() && stderr.contains("builds only on"), "{triple}: {stderr}");
+        }
     }
     let other = if host.contains("\"host\":\"aarch64-") { "x86_64-pc-windows-gnu" } else { "aarch64-apple-darwin" };
     let o = package(&dir, &none, &dir.join("app.o"), &["--target", other, "--emit", "obj", "--target-cpu", "native"]);
