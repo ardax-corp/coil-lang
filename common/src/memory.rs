@@ -424,7 +424,10 @@ pub mod layout {
     /// Byte offset in a chunk's record of its flag "holds an open region's
     /// objects" (`mem::slab::region_chunk`).
     pub const CHUNK_REGION: i64 = 143;
-    pub const ENTRIES: i64 = 144;
+    /// Byte offset in a chunk's record of its slot size's reciprocal
+    /// `ceil(2^64 / slot_size)` (`mem::slab::slot_owner`).
+    pub const CHUNK_SLOT_MAGIC: i64 = 144;
+    pub const ENTRIES: i64 = 145;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -572,6 +575,7 @@ pub mod layout {
         "CHUNK_CLASS_LINK",
         "CHUNK_STATE",
         "CHUNK_REGION",
+        "CHUNK_SLOT_MAGIC",
     ];
 }
 
@@ -970,7 +974,7 @@ pub fn is_runtime_body(name: &str) -> bool {
 /// (`machine/build.rs`): trusted host-side policy no strategy overrides
 /// and no program or archive carries, so they cost a program nothing and
 /// are not part of the archive format.
-pub const BOOTSTRAP_HOOKS: [&str; 14] = [
+pub const BOOTSTRAP_HOOKS: [&str; 16] = [
     "mem::slab::root_set",
     "mem::slab::next_threshold",
     "mem::slab::count_free_slots",
@@ -981,6 +985,8 @@ pub const BOOTSTRAP_HOOKS: [&str; 14] = [
     "mem::slab::release_take",
     "mem::slab::region_chunk",
     "mem::slab::free_rows",
+    "mem::slab::chunk_register",
+    "mem::slab::slot_owner",
     "mem::slab::adoptable",
     "mem::slab::adoption_counts",
     "mem::slab::stock_limits",

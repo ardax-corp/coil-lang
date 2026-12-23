@@ -318,6 +318,15 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
        (`CHUNK_REGION`). `region_switch` saves the heads with the cursors,
        `region_spans` walks the lists and `region_close` pops each chunk
        onto its class's spares.
+     - `chunk_register` keeps the directory every heap shares: its leaves
+       (mapped on first use, never unmapped), both entries of each 64 KiB
+       bucket a chunk covers and the published span, which only grows
+       (`lo` starts at -1, so an unpublished process rejects every address
+       with the span alone). `slot_owner` answers which published heap
+       has a whole slot at an address (`CHUNK_SLOT_MAGIC` is the slot
+       size's reciprocal), checking a record's start before its shape.
+       The host keeps the root array and the span as statics. The program
+       `publish` entry keeps its place in the strategy ABI but is unused.
      - `chunk_transition` in `machine/src/memory/slab/lifecycle.coil`
        changes the state byte in each chunk's record (`CHUNK_STATE`;
        `prepare_scan` reads it there) and returns the updated

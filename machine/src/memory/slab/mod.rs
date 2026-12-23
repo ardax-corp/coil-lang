@@ -222,6 +222,7 @@ pub(crate) const CHUNK_SLOT_SIZE: usize = std::mem::offset_of!(Chunk, meta) + st
 pub(crate) const CHUNK_CLASS_LINK: usize = std::mem::offset_of!(Chunk, class_link);
 pub(crate) const CHUNK_STATE: usize = std::mem::offset_of!(Chunk, state);
 pub(crate) const CHUNK_REGION: usize = std::mem::offset_of!(Chunk, region);
+pub(crate) const CHUNK_SLOT_MAGIC: usize = std::mem::offset_of!(Chunk, meta) + std::mem::offset_of!(PageMeta, slot_magic);
 // `release_push` reads a record's class as one word: size, then alignment.
 const _: () = assert!(std::mem::offset_of!(PageMeta, slot_align) == std::mem::offset_of!(PageMeta, slot_size) + 4);
 const _: () = assert!(CHUNK_BYTES.is_multiple_of(8));
@@ -326,7 +327,7 @@ impl ChunkTable {
         self.dir.leaves.extend(request.leaves.into_iter().filter(|&slot| slot != 0));
         if self.published != 0 {
             // SAFETY: the published table record never moves.
-            global::insert(self.published, unsafe { &*(record as *const Chunk) }, self.code.as_ref().and_then(|code| code.strategy().publish));
+            global::insert(self.published, unsafe { &*(record as *const Chunk) });
         }
     }
 
@@ -469,9 +470,6 @@ const _: () = assert!(MAX_HEAPS == 4096); // mem::slab::heap_id
 /// it reads there never matches: the object is live, so no other heap's
 /// chunk holds its address.
 mod global;
-
-/// One process-wide directory bucket: two `(heap id, chunk)` words.
-type DirLeafPair = [[AtomicU64; 2]; DIR_LEN];
 
 /// The id of the published heap ([`Slab::publish`]) with an object slot at
 /// `addr`, on any thread.
@@ -837,7 +835,7 @@ impl Slab {
             self.chunks.published = id;
             for c in self.chunks.segments().flatten() {
                 if c.owned() {
-                    global::insert(id, c, self.hooks().publish);
+                    global::insert(id, c);
                 }
             }
         }
@@ -917,7 +915,7 @@ impl Slab {
                 continue;
             }
             if id != 0 {
-                global::remove(c, other.hooks().publish);
+                global::remove(c);
             }
             other.chunks.dir.unlink(c.ptr as u64, 0, None);
             at.push(self.chunks.len());
@@ -1705,7 +1703,7 @@ impl Slab {
         let Some(c) = self.chunks.get(i) else { return };
         let start = c.ptr as u64;
         if self.chunks.published != 0 {
-            global::remove(c, self.hooks().publish);
+            global::remove(c);
         }
         self.chunks.dir.unlink(start, i as u64 + 1, self.hooks().unlink_chunk);
         let entry = std::ptr::from_ref(c).cast_mut();
@@ -1829,7 +1827,7 @@ impl Drop for Slab {
         if id != 0 {
             for c in self.chunks.segments().flatten() {
                 if c.owned() {
-                    global::remove(c, self.hooks().publish);
+                    global::remove(c);
                 }
             }
             global::free_id(id, self.hooks().heap_id);

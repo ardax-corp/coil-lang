@@ -99,6 +99,10 @@ unsafe extern "C" {
     pub(crate) fn release_take(ctx: *const u64, list: u64, key: u64) -> u64;
     #[link_name = "coil_bootstrap_region_chunk"]
     pub(crate) fn region_chunk(ctx: *const u64, cursor: u64, rec: u64) -> u64;
+    #[link_name = "coil_bootstrap_chunk_register"]
+    pub(crate) fn chunk_register(ctx: *const u64, roots: u64, request: u64) -> u64;
+    #[link_name = "coil_bootstrap_slot_owner"]
+    pub(crate) fn slot_owner(ctx: *const u64, roots: u64, addr: u64) -> u64;
     #[link_name = "coil_bootstrap_free_rows"]
     pub(crate) fn free_rows(ctx: *const u64, table: u64, request: u64) -> u64;
     #[link_name = "coil_bootstrap_prepare_scan"]

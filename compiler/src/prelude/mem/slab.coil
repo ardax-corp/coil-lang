@@ -787,6 +787,8 @@ fn heap_id(int ids, int id) -> int {
 
 // A published 64 KiB bucket has two independent atomic entries. The
 // upper bits hold the heap id. An untagged record asks to remove it.
+// The runtime publishes through `chunk_register`, which does the same
+// for each bucket; this entry keeps its place in the strategy ABI.
 #[no_alloc]
 fn publish(int pair, int word) -> int {
     let second = wrapping_add(pair, 8);
@@ -1715,4 +1717,132 @@ fn next_threshold(int bytes, int limits) -> int {
         next = cap;
     }
     return next;
+}
+
+// The published-chunk directory every heap shares. `roots` holds 65536
+// leaf addresses (0 until a chunk in their 4 GiB range publishes); a leaf
+// holds two entries for each 64 KiB bucket: a chunk record's address
+// with its heap id above bit 48. request: [chunk start, word, span],
+// span being the [lo, hi) of every chunk ever published (lo starts at
+// -1). A tagged word publishes the chunk in the one or two buckets it
+// covers, mapping a leaf on first use and widening the span; it returns
+// 0 when a bucket already holds two chunks. An untagged record address
+// removes that record's entries. Leaves are never unmapped: a lookup
+// may hold one while another heap publishes.
+#[no_alloc]
+fn chunk_register(int roots, int request) -> int {
+    let start = load64(request);
+    let word = load64(wrapping_add(request, 8));
+    let span = load64(wrapping_add(request, 16));
+    let end = wrapping_add(start, 65536);
+    let tagged = word >> 48 != 0;
+    let placed = 1;
+    let bucket = (start >> 16) << 16;
+    while bucket < end {
+        let key = bucket >> 16;
+        let hi = key >> 16;
+        if hi < 65536 {
+            let cell = wrapping_add(roots, hi << 3);
+            let leaf = load64(cell);
+            if leaf == 0 && tagged {
+                let fresh = map(1048576);
+                let won = cas64(cell, 0, fresh);
+                if won == 0 {
+                    leaf = fresh;
+                } else {
+                    unmap(fresh, 1048576);
+                    leaf = won;
+                }
+            }
+            if leaf != 0 {
+                let pair = wrapping_add(leaf, (key & 65535) << 4);
+                let second = wrapping_add(pair, 8);
+                if tagged {
+                    if cas64(pair, 0, word) != 0 {
+                        if cas64(second, 0, word) != 0 {
+                            placed = 0;
+                        }
+                    }
+                } else {
+                    let at = pair;
+                    while at <= second {
+                        let old = load64(at);
+                        if (old & 281474976710655) == word {
+                            let _ = cas64(at, old, 0);
+                        }
+                        at = wrapping_add(at, 8);
+                    }
+                }
+            }
+        }
+        bucket = wrapping_add(bucket, 65536);
+    }
+    if tagged {
+        let lo = load64(span);
+        while lo == -1 || lo > start {
+            let seen = cas64(span, lo, start);
+            if seen == lo {
+                lo = start;
+            } else {
+                lo = seen;
+            }
+        }
+        let last = wrapping_add(span, 8);
+        let hi = load64(last);
+        while hi < end {
+            let seen = cas64(last, hi, end);
+            if seen == hi {
+                hi = end;
+            } else {
+                hi = seen;
+            }
+        }
+    }
+    return placed;
+}
+
+// The heap id of the published chunk with a whole object slot at `addr`,
+// or 0. A record may be a gone chunk's that a new table is writing, so
+// its start is checked before its slot shape is trusted. An offset is a
+// multiple of the slot size iff its product with the record's
+// `ceil(2^64 / size)` is at most that value less one, compared unsigned.
+#[no_alloc]
+fn slot_owner(int roots, int addr) -> int {
+    let key = addr >> 16;
+    let hi = key >> 16;
+    if hi < 0 || hi >= 65536 {
+        return 0;
+    }
+    let leaf = load64(wrapping_add(roots, hi << 3));
+    if leaf == 0 {
+        return 0;
+    }
+    let at = wrapping_add(leaf, (key & 65535) << 4);
+    let last = wrapping_add(at, 8);
+    while at <= last {
+        let word = load64(at);
+        if word != 0 {
+            let rec = word & 281474976710655;
+            let base = load64(wrapping_add(rec, LAYOUT_CHUNK_PTR));
+            if addr >= base && addr < wrapping_add(base, 65536) {
+                let off = wrapping_sub(addr, base);
+                let first = load32(wrapping_add(rec, LAYOUT_CHUNK_FIRST));
+                let size = load32(wrapping_add(rec, LAYOUT_CHUNK_SLOT_SIZE));
+                if off >= first && wrapping_add(off, size) <= 65536 {
+                    let magic = load64(wrapping_add(rec, LAYOUT_CHUNK_SLOT_MAGIC));
+                    let product = wrapping_mul(wrapping_sub(off, first), magic);
+                    let limit = wrapping_sub(magic, 1);
+                    if (product ^ limit) < 0 {
+                        if product >= 0 {
+                            return word >> 48;
+                        }
+                    } else if product <= limit {
+                        return word >> 48;
+                    }
+                }
+            }
+        }
+        at = wrapping_add(at, 8);
+    }
+    return 0;
 }
