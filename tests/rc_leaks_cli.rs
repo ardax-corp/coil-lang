@@ -50,6 +50,23 @@ fn a_macro_expansion_frees_its_input_and_output() {
     assert!(!stderr.contains("coil rc-leaks"), "{stderr}");
 }
 
+/// A value stored into a place of its own object is its old value (#2880),
+/// also where the local is not read again (#3534): the store must not move
+/// the object into itself, which made a cycle the counts never freed.
+#[test]
+fn a_value_stored_into_its_own_object_is_freed() {
+    let stderr = run_with_leak_report("own_object", &[(
+        "main.coil",
+        "class Node {\n    pub v: int,\n    pub next: Option<Node>,\n}\n\n\
+         class Holder {\n    pub items: Vec<Holder>,\n    pub n: int,\n}\n\n\
+         fn field() {\n    let a = new Node(1, Option::None);\n    a.next = Option::Some(a);\n}\n\n\
+         fn branch() {\n    let a = new Node(1, Option::None);\n    a.next = if a.v > 0 { Option::Some(a) } else { Option::None };\n}\n\n\
+         fn element() {\n    let h = new Holder(Vec::new(), 1);\n    h.items.push(new Holder(Vec::new(), 2));\n    h.items[0] = h;\n}\n\n\
+         fn main() {\n    field();\n    branch();\n    element();\n}\n",
+    )]);
+    assert!(!stderr.contains("coil rc-leaks"), "{stderr}");
+}
+
 /// A generic Result may carry an object on the error path. Its scalar
 /// success value must survive MIR return without an object count operation.
 #[test]
