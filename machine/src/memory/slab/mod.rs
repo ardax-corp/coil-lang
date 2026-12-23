@@ -230,6 +230,24 @@ unsafe extern "C" fn pages(id: u64, a: u64, b: u64, entry: u64) -> u64 {
     }
 }
 
+/// [`services`] of a table's append, whose segments are kept and reused
+/// ([`records`]).
+fn table_services(stock: Option<SlabFn>) -> [u64; 2] {
+    let [_, stock] = services(stock);
+    [table_pages as *const () as u64, stock]
+}
+
+unsafe extern "C" fn table_pages(id: u64, a: u64, b: u64, entry: u64) -> u64 {
+    if id == u64::from(common::MEM_OS_MAP_ID)
+        && let Some(k) = (0..SEGS).find(|&k| ((SEG0 as u64) << k) * CHUNK_BYTES as u64 == a)
+        && let Some(seg) = records::take(k)
+    {
+        return seg as u64;
+    }
+    // SAFETY: the same request.
+    unsafe { pages(id, a, b, entry) }
+}
+
 impl ChunkTable {
     fn new() -> Self {
         Self {
@@ -250,10 +268,6 @@ impl ChunkTable {
     fn seg_of(i: usize) -> (usize, usize) {
         let k = (usize::BITS - (i / SEG0 + 1).leading_zeros() - 1) as usize;
         (k, i - SEG0 * ((1 << k) - 1))
-    }
-
-    fn seg_layout(k: usize) -> Layout {
-        Layout::array::<Chunk>(SEG0 << k).expect("chunk segment layout")
     }
 
     fn len(&self) -> usize {
@@ -280,7 +294,7 @@ impl ChunkTable {
         // SAFETY: this is the table's only writer. The compiled hook
         // initializes one record and publishes it before any directory
         // entry. The request belongs to this call only.
-        let record = unsafe { add.call(services(self.code.as_ref().and_then(|code| code.strategy().stock)).as_ptr(), std::ptr::from_mut(self) as u64, std::ptr::from_mut(&mut request) as u64) };
+        let record = unsafe { add.call(table_services(self.code.as_ref().and_then(|code| code.strategy().stock)).as_ptr(), std::ptr::from_mut(self) as u64, std::ptr::from_mut(&mut request) as u64) };
         self.dir.leaves.extend(request.leaves.into_iter().filter(|&slot| slot != 0));
         if self.published != 0 {
             // SAFETY: the published table record never moves.
@@ -321,7 +335,7 @@ impl Drop for ChunkTable {
         for (k, seg) in self.segs.iter().enumerate() {
             let seg = seg.load(Ordering::Relaxed);
             if !seg.is_null() {
-                unmap(seg.cast(), Self::seg_layout(k).size());
+                records::give(k, seg.cast());
             }
         }
     }
@@ -398,10 +412,11 @@ const _: () = assert!(MAX_HEAPS == 4096); // mem::slab::heap_id
 /// the pointer stays valid while the slab lives). Many writers: inserts and
 /// removes are compare-and-swaps on the two words. Leaves are never freed.
 ///
-/// A published heap must outlive every reader that may hold one of its
-/// words: [`Slab`]'s drop takes its chunks out of the directory before it
-/// unmaps them, but a lookup already past the directory would read freed
-/// memory. Today only the frozen arena publishes, and it is never dropped.
+/// A heap may go while another thread looks up an object of its own in the
+/// same bucket, and that thread then still reads the gone chunk's record:
+/// records stay mapped ([`records`]), as part of a later heap's table. What
+/// it reads there never matches: the object is live, so no other heap's
+/// chunk holds its address.
 mod global;
 
 /// One process-wide directory bucket: two `(heap id, chunk)` words.
@@ -1775,6 +1790,27 @@ impl Drop for Slab {
 /// does not fit is unmapped.
 mod reuse;
 pub(super) use reuse::SpareMapping;
+
+/// The segments of dropped chunk tables, by segment number, for later
+/// tables. They are never unmapped: a lookup on another thread may be
+/// reading a record ([`global`]). What stays is what the heaps alive at one
+/// time needed at most, 48 bytes per 64 KiB chunk.
+mod records {
+    use super::SEGS;
+    use std::sync::Mutex;
+
+    static SPARE: [Mutex<Vec<usize>>; SEGS] = [const { Mutex::new(Vec::new()) }; SEGS];
+
+    pub(super) fn give(k: usize, seg: *mut u8) {
+        SPARE[k].lock().unwrap_or_else(|e| e.into_inner()).push(seg as usize);
+    }
+
+    /// A segment `k`, if a table left one. A table writes a record before
+    /// it counts it, so the segment needs no clearing.
+    pub(super) fn take(k: usize) -> Option<*mut u8> {
+        SPARE[k].lock().unwrap_or_else(|e| e.into_inner()).pop().map(|seg| seg as *mut u8)
+    }
+}
 
 /// The [`OldSpace::small`] entry of class `key`, if it is a small 8-aligned one.
 #[inline]
