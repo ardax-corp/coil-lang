@@ -702,6 +702,7 @@ impl Heap {
     /// Forget every finalizer type (a runtime reset).
     pub fn clear_finalizer_types(&mut self) {
         self.identity_types.clear();
+        self.counting.cyclic_types.clear();
         self.finalizer_types.clear();
         self.sync_finalizer_words();
         self.sync_class_plain();
