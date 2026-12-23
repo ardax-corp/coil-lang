@@ -1,0 +1,18 @@
+// @flags --define coil_gate_on
+// #3559: a method call on what a `target::` call gives applies to that
+// literal; the gate must not read the chain as part of the function name.
+use target;
+use target as t;
+use target::{os, defined};
+use tests::assert;
+
+test("a method on a target call applies to its value") {
+    assert!(target::os().len() == target::os().len());
+    assert!(target::os().len() > 0);
+    let arch = t::arch().len();
+    assert!(arch > 0);
+    assert!(os().len() > 0);
+    assert!(target::defined("coil_gate_on").show() == "true");
+    assert!(defined("coil_gate_on").show() == "true");
+    assert!(target::pointer_width().show().len() == 2);
+}
