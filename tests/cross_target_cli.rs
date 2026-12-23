@@ -62,6 +62,10 @@ fn isolated(dir: &Path, targets: &Path) -> Command {
 
 /// `coil package app.coil -o OUT ARGS` in `dir`, kits from `targets`.
 fn package(dir: &Path, targets: &Path, out: &Path, args: &[&str]) -> std::process::Output {
+    package_with(dir, targets, out, args, &[])
+}
+
+fn package_with(dir: &Path, targets: &Path, out: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
     let entry = dir.join("app.coil");
     std::fs::write(&entry, HELLO).unwrap();
     let mut cmd = isolated(dir, targets);
@@ -69,7 +73,7 @@ fn package(dir: &Path, targets: &Path, out: &Path, args: &[&str]) -> std::proces
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
-    cmd.arg(&entry).arg("-o").arg(out).args(args);
+    cmd.arg(&entry).arg("-o").arg(out).args(args).envs(env.iter().copied());
     cmd.output().expect("spawn coil package")
 }
 
@@ -147,7 +151,8 @@ fn a_link_without_a_kit_says_where_to_get_one() {
         assert!(stderr.contains(triple) && stderr.contains(&none.display().to_string()), "{extra:?}: {stderr}");
     }
     // A library that holds its runtime needs a kit only for the host's link.
-    let o = package(&dir, &none, &dir.join("libapp.a"), &["--target", triple, "--emit", "lib"]);
+    // The host's `ar` stores any object, where `llvm-ar` is not installed.
+    let o = package_with(&dir, &none, &dir.join("libapp.a"), &["--target", triple, "--emit", "lib"], &[("AR", "ar")]);
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert!(o.status.success() && stderr.contains("install the target's kit"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
