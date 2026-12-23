@@ -65,7 +65,7 @@ pub(crate) fn on_deep_stack<R>(cache: &mut DeepStack, code: &std::sync::Arc<crat
         return f();
     };
     use corosensei::stack::Stack as _;
-    let limit = stack.limit().get() + 64 * 1024;
+    let limit = code_stack_limit(&stack);
     let saved = FIBER_STACK_LIMIT.replace(limit);
     crate::conservative::enter(stack.base().get());
     let out = corosensei::on_stack(&mut stack, f);
@@ -73,6 +73,23 @@ pub(crate) fn on_deep_stack<R>(cache: &mut DeepStack, code: &std::sync::Arc<crat
     FIBER_STACK_LIMIT.set(saved);
     cache.cached = Some(stack);
     out
+}
+
+/// Stack generated code leaves free at the end of a fiber, for the
+/// runtime's frames under its last call: a host call, the overflow panic.
+const CODE_STACK_MARGIN: usize = 64 * 1024;
+
+/// The lowest address generated code running on `stack` may use. On
+/// Windows the kernel raises its own stack overflow once the stack grows
+/// into the last guarantee and guard pages, so those come on top of
+/// [`CODE_STACK_MARGIN`].
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn code_stack_limit(stack: &impl corosensei::stack::Stack) -> usize {
+    #[cfg(windows)]
+    let reserve = crate::os_pages::os::growth_pages();
+    #[cfg(not(windows))]
+    let reserve = 0;
+    stack.limit().get() + CODE_STACK_MARGIN + reserve
 }
 
 /// The lowest address a native call may use on the stack it runs on, when
