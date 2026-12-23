@@ -20,6 +20,33 @@ use reporting::{ErrorCode, ReportConfig, ReportFormat};
 
 use compiler::native_mir::coverage::Probes;
 
+/// Spills are counted in native code, which a wasm build has none of.
+#[cfg(not(target_family = "wasm"))]
+use coil_native::{SpillCount, spills_counted};
+#[cfg(target_family = "wasm")]
+use wasm_spills::{SpillCount, spills_counted};
+
+#[cfg(target_family = "wasm")]
+mod wasm_spills {
+    /// `coil_native::SpillCount`, which wasm builds have no crate for.
+    pub struct SpillCount {
+        pub name: String,
+        pub part: &'static str,
+        pub spills: u32,
+        pub reloads: u32,
+    }
+
+    impl SpillCount {
+        pub fn moves(&self) -> u32 {
+            self.spills + self.reloads
+        }
+    }
+
+    pub fn spills_counted() -> bool {
+        false
+    }
+}
+
 use crate::coverage::{Coverage, CoverageOptions, ProgramLines, project_filter, test_fn_ranges};
 use crate::events::{self, Event};
 use crate::order::{Order, format_seed};
@@ -234,7 +261,7 @@ fn jitted_code(bodies: &[compiler::native_mir::NativeBody], pcs: &std::collectio
 /// `file`, function (with its part, `f pad`), spills, reloads.
 /// `scripts/spill_report.py` sums and compares them.
 #[cfg(not(target_family = "wasm"))]
-fn report_spills(path: &std::ffi::OsStr, file: &str, counts: &[coil_native::SpillCount]) {
+fn report_spills(path: &std::ffi::OsStr, file: &str, counts: &[SpillCount]) {
     use std::io::Write;
     let mut text = String::new();
     for c in counts.iter().filter(|c| c.moves() > 0) {
@@ -448,11 +475,11 @@ fn spill_budgets_apply(options: &TestOptions) -> bool {
         && options.opt_level == OptLevel::Standard
         && options.memory.is_none()
         && options.cell.is_none()
-        && coil_native::spills_counted()
+        && spills_counted()
 }
 
 /// Why `counts` break `budgets` ([`declared_spill_budgets`]), or `None`.
-pub fn spill_budget_failure(budgets: &[(String, u32)], counts: &[coil_native::SpillCount]) -> Option<String> {
+pub fn spill_budget_failure(budgets: &[(String, u32)], counts: &[SpillCount]) -> Option<String> {
     for (name, most) in budgets {
         let Some(count) = counts.iter().find(|c| c.part.is_empty() && &c.name == name) else {
             return Some(format!("`// @spills {name}` names no function compiled to native code"));
@@ -1057,7 +1084,7 @@ thread_local! {
     static COMPILING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// Spill counts of the file this thread compiles, when its
     /// `// @spills` lines ask ([`jitted_code`] fills them).
-    static SPILLS: std::cell::RefCell<Option<Vec<coil_native::SpillCount>>> = const { std::cell::RefCell::new(None) };
+    static SPILLS: std::cell::RefCell<Option<Vec<SpillCount>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Make a panic inside a compile name the file being compiled. A release

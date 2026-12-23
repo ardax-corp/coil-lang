@@ -63,6 +63,13 @@ fn archive_artifacts(path: &str) -> Result<(DissectArtifacts, Vec<NativeBody>), 
     Ok((artifacts, bodies))
 }
 
+/// `--spills` on wasm, which compiles no native code.
+#[cfg(target_family = "wasm")]
+fn spill_table(_bodies: &[NativeBody], _pat: Option<&str>) -> String {
+    ";; spills are counted on x86-64 System V hosts only\n".to_string()
+}
+
+#[cfg(not(target_family = "wasm"))]
 /// `--spills`: compile `bodies` to native code and list each function
 /// whose code spills, the most moves first (`coil_native::SpillCount`).
 fn spill_table(bodies: &[NativeBody], pat: Option<&str>) -> String {
