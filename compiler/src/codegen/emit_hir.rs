@@ -780,6 +780,141 @@ impl Compiler {
         }
     }
 
+    /// The region clone of function `hir`, the body just lowered, when it
+    /// gets one (`docs/internals/auto-regions.md`): a plain function of a
+    /// module that opens a region, whose result is fresh and which never
+    /// parks, yields or runs code it cannot see, with an object a region
+    /// may make. Its table key and its body with those objects flagged.
+    fn hir_region_clone(&mut self, module: &crate::hir::HirModule, hir: &HirBody) -> Option<(String, HirBody, super::BodyState, bool)> {
+        use common::EffectFlags as F;
+        if self.compiling_mono_clone || !self.opt_options.escape_analysis || self.debugger_attached {
+            return None;
+        }
+        let key = self.current_function_table_key.clone()?;
+        let ns = self.namespace.clone();
+        let opens = match &self.region_module {
+            Some((seq, at, opens)) if *seq == self.program_seq && *at == ns => *opens,
+            _ => {
+                let opens = module.bodies.iter().any(crate::hir::effects::ProgramEffects::has_region);
+                self.region_module = Some((self.program_seq, ns, opens));
+                opens
+            }
+        };
+        // With no written region, only a heavy clone is worth its code: one
+        // a region opened by itself pays for ([`Self::auto_regions`]).
+        if !opens && !self.auto_regions() {
+            return None;
+        }
+        let s = self.program_effects.summary_named(&key)?;
+        let parks = F::YIELD | F::THREAD | F::ATTACH_PARK | F::SUSPEND | F::UNKNOWN | F::FFI;
+        if s.shared_ret || s.flags.bits() & parks != 0 {
+            return None;
+        }
+        let module_path = self.checker.current_module_name().to_string();
+        let body = self.program_effects.region_clone(&self.checker, &module_path, module, hir)?;
+        let state = self.current_body_frame();
+        Some((key, body, state, opens))
+    }
+
+    /// Whether region clone `body` of `key`, planned as `emit`, makes many
+    /// objects a call: it calls itself or another heavy clone for its
+    /// result, or makes its objects in a loop. Only a heavy clone is worth
+    /// a region the compiler opens by itself.
+    fn heavy_clone(&self, key: &str, body: &HirBody, emit: &HirEmit) -> bool {
+        use crate::hir::HirFlags;
+        let mut looped = HashSet::new();
+        for e in &body.exprs {
+            if let HirKind::Loop { body: inner } | HirKind::ForIn { body: inner, .. } = e.kind {
+                body.visit_ids(inner, &mut |i| {
+                    looped.insert(i);
+                });
+            }
+        }
+        body.exprs.iter().enumerate().any(|(i, e)| {
+            e.flags.contains(HirFlags::REGION)
+                && match e.kind {
+                    HirKind::Call { .. } => emit.plan.calls.get(&(i as u32)).is_some_and(|c| c.key == key || self.region_heavy.contains(&c.key)),
+                    HirKind::Make { .. } => looped.contains(&crate::hir::HirId(i as u32)),
+                    _ => false,
+                }
+        })
+    }
+
+    /// Whether the compiler opens regions by itself (step 4 of
+    /// `docs/internals/auto-regions.md`): escape analysis on, no debugger,
+    /// a counting program, and the region hook compiled.
+    pub(super) fn auto_regions(&self) -> bool {
+        self.opt_options.escape_analysis
+            && !self.debugger_attached
+            && crate::mir::native_memory() == common::MemoryStrategy::Counting
+            && self.functions.contains_key(crate::macros::MEM_REGION_ALLOC)
+    }
+
+    /// Emit the region clone [`Self::hir_region_clone`] made of the function
+    /// just recorded, as `<key>$region`, under the function's own state:
+    /// its own calls of itself, and of other functions with a clone, whose
+    /// results it may make go to those clones. Only a call a region's
+    /// escape facts flagged reaches it.
+    fn flush_region_clone(&mut self) {
+        let Some((key, body, state, opens)) = self.region_pending.take() else { return };
+        // Only once the function's own MIR is attached.
+        if self.hir_mir.is_some() {
+            return;
+        }
+        let Some(&base) = self.fn_entry_labels.get(&key) else { return };
+        let outer = self.swap_body_state(state);
+        self.emit_region_clone(&key, base, &body, opens);
+        self.swap_body_state(outer);
+    }
+
+    /// Put `state` in place of the function state now, which is returned.
+    fn swap_body_state(&mut self, state: super::BodyState) -> super::BodyState {
+        super::BodyState {
+            qualified: std::mem::replace(&mut self.current_function_qualified, state.qualified),
+            table_key: std::mem::replace(&mut self.current_function_table_key, state.table_key),
+            result_mode: std::mem::replace(&mut self.compiling_result_mode, state.result_mode),
+            result_ok_is_result: std::mem::replace(&mut self.compiling_result_ok_is_result, state.result_ok_is_result),
+            two_word: std::mem::replace(&mut self.compiling_two_word_enum, state.two_word),
+        }
+    }
+
+    /// [`Self::flush_region_clone`] of `key`, whose entry is `base`.
+    fn emit_region_clone(&mut self, key: &str, base: crate::bodies::Label, body: &HirBody, opens: bool) {
+        let mut frame = self.hir_function_frame(body, frame::FrameDicts::default());
+        if let Some(kinds) = frame.kinds.take() {
+            frame.kinds = Some(self.kinds_frame(key, body, kinds));
+        }
+        let outer = self.hir_body_frame.replace(frame);
+        let mut emit = match self.hir_fresh_room(|| self.plan_hir_body(body)) {
+            Ok(emit) if emit.plan.par_loops.is_empty() => emit,
+            _ => {
+                self.hir_body_frame = outer;
+                return;
+            }
+        };
+        // With no written region in its module, only a heavy clone is
+        // made: a region the compiler opens pays for no other.
+        if self.heavy_clone(key, body, &emit) {
+            self.region_heavy.insert(key.to_string());
+        } else if !opens {
+            self.hir_body_frame = outer;
+            return;
+        }
+        let name = format!("{key}$region");
+        let (_, label) = self.bind_function_entry(name.clone());
+        self.region_clone_labels.insert(base, label);
+        if let Some(&arity) = self.fn_arities.get(key) {
+            self.fn_arities.insert(name.clone(), arity);
+        }
+        emit.plan.cold_ok = self.opt_options.branch_optimization && !self.debugger_attached;
+        self.bodies.advance();
+        self.hir_mir = self.hir_lower_mir(body, &mut emit, None);
+        self.hir_body_frame = outer;
+        assert!(self.hir_mir.is_some(), "internal error: region clone `{name}` without direct MIR");
+        self.bodies.record(name, Some(label));
+        self.attach_hir_mir();
+    }
+
     /// Emit the queued partial-inlining helpers, each a function of its own
     /// lowered to direct MIR. A helper's own calls of other helpers queue
     /// those too.
@@ -1810,8 +1945,13 @@ impl Compiler {
                     self.hir_mir_why = Some("converted or shared generic entry".into());
                     None
                 };
+                let clone = !shared && self.hir_mir.is_some() && emit.par_tail.is_empty();
                 if !emit.par_tail.is_empty() {
                     self.hir_par_tail = Some(Box::new(HirParTail { hir: hir.clone(), emit }));
+                }
+                self.region_pending = None;
+                if clone {
+                    self.region_pending = self.hir_region_clone(&module, hir);
                 }
                 crate::opt::note_hir_lowered();
                 true
@@ -1898,6 +2038,21 @@ impl Compiler {
     /// Hand the MIR of the body just lowered to its function record.
     pub(super) fn attach_hir_mir(&mut self) {
         if let Some(mut func) = self.hir_mir.take() {
+            // A call whose result the region it runs in may make goes to
+            // its callee's region clone, where there is one.
+            let calls = std::mem::take(&mut func.region_calls);
+            if !calls.is_empty() {
+                for b in &mut func.blocks {
+                    for inst in &mut b.insts {
+                        if let crate::mir::MirInst::Call { dest, target, .. } = inst
+                            && calls.contains(dest)
+                            && let Some(&clone) = self.region_clone_labels.get(target)
+                        {
+                            *target = clone;
+                        }
+                    }
+                }
+            }
             func.shrink_to_fit();
             self.bodies.set_last_mir(func);
         }
@@ -2501,7 +2656,14 @@ impl Compiler {
         // A stream closes at the end of its local's scope at every level.
         let streams = if frees { None } else { crate::hir::effects::ProgramEffects::keep_streams(body.as_ref().unwrap_or(hir)) };
         let regions = crate::hir::effects::ProgramEffects::has_region(body.as_ref().unwrap_or(hir));
-        if body.is_none() && !frees && streams.is_none() && !regions {
+        // A call of a heavy region clone: maybe a region opens around it.
+        let auto = quiet
+            && !regions
+            && !self.compiling_mono_clone
+            && !self.region_heavy.is_empty()
+            && self.auto_regions()
+            && base.plan.calls.values().chain(resolved.iter().flat_map(|r| r.plan.calls.values())).any(|c| self.region_heavy.contains(&c.key));
+        if body.is_none() && !frees && streams.is_none() && !regions && !auto {
             return Ok(None);
         }
         let fail = |reason, freed: bool| HirRewriteFail { reason, inlined: !spliced.is_empty(), freed };
@@ -2517,6 +2679,27 @@ impl Compiler {
                 Some(calls.and_then(|mut emit| self.plan_hir_local_layouts(at, &mut emit).map(|()| emit)).map_err(|why| fail(why, false))?)
             }
         };
+        // Regions the compiler opens by itself, before the frees: a free
+        // splits a call from the statement its result dies in.
+        let mut regions = regions;
+        if auto {
+            let module_path = self.checker.current_module_name().to_string();
+            let at = body.as_ref().unwrap_or(hir);
+            let calls = &before.as_ref().unwrap_or(base).plan.calls;
+            let heavy = |id: crate::hir::HirId| calls.get(&id.0).is_some_and(|c| self.region_heavy.contains(&c.key));
+            if let Some(opened) = self.program_effects.region_infer(&self.checker, &module_path, module, at, &heavy) {
+                let planned = self.hir_fresh_room(|| {
+                    let mut emit = self.hir_body_ret(&opened).and_then(|ret| self.hir_resolve(&opened, ret))?;
+                    self.plan_hir_local_layouts(&opened, &mut emit).map(|()| emit)
+                });
+                if let Ok(emit) = planned {
+                    body = Some(opened);
+                    before = Some(emit);
+                    regions = true;
+                    self.auto_region_used.set(true);
+                }
+            }
+        }
         // Objects the escape facts prove dead are freed at the end of
         // their scope or after the call they were passed to
         // (`feature/escape-memory` step 2). Other modules splice the body
@@ -12481,6 +12664,7 @@ impl Compiler {
     /// moved out of the body just recorded: each chunk worker, then the
     /// fork-join function over it, each its own function record.
     pub(super) fn flush_hir_par_tail(&mut self) {
+        self.flush_region_clone();
         self.flush_hir_lambdas();
         self.flush_outlined();
         let Some(tail) = self.hir_par_tail.take() else { return };

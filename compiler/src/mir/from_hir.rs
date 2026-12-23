@@ -3858,9 +3858,13 @@ impl Lower<'_> {
             // its own) is the region's.
             let e = self.hir.expr(id);
             let region = matches!(e.kind, HirKind::Make { .. }) && e.flags.contains(crate::hir::HirFlags::REGION);
+            // A call whose result the region may make: its own `Call`.
+            let call = matches!(e.kind, HirKind::Call { .. }) && e.flags.contains(crate::hir::HirFlags::REGION);
             let outer = std::mem::replace(&mut self.b.region, region);
+            let outer_call = std::mem::replace(&mut self.b.region_call, call);
             let out = self.in_scope(id, |l| l.value_level(id));
             self.b.region = outer;
+            self.b.region_call = outer_call;
             out
         })
     }

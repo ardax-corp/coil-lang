@@ -124,6 +124,13 @@ pub struct HeapCounts {
     pub live_count: usize,
     #[cfg(target_pointer_width = "32")]
     live_high: u32,
+    /// The cursors the open region bumps: the slab's region cursors, which
+    /// never move ([`super::Slab::region_bumps`]).
+    pub region_bumps: u64,
+    /// Non-zero once the open region's end has work for each of its
+    /// objects (`memory_layout::COUNTS_REGION_DIRTY`). The runtime in
+    /// Coil reads it; this runtime's region end walks its objects anyway.
+    pub region_dirty: u64,
 }
 
 /// `$body` with `$r` bound to `$obj`'s handle, whatever its kind.
@@ -420,6 +427,7 @@ impl Default for Heap {
             adopted_chunks: 0,
         };
         inline::make_inline_classes(&mut heap.slab);
+        heap.counts.region_bumps = heap.slab.region_bumps.as_ptr() as u64;
         heap
     }
 }
@@ -2906,6 +2914,12 @@ impl Default for ObjInstance {
 }
 
 impl ObjInstance {
+    /// Whether the fields are inline in the slot (no spill).
+    #[inline]
+    pub(crate) fn is_inline(&self) -> bool {
+        self.storage.is_inline()
+    }
+
     /// `nfields` dense slots, zeroed. Counts ≤ [`INSTANCE_INLINE_FIELDS`]
     /// stay in the header; larger spill.
     #[must_use]
@@ -5752,6 +5766,8 @@ fn rt_layout_value(which: i64) -> i64 {
         l::COUNTS_BYTES => size_of::<HeapCounts>(),
         l::CTX_STATICS_LEN => std::mem::offset_of!(n::NativeCtx, statics_len),
         l::MUTEX_CELLS => MUTEX_CELLS_OFFSET as usize,
+        l::COUNTS_REGION_BUMPS => std::mem::offset_of!(HeapCounts, region_bumps),
+        l::COUNTS_REGION_DIRTY => std::mem::offset_of!(HeapCounts, region_dirty),
         _ => return -1,
     };
     x as i64

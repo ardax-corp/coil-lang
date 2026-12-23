@@ -1,0 +1,190 @@
+// @skip memory-arena about regions of a Counting program; in an Arena program a region is a plain block
+// @skip memory-gc about regions of a Counting program
+// Region clones (docs/internals/auto-regions.md): a call in a
+// `#[memory(Arena)] region { }` whose fresh result the region keeps calls
+// the callee's region clone, which makes in the region what reaches only
+// its result. What leaves the region, or what the callee lets escape,
+// stays the heap's.
+use tests::assert;
+use gc::heap_bytes;
+
+enum Tree {
+    Leaf,
+    Node(Tree, Tree),
+}
+
+fn build(int depth) -> Tree {
+    if depth == 0 {
+        return Tree::Leaf();
+    }
+    return Tree::Node(build(depth - 1), build(depth - 1));
+}
+
+fn count(Tree t) -> int {
+    return match t {
+        Tree::Leaf => 1,
+        Tree::Node(l, r) => 1 + count(l) + count(r),
+    };
+}
+
+class Node {
+    pub v: int,
+    pub next: Option<Node>,
+}
+
+class Holder {
+    pub kept: Option<Node>,
+}
+
+// Its result is fresh, but the node it stores into `h` escapes.
+fn make(Holder h, int v) -> Node {
+    h.kept = Option::Some(new Node(v * 10, Option::None));
+    return new Node(v, Option::None);
+}
+
+fn chain(int n) -> Option<Node> {
+    let list: Option<Node> = Option::None;
+    for k in 0..n {
+        list = Option::Some(new Node(k, list));
+    }
+    return list;
+}
+
+fn total(Option<Node> n) -> int {
+    let s = 0;
+    let cur = n;
+    while let Option::Some(x) = cur {
+        s = s + x.v;
+        cur = x.next;
+    }
+    return s;
+}
+
+fn churn() -> int {
+    let t = 0;
+    for _ in 0..20 {
+        #[memory(Arena)]
+        region {
+            t = t + count(build(8)) + total(chain(300));
+        }
+    }
+    return t;
+}
+
+test("a tree a region keeps is built in it, recursively") {
+    let t = 0;
+    for d in 0..10 {
+        #[memory(Arena)]
+        region {
+            t = t + count(build(d));
+        }
+    }
+    assert!(t == 2036);
+}
+
+test("a result that leaves the region is the heap's") {
+    let out: Option<Node> = Option::None;
+    #[memory(Arena)]
+    region {
+        out = chain(100);
+    }
+    assert!(churn() == 20 * (511 + 44850));
+    assert!(total(out) == 4950);
+}
+
+test("what a callee lets escape is the heap's") {
+    let h = new Holder(Option::None);
+    let t = 0;
+    #[memory(Arena)]
+    region {
+        let n = make(h, 4);
+        t = n.v;
+    }
+    assert!(churn() == 20 * (511 + 44850));
+    assert!(t == 4);
+    assert!(total(h.kept) == 40);
+}
+
+test("a result pushed into an outer vector is the heap's") {
+    let keep: Vec<Option<Node>> = [];
+    for k in 0..5 {
+        #[memory(Arena)]
+        region {
+            let c = chain(k + 1);
+            keep.push(c);
+        }
+    }
+    assert!(churn() == 20 * (511 + 44850));
+    let t = 0;
+    for c in keep {
+        t = t + total(c);
+    }
+    assert!(t == 0 + 1 + 3 + 6 + 10);
+}
+
+test("regions in a loop give their chunks back") {
+    let _ = churn();
+    let before = heap_bytes();
+    for _ in 0..20 {
+        let _ = churn();
+    }
+    assert!(heap_bytes() < before + 1048576);
+}
+
+enum Named {
+    End,
+    Link(string, Named),
+}
+
+// Each node holds a string of the heap's: the region's end gives them back.
+fn names(int n, string s) -> Named {
+    if n == 0 {
+        return Named::End();
+    }
+    return Named::Link(s + "!", names(n - 1, s));
+}
+
+fn length(Named n) -> int {
+    return match n {
+        Named::End => 0,
+        Named::Link(s, rest) => s.len() + length(rest),
+    };
+}
+
+fn named_churn() -> int {
+    let t = 0;
+    for _ in 0..50 {
+        #[memory(Arena)]
+        region {
+            t = t + length(names(200, "abc"));
+        }
+    }
+    return t;
+}
+
+test("what a region's enums hold of the heap's goes at its end") {
+    assert!(named_churn() == 50 * 200 * 4);
+    let before = heap_bytes();
+    for _ in 0..10 {
+        let _ = named_churn();
+    }
+    assert!(heap_bytes() < before + 1048576);
+}
+
+test("an inner region with no heap objects ends inside one with some") {
+    let t = 0;
+    for _ in 0..20 {
+        #[memory(Arena)]
+        region {
+            let outer = names(50, "xy");
+            for _ in 0..5 {
+                #[memory(Arena)]
+                region {
+                    t = t + count(build(6));
+                }
+            }
+            t = t + length(outer);
+        }
+    }
+    assert!(t == 20 * (5 * 127 + 150));
+}

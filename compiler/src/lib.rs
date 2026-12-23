@@ -29,6 +29,7 @@ pub use mir::{BoxKind, BoxSite, start_box_capture, take_box_capture};
 /// MIR for a native backend (`coil-native`): the capture and the types it reads.
 pub mod native_mir {
     pub use crate::bodies::Label;
+    pub use crate::mir::alloc_census;
     pub use crate::mir::archive;
     pub use crate::mir::coverage;
     pub use crate::mir::{

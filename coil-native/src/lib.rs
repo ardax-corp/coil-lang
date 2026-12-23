@@ -1405,7 +1405,7 @@ fn rt_builtin(symbol: &str) -> bool {
 const COIL_RT_CLASSES: usize = 2304;
 const COIL_RT_MAX_CLASSES: usize = 64;
 /// The bytes of the runtime's state past its size classes (`RT_GEN` on).
-const COIL_RT_TAIL: usize = 928;
+const COIL_RT_TAIL: usize = 960;
 /// Where the runtime's state keeps `coil_rt::task_main`'s address
 /// (`RT_TASK_MAIN`).
 const COIL_RT_TASK_MAIN: i32 = 2632;
@@ -12912,8 +12912,62 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        if region {
+            self.region_dirty_marks(f, kind, words, extra);
+        }
         self.b.ins().jump(join, &[at.into()]);
         self.b.switch_to_block(slow);
+    }
+
+    /// For a region's new object: mark the region's end as having work for
+    /// each object (`COUNTS_REGION_DIRTY`) unless the object is an enum
+    /// whose words each are a number or an immortal object (another of a
+    /// region's, a unit variant). An enum is not changed in place after it
+    /// is built, so what it holds then is what the end finds; anything else
+    /// may be.
+    fn region_dirty_marks(&mut self, f: &MirFunc, kind: MirAllocKind, words: &[ValueId], extra: u64) {
+        let t = MemFlagsData::trusted();
+        let mem = MemFlagsData::trusted();
+        let cx = self.cx();
+        let counts = self.b.ins().load(types::I64, t, cx, machine::native::NATIVE_CTX_ALLOC_COUNTS);
+        let at = machine::layout_value(common::memory_layout::COUNTS_REGION_DIRTY) as i32;
+        let mut checks = Vec::new();
+        let mut dirty = !matches!(kind, MirAllocKind::Enum { .. });
+        if !dirty {
+            let kinds = (extra >> 32) as u32;
+            for (k, &v) in words.iter().enumerate() {
+                let word_kind = if k < 16 { ((kinds >> (2 * k)) & 3) as u8 } else { common::WORD_UNKNOWN };
+                let vt = ty_of(f, v);
+                if matches!(word_kind, common::WORD_SCALAR | common::WORD_BYTE) || matches!(vt, MirTy::F64 | MirTy::Bool) {
+                    continue;
+                }
+                if !counted_inline(vt) {
+                    dirty = true;
+                    break;
+                }
+                checks.push(v);
+            }
+        }
+        if dirty {
+            let one = self.b.ins().iconst(types::I64, 1);
+            self.b.ins().store(mem, one, counts, at);
+            return;
+        }
+        for v in checks {
+            let x = self.get(f, v);
+            let x = self.coerce(x, types::I64);
+            let (object, done) = self.maybe_object(x);
+            self.b.switch_to_block(object);
+            let o = self.b.ins().band_imm_u(x, !1i64);
+            let c = self.b.ins().uload32(t, o, machine::HEADER_COUNT_OFFSET);
+            let mortal = self.b.ins().icmp_imm_s(IntCC::NotEqual, c, i64::from(machine::COUNT_IMMORTAL));
+            let mortal = self.b.ins().uextend(types::I64, mortal);
+            let was = self.b.ins().load(types::I64, mem, counts, at);
+            let now = self.b.ins().bor(was, mortal);
+            self.b.ins().store(mem, now, counts, at);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+        }
     }
 
     /// Before a return: use every `gc::root` handle, so each one stays
@@ -17230,6 +17284,22 @@ mod tests {
     use super::*;
     use compiler::native_mir::{MirBlock, Terminator};
     use machine::native::{NATIVE_STACK_BUDGET, NativeCtx};
+
+    /// The runtime's state block that `coil_rt_state` reserves is as long
+    /// as the runtime written in Coil says its state is (`RT_BYTES`), and
+    /// the offsets named here are its own.
+    #[test]
+    fn the_state_block_is_as_long_as_the_runtimes_state() {
+        let src = include_str!("../../compiler/src/prelude/rt.coil");
+        let constant = |name: &str| -> usize {
+            let line = src.lines().find(|l| l.starts_with(&format!("const {name} = "))).unwrap_or_else(|| panic!("no {name}"));
+            line.trim_end_matches(';').rsplit(' ').next().unwrap().parse().unwrap()
+        };
+        assert_eq!(constant("RT_BYTES"), COIL_RT_CLASSES + 4 * COIL_RT_MAX_CLASSES + COIL_RT_TAIL);
+        assert_eq!(constant("RT_CLASSES"), COIL_RT_CLASSES);
+        assert_eq!(constant("RT_NUMBER"), COIL_RT_NUMBER as usize);
+        assert_eq!(constant("RT_TASK_MAIN"), COIL_RT_TASK_MAIN as usize);
+    }
 
     /// Values live across a call that clobbers the caller-saved registers
     /// spill, and the count finds them, but not a load or store of the

@@ -560,6 +560,20 @@ impl ProgramEffects {
         region::mark(module, body, &lookup)
     }
 
+    /// `body` with regions opened where a heavy clone's result dies
+    /// ([`region::infer`]), or `None` when none is.
+    pub fn region_infer(&self, checker: &Checker, module_path: &str, module: &HirModule, body: &HirBody, heavy: &dyn Fn(HirId) -> bool) -> Option<HirBody> {
+        let lookup = |callee: &Callee, args: &[HirId]| self.call_summary(checker, module_path, body, callee, args);
+        region::infer(module, body, &lookup, heavy)
+    }
+
+    /// Function `body` as its region clone runs it ([`region::mark_clone`]),
+    /// or `None` when a clone does not suit it.
+    pub fn region_clone(&self, checker: &Checker, module_path: &str, module: &HirModule, body: &HirBody) -> Option<HirBody> {
+        let lookup = |callee: &Callee, args: &[HirId]| self.call_summary(checker, module_path, body, callee, args);
+        region::mark_clone(module, body, &lookup)
+    }
+
     /// Whether `body` opens an arena region.
     pub fn has_region(body: &HirBody) -> bool {
         body.exprs.iter().any(|e| matches!(e.kind, HirKind::Builtin { op: Builtin::RegionEnter, .. }))

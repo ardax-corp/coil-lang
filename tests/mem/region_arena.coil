@@ -111,3 +111,62 @@ test("a region in a loop gives its chunks back") {
     }
     assert!(heap_bytes() < before + 1048576);
 }
+
+class Wide {
+    pub a: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: Option<Wide>,
+}
+
+fn wide_sum(Option<Wide> w) -> int {
+    let s = 0;
+    let cur = w;
+    while let Option::Some(x) = cur {
+        s = s + x.a + x.b + x.c + x.d;
+        cur = x.e;
+    }
+    return s;
+}
+
+test("a chunk one region gave back serves another size in the next") {
+    let _ = churn();
+    let t = 0;
+    #[memory(Arena)]
+    region {
+        let list: Option<Wide> = Option::None;
+        for k in 0..3000 {
+            list = Option::Some(new Wide(k, 1, 2, 3, list));
+        }
+        t = wide_sum(list);
+    }
+    assert!(t == 4498500 + 18000);
+    // What the first region's objects left in the chunk is no object now.
+    let before = heap_bytes();
+    assert!(churn() == 1999000);
+    assert!(heap_bytes() < before + 1048576);
+}
+
+test("an inner region leaves the outer one's chunk as it was") {
+    let t = 0;
+    #[memory(Arena)]
+    region {
+        let outer: Option<Node> = Option::None;
+        for k in 0..500 {
+            outer = Option::Some(new Node(k, outer));
+            if k % 100 == 0 {
+                #[memory(Arena)]
+                region {
+                    let inner: Option<Node> = Option::None;
+                    for j in 0..300 {
+                        inner = Option::Some(new Node(j, inner));
+                    }
+                    t = t + sum(inner);
+                }
+            }
+        }
+        t = t + sum(outer);
+    }
+    assert!(t == 5 * 44850 + 124750);
+}

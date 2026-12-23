@@ -766,6 +766,22 @@ pub struct Compiler {
     /// those emitted.
     outlined: std::cell::RefCell<HashMap<String, compiler::emit_hir::Outlined>>,
     outlined_queue: Vec<String>,
+    /// The region clone of the function just lowered, to emit once it is
+    /// recorded: its table key and its body with the region's objects
+    /// flagged (`docs/internals/auto-regions.md`).
+    region_pending: Option<(String, crate::hir::HirBody, BodyState, bool)>,
+    /// Each function's entry with a region clone, to the clone's: where a
+    /// call whose result a region may make goes.
+    region_clone_labels: HashMap<IlLabel, IlLabel>,
+    /// Functions whose region clone is heavy ([`Self::heavy_clone`]): a
+    /// call of one may get a region of its own.
+    region_heavy: HashSet<String>,
+    /// Whether the compiler opened a region by itself: the region hook is
+    /// then a root.
+    pub(crate) auto_region_used: std::cell::Cell<bool>,
+    /// Whether the module compiling now opens a region, by program and
+    /// namespace: only then are clones made.
+    region_module: Option<(usize, String, bool)>,
     outlined_emitted: HashSet<String>,
     /// Helpers already planned as functions of their own.
     outlined_planned: HashSet<String>,
@@ -991,6 +1007,11 @@ impl Default for Compiler {
             hot_fns: HashSet::new(),
             outlined: Default::default(),
             outlined_queue: Vec::new(),
+            region_pending: None,
+            region_clone_labels: HashMap::new(),
+            region_heavy: HashSet::new(),
+            auto_region_used: std::cell::Cell::new(false),
+            region_module: None,
             outlined_emitted: HashSet::new(),
             outlined_planned: HashSet::new(),
             hir_portable: HashMap::new(),
