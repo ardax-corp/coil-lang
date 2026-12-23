@@ -20,7 +20,9 @@ run="python3 scripts/test_corpora.py --bin harness-bin"
 cell() {
   set -e
   case "$variant" in
-    default) $run -- --engine native $FLAGS ;;
+    # Each function's register spills and reloads go to target/spills.tsv
+    # (`scripts/spill_report.py` compares them with main's, advisory).
+    default) mkdir -p target && rm -f target/spills.tsv && COIL_NATIVE_SPILLS="$PWD/target/spills.tsv" $run -- --engine native $FLAGS ;;
     # Optimizations hide codegen bugs (LICM materializes invariants,
     # inlining drops CALL targets); run the unoptimized pipeline too.
     O0) $run -- --engine native -O 0 $FLAGS ;;

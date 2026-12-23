@@ -41,6 +41,13 @@ Inside a corpus:
 - a `// @memory <strategy>` header line runs the file under that memory
   strategy (`// @memory arena`, a name `--memory` takes) unless the run
   names one itself;
+- a `// @spills <fn> <most>` header line fails the file when the native code
+  of body `<fn>` has more than `<most>` register spills and reloads together
+  (`coil dissect --spills` lists them). It is for a loop whose point is to
+  keep its values in registers; give the most it may take, not today's
+  count. Checked on x86-64 System V hosts, `--engine native` at the default
+  level and strategy, and outside any `--cell`
+  ([test-runner](../docs/internals/test-runner.md#register-spills));
 - a `// @xfail <cell> #<issue> <why>` header line lists the file as a known
   failure of one CI configuration (`coil test --cell <cell>`, such as
   `clone-budget-0`): there it must fail, and it fails the cell once it
@@ -50,7 +57,7 @@ Inside a corpus:
   configuration altogether (a crash or hang there, or, for `auto-par`,
   output that depends on time or scheduling).
 
-Header directives (`@output`, `@expected`, `@flags`, `@memory`, `@needs`, `@xfail`, `@skip`) sit in the file's leading
+Header directives (`@output`, `@expected`, `@flags`, `@memory`, `@needs`, `@spills`, `@xfail`, `@skip`) sit in the file's leading
 comment lines; their names are case-insensitive and the colon after the name
 is optional (`// @Output: 3`). A header still using the old `// Output:`
 spelling fails, so it cannot silently stop being checked.

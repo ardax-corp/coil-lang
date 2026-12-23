@@ -25,6 +25,7 @@ coil-dissect --root ../coil-stdlib/src examples/fib.coil --fn fib
 | `--mir` | Print the MIR the engines run (the default) |
 | `--effects` | Also print each function's effects with the first reason for each (`step: uses {write, suspend}: calls `write_all` (write, suspend)`, `apply: pure apart from its parameters: calls parameter `f``) and the parameters it mutates (`Point::bump: uses {mutate}: writes field `x` of a shared object (mutate); mutates self`, the summary a call with a `readonly` argument is checked against), then, when auto-par is on, each counted loop or fork site left sequential only because a callee is impure (`;; loop over `i` in `main` not parallelized: `step` reads static `SCALE` (read)`). See [auto-par.md](auto-par.md) |
 | `--boxes` | Also print every place lowering boxes a value: the function, what was boxed (`pair`, `variant`, `niche`, `host result`), its type and the lowering line that asked for it (`stored: pair `Option<int>` (from_hir.rs:5779)`). See [layout.md](layout.md) |
+| `--spills` | Also compile to native code and print each function's register spills and reloads, the most first (x86-64 System V hosts; see [test-runner.md](test-runner.md#register-spills)). Works on a `.ccoil` archive too |
 | `-O LEVEL` | Optimization level, as for `coil compile` (`--opt-stats` / `--opt-stats-json` print HIR counters and compile-time work) |
 | `--ast` | Also pretty-print the entry-file AST (as `coil fmt` writes it) |
 | `--root DIR` | Extra `use`/`mod` search directory (repeatable; default `src`) |

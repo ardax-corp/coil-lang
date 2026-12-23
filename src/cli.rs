@@ -348,6 +348,9 @@ enum RawCommand {
         /// Also print each function's effects and why auto-par left loops sequential
         #[arg(long)]
         effects: bool,
+        /// Also print each function's register spills and reloads in native code
+        #[arg(long)]
+        spills: bool,
         /// Print each body's MIR (the default)
         #[arg(long)]
         mir: bool,
@@ -870,6 +873,7 @@ impl RawCli {
                 fn_pat,
                 hir: _,
                 effects: _,
+                spills: _,
                 mir: _,
                 tests: _,
                 ast,
