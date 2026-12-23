@@ -1,19 +1,36 @@
 // Private x64 Windows pages. A mapping is one reservation committed
 // whole; committed pages read as zeros. The host passes its page mask to
-// release. Page size and protection stay with the host: both need a
-// writable out-parameter, which these entries do not have. Commit and
-// reserve together are 12288.
+// release and protect, and a scratch buffer for the calls that write an
+// out-parameter (GetSystemInfo's 48 bytes, VirtualProtect's old access).
+// Commit and reserve together are 12288.
+
+use mem::raw::load32;
+use prelude::num::wrapping_add;
 
 const MEM_COMMIT = 4096;
 const MEM_RESERVE = 8192;
 const MEM_DECOMMIT = 16384;
 const MEM_RELEASE = 32768;
+const PAGE_NOACCESS = 1;
+const PAGE_READONLY = 2;
 const PAGE_READWRITE = 4;
 
 extern "c" {
     fn VirtualAlloc(int addr, int len, int kind, int protect) -> int;
     fn VirtualFree(int addr, int len, int kind) -> int;
     fn memset(int addr, int value, int len) -> int;
+    fn GetSystemInfo(int info);
+    fn VirtualProtect(int addr, int len, int protect, int old) -> int;
+}
+
+// SYSTEM_INFO's dwPageSize is the u32 at offset 4.
+fn system_page_size(int info) -> int {
+    GetSystemInfo(info);
+    let size = load32(wrapping_add(info, 4));
+    if size == 0 {
+        return 4096;
+    }
+    return size;
 }
 
 fn system_map(int len) -> int {
@@ -46,4 +63,21 @@ fn system_release(int addr, int len, int mask) -> int {
         }
     }
     return memset(addr, 0, len);
+}
+
+// Access 0 none, 1 read, 2 read and write, on whole pages.
+fn system_protect(int addr, int len, int access, int mask, int old) -> int {
+    if addr == 0 || (addr & mask) != 0 || len <= 0 || access < 0 || access > 2 {
+        return 0;
+    }
+    let protect = PAGE_NOACCESS;
+    if access == 1 {
+        protect = PAGE_READONLY;
+    } else if access == 2 {
+        protect = PAGE_READWRITE;
+    }
+    if VirtualProtect(addr, len, protect, old) != 0 {
+        return 1;
+    }
+    return 0;
 }

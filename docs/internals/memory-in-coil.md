@@ -171,9 +171,12 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      are Coil too (`pages_windows64.coil`, #3382): one reservation
      committed whole, released by decommitting and committing again, with
      a range that is not whole pages zeroed in place so its neighbours
-     keep their bytes. Page size and protection stay in Rust (both need an
-     out-parameter), as do stacks and backing classes. Installed
-     embedding allocators still take priority.
+     keep their bytes. Page size (`GetSystemInfo`) and protection
+     (`VirtualProtect`) are Coil as well: the host hands each a scratch
+     buffer for the out-parameter and the entry reads the answer back
+     (`load32`, the one memory read a linked system entry may make).
+     Stacks and backing classes stay in Rust. Installed embedding
+     allocators still take priority.
    - To restore the previous desktop allocator and lifetime paths, build
      with `COIL_DESKTOP_MEMORY=0 cargo build --release -p coil -p coil-rt`.
      Unset or `1` selects the default. Other values fail the build. This is
