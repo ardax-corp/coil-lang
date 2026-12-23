@@ -2882,6 +2882,30 @@ impl Cx<'_> {
         self.record(w, at, s, 0, || None, what);
     }
 
+    /// An object made at `at` runs its class's `drop` when its last
+    /// reference goes, inside this body or a later one: what that `drop`
+    /// does is an effect of making it, so two equal calls that each make
+    /// one are not merged (#3527). Its writes through `self` touch only the
+    /// new object, so only its flags and statics count.
+    fn made_drop(&self, w: &mut Walk<'_>, at: HirId) {
+        let body = &self.module.bodies[w.index];
+        let Some(class) = class_of(body.expr(at).ty.as_ref()) else { return };
+        let name = format!("{class}::drop");
+        let Some(s) = self.local_body(&name, None).map(|i| w.summaries[i]).or_else(|| self.known_named(w, &name, None)) else {
+            return;
+        };
+        if s.flags.is_pure() {
+            return;
+        }
+        let cost = Summary {
+            flags: s.flags,
+            visible: s.visible,
+            statics: s.statics,
+            ..Summary::default()
+        };
+        self.record(w, at, cost, 0, || None, || format!("makes a `{class}`, whose `drop` has effects"));
+    }
+
     /// As [`Self::note`], for effects no user sees (a panic, a `defer`).
     fn note_hidden(&self, w: &mut Walk<'_>, at: HirId, bits: u16, what: impl FnOnce() -> String) {
         let s = Summary {
@@ -2980,6 +3004,7 @@ impl Cx<'_> {
                     let bits = self.roots(w, a);
                     self.mutate(w, bits, None, || "borrows it in a view".to_string());
                 }
+                self.made_drop(w, id);
             }
             HirKind::Append { base, .. } if self.tuple_element_write(w, id, *base, || "Cannot append through a tuple element".to_string()) => {}
             HirKind::Append { base, value } if !self.is_private(w, *base) => {
