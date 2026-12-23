@@ -2118,7 +2118,11 @@ fn define_all<M: Module>(
                 ctx.func.collect_debug_info();
             }
             let lowered = {
+                // Only this body's own pad: every body declaring every pad is
+                // quadratic in the program (#3572).
+                let pad = ids.pad.get(&i).map(|&id| module.declare_func_in_func(id, &mut ctx.func));
                 let mut lower = Lower::new(module, &mut ctx.func, &mut fbc, &ids, plan, &mut sites, &body.mir);
+                lower.pad_ref = pad;
                 lower.labels = labels;
                 lower.body_id = common::site_body_id(body_ids, &body.name);
                 lower.body_index = Some(i);
@@ -7093,7 +7097,8 @@ struct Lower<'a> {
     claim: FuncRef,
     /// This body's cleanup pad.
     pad_fn: Option<FuncRef>,
-    pad_refs: HashMap<usize, FuncRef>,
+    /// The pad's declaration, for a body that has one.
+    pad_ref: Option<FuncRef>,
     /// Panic sites of every body so far; this body's ops name theirs by
     /// index ([`Self::site`]).
     sites: &'a mut Vec<NativeSite>,
@@ -7340,7 +7345,6 @@ impl<'a> Lower<'a> {
         });
         let defer = module.declare_func_in_func(ids.defer, func);
         let claim = module.declare_func_in_func(ids.claim, func);
-        let pad_refs = ids.pad.iter().map(|(&i, &id)| (i, module.declare_func_in_func(id, func))).collect();
         // A view's four words, or a wide lane element's sixteen and its
         // shape's three.
         let view_slot = func.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
@@ -7469,7 +7473,7 @@ impl<'a> Lower<'a> {
             defer,
             claim,
             pad_fn: None,
-            pad_refs,
+            pad_ref: None,
             sites,
             body_id: None,
             cur_loc: None,
@@ -10054,7 +10058,7 @@ impl<'a> Lower<'a> {
                     self.active_mask = exact_counted_homes(f);
                 }
             }
-            self.pad_fn = self.body_index.and_then(|i| self.pad_refs.get(&i).copied());
+            self.pad_fn = self.pad_ref;
         }
         // MIR block ids are dense and follow layout order.
         self.blocks = f.blocks.iter().map(|_| self.b.create_block()).collect();
