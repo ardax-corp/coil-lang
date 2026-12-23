@@ -313,6 +313,11 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
        region refills share `release_take` after local slots and any
        spares run out. The host verifies the record and class before
        committing the transition.
+     - `region_chunk` keeps an open region's chunks of a class in a list
+       headed by the region cursor's `used` word, marking each record
+       (`CHUNK_REGION`). `region_switch` saves the heads with the cursors,
+       `region_spans` walks the lists and `region_close` pops each chunk
+       onto its class's spares.
      - `chunk_transition` in `machine/src/memory/slab/lifecycle.coil`
        changes the state byte in each chunk's record (`CHUNK_STATE`;
        `prepare_scan` reads it there) and returns the updated

@@ -221,6 +221,7 @@ pub(crate) const CHUNK_INDEX: usize = std::mem::offset_of!(Chunk, index);
 pub(crate) const CHUNK_SLOT_SIZE: usize = std::mem::offset_of!(Chunk, meta) + std::mem::offset_of!(PageMeta, slot_size);
 pub(crate) const CHUNK_CLASS_LINK: usize = std::mem::offset_of!(Chunk, class_link);
 pub(crate) const CHUNK_STATE: usize = std::mem::offset_of!(Chunk, state);
+pub(crate) const CHUNK_REGION: usize = std::mem::offset_of!(Chunk, region);
 // `release_push` reads a record's class as one word: size, then alignment.
 const _: () = assert!(std::mem::offset_of!(PageMeta, slot_align) == std::mem::offset_of!(PageMeta, slot_size) + 4);
 const _: () = assert!(CHUNK_BYTES.is_multiple_of(8));
@@ -611,7 +612,9 @@ impl OldSpace {
 
 /// A region around the open one: its cursors and its chunks
 /// (`(nursery class, chunk index)`).
-type SavedRegion = ([Bump; YOUNG_CLASSES], Vec<(usize, usize)>);
+/// The cursors of a region around the open one, each heading its class's
+/// region chunks in `used` ([`Slab::region_chunk`]).
+type SavedRegion = [Bump; YOUNG_CLASSES];
 
 unsafe extern "C" {
     fn coil_bootstrap_rc_chunk_transition(ctx: *const u64, request: u64, event: u64) -> u64;
@@ -672,9 +675,8 @@ pub struct Slab {
     /// bumps them in place; all zero outside a region, so its first
     /// allocation of a class asks for a chunk ([`Self::region_refill`]).
     pub(crate) region_bumps: Box<[Bump; YOUNG_CLASSES]>,
-    /// The open region's chunks: `(nursery class, chunk index)`.
-    region_used: Vec<(usize, usize)>,
-    /// The regions around the open one: their cursors and chunks.
+    /// The regions around the open one: their cursors, which head their
+    /// chunks.
     region_saved: Vec<SavedRegion>,
     /// How many regions are open.
     region_depth: usize,
@@ -700,7 +702,8 @@ pub struct Bump {
     pub free: u64,
     /// The class's chunks allocated into since the last promotion, the
     /// current one first: a list of chunk records ([`Chunk`]'s `link`),
-    /// `0` when empty. A region's cursors leave it and `spare` at zero.
+    /// `0` when empty. In a region's cursor it heads the region's chunks
+    /// of the class instead ([`Slab::region_spans`]); `spare` stays zero.
     pub used: u64,
     /// The class's reset chunks (every slot poisoned), waiting for reuse:
     /// a list of chunk records as `used` is. The strategy's `refill`
@@ -980,7 +983,6 @@ impl Slab {
             young_small: [0; SMALL_CLASSES],
             bumps: Box::new([Bump::default(); YOUNG_CLASSES]),
             region_bumps: Box::new([Bump::default(); YOUNG_CLASSES]),
-            region_used: Vec::new(),
             region_saved: Vec::new(),
             region_depth: 0,
         }
@@ -1250,7 +1252,7 @@ impl Slab {
         if self.region_depth > 0 {
             let mut frame = [Bump::default(); YOUNG_CLASSES];
             self.switch_region(Some(&mut frame));
-            self.region_saved.push((frame, std::mem::take(&mut self.region_used)));
+            self.region_saved.push(frame);
         }
         self.region_depth += 1;
     }
@@ -1284,10 +1286,8 @@ impl Slab {
             Some(i) => i,
             None => self.map_young_chunk(slot_size, align),
         };
-        if let Some(c) = self.chunks.get(i) {
-            c.region.store(1, Ordering::Relaxed);
-        }
-        self.region_used.push((class, i));
+        let rec = self.record_addr(i);
+        self.region_chunk(class, rec);
         let refill = self.hooks().region_refill.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::region_refill));
         let rec = self.record_addr(i);
         let cursor = std::ptr::from_mut(&mut self.region_bumps[class]) as u64;
@@ -1298,18 +1298,33 @@ impl Slab {
     /// The open region's chunks as [`Self::young_spans`] gives the
     /// nursery's: `(chunk index, first slot, end, slot size)`.
     pub fn region_spans(&self) -> Vec<(usize, u64, u64, u64)> {
-        let mut out = Vec::with_capacity(self.region_used.len());
-        for (n, &(class, i)) in self.region_used.iter().enumerate() {
-            let Some(c) = self.chunks.get(i) else { continue };
-            // The class's current chunk is the last of its class here.
-            let current = !self.region_used[n + 1..].iter().any(|&(k, _)| k == class);
-            let span = self.hooks().span.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::span));
-            let mut words = [if current { self.region_bumps[class].next } else { 0 }, 0, 0, 0];
-            // SAFETY: one region record and four output words.
-            unsafe { span.call(std::ptr::null(), std::ptr::from_ref(c) as u64, words.as_mut_ptr() as u64) };
-            out.push((words[0] as usize, words[1], words[2], words[3]));
+        let mut out = Vec::new();
+        let span = self.hooks().span.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::span));
+        for (class, bump) in self.region_bumps.iter().enumerate().take(self.young.len()) {
+            // The class's current chunk heads its list.
+            let mut current = true;
+            let mut rec = bump.used;
+            while rec != 0 {
+                let mut words = [if current { self.region_bumps[class].next } else { 0 }, 0, 0, 0];
+                // SAFETY: one region record and four output words.
+                unsafe { span.call(std::ptr::null(), rec, words.as_mut_ptr() as u64) };
+                out.push((words[0] as usize, words[1], words[2], words[3]));
+                current = false;
+                // SAFETY: a region list holds records of this table.
+                rec = unsafe { record(rec) }.link.load(Ordering::Relaxed);
+            }
         }
         out
+    }
+
+    /// Push record `rec` on class `class`'s list of the open region's
+    /// chunks, or pop that list's newest record when `rec` is zero
+    /// (`mem::slab::region_chunk`).
+    fn region_chunk(&mut self, class: usize, rec: u64) -> u64 {
+        let cursor = std::ptr::from_mut(&mut self.region_bumps[class]) as u64;
+        // SAFETY: the open region's exclusive cursor and records of this
+        // table, which never move.
+        unsafe { crate::native::bootstrap::region_chunk(std::ptr::null(), cursor, rec) }
     }
 
     /// Close the open region, whose slots the caller poisoned: its chunks
@@ -1317,17 +1332,21 @@ impl Slab {
     /// if any, is open again.
     pub fn region_close(&mut self) {
         debug_assert!(self.region_depth > 0, "no region to close");
-        for (class, i) in std::mem::take(&mut self.region_used) {
-            if let Some(c) = self.chunks.get(i) {
-                c.region.store(0, Ordering::Relaxed);
+        for class in 0..self.young.len() {
+            loop {
+                let rec = self.region_chunk(class, 0);
+                if rec == 0 {
+                    break;
+                }
+                // SAFETY: a record of this table.
+                let i = unsafe { record(rec) }.index as usize;
+                self.push_spare(class, i);
             }
-            self.push_spare(class, i);
         }
         self.region_depth = self.region_depth.saturating_sub(1);
         match self.region_saved.pop() {
-            Some((mut bumps, used)) if self.region_depth > 0 => {
+            Some(mut bumps) if self.region_depth > 0 => {
                 self.switch_region(Some(&mut bumps));
-                self.region_used = used;
             }
             _ => self.switch_region(None),
         }

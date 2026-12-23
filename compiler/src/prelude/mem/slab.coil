@@ -453,6 +453,29 @@ fn region_refill(int cursor, int rec) -> int {
     return first;
 }
 
+// The open region's chunks of one nursery class, the current one first,
+// linked through CHUNK_LINK from the region cursor's BUMP_USED word (a
+// region cursor uses no nursery list; `region_switch` saves the word with
+// the rest of the cursor). A record pushes and marks the chunk as a
+// region's (CHUNK_REGION); zero pops the newest, unmarked, or returns 0.
+#[no_alloc]
+fn region_chunk(int cursor, int rec) -> int {
+    let at = wrapping_add(cursor, LAYOUT_BUMP_USED);
+    if rec != 0 {
+        store64(wrapping_add(rec, LAYOUT_CHUNK_LINK), load64(at));
+        store8(wrapping_add(rec, LAYOUT_CHUNK_REGION), 1);
+        store64(at, rec);
+        return 0;
+    }
+    let head = load64(at);
+    if head != 0 {
+        store64(at, load64(wrapping_add(head, LAYOUT_CHUNK_LINK)));
+        store64(wrapping_add(head, LAYOUT_CHUNK_LINK), 0);
+        store8(wrapping_add(head, LAYOUT_CHUNK_REGION), 0);
+    }
+    return head;
+}
+
 // Released chunks wait for reuse in one list per size class. The class
 // heads are linked through CHUNK_CLASS_LINK, starting at the slab's word
 // `list`, and each class's records, newest first, through CHUNK_LINK. A

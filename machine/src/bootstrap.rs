@@ -97,6 +97,8 @@ unsafe extern "C" {
     pub(crate) fn release_push(ctx: *const u64, list: u64, rec: u64) -> u64;
     #[link_name = "coil_bootstrap_release_take"]
     pub(crate) fn release_take(ctx: *const u64, list: u64, key: u64) -> u64;
+    #[link_name = "coil_bootstrap_region_chunk"]
+    pub(crate) fn region_chunk(ctx: *const u64, cursor: u64, rec: u64) -> u64;
     #[link_name = "coil_bootstrap_prepare_scan"]
     pub(crate) fn prepare_scan(ctx: *const u64, tally: u64, request: u64) -> u64;
     #[link_name = "coil_bootstrap_count_free_slots"]
