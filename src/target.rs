@@ -22,6 +22,8 @@ pub enum Os {
     Linux,
     Macos,
     Windows,
+    /// Android: Linux with bionic, apps load a shared library.
+    Android,
     /// WASI (`wasm32-wasip1`): no native code, the MIR interpreter.
     Wasi,
 }
@@ -42,6 +44,8 @@ pub enum Env {
     Msvc,
     /// macOS: libSystem.
     Apple,
+    /// Android's bionic.
+    Bionic,
     /// WASI preview 1.
     Wasi,
 }
@@ -95,6 +99,8 @@ pub const TARGETS: &[Target] = &[
     Target { triple: "x86_64-apple-darwin", os: Os::Macos, arch: Arch::X86_64, env: Env::Apple, cross: Some(LldFlavor::Macho) },
     Target { triple: "aarch64-apple-darwin", os: Os::Macos, arch: Arch::Aarch64, env: Env::Apple, cross: Some(LldFlavor::Macho) },
     Target { triple: "x86_64-pc-windows-gnu", os: Os::Windows, arch: Arch::X86_64, env: Env::Gnu, cross: Some(LldFlavor::Mingw) },
+    Target { triple: "aarch64-linux-android", os: Os::Android, arch: Arch::Aarch64, env: Env::Bionic, cross: Some(LldFlavor::Elf) },
+    Target { triple: "x86_64-linux-android", os: Os::Android, arch: Arch::X86_64, env: Env::Bionic, cross: Some(LldFlavor::Elf) },
     Target { triple: "x86_64-pc-windows-msvc", os: Os::Windows, arch: Arch::X86_64, env: Env::Msvc, cross: None },
     Target { triple: "wasm32-wasip1", os: Os::Wasi, arch: Arch::Wasm32, env: Env::Wasi, cross: None },
 ];
@@ -184,6 +190,7 @@ impl Target {
             Os::Linux => "linux",
             Os::Macos => "macos",
             Os::Windows => "windows",
+            Os::Android => "android",
             Os::Wasi => "wasi",
         }
     }
@@ -223,7 +230,7 @@ impl Target {
         match self.os {
             Os::Windows => format!("{stem}.dll"),
             Os::Macos => format!("lib{stem}.dylib"),
-            Os::Linux => format!("lib{stem}.so"),
+            Os::Linux | Os::Android => format!("lib{stem}.so"),
             Os::Wasi => format!("{stem}.wasm"),
         }
     }
@@ -236,6 +243,7 @@ impl Target {
     pub fn links_shared_libraries(self, coil_runtime: bool) -> bool {
         match self.os {
             Os::Linux => self.env != Env::Musl,
+            Os::Android => true,
             Os::Macos | Os::Windows => coil_runtime,
             _ => false,
         }
@@ -247,6 +255,8 @@ impl Target {
         match self.os {
             Os::Macos => &["-Wl,-dead_strip", "-liconv", "-lSystem", "-lc", "-lm"],
             Os::Windows => &["-Wl,--gc-sections", "-lkernel32", "-lntdll", "-luserenv", "-lws2_32", "-ldbghelp", "-lbcrypt", "-lsynchronization"],
+            // bionic has no libpthread, librt or libutil: libc holds them.
+            Os::Android => &["-Wl,--gc-sections", "-Wl,-z,max-page-size=16384", "-ldl", "-lm", "-lc"],
             _ => &["-Wl,--gc-sections", "-ldl", "-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-lc"],
         }
     }
@@ -255,7 +265,7 @@ impl Target {
     /// on Linux, and on windows-gnu what drops unreached runtime code at all
     /// (GNU ld keeps every `.pdata` entry).
     pub fn cc_tries_lld(self) -> bool {
-        matches!(self.os, Os::Linux | Os::Windows)
+        matches!(self.os, Os::Linux | Os::Android | Os::Windows)
     }
 
     /// Where this target's kit is looked for ([`kit_dirs`]).
@@ -561,17 +571,38 @@ pub fn find_lld() -> Result<PathBuf, String> {
     Err("no lld to link with: install a coil release's `targets/lld` (or `spool target add`), lld from your distribution, or set COIL_LLD".to_string())
 }
 
+/// What lld writes: an executable, or a shared library (ELF only).
+#[derive(Debug, Clone, Copy)]
+pub enum LldOutput<'a> {
+    Exe,
+    /// A shared library named `soname` that exports what `version_script`
+    /// lists (`--emit shared`).
+    Shared { soname: &'a str, version_script: &'a Path },
+}
+
 /// The lld arguments that link `objects` (the program's object and the
 /// static libraries `--link-static` names) into `exe` for `target` with
 /// `kit`, stripping `strip` (`debug` only debug info, `all` the symbol
 /// table too), then `extra` (`--link-arg`). The caller runs lld.
-pub fn lld_args(target: Target, kit: &Kit, objects: &[PathBuf], exe: &Path, strip: Option<bool>, extra: &[String]) -> Vec<String> {
+pub fn lld_args(target: Target, kit: &Kit, objects: &[PathBuf], exe: &Path, output: LldOutput, strip: Option<bool>, extra: &[String]) -> Vec<String> {
     let s = |p: &Path| p.display().to_string();
     let mut args: Vec<String> = Vec::new();
     let flavor = kit.flavor.unwrap_or(LldFlavor::Elf);
     match flavor {
         LldFlavor::Elf => {
-            args.extend(["-flavor", "gnu", "-static", "--gc-sections", "--eh-frame-hdr", "-z", "noexecstack", "--build-id"].map(String::from));
+            args.extend(["-flavor", "gnu"].map(String::from));
+            match output {
+                LldOutput::Exe => args.push("-static".to_string()),
+                LldOutput::Shared { soname, version_script } => {
+                    args.extend(["-shared".to_string(), "-soname".to_string(), soname.to_string(), format!("--version-script={}", s(version_script))]);
+                }
+            }
+            args.extend(["--gc-sections", "--eh-frame-hdr", "-z", "noexecstack", "--build-id"].map(String::from));
+            // Google Play takes 64-bit apps whose segments are 16 KB
+            // aligned (devices with 16 KB pages).
+            if target.os == Os::Android {
+                args.extend(["-z", "max-page-size=16384"].map(String::from));
+            }
         }
         LldFlavor::Mingw => {
             // lld's MinGW driver: console subsystem, `mainCRTStartup` (crt2.o).
@@ -806,7 +837,7 @@ mod tests {
     fn lld_args_put_the_kit_around_the_program() {
         let musl = Target::find("x86_64-unknown-linux-musl").unwrap();
         let kit = Kit::parse(Path::new("/k"), &kit_text(musl.triple, "elf", "b")).unwrap();
-        let args = lld_args(musl, &kit, &[PathBuf::from("/t/program.o")], Path::new("/t/app"), Some(false), &[]);
+        let args = lld_args(musl, &kit, &[PathBuf::from("/t/program.o")], Path::new("/t/app"), LldOutput::Exe, Some(false), &[]);
         // Windows joins a kit file with `\`.
         let at = |a: &str| args.iter().position(|x| x.replace('\\', "/") == a).unwrap_or_else(|| panic!("{a} not in {args:?}"));
         assert!(at("-flavor") < at("-static"));
@@ -819,18 +850,36 @@ mod tests {
         let win = Target::find("x86_64-pc-windows-gnu").unwrap();
         let mut kit = Kit::parse(Path::new("/k"), &kit_text(win.triple, "mingw", "b")).unwrap();
         kit.system = vec!["kernel32".into()];
-        let args = lld_args(win, &kit, &[], Path::new("/t/app.exe"), None, &["--foo".into()]);
+        let args = lld_args(win, &kit, &[], Path::new("/t/app.exe"), LldOutput::Exe, None, &["--foo".into()]);
         assert!(args.windows(2).any(|w| w == ["-m", "i386pep"]));
         assert!(args.contains(&"-lkernel32".to_string()));
         assert_eq!(args.last().map(String::as_str), Some("--foo"));
 
         let mac = Target::find("aarch64-apple-darwin").unwrap();
         let kit = Kit::parse(Path::new("/k"), &kit_text(mac.triple, "macho", "b")).unwrap();
-        let args = lld_args(mac, &kit, &[], Path::new("/t/app"), Some(true), &[]);
+        let args = lld_args(mac, &kit, &[], Path::new("/t/app"), LldOutput::Exe, Some(true), &[]);
         assert!(args.windows(2).any(|w| w == ["-flavor", "darwin"]));
         assert!(args.windows(2).any(|w| w == ["-arch", "arm64"]));
         assert!(!args.contains(&"--start-group".to_string()));
         assert!(args.contains(&"-x".to_string()));
+    }
+
+    /// An Android library is a shared object with 16 KB aligned segments,
+    /// exporting what the version script lists.
+    #[test]
+    fn lld_args_link_a_shared_library_for_android() {
+        let android = Target::find("aarch64-linux-android").unwrap();
+        let mut kit = Kit::parse(Path::new("/k"), &kit_text(android.triple, "elf", "b")).unwrap();
+        (kit.pre, kit.libs, kit.post, kit.system) = (Vec::new(), Vec::new(), Vec::new(), vec!["c".into(), "m".into(), "dl".into()]);
+        let script = Path::new("/t/exports.map");
+        let args = lld_args(android, &kit, &[PathBuf::from("/t/program.o")], Path::new("/t/libapp.so"), LldOutput::Shared { soname: "libapp.so", version_script: script }, None, &[]);
+        assert!(!args.contains(&"-static".to_string()), "{args:?}");
+        assert!(args.windows(3).any(|w| w == ["-shared", "-soname", "libapp.so"]), "{args:?}");
+        assert!(args.iter().any(|a| a.starts_with("--version-script=") && a.ends_with("exports.map")), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["-z", "max-page-size=16384"]), "{args:?}");
+        assert!(args.contains(&"-lc".to_string()));
+        assert_eq!(android.os_name(), "android");
+        assert_eq!(android.shared_lib_filename("app"), "libapp.so");
     }
 
     #[test]

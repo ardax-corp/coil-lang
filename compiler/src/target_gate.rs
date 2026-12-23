@@ -102,6 +102,8 @@ impl TargetFacts {
             "macos"
         } else if has("windows") {
             "windows"
+        } else if has("android") {
+            "android"
         } else if has("linux") {
             "linux"
         } else if has("freebsd") {
