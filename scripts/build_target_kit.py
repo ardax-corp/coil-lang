@@ -23,7 +23,8 @@ docs/internals/link-kits.md):
                       `-v` link line): the MinGW CRT, UCRT, libgcc and
                       libgcc_eh (the unwinder), the import libraries
       *-apple-darwin  libSystem.tbd: a text stub that names the symbols the
-                      runtime imports, plus Cranelift's libcalls and
+                      runtime imports and the C functions the runtime written
+                      in Coil declares, plus Cranelift's libcalls and
                       dyld_stub_binder, regenerated from this runtime (no
                       Apple file is copied)
 
@@ -207,8 +208,23 @@ def tbd(install_name: str, symbols: list[str]) -> str:
     )
 
 
+def coil_runtime_externs() -> set[str]:
+    """The C functions the runtime written in Coil declares, on any system: a
+    stub may name one macOS lacks, as only a program that calls it fails."""
+    text = (Path(__file__).resolve().parent.parent / "compiler/src/prelude/rt.coil").read_text(encoding="utf-8")
+    text = re.sub(r"//[^\n]*", "", text)
+    names: set[str] = {"environ"}
+    for block in re.findall(r'\bextern\s+"c"\s*\{([^}]*)\}', text):
+        for symbol, name in re.findall(r'(?:#\[symbol\("([^"]+)"\)\]\s*)?\bfn\s+(\w+)\s*\(', block):
+            names.add(symbol or name)
+    if len(names) == 1:
+        sys.exit("error: no extern \"c\" functions found in rt.coil")
+    return names
+
+
 def darwin_inputs(kit: Path) -> dict:
     syms = set(undefined_symbols(kit / "libcoil.a"))
+    syms.update("_" + s for s in coil_runtime_externs())
     syms.update("_" + s for s in CRANELIFT_LIBCALLS)
     # libiconv is its own dylib; everything else the runtime imports is in
     # libSystem (libc, libm, pthread, libunwind, dyld, libdispatch).

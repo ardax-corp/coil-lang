@@ -418,7 +418,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             let bound: HashSet<&str> = statics.iter().map(|(_, sym)| sym.as_str()).collect();
             let missing: std::collections::BTreeSet<&str> = extern_symbols(bodies, &plan).into_iter().filter(|s| !bound.contains(s)).collect();
             return Err(format!(
-                "--runtime coil calls only C functions linked into the executable, and the program loads others when it starts ({}): link their library with `--ffi-native` or `--link-static`",
+                "the Coil runtime calls only C functions linked into the executable, and the program loads others when it starts ({}): link their library with `--ffi-native` or `--link-static`",
                 missing.into_iter().collect::<Vec<_>>().join(", ")
             ));
         }
@@ -6412,18 +6412,27 @@ fn define_fibers<M: Module>(module: &mut M) -> Result<(), String> {
     }
     // Variadic calls on x86-64 System V (`machine::native::coil_native_va_call`
     // and its kin): the C function's address from `r9`, `xmm7` or `r15` to
-    // `r11`, eight vector registers in use (`mov al, 8`), `jmp r11`.
-    if !windows && matches!(module.isa().triple().architecture, target_lexicon::Architecture::X86_64) {
-        for (name, bytes) in [
-            ("coil_native_va_call", &[0x4d, 0x89, 0xcb, 0xb0, 0x08, 0x41, 0xff, 0xe3][..]),
-            ("coil_native_va_call_f", &[0x66, 0x49, 0x0f, 0x7e, 0xfb, 0xb0, 0x08, 0x41, 0xff, 0xe3]),
-            ("coil_native_va_call_p", &[0x4d, 0x89, 0xfb, 0xb0, 0x08, 0x41, 0xff, 0xe3]),
-        ] {
-            let sig = module.make_signature();
-            let id = module.declare_function(name, Linkage::Local, &sig).map_err(e)?;
-            module.define_function_bytes(id, 16, bytes, &[]).map_err(e)?;
-        }
+    // `r11`, eight vector registers in use (`mov al, 8`), `jmp r11`. Nothing
+    // calls them elsewhere, nor `coil_native_probe` in an ordinary build, but
+    // lld refuses a COFF object that names a symbol nothing defines, used or
+    // not: a trap stands in (`ud2`, `brk #1`).
+    let x64 = matches!(module.isa().triple().architecture, target_lexicon::Architecture::X86_64);
+    let trap: &[u8] = if x64 { &[0x0f, 0x0b] } else { &[0x20, 0x00, 0x20, 0xd4] };
+    let sysv = x64 && !windows;
+    for (name, bytes) in [
+        ("coil_native_va_call", &[0x4d, 0x89, 0xcb, 0xb0, 0x08, 0x41, 0xff, 0xe3][..]),
+        ("coil_native_va_call_f", &[0x66, 0x49, 0x0f, 0x7e, 0xfb, 0xb0, 0x08, 0x41, 0xff, 0xe3]),
+        ("coil_native_va_call_p", &[0x4d, 0x89, 0xfb, 0xb0, 0x08, 0x41, 0xff, 0xe3]),
+    ] {
+        let sig = module.make_signature();
+        let id = module.declare_function(name, Linkage::Local, &sig).map_err(e)?;
+        module.define_function_bytes(id, 16, if sysv { bytes } else { trap }, &[]).map_err(e)?;
     }
+    let mut sig = module.make_signature();
+    sig.params.extend([AbiParam::new(types::I64); 2]);
+    sig.returns.push(AbiParam::new(types::I64));
+    let id = module.declare_function("coil_native_probe", Linkage::Local, &sig).map_err(e)?;
+    module.define_function_bytes(id, 16, trap, &[]).map_err(e)?;
     Ok(())
 }
 
