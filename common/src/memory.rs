@@ -974,7 +974,7 @@ pub fn is_runtime_body(name: &str) -> bool {
 /// (`machine/build.rs`): trusted host-side policy no strategy overrides
 /// and no program or archive carries, so they cost a program nothing and
 /// are not part of the archive format.
-pub const BOOTSTRAP_HOOKS: [&str; 16] = [
+pub const BOOTSTRAP_HOOKS: [&str; 17] = [
     "mem::slab::root_set",
     "mem::slab::next_threshold",
     "mem::slab::count_free_slots",
@@ -987,6 +987,7 @@ pub const BOOTSTRAP_HOOKS: [&str; 16] = [
     "mem::slab::free_rows",
     "mem::slab::chunk_register",
     "mem::slab::slot_owner",
+    "mem::slab::adopt_list",
     "mem::slab::adoptable",
     "mem::slab::adoption_counts",
     "mem::slab::stock_limits",

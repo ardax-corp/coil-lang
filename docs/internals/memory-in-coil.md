@@ -318,6 +318,11 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
        (`CHUNK_REGION`). `region_switch` saves the heads with the cursors,
        `region_spans` walks the lists and `region_close` pops each chunk
        onto its class's spares.
+     - `adopt_list` moves an absorbed slab's released lists and nursery
+       spares onto ours: by the other table's record index it finds our
+       record for each chunk, links them in the same order and puts each
+       class's list in front of ours. The host still copies the records
+       into its table and gives the absorbed heap's id back.
      - `chunk_register` keeps the directory every heap shares: its leaves
        (mapped on first use, never unmapped), both entries of each 64 KiB
        bucket a chunk covers and the published span, which only grows

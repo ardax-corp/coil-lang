@@ -103,6 +103,8 @@ unsafe extern "C" {
     pub(crate) fn chunk_register(ctx: *const u64, roots: u64, request: u64) -> u64;
     #[link_name = "coil_bootstrap_slot_owner"]
     pub(crate) fn slot_owner(ctx: *const u64, roots: u64, addr: u64) -> u64;
+    #[link_name = "coil_bootstrap_adopt_list"]
+    pub(crate) fn adopt_list(ctx: *const u64, map: u64, request: u64) -> u64;
     #[link_name = "coil_bootstrap_free_rows"]
     pub(crate) fn free_rows(ctx: *const u64, table: u64, request: u64) -> u64;
     #[link_name = "coil_bootstrap_prepare_scan"]

@@ -752,6 +752,7 @@ unsafe fn record<'a>(addr: u64) -> &'a Chunk {
 }
 
 /// The chunk indices of the nursery list at `head`, in list order.
+#[cfg(test)]
 fn list_indices(head: u64) -> Vec<usize> {
     let mut out = Vec::new();
     let mut c = head;
@@ -944,38 +945,23 @@ impl Slab {
                 self.transition(j, ChunkEvent::Release);
             }
         }
-        // Its released lists join ours, its newest chunk of a class first.
-        let mut taken = Vec::new();
-        let mut head = std::mem::take(&mut other.released);
-        while head != 0 {
-            // SAFETY: a released list holds records of `other`'s table,
-            // which lives until `other` drops below.
-            let h = unsafe { record(head) };
-            let mut c = head;
-            let mut class = Vec::new();
-            while c != 0 {
-                // SAFETY: as above.
-                let r = unsafe { record(c) };
-                class.push(r.index as usize);
-                c = r.link.load(Ordering::Relaxed);
-            }
-            taken.extend(class.into_iter().rev());
-            head = h.class_link.load(Ordering::Relaxed);
-        }
-        for j in taken.into_iter().filter_map(own) {
-            self.push_released(j);
-        }
+        // Its released lists and spares join ours, in their order, in
+        // front of ours of the same class.
+        let map: Vec<u64> = (0..at.len()).map(|i| own(i).map_or(0, |j| self.record_addr(j))).collect();
+        let adopt = |from: u64, into: &mut u64, classes: u64| {
+            let request = [from, std::ptr::from_mut(into) as u64, classes];
+            // SAFETY: `from` links records of `other`'s table, which lives
+            // until `other` drops below, and `map` names ours by their index.
+            unsafe { crate::native::bootstrap::adopt_list(std::ptr::null(), map.as_ptr() as u64, request.as_ptr() as u64) };
+        };
+        adopt(std::mem::take(&mut other.released), &mut self.released, 1);
         for class in std::mem::take(&mut other.young) {
-            // Its records are still mapped: `other` drops below.
-            let spare = list_indices(other.bumps[class.cursor].spare);
-            other.bumps[class.cursor].spare = 0;
-            if spare.is_empty() {
+            let spare = std::mem::take(&mut other.bumps[class.cursor].spare);
+            if spare == 0 {
                 continue;
             }
             let at_class = self.young_class_at(class.key.0 as usize, class.key.1 as usize);
-            for j in spare.into_iter().rev().filter_map(own) {
-                self.push_spare(at_class, j);
-            }
+            adopt(spare, &mut self.bumps[at_class].spare, 0);
         }
     }
 

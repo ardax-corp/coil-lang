@@ -1849,3 +1849,67 @@ fn slot_owner(int roots, int addr) -> int {
     }
     return 0;
 }
+
+// Absorb: move another slab's chunk list onto ours. `map` gives, by the
+// other table's record index, our record for that chunk (0 when it did
+// not come along). request: [their list's head, the address of our list
+// word, 1 for released lists (class heads linked through
+// CHUNK_CLASS_LINK) or 0 for one plain list]. Each list keeps its order
+// and goes in front of ours of the same class. Returns the records moved.
+#[no_alloc]
+fn adopt_list(int map, int request) -> int {
+    let from = load64(request);
+    let into = load64(wrapping_add(request, 8));
+    let classes = load64(wrapping_add(request, 16));
+    let moved = 0;
+    while from != 0 {
+        let up = 0;
+        if classes != 0 {
+            up = load64(wrapping_add(from, LAYOUT_CHUNK_CLASS_LINK));
+        }
+        let first = 0;
+        let last = 0;
+        let c = from;
+        while c != 0 {
+            let index = load64(wrapping_add(c, LAYOUT_CHUNK_INDEX));
+            let mine = load64(wrapping_add(map, index << 3));
+            if mine != 0 {
+                if last == 0 {
+                    first = mine;
+                } else {
+                    store64(wrapping_add(last, LAYOUT_CHUNK_LINK), mine);
+                }
+                last = mine;
+                moved = wrapping_add(moved, 1);
+            }
+            c = load64(wrapping_add(c, LAYOUT_CHUNK_LINK));
+        }
+        if first != 0 {
+            if classes == 0 {
+                store64(wrapping_add(last, LAYOUT_CHUNK_LINK), load64(into));
+                store64(into, first);
+            } else {
+                let key = load64(wrapping_add(first, LAYOUT_CHUNK_SLOT_SIZE));
+                let at = into;
+                let head = load64(at);
+                while head != 0 && load64(wrapping_add(head, LAYOUT_CHUNK_SLOT_SIZE)) != key {
+                    at = wrapping_add(head, LAYOUT_CHUNK_CLASS_LINK);
+                    head = load64(at);
+                }
+                if head != 0 {
+                    store64(wrapping_add(last, LAYOUT_CHUNK_LINK), head);
+                    store64(
+                        wrapping_add(first, LAYOUT_CHUNK_CLASS_LINK),
+                        load64(wrapping_add(head, LAYOUT_CHUNK_CLASS_LINK)),
+                    );
+                } else {
+                    store64(wrapping_add(last, LAYOUT_CHUNK_LINK), 0);
+                    store64(wrapping_add(first, LAYOUT_CHUNK_CLASS_LINK), 0);
+                }
+                store64(at, first);
+            }
+        }
+        from = up;
+    }
+    return moved;
+}
