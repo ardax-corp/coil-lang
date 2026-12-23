@@ -90,22 +90,22 @@ def main():
         # By its path: Windows looks in System32, where `bash` is WSL's, first.
         subprocess.run([shutil.which("bash"), "scripts/fetch_tls.sh", triple], cwd=spool, check=True)
     ends = []
-    for name, mode in (("hosted", []), ("coil", ["--runtime", "coil"])):
+    for name, mode in (("rust", ["--runtime", "rust"]), ("coil", ["--runtime", "coil"])):
         out = spool / f"spool-{name}{EXE}"
         package(coil, spool, roots, out, *mode)
         print(f"{name}: {out.stat().st_size} bytes", flush=True)
         ends.append(session(out, build, deps / "stdlib"))
-    (hosted, files), (ours, made) = ends
+    (rust, files), (ours, made) = ends
     bad = 0
-    for a, b in zip(hosted, ours, strict=True):
+    for a, b in zip(rust, ours, strict=True):
         same = a == b
         bad += not same
         print(f"{'same' if same else 'differs'} spool {' '.join(a[0])} (exit {a[1]})")
         if not same:
-            print(f"  hosted {a[1:]!r}\n  coil   {b[1:]!r}")
+            print(f"  rust   {a[1:]!r}\n  coil   {b[1:]!r}")
     if files != made:
         bad += 1
-        print(f"differs: files\n  hosted {files}\n  coil   {made}")
+        print(f"differs: files\n  rust   {files}\n  coil   {made}")
     return 1 if bad else 0
 
 

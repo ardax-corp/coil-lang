@@ -72,7 +72,7 @@ __attribute__((destructor)) static void verify(void) {
 }
 C
 "$cc" -c "$tmp/count.c" -o "$tmp/count.o"
-"$coil" package "${target[@]}" --no-build-cache --root "$root" --fold-calls off --strip-symbols none \
+"$coil" package --runtime rust "${target[@]}" --no-build-cache --root "$root" --fold-calls off --strip-symbols none \
     --link-arg "$tmp/count.o" \
     --link-arg="${wrap}coil_bootstrap_system_map" --link-arg="${wrap}coil_bootstrap_system_buffer_class" \
     "$tmp/buffers.coil" -o "$tmp/buffers"
@@ -143,7 +143,7 @@ extern fn probe_pages() -> int {
     return 0;
 }
 COIL
-"$coil" package "${target[@]}" --no-build-cache --root "$root" --allow-memory --emit lib \
+"$coil" package --runtime rust "${target[@]}" --no-build-cache --root "$root" --allow-memory --emit lib \
     "$tmp/pages.coil" -o "$tmp/libpages.a"
 cat >"$tmp/pages.c" <<'C'
 #include "pages.h"

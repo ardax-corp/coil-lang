@@ -11,7 +11,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 package() {
-    "$coil" package --target "$triple" --memory rc --no-build-cache --root "$root" "$1" -o "$tmp/app"
+    "$coil" package --runtime rust --target "$triple" --memory rc --no-build-cache --root "$root" "$1" -o "$tmp/app"
 }
 
 check() {

@@ -28,7 +28,7 @@ for engine in native mir; do
     answer=$("$coil" --no-build-cache --root "$root" --allow-memory "${flags[@]}" "$example")
     [[ $answer == 42 ]]
 done
-"$coil" package --no-build-cache --root "$root" --allow-memory --strip-symbols none "$example" -o "$tmp/example"
+"$coil" package --runtime rust --no-build-cache --root "$root" --allow-memory --strip-symbols none "$example" -o "$tmp/example"
 answer=$("$tmp/example")
 [[ $answer == 42 ]]
 for entry in alloc:malloc resize:realloc free:free; do
@@ -65,7 +65,7 @@ extern fn check_host() -> int {
 }
 
 COIL
-"$coil" package --no-build-cache --root "$root" --allow-memory --emit lib "$tmp/system.coil" -o "$tmp/libsysprobe.a"
+"$coil" package --runtime rust --no-build-cache --root "$root" --allow-memory --emit lib "$tmp/system.coil" -o "$tmp/libsysprobe.a"
 
 # Fail one real realloc, then check the original bytes through a successful
 # resize. Limit the observation to the probe's particular allocation.

@@ -105,7 +105,7 @@ want="$("$coil" --no-build-cache --mir --root "$stdlib" "$work/app.coil")"
 aot() {
     local out="$1" said
     shift
-    said="$(env "$@" "$coil" package --root "$stdlib" "$work/app.coil" -o "$out" 2>&1)"
+    said="$(env "$@" "$coil" package --runtime "$runtime" --root "$stdlib" "$work/app.coil" -o "$out" 2>&1)"
     echo "$said"
     if [[ "$said" == *"packaging the JIT runner"* ]]; then
         echo "::error::coil package fell back to the JIT runner"
@@ -113,8 +113,12 @@ aot() {
     fi
 }
 
-aot "$work/aot$ext" "COIL_RT_LIB=$bin/libcoil.a"
+runtime=coil
+aot "$work/aot$ext"
 check "AOT executable" "$work/aot$ext"
+runtime=rust
+aot "$work/aot-rust$ext" "COIL_RT_LIB=$bin/libcoil.a"
+check "AOT executable on the Rust runtime" "$work/aot-rust$ext"
 
 # What ships must run where no toolchain is installed: every test above has
 # MSYS2's or Homebrew's libraries in reach.
@@ -137,6 +141,7 @@ standalone() {
     fi
 }
 standalone "$work/aot$ext"
+standalone "$work/aot-rust$ext"
 standalone "$work/runner$ext"
 standalone "$coil"
 if [[ -n "$ext" ]]; then
@@ -149,7 +154,7 @@ cp "$coil" "$work/shipped/coil$ext"
 cp "$bin/libcoil.a" "$work/shipped/libcoil.a"
 release_coil="$coil"
 coil="$work/shipped/coil$ext"
-said="$(env -u COIL_RT_LIB "$coil" package --root "$stdlib" "$work/app.coil" -o "$work/shipped-aot$ext" 2>&1)"
+said="$(env -u COIL_RT_LIB "$coil" package --runtime rust --root "$stdlib" "$work/app.coil" -o "$work/shipped-aot$ext" 2>&1)"
 echo "$said"
 if [[ "$said" != *shipped*libcoil.a* ]]; then
     echo "::error::coil package did not link the libcoil.a beside it"

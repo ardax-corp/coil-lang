@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Compare `coil package --runtime coil` with the ordinary runtime.
+"""Compare a packaged program's two runtimes: `coil package --runtime coil`
+(the default, written in Coil) and `--runtime rust` (`libcoil.a`).
 
 Each program is packaged twice (with its `test`s, when it has no `main`) and
 both executables run: stdout, stderr and the exit status must match. A
@@ -10,7 +11,7 @@ needs. Give the roots and grants the programs need after `--`:
         -A --root examples/src --root ../coil-stdlib/src
 
 `--target` builds the Coil side for another target, linked by `--cc` and run
-by `--runner`; the ordinary side stays the host's.
+by `--runner`; the Rust side stays the host's.
 
 Two header lines name this cell (`coil-runtime`), beside `coil test`'s own
 `// @flags`, `// @memory` and `// @needs`:
@@ -165,7 +166,7 @@ def observe(coil, file, head, extra, timeout, cross):
     with tempfile.TemporaryDirectory(prefix="coil-parity-") as tmp:
         base = [coil, "package", str(file), "--include-tests", "--contracts", "all", *flags, *extra]
         apps = []
-        for name, mode, env in (("hosted", [], None), ("coil", ["--runtime", "coil", *cross.flags], cross.env)):
+        for name, mode, env in (("rust", ["--runtime", "rust"], None), ("coil", ["--runtime", "coil", *cross.flags], cross.env)):
             app = os.path.join(tmp, name + EXE)
             out = run([*base, *mode, "-o", app], 600, env)
             if out is None or out.returncode or not os.path.exists(app):
@@ -179,7 +180,7 @@ def observe(coil, file, head, extra, timeout, cross):
             ends = [once([*cross.runner * i, app], args, given, timeout) for i, app in enumerate(apps)]
             told = f"with {args}: " if args else ""
             if ends[0] is None:
-                return "skipped", f"{told}the hosted executable timed out"
+                return "skipped", f"{told}the Rust runtime's executable timed out"
             if ends[1] is None:
                 return "differs", f"{told}timed out"
             for what in ends[0]:
