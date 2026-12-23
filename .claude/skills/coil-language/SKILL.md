@@ -64,8 +64,10 @@ test("copy versus borrow") {
 }
 ```
 
-E0141 on the write to `b` is intentional here. A borrow would change the result.
-Use `for mut item in items` for in-place updates. A lambda names its
+The write to `b` copies it and warns `E0141`; a borrow would change the
+result. Use `for mut item in items` to update the objects of a `Vec` in
+place (`mut` over `int` or another copied value is `E0150`: assign back with
+`items[i] = …`). A lambda names its
 captures explicitly (`fn (int n) use (k) => n + k`). Use `use (mut xs)`
 only when the borrow can stay local. Escaping borrows can trigger E0149.
 
@@ -80,13 +82,15 @@ only when the borrow can stay local. Escaping borrows can trigger E0149.
 | Enums | `enum E { A, B(int) }`. Prefer `E::B(x)`. Bare `Some`, `None`, `Ok`, `Err` require unambiguous resolution. For scalar-backed enums and pattern forms see [reference.md](reference.md). |
 | Match | `match opt { Option::Some(n) => n, Option::None => 0 }`. Use `default` to discard the remaining cases or an identifier to bind the value. Use `_` only inside a pattern (`Result::Err(_)`). |
 | Errors | `raise e` returns `Result::Err(e)`. Propagate with `?` or handle with `match`. An `Err` escaping `main` prints a panic and exits nonzero (see `tests/main_result_err_cli.rs`). A child task panic fails its task and scope. |
-| Classes | `class C { … }`, `impl C { … }`, `new C(…)` — prefer methods for type-tied ops; methods have implicit `self` and need `pub` for outside calls. An inherent `fn drop()` finalizes once |
-| Traits | `trait Area<T> { fn area(T x) -> int; }`, `impl Area for Sq { … }`. Call a trait method as `x.area()` or `Area::area(x)` (both lower to the same call; the qualified form picks between traits sharing a name). A bare `area(x)` is not a trait call (`E0153`). Static trait methods: `Sq::make()`, `T::make()` or `Make::make()` |
+| Classes | `class C { pub x: int, y: int }` (fields are `name: Type`, private unless `pub`, `E0128`), `impl C { … }`, `new C(1, 2)` (fields in order). Prefer methods for type-tied ops; methods have implicit `self` and need `pub` for outside calls; `pub static fn make() -> C` is called as `C::make()`. An inherent `fn drop()` runs once, when the last reference goes (scope end) |
+| Traits | `trait Area<T> { fn area(T x) -> int; }`, `impl Area for Sq { … }`. Call a trait method as `x.area()` or `Area::area(x)` (both lower to the same call; the qualified form picks between traits sharing a name). A bare `area(x)` is not a trait call (`E0153`). A static trait method is declared `static fn make() -> T {}` and implemented as `pub static fn make()`; call it `Sq::make()`, `T::make()` or `Make::make()` (the expected type picks the instance) |
 | Modules | `use path::{a, b};`, `mod foo;` (load without binding) |
 | FFI | `extern "lib" { fn …; }` (custom library stem, see coil-project for grants; `ffi::types::{Bytes, ConstBytes}` for buffers); load at run time with the coil-ffi package (`use coil_ffi::{Library}`) |
 | Attributes | `#[derive(Show, Eq, Ord, Hash, Default, Send, Sensitive)]` (composes with `#[repr(int)]` on scalar enums), user derives and attribute macros (below); tests are `test("desc") { … }` only |
 | Macros | `derive Name(TypeDecl t) -> Code attrs(helper) { … }`, `attr name(FnDecl f, int by) -> Code { … }` and `macro name(Expr a, Vec<Expr> rest) -> Code { … }` (used as `name!(…)` in expression, statement or item position) run at compile time; build output with `quote items\|expr\|stmts\|type { … ${x} … $(xs),* }` (`use macro::{TypeDecl, Expr, Code, lit, raw, ident}`). Import with `use`; a module cannot use its own macros. IO needs separate [compile-time grants](../../../docs/internals/macros.md#compile-time-io). Use `coil dissect --expand` to inspect output. |
 | Type query | `typeof expr` → compile-time FQN string (not evaluated at runtime); unary prefix, so `typeof x == "int"` compares the name |
+| Compile time | `comptime f(32)` evaluates a call while compiling (calls with constant arguments fold on their own within a budget; `E0138` notes one that ran too long). `comptime if target::os() == "windows" { … } else { … }` compiles one branch. `static let log: string = "";` is a module-level mutable |
+| Integers | `int` is 64-bit and overflow panics; floats are IEEE. For wrapping, checked or saturating arithmetic use coil-stdlib `arith` (`use arith::{Wrapping};` then `x.wrapping_add(1)`) |
 
 Named call-site args: positional prefix then `f(name: v)`. Rest: trailing `T... xs`. Spread: `f(...pack)`.
 
@@ -114,7 +118,9 @@ userland modules. Prelude is auto-injected.
 | `entropy` | `use entropy::{bytes};` | `bytes(n) -> Vec<byte>` from the OS CSPRNG, no grant |
 | `key_index` | `use key_index::{table, probe, insert, find, eq_mode};` | insertion-ordered hash index over `Vec<int>`s for any `Hash + Eq` key; usually through stdlib `collections::index::KeyIndex` / `HashMap` ([key-index.md](../../../docs/internals/key-index.md)) |
 | `time` | `use time::{…}` via [coil-time](https://github.com/ardax-corp/coil-time) | pure Coil calendar/format package; not a virtual module |
-| `gc` | `use gc::{root, weak, collect};` | `Root` keeps a value alive. `Weak` permits the value to be freed |
+| `gc` | `use gc::{root, weak, collect};` | `Root` keeps a value alive. `Weak` permits the value to be freed. `collect()` runs the cycle collector |
+| `signal` | `use signal::{Signal, Action};` | `signal::on(Signal::Interrupt, handler)` runs a handler on Ctrl+C / `SIGTERM`; `defer`s run on stop ([signals.md](../../../docs/internals/signals.md)) |
+| `target` | `use target;` | facts of the build target fixed while compiling: `target::os()`, `arch()`, `defined("NAME")` / `value("NAME")` for `--define`; use in `comptime if` |
 | `mem::raw` | `use mem::raw::{load64, store64};` | loads, stores, `cas64`, `fetch_add64`, `copy` on an `int` address; needs `--allow-memory` (not in `-A`). Memory strategies, regions, `#[no_alloc]`: [reference.md](reference.md#attributes) |
 
 `byte` is 0..=255; integer literals coerce under `byte` / `Vec<byte>` / `[byte; N]` expectations.
@@ -159,7 +165,7 @@ For harness headers, negative tests and engine comparisons see
 | Modules | `examples/modules.coil` |
 | Coroutines | `examples/coro.coil` |
 | FFI | `examples/ffi_extern.coil` (extern block), `examples/ffi_sum.coil`, `examples/ffi_callback.coil` |
-| GC `fn drop()` | `examples/finalizer.coil` |
+| `fn drop()` | `examples/finalizer.coil` |
 | Full catalog | [examples](https://github.com/ardax-corp/coil-website/blob/main/src/content/docs/manual/examples.md) (`/docs/manual/examples`) |
 
 Tutorial path: [getting-started](https://github.com/ardax-corp/coil-website/blob/main/src/content/docs/manual/getting-started.md) (`/docs/manual/getting-started`) → chapters 01–11.

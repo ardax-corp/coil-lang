@@ -1391,6 +1391,43 @@ int main(void) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A program with both `main` and an `extern fn` defines both: the
+    /// desktop runs `main`, a host calls the export (#3512).
+    #[test]
+    fn an_object_defines_main_and_extern_fns() {
+        on_each_runtime(an_object_defines_main_and_extern_fns_on);
+    }
+
+    fn an_object_defines_main_and_extern_fns_on(runtime: &[&str]) {
+        let dir = temp_dir("emit_obj_main_export");
+        let obj = dir.join("app.o");
+        let src = "use io::sync::println;\nuse string::format;\n\
+                   extern fn frame(int n) -> int {\n    return n + 1;\n}\n\
+                   extern fn unused(int n) -> int {\n    return n * 3;\n}\n\
+                   fn main() {\n    let _ = println(format(\"frame %i\", frame(1)));\n}\n";
+        let o = package_to(&dir, &obj, src, &[&["--emit", "obj"], runtime].concat());
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        if cfg!(unix) {
+            let nm = Command::new("nm").arg("-g").arg("--defined-only").arg(&obj).output().expect("spawn nm");
+            let syms = String::from_utf8_lossy(&nm.stdout);
+            for want in ["main", "frame", "unused"] {
+                let mangled = if cfg!(target_os = "macos") { format!("_{want}") } else { want.to_string() };
+                assert!(syms.lines().any(|l| l.split_whitespace().last() == Some(mangled.as_str())), "`{want}` not defined in:\n{syms}");
+            }
+        }
+        let bin = std::env::var("CARGO_BIN_EXE_coil").unwrap();
+        let rt = build_matching_coil_rt(Path::new(&bin));
+        let exe = dir.join("app");
+        if runtime.contains(&"rust") {
+            link(&[&obj, &rt], &exe);
+        } else {
+            link(&[&obj], &exe);
+        }
+        let run = run_with_timeout(&exe, RUN_SECS);
+        assert_eq!(c_stdout(&run), "frame 2\n", "{}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An object for the host's link carries DWARF for its code: the line
     /// table names the source file, and each function has its Coil name
     /// (docs/internals/embedding.md, phase 6). It still links and runs.

@@ -8978,6 +8978,9 @@ impl Compiler {
         if has_main || !no_mir.is_empty() {
             let mut roots = if has_main {
                 let mut roots = vec!["main".to_string()];
+                // A host calls each `extern fn` through its C entry; no
+                // body does (#3512).
+                roots.extend(self.exports.iter().map(|x| x.function.clone()));
                 // Startup calls these; no body does.
                 roots.extend(self.startup_steps.iter().map(|s| s.body.clone()));
                 // An `extern fn` is called from C, under its symbol (#3512).

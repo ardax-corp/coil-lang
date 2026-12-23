@@ -25,16 +25,19 @@ cell() {
     # inlining drops CALL targets); run the unoptimized pipeline too.
     O0) $run -- --engine native -O 0 $FLAGS ;;
     leak-smoke)
-      # Each corpus process gets 256 MiB of address space above the
+      # Each corpus process gets 320 MiB of address space above the
       # harness's own code, one job and one malloc arena: a thread's
       # own arena reserves 64 MiB of address space, so whether a deep
       # test fits would depend on the order of the files. A leak
       # grows far past this; a million-frame recursion on the
       # interpreter takes about 128 MiB.
+      # 64 of the 320 MiB are for the reactor's threads: each reserves
+      # an 8 MiB stack, and how many are alive (up to eight were) is a
+      # matter of timing (#3543).
       # Parked frames, because a fiber's reserved stack counts as
       # address space with nothing behind it.
       code_kb=$(( $(size -d harness-bin/coil-test | awk 'NR==2 {print $4}') / 1024 ))
-      MALLOC_ARENA_MAX=1 COIL_NO_FIBERS=1 $run -j 1 --limit-as-kb $(( code_kb + 262144 )) -- --engine mir --cell leak-smoke $FLAGS ;;
+      MALLOC_ARENA_MAX=1 COIL_NO_FIBERS=1 $run -j 1 --limit-as-kb $(( code_kb + 327680 )) -- --engine mir --cell leak-smoke $FLAGS ;;
     # The cycle collector at every safepoint, after a check that
     # no heap word names a freed object and no count is below the
     # heap words that own it (`Heap::rc_check`). The memory corpus
