@@ -1,0 +1,99 @@
+# Automatic regions and stack slots
+
+Plan for removing heap allocations the compiler can see die together
+(automatic regions), then the ones a callee only borrows (stack slots).
+Started 2026-12-23 on main `0f4a80d`.
+
+## Where the allocations are
+
+`COIL_ALLOC_CENSUS=1` (with `coil --mir`) sorts every allocation the MIR
+makes by where its object goes (`compiler/src/mir/alloc_census.rs`);
+`COIL_ALLOC_CENSUS_WHY=1` names the use that let it escape. Runs on the
+dashboard benchmarks and the realistic workloads (`-O aggressive`,
+`--auto-par off`, reduced inputs):
+
+| Workload | Stays in its body | Only passed to a callee | Handed back to the caller |
+|---|---|---|---|
+| 18 kernel benches | 0 | 0 | binary_trees 100%, rest negligible |
+| binary_trees | 0 | 0 | 100%, then stored in the parent node |
+| interp | 0 | 0 | 100%, AST nodes stored in their parent |
+| logparse | 0 | 0 | 100%, then pushed into `split_byte`'s result |
+| wordfreq, csv_group | 0 | 0 | about 55%, the same `split_byte` push |
+| json_walk | 0 | at most 16% | 52%, values stored in their parent |
+
+An allocation that stays in its body is already gone: field SROA
+(`hir/query.rs`), `readonly_sroa`, `tuple_sroa`, `enum_sroa`, `slice_sroa`
+and `phi_sroa` remove every one the census can see. What is left is made in
+one function and kept by another, mostly as a node of a tree that dies all
+at once, or an element of a per-line batch. Objects the runtime makes
+(strings, `Vec` storage) are not in this count.
+
+Freeing those trees is the cost: `coil_rc_tree` is 41% of binary_trees'
+instructions (AOT, depth 16, callgrind). Putting its trees in an arena
+region by hand (a region clone of `bottom_up` called inside
+`#[memory(Arena)] region { }`) removes that, but costs more than it saves
+today: +73% instructions, 2.2x the time. Both runtimes walk every region
+object at the region's end (the Rust runtime's `Heap::region_exit`, the
+Coil runtime's per-object list in `rt.coil`), so a region is as dear per
+object as freeing it, plus its own bookkeeping.
+
+## Steps
+
+### 1. Cheap region exit (both runtimes)
+
+- A *closed* region's end gives its chunks back without visiting its
+  objects. A region is closed when nothing in it holds a counted heap
+  object and no object in it owns a buffer: the compiler proves it per
+  region (step 4) and passes it to the exit.
+- The runtime keeps a *dirty* bit per open region, set when one of its
+  allocations falls back to the heap (a type with a `drop`, the gate shut,
+  a shape native code does not bump) or makes an object with a buffer. A
+  dirty region takes the full walk, so a wrong guess costs time, never
+  memory.
+- The Coil runtime bumps region objects into chunks of the region's own,
+  as the Rust runtime does, instead of listing heap slots.
+- Closing the outermost region clears the region cursors, so no later
+  allocation bumps into chunks it gave back.
+- An unwind past a region's frame closes the region (full walk).
+
+### 2. Region-capable functions (HIR)
+
+A function is *region-capable* when its result is fresh
+(`!Summary::shared_beyond_args`) and the objects its result reaches never
+escape another way. Its *result sites* are the `Make`s and the calls of
+region-capable functions whose values its result may reach. A coroutine, a
+body with a `region { }` of its own, and one whose effects may park or
+yield are not region-capable.
+
+### 3. Region clones
+
+`f$region` is `f` with its result sites flagged `HirFlags::REGION` and its
+result-feeding calls retargeted to their own clones. Only code inside a
+region calls a clone, so the region hook always has the right region open.
+A temporary of the clone that is not a result site stays in the heap.
+
+### 4. Region inference (callers)
+
+A statement, or a loop body's iteration, becomes a region when a call of a
+region-capable function in it makes a result that nothing reads once the
+scope ends (the escape facts' `region::mark` test, with the call as the
+site). The scope gets `RegionEnter` / `RegionExit` and the call goes to the
+clone. A scope is refused when any other region-flagged allocation in it
+(of an enclosing clone) may outlive it, or when it may suspend. The exit is
+closed when the region's object types hold only numbers, immortal objects
+(unit variants) and results of region clones.
+
+### 5. Safety
+
+Escaping-case tests: a region result stored into an outer variable, a
+static, a parameter's object, returned, captured by a closure, sent to a
+thread, held by a `Vec` made outside, a panic inside the region, a
+generator or task inside it. Gates: rc-check, the leak smoke, MIR verify,
+the memory-arena and memory-gc cells, both engines.
+
+### 6. Stack slots (after regions merge)
+
+An object a callee only borrows (`Summary::escapes` / `keeps` clear for
+that argument) lives in its caller's frame. The runtime looks objects up by
+slab address in about 200 places, so it must recognise a frame object
+first; the census puts this at most 16% of json_walk's allocations.
