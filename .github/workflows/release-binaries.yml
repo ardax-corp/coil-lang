@@ -58,8 +58,7 @@ jobs:
       triple: ${{ matrix.triple }}
       ref: ${{ inputs.ref }}
       publish: ${{ inputs.publish || (startsWith(github.ref, 'refs/tags/v') && github.ref_name || '') }}
-    # platform.yml's publish job asks for contents: write; a called workflow
-    # cannot ask for more than its caller grants, even for a job that is
-    # skipped.
+    # For platform.yml's publish step; a called workflow cannot ask for more
+    # than its caller grants, also when it does not publish.
     permissions:
       contents: write
