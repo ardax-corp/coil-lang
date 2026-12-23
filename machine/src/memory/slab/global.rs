@@ -203,9 +203,11 @@ pub(super) fn owner_of_slot(addr: u64) -> Option<HeapId> {
 /// # Safety
 /// `record` was a directory entry.
 pub(super) unsafe fn names_slot(record: *const Chunk, addr: u64) -> bool {
-    let c = unsafe { &*record };
-    let start = c.ptr as u64;
-    addr >= start && addr < start + CHUNK as u64 && slot_at(&c.meta, addr - start)
+    // The record may be a gone chunk's that a new table is writing, hence
+    // the atomic read; the rest is read only for the chunk that has `addr`.
+    let ptr = unsafe { &*std::ptr::addr_of!((*record).ptr).cast::<AtomicPtr<u8>>() };
+    let start = ptr.load(Ordering::Acquire) as u64;
+    addr >= start && addr < start + CHUNK as u64 && slot_at(unsafe { &(*record).meta }, addr - start)
 }
 
 /// Whether offset `off` of a chunk with `meta` starts a whole slot.
