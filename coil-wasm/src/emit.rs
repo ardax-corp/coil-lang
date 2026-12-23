@@ -454,7 +454,8 @@ mod park_at {
     pub const PARKED: usize = 1;
     pub const RESUME: usize = 2;
     pub const RESUME_WORD: usize = 3;
-    // 4: `resume_how`, which `coil_native_park_how` reads.
+    /// `resume_how`, which `coil_native_park_how` reads.
+    pub const RESUME_HOW: usize = 4;
     pub const GEN_HOMES: usize = 5;
     pub const GEN_MASK: usize = 6;
 }
@@ -1973,6 +1974,9 @@ impl<'a> Lower<'a> {
         self.ctx();
         self.call_helper("coil_native_park_how");
         self.c.local_set(self.t0);
+        if let MirInst::Yield { from: true, value, .. } = inst {
+            self.close_delegate(*value, site);
+        }
         // A close or a cancel unwinds from here.
         self.check(site);
         self.c.local_get(self.t0).i64_const(machine::native::RESUME_VALUE as i64).raw(enc::I64_EQ).if_();
@@ -1983,6 +1987,29 @@ impl<'a> Lower<'a> {
         }
         self.ctx.pop();
         self.c.end();
+        self.ctx.pop();
+        self.c.end();
+    }
+
+    /// A `yield from h` resumed with a close (`t0` is
+    /// [`machine::native::RESUME_CLOSE`]): close the delegate `h` first, so
+    /// its `defer`s run before this frame's, innermost first, as the MIR
+    /// interpreter's parked frames unwind (#3529, coil-native's
+    /// `close_delegate` for #3489). The close then goes on from this frame;
+    /// a panic in a delegate's `defer` leaves as one.
+    fn close_delegate(&mut self, h: ValueId, site: u64) {
+        let close = machine::native::RESUME_CLOSE as i64;
+        self.c.local_get(self.t0).i64_const(close).raw(enc::I64_EQ).if_();
+        self.ctx.push(Frame::If);
+        self.ctx();
+        self.c.i64_const(0).i64_store(self.env.ctx_bail);
+        self.host_call(common::CORO_CLOSE_ID, 0, &[h], site);
+        // Raise the close again, as `coil_native_park_how` did.
+        self.ctx();
+        self.c.i64_const(close).i64_store(self.env.park[park_at::RESUME_HOW]);
+        self.ctx();
+        self.call_helper("coil_native_park_how");
+        self.c.local_set(self.t0);
         self.ctx.pop();
         self.c.end();
     }
