@@ -15,7 +15,7 @@ Read when you need syntax detail beyond SKILL.md. User docs live in [coil-websit
 
 ## Function values and calls that look alike
 
-- A bare `Owner::m` is the static method's function value (`let f = Src::inc; f(4)`); the call needs `()` (`Src::inc(4)`). A bare trait method (`T::make`, `Make::make`) has no value: `E0119`. `let c: Counter = Counter::fresh;` is `E0102` (add `()`).
+- A bare `Owner::m` is the static method's function value (`pub static fn inc(int x)`: `let f = Src::inc; f(4)`); the call needs `()` (`Src::inc(4)`). `Owner::m` of an instance method is `E0119` (call it on a value). A bare trait method (`T::make`, `Make::make`) has no value: `E0119`. `let c: Counter = Counter::fresh;` is `E0102` (add `()`).
 - `o.f(x)` on a field `f` of function type calls the function, unless the type has a method `f` (the method wins). `o.n(4)` on a field that is not a function is `E0104`.
 - A ground annotation on a `let` of a generic function fixes its type: `let f: int -> int = id;` (`fn id<T>(T x) -> T`); `f("a")` is then a type error. Without an annotation, or with a `forall` one, `f` keeps its generic type.
 - `==` on two bare-trait existentials (`let x: Tr = …`) needs an `Eq` the trait gives its values (`trait Tr<S: Eq>`); without it `E0119`. Values of different types are never equal.
@@ -24,7 +24,7 @@ Read when you need syntax detail beyond SKILL.md. User docs live in [coil-websit
 
 ## Show output (`%v`, `x.show()`, `Show::show(x)`)
 
-One rule: a `string` is never quoted or escaped, alone or inside anything, and `%s` and `%v` print a string the same. So `(1, "a")` shows as `(1, a)`, `["a", "b"]` as `[a, b]`, `Some("a")` as `Some(a)`, `{x: 1, s: "a"}` as `{ s: a, x: 1 }` (fields in name order), and a derived `Show` class `Person { name, age }` as `Person { name: Ann, age: 3 }` (fields in declaration order). A payload enum shows as `Tok::Word(hi)`, `Tok::Pair(hi, 2)`. Output cannot tell `"1"` from `1`; build the quotes yourself (`"\"" + s + "\""`) when it matters. A bare `show(x)` is `E0153`.
+One rule: a `string` is never quoted or escaped, alone or inside anything, and `%s` and `%v` print a string the same. So `(1, "a")` shows as `(1, a)`, `["a", "b"]` as `[a, b]`, `Some("a")` as `Some(a)`, `{x: 1, s: "a"}` as `{ s: a, x: 1 }` (fields in name order), and a derived `Show` class `Person { name, age }` as `Person { name: Ann, age: 3 }` (fields in declaration order). A payload enum with `#[derive(Show)]` shows as `Tok::Word(hi)`, `Tok::Pair(hi, 2)`; without the derive only the case name prints (`Tok::Word`). Output cannot tell `"1"` from `1`; build the quotes yourself (`"\"" + s + "\""`) when it matters. A bare `show(x)` is `E0153`.
 
 ## Expression forms
 
@@ -44,7 +44,7 @@ raise       raise "msg"        // catchable Result::Err (not process abort)
 panic       panic "msg"        // fails the current task or top-level run
 try?        expr?              // Result early return
 default     expr ?? default
-optional    expr?.field
+optional    expr?.field             // Option<field type>: None when expr is None
 range       0..10, 0..=10
 for         for x in iter { … }
 ```
