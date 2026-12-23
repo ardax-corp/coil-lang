@@ -7,9 +7,10 @@ name: cross
 # under wine and on a Windows runner, the Mach-O ones on a macOS runner
 # (x86_64 under Rosetta 2).
 #
-# Called after release-binaries in the same run (edge.yml gates the edge
-# release on it; cross-platform.yml runs both for pull requests that change
-# the kits or the cross link).
+# Called after release-binaries in the same run, by edge.yml and, for pull
+# requests that change the kits or the cross link, by cross-platform.yml. A
+# platform whose build failed has no kit there and is skipped here: its own
+# build reports it.
 
 on:
   workflow_call:
@@ -90,8 +91,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y qemu-user
           check() { got="$("$@" | tr -d '\r')"; echo "$got"; [[ "$got" == "$WANT" ]]; }
-          check out/hello-x86_64-unknown-linux-musl
-          check qemu-aarch64 out/hello-aarch64-unknown-linux-musl
+          x86=out/hello-x86_64-unknown-linux-musl
+          arm=out/hello-aarch64-unknown-linux-musl
+          if [[ -f $x86 ]]; then check "$x86"; else echo "::warning::no x86_64 musl kit"; fi
+          if [[ -f $arm ]]; then check qemu-aarch64 "$arm"; else echo "::warning::no aarch64 musl kit"; fi
 
       - name: Run (windows-gnu, wine)
         if: steps.has.outputs.yes == 'true'
@@ -144,6 +147,10 @@ jobs:
       - name: Run
         shell: bash
         run: |
+          if [[ ! -f "out/${{ matrix.exe }}" ]]; then
+            echo "::warning::no ${{ matrix.triple }} kit in this run: nothing to check"
+            exit 0
+          fi
           chmod +x "out/${{ matrix.exe }}"
           if [[ "$RUNNER_OS" == macOS ]]; then
             codesign -v "out/${{ matrix.exe }}" && echo "ad-hoc signature verifies"
