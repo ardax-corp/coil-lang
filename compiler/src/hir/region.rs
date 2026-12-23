@@ -30,6 +30,7 @@ use std::collections::HashSet;
 
 use super::escape::{CallLookup, Escape, Src};
 use super::{Builtin, HirBody, HirId, HirKind, HirModule};
+use crate::typechecking::ty;
 use crate::hir::HirFlags;
 
 /// Bit the escape facts share among their later sites.
@@ -162,6 +163,94 @@ fn flag(body: &HirBody, e: &Escape<'_, '_>, mut flagged: Vec<HirId>) -> Option<H
         out.exprs[m.0 as usize].flags.insert(HirFlags::REGION);
     }
     Some(out)
+}
+
+/// `body` with a region opened around each statement whose call of a
+/// function with a heavy region clone (`heavy`) makes a result that dies in
+/// it (step 4 of `docs/internals/auto-regions.md`), its objects flagged as
+/// [`mark`] flags a written region's. A statement that may leave early
+/// (`return`, `break`, `continue`, a `yield`) or holds a region of its own
+/// is left alone, and so is one whose result outlives it. `None` when no
+/// region is opened.
+pub(super) fn infer(module: &HirModule, body: &HirBody, lookup: &CallLookup<'_>, heavy: &dyn Fn(HirId) -> bool) -> Option<HirBody> {
+    if body.is_coro {
+        return None;
+    }
+    let leaves = |root: HirId| {
+        let mut out = false;
+        body.visit_ids(root, &mut |i| {
+            out |= matches!(
+                body.expr(i).kind,
+                HirKind::Return(_)
+                    | HirKind::Break
+                    | HirKind::Continue
+                    | HirKind::Yield { .. }
+                    | HirKind::Resume { .. }
+                    | HirKind::Defer { .. }
+                    | HirKind::Builtin { op: Builtin::RegionEnter | Builtin::RegionExit, .. }
+            );
+        });
+        out
+    };
+    let calls = |root: HirId| {
+        let mut out = false;
+        body.visit_ids(root, &mut |i| out |= matches!(body.expr(i).kind, HirKind::Call { .. }) && heavy(i));
+        out
+    };
+    let mut out = body.clone();
+    // Each opened region's enter and exit nodes.
+    let mut opened: Vec<(HirId, HirId)> = Vec::new();
+    for i in 0..body.exprs.len() {
+        let HirKind::Block { stmts, tail } = &body.exprs[i].kind else { continue };
+        let mut next = Vec::with_capacity(stmts.len());
+        let mut changed = false;
+        for &stmt in stmts {
+            if calls(stmt) && !leaves(stmt) {
+                let span = body.expr(stmt).span;
+                let enter = out.push_new(HirKind::Builtin { op: Builtin::RegionEnter, args: Vec::new() }, Some(ty::unit()), span);
+                let exit = out.push_new(HirKind::Builtin { op: Builtin::RegionExit, args: Vec::new() }, Some(ty::unit()), span);
+                next.extend([enter, stmt, exit]);
+                opened.push((enter, exit));
+                changed = true;
+            } else {
+                next.push(stmt);
+            }
+        }
+        if changed {
+            out.exprs[i].kind = HirKind::Block { stmts: next, tail: *tail };
+        }
+    }
+    if opened.is_empty() {
+        return None;
+    }
+    let marked = mark(module, &out, lookup)?;
+    // A region that flags nothing costs its enter and exit: it goes. The
+    // flags themselves are [`mark`]'s once the body's frees are in.
+    let flagged: Vec<HashSet<HirId>> = regions(&marked);
+    let mut kept = false;
+    for (enter, exit) in opened {
+        let inside = flagged.iter().find(|nodes| marked_region(&marked, enter, exit, nodes));
+        if inside.is_some_and(|nodes| nodes.iter().any(|&n| marked.expr(n).flags.contains(HirFlags::REGION))) {
+            kept = true;
+        } else {
+            for id in [enter, exit] {
+                out.exprs[id.0 as usize].kind = HirKind::Block { stmts: Vec::new(), tail: None };
+            }
+        }
+    }
+    kept.then_some(out)
+}
+
+/// Whether `nodes`, one of [`regions`], is the region `enter` opens and
+/// `exit` closes: the statements of the block that holds both.
+fn marked_region(body: &HirBody, enter: HirId, exit: HirId, nodes: &HashSet<HirId>) -> bool {
+    body.exprs.iter().any(|e| match &e.kind {
+        HirKind::Block { stmts, .. } => match (stmts.iter().position(|&s| s == enter), stmts.iter().position(|&s| s == exit)) {
+            (Some(a), Some(b)) if a + 2 == b => nodes.contains(&stmts[a + 1]),
+            _ => false,
+        },
+        _ => false,
+    })
 }
 
 /// Function `body` as its region clone runs it, inside a region of its

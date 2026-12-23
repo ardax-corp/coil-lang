@@ -106,6 +106,22 @@ clone. A scope is refused when any other region-flagged allocation in it
 closed when the region's object types hold only numbers, immortal objects
 (unit variants) and results of region clones.
 
+As built: a clone is *heavy* when it calls itself or another heavy clone
+for its result, or makes its objects in a loop; with no written region in
+its module, only a heavy clone is made. `hir::region::infer` opens a region
+around each statement that calls a heavy clone, before early frees run (a
+free splits a call from the statement its result dies in), and keeps one
+only where `mark` flags something in it. A statement that may leave early
+(`return`, `break`, `continue`, `yield`) gets none. Only a counting
+program with escape analysis on and no debugger gets them.
+
+Callgrind, AOT on the runtime in Coil, with and without: `binary_trees`
+(`--fold-calls off`) 38.6 million instructions down to 30.7 million
+(-20%). `csv_group`, `interp`, `json_decode`, `json_walk`, `logparse`,
+`wordfreq`, `binary_trees_iter`, `enum_churn`, `enum_payload_walk` and
+`coro_objects` are within 0.01%. Making every clone heavy cost
+`csv_group` 4.7% (a region per parsed field).
+
 ### 5. Safety
 
 Escaping-case tests: a region result stored into an outer variable, a
