@@ -42,7 +42,7 @@ the places [cross-targets.md](cross-targets.md) lists (`targets/` beside
 | File | Kits | What |
 |---|---|---|
 | `kit.toml` | all | see below |
-| `libcoil.a` | all | the runtime (`scripts/build_runtime.sh`) |
+| `libcoil.a` | all | the Rust runtime, for `--runtime rust` (`scripts/build_runtime.sh`) |
 | `libcoil_load.a` | all | the JIT-loading embedding library (`coil-load`) |
 | `coil-embed[.exe]` | all | the JIT runner, for `--no-aot --target` |
 | `crt1.o crti.o crtbegin.o crtend.o crtn.o libc.a`, `libgcc.a` | musl | Rust's self-contained musl set; Alpine gcc's libgcc for the runtime's C code (aarch64 outline atomics) |
@@ -71,7 +71,8 @@ MSYS2 UCRT64 files the runtime was compiled against.
 
 **macOS** needs no SDK. `libSystem.tbd` is a TAPI v4 text stub for
 `/usr/lib/libSystem.B.dylib` naming what the runtime imports (`nm` of
-`libcoil.a`: undefined minus defined), the C calls Cranelift may emit in a
+`libcoil.a`: undefined minus defined), the C functions the runtime written in
+Coil declares (`rt.coil`), the C calls Cranelift may emit in a
 program object (`memcpy`, `floor`, `fma`...) and `dyld_stub_binder`. It is
 regenerated from the runtime on every build, so it cannot go stale, and no
 Apple file is copied. iconv symbols go to `libiconv.tbd`

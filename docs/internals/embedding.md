@@ -378,12 +378,11 @@ those buffers keep their existing allocation paths. Use
 Guarded stacks require OS protection. Neither interface replaces the
 collectors or the compiler's ownership rules.
 
-### The runtime written in Coil
+### The two runtimes
 
-`coil package --emit lib --runtime coil` puts the runtime written in Coil in
-the library, so the host links no `libcoil.a`
-([coil-runtime-aot.md](coil-runtime-aot.md)). The header and the behaviour
-are the same. Of a host's chunk allocator it asks for 17 times 64 KiB at a
+The library holds the runtime written in Coil
+([coil-runtime-aot.md](coil-runtime-aot.md)); `--runtime rust` puts a copy of
+`libcoil.a` in it instead. The header and the behaviour are the same. Of a host's chunk allocator the Coil runtime asks for 17 times 64 KiB at a
 time, which holds 16 aligned chunks wherever it starts; at the end of the
 runtime all of it goes back.
 

@@ -99,7 +99,7 @@ Full-suite commands (what CI runs) are listed in AGENTS.md "Commands".
 | Perf | `./scripts/poop_baseline.sh` (precompiled `coil run` on mandelbrot/tak/nsieve/binary_trees). Build flagships with `--fold-calls off`, or call folding turns `main` into a constant. If an opt does not fire on them, add `examples/perf` hit benches and prove those: an identical flagship `.ccoil` is not a skip. Prefer alloc reduction. **No PGO.** |
 | Debug info | `coil debug`, `coil dissect` |
 | Formatting | `coil fmt` |
-| Packaged apps | `coil package` links an AOT executable; `--no-aot` uses the `coil-embed` JIT runner |
+| Packaged apps | `coil package` links an AOT executable with the runtime written in Coil (`compiler/src/prelude/rt.coil`; `--runtime rust` links `libcoil.a`); `--no-aot` uses the `coil-embed` JIT runner |
 
 ## Feature work workflow
 

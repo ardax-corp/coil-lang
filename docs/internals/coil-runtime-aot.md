@@ -1,10 +1,12 @@
-# AOT without the Rust runtime (`--runtime coil`)
+# The runtime written in Coil
 
-`coil package --runtime coil` links a program with a runtime written in Coil
-(`compiler/src/prelude/rt.coil`) instead of `libcoil.a`: the same backend,
-the same object layouts, no Rust code in the executable, only the C library
-(`kernel32`, `ws2_32` and `bcrypt` on Windows). The ordinary runtime stays
-the default. Experimental (#3488).
+`coil package` links a program with a runtime written in Coil
+(`compiler/src/prelude/rt.coil`): no Rust code in the executable, only the C
+library (`kernel32`, `ws2_32` and `bcrypt` on Windows).
+`--runtime rust` links the Rust runtime (`libcoil.a`) instead: the same
+backend and the same object layouts. A program the Coil runtime cannot run
+(see [Limits](#limits)) fails to package, and the message names that flag;
+nothing changes the runtime on its own.
 
 ## Shape
 
@@ -14,7 +16,7 @@ the default. Experimental (#3488).
   layout. Each body is a plain function with the context first, `#[no_alloc]`
   and on whole words.
 - **How native code reaches it.** Each `coil_native_*` helper and host
-  group the ordinary runtime exports resolves to the Coil body that
+  group the Rust runtime exports resolves to the Coil body that
   implements it, defined in the same object.
 - **The context.** Native code keeps `NativeCtx` in its pinned register.
   The runtime makes one per thread and fills the fields native code reads
@@ -34,7 +36,7 @@ the default. Experimental (#3488).
 
 ## What it covers
 
-On Linux, macOS (both x86-64 and AArch64) and Windows (x86-64, MinGW), `coil package --runtime coil` covers counts,
+On Linux, macOS (both x86-64 and AArch64) and Windows (x86-64, MinGW) it covers counts,
 copy on write, `drop` (also of what is still live when `main` ends),
 strings, vectors, maps, matrix math, file I/O and the `fs` and `env`
 natives, contracts, function values of every shape, generators, tasks
@@ -79,7 +81,7 @@ write), or as a copy when it holds an object written in place. A slot freed
 on another thread than the one that made it joins the freeing thread's
 free list; a worker hands its lists to the pool between jobs. `main`, tasks
 and threads run on 256 MiB of reserved stack, so recursion goes as deep as
-on the ordinary runtime.
+on the Rust runtime.
 
 In a library (`--emit lib`, `HOST_CHUNKS`) whose host called
 `coil_set_chunk_allocator`, the chunks are the host's and lie anywhere
@@ -132,7 +134,7 @@ Under `--memory none` nothing is counted, freed or collected: the count
 operations are left out of the runtime (`KEEPS_ALL`), a write to a shared
 value always copies it, and native code's own frees stay off
 (`LAYOUT_HEAP_FREE_GATE`). A scope's end still runs the `drop`s its value
-owes, by the ordinary runtime's rule (`early_drops`): all of them, or none
+owes, by the Rust runtime's rule (`early_drops`): all of them, or none
 when one may keep a part of what it drops. `gc::collect()` does nothing there
 and under `--memory arena` (`NO_COLLECT`).
 
@@ -145,7 +147,7 @@ jobs of a `task::scope` or of auto-par, whose caller waits, lend their values
 by pointer (`x_lend`). A strategy with slot hooks of its own has one heap for
 all threads.
 
-A few operations take the ordinary runtime's shortcuts. `RcReuse` leaves a
+A few operations take the Rust runtime's shortcuts. `RcReuse` leaves a
 last owner's slot for the allocation that follows (`take`). `vec_fill` and
 `vec_extend_range` copy in one step, and equal words next to each other gain
 or lose their owners at once (`own_words`, `drop_elements`). A `Vec<float32>`
@@ -185,7 +187,7 @@ host's byte allocator when it gave one.
 Functions and tables get a section each, so the link drops what a program
 does not reach. The executable carries no archive, only the native lock
 `coil natives dump` reads: a stripped hello world is 190 KB, against 1.5 MB
-on the ordinary runtime.
+on the Rust runtime.
 
 What differs between systems is in one part of `rt.coil`, "The target
 system", as top-level `comptime if target::os()` blocks: the C functions
@@ -201,7 +203,7 @@ Windows it also moves the thread's stack bounds, which the system checks.
 
 A `#[memory_strategy(..)]` class may bring hooks of its own
 ([memory.md](memory.md)). The backend defines each as `coil_strategy_<name>`
-(`define_strategy_entries`), as it does for the ordinary runtime, and
+(`define_strategy_entries`), as it does for the Rust runtime, and
 `rt.coil` calls it where a `HOOK_*` constant is `true`. All are `false` in
 the source. For a program with hooks the runtime is compiled with theirs on
 (`compiler::macros::set_rt_strategy`), as a cache entry of its own, so any other
@@ -215,16 +217,21 @@ program pays nothing.
 | `cycle_keep`, `cycle_walk` | the cycle pass, once the owners outside it are known (`cy_kept`, `cy_policy`) |
 
 `cycle_walk` drives the cursor of `mem::slab` (`cycle_cursor`) over rows and
-edges as the ordinary runtime does. A walk that breaks its rules keeps
+edges as the Rust runtime does. A walk that breaks its rules keeps
 everything. A hook that takes no context gets the function that runs its
 memory natives (`st_service`).
 
-## Not there yet
+## Limits
 
 - C functions have to be linked into the executable (`--ffi-native`,
-  `--link-static` or the C library). A program that names a system library
-  of another system is refused, where the ordinary runtime panics at start.
+  `--link-static` or the C library): nothing opens a library at run time.
+  A program that names a system library
+  of another system is refused, where the Rust runtime panics at start.
 - `coil_runtime_load` belongs to the JIT and is not in such a library.
+- Of the variables the Rust runtime reads it knows `COIL_HASH_SEED`,
+  `COIL_BACKTRACE` and `COIL_MAX_WORKER_THREADS`. The rest report on or check that runtime
+  (`COIL_NATIVE_STATS`, `COIL_RC_LEAKS`, `COIL_ROOT_PARITY`): package with
+  `--runtime rust` to use them.
 - A strategy's `alloc_old`, `free`, `scan` and `next_slot` are never called
   (the build says so): this heap has no old space and gives no pages back.
 - Garbage that owes a `drop` stays while a job is in flight when the thread
@@ -233,7 +240,10 @@ memory natives (`st_service`).
   a collection: a `join` collects once the threads that ended allocated
   512 KiB (and half of what lives).
 - AArch64 Linux has run under qemu only. On Windows only the MinGW target is
-  handled.
+  tested.
+- The JIT, the MIR interpreter, `--no-aot` and wasm keep the Rust runtime.
+- Object layouts are shared: a layout change is a separate, archive-versioned
+  change to both runtimes.
 
 ## Tests
 
@@ -253,9 +263,3 @@ memory natives (`st_service`).
 - The `Coil runtime` workflow runs the first two and Spool on Linux and
   Windows (label `ci:extended`, nightly on main) and on both kinds of Mac
   (label `ci:macos` only).
-
-## Limits by design
-
-- The JIT and the MIR interpreter keep the Rust runtime.
-- Object layouts are shared: a layout change is a separate, archive-versioned
-  change to both runtimes.

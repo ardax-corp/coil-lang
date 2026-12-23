@@ -990,7 +990,9 @@ triple, and a link with lld and that target's kit instead of `cc`
    `coil_aot_refused_count` (bodies left out), `coil_aot_package` /
    `coil_aot_package_len` (the program's data, below), and imports the runtime helpers
    by name (`machine::native::helper_symbols()`, all `#[unsafe(no_mangle)]`).
-2. `cc` links `program.o` with `libcoil.a` (the `coil-rt` staticlib, `[lib] name =
+2. The runtime. By default it is the one written in Coil, compiled into `program.o`
+   itself ([coil-runtime-aot.md](coil-runtime-aot.md)), and `cc` links that object with
+   the C library alone. With `--runtime rust`, `cc` links it with `libcoil.a` (the `coil-rt` staticlib, `[lib] name =
    "coil"`; `package_app::find_runtime`): `COIL_RT_LIB`, else `libcoil.a` beside `coil`
    (what a release archive ships, and a cargo build's `target/<profile>/`), else the copy
    embedded at the end of `coil` (`scripts/embed_runtime.py`, which the release workflow
@@ -999,10 +1001,10 @@ triple, and a link with lld and that target's kit instead of `cc`
    (`package_app::embedded_runtime`), else a `libcoil_rt.a` beside `coil`, the name
    before the rename, which comes after the embedded copy so a stale one does not shadow
    it. `--strip-symbols` (`debug` by default, `none`, `all`)
-   sets what the linker strips: the DWARF (the runtime's, and the program's, which
+   sets what the linker strips: the DWARF (the Rust runtime's, and the program's, which
    `none` keeps for a native debugger: embedding.md, phase 6), then the symbol table.
    Coil's backtraces read the program's own line table (`-g`), so stripping keeps them. The object
-   defines `main` when the program has one; it calls `coil-rt`'s `coil_rt_main`, which
+   defines `main` when the program has one; on the Rust runtime it calls `coil-rt`'s `coil_rt_main`, which
    calls `machine::native::install_aot` with those symbols, then hands
    `coil_aot_package` to `coil_cli::run_linked_package`, and the driver runs it
    (`machine::run_natively`). The executable does not read its own file.
@@ -1023,9 +1025,10 @@ its `startup` is empty and its `main` is `__start`, so the driver calls one body
 nothing. A panic's backtrace leaves `__start`'s frame out (`Locator::native_site_line`).
 The JIT runner and `coil FILE` keep the startup list.
 
-`--emit` stops before the link. `--emit obj` writes the object: `cc app.o libcoil.a`
-makes the program, with your own objects beside it. `--emit lib` adds the object to a copy
-of the runtime library with `ar` (`AR`), one input for the link. A program with a `main`
+`--emit` stops before the link. `--emit obj` writes the object: `cc app.o` (and `libcoil.a`
+with `--runtime rust`) makes the program, with your own objects beside it. `--emit lib`
+puts the object in an archive with `ar` (`AR`), on the Rust runtime a copy of its library:
+one input for the link. A program with a `main`
 makes a Coil program, as before. One without is a library for a host application whose own
 `main` starts the runtime (`coil_runtime_new`) and calls the program's `extern fn`s; each
 is a C symbol of its name, a thunk like a callback's that calls `coil_native_export`
@@ -1037,7 +1040,7 @@ symbols for that link. `coil package` prints the link line.
 A body native code refuses is an error naming it and why, at package time on both kinds
 of executable. No source program reaches one today: parameters, captures, generator
 arguments and live words have no limit in native code, and the corpus reports no
-refusal. If the object or the link fails (no `cc`, no `libcoil.a`) the package fails
+refusal. If the object or the link fails (no `cc`, or with `--runtime rust` no `libcoil.a`) the package fails
 and says so: the runner is several times larger, so it is packaged only with `--no-aot`.
 On Windows `cc` is a mingw toolchain's. A runtime library built in debug carries
 `coil-rt profile: debug;` (`PROFILE_MARK` in `coil-rt`), and `coil package` warns when it
@@ -1136,7 +1139,7 @@ all`. Two changes take it to 675 KB (-39%) with the same instruction counts:
   that would (an argument tuple, or a signature native code cannot place) and points at
   `--no-aot` (docs/internals/c-abi-layer.md). No runtime links libffi, so the
   windows-gnu libffi symbol stubs (#2907) are gone.
-- **Size-trimmed std** (-300 KB): `scripts/build_runtime.sh` builds the release
+- **Size-trimmed std** (-300 KB, `--runtime rust`): `scripts/build_runtime.sh` builds the release
   `libcoil.a` on Linux with std rebuilt (`-Zbuild-std`, `RUSTC_BOOTSTRAP=1`
   on stable, needs `rust-src`): without std's backtrace symbolizer (`gimli`,
   `addr2line`, demangling; Coil backtraces come from the program's line table), std
@@ -1225,7 +1228,7 @@ archive is the build tool's job (spool); the compiler takes paths only.
   linked and hands them to `coil_native::aot`.
 - The object imports each symbol and defines `coil_static_syms` (one
   `machine::StaticSymbol` per function: stem, symbol, address) and
-  `coil_static_sym_count`; `cc` links `program.o`, the archives, `libcoil.a`, then
+  `coil_static_sym_count`; `cc` links `program.o`, the archives, `libcoil.a` (with `--runtime rust`), then
   the link arguments.
 - `coil-rt`'s start installs the table (`machine::install_static_symbols`).
   `resolve_library` answers a linked stem with the executable itself, before the dload
