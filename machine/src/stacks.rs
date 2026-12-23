@@ -77,6 +77,7 @@ pub(crate) fn on_deep_stack<R>(cache: &mut DeepStack, code: &std::sync::Arc<crat
 
 /// Stack generated code leaves free at the end of a fiber, for the
 /// runtime's frames under its last call: a host call, the overflow panic.
+#[cfg(not(target_family = "wasm"))]
 const CODE_STACK_MARGIN: usize = 64 * 1024;
 
 /// The lowest address generated code running on `stack` may use. On
