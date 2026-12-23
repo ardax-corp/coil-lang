@@ -17119,7 +17119,7 @@ mod tests {
         // Each call's result stays live across the calls after it.
         let live: Vec<_> = (0..16)
             .map(|k| {
-                let x = b.ins().iadd_imm(a, k);
+                let x = b.ins().iadd_imm_s(a, k);
                 let call = b.ins().call_indirect(callee, f, &[x]);
                 b.inst_results(call)[0]
             })
