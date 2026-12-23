@@ -472,7 +472,7 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
         if link.emit == Emit::Lib {
             kit.libs.retain(|l| !is_runtime_lib(l, link.target));
         }
-        let objects: Vec<PathBuf> = std::iter::once(PathBuf::from(output)).chain(link.statics.iter().map(|s| s.path.clone())).collect();
+        let objects: Vec<PathBuf> = std::iter::once(PathBuf::from(output)).chain(link.statics.iter().map(|s| s.path.clone())).chain(link.shared.iter().map(|s| s.path.clone())).collect();
         let lld = crate::target::find_lld().map_or_else(|_| "ld.lld".to_string(), |p| p.display().to_string());
         let args = crate::target::lld_args(link.target, &kit, &objects, Path::new(&format!("app{}", link.target.exe_suffix())), None, &[]);
         eprintln!("link it with: {lld} {}", args.join(" "));
@@ -480,7 +480,8 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
     }
     let statics: Vec<String> = link.statics.iter().map(|s| s.path.display().to_string()).collect();
     let runtime = rt.filter(|_| link.emit != Emit::Lib).map(|rt| rt.display().to_string()).into_iter().collect();
-    let shared = shared_cc_args(&link.shared);
+    let files: Vec<PathBuf> = link.shared.iter().map(|s| s.path.clone()).collect();
+    let shared = shared_cc_args(link.target, &link.shared, &files);
     let line = [vec!["cc".to_string(), output.to_string()], statics, shared, runtime, vec!["-o".to_string(), "app".to_string()], link.target.cc_system_libs().iter().map(|l| (*l).to_string()).collect()].concat();
     eprintln!("link it with: {}", line.join(" "));
 }
@@ -886,12 +887,13 @@ fn link_with_cc(object: &[u8], rt: Option<&Path>, link: &LinkInputs) -> Result<V
     let exe = dir.join(format!("program{}", link.target.exe_suffix()));
     let out = (|| {
         fs::write(&obj, object).map_err(|e| format!("cannot write `{}`: {e}", obj.display()))?;
+        let shared = shared_cc_args(link.target, &link.shared, &macos_stubs(link.target, &link.shared, &dir)?);
         let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
         let cc_run = |linker: &[&str]| {
             std::process::Command::new(&cc)
                 .arg(&obj)
                 .args(link.statics.iter().map(|s| &s.path))
-                .args(shared_cc_args(&link.shared))
+                .args(&shared)
                 .args(rt)
                 .arg("-o")
                 .arg(&exe)
@@ -944,13 +946,20 @@ fn link_with_lld(object: &[u8], kit: &Kit, link: &LinkInputs) -> Result<Vec<u8>,
     let exe = dir.join(format!("program{}", link.target.exe_suffix()));
     let out = (|| {
         fs::write(&obj, object).map_err(|e| format!("cannot write `{}`: {e}", obj.display()))?;
-        let objects: Vec<PathBuf> = std::iter::once(obj.clone()).chain(link.statics.iter().map(|s| s.path.clone())).collect();
+        let stubs = macos_stubs(link.target, &link.shared, &dir)?;
+        let macos = link.target.os == crate::target::Os::Macos;
+        let shared = if macos { stubs } else { link.shared.iter().map(|s| s.path.clone()).collect() };
+        let mut extra = link.args.clone();
+        if macos && !shared.is_empty() {
+            extra.extend(MACOS_RUN_PATHS.iter().flat_map(|p| ["-rpath".to_string(), (*p).to_string()]));
+        }
+        let objects: Vec<PathBuf> = std::iter::once(obj.clone()).chain(link.statics.iter().map(|s| s.path.clone())).chain(shared).collect();
         let strip = match link.strip {
             StripSymbols::None => None,
             StripSymbols::Debug => Some(false),
             StripSymbols::All => Some(true),
         };
-        let args = crate::target::lld_args(link.target, kit, &objects, &exe, strip, &link.args);
+        let args = crate::target::lld_args(link.target, kit, &objects, &exe, strip, &extra);
         let run = std::process::Command::new(&lld).args(&args).output().map_err(|e| format!("cannot run `{}` to link ({e})", lld.display()))?;
         if !run.status.success() {
             let err = String::from_utf8_lossy(&run.stderr);
@@ -1095,17 +1104,20 @@ pub struct SharedLink {
     pub stem: String,
     /// The library file linked against (`libSTEM.so`).
     pub path: PathBuf,
+    /// The functions `extern` blocks declare in it.
+    pub symbols: Vec<String>,
 }
 
 /// The shared libraries an AOT executable links: each library an `extern`
 /// block names that has an `--ffi-native` row (not a system library, not
 /// `--link-static`). The hash is checked here, at link time: a library
 /// whose sha256 differs from its pin (`--dload-pin`, `coil.lock`) is an
-/// error. At start the loader finds it by name (its soname) beside the
-/// executable, in its `lib/` or on the system's path, and it is trusted.
-pub fn shared_links(target: Target, lock: &NativeLock, natives: &[FfiNative], externs: &[(String, String)], statics: &[StaticLink], pins: &[(String, String)]) -> Result<Vec<SharedLink>, String> {
+/// error. At start the loader finds it by name (its soname, on macOS and
+/// Windows its file name) beside the executable, in its `lib/` (not on
+/// Windows) or on the system's path, and it is trusted.
+pub fn shared_links(target: Target, runtime: RuntimeKind, lock: &NativeLock, natives: &[FfiNative], externs: &[(String, String)], statics: &[StaticLink], pins: &[(String, String)]) -> Result<Vec<SharedLink>, String> {
     let mut out: Vec<SharedLink> = Vec::new();
-    if !target.links_shared_libraries() {
+    if !target.links_shared_libraries(runtime == RuntimeKind::Coil) {
         return Ok(out);
     }
     for (lib, _) in externs {
@@ -1125,28 +1137,77 @@ pub fn shared_links(target: Target, lock: &NativeLock, natives: &[FfiNative], ex
                 entry.sha256
             ));
         }
-        out.push(SharedLink { stem, path: row.path.join(&entry.filename) });
+        let mut symbols: Vec<String> = externs.iter().filter(|(l, _)| dload_request_stem(l) == stem).map(|(_, sym)| sym.clone()).collect();
+        symbols.sort_unstable();
+        symbols.dedup();
+        out.push(SharedLink { stem, path: row.path.join(&entry.filename), symbols });
     }
     Ok(out)
 }
 
-/// The `cc` arguments that link `shared` by name: each one's directory and
-/// file (`-L DIR -l:FILE`, so `DT_NEEDED` is its soname, or its file name
-/// when it has none), and a run path to the executable's directory and its
-/// `lib/`.
+/// The `cc` arguments that link `shared` by name. ELF: each one's directory
+/// and file (`-L DIR -l:FILE`, so `DT_NEEDED` is its soname, or its file
+/// name when it has none), and a run path to the executable's directory and
+/// its `lib/`. macOS: the `stubs` of [`macos_stubs`] and the same run path.
+/// Windows: the DLL files, from which the linker makes the imports.
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
-fn shared_cc_args(shared: &[SharedLink]) -> Vec<String> {
+fn shared_cc_args(target: Target, shared: &[SharedLink], stubs: &[PathBuf]) -> Vec<String> {
+    use crate::target::Os;
     let mut args = Vec::new();
-    for s in shared {
-        let dir = s.path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let file = s.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-        args.push(format!("-L{}", dir.display()));
-        args.push(format!("-l:{file}"));
-    }
-    if !shared.is_empty() {
-        args.push("-Wl,-rpath,$ORIGIN:$ORIGIN/lib".to_string());
+    match target.os {
+        Os::Macos => {
+            args.extend(stubs.iter().map(|p| p.display().to_string()));
+            if !shared.is_empty() {
+                args.extend(MACOS_RUN_PATHS.iter().map(|p| format!("-Wl,-rpath,{p}")));
+            }
+        }
+        Os::Windows => args.extend(shared.iter().map(|s| s.path.display().to_string())),
+        _ => {
+            for s in shared {
+                let dir = s.path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                let file = s.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                args.push(format!("-L{}", dir.display()));
+                args.push(format!("-l:{file}"));
+            }
+            if !shared.is_empty() {
+                args.push("-Wl,-rpath,$ORIGIN:$ORIGIN/lib".to_string());
+            }
+        }
     }
     args
+}
+
+/// Where a macOS executable looks for the libraries it links by name.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+const MACOS_RUN_PATHS: [&str; 2] = ["@executable_path", "@executable_path/lib"];
+
+/// On macOS, a text stub per library of `shared`, written to `dir`, that the
+/// executable links in the library's place: it names the library
+/// `@rpath/FILE`. A dylib names itself with the path it was built for, which
+/// the linker would copy into the executable.
+#[cfg(not(target_family = "wasm"))]
+fn macos_stubs(target: Target, shared: &[SharedLink], dir: &Path) -> Result<Vec<PathBuf>, String> {
+    if target.os != crate::target::Os::Macos {
+        return Ok(Vec::new());
+    }
+    shared.iter().enumerate().map(|(i, s)| {
+        let path = dir.join(format!("shared{i}.tbd"));
+        let file = s.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        fs::write(&path, macos_stub(target, &file, &s.symbols)).map_err(|e| format!("cannot write `{}`: {e}", path.display()))?;
+        Ok(path)
+    }).collect()
+}
+
+/// The text stub of the library `file` with the functions `symbols`.
+#[cfg(not(target_family = "wasm"))]
+fn macos_stub(target: Target, file: &str, symbols: &[String]) -> String {
+    let arch = if target.arch == crate::target::Arch::Aarch64 { "arm64" } else { "x86_64" };
+    let names: Vec<String> = symbols.iter().map(|s| format!("'_{s}'")).collect();
+    format!(
+        "--- !tapi-tbd\ntbd-version: 4\ntargets: [ {arch}-macos ]\ninstall-name: '@rpath/{}'\nexports:\n  - targets: [ {arch}-macos ]\n    symbols: [ {} ]\n...\n",
+        file.replace('\'', "''"),
+        names.join(", ")
+    )
 }
 
 /// A native library the packaged app loads (one `--ffi-native` flag).
@@ -1498,7 +1559,7 @@ pub fn cmd_package(
 
     let mut with_shared;
     let link = if aot {
-        let shared = match shared_links(target, &native_lock, natives, &pipeline.extern_symbols(), &link.statics, &pipeline.dload_native_pins()) {
+        let shared = match shared_links(target, link.runtime, &native_lock, natives, &pipeline.extern_symbols(), &link.statics, &pipeline.dload_native_pins()) {
             Ok(s) => s,
             Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
         };
@@ -1511,10 +1572,8 @@ pub fn cmd_package(
     };
     if !link.shared.is_empty() {
         let names: Vec<String> = link.shared.iter().map(|l| l.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()).collect();
-        eprintln!(
-            "note: linking `{}` by name: the target's loader finds it beside {output}, in its lib/ or on the system's library path",
-            names.join("`, `")
-        );
+        let lib = if target.os == crate::target::Os::Windows { "" } else { ", in its lib/" };
+        eprintln!("note: linking `{}` by name: the target's loader finds it beside {output}{lib} or on the system's library path", names.join("`, `"));
     }
     if !link.statics.is_empty() {
         let stems: Vec<&str> = link.statics.iter().map(|l| l.stem.as_str()).collect();

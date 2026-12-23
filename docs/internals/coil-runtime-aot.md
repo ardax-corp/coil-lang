@@ -223,8 +223,11 @@ memory natives (`st_service`).
 
 ## Limits
 
-- C functions have to be linked into the executable (`--ffi-native`,
-  `--link-static` or the C library): nothing opens a library at run time.
+- C functions have to be linked into the executable or by name
+  (`--ffi-native`, `--link-static` or the C library): nothing opens a library
+  at run time. Shared libraries are the OS loader's
+  ([native.md](native.md#shared-extern-libraries)), which on Windows does not
+  look in the executable's `lib/`.
   A program that names a system library
   of another system is refused, where the Rust runtime panics at start.
 - `coil_runtime_load` belongs to the JIT and is not in such a library.

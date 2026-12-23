@@ -1241,18 +1241,27 @@ archive is the build tool's job (spool); the compiler takes paths only.
 
 ### Shared `extern` libraries
 
-On ELF hosts (`package_app::LINKS_SHARED_LIBRARIES`) an AOT executable links each shared
+Where `Target::links_shared_libraries` says so, an AOT executable links each shared
 library an `extern` block names that has an `--ffi-native` row (not a system library,
 not `--link-static`) at link time:
 `package_app::shared_links` picks them and checks each file's sha256
-(the native lock's) against its `--dload-pin`, failing the package on a mismatch, and
-`cc` gets `-L DIR -l:FILE` (so `DT_NEEDED` is the soname, or the file name when there is
-none) and the run path `$ORIGIN:$ORIGIN/lib`. Their functions go into `coil_static_syms`
+(the native lock's) against its `--dload-pin`, failing the package on a mismatch.
+Their functions go into `coil_static_syms`
 like a static archive's, so at start the loader binds them, the runtime opens no file and
-checks no pin for them (trusted by soname), and the natives cache is not searched. The
-lock keeps their rows, for `coil natives dump` and the tools that ship the files. macOS
-(the install name is the library's choice) and Windows keep opening them at start
-through the `dload` gate.
+checks no pin for them (trusted by name), and the natives cache is not searched. The
+lock keeps their rows, for `coil natives dump` and the tools that ship the files.
+
+- **ELF** (not musl): `cc` gets `-L DIR -l:FILE` (so `DT_NEEDED` is the soname, or the
+  file name when there is none) and the run path `$ORIGIN:$ORIGIN/lib`.
+- **macOS**, with the Coil runtime: the link takes a text stub (`macos_stub`) in the
+  library's place, which names it `@rpath/FILE`, and the run paths `@executable_path` and
+  `@executable_path/lib`. A dylib names itself with the path it was built for, and the
+  linker would copy that. The stub needs no Apple tool, so cross links work the same way.
+- **Windows**, with the Coil runtime: the linker makes the imports from the DLL itself.
+  The loader looks beside the executable and on `PATH`, not in `lib/`.
+
+The Rust runtime on macOS and Windows keeps opening them at start through the `dload`
+gate.
 
 ## Where the pieces are
 
