@@ -329,7 +329,7 @@ fn shared_libraries_and_android_executables_are_refused_where_they_cannot_link()
     for (args, says) in [
         (&["--target", "x86_64-pc-windows-gnu", "--emit", "shared"][..], "Linux and Android"),
         (&["--target", "aarch64-apple-darwin", "--emit", "shared"][..], "Linux and Android"),
-        (&["--target", "x86_64-unknown-linux-gnu", "--emit", "shared", "--runtime", "rust"][..], "--runtime rust"),
+        (&["--target", "aarch64-linux-android", "--emit", "shared", "--runtime", "rust"][..], "--runtime rust"),
     ] {
         let o = package(&dir, &kits, &dir.join("libapp.so"), args);
         let stderr = String::from_utf8_lossy(&o.stderr);
