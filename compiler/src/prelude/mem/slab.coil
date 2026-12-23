@@ -528,6 +528,75 @@ fn release_take(int list, int key) -> int {
     return 0;
 }
 
+// Walk a free list from request[0] (each slot links the next at
+// BUMP_FREE_LINK), at most request[2] slots: write a [slot, chunk index]
+// row for each at request[1] (index -1 when no chunk of `table` holds the
+// slot) and, when request[3] is a tally, add one to its chunk's count.
+// Leave the slot to resume at in request[0] (0 at the list's end) and
+// return the rows written. The last chunk found answers most lookups: a
+// list runs through a few chunks in order. A retired chunk has left the
+// directory, so its slots find none.
+#[no_alloc]
+fn free_rows(int table, int request) -> int {
+    let slot = load64(request);
+    let rows = load64(wrapping_add(request, 8));
+    let cap = load64(wrapping_add(request, 16));
+    let tally = load64(wrapping_add(request, 24));
+    let lo = load64(wrapping_add(table, LAYOUT_TABLE_LO));
+    let hi = load64(wrapping_add(table, LAYOUT_TABLE_HI));
+    let root = load64(wrapping_add(table, LAYOUT_TABLE_ROOT));
+    let have = false;
+    let start = 0;
+    let index = 0;
+    let n = 0;
+    while slot != 0 && n < cap {
+        let i = -1;
+        if have && slot >= start && slot < wrapping_add(start, 65536) {
+            i = index;
+        } else if root != 0 && slot >= lo && slot < hi && (slot >> 32) < 65536 {
+            let leaf = load64(wrapping_add(root, (slot >> 32) << 3));
+            if leaf != 0 {
+                let pair = load64(wrapping_add(leaf, (slot >> 13) & 524280));
+                let tag = pair & 4294967295;
+                let second = (pair >> 32) & 4294967295;
+                while tag != 0 {
+                    let off = wrapping_sub(tag, 1);
+                    let size = 64;
+                    let cell = wrapping_add(table, LAYOUT_TABLE_SEGS);
+                    while off >= size {
+                        off = wrapping_sub(off, size);
+                        size = size << 1;
+                        cell = wrapping_add(cell, 8);
+                    }
+                    let rec = wrapping_add(load64(cell), wrapping_mul(off, LAYOUT_CHUNK_BYTES));
+                    let base = load64(wrapping_add(rec, LAYOUT_CHUNK_PTR));
+                    if slot >= base && slot < wrapping_add(base, 65536) {
+                        i = wrapping_sub(tag, 1);
+                        have = true;
+                        start = base;
+                        index = i;
+                        tag = 0;
+                    } else {
+                        tag = second;
+                        second = 0;
+                    }
+                }
+            }
+        }
+        let row = wrapping_add(rows, n << 4);
+        store64(row, slot);
+        store64(wrapping_add(row, 8), i);
+        if tally != 0 && i >= 0 {
+            let cell = wrapping_add(tally, i << 3);
+            store64(cell, wrapping_add(load64(cell), 1));
+        }
+        n = wrapping_add(n, 1);
+        slot = load64(wrapping_add(slot, LAYOUT_BUMP_FREE_LINK));
+    }
+    store64(request, slot);
+    return n;
+}
+
 // Rows are [chunk index, free slot count], including unallocated tails.
 #[no_alloc]
 fn count_free_slots(int rows, int request) -> int {

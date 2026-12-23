@@ -346,6 +346,29 @@ impl ChunkTable {
 
     /// Index of the chunk containing `addr` (the miss path of every
     /// heap-pointer probe): two directory loads, then a range check.
+    /// Append up to `cap` rows `[slot, chunk index or u64::MAX]` of the
+    /// free list at `at` to `rows`, adding one per slot to its chunk's
+    /// count in `tally` unless that is empty (`mem::slab::free_rows`), and
+    /// return the slot to resume at, `0` at the list's end.
+    fn free_rows(&self, at: u64, rows: &mut Vec<[u64; 2]>, cap: usize, tally: &mut [u64]) -> u64 {
+        rows.reserve(cap);
+        let len = rows.len();
+        let tally = if tally.is_empty() { 0 } else {
+            assert_eq!(tally.len(), self.len(), "one count per chunk");
+            tally.as_mut_ptr() as u64
+        };
+        let mut request = [at, rows.spare_capacity_mut().as_mut_ptr() as u64, cap as u64, tally];
+        // SAFETY: the owner holds the free list stable; `rows` has room for
+        // `cap` more rows and the tally one word per chunk of this table.
+        let n = unsafe {
+            crate::native::bootstrap::free_rows(std::ptr::null(), std::ptr::from_ref(self) as u64, request.as_mut_ptr() as u64)
+        };
+        assert!(n as usize <= cap, "free_rows overran its rows");
+        // SAFETY: the walk wrote `n` rows past `len`.
+        unsafe { rows.set_len(len + n as usize) };
+        request[0]
+    }
+
     fn position(&self, addr: u64) -> Option<usize> {
         let find = self.code.as_ref().and_then(|code| code.strategy().chunk_of).unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::chunk_of));
         // SAFETY: the entry reads this stable table with atomic loads.
@@ -507,10 +530,9 @@ impl FreeClass {
         (self.key as u32, (self.key >> 32) as u32)
     }
 
+    #[cfg(test)]
     fn next(addr: u64) -> u64 {
-        debug_assert_ne!(addr, 0);
-        // SAFETY: only called on a slot in a class's free list,
-        // before any of the pages holding that list are released.
+        // SAFETY: a slot of a free list the test owns.
         unsafe { ((addr + FREE_LINK) as *const u64).read_unaligned() }
     }
 
@@ -524,21 +546,19 @@ impl FreeClass {
     // The host follows the original links and resolves membership before
     // Coil writes a batch of edits. No page is returned until all classes
     // have committed their edits, including the final tail cut.
-    fn prune(&mut self, empty: &[bool], position: impl Fn(u64) -> Option<usize>, rows: &mut Vec<[u64; 2]>) {
+    fn prune(&mut self, empty: &[bool], chunks: &ChunkTable, rows: &mut Vec<[u64; 2]>) {
         let mut at = self.head;
         let mut filter = SlotFilter::default();
         while at != 0 {
-            rows.push(slot_row(at, position(at)));
-            at = Self::next(at);
-            if at == 0 || rows.len() == ROW_BATCH {
-                filter.apply(rows, empty, at == 0);
-                rows.clear();
-            }
+            rows.clear();
+            at = chunks.free_rows(at, rows, ROW_BATCH, &mut []);
+            filter.apply(rows, empty, at == 0);
         }
         self.head = filter.first;
     }
 }
 
+#[cfg(test)]
 fn slot_row(addr: u64, index: Option<usize>) -> [u64; 2] {
     [addr, index.map_or(u64::MAX, |i| i as u64)]
 }
@@ -1581,22 +1601,14 @@ impl Slab {
             last.set((chunks.get(i)?.ptr as u64, i));
             Some(i)
         };
-        let chunks = &self.chunks;
-        let mut occupancy = Occupancy { free: &mut free, rows: Vec::new() };
-        let mut tally = |addr: u64, k: usize| {
-            let i = position(chunks, addr);
-            if let Some(i) = i {
-                occupancy.push(i, k as u64);
-            }
-            i
-        };
+        // The free lists' slots, counted per chunk in Coil (`free_rows`).
+        let mut scratch = Vec::with_capacity(ROW_BATCH);
         let mut group = self.old.as_deref();
         while let Some(old) = group {
             for class in &old.classes[..old.len as usize] {
                 let mut at = class.head;
                 while at != 0 {
-                    tally(at, 1);
-                    at = FreeClass::next(at);
+                    at = self.chunks.free_rows(at, &mut scratch, ROW_BATCH, &mut free);
                 }
             }
             group = old.overflow.as_deref();
@@ -1606,19 +1618,18 @@ impl Slab {
         // memory in the order the slots were freed, so a walk of it misses
         // the cache on most slots (#3291).
         let mut young_free: Vec<Vec<[u64; 2]>> = Vec::with_capacity(self.young.len());
+        let chunks = &self.chunks;
+        let mut occupancy = Occupancy { free: &mut free, rows: Vec::new() };
         for class in &self.young {
             let b = self.bumps[class.cursor];
             let mut list = Vec::new();
-            let mut p = b.free;
-            while p != 0 {
-                let i = tally(p, 1);
-                list.push(slot_row(p, i));
-                // SAFETY: a freed nursery slot links the next at `FREE_LINK`.
-                p = unsafe { *((p + FREE_LINK) as *const u64) };
+            let mut at = b.free;
+            while at != 0 {
+                at = chunks.free_rows(at, &mut list, ROW_BATCH, &mut *occupancy.free);
             }
             young_free.push(list);
-            if b.next < b.end {
-                tally(b.next, ((b.end - b.next) / u64::from(class.key.0)) as usize);
+            if b.next < b.end && let Some(i) = position(chunks, b.next) {
+                occupancy.push(i, (b.end - b.next) / u64::from(class.key.0));
             }
         }
         let mut empty = vec![false; n];
@@ -1653,7 +1664,7 @@ impl Slab {
         let mut group = self.old.as_deref_mut();
         while let Some(old) = group {
             for class in &mut old.classes[..old.len as usize] {
-                class.prune(&empty, |p| position(chunks, p), &mut rows);
+                class.prune(&empty, chunks, &mut rows);
             }
             group = old.overflow.as_deref_mut();
         }

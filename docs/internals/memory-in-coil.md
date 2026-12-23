@@ -329,8 +329,11 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
        After the last reader and tag unlink, the host supplies each slot
        and finally zero for the root. Only a successful detachment returns
        an address to the stock. Repeated teardown returns nothing.
-     - `count_free_slots` reduces bounded batches of chunk indices and
-       free counts, including unallocated tails.
+     - `free_rows` walks a free list in bounded batches: it finds each
+       slot's chunk through the table's directory, writes `[slot, chunk]`
+       rows and counts the slot to its chunk. The release scan uses it for
+       every old and nursery free list. `count_free_slots` adds the
+       nursery cursors' unallocated tails.
      - `prepare_scan` walks all nursery spare lists once per scan, checks
        each index and marks the tally directly. Inactive records override
        spare markers. The existing `scan` hook then selects chunks one
