@@ -1005,7 +1005,7 @@ fn static_library(object: &[u8], rt: Option<&Path>, target: Target) -> Result<Ve
             .arg(&lib)
             .arg(&obj)
             .output()
-            .map_err(|e| format!("cannot run `{}` ({e})", ar.to_string_lossy()))?;
+            .map_err(|e| format!("cannot run `{}` to make the library ({e}); `AR` names another archiver", ar.to_string_lossy()))?;
         if !run.status.success() {
             let err = String::from_utf8_lossy(&run.stderr);
             let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("no output");
