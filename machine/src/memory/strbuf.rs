@@ -46,6 +46,45 @@ const MIN_SHARED_CAP: usize = 32;
 pub const SLICEABLE_MIN: usize = policy::SLICEABLE;
 pub(crate) const INLINE_LIMIT: usize = policy::INLINE;
 
+unsafe extern "C" {
+    /// `string_join` in `string_storage.coil`: the byte work of string `+`.
+    fn coil_bootstrap_rc_string_join(ctx: *const u64, op: u64, request: u64) -> u64;
+}
+
+const JOIN_CLAIM: u64 = 0;
+const JOIN_FILL: u64 = 1;
+
+// The byte copy `mem::raw::copy` reaches where the backend does not inline
+// it (the interpreted bootstrap on wasm32).
+unsafe extern "C" fn join_copy(op: u64, to: u64, from: u64, n: u64) -> u64 {
+    assert_eq!(op, u64::from(common::MEM_COPY_ID), "string join service");
+    // SAFETY: the planner copies only ranges its caller handed it.
+    unsafe { ptr::copy(from as *const u8, to as *mut u8, n as usize) };
+    0
+}
+
+/// The services word block `string_join` reads as its context.
+fn join_services() -> [u64; 2] {
+    [join_copy as *const () as u64, 0]
+}
+
+/// Copy `first` then `second` to `to` in Coil (`string_join`'s fill).
+///
+/// # Safety
+/// `to` is writable for both lengths and overlaps neither part.
+unsafe fn fill(to: *mut u8, first: &[u8], second: &[u8]) {
+    let request = [
+        to as u64,
+        first.as_ptr() as u64,
+        first.len() as u64,
+        second.as_ptr() as u64,
+        second.len() as u64,
+    ];
+    // SAFETY: the caller's contract; the planner only copies.
+    let done = unsafe { coil_bootstrap_rc_string_join(join_services().as_ptr(), JOIN_FILL, request.as_ptr() as u64) };
+    debug_assert_eq!(done, 1, "string fill");
+}
+
 #[repr(C)]
 struct Header {
     refs: AtomicUsize,
@@ -73,9 +112,23 @@ impl SharedBuf {
         let size = cap.checked_add(Self::HEADER).expect("string buffer size");
         let mut bytes = super::rawbuf::with_capacity::<u8>(size);
         bytes.resize(Self::HEADER, 0);
-        for part in parts {
-            assert!(part.len() <= size - bytes.len(), "string backing capacity");
-            bytes.extend_from_slice(part);
+        match parts {
+            [first, second] => {
+                let n = first.len() + second.len();
+                assert!(n <= size - Self::HEADER, "string backing capacity");
+                // SAFETY: room for both parts was reserved above, and
+                // `fill` writes exactly `n` bytes past the header.
+                unsafe {
+                    fill(bytes.as_mut_ptr().add(Self::HEADER), first, second);
+                    bytes.set_len(Self::HEADER + n);
+                }
+            }
+            _ => {
+                for part in parts {
+                    assert!(part.len() <= size - bytes.len(), "string backing capacity");
+                    bytes.extend_from_slice(part);
+                }
+            }
         }
         // Freeze the vector. Only a successful tail claim may write into
         // spare capacity now. Store the actual capacity for reconstruction.
@@ -109,22 +162,14 @@ impl SharedBuf {
     /// Claim `[at, at + n)` if `at` is exactly where the claimed bytes end
     /// and the buffer has room, then copy `bytes` there.
     fn try_append_at(&self, at: usize, bytes: &[u8]) -> bool {
-        let hdr = self.header();
-        let end = at + bytes.len();
-        if end > hdr.cap {
-            return false;
-        }
-        if hdr
-            .used
-            .compare_exchange(at, end, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
-            return false;
-        }
-        // SAFETY: the CAS made `[at, end)` exclusive to this caller, and
-        // `bytes` cannot alias it (it was claimed, or outside, before).
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.bytes_ptr().add(at), bytes.len()) };
-        true
+        // The Coil planner checks the room, claims `[at, at + n)` with a CAS
+        // on `used` and copies `bytes` there (`string_join` in
+        // `string_storage.coil`). `bytes` cannot alias the claimed region:
+        // it was claimed before, or lies outside the buffer.
+        let request = [self.0.as_ptr() as u64, at as u64, bytes.as_ptr() as u64, bytes.len() as u64];
+        // SAFETY: the header and its byte area are live for this handle,
+        // and `bytes` is readable for its length.
+        unsafe { coil_bootstrap_rc_string_join(join_services().as_ptr(), JOIN_CLAIM, request.as_ptr() as u64) == 1 }
     }
 }
 
@@ -319,8 +364,8 @@ impl StrData {
         match plan {
             Storage::Inline => {
                 let mut bytes = [0u8; INLINE_MAX];
-                bytes[..head.len()].copy_from_slice(head.as_bytes());
-                bytes[head.len()..total].copy_from_slice(tail.as_bytes());
+                // SAFETY: `total <= INLINE_MAX` bytes fit the array.
+                unsafe { fill(bytes.as_mut_ptr(), head.as_bytes(), tail.as_bytes()) };
                 Self::Inline { len: total as u8, bytes }
             }
             Storage::Grow(cap) => {
@@ -328,9 +373,12 @@ impl StrData {
                 Self::shared(buf, 0, total, cap).expect("checked growth charge")
             }
             Storage::Owned => {
-                let mut bytes = super::rawbuf::with_capacity(total);
-                bytes.extend_from_slice(head.as_bytes());
-                bytes.extend_from_slice(tail.as_bytes());
+                let mut bytes = super::rawbuf::with_capacity::<u8>(total);
+                // SAFETY: `total` bytes were reserved and `fill` writes them all.
+                unsafe {
+                    fill(bytes.as_mut_ptr(), head.as_bytes(), tail.as_bytes());
+                    bytes.set_len(total);
+                }
                 Self::Owned(OwnedText::wrap(bytes))
             }
             _ => unreachable!("invalid join action"),

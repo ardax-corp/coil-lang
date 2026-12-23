@@ -31,3 +31,48 @@ fn string_offset(int index, int length) -> int {
     if index > length { return length; }
     return index;
 }
+
+// Byte work of string `+` (`StrData::concat`). Request words are
+// [buffer header, offset, source, length] for STRING_CLAIM and
+// [destination, first, first length, second, second length] for
+// STRING_FILL. A shared buffer's header is [references, claimed bytes,
+// capacity] and its bytes follow it. The host owns every address here and
+// holds both strings live for the call.
+use mem::raw::copy as join_copy;
+
+const STRING_CLAIM = 0;
+
+const STRING_FILL = 1;
+
+const STRING_HEADER = 24;
+
+// STRING_CLAIM takes `[offset, offset + length)` only when `offset` is
+// exactly where the claimed bytes end and the buffer has room, then copies
+// the source there. A lost race or a full buffer writes nothing and returns
+// zero. Claimed bytes are never written again, so the source may lie in
+// the same buffer.
+#[no_alloc]
+fn string_join(int op, int request) -> int {
+    if op == STRING_FILL {
+        let to = load64(request);
+        let first = load64(wrapping_add(request, 16));
+        join_copy(to, load64(wrapping_add(request, 8)), first);
+        join_copy(wrapping_add(to, first), load64(wrapping_add(request, 24)), load64(wrapping_add(request, 32)));
+        return 1;
+    }
+    if op != STRING_CLAIM {
+        return 0;
+    }
+    let buf = load64(request);
+    let at = load64(wrapping_add(request, 8));
+    let n = load64(wrapping_add(request, 24));
+    let end = wrapping_add(at, n);
+    if at < 0 || n < 0 || end < at || end > load64(wrapping_add(buf, 16)) {
+        return 0;
+    }
+    if cas64(wrapping_add(buf, 8), at, end) != at {
+        return 0;
+    }
+    join_copy(wrapping_add(buf, wrapping_add(STRING_HEADER, at)), load64(wrapping_add(request, 16)), n);
+    return 1;
+}
