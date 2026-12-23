@@ -246,7 +246,7 @@ worker count and the number of compile threads.
   frame of generated code. CI's harness builds keep function names for it.
 - **Leak smoke** (CI's `harness` leak-smoke cell) runs `-j 1` with
   `MALLOC_ARENA_MAX=1` under `scripts/test_corpora.py --limit-as-kb` (the
-  code size plus 256 MiB), on `--engine mir` with `COIL_NO_FIBERS=1`: one
+  code size plus 320 MiB), on `--engine mir` with `COIL_NO_FIBERS=1`: one
   malloc arena, and no fiber stacks reserving address space with nothing
   behind it.
 - **Collection.** Cases run with the same class / static word maps and the
@@ -320,7 +320,7 @@ every name's `// @skip` lines apply, and the first name a file's
 |------|-------------------------------------------------------|-----------------|
 | `clone-budget-0` | `--engine native --clone-budget 0 --cell clone-budget-0 …`, then `--engine mir` | shared generic bodies: no per-type clone is made, so every generic call passes dictionaries and boxed words |
 | `mir-verify` | `COIL_MIR_VERIFY=1` with `--engine native --cell mir-verify …`, then `--engine mir` (and on the `mir-opt` cell's `-O 1 2 3 s g` runs) | the MIR verifier on every body as lowered and after each pass, in a release build |
-| `leak-smoke` | `MALLOC_ARENA_MAX=1 COIL_NO_FIBERS=1`, `-j 1 --limit-as-kb <code size + 256 MiB> -- --engine mir --cell leak-smoke …` | a leak or runaway growth hits the address-space cap; a file that needs more on purpose says `// @skip leak-smoke <why>` |
+| `leak-smoke` | `MALLOC_ARENA_MAX=1 COIL_NO_FIBERS=1`, `-j 1 --limit-as-kb <code size + 320 MiB> -- --engine mir --cell leak-smoke …` | a leak or runaway growth hits the address-space cap; a file that needs more on purpose says `// @skip leak-smoke <why>` |
 | `auto-par` | `scripts/auto_par_diff.py --release -- …` (its own script, not `coil test`) | auto-par on against off: every program with a `main`, both ways, on 8 workers |
 | `rc-check` | the `rc-check` build of `coil-test` (`--harness`), `--engine native --cell rc-check …`, then `-O 0`, a code image, `--engine mir` and parked frames | the cycle collector at every safepoint, after `Heap::rc_check`: no heap word names a freed object, no count is below the heap words that own it |
 | `rc-check-gc`, `rc-check-arena` | the `rc-check` build of `coil-test`, `--engine native --memory gc --cell rc-check,memory-gc …` (or `--memory arena --cell rc-check,memory-arena`) | `Heap::rc_check` after each tracing sweep (the collector after every 64 KiB allocated) and at each region's exit: no object names one the strategy freed; files skipped in `rc-check` or in the strategy's own cell are skipped here too |
