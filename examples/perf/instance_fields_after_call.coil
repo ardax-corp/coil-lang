@@ -1,0 +1,48 @@
+// A loop that reads and writes several fields of an instance around a
+// call: once the first read found the instance's slots, the other fields
+// need no slot test (#3293).
+use io::sync::print;
+use string::format;
+
+class Acc {
+    pub total: int,
+    pub count: int,
+    pub max: int,
+}
+
+fn weight(int x) -> int {
+    if x <= 0 {
+        return 0;
+    }
+    return x % 7 + weight(x / 100);
+}
+
+fn feed(Acc acc, Vec<int> xs) {
+    let i = 0;
+    while i < xs.len() {
+        let v = xs[i];
+        acc.total = acc.total + weight(v);
+        acc.count = acc.count + 1;
+        if v > acc.max {
+            acc.max = v;
+        }
+        i = i + 1;
+    }
+}
+
+fn main() {
+    let n = 65536;
+    let xs: Vec<int> = Vec::with_capacity(n);
+    let j = 0;
+    while j < n {
+        xs.push((j * 7919) % 1000003);
+        j = j + 1;
+    }
+    let acc = new Acc(0, 0, 0);
+    let p = 0;
+    while p < 4 {
+        feed(acc, xs);
+        p = p + 1;
+    }
+    let _ = print(format("%i %i %i", acc.total, acc.count, acc.max));
+}

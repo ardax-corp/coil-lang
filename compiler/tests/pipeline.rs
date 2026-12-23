@@ -919,6 +919,44 @@ fn main() {
     assert!(counted.is_empty(), "eval counts its numbers: {counted:?}\n{}", compiled.body("eval"));
 }
 
+/// A unit variant is the tag's shared immortal object: a loop that makes
+/// one per trip to pass it along counts and roots none of them (#3217).
+#[test]
+fn unit_variants_are_not_counted() {
+    let src = r#"
+enum Tag {
+    A,
+    B,
+}
+#[inline(never)]
+fn weigh(Tag t, int k) -> int {
+    return match t {
+        Tag::A => k,
+        Tag::B => k + 1,
+    };
+}
+fn look(int n) -> int {
+    let acc = 0;
+    for i in 0..n {
+        acc += weigh(Tag::B, i);
+    }
+    return acc;
+}
+fn main() {
+    let _ = look(3);
+}
+"#;
+    let mut pipeline = test_pipeline();
+    pipeline.set_auto_par(false);
+    let compiled = compile(&mut pipeline, src).expect("unit variants compile");
+    let counted: Vec<String> = compiled
+        .insts("look")
+        .filter(|i| matches!(i, MirInst::RcInc { .. } | MirInst::RcDec { .. } | MirInst::HomeStore { .. }))
+        .map(|i| format!("{i:?}"))
+        .collect();
+    assert!(counted.is_empty(), "look counts its unit variants: {counted:?}\n{}", compiled.body("look"));
+}
+
 #[test]
 fn a_store_takes_the_owner_of_a_word_it_last_uses() {
     let src = r#"

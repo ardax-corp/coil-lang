@@ -115,3 +115,32 @@ fn macro_output_resolves_in_the_providers_view() {
     assert!(out.status.success(), "coil failed: {}{}", stdout, String::from_utf8_lossy(&out.stderr));
     assert_eq!(stdout, "seven\n7\n");
 }
+
+/// A package imported without a prefix also answers to its own name, for its
+/// modules directly in `src/`: `use greet::hello` is `src/hello.coil` of
+/// `greet`, the same module as `use hello`.
+#[test]
+fn an_unprefixed_package_answers_to_its_name() {
+    let dir = project("by_name");
+    write(&dir, "greet/hello.coil", "class Name {\n    pub text: string,\n}\n\nfn hi(Name n) -> string {\n    return n.text;\n}\n");
+    // A library sees the packages it does not declare the same way.
+    write(&dir, "lib/lib.coil", "use greet::hello::{Name};\n\nfn name() -> Name {\n    return new Name(\"ann\");\n}\n");
+    let packages = ["--package", "greet=greet", "--package", "lib=lib", "--dep", "stdlib:stdlib", "--dep", "lib"];
+    let run_with = |main: &str, dep: &str| {
+        let mut extra = packages.to_vec();
+        extra.extend(["--dep", dep]);
+        run(&dir, main, &extra)
+    };
+    let main = "use stdlib::io::sync::{println};\nuse greet::hello;\nuse hello::{hi};\nuse lib::{name};\n\nfn main() {\n    let n: greet::hello::Name = name();\n    let _ = println(greet::hello::hi(n));\n    let _ = println(hello::hi(n));\n    let _ = println(hi(n));\n}\n";
+    let out = run_with(main, "greet");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "coil failed: {}{}", stdout, String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout, "ann\nann\nann\n");
+
+    // Under a prefix the project uses the prefix.
+    let main = "use stdlib::io::sync::{println};\nuse greet::hello::{hi};\nuse lib::{name};\n\nfn main() {\n    let _ = println(hi(name()));\n}\n";
+    let out = run_with(main, "greet:g");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("use g::hello::hi"), "{stderr}");
+}

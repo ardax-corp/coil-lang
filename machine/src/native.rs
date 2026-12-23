@@ -217,6 +217,9 @@ pub const WAIT_CALLER_TAG: u64 = 0x5741_4943_0000_0000;
 /// Byte offset of [`NativeCtx::heap`].
 pub const NATIVE_CTX_HEAP: i32 = std::mem::offset_of!(NativeCtx, heap) as i32;
 
+/// Byte offset of [`NativeCtx::rt`].
+pub const NATIVE_CTX_RT: i32 = std::mem::offset_of!(NativeCtx, rt) as i32;
+
 /// Byte offset of [`NativeCtx::gc_epoch`].
 pub const NATIVE_CTX_GC_EPOCH: i32 = std::mem::offset_of!(NativeCtx, gc_epoch) as i32;
 

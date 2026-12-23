@@ -1,7 +1,6 @@
 // #3489: closing a generator suspended inside a `yield from` delegate
 // unwinds the innermost frame first, as a panic through the same frames
 // would: the delegate's `defer` runs before the delegator's.
-// @xfail wasm-codegen #3529
 use tests::assert;
 
 static let EV: int = 0;

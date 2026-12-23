@@ -1,0 +1,27 @@
+// A loop that makes a unit variant on each trip to look it up in a map:
+// the variant is the tag's shared object, read without a call and never
+// counted (#3217).
+use collections::map::HashMap;
+use io::sync::print;
+use string::format;
+
+#[derive(Eq, Hash)]
+enum Tag {
+    A,
+    B,
+}
+
+fn look(HashMap<Tag, int> ht, int n) -> int {
+    let acc = 0;
+    for _i in 0..n {
+        acc += ht.get_or(Tag::B, 0);
+    }
+    return acc;
+}
+
+fn main() {
+    let ht: HashMap<Tag, int> = HashMap::new();
+    let _ = ht.insert(Tag::B, 3);
+    let _ = ht.insert(Tag::A, 1);
+    let _ = print(format("%i", look(ht, 400000)));
+}
