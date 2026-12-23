@@ -23,6 +23,9 @@ The project sees no package it does not declare (a dependency's dependencies
 stay its own). A package that declares nothing still finds the stdlib: most
 libraries never list it. A `use` of an unprefixed path that two visible
 packages provide is an error, and so is a bare prefix (`use stdlib;`).
+A package seen unprefixed also answers to its own name: `use greet::hello` is
+module `hello` of package `greet`, the same module as `use hello`. A module
+whose path really is `greet::hello` wins, and a prefix replaces the name.
 Virtual modules (`io::Stream`, `string`, …) and embedded modules are not in
 any package and resolve as before.
 
