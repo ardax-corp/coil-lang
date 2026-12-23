@@ -438,6 +438,40 @@ longer watched in that cell, so prefer `@xfail` wherever the run survives.
 On four cores the whole corpus takes ~14 s this way against ~31 s for one
 `coil test` process on a release build (2026-10-15).
 
+## Register spills
+
+Values that do not fit the registers where they are live go to spill
+slots: the register allocator stores them (a spill) and loads them back
+(a reload). In a hot loop each one is a memory access per iteration, and
+several regressions were only this (#3115, #3290, #3293). The counts are
+static, one per instruction, so they are the same on any machine and need
+no benchmark host.
+
+`coil_native::jit_counting_spills` compiles with Cranelift's disassembly on
+and counts, per function, the stores to and loads from spill slots
+(`count_spill_moves`: Cranelift prints a slot access as
+`<offset:1>+N(%rsp)`, and a spill slot's `N` is past the function's own
+stack slots).
+Only x86-64 System V hosts count (`coil_native::spills_counted`): another
+ABI saves other registers across calls, so its counts differ.
+
+- **`coil dissect --spills`** lists each function that spills, the most
+  first (`--fn` filters).
+- **`// @spills <fn> <most>`** in a test file's header fails the file when
+  body `<fn>` has more than `<most>` spills and reloads together
+  (`runner::declared_spill_budgets`, `spill_budget_failure`). It is checked
+  on `--engine native` at the default level and memory strategy and
+  without `--cell`, since those settings change the code. A budget is the
+  absence check AGENTS.md allows where the optimization is the point, not a
+  pin of the emitted code: give the most the loop may take.
+- **`COIL_NATIVE_SPILLS=<file>`** appends a line per function that spills
+  (file, function, spills, reloads) for every file `coil test` compiles. CI's
+  release `default` harness cell writes `target/spills.tsv`, uploads it as
+  the `spills` artifact and runs `scripts/spill_report.py` against the last
+  green main run's: totals and the functions that changed, in the job
+  summary. The report is advisory; only `@spills` budgets fail. A run with
+  `COIL_CODE_IMAGE_CHECK` counts nothing.
+
 ## Coverage
 
 `coil test --coverage` reports line coverage of the project's own sources and
