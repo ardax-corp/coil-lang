@@ -2997,8 +2997,8 @@ const RT_REPORT_SPIN = 3064;
 // The function values that capture nothing, by entry (`plain_cell`).
 const RT_PLAIN = 3072;
 
-// The objects the open `#[memory(Arena)]` regions made, a list whose
-// words of 0 start a region, and how many are open.
+// What the open `#[memory(Arena)]` regions hold, a list of `RE_*` entries
+// whose entry of 0 starts a region, and how many are open.
 const RT_REGION = 3080;
 
 const RT_REGIONS = 3104;
@@ -3043,8 +3043,15 @@ const RF_BLOCKS = 48;
 // its pages are the ones used (`machine::stacks::FIBER_STACK_BYTES`).
 const DEEP_STACK_BYTES = 268435456;
 
-// The state's size, and the sites its trace keeps.
-const RT_BYTES = 3488;
+// The state's size (`COIL_RT_TAIL` in `coil-native` past its classes),
+// and the sites its trace keeps.
+const RT_BYTES = 3520;
+
+// The size classes the open region bumps, a bit each, and the chunks the
+// regions gave back, a list as `RT_REGION` is (`region_slot`).
+const RT_REGION_MASK = 3488;
+
+const RT_REGION_SPARE = 3496;
 
 // The number of this thread (`HEADER_OWNER`; 0: one past the last), and how
 // many the heap's threads took (`main`'s state).
@@ -19966,9 +19973,98 @@ fn trace_now(int ctx) -> int {
 
 // ---------------------------------------------------------------------
 // `#[memory(Arena)] region { }` (`machine::memory::region`). Native code
-// bumps the cursors the heap block points to and asks for a slot when one
-// is spent. Those cursors are shared by every thread and stay spent, so
-// each object asks: its slot is the heap's, on the region's list.
+// bumps the cursors this thread's counters point to
+// (`LAYOUT_COUNTS_REGION_BUMPS`), one a size class, in chunks of the
+// region's own, and asks `region_slot` for a chunk when one is spent. A
+// region's end walks only its chunks, up to their cursors, and keeps the
+// chunks for the next region: no list of objects, no slot goes back one
+// by one. A region cursor keeps its chunk in its list of freed slots,
+// which no region has.
+
+// An entry of `RT_REGION`, four words: a tag (`RE_CHUNK` or `RE_SAVED`,
+// with the size class above it), then a chunk of the region, or a cursor
+// of the region around this one that it set aside, to come back at its
+// end.
+const RE_CHUNK = 1;
+
+const RE_SAVED = 2;
+
+const RE_WORDS = 4;
+
+// This thread's region cursors, made the first time a region opens.
+#[no_alloc]
+fn region_cursors(int ctx) -> int {
+    let at = wrapping_add(
+        load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_COUNTS)),
+        LAYOUT_COUNTS_REGION_BUMPS,
+    );
+    if load64(at) == 0 {
+        let cursors = calloc(64, LAYOUT_BUMP_BYTES);
+        if cursors == 0 {
+            out_of_memory();
+        }
+        store64(at, cursors);
+    }
+    return load64(at);
+}
+
+// Push the four words of an entry on list `list`.
+#[no_alloc]
+fn region_note(int list, int tag, int a, int b, int c) {
+    list_push(list, tag);
+    list_push(list, a);
+    list_push(list, b);
+    list_push(list, c);
+}
+
+// A chunk for size class `class`, of slots of `size` bytes, with no
+// object in it: one a region gave back, or a new one.
+#[no_alloc]
+fn region_chunk(int ctx, int rt, int class, int size) -> int {
+    let spare = wrapping_add(rt, RT_REGION_SPARE);
+    let n = load64(wrapping_add(spare, 8));
+    let chunk = 0;
+    if n > 0 {
+        // One of the class first: its slots are where they were, all free.
+        let i = n;
+        while i > 0 && chunk == 0 {
+            i = wrapping_sub(i, 1);
+            let c = load64(wrapping_add(load64(spare), wrapping_mul(i, 8)));
+            if (chunk_entry(rt, c) >> 16) & 255 == class {
+                chunk = c;
+            }
+        }
+        let last = wrapping_sub(n, 1);
+        if chunk == 0 {
+            i = last;
+            chunk = load64(wrapping_add(load64(spare), wrapping_mul(i, 8)));
+        }
+        store64(
+            wrapping_add(load64(spare), wrapping_mul(i, 8)),
+            load64(wrapping_add(load64(spare), wrapping_mul(last, 8))),
+        );
+        store64(wrapping_add(spare, 8), last);
+        if (chunk_entry(rt, chunk) >> 16) & 255 == class {
+            return chunk;
+        }
+        // Of another class: what is left of its objects is not on this
+        // class's slots.
+        memset(chunk, 0, CHUNK);
+    } else {
+        chunk = chunk_new(home(rt));
+        if chunk == 0 {
+            out_of_memory();
+            return 0;
+        }
+        let _ = gc_spend(ctx, CHUNK);
+    }
+    let mixed = 0;
+    if load64(wrapping_add(rt, RT_HOME)) != 0 {
+        mixed = CHUNK_MIXED;
+    }
+    store64(chunk_cell(rt, chunk), size | (class << 16) | mixed | (magic(size) << 32));
+    return chunk;
+}
 
 // The buffer of object `o`, whose words let go already.
 #[no_alloc]
@@ -20016,72 +20112,210 @@ fn free_buffer(int o) -> int {
     return 0;
 }
 
-// A slot of class `class` for an object of the open region; 0 when none
-// is open, and the object is then the heap's.
+// A slot of class `class` for an object of the open region, in a new
+// chunk once its cursor is spent; 0 when none is open, and the object is
+// then the heap's.
 #[no_alloc]
 fn region_slot(int ctx, int class) -> int {
     let rt = state(ctx);
     if load64(wrapping_add(rt, RT_REGIONS)) == 0 {
         return 0;
     }
-    let o = slot(ctx, class);
-    list_push(wrapping_add(rt, RT_REGION), o);
-    return o;
+    let cur = wrapping_add(region_cursors(ctx), wrapping_mul(class, LAYOUT_BUMP_BYTES));
+    let size = load32(wrapping_add(rt, wrapping_add(RT_CLASSES, wrapping_mul(class, 4))));
+    let _ = made(ctx, size);
+    let at = load64(wrapping_add(cur, LAYOUT_BUMP_NEXT));
+    if at != 0 && wrapping_add(at, size) <= load64(wrapping_add(cur, LAYOUT_BUMP_END)) {
+        store64(wrapping_add(cur, LAYOUT_BUMP_NEXT), wrapping_add(at, size));
+        return at;
+    }
+    let chunk = region_chunk(ctx, rt, class, size);
+    region_note(wrapping_add(rt, RT_REGION), RE_CHUNK | (class << 8), chunk, 0, 0);
+    let count = wrapping_mul(CHUNK, magic(size)) >> 32;
+    store64(wrapping_add(cur, LAYOUT_BUMP_NEXT), wrapping_add(chunk, size));
+    store64(wrapping_add(cur, LAYOUT_BUMP_END), wrapping_add(chunk, wrapping_mul(count, size)));
+    store64(wrapping_add(cur, LAYOUT_BUMP_FREE), chunk);
+    let mask = wrapping_add(rt, RT_REGION_MASK);
+    store64(mask, load64(mask) | (1 << class));
+    return chunk;
 }
 
+// A region opens: the cursors of the one around it, if any, are set aside
+// until it ends.
 #[no_alloc]
 fn region_enter(int ctx) {
     let rt = state(ctx);
-    list_push(wrapping_add(rt, RT_REGION), 0);
+    let list = wrapping_add(rt, RT_REGION);
+    region_note(list, 0, 0, 0, 0);
+    let mask = load64(wrapping_add(rt, RT_REGION_MASK));
+    if mask != 0 {
+        let cursors = region_cursors(ctx);
+        let class = 0;
+        while class < 64 {
+            if mask & (1 << class) != 0 {
+                let cur = wrapping_add(cursors, wrapping_mul(class, LAYOUT_BUMP_BYTES));
+                region_note(
+                    list,
+                    RE_SAVED | (class << 8),
+                    load64(wrapping_add(cur, LAYOUT_BUMP_NEXT)),
+                    load64(wrapping_add(cur, LAYOUT_BUMP_END)),
+                    load64(wrapping_add(cur, LAYOUT_BUMP_FREE)),
+                );
+                memset(cur, 0, LAYOUT_BUMP_BYTES);
+            }
+            class = wrapping_add(class, 1);
+        }
+        store64(wrapping_add(rt, RT_REGION_MASK), 0);
+    }
     store64(wrapping_add(rt, RT_REGIONS), wrapping_add(load64(wrapping_add(rt, RT_REGIONS)), 1));
+}
+
+// Where the objects of chunk `chunk` of class `class` end: at its cursor
+// while it is the class's current one.
+#[no_alloc]
+fn region_end(int ctx, int rt, int chunk, int class) -> int {
+    let cur = wrapping_add(region_cursors(ctx), wrapping_mul(class, LAYOUT_BUMP_BYTES));
+    if load64(wrapping_add(cur, LAYOUT_BUMP_FREE)) == chunk {
+        return load64(wrapping_add(cur, LAYOUT_BUMP_NEXT));
+    }
+    let size = chunk_entry(rt, chunk) & 65535;
+    return wrapping_add(chunk, wrapping_mul(wrapping_mul(CHUNK, magic(size)) >> 32, size));
+}
+
+// Object `o` of a region loses what it holds of the heap's counted
+// objects: an instance's or an enum's words in place are read by their
+// kinds here, the rest as a freed object's are.
+#[no_alloc]
+fn region_let_go(int ctx, int rt, int o) {
+    let k = load8(o);
+    if (k == KIND_INSTANCE || k == KIND_ENUM) &&
+       load8(wrapping_add(o, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
+        let n = load8(wrapping_add(o, LAYOUT_STORE_LEN_AT));
+        let kinds = load32(wrapping_add(o, LAYOUT_STORE_KINDS_AT));
+        let words = wrapping_add(o, LAYOUT_STORE_SLOTS_AT);
+        let i = 0;
+        while i < n {
+            let kind = (kinds >> wrapping_mul(i, 2)) & 3;
+            if i >= 16 || (kind != WORD_SCALAR && kind != WORD_BYTE) {
+                let w = load64(wrapping_add(words, wrapping_mul(i, 8)));
+                let t = find_object(rt, w);
+                // One of a region, or immortal: nothing to give back.
+                if t != 0 && load32(wrapping_add(t, LAYOUT_HEADER_COUNT)) != LAYOUT_COUNT_IMMORTAL {
+                    drop_word(ctx, w);
+                }
+            }
+            i = wrapping_add(i, 1);
+        }
+        return;
+    }
+    if k == KIND_INSTANCE || k == KIND_ENUM || k == KIND_ARRAY || k == KIND_FN {
+        let words = x_words(ctx, o);
+        let n = load64(wrapping_add(rt, RT_XCOUNT));
+        let i = 0;
+        while i < n {
+            if x_names(o, i) {
+                drop_word(ctx, load64(wrapping_add(words, wrapping_mul(i, 8))));
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
 }
 
 // The innermost region ends: what its objects hold of the heap's loses an
 // owner first, while they are whole, as a `drop` that runs then may read
-// them. Then they go.
+// them. Then they go, their chunks wait for the next region, and the
+// cursors of the region around it come back.
 #[no_alloc]
 fn region_exit(int ctx) {
     let rt = state(ctx);
-    let open = load64(wrapping_add(rt, RT_REGIONS));
-    if open == 0 {
+    let depth = load64(wrapping_add(rt, RT_REGIONS));
+    if depth == 0 {
         return;
     }
     let list = wrapping_add(rt, RT_REGION);
     let from = load64(wrapping_add(list, 8));
-    while load64(wrapping_add(load64(list), wrapping_mul(wrapping_sub(from, 1), 8))) != 0 {
-        from = wrapping_sub(from, 1);
+    while load64(wrapping_add(load64(list), wrapping_mul(wrapping_sub(from, RE_WORDS), 8))) != 0 {
+        from = wrapping_sub(from, RE_WORDS);
     }
     let end = load64(wrapping_add(list, 8));
     let base = load64(wrapping_add(rt, RT_WORK_LEN));
     let at = from;
     while at < end {
-        let o = load64(wrapping_add(load64(list), wrapping_mul(at, 8)));
-        let k = load8(o);
-        if k == KIND_INSTANCE || k == KIND_ENUM || k == KIND_ARRAY || k == KIND_FN {
-            let words = x_words(ctx, o);
-            let n = load64(wrapping_add(rt, RT_XCOUNT));
-            let i = 0;
-            while i < n {
-                if x_names(o, i) {
-                    drop_word(ctx, load64(wrapping_add(words, wrapping_mul(i, 8))));
+        let e = wrapping_add(load64(list), wrapping_mul(at, 8));
+        if load64(e) & 255 == RE_CHUNK {
+            let chunk = load64(wrapping_add(e, 8));
+            let size = chunk_entry(rt, chunk) & 65535;
+            let stop = region_end(ctx, rt, chunk, (load64(e) >> 8) & 255);
+            let o = chunk;
+            while o < stop {
+                if load8(o) != 0 {
+                    region_let_go(ctx, rt, o);
                 }
-                i = wrapping_add(i, 1);
+                o = wrapping_add(o, size);
             }
         }
-        at = wrapping_add(at, 1);
+        at = wrapping_add(at, RE_WORDS);
     }
+    // A `drop` that runs here may grow the list: its buffer is read again.
     drain_work(ctx, base);
     at = from;
     while at < end {
-        let o = load64(wrapping_add(load64(list), wrapping_mul(at, 8)));
-        if load8(o) != 0 {
-            let _ = free_buffer(o);
-            free_slot(ctx, o);
+        let e = wrapping_add(load64(list), wrapping_mul(at, 8));
+        if load64(e) & 255 == RE_CHUNK {
+            let chunk = load64(wrapping_add(e, 8));
+            let size = chunk_entry(rt, chunk) & 65535;
+            let stop = region_end(ctx, rt, chunk, (load64(e) >> 8) & 255);
+            let o = chunk;
+            while o < stop {
+                let k = load8(o);
+                if k != 0 {
+                    if load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & FLAG_WEAK_TARGET != 0 {
+                        weaks_clear(rt, o);
+                    }
+                    if (k != KIND_INSTANCE && k != KIND_ENUM) ||
+                       load8(wrapping_add(o, LAYOUT_STORE_TAG_AT)) != LAYOUT_STORE_INLINE_TAG {
+                        let _ = free_buffer(o);
+                    }
+                    store64(o, 0);
+                }
+                o = wrapping_add(o, size);
+            }
+            list_push(wrapping_add(rt, RT_REGION_SPARE), chunk);
         }
-        at = wrapping_add(at, 1);
+        at = wrapping_add(at, RE_WORDS);
     }
-    store64(wrapping_add(list, 8), wrapping_sub(from, 1));
-    store64(wrapping_add(rt, RT_REGIONS), wrapping_sub(open, 1));
+    // This region's cursors go; those it set aside come back.
+    let cursors = region_cursors(ctx);
+    let mask = load64(wrapping_add(rt, RT_REGION_MASK));
+    let class = 0;
+    while mask != 0 {
+        if mask & 1 != 0 {
+            memset(
+                wrapping_add(cursors, wrapping_mul(class, LAYOUT_BUMP_BYTES)),
+                0,
+                LAYOUT_BUMP_BYTES,
+            );
+        }
+        mask = mask >> 1;
+        class = wrapping_add(class, 1);
+    }
+    at = from;
+    while at < end {
+        let e = wrapping_add(load64(list), wrapping_mul(at, 8));
+        let tag = load64(e);
+        if tag & 255 == RE_SAVED {
+            let c = (tag >> 8) & 255;
+            let cur = wrapping_add(cursors, wrapping_mul(c, LAYOUT_BUMP_BYTES));
+            store64(wrapping_add(cur, LAYOUT_BUMP_NEXT), load64(wrapping_add(e, 8)));
+            store64(wrapping_add(cur, LAYOUT_BUMP_END), load64(wrapping_add(e, 16)));
+            store64(wrapping_add(cur, LAYOUT_BUMP_FREE), load64(wrapping_add(e, 24)));
+            mask = mask | (1 << c);
+        }
+        at = wrapping_add(at, RE_WORDS);
+    }
+    store64(wrapping_add(rt, RT_REGION_MASK), mask);
+    store64(wrapping_add(list, 8), wrapping_sub(from, RE_WORDS));
+    store64(wrapping_add(rt, RT_REGIONS), wrapping_sub(depth, 1));
 }
 
 // ---------------------------------------------------------------------
@@ -26275,6 +26509,15 @@ fn ctx_free(int c) -> int {
     free(load64(wrapping_add(rt, RT_WARM)));
     free(load64(wrapping_add(rt, RT_REPORTED)));
     free(load64(wrapping_add(rt, RT_REGION)));
+    free(
+        load64(
+            wrapping_add(
+                load64(wrapping_add(c, LAYOUT_CTX_ALLOC_COUNTS)),
+                LAYOUT_COUNTS_REGION_BUMPS,
+            ),
+        ),
+    );
+    free(load64(wrapping_add(rt, RT_REGION_SPARE)));
     free(load64(wrapping_add(rt, RT_PLAIN)));
     if JOB_HEAPS && load64(wrapping_add(rt, RT_JOB_HEAP)) != 0 {
         let h = load64(wrapping_add(rt, RT_JOB_HEAP));

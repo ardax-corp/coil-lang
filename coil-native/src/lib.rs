@@ -1307,7 +1307,7 @@ fn rt_builtin(symbol: &str) -> bool {
 const COIL_RT_CLASSES: usize = 2304;
 const COIL_RT_MAX_CLASSES: usize = 64;
 /// The bytes of the runtime's state past its size classes (`RT_GEN` on).
-const COIL_RT_TAIL: usize = 928;
+const COIL_RT_TAIL: usize = 960;
 /// Where the runtime's state keeps `coil_rt::task_main`'s address
 /// (`RT_TASK_MAIN`).
 const COIL_RT_TASK_MAIN: i32 = 2632;
@@ -16974,6 +16974,22 @@ mod tests {
     use super::*;
     use compiler::native_mir::{MirBlock, Terminator};
     use machine::native::{NATIVE_STACK_BUDGET, NativeCtx};
+
+    /// The runtime's state block that `coil_rt_state` reserves is as long
+    /// as the runtime written in Coil says its state is (`RT_BYTES`), and
+    /// the offsets named here are its own.
+    #[test]
+    fn the_state_block_is_as_long_as_the_runtimes_state() {
+        let src = include_str!("../../compiler/src/prelude/rt.coil");
+        let constant = |name: &str| -> usize {
+            let line = src.lines().find(|l| l.starts_with(&format!("const {name} = "))).unwrap_or_else(|| panic!("no {name}"));
+            line.trim_end_matches(';').rsplit(' ').next().unwrap().parse().unwrap()
+        };
+        assert_eq!(constant("RT_BYTES"), COIL_RT_CLASSES + 4 * COIL_RT_MAX_CLASSES + COIL_RT_TAIL);
+        assert_eq!(constant("RT_CLASSES"), COIL_RT_CLASSES);
+        assert_eq!(constant("RT_NUMBER"), COIL_RT_NUMBER as usize);
+        assert_eq!(constant("RT_TASK_MAIN"), COIL_RT_TASK_MAIN as usize);
+    }
 
     #[test]
     fn float_pair_checks_both_lanes_and_their_order() {

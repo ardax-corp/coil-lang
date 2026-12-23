@@ -416,7 +416,11 @@ pub mod layout {
     /// Byte offset in a lock's handle of the address of its cells, which
     /// native code reads and writes in place.
     pub const MUTEX_CELLS: i64 = 140;
-    pub const ENTRIES: i64 = 141;
+    /// Byte offset in a heap's allocation counters of the cursors this
+    /// thread's open region bumps (one [`BUMP_BYTES`] cursor per young
+    /// size class), or 0 when it has none.
+    pub const COUNTS_REGION_BUMPS: i64 = 141;
+    pub const ENTRIES: i64 = 142;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -561,6 +565,7 @@ pub mod layout {
         "COUNTS_BYTES",
         "CTX_STATICS_LEN",
         "MUTEX_CELLS",
+        "COUNTS_REGION_BUMPS",
     ];
 }
 

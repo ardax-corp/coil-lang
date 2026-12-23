@@ -124,6 +124,9 @@ pub struct HeapCounts {
     pub live_count: usize,
     #[cfg(target_pointer_width = "32")]
     live_high: u32,
+    /// The cursors the open region bumps: the slab's region cursors, which
+    /// never move ([`super::Slab::region_bumps`]).
+    pub region_bumps: u64,
 }
 
 /// `$body` with `$r` bound to `$obj`'s handle, whatever its kind.
@@ -420,6 +423,7 @@ impl Default for Heap {
             adopted_chunks: 0,
         };
         inline::make_inline_classes(&mut heap.slab);
+        heap.counts.region_bumps = heap.slab.region_bumps.as_ptr() as u64;
         heap
     }
 }
@@ -5757,6 +5761,7 @@ fn rt_layout_value(which: i64) -> i64 {
         l::COUNTS_BYTES => size_of::<HeapCounts>(),
         l::CTX_STATICS_LEN => std::mem::offset_of!(n::NativeCtx, statics_len),
         l::MUTEX_CELLS => MUTEX_CELLS_OFFSET as usize,
+        l::COUNTS_REGION_BUMPS => std::mem::offset_of!(HeapCounts, region_bumps),
         _ => return -1,
     };
     x as i64
