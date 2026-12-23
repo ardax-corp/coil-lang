@@ -16,6 +16,10 @@ const CROSS: &[(&str, Format)] = &[
     ("x86_64-pc-windows-gnu", Format::Coff(0x8664)),
 ];
 
+/// Android: its kit links a shared library (`--emit shared`), which is
+/// what an app loads, and no executable.
+const ANDROID: &[(&str, Format)] = &[("aarch64-linux-android", Format::Elf(0xb7)), ("x86_64-linux-android", Format::Elf(0x3e))];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Format {
     /// `e_machine`.
@@ -84,7 +88,7 @@ fn an_object_for_every_cross_target() {
     let dir = temp_dir("objects");
     let none = dir.join("no-kits");
     let json = String::from_utf8(isolated(&dir, &none).args(["targets", "--json"]).output().unwrap().stdout).unwrap();
-    for (triple, want) in CROSS {
+    for (triple, want) in CROSS.iter().chain(ANDROID) {
         let out = dir.join(format!("{triple}.o"));
         let o = package(&dir, &none, &out, &["--target", triple, "--emit", "obj"]);
         let stderr = String::from_utf8_lossy(&o.stderr);
@@ -263,5 +267,78 @@ fn a_kit_links_an_executable_with_lld() {
         }
     }
     eprintln!("linked for {linked} targets");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const LIBRARY: &str = "use io::sync::println;\nuse string::format;\nstatic let total: int = 0;\n\
+                       extern fn update(int frame) -> int {\n    total = total + frame;\n    return total;\n}\n\
+                       extern fn greet(string name) {\n    let _ = println(format(\"hello, %s\", name));\n}\n";
+
+/// `--emit shared` for Android links with the kit and lld: an ELF shared
+/// object for the architecture, its segments 16 KB aligned, exporting the
+/// program's `extern fn`s and the embedding API and nothing of the runtime.
+/// The kit's stub C libraries are left out here: a shared object may leave
+/// its symbols to the device's. Needs `ld.lld` on `PATH`.
+#[test]
+fn an_android_kit_links_a_shared_library() {
+    if !Command::new("ld.lld").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no lld on PATH");
+        return;
+    }
+    let dir = temp_dir("android_shared");
+    let kits = dir.join("kits");
+    let id = String::from_utf8(isolated(&dir, &kits).args(["targets", "--build-id"]).output().unwrap().stdout).unwrap();
+    for (triple, want) in ANDROID {
+        write_kit(&kits, triple, "elf", id.trim(), &[]);
+        let entry = dir.join("game.coil");
+        std::fs::write(&entry, LIBRARY).unwrap();
+        let out = dir.join(format!("{triple}/libgame.so"));
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        let mut cmd = isolated(&dir, &kits);
+        cmd.env("PATH", std::env::var_os("PATH").unwrap_or_default()).arg("package");
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        let o = cmd.arg(&entry).arg("-o").arg(&out).args(["--target", triple, "--emit", "shared", "--strip-symbols", "all"]).output().unwrap();
+        assert!(o.status.success(), "{triple}: {}", String::from_utf8_lossy(&o.stderr));
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(object_format(&bytes), Some(*want), "{triple}");
+        let u16le = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
+        let u32le = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let u64le = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        assert_eq!(u16le(16), 3, "{triple}: not ET_DYN");
+        let (phoff, phentsize, phnum) = (u64le(32) as usize, u16le(54) as usize, u16le(56) as usize);
+        let loads: Vec<u64> = (0..phnum).map(|i| phoff + i * phentsize).filter(|&at| u32le(at) == 1).map(|at| u64le(at + 48)).collect();
+        assert!(!loads.is_empty() && loads.iter().all(|&a| a == 0x4000), "{triple}: PT_LOAD alignments {loads:x?}");
+        let has = |name: &str| bytes.windows(name.len() + 2).any(|w| w[0] == 0 && &w[1..=name.len()] == name.as_bytes() && w[name.len() + 1] == 0);
+        for name in ["update", "greet", "coil_runtime_new", "coil_last_error"] {
+            assert!(has(name), "{triple}: `{name}` is not exported");
+        }
+        assert!(!has("coil_strategy_alloc"), "{triple}: the runtime's symbols are exported");
+        assert!(std::fs::read_to_string(dir.join(format!("{triple}/game.h"))).unwrap().contains("int64_t update(int64_t);"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--emit shared` is an ELF library of the runtime written in Coil; an
+/// Android kit links no executable.
+#[test]
+fn shared_libraries_and_android_executables_are_refused_where_they_cannot_link() {
+    let dir = temp_dir("shared_refused");
+    let kits = dir.join("kits");
+    for (args, says) in [
+        (&["--target", "x86_64-pc-windows-gnu", "--emit", "shared"][..], "Linux and Android"),
+        (&["--target", "aarch64-apple-darwin", "--emit", "shared"][..], "Linux and Android"),
+        (&["--target", "aarch64-linux-android", "--emit", "shared", "--runtime", "rust"][..], "--runtime rust"),
+    ] {
+        let o = package(&dir, &kits, &dir.join("libapp.so"), args);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && stderr.contains(says), "{args:?}: {stderr}");
+    }
+    let id = String::from_utf8(isolated(&dir, &kits).args(["targets", "--build-id"]).output().unwrap().stdout).unwrap();
+    write_kit(&kits, "aarch64-linux-android", "elf", id.trim(), &[]);
+    let o = package(&dir, &kits, &dir.join("app"), &["--target", "aarch64-linux-android"]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && stderr.contains("--emit shared"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }

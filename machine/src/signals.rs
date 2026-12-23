@@ -440,9 +440,13 @@ mod os {
         set_errno(saved_errno);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     fn errno_ptr() -> *mut libc::c_int {
         unsafe { libc::__errno_location() }
+    }
+    #[cfg(target_os = "android")]
+    fn errno_ptr() -> *mut libc::c_int {
+        unsafe { libc::__errno() }
     }
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
     fn errno_ptr() -> *mut libc::c_int {

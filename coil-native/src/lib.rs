@@ -1757,10 +1757,12 @@ fn implied_features(builder: &mut cranelift_codegen::isa::Builder) -> Result<(),
 /// on, not the Atom-class Celerons and Pentiums before 2021;
 /// `--target-cpu x86-64-v2` or `x86-64` reaches those) on x86-64;
 /// Armv8.0 on aarch64, plus on macOS what every Apple silicon CPU has
-/// (LSE atomics, FP16, dot product).
+/// (LSE atomics, FP16, dot product). Android's x86-64 ABI is x86-64-v2
+/// (SSE4.2, POPCNT): no AVX.
 fn baseline_cpu(triple: &target_lexicon::Triple) -> &'static [&'static str] {
-    use target_lexicon::{Architecture, OperatingSystem};
+    use target_lexicon::{Architecture, Environment, OperatingSystem};
     match (triple.architecture, triple.operating_system) {
+        (Architecture::X86_64, OperatingSystem::Linux) if triple.environment == Environment::Android => &["x86-64-v2"],
         (Architecture::X86_64, _) => &["x86-64-v3"],
         (Architecture::Aarch64(_), OperatingSystem::Darwin(_) | OperatingSystem::MacOSX(_)) => &["has_lse", "has_fp16", "has_dotprod"],
         _ => &[],

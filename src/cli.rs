@@ -275,7 +275,9 @@ enum RawCommand {
         runtime: crate::package_app::RuntimeKind,
         /// What to write: `exe` (default) an executable, `obj` a relocatable
         /// object holding the program, `lib` a static library holding the
-        /// program and the runtime. For `obj` and `lib` you run the link
+        /// program and the runtime, `shared` a shared library (`.so`, Linux
+        /// and Android) exporting its `extern fn`s. For `obj` and `lib` you
+        /// run the link
         #[arg(long, value_name = "WHAT", value_enum, default_value_t)]
         emit: crate::package_app::Emit,
         /// Link a static library into the AOT executable for the `extern`
@@ -810,6 +812,7 @@ impl RawCli {
                         crate::package_app::Emit::Exe => stem.to_string(),
                         crate::package_app::Emit::Obj => format!("{stem}.o"),
                         crate::package_app::Emit::Lib => format!("lib{stem}.a"),
+                        crate::package_app::Emit::Shared => target.shared_lib_filename(stem),
                     }
                 });
                 let mut cli = CliArgs {
