@@ -85,7 +85,7 @@ another host (it does on a Mac).
 
 Each toolkit archive ships one multi-call lld at `targets/lld/lld[.exe]`
 (coil runs it with `-flavor gnu` or `-flavor darwin`; `COIL_LLD` or an lld
-on `PATH` also serve). `.github/workflows/lld.yml` builds it from the LLVM
+on `PATH` also serve). `.github/actions/lld` builds it from the LLVM
 release source (`scripts/build_lld.sh`, `LLD_VERSION`), X86 and AArch64
 only, and caches it by version: static in Alpine for Linux (one binary per
 arch for the glibc and the musl toolkit), static with MinGW for Windows,
@@ -94,7 +94,8 @@ runner).
 
 ## Release flow
 
-`release-binaries.yml`, per runner: build coil, `coil-embed`, `coil-load`
+`platform.yml`, once per platform (`release-binaries.yml` is the matrix):
+build coil, `coil-embed`, `coil-load`
 and the runtime; `scripts/build_target_kit.py` packs the kit; then
 `scripts/check_target_kit.sh` compiles `scripts/kit_hello.coil` to an
 object, links it with the kit and lld alone, runs it and compares the output.
@@ -105,8 +106,19 @@ A kit that cannot link hello world fails its job. The toolkit archive gets
 x86_64-linux-gnu toolkit, unpack every kit into its `targets/`, `coil
 package --target` hello world for each triple, run the musl ones (aarch64
 under `qemu-aarch64`) and windows-gnu under wine (advisory), then run
-the Mach-O ones on a macOS runner (x86_64 under Rosetta 2) and the `.exe` on a Windows runner. `edge.yml`
-publishes only when it passes, and checks that every toolkit has lld and
-every kit is there. `cross-platform.yml` runs the build and `cross.yml` for
+the Mach-O ones on a macOS runner (x86_64 under Rosetta 2) and the `.exe` on a Windows runner. A kit that is not there, because its platform's build
+failed, is skipped.
+
+`cross-platform.yml` runs the build and `cross.yml` for
 pull requests that touch the kit scripts, the release workflows or
 `package_app.rs`, and on `workflow_dispatch`.
+
+Each platform publishes on its own. For `edge` (`edge.yml`, after a green CI
+run on main) and for `v*` tags, `platform.yml` puts a platform's files into
+the release as soon as they are built (`scripts/publish_release.py`), so a
+macOS runner that never comes holds back the macOS files only. A release can
+therefore hold platforms from different commits: the label of every asset and,
+for `edge`, the table in the release notes name the commit. A kit works only
+with a coil of the same build, so after such a release `spool target add` and
+`coil package --target` refuse the kit that is behind until its platform has
+been built again. `SHA256SUMS` always covers every file in the release.

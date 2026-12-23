@@ -2,8 +2,11 @@ name: Edge
 
 # One rolling pre-release, `edge`, with the coil toolkit per host triple (the
 # same archives release-binaries builds for v* tags). It is rebuilt after every
-# green CI run on main: the `edge` tag moves to that commit and every asset is
-# replaced. No other tags or releases are made.
+# green CI run on main. Each platform replaces its own files as soon as it is
+# built and never waits for another (release-binaries.yml has the queueing), so
+# the release can hold platforms from different commits: every asset's label
+# and the table in the release notes name the commit. The `edge` tag is the
+# newest commit published. No other tags or releases are made.
 #
 # Consumers: spool (`./bootstrap.sh --channel edge`) and package CI
 # (`.github/actions/setup-coil`) install from this release instead of building
@@ -16,28 +19,8 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# One edge build at a time, and none is cancelled: a build in flight finishes
-# and publishes, then only the newest waiting main build runs (GitHub keeps one
-# pending run per group). Cancelling the running build for every newer commit
-# starves edge whenever main moves faster than the build takes.
-#
-# Only runs that will build join the group. Every finished main CI run (also
-# the cancelled and failed ones) starts an Edge run that skips its build; if
-# those shared the group, each would replace the pending real build.
-concurrency:
-  group: >-
-    ${{ (github.event_name == 'workflow_dispatch' ||
-         (github.event.workflow_run.conclusion == 'success' &&
-          github.event.workflow_run.event == 'push'))
-        && 'edge' || format('edge-skip-{0}', github.run_id) }}
-  cancel-in-progress: false
-
 permissions:
   contents: read
-
-env:
-  # The CI run's commit (workflow_run), or the dispatched ref's.
-  EDGE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
 jobs:
   build:
@@ -50,98 +33,16 @@ jobs:
     uses: ./.github/workflows/release-binaries.yml
     with:
       ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-    # release-binaries' tag-only `release` job asks for contents: write; a
-    # called workflow cannot ask for more than its caller grants, even for a
-    # job that is skipped here.
+      publish: edge
     permissions:
       contents: write
 
-  # Every link kit cross-links hello world from Linux and the result runs.
+  # Every link kit cross-links hello world from Linux and the result runs. The
+  # kits are out by then (each was checked on its own platform before): a
+  # failure here is a bug to fix, not a reason to hold the others back.
   cross:
     needs: build
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
     uses: ./.github/workflows/cross.yml
     with:
       ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-
-  publish:
-    needs: [build, cross]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.EDGE_SHA }}
-
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: binaries-*
-          path: dist
-          merge-multiple: true
-
-      # Every toolkit archive ships the runtime beside coil: without it
-      # spool packages the slower JIT runner.
-      - name: Check the runtime ships
-        working-directory: dist
-        run: |
-          for a in coil-*.tar.gz; do
-            [[ "$a" == coil-target-wasm32-wasip1.tar.gz ]] && continue
-            tar -tzf "$a" | grep -q '/libcoil\.a$' || { echo "::error::$a has no libcoil.a"; exit 1; }
-          done
-          for a in coil-*.zip; do
-            unzip -l "$a" | grep -q '/libcoil\.a$' || { echo "::error::$a has no libcoil.a"; exit 1; }
-          done
-
-      # Every toolkit ships lld for `coil package --target`, and every link
-      # kit is there (spool target add fetches them from this release).
-      - name: Check lld and the link kits ship
-        working-directory: dist
-        run: |
-          for a in coil-*-*-*.tar.gz; do
-            case "$a" in coil-target-*) continue ;; esac
-            lld=lld; [[ "$a" == *windows* ]] && lld=lld.exe
-            tar -tzf "$a" | grep -q "/targets/lld/$lld\$" || { echo "::error::$a has no targets/lld/$lld"; exit 1; }
-          done
-          for a in coil-*.zip; do
-            unzip -l "$a" | grep -q '/targets/lld/lld\.exe$' || { echo "::error::$a has no targets/lld/lld.exe"; exit 1; }
-          done
-          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu aarch64-apple-darwin x86_64-apple-darwin wasm32-wasip1; do
-            k="coil-target-$t.tar.gz"
-            tar -tzf "$k" | grep -qx "$t/kit.toml" || { echo "::error::$k is missing or has no $t/kit.toml"; exit 1; }
-          done
-
-      - name: Checksums
-        working-directory: dist
-        run: |
-          ls -la
-          sha256sum -- * > SHA256SUMS
-          cat SHA256SUMS
-
-      - name: Move the edge tag
-        run: |
-          git tag -f edge "$EDGE_SHA"
-          git push -f origin refs/tags/edge
-
-      - name: Update the edge release
-        run: |
-          notes="Rolling pre-release of coil, rebuilt from main after every green CI run.
-
-          Commit: ${EDGE_SHA}
-          Built: $(date -u '+%Y-%m-%d %H:%M UTC')
-
-          Not a stable release: the binaries and this tag are replaced on every build.
-          \`coil-<triple>.tar.gz\` (on Windows also as \`.zip\`) holds the whole toolkit (coil, coil-test, coil-fmt, coil-doc, coil-lsp, coil-debug, coil-dissect, coil-embed, and libcoil.a, the runtime \`coil package\` links native executables with, which coil also carries inside it, and \`targets/lld/lld\`, the linker \`coil package --target\` runs) under one directory; \`coil-target-<triple>.tar.gz\` is the kit for building that target from any host (\`spool target add <triple>\`, or unpack it into \`targets/\` beside coil; the wasm32-wasip1 one holds only coil-embed.wasm); \`coil-embed-<triple>\` is the standalone packaging runner. \`coil-wasm32-wasip1.wasm\` is coil for WASI (the website playground). \`coil-embed-wasm32-wasip1.wasm\` is the runner \`coil package --target wasm32-wasip1\` uses (the same file as in its kit). \`SHA256SUMS\` lists their checksums."
-          if gh release view edge >/dev/null 2>&1; then
-            gh release edit edge --prerelease --title "edge" --notes "$notes"
-          else
-            gh release create edge --prerelease --verify-tag --title "edge" --notes "$notes"
-          fi
-          gh release upload edge dist/* --clobber
-          # Drop assets this build did not produce (e.g. a removed target).
-          gh release view edge --json assets -q '.assets[].name' | while read -r name; do
-            if [[ ! -e "dist/$name" ]]; then
-              gh release delete-asset edge "$name" --yes
-            fi
-          done

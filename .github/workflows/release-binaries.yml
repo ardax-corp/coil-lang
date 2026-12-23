@@ -1,9 +1,14 @@
 name: release-binaries
 
-# Build packaging runners + a full CLI toolkit archive per host triple.
-# Artifacts on workflow_dispatch; GitHub Release assets on v* tags. The rolling
-# `edge` pre-release (edge.yml) calls this workflow after every green CI run
-# on main, so main is no longer built here on push.
+# The packaging runner, the full CLI toolkit archive and the link kit of every
+# platform (platform.yml, once each). Artifacts on workflow_dispatch; into the
+# GitHub Release of the tag on v* tags. The rolling `edge` pre-release
+# (edge.yml) calls this workflow after every green CI run on main, so main is
+# not built here on push.
+#
+# With a release to publish into, each platform goes there as soon as it is
+# built. None waits for another, and one that fails (or whose runner never
+# comes) holds back its own files only: re-run its job to add them.
 
 on:
   push:
@@ -15,460 +20,46 @@ on:
         description: Commit to build (empty = the triggering ref)
         type: string
         default: ""
-
-# One matrix at a time per ref. Older main pushes were stacking behind a
-# starved macos-13 job and never finishing (COI-100).
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+      publish:
+        description: Release (tag) to publish into; empty = artifacts only
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-  CI: "true"
-  # Default-members: coil, coil-embed, coil-debug, coil-dissect, coil-doc, coil-fmt, coil-lsp, coil-test
-  COIL_RELEASE_BINS: "coil coil-debug coil-dissect coil-doc coil-fmt coil-lsp coil-test coil-embed"
-  # The cache key lld.yml saves its build under: keep LLD_VERSION the same there.
-  LLD_VERSION: "22.1.6"
-
 jobs:
-  # The lld each toolkit ships for `coil package --target` (cached by LLVM
-  # version).
-  lld:
-    uses: ./.github/workflows/lld.yml
-    with:
-      ref: ${{ inputs.ref }}
-
-  build:
-    name: binaries (${{ matrix.triple }})
-    needs: lld
-    # A host whose lld leg failed (macOS runners can stay unavailable) fails
-    # at its own download step; the other hosts still build.
-    if: ${{ !cancelled() }}
-    runs-on: ${{ matrix.os }}
+  platform:
+    name: ${{ matrix.triple }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-        # lld: the lld artifact (lld.yml) the toolkit ships. kit: also pack
-        # coil-target-<triple>.tar.gz, the link kit `coil package --target`
-        # uses from any host (scripts/build_target_kit.py); glibc is not a
-        # cross target, so its triples have none.
-          - os: ubuntu-latest
-            triple: x86_64-unknown-linux-gnu
-            rust_toolchain: stable
-            libc: gnu
-            lld: x86_64-linux
-            kit: false
-          - os: ubuntu-24.04-arm
-            triple: aarch64-unknown-linux-gnu
-            rust_toolchain: stable
-            libc: gnu
-            lld: aarch64-linux
-            kit: false
-          # Native musl build inside Alpine (libffi available as musl
-          # packages — avoids fragile glibc→musl cross-linking).
-          - os: ubuntu-latest
-            triple: x86_64-unknown-linux-musl
-            rust_toolchain: stable
-            libc: musl
-            lld: x86_64-linux
-            kit: true
-          - os: ubuntu-24.04-arm
-            triple: aarch64-unknown-linux-musl
-            rust_toolchain: stable
-            libc: musl
-            lld: aarch64-linux
-            kit: true
-          - os: macos-latest
-            triple: aarch64-apple-darwin
-            rust_toolchain: stable
-            libc: ""
-            lld: aarch64-macos
-            kit: true
-          # Intel Macs: GitHub's Intel runners (macos-13) stay queued for
-          # hours and pinned the whole matrix (COI-100), so this row builds on
-          # the arm64 runner with the x86_64 toolchain under Rosetta 2. Every
-          # build step, the kit check and the toolkit's own binaries then run
-          # as x86_64, as on an Intel Mac.
-          - os: macos-latest
-            triple: x86_64-apple-darwin
-            rust_toolchain: stable-x86_64-apple-darwin
-            libc: ""
-            lld: x86_64-macos
-            kit: true
-            rosetta: true
-          - os: windows-latest
-            # MinGW host so we can link the MSYS2 libffi packages
-            # (MSVC + MinGW libs is an ABI mismatch).
-            triple: x86_64-pc-windows-gnu
-            rust_toolchain: stable-x86_64-pc-windows-gnu
-            libc: ""
-            lld: x86_64-windows
-            kit: true
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
-
-      # The kit check packages a hello world that imports io::sync.
-      - uses: actions/checkout@v4
-        if: matrix.kit
-        with:
-          repository: ardax-corp/coil-stdlib
-          path: .deps/coil-stdlib
-
-      - uses: actions/download-artifact@v4
-        id: lld-artifact
-        continue-on-error: true
-        with:
-          name: lld-${{ matrix.lld }}
-          path: lld-bin
-
-      # The lld job's leg for this host may never have got a runner (macOS
-      # runners can stay unavailable): take the build it cached earlier.
-      - name: Restore lld from the cache
-        if: steps.lld-artifact.outcome != 'success'
-        uses: actions/cache/restore@v4
-        with:
-          path: lld-out
-          key: lld-${{ env.LLD_VERSION }}-${{ matrix.lld }}-${{ hashFiles('scripts/build_lld.sh') }}
-          fail-on-cache-miss: true
-
-      - name: Make lld executable
-        shell: bash
-        run: |
-          if [[ -d lld-out ]]; then mkdir -p lld-bin && cp lld-out/* lld-bin/; fi
-          chmod +x lld-bin/*
-
-      - name: Install system deps (Ubuntu glibc)
-        if: runner.os == 'Linux' && matrix.libc == 'gnu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libffi-dev build-essential
-
-      - name: Install system deps (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install libffi
-          pkg-config --exists libffi
-
-      - name: Install system deps (Windows)
-        if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          # base-devel: GNU make + cmp for vendored libffi-sys ./configure
-          install: >-
-            base-devel
-            mingw-w64-ucrt-x86_64-toolchain
-            mingw-w64-ucrt-x86_64-libffi
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-python
-
-      - name: Configure pkg-config (Windows)
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        run: |
-          echo "PKG_CONFIG=$MINGW_PREFIX/bin/pkgconf.exe" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=$MINGW_PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "$MINGW_PREFIX/bin" >> "$GITHUB_PATH"
-          pkgconf --exists libffi
-
-      - name: Install Rust toolchain
-        if: matrix.libc != 'musl' && !matrix.rosetta
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ matrix.rust_toolchain }}
-          # scripts/build_runtime.sh rebuilds std for the AOT runtime.
-          components: rust-src
-
-      # The x86_64 toolchain on the arm64 runner: rustc, cargo and the
-      # build scripts they start (cc, libffi's configure) run as x86_64.
-      - name: Install Rust toolchain (x86_64 under Rosetta 2)
-        if: matrix.rosetta
-        run: |
-          arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
-          rustup toolchain install "${{ matrix.rust_toolchain }}" --profile minimal \
-            --component rust-src --force-non-host
-          # `rustup default` refuses a non-host toolchain; the variable does not.
-          echo "RUSTUP_TOOLCHAIN=${{ matrix.rust_toolchain }}" >> "$GITHUB_ENV"
-          export RUSTUP_TOOLCHAIN="${{ matrix.rust_toolchain }}"
-          file "$(rustup which rustc)"
-          rustc -vV
-
-      - name: Verify host triple
-        if: matrix.libc != 'musl'
-        shell: bash
-        run: |
-          host="$(rustc -vV | sed -n 's/^host: //p')"
-          echo "rustc host=$host (matrix triple=${{ matrix.triple }})"
-          if [[ "$host" != "${{ matrix.triple }}" ]]; then
-            echo "::error::runner host triple '$host' does not match matrix '${{ matrix.triple }}'"
-            exit 1
-          fi
-
-      - name: Cache cargo
-        if: matrix.libc != 'musl'
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release-binaries-${{ matrix.triple }}
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
-
-      - name: Build release binaries
-        if: runner.os != 'Windows' && matrix.libc != 'musl'
-        # Separate invocations: a workspace-wide build unifies helper-only
-        # `machine` features (`debugger`) into `coil`.
-        # The AOT runtime links into every packaged program, so it is built
-        # with std trimmed for size (scripts/build_runtime.sh).
-        run: |
-          cargo build --release -p coil
-          cargo build --release -p coil-embed
-          cargo build --release -p coil-load
-          scripts/build_runtime.sh
-          cargo build --release -p coil-debug -p coil-dissect -p coil-doc -p coil-fmt -p coil-lsp -p coil-test
-
-      - name: Build release binaries (musl / Alpine)
-        if: matrix.libc == 'musl'
-        run: |
-          # -crt-static: the musl target links static-pie by default, and a
-          # static musl binary cannot dlopen, so no FFI library would load.
-          docker run --rm \
-            -e CARGO_HOME=/src/.cargo-musl \
-            -e RUSTFLAGS="-C target-feature=-crt-static" \
-            -e CARGO_TARGET_DIR=/src/target-musl \
-            -e TRIPLE=${{ matrix.triple }} \
-            -v "$PWD":/src \
-            -w /src \
-            rust:1-alpine \
-            sh -c '
-              set -eu
-              apk add --no-cache build-base libffi-dev pkgconf python3
-              host="$(rustc -vV | sed -n "s/^host: //p")"
-              echo "rustc host=$host (expected ${{ matrix.triple }})"
-              case "$host" in
-                *-linux-musl) ;;
-                *) echo "error: alpine rustc host is not musl: $host" >&2; exit 1 ;;
-              esac
-              # Do not set +crt-static here: it forbids proc-macro dylibs
-              # (bytecheck_derive / rkyv) on this target (COI-100).
-              # Split so helper-only features stay out of coil.
-              cargo build --release -p coil
-              cargo build --release -p coil-embed
-              cargo build --release -p coil-load
-              rustup component add rust-src
-              scripts/build_runtime.sh
-              cargo build --release -p coil-debug -p coil-dissect -p coil-doc -p coil-fmt -p coil-lsp -p coil-test
-              # The link kit, and its check: hello world linked with the
-              # kit and lld alone (Rust`s self-contained musl set is here).
-              r=target-musl/release
-              python3 scripts/build_target_kit.py --triple "$TRIPLE" --coil $r/coil \
-                --runtime $r/libcoil.a --load $r/libcoil_load.a --embed $r/coil-embed --out dist
-              sh scripts/check_target_kit.sh "$TRIPLE" $r/coil lld-bin/lld
-            '
-          # The container wrote these as root.
-          sudo chown -R "$(id -u):$(id -g)" dist kit-check
-          mkdir -p target/release
-          for b in $COIL_RELEASE_BINS; do
-            cp "target-musl/release/$b" "target/release/$b"
-          done
-          file "target/release/coil" || true
-          if file "target/release/coil-embed" | grep -q 'static'; then
-            echo "::error::musl coil-embed is statically linked and cannot dlopen FFI libraries"
-            exit 1
-          fi
-          if command -v ldd >/dev/null && ldd "target/release/coil" 2>&1 | grep -qi 'libc\.so\.6\|ld-linux'; then
-            echo "::warning::musl artifact unexpectedly references glibc dynamic linker"
-            ldd "target/release/coil" || true
-          fi
-
-      - name: Build release binaries (Windows)
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        run: |
-          cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
-          # /usr/bin must be on PATH so vendored libffi-sys configure finds
-          # GNU make and cmp (base-devel). Keep MinGW + cargo ahead of it.
-          export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
-          rustc -vV
-          command -v make
-          command -v cmp
-          make --version | head -n 1
-          # Split so helper-only features stay out of coil.
-          cargo build --release -p coil
-          cargo build --release -p coil-embed
-          cargo build --release -p coil-load
-          # A section per function, for `coil package` to drop what a
-          # program does not reach when it links with lld.
-          scripts/build_runtime.sh
-          cargo build --release -p coil-debug -p coil-dissect -p coil-doc -p coil-fmt -p coil-lsp -p coil-test
-
-      # The link kit `coil package --target` takes from any host, and its
-      # check: hello world linked with the kit and the shipped lld alone, and
-      # run. (musl: in the Alpine step above.)
-      - name: Pack and check the link kit
-        if: matrix.kit && matrix.libc != 'musl' && runner.os != 'Windows'
-        run: |
-          r=target/release
-          python3 scripts/build_target_kit.py --triple "${{ matrix.triple }}" --coil $r/coil \
-            --runtime $r/libcoil.a --load $r/libcoil_load.a --embed $r/coil-embed --out dist
-          sh scripts/check_target_kit.sh "${{ matrix.triple }}" $r/coil lld-bin/lld
-
-      - name: Pack and check the link kit (Windows)
-        if: matrix.kit && runner.os == 'Windows'
-        shell: msys2 {0}
-        run: |
-          r=target/release
-          python scripts/build_target_kit.py --triple "${{ matrix.triple }}" --cc gcc --coil $r/coil.exe \
-            --runtime $r/libcoil.a --load $r/libcoil_load.a --embed $r/coil-embed.exe --out dist
-          sh scripts/check_target_kit.sh "${{ matrix.triple }}" $r/coil.exe lld-bin/lld.exe
-
-      - name: Stage embed binary and toolkit archive
-        shell: bash
-        run: |
-          set -euo pipefail
-          triple="${{ matrix.triple }}"
-          ext=""
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            ext=".exe"
-          fi
-
-          mkdir -p dist "staging/coil-${triple}"
-          for b in $COIL_RELEASE_BINS; do
-            src="target/release/${b}${ext}"
-            test -f "$src"
-            cp "$src" "staging/coil-${triple}/${b}${ext}"
-          done
-
-          # The runtime `coil package` links native executables with:
-          # shipped beside `coil` (what `coil package`, spool and an
-          # embedding host find first), and embedded in `coil` too, so a
-          # `coil` copied on its own still links (written to its cache on
-          # first use).
-          src="target/release/libcoil.a"
-          if [[ "${{ matrix.libc }}" == "musl" ]]; then
-            src="target-musl/release/libcoil.a"
-          fi
-          if ! grep -qa 'coil-rt profile: release;' "$src"; then
-            echo "::error::$src is missing or not a release build of the runtime"
-            exit 1
-          fi
-          cp "$src" "staging/coil-${triple}/libcoil.a"
-          python="$(command -v python3 || command -v python)"
-          "$python" scripts/embed_runtime.py "staging/coil-${triple}/coil${ext}" "$src"
-
-          # Standalone packaging runner (same download name as before).
-          cp "target/release/coil-embed${ext}" "dist/coil-embed-${triple}${ext}"
-
-          # lld for `coil package --target` (lld.yml).
-          mkdir -p "staging/coil-${triple}/targets/lld"
-          cp "lld-bin/lld${ext}" "staging/coil-${triple}/targets/lld/lld${ext}"
-          chmod +x "staging/coil-${triple}/targets/lld/lld${ext}"
-
-          # Full toolkit: compiler + debugger + LSP + fmt + dissect + embed.
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            archive="dist/coil-${triple}.zip"
-            # Not `tar -a`: Git Bash's GNU tar ignores it and writes a plain
-            # tar under the .zip name. 7-Zip ships on the Windows runners.
-            (cd staging && 7z a -tzip -bd "../${archive}" "coil-${triple}" >/dev/null)
-            # A real zip starts with "PK" (#2050).
-            if [[ "$(head -c 2 "${archive}")" != "PK" ]]; then
-              echo "::error::${archive} is not a zip archive"
-              exit 1
-            fi
-            # The same toolkit as .tar.gz: what spool's setup and bootstrap.sh
-            # unpack on every host (Windows' own tar reads it too).
-            tar -C staging -czf "dist/coil-${triple}.tar.gz" "coil-${triple}"
-          else
-            archive="dist/coil-${triple}.tar.gz"
-            tar -C staging -czf "${archive}" "coil-${triple}"
-          fi
-
-          ls -la dist/
-          ls -la "staging/coil-${triple}/"
-
-      - name: Upload binaries-${{ matrix.triple }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: binaries-${{ matrix.triple }}
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 30
-
-  # coil for wasm32-wasip1: what the website playground runs in the browser
-  # (no FFI, sockets or OS threads; see docs/internals/wasm.md), and the
-  # runner of programs packaged for it.
-  wasm:
-    name: binaries (wasm32-wasip1)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-wasip1
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release-binaries-wasm32-wasip1
-
-      # coil-embed-wasm32-wasip1.wasm: the runner `coil package --target
-      # wasm32-wasip1` puts a program into (targets/wasm32-wasip1/coil-embed.wasm).
-      - name: Build coil.wasm and coil-embed.wasm
-        run: |
-          cargo build --release --target wasm32-wasip1 -p coil -p coil-embed
-          mkdir -p dist
-          cp target/wasm32-wasip1/release/coil.wasm dist/coil-wasm32-wasip1.wasm
-          cp target/wasm32-wasip1/release/coil-embed.wasm dist/coil-embed-wasm32-wasip1.wasm
-          # The kit `spool target add wasm32-wasip1` installs: that runner and a
-          # kit.toml (lld_flavor "none") stamped with coil.wasm's build id.
-          python3 scripts/build_target_kit.py --triple wasm32-wasip1 \
-            --coil target/wasm32-wasip1/release/coil.wasm \
-            --embed target/wasm32-wasip1/release/coil-embed.wasm --out dist
-          ls -la dist/
-
-      - name: Upload binaries-wasm32-wasip1
-        uses: actions/upload-artifact@v4
-        with:
-          name: binaries-wasm32-wasip1
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 30
-
-  # Attach all matrix binaries to the GitHub Release for tag pushes (v*).
-  release:
-    name: publish release assets
-    needs: [build, wasm]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+        triple:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+          - x86_64-pc-windows-gnu
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+          # coil for WASI: the website playground, and the runner of programs
+          # packaged for it.
+          - wasm32-wasip1
+    # One build of a platform at a time per ref, each platform on its own: a
+    # starved macOS build does not hold up the next Linux one. A build for
+    # `edge` is never cancelled once it runs (that would starve edge whenever
+    # main moves faster than a build takes): it publishes, then only the newest
+    # waiting one runs, since GitHub keeps one pending job per group.
+    concurrency:
+      group: binaries-${{ github.workflow }}-${{ github.ref }}-${{ matrix.triple }}
+      cancel-in-progress: ${{ inputs.publish != 'edge' }}
+    uses: ./.github/workflows/platform.yml
+    with:
+      triple: ${{ matrix.triple }}
+      ref: ${{ inputs.ref }}
+      publish: ${{ inputs.publish || (startsWith(github.ref, 'refs/tags/v') && github.ref_name || '') }}
+    # platform.yml's publish job asks for contents: write; a called workflow
+    # cannot ask for more than its caller grants, even for a job that is
+    # skipped.
     permissions:
       contents: write
-    steps:
-      - name: Download all binary artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: binaries-*
-          path: release-assets
-          merge-multiple: true
-
-      - name: List assets
-        run: ls -la release-assets/
-
-      - name: Upload assets to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            release-assets/coil-embed-*
-            release-assets/coil-*.tar.gz
-            release-assets/coil-*.zip
-            release-assets/coil-*.wasm
-          fail_on_unmatched_files: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
