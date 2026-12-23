@@ -193,12 +193,19 @@ pub(super) fn owner_of_slot(addr: u64) -> Option<HeapId> {
         if w == 0 {
             return None;
         }
-        // SAFETY: a published chunk's entry lives while its slab does
-        // (see the module note).
-        let c = unsafe { &*((w & PTR_MASK) as *const Chunk) };
-        let start = c.ptr as u64;
-        (addr >= start && addr < start + CHUNK as u64 && slot_at(&c.meta, addr - start)).then_some((w >> PTR_BITS) as HeapId)
+        // SAFETY: the entry is a chunk record.
+        unsafe { names_slot((w & PTR_MASK) as *const Chunk, addr) }.then_some((w >> PTR_BITS) as HeapId)
     })
+}
+
+/// Whether `addr` starts a whole slot of the chunk of `record`.
+///
+/// # Safety
+/// `record` was a directory entry.
+pub(super) unsafe fn names_slot(record: *const Chunk, addr: u64) -> bool {
+    let c = unsafe { &*record };
+    let start = c.ptr as u64;
+    addr >= start && addr < start + CHUNK as u64 && slot_at(&c.meta, addr - start)
 }
 
 /// Whether offset `off` of a chunk with `meta` starts a whole slot.

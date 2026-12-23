@@ -454,3 +454,27 @@ fn directory_detaches_each_level_only_once() {
     assert_eq!(detach(0), 0);
     assert!(root.iter().all(|slot| slot.load(Ordering::Relaxed) == 0));
 }
+
+/// Two heaps' chunks can share a 64 KiB directory bucket, so looking up a
+/// live object can read the record of a neighbour whose heap has just gone:
+/// it must stay mapped, and never name an address of the live chunk (#3544).
+#[test]
+fn a_record_stays_readable_after_its_heap() {
+    let layout = Layout::from_size_align(CHUNK, 8).unwrap();
+    let mut kept = Slab::new();
+    kept.publish();
+    let live = kept.alloc(layout).as_ptr() as u64;
+    let mut records = Vec::new();
+    for _ in 0..64 {
+        let mut slab = Slab::new();
+        slab.publish();
+        slab.alloc(layout);
+        records.push(std::ptr::from_ref(slab.chunks.get(0).unwrap()));
+        drop(slab);
+        // Another mapping would otherwise soon take the address.
+        for &r in &records {
+            // SAFETY: what a lookup past the directory does.
+            assert!(!unsafe { global::names_slot(r, live) });
+        }
+    }
+}
