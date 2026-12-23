@@ -102,6 +102,8 @@ impl TargetFacts {
             "macos"
         } else if has("windows") {
             "windows"
+        } else if has("android") {
+            "android"
         } else if has("linux") {
             "linux"
         } else if has("freebsd") {
@@ -234,12 +236,16 @@ fn error(span: SimpleSpan, message: String) -> Message {
 
 impl<'f> Gate<'f> {
     /// The `target` function a call's callee names, if it names one.
+    /// Matched on the callee's shape, not its text: in `target::os().len()`
+    /// the outer call's callee prints as `target::os().len` (#3559).
     fn target_function(&self, callee: &Output<'static>) -> Option<String> {
-        let text = callee.1.to_string();
-        if let Some((owner, member)) = text.rsplit_once("::") {
-            return (self.names.module_names.contains(owner)).then(|| member.to_string());
+        match callee.1.as_ref() {
+            Expression::QualifiedAccess { owner, member } => {
+                self.names.module_names.contains(*owner).then(|| member.to_string())
+            }
+            Expression::Identifier(name) => self.names.imported.get(*name).cloned(),
+            _ => None,
         }
-        self.names.imported.get(&text).cloned()
     }
 
     fn call(&self, span: SimpleSpan, function: &str, args: &[Output<'static>]) -> Result<Value, Message> {

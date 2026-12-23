@@ -1391,6 +1391,82 @@ int main(void) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `--emit shared`: a shared library a host opens at run time, with the
+    /// program's `extern fn`s and the embedding API exported and the
+    /// runtime's own symbols hidden.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_host_opens_a_shared_library_and_calls_its_extern_fns() {
+        let dir = temp_dir("emit_shared");
+        let lib = dir.join("libgame.so");
+        let src = "use io::sync::println;\nuse string::format;\nstatic let total: int = 0;\n\
+                   extern fn update(int frame) -> int {\n    total = total + frame;\n    return total;\n}\n\
+                   extern fn greet(string name) {\n    let _ = println(format(\"hello, %s\", name));\n}\n";
+        let o = package_to(&dir, &lib, src, &["--emit", "shared"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(
+            &c,
+            "#include <dlfcn.h>\n#include <stdint.h>\n#include <stdio.h>\n\
+             int main(int argc, char **argv) {\n    setvbuf(stdout, NULL, _IONBF, 0);\n\
+                 void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);\n    if (!h) { printf(\"dlopen: %s\\n\", dlerror()); return 1; }\n\
+                 void *(*rt_new)(void) = (void *(*)(void))dlsym(h, \"coil_runtime_new\");\n\
+                 int64_t (*update)(int64_t) = (int64_t (*)(int64_t))dlsym(h, \"update\");\n\
+                 void (*greet)(const char *) = (void (*)(const char *))dlsym(h, \"greet\");\n\
+                 if (!rt_new || !update || !greet) { printf(\"missing export\\n\"); return 1; }\n\
+                 if (!rt_new()) { printf(\"no runtime\\n\"); return 1; }\n\
+                 int64_t t = 0;\n    for (int f = 0; f < 4; f++) t = update(f);\n    printf(\"total %lld\\n\", (long long)t);\n\
+                 greet(\"host\");\n\
+                 printf(\"hidden %d\\n\", dlsym(h, \"coil_strategy_alloc\") == NULL);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let exe = dir.join("host");
+        let cc = Command::new("cc").arg(&c).arg("-o").arg(&exe).arg("-ldl").output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let mut cmd = Command::new(&exe);
+        cmd.arg(&lib);
+        let run = run_command_with_timeout(cmd, RUN_SECS);
+        assert_eq!(c_stdout(&run), "total 6\nhello, host\nhidden 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A program with both `main` and an `extern fn` defines both: the
+    /// desktop runs `main`, a host calls the export (#3512).
+    #[test]
+    fn an_object_defines_main_and_extern_fns() {
+        on_each_runtime(an_object_defines_main_and_extern_fns_on);
+    }
+
+    fn an_object_defines_main_and_extern_fns_on(runtime: &[&str]) {
+        let dir = temp_dir("emit_obj_main_export");
+        let obj = dir.join("app.o");
+        let src = "use io::sync::println;\nuse string::format;\n\
+                   extern fn frame(int n) -> int {\n    return n + 1;\n}\n\
+                   extern fn unused(int n) -> int {\n    return n * 3;\n}\n\
+                   fn main() {\n    let _ = println(format(\"frame %i\", frame(1)));\n}\n";
+        let o = package_to(&dir, &obj, src, &[&["--emit", "obj"], runtime].concat());
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        if cfg!(unix) {
+            let nm = Command::new("nm").arg("-g").arg("--defined-only").arg(&obj).output().expect("spawn nm");
+            let syms = String::from_utf8_lossy(&nm.stdout);
+            for want in ["main", "frame", "unused"] {
+                let mangled = if cfg!(target_os = "macos") { format!("_{want}") } else { want.to_string() };
+                assert!(syms.lines().any(|l| l.split_whitespace().last() == Some(mangled.as_str())), "`{want}` not defined in:\n{syms}");
+            }
+        }
+        let bin = std::env::var("CARGO_BIN_EXE_coil").unwrap();
+        let rt = build_matching_coil_rt(Path::new(&bin));
+        let exe = dir.join("app");
+        if runtime.contains(&"rust") {
+            link(&[&obj, &rt], &exe);
+        } else {
+            link(&[&obj], &exe);
+        }
+        let run = run_with_timeout(&exe, RUN_SECS);
+        assert_eq!(c_stdout(&run), "frame 2\n", "{}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An object for the host's link carries DWARF for its code: the line
     /// table names the source file, and each function has its Coil name
     /// (docs/internals/embedding.md, phase 6). It still links and runs.
@@ -3003,4 +3079,85 @@ fn aot_package_rechecks_a_child_claim_and_closes_an_abandoned_generator_once() {
     assert!(output.status.success() && !err.contains("coil rc-leaks"), "{err}");
     assert_eq!(output.stdout, b"1234/2\n");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The runtime's big stacks and its heap's side table opt out of
+/// transparent huge pages: with THP set to `always`, the first touch of
+/// each took a whole 2 MiB page, and a fib took 6 MB (13 MB with
+/// auto-par workers) where C's takes 1.5. Checked on the mapping's
+/// `VmFlags` (`nh`), which hold whatever the system's THP setting is.
+#[cfg(target_os = "linux")]
+#[test]
+fn aot_package_stacks_take_no_huge_pages() {
+    use std::io::{BufRead, BufReader};
+    let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let rt = build_matching_coil_rt(Path::new(&bin));
+    let dir = std::env::temp_dir().join(format!("coil_aot_no_huge_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = r#"use io::sync::println;
+use clock::sleep_ms;
+use string::format;
+
+fn depth(int n) -> int {
+    if n == 0 {
+        return 0;
+    }
+    return depth(n - 1) + 1;
+}
+
+fn main() {
+    let _ = println(format("ready %i", depth(1000)));
+    let i = 0;
+    while i < 3000 {
+        sleep_ms(10);
+        i = i + 1;
+    }
+}
+"#;
+    let entry = dir.join("idle.coil");
+    std::fs::write(&entry, src).unwrap();
+    for runtime in ["coil", "rust"] {
+        let exe = dir.join(format!("idle_{runtime}"));
+        let mut cmd = Command::new(&bin);
+        cmd.arg("package");
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        cmd.arg(&entry).arg("-o").arg(&exe).args(["--runtime", runtime, "--auto-par", "off"]).env("COIL_RT_LIB", &rt);
+        let package = cmd.output().expect("spawn coil package");
+        assert!(package.status.success(), "package ({runtime}): {}", String::from_utf8_lossy(&package.stderr));
+        let mut child = Command::new(&exe).stdout(Stdio::piped()).spawn().expect("run the package");
+        let mut first = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut first).unwrap();
+        let smaps = std::fs::read_to_string(format!("/proc/{}/smaps", child.id()));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(first.trim(), "ready 1000", "{runtime}: the program did not start");
+        let smaps = smaps.expect("read smaps");
+        // Anonymous writable mappings of 4 MiB to 1 GiB: stacks and the side
+        // table. The heap's reservation is larger and keeps huge pages.
+        let mut big = Vec::new();
+        let mut current: Option<(String, bool)> = None;
+        for line in smaps.lines() {
+            let mut words = line.split_whitespace();
+            let first = words.next().unwrap_or("");
+            if let Some((lo, hi)) = first.split_once('-')
+                && let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+            {
+                let perms = words.next().unwrap_or("");
+                let named = words.nth(3).is_some();
+                let len = hi - lo;
+                current = (perms == "rw-p" && !named && (4 << 20..=1 << 30).contains(&len)).then(|| (line.to_string(), false));
+            } else if let Some(flags) = line.strip_prefix("VmFlags:")
+                && let Some((head, _)) = current.take()
+            {
+                big.push((head, flags.split_whitespace().any(|f| f == "nh")));
+            }
+        }
+        assert!(!big.is_empty(), "{runtime}: no stack-sized mapping found:\n{smaps}");
+        let huge: Vec<_> = big.iter().filter(|(_, nh)| !nh).map(|(head, _)| head.as_str()).collect();
+        assert!(huge.is_empty(), "{runtime}: mappings that may take huge pages: {huge:#?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

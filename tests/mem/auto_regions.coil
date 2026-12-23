@@ -1,0 +1,91 @@
+// @skip memory-arena about regions the compiler opens in a Counting program
+// @skip memory-gc about regions the compiler opens in a Counting program
+// Regions the compiler opens by itself (docs/internals/auto-regions.md,
+// step 4): around a statement whose call of a function that builds many
+// objects for its result makes a result that dies in that statement. A
+// result the statement keeps, stores or hands on stays the heap's.
+use tests::assert;
+use gc::heap_bytes;
+
+enum Tree {
+    Leaf,
+    Node(Tree, Tree),
+}
+
+fn build(int depth) -> Tree {
+    if depth == 0 {
+        return Tree::Leaf();
+    }
+    return Tree::Node(build(depth - 1), build(depth - 1));
+}
+
+fn count(Tree t) -> int {
+    return match t {
+        Tree::Leaf => 1,
+        Tree::Node(l, r) => 1 + count(l) + count(r),
+    };
+}
+
+class Box {
+    pub tree: Tree,
+}
+
+fn store(Box b, int depth) -> int {
+    b.tree = build(depth);
+    return count(b.tree);
+}
+
+fn first(int depth) -> Tree {
+    let t = build(depth);
+    return t;
+}
+
+test("a result that dies in its statement") {
+    let total = 0;
+    for d in 0..12 {
+        total = total + count(build(d));
+    }
+    assert!(total == 8178);
+}
+
+test("a result kept past its statement") {
+    let kept = build(6);
+    let again = 0;
+    for _ in 0..3 {
+        again = again + count(build(4));
+    }
+    assert!(count(kept) == 127);
+    assert!(again == 93);
+}
+
+test("a result stored in an object or a vector") {
+    let b = new Box(Tree::Leaf());
+    assert!(store(b, 5) == 63);
+    let trees: Vec<Tree> = [];
+    for d in 0..4 {
+        trees.push(build(d));
+    }
+    let n = 0;
+    for t in trees {
+        n = n + count(t);
+    }
+    assert!(count(b.tree) == 63);
+    assert!(n == 1 + 3 + 7 + 15);
+}
+
+test("a result handed back by the caller") {
+    assert!(count(first(7)) == 255);
+}
+
+test("regions the compiler opens give their memory back") {
+    let warm = 0;
+    for _ in 0..20 {
+        warm = warm + count(build(10));
+    }
+    let before = heap_bytes();
+    for _ in 0..200 {
+        warm = warm + count(build(10));
+    }
+    assert!(heap_bytes() < before + 1048576);
+    assert!(warm == 220 * 2047);
+}

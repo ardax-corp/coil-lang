@@ -393,6 +393,28 @@ jobs:
           path: target/native-inventory.tsv
           retention-days: 14
 
+      # Register spills of the corpus's native code against the last green
+      # main run's (`scripts/spill_report.py`). Advisory: it never fails
+      # the job; `// @spills` budgets in test files are what fail.
+      - uses: actions/upload-artifact@v4
+        if: matrix.variant == 'default' && env.MODE == 'release' && always()
+        with:
+          name: spills
+          path: target/spills.tsv
+          retention-days: 30
+
+      - name: Spill report
+        if: matrix.variant == 'default' && env.MODE == 'release' && always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base=$(gh run list -R "$GITHUB_REPOSITORY" -w ci.yml -b main -s success -L 1 --json databaseId -q '.[0].databaseId' || true)
+          if [ -n "$base" ]; then
+            gh run download "$base" -R "$GITHUB_REPOSITORY" -n spills -D target/spills-base || true
+          fi
+          python3 scripts/spill_report.py target/spills.tsv --base target/spills-base/spills.tsv --summary "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/upload-artifact@v4
         # `cancelled()`: a job cut off by `timeout-minutes` still uploads
         # the per-corpus logs (which corpus hung, and the seed).
@@ -406,6 +428,10 @@ jobs:
     name: harness ${{ matrix.variant }} (release, ubuntu-latest)
     needs: harness-build-release
     runs-on: ubuntu-latest
+    # `actions: read`: the spill report downloads main's spill counts.
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 45
     strategy:
       fail-fast: false

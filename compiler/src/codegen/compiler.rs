@@ -8978,6 +8978,9 @@ impl Compiler {
         if has_main || !no_mir.is_empty() {
             let mut roots = if has_main {
                 let mut roots = vec!["main".to_string()];
+                // A host calls each `extern fn` through its C entry; no
+                // body does (#3512).
+                roots.extend(self.exports.iter().map(|x| x.function.clone()));
                 // Startup calls these; no body does.
                 roots.extend(self.startup_steps.iter().map(|s| s.body.clone()));
                 if let Some(keep) = &self.keep_fns_in {
@@ -8989,7 +8992,7 @@ impl Compiler {
                 roots.extend(crate::macros::STACK_HOOKS.into_iter().filter(|h| self.functions.contains_key(*h)).map(str::to_owned));
                 // And an arena region's `alloc` hook at each object it
                 // makes (step 4c), in a program with one.
-                if !self.checker.arena_regions.is_empty() && self.functions.contains_key(crate::macros::MEM_REGION_ALLOC) {
+                if (!self.checker.arena_regions.is_empty() || self.auto_region_used.get()) && self.functions.contains_key(crate::macros::MEM_REGION_ALLOC) {
                     roots.push(crate::macros::MEM_REGION_ALLOC.to_string());
                 }
                 // And the slab's nursery refill, which native code

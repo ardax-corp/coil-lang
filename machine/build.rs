@@ -26,7 +26,7 @@ fn vector_symbol(name: &str) -> bool {
 }
 
 // Each planner's name in the build input and its `coil_bootstrap_` symbol.
-const PRIVATE_PLANS: [(&str, &str); 14] = [
+const PRIVATE_PLANS: [(&str, &str); 15] = [
     ("chunk_transition", "rc_chunk_transition"),
     ("detach_level", "rc_detach_level"),
     ("spill_plan", "rc_spill_plan"),
@@ -40,6 +40,7 @@ const PRIVATE_PLANS: [(&str, &str); 14] = [
     ("string_growth", "rc_string_growth"),
     ("string_offset", "rc_string_offset"),
     ("string_retention", "rc_string_retention"),
+    ("string_join", "rc_string_join"),
     ("worker_plan", "thread_worker_plan"),
 ];
 

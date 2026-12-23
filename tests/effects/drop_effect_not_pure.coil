@@ -1,0 +1,30 @@
+// A function whose only effect is the `drop` of an object it makes is not
+// pure: equal calls of it are not merged, and each runs its `drop` (#3527).
+use tests::assert;
+
+static let closed: int = 0;
+
+class File {
+    pub fd: int,
+}
+
+impl File {
+    fn drop() {
+        closed = closed + 1;
+    }
+}
+
+#[inline(never)]
+fn lose(int fd) -> int {
+    let f = new File(fd);
+    return f.fd;
+}
+
+test("equal calls each run the drop of what they make") {
+    closed = 0;
+    let a = lose(1);
+    let b = lose(1);
+    let c = lose(2);
+    assert!(a + b + c == 4);
+    assert!(closed == 3);
+}

@@ -16,6 +16,7 @@ comptime = { path = "../comptime" }
 common = { path = "../common" }
 parser = { path = "../parser" }
 compiler = { path = "../compiler", default-features = false, features = ["dissect"] }
+coil-native = { path = "../coil-native" }
 reporting = { path = "../reporting" }
 coil-cli = { path = "../coil-cli", default-features = false }
 coil-args = { path = "../coil-args" }

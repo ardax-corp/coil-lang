@@ -886,6 +886,25 @@ pub(super) fn new_pad(func: &MirFunc) -> Option<MirFunc> {
     b.finish().ok()
 }
 
+/// The words `func` makes as unit variants (an enum allocation with no
+/// payload, which every engine hands out as the tag's shared immortal
+/// object) and the barriers that name them.
+fn unit_variants(func: &MirFunc) -> HashSet<ValueId> {
+    let mut units = HashSet::new();
+    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+        match inst {
+            MirInst::Alloc { dest, kind: super::inst::MirAllocKind::Enum { .. }, elems, .. } if elems.is_empty() => {
+                units.insert(*dest);
+            }
+            MirInst::GcBarrier { dest, object, .. } if units.contains(object) => {
+                units.insert(*dest);
+            }
+            _ => {}
+        }
+    }
+    units
+}
+
 /// Cancel an `RcInc` of a word with a later `RcDec` of the same word in its
 /// block when nothing between them can decrement a count: the frame's own
 /// owner is not needed while no object can be released. Returns how many
@@ -1187,6 +1206,10 @@ impl Pass {
         }
         // A word of a ground number type holds no object.
         counted.retain(|v| !func.scalar_words.contains(v));
+        // A unit variant is a shared immortal (`Heap::immortal_unit_enum`,
+        // `coil_rt::unit_enum`): no count to keep, nothing to root.
+        let units = unit_variants(func);
+        counted.retain(|v| !units.contains(v));
         // A φ that merges a counted word may hold its object.
         let mut changed = true;
         while changed {

@@ -199,6 +199,15 @@ impl<'c, 'a> Escape<'c, 'a> {
         self.close(all)
     }
 
+    /// What node `id` may reach, once [`Self::solve_locals`] ran: what
+    /// [`Self::src`] found for it, with no new site.
+    pub(super) fn src_of(&self, id: HirId) -> Src {
+        match self.body.expr(id).kind {
+            HirKind::Local(l) => self.local(l),
+            _ => Src::OTHER,
+        }
+    }
+
     pub(super) fn local(&self, l: LocalId) -> Src {
         self.locals.get(&l).copied().unwrap_or(Src::EMPTY)
     }

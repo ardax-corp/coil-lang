@@ -24,6 +24,8 @@ pub struct DissectArgs {
     pub show_effects: bool,
     /// Print every place lowering boxes a value (`--boxes`).
     pub show_boxes: bool,
+    /// Print each function's spills and reloads in native code (`--spills`).
+    pub show_spills: bool,
     pub opt_level: OptLevel,
     pub contracts: Option<compiler::ContractLevel>,
     /// `--fold-calls on|off`; `None` keeps the pipeline default.
@@ -59,6 +61,33 @@ fn archive_artifacts(path: &str) -> Result<(DissectArtifacts, Vec<NativeBody>), 
         enums: Default::default(),
     };
     Ok((artifacts, bodies))
+}
+
+/// `--spills` on wasm, which compiles no native code.
+#[cfg(target_family = "wasm")]
+fn spill_table(_bodies: &[NativeBody], _pat: Option<&str>) -> String {
+    ";; spills are counted on x86-64 System V hosts only\n".to_string()
+}
+
+#[cfg(not(target_family = "wasm"))]
+/// `--spills`: compile `bodies` to native code and list each function
+/// whose code spills, the most moves first (`coil_native::SpillCount`).
+fn spill_table(bodies: &[NativeBody], pat: Option<&str>) -> String {
+    if !coil_native::spills_counted() {
+        return ";; spills are counted on x86-64 System V hosts only\n".to_string();
+    }
+    let program = match coil_native::jit_counting_spills(bodies, &Default::default()) {
+        Ok(program) => program,
+        Err(e) => return format!(";; native code failed: {e}\n"),
+    };
+    let mut counts: Vec<_> = program.spills.into_iter().filter(|c| pat.is_none_or(|p| compiler::matches_fn_pat(&c.name, p))).collect();
+    counts.sort_by(|a, b| b.moves().cmp(&a.moves()).then_with(|| a.name.cmp(&b.name)));
+    let (spills, reloads) = counts.iter().fold((0, 0), |(s, r), c| (s + c.spills, r + c.reloads));
+    let mut out = format!(";; {spills} spills, {reloads} reloads\n");
+    for c in counts.iter().filter(|c| c.moves() > 0) {
+        out.push_str(&format!("{}{}: {} spills, {} reloads\n", c.name, c.part, c.spills, c.reloads));
+    }
+    out
 }
 
 pub fn cmd_dissect(config: ReportConfig, args: DissectArgs) {
@@ -220,6 +249,12 @@ pub fn cmd_dissect(config: ReportConfig, args: DissectArgs) {
         for b in shown {
             println!("{}: {} `{}` ({})", b.func, b.kind.as_str(), b.ty, b.site);
         }
+        println!();
+    }
+
+    if args.show_spills {
+        println!("=== spills ===");
+        print!("{}", spill_table(&bodies, pat));
         println!();
     }
 

@@ -46,7 +46,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
 use machine::native::{
-    NATIVE_CTX_BAIL, NATIVE_CTX_HEAP, NATIVE_CTX_RET_HI, NATIVE_CTX_GC_DUE, NATIVE_CTX_GC_EPOCH, NATIVE_CTX_HAS_FINALIZERS, NATIVE_CTX_STATICS, NATIVE_CTX_STATICS_LEN, NATIVE_CTX_STACK_LIMIT, NATIVE_CTX_CALLS,
+    NATIVE_CTX_BAIL, NATIVE_CTX_HEAP, NATIVE_CTX_RT, NATIVE_CTX_RET_HI, NATIVE_CTX_GC_DUE, NATIVE_CTX_GC_EPOCH, NATIVE_CTX_HAS_FINALIZERS, NATIVE_CTX_STATICS, NATIVE_CTX_STATICS_LEN, NATIVE_CTX_STACK_LIMIT, NATIVE_CTX_CALLS,
     NATIVE_CTX_GEN_HOMES, NATIVE_CTX_GEN_MASK, NATIVE_CTX_TRAP,
     BAIL_PANIC, NativeEntry, NativeEntryFn, NativeSite, NO_SITE, TRAP_CLOSE, TRAP_DIV_ZERO, TRAP_HELPER, TRAP_OVERFLOW, TRAP_SHIFT, TRAP_STACK,
 };
@@ -79,6 +79,9 @@ pub struct NativeProgram {
     pub sites: Vec<NativeSite>,
     /// The code as bytes for [`load_image`], when [`jit_keeping_image`] asked.
     pub image: Option<Vec<u8>>,
+    /// Each compiled function's spills and reloads, when
+    /// [`jit_counting_spills`] asked (empty otherwise).
+    pub spills: Vec<SpillCount>,
     /// What `entries` point into. It goes with the last handle: hold one for
     /// as long as anything can run them (`NativeCode::with_keep`), or forget
     /// it to keep the code for the rest of the process.
@@ -143,7 +146,94 @@ pub fn jit(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>) -> Result<
             None => Err("the code did not fit a code image".to_string()),
         };
     }
-    jit_with(bodies, body_ids, &[], false, None).map(|(p, _)| p)
+    jit_with(bodies, body_ids, &[], false, None, false).map(|(p, _)| p)
+}
+
+/// [`jit`], counting each compiled function's spills and reloads into
+/// [`NativeProgram::spills`] (`// @spills` test headers,
+/// `COIL_NATIVE_SPILLS`). Compiling takes longer: Cranelift prints each
+/// function to find them. On a target [`spills_counted`] rejects, nothing is
+/// counted.
+pub fn jit_counting_spills(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>) -> Result<NativeProgram, String> {
+    jit_with(bodies, body_ids, &[], false, None, spills_counted()).map(|(p, _)| p)
+}
+
+/// Whether [`jit_counting_spills`] counts on this host: x86-64 with the
+/// System V convention, whose register file and caller-saved set the
+/// budgets in `// @spills` headers are written for (Windows saves other
+/// registers across calls, so its counts differ).
+pub fn spills_counted() -> bool {
+    cfg!(all(target_arch = "x86_64", not(windows)))
+}
+
+/// The register allocator's spills (stores of a register to a spill slot)
+/// and reloads (loads back) in one compiled function: values that did not
+/// fit the registers where they were live. Counted statically, once per
+/// instruction, not per execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpillCount {
+    /// The body it is part of.
+    pub name: String,
+    /// Which part: `""` (the body), `" pad"` (its cleanup pad) or
+    /// `" entry"` (its runtime entry).
+    pub part: &'static str,
+    pub spills: u32,
+    pub reloads: u32,
+}
+
+impl SpillCount {
+    /// Spills and reloads together, what a `// @spills` budget bounds.
+    pub fn moves(&self) -> u32 {
+        self.spills + self.reloads
+    }
+}
+
+/// Count the spills and reloads in Cranelift's x86-64 disassembly of one
+/// function (`Context::set_disasm`). Spill slots lie above the function's
+/// own stack slots (`stackslots_size` bytes from the slot area's base), and
+/// the disassembly prints both as `<offset:1>+N(%rsp)` (`N` from the area's
+/// base: hex, decimal, or empty for 0): an access with `N` at or past
+/// `stackslots_size` is the register allocator's. AT&T operand order puts
+/// the destination last, so a slot after the last comma is a store (spill),
+/// before it a load (reload). An address taken (`lea`) is neither.
+fn count_spill_moves(disasm: &str, stackslots_size: u32) -> (u32, u32) {
+    const SLOT: &str = "<offset:1>+";
+    let (mut spills, mut reloads) = (0, 0);
+    for line in disasm.lines() {
+        let Some(at) = line.find(SLOT) else { continue };
+        if line.trim_start().starts_with("lea") {
+            continue;
+        }
+        let rest = &line[at + SLOT.len()..];
+        let Some(end) = rest.find("(%rsp)") else { continue };
+        let text = &rest[..end];
+        let offset = match text.strip_prefix("0x") {
+            _ if text.is_empty() => Ok(0),
+            Some(hex) => u64::from_str_radix(hex, 16),
+            None => text.parse::<u64>(),
+        };
+        let Ok(offset) = offset else { continue };
+        if offset < u64::from(stackslots_size) {
+            continue;
+        }
+        match line.rfind(',') {
+            Some(comma) if comma < at => spills += 1,
+            _ => reloads += 1,
+        }
+    }
+    (spills, reloads)
+}
+
+/// The bytes Cranelift gives `func`'s own stack slots, below its spill
+/// slots (`machinst::abi::FrameLayout::stackslots_size`): each slot aligned
+/// to its own alignment and at least a word, the total rounded to a word.
+fn stackslots_size(func: &cranelift_codegen::ir::Function) -> u32 {
+    let mut end = 0u32;
+    for (_, slot) in func.sized_stack_slots.iter() {
+        let align = (1u32 << slot.align_shift).max(8);
+        end = end.div_ceil(align) * align + slot.size;
+    }
+    end.div_ceil(8) * 8
 }
 
 /// Bodies `COIL_NATIVE_REFUSE` (comma-separated names) leaves out, so a
@@ -165,7 +255,7 @@ fn forced_refusals(bodies: &[NativeBody]) -> HashMap<usize, String> {
 /// [`jit`], with [`NativeProgram::image`] for [`load_image`] when every body
 /// compiled and the code fits an image.
 pub fn jit_keeping_image(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>) -> Result<NativeProgram, String> {
-    jit_with(bodies, body_ids, &[], true, None).map(|(p, _)| p)
+    jit_with(bodies, body_ids, &[], true, None, false).map(|(p, _)| p)
 }
 
 /// The strategy's runtime entries for an engine that interprets `bodies`
@@ -186,7 +276,7 @@ pub fn strategy_entries(bodies: &[NativeBody]) -> Vec<NativeEntry> {
     if let Some((_, entry)) = entries.iter().find(|(k, _)| *k == key) {
         return entry.clone();
     }
-    let entry = jit_with(&hooks, &StdHashMap::new(), &[], false, None).ok().map(|(program, _)| {
+    let entry = jit_with(&hooks, &StdHashMap::new(), &[], false, None, false).ok().map(|(program, _)| {
         let entry = program.entries.into_iter().filter(|e| machine::native::STRATEGY_PCS.contains(&e.pc)).collect::<Vec<_>>();
         // Its code runs for the rest of the process.
         std::mem::forget(program.keep);
@@ -204,13 +294,14 @@ fn jit_with(
     exports: &[common::ExportedFn],
     keep_image: bool,
     debug: Option<&common::ProgramDebug>,
+    count_spills: bool,
 ) -> Result<(NativeProgram, Vec<(String, usize)>), String> {
     // A body `plan` admits may still fail to lower; its callers already
     // name it, so leave it out and build the module again. Each attempt
     // reports every body that failed, so the attempts are few (#3180).
     let mut excluded = forced_refusals(bodies);
     loop {
-        match jit_once(bodies, body_ids, &excluded, exports, keep_image, debug)? {
+        match jit_once(bodies, body_ids, &excluded, exports, keep_image, debug, count_spills)? {
             Attempt::Done(program, entries) => return Ok((program, entries)),
             Attempt::Without(failed) => excluded.extend(failed),
         }
@@ -228,7 +319,7 @@ pub fn jit_loaded(section: &[u8], memory: common::MemoryStrategy, exports: &[com
         return Err("the archive carries no native MIR, rebuild it".to_string());
     }
     let (bodies, pcs) = compiler::native_mir::archive::decode_executable(section, memory)?;
-    let (program, entries) = jit_with(&bodies, &pcs, exports, false, Some(debug))?;
+    let (program, entries) = jit_with(&bodies, &pcs, exports, false, Some(debug), false)?;
     if let Some((name, why)) = program.refused.first() {
         return Err(format!("`{name}` cannot compile to native code: {why}"));
     }
@@ -318,6 +409,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         // A library on the runtime written in Coil: its host has the `main`.
         plan.embed = entry.coil_runtime && !entry.main;
         plan.byte_hooks = entry.coil_runtime && entry.byte_hooks;
+        plan.coil_rt = entry.coil_runtime;
         if entry.coil_runtime && !entry.exports.is_empty() {
             // The runtime defines it as a body ([`define_runtime`]).
             declare_export_call(&mut module)?;
@@ -675,6 +767,12 @@ fn define_entry_points<M: Module>(module: &mut M, entry: &AotEntryPoints, body_i
 
 /// How many trace sites the runtime written in Coil keeps for a panic.
 const COIL_RT_TRACE_SITES: u32 = 256;
+
+/// Byte offset in the state of the runtime written in Coil of its table of
+/// shared unit variants, and the table's length (`RT_UNITS` and
+/// `unit_enum` in `compiler/src/prelude/rt.coil`).
+const COIL_RT_UNITS: i32 = 256;
+const COIL_RT_UNITS_LEN: usize = 256;
 
 /// Stack the runtime written in Coil leaves native code below `main`'s
 /// frame before it traps, when it could reserve no deep stack (a main
@@ -1307,7 +1405,7 @@ fn rt_builtin(symbol: &str) -> bool {
 const COIL_RT_CLASSES: usize = 2304;
 const COIL_RT_MAX_CLASSES: usize = 64;
 /// The bytes of the runtime's state past its size classes (`RT_GEN` on).
-const COIL_RT_TAIL: usize = 928;
+const COIL_RT_TAIL: usize = 960;
 /// Where the runtime's state keeps `coil_rt::task_main`'s address
 /// (`RT_TASK_MAIN`).
 const COIL_RT_TASK_MAIN: i32 = 2632;
@@ -1750,10 +1848,12 @@ fn implied_features(builder: &mut cranelift_codegen::isa::Builder) -> Result<(),
 /// on, not the Atom-class Celerons and Pentiums before 2021;
 /// `--target-cpu x86-64-v2` or `x86-64` reaches those) on x86-64;
 /// Armv8.0 on aarch64, plus on macOS what every Apple silicon CPU has
-/// (LSE atomics, FP16, dot product).
+/// (LSE atomics, FP16, dot product). Android's x86-64 ABI is x86-64-v2
+/// (SSE4.2, POPCNT): no AVX.
 fn baseline_cpu(triple: &target_lexicon::Triple) -> &'static [&'static str] {
-    use target_lexicon::{Architecture, OperatingSystem};
+    use target_lexicon::{Architecture, Environment, OperatingSystem};
     match (triple.architecture, triple.operating_system) {
+        (Architecture::X86_64, OperatingSystem::Linux) if triple.environment == Environment::Android => &["x86-64-v2"],
         (Architecture::X86_64, _) => &["x86-64-v3"],
         (Architecture::Aarch64(_), OperatingSystem::Darwin(_) | OperatingSystem::MacOSX(_)) => &["has_lse", "has_fp16", "has_dotprod"],
         _ => &[],
@@ -1840,8 +1940,10 @@ fn jit_once(
     exports: &[common::ExportedFn],
     keep_image: bool,
     debug: Option<&common::ProgramDebug>,
+    count_spills: bool,
 ) -> Result<Attempt, String> {
     let mut plan = plan_without(bodies, excluded, body_ids);
+    plan.count_spills = count_spills;
     // The extended call record is private to this JIT and runtime.
     // Never bake it into an image, object file or embedded export.
     plan.wait_records = !keep_image && exports.is_empty() && debug.is_none();
@@ -1852,7 +1954,7 @@ fn jit_once(
     // With no body to compile, the strategy's entries still compile when
     // the program carries its hooks ([`strategy_entries`]).
     if plan.compile.is_empty() && !bodies.iter().any(|b| compiler::macros::is_memory_hook(&b.name)) {
-        let program = NativeProgram { entries: Vec::new(), compiled: Vec::new(), refused, sites: Vec::new(), image: None, keep: Arc::new(()) };
+        let program = NativeProgram { entries: Vec::new(), compiled: Vec::new(), refused, sites: Vec::new(), image: None, spills: Vec::new(), keep: Arc::new(()) };
         return Ok(Attempt::Done(program, Vec::new()));
     }
 
@@ -1918,7 +2020,8 @@ fn jit_once(
         }
         None => None,
     };
-    Ok(Attempt::Done(NativeProgram { entries, compiled, refused, sites, image, keep: Code::keep_with(module, registration) }, export_entries))
+    let spills = ids.spills.take().into_iter().map(|(i, part, spills, reloads)| SpillCount { name: bodies[i].name.clone(), part, spills, reloads }).collect();
+    Ok(Attempt::Done(NativeProgram { entries, compiled, refused, sites, image, spills, keep: Code::keep_with(module, registration) }, export_entries))
 }
 
 /// [`NativeEntry::twin`] of body `i`: one past its two-word twin's entry
@@ -1958,7 +2061,13 @@ struct Plan {
     /// The runtime written in Coil takes its blocks from the strategy's byte
     /// hooks ([`AotEntryPoints::byte_hooks`]).
     byte_hooks: bool,
+    /// The program runs on the runtime written in Coil
+    /// ([`AotEntryPoints::coil_runtime`]): its tables are in the thread's
+    /// state (`NativeCtx::rt`), not the Rust heap's.
+    coil_rt: bool,
     wait_records: bool,
+    /// Count each function's spills and reloads ([`jit_counting_spills`]).
+    count_spills: bool,
     active_records: bool,
     /// Indices into `bodies` that compile.
     compile: Vec<usize>,
@@ -2098,6 +2207,11 @@ fn define_all<M: Module>(
     // Lowering declares what it calls in the module, so it runs in order;
     // each function compiles on its own as soon as it is lowered.
     let ((), done) = compile_while(isa, compile_threads(plan.compile.len() * 2), |submit| {
+        let count_spills = plan.count_spills;
+        let submit = &mut |mut job: Job| {
+            job.count_spills = count_spills;
+            submit(job);
+        };
         for &i in &plan.compile {
             let body = &bodies[i];
             ctx.func.signature = impl_signature(&*module, &body.mir, plan.tail_conv.contains(&i));
@@ -2107,7 +2221,11 @@ fn define_all<M: Module>(
                 ctx.func.collect_debug_info();
             }
             let lowered = {
+                // Only this body's own pad: every body declaring every pad is
+                // quadratic in the program (#3572).
+                let pad = ids.pad.get(&i).map(|&id| module.declare_func_in_func(id, &mut ctx.func));
                 let mut lower = Lower::new(module, &mut ctx.func, &mut fbc, &ids, plan, &mut sites, &body.mir);
+                lower.pad_ref = pad;
                 lower.labels = labels;
                 lower.body_id = common::site_body_id(body_ids, &body.name);
                 lower.body_index = Some(i);
@@ -2193,6 +2311,9 @@ fn define_all<M: Module>(
     let rc_last = coil_rt && (calls(ids.rc_last) || calls(ids.rc_tree));
     let quiet = !coil_rt || calls(ids.quiet_index) || calls(ids.quiet_store_index);
     for mut func in funcs {
+        if let Some(count) = func.spills.take() {
+            ids.spills.borrow_mut().push(count);
+        }
         if !func.lines.is_empty() || func.frame.is_some() {
             let id = func.id;
             let len = func.bytes.len() as u32;
@@ -2329,13 +2450,15 @@ struct Job {
     locs: Vec<common::DebugLoc>,
     /// Its values carry debug labels ([`value_labels`]).
     labels: bool,
+    /// Count its spills and reloads ([`Plan::count_spills`]).
+    count_spills: bool,
 }
 
 impl Job {
     /// The function `ctx` holds, leaving it empty.
     fn take(id: FuncId, owner: usize, part: &'static str, ctx: &mut cranelift_codegen::Context) -> Self {
         let func = std::mem::replace(&mut ctx.func, cranelift_codegen::ir::Function::new());
-        Self { id, func, owner, part, locs: Vec::new(), labels: false }
+        Self { id, func, owner, part, locs: Vec::new(), labels: false, count_spills: false }
     }
 
     fn with_locs(mut self, locs: Vec<common::DebugLoc>) -> Self {
@@ -2809,6 +2932,7 @@ type Done = Result<image::Func, (usize, String)>;
 fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_codegen::Context, scratch: &mut ParamScratch, job: Job) -> Done {
     ctx.clear();
     ctx.func = job.func;
+    ctx.set_disasm(job.count_spills);
     let mut plane = cranelift_codegen::control::ControlPlane::default();
     fold_constant_branches(&mut ctx.func);
     remove_trivial_params(&mut ctx.func, scratch);
@@ -2819,6 +2943,12 @@ fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_
         return Err((job.owner, format!("cranelift{}: {:?}", job.part, e.inner)));
     }
     let mut func = image::Func::of(job.id, ctx).ok_or((job.owner, "cranelift: no code".to_string()))?;
+    if job.count_spills
+        && let Some(disasm) = ctx.compiled_code().and_then(|c| c.vcode.as_deref())
+    {
+        let (spills, reloads) = count_spill_moves(disasm, stackslots_size(&ctx.func));
+        func.spills = Some((job.owner, job.part, spills, reloads));
+    }
     if !job.locs.is_empty()
         && let Some(code) = ctx.compiled_code()
     {
@@ -3091,7 +3221,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { embed: false, byte_hooks: false, wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc }
+    Plan { embed: false, byte_hooks: false, coil_rt: false, wait_records: false, count_spills: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -4853,6 +4983,9 @@ struct Ids {
     /// Each compiled function's code size, source lines and unwind info,
     /// for DWARF ([`dwarf::write`]).
     lines: std::cell::RefCell<Vec<FuncDebug>>,
+    /// Each compiled function's `(body, part, spills, reloads)`, when
+    /// [`Plan::count_spills`] asks.
+    spills: std::cell::RefCell<Vec<(usize, &'static str, u32, u32)>>,
 }
 
 /// What a debugger needs of a compiled function.
@@ -5897,6 +6030,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         .collect(),
         quiet: Default::default(),
         lines: Default::default(),
+        spills: Default::default(),
     })
 }
 
@@ -7082,7 +7216,8 @@ struct Lower<'a> {
     claim: FuncRef,
     /// This body's cleanup pad.
     pad_fn: Option<FuncRef>,
-    pad_refs: HashMap<usize, FuncRef>,
+    /// The pad's declaration, for a body that has one.
+    pad_ref: Option<FuncRef>,
     /// Panic sites of every body so far; this body's ops name theirs by
     /// index ([`Self::site`]).
     sites: &'a mut Vec<NativeSite>,
@@ -7128,6 +7263,18 @@ struct Lower<'a> {
     /// same object ([`Self::product_views`] within one block, with no
     /// variable to carry along the edges).
     block_views: HashMap<ValueId, (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)>,
+    /// The [`Self::product_views`] objects that are instances (the body
+    /// stores a field of each), with the highest slot the body reaches of
+    /// each: their views are only ever taken with more slots than that, so
+    /// a read that found its slot proves every other slot is there too.
+    fixed_views: HashMap<ValueId, u32>,
+    /// The blocks lowered so far in which a read of a
+    /// [`Self::fixed_views`] object found its slot (a read that does not
+    /// leaves the function), and the objects one has in the block being
+    /// lowered so far, or in a block that dominates it while the object
+    /// cannot be defined again on the way: their slots need no test.
+    fixed_reads: HashMap<ValueId, HashSet<BlockId>>,
+    fixed_now: HashSet<ValueId>,
     /// Lane arrays this body reads or writes elements of in place:
     /// `(state, pointer, element count)` of their element words
     /// (`machine::native::coil_native_lane_view`). `state` is 1 for a view
@@ -7317,7 +7464,6 @@ impl<'a> Lower<'a> {
         });
         let defer = module.declare_func_in_func(ids.defer, func);
         let claim = module.declare_func_in_func(ids.claim, func);
-        let pad_refs = ids.pad.iter().map(|(&i, &id)| (i, module.declare_func_in_func(id, func))).collect();
         // A view's four words, or a wide lane element's sixteen and its
         // shape's three.
         let view_slot = func.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
@@ -7446,7 +7592,7 @@ impl<'a> Lower<'a> {
             defer,
             claim,
             pad_fn: None,
-            pad_refs,
+            pad_ref: None,
             sites,
             body_id: None,
             cur_loc: None,
@@ -7460,6 +7606,9 @@ impl<'a> Lower<'a> {
             tag_views: HashMap::default(),
             product_views: HashMap::default(),
             block_views: HashMap::default(),
+            fixed_views: HashMap::default(),
+            fixed_reads: HashMap::default(),
+            fixed_now: HashSet::default(),
             lane_views: HashMap::default(),
             lane_words: HashMap::default(),
             stored: HashSet::default(),
@@ -9867,6 +10016,8 @@ impl<'a> Lower<'a> {
             self.b.def_var(vars.1, zero);
             self.product_views.insert(o, vars);
         }
+        self.fixed_views = instance_views(f, &self.product_views);
+        self.fixed_reads.clear();
         for blk in &f.blocks {
             for inst in &blk.insts {
                 let read: Vec<ValueId> = match inst {
@@ -10026,7 +10177,7 @@ impl<'a> Lower<'a> {
                     self.active_mask = exact_counted_homes(f);
                 }
             }
-            self.pad_fn = self.body_index.and_then(|i| self.pad_refs.get(&i).copied());
+            self.pad_fn = self.pad_ref;
         }
         // MIR block ids are dense and follow layout order.
         self.blocks = f.blocks.iter().map(|_| self.b.create_block()).collect();
@@ -10225,6 +10376,7 @@ impl<'a> Lower<'a> {
         self.in_loop = self.loop_blocks.contains(&blk.id);
         self.mir_block = Some(blk.id);
         self.block_views.clear();
+        self.fixed_now = self.fixed_proven(f, blk.id);
         self.maybe_dropped = dropped_in.get(&blk.id).cloned().unwrap_or_default();
         if spins.contains(&blk.id) {
             let sp = self.b.ins().get_stack_pointer(types::I64);
@@ -10994,6 +11146,13 @@ impl<'a> Lower<'a> {
                 let args = self.bail_args(TRAP_HELPER);
                 self.b.ins().jump(self.bail, &args);
                 self.b.switch_to_block(fast);
+                // Past here the object's view is taken, with all its slots.
+                if self.fixed_views.contains_key(object)
+                    && let Some(b) = self.mir_block
+                {
+                    self.fixed_now.insert(*object);
+                    self.fixed_reads.entry(*object).or_default().insert(b);
+                }
                 let at = self.b.block_params(fast)[0];
                 let w = self.b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
                 self.set_word(f, *dest, w);
@@ -11305,16 +11464,22 @@ impl<'a> Lower<'a> {
                     })?;
                 // A unit variant is one shared immortal object per tag: read
                 // from the heap's table once it exists, without a call.
+                // Under the runtime written in Coil the table is its
+                // thread state's (`coil_rt::unit_enum`).
+                let units = match self.plan.coil_rt {
+                    true => (NATIVE_CTX_RT, COIL_RT_UNITS, COIL_RT_UNITS_LEN),
+                    false => (NATIVE_CTX_HEAP, machine::HEAP_UNIT_ENUMS_OFFSET, machine::UNIT_ENUM_FAST),
+                };
                 let unit_join = match kind {
-                    MirAllocKind::Enum { tag } if words.is_empty() && reuse.is_none() && (*tag as usize) < machine::UNIT_ENUM_FAST => {
+                    MirAllocKind::Enum { tag } if words.is_empty() && reuse.is_none() && (*tag as usize) < units.2 => {
                         let t = MemFlagsData::trusted();
                         let (have_heap, hit, slow, uj) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
                         self.b.append_block_param(uj, types::I64);
                         let cx = self.cx();
-                        let heap = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_HEAP);
+                        let heap = self.b.ins().load(types::I64, t, cx, units.0);
                         self.b.ins().brif(heap, have_heap, &[], slow, &[]);
                         self.b.switch_to_block(have_heap);
-                        let at = machine::HEAP_UNIT_ENUMS_OFFSET + 8 * (*tag as i32);
+                        let at = units.1 + 8 * (*tag as i32);
                         let w = self.b.ins().load(types::I64, t, heap, at);
                         self.b.ins().brif(w, hit, &[], slow, &[]);
                         self.b.switch_to_block(hit);
@@ -12747,8 +12912,62 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        if region {
+            self.region_dirty_marks(f, kind, words, extra);
+        }
         self.b.ins().jump(join, &[at.into()]);
         self.b.switch_to_block(slow);
+    }
+
+    /// For a region's new object: mark the region's end as having work for
+    /// each object (`COUNTS_REGION_DIRTY`) unless the object is an enum
+    /// whose words each are a number or an immortal object (another of a
+    /// region's, a unit variant). An enum is not changed in place after it
+    /// is built, so what it holds then is what the end finds; anything else
+    /// may be.
+    fn region_dirty_marks(&mut self, f: &MirFunc, kind: MirAllocKind, words: &[ValueId], extra: u64) {
+        let t = MemFlagsData::trusted();
+        let mem = MemFlagsData::trusted();
+        let cx = self.cx();
+        let counts = self.b.ins().load(types::I64, t, cx, machine::native::NATIVE_CTX_ALLOC_COUNTS);
+        let at = machine::layout_value(common::memory_layout::COUNTS_REGION_DIRTY) as i32;
+        let mut checks = Vec::new();
+        let mut dirty = !matches!(kind, MirAllocKind::Enum { .. });
+        if !dirty {
+            let kinds = (extra >> 32) as u32;
+            for (k, &v) in words.iter().enumerate() {
+                let word_kind = if k < 16 { ((kinds >> (2 * k)) & 3) as u8 } else { common::WORD_UNKNOWN };
+                let vt = ty_of(f, v);
+                if matches!(word_kind, common::WORD_SCALAR | common::WORD_BYTE) || matches!(vt, MirTy::F64 | MirTy::Bool) {
+                    continue;
+                }
+                if !counted_inline(vt) {
+                    dirty = true;
+                    break;
+                }
+                checks.push(v);
+            }
+        }
+        if dirty {
+            let one = self.b.ins().iconst(types::I64, 1);
+            self.b.ins().store(mem, one, counts, at);
+            return;
+        }
+        for v in checks {
+            let x = self.get(f, v);
+            let x = self.coerce(x, types::I64);
+            let (object, done) = self.maybe_object(x);
+            self.b.switch_to_block(object);
+            let o = self.b.ins().band_imm_u(x, !1i64);
+            let c = self.b.ins().uload32(t, o, machine::HEADER_COUNT_OFFSET);
+            let mortal = self.b.ins().icmp_imm_s(IntCC::NotEqual, c, i64::from(machine::COUNT_IMMORTAL));
+            let mortal = self.b.ins().uextend(types::I64, mortal);
+            let was = self.b.ins().load(types::I64, mem, counts, at);
+            let now = self.b.ins().bor(was, mortal);
+            self.b.ins().store(mem, now, counts, at);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+        }
     }
 
     /// Before a return: use every `gc::root` handle, so each one stays
@@ -13508,6 +13727,22 @@ impl<'a> Lower<'a> {
             (Some(&d), Some(at), Some(dom)) => dom.dominates(d, at),
             _ => true,
         }
+    }
+
+    /// The [`Self::fixed_views`] objects whose slots need no test in block
+    /// `b`: a block lowered before it that dominates it read one, and the
+    /// object is a parameter or defined in that block or where the way
+    /// from that block cannot lead (so it is not defined again between).
+    fn fixed_proven(&self, f: &MirFunc, b: BlockId) -> HashSet<ValueId> {
+        let Some(dom) = &self.mir_dom else { return HashSet::default() };
+        let mut out = HashSet::default();
+        for (&o, reads) in &self.fixed_reads {
+            let def = self.def_blocks.get(&o).copied().filter(|_| !f.params.contains(&o));
+            if reads.iter().any(|&a| a != b && dom.dominates(a, b) && def.is_none_or(|d| d == a || !reaches(f, a, d))) {
+                out.insert(o);
+            }
+        }
+        out
     }
 
     /// Fresh variables for an array's view.
@@ -16102,6 +16337,21 @@ impl<'a> Lower<'a> {
     /// test fills for the next access when it is not taken yet, or through
     /// what an earlier read in the block found ([`Self::block_views`]).
     fn field_slot(&mut self, obj: ValueId, o: cranelift_codegen::ir::Value, index: u32, store: bool) -> (Block, Block) {
+        // An instance's view a read took: every slot the body reaches is
+        // in it. The other way is never taken.
+        if let (Some(&(ptr, _)), true) = (self.product_views.get(&obj), self.fixed_now.contains(&obj)) {
+            let (fast, slow) = (self.b.create_block(), self.b.create_block());
+            self.b.append_block_param(fast, types::I64);
+            let p = self.b.use_var(ptr);
+            let at = self.b.ins().iadd_imm_s(p, i64::from(index) * 8);
+            let yes = self.b.ins().iconst(types::I8, 1);
+            self.b.ins().brif(yes, fast, &[at.into()], slow, &[]);
+            self.b.set_cold_block(slow);
+            return (fast, slow);
+        }
+        // An instance's view is taken only with every slot the body
+        // reaches ([`Self::fixed_views`]).
+        let need = self.fixed_views.get(&obj).map_or(index, |&hi| hi.max(index));
         let Some(&(ptr, len)) = self.product_views.get(&obj) else {
             if let Some(&(p, n)) = self.block_views.get(&obj) {
                 let (fast, slow) = (self.b.create_block(), self.b.create_block());
@@ -16129,7 +16379,7 @@ impl<'a> Lower<'a> {
         let at = self.b.ins().iadd_imm_s(p, i64::from(index) * 8);
         self.b.ins().jump(fast, &[at.into()]);
         self.b.switch_to_block(take);
-        let (found, slow, (vp, vn)) = self.product_slot_view(o, index, store);
+        let (found, slow, (vp, vn)) = self.product_slot_view_with(o, index, need, store);
         self.b.switch_to_block(found);
         self.b.def_var(ptr, vp);
         self.b.def_var(len, vn);
@@ -16144,6 +16394,18 @@ impl<'a> Lower<'a> {
         &mut self,
         o: cranelift_codegen::ir::Value,
         index: u32,
+        store: bool,
+    ) -> (Block, Block, (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)) {
+        self.product_slot_view_with(o, index, index, store)
+    }
+
+    /// [`Self::product_slot_view`] of slot `index`, which takes the view
+    /// only when it has slot `need` (at least `index`) too.
+    fn product_slot_view_with(
+        &mut self,
+        o: cranelift_codegen::ir::Value,
+        index: u32,
+        need: u32,
         store: bool,
     ) -> (Block, Block, (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)) {
         let l = product_slots();
@@ -16190,7 +16452,7 @@ impl<'a> Lower<'a> {
         self.b.ins().jump(check, &[ptr.into(), len.into()]);
         self.b.switch_to_block(check);
         let (ptr, len) = (self.b.block_params(check)[0], self.b.block_params(check)[1]);
-        let has = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, len, i64::from(index));
+        let has = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, len, i64::from(need));
         let at = self.b.ins().iadd_imm_s(ptr, i64::from(index) * 8);
         self.b.ins().brif(has, fast, &[at.into()], slow, &[]);
         (fast, slow, (ptr, len))
@@ -16660,6 +16922,54 @@ fn field_objects(f: &MirFunc) -> Vec<ValueId> {
     out
 }
 
+/// The [`Lower::product_views`] objects `f` stores a field of (an
+/// instance's: an enum's payload is never written) and never tests as an
+/// enum, with the highest slot `f` reaches of each.
+fn instance_views(f: &MirFunc, views: &HashMap<ValueId, (Variable, Variable)>) -> HashMap<ValueId, u32> {
+    let mut hi: HashMap<ValueId, (u32, bool)> = HashMap::default();
+    let mut enums = HashSet::default();
+    for b in &f.blocks {
+        for inst in &b.insts {
+            let (object, slot, store) = match inst {
+                MirInst::ProductLoad { object, slot, .. } => (*object, *slot, false),
+                MirInst::HeapFieldStore { object, index, .. } => (*object, *index, true),
+                MirInst::Cow { src, unique: true, field: Some(i), .. } => (*src, *i, false),
+                MirInst::MatchPayload { scrutinee, .. } => {
+                    enums.insert(*scrutinee);
+                    continue;
+                }
+                _ => continue,
+            };
+            if !views.contains_key(&object) {
+                continue;
+            }
+            let e = hi.entry(object).or_default();
+            e.0 = e.0.max(slot);
+            e.1 |= store;
+        }
+        if let Some(Terminator::JumpIfMatch { scrutinee, .. }) = &b.term {
+            enums.insert(*scrutinee);
+        }
+    }
+    hi.into_iter().filter(|(o, (_, store))| *store && !enums.contains(o)).map(|(o, (h, _))| (o, h)).collect()
+}
+
+/// Whether a way leads from block `from` (out of it) to block `to`.
+fn reaches(f: &MirFunc, from: BlockId, to: BlockId) -> bool {
+    let succs = |b: BlockId| f.block(b).term.as_ref().map(|t| t.succs()).unwrap_or_default();
+    let mut seen: HashSet<BlockId> = HashSet::default();
+    let mut work: Vec<BlockId> = succs(from).into_iter().collect();
+    while let Some(b) = work.pop() {
+        if b == to {
+            return true;
+        }
+        if seen.insert(b) {
+            work.extend(succs(b));
+        }
+    }
+    false
+}
+
 /// Boxed enum values `f` reads two or more payload words of (a tag test
 /// counts as one read), and never reads or writes as a class's fields:
 /// the values worth a payload view.
@@ -16974,6 +17284,84 @@ mod tests {
     use super::*;
     use compiler::native_mir::{MirBlock, Terminator};
     use machine::native::{NATIVE_STACK_BUDGET, NativeCtx};
+
+    /// The runtime's state block that `coil_rt_state` reserves is as long
+    /// as the runtime written in Coil says its state is (`RT_BYTES`), and
+    /// the offsets named here are its own.
+    #[test]
+    fn the_state_block_is_as_long_as_the_runtimes_state() {
+        let src = include_str!("../../compiler/src/prelude/rt.coil");
+        let constant = |name: &str| -> usize {
+            let line = src.lines().find(|l| l.starts_with(&format!("const {name} = "))).unwrap_or_else(|| panic!("no {name}"));
+            line.trim_end_matches(';').rsplit(' ').next().unwrap().parse().unwrap()
+        };
+        assert_eq!(constant("RT_BYTES"), COIL_RT_CLASSES + 4 * COIL_RT_MAX_CLASSES + COIL_RT_TAIL);
+        assert_eq!(constant("RT_CLASSES"), COIL_RT_CLASSES);
+        assert_eq!(constant("RT_NUMBER"), COIL_RT_NUMBER as usize);
+        assert_eq!(constant("RT_TASK_MAIN"), COIL_RT_TASK_MAIN as usize);
+    }
+
+    /// Values live across a call that clobbers the caller-saved registers
+    /// spill, and the count finds them, but not a load or store of the
+    /// function's own stack slot. Guards the disassembly format
+    /// `count_spill_moves` reads across Cranelift upgrades.
+    #[test]
+    #[cfg(all(target_arch = "x86_64", not(windows)))]
+    fn spill_count_finds_values_live_across_a_call() {
+        use cranelift_codegen::ir::{AbiParam, InstBuilder, StackSlotData, StackSlotKind, types::I64};
+        let isa = jit_isa().unwrap();
+        let mut ctx = cranelift_codegen::Context::new();
+        ctx.func.signature.params = vec![AbiParam::new(I64), AbiParam::new(I64)];
+        ctx.func.signature.returns = vec![AbiParam::new(I64)];
+        let mut fbc = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+        let mut sig = cranelift_codegen::ir::Signature::new(isa.default_call_conv());
+        sig.params.push(AbiParam::new(I64));
+        sig.returns.push(AbiParam::new(I64));
+        let callee = b.import_signature(sig);
+        let slot = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
+        let blk = b.create_block();
+        b.append_block_params_for_function_params(blk);
+        b.switch_to_block(blk);
+        let (a, f) = (b.block_params(blk)[0], b.block_params(blk)[1]);
+        b.ins().stack_store(I64, a, slot, 8);
+        // Each call's result stays live across the calls after it.
+        let live: Vec<_> = (0..16)
+            .map(|k| {
+                let x = b.ins().iadd_imm_s(a, k);
+                let call = b.ins().call_indirect(callee, f, &[x]);
+                b.inst_results(call)[0]
+            })
+            .collect();
+        let mut sum = b.ins().stack_load(I64, I64, slot, 8);
+        for v in live {
+            sum = b.ins().iadd(sum, v);
+        }
+        b.ins().return_(&[sum]);
+        b.seal_all_blocks();
+        b.finalize(isa.frontend_config());
+        ctx.set_disasm(true);
+        ctx.compile(&*isa, &mut Default::default()).unwrap();
+        let disasm = ctx.compiled_code().unwrap().vcode.clone().unwrap();
+        let (spills, reloads) = count_spill_moves(&disasm, stackslots_size(&ctx.func));
+        assert_eq!(stackslots_size(&ctx.func), 16);
+        // 16 results over 5 callee-saved registers (rbp is the frame pointer).
+        assert!(spills >= 8 && reloads >= 8, "{spills} spills, {reloads} reloads in\n{disasm}");
+        // An access to the function's own slot (below 16) is not counted.
+        let lines = "  movq %rax, <offset:1>+8(%rsp)\n  movq %rax, <offset:1>+0x10(%rsp)\n  movq <offset:1>+0x18(%rsp), %rcx\n  leaq <offset:1>+0x20(%rsp), %rax\n  movq <offset:1>+(%rsp), %rdx\n";
+        assert_eq!(count_spill_moves(lines, 16), (1, 1));
+        assert_eq!(count_spill_moves(lines, 0), (2, 2));
+    }
+
+    /// [`COIL_RT_UNITS`] and [`COIL_RT_UNITS_LEN`] name the table
+    /// `coil_rt::unit_enum` fills.
+    #[test]
+    fn unit_variant_table_matches_the_coil_runtime() {
+        // A Windows checkout may end its lines with `\r\n`.
+        let rt = include_str!("../../compiler/src/prelude/rt.coil").replace("\r\n", "\n");
+        assert!(rt.contains(&format!("\nconst RT_UNITS = {COIL_RT_UNITS};\n")));
+        assert!(rt.contains(&format!("if tag >= 0 && tag < {COIL_RT_UNITS_LEN} {{\n        cell = wrapping_add(rt, wrapping_add(RT_UNITS,")));
+    }
 
     #[test]
     fn float_pair_checks_both_lanes_and_their_order() {
@@ -17609,7 +17997,7 @@ mod tests {
         let mut n = 0;
         loop {
             n += 1;
-            match jit_once(bodies, pcs, &excluded, &[], false, None).expect("jit") {
+            match jit_once(bodies, pcs, &excluded, &[], false, None, false).expect("jit") {
                 Attempt::Done(p, _) => {
                     assert_eq!(p.refused.len(), 4, "refused: {:?}", p.refused);
                     return n;

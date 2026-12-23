@@ -2583,7 +2583,7 @@ impl Driver<'_> {
             None => crate::stacks::FiberStack::new(&self.program.native, crate::stacks::FIBER_STACK_BYTES)?,
         };
         use corosensei::stack::Stack as _;
-        let stack_limit = stack.limit().get() + 64 * 1024;
+        let stack_limit = crate::stacks::code_stack_limit(&stack);
         let stack_base = stack.base().get();
         let me = std::ptr::from_mut(self).cast::<c_void>();
         let coro = TaskCoro::with_stack(stack, move |yielder, _first| {

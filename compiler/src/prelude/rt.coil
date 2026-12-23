@@ -31,7 +31,6 @@ extern "c" {
     fn strcmp(int a, int b) -> int;
     fn coil_rt_call2(int f, int a, int b) -> int;
     fn exit(int code);
-    fn atexit(int code) -> int;
     // Compiled in place by the backend: the runtime's one global block
     // (`G_*`), the C variable `environ`, and where bodies of this module
     // start (`common::RUNTIME_CODE_BODIES`).
@@ -139,6 +138,23 @@ const NO_COLLECT = false;
 // (`coil_set_chunk_allocator`).
 const HOST_CHUNKS = false;
 
+// `atexit`: bionic has it only in the startup objects of an executable,
+// so a shared library registers with `__cxa_atexit` itself.
+comptime if target::os() == "android" {
+    extern "c" {
+        fn __cxa_atexit(int code, int arg, int dso) -> int;
+    }
+
+    #[no_alloc]
+    fn atexit(int code) -> int {
+        return __cxa_atexit(code, 0, 0);
+    }
+} else {
+    extern "c" {
+        fn atexit(int code) -> int;
+    }
+}
+
 // ---------------------------------------------------------------------
 // The target system. What POSIX has comes first, then what the systems'
 // C libraries differ in, and Windows with functions of the same names;
@@ -226,13 +242,31 @@ comptime if target::os() != "windows" {
         fn posix_spawn_file_actions_destroy(int a) -> int;
         fn posix_spawn_file_actions_adddup2(int a, int fd, int to) -> int;
         fn posix_spawn_file_actions_addopen(int a, int fd, int path, int flags, int mode) -> int;
-        fn posix_spawn_file_actions_addchdir_np(int a, int path) -> int;
         fn posix_spawnattr_init(int a) -> int;
         fn posix_spawnattr_destroy(int a) -> int;
         fn posix_spawnattr_setflags(int a, int flags) -> int;
         fn posix_spawnattr_setpgroup(int a, int group) -> int;
         fn posix_spawnattr_setsigdefault(int a, int set) -> int;
         fn posix_spawnattr_setsigmask(int a, int set) -> int;
+    }
+}
+
+// A child's working directory. bionic has
+// `posix_spawn_file_actions_addchdir_np` only from API 34, past the API 28
+// Coil builds for: there it is `ENOSYS`.
+comptime if target::os() == "android" {
+    #[no_alloc]
+    fn spawn_chdir(int actions, int path) -> int {
+        return 38;
+    }
+} else if target::os() != "windows" {
+    extern "c" {
+        fn posix_spawn_file_actions_addchdir_np(int a, int path) -> int;
+    }
+
+    #[no_alloc]
+    fn spawn_chdir(int actions, int path) -> int {
+        return c_int(posix_spawn_file_actions_addchdir_np(actions, path));
     }
 }
 
@@ -315,6 +349,10 @@ comptime if target::os() == "macos" {
 
     const SA_FLAGS = 12;
 
+    const SA_HANDLER = 0;
+
+    const SA_MASK = 8;
+
     const SA_RESTART = 2;
 
     const SIGNAL_UNBLOCK = 2;
@@ -363,6 +401,9 @@ comptime if target::os() == "macos" {
     const NO_DUMP = 0;
 
     const DUMP = 0;
+
+    // No transparent huge pages to opt out of.
+    const NO_HUGE = 0;
 
     // `open`'s, and `fcntl`'s that a descriptor does not block.
     const OPEN_CREATE = 512;
@@ -616,6 +657,8 @@ comptime if target::os() == "macos" {
     const SA_BYTES = 16;
 
     const SA_FLAGS = 8;
+
+    const SA_HANDLER = 0;
 
     const SA_RESTART = 0;
 
@@ -903,6 +946,10 @@ comptime if target::os() == "macos" {
     fn map_new(int n) -> int {
         return VirtualAlloc(0, n, 12288, 4);
     }
+
+    // Windows commits no large pages unasked.
+    #[no_alloc]
+    fn map_small(int at, int n) {}
 
     #[no_alloc]
     fn munmap(int at, int n) -> int {
@@ -2451,12 +2498,9 @@ comptime if target::os() == "macos" {
         fn open(int path, int flags, int mode) -> int;
         fn fcntl(int fd, int cmd, int arg) -> int;
         fn ioctl(int fd, int request, int arg) -> int;
-        fn statx(int dir, int path, int flags, int mask, int buf) -> int;
         fn opendir(int path) -> int;
         fn readdir(int dir) -> int;
         fn realpath(int path, int buf) -> int;
-        #[symbol("__errno_location")]
-        fn errno_at() -> int;
         // The C variable `environ`, compiled in place by the backend.
         #[symbol("coil_rt_environ")]
         fn environ_at() -> int;
@@ -2464,22 +2508,130 @@ comptime if target::os() == "macos" {
         fn pthread_attr_getstack(int attr, int at, int n) -> int;
     }
 
-    // `struct statx`, and a zero byte past it.
-    const STAT_BYTES = 264;
+    // Android's bionic (API 28 and up) is Linux with BSD-shaped records and
+    // no `statx` before API 30.
+    comptime if target::os() == "android" {
+        extern "c" {
+            fn fstat(int fd, int buf) -> int;
+            fn fstatat(int dir, int path, int buf, int flags) -> int;
+            #[symbol("__errno")]
+            fn errno_at() -> int;
+        }
 
-    const STAT_MODE = 28;
+        // `struct stat` (AArch64 and x86-64 differ in its middle).
+        const STAT_BYTES = 144;
 
-    const STAT_INO = 32;
+        comptime if target::arch() == "aarch64" {
+            const STAT_MODE = 16;
+        } else {
+            const STAT_MODE = 24;
+        }
 
-    const STAT_SIZE = 40;
+        comptime if target::arch() == "aarch64" {
+            const STAT_RDEV = 32;
+        } else {
+            const STAT_RDEV = 40;
+        }
 
-    const STAT_MODIFIED = 112;
+        const STAT_INO = 8;
+
+        const STAT_SIZE = 48;
+
+        const STAT_MODIFIED = 88;
+
+        // `struct sigaction` on LP64: the flags, the handler, the blocked
+        // signals, the restorer.
+        const SA_BYTES = 32;
+
+        const SA_FLAGS = 0;
+
+        const SA_HANDLER = 8;
+
+        const SA_MASK = 16;
+
+        // `struct addrinfo`: the canonical name comes before the address.
+        const NET_INFO_ADDR = 32;
+
+        // `getaddrinfo`'s `EAI_SYSTEM`, positive as on the BSDs.
+        const NET_SYSTEM = 11;
+
+        // `sysconf`'s names of the page size and the processors.
+        const SC_PAGE = 39;
+
+        const SC_CPUS = 97;
+
+        #[no_alloc]
+        fn path_stat(int path, bool follow, int st) -> int {
+            if follow {
+                return fstatat(-100, path, st, 0);
+            }
+            return fstatat(-100, path, st, 256);
+        }
+
+        #[no_alloc]
+        fn fd_stat(int fd, int st) -> int {
+            return fstat(fd, st);
+        }
+
+        #[no_alloc]
+        fn stat_dev(int st) -> int {
+            return load64(st);
+        }
+    } else {
+        extern "c" {
+            fn statx(int dir, int path, int flags, int mask, int buf) -> int;
+            #[symbol("__errno_location")]
+            fn errno_at() -> int;
+        }
+
+        // `struct statx`, and a zero byte past it.
+        const STAT_BYTES = 264;
+
+        const STAT_MODE = 28;
+
+        const STAT_INO = 32;
+
+        const STAT_SIZE = 40;
+
+        const STAT_MODIFIED = 112;
+
+        const SA_BYTES = 152;
+
+        const SA_FLAGS = 136;
+
+        const SA_HANDLER = 0;
+
+        const SA_MASK = 8;
+
+        const NET_INFO_ADDR = 24;
+
+        const NET_SYSTEM = -11;
+
+        const SC_PAGE = 30;
+
+        const SC_CPUS = 84;
+
+        #[no_alloc]
+        fn path_stat(int path, bool follow, int st) -> int {
+            if follow {
+                return statx(-100, path, 0, 2047, st);
+            }
+            return statx(-100, path, 256, 2047, st);
+        }
+
+        // The empty path past the record: the descriptor itself.
+        #[no_alloc]
+        fn fd_stat(int fd, int st) -> int {
+            return statx(fd, wrapping_add(st, 256), 4096, 2047, st);
+        }
+
+        #[no_alloc]
+        fn stat_dev(int st) -> int {
+            return load64(wrapping_add(st, 136));
+        }
+    }
 
     const DIRENT_NAME = 19;
-
-    const SA_BYTES = 152;
-
-    const SA_FLAGS = 136;
 
     const SA_RESTART = 268435456;
 
@@ -2527,6 +2679,10 @@ comptime if target::os() == "macos" {
 
     const DUMP = 17;
 
+    // `madvise`: no transparent huge pages. With THP set to `always`, the
+    // first touch of a stack or a table takes a whole 2 MiB page.
+    const NO_HUGE = 15;
+
     const OPEN_CREATE = 64;
 
     const OPEN_TRUNCATE = 512;
@@ -2539,10 +2695,6 @@ comptime if target::os() == "macos" {
 
     const CLOCK_MONO = 1;
 
-    const SC_PAGE = 30;
-
-    const SC_CPUS = 84;
-
     const NET_V6 = 10;
 
     const NET_LEVEL = 1;
@@ -2554,11 +2706,7 @@ comptime if target::os() == "macos" {
     // `MSG_NOSIGNAL`: a peer that is gone is an error, not `SIGPIPE`.
     const NET_SEND = 16384;
 
-    const NET_SYSTEM = -11;
-
     const NET_UNDER_WAY = 115;
-
-    const NET_INFO_ADDR = 24;
 
     #[no_alloc]
     fn addr_family(int a) -> int {
@@ -2574,25 +2722,6 @@ comptime if target::os() == "macos" {
     #[no_alloc]
     fn net_quiet(int fd) -> int {
         return 0;
-    }
-
-    #[no_alloc]
-    fn path_stat(int path, bool follow, int st) -> int {
-        if follow {
-            return statx(-100, path, 0, 2047, st);
-        }
-        return statx(-100, path, 256, 2047, st);
-    }
-
-    // The empty path past the record: the descriptor itself.
-    #[no_alloc]
-    fn fd_stat(int fd, int st) -> int {
-        return statx(fd, wrapping_add(st, 256), 4096, 2047, st);
-    }
-
-    #[no_alloc]
-    fn stat_dev(int st) -> int {
-        return load64(wrapping_add(st, 136));
     }
 
     #[no_alloc]
@@ -2659,6 +2788,15 @@ comptime if target::os() != "windows" {
     #[no_alloc]
     fn stack_ready(int s, int n) {}
 
+    // Memory a program touches only a little of: a stack, a sparse table.
+    // It takes no huge pages, which would make each first touch 2 MiB.
+    #[no_alloc]
+    fn map_small(int at, int n) {
+        if NO_HUGE != 0 && at != 0 {
+            let _ = madvise(at, n, NO_HUGE);
+        }
+    }
+
     // A stack of `n` bytes with its guard at the low end, or 0.
     #[no_alloc]
     fn stack_new(int n) -> int {
@@ -2667,6 +2805,7 @@ comptime if target::os() != "windows" {
             let _ = munmap(at, n);
             return 0;
         }
+        map_small(at, n);
         return at;
     }
 
@@ -2997,8 +3136,8 @@ const RT_REPORT_SPIN = 3064;
 // The function values that capture nothing, by entry (`plain_cell`).
 const RT_PLAIN = 3072;
 
-// The objects the open `#[memory(Arena)]` regions made, a list whose
-// words of 0 start a region, and how many are open.
+// What the open `#[memory(Arena)]` regions hold, a list of `RE_*` entries
+// whose entry of 0 starts a region, and how many are open.
 const RT_REGION = 3080;
 
 const RT_REGIONS = 3104;
@@ -3043,8 +3182,15 @@ const RF_BLOCKS = 48;
 // its pages are the ones used (`machine::stacks::FIBER_STACK_BYTES`).
 const DEEP_STACK_BYTES = 268435456;
 
-// The state's size, and the sites its trace keeps.
-const RT_BYTES = 3488;
+// The state's size (`COIL_RT_TAIL` in `coil-native` past its classes),
+// and the sites its trace keeps.
+const RT_BYTES = 3520;
+
+// The size classes the open region bumps, a bit each, and the chunks the
+// regions gave back, a list as `RT_REGION` is (`region_slot`).
+const RT_REGION_MASK = 3488;
+
+const RT_REGION_SPARE = 3496;
 
 // The number of this thread (`HEADER_OWNER`; 0: one past the last), and how
 // many the heap's threads took (`main`'s state).
@@ -3641,12 +3787,141 @@ fn string(int ctx, int idx) -> int {
     return load64(wrapping_add(table, wrapping_mul(idx, 8)));
 }
 
+// Standard output and error. An Android app's go to `/dev/null`, so there
+// what the program writes to them goes to logcat instead, a line per entry
+// under the tag `coil` (standard error at `ERROR`, output at `INFO`):
+// where the descriptor is `/dev/null` or closed, or `COIL_LOGCAT` is `1`.
+// `COIL_LOGCAT=0` keeps the descriptor.
+comptime if target::os() == "android" {
+    extern "c" {
+        fn __android_log_write(int prio, int tag, int text) -> int;
+    }
+
+    // On the global block: the lock, then per descriptor (1, 2) whether it
+    // goes to logcat (0 not known yet, 1 no, 2 yes), the line so far (a
+    // C heap buffer) and its length, then the tag.
+    const G_LOG_LOCK = 880;
+
+    const G_LOG_MODE = 888;
+
+    const G_LOG_BUF = 904;
+
+    const G_LOG_LEN = 920;
+
+    const G_LOG_TAG = 936;
+
+    // The longest entry; a longer line goes as several.
+    const LOG_LINE = 1000;
+
+    #[no_alloc]
+    fn to_logcat(int fd) -> bool {
+        let at = wrapping_add(
+            coil_rt_global(),
+            wrapping_add(G_LOG_MODE, wrapping_mul(wrapping_sub(fd, 1), 8)),
+        );
+        let mode = load64(at);
+        if mode != 0 {
+            return mode == 2;
+        }
+        mode = 1;
+        let name = malloc(16);
+        let v = 0;
+        if name != 0 {
+            // `COIL_LOGCAT`.
+            store64(name, 5138409672038502211);
+            store64(wrapping_add(name, 8), 5521731);
+            v = getenv(name);
+            if v != 0 && load8(v) == 49 {
+                mode = 2;
+            }
+            free(name);
+        }
+        let st = calloc(1, STAT_BYTES);
+        if v == 0 && st != 0 {
+            if c_int(fd_stat(fd, st)) != 0 {
+                mode = 2;
+            } else if load32(wrapping_add(st, STAT_MODE)) & 61440 == 8192 &&
+                      load64(wrapping_add(st, STAT_RDEV)) == 259 {
+                // A character device, 1:3.
+                mode = 2;
+            }
+        }
+        if st != 0 {
+            free(st);
+        }
+        store64(at, mode);
+        return mode == 2;
+    }
+
+    #[no_alloc]
+    fn log_line(int fd, int buf, int len) {
+        store8(wrapping_add(buf, len), 0);
+        let prio = 4;
+        if fd == 2 {
+            prio = 6;
+        }
+        let _ = __android_log_write(prio, wrapping_add(coil_rt_global(), G_LOG_TAG), buf);
+    }
+
+    #[no_alloc]
+    fn std_write(int fd, int p, int n) -> int {
+        if (fd != 1 && fd != 2) || !to_logcat(fd) {
+            return write(fd, p, n);
+        }
+        let g = coil_rt_global();
+        let lock = wrapping_add(g, G_LOG_LOCK);
+        while cas64(lock, 0, 1) != 0 {
+            let _ = sched_yield();
+        }
+        // `coil`.
+        store64(wrapping_add(g, G_LOG_TAG), 1818849123);
+        let slot = wrapping_mul(wrapping_sub(fd, 1), 8);
+        let buf_at = wrapping_add(g, wrapping_add(G_LOG_BUF, slot));
+        let len_at = wrapping_add(g, wrapping_add(G_LOG_LEN, slot));
+        let buf = load64(buf_at);
+        if buf == 0 {
+            buf = malloc(wrapping_add(LOG_LINE, 1));
+            if buf == 0 {
+                let _ = cas64(lock, 1, 0);
+                return write(fd, p, n);
+            }
+            store64(buf_at, buf);
+        }
+        let len = load64(len_at);
+        let i = 0;
+        while i < n {
+            let b = load8(wrapping_add(p, i));
+            if b == 10 {
+                log_line(fd, buf, len);
+                len = 0;
+            } else {
+                if len == LOG_LINE {
+                    log_line(fd, buf, len);
+                    len = 0;
+                }
+                store8(wrapping_add(buf, len), b);
+                len = wrapping_add(len, 1);
+            }
+            i = wrapping_add(i, 1);
+        }
+        store64(len_at, len);
+        let _ = cas64(lock, 1, 0);
+        return n;
+    }
+} else {
+    #[inline(always)]
+    #[no_alloc]
+    fn std_write(int fd, int p, int n) -> int {
+        return write(fd, p, n);
+    }
+}
+
 // `write`, again after a signal and, a moment later, where a descriptor
 // that does not block is full (`stream` makes the standard ones so).
 #[no_alloc]
 fn write_some(int fd, int p, int n) -> int {
     while true {
-        let w = write(fd, p, n);
+        let w = std_write(fd, p, n);
         if w >= 0 {
             return w;
         }
@@ -3980,7 +4255,7 @@ fn magic(int d) -> int {
 #[no_alloc]
 fn out_of_memory() {
     let m = load64(wrapping_add(coil_rt_messages(), wrapping_mul(MSG_OUT_OF_MEMORY, 8)));
-    let _ = write(2, m, c_len(m));
+    let _ = std_write(2, m, c_len(m));
     abort();
 }
 
@@ -4022,6 +4297,7 @@ fn init(int ctx, int argc, int argv) -> int {
         next = lo;
         if lo != 0 {
             side = map_new(span >> 13);
+            map_small(side, span >> 13);
         }
         if side == 0 {
             if lo != 0 {
@@ -8684,7 +8960,7 @@ fn host_write(int ctx, int how, int s, int buf, int offset) -> int {
     if socket_kind != 0 {
         r = send(fd, load64(words), r, NET_SEND);
     } else if captured(ctx, fd, load64(words), r) == 0 {
-        r = write(fd, load64(words), r);
+        r = std_write(fd, load64(words), r);
     }
     free(words);
     store64(view, 0);
@@ -18556,6 +18832,10 @@ fn gc_native(int ctx, int id, int how, int args, int n) -> int {
                 rc(ctx, a0, 0);
             } else {
                 store8(flags, load8(flags) | FLAG_WEAK_TARGET);
+                // A region's object: its end clears the handle.
+                if load32(wrapping_add(h, LAYOUT_HEADER_COUNT)) == LAYOUT_COUNT_IMMORTAL {
+                    store64(region_dirty(ctx), 1);
+                }
             }
         }
         let _ = weak_lock(1);
@@ -19966,9 +20246,98 @@ fn trace_now(int ctx) -> int {
 
 // ---------------------------------------------------------------------
 // `#[memory(Arena)] region { }` (`machine::memory::region`). Native code
-// bumps the cursors the heap block points to and asks for a slot when one
-// is spent. Those cursors are shared by every thread and stay spent, so
-// each object asks: its slot is the heap's, on the region's list.
+// bumps the cursors this thread's counters point to
+// (`LAYOUT_COUNTS_REGION_BUMPS`), one a size class, in chunks of the
+// region's own, and asks `region_slot` for a chunk when one is spent. A
+// region's end walks only its chunks, up to their cursors, and keeps the
+// chunks for the next region: no list of objects, no slot goes back one
+// by one. A region cursor keeps its chunk in its list of freed slots,
+// which no region has.
+
+// An entry of `RT_REGION`, four words: a tag (`RE_CHUNK` or `RE_SAVED`,
+// with the size class above it), then a chunk of the region, or a cursor
+// of the region around this one that it set aside, to come back at its
+// end.
+const RE_CHUNK = 1;
+
+const RE_SAVED = 2;
+
+const RE_WORDS = 4;
+
+// This thread's region cursors, made the first time a region opens.
+#[no_alloc]
+fn region_cursors(int ctx) -> int {
+    let at = wrapping_add(
+        load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_COUNTS)),
+        LAYOUT_COUNTS_REGION_BUMPS,
+    );
+    if load64(at) == 0 {
+        let cursors = calloc(64, LAYOUT_BUMP_BYTES);
+        if cursors == 0 {
+            out_of_memory();
+        }
+        store64(at, cursors);
+    }
+    return load64(at);
+}
+
+// Push the four words of an entry on list `list`.
+#[no_alloc]
+fn region_note(int list, int tag, int a, int b, int c) {
+    list_push(list, tag);
+    list_push(list, a);
+    list_push(list, b);
+    list_push(list, c);
+}
+
+// A chunk for size class `class`, of slots of `size` bytes, with no
+// object in it: one a region gave back, or a new one.
+#[no_alloc]
+fn region_chunk(int ctx, int rt, int class, int size) -> int {
+    let spare = wrapping_add(rt, RT_REGION_SPARE);
+    let n = load64(wrapping_add(spare, 8));
+    let chunk = 0;
+    if n > 0 {
+        // One of the class first: its slots are where they were, all free.
+        let i = n;
+        while i > 0 && chunk == 0 {
+            i = wrapping_sub(i, 1);
+            let c = load64(wrapping_add(load64(spare), wrapping_mul(i, 8)));
+            if (chunk_entry(rt, c) >> 16) & 255 == class {
+                chunk = c;
+            }
+        }
+        let last = wrapping_sub(n, 1);
+        if chunk == 0 {
+            i = last;
+            chunk = load64(wrapping_add(load64(spare), wrapping_mul(i, 8)));
+        }
+        store64(
+            wrapping_add(load64(spare), wrapping_mul(i, 8)),
+            load64(wrapping_add(load64(spare), wrapping_mul(last, 8))),
+        );
+        store64(wrapping_add(spare, 8), last);
+        if (chunk_entry(rt, chunk) >> 16) & 255 == class {
+            return chunk;
+        }
+        // Of another class: what is left of its objects is not on this
+        // class's slots.
+        memset(chunk, 0, CHUNK);
+    } else {
+        chunk = chunk_new(home(rt));
+        if chunk == 0 {
+            out_of_memory();
+            return 0;
+        }
+        let _ = gc_spend(ctx, CHUNK);
+    }
+    let mixed = 0;
+    if load64(wrapping_add(rt, RT_HOME)) != 0 {
+        mixed = CHUNK_MIXED;
+    }
+    store64(chunk_cell(rt, chunk), size | (class << 16) | mixed | (magic(size) << 32));
+    return chunk;
+}
 
 // The buffer of object `o`, whose words let go already.
 #[no_alloc]
@@ -20016,72 +20385,248 @@ fn free_buffer(int o) -> int {
     return 0;
 }
 
-// A slot of class `class` for an object of the open region; 0 when none
-// is open, and the object is then the heap's.
+// A slot of class `class` for an object of the open region, in a new
+// chunk once its cursor is spent; 0 when none is open, and the object is
+// then the heap's.
 #[no_alloc]
 fn region_slot(int ctx, int class) -> int {
     let rt = state(ctx);
     if load64(wrapping_add(rt, RT_REGIONS)) == 0 {
         return 0;
     }
-    let o = slot(ctx, class);
-    list_push(wrapping_add(rt, RT_REGION), o);
-    return o;
+    let cur = wrapping_add(region_cursors(ctx), wrapping_mul(class, LAYOUT_BUMP_BYTES));
+    let size = load32(wrapping_add(rt, wrapping_add(RT_CLASSES, wrapping_mul(class, 4))));
+    let _ = made(ctx, size);
+    let at = load64(wrapping_add(cur, LAYOUT_BUMP_NEXT));
+    if at != 0 && wrapping_add(at, size) <= load64(wrapping_add(cur, LAYOUT_BUMP_END)) {
+        store64(wrapping_add(cur, LAYOUT_BUMP_NEXT), wrapping_add(at, size));
+        return at;
+    }
+    let chunk = region_chunk(ctx, rt, class, size);
+    region_note(wrapping_add(rt, RT_REGION), RE_CHUNK | (class << 8), chunk, 0, 0);
+    let count = wrapping_mul(CHUNK, magic(size)) >> 32;
+    store64(wrapping_add(cur, LAYOUT_BUMP_NEXT), wrapping_add(chunk, size));
+    store64(wrapping_add(cur, LAYOUT_BUMP_END), wrapping_add(chunk, wrapping_mul(count, size)));
+    store64(wrapping_add(cur, LAYOUT_BUMP_FREE), chunk);
+    let mask = wrapping_add(rt, RT_REGION_MASK);
+    store64(mask, load64(mask) | (1 << class));
+    return chunk;
 }
 
+// The word that says the open region's end has work for each of its
+// objects (`LAYOUT_COUNTS_REGION_DIRTY`): native code sets it for an
+// object that may hold one of the heap's, or is no enum, and `gc_weak` for
+// a weak reference's target.
+#[no_alloc]
+fn region_dirty(int ctx) -> int {
+    return wrapping_add(
+        load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_COUNTS)),
+        LAYOUT_COUNTS_REGION_DIRTY,
+    );
+}
+
+// A region opens: the cursors of the one around it, if any, are set aside
+// until it ends.
 #[no_alloc]
 fn region_enter(int ctx) {
     let rt = state(ctx);
-    list_push(wrapping_add(rt, RT_REGION), 0);
+    let list = wrapping_add(rt, RT_REGION);
+    // The marker keeps whether the region around this one has work at
+    // its end; this one has none yet.
+    let dirty = region_dirty(ctx);
+    region_note(list, 0, load64(dirty), 0, 0);
+    store64(dirty, 0);
+    let mask = load64(wrapping_add(rt, RT_REGION_MASK));
+    if mask != 0 {
+        let cursors = region_cursors(ctx);
+        let class = 0;
+        while class < 64 {
+            if mask & (1 << class) != 0 {
+                let cur = wrapping_add(cursors, wrapping_mul(class, LAYOUT_BUMP_BYTES));
+                region_note(
+                    list,
+                    RE_SAVED | (class << 8),
+                    load64(wrapping_add(cur, LAYOUT_BUMP_NEXT)),
+                    load64(wrapping_add(cur, LAYOUT_BUMP_END)),
+                    load64(wrapping_add(cur, LAYOUT_BUMP_FREE)),
+                );
+                memset(cur, 0, LAYOUT_BUMP_BYTES);
+            }
+            class = wrapping_add(class, 1);
+        }
+        store64(wrapping_add(rt, RT_REGION_MASK), 0);
+    }
     store64(wrapping_add(rt, RT_REGIONS), wrapping_add(load64(wrapping_add(rt, RT_REGIONS)), 1));
+}
+
+// Where the objects of chunk `chunk` of class `class` end: at its cursor
+// while it is the class's current one.
+#[no_alloc]
+fn region_end(int ctx, int rt, int chunk, int class) -> int {
+    let cur = wrapping_add(region_cursors(ctx), wrapping_mul(class, LAYOUT_BUMP_BYTES));
+    if load64(wrapping_add(cur, LAYOUT_BUMP_FREE)) == chunk {
+        return load64(wrapping_add(cur, LAYOUT_BUMP_NEXT));
+    }
+    let size = chunk_entry(rt, chunk) & 65535;
+    return wrapping_add(chunk, wrapping_mul(wrapping_mul(CHUNK, magic(size)) >> 32, size));
+}
+
+// Object `o` of a region loses what it holds of the heap's counted
+// objects: an instance's or an enum's words in place are read by their
+// kinds here, the rest as a freed object's are.
+#[no_alloc]
+fn region_let_go(int ctx, int rt, int o) {
+    let k = load8(o);
+    if (k == KIND_INSTANCE || k == KIND_ENUM) &&
+       load8(wrapping_add(o, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
+        let n = load8(wrapping_add(o, LAYOUT_STORE_LEN_AT));
+        let kinds = load32(wrapping_add(o, LAYOUT_STORE_KINDS_AT));
+        let words = wrapping_add(o, LAYOUT_STORE_SLOTS_AT);
+        let i = 0;
+        while i < n {
+            let kind = (kinds >> wrapping_mul(i, 2)) & 3;
+            if i >= 16 || (kind != WORD_SCALAR && kind != WORD_BYTE) {
+                let w = load64(wrapping_add(words, wrapping_mul(i, 8)));
+                let t = find_object(rt, w);
+                // One of a region, or immortal: nothing to give back.
+                if t != 0 && load32(wrapping_add(t, LAYOUT_HEADER_COUNT)) != LAYOUT_COUNT_IMMORTAL {
+                    drop_word(ctx, w);
+                }
+            }
+            i = wrapping_add(i, 1);
+        }
+        return;
+    }
+    if k == KIND_INSTANCE || k == KIND_ENUM || k == KIND_ARRAY || k == KIND_FN {
+        let words = x_words(ctx, o);
+        let n = load64(wrapping_add(rt, RT_XCOUNT));
+        let i = 0;
+        while i < n {
+            if x_names(o, i) {
+                drop_word(ctx, load64(wrapping_add(words, wrapping_mul(i, 8))));
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
 }
 
 // The innermost region ends: what its objects hold of the heap's loses an
 // owner first, while they are whole, as a `drop` that runs then may read
-// them. Then they go.
+// them. Then they go, their chunks wait for the next region, and the
+// cursors of the region around it come back.
 #[no_alloc]
 fn region_exit(int ctx) {
     let rt = state(ctx);
-    let open = load64(wrapping_add(rt, RT_REGIONS));
-    if open == 0 {
+    let depth = load64(wrapping_add(rt, RT_REGIONS));
+    if depth == 0 {
         return;
     }
     let list = wrapping_add(rt, RT_REGION);
     let from = load64(wrapping_add(list, 8));
-    while load64(wrapping_add(load64(list), wrapping_mul(wrapping_sub(from, 1), 8))) != 0 {
-        from = wrapping_sub(from, 1);
+    while load64(wrapping_add(load64(list), wrapping_mul(wrapping_sub(from, RE_WORDS), 8))) != 0 {
+        from = wrapping_sub(from, RE_WORDS);
     }
     let end = load64(wrapping_add(list, 8));
+    let dirty = region_dirty(ctx);
+    let busy = load64(dirty) != 0;
     let base = load64(wrapping_add(rt, RT_WORK_LEN));
     let at = from;
-    while at < end {
-        let o = load64(wrapping_add(load64(list), wrapping_mul(at, 8)));
-        let k = load8(o);
-        if k == KIND_INSTANCE || k == KIND_ENUM || k == KIND_ARRAY || k == KIND_FN {
-            let words = x_words(ctx, o);
-            let n = load64(wrapping_add(rt, RT_XCOUNT));
-            let i = 0;
-            while i < n {
-                if x_names(o, i) {
-                    drop_word(ctx, load64(wrapping_add(words, wrapping_mul(i, 8))));
+    while busy && at < end {
+        let e = wrapping_add(load64(list), wrapping_mul(at, 8));
+        if load64(e) & 255 == RE_CHUNK {
+            let chunk = load64(wrapping_add(e, 8));
+            let size = chunk_entry(rt, chunk) & 65535;
+            let stop = region_end(ctx, rt, chunk, (load64(e) >> 8) & 255);
+            let o = chunk;
+            while o < stop {
+                if load8(o) != 0 {
+                    region_let_go(ctx, rt, o);
                 }
-                i = wrapping_add(i, 1);
+                o = wrapping_add(o, size);
             }
         }
-        at = wrapping_add(at, 1);
+        at = wrapping_add(at, RE_WORDS);
     }
+    // A `drop` that runs here may grow the list: its buffer is read again.
     drain_work(ctx, base);
     at = from;
     while at < end {
-        let o = load64(wrapping_add(load64(list), wrapping_mul(at, 8)));
-        if load8(o) != 0 {
-            let _ = free_buffer(o);
-            free_slot(ctx, o);
+        let e = wrapping_add(load64(list), wrapping_mul(at, 8));
+        if load64(e) & 255 == RE_CHUNK && !busy {
+            // Enums of numbers and immortal objects only, no weak target:
+            // the chunk is cleared up to its end, for its next region.
+            let chunk = load64(wrapping_add(e, 8));
+            memset(
+                chunk,
+                0,
+                wrapping_sub(region_end(ctx, rt, chunk, (load64(e) >> 8) & 255), chunk),
+            );
+            list_push(wrapping_add(rt, RT_REGION_SPARE), chunk);
+        } else if load64(e) & 255 == RE_CHUNK {
+            let chunk = load64(wrapping_add(e, 8));
+            let size = chunk_entry(rt, chunk) & 65535;
+            let stop = region_end(ctx, rt, chunk, (load64(e) >> 8) & 255);
+            let o = chunk;
+            while o < stop {
+                let k = load8(o);
+                if k != 0 {
+                    if load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & FLAG_WEAK_TARGET != 0 {
+                        weaks_clear(rt, o);
+                    }
+                    if (k != KIND_INSTANCE && k != KIND_ENUM) ||
+                       load8(wrapping_add(o, LAYOUT_STORE_TAG_AT)) != LAYOUT_STORE_INLINE_TAG {
+                        let _ = free_buffer(o);
+                    }
+                    store64(o, 0);
+                }
+                o = wrapping_add(o, size);
+            }
+            list_push(wrapping_add(rt, RT_REGION_SPARE), chunk);
         }
-        at = wrapping_add(at, 1);
+        at = wrapping_add(at, RE_WORDS);
     }
-    store64(wrapping_add(list, 8), wrapping_sub(from, 1));
-    store64(wrapping_add(rt, RT_REGIONS), wrapping_sub(open, 1));
+    // This region's cursors go; those it set aside come back.
+    let cursors = region_cursors(ctx);
+    let mask = load64(wrapping_add(rt, RT_REGION_MASK));
+    let class = 0;
+    while mask != 0 {
+        if mask & 1 != 0 {
+            memset(
+                wrapping_add(cursors, wrapping_mul(class, LAYOUT_BUMP_BYTES)),
+                0,
+                LAYOUT_BUMP_BYTES,
+            );
+        }
+        mask = mask >> 1;
+        class = wrapping_add(class, 1);
+    }
+    at = from;
+    while at < end {
+        let e = wrapping_add(load64(list), wrapping_mul(at, 8));
+        let tag = load64(e);
+        if tag & 255 == RE_SAVED {
+            let c = (tag >> 8) & 255;
+            let cur = wrapping_add(cursors, wrapping_mul(c, LAYOUT_BUMP_BYTES));
+            store64(wrapping_add(cur, LAYOUT_BUMP_NEXT), load64(wrapping_add(e, 8)));
+            store64(wrapping_add(cur, LAYOUT_BUMP_END), load64(wrapping_add(e, 16)));
+            store64(wrapping_add(cur, LAYOUT_BUMP_FREE), load64(wrapping_add(e, 24)));
+            mask = mask | (1 << c);
+        }
+        at = wrapping_add(at, RE_WORDS);
+    }
+    store64(wrapping_add(rt, RT_REGION_MASK), mask);
+    // Whether the region around it has work at its end comes back too.
+    store64(
+        dirty,
+        load64(
+            wrapping_add(
+                load64(list),
+                wrapping_mul(wrapping_sub(from, wrapping_sub(RE_WORDS, 1)), 8),
+            ),
+        ),
+    );
+    store64(wrapping_add(list, 8), wrapping_sub(from, RE_WORDS));
+    store64(wrapping_add(rt, RT_REGIONS), wrapping_sub(depth, 1));
 }
 
 // ---------------------------------------------------------------------
@@ -20461,7 +21006,7 @@ fn sig_handler(int sig) -> int {
     }
     let h = -1;
     if c_int(sigaction(sig, 0, old)) == 0 {
-        h = load64(old);
+        h = load64(wrapping_add(old, SA_HANDLER));
     }
     free(old);
     return h;
@@ -20474,7 +21019,7 @@ fn sig_set(int sig, int handler, int flags) -> int {
     if act == 0 {
         out_of_memory();
     }
-    store64(act, handler);
+    store64(wrapping_add(act, SA_HANDLER), handler);
     store32(wrapping_add(act, SA_FLAGS), flags);
     let r = c_int(sigaction(sig, act, 0));
     free(act);
@@ -20491,8 +21036,8 @@ comptime if target::os() != "windows" {
         let act = wrapping_add(coil_rt_global(), G_SCRATCH);
         memset(act, 0, SA_BYTES);
         let _ = sigaction(sig, act, 0);
-        store64(wrapping_add(act, 8), 1 << wrapping_sub(sig, 1));
-        let _ = pthread_sigmask(SIGNAL_UNBLOCK, wrapping_add(act, 8), 0);
+        store64(wrapping_add(act, SA_MASK), 1 << wrapping_sub(sig, 1));
+        let _ = pthread_sigmask(SIGNAL_UNBLOCK, wrapping_add(act, SA_MASK), 0);
         let _ = pthread_kill(pthread_self(), sig);
         return 0;
     }
@@ -21451,7 +21996,7 @@ comptime if target::os() != "windows" {
             i = wrapping_add(i, 1);
         }
         if e == 0 && cwd != 0 {
-            e = c_int(posix_spawn_file_actions_addchdir_np(actions, cwd));
+            e = spawn_chdir(actions, cwd);
         }
         // The child takes no signal mask of ours, and `SIGPIPE`'s default.
         let how = 12;
@@ -26275,6 +26820,15 @@ fn ctx_free(int c) -> int {
     free(load64(wrapping_add(rt, RT_WARM)));
     free(load64(wrapping_add(rt, RT_REPORTED)));
     free(load64(wrapping_add(rt, RT_REGION)));
+    free(
+        load64(
+            wrapping_add(
+                load64(wrapping_add(c, LAYOUT_CTX_ALLOC_COUNTS)),
+                LAYOUT_COUNTS_REGION_BUMPS,
+            ),
+        ),
+    );
+    free(load64(wrapping_add(rt, RT_REGION_SPARE)));
     free(load64(wrapping_add(rt, RT_PLAIN)));
     if JOB_HEAPS && load64(wrapping_add(rt, RT_JOB_HEAP)) != 0 {
         let h = load64(wrapping_add(rt, RT_JOB_HEAP));

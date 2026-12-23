@@ -4,10 +4,10 @@
 // (`MirFunc::region_allocs`); the count hooks stay the program's, which
 // leave a region object alone, as it is born with the immortal count. A
 // region object is bumped into the region's own chunks (the region cursors
-// the heap points to); a spent chunk asks `refill` for the next. A type
+// the thread's counters point to); a spent chunk asks `refill` for the
+// next. A type
 // with a `drop` is a resource, counted in the heap: the helper allocates
 // it.
-use mem::raw::heap;
 use mem::raw::layout;
 use mem::raw::load64;
 use mem::raw::store64;
@@ -38,7 +38,10 @@ fn alloc(int class, int slot, int size, int type_id) -> int {
             }
         }
     }
-    let bumps = load64(wrapping_add(heap(), LAYOUT_HEAP_REGION_BUMPS));
+    let bumps = load64(wrapping_add(counts, LAYOUT_COUNTS_REGION_BUMPS));
+    if bumps == 0 {
+        return refill(class, size);
+    }
     let cursor = wrapping_add(bumps, wrapping_mul(class, LAYOUT_BUMP_BYTES));
     let at = load64(wrapping_add(cursor, LAYOUT_BUMP_NEXT));
     let next = wrapping_add(at, slot);

@@ -14,6 +14,8 @@ on:
       - scripts/kit_hello.coil
       - scripts/build_lld.sh
       - scripts/build_runtime.sh
+      - scripts/android/**
+      - src/target.rs
       - src/package_app.rs
       - .github/workflows/release-binaries.yml
       - .github/workflows/platform.yml
@@ -32,7 +34,7 @@ permissions:
 jobs:
   build:
     uses: ./.github/workflows/release-binaries.yml
-    # The called workflow's publish job (skipped here) asks for contents: write.
+    # The called workflow's publish step (skipped here) asks for contents: write.
     permissions:
       contents: write
 

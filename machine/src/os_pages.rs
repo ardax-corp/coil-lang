@@ -191,6 +191,20 @@ pub fn protect(ptr: *mut u8, len: usize, access: Access) -> bool {
     os::protect(ptr, len, access)
 }
 
+/// Memory a program touches only a little of, a stack, takes no
+/// transparent huge pages: with THP set to `always`, its first touch took
+/// a whole 2 MiB page (a fib's resident size went from 1.7 MB to 6 MB).
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn no_huge_pages(ptr: *mut u8, len: usize) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: advice on a whole mapping of ours; it changes no contents.
+    unsafe {
+        libc::madvise(ptr.cast(), len, libc::MADV_NOHUGEPAGE);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = (ptr, len);
+}
+
 #[cfg(not(target_family = "wasm"))]
 /// Heap-independent mem::os calls from compiled stack hooks. These must
 /// use OS pages even with a host chunk allocator: its chunks do not support
@@ -198,7 +212,13 @@ pub fn protect(ptr: *mut u8, len: usize, access: Access) -> bool {
 pub(crate) unsafe extern "C" fn stack_pages(id: u64, a: u64, b: u64, c: u64) -> u64 {
     match id as u16 {
         common::MEM_OS_PAGE_SIZE_ID => page_size() as u64,
-        common::MEM_OS_MAP_ID => os::stack_map(a as usize) as u64,
+        common::MEM_OS_MAP_ID => {
+            let at = os::stack_map(a as usize);
+            if !at.is_null() {
+                no_huge_pages(at, a as usize);
+            }
+            at as u64
+        }
         common::MEM_OS_UNMAP_ID => {
             os::unmap(a as *mut u8, b as usize);
             0

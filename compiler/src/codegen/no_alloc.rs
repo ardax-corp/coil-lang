@@ -39,12 +39,15 @@ enum Why {
     Calls { callee: usize },
 }
 
-/// The values of `func` that are string-table constants: never freed, so
-/// counting them is no event (a `#[realtime]` function's own name).
+/// The values of `func` that are never freed, so counting them is no
+/// event: string-table constants (a `#[realtime]` function's own name),
+/// and the library handle, function id and C address an `extern` call
+/// takes, which are its module's statics for the program's life (#3532).
 fn constants(func: &crate::mir::MirFunc) -> HashSet<crate::mir::ValueId> {
-    func.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
-        MirInst::String { dest, .. } => Some(*dest),
-        _ => None,
+    func.blocks.iter().flat_map(|b| &b.insts).flat_map(|i| match i {
+        MirInst::String { dest, .. } => vec![*dest],
+        MirInst::ExternCall { args, .. } => args.iter().take(3).copied().collect(),
+        _ => Vec::new(),
     }).collect()
 }
 

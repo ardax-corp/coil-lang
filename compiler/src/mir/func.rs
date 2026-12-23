@@ -111,6 +111,10 @@ pub struct MirFunc {
     /// them into the open region's chunks with the immortal count. An
     /// engine that allocates them in the heap instead is right too.
     pub region_allocs: HashSet<ValueId>,
+    /// `Call`s whose result the region they run in may make
+    /// (`HirFlags::REGION` on a call): codegen sends each to its callee's
+    /// region clone where it made one, then empties this. Never archived.
+    pub region_calls: HashSet<ValueId>,
     /// Calls of a function that never resizes an array (it may write
     /// elements and fields).
     pub steady_calls: HashSet<ValueId>,
@@ -379,6 +383,7 @@ impl MirFunc {
             byte_loads: HashSet::new(),
             prefetch_loads: HashSet::new(),
             region_allocs: HashSet::new(),
+            region_calls: HashSet::new(),
             steady_calls: HashSet::new(),
             lengths_steady: true,
             bound_words: HashSet::new(),

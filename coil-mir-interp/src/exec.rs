@@ -633,8 +633,82 @@ pub unsafe extern "C" fn coil_native_interp_pc(ctx: *mut NativeCtx, pc: u64, arg
     }
 }
 
+/// `COIL_ALLOC_CENSUS`: count the allocation `dest` of `f` by its fate.
+fn census(f: &MirFunc, dest: ValueId, w: u64, depth: usize) {
+    use compiler::native_mir::alloc_census::{tally, Fate};
+    static REPORT: std::sync::Once = std::sync::Once::new();
+    REPORT.call_once(|| {
+        extern "C" fn report() {
+            tally::report();
+        }
+        unsafe extern "C" {
+            fn atexit(f: extern "C" fn()) -> i32;
+        }
+        // SAFETY: registers a plain function.
+        unsafe { atexit(report) };
+    });
+    let fate = fate_of(f, dest);
+    tally::add(fate);
+    if fate == Fate::Escapes || fate == Fate::Call {
+        why(f, dest, "made, then");
+    }
+    if fate == Fate::Returned {
+        CENSUS_LIVE.with(|l| l.borrow_mut().insert(w, depth));
+    }
+}
+
+thread_local! {
+    /// Returned objects of `COIL_ALLOC_CENSUS` on their way up: address to
+    /// the depth of the frame that made them.
+    static CENSUS_LIVE: std::cell::RefCell<std::collections::HashMap<u64, usize>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn fate_of(f: &MirFunc, dest: ValueId) -> compiler::native_mir::alloc_census::Fate {
+    use compiler::native_mir::alloc_census::{fates, Fate};
+    use std::collections::HashMap;
+    thread_local! {
+        static FATES: std::cell::RefCell<HashMap<usize, HashMap<ValueId, Fate>>> = std::cell::RefCell::new(HashMap::new());
+    }
+    FATES.with(|c| {
+        let mut c = c.borrow_mut();
+        let m = c.entry(std::ptr::from_ref(f) as usize).or_insert_with(|| fates(f));
+        m.get(&dest).copied().unwrap_or(Fate::Escapes)
+    })
+}
+
+fn why(f: &MirFunc, dest: ValueId, how: &str) {
+    use compiler::native_mir::alloc_census::{tally, WHY};
+    if std::env::var_os("COIL_ALLOC_CENSUS_WHY").is_none() {
+        return;
+    }
+    let w = WHY.with(|w| w.borrow().get(&(f.name.clone(), dest)).cloned()).unwrap_or_else(|| "?".into());
+    tally::add_why(&format!("{how} {w}"));
+}
+
+/// `COIL_ALLOC_CENSUS`: a body returned `w` to the call `dest` of `caller`
+/// at frame depth `depth`.
+fn census_return(caller: &MirFunc, dest: ValueId, w: u64, depth: usize) {
+    use compiler::native_mir::alloc_census::{tally, Fate};
+    CENSUS_LIVE.with(|l| {
+        let mut l = l.borrow_mut();
+        let Some(&made) = l.get(&w) else { return };
+        if made <= depth {
+            // An address reused by another object.
+            l.remove(&w);
+            return;
+        }
+        let fate = fate_of(caller, dest);
+        if fate != Fate::Returned {
+            l.remove(&w);
+            tally::add_up(fate, made - depth);
+            if fate == Fate::Escapes {
+                why(caller, dest, "returned, then");
+            }
+        }
+    });
+}
+
 /// The runtime reads a bool word's low byte: `== 1` is true.
-#[inline(always)]
 fn as_bool(w: u64) -> u64 {
     u64::from(w & 0xff == 1)
 }
@@ -988,6 +1062,9 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                         match &cf.blocks[caller.block as usize].insts[caller.ip as usize] {
                             MirInst::Call { dest, dest_hi, dest_more, .. } => {
                                 *at.add(reg(*dest)) = lo;
+                                if compiler::native_mir::alloc_census::tally::on() {
+                                    census_return(cf, *dest, lo, (&(*act).frames).len());
+                                }
                                 if let Some(d) = dest_hi {
                                     *at.add(reg(*d)) = hi.unwrap_or(0);
                                 }
@@ -1553,6 +1630,9 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 s.extend(last);
                 let w = rt::coil_native_alloc(ctx, code, s.as_ptr(), n, extra);
                 check!();
+                if compiler::native_mir::alloc_census::tally::on() {
+                    census(f, *dest, w, (&(*act).frames).len());
+                }
                 // The allocation counted each word: an owned one gives the
                 // frame's owner back.
                 if let MirInst::AllocAt { owned, .. } = inst {

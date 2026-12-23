@@ -74,6 +74,9 @@ pub struct MirBuilder {
     /// Lowering an object an arena region makes (`HirFlags::REGION`): each
     /// `Alloc` goes in [`MirFunc::region_allocs`].
     pub region: bool,
+    /// Lowering a call whose result a region may make (`HirFlags::REGION`
+    /// on a call): its `Call` goes in [`MirFunc::region_calls`].
+    pub region_call: bool,
 }
 
 impl MirBuilder {
@@ -90,6 +93,7 @@ impl MirBuilder {
             finished: false,
             allow_effects: false,
             region: false,
+            region_call: false,
             allow_host_edges: false,
             pending_loc: DebugLoc::unknown(),
             homed: HashMap::new(),
@@ -693,6 +697,9 @@ impl MirBuilder {
             target,
             args,
         })?;
+        if self.region_call {
+            self.func.region_calls.insert(dest);
+        }
         Ok((dest, dest_hi, dest_more))
     }
 

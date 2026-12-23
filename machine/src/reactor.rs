@@ -90,6 +90,8 @@ pub struct Job {
     /// arm): its panic fails the join and is not reported, since the
     /// spawner then runs the same code itself and reports what that does.
     pub speculative: bool,
+    /// The spawner's drop and cyclic-type registry (#3538).
+    pub finalizers: Arc<Vec<(u32, u32)>>,
 }
 
 /// A `test("…")` case (or a case-less file's `main`) run as a reactor job.
@@ -705,6 +707,37 @@ fn wait_join_loop(
     state: &JoinState,
     steal: impl Fn() -> Option<Job>,
 ) -> Result<PortableValue, ThreadErrorTag> {
+    if near_stack_end() {
+        // Too little stack left under this wait for the runtime's frames of
+        // a whole job (#3546): queued jobs run on spare threads instead, and
+        // this thread only waits. `help_off_stack` finds nothing to steal
+        // once a spare has taken the queue; a later submit wakes the park.
+        return wait_join_loop_on(reactor, state, || {
+            reactor.help_off_stack();
+            None
+        });
+    }
+    wait_join_loop_on(reactor, state, steal)
+}
+
+/// Stack a join wait keeps free before it runs a queued job on its own
+/// stack: the runtime's frames for one job (setting up and tearing down an
+/// isolate, the driver's call) plus the 64 KiB generated code stops short of.
+const HELP_STACK_ROOM: usize = 1 << 20;
+
+/// True when the wait runs on a fiber with less than [`HELP_STACK_ROOM`]
+/// left and spare threads can take the jobs (with none, every job runs on
+/// this thread wherever it is).
+fn near_stack_end() -> bool {
+    !no_threads()
+        && crate::stacks::fiber_stack_room().is_some_and(|room| room < HELP_STACK_ROOM)
+}
+
+fn wait_join_loop_on(
+    reactor: &Arc<Reactor>,
+    state: &JoinState,
+    steal: impl Fn() -> Option<Job>,
+) -> Result<PortableValue, ThreadErrorTag> {
     loop {
         if let Some(r) = state.try_take_result() {
             return r;
@@ -986,6 +1019,7 @@ pub fn job_from_spawn_context(
         statics: None,
         native: ctx.native,
         speculative: false,
+        finalizers: ctx.finalizers,
     }
 }
 
@@ -1061,6 +1095,7 @@ mod tests {
             statics: None,
             native: const_code(imm),
             speculative: false,
+            finalizers: Arc::default(),
         };
         reactor.submit(job);
         state
@@ -1097,6 +1132,7 @@ mod tests {
             ffi_recipes: Default::default(),
             statics: Arc::default(),
             native: None,
+            finalizers: Arc::default(),
         }
     }
 
@@ -1321,6 +1357,7 @@ mod tests {
             statics: None,
             native: None,
             speculative: false,
+            finalizers: Arc::default(),
         };
         // Must not push onto owner's deque — job goes to `foreign`'s injector.
         assert!(

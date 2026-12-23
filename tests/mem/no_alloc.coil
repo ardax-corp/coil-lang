@@ -9,6 +9,7 @@ use mem::raw::{load64, store64, fetch_add64};
 extern "c" {
     fn malloc(int n) -> int;
     fn free(int p);
+    fn llabs(int n) -> int;
 }
 
 #[no_alloc]
@@ -63,6 +64,16 @@ test("recursion and loops stay free of memory events") {
     assert!(count_down(top, 5) == 5);
     assert!(sum_to(10) == 45);
     free(top);
+}
+
+// A direct C call on numbers counts nothing (#3532).
+#[no_alloc]
+fn magnitude(int n) -> int {
+    return llabs(n);
+}
+
+test("a no_alloc function can call an extern function") {
+    assert!(magnitude(-5) == 5);
 }
 
 #[realtime]

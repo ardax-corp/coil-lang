@@ -55,6 +55,8 @@ jobs:
         "x86_64-apple-darwin": "macos-latest",
         "x86_64-pc-windows-gnu": "windows-latest"
       }')[inputs.triple] }}
+    permissions:
+      contents: write
     env:
       # The lld the toolkit ships (.github/actions/lld).
       LLD_HOST: >-
@@ -78,6 +80,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
+          persist-credentials: false
 
       # The kit check packages a hello world that imports io::sync.
       - uses: actions/checkout@v4
@@ -264,6 +267,16 @@ jobs:
             --runtime $r/libcoil.a --load $r/libcoil_load.a --embed $r/coil-embed --out dist
           sh scripts/check_target_kit.sh "${{ inputs.triple }}" $r/coil lld-bin/lld
 
+      # Android's kits, packed on one Linux host: stub C libraries (no
+      # runtime: the program's object holds the one written in Coil, and no
+      # runner). The emulator check is in cross.yml.
+      - name: Pack the Android link kits
+        if: inputs.triple == 'x86_64-unknown-linux-gnu'
+        run: |
+          for t in aarch64-linux-android x86_64-linux-android; do
+            python3 scripts/build_target_kit.py --triple "$t" --coil target/release/coil --lld lld-bin/lld --out dist
+          done
+
       - name: Pack and check the link kit (Windows)
         if: env.KIT == 'true' && runner.os == 'Windows'
         shell: msys2 {0}
@@ -345,6 +358,22 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      # Into the release at once. A step, not a job: a job would wait for a
+      # runner again, hours when the queue is long. Other platforms may be
+      # publishing at the same moment: the script only touches this platform's
+      # files, and keeps SHA256SUMS and the notes right for all of them. Only
+      # this step sees the token (the checkout keeps none).
+      - name: Publish
+        if: inputs.publish != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" scripts/publish_release.py --tag "${{ inputs.publish }}" \
+            --triple "${{ inputs.triple }}" --commit "$(git rev-parse HEAD)" dist
+
   # coil for wasm32-wasip1: what the website playground runs in the browser
   # (no FFI, sockets or OS threads; see docs/internals/wasm.md), and the
   # runner of programs packaged for it.
@@ -352,10 +381,13 @@ jobs:
     name: build
     if: inputs.triple == 'wasm32-wasip1'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -390,28 +422,18 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # Into the release as soon as this platform is built. Other platforms may be
-  # publishing into it at the same moment: the script only touches this
-  # platform's files, and keeps SHA256SUMS and the notes right for all of them.
-  publish:
-    name: publish
-    needs: [build, wasm]
-    if: >-
-      ${{ !cancelled() && inputs.publish != '' &&
-          (needs.build.result == 'success' || needs.wasm.result == 'success') }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: binaries-${{ inputs.triple }}
-          path: dist
+      # Into the release at once. A step, not a job: a job would wait for a
+      # runner again, hours when the queue is long. Other platforms may be
+      # publishing at the same moment: the script only touches this platform's
+      # files, and keeps SHA256SUMS and the notes right for all of them. Only
+      # this step sees the token (the checkout keeps none).
       - name: Publish
-        run: python3 scripts/publish_release.py --tag "${{ inputs.publish }}" --triple "${{ inputs.triple }}" --commit "$(git rev-parse HEAD)" dist
+        if: inputs.publish != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" scripts/publish_release.py --tag "${{ inputs.publish }}" \
+            --triple "${{ inputs.triple }}" --commit "$(git rev-parse HEAD)" dist

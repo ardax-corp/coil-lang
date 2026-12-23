@@ -101,6 +101,9 @@ impl Heap {
         if !self.in_region() {
             return;
         }
+        if self.region_exit_closed() {
+            return;
+        }
         let mut objects = Vec::new();
         let mut outer = Vec::new();
         for (_, first, end, size) in self.slab.region_spans() {
@@ -150,6 +153,122 @@ impl Heap {
         #[cfg(feature = "rc-check")]
         self.rc_check();
     }
+}
+
+/// What [`Heap::region_exit_closed`]'s first walk looks for in a region
+/// object's words: a counted object of the heap's, which the region would
+/// have to release.
+struct Outer<'h> {
+    heap: &'h Heap,
+    found: bool,
+}
+
+impl super::SlotVisitor for Outer<'_> {
+    #[inline(always)]
+    fn word(&mut self, v: &super::Value, kind: u8) {
+        if !self.found && kind != common::WORD_SCALAR {
+            self.at(v.heap_addr());
+        }
+    }
+
+    #[inline(always)]
+    fn member(&mut self, m: &super::Member) {
+        match m {
+            super::Member::Object(o) => self.at(o.addr()),
+            super::Member::Value(v) => self.at(v.heap_addr()),
+        }
+    }
+}
+
+impl Outer<'_> {
+    #[inline(always)]
+    fn at(&mut self, addr: u64) {
+        if addr != 0
+            && self.heap.owns_slot(addr)
+            // SAFETY: an object slot of this heap that a live object names.
+            && unsafe { Object::from_header(addr) }.is_some_and(|o| o.rc_count() != COUNT_IMMORTAL)
+        {
+            self.found = true;
+        }
+    }
+}
+
+impl Heap {
+    /// [`Self::region_exit`] for a *closed* region: one whose objects hold
+    /// nothing but numbers and immortal objects (its own among them) and
+    /// own no buffer, as a tree a region clone builds does. Its objects
+    /// need no release, so its end only poisons their slots, takes them off
+    /// the counters and gives the chunks back: no list, no second walk of
+    /// what they hold. `false` (and nothing done) when the region is not
+    /// closed: the full exit runs.
+    fn region_exit_closed(&mut self) -> bool {
+        let spans = self.slab.region_spans();
+        // First walk: is every object closed?
+        for &(_, first, end, size) in &spans {
+            let mut addr = first;
+            while addr < end {
+                // SAFETY: a slot of a region chunk: a header, live or
+                // poisoned.
+                if let Some(o) = unsafe { region_object(addr) } {
+                    let plain = match o {
+                        Object::Enum(e) => e.as_ref().payload.is_inline(),
+                        Object::Instance(i) => i.as_ref().is_inline(),
+                        _ => false,
+                    };
+                    if !plain {
+                        return false;
+                    }
+                    let mut v = Outer {
+                        heap: self,
+                        found: false,
+                    };
+                    o.visit_slots(self, &mut v);
+                    if v.found {
+                        return false;
+                    }
+                }
+                addr += size;
+            }
+        }
+        // Second walk: they go.
+        let (mut bytes, mut n) = (0, 0);
+        for (_, first, end, size) in spans {
+            let mut addr = first;
+            while addr < end {
+                // SAFETY: as above.
+                if let Some(o) = unsafe { region_object(addr) } {
+                    bytes += o.size();
+                    n += 1;
+                    // SAFETY: nothing outside the region names a region
+                    // object (the escape facts), and the region is over.
+                    unsafe { o.recycle_payload() };
+                }
+                addr += size;
+            }
+        }
+        self.counts.alloc_bytes = self.counts.alloc_bytes.saturating_sub(bytes);
+        self.counts.live_count = self.counts.live_count.saturating_sub(n);
+        self.slab.region_close();
+        #[cfg(feature = "rc-check")]
+        self.rc_check();
+        true
+    }
+}
+
+/// The region object at slot `addr` of a region chunk: one with the
+/// immortal count (native code may bump an object of another count there,
+/// which is not the region's).
+///
+/// # Safety
+/// `addr` is a slot of a region chunk below its cursor.
+unsafe fn region_object(addr: u64) -> Option<Object> {
+    // SAFETY: the caller's slot holds a header, live or poisoned.
+    let header = unsafe { &*(addr as *const GcHeader) };
+    if header.kind.get() == 0 {
+        return None;
+    }
+    // SAFETY: a live header.
+    unsafe { Object::from_header(addr) }.filter(|o| o.rc_count() == COUNT_IMMORTAL)
 }
 
 #[cfg(test)]
@@ -237,5 +356,49 @@ mod tests {
         heap.region_exit();
         assert!(!heap.in_region_object(holder.addr()));
         assert_eq!(heap.counts.live_count, live - 3, "the heap object and both region objects went");
+    }
+    /// A region whose objects hold only numbers and each other ends
+    /// without a list or a release: the closed exit.
+    #[test]
+    fn a_closed_region_ends_in_one_pass() {
+        let mut heap = Heap::default();
+        heap.set_rc_counting(true);
+        heap.set_rc_frees(true);
+        let live = heap.counts.live_count;
+        heap.region_enter();
+        let leaf = heap
+            .region_alloc(
+                ObjInstance::with_slots(0, vec![Value::from(7i64)]),
+                Object::Instance,
+            )
+            .expect("a region is open");
+        let node = heap
+            .region_alloc(
+                ObjInstance::with_slots(0, vec![Value::from(leaf.addr())]),
+                Object::Instance,
+            )
+            .expect("a region is open");
+        assert!(heap.region_exit_closed(), "only numbers and region objects");
+        assert!(!heap.in_region());
+        assert!(!heap.in_region_object(node.addr()));
+        assert_eq!(heap.counts.live_count, live);
+    }
+
+    /// A region object that holds a counted heap object is not closed:
+    /// the closed exit refuses it and leaves the region open.
+    #[test]
+    fn a_region_holding_the_heap_is_not_closed() {
+        let mut heap = Heap::default();
+        heap.set_rc_counting(true);
+        heap.set_rc_frees(true);
+        let s = heap.alloc_string("outer".to_string());
+        let sv = Value::from(s.as_ptr() as *mut u8 as u64);
+        heap.rc_retain(sv);
+        heap.region_enter();
+        let _ = heap.region_alloc(ObjInstance::with_slots(0, vec![sv]), Object::Instance);
+        assert!(!heap.region_exit_closed());
+        assert!(heap.in_region());
+        heap.region_exit();
+        assert!(!heap.in_region());
     }
 }

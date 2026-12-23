@@ -416,18 +416,27 @@ pub mod layout {
     /// Byte offset in a lock's handle of the address of its cells, which
     /// native code reads and writes in place.
     pub const MUTEX_CELLS: i64 = 140;
+    /// Byte offset in a heap's allocation counters of the cursors this
+    /// thread's open region bumps (one [`BUMP_BYTES`] cursor per young
+    /// size class), or 0 when it has none.
+    pub const COUNTS_REGION_BUMPS: i64 = 141;
+    /// Byte offset in a heap's allocation counters of the word that says
+    /// the open region's end has work for each object: non-zero once one
+    /// of its objects may hold an object of the heap's, is not an enum
+    /// built in place, or is a weak reference's target.
+    pub const COUNTS_REGION_DIRTY: i64 = 142;
     /// Byte offsets in a chunk's record of the next class head of its
     /// slab's released lists, and of its state byte (bit 0 inactive, bit 1
     /// retired), which `mem::slab::release_push` / `prepare_scan` read.
-    pub const CHUNK_CLASS_LINK: i64 = 141;
-    pub const CHUNK_STATE: i64 = 142;
+    pub const CHUNK_CLASS_LINK: i64 = 143;
+    pub const CHUNK_STATE: i64 = 144;
     /// Byte offset in a chunk's record of its flag "holds an open region's
     /// objects" (`mem::slab::region_chunk`).
-    pub const CHUNK_REGION: i64 = 143;
+    pub const CHUNK_REGION: i64 = 145;
     /// Byte offset in a chunk's record of its slot size's reciprocal
     /// `ceil(2^64 / slot_size)` (`mem::slab::slot_owner`).
-    pub const CHUNK_SLOT_MAGIC: i64 = 144;
-    pub const ENTRIES: i64 = 145;
+    pub const CHUNK_SLOT_MAGIC: i64 = 146;
+    pub const ENTRIES: i64 = 147;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -572,6 +581,8 @@ pub mod layout {
         "COUNTS_BYTES",
         "CTX_STATICS_LEN",
         "MUTEX_CELLS",
+        "COUNTS_REGION_BUMPS",
+        "COUNTS_REGION_DIRTY",
         "CHUNK_CLASS_LINK",
         "CHUNK_STATE",
         "CHUNK_REGION",

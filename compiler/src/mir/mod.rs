@@ -12,6 +12,7 @@
 //! the same tiers. History of each
 //! piece: `docs/internals/mir.md`.
 
+pub mod alloc_census;
 mod box_report;
 mod builder;
 mod bulk;

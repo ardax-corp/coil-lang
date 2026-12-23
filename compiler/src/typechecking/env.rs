@@ -160,12 +160,37 @@ pub struct Env {
     /// scope binds (`int`, an enum's name): one probe answers those, where a
     /// walk probes a frame per module.
     ever_bound: rustc_hash::FxHashSet<String>,
+    /// `frames[..sealed]` are finished modules' frames, indexed by `sealed_at`.
+    sealed: usize,
+    /// The innermost sealed frame that binds each name.
+    sealed_at: rustc_hash::FxHashMap<String, usize>,
+    /// `sealed` of the stacks [`Self::take_and_isolate`] put aside.
+    suspended: Vec<usize>,
 }
 
 impl Env {
     /// Empty environment with no frames.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Index every frame: a lookup probes the frames above them one by one
+    /// and these once, however many modules they are.
+    pub(super) fn seal(&mut self) {
+        for (i, frame) in self.frames.iter().enumerate().skip(self.sealed) {
+            for name in frame.latest.keys() {
+                self.sealed_at.insert(name.clone(), i);
+            }
+        }
+        self.sealed = self.frames.len();
+    }
+
+    /// A sealed frame is about to change.
+    fn unseal(&mut self) {
+        if self.sealed > 0 && self.frames.len() <= self.sealed {
+            self.sealed = 0;
+            self.sealed_at.clear();
+        }
     }
 
     /// Push a new (empty) frame on the stack. The frame becomes the
@@ -177,6 +202,7 @@ impl Env {
     /// Pop the innermost frame and return it. Returns `None` if the env
     /// is empty.
     pub fn pop(&mut self) -> Option<Frame> {
+        self.unseal();
         self.frames.pop()
     }
 
@@ -184,6 +210,7 @@ impl Env {
     /// Used by lambdas so only explicit `use` captures + params are visible
     /// (imports and module-visible named `fn`s are rebound after this).
     pub fn take_and_isolate(&mut self) -> Vec<Frame> {
+        self.suspended.push(std::mem::take(&mut self.sealed));
         std::mem::replace(&mut self.frames, vec![Frame::new()])
     }
 
@@ -202,6 +229,7 @@ impl Env {
     /// Restore a frame stack previously returned by [`take_and_isolate`].
     pub fn restore_frames(&mut self, frames: Vec<Frame>) {
         self.frames = frames;
+        self.sealed = self.suspended.pop().unwrap_or(0);
     }
 
     /// Collect every binding name visible in this env (all frames).
@@ -238,6 +266,7 @@ impl Env {
     /// # Panics
     /// Panics if the env has no frames. Call [`push`](Self::push) first.
     pub fn insert_top(&mut self, name: impl Into<String>, scheme: Scheme) {
+        self.unseal();
         let frame = self
             .frames
             .last_mut()
@@ -255,12 +284,7 @@ impl Env {
         if !self.ever_bound.contains(name) {
             return None;
         }
-        for frame in self.frames.iter().rev() {
-            if let Some(s) = frame.lookup(name) {
-                return Some(s);
-            }
-        }
-        None
+        self.frames[self.lookup_frame(name)?].lookup(name)
     }
 
     pub(super) fn closure_job(&self, name: &str) -> Option<ClosureJob> {
@@ -285,14 +309,18 @@ impl Env {
     /// Whether `name` resolves to a `const` binding: a `let`, parameter or
     /// loop binding that shadows a const is not one.
     pub fn is_const(&self, name: &str) -> bool {
-        self.frames.iter().rev().find_map(|frame| frame.binds_const(name)).unwrap_or(false)
+        self.lookup_frame(name).and_then(|f| self.frames[f].binds_const(name)).unwrap_or(false)
     }
 
     /// Index of the innermost frame that binds `name` (0 = outermost).
     pub fn lookup_frame(&self, name: &str) -> Option<usize> {
-        self.frames
-            .iter()
-            .rposition(|frame| frame.lookup(name).is_some())
+        if !self.ever_bound.contains(name) {
+            return None;
+        }
+        if let Some(i) = self.frames[self.sealed..].iter().rposition(|frame| frame.latest.contains_key(name)) {
+            return Some(self.sealed + i);
+        }
+        if self.sealed == 0 { None } else { self.sealed_at.get(name).copied() }
     }
 
     /// Free type variables of every scheme in the environment,
@@ -309,6 +337,7 @@ impl Env {
 
     /// Borrow the innermost frame mutably.
     pub fn top_mut(&mut self) -> Option<&mut Frame> {
+        self.unseal();
         self.frames.last_mut()
     }
 
@@ -462,6 +491,40 @@ mod tests {
         // A name with no binding from the mark on is left alone.
         f.drop_since("x", mark);
         assert_eq!(f.lookup("x").map(|s| &s.ty), Some(&v(3)));
+    }
+
+    /// Indexed frames answer as a walk of them does: inner frames shadow
+    /// outer ones, an isolated stack does not see them, and a frame that
+    /// changes after it was indexed is read as it is now.
+    #[test]
+    fn sealed_frames_resolve_as_a_walk_does() {
+        let ty = |i: u32| Scheme::mono(v(i));
+        let mut env = Env::new();
+        env.push();
+        env.insert_top("a", ty(0));
+        env.insert_top("b", ty(1));
+        env.push();
+        env.insert_top("b", ty(2));
+        env.seal();
+        env.push();
+        env.insert_top("c", ty(3));
+        assert_eq!(["a", "b", "c", "d"].map(|n| env.lookup_frame(n)), [Some(0), Some(1), Some(2), None]);
+        env.insert_top("a", ty(4));
+        assert_eq!(env.lookup_frame("a"), Some(2));
+
+        let saved = env.take_and_isolate();
+        assert_eq!(env.lookup_frame("b"), None);
+        env.insert_top("b", ty(5));
+        assert_eq!(env.lookup_frame("b"), Some(0));
+        env.restore_frames(saved);
+        assert_eq!(env.lookup_frame("b"), Some(1));
+
+        env.pop();
+        assert_eq!(env.lookup_frame("a"), Some(0));
+        env.insert_top("d", ty(6));
+        assert_eq!(env.lookup_frame("d"), Some(1));
+        env.pop();
+        assert_eq!(["b", "d"].map(|n| env.lookup_frame(n)), [Some(0), None]);
     }
 
     #[test]
