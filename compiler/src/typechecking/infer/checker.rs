@@ -2026,6 +2026,7 @@ impl Checker {
         self.pre_process_top_level_uses(ast);
 
         // Top frame for natives/globals; left on stack after check_program.
+        self.env.seal();
         self.push_scope();
         self.module_frame = self.env.depth() - 1;
 
