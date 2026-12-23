@@ -12,6 +12,10 @@
 //! - a package also sees, unprefixed, every package it does not declare (a
 //!   library that never listed the stdlib still finds it).
 //!
+//! A package seen unprefixed also answers to its own name: `use
+//! greet::hello` is module `hello` of package `greet`, unless a module of
+//! that path exists.
+//!
 //! The project (the `--root` directories) sees only its own modules and the
 //! packages it declares (`--dep NAME[:PREFIX]`), so a library's dependencies
 //! do not leak into it, and its prefixes do not leak into the libraries.
@@ -211,6 +215,14 @@ impl Packages {
         find_in_dirs(&self.packages[i].dirs, project_root, segments)
     }
 
+    /// The package `segments` starts with the name of, when the rest is a
+    /// module of it.
+    fn named(&self, project_root: &Path, segments: &[String]) -> Option<usize> {
+        let (first, rest) = segments.split_first()?;
+        let i = self.packages.iter().position(|p| p.name == *first)?;
+        self.find_in(i, project_root, rest).map(|_| i)
+    }
+
     fn canon_segments(&self, i: usize) -> Vec<String> {
         self.packages[i].canon.iter().cloned().collect()
     }
@@ -316,10 +328,17 @@ impl Packages {
             }
         };
         let declared: Vec<usize> = deps.iter().filter(|d| d.prefix.is_none()).map(|d| d.package).collect();
-        match unprefixed(declared) {
+        match unprefixed(declared.clone()) {
             Err(e) => return e,
             Ok(Some(i)) => return self.target(roots, project_root, i, segments),
             Ok(None) => {}
+        }
+        // `use NAME::…`: a module of the package called NAME.
+        let named = self.named(project_root, segments);
+        if let Some(i) = named
+            && declared.contains(&i)
+        {
+            return self.target(roots, project_root, i, &segments[1..]);
         }
         if let Owner::Package(me) = owner {
             // A package also sees the packages it does not declare.
@@ -331,20 +350,31 @@ impl Packages {
                 Ok(Some(i)) => return self.target(roots, project_root, i, segments),
                 Ok(None) => {}
             }
+            if let Some(i) = named
+                && (i == me || !deps.iter().any(|d| d.package == i))
+            {
+                return self.target(roots, project_root, i, &segments[1..]);
+            }
             return UseOutcome::Keep;
         }
         // The project: say where the module is when it is not visible.
-        if let Some(dep) = deps.iter().find(|d| d.prefix.is_some() && self.find_in(d.package, project_root, segments).is_some()) {
-            let prefix = dep.prefix.as_deref().unwrap_or_default();
+        let holds = |i: usize| self.find_in(i, project_root, segments).is_some();
+        if let Some((dep, prefix)) = deps
+            .iter()
+            .filter_map(|d| d.prefix.as_deref().map(|p| (d, p)))
+            .find(|(d, _)| holds(d.package) || named == Some(d.package))
+        {
+            let module = if holds(dep.package) { written.clone() } else { segments[1..].join("::") };
             return UseOutcome::Error(
                 format!("`{written}` is in package `{}`, which this project imports under the prefix `{prefix}`", self.packages[dep.package].name),
-                Some(format!("write `use {prefix}::{written}`")),
+                Some(format!("write `use {prefix}::{module}`")),
             );
         }
-        if let Some(p) = self.packages.iter().enumerate().find(|(i, _)| self.find_in(*i, project_root, segments).is_some()) {
+        if let Some(i) = (0..self.packages.len()).find(|&i| holds(i)).or(named) {
+            let name = &self.packages[i].name;
             return UseOutcome::Error(
-                format!("`{written}` is in package `{}`, which is not a dependency of this project", p.1.name),
-                Some(format!("add `{}` to [dependencies] in coil.toml", p.1.name)),
+                format!("`{written}` is in package `{name}`, which is not a dependency of this project"),
+                Some(format!("add `{name}` to [dependencies] in coil.toml")),
             );
         }
         UseOutcome::Keep

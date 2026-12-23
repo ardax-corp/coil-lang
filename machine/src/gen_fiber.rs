@@ -321,7 +321,7 @@ fn new_fiber<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine) -> Option<Box<cra
         None => crate::stacks::FiberStack::new(&h.rt().native.as_ref()?.code, crate::stacks::GEN_STACK_BYTES)?,
     };
     use corosensei::stack::Stack as _;
-    let stack_limit = stack.limit().get() + 64 * 1024;
+    let stack_limit = crate::stacks::code_stack_limit(&stack);
     let stack_base = stack.base().get();
     let env = h.native_env();
     let coro = crate::native::GenCoro::with_stack(stack, move |yielder, _first| {

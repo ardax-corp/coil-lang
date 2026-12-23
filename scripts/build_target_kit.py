@@ -27,13 +27,22 @@ docs/internals/link-kits.md):
                       in Coil declares, plus Cranelift's libcalls and
                       dyld_stub_binder, regenerated from this runtime (no
                       Apple file is copied)
+      *-linux-android libc.so libm.so libdl.so liblog.so: stub shared
+                      libraries lld links a `--emit shared` library against,
+                      naming what bionic exports at API level 28 and below,
+                      read from bionic's symbol maps (Apache 2.0, pinned
+                      below) and linked here with lld (no NDK file is
+                      copied). An Android kit has no Rust runtime and no
+                      JIT runner: `--runtime coil` and `--emit shared` only.
 
-Runs on the runner that built the runtime for TRIPLE (the release matrix).
+Runs on the runner that built the runtime for TRIPLE (the release matrix);
+an Android kit on any host with lld (`--lld`).
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import shutil
@@ -41,6 +50,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.request
 from pathlib import Path
 
 KIT_FORMAT = 1
@@ -238,6 +248,104 @@ def darwin_inputs(kit: Path) -> dict:
     return {"lld_flavor": "macho", "pre": [], "libs": ["libcoil.a"], "post": [], "system": names}
 
 
+# The Android API level the kits link for: the oldest system whose C library
+# has everything the runtime written in Coil calls (`posix_spawn`,
+# `getentropy`). docs/internals/android.md.
+ANDROID_API = 28
+
+# bionic's symbol maps, from an Android release, with their hashes.
+BIONIC_TAG = "android-15.0.0_r1"
+BIONIC_MAPS = {
+    "libc": ("libc/libc.map.txt", "cc1b205339a2e568922a2e2bf0aaa4bcedf6588e20bebb5279b6f335bea6bddb"),
+    "libm": ("libm/libm.map.txt", "253aa26941f7cd37517da06c24c215e55475506d5de98b4373739812eb660949"),
+    "libdl": ("libdl/libdl.map.txt", "66f84b25cbf6548d0bf27eec414e872d51709be9a478281c49d54ded9d7f0823"),
+}
+
+# liblog's NDK functions of API 21 (the runtime writes a panic to logcat).
+LIBLOG = ["__android_log_assert", "__android_log_buf_write", "__android_log_print", "__android_log_vprint", "__android_log_write"]
+
+ANDROID_LEVELS = {"O": 26, "P": 28, "Q": 29, "R": 30, "S": 31, "Tiramisu": 33, "UpsideDownCake": 34, "VanillaIceCream": 35}
+
+# Version nodes that are not the NDK's.
+ANDROID_PRIVATE_NODES = {"LIBC_PRIVATE", "LIBC_PLATFORM", "LIBC_DEPRECATED"}
+
+# Tags that keep a symbol out of the NDK.
+ANDROID_NOT_NDK = {"platform-only", "apex", "systemapi", "llndk"}
+
+
+def bionic_map(lib: str, cache: Path | None) -> str:
+    path, sha = BIONIC_MAPS[lib]
+    if cache is not None and (cache / Path(path).name).is_file():
+        data = (cache / Path(path).name).read_bytes()
+    else:
+        url = f"https://raw.githubusercontent.com/aosp-mirror/platform_bionic/{BIONIC_TAG}/{path}"
+        with urllib.request.urlopen(url, timeout=60) as r:
+            data = r.read()
+    if hashlib.sha256(data).hexdigest() != sha:
+        sys.exit(f"error: {path} of {BIONIC_TAG} does not have the pinned hash")
+    return data.decode()
+
+
+def android_level(tag: str) -> int | None:
+    v = tag.split("=", 1)[1]
+    return int(v) if v.isdigit() else ANDROID_LEVELS.get(v)
+
+
+def ndk_symbols(text: str, arch: str, api: int) -> list[str]:
+    """The symbols of a bionic `.map.txt` an NDK app of `api` may link on
+    `arch` (`arm64`, `x86_64`)."""
+    out: list[str] = []
+    node, node_tags = None, []
+    for line in text.splitlines():
+        line = line.split("//")[0]
+        m = re.match(r"\s*(\w+)\s*\{(.*)$", line)
+        if m:
+            node, node_tags = m.group(1), m.group(2).replace("#", " ").split()
+            continue
+        if re.match(r"\s*\}", line):
+            node = None
+            continue
+        m = re.match(r"\s*([\w.$]+)\s*;\s*(?:#(.*))?$", line)
+        if not m or node is None or node in ANDROID_PRIVATE_NODES:
+            continue
+        tags = node_tags + (m.group(2) or "").split()
+        archs = [t for t in tags if t in ("arm", "arm64", "x86", "x86_64", "riscv64")]
+        if archs and arch not in archs:
+            continue
+        if ANDROID_NOT_NDK & set(tags):
+            continue
+        level = 21
+        for t in tags:
+            if t.startswith("introduced="):
+                level = android_level(t) or 99
+        for t in tags:
+            if t.startswith(f"introduced-{arch}="):
+                level = android_level(t) or 99
+        if level <= api:
+            out.append(m.group(1))
+    return sorted(set(out))
+
+
+def stub_library(lld: str, arch: str, soname: str, symbols: list[str], out: Path) -> None:
+    """A shared library named `soname` that defines `symbols` and holds no
+    code: lld links a library against it, and the device's own is loaded."""
+    emulation = {"arm64": "aarch64linux", "x86_64": "elf_x86_64"}[arch]
+    with tempfile.TemporaryDirectory() as d:
+        script = Path(d) / "empty.ld"
+        script.write_text("SECTIONS { }\n")
+        defs = Path(d) / "defs.rsp"
+        defs.write_text("\n".join(f"--defsym={s}=0" for s in symbols) + "\n")
+        run([lld, "-flavor", "gnu", "-m", emulation, "-shared", "-z", "max-page-size=4096", "--hash-style=both", "-soname", soname, str(script), f"@{defs}", "-o", str(out)])
+
+
+def android_inputs(triple: str, kit: Path, lld: str, maps: Path | None) -> dict:
+    arch = {"aarch64": "arm64", "x86_64": "x86_64"}[triple.split("-")[0]]
+    for lib in BIONIC_MAPS:
+        stub_library(lld, arch, f"{lib}.so", ndk_symbols(bionic_map(lib, maps), arch, ANDROID_API), kit / f"{lib}.so")
+    stub_library(lld, arch, "liblog.so", LIBLOG, kit / "liblog.so")
+    return {"lld_flavor": "elf", "pre": [], "libs": [], "post": [], "system": ["c", "m", "dl", "log"]}
+
+
 def toml_list(xs: list[str]) -> str:
     return "[" + ", ".join(f'"{x}"' for x in xs) + "]"
 
@@ -248,13 +356,18 @@ def main() -> None:
     ap.add_argument("--coil", required=True, type=Path, help="the coil binary these were built with")
     ap.add_argument("--runtime", type=Path, help="libcoil.a (not for wasm32-wasip1)")
     ap.add_argument("--load", type=Path, help="libcoil_load.a (not for wasm32-wasip1)")
-    ap.add_argument("--embed", required=True, type=Path)
+    ap.add_argument("--embed", type=Path, help="the JIT runner (not for Android)")
+    ap.add_argument("--lld", default=os.environ.get("COIL_LLD", "ld.lld"), help="lld, for an Android kit's stubs")
+    ap.add_argument("--bionic-maps", type=Path, help="a directory with bionic's libc/libm/libdl .map.txt (else downloaded)")
     ap.add_argument("--cc", default=os.environ.get("CC", "gcc"), help="MinGW gcc (windows-gnu)")
     ap.add_argument("--out", required=True, type=Path)
     a = ap.parse_args()
 
     bid = build_id(a.coil)
-    if a.triple != "wasm32-wasip1":
+    android = a.triple.endswith("-linux-android")
+    if not android and a.embed is None:
+        sys.exit("error: --embed is needed for this kit")
+    if a.triple != "wasm32-wasip1" and not android:
         if a.runtime is None or a.load is None:
             sys.exit("error: --runtime and --load are needed for a native kit")
         runtime = a.runtime.read_bytes()
@@ -274,7 +387,7 @@ def main() -> None:
         # No link: `coil package --target wasm32-wasip1` appends the program
         # to this runner (docs/internals/wasm.md).
         shutil.copy2(a.embed, kit / "coil-embed.wasm")
-    else:
+    elif not android:
         (kit / "libcoil.a").write_bytes(runtime)
         shutil.copystat(a.runtime, kit / "libcoil.a")
         del runtime
@@ -290,6 +403,8 @@ def main() -> None:
         inputs = mingw_inputs(kit, a.cc)
     elif a.triple.endswith("-apple-darwin"):
         inputs = darwin_inputs(kit)
+    elif android:
+        inputs = android_inputs(a.triple, kit, a.lld, a.bionic_maps)
     else:
         sys.exit(f"error: no link kit for {a.triple} (glibc targets link with the host's cc)")
 

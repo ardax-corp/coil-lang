@@ -2177,7 +2177,7 @@ impl Plan {
                 HirKind::Match { arms, .. } => work.extend(arms.iter().map(|a| a.body)),
                 HirKind::Local(l) if cow(at) => {
                     self.stored.push(at);
-                    if !borrowed.contains(l) && f.last_read(*l, at) && owned(f, body, *l, inout) {
+                    if !borrowed.contains(l) && f.last_read(*l, at) && owned(f, body, *l, inout) && !stored_into_own_object(f, body, at, *l) {
                         continue;
                     }
                     self.share_value(body, f, at, inout);
@@ -3114,6 +3114,23 @@ fn place_root_local(body: &HirBody, mut v: HirId) -> Option<LocalId> {
             _ => return None,
         }
     }
+}
+
+/// Whether the store at `at` reads local `l` into a place of `l`'s own
+/// object (`a.next = Some(a)`, `h.items[0] = h`, #3534): the write still
+/// uses `l` after this read, so the read is not a move. Moved, the object
+/// would own itself, a cycle of a value class the counts never free.
+fn stored_into_own_object(f: &Facts<'_>, body: &HirBody, at: HirId, l: LocalId) -> bool {
+    let mut child = at;
+    while let Some(&p) = f.parent.get(&child) {
+        if let HirKind::Assign { place, value } = &body.expr(p).kind
+            && *value == child
+        {
+            return place_root_local(body, *place) == Some(l);
+        }
+        child = p;
+    }
+    false
 }
 
 /// Whether `value` holds a share of a place rooted at `root`.

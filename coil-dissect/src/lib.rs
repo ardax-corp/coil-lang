@@ -66,6 +66,10 @@ struct DissectCli {
     /// Also print every place lowering boxes a value, with its type and why
     #[arg(long)]
     boxes: bool,
+    /// Also print each function's register spills and reloads in native code
+    /// (x86-64 System V hosts)
+    #[arg(long)]
+    spills: bool,
     /// Print the MIR the engines run (the default)
     #[arg(long)]
     mir: bool,
@@ -111,6 +115,7 @@ fn parse_args(args: &[String]) -> Result<Option<(ReportConfig, DissectArgs)>, St
             show_hir: cli.hir,
             show_effects: cli.effects,
             show_boxes: cli.boxes,
+            show_spills: cli.spills,
             opt_level: cli.opt.level(),
             contracts: cli.opt.contracts,
             fold_calls: cli.opt.fold_calls,

@@ -50,7 +50,10 @@ pub(crate) struct Mapping {
 impl FiberStack {
     pub(crate) fn new(code: &Arc<NativeCode>, size: usize) -> Option<Self> {
         let Some((stack, free)) = code.stack_hooks else {
-            return DefaultStack::new(size).ok().map(Self::System);
+            let stack = DefaultStack::new(size).ok()?;
+            let (limit, base) = (stack.limit().get(), stack.base().get());
+            crate::os_pages::no_huge_pages(limit as *mut u8, base - limit);
+            return Some(Self::System(stack));
         };
         let page = page_size();
         let size = size.max(corosensei::stack::MIN_STACK_SIZE).checked_next_multiple_of(page)?;

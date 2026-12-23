@@ -31,7 +31,6 @@ extern "c" {
     fn strcmp(int a, int b) -> int;
     fn coil_rt_call2(int f, int a, int b) -> int;
     fn exit(int code);
-    fn atexit(int code) -> int;
     // Compiled in place by the backend: the runtime's one global block
     // (`G_*`), the C variable `environ`, and where bodies of this module
     // start (`common::RUNTIME_CODE_BODIES`).
@@ -139,6 +138,23 @@ const NO_COLLECT = false;
 // (`coil_set_chunk_allocator`).
 const HOST_CHUNKS = false;
 
+// `atexit`: bionic has it only in the startup objects of an executable,
+// so a shared library registers with `__cxa_atexit` itself.
+comptime if target::os() == "android" {
+    extern "c" {
+        fn __cxa_atexit(int code, int arg, int dso) -> int;
+    }
+
+    #[no_alloc]
+    fn atexit(int code) -> int {
+        return __cxa_atexit(code, 0, 0);
+    }
+} else {
+    extern "c" {
+        fn atexit(int code) -> int;
+    }
+}
+
 // ---------------------------------------------------------------------
 // The target system. What POSIX has comes first, then what the systems'
 // C libraries differ in, and Windows with functions of the same names;
@@ -226,13 +242,31 @@ comptime if target::os() != "windows" {
         fn posix_spawn_file_actions_destroy(int a) -> int;
         fn posix_spawn_file_actions_adddup2(int a, int fd, int to) -> int;
         fn posix_spawn_file_actions_addopen(int a, int fd, int path, int flags, int mode) -> int;
-        fn posix_spawn_file_actions_addchdir_np(int a, int path) -> int;
         fn posix_spawnattr_init(int a) -> int;
         fn posix_spawnattr_destroy(int a) -> int;
         fn posix_spawnattr_setflags(int a, int flags) -> int;
         fn posix_spawnattr_setpgroup(int a, int group) -> int;
         fn posix_spawnattr_setsigdefault(int a, int set) -> int;
         fn posix_spawnattr_setsigmask(int a, int set) -> int;
+    }
+}
+
+// A child's working directory. bionic has
+// `posix_spawn_file_actions_addchdir_np` only from API 34, past the API 28
+// Coil builds for: there it is `ENOSYS`.
+comptime if target::os() == "android" {
+    #[no_alloc]
+    fn spawn_chdir(int actions, int path) -> int {
+        return 38;
+    }
+} else if target::os() != "windows" {
+    extern "c" {
+        fn posix_spawn_file_actions_addchdir_np(int a, int path) -> int;
+    }
+
+    #[no_alloc]
+    fn spawn_chdir(int actions, int path) -> int {
+        return c_int(posix_spawn_file_actions_addchdir_np(actions, path));
     }
 }
 
@@ -315,6 +349,10 @@ comptime if target::os() == "macos" {
 
     const SA_FLAGS = 12;
 
+    const SA_HANDLER = 0;
+
+    const SA_MASK = 8;
+
     const SA_RESTART = 2;
 
     const SIGNAL_UNBLOCK = 2;
@@ -363,6 +401,9 @@ comptime if target::os() == "macos" {
     const NO_DUMP = 0;
 
     const DUMP = 0;
+
+    // No transparent huge pages to opt out of.
+    const NO_HUGE = 0;
 
     // `open`'s, and `fcntl`'s that a descriptor does not block.
     const OPEN_CREATE = 512;
@@ -616,6 +657,8 @@ comptime if target::os() == "macos" {
     const SA_BYTES = 16;
 
     const SA_FLAGS = 8;
+
+    const SA_HANDLER = 0;
 
     const SA_RESTART = 0;
 
@@ -903,6 +946,10 @@ comptime if target::os() == "macos" {
     fn map_new(int n) -> int {
         return VirtualAlloc(0, n, 12288, 4);
     }
+
+    // Windows commits no large pages unasked.
+    #[no_alloc]
+    fn map_small(int at, int n) {}
 
     #[no_alloc]
     fn munmap(int at, int n) -> int {
@@ -2451,12 +2498,9 @@ comptime if target::os() == "macos" {
         fn open(int path, int flags, int mode) -> int;
         fn fcntl(int fd, int cmd, int arg) -> int;
         fn ioctl(int fd, int request, int arg) -> int;
-        fn statx(int dir, int path, int flags, int mask, int buf) -> int;
         fn opendir(int path) -> int;
         fn readdir(int dir) -> int;
         fn realpath(int path, int buf) -> int;
-        #[symbol("__errno_location")]
-        fn errno_at() -> int;
         // The C variable `environ`, compiled in place by the backend.
         #[symbol("coil_rt_environ")]
         fn environ_at() -> int;
@@ -2464,22 +2508,130 @@ comptime if target::os() == "macos" {
         fn pthread_attr_getstack(int attr, int at, int n) -> int;
     }
 
-    // `struct statx`, and a zero byte past it.
-    const STAT_BYTES = 264;
+    // Android's bionic (API 28 and up) is Linux with BSD-shaped records and
+    // no `statx` before API 30.
+    comptime if target::os() == "android" {
+        extern "c" {
+            fn fstat(int fd, int buf) -> int;
+            fn fstatat(int dir, int path, int buf, int flags) -> int;
+            #[symbol("__errno")]
+            fn errno_at() -> int;
+        }
 
-    const STAT_MODE = 28;
+        // `struct stat` (AArch64 and x86-64 differ in its middle).
+        const STAT_BYTES = 144;
 
-    const STAT_INO = 32;
+        comptime if target::arch() == "aarch64" {
+            const STAT_MODE = 16;
+        } else {
+            const STAT_MODE = 24;
+        }
 
-    const STAT_SIZE = 40;
+        comptime if target::arch() == "aarch64" {
+            const STAT_RDEV = 32;
+        } else {
+            const STAT_RDEV = 40;
+        }
 
-    const STAT_MODIFIED = 112;
+        const STAT_INO = 8;
+
+        const STAT_SIZE = 48;
+
+        const STAT_MODIFIED = 88;
+
+        // `struct sigaction` on LP64: the flags, the handler, the blocked
+        // signals, the restorer.
+        const SA_BYTES = 32;
+
+        const SA_FLAGS = 0;
+
+        const SA_HANDLER = 8;
+
+        const SA_MASK = 16;
+
+        // `struct addrinfo`: the canonical name comes before the address.
+        const NET_INFO_ADDR = 32;
+
+        // `getaddrinfo`'s `EAI_SYSTEM`, positive as on the BSDs.
+        const NET_SYSTEM = 11;
+
+        // `sysconf`'s names of the page size and the processors.
+        const SC_PAGE = 39;
+
+        const SC_CPUS = 97;
+
+        #[no_alloc]
+        fn path_stat(int path, bool follow, int st) -> int {
+            if follow {
+                return fstatat(-100, path, st, 0);
+            }
+            return fstatat(-100, path, st, 256);
+        }
+
+        #[no_alloc]
+        fn fd_stat(int fd, int st) -> int {
+            return fstat(fd, st);
+        }
+
+        #[no_alloc]
+        fn stat_dev(int st) -> int {
+            return load64(st);
+        }
+    } else {
+        extern "c" {
+            fn statx(int dir, int path, int flags, int mask, int buf) -> int;
+            #[symbol("__errno_location")]
+            fn errno_at() -> int;
+        }
+
+        // `struct statx`, and a zero byte past it.
+        const STAT_BYTES = 264;
+
+        const STAT_MODE = 28;
+
+        const STAT_INO = 32;
+
+        const STAT_SIZE = 40;
+
+        const STAT_MODIFIED = 112;
+
+        const SA_BYTES = 152;
+
+        const SA_FLAGS = 136;
+
+        const SA_HANDLER = 0;
+
+        const SA_MASK = 8;
+
+        const NET_INFO_ADDR = 24;
+
+        const NET_SYSTEM = -11;
+
+        const SC_PAGE = 30;
+
+        const SC_CPUS = 84;
+
+        #[no_alloc]
+        fn path_stat(int path, bool follow, int st) -> int {
+            if follow {
+                return statx(-100, path, 0, 2047, st);
+            }
+            return statx(-100, path, 256, 2047, st);
+        }
+
+        // The empty path past the record: the descriptor itself.
+        #[no_alloc]
+        fn fd_stat(int fd, int st) -> int {
+            return statx(fd, wrapping_add(st, 256), 4096, 2047, st);
+        }
+
+        #[no_alloc]
+        fn stat_dev(int st) -> int {
+            return load64(wrapping_add(st, 136));
+        }
+    }
 
     const DIRENT_NAME = 19;
-
-    const SA_BYTES = 152;
-
-    const SA_FLAGS = 136;
 
     const SA_RESTART = 268435456;
 
@@ -2527,6 +2679,10 @@ comptime if target::os() == "macos" {
 
     const DUMP = 17;
 
+    // `madvise`: no transparent huge pages. With THP set to `always`, the
+    // first touch of a stack or a table takes a whole 2 MiB page.
+    const NO_HUGE = 15;
+
     const OPEN_CREATE = 64;
 
     const OPEN_TRUNCATE = 512;
@@ -2539,10 +2695,6 @@ comptime if target::os() == "macos" {
 
     const CLOCK_MONO = 1;
 
-    const SC_PAGE = 30;
-
-    const SC_CPUS = 84;
-
     const NET_V6 = 10;
 
     const NET_LEVEL = 1;
@@ -2554,11 +2706,7 @@ comptime if target::os() == "macos" {
     // `MSG_NOSIGNAL`: a peer that is gone is an error, not `SIGPIPE`.
     const NET_SEND = 16384;
 
-    const NET_SYSTEM = -11;
-
     const NET_UNDER_WAY = 115;
-
-    const NET_INFO_ADDR = 24;
 
     #[no_alloc]
     fn addr_family(int a) -> int {
@@ -2574,25 +2722,6 @@ comptime if target::os() == "macos" {
     #[no_alloc]
     fn net_quiet(int fd) -> int {
         return 0;
-    }
-
-    #[no_alloc]
-    fn path_stat(int path, bool follow, int st) -> int {
-        if follow {
-            return statx(-100, path, 0, 2047, st);
-        }
-        return statx(-100, path, 256, 2047, st);
-    }
-
-    // The empty path past the record: the descriptor itself.
-    #[no_alloc]
-    fn fd_stat(int fd, int st) -> int {
-        return statx(fd, wrapping_add(st, 256), 4096, 2047, st);
-    }
-
-    #[no_alloc]
-    fn stat_dev(int st) -> int {
-        return load64(wrapping_add(st, 136));
     }
 
     #[no_alloc]
@@ -2659,6 +2788,15 @@ comptime if target::os() != "windows" {
     #[no_alloc]
     fn stack_ready(int s, int n) {}
 
+    // Memory a program touches only a little of: a stack, a sparse table.
+    // It takes no huge pages, which would make each first touch 2 MiB.
+    #[no_alloc]
+    fn map_small(int at, int n) {
+        if NO_HUGE != 0 && at != 0 {
+            let _ = madvise(at, n, NO_HUGE);
+        }
+    }
+
     // A stack of `n` bytes with its guard at the low end, or 0.
     #[no_alloc]
     fn stack_new(int n) -> int {
@@ -2667,6 +2805,7 @@ comptime if target::os() != "windows" {
             let _ = munmap(at, n);
             return 0;
         }
+        map_small(at, n);
         return at;
     }
 
@@ -3648,12 +3787,141 @@ fn string(int ctx, int idx) -> int {
     return load64(wrapping_add(table, wrapping_mul(idx, 8)));
 }
 
+// Standard output and error. An Android app's go to `/dev/null`, so there
+// what the program writes to them goes to logcat instead, a line per entry
+// under the tag `coil` (standard error at `ERROR`, output at `INFO`):
+// where the descriptor is `/dev/null` or closed, or `COIL_LOGCAT` is `1`.
+// `COIL_LOGCAT=0` keeps the descriptor.
+comptime if target::os() == "android" {
+    extern "c" {
+        fn __android_log_write(int prio, int tag, int text) -> int;
+    }
+
+    // On the global block: the lock, then per descriptor (1, 2) whether it
+    // goes to logcat (0 not known yet, 1 no, 2 yes), the line so far (a
+    // C heap buffer) and its length, then the tag.
+    const G_LOG_LOCK = 880;
+
+    const G_LOG_MODE = 888;
+
+    const G_LOG_BUF = 904;
+
+    const G_LOG_LEN = 920;
+
+    const G_LOG_TAG = 936;
+
+    // The longest entry; a longer line goes as several.
+    const LOG_LINE = 1000;
+
+    #[no_alloc]
+    fn to_logcat(int fd) -> bool {
+        let at = wrapping_add(
+            coil_rt_global(),
+            wrapping_add(G_LOG_MODE, wrapping_mul(wrapping_sub(fd, 1), 8)),
+        );
+        let mode = load64(at);
+        if mode != 0 {
+            return mode == 2;
+        }
+        mode = 1;
+        let name = malloc(16);
+        let v = 0;
+        if name != 0 {
+            // `COIL_LOGCAT`.
+            store64(name, 5138409672038502211);
+            store64(wrapping_add(name, 8), 5521731);
+            v = getenv(name);
+            if v != 0 && load8(v) == 49 {
+                mode = 2;
+            }
+            free(name);
+        }
+        let st = calloc(1, STAT_BYTES);
+        if v == 0 && st != 0 {
+            if c_int(fd_stat(fd, st)) != 0 {
+                mode = 2;
+            } else if load32(wrapping_add(st, STAT_MODE)) & 61440 == 8192 &&
+                      load64(wrapping_add(st, STAT_RDEV)) == 259 {
+                // A character device, 1:3.
+                mode = 2;
+            }
+        }
+        if st != 0 {
+            free(st);
+        }
+        store64(at, mode);
+        return mode == 2;
+    }
+
+    #[no_alloc]
+    fn log_line(int fd, int buf, int len) {
+        store8(wrapping_add(buf, len), 0);
+        let prio = 4;
+        if fd == 2 {
+            prio = 6;
+        }
+        let _ = __android_log_write(prio, wrapping_add(coil_rt_global(), G_LOG_TAG), buf);
+    }
+
+    #[no_alloc]
+    fn std_write(int fd, int p, int n) -> int {
+        if (fd != 1 && fd != 2) || !to_logcat(fd) {
+            return write(fd, p, n);
+        }
+        let g = coil_rt_global();
+        let lock = wrapping_add(g, G_LOG_LOCK);
+        while cas64(lock, 0, 1) != 0 {
+            let _ = sched_yield();
+        }
+        // `coil`.
+        store64(wrapping_add(g, G_LOG_TAG), 1818849123);
+        let slot = wrapping_mul(wrapping_sub(fd, 1), 8);
+        let buf_at = wrapping_add(g, wrapping_add(G_LOG_BUF, slot));
+        let len_at = wrapping_add(g, wrapping_add(G_LOG_LEN, slot));
+        let buf = load64(buf_at);
+        if buf == 0 {
+            buf = malloc(wrapping_add(LOG_LINE, 1));
+            if buf == 0 {
+                let _ = cas64(lock, 1, 0);
+                return write(fd, p, n);
+            }
+            store64(buf_at, buf);
+        }
+        let len = load64(len_at);
+        let i = 0;
+        while i < n {
+            let b = load8(wrapping_add(p, i));
+            if b == 10 {
+                log_line(fd, buf, len);
+                len = 0;
+            } else {
+                if len == LOG_LINE {
+                    log_line(fd, buf, len);
+                    len = 0;
+                }
+                store8(wrapping_add(buf, len), b);
+                len = wrapping_add(len, 1);
+            }
+            i = wrapping_add(i, 1);
+        }
+        store64(len_at, len);
+        let _ = cas64(lock, 1, 0);
+        return n;
+    }
+} else {
+    #[inline(always)]
+    #[no_alloc]
+    fn std_write(int fd, int p, int n) -> int {
+        return write(fd, p, n);
+    }
+}
+
 // `write`, again after a signal and, a moment later, where a descriptor
 // that does not block is full (`stream` makes the standard ones so).
 #[no_alloc]
 fn write_some(int fd, int p, int n) -> int {
     while true {
-        let w = write(fd, p, n);
+        let w = std_write(fd, p, n);
         if w >= 0 {
             return w;
         }
@@ -3987,7 +4255,7 @@ fn magic(int d) -> int {
 #[no_alloc]
 fn out_of_memory() {
     let m = load64(wrapping_add(coil_rt_messages(), wrapping_mul(MSG_OUT_OF_MEMORY, 8)));
-    let _ = write(2, m, c_len(m));
+    let _ = std_write(2, m, c_len(m));
     abort();
 }
 
@@ -4029,6 +4297,7 @@ fn init(int ctx, int argc, int argv) -> int {
         next = lo;
         if lo != 0 {
             side = map_new(span >> 13);
+            map_small(side, span >> 13);
         }
         if side == 0 {
             if lo != 0 {
@@ -8691,7 +8960,7 @@ fn host_write(int ctx, int how, int s, int buf, int offset) -> int {
     if socket_kind != 0 {
         r = send(fd, load64(words), r, NET_SEND);
     } else if captured(ctx, fd, load64(words), r) == 0 {
-        r = write(fd, load64(words), r);
+        r = std_write(fd, load64(words), r);
     }
     free(words);
     store64(view, 0);
@@ -20737,7 +21006,7 @@ fn sig_handler(int sig) -> int {
     }
     let h = -1;
     if c_int(sigaction(sig, 0, old)) == 0 {
-        h = load64(old);
+        h = load64(wrapping_add(old, SA_HANDLER));
     }
     free(old);
     return h;
@@ -20750,7 +21019,7 @@ fn sig_set(int sig, int handler, int flags) -> int {
     if act == 0 {
         out_of_memory();
     }
-    store64(act, handler);
+    store64(wrapping_add(act, SA_HANDLER), handler);
     store32(wrapping_add(act, SA_FLAGS), flags);
     let r = c_int(sigaction(sig, act, 0));
     free(act);
@@ -20767,8 +21036,8 @@ comptime if target::os() != "windows" {
         let act = wrapping_add(coil_rt_global(), G_SCRATCH);
         memset(act, 0, SA_BYTES);
         let _ = sigaction(sig, act, 0);
-        store64(wrapping_add(act, 8), 1 << wrapping_sub(sig, 1));
-        let _ = pthread_sigmask(SIGNAL_UNBLOCK, wrapping_add(act, 8), 0);
+        store64(wrapping_add(act, SA_MASK), 1 << wrapping_sub(sig, 1));
+        let _ = pthread_sigmask(SIGNAL_UNBLOCK, wrapping_add(act, SA_MASK), 0);
         let _ = pthread_kill(pthread_self(), sig);
         return 0;
     }
@@ -21727,7 +21996,7 @@ comptime if target::os() != "windows" {
             i = wrapping_add(i, 1);
         }
         if e == 0 && cwd != 0 {
-            e = c_int(posix_spawn_file_actions_addchdir_np(actions, cwd));
+            e = spawn_chdir(actions, cwd);
         }
         // The child takes no signal mask of ours, and `SIGPIPE`'s default.
         let how = 12;

@@ -1,0 +1,9 @@
+// Writes a line to standard output, then panics. On Android, where both go
+// to `/dev/null`, the line and the panic's report land in logcat under the
+// tag `coil` (scripts/android/emulator_check.sh).
+use io::sync::println;
+
+fn main() {
+    let _ = println("before the panic");
+    panic "boom from coil";
+}

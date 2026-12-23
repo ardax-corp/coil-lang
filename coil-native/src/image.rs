@@ -51,6 +51,9 @@ pub(crate) struct Func {
     pub(crate) frame: Option<cranelift_codegen::isa::unwind::systemv::UnwindInfo>,
     /// Where its labelled values are, for DWARF's variables.
     pub(crate) labels: crate::dwarf::LabelRanges,
+    /// Its `(body, part, spills, reloads)`, when counted
+    /// ([`crate::jit_counting_spills`]); never in an image.
+    pub(crate) spills: Option<(usize, &'static str, u32, u32)>,
 }
 
 impl Func {
@@ -58,7 +61,7 @@ impl Func {
     pub(crate) fn of(id: FuncId, ctx: &cranelift_codegen::Context) -> Option<Self> {
         let code = ctx.compiled_code()?;
         let relocs = code.buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, id)).collect();
-        Some(Self { id, align: u64::from(code.buffer.min_alignment), bytes: code.code_buffer().to_vec(), relocs, lines: Vec::new(), frame: None, labels: Vec::new() })
+        Some(Self { id, align: u64::from(code.buffer.min_alignment), bytes: code.code_buffer().to_vec(), relocs, lines: Vec::new(), frame: None, labels: Vec::new(), spills: None })
     }
 }
 
@@ -278,5 +281,5 @@ pub fn load(image: &[u8]) -> Result<NativeProgram, String> {
         sites.push(NativeSite { body_id, loc: common::DebugLoc { file, start_byte, end_byte, scope } });
     }
     let compiled = (0..r.len()?).map(|_| r.text()).collect::<Result<Vec<_>, _>>()?;
-    Ok(NativeProgram { entries, compiled, refused: Vec::new(), sites, image: None, keep: crate::Code::keep(module) })
+    Ok(NativeProgram { entries, compiled, refused: Vec::new(), sites, image: None, spills: Vec::new(), keep: crate::Code::keep(module) })
 }

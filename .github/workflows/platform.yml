@@ -267,6 +267,16 @@ jobs:
             --runtime $r/libcoil.a --load $r/libcoil_load.a --embed $r/coil-embed --out dist
           sh scripts/check_target_kit.sh "${{ inputs.triple }}" $r/coil lld-bin/lld
 
+      # Android's kits, packed on one Linux host: stub C libraries (no
+      # runtime: the program's object holds the one written in Coil, and no
+      # runner). The emulator check is in cross.yml.
+      - name: Pack the Android link kits
+        if: inputs.triple == 'x86_64-unknown-linux-gnu'
+        run: |
+          for t in aarch64-linux-android x86_64-linux-android; do
+            python3 scripts/build_target_kit.py --triple "$t" --coil target/release/coil --lld lld-bin/lld --out dist
+          done
+
       - name: Pack and check the link kit (Windows)
         if: env.KIT == 'true' && runner.os == 'Windows'
         shell: msys2 {0}

@@ -79,6 +79,9 @@ pub struct NativeProgram {
     pub sites: Vec<NativeSite>,
     /// The code as bytes for [`load_image`], when [`jit_keeping_image`] asked.
     pub image: Option<Vec<u8>>,
+    /// Each compiled function's spills and reloads, when
+    /// [`jit_counting_spills`] asked (empty otherwise).
+    pub spills: Vec<SpillCount>,
     /// What `entries` point into. It goes with the last handle: hold one for
     /// as long as anything can run them (`NativeCode::with_keep`), or forget
     /// it to keep the code for the rest of the process.
@@ -143,7 +146,94 @@ pub fn jit(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>) -> Result<
             None => Err("the code did not fit a code image".to_string()),
         };
     }
-    jit_with(bodies, body_ids, &[], false, None).map(|(p, _)| p)
+    jit_with(bodies, body_ids, &[], false, None, false).map(|(p, _)| p)
+}
+
+/// [`jit`], counting each compiled function's spills and reloads into
+/// [`NativeProgram::spills`] (`// @spills` test headers,
+/// `COIL_NATIVE_SPILLS`). Compiling takes longer: Cranelift prints each
+/// function to find them. On a target [`spills_counted`] rejects, nothing is
+/// counted.
+pub fn jit_counting_spills(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>) -> Result<NativeProgram, String> {
+    jit_with(bodies, body_ids, &[], false, None, spills_counted()).map(|(p, _)| p)
+}
+
+/// Whether [`jit_counting_spills`] counts on this host: x86-64 with the
+/// System V convention, whose register file and caller-saved set the
+/// budgets in `// @spills` headers are written for (Windows saves other
+/// registers across calls, so its counts differ).
+pub fn spills_counted() -> bool {
+    cfg!(all(target_arch = "x86_64", not(windows)))
+}
+
+/// The register allocator's spills (stores of a register to a spill slot)
+/// and reloads (loads back) in one compiled function: values that did not
+/// fit the registers where they were live. Counted statically, once per
+/// instruction, not per execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpillCount {
+    /// The body it is part of.
+    pub name: String,
+    /// Which part: `""` (the body), `" pad"` (its cleanup pad) or
+    /// `" entry"` (its runtime entry).
+    pub part: &'static str,
+    pub spills: u32,
+    pub reloads: u32,
+}
+
+impl SpillCount {
+    /// Spills and reloads together, what a `// @spills` budget bounds.
+    pub fn moves(&self) -> u32 {
+        self.spills + self.reloads
+    }
+}
+
+/// Count the spills and reloads in Cranelift's x86-64 disassembly of one
+/// function (`Context::set_disasm`). Spill slots lie above the function's
+/// own stack slots (`stackslots_size` bytes from the slot area's base), and
+/// the disassembly prints both as `<offset:1>+N(%rsp)` (`N` from the area's
+/// base: hex, decimal, or empty for 0): an access with `N` at or past
+/// `stackslots_size` is the register allocator's. AT&T operand order puts
+/// the destination last, so a slot after the last comma is a store (spill),
+/// before it a load (reload). An address taken (`lea`) is neither.
+fn count_spill_moves(disasm: &str, stackslots_size: u32) -> (u32, u32) {
+    const SLOT: &str = "<offset:1>+";
+    let (mut spills, mut reloads) = (0, 0);
+    for line in disasm.lines() {
+        let Some(at) = line.find(SLOT) else { continue };
+        if line.trim_start().starts_with("lea") {
+            continue;
+        }
+        let rest = &line[at + SLOT.len()..];
+        let Some(end) = rest.find("(%rsp)") else { continue };
+        let text = &rest[..end];
+        let offset = match text.strip_prefix("0x") {
+            _ if text.is_empty() => Ok(0),
+            Some(hex) => u64::from_str_radix(hex, 16),
+            None => text.parse::<u64>(),
+        };
+        let Ok(offset) = offset else { continue };
+        if offset < u64::from(stackslots_size) {
+            continue;
+        }
+        match line.rfind(',') {
+            Some(comma) if comma < at => spills += 1,
+            _ => reloads += 1,
+        }
+    }
+    (spills, reloads)
+}
+
+/// The bytes Cranelift gives `func`'s own stack slots, below its spill
+/// slots (`machinst::abi::FrameLayout::stackslots_size`): each slot aligned
+/// to its own alignment and at least a word, the total rounded to a word.
+fn stackslots_size(func: &cranelift_codegen::ir::Function) -> u32 {
+    let mut end = 0u32;
+    for (_, slot) in func.sized_stack_slots.iter() {
+        let align = (1u32 << slot.align_shift).max(8);
+        end = end.div_ceil(align) * align + slot.size;
+    }
+    end.div_ceil(8) * 8
 }
 
 /// Bodies `COIL_NATIVE_REFUSE` (comma-separated names) leaves out, so a
@@ -165,7 +255,7 @@ fn forced_refusals(bodies: &[NativeBody]) -> HashMap<usize, String> {
 /// [`jit`], with [`NativeProgram::image`] for [`load_image`] when every body
 /// compiled and the code fits an image.
 pub fn jit_keeping_image(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>) -> Result<NativeProgram, String> {
-    jit_with(bodies, body_ids, &[], true, None).map(|(p, _)| p)
+    jit_with(bodies, body_ids, &[], true, None, false).map(|(p, _)| p)
 }
 
 /// The strategy's runtime entries for an engine that interprets `bodies`
@@ -186,7 +276,7 @@ pub fn strategy_entries(bodies: &[NativeBody]) -> Vec<NativeEntry> {
     if let Some((_, entry)) = entries.iter().find(|(k, _)| *k == key) {
         return entry.clone();
     }
-    let entry = jit_with(&hooks, &StdHashMap::new(), &[], false, None).ok().map(|(program, _)| {
+    let entry = jit_with(&hooks, &StdHashMap::new(), &[], false, None, false).ok().map(|(program, _)| {
         let entry = program.entries.into_iter().filter(|e| machine::native::STRATEGY_PCS.contains(&e.pc)).collect::<Vec<_>>();
         // Its code runs for the rest of the process.
         std::mem::forget(program.keep);
@@ -204,13 +294,14 @@ fn jit_with(
     exports: &[common::ExportedFn],
     keep_image: bool,
     debug: Option<&common::ProgramDebug>,
+    count_spills: bool,
 ) -> Result<(NativeProgram, Vec<(String, usize)>), String> {
     // A body `plan` admits may still fail to lower; its callers already
     // name it, so leave it out and build the module again. Each attempt
     // reports every body that failed, so the attempts are few (#3180).
     let mut excluded = forced_refusals(bodies);
     loop {
-        match jit_once(bodies, body_ids, &excluded, exports, keep_image, debug)? {
+        match jit_once(bodies, body_ids, &excluded, exports, keep_image, debug, count_spills)? {
             Attempt::Done(program, entries) => return Ok((program, entries)),
             Attempt::Without(failed) => excluded.extend(failed),
         }
@@ -228,7 +319,7 @@ pub fn jit_loaded(section: &[u8], memory: common::MemoryStrategy, exports: &[com
         return Err("the archive carries no native MIR, rebuild it".to_string());
     }
     let (bodies, pcs) = compiler::native_mir::archive::decode_executable(section, memory)?;
-    let (program, entries) = jit_with(&bodies, &pcs, exports, false, Some(debug))?;
+    let (program, entries) = jit_with(&bodies, &pcs, exports, false, Some(debug), false)?;
     if let Some((name, why)) = program.refused.first() {
         return Err(format!("`{name}` cannot compile to native code: {why}"));
     }
@@ -1757,10 +1848,12 @@ fn implied_features(builder: &mut cranelift_codegen::isa::Builder) -> Result<(),
 /// on, not the Atom-class Celerons and Pentiums before 2021;
 /// `--target-cpu x86-64-v2` or `x86-64` reaches those) on x86-64;
 /// Armv8.0 on aarch64, plus on macOS what every Apple silicon CPU has
-/// (LSE atomics, FP16, dot product).
+/// (LSE atomics, FP16, dot product). Android's x86-64 ABI is x86-64-v2
+/// (SSE4.2, POPCNT): no AVX.
 fn baseline_cpu(triple: &target_lexicon::Triple) -> &'static [&'static str] {
-    use target_lexicon::{Architecture, OperatingSystem};
+    use target_lexicon::{Architecture, Environment, OperatingSystem};
     match (triple.architecture, triple.operating_system) {
+        (Architecture::X86_64, OperatingSystem::Linux) if triple.environment == Environment::Android => &["x86-64-v2"],
         (Architecture::X86_64, _) => &["x86-64-v3"],
         (Architecture::Aarch64(_), OperatingSystem::Darwin(_) | OperatingSystem::MacOSX(_)) => &["has_lse", "has_fp16", "has_dotprod"],
         _ => &[],
@@ -1847,8 +1940,10 @@ fn jit_once(
     exports: &[common::ExportedFn],
     keep_image: bool,
     debug: Option<&common::ProgramDebug>,
+    count_spills: bool,
 ) -> Result<Attempt, String> {
     let mut plan = plan_without(bodies, excluded, body_ids);
+    plan.count_spills = count_spills;
     // The extended call record is private to this JIT and runtime.
     // Never bake it into an image, object file or embedded export.
     plan.wait_records = !keep_image && exports.is_empty() && debug.is_none();
@@ -1859,7 +1954,7 @@ fn jit_once(
     // With no body to compile, the strategy's entries still compile when
     // the program carries its hooks ([`strategy_entries`]).
     if plan.compile.is_empty() && !bodies.iter().any(|b| compiler::macros::is_memory_hook(&b.name)) {
-        let program = NativeProgram { entries: Vec::new(), compiled: Vec::new(), refused, sites: Vec::new(), image: None, keep: Arc::new(()) };
+        let program = NativeProgram { entries: Vec::new(), compiled: Vec::new(), refused, sites: Vec::new(), image: None, spills: Vec::new(), keep: Arc::new(()) };
         return Ok(Attempt::Done(program, Vec::new()));
     }
 
@@ -1925,7 +2020,8 @@ fn jit_once(
         }
         None => None,
     };
-    Ok(Attempt::Done(NativeProgram { entries, compiled, refused, sites, image, keep: Code::keep_with(module, registration) }, export_entries))
+    let spills = ids.spills.take().into_iter().map(|(i, part, spills, reloads)| SpillCount { name: bodies[i].name.clone(), part, spills, reloads }).collect();
+    Ok(Attempt::Done(NativeProgram { entries, compiled, refused, sites, image, spills, keep: Code::keep_with(module, registration) }, export_entries))
 }
 
 /// [`NativeEntry::twin`] of body `i`: one past its two-word twin's entry
@@ -1970,6 +2066,8 @@ struct Plan {
     /// state (`NativeCtx::rt`), not the Rust heap's.
     coil_rt: bool,
     wait_records: bool,
+    /// Count each function's spills and reloads ([`jit_counting_spills`]).
+    count_spills: bool,
     active_records: bool,
     /// Indices into `bodies` that compile.
     compile: Vec<usize>,
@@ -2109,6 +2207,11 @@ fn define_all<M: Module>(
     // Lowering declares what it calls in the module, so it runs in order;
     // each function compiles on its own as soon as it is lowered.
     let ((), done) = compile_while(isa, compile_threads(plan.compile.len() * 2), |submit| {
+        let count_spills = plan.count_spills;
+        let submit = &mut |mut job: Job| {
+            job.count_spills = count_spills;
+            submit(job);
+        };
         for &i in &plan.compile {
             let body = &bodies[i];
             ctx.func.signature = impl_signature(&*module, &body.mir, plan.tail_conv.contains(&i));
@@ -2118,7 +2221,11 @@ fn define_all<M: Module>(
                 ctx.func.collect_debug_info();
             }
             let lowered = {
+                // Only this body's own pad: every body declaring every pad is
+                // quadratic in the program (#3572).
+                let pad = ids.pad.get(&i).map(|&id| module.declare_func_in_func(id, &mut ctx.func));
                 let mut lower = Lower::new(module, &mut ctx.func, &mut fbc, &ids, plan, &mut sites, &body.mir);
+                lower.pad_ref = pad;
                 lower.labels = labels;
                 lower.body_id = common::site_body_id(body_ids, &body.name);
                 lower.body_index = Some(i);
@@ -2204,6 +2311,9 @@ fn define_all<M: Module>(
     let rc_last = coil_rt && (calls(ids.rc_last) || calls(ids.rc_tree));
     let quiet = !coil_rt || calls(ids.quiet_index) || calls(ids.quiet_store_index);
     for mut func in funcs {
+        if let Some(count) = func.spills.take() {
+            ids.spills.borrow_mut().push(count);
+        }
         if !func.lines.is_empty() || func.frame.is_some() {
             let id = func.id;
             let len = func.bytes.len() as u32;
@@ -2340,13 +2450,15 @@ struct Job {
     locs: Vec<common::DebugLoc>,
     /// Its values carry debug labels ([`value_labels`]).
     labels: bool,
+    /// Count its spills and reloads ([`Plan::count_spills`]).
+    count_spills: bool,
 }
 
 impl Job {
     /// The function `ctx` holds, leaving it empty.
     fn take(id: FuncId, owner: usize, part: &'static str, ctx: &mut cranelift_codegen::Context) -> Self {
         let func = std::mem::replace(&mut ctx.func, cranelift_codegen::ir::Function::new());
-        Self { id, func, owner, part, locs: Vec::new(), labels: false }
+        Self { id, func, owner, part, locs: Vec::new(), labels: false, count_spills: false }
     }
 
     fn with_locs(mut self, locs: Vec<common::DebugLoc>) -> Self {
@@ -2820,6 +2932,7 @@ type Done = Result<image::Func, (usize, String)>;
 fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_codegen::Context, scratch: &mut ParamScratch, job: Job) -> Done {
     ctx.clear();
     ctx.func = job.func;
+    ctx.set_disasm(job.count_spills);
     let mut plane = cranelift_codegen::control::ControlPlane::default();
     fold_constant_branches(&mut ctx.func);
     remove_trivial_params(&mut ctx.func, scratch);
@@ -2830,6 +2943,12 @@ fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_
         return Err((job.owner, format!("cranelift{}: {:?}", job.part, e.inner)));
     }
     let mut func = image::Func::of(job.id, ctx).ok_or((job.owner, "cranelift: no code".to_string()))?;
+    if job.count_spills
+        && let Some(disasm) = ctx.compiled_code().and_then(|c| c.vcode.as_deref())
+    {
+        let (spills, reloads) = count_spill_moves(disasm, stackslots_size(&ctx.func));
+        func.spills = Some((job.owner, job.part, spills, reloads));
+    }
     if !job.locs.is_empty()
         && let Some(code) = ctx.compiled_code()
     {
@@ -3102,7 +3221,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { embed: false, byte_hooks: false, coil_rt: false, wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc }
+    Plan { embed: false, byte_hooks: false, coil_rt: false, wait_records: false, count_spills: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -4864,6 +4983,9 @@ struct Ids {
     /// Each compiled function's code size, source lines and unwind info,
     /// for DWARF ([`dwarf::write`]).
     lines: std::cell::RefCell<Vec<FuncDebug>>,
+    /// Each compiled function's `(body, part, spills, reloads)`, when
+    /// [`Plan::count_spills`] asks.
+    spills: std::cell::RefCell<Vec<(usize, &'static str, u32, u32)>>,
 }
 
 /// What a debugger needs of a compiled function.
@@ -5908,6 +6030,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         .collect(),
         quiet: Default::default(),
         lines: Default::default(),
+        spills: Default::default(),
     })
 }
 
@@ -7093,7 +7216,8 @@ struct Lower<'a> {
     claim: FuncRef,
     /// This body's cleanup pad.
     pad_fn: Option<FuncRef>,
-    pad_refs: HashMap<usize, FuncRef>,
+    /// The pad's declaration, for a body that has one.
+    pad_ref: Option<FuncRef>,
     /// Panic sites of every body so far; this body's ops name theirs by
     /// index ([`Self::site`]).
     sites: &'a mut Vec<NativeSite>,
@@ -7340,7 +7464,6 @@ impl<'a> Lower<'a> {
         });
         let defer = module.declare_func_in_func(ids.defer, func);
         let claim = module.declare_func_in_func(ids.claim, func);
-        let pad_refs = ids.pad.iter().map(|(&i, &id)| (i, module.declare_func_in_func(id, func))).collect();
         // A view's four words, or a wide lane element's sixteen and its
         // shape's three.
         let view_slot = func.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
@@ -7469,7 +7592,7 @@ impl<'a> Lower<'a> {
             defer,
             claim,
             pad_fn: None,
-            pad_refs,
+            pad_ref: None,
             sites,
             body_id: None,
             cur_loc: None,
@@ -10054,7 +10177,7 @@ impl<'a> Lower<'a> {
                     self.active_mask = exact_counted_homes(f);
                 }
             }
-            self.pad_fn = self.body_index.and_then(|i| self.pad_refs.get(&i).copied());
+            self.pad_fn = self.pad_ref;
         }
         // MIR block ids are dense and follow layout order.
         self.blocks = f.blocks.iter().map(|_| self.b.create_block()).collect();
@@ -17178,6 +17301,58 @@ mod tests {
         assert_eq!(constant("RT_TASK_MAIN"), COIL_RT_TASK_MAIN as usize);
     }
 
+    /// Values live across a call that clobbers the caller-saved registers
+    /// spill, and the count finds them, but not a load or store of the
+    /// function's own stack slot. Guards the disassembly format
+    /// `count_spill_moves` reads across Cranelift upgrades.
+    #[test]
+    #[cfg(all(target_arch = "x86_64", not(windows)))]
+    fn spill_count_finds_values_live_across_a_call() {
+        use cranelift_codegen::ir::{AbiParam, InstBuilder, StackSlotData, StackSlotKind, types::I64};
+        let isa = jit_isa().unwrap();
+        let mut ctx = cranelift_codegen::Context::new();
+        ctx.func.signature.params = vec![AbiParam::new(I64), AbiParam::new(I64)];
+        ctx.func.signature.returns = vec![AbiParam::new(I64)];
+        let mut fbc = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+        let mut sig = cranelift_codegen::ir::Signature::new(isa.default_call_conv());
+        sig.params.push(AbiParam::new(I64));
+        sig.returns.push(AbiParam::new(I64));
+        let callee = b.import_signature(sig);
+        let slot = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
+        let blk = b.create_block();
+        b.append_block_params_for_function_params(blk);
+        b.switch_to_block(blk);
+        let (a, f) = (b.block_params(blk)[0], b.block_params(blk)[1]);
+        b.ins().stack_store(I64, a, slot, 8);
+        // Each call's result stays live across the calls after it.
+        let live: Vec<_> = (0..16)
+            .map(|k| {
+                let x = b.ins().iadd_imm_s(a, k);
+                let call = b.ins().call_indirect(callee, f, &[x]);
+                b.inst_results(call)[0]
+            })
+            .collect();
+        let mut sum = b.ins().stack_load(I64, I64, slot, 8);
+        for v in live {
+            sum = b.ins().iadd(sum, v);
+        }
+        b.ins().return_(&[sum]);
+        b.seal_all_blocks();
+        b.finalize(isa.frontend_config());
+        ctx.set_disasm(true);
+        ctx.compile(&*isa, &mut Default::default()).unwrap();
+        let disasm = ctx.compiled_code().unwrap().vcode.clone().unwrap();
+        let (spills, reloads) = count_spill_moves(&disasm, stackslots_size(&ctx.func));
+        assert_eq!(stackslots_size(&ctx.func), 16);
+        // 16 results over 5 callee-saved registers (rbp is the frame pointer).
+        assert!(spills >= 8 && reloads >= 8, "{spills} spills, {reloads} reloads in\n{disasm}");
+        // An access to the function's own slot (below 16) is not counted.
+        let lines = "  movq %rax, <offset:1>+8(%rsp)\n  movq %rax, <offset:1>+0x10(%rsp)\n  movq <offset:1>+0x18(%rsp), %rcx\n  leaq <offset:1>+0x20(%rsp), %rax\n  movq <offset:1>+(%rsp), %rdx\n";
+        assert_eq!(count_spill_moves(lines, 16), (1, 1));
+        assert_eq!(count_spill_moves(lines, 0), (2, 2));
+    }
+
     /// [`COIL_RT_UNITS`] and [`COIL_RT_UNITS_LEN`] name the table
     /// `coil_rt::unit_enum` fills.
     #[test]
@@ -17822,7 +17997,7 @@ mod tests {
         let mut n = 0;
         loop {
             n += 1;
-            match jit_once(bodies, pcs, &excluded, &[], false, None).expect("jit") {
+            match jit_once(bodies, pcs, &excluded, &[], false, None, false).expect("jit") {
                 Attempt::Done(p, _) => {
                     assert_eq!(p.refused.len(), 4, "refused: {:?}", p.refused);
                     return n;
