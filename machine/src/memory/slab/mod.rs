@@ -1147,14 +1147,11 @@ impl Slab {
         if let Some((i, _)) = self.take_released(key) {
             i
         } else {
-            // The page provider guarantees 4096-byte alignment. Let
-            // add_chunk obtain the mapping unless stronger alignment
-            // requires computing the offset from its actual base here.
-            let ptr = if align <= 4096 {
-                std::ptr::null_mut()
-            } else {
-                reuse::chunk(self.hooks().stock)
-            };
+            // Take the chunk here, not in add_chunk: the table's page
+            // provider hands out its kept record segments by length, and
+            // one segment is as long as a chunk. Its stale records would
+            // read as live headers in the slot walk.
+            let ptr = reuse::chunk(self.hooks().stock);
             let first_off = align_up(ptr as usize, align) - ptr as usize;
             self.chunks.push(Chunk::new(ptr, PageMeta::new(slot_size as u32, align as u32, first_off as u32)));
             self.chunks.len() - 1
