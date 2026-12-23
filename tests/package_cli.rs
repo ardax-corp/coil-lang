@@ -3041,3 +3041,84 @@ fn aot_package_rechecks_a_child_claim_and_closes_an_abandoned_generator_once() {
     assert_eq!(output.stdout, b"1234/2\n");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The runtime's big stacks and its heap's side table opt out of
+/// transparent huge pages: with THP set to `always`, the first touch of
+/// each took a whole 2 MiB page, and a fib took 6 MB (13 MB with
+/// auto-par workers) where C's takes 1.5. Checked on the mapping's
+/// `VmFlags` (`nh`), which hold whatever the system's THP setting is.
+#[cfg(target_os = "linux")]
+#[test]
+fn aot_package_stacks_take_no_huge_pages() {
+    use std::io::{BufRead, BufReader};
+    let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let rt = build_matching_coil_rt(Path::new(&bin));
+    let dir = std::env::temp_dir().join(format!("coil_aot_no_huge_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = r#"use io::sync::println;
+use clock::sleep_ms;
+use string::format;
+
+fn depth(int n) -> int {
+    if n == 0 {
+        return 0;
+    }
+    return depth(n - 1) + 1;
+}
+
+fn main() {
+    let _ = println(format("ready %i", depth(1000)));
+    let i = 0;
+    while i < 3000 {
+        sleep_ms(10);
+        i = i + 1;
+    }
+}
+"#;
+    let entry = dir.join("idle.coil");
+    std::fs::write(&entry, src).unwrap();
+    for runtime in ["coil", "rust"] {
+        let exe = dir.join(format!("idle_{runtime}"));
+        let mut cmd = Command::new(&bin);
+        cmd.arg("package");
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        cmd.arg(&entry).arg("-o").arg(&exe).args(["--runtime", runtime, "--auto-par", "off"]).env("COIL_RT_LIB", &rt);
+        let package = cmd.output().expect("spawn coil package");
+        assert!(package.status.success(), "package ({runtime}): {}", String::from_utf8_lossy(&package.stderr));
+        let mut child = Command::new(&exe).stdout(Stdio::piped()).spawn().expect("run the package");
+        let mut first = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut first).unwrap();
+        let smaps = std::fs::read_to_string(format!("/proc/{}/smaps", child.id()));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(first.trim(), "ready 1000", "{runtime}: the program did not start");
+        let smaps = smaps.expect("read smaps");
+        // Anonymous writable mappings of 4 MiB to 1 GiB: stacks and the side
+        // table. The heap's reservation is larger and keeps huge pages.
+        let mut big = Vec::new();
+        let mut current: Option<(String, bool)> = None;
+        for line in smaps.lines() {
+            let mut words = line.split_whitespace();
+            let first = words.next().unwrap_or("");
+            if let Some((lo, hi)) = first.split_once('-')
+                && let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+            {
+                let perms = words.next().unwrap_or("");
+                let named = words.nth(3).is_some();
+                let len = hi - lo;
+                current = (perms == "rw-p" && !named && (4 << 20..=1 << 30).contains(&len)).then(|| (line.to_string(), false));
+            } else if let Some(flags) = line.strip_prefix("VmFlags:")
+                && let Some((head, _)) = current.take()
+            {
+                big.push((head, flags.split_whitespace().any(|f| f == "nh")));
+            }
+        }
+        assert!(!big.is_empty(), "{runtime}: no stack-sized mapping found:\n{smaps}");
+        let huge: Vec<_> = big.iter().filter(|(_, nh)| !nh).map(|(head, _)| head.as_str()).collect();
+        assert!(huge.is_empty(), "{runtime}: mappings that may take huge pages: {huge:#?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

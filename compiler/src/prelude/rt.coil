@@ -364,6 +364,9 @@ comptime if target::os() == "macos" {
 
     const DUMP = 0;
 
+    // No transparent huge pages to opt out of.
+    const NO_HUGE = 0;
+
     // `open`'s, and `fcntl`'s that a descriptor does not block.
     const OPEN_CREATE = 512;
 
@@ -903,6 +906,10 @@ comptime if target::os() == "macos" {
     fn map_new(int n) -> int {
         return VirtualAlloc(0, n, 12288, 4);
     }
+
+    // Windows commits no large pages unasked.
+    #[no_alloc]
+    fn map_small(int at, int n) {}
 
     #[no_alloc]
     fn munmap(int at, int n) -> int {
@@ -2527,6 +2534,10 @@ comptime if target::os() == "macos" {
 
     const DUMP = 17;
 
+    // `madvise`: no transparent huge pages. With THP set to `always`, the
+    // first touch of a stack or a table takes a whole 2 MiB page.
+    const NO_HUGE = 15;
+
     const OPEN_CREATE = 64;
 
     const OPEN_TRUNCATE = 512;
@@ -2659,6 +2670,15 @@ comptime if target::os() != "windows" {
     #[no_alloc]
     fn stack_ready(int s, int n) {}
 
+    // Memory a program touches only a little of: a stack, a sparse table.
+    // It takes no huge pages, which would make each first touch 2 MiB.
+    #[no_alloc]
+    fn map_small(int at, int n) {
+        if NO_HUGE != 0 && at != 0 {
+            let _ = madvise(at, n, NO_HUGE);
+        }
+    }
+
     // A stack of `n` bytes with its guard at the low end, or 0.
     #[no_alloc]
     fn stack_new(int n) -> int {
@@ -2667,6 +2687,7 @@ comptime if target::os() != "windows" {
             let _ = munmap(at, n);
             return 0;
         }
+        map_small(at, n);
         return at;
     }
 
@@ -4022,6 +4043,7 @@ fn init(int ctx, int argc, int argv) -> int {
         next = lo;
         if lo != 0 {
             side = map_new(span >> 13);
+            map_small(side, span >> 13);
         }
         if side == 0 {
             if lo != 0 {
