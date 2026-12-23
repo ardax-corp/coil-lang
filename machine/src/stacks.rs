@@ -46,11 +46,13 @@ pub(crate) struct DeepStack {
 }
 
 /// Run `f` on the thread's deep stack, or where it is when that stack is in
-/// use (a nested call), the call is on a fiber, or no stack could be
-/// reserved.
+/// use (a nested call), the call is on a fiber, no stack could be reserved,
+/// or the run has no fibers (`COIL_NO_FIBERS`): that stands in for wasm, which
+/// has no such stack either. An address-space limit also relies on it: this
+/// stack takes most of one when it fits, and what comes after it fails.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn on_deep_stack<R>(cache: &mut DeepStack, code: &std::sync::Arc<crate::native::NativeCode>, f: impl FnOnce() -> R) -> R {
-    if FIBER_STACK_LIMIT.get() != 0 {
+    if FIBER_STACK_LIMIT.get() != 0 || crate::native::parks() {
         return f();
     }
     let stack = cache.cached.take().or_else(|| {
