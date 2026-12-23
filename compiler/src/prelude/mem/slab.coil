@@ -466,7 +466,10 @@ fn release_push(int list, int rec) -> int {
     while head != 0 {
         if load64(wrapping_add(head, LAYOUT_CHUNK_SLOT_SIZE)) == key {
             store64(wrapping_add(rec, LAYOUT_CHUNK_LINK), head);
-            store64(wrapping_add(rec, LAYOUT_CHUNK_CLASS_LINK), load64(wrapping_add(head, LAYOUT_CHUNK_CLASS_LINK)));
+            store64(
+                wrapping_add(rec, LAYOUT_CHUNK_CLASS_LINK),
+                load64(wrapping_add(head, LAYOUT_CHUNK_CLASS_LINK)),
+            );
             store64(at, rec);
             return 0;
         }
