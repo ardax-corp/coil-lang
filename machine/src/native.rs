@@ -130,6 +130,10 @@ pub struct NativeCtx {
     /// The process's hash seed (`crate::hash_seed::seed`), which inline
     /// `hash_combine` mixes with.
     pub hash_seed: u64,
+    /// The state of the runtime written in Coil
+    /// (docs/internals/coil-runtime-aot.md): its heap region, size classes
+    /// and tables. Null under this runtime.
+    pub rt: *mut u8,
 }
 
 /// Slots of [`NativeCtx::fn_cache`].
@@ -753,6 +757,7 @@ impl NativeCtx {
             fast_len: 0,
             fn_cache: [[0; 2]; FN_CACHE_SLOTS],
             hash_seed: crate::hash_seed::seed(),
+            rt: std::ptr::null_mut(),
         }
     }
 
@@ -1241,20 +1246,26 @@ pub(crate) struct NativePanic {
     pub(crate) pads: Vec<NativePad>,
 }
 
+/// The runtime's message for trap `code`, when it has one of its own (not
+/// a [`TRAP_MESSAGE`] or [`TRAP_EXPLICIT`] panic's text).
+pub fn trap_message(code: u64) -> Option<&'static str> {
+    match code {
+        TRAP_MESSAGE | TRAP_EXPLICIT => None,
+        TRAP_OVERFLOW => Some(common::int_arith::IntTrap::Overflow.message()),
+        TRAP_DIV_ZERO => Some(common::int_arith::IntTrap::DivByZero.message()),
+        TRAP_NEGATIVE_EXPONENT => Some(common::int_arith::IntTrap::NegativeExponent.message()),
+        TRAP_SHIFT => Some(common::int_arith::IntTrap::ShiftOutOfRange.message()),
+        TRAP_OUT_OF_BOUNDS => Some("index out of bounds"),
+        TRAP_STACK => Some(crate::stacks::STACK_OVERFLOW),
+        _ => Some("native code reached an operation it does not model"),
+    }
+}
+
 impl NativePanic {
 
     /// The runtime's message for the same trap.
     pub(crate) fn message(&self) -> &str {
-        match self.code {
-            TRAP_MESSAGE | TRAP_EXPLICIT => &self.message,
-            TRAP_OVERFLOW => common::int_arith::IntTrap::Overflow.message(),
-            TRAP_DIV_ZERO => common::int_arith::IntTrap::DivByZero.message(),
-            TRAP_NEGATIVE_EXPONENT => common::int_arith::IntTrap::NegativeExponent.message(),
-            TRAP_SHIFT => common::int_arith::IntTrap::ShiftOutOfRange.message(),
-            TRAP_OUT_OF_BOUNDS => "index out of bounds",
-            TRAP_STACK => crate::stacks::STACK_OVERFLOW,
-            _ => "native code reached an operation it does not model",
-        }
+        trap_message(self.code).unwrap_or(&self.message)
     }
 }
 

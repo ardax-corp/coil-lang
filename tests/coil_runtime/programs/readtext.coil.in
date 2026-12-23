@@ -1,0 +1,20 @@
+// @run ["in", "out"] {"files": {"in": "text π 🍎\n"}}
+// @run ["in", "out"] {"files": {"in": ""}}
+// @run ["d", "out"] {"files": {"d/": ""}}
+// @run ["in", "out"]
+use io::file::{read_text, write_text};
+use env::{args, exit};
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    match read_text(a[1]) {
+        Result::Ok(b) => match write_text(a[2], b) {
+            Result::Ok(_) => exit(0),
+            Result::Err(_) => exit(22),
+        },
+        Result::Err(_) => exit(23),
+    }
+}

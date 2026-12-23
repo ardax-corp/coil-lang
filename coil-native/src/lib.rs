@@ -17,6 +17,7 @@ mod image;
 mod packed;
 mod stub;
 pub use stub::install as install_call_stubs;
+pub mod runtime_surface;
 pub mod section;
 
 pub use image::load as load_image;
@@ -281,6 +282,10 @@ pub struct AotObject {
     pub bytes: Vec<u8>,
     pub compiled: Vec<String>,
     pub refused: Vec<(String, String)>,
+    /// On the runtime written in Coil: each host native the object calls
+    /// through the runtime's dispatcher (`coil_native_host`), and a body
+    /// that calls it.
+    pub host_calls: Vec<(u16, String)>,
 }
 
 /// Compile every eligible body of `bodies` to an object file (`coil
@@ -305,8 +310,18 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             && common::supports_linked_lifetime(&isa.triple().to_string());
         plan.wait_records = plan.active_records;
         let compile_isa = isa.clone();
-        let builder = cranelift_object::ObjectBuilder::new(isa, "coil_aot", default_libcall_names()).map_err(|e| e.to_string())?;
+        let mut builder = cranelift_object::ObjectBuilder::new(isa, "coil_aot", default_libcall_names()).map_err(|e| e.to_string())?;
+        // The runtime written in Coil: the link keeps only what is reached.
+        // What the Rust runtime reads (its tables, the archive) goes too.
+        builder.per_function_section(entry.coil_runtime).per_data_object_section(entry.coil_runtime);
         let mut module = cranelift_object::ObjectModule::new(builder);
+        // A library on the runtime written in Coil: its host has the `main`.
+        plan.embed = entry.coil_runtime && !entry.main;
+        plan.byte_hooks = entry.coil_runtime && entry.byte_hooks;
+        if entry.coil_runtime && !entry.exports.is_empty() {
+            // The runtime defines it as a body ([`define_runtime`]).
+            declare_export_call(&mut module)?;
+        }
         let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*compile_isa, None, &debug_locals(entry.debug.as_ref()))? {
             Ok(done) => done,
             Err(failed) => {
@@ -367,6 +382,8 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         data.define(package.to_vec().into_boxed_slice());
         // Its archive is read in place, which rkyv's alignment asks of it.
         data.set_align(16);
+        // Tools read it in the executable (`coil natives dump`).
+        data.set_used(entry.coil_runtime);
         let id = module.declare_data("coil_aot_package", Linkage::Export, false, false).map_err(e)?;
         module.define_data(id, &data).map_err(e)?;
         let mut words = |name: &str, data: Vec<u8>| -> Result<(), String> {
@@ -393,14 +410,84 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         words("coil_aot_refused_count", (refused.len() as u64).to_le_bytes().to_vec())?;
         words("coil_aot_layout", machine::native::layout_fingerprint().to_le_bytes().to_vec())?;
         static_symbol_table(&mut module, statics)?;
-        host_group_table(&mut module, bodies)?;
+        // The Rust runtime's table of the host natives to register.
+        if !entry.coil_runtime {
+            host_group_table(&mut module, bodies)?;
+        }
+        if entry.coil_runtime && !all_linked && uses_ffi(bodies) {
+            let bound: HashSet<&str> = statics.iter().map(|(_, sym)| sym.as_str()).collect();
+            let missing: std::collections::BTreeSet<&str> = extern_symbols(bodies, &plan).into_iter().filter(|s| !bound.contains(s)).collect();
+            return Err(format!(
+                "--runtime coil calls only C functions linked into the executable, and the program loads others when it starts ({}): link their library with `--ffi-native` or `--link-static`",
+                missing.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
         // An executable has no code generator to make the runtime's call
         // stubs: every extern call must be one native code makes itself.
         if let Some(why) = runtime_extern_call(bodies, ids.runtime_ffi.get()) {
             return Err(format!("{why} goes through the runtime, which has no C call stubs in an AOT executable"));
         }
-        ffi_link_table(&mut module, bodies, all_linked)?;
-        define_entry_points(&mut module, entry, body_ids)?;
+        if !entry.coil_runtime {
+            ffi_link_table(&mut module, bodies, all_linked)?;
+        }
+        let entry_of = |name: &str| bodies.iter().position(|b| b.name == name).and_then(|i| ids.entry.get(&i).copied());
+        let start = entry_of(START_NAME);
+        let report = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[0]).copied();
+        let init = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[1]).copied();
+        let finish = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[2]).copied();
+        let task_main = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[3]).copied();
+        let shutdown = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[4]).copied();
+        // Only a program with a type that can close a reference cycle
+        // carries the cycle collector.
+        let cyclic = may_cycle(bodies);
+        let cycles = match plan.born_traced {
+            true => ids.rt_ids.borrow().get(common::RUNTIME_BODIES[6]).copied(),
+            false => ids.rt_ids.borrow().get(common::RUNTIME_BODIES[5]).copied().filter(|_| cyclic),
+        };
+        let born = if plan.born_traced { 2 } else { i64::from(plan.born_count != 0) };
+        // Only a program that calls a thread native carries the threads.
+        let threaded = plan.rt_host_calls.borrow().keys().any(|&id| {
+            common::host_native_ids().any(|(name, n)| n == usize::from(id) && matches!(common::runtime_host_entry(name), Some(common::RUNTIME_THREAD_ENTRY | common::RUNTIME_SIGNAL_ENTRY)))
+        });
+        // C may run a callback on a thread of its own.
+        let threaded = threaded || ids.cb.is_some() || plan.embed;
+        let threads = common::RUNTIME_THREAD_BODIES.map(|body| ids.rt_ids.borrow().get(body).copied().filter(|_| threaded));
+        let texts = match (&entry.report_debug, report) {
+            (Some(debug), Some(_)) if entry.coil_runtime => Some(report_table(&mut module, &sites, debug)?),
+            _ => None,
+        };
+        let messages = match entry.coil_runtime {
+            true => Some(runtime_texts(&mut module)?),
+            false => None,
+        };
+        let blocking = match plan.rt_host_calls.borrow().contains_key(&common::REALTIME_ENTER_ID) {
+            true => Some(blocking_names(&mut module)?),
+            false => None,
+        };
+        let strings = match entry.coil_runtime {
+            true => Some((string_objects(&mut module, &entry.strings)?, entry.strings.len())),
+            false => None,
+        };
+        // The constant pool, whose snapshots `startup_restore` rebuilds.
+        let constants = match entry.coil_runtime && !entry.constants.is_empty() {
+            true => {
+                let mut d = cranelift_module::DataDescription::new();
+                d.define(entry.constants.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>().into_boxed_slice());
+                d.set_align(8);
+                let id = module.declare_data("coil_rt_constants", Linkage::Local, false, false).map_err(|e| e.to_string())?;
+                module.define_data(id, &d).map_err(|e| e.to_string())?;
+                Some((id, entry.constants.len()))
+            }
+            false => None,
+        };
+        let ffi = match entry.coil_runtime {
+            true => coil_ffi_tables(&mut module, entry, statics, bodies, &plan, &ids)?,
+            false => CoilFfi::default(),
+        };
+        if plan.embed {
+            define_embed_api(&mut module, &ids)?;
+        }
+        define_entry_points(&mut module, entry, body_ids, start, CoilMain { classes: &entry.class_kinds, ffi, statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), embed: plan.embed.then(|| ids.rt_ids.borrow().get(common::RUNTIME_EMBED_NEW).copied()).flatten(), init, task_main, shutdown, cycles, born, threads, texts, messages, blocking, strings, constants, entries: (table_id, count) })?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
         pad_text(&mut product.object);
@@ -416,7 +503,8 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             dwarf::write(&mut product.object, &funcs, debug, cie)?;
         }
         let bytes = product.emit().map_err(|e| e.to_string())?;
-        return Ok(AotObject { bytes, compiled, refused });
+        let host_calls = plan.rt_host_calls.take().into_iter().collect();
+        return Ok(AotObject { bytes, compiled, refused, host_calls });
     }
 }
 
@@ -479,15 +567,74 @@ pub struct AotEntryPoints {
     /// The target triple the object is for (`--target`), such as
     /// `aarch64-apple-darwin`; `None`: the host's.
     pub target: Option<String>,
+    /// The executable links the runtime written in Coil (`--runtime coil`,
+    /// docs/internals/coil-runtime-aot.md): `main` sets up the context
+    /// itself and calls the program's start, and no runtime table is
+    /// written.
+    pub coil_runtime: bool,
+    /// The strategy has byte hooks of its own: they give the runtime
+    /// written in Coil its blocks.
+    pub byte_hooks: bool,
+    /// The strategy's settings, which the runtime written in Coil keeps in
+    /// its state.
+    pub memory_options: common::MemoryOptions,
+    /// The program's debug tables, which the runtime written in Coil reads
+    /// its panic report from (rendered when the object is written).
+    pub report_debug: Option<common::ProgramDebug>,
+    /// The program's string table, which an executable on the runtime
+    /// written in Coil carries as objects.
+    pub strings: Vec<String>,
+    /// The program's constant pool (the snapshots its startup restores),
+    /// which an executable on the runtime written in Coil carries as data.
+    pub constants: Vec<u64>,
+    /// The program's `extern struct`s, by id, which an executable on the
+    /// runtime written in Coil carries as data.
+    pub structs: Vec<common::CStructLayout>,
+    /// The word kinds of its classes' fields, which an executable on the
+    /// runtime written in Coil carries as the tables the release hooks read
+    /// ([`class_tables`]).
+    pub class_kinds: Vec<common::ClassWordKinds>,
+}
+
+/// The heap the strategy hooks read, for the runtime written in Coil: zero
+/// but for its tables of plain and wide classes (`HEAP_CLASS_PLAIN`,
+/// `HEAP_CLASS_WIDE`), by which a release frees an instance in place. The
+/// runtime clears a class's entries when the program registers its `drop`.
+fn coil_heap<M: Module>(module: &mut M, classes: &[common::ClassWordKinds]) -> Result<cranelift_module::DataId, String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let mut heap = cranelift_module::DataDescription::new();
+    let mut bytes = vec![0; std::mem::size_of::<machine::Heap>()];
+    let (plain, wide) = machine::class_plans(classes);
+    if !plain.is_empty() {
+        let [at, wide_at, len] = machine::HEAP_CLASS_TABLES.map(|o| o as usize);
+        bytes[len..][..8].copy_from_slice(&(plain.len() as u64).to_le_bytes());
+        let mut table = cranelift_module::DataDescription::new();
+        table.define(plain.iter().chain(&wide).flat_map(|w| w.to_le_bytes()).collect());
+        table.set_align(8);
+        let id = module.declare_data("coil_rt_classes", Linkage::Local, true, false).map_err(e)?;
+        module.define_data(id, &table).map_err(e)?;
+        let gv = module.declare_data_in_data(id, &mut heap);
+        heap.write_data_addr(at as u32, gv, 0);
+        heap.write_data_addr(wide_at as u32, gv, 4 * plain.len() as i64);
+    }
+    heap.define(bytes.into_boxed_slice());
+    heap.set_align(16);
+    let id = module.declare_data("coil_rt_heap", Linkage::Local, true, false).map_err(e)?;
+    module.define_data(id, &heap).map_err(e)?;
+    Ok(id)
 }
 
 /// Define `entry`'s `main` and exports in `module`.
-fn define_entry_points<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &StdHashMap<String, u32>) -> Result<(), String> {
+/// `start` is the entry of the program's native start ([`start_body`]), for
+/// [`AotEntryPoints::coil_runtime`].
+fn define_entry_points<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &StdHashMap<String, u32>, start: Option<FuncId>, coil: CoilMain) -> Result<(), String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
-    if entry.main {
+    if entry.coil_runtime && (entry.main || coil.embed.is_some()) {
+        define_coil_main(module, start.ok_or("the program has no native start")?, coil)?;
+    } else if entry.main {
         // int main(int argc, char **argv) { return coil_rt_main(argc, argv); }
         let mut sig = module.make_signature();
         sig.params.extend([AbiParam::new(types::I32), AbiParam::new(types::I64)]);
@@ -516,6 +663,700 @@ fn define_entry_points<M: Module>(module: &mut M, entry: &AotEntryPoints, body_i
     export_name_table(module, &defined)
 }
 
+/// How many trace sites the runtime written in Coil keeps for a panic.
+const COIL_RT_TRACE_SITES: u32 = 256;
+
+/// Stack the runtime written in Coil leaves native code below `main`'s
+/// frame before it traps, when it could reserve no deep stack (a main
+/// thread's stack is 8 MiB on Linux and macOS).
+const COIL_RT_STACK: i64 = 7 << 20;
+
+/// What `main` on the runtime written in Coil needs besides the start.
+struct CoilMain<'a> {
+    /// [`AotEntryPoints::class_kinds`].
+    classes: &'a [common::ClassWordKinds],
+    /// The program's count of static slots.
+    statics: usize,
+    /// The strategy's settings.
+    options: common::MemoryOptions,
+    /// `coil_rt::finish`, the panic report and the cleanup pads.
+    report: Option<FuncId>,
+    /// In a library for a host: `coil_rt::em_new`, which
+    /// `coil_runtime_new` calls in place of the start.
+    embed: Option<FuncId>,
+    /// `coil_rt::init`, the heap's setup.
+    init: Option<FuncId>,
+    /// `coil_rt::task_main`, where a task's stack starts: its address goes
+    /// to the runtime's state (`RT_TASK_MAIN`).
+    task_main: Option<FuncId>,
+    /// In a program with a `#[realtime]` function: the host natives one
+    /// should not call ([`blocking_names`]).
+    blocking: Option<cranelift_module::DataId>,
+    /// `coil_rt::shutdown`, the `drop`s owed at the program's end.
+    shutdown: Option<FuncId>,
+    /// `coil_rt::cycles`, in a program whose types can close a cycle, or
+    /// `coil_rt::trace` in one that traces.
+    cycles: Option<FuncId>,
+    /// How the objects native code makes are born (`RT_BORN`): 0 counted, 1
+    /// immortal ([`Plan::born_count`]), 2 also traced ([`Plan::born_traced`]).
+    born: i64,
+    /// `coil_rt::thread_main`, `thread_free` and `thread_exit`, in a
+    /// program that calls a thread native: the state keeps the first two
+    /// (`RT_THREAD_MAIN`, `RT_THREAD_FREE`), and `main` ends with the last.
+    threads: [Option<FuncId>; 3],
+    /// The program's table of entries (`coil_aot_entries`) and its length.
+    entries: (cranelift_module::DataId, usize),
+    /// Its table of texts (`coil_rt::report`'s doc).
+    texts: Option<cranelift_module::DataId>,
+    /// The table of the runtime's own texts ([`runtime_texts`]).
+    messages: Option<cranelift_module::DataId>,
+    /// The table of the program's string objects ([`string_objects`]) and
+    /// its length.
+    strings: Option<(cranelift_module::DataId, usize)>,
+    /// The program's constant pool and its length in words
+    /// (`RT_CONSTANTS` in `compiler/src/prelude/rt.coil`).
+    constants: Option<(cranelift_module::DataId, usize)>,
+    /// What its calls of C functions read.
+    ffi: CoilFfi,
+}
+
+/// The tables the runtime written in Coil's calls of C functions read, each
+/// only in a program that needs it.
+#[derive(Default)]
+struct CoilFfi {
+    /// The addresses of the C struct layouts, by id (`RT_STRUCTS` in
+    /// `compiler/src/prelude/rt.coil`).
+    structs: Option<cranelift_module::DataId>,
+    /// The linked functions and their count (`RT_LINKED`).
+    linked: Option<(cranelift_module::DataId, usize)>,
+    /// The C function pointers of functions passed as values, and their
+    /// count (`RT_THUNKS`).
+    thunks: Option<(cranelift_module::DataId, usize)>,
+}
+
+/// The C functions `bodies` call.
+fn extern_symbols<'b>(bodies: &'b [NativeBody], plan: &Plan) -> HashSet<&'b str> {
+    plan.compile
+        .iter()
+        .flat_map(|&i| bodies[i].mir.blocks.iter().flat_map(|b| &b.insts))
+        .filter_map(|i| match i {
+            MirInst::ExternCall { sig, .. } => Some(sig.symbol.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The program's [`CoilFfi`].
+fn coil_ffi_tables<M: Module>(module: &mut M, entry: &AotEntryPoints, statics: &[(String, String)], bodies: &[NativeBody], plan: &Plan, ids: &Ids) -> Result<CoilFfi, String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    // An `extern fn` may take or return a C struct.
+    if entry.exports.is_empty() && !uses_ffi(bodies) && !plan.compile.iter().any(|&i| bodies[i].mir.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::ExternCall { .. }))) {
+        return Ok(CoilFfi::default());
+    }
+    let words = |module: &mut M, words: &[u64]| -> Result<cranelift_module::DataId, String> {
+        let mut d = cranelift_module::DataDescription::new();
+        d.define(words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>().into_boxed_slice());
+        d.set_align(8);
+        let id = module.declare_anonymous_data(false, false).map_err(e)?;
+        module.define_data(id, &d).map_err(e)?;
+        Ok(id)
+    };
+    let mut out = CoilFfi::default();
+    if !entry.structs.is_empty() {
+        let mut table = cranelift_module::DataDescription::new();
+        table.define(vec![0u8; 8 * entry.structs.len()].into_boxed_slice());
+        table.set_align(8);
+        for (i, s) in entry.structs.iter().enumerate() {
+            // A record keeps its fields by name.
+            let mut names: Vec<&str> = s.fields.iter().map(|(n, _)| n.as_str()).collect();
+            names.sort_unstable();
+            let mut row = vec![u64::from(s.size), s.fields.len() as u64];
+            for ((name, enc), &off) in s.fields.iter().zip(&s.offsets) {
+                let (tag, aux) = common::decode_tag_operand(*enc);
+                let slot = names.binary_search(&name.as_str()).expect("a field of the struct");
+                row.extend([u64::from(tag), u64::from(aux), u64::from(off), slot as u64]);
+            }
+            let id = words(module, &row)?;
+            let gv = module.declare_data_in_data(id, &mut table);
+            table.write_data_addr((8 * i) as u32, gv, 0);
+        }
+        let id = module.declare_data("coil_rt_structs", Linkage::Local, false, false).map_err(e)?;
+        module.define_data(id, &table).map_err(e)?;
+        out.structs = Some(id);
+    }
+    // The functions the program's startup looks up, not the runtime's own.
+    let named: HashSet<&str> = entry.strings.iter().map(String::as_str).collect();
+    let linked: Vec<&(String, String)> = statics.iter().filter(|(_, sym)| named.contains(sym.as_str()) && !rt_builtin(sym)).collect();
+    if uses_ffi(bodies) && !linked.is_empty() {
+        let mut table = cranelift_module::DataDescription::new();
+        table.define(vec![0u8; 24 * linked.len()].into_boxed_slice());
+        table.set_align(8);
+        for (i, (lib, sym)) in linked.iter().enumerate() {
+            for (k, text) in [lib, sym].into_iter().enumerate() {
+                let mut d = cranelift_module::DataDescription::new();
+                d.define(text.bytes().chain([0]).collect::<Vec<u8>>().into_boxed_slice());
+                let id = module.declare_anonymous_data(false, false).map_err(e)?;
+                module.define_data(id, &d).map_err(e)?;
+                let gv = module.declare_data_in_data(id, &mut table);
+                table.write_data_addr((24 * i + 8 * k) as u32, gv, 0);
+            }
+            let id = match module.get_name(sym) {
+                Some(cranelift_module::FuncOrDataId::Func(id)) => id,
+                _ => {
+                    let sig = module.make_signature();
+                    module.declare_function(sym, Linkage::Import, &sig).map_err(e)?
+                }
+            };
+            let f = module.declare_func_in_data(id, &mut table);
+            table.write_function_addr((24 * i + 16) as u32, f);
+        }
+        let id = module.declare_data("coil_rt_linked", Linkage::Local, false, false).map_err(e)?;
+        module.define_data(id, &table).map_err(e)?;
+        out.linked = Some((id, linked.len()));
+    }
+    if let Some(cb) = &ids.cb
+        && !cb.values.is_empty()
+    {
+        let mut table = cranelift_module::DataDescription::new();
+        table.define(cb.values.iter().flat_map(|&(pc, aux)| [u64::from(pc), u64::from(aux), 0]).flat_map(u64::to_le_bytes).collect::<Vec<u8>>().into_boxed_slice());
+        table.set_align(8);
+        for (i, key) in cb.values.iter().enumerate() {
+            let f = module.declare_func_in_data(cb.thunks[key], &mut table);
+            table.write_function_addr((24 * i + 16) as u32, f);
+        }
+        let id = module.declare_data("coil_rt_thunks", Linkage::Local, false, false).map_err(e)?;
+        module.define_data(id, &table).map_err(e)?;
+        out.thunks = Some((id, cb.values.len()));
+    }
+    Ok(out)
+}
+
+/// The program's `strings` as objects in the object's data
+/// ([`machine::static_string_image`]), and the table of their addresses,
+/// which the context names as its string cache.
+fn string_objects<M: Module>(module: &mut M, strings: &[String]) -> Result<cranelift_module::DataId, String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let mut table = cranelift_module::DataDescription::new();
+    table.define(vec![0u8; 8 * strings.len().max(1)].into_boxed_slice());
+    table.set_align(8);
+    for (i, text) in strings.iter().enumerate() {
+        let (image, at) = machine::static_string_image(text);
+        let mut d = cranelift_module::DataDescription::new();
+        d.define(image.into_boxed_slice());
+        d.set_align(16);
+        if let Some(at) = at {
+            let mut t = cranelift_module::DataDescription::new();
+            t.define(text.as_bytes().to_vec().into_boxed_slice());
+            let tid = module.declare_anonymous_data(false, false).map_err(e)?;
+            module.define_data(tid, &t).map_err(e)?;
+            let gv = module.declare_data_in_data(tid, &mut d);
+            d.write_data_addr(at as u32, gv, 0);
+        }
+        // Writable: the object's hash is computed in place.
+        let id = module.declare_anonymous_data(true, false).map_err(e)?;
+        module.define_data(id, &d).map_err(e)?;
+        let gv = module.declare_data_in_data(id, &mut table);
+        table.write_data_addr((8 * i) as u32, gv, 0);
+    }
+    let id = module.declare_data("coil_rt_strings", Linkage::Local, false, false).map_err(e)?;
+    module.define_data(id, &table).map_err(e)?;
+    Ok(id)
+}
+
+/// The table of [`common::RUNTIME_TEXTS`] as C strings (`RT_TEXTS` in
+/// `compiler/src/prelude/rt.coil`).
+fn runtime_texts<M: Module>(module: &mut M) -> Result<cranelift_module::DataId, String> {
+    text_table(module, "coil_rt_texts", common::RUNTIME_TEXTS.iter().map(|(_, text)| Some(*text)))
+}
+
+/// The host natives a `#[realtime]` call should not make, by id: each one's
+/// name, or no text (`RT_BLOCKING` in `compiler/src/prelude/rt.coil`).
+fn blocking_names<M: Module>(module: &mut M) -> Result<cranelift_module::DataId, String> {
+    text_table(module, "coil_rt_blocking", (0..common::HOST_NATIVES.len()).map(machine::realtime::blocking_native))
+}
+
+/// The table `name` of the addresses of `texts` as C strings (0: none).
+fn text_table<'t, M: Module>(module: &mut M, name: &str, texts: impl Iterator<Item = Option<&'t str>>) -> Result<cranelift_module::DataId, String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let texts: Vec<Option<&str>> = texts.collect();
+    let mut table = cranelift_module::DataDescription::new();
+    table.define(vec![0u8; 8 * texts.len()].into_boxed_slice());
+    table.set_align(8);
+    for (i, text) in texts.into_iter().enumerate() {
+        let Some(text) = text else { continue };
+        let mut d = cranelift_module::DataDescription::new();
+        d.define(text.bytes().chain([0]).collect::<Vec<u8>>().into_boxed_slice());
+        let id = module.declare_anonymous_data(false, false).map_err(e)?;
+        module.define_data(id, &d).map_err(e)?;
+        let gv = module.declare_data_in_data(id, &mut table);
+        table.write_data_addr((8 * i) as u32, gv, 0);
+    }
+    let id = module.declare_data(name, Linkage::Local, false, false).map_err(e)?;
+    module.define_data(id, &table).map_err(e)?;
+    Ok(id)
+}
+
+/// The panic report's table of texts (`coil_rt::report`'s doc): the fixed
+/// pieces, the trap messages, and each of `sites`' location, frame
+/// lines and kind ([`machine::SiteReport`]) as `debug` renders them.
+fn report_table<M: Module>(module: &mut M, sites: &[machine::native::NativeSite], debug: &common::ProgramDebug) -> Result<cranelift_module::DataId, String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let mut texts: HashMap<Vec<u8>, cranelift_module::DataId> = HashMap::default();
+    let mut text = |module: &mut M, bytes: Vec<u8>| -> Result<cranelift_module::DataId, String> {
+        if let Some(&id) = texts.get(&bytes) {
+            return Ok(id);
+        }
+        let mut d = cranelift_module::DataDescription::new();
+        let mut z = bytes.clone();
+        z.push(0);
+        d.define(z.into_boxed_slice());
+        let id = module.declare_anonymous_data(false, false).map_err(e)?;
+        module.define_data(id, &d).map_err(e)?;
+        texts.insert(bytes, id);
+        Ok(id)
+    };
+    // `None`: a zero word.
+    let mut words: Vec<Result<u64, cranelift_module::DataId>> = Vec::new();
+    for piece in ["panic: ", " at ", "\n", "  ... repeated ", " more times", "COIL_BACKTRACE"] {
+        words.push(Err(text(module, piece.as_bytes().to_vec())?));
+    }
+    let digits: Vec<u8> = (b'0'..=b'9').flat_map(|d| [d, 0]).collect();
+    // Each digit is NUL-terminated already; the table's own NUL ends the last.
+    words.push(Err(text(module, digits[..19].to_vec())?));
+    words.push(Ok(machine::native::TRAP_EXPLICIT));
+    let traps = machine::native::TRAP_BUDGET + 1;
+    words.push(Ok(traps));
+    for code in 0..traps {
+        words.push(match machine::native::trap_message(code) {
+            Some(m) => Err(text(module, m.as_bytes().to_vec())?),
+            None => Ok(0),
+        });
+    }
+    words.push(Ok(sites.len() as u64));
+    let rendered: Vec<_> = sites.iter().map(|&s| machine::native_site_report(debug, s)).collect();
+    for r in &rendered {
+        words.push(match &r.loc {
+            Some(l) => Err(text(module, l.as_bytes().to_vec())?),
+            None => Ok(0),
+        });
+    }
+    for r in &rendered {
+        words.push(match r.lines.is_empty() {
+            true => Ok(0),
+            false => Err(text(module, r.lines.iter().flat_map(|l| l.bytes().chain(*b"\n")).collect())?),
+        });
+    }
+    // `SITE_COLD`, `SITE_WORKER`, `SITE_FORK`.
+    for r in &rendered {
+        words.push(Ok(u64::from(r.cold) | u64::from(r.worker) << 1 | u64::from(r.fork) << 2));
+    }
+    let mut table = cranelift_module::DataDescription::new();
+    let mut bytes = vec![0u8; 8 * words.len()];
+    for (i, w) in words.iter().enumerate() {
+        if let Ok(v) = w {
+            bytes[8 * i..8 * i + 8].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    table.define(bytes.into_boxed_slice());
+    table.set_align(8);
+    for (i, w) in words.iter().enumerate() {
+        if let Err(id) = w {
+            let gv = module.declare_data_in_data(*id, &mut table);
+            table.write_data_addr((8 * i) as u32, gv, 0);
+        }
+    }
+    let id = module.declare_data("coil_rt_report_texts", Linkage::Local, false, false).map_err(e)?;
+    module.define_data(id, &table).map_err(e)?;
+    Ok(id)
+}
+
+/// `main` of an executable on the runtime written in Coil: its context,
+/// trace buffer and statics are zeroed data of the object; it fills the
+/// context and calls the program's start (`start`, an entry). When a panic
+/// unwound out of it, it clears the bail, calls the panic report and
+/// returns `1`; else `0`.
+///
+/// A library for a host ([`CoilMain::embed`]) has `coil_runtime_new`
+/// instead: that context is what each runtime's own is copied from, so it
+/// fills it, the same every time, and passes it to `coil_rt::em_new` with
+/// the start and the size of the block the strategy hooks read.
+fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) -> Result<(), String> {
+    let statics = coil.statics;
+    use machine::native::NativeCtx;
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let zeroed = |module: &mut M, name: &str, bytes: Vec<u8>| -> Result<cranelift_module::DataId, String> {
+        let mut d = cranelift_module::DataDescription::new();
+        d.define(bytes.into_boxed_slice());
+        d.set_align(16);
+        let id = module.declare_data(name, Linkage::Local, true, false).map_err(e)?;
+        module.define_data(id, &d).map_err(e)?;
+        Ok(id)
+    };
+    let ctx_data = zeroed(module, "coil_rt_ctx", vec![0; std::mem::size_of::<NativeCtx>()])?;
+    // The trace: its count of sites, its capacity, then the sites.
+    let mut trace = vec![0u8; 8 + 4 * COIL_RT_TRACE_SITES as usize];
+    trace[4..8].copy_from_slice(&COIL_RT_TRACE_SITES.to_le_bytes());
+    let trace_data = zeroed(module, "coil_rt_trace", trace)?;
+    let statics_data = zeroed(module, "coil_rt_statics", vec![0; 8 * statics.max(1)])?;
+    // The runtime's state (`compiler/src/prelude/rt.coil`, `RT_*`) with
+    // the slot size of each size class, the heap the strategy hooks read,
+    // its count block and the nursery cursors.
+    let mut rt = vec![0u8; COIL_RT_CLASSES + 4 * COIL_RT_MAX_CLASSES + COIL_RT_TAIL];
+    for (i, size) in coil_rt_class_slots().into_iter().enumerate() {
+        rt[COIL_RT_CLASSES + 4 * i..][..4].copy_from_slice(&size.to_le_bytes());
+    }
+    let o = coil.options;
+    for (i, v) in [o.capacity, o.gc_threshold, o.growth_factor, o.max_depth].into_iter().enumerate() {
+        // Past what an address space holds, it is no limit.
+        rt[COIL_RT_OPTIONS + 8 * i..][..8].copy_from_slice(&v.min(1 << 62).to_le_bytes());
+    }
+    rt[COIL_RT_BORN..][..8].copy_from_slice(&coil.born.to_le_bytes());
+    let rt_data = zeroed(module, "coil_rt_state", rt)?;
+    let heap_data = coil_heap(module, coil.classes)?;
+    let counts_data = zeroed(module, "coil_rt_counts", vec![0; std::mem::size_of::<machine::HeapCounts>()])?;
+    let bumps_data = zeroed(module, "coil_rt_bumps", vec![0; COIL_RT_MAX_CLASSES * std::mem::size_of::<machine::Bump>()])?;
+    let fcfg = module.isa().frontend_config();
+    let mut fbc = FunctionBuilderContext::new();
+    let mut ctx = module.make_context();
+    let mut sig = module.make_signature();
+    let name = match coil.embed {
+        Some(_) => {
+            sig.returns.push(AbiParam::new(types::I64));
+            "coil_runtime_new"
+        }
+        None => {
+            sig.params.extend([AbiParam::new(types::I32), AbiParam::new(types::I64)]);
+            sig.returns.push(AbiParam::new(types::I32));
+            "main"
+        }
+    };
+    let main = module.declare_function(name, Linkage::Export, &sig).map_err(e)?;
+    ctx.func.signature = sig;
+    let callee = module.declare_func_in_func(start, &mut ctx.func);
+    let embed = coil.embed.map(|f| module.declare_func_in_func(f, &mut ctx.func));
+    let report = coil.report.map(|r| module.declare_func_in_func(r, &mut ctx.func));
+    let strings = coil.strings.map(|(d, n)| (module.declare_data_in_func(d, &mut ctx.func), n));
+    let texts = coil.texts.map(|d| module.declare_data_in_func(d, &mut ctx.func));
+    let messages = coil.messages.map(|d| module.declare_data_in_func(d, &mut ctx.func));
+    let blocking = coil.blocking.map(|d| module.declare_data_in_func(d, &mut ctx.func));
+    let cg = module.declare_data_in_func(ctx_data, &mut ctx.func);
+    let tg = module.declare_data_in_func(trace_data, &mut ctx.func);
+    let sg = module.declare_data_in_func(statics_data, &mut ctx.func);
+    // Defined with the runtime's bodies (`define_fibers`).
+    let fibers = matches!(module.isa().triple().architecture, target_lexicon::Architecture::X86_64 | target_lexicon::Architecture::Aarch64(_));
+    let fiber_start = match coil.init.filter(|_| fibers) {
+        Some(_) => {
+            let mut sig = module.make_signature();
+            sig.params.extend((0..5).map(|_| AbiParam::new(types::I64)));
+            let id = module.declare_function("coil_rt_fiber_start", Linkage::Local, &sig).map_err(e)?;
+            Some(module.declare_func_in_func(id, &mut ctx.func))
+        }
+        None => None,
+    };
+    let init = coil.init.map(|f| module.declare_func_in_func(f, &mut ctx.func));
+    let task_main = coil.task_main.map(|f| module.declare_func_in_func(f, &mut ctx.func));
+    let shutdown = coil.shutdown.map(|f| module.declare_func_in_func(f, &mut ctx.func));
+    let cycles = coil.cycles.map(|f| module.declare_func_in_func(f, &mut ctx.func));
+    let [thread_main, thread_free, thread_exit] = coil.threads.map(|f| f.map(|f| module.declare_func_in_func(f, &mut ctx.func)));
+    let constants = coil.constants.map(|(d, n)| (module.declare_data_in_func(d, &mut ctx.func), n));
+    let structs = coil.ffi.structs.map(|d| module.declare_data_in_func(d, &mut ctx.func));
+    let [linked, thunks] = [coil.ffi.linked, coil.ffi.thunks].map(|t| t.map(|(d, n)| (module.declare_data_in_func(d, &mut ctx.func), n)));
+    let entries = (module.declare_data_in_func(coil.entries.0, &mut ctx.func), coil.entries.1);
+    let blocks = [(rt_data, std::mem::offset_of!(NativeCtx, rt)), (heap_data, std::mem::offset_of!(NativeCtx, heap)), (counts_data, std::mem::offset_of!(NativeCtx, alloc_counts)), (bumps_data, std::mem::offset_of!(NativeCtx, alloc_bumps))]
+        .map(|(d, at)| (module.declare_data_in_func(d, &mut ctx.func), at));
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+    let blk = b.create_block();
+    b.append_block_params_for_function_params(blk);
+    b.switch_to_block(blk);
+    let t = MemFlagsData::trusted();
+    let cx = b.ins().symbol_value(types::I64, cg);
+    let tr = b.ins().symbol_value(types::I64, tg);
+    b.ins().store(t, tr, cx, std::mem::offset_of!(NativeCtx, trace) as i32);
+    let st = b.ins().symbol_value(types::I64, sg);
+    b.ins().store(t, st, cx, std::mem::offset_of!(NativeCtx, statics) as i32);
+    let n = b.ins().iconst(types::I64, statics as i64);
+    b.ins().store(t, n, cx, std::mem::offset_of!(NativeCtx, statics_len) as i32);
+    if let Some((table, len)) = strings {
+        let at = b.ins().symbol_value(types::I64, table);
+        b.ins().store(t, at, cx, std::mem::offset_of!(NativeCtx, string_cache) as i32);
+        let n = b.ins().iconst(types::I64, len as i64);
+        b.ins().store(t, n, cx, std::mem::offset_of!(NativeCtx, strings_len) as i32);
+    }
+    for (gv, at) in blocks {
+        let addr = b.ins().symbol_value(types::I64, gv);
+        b.ins().store(t, addr, cx, at as i32);
+    }
+    {
+        // The entries, for calls of function values (`RT_ENTRIES`,
+        // `RT_NENTRIES` in `compiler/src/prelude/rt.coil`).
+        let rt = b.ins().load(types::I64, t, cx, std::mem::offset_of!(NativeCtx, rt) as i32);
+        let table = b.ins().symbol_value(types::I64, entries.0);
+        b.ins().store(t, table, rt, 88);
+        let n = b.ins().iconst(types::I64, entries.1 as i64);
+        b.ins().store(t, n, rt, 96);
+        // The report's texts (`RT_REPORT`), which name a task's panic, and
+        // where a task's stack starts (`RT_TASK_MAIN`).
+        if let Some(texts) = texts {
+            let tx = b.ins().symbol_value(types::I64, texts);
+            b.ins().store(t, tx, rt, 152);
+        }
+        if let Some(messages) = messages {
+            let at = b.ins().symbol_value(types::I64, messages);
+            b.ins().store(t, at, rt, COIL_RT_TASK_MAIN + 48);
+        }
+        if let Some(names) = blocking {
+            let at = b.ins().symbol_value(types::I64, names);
+            b.ins().store(t, at, rt, COIL_RT_BLOCKING);
+        }
+        if let Some(f) = task_main {
+            let at = b.ins().func_addr(types::I64, f);
+            b.ins().store(t, at, rt, COIL_RT_TASK_MAIN);
+        }
+        for (f, at) in [(thread_free, COIL_RT_THREADS), (thread_main, COIL_RT_THREADS + 8), (cycles, COIL_RT_CYCLES)] {
+            if let Some(f) = f {
+                let code = b.ins().func_addr(types::I64, f);
+                b.ins().store(t, code, rt, at);
+            }
+        }
+        if let Some(structs) = structs {
+            let at = b.ins().symbol_value(types::I64, structs);
+            b.ins().store(t, at, rt, COIL_RT_STRUCTS);
+        }
+        for (table, off) in [(constants, COIL_RT_TASK_MAIN + 32), (linked, COIL_RT_LINKED), (thunks, COIL_RT_THUNKS)] {
+            let Some((table, len)) = table else { continue };
+            let at = b.ins().symbol_value(types::I64, table);
+            b.ins().store(t, at, rt, off);
+            let n = b.ins().iconst(types::I64, len as i64);
+            b.ins().store(t, n, rt, off + 8);
+        }
+    }
+    if let Some(new) = embed {
+        let code = b.ins().func_addr(types::I64, callee);
+        let heap = b.ins().iconst(types::I64, std::mem::size_of::<machine::Heap>() as i64);
+        let call = b.ins().call(new, &[cx, code, heap]);
+        let r = b.inst_results(call)[0];
+        b.ins().return_(&[r]);
+        b.seal_all_blocks();
+        b.finalize(fcfg);
+        return module.define_function(main, &mut ctx).map_err(|e| format!("cranelift coil_runtime_new: {e:?}"));
+    }
+    if let Some(init) = init {
+        let params = b.block_params(blk).to_vec();
+        let argc = b.ins().sextend(types::I64, params[0]);
+        let call = b.ins().call(init, &[cx, argc, params[1]]);
+        let ok = b.inst_results(call)[0];
+        let (go, fail) = (b.create_block(), b.create_block());
+        b.ins().brif(ok, go, &[], fail, &[]);
+        b.switch_to_block(fail);
+        let one = b.ins().iconst(types::I32, 1);
+        b.ins().return_(&[one]);
+        b.switch_to_block(go);
+    }
+    let sp = b.ins().get_stack_pointer(types::I64);
+    let limit = b.ins().iadd_imm_s(sp, -COIL_RT_STACK);
+    b.ins().store(t, limit, cx, std::mem::offset_of!(NativeCtx, stack_limit) as i32);
+    let none = b.ins().iconst(types::I64, 0);
+    // On the deep stack `init` reserved, so recursion goes as deep as on
+    // the ordinary runtime; else on this one.
+    let (own, deep, ran) = (b.create_block(), b.create_block(), b.create_block());
+    let rt = b.ins().load(types::I64, t, cx, std::mem::offset_of!(NativeCtx, rt) as i32);
+    let base = b.ins().load(types::I64, t, rt, COIL_RT_MAIN_STACK);
+    match fiber_start {
+        Some(_) => b.ins().brif(base, deep, &[], own, &[]),
+        None => b.ins().jump(own, &[]),
+    };
+    b.switch_to_block(own);
+    b.ins().call(callee, &[cx, none]);
+    b.ins().jump(ran, &[]);
+    b.switch_to_block(deep);
+    if let Some(start) = fiber_start {
+        let limit = b.ins().iadd_imm_s(base, COIL_RT_STACK_ROOM);
+        b.ins().store(t, limit, cx, std::mem::offset_of!(NativeCtx, stack_limit) as i32);
+        let record = b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 32, 4));
+        let record = b.ins().stack_addr(types::I64, record, 0);
+        let top = b.ins().iadd_imm_s(base, COIL_RT_DEEP_STACK);
+        let code = b.ins().func_addr(types::I64, callee);
+        b.ins().call(start, &[record, top, code, cx, none]);
+    }
+    b.ins().jump(ran, &[]);
+    b.switch_to_block(ran);
+    // Cleanup runs on this stack, which may lie below the program's own.
+    b.ins().store(t, limit, cx, std::mem::offset_of!(NativeCtx, stack_limit) as i32);
+    b.ins().store(t, limit, rt, COIL_RT_REAL);
+    let bail = b.ins().load(types::I64, t, cx, std::mem::offset_of!(NativeCtx, bail) as i32);
+    let panicked = b.ins().icmp_imm_u(IntCC::NotEqual, bail, 0);
+    let code = b.ins().uextend(types::I32, panicked);
+    if let (Some(report), Some(texts)) = (report, texts) {
+        let (done, show) = (b.create_block(), b.create_block());
+        b.ins().brif(panicked, show, &[], done, &[]);
+        b.switch_to_block(show);
+        // The trap code and the trace stay in the context for it to read.
+        let tx = b.ins().symbol_value(types::I64, texts);
+        b.ins().call(report, &[cx, tx]);
+        b.ins().jump(done, &[]);
+        b.switch_to_block(done);
+    }
+    // What is still live is cleaned up.
+    if let Some(f) = shutdown {
+        b.ins().call(f, &[cx]);
+    }
+    // The threads the program neither joined nor detached run to their end.
+    if let Some(exit) = thread_exit {
+        b.ins().call(exit, &[cx]);
+    }
+    b.ins().return_(&[code]);
+    b.seal_all_blocks();
+    b.finalize(fcfg);
+    module.define_function(main, &mut ctx).map_err(|e| format!("cranelift main: {e:?}"))?;
+    Ok(())
+}
+
+/// The prefix of the C functions the runtime written in Coil declares to
+/// call a native function through a pointer: `coil_rt_call2(f, a, b)` is
+/// `f(a, b)`. No such symbol is linked.
+const RT_INDIRECT: &str = "coil_rt_call";
+
+/// The prefix of the C functions the runtime written in Coil declares for
+/// the address of one of its own: `coil_rt_code_f()` is where
+/// `coil_rt::f` starts, for a signal handler or a thread.
+const RT_CODE: &str = "coil_rt_code_";
+
+/// The C function it declares for the address of its one global, a zeroed
+/// block of [`RT_GLOBAL_BYTES`]: all a signal handler can reach.
+const RT_GLOBAL: &str = "coil_rt_global";
+const RT_GLOBAL_BYTES: usize = 1088;
+
+/// Where in it is how many collectors wait for other threads (`G_STILL`).
+const RT_GLOBAL_STILL: i32 = 976;
+
+/// The other data whose address it asks for by a C function's name: the C
+/// variable `environ`, the program's exports ([`export_name_table`]) and
+/// its own texts ([`runtime_texts`]).
+const RT_DATA: [(&str, &str, Linkage, bool); 3] = [
+    ("coil_rt_environ", "environ", Linkage::Import, true),
+    ("coil_rt_exports", "coil_aot_exports", Linkage::Import, false),
+    ("coil_rt_messages", "coil_rt_texts", Linkage::Local, false),
+];
+
+/// The C functions the runtime written in Coil declares for float math on
+/// words (`coil_rt_fadd(a, b)` is the bits of `f64(a) + f64(b)`) and the
+/// integer operations its bodies may not spell, which could trap: each
+/// compiles to its instructions in place ([`Lower::rt_op`]). No such
+/// symbol is linked.
+const RT_OPS: [(&str, usize); 19] = [
+    // Integer division and the high word of a product, which the caller
+    // keeps from trapping (a divisor that is not 0, no `MIN / -1`).
+    ("coil_rt_sdiv", 2),
+    ("coil_rt_srem", 2),
+    ("coil_rt_udiv", 2),
+    ("coil_rt_urem", 2),
+    ("coil_rt_umulh", 2),
+    ("coil_rt_fadd", 2),
+    ("coil_rt_fsub", 2),
+    ("coil_rt_fmul", 2),
+    ("coil_rt_fdiv", 2),
+    ("coil_rt_fneg", 1),
+    // -1, 0 or 1 by IEEE order; 2 when either is a NaN.
+    ("coil_rt_fcmp", 2),
+    ("coil_rt_i2f", 1),
+    // Truncating as `as int` does: NaN is 0, out of range saturates.
+    ("coil_rt_f2i", 1),
+    // Rounded to the nearest single and widened back.
+    ("coil_rt_round32", 1),
+    // The double of a single's 32 bits, and a double's nearest single's.
+    ("coil_rt_widen32", 1),
+    ("coil_rt_narrow32", 1),
+    // The C library's `fmod` and `pow` of two doubles' bits, as Rust's
+    // `%` and `powf` are.
+    ("coil_rt_fmod", 2),
+    ("coil_rt_pow", 2),
+    // A string's hash of `(bytes, length, seed)`, as native code's inline
+    // `hash_string` computes it.
+    ("coil_rt_hash_bytes", 3),
+];
+
+/// The C library function an [`RT_OPS`] entry calls on doubles, if any.
+fn rt_libm(symbol: &str) -> Option<&'static str> {
+    match symbol {
+        "coil_rt_fmod" => Some("fmod"),
+        "coil_rt_pow" => Some("pow"),
+        _ => None,
+    }
+}
+
+/// Whether `symbol` is one the runtime written in Coil declares for the
+/// backend to compile in place ([`RT_INDIRECT`], [`RT_CODE`],
+/// [`RT_GLOBAL`], [`RT_DATA`], [`RT_OPS`]).
+fn rt_builtin(symbol: &str) -> bool {
+    symbol.starts_with(RT_INDIRECT) || symbol.starts_with(RT_CODE) || symbol == RT_GLOBAL || RT_DATA.iter().any(|(s, ..)| *s == symbol) || RT_OPS.iter().any(|(s, _)| *s == symbol)
+}
+
+/// Where the runtime written in Coil keeps its size classes' slot sizes
+/// in its state (`RT_CLASSES` in `compiler/src/prelude/rt.coil`), and how
+/// many there may be.
+const COIL_RT_CLASSES: usize = 2304;
+const COIL_RT_MAX_CLASSES: usize = 64;
+/// The bytes of the runtime's state past its size classes (`RT_GEN` on).
+const COIL_RT_TAIL: usize = 928;
+/// Where the runtime's state keeps `coil_rt::task_main`'s address
+/// (`RT_TASK_MAIN`).
+const COIL_RT_TASK_MAIN: i32 = 2632;
+/// Where it keeps the thread's number (`RT_NUMBER`), and the header byte of
+/// an object with a `drop` that names its thread (`HEADER_OWNER`).
+const COIL_RT_NUMBER: i32 = 3472;
+const COIL_HEADER_OWNER: i32 = 3;
+/// Where it keeps `coil_rt::thread_free`'s address, then `thread_main`'s
+/// (`RT_THREAD_FREE`, `RT_THREAD_MAIN`).
+const COIL_RT_THREADS: i32 = 2728;
+/// Where it keeps the stack `init` reserved for the program's start (0:
+/// none), that stack's size and what the stack check leaves at its low
+/// end (`RT_MAIN_STACK`, `DEEP_STACK_BYTES`, `GEN_GUARD` + `GEN_STACK_ROOM`).
+const COIL_RT_MAIN_STACK: i32 = 2920;
+/// Where it keeps the running stack's limit while a stop holds the
+/// context's at -1 (`RT_REAL`).
+const COIL_RT_REAL: i32 = 3168;
+/// Where the state names the natives a `#[realtime]` call should not make
+/// (`RT_BLOCKING`).
+const COIL_RT_BLOCKING: i32 = 3008;
+/// Where the state keeps `coil_rt::cycles`'s address (`RT_CYCLES`).
+const COIL_RT_CYCLES: i32 = 3112;
+/// Where the state says how objects are born (`RT_BORN`).
+const COIL_RT_BORN: usize = 3312;
+/// Where the state keeps the strategy's settings (`RT_CAPACITY`,
+/// `RT_GC_LEAST`, `RT_GROWTH`, `RT_MAX_DEPTH`).
+const COIL_RT_OPTIONS: usize = 3136;
+/// Where it keeps the tables its calls of C functions read ([`CoilFfi`];
+/// `RT_STRUCTS`, `RT_LINKED`, `RT_THUNKS`).
+const COIL_RT_STRUCTS: i32 = 3208;
+const COIL_RT_LINKED: i32 = 3216;
+const COIL_RT_THUNKS: i32 = 3248;
+const COIL_RT_DEEP_STACK: i64 = 256 << 20;
+const COIL_RT_STACK_ROOM: i64 = 128 << 10;
+
+/// The slot size of each size class of the runtime written in Coil: the
+/// inline shapes' nursery classes, whose indexes native code bakes in,
+/// then an array's slot and the generic slots (`GENERIC_SLOTS` in
+/// `compiler/src/prelude/rt.coil`).
+fn coil_rt_class_slots() -> Vec<u32> {
+    let mut slots = machine::inline_class_slots();
+    let array = machine::layout_value(common::memory_layout::ARRAY_SIZE) as u32;
+    slots.extend([array.next_multiple_of(16), 32, 64, 96, 128, 256]);
+    slots
+}
+
+/// The static slots `bodies` read or write: one past the last.
+fn static_slots(bodies: &[NativeBody]) -> usize {
+    bodies
+        .iter()
+        .flat_map(|b| b.mir.blocks.iter().flat_map(|b| &b.insts))
+        .filter_map(|i| match *i {
+            MirInst::LoadStatic { slot, .. } | MirInst::StoreStatic { slot, .. } => Some(slot as usize + 1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// `coil_aot_exports`, which `coil_export_lookup` reads: the count, then
 /// each export's NUL-terminated name and C entry, a pair of addresses.
 fn export_name_table<M: Module>(module: &mut M, defined: &[(String, cranelift_module::FuncId)]) -> Result<(), String> {
@@ -541,16 +1382,53 @@ fn export_name_table<M: Module>(module: &mut M, defined: &[(String, cranelift_mo
     module.define_data(id, &table).map_err(e)
 }
 
+/// Declare `coil_native_export(pc, signature, words, n)`, which every
+/// `extern fn`'s C entry calls.
+fn declare_export_call<M: Module>(module: &mut M) -> Result<FuncId, String> {
+    let mut words = module.make_signature();
+    words.params.extend((0..4).map(|_| AbiParam::new(types::I64)));
+    words.returns.push(AbiParam::new(types::I64));
+    module.declare_function("coil_native_export", Linkage::Import, &words).map_err(|e| e.to_string())
+}
+
+/// The C functions a host calls on the runtime written in Coil
+/// ([`common::RUNTIME_EMBED_ENTRIES`]): each calls its body on its words.
+fn define_embed_api<M: Module>(module: &mut M, ids: &Ids) -> Result<(), String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let fcfg = module.isa().frontend_config();
+    let mut fbc = FunctionBuilderContext::new();
+    let mut ctx = module.make_context();
+    for &(symbol, body, n) in common::RUNTIME_EMBED_ENTRIES {
+        let id = ids.rt_ids.borrow().get(body).copied().ok_or_else(|| format!("the runtime written in Coil has no `{body}`"))?;
+        let mut sig = module.make_signature();
+        sig.params.extend((0..n).map(|_| AbiParam::new(types::I64)));
+        sig.returns.push(AbiParam::new(types::I64));
+        let f = module.declare_function(symbol, Linkage::Export, &sig).map_err(e)?;
+        ctx.func.signature = sig;
+        let callee = module.declare_func_in_func(id, &mut ctx.func);
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+        let blk = b.create_block();
+        b.append_block_params_for_function_params(blk);
+        b.switch_to_block(blk);
+        let params = b.block_params(blk).to_vec();
+        let call = b.ins().call(callee, &params);
+        let r = b.inst_results(call)[0];
+        b.ins().return_(&[r]);
+        b.seal_all_blocks();
+        b.finalize(fcfg);
+        module.define_function(f, &mut ctx).map_err(|err| format!("cranelift `{symbol}`: {err:?}"))?;
+        module.clear_context(&mut ctx);
+    }
+    Ok(())
+}
+
 /// Define each of `entry`'s exports, adding its name and id to `defined`.
 fn define_exports<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &StdHashMap<String, u32>, defined: &mut Vec<(String, cranelift_module::FuncId)>) -> Result<(), String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
-    let mut words = module.make_signature();
-    words.params.extend((0..4).map(|_| AbiParam::new(types::I64)));
-    words.returns.push(AbiParam::new(types::I64));
-    let export_call = module.declare_function("coil_native_export", Linkage::Import, &words).map_err(e)?;
+    let export_call = declare_export_call(module)?;
     for x in &entry.exports {
         let pc = *body_ids.get(&x.function).ok_or_else(|| format!("`extern fn {}` has no body", x.symbol))?;
         let word = x.sig.encode().ok_or_else(|| format!("`extern fn {}` has no C signature", x.symbol))?;
@@ -724,6 +1602,9 @@ pub fn used_host_groups(bodies: &[NativeBody]) -> Vec<usize> {
 /// `coil_static_sym_count`.
 fn static_symbol_table(module: &mut cranelift_object::ObjectModule, statics: &[(String, String)]) -> Result<(), String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
+    // The runtime written in Coil's calls through a pointer name no C
+    // function.
+    let statics: Vec<&(String, String)> = statics.iter().filter(|(_, sym)| !rt_builtin(sym)).collect();
     const RECORD: usize = std::mem::size_of::<machine::StaticSymbol>();
     let mut table = cranelift_module::DataDescription::new();
     table.define(vec![0u8; RECORD * statics.len().max(1)].into_boxed_slice());
@@ -754,7 +1635,11 @@ fn static_symbol_table(module: &mut cranelift_object::ObjectModule, statics: &[(
         let f = match funcs.get(sym) {
             Some(&f) => f,
             None => {
-                let id = module.declare_function(sym, Linkage::Import, &sig).map_err(e)?;
+                // The runtime written in Coil calls it already, with its signature.
+                let id = match module.get_name(sym) {
+                    Some(cranelift_module::FuncOrDataId::Func(id)) => id,
+                    _ => module.declare_function(sym, Linkage::Import, &sig).map_err(e)?,
+                };
                 let f = module.declare_func_in_data(id, &mut table);
                 funcs.insert(sym.clone(), f);
                 f
@@ -972,7 +1857,7 @@ fn jit_once(
     };
     let mut export_ids = Vec::new();
     if !exports.is_empty() {
-        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None };
+        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, byte_hooks: false, memory_options: Default::default(), report_debug: None, strings: Vec::new(), constants: Vec::new(), structs: Vec::new(), class_kinds: Vec::new() };
         define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
@@ -1057,6 +1942,12 @@ fn jit_reserve(bodies: &[NativeBody], plan: &Plan) -> usize {
 // Which bodies compile
 
 struct Plan {
+    /// A library on the runtime written in Coil: its host calls the
+    /// embedding API ([`common::RUNTIME_EMBED_ENTRIES`]).
+    embed: bool,
+    /// The runtime written in Coil takes its blocks from the strategy's byte
+    /// hooks ([`AotEntryPoints::byte_hooks`]).
+    byte_hooks: bool,
     wait_records: bool,
     active_records: bool,
     /// Indices into `bodies` that compile.
@@ -1124,6 +2015,13 @@ struct Plan {
     hooks: [MirFunc; 5],
     stack_hooks: [Option<MirFunc>; 2],
     slab_hooks: [Option<MirFunc>; compiler::macros::SLAB_HOOKS.len()],
+    /// The runtime written in Coil (`--runtime coil`): the bodies of the
+    /// `coil_rt` module the program carries ([`define_runtime`]). Empty on
+    /// the Rust runtime.
+    rt_funcs: Vec<RtFunc>,
+    /// On the runtime written in Coil: each host native the program calls
+    /// through the runtime's dispatcher, and a body that calls it.
+    rt_host_calls: std::cell::RefCell<std::collections::BTreeMap<u16, String>>,
     /// The count of an object native code makes in place, before a frame
     /// counts it: zero, or the immortal count under a strategy that counts
     /// only resource objects (the arena), which native code never makes in
@@ -1133,6 +2031,14 @@ struct Plan {
     /// collector's (memory strategies step 5a): born with the traced mark
     /// of its header as well as the immortal count.
     born_traced: bool,
+    /// Whether long loops poll for a collector on another thread
+    /// ([`Lower::still_poll`]): in a program on the runtime written in Coil,
+    /// whose threads share one heap, that spawns threads and has a collector.
+    stills: bool,
+    /// In such a program, the types with a `drop`: a new object of one names
+    /// the thread that made it, which runs its `drop` when a collection
+    /// finds it garbage ([`COIL_HEADER_OWNER`]).
+    owned_types: HashSet<u32>,
     /// An arena region's `alloc` hook (`mem_region::alloc`, memory
     /// strategies step 4c), for the allocations a region of a counting
     /// program makes ([`MirFunc::region_allocs`]): bumped into the region's
@@ -1164,8 +2070,15 @@ fn define_all<M: Module>(
     if let Some(cb) = &ids.cb {
         define_callbacks(module, cb, recorder.as_deref_mut())?;
     }
-    define_rc_last(module, &ids, plan, recorder.as_deref_mut())?;
+    // On the runtime written in Coil, each generated helper is defined
+    // only when some body calls it, so a program needs from the runtime
+    // only what it uses.
+    let coil_rt = !plan.rt_funcs.is_empty();
+    if !coil_rt {
+        define_rc_last(module, &ids, plan, recorder.as_deref_mut())?;
+    }
     define_strategy_entries(module, &ids, plan, recorder.as_deref_mut())?;
+    define_runtime(module, &ids, plan, recorder.as_deref_mut())?;
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
@@ -1264,6 +2177,11 @@ fn define_all<M: Module>(
     if !failed.is_empty() {
         return Ok(Err(failed));
     }
+    let calls = |id: FuncId| {
+        funcs.iter().any(|f| f.relocs.iter().any(|r| matches!(r.name, cranelift_module::ModuleRelocTarget::User { namespace: 0, index } if index == id.as_u32())))
+    };
+    let rc_last = coil_rt && (calls(ids.rc_last) || calls(ids.rc_tree));
+    let quiet = !coil_rt || calls(ids.quiet_index) || calls(ids.quiet_store_index);
     for mut func in funcs {
         if !func.lines.is_empty() || func.frame.is_some() {
             let id = func.id;
@@ -1275,11 +2193,40 @@ fn define_all<M: Module>(
             r.add(func);
         }
     }
+    if rc_last {
+        define_rc_last(module, &ids, plan, recorder.as_deref_mut())?;
+    } else if coil_rt {
+        define_unreached(module, &[ids.rc_last, ids.rc_tree])?;
+    }
     // Last, so the program's functions keep the addresses (and alignment)
     // they have without the wrappers.
-    define_quiet_helpers(module, &ids, recorder.as_deref_mut())?;
+    if quiet {
+        define_quiet_helpers(module, &ids, recorder.as_deref_mut())?;
+    } else {
+        define_unreached(module, &[ids.quiet_index, ids.quiet_store_index])?;
+    }
     define_quiet_wrappers(module, &ids, recorder)?;
     Ok(Ok((ids, defined, sites)))
+}
+
+/// Define each of `funcs`, declared but called by no body, as a trap: it
+/// then names nothing it would call.
+fn define_unreached<M: Module>(module: &mut M, funcs: &[FuncId]) -> Result<(), String> {
+    let fcfg = module.isa().frontend_config();
+    let mut fbc = FunctionBuilderContext::new();
+    for &id in funcs {
+        let mut ctx = module.make_context();
+        ctx.func.signature = module.declarations().get_function_decl(id).signature.clone();
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+        let blk = b.create_block();
+        b.append_block_params_for_function_params(blk);
+        b.switch_to_block(blk);
+        b.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+        b.seal_all_blocks();
+        b.finalize(fcfg);
+        module.define_function(id, &mut ctx).map_err(|e| format!("cranelift: {e:?}"))?;
+    }
+    Ok(())
 }
 
 /// Native loop heuristics use edges back in block order. MIR block ids
@@ -2118,7 +3065,23 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     // in it (step 4c): none under the arena, where every object is born
     // immortal already.
     let region_alloc = if arena { None } else { hook(compiler::macros::MEM_REGION_ALLOC) };
-    Plan { wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), born_count, born_traced, region_alloc }
+    let calls = |name: &str| {
+        let id = common::host_native_id(name).map(|id| id as u16);
+        bodies.iter().any(|b| b.mir.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::HostInvoke { native_id, .. } if Some(*native_id) == id)))
+    };
+    let stills = bodies.iter().any(|b| common::is_runtime_body(&b.name)) && (born_traced || may_cycle(bodies)) && calls("thread_spawn");
+    let owned_types = if stills && !born_traced { types_with_drop(bodies) } else { HashSet::default() };
+    let rt_funcs = bodies
+        .iter()
+        .filter(|b| common::is_runtime_body(&b.name))
+        .map(|b| RtFunc {
+            name: b.name.clone(),
+            label: b.entry,
+            symbol: common::runtime_entries().find(|(_, body)| *body == b.name).map(|(symbol, _)| symbol),
+            mir: b.mir.clone(),
+        })
+        .collect();
+    Plan { embed: false, byte_hooks: false, wait_records: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -2303,6 +3266,33 @@ fn pin_reach(bodies: &[NativeBody], by_label: &HashMap<Label, usize>) -> HashSet
         }
     }
     reach
+}
+
+/// Whether the program has a type that can close a reference cycle.
+fn may_cycle(bodies: &[NativeBody]) -> bool {
+    let register = common::host_native_id("gc_register_finalizer").map(|id| id as u16);
+    bodies.iter().any(|b| b.mir.blocks.iter().flat_map(|block| &block.insts).any(|inst| {
+        matches!(inst, MirInst::HostInvoke { native_id, args, .. } if Some(native_id) == register.as_ref()
+            && args.first().and_then(|&a| const_i64(&b.mir, a)).is_none_or(|w| w & i64::from(common::CYCLIC_TYPE_FLAG) != 0))
+    }))
+}
+
+/// The ids of the types registered with a `drop`.
+fn types_with_drop(bodies: &[NativeBody]) -> HashSet<u32> {
+    let register = common::host_native_id("gc_register_finalizer").map(|id| id as u16);
+    let mut types = HashSet::default();
+    for b in bodies {
+        for inst in b.mir.blocks.iter().flat_map(|block| &block.insts) {
+            let MirInst::HostInvoke { native_id, args, .. } = inst else { continue };
+            if Some(*native_id) == register
+                && let Some(word) = args.first().and_then(|&a| const_i64(&b.mir, a))
+                && args.get(1).and_then(|&a| const_i64(&b.mir, a)) != Some(0)
+            {
+                types.insert(word as u32 & (common::EARLY_DROP_FLAG - 1));
+            }
+        }
+    }
+    types
 }
 
 /// Whether every view holds across a call to host native `id`: a leaf
@@ -2669,6 +3659,7 @@ struct BlockCx<'a> {
     preds: &'a [Vec<BlockId>],
     headers: &'a HashSet<BlockId>,
     spins: &'a HashSet<BlockId>,
+    stills: &'a HashSet<BlockId>,
     dropped_in: &'a HashMap<BlockId, HashSet<ValueId>>,
     viewed: &'a HashSet<ValueId>,
 }
@@ -3807,6 +4798,9 @@ struct Ids {
     print: FuncId,
     /// Direct host natives.
     host: FuncId,
+    /// The entry of each host native the runtime written in Coil has
+    /// (`common::RUNTIME_HOST_FAMILIES`); empty on another.
+    host_families: HashMap<u16, FuncId>,
     ffi: FuncId,
     /// `ByteScan` / `VecLoop` (`coil_native_vector`).
     vector: FuncId,
@@ -3817,6 +4811,9 @@ struct Ids {
     gen_yield: FuncId,
     /// Collections at safepoints.
     collect: FuncId,
+    /// What a long loop calls while a collector on another thread waits for
+    /// this one, and the block with its word ([`Plan::stills`]).
+    still: Option<(FuncId, cranelift_module::DataId)>,
     /// Explicit `panic`.
     panic: FuncId,
     ffi_arg: FuncId,
@@ -3836,6 +4833,8 @@ struct Ids {
     runtime_ffi: std::cell::Cell<bool>,
     /// Runtime hooks in [`machine::native::STRATEGY_PCS`] order.
     strategy_ids: [std::cell::Cell<Option<FuncId>>; machine::native::STRATEGY_PCS.len()],
+    /// The runtime written in Coil's functions ([`define_runtime`]), by body name.
+    rt_ids: std::cell::RefCell<HashMap<String, FuncId>>,
     /// The runtime helpers a cold call in a loop may take through a
     /// wrapper that clobbers no register ([`quiet_cold_calls`]).
     quietable: HashSet<FuncId>,
@@ -3922,6 +4921,9 @@ struct CbIds {
     /// A C-convention thunk per callback: the coil function's body id and
     /// the callback signature ([`machine::native::coil_native_callback`]).
     thunks: HashMap<(u32, u32), FuncId>,
+    /// Those of the functions an executable on the runtime written in Coil
+    /// may be passed as a value, which `coil_native_cb_fn` finds there.
+    values: Vec<(u32, u32)>,
     enter: FuncId,
     leave: FuncId,
     callback: FuncId,
@@ -4750,6 +5752,14 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
     let unwind = module.declare_function("coil_native_unwind", Linkage::Import, &s3v).map_err(e)?;
     let print = module.declare_function("coil_native_print", Linkage::Import, &s2).map_err(e)?;
     let host = module.declare_function("coil_native_host", Linkage::Import, &s5).map_err(e)?;
+    // The other host families of the runtime written in Coil.
+    let mut host_families = HashMap::default();
+    if !plan.rt_funcs.is_empty() {
+        for (symbol, _, names) in common::RUNTIME_HOST_FAMILIES {
+            let id = module.declare_function(symbol, Linkage::Import, &s5).map_err(e)?;
+            host_families.extend(names.iter().filter_map(|n| Some((common::host_native_id(n)? as u16, id))));
+        }
+    }
     let ffi = module.declare_function("coil_native_ffi", Linkage::Import, &s5).map_err(e)?;
     let mut s9 = module.make_signature();
     s9.params.extend((0..9).map(|_| AbiParam::new(types::I64)));
@@ -4766,6 +5776,13 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
     let mut s1v2 = module.make_signature();
     s1v2.params.push(AbiParam::new(types::I64));
     let collect = module.declare_function("coil_native_collect", Linkage::Import, &s1v2).map_err(e)?;
+    let still = match plan.rt_funcs.is_empty() {
+        true => None,
+        false => {
+            let still = module.declare_function("coil_native_still", Linkage::Import, &s1v2).map_err(e)?;
+            Some((still, module.declare_data(RT_GLOBAL, Linkage::Local, true, false).map_err(e)?))
+        }
+    };
     let panic = module.declare_function("coil_native_panic", Linkage::Import, &s3).map_err(e)?;
     let ffi_arg = module.declare_function("coil_native_ffi_arg", Linkage::Import, &s4).map_err(e)?;
     let ffi_done = module.declare_function("coil_native_ffi_done", Linkage::Import, &s1v2).map_err(e)?;
@@ -4834,6 +5851,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         unwind,
         print,
         host,
+        host_families,
         ffi,
         vector,
         call_value,
@@ -4841,6 +5859,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         coro_done,
         gen_yield,
         collect,
+        still,
         panic,
         ffi_arg,
         ffi_done,
@@ -4854,6 +5873,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         cb,
         runtime_ffi: Default::default(),
         strategy_ids: std::array::from_fn(|_| Default::default()),
+        rt_ids: Default::default(),
         // Helpers that return at most one word, switch no frame and call
         // none of the program's own code. Not frees, allocations, pushes
         // or counts: their "cold" paths run often enough that saving every
@@ -4876,6 +5896,7 @@ fn declare_callbacks(module: &mut impl Module, bodies: &[NativeBody], plan: &Pla
     let abi = CAbi::of(module.isa());
     let mut shapes = HashSet::default();
     let mut callbacks = HashSet::default();
+    let mut by_value = HashSet::default();
     for &i in &plan.compile {
         let f = &bodies[i].mir;
         let pcs = code_ptr_pcs(f, plan);
@@ -4884,13 +5905,24 @@ fn declare_callbacks(module: &mut impl Module, bodies: &[NativeBody], plan: &Pla
             let Some(call) = direct_extern(sig, abi) else { continue };
             shapes.insert(c_shape(&call, sig.params.len()));
             for (k, p) in call.params.iter().enumerate() {
-                if let CArg::Callback(aux) = *p
-                    && let Some(key) = thunk_key(aux, args.get(3 + k).and_then(|a| pcs.get(a)).copied())
-                {
-                    callbacks.insert(key);
+                let CArg::Callback(aux) = *p else { continue };
+                match thunk_key(aux, args.get(3 + k).and_then(|a| pcs.get(a)).copied()) {
+                    Some(key) => _ = callbacks.insert(key),
+                    None => _ = by_value.insert(aux),
                 }
             }
         }
+    }
+    let mut values = Vec::new();
+    if !plan.rt_funcs.is_empty() && !by_value.is_empty() {
+        let taken = value_functions(bodies, plan);
+        for &aux in &by_value {
+            // A function of no parameter takes the unit word.
+            let Some(arity) = callback_c_types(aux).map(|(ps, _)| ps.len().max(1)) else { continue };
+            values.extend(taken.iter().filter(|(_, n)| *n == arity).map(|&(pc, _)| (pc, aux)));
+        }
+        values.sort_unstable();
+        callbacks.extend(&values);
     }
     let mut shapes: Vec<CShape> = shapes.into_iter().collect();
     shapes.sort_by_key(|(p, r)| (p.iter().map(|t| t.to_string()).collect::<Vec<_>>(), r.iter().map(|t| t.to_string()).collect::<Vec<_>>()));
@@ -4916,10 +5948,27 @@ fn declare_callbacks(module: &mut impl Module, bodies: &[NativeBody], plan: &Pla
     Ok(CbIds {
         calls,
         thunks,
+        values,
         enter: module.declare_function("coil_native_cb_enter", Linkage::Import, &s1).map_err(e)?,
         leave: module.declare_function("coil_native_cb_leave", Linkage::Import, &s2).map_err(e)?,
         callback: module.declare_function("coil_native_callback", Linkage::Import, &s4).map_err(e)?,
     })
+}
+
+/// The functions the program uses as values without anything captured: each
+/// one's body id and parameter count.
+fn value_functions(bodies: &[NativeBody], plan: &Plan) -> HashSet<(u32, usize)> {
+    let count: HashMap<u32, usize> = plan.compile.iter().filter_map(|&i| Some((plan.pcs.get(&bodies[i].entry?).copied()?, bodies[i].mir.params.len()))).collect();
+    plan.compile
+        .iter()
+        .flat_map(|&i| bodies[i].mir.blocks.iter().flat_map(|b| &b.insts))
+        .filter_map(|i| match i {
+            MirInst::CodePtr { target, .. }
+            | MirInst::Alloc { kind: MirAllocKind::Fn { target, .. } | MirAllocKind::PolyFn { target }, .. } => plan.pcs.get(target).copied(),
+            _ => None,
+        })
+        .filter_map(|pc| Some((pc, *count.get(&pc)?)))
+        .collect()
 }
 
 /// A [`CbIds::calls`] trampoline's signature: the context, the C
@@ -5109,6 +6158,392 @@ fn define_strategy_entries<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mu
     }
     Ok(())
 }
+
+/// A body of the runtime written in Coil (`coil_rt`), as [`define_runtime`]
+/// compiles it.
+struct RtFunc {
+    name: String,
+    label: Option<compiler::native_mir::Label>,
+    /// The runtime entry it implements ([`common::RUNTIME_ENTRIES`]).
+    symbol: Option<&'static str>,
+    mir: MirFunc,
+}
+
+/// Whether a C function of signature tag `tag` returns a word: the runtime
+/// written in Coil passes and takes only `int`s.
+fn rt_c_word(tag: u32, what: &str) -> Result<bool, String> {
+    match common::decode_tag_operand(tag).0 {
+        common::tag::INT => Ok(true),
+        common::tag::VOID => Ok(false),
+        _ => Err(format!("{what}: the runtime written in Coil passes C functions `int`s only")),
+    }
+}
+
+/// The body that body `of` of the runtime written in Coil calls for the C
+/// allocator's `symbol` in a program that traces
+/// ([`common::RUNTIME_TRACE_ALLOC`]), or in a library or one whose strategy
+/// has byte hooks ([`common::RUNTIME_EMBED_ALLOC`]).
+fn own_alloc(plan: &Plan, of: &str, symbol: &str) -> Option<&'static str> {
+    // `mem::host`'s blocks are the program's.
+    let own = ["coil_rt::clib_", "coil_rt::host_alloc_"].iter().any(|p| of.starts_with(p)) || common::RUNTIME_EMBED_ALLOC.iter().any(|(_, body)| *body == of);
+    let table = match (plan.born_traced, plan.embed || plan.byte_hooks) {
+        _ if own => return None,
+        (true, _) => common::RUNTIME_TRACE_ALLOC,
+        (false, true) => common::RUNTIME_EMBED_ALLOC,
+        (false, false) => return None,
+    };
+    table.iter().find(|(s, _)| *s == symbol).map(|(_, body)| *body)
+}
+
+/// Define the runtime written in Coil ([`Plan::rt_funcs`], `--runtime
+/// coil`): each `coil_rt` body as a plain C function, compiled in place as
+/// a hook is ([`Lower::emit_hook_body`]). An entry's under its C symbol, in
+/// place of the `libcoil.a` function the backend declared, with the
+/// call's arguments (the context first) as its parameters; any other as
+/// `coil_rt_fn_N`, taking and returning words. They call each other and C
+/// functions directly. All stay local to the object.
+fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorder: Option<&mut image::Recorder>) -> Result<(), String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let mut funcs = Vec::with_capacity(plan.rt_funcs.len());
+    for (k, f) in plan.rt_funcs.iter().enumerate() {
+        // Native code that makes no call back names no callback entry.
+        let named = |symbol: &&str| module.get_name(symbol).is_some() || !common::RUNTIME_CALLBACK_ENTRIES.iter().any(|(s, _)| s == symbol);
+        let (name, sig) = match f.symbol.filter(named) {
+            Some(symbol) => {
+                let Some(cranelift_module::FuncOrDataId::Func(id)) = module.get_name(symbol) else {
+                    return Err(format!("runtime entry `{symbol}` is not one native code calls"));
+                };
+                let sig = module.declarations().get_function_decl(id).signature.clone();
+                if sig.params.len() != f.mir.params.len() {
+                    return Err(format!("runtime entry `{symbol}` takes {} words, its body `{}` {}", sig.params.len(), f.name, f.mir.params.len()));
+                }
+                (symbol.to_string(), sig)
+            }
+            None => {
+                let mut sig = module.make_signature();
+                sig.params.extend(f.mir.params.iter().map(|_| AbiParam::new(types::I64)));
+                sig.returns.push(AbiParam::new(types::I64));
+                (format!("coil_rt_fn_{k}"), sig)
+            }
+        };
+        let id = module.declare_function(&name, Linkage::Local, &sig).map_err(e)?;
+        ids.rt_ids.borrow_mut().insert(f.name.clone(), id);
+        funcs.push((id, !sig.returns.is_empty()));
+    }
+    let by_label: HashMap<compiler::native_mir::Label, (FuncId, bool)> =
+        plan.rt_funcs.iter().zip(&funcs).filter_map(|(f, &id)| Some((f.label?, id))).collect();
+    let fcfg = module.isa().frontend_config();
+    let mut fbc = FunctionBuilderContext::new();
+    let mut global = None;
+    for (f, &(id, ret)) in plan.rt_funcs.iter().zip(&funcs) {
+        let mut ctx = module.make_context();
+        ctx.func.signature = module.declarations().get_function_decl(id).signature.clone();
+        let mut rt_calls = HashMap::default();
+        let mut c_calls = HashMap::default();
+        let mut rt_indirect = HashMap::default();
+        let mut rt_data = HashMap::default();
+        for inst in f.mir.blocks.iter().flat_map(|b| &b.insts) {
+            match inst {
+                MirInst::Call { target, .. } => {
+                    let &(callee, word) = by_label.get(target).ok_or_else(|| format!("`{}` calls a function outside the runtime written in Coil", f.name))?;
+                    rt_calls.insert(*target, (module.declare_func_in_func(callee, &mut ctx.func), word));
+                }
+                MirInst::ExternCall { sig, args, .. } if sig.symbol.starts_with(RT_INDIRECT) && !rt_indirect.contains_key(&sig.symbol) => {
+                    // `coil_rt_call<N>(f, words...)`: a call of the native
+                    // function `f` on the words, returning one.
+                    if args.len() != 3 + sig.params.len() || sig.params.is_empty() || !rt_c_word(sig.ret, &sig.symbol)? {
+                        return Err(format!("`{}`: a call through a pointer takes the pointer, then words, and returns a word", sig.symbol));
+                    }
+                    let mut c = module.make_signature();
+                    c.params.extend((1..sig.params.len()).map(|_| AbiParam::new(types::I64)));
+                    c.returns.push(AbiParam::new(types::I64));
+                    rt_indirect.insert(sig.symbol.clone(), ctx.func.import_signature(c));
+                }
+                MirInst::ExternCall { sig, .. } if sig.symbol.starts_with(RT_INDIRECT) => {}
+                MirInst::ExternCall { sig, .. } if sig.symbol == RT_GLOBAL => {
+                    let id = module.declare_data(RT_GLOBAL, Linkage::Local, true, false).map_err(e)?;
+                    global = Some(id);
+                    rt_data.insert(sig.symbol.clone(), module.declare_data_in_func(id, &mut ctx.func));
+                }
+                MirInst::ExternCall { sig, .. } if let Some(&(_, data, linkage, writable)) = RT_DATA.iter().find(|(s, ..)| *s == sig.symbol) => {
+                    let id = module.declare_data(data, linkage, writable, false).map_err(e)?;
+                    rt_data.insert(sig.symbol.clone(), module.declare_data_in_func(id, &mut ctx.func));
+                }
+                MirInst::ExternCall { sig, .. } if let Some(name) = sig.symbol.strip_prefix(RT_CODE) => {
+                    let id = ids.rt_ids.borrow().get(&format!("coil_rt::{name}")).copied();
+                    let id = id.ok_or_else(|| format!("`{}`: the runtime written in Coil has no `{name}`", sig.symbol))?;
+                    c_calls.insert(sig.symbol.clone(), (module.declare_func_in_func(id, &mut ctx.func), true));
+                }
+                MirInst::ExternCall { sig, args, .. } if rt_builtin(&sig.symbol) => {
+                    let &(_, n) = RT_OPS.iter().find(|(s, _)| *s == sig.symbol).expect("a runtime op");
+                    if args.len() != 3 + n || sig.params.len() != n || !rt_c_word(sig.ret, &sig.symbol)? {
+                        return Err(format!("`{}` takes {n} word(s) and returns a word", sig.symbol));
+                    }
+                    if let Some(c) = rt_libm(&sig.symbol)
+                        && !c_calls.contains_key(c)
+                    {
+                        let mut d = module.make_signature();
+                        d.params.extend((0..n).map(|_| AbiParam::new(types::F64)));
+                        d.returns.push(AbiParam::new(types::F64));
+                        let callee = module.declare_function(c, Linkage::Import, &d).map_err(e)?;
+                        c_calls.insert(c.to_string(), (module.declare_func_in_func(callee, &mut ctx.func), true));
+                    }
+                }
+                // A library's bytes come from its host, once that says so,
+                // and the tracing collector looks at the runtime's blocks.
+                MirInst::ExternCall { sig, .. } if let Some(body) = own_alloc(plan, &f.name, &sig.symbol) => {
+                    let id = ids.rt_ids.borrow().get(body).copied().ok_or_else(|| format!("the runtime written in Coil has no `{body}`"))?;
+                    let word = rt_c_word(sig.ret, &sig.symbol)?;
+                    c_calls.insert(sig.symbol.clone(), (module.declare_func_in_func(id, &mut ctx.func), word));
+                }
+                MirInst::ExternCall { sig, args, .. } if !c_calls.contains_key(&sig.symbol) => {
+                    let word = rt_c_word(sig.ret, &sig.symbol)?;
+                    let mut c = module.make_signature();
+                    for &p in &sig.params {
+                        rt_c_word(p, &sig.symbol)?;
+                        c.params.push(AbiParam::new(types::I64));
+                    }
+                    // Its library handle, id and address come first.
+                    if args.len() != 3 + sig.params.len() || sig.variadic.is_some() {
+                        return Err(format!("`{}`: the runtime written in Coil calls C functions of fixed arity only", sig.symbol));
+                    }
+                    if word {
+                        c.returns.push(AbiParam::new(types::I64));
+                    }
+                    let callee = module.declare_function(&sig.symbol, Linkage::Import, &c).map_err(e)?;
+                    c_calls.insert(sig.symbol.clone(), (module.declare_func_in_func(callee, &mut ctx.func), word));
+                }
+                _ => {}
+            }
+        }
+        {
+            let mut sites = Vec::new();
+            let mut lower = Lower::new(module, &mut ctx.func, &mut fbc, ids, plan, &mut sites, &f.mir);
+            lower.rt_calls = rt_calls;
+            lower.c_calls = c_calls;
+            lower.rt_indirect = rt_indirect;
+            lower.rt_data = rt_data;
+            let entry_block = lower.b.current_block().expect("entry block");
+            let params = lower.b.block_params(entry_block).to_vec();
+            // An entry is called with the context as an argument; the
+            // runtime's own functions name no context.
+            // A double the entry takes or returns is a word's bits in the
+            // body.
+            let params: Vec<_> = params
+                .into_iter()
+                .map(|p| match lower.b.func.dfg.value_type(p) {
+                    types::F64 => lower.b.ins().bitcast(types::I64, MemFlagsData::new(), p),
+                    _ => p,
+                })
+                .collect();
+            let float_ret = lower.b.func.signature.returns.first().is_some_and(|r| r.value_type == types::F64);
+            lower.ctx = params.first().copied().unwrap_or_else(|| lower.b.ins().iconst(types::I64, 0));
+            lower.pinned = false;
+            let args: Vec<_> = params.iter().map(|&p| (p, None)).collect();
+            match lower.emit_hook_body(&f.mir, ret, &args, None) {
+                Some(r) if ret && float_ret => {
+                    let r = lower.b.ins().bitcast(types::F64, MemFlagsData::new(), r);
+                    lower.b.ins().return_(&[r])
+                }
+                Some(r) if ret => lower.b.ins().return_(&[r]),
+                _ if ret => return Err(format!("runtime function `{}` returns no word", f.name)),
+                _ => lower.b.ins().return_(&[]),
+            };
+            // Nothing bails in the runtime: the bail block only returns.
+            lower.b.switch_to_block(lower.bail);
+            if ret && float_ret {
+                let zero = lower.b.ins().f64const(0.0);
+                lower.b.ins().return_(&[zero]);
+            } else if ret {
+                let zero = lower.b.ins().iconst(types::I64, 0);
+                lower.b.ins().return_(&[zero]);
+            } else {
+                lower.b.ins().return_(&[]);
+            }
+            lower.b.seal_all_blocks();
+            lower.b.finalize(fcfg);
+        }
+        module.define_function(id, &mut ctx).map_err(|e| format!("cranelift runtime function `{}`: {e:?}", f.name))?;
+        if let (Some(r), Some(func)) = (recorder.as_deref_mut(), image::Func::of(id, &ctx)) {
+            r.add(func);
+        }
+        module.clear_context(&mut ctx);
+    }
+    if let Some(global) = global {
+        let mut data = cranelift_module::DataDescription::new();
+        data.define_zeroinit(RT_GLOBAL_BYTES);
+        data.set_align(16);
+        module.define_data(global, &data).map_err(e)?;
+    }
+    if plan.rt_funcs.is_empty() {
+        return Ok(());
+    }
+    define_fibers(module)
+}
+
+/// The two functions generators switch stacks with on the runtime written
+/// in Coil, as machine code (`coil_rt_fiber_start`, `coil_rt_fiber_switch`
+/// in `compiler/src/prelude/rt.coil`), for the targets the runtime runs
+/// on. A fiber record's first words are the resumer's stack pointer, the
+/// fiber's, the word the body returned and its done flag.
+///
+/// `coil_rt_fiber_start(rec, top, code, ctx, words)` saves the
+/// callee-saved registers, keeps the stack pointer in `rec[0]`, moves to
+/// the stack at `top` and calls `code(ctx, words)`; once that returns it
+/// stores the result in `rec[2]`, sets `rec[3]` and goes back to the stack
+/// in `rec[0]`, as from a switch. `coil_rt_fiber_switch(slot, sp)` saves
+/// the registers, keeps the stack pointer in `*slot`, and goes on with the
+/// stack at `sp`. `coil_rt_save(at)` leaves the stack pointer and the
+/// callee-saved registers at `at`, for the tracing collector.
+fn define_fibers<M: Module>(module: &mut M) -> Result<(), String> {
+    let windows = module.isa().triple().operating_system == target_lexicon::OperatingSystem::Windows;
+    let (start, switch, save): (&[u8], &[u8], &[u8]) = match module.isa().triple().architecture {
+        target_lexicon::Architecture::X86_64 if windows => (&FIBER_START_WIN64, &FIBER_SWITCH_WIN64, &SAVE_WIN64),
+        target_lexicon::Architecture::X86_64 => (&FIBER_START_X64, &FIBER_SWITCH_X64, &SAVE_X64),
+        target_lexicon::Architecture::Aarch64(_) => (&FIBER_START_A64, &FIBER_SWITCH_A64, &SAVE_A64),
+        _ => return Ok(()),
+    };
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    for (name, params, bytes) in [("coil_rt_fiber_start", 5, start), ("coil_rt_fiber_switch", 2, switch), ("coil_rt_save", 1, save)] {
+        let mut sig = module.make_signature();
+        sig.params.extend((0..params).map(|_| AbiParam::new(types::I64)));
+        let id = module.declare_function(name, Linkage::Local, &sig).map_err(e)?;
+        module.define_function_bytes(id, 16, bytes, &[]).map_err(e)?;
+    }
+    // Variadic calls on x86-64 System V (`machine::native::coil_native_va_call`
+    // and its kin): the C function's address from `r9`, `xmm7` or `r15` to
+    // `r11`, eight vector registers in use (`mov al, 8`), `jmp r11`.
+    if !windows && matches!(module.isa().triple().architecture, target_lexicon::Architecture::X86_64) {
+        for (name, bytes) in [
+            ("coil_native_va_call", &[0x4d, 0x89, 0xcb, 0xb0, 0x08, 0x41, 0xff, 0xe3][..]),
+            ("coil_native_va_call_f", &[0x66, 0x49, 0x0f, 0x7e, 0xfb, 0xb0, 0x08, 0x41, 0xff, 0xe3]),
+            ("coil_native_va_call_p", &[0x4d, 0x89, 0xfb, 0xb0, 0x08, 0x41, 0xff, 0xe3]),
+        ] {
+            let sig = module.make_signature();
+            let id = module.declare_function(name, Linkage::Local, &sig).map_err(e)?;
+            module.define_function_bytes(id, 16, bytes, &[]).map_err(e)?;
+        }
+    }
+    Ok(())
+}
+
+// Assembled from (x86-64, System V):
+//   start:  push rbp, rbx, r12-r15; mov [rdi], rsp; mov rsp, rsi;
+//           push rdi; sub rsp, 8; xor ebp, ebp; mov rdi, rcx;
+//           mov rsi, r8; call rdx; add rsp, 8; pop rdi;
+//           mov [rdi+16], rax; mov qword [rdi+24], 1; mov rsp, [rdi];
+//           pop r15-r12, rbx, rbp; ret
+//   switch: push rbp, rbx, r12-r15; mov [rdi], rsp; mov rsp, rsi;
+//           pop r15-r12, rbx, rbp; ret
+// and (x86-64, Windows; the thread's block at `gs` has the stack's base,
+// limit and lowest address, by which the system grows it; a stack made by
+// `stack_new` in `rt.coil` keeps the last two in its top words):
+//   save:    push rbp, rbx, rdi, rsi, r12-r15; sub rsp, 160;
+//            movups xmm6-xmm15 to [rsp]; push gs:[8], gs:[0x10],
+//            gs:[0x1478]; mov [rcx], rsp
+//   restore: the same back; ret
+//   start:   mov r10, [rsp+40]; save; gs:[0x10] = [rdx-8];
+//            gs:[0x1478] = [rdx-16]; gs:[8] = rdx; lea rsp, [rdx-16];
+//            push rcx, rdx; sub rsp, 32; xor ebp, ebp; mov rcx, r9;
+//            mov rdx, r10; call r8; add rsp, 32; pop rdx, rcx;
+//            [rdx-8] = gs:[0x10]; mov [rcx+16], rax;
+//            mov qword [rcx+24], 1; mov rsp, [rcx]; restore
+//   switch:  save; mov rsp, rdx; restore
+// and (AArch64, AAPCS64; x18 is left alone):
+//   save:    sub sp, sp, #160; stp x19..x30 and d8..d15 to [sp]
+//   restore: ldp them back; add sp, sp, #160; ret
+//   start:  save; mov x9, sp; str x9, [x0]; mov sp, x1;
+//           str x0, [sp, #-16]!; mov x29, xzr; mov x0, x3; mov x1, x4;
+//           blr x2; ldr x9, [sp], #16; str x0, [x9, #16];
+//           mov x10, #1; str x10, [x9, #24]; ldr x10, [x9];
+//           mov sp, x10; restore
+//   switch: save; mov x9, sp; str x9, [x0]; mov sp, x1; restore
+// and `save`, the stack pointer first:
+//   x86-64:  mov [rdi], rsp, then rbx, rbp, r12-r15; ret
+//   Windows: mov [rcx], rsp, then rbx, rbp, r12-r15, rsi, rdi; ret
+//   AArch64: mov x9, sp; str x9, [x0]; stp x19..x30 to [x0, #8]; ret
+const SAVE_X64: [u8; 28] = [
+    0x48, 0x89, 0x27, 0x48, 0x89, 0x5f, 0x08, 0x48, 0x89, 0x6f, 0x10, 0x4c, 0x89, 0x67, 0x18, 0x4c, 0x89, 0x6f, 0x20, 0x4c,
+    0x89, 0x77, 0x28, 0x4c, 0x89, 0x7f, 0x30, 0xc3,
+];
+const SAVE_WIN64: [u8; 36] = [
+    0x48, 0x89, 0x21, 0x48, 0x89, 0x59, 0x08, 0x48, 0x89, 0x69, 0x10, 0x4c, 0x89, 0x61, 0x18, 0x4c, 0x89, 0x69, 0x20, 0x4c,
+    0x89, 0x71, 0x28, 0x4c, 0x89, 0x79, 0x30, 0x48, 0x89, 0x71, 0x38, 0x48, 0x89, 0x79, 0x40, 0xc3,
+];
+const SAVE_A64: [u8; 36] = [
+    0xe9, 0x03, 0x00, 0x91, 0x09, 0x00, 0x00, 0xf9, 0x13, 0xd0, 0x00, 0xa9, 0x15, 0xd8, 0x01, 0xa9, 0x17, 0xe0, 0x02, 0xa9,
+    0x19, 0xe8, 0x03, 0xa9, 0x1b, 0xf0, 0x04, 0xa9, 0x1d, 0xf8, 0x05, 0xa9, 0xc0, 0x03, 0x5f, 0xd6,
+];
+const FIBER_START_X64: [u8; 62] = [
+    0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x89, 0x27, 0x48, 0x89, 0xf4,
+    0x57, 0x48, 0x83, 0xec, 0x08, 0x31, 0xed, 0x48, 0x89, 0xcf, 0x4c, 0x89, 0xc6, 0xff, 0xd2, 0x48,
+    0x83, 0xc4, 0x08, 0x5f, 0x48, 0x89, 0x47, 0x10, 0x48, 0xc7, 0x47, 0x18, 0x01, 0x00, 0x00, 0x00,
+    0x48, 0x8b, 0x27, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0x5d, 0xc3,
+];
+const FIBER_SWITCH_X64: [u8; 27] = [
+    0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x89, 0x27, 0x48, 0x89, 0xf4,
+    0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0x5d, 0xc3,
+];
+const FIBER_START_WIN64: [u8; 311] = [
+    0x4c, 0x8b, 0x54, 0x24, 0x28, 0x55, 0x53, 0x57, 0x56, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41,
+    0x57, 0x48, 0x81, 0xec, 0xa0, 0x00, 0x00, 0x00, 0x0f, 0x11, 0x34, 0x24, 0x0f, 0x11, 0x7c, 0x24,
+    0x10, 0x44, 0x0f, 0x11, 0x44, 0x24, 0x20, 0x44, 0x0f, 0x11, 0x4c, 0x24, 0x30, 0x44, 0x0f, 0x11,
+    0x54, 0x24, 0x40, 0x44, 0x0f, 0x11, 0x5c, 0x24, 0x50, 0x44, 0x0f, 0x11, 0x64, 0x24, 0x60, 0x44,
+    0x0f, 0x11, 0x6c, 0x24, 0x70, 0x44, 0x0f, 0x11, 0xb4, 0x24, 0x80, 0x00, 0x00, 0x00, 0x44, 0x0f,
+    0x11, 0xbc, 0x24, 0x90, 0x00, 0x00, 0x00, 0x65, 0xff, 0x34, 0x25, 0x08, 0x00, 0x00, 0x00, 0x65,
+    0xff, 0x34, 0x25, 0x10, 0x00, 0x00, 0x00, 0x65, 0xff, 0x34, 0x25, 0x78, 0x14, 0x00, 0x00, 0x48,
+    0x89, 0x21, 0x48, 0x8b, 0x42, 0xf8, 0x65, 0x48, 0x89, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00, 0x48,
+    0x8b, 0x42, 0xf0, 0x65, 0x48, 0x89, 0x04, 0x25, 0x78, 0x14, 0x00, 0x00, 0x65, 0x48, 0x89, 0x14,
+    0x25, 0x08, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x62, 0xf0, 0x51, 0x52, 0x48, 0x83, 0xec, 0x20, 0x31,
+    0xed, 0x4c, 0x89, 0xc9, 0x4c, 0x89, 0xd2, 0x41, 0xff, 0xd0, 0x48, 0x83, 0xc4, 0x20, 0x5a, 0x59,
+    0x65, 0x4c, 0x8b, 0x14, 0x25, 0x10, 0x00, 0x00, 0x00, 0x4c, 0x89, 0x52, 0xf8, 0x48, 0x89, 0x41,
+    0x10, 0x48, 0xc7, 0x41, 0x18, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x21, 0x65, 0x8f, 0x04, 0x25,
+    0x78, 0x14, 0x00, 0x00, 0x65, 0x8f, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00, 0x65, 0x8f, 0x04, 0x25,
+    0x08, 0x00, 0x00, 0x00, 0x0f, 0x10, 0x34, 0x24, 0x0f, 0x10, 0x7c, 0x24, 0x10, 0x44, 0x0f, 0x10,
+    0x44, 0x24, 0x20, 0x44, 0x0f, 0x10, 0x4c, 0x24, 0x30, 0x44, 0x0f, 0x10, 0x54, 0x24, 0x40, 0x44,
+    0x0f, 0x10, 0x5c, 0x24, 0x50, 0x44, 0x0f, 0x10, 0x64, 0x24, 0x60, 0x44, 0x0f, 0x10, 0x6c, 0x24,
+    0x70, 0x44, 0x0f, 0x10, 0xb4, 0x24, 0x80, 0x00, 0x00, 0x00, 0x44, 0x0f, 0x10, 0xbc, 0x24, 0x90,
+    0x00, 0x00, 0x00, 0x48, 0x81, 0xc4, 0xa0, 0x00, 0x00, 0x00, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d,
+    0x41, 0x5c, 0x5e, 0x5f, 0x5b, 0x5d, 0xc3,
+];
+const FIBER_SWITCH_WIN64: [u8; 219] = [
+    0x55, 0x53, 0x57, 0x56, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xec, 0xa0,
+    0x00, 0x00, 0x00, 0x0f, 0x11, 0x34, 0x24, 0x0f, 0x11, 0x7c, 0x24, 0x10, 0x44, 0x0f, 0x11, 0x44,
+    0x24, 0x20, 0x44, 0x0f, 0x11, 0x4c, 0x24, 0x30, 0x44, 0x0f, 0x11, 0x54, 0x24, 0x40, 0x44, 0x0f,
+    0x11, 0x5c, 0x24, 0x50, 0x44, 0x0f, 0x11, 0x64, 0x24, 0x60, 0x44, 0x0f, 0x11, 0x6c, 0x24, 0x70,
+    0x44, 0x0f, 0x11, 0xb4, 0x24, 0x80, 0x00, 0x00, 0x00, 0x44, 0x0f, 0x11, 0xbc, 0x24, 0x90, 0x00,
+    0x00, 0x00, 0x65, 0xff, 0x34, 0x25, 0x08, 0x00, 0x00, 0x00, 0x65, 0xff, 0x34, 0x25, 0x10, 0x00,
+    0x00, 0x00, 0x65, 0xff, 0x34, 0x25, 0x78, 0x14, 0x00, 0x00, 0x48, 0x89, 0x21, 0x48, 0x89, 0xd4,
+    0x65, 0x8f, 0x04, 0x25, 0x78, 0x14, 0x00, 0x00, 0x65, 0x8f, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00,
+    0x65, 0x8f, 0x04, 0x25, 0x08, 0x00, 0x00, 0x00, 0x0f, 0x10, 0x34, 0x24, 0x0f, 0x10, 0x7c, 0x24,
+    0x10, 0x44, 0x0f, 0x10, 0x44, 0x24, 0x20, 0x44, 0x0f, 0x10, 0x4c, 0x24, 0x30, 0x44, 0x0f, 0x10,
+    0x54, 0x24, 0x40, 0x44, 0x0f, 0x10, 0x5c, 0x24, 0x50, 0x44, 0x0f, 0x10, 0x64, 0x24, 0x60, 0x44,
+    0x0f, 0x10, 0x6c, 0x24, 0x70, 0x44, 0x0f, 0x10, 0xb4, 0x24, 0x80, 0x00, 0x00, 0x00, 0x44, 0x0f,
+    0x10, 0xbc, 0x24, 0x90, 0x00, 0x00, 0x00, 0x48, 0x81, 0xc4, 0xa0, 0x00, 0x00, 0x00, 0x41, 0x5f,
+    0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5e, 0x5f, 0x5b, 0x5d, 0xc3,
+];
+const FIBER_START_A64: [u8; 148] = [
+    0xff, 0x83, 0x02, 0xd1, 0xf3, 0x53, 0x00, 0xa9, 0xf5, 0x5b, 0x01, 0xa9, 0xf7, 0x63, 0x02, 0xa9,
+    0xf9, 0x6b, 0x03, 0xa9, 0xfb, 0x73, 0x04, 0xa9, 0xfd, 0x7b, 0x05, 0xa9, 0xe8, 0x27, 0x06, 0x6d,
+    0xea, 0x2f, 0x07, 0x6d, 0xec, 0x37, 0x08, 0x6d, 0xee, 0x3f, 0x09, 0x6d, 0xe9, 0x03, 0x00, 0x91,
+    0x09, 0x00, 0x00, 0xf9, 0x3f, 0x00, 0x00, 0x91, 0xe0, 0x0f, 0x1f, 0xf8, 0xfd, 0x03, 0x1f, 0xaa,
+    0xe0, 0x03, 0x03, 0xaa, 0xe1, 0x03, 0x04, 0xaa, 0x40, 0x00, 0x3f, 0xd6, 0xe9, 0x07, 0x41, 0xf8,
+    0x20, 0x09, 0x00, 0xf9, 0x2a, 0x00, 0x80, 0xd2, 0x2a, 0x0d, 0x00, 0xf9, 0x2a, 0x01, 0x40, 0xf9,
+    0x5f, 0x01, 0x00, 0x91, 0xf3, 0x53, 0x40, 0xa9, 0xf5, 0x5b, 0x41, 0xa9, 0xf7, 0x63, 0x42, 0xa9,
+    0xf9, 0x6b, 0x43, 0xa9, 0xfb, 0x73, 0x44, 0xa9, 0xfd, 0x7b, 0x45, 0xa9, 0xe8, 0x27, 0x46, 0x6d,
+    0xea, 0x2f, 0x47, 0x6d, 0xec, 0x37, 0x48, 0x6d, 0xee, 0x3f, 0x49, 0x6d, 0xff, 0x83, 0x02, 0x91,
+    0xc0, 0x03, 0x5f, 0xd6,
+];
+const FIBER_SWITCH_A64: [u8; 104] = [
+    0xff, 0x83, 0x02, 0xd1, 0xf3, 0x53, 0x00, 0xa9, 0xf5, 0x5b, 0x01, 0xa9, 0xf7, 0x63, 0x02, 0xa9,
+    0xf9, 0x6b, 0x03, 0xa9, 0xfb, 0x73, 0x04, 0xa9, 0xfd, 0x7b, 0x05, 0xa9, 0xe8, 0x27, 0x06, 0x6d,
+    0xea, 0x2f, 0x07, 0x6d, 0xec, 0x37, 0x08, 0x6d, 0xee, 0x3f, 0x09, 0x6d, 0xe9, 0x03, 0x00, 0x91,
+    0x09, 0x00, 0x00, 0xf9, 0x3f, 0x00, 0x00, 0x91, 0xf3, 0x53, 0x40, 0xa9, 0xf5, 0x5b, 0x41, 0xa9,
+    0xf7, 0x63, 0x42, 0xa9, 0xf9, 0x6b, 0x43, 0xa9, 0xfb, 0x73, 0x44, 0xa9, 0xfd, 0x7b, 0x45, 0xa9,
+    0xe8, 0x27, 0x46, 0x6d, 0xea, 0x2f, 0x47, 0x6d, 0xec, 0x37, 0x48, 0x6d, 0xee, 0x3f, 0x49, 0x6d,
+    0xff, 0x83, 0x02, 0x91, 0xc0, 0x03, 0x5f, 0xd6,
+];
+
 
 /// Define the module's `coil_rc_last(ctx, word)`, which an inline
 /// decrement calls when it reads the last owner of an object word: the
@@ -5481,6 +6916,18 @@ struct Lower<'a> {
     direct_externs: bool,
     /// This body calls an extern function through the runtime.
     runtime_ffi: bool,
+    /// In a function of the runtime written in Coil ([`define_runtime`]):
+    /// the runtime's functions it calls, by label, and the C functions it
+    /// calls, by symbol; each with whether it returns a word.
+    rt_calls: HashMap<compiler::native_mir::Label, (FuncRef, bool)>,
+    c_calls: HashMap<String, (FuncRef, bool)>,
+    /// The runtime's calls through a function pointer: each
+    /// `coil_rt_call<N>` it declares, by symbol, the signature of the
+    /// function its first argument names ([`RT_INDIRECT`]).
+    rt_indirect: HashMap<String, cranelift_codegen::ir::SigRef>,
+    /// The data a body of the runtime names, by the C function that gives
+    /// its address ([`RT_GLOBAL`], [`RT_DATA`]).
+    rt_data: HashMap<String, cranelift_codegen::ir::GlobalValue>,
     /// The source locations its instructions carry: a `SourceLoc` is an
     /// index into it ([`Lower::at`]).
     src_locs: Vec<common::DebugLoc>,
@@ -5518,6 +6965,8 @@ struct Lower<'a> {
     unwind: FuncRef,
     print: FuncRef,
     host: FuncRef,
+    /// [`Ids::host_families`] in this body.
+    host_families: HashMap<u16, FuncRef>,
     ffi: FuncRef,
     vector: FuncRef,
     call_value: FuncRef,
@@ -5525,6 +6974,7 @@ struct Lower<'a> {
     coro_done: FuncRef,
     gen_yield: FuncRef,
     collect: FuncRef,
+    still: Option<(FuncRef, cranelift_codegen::ir::GlobalValue)>,
     panic: FuncRef,
     ffi_arg: FuncRef,
     ffi_done: FuncRef,
@@ -5799,6 +7249,12 @@ impl<'a> Lower<'a> {
         let unwind = module.declare_func_in_func(ids.unwind, func);
         let print = module.declare_func_in_func(ids.print, func);
         let host = module.declare_func_in_func(ids.host, func);
+        let mut family_refs = HashMap::default();
+        let host_families = ids
+            .host_families
+            .iter()
+            .map(|(&native, &id)| (native, *family_refs.entry(id).or_insert_with(|| module.declare_func_in_func(id, func))))
+            .collect();
         let ffi = module.declare_func_in_func(ids.ffi, func);
         let vector = module.declare_func_in_func(ids.vector, func);
         let call_value = module.declare_func_in_func(ids.call_value, func);
@@ -5806,6 +7262,7 @@ impl<'a> Lower<'a> {
         let coro_done = module.declare_func_in_func(ids.coro_done, func);
         let gen_yield = module.declare_func_in_func(ids.gen_yield, func);
         let collect = module.declare_func_in_func(ids.collect, func);
+        let still = ids.still.filter(|_| plan.stills).map(|(f, global)| (module.declare_func_in_func(f, func), module.declare_data_in_func(global, func)));
         let panic = module.declare_func_in_func(ids.panic, func);
         let ffi_arg = module.declare_func_in_func(ids.ffi_arg, func);
         let ffi_done = module.declare_func_in_func(ids.ffi_done, func);
@@ -5849,7 +7306,8 @@ impl<'a> Lower<'a> {
             8 * (common::PACKED_KIND_WORDS as u32 + 3),
             3,
         ));
-        let ret = func.signature.returns[0].value_type;
+        // A runtime entry ([`define_runtime_entries`]) may return nothing.
+        let ret = func.signature.returns.first().map_or(types::I64, |r| r.value_type);
         let ret_hi = func.signature.returns.get(1).map(|r| r.value_type);
         let ret_more: Vec<Type> = func.signature.returns.iter().skip(2).map(|r| r.value_type).collect();
         let mut b = FunctionBuilder::new(func, fbc);
@@ -5885,6 +7343,10 @@ impl<'a> Lower<'a> {
             c_abi: CAbi::of(module.isa()),
             direct_externs: true,
             runtime_ffi: false,
+            rt_calls: HashMap::default(),
+            c_calls: HashMap::default(),
+            rt_indirect: HashMap::default(),
+            rt_data: HashMap::default(),
             cow,
             cow_field,
             cow_index,
@@ -5916,6 +7378,7 @@ impl<'a> Lower<'a> {
             unwind,
             print,
             host,
+            host_families,
             ffi,
             vector,
             call_value,
@@ -5923,6 +7386,7 @@ impl<'a> Lower<'a> {
         coro_done,
         gen_yield,
             collect,
+            still,
             panic,
             ffi_arg,
             ffi_done,
@@ -6144,6 +7608,30 @@ impl<'a> Lower<'a> {
         self.drop_views();
         // A heap still over its cap after a full collection stops the call.
         self.bail_on_helper();
+        self.b.ins().jump(go, &[]);
+        self.b.switch_to_block(go);
+    }
+
+    /// At the header of a long loop with no safepoint: while a collector on
+    /// another thread waits, stand still for it. Nothing runs here
+    /// meanwhile, and only garbage goes.
+    fn still_poll(&mut self) {
+        let Some((still, global)) = self.still else { return };
+        let at = self.b.ins().symbol_value(types::I64, global);
+        let at = self.b.ins().iadd_imm_s(at, i64::from(RT_GLOBAL_STILL));
+        let waits = self.b.ins().atomic_load(types::I64, MemFlagsData::trusted(), at);
+        let cold = self.b.create_block();
+        let go = self.b.create_block();
+        self.b.ins().brif(waits, cold, &[], go, &[]);
+        self.b.set_cold_block(cold);
+        self.b.switch_to_block(cold);
+        let cx = self.cx();
+        self.b.ins().call(still, &[cx]);
+        if self.plan.born_traced {
+            // The collector sees this frame's words: the arrays are among
+            // them, not only their storage.
+            self.drop_views();
+        }
         self.b.ins().jump(go, &[]);
         self.b.switch_to_block(go);
     }
@@ -8545,6 +10033,10 @@ impl<'a> Lower<'a> {
         } else {
             HashSet::default()
         };
+        let stills: HashSet<BlockId> = match self.still {
+            Some(_) => compiler::native_mir::long_headers(f).into_iter().filter(|h| !headers.contains(h)).collect(),
+            None => HashSet::default(),
+        };
         let mut fixed: Vec<ValueId> = self.fixed_strs.iter().copied().collect();
         fixed.sort_unstable();
         for s in fixed {
@@ -8567,7 +10059,7 @@ impl<'a> Lower<'a> {
         let guards = if array_slots().inline_view { guard_loops(f, &preds, &viewed, &self.singles, Some(self)) } else { Vec::new() };
         let dispatch: Vec<Block> = guards.iter().map(|_| self.b.create_block()).collect();
         let slow_headers: Vec<Block> = guards.iter().map(|g| self.blocks[g.header.index()]).collect();
-        let cx_blocks = BlockCx { bound_array: None, preds: &preds, headers: &headers, spins: &spins, dropped_in: &dropped_in, viewed: &viewed };
+        let cx_blocks = BlockCx { bound_array: None, preds: &preds, headers: &headers, spins: &spins, stills: &stills, dropped_in: &dropped_in, viewed: &viewed };
         for blk in &f.blocks {
             for (k, g) in guards.iter().enumerate() {
                 let to = if g.body.contains(&blk.id) { slow_headers[k] } else { dispatch[k] };
@@ -8730,6 +10222,8 @@ impl<'a> Lower<'a> {
         if headers.contains(&blk.id) {
             self.at(None);
             self.safepoint();
+        } else if cx.stills.contains(&blk.id) {
+            self.still_poll();
         }
         // A `MatchPayload` of a payload the block's `JumpIfMatch` binds
         // belongs to the taken edge, where the terminator binds it: run here, it would read the payload
@@ -11196,6 +12690,15 @@ impl<'a> Lower<'a> {
             };
             self.b.ins().store(mem, x, at, (i * 8) as i32);
         }
+        if !region
+            && let MirAllocKind::Object { type_id, .. } = kind
+            && self.plan.owned_types.contains(&type_id)
+        {
+            let cx = self.cx();
+            let rt = self.b.ins().load(types::I64, mem, cx, std::mem::offset_of!(machine::native::NativeCtx, rt) as i32);
+            let number = self.b.ins().uload8(types::I32, mem, rt, COIL_RT_NUMBER);
+            self.b.ins().istore8(mem, number, at, COIL_HEADER_OWNER);
+        }
         // Each payload word that names an object gains an owner, as the
         // runtime's allocation counts them (an instance's fields are stored
         // after it is made), but for one the frame's owner moves into.
@@ -12944,6 +14447,9 @@ impl<'a> Lower<'a> {
 
     fn host_call_with_wait(&mut self, f: &MirFunc, native_id: u16, layout: u8, args: &[ValueId],
         wait: Option<WaitRecord>) -> cranelift_codegen::ir::Value {
+        if !self.plan.rt_funcs.is_empty() {
+            self.plan.rt_host_calls.borrow_mut().entry(native_id).or_insert_with(|| f.name.clone());
+        }
         let fp = self.b.ins().iconst(types::I64, i64::from(native_id));
         let lay = self.b.ins().iconst(types::I64, i64::from(layout));
         let p = self.words_slot(f, args);
@@ -12954,7 +14460,8 @@ impl<'a> Lower<'a> {
         let roots = if collect { self.epoch_mark() } else { None };
         let prev = if collect { Some(self.push_record(wait)) } else { None };
         let cx = self.cx();
-        let call = self.b.ins().call(self.host, &[cx, fp, lay, p, n]);
+        let host = self.host_families.get(&native_id).copied().unwrap_or(self.host);
+        let call = self.b.ins().call(host, &[cx, fp, lay, p, n]);
         let w = self.b.inst_results(call)[0];
         if let Some(prev) = prev {
             self.pop_call(prev);
@@ -13064,10 +14571,7 @@ impl<'a> Lower<'a> {
     /// chunks folded in a loop, then the last 1 to 8 bytes as one word
     /// (unaligned loads inside the string's bytes only).
     fn inline_hash_bytes(&mut self, s: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
-        use machine::hash_seed::{COMBINE_K, MIX_K};
         let t = MemFlagsData::trusted();
-        let mut bytes = MemFlagsData::new();
-        bytes.set_notrap();
         let (p, n) = if machine::native::string_slots().inline_view {
             self.inline_str_view(s)
         } else {
@@ -13079,74 +14583,7 @@ impl<'a> Lower<'a> {
         };
         let cx = self.cx();
         let seed = self.b.ins().load(types::I64, t, cx, machine::native::NATIVE_CTX_HASH_SEED);
-        let key = self.b.ins().rotl_imm_u(seed, 32);
-        let key = self.b.ins().bxor_imm_s(key, COMBINE_K as i64);
-        let a0 = self.b.ins().bxor_imm_s(seed, MIX_K as i64);
-        let a0 = self.b.ins().bxor(a0, n);
-        let fold = |this: &mut Self, x: cranelift_codegen::ir::Value, k: cranelift_codegen::ir::Value| {
-            let lo = this.b.ins().imul(x, k);
-            let hi = this.b.ins().umulhi(x, k);
-            this.b.ins().bxor(lo, hi)
-        };
-        // while i + 8 < n: a = fold(a ^ word(i), key)
-        let (head, body, tail) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
-        self.b.append_block_param(head, types::I64);
-        self.b.append_block_param(head, types::I64);
-        self.b.append_block_param(tail, types::I64);
-        let zero = self.b.ins().iconst(types::I64, 0);
-        self.b.ins().jump(head, &[zero.into(), a0.into()]);
-        self.b.switch_to_block(head);
-        let (i, a) = (self.b.block_params(head)[0], self.b.block_params(head)[1]);
-        let i8 = self.b.ins().iadd_imm_s(i, 8);
-        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, i8, n);
-        self.b.ins().brif(more, body, &[], tail, &[a.into()]);
-        self.b.switch_to_block(body);
-        let at = self.b.ins().iadd(p, i);
-        let w = self.b.ins().load(types::I64, bytes, at, 0);
-        let x = self.b.ins().bxor(a, w);
-        let a1 = fold(self, x, key);
-        self.b.ins().jump(head, &[i8.into(), a1.into()]);
-        // The last word: 8+ bytes, 4 to 7, 1 to 3, or none.
-        self.b.switch_to_block(tail);
-        let a = self.b.block_params(tail)[0];
-        let (long, mid_or_short, mid, short_or_none, short, done) =
-            (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
-        self.b.append_block_param(done, types::I64);
-        let ge8 = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, 8);
-        self.b.ins().brif(ge8, long, &[], mid_or_short, &[]);
-        self.b.switch_to_block(long);
-        let end = self.b.ins().iadd(p, n);
-        let w = self.b.ins().load(types::I64, bytes, end, -8);
-        self.b.ins().jump(done, &[w.into()]);
-        self.b.switch_to_block(mid_or_short);
-        let ge4 = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, 4);
-        self.b.ins().brif(ge4, mid, &[], short_or_none, &[]);
-        self.b.switch_to_block(mid);
-        let lo = self.b.ins().uload32(bytes, p, 0);
-        let end = self.b.ins().iadd(p, n);
-        let hi = self.b.ins().uload32(bytes, end, -4);
-        let hi = self.b.ins().ishl_imm_u(hi, 32);
-        let w = self.b.ins().bor(lo, hi);
-        self.b.ins().jump(done, &[w.into()]);
-        self.b.switch_to_block(short_or_none);
-        self.b.ins().brif(n, short, &[], done, &[zero.into()]);
-        self.b.switch_to_block(short);
-        let b0 = self.b.ins().uload8(types::I64, bytes, p, 0);
-        let half = self.b.ins().ushr_imm_u(n, 1);
-        let at = self.b.ins().iadd(p, half);
-        let b1 = self.b.ins().uload8(types::I64, bytes, at, 0);
-        let b1 = self.b.ins().ishl_imm_u(b1, 8);
-        let end = self.b.ins().iadd(p, n);
-        let b2 = self.b.ins().uload8(types::I64, bytes, end, -1);
-        let b2 = self.b.ins().ishl_imm_u(b2, 16);
-        let w = self.b.ins().bor(b0, b1);
-        let w = self.b.ins().bor(w, b2);
-        self.b.ins().jump(done, &[w.into()]);
-        self.b.switch_to_block(done);
-        let w = self.b.block_params(done)[0];
-        let x = self.b.ins().bxor(a, w);
-        let h = fold(self, x, key);
-        self.b.ins().band_imm_u(h, 0xFFFF_FFFF)
+        emit_string_hash(&mut self.b, p, n, seed)
     }
 
     /// `hash_combine(acc, h)` in place, as `machine::hash_seed::combine`
@@ -14186,6 +15623,87 @@ impl<'a> Lower<'a> {
 
     /// [`Self::emit_hook_with`] of hook body `hook`, which returns a word
     /// when `ret`.
+    /// An op of the runtime written in Coil ([`RT_OPS`]) on words.
+    fn rt_op(&mut self, symbol: &str, a: &[cranelift_codegen::ir::Value]) -> cranelift_codegen::ir::Value {
+        let t = MemFlagsData::new();
+        let f = |this: &mut Self, x| this.b.ins().bitcast(types::F64, t, x);
+        let w = |this: &mut Self, x| this.b.ins().bitcast(types::I64, t, x);
+        if let Some(c) = rt_libm(symbol) {
+            let (callee, _) = self.c_calls[c];
+            let xs: Vec<_> = a.iter().map(|&x| f(self, x)).collect();
+            let call = self.b.ins().call(callee, &xs);
+            let r = self.b.inst_results(call)[0];
+            return w(self, r);
+        }
+        match symbol {
+            "coil_rt_sdiv" => return self.b.ins().sdiv(a[0], a[1]),
+            "coil_rt_srem" => return self.b.ins().srem(a[0], a[1]),
+            "coil_rt_udiv" => return self.b.ins().udiv(a[0], a[1]),
+            "coil_rt_urem" => return self.b.ins().urem(a[0], a[1]),
+            "coil_rt_umulh" => return self.b.ins().umulhi(a[0], a[1]),
+            "coil_rt_hash_bytes" => return emit_string_hash(&mut self.b, a[0], a[1], a[2]),
+            _ => {}
+        }
+        match symbol {
+            "coil_rt_fadd" | "coil_rt_fsub" | "coil_rt_fmul" | "coil_rt_fdiv" => {
+                let (x, y) = (f(self, a[0]), f(self, a[1]));
+                let r = match symbol {
+                    "coil_rt_fadd" => self.b.ins().fadd(x, y),
+                    "coil_rt_fsub" => self.b.ins().fsub(x, y),
+                    "coil_rt_fmul" => self.b.ins().fmul(x, y),
+                    _ => self.b.ins().fdiv(x, y),
+                };
+                w(self, r)
+            }
+            "coil_rt_fneg" => {
+                let x = f(self, a[0]);
+                let r = self.b.ins().fneg(x);
+                w(self, r)
+            }
+            "coil_rt_fcmp" => {
+                let (x, y) = (f(self, a[0]), f(self, a[1]));
+                let uno = self.b.ins().fcmp(FloatCC::Unordered, x, y);
+                let lt = self.b.ins().fcmp(FloatCC::LessThan, x, y);
+                let gt = self.b.ins().fcmp(FloatCC::GreaterThan, x, y);
+                let (two, m1, one, zero) = (
+                    self.b.ins().iconst(types::I64, 2),
+                    self.b.ins().iconst(types::I64, -1),
+                    self.b.ins().iconst(types::I64, 1),
+                    self.b.ins().iconst(types::I64, 0),
+                );
+                let r = self.b.ins().select(gt, one, zero);
+                let r = self.b.ins().select(lt, m1, r);
+                self.b.ins().select(uno, two, r)
+            }
+            "coil_rt_i2f" => {
+                let r = self.b.ins().fcvt_from_sint(types::F64, a[0]);
+                w(self, r)
+            }
+            "coil_rt_f2i" => {
+                let x = f(self, a[0]);
+                self.b.ins().fcvt_to_sint_sat(types::I64, x)
+            }
+            "coil_rt_round32" => {
+                let x = f(self, a[0]);
+                let s = self.b.ins().fdemote(types::F32, x);
+                let r = self.b.ins().fpromote(types::F64, s);
+                w(self, r)
+            }
+            "coil_rt_widen32" => {
+                let lo = self.b.ins().ireduce(types::I32, a[0]);
+                let s = self.b.ins().bitcast(types::F32, t, lo);
+                let r = self.b.ins().fpromote(types::F64, s);
+                w(self, r)
+            }
+            _ => {
+                let x = f(self, a[0]);
+                let s = self.b.ins().fdemote(types::F32, x);
+                let bits = self.b.ins().bitcast(types::I32, t, s);
+                self.b.ins().uextend(types::I64, bits)
+            }
+        }
+    }
+
     fn emit_hook_body(&mut self, hook: &MirFunc, ret: bool, args: &[(cranelift_codegen::ir::Value, Option<i64>)], zero: Option<Block>) -> Option<cranelift_codegen::ir::Value> {
         // A class's tagged slot trailer stores its mask after a packed
         // u16 slot number. Never promise natural alignment for that load.
@@ -14370,6 +15888,12 @@ impl<'a> Lower<'a> {
                                     _ => self.b.ins().imul(a[0], a[1]),
                                 }
                             }
+                            common::NUM_MUL_FITS_ID => {
+                                let (_, over) = self.b.ins().smul_overflow(a[0], a[1]);
+                                let fits = self.b.ins().icmp_imm_s(IntCC::Equal, over, 0);
+                                self.b.ins().uextend(types::I64, fits)
+                            }
+                            common::NUM_WRAPPING_NEG_ID => self.b.ins().ineg(a[0]),
                             common::MEM_COUNTERS_ID | common::MEM_BUMPS_ID => {
                                 let at = if *native_id == common::MEM_COUNTERS_ID { machine::native::NATIVE_CTX_ALLOC_COUNTS } else { machine::native::NATIVE_CTX_ALLOC_BUMPS };
                                 let cx = self.cx();
@@ -14454,13 +15978,48 @@ impl<'a> Lower<'a> {
                                 let lay = self.b.ins().iconst(types::I64, i64::from(*layout));
                                 let n = self.b.ins().iconst(types::I64, a.len() as i64);
                                 let cx = self.cx();
-                                let call = self.b.ins().call(self.host, &[cx, fp, lay, p, n]);
+                                let host = self.host_families.get(native_id).copied().unwrap_or(self.host);
+                                let call = self.b.ins().call(host, &[cx, fp, lay, p, n]);
                                 self.b.inst_results(call)[0]
                             }
                             id => panic!("hook {}: host native {id} is not a hook's", hook.name),
                         };
                         (*dest, x)
                     }
+                    // The runtime written in Coil ([`define_runtime`]): its
+                    // functions and C functions are direct calls; the
+                    // statics an extern call reads its handle from are
+                    // never read.
+                    MirInst::Call { dest, dest_hi: None, target, args, .. } if self.rt_calls.contains_key(target) => {
+                        let (callee, word) = self.rt_calls[target];
+                        let a: Vec<_> = args.iter().map(v).collect();
+                        let call = self.b.ins().call(callee, &a);
+                        let x = if word { self.b.inst_results(call)[0] } else { self.b.ins().iconst(types::I64, 0) };
+                        (*dest, x)
+                    }
+                    MirInst::ExternCall { dest, sig, args } if self.rt_indirect.contains_key(&sig.symbol) => {
+                        let a: Vec<_> = args[3..].iter().map(v).collect();
+                        let call = self.b.ins().call_indirect(self.rt_indirect[&sig.symbol], a[0], &a[1..]);
+                        (*dest, self.b.inst_results(call)[0])
+                    }
+                    MirInst::ExternCall { dest, sig, .. } if self.rt_data.contains_key(&sig.symbol) => {
+                        (*dest, self.b.ins().symbol_value(types::I64, self.rt_data[&sig.symbol]))
+                    }
+                    MirInst::ExternCall { dest, sig, .. } if sig.symbol.starts_with(RT_CODE) => {
+                        (*dest, self.b.ins().func_addr(types::I64, self.c_calls[&sig.symbol].0))
+                    }
+                    MirInst::ExternCall { dest, sig, args } if rt_builtin(&sig.symbol) => {
+                        let a: Vec<_> = args[3..].iter().map(v).collect();
+                        (*dest, self.rt_op(&sig.symbol, &a))
+                    }
+                    MirInst::ExternCall { dest, sig, args } if self.c_calls.contains_key(&sig.symbol) => {
+                        let (callee, word) = self.c_calls[&sig.symbol];
+                        let a: Vec<_> = args[3..].iter().map(v).collect();
+                        let call = self.b.ins().call(callee, &a);
+                        let x = if word { self.b.inst_results(call)[0] } else { self.b.ins().iconst(types::I64, 0) };
+                        (*dest, x)
+                    }
+                    MirInst::LoadStatic { dest, .. } if !self.c_calls.is_empty() || hook.name.starts_with("coil_rt::") => (*dest, self.b.ins().iconst(types::I64, 0)),
                     other => panic!("hook {}: {other:?} is not a hook's", hook.name),
                 };
                 vals.insert(out.0, out.1);
@@ -15308,6 +16867,87 @@ fn int_cc(op: MirCmpOp) -> IntCC {
         MirCmpOp::UGt => IntCC::UnsignedGreaterThan,
         MirCmpOp::UGe => IntCC::UnsignedGreaterThanOrEqual,
     }
+}
+
+/// Shared ObjString content hash for a validated byte view. The caller
+/// supplies the process seed and is responsible for any object cache.
+fn emit_string_hash(
+    b: &mut FunctionBuilder<'_>,
+    p: cranelift_codegen::ir::Value,
+    n: cranelift_codegen::ir::Value,
+    seed: cranelift_codegen::ir::Value,
+) -> cranelift_codegen::ir::Value {
+    use machine::hash_seed::{COMBINE_K, MIX_K};
+    let mut bytes = MemFlagsData::new();
+    bytes.set_notrap();
+    let key = b.ins().rotl_imm_u(seed, 32);
+    let key = b.ins().bxor_imm_s(key, COMBINE_K as i64);
+    let a0 = b.ins().bxor_imm_s(seed, MIX_K as i64);
+    let a0 = b.ins().bxor(a0, n);
+    let fold = |this: &mut FunctionBuilder<'_>, x: cranelift_codegen::ir::Value, k: cranelift_codegen::ir::Value| {
+        let lo = this.ins().imul(x, k);
+        let hi = this.ins().umulhi(x, k);
+        this.ins().bxor(lo, hi)
+    };
+    // while i + 8 < n: a = fold(a ^ word(i), key)
+    let (head, body, tail) = (b.create_block(), b.create_block(), b.create_block());
+    b.append_block_param(head, types::I64);
+    b.append_block_param(head, types::I64);
+    b.append_block_param(tail, types::I64);
+    let zero = b.ins().iconst(types::I64, 0);
+    b.ins().jump(head, &[zero.into(), a0.into()]);
+    b.switch_to_block(head);
+    let (i, a) = (b.block_params(head)[0], b.block_params(head)[1]);
+    let i8 = b.ins().iadd_imm_s(i, 8);
+    let more = b.ins().icmp(IntCC::UnsignedLessThan, i8, n);
+    b.ins().brif(more, body, &[], tail, &[a.into()]);
+    b.switch_to_block(body);
+    let at = b.ins().iadd(p, i);
+    let w = b.ins().load(types::I64, bytes, at, 0);
+    let x = b.ins().bxor(a, w);
+    let a1 = fold(b, x, key);
+    b.ins().jump(head, &[i8.into(), a1.into()]);
+    // The last word: 8+ bytes, 4 to 7, 1 to 3, or none.
+    b.switch_to_block(tail);
+    let a = b.block_params(tail)[0];
+    let (long, mid_or_short, mid, short_or_none, short, done) =
+        (b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block());
+    b.append_block_param(done, types::I64);
+    let ge8 = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, 8);
+    b.ins().brif(ge8, long, &[], mid_or_short, &[]);
+    b.switch_to_block(long);
+    let end = b.ins().iadd(p, n);
+    let w = b.ins().load(types::I64, bytes, end, -8);
+    b.ins().jump(done, &[w.into()]);
+    b.switch_to_block(mid_or_short);
+    let ge4 = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, 4);
+    b.ins().brif(ge4, mid, &[], short_or_none, &[]);
+    b.switch_to_block(mid);
+    let lo = b.ins().uload32(bytes, p, 0);
+    let end = b.ins().iadd(p, n);
+    let hi = b.ins().uload32(bytes, end, -4);
+    let hi = b.ins().ishl_imm_u(hi, 32);
+    let w = b.ins().bor(lo, hi);
+    b.ins().jump(done, &[w.into()]);
+    b.switch_to_block(short_or_none);
+    b.ins().brif(n, short, &[], done, &[zero.into()]);
+    b.switch_to_block(short);
+    let b0 = b.ins().uload8(types::I64, bytes, p, 0);
+    let half = b.ins().ushr_imm_u(n, 1);
+    let at = b.ins().iadd(p, half);
+    let b1 = b.ins().uload8(types::I64, bytes, at, 0);
+    let b1 = b.ins().ishl_imm_u(b1, 8);
+    let end = b.ins().iadd(p, n);
+    let b2 = b.ins().uload8(types::I64, bytes, end, -1);
+    let b2 = b.ins().ishl_imm_u(b2, 16);
+    let w = b.ins().bor(b0, b1);
+    let w = b.ins().bor(w, b2);
+    b.ins().jump(done, &[w.into()]);
+    b.switch_to_block(done);
+    let w = b.block_params(done)[0];
+    let x = b.ins().bxor(a, w);
+    let h = fold(b, x, key);
+    b.ins().band_imm_u(h, 0xFFFF_FFFF)
 }
 
 #[cfg(test)]

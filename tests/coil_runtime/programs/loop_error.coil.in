@@ -1,0 +1,42 @@
+use env::exit;
+
+class Failure {
+    pub code: int,
+    pub first: string,
+    pub second: string,
+    pub line: int,
+}
+
+fn step(int n, int limit) -> Result<int, Failure> {
+    if n == limit {
+        raise new Failure(n, "first", "second", 42);
+    }
+    return n + 1;
+}
+
+fn walk(int last, int fail) -> Result<int, Failure> {
+    let n = 0;
+    while n < last {
+        n = step(n, fail)?;
+    }
+    return n;
+}
+
+fn check(int last, int fail) -> int {
+    return match walk(last, fail) {
+        Result::Ok(n) => n,
+        Result::Err(e) => {
+            if e.first != "first" || e.second != "second" || e.line != 42 {
+                return 99;
+            }
+            return 0 - e.code - 1;
+        },
+    };
+}
+
+fn main() {
+    if check(0, 0) != 0 || check(4, -1) != 4 || check(10, 0) != -1 || check(10, 7) != -8 {
+        exit(3);
+    }
+    exit(0);
+}

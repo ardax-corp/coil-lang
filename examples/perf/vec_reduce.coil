@@ -4,6 +4,7 @@
 // store: a map with its total and a product kept with its sum. Prints ns per call; the compiler runs each loop 8 lanes
 // at a time in one op (`mir/vec_loop.rs`).
 // @skip auto-par prints the nanoseconds each call took
+// @skip coil-runtime prints the nanoseconds each call took
 use clock::mono_nanos;
 use io::{stdout, write};
 use string::{format, to_bytes};

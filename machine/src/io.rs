@@ -457,11 +457,7 @@ pub(crate) fn is_unsent_stream(heap: &Heap, v: Value) -> bool {
 }
 
 /// The panic for using an [`alloc_unsent_stream`] placeholder.
-pub(crate) const UNSENT_STREAM_PANIC: &str = "this Stream is a static of the thread that \
-spawned this worker, and a file or socket stream cannot cross threads: only \
-stdin(), stdout() and stderr() can be used from a static in a thread::spawn \
-worker; open the stream in the worker, or send the data to the thread that \
-owns it over a channel";
+pub(crate) use common::UNSENT_STREAM_PANIC;
 
 pub fn stream_open(heap: &mut Heap, path: &str, mode: &str) -> Result<Value, IoErrorTag> {
     let handle =

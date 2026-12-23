@@ -524,6 +524,7 @@ dependencies = [
  "cranelift-object",
  "gimli 0.33.0",
  "machine",
+ "object 0.40.0",
  "rustc-hash",
  "sha2",
  "target-lexicon",

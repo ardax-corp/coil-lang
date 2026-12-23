@@ -1,0 +1,25 @@
+use env::exit;
+use io::fs::list_dir;
+
+fn count(string dir) -> int {
+    let names = list_dir(dir).ok() ?? [];
+    if names.len() == 0 {
+        return 0;
+    }
+    if names.len() != 14 ||
+       names[0] != ".dot" ||
+       names[1] != "a" ||
+       names[11] != "k" ||
+       names[12] != "π" ||
+       names[13] != "�" {
+        return -1;
+    }
+    return names.len();
+}
+
+fn main() {
+    if count("entries") != 14 || count("entries/a") != 0 || count("missing") != 0 {
+        exit(2);
+    }
+    exit(0);
+}

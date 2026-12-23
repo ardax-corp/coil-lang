@@ -1,0 +1,71 @@
+// @run ["in"] {"files": {"in": "0123456789abcdefghijπ"}}
+// @run ["in"] {"files": {"in": ""}}
+// @run ["in"]
+use string::format;
+use io::{open, read, close, stdout, write};
+use string::to_bytes;
+use env::{args, exit};
+
+#[inline(never)]
+fn consume(Vec<byte> buf, int got) -> int {
+    return prefix(buf, got);
+}
+
+#[inline(never)]
+fn prefix(Vec<byte> buf, int got) -> int {
+    let sum = 0;
+    let j = 0;
+    while j < got {
+        sum = sum + (buf[j] as int);
+        j = j + 1;
+    }
+    return sum;
+}
+
+fn scan(string path) -> Result<string, string> {
+    let s = match open(path, "r") {
+        Result::Ok(s) => s,
+        Result::Err(_) => raise "unavailable",
+    };
+    let buf: Vec<byte> = Vec::with_capacity(16);
+    let i = 0;
+    while i < 16 {
+        buf.push(0);
+        i = i + 1;
+    }
+    let n = 0;
+    let sum = 0;
+    while true {
+        let got = match read(s, buf) {
+            Result::Ok(Option::Some(k)) => k,
+            Result::Ok(Option::None) => 0,
+            Result::Err(_) => {
+                let _ = close(s);
+                raise "broken";
+            },
+        };
+        if got == 0 {
+            let _ = close(s);
+            return format("%i %i", n, sum);
+        }
+        sum = sum + consume(buf, got);
+        n = n + got;
+    }
+}
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    match scan(a[1]) {
+        Result::Ok(t) => {
+            let _ = write(stdout(), to_bytes(t));
+            exit(0);
+        },
+        Result::Err(e) => {
+            let _ = write(stdout(), to_bytes(e));
+            exit(23);
+        },
+    }
+}

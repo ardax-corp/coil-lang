@@ -1,0 +1,22 @@
+// Scheduler parity control (no tasks): the same two-helper shape with a
+// `defer` each, no `task` module use at all. Its strict AOT executable must
+// not contain the scheduler (scripts/scheduler_parity.py audits it).
+use io::sync::println;
+
+fn inner(int seed) -> int {
+    defer {
+        let _ = println("cleanup inner");
+    }
+    return seed * 5;
+}
+
+fn outer(int seed) -> int {
+    defer {
+        let _ = println("cleanup outer");
+    }
+    return inner(seed + 1) * 1000 + seed * 3;
+}
+
+fn main() {
+    let _ = println("result " + outer(7).show());
+}

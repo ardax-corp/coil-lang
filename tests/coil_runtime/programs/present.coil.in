@@ -1,0 +1,17 @@
+use env::exit;
+
+fn inc(int n) -> int {
+    return n + 1;
+}
+
+fn choose(Vec<string> names, Option<fn(int) -> int> convert) -> int {
+    let n = names.len();
+    return match convert {
+        Option::Some(f) => f(n),
+        Option::None => n,
+    };
+}
+
+fn main() {
+    exit(choose([], Option::Some(inc)));
+}

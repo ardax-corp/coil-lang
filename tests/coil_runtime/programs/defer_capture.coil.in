@@ -1,0 +1,25 @@
+// A defer that captures a string and frames that build text around it.
+// The normal edges read the captured value; only an unwind pad would read
+// its home, and strict code has none.
+use io::sync::println;
+
+fn inner(int seed, string who) -> int {
+    defer use (who) {
+        let _ = println("cleanup inner " + who);
+    }
+    let _ = println("enter inner " + who);
+    return seed * 5;
+}
+
+fn outer(int seed, string who) -> int {
+    defer use (who) {
+        let _ = println("cleanup outer " + who);
+    }
+    let got = inner(seed + 1, who);
+    let _ = println("return " + who);
+    return got * 1000 + seed * 3;
+}
+
+fn main() {
+    let _ = println("result " + outer(7, "a").show());
+}

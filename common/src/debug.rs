@@ -206,7 +206,22 @@ pub struct ProgramDebug {
     pub fn_locals: Vec<FnDebugLocals>,
 }
 
+/// The first line of an uncaught panic, before optional backtrace frames.
+pub fn panic_header(message: &str, location: Option<&str>) -> String {
+    match location {
+        Some(loc) => format!("panic: {message} at {loc}"),
+        None => format!("panic: {message}"),
+    }
+}
+
 impl ProgramDebug {
+    /// Display a native site as path, line and column.
+    pub fn location(&self, loc: DebugLoc) -> Option<String> {
+        let (file, line) = self.line_of(loc)?;
+        let path = self.source_files.get(file as usize)?;
+        Some(format!("{path}:{}:{}", line.line, line.column))
+    }
+
 
     /// Line and column of `loc`, in a table sorted by location (a compiled
     /// program's: each location its bodies use, once). A span that differs

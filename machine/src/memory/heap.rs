@@ -1996,24 +1996,8 @@ impl Heap {
             .iter()
             .enumerate()
             .map(|(index, row)| {
-                let type_id = if index % 2 == 1 { common::RECORD_TYPE_ID_BASE + (index / 2) as u32 } else { (index / 2) as u32 };
-                if row.is_empty() || type_id == 0 || row.len() > INSTANCE_WIDE_FIELDS || self.has_finalizer(type_id) {
-                    return (0, 0);
-                }
-                let mut packed = 0u32;
-                for (i, &k) in row.iter().enumerate() {
-                    if !matches!(k, common::WORD_SCALAR | common::WORD_BYTE | common::WORD_POINTER) {
-                        return (0, 0);
-                    }
-                    packed |= u32::from(k) << (2 * i);
-                }
-                if row.len() <= INSTANCE_INLINE_FIELDS {
-                    (packed, 0)
-                } else if self.never_copied(type_id) {
-                    (0, 0)
-                } else {
-                    (0, packed | ((row.len() as u32) << 16))
-                }
+                let type_id = common::type_of_kinds_index(index);
+                class_plan(type_id, row, self.has_finalizer(type_id), self.never_copied(type_id))
             })
             .unzip();
         self.class_wide = wide;
@@ -5493,6 +5477,47 @@ pub const HEADER_KIND_OFFSET: i32 = std::mem::offset_of!(GcHeader, kind) as i32;
 /// set and clear [`FLAG_PINNED`].
 pub const HEADER_FLAGS_OFFSET: i32 = std::mem::offset_of!(GcHeader, flags) as i32;
 
+/// How a release frees an instance of `type_id` in place, its fields of
+/// these word kinds: `(plain, wide)`, an inline one's packed kinds or a
+/// wide one's with its count of fields above them; `0` when the runtime
+/// frees it (a kind unknown, a `drop`).
+fn class_plan(type_id: u32, row: &[u8], drops: bool, never_copied: bool) -> (u32, u32) {
+    if row.is_empty() || type_id == 0 || row.len() > INSTANCE_WIDE_FIELDS || drops {
+        return (0, 0);
+    }
+    let mut packed = 0u32;
+    for (i, &k) in row.iter().enumerate() {
+        if !matches!(k, common::WORD_SCALAR | common::WORD_BYTE | common::WORD_POINTER) {
+            return (0, 0);
+        }
+        packed |= u32::from(k) << (2 * i);
+    }
+    if row.len() <= INSTANCE_INLINE_FIELDS {
+        (packed, 0)
+    } else if never_copied {
+        (0, 0)
+    } else {
+        (0, packed | ((row.len() as u32) << 16))
+    }
+}
+
+/// The tables of plain and wide classes of a program, by type index, before
+/// any type is registered: what an executable on the runtime written in
+/// Coil carries.
+pub fn class_plans(classes: &[common::ClassWordKinds]) -> (Vec<u32>, Vec<u32>) {
+    let len = classes.iter().map(|c| common::type_kinds_index(c.type_id) + 1).max().unwrap_or(0);
+    let (mut plain, mut wide) = (vec![0; len], vec![0; len]);
+    for c in classes {
+        let at = common::type_kinds_index(c.type_id);
+        (plain[at], wide[at]) = class_plan(c.type_id, &c.kinds, false, false);
+    }
+    (plain, wide)
+}
+
+/// Offsets in a heap of its plain table's and its wide table's address and
+/// of their length.
+pub const HEAP_CLASS_TABLES: [i32; 3] = [HEAP_CLASS_PLAIN_OFFSET, std::mem::offset_of!(Heap, class_wide_at) as i32, HEAP_CLASS_PLAIN_LEN_OFFSET];
+
 /// Byte offset of [`Heap`]'s inline free gate, a byte (`Heap::free_gate`):
 /// native code frees a string inline only while it is non-zero.
 pub const HEAP_FREE_GATE_OFFSET: i32 = std::mem::offset_of!(Heap, free_gate) as i32;
@@ -5520,6 +5545,36 @@ pub const HEAP_REGION_BUMPS_OFFSET: i32 = (std::mem::offset_of!(Heap, slab) + su
 /// Byte offset of a header's reference count ([`GcHeader::count`]), a
 /// 32-bit word.
 pub const HEADER_COUNT_OFFSET: i32 = std::mem::offset_of!(GcHeader, count) as i32;
+
+/// A string object holding `text` as an executable on the runtime written
+/// in Coil places it in its (writable) data (docs/internals/coil-runtime-aot.md):
+/// immortal and shared, so no count change touches it and a write copies
+/// it first, its hash not yet computed. Its bytes, and for a text too long
+/// to hold inline the offset of the word that holds the address of the
+/// text's bytes (the executable points it at its own copy).
+pub fn static_string_image(text: &str) -> (Vec<u8>, Option<usize>) {
+    let obj = GcData::new(ObjString::from_data(super::StrData::copy_of(text)));
+    obj.set_kind(KIND_STRING);
+    obj.header.count.store(COUNT_IMMORTAL, Ordering::Relaxed);
+    obj.header.set_flag(FLAG_SHARED, true);
+    let n = std::mem::size_of::<GcData<ObjString>>();
+    // SAFETY: `obj` is `n` initialized bytes (no padding in its layout
+    // that is read: the image is copied as the runtime would see it).
+    let mut bytes = unsafe { std::slice::from_raw_parts((&raw const obj).cast::<u8>(), n) }.to_vec();
+    let at = (text.len() > super::strbuf::INLINE_MAX).then(|| {
+        let ptr = obj.data.data.as_str().as_ptr() as u64;
+        bytes.as_chunks::<8>().0.iter().position(|w| u64::from_le_bytes(*w) == ptr).map(|i| 8 * i)
+    });
+    match at {
+        Some(None) => panic!("a string object's text has no address word"),
+        Some(Some(at)) => {
+            // COFF adds the word to the address its relocation stands for.
+            bytes[at..at + 8].fill(0);
+            (bytes, Some(at))
+        }
+        None => (bytes, None),
+    }
+}
 
 /// The value of layout entry `which` (`common::memory_layout`'s indices)
 /// in this runtime: what `mem::raw::layout(which)` gives a strategy's
@@ -5600,8 +5655,114 @@ pub fn layout_value(which: i64) -> i64 {
         l::CHUNK_LINK => super::slab::CHUNK_LINK_OFFSET as i64,
         l::CHUNK_FIRST => super::slab::CHUNK_FIRST_OFFSET as i64,
         l::CHUNK_END => super::slab::CHUNK_END_OFFSET as i64,
+        l::CTX_BAIL => std::mem::offset_of!(n::NativeCtx, bail) as i64,
+        l::CTX_STACK_LIMIT => std::mem::offset_of!(n::NativeCtx, stack_limit) as i64,
+        l::CTX_TRAP => std::mem::offset_of!(n::NativeCtx, trap) as i64,
+        l::CTX_TRACE => std::mem::offset_of!(n::NativeCtx, trace) as i64,
+        l::CTX_CALLS => std::mem::offset_of!(n::NativeCtx, calls) as i64,
+        l::CTX_STATICS => std::mem::offset_of!(n::NativeCtx, statics) as i64,
+        l::BAIL_PANIC => n::BAIL_PANIC as i64,
+        l::TRAP_HELPER => n::TRAP_HELPER as i64,
+        l::NO_SITE => n::NO_SITE as i64,
+        l::CTX_STRING_CACHE => std::mem::offset_of!(n::NativeCtx, string_cache) as i64,
+        l::CTX_HEAP..l::ENTRIES => rt_layout_value(which),
         _ => -1,
     }
+}
+
+/// [`layout_value`] of the entries only the runtime written in Coil reads
+/// (`docs/internals/coil-runtime-aot.md`, step 2).
+fn rt_layout_value(which: i64) -> i64 {
+    use crate::native as n;
+    use common::memory_layout as l;
+    let a = array_slots();
+    let lanes = rt_lanes_slots();
+    let s = string_slots();
+    let owned_cap = {
+        let bytes = byte_array_layout();
+        let v = super::strbuf::view_layout(bytes.words);
+        // The owned text's `RawBuf<u8>` sits where its pointer's word
+        // does, less the pointer's offset in it.
+        let base = v.owned_ptr_at as u32 - bytes.words[0];
+        s.data_tag_at + base + bytes.words[2]
+    };
+    let data = std::mem::offset_of!(GcData<ObjArray>, data);
+    let x = match which {
+        l::CTX_HEAP => std::mem::offset_of!(n::NativeCtx, heap),
+        l::CTX_ALLOC_COUNTS => std::mem::offset_of!(n::NativeCtx, alloc_counts),
+        l::CTX_ALLOC_BUMPS => std::mem::offset_of!(n::NativeCtx, alloc_bumps),
+        l::CTX_RT => std::mem::offset_of!(n::NativeCtx, rt),
+        l::CTX_GC_DUE => std::mem::offset_of!(n::NativeCtx, gc_due),
+        l::CTX_RET_HI => std::mem::offset_of!(n::NativeCtx, ret_hi),
+        l::GEN_YOUNG => usize::from(GEN_YOUNG),
+        l::ARRAY_SIZE => size_of::<GcData<ObjArray>>(),
+        l::ARRAY_DATA_AT => a.data_at as usize,
+        l::ARRAY_WORDS_TAG => usize::from(a.words_tag),
+        l::ARRAY_PTR_AT => a.ptr_at as usize,
+        l::ARRAY_LEN_AT => a.len_at as usize,
+        l::ARRAY_CAP_AT => a.cap_at as usize,
+        l::ARRAY_BYTES_TAG => usize::from(a.bytes_tag),
+        l::ARRAY_BYTES_PTR_AT => a.bytes_ptr_at as usize,
+        l::ARRAY_BYTES_LEN_AT => a.bytes_len_at as usize,
+        l::ARRAY_BYTES_CAP_AT => a.bytes_cap_at as usize,
+        l::ARRAY_SINGLES_TAG => usize::from(a.singles_tag),
+        l::ARRAY_SINGLES_PTR_AT => a.singles_ptr_at as usize,
+        l::ARRAY_SINGLES_LEN_AT => a.singles_len_at as usize,
+        l::ARRAY_SINGLES_CAP_AT => a.singles_cap_at as usize,
+        l::ARRAY_LANES_TAG => usize::from(lanes.0),
+        l::ARRAY_LANES_PTR_AT => lanes.1[0] as usize,
+        l::ARRAY_LANES_LEN_AT => lanes.1[1] as usize,
+        l::ARRAY_LANES_CAP_AT => lanes.1[2] as usize,
+        l::ARRAY_REFS_AT => a.refs_at as usize,
+        l::ARRAY_ELEM_KIND_AT => data + std::mem::offset_of!(ObjArray, elem_kind),
+        l::ARRAY_STRIDE_AT => data + std::mem::offset_of!(ObjArray, stride),
+        l::ARRAY_TAG_MASK_AT => data + std::mem::offset_of!(ObjArray, tag_mask),
+        l::ARRAY_ACCOUNTED_AT => data + std::mem::offset_of!(ObjArray, accounted),
+        l::STRING_HASH_AT => s.hash_at as usize,
+        l::STRING_INLINE_LEN_AT => s.inline_len_at as usize,
+        l::STRING_INLINE_BYTES_AT => s.inline_bytes_at as usize,
+        l::STRING_OWNED_TAG => usize::from(s.owned_tag),
+        l::STRING_OWNED_PTR_AT => s.owned_ptr_at as usize,
+        l::STRING_OWNED_LEN_AT => s.owned_len_at as usize,
+        l::STRING_OWNED_CAP_AT => owned_cap as usize,
+        l::STRING_SHARED_START_AT => s.shared_start_at as usize,
+        l::STRING_SHARED_LEN_AT => s.shared_len_at as usize,
+        l::STRING_SHARED_BYTES_AT => s.shared_bytes_at as usize,
+        l::STRING_INLINE_MAX => super::strbuf::INLINE_MAX,
+        l::ENUM_TAG_AT => inline::product_slots().enum_tag_at as usize,
+        l::PRODUCT_TAG => return i64::from(common::PRODUCT_TAG),
+        l::INLINE_CLASSES => inline::inline_class_slots().len(),
+        l::FLAG_SHARED => return i64::from(FLAG_SHARED),
+        l::FLAG_PINNED => return i64::from(FLAG_PINNED),
+        l::FLAG_FINALIZED => return i64::from(FLAG_FINALIZED),
+        l::CTX_HASH_SEED => n::NATIVE_CTX_HASH_SEED as usize,
+        l::STRING_HASH_SET => return HASH_SET as i64,
+        l::CTX_GC_EPOCH => n::NATIVE_CTX_GC_EPOCH as usize,
+        l::CTX_GEN_HOMES => n::NATIVE_CTX_GEN_HOMES as usize,
+        l::CTX_GEN_MASK => n::NATIVE_CTX_GEN_MASK as usize,
+        l::CORO_STATE_AT => CORO_STATE_OFFSET as usize,
+        l::CORO_DONE => return CoroState::Done as i64,
+        l::CTX_STRINGS_LEN => n::NATIVE_CTX_STRINGS_LEN as usize,
+        l::CTX_BYTES => size_of::<n::NativeCtx>(),
+        l::COUNTS_BYTES => size_of::<HeapCounts>(),
+        l::CTX_STATICS_LEN => std::mem::offset_of!(n::NativeCtx, statics_len),
+        l::MUTEX_CELLS => MUTEX_CELLS_OFFSET as usize,
+        _ => return -1,
+    };
+    x as i64
+}
+
+/// A lane array's storage discriminant and its words' pointer, length and
+/// capacity offsets from the object's address.
+fn rt_lanes_slots() -> (u8, [u32; 3]) {
+    let data = std::mem::offset_of!(GcData<ObjArray>, data) as u32;
+    let mut words = Vec::with_capacity(6);
+    words.extend([Value::from(1_i64), Value::from(2_i64)]);
+    let a = ObjArray::from_lanes(words, 2, 0);
+    // SAFETY: `repr(u8)`: the discriminant is the first byte.
+    let tag = unsafe { *std::ptr::from_ref(&a.data).cast::<u8>() };
+    let ArrayData::Lanes { words } = &a.data else { unreachable!("a lane array") };
+    (tag, vector_slots(std::ptr::from_ref(&a).cast(), words).map(|o| data + o))
 }
 
 // Native code reads and writes the kind and the flags as bytes.
@@ -6128,7 +6289,7 @@ mod region;
 
 #[path = "inline.rs"]
 mod inline;
-pub use inline::{InlineObject, InlineShape, ProductSlots, StringAlloc, StringFree, inline_object, product_slots, layout_fingerprint, string_alloc, string_free};
+pub use inline::{InlineObject, InlineShape, ProductSlots, StringAlloc, StringFree, inline_class_slots, inline_object, product_slots, layout_fingerprint, string_alloc, string_free};
 
 #[path = "counting/mod.rs"]
 pub(crate) mod counting;

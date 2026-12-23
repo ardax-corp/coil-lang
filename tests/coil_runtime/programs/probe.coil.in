@@ -1,0 +1,26 @@
+use env::exit;
+
+fn choose(string prefix, int length) -> string {
+    let a = prefix + "a";
+    if a.len() == length {
+        return a;
+    }
+    let b = a + "b";
+    if b.len() == length {
+        return b;
+    }
+    return "";
+}
+
+fn main() {
+    if choose("hi", 3) != "hia" {
+        exit(2);
+    }
+    if choose("hi", 4) != "hiab" {
+        exit(3);
+    }
+    if choose("hi", 5) != "" {
+        exit(4);
+    }
+    exit(0);
+}

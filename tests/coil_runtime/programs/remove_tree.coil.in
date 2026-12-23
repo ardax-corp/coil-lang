@@ -1,0 +1,15 @@
+// @run ["d"] {"files": {"d/": "", "d/a/": "", "d/a/f": "x", "keep": ""}}
+// @run ["missing"]
+use env::{args, exit};
+use io::fs::remove_dir_all;
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    match remove_dir_all(a[1]) {
+        Result::Ok(_) => exit(0),
+        Result::Err(_) => exit(23),
+    }
+}

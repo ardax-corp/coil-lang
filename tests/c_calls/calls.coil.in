@@ -1,0 +1,98 @@
+use io::sync::println;
+use string::{format, to_bytes};
+use ffi::types::{Bytes, ConstBytes};
+use task::{scope, Scope, sleep};
+
+extern struct Point {
+    x: int32,
+    y: int32,
+};
+
+extern struct Tag {
+    name: string,
+    at: Point,
+    w: [float32; 3],
+    on: bool,
+};
+
+extern "calls" {
+    fn points_sum(readonly Vec<Point> p, int n) -> int;
+    fn points_shift(Vec<Point> p, int n, int32 d);
+    fn point_flip(mut Point p);
+    fn tag_make(Tag t, int32 k) -> Tag;
+    fn tag_fill(mut Tag t);
+    fn tags_len(readonly Vec<Tag> t, int n) -> int;
+    fn negate16(Vec<int16> x, int n);
+    fn sum32(readonly Vec<uint32> x, int n) -> int;
+    fn scalef(Vec<float32> x, int n, float32 k);
+    fn names(readonly Vec<string> v, int n) -> int;
+    #[owned(free = "geom_free")]
+    fn describe(int n) -> string;
+    fn geom_free(ptr p);
+    fn freed_count() -> int;
+    fn each(fn(int x, userdata ud) -> int cb, userdata ud, int n) -> int;
+    fn with_text(fn(string s, float f) -> int cb, int n) -> int;
+    fn call_pair(fn(int x) -> int cb, int x) -> int;
+    fn null_text() -> string;
+    fn flip_case(Bytes b, int n);
+}
+
+fn tlen(string s, float f) -> int {
+    return s.len() + (f as int);
+}
+
+fn waits(int x) -> int {
+    sleep(2);
+    return x * 3;
+}
+
+fn run(int round) -> int {
+    let ps = [{ x: 1, y: 2 }, { x: 3, y: 4 }, { x: 5 + round, y: 6 }];
+    let a = points_sum(ps, 3);
+    points_shift(ps, 3, 10);
+    let b = points_sum(ps, 3);
+    let p = { x: 7, y: round };
+    point_flip(mut p);
+    let t: Tag = {
+        name: format("tag number %i with text", round),
+        at: { x: 1, y: 2 },
+        w: [1.0, 2.0, 3.0],
+        on: false,
+    };
+    let u = tag_make(t, 5);
+    tag_fill(mut u);
+    let v = [5, -6, 7];
+    negate16(v, 3);
+    let f: Vec<float32> = [1.5, 2.5];
+    scalef(f, 2, 2.0);
+    let lines = ["ab", format("%i long name of a thing", round), ""];
+    let bytes: Vec<byte> = to_bytes("Hello there you");
+    flip_case(bytes, 15);
+    let k = 10 + round;
+    let s = each(fn (int x) use (k) => x + k, 5);
+    return a + b * 3 + p.x * 5 + p.y + u.at.x + u.at.y + (u.w[2] * 100.0) as int + u.name.len() +
+           v[0] + f[1] as int + names(lines, 3) + tags_len([t, u], 2) + (bytes[0] as int) + s +
+           with_text(tlen, 4) + sum32([1, 4000000000], 2) + describe(round).len() +
+           null_text().len() + (if t.on {
+        1
+    } else {
+        0
+    });
+}
+
+fn main() {
+    println(format("%i", run(1)))?;
+    let i = 0;
+    let tot = 0;
+    while i < 2000 {
+        tot = tot + run(i % 50);
+        i = i + 1;
+    }
+    println(format("%i %i", tot, freed_count()))?;
+    let r = scope(fn (Scope s) {
+        let a = s.spawn(fn () => call_pair(waits, 4));
+        let b = s.spawn(fn () => call_pair(waits, 40));
+        return format("%v %v", a.join(), b.join());
+    });
+    println(format("%v", r))?;
+}

@@ -2,7 +2,9 @@
 //! program, every running function's `defer`s run, and the process ends with
 //! the exit code or by the signal itself (docs/internals/signals.md). Each
 //! case starts `coil`, waits for the program's `ready` line, signals it and
-//! checks what it printed and how it ended.
+//! checks what it printed and how it ended. Each program also runs
+//! packaged with the runtime written in Coil (`--runtime coil`), which must
+//! behave the same.
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read};
@@ -25,25 +27,48 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// Run `src`; once it printed `ready`, send it each of `signals` in turn
-/// (by name, `pause` apart). Its whole stdout after `ready` and how it ended.
-fn run(dir: &Path, src: &str, signals: &[&str], pause: Duration) -> (String, ExitStatus) {
-    run_with(dir, src, &[], signals, pause)
+/// How a program runs: `coil run`, or packaged with the Coil runtime.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum On {
+    Run,
+    Packaged,
 }
 
-/// [`run`] with `flags` before the file (`--mir`: on the MIR interpreter).
-fn run_with(dir: &Path, src: &str, flags: &[&str], signals: &[&str], pause: Duration) -> (String, ExitStatus) {
+const ALL: &[On] = &[On::Run, On::Packaged];
+
+/// Run `src`; once it printed `ready`, send it each of `signals` in turn
+/// (by name, `pause` apart). Its whole stdout after `ready` and how it ended.
+fn run(on: On, dir: &Path, src: &str, signals: &[&str], pause: Duration) -> (String, ExitStatus) {
     let path = dir.join("main.coil");
     std::fs::write(&path, src).unwrap();
+    if on == On::Run {
+        return signalled(coil().arg("--allow-exec").arg(&path), signals, pause);
+    }
+    let app = dir.join("app");
     let mut cmd = Command::new(bin());
+    cmd.arg("package").arg(&path).args(["--allow-exec", "--runtime", "coil", "-o"]).arg(&app);
+    let out = with_roots(&mut cmd).output().expect("coil package");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    signalled(&mut Command::new(&app), signals, pause)
+}
+
+fn with_roots(cmd: &mut Command) -> &mut Command {
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
+    cmd
+}
+
+fn coil() -> Command {
+    let mut cmd = Command::new(bin());
+    with_roots(&mut cmd);
+    cmd
+}
+
+/// Start `cmd` and signal it as [`run`] says.
+fn signalled(cmd: &mut Command, signals: &[&str], pause: Duration) -> (String, ExitStatus) {
     // stdin stays an open pipe nobody writes: a read of it blocks.
     let mut child = cmd
-        .arg("--allow-exec")
-        .args(flags)
-        .arg(&path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -97,9 +122,11 @@ fn main() {
     }
 }
 "#;
-    let (out, status) = run(&dir, src, &["INT"], Duration::ZERO);
-    assert_eq!(out, "main defer\n");
-    assert_eq!(status.signal(), Some(SIGINT), "{status:?}");
+    for &on in ALL {
+        let (out, status) = run(on, &dir, src, &["INT"], Duration::ZERO);
+        assert_eq!(out, "main defer\n", "{on:?}");
+        assert_eq!(status.signal(), Some(SIGINT), "{on:?}: {status:?}");
+    }
 }
 
 #[test]
@@ -130,9 +157,11 @@ fn main() {
     let _ = println("not reached");
 }
 "#;
-    let (out, status) = run(&dir, src, &["TERM"], Duration::ZERO);
-    assert_eq!(out, "inner defer\nouter defer\n");
-    assert_eq!(status.code(), Some(7), "{status:?}");
+    for &on in ALL {
+        let (out, status) = run(on, &dir, src, &["TERM"], Duration::ZERO);
+        assert_eq!(out, "inner defer\nouter defer\n", "{on:?}");
+        assert_eq!(status.code(), Some(7), "{on:?}: {status:?}");
+    }
 }
 
 #[test]
@@ -177,7 +206,9 @@ fn main() {
     let _ = println("not reached");
 }
 "#;
-    let (out, status) = run_with(&dir, src, &["--mir"], &["TERM"], Duration::ZERO);
+    let path = dir.join("main.coil");
+    std::fs::write(&path, src).unwrap();
+    let (out, status) = signalled(coil().arg("--mir").arg(&path), &["TERM"], Duration::ZERO);
     assert_eq!(out, "spin defer\nwork defer\nouter defer\n");
     assert_eq!(status.code(), Some(7), "{status:?}");
 }
@@ -215,11 +246,13 @@ fn main() {
     let _ = println("slept");
 }
 "#;
-    let (out, status) = run(&dir, src, &["INT"], Duration::ZERO);
-    let mut lines: Vec<&str> = out.lines().collect();
-    lines.sort_unstable();
-    assert_eq!(lines, ["main defer", "worker defer"]);
-    assert_eq!(status.code(), Some(4), "{status:?}");
+    for &on in ALL {
+        let (out, status) = run(on, &dir, src, &["INT"], Duration::ZERO);
+        let mut lines: Vec<&str> = out.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, ["main defer", "worker defer"], "{on:?}");
+        assert_eq!(status.code(), Some(4), "{on:?}: {status:?}");
+    }
 }
 
 #[test]
@@ -246,9 +279,11 @@ fn main() {
     }
 }
 "#;
-    let (out, status) = run(&dir, src, &["USR1", "USR1", "INT"], Duration::from_millis(300));
-    assert_eq!(out, "got Signal::User1\ngot Signal::User1\nbye\n");
-    assert_eq!(status.code(), Some(0), "{status:?}");
+    for &on in ALL {
+        let (out, status) = run(on, &dir, src, &["USR1", "USR1", "INT"], Duration::from_millis(300));
+        assert_eq!(out, "got Signal::User1\ngot Signal::User1\nbye\n", "{on:?}");
+        assert_eq!(status.code(), Some(0), "{on:?}: {status:?}");
+    }
 }
 
 #[test]
@@ -273,9 +308,11 @@ fn main() {
     }
 }
 "#;
-    let (out, status) = run(&dir, src, &["INT", "INT"], Duration::from_millis(500));
-    assert_eq!(out, "slow defer\n");
-    assert_eq!(status.signal(), Some(SIGINT), "{status:?}");
+    for &on in ALL {
+        let (out, status) = run(on, &dir, src, &["INT", "INT"], Duration::from_millis(500));
+        assert_eq!(out, "slow defer\n", "{on:?}");
+        assert_eq!(status.signal(), Some(SIGINT), "{on:?}: {status:?}");
+    }
 }
 
 #[test]
@@ -296,9 +333,11 @@ fn main() {
     }
 }
 "#;
-    let (out, status) = run(&dir, src, &[], Duration::ZERO);
-    assert_eq!(out, "forbidden\ntrue\n");
-    assert!(status.success(), "{status:?}");
+    for &on in ALL {
+        let (out, status) = run(on, &dir, src, &[], Duration::ZERO);
+        assert_eq!(out, "forbidden\ntrue\n", "{on:?}");
+        assert!(status.success(), "{on:?}: {status:?}");
+    }
 }
 
 /// Each program blocks in one wait that only a stop can end: a read of
@@ -378,10 +417,10 @@ fn a_stop_wakes_reads_receives_child_waits_and_tasks() {
             9,
         ),
     ];
-    for (body, sig, code) in cases {
-        let (out, status) = run(&dir, &format!("{head}{body}"), &[sig], Duration::ZERO);
-        assert_eq!(out, "defer\n", "{body}");
-        assert_eq!(status.code(), Some(code), "{body}: {status:?}");
+    for (on, (body, sig, code)) in ALL.iter().flat_map(|&on| cases.map(|case| (on, case))) {
+        let (out, status) = run(on, &dir, &format!("{head}{body}"), &[sig], Duration::ZERO);
+        assert_eq!(out, "defer\n", "{on:?}: {body}");
+        assert_eq!(status.code(), Some(code), "{on:?}: {body}: {status:?}");
     }
 }
 
@@ -396,7 +435,8 @@ fn alive(pid: &str) -> bool {
 #[test]
 fn stop_with_parent_children_end_with_the_program() {
     let dir = scratch("tied");
-    for (wait, signals) in [("", &[][..]), ("    sleep_ms(30000);\n", &["INT"][..])] {
+    let cases = [("", &[][..]), ("    sleep_ms(30000);\n", &["INT"][..])];
+    for (on, (wait, signals)) in ALL.iter().flat_map(|&on| cases.map(|case| (on, case))) {
         let src = format!(
             r#"use signal::{{Signal, Action}};
 use io::sync::println;
@@ -424,8 +464,8 @@ fn main() {{
 {wait}}}
 "#
         );
-        let (out, status) = run(&dir, &src, signals, Duration::ZERO);
-        assert!(status.success(), "{status:?}");
+        let (out, status) = run(on, &dir, &src, signals, Duration::ZERO);
+        assert!(status.success(), "{on:?}: {status:?}");
         let pids: Vec<&str> = out.split_whitespace().collect();
         let [tied, free] = pids[..] else { panic!("{out:?}") };
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -434,8 +474,8 @@ fn main() {{
         }
         let (tied_alive, free_alive) = (alive(tied), alive(free));
         let _ = Command::new("kill").args([free]).status();
-        assert!(!tied_alive, "a stop_with_parent child outlived the program");
-        assert!(free_alive, "a child without stop_with_parent was ended");
+        assert!(!tied_alive, "{on:?}: a stop_with_parent child outlived the program");
+        assert!(free_alive, "{on:?}: a child without stop_with_parent was ended");
     }
 }
 
@@ -460,9 +500,11 @@ fn main() {
 }
 "#;
     // The first INT lands while it is ignored, the second after the reset.
-    let (out, status) = run(&dir, src, &["INT", "INT"], Duration::from_millis(1200));
-    assert_eq!(out, "still running\n");
-    assert_eq!(status.signal(), Some(SIGINT), "{status:?}");
+    for &on in ALL {
+        let (out, status) = run(on, &dir, src, &["INT", "INT"], Duration::from_millis(1200));
+        assert_eq!(out, "still running\n", "{on:?}");
+        assert_eq!(status.signal(), Some(SIGINT), "{on:?}: {status:?}");
+    }
 }
 
 /// `on_each` registers one handler for several signals; `exit_code` is the
@@ -492,7 +534,9 @@ fn main() {
     sleep_ms(30000);
 }
 "#;
-    let (out, status) = run(&dir, src, &["TERM"], Duration::ZERO);
-    assert_eq!(out, "2 SignalError::Forbidden 130\n");
-    assert_eq!(status.code(), Some(128 + 15 - 100), "{status:?}");
+    for &on in ALL {
+        let (out, status) = run(on, &dir, src, &["TERM"], Duration::ZERO);
+        assert_eq!(out, "2 SignalError::Forbidden 130\n", "{on:?}");
+        assert_eq!(status.code(), Some(128 + 15 - 100), "{on:?}: {status:?}");
+    }
 }

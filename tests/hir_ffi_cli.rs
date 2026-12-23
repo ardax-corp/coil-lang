@@ -55,6 +55,35 @@ fn check(bin: &str, tmp: &Path, src: &Path) {
             String::from_utf8_lossy(&run.stderr)
         );
     }
+    let run = run_coil_runtime(bin, tmp, src, "sum");
+    assert!(run.status.success(), "--runtime coil failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+/// `src` packaged on the runtime written in Coil, with the C library of
+/// `examples/` it calls linked in, and run.
+fn run_coil_runtime(bin: &str, tmp: &Path, src: &Path, library: &str) -> std::process::Output {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Command::new("true").output().unwrap();
+    }
+    let source = match library {
+        "fthread" => "foreign_thread.c",
+        _ => "sum.c",
+    };
+    let (object, archive, app) = (tmp.join("lib.o"), tmp.join(format!("lib{library}.a")), tmp.join("app"));
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples").join(source);
+    assert!(Command::new("cc").args(["-O2", "-c"]).arg(source).arg("-o").arg(&object).status().expect("cc").success());
+    assert!(Command::new("ar").arg("rcs").arg(&archive).arg(&object).status().expect("ar").success());
+    let out = Command::new(bin)
+        .arg("package")
+        .arg(src)
+        .args(["--runtime", "coil", "--allow-dload", library, "--link-static"])
+        .arg(&archive)
+        .arg("-o")
+        .arg(&app)
+        .output()
+        .expect("coil package");
+    assert!(out.status.success(), "coil package --runtime coil: {}", String::from_utf8_lossy(&out.stderr));
+    Command::new(&app).output().expect("the packaged program")
 }
 
 #[test]
@@ -1114,6 +1143,9 @@ fn main() {
         );
     }
 
+    let out = run_coil_runtime(&bin, &tmp, &ok, "fthread");
+    assert!(out.status.success(), "--runtime coil failed: {}", String::from_utf8_lossy(&out.stderr));
+
     let bad = tmp.join("foreign_panic.coil");
     std::fs::write(
         &bad,
@@ -1136,10 +1168,12 @@ fn main() {
 "#,
     )
     .unwrap();
-    let out = run(&bad, &[]);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "a panic on a foreign thread must end the program");
-    assert!(stderr.contains("boom on a foreign thread"), "panic message missing: {stderr}");
-    assert!(!stderr.contains("not reached"), "the program went on after the panic: {stderr}");
+    let coil_runtime = cfg!(all(target_os = "linux", target_arch = "x86_64")).then(|| run_coil_runtime(&bin, &tmp, &bad, "fthread"));
+    for out in [Some(run(&bad, &[])), coil_runtime].into_iter().flatten() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "a panic on a foreign thread must end the program");
+        assert!(stderr.contains("boom on a foreign thread"), "panic message missing: {stderr}");
+        assert!(!stderr.contains("not reached"), "the program went on after the panic: {stderr}");
+    }
     let _ = std::fs::remove_dir_all(&tmp);
 }

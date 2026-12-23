@@ -1,0 +1,22 @@
+// @run []
+// @run ["/abc/def"]
+// @run ["x/π 🍏"]
+// @run ["a/"]
+// @run [""]
+use env::args;
+use text::Searchable;
+use string::to_bytes;
+use io::{write, stdout};
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    let name = "fallback";
+    if a.len() > 1 {
+        let parts = a[1].split("/");
+        name = parts[parts.len() - 1];
+    }
+    let _ = write(stdout(), to_bytes(name));
+}

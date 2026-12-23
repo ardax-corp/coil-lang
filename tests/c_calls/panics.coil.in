@@ -1,0 +1,50 @@
+use io::sync::println;
+use string::format;
+use task::{scope, Scope, TaskError};
+
+extern "calls" {
+    fn call_pair(fn(int x) -> int cb, int x) -> int;
+    fn each(fn(int x, userdata ud) -> int cb, userdata ud, int n) -> int;
+}
+
+fn bad(int x) -> int {
+    defer use (x) {
+        println(format("cb defer %i", x));
+    }
+    if x == 4 {
+        panic "bad callback";
+    }
+    return x;
+}
+
+fn deep(int x) -> int {
+    defer {
+        println("deep defer");
+    }
+    return call_pair(bad, x) + 1;
+}
+
+fn rec(int x) -> int {
+    if x <= 0 {
+        return 0;
+    }
+    return call_pair(rec, x - 2) + 1;
+}
+
+fn main() {
+    println(format("%i", rec(6)));
+    let r = scope(fn (Scope s) {
+        let t = s.spawn(fn () => deep(3));
+        return match t.join() {
+            Result::Ok(n) => format("%i", n),
+            Result::Err(e) => format("%v", e),
+        };
+    });
+    println(format("%v", r));
+    defer {
+        println("main defer");
+    }
+    let xs = [1, 2];
+    println(format("%i", each(fn (int i) use (xs) => xs[i], 3)));
+    println("not here");
+}

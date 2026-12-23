@@ -1,0 +1,22 @@
+use io::fs::rename;
+use env::exit;
+
+fn moved(string src, string dst) -> bool {
+    return match rename(src, dst) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+}
+
+fn main() {
+    if moved("absent", "not created") {
+        exit(4);
+    }
+    if !moved("from π", "to 日") {
+        exit(5);
+    }
+    if moved("to 日", "directory") {
+        exit(6);
+    }
+    exit(0);
+}

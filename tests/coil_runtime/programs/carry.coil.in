@@ -1,0 +1,27 @@
+use env::exit;
+use io::fs::list_dir;
+
+fn collect_names(string path) -> string {
+    let names = list_dir(path).ok() ?? [];
+    let last = "";
+    for s in names {
+        if s != "π" {
+            last = "item:" + s;
+        }
+    }
+    let text = "";
+    for s in names {
+        text = text + s + "\n";
+    }
+    return last;
+}
+
+fn main() {
+    if collect_names("three") != "item:ab" {
+        exit(1);
+    }
+    if collect_names("missing") != "" {
+        exit(2);
+    }
+    exit(0);
+}

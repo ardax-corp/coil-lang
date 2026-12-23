@@ -1,0 +1,27 @@
+use env::exit;
+
+class Failure {
+    pub code: int,
+    pub call: string,
+}
+
+fn check(int code, string call) -> Result<(), Failure> {
+    if code == 0 {
+        return Result::Ok(());
+    }
+    return Result::Err(new Failure(code, call));
+}
+
+fn inspect(int n, string s) -> bool {
+    return match check(n, "a" + s) {
+        Result::Ok(_) => n == 0,
+        Result::Err(e) => e.code == n && e.call == "ab",
+    };
+}
+
+fn main() {
+    if !inspect(0, "b") || !inspect(-3, "b") {
+        exit(2);
+    }
+    exit(0);
+}

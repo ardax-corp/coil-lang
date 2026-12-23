@@ -1,0 +1,17 @@
+use io::file::read_text;
+use env::exit;
+
+fn check(string path, string expected) -> bool {
+    let value = read_text(path).ok() ?? "missing";
+    return value == expected;
+}
+
+fn main() {
+    if !check("three/a", "") ||
+       !check("content", "hello π") ||
+       !check("absent", "missing") ||
+       !check("bad", "missing") {
+        exit(2);
+    }
+    exit(0);
+}

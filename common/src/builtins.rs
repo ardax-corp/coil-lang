@@ -260,6 +260,12 @@ pub fn type_kinds_index(type_id: u32) -> usize {
     }
 }
 
+/// The type whose row [`type_kinds_index`] puts at `index`.
+pub fn type_of_kinds_index(index: usize) -> u32 {
+    let half = (index / 2) as u32;
+    if index % 2 == 1 { RECORD_TYPE_ID_BASE + half } else { half }
+}
+
 /// The fields of `io::fs::metadata`'s record in slot (name) order.
 pub const FS_METADATA_FIELDS: [&str; 5] = ["is_dir", "is_file", "is_symlink", "modified_unix", "size"];
 

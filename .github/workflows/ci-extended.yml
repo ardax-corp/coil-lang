@@ -6,7 +6,8 @@ name: CI extended
 #   extended   Linux: rc-check (the cycle collector and a check of every
 #              count at each safepoint, `Heap::rc_check`; rc-check-gc and
 #              rc-check-arena under those strategies), auto-par, mir-opt,
-#              mir-verify, mir-parked, clone-budget-0, memory-arena, memory-gc, and the
+#              mir-verify, mir-parked, clone-budget-0, memory-arena, memory-gc,
+#              coil-runtime (`--runtime coil` against the ordinary runtime), and the
 #              debug O0 and leak-smoke cells. Windows: the corpus-wide tests
 #              (HIR and the `coil fmt` round trip). macOS: rc-check (only with `macos`).
 #   macos      macOS (aarch64): the workspace suite with the corpus-wide
@@ -123,6 +124,10 @@ jobs:
           - { mode: release, variant: memory-arena }
           - { mode: release, variant: memory-gc }
           - { mode: release, variant: auto-par }
+          - { mode: release, variant: coil-runtime-1 }
+          - { mode: release, variant: coil-runtime-2 }
+          - { mode: release, variant: coil-runtime-3 }
+          - { mode: release, variant: coil-runtime-4 }
           # The rc-check build's coil-test (harness-bin/rc-check/).
           - { mode: rc-check, variant: rc-check }
           - { mode: rc-check, variant: rc-check-gc }

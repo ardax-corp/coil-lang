@@ -1,0 +1,34 @@
+// @run ["X"]
+// @run ["π"]
+// @run [""]
+class Info {
+    pub org: string,
+    pub id: string,
+    pub title: string,
+    pub version: string,
+}
+
+impl Info {
+    pub static fn new(string a, string b, string c, string d) -> Info {
+        return new Info(a, b, c, d);
+    }
+}
+
+fn title(Info i) -> string {
+    return i.title;
+}
+
+use env::{args, exit};
+use process::Command;
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    let info = Info::new(a[1], "a" + "bc", "z" + a[1], "d");
+    let cmd = Command::new(info.title);
+    if title(info) != "zX" || info.org != a[1] || info.id != "abc" || info.title != "zX" {
+        exit(4);
+    }
+}

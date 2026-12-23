@@ -12,6 +12,7 @@ mod gen_fiber;
 mod isolate;
 mod lanes;
 mod locate;
+pub use locate::{SiteReport, native_site_report};
 pub mod char_ord;
 pub mod clock;
 pub mod entropy;

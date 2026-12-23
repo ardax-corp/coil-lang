@@ -1,0 +1,104 @@
+use env::{args, var};
+use io::{close, read, stdin, stdout, stderr};
+use io::sync::{println, read_to_end, write_all};
+use process::{Command, ProcessError, Stdio};
+use string::{format, from_bytes, to_bytes};
+
+fn say(string x) {
+    let _ = println(x);
+}
+
+fn argv() -> Vec<string> {
+    let none: Vec<string> = [];
+    return args().unwrap_or(none);
+}
+
+// This program again, as the child `mode`.
+fn me(string mode) -> Command {
+    let c = Command::new(argv()[0]);
+    c.arg(mode);
+    return c;
+}
+
+fn child(Vec<string> a) -> int {
+    let mode = a[1];
+    if mode == "args" {
+        for i in 2..a.len() {
+            say("[" + a[i] + "]");
+        }
+        return 3;
+    }
+    if mode == "env" {
+        say(match var("COIL_PROC_T") {
+            Result::Ok(v) => "set " + v,
+            Result::Err(_) => "unset",
+        });
+        return 0;
+    }
+    if mode == "cat" {
+        let _ = match read_to_end(stdin()) {
+            Result::Ok(b) => write_all(stdout(), b),
+            Result::Err(e) => Result::Err(e),
+        };
+        let _ = write_all(stderr(), to_bytes("done"));
+        return 0;
+    }
+    let _ = read_to_end(stdin());
+    return 9;
+}
+
+fn run() -> Result<unit, ProcessError> {
+    let c = me("args");
+    c.args(["", "a b", "q\"q", "back\\", "sp ace\\", "\\\"x", "ünï"]);
+    let o = c.output()?;
+    say(format("%i", o.status));
+    say(o.stdout);
+    let e = me("env");
+    e.env("COIL_PROC_T", "här");
+    say((e.output()?).stdout);
+    e.env_remove("COIL_PROC_T");
+    say((e.output()?).stdout);
+    let p = me("cat");
+    p.stdin(Stdio::Pipe);
+    p.stdout(Stdio::Pipe);
+    p.stderr(Stdio::Null);
+    let k = p.spawn()?;
+    let w = k.stdin() ?? panic "stdin was piped";
+    let big: Vec<byte> = [];
+    for i in 0..200000 {
+        big.push((i % 251) as byte);
+    }
+    let _ = write_all(w, big);
+    let _ = close(w);
+    let r = k.stdout() ?? panic "stdout was piped";
+    say(match read_to_end(r) {
+        Result::Ok(b) => format("%v", b == big),
+        Result::Err(e) => format("%v", e),
+    });
+    say(format("%i", k.wait()?));
+    // It waits for input that does not come.
+    let s = me("wait");
+    s.stdin(Stdio::Pipe);
+    let t = s.spawn()?;
+    say(format("%v", (t.try_wait()?).is_none()));
+    t.kill()?;
+    say(format("%v", t.wait()? != 0));
+    t.kill()?;
+    return Result::Ok(());
+}
+
+fn main() -> int {
+    let a = argv();
+    if a.len() > 1 {
+        return child(a);
+    }
+    match run() {
+        Result::Ok(_) => say("ok"),
+        Result::Err(e) => say(format("%v", e)),
+    }
+    match Command::new("no-such-program").output() {
+        Result::Ok(_) => say("found"),
+        Result::Err(e) => say(format("%v", e)),
+    }
+    return 0;
+}

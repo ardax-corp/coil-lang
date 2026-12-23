@@ -25,9 +25,7 @@ impl Locator<'_> {
 
     /// `path:line:col` of `loc`.
     fn location(&self, loc: common::DebugLoc) -> Option<String> {
-        let (file, line) = self.debug.line_of(loc)?;
-        let path = self.debug.source_files.get(file as usize)?;
-        Some(format!("{path}:{}:{}", line.line, line.column))
+        self.debug.location(loc)
     }
 
     /// The frames of a function `name` at `loc`, innermost first: one per
@@ -119,4 +117,60 @@ impl Locator<'_> {
         }
         lines
     }
+}
+
+/// What a panic report shows for a native site ([`native_site_report`]).
+#[derive(Default)]
+pub struct SiteReport {
+    /// Its `path:line:col`.
+    pub loc: Option<String>,
+    /// Its backtrace lines (`  in name at loc`, one per inline scope too).
+    /// A loop worker's last one has [`SiteReport::CALLER`] for the name.
+    pub lines: Vec<String>,
+    /// The frame is an auto-par loop's body: its lines take the place of
+    /// those of the next frame that is not one, under that one's name.
+    pub worker: bool,
+    /// The frame is a recursive fork-join worker's, shown as it stands.
+    pub fork: bool,
+    /// The function is a cold helper cut out of the one its lines name,
+    /// whose own frame comes next.
+    pub cold: bool,
+}
+
+impl SiteReport {
+    /// Stands for the name of the function a loop is written in.
+    pub const CALLER: char = '\u{1}';
+}
+
+/// What a panic report shows for native site `site`: nothing for the native
+/// start, which is no function of the program, and for the functions
+/// auto-par makes that a backtrace leaves out. An executable on the runtime
+/// written in Coil renders them when it is packaged, and puts them together
+/// as `Locator::backtrace` does (docs/internals/coil-runtime-aot.md).
+pub fn native_site_report(debug: &ProgramDebug, site: crate::native::NativeSite) -> SiteReport {
+    let at = Locator { debug };
+    let name = at.fn_symbol_at(site.body_id as usize).unwrap_or("<unknown>");
+    let mut r = SiteReport::default();
+    if name == common::NATIVE_START_NAME {
+        return r;
+    }
+    r.loc = at.location(site.loc);
+    let loc = r.loc.as_ref().map(|_| site.loc);
+    if let Some(stands_for) = common::par_fork_fn(name) {
+        r.fork = true;
+        if loc.is_some() {
+            r.cold = at.frames_at(stands_for, loc, None, &mut r.lines).is_some();
+        }
+        return r;
+    }
+    match common::par_loop_fn(name) {
+        Some(common::ParLoopFn::Fork) => {}
+        Some(common::ParLoopFn::Worker) => {
+            r.worker = true;
+            let caller = SiteReport::CALLER.to_string();
+            at.frames_at(&caller, loc, None, &mut r.lines);
+        }
+        None => r.cold = at.frames_at(name, loc, None, &mut r.lines).is_some(),
+    }
+    r
 }

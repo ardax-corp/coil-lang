@@ -1,0 +1,259 @@
+// A strategy with every hook a runtime calls: objects' slots, buffers,
+// stacks and the cycle pass, under generators, tasks and threads.
+// @flags --allow-memory
+// @memory own_hooks
+// @skip memory-gc its own policy decides which cycles go
+// @skip memory-arena its own policy decides which cycles go
+use mem::Strategy;
+use mem::counting::bumps;
+use mem::host::alloc;
+use mem::host::free;
+use mem::host::resize;
+use mem::os::map;
+use mem::os::page_size;
+use mem::os::protect;
+use mem::os::unmap;
+use mem::raw::layout;
+use mem::raw::load32;
+use mem::raw::load64;
+use mem::raw::store64;
+use prelude::num::{wrapping_add, wrapping_mul};
+use gc::collect;
+use string::format;
+use task::{scope, yield_now, Scope};
+use tests::assert;
+use thread::{join, spawn, ThreadError};
+
+#[memory_strategy(own_hooks)]
+class OwnHooks {}
+
+impl Strategy for OwnHooks {
+    #[no_alloc]
+    pub static fn counts() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn counts_all() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn frees() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn collects() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn traces() -> bool {
+        return false;
+    }
+}
+
+impl OwnHooks {
+    // Freed slots first, then the chunk.
+    #[no_alloc]
+    pub static fn take_young(int cursor, int slot) -> int {
+        let head = wrapping_add(cursor, layout(14));
+        let freed = load64(head);
+        if freed != 0 {
+            store64(head, load64(wrapping_add(freed, layout(16))));
+            return freed;
+        }
+        let at = load64(cursor);
+        let after = wrapping_add(at, slot);
+        if at == 0 || after > load64(wrapping_add(cursor, layout(13))) {
+            return 0;
+        }
+        store64(cursor, after);
+        return at;
+    }
+
+    #[no_alloc]
+    pub static fn free_young(int head, int addr) -> int {
+        store64(wrapping_add(addr, layout(16)), load64(head));
+        store64(head, addr);
+        return 0;
+    }
+
+    // The class's spare chunk is the current one.
+    #[no_alloc]
+    pub static fn refill(int class, int slot) -> int {
+        let cursor = wrapping_add(bumps(), wrapping_mul(class, layout(15)));
+        let chunk = load64(wrapping_add(cursor, layout(49)));
+        if chunk == 0 {
+            return 0;
+        }
+        store64(wrapping_add(cursor, layout(49)), load64(wrapping_add(chunk, layout(51))));
+        store64(wrapping_add(chunk, layout(51)), load64(wrapping_add(cursor, layout(48))));
+        store64(wrapping_add(cursor, layout(48)), chunk);
+        let base = load64(wrapping_add(chunk, layout(50)));
+        let first = wrapping_add(base, load32(wrapping_add(chunk, layout(52))));
+        store64(cursor, wrapping_add(first, slot));
+        store64(
+            wrapping_add(cursor, layout(13)),
+            wrapping_add(base, load32(wrapping_add(chunk, layout(53)))),
+        );
+        return first;
+    }
+
+    #[no_alloc]
+    pub static fn alloc_bytes(int size, int align) -> int {
+        return alloc(size);
+    }
+
+    #[no_alloc]
+    pub static fn realloc_bytes(int addr, int sizes) -> int {
+        return resize(addr, load64(sizes), load64(wrapping_add(sizes, 8)));
+    }
+
+    #[no_alloc]
+    pub static fn free_bytes(int addr, int size) -> int {
+        free(addr, size);
+        return 0;
+    }
+
+    #[no_alloc]
+    pub static fn stack(int size) -> int {
+        let page = page_size();
+        let len = wrapping_add(size, page);
+        let addr = map(len);
+        if addr == 0 {
+            return 0;
+        }
+        if !protect(addr, page, 0) {
+            unmap(addr, len);
+            return 0;
+        }
+        return addr;
+    }
+
+    #[no_alloc]
+    pub static fn free_stack(int addr, int size) {
+        unmap(addr, wrapping_add(size, page_size()));
+    }
+
+    // Keep what has three owners in the garbage or more.
+    #[no_alloc]
+    pub static fn cycle_keep(int owners, int incoming) -> bool {
+        return incoming >= 3;
+    }
+}
+
+static let drops: int = 0;
+
+class Node {
+    pub id: int,
+    pub next: Option<Node>,
+    pub other: Option<Node>,
+}
+
+impl Node {
+    fn drop() {
+        drops += 1;
+    }
+}
+
+gen fn count(int n) -> coroutine<int> {
+    let i = 0;
+    while i < n {
+        yield i;
+        i += 1;
+    }
+}
+
+fn words(int n) -> string {
+    let text = "";
+    let i = 0;
+    while i < n {
+        text = text + format("%i,", i);
+        i += 1;
+    }
+    return text;
+}
+
+fn ring(bool twice) {
+    let a = new Node(1, Option::None, Option::None);
+    let b = new Node(2, Option::Some(a), Option::None);
+    a.next = Option::Some(b);
+    if twice {
+        let c = new Node(3, Option::Some(a), Option::Some(a));
+        b.other = Option::Some(c);
+    }
+}
+
+test("objects, buffers and strings come from the hooks") {
+    let kept: Vec<Node> = [];
+    let i = 0;
+    while i < 5000 {
+        kept.push(new Node(i, Option::None, Option::None));
+        i += 1;
+    }
+    let total = 0;
+    for n in kept {
+        total += n.id;
+    }
+    assert!(total == 12497500);
+    assert!(words(400).len() == 1490);
+}
+
+test("generators run on the hooks' stacks") {
+    let total = 0;
+    let i = 0;
+    while i < 40 {
+        for v in count(10) {
+            total += v + words(3).len();
+        }
+        i += 1;
+    }
+    assert!(total == 4200);
+}
+
+fn slow_words(int n) -> int {
+    let text = words(n);
+    yield_now();
+    return text.len();
+}
+
+fn three_tasks() -> int {
+    let r = scope(fn (Scope s) {
+        let a = s.spawn(fn () => slow_words(5));
+        let b = s.spawn(fn () => slow_words(10));
+        let c = s.spawn(fn () => slow_words(20));
+        a.join().unwrap_or(-1) + b.join().unwrap_or(-1) + c.join().unwrap_or(-1)
+    });
+    return r.unwrap_or(-1);
+}
+
+test("tasks run on the hooks' stacks") {
+    let i = 0;
+    while i < 10 {
+        assert!(three_tasks() == 80);
+        i += 1;
+    }
+}
+
+fn two_threads() -> Result<int, ThreadError> {
+    let a = spawn(fn () => words(300).len())?;
+    let b = spawn(fn () => words(400).len())?;
+    return join(a)? + join(b)?;
+}
+
+test("threads take the hooks' memory") {
+    assert!(two_threads().unwrap_or(-1) == 2580);
+}
+
+test("the policy keeps a cycle many owners hold") {
+    collect();
+    drops = 0;
+    ring(false);
+    collect();
+    assert!(drops == 2);
+    ring(true);
+    collect();
+    assert!(drops == 2);
+}

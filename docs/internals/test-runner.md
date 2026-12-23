@@ -326,6 +326,7 @@ every name's `// @skip` lines apply, and the first name a file's
 | `rc-check-gc`, `rc-check-arena` | the `rc-check` build of `coil-test`, `--engine native --memory gc --cell rc-check,memory-gc …` (or `--memory arena --cell rc-check,memory-arena`) | `Heap::rc_check` after each tracing sweep (the collector after every 64 KiB allocated) and at each region's exit: no object names one the strategy freed; files skipped in `rc-check` or in the strategy's own cell are skipped here too |
 | `memory-arena` | `--engine native --memory arena --cell memory-arena …`, then `--engine mir` | a program of the `Arena` strategy: only resource objects counted, the rest freed at heap end; a file about counting (weaks, frees, the cycle collector) says why on `// @skip memory-arena <why>` |
 | `memory-gc` | `--engine native --memory gc --cell memory-gc …`, then `--engine mir` | a program of the `MarkSweep` strategy: only resource objects counted, the rest freed by the tracing collector, which reads stacks conservatively; a file about counting (weaks clearing at a given collect, memory given back at once, the cycle collector) says why on `// @skip memory-gc <why>` |
+| `coil-runtime` | `scripts/coil_runtime_parity.py target/release/coil tests examples -- …` (its own script; `coil-runtime-1` to `-4` in CI, a quarter each) | every program packaged with `--runtime coil` and with the ordinary runtime: same output, exit status and files |
 
 ```bash
 scripts/test_corpora.py --release -- --engine native --clone-budget 0 --cell clone-budget-0 \

@@ -161,7 +161,7 @@ pub fn is_count_hook(name: &str) -> bool {
 /// Whether `name` is a strategy's hook: a body native code emits in place
 /// and no body calls.
 pub fn is_memory_hook(name: &str) -> bool {
-    STACK_HOOKS.contains(&name) || is_count_hook(name) || name == MEM_REGION_ALLOC || SLAB_HOOKS.contains(&name)
+    STACK_HOOKS.contains(&name) || is_count_hook(name) || name == MEM_REGION_ALLOC || SLAB_HOOKS.contains(&name) || common::is_runtime_body(name)
 }
 
 /// `src` with each `LAYOUT_<name>` written as `layout(index)`
@@ -251,6 +251,101 @@ pub fn mem_slab_source() -> &'static str {
 /// Pseudo path of the embedded [`MEM_SLAB_MODULE`].
 pub fn mem_slab_module_path() -> PathBuf {
     PathBuf::from("<coil>/mem/slab.coil")
+}
+
+/// Module path of the embedded runtime written in Coil
+/// (docs/internals/coil-runtime-aot.md): the bodies of
+/// [`common::RUNTIME_ENTRIES`]. Only a program built with `--runtime coil`
+/// takes it in ([`crate::mir::coil_runtime`]).
+pub const RT_MODULE: &str = "coil_rt";
+
+/// Source of the embedded [`RT_MODULE`] ([`with_layout`]), each
+/// `MSG_<name>` written as the index of its text
+/// ([`common::RUNTIME_TEXTS`]).
+pub fn rt_source() -> &'static str {
+    if let Some(hooked) = RT_HOOKED.get() {
+        return hooked;
+    }
+    static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let mut src = with_layout(include_str!("../prelude/rt.coil"));
+        let mut names: Vec<(usize, &str)> = common::RUNTIME_TEXTS.iter().map(|(n, _)| *n).enumerate().collect();
+        names.sort_by_key(|(_, n)| std::cmp::Reverse(n.len()));
+        for (k, name) in names {
+            src = src.replace(&format!("MSG_{name}"), &k.to_string());
+        }
+        // `layout(which)` is a constant of the build, so an entry read by a
+        // number only the program knows takes a function of them all.
+        src.push_str("\n#[no_alloc]\nfn layout_value(int i) -> int {\n");
+        for k in 0..common::memory_layout::ENTRIES {
+            src.push_str(&format!("    if i == {k} {{ return layout({k}); }}\n"));
+        }
+        src.push_str("    return 0;\n}\n");
+        src
+    });
+    SOURCE.as_str()
+}
+
+/// The strategy hooks a program may replace on the runtime written in Coil,
+/// each with the constant of [`RT_MODULE`] that turns its call on. The
+/// other hooks do steps of the Rust slab that runtime has not: its old
+/// space, and the walks that give empty pages back.
+pub const RT_HOOKS: [(&str, &str); 11] = [
+    ("alloc", "HOOK_ALLOC"),
+    ("take_young", "HOOK_TAKE"),
+    ("free_young", "HOOK_GIVE"),
+    ("refill", "HOOK_REFILL"),
+    ("alloc_bytes", "HOOK_BYTES"),
+    ("realloc_bytes", "HOOK_BYTES"),
+    ("free_bytes", "HOOK_BYTES"),
+    ("stack", "HOOK_STACK"),
+    ("free_stack", "HOOK_STACK"),
+    ("cycle_keep", "HOOK_KEEP"),
+    ("cycle_walk", "HOOK_WALK"),
+];
+
+std::thread_local! {
+    /// [`rt_source`] with the program's constants set ([`set_rt_strategy`]).
+    static RT_HOOKED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// The runtime this thread compiles next is for a program under `memory`
+/// and calls its strategy's `hooks` (their qualified names, [`RT_HOOKS`]).
+/// A `library`'s heap may be the host's memory.
+pub fn set_rt_strategy(memory: common::MemoryStrategy, hooks: &[&str], library: bool) {
+    let policy = crate::bootstrap_memory_capabilities(memory);
+    let mut on: Vec<&str> = RT_HOOKS.iter().filter(|(name, _)| hooks.iter().any(|h| h.rsplit("::").next() == Some(name))).map(|(_, flag)| *flag).collect();
+    on.dedup();
+    if !policy.counts {
+        on.push("KEEPS_ALL");
+    }
+    if !policy.collects {
+        on.push("NO_COLLECT");
+    }
+    // What such a strategy keeps goes with the job that made it. A strategy
+    // that hands out the slots itself knows no job.
+    if !policy.counts_all && !policy.traces && !on.iter().any(|flag| matches!(*flag, "HOOK_ALLOC" | "HOOK_TAKE" | "HOOK_GIVE")) {
+        on.push("JOB_HEAPS");
+    }
+    if library {
+        on.push("HOST_CHUNKS");
+    }
+    RT_HOOKED.set(None);
+    if on.is_empty() {
+        return;
+    }
+    let mut src = rt_source().to_string();
+    for flag in on {
+        let off = format!("const {flag} = false;");
+        assert!(src.contains(&off), "`coil_rt` has no `{flag}`");
+        src = src.replacen(&off, &format!("const {flag} = true;"), 1);
+    }
+    // One package has one strategy.
+    RT_HOOKED.set(Some(Box::leak(src.into_boxed_str())));
+}
+
+/// Pseudo path of the embedded [`RT_MODULE`].
+pub fn rt_module_path() -> PathBuf {
+    PathBuf::from("<coil>/coil_rt.coil")
 }
 
 /// Module path of the embedded `ffi::types::Float32Buf`, in Coil over the
@@ -473,6 +568,8 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
         Some(mem_region_source())
     } else if path == mem_slab_module_path() {
         Some(mem_slab_source())
+    } else if path == rt_module_path() {
+        Some(rt_source())
     } else if path == fmt_render_module_path() {
         Some(FMT_RENDER_SOURCE)
     } else {
@@ -481,7 +578,7 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
 }
 
 /// The modules the compiler embeds (`compiler/src/prelude/*.coil`).
-pub const EMBEDDED_MODULES: [&str; 18] = [
+pub const EMBEDDED_MODULES: [&str; 19] = [
     MEM_MODULE,
     MACRO_MODULE,
     DERIVE_MODULE,
@@ -500,6 +597,7 @@ pub const EMBEDDED_MODULES: [&str; 18] = [
     MEM_REGION_MODULE,
     MEM_SLAB_MODULE,
     FMT_RENDER_MODULE,
+    RT_MODULE,
 ];
 
 /// Module path of an embedded pseudo path.
@@ -538,6 +636,8 @@ pub fn embedded_module(path: &Path) -> Option<&'static str> {
         Some(MEM_REGION_MODULE)
     } else if path == mem_slab_module_path() {
         Some(MEM_SLAB_MODULE)
+    } else if path == rt_module_path() {
+        Some(RT_MODULE)
     } else if path == fmt_render_module_path() {
         Some(FMT_RENDER_MODULE)
     } else {

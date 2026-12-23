@@ -9209,6 +9209,12 @@ impl Lower<'_> {
         }
         if let Some(sig) = &site.extern_sig {
             let sig = sig.clone();
+            // The runtime written in Coil calls a C function by its symbol
+            // (`coil-native`'s `define_runtime`): no handle is read.
+            if common::is_runtime_body(self.b.func_name()) && words.len() >= 3 {
+                let none = self.b.ins_const(MirConst::I64(0)).map_err(mir)?;
+                words[..3].fill(none);
+            }
             let w = self.at_expr(id, |l| l.b.ins_extern_call(sig, words, ret.unwrap_or(MirTy::I64)).map_err(mir))?;
             return Ok(if ret.is_some() { Val::V(w) } else { Val::Unit });
         }

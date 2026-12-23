@@ -1216,6 +1216,23 @@ mod linked {
         cmd.output().expect("spawn coil package")
     }
 
+    /// Run `test` with the flags of each runtime a program links: the Rust
+    /// one, and where it is supported the one written in Coil.
+    fn on_each_runtime(test: fn(&[&str])) {
+        test(&[]);
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            test(&["--runtime", "coil"]);
+        }
+    }
+
+    /// The C host of a loaded `.ccoil`, for the same program linked in.
+    fn linked_host(c: &str) -> String {
+        c.replace("coil_runtime_load(const char *path)", "coil_runtime_new(void)")
+            .replace("coil_runtime_load(argv[1])", "coil_runtime_new()")
+            .replace("coil_runtime_lookup(coil_runtime *rt, const char *name)", "coil_export_lookup(const char *name)")
+            .replace("coil_runtime_lookup(rt, ", "coil_export_lookup(")
+    }
+
     /// `cc INPUTS -o OUT` with the libraries the runtime needs, as `coil package`
     /// says to link.
     fn link(inputs: &[&Path], out: &Path) {
@@ -1246,6 +1263,10 @@ mod linked {
 
     #[test]
     fn counted_library_releases_rows_between_host_calls() {
+        on_each_runtime(counted_library_releases_rows_between_host_calls_on);
+    }
+
+    fn counted_library_releases_rows_between_host_calls_on(runtime: &[&str]) {
         let dir = temp_dir("embed_counted_rows");
         let lib = dir.join("librows.a");
         let src = r#"
@@ -1274,7 +1295,7 @@ extern fn survivors() -> int {
     return count;
 }
 "#;
-        let o = package_to(&dir, &lib, src, &["--emit", "lib", "--memory", "rc", "-O2"]);
+        let o = package_to(&dir, &lib, src, &[&["--emit", "lib", "--memory", "rc", "-O2"], runtime].concat());
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let c = dir.join("host.c");
         std::fs::write(&c, r#"
@@ -1337,16 +1358,25 @@ int main(void) {
 
     #[test]
     fn an_object_links_with_the_runtime_into_a_program() {
+        on_each_runtime(an_object_links_with_the_runtime_into_a_program_on);
+    }
+
+    fn an_object_links_with_the_runtime_into_a_program_on(runtime: &[&str]) {
         let dir = temp_dir("emit_obj");
         let obj = dir.join("app.o");
-        let o = package_to(&dir, &obj, HELLO, &["--emit", "obj"]);
+        let o = package_to(&dir, &obj, HELLO, &[&["--emit", "obj"], runtime].concat());
         let said = String::from_utf8_lossy(&o.stderr);
         assert!(o.status.success(), "{said}");
         assert!(said.contains("link it with: cc"), "{said}");
         let bin = std::env::var("CARGO_BIN_EXE_coil").unwrap();
         let rt = build_matching_coil_rt(Path::new(&bin));
         let exe = dir.join("app");
-        link(&[&obj, &rt], &exe);
+        // The runtime written in Coil is in the object.
+        if runtime.is_empty() {
+            link(&[&obj, &rt], &exe);
+        } else {
+            link(&[&obj], &exe);
+        }
         let run = run_with_timeout(&exe, RUN_SECS);
         assert_eq!(String::from_utf8_lossy(&run.stdout), "hello\n", "{}", String::from_utf8_lossy(&run.stderr));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1416,9 +1446,13 @@ int main(void) {
 
     #[test]
     fn a_static_library_links_alone_into_a_program() {
+        on_each_runtime(a_static_library_links_alone_into_a_program_on);
+    }
+
+    fn a_static_library_links_alone_into_a_program_on(runtime: &[&str]) {
         let dir = temp_dir("emit_lib");
         let lib = dir.join("libapp.a");
-        let o = package_to(&dir, &lib, HELLO, &["--emit", "lib"]);
+        let o = package_to(&dir, &lib, HELLO, &[&["--emit", "lib"], runtime].concat());
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let exe = dir.join("app");
         link(&[&lib], &exe);
@@ -1433,13 +1467,17 @@ int main(void) {
     /// `--emit` writes declares it all.
     #[test]
     fn a_host_main_calls_extern_fns() {
+        on_each_runtime(a_host_main_calls_extern_fns_on);
+    }
+
+    fn a_host_main_calls_extern_fns_on(runtime: &[&str]) {
         let dir = temp_dir("embed_host");
         let lib = dir.join("libgame.a");
         let src = "use io::sync::println;\nuse string::format;\nstatic let total: int = 0;\n\
                    extern fn update(float dt, int frame) -> int {\n    total = total + frame;\n    return total;\n}\n\
                    extern fn greet(string name) {\n    let _ = println(format(\"hello, %s\", name));\n}\n\
                    extern fn boom(int x) -> int {\n    if x > 2 {\n        panic \"boom\";\n    }\n    return x;\n}\n";
-        let o = package_to(&dir, &lib, src, &["--emit", "lib"]);
+        let o = package_to(&dir, &lib, src, &[&["--emit", "lib"], runtime].concat());
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let header = std::fs::read_to_string(dir.join("game.h")).expect("game.h beside libgame.a");
         for decl in ["coil_runtime *coil_runtime_new(void);", "int64_t update(double, int64_t);", "void greet(const char *);", "int64_t boom(int64_t);"] {
@@ -1477,6 +1515,10 @@ int main(void) {
     /// and the host finds one by name (docs/internals/embedding.md, phase 2).
     #[test]
     fn extern_fns_pass_objects_as_handles_and_return_strings() {
+        on_each_runtime(extern_fns_pass_objects_as_handles_and_return_strings_on);
+    }
+
+    fn extern_fns_pass_objects_as_handles_and_return_strings_on(runtime: &[&str]) {
         let dir = temp_dir("embed_handles");
         let lib = dir.join("libgame.a");
         let src = "use io::sync::println;\nuse string::format;\n\
@@ -1487,7 +1529,7 @@ int main(void) {
                    extern fn describe(Player p) -> string {\n    return format(\"%s has %i hp\", p.name, p.hp);\n}\n\
                    extern fn mix(int a, float b, int c, float d, int e, float f, int g, float h, int i, bool j) -> float {\n\
                        let n = a + c + e + g + i;\n    if j {\n        n = n + 1;\n    }\n    return (n as float) + b + d + f + h;\n}\n";
-        let o = package_to(&dir, &lib, src, &["--emit", "lib"]);
+        let o = package_to(&dir, &lib, src, &[&["--emit", "lib"], runtime].concat());
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let header = std::fs::read_to_string(dir.join("game.h")).expect("game.h beside libgame.a");
         for decl in [
@@ -1537,6 +1579,10 @@ int main(void) {
     /// struct out as the runtime does (docs/internals/embedding.md, phase 2b).
     #[test]
     fn extern_fns_take_and_return_extern_structs_by_pointer() {
+        on_each_runtime(extern_fns_take_and_return_extern_structs_by_pointer_on);
+    }
+
+    fn extern_fns_take_and_return_extern_structs_by_pointer_on(runtime: &[&str]) {
         let dir = temp_dir("embed_structs");
         let lib = dir.join("libgame.a");
         let src = "extern struct Vec2 {\n    x: float,\n    y: float,\n};\n\
@@ -1544,7 +1590,7 @@ int main(void) {
                    extern fn step(Body b, float dt) -> Body {\n\
                        return { at: { x: b.at.x + dt, y: b.at.y * 2.0 }, mass: b.mass + 1, alive: !b.alive, w: b.w * 2.0, m: [b.m[3], b.m[2], b.m[1], b.m[0]] };\n}\n\
                    extern fn mass(Body b) -> int {\n    return b.mass;\n}\n";
-        let o = package_to(&dir, &lib, src, &["--emit", "lib"]);
+        let o = package_to(&dir, &lib, src, &[&["--emit", "lib"], runtime].concat());
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let header = std::fs::read_to_string(dir.join("game.h")).expect("game.h beside libgame.a");
         for decl in ["typedef struct Vec2 {", "    Vec2 at;", "    int32_t mass;", "    float w;", "    float m[4];", "void step(const Body *, double, Body *out);", "int64_t mass(const Body *);"] {
@@ -1578,6 +1624,10 @@ int main(void) {
     /// phase 3).
     #[test]
     fn several_runtimes_keep_their_own_state() {
+        on_each_runtime(several_runtimes_keep_their_own_state_on);
+    }
+
+    fn several_runtimes_keep_their_own_state_on(runtime: &[&str]) {
         let dir = temp_dir("embed_runtimes");
         let lib = dir.join("libgame.a");
         let src = "use io::sync::println;\nuse string::format;\nstatic let total: int = 0;\n\
@@ -1588,7 +1638,7 @@ int main(void) {
                    extern fn name(Tag t) -> string {\n    return t.name;\n}\n\
                    extern fn hog(int n) -> int {\n    let v = Vec::new();\n    let i = 0;\n    while i < n {\n\
                            v.push(format(\"item %i of many many many\", i));\n        i += 1;\n    }\n    return v.len();\n}\n";
-        let o = package_to(&dir, &lib, src, &["--emit", "lib"]);
+        let o = package_to(&dir, &lib, src, &[&["--emit", "lib"], runtime].concat());
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let c = dir.join("host.c");
         std::fs::write(
@@ -2034,9 +2084,13 @@ int main(void) {
 
     #[test]
     fn a_linked_program_takes_the_worker_count_by_precedence() {
+        on_each_runtime(a_linked_program_takes_the_worker_count_by_precedence_on);
+    }
+
+    fn a_linked_program_takes_the_worker_count_by_precedence_on(runtime: &[&str]) {
         let dir = temp_dir("embed_worker_count_linked");
         let lib = dir.join("libcount.a");
-        let o = package_to(&dir, &lib, WORKER_COUNT_PROGRAM, &["--emit", "lib"]);
+        let o = package_to(&dir, &lib, WORKER_COUNT_PROGRAM, &[&["--emit", "lib"], runtime].concat());
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let c = dir.join("host.c");
         std::fs::write(&c, worker_count_host_c(false)).unwrap();
@@ -2107,9 +2161,13 @@ int main(void) {
 
     #[test]
     fn a_linked_program_runs_its_left_threads_at_free_without_workers() {
+        on_each_runtime(a_linked_program_runs_its_left_threads_at_free_without_workers_on);
+    }
+
+    fn a_linked_program_runs_its_left_threads_at_free_without_workers_on(runtime: &[&str]) {
         let dir = temp_dir("embed_left_thread_linked");
         let lib = dir.join("libleft.a");
-        let o = package_to(&dir, &lib, LEFT_THREAD_PROGRAM, &["--emit", "lib"]);
+        let o = package_to(&dir, &lib, LEFT_THREAD_PROGRAM, &[&["--emit", "lib"], runtime].concat());
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let c = dir.join("host.c");
         std::fs::write(&c, left_thread_host_c(false)).unwrap();
@@ -2147,9 +2205,13 @@ int main(void) {
 
     #[test]
     fn a_linked_program_keeps_the_spawn_join_contract_without_workers() {
+        on_each_runtime(a_linked_program_keeps_the_spawn_join_contract_without_workers_on);
+    }
+
+    fn a_linked_program_keeps_the_spawn_join_contract_without_workers_on(runtime: &[&str]) {
         let dir = temp_dir("embed_no_worker_contract_linked");
         let lib = dir.join("libcontract.a");
-        let o = package_to(&dir, &lib, NO_WORKER_CONTRACT, &["--emit", "lib"]);
+        let o = package_to(&dir, &lib, NO_WORKER_CONTRACT, &[&["--emit", "lib"], runtime].concat());
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let c = dir.join("host.c");
         std::fs::write(&c, no_worker_host_c(false)).unwrap();
@@ -2164,37 +2226,18 @@ int main(void) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A host that owns `SIGUSR1` forwards it to Coil: the program's handler
-    /// stops the running call with its defer run, the host's own handler
-    /// stays, and the process goes on, reading the status the handler asked
-    /// for. Without the forward, a signal the host owns is `InUse`.
     #[cfg(unix)]
-    #[test]
-    fn a_host_forwards_its_signals_to_coil_handlers() {
-        let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
-        let load = build_matching_coil_load(Path::new(&bin));
-        let dir = temp_dir("embed_signals");
-        let entry = dir.join("sig.coil");
-        std::fs::write(
-            &entry,
-            "use signal::{Signal, Action, SignalError};\nuse io::sync::println;\nuse clock::sleep_ms;\n\n\
+    const SIGNAL_EXPECTED: &str = "forward 1\nforward kill 0\nusr1 0\nusr2 3\nstatus -1\ndefer\nreturned 0\nstatus 7\nhost saw 1 delivered 1\n";
+
+    #[cfg(unix)]
+    const SIGNAL_PROGRAM: &str = "use signal::{Signal, Action, SignalError};\nuse io::sync::println;\nuse clock::sleep_ms;\n\n\
              fn code(Result<signal::Handler, SignalError> r) -> int {\n    return match r {\n        Result::Ok(_) => 0,\n        Result::Err(SignalError::InUse) => 3,\n        Result::Err(_) => 1,\n    };\n}\n\n\
              extern fn arm_usr1() -> int {\n    return code(signal::on(Signal::User1, fn (Signal s) => Action::Exit(7)));\n}\n\n\
              extern fn arm_usr2() -> int {\n    return code(signal::on(Signal::User2, fn (Signal s) => Action::Exit(9)));\n}\n\n\
-             extern fn wait_stop() -> int {\n    defer {\n        let _ = println(\"defer\");\n    }\n    sleep_ms(30000);\n    return 1;\n}\n",
-        )
-        .unwrap();
-        let mut compile = Command::new(&bin);
-        compile.arg("compile");
-        for root in compiler::Pipeline::workspace_language_extra_roots() {
-            compile.arg("--root").arg(root);
-        }
-        let o = compile.arg(&entry).arg("-o").arg(dir.join("sig.ccoil")).output().expect("spawn coil compile");
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        let c = dir.join("host.c");
-        std::fs::write(
-            &c,
-            "#include <stdio.h>\n#include <stdint.h>\n#include <signal.h>\n#include <unistd.h>\n#include <pthread.h>\n\
+             extern fn wait_stop() -> int {\n    defer {\n        let _ = println(\"defer\");\n    }\n    sleep_ms(30000);\n    return 1;\n}\n";
+
+    #[cfg(unix)]
+    const SIGNAL_HOST_C: &str = "#include <stdio.h>\n#include <stdint.h>\n#include <signal.h>\n#include <unistd.h>\n#include <pthread.h>\n\
              typedef struct coil_runtime coil_runtime;\n\
              coil_runtime *coil_runtime_load(const char *path);\n\
              const void *coil_runtime_lookup(coil_runtime *rt, const char *name);\n\
@@ -2219,9 +2262,29 @@ int main(void) {
                  long r = (long)((fn0)coil_runtime_lookup(rt, \"wait_stop\"))();\n    pthread_join(t, NULL);\n\
                  printf(\"returned %ld\\n\", r);\n\
                  printf(\"status %d\\n\", coil_signal_stop_status());\n\
-                 printf(\"host saw %d delivered %d\\n\", (int)seen, (int)delivered);\n    return 0;\n}\n",
-        )
-        .unwrap();
+                 printf(\"host saw %d delivered %d\\n\", (int)seen, (int)delivered);\n    return 0;\n}\n";
+
+    /// A host that owns `SIGUSR1` forwards it to Coil: the program's handler
+    /// stops the running call with its defer run, the host's own handler
+    /// stays, and the process goes on, reading the status the handler asked
+    /// for. Without the forward, a signal the host owns is `InUse`.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_forwards_its_signals_to_coil_handlers() {
+        let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+        let load = build_matching_coil_load(Path::new(&bin));
+        let dir = temp_dir("embed_signals");
+        let entry = dir.join("sig.coil");
+        std::fs::write(&entry, SIGNAL_PROGRAM).unwrap();
+        let mut compile = Command::new(&bin);
+        compile.arg("compile");
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            compile.arg("--root").arg(root);
+        }
+        let o = compile.arg(&entry).arg("-o").arg(dir.join("sig.ccoil")).output().expect("spawn coil compile");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(&c, SIGNAL_HOST_C).unwrap();
         let obj = dir.join("host.o");
         let cc = Command::new("cc").arg("-c").arg(&c).arg("-o").arg(&obj).output().expect("spawn cc");
         assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
@@ -2233,7 +2296,7 @@ int main(void) {
         assert!(run.status.success(), "stdout: {out}\nstderr: {}", String::from_utf8_lossy(&run.stderr));
         assert_eq!(
             out,
-            "forward 1\nforward kill 0\nusr1 0\nusr2 3\nstatus -1\ndefer\nreturned 0\nstatus 7\nhost saw 1 delivered 1\n",
+            SIGNAL_EXPECTED,
             "stderr: {}",
             String::from_utf8_lossy(&run.stderr)
         );
@@ -2241,8 +2304,34 @@ int main(void) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_host_forwards_its_signals_to_a_linked_program() {
+        on_each_runtime(a_host_forwards_its_signals_to_a_linked_program_on);
+    }
+
+    #[cfg(unix)]
+    fn a_host_forwards_its_signals_to_a_linked_program_on(runtime: &[&str]) {
+        let dir = temp_dir("embed_signals_linked");
+        let lib = dir.join("libsig.a");
+        let o = package_to(&dir, &lib, SIGNAL_PROGRAM, &[&["--emit", "lib"], runtime].concat());
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(&c, linked_host(SIGNAL_HOST_C)).unwrap();
+        let exe = dir.join("host");
+        link(&[&c, &lib], &exe);
+        // Less than the call's own sleep: the stop has to wake it.
+        let run = run_with_timeout(&exe, 20);
+        assert_eq!(c_stdout(&run), SIGNAL_EXPECTED, "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn host_byte_allocator_handles_growth_and_failed_resize() {
+        on_each_runtime(host_byte_allocator_handles_growth_and_failed_resize_on);
+    }
+
+    fn host_byte_allocator_handles_growth_and_failed_resize_on(runtime: &[&str]) {
         let dir = temp_dir("embed_buffers");
         let lib = dir.join("libgame.a");
         let src = r#"use mem::host::{alloc, resize, free};
@@ -2297,7 +2386,7 @@ extern fn grow(int n) -> int {
     return xs[n - 1];
 }
 "#;
-        let o = package_to(&dir, &lib, src, &["--emit", "lib", "--allow-memory"]);
+        let o = package_to(&dir, &lib, src, &[&["--emit", "lib", "--allow-memory"], runtime].concat());
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let host = dir.join("host.c");
         std::fs::write(&host, r#"#include <stdlib.h>
@@ -2347,27 +2436,10 @@ int main(void) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A host maps the heap's chunks with its own allocator, reads a
-    /// runtime's numbers, and runs the cycle collector itself between frames
-    /// (docs/internals/embedding.md, phase 5).
-    #[test]
-    fn a_host_allocates_heap_chunks_reads_stats_and_collects() {
-        let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
-        let load = build_matching_coil_load(Path::new(&bin));
-        let dir = temp_dir("embed_stats");
-        let entry = dir.join("ring.coil");
-        std::fs::write(
-            &entry,
-            "class Node {\n    pub next: Option<Node>,\n}\n\
-             extern fn ring() -> Node {\n    let a = new Node(None);\n    let b = new Node(Some(a));\n    a.next = Some(b);\n    return a;\n}\n",
-        )
-        .unwrap();
-        let o = Command::new(&bin).arg("compile").arg(&entry).arg("-o").arg(dir.join("ring.ccoil")).output().expect("spawn coil compile");
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        let c = dir.join("host.c");
-        std::fs::write(
-            &c,
-            "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n\
+    const RING_PROGRAM: &str = "class Node {\n    pub next: Option<Node>,\n}\n\
+             extern fn ring() -> Node {\n    let a = new Node(None);\n    let b = new Node(Some(a));\n    a.next = Some(b);\n    return a;\n}\n";
+
+    const RING_HOST_C: &str = "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n\
              typedef struct coil_runtime coil_runtime;\n\
              typedef struct coil_stats { uint64_t heap_bytes, heap_limit, live_objects, collections, handles; } coil_stats;\n\
              coil_runtime *coil_runtime_load(const char *path);\n\
@@ -2398,9 +2470,22 @@ int main(void) {
                  printf(\"collect %d\\n\", coil_runtime_collect(rt));\n\
                  coil_runtime_stats(rt, &c);\n\
                  printf(\"after %d %d ran %d maps %d\\n\", c.live_objects < b.live_objects, (int)c.handles, c.collections > b.collections, maps > 0);\n\
-                 coil_runtime_free(rt);\n    return 0;\n}\n",
-        )
-        .unwrap();
+                 coil_runtime_free(rt);\n    return 0;\n}\n";
+
+    /// A host maps the heap's chunks with its own allocator, reads a
+    /// runtime's numbers, and runs the cycle collector itself between frames
+    /// (docs/internals/embedding.md, phase 5).
+    #[test]
+    fn a_host_allocates_heap_chunks_reads_stats_and_collects() {
+        let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+        let load = build_matching_coil_load(Path::new(&bin));
+        let dir = temp_dir("embed_stats");
+        let entry = dir.join("ring.coil");
+        std::fs::write(&entry, RING_PROGRAM).unwrap();
+        let o = Command::new(&bin).arg("compile").arg(&entry).arg("-o").arg(dir.join("ring.ccoil")).output().expect("spawn coil compile");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(&c, RING_HOST_C).unwrap();
         let obj = dir.join("host.o");
         let cc = Command::new("cc").arg("-c").arg(&c).arg("-o").arg(&obj).output().expect("spawn cc");
         assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
@@ -2416,10 +2501,165 @@ int main(void) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_host_reads_the_stats_of_a_linked_program_and_collects() {
+        on_each_runtime(a_host_reads_the_stats_of_a_linked_program_and_collects_on);
+    }
+
+    fn a_host_reads_the_stats_of_a_linked_program_and_collects_on(runtime: &[&str]) {
+        let dir = temp_dir("embed_stats_linked");
+        let lib = dir.join("libring.a");
+        let o = package_to(&dir, &lib, RING_PROGRAM, &[&["--emit", "lib"], runtime].concat());
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(&c, linked_host(RING_HOST_C)).unwrap();
+        let exe = dir.join("host");
+        link(&[&c, &lib], &exe);
+        let run = run_with_timeout(&exe, RUN_SECS);
+        assert_eq!(
+            c_stdout(&run),
+            "alloc 1\nlate 0\nheld 1 1000 1 limit 1 auto 1\ncollect 1\nafter 1 0 ran 1 maps 1\n",
+            "stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The host's chunks lie anywhere: a heap of many of them, which tasks
+    /// on other threads fill too, reads back whole and is collected, twice
+    /// over, and a runtime that ends gives chunks back.
+    #[test]
+    fn a_heap_of_host_chunks_grows_is_collected_and_given_back() {
+        on_each_runtime(a_heap_of_host_chunks_grows_is_collected_and_given_back_on);
+    }
+
+    fn a_heap_of_host_chunks_grows_is_collected_and_given_back_on(runtime: &[&str]) {
+        let dir = temp_dir("embed_chunks");
+        let lib = dir.join("libheap.a");
+        let src = r#"use mem::os::{map, protect, release, unmap};
+use mem::raw::{load64, store64};
+use string::format;
+use task::{scope, Scope};
+
+class Node {
+    pub name: string,
+    pub next: Option<Node>,
+}
+
+fn sum(int from, int n) -> int {
+    let all: Vec<Node> = Vec::new();
+    let i = 0;
+    while i < n {
+        all.push(new Node(format("node number %i", from + i), None));
+        i += 1;
+    }
+    let total = 0;
+    for node in all {
+        total += node.name.len();
+    }
+    return total;
+}
+
+extern fn fill(int n) -> int {
+    return scope(fn (Scope s) use (n) {
+        let a = s.spawn(fn () use (n) => sum(1000000, n));
+        let b = s.spawn(fn () use (n) => sum(2000000, n));
+        return sum(3000000, n) + a.join().unwrap_or(0) + b.join().unwrap_or(0);
+    }).unwrap_or(0);
+}
+
+extern fn rings(int n) -> int {
+    let i = 0;
+    while i < n {
+        let a = new Node(format("ring %i", i), None);
+        let b = new Node("other", Some(a));
+        a.next = Some(b);
+        i += 1;
+    }
+    return i;
+}
+
+// The host maps these too: they read as zeros, and it has no way to
+// protect them.
+extern fn pages() -> int {
+    let at = map(65536);
+    let zero = load64(at + 65528);
+    store64(at + 65528, 7);
+    release(at, 65536);
+    zero += load64(at + 65528);
+    if protect(at, 4096, 0) {
+        zero += 1;
+    }
+    unmap(at, 65536);
+    return zero;
+}
+"#;
+        let o = package_to(&dir, &lib, src, &[&["--emit", "lib", "--allow-memory"], runtime].concat());
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let host = dir.join("host.c");
+        std::fs::write(&host, r#"#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "heap.h"
+static int user, taken, given;
+static size_t held;
+// Each mapping goes to another place, with a gap after the one before.
+static void *map(size_t n, void *u) {
+    if (u != &user) abort();
+    char *all = malloc(2 * n + 8192 + 4096 * (size_t)(taken % 13));
+    char *at = (char *)(((size_t)all + 8191 + 4096 * (size_t)(taken % 13)) / 4096 * 4096);
+    memset(at, 0, n);
+    ((void **)at)[-1] = all;
+    __atomic_add_fetch(&taken, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&held, n, __ATOMIC_SEQ_CST);
+    return at;
+}
+static void unmap(void *at, size_t n, void *u) {
+    if (u != &user) abort();
+    __atomic_add_fetch(&given, 1, __ATOMIC_SEQ_CST);
+    __atomic_sub_fetch(&held, n, __ATOMIC_SEQ_CST);
+    free(((void **)at)[-1]);
+}
+int main(void) {
+    if (!coil_set_chunk_allocator(map, unmap, &user)) return 2;
+    if (coil_set_chunk_allocator(map, unmap, &user)) return 3;
+    for (int round = 0; round < 2; round++) {
+        coil_runtime *rt = coil_runtime_new();
+        if (!rt) return 4;
+        printf("%lld %lld", (long long)fill(40000), (long long)rings(20000));
+        int had = taken, gave = given;
+        if (pages() != 0 || taken != had + 1 || given != gave + 1) return 5;
+        coil_stats before, after;
+        coil_runtime_stats(rt, &before);
+        coil_runtime_collect(rt);
+        coil_runtime_stats(rt, &after);
+        printf(" %d", after.live_objects < 1000 && after.live_objects <= before.live_objects);
+        coil_runtime_free(rt);
+    }
+    fprintf(stderr, "%d of %d given back, %zu bytes held\n", given, taken, held);
+    printf(" %d %d\n", taken > 2, given > 2);
+    return 0;
+}
+"#).unwrap();
+        let exe = dir.join("host");
+        link(&[&host, &lib], &exe);
+        let run = run_with_timeout(&exe, RUN_SECS);
+        assert!(run.status.success(), "{run:?}");
+        assert_eq!(c_stdout(&run), "2280000 20000 12280000 20000 1 1 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        // The ordinary runtime keeps some for the next one.
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(runtime.is_empty() || err.contains(" 0 bytes held"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Host code that Coil calls may call an `extern fn` back: it runs on
     /// the call Coil is in, as a C callback does.
     #[test]
     fn host_code_coil_calls_may_call_an_extern_fn() {
+        on_each_runtime(host_code_coil_calls_may_call_an_extern_fn_on);
+    }
+
+    fn host_code_coil_calls_may_call_an_extern_fn_on(runtime: &[&str]) {
         let dir = temp_dir("embed_reenter");
         let c = dir.join("engine.c");
         std::fs::write(&c, "long long twice(long long x);\nlong long engine_step(long long x) { return twice(x) + 1; }\n").unwrap();
@@ -2434,7 +2674,7 @@ int main(void) {
                    extern fn run(int x) -> int {\n    return engine_step(x) * 10;\n}\n";
         let lib = dir.join("libgame.a");
         let flag = format!("engine={}", engine.display());
-        let o = package_to(&dir, &lib, src, &["--emit", "lib", "--link-static", &flag, "--allow-dload", "engine", "--dload-trusted", "engine"]);
+        let o = package_to(&dir, &lib, src, &[&["--emit", "lib", "--link-static", &flag, "--allow-dload", "engine", "--dload-trusted", "engine"], runtime].concat());
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let host = dir.join("host.c");
         std::fs::write(
@@ -2457,9 +2697,13 @@ int main(void) {
     /// says why, instead of ending the process.
     #[test]
     fn an_extern_fn_with_no_runtime_returns_zero() {
+        on_each_runtime(an_extern_fn_with_no_runtime_returns_zero_on);
+    }
+
+    fn an_extern_fn_with_no_runtime_returns_zero_on(runtime: &[&str]) {
         let dir = temp_dir("embed_detached");
         let lib = dir.join("libgame.a");
-        let o = package_to(&dir, &lib, "extern fn one() -> int {\n    return 1;\n}\n", &["--emit", "lib"]);
+        let o = package_to(&dir, &lib, "extern fn one() -> int {\n    return 1;\n}\n", &[&["--emit", "lib"], runtime].concat());
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let host = dir.join("host.c");
         std::fs::write(

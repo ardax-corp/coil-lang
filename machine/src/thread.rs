@@ -1002,7 +1002,18 @@ pub struct ChannelInner {
     waiters: ThreadWaiters,
 }
 
+/// Shared by hosted receives and sequential native channels.
+pub const CHANNEL_POLL: [u8; 4] = *include_bytes!(concat!(env!("OUT_DIR"), "/channel_poll.bin"));
+
 impl ChannelInner {
+    fn poll_locked(&self, q: &mut VecDeque<PortableValue>) -> Result<PortableValue, ThreadErrorTag> {
+        match CHANNEL_POLL[2 * q.is_empty() as usize + self.is_closed() as usize] {
+            0 => Ok(q.pop_front().expect("nonempty channel")),
+            1 => Err(ThreadErrorTag::WouldBlock),
+            _ => Err(ThreadErrorTag::Disconnected),
+        }
+    }
+
     fn new() -> Self {
         Self {
             queue: Mutex::new(VecDeque::new()),
@@ -2605,11 +2616,10 @@ fn try_host_recv(heap: &mut Heap, rx: Value) -> Result<Value, ThreadErrorTag> {
     let inner = &gc.as_ref().inner;
     let mut q = inner.queue.lock().unwrap();
     loop {
-        if let Some(pv) = q.pop_front() {
-            return portable_to_value(heap, pv);
-        }
-        if inner.is_closed() {
-            return Err(ThreadErrorTag::Disconnected);
+        match inner.poll_locked(&mut q) {
+            Ok(pv) => return portable_to_value(heap, pv),
+            Err(ThreadErrorTag::WouldBlock) => {}
+            Err(e) => return Err(e),
         }
         // A signal stops every run. A panic in main releases only this
         // run's workers so shutdown can join them (#3332). A worker
@@ -2697,14 +2707,8 @@ fn try_host_try_recv(heap: &mut Heap, rx: Value) -> Result<Value, ThreadErrorTag
     };
     let inner = &gc.as_ref().inner;
     let mut q = inner.queue.lock().unwrap();
-    if let Some(pv) = q.pop_front() {
-        return portable_to_value(heap, pv);
-    }
-    if inner.is_closed() {
-        Err(ThreadErrorTag::Disconnected)
-    } else {
-        Err(ThreadErrorTag::WouldBlock)
-    }
+    let pv = inner.poll_locked(&mut q)?;
+    portable_to_value(heap, pv)
 }
 
 pub fn host_close(heap: &mut Heap, args: &[Value]) -> Value {

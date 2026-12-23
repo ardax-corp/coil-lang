@@ -33,6 +33,22 @@ thread_local! {
     /// The memory strategy [`take_native_capture`] finishes bodies for
     /// ([`set_native_memory`]).
     static NATIVE_MEMORY: std::cell::Cell<common::MemoryStrategy> = const { std::cell::Cell::new(common::MemoryStrategy::Counting) };
+    /// Whether the program links the runtime written in Coil
+    /// ([`set_coil_runtime`]).
+    static COIL_RUNTIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The program is an AOT executable that links the runtime written in Coil
+/// (`coil package --runtime coil`, docs/internals/coil-runtime-aot.md): the
+/// pipeline takes in its module ([`crate::macros::RT_MODULE`]) and keeps
+/// the bodies of its entries ([`common::RUNTIME_ENTRIES`]).
+pub fn set_coil_runtime(on: bool) {
+    COIL_RUNTIME.with(|c| c.set(on));
+}
+
+/// Whether [`set_coil_runtime`] is on for this thread.
+pub fn coil_runtime() -> bool {
+    COIL_RUNTIME.with(std::cell::Cell::get)
 }
 
 /// The memory strategy the program's bodies are compiled for (`--memory`):
@@ -67,14 +83,17 @@ pub fn start_raw_capture() {
 pub fn without_native_capture<R>(f: impl FnOnce() -> R) -> R {
     // A nested compiler (for example a user macro) chooses its own
     // strategy. Restore both parts of the parent even on unwind.
-    struct Restore(Option<Capture>, common::MemoryStrategy);
+    // It runs on the Rust runtime.
+    struct Restore(Option<Capture>, common::MemoryStrategy, bool);
     impl Drop for Restore {
         fn drop(&mut self) {
             NATIVE_CAPTURE.with(|c| *c.borrow_mut() = self.0.take());
             set_native_memory(self.1);
+            set_coil_runtime(self.2);
         }
     }
-    let _restore = Restore(NATIVE_CAPTURE.with(|c| c.borrow_mut().take()), native_memory());
+    let _restore = Restore(NATIVE_CAPTURE.with(|c| c.borrow_mut().take()), native_memory(), coil_runtime());
+    set_coil_runtime(false);
     f()
 }
 
@@ -332,7 +351,9 @@ pub fn vector_op(inst: &super::MirInst) -> Option<VectorOp> {
 pub fn ffi_use(bodies: &[NativeBody], strings: &[String]) -> (bool, Vec<String>) {
     let mut uses = false;
     let mut names: Vec<String> = Vec::new();
-    for b in bodies {
+    // The runtime written in Coil calls the C library, no library of the
+    // program's.
+    for b in bodies.iter().filter(|b| !common::is_runtime_body(&b.name)) {
         let literals: std::collections::HashMap<super::ValueId, u32> = b
             .mir
             .blocks

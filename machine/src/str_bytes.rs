@@ -82,12 +82,17 @@ pub fn string_byte_at(heap: &mut Heap, args: &[Value]) -> Value {
 /// `[0, s.len()]` (and `end` to at least `start`); `Err(InvalidInput)` when an
 /// offset falls inside a UTF-8 sequence.
 pub fn string_slice_bytes(heap: &mut Heap, args: &[Value]) -> Value {
+    unsafe extern "C" {
+        fn coil_bootstrap_rc_string_offset(ctx: *const u64, index: i64, length: i64) -> i64;
+    }
     let (start, end) = (args[1].as_int(), args[2].as_int());
     let part = match heap.str_at(args[0].bits()) {
         Some(gc) => {
             let n = gc.as_ref().data.len() as i64;
-            let start = start.clamp(0, n) as usize;
-            let end = end.clamp(start as i64, n) as usize;
+            // SAFETY: the private Coil planner reads only its two scalar inputs.
+            let clamp = |i| unsafe { coil_bootstrap_rc_string_offset(std::ptr::null(), i, n) as usize };
+            let start = clamp(start);
+            let end = clamp(end).max(start);
             heap.alloc_slice(gc, start, end)
         }
         None => Some(heap.alloc_string(String::new())),
