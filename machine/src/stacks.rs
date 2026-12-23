@@ -80,6 +80,16 @@ pub(crate) fn fiber_stack_limit() -> Option<usize> {
     (l != 0).then_some(l)
 }
 
+/// Bytes left above the running fiber's stack limit, measured from this
+/// frame (`None`: the thread's own stack, which has no such limit).
+#[inline(never)]
+pub(crate) fn fiber_stack_room() -> Option<usize> {
+    let limit = fiber_stack_limit()?;
+    let here = 0u8;
+    let sp = std::hint::black_box(&here) as *const u8 as usize;
+    Some(sp.saturating_sub(limit))
+}
+
 /// Panic when recursion runs out of stack.
 pub(crate) const STACK_OVERFLOW: &str = "stack overflow: recursion exceeds the stack limit";
 
