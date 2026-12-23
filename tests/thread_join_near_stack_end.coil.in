@@ -1,0 +1,27 @@
+use thread::{join, spawn};
+
+#[inline(never)]
+fn leaf(int n) -> int {
+    return n + 1;
+}
+
+#[inline(never)]
+fn once(int n) -> int {
+    return match spawn(fn () use (n) => leaf(n)) {
+        Result::Ok(h) => match join(h) {
+            Result::Ok(v) => v,
+            Result::Err(_) => 0,
+        },
+        Result::Err(_) => 0,
+    };
+}
+
+#[inline(never)]
+fn deep(int n) -> int {
+    let got = if n % 50 == 0 { once(n) } else { n };
+    return deep(n + 1) + got;
+}
+
+fn main() {
+    let _ = deep(0);
+}
