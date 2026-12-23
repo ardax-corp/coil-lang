@@ -8980,6 +8980,8 @@ impl Compiler {
                 let mut roots = vec!["main".to_string()];
                 // Startup calls these; no body does.
                 roots.extend(self.startup_steps.iter().map(|s| s.body.clone()));
+                // An `extern fn` is called from C, under its symbol (#3512).
+                roots.extend(self.exports.iter().map(|x| x.function.clone()).filter(|f| self.functions.contains_key(f)));
                 if let Some(keep) = &self.keep_fns_in {
                     roots.extend(self.fns_defined_in(keep).into_iter().filter(|name| !no_mir.contains(name)));
                 }
