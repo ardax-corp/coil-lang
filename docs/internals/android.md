@@ -55,7 +55,17 @@ An executable (a test or tool for `adb shell`) links with the NDK's clang:
 `CC=$NDK/toolchains/llvm/prebuilt/<host>/bin/aarch64-linux-android28-clang`.
 The kit links libraries only.
 
-stdout and stderr of an app go nowhere: a panic is not in logcat yet.
+## Output and panics: logcat
+
+An app's standard output and error are `/dev/null`. Where a descriptor is
+`/dev/null` (character device 1:3) or closed, the runtime written in Coil
+(`std_write` in `compiler/src/prelude/rt.coil`) sends what the program
+writes to it to logcat instead: a line per entry, tag `coil`, `INFO` for
+output and `ERROR` for standard error, so a panic's report reads in
+`adb logcat -s coil`. A line longer than 1000 bytes goes as several entries.
+`COIL_LOGCAT=1` sends to logcat whatever the descriptors are, and any other
+value keeps them. Under `adb shell` they are a terminal or a pipe, so output
+shows there as on Linux. The program links `liblog` (in the kit).
 
 ## Tests
 
@@ -63,5 +73,6 @@ stdout and stderr of an app go nowhere: a panic is not in logcat yet.
   with a kit (its type, 16 KB segments, what it exports), what is refused.
 - `tests/package_cli.rs`: `--emit shared` on Linux, opened by a C host.
 - CI's `cross` workflow (`cross.yml`, job `android`): the release kit's
-  library opened by `scripts/android/host.c`, and hello world, on an x86_64
-  emulator at API 28.
+  library opened by `scripts/android/host.c`, hello world, and
+  `scripts/android/panic.coil` run with its output on `/dev/null` (its
+  line and panic must be in logcat), on an x86_64 emulator at API 28.

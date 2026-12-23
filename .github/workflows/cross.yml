@@ -164,6 +164,8 @@ jobs:
           "$clang" scripts/android/host.c -o run/host
           CC="$clang" "$coil" package --target x86_64-linux-android --root .deps/coil-stdlib/src \
             scripts/kit_hello.coil -o run/hello
+          CC="$clang" "$coil" package --target x86_64-linux-android --root .deps/coil-stdlib/src \
+            scripts/android/panic.coil -o run/panic
           file run/*
       - name: Enable KVM
         run: |
