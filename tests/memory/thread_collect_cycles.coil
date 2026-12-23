@@ -1,0 +1,53 @@
+// @output drop\ndrop\nfreed true\nplain drop\njoined 1\n
+//
+// Regression (#3538): a thread's own `gc::collect()` frees the cycles the
+// thread made and runs their drops, and an object the thread lets go of
+// runs its drop there, as on `main`. A job's runtime runs no module
+// setup, so it took no drop or cyclic-type registry from the program.
+use gc::collect;
+use io::sync::print;
+use string::format;
+use thread::{join, spawn, ThreadError};
+
+shared class Closer {
+    pub other: Option<Closer>,
+}
+
+impl Closer {
+    fn drop() {
+        let _ = print("drop\n");
+    }
+}
+
+class Plain {
+    pub n: int,
+}
+
+impl Plain {
+    fn drop() {
+        let _ = print("plain drop\n");
+    }
+}
+
+fn pair() {
+    let a = new Closer(Option::None);
+    let b = new Closer(Option::Some(a));
+    a.other = Option::Some(b);
+}
+
+fn job(int n) -> int {
+    pair();
+    let freed = collect();
+    let _ = print(format("freed %v\n", freed > 0));
+    let p = new Plain(n);
+    return p.n;
+}
+
+fn go() -> Result<int, ThreadError> {
+    return join(spawn(job, 1)?);
+}
+
+fn main() {
+    let n = go().unwrap_or(0);
+    let _ = print(format("joined %v\n", n));
+}
