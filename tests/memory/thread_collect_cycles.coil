@@ -1,4 +1,7 @@
 // @output drop\ndrop\nfreed true\nplain drop\njoined 1\n
+// @skip memory-arena the cycle collector runs only in a Counting program
+// @skip memory-gc the cycle collector runs only in a Counting program
+// @skip rc-check a cycle collection at every safepoint frees the cycle before the job's own collect
 //
 // Regression (#3538): a thread's own `gc::collect()` frees the cycles the
 // thread made and runs their drops, and an object the thread lets go of
