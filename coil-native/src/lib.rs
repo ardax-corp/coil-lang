@@ -1807,7 +1807,7 @@ fn aot_isa_builder(cpu: &TargetCpu, target: Option<&str>) -> Result<cranelift_co
         return cranelift_native::builder().map_err(|e| e.to_string());
     }
     let mut builder = match target {
-        Some(triple) if !host => cranelift_codegen::isa::lookup_by_name(triple).map_err(|e| format!("target `{triple}`: {e}"))?,
+        Some(triple) if !host => cranelift_codegen::isa::lookup_by_name(&versioned_triple(triple)).map_err(|e| format!("target `{triple}`: {e}"))?,
         _ => cranelift_native::builder_with_options(false).map_err(|e| e.to_string())?,
     };
     let names: &[&str] = match cpu {
@@ -1820,6 +1820,19 @@ fn aot_isa_builder(cpu: &TargetCpu, target: Option<&str>) -> Result<cranelift_co
     }
     implied_features(&mut builder)?;
     Ok(builder)
+}
+
+/// The oldest iOS a library built for it runs on.
+pub const IOS_MIN: &str = "14.0";
+
+/// `triple` with the oldest OS version its objects are for, where the
+/// object records one (Mach-O's build version): `aarch64-apple-ios` is
+/// `aarch64-apple-ios14.0`, which Xcode's linker checks against the app's.
+fn versioned_triple(triple: &str) -> std::borrow::Cow<'_, str> {
+    match triple.split_once("-apple-ios") {
+        Some((arch, rest)) if !rest.starts_with(|c: char| c.is_ascii_digit()) => format!("{arch}-apple-ios{IOS_MIN}{rest}").into(),
+        _ => triple.into(),
+    }
 }
 
 /// Turn on the x86 features those on imply, which some of Cranelift's
@@ -17488,6 +17501,14 @@ mod tests {
         let win = aot_isa(&TargetCpu::Baseline, Some("x86_64-pc-windows-gnu")).unwrap();
         assert_eq!(win.default_call_conv(), CallConv::WindowsFastcall);
         assert!(cpu_features(&*win).contains(&"has_avx2"));
+        for (ios, sim) in [("aarch64-apple-ios", false), ("aarch64-apple-ios-sim", true)] {
+            let isa = aot_isa(&TargetCpu::Baseline, Some(ios)).unwrap();
+            assert_eq!(isa.default_call_conv(), CallConv::AppleAarch64);
+            assert!(cpu_features(&*isa).is_empty(), "Armv8.0 on iOS");
+            let triple = isa.triple();
+            assert_eq!(triple.environment == target_lexicon::Environment::Sim, sim, "{triple}");
+            assert!(triple.to_string().contains(IOS_MIN), "{triple}");
+        }
         let v2 = aot_isa(&"x86-64-v2".parse().unwrap(), Some("x86_64-apple-darwin")).unwrap();
         assert!(!cpu_features(&*v2).contains(&"has_avx"));
         let foreign = if cfg!(target_arch = "aarch64") { "x86_64-unknown-linux-musl" } else { "aarch64-unknown-linux-musl" };
