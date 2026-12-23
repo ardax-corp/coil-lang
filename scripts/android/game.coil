@@ -1,0 +1,27 @@
+// A library an Android app loads (`coil package --target TRIPLE --emit
+// shared`): statics across calls, strings both ways, recursion, stdout.
+// scripts/android/host.c calls it.
+use io::sync::println;
+use string::format;
+
+static let total: int = 0;
+
+extern fn update(int frame) -> int {
+    total = total + frame;
+    return total;
+}
+
+extern fn greet(string name) -> string {
+    return format("hello, %s", name);
+}
+
+extern fn fib(int n) -> int {
+    if n < 2 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+extern fn say(string text) {
+    let _ = println(text);
+}
