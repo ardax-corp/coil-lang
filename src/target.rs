@@ -256,7 +256,7 @@ impl Target {
             Os::Macos => &["-Wl,-dead_strip", "-liconv", "-lSystem", "-lc", "-lm"],
             Os::Windows => &["-Wl,--gc-sections", "-lkernel32", "-lntdll", "-luserenv", "-lws2_32", "-ldbghelp", "-lbcrypt", "-lsynchronization"],
             // bionic has no libpthread, librt or libutil: libc holds them.
-            Os::Android => &["-Wl,--gc-sections", "-Wl,-z,max-page-size=16384", "-ldl", "-lm", "-lc"],
+            Os::Android => &["-Wl,--gc-sections", "-Wl,-z,max-page-size=16384", "-llog", "-ldl", "-lm", "-lc"],
             _ => &["-Wl,--gc-sections", "-ldl", "-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-lc"],
         }
     }
