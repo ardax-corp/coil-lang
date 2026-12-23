@@ -51,14 +51,22 @@ pub(crate) struct Func {
     pub(crate) frame: Option<cranelift_codegen::isa::unwind::systemv::UnwindInfo>,
     /// Where its labelled values are, for DWARF's variables.
     pub(crate) labels: crate::dwarf::LabelRanges,
+    /// Cranelift's stack maps, `(return address offset, frame size,
+    /// reference slots)` ([`crate::stack_maps_on`]); not in the image.
+    pub(crate) maps: Vec<StackMap>,
 }
+
+/// A call site's stack map: its return address's offset in the function,
+/// the frame size at the call, and the offsets from the stack pointer at
+/// the call of the slots that hold references.
+pub(crate) type StackMap = (u32, u32, Box<[u32]>);
 
 impl Func {
     /// Function `id`, which `ctx` just compiled.
     pub(crate) fn of(id: FuncId, ctx: &cranelift_codegen::Context) -> Option<Self> {
         let code = ctx.compiled_code()?;
         let relocs = code.buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, id)).collect();
-        Some(Self { id, align: u64::from(code.buffer.min_alignment), bytes: code.code_buffer().to_vec(), relocs, lines: Vec::new(), frame: None, labels: Vec::new() })
+        Some(Self { id, align: u64::from(code.buffer.min_alignment), bytes: code.code_buffer().to_vec(), relocs, lines: Vec::new(), frame: None, labels: Vec::new(), maps: Vec::new() })
     }
 }
 

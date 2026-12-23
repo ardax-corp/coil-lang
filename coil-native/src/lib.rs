@@ -100,6 +100,8 @@ struct Code {
     module: ManuallyDrop<JITModule>,
     /// The code's debug info, registered with a debugger until the code goes.
     debug: Option<gdb_jit::Registration>,
+    /// Its stack maps, registered with the collector until the code goes.
+    maps: Option<machine::stack_maps::Registration>,
 }
 
 // SAFETY: nothing reads the module after it is built; `drop` has it alone.
@@ -109,18 +111,19 @@ unsafe impl Sync for Code {}
 
 impl Code {
     fn keep(module: JITModule) -> Arc<dyn Any + Send + Sync> {
-        Self::keep_with(module, None)
+        Self::keep_with(module, None, None)
     }
 
-    fn keep_with(module: JITModule, debug: Option<gdb_jit::Registration>) -> Arc<dyn Any + Send + Sync> {
-        Arc::new(Self { module: ManuallyDrop::new(module), debug })
+    fn keep_with(module: JITModule, debug: Option<gdb_jit::Registration>, maps: Option<machine::stack_maps::Registration>) -> Arc<dyn Any + Send + Sync> {
+        Arc::new(Self { module: ManuallyDrop::new(module), debug, maps })
     }
 }
 
 impl Drop for Code {
     fn drop(&mut self) {
-        // The debugger lets go of the code before it goes.
+        // The debugger and the collector let go of the code before it goes.
         drop(self.debug.take());
+        drop(self.maps.take());
         // SAFETY: this was the last handle, so no runtime can enter the code,
         // and `module` is not used again.
         unsafe { ManuallyDrop::take(&mut self.module).free_memory() };
@@ -1918,7 +1921,8 @@ fn jit_once(
         }
         None => None,
     };
-    Ok(Attempt::Done(NativeProgram { entries, compiled, refused, sites, image, keep: Code::keep_with(module, registration) }, export_entries))
+    let maps = register_stack_maps(&module, ids.maps.take());
+    Ok(Attempt::Done(NativeProgram { entries, compiled, refused, sites, image, keep: Code::keep_with(module, registration, maps) }, export_entries))
 }
 
 /// [`NativeEntry::twin`] of body `i`: one past its two-word twin's entry
@@ -2197,6 +2201,9 @@ fn define_all<M: Module>(
             let id = func.id;
             let len = func.bytes.len() as u32;
             ids.lines.borrow_mut().push(FuncDebug { id, len, lines: std::mem::take(&mut func.lines), frame: func.frame.take(), labels: std::mem::take(&mut func.labels) });
+        }
+        if !func.maps.is_empty() {
+            ids.maps.borrow_mut().push((func.id, std::mem::take(&mut func.maps)));
         }
         module.define_function_bytes(func.id, func.align, &func.bytes, &func.relocs).map_err(|e| format!("cranelift: {e:?}"))?;
         if let Some(r) = recorder.as_deref_mut() {
@@ -2803,6 +2810,28 @@ fn rmw_segments(f: &MirFunc, blk: &compiler::native_mir::MirBlock, singles: &Sin
     out
 }
 
+/// Whether a tracing program's reference values go in Cranelift's stack
+/// maps (`COIL_STACK_MAPS=1`, a diagnostic: [`machine::stack_maps`]). The
+/// collector scans every frame conservatively whether or not it is set;
+/// with `COIL_ROOT_PARITY=report` it also reports what the maps see.
+fn stack_maps_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("COIL_STACK_MAPS").as_deref() == Ok("1"))
+}
+
+/// Register the stack maps `maps` of `module`'s functions, by absolute
+/// return address, for as long as the code is kept.
+fn register_stack_maps(module: &JITModule, maps: Vec<(FuncId, Vec<image::StackMap>)>) -> Option<machine::stack_maps::Registration> {
+    let mut sites = StdHashMap::new();
+    for (id, func) in maps {
+        let at = module.get_finalized_function(id) as usize;
+        for (ret, span, slots) in func {
+            sites.insert(at + ret as usize, machine::stack_maps::Site { span, slots });
+        }
+    }
+    machine::stack_maps::register(sites)
+}
+
 /// A compiled function; or the body that did not compile.
 type Done = Result<image::Func, (usize, String)>;
 
@@ -2845,6 +2874,9 @@ fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_
         && let Some(code) = ctx.compiled_code()
     {
         func.labels = label_ranges(isa, &code.value_labels_ranges);
+    }
+    if let Some(code) = ctx.compiled_code() {
+        func.maps = code.buffer.user_stack_maps().iter().map(|(at, span, map)| (*at, *span, map.entries().map(|(_, off)| off).collect())).collect();
     }
     Ok(func)
 }
@@ -4853,6 +4885,8 @@ struct Ids {
     /// Each compiled function's code size, source lines and unwind info,
     /// for DWARF ([`dwarf::write`]).
     lines: std::cell::RefCell<Vec<FuncDebug>>,
+    /// Each compiled function's stack maps ([`stack_maps_on`]).
+    maps: std::cell::RefCell<Vec<(FuncId, Vec<image::StackMap>)>>,
 }
 
 /// What a debugger needs of a compiled function.
@@ -5897,6 +5931,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         .collect(),
         quiet: Default::default(),
         lines: Default::default(),
+        maps: Default::default(),
     })
 }
 
@@ -7513,7 +7548,11 @@ impl<'a> Lower<'a> {
         if let Some(var) = self.vars[v.index()] {
             return var;
         }
-        let var = self.b.declare_var(cl_ty(ty_of(f, v)));
+        let ty = ty_of(f, v);
+        let var = self.b.declare_var(cl_ty(ty));
+        if self.plan.born_traced && stack_maps_on() && matches!(ty, MirTy::HeapRef | MirTy::NicheOpt | MirTy::NicheRes | MirTy::Value | MirTy::MaybeObj) {
+            self.b.declare_var_needs_stack_map(var);
+        }
         self.vars[v.index()] = Some(var);
         var
     }

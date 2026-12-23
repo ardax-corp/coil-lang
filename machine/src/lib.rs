@@ -49,6 +49,7 @@ pub mod realtime;
 pub mod runtime_wire;
 mod runtime;
 mod stacks;
+pub mod stack_maps;
 mod start;
 mod worker;
 mod runtime_ffi;

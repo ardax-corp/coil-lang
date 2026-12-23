@@ -426,3 +426,35 @@ still supply scheduler and heap facts, execute callbacks and perform
 physical release. Counting uses
 precise roots and counted owners. MarkSweep's conservative stack and
 register scan is a separate collector.
+
+### Stack maps, a diagnostic
+
+A diagnostic prototype (`machine/src/stack_maps.rs`) shows what
+Cranelift's own stack maps would give MarkSweep as frame roots. It never
+replaces the conservative root set and never changes what a collection
+frees. Under `COIL_STACK_MAPS=1` a tracing program's JIT declares every
+value whose MIR type may hold a reference (`HeapRef`, `NicheOpt`,
+`NicheRes`, `Value`, `MaybeObj`) with `declare_var_needs_stack_map`.
+Cranelift spills those live across each call and records the slots at the
+call's return address (`MachBuffer::user_stack_maps`). The JIT registers
+the maps for as long as its code is kept. Without the variable the code is
+the same as before.
+
+With `COIL_ROOT_PARITY=report` each MarkSweep collection walks the stacks
+the conservative scan read, finds each mapped frame by its return address
+(x86-64: the frame's stack pointer at the call is 8 bytes above it), and
+prints `coil roots: gc stack-maps frames= slots= framed= freed=
+freed-if-precise= misnamed=`. `misnamed` counts mapped slots that point
+inside an object but not at it. `freed-if-precise` is what the collection
+would have freed had it read the mapped frames by their maps; it is
+counted, not collected.
+
+What it does not show, so no port may depend on it:
+
+- Targets: x86-64 Linux JIT only. AOT and code images emit no maps; on
+  ARM64 the walk finds no frames.
+- Values: plain `i64` words a load or a call returns are not declared,
+  though counting treats them as references.
+- Frames: Rust frames between JIT frames, suspended tasks' and generators'
+  fiber stacks (walked word by word, but never checked against what they
+  hold), and registers parked by a switch or a host call.
