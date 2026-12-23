@@ -7139,6 +7139,18 @@ struct Lower<'a> {
     /// same object ([`Self::product_views`] within one block, with no
     /// variable to carry along the edges).
     block_views: HashMap<ValueId, (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)>,
+    /// The [`Self::product_views`] objects that are instances (the body
+    /// stores a field of each), with the highest slot the body reaches of
+    /// each: their views are only ever taken with more slots than that, so
+    /// a read that found its slot proves every other slot is there too.
+    fixed_views: HashMap<ValueId, u32>,
+    /// The blocks lowered so far in which a read of a
+    /// [`Self::fixed_views`] object found its slot (a read that does not
+    /// leaves the function), and the objects one has in the block being
+    /// lowered so far, or in a block that dominates it while the object
+    /// cannot be defined again on the way: their slots need no test.
+    fixed_reads: HashMap<ValueId, HashSet<BlockId>>,
+    fixed_now: HashSet<ValueId>,
     /// Lane arrays this body reads or writes elements of in place:
     /// `(state, pointer, element count)` of their element words
     /// (`machine::native::coil_native_lane_view`). `state` is 1 for a view
@@ -7471,6 +7483,9 @@ impl<'a> Lower<'a> {
             tag_views: HashMap::default(),
             product_views: HashMap::default(),
             block_views: HashMap::default(),
+            fixed_views: HashMap::default(),
+            fixed_reads: HashMap::default(),
+            fixed_now: HashSet::default(),
             lane_views: HashMap::default(),
             lane_words: HashMap::default(),
             stored: HashSet::default(),
@@ -9878,6 +9893,8 @@ impl<'a> Lower<'a> {
             self.b.def_var(vars.1, zero);
             self.product_views.insert(o, vars);
         }
+        self.fixed_views = instance_views(f, &self.product_views);
+        self.fixed_reads.clear();
         for blk in &f.blocks {
             for inst in &blk.insts {
                 let read: Vec<ValueId> = match inst {
@@ -10236,6 +10253,7 @@ impl<'a> Lower<'a> {
         self.in_loop = self.loop_blocks.contains(&blk.id);
         self.mir_block = Some(blk.id);
         self.block_views.clear();
+        self.fixed_now = self.fixed_proven(f, blk.id);
         self.maybe_dropped = dropped_in.get(&blk.id).cloned().unwrap_or_default();
         if spins.contains(&blk.id) {
             let sp = self.b.ins().get_stack_pointer(types::I64);
@@ -11005,6 +11023,13 @@ impl<'a> Lower<'a> {
                 let args = self.bail_args(TRAP_HELPER);
                 self.b.ins().jump(self.bail, &args);
                 self.b.switch_to_block(fast);
+                // Past here the object's view is taken, with all its slots.
+                if self.fixed_views.contains_key(object)
+                    && let Some(b) = self.mir_block
+                {
+                    self.fixed_now.insert(*object);
+                    self.fixed_reads.entry(*object).or_default().insert(b);
+                }
                 let at = self.b.block_params(fast)[0];
                 let w = self.b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
                 self.set_word(f, *dest, w);
@@ -13525,6 +13550,22 @@ impl<'a> Lower<'a> {
             (Some(&d), Some(at), Some(dom)) => dom.dominates(d, at),
             _ => true,
         }
+    }
+
+    /// The [`Self::fixed_views`] objects whose slots need no test in block
+    /// `b`: a block lowered before it that dominates it read one, and the
+    /// object is a parameter or defined in that block or where the way
+    /// from that block cannot lead (so it is not defined again between).
+    fn fixed_proven(&self, f: &MirFunc, b: BlockId) -> HashSet<ValueId> {
+        let Some(dom) = &self.mir_dom else { return HashSet::default() };
+        let mut out = HashSet::default();
+        for (&o, reads) in &self.fixed_reads {
+            let def = self.def_blocks.get(&o).copied().filter(|_| !f.params.contains(&o));
+            if reads.iter().any(|&a| a != b && dom.dominates(a, b) && def.is_none_or(|d| d == a || !reaches(f, a, d))) {
+                out.insert(o);
+            }
+        }
+        out
     }
 
     /// Fresh variables for an array's view.
@@ -16119,6 +16160,21 @@ impl<'a> Lower<'a> {
     /// test fills for the next access when it is not taken yet, or through
     /// what an earlier read in the block found ([`Self::block_views`]).
     fn field_slot(&mut self, obj: ValueId, o: cranelift_codegen::ir::Value, index: u32, store: bool) -> (Block, Block) {
+        // An instance's view a read took: every slot the body reaches is
+        // in it. The other way is never taken.
+        if let (Some(&(ptr, _)), true) = (self.product_views.get(&obj), self.fixed_now.contains(&obj)) {
+            let (fast, slow) = (self.b.create_block(), self.b.create_block());
+            self.b.append_block_param(fast, types::I64);
+            let p = self.b.use_var(ptr);
+            let at = self.b.ins().iadd_imm_s(p, i64::from(index) * 8);
+            let yes = self.b.ins().iconst(types::I8, 1);
+            self.b.ins().brif(yes, fast, &[at.into()], slow, &[]);
+            self.b.set_cold_block(slow);
+            return (fast, slow);
+        }
+        // An instance's view is taken only with every slot the body
+        // reaches ([`Self::fixed_views`]).
+        let need = self.fixed_views.get(&obj).map_or(index, |&hi| hi.max(index));
         let Some(&(ptr, len)) = self.product_views.get(&obj) else {
             if let Some(&(p, n)) = self.block_views.get(&obj) {
                 let (fast, slow) = (self.b.create_block(), self.b.create_block());
@@ -16146,7 +16202,7 @@ impl<'a> Lower<'a> {
         let at = self.b.ins().iadd_imm_s(p, i64::from(index) * 8);
         self.b.ins().jump(fast, &[at.into()]);
         self.b.switch_to_block(take);
-        let (found, slow, (vp, vn)) = self.product_slot_view(o, index, store);
+        let (found, slow, (vp, vn)) = self.product_slot_view_with(o, index, need, store);
         self.b.switch_to_block(found);
         self.b.def_var(ptr, vp);
         self.b.def_var(len, vn);
@@ -16161,6 +16217,18 @@ impl<'a> Lower<'a> {
         &mut self,
         o: cranelift_codegen::ir::Value,
         index: u32,
+        store: bool,
+    ) -> (Block, Block, (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)) {
+        self.product_slot_view_with(o, index, index, store)
+    }
+
+    /// [`Self::product_slot_view`] of slot `index`, which takes the view
+    /// only when it has slot `need` (at least `index`) too.
+    fn product_slot_view_with(
+        &mut self,
+        o: cranelift_codegen::ir::Value,
+        index: u32,
+        need: u32,
         store: bool,
     ) -> (Block, Block, (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)) {
         let l = product_slots();
@@ -16207,7 +16275,7 @@ impl<'a> Lower<'a> {
         self.b.ins().jump(check, &[ptr.into(), len.into()]);
         self.b.switch_to_block(check);
         let (ptr, len) = (self.b.block_params(check)[0], self.b.block_params(check)[1]);
-        let has = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, len, i64::from(index));
+        let has = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, len, i64::from(need));
         let at = self.b.ins().iadd_imm_s(ptr, i64::from(index) * 8);
         self.b.ins().brif(has, fast, &[at.into()], slow, &[]);
         (fast, slow, (ptr, len))
@@ -16675,6 +16743,54 @@ fn field_objects(f: &MirFunc) -> Vec<ValueId> {
     let mut out: Vec<_> = uses.into_iter().filter(|(_, (b, n, w))| b.len() >= 2 || *n >= 2 && *w).map(|(v, _)| v).collect();
     out.sort_unstable();
     out
+}
+
+/// The [`Lower::product_views`] objects `f` stores a field of (an
+/// instance's: an enum's payload is never written) and never tests as an
+/// enum, with the highest slot `f` reaches of each.
+fn instance_views(f: &MirFunc, views: &HashMap<ValueId, (Variable, Variable)>) -> HashMap<ValueId, u32> {
+    let mut hi: HashMap<ValueId, (u32, bool)> = HashMap::default();
+    let mut enums = HashSet::default();
+    for b in &f.blocks {
+        for inst in &b.insts {
+            let (object, slot, store) = match inst {
+                MirInst::ProductLoad { object, slot, .. } => (*object, *slot, false),
+                MirInst::HeapFieldStore { object, index, .. } => (*object, *index, true),
+                MirInst::Cow { src, unique: true, field: Some(i), .. } => (*src, *i, false),
+                MirInst::MatchPayload { scrutinee, .. } => {
+                    enums.insert(*scrutinee);
+                    continue;
+                }
+                _ => continue,
+            };
+            if !views.contains_key(&object) {
+                continue;
+            }
+            let e = hi.entry(object).or_default();
+            e.0 = e.0.max(slot);
+            e.1 |= store;
+        }
+        if let Some(Terminator::JumpIfMatch { scrutinee, .. }) = &b.term {
+            enums.insert(*scrutinee);
+        }
+    }
+    hi.into_iter().filter(|(o, (_, store))| *store && !enums.contains(o)).map(|(o, (h, _))| (o, h)).collect()
+}
+
+/// Whether a way leads from block `from` (out of it) to block `to`.
+fn reaches(f: &MirFunc, from: BlockId, to: BlockId) -> bool {
+    let succs = |b: BlockId| f.block(b).term.as_ref().map(|t| t.succs()).unwrap_or_default();
+    let mut seen: HashSet<BlockId> = HashSet::default();
+    let mut work: Vec<BlockId> = succs(from).into_iter().collect();
+    while let Some(b) = work.pop() {
+        if b == to {
+            return true;
+        }
+        if seen.insert(b) {
+            work.extend(succs(b));
+        }
+    }
+    false
 }
 
 /// Boxed enum values `f` reads two or more payload words of (a tag test
