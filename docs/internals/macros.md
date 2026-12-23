@@ -347,10 +347,14 @@ errors or runs out of steps drops the isolate, and the next call builds a fresh
 one. The sandboxed native table is built once per process.
 
 - The host natives are the standard table in ABI order. The fs, `open`,
-  stream and `env_var` natives are gated (`comptime::io_gate`, see
-  "Compile-time IO" below); every other native that isn't pure (network,
-  clocks, threads, the rest of env) is replaced by a stub that fails the
-  evaluation (`native_allowed_at_compile_time`).
+  stream, `env_var` and outbound TCP natives (`tcp_connect`,
+  `tcp_connect_timeout` and the stream natives on a connection they made)
+  are gated (`comptime::io_gate`, `Gate::Net` for TCP): denied by default,
+  and allowed for the modules and hosts a `--comptime-*` flag grants (see
+  "Compile-time IO" below). Every other native that isn't pure (listening,
+  accepting, UDP, clocks, threads, the rest of env) is replaced by a stub
+  that always fails the evaluation (`native_allowed_at_compile_time`),
+  whatever the build grants.
 - Each call runs within `ComptimeLimits` (`HostGrants::comptime`): a step
   budget (`--comptime-steps`, default 1B loop back-edges + calls, see
   `Isolate::set_step_budget`) and a cap on live heap bytes (`--comptime-mem`,
