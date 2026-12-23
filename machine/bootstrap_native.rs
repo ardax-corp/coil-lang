@@ -229,7 +229,7 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
                         common::NUM_WRAPPING_ADD_ID => b.ins().iadd(a[0], a[1]),
                         common::NUM_WRAPPING_SUB_ID => b.ins().isub(a[0], a[1]),
                         common::NUM_WRAPPING_MUL_ID => b.ins().imul(a[0], a[1]),
-                        common::MEM_COPY_ID if name == "vector_edit" => {
+                        common::MEM_COPY_ID if matches!(name, "vector_edit" | "rc_string_join") => {
                             b.call_memmove(m.target_config(), a[0], a[1], a[2]);
                             zero
                         }

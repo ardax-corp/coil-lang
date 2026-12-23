@@ -347,6 +347,14 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
 10. **Buffers.** `alloc_bytes` / `realloc_bytes` / `free_bytes`; `RawBuf`
     replaces `Vec<Value>`, `Vec<u8>`, `String` and the map table's storage
     in heap objects.
+    - String `+` (#3414): the runtime in Coil concatenates in Coil
+      (`concat` in `rt.coil`). The Rust runtime's `StrData::concat` keeps
+      only the object: the tail claim (a CAS on the buffer's claimed
+      length, then the copy) and the copies into an inline, owned or grown
+      result run in `string_join` in `machine/src/memory/string_storage.coil`,
+      linked like the other private planners on native and wasm32. Host
+      native 269 stays the entry until those engines allocate string
+      objects from Coil.
 11. **Stacks.** `stack` / `free_stack` through corosensei's `Stack` trait.
     - The built-ins share Coil hooks for guarded task, generator and deep
       stacks. Pools keep the owning program alive through the last unmap.
