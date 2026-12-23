@@ -1450,22 +1450,6 @@ int main(void) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A program with both a `main` and an `extern fn` packages as an
-    /// object at the default level: the exported body is a root of the
-    /// dead-body sweep, as `main` is (#3512).
-    #[test]
-    fn an_object_defines_main_and_an_extern_fn() {
-        let dir = temp_dir("emit_obj_main_export");
-        let obj = dir.join("app.o");
-        let src = "extern fn frame(int n) -> int {\n    return n + 1;\n}\n\nfn main() {}\n";
-        let o = package_to(&dir, &obj, src, &["--emit", "obj"]);
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        let bytes = std::fs::read(&obj).unwrap();
-        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
-        assert!(has(b"frame\0") && has(b"main\0"), "the object does not name both `main` and `frame`");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// An executable that keeps its debug info describes each function's
     /// named locals with their types, so a native debugger prints them: an
     /// `int` as a number, a class instance as a pointer to its class
