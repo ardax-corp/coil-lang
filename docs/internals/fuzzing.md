@@ -111,6 +111,6 @@ Each crash is written to `--out` (default `fuzz-findings/mutate/`) as
 |-------|------|
 | [#3590](https://github.com/ardax-corp/coil-lang/issues/3590) | LICM moved a trapping op ahead of output and earlier traps in the loop |
 | [#3591](https://github.com/ardax-corp/coil-lang/issues/3591) | a nested `if` expression whose branch ends in a `match` failed to parse |
-| [#3592](https://github.com/ardax-corp/coil-lang/issues/3592) | `format("%v", Vec::new())`: E0801 with no location |
+| [#3592](https://github.com/ardax-corp/coil-lang/issues/3592) | `format("%v", Vec::new())`: E0801 with no location (now E0300 at the argument) |
 | [#3594](https://github.com/ardax-corp/coil-lang/issues/3594) | an unused `(int, int)` parameter of an inlined callee with a loop that breaks: ICE at -O1 and above |
 | [#3595](https://github.com/ardax-corp/coil-lang/issues/3595) | a trait call on an enum constructor in a match on a constant enum: ICE at -O0 |
