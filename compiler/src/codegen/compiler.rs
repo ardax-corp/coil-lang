@@ -1972,7 +1972,25 @@ impl Compiler {
             && !self.is_hot_fn(fqn)
             && !self.fn_sig_split(fqn)
             && !self.fn_flat_split(fqn, lookup);
-        if past_budget || self.inst_clone_recursive(fqn) {
+        if past_budget {
+            // Going past the budget stops the compile: a clone never turns
+            // into the shared body silently.
+            // `--clone-budget 0` is the mode that tests the shared bodies:
+            // every call takes one, as the warning at the plan says.
+            if !self.inst_budget_reported && self.checker.host_grants().clone_budget() > 0 {
+                self.inst_budget_reported = true;
+                self.messages.push(Message::error(
+                    ErrorCode::MonomorphizeCap,
+                    format!(
+                        "monomorphization budget ({} clones) reached at `{fqn}`; raise `--clone-budget`",
+                        self.checker.host_grants().clone_budget()
+                    ),
+                    0..0,
+                ));
+            }
+            return None;
+        }
+        if self.inst_clone_recursive(fqn) {
             return None;
         }
         let chain = self.inst_clone_chain(fqn);
@@ -8348,11 +8366,24 @@ impl Compiler {
                 crate::monomorphize::MonoCapReason::Recursive => {
                     format!("`{}` instantiates itself at a growing type", hit.fn_name)
                 }
-                crate::monomorphize::MonoCapReason::Budget => format!(
-                    "monomorphization budget ({} clones) reached at `{}`",
-                    self.checker.host_grants().clone_budget(),
-                    hit.fn_name
-                ),
+                crate::monomorphize::MonoCapReason::Budget if self.checker.host_grants().clone_budget() == 0 => {
+                    format!("monomorphization budget (0 clones) reached at `{}`", hit.fn_name)
+                }
+                crate::monomorphize::MonoCapReason::Budget => {
+                    // Past the budget the compile stops rather than switch
+                    // the call to the shared body; `--clone-budget 0` (no
+                    // clones at all) is how the shared bodies are tested.
+                    self.messages.push(Message::error(
+                        ErrorCode::MonomorphizeCap,
+                        format!(
+                            "monomorphization budget ({} clones) reached at `{}`; raise `--clone-budget`",
+                            self.checker.host_grants().clone_budget(),
+                            hit.fn_name
+                        ),
+                        hit.call_span.start..hit.call_span.end,
+                    ));
+                    continue;
+                }
             };
             self.messages.push(Message::warn(
                 ErrorCode::MonomorphizeCap,
