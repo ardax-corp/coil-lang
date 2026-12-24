@@ -1,0 +1,58 @@
+// A store whose value shares the stored-to object (`v[0] = f(new P(v))`)
+// computes its value first, into a temp. A write inside that value to a
+// call's result (`id(..).level()`) makes the result unique into a temp of
+// its own, which must be bound before the value that reads it: `main`
+// was refused with "defer capture unbound on a path" (#3642).
+use tests::assert;
+
+class P {
+    pub v: Vec<int>,
+}
+
+trait Level<S> {
+    fn level(S x) -> int {
+        return 7;
+    }
+
+    fn weight(S x) -> int {
+        return 1;
+    }
+}
+
+impl Level for P {
+}
+
+fn id(P a) -> P {
+    return a;
+}
+
+fn larger<T: Level>(T a, T b) -> T {
+    if a.weight() >= b.weight() {
+        return a;
+    }
+    return b;
+}
+
+test("a stored value that calls a method on a call result") {
+    let v: Vec<int> = [1, 2, 3];
+    if v.len() > 0 {
+        v[0] = id(new P(v)).level();
+    }
+    assert!(v[0] == 7);
+    assert!(v[1] == 2);
+    assert!(v.len() == 3);
+}
+
+test("a compound store whose value calls through a generic") {
+    let w = new P([5]);
+    let v: Vec<int> = [1, 2, 3, 4];
+    if let Option::Some(x) = v.pop() {
+        v[2] += Level::level(larger(larger(new P([x, v[0]]), w), w));
+        v[1] += Level::level(larger(new P(v), w));
+    }
+    assert!(v.len() == 3);
+    assert!(v[0] == 1);
+    assert!(v[1] == 9);
+    assert!(v[2] == 10);
+    assert!(w.v.len() == 1);
+}
