@@ -53,9 +53,10 @@ fn a_join_whose_value_is_used_elsewhere_stays() {
 }
 
 #[test]
-fn a_branch_into_a_phi_block_is_not_made() {
-    // bb4 joins with a φ: a branch from bb1 straight into it would be a
-    // critical edge, so that way in stays; the constant one still moves.
+fn a_constant_way_into_a_phi_block_goes_through_a_block_of_its_own() {
+    // bb4 joins with a φ: bb0's constant `false` way in goes there by a
+    // block of its own (a branch straight into it would be a critical
+    // edge); bb1's way in stays, as threading it would add a branch into bb4.
     let text = "func @f(v0: i64, v1: i64, v2: i64, v3: i64) -> i64 {
 bb0:
     v4 = icmp.slt v0, v1
@@ -74,7 +75,17 @@ bb4:
     return v8
 }";
     let (n, f) = threaded(text);
-    assert_eq!(n, 0, "{f}");
+    assert_eq!(n, 1, "{f}");
+    // The entry's false arm is an empty block jumping to the join.
+    let Some(Terminator::Br { not_taken, .. }) = f.block(f.entry).term.clone() else {
+        panic!("{f}");
+    };
+    let split = f.block(not_taken);
+    assert!(split.insts.is_empty(), "{f}");
+    let Some(Terminator::Jump { dest }) = split.term.clone() else {
+        panic!("{f}");
+    };
+    assert!(f.block(dest).insts.iter().any(|i| matches!(i, MirInst::Phi { args, .. } if args.iter().any(|(p, v)| *p == not_taken && *v == ValueId(0)))), "{f}");
 }
 
 #[test]
