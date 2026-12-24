@@ -304,3 +304,35 @@ fn stopped_child(notify: bool) {
     ids.sort();
     assert_eq!(ids, ["1", "10", "100"]);
 }
+
+/// A second name for an object a `mut` borrow writes in place is a copy the
+/// share makes (the borrow pins the object), and the frame owns that copy:
+/// one only read, or never read, is freed (#3618).
+#[test]
+fn a_share_of_a_pinned_object_frees_its_copy() {
+    let programs = [
+        (
+            "dead_names",
+            "fn main() {\n    let a: Vec<int> = [1, 2];\n    let b = mut a;\n    let c = a;\n    let d = b;\n}\n",
+        ),
+        (
+            "read_borrow",
+            "fn main() {\n    let a: Vec<int> = [1, 2];\n    let b = mut a;\n    let c = a;\n    let n = b.len();\n}\n",
+        ),
+        (
+            "read_copy",
+            "fn main() {\n    let a: Vec<int> = [1, 2];\n    let b = mut a;\n    let c = a;\n    let n = c.len();\n    b.push(3);\n}\n",
+        ),
+        (
+            "through_call",
+            "fn id(Vec<int> v) -> Vec<int> {\n    return v;\n}\n\n\
+             fn main() {\n    let a: Vec<int> = [1, 2];\n    let b = mut a;\n    let c = id(a);\n    let d = b;\n}\n",
+        ),
+    ];
+    for (name, source) in programs {
+        for flags in [&[][..], &["-O0"][..], &["--mir"][..]] {
+            let stderr = run_with_leak_report_flags(name, &[("main.coil", source)], flags, &[]);
+            assert!(!stderr.contains("coil rc-leaks"), "{name} {flags:?}: {stderr}");
+        }
+    }
+}
