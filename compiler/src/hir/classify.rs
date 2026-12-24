@@ -554,8 +554,13 @@ fn generic_user_enum(checker: &Checker, name: &str, args: &[Ty], seen: &mut Vec<
     if !args.iter().all(|t| params_closed(t) || mono_fun(checker, t, seen)) {
         return None;
     }
+    // The enum inside its own payload is its object word, whatever its
+    // arguments there: a non-regular enum (`More(Nest<(T, T)>)`) names a
+    // new instance at every level and would never meet the same key
+    // (#3613).
     let key = format!("{name}<{args:?}>");
-    if seen.contains(&key) {
+    let prefix = format!("{name}<");
+    if seen.iter().any(|k| k.starts_with(&prefix)) {
         return Some(ValueClass::Enum);
     }
     let variants = checker.enum_variants(name)?;
