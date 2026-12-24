@@ -112,7 +112,7 @@ impl MutateReport {
     pub fn score(&self) -> Option<f64> {
         let caught = self.count(Status::Killed) + self.count(Status::TimedOut);
         let scored = caught + self.count(Status::Survived);
-        (scored > 0).then(|| caught as f64 * 100.0 / scored as f64)
+        (scored > 0).then_some(caught as f64 * 100.0 / scored as f64)
     }
 
     pub fn summary(&self) -> String {
