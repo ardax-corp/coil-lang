@@ -1,0 +1,53 @@
+// A trait method called on an enum receiver costs what the impl's body
+// does, as on a class receiver: a pure one folds in a `const` and a
+// `comptime`, in both call spellings (#3610).
+use tests::assert;
+
+trait Score<S> {
+    fn score(S x) -> int {}
+}
+
+enum Sh {
+    A,
+    B(int),
+}
+
+impl Score for Sh {
+    pub fn score(Sh s) -> int {
+        return match s {
+            Sh::A => 1,
+            Sh::B(x) => x,
+        };
+    }
+}
+
+fn by_method() -> int {
+    return Sh::B(4).score();
+}
+
+fn by_trait() -> int {
+    return Score::score(Sh::A);
+}
+
+fn pure_caller(Sh s) -> int uses {} {
+    return s.score();
+}
+
+const K: int = by_method();
+
+const T: int = by_trait();
+
+test("a const calls a trait method on an enum") {
+    assert!(K == 4);
+    assert!(T == 1);
+}
+
+test("comptime calls a trait method on an enum") {
+    let k = comptime by_method();
+    let t = comptime by_trait();
+    assert!(k == 4 && t == 1);
+}
+
+test("a uses {} caller calls a pure impl on an enum") {
+    assert!(pure_caller(Sh::B(7)) == 7);
+}
