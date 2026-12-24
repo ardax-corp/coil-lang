@@ -1647,6 +1647,14 @@ struct BodyFacts {
     /// Locals assigned after their binding: a parameter among them no
     /// longer holds what the caller passed.
     assigned: HashSet<LocalId>,
+    /// Those of `owned` whose fields and elements hold only objects of
+    /// their own too ([`deep_locals`]): a write through `x.f` / `x[i]` is
+    /// invisible to callers (#3645).
+    deep: HashSet<LocalId>,
+    /// `let w = x.f` / `x[i]` (a place rooted at local `x`) of a type that
+    /// may hold something mutable, never reassigned: `w` to `x`. Such a
+    /// `w` is owned while `x` is deep ([`deep_locals`]).
+    views: HashMap<LocalId, LocalId>,
 }
 
 impl BodyFacts {
@@ -1722,7 +1730,20 @@ impl BodyFacts {
                 _ => {}
             }
         }
-        let mut owned: HashSet<LocalId> = fresh.iter().copied().filter(|l| !escaped.contains(l)).collect();
+        // `let w = v1.v`: what `w` holds is `v1`'s own while `v1` is deep.
+        let mut views = HashMap::new();
+        for e in &body.exprs {
+            if let HirKind::Let { local, init: Some(init) } = &e.kind
+                && matches!(body.local(*local).kind, LocalKind::Let | LocalKind::Temp)
+                && matches!(body.expr(*init).kind, HirKind::Field { .. } | HirKind::Index { .. })
+                && !inert(body, *init)
+                && let Some(root) = place_root(body, *init)
+            {
+                views.insert(*local, root);
+            }
+        }
+        let mut owned: HashSet<LocalId> =
+            fresh.iter().chain(views.keys()).copied().filter(|l| !escaped.contains(l)).collect();
         for (i, e) in body.exprs.iter().enumerate() {
             if let HirKind::Local(l) = e.kind
                 && fresh.contains(&l)
@@ -1732,7 +1753,17 @@ impl BodyFacts {
             }
         }
         fresh.retain(|l| !escaped.contains(l));
-        owned_locals(body, &mut owned, &fresh_calls);
+        // A view is owned only while what it was read from is deep, and
+        // that is deep only while each of its views is (#3645).
+        let deep = loop {
+            owned_locals(body, &mut owned, &fresh_calls, &views);
+            let deep = deep_locals(body, &owned, &views);
+            let before = owned.len();
+            owned.retain(|l| views.get(l).is_none_or(|r| deep.contains(r)));
+            if owned.len() == before {
+                break deep;
+            }
+        };
         fresh_calls.retain(|l, _| fresh.contains(l) || owned.contains(l));
         let derived = derived_locals(body);
         Self {
@@ -1742,6 +1773,102 @@ impl BodyFacts {
             owned,
             fresh_calls,
             assigned,
+            deep,
+            views,
+        }
+    }
+}
+
+/// The local a place `x.f.g` / `x[i]` reads or writes through.
+fn place_root(body: &HirBody, id: HirId) -> Option<LocalId> {
+    match &body.expr(id).kind {
+        HirKind::Local(l) => Some(*l),
+        HirKind::Field { base, .. } | HirKind::Index { base, .. } => place_root(body, *base),
+        _ => None,
+    }
+}
+
+/// Whether a value of `id`'s type holds nothing a write could change, or is
+/// a `readonly` view.
+fn holds_nothing_writable(body: &HirBody, id: HirId) -> bool {
+    let ty = body.expr(id).ty.as_ref();
+    !may_hold_mutable(ty) || matches!(ty, Some(Ty::Readonly(_)))
+}
+
+/// The owned locals whose fields and elements hold only objects this body
+/// made (#3645). An owned local was made of [`inert`] values and given
+/// only inert values since ([`owned_locals`]), so what its fields hold was
+/// made here too, as long as no object of its own reaches anything else:
+/// each place `x.f…` / `x[i]…` rooted at it that may hold something
+/// mutable appears only as
+/// - the place an assignment or an append writes;
+/// - the receiver of a `Vec` method given inert values;
+/// - an argument of a call whose other arguments are inert or owned and
+///   whose result holds nothing mutable or is `readonly`;
+/// - `return x.f` from a body that returns a `readonly` view;
+/// - the value of `let w = x.f`, a view ([`BodyFacts::views`]) that is
+///   owned and deep itself.
+fn deep_locals(body: &HirBody, owned: &HashSet<LocalId>, views: &HashMap<LocalId, LocalId>) -> HashSet<LocalId> {
+    let mut deep = owned.clone();
+    if deep.is_empty() {
+        return deep;
+    }
+    let readonly_ret = matches!(body.ret, Some(Ty::Readonly(_))) || !may_hold_mutable(body.ret.as_ref());
+    let mut parent: HashMap<HirId, HirId> = HashMap::new();
+    for i in 0..body.exprs.len() {
+        let id = HirId(i as u32);
+        for k in body.children(id) {
+            parent.insert(k, id);
+        }
+    }
+    for (i, e) in body.exprs.iter().enumerate() {
+        if !matches!(e.kind, HirKind::Field { .. } | HirKind::Index { .. }) {
+            continue;
+        }
+        let id = HirId(i as u32);
+        let Some(root) = place_root(body, id) else { continue };
+        if !deep.contains(&root) || holds_nothing_writable(body, id) {
+            continue;
+        }
+        let ok = parent.get(&id).is_none_or(|&p| match &body.expr(p).kind {
+            // An outer place: checked on its own.
+            HirKind::Field { base, .. } | HirKind::Index { base, .. } => *base == id,
+            HirKind::Assign { place, .. } => *place == id,
+            HirKind::Append { base, .. } => *base == id,
+            HirKind::Return(Some(_)) => readonly_ret,
+            HirKind::Let { local, .. } => views.contains_key(local) && owned.contains(local),
+            HirKind::Call { callee: Callee::Method { name }, args }
+                if args.first().is_some_and(|&r| is_vec(body.expr(r).ty.as_ref()))
+                    && (VEC_MUTATORS.contains(&name.as_str()) || matches!(name.as_str(), "len" | "capacity")) =>
+            {
+                args[0] == id && args[1..].iter().all(|a| inert(body, *a))
+            }
+            HirKind::Call {
+                callee: Callee::Named { .. } | Callee::Method { .. },
+                args,
+            } => {
+                holds_nothing_writable(body, p)
+                    && args.iter().all(|&a| {
+                        a == id || inert(body, a) || matches!(body.expr(a).kind, HirKind::Local(k) if owned.contains(&k))
+                    })
+            }
+            _ => false,
+        });
+        if !ok {
+            deep.remove(&root);
+        }
+    }
+    // A view and what it was read from are deep together.
+    loop {
+        let before = deep.len();
+        for (view, from) in views {
+            if deep.contains(from) != (owned.contains(view) && deep.contains(view)) {
+                deep.remove(from);
+                deep.remove(view);
+            }
+        }
+        if deep.len() == before {
+            return deep;
         }
     }
 }
@@ -1797,17 +1924,14 @@ fn inert(body: &HirBody, id: HirId) -> bool {
 /// - an argument of a call whose other arguments are inert or owned and
 ///   whose result holds nothing mutable or is `readonly`, so the callee
 ///   can neither hand back an alias nor store a shared value in it.
-fn owned_locals(body: &HirBody, owned: &mut HashSet<LocalId>, fresh_calls: &HashMap<LocalId, HirId>) {
+fn owned_locals(
+    body: &HirBody,
+    owned: &mut HashSet<LocalId>,
+    fresh_calls: &HashMap<LocalId, HirId>,
+    views: &HashMap<LocalId, LocalId>,
+) {
     if owned.is_empty() {
         return;
-    }
-    // The local a place `x.f.g` / `x[i]` writes into.
-    fn place_root(body: &HirBody, id: HirId) -> Option<LocalId> {
-        match &body.expr(id).kind {
-            HirKind::Local(l) => Some(*l),
-            HirKind::Field { base, .. } | HirKind::Index { base, .. } => place_root(body, *base),
-            _ => None,
-        }
     }
     let readonly_ret = matches!(body.ret, Some(Ty::Readonly(_))) || !may_hold_mutable(body.ret.as_ref());
     let mut parent: HashMap<HirId, HirId> = HashMap::new();
@@ -1820,7 +1944,10 @@ fn owned_locals(body: &HirBody, owned: &mut HashSet<LocalId>, fresh_calls: &Hash
     for e in &body.exprs {
         match &e.kind {
             HirKind::Let { local, init: Some(init) }
-                if owned.contains(local) && !inert(body, *init) && !fresh_calls.contains_key(local) =>
+                if owned.contains(local)
+                    && !inert(body, *init)
+                    && !fresh_calls.contains_key(local)
+                    && !views.contains_key(local) =>
             {
                 owned.remove(local);
             }
@@ -2984,7 +3111,16 @@ impl Cx<'_> {
     /// Whether local `l` holds an object this body made: bound to `new`
     /// or a literal, or to a call whose result is fresh (#3110).
     fn made_here(&self, w: &Walk<'_>, l: LocalId) -> bool {
-        self.facts[w.index].fresh_calls.get(&l).is_none_or(|&call| self.fresh_call(w, call))
+        let facts = &self.facts[w.index];
+        // A view's object was made where what it was read from was.
+        let mut l = l;
+        for _ in 0..=facts.views.len() {
+            match facts.views.get(&l) {
+                Some(&from) => l = from,
+                None => break,
+            }
+        }
+        facts.fresh_calls.get(&l).is_none_or(|&call| self.fresh_call(w, call))
     }
 
     /// Whether the call `call` returns an object only it made, or one that
@@ -3256,7 +3392,15 @@ impl Cx<'_> {
     fn is_private(&self, w: &Walk<'_>, base: HirId) -> bool {
         let body = &self.module.bodies[w.index];
         let facts = &self.facts[w.index];
-        matches!(body.expr(base).kind, HirKind::Local(l) if (facts.private.contains(&l) || facts.owned.contains(&l)) && self.made_here(w, l))
+        match body.expr(base).kind {
+            HirKind::Local(l) => (facts.private.contains(&l) || facts.owned.contains(&l)) && self.made_here(w, l),
+            // `v1.v.push(3)`, `v1.v[0] = 3`: into an object a deep local
+            // holds, made here as it was (#3645).
+            HirKind::Field { .. } | HirKind::Index { .. } => {
+                place_root(body, base).is_some_and(|l| facts.deep.contains(&l) && self.made_here(w, l))
+            }
+            _ => false,
+        }
     }
 
     fn call(&self, w: &mut Walk<'_>, at: HirId, callee: &Callee, args: &[HirId]) {
