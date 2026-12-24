@@ -116,9 +116,29 @@ stays valid until the next call returns one. A struct result is written
 through a trailing `T *out`, as in C. A call after a panic returns 0.
 `scripts/wasm/exports_host.mjs` is a Node host for
 `scripts/wasm/exports.coil`, and `scripts/wasm_package_smoke.sh` runs it
-compiled and interpreted. Handing a frame back to the page from inside a
-loop in `main` (#3516, step 2) is not done yet: drive such a program from
-an exported function the page calls each frame.
+compiled and interpreted.
+
+### Frames a page drives
+
+A browser draws only once the code returns, so a `while` loop in `main`
+ends each turn with `task::next_frame()` (#3516). The page calls the
+module's `coil_wasm_drive_frames()` before `_start`: the runner then
+starts `main` as a task of a scope the driver itself waits on (the root is
+the driver, not Coil code, `Driver::start_frames`), and `next_frame` waits
+on a condition of that run (`FrameRun`). When no task is ready and some
+wait for the frame, the scheduler takes what IO and timers have ready
+without blocking, then ends the frame (`STATUS_FRAME`): `_start` returns
+with the runtime attached. Each `coil_wasm_frame()` notifies the condition
+and runs to the next end of a frame: 1 while `main` runs, 0 once it
+returned, -1 once it panicked (printed as `main`'s panic). The tasks'
+parked calls stay with the runtime between frames (`Embedded::parked`),
+and exported `extern fn`s can be called between them. Tasks park their
+frames here anyway, compiled or interpreted, so nothing new parks.
+
+Without `coil_wasm_drive_frames` (wasmtime, a plain WASI host), and in
+every other runtime, `next_frame` yields as `task::yield_now` does and
+`main` runs to its end. `scripts/wasm/frames_host.mjs` drives
+`scripts/wasm/frames.coil` as a page would, in `scripts/wasm_package_smoke.sh`.
 
 ### Rebuilding MarkSweep packages
 

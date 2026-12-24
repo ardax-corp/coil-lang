@@ -83,6 +83,42 @@ pub unsafe extern "C" fn coil_wasm_free(p: *mut u8, n: usize) {
     }
 }
 
+/// Set by [`coil_wasm_drive_frames`]: the page drives `main`'s frames.
+#[cfg(target_family = "wasm")]
+static DRIVE_FRAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Call before `_start` when the page drives the program's frames (#3516):
+/// `main` then runs as a task, `_start` returns when it first waits in
+/// `task::next_frame()`, and [`coil_wasm_frame`] runs each next frame.
+/// Without it, `next_frame` yields and `main` runs to its end in `_start`.
+#[cfg(target_family = "wasm")]
+#[unsafe(no_mangle)]
+pub extern "C" fn coil_wasm_drive_frames() {
+    DRIVE_FRAMES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Run the next frame of a program whose frames the page drives: 1 while
+/// `main` still runs, 0 once it returned, -1 once it panicked (the panic
+/// went to stderr), and 0 when no program runs frame by frame.
+#[cfg(target_family = "wasm")]
+#[unsafe(no_mangle)]
+pub extern "C" fn coil_wasm_frame() -> i32 {
+    let e = machine::embed::attached();
+    if e.is_null() {
+        return 0;
+    }
+    // SAFETY: `main` attached it and never detaches it; the page calls in
+    // on this, the only thread.
+    let e = unsafe { &mut *e };
+    if e.frame() {
+        1
+    } else if e.panicked() {
+        -1
+    } else {
+        0
+    }
+}
+
 // Optional synchronous-drop proof. Two lengths within CODE, never an address.
 #[cfg(target_family = "wasm")]
 static PROOF: PayloadSlot = PayloadSlot { magic: *b"coil-wasm-npk:v1", at: PAYLOAD_NONE.0, len: PAYLOAD_NONE.1 };
@@ -183,12 +219,14 @@ fn main() {
             None => coil_mir_interp::install_section(bytes, memory),
         }
     };
+    let frames = DRIVE_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
     // SAFETY: as for the payload slot.
-    if unsafe { std::ptr::read_volatile(&EXPORTS.at) } != PAYLOAD_NONE.0 {
-        // The program's `main` (or its startup alone) runs now; the runtime
-        // stays attached for the host's calls into its `extern fn`s, which
-        // go through `coil_native_export`.
-        match coil_cli::start_package_in_memory(data, exe.into(), install) {
+    if frames || unsafe { std::ptr::read_volatile(&EXPORTS.at) } != PAYLOAD_NONE.0 {
+        // The program's `main` (or its startup alone) runs now, or its
+        // first frame when the page drives them; the runtime stays attached
+        // for the next frames and the host's calls into its `extern fn`s,
+        // which go through `coil_native_export`.
+        match coil_cli::start_package_in_memory(data, exe.into(), frames, install) {
             Ok(Some(e)) => {
                 if e.panicked() {
                     exit(1);
