@@ -9345,8 +9345,22 @@ impl Lower<'_> {
     /// operand is evaluated and dropped), or the heap array's length.
     fn len(&mut self, arg: HirId, fixed: Option<u32>) -> Result<Val, Refusal> {
         if let Some(n) = fixed {
-            if !matches!(self.hir.expr(arg).kind, HirKind::Local(_) | HirKind::Lit(_) | HirKind::Make { .. }) && !self.effect(arg)? {
-                return Ok(Val::Never);
+            match &self.hir.expr(arg).kind {
+                HirKind::Local(_) | HirKind::Lit(_) => {}
+                // A literal array is not built, but its items still run, in
+                // order: `[f(), 1].len()` calls `f`.
+                HirKind::Make { args, .. } => {
+                    for item in args.clone() {
+                        if !self.effect(item)? {
+                            return Ok(Val::Never);
+                        }
+                    }
+                }
+                _ => {
+                    if !self.effect(arg)? {
+                        return Ok(Val::Never);
+                    }
+                }
             }
             return Ok(Val::V(self.b.ins_const(MirConst::I64(i64::from(n))).map_err(mir)?));
         }

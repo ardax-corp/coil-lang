@@ -58,10 +58,10 @@ impl Compiler {
                 Kids::None
             }
             HirKind::Call { callee: Callee::Value(_), .. } => Kids::All,
-            // A fixed `len` of a local, literal or literal array evaluates
-            // nothing.
+            // A fixed `len` of a local or literal evaluates nothing; a literal
+            // array's items still run (`[f(), 1].len()` calls `f`).
             HirKind::Call { args, .. } if let Some(Some(_)) = emit.plan.lens.get(&id.0) => {
-                if matches!(hir.expr(args[0]).kind, HirKind::Local(_) | HirKind::Lit(_) | HirKind::Make { .. }) {
+                if matches!(hir.expr(args[0]).kind, HirKind::Local(_) | HirKind::Lit(_)) {
                     Kids::None
                 } else {
                     Kids::All
