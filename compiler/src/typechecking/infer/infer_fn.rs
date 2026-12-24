@@ -668,6 +668,7 @@ impl Checker {
 
         let mut forward_generator = None;
         let mut forward_uses = None;
+        let mut forward_result = None;
         if let Some(owner) = method_owner {
             let fqn = format!("{}::{}", owner, name);
             self.env.insert_top(fqn, Scheme::mono(Ty::Var(alpha)));
@@ -688,6 +689,15 @@ impl Checker {
             // A forward call instantiated the stub's parameters (#1670).
             if let Some(stub) = self.forward_free_fn_schemes.remove(name) {
                 self.param_reqs.alias(&stub.bounds, &param_vars);
+                if !is_coro && stub.bounds.is_empty() {
+                    let mut result = &stub.ty;
+                    while let Ty::Fun(_, ret) = result {
+                        result = ret;
+                    }
+                    if let Ty::Var(r) = result {
+                        forward_result = Some(*r);
+                    }
+                }
                 if is_coro && returns.is_none() && is_generic && stub.bounds.len() == param_vars.len() {
                     forward_uses = self.forward_generators.remove(&stub.bounds[0]);
                 }
@@ -888,6 +898,9 @@ impl Checker {
         // its own slots and defaulted unused sends, as for a later call.
         if let Some(stub) = forward_generator {
             self.unify(&stub, &fun_ty, range, "forward generator signature");
+        }
+        if let Some(result) = forward_result {
+            self.report_forward_over_applications(name, result, &fun_ty, arg_tys.len());
         }
 
         if !is_generic {

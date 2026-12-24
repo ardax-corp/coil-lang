@@ -199,6 +199,7 @@ impl Checker {
             fn_param_names: std::collections::HashMap::new(),
             forward_free_fn_schemes: HashMap::new(),
             forward_generators: HashMap::new(),
+            forward_over_applications: Vec::new(),
             adopted_fn_schemes: HashMap::new(),
             module_frame: 0,
             fn_has_rest: std::collections::HashMap::new(),
@@ -1846,6 +1847,7 @@ impl Checker {
         self.fn_param_names.clear();
         self.forward_free_fn_schemes.clear();
         self.forward_generators.clear();
+        self.forward_over_applications.clear();
         self.fn_has_rest.clear();
         self.fn_tuple_rest.clear();
         self.current_tuple_pack = None;
@@ -9926,6 +9928,11 @@ impl Checker {
                         break;
                     }
                     Ty::Var(v) => {
+                        if i > 0
+                            && let Some(name) = name
+                        {
+                            self.note_forward_over_application(name, v, i, &range);
+                        }
                         let ret_ty = Ty::Var(self.counter.fresh());
                         let new_fun = Ty::Fun(Box::new(arg.clone()), Box::new(ret_ty.clone()));
                         self.unify(&Ty::Var(v), &new_fun, &range, "function type");
@@ -9987,6 +9994,71 @@ impl Checker {
             }
         }
         current
+    }
+
+    /// A call that gives argument `index` to `result`, the result of the
+    /// forward stub of `name` (a function declared further down with no
+    /// declared result): the body may still return a function the call
+    /// applies, so the call is checked once it has (#3607).
+    fn note_forward_over_application(&mut self, name: &str, result: TyVarId, index: usize, range: &Range<usize>) {
+        let Some(stub) = self.forward_free_fn_schemes.get(name) else { return };
+        if !stub.bounds.is_empty() || self.binds_in_this_module(name) {
+            return;
+        }
+        let mut stub_result = &stub.ty;
+        let mut arity = 0;
+        while let Ty::Fun(_, ret) = stub_result {
+            stub_result = ret;
+            arity += 1;
+        }
+        if let Ty::Var(r) = stub_result
+            && arity == index
+            && apply_ty_prune(&self.subst, stub_result) == Ty::Var(result)
+        {
+            self.forward_over_applications.push((*r, range.clone()));
+        }
+    }
+
+    /// E0119 for each call [`Self::note_forward_over_application`] noted
+    /// on the stub result `stub_result` of `name`, now that `fun_ty`, the
+    /// body's type with `arity` parameters, shows its result is no
+    /// function.
+    pub(super) fn report_forward_over_applications(
+        &mut self,
+        name: &str,
+        stub_result: TyVarId,
+        fun_ty: &Ty,
+        arity: usize,
+    ) {
+        let calls: Vec<Range<usize>> = self
+            .forward_over_applications
+            .extract_if(.., |(r, _)| *r == stub_result)
+            .map(|(_, range)| range)
+            .collect();
+        if calls.is_empty() {
+            return;
+        }
+        let mut result = apply_ty_prune(&self.subst, fun_ty);
+        // A function of no parameters takes `unit`.
+        for _ in 0..arity.max(1) {
+            let Ty::Fun(_, ret) = result else { return };
+            result = apply_ty_prune(&self.subst, &ret);
+        }
+        if matches!(result, Ty::Fun(..) | Ty::Var(_) | Ty::Forall { .. }) {
+            return;
+        }
+        for range in calls {
+            let _ = self.error_with_help(
+                ErrorCode::GenericTypeError,
+                format!(
+                    "Function `{name}` was called with too many arguments \
+                     (it accepts {arity}, but argument #{} was given)",
+                    arity + 1,
+                ),
+                range,
+                Some("check the function signature or the number of arguments".to_string()),
+            );
+        }
     }
 
     /// A call of the function or method `name` with fewer arguments than

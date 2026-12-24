@@ -445,6 +445,11 @@ pub struct Checker {
     forward_free_fn_schemes: std::collections::HashMap<String, Scheme>,
     // The first quantified variable uniquely identifies a provisional scheme.
     forward_generators: HashMap<TyVarId, ForwardGenerator>,
+    /// Calls that pass a monomorphic forward stub more arguments than its
+    /// parameters (#3607), by the stub's result variable: the call's
+    /// range. Allowed when the body's result is a function, E0119 once
+    /// the body shows it is not.
+    forward_over_applications: Vec<(TyVarId, Range<usize>)>,
     /// Schemes of a later module's methods and instance methods this
     /// checker took with that module's types ([`Checker::adopt_later_types`],
     /// #3207): the last place [`Checker::lookup_fn_scheme`] looks.
