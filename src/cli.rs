@@ -289,8 +289,10 @@ enum RawCommand {
         /// The runtime the AOT code links: `coil` (default) the one written
         /// in Coil, in the same object, or `rust` the runtime library
         /// (`libcoil.a`), which can also open C libraries at run time
-        #[arg(long, value_name = "RUNTIME", value_enum, default_value_t, conflicts_with_all = ["runner", "no_aot"])]
-        runtime: crate::package_app::RuntimeKind,
+        /// For `--target wasm32-wasip1` the default is the wasm runner;
+        /// `--runtime coil` makes a module of compiled code alone
+        #[arg(long, value_name = "RUNTIME", value_enum, conflicts_with_all = ["runner", "no_aot"])]
+        runtime: Option<crate::package_app::RuntimeKind>,
         /// What to write: `exe` (default) an executable, `obj` a relocatable
         /// object holding the program, `lib` a static library holding the
         /// program and the runtime, `shared` a shared library (`.so`, Linux
@@ -852,7 +854,7 @@ impl RawCli {
                         Command::Package {
                             filename,
                             output: out,
-                            link: LinkInputs { aot: !no_aot && runner.is_none(), no_aot, runtime, emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
+                            link: LinkInputs { aot: !no_aot && runner.is_none(), no_aot, runtime: runtime.unwrap_or_default(), wasm_coil: wasm && runtime == Some(crate::package_app::RuntimeKind::Coil), emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
                             runner,
                             natives: ffi_native,
                             check_native,
