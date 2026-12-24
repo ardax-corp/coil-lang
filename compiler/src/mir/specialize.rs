@@ -94,27 +94,62 @@ pub fn optimize_mir(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions) {
     }
     // A loop that pushes each byte until one stops it: a scan for the
     // stop (which `byte_scan` takes next) and one copy of the run.
-    if opts.mir_loop && crate::mir::copy_until(func) > 0 {
-        check_after(func, "copy_until");
+    let mut rewrote = 0;
+    if opts.mir_loop {
+        rewrote += crate::mir::copy_until(func);
+        if rewrote > 0 {
+            check_after(func, "copy_until");
+        }
     }
     // Early-exit byte loops skip 64 no-op iterations at a time. Their
     // range setup is invariant in any outer loop: hoist it.
-    if opts.mir_loop && crate::mir::byte_scan(func) > 0 {
-        loop_opts(func);
-        check_after(func, "byte_scan");
+    if opts.mir_loop {
+        let scans = crate::mir::byte_scan(func);
+        if scans > 0 {
+            loop_opts(func);
+            check_after(func, "byte_scan");
+        }
+        rewrote += scans;
     }
     // Counted copy and fill loops run as one call.
-    if opts.mir_loop && crate::mir::bulk_push(func) > 0 {
-        check_after(func, "bulk_push");
+    if opts.mir_loop {
+        let bulk = crate::mir::bulk_push(func);
+        if bulk > 0 {
+            check_after(func, "bulk_push");
+        }
+        rewrote += bulk;
     }
     // Counted map and reduce loops run 8 lanes at a time in one op.
-    if opts.mir_loop && crate::mir::vec_loops(func) > 0 {
-        check_after(func, "vec_loops");
+    if opts.mir_loop {
+        let vec = crate::mir::vec_loops(func);
+        if vec > 0 {
+            check_after(func, "vec_loops");
+        }
+        rewrote += vec;
+    }
+    // The loop rewrites guard their fast paths with range tests on what
+    // they know (`0 >= 0`, `n <= n - 0`) and leave new preheaders between
+    // a `bool` join and the loop it enters: fold those and thread the
+    // joins again.
+    if rewrote > 0 && opts.mir_fold {
+        late_cleanup(func);
     }
     // Hints only: forward scans of pointer arrays prefetch ahead.
     if opts.mir_loop {
         crate::mir::mark_prefetch_scans(func);
         check_after(func, "mark_prefetch_scans");
+    }
+}
+
+/// What a rewrite late in [`optimize_mir`] leaves to fold: constant
+/// compares and the branches on them, identities, and `bool` joins.
+fn late_cleanup(func: &mut crate::mir::MirFunc) {
+    crate::mir::sccp(func);
+    check_after(func, "sccp");
+    crate::mir::instcombine(func);
+    check_after(func, "instcombine");
+    if crate::mir::thread_bool_phis(func) > 0 {
+        check_after(func, "thread_bool_phis");
     }
 }
 
