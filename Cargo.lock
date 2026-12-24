@@ -566,6 +566,7 @@ dependencies = [
  "machine",
  "parser",
  "reporting",
+ "rkyv",
 ]
 
 [[package]]

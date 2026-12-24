@@ -13,10 +13,16 @@ use std::ffi::{CString, c_char};
 use std::sync::{Arc, Mutex};
 
 use compiler::native_mir::NativeBody;
+use cranelift_codegen::Context;
+use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::entity::EntityRef;
+use cranelift_codegen::ir::{FuncRef, GlobalValue, Signature};
+use cranelift_codegen::isa::TargetIsa;
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{FuncOrDataId, Module, default_libcall_names};
+use cranelift_module::{DataDescription, DataId, Init, FuncId, FuncOrDataId, Linkage, Module, ModuleDeclarations, ModuleReloc, ModuleRelocTarget, ModuleResult, default_libcall_names};
 
-use crate::{AotEntryPoints, Code, HashMap, StdHashMap, define_linked, jit_isa, jit_reserve, linked_plan, runtime_surface};
+use crate::image::{Reader, Writer};
+use crate::{AotEntryPoints, Code, HashMap, Job, StdHashMap, compile_threads, compile_while, define_linked, image, jit_isa, jit_reserve, linked_plan, runtime_surface};
 
 /// The C `main` [`define_coil_main`](crate::define_coil_main) defines.
 type CMain = unsafe extern "C" fn(i32, *const *const c_char) -> i32;
@@ -34,10 +40,19 @@ pub struct CoilJit {
     /// no Coil body, and C functions the process does not have. The program
     /// does not run when there is one.
     pub unbound: Vec<String>,
+    /// The module as bytes for the code cache ([`load_coil`]), when asked
+    /// for and it has a form for all of it.
+    pub image: Option<Vec<u8>>,
     module: Arc<dyn std::any::Any + Send + Sync>,
     /// Where each exported symbol of the module starts.
     symbols: StdHashMap<String, usize>,
+    /// A test run's starts ([`crate::CASE_STARTS`]) and the word `main`
+    /// calls through ([`crate::CASE_START`]).
+    cases: Option<(&'static [usize], *mut usize)>,
 }
+
+// SAFETY: `cases` points into the module's data, which `module` keeps.
+unsafe impl Send for CoilJit {}
 
 impl CoilJit {
     /// Where the module's exported function `name` starts: `main`, or the
@@ -63,6 +78,16 @@ impl CoilJit {
         // and `argv` is NUL-terminated and outlives the call.
         let main: CMain = unsafe { std::mem::transmute::<*const u8, CMain>(main) };
         Ok(unsafe { main(argv.len() as i32 - 1, argv.as_ptr()) })
+    }
+
+    /// Make [`Self::run_main`] run test case `k` (its body `__zs_test_<k>`)
+    /// in place of `main`.
+    pub fn select_case(&self, k: usize) -> Result<(), String> {
+        let (starts, word) = self.cases.ok_or("the module has no test cases to start")?;
+        let start = starts.get(k).copied().filter(|&s| s != 0).ok_or_else(|| format!("the module has no test case {k}"))?;
+        // SAFETY: the word is the module's, writable, and nothing runs yet.
+        unsafe { word.write(start) };
+        Ok(())
     }
 
     /// Keep the code for the rest of the process (a thread the program left
@@ -112,60 +137,381 @@ fn linked_c_symbol(name: &str) -> Option<*const u8> {
     }
 }
 
+/// A module that keeps what is defined in it: each function's code and
+/// relocations and each data object, to find the runtime functions the rest
+/// reaches ([`reached_runtime`]) and for the code cache.
+struct Recording<'m> {
+    inner: &'m mut JITModule,
+    funcs: Vec<image::Func>,
+    data: Vec<(DataId, DataDescription)>,
+}
+
+impl Module for Recording<'_> {
+    fn isa(&self) -> &dyn TargetIsa {
+        self.inner.isa()
+    }
+
+    fn declarations(&self) -> &ModuleDeclarations {
+        self.inner.declarations()
+    }
+
+    fn get_name(&self, name: &str) -> Option<FuncOrDataId> {
+        self.inner.get_name(name)
+    }
+
+    fn declare_function(&mut self, name: &str, linkage: Linkage, signature: &Signature) -> ModuleResult<FuncId> {
+        self.inner.declare_function(name, linkage, signature)
+    }
+
+    fn declare_anonymous_function(&mut self, signature: &Signature) -> ModuleResult<FuncId> {
+        self.inner.declare_anonymous_function(signature)
+    }
+
+    fn declare_data(&mut self, name: &str, linkage: Linkage, writable: bool, tls: bool) -> ModuleResult<DataId> {
+        self.inner.declare_data(name, linkage, writable, tls)
+    }
+
+    fn declare_anonymous_data(&mut self, writable: bool, tls: bool) -> ModuleResult<DataId> {
+        self.inner.declare_anonymous_data(writable, tls)
+    }
+
+    fn define_function_with_control_plane(&mut self, func: FuncId, ctx: &mut Context, ctrl_plane: &mut ControlPlane) -> ModuleResult<()> {
+        self.inner.define_function_with_control_plane(func, ctx, ctrl_plane)?;
+        // The context holds the code it compiled.
+        self.funcs.extend(image::Func::of(func, ctx));
+        Ok(())
+    }
+
+    fn define_function_bytes(&mut self, func: FuncId, align: u64, bytes: &[u8], relocs: &[ModuleReloc]) -> ModuleResult<()> {
+        self.inner.define_function_bytes(func, align, bytes, relocs)?;
+        self.funcs.push(image::Func::raw(func, align, bytes.to_vec(), relocs.to_vec()));
+        Ok(())
+    }
+
+    fn define_data(&mut self, data: DataId, description: &DataDescription) -> ModuleResult<()> {
+        self.inner.define_data(data, description)?;
+        self.data.push((data, description.clone()));
+        Ok(())
+    }
+}
+
+/// Which of `pending`, the runtime's functions lowered and not compiled
+/// ([`Plan::defer_rt`](crate::Plan)), the rest of `module` reaches: from the
+/// functions its code and data name, and the ones a symbol exports, through
+/// what each reached one names in turn.
+fn reached_runtime(module: &Recording<'_>, pending: &[Job]) -> Vec<bool> {
+    let at: HashMap<FuncId, usize> = pending.iter().enumerate().map(|(k, job)| (job.id, k)).collect();
+    let mut reached = vec![false; pending.len()];
+    let mut stack: Vec<FuncId> = Vec::new();
+    for f in &module.funcs {
+        for r in &f.relocs {
+            match r.name {
+                ModuleRelocTarget::User { namespace: 0, index } => stack.push(FuncId::from_u32(index)),
+                ModuleRelocTarget::FunctionOffset(id, _) => stack.push(id),
+                _ => {}
+            }
+        }
+    }
+    for (_, data) in &module.data {
+        for target in data.function_decls.values() {
+            if let ModuleRelocTarget::User { namespace: 0, index } = *target {
+                stack.push(FuncId::from_u32(index));
+            }
+        }
+    }
+    for job in pending {
+        if matches!(module.declarations().get_function_decl(job.id).linkage, Linkage::Export | Linkage::Preemptible) {
+            stack.push(job.id);
+        }
+    }
+    while let Some(id) = stack.pop() {
+        let Some(&k) = at.get(&id) else { continue };
+        if std::mem::replace(&mut reached[k], true) {
+            continue;
+        }
+        for name in pending[k].func.params.user_named_funcs().values() {
+            if name.namespace == 0 {
+                stack.push(FuncId::from_u32(name.index));
+            }
+        }
+    }
+    reached
+}
+
 /// Compile `bodies`, which hold the runtime's (`coil_rt::*`), with the
 /// program's data and `main` as [`aot`](crate::aot) would for an executable
 /// on the runtime written in Coil, into memory. `entry` is what
-/// `coil package` passes; its `coil_runtime` must be set.
-pub fn jit_coil(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &[(String, String)], all_linked: bool, package: &[u8], entry: &AotEntryPoints) -> Result<CoilJit, String> {
+/// `coil package` passes; its `coil_runtime` must be set. Of the runtime,
+/// only the functions the program reaches are compiled.
+/// With `keep_image`, [`CoilJit::image`] holds the module for the code cache.
+pub fn jit_coil(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &[(String, String)], all_linked: bool, package: &[u8], entry: &AotEntryPoints, keep_image: bool) -> Result<CoilJit, String> {
     if !entry.coil_runtime {
         return Err("`jit_coil` compiles a program on the runtime written in Coil".to_string());
     }
     let mut excluded = HashMap::default();
     loop {
         let isa = jit_isa()?;
-        let plan = linked_plan(bodies, &excluded, body_ids, entry, &isa.triple().to_string());
+        let mut plan = linked_plan(bodies, &excluded, body_ids, entry, &isa.triple().to_string());
+        plan.defer_rt = true;
         let refused = plan.refused.clone();
-        let unbound = Arc::new(Mutex::new(BTreeSet::new()));
-        let mut jb = JITBuilder::with_isa(isa.clone(), default_libcall_names());
-        let seen = unbound.clone();
-        jb.symbol_lookup_fn(Box::new(move |name| {
-            let unbound = |name: &str| {
-                seen.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string());
-                Some(unbound_symbol as *const u8)
-            };
-            // Never the Rust runtime's, which this process also carries.
-            if runtime_surface::is_runtime_symbol(name) {
-                return unbound(name);
-            }
-            match cfg!(unix) {
-                true => process_symbol(name).or_else(|| unbound(name)),
-                // The system's lookup, which the builder tries next.
-                false => None,
-            }
-        }));
-        // One reservation, as for the JIT on the Rust runtime ([`jit_module`]).
-        if let Ok(arena) = cranelift_jit::ArenaMemoryProvider::new_with_size(jit_reserve(bodies, &plan)) {
-            jb.memory_provider(Box::new(arena));
-        }
-        let mut module = JITModule::new(jb);
-        let (_ids, compiled) = match define_linked(&mut module, bodies, body_ids, statics, all_linked, package, entry, &plan, &*isa)? {
+        let reserve = jit_reserve(bodies, &plan);
+        let (mut module, unbound) = coil_module(isa.clone(), reserve);
+        let mut rec = Recording { inner: &mut module, funcs: Vec::new(), data: Vec::new() };
+        let (ids, compiled) = match define_linked(&mut rec, bodies, body_ids, statics, all_linked, package, entry, &plan, &*isa)? {
             Ok(done) => done,
             Err(failed) => {
                 excluded.extend(failed);
                 continue;
             }
         };
+        let pending = std::mem::take(&mut *ids.rt_pending.borrow_mut());
+        let reached = reached_runtime(&rec, &pending);
+        let jobs: Vec<Job> = pending.into_iter().zip(reached).filter_map(|(job, r)| r.then_some(job)).collect();
+        let ((), done) = compile_while(&*isa, compile_threads(jobs.len()), |submit| jobs.into_iter().for_each(submit));
+        for done in done {
+            let func = done.map_err(|(k, why)| format!("runtime function `{}`: {why}", plan.rt_funcs[k].name))?;
+            rec.define_function_bytes(func.id, func.align, &func.bytes, &func.relocs).map_err(|e| format!("cranelift: {e:?}"))?;
+        }
+        let host_calls: Vec<(u16, String)> = plan.rt_host_calls.take().into_iter().collect();
+        let image = keep_image.then(|| encode(&rec, reserve, &compiled, &host_calls)).flatten();
+        drop(rec);
         module.finalize_definitions().map_err(|e| e.to_string())?;
-        let mut symbols = StdHashMap::new();
-        for name in std::iter::once("main").chain(common::RUNTIME_EMBED_ENTRIES.iter().map(|&(symbol, ..)| symbol)) {
-            if let Some(FuncOrDataId::Func(id)) = module.get_name(name)
-                && module.declarations().get_function_decl(id).linkage.is_definable()
-            {
-                symbols.insert(name.to_string(), module.get_finalized_function(id) as usize);
+        let mut jit = finish(module, compiled, refused, host_calls, &unbound);
+        jit.image = image;
+        return Ok(jit);
+    }
+}
+
+/// A module for code on the runtime written in Coil, and the symbols it
+/// names that nothing binds, as finalizing finds them.
+fn coil_module(isa: Arc<dyn TargetIsa>, reserve: usize) -> (JITModule, Arc<Mutex<BTreeSet<String>>>) {
+    let unbound = Arc::new(Mutex::new(BTreeSet::new()));
+    let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
+    let seen = unbound.clone();
+    jb.symbol_lookup_fn(Box::new(move |name| {
+        let unbound = |name: &str| {
+            seen.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string());
+            Some(unbound_symbol as *const u8)
+        };
+        // Never the Rust runtime's, which this process also carries.
+        if runtime_surface::is_runtime_symbol(name) {
+            return unbound(name);
+        }
+        match cfg!(unix) {
+            true => process_symbol(name).or_else(|| unbound(name)),
+            // The system's lookup, which the builder tries next.
+            false => None,
+        }
+    }));
+    // One reservation, as for the JIT on the Rust runtime ([`jit_module`]).
+    if let Ok(arena) = cranelift_jit::ArenaMemoryProvider::new_with_size(reserve) {
+        jb.memory_provider(Box::new(arena));
+    }
+    (JITModule::new(jb), unbound)
+}
+
+/// The [`CoilJit`] of `module`, finalized.
+fn finish(module: JITModule, compiled: Vec<String>, refused: Vec<(String, String)>, host_calls: Vec<(u16, String)>, unbound: &Mutex<BTreeSet<String>>) -> CoilJit {
+    let mut symbols = StdHashMap::new();
+    for name in std::iter::once("main").chain(common::RUNTIME_EMBED_ENTRIES.iter().map(|&(symbol, ..)| symbol)) {
+        if let Some(FuncOrDataId::Func(id)) = module.get_name(name)
+            && module.declarations().get_function_decl(id).linkage.is_definable()
+        {
+            symbols.insert(name.to_string(), module.get_finalized_function(id) as usize);
+        }
+    }
+    let data = |name: &str| match module.get_name(name) {
+        Some(FuncOrDataId::Data(id)) if module.declarations().get_data_decl(id).linkage.is_definable() => Some(module.get_finalized_data(id)),
+        _ => None,
+    };
+    let cases = match (data(crate::CASE_STARTS), data(crate::CASE_START)) {
+        // SAFETY: a table of `n / 8` words, and one word, both kept with
+        // the module for the rest of the process.
+        (Some((table, n)), Some((word, _))) => Some((unsafe { std::slice::from_raw_parts(table as *const usize, n / 8) }, word as *mut usize)),
+        _ => None,
+    };
+    let unbound = std::mem::take(&mut *unbound.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
+    CoilJit { compiled, refused, host_calls, unbound, image: None, module: Code::keep(module), symbols, cases }
+}
+
+/// What a [`CoilJit::image`] starts with, and its layout's version: a reader
+/// refuses any other.
+const MAGIC: &[u8; 8] = b"COILMODL";
+const FORMAT: u32 = 1;
+
+fn write_name(w: &mut Writer, name: Option<&str>) {
+    match name {
+        Some(name) => {
+            w.u8(1);
+            w.bytes(name.as_bytes());
+        }
+        None => w.u8(0),
+    }
+}
+
+fn read_name(r: &mut Reader<'_>) -> Result<Option<String>, String> {
+    Ok(match r.u8()? {
+        0 => None,
+        _ => Some(r.text()?),
+    })
+}
+
+fn write_linkage(w: &mut Writer, linkage: Linkage) -> Option<()> {
+    w.u8(image::LINKAGES.iter().position(|l| *l == linkage)? as u8);
+    Some(())
+}
+
+fn read_linkage(r: &mut Reader<'_>) -> Result<Linkage, String> {
+    image::LINKAGES.get(usize::from(r.u8()?)).copied().ok_or_else(|| "code image: bad linkage".to_string())
+}
+
+/// The image of the module `module` recorded: every declaration in id
+/// order, so that a new module gives each the same id, then what each
+/// function and data object holds. `None` for what it has no form for.
+fn encode(module: &Recording<'_>, reserve: usize, compiled: &[String], host_calls: &[(u16, String)]) -> Option<Vec<u8>> {
+    let mut w = Writer::default();
+    w.u64(reserve as u64);
+    let decls = module.declarations();
+    let funcs: Vec<_> = decls.get_functions().collect();
+    w.len(funcs.len());
+    for (_, d) in funcs {
+        write_name(&mut w, d.name.as_deref());
+        write_linkage(&mut w, d.linkage)?;
+    }
+    let data: Vec<_> = decls.get_data_objects().collect();
+    w.len(data.len());
+    for (_, d) in data {
+        write_name(&mut w, d.name.as_deref());
+        write_linkage(&mut w, d.linkage)?;
+        w.u8(u8::from(d.writable) | u8::from(d.tls) << 1);
+    }
+    w.len(module.funcs.len());
+    for f in &module.funcs {
+        w.u32(f.id.as_u32());
+        w.u64(f.align);
+        w.bytes(&f.bytes);
+        w.len(f.relocs.len());
+        for r in &f.relocs {
+            image::write_reloc(&mut w, r, true)?;
+        }
+    }
+    w.len(module.data.len());
+    for (id, d) in &module.data {
+        w.u32(id.as_u32());
+        w.u64(d.align.unwrap_or(0));
+        match &d.init {
+            Init::Uninitialized => return None,
+            Init::Zeros { size } => {
+                w.u8(0);
+                w.len(*size);
+            }
+            Init::Bytes { contents } => {
+                w.u8(1);
+                w.bytes(contents);
             }
         }
-        let host_calls = plan.rt_host_calls.take().into_iter().collect();
-        let unbound = std::mem::take(&mut *unbound.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
-        return Ok(CoilJit { compiled, refused, host_calls, unbound, module: Code::keep(module), symbols });
+        w.len(d.function_decls.len());
+        for target in d.function_decls.values() {
+            image::write_target(&mut w, target, true)?;
+        }
+        w.len(d.data_decls.len());
+        for target in d.data_decls.values() {
+            image::write_target(&mut w, target, true)?;
+        }
+        w.len(d.function_relocs.len());
+        for &(at, f) in &d.function_relocs {
+            w.u32(at);
+            w.len(f.index());
+        }
+        w.len(d.data_relocs.len());
+        for &(at, g, addend) in &d.data_relocs {
+            w.u32(at);
+            w.len(g.index());
+            w.u64(addend as u64);
+        }
     }
+    w.len(compiled.len());
+    compiled.iter().for_each(|name| w.bytes(name.as_bytes()));
+    w.len(host_calls.len());
+    for (id, body) in host_calls {
+        w.u16(*id);
+        w.bytes(body.as_bytes());
+    }
+    Some(image::seal(MAGIC, FORMAT, &w.0))
+}
+
+/// The program [`jit_coil`] compiled into `image` ([`CoilJit::image`]),
+/// mapped and relocated for this process: nothing is compiled. The C
+/// functions it calls are looked up again.
+pub fn load_coil(image: &[u8]) -> Result<CoilJit, String> {
+    let payload = image::unseal(MAGIC, FORMAT, image)?;
+    let mut r = Reader { bytes: payload, at: 0 };
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let reserve = r.u64()? as usize;
+    let (mut module, unbound) = coil_module(jit_isa()?, reserve);
+    let sig = module.make_signature();
+    for k in 0..r.len()? {
+        let name = read_name(&mut r)?;
+        let linkage = read_linkage(&mut r)?;
+        let id = match name {
+            Some(name) => module.declare_function(&name, linkage, &sig),
+            None => module.declare_anonymous_function(&sig),
+        }
+        .map_err(e)?;
+        if id.as_u32() as usize != k {
+            return Err("code image: a function out of order".to_string());
+        }
+    }
+    for k in 0..r.len()? {
+        let name = read_name(&mut r)?;
+        let linkage = read_linkage(&mut r)?;
+        let flags = r.u8()?;
+        let (writable, tls) = (flags & 1 != 0, flags & 2 != 0);
+        let id = match name {
+            Some(name) => module.declare_data(&name, linkage, writable, tls),
+            None => module.declare_anonymous_data(writable, tls),
+        }
+        .map_err(e)?;
+        if id.as_u32() as usize != k {
+            return Err("code image: a data object out of order".to_string());
+        }
+    }
+    for _ in 0..r.len()? {
+        let id = FuncId::from_u32(r.u32()?);
+        let align = r.u64()?;
+        let bytes = r.bytes()?;
+        let relocs = (0..r.len()?).map(|_| image::read_reloc(&mut r, true)).collect::<Result<Vec<_>, _>>()?;
+        module.define_function_bytes(id, align, bytes, &relocs).map_err(e)?;
+    }
+    for _ in 0..r.len()? {
+        let id = DataId::from_u32(r.u32()?);
+        let mut d = DataDescription::new();
+        d.align = Some(r.u64()?).filter(|&a| a != 0);
+        d.init = match r.u8()? {
+            0 => Init::Zeros { size: r.len()? },
+            _ => Init::Bytes { contents: r.bytes()?.into() },
+        };
+        for _ in 0..r.len()? {
+            d.function_decls.push(image::read_target(&mut r, true)?);
+        }
+        for _ in 0..r.len()? {
+            d.data_decls.push(image::read_target(&mut r, true)?);
+        }
+        for _ in 0..r.len()? {
+            let at = r.u32()?;
+            d.function_relocs.push((at, FuncRef::new(r.len()?)));
+        }
+        for _ in 0..r.len()? {
+            let (at, g, addend) = (r.u32()?, r.len()?, r.u64()? as i64);
+            d.data_relocs.push((at, GlobalValue::new(g), addend));
+        }
+        module.define_data(id, &d).map_err(e)?;
+    }
+    let compiled = (0..r.len()?).map(|_| r.text()).collect::<Result<Vec<_>, _>>()?;
+    let mut host_calls = Vec::new();
+    for _ in 0..r.len()? {
+        host_calls.push((r.u16()?, r.text()?));
+    }
+    module.finalize_definitions().map_err(|e| e.to_string())?;
+    Ok(finish(module, compiled, Vec::new(), host_calls, &unbound))
 }

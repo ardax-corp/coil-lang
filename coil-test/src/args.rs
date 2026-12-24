@@ -120,6 +120,10 @@ struct TestCli {
     /// (the MIR interpreter)
     #[arg(long, value_name = "native|mir", value_parser = Engine::parse)]
     engine: Option<Engine>,
+    /// The runtime native code runs on: rust (the default) or coil, the
+    /// runtime written in Coil, each case a process of its own
+    #[arg(long, value_name = "rust|coil", value_parser = ["rust", "coil"], conflicts_with = "engine")]
+    runtime: Option<String>,
     /// Name this run's configuration: a file whose header lists it
     /// (`// @xfail NAME #issue`) must fail, and fails the run if it passes;
     /// `// @skip NAME <why>` keeps a file out. A comma-separated list
@@ -265,7 +269,10 @@ fn parse_test(args: &[String]) -> Result<Parsed, String> {
             DocTests::On
         },
         wall_timeout: cli.wall_timeout,
-        engine: cli.engine.unwrap_or_else(Engine::host_default),
+        engine: match cli.runtime.as_deref() {
+            Some("coil") => Engine::Coil,
+            _ => cli.engine.unwrap_or_else(Engine::host_default),
+        },
         cell: cli.cell,
     })?;
     Ok(Parsed::Run(config, test))

@@ -5,6 +5,8 @@
 //! `compile_fail/` path segment must be rejected by the compiler instead.
 
 pub mod args;
+#[cfg(not(target_family = "wasm"))]
+mod coil_runtime;
 pub mod coverage;
 #[cfg(unix)]
 pub mod crash;

@@ -18,6 +18,18 @@ pub enum StartupOp {
 /// (`coil_native::start_body`). A panic's backtrace leaves its frame out.
 pub const NATIVE_START_NAME: &str = "__start";
 
+/// Name prefix of the body that runs test case `n` as a program's `main`
+/// on the runtime written in Coil (`__coil_case_3`). A panic's backtrace
+/// leaves its frame out, as the native start's.
+pub const TEST_CASE_WRAPPER: &str = "__coil_case_";
+
+/// Whether a panic's backtrace leaves out the frame of function `name`:
+/// the native start and a test case's wrapper, which are no functions of
+/// the program.
+pub fn hidden_frame(name: &str) -> bool {
+    name == NATIVE_START_NAME || name.starts_with(TEST_CASE_WRAPPER)
+}
+
 /// Name prefix of an auto-par loop's chunk worker (`__coil_par_loop_3`):
 /// the loop's body over a range, a function of its own.
 pub const PAR_LOOP_WORKER_PREFIX: &str = "__coil_par_loop_";

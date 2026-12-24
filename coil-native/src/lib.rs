@@ -22,7 +22,7 @@ pub mod runtime_surface;
 pub mod section;
 
 pub use image::load as load_image;
-pub use coil_jit::{CoilJit, jit_coil};
+pub use coil_jit::{CoilJit, jit_coil, load_coil};
 
 use std::any::Any;
 use std::collections::HashMap as StdHashMap;
@@ -584,6 +584,15 @@ fn define_linked<M: Module>(
     }
     let entry_of = |name: &str| bodies.iter().position(|b| b.name == name).and_then(|i| ids.entry.get(&i).copied());
     let start = entry_of(START_NAME);
+    // A test run's starts ([`case_starts`]), by their case's number.
+    let mut case_starts: Vec<Option<FuncId>> = Vec::new();
+    for (i, b) in bodies.iter().enumerate() {
+        let (Some(k), Some(&f)) = (b.name.strip_prefix(CASE_START_PREFIX).and_then(|k| k.parse::<usize>().ok()), ids.entry.get(&i)) else { continue };
+        if case_starts.len() <= k {
+            case_starts.resize(k + 1, None);
+        }
+        case_starts[k] = Some(f);
+    }
     let report = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[0]).copied();
     let init = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[1]).copied();
     let finish = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[2]).copied();
@@ -639,7 +648,7 @@ fn define_linked<M: Module>(
     if plan.embed {
         define_embed_api(module, &ids)?;
     }
-    define_entry_points(module, entry, body_ids, start, CoilMain { classes: &entry.class_kinds, ffi, statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), embed: plan.embed.then(|| ids.rt_ids.borrow().get(common::RUNTIME_EMBED_NEW).copied()).flatten(), init, task_main, shutdown, cycles, born, threads, texts, messages, blocking, strings, constants, entries: (table_id, count) })?;
+    define_entry_points(module, entry, body_ids, start, CoilMain { classes: &entry.class_kinds, ffi, statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), embed: plan.embed.then(|| ids.rt_ids.borrow().get(common::RUNTIME_EMBED_NEW).copied()).flatten(), init, task_main, shutdown, cycles, born, threads, texts, messages, blocking, strings, constants, entries: (table_id, count), case_starts })?;
     Ok(Ok((ids, compiled)))
 }
 
@@ -863,6 +872,11 @@ struct CoilMain<'a> {
     constants: Option<(cranelift_module::DataId, usize)>,
     /// What its calls of C functions read.
     ffi: CoilFfi,
+    /// In a test run, each case's start ([`case_starts`]), by its number
+    /// (`None`: a case the compile dropped): `main` then
+    /// calls the start the word `coil_test_start` holds, which a run sets to
+    /// one of `coil_test_starts` (`main`'s own start until then).
+    case_starts: Vec<Option<FuncId>>,
 }
 
 /// The tables the runtime written in Coil's calls of C functions read, each
@@ -1207,6 +1221,30 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     let structs = coil.ffi.structs.map(|d| module.declare_data_in_func(d, &mut ctx.func));
     let [linked, thunks] = [coil.ffi.linked, coil.ffi.thunks].map(|t| t.map(|(d, n)| (module.declare_data_in_func(d, &mut ctx.func), n)));
     let entries = (module.declare_data_in_func(coil.entries.0, &mut ctx.func), coil.entries.1);
+    let chosen = match coil.case_starts.is_empty() || coil.embed.is_some() {
+        true => None,
+        false => {
+            let mut table = cranelift_module::DataDescription::new();
+            table.define_zeroinit(8 * coil.case_starts.len());
+            table.set_align(8);
+            for (k, f) in coil.case_starts.iter().enumerate() {
+                let Some(f) = *f else { continue };
+                let f = module.declare_func_in_data(f, &mut table);
+                table.write_function_addr(8 * k as u32, f);
+            }
+            let id = module.declare_data(CASE_STARTS, Linkage::Export, false, false).map_err(e)?;
+            module.define_data(id, &table).map_err(e)?;
+            let mut word = cranelift_module::DataDescription::new();
+            word.define_zeroinit(8);
+            word.set_align(8);
+            let f = module.declare_func_in_data(start, &mut word);
+            word.write_function_addr(0, f);
+            let id = module.declare_data(CASE_START, Linkage::Export, true, false).map_err(e)?;
+            module.define_data(id, &word).map_err(e)?;
+            let sig = ctx.func.import_signature(module.declarations().get_function_decl(start).signature.clone());
+            Some((module.declare_data_in_func(id, &mut ctx.func), sig))
+        }
+    };
     let blocks = [(rt_data, std::mem::offset_of!(NativeCtx, rt)), (heap_data, std::mem::offset_of!(NativeCtx, heap)), (counts_data, std::mem::offset_of!(NativeCtx, alloc_counts)), (bumps_data, std::mem::offset_of!(NativeCtx, alloc_bumps))]
         .map(|(d, at)| (module.declare_data_in_func(d, &mut ctx.func), at));
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
@@ -1306,12 +1344,20 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     let (own, deep, ran) = (b.create_block(), b.create_block(), b.create_block());
     let rt = b.ins().load(types::I64, t, cx, std::mem::offset_of!(NativeCtx, rt) as i32);
     let base = b.ins().load(types::I64, t, rt, COIL_RT_MAIN_STACK);
+    // The start this run calls: a test run's case, or the program's own.
+    let chosen = chosen.map(|(word, sig)| {
+        let at = b.ins().symbol_value(types::I64, word);
+        (b.ins().load(types::I64, t, at, 0), sig)
+    });
     match fiber_start {
         Some(_) => b.ins().brif(base, deep, &[], own, &[]),
         None => b.ins().jump(own, &[]),
     };
     b.switch_to_block(own);
-    b.ins().call(callee, &[cx, none]);
+    match chosen {
+        Some((code, sig)) => b.ins().call_indirect(sig, code, &[cx, none]),
+        None => b.ins().call(callee, &[cx, none]),
+    };
     b.ins().jump(ran, &[]);
     b.switch_to_block(deep);
     if let Some(start) = fiber_start {
@@ -1320,7 +1366,10 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
         let record = b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 32, 4));
         let record = b.ins().stack_addr(types::I64, record, 0);
         let top = b.ins().iadd_imm_s(base, COIL_RT_DEEP_STACK);
-        let code = b.ins().func_addr(types::I64, callee);
+        let code = match chosen {
+            Some((code, _)) => code,
+            None => b.ins().func_addr(types::I64, callee),
+        };
         b.ins().call(start, &[record, top, code, cx, none]);
     }
     b.ins().jump(ran, &[]);
@@ -1629,6 +1678,33 @@ fn define_exports<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &
 
 /// The name of an AOT executable's native start ([`start_body`]).
 pub const START_NAME: &str = common::NATIVE_START_NAME;
+
+/// The name of test case `n`'s start, with `n` after it ([`case_starts`]).
+pub const CASE_START_PREFIX: &str = "__coil_case_start_";
+/// The exported table of a test run's starts, one word per case.
+pub const CASE_STARTS: &str = "coil_test_starts";
+/// The exported word with the start `main` calls in a test run.
+pub const CASE_START: &str = "coil_test_start";
+
+/// In a program compiled with a body per test case
+/// ([`compiler::TEST_CASE_WRAPPER`]): a start per case, numbered as the
+/// case's body (`__zs_test_<n>`, whose number a run selects), as
+/// [`start_body`] makes the program's, that runs the case's body in place
+/// of `main`. `coil test --runtime coil` runs each case as a program of
+/// its own this way, from one module.
+pub fn case_starts(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, startup: &[common::StartupOp]) -> Result<Vec<NativeBody>, String> {
+    let mut cases: Vec<(usize, u32)> = body_ids.iter().filter_map(|(name, &pc)| Some((name.strip_prefix(compiler::TEST_CASE_WRAPPER)?.parse().ok()?, pc))).collect();
+    cases.sort_unstable();
+    cases
+        .into_iter()
+        .map(|(k, pc)| {
+            let mut start = start_body(bodies, body_ids, startup, Some(pc))?;
+            start.name = format!("{CASE_START_PREFIX}{k}");
+            start.mir.name = start.name.clone();
+            Ok(start)
+        })
+        .collect()
+}
 
 /// An AOT executable's start as a body (`__start`): the program's startup
 /// in order (each `Init`'s word stored in its static, each `Call` made,
@@ -2252,6 +2328,10 @@ struct Plan {
     /// chunks, born immortal. `None` in a program with no region, or under
     /// the arena.
     region_alloc: Option<MirFunc>,
+    /// Lower the runtime written in Coil's functions without compiling them
+    /// ([`Ids::rt_pending`]): a module in memory compiles only what it
+    /// reaches, where a link would drop the rest.
+    defer_rt: bool,
 }
 
 /// What [`define_all`] made: the declared ids, the bodies defined, the
@@ -2547,13 +2627,16 @@ struct Job {
     /// Compiled as lowered, without the passes over a body's lowering
     /// ([`compile_job`]): a function of the runtime written in Coil.
     plain: bool,
+    /// The runtime's small bodies to take in place first, and how much it
+    /// may grow ([`inline_bodies`]), on the thread that compiles it.
+    inline: Option<(Arc<HashMap<FuncId, cranelift_codegen::ir::Function>>, usize)>,
 }
 
 impl Job {
     /// The function `ctx` holds, leaving it empty.
     fn take(id: FuncId, owner: usize, part: &'static str, ctx: &mut cranelift_codegen::Context) -> Self {
         let func = std::mem::replace(&mut ctx.func, cranelift_codegen::ir::Function::new());
-        Self { id, func, owner, part, locs: Vec::new(), labels: false, count_spills: false, plain: false }
+        Self { id, func, owner, part, locs: Vec::new(), labels: false, count_spills: false, plain: false, inline: None }
     }
 
     fn with_locs(mut self, locs: Vec<common::DebugLoc>) -> Self {
@@ -3027,6 +3110,12 @@ type Done = Result<image::Func, (usize, String)>;
 fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_codegen::Context, scratch: &mut ParamScratch, job: Job) -> Done {
     ctx.clear();
     ctx.func = job.func;
+    if let Some((bodies, budget)) = &job.inline {
+        if let Err(why) = inline_bodies(ctx, bodies, Some(job.id), *budget) {
+            return Err((job.owner, why));
+        }
+        drop_unused_slots(&mut ctx.func);
+    }
     ctx.set_disasm(job.count_spills);
     let mut plane = cranelift_codegen::control::ControlPlane::default();
     if !job.plain {
@@ -3318,7 +3407,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { embed: false, byte_hooks: false, coil_rt: false, rt_inline: false, wait_records: false, count_spills: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc }
+    Plan { embed: false, byte_hooks: false, coil_rt: false, rt_inline: false, wait_records: false, count_spills: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc, defer_rt: false }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -5072,9 +5161,12 @@ struct Ids {
     strategy_ids: [std::cell::Cell<Option<FuncId>>; machine::native::STRATEGY_PCS.len()],
     /// The runtime written in Coil's functions ([`define_runtime`]), by body name.
     rt_ids: std::cell::RefCell<HashMap<String, FuncId>>,
+    /// Under [`Plan::defer_rt`]: the runtime's functions, lowered and not
+    /// compiled yet ([`coil_jit`] compiles the ones the module reaches).
+    rt_pending: std::cell::RefCell<Vec<Job>>,
     /// The runtime's small bodies a program's call takes in place
     /// ([`inline_runtime_calls`]), as lowered, by function.
-    rt_inline: std::cell::RefCell<HashMap<FuncId, cranelift_codegen::ir::Function>>,
+    rt_inline: std::cell::RefCell<Arc<HashMap<FuncId, cranelift_codegen::ir::Function>>>,
     /// The runtime helpers a cold call in a loop may take through a
     /// wrapper that clobbers no register ([`quiet_cold_calls`]).
     quietable: HashSet<FuncId>,
@@ -6117,6 +6209,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         runtime_ffi: Default::default(),
         strategy_ids: std::array::from_fn(|_| Default::default()),
         rt_ids: Default::default(),
+        rt_pending: Default::default(),
         rt_inline: Default::default(),
         // Helpers that return at most one word, switch no frame and call
         // none of the program's own code. Not frees, allocations, pushes
@@ -6614,24 +6707,27 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, isa: &dyn c
         if plan.rt_inline
             && let Some(body) = rt_inline_body(module.isa(), &f.mir, &ctx.func)
         {
-            ids.rt_inline.borrow_mut().insert(id, body);
+            Arc::make_mut(&mut ids.rt_inline.borrow_mut()).insert(id, body);
         }
         lowered.push((id, k, std::mem::replace(&mut ctx.func, cranelift_codegen::ir::Function::new())));
     }
-    let (inlined, done) = compile_while(isa, compile_threads(lowered.len()), |submit| -> Result<(), String> {
+    // Each takes the small bodies in place on the thread that compiles it.
+    let inline = plan.rt_inline.then(|| (ids.rt_inline.borrow().clone(), RT_INLINE_GROWTH / 4));
+    let ((), done) = compile_while(isa, compile_threads(lowered.len()), |submit| {
         for (id, k, func) in lowered {
             let mut ctx = cranelift_codegen::Context::for_function(func);
-            if plan.rt_inline {
-                inline_runtime_calls(&mut ctx, ids, Some(id), RT_INLINE_GROWTH / 4).map_err(|why| format!("runtime function `{}`: {why}", plan.rt_funcs[k].name))?;
+            if inline.is_none() {
+                drop_unused_slots(&mut ctx.func);
             }
-            drop_unused_slots(&mut ctx.func);
             let mut job = Job::take(id, k, "", &mut ctx);
             job.plain = true;
-            submit(job);
+            job.inline = inline.clone();
+            match plan.defer_rt {
+                true => ids.rt_pending.borrow_mut().push(job),
+                false => submit(job),
+            }
         }
-        Ok(())
     });
-    inlined?;
     for done in done {
         let func = done.map_err(|(k, why)| format!("runtime function `{}`: {why}", plan.rt_funcs[k].name))?;
         module.define_function_bytes(func.id, func.align, &func.bytes, &func.relocs).map_err(|e| format!("cranelift: {e:?}"))?;
@@ -6732,6 +6828,11 @@ fn drop_unused_slots(func: &mut cranelift_codegen::ir::Function) {
 /// runtime's bodies and the program's are compiled into one object
 /// (docs/internals/coil-runtime-aot.md, "Runtime bodies in place").
 fn inline_runtime_calls(ctx: &mut cranelift_codegen::Context, ids: &Ids, own: Option<FuncId>, budget: usize) -> Result<(), String> {
+    inline_bodies(ctx, &ids.rt_inline.borrow(), own, budget)
+}
+
+/// [`inline_runtime_calls`] with the runtime's small bodies `bodies`.
+fn inline_bodies(ctx: &mut cranelift_codegen::Context, bodies: &HashMap<FuncId, cranelift_codegen::ir::Function>, own: Option<FuncId>, budget: usize) -> Result<(), String> {
     use cranelift_codegen::inline::{Inline, InlineCommand};
     use cranelift_codegen::ir::{ExternalName, Function, Inst, Opcode, Value};
     struct Inliner<'a> {
@@ -6761,11 +6862,10 @@ fn inline_runtime_calls(ctx: &mut cranelift_codegen::Context, ids: &Ids, own: Op
             InlineCommand::Inline { callee: std::borrow::Cow::Borrowed(body), visit_callee: true }
         }
     }
-    let bodies = ids.rt_inline.borrow();
     if bodies.is_empty() {
         return Ok(());
     }
-    ctx.inline(Inliner { bodies: &bodies, own, budget }).map_err(|e| format!("cranelift: inlining the runtime: {e:?}"))?;
+    ctx.inline(Inliner { bodies, own, budget }).map_err(|e| format!("cranelift: inlining the runtime: {e:?}"))?;
     Ok(())
 }
 

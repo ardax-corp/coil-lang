@@ -183,3 +183,57 @@ fn the_interpreter_takes_no_runtime() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!out.status.success());
 }
+
+/// A second run of the same source takes the module from the code cache,
+/// arguments and status as the first run's; `--no-build-cache` compiles.
+#[test]
+fn a_second_run_takes_the_cached_module() {
+    let text = "use io::sync::println;\nuse env::{args, exit};\n\nfn main() {\n    let a = match args() {\n        Result::Ok(v) => v,\n        Result::Err(_) => Vec::new(),\n    };\n    let _ = println(a[a.len() - 1]);\n    exit(7);\n}\n";
+    let (dir, file) = source("cached", text);
+    let cache = dir.join("cache");
+    let go = |extra: &[&str], last: &str| {
+        let mut cmd = coil();
+        roots(cmd.arg(&file)).args(["-A", "--runtime", "coil"]).args(extra).args(["--", last]);
+        cmd.env("XDG_CACHE_HOME", &cache).env("COIL_NATIVE_STATS", "1").current_dir(&dir).output().expect("run coil")
+    };
+    let first = go(&[], "one");
+    let second = go(&[], "two");
+    let fresh = go(&["--no-build-cache"], "three");
+    let _ = std::fs::remove_dir_all(&dir);
+    for (out, last) in [(&first, "one"), (&second, "two"), (&fresh, "three")] {
+        assert_eq!(out.status.code(), Some(7), "{}", stderr(out));
+        assert_eq!(stdout(out), format!("{last}\n"));
+    }
+    assert!(stderr(&first).contains("functions compiled on the Coil runtime"), "{}", stderr(&first));
+    assert!(stderr(&second).contains("code from the cache"), "{}", stderr(&second));
+    assert!(stderr(&fresh).contains("functions compiled on the Coil runtime"), "{}", stderr(&fresh));
+}
+
+/// `coil test --runtime coil` runs each case as a program on the Coil
+/// runtime: the report (passes, an `Err`'s text, a panic, the output shown)
+/// is the Rust runtime's.
+#[test]
+fn coil_test_reports_as_on_the_rust_runtime() {
+    let text = "use io::sync::println;\nuse tests::assert;\n\nstatic let seen: Vec<int> = Vec::new();\n\n\
+                fn add(int a, int b) -> int {\n    return a + b;\n}\n\n\
+                test(\"adds\") {\n    seen.push(1);\n    assert!(add(1, 2) == 3);\n    let _ = println(\"adds ran\");\n}\n\n\
+                test(\"fails\") {\n    assert!(add(1, 2) == 4);\n}\n\n\
+                test(\"panics\") {\n    let v: Vec<int> = Vec::new();\n    let _ = println(\"before\");\n    let _ = v[3];\n}\n\n\
+                test(\"own statics\") {\n    assert!(seen.len() <= 1);\n}\n";
+    let (dir, file) = source("coil_test", text);
+    let go = |runtime: &[&str]| {
+        let mut cmd = coil();
+        cmd.arg("test");
+        roots(&mut cmd).arg(&file).args(["--seed", "7", "--show-output"]).args(runtime);
+        cmd.current_dir(&dir).output().expect("run coil test")
+    };
+    let rust = go(&[]);
+    let coil = go(&["--runtime", "coil"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    // `coil test` reports on stderr; the time a run took is its own.
+    let report = |out: &Output| stderr(out).lines().filter(|l| !l.starts_with("test result")).map(str::to_owned).collect::<Vec<_>>().join("\n");
+    assert_eq!(coil.status.code(), Some(1), "{}", stderr(&coil));
+    assert_eq!(report(&coil), report(&rust));
+    assert!(stderr(&coil).contains("failed: Assertion: 'add(1, 2) == 4' failed"), "{}", stderr(&coil));
+    assert!(stderr(&coil).contains("test result: FAILED. 2 passed; 2 failed; 4 total"), "{}", stderr(&coil));
+}

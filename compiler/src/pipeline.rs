@@ -164,6 +164,8 @@ pub struct Pipeline {
     program_files: HashMap<usize, PathBuf>,
     /// When true, harness tests are compiled into the program (see `--include-tests`).
     include_tests: bool,
+    /// See [`Self::set_test_wrappers`].
+    test_wrappers: bool,
     /// Calls per generated contract test case; 0 generates none.
     contract_runs: u32,
     /// Files other than the entry whose functions would get contract tests.
@@ -305,6 +307,7 @@ impl Pipeline {
                 c.set_early_free(on);
             }
             c.set_include_tests(self.include_tests);
+            c.set_test_wrappers(self.test_wrappers);
             c.set_keep_fns_in(self.keep_fns_in.clone());
             c
         })
@@ -687,6 +690,7 @@ impl Pipeline {
             ast_cache: crate::ast_cache::AstCache::default(),
             program_files: HashMap::new(),
             include_tests: false,
+            test_wrappers: false,
             contract_runs: 0,
             contract_sources: Vec::new(),
             keep_fns_in: None,
@@ -2304,6 +2308,14 @@ impl Pipeline {
     pub fn set_include_tests(&mut self, include: bool) {
         self.include_tests = include;
         self.compiler_lazy_mut().set_include_tests(include);
+    }
+
+    /// With [`Self::set_include_tests`]: a body per test case,
+    /// [`crate::TEST_CASE_WRAPPER`]`<n>`, that runs it as a program's `main`
+    /// and prints how it ended (`coil test --runtime coil`).
+    pub fn set_test_wrappers(&mut self, on: bool) {
+        self.test_wrappers = on;
+        self.compiler_lazy_mut().set_test_wrappers(on);
     }
 
     /// Generate a test case per function of the entry file that has

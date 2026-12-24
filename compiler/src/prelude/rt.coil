@@ -125,6 +125,12 @@ const HOOK_KEEP = false;
 
 const HOOK_WALK = false;
 
+// A check of the counts at the program's end, for `coil test --runtime coil`
+// in the rc-check cells (`compiler::macros::set_rt_count_check`): a live
+// object whose count is 0 or past its range is reported, and the program
+// fails.
+const COUNT_CHECK = false;
+
 // The strategy counts nothing and frees nothing (`none`), and whether what
 // a thread's job makes goes when the job ends (also under the arena).
 const KEEPS_ALL = false;
@@ -3191,6 +3197,9 @@ const RT_BYTES = 3520;
 const RT_REGION_MASK = 3488;
 
 const RT_REGION_SPARE = 3496;
+
+// `COUNT_CHECK`: 1 once a panic was reported (`finish`).
+const RT_PANICKED = 3504;
 
 // The number of this thread (`HEADER_OWNER`; 0: one past the last), and how
 // many the heap's threads took (`main`'s state).
@@ -10567,6 +10576,9 @@ fn report_alone(int ctx, int table) -> int {
 #[no_alloc]
 fn finish(int ctx, int table) -> int {
     let rt = state(ctx);
+    if COUNT_CHECK {
+        store64(wrapping_add(rt, RT_PANICKED), 1);
+    }
     if load64(wrapping_add(rt, RT_HOME)) == 0 && load64(wrapping_add(rt, RT_POOL)) != 0 {
         // Threads that wait for a message stop waiting.
         store64(wrapping_add(load64(wrapping_add(rt, RT_POOL)), P_PANICKED), 1);
@@ -15639,7 +15651,53 @@ fn cleanup_run(int ctx, int list) -> int {
 // is still live.
 #[no_alloc]
 fn shutdown(int ctx) -> int {
-    return cleanup_rest(ctx, 0);
+    let r = cleanup_rest(ctx, 0);
+    if COUNT_CHECK {
+        count_check(ctx);
+    }
+    return r;
+}
+
+// `COUNT_CHECK`: each object still in a chunk at the end has a count of 1
+// or more (what reached 0 was freed), or is immortal. A strategy that
+// counts nothing is not checked, nor a program that panicked: what the
+// unwind passed by keeps its counts.
+#[no_alloc]
+fn count_check(int ctx) {
+    let rt = state(ctx);
+    if KEEPS_ALL || load64(wrapping_add(rt, RT_PANICKED)) != 0 {
+        return;
+    }
+    let bad = 0;
+    let k = chunk_count(rt);
+    while k > 0 {
+        k = wrapping_sub(k, 1);
+        let chunk = chunk_at(rt, k);
+        let size = chunk_entry(rt, chunk) & 65535;
+        let o = chunk;
+        if size != 0 {
+            o = wrapping_add(chunk, wrapping_mul(coil_rt_udiv(CHUNK, size), size));
+        }
+        while o > chunk {
+            o = wrapping_sub(o, size);
+            let c = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+            if load8(o) != 0 && c != LAYOUT_COUNT_IMMORTAL && (c == 0 || c >= 2147483648) {
+                bad = wrapping_add(bad, 1);
+            }
+        }
+    }
+    if bad == 0 {
+        return;
+    }
+    let t = malloc(NUM_TEXT_MAX);
+    if t == 0 {
+        exit(1);
+    }
+    let n = text_int(t, 0, bad);
+    put(em_text(MSG_COUNT_CHECK));
+    put_bytes(t, n);
+    put(em_text(MSG_NEWLINE_TEXT));
+    exit(1);
 }
 
 // `coil_native_print(ctx, word)`: `print` of string `word` to stdout.

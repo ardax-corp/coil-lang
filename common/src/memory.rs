@@ -950,6 +950,8 @@ pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
     ("WASI_THREADS", "coil: a wait no other thread can end (no threads on wasm32-wasip1)\n"),
     ("WASI_FIBERS", "coil: a wait outside a task's own frames (in a generator's body or a `defer`) on the runtime written in Coil for wasm32-wasip1\n"),
     ("WASI_DOT", "."),
+    ("COUNT_CHECK", "coil: rc-check: live objects at the program's end with a count of 0 or past its range: "),
+    ("NEWLINE_TEXT", "\n"),
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated

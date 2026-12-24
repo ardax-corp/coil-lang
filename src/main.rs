@@ -752,7 +752,11 @@ fn cmd_run(pipeline: &mut Pipeline, archive: &str, coil_argv: Option<Vec<String>
     });
     #[cfg(not(target_family = "wasm"))]
     if let Some(argv) = coil_argv {
-        package_app::jit::run_archive(pipeline, &loaded, decoded.0, decoded.1, &argv);
+        let key = code_cache_on().then(|| std::fs::read(archive).ok().and_then(|bytes| code_cache::coil_key(&bytes))).flatten();
+        if let Some(key) = &key {
+            package_app::jit::run_cached(pipeline, key, &argv, &[]);
+        }
+        package_app::jit::run_archive(pipeline, &loaded, decoded.0, decoded.1, &argv, key);
     }
     #[cfg(target_family = "wasm")]
     let _ = coil_argv;
@@ -981,7 +985,21 @@ fn main() {
                     #[cfg(not(target_family = "wasm"))]
                     if cli.runtime == Some(package_app::RuntimeKind::Coil) {
                         let argv: Vec<String> = std::iter::once(filename.clone()).chain(cli.program_args.iter().cloned()).collect();
-                        package_app::jit::run_source(&mut pipeline, &filename, &argv);
+                        let cache = BuildCache::new(cache_options.as_deref(), &filename);
+                        // A build cache hit with its module in the code cache
+                        // runs with nothing compiled.
+                        if cli.build_cache
+                            && let Some(hit) = cache.as_ref().and_then(BuildCache::load)
+                            && let Some(key) = code_cache::coil_key(&hit.archive)
+                        {
+                            package_app::jit::run_cached(&mut pipeline, &key, &argv, &hit.report);
+                        }
+                        let store = |pipeline: &Pipeline, archive: &[u8]| {
+                            if let Some(cache) = &cache {
+                                cache.store(pipeline, &filename, archive);
+                            }
+                        };
+                        package_app::jit::run_source(&mut pipeline, &filename, &argv, cache.is_some().then_some(&store as &dyn Fn(&Pipeline, &[u8])), cli.build_cache);
                     }
                     set_program_args(&filename, &cli.program_args);
                     let cache = BuildCache::new(cache_options.as_deref(), &filename);
@@ -1019,6 +1037,10 @@ fn main() {
                     #[cfg(not(target_family = "wasm"))]
                     CODE_CACHE.store(cli.build_cache, std::sync::atomic::Ordering::Relaxed);
                     set_program_args(&archive, &cli.program_args);
+                    #[cfg(not(target_family = "wasm"))]
+                    if let Some(k) = cli.test_case {
+                        let _ = package_app::jit::TEST_CASE.set(k);
+                    }
                     cmd_run(&mut pipeline, &archive, (cli.runtime == Some(package_app::RuntimeKind::Coil)).then(|| std::iter::once(archive.clone()).chain(cli.program_args.iter().cloned()).collect()));
                 }
                 Command::Package {
