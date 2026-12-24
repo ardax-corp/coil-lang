@@ -3822,7 +3822,13 @@ impl Cx<'_> {
     /// neither how the impl spells the trait and the class nor another
     /// module's class of the same name comes into it (#2468). `None` when
     /// the call has no instance for `owner` (a bound receiver), or the
-    /// instance no body for `name` (a builtin's, a default method).
+    /// instance no body for `name` (a builtin's).
+    ///
+    /// A method the impl leaves to its trait runs the trait's default
+    /// body, in the trait's module. That body is generic in its receiver:
+    /// its trait method calls on it are its [`Summary::dispatch`], which
+    /// [`Self::apply`] resolves against the same call's instances, so the
+    /// receiver's own impls decide them (#3639).
     fn call_impl(&self, body: &HirBody, at: HirId, name: &str, owner: &str) -> Option<ImplBody<'_>> {
         let name = name.trim_start_matches('.').trim_end_matches("()");
         let (trait_name, method) = name.rsplit_once("::").map_or((None, name), |(t, m)| (Some(t), m));
@@ -3832,6 +3838,12 @@ impl Cx<'_> {
                 && class_of(inst.args.first()) == Some(owner);
             fits.then_some((inst, fqn))
         })?;
+        if fqn.ends_with(&format!("__default__{method}")) {
+            if let Some(&i) = self.module.default_fns.get(fqn) {
+                return Some(ImplBody::Local(i));
+            }
+            return self.program.default_body(fqn).map(|(name, s)| ImplBody::Program(name, s));
+        }
         if inst.defined_module == self.module_path {
             return self.module.instance_fns.get(fqn).map(|&i| ImplBody::Local(i));
         }
