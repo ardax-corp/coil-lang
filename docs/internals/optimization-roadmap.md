@@ -49,6 +49,7 @@ interpreter's reference capture runs no pass. A body with a `defer` takes them
 | SROA, `phi_sroa` | `mir/sroa.rs`, `mir/phi_sroa.rs` | always |
 | `thread_bool_phis` | `mir/bool_thread.rs` | `mir_fold` |
 | `copy_until`, `byte_scan`, `bulk_push`, `vec_loops` | `mir/copy_until.rs`, `mir/byte_scan.rs`, `mir/bulk.rs`, `mir/vec_loop.rs` | `mir_loop` |
+| `form_selects` (small value-picking joins as `Select`) | `mir/select_form.rs` | `mir_fold` |
 | `mark_prefetch_scans` | `mir/prefetch.rs` | `mir_loop` |
 | `cfg_simplify`: merge a block into its one predecessor's `jump`, `brif c, X, X` to `jump X`, thread empty forwarders (`from_hir::tidy`) | `mir/cfg_simplify.rs` | `mir_fold` |
 

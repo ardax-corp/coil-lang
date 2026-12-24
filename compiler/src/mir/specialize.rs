@@ -188,6 +188,13 @@ fn passes(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions, p: &mut Passes
     if rewrote > 0 && opts.mir_fold {
         late_cleanup(func, p);
     }
+    // A small join that only picks a number (`if x > n { x = n }`) computes
+    // both arms and picks with a select, which native code emits as a
+    // conditional move. Last, so the loop rewrites above still see the
+    // branches they match.
+    if opts.mir_fold && p.run(func, "form_selects", crate::mir::form_selects) > 0 {
+        check_after(func, "form_selects");
+    }
     // Hints only: forward scans of pointer arrays prefetch ahead.
     if opts.mir_loop {
         p.run(func, "mark_prefetch_scans", crate::mir::mark_prefetch_scans);
