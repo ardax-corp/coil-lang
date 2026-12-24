@@ -4931,17 +4931,28 @@ fn generic_class(int ctx, int n) -> int {
 #[no_alloc]
 fn list_push(int list, int o) {
     let top = load64(wrapping_add(list, 8));
-    let cap = load64(wrapping_add(list, 16));
-    if top == cap {
-        let grown = wrapping_mul(wrapping_add(cap, 32), 2);
-        let buf = realloc(load64(list), wrapping_mul(grown, 8));
-        if buf == 0 {
-            out_of_memory();
-        }
-        store64(list, buf);
-        store64(wrapping_add(list, 16), grown);
+    // The growth is off the common way, which then saves no register.
+    if top == load64(wrapping_add(list, 16)) {
+        list_grow_push(list, o);
+        return;
     }
     store64(wrapping_add(load64(list), wrapping_mul(top, 8)), o);
+    store64(wrapping_add(list, 8), wrapping_add(top, 1));
+}
+
+// `list_push` on a full list.
+#[no_alloc]
+fn list_grow_push(int list, int o) {
+    let top = load64(wrapping_add(list, 8));
+    let cap = load64(wrapping_add(list, 16));
+    let grown = wrapping_mul(wrapping_add(cap, 32), 2);
+    let buf = realloc(load64(list), wrapping_mul(grown, 8));
+    if buf == 0 {
+        out_of_memory();
+    }
+    store64(list, buf);
+    store64(wrapping_add(list, 16), grown);
+    store64(wrapping_add(buf, wrapping_mul(top, 8)), o);
     store64(wrapping_add(list, 8), wrapping_add(top, 1));
 }
 
@@ -5139,7 +5150,19 @@ fn drop_word(int ctx, int w) {
         store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_sub(c, 1));
         return;
     }
+    // A string owns no object: it goes now, not through the work list.
+    if load8(o) == KIND_STRING {
+        free_leaf_string(ctx, o);
+        return;
+    }
     work_push(state(ctx), o);
+}
+
+// String `o`, whose last owner let go, goes.
+#[no_alloc]
+fn free_leaf_string(int ctx, int o) {
+    free_string(o);
+    free_slot(ctx, o);
 }
 
 // The `n` words at `at` lose their owner, by their packed kinds `kinds`
