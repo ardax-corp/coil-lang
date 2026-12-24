@@ -2516,13 +2516,16 @@ struct Job {
     /// Compiled as lowered, without the passes over a body's lowering
     /// ([`compile_job`]): a function of the runtime written in Coil.
     plain: bool,
+    /// The runtime's small bodies to take in place first, and how much it
+    /// may grow ([`inline_bodies`]), on the thread that compiles it.
+    inline: Option<(Arc<HashMap<FuncId, cranelift_codegen::ir::Function>>, usize)>,
 }
 
 impl Job {
     /// The function `ctx` holds, leaving it empty.
     fn take(id: FuncId, owner: usize, part: &'static str, ctx: &mut cranelift_codegen::Context) -> Self {
         let func = std::mem::replace(&mut ctx.func, cranelift_codegen::ir::Function::new());
-        Self { id, func, owner, part, locs: Vec::new(), labels: false, count_spills: false, plain: false }
+        Self { id, func, owner, part, locs: Vec::new(), labels: false, count_spills: false, plain: false, inline: None }
     }
 
     fn with_locs(mut self, locs: Vec<common::DebugLoc>) -> Self {
@@ -2996,6 +2999,12 @@ type Done = Result<image::Func, (usize, String)>;
 fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_codegen::Context, scratch: &mut ParamScratch, job: Job) -> Done {
     ctx.clear();
     ctx.func = job.func;
+    if let Some((bodies, budget)) = &job.inline {
+        if let Err(why) = inline_bodies(ctx, bodies, Some(job.id), *budget) {
+            return Err((job.owner, why));
+        }
+        drop_unused_slots(&mut ctx.func);
+    }
     ctx.set_disasm(job.count_spills);
     let mut plane = cranelift_codegen::control::ControlPlane::default();
     if !job.plain {
@@ -5046,7 +5055,7 @@ struct Ids {
     rt_pending: std::cell::RefCell<Vec<Job>>,
     /// The runtime's small bodies a program's call takes in place
     /// ([`inline_runtime_calls`]), as lowered, by function.
-    rt_inline: std::cell::RefCell<HashMap<FuncId, cranelift_codegen::ir::Function>>,
+    rt_inline: std::cell::RefCell<Arc<HashMap<FuncId, cranelift_codegen::ir::Function>>>,
     /// The runtime helpers a cold call in a loop may take through a
     /// wrapper that clobbers no register ([`quiet_cold_calls`]).
     quietable: HashSet<FuncId>,
@@ -6587,27 +6596,27 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, isa: &dyn c
         if plan.rt_inline
             && let Some(body) = rt_inline_body(module.isa(), &f.mir, &ctx.func)
         {
-            ids.rt_inline.borrow_mut().insert(id, body);
+            Arc::make_mut(&mut ids.rt_inline.borrow_mut()).insert(id, body);
         }
         lowered.push((id, k, std::mem::replace(&mut ctx.func, cranelift_codegen::ir::Function::new())));
     }
-    let (inlined, done) = compile_while(isa, compile_threads(lowered.len()), |submit| -> Result<(), String> {
+    // Each takes the small bodies in place on the thread that compiles it.
+    let inline = plan.rt_inline.then(|| (ids.rt_inline.borrow().clone(), RT_INLINE_GROWTH / 4));
+    let ((), done) = compile_while(isa, compile_threads(lowered.len()), |submit| {
         for (id, k, func) in lowered {
             let mut ctx = cranelift_codegen::Context::for_function(func);
-            if plan.rt_inline {
-                inline_runtime_calls(&mut ctx, ids, Some(id), RT_INLINE_GROWTH / 4).map_err(|why| format!("runtime function `{}`: {why}", plan.rt_funcs[k].name))?;
+            if inline.is_none() {
+                drop_unused_slots(&mut ctx.func);
             }
-            drop_unused_slots(&mut ctx.func);
             let mut job = Job::take(id, k, "", &mut ctx);
             job.plain = true;
+            job.inline = inline.clone();
             match plan.defer_rt {
                 true => ids.rt_pending.borrow_mut().push(job),
                 false => submit(job),
             }
         }
-        Ok(())
     });
-    inlined?;
     for done in done {
         let func = done.map_err(|(k, why)| format!("runtime function `{}`: {why}", plan.rt_funcs[k].name))?;
         module.define_function_bytes(func.id, func.align, &func.bytes, &func.relocs).map_err(|e| format!("cranelift: {e:?}"))?;
@@ -6697,6 +6706,11 @@ fn drop_unused_slots(func: &mut cranelift_codegen::ir::Function) {
 /// runtime's bodies and the program's are compiled into one object
 /// (docs/internals/coil-runtime-aot.md, "Runtime bodies in place").
 fn inline_runtime_calls(ctx: &mut cranelift_codegen::Context, ids: &Ids, own: Option<FuncId>, budget: usize) -> Result<(), String> {
+    inline_bodies(ctx, &ids.rt_inline.borrow(), own, budget)
+}
+
+/// [`inline_runtime_calls`] with the runtime's small bodies `bodies`.
+fn inline_bodies(ctx: &mut cranelift_codegen::Context, bodies: &HashMap<FuncId, cranelift_codegen::ir::Function>, own: Option<FuncId>, budget: usize) -> Result<(), String> {
     use cranelift_codegen::inline::{Inline, InlineCommand};
     use cranelift_codegen::ir::{ExternalName, Function, Inst, Opcode, Value};
     struct Inliner<'a> {
@@ -6726,11 +6740,10 @@ fn inline_runtime_calls(ctx: &mut cranelift_codegen::Context, ids: &Ids, own: Op
             InlineCommand::Inline { callee: std::borrow::Cow::Borrowed(body), visit_callee: true }
         }
     }
-    let bodies = ids.rt_inline.borrow();
     if bodies.is_empty() {
         return Ok(());
     }
-    ctx.inline(Inliner { bodies: &bodies, own, budget }).map_err(|e| format!("cranelift: inlining the runtime: {e:?}"))?;
+    ctx.inline(Inliner { bodies, own, budget }).map_err(|e| format!("cranelift: inlining the runtime: {e:?}"))?;
     Ok(())
 }
 
