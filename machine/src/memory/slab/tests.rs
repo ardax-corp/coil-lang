@@ -510,3 +510,33 @@ fn a_kept_record_segment_is_not_handed_out_as_a_chunk() {
     let stale = words.iter().enumerate().filter(|&(w, &v)| v != 0 && !(first_slot..first_slot + 7).contains(&w)).count();
     assert_eq!(stale, 0, "a fresh nursery chunk holds {stale} stale words");
 }
+
+/// A table's directory root and leaves never come from the record
+/// segments an earlier table kept: with 64-byte records, segments 7 and 8
+/// are as long as a root and a leaf, and their stale records would read
+/// as directory entries.
+#[test]
+fn a_kept_record_segment_is_not_handed_out_as_a_directory_level() {
+    let Some(last) = (0..SEGS).find(|&k| (SEG0 << k) * CHUNK_BYTES == reuse::LEVEL) else {
+        return;
+    };
+    let records: usize = (0..=last).map(|k| SEG0 << k).sum();
+    let base = 0x7200_0000_0000_u64;
+    for _ in 0..2 {
+        let mut table = ChunkTable::new();
+        for n in 0..records {
+            table.push(Chunk::new((base + (n * CHUNK) as u64) as *mut u8, PageMeta::new(56, 8, 0)));
+        }
+        drop(table);
+    }
+    let fresh = 0x7300_0000_0000_u64;
+    let mut table = ChunkTable::new();
+    table.push(Chunk::new(fresh as *mut u8, PageMeta::new(56, 8, 0)));
+    assert_eq!(table.position(fresh), Some(0));
+    for n in 1..4096u64 {
+        let addr = fresh + n * CHUNK as u64;
+        assert_eq!(table.position(addr), None, "a stale entry for {addr:#x}");
+        let far = fresh + (n << 32);
+        assert_eq!(table.position(far), None, "a stale entry for {far:#x}");
+    }
+}
