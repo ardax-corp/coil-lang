@@ -32,7 +32,13 @@ pub fn platform(target: &str) -> Option<Platform> {
 pub fn compile(platform: Platform) -> Vec<native_mir::NativeBody> {
     native_mir::start_native_capture();
     let mut pipeline = compiler::Pipeline::new();
-    pipeline.grant_libc();
+    // Windows reads the out-parameters it hands the system back in place.
+    let grants = compiler::HostGrants {
+        allow_libc: true,
+        allow_memory: vec![String::new()],
+        ..Default::default()
+    };
+    pipeline.set_host_grants(grants);
     // Only raw integer ABI words and the extern binding statics. There is
     // no managed heap in this object, including during process startup.
     pipeline.set_memory(common::MemoryStrategy::NoFree);
@@ -48,7 +54,11 @@ pub fn compile(platform: Platform) -> Vec<native_mir::NativeBody> {
     let source = match platform {
         Platform::Linux => unix(include_str!("src/memory/pages_linux.coil")),
         Platform::Darwin => unix(include_str!("src/memory/pages_darwin.coil")),
-        Platform::Windows => include_str!("src/memory/bytes_windows64.coil").to_owned(),
+        Platform::Windows => format!(
+            "{}\n{}",
+            include_str!("src/memory/bytes_windows64.coil"),
+            include_str!("src/memory/pages_windows64.coil"),
+        ),
     };
     pipeline
         .compile_src(&source)
@@ -67,6 +77,15 @@ pub fn emit(module: &mut ObjectModule, platform: Platform, bodies: &[native_mir:
                 ("system_free", 2, "HeapFree"),
             ] {
                 emit_entry(module, bodies, name, arity, &["GetProcessHeap", op], None);
+            }
+            for (name, arity, imports) in [
+                ("system_map", 1, &["VirtualAlloc"][..]),
+                ("system_unmap", 2, &["VirtualFree"]),
+                ("system_release", 3, &["VirtualFree", "VirtualAlloc", "memset"]),
+                ("system_page_size", 1, &["GetSystemInfo"]),
+                ("system_protect", 5, &["VirtualProtect"]),
+            ] {
+                emit_entry(module, bodies, name, arity, imports, None);
             }
             return;
         }
@@ -135,13 +154,16 @@ fn emit_entry(
                     assert_eq!(sig.params, vec![common::tag::INT; params.len()]);
                     assert_eq!(
                         sig.ret,
-                        if symbol == "free" {
+                        if matches!(symbol, "free" | "GetSystemInfo") {
                             common::tag::VOID
                         } else {
                             common::tag::INT
                         }
                     );
                 }
+                // Out-parameters the host supplies are read back in place.
+                MirInst::HostInvoke { native_id, .. }
+                    if matches!(*native_id, common::MEM_LOAD32_ID | common::NUM_WRAPPING_ADD_ID) => {}
                 MirInst::Phi { .. }
                 | MirInst::Const { .. }
                 | MirInst::Cmp { .. }
@@ -185,6 +207,10 @@ pub fn abi(symbol: &str) -> (&'static [Type], Option<Type>) {
         "HeapAlloc" => (&[I64, I32, I64], Some(I64)),
         "HeapReAlloc" => (&[I64, I32, I64, I64], Some(I64)),
         "HeapFree" => (&[I64, I32, I64], Some(I32)),
+        "VirtualAlloc" => (&[I64, I64, I32, I32], Some(I64)),
+        "VirtualFree" => (&[I64, I64, I32], Some(I32)),
+        "VirtualProtect" => (&[I64, I64, I32, I64], Some(I32)),
+        "GetSystemInfo" => (&[I64], None),
         "getpagesize" => (&[], Some(I32)),
         "malloc" => (&[I64], Some(I64)),
         "realloc" => (&[I64, I64], Some(I64)),

@@ -453,22 +453,151 @@ fn region_refill(int cursor, int rec) -> int {
     return first;
 }
 
-// Reuse only a nonempty list of the exact size and alignment. Rows are
-// [packed class key, released count]. Return a one-based row or zero.
-// The host owns the lists and pops the newest chunk after validation.
+// The open region's chunks of one nursery class, the current one first,
+// linked through CHUNK_LINK from the region cursor's BUMP_USED word (a
+// region cursor uses no nursery list; `region_switch` saves the word with
+// the rest of the cursor). A record pushes and marks the chunk as a
+// region's (CHUNK_REGION); zero pops the newest, unmarked, or returns 0.
 #[no_alloc]
-fn refill_candidate(int rows, int request) -> int {
-    let key = load64(request);
-    let count = load64(wrapping_add(request, 8));
-    let i = 0;
-    while i < count {
-        if load64(rows) == key && load64(wrapping_add(rows, 8)) != 0 {
-            return wrapping_add(i, 1);
+fn region_chunk(int cursor, int rec) -> int {
+    let at = wrapping_add(cursor, LAYOUT_BUMP_USED);
+    if rec != 0 {
+        store64(wrapping_add(rec, LAYOUT_CHUNK_LINK), load64(at));
+        store8(wrapping_add(rec, LAYOUT_CHUNK_REGION), 1);
+        store64(at, rec);
+        return 0;
+    }
+    let head = load64(at);
+    if head != 0 {
+        store64(at, load64(wrapping_add(head, LAYOUT_CHUNK_LINK)));
+        store64(wrapping_add(head, LAYOUT_CHUNK_LINK), 0);
+        store8(wrapping_add(head, LAYOUT_CHUNK_REGION), 0);
+    }
+    return head;
+}
+
+// Released chunks wait for reuse in one list per size class. The class
+// heads are linked through CHUNK_CLASS_LINK, starting at the slab's word
+// `list`, and each class's records, newest first, through CHUNK_LINK. A
+// record's class is the 64-bit word at CHUNK_SLOT_SIZE (size, then
+// alignment). A released chunk is on no nursery list, so its link is free.
+#[no_alloc]
+fn release_push(int list, int rec) -> int {
+    let key = load64(wrapping_add(rec, LAYOUT_CHUNK_SLOT_SIZE));
+    let at = list;
+    let head = load64(at);
+    while head != 0 {
+        if load64(wrapping_add(head, LAYOUT_CHUNK_SLOT_SIZE)) == key {
+            store64(wrapping_add(rec, LAYOUT_CHUNK_LINK), head);
+            store64(
+                wrapping_add(rec, LAYOUT_CHUNK_CLASS_LINK),
+                load64(wrapping_add(head, LAYOUT_CHUNK_CLASS_LINK)),
+            );
+            store64(at, rec);
+            return 0;
         }
-        rows = wrapping_add(rows, 16);
-        i = wrapping_add(i, 1);
+        at = wrapping_add(head, LAYOUT_CHUNK_CLASS_LINK);
+        head = load64(at);
+    }
+    store64(wrapping_add(rec, LAYOUT_CHUNK_LINK), 0);
+    store64(wrapping_add(rec, LAYOUT_CHUNK_CLASS_LINK), 0);
+    store64(at, rec);
+    return 0;
+}
+
+// Take the newest released record of class `key` (size, then alignment
+// above bit 32) off its list, or return zero. The host validates the
+// record and marks it carved again.
+#[no_alloc]
+fn release_take(int list, int key) -> int {
+    let at = list;
+    let head = load64(at);
+    while head != 0 {
+        let up = load64(wrapping_add(head, LAYOUT_CHUNK_CLASS_LINK));
+        if load64(wrapping_add(head, LAYOUT_CHUNK_SLOT_SIZE)) == key {
+            let next = load64(wrapping_add(head, LAYOUT_CHUNK_LINK));
+            if next != 0 {
+                store64(wrapping_add(next, LAYOUT_CHUNK_CLASS_LINK), up);
+                store64(at, next);
+            } else {
+                store64(at, up);
+            }
+            store64(wrapping_add(head, LAYOUT_CHUNK_LINK), 0);
+            return head;
+        }
+        at = wrapping_add(head, LAYOUT_CHUNK_CLASS_LINK);
+        head = up;
     }
     return 0;
+}
+
+// Walk a free list from request[0] (each slot links the next at
+// BUMP_FREE_LINK), at most request[2] slots: write a [slot, chunk index]
+// row for each at request[1] (index -1 when no chunk of `table` holds the
+// slot) and, when request[3] is a tally, add one to its chunk's count.
+// Leave the slot to resume at in request[0] (0 at the list's end) and
+// return the rows written. The last chunk found answers most lookups: a
+// list runs through a few chunks in order. A retired chunk has left the
+// directory, so its slots find none.
+#[no_alloc]
+fn free_rows(int table, int request) -> int {
+    let slot = load64(request);
+    let rows = load64(wrapping_add(request, 8));
+    let cap = load64(wrapping_add(request, 16));
+    let tally = load64(wrapping_add(request, 24));
+    let lo = load64(wrapping_add(table, LAYOUT_TABLE_LO));
+    let hi = load64(wrapping_add(table, LAYOUT_TABLE_HI));
+    let root = load64(wrapping_add(table, LAYOUT_TABLE_ROOT));
+    let have = false;
+    let start = 0;
+    let index = 0;
+    let n = 0;
+    while slot != 0 && n < cap {
+        let i = -1;
+        if have && slot >= start && slot < wrapping_add(start, 65536) {
+            i = index;
+        } else if root != 0 && slot >= lo && slot < hi && (slot >> 32) < 65536 {
+            let leaf = load64(wrapping_add(root, (slot >> 32) << 3));
+            if leaf != 0 {
+                let pair = load64(wrapping_add(leaf, (slot >> 13) & 524280));
+                let tag = pair & 4294967295;
+                let second = (pair >> 32) & 4294967295;
+                while tag != 0 {
+                    let off = wrapping_sub(tag, 1);
+                    let size = 64;
+                    let cell = wrapping_add(table, LAYOUT_TABLE_SEGS);
+                    while off >= size {
+                        off = wrapping_sub(off, size);
+                        size = size << 1;
+                        cell = wrapping_add(cell, 8);
+                    }
+                    let rec = wrapping_add(load64(cell), wrapping_mul(off, LAYOUT_CHUNK_BYTES));
+                    let base = load64(wrapping_add(rec, LAYOUT_CHUNK_PTR));
+                    if slot >= base && slot < wrapping_add(base, 65536) {
+                        i = wrapping_sub(tag, 1);
+                        have = true;
+                        start = base;
+                        index = i;
+                        tag = 0;
+                    } else {
+                        tag = second;
+                        second = 0;
+                    }
+                }
+            }
+        }
+        let row = wrapping_add(rows, n << 4);
+        store64(row, slot);
+        store64(wrapping_add(row, 8), i);
+        if tally != 0 && i >= 0 {
+            let cell = wrapping_add(tally, i << 3);
+            store64(cell, wrapping_add(load64(cell), 1));
+        }
+        n = wrapping_add(n, 1);
+        slot = load64(wrapping_add(slot, LAYOUT_BUMP_FREE_LINK));
+    }
+    store64(request, slot);
+    return n;
 }
 
 // Rows are [chunk index, free slot count], including unallocated tails.
@@ -488,14 +617,13 @@ fn count_free_slots(int rows, int request) -> int {
 
 // Finalize the whole tally once, before the first segment scan. Reset
 // spares have no free slots linked. Inactive records always win, even
-// over a spare marker. Missing flag bytes mean resident and owned.
+// over a spare marker. A record's state byte is zero until a transition.
 #[no_alloc]
 fn prepare_scan(int tally, int request) -> int {
     let chunks = load64(request);
     let cursor = load64(wrapping_add(request, 8));
     let classes = load64(wrapping_add(request, 16));
-    let flags = load64(wrapping_add(request, 24));
-    let count = load64(wrapping_add(request, 32));
+    let table = load64(wrapping_add(request, 24));
     while classes != 0 {
         let rec = load64(wrapping_add(cursor, LAYOUT_BUMP_SPARE));
         while rec != 0 {
@@ -509,12 +637,27 @@ fn prepare_scan(int tally, int request) -> int {
         cursor = wrapping_add(cursor, LAYOUT_BUMP_BYTES);
         classes = wrapping_sub(classes, 1);
     }
+    // Inactive records override spare markers. Walk the table's segments
+    // (segment `k` holds 64 << k records) as `add_chunk` lays them out.
     let i = 0;
-    while i < count && i < chunks {
-        if load8(wrapping_add(flags, i)) & 1 != 0 {
-            store64(wrapping_add(tally, i << 3), -2);
+    let n = 64;
+    let cell = wrapping_add(table, LAYOUT_TABLE_SEGS);
+    if load64(wrapping_add(table, LAYOUT_TABLE_LEN)) < chunks {
+        chunks = load64(wrapping_add(table, LAYOUT_TABLE_LEN));
+    }
+    while i < chunks {
+        let segment = load64(cell);
+        let off = 0;
+        while off < n && i < chunks {
+            let rec = wrapping_add(segment, wrapping_mul(off, LAYOUT_CHUNK_BYTES));
+            if load8(wrapping_add(rec, LAYOUT_CHUNK_STATE)) & 1 != 0 {
+                store64(wrapping_add(tally, i << 3), -2);
+            }
+            off = wrapping_add(off, 1);
+            i = wrapping_add(i, 1);
         }
-        i = wrapping_add(i, 1);
+        n = n << 1;
+        cell = wrapping_add(cell, 8);
     }
     return 0;
 }
@@ -647,6 +790,8 @@ fn heap_id(int ids, int id) -> int {
 
 // A published 64 KiB bucket has two independent atomic entries. The
 // upper bits hold the heap id. An untagged record asks to remove it.
+// The runtime publishes through `chunk_register`, which does the same
+// for each bucket; this entry keeps its place in the strategy ABI.
 #[no_alloc]
 fn publish(int pair, int word) -> int {
     let second = wrapping_add(pair, 8);
@@ -1575,4 +1720,196 @@ fn next_threshold(int bytes, int limits) -> int {
         next = cap;
     }
     return next;
+}
+
+// The published-chunk directory every heap shares. `roots` holds 65536
+// leaf addresses (0 until a chunk in their 4 GiB range publishes); a leaf
+// holds two entries for each 64 KiB bucket: a chunk record's address
+// with its heap id above bit 48. request: [chunk start, word, span],
+// span being the [lo, hi) of every chunk ever published (lo starts at
+// -1). A tagged word publishes the chunk in the one or two buckets it
+// covers, mapping a leaf on first use and widening the span; it returns
+// 0 when a bucket already holds two chunks. An untagged record address
+// removes that record's entries. Leaves are never unmapped: a lookup
+// may hold one while another heap publishes.
+#[no_alloc]
+fn chunk_register(int roots, int request) -> int {
+    let start = load64(request);
+    let word = load64(wrapping_add(request, 8));
+    let span = load64(wrapping_add(request, 16));
+    let end = wrapping_add(start, 65536);
+    let tagged = word >> 48 != 0;
+    let placed = 1;
+    let bucket = (start >> 16) << 16;
+    while bucket < end {
+        let key = bucket >> 16;
+        let hi = key >> 16;
+        if hi < 65536 {
+            let cell = wrapping_add(roots, hi << 3);
+            let leaf = load64(cell);
+            if leaf == 0 && tagged {
+                let fresh = map(1048576);
+                let won = cas64(cell, 0, fresh);
+                if won == 0 {
+                    leaf = fresh;
+                } else {
+                    unmap(fresh, 1048576);
+                    leaf = won;
+                }
+            }
+            if leaf != 0 {
+                let pair = wrapping_add(leaf, (key & 65535) << 4);
+                let second = wrapping_add(pair, 8);
+                if tagged {
+                    if cas64(pair, 0, word) != 0 {
+                        if cas64(second, 0, word) != 0 {
+                            placed = 0;
+                        }
+                    }
+                } else {
+                    let at = pair;
+                    while at <= second {
+                        let old = load64(at);
+                        if (old & 281474976710655) == word {
+                            let _ = cas64(at, old, 0);
+                        }
+                        at = wrapping_add(at, 8);
+                    }
+                }
+            }
+        }
+        bucket = wrapping_add(bucket, 65536);
+    }
+    if tagged {
+        let lo = load64(span);
+        while lo == -1 || lo > start {
+            let seen = cas64(span, lo, start);
+            if seen == lo {
+                lo = start;
+            } else {
+                lo = seen;
+            }
+        }
+        let last = wrapping_add(span, 8);
+        let hi = load64(last);
+        while hi < end {
+            let seen = cas64(last, hi, end);
+            if seen == hi {
+                hi = end;
+            } else {
+                hi = seen;
+            }
+        }
+    }
+    return placed;
+}
+
+// The heap id of the published chunk with a whole object slot at `addr`,
+// or 0. A record may be a gone chunk's that a new table is writing, so
+// its start is checked before its slot shape is trusted. An offset is a
+// multiple of the slot size iff its product with the record's
+// `ceil(2^64 / size)` is at most that value less one, compared unsigned.
+#[no_alloc]
+fn slot_owner(int roots, int addr) -> int {
+    let key = addr >> 16;
+    let hi = key >> 16;
+    if hi < 0 || hi >= 65536 {
+        return 0;
+    }
+    let leaf = load64(wrapping_add(roots, hi << 3));
+    if leaf == 0 {
+        return 0;
+    }
+    let at = wrapping_add(leaf, (key & 65535) << 4);
+    let last = wrapping_add(at, 8);
+    while at <= last {
+        let word = load64(at);
+        if word != 0 {
+            let rec = word & 281474976710655;
+            let base = load64(wrapping_add(rec, LAYOUT_CHUNK_PTR));
+            if addr >= base && addr < wrapping_add(base, 65536) {
+                let off = wrapping_sub(addr, base);
+                let first = load32(wrapping_add(rec, LAYOUT_CHUNK_FIRST));
+                let size = load32(wrapping_add(rec, LAYOUT_CHUNK_SLOT_SIZE));
+                if off >= first && wrapping_add(off, size) <= 65536 {
+                    let magic = load64(wrapping_add(rec, LAYOUT_CHUNK_SLOT_MAGIC));
+                    let product = wrapping_mul(wrapping_sub(off, first), magic);
+                    let limit = wrapping_sub(magic, 1);
+                    if (product ^ limit) < 0 {
+                        if product >= 0 {
+                            return word >> 48;
+                        }
+                    } else if product <= limit {
+                        return word >> 48;
+                    }
+                }
+            }
+        }
+        at = wrapping_add(at, 8);
+    }
+    return 0;
+}
+
+// Absorb: move another slab's chunk list onto ours. `map` gives, by the
+// other table's record index, our record for that chunk (0 when it did
+// not come along). request: [their list's head, the address of our list
+// word, 1 for released lists (class heads linked through
+// CHUNK_CLASS_LINK) or 0 for one plain list]. Each list keeps its order
+// and goes in front of ours of the same class. Returns the records moved.
+#[no_alloc]
+fn adopt_list(int map, int request) -> int {
+    let from = load64(request);
+    let into = load64(wrapping_add(request, 8));
+    let classes = load64(wrapping_add(request, 16));
+    let moved = 0;
+    while from != 0 {
+        let up = 0;
+        if classes != 0 {
+            up = load64(wrapping_add(from, LAYOUT_CHUNK_CLASS_LINK));
+        }
+        let first = 0;
+        let last = 0;
+        let c = from;
+        while c != 0 {
+            let index = load64(wrapping_add(c, LAYOUT_CHUNK_INDEX));
+            let mine = load64(wrapping_add(map, index << 3));
+            if mine != 0 {
+                if last == 0 {
+                    first = mine;
+                } else {
+                    store64(wrapping_add(last, LAYOUT_CHUNK_LINK), mine);
+                }
+                last = mine;
+                moved = wrapping_add(moved, 1);
+            }
+            c = load64(wrapping_add(c, LAYOUT_CHUNK_LINK));
+        }
+        if first != 0 {
+            if classes == 0 {
+                store64(wrapping_add(last, LAYOUT_CHUNK_LINK), load64(into));
+                store64(into, first);
+            } else {
+                let key = load64(wrapping_add(first, LAYOUT_CHUNK_SLOT_SIZE));
+                let at = into;
+                let head = load64(at);
+                while head != 0 && load64(wrapping_add(head, LAYOUT_CHUNK_SLOT_SIZE)) != key {
+                    at = wrapping_add(head, LAYOUT_CHUNK_CLASS_LINK);
+                    head = load64(at);
+                }
+                if head != 0 {
+                    store64(wrapping_add(last, LAYOUT_CHUNK_LINK), head);
+                    store64(
+                        wrapping_add(first, LAYOUT_CHUNK_CLASS_LINK),
+                        load64(wrapping_add(head, LAYOUT_CHUNK_CLASS_LINK)),
+                    );
+                } else {
+                    store64(wrapping_add(last, LAYOUT_CHUNK_LINK), 0);
+                    store64(wrapping_add(first, LAYOUT_CHUNK_CLASS_LINK), 0);
+                }
+                store64(at, first);
+            }
+        }
+        from = up;
+    }
+    return moved;
 }

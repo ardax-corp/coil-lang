@@ -854,7 +854,10 @@ macro_rules! strategy_table {
     ($($name:ident),*) => {
         /// Runtime entries compiled from Coil. An absent entry uses the
         /// corresponding fallback for engines without native code.
+        /// `publish` keeps its place in the append-only entry order; the
+        /// shared directory is the runtime's own (`chunk_register`).
         #[derive(Clone, Copy, Debug, Default)]
+        #[allow(dead_code)]
         pub struct StrategyTable {
             pub(crate) alloc: Option<SlabFn>,
             pub(crate) refill: Option<SlabFn>,

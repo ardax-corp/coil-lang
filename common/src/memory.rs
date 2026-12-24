@@ -425,7 +425,18 @@ pub mod layout {
     /// of its objects may hold an object of the heap's, is not an enum
     /// built in place, or is a weak reference's target.
     pub const COUNTS_REGION_DIRTY: i64 = 142;
-    pub const ENTRIES: i64 = 143;
+    /// Byte offsets in a chunk's record of the next class head of its
+    /// slab's released lists, and of its state byte (bit 0 inactive, bit 1
+    /// retired), which `mem::slab::release_push` / `prepare_scan` read.
+    pub const CHUNK_CLASS_LINK: i64 = 143;
+    pub const CHUNK_STATE: i64 = 144;
+    /// Byte offset in a chunk's record of its flag "holds an open region's
+    /// objects" (`mem::slab::region_chunk`).
+    pub const CHUNK_REGION: i64 = 145;
+    /// Byte offset in a chunk's record of its slot size's reciprocal
+    /// `ceil(2^64 / slot_size)` (`mem::slab::slot_owner`).
+    pub const CHUNK_SLOT_MAGIC: i64 = 146;
+    pub const ENTRIES: i64 = 147;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -572,6 +583,10 @@ pub mod layout {
         "MUTEX_CELLS",
         "COUNTS_REGION_BUMPS",
         "COUNTS_REGION_DIRTY",
+        "CHUNK_CLASS_LINK",
+        "CHUNK_STATE",
+        "CHUNK_REGION",
+        "CHUNK_SLOT_MAGIC",
     ];
 }
 
@@ -970,14 +985,20 @@ pub fn is_runtime_body(name: &str) -> bool {
 /// (`machine/build.rs`): trusted host-side policy no strategy overrides
 /// and no program or archive carries, so they cost a program nothing and
 /// are not part of the archive format.
-pub const BOOTSTRAP_HOOKS: [&str; 11] = [
+pub const BOOTSTRAP_HOOKS: [&str; 17] = [
     "mem::slab::root_set",
     "mem::slab::next_threshold",
     "mem::slab::count_free_slots",
     "mem::slab::prepare_scan",
     "mem::slab::filter_free_slots",
     "mem::slab::prune_nursery_chunks",
-    "mem::slab::refill_candidate",
+    "mem::slab::release_push",
+    "mem::slab::release_take",
+    "mem::slab::region_chunk",
+    "mem::slab::free_rows",
+    "mem::slab::chunk_register",
+    "mem::slab::slot_owner",
+    "mem::slab::adopt_list",
     "mem::slab::adoptable",
     "mem::slab::adoption_counts",
     "mem::slab::stock_limits",

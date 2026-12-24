@@ -93,8 +93,20 @@ unsafe extern "C" {
     pub(crate) fn stock_limits(ctx: *const u64, caps: u64, unused: u64) -> u64;
     #[link_name = "coil_bootstrap_stock_budget"]
     pub(crate) fn stock_budget(ctx: *const u64, snapshot: u64, requested: u64) -> u64;
-    #[link_name = "coil_bootstrap_refill_candidate"]
-    pub(crate) fn refill_candidate(ctx: *const u64, rows: u64, request: u64) -> u64;
+    #[link_name = "coil_bootstrap_release_push"]
+    pub(crate) fn release_push(ctx: *const u64, list: u64, rec: u64) -> u64;
+    #[link_name = "coil_bootstrap_release_take"]
+    pub(crate) fn release_take(ctx: *const u64, list: u64, key: u64) -> u64;
+    #[link_name = "coil_bootstrap_region_chunk"]
+    pub(crate) fn region_chunk(ctx: *const u64, cursor: u64, rec: u64) -> u64;
+    #[link_name = "coil_bootstrap_chunk_register"]
+    pub(crate) fn chunk_register(ctx: *const u64, roots: u64, request: u64) -> u64;
+    #[link_name = "coil_bootstrap_slot_owner"]
+    pub(crate) fn slot_owner(ctx: *const u64, roots: u64, addr: u64) -> u64;
+    #[link_name = "coil_bootstrap_adopt_list"]
+    pub(crate) fn adopt_list(ctx: *const u64, map: u64, request: u64) -> u64;
+    #[link_name = "coil_bootstrap_free_rows"]
+    pub(crate) fn free_rows(ctx: *const u64, table: u64, request: u64) -> u64;
     #[link_name = "coil_bootstrap_prepare_scan"]
     pub(crate) fn prepare_scan(ctx: *const u64, tally: u64, request: u64) -> u64;
     #[link_name = "coil_bootstrap_count_free_slots"]

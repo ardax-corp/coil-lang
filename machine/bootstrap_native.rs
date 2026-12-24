@@ -72,7 +72,7 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
         b.def_var(regs[param.index()], arg);
     }
     let zero = b.ins().iconst(I64, 0);
-    let atomic = matches!(name, "chunk_of" | "publish" | "unlink_chunk");
+    let atomic = matches!(name, "chunk_of" | "publish" | "unlink_chunk" | "chunk_register" | "slot_owner");
     b.ins().jump(blocks[f.entry.index()], &[]);
     for (i, bb) in f.blocks.iter().enumerate() {
         for inst in &bb.insts {
