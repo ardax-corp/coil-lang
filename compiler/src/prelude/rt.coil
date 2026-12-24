@@ -3741,7 +3741,17 @@ comptime if target::os() == "wasi" {
         #[symbol("coil_wasi_fd_readdir")]
         fn wasi_fd_readdir(int fd, int buf, int room, int cookie, int out) -> int;
         #[symbol("coil_wasi_path_open")]
-        fn wasi_path_open(int fd, int follow, int path, int n, int oflags, int base, int inheriting, int fdflags, int out) -> int;
+        fn wasi_path_open(
+            int fd,
+            int follow,
+            int path,
+            int n,
+            int oflags,
+            int base,
+            int inheriting,
+            int fdflags,
+            int out,
+        ) -> int;
     }
 
     // The state: the C heap's end, `errno`, the free lists of the C
@@ -4136,7 +4146,10 @@ comptime if target::os() == "wasi" {
         }
         let i = 0;
         while i < n {
-            store64(wrapping_add(list, wrapping_mul(i, 8)), load32(wrapping_add(at, wrapping_mul(i, 4))));
+            store64(
+                wrapping_add(list, wrapping_mul(i, 8)),
+                load32(wrapping_add(at, wrapping_mul(i, 4))),
+            );
             i = wrapping_add(i, 1);
         }
         let _ = wasi_free(at);
@@ -4183,7 +4196,10 @@ comptime if target::os() == "wasi" {
         let _ = coil_wasm_fill(sub, 0, 96);
         store8(wrapping_add(sub, 8), 0);
         store32(wrapping_add(sub, 16), 1);
-        store64(wrapping_add(sub, 24), wrapping_add(wrapping_mul(load64(ts), 1000000000), load64(wrapping_add(ts, 8))));
+        store64(
+            wrapping_add(sub, 24),
+            wrapping_add(wrapping_mul(load64(ts), 1000000000), load64(wrapping_add(ts, 8))),
+        );
         let ev = wrapping_add(sub, 48);
         let e = wasi_poll_oneoff(sub, ev, 1, wrapping_add(sub, 88));
         if e != 0 {
@@ -4793,7 +4809,9 @@ comptime if target::os() == "wasi" {
         if b < 0 {
             return -1;
         }
-        return wasi_done(wasi_path_rename(a, wasi_rel(0), wasi_rel_len(0), b, wasi_rel(1), wasi_rel_len(1)));
+        return wasi_done(
+            wasi_path_rename(a, wasi_rel(0), wasi_rel_len(0), b, wasi_rel(1), wasi_rel_len(1)),
+        );
     }
 
     #[no_alloc]
@@ -4802,7 +4820,9 @@ comptime if target::os() == "wasi" {
         if fd < 0 {
             return -1;
         }
-        return wasi_done(wasi_path_symlink(target, wasi_strlen(target), fd, wasi_rel(0), wasi_rel_len(0)));
+        return wasi_done(
+            wasi_path_symlink(target, wasi_strlen(target), fd, wasi_rel(0), wasi_rel_len(0)),
+        );
     }
 
     #[no_alloc]
@@ -4947,7 +4967,13 @@ comptime if target::os() == "wasi" {
                     return 0;
                 }
                 let out = ws(WS_SCRATCH);
-                let e = wasi_fd_readdir(load64(d), buf, WD_ROOM, load64(wrapping_add(d, WD_COOKIE)), out);
+                let e = wasi_fd_readdir(
+                    load64(d),
+                    buf,
+                    WD_ROOM,
+                    load64(wrapping_add(d, WD_COOKIE)),
+                    out,
+                );
                 if e != 0 {
                     let _ = wasi_errno(e);
                     return 0;
@@ -4974,7 +5000,10 @@ comptime if target::os() == "wasi" {
                 }
                 store64(entry, load64(wrapping_add(at, 8)));
                 store64(wrapping_add(entry, 8), load64(at));
-                wasi_store16(wrapping_add(entry, 16), wrapping_add(DIRENT_NAME, wrapping_add(n, 1)));
+                wasi_store16(
+                    wrapping_add(entry, 16),
+                    wrapping_add(DIRENT_NAME, wrapping_add(n, 1)),
+                );
                 store8(wrapping_add(entry, 18), 0);
                 let _ = coil_wasm_copy(wrapping_add(entry, DIRENT_NAME), wrapping_add(at, 24), n);
                 store8(wrapping_add(entry, wrapping_add(DIRENT_NAME, n)), 0);

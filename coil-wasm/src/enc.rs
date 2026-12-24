@@ -69,6 +69,7 @@ impl Code {
         self.op(0x04).op(EMPTY)
     }
     /// `if` whose arms leave one value of type `t`.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub fn if_with(&mut self, t: u8) -> &mut Self {
         self.op(0x04).op(t)
     }
