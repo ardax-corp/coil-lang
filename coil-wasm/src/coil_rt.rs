@@ -290,13 +290,13 @@ pub fn build(input: &Input) -> Result<Output, String> {
         let name = names_of.get(&usize::from(id)).copied().unwrap_or("?");
         let body = common::RUNTIME_HOST_FAMILIES.iter().find(|(_, _, names)| names.contains(&name)).map(|(_, body, _)| *body);
         match body.and_then(|b| runtime.get(b).copied()) {
-            // A generator's close is the task family's, and needs no task.
-            Some(i) if name == "coro_close" || !matches!(body, Some("coil_rt::host_task" | "coil_rt::host_thread" | "coil_rt::host_signal")) => {
+            // Tasks park their frames (`wasm_task_run`).
+            Some(i) if !matches!(body, Some("coil_rt::host_thread" | "coil_rt::host_signal")) => {
                 families.entry(i).or_default().push(id);
                 roots.push(i);
             }
             Some(_) => {
-                gaps.insert(format!("host native `{name}` (tasks, threads and signals are not on the Coil runtime for wasm yet)"));
+                gaps.insert(format!("host native `{name}` (threads and signals are not on the Coil runtime for wasm yet)"));
             }
             None => {
                 gaps.insert(format!("host native `{name}`"));
