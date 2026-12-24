@@ -1,0 +1,56 @@
+// `.len()` of a literal array, tuple or record is its item count, known
+// while compiling, but the items still run, in order: a call in the literal
+// is made and a panic in it fires (#3589).
+use tests::assert;
+use task::{scope, Scope, TaskError};
+
+static let side_runs: int = 0;
+
+fn side(int x) -> int {
+    side_runs += 1;
+    return x;
+}
+
+fn boom() -> int {
+    panic "item ran";
+}
+
+fn message(Result<int, TaskError> r) -> string {
+    return match r {
+        Result::Ok(_) => "ok",
+        Result::Err(TaskError::Panicked(m)) => m,
+        Result::Err(_) => "other",
+    };
+}
+
+// Run `body` as a child task: its panic message, or "ok".
+fn outcome(unit -> int body) -> string {
+    return message(scope(fn (Scope s) use (body) {
+        let _ = s.spawn(body);
+        0
+    }));
+}
+
+test("a call in a literal array runs when only its length is read") {
+    side_runs = 0;
+    assert!([side(1), 2, side(3)].len() == 3);
+    assert!(side_runs == 2);
+}
+
+test("a call in a literal tuple runs when only its length is read") {
+    side_runs = 0;
+    assert!((side(1), 2).len() == 2);
+    assert!(side_runs == 1);
+}
+
+test("a panic in a literal array's item fires") {
+    assert!(outcome(fn () => [boom(), 1].len()) == "item ran");
+}
+
+test("a local array's length reads no item") {
+    side_runs = 0;
+    let a = [side(1), 2];
+    assert!(side_runs == 1);
+    assert!(a.len() == 2);
+    assert!(side_runs == 1);
+}
