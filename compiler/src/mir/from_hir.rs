@@ -10133,16 +10133,31 @@ impl Lower<'_> {
     /// checker proved the match exhaustive.
     fn match_nested(&mut self, scrutinee: HirId, arms: &[HirArm], tail: bool) -> Result<Val, Refusal> {
         let ty = self.expr_ty(scrutinee).ok_or("match scrutinee")?.clone();
-        if self.cx.boxed_view(&ty, None).is_none() {
-            return Err("nested match type".into());
-        }
-        let Some(obj) = self.boxed_word(scrutinee)? else {
-            return Ok(Val::Never);
+        // A pointer-niche scrutinee is its word: each arm tests it by its
+        // layout (`nested_test`), with no box or tag to group on.
+        let niche = self.cx.niche(&ty);
+        let obj = if let Some(niche) = niche {
+            let Some(w) = self.word(scrutinee)? else {
+                return Ok(Val::Never);
+            };
+            if self.b.value_ty(w) != niche {
+                return Err("nested match scrutinee".into());
+            }
+            w
+        } else {
+            if self.cx.boxed_view(&ty, None).is_none() {
+                return Err("nested match type".into());
+            }
+            let Some(obj) = self.boxed_word(scrutinee)? else {
+                return Ok(Val::Never);
+            };
+            if self.b.value_ty(obj) != MirTy::HeapRef {
+                return Err("nested match scrutinee".into());
+            }
+            obj
         };
-        if self.b.value_ty(obj) != MirTy::HeapRef {
-            return Err("nested match scrutinee".into());
-        }
-        if let Some(tree) = crate::hir::match_tree::outer_groups(arms)
+        if niche.is_none()
+            && let Some(tree) = crate::hir::match_tree::outer_groups(arms)
             && tree.groups.iter().all(|g| self.cx.scalar_variant(g.enum_name, g.variant).is_none())
         {
             return self.match_grouped(&tree, obj, &ty, tail);
