@@ -259,22 +259,12 @@ unsafe extern "C" fn pages(id: u64, a: u64, b: u64, entry: u64) -> u64 {
     }
 }
 
-/// [`services`] of a table's append, whose segments are kept and reused
-/// ([`records`]).
+/// [`services`] of a table's append. Its record segments come back from
+/// [`records`] before the call ([`ChunkTable::push`]), never through the
+/// page provider: a segment can be exactly as long as a chunk or a
+/// directory level, and its stale records would read as slots or entries.
 fn table_services(stock: Option<SlabFn>) -> [u64; 2] {
-    let [_, stock] = services(stock);
-    [table_pages as *const () as u64, stock]
-}
-
-unsafe extern "C" fn table_pages(id: u64, a: u64, b: u64, entry: u64) -> u64 {
-    if id == u64::from(common::MEM_OS_MAP_ID)
-        && let Some(k) = (0..SEGS).find(|&k| ((SEG0 as u64) << k) * CHUNK_BYTES as u64 == a)
-        && let Some(seg) = records::take(k)
-    {
-        return seg as u64;
-    }
-    // SAFETY: the same request.
-    unsafe { pages(id, a, b, entry) }
+    services(stock)
 }
 
 impl ChunkTable {
@@ -318,6 +308,13 @@ impl ChunkTable {
         let i = self.len.load(Ordering::Relaxed) as usize;
         let (k, _) = Self::seg_of(i);
         assert!(k < SEGS, "gc slab chunk table full");
+        if self.segs[k].load(Ordering::Relaxed).is_null()
+            && let Some(seg) = records::take(k)
+        {
+            // A kept segment needs no clearing: a record is written before
+            // the table counts it.
+            self.segs[k].0.store(seg as u64, Ordering::Release);
+        }
         let add = self.code.as_ref().and_then(|code| code.strategy().add_chunk).unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::add_chunk));
         let mut request = Append { record: c, leaves: [0; 2] };
         // SAFETY: this is the table's only writer. The compiled hook
