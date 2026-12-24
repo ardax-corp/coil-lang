@@ -749,6 +749,7 @@ fn insert_rc_in(func: &mut MirFunc, pad: bool, facts: &Facts, own: Option<Label>
         n += release_object_homes(p, &object_homes);
     }
     n -= cancel_pairs(func, &homes);
+    n -= drop_immortal_counts(func);
     n += unwind_homes(func, &homes);
     // Require both exits for every acquisition. The pad must release
     // its home and the normal continuation must release the SSA owner.
@@ -886,34 +887,64 @@ pub(super) fn new_pad(func: &MirFunc) -> Option<MirFunc> {
     b.finish().ok()
 }
 
-/// The words of `func` no count keeps: unit variants (an enum allocation
-/// with no payload, which every engine hands out as the tag's shared
-/// immortal object), program strings, constants, and the word casts and
-/// barriers that name them.
-fn immortal_words(func: &MirFunc) -> HashSet<ValueId> {
-    let mut out = HashSet::new();
+/// The words `func` makes as unit variants (an enum allocation with no
+/// payload, which every engine hands out as the tag's shared immortal
+/// object) and the barriers that name them.
+fn unit_variants(func: &MirFunc) -> HashSet<ValueId> {
+    let mut units = HashSet::new();
     for inst in func.blocks.iter().flat_map(|b| &b.insts) {
         match inst {
-            // A unit variant is a shared immortal (`Heap::immortal_unit_enum`,
-            // `coil_rt::unit_enum`).
             MirInst::Alloc { dest, kind: super::inst::MirAllocKind::Enum { .. }, elems, .. } if elems.is_empty() => {
-                out.insert(*dest);
+                units.insert(*dest);
             }
-            // A program string is interned immortal (`Heap::intern_program_string`).
-            // A constant is never an object's address: a `None` niche word, a tag.
-            MirInst::String { dest, .. } | MirInst::Const { dest, .. } => {
-                out.insert(*dest);
-            }
-            MirInst::Cast { dest, kind: MirCastKind::Word, src, .. } if out.contains(src) => {
-                out.insert(*dest);
-            }
-            MirInst::GcBarrier { dest, object, .. } if out.contains(object) => {
-                out.insert(*dest);
+            MirInst::GcBarrier { dest, object, .. } if units.contains(object) => {
+                units.insert(*dest);
             }
             _ => {}
         }
     }
-    out
+    units
+}
+
+/// Drop the count ops on words that name no counted object: a program
+/// string (interned immortal, `Heap::intern_program_string`), a constant
+/// (a `None` niche word, a tag: never an object's address), and the word
+/// casts and barriers of those. The runtime does nothing for them; the
+/// ownership the pass worked out (a static store releasing the old value,
+/// a φ owning its words) stays as it was. Returns how many it dropped.
+fn drop_immortal_counts(func: &mut MirFunc) -> usize {
+    let mut immortal = HashSet::new();
+    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+        match inst {
+            MirInst::String { dest, .. } | MirInst::Const { dest, .. } => {
+                immortal.insert(*dest);
+            }
+            MirInst::Cast { dest, kind: MirCastKind::Word, src, .. } | MirInst::GcBarrier { dest, object: src, .. } if immortal.contains(src) => {
+                immortal.insert(*dest);
+            }
+            _ => {}
+        }
+    }
+    if immortal.is_empty() {
+        return 0;
+    }
+    let mut used = HashSet::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            used.extend(inst.operands());
+        }
+        used.extend(b.term.iter().flat_map(Terminator::uses));
+    }
+    let mut n = 0;
+    for b in &mut func.blocks {
+        let before = b.insts.len();
+        b.insts.retain(|i| match i {
+            MirInst::RcInc { dest, src, .. } | MirInst::RcDec { dest, src, .. } => !immortal.contains(src) || used.contains(dest),
+            _ => true,
+        });
+        n += before - b.insts.len();
+    }
+    n
 }
 
 /// Cancel an `RcInc` of a word with a later `RcDec` of the same word in its
@@ -1217,10 +1248,10 @@ impl Pass {
         }
         // A word of a ground number type holds no object.
         counted.retain(|v| !func.scalar_words.contains(v));
-        // A unit variant, a program string or a constant word: no count to
-        // keep, nothing to root.
-        let immortal = immortal_words(func);
-        counted.retain(|v| !immortal.contains(v));
+        // A unit variant is a shared immortal (`Heap::immortal_unit_enum`,
+        // `coil_rt::unit_enum`): no count to keep, nothing to root.
+        let units = unit_variants(func);
+        counted.retain(|v| !units.contains(v));
         // A φ that merges a counted word may hold its object.
         let mut changed = true;
         while changed {
