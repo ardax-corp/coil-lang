@@ -149,8 +149,10 @@ pub(crate) fn aot_inputs(pipeline: &Pipeline, bodies: &[compiler::native_mir::Na
         // `-O size` keeps every call; `-O 0` and `-O 1` keep code as written.
         inline_runtime: matches!(pipeline.opt_level(), compiler::OptLevel::Standard | compiler::OptLevel::Aggressive),
         report_debug: (link.runtime == RuntimeKind::Coil).then(|| {
-            // The native start is a function of its own, no program's.
-            let mut debug = debug.clone();
+            // What `-g` keeps (`-g0` nothing: a panic names no place and
+            // no function, as on the Rust runtime). The native start is a
+            // function of its own, no program's.
+            let mut debug = debug.clone().with_level(pipeline.debug_level());
             if let Some(&id) = pcs.get(coil_native::START_NAME) {
                 debug.fn_symbols.push(common::FnDebugSym { name: coil_native::START_NAME.to_string(), body_id: id });
             }
