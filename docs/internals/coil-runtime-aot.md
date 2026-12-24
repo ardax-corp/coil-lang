@@ -220,7 +220,18 @@ and the Coil runtime refuses the program (the cases below), `coil` prints
 runtime (`jit::fall_back`, an `exec` of the same command line with
 `COIL_JIT_FALLBACK` set). Nothing of the program ran before, and the second
 run shows no diagnostics (the first did) and neither reads nor fills the
-build cache. With `--runtime coil` a refusal is an error.
+build cache. With `--runtime coil` a refusal is an error. `COIL_JIT_RUNTIME=rust` in
+the environment makes the Rust runtime the default, with no warning: the
+tests of the Rust runtime and its JIT set it (`tests/native_jit_cli.rs`,
+`code_cache_cli.rs`, `root_snapshot_cli.rs`); it also silences the warning
+`--runtime rust` gives, there and on `coil package`.
+
+A panic in a `drop` that a release or the collector runs, or in a `defer` a
+generator's close runs, ends the program at once on both runtimes: it is
+reported, the status is 1, and no `defer` of the program runs (`run_owed` in
+`rt.coil`; under an embedding host the panic stays for the caller). `-g` is
+honoured by the panic report as on the Rust runtime: under `-g0` it names
+no location and no function.
 The program, its native start and the runtime's bodies make the module
 `coil package` makes (`coil_native::define_linked`, generic over the module),
 here a `JITModule` (`coil_native::jit_coil`), and its `main` runs on the
