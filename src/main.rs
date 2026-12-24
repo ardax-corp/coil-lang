@@ -1037,6 +1037,10 @@ fn main() {
                     #[cfg(not(target_family = "wasm"))]
                     CODE_CACHE.store(cli.build_cache, std::sync::atomic::Ordering::Relaxed);
                     set_program_args(&archive, &cli.program_args);
+                    #[cfg(not(target_family = "wasm"))]
+                    if let Some(k) = cli.test_case {
+                        let _ = package_app::jit::TEST_CASE.set(k);
+                    }
                     cmd_run(&mut pipeline, &archive, (cli.runtime == Some(package_app::RuntimeKind::Coil)).then(|| std::iter::once(archive.clone()).chain(cli.program_args.iter().cloned()).collect()));
                 }
                 Command::Package {

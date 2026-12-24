@@ -584,6 +584,14 @@ fn define_linked<M: Module>(
     }
     let entry_of = |name: &str| bodies.iter().position(|b| b.name == name).and_then(|i| ids.entry.get(&i).copied());
     let start = entry_of(START_NAME);
+    // A test run's starts, one per case ([`case_starts`]), in order.
+    let mut case_starts: Vec<(usize, FuncId)> = bodies
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| Some((b.name.strip_prefix(CASE_START_PREFIX)?.parse().ok()?, *ids.entry.get(&i)?)))
+        .collect();
+    case_starts.sort_unstable();
+    let case_starts = case_starts.into_iter().map(|(_, f)| f).collect();
     let report = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[0]).copied();
     let init = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[1]).copied();
     let finish = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[2]).copied();
@@ -639,7 +647,7 @@ fn define_linked<M: Module>(
     if plan.embed {
         define_embed_api(module, &ids)?;
     }
-    define_entry_points(module, entry, body_ids, start, CoilMain { classes: &entry.class_kinds, ffi, statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), embed: plan.embed.then(|| ids.rt_ids.borrow().get(common::RUNTIME_EMBED_NEW).copied()).flatten(), init, task_main, shutdown, cycles, born, threads, texts, messages, blocking, strings, constants, entries: (table_id, count) })?;
+    define_entry_points(module, entry, body_ids, start, CoilMain { classes: &entry.class_kinds, ffi, statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), embed: plan.embed.then(|| ids.rt_ids.borrow().get(common::RUNTIME_EMBED_NEW).copied()).flatten(), init, task_main, shutdown, cycles, born, threads, texts, messages, blocking, strings, constants, entries: (table_id, count), case_starts })?;
     Ok(Ok((ids, compiled)))
 }
 
@@ -863,6 +871,10 @@ struct CoilMain<'a> {
     constants: Option<(cranelift_module::DataId, usize)>,
     /// What its calls of C functions read.
     ffi: CoilFfi,
+    /// In a test run, each case's start ([`case_starts`]): `main` then
+    /// calls the start the word `coil_test_start` holds, which a run sets to
+    /// one of `coil_test_starts` (`main`'s own start until then).
+    case_starts: Vec<FuncId>,
 }
 
 /// The tables the runtime written in Coil's calls of C functions read, each
@@ -1207,6 +1219,29 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     let structs = coil.ffi.structs.map(|d| module.declare_data_in_func(d, &mut ctx.func));
     let [linked, thunks] = [coil.ffi.linked, coil.ffi.thunks].map(|t| t.map(|(d, n)| (module.declare_data_in_func(d, &mut ctx.func), n)));
     let entries = (module.declare_data_in_func(coil.entries.0, &mut ctx.func), coil.entries.1);
+    let chosen = match coil.case_starts.is_empty() || coil.embed.is_some() {
+        true => None,
+        false => {
+            let mut table = cranelift_module::DataDescription::new();
+            table.define_zeroinit(8 * coil.case_starts.len());
+            table.set_align(8);
+            for (k, &f) in coil.case_starts.iter().enumerate() {
+                let f = module.declare_func_in_data(f, &mut table);
+                table.write_function_addr(8 * k as u32, f);
+            }
+            let id = module.declare_data(CASE_STARTS, Linkage::Export, false, false).map_err(e)?;
+            module.define_data(id, &table).map_err(e)?;
+            let mut word = cranelift_module::DataDescription::new();
+            word.define_zeroinit(8);
+            word.set_align(8);
+            let f = module.declare_func_in_data(start, &mut word);
+            word.write_function_addr(0, f);
+            let id = module.declare_data(CASE_START, Linkage::Export, true, false).map_err(e)?;
+            module.define_data(id, &word).map_err(e)?;
+            let sig = ctx.func.import_signature(module.declarations().get_function_decl(start).signature.clone());
+            Some((module.declare_data_in_func(id, &mut ctx.func), sig))
+        }
+    };
     let blocks = [(rt_data, std::mem::offset_of!(NativeCtx, rt)), (heap_data, std::mem::offset_of!(NativeCtx, heap)), (counts_data, std::mem::offset_of!(NativeCtx, alloc_counts)), (bumps_data, std::mem::offset_of!(NativeCtx, alloc_bumps))]
         .map(|(d, at)| (module.declare_data_in_func(d, &mut ctx.func), at));
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
@@ -1306,12 +1341,20 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     let (own, deep, ran) = (b.create_block(), b.create_block(), b.create_block());
     let rt = b.ins().load(types::I64, t, cx, std::mem::offset_of!(NativeCtx, rt) as i32);
     let base = b.ins().load(types::I64, t, rt, COIL_RT_MAIN_STACK);
+    // The start this run calls: a test run's case, or the program's own.
+    let chosen = chosen.map(|(word, sig)| {
+        let at = b.ins().symbol_value(types::I64, word);
+        (b.ins().load(types::I64, t, at, 0), sig)
+    });
     match fiber_start {
         Some(_) => b.ins().brif(base, deep, &[], own, &[]),
         None => b.ins().jump(own, &[]),
     };
     b.switch_to_block(own);
-    b.ins().call(callee, &[cx, none]);
+    match chosen {
+        Some((code, sig)) => b.ins().call_indirect(sig, code, &[cx, none]),
+        None => b.ins().call(callee, &[cx, none]),
+    };
     b.ins().jump(ran, &[]);
     b.switch_to_block(deep);
     if let Some(start) = fiber_start {
@@ -1320,7 +1363,10 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
         let record = b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 32, 4));
         let record = b.ins().stack_addr(types::I64, record, 0);
         let top = b.ins().iadd_imm_s(base, COIL_RT_DEEP_STACK);
-        let code = b.ins().func_addr(types::I64, callee);
+        let code = match chosen {
+            Some((code, _)) => code,
+            None => b.ins().func_addr(types::I64, callee),
+        };
         b.ins().call(start, &[record, top, code, cx, none]);
     }
     b.ins().jump(ran, &[]);
@@ -1594,6 +1640,32 @@ fn define_exports<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &
 
 /// The name of an AOT executable's native start ([`start_body`]).
 pub const START_NAME: &str = common::NATIVE_START_NAME;
+
+/// The name of test case `n`'s start, with `n` after it ([`case_starts`]).
+pub const CASE_START_PREFIX: &str = "__coil_case_start_";
+/// The exported table of a test run's starts, one word per case.
+pub const CASE_STARTS: &str = "coil_test_starts";
+/// The exported word with the start `main` calls in a test run.
+pub const CASE_START: &str = "coil_test_start";
+
+/// In a program compiled with a body per test case
+/// ([`compiler::TEST_CASE_WRAPPER`]): a start per case, as
+/// [`start_body`] makes the program's, that runs the case's body in place
+/// of `main`. `coil test --runtime coil` runs each case as a program of
+/// its own this way, from one module.
+pub fn case_starts(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, startup: &[common::StartupOp]) -> Result<Vec<NativeBody>, String> {
+    let mut cases: Vec<(usize, u32)> = body_ids.iter().filter_map(|(name, &pc)| Some((name.strip_prefix(compiler::TEST_CASE_WRAPPER)?.parse().ok()?, pc))).collect();
+    cases.sort_unstable();
+    cases
+        .into_iter()
+        .map(|(k, pc)| {
+            let mut start = start_body(bodies, body_ids, startup, Some(pc))?;
+            start.name = format!("{CASE_START_PREFIX}{k}");
+            start.mir.name = start.name.clone();
+            Ok(start)
+        })
+        .collect()
+}
 
 /// An AOT executable's start as a body (`__start`): the program's startup
 /// in order (each `Init`'s word stored in its static, each `Call` made,

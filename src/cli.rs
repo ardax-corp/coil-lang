@@ -124,6 +124,8 @@ pub(crate) struct CliArgs {
     /// `--runtime` for `coil FILE` / `coil run ARCHIVE`: `None` the Rust
     /// runtime, as `rust` is.
     pub runtime: Option<crate::package_app::RuntimeKind>,
+    /// `coil run --test-case K` (hidden, for `coil test --runtime coil`).
+    pub test_case: Option<usize>,
 }
 
 #[derive(Parser, Debug)]
@@ -218,6 +220,10 @@ enum RawCommand {
         /// for `coil FILE`
         #[arg(long, value_name = "RUNTIME", value_enum, conflicts_with = "mir")]
         runtime: Option<crate::package_app::RuntimeKind>,
+        /// Run the archive's test case K (from 0) in place of `main`, on
+        /// the runtime written in Coil (`coil test --runtime coil`)
+        #[arg(long, value_name = "K", hide = true, requires = "runtime")]
+        test_case: Option<usize>,
         /// Archive path
         archive: String,
     },
@@ -524,6 +530,7 @@ fn parse_coil_args(args: &[String]) -> Result<CliArgs, String> {
             module_roots: Vec::new(),
             program_args: Vec::new(),
             runtime: None,
+            test_case: None,
         });
     }
 
@@ -591,6 +598,7 @@ fn cli_from(
         module_roots: roots,
         program_args: Vec::new(),
         runtime: None,
+        test_case: None,
     }
 }
 
@@ -781,11 +789,13 @@ impl RawCli {
                 run,
                 no_build_cache,
                 runtime,
+                test_case,
                 archive,
             }) => CliArgs {
                 cow_report: run.cow_report,
                 mir: run.mir,
                 runtime,
+                test_case,
                 build_cache: !no_build_cache,
                 ..cli_from(
                     Command::Run { archive },

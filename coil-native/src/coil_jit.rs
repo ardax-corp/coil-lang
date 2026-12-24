@@ -46,7 +46,13 @@ pub struct CoilJit {
     module: Arc<dyn std::any::Any + Send + Sync>,
     /// Where each exported symbol of the module starts.
     symbols: StdHashMap<String, usize>,
+    /// A test run's starts ([`crate::CASE_STARTS`]) and the word `main`
+    /// calls through ([`crate::CASE_START`]).
+    cases: Option<(&'static [usize], *mut usize)>,
 }
+
+// SAFETY: `cases` points into the module's data, which `module` keeps.
+unsafe impl Send for CoilJit {}
 
 impl CoilJit {
     /// Where the module's exported function `name` starts: `main`, or the
@@ -72,6 +78,20 @@ impl CoilJit {
         // and `argv` is NUL-terminated and outlives the call.
         let main: CMain = unsafe { std::mem::transmute::<*const u8, CMain>(main) };
         Ok(unsafe { main(argv.len() as i32 - 1, argv.as_ptr()) })
+    }
+
+    /// How many test cases the module can start ([`crate::case_starts`]).
+    pub fn cases(&self) -> usize {
+        self.cases.map_or(0, |(starts, _)| starts.len())
+    }
+
+    /// Make [`Self::run_main`] run test case `k` in place of `main`.
+    pub fn select_case(&self, k: usize) -> Result<(), String> {
+        let (starts, word) = self.cases.ok_or("the module has no test cases to start")?;
+        let &start = starts.get(k).ok_or_else(|| format!("the module has {} test cases, not {}", starts.len(), k + 1))?;
+        // SAFETY: the word is the module's, writable, and nothing runs yet.
+        unsafe { word.write(start) };
+        Ok(())
     }
 
     /// Keep the code for the rest of the process (a thread the program left
@@ -304,8 +324,18 @@ fn finish(module: JITModule, compiled: Vec<String>, refused: Vec<(String, String
             symbols.insert(name.to_string(), module.get_finalized_function(id) as usize);
         }
     }
+    let data = |name: &str| match module.get_name(name) {
+        Some(FuncOrDataId::Data(id)) if module.declarations().get_data_decl(id).linkage.is_definable() => Some(module.get_finalized_data(id)),
+        _ => None,
+    };
+    let cases = match (data(crate::CASE_STARTS), data(crate::CASE_START)) {
+        // SAFETY: a table of `n / 8` words, and one word, both kept with
+        // the module for the rest of the process.
+        (Some((table, n)), Some((word, _))) => Some((unsafe { std::slice::from_raw_parts(table as *const usize, n / 8) }, word as *mut usize)),
+        _ => None,
+    };
     let unbound = std::mem::take(&mut *unbound.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
-    CoilJit { compiled, refused, host_calls, unbound, image: None, module: Code::keep(module), symbols }
+    CoilJit { compiled, refused, host_calls, unbound, image: None, module: Code::keep(module), symbols, cases }
 }
 
 /// What a [`CoilJit::image`] starts with, and its layout's version: a reader

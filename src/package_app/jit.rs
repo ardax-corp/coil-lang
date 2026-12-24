@@ -12,6 +12,11 @@ use common::{ARCHIVE_VERSION, PACKAGE_FLAG_USES_FFI, linked_package};
 use super::{AotInputs, Emit, LinkInputs, RuntimeKind, StripSymbols, aot_inputs, compile_program, gap_report, note_unused_hooks, start_id, with_coil_runtime, with_native_start};
 use crate::target::Target;
 
+/// `coil run X.ccoil --runtime coil --test-case K` (`coil test --runtime
+/// coil`): run the archive's test case `K` in place of `main`
+/// ([`coil_native::case_starts`]).
+pub static TEST_CASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
 /// What a program the Coil runtime cannot run on the JIT is told.
 const USE_RUST: &str = "run it without `--runtime coil` to use the Rust runtime";
 
@@ -117,6 +122,18 @@ pub fn run_archive(pipeline: &mut Pipeline, loaded: &coil_cli::LoadedArchive, bo
     let mut bodies = bodies;
     bodies.push(start);
     let mut pcs = pcs;
+    // An archive compiled with a body per test case starts each of them
+    // too ([`TEST_CASE`]), from the same module.
+    let cases = match coil_native::case_starts(&bodies, &pcs, &loaded.startup) {
+        Ok(cases) => cases,
+        Err(e) => refuse(pipeline, &format!("native start failed ({e})")),
+    };
+    let mut next = pcs.values().max().map_or(0, |&m| m + 1).max(id + 1);
+    for case in cases {
+        pcs.insert(case.name.clone(), next);
+        next += 1;
+        bodies.push(case);
+    }
     pcs.insert(coil_native::START_NAME.to_string(), id);
     let link = in_process();
     let all = match with_coil_runtime(&bodies, &link, loaded.memory, &[]) {
@@ -204,6 +221,11 @@ fn start(pipeline: &mut Pipeline, jit: coil_native::CoilJit, argv: &[String]) ->
     if !c.is_empty() {
         let names: Vec<&str> = c.iter().map(|s| s.as_str()).collect();
         refuse(pipeline, &format!("the program calls C functions this process does not have: {}", names.join(", ")));
+    }
+    if let Some(&k) = TEST_CASE.get()
+        && let Err(e) = jit.select_case(k)
+    {
+        refuse(pipeline, &e);
     }
     if let Err(e) = pipeline.finish_reporting() {
         eprintln!("warning: failed to flush diagnostics: {e}");
