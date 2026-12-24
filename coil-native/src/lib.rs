@@ -410,6 +410,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         plan.embed = entry.coil_runtime && !entry.main;
         plan.byte_hooks = entry.coil_runtime && entry.byte_hooks;
         plan.coil_rt = entry.coil_runtime;
+        plan.rt_inline = entry.coil_runtime && entry.inline_runtime;
         if entry.coil_runtime && !entry.exports.is_empty() {
             // The runtime defines it as a body ([`define_runtime`]).
             declare_export_call(&mut module)?;
@@ -696,6 +697,10 @@ pub struct AotEntryPoints {
     /// runtime written in Coil carries as the tables the release hooks read
     /// ([`class_tables`]).
     pub class_kinds: Vec<common::ClassWordKinds>,
+    /// On the runtime written in Coil, a call of program code to one of
+    /// the runtime's small bodies takes the body in place
+    /// ([`inline_runtime_calls`]): the program is optimized.
+    pub inline_runtime: bool,
 }
 
 /// The heap the strategy hooks read, for the runtime written in Coil: zero
@@ -1982,7 +1987,7 @@ fn jit_once(
     };
     let mut export_ids = Vec::new();
     if !exports.is_empty() {
-        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, byte_hooks: false, memory_options: Default::default(), report_debug: None, strings: Vec::new(), constants: Vec::new(), structs: Vec::new(), class_kinds: Vec::new() };
+        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, byte_hooks: false, memory_options: Default::default(), report_debug: None, strings: Vec::new(), constants: Vec::new(), structs: Vec::new(), class_kinds: Vec::new(), inline_runtime: false };
         define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
@@ -2078,6 +2083,9 @@ struct Plan {
     /// ([`AotEntryPoints::coil_runtime`]): its tables are in the thread's
     /// state (`NativeCtx::rt`), not the Rust heap's.
     coil_rt: bool,
+    /// Program code takes the runtime's small bodies in place
+    /// ([`AotEntryPoints::inline_runtime`]).
+    rt_inline: bool,
     wait_records: bool,
     /// Count each function's spills and reloads ([`jit_counting_spills`]).
     count_spills: bool,
@@ -2251,6 +2259,10 @@ fn define_all<M: Module>(
                 r.map(|()| std::mem::take(&mut lower.src_locs))
             };
             let lowered = lowered.and_then(|locs| quiet_cold_calls(module, &mut ctx.func, &ids).map(|()| locs));
+            let lowered = lowered.and_then(|locs| match plan.rt_inline {
+                true => inline_runtime_calls(&mut ctx, &ids, None, RT_INLINE_GROWTH).map(|()| locs),
+                false => Ok(locs),
+            });
             let locs = match lowered {
                 Ok(locs) if failed.is_empty() => locs,
                 Ok(_) => {
@@ -3234,7 +3246,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { embed: false, byte_hooks: false, coil_rt: false, wait_records: false, count_spills: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc }
+    Plan { embed: false, byte_hooks: false, coil_rt: false, rt_inline: false, wait_records: false, count_spills: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -4988,6 +5000,9 @@ struct Ids {
     strategy_ids: [std::cell::Cell<Option<FuncId>>; machine::native::STRATEGY_PCS.len()],
     /// The runtime written in Coil's functions ([`define_runtime`]), by body name.
     rt_ids: std::cell::RefCell<HashMap<String, FuncId>>,
+    /// The runtime's small bodies a program's call takes in place
+    /// ([`inline_runtime_calls`]), as lowered, by function.
+    rt_inline: std::cell::RefCell<HashMap<FuncId, cranelift_codegen::ir::Function>>,
     /// The runtime helpers a cold call in a loop may take through a
     /// wrapper that clobbers no register ([`quiet_cold_calls`]).
     quietable: HashSet<FuncId>,
@@ -6030,6 +6045,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         runtime_ffi: Default::default(),
         strategy_ids: std::array::from_fn(|_| Default::default()),
         rt_ids: Default::default(),
+        rt_inline: Default::default(),
         // Helpers that return at most one word, switch no frame and call
         // none of the program's own code. Not frees, allocations, pushes
         // or counts: their "cold" paths run often enough that saving every
@@ -6392,6 +6408,7 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut global = None;
+    let mut lowered = Vec::with_capacity(funcs.len());
     for (f, &(id, ret)) in plan.rt_funcs.iter().zip(&funcs) {
         let mut ctx = module.make_context();
         ctx.func.signature = module.declarations().get_function_decl(id).signature.clone();
@@ -6520,11 +6537,25 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
             lower.b.seal_all_blocks();
             lower.b.finalize(fcfg);
         }
-        module.define_function(id, &mut ctx).map_err(|e| format!("cranelift runtime function `{}`: {e:?}", f.name))?;
+        if plan.rt_inline
+            && let Some(body) = rt_inline_body(module.isa(), &f.mir, &ctx.func)
+        {
+            ids.rt_inline.borrow_mut().insert(id, body);
+        }
+        lowered.push((id, &f.name, std::mem::replace(&mut ctx.func, cranelift_codegen::ir::Function::new())));
+    }
+    // Each body is lowered before any is defined: a body takes the small
+    // ones it calls in place, as program code does.
+    for (id, name, func) in lowered {
+        let mut ctx = cranelift_codegen::Context::for_function(func);
+        if plan.rt_inline {
+            inline_runtime_calls(&mut ctx, ids, Some(id), RT_INLINE_GROWTH / 4)?;
+        }
+        drop_unused_slots(&mut ctx.func);
+        module.define_function(id, &mut ctx).map_err(|e| format!("cranelift runtime function `{name}`: {e:?}"))?;
         if let (Some(r), Some(func)) = (recorder.as_deref_mut(), image::Func::of(id, &ctx)) {
             r.add(func);
         }
-        module.clear_context(&mut ctx);
     }
     if let Some(global) = global {
         let mut data = cranelift_module::DataDescription::new();
@@ -6536,6 +6567,113 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
         return Ok(());
     }
     define_fibers(module)
+}
+
+/// The most CLIF instructions of a runtime body a call takes in place
+/// ([`inline_runtime_calls`]), once optimized: a fast path and the call of
+/// its slow one, not much more than the call's own moves, frame and
+/// register saves.
+const RT_INLINE_INSTS: usize = 48;
+
+/// The most instructions inlining adds to one program function (a quarter
+/// of it to one of the runtime's).
+const RT_INLINE_GROWTH: usize = 2048;
+
+/// Runtime body `mir`, lowered to `func`, optimized as a program's call
+/// takes it in place ([`inline_runtime_calls`]), or `None` when a call
+/// keeps it: a large body, a loop, or one that reads where its own frame
+/// stands (`coil_rt_save`, the fibers' stack switches, the frame or stack
+/// pointer), which an inlined copy would read of its caller's.
+fn rt_inline_body(isa: &dyn cranelift_codegen::isa::TargetIsa, mir: &MirFunc, func: &cranelift_codegen::ir::Function) -> Option<cranelift_codegen::ir::Function> {
+    use cranelift_codegen::ir::Opcode;
+    let stacks = |sym: &str| sym == "coil_rt_save" || sym.starts_with("coil_rt_fiber_");
+    if mir.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::ExternCall { sig, .. } if stacks(&sig.symbol))) {
+        return None;
+    }
+    let ops: usize = mir.blocks.iter().map(|b| b.insts.len() + 1).sum();
+    if ops > 2 * RT_INLINE_INSTS {
+        return None;
+    }
+    let mut ctx = cranelift_codegen::Context::for_function(func.clone());
+    ctx.optimize(isa, &mut Default::default()).ok()?;
+    let func = ctx.func;
+    let insts: Vec<_> = func.layout.blocks().flat_map(|b| func.layout.block_insts(b)).collect();
+    if insts.len() > RT_INLINE_INSTS {
+        return None;
+    }
+    let frame = |op: Opcode| {
+        matches!(op, Opcode::GetFramePointer | Opcode::GetStackPointer | Opcode::GetReturnAddress | Opcode::SetPinnedReg | Opcode::StackSwitch | Opcode::ReturnCall | Opcode::ReturnCallIndirect)
+    };
+    if insts.iter().any(|&i| frame(func.dfg.insts[i].opcode())) {
+        return None;
+    }
+    // A loop stays a call: its body runs many times for one call's cost.
+    let cfg = cranelift_codegen::flowgraph::ControlFlowGraph::with_function(&func);
+    let domtree = cranelift_codegen::dominator_tree::DominatorTree::with_function(&func, &cfg);
+    let mut loops = cranelift_codegen::loop_analysis::LoopAnalysis::new();
+    loops.compute(&func, &cfg, &domtree);
+    if loops.loops().next().is_some() {
+        return None;
+    }
+    let mut func = func;
+    drop_unused_slots(&mut func);
+    Some(func)
+}
+
+/// Lowering makes a scratch slot for every body; one no instruction names
+/// would only take room in its frame, and in each caller's it is inlined
+/// into.
+fn drop_unused_slots(func: &mut cranelift_codegen::ir::Function) {
+    let used: HashSet<_> = func.layout.blocks().flat_map(|b| func.layout.block_insts(b)).filter_map(|i| func.dfg.insts[i].stack_slot()).collect();
+    for (ss, data) in func.sized_stack_slots.iter_mut() {
+        if !used.contains(&ss) {
+            data.size = 0;
+        }
+    }
+}
+
+/// Take each call of `ctx.func` (a program's function, or the runtime's
+/// own `own`) to a small runtime body ([`rt_inline_body`]) in place,
+/// outside cold blocks, so Cranelift's optimizations see through it, until
+/// `budget` instructions are added: on the runtime written in Coil, the
+/// runtime's bodies and the program's are compiled into one object
+/// (docs/internals/coil-runtime-aot.md, "Runtime bodies in place").
+fn inline_runtime_calls(ctx: &mut cranelift_codegen::Context, ids: &Ids, own: Option<FuncId>, budget: usize) -> Result<(), String> {
+    use cranelift_codegen::inline::{Inline, InlineCommand};
+    use cranelift_codegen::ir::{ExternalName, Function, Inst, Opcode, Value};
+    struct Inliner<'a> {
+        bodies: &'a HashMap<FuncId, Function>,
+        own: Option<FuncId>,
+        budget: usize,
+    }
+    impl Inline for Inliner<'_> {
+        fn inline(&mut self, caller: &Function, inst: Inst, opcode: Opcode, callee: cranelift_codegen::ir::FuncRef, _: &[Value]) -> InlineCommand<'_> {
+            let block = caller.layout.inst_block(inst);
+            if opcode != Opcode::Call || block.is_none_or(|b| caller.layout.is_cold(b)) {
+                return InlineCommand::KeepCall;
+            }
+            let ExternalName::User(n) = &caller.dfg.ext_funcs[callee].name else { return InlineCommand::KeepCall };
+            let name = &caller.params.user_named_funcs()[*n];
+            if name.namespace != 0 {
+                return InlineCommand::KeepCall;
+            }
+            let id = FuncId::from_u32(name.index);
+            let Some(body) = self.bodies.get(&id).filter(|_| self.own != Some(id)) else { return InlineCommand::KeepCall };
+            let size = body.dfg.num_insts();
+            if size > self.budget {
+                return InlineCommand::KeepCall;
+            }
+            self.budget -= size;
+            // Its own small calls go in place too, while the budget lasts.
+            InlineCommand::Inline { callee: std::borrow::Cow::Borrowed(body), visit_callee: true }
+        }
+    }
+    let bodies = ids.rt_inline.borrow();
+    if bodies.is_empty() {
+        return Ok(());
+    }
+    ctx.inline(Inliner { bodies: &bodies, own, budget }).map_err(|e| format!("cranelift: inlining the runtime: {e:?}"))?;
+    Ok(())
 }
 
 /// The two functions generators switch stacks with on the runtime written

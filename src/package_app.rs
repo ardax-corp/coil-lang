@@ -133,6 +133,8 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
         structs: if link.runtime == RuntimeKind::Coil { pipeline.archived_struct_layouts() } else { Vec::new() },
         class_kinds: if link.runtime == RuntimeKind::Coil { pipeline.class_word_kinds() } else { Vec::new() },
         constants: if link.runtime == RuntimeKind::Coil { program.constants.clone() } else { Vec::new() },
+        // `-O size` keeps every call; `-O 0` and `-O 1` keep code as written.
+        inline_runtime: matches!(pipeline.opt_level(), compiler::OptLevel::Standard | compiler::OptLevel::Aggressive),
         report_debug: (link.runtime == RuntimeKind::Coil).then(|| {
             // The native start is a function of its own, no program's.
             let mut debug = debug.clone();
