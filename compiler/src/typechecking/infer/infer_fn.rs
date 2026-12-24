@@ -733,6 +733,7 @@ impl Checker {
         }
         let open_mark = self.open_operands.len();
         let empty_mark = self.open_empty_arrays.len();
+        let shown_mark = self.open_shown.len();
         let mixed_mark = self.mixed_literals.len();
         let goals_mark = self.deferred_goals.len();
         self.fn_body_depth += 1;
@@ -743,6 +744,7 @@ impl Checker {
         self.check_mixed_literals(mixed_mark);
         self.check_open_operands(open_mark);
         self.check_open_empty_arrays(empty_mark);
+        self.check_open_shown(shown_mark);
         let body_is_stub = self.current_typeclass.is_some()
             && (matches!(
                 body.1.as_ref(),

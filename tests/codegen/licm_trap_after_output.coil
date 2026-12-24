@@ -1,0 +1,74 @@
+// A trapping op that every iteration of a loop computes does not move in
+// front of the loop past what the iteration does before it: a call with an
+// effect, or another op that traps first (#3590).
+use tests::assert;
+use task::{scope, Scope, TaskError};
+
+static let marks: int = 0;
+
+fn mark() {
+    marks += 1;
+}
+
+fn keep(int a, int b) -> int {
+    return 0;
+}
+
+fn divide(int a, int b) -> int {
+    return a / b;
+}
+
+fn message(Result<int, TaskError> r) -> string {
+    return match r {
+        Result::Ok(_) => "ok",
+        Result::Err(TaskError::Panicked(m)) => m,
+        Result::Err(_) => "other",
+    };
+}
+
+// Run `body` as a child task: its panic message, or "ok".
+fn outcome(unit -> int body) -> string {
+    return message(scope(fn (Scope s) use (body) {
+        let _ = s.spawn(body);
+        0
+    }));
+}
+
+fn mark_then_divide(int n, int d) -> int {
+    let i = 0;
+    while i < n {
+        i += 1;
+        mark();
+        let _ = divide(1, d);
+    }
+    return i;
+}
+
+fn shift_then_divide(int count, int d) -> int {
+    let i = 0;
+    while i < 1 {
+        i += 1;
+        for k in 1..6 {
+            let _ = keep(0, i << count);
+            let _ = keep(0, 1 % d);
+        }
+    }
+    return i;
+}
+
+test("a division that traps runs after the call before it") {
+    marks = 0;
+    assert!(outcome(fn () => mark_then_divide(3, 0)) == "division by zero");
+    assert!(marks == 1);
+}
+
+test("the first trap of the iteration fires") {
+    assert!(outcome(fn () => shift_then_divide(64, 0)) == "shift count out of range");
+    assert!(outcome(fn () => shift_then_divide(1, 0)) == "division by zero");
+}
+
+test("a loop that never traps still computes") {
+    marks = 0;
+    assert!(mark_then_divide(4, 2) == 4);
+    assert!(marks == 4);
+}

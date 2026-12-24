@@ -724,7 +724,18 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, preserve_fields: &HashSet<Label
                     // In the header, ahead of anything observable: the loop
                     // computes it whenever it is entered.
                     Motion::Traps if !behind && b.id == lp.header && nothing_observable_before(func, &b.insts[..idx]) => Some(false),
-                    Motion::Traps if numeric && guard.is_some() && every.contains(&b.id) && !pad_stores => Some(true),
+                    // Behind the loop test, when every iteration computes it and
+                    // nothing observable (output, a store, another trap) comes
+                    // first: a trap may not overtake what the program did
+                    // before it.
+                    Motion::Traps
+                        if numeric
+                            && every.contains(&b.id)
+                            && !pad_stores
+                            && guard.as_ref().is_some_and(|g| first_iteration_clean(func, lp, g.body, b.id, idx)) =>
+                    {
+                        Some(true)
+                    }
                     Motion::Traps => None,
                     Motion::Free if behind => (numeric && guard.is_some()).then_some(true),
                     Motion::Free => Some(false),
@@ -1061,6 +1072,32 @@ fn nothing_observable_before(func: &MirFunc, before: &[MirInst]) -> bool {
             || matches!(i, MirInst::Bin { ty, .. } if ty.is_float())
             || matches!(i, MirInst::Unary { .. }) && !int_may_trap(func, i)
     })
+}
+
+/// Nothing observable runs in the first iteration before instruction `idx`
+/// of block `target`: not in that block before it, nor in any loop block an
+/// iteration can pass from the body's entry `body` before it reaches
+/// `target`. A trap hoisted in front of the loop then fires where the loop
+/// would have trapped, with nothing skipped.
+fn first_iteration_clean(func: &MirFunc, lp: &LoopInfo, body: BlockId, target: BlockId, idx: usize) -> bool {
+    if !nothing_observable_before(func, &func.block(target).insts[..idx]) {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    let mut work = vec![body];
+    while let Some(b) = work.pop() {
+        if b == target || b == lp.header || !lp.blocks.contains(&b) || !seen.insert(b) {
+            continue;
+        }
+        let block = func.block(b);
+        if !nothing_observable_before(func, &block.insts) {
+            return false;
+        }
+        if let Some(t) = &block.term {
+            work.extend(t.succs());
+        }
+    }
+    true
 }
 
 fn values_defined_in(func: &MirFunc, blocks: &HashSet<BlockId>) -> HashSet<ValueId> {

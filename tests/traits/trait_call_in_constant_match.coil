@@ -1,0 +1,52 @@
+// A match on a constant enum value folds to the arm it takes. A trait call
+// in that arm keeps the facts the checker recorded for it, so it still
+// reaches the right instance (an internal compiler error at -O0, #3595).
+use tests::assert;
+
+trait Score<S> {
+    fn score(S x) -> int {}
+}
+
+enum Sh {
+    A,
+    B(int),
+}
+
+impl Score for Sh {
+    pub fn score(Sh s) -> int {
+        return match s {
+            Sh::A => 1,
+            Sh::B(n) => n,
+        };
+    }
+}
+
+impl Score for int {
+    pub fn score(int s) -> int {
+        return s * 10;
+    }
+}
+
+test("a static trait call in the arm a constant match takes") {
+    let x = match Sh::A {
+        Sh::A => Score::score(Sh::B(3)),
+        default => 0,
+    };
+    assert!(x == 3);
+}
+
+test("a method trait call in the arm a constant match takes") {
+    let x = match Sh::A {
+        Sh::A => Sh::B(4).score(),
+        default => 0,
+    };
+    assert!(x == 4);
+}
+
+test("the other instance in the arm a constant match takes") {
+    let x = match Sh::B(1) {
+        Sh::B(n) => Score::score(n + 1),
+        default => 0,
+    };
+    assert!(x == 20);
+}

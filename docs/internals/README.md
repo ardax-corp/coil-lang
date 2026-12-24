@@ -72,6 +72,7 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 | [Formatter](fmt.md) | `coil fmt` — AST pretty-printer for `.coil` |
 | [`coil doc`](coil-doc.md) | Documentation generator: extraction, link resolution, themes (minijinja), config, `show` / `search` |
 | [LSP](lsp.md) | `coil lsp` — language server |
+| [Fuzzing](fuzzing.md) | `scripts/fuzz/`: random programs with a Python model of the language, run on every engine and option and compared (`fuzz.py`, `gen.py`, AST reducer `reduce.py`); mutated sources for front-end crashes (`mutate.py`) |
 | [Test health report](test-health-report.md) | Historical flaky/broken-test notes |
 | [String table migration](string-table-migration.md) | Completed migration note (retired `print` keyword) |
 | [Grammar](grammar/) | tree-sitter grammar sources (`tree-sitter-coil`; `queries/highlights.scm`) |

@@ -7492,9 +7492,12 @@ impl Lower<'_> {
             let base = self.slot(local)?.0;
             tys.iter().enumerate().map(|(i, &ty)| (LocalId(base + i as u32), ty)).collect()
         } else if self.pair_local(local).is_some()
-            && self.hir.local(local).ty.as_ref().is_some_and(crate::hir::classify::is_range_pair)
+            && self.hir.local(local).ty.as_ref().is_some_and(|t| crate::hir::classify::is_range_pair(t) || !self.cx.pair_holds_heap(t))
         {
-            // An unboxed range is two numbers: nothing to clear.
+            // An unboxed range, or a pair whose low word never holds a heap
+            // payload (a tuple of two numbers), is two numbers: nothing to
+            // clear. Reading its low word as a heap word would make a
+            // loop's phi mix the two types.
             return Ok(());
         } else if let Some((lo, _, lo_ty, _)) = self.pair_local(local) {
             // A heap payload moves through a pair as an opaque word.
