@@ -800,3 +800,58 @@ fn main() {
     let mine: Vec<_> = boxes.iter().filter(|b| b.func == "keep" || b.func.contains("best")).collect();
     assert!(mine.is_empty(), "{mine:?}");
 }
+
+/// A module other than the entry clones its own generic function at the
+/// ground types it calls it with, as the entry module does: the call takes
+/// the clone (two-word result in two words), never the shared body with a
+/// dictionary built at every call and its result boxed by the `$dict`
+/// adapters.
+#[test]
+fn box_capture_module_ground_call_takes_its_clone() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("coil_dissect_module_clone_{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).expect("temp dir");
+    std::fs::write(
+        dir.join("src/wmod.coil"),
+        r#"
+trait Src<T> {
+    fn take(T s) -> Option<int> {}
+}
+class Counter { pub n: int }
+impl Src for Counter {
+    fn take(Counter c) -> Option<int> {
+        c.n = c.n + 1;
+        if c.n > 3 {
+            return Option::None;
+        }
+        return Option::Some(c.n);
+    }
+}
+fn first<S: Src>(S s) -> Option<int> {
+    return s.take();
+}
+fn run() -> int {
+    return match first(new Counter(0)) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+}
+"#,
+    )
+    .expect("write module");
+    let entry = dir.join("main.coil");
+    std::fs::write(&entry, "use wmod::run;\nfn main() {\n    let _ = run();\n}\n").expect("write entry");
+    let mut pipeline = Pipeline::new();
+    pipeline.bind_project_roots_with_default(dir.clone(), Pipeline::workspace_language_extra_roots());
+    pipeline.set_runs_mir();
+    compiler::start_box_capture();
+    let artifacts = pipeline.compile_dissect(entry.to_str().unwrap());
+    let boxes = compiler::take_box_capture();
+    let _ = std::fs::remove_dir_all(&dir);
+    let artifacts = artifacts.unwrap_or_else(|_| panic!("compiles: {:?}", pipeline.messages()));
+    let names: Vec<&str> = artifacts.debug.fn_symbols.iter().map(|s| s.name.as_str()).collect();
+    assert!(names.iter().any(|n| n.starts_with("wmod::first$mono$")), "no clone of `first`: {names:?}");
+    let mine: Vec<_> = boxes.iter().filter(|b| b.func == "wmod::run" || b.func.starts_with("wmod::first")).collect();
+    assert!(mine.is_empty(), "{mine:?}");
+}
