@@ -173,8 +173,11 @@ fn run_mir_takes_an_archive_to_the_interpreter() {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "7\n", "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stderr).into_owned()
     };
-    assert!(run(&[]).contains(" compiled, "), "the plain run is native");
+    let plain = run(&[]);
+    // Either runtime's JIT says what it compiled; the interpreter compiles
+    // nothing.
+    assert!(plain.contains(" compiled"), "the plain run is native: {plain}");
     let mir = run(&["--mir"]);
-    assert!(!mir.contains(" compiled, "), "{mir}");
+    assert!(!mir.contains(" compiled"), "{mir}");
     let _ = std::fs::remove_dir_all(&dir);
 }
