@@ -208,3 +208,32 @@ fn a_second_run_takes_the_cached_module() {
     assert!(stderr(&second).contains("code from the cache"), "{}", stderr(&second));
     assert!(stderr(&fresh).contains("functions compiled on the Coil runtime"), "{}", stderr(&fresh));
 }
+
+/// `coil test --runtime coil` runs each case as a program on the Coil
+/// runtime: the report (passes, an `Err`'s text, a panic, the output shown)
+/// is the Rust runtime's.
+#[test]
+fn coil_test_reports_as_on_the_rust_runtime() {
+    let text = "use io::sync::println;\nuse tests::assert;\n\nstatic let seen: Vec<int> = Vec::new();\n\n\
+                fn add(int a, int b) -> int {\n    return a + b;\n}\n\n\
+                test(\"adds\") {\n    seen.push(1);\n    assert!(add(1, 2) == 3);\n    let _ = println(\"adds ran\");\n}\n\n\
+                test(\"fails\") {\n    assert!(add(1, 2) == 4);\n}\n\n\
+                test(\"panics\") {\n    let v: Vec<int> = Vec::new();\n    let _ = println(\"before\");\n    let _ = v[3];\n}\n\n\
+                test(\"own statics\") {\n    assert!(seen.len() <= 1);\n}\n";
+    let (dir, file) = source("coil_test", text);
+    let go = |runtime: &[&str]| {
+        let mut cmd = coil();
+        cmd.arg("test");
+        roots(&mut cmd).arg(&file).args(["--seed", "7", "--show-output"]).args(runtime);
+        cmd.current_dir(&dir).output().expect("run coil test")
+    };
+    let rust = go(&[]);
+    let coil = go(&["--runtime", "coil"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    // `coil test` reports on stderr; the time a run took is its own.
+    let report = |out: &Output| stderr(out).lines().filter(|l| !l.starts_with("test result")).map(str::to_owned).collect::<Vec<_>>().join("\n");
+    assert_eq!(coil.status.code(), Some(1), "{}", stderr(&coil));
+    assert_eq!(report(&coil), report(&rust));
+    assert!(stderr(&coil).contains("failed: Assertion: 'add(1, 2) == 4' failed"), "{}", stderr(&coil));
+    assert!(stderr(&coil).contains("test result: FAILED. 2 passed; 2 failed; 4 total"), "{}", stderr(&coil));
+}
