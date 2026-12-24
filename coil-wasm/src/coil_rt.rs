@@ -290,7 +290,8 @@ pub fn build(input: &Input) -> Result<Output, String> {
         let name = names_of.get(&usize::from(id)).copied().unwrap_or("?");
         let body = common::RUNTIME_HOST_FAMILIES.iter().find(|(_, _, names)| names.contains(&name)).map(|(_, body, _)| *body);
         match body.and_then(|b| runtime.get(b).copied()) {
-            Some(i) if !matches!(body, Some("coil_rt::host_task" | "coil_rt::host_thread" | "coil_rt::host_signal")) => {
+            // A generator's close is the task family's, and needs no task.
+            Some(i) if name == "coro_close" || !matches!(body, Some("coil_rt::host_task" | "coil_rt::host_thread" | "coil_rt::host_signal")) => {
                 families.entry(i).or_default().push(id);
                 roots.push(i);
             }
@@ -546,7 +547,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let mut types = Types::default();
     let wasi_types: Vec<u32> = WASI.iter().map(|&(_, p, errno)| types.of(p.to_vec(), if errno { vec![enc::I32] } else { vec![] })).collect();
     let addrs = Addrs { global, state, environ, exports, messages, ctx };
-    let rt_env = RtEnv { runtime_idx: &runtime, rt_label: &rt_label, rt_func: &rt_func, code_index: &code_index, addrs, hash_func, umulh_func, sp: 0 };
+    let rt_env = RtEnv { runtime_idx: &runtime, rt_label: &rt_label, rt_func: &rt_func, code_index: &code_index, addrs, hash_func, umulh_func, sp: 0, park: env.park };
     let mut rt_code: Vec<(u32, Vec<u8>)> = Vec::new();
     for &i in &reached {
         let b = &input.runtime[i];
@@ -767,6 +768,7 @@ const RT_OPS: &[&str] = &[
     "coil_rt_sdiv", "coil_rt_srem", "coil_rt_udiv", "coil_rt_urem", "coil_rt_umulh", "coil_rt_fadd", "coil_rt_fsub", "coil_rt_fmul", "coil_rt_fdiv", "coil_rt_fneg", "coil_rt_fcmp", "coil_rt_i2f",
     "coil_rt_f2i", "coil_rt_round32", "coil_rt_widen32", "coil_rt_narrow32", "coil_rt_hash_bytes", "coil_rt_global", "coil_rt_environ", "coil_rt_exports", "coil_rt_messages",
     "coil_wasm_grow", "coil_wasm_pages", "coil_wasm_copy", "coil_wasm_fill", "coil_wasm_state", "coil_wasm_trap",
+    "coil_wasm_park_at",
 ];
 
 fn extern_kind(symbol: &str, runtime: &HashMap<&str, usize>) -> Extern {
@@ -816,6 +818,8 @@ struct RtEnv<'a> {
     hash_func: u32,
     umulh_func: u32,
     sp: u32,
+    /// The context's offsets compiled parking reads ([`emit::Env::park`]).
+    park: [u32; 7],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1326,6 +1330,12 @@ impl<'a> RtLower<'a> {
                     self.addr(args[2]);
                     self.c.fc(11).raw(0);
                     self.c.i64_const(0);
+                }
+                "coil_wasm_park_at" => {
+                    // The offset of the context's park field `k`, a constant.
+                    let k = self.known.get(&args[0]).copied().ok_or("coil_wasm_park_at of a value not known")?;
+                    let at = self.env.park.get(k as usize).ok_or("coil_wasm_park_at past the fields")?;
+                    self.c.i64_const(i64::from(*at));
                 }
                 "coil_wasm_trap" => {
                     self.c.unreachable();

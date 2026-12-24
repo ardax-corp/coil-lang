@@ -121,8 +121,9 @@ fn import_modules(wasm: &[u8]) -> Vec<String> {
 
 /// Examples across the language: calls, strings and formatting, vectors,
 /// maps, classes, enums, `Option` and `Result`, `defer`, panics (status
-/// and message), files under the preopened directory, and recursion
-/// deeper than compiled code's stack budget. Each prints and exits as it
+/// and message), files under the preopened directory, recursion deeper
+/// than compiled code's stack budget, and generators (sends, `yield
+/// from`, a loop that leaves one early). Each prints and exits as it
 /// does under `coil`, and the module imports WASI alone.
 #[test]
 fn examples_run_as_they_do_natively() {
@@ -130,6 +131,7 @@ fn examples_run_as_they_do_natively() {
     let examples = [
         "fizbuz", "vec", "tree", "collections_map", "dict", "string_fmt", "format_literal", "option", "result", "raise_try", "classes", "generic_enum", "generic_class",
         "lambda", "defer", "panic", "panic_loc", "io_file", "io_text", "matrix_mask", "simd", "wasm_deep_recursion",
+        "coro_gen", "coro_send", "coro_yield_from", "for_in_coro", "generator_steps",
     ];
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -203,7 +205,7 @@ fn cycles_are_collected() {
 /// falls back to an interpreter it does not have.
 #[test]
 fn what_it_lacks_stops_the_package() {
-    for (name, why) in [("coro_gen", "generator"), ("thread_join", "thread_spawn")] {
+    for (name, why) in [("task_files", "task_spawn"), ("thread_join", "thread_spawn")] {
         let dir = scratch(name);
         let made = package(&root().join(format!("examples/{name}.coil")), &dir.join("app.wasm"));
         assert!(!made.status.success(), "{name} packaged");

@@ -298,7 +298,8 @@ fn lower_all(env: &mut emit::Env, bodies: &[compiler::native_mir::NativeBody], p
             }
         }
         let mirs: Vec<&compiler::native_mir::MirFunc> = bodies.iter().map(|b| &b.mir).collect();
-        // The runtime written in Coil parks nothing here.
+        // The runtime written in Coil parks a generator's body at its
+        // yields alone.
         if !env.coil_rt {
             park::may_park(&mirs, &mut callees, &by_label);
         }
@@ -323,7 +324,7 @@ fn lower_all(env: &mut emit::Env, bodies: &[compiler::native_mir::NativeBody], p
             let site_pc = common::site_body_id(pcs, &b.name);
             let (mark, data_mark) = (sites.len(), data.len());
             // A body that may park starts a block at each op it may park at.
-            let plan = if env.coil_rt { None } else { park::plan(&b.mir, &callees, &by_label) };
+            let plan = if env.coil_rt { park::plan_yields(&b.mir) } else { park::plan(&b.mir, &callees, &by_label) };
             let (f, park_sites) = match &plan {
                 Some(p) => (&p.f, Some(&p.sites[..])),
                 None => (&b.mir, None),

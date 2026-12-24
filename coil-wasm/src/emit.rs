@@ -283,13 +283,9 @@ pub fn refusal(f: &MirFunc) -> Option<String> {
     None
 }
 
-/// [`refusal`] on the runtime written in Coil, which has no parked frames
-/// in a module yet: generators and coroutines stay out.
+/// [`refusal`] on the runtime written in Coil, where a generator's body
+/// parks its frame at a yield (`crate::park::plan_yields`).
 pub fn coil_rt_refusal(f: &MirFunc) -> Option<String> {
-    let coro = f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::Yield { .. } | MirInst::ResumeCoro { .. } | MirInst::DoneCoro { .. }));
-    if is_generator(f) || coro {
-        return Some("a generator or its resume (the Coil runtime for wasm parks no frames yet)".to_string());
-    }
     if f.home_base.is_some() {
         // A cleanup pad: its homes are the record the runtime keeps
         // (`coil_rt::defer`), whose address its entry passes in.
