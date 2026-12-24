@@ -142,6 +142,21 @@ fn task_sleep(int ms) {}
 /// ```
 fn task_yield() {}
 
+/// Ends this frame of a loop that draws. Low-level: use `task::next_frame`.
+///
+/// In a wasm module a web page drives, the task waits for the page's next
+/// animation frame. Anywhere else it lets other ready tasks run, as
+/// `task_yield` does, and returns.
+///
+/// # Examples
+///
+/// ```text
+/// use task::{next_frame};
+///
+/// next_frame();
+/// ```
+fn task_next_frame() {}
+
 /// Cancels task `id`. Low-level: use `Task.cancel` or `task::timeout`.
 ///
 /// The task unwinds at its next suspension point (at once if it is
