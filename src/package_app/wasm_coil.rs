@@ -13,8 +13,9 @@ use super::{LinkInputs, coil_runtime, start_id, with_native_start};
 
 /// The module for the program just compiled, or what it lacks.
 pub(super) fn module(pipeline: &mut Pipeline, bodies: &[NativeBody], program: &ArchivedProgram, link: &LinkInputs) -> Result<(Vec<u8>, usize, usize), String> {
-    if pipeline.memory() != common::MemoryStrategy::Counting {
-        return Err(format!("the memory strategy `{:?}`: a module on the runtime written in Coil counts references", pipeline.memory()));
+    // MarkSweep finds its roots on the stack, which a module cannot scan.
+    if pipeline.memory() == common::MemoryStrategy::MarkSweep {
+        return Err("the memory strategy `MarkSweep`: a module on the runtime written in Coil has no stack to scan for roots".to_string());
     }
     let (all, _data) = with_native_start(pipeline, bodies, program);
     let hooks = pipeline.strategy_overrides();
