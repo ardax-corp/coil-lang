@@ -55,10 +55,15 @@ pub fn cse(func: &mut MirFunc) -> usize {
             }
             let ty = |v: ValueId| types.get(v.index()).copied().unwrap_or(MirTy::Value);
             if let Some(key) = read_key(inst, &pure_calls, &func.invariant_loads, &ty) {
-                if let Some(&prev) = reads.get(&key) {
-                    subst.insert(dest, prev);
-                } else {
-                    reads.insert(key, dest);
+                match reads.get(&key) {
+                    // A value a store put there reads as itself when its
+                    // word is the load's.
+                    Some(&prev) if ty(prev) == ty(dest) => {
+                        subst.insert(dest, prev);
+                    }
+                    _ => {
+                        reads.insert(key, dest);
+                    }
                 }
                 continue;
             }
@@ -70,6 +75,13 @@ pub fn cse(func: &mut MirFunc) -> usize {
             };
             if writes.elements || writes.fields || writes.lengths {
                 reads.retain(|k, _| !k.killed_by(&writes, &ty));
+            }
+            // A number stored to a field is what the next read of it gets.
+            if let MirInst::HeapFieldStore { object, value, index, scalar: true, .. } = *inst
+                && writes.field_slot == Some(index)
+                && matches!(ty(value), MirTy::I64 | MirTy::F64 | MirTy::Bool)
+            {
+                reads.insert(ReadKey::Field { object, index }, value);
             }
         }
         if let Some(term) = &mut block.term {
@@ -985,5 +997,27 @@ mod tests {
         cse(&mut f);
         f.verify().unwrap();
         assert_eq!(count_index(&f), 2, "{f}");
+    }
+
+    #[test]
+    fn a_number_stored_to_a_field_is_what_the_next_read_gets() {
+        // `self.i = n; ... self.i` in one block reads `n`; a store to the
+        // slot of another object in between could be the same object.
+        let text = "func @f(v0: heapref, v1: heapref, v2: i64) -> i64 {
+bb0:
+    v3 = heapsetfield.num v0, v2, 4
+    v4 = productload v0, 4
+    v5 = heapsetfield.num v1, v2, 4
+    v6 = productload v0, 4
+    v7 = iadd v4, v6
+    return v7
+}";
+        let mut f = crate::mir::parse_func(text).expect(text);
+        f.verify().unwrap();
+        cse(&mut f);
+        f.verify().unwrap();
+        let loads = f.blocks[0].insts.iter().filter(|i| matches!(i, MirInst::ProductLoad { .. })).count();
+        assert_eq!(loads, 1, "{f}");
+        assert!(f.blocks[0].insts.iter().any(|i| matches!(*i, MirInst::Bin { lhs: ValueId(2), .. })), "{f}");
     }
 }
