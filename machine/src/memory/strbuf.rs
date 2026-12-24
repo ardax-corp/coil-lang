@@ -126,7 +126,7 @@ impl SharedBuf {
             _ => {
                 for part in parts {
                     assert!(part.len() <= size - bytes.len(), "string backing capacity");
-                    bytes.extend_from_slice(part);
+                    super::rawbuf::extend_copy(&mut bytes, part);
                 }
             }
         }
@@ -219,7 +219,7 @@ impl OwnedText {
 impl From<&str> for OwnedText {
     fn from(s: &str) -> Self {
         let mut bytes = super::rawbuf::with_capacity(s.len());
-        bytes.extend_from_slice(s.as_bytes());
+        super::rawbuf::extend_copy(&mut bytes, s.as_bytes());
         Self::wrap(bytes)
     }
 }
