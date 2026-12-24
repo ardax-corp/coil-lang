@@ -950,6 +950,21 @@ fn drop_immortal_counts(func: &mut MirFunc) -> usize {
             MirInst::RcInc { dest, src, .. } | MirInst::RcDec { dest, src, .. } => !immortal.contains(src) || used.contains(dest),
             _ => true,
         });
+        // A container takes an immortal word as it is: the owner it would
+        // have been handed (the frame's inc, its dec after the store) was
+        // a no-op, so the store counts nothing either.
+        for inst in &mut b.insts {
+            match inst {
+                MirInst::ArrayPush { value, owned: owned @ None, .. }
+                | MirInst::HeapFieldStore { value, scalar: false, owned: owned @ None, .. }
+                | MirInst::StoreIndex { value, scalar: false, owned: owned @ None, .. }
+                    if immortal.contains(value) =>
+                {
+                    *owned = Some(*value);
+                }
+                _ => {}
+            }
+        }
         n += before - b.insts.len();
     }
     n
