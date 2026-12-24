@@ -42,10 +42,14 @@ fn compiled(stats: &str, name: &str) -> bool {
 }
 
 /// Whether generic `name` compiled to native code, as its shared body or
-/// as one of its per-type clones (`name$inst$...`): which of them a
-/// program runs is the compiler's choice.
+/// as one of its per-type clones (`name$inst$...`, `name$mono$...`): which
+/// of them a program runs is the compiler's choice.
 fn compiled_generic(stats: &str, name: &str) -> bool {
-    compiled(stats, name) || stats.lines().any(|l| l.strip_prefix("  native: ").is_some_and(|f| f.starts_with(&format!("{name}$inst$"))))
+    compiled(stats, name)
+        || stats.lines().any(|l| {
+            l.strip_prefix("  native: ")
+                .is_some_and(|f| f.starts_with(&format!("{name}$inst$")) || f.starts_with(&format!("{name}$mono$")))
+        })
 }
 
 /// The native run matches the interpreter's; returns the native run's stderr.
@@ -818,7 +822,7 @@ fn host_calls_on_the_machine_run_from_native_code() {
          #[inline(never)]\nfn emit(int i) -> int { let _ = write_all(stdout(), to_bytes(format(\"line %i\\n\", i))); return i; }\n\
          fn main() { let t = 0; let i = 0; while i < 5 { t = t + emit(i); i = i + 1; } let _ = println(format(\"%i\", t)); }\n";
     let stats = same_as_mir("machine_host", src);
-    assert!(compiled(&stats, "io::sync::write_all"), "stats: {stats}");
+    assert!(compiled_generic(&stats, "io::sync::write_all"), "stats: {stats}");
     assert!(compiled(&stats, "emit"), "stats: {stats}");
     // `main` enters natively and calls `emit` natively in turn.
     assert!(ran_on_driver(&stats), "stats: {stats}");
