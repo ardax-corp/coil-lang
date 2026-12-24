@@ -30,9 +30,6 @@ use crate::{FuncType, Globals, emit, env_from_abi, lower_all};
 /// starts here.
 const STACK_TOP: u32 = 1 << 20;
 
-/// The lowest address anything is at: a null pointer reads zeros.
-const LOW: u32 = 1024;
-
 /// The bytes of the WASI state block (`coil_wasm_state()`, rt.coil's
 /// `WS_*`); its first word is where the C allocator's memory starts.
 const STATE_BYTES: usize = 4096;
@@ -1574,12 +1571,35 @@ fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: 
         b.extend_from_slice(code);
     }
     enc::section(&mut out, 10, &b);
-    let mut b = vec![1, 0x00, 0x41];
-    enc::sleb(&mut b, i64::from(d.base));
-    b.push(0x0b);
-    uleb(&mut b, d.bytes.len() as u64);
-    b.extend_from_slice(&d.bytes);
+    // A segment for each stretch with something in it: the memory starts
+    // zeroed, so the runs of zeros between (the heap's state, the tables)
+    // take no bytes.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < d.bytes.len() {
+        if d.bytes[i] == 0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i;
+        while i < d.bytes.len() && i - end < 32 {
+            if d.bytes[i] != 0 {
+                end = i + 1;
+            }
+            i += 1;
+        }
+        runs.push((start, end));
+    }
+    let mut b = Vec::new();
+    uleb(&mut b, runs.len() as u64);
+    for &(start, end) in &runs {
+        b.extend_from_slice(&[0x00, 0x41]);
+        enc::sleb(&mut b, i64::from(d.base) + start as i64);
+        b.push(0x0b);
+        uleb(&mut b, (end - start) as u64);
+        b.extend_from_slice(&d.bytes[start..end]);
+    }
     enc::section(&mut out, 11, &b);
-    let _ = LOW;
     out
 }
