@@ -151,7 +151,8 @@ fn the_compiled_runtime_is_cached() {
         assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
         let run = Command::new(&app).output().expect("run the packaged program");
         assert!(String::from_utf8_lossy(&run.stderr).starts_with("panic: hi"));
-        let entries: Vec<PathBuf> = std::fs::read_dir(dir.join("cache/coil/runtime")).unwrap().map(|e| e.unwrap().path()).collect();
+        // Beside the entry is the lock its compile took.
+        let entries: Vec<PathBuf> = std::fs::read_dir(dir.join("cache/coil/runtime")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "mir")).collect();
         assert_eq!(entries.len(), 1, "{entries:?}");
         entries[0].clone()
     };
