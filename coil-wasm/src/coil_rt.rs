@@ -43,11 +43,12 @@ pub struct RtLayout {
     pub max_classes: usize,
     pub tail: usize,
     /// `COIL_RT_OPTIONS`, `COIL_RT_BORN`, `COIL_RT_TASK_MAIN`,
-    /// `COIL_RT_CYCLES`.
+    /// `COIL_RT_CYCLES`, `COIL_RT_THREADS`.
     pub options_at: usize,
     pub born_at: usize,
     pub task_main: usize,
     pub cycles_at: usize,
+    pub threads_at: usize,
     /// `COIL_RT_TRACE_SITES`, `RT_GLOBAL_BYTES`.
     pub trace_sites: u32,
     pub global_bytes: usize,
@@ -71,6 +72,9 @@ pub struct Input<'a> {
     pub options: common::MemoryOptions,
     pub debug: &'a common::ProgramDebug,
     pub custom_strategy: bool,
+    /// Whether a type of the program can close a cycle
+    /// (`coil_native::may_cycle`): the module then carries the collector.
+    pub cycles: bool,
     pub layout: RtLayout,
 }
 
@@ -287,12 +291,15 @@ pub fn build(input: &Input) -> Result<Output, String> {
         let name = names_of.get(&usize::from(id)).copied().unwrap_or("?");
         let body = common::RUNTIME_HOST_FAMILIES.iter().find(|(_, _, names)| names.contains(&name)).map(|(_, body, _)| *body);
         match body.and_then(|b| runtime.get(b).copied()) {
-            Some(i) if !matches!(body, Some("coil_rt::host_task" | "coil_rt::host_thread" | "coil_rt::host_signal")) => {
+            // Tasks park their frames (`wasm_task_run`).
+            // Threads run one after another where they are waited for
+            // (`wasi_start`).
+            Some(i) if body != Some("coil_rt::host_signal") => {
                 families.entry(i).or_default().push(id);
                 roots.push(i);
             }
             Some(_) => {
-                gaps.insert(format!("host native `{name}` (tasks, threads and signals are not on the Coil runtime for wasm yet)"));
+                gaps.insert(format!("host native `{name}` (signals are not on the Coil runtime for wasm)"));
             }
             None => {
                 gaps.insert(format!("host native `{name}`"));
@@ -315,12 +322,21 @@ pub fn build(input: &Input) -> Result<Output, String> {
     if let Some(i) = runtime.get("coil_rt::init").copied() {
         roots.push(i);
     }
+    // The cycle collector, in a program whose types can close a cycle: the
+    // runtime calls it through the table (`RT_CYCLES`).
+    let cycles = input.cycles.then(|| runtime.get(common::RUNTIME_BODIES[5]).copied()).flatten();
+    roots.extend(cycles);
+    // A program with threads: `thread_free` and `thread_main`, which the
+    // runtime calls through the table (`RT_THREAD_FREE`, `RT_THREAD_MAIN`).
+    let threaded = runtime.get("coil_rt::host_thread").is_some_and(|i| families.contains_key(i));
+    let thread_bodies = [common::RUNTIME_THREAD_BODIES[1], common::RUNTIME_THREAD_BODIES[0]].map(|b| runtime.get(b).copied().filter(|_| threaded));
+    roots.extend(thread_bodies.iter().flatten());
 
     // The bodies reached, through calls, the C functions the wasi block
     // stands in for, and the bodies whose address is taken.
     let mut reached: Vec<usize> = Vec::new();
     let mut seen: HashSet<usize> = HashSet::new();
-    let mut code_bodies: BTreeSet<usize> = BTreeSet::new();
+    let mut code_bodies: BTreeSet<usize> = cycles.into_iter().chain(thread_bodies.iter().flatten().copied()).collect();
     let mut stack: Vec<(usize, usize)> = roots.iter().map(|&r| (r, usize::MAX)).collect();
     let mut from: HashMap<usize, usize> = HashMap::new();
     while let Some((i, parent)) = stack.pop() {
@@ -519,6 +535,14 @@ pub fn build(input: &Input) -> Result<Output, String> {
     ] {
         d.word(ctx + field(name), v);
     }
+    if let Some(c) = cycles {
+        d.word(rt + lay.cycles_at as u32, u64::from(code_index[&c]));
+    }
+    for (body, at) in thread_bodies.iter().zip([lay.threads_at, lay.threads_at + 8]) {
+        if let Some(b) = body {
+            d.word(rt + at as u32, u64::from(code_index[b]));
+        }
+    }
     d.word(rt + 88, u64::from(entries));
     d.word(rt + 96, n_entries as u64);
     d.word(rt + 152, u64::from(texts));
@@ -536,7 +560,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let mut types = Types::default();
     let wasi_types: Vec<u32> = WASI.iter().map(|&(_, p, errno)| types.of(p.to_vec(), if errno { vec![enc::I32] } else { vec![] })).collect();
     let addrs = Addrs { global, state, environ, exports, messages, ctx };
-    let rt_env = RtEnv { runtime_idx: &runtime, rt_label: &rt_label, rt_func: &rt_func, code_index: &code_index, addrs, hash_func, umulh_func, sp: 0 };
+    let rt_env = RtEnv { runtime_idx: &runtime, rt_label: &rt_label, rt_func: &rt_func, code_index: &code_index, addrs, hash_func, umulh_func, sp: 0, park: env.park };
     let mut rt_code: Vec<(u32, Vec<u8>)> = Vec::new();
     for &i in &reached {
         let b = &input.runtime[i];
@@ -757,6 +781,7 @@ const RT_OPS: &[&str] = &[
     "coil_rt_sdiv", "coil_rt_srem", "coil_rt_udiv", "coil_rt_urem", "coil_rt_umulh", "coil_rt_fadd", "coil_rt_fsub", "coil_rt_fmul", "coil_rt_fdiv", "coil_rt_fneg", "coil_rt_fcmp", "coil_rt_i2f",
     "coil_rt_f2i", "coil_rt_round32", "coil_rt_widen32", "coil_rt_narrow32", "coil_rt_hash_bytes", "coil_rt_global", "coil_rt_environ", "coil_rt_exports", "coil_rt_messages",
     "coil_wasm_grow", "coil_wasm_pages", "coil_wasm_copy", "coil_wasm_fill", "coil_wasm_state", "coil_wasm_trap",
+    "coil_wasm_park_at",
 ];
 
 fn extern_kind(symbol: &str, runtime: &HashMap<&str, usize>) -> Extern {
@@ -806,6 +831,8 @@ struct RtEnv<'a> {
     hash_func: u32,
     umulh_func: u32,
     sp: u32,
+    /// The context's offsets compiled parking reads ([`emit::Env::park`]).
+    park: [u32; 7],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1316,6 +1343,12 @@ impl<'a> RtLower<'a> {
                     self.addr(args[2]);
                     self.c.fc(11).raw(0);
                     self.c.i64_const(0);
+                }
+                "coil_wasm_park_at" => {
+                    // The offset of the context's park field `k`, a constant.
+                    let k = self.known.get(&args[0]).copied().ok_or("coil_wasm_park_at of a value not known")?;
+                    let at = self.env.park.get(k as usize).ok_or("coil_wasm_park_at past the fields")?;
+                    self.c.i64_const(i64::from(*at));
                 }
                 "coil_wasm_trap" => {
                     self.c.unreachable();

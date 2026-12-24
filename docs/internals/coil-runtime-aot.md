@@ -7,6 +7,9 @@ library (`kernel32`, `ws2_32` and `bcrypt` on Windows).
 backend and the same object layouts. A program the Coil runtime cannot run
 (see [Limits](#limits)) fails to package, and the message names that flag;
 nothing changes the runtime on its own.
+`--runtime rust` is deprecated: `coil package` warns when it is passed, and
+the Rust runtime goes once the Coil runtime covers the remaining
+[Limits](#limits). New runtime work goes into `rt.coil`.
 
 ## Shape
 

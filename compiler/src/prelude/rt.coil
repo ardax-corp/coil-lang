@@ -3703,6 +3703,9 @@ comptime if target::os() == "wasi" {
         // but for where the C heap starts.
         fn coil_wasm_state() -> int;
         fn coil_wasm_trap() -> int;
+        // The offset of the context's field that compiled parking reads
+        // (`PK_*`), a constant.
+        fn coil_wasm_park_at(int field) -> int;
         #[symbol("coil_wasi_fd_write")]
         fn wasi_fd_write(int fd, int iovs, int n, int out) -> int;
         #[symbol("coil_wasi_fd_read")]
@@ -4182,6 +4185,10 @@ comptime if target::os() == "wasi" {
             store64(environ_at(), wasi_list(load32(s), load32(wrapping_add(s, 4)), true));
         }
         let _ = wasi_preopens();
+        // No worker threads (`em_set_worker_threads(0)`): a wait runs the
+        // queued `thread::spawn` jobs here, one after another
+        // (`run_queued`), as the runner's reactor does.
+        store64(wrapping_add(coil_rt_global(), G_WORKERS), 1);
         return init(ctx, argc, argv);
     }
 
@@ -4261,10 +4268,40 @@ comptime if target::os() == "wasi" {
         return 0;
     }
 
-    // A wait no other thread can end.
+    #[no_alloc]
+    fn wasi_pthread_mutex_destroy(int m) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_cond_destroy(int c) -> int {
+        return 0;
+    }
+
+    // A wait no other thread can end: the queued jobs, which a wait runs
+    // first (`run_queued`), did not.
     #[no_alloc]
     fn wasi_pthread_cond_wait(int c, int m) -> int {
         return wasi_stuck(em_text(MSG_WASI_THREADS));
+    }
+
+    // Nothing ends it but the time: it is up (`ETIMEDOUT`), and the
+    // caller looks again.
+    #[no_alloc]
+    fn wasi_pthread_cond_timedwait(int c, int m, int until) -> int {
+        return 110;
+    }
+
+    // One thread: the callback's context `run_queued` looks for is never
+    // set.
+    #[no_alloc]
+    fn wasi_pthread_getspecific(int key) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_setspecific(int key, int v) -> int {
+        return 0;
     }
 
     #[no_alloc]
@@ -4293,8 +4330,8 @@ comptime if target::os() == "wasi" {
         return 11;
     }
 
-    // No stacks to switch: a package with generators or tasks is refused
-    // (`coil-wasm`'s `coil_rt`), so these are never reached.
+    // No stacks to switch: generators and tasks park their frames
+    // (`wasm_gen_run`, `wasm_task_run`), so these are never reached.
     #[no_alloc]
     fn wasi_coil_rt_fiber_start(int rec, int top, int code, int ctx, int words) -> int {
         return wasi_stuck(em_text(MSG_WASI_FIBERS));
@@ -5026,6 +5063,200 @@ comptime if target::os() == "wasi" {
         let e = wasi_fd_close(load64(d));
         let _ = wasi_free(d);
         return wasi_done(e);
+    }
+
+    // Math the C library does.
+
+    // `fmod(x, y)` on the bits: the remainder of `x / y` with the
+    // quotient truncated, exact (musl's long division on the
+    // significands).
+    #[no_alloc]
+    fn wasi_fmod(int x, int y) -> int {
+        let magnitude = 9223372036854775807;
+        let ax = x & magnitude;
+        let ay = y & magnitude;
+        let ex = (x >> 52) & 2047;
+        let ey = (y >> 52) & 2047;
+        // `y` zero or NaN, or `x` infinite or NaN: NaN.
+        if ay == 0 || ay > 9218868437227405312 || ex == 2047 {
+            let p = coil_rt_fmul(x, y);
+            return coil_rt_fdiv(p, p);
+        }
+        if ax <= ay {
+            if ax == ay {
+                return coil_rt_fmul(0, x);
+            }
+            return x;
+        }
+        let one = 4503599627370496;
+        let mx = x & 4503599627370495;
+        let my = y & 4503599627370495;
+        if ex == 0 {
+            ex = 1;
+            while mx < one {
+                mx = mx << 1;
+                ex = wrapping_sub(ex, 1);
+            }
+        } else {
+            mx = mx | one;
+        }
+        if ey == 0 {
+            ey = 1;
+            while my < one {
+                my = my << 1;
+                ey = wrapping_sub(ey, 1);
+            }
+        } else {
+            my = my | one;
+        }
+        while ex > ey {
+            let i = wrapping_sub(mx, my);
+            if i >= 0 {
+                if i == 0 {
+                    return coil_rt_fmul(0, x);
+                }
+                mx = i;
+            }
+            mx = mx << 1;
+            ex = wrapping_sub(ex, 1);
+        }
+        let i = wrapping_sub(mx, my);
+        if i >= 0 {
+            if i == 0 {
+                return coil_rt_fmul(0, x);
+            }
+            mx = i;
+        }
+        while mx < one {
+            mx = mx << 1;
+            ex = wrapping_sub(ex, 1);
+        }
+        if ex > 0 {
+            mx = wrapping_sub(mx, one) | (ex << 52);
+        } else {
+            mx = mx >> wrapping_sub(1, ex);
+        }
+        return mx | wrapping_sub(x, ax);
+    }
+
+    // Generators on parked frames (`coil-wasm/src/park.rs`). With no
+    // stacks to switch, a generator's body yields by parking its frame: it
+    // stores its words in a park record and returns, and a resume calls
+    // its entry again, which reloads them and goes on at the yield. A
+    // resume is a call that returns when the body yields, so nothing but
+    // the body's own frame ever parks. The fiber record keeps the park
+    // record in the word that native code keeps the fiber's stack pointer
+    // in.
+
+    // The context's fields compiled parking reads (`NativeCtx::park`,
+    // `parked`, `resume`, `resume_word`, `resume_how`), by their index in
+    // `coil_wasm_park_at`.
+    const PK_PARK = 0;
+
+    const PK_PARKED = 1;
+
+    const PK_RESUME = 2;
+
+    const PK_WORD = 3;
+
+    const PK_HOW = 4;
+
+    // `machine::native`'s `BAIL_PARKED`, `RESUME_VALUE`, `RESUME_CLOSE`,
+    // `PARK_MAGIC` and `PARK_HEAD`'s words of a park record: the magic, its
+    // count of words, the park site, the body's entry id, a callee's
+    // state and the function that frees it.
+    const PK_BAILED = 3;
+
+    const PK_VALUE = 1;
+
+    const PK_CLOSE = 3;
+
+    const PK_CANCEL = 4;
+
+    const PK_MAGIC = 5427472314067930947;
+
+    const PK_HEAD = 48;
+
+    // `coil_native_park_new(words)`: a zeroed park record for `words`
+    // words of a frame.
+    #[no_alloc]
+    fn wasm_park_new(int words) -> int {
+        let rec = calloc(1, wrapping_add(PK_HEAD, wrapping_mul(words, 8)));
+        if rec == 0 {
+            out_of_memory();
+        }
+        store64(rec, PK_MAGIC);
+        store64(wrapping_add(rec, 8), words);
+        return rec;
+    }
+
+    // `coil_native_park_drop(rec)`.
+    #[no_alloc]
+    fn wasm_park_drop(int rec) -> int {
+        free(rec);
+        return 0;
+    }
+
+    // `coil_native_park_frame(ctx, rec, words, site, pc)`: the frame of
+    // body `pc` parks at `site` in `rec` (0: a new record), which takes
+    // the record of the callee that parked, if any, and which the context
+    // names until the resumer takes it.
+    #[no_alloc]
+    fn wasm_park_frame(int ctx, int rec, int words, int site, int pc) -> int {
+        if rec == 0 {
+            rec = wasm_park_new(words);
+        }
+        let parked = wrapping_add(ctx, coil_wasm_park_at(PK_PARKED));
+        store64(wrapping_add(rec, 16), site);
+        store64(wrapping_add(rec, 24), pc);
+        store64(wrapping_add(rec, 32), load32(parked));
+        store64(wrapping_add(rec, 40), 0);
+        store32(parked, rec);
+        store64(wrapping_add(ctx, coil_wasm_park_at(PK_PARK)), 0);
+        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), PK_BAILED);
+        return rec;
+    }
+
+    // `coil_native_park_take(ctx, pc)`: at the entry of body `pc`, the
+    // park record its resume goes on from; its callee's record is the
+    // next to resume.
+    #[no_alloc]
+    fn wasm_park_take(int ctx, int pc) -> int {
+        let at = wrapping_add(ctx, coil_wasm_park_at(PK_RESUME));
+        let rec = load32(at);
+        if rec == 0 || load64(rec) != PK_MAGIC {
+            return 0;
+        }
+        if load64(wrapping_add(rec, 24)) != pc {
+            return bail(ctx);
+        }
+        store32(at, load64(wrapping_add(rec, 32)));
+        store64(wrapping_add(rec, 32), 0);
+        return rec;
+    }
+
+    // Free the park records of a frame and of the callees that parked
+    // with it, which will not run again.
+    #[no_alloc]
+    fn wasm_park_chain_free(int rec) -> int {
+        while rec != 0 {
+            let next = load64(wrapping_add(rec, 32));
+            free(rec);
+            rec = next;
+        }
+        return 0;
+    }
+
+    // `coil_native_park_how(ctx)`: how a resumed frame goes on at the op
+    // it parked at; a close or a cancel unwinds from there.
+    #[no_alloc]
+    fn wasm_park_how(int ctx) -> int {
+        let how = load64(wrapping_add(ctx, coil_wasm_park_at(PK_HOW)));
+        if how == PK_CLOSE || how == PK_CANCEL {
+            store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
+            store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
+        }
+        return how;
     }
 
     // The helpers compiled wasm code calls where native code does the
@@ -13724,6 +13955,11 @@ fn io_wait(int ctx, int fd, int events, int ms) -> int {
             return IW_TIMED_OUT;
         }
         let s = sched(ctx);
+        comptime if target::os() == "wasi" {
+            // A task's frames park only at the scheduler's own waits: on
+            // wasm an I/O wait blocks.
+            s = 0;
+        }
         if s != 0 {
             let t = sched_current(s);
             store64(wrapping_add(t, T_EVENTS), events);
@@ -14800,7 +15036,125 @@ fn fiber_free(int ctx, int f) -> int {
             let _ = stack_drop(s, GEN_STACK_BYTES);
         }
     }
+    let _ = fiber_park_free(f);
     free(f);
+    return 0;
+}
+
+comptime if target::os() == "wasi" {
+    // A yield of the generator of fiber record `f`: the body parks its
+    // frame at it (`wasm_gen_run` takes the record), and the record's
+    // first word, native code's resumer stack pointer, says it yielded.
+    #[no_alloc]
+    fn wasm_gen_park(int ctx, int f) -> int {
+        store64(f, 1);
+        store64(wrapping_add(ctx, coil_wasm_park_at(PK_PARK)), 1);
+        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), PK_BAILED);
+        return 0;
+    }
+
+    // Run generator `o`'s body (`fiber_run`) from its start, or from the
+    // yield its record `f` parked at, until it yields or returns.
+    #[no_alloc]
+    fn wasm_gen_run(int ctx, int o, int f) -> int {
+        let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
+        let how = PK_VALUE;
+        if load64(wrapping_add(f, FIBER_CLOSING)) != 0 {
+            how = PK_CLOSE;
+        }
+        store32(wrapping_add(ctx, coil_wasm_park_at(PK_RESUME)), load64(wrapping_add(f, 8)));
+        store64(wrapping_add(f, 8), 0);
+        store64(wrapping_add(ctx, coil_wasm_park_at(PK_WORD)), load64(wrapping_add(f, FIBER_SEND)));
+        store64(wrapping_add(ctx, coil_wasm_park_at(PK_HOW)), how);
+        store64(wrapping_add(ctx, LAYOUT_CTX_RET_HI), load64(wrapping_add(f, FIBER_MISSING)));
+        store64(f, 0);
+        let v = coil_rt_call2(
+            load64(wrapping_add(e, ENTRY_CODE)),
+            ctx,
+            wrapping_add(f, FIBER_WORDS),
+        );
+        store32(wrapping_add(ctx, coil_wasm_park_at(PK_RESUME)), 0);
+        let parked = wrapping_add(ctx, coil_wasm_park_at(PK_PARKED));
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
+            if load64(f) == 0 {
+                // It waits on a task: only a task's own frames park, and
+                // its resumer's call would have to.
+                return wasi_stuck(em_text(MSG_WASI_FIBERS));
+            }
+            store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
+            store64(wrapping_add(f, 8), load32(parked));
+            store32(parked, 0);
+        } else {
+            store64(wrapping_add(f, FIBER_VALUE), v);
+            store64(wrapping_add(f, FIBER_DONE), 1);
+        }
+        return 0;
+    }
+
+    // Run task `t` (`task_run`) from its body's start, or from the wait
+    // its frames parked at, until it waits again or its body is done.
+    #[no_alloc]
+    fn wasm_task_run(int ctx, int s, int t) -> int {
+        let rt = state(ctx);
+        let gen = load64(wrapping_add(rt, RT_GEN));
+        let how = PK_VALUE;
+        let word = 0;
+        if load64(wrapping_add(t, T_CODE)) == 0 {
+            // The body owns its generator's words from here on.
+            let o = load64(wrapping_add(t, T_CORO));
+            let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
+            coro_take_words(o, wrapping_add(t, T_WORDS));
+            store64(wrapping_add(t, T_CODE), load64(wrapping_add(e, ENTRY_CODE)));
+            store64(wrapping_add(rt, RT_GEN), 0);
+        } else {
+            // What `sched_block` gives its waiter.
+            store64(wrapping_add(rt, RT_GEN), load64(wrapping_add(t, T_GEN)));
+            if load64(wrapping_add(t, T_DELIVER)) != 0 {
+                store64(wrapping_add(t, T_DELIVER), 0);
+                how = PK_CANCEL;
+            } else if !stop_due(ctx) {
+                word = load64(wrapping_add(t, T_WAKE));
+            }
+        }
+        store32(wrapping_add(ctx, coil_wasm_park_at(PK_RESUME)), load64(wrapping_add(t, 8)));
+        store64(wrapping_add(t, 8), 0);
+        store64(wrapping_add(ctx, coil_wasm_park_at(PK_WORD)), word);
+        store64(wrapping_add(ctx, coil_wasm_park_at(PK_HOW)), how);
+        let r = coil_rt_call2(load64(wrapping_add(t, T_CODE)), ctx, wrapping_add(t, T_WORDS));
+        store32(wrapping_add(ctx, coil_wasm_park_at(PK_RESUME)), 0);
+        let parked = wrapping_add(ctx, coil_wasm_park_at(PK_PARKED));
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
+            store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
+            store64(wrapping_add(t, 8), load32(parked));
+            store32(parked, 0);
+        } else {
+            store64(wrapping_add(t, FIBER_VALUE), task_ended(ctx, t, r));
+            store64(wrapping_add(t, FIBER_DONE), 1);
+        }
+        store64(wrapping_add(rt, RT_GEN), gen);
+        let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
+        store64(epoch, wrapping_add(load64(epoch), 1));
+        return 0;
+    }
+
+    // A task waits (`sched_block`): its frames park, back to the
+    // scheduler's loop (`wasm_task_run` takes their records).
+    #[no_alloc]
+    fn wasm_task_park(int ctx, int t) -> int {
+        store64(wrapping_add(t, T_GEN), load64(wrapping_add(state(ctx), RT_GEN)));
+        store64(wrapping_add(ctx, coil_wasm_park_at(PK_PARK)), 1);
+        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), PK_BAILED);
+        return 0;
+    }
+}
+
+// The park record of a fiber record `f` on wasm, where its body's frame
+// waits (`wasm_gen_run`).
+#[no_alloc]
+fn fiber_park_free(int f) -> int {
+    comptime if target::os() == "wasi" {
+        let _ = wasm_park_chain_free(load64(wrapping_add(f, 8)));
+    }
     return 0;
 }
 
@@ -14817,23 +15171,27 @@ fn fiber_run(int ctx, int o, int f, int first) -> int {
     store64(wrapping_add(f, FIBER_PREV), load64(wrapping_add(rt, RT_GEN)));
     store64(wrapping_add(rt, RT_GEN), f);
     coro_set(o, CORO_RUNNING);
-    let base = load64(wrapping_add(f, FIBER_STACK));
-    let own = wrapping_add(base, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
-    let _ = limit_set(ctx, own, own, was);
-    if first != 0 {
-        let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
-        coil_rt_fiber_start(
-            f,
-            wrapping_add(base, GEN_STACK_BYTES),
-            load64(wrapping_add(e, ENTRY_CODE)),
-            ctx,
-            wrapping_add(f, FIBER_WORDS),
-        );
+    comptime if target::os() == "wasi" {
+        let _ = wasm_gen_run(ctx, o, f);
     } else {
-        coil_rt_fiber_switch(f, load64(wrapping_add(f, 8)));
+        let base = load64(wrapping_add(f, FIBER_STACK));
+        let own = wrapping_add(base, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
+        let _ = limit_set(ctx, own, own, was);
+        if first != 0 {
+            let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
+            coil_rt_fiber_start(
+                f,
+                wrapping_add(base, GEN_STACK_BYTES),
+                load64(wrapping_add(e, ENTRY_CODE)),
+                ctx,
+                wrapping_add(f, FIBER_WORDS),
+            );
+        } else {
+            coil_rt_fiber_switch(f, load64(wrapping_add(f, 8)));
+        }
+        store64(f, 0);
+        let _ = limit_set(ctx, limit, real, was);
     }
-    store64(f, 0);
-    let _ = limit_set(ctx, limit, real, was);
     let job = load64(wrapping_add(rt, RT_JOB));
     if job != 0 && fetch_add64(wrapping_add(job, J_CANCEL), 0) != 0 {
         // The job was stopped meanwhile (`job_cancel`).
@@ -14875,9 +15233,12 @@ fn resume(int ctx, int handle, int send, int has_send) -> int {
         if e == 0 || n < (load32(wrapping_add(e, ENTRY_ARITY)) >> 16) {
             return bail(ctx);
         }
-        let s = gen_stack(ctx);
-        if s == 0 {
-            return bail(ctx);
+        let s = 0;
+        comptime if target::os() != "wasi" {
+            s = gen_stack(ctx);
+            if s == 0 {
+                return bail(ctx);
+            }
         }
         let f = calloc(1, wrapping_add(FIBER_BYTES, coro_extra(o, e)));
         if f == 0 {
@@ -14935,14 +15296,20 @@ fn gen_yield(int ctx, int value) -> int {
     store64(wrapping_add(f, FIBER_MASK), load64(wrapping_add(ctx, LAYOUT_CTX_GEN_MASK)));
     store64(wrapping_add(ctx, LAYOUT_CTX_GEN_HOMES), 0);
     store64(wrapping_add(ctx, LAYOUT_CTX_GEN_MASK), 0);
-    coil_rt_fiber_switch(wrapping_add(f, 8), load64(f));
-    if load64(wrapping_add(f, FIBER_CLOSING)) != 0 {
-        store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
-        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
-        return 0;
+    comptime if target::os() == "wasi" {
+        // The frame parks; its resume takes the word at the yield
+        // (`coil_native_park_how`).
+        return wasm_gen_park(ctx, f);
+    } else {
+        coil_rt_fiber_switch(wrapping_add(f, 8), load64(f));
+        if load64(wrapping_add(f, FIBER_CLOSING)) != 0 {
+            store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
+            store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
+            return 0;
+        }
+        store64(wrapping_add(ctx, LAYOUT_CTX_RET_HI), load64(wrapping_add(f, FIBER_MISSING)));
+        return load64(wrapping_add(f, FIBER_SEND));
     }
-    store64(wrapping_add(ctx, LAYOUT_CTX_RET_HI), load64(wrapping_add(f, FIBER_MISSING)));
-    return load64(wrapping_add(f, FIBER_SEND));
 }
 
 // Take the cleanup pads recorded after `mark` (the list's end before; 0:
@@ -14978,6 +15345,13 @@ fn run_pads_after(int ctx, int mark) -> int {
         store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
         store64(wrapping_add(rt, RT_MESSAGE), 0);
         let _ = coil_rt_call2(load64(wrapping_add(pad, 8)), ctx, wrapping_add(pad, 24));
+        comptime if target::os() == "wasi" {
+            if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
+                // The `defer` waited on a task: no frame of a task's own
+                // to park with.
+                return wasi_stuck(em_text(MSG_WASI_FIBERS));
+            }
+        }
         if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == LAYOUT_BAIL_PANIC {
             panicked = 1;
             trap = load64(wrapping_add(ctx, LAYOUT_CTX_TRAP));
@@ -15871,6 +16245,7 @@ fn task_free(int ctx, int s, int t) -> int {
     let _ = run_unlink(s, t);
     let _ = drop_wait(s, t);
     let _ = stack_free(ctx, load64(wrapping_add(t, T_STACK)));
+    let _ = fiber_park_free(t);
     let _ = rc(ctx, load64(wrapping_add(t, T_CORO)), 1);
     let _ = rc(ctx, load64(wrapping_add(t, T_PANIC)), 1);
     free(t);
@@ -16198,6 +16573,12 @@ fn clear_panic(int ctx) -> int {
 #[no_alloc]
 fn task_main(int ctx, int t) -> int {
     let r = coil_rt_call2(load64(wrapping_add(t, T_CODE)), ctx, wrapping_add(t, T_WORDS));
+    return task_ended(ctx, t, r);
+}
+
+// Task `t`'s body returned `r`, or unwound: 0, or 1 when it failed.
+#[no_alloc]
+fn task_ended(int ctx, int t, int r) -> int {
     if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == 0 {
         let _ = rc(ctx, r, 1);
         return 0;
@@ -16226,48 +16607,52 @@ fn task_main(int ctx, int t) -> int {
 // follow it, and the views native code keeps go stale.
 #[no_alloc]
 fn task_run(int ctx, int s, int t) -> int {
-    let rt = state(ctx);
-    let gen = load64(wrapping_add(rt, RT_GEN));
-    let limit = load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT));
-    let real = limit_real(ctx);
-    let was = load64(wrapping_add(rt, RT_STOPPED));
-    if load64(wrapping_add(t, T_STACK)) == 0 {
-        let st = deep_stack(ctx);
-        if st == 0 {
-            out_of_memory();
-        }
-        store64(wrapping_add(t, T_STACK), st);
-        // The body owns its generator's words from here on.
-        let o = load64(wrapping_add(t, T_CORO));
-        let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
-        coro_take_words(o, wrapping_add(t, T_WORDS));
-        store64(wrapping_add(t, T_CODE), load64(wrapping_add(e, ENTRY_CODE)));
-        store64(wrapping_add(rt, RT_GEN), 0);
-        let own = wrapping_add(st, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
-        let _ = limit_set(ctx, own, own, was);
-        coil_rt_fiber_start(
-            t,
-            wrapping_add(st, DEEP_STACK_BYTES),
-            load64(wrapping_add(rt, RT_TASK_MAIN)),
-            ctx,
-            t,
-        );
+    comptime if target::os() == "wasi" {
+        return wasm_task_run(ctx, s, t);
     } else {
-        store64(wrapping_add(rt, RT_GEN), load64(wrapping_add(t, T_GEN)));
-        let _ = limit_set(
-            ctx,
-            load64(wrapping_add(t, T_LIMIT)),
-            load64(wrapping_add(t, T_REAL)),
-            load64(wrapping_add(t, T_STOPPED)),
-        );
-        coil_rt_fiber_switch(t, load64(wrapping_add(t, 8)));
+        let rt = state(ctx);
+        let gen = load64(wrapping_add(rt, RT_GEN));
+        let limit = load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT));
+        let real = limit_real(ctx);
+        let was = load64(wrapping_add(rt, RT_STOPPED));
+        if load64(wrapping_add(t, T_STACK)) == 0 {
+            let st = deep_stack(ctx);
+            if st == 0 {
+                out_of_memory();
+            }
+            store64(wrapping_add(t, T_STACK), st);
+            // The body owns its generator's words from here on.
+            let o = load64(wrapping_add(t, T_CORO));
+            let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
+            coro_take_words(o, wrapping_add(t, T_WORDS));
+            store64(wrapping_add(t, T_CODE), load64(wrapping_add(e, ENTRY_CODE)));
+            store64(wrapping_add(rt, RT_GEN), 0);
+            let own = wrapping_add(st, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
+            let _ = limit_set(ctx, own, own, was);
+            coil_rt_fiber_start(
+                t,
+                wrapping_add(st, DEEP_STACK_BYTES),
+                load64(wrapping_add(rt, RT_TASK_MAIN)),
+                ctx,
+                t,
+            );
+        } else {
+            store64(wrapping_add(rt, RT_GEN), load64(wrapping_add(t, T_GEN)));
+            let _ = limit_set(
+                ctx,
+                load64(wrapping_add(t, T_LIMIT)),
+                load64(wrapping_add(t, T_REAL)),
+                load64(wrapping_add(t, T_STOPPED)),
+            );
+            coil_rt_fiber_switch(t, load64(wrapping_add(t, 8)));
+        }
+        store64(t, 0);
+        store64(wrapping_add(rt, RT_GEN), gen);
+        let _ = limit_set(ctx, limit, real, was);
+        let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
+        store64(epoch, wrapping_add(load64(epoch), 1));
+        return 0;
     }
-    store64(t, 0);
-    store64(wrapping_add(rt, RT_GEN), gen);
-    let _ = limit_set(ctx, limit, real, was);
-    let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
-    store64(epoch, wrapping_add(load64(epoch), 1));
-    return 0;
 }
 
 // Milliseconds of `ns` nanoseconds for `poll`, rounded up.
@@ -16484,24 +16869,30 @@ fn sched_block(int ctx, int s, int kind, int arg) -> int {
         }
         return wake;
     }
-    let rt = state(ctx);
-    store64(wrapping_add(t, T_GEN), load64(wrapping_add(rt, RT_GEN)));
-    store64(wrapping_add(t, T_LIMIT), load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT)));
-    store64(wrapping_add(t, T_REAL), limit_real(ctx));
-    store64(wrapping_add(t, T_STOPPED), load64(wrapping_add(rt, RT_STOPPED)));
-    coil_rt_fiber_switch(wrapping_add(t, 8), load64(t));
-    let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
-    store64(epoch, wrapping_add(load64(epoch), 1));
-    if load64(wrapping_add(t, T_DELIVER)) != 0 {
-        store64(wrapping_add(t, T_DELIVER), 0);
-        store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
-        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
-        return 0;
+    comptime if target::os() == "wasi" {
+        // Its frames park; `wasm_task_run` gives the waiting op what
+        // follows here.
+        return wasm_task_park(ctx, t);
+    } else {
+        let rt = state(ctx);
+        store64(wrapping_add(t, T_GEN), load64(wrapping_add(rt, RT_GEN)));
+        store64(wrapping_add(t, T_LIMIT), load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT)));
+        store64(wrapping_add(t, T_REAL), limit_real(ctx));
+        store64(wrapping_add(t, T_STOPPED), load64(wrapping_add(rt, RT_STOPPED)));
+        coil_rt_fiber_switch(wrapping_add(t, 8), load64(t));
+        let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
+        store64(epoch, wrapping_add(load64(epoch), 1));
+        if load64(wrapping_add(t, T_DELIVER)) != 0 {
+            store64(wrapping_add(t, T_DELIVER), 0);
+            store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
+            store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
+            return 0;
+        }
+        if stop_due(ctx) {
+            return 0;
+        }
+        return load64(wrapping_add(t, T_WAKE));
     }
-    if stop_due(ctx) {
-        return 0;
-    }
-    return load64(wrapping_add(t, T_WAKE));
 }
 
 // A panic with the runtime's text `m`.
@@ -17493,51 +17884,57 @@ fn th_start(int ctx) -> int {
 // its workers (`worker` 1) at its end, and starts them as the host says.
 #[no_alloc]
 fn th_launch(int ctx, int code, int worker) -> int {
-    let from = state(ctx);
-    let embed = worker != 0 && load64(wrapping_add(home(from), RT_EMBED)) != 0;
-    let s = stack_make(DEEP_STACK_BYTES);
-    if s == 0 {
+    comptime if target::os() == "wasi" {
+        // One thread: the jobs run where they are waited for
+        // (`run_queued`).
+        return 0;
+    } else {
+        let from = state(ctx);
+        let embed = worker != 0 && load64(wrapping_add(home(from), RT_EMBED)) != 0;
+        let s = stack_make(DEEP_STACK_BYTES);
+        if s == 0 {
+            return 0;
+        }
+        let c = th_context(ctx);
+        let limit = wrapping_add(s, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
+        store64(wrapping_add(load64(wrapping_add(c, LAYOUT_CTX_RT)), RT_LIMIT), limit);
+        store64(wrapping_add(load64(wrapping_add(c, LAYOUT_CTX_RT)), RT_STACK), s);
+        // The thread's attributes take at most 64 bytes, its id 8.
+        let a = calloc(1, 128);
+        if a == 0 {
+            out_of_memory();
+        }
+        let r = 0;
+        if embed && host_starts(ctx) {
+            store64(wrapping_add(state(c), RT_THREAD), code);
+            r = host_start(ctx, coil_rt_code_em_thread(), c, 1);
+        } else {
+            let _ = pthread_attr_init(a);
+            let _ = pthread_attr_setstack(a, s, DEEP_STACK_BYTES);
+            if !embed || THREADS_MOVE {
+                let _ = pthread_attr_setdetachstate(a, THREAD_DETACHED);
+            }
+            if THREADS_MOVE {
+                store64(wrapping_add(state(c), RT_THREAD), code);
+                code = coil_rt_code_em_thread();
+            }
+            r = c_int(pthread_create(wrapping_add(a, 96), a, code, c));
+            let _ = pthread_attr_destroy(a);
+            if r == 0 && embed && !THREADS_MOVE {
+                store64(wrapping_add(state(c), RT_THREAD), load64(wrapping_add(a, 96)));
+            }
+        }
+        free(a);
+        if r == 0 {
+            return c;
+        }
+        let crt = load64(wrapping_add(c, LAYOUT_CTX_RT));
+        free(load64(wrapping_add(crt, RT_LANES)));
+        free(load64(wrapping_add(crt, RT_NUMS)));
+        free(c);
+        let _ = stack_drop(s, DEEP_STACK_BYTES);
         return 0;
     }
-    let c = th_context(ctx);
-    let limit = wrapping_add(s, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
-    store64(wrapping_add(load64(wrapping_add(c, LAYOUT_CTX_RT)), RT_LIMIT), limit);
-    store64(wrapping_add(load64(wrapping_add(c, LAYOUT_CTX_RT)), RT_STACK), s);
-    // The thread's attributes take at most 64 bytes, its id 8.
-    let a = calloc(1, 128);
-    if a == 0 {
-        out_of_memory();
-    }
-    let r = 0;
-    if embed && host_starts(ctx) {
-        store64(wrapping_add(state(c), RT_THREAD), code);
-        r = host_start(ctx, coil_rt_code_em_thread(), c, 1);
-    } else {
-        let _ = pthread_attr_init(a);
-        let _ = pthread_attr_setstack(a, s, DEEP_STACK_BYTES);
-        if !embed || THREADS_MOVE {
-            let _ = pthread_attr_setdetachstate(a, THREAD_DETACHED);
-        }
-        if THREADS_MOVE {
-            store64(wrapping_add(state(c), RT_THREAD), code);
-            code = coil_rt_code_em_thread();
-        }
-        r = c_int(pthread_create(wrapping_add(a, 96), a, code, c));
-        let _ = pthread_attr_destroy(a);
-        if r == 0 && embed && !THREADS_MOVE {
-            store64(wrapping_add(state(c), RT_THREAD), load64(wrapping_add(a, 96)));
-        }
-    }
-    free(a);
-    if r == 0 {
-        return c;
-    }
-    let crt = load64(wrapping_add(c, LAYOUT_CTX_RT));
-    free(load64(wrapping_add(crt, RT_LANES)));
-    free(load64(wrapping_add(crt, RT_NUMS)));
-    free(c);
-    let _ = stack_drop(s, DEEP_STACK_BYTES);
-    return 0;
 }
 
 // While another thread collects, wait: the caller, which holds the pool's
@@ -17589,7 +17986,13 @@ fn w_wait(int ctx, int w, int ns) -> int {
     if stop_due(ctx) {
         return 0;
     }
-    if sched(ctx) != 0 {
+    let tasks = sched(ctx) != 0;
+    comptime if target::os() == "wasi" {
+        // No other thread writes a task's pipe: the queued jobs run here
+        // (`run_queued`, below).
+        tasks = false;
+    }
+    if tasks {
         let t = load64(wrapping_add(rt, RT_PIPES));
         if t != 0 {
             store64(wrapping_add(rt, RT_PIPES), load64(wrapping_add(t, TW_NEXT)));
@@ -28510,7 +28913,10 @@ fn obj_gone(int o) -> int {
         }
         let f = load64(wrapping_add(o, CORO_FIBER));
         if f != 0 {
-            let _ = stack_drop(load64(wrapping_add(f, FIBER_STACK)), GEN_STACK_BYTES);
+            if load64(wrapping_add(f, FIBER_STACK)) != 0 {
+                let _ = stack_drop(load64(wrapping_add(f, FIBER_STACK)), GEN_STACK_BYTES);
+            }
+            let _ = fiber_park_free(f);
             free(f);
         }
         return 0;

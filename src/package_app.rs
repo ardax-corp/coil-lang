@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 mod coil_runtime;
 #[cfg(not(target_family = "wasm"))]
 pub mod jit;
+#[cfg(not(target_family = "wasm"))]
 mod wasm_coil;
 
 use crate::fail_and_exit;
