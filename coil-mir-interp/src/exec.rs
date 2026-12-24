@@ -979,20 +979,40 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
             } else {
                 (*frame).ip as usize + 1
             };
+            // A `may_release` op's poll: a `drop` its release left due runs
+            // where the last owner went (#3524, #3536), once the count
+            // bookkeeping after the op is done (`defers_release_poll`).
+            let mut owed = false;
             loop {
                 let blk = &f.blocks[block];
                 while let Some(inst) = blk.insts.get(ip) {
                     (*frame).ip = ip as u32;
+                    if owed && !inst.defers_release_poll() {
+                        owed = false;
+                        if !release_poll(act, ctx) {
+                            return unwind(act, TRAP_HELPER);
+                        }
+                        regs = (*act).regs.as_mut_ptr().add((*frame).base);
+                    }
                     if DEBUG {
                         crate::debug::before(act, block, ip);
                     }
                     match step(act, ctx, f, body, block, regs, inst) {
-                        Flow::Next => ip += 1,
+                        Flow::Next => {
+                            owed |= (*ctx).has_finalizers != 0 && inst.may_release();
+                            ip += 1;
+                        }
                         Flow::Trap(code) => return unwind(act, code),
                         Flow::Entered => continue 'frame,
                     }
                 }
                 (*frame).ip = ip as u32;
+                if std::mem::take(&mut owed) {
+                    if !release_poll(act, ctx) {
+                        return unwind(act, TRAP_HELPER);
+                    }
+                    regs = (*act).regs.as_mut_ptr().add((*frame).base);
+                }
                 if DEBUG {
                     crate::debug::before(act, block, ip);
                 }
@@ -1901,6 +1921,23 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
             }
         }
         Flow::Next
+    }
+}
+
+/// The poll a `may_release` op owes: run the `drop`s due (or a collection)
+/// when the context says one is. `false` when that bailed.
+#[inline(never)]
+unsafe fn release_poll(act: *mut Activation, ctx: *mut NativeCtx) -> bool {
+    unsafe {
+        if (*ctx).gc_due == 0 {
+            return true;
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        { (*act).mixed = None; }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+        let _ = act;
+        rt::coil_native_collect(ctx);
+        (*ctx).bail == 0
     }
 }
 

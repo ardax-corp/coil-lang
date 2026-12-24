@@ -537,10 +537,17 @@ decremented in turn by the same rules (`rc_dec_children`, which reads each word'
 word or a leaf object is skipped), its weak handles clear, and its slot goes back to its size
 class. A class with `fn drop()` or a suspended closeable generator is not freed on the spot: it goes
 on `rc_due` and the next safepoint runs the `drop` (or the close) and then frees it. In a program
-with a `drop`, a body that decrements a frame's word (`RcDec`) also polls before it returns
-(`drop_polls` in `coil-native`, the MIR interpreter's `Return`), so a frame's last owner runs the
-`drop` at the end of its function, not at whatever safepoint comes next (#3209). Those bodies count
-as moving arrays and collecting; a program without a `drop` polls nowhere.
+with a `drop`, an op that may let go of a last owner (`MirInst::may_release`: `RcDec`, `RcReuse`, a
+store of a reference over the word it replaces, a host native that is neither pure nor a leaf, such
+as `vec_clear`) polls right after it, and a body holding one also polls before it returns
+(`drop_polls` and `release_poll` in `coil-native`; the MIR interpreter's step loop and `Return`). The
+helpers flag a due `drop` in the context's `gc_due` (`note_drops` in `machine/src/native.rs`; owners a
+native let go of through `&Heap` and left pending go at that poll, once the counts after the op are
+settled), so a replaced element's or a cleared vector's `drop` runs at that op, not at whatever
+safepoint comes next (#3209, #3524, #3536). The poll waits past the count bookkeeping right after
+the op (`MirInst::defers_release_poll`), so a word a host call returned has its owner first. Those
+bodies count as moving arrays and collecting; a strategy's hooks never poll, and a program without
+a `drop` polls nowhere.
 
 ## Who owns what: the insertion pass
 

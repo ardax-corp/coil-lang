@@ -1,0 +1,52 @@
+// @skip memory-gc `--runtime rust` MarkSweep runs these drops late (#3524)
+// A `drop` runs at the op that lets go of its object's last owner, so
+// code right after that op sees what the `drop` did: an element store,
+// a field store and `Vec::clear` (#3524, #3536). The `drop` grows a
+// vector the loop reads, so the loop's view of it is taken again.
+
+use tests::assert;
+
+static let log: Vec<int> = Vec::new();
+
+class Token {
+    pub id: int,
+}
+
+impl Token {
+    fn drop() {
+        log.push(self.id);
+    }
+}
+
+class Holder {
+    pub t: Token,
+}
+
+test("a replaced element drops at the store") {
+    log.clear();
+    let v: Vec<Token> = [new Token(1), new Token(2)];
+    let i = 0;
+    while i < 20 {
+        let before = log.len();
+        v[i % 2] = new Token(10 + i);
+        assert!(log.len() == before + 1);
+        i = i + 1;
+    }
+    assert!(log[0] == 1 && log[1] == 2 && log[2] == 10);
+}
+
+test("a replaced field drops at the store") {
+    log.clear();
+    let h = new Holder(new Token(5));
+    h.t = new Token(6);
+    assert!(log.len() == 1 && log[0] == 5);
+    assert!(h.t.id == 6);
+}
+
+test("clear drops the elements before it returns") {
+    log.clear();
+    let v: Vec<Token> = [new Token(7), new Token(8)];
+    v.clear();
+    assert!(log.len() == 2);
+    assert!(v.len() == 0);
+}

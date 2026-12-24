@@ -1,4 +1,3 @@
-// @xfail coil-runtime #3524 the ordinary runtime runs a drop late
 use env::{args, exit};
 use io::{stdout, write};
 use string::to_bytes;
