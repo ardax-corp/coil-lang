@@ -183,3 +183,28 @@ fn the_interpreter_takes_no_runtime() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!out.status.success());
 }
+
+/// A second run of the same source takes the module from the code cache,
+/// arguments and status as the first run's; `--no-build-cache` compiles.
+#[test]
+fn a_second_run_takes_the_cached_module() {
+    let text = "use io::sync::println;\nuse env::{args, exit};\n\nfn main() {\n    let a = match args() {\n        Result::Ok(v) => v,\n        Result::Err(_) => Vec::new(),\n    };\n    let _ = println(a[a.len() - 1]);\n    exit(7);\n}\n";
+    let (dir, file) = source("cached", text);
+    let cache = dir.join("cache");
+    let go = |extra: &[&str], last: &str| {
+        let mut cmd = coil();
+        roots(cmd.arg(&file)).args(["-A", "--runtime", "coil"]).args(extra).args(["--", last]);
+        cmd.env("XDG_CACHE_HOME", &cache).env("COIL_NATIVE_STATS", "1").current_dir(&dir).output().expect("run coil")
+    };
+    let first = go(&[], "one");
+    let second = go(&[], "two");
+    let fresh = go(&["--no-build-cache"], "three");
+    let _ = std::fs::remove_dir_all(&dir);
+    for (out, last) in [(&first, "one"), (&second, "two"), (&fresh, "three")] {
+        assert_eq!(out.status.code(), Some(7), "{}", stderr(out));
+        assert_eq!(stdout(out), format!("{last}\n"));
+    }
+    assert!(stderr(&first).contains("functions compiled on the Coil runtime"), "{}", stderr(&first));
+    assert!(stderr(&second).contains("code from the cache"), "{}", stderr(&second));
+    assert!(stderr(&fresh).contains("functions compiled on the Coil runtime"), "{}", stderr(&fresh));
+}
