@@ -1,0 +1,14 @@
+// @expected E0102 — the generic `f`, declared further down with no declared
+// result, returns `string`; a call to it at `int` is a mismatch (#3637).
+fn g() -> int {
+    let x: int = f(1);
+    return x + 1;
+}
+
+fn f<T>(T a) {
+    return "s";
+}
+
+fn main() {
+    let _ = g();
+}
