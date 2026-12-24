@@ -71,6 +71,7 @@ pub use opt_level::{EarlyFree, HintFactors, OptLevel};
 pub(crate) use stats::{note_comptime_consts, note_comptime_macros, note_hir_mir, note_hir_refused,
     note_hir_inline_refused, note_hir_inlined, note_hir_lowered,
 };
-pub use stats::{OptStats, begin_opt_stats, last_opt_stats};
+pub use stats::{MirPassStat, OptStats, begin_opt_stats, last_opt_stats};
+pub(crate) use stats::{mir_pass_timing, note_mir_body};
 
 
