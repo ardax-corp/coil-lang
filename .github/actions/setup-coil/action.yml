@@ -9,7 +9,7 @@ inputs:
   channel:
     description: >-
       Release to install: `edge` (rolling snapshot of coil-lang main, rebuilt
-      after every green CI run) or a release tag such as `v0.2.0`.
+      on every push to main) or a release tag such as `v0.2.0`.
     default: edge
   stdlib:
     description: >-
