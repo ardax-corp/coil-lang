@@ -2951,9 +2951,13 @@ impl Plan {
             _ => !(chain.len() == 1 && (fresh_ctor(out, chain[0]) || pack_site(checker, out, chain[0]) || !cow_ty(checker, out.expr(chain[0]).ty.as_ref()))),
         };
         let impure_index = chain[1..].iter().any(|&st| matches!(out.expr(st).kind, HirKind::Index { index, .. } if !pure_index(out, index)));
-        if (root_temp || impure_index)
+        // A unique of an element (`vv[i] = unique(vv[i])` before
+        // `vv[i][0] = g()`) reads it, and an index out of bounds traps
+        // there: the value runs first, as it does for any index (#3629).
+        let reads_element = chain[1..].iter().any(|&st| matches!(out.expr(st).kind, HirKind::Index { .. }));
+        if (root_temp || impure_index || reads_element)
             && let HirKind::Assign { value, .. } = out.expr(stmt).kind
-            && !pure_index(out, value)
+            && !(pure_index(out, value) && crate::hir::query::logic_eager(out, value))
             && chain.iter().all(|&st| twins_of(out, value, st).is_empty())
         {
             let t = out.temp("$cowv", out.expr(value).ty.clone());
