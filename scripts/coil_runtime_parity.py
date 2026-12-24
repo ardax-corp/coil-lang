@@ -219,13 +219,28 @@ def observe(coil, file, head, extra, timeout, cross):
                 return "refused", sorted({a or b for a, b in needs}) or [jit_err.strip().splitlines()[0][:200]]
             if cross.jit:
                 # The JIT compiles the file by its absolute path, which its
-                # messages name.
-                ends[1]["stderr"] = ends[1]["stderr"].replace(str(file.resolve()).encode(), str(file).encode())
+                # messages name, and as it runs: the package's warnings came
+                # out when it was made.
+                ends[1]["stderr"] = without_warnings(ends[1]["stderr"].replace(str(file.resolve()).encode(), str(file).encode()))
             for what in ends[0]:
                 a, b = (e[what] for e in ends)
                 if a != b and not (what == "stderr" and same_panic(a, b)):
                     return "differs", f"{told}{what}: hosted {a!r:.300}, coil {b!r:.300}"
         return "same", ""
+
+
+def without_warnings(err):
+    """`err` without the compiler's warnings and notes (`Warning: [E...]`,
+    `Info: [E...]` to the line that closes its box)."""
+    out, inside = [], False
+    for line in err.splitlines(keepends=True):
+        if not inside and line.startswith((b"Warning: [", b"Info: [")):
+            inside = True
+        if not inside:
+            out.append(line)
+        elif line.rstrip().endswith("\u256f".encode()):
+            inside = False
+    return b"".join(out)
 
 
 def runs(lines):
