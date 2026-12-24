@@ -199,6 +199,34 @@ A `comptime if` block sees only the names of blocks before it; ordinary
 functions see all. The fibers' machine code follows each C ABI, and on
 Windows it also moves the thread's stack bounds, which the system checks.
 
+## Runtime bodies in place
+
+The program's MIR never calls the runtime's bodies by name: the backend
+lowers an operation (a count, a closure call, a push) to a call of its
+helper (`coil_native_*`), which the object defines as the Coil body. So
+the runtime's bodies join the program's in Cranelift, not in MIR, and that
+is where they are inlined (`coil-native` `inline_runtime_calls`, with
+Cranelift's inliner):
+
+- Each runtime body is lowered first, then optimized on its own; one of at
+  most 48 instructions (`RT_INLINE_INSTS`) with no loop, that names no
+  stack position (`coil_rt_save`, the fibers' switches, the frame or stack
+  pointer, the pinned register's write) and makes no tail call, can be
+  taken in place.
+- A call of such a body outside a cold block takes it in place, in program
+  code and in the runtime's own bodies, with the calls it makes in turn,
+  until 2048 instructions are added to a program function (a quarter of
+  that to a runtime body). Cranelift's optimizations then see the constant
+  arguments of the call site (`how`, a count of words).
+- It is on at `-O standard` and `-O aggressive` (`AotEntryPoints::inline_runtime`);
+  `-O size`, `-O 1` and `-O 0` keep every call.
+
+Hot paths in `rt.coil` are written for it: a fast path that calls nothing
+out of line (a slow case goes to a body of its own, as `free_slot_noted`
+does), so its frame saves no register, and a test a branch rather than a
+chain of `||`. A body marked `#[inline(always)]` that returns no value has
+no `return` in it: the HIR inliner then gets its early exits wrong.
+
 ## A strategy's own hooks
 
 A `#[memory_strategy(..)]` class may bring hooks of its own
