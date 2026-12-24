@@ -2294,7 +2294,8 @@ impl<'a> Lower<'a> {
                 if self.env.coil_rt
                     && matches!(
                         (*native_id, args.len()),
-                        (common::MEM_LOAD8_ID | common::MEM_LOAD32_ID | common::MEM_LOAD64_ID, 1)
+                        (common::MEM_HEAP_ID, 0)
+                            | (common::MEM_LOAD8_ID | common::MEM_LOAD32_ID | common::MEM_LOAD64_ID, 1)
                             | (common::MEM_STORE8_ID | common::MEM_STORE32_ID | common::MEM_STORE64_ID | common::MEM_FETCH_ADD64_ID, 2)
                             | (common::MEM_CAS64_ID, 3)
                     ) =>
@@ -2304,6 +2305,11 @@ impl<'a> Lower<'a> {
                     s.c.raw(enc::I32_WRAP_I64);
                 };
                 match *native_id {
+                    // The context's heap, as native code reads it.
+                    common::MEM_HEAP_ID => {
+                        self.ctx();
+                        self.c.i64_load(machine::native::NATIVE_CTX_HEAP as u32);
+                    }
                     common::MEM_LOAD8_ID => {
                         addr(self);
                         self.c.i64_load8_u(0);

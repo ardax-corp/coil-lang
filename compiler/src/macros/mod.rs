@@ -274,12 +274,13 @@ pub fn rt_source() -> &'static str {
             src = src.replace(&format!("MSG_{name}"), &k.to_string());
         }
         // `layout(which)` is a constant of the build, so an entry read by a
-        // number only the program knows takes a function of them all.
+        // number only the program knows takes a function of them all; an
+        // unknown one is -1, as `machine::layout_value` says.
         src.push_str("\n#[no_alloc]\nfn layout_value(int i) -> int {\n");
         for k in 0..common::memory_layout::ENTRIES {
             src.push_str(&format!("    if i == {k} {{ return layout({k}); }}\n"));
         }
-        src.push_str("    return 0;\n}\n");
+        src.push_str("    return -1;\n}\n");
         src
     });
     SOURCE.as_str()
