@@ -1,8 +1,9 @@
 name: Edge
 
 # One rolling pre-release, `edge`, with the coil toolkit per host triple (the
-# same archives release-binaries builds for v* tags). It is rebuilt after every
-# green CI run on main. Each platform replaces its own files as soon as it is
+# same archives release-binaries builds for v* tags). It is rebuilt on every
+# push to main, whatever CI says about that commit: a red or jammed CI run must
+# not hold back the toolkit that libraries and spool install. Each platform replaces its own files as soon as it is
 # built and never waits for another (release-binaries.yml has the queueing), so
 # the release can hold platforms from different commits: every asset's label
 # and the table in the release notes name the commit. The `edge` tag is the
@@ -13,9 +14,7 @@ name: Edge
 # coil from source.
 
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
+  push:
     branches: [main]
   workflow_dispatch:
 
@@ -24,15 +23,9 @@ permissions:
 
 jobs:
   build:
-    # Only pushes to main: a pull request whose head branch is named `main`
-    # also reports branch `main` here.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push')
     uses: ./.github/workflows/release-binaries.yml
     with:
-      ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      ref: ${{ github.sha }}
       publish: edge
     permissions:
       contents: write
@@ -45,4 +38,4 @@ jobs:
     if: ${{ !cancelled() && needs.build.result != 'skipped' }}
     uses: ./.github/workflows/cross.yml
     with:
-      ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      ref: ${{ github.sha }}
