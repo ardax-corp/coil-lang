@@ -52,7 +52,7 @@ runs:
           apk add --no-cache build-base cmake ninja python3 linux-headers xz tar zlib-dev zlib-static
           LLD_WORK=/src/lld-work scripts/build_lld.sh llvm-src.tar.xz lld-out
         '
-        sudo chown -R "$(id -u)" lld-out
+        sudo chown -R "$(id -u)" lld-out lld-work
         file lld-out/lld
         if ! file lld-out/lld | grep -q 'statically linked'; then
           echo "::error::lld is not statically linked"; exit 1
