@@ -7,6 +7,7 @@ built `coil`.
 | Script | Finds | Oracle |
 |--------|-------|--------|
 | `fuzz.py` (with `gen.py`, `reduce.py`) | wrong output, a wrong or missing panic, an ICE, a crash or a hang on a valid program | a Python model of the language, and every configuration agreeing with it |
+| `illtyped.py` (with `gen.py`) | an ill-typed program that compiles, or a type error reported at the wrong place or with expected and found swapped | the inserted statement is certainly ill-typed, and the error must name its line |
 | `mutate.py` | a Rust panic, a crash or a hang of `coil compile` / `coil fmt` on broken source | the compiler must end in a diagnostic or a successful compile |
 
 ## Program fuzzing
@@ -31,6 +32,13 @@ Only behaviour the language documents is modelled:
   functions as values, bounded recursion, `while` / `for` with `break` and
   `continue`.
 
+The core generator also makes generic functions (`fn f<T>`, `<T: Weigh>`,
+`Box<T>`), a trait with default methods implemented for `int`, classes, a
+generic class and used as `Vec<Weigh>` trait objects, a class holding a class
+and a `Vec` of them, a payload enum with class, `Option` and `Vec` payloads,
+nested patterns over them, and assignments to nested places
+(`q.ps[i].x += e`).
+
 Each run is cheap to model, so the generator discards a program whose model
 run takes too long (a fuel limit) and draws another from the same seed.
 
@@ -53,6 +61,22 @@ report at exit); `--no-run-checks` turns both off. A finding is any of:
   (a generator bug, or a compiler gap: both are worth a look);
 - `stdout differs`, `unexpected panic`, `missing panic`, `panic message
   differs`.
+
+### Generators
+
+`--gen` picks the program generator:
+
+| `--gen` | Module | Programs |
+|---------|--------|----------|
+| `core` (default) | `gen.py` | the constructs above |
+| `data` | `gen_data.py` | `HashMap` (insert, remove, lookups, iteration in insertion order), string building, slicing and search, `float` and `float32` arithmetic and formatting (Rust `{:?}`), `Vec` sort, slices and growth. Carries the part of the stdlib it uses, so it needs no `--root` |
+| `comptime` | `gen_comptime.py` | a `core` program whose pure functions are also called from `comptime f(…)` and `const C: int = f(…);`: compile-time evaluation must agree with the run |
+
+`comptime` only calls functions that are pure by the compiler's static effect
+summary (no output, no closures or generator values, no calls that return a
+`Result`), so a `reject` with E0134 there is either a generator gap or an
+effect summary that is wrong about a pure function. Non-`core` findings are
+not reduced (`reduce.py` works on the `core` AST).
 
 ### Configurations
 
@@ -132,6 +156,21 @@ E0131, a constant out of `0..=255` `as byte` is a compile error). Run a few
 hundred seeds on `native-O0` first: anything every configuration rejects or
 disagrees on is usually the generator.
 
+## Type error fuzzing
+
+`illtyped.py` takes a `core` program, inserts one statement that is certainly
+ill-typed (a string added to an `int`, a wrong argument count, an unknown name or
+method, a non-`bool` condition, a wrong payload, …) after a random
+statement of a function body, and compiles it. A finding is a program that
+compiles, an error with the wrong code, or a parse error (E0001), an error whose location is
+not the inserted line, or a mismatch whose `expected` and `found` are swapped.
+Warnings are ignored.
+
+```sh
+python3 scripts/fuzz/illtyped.py --coil target/release/coil --seeds 0:600 -j 4
+python3 scripts/fuzz/illtyped.py --coil target/release/coil --replay 17
+```
+
 ## Front-end crash fuzzing
 
 `mutate.py` takes `.coil` files from `tests/`, `examples/` and the stdlib,
@@ -155,3 +194,12 @@ Each crash is written to `--out` (default `fuzz-findings/mutate/`) as
 | [#3592](https://github.com/ardax-corp/coil-lang/issues/3592) | `format("%v", Vec::new())`: E0801 with no location (now E0300 at the argument) |
 | [#3594](https://github.com/ardax-corp/coil-lang/issues/3594) | an unused `(int, int)` parameter of an inlined callee with a loop that breaks: ICE at -O1 and above |
 | [#3595](https://github.com/ardax-corp/coil-lang/issues/3595) | a trait call on an enum constructor in a match on a constant enum: ICE at -O0 |
+| [#3607](https://github.com/ardax-corp/coil-lang/issues/3607) | a call with too many arguments to a function defined later went unreported |
+| [#3608](https://github.com/ardax-corp/coil-lang/issues/3608) | a self-recursive call with a missing argument was not checked against the signature |
+| [#3609](https://github.com/ardax-corp/coil-lang/issues/3609) | a `while` condition mismatch reported expected and found swapped |
+| [#3610](https://github.com/ardax-corp/coil-lang/issues/3610) | a trait method on an enum receiver counted as unknown effects (E0134 in `const`) |
+| [#3611](https://github.com/ardax-corp/coil-lang/issues/3611) | a local `Vec` returned inside a variant counted as a write to an argument |
+| [#3617](https://github.com/ardax-corp/coil-lang/issues/3617) | an argument written by the callee was not pinned when a later argument kept it |
+| [#3618](https://github.com/ardax-corp/coil-lang/issues/3618) | the count pair of a share's word was cancelled: a leak |
+| [#3622](https://github.com/ardax-corp/coil-lang/issues/3622), [#3623](https://github.com/ardax-corp/coil-lang/issues/3623), [#3624](https://github.com/ardax-corp/coil-lang/issues/3624), [#3632](https://github.com/ardax-corp/coil-lang/issues/3632) | nested patterns: a binding in a constant match, nested niche payloads, a variant pattern on an `int` |
+| [#3625](https://github.com/ardax-corp/coil-lang/issues/3625), [#3626](https://github.com/ardax-corp/coil-lang/issues/3626), [#3628](https://github.com/ardax-corp/coil-lang/issues/3628) | trait objects: a pack in dead code, compound elements of a literal, a pack sharing the class object |
