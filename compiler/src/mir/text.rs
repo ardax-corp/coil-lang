@@ -451,6 +451,7 @@ fn write_inst(f: &mut std::fmt::Formatter<'_>, func: &MirFunc, inst: &MirInst) -
             let op = if *ne { "strne" } else { "streq" };
             write!(f, "{dest} = {op}{} {lhs}, {rhs}", if *strings { ".str" } else { "" })
         }
+        MirInst::Select { dest, ty, cond, then, els } => write!(f, "{dest} = select.{ty} {cond}, {then}, {els}"),
         MirInst::Phi { dest, ty, args } => {
             write!(f, "{dest} = phi.{ty} [")?;
             for (i, (b, v)) in args.iter().enumerate() {
@@ -934,6 +935,16 @@ impl<'a> Parser<'a> {
                 to,
                 src,
             });
+        }
+        if let Some(rest) = op.strip_prefix("select.") {
+            let ty = MirTy::parse(rest).ok_or_else(|| ParseError(op.clone()))?;
+            let cond = self.value()?;
+            self.expect(',')?;
+            let then = self.value()?;
+            self.expect(',')?;
+            let els = self.value()?;
+            ensure_ty(types, dest, ty);
+            return Ok(MirInst::Select { dest, ty, cond, then, els });
         }
         if let Some(rest) = op.strip_prefix("phi.") {
             let ty = MirTy::parse(rest).ok_or_else(|| ParseError(op.clone()))?;

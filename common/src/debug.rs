@@ -442,6 +442,11 @@ pub const MIR_SECTION_NO_FORMAT_OP_FORMAT: u8 = 32;
 /// The two format-32 lineages have different layouts and native tables.
 pub const MIR_SECTION_REGION_ALLOCS_FORMAT: u8 = 33;
 
+/// The first MIR section format with `Select` (archive 9.2): tag 68, a
+/// number word picked by a `bool`. A reader refuses format 33, which has
+/// no such tag.
+pub const MIR_SECTION_SELECT_FORMAT: u8 = 34;
+
 /// Append `scopes` as a MIR section stores them: a count, then per scope
 /// the callee's name (length, UTF-8), the call's file, start, end and
 /// scope and an `at_call` byte; little-endian `u32`s.

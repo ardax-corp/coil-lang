@@ -106,6 +106,7 @@ unsafe fn run(body: usize, ctx: *const u64, a: u64, b: u64) -> u64 {
                 MirInst::Cmp {
                     dest, op, lhs, rhs, ..
                 } => (dest, exec::icmp(*op, v(*lhs) as i64, v(*rhs) as i64) as u64),
+                MirInst::Select { dest, cond, then, els, .. } => (dest, if v(*cond) != 0 { v(*then) } else { v(*els) }),
                 MirInst::Unary {
                     dest,
                     op: MirUnaryOp::Not,

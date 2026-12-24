@@ -505,6 +505,17 @@ pub enum MirInst {
         ty: MirTy,
         args: Vec<(BlockId, ValueId)>,
     },
+    /// `then` when `cond` (a `bool`) holds, else `els`: one number word
+    /// (`ty` is `i64`, `f64` or `bool`, never a word that may hold an
+    /// object). Pure, never traps; `form_selects` makes it of a small
+    /// value-picking diamond, and native code emits a conditional move.
+    Select {
+        dest: ValueId,
+        ty: MirTy,
+        cond: ValueId,
+        then: ValueId,
+        els: ValueId,
+    },
     /// HostInvoke edge. W4 math/packed/axpy may emit dense (box at the
     /// edge). I6 types other natives as barriers; impure never hoists.
     HostInvoke {
@@ -1360,6 +1371,7 @@ impl MirInst {
             | Self::Unary { dest, .. }
             | Self::Cast { dest, .. }
             | Self::Phi { dest, .. }
+            | Self::Select { dest, .. }
             | Self::HostInvoke { dest, .. }
             | Self::Ffi { dest, .. }
             | Self::ExternCall { dest, .. }
@@ -1417,6 +1429,7 @@ impl MirInst {
             | Self::Unary { dest, .. }
             | Self::Cast { dest, .. }
             | Self::Phi { dest, .. }
+            | Self::Select { dest, .. }
             | Self::HostInvoke { dest, .. }
             | Self::Ffi { dest, .. }
             | Self::ExternCall { dest, .. }
@@ -1532,6 +1545,7 @@ impl MirInst {
             Self::Const { .. } | Self::Probe { .. } => SmallVec::new(),
             Self::Bin { lhs, rhs, .. } | Self::Cmp { lhs, rhs, .. } | Self::StrEq { lhs, rhs, .. } => smallvec![*lhs, *rhs],
             Self::Unary { src, .. } | Self::Cast { src, .. } => smallvec![*src],
+            Self::Select { cond, then, els, .. } => smallvec![*cond, *then, *els],
             Self::Phi { args, .. } => args.iter().map(|(_, v)| *v).collect(),
             Self::HostInvoke { args, .. } | Self::Ffi { args, .. } | Self::ExternCall { args, .. } | Self::Call { args, .. } => SmallVec::from_slice(args),
             Self::CallIndirect { callee, args, .. } => args.iter().copied().chain([*callee]).collect(),
@@ -1589,6 +1603,11 @@ impl MirInst {
                 *rhs = map(*rhs);
             }
             Self::Unary { src, .. } | Self::Cast { src, .. } => *src = map(*src),
+            Self::Select { cond, then, els, .. } => {
+                *cond = map(*cond);
+                *then = map(*then);
+                *els = map(*els);
+            }
             Self::Phi { args, .. } => {
                 for (_, v) in args.iter_mut() {
                     *v = map(*v);

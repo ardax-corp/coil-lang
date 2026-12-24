@@ -1284,6 +1284,10 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 let t = if *ty == MirTy::F64 { fcmp(*op, f64::from_bits(a), f64::from_bits(b)) } else { icmp(*op, a as i64, b as i64) };
                 set!(*dest, u64::from(t));
             }
+            MirInst::Select { dest, cond, then, els, .. } => {
+                let w = if get!(*cond) != 0 { get!(*then) } else { get!(*els) };
+                set!(*dest, w);
+            }
             MirInst::Unary { dest, op, src } => {
                 let a = get!(*src);
                 let x = match (op, ty_of(f, *src)) {

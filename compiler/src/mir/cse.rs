@@ -368,7 +368,8 @@ fn pre_safe(func: &MirFunc, key: &ExprKey) -> bool {
         ExprKey::Bin { .. }
         | ExprKey::Cmp { .. }
         | ExprKey::Unary { .. }
-        | ExprKey::Cast { .. } => true,
+        | ExprKey::Cast { .. }
+        | ExprKey::Select { .. } => true,
     }
 }
 
@@ -383,6 +384,7 @@ fn key_ty(func: &MirFunc, key: &ExprKey) -> Option<MirTy> {
         } => MirTy::Bool,
         ExprKey::Unary { src, .. } => func.ty(src),
         ExprKey::Cast { to, .. } => to,
+        ExprKey::Select { ty, .. } => ty,
     })
 }
 
@@ -391,6 +393,7 @@ fn key_operands(key: &ExprKey) -> Vec<ValueId> {
         ExprKey::Const(_) => Vec::new(),
         ExprKey::Bin { a, b, .. } | ExprKey::Cmp { a, b, .. } => vec![a, b],
         ExprKey::Unary { src, .. } | ExprKey::Cast { src, .. } => vec![src],
+        ExprKey::Select { c, t, e, .. } => vec![c, t, e],
     }
 }
 
@@ -412,6 +415,7 @@ fn inst_from_key(key: ExprKey, dest: ValueId) -> MirInst {
             rhs: b,
         },
         ExprKey::Unary { op, src } => MirInst::Unary { dest, op, src },
+        ExprKey::Select { ty, c, t, e } => MirInst::Select { dest, ty, cond: c, then: t, els: e },
         ExprKey::Cast { kind, to, src } => MirInst::Cast {
             dest,
             kind,
@@ -539,6 +543,12 @@ enum ExprKey {
         to: MirTy,
         src: ValueId,
     },
+    Select {
+        ty: MirTy,
+        c: ValueId,
+        t: ValueId,
+        e: ValueId,
+    },
 }
 
 fn expr_key(inst: &MirInst) -> Option<ExprKey> {
@@ -566,6 +576,7 @@ fn expr_key(inst: &MirInst) -> Option<ExprKey> {
         }
         MirInst::Unary { op, src, .. } => ExprKey::Unary { op, src },
         MirInst::Cast { kind, to, src, .. } => ExprKey::Cast { kind, to, src },
+        MirInst::Select { ty, cond, then, els, .. } => ExprKey::Select { ty, c: cond, t: then, e: els },
         MirInst::Phi { .. }
         | MirInst::HostInvoke { .. }
         | MirInst::Ffi { .. }
