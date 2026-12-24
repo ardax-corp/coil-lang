@@ -1,0 +1,228 @@
+// Frame slots (docs/internals/auto-regions.md, step 6): an object of
+// numbers that its body and the calls it makes only read in place lives
+// in its body's frame, not the heap. What a callee keeps, returns or stores
+// elsewhere stays the heap's, so no two values share a slot.
+// @skip memory-none drops of objects nothing frees
+// @skip memory-gc drops run at the next collection under MarkSweep
+// @skip memory-arena drops of objects an Arena program frees at heap end
+use tests::assert;
+use gc::heap_bytes;
+
+static let DROPS: int = 0;
+
+static let KEPT: Vec<Vec2> = [];
+
+class Vec2 {
+    pub x: float,
+    pub y: float,
+}
+
+class Pair {
+    pub a: int,
+    pub b: int,
+}
+
+class Box {
+    pub v: Vec2,
+}
+
+class Token {
+    pub id: int,
+}
+
+impl Token {
+    fn drop() {
+        DROPS += self.id;
+    }
+}
+
+enum Shape {
+    Dot(int),
+    Line(int, int),
+}
+
+#[inline(never)]
+fn dot(Vec2 a, Vec2 b) -> float {
+    return a.x * b.x + a.y * b.y;
+}
+
+// Borrows `a` through a call of its own.
+#[inline(never)]
+fn twice(Vec2 a) -> float {
+    return dot(a, a) * 2.0;
+}
+
+#[inline(never)]
+fn same(Vec2 a) -> Vec2 {
+    return a;
+}
+
+#[inline(never)]
+fn keep(Vec<Vec2> into, Vec2 a) {
+    into.push(a);
+}
+
+#[inline(never)]
+fn hold(Box b, Vec2 a) {
+    b.v = a;
+}
+
+#[inline(never)]
+fn stash(Vec2 a) {
+    KEPT.push(a);
+}
+
+#[inline(never)]
+fn bump(Pair p) {
+    p.a = p.a + 1;
+}
+
+#[inline(never)]
+fn area(Shape s) -> int {
+    return match s {
+        Shape::Dot(_) => 0,
+        Shape::Line(a, b) => a * b,
+    };
+}
+
+#[inline(never)]
+fn depth(Pair p, int n) -> int {
+    if n == 0 {
+        return p.a + p.b;
+    }
+    return depth(p, n - 1) + 1;
+}
+
+#[inline(never)]
+fn id_of(Token t) -> int {
+    return t.id;
+}
+
+test("an object a callee only reads gives the same results") {
+    let s = 0.0;
+    for i in 0..1000 {
+        let f = i as float;
+        s = s + dot(new Vec2(f, 1.0), new Vec2(2.0, f)) + twice(new Vec2(f, 0.0));
+    }
+    assert!(s == 1498500.0 + 665667000.0);
+}
+
+test("objects a callee only reads leave the heap as it was") {
+    let s = 0.0;
+    for i in 0..100 {
+        s = s + dot(new Vec2(i as float, 1.0), new Vec2(1.0, 1.0));
+    }
+    let before = heap_bytes();
+    for i in 0..100000 {
+        s = s + dot(new Vec2(i as float, 1.0), new Vec2(1.0, 1.0));
+    }
+    assert!(heap_bytes() < before + 65536);
+    assert!(s > 0.0);
+}
+
+test("an object a callee hands back is the heap's") {
+    let out: Vec<Vec2> = [];
+    for i in 0..10 {
+        out.push(same(new Vec2(i as float, 0.0)));
+    }
+    let t = 0.0;
+    for v in out {
+        t = t + v.x;
+    }
+    assert!(t == 45.0);
+}
+
+test("an object a callee pushes into a vector is the heap's") {
+    let out: Vec<Vec2> = [];
+    for i in 0..10 {
+        keep(out, new Vec2(i as float, 0.0));
+    }
+    let t = 0.0;
+    for v in out {
+        t = t + v.x;
+    }
+    assert!(t == 45.0);
+}
+
+test("an object a callee stores in another object is the heap's") {
+    let b = new Box(new Vec2(0.0, 0.0));
+    let boxes: Vec<Box> = [];
+    for i in 0..5 {
+        let nb = new Box(new Vec2(0.0, 0.0));
+        hold(nb, new Vec2(i as float, 1.0));
+        boxes.push(nb);
+    }
+    hold(b, new Vec2(7.0, 7.0));
+    let t = 0.0;
+    for x in boxes {
+        t = t + x.v.x;
+    }
+    assert!(t == 10.0);
+    assert!(b.v.x == 7.0);
+}
+
+test("an object a callee keeps in a static is the heap's") {
+    for i in 0..4 {
+        stash(new Vec2(i as float, 0.0));
+    }
+    let t = 0.0;
+    for v in KEPT {
+        t = t + v.x;
+    }
+    assert!(t == 6.0);
+}
+
+test("an object kept past the next pass of its loop is the heap's") {
+    let prev = new Vec2(-1.0, 0.0);
+    let ok = true;
+    for i in 0..10 {
+        let cur = new Vec2(i as float, 0.0);
+        if dot(prev, new Vec2(1.0, 0.0)) != (i as float) - 1.0 {
+            ok = false;
+        }
+        prev = cur;
+    }
+    assert!(ok);
+}
+
+test("a callee's write to a borrowed object is seen after the call") {
+    let t = 0;
+    for i in 0..10 {
+        let p = new Pair(i, 0);
+        bump(p);
+        bump(p);
+        t = t + p.a;
+    }
+    assert!(t == 45 + 20);
+}
+
+test("an enum of numbers a callee only reads") {
+    let t = 0;
+    for i in 0..10 {
+        t = t + area(Shape::Line(i, 2)) + area(Shape::Dot(i));
+    }
+    assert!(t == 90);
+}
+
+test("a recursive callee borrows its parameter") {
+    let t = 0;
+    for i in 0..10 {
+        t = t + depth(new Pair(i, 1), 3);
+    }
+    assert!(t == 45 + 10 + 30);
+}
+
+#[inline(never)]
+fn tokens() -> int {
+    let t = 0;
+    for i in 1..5 {
+        t = t + id_of(new Token(i));
+    }
+    return t;
+}
+
+test("an object with a drop runs it") {
+    let before = DROPS;
+    assert!(tokens() == 10);
+    assert!(DROPS == before + 10);
+}
