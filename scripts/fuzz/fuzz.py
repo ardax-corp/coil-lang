@@ -33,6 +33,16 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gen  # noqa: E402
 import reduce as reducer  # noqa: E402
 
+# Program generators: --gen NAME picks one. Each module has
+# `generate(seed, size) -> (program, (stdout lines, panic or None))`, where the
+# program has `.src()`. Only "core" (gen.py) has a reducer.
+GENERATORS = {"core": "gen"}
+
+
+def generator(name):
+    import importlib
+    return importlib.import_module(GENERATORS[name])
+
 # name -> extra flags for `coil FILE`. "aot" is handled on its own.
 CONFIGS = {
     "native-O2": [],
@@ -188,9 +198,9 @@ def check_program(coil, prog, exp, configs, timeout, keep_dir=None):
 
 
 def fuzz_one(args):
-    coil, seed, size, configs, timeout = args
+    coil, seed, size, configs, timeout, gname = args
     sys.setrecursionlimit(20000)
-    prog, exp = gen.generate(seed, size)
+    prog, exp = generator(gname).generate(seed, size)
     res = check_program(coil, prog, exp, configs, timeout)
     bad = {c: (o.to_json(), v) for c, (o, v) in res.items() if v}
     return seed, bad, exp
@@ -235,6 +245,7 @@ def main():
     ap.add_argument("--timeout", type=float, default=20.0)
     ap.add_argument("--out", default="fuzz-findings")
     ap.add_argument("--no-reduce", action="store_true")
+    ap.add_argument("--gen", default="core", help="program generator: " + ", ".join(GENERATORS))
     a = ap.parse_args()
     sys.setrecursionlimit(20000)
     coil = os.path.abspath(a.coil)
@@ -243,8 +254,14 @@ def main():
         if c not in CONFIGS:
             ap.error("unknown config %s" % c)
 
+    if a.gen not in GENERATORS:
+        ap.error("unknown generator %s" % a.gen)
+    g = generator(a.gen)
+    if a.gen != "core":
+        a.no_reduce = True
+
     if a.replay is not None:
-        prog, exp = gen.generate(a.replay, a.size)
+        prog, exp = g.generate(a.replay, a.size)
         res = check_program(coil, prog, exp, configs, a.timeout)
         print("expected panic: %s, %d lines" % (exp[1], len(exp[0])))
         for c, (o, v) in res.items():
@@ -272,7 +289,7 @@ def main():
                 s = next(seeds)
             except StopIteration:
                 return False
-            pending[pool.submit(fuzz_one, (coil, s, a.size, configs, a.timeout))] = s
+            pending[pool.submit(fuzz_one, (coil, s, a.size, configs, a.timeout, a.gen))] = s
             return True
 
         for _ in range(a.jobs * 2):
@@ -297,7 +314,7 @@ def main():
                 stats["findings"] += 1
                 first = sig not in groups
                 groups.setdefault(sig, []).append(seed)
-                prog, _ = gen.generate(seed, a.size)
+                prog, _ = g.generate(seed, a.size)
                 d = save_finding(a.out, seed, a.size, bad, exp, prog)
                 print("seed %d: %s%s -> %s" % (seed, "NEW " if first else "", "; ".join(
                     "%s %s" % (c, v) for c, (_, v) in sorted(bad.items())), d), flush=True)
