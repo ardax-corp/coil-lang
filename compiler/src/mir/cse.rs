@@ -103,6 +103,55 @@ pub fn cse(func: &mut MirFunc) -> usize {
     apply_subst(func, &subst)
 }
 
+/// Drops a number field's store that a later store of the same field of
+/// the same object word overwrites in its block, with nothing between that
+/// could see the first one's number: no read of that slot (of any object),
+/// no call or native that may read the heap, no allocation or safepoint (a
+/// finalizer may run there), and nothing that may trap (a cleanup pad or a
+/// caller may read the field after the unwind). A counted store moves
+/// counts and stays. Returns how many stores it removed.
+pub fn dead_field_stores(func: &mut MirFunc) -> usize {
+    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+    for bi in 0..func.blocks.len() {
+        let mut dead: HashSet<usize> = HashSet::new();
+        // The last store of each (object, slot) nothing has seen since.
+        let mut pending: HashMap<(ValueId, u32), usize> = HashMap::new();
+        let block = &func.blocks[bi];
+        for (i, inst) in block.insts.iter().enumerate() {
+            match *inst {
+                MirInst::HeapFieldStore { object, index, scalar: true, owned: None, .. } => {
+                    if let Some(prev) = pending.insert((object, index), i) {
+                        dead.insert(prev);
+                    }
+                }
+                // A read of the slot may be of the same object under
+                // another word.
+                MirInst::ProductLoad { slot, .. } => pending.retain(|&(_, s), _| s != slot),
+                MirInst::Const { .. } | MirInst::Cmp { .. } | MirInst::Cast { .. } => {}
+                MirInst::Bin { .. } | MirInst::Unary { .. } if !inst.may_trap(func) => {}
+                MirInst::HostInvoke { .. } if host_key(inst, &|v| func.ty(v)).is_some() => {}
+                _ => pending.clear(),
+            }
+        }
+        if dead.is_empty() {
+            continue;
+        }
+        let block = &mut func.blocks[bi];
+        for &i in &dead {
+            if let MirInst::HeapFieldStore { dest, value, .. } = block.insts[i] {
+                subst.insert(dest, value);
+            }
+        }
+        let mut at = 0;
+        block.insts.retain(|_| {
+            at += 1;
+            !dead.contains(&(at - 1))
+        });
+    }
+    func.replace_uses(&subst);
+    subst.len()
+}
+
 /// A scalar heap read or pure call, for [`cse`].
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum ReadKey {
@@ -1139,5 +1188,64 @@ bb0:
         assert_eq!(gvn(&mut g), 0);
         assert_eq!(hosts(&g), 2, "{g}");
         assert!(g.blocks[0].insts.is_empty(), "{g}");
+    }
+
+    fn stores(f: &MirFunc) -> usize {
+        count(f, |i| matches!(i, MirInst::HeapFieldStore { .. }))
+    }
+
+    fn field_stores(between: &str) -> MirFunc {
+        let text = format!(
+            "func @f(v0: heapref, v1: heapref, v2: i64) -> i64 {{\nbb0:\n    v3 = heapsetfield.num v0, v2, 4\n{between}\n    v5 = heapsetfield.num v0, v2, 4\n    return v2\n}}\n"
+        );
+        let f = crate::mir::parse_func(&text).expect(&text);
+        f.verify().unwrap();
+        f
+    }
+
+    /// A number store the next store of the same field overwrites, with
+    /// only arithmetic and reads of other slots between, is dropped.
+    #[test]
+    fn an_overwritten_number_store_is_dropped() {
+        let mut f = field_stores("    v6 = iconst.i64 1\n    v7 = productload v1, 3\n    v8 = heapsetfield.num v1, v2, 4\n    v9 = icmp.slt v7, v6");
+        assert_eq!(dead_field_stores(&mut f), 1);
+        f.verify().unwrap();
+        assert_eq!(stores(&f), 2, "{f}");
+        let first = f.blocks[0].insts.iter().position(|i| matches!(i, MirInst::HeapFieldStore { .. })).unwrap();
+        assert!(matches!(f.blocks[0].insts[first], MirInst::HeapFieldStore { object: ValueId(1), .. }), "{f}");
+    }
+
+    /// A read of the slot (of any object), a call, a trapping op or a
+    /// counted store between keeps the first store.
+    #[test]
+    fn a_store_something_may_see_stays() {
+        for between in [
+            "    v6 = productload v1, 4",
+            "    v6 = call.i64 7 v2",
+            "    v6 = iadd v2, v2",
+            "    v6 = heapsetfield.slot v1, v0, 2",
+            "    v6 = host.clock_mono_nanos",
+            "    v6 = alloc.enum[1] 0, v2",
+        ] {
+            let mut f = field_stores(between);
+            assert_eq!(dead_field_stores(&mut f), 0, "{between}");
+            assert_eq!(stores(&f), if between.contains("heapsetfield") { 3 } else { 2 }, "{f}");
+        }
+        // Another slot or another object word overwrites nothing.
+        let text = "func @f(v0: heapref, v1: heapref, v2: i64) -> i64 {\nbb0:\n    v3 = heapsetfield.num v0, v2, 4\n    v4 = heapsetfield.num v1, v2, 4\n    v5 = heapsetfield.num v0, v2, 5\n    return v2\n}\n";
+        let mut f = crate::mir::parse_func(text).expect(text);
+        assert_eq!(dead_field_stores(&mut f), 0);
+        assert_eq!(stores(&f), 3);
+    }
+
+    /// The dropped store's word reads as the stored number.
+    #[test]
+    fn a_dropped_stores_word_reads_its_value() {
+        let text = "func @f(v0: heapref, v2: i64, v9: i64) -> i64 {\nbb0:\n    v3 = heapsetfield.num v0, v2, 4\n    v5 = heapsetfield.num v0, v9, 4\n    return v3\n}\n";
+        let mut f = crate::mir::parse_func(text).expect(text);
+        f.verify().unwrap();
+        assert_eq!(dead_field_stores(&mut f), 1);
+        f.verify().unwrap();
+        assert!(matches!(f.blocks[0].term, Some(super::super::inst::Terminator::Return { lo: Some(ValueId(2)), .. })), "{f}");
     }
 }

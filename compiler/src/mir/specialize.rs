@@ -113,6 +113,11 @@ fn passes(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions, p: &mut Passes
         check_after(func, "strength_reduce");
         p.run(func, "cse", crate::mir::cse);
         check_after(func, "cse");
+        // `self.n = a; ...; self.n = b` in one block: the first store is
+        // never read.
+        if crate::mir::dead_field_stores(func) > 0 {
+            check_after(func, "dead_field_stores");
+        }
         // Values GVN shares across blocks make reads equal that were not
         // (`v[t + 1]` with `t + 1` computed again in a branch): a second
         // CSE shares those (#3099).
