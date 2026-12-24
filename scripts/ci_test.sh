@@ -19,8 +19,9 @@ shift
 
 # About half of the suite's run time on a 4-core Linux runner (2026-12),
 # split in two. On windows-gnu (2026-12-23): package_cli 19 min and
-# pipeline about 9; auto_par_cli 25 and debug_cli 5.
-SHARD1="package_cli pipeline"
+# pipeline about 9; auto_par_cli 25 and debug_cli 5. coil_runtime_cli took 5
+# to 10 (12-24), which put shard 3 past its hour on a slow runner.
+SHARD1="package_cli pipeline coil_runtime_cli"
 SHARD4="auto_par_cli debug_cli"
 
 # Every integration test target in the workspace. `cargo metadata` prints a
