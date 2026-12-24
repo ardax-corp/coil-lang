@@ -4176,6 +4176,10 @@ comptime if target::os() == "wasi" {
             store64(environ_at(), wasi_list(load32(s), load32(wrapping_add(s, 4)), true));
         }
         let _ = wasi_preopens();
+        // No worker threads (`em_set_worker_threads(0)`): a wait runs the
+        // queued `thread::spawn` jobs here, one after another
+        // (`run_queued`), as the runner's reactor does.
+        store64(wrapping_add(coil_rt_global(), G_WORKERS), 1);
         return init(ctx, argc, argv);
     }
 
@@ -4255,10 +4259,40 @@ comptime if target::os() == "wasi" {
         return 0;
     }
 
-    // A wait no other thread can end.
+    #[no_alloc]
+    fn wasi_pthread_mutex_destroy(int m) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_cond_destroy(int c) -> int {
+        return 0;
+    }
+
+    // A wait no other thread can end: the queued jobs, which a wait runs
+    // first (`run_queued`), did not.
     #[no_alloc]
     fn wasi_pthread_cond_wait(int c, int m) -> int {
         return wasi_stuck(em_text(MSG_WASI_THREADS));
+    }
+
+    // Nothing ends it but the time: it is up (`ETIMEDOUT`), and the
+    // caller looks again.
+    #[no_alloc]
+    fn wasi_pthread_cond_timedwait(int c, int m, int until) -> int {
+        return 110;
+    }
+
+    // One thread: the callback's context `run_queued` looks for is never
+    // set.
+    #[no_alloc]
+    fn wasi_pthread_getspecific(int key) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_setspecific(int key, int v) -> int {
+        return 0;
     }
 
     #[no_alloc]
@@ -4287,8 +4321,8 @@ comptime if target::os() == "wasi" {
         return 11;
     }
 
-    // No stacks to switch: a package with generators or tasks is refused
-    // (`coil-wasm`'s `coil_rt`), so these are never reached.
+    // No stacks to switch: generators and tasks park their frames
+    // (`wasm_gen_run`, `wasm_task_run`), so these are never reached.
     #[no_alloc]
     fn wasi_coil_rt_fiber_start(int rec, int top, int code, int ctx, int words) -> int {
         return wasi_stuck(em_text(MSG_WASI_FIBERS));
@@ -17792,51 +17826,57 @@ fn th_start(int ctx) -> int {
 // its workers (`worker` 1) at its end, and starts them as the host says.
 #[no_alloc]
 fn th_launch(int ctx, int code, int worker) -> int {
-    let from = state(ctx);
-    let embed = worker != 0 && load64(wrapping_add(home(from), RT_EMBED)) != 0;
-    let s = stack_make(DEEP_STACK_BYTES);
-    if s == 0 {
+    comptime if target::os() == "wasi" {
+        // One thread: the jobs run where they are waited for
+        // (`run_queued`).
+        return 0;
+    } else {
+        let from = state(ctx);
+        let embed = worker != 0 && load64(wrapping_add(home(from), RT_EMBED)) != 0;
+        let s = stack_make(DEEP_STACK_BYTES);
+        if s == 0 {
+            return 0;
+        }
+        let c = th_context(ctx);
+        let limit = wrapping_add(s, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
+        store64(wrapping_add(load64(wrapping_add(c, LAYOUT_CTX_RT)), RT_LIMIT), limit);
+        store64(wrapping_add(load64(wrapping_add(c, LAYOUT_CTX_RT)), RT_STACK), s);
+        // The thread's attributes take at most 64 bytes, its id 8.
+        let a = calloc(1, 128);
+        if a == 0 {
+            out_of_memory();
+        }
+        let r = 0;
+        if embed && host_starts(ctx) {
+            store64(wrapping_add(state(c), RT_THREAD), code);
+            r = host_start(ctx, coil_rt_code_em_thread(), c, 1);
+        } else {
+            let _ = pthread_attr_init(a);
+            let _ = pthread_attr_setstack(a, s, DEEP_STACK_BYTES);
+            if !embed || THREADS_MOVE {
+                let _ = pthread_attr_setdetachstate(a, THREAD_DETACHED);
+            }
+            if THREADS_MOVE {
+                store64(wrapping_add(state(c), RT_THREAD), code);
+                code = coil_rt_code_em_thread();
+            }
+            r = c_int(pthread_create(wrapping_add(a, 96), a, code, c));
+            let _ = pthread_attr_destroy(a);
+            if r == 0 && embed && !THREADS_MOVE {
+                store64(wrapping_add(state(c), RT_THREAD), load64(wrapping_add(a, 96)));
+            }
+        }
+        free(a);
+        if r == 0 {
+            return c;
+        }
+        let crt = load64(wrapping_add(c, LAYOUT_CTX_RT));
+        free(load64(wrapping_add(crt, RT_LANES)));
+        free(load64(wrapping_add(crt, RT_NUMS)));
+        free(c);
+        let _ = stack_drop(s, DEEP_STACK_BYTES);
         return 0;
     }
-    let c = th_context(ctx);
-    let limit = wrapping_add(s, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
-    store64(wrapping_add(load64(wrapping_add(c, LAYOUT_CTX_RT)), RT_LIMIT), limit);
-    store64(wrapping_add(load64(wrapping_add(c, LAYOUT_CTX_RT)), RT_STACK), s);
-    // The thread's attributes take at most 64 bytes, its id 8.
-    let a = calloc(1, 128);
-    if a == 0 {
-        out_of_memory();
-    }
-    let r = 0;
-    if embed && host_starts(ctx) {
-        store64(wrapping_add(state(c), RT_THREAD), code);
-        r = host_start(ctx, coil_rt_code_em_thread(), c, 1);
-    } else {
-        let _ = pthread_attr_init(a);
-        let _ = pthread_attr_setstack(a, s, DEEP_STACK_BYTES);
-        if !embed || THREADS_MOVE {
-            let _ = pthread_attr_setdetachstate(a, THREAD_DETACHED);
-        }
-        if THREADS_MOVE {
-            store64(wrapping_add(state(c), RT_THREAD), code);
-            code = coil_rt_code_em_thread();
-        }
-        r = c_int(pthread_create(wrapping_add(a, 96), a, code, c));
-        let _ = pthread_attr_destroy(a);
-        if r == 0 && embed && !THREADS_MOVE {
-            store64(wrapping_add(state(c), RT_THREAD), load64(wrapping_add(a, 96)));
-        }
-    }
-    free(a);
-    if r == 0 {
-        return c;
-    }
-    let crt = load64(wrapping_add(c, LAYOUT_CTX_RT));
-    free(load64(wrapping_add(crt, RT_LANES)));
-    free(load64(wrapping_add(crt, RT_NUMS)));
-    free(c);
-    let _ = stack_drop(s, DEEP_STACK_BYTES);
-    return 0;
 }
 
 // While another thread collects, wait: the caller, which holds the pool's
@@ -17888,7 +17928,13 @@ fn w_wait(int ctx, int w, int ns) -> int {
     if stop_due(ctx) {
         return 0;
     }
-    if sched(ctx) != 0 {
+    let tasks = sched(ctx) != 0;
+    comptime if target::os() == "wasi" {
+        // No other thread writes a task's pipe: the queued jobs run here
+        // (`run_queued`, below).
+        tasks = false;
+    }
+    if tasks {
         let t = load64(wrapping_add(rt, RT_PIPES));
         if t != 0 {
             store64(wrapping_add(rt, RT_PIPES), load64(wrapping_add(t, TW_NEXT)));

@@ -31,6 +31,7 @@ pub(super) fn module(pipeline: &mut Pipeline, bodies: &[NativeBody], program: &A
         born_at: rt.born_at,
         task_main: rt.task_main,
         cycles_at: rt.cycles_at,
+        threads_at: rt.threads_at,
         trace_sites: rt.trace_sites,
         global_bytes: rt.global_bytes,
         class_slots: rt.class_slots,

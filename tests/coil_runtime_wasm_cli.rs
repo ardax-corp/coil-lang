@@ -122,8 +122,9 @@ fn import_modules(wasm: &[u8]) -> Vec<String> {
 /// Examples across the language: calls, strings and formatting, vectors,
 /// maps, classes, enums, `Option` and `Result`, `defer`, panics (status
 /// and message), files under the preopened directory, recursion deeper
-/// than compiled code's stack budget, and generators (sends, `yield
-/// from`, a loop that leaves one early). Each prints and exits as it
+/// than compiled code's stack budget, generators (sends, `yield from`, a
+/// loop that leaves one early), and threads, which run where they are
+/// waited for. Each prints and exits as it
 /// does under `coil`, and the module imports WASI alone.
 #[test]
 fn examples_run_as_they_do_natively() {
@@ -131,7 +132,7 @@ fn examples_run_as_they_do_natively() {
     let examples = [
         "fizbuz", "vec", "tree", "collections_map", "dict", "string_fmt", "format_literal", "option", "result", "raise_try", "classes", "generic_enum", "generic_class",
         "lambda", "defer", "panic", "panic_loc", "io_file", "io_text", "matrix_mask", "simd", "wasm_deep_recursion",
-        "coro_gen", "coro_send", "coro_yield_from", "for_in_coro", "generator_steps",
+        "coro_gen", "coro_send", "coro_yield_from", "for_in_coro", "generator_steps", "thread_join", "thread_channel", "thread_mutex", "thread_reply",
     ];
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -201,17 +202,37 @@ fn cycles_are_collected() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Tasks take turns as they do natively: a yield, a sleep and a join each
+/// park the task's frames until the scheduler resumes them.
+#[test]
+fn tasks_take_turns() {
+    let Some(node) = node() else { return };
+    let dir = scratch("tasks");
+    let file = dir.join("app.coil");
+    std::fs::write(
+        &file,
+        "use io::sync::print;\nuse string::format;\nuse task::{scope, Scope, TaskError};\n\nshared class Log {\n    pub items: Vec<int>,\n}\n\nfn ok_or(Result<int, TaskError> r, int fallback) -> int {\n    return match r {\n        Result::Ok(v) => v,\n        Result::Err(_) => fallback,\n    };\n}\n\nfn main() {\n    let log = new Log(Vec::new());\n    let r = scope(fn (Scope s) use (log) {\n        let a = s.spawn(fn () use (log) {\n            log.items.push(1);\n            task::yield_now();\n            log.items.push(3);\n            task::sleep(20);\n            log.items.push(5);\n            20\n        });\n        let b = s.spawn(fn () use (log) {\n            log.items.push(2);\n            task::yield_now();\n            log.items.push(4);\n            22\n        });\n        ok_or(a.join(), -100) + ok_or(b.join(), -100)\n    });\n    let _ = print(format(\"%i\", ok_or(r, -1)));\n    for x in log.items {\n        let _ = print(format(\" %i\", x));\n    }\n    let _ = print(\"\\n\");\n}\n",
+    )
+    .unwrap();
+    let module = dir.join("app.wasm");
+    let made = package(&file, &module);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let got = run_module(&node, &module, &dir);
+    assert_eq!(text(&got.stdout), "42 1 2 3 4 5\n", "{}", text(&got.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the module cannot run stops the package, with the list: nothing
 /// falls back to an interpreter it does not have.
 #[test]
 fn what_it_lacks_stops_the_package() {
-    for (name, why) in [("task_files", "task_spawn"), ("thread_join", "thread_spawn")] {
-        let dir = scratch(name);
-        let made = package(&root().join(format!("examples/{name}.coil")), &dir.join("app.wasm"));
-        assert!(!made.status.success(), "{name} packaged");
-        let err = text(&made.stderr);
-        assert!(err.contains("cannot run on the runtime written in Coil") && err.contains(why), "{name}: {err}");
-        assert!(!dir.join("app.wasm").exists(), "{name}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    let dir = scratch("signal");
+    let file = dir.join("app.coil");
+    std::fs::write(&file, "use signal::{ignore, Signal};\n\nfn main() {\n    let _ = ignore(Signal::Terminate);\n}\n").unwrap();
+    let made = package(&file, &dir.join("app.wasm"));
+    assert!(!made.status.success(), "packaged");
+    let err = text(&made.stderr);
+    assert!(err.contains("cannot run on the runtime written in Coil") && err.contains("signal_disposition"), "{err}");
+    assert!(!dir.join("app.wasm").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

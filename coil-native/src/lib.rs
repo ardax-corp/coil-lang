@@ -1501,6 +1501,8 @@ pub struct CoilRtState {
     pub born_at: usize,
     pub task_main: usize,
     pub cycles_at: usize,
+    /// `COIL_RT_THREADS`: `thread_free`, then `thread_main`.
+    pub threads_at: usize,
     pub trace_sites: u32,
     pub global_bytes: usize,
     pub class_slots: Vec<u32>,
@@ -1515,6 +1517,7 @@ pub fn coil_rt_state() -> CoilRtState {
         born_at: COIL_RT_BORN,
         task_main: COIL_RT_TASK_MAIN as usize,
         cycles_at: COIL_RT_CYCLES as usize,
+        threads_at: COIL_RT_THREADS as usize,
         trace_sites: COIL_RT_TRACE_SITES,
         global_bytes: RT_GLOBAL_BYTES,
         class_slots: coil_rt_class_slots(),
