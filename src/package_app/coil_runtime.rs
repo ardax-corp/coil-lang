@@ -29,16 +29,24 @@ const MAX_ENTRIES: usize = 16;
 pub(super) fn bodies(target: Target, first_label: u32, memory: common::MemoryStrategy, hooks: &[&str], library: bool) -> Result<Vec<NativeBody>, String> {
     compiler::macros::set_rt_strategy(memory, hooks, library);
     let cached = cache_file(target);
-    let stored = cached.as_deref().and_then(|p| std::fs::read(p).ok()).and_then(|b| archive::decode(&b).ok());
-    let mut bodies = match stored {
+    let read = || cached.as_deref().and_then(|p| std::fs::read(p).ok()).and_then(|b| archive::decode(&b).ok());
+    let mut bodies = match read() {
         Some((bodies, _)) => bodies,
         None => {
-            let bodies = compile(target)?;
-            if let Some(path) = &cached {
-                // Without a place to keep it, each package compiles it.
-                let _ = store(path, &archive::encode(&bodies, &Default::default(), &[]));
+            // One process compiles it; the others that miss at the same
+            // time wait for its entry instead of each compiling their own.
+            let _lock = cached.as_deref().and_then(lock);
+            match read() {
+                Some((bodies, _)) => bodies,
+                None => {
+                    let bodies = compile(target)?;
+                    if let Some(path) = &cached {
+                        // Without a place to keep it, each package compiles it.
+                        let _ = store(path, &archive::encode(&bodies, &Default::default(), &[]));
+                    }
+                    bodies
+                }
             }
-            bodies
         }
     };
     for body in &mut bodies {
@@ -94,6 +102,15 @@ fn cache_file(target: Target) -> Option<PathBuf> {
     Some(compiler::comptime_cache::user_cache_root()?.join("runtime").join(format!("{}.mir", hex(&h.finalize()))))
 }
 
+/// An exclusive lock beside the entry at `path`, held until it is dropped.
+/// Without one (no place to write, or no file locks) nothing waits.
+fn lock(path: &Path) -> Option<std::fs::File> {
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path.with_extension("lock")).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 /// Write `bytes` to `path` whole, and drop the oldest entries beside it.
 fn store(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
@@ -112,6 +129,7 @@ fn store(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     entries.sort();
     for (_, p) in entries.iter().rev().skip(MAX_ENTRIES) {
         let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_file(p.with_extension("lock"));
     }
     Ok(())
 }
