@@ -20,6 +20,14 @@ pub(crate) mod mir;
 pub use opt::{OptStats, last_opt_stats};
 pub use opt::{EarlyFree, OptLevel};
 pub use common::DebugLevel;
+
+/// The name of the body that runs test case `n` as a program's `main`,
+/// with `n` after it ([`Pipeline::set_test_wrappers`]).
+pub const TEST_CASE_WRAPPER: &str = "__coil_case_";
+/// What such a body prints last when its case passed.
+pub const TEST_CASE_OK: &str = "\u{1}coil-test-ok\n";
+/// What it prints before the `Err` text of a case that failed.
+pub const TEST_CASE_ERR: &str = "\u{1}coil-test-err:";
 pub use common::MemoryStrategy;
 pub use hir::effects::{
     EffectsCapture, describe_fns, effect_declaration_errors, start_effects_capture, take_effects_capture,
