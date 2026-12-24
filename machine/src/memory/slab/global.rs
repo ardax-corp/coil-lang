@@ -1,11 +1,10 @@
-use super::{CHUNK, Chunk, DIR_LEN, DirLeafPair, HeapId, Layout, MAX_HEAPS, PageMeta};
+use super::{CHUNK, Chunk, DIR_LEN, HeapId, MAX_HEAPS, PageMeta};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-static ROOT: [AtomicPtr<DirLeafPair>; DIR_LEN] = [const { AtomicPtr::new(std::ptr::null_mut()) }; DIR_LEN];
-/// Set once any heap publishes, so a program that never shares pays one
-/// load on a lookup miss.
-static ANY: AtomicBool = AtomicBool::new(false);
+/// The published-chunk directory's leaf addresses, mapped by
+/// `mem::slab::chunk_register` and never freed.
+static ROOT: [AtomicU64; DIR_LEN] = [const { AtomicU64::new(0) }; DIR_LEN];
 /// Heap ids in use, `1..MAX_HEAPS` (0: unpublished).
 static IDS: Mutex<[bool; MAX_HEAPS]> = Mutex::new([false; MAX_HEAPS]);
 /// Per heap id: the objects another thread took the last owner of,
@@ -106,106 +105,52 @@ pub(super) fn remote_take(id: HeapId) -> Vec<u64> {
     remote_list(id).lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-fn split(addr: u64) -> Option<(usize, usize)> {
-    let key = addr >> 16;
-    let hi = (key >> super::DIR_BITS) as usize;
-    (hi < DIR_LEN).then_some((hi, (key as usize) & (DIR_LEN - 1)))
+/// Publish (`word` tagged with the heap id) or remove (untagged) a chunk
+/// in the directory (`mem::slab::chunk_register`).
+fn register(start: u64, word: u64) -> bool {
+    let request = [start, word, std::ptr::from_ref(&SPAN) as u64];
+    // SAFETY: the directory's leaves are permanent and its entries and
+    // span are atomic words; the services map a new leaf.
+    unsafe { crate::native::bootstrap::chunk_register(super::services(None).as_ptr(), ROOT.as_ptr() as u64, request.as_ptr() as u64) != 0 }
 }
 
-fn leaf(hi: usize, create: bool) -> *mut DirLeafPair {
-    let slot = &ROOT[hi];
-    let leaf = slot.load(Ordering::Acquire);
-    if !leaf.is_null() || !create {
-        return leaf;
-    }
-    let layout = Layout::new::<DirLeafPair>();
-    // SAFETY: a zeroed array of atomics is all empty buckets.
-    let fresh = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<DirLeafPair>();
-    if fresh.is_null() {
-        std::alloc::handle_alloc_error(layout);
-    }
-    match slot.compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => fresh,
-        Err(won) => {
-            unsafe { std::alloc::dealloc(fresh.cast(), layout) };
-            won
-        }
-    }
-}
-
-/// The buckets a chunk at `start` covers (one or two).
-fn buckets(start: u64) -> impl Iterator<Item = (usize, usize)> {
-    let first = start & !0xffff;
-    (0..2u64).map(move |k| first + (k << 16)).filter(move |&b| b < start + CHUNK as u64).filter_map(split)
-}
-
-pub(super) fn insert(id: HeapId, chunk: &Chunk, hook: Option<super::SlabFn>) {
-    let start = chunk.ptr as u64;
+pub(super) fn insert(id: HeapId, chunk: &Chunk) {
     let entry = std::ptr::from_ref(chunk) as u64;
     assert!(entry <= PTR_MASK, "a chunk entry above the directory's address bits");
-    let word = (u64::from(id) << PTR_BITS) | entry;
-    for (hi, lo) in buckets(start) {
-        let leaf = leaf(hi, true);
-        // SAFETY: leaves are never freed.
-        let pair = unsafe { &(*leaf)[lo] };
-        let publish = hook.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::publish));
-        // SAFETY: both entries are atomic and live permanently.
-        let placed = unsafe { publish.call(std::ptr::null(), pair.as_ptr() as u64, word) != 0 };
-        assert!(placed, "more than two published chunks in one 64 KiB bucket");
-    }
-    SPAN.lo.fetch_min(start, Ordering::AcqRel);
-    SPAN.hi.fetch_max(start + CHUNK as u64, Ordering::AcqRel);
-    ANY.store(true, Ordering::Release);
+    let placed = register(chunk.ptr as u64, (u64::from(id) << PTR_BITS) | entry);
+    assert!(placed, "more than two published chunks in one 64 KiB bucket");
 }
 
-pub(super) fn remove(chunk: &Chunk, hook: Option<super::SlabFn>) {
-    let entry = std::ptr::from_ref(chunk) as u64 & PTR_MASK;
-    for (hi, lo) in buckets(chunk.ptr as u64) {
-        let leaf = leaf(hi, false);
-        if leaf.is_null() {
-            continue;
-        }
-        let pair = unsafe { &(*leaf)[lo] };
-        let remove = hook.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::publish));
-        // SAFETY: the untagged pointer removes only the matching entry.
-        unsafe { remove.call(std::ptr::null(), pair.as_ptr() as u64, entry) };
-    }
+pub(super) fn remove(chunk: &Chunk) {
+    register(chunk.ptr as u64, std::ptr::from_ref(chunk) as u64 & PTR_MASK);
 }
 
 #[inline]
 pub(super) fn may_contain(addr: u64) -> bool {
-    ANY.load(Ordering::Acquire) && addr >= SPAN.lo.load(Ordering::Acquire) && addr < SPAN.hi.load(Ordering::Acquire)
+    addr >= SPAN.lo.load(Ordering::Acquire) && addr < SPAN.hi.load(Ordering::Acquire)
 }
 
-/// The id of the published heap with an object slot at `addr`.
+/// The id of the published heap with an object slot at `addr`
+/// (`mem::slab::slot_owner`).
 pub(super) fn owner_of_slot(addr: u64) -> Option<HeapId> {
     if !may_contain(addr) {
         return None;
     }
-    let (hi, lo) = split(addr)?;
-    let leaf = leaf(hi, false);
-    if leaf.is_null() {
-        return None;
-    }
-    let pair = unsafe { &(*leaf)[lo] };
-    pair.iter().find_map(|e| {
-        let w = e.load(Ordering::Acquire);
-        if w == 0 {
-            return None;
-        }
-        // SAFETY: the entry is a chunk record.
-        unsafe { names_slot((w & PTR_MASK) as *const Chunk, addr) }.then_some((w >> PTR_BITS) as HeapId)
-    })
+    // SAFETY: the lookup reads permanent leaves and atomic entries only,
+    // and a record's shape only once its start matches `addr`.
+    let id = unsafe { crate::native::bootstrap::slot_owner(std::ptr::null(), ROOT.as_ptr() as u64, addr) };
+    (id != 0).then_some(id as HeapId)
 }
 
 /// Whether `addr` starts a whole slot of the chunk of `record`.
+#[cfg(test)]
 ///
 /// # Safety
 /// `record` was a directory entry.
 pub(super) unsafe fn names_slot(record: *const Chunk, addr: u64) -> bool {
     // The record may be a gone chunk's that a new table is writing, hence
     // the atomic read; the rest is read only for the chunk that has `addr`.
-    let ptr = unsafe { &*std::ptr::addr_of!((*record).ptr).cast::<AtomicPtr<u8>>() };
+    let ptr = unsafe { &*std::ptr::addr_of!((*record).ptr).cast::<std::sync::atomic::AtomicPtr<u8>>() };
     let start = ptr.load(Ordering::Acquire) as u64;
     addr >= start && addr < start + CHUNK as u64 && slot_at(unsafe { &(*record).meta }, addr - start)
 }
@@ -223,9 +168,11 @@ pub(super) fn slot_at(meta: &PageMeta, off: u64) -> bool {
 #[cfg(test)]
 pub(super) fn registered(id: HeapId, chunk: &Chunk) -> bool {
     let word = (u64::from(id) << PTR_BITS) | std::ptr::from_ref(chunk) as u64;
-    buckets(chunk.ptr as u64).any(|(hi, lo)| {
-        let leaf = leaf(hi, false);
+    let start = chunk.ptr as u64;
+    (0..2u64).map(|k| (start & !0xffff) + (k << 16)).filter(|&b| b < start + CHUNK as u64).any(|b| {
+        let key = b >> 16;
+        let leaf = ROOT[(key >> super::DIR_BITS) as usize].load(Ordering::Acquire) as *const [AtomicU64; 2];
         // SAFETY: published leaves are permanent. Both words are atomic.
-        !leaf.is_null() && unsafe { &(*leaf)[lo] }.iter().any(|e| e.load(Ordering::Acquire) == word)
+        !leaf.is_null() && unsafe { &*leaf.add(key as usize & (DIR_LEN - 1)) }.iter().any(|e| e.load(Ordering::Acquire) == word)
     })
 }

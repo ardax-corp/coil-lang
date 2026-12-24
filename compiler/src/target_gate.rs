@@ -100,6 +100,8 @@ impl TargetFacts {
         let has = |s: &str| parts.iter().skip(1).any(|p| p.starts_with(s));
         let os = if has("darwin") || has("macos") {
             "macos"
+        } else if has("ios") {
+            "ios"
         } else if has("windows") {
             "windows"
         } else if has("android") {

@@ -24,6 +24,8 @@ pub enum Os {
     Windows,
     /// Android: Linux with bionic, apps load a shared library.
     Android,
+    /// iOS: an app links a static library in Xcode.
+    Ios,
     /// WASI (`wasm32-wasip1`): no native code, the MIR interpreter.
     Wasi,
 }
@@ -42,8 +44,10 @@ pub enum Env {
     Gnu,
     Musl,
     Msvc,
-    /// macOS: libSystem.
+    /// macOS and iOS devices: libSystem.
     Apple,
+    /// The iOS simulator: libSystem, built for the simulator.
+    AppleSim,
     /// Android's bionic.
     Bionic,
     /// WASI preview 1.
@@ -101,6 +105,9 @@ pub const TARGETS: &[Target] = &[
     Target { triple: "x86_64-pc-windows-gnu", os: Os::Windows, arch: Arch::X86_64, env: Env::Gnu, cross: Some(LldFlavor::Mingw) },
     Target { triple: "aarch64-linux-android", os: Os::Android, arch: Arch::Aarch64, env: Env::Bionic, cross: Some(LldFlavor::Elf) },
     Target { triple: "x86_64-linux-android", os: Os::Android, arch: Arch::X86_64, env: Env::Bionic, cross: Some(LldFlavor::Elf) },
+    // iOS: no link here; `--emit lib`, which Xcode links into the app.
+    Target { triple: "aarch64-apple-ios", os: Os::Ios, arch: Arch::Aarch64, env: Env::Apple, cross: None },
+    Target { triple: "aarch64-apple-ios-sim", os: Os::Ios, arch: Arch::Aarch64, env: Env::AppleSim, cross: None },
     Target { triple: "x86_64-pc-windows-msvc", os: Os::Windows, arch: Arch::X86_64, env: Env::Msvc, cross: None },
     Target { triple: "wasm32-wasip1", os: Os::Wasi, arch: Arch::Wasm32, env: Env::Wasi, cross: None },
 ];
@@ -191,6 +198,7 @@ impl Target {
             Os::Macos => "macos",
             Os::Windows => "windows",
             Os::Android => "android",
+            Os::Ios => "ios",
             Os::Wasi => "wasi",
         }
     }
@@ -229,7 +237,7 @@ impl Target {
     pub fn shared_lib_filename(self, stem: &str) -> String {
         match self.os {
             Os::Windows => format!("{stem}.dll"),
-            Os::Macos => format!("lib{stem}.dylib"),
+            Os::Macos | Os::Ios => format!("lib{stem}.dylib"),
             Os::Linux | Os::Android => format!("lib{stem}.so"),
             Os::Wasi => format!("{stem}.wasm"),
         }
@@ -244,7 +252,7 @@ impl Target {
         match self.os {
             Os::Linux => self.env != Env::Musl,
             Os::Android => true,
-            Os::Macos | Os::Windows => coil_runtime,
+            Os::Macos | Os::Ios | Os::Windows => coil_runtime,
             _ => false,
         }
     }
@@ -253,7 +261,7 @@ impl Target {
     /// dropping what nothing the program runs references.
     pub fn cc_system_libs(self) -> &'static [&'static str] {
         match self.os {
-            Os::Macos => &["-Wl,-dead_strip", "-liconv", "-lSystem", "-lc", "-lm"],
+            Os::Macos | Os::Ios => &["-Wl,-dead_strip", "-liconv", "-lSystem", "-lc", "-lm"],
             Os::Windows => &["-Wl,--gc-sections", "-lkernel32", "-lntdll", "-luserenv", "-lws2_32", "-ldbghelp", "-lbcrypt", "-lsynchronization"],
             // bionic has no libpthread, librt or libutil: libc holds them.
             Os::Android => &["-Wl,--gc-sections", "-Wl,-z,max-page-size=16384", "-llog", "-ldl", "-lm", "-lc"],
@@ -650,7 +658,8 @@ struct TargetState {
     /// The kit's directory (`""`: none, or the host's own files).
     dir: String,
     ok: bool,
-    /// Why it does not build here (`""` when it does), or for the host how.
+    /// Why it does not build here (`""` when it does), or how it does
+    /// where that needs no kit.
     reason: String,
 }
 
@@ -658,6 +667,9 @@ fn target_state(target: Target) -> TargetState {
     let state = |dir: String, ok: bool, reason: &str| TargetState { triple: target.triple, dir, ok, reason: reason.to_string() };
     if target.is_host() {
         return state(String::new(), true, "");
+    }
+    if target.os == Os::Ios {
+        return state(String::new(), true, "`--emit lib`: Xcode links the app");
     }
     if target.cross.is_none() && target.os != Os::Wasi {
         return state(String::new(), false, "builds only on its own host");
@@ -727,7 +739,7 @@ pub fn cmd_targets(json: bool, build_id: bool) -> i32 {
     for r in &rows {
         let what = if r.triple == HOST_TRIPLE {
             "host (links with cc)".to_string()
-        } else if r.ok {
+        } else if r.ok && !r.dir.is_empty() {
             format!("kit {}", r.dir)
         } else if r.dir.is_empty() {
             r.reason.clone()

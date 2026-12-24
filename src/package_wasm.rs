@@ -178,6 +178,10 @@ const SLOT_MAGIC_REVERSED: &[u8; 16] = b"1v:gkp-msaw-lioc";
 /// compiled code is (`coil_wasm::code_table`), as for the payload slot.
 const CODE_SLOT_MAGIC_REVERSED: &[u8; 16] = b"1v:doc-msaw-lioc";
 
+/// The magic of the runner's slot that says the program exports its
+/// `extern fn`s (`coil-embed`'s `EXPORTS`), reversed as the others are.
+const EXPORTS_SLOT_MAGIC_REVERSED: &[u8; 16] = b"1v:pxe-msaw-lioc";
+
 /// What an unpatched slot holds after the magic: no package.
 const SLOT_EMPTY: [u8; 8] = [0x4c, 0x49, 0x4f, 0x43, 0xff, 0xff, 0xff, 0xff];
 
@@ -280,6 +284,13 @@ pub fn embed_package(runner: &[u8], package: &[u8], code: &[u8]) -> Result<Vec<u
         patch_slot(&mut out, &forwards(CODE_SLOT_MAGIC_REVERSED), at, code.len() as u32).map_err(|e| e.replace("payload slot", "code slot"))?;
     }
     Ok(out)
+}
+
+/// Mark packaged `module` as exporting `n` `extern fn`s: its runner keeps
+/// the runtime once `main` returned, for the host's calls.
+pub fn mark_exports(module: &mut [u8], n: u32) -> Result<(), String> {
+    patch_slot(module, &forwards(EXPORTS_SLOT_MAGIC_REVERSED), 1, n)
+        .map_err(|_| "the runner cannot export `extern fn`s (use the `coil-embed.wasm` of this coil's release, or build it again from its sources)".to_string())
 }
 
 /// Write an address and length into the runner's slot that starts with

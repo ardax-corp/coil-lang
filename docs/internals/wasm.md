@@ -90,6 +90,36 @@ processes or OS threads; files only where the host preopens them).
   module's output under Node with native `coil`, once interpreted and once
   compiled (`scripts/wasm_package_smoke.sh`).
 
+### Exported `extern fn`s
+
+A program's `extern fn`s are exports of its module, by their C names, so a
+page or another host calls them after startup (#3516). The host
+instantiates the module with its WASI imports and calls `_start`: the
+program's `main` runs (a program with no `main` runs only its startup),
+and the runner then returns instead of exiting, with the runtime attached
+for the calls. Each call runs the body on that runtime, compiled or
+interpreted, through `coil_native_export`, as a native library's C entry
+does (`coil-wasm/src/exports.rs`: the arguments as words on the shadow
+stack, the signature word, the body's id).
+
+| Coil | wasm |
+|------|------|
+| `int`, a class (`coil_handle`) | `i64` (a `BigInt` in JavaScript) |
+| `float` | `f64` |
+| `bool` | `i32` |
+| `string`, `ptr`, an `extern struct` | `i32`, an address in the module's memory |
+
+A string argument is a NUL-terminated string in the module's memory: the
+host takes room with the exported `coil_wasm_alloc(n)` and gives it back
+with `coil_wasm_free(p, n)`. A string result is an address whose text
+stays valid until the next call returns one. A struct result is written
+through a trailing `T *out`, as in C. A call after a panic returns 0.
+`scripts/wasm/exports_host.mjs` is a Node host for
+`scripts/wasm/exports.coil`, and `scripts/wasm_package_smoke.sh` runs it
+compiled and interpreted. Handing a frame back to the page from inside a
+loop in `main` (#3516, step 2) is not done yet: drive such a program from
+an exported function the page calls each frame.
+
 ### Rebuilding MarkSweep packages
 
 The MarkSweep lifecycle fixes apply to applications packaged with the

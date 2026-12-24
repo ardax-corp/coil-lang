@@ -167,8 +167,16 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      `pages_darwin.coil`. Partial ranges are cleared locally. Whole pages
      use the Darwin adapter for `MADV_ZERO`, explicit clearing on failure
      and the final `MADV_DONTNEED` hint. Windows GNU uses the process heap
-     via `bytes_windows64.coil`. Windows pages, stacks and backing classes
-     are unchanged. Installed embedding allocators still take priority.
+     via `bytes_windows64.coil`. Its page mapping, unmapping and release
+     are Coil too (`pages_windows64.coil`, #3382): one reservation
+     committed whole, released by decommitting and committing again, with
+     a range that is not whole pages zeroed in place so its neighbours
+     keep their bytes. Page size (`GetSystemInfo`) and protection
+     (`VirtualProtect`) are Coil as well: the host hands each a scratch
+     buffer for the out-parameter and the entry reads the answer back
+     (`load32`, the one memory read a linked system entry may make).
+     Stacks and backing classes stay in Rust. Installed embedding
+     allocators still take priority.
    - To restore the previous desktop allocator and lifetime paths, build
      with `COIL_DESKTOP_MEMORY=0 cargo build --release -p coil -p coil-rt`.
      Unset or `1` selects the default. Other values fail the build. This is
@@ -306,13 +314,35 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
        The snapshot reserves nothing. The existing `stock` hook rechecks
        capacity on each push. Released lists transferred with a heap
        remain local, retain their order and have no stock limit.
-     - `refill_candidate` selects a nonempty released list with the
-       requested size and alignment. Old, nursery and region refills
-       share this slow path after local slots and any spares run out.
-       The host verifies the newest chunk's record and class before
-       committing the transition and popping its index.
+     - `release_push` and `release_take` keep the released chunks in
+       Coil lists through the chunk records: class heads linked through
+       `CHUNK_CLASS_LINK` from the slab's one `released` word, each
+       class's records newest first through `CHUNK_LINK`. Old, nursery and
+       region refills share `release_take` after local slots and any
+       spares run out. The host verifies the record and class before
+       committing the transition.
+     - `region_chunk` keeps an open region's chunks of a class in a list
+       headed by the region cursor's `used` word, marking each record
+       (`CHUNK_REGION`). `region_switch` saves the heads with the cursors,
+       `region_spans` walks the lists and `region_close` pops each chunk
+       onto its class's spares.
+     - `adopt_list` moves an absorbed slab's released lists and nursery
+       spares onto ours: by the other table's record index it finds our
+       record for each chunk, links them in the same order and puts each
+       class's list in front of ours. The host still copies the records
+       into its table and gives the absorbed heap's id back.
+     - `chunk_register` keeps the directory every heap shares: its leaves
+       (mapped on first use, never unmapped), both entries of each 64 KiB
+       bucket a chunk covers and the published span, which only grows
+       (`lo` starts at -1, so an unpublished process rejects every address
+       with the span alone). `slot_owner` answers which published heap
+       has a whole slot at an address (`CHUNK_SLOT_MAGIC` is the slot
+       size's reciprocal), checking a record's start before its shape.
+       The host keeps the root array and the span as statics. The program
+       `publish` entry keeps its place in the strategy ABI but is unused.
      - `chunk_transition` in `machine/src/memory/slab/lifecycle.coil`
-       changes one writer-owned byte per chunk and returns the updated
+       changes the state byte in each chunk's record (`CHUNK_STATE`;
+       `prepare_scan` reads it there) and returns the updated
        inactive count. Both released and retired records leave the slot
        walk. Released records remain owned and may be carved again.
        Retired records permanently leave publication, transfer and drop,
@@ -321,8 +351,11 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
        After the last reader and tag unlink, the host supplies each slot
        and finally zero for the root. Only a successful detachment returns
        an address to the stock. Repeated teardown returns nothing.
-     - `count_free_slots` reduces bounded batches of chunk indices and
-       free counts, including unallocated tails.
+     - `free_rows` walks a free list in bounded batches: it finds each
+       slot's chunk through the table's directory, writes `[slot, chunk]`
+       rows and counts the slot to its chunk. The release scan uses it for
+       every old and nursery free list. `count_free_slots` adds the
+       nursery cursors' unallocated tails.
      - `prepare_scan` walks all nursery spare lists once per scan, checks
        each index and marks the tally directly. Inactive records override
        spare markers. The existing `scan` hook then selects chunks one

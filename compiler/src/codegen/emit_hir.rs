@@ -2048,6 +2048,11 @@ impl Compiler {
                             && calls.contains(dest)
                             && let Some(&clone) = self.region_clone_labels.get(target)
                         {
+                            // A tail call stays one: the clone takes the
+                            // callee's arguments and returns as it does.
+                            if func.tail_targets.contains(target) {
+                                func.tail_targets.insert(clone);
+                            }
                             *target = clone;
                         }
                     }

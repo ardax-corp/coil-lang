@@ -18,12 +18,14 @@ use machine::native::NativeSite;
 mod cfg;
 mod emit;
 mod enc;
+mod exports;
 #[cfg(target_family = "wasm")]
 pub mod loader;
 mod module;
 mod park;
 mod standalone;
 
+pub use exports::{WasmExport, add_exports};
 pub use module::{FuncType, Runner};
 pub use standalone::{Standalone, compile_standalone};
 
