@@ -6620,7 +6620,7 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, isa: &dyn c
 /// ([`inline_runtime_calls`]), once optimized: a fast path and the call of
 /// its slow one, not much more than the call's own moves, frame and
 /// register saves.
-const RT_INLINE_INSTS: usize = 48;
+const RT_INLINE_INSTS: usize = 72;
 
 /// The most instructions inlining adds to one program function (a quarter
 /// of it to one of the runtime's).
@@ -6634,7 +6634,11 @@ const RT_INLINE_GROWTH: usize = 2048;
 fn rt_inline_body(isa: &dyn cranelift_codegen::isa::TargetIsa, mir: &MirFunc, func: &cranelift_codegen::ir::Function) -> Option<cranelift_codegen::ir::Function> {
     use cranelift_codegen::ir::Opcode;
     let stacks = |sym: &str| sym == "coil_rt_save" || sym.starts_with("coil_rt_fiber_");
-    if mir.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::ExternCall { sig, .. } if stacks(&sig.symbol))) {
+    // A body that asks the C library for memory (a list that grows) is a
+    // slow path: the allocation outweighs the call, and in place its call
+    // would have the caller save registers on every way.
+    let allocates = |sym: &str| matches!(sym, "malloc" | "calloc" | "realloc");
+    if mir.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::ExternCall { sig, .. } if stacks(&sig.symbol) || allocates(&sig.symbol))) {
         return None;
     }
     let ops: usize = mir.blocks.iter().map(|b| b.insts.len() + 1).sum();
