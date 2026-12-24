@@ -2796,3 +2796,23 @@ fn self_recursive_call_checks_argument_against_signature() {
         "reversed mismatch: {errors:?}"
     );
 }
+
+/// The annotation is the expected type of an enum construct (#3609).
+#[test]
+fn annotated_let_of_enum_construct_expects_annotation() {
+    let errors = error_messages("fn main() {\n    let zz: int = Option::Some(1);\n}\n");
+    assert!(
+        errors.iter().any(|(m, _)| m.contains("expected `int`, found `Option<int>`")),
+        "got {errors:?}"
+    );
+}
+
+/// A `while` condition expects a `bool`, as an `if` condition does (#3609).
+#[test]
+fn while_condition_expects_bool() {
+    let errors = error_messages("fn main() {\n    while \"x\" {\n        let _ = 1;\n    }\n}\n");
+    assert!(
+        errors.iter().any(|(m, _)| m.contains("expected `bool`, found `string`")),
+        "got {errors:?}"
+    );
+}
