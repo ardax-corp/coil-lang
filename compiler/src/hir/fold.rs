@@ -442,6 +442,10 @@ fn known_variant(body: &mut HirBody, id: HirId, based: bool) -> Option<HirId> {
         }
         stack.extend(body.children(k));
     }
+    // A read two parents share is reached once per path: rewrite it once
+    // (#3622).
+    reads.sort_unstable_by_key(|k| k.0);
+    reads.dedup();
     for k in reads {
         let HirKind::Local(l) = body.expr(k).kind else { unreachable!() };
         let e = &mut body.exprs[k.0 as usize];
