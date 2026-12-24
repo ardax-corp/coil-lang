@@ -270,7 +270,7 @@ fn post_level(body: &mut HirBody, id: HirId, hits: &mut usize, based: bool) {
         post(body, k, hits, base == Some(k));
     }
     merge_steps(body, id, hits);
-    if let Some(child) = stand_in(body, id) {
+    if let Some(child) = stand_in(body, id).or_else(|| known_variant(body, id, based)) {
         // The operand takes the folded node's place whole: its node and
         // span, which a call's overload and facts are keyed by (#3141), and
         // its type (a branch that always leaves, `Never`). The operand
@@ -282,7 +282,6 @@ fn post_level(body: &mut HirBody, id: HirId, hits: &mut usize, based: bool) {
     } else if let Some(kind) = rewrite(body, id)
         .or_else(|| square(body, id))
         .or_else(|| regroup(body, id))
-        .or_else(|| known_variant(body, id, based))
     {
         let e = &mut body.exprs[id.0 as usize];
         e.kind = kind;
@@ -384,7 +383,9 @@ fn square(body: &mut HirBody, id: HirId) -> Option<HirKind> {
 /// must not assign a binding or a field's local (so each read of `x` still
 /// sees `a`). A match a field or index read takes its base from (`based`)
 /// has a layout of its own, which only a plain read in its place keeps.
-fn known_variant(body: &mut HirBody, id: HirId, based: bool) -> Option<HirKind> {
+/// The arm stands in for the match whole, as [`stand_in`]'s operand does:
+/// a call there keeps the node and span its facts are keyed by (#3595).
+fn known_variant(body: &mut HirBody, id: HirId, based: bool) -> Option<HirId> {
     let HirKind::Match { scrutinee, arms } = &body.expr(id).kind else { return None };
     let HirKind::Make { kind: MakeKind::Variant { enum_name, variant, .. }, args } = &body.expr(*scrutinee).kind else {
         return None;
@@ -447,7 +448,7 @@ fn known_variant(body: &mut HirBody, id: HirId, based: bool) -> Option<HirKind> 
         e.kind = subst.iter().find(|(x, _)| *x == l).map(|(_, v)| v.clone()).expect("a bound read");
         e.node = None;
     }
-    Some(body.expr(arm).kind.clone())
+    Some(arm)
 }
 
 /// `(x + a) + b` is `x + (a + b)` for `int` literals of one sign, so a
