@@ -39,6 +39,7 @@ mod sroa;
 mod string_keep;
 mod vectorize;
 mod bool_thread;
+mod cfg_simplify;
 mod exit_thread;
 mod unswitch;
 mod phi_sroa;
@@ -86,6 +87,7 @@ pub use cow_motion::{dedup_cow_checks, drop_read_only_uniques, hoist_cow_checks}
 pub use sccp::sccp;
 pub use sroa::{forward_tuple_loads, sroa};
 pub use bool_thread::thread_bool_phis;
+pub use cfg_simplify::cfg_simplify;
 pub use exit_thread::thread_loop_exits;
 pub use unswitch::unswitch_loops;
 pub use phi_sroa::phi_sroa;
