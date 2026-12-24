@@ -27,6 +27,9 @@ enum Edit {
     Fill,
     WordPush,
     Rotate,
+    // `vector.coil`'s V_RELEASE. `Drop` frees directly; the variant keeps
+    // the numbering of the ones after it.
+    #[allow(dead_code)]
     Release,
     Retain,
     Read,
@@ -168,6 +171,9 @@ impl<T: Copy> Vector<T> {
     }
 
     fn edit(&mut self, op: Edit, at: usize, remove: usize, add: usize, source: u64) -> bool {
+        if self.edit_in_place(&op, at, remove, add, source) {
+            return true;
+        }
         let Some(header) = self.invoke(op, at, remove, add, source) else {
             return false;
         };
@@ -175,6 +181,42 @@ impl<T: Copy> Vector<T> {
         self.len = header[1] as usize;
         self.cap = header[2] as usize;
         true
+    }
+
+    /// The edits that neither allocate nor move a suffix: an append that
+    /// fits the capacity, a pop and a clear. They do what `vector_edit`
+    /// does for them without the call (#3599); anything else, including
+    /// every argument it would refuse, goes to the planner.
+    #[inline(always)]
+    fn edit_in_place(&mut self, op: &Edit, at: usize, remove: usize, add: usize, source: u64) -> bool {
+        match op {
+            Edit::Splice | Edit::WordPush
+                if at == self.len && remove == 0 && add != 0 && source != 0 && add <= self.cap - self.len =>
+            {
+                // SAFETY: the caller's source holds `add` initialized
+                // slots outside this buffer, and the spare capacity
+                // past `len` has room for them.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(source as *const T, self.ptr.as_ptr().add(self.len), add);
+                }
+                self.len += add;
+                true
+            }
+            Edit::Pop if remove != 0 && add == 0 && source != 0 && remove <= self.len => {
+                self.len -= remove;
+                // SAFETY: the caller's output has room for `remove` slots,
+                // and those past the new length are initialized.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(self.ptr.as_ptr().add(self.len), source as *mut T, remove);
+                }
+                true
+            }
+            Edit::Clear => {
+                self.len = 0;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn invoke(
@@ -209,6 +251,10 @@ impl<T: Copy> Vector<T> {
     }
 
     pub(super) fn read_slot(&self, index: usize) -> Option<T> {
+        if index < self.len {
+            // SAFETY: slots below `len` are initialized.
+            return Some(unsafe { self.ptr.as_ptr().add(index).read() });
+        }
         let mut out = std::mem::MaybeUninit::uninit();
         self.invoke(Edit::Read, index, 1, 0, out.as_mut_ptr() as u64)?;
         // SAFETY: a successful read wrote exactly one initialized slot.
@@ -366,7 +412,17 @@ impl<T: Copy> From<RawBuf<T>> for Vector<T> {
 impl<T: Copy> Drop for Vector<T> {
     fn drop(&mut self) {
         if self.cap != 0 {
-            assert!(self.edit(Edit::Release, 0, 0, 0, 0));
+            // What `vector_edit`'s release does, without the call (#3599):
+            // the whole capacity goes back through the same byte service.
+            // SAFETY: the descriptor owns `cap` slots from this allocator.
+            unsafe {
+                bytes::<T>(
+                    u64::from(common::MEM_HOST_FREE_ID),
+                    self.ptr.as_ptr() as u64,
+                    (self.cap * size_of::<T>()) as u64,
+                    0,
+                );
+            }
         }
     }
 }
@@ -416,6 +472,47 @@ mod tests {
             .status()
             .expect("run standalone vector probe");
         assert!(status.success());
+    }
+
+    #[test]
+    fn in_place_edits_match_the_planner_across_growth() {
+        let mut v = Vector::<u8>::with_capacity(0);
+        let mut want = Vec::new();
+        for i in 0..100u8 {
+            v.push(i);
+            want.push(i);
+            if i % 7 == 0 {
+                v.extend_from_slice(&[i, i]);
+                want.extend_from_slice(&[i, i]);
+            }
+            if i % 11 == 0 {
+                assert_eq!(v.pop(), want.pop());
+            }
+            assert_eq!(&v[..], &want[..]);
+            assert_eq!(v.read_slot(v.len() - 1), want.last().copied());
+            assert_eq!(v.read_slot(v.len()), None);
+        }
+        let mut out = [0u8; 3];
+        assert!(v.take(None, &mut out));
+        assert_eq!(out[..], want[want.len() - 3..]);
+        want.truncate(want.len() - 3);
+        assert_eq!(&v[..], &want[..]);
+        assert!(!v.take(None, &mut [0u8; 1000]), "a pop past the length is refused");
+        v.clear();
+        assert!(v.is_empty() && v.capacity() >= want.len());
+        v.push(9);
+        assert_eq!(&v[..], &[9]);
+        assert_eq!(Vector::<Value>::with_capacity(0).pop(), None);
+    }
+
+    #[test]
+    fn extend_copy_appends_the_whole_slice() {
+        let mut b = crate::memory::rawbuf::with_capacity::<u8>(2);
+        crate::memory::rawbuf::extend_copy(&mut b, b"ab");
+        crate::memory::rawbuf::extend_copy(&mut b, &[b'c'; 300]);
+        assert_eq!(b.len(), 302);
+        assert_eq!(&b[..3], b"abc");
+        assert!(b[2..].iter().all(|&c| c == b'c'));
     }
 
     #[test]
