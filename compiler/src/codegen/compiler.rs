@@ -9002,6 +9002,10 @@ impl Compiler {
                 // code defines under their C symbols (`--runtime coil`).
                 roots.extend(common::runtime_entries().map(|(_, body)| body.to_string()).filter(|h| self.functions.contains_key(h)));
                 roots.extend(common::RUNTIME_BODIES.iter().chain(&common::RUNTIME_THREAD_BODIES).chain(common::RUNTIME_CODE_BODIES).map(|body| body.to_string()).filter(|h| self.functions.contains_key(h)));
+                // And, on wasm32-wasip1, its wasi block's: the C functions it
+                // calls and the helpers wasm code calls (`coil-wasm`'s
+                // `coil_rt`), which no body names.
+                roots.extend(self.functions.keys().filter(|n| n.starts_with("coil_rt::wasi_") || n.starts_with("coil_rt::wasm_")).cloned());
                 let embed = common::RUNTIME_EMBED_ENTRIES.iter().map(|&(_, body, _)| body).chain(common::RUNTIME_EMBED_ALLOC.iter().chain(&common::RUNTIME_TRACE_ALLOC).map(|&(_, body)| body)).chain([common::RUNTIME_EMBED_NEW]);
                 roots.extend(embed.filter(|h| self.functions.contains_key(*h)).map(str::to_owned));
                 roots

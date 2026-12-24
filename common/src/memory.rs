@@ -942,6 +942,10 @@ pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
     ("EM_SPARE_NAME", "coil-reactor-spare"),
     ("EM_RESOLVER_NAME", "coil-resolve"),
     ("EM_CMDLINE", "/proc/self/cmdline"),
+    // wasm32-wasip1 (rt.coil's wasi block).
+    ("WASI_THREADS", "coil: a wait no other thread can end (no threads on wasm32-wasip1)\n"),
+    ("WASI_FIBERS", "coil: no generators or tasks on the runtime written in Coil for wasm32-wasip1\n"),
+    ("WASI_DOT", "."),
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated
