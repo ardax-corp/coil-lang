@@ -17,6 +17,13 @@ use crate::target::Target;
 /// ([`coil_native::case_starts`]).
 pub static TEST_CASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
+/// `COIL_RT_COUNT_CHECK` (set by `coil test --runtime coil` in the
+/// rc-check cells): the runtime checks the counts at the program's end
+/// (`COUNT_CHECK` in `rt.coil`).
+fn count_check() {
+    compiler::macros::set_rt_count_check(std::env::var_os("COIL_RT_COUNT_CHECK").is_some_and(|v| v == "1"));
+}
+
 /// What a program the Coil runtime cannot run on the JIT is told.
 const USE_RUST: &str = "run it without `--runtime coil` to use the Rust runtime";
 
@@ -50,6 +57,7 @@ fn refuse(pipeline: &mut Pipeline, why: &str) -> ! {
 /// the build cache; with `code`, the module goes to the code cache under
 /// that archive's key ([`run_cached`]).
 pub fn run_source(pipeline: &mut Pipeline, filename: &str, argv: &[String], store: Option<&dyn Fn(&Pipeline, &[u8])>, code: bool) -> ! {
+    count_check();
     pipeline.set_runs_mir();
     compiler::native_mir::start_native_capture();
     let program = compile_program(pipeline, filename);
@@ -108,6 +116,7 @@ pub fn run_cached(pipeline: &mut Pipeline, key: &str, argv: &[String], report: &
 /// `coil run X.ccoil --runtime coil`: run the archive `loaded` with `argv`,
 /// keeping the module in the code cache under `key`.
 pub fn run_archive(pipeline: &mut Pipeline, loaded: &coil_cli::LoadedArchive, bodies: Vec<NativeBody>, pcs: std::collections::HashMap<String, u32>, argv: &[String], key: Option<String>) -> ! {
+    count_check();
     // The archive keeps the strategy's name, not which hooks it brings.
     if loaded.strategy_type.strip_prefix("mem::") != Some(loaded.memory.type_name()) {
         refuse(pipeline, &format!("the archive's memory strategy `{}` has hooks of its own, which `coil run --runtime coil` does not read from an archive yet; run its source with `coil FILE --runtime coil`", loaded.strategy_type));

@@ -79,6 +79,11 @@ fn run_case(archive: &Path, case: Option<usize>, expect_ok_result: bool, timeout
     if let Some(k) = case {
         cmd.arg("--test-case").arg(k.to_string());
     }
+    // The rc-check cells check the counts at each case's end, as far as
+    // the runtime written in Coil can (`COUNT_CHECK` in `rt.coil`).
+    if cfg!(feature = "rc-check") {
+        cmd.env("COIL_RT_COUNT_CHECK", "1");
+    }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let child = match cmd.spawn() {
         Ok(child) => child,
