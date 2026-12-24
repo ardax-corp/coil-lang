@@ -1,0 +1,1638 @@
+//! A package on the runtime written in Coil, for `coil package --target
+//! wasm32-wasip1 --runtime coil` (`docs/internals/wasm.md`, "On the runtime
+//! written in Coil"): one standalone module with no Rust code in it.
+//!
+//! The program's bodies lower as they do for the Rust runner
+//! ([`crate::emit`]), with the context and object offsets of the packaging
+//! host, which are the ones `compiler/src/prelude/rt.coil` reads on every
+//! target. Each `coil_native_*` helper they call is a thunk to the runtime's
+//! body for it (`common::RUNTIME_ENTRIES`, else a `wasm_*` body of rt.coil's
+//! wasi block). The runtime's bodies lower here: they are plain functions
+//! of whole words (`#[no_alloc]`), as native code compiles them in place
+//! (`coil-native`'s `emit_hook_body`). What they call in C is a `wasi_*`
+//! body of rt.coil's wasi block over the WASI imports (`coil_wasi_*`), or
+//! an operation this module does in place (`coil_wasm_*`, `coil_rt_*`).
+//!
+//! Anything that is not there stops the package with the list of what is
+//! missing: nothing falls back to the interpreter, which the module does
+//! not have.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use compiler::native_mir::{BlockId, Label, MirBinOp, MirCmpOp, MirConst, MirFunc, MirInst, MirTy, MirUnaryOp, NativeBody, Terminator, ValueId};
+use machine::native::NativeSite;
+
+use crate::cfg::{self, Cfg};
+use crate::enc::{self, Code, uleb};
+use crate::{FuncType, Globals, emit, env_from_abi, lower_all};
+
+/// Where the shadow stack's top is: it grows down from here, and the data
+/// starts here.
+const STACK_TOP: u32 = 1 << 20;
+
+/// The bytes of the WASI state block (`coil_wasm_state()`, rt.coil's
+/// `WS_*`); its first word is where the C allocator's memory starts.
+const STATE_BYTES: usize = 4096;
+
+/// What `coil-native` keeps of the runtime's state, which this module
+/// fills as `main` does there (`define_coil_main`).
+#[derive(Clone, Debug)]
+pub struct RtLayout {
+    /// `COIL_RT_CLASSES`, `COIL_RT_MAX_CLASSES`, `COIL_RT_TAIL`.
+    pub classes_at: usize,
+    pub max_classes: usize,
+    pub tail: usize,
+    /// `COIL_RT_OPTIONS`, `COIL_RT_BORN`, `COIL_RT_TASK_MAIN`,
+    /// `COIL_RT_CYCLES`, `COIL_RT_THREADS`.
+    pub options_at: usize,
+    pub born_at: usize,
+    pub task_main: usize,
+    pub cycles_at: usize,
+    pub threads_at: usize,
+    /// `COIL_RT_TRACE_SITES`, `RT_GLOBAL_BYTES`.
+    pub trace_sites: u32,
+    pub global_bytes: usize,
+    /// `coil_rt_class_slots()`.
+    pub class_slots: Vec<u32>,
+}
+
+/// What [`build`] takes.
+pub struct Input<'a> {
+    /// The program's bodies, with its native start.
+    pub program: &'a [NativeBody],
+    /// Their entry ids.
+    pub pcs: &'a HashMap<String, u32>,
+    /// The start's name (`coil_native::START_NAME`).
+    pub start: &'a str,
+    /// The runtime's bodies, compiled for this target.
+    pub runtime: &'a [NativeBody],
+    pub strings: &'a [String],
+    pub constants: &'a [u64],
+    pub class_kinds: &'a [common::ClassWordKinds],
+    pub options: common::MemoryOptions,
+    pub debug: &'a common::ProgramDebug,
+    pub custom_strategy: bool,
+    /// Whether a type of the program can close a cycle
+    /// (`coil_native::may_cycle`): the module then carries the collector.
+    pub cycles: bool,
+    pub layout: RtLayout,
+}
+
+/// What [`build`] made.
+pub struct Output {
+    pub module: Vec<u8>,
+    /// Program bodies compiled, and runtime bodies the module carries.
+    pub program: usize,
+    pub runtime: usize,
+}
+
+/// The WASI preview 1 functions the wasi block may import, as
+/// `coil_wasi_<name>`: their parameter types and whether they return an
+/// errno.
+const WASI: &[(&str, &[u8], bool)] = {
+    use enc::{I32 as P, I64 as W};
+    &[
+        ("args_get", &[P, P], true),
+        ("args_sizes_get", &[P, P], true),
+        ("environ_get", &[P, P], true),
+        ("environ_sizes_get", &[P, P], true),
+        ("clock_time_get", &[P, W, P], true),
+        ("fd_close", &[P], true),
+        ("fd_fdstat_get", &[P, P], true),
+        ("fd_filestat_get", &[P, P], true),
+        ("fd_prestat_get", &[P, P], true),
+        ("fd_prestat_dir_name", &[P, P, P], true),
+        ("fd_read", &[P, P, P, P], true),
+        ("fd_readdir", &[P, P, P, W, P], true),
+        ("fd_seek", &[P, W, P, P], true),
+        ("fd_write", &[P, P, P, P], true),
+        ("path_create_directory", &[P, P, P], true),
+        ("path_filestat_get", &[P, P, P, P, P], true),
+        ("path_open", &[P, P, P, P, P, W, W, P, P], true),
+        ("path_readlink", &[P, P, P, P, P, P], true),
+        ("path_remove_directory", &[P, P, P], true),
+        ("path_rename", &[P, P, P, P, P, P], true),
+        ("path_symlink", &[P, P, P, P, P], true),
+        ("path_unlink_file", &[P, P, P], true),
+        ("poll_oneoff", &[P, P, P, P], true),
+        ("proc_exit", &[P], false),
+        ("random_get", &[P, P], true),
+        ("sched_yield", &[], true),
+    ]
+};
+
+/// The prefix of the WASI imports rt.coil declares.
+const WASI_PREFIX: &str = "coil_wasi_";
+
+/// The helpers a program body may call: [`emit::HELPERS`] and the wide
+/// lane operations.
+fn helper_list() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
+    use enc::{I32 as P, I64 as W};
+    let mut out: Vec<(&'static str, Vec<u8>, Vec<u8>)> = emit::HELPERS.iter().map(|&(n, p, r)| (n, p.to_vec(), r.to_vec())).collect();
+    out.push((emit::WIDE_PUSH, vec![P, W, P, W], vec![W]));
+    out.push((emit::WIDE_INDEX, vec![P, W, W, W, P], vec![W]));
+    out.push((emit::WIDE_STORE, vec![P, W, W, P, W], vec![W]));
+    out
+}
+
+/// The body a helper's thunk calls: the runtime's entry, else the wasi
+/// block's `wasm_<name>`.
+fn helper_body(name: &str, runtime: &HashMap<&str, usize>) -> Option<String> {
+    if let Some((_, body)) = common::runtime_entries().find(|(s, _)| *s == name)
+        && runtime.contains_key(body)
+    {
+        return Some(body.to_string());
+    }
+    let own = format!("coil_rt::wasm_{}", name.strip_prefix("coil_native_").unwrap_or(name));
+    runtime.contains_key(own.as_str()).then_some(own)
+}
+
+/// Lay out the data: each block's address, in one segment from `base`.
+struct Data {
+    base: u32,
+    bytes: Vec<u8>,
+}
+
+impl Data {
+    fn put(&mut self, align: u32, bytes: &[u8]) -> u32 {
+        let at = (self.base + self.bytes.len() as u32).next_multiple_of(align);
+        self.bytes.resize((at - self.base) as usize, 0);
+        self.bytes.extend_from_slice(bytes);
+        at
+    }
+
+    fn zeros(&mut self, align: u32, n: usize) -> u32 {
+        self.put(align, &vec![0; n])
+    }
+
+    fn word(&mut self, at: u32, v: u64) {
+        let i = (at - self.base) as usize;
+        self.bytes[i..i + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn end(&self) -> u32 {
+        self.base + self.bytes.len() as u32
+    }
+
+    /// A NUL-terminated text.
+    fn text(&mut self, s: &[u8]) -> u32 {
+        let mut z = s.to_vec();
+        z.push(0);
+        self.put(1, &z)
+    }
+
+    /// A table of the addresses of `texts` as C strings (0: none).
+    fn text_table<'t>(&mut self, texts: impl Iterator<Item = Option<&'t str>>) -> u32 {
+        let addrs: Vec<u64> = texts.map(|t| t.map_or(0, |t| u64::from(self.text(t.as_bytes())))).collect();
+        let bytes: Vec<u8> = addrs.iter().flat_map(|a| a.to_le_bytes()).collect();
+        self.put(8, if bytes.is_empty() { &[0; 8] } else { &bytes })
+    }
+}
+
+/// The function types of the module, deduplicated.
+#[derive(Default)]
+struct Types(Vec<FuncType>);
+
+impl Types {
+    fn of(&mut self, params: Vec<u8>, results: Vec<u8>) -> u32 {
+        let t = FuncType { params, results };
+        match self.0.iter().position(|x| *x == t) {
+            Some(i) => i as u32,
+            None => {
+                self.0.push(t);
+                (self.0.len() - 1) as u32
+            }
+        }
+    }
+
+    fn words(&mut self, n: usize) -> u32 {
+        self.of(vec![enc::I64; n], vec![enc::I64])
+    }
+}
+
+/// Build the module, or say what it lacks.
+pub fn build(input: &Input) -> Result<Output, String> {
+    let mut gaps: BTreeSet<String> = BTreeSet::new();
+    if input.custom_strategy {
+        gaps.insert("a memory strategy of the program's own".to_string());
+    }
+    // Each `defer` pad a body of its own, after the program's: the
+    // runtime calls it through the table (`coil_rt::defer`).
+    let mut all: Vec<NativeBody> = input.program.to_vec();
+    let mut pad_of: Vec<(usize, usize)> = Vec::new();
+    for (i, b) in input.program.iter().enumerate() {
+        if let Some(pad) = &b.mir.cleanup {
+            pad_of.push((i, all.len()));
+            // Its homes are its function's, which its entry is given.
+            let mut mir = (**pad).clone();
+            mir.home_base = Some(mir.home_base.unwrap_or(0));
+            all.push(NativeBody { name: format!("{} pad", b.name), entry: None, mir });
+        }
+    }
+    let program = &all[..];
+    // Every body needs an entry id here: there is no interpreter to name.
+    let mut pcs = input.pcs.clone();
+    let mut next_pc = pcs.values().copied().max().map_or(0, |m| m + 1);
+    for b in program {
+        if !pcs.contains_key(&b.name) {
+            pcs.insert(b.name.clone(), next_pc);
+            next_pc += 1;
+        }
+    }
+    let runtime: HashMap<&str, usize> = input.runtime.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    let rt_label: HashMap<Label, usize> = input.runtime.iter().enumerate().filter_map(|(i, b)| Some((b.entry?, i))).collect();
+
+    // Function indices: the WASI imports, a thunk per helper, then the
+    // program's functions from `fold_mul` on, then the runtime's.
+    let n_wasi = WASI.len() as u32;
+    let helpers = helper_list();
+    let helper_idx: HashMap<&'static str, u32> = helpers.iter().enumerate().map(|(i, h)| (h.0, n_wasi + i as u32)).collect();
+    let fold_mul = n_wasi + helpers.len() as u32;
+    let mut abi: Vec<u32> = machine::native::WASM_ABI[..machine::native::WASM_ABI_HEAD].to_vec();
+    abi.extend(machine::native::wasm_layout());
+    // Globals: the shadow stack pointer (0) and the stack budget (1).
+    let mut env = env_from_abi(&abi, helper_idx.clone(), HashMap::new(), Globals { custom_strategy: input.custom_strategy, fold_mul, depth: 1, sp: 0, data_at: STACK_TOP })?;
+    env.coil_rt = true;
+    let l = lower_all(&mut env, program, &pcs);
+    for (b, why) in program.iter().zip(&l.refused) {
+        if let Some(why) = why {
+            gaps.insert(format!("`{}`: {why}", b.name));
+        }
+    }
+
+    // What the program's code reaches of the runtime.
+    let mut roots: Vec<usize> = Vec::new();
+    let mut thunks: BTreeMap<&str, usize> = BTreeMap::new();
+    for name in env.used.borrow().iter() {
+        match name.as_str() {
+            "coil_native_host" | "coil_native_inline_image" => {}
+            "coil_native_defer_pc" => match runtime.get("coil_rt::defer") {
+                Some(&i) => roots.push(i),
+                None => {
+                    gaps.insert("runtime body `coil_rt::defer`".to_string());
+                }
+            },
+            n => match helper_body(n, &runtime) {
+                Some(body) => {
+                    let i = runtime[body.as_str()];
+                    let h = helpers.iter().find(|h| h.0 == n).expect("a helper of the list");
+                    thunks.insert(h.0, i);
+                    roots.push(i);
+                }
+                None => {
+                    gaps.insert(format!("helper `{n}`"));
+                }
+            },
+        }
+    }
+    let names_of: HashMap<usize, &str> = common::host_native_ids().map(|(n, id)| (id, n)).collect();
+    let mut families: BTreeMap<usize, Vec<u16>> = BTreeMap::new();
+    for &id in env.hosts.borrow().iter() {
+        let name = names_of.get(&usize::from(id)).copied().unwrap_or("?");
+        let body = common::RUNTIME_HOST_FAMILIES.iter().find(|(_, _, names)| names.contains(&name)).map(|(_, body, _)| *body);
+        match body.and_then(|b| runtime.get(b).copied()) {
+            // Tasks park their frames (`wasm_task_run`).
+            // Threads run one after another where they are waited for
+            // (`wasi_start`).
+            Some(i) if body != Some("coil_rt::host_signal") => {
+                families.entry(i).or_default().push(id);
+                roots.push(i);
+            }
+            Some(_) => {
+                gaps.insert(format!("host native `{name}` (signals are not on the Coil runtime for wasm)"));
+            }
+            None => {
+                gaps.insert(format!("host native `{name}`"));
+            }
+        }
+    }
+    let named = |name: &str, gaps: &mut BTreeSet<String>| -> Option<usize> {
+        let i = runtime.get(name).copied();
+        if i.is_none() {
+            gaps.insert(format!("runtime body `{name}`"));
+        }
+        i
+    };
+    let wasi_start = named("coil_rt::wasi_start", &mut gaps);
+    let wasi_exit = named("coil_rt::wasi_exit", &mut gaps);
+    // A panic is reported by `finish`, which also runs the `defer`s it left.
+    let report = runtime.get(common::RUNTIME_BODIES[0]).and(runtime.get(common::RUNTIME_BODIES[2])).copied();
+    let shutdown = runtime.get(common::RUNTIME_BODIES[4]).copied();
+    roots.extend([wasi_start, wasi_exit, report, shutdown].into_iter().flatten());
+    if let Some(i) = runtime.get("coil_rt::init").copied() {
+        roots.push(i);
+    }
+    // The cycle collector, in a program whose types can close a cycle: the
+    // runtime calls it through the table (`RT_CYCLES`).
+    let cycles = input.cycles.then(|| runtime.get(common::RUNTIME_BODIES[5]).copied()).flatten();
+    roots.extend(cycles);
+    // A program with threads: `thread_free` and `thread_main`, which the
+    // runtime calls through the table (`RT_THREAD_FREE`, `RT_THREAD_MAIN`).
+    let threaded = runtime.get("coil_rt::host_thread").is_some_and(|i| families.contains_key(i));
+    let thread_bodies = [common::RUNTIME_THREAD_BODIES[1], common::RUNTIME_THREAD_BODIES[0]].map(|b| runtime.get(b).copied().filter(|_| threaded));
+    roots.extend(thread_bodies.iter().flatten());
+
+    // The bodies reached, through calls, the C functions the wasi block
+    // stands in for, and the bodies whose address is taken.
+    let mut reached: Vec<usize> = Vec::new();
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut code_bodies: BTreeSet<usize> = cycles.into_iter().chain(thread_bodies.iter().flatten().copied()).collect();
+    let mut stack: Vec<(usize, usize)> = roots.iter().map(|&r| (r, usize::MAX)).collect();
+    let mut from: HashMap<usize, usize> = HashMap::new();
+    while let Some((i, parent)) = stack.pop() {
+        if !seen.insert(i) {
+            continue;
+        }
+        from.insert(i, parent);
+        reached.push(i);
+        let f = &input.runtime[i].mir;
+        let path = || {
+            let mut p = vec![input.runtime[i].name.as_str()];
+            let mut at = parent;
+            while at != usize::MAX && p.len() < 32 {
+                p.push(input.runtime[at].name.as_str());
+                at = from.get(&at).copied().unwrap_or(usize::MAX);
+            }
+            p.join(" <- ")
+        };
+        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+            match inst {
+                MirInst::Call { target, .. } => match rt_label.get(target) {
+                    Some(&j) => stack.push((j, i)),
+                    None => {
+                        gaps.insert(format!("`{}` calls outside the runtime", f.name));
+                    }
+                },
+                MirInst::ExternCall { sig, .. } => match extern_kind(&sig.symbol, &runtime) {
+                    Extern::Shim(j) => stack.push((j, i)),
+                    Extern::Code(name) => match runtime.get(format!("coil_rt::{name}").as_str()) {
+                        Some(&j) => {
+                            code_bodies.insert(j);
+                            stack.push((j, i));
+                        }
+                        None => {
+                            gaps.insert(format!("`{}`: no body `coil_rt::{name}`", sig.symbol));
+                        }
+                    },
+                    Extern::Missing => {
+                        gaps.insert(match std::env::var_os("COIL_WASM_REACH") {
+                            Some(_) => format!("C function `{}` (in {})", sig.symbol, path()),
+                            None => format!("C function `{}` (in `{}`)", sig.symbol, f.name),
+                        });
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    reached.sort_unstable();
+    if !gaps.is_empty() {
+        return Err(gaps.into_iter().collect::<Vec<_>>().join("\n"));
+    }
+
+    // The runtime's functions after the program's, then the module's own.
+    let mut next = fold_mul + 1 + l.funcs.len() as u32 * 2;
+    let mut rt_func: HashMap<usize, u32> = HashMap::new();
+    for &i in &reached {
+        rt_func.insert(i, next);
+        next += 1;
+    }
+    let hash_func = next;
+    let umulh_func = next + 1;
+    let start_func = next + 2;
+
+    // The function table: 0 is no function; the program's entries, then the
+    // runtime's bodies whose address is taken.
+    let mut elems: Vec<u32> = Vec::new();
+    let mut entry_index: HashMap<usize, u32> = HashMap::new();
+    for (i, _) in &l.funcs {
+        let f = l.callees[*i].func.expect("a compiled body has a function");
+        entry_index.insert(*i, 1 + elems.len() as u32);
+        elems.push(f + 1);
+    }
+    let mut code_index: HashMap<usize, u32> = HashMap::new();
+    for &j in &code_bodies {
+        code_index.insert(j, 1 + elems.len() as u32);
+        elems.push(rt_func[&j]);
+    }
+
+    // The data, past the emitter's own.
+    let mut d = Data { base: STACK_TOP, bytes: Vec::new() };
+    for w in &l.data {
+        d.bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let lay = &input.layout;
+    use machine::native::NativeCtx;
+    let ctx = d.zeros(16, std::mem::size_of::<NativeCtx>());
+    let mut trace = vec![0u8; 8 + 4 * lay.trace_sites as usize];
+    trace[4..8].copy_from_slice(&lay.trace_sites.to_le_bytes());
+    let trace = d.put(16, &trace);
+    let statics_n = static_slots(program);
+    let statics = d.zeros(16, 8 * statics_n.max(1));
+    let mut rt = vec![0u8; lay.classes_at + 4 * lay.max_classes + lay.tail];
+    for (i, size) in lay.class_slots.iter().enumerate() {
+        rt[lay.classes_at + 4 * i..][..4].copy_from_slice(&size.to_le_bytes());
+    }
+    let o = input.options;
+    for (i, v) in [o.capacity, o.gc_threshold, o.growth_factor, o.max_depth].into_iter().enumerate() {
+        rt[lay.options_at + 8 * i..][..8].copy_from_slice(&v.min(1 << 62).to_le_bytes());
+    }
+    let rt = d.put(16, &rt);
+    let heap = d.zeros(16, std::mem::size_of::<machine::Heap>());
+    let (plain, wide) = machine::class_plans(input.class_kinds);
+    if !plain.is_empty() {
+        let bytes: Vec<u8> = plain.iter().chain(&wide).flat_map(|w| w.to_le_bytes()).collect();
+        let table = d.put(8, &bytes);
+        let [at, wide_at, len] = machine::HEAP_CLASS_TABLES.map(|o| o as u32);
+        d.word(heap + len, plain.len() as u64);
+        d.word(heap + at, u64::from(table));
+        d.word(heap + wide_at, u64::from(table) + 4 * plain.len() as u64);
+    }
+    let counts = d.zeros(16, std::mem::size_of::<machine::HeapCounts>());
+    let bumps = d.zeros(16, lay.max_classes * std::mem::size_of::<machine::Bump>());
+    let global = d.zeros(16, lay.global_bytes);
+    let state = d.zeros(16, STATE_BYTES);
+    let environ = d.zeros(8, 8);
+    let exports = d.zeros(8, 8);
+    let messages = d.text_table(common::RUNTIME_TEXTS.iter().map(|(_, t)| Some(*t)));
+    // The program's strings as objects, and the table of their addresses.
+    let mut string_addrs = Vec::with_capacity(input.strings.len());
+    for text in input.strings {
+        let (mut image, at) = machine::static_string_image(text);
+        if let Some(at) = at {
+            let bytes = d.put(1, text.as_bytes());
+            image[at..at + 8].copy_from_slice(&u64::from(bytes).to_le_bytes());
+        }
+        string_addrs.push(d.put(16, &image));
+    }
+    let strings: Vec<u8> = string_addrs.iter().flat_map(|&a| u64::from(a).to_le_bytes()).collect();
+    let strings = d.put(8, if strings.is_empty() { &[0; 8] } else { &strings });
+    let constants = (!input.constants.is_empty()).then(|| d.put(8, &input.constants.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()));
+    let texts = report_table(&mut d, &l.sites, input.debug);
+    // Each body's pad, by the body's entry id: its table index (0: none).
+    let mut pads = vec![0u8; 4 * next_pc as usize + 4];
+    for &(body, pad) in &pad_of {
+        if let (Some(&pc), Some(&k)) = (pcs.get(&program[body].name), entry_index.get(&pad)) {
+            pads[4 * pc as usize..][..4].copy_from_slice(&k.to_le_bytes());
+        }
+    }
+    let pads = d.put(8, &pads);
+    // The entries, as `machine::native::AotEntry` records.
+    let entry_bytes = std::mem::size_of::<machine::native::AotEntry>();
+    let by_label: HashMap<Label, usize> = program.iter().enumerate().filter_map(|(i, b)| Some((b.entry?, i))).collect();
+    let mut table = Vec::new();
+    for (i, _) in &l.funcs {
+        let b = &program[*i];
+        let Some(&pc) = pcs.get(&b.name) else { continue };
+        let at = table.len();
+        table.resize(at + entry_bytes, 0);
+        table[at..at + 4].copy_from_slice(&pc.to_le_bytes());
+        let n = b.mir.params.len() as u16;
+        table[at + 4..at + 6].copy_from_slice(&n.to_le_bytes());
+        table[at + 6..at + 8].copy_from_slice(&n.to_le_bytes());
+        table[at + 8] = if b.mir.ret_hi_ty.is_some() { 2 } else { 1 };
+        table[at + std::mem::offset_of!(machine::native::AotEntry, generator)] = u8::from(compiler::native_mir::is_generator(&b.mir));
+        table[at + std::mem::offset_of!(machine::native::AotEntry, cleanup)] = u8::from(b.mir.cleanup.is_some());
+        let twin = b.mir.pair_twin.and_then(|t| by_label.get(&t)).filter(|&&t| {
+            let tb = &program[t];
+            l.callees[t].func.is_some() && tb.mir.ret_hi_ty.is_some() && tb.mir.ret_more_tys.is_empty() && tb.mir.params.len() == b.mir.params.len()
+        });
+        let twin = twin.and_then(|&t| pcs.get(&program[t].name)).map_or(0, |&pc| pc + 1);
+        let off = std::mem::offset_of!(machine::native::AotEntry, twin);
+        table[at + off..at + off + 4].copy_from_slice(&twin.to_le_bytes());
+        let off = std::mem::offset_of!(machine::native::AotEntry, entry);
+        table[at + off..at + off + 8].copy_from_slice(&u64::from(entry_index[i]).to_le_bytes());
+    }
+    let n_entries = table.len() / entry_bytes;
+    let entries = d.put(8, if table.is_empty() { &[0; 8] } else { &table });
+
+    // The context and the runtime's state, filled as `main` fills them.
+    let field = |name: &str| -> u32 {
+        (match name {
+            "trace" => std::mem::offset_of!(NativeCtx, trace),
+            "statics" => std::mem::offset_of!(NativeCtx, statics),
+            "statics_len" => std::mem::offset_of!(NativeCtx, statics_len),
+            "string_cache" => std::mem::offset_of!(NativeCtx, string_cache),
+            "strings_len" => std::mem::offset_of!(NativeCtx, strings_len),
+            "rt" => std::mem::offset_of!(NativeCtx, rt),
+            "heap" => std::mem::offset_of!(NativeCtx, heap),
+            "alloc_counts" => std::mem::offset_of!(NativeCtx, alloc_counts),
+            "alloc_bumps" => std::mem::offset_of!(NativeCtx, alloc_bumps),
+            _ => unreachable!(),
+        }) as u32
+    };
+    for (name, v) in [
+        ("trace", u64::from(trace)),
+        ("statics", u64::from(statics)),
+        ("statics_len", statics_n as u64),
+        ("string_cache", u64::from(strings)),
+        ("strings_len", input.strings.len() as u64),
+        ("rt", u64::from(rt)),
+        ("heap", u64::from(heap)),
+        ("alloc_counts", u64::from(counts)),
+        ("alloc_bumps", u64::from(bumps)),
+    ] {
+        d.word(ctx + field(name), v);
+    }
+    if let Some(c) = cycles {
+        d.word(rt + lay.cycles_at as u32, u64::from(code_index[&c]));
+    }
+    for (body, at) in thread_bodies.iter().zip([lay.threads_at, lay.threads_at + 8]) {
+        if let Some(b) = body {
+            d.word(rt + at as u32, u64::from(code_index[b]));
+        }
+    }
+    d.word(rt + 88, u64::from(entries));
+    d.word(rt + 96, n_entries as u64);
+    d.word(rt + 152, u64::from(texts));
+    d.word(rt + lay.task_main as u32 + 48, u64::from(messages));
+    if let Some(c) = constants {
+        d.word(rt + lay.task_main as u32 + 32, u64::from(c));
+        d.word(rt + lay.task_main as u32 + 40, input.constants.len() as u64);
+    }
+    // The C allocator's memory starts past the data.
+    let brk = d.end().next_multiple_of(64);
+    d.word(state, u64::from(brk));
+    let pages = u64::from(brk).div_ceil(65536) + 1;
+
+    // The runtime's bodies.
+    let mut types = Types::default();
+    let wasi_types: Vec<u32> = WASI.iter().map(|&(_, p, errno)| types.of(p.to_vec(), if errno { vec![enc::I32] } else { vec![] })).collect();
+    let addrs = Addrs { global, state, environ, exports, messages, ctx };
+    let rt_env = RtEnv { runtime_idx: &runtime, rt_label: &rt_label, rt_func: &rt_func, code_index: &code_index, addrs, hash_func, umulh_func, sp: 0, park: env.park };
+    let mut rt_code: Vec<(u32, Vec<u8>)> = Vec::new();
+    for &i in &reached {
+        let b = &input.runtime[i];
+        let code = RtLower::new(&rt_env, &b.mir, &mut types).and_then(RtLower::lower).map_err(|e| format!("runtime body `{}`: {e}", b.name))?;
+        rt_code.push((types.words(b.mir.params.len()), code));
+    }
+
+    // The helpers' thunks: the helper's wasm types onto the body's words.
+    let mut thunk_code: Vec<(u32, Vec<u8>)> = Vec::new();
+    for (name, params, results) in &helpers {
+        let ty = types.of(params.clone(), results.clone());
+        let mut c = Code::default();
+        let mut locals = vec![0u8];
+        match *name {
+            "coil_native_host" => {
+                for (&fam, ids) in &families {
+                    for (k, id) in ids.iter().enumerate() {
+                        c.local_get(1).i64_const(i64::from(*id)).raw(enc::I64_EQ);
+                        if k > 0 {
+                            c.raw(enc::I32_OR);
+                        }
+                    }
+                    c.if_();
+                    for (k, p) in params.iter().enumerate() {
+                        c.local_get(k as u32);
+                        widen(&mut c, *p);
+                    }
+                    c.call(rt_func[&fam]).ret().end();
+                }
+                c.unreachable();
+            }
+            // `(ctx, pc, homes, n)`: `coil_rt::defer` with the pad of the
+            // body `pc` names.
+            "coil_native_defer_pc" if env.used.borrow().contains(*name) => {
+                let defer = runtime["coil_rt::defer"];
+                c.local_get(0).raw(enc::I64_EXTEND_I32_U);
+                c.local_get(1).raw(enc::I32_WRAP_I64).i32_const(2).raw(enc::I32_SHL).i32_load(pads).raw(enc::I64_EXTEND_I32_U);
+                c.local_get(2).raw(enc::I64_EXTEND_I32_U).local_get(3);
+                c.call(rt_func[&defer]).drop_();
+            }
+            // No shape is allocated in place: each goes to `alloc`.
+            "coil_native_inline_image" => {
+                c.i64_const(0);
+            }
+            _ => match thunks.get(name) {
+                Some(&i) => {
+                    let n = input.runtime[i].mir.params.len();
+                    if n != params.len() {
+                        return Err(format!("helper `{name}` takes {} words, its body `{}` {n}", params.len(), input.runtime[i].name));
+                    }
+                    for (k, p) in params.iter().enumerate() {
+                        c.local_get(k as u32);
+                        widen(&mut c, *p);
+                    }
+                    c.call(rt_func[&i]);
+                    match results.as_slice() {
+                        [] => {
+                            c.drop_();
+                        }
+                        [enc::F64] => {
+                            c.raw(enc::F64_REINTERPRET_I64);
+                        }
+                        [enc::I32] => {
+                            c.raw(enc::I32_WRAP_I64);
+                        }
+                        _ => {}
+                    }
+                }
+                None => {
+                    c.unreachable();
+                }
+            },
+        }
+        c.end();
+        locals.extend_from_slice(&c.b);
+        thunk_code.push((ty, locals));
+    }
+
+    // `_start`: the runtime's setup, the program's start, the report of a
+    // panic, what is owed at the end, and the exit.
+    let mut c = Code::default();
+    let (ws, we) = (rt_func[&wasi_start.expect("checked")], rt_func[&wasi_exit.expect("checked")]);
+    c.i64_const(i64::from(ctx)).call(ws).i64_eqz().if_();
+    c.i64_const(1).call(we).drop_().end();
+    let start = program.iter().position(|b| b.name == input.start).ok_or("the program has no native start")?;
+    let start_entry = l.callees[start].func.ok_or("the program's start did not compile")? + 1;
+    c.i64_const(i64::from(ctx)).i64_const(0).call(start_entry).drop_();
+    c.i32_const(ctx as i32).i64_load(machine::native::NATIVE_CTX_BAIL as u32).i64_eqz().i32_eqz().local_set(0);
+    if let Some(r) = report {
+        c.local_get(0).if_();
+        c.i64_const(i64::from(ctx)).i64_const(i64::from(texts)).call(rt_func[&r]).drop_();
+        c.end();
+    }
+    if let Some(s) = shutdown {
+        c.i64_const(i64::from(ctx)).call(rt_func[&s]).drop_();
+    }
+    c.local_get(0).raw(enc::I64_EXTEND_I32_U).call(we).drop_().end();
+    let mut start_code = vec![1, 1, enc::I32];
+    start_code.extend_from_slice(&c.b);
+    let start_ty = types.of(vec![], vec![]);
+
+    // The program's functions' types.
+    let entry_ty = types.words(2);
+    let fold_ty = types.of(vec![enc::I64, enc::I64], vec![enc::I64]);
+    let mut prog_code: Vec<(u32, Vec<u8>)> = vec![(fold_ty, emit::fold_mul_body())];
+    let mut compiled = 0;
+    for (i, code) in l.funcs {
+        let b = &program[i];
+        let cal = &l.callees[i];
+        let func = cal.func.expect("a compiled body has a function");
+        let bt = emit::body_type(cal.params, cal.words);
+        prog_code.push((types.of(bt.params, bt.results), code));
+        prog_code.push((entry_ty, emit::entry_body(&env, &b.mir, func)));
+        compiled += 1;
+    }
+    let hash_ty = types.words(3);
+    let umulh_ty = types.of(vec![enc::I64, enc::I64], vec![enc::I64]);
+
+    let mut funcs: Vec<(u32, Vec<u8>)> = thunk_code;
+    funcs.extend(prog_code);
+    funcs.extend(rt_code);
+    funcs.push((hash_ty, hash_bytes_body(fold_mul)));
+    funcs.push((umulh_ty, umulh_body()));
+    funcs.push((start_ty, start_code));
+
+    let module = assemble(&types, &wasi_types, &funcs, &elems, pages, &d, start_func);
+    Ok(Output { module, program: compiled, runtime: reached.len() })
+}
+
+/// A parameter of wasm type `t` as a word.
+fn widen(c: &mut Code, t: u8) {
+    match t {
+        enc::I32 => {
+            c.raw(enc::I64_EXTEND_I32_U);
+        }
+        enc::F64 => {
+            c.raw(enc::I64_REINTERPRET_F64);
+        }
+        _ => {}
+    }
+}
+
+/// The static slots `bodies` read or write: one past the last.
+fn static_slots(bodies: &[NativeBody]) -> usize {
+    bodies
+        .iter()
+        .flat_map(|b| b.mir.blocks.iter().flat_map(|b| &b.insts))
+        .filter_map(|i| match *i {
+            MirInst::LoadStatic { slot, .. } | MirInst::StoreStatic { slot, .. } => Some(slot as usize + 1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The panic report's table of texts (`coil-native`'s `report_table`).
+fn report_table(d: &mut Data, sites: &[NativeSite], debug: &common::ProgramDebug) -> u32 {
+    let mut texts: HashMap<Vec<u8>, u32> = HashMap::new();
+    let mut text = |d: &mut Data, bytes: Vec<u8>| -> u64 {
+        if let Some(&a) = texts.get(&bytes) {
+            return u64::from(a);
+        }
+        let a = d.text(&bytes);
+        texts.insert(bytes, a);
+        u64::from(a)
+    };
+    let mut words: Vec<u64> = Vec::new();
+    for piece in ["panic: ", " at ", "\n", "  ... repeated ", " more times", "COIL_BACKTRACE"] {
+        words.push(text(d, piece.as_bytes().to_vec()));
+    }
+    let digits: Vec<u8> = (b'0'..=b'9').flat_map(|c| [c, 0]).collect();
+    words.push(text(d, digits[..19].to_vec()));
+    words.push(machine::native::TRAP_EXPLICIT);
+    let traps = machine::native::TRAP_BUDGET + 1;
+    words.push(traps);
+    for code in 0..traps {
+        words.push(match machine::native::trap_message(code) {
+            Some(m) => text(d, m.as_bytes().to_vec()),
+            None => 0,
+        });
+    }
+    words.push(sites.len() as u64);
+    let rendered: Vec<_> = sites.iter().map(|&s| machine::native_site_report(debug, s)).collect();
+    for r in &rendered {
+        words.push(match &r.loc {
+            Some(l) => text(d, l.as_bytes().to_vec()),
+            None => 0,
+        });
+    }
+    for r in &rendered {
+        words.push(match r.lines.is_empty() {
+            true => 0,
+            false => text(d, r.lines.iter().flat_map(|l| l.bytes().chain(*b"\n")).collect()),
+        });
+    }
+    for r in &rendered {
+        words.push(u64::from(r.cold) | u64::from(r.worker) << 1 | u64::from(r.fork) << 2);
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    d.put(8, &bytes)
+}
+
+/// What a C call of the runtime's is here.
+enum Extern {
+    /// A body of the wasi block (`coil_rt::wasi_<symbol>`).
+    Shim(usize),
+    /// A WASI import.
+    Wasi(usize),
+    /// Done in place: an operation of this module.
+    Own,
+    /// The address of `coil_rt::<name>` (`coil_rt_code_<name>`).
+    Code(String),
+    Missing,
+}
+
+/// The operations rt.coil declares for the backend to do in place.
+const RT_OPS: &[&str] = &[
+    "coil_rt_sdiv", "coil_rt_srem", "coil_rt_udiv", "coil_rt_urem", "coil_rt_umulh", "coil_rt_fadd", "coil_rt_fsub", "coil_rt_fmul", "coil_rt_fdiv", "coil_rt_fneg", "coil_rt_fcmp", "coil_rt_i2f",
+    "coil_rt_f2i", "coil_rt_round32", "coil_rt_widen32", "coil_rt_narrow32", "coil_rt_hash_bytes", "coil_rt_global", "coil_rt_environ", "coil_rt_exports", "coil_rt_messages",
+    "coil_wasm_grow", "coil_wasm_pages", "coil_wasm_copy", "coil_wasm_fill", "coil_wasm_state", "coil_wasm_trap",
+    "coil_wasm_park_at",
+];
+
+fn extern_kind(symbol: &str, runtime: &HashMap<&str, usize>) -> Extern {
+    if let Some(name) = symbol.strip_prefix(WASI_PREFIX) {
+        return match WASI.iter().position(|(n, ..)| *n == name) {
+            Some(i) => Extern::Wasi(i),
+            None => Extern::Missing,
+        };
+    }
+    if let Some(name) = symbol.strip_prefix("coil_rt_code_") {
+        return Extern::Code(name.to_string());
+    }
+    if RT_OPS.contains(&symbol) || (symbol.starts_with("coil_rt_call") && symbol[12..].parse::<u32>().is_ok()) {
+        return Extern::Own;
+    }
+    // `fmod` and `pow` of words: the wasi block's.
+    let shim = match symbol {
+        "coil_rt_fmod" => "coil_rt::wasi_fmod".to_string(),
+        "coil_rt_pow" => "coil_rt::wasi_pow".to_string(),
+        _ => format!("coil_rt::wasi_{symbol}"),
+    };
+    match runtime.get(shim.as_str()) {
+        Some(&i) => Extern::Shim(i),
+        None => Extern::Missing,
+    }
+}
+
+/// Addresses the runtime's bodies name.
+#[derive(Clone, Copy)]
+struct Addrs {
+    global: u32,
+    state: u32,
+    environ: u32,
+    exports: u32,
+    messages: u32,
+    #[allow(dead_code)]
+    ctx: u32,
+}
+
+/// What lowering a runtime body needs of the module.
+struct RtEnv<'a> {
+    runtime_idx: &'a HashMap<&'a str, usize>,
+    rt_label: &'a HashMap<Label, usize>,
+    rt_func: &'a HashMap<usize, u32>,
+    code_index: &'a HashMap<usize, u32>,
+    addrs: Addrs,
+    hash_func: u32,
+    umulh_func: u32,
+    sp: u32,
+    /// The context's offsets compiled parking reads ([`emit::Env::park`]).
+    park: [u32; 7],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Frame {
+    If,
+    Loop(usize),
+    BlockBefore(usize),
+}
+
+/// One runtime body as a function of words: `(i64 ...) -> i64`.
+struct RtLower<'a> {
+    env: &'a RtEnv<'a>,
+    f: &'a MirFunc,
+    types: &'a mut Types,
+    pos_of: Vec<usize>,
+    cfg: Cfg,
+    c: Code,
+    ctx: Vec<Frame>,
+    /// The constants values hold, as far as they are known.
+    known: HashMap<ValueId, i64>,
+    n_params: u32,
+    phi_tmp: Vec<u32>,
+    t0: u32,
+    u0: u32,
+    n_locals: u32,
+}
+
+impl<'a> RtLower<'a> {
+    fn new(env: &'a RtEnv<'a>, f: &'a MirFunc, types: &'a mut Types) -> Result<Self, String> {
+        let max_id = f.blocks.iter().map(|b| b.id.0 as usize + 1).max().unwrap_or(0);
+        let mut pos_of = vec![usize::MAX; max_id.max(f.entry.0 as usize + 1)];
+        for (i, b) in f.blocks.iter().enumerate() {
+            pos_of[b.id.0 as usize] = i;
+        }
+        let cfg = cfg::analyze(f, &pos_of, &[])?;
+        let n_params = f.params.len() as u32;
+        let values = f.types.len() as u32;
+        let max_phis = f.blocks.iter().map(|b| b.insts.iter().filter(|i| matches!(i, MirInst::Phi { .. })).count()).max().unwrap_or(0) as u32;
+        let base = n_params + values;
+        let phi_tmp = (base..base + max_phis).collect();
+        let t0 = base + max_phis;
+        let mut known = HashMap::new();
+        for b in &f.blocks {
+            for i in &b.insts {
+                if let MirInst::Const { dest, c } = i {
+                    match *c {
+                        MirConst::I64(k) => {
+                            known.insert(*dest, k);
+                        }
+                        MirConst::Bool(b) => {
+                            known.insert(*dest, i64::from(b));
+                        }
+                        MirConst::F64(_) => {}
+                    }
+                }
+            }
+        }
+        Ok(RtLower { env, f, types, pos_of, cfg, c: Code::default(), ctx: Vec::new(), known, n_params, phi_tmp, t0, u0: t0 + 2, n_locals: t0 + 2 })
+    }
+
+    /// The local of value `v`: a parameter's own, else one past them.
+    fn l(&self, v: ValueId) -> u32 {
+        match self.f.params.iter().position(|p| *p == v) {
+            Some(k) => k as u32,
+            None => self.n_params + v.0,
+        }
+    }
+
+    fn get(&mut self, v: ValueId) {
+        let l = self.l(v);
+        self.c.local_get(l);
+    }
+
+    fn set(&mut self, v: ValueId) {
+        let l = self.l(v);
+        self.c.local_set(l);
+    }
+
+    /// The context: a body's first parameter.
+    fn cx(&mut self) {
+        self.c.local_get(0).raw(enc::I32_WRAP_I64);
+    }
+
+    fn lower(mut self) -> Result<Vec<u8>, String> {
+        // Parameters that are not the body's own words stay zero.
+        let entry = self.pos_of[self.f.entry.0 as usize];
+        self.do_tree(entry)?;
+        self.c.unreachable().end();
+        let extra = self.n_locals + 1 - self.n_params;
+        let mut out = Vec::new();
+        // `extra - 1` words, then one `i32`.
+        uleb(&mut out, 2);
+        uleb(&mut out, u64::from(extra - 1));
+        out.push(enc::I64);
+        uleb(&mut out, 1);
+        out.push(enc::I32);
+        out.extend_from_slice(&self.c.b);
+        Ok(out)
+    }
+
+    fn merge_children(&self, x: usize) -> Vec<usize> {
+        let mut ys: Vec<usize> = self.cfg.children[x].iter().copied().filter(|&c| self.cfg.merge[c]).collect();
+        ys.sort_by_key(|&y| std::cmp::Reverse(self.cfg.rpo[y]));
+        ys
+    }
+
+    fn do_tree(&mut self, x: usize) -> Result<(), String> {
+        let ys = self.merge_children(x);
+        if self.cfg.loop_header[x] {
+            self.c.loop_();
+            self.ctx.push(Frame::Loop(x));
+            self.node_within(x, &ys)?;
+            self.ctx.pop();
+            self.c.end();
+        } else {
+            self.node_within(x, &ys)?;
+        }
+        Ok(())
+    }
+
+    fn node_within(&mut self, x: usize, ys: &[usize]) -> Result<(), String> {
+        if let Some((&y0, rest)) = ys.split_first() {
+            self.c.block();
+            self.ctx.push(Frame::BlockBefore(y0));
+            self.node_within(x, rest)?;
+            self.ctx.pop();
+            self.c.end();
+            return self.do_tree(y0);
+        }
+        let f = self.f;
+        let blk = &f.blocks[x];
+        for inst in &blk.insts {
+            self.inst(inst)?;
+        }
+        match blk.term.as_ref().ok_or("a block with no terminator")? {
+            Terminator::Jump { dest } => self.branch(x, *dest),
+            Terminator::Br { cond, taken, not_taken } => match self.known.get(cond) {
+                Some(&k) => self.branch(x, if k != 0 { *taken } else { *not_taken }),
+                None => {
+                    self.get(*cond);
+                    self.c.i64_eqz().i32_eqz().if_();
+                    self.ctx.push(Frame::If);
+                    self.branch(x, *taken)?;
+                    self.c.else_();
+                    self.branch(x, *not_taken)?;
+                    self.ctx.pop();
+                    self.c.end();
+                    Ok(())
+                }
+            },
+            Terminator::Return { lo, .. } => {
+                match lo {
+                    Some(v) => self.get(*v),
+                    None => {
+                        self.c.i64_const(0);
+                    }
+                }
+                self.c.ret();
+                Ok(())
+            }
+            other => Err(format!("{other:?} is not a runtime body's")),
+        }
+    }
+
+    fn branch(&mut self, from: usize, to: BlockId) -> Result<(), String> {
+        let to = self.pos_of[to.0 as usize];
+        let from_id = self.f.blocks[from].id;
+        let mut moves = Vec::new();
+        for i in &self.f.blocks[to].insts {
+            if let MirInst::Phi { dest, args, .. } = i {
+                let (_, v) = args.iter().find(|(b, _)| *b == from_id).ok_or("a phi that names no predecessor")?;
+                moves.push((*dest, *v));
+            }
+        }
+        for (k, (_, v)) in moves.iter().enumerate() {
+            self.get(*v);
+            self.c.local_set(self.phi_tmp[k]);
+        }
+        for (k, (dst, _)) in moves.iter().enumerate() {
+            self.c.local_get(self.phi_tmp[k]);
+            self.set(*dst);
+        }
+        let back = self.cfg.rpo[to] <= self.cfg.rpo[from];
+        if back || self.cfg.merge[to] {
+            let want = if back { Frame::Loop(to) } else { Frame::BlockBefore(to) };
+            let depth = self.ctx.iter().rev().position(|&fr| fr == want).ok_or("a branch with no enclosing label")?;
+            self.c.br(depth as u32);
+            Ok(())
+        } else {
+            self.do_tree(to)
+        }
+    }
+
+    /// A load (`op`, `align` as a power of two) or store at the word on
+    /// the stack.
+    fn mem(&mut self, op: u8, align: u32) {
+        self.c.raw(op);
+        uleb(&mut self.c.b, u64::from(align));
+        uleb(&mut self.c.b, 0);
+    }
+
+    fn addr(&mut self, v: ValueId) {
+        self.get(v);
+        self.c.raw(enc::I32_WRAP_I64);
+    }
+
+    fn inst(&mut self, inst: &MirInst) -> Result<(), String> {
+        let f = self.f;
+        match inst {
+            MirInst::Phi { .. } | MirInst::Probe { .. } => {}
+            MirInst::Const { dest, c } => {
+                let k = match *c {
+                    MirConst::I64(k) => k,
+                    MirConst::Bool(b) => i64::from(b),
+                    MirConst::F64(x) => x as i64,
+                };
+                self.c.i64_const(k);
+                self.set(*dest);
+            }
+            MirInst::Bin { dest, op, ty: MirTy::I64 | MirTy::Bool, lhs, rhs } => {
+                let code = match op {
+                    MirBinOp::BitAnd => enc::I64_AND,
+                    MirBinOp::BitOr => enc::I64_OR,
+                    MirBinOp::Xor => enc::I64_XOR,
+                    MirBinOp::Shl => enc::I64_SHL,
+                    MirBinOp::Shr => I64_SHR_S,
+                    other => return Err(format!("`{}` may trap", other.as_str(MirTy::I64))),
+                };
+                self.get(*lhs);
+                self.get(*rhs);
+                self.c.raw(code);
+                self.set(*dest);
+            }
+            MirInst::Unary { dest, op: MirUnaryOp::Neg, src } => {
+                self.c.i64_const(0);
+                self.get(*src);
+                self.c.raw(enc::I64_SUB);
+                self.set(*dest);
+            }
+            MirInst::Unary { dest, op: MirUnaryOp::Not, src } => {
+                self.get(*src);
+                self.c.i64_const(1).raw(enc::I64_XOR);
+                self.set(*dest);
+            }
+            MirInst::Cmp { dest, op, ty, lhs, rhs } if !ty.is_float() => {
+                let code = match op {
+                    MirCmpOp::Lt => enc::I64_LT_S,
+                    MirCmpOp::Le => enc::I64_LE_S,
+                    MirCmpOp::Gt => enc::I64_GT_S,
+                    MirCmpOp::Ge => enc::I64_GE_S,
+                    MirCmpOp::Eq => enc::I64_EQ,
+                    MirCmpOp::Ne => enc::I64_NE,
+                    MirCmpOp::ULt => enc::I64_LT_U,
+                    MirCmpOp::ULe => enc::I64_LE_U,
+                    MirCmpOp::UGt => enc::I64_GT_U,
+                    MirCmpOp::UGe => enc::I64_GE_U,
+                };
+                self.get(*lhs);
+                self.get(*rhs);
+                self.c.raw(code).raw(enc::I64_EXTEND_I32_U);
+                self.set(*dest);
+            }
+            MirInst::HostInvoke { dest, dest_hi: None, native_id, args, layout } => {
+                self.host(*dest, *native_id, *layout, args)?;
+            }
+            MirInst::Call { dest, dest_hi: None, target, args, .. } => {
+                let i = *self.env.rt_label.get(target).ok_or("a call outside the runtime")?;
+                for a in args {
+                    self.get(*a);
+                }
+                self.c.call(self.env.rt_func[&i]);
+                self.set(*dest);
+            }
+            MirInst::ExternCall { dest, sig, args } => self.extern_call(*dest, sig, &args[3.min(args.len())..])?,
+            MirInst::LoadStatic { dest, .. } => {
+                self.c.i64_const(0);
+                self.set(*dest);
+            }
+            other => return Err(format!("{other:?} is not a runtime body's")),
+        }
+        let _ = f;
+        Ok(())
+    }
+
+    fn host(&mut self, dest: ValueId, id: u16, layout: u8, args: &[ValueId]) -> Result<(), String> {
+        use common as c;
+        let unit = |this: &mut Self| {
+            this.c.i64_const(0);
+        };
+        match id {
+            c::MEM_HEAP_ID => {
+                self.cx();
+                self.c.i64_load(machine::native::NATIVE_CTX_HEAP as u32);
+            }
+            c::MEM_SHARES_ID => unit(self),
+            c::MEM_LOAD8_ID => {
+                self.addr(args[0]);
+                self.mem(I64_LOAD8_U, 0);
+            }
+            c::MEM_LOAD16_ID => {
+                self.addr(args[0]);
+                self.mem(I64_LOAD16_U, 1);
+            }
+            c::MEM_LOAD32_ID => {
+                self.addr(args[0]);
+                self.mem(I64_LOAD32_U, 2);
+            }
+            c::MEM_LOAD64_ID => {
+                self.addr(args[0]);
+                self.mem(I64_LOAD, 3);
+            }
+            c::MEM_STORE8_ID | c::MEM_STORE16_ID | c::MEM_STORE32_ID | c::MEM_STORE64_ID => {
+                self.addr(args[0]);
+                self.get(args[1]);
+                match id {
+                    c::MEM_STORE8_ID => self.mem(I64_STORE8, 0),
+                    c::MEM_STORE16_ID => self.mem(I64_STORE16, 1),
+                    c::MEM_STORE32_ID => self.mem(I64_STORE32, 2),
+                    _ => self.mem(I64_STORE, 3),
+                }
+                unit(self);
+            }
+            c::NUM_WRAPPING_ADD_ID | c::NUM_WRAPPING_SUB_ID | c::NUM_WRAPPING_MUL_ID => {
+                self.get(args[0]);
+                self.get(args[1]);
+                self.c.raw(match id {
+                    c::NUM_WRAPPING_ADD_ID => enc::I64_ADD,
+                    c::NUM_WRAPPING_SUB_ID => enc::I64_SUB,
+                    _ => enc::I64_MUL,
+                });
+            }
+            c::NUM_WRAPPING_NEG_ID => {
+                self.c.i64_const(0);
+                self.get(args[0]);
+                self.c.raw(enc::I64_SUB);
+            }
+            c::NUM_MUL_FITS_ID => {
+                // a == 0, or (not -1 * MIN) and a * b / a == b.
+                let (a, b) = (self.l(args[0]), self.l(args[1]));
+                self.c.local_get(a).i64_eqz().if_with(enc::I64);
+                self.c.i64_const(1);
+                self.c.else_();
+                self.c.local_get(a).i64_const(-1).raw(enc::I64_EQ);
+                self.c.local_get(b).i64_const(i64::MIN).raw(enc::I64_EQ).raw(enc::I32_AND).if_with(enc::I64);
+                self.c.i64_const(0);
+                self.c.else_();
+                self.c.local_get(a).local_get(b).raw(enc::I64_MUL).local_get(a).raw(I64_DIV_S).local_get(b).raw(enc::I64_EQ).raw(enc::I64_EXTEND_I32_U);
+                self.c.end().end();
+            }
+            c::MEM_COUNTERS_ID | c::MEM_BUMPS_ID => {
+                let at = if id == c::MEM_COUNTERS_ID { machine::native::NATIVE_CTX_ALLOC_COUNTS } else { machine::native::NATIVE_CTX_ALLOC_BUMPS };
+                self.cx();
+                self.c.i64_load(at as u32);
+            }
+            c::MEM_LAYOUT_ID => {
+                let k = *self.known.get(&args[0]).ok_or("`mem::raw::layout` of a value that is not a constant")?;
+                let x = machine::layout_value(k);
+                self.known.insert(dest, x);
+                self.c.i64_const(x);
+            }
+            c::MEM_COUNT_SHARED_ID | c::MEM_RELEASE_WORD_ID => {
+                let rc = *self.env.runtime_idx.get("coil_rt::rc").ok_or("no `coil_rt::rc`")?;
+                let f = *self.env.rt_func.get(&rc).ok_or("`coil_rt::rc` is not reached")?;
+                self.c.local_get(0);
+                self.get(args[0]);
+                if id == c::MEM_COUNT_SHARED_ID {
+                    self.get(args[1]);
+                } else {
+                    match self.known.get(&args[1]) {
+                        Some(1) => {
+                            self.c.i64_const(3);
+                        }
+                        Some(_) => {
+                            self.c.i64_const(1);
+                        }
+                        None => {
+                            self.get(args[1]);
+                            self.c.i64_const(1).raw(enc::I64_SHL).i64_const(1).raw(enc::I64_OR);
+                        }
+                    }
+                }
+                self.c.call(f).drop_();
+                unit(self);
+            }
+            c::MEM_CAS64_ID => {
+                // One thread: load, compare, store.
+                self.addr(args[0]);
+                self.mem(I64_LOAD, 3);
+                self.c.local_tee(self.t0);
+                self.get(args[1]);
+                self.c.raw(enc::I64_EQ).if_();
+                self.addr(args[0]);
+                self.get(args[2]);
+                self.mem(I64_STORE, 3);
+                self.c.end();
+                self.c.local_get(self.t0);
+            }
+            c::MEM_FETCH_ADD64_ID => {
+                self.addr(args[0]);
+                self.mem(I64_LOAD, 3);
+                self.c.local_set(self.t0);
+                self.addr(args[0]);
+                self.c.local_get(self.t0);
+                self.get(args[1]);
+                self.c.raw(enc::I64_ADD);
+                self.mem(I64_STORE, 3);
+                self.c.local_get(self.t0);
+            }
+            c::MEM_REGION_REFILL_ID | c::MEM_OS_MAP_ID..=c::MEM_OS_PAGE_SIZE_ID => {
+                // The family's body, on the words in the shadow stack.
+                let name = common::host_native_ids().find(|&(_, n)| n == usize::from(id)).map(|(n, _)| n).unwrap_or("?");
+                let family = common::runtime_host_entry(name).and_then(|s| common::runtime_entries().find(|(e, _)| *e == s)).map(|(_, b)| b).ok_or("a host native of no family")?;
+                let fi = *self.env.runtime_idx.get(family).ok_or("its family has no body")?;
+                let func = *self.env.rt_func.get(&fi).ok_or("its family is not reached")?;
+                let sp = self.env.sp;
+                let bytes = (8 * args.len()).next_multiple_of(16) as i32;
+                self.c.global_get(sp).i32_const(bytes).i32_sub().local_tee(self.u0).global_set(sp);
+                for (k, a) in args.iter().enumerate() {
+                    self.c.local_get(self.u0);
+                    self.get(*a);
+                    self.c.i64_store((8 * k) as u32);
+                }
+                self.c.local_get(0).i64_const(i64::from(id)).i64_const(i64::from(layout));
+                self.c.local_get(self.u0).raw(enc::I64_EXTEND_I32_U).i64_const(args.len() as i64);
+                self.c.call(func);
+                self.c.global_get(sp).i32_const(bytes).i32_add().global_set(sp);
+            }
+            other => return Err(format!("host native {other} is not a runtime body's")),
+        }
+        self.set(dest);
+        Ok(())
+    }
+
+    fn extern_call(&mut self, dest: ValueId, sig: &compiler::native_mir::MirExternSig, args: &[ValueId]) -> Result<(), String> {
+        let sym = sig.symbol.as_str();
+        let returns = common::decode_tag_operand(sig.ret).0 != common::tag::VOID;
+        let a = self.env.addrs;
+        let push_args = |this: &mut Self| {
+            for v in args {
+                this.get(*v);
+            }
+        };
+        match extern_kind(sym, self.env.runtime_idx) {
+            Extern::Shim(i) => {
+                push_args(self);
+                let f = *self.env.rt_func.get(&i).ok_or("a shim that is not reached")?;
+                self.c.call(f);
+                if !returns {
+                    self.c.drop_().i64_const(0);
+                }
+            }
+            Extern::Wasi(i) => {
+                let (_, params, errno) = WASI[i];
+                if params.len() != args.len() {
+                    return Err(format!("`{sym}` takes {} arguments", params.len()));
+                }
+                for (v, &t) in args.iter().zip(params) {
+                    self.get(*v);
+                    if t == enc::I32 {
+                        self.c.raw(enc::I32_WRAP_I64);
+                    }
+                }
+                self.c.call(i as u32);
+                if errno {
+                    self.c.raw(I64_EXTEND_I32_S);
+                } else {
+                    self.c.i64_const(0);
+                }
+            }
+            Extern::Code(name) => {
+                let i = self.env.runtime_idx[format!("coil_rt::{name}").as_str()];
+                self.c.i64_const(i64::from(self.env.code_index[&i]));
+            }
+            Extern::Missing => return Err(format!("C function `{sym}`")),
+            Extern::Own => match sym {
+                "coil_rt_global" => {
+                    self.c.i64_const(i64::from(a.global));
+                }
+                "coil_rt_environ" => {
+                    self.c.i64_const(i64::from(a.environ));
+                }
+                "coil_rt_exports" => {
+                    self.c.i64_const(i64::from(a.exports));
+                }
+                "coil_rt_messages" => {
+                    self.c.i64_const(i64::from(a.messages));
+                }
+                "coil_wasm_state" => {
+                    self.c.i64_const(i64::from(a.state));
+                }
+                "coil_wasm_pages" => {
+                    self.c.memory_size().raw(enc::I64_EXTEND_I32_U);
+                }
+                "coil_wasm_grow" => {
+                    self.get(args[0]);
+                    self.c.raw(enc::I32_WRAP_I64).raw(0x40).raw(0).raw(I64_EXTEND_I32_S);
+                }
+                "coil_wasm_copy" => {
+                    self.addr(args[0]);
+                    self.addr(args[1]);
+                    self.addr(args[2]);
+                    self.c.memory_copy();
+                    self.c.i64_const(0);
+                }
+                "coil_wasm_fill" => {
+                    self.addr(args[0]);
+                    self.addr(args[1]);
+                    self.addr(args[2]);
+                    self.c.fc(11).raw(0);
+                    self.c.i64_const(0);
+                }
+                "coil_wasm_park_at" => {
+                    // The offset of the context's park field `k`, a constant.
+                    let k = self.known.get(&args[0]).copied().ok_or("coil_wasm_park_at of a value not known")?;
+                    let at = self.env.park.get(k as usize).ok_or("coil_wasm_park_at past the fields")?;
+                    self.c.i64_const(i64::from(*at));
+                }
+                "coil_wasm_trap" => {
+                    self.c.unreachable();
+                    self.c.i64_const(0);
+                }
+                "coil_rt_hash_bytes" => {
+                    push_args(self);
+                    self.c.call(self.env.hash_func);
+                }
+                "coil_rt_umulh" => {
+                    push_args(self);
+                    self.c.call(self.env.umulh_func);
+                }
+                s if s.starts_with("coil_rt_call") => {
+                    let ty = self.types.words(args.len() - 1);
+                    for v in &args[1..] {
+                        self.get(*v);
+                    }
+                    self.addr(args[0]);
+                    self.c.raw(0x11);
+                    uleb(&mut self.c.b, u64::from(ty));
+                    uleb(&mut self.c.b, 0);
+                }
+                _ => self.rt_op(sym, args)?,
+            },
+        }
+        self.set(dest);
+        Ok(())
+    }
+
+    /// Float math on words, and the integer operations a body may not
+    /// spell (the caller rules their traps out).
+    fn rt_op(&mut self, sym: &str, a: &[ValueId]) -> Result<(), String> {
+        let fl = |this: &mut Self, v: ValueId| {
+            this.get(v);
+            this.c.raw(enc::F64_REINTERPRET_I64);
+        };
+        match sym {
+            "coil_rt_sdiv" | "coil_rt_srem" | "coil_rt_udiv" | "coil_rt_urem" => {
+                self.get(a[0]);
+                self.get(a[1]);
+                self.c.raw(match sym {
+                    "coil_rt_sdiv" => I64_DIV_S,
+                    "coil_rt_srem" => I64_REM_S,
+                    "coil_rt_udiv" => I64_DIV_U,
+                    _ => I64_REM_U,
+                });
+            }
+            "coil_rt_fadd" | "coil_rt_fsub" | "coil_rt_fmul" | "coil_rt_fdiv" => {
+                fl(self, a[0]);
+                fl(self, a[1]);
+                self.c.raw(match sym {
+                    "coil_rt_fadd" => enc::F64_ADD,
+                    "coil_rt_fsub" => enc::F64_SUB,
+                    "coil_rt_fmul" => enc::F64_MUL,
+                    _ => enc::F64_DIV,
+                });
+                self.c.raw(enc::I64_REINTERPRET_F64);
+            }
+            "coil_rt_fneg" => {
+                fl(self, a[0]);
+                self.c.raw(enc::F64_NEG).raw(enc::I64_REINTERPRET_F64);
+            }
+            "coil_rt_fcmp" => {
+                // 2 when either is a NaN, else -1, 0 or 1.
+                fl(self, a[0]);
+                fl(self, a[0]);
+                self.c.raw(enc::F64_NE);
+                fl(self, a[1]);
+                fl(self, a[1]);
+                self.c.raw(enc::F64_NE).raw(enc::I32_OR).if_with(enc::I64);
+                self.c.i64_const(2);
+                self.c.else_();
+                self.c.i64_const(-1).i64_const(1).i64_const(0);
+                fl(self, a[0]);
+                fl(self, a[1]);
+                self.c.raw(enc::F64_GT).raw(enc::SELECT);
+                fl(self, a[0]);
+                fl(self, a[1]);
+                self.c.raw(enc::F64_LT).raw(enc::SELECT);
+                self.c.end();
+            }
+            "coil_rt_i2f" => {
+                self.get(a[0]);
+                self.c.raw(enc::F64_CONVERT_I64_S).raw(enc::I64_REINTERPRET_F64);
+            }
+            "coil_rt_f2i" => {
+                fl(self, a[0]);
+                self.c.fc(enc::TRUNC_SAT_F64_S_I64);
+            }
+            "coil_rt_round32" => {
+                fl(self, a[0]);
+                self.c.raw(enc::F32_DEMOTE_F64).raw(enc::F64_PROMOTE_F32).raw(enc::I64_REINTERPRET_F64);
+            }
+            "coil_rt_widen32" => {
+                self.get(a[0]);
+                self.c.raw(enc::I32_WRAP_I64).raw(F32_REINTERPRET_I32).raw(enc::F64_PROMOTE_F32).raw(enc::I64_REINTERPRET_F64);
+            }
+            "coil_rt_narrow32" => {
+                fl(self, a[0]);
+                self.c.raw(enc::F32_DEMOTE_F64).raw(I32_REINTERPRET_F32).raw(enc::I64_EXTEND_I32_U);
+            }
+            other => return Err(format!("`{other}` is not an operation of this module")),
+        }
+        Ok(())
+    }
+}
+
+const I64_LOAD: u8 = 0x29;
+const I64_LOAD8_U: u8 = 0x31;
+const I64_LOAD16_U: u8 = 0x33;
+const I64_LOAD32_U: u8 = 0x35;
+const I64_STORE: u8 = 0x37;
+const I64_STORE8: u8 = 0x3c;
+const I64_STORE16: u8 = 0x3d;
+const I64_STORE32: u8 = 0x3e;
+const I64_SHR_S: u8 = 0x87;
+const I64_DIV_S: u8 = 0x7f;
+const I64_DIV_U: u8 = 0x80;
+const I64_REM_S: u8 = 0x81;
+const I64_REM_U: u8 = 0x82;
+const I64_EXTEND_I32_S: u8 = 0xac;
+const I32_REINTERPRET_F32: u8 = 0xbc;
+const F32_REINTERPRET_I32: u8 = 0xbe;
+
+/// `hash_bytes(p, n, seed)`: `machine::hash_seed::hash_bytes`, as
+/// `coil_rt_hash_bytes` (and native code's inline string hash) computes it.
+fn hash_bytes_body(fold_mul: u32) -> Vec<u8> {
+    use machine::hash_seed::{COMBINE_K, MIX_K};
+    let (p, n, seed, key, a, i, tail, q) = (0, 1, 2, 3, 4, 5, 6, 7);
+    let mut c = Code::default();
+    c.local_get(seed).i64_const(32).raw(enc::I64_ROTL).i64_const(COMBINE_K as i64).raw(enc::I64_XOR).local_set(key);
+    c.local_get(seed).i64_const(MIX_K as i64).raw(enc::I64_XOR).local_get(n).raw(enc::I64_XOR).local_set(a);
+    c.local_get(p).raw(enc::I32_WRAP_I64).local_set(q);
+    c.i64_const(0).local_set(i);
+    c.block().loop_();
+    c.local_get(i).i64_const(8).raw(enc::I64_ADD).local_get(n).raw(enc::I64_GE_U).br_if(1);
+    c.local_get(a).local_get(q).local_get(i).raw(enc::I32_WRAP_I64).i32_add().i64_load_unaligned(0).raw(enc::I64_XOR).local_get(key).call(fold_mul).local_set(a);
+    c.local_get(i).i64_const(8).raw(enc::I64_ADD).local_set(i).br(0);
+    c.end().end();
+    let end = |c: &mut Code, back: i32| {
+        c.local_get(q).local_get(n).raw(enc::I32_WRAP_I64).i32_add().i32_const(back).i32_sub();
+    };
+    c.i64_const(0).local_set(tail);
+    c.local_get(n).i64_const(8).raw(enc::I64_GE_U).if_();
+    end(&mut c, 8);
+    c.i64_load_unaligned(0).local_set(tail);
+    c.else_().local_get(n).i64_const(4).raw(enc::I64_GE_U).if_();
+    c.local_get(q).i64_load32_u(0);
+    end(&mut c, 4);
+    c.i64_load32_u(0).i64_const(32).raw(enc::I64_SHL).raw(enc::I64_OR).local_set(tail);
+    c.else_().local_get(n).i64_eqz().i32_eqz().if_();
+    c.local_get(q).i64_load8_u(0);
+    c.local_get(q).local_get(n).i64_const(1).raw(enc::I64_SHR_U).raw(enc::I32_WRAP_I64).i32_add().i64_load8_u(0).i64_const(8).raw(enc::I64_SHL).raw(enc::I64_OR);
+    end(&mut c, 1);
+    c.i64_load8_u(0).i64_const(16).raw(enc::I64_SHL).raw(enc::I64_OR).local_set(tail);
+    c.end().end().end();
+    c.local_get(a).local_get(tail).raw(enc::I64_XOR).local_get(key).call(fold_mul).i64_const(0xFFFF_FFFF).raw(enc::I64_AND).end();
+    let mut out = vec![2, 4, enc::I64, 1, enc::I32];
+    out.extend_from_slice(&c.b);
+    out
+}
+
+/// `umulh(a, b)`: the high word of the 128-bit product of unsigned `a` and
+/// `b`.
+fn umulh_body() -> Vec<u8> {
+    const M: i64 = 0xFFFF_FFFF;
+    let (a, b, a0, a1, b0, b1, p01, p10) = (0, 1, 2, 3, 4, 5, 6, 7);
+    let mut c = Code::default();
+    c.local_get(a).i64_const(M).raw(enc::I64_AND).local_set(a0);
+    c.local_get(a).i64_const(32).raw(enc::I64_SHR_U).local_set(a1);
+    c.local_get(b).i64_const(M).raw(enc::I64_AND).local_set(b0);
+    c.local_get(b).i64_const(32).raw(enc::I64_SHR_U).local_set(b1);
+    c.local_get(a0).local_get(b1).raw(enc::I64_MUL).local_set(p01);
+    c.local_get(a1).local_get(b0).raw(enc::I64_MUL).local_set(p10);
+    c.local_get(a0).local_get(b0).raw(enc::I64_MUL).i64_const(32).raw(enc::I64_SHR_U);
+    c.local_get(p01).i64_const(M).raw(enc::I64_AND).raw(enc::I64_ADD);
+    c.local_get(p10).i64_const(M).raw(enc::I64_AND).raw(enc::I64_ADD).local_set(a0);
+    c.local_get(a1).local_get(b1).raw(enc::I64_MUL);
+    c.local_get(p01).i64_const(32).raw(enc::I64_SHR_U).raw(enc::I64_ADD);
+    c.local_get(p10).i64_const(32).raw(enc::I64_SHR_U).raw(enc::I64_ADD);
+    c.local_get(a0).i64_const(32).raw(enc::I64_SHR_U).raw(enc::I64_ADD).end();
+    let mut out = vec![1, 6, enc::I64];
+    out.extend_from_slice(&c.b);
+    out
+}
+
+/// The module: WASI imports, functions, the table, memory, the stack
+/// pointer and budget, `memory` and `_start` exported, the entries, the
+/// code and the data.
+fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: &[u32], pages: u64, d: &Data, start: u32) -> Vec<u8> {
+    let name = |b: &mut Vec<u8>, s: &str| {
+        uleb(b, s.len() as u64);
+        b.extend_from_slice(s.as_bytes());
+    };
+    let mut out = b"\0asm\x01\0\0\0".to_vec();
+    let mut b = Vec::new();
+    uleb(&mut b, types.0.len() as u64);
+    for t in &types.0 {
+        b.push(0x60);
+        uleb(&mut b, t.params.len() as u64);
+        b.extend_from_slice(&t.params);
+        uleb(&mut b, t.results.len() as u64);
+        b.extend_from_slice(&t.results);
+    }
+    enc::section(&mut out, 1, &b);
+    let mut b = Vec::new();
+    uleb(&mut b, WASI.len() as u64);
+    for (&(n, ..), &t) in WASI.iter().zip(wasi_types) {
+        name(&mut b, "wasi_snapshot_preview1");
+        name(&mut b, n);
+        b.push(0x00);
+        uleb(&mut b, u64::from(t));
+    }
+    enc::section(&mut out, 2, &b);
+    let mut b = Vec::new();
+    uleb(&mut b, funcs.len() as u64);
+    for (t, _) in funcs {
+        uleb(&mut b, u64::from(*t));
+    }
+    enc::section(&mut out, 3, &b);
+    // The table: index 0 is no function.
+    let mut b = vec![1, 0x70, 0x00];
+    uleb(&mut b, elems.len() as u64 + 1);
+    enc::section(&mut out, 4, &b);
+    let mut b = vec![1, 0x00];
+    uleb(&mut b, pages);
+    enc::section(&mut out, 5, &b);
+    let mut b = vec![2, enc::I32, 1, 0x41];
+    enc::sleb(&mut b, i64::from(STACK_TOP));
+    b.extend_from_slice(&[0x0b, enc::I32, 1, 0x41]);
+    enc::sleb(&mut b, i64::from(crate::STACK_BUDGET));
+    b.push(0x0b);
+    enc::section(&mut out, 6, &b);
+    let mut b = Vec::new();
+    uleb(&mut b, 2);
+    name(&mut b, "memory");
+    b.extend_from_slice(&[0x02, 0x00]);
+    name(&mut b, "_start");
+    b.push(0x00);
+    uleb(&mut b, u64::from(start));
+    enc::section(&mut out, 7, &b);
+    let mut b = vec![1, 0x00, 0x41, 0x01, 0x0b];
+    uleb(&mut b, elems.len() as u64);
+    for &f in elems {
+        uleb(&mut b, u64::from(f));
+    }
+    enc::section(&mut out, 9, &b);
+    let mut b = Vec::new();
+    uleb(&mut b, funcs.len() as u64);
+    for (_, code) in funcs {
+        uleb(&mut b, code.len() as u64);
+        b.extend_from_slice(code);
+    }
+    enc::section(&mut out, 10, &b);
+    // A segment for each stretch with something in it: the memory starts
+    // zeroed, so the runs of zeros between (the heap's state, the tables)
+    // take no bytes.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < d.bytes.len() {
+        if d.bytes[i] == 0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i;
+        while i < d.bytes.len() && i - end < 32 {
+            if d.bytes[i] != 0 {
+                end = i + 1;
+            }
+            i += 1;
+        }
+        runs.push((start, end));
+    }
+    let mut b = Vec::new();
+    uleb(&mut b, runs.len() as u64);
+    for &(start, end) in &runs {
+        b.extend_from_slice(&[0x00, 0x41]);
+        enc::sleb(&mut b, i64::from(d.base) + start as i64);
+        b.push(0x0b);
+        uleb(&mut b, (end - start) as u64);
+        b.extend_from_slice(&d.bytes[start..end]);
+    }
+    enc::section(&mut out, 11, &b);
+    out
+}

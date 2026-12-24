@@ -7,6 +7,9 @@ library (`kernel32`, `ws2_32` and `bcrypt` on Windows).
 backend and the same object layouts. A program the Coil runtime cannot run
 (see [Limits](#limits)) fails to package, and the message names that flag;
 nothing changes the runtime on its own.
+`--runtime rust` is deprecated: `coil package` warns when it is passed, and
+the Rust runtime goes once the Coil runtime covers the remaining
+[Limits](#limits). New runtime work goes into `rt.coil`.
 
 ## Shape
 
@@ -35,6 +38,11 @@ nothing changes the runtime on its own.
   of the symbols and the functions that use them. Nothing falls back to Rust.
 
 ## What it covers
+
+On `wasm32-wasip1` the same bodies make a standalone module with
+`--runtime coil`, over a wasi block of `rt.coil` in place of the C library;
+what it covers there is in [wasm.md](wasm.md), "On the runtime written in
+Coil".
 
 On Linux, macOS (both x86-64 and AArch64) and Windows (x86-64, MinGW) it covers counts,
 copy on write, `drop` (also of what is still live when `main` ends),
