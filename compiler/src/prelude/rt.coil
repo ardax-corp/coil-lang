@@ -12594,15 +12594,18 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     // `from_bytes_take(v)`: the string takes the bytes, the array is left
     // empty; on bytes that are not UTF-8 it keeps them.
     if id == 176 {
-        let r = from_bytes(ctx, how, a0);
-        if arr_tag(a0) == LAYOUT_ARRAY_BYTES_TAG &&
-           is_utf8(
-            load64(wrapping_add(a0, LAYOUT_ARRAY_BYTES_PTR_AT)),
-            load64(wrapping_add(a0, LAYOUT_ARRAY_BYTES_LEN_AT)),
-        ) {
-            store64(wrapping_add(a0, LAYOUT_ARRAY_BYTES_LEN_AT), 0);
+        if arr_tag(a0) != LAYOUT_ARRAY_BYTES_TAG {
+            return from_bytes(ctx, how, a0);
         }
-        return r;
+        // The bytes are read once.
+        let p = load64(wrapping_add(a0, LAYOUT_ARRAY_BYTES_PTR_AT));
+        let n = load64(wrapping_add(a0, LAYOUT_ARRAY_BYTES_LEN_AT));
+        if !is_utf8(p, n) {
+            return host_enum(ctx, how, 1, unit_enum(ctx, 0), 1);
+        }
+        let s = decoded(ctx, p, n);
+        store64(wrapping_add(a0, LAYOUT_ARRAY_BYTES_LEN_AT), 0);
+        return host_enum(ctx, how, 0, s, 1);
     }
     // `hash_combine(acc, h)` (`machine::hash_seed::combine`).
     if id == 246 {
