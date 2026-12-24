@@ -1795,6 +1795,14 @@ impl Heap {
         self.counting.leak_exempt = seen;
     }
 
+    /// [`Self::report_leaks`] leaves out everything the heap holds now: a
+    /// run that stopped part way (a compile-time call that panicked) is
+    /// dropped whole, with what it made, and none of it is a leak (#3633).
+    pub fn rc_leaks_abandon(&mut self) {
+        let live: Vec<u64> = self.objects().map(|o| o.addr()).collect();
+        self.counting.leak_exempt.extend(live);
+    }
+
     /// Add to `seen` the objects `stack` holds and every object they reach.
     fn reach_into(&self, mut stack: Vec<Object>, seen: &mut std::collections::HashSet<u64>) {
         struct Reach<'a>(&'a Heap, &'a mut Vec<Object>);
