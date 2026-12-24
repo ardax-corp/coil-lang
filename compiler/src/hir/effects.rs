@@ -1677,7 +1677,10 @@ impl BodyFacts {
         }
         fn_values.retain(|l, _| !assigned.contains(l));
         // Where a fresh local may appear: the base of `x.f` / `x[i]`, the
-        // receiver of a `Vec` method, and `return x`.
+        // receiver of a `Vec` method, and `return x`, also inside a new
+        // variant, tuple, array or record the return makes (`return
+        // Result::Ok(x)`, `raise x`): the caller gets that value only once
+        // the body is done with it (#3611).
         let mut allowed = HashSet::new();
         let mut escaped = assigned.clone();
         for e in &body.exprs {
@@ -1694,9 +1697,7 @@ impl BodyFacts {
                         allowed.insert(recv);
                     }
                 }
-                HirKind::Return(Some(v)) => {
-                    allowed.insert(*v);
-                }
+                HirKind::Return(Some(v)) => returned_parts(body, *v, &mut allowed),
                 HirKind::Lambda { body: inner } => {
                     escaped.extend(module.bodies[*inner].captures.iter().map(|(outer, _)| *outer));
                 }
@@ -1725,6 +1726,25 @@ impl BodyFacts {
             fresh_calls,
             assigned,
         }
+    }
+}
+
+/// Add the returned value `id` to `allowed`, and the parts of a new
+/// variant, tuple, array or record it makes, as deep as such makes nest.
+/// A class's `new` is left out: its constructor may keep an argument.
+fn returned_parts(body: &HirBody, id: HirId, allowed: &mut HashSet<HirId>) {
+    allowed.insert(id);
+    match &body.expr(id).kind {
+        HirKind::Make {
+            kind: MakeKind::Variant { .. } | MakeKind::Tuple | MakeKind::Array | MakeKind::Record(_),
+            args,
+        } => {
+            for &a in args {
+                returned_parts(body, a, allowed);
+            }
+        }
+        HirKind::Named { value, .. } => returned_parts(body, *value, allowed),
+        _ => {}
     }
 }
 
