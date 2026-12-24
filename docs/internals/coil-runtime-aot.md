@@ -239,13 +239,15 @@ the runtime's bodies join the program's in Cranelift, not in MIR, and that
 is where they are inlined (`coil-native` `inline_runtime_calls`, with
 Cranelift's inliner):
 
-- Each runtime body is lowered first, then optimized on its own; one of at
-  most 72 instructions (`RT_INLINE_INSTS`) with no loop, that names no
-  stack position (`coil_rt_save`, the fibers' switches, the frame or stack
-  pointer, the pinned register's write), makes no tail call and asks the C
-  library for no memory (`malloc`, `calloc`, `realloc`: a growth is a slow
-  path, and in place its call would have the caller save registers on
-  every way), can be taken in place.
+- Each runtime body is lowered first, then optimized on its own. One can
+  be taken in place when it has no loop, names no stack position
+  (`coil_rt_save`, the fibers' switches, the frame or stack pointer, the
+  pinned register's write), makes no tail call, asks the C library for no
+  memory (`malloc`, `calloc`, `realloc`: a growth is a slow path) and has
+  at most 48 instructions (`RT_INLINE_INSTS`), or 72 when it calls nothing
+  (`RT_INLINE_LEAF_INSTS`). In place, a call would have the caller save
+  registers on every way, which a slow case moved to a body of its own is
+  there to spare.
 - A call of such a body outside a cold block takes it in place, in program
   code and in the runtime's own bodies, with the calls it makes in turn,
   until 2048 instructions are added to a program function (a quarter of

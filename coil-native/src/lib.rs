@@ -6620,7 +6620,13 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, isa: &dyn c
 /// ([`inline_runtime_calls`]), once optimized: a fast path and the call of
 /// its slow one, not much more than the call's own moves, frame and
 /// register saves.
-const RT_INLINE_INSTS: usize = 72;
+const RT_INLINE_INSTS: usize = 48;
+
+/// The most of a runtime body that calls nothing (`coil_native_view`). One
+/// that calls out is kept smaller: in place, its call would have the caller
+/// save registers on every way, which a slow case moved to a body of its
+/// own (`free_slot_noted`) is there to spare.
+const RT_INLINE_LEAF_INSTS: usize = 72;
 
 /// The most instructions inlining adds to one program function (a quarter
 /// of it to one of the runtime's).
@@ -6642,14 +6648,15 @@ fn rt_inline_body(isa: &dyn cranelift_codegen::isa::TargetIsa, mir: &MirFunc, fu
         return None;
     }
     let ops: usize = mir.blocks.iter().map(|b| b.insts.len() + 1).sum();
-    if ops > 2 * RT_INLINE_INSTS {
+    if ops > 2 * RT_INLINE_LEAF_INSTS {
         return None;
     }
     let mut ctx = cranelift_codegen::Context::for_function(func.clone());
     ctx.optimize(isa, &mut Default::default()).ok()?;
     let func = ctx.func;
     let insts: Vec<_> = func.layout.blocks().flat_map(|b| func.layout.block_insts(b)).collect();
-    if insts.len() > RT_INLINE_INSTS {
+    let calls = insts.iter().any(|&i| func.dfg.insts[i].opcode().is_call());
+    if insts.len() > if calls { RT_INLINE_INSTS } else { RT_INLINE_LEAF_INSTS } {
         return None;
     }
     let frame = |op: Opcode| {
