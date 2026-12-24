@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Invoke from the repository root. The fixture makes exactly four puts.
 set -euo pipefail
+# Keep `$words` call twins in wasm packages, as this check expects.
+export COIL_WASM_WIDE_TWINS=1
 root=${1:-.deps/coil-stdlib/src}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

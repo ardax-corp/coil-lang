@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run from the repository root. Only the flat (ref, ref, int) push is compiled.
 set -euo pipefail
+# Keep `$words` call twins in wasm packages, as this check expects.
+export COIL_WASM_WIDE_TWINS=1
 root=${1:-.deps/coil-stdlib/src}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

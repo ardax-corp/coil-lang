@@ -2,6 +2,8 @@
 # Build release coil and wasm32-wasip1 coil-embed with machine/leaf-route-check.
 # map_both checks custom equality, duplicate children and finalizer timing.
 set -euo pipefail
+# Keep `$words` call twins in wasm packages, as this check expects.
+export COIL_WASM_WIDE_TWINS=1
 root=${1:-.deps/coil-stdlib/src}
 target=${CARGO_TARGET_DIR:-target}
 coil=$target/release/coil

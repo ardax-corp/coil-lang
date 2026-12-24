@@ -2,6 +2,8 @@
 # The array is the only owner between calls. Child 1 occurs three times,
 # child 2 once. The read must leave those counts alone on every iteration.
 set -euo pipefail
+# Keep `$words` call twins in wasm packages, as this check expects.
+export COIL_WASM_WIDE_TWINS=1
 root=${1:-.deps/coil-stdlib/src}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

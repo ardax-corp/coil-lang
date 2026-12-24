@@ -17,7 +17,7 @@ def check(coil, runner, std, directory, level, mode):
         build = subprocess.run(
             [coil, "package", "--no-build-cache", "--memory", "gc", "--root", std,
              "--target", "wasm32-wasip1", "--runner", runner, f"-O{level}", path, "-o", wasm],
-            env=dict(os.environ, COIL_WASM_CODEGEN=str(mode), COIL_WASM_REFUSALS="1"),
+            env=dict(os.environ, COIL_WASM_CODEGEN=str(mode), COIL_WASM_REFUSALS="1", COIL_WASM_WIDE_TWINS="1"),
             check=True, text=True, capture_output=True,
         )
 

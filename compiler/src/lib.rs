@@ -36,7 +36,7 @@ pub mod native_mir {
         BlockId, Dominators, FrameEffect, FrameTransition, LaneExpr, LaneVal, MirAllocKind, MirBlock, MirBinOp, MirCastKind, MirCmpOp, MirConst, MirCStruct, MirExternSig, MirFfiOp, MirFunc, MirGcKind, MirInst, MirLaneShape, MirTy,
         MirUnaryOp, NativeBody, Terminator, ValueId, VectorOp, MAX_RET_MORE, MAX_CALL_RET_MORE, start_native_capture, start_raw_capture, vector_op,
         VecExpr, VecLoopKind, long_headers, spin_headers,
-        take_native_capture, without_native_capture, ffi_use, set_native_memory, native_memory, set_coil_runtime, coil_runtime,
+        take_native_capture, without_native_capture, ffi_use, set_native_memory, native_memory, set_coil_runtime, set_wide_twins, coil_runtime,
         alloc_call, AllocCall, allocates, barrier_pairs, heap_word, is_generator, numeric, opaque_words, pointer_words, root_handles, scalar, ty_of, used_params, word_kind, is_tail_call_inst, maybe_obj_words, in_range_steps,
     };
 }

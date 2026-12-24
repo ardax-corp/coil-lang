@@ -47,7 +47,7 @@ fn main() {
             [coil, "package", "--no-build-cache", "--memory", "gc", "--root", std,
              "--fold-calls", "off", "--target", "wasm32-wasip1", "--runner", runner,
              f"-O{level}", str(path), "-o", wasm],
-            env=dict(os.environ, COIL_WASM_CODEGEN=str(mode), COIL_WASM_REFUSALS="1"),
+            env=dict(os.environ, COIL_WASM_CODEGEN=str(mode), COIL_WASM_REFUSALS="1", COIL_WASM_WIDE_TWINS="1"),
             capture_output=True, text=True, check=True,
         )
         if mode:

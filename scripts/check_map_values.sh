@@ -2,6 +2,8 @@
 # Standalone route checks. Every append pair is key then value. On a hit,
 # only the value changes. Require actual cache hits and fully compiled Wasm.
 set -euo pipefail
+# Keep `$words` call twins in wasm packages, as this check expects.
+export COIL_WASM_WIDE_TWINS=1
 root=${1:-.deps/coil-stdlib/src}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
