@@ -621,6 +621,23 @@ for codegen in 0 1; do
   fi
 done
 
+# A `main` loop the page drives frame by frame (#3516): `_start` returns at
+# the first `task::next_frame()`, and each `coil_wasm_frame` runs one turn.
+want_frames=$'started\nturn 1\nhelper 0\npage: started\nturn 2\nhelper 1\npage: frame 1 -> 1 (turns 2)\nturn 3\npage: frame 2 -> 1 (turns 3)\ndone\npage: frame 3 -> 0 (turns 3)'
+for codegen in 0 1; do
+  out="frames.$codegen"
+  if ! COIL_WASM_CODEGEN=$codegen "$coil" package --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+      -o "$out.wasm" "$root/scripts/wasm/frames.coil" 2> "$out.package.log"; then
+    echo "FAIL frames (codegen $codegen): packaging failed"; cat "$out.package.log"; failed=1; continue
+  fi
+  got=$(node --no-warnings --no-turbo-fast-api-calls "$root/scripts/wasm/frames_host.mjs" "$out.wasm" 2>&1) || true
+  if [[ $got != "$want_frames" ]]; then
+    echo "FAIL frames (codegen $codegen):"; echo "$got"; failed=1
+  else
+    echo "ok   frames (codegen $codegen)"
+  fi
+done
+
 # A runner that is not the wasm32-wasip1 coil-embed is refused.
 printf 'fn main() {\n}\n' > empty.coil
 if "$coil" package --root "$stdlib" --target wasm32-wasip1 --runner "$coil" -o bad.wasm empty.coil 2> bad.log; then

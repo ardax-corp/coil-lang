@@ -51,6 +51,9 @@ pub struct Embedded {
     busy: bool,
     /// The C entry of each `extern fn` of the program, by name.
     exports: Vec<(String, usize)>,
+    /// Its tasks' parked calls between two drivers: `main`'s and its
+    /// tasks' while a page drives its frames (#3516).
+    parked: crate::driver::ParkedTasks,
 }
 
 thread_local! {
@@ -226,9 +229,43 @@ impl Embedded {
         let (rt, program) = crate::start::prepare(program, start)?;
         let _ = LINKED_CODE.set(Arc::clone(&program.native));
         let id = new_runtime_id()?;
-        let mut e = Box::new(Self { id, rt, program, panicked: false, busy: false, exports: Vec::new() });
+        let mut e = Box::new(Self { id, rt, program, panicked: false, busy: false, parked: Default::default(), exports: Vec::new() });
         e.on_driver(|d| d.run_program());
         Some(e)
+    }
+
+    /// Start a program whose `main` a page drives frame by frame (#3516):
+    /// as [`Self::start`], but `main` runs as a task, and the first frame
+    /// returns when it waits for the next in `task::next_frame` (or ends).
+    /// [`Self::frame`] runs each next one.
+    pub fn start_frames(program: Arc<ThreadProgram>, start: NativeStart) -> Option<Box<Self>> {
+        if !crate::native::pending_is_complete()
+            && let Some(code) = LINKED_CODE.get()
+        {
+            crate::native::install_shared_for_next_run(Arc::clone(code));
+        }
+        crate::signals::set_hosted();
+        let (rt, program) = crate::start::prepare(program, start)?;
+        let _ = LINKED_CODE.set(Arc::clone(&program.native));
+        let id = new_runtime_id()?;
+        let mut e = Box::new(Self { id, rt, program, panicked: false, busy: false, parked: Default::default(), exports: Vec::new() });
+        e.on_driver(|d| d.start_frames());
+        Some(e)
+    }
+
+    /// Run the page's next frame (#3516): whether `main` still runs after
+    /// it. `false` once `main` returned or panicked, or when the program
+    /// does not run frame by frame.
+    pub fn frame(&mut self) -> bool {
+        if self.busy || self.panicked || self.rt.frames.is_none() {
+            return false;
+        }
+        self.on_driver(|d| d.run_frame())
+    }
+
+    /// Whether `main` runs frame by frame and has not ended.
+    pub fn frames_running(&self) -> bool {
+        self.rt.frames.is_some() && !self.panicked
     }
 
     /// Start a program the host loaded (phase 4): as [`Self::start`], on
@@ -239,7 +276,7 @@ impl Embedded {
         crate::signals::set_hosted();
         let (rt, program) = crate::start::prepare(program, start)?;
         let id = new_runtime_id()?;
-        let mut e = Box::new(Self { id, rt, program, panicked: false, busy: false, exports });
+        let mut e = Box::new(Self { id, rt, program, panicked: false, busy: false, parked: Default::default(), exports });
         e.on_driver(|d| d.run_program());
         Some(e)
     }
@@ -374,9 +411,11 @@ impl Embedded {
         self.busy = true;
         let outer = CURRENT.with(|c| c.replace(self.id + 1));
         let mut driver = Driver::new(&mut self.rt, self.program.clone());
+        driver.put_parked_tasks(std::mem::take(&mut self.parked));
         let guard = crate::thread::HostStateGuard::enter_driver(&mut driver);
         let out = f(&mut driver);
         drop(guard);
+        self.parked = driver.take_parked_tasks();
         self.panicked |= driver.panicked();
         drop(driver);
         CURRENT.with(|c| c.set(outer));

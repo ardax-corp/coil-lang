@@ -80,7 +80,10 @@ pub(crate) struct Below {
 type MirPair = (crate::task::MirWait, [(usize, std::num::NonZeroUsize); 2]);
 
 /// A child task parked at a wait ([`crate::native::parks`]).
-struct ParkedTask {
+/// The parked calls of a runtime's child tasks, by task id.
+pub(crate) type ParkedTasks = std::collections::HashMap<crate::task::TaskId, ParkedTask>;
+
+pub(crate) struct ParkedTask {
     // Bind the immutable activation to the actual scheduler operation,
     // even if a condition and a task happen to have the same number.
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
@@ -503,6 +506,18 @@ impl<'a> Driver<'a> {
         }
     }
 
+    /// The child tasks' parked calls, for the next driver of the same
+    /// runtime (an embedding's frames, #3516).
+    pub(crate) fn take_parked_tasks(&mut self) -> ParkedTasks {
+        std::mem::take(&mut self.parked_tasks)
+    }
+
+    /// Run on with the parked calls of the runtime's last driver.
+    pub(crate) fn put_parked_tasks(&mut self, parked: ParkedTasks) {
+        debug_assert!(self.parked_tasks.is_empty());
+        self.parked_tasks = parked;
+    }
+
     /// Whether this run keeps its panics to itself: a speculative job does.
     pub(crate) fn set_quiet(&mut self, quiet: bool) {
         self.quiet = quiet;
@@ -582,6 +597,92 @@ impl<'a> Driver<'a> {
         if let Some(main) = self.program.main.filter(|_| !self.panicked) {
             let _ = self.call(main as usize, &[]);
         }
+    }
+
+    /// Start the program with its `main` as a task whose frames a page
+    /// drives (#3516), and run its first frame: whether `main` still runs
+    /// (it waits for the next frame in `task::next_frame`).
+    pub(crate) fn start_frames(&mut self) -> bool {
+        use crate::task::{Block, ROOT, TaskState};
+        self.run_startup();
+        let Some(main) = self.program.main.filter(|_| !self.panicked) else {
+            return false;
+        };
+        let coro = crate::memory::ObjCoroutine {
+            state: crate::CoroState::Suspended,
+            resume_ip: main as usize,
+            saved_stack: Vec::new(),
+            saved_live_mask: 0,
+            started: false,
+            closeable: false,
+            native: None,
+            frame: (0, 0),
+        };
+        let coro = match self.rt.heap.alloc(coro, crate::memory::Object::Coroutine).0 {
+            crate::memory::Object::Coroutine(gc) => gc,
+            _ => unreachable!("a coroutine"),
+        };
+        let s = self.rt.sched.get_or_insert_with(|| Box::new(crate::task::Scheduler::new()));
+        let scope = s.open_scope();
+        let task = s.add_task(coro, scope);
+        // The task's record owns its coroutine, as `task_spawn`'s does.
+        self.rt.heap.rc_retain(Value::from(crate::memory::Object::Coroutine(coro).addr()));
+        let s = self.rt.sched.as_mut().expect("scheduler");
+        if let Some(sc) = s.scopes.get_mut(&scope) {
+            sc.closed = true;
+        }
+        let root = s.tasks.get_mut(&ROOT).expect("root task");
+        root.block = Some(Block::Scope(scope));
+        root.state = TaskState::Blocked;
+        self.rt.frames = Some(crate::task::FrameRun { cond: crate::task::new_cond(), scope, main: task });
+        self.frame_turn()
+    }
+
+    /// The page's next frame (#3516): wake the tasks waiting for it and run
+    /// until they wait for the one after; whether `main` still runs.
+    pub(crate) fn run_frame(&mut self) -> bool {
+        let Some(f) = self.rt.frames else {
+            return false;
+        };
+        if let Some(s) = self.rt.sched.as_mut() {
+            s.notify_cond(f.cond, |_| None);
+        }
+        self.frame_turn()
+    }
+
+    /// Run the frame's tasks until they wait for the next frame, or `main`'s
+    /// scope ends: whether `main` still runs.
+    fn frame_turn(&mut self) -> bool {
+        use crate::task::{Block, ROOT, STATUS_DEADLOCK, STATUS_FRAME, STATUS_OK, TaskState};
+        let Some(f) = self.rt.frames else {
+            return false;
+        };
+        let status = self.run_tasks(ROOT).as_int();
+        let s = self.rt.sched.as_mut().expect("scheduler");
+        if status == STATUS_FRAME {
+            let root = s.tasks.get_mut(&ROOT).expect("root task");
+            root.block = Some(Block::Scope(f.scope));
+            root.state = TaskState::Blocked;
+            return true;
+        }
+        self.rt.frames = None;
+        if status == STATUS_DEADLOCK {
+            self.report("task deadlock: every task is waiting on another task", None, Vec::new(), false);
+        } else if status != STATUS_OK {
+            // `main` printed its panic as it unwound; a task of its scopes
+            // failed them, and `main` saw it there.
+            s.remove_scope(f.scope);
+            self.panicked = true;
+        }
+        if let Some(s) = self.rt.sched.as_mut() {
+            s.current = ROOT;
+            if let Some(root) = s.tasks.get_mut(&ROOT) {
+                root.block = None;
+                root.state = TaskState::Running;
+            }
+        }
+        self.rt.task_drop_idle_scheduler();
+        false
     }
 
     /// [`Self::restore_snapshot`], when this executable links it.
@@ -916,10 +1017,14 @@ impl<'a> Driver<'a> {
         self.panicked = true;
         self.panic_message = message.to_string();
         let without_location = std::mem::take(&mut self.panic_without_location);
-        if self.rt.sched.as_ref().is_some_and(|s| s.current != crate::task::ROOT) {
-            // A child task's panic fails its scope, which reports it.
+        let current = self.rt.sched.as_ref().map_or(crate::task::ROOT, |s| s.current);
+        if current != crate::task::ROOT {
+            // A child task's panic fails its scope, which reports it; `main`
+            // running frame by frame has no scope above it to (#3516).
             self.task_panic = Some(message.to_string());
-            return;
+            if self.rt.frames.is_none_or(|f| f.main != current) {
+                return;
+            }
         }
         if self.quiet {
             return;
@@ -1826,6 +1931,23 @@ impl Driver<'_> {
                 unit
             }
             15 => Invoked::Panic(self.contract_failure(ctx, args.first().copied().unwrap_or_default())),
+            n if n == (common::TASK_NEXT_FRAME_ID - common::TASK_SCOPE_OPEN_ID) as usize => {
+                // `task::next_frame` (#3516): a task of a page's frames waits
+                // for the next one; elsewhere it yields, as `task_yield`.
+                if let Some(f) = self.rt.frames
+                    && self.tasks_can_switch()
+                    && let Some(s) = self.rt.sched.as_mut()
+                    && s.current != crate::task::ROOT
+                {
+                    let current = s.current;
+                    s.cond_waits.entry(f.cond).or_default().push(current);
+                    return self.wait(ctx, Some(Block::Cond(f.cond)));
+                }
+                if self.tasks_can_switch() && self.rt.sched.as_ref().is_some_and(|s| !s.run_queue.is_empty()) {
+                    return self.wait(ctx, None);
+                }
+                unit
+            }
             _ => Invoked::Panic(format!("HostInvoke: unknown task native id {fn_id}")),
         }
     }
@@ -2491,6 +2613,8 @@ impl Driver<'_> {
     /// nested wait and cannot run under it.
     fn run_tasks(&mut self, until: crate::task::TaskId) -> Value {
         use crate::task::{Cancel, ROOT, TaskState};
+        // A frame looked for IO and timers once since a task last ran.
+        let mut frame_polled = false;
         loop {
             let s = self.rt.sched.as_mut().expect("scheduler");
             let mut next = None;
@@ -2509,11 +2633,24 @@ impl Driver<'_> {
                 s.run_queue.push_back(ROOT);
             }
             let Some(id) = next else {
+                if until == ROOT && self.rt.frame_waits() {
+                    // The tasks of a page's frame wait for the next one
+                    // (#3516): take what IO and timers have ready, then end
+                    // the frame instead of blocking the page.
+                    if !frame_polled {
+                        frame_polled = true;
+                        self.rt.task_wait_events_for(Some(std::time::Duration::ZERO));
+                    } else {
+                        self.rt.task_frame_end();
+                    }
+                    continue;
+                }
                 if !self.rt.task_wait_events() {
                     self.rt.task_deadlock();
                 }
                 continue;
             };
+            frame_polled = false;
             if id == until {
                 s.current = until;
                 let rec = s.tasks.get_mut(&until).expect("waiting task");

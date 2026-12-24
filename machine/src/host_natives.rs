@@ -281,6 +281,8 @@ host_groups! {
     // Append-only after them: `mem::counting::release_word` (8.69).
     88 => |o, r| push_wiring(o, r, crate::raw_mem::RELEASE_WORD_WIRING);
     89 => |o, r| push_wiring(o, r, crate::raw_mem::HOST_ALLOCATOR_WIRING);
+    // Append-only after them: `task::next_frame` (9.1), run by the runtime.
+    90 => |o, r| push_task_natives(o, r, common::TASK_NEXT_FRAME_ID..=common::TASK_NEXT_FRAME_ID);
 }
 
 /// Each standard group's first id and how many natives it pushes, by
@@ -1977,7 +1979,11 @@ mod tests {
             registrations.get(end + 165).map(|(n, _)| n.as_str()),
             Some(common::MEM_HOST_FREE_NATIVE)
         );
-        assert_eq!(registrations.len(), end + 166);
+        assert_eq!(
+            registrations.get(end + 166).map(|(n, _)| n.as_str()),
+            Some("task_next_frame")
+        );
+        assert_eq!(registrations.len(), end + 167);
     }
 
     #[test]

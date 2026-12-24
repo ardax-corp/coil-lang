@@ -1,0 +1,29 @@
+// `task::next_frame()` outside a page (#3516): it yields, so a task of the
+// same scope runs between two turns of a frame loop, and it returns at once
+// with no other task, or outside any `scope`.
+// @output started\nturn 1\nhelper 0\nturn 2\nhelper 1\nturn 3\ndone\n
+use io::sync::println;
+use string::format;
+use task::{next_frame, scope, Scope};
+
+fn main() {
+    next_frame();
+    let _ = println("started");
+    let _ = scope(fn (Scope s) {
+        s.spawn(fn () {
+            let i = 0;
+            while i < 2 {
+                let _ = println(format("helper %i", i));
+                next_frame();
+                i = i + 1;
+            }
+        });
+        let turns = 0;
+        while turns < 3 {
+            turns = turns + 1;
+            let _ = println(format("turn %i", turns));
+            next_frame();
+        }
+    });
+    let _ = println("done");
+}
