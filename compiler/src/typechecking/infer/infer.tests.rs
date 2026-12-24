@@ -2768,3 +2768,31 @@ fn reserved_type_name_reports_only_e0200() {
         );
     }
 }
+
+/// The errors `check` reports for `src`, as `(message, range)`.
+fn error_messages(src: &str) -> Vec<(String, std::ops::Range<usize>)> {
+    let (c, _) = check(src);
+    c.messages()
+        .iter()
+        .filter(|m| matches!(m.kind(), reporting::MessageKind::ERROR))
+        .map(|m| (m.message().to_string(), m.range().clone()))
+        .collect()
+}
+
+/// A function's own call is checked against its declared parameters as
+/// it is made (#3608): the wrong argument is named, expected first.
+#[test]
+fn self_recursive_call_checks_argument_against_signature() {
+    let src = "fn out(string s) {\n    if s.len() > 100 {\n        out(5);\n    }\n}\n";
+    let at = src.find("out(5)").unwrap() + 4;
+    let errors = error_messages(src);
+    assert!(
+        errors.iter().any(|(m, r)| m.contains("expected `string`, found `int`") && r.start <= at && at < r.end
+            && r.end <= src.find("out(5)").unwrap() + 6),
+        "expected a mismatch at the argument, got {errors:?}"
+    );
+    assert!(
+        !errors.iter().any(|(m, _)| m.contains("expected `int`, found `string`")),
+        "reversed mismatch: {errors:?}"
+    );
+}
