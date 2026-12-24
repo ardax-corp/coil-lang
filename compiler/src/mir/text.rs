@@ -671,6 +671,7 @@ impl<'a> Parser<'a> {
             || op == "productload"
             || op == "heapsetfield"
             || op == "heapsetfield.slot"
+            || op == "heapsetfield.num"
             || op == "heapsetfield.owned"
         {
             if op == "lnot" {
