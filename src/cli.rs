@@ -121,6 +121,9 @@ pub(crate) struct CliArgs {
     /// Arguments after `--` for `coil FILE` / `coil run ARCHIVE`: the
     /// program's `env::args()` after its name.
     pub program_args: Vec<String>,
+    /// `--runtime` for `coil FILE` / `coil run ARCHIVE`: `None` the Rust
+    /// runtime, as `rust` is.
+    pub runtime: Option<crate::package_app::RuntimeKind>,
 }
 
 #[derive(Parser, Debug)]
@@ -161,6 +164,11 @@ struct RawCli {
     /// Compile harness tests into the archive (default: omit)
     #[arg(long)]
     include_tests: bool,
+    /// The runtime the program runs on: `rust` (default) the runtime
+    /// library in this process, or `coil` the one written in Coil, compiled
+    /// with the program as `coil package` links it
+    #[arg(long, value_name = "RUNTIME", value_enum, conflicts_with = "mir")]
+    runtime: Option<crate::package_app::RuntimeKind>,
     /// Compile this `.coil` file in memory and run it (or `--entry`)
     #[arg(value_name = "FILE")]
     file: Option<String>,
@@ -206,6 +214,10 @@ enum RawCommand {
         /// Compile the archive's code even when the code cache holds it
         #[arg(long)]
         no_build_cache: bool,
+        /// The runtime the program runs on: `rust` (default) or `coil`, as
+        /// for `coil FILE`
+        #[arg(long, value_name = "RUNTIME", value_enum, conflicts_with = "mir")]
+        runtime: Option<crate::package_app::RuntimeKind>,
         /// Archive path
         archive: String,
     },
@@ -511,6 +523,7 @@ fn parse_coil_args(args: &[String]) -> Result<CliArgs, String> {
             host_grants: HostGrants::deny_all(),
             module_roots: Vec::new(),
             program_args: Vec::new(),
+            runtime: None,
         });
     }
 
@@ -577,6 +590,7 @@ fn cli_from(
         host_grants: grants.into_grants(),
         module_roots: roots,
         program_args: Vec::new(),
+        runtime: None,
     }
 }
 
@@ -603,6 +617,7 @@ impl RawCli {
             || self.debug.is_set()
             || self.profile.is_set()
             || self.include_tests
+            || self.runtime.is_some()
             || self.file.is_some()
             || self.grants.is_set()
             || self.roots.is_set()
@@ -628,6 +643,7 @@ impl RawCli {
                     debug_level: self.debug.level(),
                     cow_report: self.run.cow_report,
                     mir: self.run.mir,
+                    runtime: self.runtime,
                     ..cli_from(
                         Command::BuildAndRun { filename },
                         self.log,
@@ -764,10 +780,12 @@ impl RawCli {
                 grants,
                 run,
                 no_build_cache,
+                runtime,
                 archive,
             }) => CliArgs {
                 cow_report: run.cow_report,
                 mir: run.mir,
+                runtime,
                 build_cache: !no_build_cache,
                 ..cli_from(
                     Command::Run { archive },

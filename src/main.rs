@@ -696,7 +696,9 @@ fn cmd_compile(
     }
 }
 
-fn cmd_run(pipeline: &mut Pipeline, archive: &str) {
+/// `coil run ARCHIVE`; `coil_argv`: on the runtime written in Coil
+/// (`--runtime coil`), with that `argv`.
+fn cmd_run(pipeline: &mut Pipeline, archive: &str, coil_argv: Option<Vec<String>>) {
     if common::ext::is_source_path(Path::new(archive)) {
         fail_and_exit(
             pipeline,
@@ -748,6 +750,12 @@ fn cmd_run(pipeline: &mut Pipeline, archive: &str) {
         eprintln!("error: `{archive}`: {e}");
         exit(1);
     });
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(argv) = coil_argv {
+        package_app::jit::run_archive(pipeline, &loaded, decoded.0, decoded.1, &argv);
+    }
+    #[cfg(target_family = "wasm")]
+    let _ = coil_argv;
     install_section(&loaded, decoded);
 
     // Weak base_dir: archive parent, for relative FFI dload paths.
@@ -970,6 +978,11 @@ fn main() {
                         Ok(f) => f,
                         Err(msg) => fail_and_exit(&mut pipeline, ErrorCode::MissingInputFile, msg),
                     };
+                    #[cfg(not(target_family = "wasm"))]
+                    if cli.runtime == Some(package_app::RuntimeKind::Coil) {
+                        let argv: Vec<String> = std::iter::once(filename.clone()).chain(cli.program_args.iter().cloned()).collect();
+                        package_app::jit::run_source(&mut pipeline, &filename, &argv);
+                    }
                     set_program_args(&filename, &cli.program_args);
                     let cache = BuildCache::new(cache_options.as_deref(), &filename);
                     RUN_ON_MIR.store(cli.mir || cli.cow_report, std::sync::atomic::Ordering::Relaxed);
@@ -1006,7 +1019,7 @@ fn main() {
                     #[cfg(not(target_family = "wasm"))]
                     CODE_CACHE.store(cli.build_cache, std::sync::atomic::Ordering::Relaxed);
                     set_program_args(&archive, &cli.program_args);
-                    cmd_run(&mut pipeline, &archive);
+                    cmd_run(&mut pipeline, &archive, (cli.runtime == Some(package_app::RuntimeKind::Coil)).then(|| std::iter::once(archive.clone()).chain(cli.program_args.iter().cloned()).collect()));
                 }
                 Command::Package {
                     filename,
