@@ -3003,6 +3003,18 @@ impl Plan {
             }
             _ if chain.len() == 1 && (fresh_ctor(out, root) || pack_site(checker, out, root) || !cow_ty(checker, out.expr(root).ty.as_ref())) => {}
             _ => {
+                // The operands with an effect that run before the root run
+                // before it still, each into a temp ahead of the root's
+                // (#3631).
+                while let Some(op) = crate::hir::stage::effect_before(out, root) {
+                    let t = out.temp("$cowe", out.expr(op).ty.clone());
+                    let moved = relocate(out, op);
+                    stmts.push(out.push_new(HirKind::Let { local: t, init: Some(moved) }, Some(ty::unit()), span));
+                    let x = &mut out.exprs[op.0 as usize];
+                    x.kind = HirKind::Local(t);
+                    x.node = None;
+                    x.flags = HirFlags::default();
+                }
                 let ty = out.expr(root).ty.clone();
                 let t = out.temp("$cowt", ty.clone());
                 let mut moved = relocate(out, root);

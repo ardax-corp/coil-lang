@@ -75,6 +75,13 @@ fn stage_level(body: &HirBody, target: HirId) -> Option<HirBody> {
     Some(b)
 }
 
+/// The first operand with an effect that always runs before `target` in
+/// its statement: a pass that moves `target` ahead of the statement moves
+/// such an operand ahead of it first, or `target` would run before it.
+pub(crate) fn effect_before(body: &HirBody, target: HirId) -> Option<HirId> {
+    statement_of(body, target).err().flatten()
+}
+
 /// The block (by node index) and the position in it of the statement whose
 /// evaluation reaches `target` with only pure reads before it.
 /// `Err(Some(op))` when `target` is reached only past `op`, an operand
