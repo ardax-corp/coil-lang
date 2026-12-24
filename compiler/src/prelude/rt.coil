@@ -131,6 +131,14 @@ const HOOK_WALK = false;
 // fails.
 const COUNT_CHECK = false;
 
+// What `run_owed` runs: object `o`'s `drop`, the close of generator `o`,
+// or what generator `o` owes as its last owner lets go (`coro_free`).
+const OWED_DROP = 0;
+
+const OWED_CLOSE = 1;
+
+const OWED_FREE = 2;
+
 // The strategy counts nothing and frees nothing (`none`), and whether what
 // a thread's job makes goes when the job ends (also under the arena).
 const KEEPS_ALL = false;
@@ -7057,7 +7065,7 @@ fn free_one(int ctx, int o) {
         return;
     }
     if kind == KIND_CORO {
-        let _ = coro_free(ctx, o);
+        let _ = run_owed(ctx, o, OWED_FREE);
     }
     if kind == KIND_STREAM && load64(wrapping_add(o, STREAM_FD)) > 2 {
         close(load64(wrapping_add(o, STREAM_FD)));
@@ -11301,6 +11309,54 @@ fn call_drop(int ctx, int o) -> int {
     return 1;
 }
 
+// Run what object `o` owes as a release or the collector does (`what`,
+// `OWED_*`), with the caller's unwind state set aside. A panic in it ends
+// the program at once: it is reported and no `defer` runs (the Rust
+// runtime's `abort_after_finalizer_panic`). Under an embedding host the
+// panic stays for the caller, as before.
+#[no_alloc]
+fn run_owed(int ctx, int o, int what) -> int {
+    let rt = state(ctx);
+    let bail_was = load64(wrapping_add(ctx, LAYOUT_CTX_BAIL));
+    let trap_was = load64(wrapping_add(ctx, LAYOUT_CTX_TRAP));
+    let message_was = load64(wrapping_add(rt, RT_MESSAGE));
+    let placed_was = load64(wrapping_add(rt, RT_PLACED));
+    let trace = load64(wrapping_add(ctx, LAYOUT_CTX_TRACE));
+    let sites_was = 0;
+    if trace != 0 {
+        sites_was = load32(trace);
+    }
+    let _ = clear_panic(ctx);
+    let r = 0;
+    if what == OWED_DROP {
+        r = call_drop(ctx, o);
+    } else if what == OWED_CLOSE {
+        r = coro_close(ctx, o);
+    } else {
+        r = coro_free(ctx, o);
+    }
+    if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == LAYOUT_BAIL_PANIC {
+        if load64(wrapping_add(rt, RT_EMBED)) != 0 {
+            return r;
+        }
+        if COUNT_CHECK {
+            store64(wrapping_add(rt, RT_PANICKED), 1);
+        }
+        if load64(wrapping_add(ctx, LAYOUT_CTX_TRAP)) != TRAP_CANCEL {
+            let _ = report_alone(ctx, load64(wrapping_add(rt, RT_REPORT)));
+        }
+        exit(1);
+    }
+    store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), bail_was);
+    store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), trap_was);
+    store64(wrapping_add(rt, RT_MESSAGE), message_was);
+    store64(wrapping_add(rt, RT_PLACED), placed_was);
+    if trace != 0 {
+        store32(trace, sites_was);
+    }
+    return r;
+}
+
 // Whether object `o` owes its type's `drop` (one that has not run).
 #[no_alloc]
 fn owes_drop(int ctx, int o) -> bool {
@@ -11323,7 +11379,7 @@ fn run_due(int ctx) {
         let o = load64(wrapping_add(load64(list), wrapping_mul(i, 8)));
         i = wrapping_add(i, 1);
         store32(wrapping_add(o, LAYOUT_HEADER_COUNT), 0);
-        call_drop(ctx, o);
+        let _ = run_owed(ctx, o, OWED_DROP);
         let c = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
         if c == 0 {
             store32(wrapping_add(o, LAYOUT_HEADER_COUNT), 1);
@@ -21780,10 +21836,10 @@ fn cycles(int ctx, int ask) -> int {
                 let o = load64(wrapping_add(all, wrapping_mul(i, 8)));
                 let k = load8(o);
                 if k == KIND_INSTANCE || k == KIND_ENUM {
-                    let _ = call_drop(ctx, o);
+                    let _ = run_owed(ctx, o, OWED_DROP);
                 } else if k == KIND_CORO {
                     // Its frame's words lose their owner as it unwinds.
-                    let _ = coro_close(ctx, o);
+                    let _ = run_owed(ctx, o, OWED_CLOSE);
                 }
                 i = wrapping_add(i, 1);
             }
