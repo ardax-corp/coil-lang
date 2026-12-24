@@ -342,3 +342,51 @@ fn shared_libraries_and_android_executables_are_refused_where_they_cannot_link()
     assert!(!o.status.success() && stderr.contains("--emit shared"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The Mach-O build version of the relocatable object `bytes`: its
+/// platform (`PLATFORM_IOS` 2, `PLATFORM_IOSSIMULATOR` 7) and minimum OS
+/// version (`xxxx.yy.zz` nibbles).
+fn macho_build_version(bytes: &[u8]) -> Option<(u32, u32)> {
+    let u32le = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let mut at = 32;
+    for _ in 0..u32le(16)? {
+        let (cmd, size) = (u32le(at)?, u32le(at + 4)? as usize);
+        // LC_BUILD_VERSION.
+        if cmd == 0x32 {
+            return Some((u32le(at + 8)?, u32le(at + 12)?));
+        }
+        at += size;
+    }
+    None
+}
+
+/// iOS: an object marked for the device or the simulator and the oldest
+/// iOS it runs on, from any host and with no kit, which Xcode links. What
+/// cannot work there is refused with what to do instead.
+#[test]
+fn ios_objects_are_marked_for_their_platform_and_the_rest_is_refused() {
+    let dir = temp_dir("ios");
+    let none = dir.join("no-kits");
+    for (triple, platform) in [("aarch64-apple-ios", 2), ("aarch64-apple-ios-sim", 7)] {
+        let out = dir.join(format!("{triple}.o"));
+        let o = package(&dir, &none, &out, &["--target", triple, "--emit", "obj"]);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success(), "{triple}: {stderr}");
+        assert!(stderr.contains("Xcode"), "{stderr}");
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(object_format(&bytes), Some(Format::MachO(0x0100_000c)), "{triple}");
+        // iOS 14.0.
+        assert_eq!(macho_build_version(&bytes), Some((platform, 14 << 16)), "{triple}");
+    }
+    for (args, says) in [
+        (&["--target", "aarch64-apple-ios"][..], "--emit lib"),
+        (&["--target", "aarch64-apple-ios-sim", "--emit", "shared"][..], "--emit lib"),
+        (&["--target", "aarch64-apple-ios", "--no-aot"][..], "executable memory"),
+        (&["--target", "aarch64-apple-ios", "--emit", "lib", "--runtime", "rust"][..], "--runtime rust"),
+    ] {
+        let o = package(&dir, &none, &dir.join("app"), args);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && stderr.contains(says), "{args:?}: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

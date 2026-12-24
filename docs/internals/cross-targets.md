@@ -26,6 +26,7 @@ one table, `src/target.rs` (`Target`, `TARGETS`):
 | `x86_64-apple-darwin`, `aarch64-apple-darwin` | yes | `-flavor darwin` (ld64.lld) | links against the kit's `libSystem.tbd`, ad-hoc signed (`-adhoc_codesign`); Developer ID signing and notarization are the distributor's |
 | `x86_64-pc-windows-gnu` | yes | `-flavor gnu -m i386pep` (lld's MinGW mode) | console subsystem, `mainCRTStartup` from `crt2.o` |
 | `aarch64-linux-android`, `x86_64-linux-android` | yes | `-flavor gnu -shared` (ELF) | `--emit shared` only: the library an app loads, segments 16 KB aligned, against the kit's stub bionic libraries (API 28); an executable needs `CC` set to the NDK's clang ([android.md](android.md)) |
+| `aarch64-apple-ios`, `aarch64-apple-ios-sim` | no kit | none: Xcode links the app | `--emit lib` (or `obj`) only, from any host: a static library on the runtime written in Coil, marked for the device or the simulator and iOS 14.0 ([ios.md](ios.md)) |
 | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | no | (host `cc`) | glibc is the host's own; cross builds use musl |
 | `x86_64-pc-windows-msvc` | no | (host `cc`) | Microsoft's libraries are not ours to ship; cross builds use windows-gnu |
 | `wasm32-wasip1` | yes | none | the kit's `coil-embed.wasm` (MIR interpreter) with the program in one `.wasm` ([wasm.md](wasm.md), `src/package_wasm.rs`); `kit.toml` optional, `lld_flavor = "none"` |

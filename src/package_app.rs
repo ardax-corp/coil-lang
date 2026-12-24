@@ -323,6 +323,25 @@ fn only_on_its_host(target: Target) -> String {
     format!("`{target}` builds only on a `{target}` host (its libraries are that system's own); from here use {instead}")
 }
 
+/// Why `coil package` cannot make what `emit` asks for iOS, if it cannot:
+/// an app links its code in Xcode, which signs it, and may not make
+/// executable memory, so it takes a static library of AOT code on the
+/// runtime written in Coil.
+fn ios_refusal(emit: Emit, aot: bool, runtime: RuntimeKind) -> Option<String> {
+    if !aot {
+        return Some("an iOS app may not make executable memory, so `--no-aot` and `--runner` (the JIT) cannot be used for iOS; use `--emit lib`".to_string());
+    }
+    if !matches!(emit, Emit::Lib | Emit::Obj) {
+        return Some(
+            "an iOS app is linked and signed in Xcode: use `--emit lib` (`aarch64-apple-ios` for devices, `aarch64-apple-ios-sim` for the simulator) and add the library and its header to the Xcode project".to_string(),
+        );
+    }
+    if runtime != RuntimeKind::Coil {
+        return Some("iOS builds link the runtime written in Coil; `--runtime rust` cannot be used for iOS".to_string());
+    }
+    None
+}
+
 /// What links an object that holds its runtime for `target`: the target's
 /// kit without the Rust runtime in it, or a C compiler (`None`: the host's
 /// `cc`, or the one `CC` names for a target with no kit here).
@@ -415,7 +434,10 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
     // Another target's object needs no kit to be written, only to be
     // linked: without one, say where it comes from.
     let mut kit_missing = None;
+    let ios = link.target.os == crate::target::Os::Ios;
     let kit = match (own_runtime, link.target.is_host()) {
+        // Xcode links it.
+        (true, _) if ios => Ok(None),
         (true, _) => coil_runtime_kit(link.target),
         (false, true) => Ok(None),
         (false, false) => Kit::find(link.target).map(Some),
@@ -475,6 +497,13 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
         object.compiled.len()
     );
     if link.emit == Emit::Shared {
+        return;
+    }
+    if ios {
+        eprintln!(
+            "note: add `{output}` and `{}` to the Xcode project (Link Binary With Libraries), or pack the device and simulator libraries with `xcodebuild -create-xcframework -library LIB -headers DIR ...`",
+            header.display()
+        );
         return;
     }
     if let Some(why) = kit_missing {
@@ -1097,7 +1126,9 @@ fn archiver(target: Target) -> std::ffi::OsString {
     if let Some(ar) = std::env::var_os("AR").filter(|a| !a.is_empty()) {
         return ar;
     }
-    if target.is_host() {
+    // A Mac's own `ar` writes Apple's archives.
+    let apple = matches!(target.os, crate::target::Os::Macos | crate::target::Os::Ios);
+    if target.is_host() || (cfg!(target_vendor = "apple") && apple) {
         return "ar".into();
     }
     let name = format!("llvm-ar{}", std::env::consts::EXE_SUFFIX);
@@ -1612,6 +1643,11 @@ pub fn cmd_package(
     let wasi = target.os == crate::target::Os::Wasi;
     // An object that holds its runtime needs only a C compiler to link.
     let own_runtime = aot && link.runtime == RuntimeKind::Coil;
+    if target.os == crate::target::Os::Ios
+        && let Some(why) = ios_refusal(link.emit, aot, link.runtime)
+    {
+        fail_and_exit(pipeline, ErrorCode::IoError, why);
+    }
     if !own_runtime && !target.is_host() && target.cross.is_none() && !wasi {
         fail_and_exit(pipeline, ErrorCode::IoError, only_on_its_host(target));
     }
