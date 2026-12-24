@@ -72,6 +72,22 @@ fn a_panic_in_a_drop_ends_the_program() {
     assert!(stderr(&out).contains("panic: drop failed"), "{}", stderr(&out));
 }
 
+/// `-g0` keeps no locations and no names: a panic reads as on the Rust
+/// runtime, with neither.
+#[test]
+fn a_panic_under_g0_has_no_locations() {
+    let text = "fn inner(int x) -> int {\n    if x > 2 {\n        panic(\"boom: x too large\");\n    }\n    return x;\n}\n\n\
+                fn outer(int x) -> int {\n    return inner(x + 1) * 2;\n}\n\n\
+                fn main() {\n    let v: Vec<int> = [1, 2, 3];\n    let i = outer(v[2]);\n}\n";
+    let (dir, file) = source("g0", text);
+    let go = |g: &str| roots(coil().arg(&file)).args(["-A", "--runtime", "coil", "-O", "0", g]).env("COIL_BACKTRACE", "1").current_dir(&dir).output().expect("run coil");
+    let (g0, g1) = (go("-g0"), go("-g1"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(g0.status.code(), Some(1), "{}", stderr(&g0));
+    assert_eq!(stderr(&g0).trim_end(), "panic: boom: x too large\n  in <unknown>\n  ... repeated 2 more times");
+    assert!(stderr(&g1).contains("  in outer at app.coil:9:11"), "{}", stderr(&g1));
+}
+
 /// A panic is reported as the packaged executable reports it, with the
 /// frames, and the status is 1.
 #[test]
