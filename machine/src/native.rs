@@ -1851,6 +1851,7 @@ pub unsafe extern "C" fn coil_native_store_index(ctx: *mut NativeCtx, addr: u64,
             unsafe { (*ctx).trap = TRAP_OUT_OF_BOUNDS };
             return unsafe { bail(ctx) };
         }
+        unsafe { note_drops(ctx) };
         return value;
     }
     let Some(old) = gc.as_ref().read_indexed(index, false) else {
@@ -1862,6 +1863,7 @@ pub unsafe extern "C" fn coil_native_store_index(ctx: *mut NativeCtx, addr: u64,
         let kind = gc.as_ref().elem_kind();
         heap.rc_replace_element(old, next, kind);
     }
+    unsafe { note_drops(ctx) };
     value
 }
 
@@ -2409,6 +2411,7 @@ pub unsafe extern "C" fn coil_native_set_field(ctx: *mut NativeCtx, addr: u64, i
         Some(heap) => heap.rc_set_instance_slot(&mut gc, slot, common::Value::from(value)),
         None => gc.as_mut().set_slot(slot, common::Value::from(value)),
     }
+    unsafe { note_drops(ctx) };
     value
 }
 
@@ -2571,6 +2574,21 @@ unsafe fn note_alloc(ctx: *mut NativeCtx, heap: &crate::memory::Heap) {
     ctx.allocs += 1;
     if heap.safepoint_due() {
         ctx.gc_due = 1;
+    }
+}
+
+/// After a helper that may let go of owners: a `drop` it left due, or, in
+/// a program with a `drop`, owners it let go of through `&Heap` and left
+/// pending (`Heap::rc_release_removed`, as `vec_clear` does), is flagged,
+/// so the caller's poll after the op (`MirInst::may_release`) runs it where
+/// the last owner went (#3524, #3536), not at whatever safepoint comes
+/// next. The pending owners go at that poll ([`crate::collect::safepoint`]),
+/// once the frame's counts after the op are settled.
+unsafe fn note_drops(ctx: *mut NativeCtx) {
+    if let Some(heap) = unsafe { heap(ctx) }
+        && (heap.drops_due() || unsafe { (*ctx).has_finalizers } != 0 && !heap.counting.pending.borrow().is_empty())
+    {
+        unsafe { (*ctx).gc_due = 1 };
     }
 }
 
@@ -2753,7 +2771,9 @@ pub unsafe extern "C" fn coil_native_rc_reuse(ctx: *mut NativeCtx, word: u64, mo
     let Some(heap) = (unsafe { heap(ctx) }) else {
         return 0;
     };
-    heap.rc_take_slot(common::Value::from(word), moved as u32)
+    let slot = heap.rc_take_slot(common::Value::from(word), moved as u32);
+    unsafe { note_drops(ctx) };
+    slot
 }
 
 /// [`coil_native_rc_reuse`] where native code read the word as an object
@@ -2766,7 +2786,9 @@ pub unsafe extern "C" fn coil_native_rc_take(ctx: *mut NativeCtx, word: u64, mov
     let Some(heap) = (unsafe { heap(ctx) }) else {
         return 0;
     };
-    heap.rc_take_last(common::Value::from(word), moved as u32)
+    let slot = heap.rc_take_last(common::Value::from(word), moved as u32);
+    unsafe { note_drops(ctx) };
+    slot
 }
 
 /// `AllocAt` through [`coil_native_alloc`]: `slot`, kept by
@@ -3968,6 +3990,7 @@ pub unsafe extern "C" fn coil_native_host(ctx: *mut NativeCtx, id: u64, layout: 
             {
                 heap.rc_after_all(before);
             }
+            unsafe { note_drops(ctx) };
             return match out {
                 Some(out) if layout as u32 == common::HOST_ENUM_LAYOUT_PAIR => unsafe { split_pair(ctx, out) },
                 Some(out) => out,
@@ -4007,6 +4030,7 @@ pub unsafe extern "C" fn coil_native_host(ctx: *mut NativeCtx, id: u64, layout: 
         c.allocs += made - 1;
         unsafe { note_alloc(ctx, heap) };
     }
+    unsafe { note_drops(ctx) };
     if layout == crate::host_enum::HostEnumLayout::Pair {
         return unsafe { split_pair(ctx, v.bits()) };
     }

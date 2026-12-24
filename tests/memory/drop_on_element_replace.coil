@@ -1,0 +1,49 @@
+// @output d1R:d2E:d3c0d4!
+// @skip memory-gc `--runtime rust` MarkSweep runs these drops late (#3524)
+// A replaced element's `drop` runs at the store that lets go of it, and
+// `Vec::clear`'s `drop`s before `clear` returns, even when only host calls
+// (`write`) follow before the function's end: the runtime queued them for
+// a later safepoint, so at -O2 the replaced element dropped at the end of
+// `main` (#3524) and `clear`'s drops ran inside the next `println`
+// (#3536).
+use io::{stdout, write};
+use string::to_bytes;
+
+fn show(string s) {
+    let _ = write(stdout(), to_bytes(s));
+}
+
+class Token {
+    pub id: int,
+}
+
+impl Token {
+    fn drop() {
+        show("d");
+        show(self.id.show());
+    }
+}
+
+static let store: Vec<Token> = Vec::new();
+
+#[inline(never)]
+fn cleared() -> int {
+    let v: Vec<Token> = [new Token(3)];
+    v.clear();
+    show("c");
+    return v.len();
+}
+
+fn main() {
+    store.push(new Token(1));
+    store[0] = new Token(2);
+    show("R");
+    show(":");
+    store[0] = new Token(4);
+    show("E");
+    show(":");
+    let n = cleared();
+    show(n.show());
+    store.clear();
+    show("!");
+}

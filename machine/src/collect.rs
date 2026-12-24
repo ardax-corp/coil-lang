@@ -456,6 +456,11 @@ pub(crate) fn safepoint<H: GcHost + ?Sized>(h: &mut H) {
     }
     // And what they handed the heaps whose threads are done.
     crate::memory::reap_orphans();
+    // Owners a native let go of through `&Heap` (`vec_clear`): a `drop`
+    // one owed runs below, where that native's caller polled (#3536).
+    if !h.rt().finalizer_by_type.is_empty() {
+        h.rt_mut().heap.rc_release_pending();
+    }
     if !h.rt().heap.counting.due.is_empty() || h.rt().task_coros_released() {
         h.run_due_drops();
     }
