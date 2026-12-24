@@ -2671,6 +2671,9 @@ impl Plan {
         // value is the object as it was.
         let shared: HashSet<HirId> = self.share.iter().map(|&(v, _)| v).collect();
         let mut hoisted: HashSet<HirId> = HashSet::new();
+        // The hoisted values' `let`s, and the nodes inside those values.
+        let mut values: Vec<((HirId, HirId), HirId)> = Vec::new();
+        let mut in_value: HashSet<HirId> = HashSet::new();
         for &(w, at) in &self.unique {
             if hoisted.contains(&w.at) {
                 continue;
@@ -2681,21 +2684,35 @@ impl Plan {
                 continue;
             }
             hoisted.insert(w.at);
+            out.visit_ids(value, &mut |n| {
+                in_value.insert(n);
+            });
             let span = span_of(out, value);
             let (t, stmt) = bind_temp(out, "$cv", value, span);
-            before.add(at, stmt);
+            values.push((at, stmt));
             let read = out.push_new(HirKind::Local(t), out.local(t).ty.clone(), span);
             if let HirKind::Assign { value, .. } = &mut out.exprs[w.at.0 as usize].kind {
                 *value = read;
             }
         }
-        for &(w, at) in &self.unique {
-            let held = self.held.get(&(w.at, w.path)).copied().unwrap_or(0);
-            let walked = self.walked.contains(&(w.at, w.path));
-            for s in self.unique_path(out, checker, w.path, w.at, held, walked) {
-                before.add(at, s);
+        // A write inside a hoisted value runs with that value, so its path
+        // goes ahead of the value's `let`: a temp it binds for a call's
+        // result (`v[0] = id(new P(v)).level()`) is read in the value
+        // (#3642). The other writes' paths come after it.
+        let paths = |inner: bool, before: &mut Before, out: &mut HirBody| {
+            for &(w, at) in self.unique.iter().filter(|(w, _)| in_value.contains(&w.at) == inner) {
+                let held = self.held.get(&(w.at, w.path)).copied().unwrap_or(0);
+                let walked = self.walked.contains(&(w.at, w.path));
+                for s in self.unique_path(out, checker, w.path, w.at, held, walked) {
+                    before.add(at, s);
+                }
             }
+        };
+        paths(true, &mut before, out);
+        for (at, stmt) in values {
+            before.add(at, stmt);
         }
+        paths(false, &mut before, out);
         // A call's pinned path, after the uniques that make it the objects
         // the call writes: `let $pw = place; let $ps = pin($pw)` for each,
         // root first, and the unpins after the statement, last first.
