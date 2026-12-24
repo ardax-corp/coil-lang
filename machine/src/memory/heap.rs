@@ -5772,6 +5772,7 @@ fn rt_layout_value(which: i64) -> i64 {
         l::MUTEX_CELLS => MUTEX_CELLS_OFFSET as usize,
         l::COUNTS_REGION_BUMPS => std::mem::offset_of!(HeapCounts, region_bumps),
         l::COUNTS_REGION_DIRTY => std::mem::offset_of!(HeapCounts, region_dirty),
+        l::CTX_FN_CACHE => n::NATIVE_CTX_FN_CACHE as usize,
         _ => return -1,
     };
     x as i64

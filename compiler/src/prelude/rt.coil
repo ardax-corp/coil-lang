@@ -8392,6 +8392,11 @@ fn direct_entry(int ctx, int callee, int args, int n, int out) -> int {
     if words > FN_ENTRY_WORDS {
         return 0;
     }
+    if caps == 0 {
+        if load32(wrapping_add(f, LAYOUT_HEADER_COUNT)) == LAYOUT_COUNT_IMMORTAL {
+            let _ = cache_fn(ctx, f, e, n);
+        }
+    }
     // Word by word: a call passes few.
     let i = 0;
     if caps > 0 {
@@ -8440,6 +8445,50 @@ fn fn_entry(int ctx, int callee, int args, int n, int out) -> int {
         return 0;
     }
     return load64(wrapping_add(e, ENTRY_CODE));
+}
+
+// Slots of the context's cache of function values, and where a cached
+// word keeps its arity (`machine::native::FN_CACHE_SLOTS`,
+// `FAST_ARITY_SHIFT`).
+const FN_CACHE_SLOTS = 16;
+
+const FAST_ARITY_SHIFT = 56;
+
+// Function value `f`, which captures nothing and lives as long as the
+// program, entered on the `n` words given at body `e`, goes in the
+// context's cache when its body takes exactly those words: native code
+// then enters it with no runtime call, as it does under the Rust runtime.
+#[no_alloc]
+fn cache_fn(int ctx, int f, int e, int n) -> int {
+    // The arena's and the tracing collector's slots may be reused
+    // (`loose`, here with no call).
+    let born = load64(wrapping_add(state(ctx), RT_BORN));
+    if born == BORN_IMMORTAL {
+        return 0;
+    }
+    if born == BORN_TRACED {
+        if load8(wrapping_add(f, HEADER_TRACED)) != 0 {
+            return 0;
+        }
+    }
+    let takes = load32(wrapping_add(e, ENTRY_ARITY));
+    if takes & 65535 != n {
+        return 0;
+    }
+    if (takes >> 16) > n {
+        return 0;
+    }
+    let code = load64(wrapping_add(e, ENTRY_CODE));
+    if code >> FAST_ARITY_SHIFT != 0 {
+        return 0;
+    }
+    let at = wrapping_add(
+        wrapping_add(ctx, LAYOUT_CTX_FN_CACHE),
+        wrapping_mul((f >> 4) & wrapping_sub(FN_CACHE_SLOTS, 1), 16),
+    );
+    store64(at, f);
+    store64(wrapping_add(at, 8), code | (n << FAST_ARITY_SHIFT));
+    return 0;
 }
 
 // `coil_native_fn_entry_pair(ctx, callee, args, n, out)`: `fn_entry` for a
