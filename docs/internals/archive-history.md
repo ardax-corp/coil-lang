@@ -10,6 +10,9 @@ its own, `FORMAT` in `compiler/src/mir/archive.rs` (33 today; a reader takes
 
 ## Major 9
 
+Minor 1 adds host native 302, `task_next_frame` (`task::next_frame()`,
+#3516).
+
 Minor 0 combines the memory branch with the Coil format renderer from
 main. Rebuild archives from both 8.x lineages. They used 8.60 for
 different layouts and section 32 for incompatible MIR bodies. In

@@ -14998,7 +14998,7 @@ fn task_join(int ctx, int s, int id) -> int {
     return sched_block(ctx, s, TB_JOIN, id);
 }
 
-// The scheduler natives (`HostOp::Task`, ids 144 to 158).
+// The scheduler natives (`HostOp::Task`, ids 144 to 158, and 302).
 #[no_alloc]
 fn host_task(int ctx, int id, int how, int args, int n) -> int {
     let _ = note_host(ctx, id);
@@ -15014,6 +15014,11 @@ fn host_task(int ctx, int id, int how, int args, int n) -> int {
     // `task::sleep` does.
     if id == 123 {
         return task_native(ctx, 150, a0, 0);
+    }
+    // `task::next_frame()`: no page drives an executable's frames, so it
+    // yields, as `task::yield_now` does (#3516).
+    if id == 302 {
+        return task_native(ctx, 151, 0, 0);
     }
     // `coro_close(g)`: a loop left generator `g` early.
     if id == 189 {

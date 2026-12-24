@@ -762,7 +762,7 @@ pub const RUNTIME_HOST_FAMILIES: &[(&str, &str, &[&str])] = &[
     ]),
     ("coil_native_host_task", "coil_rt::host_task", &[
         "clock_sleep_ms", "coro_close", "task_scope_open", "task_scope_close", "task_scope_error",
-        "task_spawn", "task_join", "task_error", "task_sleep", "task_yield", "task_cancel",
+        "task_spawn", "task_join", "task_error", "task_sleep", "task_yield", "task_next_frame", "task_cancel",
         "task_shield_enter", "task_shield_exit", "task_cond_new", "task_cond_wait", "task_cond_notify",
     ]),
     ("coil_native_host_env", "coil_rt::host_env", &[

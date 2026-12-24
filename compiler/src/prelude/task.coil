@@ -6,7 +6,7 @@
 // suspension point: an IO wait, `sleep`, `join`, the end of a scope, or
 // `yield_now`. Ordinary functions that do IO work unchanged inside tasks.
 // See docs/internals/tasks.md.
-use prelude::task::{task_scope_open, task_scope_close, task_scope_error, task_spawn, task_join, task_error, task_sleep, task_yield, task_cancel, task_shield_enter, task_shield_exit, task_cond_new, task_cond_wait, task_cond_notify};
+use prelude::task::{task_scope_open, task_scope_close, task_scope_error, task_spawn, task_join, task_error, task_sleep, task_yield, task_next_frame, task_cancel, task_shield_enter, task_shield_exit, task_cond_new, task_cond_wait, task_cond_notify};
 use thread::{ThreadError, spawn as thread_spawn, join as thread_join};
 
 // The error of a task `Channel`'s methods, importable from `task` too.
@@ -188,6 +188,17 @@ fn sleep(int ms) {
 /// other tasks.
 fn yield_now() {
     task_yield();
+}
+
+/// Ends this frame of a loop that draws: call it once per turn of a
+/// `while` loop in `main` (or in a task) that updates and draws.
+///
+/// In a wasm module a web page drives, the task waits here for the page's
+/// next animation frame, so the page draws and stays responsive. Anywhere
+/// else it lets other ready tasks run, as `yield_now` does, and returns: a
+/// native program paces its frames with its graphics library's vsync.
+fn next_frame() {
+    task_next_frame();
 }
 
 // Cancels task `id` after `ms` milliseconds (unless cancelled first). A
