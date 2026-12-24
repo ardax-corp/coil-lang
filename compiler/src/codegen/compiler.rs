@@ -7255,7 +7255,8 @@ impl Compiler {
     }
 
     /// For a run that starts one test case as a program's `main` (`coil
-    /// test --runtime coil`): a body per case, `__coil_case_<n>`
+    /// test --runtime coil`): a body per case, `__coil_case_<n>` for its
+    /// body `__zs_test_<n>`
     /// ([`crate::TEST_CASE_WRAPPER`]), that calls it and prints how it
     /// ended last on stdout: [`crate::TEST_CASE_OK`], or
     /// [`crate::TEST_CASE_ERR`] and the case's `Err` text.
@@ -7264,8 +7265,9 @@ impl Compiler {
         use crate::hir::{Builtin, HirPat, LocalKind};
         use crate::typechecking::ty as coil_ty;
         let result = coil_ty::result_ty(coil_ty::unit(), coil_ty::string());
-        for index in 0..self.test_cases.len() {
-            let case = crate::typechecking::Checker::test_case_fn_name(index);
+        // Each by the number of its case's body, `__zs_test_<n>`.
+        for case in self.test_body_names() {
+            let Some(index) = case.strip_prefix(crate::TEST_CASE_BODY) else { continue };
             let name = format!("{}{index}", crate::TEST_CASE_WRAPPER);
             let mut b = Synth::new(&self.checker, &name, coil_ty::unit());
             let text = b.local("text", coil_ty::string(), LocalKind::Let);

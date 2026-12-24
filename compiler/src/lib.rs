@@ -23,7 +23,9 @@ pub use common::DebugLevel;
 
 /// The name of the body that runs test case `n` as a program's `main`,
 /// with `n` after it ([`Pipeline::set_test_wrappers`]).
-pub const TEST_CASE_WRAPPER: &str = "__coil_case_";
+pub use common::TEST_CASE_WRAPPER;
+/// The name of test case `n`'s own body, with `n` after it.
+pub const TEST_CASE_BODY: &str = "__zs_test_";
 /// What such a body prints last when its case passed.
 pub const TEST_CASE_OK: &str = "\u{1}coil-test-ok\n";
 /// What it prints before the `Err` text of a case that failed.

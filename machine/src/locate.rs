@@ -89,7 +89,7 @@ impl Locator<'_> {
         for s in sites {
             let Some(site) = code.site(s) else { continue };
             let name = self.fn_symbol_at(site.body_id as usize).unwrap_or("<unknown>");
-            if name == common::NATIVE_START_NAME {
+            if common::hidden_frame(name) {
                 continue;
             }
             let loc = self.location(site.loc).map(|_| site.loc);
@@ -151,7 +151,7 @@ pub fn native_site_report(debug: &ProgramDebug, site: crate::native::NativeSite)
     let at = Locator { debug };
     let name = at.fn_symbol_at(site.body_id as usize).unwrap_or("<unknown>");
     let mut r = SiteReport::default();
-    if name == common::NATIVE_START_NAME {
+    if common::hidden_frame(name) {
         return r;
     }
     r.loc = at.location(site.loc);

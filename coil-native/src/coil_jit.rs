@@ -80,15 +80,11 @@ impl CoilJit {
         Ok(unsafe { main(argv.len() as i32 - 1, argv.as_ptr()) })
     }
 
-    /// How many test cases the module can start ([`crate::case_starts`]).
-    pub fn cases(&self) -> usize {
-        self.cases.map_or(0, |(starts, _)| starts.len())
-    }
-
-    /// Make [`Self::run_main`] run test case `k` in place of `main`.
+    /// Make [`Self::run_main`] run test case `k` (its body `__zs_test_<k>`)
+    /// in place of `main`.
     pub fn select_case(&self, k: usize) -> Result<(), String> {
         let (starts, word) = self.cases.ok_or("the module has no test cases to start")?;
-        let &start = starts.get(k).ok_or_else(|| format!("the module has {} test cases, not {}", starts.len(), k + 1))?;
+        let start = starts.get(k).copied().filter(|&s| s != 0).ok_or_else(|| format!("the module has no test case {k}"))?;
         // SAFETY: the word is the module's, writable, and nothing runs yet.
         unsafe { word.write(start) };
         Ok(())

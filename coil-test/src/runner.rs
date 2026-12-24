@@ -1122,11 +1122,15 @@ fn coil_prepared(pipeline: &Pipeline, constants: Vec<u64>, bodies: &[compiler::n
         Ok(a) => a,
         Err(why) => return Compiled::Decided(false, Some(format!("> Test \"{display}\" failed ({why})"))),
     };
-    // The wrapper of a case is numbered as the compile registered it.
-    let order: Vec<u32> = pipeline.test_cases().iter().map(|(_, entry)| *entry).collect();
+    // A case's wrapper has the number of its body, `__zs_test_<n>`.
+    let debug = pipeline.program_debug_full();
+    let number = |entry: u32| {
+        let name = debug.fn_symbols.iter().find(|f| f.body_id == entry)?.name.as_str();
+        name.strip_prefix(compiler::TEST_CASE_BODY)?.parse::<usize>().ok()
+    };
     let (cases, expect_ok_result) = match cases.is_empty() {
         true => (vec![(display.to_string(), None)], false),
-        false => (cases.into_iter().map(|(name, entry)| (name, order.iter().position(|&e| e == entry))).collect(), true),
+        false => (cases.into_iter().map(|(name, entry)| (name, number(entry))).collect(), true),
     };
     Compiled::Coil(Box::new(crate::coil_runtime::CoilPrepared { archive, cases, expect_ok_result }))
 }

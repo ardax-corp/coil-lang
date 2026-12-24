@@ -584,14 +584,15 @@ fn define_linked<M: Module>(
     }
     let entry_of = |name: &str| bodies.iter().position(|b| b.name == name).and_then(|i| ids.entry.get(&i).copied());
     let start = entry_of(START_NAME);
-    // A test run's starts, one per case ([`case_starts`]), in order.
-    let mut case_starts: Vec<(usize, FuncId)> = bodies
-        .iter()
-        .enumerate()
-        .filter_map(|(i, b)| Some((b.name.strip_prefix(CASE_START_PREFIX)?.parse().ok()?, *ids.entry.get(&i)?)))
-        .collect();
-    case_starts.sort_unstable();
-    let case_starts = case_starts.into_iter().map(|(_, f)| f).collect();
+    // A test run's starts ([`case_starts`]), by their case's number.
+    let mut case_starts: Vec<Option<FuncId>> = Vec::new();
+    for (i, b) in bodies.iter().enumerate() {
+        let (Some(k), Some(&f)) = (b.name.strip_prefix(CASE_START_PREFIX).and_then(|k| k.parse::<usize>().ok()), ids.entry.get(&i)) else { continue };
+        if case_starts.len() <= k {
+            case_starts.resize(k + 1, None);
+        }
+        case_starts[k] = Some(f);
+    }
     let report = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[0]).copied();
     let init = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[1]).copied();
     let finish = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[2]).copied();
@@ -871,10 +872,11 @@ struct CoilMain<'a> {
     constants: Option<(cranelift_module::DataId, usize)>,
     /// What its calls of C functions read.
     ffi: CoilFfi,
-    /// In a test run, each case's start ([`case_starts`]): `main` then
+    /// In a test run, each case's start ([`case_starts`]), by its number
+    /// (`None`: a case the compile dropped): `main` then
     /// calls the start the word `coil_test_start` holds, which a run sets to
     /// one of `coil_test_starts` (`main`'s own start until then).
-    case_starts: Vec<FuncId>,
+    case_starts: Vec<Option<FuncId>>,
 }
 
 /// The tables the runtime written in Coil's calls of C functions read, each
@@ -1225,7 +1227,8 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
             let mut table = cranelift_module::DataDescription::new();
             table.define_zeroinit(8 * coil.case_starts.len());
             table.set_align(8);
-            for (k, &f) in coil.case_starts.iter().enumerate() {
+            for (k, f) in coil.case_starts.iter().enumerate() {
+                let Some(f) = *f else { continue };
                 let f = module.declare_func_in_data(f, &mut table);
                 table.write_function_addr(8 * k as u32, f);
             }
@@ -1681,7 +1684,8 @@ pub const CASE_STARTS: &str = "coil_test_starts";
 pub const CASE_START: &str = "coil_test_start";
 
 /// In a program compiled with a body per test case
-/// ([`compiler::TEST_CASE_WRAPPER`]): a start per case, as
+/// ([`compiler::TEST_CASE_WRAPPER`]): a start per case, numbered as the
+/// case's body (`__zs_test_<n>`, whose number a run selects), as
 /// [`start_body`] makes the program's, that runs the case's body in place
 /// of `main`. `coil test --runtime coil` runs each case as a program of
 /// its own this way, from one module.
