@@ -1,0 +1,72 @@
+// An `if` used as a value may hold another value `if` whose branch ends in
+// a `match` with no `;`: that `match` is the branch's value, in the
+// then-branch or the else-branch, at any depth (#3591).
+use tests::assert;
+
+fn in_else(int v) -> int {
+    return if v < 1 {
+        1
+    } else {
+        if v < 2 {
+            match v {
+                1 => 10,
+                default => 20,
+            }
+        } else {
+            3
+        }
+    };
+}
+
+fn in_then(int v) -> int {
+    return if v < 1 {
+        if v < 0 {
+            match v {
+                -1 => 4,
+                default => 5,
+            }
+        } else {
+            6
+        }
+    } else {
+        7
+    };
+}
+
+fn both_matches(int v) -> int {
+    return if v < 5 {
+        if v < 2 {
+            match v {
+                1 => 100,
+                default => 200,
+            }
+        } else {
+            match v {
+                3 => 300,
+                default => 350,
+            }
+        }
+    } else {
+        400
+    };
+}
+
+test("a nested value if in the else branch ends in a match") {
+    assert!(in_else(0) == 1);
+    assert!(in_else(1) == 10);
+    assert!(in_else(5) == 3);
+}
+
+test("a nested value if in the then branch ends in a match") {
+    assert!(in_then(-1) == 4);
+    assert!(in_then(-2) == 5);
+    assert!(in_then(0) == 6);
+    assert!(in_then(3) == 7);
+}
+
+test("both branches of the nested if end in a match") {
+    assert!(both_matches(1) == 100);
+    assert!(both_matches(3) == 300);
+    assert!(both_matches(4) == 350);
+    assert!(both_matches(9) == 400);
+}
