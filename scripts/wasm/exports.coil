@@ -1,0 +1,30 @@
+// A program a page drives (#3516): `main` runs once, then the host calls
+// its `extern fn`s by their C names. scripts/wasm/exports_host.mjs.
+use io::sync::println;
+use string::format;
+
+static let total: int = 0;
+
+extern fn frame(int n) -> int {
+    total = total + n;
+    return total;
+}
+
+extern fn scale(float x, bool twice) -> float {
+    if twice {
+        return x * 2.0;
+    }
+    return x;
+}
+
+extern fn greet(string name) -> string {
+    return format("hello, %s", name);
+}
+
+extern fn say(string text) {
+    let _ = println(text);
+}
+
+fn main() {
+    let _ = println("started");
+}

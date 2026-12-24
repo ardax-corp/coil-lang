@@ -604,6 +604,23 @@ for mode in interp compiled; do
   done
 done
 
+# Exported `extern fn`s (#3516): `main` runs, then the host calls them by
+# their C names, compiled and interpreted.
+want_exports=$'started\ntotal 6\nscale 2.5 1.25\nhello, page\nsaid from coil'
+for codegen in 0 1; do
+  out="exports.$codegen"
+  if ! COIL_WASM_CODEGEN=$codegen "$coil" package --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+      -o "$out.wasm" "$root/scripts/wasm/exports.coil" 2> "$out.package.log"; then
+    echo "FAIL exports (codegen $codegen): packaging failed"; cat "$out.package.log"; failed=1; continue
+  fi
+  got=$(node --no-warnings --no-turbo-fast-api-calls "$root/scripts/wasm/exports_host.mjs" "$out.wasm" 2>&1) || true
+  if [[ $got != "$want_exports" ]]; then
+    echo "FAIL exports (codegen $codegen):"; echo "$got"; failed=1
+  else
+    echo "ok   exports (codegen $codegen)"
+  fi
+done
+
 # A runner that is not the wasm32-wasip1 coil-embed is refused.
 printf 'fn main() {\n}\n' > empty.coil
 if "$coil" package --root "$stdlib" --target wasm32-wasip1 --runner "$coil" -o bad.wasm empty.coil 2> bad.log; then

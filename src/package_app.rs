@@ -1608,6 +1608,24 @@ fn package_wasm(
     } else {
         (runner_bytes, Vec::new())
     };
+    // Each `extern fn` exported from the module by its C name (#3516).
+    let exports = pipeline.exports();
+    let runner_bytes = if exports.is_empty() {
+        runner_bytes
+    } else {
+        let pcs: std::collections::HashMap<String, u32> = pipeline.program_debug_full().fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
+        let mut wanted = Vec::with_capacity(exports.len());
+        for x in &exports {
+            let Some(&pc) = pcs.get(&x.function) else {
+                fail_and_exit(pipeline, ErrorCode::IoError, format!("`extern fn {}` has no body", x.symbol));
+            };
+            wanted.push(coil_wasm::WasmExport { symbol: &x.symbol, pc, sig: &x.sig });
+        }
+        match coil_wasm::add_exports(&runner_bytes, &wanted) {
+            Ok(m) => m,
+            Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, format!("runner `{}`: {e}", runner_path.display())),
+        }
+    };
     let archive = payload_bytes(pipeline, &program);
     let package = append_package_payload_with_natives(&[], &archive, None, flags, ARCHIVE_VERSION);
     let (runner_bytes, code) = if pipeline.memory() == common::MemoryStrategy::MarkSweep {
@@ -1615,10 +1633,15 @@ fn package_wasm(
     } else {
         (runner_bytes, code)
     };
-    let module = match crate::package_wasm::embed_package(&runner_bytes, &package, &code) {
+    let mut module = match crate::package_wasm::embed_package(&runner_bytes, &package, &code) {
         Ok(m) => m,
         Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, format!("runner `{}`: {msg}", runner_path.display())),
     };
+    if !exports.is_empty()
+        && let Err(msg) = crate::package_wasm::mark_exports(&mut module, exports.len() as u32)
+    {
+        fail_and_exit(pipeline, ErrorCode::IoError, format!("runner `{}`: {msg}", runner_path.display()));
+    }
     if let Err(e) = fs::write(output, &module) {
         fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot write packaged output `{output}`: {e}"));
     }
