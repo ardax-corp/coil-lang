@@ -24,8 +24,22 @@ pub(crate) fn with_capacity<T>(n: usize) -> RawBuf<T> {
 
 pub(super) fn from_vec<T: Copy>(values: Vec<T>) -> RawBuf<T> {
     let mut out = with_capacity(values.capacity());
-    out.extend_from_slice(&values);
+    extend_copy(&mut out, &values);
     out
+}
+
+/// Append `src` with one block copy. `allocator_api2`'s
+/// `extend_from_slice` clones element by element, about ten instructions
+/// a byte for the string backings that pass through here (#3599).
+pub(crate) fn extend_copy<T: Copy>(out: &mut RawBuf<T>, src: &[T]) {
+    out.reserve(src.len());
+    let len = out.len();
+    // SAFETY: `reserve` made room for `src.len()` more elements past
+    // `len`, and `src` cannot alias the spare capacity of `out`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr().add(len), src.len());
+        out.set_len(len + src.len());
+    }
 }
 
 pub(crate) struct Binding {
