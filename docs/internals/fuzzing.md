@@ -206,3 +206,4 @@ Each crash is written to `--out` (default `fuzz-findings/mutate/`) as
 | [#3627](https://github.com/ardax-corp/coil-lang/issues/3627), [#3631](https://github.com/ardax-corp/coil-lang/issues/3631), [#3637](https://github.com/ardax-corp/coil-lang/issues/3637) | generics: a body planned at another function's parameter type, arguments run out of order, a forward call's result never checked |
 | [#3629](https://github.com/ardax-corp/coil-lang/issues/3629), [#3630](https://github.com/ardax-corp/coil-lang/issues/3630) | assignment to a nested place: the place read before the value, E0801 for a compound assignment ending a body |
 | [#3633](https://github.com/ardax-corp/coil-lang/issues/3633) | a folded call that panics while compiling showed in the leak report |
+| [#3642](https://github.com/ardax-corp/coil-lang/issues/3642) | a store whose value writes a call result's temp: the temp was read before it was bound (ICE) |
