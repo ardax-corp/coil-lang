@@ -1451,20 +1451,31 @@ impl Plan {
                 // the callee does not write: each takes a copy at the call
                 // (a share of the pinned path), as its parameter is a value
                 // of its own. One the callee writes too stays as it is.
+                // A place inside another argument that the argument keeps
+                // (`h(x, new Box(x))`, `k(y, [y])`, `h(x, keep(x))`) is a
+                // second name made during the call's argument evaluation,
+                // after `x` was made unique for the write (#3617): shared
+                // under the pin, it is a copy too.
+                let holds = |w: HirId, root: LocalId, steps: &[Option<String>]| {
+                    cow_ty(checker, body.expr(w).ty.as_ref()) && place_path(body, f, w).is_some_and(|(r, s)| r == root && prefix_of(&s, steps))
+                };
                 let holders: Vec<HirId> = match place_path(body, f, v) {
-                    Some((root, steps)) => args
-                        .iter()
-                        .enumerate()
-                        .filter(|&(k, &b)| {
-                            let w = named_value(body, b);
-                            k != j
-                                && k < 64
-                                && u.written & (1 << k) == 0
-                                && cow_ty(checker, body.expr(w).ty.as_ref())
-                                && place_path(body, f, w).is_some_and(|(r, s)| r == root && prefix_of(&s, &steps))
-                        })
-                        .map(|(_, &b)| named_value(body, b))
-                        .collect(),
+                    Some((root, steps)) => {
+                        let others: Vec<HirId> = args
+                            .iter()
+                            .enumerate()
+                            .filter(|&(k, _)| k != j && k < 64 && u.written & (1 << k) == 0)
+                            .map(|(_, &b)| named_value(body, b))
+                            .collect();
+                        let mut out: Vec<HirId> = others.iter().copied().filter(|&w| holds(w, root, &steps)).collect();
+                        let kept = self.share.iter().map(|&(x, _)| x).chain(self.stored.iter().copied());
+                        for e in kept {
+                            if !out.contains(&e) && others.iter().any(|&w| w != e && f.contains(w, e)) && holds(e, root, &steps) {
+                                out.push(e);
+                            }
+                        }
+                        out
+                    }
                     None => Vec::new(),
                 };
                 let reached = !holders.is_empty() || (matches!(body.expr(chain[0]).kind, HirKind::Global { .. }) && f.static_calls.contains(&c));
