@@ -3416,7 +3416,7 @@ impl Checker {
                     unit_ty()
                 } else {
                     let it = self.infer(iterable);
-                    self.unify(&it, &boolean(), &iterable.0.into_range(), "while condition");
+                    self.unify(&boolean(), &it, &iterable.0.into_range(), "while condition");
                     let _ = self.infer(body);
                     self.infer_loop_contracts(contracts);
                     let lookup = |name: &str| self.const_fold_env.get(name).copied();
