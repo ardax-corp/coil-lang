@@ -1,0 +1,6 @@
+// @expected E0300 — `%v` of a value whose type is never known: `Show` has no type to be built at; annotate it (#3592).
+use string::format;
+
+fn main() {
+    let s = format("%v", Vec::new());
+}

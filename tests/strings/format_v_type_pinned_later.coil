@@ -1,0 +1,24 @@
+// A `%v` argument whose type a later statement pins down shows at that
+// type, and a type parameter's shows through its bound; only a type left
+// unknown at the end of the body is an error (#3592).
+use tests::assert;
+use string::format;
+
+fn shown<T: Show>(Vec<T> v) -> string {
+    return format("%v", v);
+}
+
+test("an empty Vec pinned after the format") {
+    let v = Vec::new();
+    let s = format("%v", v);
+    v.push(1);
+    assert!(s == "[]");
+    assert!(shown(v) == "[1]");
+}
+
+test("an Option pinned after the format") {
+    let o = Option::None;
+    let s = format("%v", o);
+    o = Option::Some("x");
+    assert!(s == "None");
+}
