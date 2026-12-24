@@ -430,6 +430,10 @@ class Len(Expr):
         return "%s.len()" % self.a.wrap(99)
 
     def ev(self, m, env):
+        # The length of a literal array is its item count, known at
+        # compile time: its items are not evaluated (like `typeof`).
+        if isinstance(self.a, VecLit) and self.a.items:
+            return len(self.a.items)
         v = self.a.ev(m, env)
         return len(v) if isinstance(v, str) else len(v.items)
 

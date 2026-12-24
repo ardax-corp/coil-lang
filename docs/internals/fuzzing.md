@@ -109,7 +109,6 @@ Each crash is written to `--out` (default `fuzz-findings/mutate/`) as
 
 | Issue | What |
 |-------|------|
-| [#3589](https://github.com/ardax-corp/coil-lang/issues/3589) | `[f(), 1].len()` never called `f` |
 | [#3590](https://github.com/ardax-corp/coil-lang/issues/3590) | LICM moved a trapping op ahead of output and earlier traps in the loop |
 | [#3591](https://github.com/ardax-corp/coil-lang/issues/3591) | a nested `if` expression whose branch ends in a `match` failed to parse |
 | [#3592](https://github.com/ardax-corp/coil-lang/issues/3592) | `format("%v", Vec::new())`: E0801 with no location |
