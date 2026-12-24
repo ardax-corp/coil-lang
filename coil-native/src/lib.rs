@@ -2242,7 +2242,7 @@ fn define_all<M: Module>(
         define_rc_last(module, &ids, plan, recorder.as_deref_mut())?;
     }
     define_strategy_entries(module, &ids, plan, recorder.as_deref_mut())?;
-    define_runtime(module, &ids, plan, recorder.as_deref_mut())?;
+    define_runtime(module, &ids, plan, isa, recorder.as_deref_mut())?;
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
@@ -2497,13 +2497,16 @@ struct Job {
     labels: bool,
     /// Count its spills and reloads ([`Plan::count_spills`]).
     count_spills: bool,
+    /// Compiled as lowered, without the passes over a body's lowering
+    /// ([`compile_job`]): a function of the runtime written in Coil.
+    plain: bool,
 }
 
 impl Job {
     /// The function `ctx` holds, leaving it empty.
     fn take(id: FuncId, owner: usize, part: &'static str, ctx: &mut cranelift_codegen::Context) -> Self {
         let func = std::mem::replace(&mut ctx.func, cranelift_codegen::ir::Function::new());
-        Self { id, func, owner, part, locs: Vec::new(), labels: false, count_spills: false }
+        Self { id, func, owner, part, locs: Vec::new(), labels: false, count_spills: false, plain: false }
     }
 
     fn with_locs(mut self, locs: Vec<common::DebugLoc>) -> Self {
@@ -2979,10 +2982,12 @@ fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_
     ctx.func = job.func;
     ctx.set_disasm(job.count_spills);
     let mut plane = cranelift_codegen::control::ControlPlane::default();
-    fold_constant_branches(&mut ctx.func);
-    remove_trivial_params(&mut ctx.func, scratch);
-    if rotate_loops(&mut ctx.func) {
+    if !job.plain {
+        fold_constant_branches(&mut ctx.func);
         remove_trivial_params(&mut ctx.func, scratch);
+        if rotate_loops(&mut ctx.func) {
+            remove_trivial_params(&mut ctx.func, scratch);
+        }
     }
     if let Err(e) = ctx.compile(isa, &mut plane) {
         return Err((job.owner, format!("cranelift{}: {:?}", job.part, e.inner)));
@@ -6391,7 +6396,7 @@ fn own_alloc(plan: &Plan, of: &str, symbol: &str) -> Option<&'static str> {
 /// call's arguments (the context first) as its parameters; any other as
 /// `coil_rt_fn_N`, taking and returning words. They call each other and C
 /// functions directly. All stay local to the object.
-fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorder: Option<&mut image::Recorder>) -> Result<(), String> {
+fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, isa: &dyn cranelift_codegen::isa::TargetIsa, mut recorder: Option<&mut image::Recorder>) -> Result<(), String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let mut funcs = Vec::with_capacity(plan.rt_funcs.len());
     for (k, f) in plan.rt_funcs.iter().enumerate() {
@@ -6424,7 +6429,9 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut global = None;
-    for (f, &(id, ret)) in plan.rt_funcs.iter().zip(&funcs) {
+    // Lowered in order, as it declares what it calls; compiled on threads.
+    let (lowered, done) = compile_while(isa, compile_threads(plan.rt_funcs.len()), |submit| -> Result<(), String> {
+    for (k, (f, &(id, ret))) in plan.rt_funcs.iter().zip(&funcs).enumerate() {
         let mut ctx = module.make_context();
         ctx.func.signature = module.declarations().get_function_decl(id).signature.clone();
         let mut rt_calls = HashMap::default();
@@ -6552,11 +6559,20 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
             lower.b.seal_all_blocks();
             lower.b.finalize(fcfg);
         }
-        module.define_function(id, &mut ctx).map_err(|e| format!("cranelift runtime function `{}`: {e:?}", f.name))?;
-        if let (Some(r), Some(func)) = (recorder.as_deref_mut(), image::Func::of(id, &ctx)) {
+        let mut job = Job::take(id, k, "", &mut ctx);
+        job.plain = true;
+        submit(job);
+        module.clear_context(&mut ctx);
+    }
+    Ok(())
+    });
+    lowered?;
+    for done in done {
+        let func = done.map_err(|(k, why)| format!("runtime function `{}`: {why}", plan.rt_funcs[k].name))?;
+        module.define_function_bytes(func.id, func.align, &func.bytes, &func.relocs).map_err(|e| format!("cranelift: {e:?}"))?;
+        if let Some(r) = recorder.as_deref_mut() {
             r.add(func);
         }
-        module.clear_context(&mut ctx);
     }
     if let Some(global) = global {
         let mut data = cranelift_module::DataDescription::new();
