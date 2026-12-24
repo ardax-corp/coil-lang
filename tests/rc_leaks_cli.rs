@@ -336,3 +336,20 @@ fn a_share_of_a_pinned_object_frees_its_copy() {
         }
     }
 }
+
+/// A folded call that panics (here an overflow inside a generic call in a
+/// loop) is dropped with the compile-time isolate it ran on: what it made
+/// before it stopped is not a leak (#3633).
+#[test]
+fn a_folded_call_that_panics_leaves_nothing_counted() {
+    let source = "class P {\n    pub a: int,\n    pub v: Vec<int>,\n}\n\n\
+                  trait Weigh<S> {\n    fn weight(S x) -> int;\n}\n\n\
+                  impl Weigh for P {\n    pub fn weight(P p) -> int {\n        return p.a - 9223372036854775807;\n    }\n}\n\n\
+                  fn wmax<T: Weigh>(T a, T b) -> T {\n    if a.weight() >= b.weight() {\n        return a;\n    }\n    return b;\n}\n\n\
+                  fn f0() -> int {\n    let i = 0;\n    while i < 2 {\n        i += 1;\n        let _ = wmax(new P(-i, [0]), new P(0, [0]));\n    }\n    return 0;\n}\n\n\
+                  fn f2(Vec<int> a0) -> int {\n    return f0();\n}\n\n\
+                  fn main() {\n    for k in steps(0, 0) {\n        let v = f2([0]);\n    }\n}\n\n\
+                  gen fn steps(int lo, int n) {\n    let i = 0;\n    while i < n {\n        yield lo + i;\n        i += 1;\n    }\n}\n";
+    let stderr = run_with_leak_report("fold_panics", &[("main.coil", source)]);
+    assert!(!stderr.contains("coil rc-leaks"), "{stderr}");
+}
