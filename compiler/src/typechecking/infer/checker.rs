@@ -1321,7 +1321,7 @@ impl Checker {
             "task_scope_close" | "task_join" => Ty::fun(&[int()], int()),
             "task_scope_error" | "task_error" => Ty::fun(&[int()], string()),
             "task_sleep" => Ty::fun(&[int()], unit_ty()),
-            "task_yield" | "task_shield_enter" | "task_shield_exit" => Ty::fun(&[], unit_ty()),
+            "task_yield" | "task_next_frame" | "task_shield_enter" | "task_shield_exit" => Ty::fun(&[], unit_ty()),
             "task_cancel" | "task_cond_notify" => Ty::fun(&[int()], unit_ty()),
             "task_cond_new" => Ty::fun(&[], int()),
             "task_cond_wait" => Ty::fun(&[int()], int()),

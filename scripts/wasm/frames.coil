@@ -1,0 +1,33 @@
+// A `main` loop a page drives frame by frame (#3516): each turn ends in
+// `task::next_frame()`, which returns to the page until its next frame.
+// A task of `main`'s scope runs beside it, and the page calls an `extern fn`
+// between frames. scripts/wasm/frames_host.mjs.
+use io::sync::println;
+use string::format;
+use task::{next_frame, scope, Scope};
+
+static let turns: int = 0;
+
+extern fn turns_so_far() -> int {
+    return turns;
+}
+
+fn main() {
+    let _ = println("started");
+    let _ = scope(fn (Scope s) {
+        s.spawn(fn () {
+            let i = 0;
+            while i < 2 {
+                let _ = println(format("helper %i", i));
+                next_frame();
+                i = i + 1;
+            }
+        });
+        while turns < 3 {
+            turns = turns + 1;
+            let _ = println(format("turn %i", turns));
+            next_frame();
+        }
+    });
+    let _ = println("done");
+}

@@ -729,6 +729,10 @@ host_natives! {
     299 "mem_host_alloc" (1) RAW_WRITE, NO_CAP, LEAF => MEM_HOST_ALLOC_ID, MEM_HOST_ALLOC_NATIVE;
     300 "mem_host_resize" (3) RAW_WRITE, NO_CAP, LEAF => MEM_HOST_RESIZE_ID, MEM_HOST_RESIZE_NATIVE;
     301 "mem_host_free" (2) RAW_WRITE, NO_CAP, LEAF => MEM_HOST_FREE_ID, MEM_HOST_FREE_NATIVE;
+    /// `task::next_frame()` (archive 9.1, #3516): in a wasm module a page
+    /// drives, the task waits for the page's next frame; elsewhere it yields
+    /// as `task_yield`. `HostOp::Task`.
+    302 "task_next_frame" (0) SUSPEND, NO_CAP => TASK_NEXT_FRAME_ID;
 }
 
 /// The number twin of a native that copies its last argument for another
@@ -872,7 +876,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 302);
+    assert!(HOST_NATIVES.len() == 303);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");
