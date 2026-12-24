@@ -625,6 +625,19 @@ impl Checker {
             .then(|| Self::seal_nullary_fun_ty(fun_ty.clone(), arg_tys.len(), self_ty.is_some()));
         if let Some(declared) = &declared {
             self.unify(&Ty::Var(alpha), declared, range, "function type");
+        } else if !is_coro {
+            // Without one the parameters still type those calls, at the
+            // call (#3608): `f()` or `f(5)` in `fn f(string s)`. The result
+            // stays open for the body to give.
+            let mut shape = Ty::Var(self.counter.fresh());
+            for (_, arg_ty) in arg_tys.iter().rev() {
+                shape = Ty::Fun(Box::new(arg_ty.clone()), Box::new(shape));
+            }
+            if let Some(self_ty) = self_ty {
+                shape = Ty::Fun(Box::new(self_ty.clone()), Box::new(shape));
+            }
+            let shape = Self::seal_nullary_fun_ty(shape, arg_tys.len(), self_ty.is_some());
+            self.unify(&Ty::Var(alpha), &shape, range, "function type");
         }
 
         // Result/Option mode from an annotated return type. Bare
