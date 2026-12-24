@@ -93,6 +93,11 @@ fn process_symbol(name: &str) -> Option<*const u8> {
     (!at.is_null()).then_some(at as *const u8).or_else(|| linked_c_symbol(name))
 }
 
+#[cfg(not(unix))]
+fn process_symbol(_: &str) -> Option<*const u8> {
+    None
+}
+
 /// A C library function the system's loader does not export, which an
 /// executable gets from the C library's static part, as this process did:
 /// glibc's `atexit` (`libc_nonshared.a`).
@@ -132,11 +137,11 @@ pub fn jit_coil(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, stati
             if runtime_surface::is_runtime_symbol(name) {
                 return unbound(name);
             }
-            #[cfg(unix)]
-            return process_symbol(name).or_else(|| unbound(name));
-            // The system's lookup, which the builder tries next.
-            #[cfg(not(unix))]
-            None
+            match cfg!(unix) {
+                true => process_symbol(name).or_else(|| unbound(name)),
+                // The system's lookup, which the builder tries next.
+                false => None,
+            }
         }));
         // One reservation, as for the JIT on the Rust runtime ([`jit_module`]).
         if let Ok(arena) = cranelift_jit::ArenaMemoryProvider::new_with_size(jit_reserve(bodies, &plan)) {

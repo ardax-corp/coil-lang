@@ -128,6 +128,11 @@ pub fn run_archive(pipeline: &mut Pipeline, loaded: &coil_cli::LoadedArchive, bo
 /// program's status.
 fn run(pipeline: &mut Pipeline, bodies: &[NativeBody], inputs: AotInputs, strings: &[String], argv: &[String]) -> ! {
     let AotInputs { pcs, linked, all_linked, entry } = inputs;
+    // Windows' runtime reads its arguments from the process's command line,
+    // which here is `coil`'s, and nothing looks up the C functions yet.
+    if cfg!(not(unix)) {
+        refuse(pipeline, "the JIT runs on the Coil runtime on Linux and macOS only; `coil package` links it here");
+    }
     if !entry.main {
         refuse(pipeline, "the program has no `main` to run");
     }
