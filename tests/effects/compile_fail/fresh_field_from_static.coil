@@ -1,0 +1,21 @@
+// @expected E0413
+// A fresh object's field set from a static holds the static's object: a
+// write through a local read from that field changes the static, which is
+// `mutate`, not only the `read` of the static (#3645).
+class P {
+    pub a: int,
+    pub v: Vec<int>,
+}
+
+static let SEEN: Vec<int> = Vec::new();
+
+fn grow() -> int uses {read} {
+    let v1 = new P(1, SEEN);
+    let w = v1.v;
+    w.push(3);
+    return w.len();
+}
+
+fn main() {
+    let x = grow();
+}
