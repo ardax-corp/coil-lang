@@ -1,0 +1,58 @@
+// Closure calls and frees on the runtime's hot paths, which an optimized
+// program takes in place (docs/internals/coil-runtime-aot.md, "Runtime
+// bodies in place"): function values with no capture and with several, of
+// one and two arguments; strings, arrays with repeated elements, instances
+// and a `gc::Weak` target freed in turn.
+use io::sync::println;
+use string::format;
+use gc::{upgrade, weak};
+
+class Cell {
+    pub name: string,
+    pub n: int,
+}
+
+#[inline(never)]
+fn apply(fn(int) -> int f, int x) -> int {
+    return f(x);
+}
+
+#[inline(never)]
+fn apply2(fn(int, int) -> int f, int x, int y) -> int {
+    return f(x, y);
+}
+
+fn main() {
+    let a = 3;
+    let b = 5;
+    let c = 7;
+    let total = 0;
+    for i in 0..2000 {
+        total = total + apply(fn (int x) => x + 1, i);
+        total = total + apply(fn (int x) use (a, b) => x * a + b, i);
+        total = total + apply2(fn (int x, int y) use (a, b, c) => x * a + y * b - c, i, total % 13);
+    }
+    let _ = println(format("calls %i", total));
+    let kept = 0;
+    for round in 0..200 {
+        let words: Vec<string> = Vec::new();
+        let s = format("w%i", round);
+        for j in 0..16 {
+            words.push(s);
+            words.push(format("%i-%i", round, j));
+        }
+        let cells: Vec<Cell> = Vec::new();
+        for j in 0..8 {
+            cells.push(new Cell(words[j], j));
+        }
+        kept = kept + words.len() + cells.len();
+    }
+    let _ = println(format("freed %i", kept));
+    let cell = new Cell("weak", 1);
+    let w = weak(cell);
+    let alive = match upgrade(w) {
+        Option::Some(c) => c.n,
+        Option::None => 0,
+    };
+    let _ = println(format("alive %i of %s", alive, cell.name));
+}

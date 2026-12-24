@@ -118,6 +118,9 @@ pub fn run_archive(pipeline: &mut Pipeline, loaded: &coil_cli::LoadedArchive, bo
         constants: loaded.constants.clone(),
         structs: loaded.struct_layouts.clone(),
         class_kinds: loaded.class_word_kinds.clone(),
+        // An archive's MIR is optimized as it was built: take the runtime's
+        // small bodies in place, as an optimized package does.
+        inline_runtime: true,
     };
     run(pipeline, &all, AotInputs { pcs, linked, all_linked: true, entry }, &loaded.strings, argv)
 }
