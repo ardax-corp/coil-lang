@@ -17,10 +17,12 @@ mod image;
 mod packed;
 mod stub;
 pub use stub::install as install_call_stubs;
+pub mod coil_jit;
 pub mod runtime_surface;
 pub mod section;
 
 pub use image::load as load_image;
+pub use coil_jit::{CoilJit, jit_coil};
 
 use std::any::Any;
 use std::collections::HashMap as StdHashMap;
@@ -389,207 +391,22 @@ pub struct AotObject {
 pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &[(String, String)], all_linked: bool, package: &[u8], entry: &AotEntryPoints) -> Result<AotObject, String> {
     let mut excluded = HashMap::default();
     loop {
-        let mut plan = plan_without(bodies, &excluded, body_ids);
-        // The host may call an `extern fn` from inside any C call Coil
-        // makes: every extern call is one a callback may come back through.
-        plan.ffi_callbacks |= !entry.exports.is_empty();
-        let refused = plan.refused.clone();
         let isa = aot_isa(&entry.target_cpu, entry.target.as_deref())?;
-        // The lifetime record extends a private linked call site only.
-        // Archives and reusable images still carry no such certificate.
-        plan.active_records = entry.main && entry.exports.is_empty()
-            && common::supports_linked_lifetime(&isa.triple().to_string());
-        plan.wait_records = plan.active_records;
+        let plan = linked_plan(bodies, &excluded, body_ids, entry, &isa.triple().to_string());
+        let refused = plan.refused.clone();
         let compile_isa = isa.clone();
         let mut builder = cranelift_object::ObjectBuilder::new(isa, "coil_aot", default_libcall_names()).map_err(|e| e.to_string())?;
         // The runtime written in Coil: the link keeps only what is reached.
         // What the Rust runtime reads (its tables, the archive) goes too.
         builder.per_function_section(entry.coil_runtime).per_data_object_section(entry.coil_runtime);
         let mut module = cranelift_object::ObjectModule::new(builder);
-        // A library on the runtime written in Coil: its host has the `main`.
-        plan.embed = entry.coil_runtime && !entry.main;
-        plan.byte_hooks = entry.coil_runtime && entry.byte_hooks;
-        plan.coil_rt = entry.coil_runtime;
-        if entry.coil_runtime && !entry.exports.is_empty() {
-            // The runtime defines it as a body ([`define_runtime`]).
-            declare_export_call(&mut module)?;
-        }
-        let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*compile_isa, None, &debug_locals(entry.debug.as_ref()))? {
+        let (ids, compiled) = match define_linked(&mut module, bodies, body_ids, statics, all_linked, package, entry, &plan, &*compile_isa)? {
             Ok(done) => done,
             Err(failed) => {
                 excluded.extend(failed);
                 continue;
             }
         };
-        let e = |e: cranelift_module::ModuleError| e.to_string();
-        // The entry table: `machine::native::AotEntry` records.
-        const ENTRY_BYTES: usize = std::mem::size_of::<machine::native::AotEntry>();
-        let mut table = cranelift_module::DataDescription::new();
-        let mut bytes = Vec::new();
-        let mut relocs = Vec::new();
-        let mut compiled = Vec::new();
-        for &i in &defined {
-            let body = &bodies[i];
-            compiled.push(body.name.clone());
-            let Some(&pc) = body_ids.get(&body.name) else { continue };
-            let at = bytes.len();
-            bytes.resize(at + ENTRY_BYTES, 0);
-            bytes[at..at + 4].copy_from_slice(&pc.to_le_bytes());
-            bytes[at + 4..at + 6].copy_from_slice(&(body.mir.params.len() as u16).to_le_bytes());
-            let reads = plan.used_params.get(&i).copied().unwrap_or(body.mir.params.len()) as u16;
-            bytes[at + 6..at + 8].copy_from_slice(&reads.to_le_bytes());
-            bytes[at + 8] = if body.mir.ret_hi_ty.is_some() { 2 } else { 1 };
-            bytes[at + 9] = u8::from(plan.runtime_reach.contains(&i));
-            bytes[at + std::mem::offset_of!(machine::native::AotEntry, generator)] = u8::from(is_generator(&body.mir));
-            bytes[at + std::mem::offset_of!(machine::native::AotEntry, cleanup)] = u8::from(body.mir.cleanup.is_some());
-            let twin = twin_of(bodies, body_ids, &plan, i);
-            let off = std::mem::offset_of!(machine::native::AotEntry, twin);
-            bytes[at + off..at + off + 4].copy_from_slice(&twin.to_le_bytes());
-            relocs.push((at + std::mem::offset_of!(machine::native::AotEntry, entry), ids.entry[&i]));
-        }
-        // Runtime hooks have reserved pcs and no ordinary body.
-        for (pc, id) in machine::native::STRATEGY_PCS.into_iter().zip(&ids.strategy_ids) {
-            let Some(id) = id.get() else { continue };
-            let at = bytes.len();
-            bytes.resize(at + ENTRY_BYTES, 0);
-            bytes[at..at + 4].copy_from_slice(&pc.to_le_bytes());
-            bytes[at + 4..at + 6].copy_from_slice(&2u16.to_le_bytes());
-            bytes[at + 6..at + 8].copy_from_slice(&2u16.to_le_bytes());
-            bytes[at + 8] = 1;
-            relocs.push((at + std::mem::offset_of!(machine::native::AotEntry, entry), id));
-        }
-        let count = bytes.len() / ENTRY_BYTES;
-        if bytes.is_empty() {
-            bytes.resize(ENTRY_BYTES, 0);
-        }
-        // Tools read the package in the executable (`coil natives dump`), the
-        // runtime written in Coil does not: this word past the entries, which
-        // every program uses, keeps it where a linker drops unused sections.
-        // An ELF flag would do for lld, but GNU ld drops it anyway.
-        let keep = bytes.len();
-        if entry.coil_runtime {
-            bytes.resize(keep + 8, 0);
-        }
-        let package_id = module.declare_data("coil_aot_package", Linkage::Export, false, false).map_err(e)?;
-        table.define(bytes.into_boxed_slice());
-        table.set_align(8);
-        for (off, id) in relocs {
-            let f = module.declare_func_in_data(id, &mut table);
-            table.write_function_addr(off as u32, f);
-        }
-        if entry.coil_runtime {
-            let package = module.declare_data_in_data(package_id, &mut table);
-            table.write_data_addr(keep as u32, package, 0);
-        }
-        let table_id = module.declare_data("coil_aot_entries", Linkage::Export, false, false).map_err(e)?;
-        module.define_data(table_id, &table).map_err(e)?;
-        let mut data = cranelift_module::DataDescription::new();
-        data.define(package.to_vec().into_boxed_slice());
-        // Its archive is read in place, which rkyv's alignment asks of it.
-        data.set_align(16);
-        module.define_data(package_id, &data).map_err(e)?;
-        let mut words = |name: &str, data: Vec<u8>| -> Result<(), String> {
-            let mut d = cranelift_module::DataDescription::new();
-            d.define(data.into_boxed_slice());
-            d.set_align(8);
-            let id = module.declare_data(name, Linkage::Export, false, false).map_err(e)?;
-            module.define_data(id, &d).map_err(e)
-        };
-        words("coil_aot_entry_count", (count as u64).to_le_bytes().to_vec())?;
-        words("coil_aot_package_len", (package.len() as u64).to_le_bytes().to_vec())?;
-        let mut site_words = Vec::with_capacity(sites.len() * 20 + 20);
-        for site in &sites {
-            for w in [site.body_id, site.loc.file, site.loc.start_byte, site.loc.end_byte, site.loc.scope] {
-                site_words.extend_from_slice(&w.to_le_bytes());
-            }
-        }
-        let site_count = sites.len() as u64;
-        if site_words.is_empty() {
-            site_words.resize(20, 0);
-        }
-        words("coil_aot_sites", site_words)?;
-        words("coil_aot_site_count", site_count.to_le_bytes().to_vec())?;
-        words("coil_aot_refused_count", (refused.len() as u64).to_le_bytes().to_vec())?;
-        words("coil_aot_layout", machine::native::layout_fingerprint().to_le_bytes().to_vec())?;
-        static_symbol_table(&mut module, statics)?;
-        // The Rust runtime's table of the host natives to register.
-        if !entry.coil_runtime {
-            host_group_table(&mut module, bodies)?;
-        }
-        if entry.coil_runtime && !all_linked && uses_ffi(bodies) {
-            let bound: HashSet<&str> = statics.iter().map(|(_, sym)| sym.as_str()).collect();
-            let missing: std::collections::BTreeSet<&str> = extern_symbols(bodies, &plan).into_iter().filter(|s| !bound.contains(s)).collect();
-            return Err(format!(
-                "the Coil runtime calls only C functions linked into the executable, and the program loads others when it starts ({}): link their library with `--ffi-native` or `--link-static`",
-                missing.into_iter().collect::<Vec<_>>().join(", ")
-            ));
-        }
-        // An executable has no code generator to make the runtime's call
-        // stubs: every extern call must be one native code makes itself.
-        if let Some(why) = runtime_extern_call(bodies, ids.runtime_ffi.get()) {
-            return Err(format!("{why} goes through the runtime, which has no C call stubs in an AOT executable"));
-        }
-        if !entry.coil_runtime {
-            ffi_link_table(&mut module, bodies, all_linked)?;
-        }
-        let entry_of = |name: &str| bodies.iter().position(|b| b.name == name).and_then(|i| ids.entry.get(&i).copied());
-        let start = entry_of(START_NAME);
-        let report = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[0]).copied();
-        let init = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[1]).copied();
-        let finish = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[2]).copied();
-        let task_main = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[3]).copied();
-        let shutdown = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[4]).copied();
-        // Only a program with a type that can close a reference cycle
-        // carries the cycle collector.
-        let cyclic = may_cycle(bodies);
-        let cycles = match plan.born_traced {
-            true => ids.rt_ids.borrow().get(common::RUNTIME_BODIES[6]).copied(),
-            false => ids.rt_ids.borrow().get(common::RUNTIME_BODIES[5]).copied().filter(|_| cyclic),
-        };
-        let born = if plan.born_traced { 2 } else { i64::from(plan.born_count != 0) };
-        // Only a program that calls a thread native carries the threads.
-        let threaded = plan.rt_host_calls.borrow().keys().any(|&id| {
-            common::host_native_ids().any(|(name, n)| n == usize::from(id) && matches!(common::runtime_host_entry(name), Some(common::RUNTIME_THREAD_ENTRY | common::RUNTIME_SIGNAL_ENTRY)))
-        });
-        // C may run a callback on a thread of its own.
-        let threaded = threaded || ids.cb.is_some() || plan.embed;
-        let threads = common::RUNTIME_THREAD_BODIES.map(|body| ids.rt_ids.borrow().get(body).copied().filter(|_| threaded));
-        let texts = match (&entry.report_debug, report) {
-            (Some(debug), Some(_)) if entry.coil_runtime => Some(report_table(&mut module, &sites, debug)?),
-            _ => None,
-        };
-        let messages = match entry.coil_runtime {
-            true => Some(runtime_texts(&mut module)?),
-            false => None,
-        };
-        let blocking = match plan.rt_host_calls.borrow().contains_key(&common::REALTIME_ENTER_ID) {
-            true => Some(blocking_names(&mut module)?),
-            false => None,
-        };
-        let strings = match entry.coil_runtime {
-            true => Some((string_objects(&mut module, &entry.strings)?, entry.strings.len())),
-            false => None,
-        };
-        // The constant pool, whose snapshots `startup_restore` rebuilds.
-        let constants = match entry.coil_runtime && !entry.constants.is_empty() {
-            true => {
-                let mut d = cranelift_module::DataDescription::new();
-                d.define(entry.constants.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>().into_boxed_slice());
-                d.set_align(8);
-                let id = module.declare_data("coil_rt_constants", Linkage::Local, false, false).map_err(|e| e.to_string())?;
-                module.define_data(id, &d).map_err(|e| e.to_string())?;
-                Some((id, entry.constants.len()))
-            }
-            false => None,
-        };
-        let ffi = match entry.coil_runtime {
-            true => coil_ffi_tables(&mut module, entry, statics, bodies, &plan, &ids)?,
-            false => CoilFfi::default(),
-        };
-        if plan.embed {
-            define_embed_api(&mut module, &ids)?;
-        }
-        define_entry_points(&mut module, entry, body_ids, start, CoilMain { classes: &entry.class_kinds, ffi, statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), embed: plan.embed.then(|| ids.rt_ids.borrow().get(common::RUNTIME_EMBED_NEW).copied()).flatten(), init, task_main, shutdown, cycles, born, threads, texts, messages, blocking, strings, constants, entries: (table_id, count) })?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
         pad_text(&mut product.object);
@@ -608,6 +425,221 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         let host_calls = plan.rt_host_calls.take().into_iter().collect();
         return Ok(AotObject { bytes, compiled, refused, host_calls });
     }
+}
+
+/// The plan of a program linked with its runtime tables and entry points
+/// ([`aot`], [`coil_jit::jit_coil`]) for an ISA of `triple`, without the
+/// bodies in `excluded`.
+fn linked_plan(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_ids: &StdHashMap<String, u32>, entry: &AotEntryPoints, triple: &str) -> Plan {
+    let mut plan = plan_without(bodies, excluded, body_ids);
+    // The host may call an `extern fn` from inside any C call Coil
+    // makes: every extern call is one a callback may come back through.
+    plan.ffi_callbacks |= !entry.exports.is_empty();
+    // The lifetime record extends a private linked call site only.
+    // Archives and reusable images still carry no such certificate.
+    plan.active_records = entry.main && entry.exports.is_empty() && common::supports_linked_lifetime(triple);
+    plan.wait_records = plan.active_records;
+    // A library on the runtime written in Coil: its host has the `main`.
+    plan.embed = entry.coil_runtime && !entry.main;
+    plan.byte_hooks = entry.coil_runtime && entry.byte_hooks;
+    plan.coil_rt = entry.coil_runtime;
+    plan
+}
+
+/// Define in `module` what [`aot`] links: every body `plan` compiles, the
+/// entry table, the program's data, the runtime's tables and `entry`'s
+/// entry points. `Ok(Err(failed))`: these bodies do not lower ([`define_all`]).
+/// Else the declared ids and the names of the bodies defined.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn define_linked<M: Module>(
+    module: &mut M,
+    bodies: &[NativeBody],
+    body_ids: &StdHashMap<String, u32>,
+    statics: &[(String, String)],
+    all_linked: bool,
+    package: &[u8],
+    entry: &AotEntryPoints,
+    plan: &Plan,
+    compile_isa: &dyn cranelift_codegen::isa::TargetIsa,
+) -> Result<Result<(Ids, Vec<String>), Vec<(usize, String)>>, String> {
+    if entry.coil_runtime && !entry.exports.is_empty() {
+        // The runtime defines it as a body ([`define_runtime`]).
+        declare_export_call(module)?;
+    }
+    let (ids, defined, sites) = match define_all(module, bodies, body_ids, plan, compile_isa, None, &debug_locals(entry.debug.as_ref()))? {
+        Ok(done) => done,
+        Err(failed) => return Ok(Err(failed)),
+    };
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    // The entry table: `machine::native::AotEntry` records.
+    const ENTRY_BYTES: usize = std::mem::size_of::<machine::native::AotEntry>();
+    let mut table = cranelift_module::DataDescription::new();
+    let mut bytes = Vec::new();
+    let mut relocs = Vec::new();
+    let mut compiled = Vec::new();
+    for &i in &defined {
+        let body = &bodies[i];
+        compiled.push(body.name.clone());
+        let Some(&pc) = body_ids.get(&body.name) else { continue };
+        let at = bytes.len();
+        bytes.resize(at + ENTRY_BYTES, 0);
+        bytes[at..at + 4].copy_from_slice(&pc.to_le_bytes());
+        bytes[at + 4..at + 6].copy_from_slice(&(body.mir.params.len() as u16).to_le_bytes());
+        let reads = plan.used_params.get(&i).copied().unwrap_or(body.mir.params.len()) as u16;
+        bytes[at + 6..at + 8].copy_from_slice(&reads.to_le_bytes());
+        bytes[at + 8] = if body.mir.ret_hi_ty.is_some() { 2 } else { 1 };
+        bytes[at + 9] = u8::from(plan.runtime_reach.contains(&i));
+        bytes[at + std::mem::offset_of!(machine::native::AotEntry, generator)] = u8::from(is_generator(&body.mir));
+        bytes[at + std::mem::offset_of!(machine::native::AotEntry, cleanup)] = u8::from(body.mir.cleanup.is_some());
+        let twin = twin_of(bodies, body_ids, plan, i);
+        let off = std::mem::offset_of!(machine::native::AotEntry, twin);
+        bytes[at + off..at + off + 4].copy_from_slice(&twin.to_le_bytes());
+        relocs.push((at + std::mem::offset_of!(machine::native::AotEntry, entry), ids.entry[&i]));
+    }
+    // Runtime hooks have reserved pcs and no ordinary body.
+    for (pc, id) in machine::native::STRATEGY_PCS.into_iter().zip(&ids.strategy_ids) {
+        let Some(id) = id.get() else { continue };
+        let at = bytes.len();
+        bytes.resize(at + ENTRY_BYTES, 0);
+        bytes[at..at + 4].copy_from_slice(&pc.to_le_bytes());
+        bytes[at + 4..at + 6].copy_from_slice(&2u16.to_le_bytes());
+        bytes[at + 6..at + 8].copy_from_slice(&2u16.to_le_bytes());
+        bytes[at + 8] = 1;
+        relocs.push((at + std::mem::offset_of!(machine::native::AotEntry, entry), id));
+    }
+    let count = bytes.len() / ENTRY_BYTES;
+    if bytes.is_empty() {
+        bytes.resize(ENTRY_BYTES, 0);
+    }
+    // Tools read the package in the executable (`coil natives dump`), the
+    // runtime written in Coil does not: this word past the entries, which
+    // every program uses, keeps it where a linker drops unused sections.
+    // An ELF flag would do for lld, but GNU ld drops it anyway.
+    let keep = bytes.len();
+    if entry.coil_runtime {
+        bytes.resize(keep + 8, 0);
+    }
+    let package_id = module.declare_data("coil_aot_package", Linkage::Export, false, false).map_err(e)?;
+    table.define(bytes.into_boxed_slice());
+    table.set_align(8);
+    for (off, id) in relocs {
+        let f = module.declare_func_in_data(id, &mut table);
+        table.write_function_addr(off as u32, f);
+    }
+    if entry.coil_runtime {
+        let package = module.declare_data_in_data(package_id, &mut table);
+        table.write_data_addr(keep as u32, package, 0);
+    }
+    let table_id = module.declare_data("coil_aot_entries", Linkage::Export, false, false).map_err(e)?;
+    module.define_data(table_id, &table).map_err(e)?;
+    let mut data = cranelift_module::DataDescription::new();
+    data.define(package.to_vec().into_boxed_slice());
+    // Its archive is read in place, which rkyv's alignment asks of it.
+    data.set_align(16);
+    module.define_data(package_id, &data).map_err(e)?;
+    let mut words = |name: &str, data: Vec<u8>| -> Result<(), String> {
+        let mut d = cranelift_module::DataDescription::new();
+        d.define(data.into_boxed_slice());
+        d.set_align(8);
+        let id = module.declare_data(name, Linkage::Export, false, false).map_err(e)?;
+        module.define_data(id, &d).map_err(e)
+    };
+    words("coil_aot_entry_count", (count as u64).to_le_bytes().to_vec())?;
+    words("coil_aot_package_len", (package.len() as u64).to_le_bytes().to_vec())?;
+    let mut site_words = Vec::with_capacity(sites.len() * 20 + 20);
+    for site in &sites {
+        for w in [site.body_id, site.loc.file, site.loc.start_byte, site.loc.end_byte, site.loc.scope] {
+            site_words.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    let site_count = sites.len() as u64;
+    if site_words.is_empty() {
+        site_words.resize(20, 0);
+    }
+    words("coil_aot_sites", site_words)?;
+    words("coil_aot_site_count", site_count.to_le_bytes().to_vec())?;
+    words("coil_aot_refused_count", (plan.refused.len() as u64).to_le_bytes().to_vec())?;
+    words("coil_aot_layout", machine::native::layout_fingerprint().to_le_bytes().to_vec())?;
+    static_symbol_table(module, statics)?;
+    // The Rust runtime's table of the host natives to register.
+    if !entry.coil_runtime {
+        host_group_table(module, bodies)?;
+    }
+    if entry.coil_runtime && !all_linked && uses_ffi(bodies) {
+        let bound: HashSet<&str> = statics.iter().map(|(_, sym)| sym.as_str()).collect();
+        let missing: std::collections::BTreeSet<&str> = extern_symbols(bodies, plan).into_iter().filter(|s| !bound.contains(s)).collect();
+        return Err(format!(
+            "the Coil runtime calls only C functions linked into the executable, and the program loads others when it starts ({}): link their library with `--ffi-native` or `--link-static`",
+            missing.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    // An executable has no code generator to make the runtime's call
+    // stubs: every extern call must be one native code makes itself.
+    if let Some(why) = runtime_extern_call(bodies, ids.runtime_ffi.get()) {
+        return Err(format!("{why} goes through the runtime, which has no C call stubs in an AOT executable"));
+    }
+    if !entry.coil_runtime {
+        ffi_link_table(module, bodies, all_linked)?;
+    }
+    let entry_of = |name: &str| bodies.iter().position(|b| b.name == name).and_then(|i| ids.entry.get(&i).copied());
+    let start = entry_of(START_NAME);
+    let report = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[0]).copied();
+    let init = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[1]).copied();
+    let finish = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[2]).copied();
+    let task_main = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[3]).copied();
+    let shutdown = ids.rt_ids.borrow().get(common::RUNTIME_BODIES[4]).copied();
+    // Only a program with a type that can close a reference cycle
+    // carries the cycle collector.
+    let cyclic = may_cycle(bodies);
+    let cycles = match plan.born_traced {
+        true => ids.rt_ids.borrow().get(common::RUNTIME_BODIES[6]).copied(),
+        false => ids.rt_ids.borrow().get(common::RUNTIME_BODIES[5]).copied().filter(|_| cyclic),
+    };
+    let born = if plan.born_traced { 2 } else { i64::from(plan.born_count != 0) };
+    // Only a program that calls a thread native carries the threads.
+    let threaded = plan.rt_host_calls.borrow().keys().any(|&id| {
+        common::host_native_ids().any(|(name, n)| n == usize::from(id) && matches!(common::runtime_host_entry(name), Some(common::RUNTIME_THREAD_ENTRY | common::RUNTIME_SIGNAL_ENTRY)))
+    });
+    // C may run a callback on a thread of its own.
+    let threaded = threaded || ids.cb.is_some() || plan.embed;
+    let threads = common::RUNTIME_THREAD_BODIES.map(|body| ids.rt_ids.borrow().get(body).copied().filter(|_| threaded));
+    let texts = match (&entry.report_debug, report) {
+        (Some(debug), Some(_)) if entry.coil_runtime => Some(report_table(module, &sites, debug)?),
+        _ => None,
+    };
+    let messages = match entry.coil_runtime {
+        true => Some(runtime_texts(module)?),
+        false => None,
+    };
+    let blocking = match plan.rt_host_calls.borrow().contains_key(&common::REALTIME_ENTER_ID) {
+        true => Some(blocking_names(module)?),
+        false => None,
+    };
+    let strings = match entry.coil_runtime {
+        true => Some((string_objects(module, &entry.strings)?, entry.strings.len())),
+        false => None,
+    };
+    // The constant pool, whose snapshots `startup_restore` rebuilds.
+    let constants = match entry.coil_runtime && !entry.constants.is_empty() {
+        true => {
+            let mut d = cranelift_module::DataDescription::new();
+            d.define(entry.constants.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>().into_boxed_slice());
+            d.set_align(8);
+            let id = module.declare_data("coil_rt_constants", Linkage::Local, false, false).map_err(|e| e.to_string())?;
+            module.define_data(id, &d).map_err(|e| e.to_string())?;
+            Some((id, entry.constants.len()))
+        }
+        false => None,
+    };
+    let ffi = match entry.coil_runtime {
+        true => coil_ffi_tables(module, entry, statics, bodies, plan, &ids)?,
+        false => CoilFfi::default(),
+    };
+    if plan.embed {
+        define_embed_api(module, &ids)?;
+    }
+    define_entry_points(module, entry, body_ids, start, CoilMain { classes: &entry.class_kinds, ffi, statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), embed: plan.embed.then(|| ids.rt_ids.borrow().get(common::RUNTIME_EMBED_NEW).copied()).flatten(), init, task_main, shutdown, cycles, born, threads, texts, messages, blocking, strings, constants, entries: (table_id, count) })?;
+    Ok(Ok((ids, compiled)))
 }
 
 /// The cache line: what functions start on, and what a program's code
@@ -1616,7 +1648,7 @@ pub fn start_body(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, sta
 /// may call (`machine::core_host_groups`), its `push` the group's
 /// `coil_host_group_K` symbol, and `coil_aot_host_group_count`. The link
 /// keeps those groups' natives only.
-fn host_group_table(module: &mut cranelift_object::ObjectModule, bodies: &[NativeBody]) -> Result<(), String> {
+fn host_group_table<M: Module>(module: &mut M, bodies: &[NativeBody]) -> Result<(), String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let groups = used_host_groups(bodies);
     const RECORD: usize = std::mem::size_of::<machine::AotHostGroup>();
@@ -1652,7 +1684,7 @@ fn host_group_table(module: &mut cranelift_object::ObjectModule, bodies: &[Nativ
 /// the reference drops `dload` and its gate from the executable. `linked`:
 /// every library the program loads is linked into the executable, so it
 /// takes `coil_ffi_link_linked`, which has neither.
-fn ffi_link_table(module: &mut cranelift_object::ObjectModule, bodies: &[NativeBody], linked: bool) -> Result<(), String> {
+fn ffi_link_table<M: Module>(module: &mut M, bodies: &[NativeBody], linked: bool) -> Result<(), String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let mut d = cranelift_module::DataDescription::new();
     d.define(vec![0u8; 8].into_boxed_slice());
@@ -1708,7 +1740,7 @@ pub fn used_host_groups(bodies: &[NativeBody]) -> Vec<usize> {
 /// `coil_static_syms`: a `machine::StaticSymbol` record (library
 /// stem, symbol, address) per statically linked `extern` function, and
 /// `coil_static_sym_count`.
-fn static_symbol_table(module: &mut cranelift_object::ObjectModule, statics: &[(String, String)]) -> Result<(), String> {
+fn static_symbol_table<M: Module>(module: &mut M, statics: &[(String, String)]) -> Result<(), String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     // The runtime written in Coil's calls through a pointer name no C
     // function.
@@ -1718,7 +1750,7 @@ fn static_symbol_table(module: &mut cranelift_object::ObjectModule, statics: &[(
     table.define(vec![0u8; RECORD * statics.len().max(1)].into_boxed_slice());
     table.set_align(8);
     let mut strings = HashMap::default();
-    let mut string = |module: &mut cranelift_object::ObjectModule, text: &str| -> Result<cranelift_module::DataId, String> {
+    let mut string = |module: &mut M, text: &str| -> Result<cranelift_module::DataId, String> {
         if let Some(&id) = strings.get(text) {
             return Ok(id);
         }
