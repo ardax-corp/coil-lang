@@ -27,6 +27,8 @@ coil-native = { path = "../coil-native" }
 coil-mir-interp = { path = "../coil-mir-interp" }
 coil-wasm = { path = "../coil-wasm" }
 clap = { version = "4.5", features = ["derive"] }
+# The archive `--runtime coil` runs each case from.
+rkyv = "0.8.12"
 
 # The report of a crash of the harness itself (`src/crash.rs`).
 [target.'cfg(unix)'.dependencies]
