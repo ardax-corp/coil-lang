@@ -242,11 +242,14 @@ pub fn run_package_in_memory(data: &[u8], exe: PathBuf, prepare: impl FnOnce(&[u
 /// Start the package in `data` for its host to call (the wasm runner of a
 /// program with `extern fn`s, #3516): its startup and `main` run, and its
 /// runtime stays for the calls. `Ok(None)`: `data` is not a package.
-pub fn start_package_in_memory(data: &[u8], exe: PathBuf, prepare: impl FnOnce(&[u8], common::MemoryStrategy) -> Result<(), String>) -> Result<Option<Box<machine::Embedded>>, String> {
+/// With `frames`, `main` runs as a task whose frames the host drives
+/// ([`machine::Embedded::start_frames`], #3516).
+pub fn start_package_in_memory(data: &[u8], exe: PathBuf, frames: bool, prepare: impl FnOnce(&[u8], common::MemoryStrategy) -> Result<(), String>) -> Result<Option<Box<machine::Embedded>>, String> {
     let Some((program, start)) = package_start(data, &exe, machine::standard_host_natives(), Some(&FFI_LINK), prepare)? else {
         return Ok(None);
     };
-    machine::Embedded::start(program, start).map(Some).ok_or_else(|| "coil: this archive's code does not cover the program".to_string())
+    let started = if frames { machine::Embedded::start_frames(program, start) } else { machine::Embedded::start(program, start) };
+    started.map(Some).ok_or_else(|| "coil: this archive's code does not cover the program".to_string())
 }
 
 /// Run the package that ends `data`; `exe` is the running executable.

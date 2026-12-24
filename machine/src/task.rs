@@ -31,6 +31,20 @@ pub(crate) const STATUS_PANICKED: i64 = 1;
 pub(crate) const STATUS_CANCELLED: i64 = 2;
 /// Every task waits on another task: nothing can run again.
 pub(crate) const STATUS_DEADLOCK: i64 = 3;
+/// The root's wake when only frame waits are left (#3516): the frame ends
+/// and the driver returns to the page. The `task` module never sees it.
+pub(crate) const STATUS_FRAME: i64 = 4;
+
+/// `main` running as a task whose frames a web page drives (#3516): the
+/// root is the driver, waiting on `scope`; `task::next_frame` waits on
+/// `cond`, which each frame notifies.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameRun {
+    pub(crate) cond: CondId,
+    pub(crate) scope: ScopeId,
+    /// The task `main` runs as.
+    pub(crate) main: TaskId,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TaskState {
@@ -1304,6 +1318,12 @@ impl crate::runtime::Runtime {
     /// No task is ready: block until IO readiness, a timer or another OS
     /// thread wakes one. `false` when nothing could ever wake a task.
     pub(crate) fn task_wait_events(&mut self) -> bool {
+        self.task_wait_events_for(None)
+    }
+
+    /// [`Self::task_wait_events`], waiting at most `cap` (`Some(ZERO)`: look
+    /// without blocking, as a frame does before it ends).
+    pub(crate) fn task_wait_events_for(&mut self, cap: Option<std::time::Duration>) -> bool {
         // How often IO polling looks for wakes from other threads.
         const THREAD_SLICE: std::time::Duration = std::time::Duration::from_millis(2);
         // A `signal` stop: cancel every task once, so each unwinds from
@@ -1347,6 +1367,9 @@ impl crate::runtime::Runtime {
             return false;
         }
         let mut timeout = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
+        if let Some(cap) = cap {
+            timeout = Some(timeout.map_or(cap, |t| t.min(cap)));
+        }
         if crate::thread::stop_armed() {
             // Look for a `signal` stop now and then (see above).
             const STOP_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
@@ -1385,6 +1408,23 @@ impl crate::runtime::Runtime {
         let expired = s.expired_timers(std::time::Instant::now());
         s.settle_turn(events, &threads, &expired);
         true
+    }
+
+    /// Whether a frame's tasks wait only for the next frame now (#3516):
+    /// some task waits on the frame condition.
+    pub(crate) fn frame_waits(&self) -> bool {
+        self.frames.is_some_and(|f| self.sched.as_ref().and_then(|s| s.cond_waits.get(&f.cond)).is_some_and(|w| !w.is_empty()))
+    }
+
+    /// End this frame: wake the root, which is the driver, with
+    /// [`crate::task::STATUS_FRAME`].
+    pub(crate) fn task_frame_end(&mut self) {
+        use crate::task::{ROOT, STATUS_FRAME, TaskState, Wake};
+        let s = self.sched.as_mut().expect("scheduler");
+        if let Some(rec) = s.tasks.get_mut(&ROOT) {
+            rec.state = TaskState::Blocked;
+        }
+        s.make_ready(ROOT, Wake::Status(STATUS_FRAME));
     }
 
     /// Every task waits on another: wake the root with a deadlock status
