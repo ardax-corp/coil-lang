@@ -85,7 +85,8 @@ def mutant(seed, size=1.0):
     for i, l in enumerate(lines):
         if l.startswith("fn ") or l.startswith("    pub fn "):
             depth = 1
-        if depth and l.rstrip().endswith(";") and l.startswith("    ") and l.strip() != "":
+        # Not a trait's method declaration (`fn weight(S x) -> int;`).
+        if depth and l.rstrip().endswith(";") and l.startswith("    ") and not l.lstrip().startswith("fn "):
             spots.append(i)
     if not spots:
         spots = [next(i for i, l in enumerate(lines) if l.startswith("fn main"))]
