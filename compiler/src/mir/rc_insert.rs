@@ -923,7 +923,8 @@ fn cancel_pairs(func: &mut MirFunc, homes: &HashMap<ValueId, u16>) -> usize {
             | MirInst::LaneIndex { dest, .. }
             | MirInst::MatchPayload { dest, .. }
             | MirInst::LoadStatic { dest, .. }
-            | MirInst::Cow { dest, unique: false, field: None, .. }
+            // Not a share's word: a share of a pinned object is a new copy
+            // only the frame owns (#3618).
             // The field's word after the copy, which the holder owns.
             | MirInst::Cow { dest, field: Some(_), .. }
             | MirInst::CowIndex { dest, .. } => Some(*dest),
