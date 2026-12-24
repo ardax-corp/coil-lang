@@ -2039,26 +2039,24 @@ impl Compiler {
     pub(super) fn attach_hir_mir(&mut self) {
         if let Some(mut func) = self.hir_mir.take() {
             // A call whose result the region it runs in may make goes to
-            // its callee's region clone, where there is one. A tail call
-            // stays one: the clone is a planned tail target where its
-            // function was (#3597).
+            // its callee's region clone, where there is one.
             let calls = std::mem::take(&mut func.region_calls);
             if !calls.is_empty() {
-                let mut tails = Vec::new();
                 for b in &mut func.blocks {
                     for inst in &mut b.insts {
                         if let crate::mir::MirInst::Call { dest, target, .. } = inst
                             && calls.contains(dest)
                             && let Some(&clone) = self.region_clone_labels.get(target)
                         {
+                            // A tail call stays one: the clone takes the
+                            // callee's arguments and returns as it does.
                             if func.tail_targets.contains(target) {
-                                tails.push(clone);
+                                func.tail_targets.insert(clone);
                             }
                             *target = clone;
                         }
                     }
                 }
-                func.tail_targets.extend(tails);
             }
             func.shrink_to_fit();
             self.bodies.set_last_mir(func);

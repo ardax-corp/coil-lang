@@ -270,7 +270,7 @@ comptime if target::os() == "android" {
     }
 }
 
-comptime if target::os() == "macos" {
+comptime if target::os() == "macos" || target::os() == "ios" {
     // Arguments past the named ones of a C function go on the stack on
     // Apple's AArch64: past the eight that go in registers.
     comptime if target::arch() == "aarch64" {
@@ -26201,7 +26201,7 @@ fn em_call(int ctx, int op) -> int {
     return load64(wrapping_add(rec, 16));
 }
 
-comptime if target::os() == "macos" {
+comptime if target::os() == "macos" || target::os() == "ios" {
     extern "c" {
         fn _NSGetArgc() -> int;
         fn _NSGetArgv() -> int;

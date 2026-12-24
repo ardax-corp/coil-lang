@@ -182,6 +182,39 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
           script: sh scripts/android/emulator_check.sh run
 
+  # iOS in the simulator, on the macOS runner with Xcode: the arm64 Mac
+  # toolkit packages a library for the device and one for the simulator
+  # (no kit: Xcode links them), packs them as an .xcframework, and a host
+  # linked with the simulator's library runs there
+  # (scripts/ios/simulator_check.sh).
+  ios:
+    name: cross (run on aarch64-apple-ios-sim, simulator)
+    needs: linux
+    if: needs.linux.outputs.ran == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/checkout@v4
+        with:
+          repository: ardax-corp/coil-stdlib
+          path: .deps/coil-stdlib
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binaries-*
+          path: dist
+          merge-multiple: true
+      - name: Package for iOS and run in the simulator
+        run: |
+          if [[ ! -f dist/coil-aarch64-apple-darwin.tar.gz ]]; then
+            echo "::warning::no aarch64-apple-darwin toolkit in this run: nothing to check"
+            exit 0
+          fi
+          tar -xzf dist/coil-aarch64-apple-darwin.tar.gz
+          sh scripts/ios/simulator_check.sh "$PWD/coil-aarch64-apple-darwin/coil" .deps/coil-stdlib/src run-ios
+
   run:
     name: cross (run on ${{ matrix.triple }})
     needs: linux

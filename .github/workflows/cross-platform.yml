@@ -15,6 +15,7 @@ on:
       - scripts/build_lld.sh
       - scripts/build_runtime.sh
       - scripts/android/**
+      - scripts/ios/**
       - src/target.rs
       - src/package_app.rs
       - .github/workflows/release-binaries.yml
