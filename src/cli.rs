@@ -621,6 +621,20 @@ fn require_hy_entry(filename: &str) -> Result<(), String> {
     }
 }
 
+/// `COIL_JIT_RUNTIME=rust`: the tests of the Rust runtime and its JIT run on
+/// it with no `--runtime rust` and no warning that it is deprecated.
+pub(crate) fn rust_runtime_by_env() -> bool {
+    std::env::var_os("COIL_JIT_RUNTIME").is_some_and(|v| v == "rust")
+}
+
+/// `--runtime rust` was given: the Rust runtime is deprecated (no warning
+/// under [`rust_runtime_by_env`]).
+pub(crate) fn warn_rust_runtime() {
+    if !rust_runtime_by_env() {
+        eprintln!("warning: `--runtime rust` is deprecated and will be removed; the runtime written in Coil is the default (docs/internals/coil-runtime-aot.md)");
+    }
+}
+
 impl RawCli {
     fn parent_run_flags_set(&self) -> bool {
         self.log.is_set()
@@ -852,7 +866,7 @@ impl RawCli {
                     }
                 });
                 if runtime == Some(crate::package_app::RuntimeKind::Rust) {
-                    eprintln!("warning: `--runtime rust` is deprecated and will be removed; the runtime written in Coil is the default (docs/internals/coil-runtime-aot.md)");
+                    warn_rust_runtime();
                 }
                 let mut cli = CliArgs {
                     debug_level: debug.level(),
