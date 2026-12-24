@@ -2880,6 +2880,15 @@ impl Cx<'_> {
         let body = &self.module.bodies[w.index];
         match &body.expr(id).kind {
             HirKind::Local(l) => self.facts[w.index].owned.contains(l) && self.made_here(w, *l),
+            // A new object, array or `Vec` of inert values passed on as it
+            // is made (`f(Vec::new())`, `f([1])`, `f(new C(1))`), as a local
+            // bound to one is ([`BodyFacts::new`]): nothing else reaches it
+            // (#3640).
+            HirKind::Make {
+                kind: MakeKind::Array | MakeKind::Tuple | MakeKind::Class(_) | MakeKind::Record(_),
+                ..
+            } => inert(body, id),
+            HirKind::Call { callee: Callee::Named { name, .. }, .. } if is_vec_ctor(name) => inert(body, id),
             // A new object passed on as it is made (`s.lines().to_vec()`):
             // nothing else reaches it (#3110).
             HirKind::Call { args, .. } => args.iter().all(|a| inert(body, *a)) && self.fresh_call(w, id),
@@ -3565,13 +3574,18 @@ impl Cx<'_> {
         if bits == 0 || callee.mutates == 0 || !positional {
             return (callee, 0);
         }
+        // A value made as it is passed is the callee's alone only while the
+        // call's other arguments give it nothing shared to reach, as for an
+        // owned local ([`owned_locals`]).
+        let body = &self.module.bodies[w.index];
+        let others_inert = || args.iter().all(|&a| inert(body, a) || self.is_owned(w, a));
         let mut all_owned = true;
         for j in 0..64 {
             if callee.mutates & (1 << j) == 0 {
                 continue;
             }
             match args.get(j) {
-                Some(&a) if self.is_owned(w, a) => {}
+                Some(&a) if self.is_owned(w, a) && (matches!(body.expr(a).kind, HirKind::Local(_)) || others_inert()) => {}
                 Some(&a) if self.param_path(w, a) => all_owned = false,
                 _ => return (callee, 0),
             }
