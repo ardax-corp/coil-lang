@@ -57,6 +57,21 @@ fn hello_runs() {
     assert_eq!(stdout(&out), "hello, world\n");
 }
 
+/// A panic in a `drop` that a release runs ends the program at once, as on
+/// the Rust runtime: it is reported, the status is 1, and neither the code
+/// after it nor a `defer` runs.
+#[test]
+fn a_panic_in_a_drop_ends_the_program() {
+    let text = "use io::sync::println;\n\nclass Res {\n    pub n: int,\n}\n\nimpl Res {\n    fn drop() {\n\
+                \x20       if self.n == 2 {\n            panic \"drop failed\";\n        }\n        let _ = println(\"dropped \" + self.n.show());\n    }\n}\n\n\
+                fn make(int n) {\n    let _ = new Res(n);\n}\n\n\
+                fn main() {\n    defer {\n        let _ = println(\"main defer\");\n    }\n    make(1);\n    make(2);\n    make(3);\n    let _ = println(\"after\");\n}\n";
+    let out = run("drop_panic", text, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "dropped 1\n");
+    assert!(stderr(&out).contains("panic: drop failed"), "{}", stderr(&out));
+}
+
 /// A panic is reported as the packaged executable reports it, with the
 /// frames, and the status is 1.
 #[test]
