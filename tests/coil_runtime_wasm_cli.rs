@@ -179,6 +179,26 @@ fn arguments_environment_and_status() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Rings no count frees are collected as the heap grows, as they are
+/// natively: the module carries the cycle collector.
+#[test]
+fn cycles_are_collected() {
+    let Some(node) = node() else { return };
+    let dir = scratch("cycles");
+    let file = dir.join("app.coil");
+    std::fs::write(
+        &file,
+        "use gc::heap_bytes;\nuse io::sync::print;\n\nshared class Ring {\n    pub payload: Vec<int>,\n    pub next: Option<Ring>,\n}\n\nfn ring(int i) {\n    let a = new Ring(Vec::from([i, i + 1, i + 2]), Option::None);\n    let b = new Ring(Vec::from([i]), Option::Some(a));\n    a.next = Option::Some(b);\n}\n\nfn main() {\n    let before = heap_bytes();\n    let i = 0;\n    while i < 200000 {\n        ring(i);\n        i += 1;\n    }\n    let _ = print(if heap_bytes() - before < 16000000 { \"bounded\\n\" } else { \"grew\\n\" });\n}\n",
+    )
+    .unwrap();
+    let module = dir.join("app.wasm");
+    let made = package(&file, &module);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let got = run_module(&node, &module, &dir);
+    assert_eq!(text(&got.stdout), "bounded\n", "{}", text(&got.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the module cannot run stops the package, with the list: nothing
 /// falls back to an interpreter it does not have.
 #[test]

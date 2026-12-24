@@ -71,6 +71,9 @@ pub struct Input<'a> {
     pub options: common::MemoryOptions,
     pub debug: &'a common::ProgramDebug,
     pub custom_strategy: bool,
+    /// Whether a type of the program can close a cycle
+    /// (`coil_native::may_cycle`): the module then carries the collector.
+    pub cycles: bool,
     pub layout: RtLayout,
 }
 
@@ -315,12 +318,16 @@ pub fn build(input: &Input) -> Result<Output, String> {
     if let Some(i) = runtime.get("coil_rt::init").copied() {
         roots.push(i);
     }
+    // The cycle collector, in a program whose types can close a cycle: the
+    // runtime calls it through the table (`RT_CYCLES`).
+    let cycles = input.cycles.then(|| runtime.get(common::RUNTIME_BODIES[5]).copied()).flatten();
+    roots.extend(cycles);
 
     // The bodies reached, through calls, the C functions the wasi block
     // stands in for, and the bodies whose address is taken.
     let mut reached: Vec<usize> = Vec::new();
     let mut seen: HashSet<usize> = HashSet::new();
-    let mut code_bodies: BTreeSet<usize> = BTreeSet::new();
+    let mut code_bodies: BTreeSet<usize> = cycles.into_iter().collect();
     let mut stack: Vec<(usize, usize)> = roots.iter().map(|&r| (r, usize::MAX)).collect();
     let mut from: HashMap<usize, usize> = HashMap::new();
     while let Some((i, parent)) = stack.pop() {
@@ -518,6 +525,9 @@ pub fn build(input: &Input) -> Result<Output, String> {
         ("alloc_bumps", u64::from(bumps)),
     ] {
         d.word(ctx + field(name), v);
+    }
+    if let Some(c) = cycles {
+        d.word(rt + lay.cycles_at as u32, u64::from(code_index[&c]));
     }
     d.word(rt + 88, u64::from(entries));
     d.word(rt + 96, n_entries as u64);

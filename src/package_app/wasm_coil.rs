@@ -46,6 +46,7 @@ pub(super) fn module(pipeline: &mut Pipeline, bodies: &[NativeBody], program: &A
         options: pipeline.memory_options(),
         debug: &debug,
         custom_strategy: pipeline.registered_strategy().is_some(),
+        cycles: coil_native::may_cycle(&all),
         layout,
     };
     let out = coil_wasm::coil_rt::build(&input)?;

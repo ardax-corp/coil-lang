@@ -3503,7 +3503,7 @@ fn pin_reach(bodies: &[NativeBody], by_label: &HashMap<Label, usize>) -> HashSet
 }
 
 /// Whether the program has a type that can close a reference cycle.
-fn may_cycle(bodies: &[NativeBody]) -> bool {
+pub fn may_cycle(bodies: &[NativeBody]) -> bool {
     let register = common::host_native_id("gc_register_finalizer").map(|id| id as u16);
     bodies.iter().any(|b| b.mir.blocks.iter().flat_map(|block| &block.insts).any(|inst| {
         matches!(inst, MirInst::HostInvoke { native_id, args, .. } if Some(native_id) == register.as_ref()
