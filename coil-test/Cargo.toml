@@ -25,8 +25,10 @@ coil-args = { path = "../coil-args" }
 comptime = { path = "../comptime" }
 coil-native = { path = "../coil-native" }
 coil-mir-interp = { path = "../coil-mir-interp" }
-coil-wasm = { path = "../coil-wasm" }
 clap = { version = "4.5", features = ["derive"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+coil-wasm = { path = "../coil-wasm" }
 
 # The report of a crash of the harness itself (`src/crash.rs`).
 [target.'cfg(unix)'.dependencies]
