@@ -229,11 +229,72 @@ that has `extern fn`s, is refused (its source runs).
 On Windows the runtime takes its arguments from the process's command line,
 `coil`'s here, so the JIT refuses `--runtime coil` there for now.
 
-The runtime's functions compile on the backend's threads, as the program's do.
+Only the runtime functions the module reaches are compiled: the runtime's
+bodies are lowered first and held (`Plan::defer_rt`), the rest of the module
+is defined through a recording module (`coil_jit::Recording`), and a walk from
+the functions its code and data name, and the ones a symbol exports, through
+what each reached body names in turn picks the ones to compile. They compile
+on the backend's threads, each taking the runtime's small bodies in place
+there (`Job::inline`). A hello world reaches about 650 of the runtime's 750
+functions (the dispatcher of host calls, the panic report and the scheduler
+are always reached), so the start-up gain is small; the code cache is what
+makes a second run fast.
+
+The module goes to the code cache (`~/.cache/coil/code`, `src/code_cache.rs`)
+as an image of the whole module (`coil_jit::encode`, `load_coil`): every
+function and data declaration in id order, each function's code and
+relocations, and each data object with its relocations. The key is the
+program's archive with the compiler build, the host's CPU and the `COIL_*`
+variables (`code_cache::coil_key`); the runtime's source and its constants
+are part of the build and the archive. `coil FILE --runtime coil` takes the
+archive from the build cache, so a second run of an unchanged program
+compiles nothing: it maps the image and looks the C functions up again. An
+image is kept only for a module that runs (nothing unbound or refused).
+
 The module's state is its data, so a module runs once. `CoilJit::symbol` also
-finds a library's embedding API (`coil_runtime_new`, `coil_runtime_free`),
-which a run that returns, such as one test of many, would call in place of
-`main`.
+finds a library's embedding API (`coil_runtime_new`, `coil_runtime_free`).
+
+| hello world (4 busy cores) | Rust runtime | Coil runtime |
+|---|---|---|
+| warm (build and code cache) | 0.007 s | 0.009 s |
+| cold (`--no-build-cache`) | 0.5 s | 0.9 s |
+
+The cold run is the front end (about 0.35 s), the runtime's MIR from its cache
+(0.05 s), lowering the runtime (0.1 s) and compiling the 650 functions it
+reaches. A cache of the runtime's compiled functions across programs (keyed by
+each function's IR with the names it uses in place of ids) would take most of
+the last two away.
+
+## coil test
+
+`coil test --runtime coil` (`coil-test/src/coil_runtime.rs`) runs each case
+as a program of its own on this JIT. The file compiles as for the Rust
+runtime, with a body per case (`__coil_case_<n>`,
+`Pipeline::set_test_wrappers`) that calls the case and prints how it ended
+last on stdout: a marker for a return, or a marker and the `Err` text. The
+archive gets a start per case (`coil_native::case_starts`), and the
+module's `main` calls the start in the word `coil_test_start`, which
+`coil run ARCHIVE --runtime coil --test-case K` sets from the table
+`coil_test_starts` before `main` runs. Each case is a process of its own, so
+its statics, heap and output are its own; the first one compiles the module
+and the rest take it from the code cache. The harness strips the marker,
+so the report, the `Err` text, the output, panics and the status are those of
+`coil test` on the Rust runtime.
+
+A file with no case and no `main` fails (there is nothing for the C `main`
+to start), and doc examples are not run (they stay on the Rust runtime's
+harness). Coverage, step budgets and spill counts are the Rust harness's and
+are not collected. `output` of a case is its stdout, then its stderr, not
+interleaved.
+
+Under the rc-check cells (`coil-test` built with `rc-check`) the runtime is
+compiled with `COUNT_CHECK` (`COIL_RT_COUNT_CHECK=1`): at the program's end
+every object still in a chunk must have a count of 1 or more or be immortal,
+or the program reports how many do not and exits 1. That is what this
+runtime can know without the Rust heap's bookkeeping: the Rust check of every
+count at each safepoint (`Heap::rc_check`, which counts the references it
+finds by a trace) and the live-object count of the leak cells have no
+counterpart, and a cycle nothing collected still has its counts.
 
 ## Runtime bodies in place
 
@@ -311,9 +372,15 @@ memory natives (`st_service`).
   tested.
 - The JIT keeps the Rust runtime unless `--runtime coil` asks
   ([On the JIT](#on-the-jit)): there it calls no C library but the
-  process's, compiles the whole runtime at each start (about 0.6 s on top of
-  the program) and runs one program per process. The MIR interpreter,
-  `coil test`, `--no-aot` and wasm keep the Rust runtime.
+  process's, compiles the runtime functions the program reaches at a cold
+  start (about 0.4 s on top of the program; a cached module starts at once)
+  and runs one program per process. `coil-embed` (`--no-aot`) and `coil-load`
+  stay on the Rust runtime: building this module needs the runtime's MIR and
+  the module-building code of `coil` (`src/package_app`) in their crates, and
+  their C API (`coil_cli::embed_api!`) dispatches on `machine::Embedded`, where
+  each module here has its own `coil_runtime_*` functions. The MIR
+  interpreter keeps the Rust runtime; `coil test` takes this one with
+  `--runtime coil` ([coil test](#coil-test)).
 - Object layouts are shared: a layout change is a separate, archive-versioned
   change to both runtimes.
 
@@ -323,7 +390,8 @@ memory natives (`st_service`).
   on every system. `tests/signal_handlers_cli.rs`, `tests/hir_ffi_cli.rs` and
   the embedding tests of `tests/package_cli.rs` run their programs on both
   runtimes. `tests/coil_runtime_jit_cli.rs` runs programs on the JIT on the
-  Coil runtime (Linux and macOS).
+  Coil runtime (Linux and macOS), a second run from the code cache and
+  `coil test --runtime coil`.
 - `scripts/coil_runtime_parity.py`: packages programs on both and compares
   stdout, stderr, the exit status and the files left.
   `tests/coil_runtime/programs/` is its own corpus: small programs, with the
