@@ -4748,51 +4748,90 @@ fn weaks_clear(int rt, int o) {
 #[no_alloc]
 fn free_slot(int ctx, int o) {
     let rt = state(ctx);
+    // What calls out is off the common way, which then saves no register.
+    if load64(wrapping_add(rt, RT_REALTIME)) != 0 {
+        free_slot_noted(ctx, o);
+        return;
+    }
+    if load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & FLAG_WEAK_TARGET != 0 {
+        free_slot_noted(ctx, o);
+        return;
+    }
+    slot_give(ctx, rt, o);
+}
+
+// `free_slot` of a `#[realtime]` count or a `gc::Weak` target.
+#[no_alloc]
+fn free_slot_noted(int ctx, int o) {
+    let rt = state(ctx);
     if load64(wrapping_add(rt, RT_REALTIME)) != 0 {
         store64(wrapping_add(rt, RT_FREES), wrapping_add(load64(wrapping_add(rt, RT_FREES)), 1));
     }
     if load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & FLAG_WEAK_TARGET != 0 {
         weaks_clear(rt, o);
     }
+    slot_give(ctx, rt, o);
+}
+
+// The slot of `o` joins its class's freed slots. Inlined, so no `return`
+// in it.
+#[inline(always)]
+#[no_alloc]
+fn slot_give(int ctx, int rt, int o) {
     let entry = chunk_entry(rt, o);
     if entry & CHUNK_MIXED == 0 && load64(wrapping_add(rt, RT_HOME)) != 0 {
         store64(chunk_cell(rt, o), entry | CHUNK_MIXED);
     }
     let class = (entry >> 16) & 255;
     let cursors = load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_BUMPS));
+    // A slot of a job's heap after its job: it goes with its chunk.
+    let kept = false;
     if JOB_HEAPS {
         // The slot goes back to the heap it is of.
         let h = load64(wrapping_add(rt, RT_JOB_HEAP));
         if entry & CHUNK_JOB == 0 && h != 0 {
             cursors = load64(wrapping_add(h, JH_THREADS));
         } else if entry & CHUNK_JOB != 0 && job_heap(rt) == 0 {
-            store64(o, 0);
-            return;
+            kept = true;
         }
     }
     let cursor = wrapping_add(cursors, wrapping_mul(class, LAYOUT_BUMP_BYTES));
     store64(o, 0);
-    if HOOK_GIVE {
+    if !kept && HOOK_GIVE {
         let _ = coil_strategy_free_young(0, wrapping_add(cursor, LAYOUT_BUMP_FREE), o);
-        return;
+    } else if !kept {
+        store64(
+            wrapping_add(o, LAYOUT_BUMP_FREE_LINK),
+            load64(wrapping_add(cursor, LAYOUT_BUMP_FREE)),
+        );
+        store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), o);
     }
-    store64(wrapping_add(o, LAYOUT_BUMP_FREE_LINK), load64(wrapping_add(cursor, LAYOUT_BUMP_FREE)));
-    store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), o);
 }
 
 // `object_of` in the heap state `rt`, in its caller's code.
 #[inline(always)]
 #[no_alloc]
 fn find_object(int rt, int w) -> int {
+    // A test a branch: every count and release asks this.
+    if w & 6 != 0 {
+        return 0;
+    }
     let o = w & -2;
-    let lo = load64(wrapping_add(rt, RT_LO));
-    if w & 6 != 0 || o < lo || o >= load64(wrapping_add(rt, RT_HI)) {
+    if o < load64(wrapping_add(rt, RT_LO)) {
+        return 0;
+    }
+    if o >= load64(wrapping_add(rt, RT_HI)) {
         return 0;
     }
     let e = chunk_entry(rt, o);
+    if e == 0 {
+        return 0;
+    }
     let off = o & 65535;
-    let index = wrapping_mul(off, e >> 32) >> 32;
-    if e == 0 || wrapping_mul(index, e & 65535) != off || load8(o) == 0 {
+    if wrapping_mul(wrapping_mul(off, e >> 32) >> 32, e & 65535) != off {
+        return 0;
+    }
+    if load8(o) == 0 {
         return 0;
     }
     return o;
@@ -5190,6 +5229,7 @@ fn retain_words(int ctx, int at, int n, int kinds) {
 }
 
 // Where function value `o`'s words are.
+#[inline(always)]
 #[no_alloc]
 fn fn_words(int o) -> int {
     if load32(wrapping_add(o, FN_COUNT)) > FN_INLINE_WORDS {
@@ -5258,6 +5298,17 @@ fn drop_array(int ctx, int o) {
 #[no_alloc]
 fn free_one(int ctx, int o) {
     let kind = load8(o);
+    // Strings and arrays, the most freed, first.
+    if kind == KIND_STRING {
+        free_string(o);
+        free_slot(ctx, o);
+        return;
+    }
+    if kind == KIND_ARRAY {
+        free_array(ctx, o);
+        free_slot(ctx, o);
+        return;
+    }
     if kind == KIND_CORO {
         let _ = coro_free(ctx, o);
     }
@@ -5279,19 +5330,7 @@ fn free_one(int ctx, int o) {
     if kind == KIND_WEAK {
         weak_gone(ctx, o);
     }
-    if kind == KIND_STRING {
-        let tag = load8(wrapping_add(o, LAYOUT_STRING_TAG_AT));
-        if tag == LAYOUT_STRING_OWNED_TAG {
-            if load64(wrapping_add(o, LAYOUT_STRING_OWNED_CAP_AT)) != 0 {
-                free(load64(wrapping_add(o, LAYOUT_STRING_OWNED_PTR_AT)));
-            }
-        } else if tag == LAYOUT_STRING_SHARED_TAG {
-            let buf = load64(wrapping_add(o, LAYOUT_STRING_BUF_AT));
-            if fetch_add64(wrapping_add(buf, LAYOUT_STRING_REFS_AT), -1) == 1 {
-                free(buf);
-            }
-        }
-    } else if kind == KIND_ENUM || kind == KIND_INSTANCE {
+    if kind == KIND_ENUM || kind == KIND_INSTANCE {
         let tag = load8(wrapping_add(o, LAYOUT_STORE_TAG_AT));
         if tag == LAYOUT_STORE_INLINE_TAG {
             drop_words(
@@ -5312,28 +5351,6 @@ fn free_one(int ctx, int o) {
                 free(ptr);
             }
         }
-    } else if kind == KIND_ARRAY {
-        let tag = load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT));
-        let ptr = 0;
-        let cap = 0;
-        if tag == LAYOUT_ARRAY_WORDS_TAG {
-            ptr = load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT));
-            cap = load64(wrapping_add(o, LAYOUT_ARRAY_CAP_AT));
-            drop_array(ctx, o);
-        } else if tag == LAYOUT_ARRAY_LANES_TAG {
-            ptr = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT));
-            cap = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_CAP_AT));
-            drop_array(ctx, o);
-        } else if tag == LAYOUT_ARRAY_BYTES_TAG {
-            ptr = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT));
-            cap = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_CAP_AT));
-        } else {
-            ptr = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT));
-            cap = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_CAP_AT));
-        }
-        if cap != 0 {
-            free(ptr);
-        }
     } else if kind == KIND_FN {
         drop_words(
             ctx,
@@ -5346,6 +5363,50 @@ fn free_one(int ctx, int o) {
         }
     }
     free_slot(ctx, o);
+}
+
+// The bytes string `o` holds go.
+#[inline(always)]
+#[no_alloc]
+fn free_string(int o) {
+    let tag = load8(wrapping_add(o, LAYOUT_STRING_TAG_AT));
+    if tag == LAYOUT_STRING_OWNED_TAG {
+        if load64(wrapping_add(o, LAYOUT_STRING_OWNED_CAP_AT)) != 0 {
+            free(load64(wrapping_add(o, LAYOUT_STRING_OWNED_PTR_AT)));
+        }
+    } else if tag == LAYOUT_STRING_SHARED_TAG {
+        let buf = load64(wrapping_add(o, LAYOUT_STRING_BUF_AT));
+        if fetch_add64(wrapping_add(buf, LAYOUT_STRING_REFS_AT), -1) == 1 {
+            free(buf);
+        }
+    }
+}
+
+// The elements array `o` owns lose their owner, and its buffer goes.
+#[inline(always)]
+#[no_alloc]
+fn free_array(int ctx, int o) {
+    let tag = load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT));
+    let ptr = 0;
+    let cap = 0;
+    if tag == LAYOUT_ARRAY_WORDS_TAG {
+        ptr = load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT));
+        cap = load64(wrapping_add(o, LAYOUT_ARRAY_CAP_AT));
+        drop_array(ctx, o);
+    } else if tag == LAYOUT_ARRAY_LANES_TAG {
+        ptr = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT));
+        cap = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_CAP_AT));
+        drop_array(ctx, o);
+    } else if tag == LAYOUT_ARRAY_BYTES_TAG {
+        ptr = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT));
+        cap = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_CAP_AT));
+    } else {
+        ptr = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT));
+        cap = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_CAP_AT));
+    }
+    if cap != 0 {
+        free(ptr);
+    }
 }
 
 // Free what the worklist holds past `base`, and run the `drop`s left due.
@@ -8284,28 +8345,57 @@ fn call_words(int ctx, int callee, int args, int n, int out) -> int {
 // body is entered by a resume.
 #[no_alloc]
 fn direct_entry(int ctx, int callee, int args, int n, int out) -> int {
-    if callee < 0 || callee >= load64(wrapping_add(state(ctx), RT_NPC)) {
-        let f = object_of(ctx, callee);
-        if f == 0 || load8(f) != KIND_FN || load64(wrapping_add(f, FN_MASK)) != 0 {
-            return 0;
+    // Each call of a closure asks this: a test a branch, and no call on
+    // the way of a function value.
+    let rt = state(ctx);
+    let npc = load64(wrapping_add(rt, RT_NPC));
+    if callee >= 0 {
+        if callee < npc {
+            return direct_code(ctx, callee, args, n, out);
         }
-        let caps = load32(wrapping_add(f, FN_CAPTURES));
-        let len = wrapping_add(caps, n);
-        // Any flag of the arity makes it another number.
-        if load32(wrapping_add(f, FN_ARITY)) != n || len > FN_ENTRY_WORDS {
-            return 0;
-        }
-        let e = entry_of(ctx, load32(wrapping_add(f, FN_ENTRY)));
-        if e == 0 || load8(wrapping_add(e, ENTRY_GENERATOR)) != 0 {
-            return 0;
-        }
-        let takes = load32(wrapping_add(e, ENTRY_ARITY));
-        if len < (takes >> 16) || takes & 65535 > FN_ENTRY_WORDS {
-            return 0;
-        }
-        // Word by word: a call passes few.
+    }
+    let f = find_object(rt, callee);
+    if f == 0 {
+        return 0;
+    }
+    if load8(f) != KIND_FN {
+        return 0;
+    }
+    if load64(wrapping_add(f, FN_MASK)) != 0 {
+        return 0;
+    }
+    // Any flag of the arity makes it another number.
+    if load32(wrapping_add(f, FN_ARITY)) != n {
+        return 0;
+    }
+    let caps = load32(wrapping_add(f, FN_CAPTURES));
+    let len = wrapping_add(caps, n);
+    if len > FN_ENTRY_WORDS {
+        return 0;
+    }
+    let pc = load32(wrapping_add(f, FN_ENTRY));
+    if pc >= npc {
+        return 0;
+    }
+    let e = load64(wrapping_add(load64(wrapping_add(rt, RT_BY_PC)), wrapping_mul(pc, 8)));
+    if e == 0 {
+        return 0;
+    }
+    if load8(wrapping_add(e, ENTRY_GENERATOR)) != 0 {
+        return 0;
+    }
+    let takes = load32(wrapping_add(e, ENTRY_ARITY));
+    if len < (takes >> 16) {
+        return 0;
+    }
+    let words = takes & 65535;
+    if words > FN_ENTRY_WORDS {
+        return 0;
+    }
+    // Word by word: a call passes few.
+    let i = 0;
+    if caps > 0 {
         let from = fn_words(f);
-        let i = 0;
         while i < caps {
             store64(
                 wrapping_add(out, wrapping_mul(i, 8)),
@@ -8313,19 +8403,27 @@ fn direct_entry(int ctx, int callee, int args, int n, int out) -> int {
             );
             i = wrapping_add(i, 1);
         }
-        while i < len {
-            store64(
-                wrapping_add(out, wrapping_mul(i, 8)),
-                load64(wrapping_add(args, wrapping_mul(wrapping_sub(i, caps), 8))),
-            );
-            i = wrapping_add(i, 1);
-        }
-        while i < takes & 65535 {
-            store64(wrapping_add(out, wrapping_mul(i, 8)), 0);
-            i = wrapping_add(i, 1);
-        }
-        return e;
     }
+    let to = wrapping_add(out, wrapping_mul(caps, 8));
+    let j = 0;
+    while j < n {
+        store64(
+            wrapping_add(to, wrapping_mul(j, 8)),
+            load64(wrapping_add(args, wrapping_mul(j, 8))),
+        );
+        j = wrapping_add(j, 1);
+    }
+    i = len;
+    while i < words {
+        store64(wrapping_add(out, wrapping_mul(i, 8)), 0);
+        i = wrapping_add(i, 1);
+    }
+    return e;
+}
+
+// `direct_entry` of code offset `callee`.
+#[no_alloc]
+fn direct_code(int ctx, int callee, int args, int n, int out) -> int {
     let e = call_words(ctx, callee, args, n, out);
     if e == 0 || load8(wrapping_add(e, ENTRY_GENERATOR)) != 0 {
         return 0;
