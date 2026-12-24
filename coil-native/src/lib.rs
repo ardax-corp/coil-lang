@@ -22,7 +22,7 @@ pub mod runtime_surface;
 pub mod section;
 
 pub use image::load as load_image;
-pub use coil_jit::{CoilJit, jit_coil};
+pub use coil_jit::{CoilJit, jit_coil, load_coil};
 
 use std::any::Any;
 use std::collections::HashMap as StdHashMap;
@@ -2209,6 +2209,10 @@ struct Plan {
     /// chunks, born immortal. `None` in a program with no region, or under
     /// the arena.
     region_alloc: Option<MirFunc>,
+    /// Lower the runtime written in Coil's functions without compiling them
+    /// ([`Ids::rt_pending`]): a module in memory compiles only what it
+    /// reaches, where a link would drop the rest.
+    defer_rt: bool,
 }
 
 /// What [`define_all`] made: the declared ids, the bodies defined, the
@@ -3271,7 +3275,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { embed: false, byte_hooks: false, coil_rt: false, wait_records: false, count_spills: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc }
+    Plan { embed: false, byte_hooks: false, coil_rt: false, wait_records: false, count_spills: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc, defer_rt: false }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -5025,6 +5029,9 @@ struct Ids {
     strategy_ids: [std::cell::Cell<Option<FuncId>>; machine::native::STRATEGY_PCS.len()],
     /// The runtime written in Coil's functions ([`define_runtime`]), by body name.
     rt_ids: std::cell::RefCell<HashMap<String, FuncId>>,
+    /// Under [`Plan::defer_rt`]: the runtime's functions, lowered and not
+    /// compiled yet ([`coil_jit`] compiles the ones the module reaches).
+    rt_pending: std::cell::RefCell<Vec<Job>>,
     /// The runtime helpers a cold call in a loop may take through a
     /// wrapper that clobbers no register ([`quiet_cold_calls`]).
     quietable: HashSet<FuncId>,
@@ -6067,6 +6074,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         runtime_ffi: Default::default(),
         strategy_ids: std::array::from_fn(|_| Default::default()),
         rt_ids: Default::default(),
+        rt_pending: Default::default(),
         // Helpers that return at most one word, switch no frame and call
         // none of the program's own code. Not frees, allocations, pushes
         // or counts: their "cold" paths run often enough that saving every
@@ -6561,7 +6569,10 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, isa: &dyn c
         }
         let mut job = Job::take(id, k, "", &mut ctx);
         job.plain = true;
-        submit(job);
+        match plan.defer_rt {
+            true => ids.rt_pending.borrow_mut().push(job),
+            false => submit(job),
+        }
         module.clear_context(&mut ctx);
     }
     Ok(())
