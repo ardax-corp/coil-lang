@@ -255,8 +255,8 @@ Cranelift's inliner):
 
 Hot paths in `rt.coil` are written for it: a fast path that calls nothing
 out of line (a slow case goes to a body of its own, as `free_slot_noted`
-does), so its frame saves no register, and a test a branch rather than a
-chain of `||`. A body marked `#[inline(always)]` that returns no value has
+and `list_grow_push` do), so its frame saves no register, and a test a
+branch rather than a chain of `||` or `&&`. A body marked `#[inline(always)]` that returns no value has
 no `return` in it: the HIR inliner then gets its early exits wrong.
 
 ## A strategy's own hooks

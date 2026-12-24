@@ -5212,23 +5212,32 @@ fn drop_elements(int ctx, int at, int n) {
     let rt = state(ctx);
     let lo = load64(wrapping_add(rt, RT_LO));
     let hi = load64(wrapping_add(rt, RT_HI));
-    let i = 0;
-    while i < n {
-        let w = load64(wrapping_add(at, wrapping_mul(i, 8)));
-        i = wrapping_add(i, 1);
-        if w >= lo && w < hi {
-            let from = i;
-            while i < n && load64(wrapping_add(at, wrapping_mul(i, 8))) == w {
-                i = wrapping_add(i, 1);
-            }
-            // Of equal words, all but the last leave the object an owner.
-            let more = wrapping_sub(i, from);
-            if more > 0 {
-                more = wrapping_sub(more, drop_owners(ctx, w, more));
-            }
-            while more >= 0 {
+    let end = wrapping_add(at, wrapping_mul(n, 8));
+    let p = at;
+    // A test a branch: each element asks these.
+    while p < end {
+        let w = load64(p);
+        p = wrapping_add(p, 8);
+        if w >= lo {
+            if w < hi {
+                let more = 0;
+                while p < end {
+                    if load64(p) != w {
+                        break;
+                    }
+                    more = wrapping_add(more, 1);
+                    p = wrapping_add(p, 8);
+                }
+                // Of equal words, all but the last leave the object an
+                // owner.
+                if more > 0 {
+                    more = wrapping_sub(more, drop_owners(ctx, w, more));
+                }
                 drop_word(ctx, w);
-                more = wrapping_sub(more, 1);
+                while more > 0 {
+                    drop_word(ctx, w);
+                    more = wrapping_sub(more, 1);
+                }
             }
         }
     }
