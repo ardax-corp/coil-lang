@@ -1,0 +1,64 @@
+// #3623: a variant pattern inside a pointer-niche `Option` payload
+// (`Tr::W(Option::Some(Sh::A))`) was refused as a "nested niche pattern".
+use tests::assert;
+
+enum Sh {
+    A,
+    B(int),
+    C(int, int),
+}
+
+enum Tr {
+    L(int),
+    W(Option<Sh>),
+    V(Vec<Sh>),
+}
+
+fn pick(Tr t) -> int {
+    return match t {
+        Tr::W(Option::Some(Sh::A)) => 1,
+        Tr::W(Option::Some(Sh::B(n))) => 10 + n,
+        Tr::W(Option::None) => 2,
+        Tr::L(n) => 100 + n,
+        default => 3,
+    };
+}
+
+fn res(Result<Sh, Sh> r) -> int {
+    return match r {
+        Result::Ok(Sh::A) => 1,
+        Result::Ok(Sh::B(n)) => 10 + n,
+        Result::Err(Sh::C(a, b)) => 20 + a + b,
+        Result::Err(Sh::A) => 4,
+        default => 5,
+    };
+}
+
+test("a constant scrutinee of another variant falls to default") {
+    let r = match Tr::V([Sh::A]) {
+        Tr::W(Option::Some(Sh::A)) => 0,
+        default => match Sh::B(5) {
+            Sh::B(y) => y,
+            default => 0,
+        },
+    };
+    assert!(r == 5, "V falls through to the inner match");
+}
+
+test("each niche payload picks its own arm") {
+    assert!(pick(Tr::W(Option::Some(Sh::A))) == 1, "some A");
+    assert!(pick(Tr::W(Option::Some(Sh::B(4)))) == 14, "some B");
+    assert!(pick(Tr::W(Option::Some(Sh::C(1, 2)))) == 3, "some C falls to default");
+    assert!(pick(Tr::W(Option::None)) == 2, "none");
+    assert!(pick(Tr::L(7)) == 107, "L");
+    assert!(pick(Tr::V([Sh::A])) == 3, "V");
+}
+
+test("Result payloads of a niche scrutinee") {
+    assert!(res(Result::Ok(Sh::A)) == 1, "ok A");
+    assert!(res(Result::Ok(Sh::B(3))) == 13, "ok B");
+    assert!(res(Result::Ok(Sh::C(1, 1))) == 5, "ok C falls to default");
+    assert!(res(Result::Err(Sh::C(1, 2))) == 23, "err C");
+    assert!(res(Result::Err(Sh::A)) == 4, "err A");
+    assert!(res(Result::Err(Sh::B(0))) == 5, "err B falls to default");
+}
