@@ -262,8 +262,10 @@ fn stage_place_indices(body: &HirBody, target: HirId) -> Option<HirBody> {
     if repeatable(body, place) {
         return None;
     }
+    // The block's tail too (a body's last statement, #3630): the temps go
+    // after its statements.
     let (block, mut at) = body.exprs.iter().enumerate().find_map(|(i, b)| match &b.kind {
-        HirKind::Block { stmts, .. } => stmts.iter().position(|&s| s == target).map(|at| (i, at)),
+        HirKind::Block { stmts, tail } => stmts.iter().chain(tail).position(|&s| s == target).map(|at| (i, at)),
         _ => None,
     })?;
     let mut b = body.clone();
