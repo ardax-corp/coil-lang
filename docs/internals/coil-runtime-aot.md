@@ -36,6 +36,11 @@ nothing changes the runtime on its own.
 
 ## What it covers
 
+On `wasm32-wasip1` the same bodies make a standalone module with
+`--runtime coil`, over a wasi block of `rt.coil` in place of the C library;
+what it covers there is in [wasm.md](wasm.md), "On the runtime written in
+Coil".
+
 On Linux, macOS (both x86-64 and AArch64) and Windows (x86-64, MinGW) it covers counts,
 copy on write, `drop` (also of what is still live when `main` ends),
 strings, vectors, maps, matrix math, file I/O and the `fs` and `env`

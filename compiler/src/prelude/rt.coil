@@ -3673,6 +3673,1481 @@ const FN_REST = 256;
 const FN_POLY = 512;
 
 // ---------------------------------------------------------------------
+// WebAssembly under WASI (`coil package --target wasm32-wasip1 --runtime
+// coil`, docs/internals/wasm.md): the module has no C library, so the C
+// functions the POSIX parts above call are the `wasi_<symbol>` bodies
+// here, which the backend calls in their place (Linux's shapes of
+// records and flags, which the parts above take). They run on the WASI
+// imports (`coil_wasi_<name>`) and on what the backend does in place
+// (`coil_wasm_*`). The heap grows with `memory.grow`; nothing is
+// reserved. One thread, and no stacks to switch: no threads or fibers.
+// The helpers compiled wasm code calls that native code does not are
+// the `wasm_<name>` bodies.
+comptime if target::os() == "wasi" {
+    extern "c" {
+        // `memory.grow` by `pages` of 64 KiB: the old size, or -1.
+        fn coil_wasm_grow(int pages) -> int;
+        fn coil_wasm_pages() -> int;
+        fn coil_wasm_copy(int to, int from, int n) -> int;
+        fn coil_wasm_fill(int to, int byte, int n) -> int;
+        // The block of this section's state (`WS_*`), zero at the start
+        // but for where the C heap starts.
+        fn coil_wasm_state() -> int;
+        fn coil_wasm_trap() -> int;
+        #[symbol("coil_wasi_fd_write")]
+        fn wasi_fd_write(int fd, int iovs, int n, int out) -> int;
+        #[symbol("coil_wasi_fd_read")]
+        fn wasi_fd_read(int fd, int iovs, int n, int out) -> int;
+        #[symbol("coil_wasi_fd_close")]
+        fn wasi_fd_close(int fd) -> int;
+        #[symbol("coil_wasi_fd_fdstat_get")]
+        fn wasi_fd_fdstat_get(int fd, int out) -> int;
+        #[symbol("coil_wasi_proc_exit")]
+        fn wasi_proc_exit(int code) -> int;
+        #[symbol("coil_wasi_args_sizes_get")]
+        fn wasi_args_sizes_get(int n, int bytes) -> int;
+        #[symbol("coil_wasi_args_get")]
+        fn wasi_args_get(int argv, int buf) -> int;
+        #[symbol("coil_wasi_environ_sizes_get")]
+        fn wasi_environ_sizes_get(int n, int bytes) -> int;
+        #[symbol("coil_wasi_environ_get")]
+        fn wasi_environ_get(int env, int buf) -> int;
+        #[symbol("coil_wasi_clock_time_get")]
+        fn wasi_clock_time_get(int id, int precision, int out) -> int;
+        #[symbol("coil_wasi_random_get")]
+        fn wasi_random_get(int buf, int n) -> int;
+        #[symbol("coil_wasi_poll_oneoff")]
+        fn wasi_poll_oneoff(int subs, int events, int n, int out) -> int;
+        #[symbol("coil_wasi_fd_prestat_get")]
+        fn wasi_fd_prestat_get(int fd, int out) -> int;
+        #[symbol("coil_wasi_fd_prestat_dir_name")]
+        fn wasi_fd_prestat_dir_name(int fd, int path, int n) -> int;
+        #[symbol("coil_wasi_path_create_directory")]
+        fn wasi_path_create_directory(int fd, int path, int n) -> int;
+        #[symbol("coil_wasi_path_remove_directory")]
+        fn wasi_path_remove_directory(int fd, int path, int n) -> int;
+        #[symbol("coil_wasi_path_unlink_file")]
+        fn wasi_path_unlink_file(int fd, int path, int n) -> int;
+        #[symbol("coil_wasi_path_rename")]
+        fn wasi_path_rename(int fd, int path, int n, int to_fd, int to, int to_n) -> int;
+        #[symbol("coil_wasi_path_symlink")]
+        fn wasi_path_symlink(int target, int n, int fd, int path, int path_n) -> int;
+        #[symbol("coil_wasi_path_readlink")]
+        fn wasi_path_readlink(int fd, int path, int n, int buf, int room, int out) -> int;
+        #[symbol("coil_wasi_path_filestat_get")]
+        fn wasi_path_filestat_get(int fd, int follow, int path, int n, int out) -> int;
+        #[symbol("coil_wasi_fd_filestat_get")]
+        fn wasi_fd_filestat_get(int fd, int out) -> int;
+        #[symbol("coil_wasi_fd_readdir")]
+        fn wasi_fd_readdir(int fd, int buf, int room, int cookie, int out) -> int;
+        #[symbol("coil_wasi_path_open")]
+        fn wasi_path_open(
+            int fd,
+            int follow,
+            int path,
+            int n,
+            int oflags,
+            int base,
+            int inheriting,
+            int fdflags,
+            int out,
+        ) -> int;
+    }
+
+    // The state: the C heap's end, `errno`, the free lists of the C
+    // heap's size classes, then a scratch block for WASI's records.
+    const WS_BRK = 0;
+
+    const WS_ERRNO = 8;
+
+    const WS_FREE = 16;
+
+    const WS_CLASSES = 40;
+
+    const WS_SCRATCH = 1024;
+
+    // A block of the C heap: its size class, then the bytes.
+    const WS_HEAD = 16;
+
+    // The largest block `mmap` gives at once: the heap's region is this.
+    const WS_MAP_MOST = 1073807360;
+
+    #[no_alloc]
+    fn ws(int at) -> int {
+        return wrapping_add(coil_wasm_state(), at);
+    }
+
+    // `n` more bytes past the C heap's end (64 KiB pages grown as needed),
+    // or 0.
+    #[no_alloc]
+    fn wasi_sbrk(int n, int align) -> int {
+        let at = wrapping_add(load64(ws(WS_BRK)), wrapping_sub(align, 1)) & wrapping_neg(align);
+        let end = wrapping_add(at, n);
+        if n < 0 || end > 4294901760 {
+            return 0;
+        }
+        let have = coil_wasm_pages() << 16;
+        if end > have {
+            let pages = wrapping_sub(end, have);
+            pages = wrapping_add(pages, 65535) >> 16;
+            if coil_wasm_grow(pages) < 0 {
+                return 0;
+            }
+        }
+        store64(ws(WS_BRK), end);
+        return at;
+    }
+
+    // C's allocator: blocks of `16 << k` bytes with the class `k` in a
+    // head, each class with a list of the freed ones.
+    #[no_alloc]
+    fn wasi_malloc(int n) -> int {
+        if n < 0 || n > 2147483648 {
+            return 0;
+        }
+        let k = 0;
+        while (16 << k) < wrapping_add(n, WS_HEAD) {
+            k = wrapping_add(k, 1);
+        }
+        let list = ws(wrapping_add(WS_FREE, wrapping_mul(k, 8)));
+        let b = load64(list);
+        if b != 0 {
+            store64(list, load64(b));
+        } else {
+            b = wasi_sbrk(16 << k, 16);
+            if b == 0 {
+                return 0;
+            }
+        }
+        store64(b, k);
+        return wrapping_add(b, WS_HEAD);
+    }
+
+    #[no_alloc]
+    fn wasi_free(int p) -> int {
+        if p == 0 {
+            return 0;
+        }
+        let b = wrapping_sub(p, WS_HEAD);
+        let list = ws(wrapping_add(WS_FREE, wrapping_mul(load64(b), 8)));
+        store64(b, load64(list));
+        store64(list, b);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_calloc(int n, int size) -> int {
+        if !mul_fits(n, size) {
+            return 0;
+        }
+        let bytes = wrapping_mul(n, size);
+        let p = wasi_malloc(bytes);
+        if p != 0 {
+            let _ = coil_wasm_fill(p, 0, bytes);
+        }
+        return p;
+    }
+
+    #[no_alloc]
+    fn wasi_realloc(int p, int n) -> int {
+        if p == 0 {
+            return wasi_malloc(n);
+        }
+        let room = wrapping_sub(16 << load64(wrapping_sub(p, WS_HEAD)), WS_HEAD);
+        if n <= room {
+            return p;
+        }
+        let q = wasi_malloc(n);
+        if q != 0 {
+            let _ = coil_wasm_copy(q, p, room);
+            let _ = wasi_free(p);
+        }
+        return q;
+    }
+
+    #[no_alloc]
+    fn wasi_memcpy(int to, int from, int n) -> int {
+        let _ = coil_wasm_copy(to, from, n);
+        return to;
+    }
+
+    #[no_alloc]
+    fn wasi_memmove(int to, int from, int n) -> int {
+        let _ = coil_wasm_copy(to, from, n);
+        return to;
+    }
+
+    #[no_alloc]
+    fn wasi_memset(int to, int c, int n) -> int {
+        let _ = coil_wasm_fill(to, c & 255, n);
+        return to;
+    }
+
+    #[no_alloc]
+    fn wasi_memcmp(int a, int b, int n) -> int {
+        let i = 0;
+        while i < n {
+            let x = load8(wrapping_add(a, i));
+            let y = load8(wrapping_add(b, i));
+            if x != y {
+                return wrapping_sub(x, y);
+            }
+            i = wrapping_add(i, 1);
+        }
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_strcmp(int a, int b) -> int {
+        let i = 0;
+        while true {
+            let x = load8(wrapping_add(a, i));
+            let y = load8(wrapping_add(b, i));
+            if x != y || x == 0 {
+                return wrapping_sub(x, y);
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+
+    #[no_alloc]
+    fn wasi_memmem(int at, int n, int what, int k) -> int {
+        if k == 0 {
+            return at;
+        }
+        let i = 0;
+        while wrapping_add(i, k) <= n {
+            if wasi_memcmp(wrapping_add(at, i), what, k) == 0 {
+                return wrapping_add(at, i);
+            }
+            i = wrapping_add(i, 1);
+        }
+        return 0;
+    }
+
+    // Memory for the heap's region, stacks and tables: fresh pages, zero
+    // as `memory.grow` gives them. Nothing is given back.
+    #[no_alloc]
+    fn wasi_mmap(int addr, int len, int prot, int flags, int fd, int off) -> int {
+        if len <= 0 || len > WS_MAP_MOST {
+            store32(ws(WS_ERRNO), 12);
+            return -1;
+        }
+        let at = wasi_sbrk(wrapping_add(len, 65535) & -65536, 65536);
+        if at == 0 {
+            store32(ws(WS_ERRNO), 12);
+            return -1;
+        }
+        return at;
+    }
+
+    #[no_alloc]
+    fn wasi_munmap(int addr, int len) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_madvise(int addr, int len, int advice) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_mprotect(int addr, int len, int prot) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi___errno_location() -> int {
+        return ws(WS_ERRNO);
+    }
+
+    // `errno` from a WASI error: their numbers differ.
+    #[no_alloc]
+    fn wasi_errno(int e) -> int {
+        let n = 5;
+        if e == 8 {
+            n = 9;
+        } else if e == 44 {
+            n = 2;
+        } else if e == 2 {
+            n = 13;
+        } else if e == 20 {
+            n = 17;
+        } else if e == 54 {
+            n = 20;
+        } else if e == 31 {
+            n = 21;
+        } else if e == 28 {
+            n = 22;
+        } else if e == 55 {
+            n = 39;
+        } else if e == 6 {
+            n = 11;
+        } else if e == 27 {
+            n = 4;
+        } else if e == 52 {
+            n = 38;
+        } else if e == 63 {
+            n = 1;
+        } else if e == 76 {
+            n = 95;
+        } else if e == 64 {
+            n = 32;
+        }
+        store32(ws(WS_ERRNO), n);
+        return -1;
+    }
+
+    // One buffer as WASI's I/O vector (two 32-bit words) in the scratch
+    // block, and the count after it.
+    #[no_alloc]
+    fn wasi_io(int buf, int n) -> int {
+        let v = ws(WS_SCRATCH);
+        store32(v, buf);
+        store32(wrapping_add(v, 4), n);
+        store32(wrapping_add(v, 8), 0);
+        return v;
+    }
+
+    #[no_alloc]
+    fn wasi_write(int fd, int buf, int n) -> int {
+        let v = wasi_io(buf, n);
+        let e = wasi_fd_write(fd, v, 1, wrapping_add(v, 8));
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        return load32(wrapping_add(v, 8));
+    }
+
+    #[no_alloc]
+    fn wasi_read(int fd, int buf, int n) -> int {
+        let v = wasi_io(buf, n);
+        let e = wasi_fd_read(fd, v, 1, wrapping_add(v, 8));
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        return load32(wrapping_add(v, 8));
+    }
+
+    #[no_alloc]
+    fn wasi_close(int fd) -> int {
+        let e = wasi_fd_close(fd);
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        return 0;
+    }
+
+    // A terminal is a character device.
+    #[no_alloc]
+    fn wasi_isatty(int fd) -> int {
+        let st = ws(WS_SCRATCH);
+        if wasi_fd_fdstat_get(fd, st) != 0 {
+            return 0;
+        }
+        if load8(st) == 2 {
+            return 1;
+        }
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_getentropy(int buf, int n) -> int {
+        if wasi_random_get(buf, n) != 0 {
+            return -1;
+        }
+        return 0;
+    }
+
+    // `clock_gettime` to a `struct timespec`: the realtime and monotonic
+    // clocks have the same numbers on both.
+    #[no_alloc]
+    fn wasi_clock_gettime(int clock, int ts) -> int {
+        let out = ws(WS_SCRATCH);
+        let e = wasi_clock_time_get(clock, 1, out);
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        let ns = load64(out);
+        store64(ts, coil_rt_udiv(ns, 1000000000));
+        store64(wrapping_add(ts, 8), coil_rt_urem(ns, 1000000000));
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_sysconf(int name) -> int {
+        if name == SC_PAGE {
+            return 65536;
+        }
+        return 1;
+    }
+
+    #[no_alloc]
+    fn wasi_sched_yield() -> int {
+        return 0;
+    }
+
+    // What runs at the exit is the runtime's own end: nothing is kept.
+    #[no_alloc]
+    fn wasi_atexit(int code) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_exit(int code) -> int {
+        return wasi_proc_exit(code & 255);
+    }
+
+    #[no_alloc]
+    fn wasi_abort() -> int {
+        return wasi_proc_exit(134);
+    }
+
+    // The variable `name` names in the environment, or 0.
+    #[no_alloc]
+    fn wasi_getenv(int name) -> int {
+        let envp = load64(environ_at());
+        if envp == 0 {
+            return 0;
+        }
+        let n = 0;
+        while load8(wrapping_add(name, n)) != 0 {
+            n = wrapping_add(n, 1);
+        }
+        let i = 0;
+        while load64(wrapping_add(envp, wrapping_mul(i, 8))) != 0 {
+            let e = load64(wrapping_add(envp, wrapping_mul(i, 8)));
+            if wasi_memcmp(e, name, n) == 0 && load8(wrapping_add(e, n)) == 61 {
+                return wrapping_add(e, wrapping_add(n, 1));
+            }
+            i = wrapping_add(i, 1);
+        }
+        return 0;
+    }
+
+    // WASI's list of `n` strings in a block of `bytes`, as C's: a block of
+    // `n + 1` addresses, the last 0. `get` fills WASI's.
+    #[no_alloc]
+    fn wasi_list(int n, int bytes, bool env) -> int {
+        let list = wasi_calloc(wrapping_add(n, 1), 8);
+        let at = wasi_calloc(wrapping_add(n, 1), 4);
+        let buf = wasi_malloc(wrapping_add(bytes, 1));
+        if list == 0 || at == 0 || buf == 0 {
+            out_of_memory();
+        }
+        let e = 0;
+        if env {
+            e = wasi_environ_get(at, buf);
+        } else {
+            e = wasi_args_get(at, buf);
+        }
+        if e != 0 {
+            n = 0;
+        }
+        let i = 0;
+        while i < n {
+            store64(
+                wrapping_add(list, wrapping_mul(i, 8)),
+                load32(wrapping_add(at, wrapping_mul(i, 4))),
+            );
+            i = wrapping_add(i, 1);
+        }
+        let _ = wasi_free(at);
+        return list;
+    }
+
+    // The module's start: the arguments and the environment as C has
+    // them, then the heap's setup (`init`).
+    #[no_alloc]
+    fn wasi_start(int ctx) -> int {
+        let s = ws(WS_SCRATCH);
+        let argc = 0;
+        let argv = 0;
+        if wasi_args_sizes_get(s, wrapping_add(s, 4)) == 0 {
+            argc = load32(s);
+            argv = wasi_list(argc, load32(wrapping_add(s, 4)), false);
+        } else {
+            argv = wasi_calloc(1, 8);
+        }
+        if wasi_environ_sizes_get(s, wrapping_add(s, 4)) == 0 {
+            store64(environ_at(), wasi_list(load32(s), load32(wrapping_add(s, 4)), true));
+        }
+        let _ = wasi_preopens();
+        return init(ctx, argc, argv);
+    }
+
+    // Readiness: WASI's descriptors block, so each is ready now.
+    #[no_alloc]
+    fn wasi_poll(int fds, int n, int ms) -> int {
+        let i = 0;
+        while i < n {
+            let p = wrapping_add(fds, wrapping_mul(i, 8));
+            store8(wrapping_add(p, 6), load8(wrapping_add(p, 4)));
+            store8(wrapping_add(p, 7), load8(wrapping_add(p, 5)));
+            i = wrapping_add(i, 1);
+        }
+        return n;
+    }
+
+    // A wait on the monotonic clock (`poll_oneoff`, one subscription).
+    #[no_alloc]
+    fn wasi_nanosleep(int ts, int left) -> int {
+        let sub = ws(WS_SCRATCH);
+        let _ = coil_wasm_fill(sub, 0, 96);
+        store8(wrapping_add(sub, 8), 0);
+        store32(wrapping_add(sub, 16), 1);
+        store64(
+            wrapping_add(sub, 24),
+            wrapping_add(wrapping_mul(load64(ts), 1000000000), load64(wrapping_add(ts, 8))),
+        );
+        let ev = wrapping_add(sub, 48);
+        let e = wasi_poll_oneoff(sub, ev, 1, wrapping_add(sub, 88));
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        return 0;
+    }
+
+    // Flags of a descriptor: WASI's block, so there are none to set.
+    #[no_alloc]
+    fn wasi_fcntl(int fd, int cmd, int arg) -> int {
+        return 0;
+    }
+
+    // No sockets: WASI preview 1 opens none.
+    #[no_alloc]
+    fn wasi_send(int fd, int p, int n, int flags) -> int {
+        store32(ws(WS_ERRNO), 88);
+        return -1;
+    }
+
+    // One thread: a lock is always free, and nothing else may signal.
+    #[no_alloc]
+    fn wasi_pthread_mutex_init(int m, int attr) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_mutex_lock(int m) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_mutex_unlock(int m) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_cond_init(int c, int attr) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_cond_signal(int c) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_cond_broadcast(int c) -> int {
+        return 0;
+    }
+
+    // A wait no other thread can end.
+    #[no_alloc]
+    fn wasi_pthread_cond_wait(int c, int m) -> int {
+        return wasi_stuck(em_text(MSG_WASI_THREADS));
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_attr_init(int a) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_attr_destroy(int a) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_attr_setdetachstate(int a, int s) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_attr_setstack(int a, int at, int n) -> int {
+        return 0;
+    }
+
+    // No threads: the caller reports a thread it could not start.
+    #[no_alloc]
+    fn wasi_pthread_create(int id, int attr, int start, int arg) -> int {
+        return 11;
+    }
+
+    // No stacks to switch: a package with generators or tasks is refused
+    // (`coil-wasm`'s `coil_rt`), so these are never reached.
+    #[no_alloc]
+    fn wasi_coil_rt_fiber_start(int rec, int top, int code, int ctx, int words) -> int {
+        return wasi_stuck(em_text(MSG_WASI_FIBERS));
+    }
+
+    #[no_alloc]
+    fn wasi_coil_rt_fiber_switch(int slot, int sp) -> int {
+        return wasi_stuck(em_text(MSG_WASI_FIBERS));
+    }
+
+    // No registers hold words: every value lives in the module's memory.
+    #[no_alloc]
+    fn wasi_coil_rt_save(int at) -> int {
+        return 0;
+    }
+
+    // Say `text` (a C string) and end with status 134, as `abort` does.
+    #[no_alloc]
+    fn wasi_stuck(int text) -> int {
+        let n = 0;
+        while load8(wrapping_add(text, n)) != 0 {
+            n = wrapping_add(n, 1);
+        }
+        let _ = wasi_write(2, text, n);
+        return wasi_proc_exit(134);
+    }
+
+    // No current directory: WASI names paths by the directories it gives.
+    #[no_alloc]
+    fn wasi_getcwd(int buf, int n) -> int {
+        store32(ws(WS_ERRNO), 38);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_chdir(int path) -> int {
+        store32(ws(WS_ERRNO), 38);
+        return -1;
+    }
+
+    #[no_alloc]
+    fn wasi_strlen(int p) -> int {
+        let n = 0;
+        while load8(wrapping_add(p, n)) != 0 {
+            n = wrapping_add(n, 1);
+        }
+        return n;
+    }
+
+    // The index of variable `name` in the environment, or its length.
+    #[no_alloc]
+    fn wasi_env_index(int envp, int name) -> int {
+        let n = wasi_strlen(name);
+        let i = 0;
+        while load64(wrapping_add(envp, wrapping_mul(i, 8))) != 0 {
+            let e = load64(wrapping_add(envp, wrapping_mul(i, 8)));
+            if wasi_memcmp(e, name, n) == 0 && load8(wrapping_add(e, n)) == 61 {
+                return i;
+            }
+            i = wrapping_add(i, 1);
+        }
+        return i;
+    }
+
+    // The environment is this module's own list (`wasi_start`'s), which
+    // these change in place.
+    #[no_alloc]
+    fn wasi_setenv(int name, int value, int over) -> int {
+        let envp = load64(environ_at());
+        if envp == 0 {
+            envp = wasi_calloc(1, 8);
+        }
+        let i = wasi_env_index(envp, name);
+        let at = wrapping_add(envp, wrapping_mul(i, 8));
+        if load64(at) != 0 && over == 0 {
+            return 0;
+        }
+        let n = wasi_strlen(name);
+        let m = wasi_strlen(value);
+        let e = wasi_malloc(wrapping_add(wrapping_add(n, m), 2));
+        if e == 0 {
+            store32(ws(WS_ERRNO), 12);
+            return -1;
+        }
+        let _ = coil_wasm_copy(e, name, n);
+        store8(wrapping_add(e, n), 61);
+        let _ = coil_wasm_copy(wrapping_add(e, wrapping_add(n, 1)), value, wrapping_add(m, 1));
+        if load64(at) == 0 {
+            envp = wasi_realloc(envp, wrapping_mul(wrapping_add(i, 2), 8));
+            if envp == 0 {
+                store32(ws(WS_ERRNO), 12);
+                return -1;
+            }
+            store64(wrapping_add(envp, wrapping_mul(wrapping_add(i, 1), 8)), 0);
+            at = wrapping_add(envp, wrapping_mul(i, 8));
+        }
+        store64(at, e);
+        store64(environ_at(), envp);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_unsetenv(int name) -> int {
+        let envp = load64(environ_at());
+        if envp == 0 {
+            return 0;
+        }
+        let i = wasi_env_index(envp, name);
+        while load64(wrapping_add(envp, wrapping_mul(i, 8))) != 0 {
+            let next = wrapping_add(envp, wrapping_mul(wrapping_add(i, 1), 8));
+            store64(wrapping_add(envp, wrapping_mul(i, 8)), load64(next));
+            i = wrapping_add(i, 1);
+        }
+        return 0;
+    }
+
+    // The directories the host gives (`fd_prestat_*`): their descriptor,
+    // name and its length, from `WS_PRE`.
+    const WS_PRE = 512;
+
+    const WS_PRE_MOST = 16;
+
+    #[no_alloc]
+    fn wasi_preopens() -> int {
+        let s = ws(WS_SCRATCH);
+        let fd = 3;
+        let n = 0;
+        while n < WS_PRE_MOST {
+            if wasi_fd_prestat_get(fd, s) != 0 {
+                break;
+            }
+            if load8(s) == 0 {
+                let len = load32(wrapping_add(s, 4));
+                let name = wasi_malloc(wrapping_add(len, 1));
+                if name == 0 || wasi_fd_prestat_dir_name(fd, name, len) != 0 {
+                    break;
+                }
+                store8(wrapping_add(name, len), 0);
+                let e = ws(wrapping_add(wrapping_add(WS_PRE, 8), wrapping_mul(n, 24)));
+                store64(e, fd);
+                store64(wrapping_add(e, 8), name);
+                store64(wrapping_add(e, 16), len);
+                n = wrapping_add(n, 1);
+            }
+            fd = wrapping_add(fd, 1);
+        }
+        store64(ws(WS_PRE), n);
+        return n;
+    }
+
+    // The preopened directory `path` is under, its length of `path` in the
+    // scratch word after the entry, or 0.
+    #[no_alloc]
+    fn wasi_dir_of(int path) -> int {
+        let best = 0;
+        let best_len = -1;
+        let i = 0;
+        while i < load64(ws(WS_PRE)) {
+            let e = ws(wrapping_add(wrapping_add(WS_PRE, 8), wrapping_mul(i, 24)));
+            let name = load64(wrapping_add(e, 8));
+            let len = load64(wrapping_add(e, 16));
+            while len > 1 && load8(wrapping_add(name, wrapping_sub(len, 1))) == 47 {
+                len = wrapping_sub(len, 1);
+            }
+            let m = -1;
+            if load8(path) != 47 {
+                // A relative path: under the one named `.`.
+                if len == 1 && load8(name) == 46 {
+                    m = 0;
+                }
+            } else if wasi_memcmp(name, path, len) == 0 {
+                let c = load8(wrapping_add(path, len));
+                if c == 0 || c == 47 || (len == 1 && load8(name) == 47) {
+                    m = len;
+                }
+            }
+            if m > best_len {
+                best = e;
+                best_len = m;
+            }
+            i = wrapping_add(i, 1);
+        }
+        store64(ws(wrapping_add(WS_SCRATCH, 8)), best_len);
+        return best;
+    }
+
+    // `open` with Linux's flags, under a preopened directory.
+    #[no_alloc]
+    fn wasi_open(int path, int flags, int mode) -> int {
+        let dir = wasi_dir_of(path);
+        if dir == 0 {
+            store32(ws(WS_ERRNO), 2);
+            return -1;
+        }
+        let rel = wrapping_add(path, load64(ws(wrapping_add(WS_SCRATCH, 8))));
+        while load8(rel) == 47 {
+            rel = wrapping_add(rel, 1);
+        }
+        let n = 0;
+        while load8(wrapping_add(rel, n)) != 0 {
+            n = wrapping_add(n, 1);
+        }
+        if n == 0 {
+            rel = em_text(MSG_WASI_DOT);
+            n = 1;
+        }
+        let fd = load64(dir);
+        let st = ws(WS_SCRATCH);
+        if wasi_fd_fdstat_get(fd, st) != 0 {
+            store32(ws(WS_ERRNO), 13);
+            return -1;
+        }
+        let rights = load64(wrapping_add(st, 16));
+        let base = rights;
+        let access = flags & 3;
+        if access == 0 {
+            // Not the rights to write: the host opens it for reading.
+            base = base & wrapping_neg(1 + 64 + 256 + 4194304 + 1);
+        } else if access == 1 {
+            base = base & wrapping_neg(2 + 16384 + 1);
+        }
+        let o = 0;
+        if flags & 64 != 0 {
+            o = o | 1;
+        }
+        if flags & 65536 != 0 {
+            o = o | 2;
+        }
+        if flags & 128 != 0 {
+            o = o | 4;
+        }
+        if flags & 512 != 0 {
+            o = o | 8;
+        }
+        let fdflags = 0;
+        if flags & 1024 != 0 {
+            fdflags = 1;
+        }
+        let follow = 1;
+        if flags & 131072 != 0 {
+            follow = 0;
+        }
+        let out = wrapping_add(st, 64);
+        let e = wasi_path_open(fd, follow, rel, n, o, base, rights, fdflags, out);
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        return load32(out);
+    }
+
+    // No sockets and no processes in WASI preview 1: each call fails with
+    // `ENOSYS`, which the program sees as an I/O error.
+    #[no_alloc]
+    fn wasi_nosys() -> int {
+        store32(ws(WS_ERRNO), 38);
+        return -1;
+    }
+
+    #[no_alloc]
+    fn wasi_socket(int family, int kind, int protocol) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_connect(int fd, int a, int n) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_bind(int fd, int a, int n) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_listen(int fd, int backlog) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_accept(int fd, int a, int n) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_shutdown(int fd, int how) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_sendto(int fd, int p, int n, int flags, int a, int len) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_recvfrom(int fd, int p, int n, int flags, int a, int len) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_setsockopt(int fd, int level, int name, int p, int n) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_getsockopt(int fd, int level, int name, int p, int n) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_getsockname(int fd, int a, int n) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_getpeername(int fd, int a, int n) -> int {
+        return wasi_nosys();
+    }
+
+    // `EAI_SYSTEM`, with `errno` set.
+    #[no_alloc]
+    fn wasi_getaddrinfo(int name, int service, int hints, int out) -> int {
+        let _ = wasi_nosys();
+        return -11;
+    }
+
+    #[no_alloc]
+    fn wasi_freeaddrinfo(int list) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_inet_pton(int family, int text, int to) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_inet_ntop(int family, int a, int to, int n) -> int {
+        let _ = wasi_nosys();
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pipe(int fds) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_kill(int pid, int sig) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_waitpid(int pid, int status, int flags) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_waitid(int which, int id, int info, int flags) -> int {
+        return wasi_nosys();
+    }
+
+    // `posix_spawn` returns the error itself.
+    #[no_alloc]
+    fn wasi_posix_spawn(int pid, int path, int actions, int attr, int argv, int envp) -> int {
+        return 38;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawn_file_actions_init(int a) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawn_file_actions_destroy(int a) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawn_file_actions_adddup2(int a, int fd, int to) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawn_file_actions_addopen(int a, int fd, int path, int flags, int mode) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawn_file_actions_addchdir_np(int a, int path) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawnattr_init(int a) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawnattr_destroy(int a) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawnattr_setflags(int a, int flags) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawnattr_setpgroup(int a, int group) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawnattr_setsigdefault(int a, int set) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawnattr_setsigmask(int a, int set) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_attr_setstacksize(int a, int n) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_store16(int at, int v) {
+        store8(at, v & 255);
+        store8(wrapping_add(at, 1), (v >> 8) & 255);
+    }
+
+    // No permission bits in WASI.
+    #[no_alloc]
+    fn wasi_fchmod(int fd, int mode) -> int {
+        return 0;
+    }
+
+    // The two paths a call names: where each one's relative part and its
+    // length are, from `WS_REL`.
+    const WS_REL = 912;
+
+    // The preopened directory `path` is under, with its part under it at
+    // `WS_REL + 16 * slot`; -1 with `errno` when none holds it.
+    #[no_alloc]
+    fn wasi_at(int path, int slot) -> int {
+        let dir = wasi_dir_of(path);
+        if dir == 0 {
+            store32(ws(WS_ERRNO), 2);
+            return -1;
+        }
+        let rel = wrapping_add(path, load64(ws(wrapping_add(WS_SCRATCH, 8))));
+        while load8(rel) == 47 {
+            rel = wrapping_add(rel, 1);
+        }
+        let n = wasi_strlen(rel);
+        if n == 0 {
+            rel = em_text(MSG_WASI_DOT);
+            n = 1;
+        }
+        let at = ws(wrapping_add(WS_REL, wrapping_mul(slot, 16)));
+        store64(at, rel);
+        store64(wrapping_add(at, 8), n);
+        return load64(dir);
+    }
+
+    #[no_alloc]
+    fn wasi_rel(int slot) -> int {
+        return load64(ws(wrapping_add(WS_REL, wrapping_mul(slot, 16))));
+    }
+
+    #[no_alloc]
+    fn wasi_rel_len(int slot) -> int {
+        return load64(ws(wrapping_add(WS_REL, wrapping_add(wrapping_mul(slot, 16), 8))));
+    }
+
+    // 0, or -1 with `errno` of WASI's error `e`.
+    #[no_alloc]
+    fn wasi_done(int e) -> int {
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_mkdir(int path, int mode) -> int {
+        let fd = wasi_at(path, 0);
+        if fd < 0 {
+            return -1;
+        }
+        return wasi_done(wasi_path_create_directory(fd, wasi_rel(0), wasi_rel_len(0)));
+    }
+
+    #[no_alloc]
+    fn wasi_rmdir(int path) -> int {
+        let fd = wasi_at(path, 0);
+        if fd < 0 {
+            return -1;
+        }
+        return wasi_done(wasi_path_remove_directory(fd, wasi_rel(0), wasi_rel_len(0)));
+    }
+
+    #[no_alloc]
+    fn wasi_unlink(int path) -> int {
+        let fd = wasi_at(path, 0);
+        if fd < 0 {
+            return -1;
+        }
+        return wasi_done(wasi_path_unlink_file(fd, wasi_rel(0), wasi_rel_len(0)));
+    }
+
+    #[no_alloc]
+    fn wasi_rename(int from, int to) -> int {
+        let a = wasi_at(from, 0);
+        if a < 0 {
+            return -1;
+        }
+        let b = wasi_at(to, 1);
+        if b < 0 {
+            return -1;
+        }
+        return wasi_done(
+            wasi_path_rename(a, wasi_rel(0), wasi_rel_len(0), b, wasi_rel(1), wasi_rel_len(1)),
+        );
+    }
+
+    #[no_alloc]
+    fn wasi_symlink(int target, int link) -> int {
+        let fd = wasi_at(link, 0);
+        if fd < 0 {
+            return -1;
+        }
+        return wasi_done(
+            wasi_path_symlink(target, wasi_strlen(target), fd, wasi_rel(0), wasi_rel_len(0)),
+        );
+    }
+
+    #[no_alloc]
+    fn wasi_readlink(int path, int buf, int n) -> int {
+        let fd = wasi_at(path, 0);
+        if fd < 0 {
+            return -1;
+        }
+        let out = ws(WS_SCRATCH);
+        let e = wasi_path_readlink(fd, wasi_rel(0), wasi_rel_len(0), buf, n, out);
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        return load32(out);
+    }
+
+    // No resolving: WASI hands out no absolute names.
+    #[no_alloc]
+    fn wasi_realpath(int path, int buf) -> int {
+        let _ = wasi_nosys();
+        return 0;
+    }
+
+    // WASI's `filestat` as Linux's `struct statx`: the kind, the size, the
+    // modification time, the inode and the device. No permission bits: a
+    // directory is 0755, anything else 0644.
+    #[no_alloc]
+    fn wasi_statx_of(int fs, int st) -> int {
+        let _ = coil_wasm_fill(st, 0, 256);
+        let t = load8(wrapping_add(fs, 16));
+        let mode = 33188;
+        if t == 3 {
+            mode = 16877;
+        } else if t == 7 {
+            mode = 41471;
+        } else if t == 2 {
+            mode = 8612;
+        } else if t == 1 {
+            mode = 25012;
+        } else if t == 5 || t == 6 {
+            mode = 49572;
+        }
+        store32(st, 2047);
+        store32(wrapping_add(st, 16), load32(wrapping_add(fs, 24)));
+        wasi_store16(wrapping_add(st, 28), mode);
+        store64(wrapping_add(st, 32), load64(wrapping_add(fs, 8)));
+        store64(wrapping_add(st, 40), load64(wrapping_add(fs, 32)));
+        let times = 0;
+        while times < 4 {
+            // `atime`, `btime` (the change time), `ctime`, `mtime`.
+            let ns = load64(wrapping_add(fs, wrapping_add(40, wrapping_mul(times, 8))));
+            if times == 1 {
+                ns = load64(wrapping_add(fs, 56));
+            } else if times == 3 {
+                ns = load64(wrapping_add(fs, 48));
+            } else if times == 2 {
+                ns = load64(wrapping_add(fs, 56));
+            }
+            let at = wrapping_add(st, wrapping_add(64, wrapping_mul(times, 16)));
+            store64(at, coil_rt_udiv(ns, 1000000000));
+            store32(wrapping_add(at, 8), coil_rt_urem(ns, 1000000000));
+            times = wrapping_add(times, 1);
+        }
+        store64(wrapping_add(st, 136), load64(fs));
+        return 0;
+    }
+
+    // `statx` of a path under a preopened directory (`AT_FDCWD`), or of a
+    // descriptor (`AT_EMPTY_PATH`).
+    #[no_alloc]
+    fn wasi_statx(int dir, int path, int flags, int mask, int st) -> int {
+        let fs = wrapping_add(ws(WS_SCRATCH), 32);
+        let e = 0;
+        if flags & 4096 != 0 {
+            e = wasi_fd_filestat_get(dir, fs);
+        } else {
+            let fd = wasi_at(path, 0);
+            if fd < 0 {
+                return -1;
+            }
+            let follow = 1;
+            if flags & 256 != 0 {
+                follow = 0;
+            }
+            e = wasi_path_filestat_get(fd, follow, wasi_rel(0), wasi_rel_len(0), fs);
+        }
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        return wasi_statx_of(fs, st);
+    }
+
+    // A directory being read: its descriptor, the next entry's cookie, the
+    // buffer's bytes and where in them, the entry handed out (Linux's
+    // `struct dirent`, its name at `DIRENT_NAME`), then the buffer.
+    const WD_FD = 0;
+
+    const WD_COOKIE = 8;
+
+    const WD_USED = 16;
+
+    const WD_POS = 24;
+
+    const WD_ENTRY = 32;
+
+    const WD_BUF = 320;
+
+    const WD_ROOM = 4096;
+
+    #[no_alloc]
+    fn wasi_opendir(int path) -> int {
+        let fd = wasi_open(path, 65536, 0);
+        if fd < 0 {
+            return 0;
+        }
+        let d = wasi_calloc(1, wrapping_add(WD_BUF, WD_ROOM));
+        if d == 0 {
+            let _ = wasi_fd_close(fd);
+            store32(ws(WS_ERRNO), 12);
+            return 0;
+        }
+        store64(d, fd);
+        store64(wrapping_add(d, WD_POS), WD_ROOM);
+        store64(wrapping_add(d, WD_USED), WD_ROOM);
+        return d;
+    }
+
+    #[no_alloc]
+    fn wasi_readdir(int d) -> int {
+        let buf = wrapping_add(d, WD_BUF);
+        while true {
+            let pos = load64(wrapping_add(d, WD_POS));
+            let used = load64(wrapping_add(d, WD_USED));
+            let whole = false;
+            if wrapping_add(pos, 24) <= used {
+                let n = load32(wrapping_add(buf, wrapping_add(pos, 16)));
+                whole = wrapping_add(wrapping_add(pos, 24), n) <= used;
+            }
+            if !whole {
+                // A short read was the last.
+                if used < WD_ROOM {
+                    return 0;
+                }
+                let out = ws(WS_SCRATCH);
+                let e = wasi_fd_readdir(
+                    load64(d),
+                    buf,
+                    WD_ROOM,
+                    load64(wrapping_add(d, WD_COOKIE)),
+                    out,
+                );
+                if e != 0 {
+                    let _ = wasi_errno(e);
+                    return 0;
+                }
+                store64(wrapping_add(d, WD_USED), load32(out));
+                store64(wrapping_add(d, WD_POS), 0);
+                if load32(out) == 0 {
+                    return 0;
+                }
+                let n = load32(wrapping_add(buf, 16));
+                if wrapping_add(24, n) > load32(out) {
+                    // A name longer than the buffer.
+                    store32(ws(WS_ERRNO), 36);
+                    return 0;
+                }
+            } else {
+                let at = wrapping_add(buf, pos);
+                let n = load32(wrapping_add(at, 16));
+                store64(wrapping_add(d, WD_COOKIE), load64(at));
+                store64(wrapping_add(d, WD_POS), wrapping_add(wrapping_add(pos, 24), n));
+                let entry = wrapping_add(d, WD_ENTRY);
+                if n > 255 {
+                    n = 255;
+                }
+                store64(entry, load64(wrapping_add(at, 8)));
+                store64(wrapping_add(entry, 8), load64(at));
+                wasi_store16(
+                    wrapping_add(entry, 16),
+                    wrapping_add(DIRENT_NAME, wrapping_add(n, 1)),
+                );
+                store8(wrapping_add(entry, 18), 0);
+                let _ = coil_wasm_copy(wrapping_add(entry, DIRENT_NAME), wrapping_add(at, 24), n);
+                store8(wrapping_add(entry, wrapping_add(DIRENT_NAME, n)), 0);
+                return entry;
+            }
+        }
+    }
+
+    #[no_alloc]
+    fn wasi_closedir(int d) -> int {
+        let e = wasi_fd_close(load64(d));
+        let _ = wasi_free(d);
+        return wasi_done(e);
+    }
+
+    // The helpers compiled wasm code calls where native code does the
+    // work itself.
+
+    // `coil_native_call_pc(ctx, pc, words, n)`: call body `pc` on `n`
+    // words.
+    #[no_alloc]
+    fn wasm_call_pc(int ctx, int pc, int words, int n) -> int {
+        return call_value(ctx, pc, words, n, 0);
+    }
+
+    // `coil_native_call_apply(ctx, callee, args, n, dicts)`: a call of a
+    // function value, as `call_value`.
+    #[no_alloc]
+    fn wasm_call_apply(int ctx, int callee, int args, int n, int dicts) -> int {
+        return call_value(ctx, callee, args, n, dicts);
+    }
+
+    // `coil_native_int_op(ctx, op, a, b)`: `*`, `/`, `%`, `<<`, `>>` and
+    // `**` that may trap (`machine::native::WASM_INT_*`), with the codes of
+    // `TRAP_OVERFLOW`, `TRAP_DIV_ZERO` and a shift's.
+    #[no_alloc]
+    fn wasm_int_op(int ctx, int op, int a, int b) -> int {
+        let trap = 0;
+        let r = 0;
+        if op == 0 {
+            if mul_fits(a, b) {
+                r = wrapping_mul(a, b);
+            } else {
+                trap = 1;
+            }
+        } else if op == 1 || op == 2 {
+            if b == 0 {
+                trap = 2;
+            } else if b == -1 {
+                if op == 1 {
+                    if a == -9223372036854775807 - 1 {
+                        trap = 1;
+                    } else {
+                        r = wrapping_neg(a);
+                    }
+                }
+            } else if op == 1 {
+                r = coil_rt_sdiv(a, b);
+            } else {
+                r = coil_rt_srem(a, b);
+            }
+        } else if op == 3 || op == 4 {
+            if b < 0 || b > 63 {
+                trap = 4;
+            } else if op == 3 {
+                r = a << b;
+            } else {
+                r = a >> b;
+            }
+        } else {
+            let out = ws(WS_SCRATCH);
+            trap = int_pow(a, b, out);
+            r = load64(out);
+        }
+        if trap != 0 {
+            unwind(ctx, trap, LAYOUT_NO_SITE);
+            return 0;
+        }
+        return r;
+    }
+
+    // `coil_native_probe`: route checks of a test build; none here.
+    #[no_alloc]
+    fn wasm_probe(int ctx, int id) -> int {
+        return 0;
+    }
+
+    // `CowPin`: pin an instance or an array while a body writes through a
+    // view of it, as native code does in place. 1 when it was pinned.
+    #[no_alloc]
+    fn wasm_cow_pin(int ctx, int word) -> int {
+        let o = word & -2;
+        if o == 0 {
+            return 0;
+        }
+        let k = load8(o);
+        if k != KIND_INSTANCE && k != KIND_ARRAY {
+            return 0;
+        }
+        let at = wrapping_add(o, LAYOUT_HEADER_FLAGS);
+        let bits = load8(at);
+        store8(at, bits | LAYOUT_FLAG_PINNED);
+        if bits & LAYOUT_FLAG_PINNED != 0 {
+            return 1;
+        }
+        return 0;
+    }
+
+    // `CowUnpin`: unpin unless the `CowPin` found it pinned (`saved`).
+    #[no_alloc]
+    fn wasm_cow_unpin(int ctx, int word, int saved) -> int {
+        let o = word & -2;
+        if saved != 0 || o == 0 {
+            return 0;
+        }
+        let k = load8(o);
+        if k == KIND_INSTANCE || k == KIND_ARRAY {
+            let at = wrapping_add(o, LAYOUT_HEADER_FLAGS);
+            store8(at, load8(at) & wrapping_sub(255, LAYOUT_FLAG_PINNED));
+        }
+        return 0;
+    }
+
+    // A field or payload word compiled code could not read in place: the
+    // word is no instance or enum with that slot.
+    #[no_alloc]
+    fn wasm_product_load(int ctx, int addr, int slot) -> int {
+        unwind(ctx, 5, LAYOUT_NO_SITE);
+        return 0;
+    }
+
+    // Copy-on-write reports are the Rust runtime's (`COIL_COW_REPORT`).
+    #[no_alloc]
+    fn wasm_cow_mark(int ctx) -> int {
+        return -1;
+    }
+
+    #[no_alloc]
+    fn wasm_cow_note(int ctx, int mark, int site) -> int {
+        return 0;
+    }
+}
+
+// ---------------------------------------------------------------------
 // Stopping (`machine::thread::stop_calls`): once a `signal` handler ends
 // the program, every thread's stack limit is -1 (`stop_request`), so
 // what it runs traps at its next call or loop header and unwinds, each

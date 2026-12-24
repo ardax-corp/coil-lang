@@ -21,6 +21,7 @@ fn in_process() -> LinkInputs {
         aot: true,
         no_aot: false,
         runtime: RuntimeKind::Coil,
+        wasm_coil: false,
         emit: Emit::Exe,
         statics: Vec::new(),
         shared: Vec::new(),

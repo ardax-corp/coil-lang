@@ -162,6 +162,14 @@ pub struct Env {
     pub collect_pair: Option<(usize, u32)>,
     pub chain: Option<Chain>,
     pub helpers: HashMap<&'static str, u32>,
+    /// The module runs on the runtime written in Coil
+    /// (`crate::coil_rt`): no interpreter to fall back on and no parking,
+    /// and an entry takes its context and words as `i64`s.
+    pub coil_rt: bool,
+    /// The helpers the code calls, by name ([`Env::helper`]).
+    pub used: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    /// The host natives the code calls through `coil_native_host`.
+    pub hosts: std::cell::RefCell<std::collections::BTreeSet<u16>>,
     pub ctx_bail: u32,
     pub ctx_ret_hi: u32,
     pub ctx_gc_due: u32,
@@ -203,6 +211,16 @@ pub struct Env {
     pub sp: u32,
     /// Where the code table's data is in memory (`crate::TABLE_DATA`).
     pub data_at: u32,
+}
+
+impl Env {
+    /// Helper `name`'s function, noted as used.
+    pub fn helper(&self, name: &str) -> u32 {
+        if !self.used.borrow().contains(name) {
+            self.used.borrow_mut().insert(name.to_string());
+        }
+        self.helpers[name]
+    }
 }
 
 /// What a body's callers need of it.
@@ -263,6 +281,31 @@ pub fn refusal(f: &MirFunc) -> Option<String> {
         }
     }
     None
+}
+
+/// [`refusal`] on the runtime written in Coil, which has no parked frames
+/// in a module yet: generators and coroutines stay out.
+pub fn coil_rt_refusal(f: &MirFunc) -> Option<String> {
+    let coro = f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::Yield { .. } | MirInst::ResumeCoro { .. } | MirInst::DoneCoro { .. }));
+    if is_generator(f) || coro {
+        return Some("a generator or its resume (the Coil runtime for wasm parks no frames yet)".to_string());
+    }
+    if f.home_base.is_some() {
+        // A cleanup pad: its homes are the record the runtime keeps
+        // (`coil_rt::defer`), whose address its entry passes in.
+        if f.cleanup.is_some() || !f.params.is_empty() {
+            return Some("a cleanup pad with parameters or a `defer` of its own".to_string());
+        }
+        let mut f = f.clone();
+        f.home_base = None;
+        return refusal(&f);
+    }
+    refusal(f)
+}
+
+/// A cleanup pad on the runtime written in Coil ([`coil_rt_refusal`]).
+fn coil_rt_pad(env: &Env, f: &MirFunc) -> bool {
+    env.coil_rt && f.home_base.is_some()
 }
 
 // The mask is by lane for a wide tuple. Bind the same flat shape on
@@ -635,7 +678,10 @@ impl<'a> Lower<'a> {
         // the call counter, so a body with many arrays and calls does not
         // grow by their product.
         let calls = (views.len() > FEW_VIEWS).then(|| alloc(enc::I32, &mut locals));
-        let homes = (!f.homes.is_empty()).then(|| (alloc(enc::I32, &mut locals), (f.homes.len() * 8).next_multiple_of(16) as u32));
+        let homes = match coil_rt_pad(env, f) {
+            true => Some((alloc(enc::I32, &mut locals), 0)),
+            false => (!f.homes.is_empty()).then(|| (alloc(enc::I32, &mut locals), (f.homes.len() * 8).next_multiple_of(16) as u32)),
+        };
         let park = park_sites.map(|ps| Park {
             rp: alloc(enc::I32, &mut locals),
             rec: alloc(enc::I32, &mut locals),
@@ -713,7 +759,7 @@ impl<'a> Lower<'a> {
         self.c.global_get(sp).i32_const(16).i32_sub().local_tee(self.spt).global_set(sp);
         self.get(array);
         self.c.i64_const(i64::from(store)).local_get(self.spt);
-        self.c.call(self.env.helpers["coil_native_view"]);
+        self.c.call(self.env.helper("coil_native_view"));
         // The helper's state as the view's: plain (`want`), bytes,
         // singles or none.
         self.c.local_tee(self.t1).i64_const(machine::VIEW_PLAIN as i64).raw(enc::I64_EQ).if_();
@@ -857,7 +903,7 @@ impl<'a> Lower<'a> {
     fn bail(&mut self, code: u64, site: u64) {
         self.cancel_reverse();
         self.ctx();
-        self.c.i64_const(code as i64).i64_const(site as i64).call(self.env.helpers["coil_native_unwind"]);
+        self.c.i64_const(code as i64).i64_const(site as i64).call(self.env.helper("coil_native_unwind"));
         // The armed `defer`s run on the interpreter, from the homes.
         if let (Some((hp, _)), Some(pc), true) = (self.homes, self.pc, self.f.cleanup.is_some()) {
             self.ctx();
@@ -1022,7 +1068,7 @@ impl<'a> Lower<'a> {
         self.c.i32_const(rec as i32).i64_load(0).i64_eqz().if_();
         self.c.i32_const(rec as i32).i64_const(2);
         self.c.i64_const(i64::from(instance)).i64_const(i64::from(id)).i64_const(i64::from(kinds)).i64_const(n as i64).i32_const(rec as i32 + 8);
-        self.c.call(e.helpers["coil_native_inline_image"]);
+        self.c.call(e.helper("coil_native_inline_image"));
         self.c.raw(enc::I64_SUB).i64_store(0);
         self.c.end();
         self.c.i32_const(0).local_set(ok);
@@ -1112,7 +1158,7 @@ impl<'a> Lower<'a> {
     }
 
     fn call_helper(&mut self, name: &str) {
-        self.c.call(self.env.helpers[name]);
+        self.c.call(self.env.helper(name));
         self.drop_views();
     }
 
@@ -1172,7 +1218,7 @@ impl<'a> Lower<'a> {
             self.c.i32_const((self.f.homes.len() * 8) as i32).memory_copy();
         }
         self.c.local_get(rec).raw(enc::I64_EXTEND_I32_U);
-        self.c.call(self.env.helpers["coil_native_park_drop"]);
+        self.c.call(self.env.helper("coil_native_park_drop"));
         self.c.end();
     }
 
@@ -1187,7 +1233,7 @@ impl<'a> Lower<'a> {
         self.ctx();
         self.c.local_get(prec).raw(enc::I64_EXTEND_I32_U).i64_const(words as i64);
         self.c.local_get(ps).raw(enc::I64_EXTEND_I32_U).i64_const(i64::from(pc));
-        self.c.call(self.env.helpers["coil_native_park_frame"]);
+        self.c.call(self.env.helper("coil_native_park_frame"));
         self.c.raw(enc::I32_WRAP_I64).local_set(rec);
         for i in 0..self.f.types.len() {
             let l = self.loc[i];
@@ -1265,6 +1311,18 @@ impl<'a> Lower<'a> {
     /// Run this call on the interpreter (with every call it makes) and
     /// return what it returns.
     fn interp_fallback(&mut self, pc: u32) {
+        if self.env.coil_rt {
+            // No interpreter: past the budget the call stops as native
+            // code's does at its stack limit.
+            self.ctx();
+            self.c.i64_const(machine::native::TRAP_STACK as i64).i64_const(NO_SITE as i64);
+            self.call_helper("coil_native_unwind");
+            for _ in 0..self.words {
+                self.c.i64_const(0);
+            }
+            self.c.ret();
+            return;
+        }
         let params: Vec<_> = self.f.params.iter().map(|p| Some(*p)).collect();
         self.ctx();
         self.c.i64_const(i64::from(pc));
@@ -1321,8 +1379,11 @@ impl<'a> Lower<'a> {
             self.call_helper("coil_native_probe");
             self.c.drop_();
         }
-        // The homes, zeroed: every `defer` starts disarmed.
-        if let Some((hp, bytes)) = self.homes {
+        // A pad's homes: where its entry left their address.
+        if let (Some((hp, _)), true) = (self.homes, coil_rt_pad(self.env, self.f)) {
+            self.ctx();
+            self.c.i64_load(self.env.ctx_ret_hi).raw(enc::I32_WRAP_I64).local_set(hp);
+        } else if let Some((hp, bytes)) = self.homes {
             let sp = self.env.sp;
             self.c.global_get(sp).i32_const(bytes as i32).i32_sub().local_tee(hp).global_set(sp);
             for i in 0..self.f.homes.len() {
@@ -2027,7 +2088,7 @@ impl<'a> Lower<'a> {
         match self.homes {
             Some((hp, _)) => {
                 let at = Self::park_off(self.f.types.len()) as i32;
-                self.c.i64_const(self.park_words() as i64).call(e.helpers["coil_native_park_new"]);
+                self.c.i64_const(self.park_words() as i64).call(e.helper("coil_native_park_new"));
                 self.c.raw(enc::I32_WRAP_I64).local_set(prec);
                 self.c.local_get(prec).i32_const(at).i32_add().local_get(hp);
                 self.c.i32_const((self.f.homes.len() * 8) as i32).memory_copy();
@@ -2227,6 +2288,64 @@ impl<'a> Lower<'a> {
                             common::NUM_WRAPPING_SUB_ID => enc::I64_SUB,
                             _ => enc::I64_MUL,
                         });
+                    }
+                }
+                self.set(*dest);
+            }
+            // `mem::raw` on the runtime written in Coil (`crate::coil_rt`),
+            // which has no host natives: the access itself, on one thread.
+            MirInst::HostInvoke { dest, dest_hi: None, native_id, args, .. }
+                if self.env.coil_rt
+                    && matches!(
+                        (*native_id, args.len()),
+                        (common::MEM_LOAD8_ID | common::MEM_LOAD32_ID | common::MEM_LOAD64_ID, 1)
+                            | (common::MEM_STORE8_ID | common::MEM_STORE32_ID | common::MEM_STORE64_ID | common::MEM_FETCH_ADD64_ID, 2)
+                            | (common::MEM_CAS64_ID, 3)
+                    ) =>
+            {
+                let addr = |s: &mut Self| {
+                    s.get(args[0]);
+                    s.c.raw(enc::I32_WRAP_I64);
+                };
+                match *native_id {
+                    common::MEM_LOAD8_ID => {
+                        addr(self);
+                        self.c.i64_load8_u(0);
+                    }
+                    common::MEM_LOAD32_ID => {
+                        addr(self);
+                        self.c.i64_load32_u(0);
+                    }
+                    common::MEM_LOAD64_ID => {
+                        addr(self);
+                        self.c.i64_load_unaligned(0);
+                    }
+                    common::MEM_CAS64_ID => {
+                        addr(self);
+                        self.c.i64_load_unaligned(0).local_tee(self.t0);
+                        self.get(args[1]);
+                        self.c.raw(enc::I64_EQ).if_();
+                        addr(self);
+                        self.get(args[2]);
+                        self.c.i64_store(0).end().local_get(self.t0);
+                    }
+                    common::MEM_FETCH_ADD64_ID => {
+                        addr(self);
+                        self.c.i64_load_unaligned(0).local_set(self.t0);
+                        addr(self);
+                        self.c.local_get(self.t0);
+                        self.get(args[1]);
+                        self.c.raw(enc::I64_ADD).i64_store(0).local_get(self.t0);
+                    }
+                    id => {
+                        addr(self);
+                        self.get(args[1]);
+                        match id {
+                            common::MEM_STORE8_ID => self.c.i64_store8(0),
+                            common::MEM_STORE32_ID => self.c.i64_store32(0),
+                            _ => self.c.i64_store(0),
+                        };
+                        self.c.i64_const(0);
                     }
                 }
                 self.set(*dest);
@@ -3344,9 +3463,24 @@ impl<'a> Lower<'a> {
 pub fn entry_body(env: &Env, f: &MirFunc, func: u32) -> Vec<u8> {
     let mut c = Code::default();
     let words = ret_words(f);
+    // On the runtime written in Coil an entry is `(i64, i64) -> i64`, as
+    // its calls through a pointer are.
+    let wrap = |c: &mut Code| {
+        if env.coil_rt {
+            c.raw(enc::I32_WRAP_I64);
+        }
+    };
+    if coil_rt_pad(env, f) {
+        c.local_get(0);
+        wrap(&mut c);
+        c.local_get(1).i64_store(env.ctx_ret_hi);
+    }
     c.local_get(0);
+    wrap(&mut c);
     for (i, &p) in f.params.iter().enumerate() {
-        c.local_get(1).i64_load((i * 8) as u32);
+        c.local_get(1);
+        wrap(&mut c);
+        c.i64_load((i * 8) as u32);
         if ty_of(f, p) == MirTy::Bool {
             c.i64_const(0xff).raw(enc::I64_AND).i64_const(1).raw(enc::I64_EQ).raw(enc::I64_EXTEND_I32_U);
         }
@@ -3356,7 +3490,9 @@ pub fn entry_body(env: &Env, f: &MirFunc, func: u32) -> Vec<u8> {
     let mut out = Vec::new();
     if words == 2 {
         c.local_set(2);
-        c.local_get(0).local_get(2).i64_store(env.ctx_ret_hi);
+        c.local_get(0);
+        wrap(&mut c);
+        c.local_get(2).i64_store(env.ctx_ret_hi);
         out.extend_from_slice(&[1, 1, enc::I64]);
     } else {
         out.push(0);
