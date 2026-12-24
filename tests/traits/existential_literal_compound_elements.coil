@@ -63,3 +63,21 @@ test("a method call element") {
     let v: Vec<Weigh> = [format("%i", 10).len(), 0];
     assert!(v.len() == 2 && total(v) == 2);
 }
+
+fn take(Weigh w) -> int {
+    return w.weight();
+}
+
+test("a folded value packed at a let, an argument and a push") {
+    let a = 3;
+    let x: Weigh = a ** 1;
+    assert!(x.weight() == 3);
+    assert!(take(a ** 1) == 3);
+    let ws: Vec<Weigh> = Vec::new();
+    ws.push(a ** 1);
+    ws.push(match Option::Some(a + 1) {
+        Option::Some(z) => z,
+        default => 0,
+    });
+    assert!(total(ws) == 7);
+}
