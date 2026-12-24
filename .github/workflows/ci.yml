@@ -28,7 +28,7 @@ on:
 # don't fill the runner queue. Pushes to main share one group: the running
 # main run always finishes, and a newer push replaces any main run still
 # pending, so a burst of merges queues one run, not one per commit. edge.yml
-# builds from the newest green main run. cancel-closed-pr.yml joins the PR
+# builds every push to main on its own, without waiting for this workflow. cancel-closed-pr.yml joins the PR
 # group (`CI-<number>`) to cancel a closed PR's runs.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
