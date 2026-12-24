@@ -1870,6 +1870,41 @@ fn may_hold_mutable(ty: Option<&Ty>) -> bool {
     }
 }
 
+/// Whether no value of `ty` holds an object: a scalar, or a tuple,
+/// `Option`, `Result` or non-generic enum of such values, whose variants
+/// carry nothing else. `seen` holds the enums being checked, so a
+/// recursive one counts by its other payloads. Unknown types, classes,
+/// functions (a closure may hand back what it captured) and generic user
+/// enums count as holding one.
+fn holds_no_object(checker: &Checker, ty: Option<&Ty>, seen: &mut HashSet<String>) -> bool {
+    let Some(ty) = ty else { return false };
+    if let Some(inner) = ty.as_option() {
+        return holds_no_object(checker, Some(inner), seen);
+    }
+    if let Some((ok, err)) = ty.as_result() {
+        return holds_no_object(checker, Some(ok), seen) && holds_no_object(checker, Some(err), seen);
+    }
+    match ty {
+        Ty::Readonly(inner) => holds_no_object(checker, Some(inner), seen),
+        Ty::Tuple(items) => items.iter().all(|t| holds_no_object(checker, Some(t), seen)),
+        Ty::Constructor { owner, .. } => holds_no_object(checker, Some(owner), seen),
+        Ty::Sum { name, .. } | Ty::Con(name) => {
+            if crate::typechecking::ty::is_builtin_scalar(name) {
+                return true;
+            }
+            let Some(variants) = checker.enum_variants(name) else { return false };
+            if !seen.insert(name.clone()) {
+                return true;
+            }
+            variants
+                .iter()
+                .flat_map(|(_, _, payload)| payload)
+                .all(|t| crate::typechecking::ty::ftv_ty(t).is_empty() && holds_no_object(checker, Some(t), seen))
+        }
+        _ => false,
+    }
+}
+
 /// The parameters (bit `i` for parameter `i`) whose values `id` may
 /// reach: a parameter, a field, element or pattern binding read from one,
 /// or what a call returns when it was given one (a getter may return
@@ -3578,7 +3613,7 @@ impl Cx<'_> {
         // call's other arguments give it nothing shared to reach, as for an
         // owned local ([`owned_locals`]).
         let body = &self.module.bodies[w.index];
-        let others_inert = || args.iter().all(|&a| inert(body, a) || self.is_owned(w, a));
+        let others_inert = || args.iter().all(|&a| self.inert_arg(w, a));
         let mut all_owned = true;
         for j in 0..64 {
             if callee.mutates & (1 << j) == 0 {
@@ -3600,6 +3635,31 @@ impl Cx<'_> {
             ..callee
         };
         (cost, 0)
+    }
+
+    /// Whether the argument `id` gives a callee nothing shared to reach:
+    /// [`inert`] or owned here, a value of a type that holds no object
+    /// ([`holds_no_object`]: `Sh::B(1)`, `(3, 9)`, `none()`), or a variant,
+    /// tuple or object made of such values (`Hold::H(new Cell(1))`), so a
+    /// value made as it is passed beside it stays the callee's alone
+    /// (#3640).
+    fn inert_arg(&self, w: &Walk<'_>, id: HirId) -> bool {
+        let body = &self.module.bodies[w.index];
+        if inert(body, id) || self.is_owned(w, id) {
+            return true;
+        }
+        let e = body.expr(id);
+        if holds_no_object(self.checker, e.ty.as_ref(), &mut HashSet::new()) {
+            return true;
+        }
+        match &e.kind {
+            HirKind::Named { value, .. } => self.inert_arg(w, *value),
+            HirKind::Make {
+                kind: MakeKind::Variant { .. } | MakeKind::Array | MakeKind::Tuple | MakeKind::Class(_) | MakeKind::Record(_),
+                args,
+            } => args.iter().all(|a| self.inert_arg(w, *a)),
+            _ => false,
+        }
     }
 
     /// The summary of the function value `id` evaluates to, when known.
