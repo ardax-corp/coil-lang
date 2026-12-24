@@ -2750,6 +2750,38 @@ impl DiagnosticSink for CountedSink {
     }
 }
 
+/// `C` of `module::C`.
+fn short_name(fqn: &str) -> &str {
+    fqn.rsplit("::").next().unwrap_or(fqn)
+}
+
+/// The result cache's view of one `compute_consts` request.
+#[derive(Default)]
+struct ConstCache {
+    dir: Option<PathBuf>,
+    /// Each const's entry key, when it is cached.
+    keys: Vec<Option<String>>,
+    /// The cached value a recomputed const had (`--comptime-refresh`).
+    old: Vec<Option<common::HeapSnapshot>>,
+    /// This program's type keys by id, their ids by key, class field counts.
+    types: Option<HashMap<u32, String>>,
+    ids: HashMap<String, u32>,
+    fields: HashMap<u32, usize>,
+}
+
+impl ConstCache {
+    /// `entry`'s value with this program's type ids, in static `slot`.
+    fn snapshot(&self, entry: &crate::comptime_cache::Entry, slot: u32) -> Option<common::HeapSnapshot> {
+        let crate::comptime_cache::Value::Snapshot { types, words } = &entry.value else { return None };
+        let mut snapshot = common::HeapSnapshot::decode(words).ok()?;
+        if snapshot.statics.len() != 1 || !crate::comptime_cache::remap(&mut snapshot, types, &self.ids, &self.fields) {
+            return None;
+        }
+        snapshot.statics[0].0 = slot;
+        Some(snapshot)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -3165,37 +3197,5 @@ fn main() {
             errors.iter().any(|m| m.contains("`#[ffi]` is not supported")),
             "typecheck_project must reject #[ffi], got {errors:?}"
         );
-    }
-}
-
-/// `C` of `module::C`.
-fn short_name(fqn: &str) -> &str {
-    fqn.rsplit("::").next().unwrap_or(fqn)
-}
-
-/// The result cache's view of one `compute_consts` request.
-#[derive(Default)]
-struct ConstCache {
-    dir: Option<PathBuf>,
-    /// Each const's entry key, when it is cached.
-    keys: Vec<Option<String>>,
-    /// The cached value a recomputed const had (`--comptime-refresh`).
-    old: Vec<Option<common::HeapSnapshot>>,
-    /// This program's type keys by id, their ids by key, class field counts.
-    types: Option<HashMap<u32, String>>,
-    ids: HashMap<String, u32>,
-    fields: HashMap<u32, usize>,
-}
-
-impl ConstCache {
-    /// `entry`'s value with this program's type ids, in static `slot`.
-    fn snapshot(&self, entry: &crate::comptime_cache::Entry, slot: u32) -> Option<common::HeapSnapshot> {
-        let crate::comptime_cache::Value::Snapshot { types, words } = &entry.value else { return None };
-        let mut snapshot = common::HeapSnapshot::decode(words).ok()?;
-        if snapshot.statics.len() != 1 || !crate::comptime_cache::remap(&mut snapshot, types, &self.ids, &self.fields) {
-            return None;
-        }
-        snapshot.statics[0].0 = slot;
-        Some(snapshot)
     }
 }
