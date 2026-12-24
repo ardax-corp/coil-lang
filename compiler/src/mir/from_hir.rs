@@ -10218,9 +10218,6 @@ impl Lower<'_> {
                 }
                 for ((sub, &w), t) in subs.iter().zip(&words).zip(&field_tys) {
                     if let Some(sub) = sub {
-                        if matches!(sub, HirPat::Variant { .. }) && self.cx.niche(t).is_some() {
-                            return Err("nested niche pattern".into());
-                        }
                         self.nested_test(sub, w, t, miss)?;
                     }
                 }
@@ -10284,6 +10281,9 @@ impl Lower<'_> {
                 Ok(())
             }
             HirPat::Variant { enum_name, variant, tag, fields } => {
+                if let Some(niche) = self.cx.niche(ty) {
+                    return self.niche_test(enum_name, variant, fields, v, ty, niche, miss);
+                }
                 if let Some(lit) = self.cx.scalar_variant(enum_name, variant) {
                     let Some(miss) = miss else {
                         return Ok(());
@@ -10322,11 +10322,6 @@ impl Lower<'_> {
                 }
                 for ((sub, w), t) in subs.iter().zip(words).zip(&field_tys) {
                     if let Some(sub) = sub {
-                        // A niche-word payload tests as its own layout; only
-                        // boxed and scalar payloads are tested here.
-                        if matches!(sub, HirPat::Variant { .. }) && self.cx.niche(t).is_some() {
-                            return Err("nested niche pattern".into());
-                        }
                         self.nested_test(sub, w, t, miss)?;
                     }
                 }
@@ -10334,6 +10329,83 @@ impl Lower<'_> {
             }
             _ => Err("match arm pattern".into()),
         }
+    }
+
+    /// [`Self::nested_test`] of a variant pattern against a pointer-niche
+    /// word `v` of type `ty`, tested by its layout as [`Self::match_niche`]
+    /// does: the zero word (or the `Err` bit) picks the side, then the
+    /// payload, read back as its heap word, tests its own sub-pattern.
+    #[allow(clippy::too_many_arguments)]
+    fn niche_test(
+        &mut self,
+        enum_name: &str,
+        variant: &str,
+        fields: &HirPatFields,
+        v: ValueId,
+        ty: &Ty,
+        niche: MirTy,
+        miss: Option<BlockId>,
+    ) -> Result<(), Refusal> {
+        if self.b.value_ty(v) != niche {
+            return Err("nested niche word".into());
+        }
+        let ty = strip_readonly(ty);
+        let option = crate::typechecking::ty::is_option_ty(ty);
+        let payload_side = match niche {
+            MirTy::NicheRes => "Ok",
+            _ if option => "Some",
+            _ => "Err",
+        };
+        // `Err` of a niche `Result` is its pointer with the low bit set.
+        let untag = niche == MirTy::NicheRes && variant == "Err";
+        if let Some(miss) = miss {
+            let other = if niche == MirTy::NicheRes {
+                let one = self.b.ins_const(MirConst::I64(1)).map_err(mir)?;
+                let bit = self.b.ins_binop(MirBinOp::BitAnd, v, one).map_err(mir)?;
+                let zero = self.b.ins_const(MirConst::I64(0)).map_err(mir)?;
+                self.b.ins_cmp(MirCmpOp::Ne, bit, zero).map_err(mir)?
+            } else {
+                self.b.ins_not(v).map_err(mir)?
+            };
+            let next = self.b.create_block();
+            if variant == payload_side {
+                self.b.branch(other, miss, next).map_err(mir)?;
+            } else {
+                self.b.branch(other, next, miss).map_err(mir)?;
+            }
+            self.switch(next);
+        }
+        let subs = self.sub_patterns(enum_name, variant, fields);
+        let carries = variant == payload_side || untag;
+        let sub = match subs.as_slice() {
+            [] | [None] | [Some(HirPat::Wild)] => return Ok(()),
+            // The zero side's payload is `()`: a binding reads nothing.
+            [Some(HirPat::Bind(_))] if !carries => return Ok(()),
+            [Some(sub)] if carries => *sub,
+            _ => return Err("payload pattern".into()),
+        };
+        let inner = if option {
+            crate::typechecking::ty::option_inner(ty)
+        } else {
+            crate::typechecking::ty::result_ok_err(ty).map(|(ok, err)| if variant == "Ok" { ok } else { err })
+        }
+        .ok_or("niche payload type")?;
+        if is_unit(&inner) {
+            return Ok(());
+        }
+        let payload = if untag {
+            let one = self.b.ins_const(MirConst::I64(1)).map_err(mir)?;
+            let x = self.b.ins_binop(MirBinOp::Xor, v, one).map_err(mir)?;
+            self.spec.extend([one, x]);
+            x
+        } else {
+            v
+        };
+        let cast = self.b.ins_cast(MirCastKind::Word, MirTy::HeapRef, payload).map_err(mir)?;
+        self.word_src.insert(cast, payload);
+        self.spec.insert(cast);
+        self.unniche.insert(cast, (v, untag));
+        self.nested_test(sub, cast, &inner, miss)
     }
 
     /// The variant a pointer-niche word carries as its payload, and the

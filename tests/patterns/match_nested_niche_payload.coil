@@ -62,3 +62,29 @@ test("Result payloads of a niche scrutinee") {
     assert!(res(Result::Err(Sh::A)) == 4, "err A");
     assert!(res(Result::Err(Sh::B(0))) == 5, "err B falls to default");
 }
+
+class P {
+    pub x: int,
+}
+
+enum Up {
+    W(Result<(), Sh>),
+    Q(Option<P>),
+}
+
+fn up(Up u) -> int {
+    return match u {
+        Up::W(Result::Err(Sh::B(n))) => n,
+        Up::W(Result::Ok(_)) => 7,
+        Up::Q(Option::Some(p)) => p.x,
+        default => 3,
+    };
+}
+
+test("a unit Result niche and a class payload") {
+    assert!(up(Up::W(Result::Err(Sh::B(9)))) == 9, "err B");
+    assert!(up(Up::W(Result::Err(Sh::A))) == 3, "err A falls to default");
+    assert!(up(Up::W(Result::Ok(()))) == 7, "ok");
+    assert!(up(Up::Q(Option::Some(new P(11)))) == 11, "some");
+    assert!(up(Up::Q(Option::None)) == 3, "none");
+}
