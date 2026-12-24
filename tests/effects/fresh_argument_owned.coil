@@ -1,0 +1,64 @@
+// A value made right where it is passed (`Vec::new()`, a literal, `new`)
+// is the caller's own, as a local bound to one is: a callee that changes
+// only that parameter costs the caller no `mutate`, so a `const` and a
+// `comptime` fold the call (#3640, #1648).
+use tests::assert;
+
+class Cell {
+    pub v: int,
+}
+
+fn pop_or(Vec<int> a1) -> int {
+    return a1.pop() ?? 2;
+}
+
+fn set_first(Vec<int> a1) -> int {
+    a1[0] = 3;
+    return a1[0];
+}
+
+fn bump(Cell c) -> int {
+    c.v = c.v + 1;
+    return c.v;
+}
+
+fn from_new() -> int {
+    return pop_or(Vec::new());
+}
+
+fn from_literal() -> int {
+    return pop_or([5, 6]) + set_first([1]);
+}
+
+fn from_class() -> int {
+    return bump(new Cell(4));
+}
+
+fn pure_caller() -> int uses {} {
+    return pop_or(Vec::new()) + bump(new Cell(1));
+}
+
+const CN: int = from_new();
+
+const CL: int = from_literal();
+
+const CC: int = from_class();
+
+const CD: int = pop_or(Vec::new());
+
+test("a const passes a fresh value to a callee that changes it") {
+    assert!(CN == 2);
+    assert!(CL == 9);
+    assert!(CC == 5);
+    assert!(CD == 2);
+}
+
+test("comptime passes a fresh value to a callee that changes it") {
+    let k = comptime from_literal();
+    let c = comptime set_first([7, 8]);
+    assert!(k == 9 && c == 3);
+}
+
+test("a uses {} caller passes fresh values") {
+    assert!(pure_caller() == 4);
+}
