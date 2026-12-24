@@ -3268,18 +3268,22 @@ fn embedded_hooks() -> &'static [MirFunc; 5] {
     })
 }
 
-/// With a `drop` in the program, the bodies that decrement a frame's word
-/// (`RcDec`): a last owner there puts a `drop` object on the heap's due
-/// list, and the body runs it before it returns. They may run code, so
-/// they count as moving arrays and collecting. A program without a `drop`
-/// polls nowhere.
+/// With a `drop` in the program, the bodies that may let go of an
+/// object's last owner (`MirInst::may_release`: a decrement, a store over
+/// a reference, a host native such as `vec_clear`): a last owner there puts
+/// a `drop` object on the heap's due list, and the body runs it right
+/// after that op ([`Lower::release_poll`], #3524, #3536) and before it
+/// returns (#3209). They may run code, so they count as moving arrays and
+/// collecting. A strategy's hooks, which native code emits in place, never
+/// poll. A program without a `drop` polls nowhere.
 fn drop_polls(bodies: &[NativeBody], ok: &HashMap<usize, Vec<usize>>) -> HashSet<usize> {
     if !bodies.iter().any(|b| b.name.ends_with("::drop") && b.mir.params.len() == 1) {
         return HashSet::default();
     }
     ok.keys()
         .copied()
-        .filter(|&i| bodies[i].mir.blocks.iter().flat_map(|b| &b.insts).any(|inst| matches!(inst, MirInst::RcDec { .. })))
+        .filter(|&i| !compiler::macros::is_memory_hook(&bodies[i].name))
+        .filter(|&i| bodies[i].mir.blocks.iter().flat_map(|b| &b.insts).any(MirInst::may_release))
         .collect()
 }
 
@@ -7836,6 +7840,28 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(go);
     }
 
+    /// After an op that may let go of an object's last owner
+    /// ([`Plan::drop_polls`]): when the `drop` it owes is due (or a
+    /// collection), run it here, where that owner went. Its code may resize
+    /// an array, so every view is taken again.
+    fn release_poll(&mut self) {
+        let cx = self.cx();
+        let due = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_GC_DUE);
+        let cold = self.b.create_block();
+        let go = self.b.create_block();
+        self.b.ins().brif(due, cold, &[], go, &[]);
+        self.b.set_cold_block(cold);
+        self.b.switch_to_block(cold);
+        let prev = self.push_call();
+        let cx = self.cx();
+        self.b.ins().call(self.collect, &[cx]);
+        self.pop_call(prev);
+        self.drop_views();
+        self.bail_on_helper();
+        self.b.ins().jump(go, &[]);
+        self.b.switch_to_block(go);
+    }
+
     /// After an op that may move an array's storage (a push, a host or runtime
     /// call), when other values may name the same array: every view reads
     /// through the helpers until its value is defined again.
@@ -10421,6 +10447,10 @@ impl<'a> Lower<'a> {
         self.anchored.clear();
         self.vectors.clear();
         let mut ii = 0;
+        let polls = self.body_index.is_some_and(|i| self.plan.drop_polls.contains(&i));
+        // A `may_release` op's poll, owed until the count bookkeeping after
+        // it is done ([`MirInst::defers_release_poll`]).
+        let mut owed = false;
         let memory_join = self.pair_memory(f);
         if self.packed_sum(f) {
             ii = blk.insts.len();
@@ -10434,6 +10464,10 @@ impl<'a> Lower<'a> {
         }
         while ii < blk.insts.len() {
             let inst = &blk.insts[ii];
+            if owed && !inst.defers_release_poll() {
+                self.release_poll();
+                owed = false;
+            }
             // An element update checks its element once: in view, both
             // the read and the store run unchecked; otherwise both as
             // they are.
@@ -10470,6 +10504,7 @@ impl<'a> Lower<'a> {
                 self.b.switch_to_block(cont);
                 // What either copy found stays in its copy.
                 self.block_views = views;
+                owed |= polls && blk.insts[ii..=jj].iter().any(MirInst::may_release);
                 ii = jj + 1;
                 continue;
             }
@@ -10490,6 +10525,7 @@ impl<'a> Lower<'a> {
                 continue;
             }
             self.lower_inst(f, inst, covered, None, viewed, edge_bound)?;
+            owed |= polls && inst.may_release();
             // A successful resume validated and rooted this handle. Snapshot
             // its tag before another call can advance it. The payload already
             // arrived in the return register.
@@ -10505,6 +10541,9 @@ impl<'a> Lower<'a> {
                 ii += 1;
             }
             ii += 1;
+        }
+        if owed {
+            self.release_poll();
         }
         if let Some(join) = memory_join {
             self.b.ins().jump(join, &[]);
