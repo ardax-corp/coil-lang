@@ -1,0 +1,34 @@
+// A two-number tuple parameter that the callee never reads, inlined into a
+// caller where a loop with a `break` follows: clearing the dead tuple at the
+// loop's exit read its first word as a heap word, and the loop's phi mixed
+// an int with a heap word (an internal compiler error at -O1 and above).
+use tests::assert;
+
+fn stop_early((int, int) unused) -> int {
+    for k in 0..4 {
+        if k == 2 {
+            break;
+        }
+    }
+    return 2;
+}
+
+fn first_of((int, int) p, int limit) -> int {
+    let n = 0;
+    while true {
+        if n >= limit {
+            break;
+        }
+        n += 1;
+    }
+    return p[0] + n;
+}
+
+test("an unused tuple parameter with a loop that breaks") {
+    assert!(stop_early((0, 0)) == 2);
+    assert!(stop_early((5, 7)) == 2);
+}
+
+test("a read tuple parameter with a loop that breaks") {
+    assert!(first_of((10, 0), 3) == 13);
+}
