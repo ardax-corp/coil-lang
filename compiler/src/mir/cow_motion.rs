@@ -62,6 +62,7 @@ fn may_reshare(inst: &MirInst) -> bool {
         MirInst::Const { .. }
         | MirInst::Bin { .. }
         | MirInst::Cmp { .. }
+        | MirInst::Select { .. }
         | MirInst::Unary { .. }
         | MirInst::Cast { .. }
         | MirInst::Phi { .. }

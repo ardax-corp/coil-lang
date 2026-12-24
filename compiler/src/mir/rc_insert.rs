@@ -443,7 +443,7 @@ fn number_words(func: &MirFunc, numbers: &HashSet<Label>, wide: &HashMap<Label, 
             MirInst::Call { target, dest_more, .. } if !dest_more.is_empty() => numbers.contains(target),
             // A hash or a slot index.
             MirInst::HostInvoke { native_id, dest_hi: None, .. } => common::host_returns_number(u64::from(*native_id)),
-            MirInst::Phi { .. } => true,
+            MirInst::Phi { .. } | MirInst::Select { .. } => true,
             _ => false,
         })
         .flat_map(MirInst::dests)
@@ -483,6 +483,10 @@ fn number_words(func: &MirFunc, numbers: &HashSet<Label>, wide: &HashMap<Label, 
                 MirInst::Phi { dest, args, .. } if out.contains(dest) && args.iter().any(|(_, a)| !out.contains(a)) => {
                     out.remove(dest);
                 }
+                // A pick of two numbers is a number, as a φ of them.
+                MirInst::Select { dest, then, els, .. } if out.contains(dest) && !(out.contains(then) && out.contains(els)) => {
+                    out.remove(dest);
+                }
                 MirInst::Bin { dest, op: MirBinOp::BitAnd | MirBinOp::BitOr | MirBinOp::Xor, lhs, rhs, .. } if out.contains(dest) && !(out.contains(lhs) && out.contains(rhs)) => {
                     out.remove(dest);
                 }
@@ -515,6 +519,7 @@ fn used_as_numbers(func: &MirFunc, returns_number: bool) -> HashSet<ValueId> {
                     | MirInst::MatchPayload { .. }
                     | MirInst::HostInvoke { dest_hi: None, .. }
                     | MirInst::Phi { .. }
+                    | MirInst::Select { .. }
             )
         })
         .flat_map(MirInst::dests)
@@ -529,6 +534,8 @@ fn used_as_numbers(func: &MirFunc, returns_number: bool) -> HashSet<ValueId> {
                 MirInst::Index { array, .. } | MirInst::LaneIndex { array, .. } | MirInst::CowIndex { array, .. } => *array != v,
                 MirInst::StoreIndex { array, value, .. } => *array != v && *value != v,
                 MirInst::Phi { dest, .. } => set.contains(dest),
+                // The test is a `bool`; a picked word is a number as the pick is.
+                MirInst::Select { dest, cond, .. } => *cond == v || set.contains(dest),
                 _ => false,
             };
             let bad: Vec<ValueId> = i.operands().into_iter().filter(|v| set.contains(v) && !ok(*v)).collect();
@@ -635,6 +642,7 @@ fn may_write_words(inst: &MirInst, pure: &HashSet<ValueId>) -> bool {
         MirInst::Const { .. }
         | MirInst::Bin { .. }
         | MirInst::Cmp { .. }
+        | MirInst::Select { .. }
         | MirInst::Unary { .. }
         | MirInst::Cast { .. }
         | MirInst::Phi { .. }
@@ -996,6 +1004,7 @@ fn cancel_pairs(func: &mut MirFunc, homes: &HashMap<ValueId, u16>) -> usize {
             | MirInst::Unary { .. }
             | MirInst::Cast { .. }
             | MirInst::Cmp { .. }
+            | MirInst::Select { .. }
             | MirInst::ProductLoad { .. }
             | MirInst::Index { .. }
             | MirInst::LaneIndex { .. }
@@ -1261,6 +1270,15 @@ impl Pass {
                     && maybe(*dest)
                     && !counted.contains(dest)
                     && args.iter().any(|(_, a)| counted.contains(a))
+                {
+                    counted.insert(*dest);
+                    changed = true;
+                }
+                // A pick of a counted word is a copy of it: a root of its own.
+                if let MirInst::Select { dest, then, els, .. } = inst
+                    && maybe(*dest)
+                    && !counted.contains(dest)
+                    && (counted.contains(then) || counted.contains(els))
                 {
                     counted.insert(*dest);
                     changed = true;
@@ -2215,6 +2233,7 @@ fn may_unwind(inst: &MirInst) -> bool {
             | MirInst::Unary { .. }
             | MirInst::Cast { .. }
             | MirInst::Cmp { .. }
+            | MirInst::Select { .. }
             | MirInst::Phi { .. }
             | MirInst::ProductLoad { .. }
             | MirInst::MatchPayload { .. }

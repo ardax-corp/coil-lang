@@ -324,6 +324,19 @@ fn fold_inst(
                 None => Fold::None,
             }
         }
+        // A known pick, or two picks of one word, is that word.
+        MirInst::Select { cond, then, els, .. } => {
+            let pick = match consts.get(cond) {
+                Some(MirConst::Bool(true)) => *then,
+                Some(MirConst::Bool(false)) => *els,
+                _ if then == els => *then,
+                _ => return Fold::None,
+            };
+            match consts.get(&pick) {
+                Some(&c) => Fold::ToConst(c),
+                None => Fold::Subst(pick),
+            }
+        }
         MirInst::Unary { op, src, dest: _ } => match *op {
             MirUnaryOp::Neg => {
                 if let Some(&inner) = neg_of.get(src) {

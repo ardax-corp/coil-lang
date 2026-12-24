@@ -603,7 +603,7 @@ pub(super) fn guard_shape(func: &MirFunc, lp: &LoopInfo) -> Option<Guard> {
 /// An instruction worth computing twice that cannot trap.
 fn cheap_test(func: &MirFunc, inst: &MirInst) -> bool {
     match inst {
-        MirInst::Const { .. } | MirInst::Cmp { .. } | MirInst::Cast { .. } | MirInst::ArrayLen { .. } => true,
+        MirInst::Const { .. } | MirInst::Cmp { .. } | MirInst::Select { .. } | MirInst::Cast { .. } | MirInst::ArrayLen { .. } => true,
         MirInst::Bin { .. } | MirInst::Unary { .. } => !int_may_trap(func, inst) && !inst.may_trap(func),
         _ => false,
     }
@@ -999,7 +999,7 @@ fn motion(
             Some(Motion::Free)
         }
         MirInst::Bin { .. } | MirInst::Unary { .. } if int_may_trap(func, inst) => Some(Motion::Traps),
-        MirInst::Const { .. } | MirInst::Bin { .. } | MirInst::Cmp { .. } | MirInst::Unary { .. } | MirInst::Cast { .. } => {
+        MirInst::Const { .. } | MirInst::Bin { .. } | MirInst::Cmp { .. } | MirInst::Select { .. } | MirInst::Unary { .. } | MirInst::Cast { .. } => {
             Some(Motion::Free)
         }
         MirInst::HostInvoke { native_id, .. } => free(super::effects::host_may_hoist(*native_id)),
@@ -1068,7 +1068,7 @@ pub(crate) fn int_may_trap(func: &MirFunc, inst: &MirInst) -> bool {
 fn nothing_observable_before(func: &MirFunc, before: &[MirInst]) -> bool {
     before.iter().all(|i| {
         i.is_phi()
-            || matches!(i, MirInst::Const { .. } | MirInst::Cmp { .. } | MirInst::Cast { .. })
+            || matches!(i, MirInst::Const { .. } | MirInst::Cmp { .. } | MirInst::Select { .. } | MirInst::Cast { .. })
             || matches!(i, MirInst::Bin { ty, .. } if ty.is_float())
             || matches!(i, MirInst::Unary { .. }) && !int_may_trap(func, i)
     })

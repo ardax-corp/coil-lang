@@ -268,7 +268,7 @@ fn thread_one(func: &mut MirFunc) -> usize {
 /// An op the header may hold for a skipped trip: no trap, no effect.
 fn skippable(func: &MirFunc, inst: &MirInst) -> bool {
     match inst {
-        MirInst::Phi { .. } | MirInst::Const { .. } => true,
+        MirInst::Phi { .. } | MirInst::Const { .. } | MirInst::Select { .. } => true,
         MirInst::Cmp { ty, .. } => matches!(ty, MirTy::I64 | MirTy::F64 | MirTy::Bool),
         MirInst::Unary { op: MirUnaryOp::Not, src, .. } => func.ty(*src) == MirTy::Bool,
         MirInst::Bin { op: MirBinOp::BitAnd | MirBinOp::BitOr | MirBinOp::Xor, ty: MirTy::Bool, .. } => true,
