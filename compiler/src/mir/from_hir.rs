@@ -3957,6 +3957,23 @@ impl Lower<'_> {
             }
             _ => return Err("existential pack value".into()),
         };
+        // A value the copy-on-write plan shares where it packs: the
+        // trait object holds the value's object, shared as a copy's is, so
+        // a later write to either copies it (#3628).
+        let flags = self.hir.expr(id).flags;
+        let v = if flags.contains(crate::hir::HirFlags::PACK_SHARE) && self.b.value_ty(v) == MirTy::HeapRef && !matches!(val, Val::Pair(..)) {
+            let mut out = v;
+            for unique in [false, true] {
+                if unique && !flags.contains(crate::hir::HirFlags::PACK_UNIQUE) {
+                    break;
+                }
+                out = self.at_expr(id, |l| l.b.ins_cow(out, unique).map_err(mir))?;
+                out = self.b.ins_gc_barrier(MirGcKind::Safepoint, out).map_err(mir)?;
+            }
+            out
+        } else {
+            v
+        };
         // The packed value's kind is its static type's.
         let kind = match self.b.value_ty(v) {
             MirTy::HeapRef => common::WORD_POINTER,

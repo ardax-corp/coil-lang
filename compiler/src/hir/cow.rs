@@ -2790,8 +2790,14 @@ impl Plan {
         before.apply(out);
         for &(v, eager) in &self.share {
             // Code emission finds an existential pack by the value's node
-            // or span, which a wrapper would share.
+            // or span, which a wrapper would share: the pack shares the
+            // value itself before it packs it (#3628).
             if pack_site(checker, out, v) {
+                let flags = &mut out.exprs[v.0 as usize].flags;
+                flags.insert(HirFlags::PACK_SHARE);
+                if eager {
+                    flags.insert(HirFlags::PACK_UNIQUE);
+                }
                 continue;
             }
             let inner = relocate(out, v);

@@ -118,5 +118,6 @@ test("an existential local passed on is not packed again") {
     let h = new H(new C(0));
     let p: Put = h;
     assert!(via_dyn(p, new C(4)) == 4);
-    assert!(h.f.x == 4);
+    // `p` is a copy of `h`: a write through it leaves `h` alone (#3628).
+    assert!(h.f.x == 0);
 }
