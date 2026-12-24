@@ -19,6 +19,8 @@ use sha2::{Digest, Sha256};
 
 #[cfg(not(target_family = "wasm"))]
 mod coil_runtime;
+#[cfg(not(target_family = "wasm"))]
+mod wasm_coil;
 
 use crate::fail_and_exit;
 use crate::target::Target;
@@ -786,6 +788,9 @@ pub struct LinkInputs {
     pub no_aot: bool,
     /// The runtime an AOT executable links (`--runtime`).
     pub runtime: RuntimeKind,
+    /// `--target wasm32-wasip1 --runtime coil`: a module of compiled code on
+    /// the runtime written in Coil, not the wasm runner.
+    pub wasm_coil: bool,
     /// What to write (`--emit`).
     pub emit: Emit,
     /// Static libraries for `extern` blocks (`--link-static`).
@@ -1577,6 +1582,26 @@ fn package_wasm(
     }
     if flags & PACKAGE_FLAG_USES_FFI != 0 {
         eprintln!("note: this program uses FFI; on {triple} an FFI call fails (no native libraries)");
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if link.wasm_coil {
+        let (module, compiled, runtime) = match wasm_coil::module(pipeline, bodies, &program, link) {
+            Ok(m) => m,
+            Err(gaps) => {
+                eprintln!("error: the program cannot run on the runtime written in Coil for {triple}; it needs:");
+                for gap in gaps.lines() {
+                    eprintln!("  {gap}");
+                }
+                eprintln!("  help: leave out `--runtime coil` to package the wasm runner");
+                exit(1);
+            }
+        };
+        if let Err(e) = fs::write(output, &module) {
+            fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot write packaged output `{output}`: {e}"));
+        }
+        let _ = pipeline.finish_reporting();
+        eprintln!("packaged `{output}` for {triple} on the runtime written in Coil ({} bytes; {compiled} program and {runtime} runtime functions)", module.len());
+        return;
     }
     let runner_path = match crate::package_wasm::find_runner(runner) {
         Ok(p) => p,

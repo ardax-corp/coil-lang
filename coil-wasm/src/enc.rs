@@ -68,6 +68,10 @@ impl Code {
     pub fn if_(&mut self) -> &mut Self {
         self.op(0x04).op(EMPTY)
     }
+    /// `if` whose arms leave one value of type `t`.
+    pub fn if_with(&mut self, t: u8) -> &mut Self {
+        self.op(0x04).op(t)
+    }
     pub fn else_(&mut self) -> &mut Self {
         self.op(0x05)
     }
@@ -176,6 +180,12 @@ impl Code {
     /// `f32.store` with alignment 4 at `offset`.
     pub fn f32_store(&mut self, offset: u32) -> &mut Self {
         self.op(0x38).op(2);
+        uleb(&mut self.b, u64::from(offset));
+        self
+    }
+    /// `i64.store32` with alignment 1 at `offset`.
+    pub fn i64_store32(&mut self, offset: u32) -> &mut Self {
+        self.op(0x3e).op(0);
         uleb(&mut self.b, u64::from(offset));
         self
     }

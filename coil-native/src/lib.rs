@@ -1452,6 +1452,38 @@ fn coil_rt_class_slots() -> Vec<u32> {
     slots
 }
 
+/// Where `main` keeps the state of the runtime written in Coil, for a
+/// backend that fills it as [`define_coil_main`] does (`coil-wasm`'s
+/// standalone modules).
+#[derive(Clone, Debug)]
+pub struct CoilRtState {
+    pub classes_at: usize,
+    pub max_classes: usize,
+    pub tail: usize,
+    pub options_at: usize,
+    pub born_at: usize,
+    pub task_main: usize,
+    pub cycles_at: usize,
+    pub trace_sites: u32,
+    pub global_bytes: usize,
+    pub class_slots: Vec<u32>,
+}
+
+pub fn coil_rt_state() -> CoilRtState {
+    CoilRtState {
+        classes_at: COIL_RT_CLASSES,
+        max_classes: COIL_RT_MAX_CLASSES,
+        tail: COIL_RT_TAIL,
+        options_at: COIL_RT_OPTIONS,
+        born_at: COIL_RT_BORN,
+        task_main: COIL_RT_TASK_MAIN as usize,
+        cycles_at: COIL_RT_CYCLES as usize,
+        trace_sites: COIL_RT_TRACE_SITES,
+        global_bytes: RT_GLOBAL_BYTES,
+        class_slots: coil_rt_class_slots(),
+    }
+}
+
 /// The static slots `bodies` read or write: one past the last.
 fn static_slots(bodies: &[NativeBody]) -> usize {
     bodies
