@@ -886,23 +886,34 @@ pub(super) fn new_pad(func: &MirFunc) -> Option<MirFunc> {
     b.finish().ok()
 }
 
-/// The words `func` makes as unit variants (an enum allocation with no
-/// payload, which every engine hands out as the tag's shared immortal
-/// object) and the barriers that name them.
-fn unit_variants(func: &MirFunc) -> HashSet<ValueId> {
-    let mut units = HashSet::new();
+/// The words of `func` no count keeps: unit variants (an enum allocation
+/// with no payload, which every engine hands out as the tag's shared
+/// immortal object), program strings, constants, and the word casts and
+/// barriers that name them.
+fn immortal_words(func: &MirFunc) -> HashSet<ValueId> {
+    let mut out = HashSet::new();
     for inst in func.blocks.iter().flat_map(|b| &b.insts) {
         match inst {
+            // A unit variant is a shared immortal (`Heap::immortal_unit_enum`,
+            // `coil_rt::unit_enum`).
             MirInst::Alloc { dest, kind: super::inst::MirAllocKind::Enum { .. }, elems, .. } if elems.is_empty() => {
-                units.insert(*dest);
+                out.insert(*dest);
             }
-            MirInst::GcBarrier { dest, object, .. } if units.contains(object) => {
-                units.insert(*dest);
+            // A program string is interned immortal (`Heap::intern_program_string`).
+            // A constant is never an object's address: a `None` niche word, a tag.
+            MirInst::String { dest, .. } | MirInst::Const { dest, .. } => {
+                out.insert(*dest);
+            }
+            MirInst::Cast { dest, kind: MirCastKind::Word, src, .. } if out.contains(src) => {
+                out.insert(*dest);
+            }
+            MirInst::GcBarrier { dest, object, .. } if out.contains(object) => {
+                out.insert(*dest);
             }
             _ => {}
         }
     }
-    units
+    out
 }
 
 /// Cancel an `RcInc` of a word with a later `RcDec` of the same word in its
@@ -1206,10 +1217,10 @@ impl Pass {
         }
         // A word of a ground number type holds no object.
         counted.retain(|v| !func.scalar_words.contains(v));
-        // A unit variant is a shared immortal (`Heap::immortal_unit_enum`,
-        // `coil_rt::unit_enum`): no count to keep, nothing to root.
-        let units = unit_variants(func);
-        counted.retain(|v| !units.contains(v));
+        // A unit variant, a program string or a constant word: no count to
+        // keep, nothing to root.
+        let immortal = immortal_words(func);
+        counted.retain(|v| !immortal.contains(v));
         // A φ that merges a counted word may hold its object.
         let mut changed = true;
         while changed {
@@ -2407,6 +2418,30 @@ bb2:
 
     fn rc_ops(f: &MirFunc) -> Vec<&MirInst> {
         f.blocks[0].insts.iter().filter(|i| matches!(i, MirInst::RcInc { .. } | MirInst::RcDec { .. })).collect()
+    }
+
+    /// A program string and a constant word (`None`) name no object a count
+    /// keeps: neither is counted, returned or released.
+    #[test]
+    fn program_strings_and_constant_words_are_not_counted() {
+        let source = r#"
+func @pick(v0: bool) -> niche_opt {
+bb0:
+    v1 = string 3
+    brif v0, bb1, bb2
+bb1:
+    v3 = iconst.i64 0
+    v4 = word.niche_opt.i64 v3
+    return v4
+bb2:
+    v5 = call.niche_opt 10 v1
+    return v5
+}
+"#;
+        let mut f = crate::mir::parse_func(source).expect(source);
+        insert_rc_all([(None, &mut f)], &HashMap::new());
+        let all: Vec<&MirInst> = f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, MirInst::RcInc { .. } | MirInst::RcDec { .. })).collect();
+        assert!(all.is_empty(), "{f}");
     }
 
     /// An inc and a dec of one word with nothing between them that can
