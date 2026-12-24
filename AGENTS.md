@@ -1,6 +1,6 @@
 # coil — AGENTS
 
-coil: statically typed `.coil` → typecheck → HIR (optimizations) → MIR (every body) → native code (Cranelift, JIT or AOT), or the MIR interpreter for compile-time code and `coil debug`. A `.ccoil` archive holds MIR and data. `coil package` links an AOT executable against the runtime written in Coil (`compiler/src/prelude/rt.coil`, the default; `--runtime rust` links `libcoil.a`), and `--target wasm32-wasip1` compiles MIR to wasm (`docs/internals/wasm.md`). Memory is reference counting with a cycle collector for cycle-capable types; a program can pick another strategy at compile time (`#[memory(Arena|MarkSweep|NoFree)]` on `main`, or `--memory arena|gc|none`; `docs/internals/memory-strategy.md`).
+coil: statically typed `.coil` → typecheck → HIR (optimizations) → MIR (every body) → native code (Cranelift, JIT or AOT), or the MIR interpreter for compile-time code and `coil debug`. A `.ccoil` archive holds MIR and data. `coil package` links an AOT executable against the runtime written in Coil (`compiler/src/prelude/rt.coil`, the default; `--runtime rust` links `libcoil.a` and is deprecated: put new runtime work in `rt.coil`), and `--target wasm32-wasip1` compiles MIR to wasm (`docs/internals/wasm.md`). Memory is reference counting with a cycle collector for cycle-capable types; a program can pick another strategy at compile time (`#[memory(Arena|MarkSweep|NoFree)]` on `main`, or `--memory arena|gc|none`; `docs/internals/memory-strategy.md`).
 
 | Need | Read |
 |------|------|

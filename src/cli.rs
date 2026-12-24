@@ -838,6 +838,9 @@ impl RawCli {
                         crate::package_app::Emit::Shared => target.shared_lib_filename(stem),
                     }
                 });
+                if runtime == Some(crate::package_app::RuntimeKind::Rust) {
+                    eprintln!("warning: `--runtime rust` is deprecated and will be removed; the runtime written in Coil is the default (docs/internals/coil-runtime-aot.md)");
+                }
                 let mut cli = CliArgs {
                     debug_level: debug.level(),
                     ..cli_from(
