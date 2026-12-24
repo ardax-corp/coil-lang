@@ -3278,6 +3278,14 @@ pub unsafe extern "C" fn coil_native_stringify(ctx: *mut NativeCtx, word: u64, t
     let text = match common::stringify_tag(tag as u32) {
         _ if common::stringify_operand_is_float32(tag as u32) => crate::format::stringify_float32(v),
         Some(t) => crate::format::stringify_immediate(t, v),
+        // A string copies straight into its new backing, without a
+        // `String` in between (#3599).
+        None if !v.is_zero() && let Some(crate::memory::Object::String(src)) = heap.find_object_by_addr(v.bits()) => {
+            let data = crate::memory::StrData::from(src.as_ref().data.as_str());
+            let s = heap.alloc(crate::memory::ObjString::from_data(data), crate::memory::Object::String).1;
+            unsafe { note_alloc(ctx, heap) };
+            return s.as_ptr() as *mut u8 as u64;
+        }
         None => crate::format::stringify_value(heap, v),
     };
     let s = heap.alloc_string(text);

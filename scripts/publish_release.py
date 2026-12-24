@@ -7,8 +7,8 @@
 built, so several can publish into one release at the same moment, in any
 order, and some may never come. Hence:
 
-- Only this platform's assets (those with its triple in their name) are
-  replaced or removed. Each one's label names the commit it was built from.
+- Only this platform's assets (those with its triple in their name, and the
+  kits it packs for others, KITS_FOR) are replaced or removed. Each one's label names the commit it was built from.
 - SHA256SUMS (and, for `edge`, the notes and the tag) belong to all of them.
   They are always written from what the release holds, then read back and
   written again until they agree with it: whoever writes last sees every
@@ -44,13 +44,15 @@ PLATFORMS = [
     "x86_64-apple-darwin",
     "wasm32-wasip1",
 ]
+# Link kits of targets no runner builds on, packed by another platform's job.
+KITS_FOR = {"x86_64-unknown-linux-gnu": ["aarch64-linux-android", "x86_64-linux-android"]}
 NOTES = """\
 Rolling pre-release of coil, rebuilt from main after every green CI run. Each platform is replaced as soon as its build is done, so they can be from different commits:
 
 {table}
 
 Not a stable release: the binaries and this tag are replaced on every build. A toolkit and a link kit work together only when they are from the same commit.
-`coil-<triple>.tar.gz` (on Windows also as `.zip`) holds the whole toolkit (coil, coil-test, coil-fmt, coil-doc, coil-lsp, coil-debug, coil-dissect, coil-embed, and libcoil.a, the runtime `coil package --runtime rust` links native executables with, which coil also carries inside it, and `targets/lld/lld`, the linker `coil package --target` runs) under one directory; `coil-target-<triple>.tar.gz` is the kit for building that target from any host (`spool target add <triple>`, or unpack it into `targets/` beside coil; the wasm32-wasip1 one holds only coil-embed.wasm); `coil-embed-<triple>` is the standalone packaging runner. `coil-wasm32-wasip1.wasm` is coil for WASI (the website playground). `coil-embed-wasm32-wasip1.wasm` is the runner `coil package --target wasm32-wasip1` uses (the same file as in its kit). `SHA256SUMS` lists their checksums."""
+`coil-<triple>.tar.gz` (on Windows also as `.zip`) holds the whole toolkit (coil, coil-test, coil-fmt, coil-doc, coil-lsp, coil-debug, coil-dissect, coil-embed, and libcoil.a, the runtime `coil package --runtime rust` links native executables with, which coil also carries inside it, and `targets/lld/lld`, the linker `coil package --target` runs) under one directory; `coil-target-<triple>.tar.gz` is the kit for building that target from any host (`spool target add <triple>`, or unpack it into `targets/` beside coil; the wasm32-wasip1 one holds only coil-embed.wasm, and the Android ones come with the x86_64-unknown-linux-gnu build); `coil-embed-<triple>` is the standalone packaging runner. `coil-wasm32-wasip1.wasm` is coil for WASI (the website playground). `coil-embed-wasm32-wasip1.wasm` is the runner `coil package --target wasm32-wasip1` uses (the same file as in its kit). `SHA256SUMS` lists their checksums."""
 
 
 class GitHub:
@@ -134,15 +136,20 @@ def names_in(archive):
         return t.getnames()
 
 
+def ships(triple, name):
+    """Whether the asset `name` is this platform's."""
+    return triple in name or name in [f"coil-target-{t}.tar.gz" for t in KITS_FOR.get(triple, [])]
+
+
 def missing(dist, triple):
     """What this platform must ship and does not."""
-    kit = dist / f"coil-target-{triple}.tar.gz"
     problems = []
-    if not triple.endswith("-linux-gnu"):
+    for target in KITS_FOR.get(triple, []) + ([] if triple.endswith("-linux-gnu") else [triple]):
+        kit = dist / f"coil-target-{target}.tar.gz"
         if not kit.is_file():
             problems.append(f"no {kit.name}")
-        elif f"{triple}/kit.toml" not in names_in(kit):
-            problems.append(f"{kit.name} has no {triple}/kit.toml")
+        elif f"{target}/kit.toml" not in names_in(kit):
+            problems.append(f"{kit.name} has no {target}/kit.toml")
     if triple == "wasm32-wasip1":
         return problems + [f"no {n}" for n in (f"coil-{triple}.wasm", f"coil-embed-{triple}.wasm") if not (dist / n).is_file()]
     windows = "-windows-" in triple
@@ -237,7 +244,7 @@ def publish(hub, dist, triple, commit, edge):
     if problems:
         raise SystemExit("error: " + "; ".join(problems))
     files = sorted(p for p in dist.iterdir() if p.is_file())
-    stray = [p.name for p in files if triple not in p.name]
+    stray = [p.name for p in files if not ships(triple, p.name)]
     if stray:
         raise SystemExit(f"error: not {triple} files: {', '.join(stray)}")
 
@@ -251,7 +258,7 @@ def publish(hub, dist, triple, commit, edge):
             if attempt("release", hub.release) is None:
                 raise
 
-    before = [a for a in hub.assets() if triple in a["name"]]
+    before = [a for a in hub.assets() if ships(triple, a["name"])]
     for other in {label_commit(a) for a in before} - {None, commit}:
         if hub.compare(other, commit) == "behind":
             print(f"::notice::{triple} is already published from {other}, which is newer than {commit}")
