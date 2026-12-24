@@ -5019,6 +5019,80 @@ comptime if target::os() == "wasi" {
         return wasi_done(e);
     }
 
+    // Math the C library does.
+
+    // `fmod(x, y)` on the bits: the remainder of `x / y` with the
+    // quotient truncated, exact (musl's long division on the
+    // significands).
+    #[no_alloc]
+    fn wasi_fmod(int x, int y) -> int {
+        let magnitude = 9223372036854775807;
+        let ax = x & magnitude;
+        let ay = y & magnitude;
+        let ex = (x >> 52) & 2047;
+        let ey = (y >> 52) & 2047;
+        // `y` zero or NaN, or `x` infinite or NaN: NaN.
+        if ay == 0 || ay > 9218868437227405312 || ex == 2047 {
+            let p = coil_rt_fmul(x, y);
+            return coil_rt_fdiv(p, p);
+        }
+        if ax <= ay {
+            if ax == ay {
+                return coil_rt_fmul(0, x);
+            }
+            return x;
+        }
+        let one = 4503599627370496;
+        let mx = x & 4503599627370495;
+        let my = y & 4503599627370495;
+        if ex == 0 {
+            ex = 1;
+            while mx < one {
+                mx = mx << 1;
+                ex = wrapping_sub(ex, 1);
+            }
+        } else {
+            mx = mx | one;
+        }
+        if ey == 0 {
+            ey = 1;
+            while my < one {
+                my = my << 1;
+                ey = wrapping_sub(ey, 1);
+            }
+        } else {
+            my = my | one;
+        }
+        while ex > ey {
+            let i = wrapping_sub(mx, my);
+            if i >= 0 {
+                if i == 0 {
+                    return coil_rt_fmul(0, x);
+                }
+                mx = i;
+            }
+            mx = mx << 1;
+            ex = wrapping_sub(ex, 1);
+        }
+        let i = wrapping_sub(mx, my);
+        if i >= 0 {
+            if i == 0 {
+                return coil_rt_fmul(0, x);
+            }
+            mx = i;
+        }
+        while mx < one {
+            mx = mx << 1;
+            ex = wrapping_sub(ex, 1);
+        }
+        if ex > 0 {
+            mx = wrapping_sub(mx, one) | (ex << 52);
+        } else {
+            mx = mx >> wrapping_sub(1, ex);
+        }
+        return mx | wrapping_sub(x, ax);
+    }
+
     // The helpers compiled wasm code calls where native code does the
     // work itself.
 
