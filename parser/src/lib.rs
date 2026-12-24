@@ -100,6 +100,19 @@ impl<'p> IfTree<'p> {
         self.then.is_statements()
     }
 
+    /// Every branch ends in a value, a final `match` with no `;` included
+    /// (it is the branch's value in a value block, [`value_block`]), and
+    /// there is an `else`: the `if` reads as a value even when its first
+    /// branch is such a `match` (#3591).
+    fn has_value_branches(&self) -> bool {
+        self.then.ends_in_value()
+            && match &self.els {
+                None => false,
+                Some(IfElse::Block(b)) => b.ends_in_value(),
+                Some(IfElse::If(t)) => t.has_value_branches(),
+            }
+    }
+
     /// The `if` is a statement: no branch ends in a value.
     fn is_statement(&self) -> bool {
         self.then.is_statements()
@@ -178,6 +191,17 @@ fn if_let_node<'p>(span: SimpleSpan, pattern: PatternOutput<'p>, scrutinee: Outp
 impl<'p> IfBody<'p> {
     fn is_statements(&self) -> bool {
         self.items.iter().all(|(item, _)| matches!(item, BodyItem::Statement(_)))
+    }
+
+    /// The last item is a value, or a `match` with no `;`.
+    fn ends_in_value(&self) -> bool {
+        match self.items.last() {
+            Some((BodyItem::Value(_), _)) => true,
+            Some((BodyItem::Statement(s), _)) => {
+                matches!(s.1.as_ref(), Expression::ExprStatement(m) if matches!(m.1.as_ref(), Expression::Match { .. }) && m.0 == s.0)
+            }
+            None => false,
+        }
     }
 
     /// A block of statements ([`Pratt::block`]).
@@ -2706,14 +2730,23 @@ impl<'pratt> Pratt<'pratt> {
         let close = op!('}').not().to(false).or(op!('}').rewind().to(true));
         ifs.then(semi)
             .then(close)
-            .try_map(|((tree, semi), close), span| match (tree.starts_statement(), tree.is_statement(), semi, close) {
-                (true, true, false, _) => Ok((BodyItem::Statement(tree.statement()), span)),
-                (false, _, true, _) => Ok((
-                    BodyItem::Statement((span, Box::new(Expression::ExprStatement(tree.value())))),
-                    span,
-                )),
-                (false, _, false, true) => Ok((BodyItem::Value(tree.value()), span)),
-                _ => Err(Rich::custom(span, "an `if` an operator or `;` follows")),
+            .try_map(|((tree, semi), close), span| {
+                // Every branch ends in a value or a `match` with no `;`
+                // (#3591): the `if` is a value, even when its first branch
+                // ends in such a `match`, and before the block's `}` it is
+                // the block's value, as a lone `match` there is.
+                let value_branches = tree.has_value_branches();
+                let starts = tree.starts_statement() && (tree.is_statement() || !value_branches);
+                match (starts, tree.is_statement(), semi, close) {
+                    (true, true, false, true) if value_branches => Ok((BodyItem::Value(tree.value()), span)),
+                    (true, true, false, _) => Ok((BodyItem::Statement(tree.statement()), span)),
+                    (false, _, true, _) => Ok((
+                        BodyItem::Statement((span, Box::new(Expression::ExprStatement(tree.value())))),
+                        span,
+                    )),
+                    (false, _, false, true) => Ok((BodyItem::Value(tree.value()), span)),
+                    _ => Err(Rich::custom(span, "an `if` an operator or `;` follows")),
+                }
             })
     }
 
