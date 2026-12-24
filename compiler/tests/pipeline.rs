@@ -5461,6 +5461,61 @@ fn main() {
     );
 }
 
+/// A trait method's two-word result (`(int, int)`, `Option<int>`) called
+/// through a trait object's dictionary slot is read as two words: the
+/// slot's `$dict` adapter has a twin returning them, which builds no box.
+#[test]
+fn trait_object_pair_result_enters_adapter_twin() {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+trait Measure<T> {
+    fn span(T x) -> (int, int) {}
+    fn get(T x) -> Option<int> {}
+}
+class A { pub n: int }
+class B { pub m: int }
+impl Measure for A {
+    fn span(A a) -> (int, int) { return (a.n, a.n + 1); }
+    fn get(A a) -> Option<int> { return Some(a.n); }
+}
+impl Measure for B {
+    fn span(B b) -> (int, int) { return (b.m, 0); }
+    fn get(B b) -> Option<int> { return None; }
+}
+fn total(Vec<Measure> xs) -> int {
+    let t = 0;
+    for x in xs {
+        let (a, b) = x.span();
+        t = t + a + b;
+        t = t + match x.get() { Some(v) => v, None => 100 };
+    }
+    return t;
+}
+fn main() {
+    let xs: Vec<Measure> = [new A(1), new B(2)];
+    let _ = write(stdout(), to_bytes(format("%i", total(xs))));
+}
+"#;
+    assert_eq!(run_example_src(src), "106");
+
+    let mut pipeline = test_pipeline();
+    pipeline.set_inline_max_cost(0);
+    let compiled = compile(&mut pipeline, src).expect("trait object pair results");
+    let pairs = compiled.insts("total").filter(|i| matches!(i, MirInst::CallIndirect { pair: Some(_), .. })).count();
+    assert_eq!(pairs, 2, "`total` reads both results as two words");
+    let twins: Vec<_> = compiled.bodies.iter().filter_map(|b| b.mir.pair_twin).collect();
+    assert!(twins.len() >= 4, "each instance's adapter has a twin: {twins:?}");
+    for twin in twins {
+        let twin = compiled.bodies.iter().find(|b| b.entry == Some(twin)).expect("the twin body");
+        assert!(twin.mir.ret_hi_ty.is_some(), "the twin returns two words");
+        assert!(
+            !twin.mir.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::Alloc { kind: MirAllocKind::Enum { .. }, .. })),
+            "the twin builds no box"
+        );
+    }
+}
+
 /// Core's `Option` methods splice into another module's calls at the call's
 /// types: no call to them is left, and no boxed `Option` is built for one.
 #[test]
