@@ -191,19 +191,21 @@ fn what_it_cannot_run_is_refused() {
 }
 
 /// Without `--runtime`, a program the Coil runtime refuses runs on the Rust
-/// runtime after a note that says why, and its warnings show once.
+/// runtime after a note that says why, and its warnings show once. (The
+/// Rust runtime then refuses to load the library, which is not pinned: its
+/// panic shows the run got there.)
 #[cfg(unix)]
 #[test]
 fn a_refused_program_falls_back_with_a_note() {
     let text = "use io::{stdout, write};\nuse string::to_bytes;\n\nextern \"m_nowhere\" {\n    fn nowhere(int x) -> int;\n}\n\n\
                 fn main() {\n    write(stdout(), to_bytes(\"ran\\n\"));\n    if false {\n        let _ = nowhere(1);\n    }\n}\n";
     let (dir, file) = source("fallback", text);
-    let out = roots(coil().arg(&file)).args(["-A", "--no-build-cache"]).current_dir(&dir).output().expect("run coil");
+    let out = roots(coil().arg(&file)).args(["-A", "--allow-dload", "m_nowhere", "--no-build-cache"]).current_dir(&dir).output().expect("run coil");
     let _ = std::fs::remove_dir_all(&dir);
     let err = stderr(&out);
-    assert!(out.status.success(), "{err}");
-    assert_eq!(stdout(&out), "ran\n");
+    assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(err.contains("note: running on the Rust runtime: "), "{err}");
+    assert!(err.contains("FFI library `m_nowhere`"), "{err}");
     assert_eq!(err.matches("unused `Result` value").count(), 1, "{err}");
 }
 
