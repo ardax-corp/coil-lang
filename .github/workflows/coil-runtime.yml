@@ -89,18 +89,18 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           python3 scripts/coil_runtime_parity.py target/release/coil tests/coil_runtime/programs \
-            --max-refused 0 -- -A --root .deps/coil-stdlib/src
+            --max-refused 0 -- -A --root .deps/coil-stdlib/src --root examples/src
       - name: Programs under the tracing collector
         if: ${{ !cancelled() }}
         run: |
           python3 scripts/coil_runtime_parity.py target/release/coil tests/coil_runtime/programs tests/mem tests/memory \
-            --max-refused 0 -- -A --allow-libc --allow-memory --memory gc --root .deps/coil-stdlib/src
+            --max-refused 0 -- -A --allow-libc --allow-memory --memory gc --root .deps/coil-stdlib/src --root examples/src
       - name: Programs where nothing is freed one by one
         if: ${{ !cancelled() }}
         run: |
           for memory in none arena; do
             python3 scripts/coil_runtime_parity.py target/release/coil tests/coil_runtime/programs tests/mem tests/tasks \
-              --max-refused 0 -- -A --allow-libc --allow-memory --memory "$memory" --root .deps/coil-stdlib/src
+              --max-refused 0 -- -A --allow-libc --allow-memory --memory "$memory" --root .deps/coil-stdlib/src --root examples/src
           done
       # The Rust runtime as it ships, with no unwind tables: GNU ld does
       # not link two copies of Rust's standard library that both name the
