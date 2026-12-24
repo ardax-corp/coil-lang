@@ -852,6 +852,8 @@ fn run() -> int {
     let artifacts = artifacts.unwrap_or_else(|_| panic!("compiles: {:?}", pipeline.messages()));
     let names: Vec<&str> = artifacts.debug.fn_symbols.iter().map(|s| s.name.as_str()).collect();
     assert!(names.iter().any(|n| n.starts_with("wmod::first$mono$")), "no clone of `first`: {names:?}");
-    let mine: Vec<_> = boxes.iter().filter(|b| b.func == "wmod::run" || b.func.starts_with("wmod::first")).collect();
+    // The shared body `wmod::first` may still be lowered for callers that
+    // do not know the types; the caller and the clone must not box.
+    let mine: Vec<_> = boxes.iter().filter(|b| b.func == "wmod::run" || b.func.starts_with("wmod::first$")).collect();
     assert!(mine.is_empty(), "{mine:?}");
 }
