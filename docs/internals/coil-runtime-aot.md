@@ -209,8 +209,18 @@ Windows it also moves the thread's stack bounds, which the system checks.
 
 ## On the JIT
 
-`coil FILE --runtime coil` and `coil run X.ccoil --runtime coil` run the
-program in process on the runtime written in Coil (`src/package_app/jit.rs`).
+`coil FILE` and `coil run X.ccoil` run the program in process on the runtime
+written in Coil (`src/package_app/jit.rs`), the default; `--runtime coil`
+names it. `--runtime rust` takes the Rust runtime and warns that it is
+deprecated. The Rust runtime also runs the program, with no warning, under
+a flag only it serves (`--mir`, `--cow-report`, `--opt-stats`,
+`--early-free check`) and on Windows (below). When the runtime was not named
+and the Coil runtime refuses the program (the cases below), `coil` prints
+`note: running on the Rust runtime: <why>` and runs itself again on the Rust
+runtime (`jit::fall_back`, an `exec` of the same command line with
+`COIL_JIT_FALLBACK` set). Nothing of the program ran before, and the second
+run shows no diagnostics (the first did) and neither reads nor fills the
+build cache. With `--runtime coil` a refusal is an error.
 The program, its native start and the runtime's bodies make the module
 `coil package` makes (`coil_native::define_linked`, generic over the module),
 here a `JITModule` (`coil_native::jit_coil`), and its `main` runs on the
@@ -230,7 +240,8 @@ looked up in the process; an archive whose strategy has hooks of its own, or
 that has `extern fn`s, is refused (its source runs).
 
 On Windows the runtime takes its arguments from the process's command line,
-`coil`'s here, so the JIT refuses `--runtime coil` there for now.
+`coil`'s here, so the JIT refuses `--runtime coil` there for now, and the
+Rust runtime stays the default there.
 
 Only the runtime functions the module reaches are compiled: the runtime's
 bodies are lowered first and held (`Plan::defer_rt`), the rest of the module
@@ -373,11 +384,12 @@ memory natives (`st_service`).
   512 KiB (and half of what lives).
 - AArch64 Linux has run under qemu only. On Windows only the MinGW target is
   tested.
-- The JIT keeps the Rust runtime unless `--runtime coil` asks
-  ([On the JIT](#on-the-jit)): there it calls no C library but the
-  process's, compiles the runtime functions the program reaches at a cold
-  start (about 0.4 s on top of the program; a cached module starts at once)
-  and runs one program per process. `coil-embed` (`--no-aot`) and `coil-load`
+- The JIT runs on this runtime by default, except on Windows
+  ([On the JIT](#on-the-jit)): it calls no C library but the process's
+  (a program that needs another goes to the Rust runtime after a note),
+  compiles the runtime functions the program reaches at a cold start (about
+  0.3 to 0.4 s on top of the program; a cached module starts at once) and
+  runs one program per process. `coil-embed` (`--no-aot`) and `coil-load`
   stay on the Rust runtime: building this module needs the runtime's MIR and
   the module-building code of `coil` (`src/package_app`) in their crates, and
   their C API (`coil_cli::embed_api!`) dispatches on `machine::Embedded`, where

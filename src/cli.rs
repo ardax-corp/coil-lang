@@ -121,8 +121,9 @@ pub(crate) struct CliArgs {
     /// Arguments after `--` for `coil FILE` / `coil run ARCHIVE`: the
     /// program's `env::args()` after its name.
     pub program_args: Vec<String>,
-    /// `--runtime` for `coil FILE` / `coil run ARCHIVE`: `None` the Rust
-    /// runtime, as `rust` is.
+    /// `--runtime` for `coil FILE` / `coil run ARCHIVE`: `None` the one
+    /// written in Coil, falling back to the Rust runtime for what it
+    /// refuses (`jit_runtime` in `main.rs`).
     pub runtime: Option<crate::package_app::RuntimeKind>,
     /// `coil run --test-case K` (hidden, for `coil test --runtime coil`).
     pub test_case: Option<usize>,
@@ -166,9 +167,11 @@ struct RawCli {
     /// Compile harness tests into the archive (default: omit)
     #[arg(long)]
     include_tests: bool,
-    /// The runtime the program runs on: `rust` (default) the runtime
-    /// library in this process, or `coil` the one written in Coil, compiled
-    /// with the program as `coil package` links it
+    /// The runtime the program runs on: `coil` (default) the one written in
+    /// Coil, compiled with the program as `coil package` links it, or
+    /// `rust` the deprecated runtime library in this process. Without it, a
+    /// program the Coil runtime refuses runs on the Rust runtime after a
+    /// note
     #[arg(long, value_name = "RUNTIME", value_enum, conflicts_with = "mir")]
     runtime: Option<crate::package_app::RuntimeKind>,
     /// Compile this `.coil` file in memory and run it (or `--entry`)
@@ -216,8 +219,8 @@ enum RawCommand {
         /// Compile the archive's code even when the code cache holds it
         #[arg(long)]
         no_build_cache: bool,
-        /// The runtime the program runs on: `rust` (default) or `coil`, as
-        /// for `coil FILE`
+        /// The runtime the program runs on: `coil` (default) or `rust`
+        /// (deprecated), as for `coil FILE`
         #[arg(long, value_name = "RUNTIME", value_enum, conflicts_with = "mir")]
         runtime: Option<crate::package_app::RuntimeKind>,
         /// Run the archive's test case K (from 0) in place of `main`, on

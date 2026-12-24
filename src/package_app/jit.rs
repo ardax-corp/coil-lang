@@ -1,8 +1,10 @@
 //! `coil FILE --runtime coil` and `coil run X.ccoil --runtime coil`: the
 //! program and the runtime written in Coil compiled in memory, as
 //! `coil package` links them (docs/internals/coil-runtime-aot.md, "On the
-//! JIT"). Nothing of the Rust runtime runs the program, and a program the
-//! Coil runtime cannot run stops before it starts: nothing falls back.
+//! JIT"). Nothing of the Rust runtime runs the program. A program the Coil
+//! runtime cannot run stops before it starts: with `--runtime coil` it
+//! fails, and when the runtime was not named ([`FALLBACK`]) it runs on the
+//! Rust runtime, after a note that says why.
 use std::process::exit;
 
 use compiler::Pipeline;
@@ -24,6 +26,14 @@ fn count_check() {
     compiler::macros::set_rt_count_check(std::env::var_os("COIL_RT_COUNT_CHECK").is_some_and(|v| v == "1"));
 }
 
+/// The runtime was not named on the command line: a program the Coil
+/// runtime cannot run goes to the Rust runtime ([`fall_back`]).
+pub static FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set in the environment of the `coil` that [`fall_back`] starts: it runs
+/// the program on the Rust runtime, with no warning.
+pub const FALLBACK_ENV: &str = "COIL_JIT_FALLBACK";
+
 /// What a program the Coil runtime cannot run on the JIT is told.
 const USE_RUST: &str = "run it without `--runtime coil` to use the Rust runtime";
 
@@ -44,8 +54,12 @@ fn in_process() -> LinkInputs {
     }
 }
 
-/// Stop with `why` and the way to the Rust runtime.
+/// Stop with `why` and the way to the Rust runtime, or with [`FALLBACK`]
+/// go there.
 fn refuse(pipeline: &mut Pipeline, why: &str) -> ! {
+    if FALLBACK.load(std::sync::atomic::Ordering::Relaxed) {
+        fall_back(why);
+    }
     let _ = pipeline.finish_reporting();
     eprintln!("error: {why}");
     eprintln!("  help: {USE_RUST}");
@@ -54,6 +68,36 @@ fn refuse(pipeline: &mut Pipeline, why: &str) -> ! {
 
 /// What keeps a program's archive in the build cache.
 pub type Store<'a> = &'a dyn Fn(&Pipeline, &[u8]);
+
+/// Run this command again on the Rust runtime, after a note with `why` the
+/// Coil runtime does not run it. Nothing of the program ran, and its
+/// diagnostics were not shown: the run on the Rust runtime shows them.
+fn fall_back(why: &str) -> ! {
+    eprintln!("note: running on the Rust runtime: {why}");
+    let mut args = std::env::args_os();
+    let Some(exe) = std::env::current_exe().ok() else {
+        eprintln!("error: cannot start `coil` again on the Rust runtime");
+        exit(1);
+    };
+    let _ = args.next();
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args).env(FALLBACK_ENV, "1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let e = cmd.exec();
+        eprintln!("error: cannot start `coil` again on the Rust runtime ({e})");
+        exit(1);
+    }
+    #[cfg(not(unix))]
+    match cmd.status() {
+        Ok(status) => exit(status.code().unwrap_or(1)),
+        Err(e) => {
+            eprintln!("error: cannot start `coil` again on the Rust runtime ({e})");
+            exit(1);
+        }
+    }
+}
 
 /// `coil FILE --runtime coil`: compile `filename` and run it with `argv`
 /// (its path, then its arguments). `store` keeps the program's archive in

@@ -175,6 +175,40 @@ fn what_it_cannot_run_is_refused() {
     assert!(err.contains("without `--runtime coil`"), "{err}");
 }
 
+/// Without `--runtime`, a program the Coil runtime refuses runs on the Rust
+/// runtime after a note that says why, and its warnings show once.
+#[cfg(unix)]
+#[test]
+fn a_refused_program_falls_back_with_a_note() {
+    let text = "use io::{stdout, write};\nuse string::to_bytes;\n\nextern \"m_nowhere\" {\n    fn nowhere(int x) -> int;\n}\n\n\
+                fn main() {\n    write(stdout(), to_bytes(\"ran\\n\"));\n    if false {\n        let _ = nowhere(1);\n    }\n}\n";
+    let (dir, file) = source("fallback", text);
+    let out = roots(coil().arg(&file)).args(["-A", "--no-build-cache"]).current_dir(&dir).output().expect("run coil");
+    let _ = std::fs::remove_dir_all(&dir);
+    let err = stderr(&out);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(stdout(&out), "ran\n");
+    assert!(err.contains("note: running on the Rust runtime: "), "{err}");
+    assert_eq!(err.matches("unused `Result` value").count(), 1, "{err}");
+}
+
+/// The Coil runtime is the default; `--runtime rust` warns that the Rust
+/// runtime is deprecated.
+#[cfg(unix)]
+#[test]
+fn the_coil_runtime_is_the_default() {
+    let (dir, file) = source("default", "use io::sync::println;\n\nfn main() {\n    let _ = println(\"hi\");\n}\n");
+    let go = |flags: &[&str]| roots(coil().arg(&file)).arg("--no-build-cache").args(flags).env("COIL_NATIVE_STATS", "1").current_dir(&dir).output().expect("run coil");
+    let default = go(&[]);
+    let rust = go(&["--runtime", "rust"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((stdout(&default), stdout(&rust)), ("hi\n".to_string(), "hi\n".to_string()));
+    assert!(stderr(&default).contains("functions compiled on the Coil runtime"), "{}", stderr(&default));
+    assert!(!stderr(&default).contains("deprecated"), "{}", stderr(&default));
+    assert!(stderr(&rust).contains("`--runtime rust` is deprecated"), "{}", stderr(&rust));
+    assert!(!stderr(&rust).contains("on the Coil runtime"), "{}", stderr(&rust));
+}
+
 /// The flag is for native code: the interpreter has no runtime to pick.
 #[test]
 fn the_interpreter_takes_no_runtime() {
