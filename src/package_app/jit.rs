@@ -52,11 +52,14 @@ fn refuse(pipeline: &mut Pipeline, why: &str) -> ! {
     exit(1);
 }
 
+/// What keeps a program's archive in the build cache.
+pub type Store<'a> = &'a dyn Fn(&Pipeline, &[u8]);
+
 /// `coil FILE --runtime coil`: compile `filename` and run it with `argv`
 /// (its path, then its arguments). `store` keeps the program's archive in
 /// the build cache; with `code`, the module goes to the code cache under
 /// that archive's key ([`run_cached`]).
-pub fn run_source(pipeline: &mut Pipeline, filename: &str, argv: &[String], store: Option<&dyn Fn(&Pipeline, &[u8])>, code: bool) -> ! {
+pub fn run_source(pipeline: &mut Pipeline, filename: &str, argv: &[String], store: Option<Store>, code: bool) -> ! {
     count_check();
     pipeline.set_runs_mir();
     compiler::native_mir::start_native_capture();
@@ -138,10 +141,9 @@ pub fn run_archive(pipeline: &mut Pipeline, loaded: &coil_cli::LoadedArchive, bo
         Ok(cases) => cases,
         Err(e) => refuse(pipeline, &format!("native start failed ({e})")),
     };
-    let mut next = pcs.values().max().map_or(0, |&m| m + 1).max(id + 1);
-    for case in cases {
-        pcs.insert(case.name.clone(), next);
-        next += 1;
+    let first = pcs.values().max().map_or(0, |&m| m + 1).max(id + 1);
+    for (case, pc) in cases.into_iter().zip(first..) {
+        pcs.insert(case.name.clone(), pc);
         bodies.push(case);
     }
     pcs.insert(coil_native::START_NAME.to_string(), id);

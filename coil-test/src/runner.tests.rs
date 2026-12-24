@@ -612,6 +612,8 @@ fn a_source_outside_the_test_root_runs_only_its_contract_tests() {
         Compiled::Ready(p) => p.cases.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
         Compiled::Nothing => Vec::new(),
         Compiled::Decided(ok, m) => panic!("decided {ok} {m:?}"),
+        #[cfg(not(target_family = "wasm"))]
+        Compiled::Coil(_) => panic!("not on the Coil runtime"),
     };
     let compiled = compile_test_file(&ReportConfig::default(), &opts, &reactor, &file, None, &[], None);
     assert_eq!(names(compiled), ["contract: twice"]);
