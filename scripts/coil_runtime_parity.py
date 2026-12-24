@@ -13,6 +13,11 @@ needs. Give the roots and grants the programs need after `--`:
 `--target` builds the Coil side for another target, linked by `--cc` and run
 by `--runner`; the Rust side stays the host's.
 
+`--jit` compares the JIT on the Coil runtime (`coil FILE --runtime coil`)
+against the executable `coil package` links on it: the same counts, with the
+packaged executable on the first side. Its cell is `coil-runtime-jit`, whose
+`@skip` and `@xfail` lines it reads (and the `coil-runtime` `@skip` lines).
+
 Two header lines name this cell (`coil-runtime`), beside `coil test`'s own
 `// @flags`, `// @memory` and `// @needs`:
 
@@ -54,6 +59,7 @@ import tempfile
 
 MISSING = re.compile(r"^\s+(?:host native `(\w+)`|(coil_\w+)) \(in ", re.M)
 CELL = "coil-runtime"
+JIT_CELL = "coil-runtime-jit"
 DIRECTIVE = re.compile(r"^//\s*@([A-Za-z0-9_-]+):?\s?(.*)$")
 # What `// @needs` may ask for here.
 NEEDS = {"threads", "fibers", "word64", "sockets", "symlinks", "ffi", "processes", *(["unix"] if os.name == "posix" else [])}
@@ -122,10 +128,17 @@ def split_frames(err):
 class Cross:
     """How the Coil side is built and run."""
 
-    def __init__(self, target, cc, runner):
+    def __init__(self, target, cc, runner, jit=False):
         self.flags = ["--target", target] if target else []
         self.env = {**os.environ, "CC": cc} if cc else None
         self.runner = shlex.split(runner)
+        self.jit = jit
+
+
+def absolute(extra):
+    """`extra` with the directories it names absolute: a JIT run compiles in
+    the run's own directory."""
+    return [str(Path(a).resolve()) if i and extra[i - 1] in ("--root", "--ffi-search-path") else a for i, a in enumerate(extra)]
 
 
 def compare(coil, file, extra, timeout, cross):
@@ -139,17 +152,22 @@ def compare(coil, file, extra, timeout, cross):
     if (memory := strategy(extra)) and "memory" not in head:
         if (why := for_cell(head.get("skip", []), f"memory-{memory}")) is not None:
             return "skipped", why
-    known = for_cell(head.get("xfail", []))
+    # A known difference of the two runtimes is none between two builds on
+    # the Coil runtime: `--jit` reads its own cell's.
+    cell = JIT_CELL if cross.jit else CELL
+    if cross.jit and (why := for_cell(head.get("skip", []), JIT_CELL)) is not None:
+        return ("skipped", why) if why else ("failed", f"`// @skip {JIT_CELL}` gives no reason")
+    known = for_cell(head.get("xfail", []), cell)
     if known is None:
         return observe(coil, file, head, extra, timeout, cross)
     if not re.search(r"#\d+\b", known):
-        return "failed", f"`// @xfail {CELL}` names no issue"
+        return "failed", f"`// @xfail {cell}` names no issue"
     verdict, detail = observe(coil, file, head, extra, timeout, cross)
     if verdict == "same":
         if memory:
             # Known under the default strategy; this one may not have it.
             return verdict, detail
-        return "failed", f"the same now, but `// @xfail {CELL} {known}` lists it: remove that line"
+        return "failed", f"the same now, but `// @xfail {cell} {known}` lists it: remove that line"
     return ("known", known) if verdict == "differs" else (verdict, detail)
 
 
@@ -166,27 +184,43 @@ def observe(coil, file, head, extra, timeout, cross):
     with tempfile.TemporaryDirectory(prefix="coil-parity-") as tmp:
         base = [coil, "package", str(file), "--include-tests", "--contracts", "all", *flags, *extra]
         apps = []
-        for name, mode, env in (("rust", ["--runtime", "rust"], None), ("coil", ["--runtime", "coil", *cross.flags], cross.env)):
+        sides = (("rust", ["--runtime", "rust"], None), ("coil", ["--runtime", "coil", *cross.flags], cross.env))
+        if cross.jit:
+            # The packaged executable on the Coil runtime, then the JIT on it.
+            sides = (("package", ["--runtime", "coil"], None),)
+        for name, mode, env in sides:
             app = os.path.join(tmp, name + EXE)
             out = run([*base, *mode, "-o", app], 600, env)
             if out is None or out.returncode or not os.path.exists(app):
                 text = out.stderr.decode(errors="replace") if out else "packaging timed out"
                 # What the Rust runtime does not package either (a file that
                 # needs module roots of its own) is not for this comparison.
-                if name == "rust":
+                if name == "rust" or (name == "package" and not MISSING.search(text)):
                     return "skipped", text.strip()[-600:]
                 if needs := MISSING.findall(text):
                     return "refused", sorted({a or b for a, b in needs})
                 return "failed", text.strip()[-600:]
-            apps.append(app)
+            apps.append([app])
+        if cross.jit:
+            apps.append([coil, str(file.resolve()), "--include-tests", "--contracts", "all", *flags, *absolute(extra), "--runtime", "coil", "--"])
+        else:
+            apps = [[*cross.runner * i, *app] for i, app in enumerate(apps)]
         for args, given in runs(head.get("run", [])):
             given["dir"] = os.path.join(tmp, "work") if "run" in head else None
-            ends = [once([*cross.runner * i, app], args, given, timeout) for i, app in enumerate(apps)]
+            ends = [once(app, args, given, timeout) for app in apps]
             told = f"with {args}: " if args else ""
             if ends[0] is None:
                 return "skipped", f"{told}the Rust runtime's executable timed out"
             if ends[1] is None:
                 return "differs", f"{told}timed out"
+            jit_err = ends[1]["stderr"].decode(errors="replace")
+            if cross.jit and ends[1]["returncode"] and "without `--runtime coil`" in jit_err:
+                needs = MISSING.findall(jit_err)
+                return "refused", sorted({a or b for a, b in needs}) or [jit_err.strip().splitlines()[0][:200]]
+            if cross.jit:
+                # The JIT compiles the file by its absolute path, which its
+                # messages name.
+                ends[1]["stderr"] = ends[1]["stderr"].replace(str(file.resolve()).encode(), str(file).encode())
             for what in ends[0]:
                 a, b = (e[what] for e in ends)
                 if a != b and not (what == "stderr" and same_panic(a, b)):
@@ -242,13 +276,14 @@ def main():
     parser.add_argument("--target", help="the target of the Coil side (default: the host)")
     parser.add_argument("--cc", help="the C compiler that links for --target")
     parser.add_argument("--runner", default="", help="the command that runs its executables")
+    parser.add_argument("--jit", action="store_true", help="compare `coil FILE --runtime coil` against the package on it")
     args = parser.parse_args(argv[: argv.index("--")] if "--" in argv else argv)
 
     # Both executables hash with one seed: a program may print a hash.
     os.environ.setdefault("COIL_HASH_SEED", "1")
     part, of = map(int, args.shard.split("/"))
     files = list(sources(args.paths))[part - 1 :: of]
-    cross = Cross(args.target, args.cc, args.runner)
+    cross = Cross(args.target, args.cc, args.runner, args.jit)
     counts, needs, alone = collections.Counter(), collections.Counter(), collections.Counter()
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         jobs = {pool.submit(compare, args.coil, f, extra, args.timeout, cross): f for f in files}
