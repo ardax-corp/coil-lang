@@ -514,7 +514,8 @@ pub fn gate(ast: &mut Output<'static>, source: &str, facts: &TargetFacts) -> Res
 /// items gave `names` (a macro's arguments are source text, so a
 /// `target::` call in one reaches the tree only here).
 pub fn gate_generated(ast: &mut Output<'static>, snippet: &str, facts: &TargetFacts, names: &TargetNames) -> Result<(), Message> {
-    if !mentions_target(snippet) && names.imported.keys().all(|n| !snippet.contains(n.as_str())) {
+    let calls_alias = names.module_names.iter().any(|n| snippet.contains(&format!("{n}::")));
+    if !calls_alias && !mentions_target(snippet) && names.imported.keys().all(|n| !snippet.contains(n.as_str())) {
         return Ok(());
     }
     let mut gate = Gate { facts, names: names.clone() };
