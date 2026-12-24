@@ -60,11 +60,11 @@ pub struct Summary {
     /// Bit `i`: the body calls its parameter `i` (a function value), so a
     /// call also has the effects of the function passed there.
     pub latent: u64,
-    /// The trait methods the body calls on its parameters of a type
-    /// parameter's type (`w.write(..)` on `W w`), itself or through a
-    /// callee, as an interned set of `(parameter, method)` ([`Dispatch`]):
-    /// a call also has the effects of the impls of those methods for the
-    /// types passed there.
+    /// The trait methods the body calls on values of a type parameter's
+    /// type (`w.write(..)` on `W w`, `b.v.weight()` on `Box<T> b`), itself
+    /// or through a callee, as an interned set of [`DispatchCall`]s
+    /// ([`Dispatch`]): a call also has the effects of the impls of those
+    /// methods for the types passed there.
     pub dispatch: Dispatch,
     /// Bit `i`: the body may change what its parameter `i` reaches (a
     /// field, an element, a `Vec`), itself or through a callee. A
@@ -166,21 +166,38 @@ fn open_mode_summary(body: &HirBody, name: &str, args: &[HirId], s: Summary) -> 
 /// ([`Cx::dispatch_impl`]) before they are unknown.
 const DISPATCH_DEPTH: u32 = 4;
 
-/// An interned set of `(parameter, trait method)` calls a body makes on
-/// its parameters of a type parameter's type ([`Summary::dispatch`]).
-/// Interned so that [`Summary`] stays `Copy` and every lookup of a
-/// callee's summary carries the set along; the empty set is the default.
+/// An interned set of trait method calls a body makes on values of a type
+/// parameter's type ([`Summary::dispatch`]). Interned so that [`Summary`]
+/// stays `Copy` and every lookup of a callee's summary carries the set
+/// along; the empty set is the default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Dispatch(u32);
 
+/// One trait method call of a [`Dispatch`]: `.method()` on a value of a
+/// type parameter's type that parameter `param`'s type holds at `path`
+/// (indices into the type arguments of a generic type, the items of a
+/// tuple or the element of an array, [`ty_children`]). An empty path is
+/// the parameter itself (`w.write(..)` on `W w`), whose impl a call site's
+/// instances decide; another (`b.v.weight()` on `Box<T> b`, path `[0]`)
+/// is decided by `class`'s instance for the type the call site's argument
+/// holds there, through the instance's context (#3644).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DispatchCall {
+    pub param: u32,
+    pub path: Vec<u32>,
+    pub method: String,
+    /// The trait the call dispatched through, when the checker recorded it.
+    pub class: Option<String>,
+}
+
 /// The sets [`Dispatch`] ids name, the empty one first.
 struct DispatchSets {
-    sets: Vec<std::sync::Arc<[(u32, String)]>>,
-    ids: HashMap<std::sync::Arc<[(u32, String)]>, u32>,
+    sets: Vec<std::sync::Arc<[DispatchCall]>>,
+    ids: HashMap<std::sync::Arc<[DispatchCall]>, u32>,
 }
 
 static DISPATCH_SETS: std::sync::LazyLock<std::sync::Mutex<DispatchSets>> = std::sync::LazyLock::new(|| {
-    let empty: std::sync::Arc<[(u32, String)]> = std::sync::Arc::from(Vec::new());
+    let empty: std::sync::Arc<[DispatchCall]> = std::sync::Arc::from(Vec::new());
     std::sync::Mutex::new(DispatchSets {
         sets: vec![empty.clone()],
         ids: HashMap::from([(empty, 0)]),
@@ -192,16 +209,16 @@ impl Dispatch {
         self.0 == 0
     }
 
-    /// The `(parameter, method)` pairs, sorted.
-    pub fn calls(self) -> std::sync::Arc<[(u32, String)]> {
+    /// The calls, sorted.
+    pub fn calls(self) -> std::sync::Arc<[DispatchCall]> {
         let sets = DISPATCH_SETS.lock().unwrap_or_else(|e| e.into_inner());
         sets.sets[self.0 as usize].clone()
     }
 
-    fn intern(mut calls: Vec<(u32, String)>) -> Self {
+    fn intern(mut calls: Vec<DispatchCall>) -> Self {
         calls.sort_unstable();
         calls.dedup();
-        let calls: std::sync::Arc<[(u32, String)]> = calls.into();
+        let calls: std::sync::Arc<[DispatchCall]> = calls.into();
         let mut sets = DISPATCH_SETS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&id) = sets.ids.get(&calls) {
             return Self(id);
@@ -222,12 +239,12 @@ impl Dispatch {
         Self::intern(self.calls().iter().chain(other.calls().iter()).cloned().collect())
     }
 
-    fn with(self, param: u32, method: &str) -> Self {
+    fn with(self, call: DispatchCall) -> Self {
         let calls = self.calls();
-        if calls.iter().any(|(p, m)| *p == param && m == method) {
+        if calls.contains(&call) {
             return self;
         }
-        Self::intern(calls.iter().cloned().chain([(param, method.to_string())]).collect())
+        Self::intern(calls.iter().cloned().chain([call]).collect())
     }
 }
 
@@ -1353,9 +1370,9 @@ impl<'a> ModuleEffects<'a> {
                 parts.push(format!("calls parameter `{}`", body.local(*p).name));
             }
         }
-        for (i, m) in s.dispatch.calls().iter() {
-            if let Some(p) = body.params.get(*i as usize) {
-                parts.push(format!("calls `.{m}()` on parameter `{}`", body.local(*p).name));
+        for call in s.dispatch.calls().iter() {
+            if let Some(p) = body.params.get(call.param as usize) {
+                parts.push(format!("calls `.{}()` on parameter `{}`", call.method, body.local(*p).name));
             }
         }
         for (i, p) in body.params.iter().enumerate().take(64) {
@@ -1572,8 +1589,8 @@ impl<'a> ModuleEffects<'a> {
         if let Some(i) = (0..64).find(|i| s.latent & (1 << i) != 0) {
             return Some(format!("calls parameter `{}`", body.local(body.params[i]).name));
         }
-        let (i, m) = s.dispatch.calls().first().cloned()?;
-        Some(format!("calls `.{m}()` on parameter `{}`", body.local(*body.params.get(i as usize)?).name))
+        let call = s.dispatch.calls().first().cloned()?;
+        Some(format!("calls `.{}()` on parameter `{}`", call.method, body.local(*body.params.get(call.param as usize)?).name))
     }
 }
 
@@ -1868,6 +1885,39 @@ fn may_hold_mutable(ty: Option<&Ty>) -> bool {
         Some(t) if let Some((ok, err)) = t.as_result() => may_hold_mutable(Some(ok)) || may_hold_mutable(Some(err)),
         _ => true,
     }
+}
+
+/// The types a value of `ty` holds directly, by the index a
+/// [`DispatchCall`] path names them: a generic type's arguments, a tuple's
+/// items, an array's element. `readonly` is looked through.
+fn ty_children(ty: &Ty) -> &[Ty] {
+    match crate::typechecking::ty::strip_readonly(ty) {
+        Ty::App(_, args) => args,
+        Ty::Tuple(items) => items,
+        Ty::Array { element, .. } => std::slice::from_ref(&**element),
+        _ => &[],
+    }
+}
+
+/// Whether `ty` holds the type variable `v`, with `path` set to the
+/// [`ty_children`] indices that lead to it (the first such place).
+fn ty_path_to(ty: &Ty, v: crate::typechecking::ty::TyVarId, path: &mut Vec<u32>) -> bool {
+    if matches!(crate::typechecking::ty::strip_readonly(ty), Ty::Var(x) if *x == v) {
+        return true;
+    }
+    for (k, child) in ty_children(ty).iter().enumerate() {
+        path.push(k as u32);
+        if ty_path_to(child, v, path) {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
+/// The type `ty` holds at `path` ([`ty_path_to`]).
+fn ty_at_path<'t>(ty: &'t Ty, path: &[u32]) -> Option<&'t Ty> {
+    path.iter().try_fold(ty, |t, &k| ty_children(t).get(k as usize))
 }
 
 /// Whether no value of `ty` holds an object: a scalar, or a tuple,
@@ -3214,12 +3264,24 @@ impl Cx<'_> {
         match callee {
             Callee::Named { name, def, overload } => {
                 let picked = self.overload(name, *overload);
-                let mut s = picked.map_or_else(|| self.named(w, name, *def), |i| w.summaries[i]);
-                let callee = picked.or_else(|| self.local_body(name, *def));
+                // `Trait::m(b.v)` on a value of a type parameter's type (in
+                // a bounded generic instance) runs the impl that type
+                // picks, never the trait's own declaration of `m` the name
+                // also finds (#3644).
+                let through_bound = picked.is_none() && args.first().is_some_and(|&a| self.trait_call_on_var(body, name, a));
+                let mut s = match picked {
+                    Some(i) => w.summaries[i],
+                    None if through_bound => Summary {
+                        mutates: name.rsplit_once("::").and_then(|(t, m)| self.trait_mutates(Some(t), m)).unwrap_or(u64::MAX),
+                        ..Summary::of(UNKNOWN)
+                    },
+                    None => self.named(w, name, *def),
+                };
+                let callee = picked.or_else(|| self.local_body(name, *def)).filter(|_| !through_bound);
                 if callee.is_none() {
                     s = open_mode_summary(body, name, args, s);
                 }
-                let host = callee.is_none() && self.known_named(w, name, *def).is_none();
+                let host = callee.is_none() && (through_bound || self.known_named(w, name, *def).is_none());
                 let trait_decl = host && self.is_trait_method(name);
                 let (owner, method) = name.rsplit_once("::").map_or((None, name.as_str()), |(o, m)| (Some(o), m));
                 // `Trait::m(p)` on a value of a type parameter's type costs
@@ -3239,14 +3301,21 @@ impl Cx<'_> {
                 if bound.is_none() {
                     (s, through) = self.bound_resolved(w, at, s);
                 }
-                // `Trait::m(p)` with an undeclared `m`, on a parameter of a
+                // `Trait::m(p)` with an undeclared `m`, on a value of a
                 // type parameter's type: as `p.m()`, the call site's impl.
                 let dispatch = args
                     .first()
                     .filter(|_| trait_decl && self.trait_method(owner, method).is_none())
                     .and_then(|&recv| self.dispatch_param(w, recv));
                 match dispatch {
-                    Some(i) => w.out.dispatch = w.out.dispatch.with(i, method),
+                    Some((param, path)) => {
+                        w.out.dispatch = w.out.dispatch.with(DispatchCall {
+                            param,
+                            path,
+                            method: method.to_string(),
+                            class: owner.map(str::to_string),
+                        })
+                    }
                     None => {
                         // `Trait::m(x)` on a concrete receiver costs what the
                         // impl the checker picked does, as `x.m()` (#3110).
@@ -3315,9 +3384,16 @@ impl Cx<'_> {
                     }
                     None => {
                         match self.dispatch_param(w, recv) {
-                            // On a parameter of a type parameter's type: the
+                            // On a value of a type parameter's type: the
                             // impl of the type a call site passes there.
-                            Some(i) => w.out.dispatch = w.out.dispatch.with(i, name),
+                            Some((param, path)) => {
+                                w.out.dispatch = w.out.dispatch.with(DispatchCall {
+                                    param,
+                                    path,
+                                    method: name.clone(),
+                                    class: self.bound_trait(w, at, recv).map(str::to_string),
+                                })
+                            }
                             // As the AST walk: an unresolved method is
                             // unknown code, but `len` / `capacity` cannot
                             // resize.
@@ -3444,8 +3520,8 @@ impl Cx<'_> {
         let (callee_cost, through) = self.owned_discharge(w, callee, args, positional);
         self.record(w, at, callee_cost, through, link, || format!("calls `{shown}`"));
         if !callee.dispatch.is_empty() {
-            for (i, m) in callee.dispatch.calls().iter() {
-                self.dispatch_call(w, at, shown, *i, m, args, positional);
+            for call in callee.dispatch.calls().iter() {
+                self.dispatch_call(w, at, shown, call, args, positional);
             }
         }
         if callee.latent == 0 {
@@ -3482,37 +3558,130 @@ impl Cx<'_> {
         }
     }
 
-    /// The parameter `recv` reads, when it is one of the walked body's
-    /// parameters of a type parameter's type: a trait method called on it
-    /// runs the impl of the type a call site passes there.
-    fn dispatch_param(&self, w: &Walk<'_>, recv: HirId) -> Option<u32> {
+    /// Where `recv`, a value of a type parameter's type, comes from among
+    /// the walked body's parameters ([`DispatchCall`]): the parameter it
+    /// reads (an empty path), or the first parameter whose type holds its
+    /// type, and where (`b.v` of `Box<T> b` is `[0]`). A trait method
+    /// called on it runs the impl of the type a call site passes there.
+    fn dispatch_param(&self, w: &Walk<'_>, recv: HirId) -> Option<(u32, Vec<u32>)> {
         let ty = self.module.bodies[w.index].expr(recv).ty.as_ref();
-        if !matches!(ty.map(crate::typechecking::ty::strip_readonly), Some(Ty::Var(_))) {
+        let Some(Ty::Var(v)) = ty.map(crate::typechecking::ty::strip_readonly) else {
             return None;
+        };
+        if let Some(i) = self.param_index(w.index, recv) {
+            return Some((i, Vec::new()));
         }
-        self.param_index(w.index, recv)
+        self.var_param(w.index, *v)
+    }
+
+    /// The first of `index`'s parameters (below 64) whose type holds the
+    /// type variable `v`, and the path to it there ([`ty_path_to`]).
+    fn var_param(&self, index: usize, v: crate::typechecking::ty::TyVarId) -> Option<(u32, Vec<u32>)> {
+        let body = &self.module.bodies[index];
+        body.params.iter().take(64).enumerate().find_map(|(i, p)| {
+            let mut path = Vec::new();
+            ty_path_to(body.local(*p).ty.as_ref()?, v, &mut path).then_some((i as u32, path))
+        })
     }
 
     /// Fold into `w` what the call `at` of `shown` costs through the trait
-    /// method `m` the callee calls on its parameter `i` ([`Summary::dispatch`]):
-    /// the impl for the type passed there, or this body's own dispatch when
-    /// that is its parameter of a type parameter's type again.
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_call(&self, w: &mut Walk<'_>, at: HirId, shown: &str, i: u32, m: &str, args: &[HirId], positional: bool) {
-        let Some(arg) = args.get(i as usize).copied().filter(|_| positional) else {
-            self.note(w, at, UNKNOWN.bits(), || format!("calls `{shown}`, whose `.{m}()` on what it is passed this analysis does not resolve"));
+    /// method the callee calls on a value of a type parameter's type in its
+    /// parameter `call.param` ([`Summary::dispatch`]): the impl for the type
+    /// passed there, or this body's own dispatch when that is a value of a
+    /// type parameter's type again.
+    fn dispatch_call(&self, w: &mut Walk<'_>, at: HirId, shown: &str, call: &DispatchCall, args: &[HirId], positional: bool) {
+        let m = call.method.as_str();
+        let unresolved =
+            |this: &Self, w: &mut Walk<'_>| this.note(w, at, UNKNOWN.bits(), || format!("calls `{shown}`, whose `.{m}()` on what it is passed this analysis does not resolve"));
+        let Some(arg) = args.get(call.param as usize).copied().filter(|_| positional) else {
+            unresolved(self, w);
             return;
         };
-        if let Some(j) = self.dispatch_param(w, arg) {
-            w.out.dispatch = w.out.dispatch.with(j, m);
+        if call.path.is_empty() {
+            if let Some((param, path)) = self.dispatch_param(w, arg) {
+                w.out.dispatch = w.out.dispatch.with(DispatchCall { param, path, ..call.clone() });
+                return;
+            }
+            match self.dispatch_impl(w, at, arg, m, 0) {
+                Some((s, called)) => self.record(w, at, s, 0, || Some(called), || format!("calls `{shown}`, which calls `.{m}()`")),
+                None => unresolved(self, w),
+            }
             return;
         }
-        match self.dispatch_impl(w, at, arg, m, 0) {
-            Some((s, called)) => self.record(w, at, s, 0, || Some(called), || format!("calls `{shown}`, which calls `.{m}()`")),
-            None => self.note(w, at, UNKNOWN.bits(), || {
-                format!("calls `{shown}`, whose `.{m}()` on what it is passed this analysis does not resolve")
-            }),
+        // A value the argument's type holds: the type there decides, or
+        // this body's own type parameter there passes the call on (#3644).
+        let body = &self.module.bodies[w.index];
+        let Some(held) = body.expr(arg).ty.as_ref().and_then(|t| ty_at_path(t, &call.path)) else {
+            unresolved(self, w);
+            return;
+        };
+        if let Ty::Var(v) = crate::typechecking::ty::strip_readonly(held) {
+            match self.var_param(w.index, *v) {
+                Some((param, path)) => w.out.dispatch = w.out.dispatch.with(DispatchCall { param, path, ..call.clone() }),
+                None => unresolved(self, w),
+            }
+            return;
         }
+        match call.class.as_deref().and_then(|class| self.held_impl(w, held, class, m, 0)) {
+            Some((s, called)) => self.record(w, at, s, 0, || Some(called), || format!("calls `{shown}`, which calls `.{m}()`")),
+            None => unresolved(self, w),
+        }
+    }
+
+    /// The summary of the body `fqn` names, an impl method of instance
+    /// `inst` or a trait's default method, and how a cause names it.
+    fn impl_body(&self, w: &Walk<'_>, inst: &crate::typechecking::generics::InstanceDef, fqn: &str, m: &str) -> Option<(Summary, Called)> {
+        let local = |i: usize| {
+            let name = &self.module.bodies[i].name;
+            let shown = local_name(self.module_path, name).unwrap_or(name).to_string();
+            (w.summaries[i], Called { name: shown, body: Some(i) })
+        };
+        if fqn.ends_with(&format!("__default__{m}")) {
+            // A default body is its trait's, in the trait's module.
+            return match self.module.default_fns.get(fqn) {
+                Some(&i) => Some(local(i)),
+                None => {
+                    let (name, s) = self.program.default_body(fqn)?;
+                    Some((s, Called { name: name.to_string(), body: None }))
+                }
+            };
+        }
+        if inst.defined_module == self.module_path {
+            return Some(local(*self.module.instance_fns.get(fqn)?));
+        }
+        let (name, s) = self.program.instance_body(&inst.defined_module, fqn)?;
+        Some((s, Called { name: name.to_string(), body: None }))
+    }
+
+    /// What `.m()` of trait `class` costs on a value of the concrete type
+    /// `ty`, and the impl body that says so: the method of `class`'s
+    /// instance for `ty`, its own trait method calls on its receiver (or
+    /// on what its receiver's type holds) resolved the same way, `depth`
+    /// levels so far. `None` (unknown) when `ty` has no instance with a
+    /// body for `m`, or the body's effects depend on what it is passed
+    /// other than its receiver, or on calls past [`DISPATCH_DEPTH`] levels.
+    fn held_impl(&self, w: &Walk<'_>, ty: &Ty, class: &str, m: &str, depth: u32) -> Option<(Summary, Called)> {
+        let ty = crate::typechecking::ty::nominal_enum(crate::typechecking::ty::strip_readonly(ty).clone());
+        if ty.has_var() || depth >= DISPATCH_DEPTH {
+            return None;
+        }
+        let generics = self.checker.generics();
+        let args = std::slice::from_ref(&ty);
+        let inst = generics.find_instance(class, args).or_else(|| generics.find_generic_instance(class, args))?;
+        let (mut s, called) = self.impl_body(w, inst, inst.method_fqns.get(m)?, m)?;
+        if s.latent != 0 {
+            return None;
+        }
+        for call in s.dispatch.calls().iter() {
+            if call.param != 0 {
+                return None;
+            }
+            let held = ty_at_path(&ty, &call.path)?;
+            let (r, _) = self.held_impl(w, held, call.class.as_deref()?, &call.method, depth + 1)?;
+            s = s.join(r);
+        }
+        s.dispatch = Dispatch::default();
+        Some((s, called))
     }
 
     /// What `.m()` costs on the value `arg` the call `at` passes, and the
@@ -3551,40 +3720,28 @@ impl Cx<'_> {
         let mut out: Option<(Summary, Called)> = None;
         for inst in of_owner {
             let Some(fqn) = inst.method_fqns.get(m) else { continue };
-            let local = |i: usize| {
-                let name = &self.module.bodies[i].name;
-                let shown = local_name(self.module_path, name).unwrap_or(name).to_string();
-                (w.summaries[i], Called { name: shown, body: Some(i) })
-            };
-            let (mut s, called) = if fqn.ends_with(&format!("__default__{m}")) {
-                // A default body is its trait's, in the trait's module.
-                match self.module.default_fns.get(fqn) {
-                    Some(&i) => local(i),
-                    None => {
-                        let (name, s) = self.program.default_body(fqn)?;
-                        (s, Called { name: name.to_string(), body: None })
-                    }
-                }
-            } else if inst.defined_module == self.module_path {
-                local(*self.module.instance_fns.get(fqn)?)
-            } else {
-                let (name, s) = self.program.instance_body(&inst.defined_module, fqn)?;
-                (s, Called { name: name.to_string(), body: None })
-            };
+            let (mut s, called) = self.impl_body(w, inst, fqn, m)?;
             if s.latent != 0 {
                 return None;
             }
             // A body generic in its receiver (a default) calls trait
-            // methods on it: those of the same instances, a few deep.
+            // methods on it: those of the same instances, a few deep. One
+            // on what its receiver's type holds (a bounded generic
+            // instance's) runs the impl for the type there (#3644).
             if !s.dispatch.is_empty() {
                 if depth >= DISPATCH_DEPTH {
                     return None;
                 }
-                for (p, m2) in s.dispatch.calls().iter() {
-                    if *p != 0 {
+                for call in s.dispatch.calls().iter() {
+                    if call.param != 0 {
                         return None;
                     }
-                    let (r, _) = self.dispatch_impl(w, at, arg, m2, depth + 1)?;
+                    let (r, _) = if call.path.is_empty() {
+                        self.dispatch_impl(w, at, arg, &call.method, depth + 1)?
+                    } else {
+                        let held = ty_at_path(body.expr(arg).ty.as_ref()?, &call.path)?;
+                        self.held_impl(w, held, call.class.as_deref()?, &call.method, depth + 1)?
+                    };
                     s = s.join(r);
                 }
                 s.dispatch = Dispatch::default();
@@ -3822,6 +3979,19 @@ impl Cx<'_> {
             return Some(found);
         }
         self.trait_mutates(None, name).map(|m| (m, None))
+    }
+
+    /// Whether the call `Trait::m(recv)` named `name` calls a method of
+    /// trait `Trait` on `recv`, a value of a type parameter's type.
+    fn trait_call_on_var(&self, body: &HirBody, name: &str, recv: HirId) -> bool {
+        let Some((owner, m)) = name.rsplit_once("::") else { return false };
+        matches!(body.expr(recv).ty.as_ref().map(crate::typechecking::ty::strip_readonly), Some(Ty::Var(_)))
+            && self
+                .checker
+                .generics()
+                .typeclasses
+                .iter()
+                .any(|(t, def)| short_name(t) == short_name(owner) && def.methods.iter().any(|d| d.name == m))
     }
 
     /// Whether `name` (`m`, `Trait::m`) names a trait method.
