@@ -264,6 +264,7 @@ impl Checker {
             pending_exhaustive: Vec::new(),
             open_operands: Vec::new(),
             open_empty_arrays: Vec::new(),
+            open_shown: Vec::new(),
             class_param_bounds: HashMap::new(),
             class_marker_bounds: HashMap::new(),
             deferred_goals: Vec::new(),
@@ -7890,6 +7891,28 @@ impl Checker {
         }
     }
 
+    /// E0300 for each `%v` argument noted since `mark` whose type the body
+    /// left open in a variable that is no type parameter: its `Show`
+    /// dictionary has no type to be built at (#3592).
+    pub(super) fn check_open_shown(&mut self, mark: usize) {
+        let open: Vec<_> = self.open_shown.drain(mark..).collect();
+        for (ty, range) in open {
+            let ty = apply_ty_prune(&self.subst, &ty);
+            let mut vars = Vec::new();
+            ty.collect_vars(&mut vars);
+            if vars.iter().all(|&v| self.is_type_param_var(v)) {
+                continue;
+            }
+            let message = format!("The type of this `%v` argument is not known: `{}`", self.diag_ty(&ty));
+            self.error_with_help(
+                ErrorCode::FormatSpecifierMismatch,
+                message,
+                range,
+                Some("give the value a type, for example `let v: Vec<int> = Vec::new();` or `let o: Option<int> = Option::None;`".to_string()),
+            );
+        }
+    }
+
     /// `x << n` / `x >> n`: the count is an `int` whatever `x` is (#883),
     /// and the result has the type of `x`.
     #[allow(clippy::too_many_arguments)]
@@ -15073,6 +15096,7 @@ impl Checker {
         self.push_scope();
         let (open_mark, mixed_mark) = (self.open_operands.len(), self.mixed_literals.len());
         let empty_mark = self.open_empty_arrays.len();
+        let shown_mark = self.open_shown.len();
         let goals_mark = self.deferred_goals.len();
         self.fn_body_depth += 1;
         let _ = self.infer(body);
@@ -15081,6 +15105,7 @@ impl Checker {
         self.check_mixed_literals(mixed_mark);
         self.check_open_operands(open_mark);
         self.check_open_empty_arrays(empty_mark);
+        self.check_open_shown(shown_mark);
         self.pop_scope();
         self.in_test_case = prev_in_test;
 
@@ -19926,6 +19951,8 @@ impl Checker {
                             spec_index + 1
                         ));
                         self.messages.push(msg);
+                    } else if other.has_var() {
+                        self.open_shown.push((other.clone(), arg_range.clone()));
                     }
                 }
             }

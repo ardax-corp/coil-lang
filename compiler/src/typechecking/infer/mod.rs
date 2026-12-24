@@ -673,6 +673,12 @@ pub struct Checker {
     /// not resolve to a `Vec<T>` or `[T; 0]` (#1876).
     open_empty_arrays: Vec<(Ty, Range<usize>)>,
 
+    /// `%v` arguments whose type still had variables at the call
+    /// (`format("%v", Vec::new())`): the enclosing function rejects any it
+    /// never pins down, at the argument, since the value's `Show`
+    /// dictionary cannot be built for an unknown type (#3592).
+    open_shown: Vec<(Ty, Range<usize>)>,
+
     /// `class Pool<T: Send>`: each class's `Send` / `Sync` bounds, by
     /// parameter index, required of the type arguments at every `new`
     /// ([`send_sync`](checker::send_sync)).
