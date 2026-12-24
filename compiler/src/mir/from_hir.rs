@@ -1436,8 +1436,12 @@ struct Lower<'a> {
     pins: HashMap<u32, (LocalId, MirTy)>,
     /// The homes a `defer`'s cleanup pad reads, when it gets one.
     pad: Option<PadHomes>,
-    /// Existential packs built so far, by expression.
+    /// Existential packs built so far, by expression, and those whose
+    /// value never exists (`Val::Never`).
     packed: HashSet<u32>,
+    /// The expressions lowered for their value or effect: a pack with
+    /// nothing of it lowered is code lowering left out as dead (#3625).
+    entered: HashSet<u32>,
     /// The body's dictionary parameters, by frame slot.
     dict_params: HashMap<u32, ValueId>,
     /// A shared generic body's `kinds` word (#2506), or the one a lambda
@@ -1499,6 +1503,7 @@ impl<'a> Lower<'a> {
             pins: HashMap::new(),
             pad: None,
             packed: HashSet::new(),
+            entered: HashSet::new(),
             dict_params: HashMap::new(),
             kinds: None,
             kinds_load: None,
@@ -2048,7 +2053,10 @@ fn lower_in(hir: &HirBody, cx: &dyn LowerCx, frame: &LocalFrame, sites: &Sites) 
     let next_temp = lower.next_temp;
     let boxed: HashSet<u32> = lower.boxes.keys().copied().collect();
     let packs = cx.packs();
-    let unpacked = packs.programs.keys().any(|k| !lower.packed.contains(k));
+    // A pack lowering passed by: it, or code inside it, was lowered
+    // without the pack. One with nothing of it lowered is dead code (after
+    // a `raise`, a loop that never runs) and needs no program (#3625).
+    let unpacked = packs.programs.keys().any(|&k| !lower.packed.contains(&k) && lower.reached(HirId(k)));
     let kinds_load = lower.kinds_load;
     let mut func = lower.b.finish().map_err(mir)?;
     super::string_keep::insert(&mut func);
@@ -3852,6 +3860,7 @@ impl Lower<'_> {
     /// Lower `id` for its value, packed as a bare-class existential where
     /// HIR emission packs it.
     fn value(&mut self, id: HirId) -> Result<Val, Refusal> {
+        self.entered.insert(id.0);
         // Walks recurse through here once per level of the tree.
         common::deep_stack(|| {
             // An object an arena region makes: its allocation (and only
@@ -3867,6 +3876,18 @@ impl Lower<'_> {
             self.b.region_call = outer_call;
             out
         })
+    }
+
+    /// Whether lowering lowered `id` or any expression inside it.
+    fn reached(&self, id: HirId) -> bool {
+        let mut todo = vec![id];
+        while let Some(n) = todo.pop() {
+            if self.entered.contains(&n.0) {
+                return true;
+            }
+            todo.extend(self.hir.children(n));
+        }
+        false
     }
 
     fn value_level(&mut self, id: HirId) -> Result<Val, Refusal> {
@@ -3921,7 +3942,10 @@ impl Lower<'_> {
         };
         let v = match val {
             Val::V(v) => v,
-            Val::Never => return Ok(Val::Never),
+            Val::Never => {
+                self.packed.insert(id.0);
+                return Ok(Val::Never);
+            }
             // A two-word enum packs its boxed form, as the instance's
             // methods take it.
             Val::Pair(lo, hi) => {
