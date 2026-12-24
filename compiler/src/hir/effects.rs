@@ -2014,11 +2014,13 @@ fn is_vec(ty: Option<&Ty>) -> bool {
     }
 }
 
-/// A class name for a method receiver's type.
+/// A class name for a method receiver's type: a class's or an enum's
+/// (`Sh::B(4)` has its variant's type), whose impls are keyed the same way
+/// (#3610).
 fn class_of(ty: Option<&Ty>) -> Option<&str> {
     match ty? {
-        Ty::Readonly(inner) => class_of(Some(inner)),
-        Ty::Con(n) => Some(n),
+        Ty::Readonly(inner) | Ty::Constructor { owner: inner, .. } => class_of(Some(inner)),
+        Ty::Con(n) | Ty::Sum { name: n, .. } => Some(n),
         Ty::App(head, _) => class_of(Some(head)),
         _ => None,
     }
