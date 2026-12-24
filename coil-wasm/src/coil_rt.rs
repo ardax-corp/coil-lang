@@ -220,7 +220,10 @@ pub fn build(input: &Input) -> Result<Output, String> {
     for (i, b) in input.program.iter().enumerate() {
         if let Some(pad) = &b.mir.cleanup {
             pad_of.push((i, all.len()));
-            all.push(NativeBody { name: format!("{} pad", b.name), entry: None, mir: (**pad).clone() });
+            // Its homes are its function's, which its entry is given.
+            let mut mir = (**pad).clone();
+            mir.home_base = Some(mir.home_base.unwrap_or(0));
+            all.push(NativeBody { name: format!("{} pad", b.name), entry: None, mir });
         }
     }
     let program = &all[..];
@@ -306,7 +309,8 @@ pub fn build(input: &Input) -> Result<Output, String> {
     };
     let wasi_start = named("coil_rt::wasi_start", &mut gaps);
     let wasi_exit = named("coil_rt::wasi_exit", &mut gaps);
-    let report = runtime.get(common::RUNTIME_BODIES[0]).copied();
+    // A panic is reported by `finish`, which also runs the `defer`s it left.
+    let report = runtime.get(common::RUNTIME_BODIES[0]).and(runtime.get(common::RUNTIME_BODIES[2])).copied();
     let shutdown = runtime.get(common::RUNTIME_BODIES[4]).copied();
     roots.extend([wasi_start, wasi_exit, report, shutdown].into_iter().flatten());
     if let Some(i) = runtime.get("coil_rt::init").copied() {
@@ -1386,7 +1390,7 @@ impl<'a> RtLower<'a> {
                 self.c.raw(enc::F64_NE).raw(enc::I32_OR).if_with(enc::I64);
                 self.c.i64_const(2);
                 self.c.else_();
-                self.c.i64_const(-1).i64_const(0).i64_const(1);
+                self.c.i64_const(-1).i64_const(1).i64_const(0);
                 fl(self, a[0]);
                 fl(self, a[1]);
                 self.c.raw(enc::F64_GT).raw(enc::SELECT);

@@ -1739,6 +1739,11 @@ pub fn cmd_package(
         pipeline.set_runs_mir();
         compiler::native_mir::start_native_capture();
     }
+    // A module on the runtime written in Coil has one thread: no loop is
+    // split across workers.
+    if link.wasm_coil {
+        pipeline.set_auto_par(false);
+    }
     let program = compile_program(pipeline, filename);
     // Notes below and errors go to a clean line.
     crate::end_compile_progress();
