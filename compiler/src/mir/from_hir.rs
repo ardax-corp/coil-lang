@@ -1179,6 +1179,10 @@ pub struct HirSite {
     /// A trait method on a bare-class existential pack: the method's slot
     /// in the pack's dictionary.
     pub existential_call: Option<u32>,
+    /// A [`Self::bound_call`] or [`Self::existential_call`] of a two-word
+    /// result read as its two words: its `unpair` body, for a slot whose
+    /// adapter has no two-word twin ([`MirInst::CallIndirect`]).
+    pub dict_pair_call: Option<Label>,
     /// A parallel loop emitted as a call of its fork-join function.
     pub par_loop: Option<HirParLoop>,
     /// An auto-par call site sent to a fork-join worker.
@@ -6973,6 +6977,11 @@ impl Lower<'_> {
             }
         };
         let callee = self.b.ins_tuple_item(dict, bound.method, MirTy::I64).map_err(mir)?;
+        if niche.is_none()
+            && let Some(pair) = self.dict_pair_call(id, callee, &words)?
+        {
+            return Ok(pair);
+        }
         let dest = self.at_expr(id, |l| l.b.ins_call_indirect(callee, words, ret).map_err(mir))?;
         if let Some(want) = niche {
             return self.unbox_niche(dest, want);
@@ -7076,8 +7085,27 @@ impl Lower<'_> {
         words.extend(rest_words);
         words.push(dict);
         let callee = self.b.ins_tuple_item(dict, slot, MirTy::I64).map_err(mir)?;
+        if let Some(pair) = self.dict_pair_call(id, callee, &words)? {
+            return Ok(pair);
+        }
         let dest = self.at_expr(id, |l| l.b.ins_call_indirect(callee, words, ret).map_err(mir))?;
         Ok(if unit { Val::Unit } else { Val::V(dest) })
+    }
+
+    /// A dictionary slot's call of a two-word result as its two words: the
+    /// slot's `$dict` adapter's twin returns them, or `unpair` reads them
+    /// from the box the adapter returns. `None` where the site reads the
+    /// box ([`HirSite::dict_pair_call`]).
+    fn dict_pair_call(&mut self, id: HirId, callee: ValueId, words: &[ValueId]) -> Result<Option<Val>, Refusal> {
+        let (Some(&unpair), Some(tys)) = (self.site(id).dict_pair_call.as_ref(), self.pair_tys(id)) else {
+            return Ok(None);
+        };
+        let words = words.to_vec();
+        let (lo, hi) = self.at_expr(id, |l| l.b.ins_call_indirect_pair(callee, words, tys, unpair).map_err(mir))?;
+        if self.heap_pair(id) {
+            self.b.mark_maybe_obj(lo);
+        }
+        Ok(Some(Val::Pair(lo, hi)))
     }
 
     /// `lhs sym rhs` on two trait objects (#2740): their values compare
