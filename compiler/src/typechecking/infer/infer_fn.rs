@@ -59,7 +59,7 @@ impl Checker {
     // of the delegate to resolve instead of defaulting it to unit.
     fn pending_generator_slot(&self, ty: &Ty, index: usize) -> bool {
         self.forward_generators.values().any(|pending| pending.uses.iter().any(|call|
-            apply_ty_prune(&self.subst, &Ty::Var(call.slots[index])) == *ty
+            call.slots.len() == 3 && apply_ty_prune(&self.subst, &Ty::Var(call.slots[index])) == *ty
         ))
     }
 
@@ -702,17 +702,21 @@ impl Checker {
             // A forward call instantiated the stub's parameters (#1670).
             if let Some(stub) = self.forward_free_fn_schemes.remove(name) {
                 self.param_reqs.alias(&stub.bounds, &param_vars);
-                if !is_coro && stub.bounds.is_empty() {
+                if returns.is_none() && is_generic && stub.bounds.len() == param_vars.len() {
+                    forward_uses = self.forward_generators.remove(&stub.bounds[0]);
+                }
+                // The result variable every forward call shares (#3607,
+                // #3637); a generic stub's own uses have their own.
+                if !is_coro && forward_uses.is_none() {
                     let mut result = &stub.ty;
+                    let mut arity = 0;
                     while let Ty::Fun(_, ret) = result {
                         result = ret;
+                        arity += 1;
                     }
                     if let Ty::Var(r) = result {
-                        forward_result = Some(*r);
+                        forward_result = Some((*r, arity));
                     }
-                }
-                if is_coro && returns.is_none() && is_generic && stub.bounds.len() == param_vars.len() {
-                    forward_uses = self.forward_generators.remove(&stub.bounds[0]);
                 }
                 if is_coro && returns.is_none() && !is_generic && stub.bounds.is_empty()
                 {
@@ -912,8 +916,10 @@ impl Checker {
         if let Some(stub) = forward_generator {
             self.unify(&stub, &fun_ty, range, "forward generator signature");
         }
-        if let Some(result) = forward_result {
-            self.report_forward_over_applications(name, result, &fun_ty, arg_tys.len());
+        if let Some((result, stub_arity)) = forward_result
+            && !self.report_forward_over_applications(name, result, &fun_ty, arg_tys.len())
+        {
+            self.bind_forward_call_result(result, stub_arity, &fun_ty, arg_tys.len(), is_generic, range);
         }
 
         if !is_generic {
@@ -989,7 +995,8 @@ impl Checker {
                 for call in pending.uses {
                     let mapping = scheme.bounds.iter().copied().zip(call.args).collect();
                     let actual = crate::typechecking::env::substitute_vars(&scheme.ty, &mapping);
-                    self.unify(&call.signature, &actual, range, "forward generic generator signature");
+                    let at = call.at.unwrap_or_else(|| range.clone());
+                    self.unify(&call.signature, &actual, &at, "forward generic signature");
                 }
             }
             // Non-entry modules also register under `module::name` so later
