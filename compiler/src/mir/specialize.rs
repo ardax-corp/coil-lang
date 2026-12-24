@@ -4,13 +4,19 @@ use crate::opt::OptimizeOptions;
 
 /// The MIR passes run on a body at `opts`' level: the folds, loop passes,
 /// SROA and the loop rewrites (`copy_until`, `byte_scan`, `bulk_push`,
-/// `vec_loops`). Both engines take this MIR (`native_capture`).
+/// `vec_loops`), then a CFG cleanup ([`crate::mir::cfg_simplify`]). Both
+/// engines take this MIR (`native_capture`).
 ///
 /// Under `--opt-stats` each pass's time and hits go to the window's
 /// [`crate::OptStats::mir_passes`]; without it no clock is read.
 pub fn optimize_mir(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions) {
     let mut p = Passes::new();
     passes(func, opts, &mut p);
+    // Last, over what every pass left: one block for each run of
+    // single-entry jumps, no forwarding blocks, no `brif c, X, X`.
+    if opts.mir_fold && p.run(func, "cfg_simplify", crate::mir::cfg_simplify) > 0 {
+        check_after(func, "cfg_simplify");
+    }
     p.finish();
 }
 
