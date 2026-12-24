@@ -81,16 +81,13 @@ def statically_pure(prog, fn, seen=None):
         return True
     seen.add(fn)
     for n in nodes(prog.fns[fn].body):
-        # Generators and function values have an unknown effect (E0134 too), and
-        # so does a trait call on an enum (#3610).
-        if isinstance(n, (gen.Print, gen.Lambda, gen.CallVal, gen.FnRef, gen.ForGen, gen.ScoreE)):
+        # Generators and function values have an unknown effect (E0134 too).
+        if isinstance(n, (gen.Print, gen.Lambda, gen.CallVal, gen.FnRef, gen.ForGen)):
             return False
         name = getattr(n, "fn", None)
         if isinstance(name, str):
             if name not in prog.fns or not statically_pure(prog, name, seen):
                 return False
-            if prog.fns[name].ret == gen.RES:
-                return False  # #3611: a pushed local returned in `Result::Ok` counts as mutate
     return True
 
 
