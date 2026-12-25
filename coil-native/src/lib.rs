@@ -4844,6 +4844,11 @@ fn eligible_in(f: &MirFunc, by_label: &HashMap<Label, usize>, pad: bool) -> Resu
                         need_scalar(dest)?;
                         need(handle)?;
                     }
+                    MirInst::YieldWord { dest, value, .. } => {
+                        need_scalar(dest)?;
+                        need(value)?;
+                    }
+                    MirInst::ResumeWord { dest, .. } => need_scalar(dest)?,
                     // Through its stub on the runtime (`coil_native_ffi`).
                     MirInst::Ffi { dest, args, .. } => {
                         need(dest)?;
@@ -11163,6 +11168,24 @@ impl<'a> Lower<'a> {
                 let cx = self.cx();
                 let call = self.b.ins().call(self.coro_done, &[cx, h]);
                 let w = self.b.inst_results(call)[0];
+                self.set_word(f, *dest, w);
+            }
+            // The yield area of the context (`NativeCtx::yield_more`).
+            MirInst::YieldWord { dest, idx, value } => {
+                let v = self.get(f, *value);
+                let v = self.coerce(v, types::I64);
+                let cx = self.cx();
+                let at = machine::native::NATIVE_CTX_YIELD_MORE + 8 * (i32::from(*idx) - 1);
+                self.b.ins().store(MemFlagsData::trusted(), v, cx, at);
+                let zero = self.b.ins().iconst(types::I64, 0);
+                self.set_word(f, *dest, zero);
+            }
+            MirInst::ResumeWord { dest, idx } => {
+                let cx = self.cx();
+                let at = machine::native::NATIVE_CTX_YIELD_MORE + 8 * (i32::from(*idx) - 1);
+                let w = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, at);
+                let zero = self.b.ins().iconst(types::I64, 0);
+                self.b.ins().store(MemFlagsData::trusted(), zero, cx, at);
                 self.set_word(f, *dest, w);
             }
             // The loop guard checked both the representation and the

@@ -1,0 +1,174 @@
+// A local generator that yields tuples of numbers and at most one
+// reference yields their items as words: the values, their order and
+// float bits stay as they were, also with two handles at once, a reply
+// sent back, sixteen items, and tuples or steps that stay objects.
+use tests::assert;
+
+gen fn pairs(int n) -> coroutine<(int, int)> {
+    let i = 0;
+    while i < n {
+        yield (i, i * 10);
+        i += 1;
+    }
+}
+
+fn pair_sum(int n) -> int {
+    let sum = 0;
+    for (a, b) in pairs(n) {
+        sum += a + b * 100;
+    }
+    return sum;
+}
+
+test("pairs of ints in a for loop") {
+    assert!(pair_sum(5) == 10010);
+}
+
+gen fn mixed() -> coroutine<(int, string, float, bool)> {
+    yield (1, "one", -1.5, true);
+    yield (2, "two", 2.25, false);
+}
+
+fn mixed_text() -> string {
+    let out = "";
+    let total = 0.0;
+    let trues = 0;
+    for (n, s, x, b) in mixed() {
+        out = out + s + n.show();
+        total += x;
+        if b {
+            trues += 1;
+        }
+    }
+    return out + " " + total.show() + " " + trues.show();
+}
+
+test("a reference among numbers, floats and bools") {
+    assert!(mixed_text() == "one1two2 0.75 1");
+}
+
+gen fn counted(int n) -> coroutine<(int, int)> {
+    let i = 0;
+    while i < n {
+        yield (i, i * 10);
+        i += 1;
+    }
+}
+
+fn interleaved() -> int {
+    let a = counted(3);
+    let b = counted(3);
+    let out = 0;
+    let turn = 0;
+    while turn < 3 {
+        match resume a {
+            GeneratorStep::Yielded(p) => {
+                let (x, y) = p;
+                out = out * 100 + x * 10 + y / 10;
+            },
+            GeneratorStep::Returned(_) => {},
+        }
+        match resume b {
+            GeneratorStep::Yielded(p) => {
+                let (x, y) = p;
+                out = out * 100 + x * 10 + y / 10;
+            },
+            GeneratorStep::Returned(_) => {},
+        }
+        turn += 1;
+    }
+    return out;
+}
+
+test("two handles of one generator interleaved") {
+    assert!(interleaved() == 11112222);
+}
+
+fn nested() -> int {
+    let out = 0;
+    for (a, b) in pairs(2) {
+        for (c, d) in pairs(3) {
+            out = out * 10 + a + b / 10 + c + d / 10;
+        }
+        out = out * 10 + b / 10;
+    }
+    return out;
+}
+
+test("a generator resumed between another's yields") {
+    assert!(nested() == 2402461);
+}
+
+gen fn wide() -> coroutine<
+    (int, int, int, int, int, int, int, int, int, int, int, int, int, int, int, int),
+> {
+    yield (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
+    yield (16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1);
+}
+
+fn wide_weights() -> int {
+    let sum = 0;
+    for (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p) in wide() {
+        sum = sum * 1000 + a + b * 2 + c + d + e + f + g + h + i + j + k + l + m + n + o + p * 3;
+    }
+    return sum;
+}
+
+test("sixteen items") {
+    assert!(wide_weights() == 170153);
+}
+
+gen fn names() -> coroutine<(string, string)> {
+    yield ("a", "b");
+    yield ("c", "d");
+}
+
+fn joined() -> string {
+    let out = "";
+    for (x, y) in names() {
+        out = out + x + y;
+    }
+    return out;
+}
+
+test("two references stay a tuple") {
+    assert!(joined() == "abcd");
+}
+
+gen fn running(int n) -> coroutine<(int, float), int> {
+    let total = 0;
+    let i = 0;
+    while i < n {
+        let reply = yield (total, total as float / 2.0);
+        total += match reply {
+            Some(k) => k,
+            None => 1,
+        };
+        i += 1;
+    }
+}
+
+fn replies() -> float {
+    let h = running(3);
+    let (t0, h0) = (resume h).expect_yield();
+    let (t1, h1) = (resume h with 4).expect_yield();
+    let (t2, h2) = (resume h).expect_yield();
+    return (t0 + t1 * 10 + t2 * 100) as float + h0 + h1 * 10.0 + h2 * 100.0;
+}
+
+test("a reply sent back between tuple yields") {
+    assert!(replies() == 540.0 + 20.0 + 250.0);
+}
+
+fn step_of(coroutine<(int, int)> h) -> GeneratorStep<(int, int), unit> {
+    return resume h;
+}
+
+gen fn shared() -> coroutine<(int, int)> {
+    yield (7, 8);
+}
+
+test("a step that escapes keeps its tuple") {
+    let (x, y) = step_of(shared()).expect_yield();
+    assert!(x == 7 && y == 8);
+}
