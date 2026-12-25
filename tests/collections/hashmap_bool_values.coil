@@ -1,0 +1,20 @@
+// @output 2 Some(true) Some(false) None|2 Some(true)
+// A map whose values are `bool` keeps its entries: a `Vec<bool>` packs
+// one byte per element, so the one-call insert path must not treat it
+// as words (#3656).
+
+use collections::map::HashMap;
+use io::sync::print;
+use string::format;
+
+fn main() {
+    let m: HashMap<int, bool> = HashMap::new();
+    m.insert(7, true);
+    m.insert(8, false);
+    let _ = print(format("%i %v %v %v|", m.len(), m.get(7), m.get(8), m.get(9)));
+    let s: HashMap<string, bool> = HashMap::new();
+    s.insert("a", false);
+    s.insert("b", true);
+    s.insert("a", true);
+    let _ = print(format("%i %v", s.len(), s.get("a")));
+}
