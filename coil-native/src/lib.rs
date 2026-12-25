@@ -412,10 +412,14 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             && common::supports_linked_lifetime(&isa.triple().to_string());
         plan.wait_records = plan.active_records;
         let compile_isa = isa.clone();
+        let isa_is_coff = isa.triple().binary_format == target_lexicon::BinaryFormat::Coff;
         let mut builder = cranelift_object::ObjectBuilder::new(isa, "coil_aot", default_libcall_names()).map_err(|e| e.to_string())?;
         // The runtime written in Coil: the link keeps only what is reached.
         // What the Rust runtime reads (its tables, the archive) goes too.
-        builder.per_function_section(entry.coil_runtime).per_data_object_section(entry.coil_runtime);
+        // COFF counts sections in 16 bits (the writer has no /bigobj form),
+        // and a large program has more data objects than that: there the
+        // data shares its sections and only functions get their own.
+        builder.per_function_section(entry.coil_runtime).per_data_object_section(entry.coil_runtime && !isa_is_coff);
         let mut module = cranelift_object::ObjectModule::new(builder);
         // A library on the runtime written in Coil: its host has the `main`.
         plan.embed = entry.coil_runtime && !entry.main;
