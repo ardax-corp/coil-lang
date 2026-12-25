@@ -1,13 +1,24 @@
 name: Edge
 
 # One rolling pre-release, `edge`, with the coil toolkit per host triple (the
-# same archives release-binaries builds for v* tags). It is rebuilt on every
-# push to main, whatever CI says about that commit: a red or jammed CI run must
-# not hold back the toolkit that libraries and spool install. Each platform
-# replaces its own files as soon as it is built and never waits for another (release-binaries.yml has the queueing), so
-# the release can hold platforms from different commits: every asset's label
-# and the table in the release notes name the commit. The `edge` tag is the
-# newest commit published. No other tags or releases are made.
+# same archives release-binaries builds for v* tags). Each platform replaces
+# its own files as soon as it is built and never waits for another
+# (release-binaries.yml has the queueing), so the release can hold platforms
+# from different commits: every asset's label and the table in the release
+# notes name the commit. The `edge` tag is the newest commit published. No
+# other tags or releases are made. Nothing here waits for CI: a red or jammed
+# CI run must not hold back the toolkit that libraries and spool install.
+#
+# When each platform is built:
+#
+#   - every push to main: x86_64-unknown-linux-gnu (what library CI and
+#     Spool's own CI install) and wasm32-wasip1 (a few minutes);
+#   - every six hours, when main moved since the last green scheduled run:
+#     every platform, then the cross builds. A full build is about 350
+#     runner-minutes (each macOS build 1.5 to 2.5 hours), and the
+#     organization's runner pool is shared by every repository's CI, so
+#     building it per push kept pull request CI queued for hours;
+#   - Actions > Edge > Run workflow: every platform, then the cross builds.
 #
 # Consumers: spool (`./bootstrap.sh --channel edge`) and package CI
 # (`.github/actions/setup-coil`) install from this release instead of building
@@ -16,26 +27,53 @@ name: Edge
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: "23 */6 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  # A scheduled run builds only when main moved since the last scheduled run
+  # that went green.
+  changed:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/edge.yml/runs?event=schedule&status=success&per_page=1" \
+            -q '.workflow_runs[0].head_sha // ""' || true)
+          echo "last green scheduled build: ${last:-none}; main: $GITHUB_SHA"
+          if [ "$last" = "$GITHUB_SHA" ]; then build=false; else build=true; fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: changed
+    if: ${{ !cancelled() && (needs.changed.result == 'skipped' || needs.changed.outputs.build == 'true') }}
     uses: ./.github/workflows/release-binaries.yml
     with:
       ref: ${{ github.sha }}
       publish: edge
+      triples: ${{ github.event_name == 'push' && '["x86_64-unknown-linux-gnu","wasm32-wasip1"]' || '' }}
     permissions:
       contents: write
 
   # Every link kit cross-links hello world from Linux and the result runs. The
   # kits are out by then (each was checked on its own platform before): a
-  # failure here is a bug to fix, not a reason to hold the others back.
+  # failure here is a bug to fix, not a reason to hold the others back. Only
+  # after a build of every platform.
   cross:
     needs: build
-    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    if: ${{ !cancelled() && github.event_name != 'push' && needs.build.result != 'skipped' }}
     uses: ./.github/workflows/cross.yml
     with:
       ref: ${{ github.sha }}

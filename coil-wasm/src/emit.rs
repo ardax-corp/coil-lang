@@ -1480,8 +1480,21 @@ impl<'a> Lower<'a> {
         self.dispatch(x)?;
         let f = self.f;
         let blk = &f.blocks[x];
+        // A `may_release` op's poll, owed until the count bookkeeping after
+        // it is done ([`MirInst::defers_release_poll`]): a `drop` its release
+        // left due runs where the last owner went (#3524, #3536, #3658).
+        let polls = self.callees.iter().any(|c| c.is_drop);
+        let mut owed = false;
         for (k, inst) in blk.insts.iter().enumerate() {
+            if owed && !inst.defers_release_poll() {
+                owed = false;
+                self.release_poll(Some(f.op_loc(inst.dest())));
+            }
             self.inst(x, k, inst)?;
+            owed |= polls && inst.may_release();
+        }
+        if owed {
+            self.release_poll(Some(f.term_loc(blk.id)));
         }
         let term_site = || Some(f.term_loc(blk.id));
         match blk.term.as_ref().ok_or("no terminator")? {
@@ -1602,6 +1615,19 @@ impl<'a> Lower<'a> {
         self.ctx.pop();
         self.c.end();
         Ok(())
+    }
+
+    /// After an op that may let go of an object's last owner: when the
+    /// `drop` it owes is due (or a collection), run it here. Its code may
+    /// resize an array, so the views go ([`Self::call_helper`]).
+    fn release_poll(&mut self, loc: Option<common::DebugLoc>) {
+        let site = self.site(loc);
+        self.ctx();
+        self.c.i64_load(self.env.ctx_gc_due).i64_eqz().i32_eqz().if_();
+        self.ctx();
+        self.call_helper("coil_native_collect");
+        self.check(site);
+        self.c.end();
     }
 
     fn ret_tail(&mut self, lo: Option<ValueId>, hi: Option<ValueId>) {

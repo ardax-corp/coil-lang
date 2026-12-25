@@ -11,6 +11,8 @@
 #   scripts/ci_test.sh all   one cargo invocation (no sharding)
 #
 # Extra arguments go to the test binaries (after `--`), e.g. `--skip NAME`.
+# CI_TEST_PROFILE names the cargo profile to build the tests with (CI sets
+# `ci-debug`: `dev` at opt-level 1); unset, cargo's default `dev`.
 # Works in the bash of every CI runner (msys2 on Windows): no jq or python.
 set -euo pipefail
 
@@ -67,7 +69,9 @@ printf 'fn main() {}\n' >"$warm/warm.coil"
 # A FAILED summary with exit 0 must still fail the job.
 log="$(mktemp)"
 set +e
-cargo test --workspace "${args[@]}" --no-fail-fast -- "$@" 2>&1 | tee "$log"
+profile=()
+if [[ -n "${CI_TEST_PROFILE:-}" ]]; then profile=(--profile "$CI_TEST_PROFILE"); fi
+cargo test --workspace ${profile[@]+"${profile[@]}"} "${args[@]}" --no-fail-fast -- "$@" 2>&1 | tee "$log"
 code="${PIPESTATUS[0]}"
 set -e
 if grep -E -q 'test result: FAILED|error: test failed' "$log" && [ "$code" -eq 0 ]; then
