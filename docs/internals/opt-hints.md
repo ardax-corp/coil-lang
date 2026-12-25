@@ -15,7 +15,7 @@ On a function or a method (inherent, trait impl or trait default). Limits are mu
 | `-O3` | 200 | 4x (800) | 5x (1000) | 10x (2000) |
 | `-Os` | 40 | 1x (40) | 2x (80) | 3x (120) |
 
-`-O0` and `-Og` inline nothing, so only `#[inline(always)]` splices there.
+`-O0` inlines nothing, so only `#[inline(always)]` splices there.
 
 
 | Attribute | Meaning | What the compiler does |

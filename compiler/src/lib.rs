@@ -18,7 +18,7 @@ pub(crate) mod opt;
 pub(crate) mod pure_call;
 pub(crate) mod mir;
 pub use opt::{OptStats, last_opt_stats};
-pub use opt::{EarlyFree, OptLevel};
+pub use opt::{BuildProfile, EarlyFree, OptLevel};
 pub use common::DebugLevel;
 pub use common::MemoryStrategy;
 pub use hir::effects::{

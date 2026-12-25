@@ -8,7 +8,7 @@ use coil_args::{
     CompileProfileFlags, DebugLevelFlags, EntryFlag, HostGrantFlags, LogFlags, RunFlags,
     OptLevelFlags, RootFlags, expand_o_shorts, merge_entry,
 };
-use compiler::{DebugLevel, EarlyFree, HostGrants, OptLevel};
+use compiler::{BuildProfile, DebugLevel, EarlyFree, HostGrants, OptLevel};
 use coil_args::completion::Shell;
 use crate::package_app::{FfiNative, LinkInputs, parse_ffi_native, parse_static_link};
 
@@ -548,10 +548,15 @@ fn format_clap_error(e: clap::Error) -> String {
     }
 }
 
+/// `default_profile` is the command's profile when neither `--release`,
+/// `--profile` nor `-O` is given: `release` for `coil package`, `dev`
+/// elsewhere.
+#[allow(clippy::too_many_arguments)]
 fn cli_from(
     command: Command,
     log: LogFlags,
     include_tests: bool,
+    default_profile: BuildProfile,
     opt: OptLevelFlags,
     profile: CompileProfileFlags,
     grants: HostGrantFlags,
@@ -562,9 +567,9 @@ fn cli_from(
         log_json: log.log_json,
         log_lsp: log.log_lsp,
         include_tests,
-        opt_level: opt.opt_level.unwrap_or(OptLevel::Standard),
-        debug_level: None,
-        contracts: opt.contracts,
+        opt_level: opt.level_or(default_profile),
+        debug_level: opt.debug_level_or(None, default_profile),
+        contracts: opt.contracts_or(default_profile),
         fold_calls: opt.fold_calls,
         early_free: opt.early_free,
         cow_report: false,
@@ -622,16 +627,18 @@ impl RawCli {
                 if is_reserved(&filename) {
                     return Err("missing input file (pass a .coil file or `--entry`)".into());
                 }
-                // `--mir` is the raw reference unless `-O` says otherwise.
-                let mir_level = (self.run.mir && self.opt.opt_level.is_none()).then_some(OptLevel::None);
+                // `--mir` is the raw reference unless a profile or `-O`
+                // says otherwise.
+                let mir_level = (self.run.mir && !self.opt.is_set()).then_some(OptLevel::None);
                 let cli = CliArgs {
-                    debug_level: self.debug.level(),
+                    debug_level: self.opt.debug_level_or(self.debug.level(), BuildProfile::Dev),
                     cow_report: self.run.cow_report,
                     mir: self.run.mir,
                     ..cli_from(
                         Command::BuildAndRun { filename },
                         self.log,
                         self.include_tests,
+                        BuildProfile::Dev,
                         self.opt,
                         self.profile,
                         self.grants,
@@ -644,6 +651,7 @@ impl RawCli {
                 Command::Targets { json, build_id },
                 LogFlags::default(),
                 false,
+                BuildProfile::Dev,
                 OptLevelFlags::default(),
                 CompileProfileFlags::default(),
                 HostGrantFlags::default(),
@@ -653,6 +661,7 @@ impl RawCli {
                 Command::Completions { shell, spec },
                 LogFlags::default(),
                 false,
+                BuildProfile::Dev,
                 OptLevelFlags::default(),
                 CompileProfileFlags::default(),
                 HostGrantFlags::default(),
@@ -662,6 +671,7 @@ impl RawCli {
                 Command::Lsp,
                 LogFlags::default(),
                 false,
+                BuildProfile::Dev,
                 OptLevelFlags::default(),
                 CompileProfileFlags::default(),
                 HostGrantFlags::default(),
@@ -671,6 +681,7 @@ impl RawCli {
                 Command::Doc,
                 LogFlags::default(),
                 false,
+                BuildProfile::Dev,
                 OptLevelFlags::default(),
                 CompileProfileFlags::default(),
                 HostGrantFlags::default(),
@@ -680,6 +691,7 @@ impl RawCli {
                 Command::Wire,
                 LogFlags::default(),
                 false,
+                BuildProfile::Dev,
                 OptLevelFlags::default(),
                 CompileProfileFlags::default(),
                 HostGrantFlags::default(),
@@ -693,6 +705,7 @@ impl RawCli {
                     Command::Fmt,
                     LogFlags::default(),
                     false,
+                    BuildProfile::Dev,
                     OptLevelFlags::default(),
                     CompileProfileFlags::default(),
                     HostGrantFlags::default(),
@@ -703,6 +716,7 @@ impl RawCli {
                 Command::Test,
                 LogFlags::default(),
                 false,
+                BuildProfile::Dev,
                 OptLevelFlags::default(),
                 CompileProfileFlags::default(),
                 HostGrantFlags::default(),
@@ -712,6 +726,7 @@ impl RawCli {
                 Command::Mutate,
                 LogFlags::default(),
                 false,
+                BuildProfile::Dev,
                 OptLevelFlags::default(),
                 CompileProfileFlags::default(),
                 HostGrantFlags::default(),
@@ -721,6 +736,7 @@ impl RawCli {
                 Command::Verify,
                 LogFlags::default(),
                 false,
+                BuildProfile::Dev,
                 OptLevelFlags::default(),
                 CompileProfileFlags::default(),
                 HostGrantFlags::default(),
@@ -744,7 +760,7 @@ impl RawCli {
                     return Err("compile requires an entry file".into());
                 }
                 CliArgs {
-                    debug_level: debug.level(),
+                    debug_level: opt.debug_level_or(debug.level(), BuildProfile::Dev),
                     ..cli_from(
                         Command::Compile {
                             filename,
@@ -752,6 +768,7 @@ impl RawCli {
                         },
                         log,
                         include_tests,
+                        BuildProfile::Dev,
                         opt,
                         profile,
                         grants,
@@ -773,6 +790,7 @@ impl RawCli {
                     Command::Run { archive },
                     log,
                     false,
+                    BuildProfile::Dev,
                     OptLevelFlags::default(),
                     CompileProfileFlags::default(),
                     grants,
@@ -819,7 +837,7 @@ impl RawCli {
                     }
                 });
                 let mut cli = CliArgs {
-                    debug_level: debug.level(),
+                    debug_level: opt.debug_level_or(debug.level(), BuildProfile::Release),
                     ..cli_from(
                         Command::Package {
                             filename,
@@ -832,6 +850,7 @@ impl RawCli {
                         },
                         log,
                         include_tests,
+                        BuildProfile::Release,
                         opt,
                         profile,
                         grants,
@@ -858,6 +877,7 @@ impl RawCli {
                 },
                 LogFlags::default(),
                 false,
+                BuildProfile::Dev,
                 OptLevelFlags::default(),
                 CompileProfileFlags::default(),
                 HostGrantFlags::default(),
@@ -893,6 +913,7 @@ impl RawCli {
                     },
                     log,
                     false,
+                    BuildProfile::Dev,
                     opt,
                     profile,
                     grants,
@@ -941,6 +962,7 @@ impl RawCli {
                     command,
                     log,
                     false,
+                    BuildProfile::Dev,
                     OptLevelFlags::default(),
                     CompileProfileFlags::default(),
                     grants,
@@ -1537,11 +1559,48 @@ mod tests {
         assert_eq!(cli.opt_level, OptLevel::Aggressive);
         let cli = parse_args(&args(&["--opt-level=size", "a.coil"])).unwrap();
         assert_eq!(cli.opt_level, OptLevel::Size);
+        // `-Og` is `-O0`, the debugger's level.
         let cli = parse_args(&args(&["-Og", "a.coil"])).unwrap();
-        assert_eq!(cli.opt_level, OptLevel::Debug);
+        assert_eq!(cli.opt_level, OptLevel::None);
         assert!(parse_args(&args(&["-O9", "a.coil"])).is_err());
         assert!(parse_args(&args(&["-O2", "-O0", "a.coil"])).is_err());
         assert!(parse_args(&args(&["--opt-level"])).is_err());
+        // A raw level leaves contracts to the pipeline.
+        let cli = parse_args(&args(&["-O2", "a.coil"])).unwrap();
+        assert_eq!(cli.contracts, None);
+    }
+
+    #[test]
+    fn parse_build_profiles() {
+        use compiler::ContractLevel;
+        // `dev` by default: optimized, every contract, the full debug info.
+        let cli = parse_args(&args(&["a.coil"])).unwrap();
+        assert_eq!((cli.opt_level, cli.contracts, cli.debug_level), (OptLevel::Standard, Some(ContractLevel::All), None));
+        let cli = parse_args(&args(&["compile", "a.coil"])).unwrap();
+        assert_eq!(cli.contracts, Some(ContractLevel::All));
+        // `--release`: the same level, `requires` only, lines.
+        let cli = parse_args(&args(&["--release", "a.coil"])).unwrap();
+        assert_eq!((cli.opt_level, cli.contracts, cli.debug_level), (OptLevel::Standard, Some(ContractLevel::Requires), Some(DebugLevel::Lines)));
+        let cli = parse_args(&args(&["compile", "--profile", "size", "a.coil"])).unwrap();
+        assert_eq!((cli.opt_level, cli.contracts), (OptLevel::Size, Some(ContractLevel::Requires)));
+        // `coil package` defaults to `release`; `--profile dev` overrides it.
+        let cli = parse_args(&args(&["package", "a.coil"])).unwrap();
+        assert_eq!((cli.contracts, cli.debug_level), (Some(ContractLevel::Requires), Some(DebugLevel::Lines)));
+        let cli = parse_args(&args(&["package", "--profile", "dev", "a.coil"])).unwrap();
+        assert_eq!(cli.contracts, Some(ContractLevel::All));
+        // A flag beside the profile wins.
+        let cli = parse_args(&args(&["--release", "--contracts", "all", "-g2", "a.coil"])).unwrap();
+        assert_eq!((cli.contracts, cli.debug_level), (Some(ContractLevel::All), Some(DebugLevel::Full)));
+        // `--mir` keeps raw MIR unless a profile is named.
+        let cli = parse_args(&args(&["--mir", "a.coil"])).unwrap();
+        assert_eq!(cli.opt_level, OptLevel::None);
+        let cli = parse_args(&args(&["--mir", "--release", "a.coil"])).unwrap();
+        assert_eq!(cli.opt_level, OptLevel::Standard);
+        // A profile and a raw level, or two profiles, conflict.
+        assert!(parse_args(&args(&["--release", "-O0", "a.coil"])).is_err());
+        assert!(parse_args(&args(&["--profile", "size", "-O2", "a.coil"])).is_err());
+        assert!(parse_args(&args(&["--release", "--profile", "dev", "a.coil"])).is_err());
+        assert!(parse_args(&args(&["--profile", "fast", "a.coil"])).is_err());
     }
 
     #[test]

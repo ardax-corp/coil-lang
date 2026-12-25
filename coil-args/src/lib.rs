@@ -9,7 +9,7 @@ pub mod completion;
 use std::path::PathBuf;
 
 use clap::{ArgMatches, Args, Command, FromArgMatches};
-use compiler::{ComptimeGrants, ComptimeLimits, ContractLevel, DebugLevel, EarlyFree, HostGrants, OptLevel, Scoped};
+use compiler::{BuildProfile, ComptimeGrants, ComptimeLimits, ContractLevel, DebugLevel, EarlyFree, HostGrants, OptLevel, Scoped};
 
 /// SARIF / LSP diagnostic stream (commands that report through the compiler).
 #[derive(Args, Clone, Debug, Default)]
@@ -28,23 +28,35 @@ impl LogFlags {
     }
 }
 
-/// `-O` / `--opt-level` for commands that compile Coil source.
+/// The build profile (`--release`, `--profile`) and the knobs under it, for
+/// commands that compile Coil source. `-O` / `--opt-level` is hidden: it
+/// picks a raw optimization level for CI cells, the fuzzer and scripts.
 #[derive(Args, Clone, Debug, Default)]
 pub struct OptLevelFlags {
-    /// none/0, basic/1, standard/2 (default), aggressive/3, size/s, debug/g
-    #[arg(short = 'O', long = "opt-level", value_name = "LEVEL", value_parser = parse_opt_level)]
+    /// Build for shipping: every optimization, only `requires` checked,
+    /// function names and lines for backtraces (`--profile release`)
+    #[arg(long, conflicts_with_all = ["profile", "opt_level"])]
+    pub release: bool,
+    /// Build profile: dev (default for running and compiling: every
+    /// optimization, every contract checked, full debug info), release, or
+    /// size (smaller code)
+    #[arg(long, value_name = "NAME", value_parser = BuildProfile::parse, conflicts_with = "opt_level")]
+    pub profile: Option<BuildProfile>,
+    /// A raw optimization level instead of a profile, for testing the
+    /// compiler: none/0, basic/1, standard/2, aggressive/3, size/s
+    #[arg(short = 'O', long = "opt-level", value_name = "LEVEL", value_parser = parse_opt_level, hide = true)]
     pub opt_level: Option<OptLevel>,
-    /// Contract checks: all, requires, off (default: all at -O0/-O1/-Og and
-    /// in `coil test`, requires at -O2 and above)
+    /// Contract checks: all, requires, off (default: all in the dev
+    /// profile and in `coil test`, requires in release and size)
     #[arg(long, value_name = "LEVEL", value_parser = ContractLevel::parse)]
     pub contracts: Option<ContractLevel>,
     /// Compute pure calls with constant arguments at compile time: on
-    /// (default, at -O2 and above) or off
+    /// (default) or off
     #[arg(long, value_name = "on|off", value_parser = parse_fold_calls, action = clap::ArgAction::Set)]
     pub fold_calls: Option<bool>,
-    /// Free objects the compiler proves dead: on (default at -O1 and
-    /// above), off (default at -O0 and -Og), or check (compile the frees;
-    /// a run frees nothing and aborts if a freed object was still in use)
+    /// Free objects the compiler proves dead: on (default), off, or check
+    /// (compile the frees; a run frees nothing and aborts if a freed
+    /// object was still in use)
     #[arg(long, value_name = "on|off|check", value_parser = EarlyFree::parse, action = clap::ArgAction::Set)]
     pub early_free: Option<EarlyFree>,
     /// Automatic fork-join of pure recursive calls and counted loops: on
@@ -61,18 +73,54 @@ pub struct OptLevelFlags {
 }
 
 impl OptLevelFlags {
+    /// Whether a profile or a level was given.
     pub fn is_set(&self) -> bool {
-        self.opt_level.is_some()
+        self.opt_level.is_some() || self.release || self.profile.is_some()
     }
 
+    /// The profile in force: the one given, else `default`. `None` when a
+    /// raw `-O` level replaces profiles.
+    pub fn profile_or(&self, default: BuildProfile) -> Option<BuildProfile> {
+        if self.opt_level.is_some() {
+            None
+        } else if self.release {
+            Some(BuildProfile::Release)
+        } else {
+            Some(self.profile.unwrap_or(default))
+        }
+    }
+
+    /// The optimization level under the `dev` default.
     pub fn level(&self) -> OptLevel {
-        self.opt_level.unwrap_or(OptLevel::Standard)
+        self.level_or(BuildProfile::Dev)
+    }
+
+    pub fn level_or(&self, default: BuildProfile) -> OptLevel {
+        match self.opt_level {
+            Some(level) => level,
+            None => self.profile_or(default).unwrap_or_default().opt_level(),
+        }
+    }
+
+    /// `--contracts`, else the profile's. `None` under a raw `-O` level:
+    /// the pipeline then follows the level.
+    pub fn contracts_or(&self, default: BuildProfile) -> Option<ContractLevel> {
+        self.contracts.or_else(|| self.profile_or(default).map(BuildProfile::contracts))
+    }
+
+    /// The profile's debug info when `-g` gives none. `dev` keeps the
+    /// command's own default (`None`).
+    pub fn debug_level_or(&self, asked: Option<DebugLevel>, default: BuildProfile) -> Option<DebugLevel> {
+        asked.or_else(|| match self.profile_or(default) {
+            Some(BuildProfile::Dev) | None => None,
+            Some(p) => Some(p.debug_level()),
+        })
     }
 }
 
 fn parse_opt_level(s: &str) -> Result<OptLevel, String> {
     OptLevel::parse(s).map_err(|_| {
-        "invalid --opt-level (expected none|basic|standard|aggressive|size|debug or 0|1|2|3|s|g)"
+        "invalid --opt-level (expected none|basic|standard|aggressive|size or 0|1|2|3|s)"
             .into()
     })
 }
@@ -109,7 +157,8 @@ fn parse_auto_par(s: &str) -> Result<bool, String> {
 #[derive(Args, Clone, Debug, Default)]
 pub struct DebugLevelFlags {
     /// Debug info: 0 none, 1 function names and lines, 2 lines and byte
-    /// spans (default 2; 1 at -Os and for `coil package`)
+    /// spans (default 2; 1 in the release and size profiles and for
+    /// `coil package`)
     #[arg(short = 'g', value_name = "LEVEL", value_parser = DebugLevel::parse)]
     pub debug_level: Option<DebugLevel>,
     /// Omit all debug info (line table, function names, source paths): -g0

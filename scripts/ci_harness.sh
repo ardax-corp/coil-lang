@@ -84,7 +84,7 @@ cell() {
     # failure here and not in `mir` is a pass's.
     # With the MIR verifier on after every pass (see `mir-verify`):
     # it costs about 1% and names the pass.
-    mir-opt) for level in 1 2 3 s g; do COIL_MIR_VERIFY=1 $run -- --engine mir -O $level --cell mir-verify $FLAGS; done ;;
+    mir-opt) for level in 1 2 3 s; do COIL_MIR_VERIFY=1 $run -- --engine mir -O $level --cell mir-verify $FLAGS; done ;;
     # Generators and tasks parked on the heap instead of on fibers:
     # what wasm runs, where a failure is harder to read.
     mir-parked) COIL_NO_FIBERS=1 $run -- --engine mir $FLAGS ;;
