@@ -16,6 +16,9 @@ use std::collections::{HashMap, HashSet};
 struct Site {
     caller: usize,
     handle: ValueId,
+    /// The handle and its copies: barriers and copy-on-write shares of
+    /// it (a handle is one object, so a share is the same handle).
+    handles: HashSet<ValueId>,
     steps: HashSet<ValueId>,
     forwarded: HashSet<ValueId>,
 }
@@ -118,7 +121,7 @@ fn specialize_sends(bodies: &mut [NativeBody], sites: &HashMap<Label, Vec<Site>>
     let mut plans = Vec::new();
     for &i in group {
         for site in sites.get(&bodies[i].entry?)? {
-            let plan = sends(&bodies[site.caller].mir, site.handle)?;
+            let plan = sends(&bodies[site.caller].mir, &site.handles)?;
             if !plan.is_empty() {
                 plans.push((site.caller, plan));
             }
@@ -717,18 +720,44 @@ struct Consumer {
 fn local_site(f: &MirFunc, caller: usize, h: ValueId) -> Option<Site> {
     let mut forwarded = HashSet::new();
     let mut handles = HashSet::from([h]);
-    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
-        if let MirInst::GcBarrier { dest, object, .. } = inst
-            && *object == h
-        {
-            handles.insert(*dest);
+    loop {
+        let before = handles.len();
+        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+            match inst {
+                MirInst::GcBarrier { dest, object, .. } if handles.contains(object) => {
+                    handles.insert(*dest);
+                }
+                MirInst::Cow {
+                    dest,
+                    src,
+                    unique: false,
+                    field: None,
+                } if handles.contains(src) => {
+                    handles.insert(*dest);
+                }
+                _ => {}
+            }
+        }
+        if handles.len() == before {
+            break;
         }
     }
     let mut steps = HashSet::new();
     for b in &f.blocks {
         for i in &b.insts {
             match i {
-                MirInst::GcBarrier { object, .. } if *object == h => {}
+                MirInst::GcBarrier { object, .. } if handles.contains(object) => {}
+                MirInst::Cow {
+                    dest,
+                    unique: false,
+                    field: None,
+                    ..
+                } if handles.contains(dest) => {}
+                // A loop left early closes the generator.
+                MirInst::HostInvoke {
+                    native_id: common::CORO_CLOSE_ID,
+                    ..
+                } => {}
                 MirInst::Yield {
                     dest,
                     value,
@@ -741,7 +770,7 @@ fn local_site(f: &MirFunc, caller: usize, h: ValueId) -> Option<Site> {
                         steps.insert(*dest);
                     }
                 }
-                MirInst::ResumeCoro { dest, handle, send } if *handle == h && !send.is_some_and(|v| handles.contains(&v)) => {
+                MirInst::ResumeCoro { dest, handle, send } if handles.contains(handle) && !send.is_some_and(|v| handles.contains(&v)) => {
                     steps.insert(*dest);
                 }
                 MirInst::DoneCoro { .. } | MirInst::KeepAlive { .. } | MirInst::FreeEarly { .. } | MirInst::ClearWord { .. } => {}
@@ -759,6 +788,7 @@ fn local_site(f: &MirFunc, caller: usize, h: ValueId) -> Option<Site> {
     Some(Site {
         caller,
         handle: h,
+        handles,
         steps,
         forwarded,
     })
@@ -859,12 +889,12 @@ impl Consumer {
 
 /// Only erase a fresh Some whose sole use is this resume. In particular
 /// a nested option's pointer is never treated as scalar data.
-fn sends(f: &MirFunc, h: ValueId) -> Option<HashMap<ValueId, ValueId>> {
+fn sends(f: &MirFunc, h: &HashSet<ValueId>) -> Option<HashMap<ValueId, ValueId>> {
     let defs = f.defs();
     let mut plan = HashMap::new();
     for inst in f.blocks.iter().flat_map(|b| &b.insts) {
         if let MirInst::ResumeCoro { handle, send: Some(v), .. } = inst
-            && *handle == h
+            && h.contains(handle)
         {
             let MirInst::Alloc {
                 kind: MirAllocKind::Enum { tag: 1 },
@@ -884,7 +914,7 @@ fn sends(f: &MirFunc, h: ValueId) -> Option<HashMap<ValueId, ValueId>> {
     }
     for block in &f.blocks {
         for inst in &block.insts {
-            if matches!(inst, MirInst::ResumeCoro { handle, .. } if *handle == h) {
+            if matches!(inst, MirInst::ResumeCoro { handle, .. } if h.contains(handle)) {
                 continue;
             }
             if inst.operands().iter().any(|v| plan.contains_key(v)) {
