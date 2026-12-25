@@ -114,7 +114,7 @@ pub fn promote_variadic_arg_type(ty: FfiType) -> FfiType {
 
 pub fn prepare_call_for_symbol(
     sig: &FfiSignature,
-    library: &libloading::Library,
+    library: &super::Library,
     symbol: &str,
     layouts: &[CStructLayout],
 ) -> Result<PreparedCall, FfiError> {
@@ -123,6 +123,15 @@ pub fn prepare_call_for_symbol(
     Ok(prepared)
 }
 
+/// A function of a library linked into a wasm module that the table of
+/// linked functions lacks: the program names it in no `extern` block that
+/// packaging saw.
+#[cfg(target_family = "wasm")]
+pub fn resolve_symbol(_library: &super::Library, symbol: &str) -> Result<u64, FfiError> {
+    Err(FfiError::SymbolNotFound { name: symbol.to_string() })
+}
+
+#[cfg(not(target_family = "wasm"))]
 pub fn resolve_symbol(library: &libloading::Library, symbol: &str) -> Result<u64, FfiError> {
     type FnPtr = unsafe extern "C" fn();
     let sym_bytes: &[u8] = symbol.as_bytes();

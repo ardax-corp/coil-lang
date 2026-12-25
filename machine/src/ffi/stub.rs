@@ -31,6 +31,26 @@ pub struct StubSig {
     pub ret: Option<CType>,
 }
 
+impl StubSig {
+    /// The text a wasm module's table of call stubs names this signature by
+    /// (`coil_wasm::add_c_calls`): the same in `coil` and in the runner.
+    pub fn key(&self) -> String {
+        format!("{self:?}")
+    }
+
+    /// The signature of a call of `args` (`variadic`: the types after
+    /// `...`, promoted) returning `ret`, with the program's struct
+    /// `layouts`.
+    pub fn of(args: &[FfiType], variadic: Option<&[FfiType]>, ret: FfiType, layouts: &[CStructLayout]) -> Result<Self, FfiError> {
+        let c = |t: &FfiType| c_type(*t, layouts);
+        Ok(StubSig {
+            params: args.iter().map(c).collect::<Result<_, _>>()?,
+            variadic: variadic.map(|v| v.iter().map(c).collect::<Result<_, _>>()).transpose()?,
+            ret: if ret == FfiType::Void { None } else { Some(c_type(ret, layouts)?) },
+        })
+    }
+}
+
 /// Makes (or finds) the stub for a signature.
 pub type StubMaker = fn(&StubSig) -> Result<CallStub, String>;
 
@@ -282,4 +302,63 @@ mod test_stubs {
         std::mem::forget(closure);
         Ok(code)
     }
+}
+
+/// A wasm module's call stubs, by [`StubSig::key`]: functions packaging
+/// appended (`coil_wasm::add_c_calls`), whose table indices are their
+/// addresses.
+#[cfg(target_family = "wasm")]
+static WASM_STUBS: OnceLock<std::collections::HashMap<String, usize>> = OnceLock::new();
+
+/// The stub packaging made for `sig`.
+#[cfg(target_family = "wasm")]
+fn wasm_stub(sig: &StubSig) -> Result<CallStub, String> {
+    let at = WASM_STUBS.get().and_then(|s| s.get(&sig.key()).copied());
+    let at = at.ok_or_else(|| format!("no call stub for the C signature {sig:?}: packaging makes one for each call the program declares"))?;
+    // SAFETY: on wasm a function pointer is its table index, and packaging
+    // put a function of `CallStub`'s type there.
+    Ok(unsafe { std::mem::transmute::<usize, CallStub>(at) })
+}
+
+#[cfg(target_family = "wasm")]
+fn no_thunks(_state: u64, _aux: u32) -> Result<*const c_void, String> {
+    Err("C calling back into Coil is not available on wasm yet".to_string())
+}
+
+/// Install what packaging linked into this wasm module (#3515): its call
+/// stubs and the C functions in its table, from the table
+/// `coil_wasm::add_c_calls` wrote. `Err` when `blob` is not one.
+#[cfg(target_family = "wasm")]
+pub fn install_wasm_link(blob: &[u8]) -> Result<(), String> {
+    use std::collections::HashMap;
+    struct R<'a>(&'a [u8]);
+    impl R<'_> {
+        fn u32(&mut self) -> Result<u32, String> {
+            let (h, t) = self.0.split_first_chunk::<4>().ok_or("truncated link table")?;
+            self.0 = t;
+            Ok(u32::from_le_bytes(*h))
+        }
+        fn str(&mut self) -> Result<String, String> {
+            let n = self.u32()? as usize;
+            let s = self.0.get(..n).ok_or("truncated link table")?;
+            self.0 = &self.0[n..];
+            Ok(String::from_utf8_lossy(s).into_owned())
+        }
+    }
+    let mut r = R(blob.strip_prefix(b"CFF1").ok_or("not a link table")?);
+    let mut stubs = HashMap::new();
+    for _ in 0..r.u32()? {
+        let at = r.u32()? as usize;
+        stubs.insert(r.str()?, at);
+    }
+    let mut libs: HashMap<String, super::StaticLibrary> = HashMap::new();
+    for _ in 0..r.u32()? {
+        let at = r.u32()? as usize;
+        let stem = r.str()?;
+        libs.entry(stem).or_default().insert(r.str()?, at);
+    }
+    let _ = WASM_STUBS.set(stubs);
+    super::static_libs::install_libraries(libs);
+    install_call_stubs(wasm_stub, no_thunks);
+    Ok(())
 }

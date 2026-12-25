@@ -5,6 +5,9 @@
 #
 #   scripts/wasm_package_smoke.sh COIL RUNNER_WASM STDLIB_ROOT
 #
+# The C calls need the runner's object beside RUNNER_WASM
+# (scripts/wasm/build_runner_object.py) and clang with the wasm32 target.
+#
 # CI's `wasm` job runs it (docs/internals/wasm.md, "Packaged programs").
 set -euo pipefail
 
@@ -637,6 +640,34 @@ for codegen in 0 1; do
     echo "ok   frames (codegen $codegen)"
   fi
 done
+
+# C linked into the module (#3515): the C library and a static library,
+# with the runner's object beside the runner
+# (scripts/wasm/build_runner_object.py) and an lld at least as new as the
+# Rust toolchain's (its own, unless COIL_LLD names one).
+if [[ -z ${COIL_LLD:-} ]]; then
+  host=$(rustc -vV | sed -n 's/^host: //p')
+  export COIL_LLD="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
+fi
+want_c=$'abs = 5\nstrlen = 5\nprintf 7 seven 7.25\ntwice = 42\nadd = 11 22\nwrap = 3.0'
+if ! clang --target=wasm32-wasip1 -O2 -c "$root/scripts/wasm/c_lib.c" -o c_lib.o 2>c_lib.log; then
+  echo "FAIL c calls: clang cannot build for wasm32-wasip1"; cat c_lib.log; failed=1
+else
+  ar rcs libgeo.a c_lib.o
+  for codegen in 0 1; do
+    out="c_calls.$codegen"
+    if ! COIL_WASM_CODEGEN=$codegen "$coil" package --allow-libc --allow-dload geo --root "$stdlib" --target wasm32-wasip1 \
+      --runner "$runner" --link-static geo=libgeo.a -o "$out.wasm" "$root/scripts/wasm/c_calls.coil" 2>"$out.package.log"; then
+      echo "FAIL c calls (codegen $codegen): packaging failed"; cat "$out.package.log"; failed=1; continue
+    fi
+    got=$(node_run "$out.wasm" 2>&1) || true
+    if [[ $got != "$want_c" ]]; then
+      echo "FAIL c calls (codegen $codegen):"; echo "$got"; failed=1
+    else
+      echo "ok   c calls (codegen $codegen)"
+    fi
+  done
+fi
 
 # A runner that is not the wasm32-wasip1 coil-embed is refused.
 printf 'fn main() {\n}\n' > empty.coil

@@ -142,6 +142,122 @@ fn kit_dirs(triple: &str) -> Vec<PathBuf> {
     crate::target::kit_dirs(triple)
 }
 
+/// What a runner linked with C libraries is made of (#3515): the runner's
+/// code as a relocatable object, wasi-libc's start file and C library, and
+/// the compiler's builtins (`scripts/wasm/build_runner_object.py`).
+const RUNNER_OBJECT: &str = "coil-embed.o";
+const START_FILE: &str = "crt1-command.o";
+const C_LIBRARY: &str = "libc.a";
+const BUILTINS: &str = "libcompiler_builtins.a";
+
+/// The stack `rustc` gives the runner (`-z stack-size`): a linked runner
+/// keeps it.
+const RUNNER_STACK: u32 = 1 << 20;
+
+/// The directory beside `runner` (the module `--runner` names or the kit's)
+/// that holds the runner's object, start file and C library, else a kit
+/// directory that does.
+fn object_dir(runner: &Path) -> Result<PathBuf, String> {
+    let beside = runner.parent().map(Path::to_path_buf);
+    let has = |d: &Path| [RUNNER_OBJECT, START_FILE, C_LIBRARY, BUILTINS].iter().all(|f| d.join(f).is_file());
+    if let Some(d) = beside.iter().chain(kit_dirs(TRIPLE).iter()).find(|d| has(d)) {
+        return Ok(d.clone());
+    }
+    Err(format!(
+        "linking C into a {TRIPLE} program needs the runner as an object: `{RUNNER_OBJECT}`, `{START_FILE}`, `{C_LIBRARY}` and `{BUILTINS}` beside `{}` or in the {TRIPLE} kit (a coil release's kit has them; from sources, run scripts/wasm/build_runner_object.py)",
+        runner.display()
+    ))
+}
+
+/// The names `module` exports.
+fn export_names(module: &[u8]) -> Result<Vec<String>, String> {
+    const SECTION_EXPORT: u8 = 7;
+    let Some(sec) = read_sections(module)?.into_iter().find(|s| s.id == SECTION_EXPORT) else {
+        return Ok(Vec::new());
+    };
+    let mut r = Reader { bytes: &module[..sec.body.end], at: sec.body.start };
+    let n = r.u32()?;
+    let mut names = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        let len = r.u32()? as usize;
+        let name = module.get(r.at..r.at + len).ok_or("truncated module")?;
+        names.push(String::from_utf8_lossy(name).into_owned());
+        r.at += len;
+        r.byte()?;
+        r.u32()?;
+    }
+    Ok(names)
+}
+
+/// The runner at `runner` linked again with `libraries` (`--link-static`
+/// paths, then `--link-arg`s) through `lld`, as a module that exports what
+/// the runner exports and each of `symbols`, the C functions the program
+/// calls (#3515). The result is a runner the program merges into as usual.
+pub fn link_runner(runner: &Path, runner_bytes: &[u8], lld: &Path, libraries: &[PathBuf], args: &[String], symbols: &[String]) -> Result<Vec<u8>, String> {
+    let dir = object_dir(runner)?;
+    let work = std::env::temp_dir().join(format!("coil-wasm-link-{}", std::process::id()));
+    std::fs::create_dir_all(&work).map_err(|e| format!("cannot create `{}`: {e}", work.display()))?;
+    let out = work.join("runner.wasm");
+    let mut cmd = std::process::Command::new(lld);
+    cmd.args(["-flavor", "wasm", "-z"]).arg(format!("stack-size={RUNNER_STACK}")).args(["--stack-first", "--gc-sections", "-O3", "--strip-all"]);
+    // Everything the runner exports stays (memory, the table and `_start`
+    // are not symbols of the link: `--export-if-defined` passes over them).
+    for name in export_names(runner_bytes)? {
+        cmd.arg(format!("--export-if-defined={name}"));
+    }
+    for s in symbols {
+        cmd.arg(format!("--export={s}"));
+    }
+    cmd.arg(dir.join(START_FILE)).arg(dir.join(RUNNER_OBJECT)).args(libraries).arg(dir.join(C_LIBRARY)).arg(dir.join(BUILTINS)).args(args).arg("-o").arg(&out);
+    let result = cmd.output().map_err(|e| format!("cannot run lld `{}`: {e}", lld.display()));
+    let linked = result.and_then(|o| {
+        if o.status.success() {
+            std::fs::read(&out).map_err(|e| format!("cannot read `{}`: {e}", out.display()))
+        } else {
+            Err(format!("lld failed linking the runner with the program's C libraries ({}):\n{}", lld.display(), String::from_utf8_lossy(&o.stderr).trim_end()))
+        }
+    });
+    let _ = std::fs::remove_dir_all(&work);
+    let linked = linked?;
+    if !is_wasm_runner(&linked) {
+        return Err(format!("the runner linked from `{}` is not a `coil-embed` (its object and module come from different builds?)", dir.join(RUNNER_OBJECT).display()));
+    }
+    Ok(linked)
+}
+
+/// `runner` (linked with the program's C libraries) with a call stub for
+/// each C signature the program's `bodies` call with and each of
+/// `functions` (`(stem, symbol)`) in its table, and the table of both the
+/// runner installs (`coil_wasm::add_c_calls`).
+pub fn add_c_calls(runner: &[u8], bodies: &[compiler::native_mir::NativeBody], layouts: &[common::CStructLayout], functions: &[(String, String)]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    use compiler::native_mir::MirInst;
+    let ty = |w: u32| {
+        let (t, aux) = common::decode_tag_operand(w);
+        machine::FfiType::from_tag(t, aux)
+    };
+    let layouts: Vec<machine::CStructLayout> = layouts.iter().map(machine::CStructLayout::from_archive).collect();
+    let mut sigs: Vec<machine::StubSig> = Vec::new();
+    for b in bodies {
+        for inst in b.mir.blocks.iter().flat_map(|b| &b.insts) {
+            let MirInst::ExternCall { sig, .. } = inst else { continue };
+            let fixed: Vec<machine::FfiType> = sig.params.iter().map(|&w| ty(w)).collect();
+            let rest: Option<Vec<machine::FfiType>> = sig.variadic.as_ref().map(|all| all.iter().skip(fixed.len()).map(|&w| machine::promote_variadic_arg_type(ty(w))).collect());
+            let s = machine::StubSig::of(&fixed, rest.as_deref(), ty(sig.ret), &layouts).map_err(|e| format!("calling C `{}` on {TRIPLE}: {e}", sig.symbol))?;
+            if !sigs.contains(&s) {
+                sigs.push(s);
+            }
+        }
+    }
+    let keys: Vec<String> = sigs.iter().map(machine::StubSig::key).collect();
+    let stubs: Vec<coil_wasm::CStub<'_>> = sigs
+        .iter()
+        .zip(&keys)
+        .map(|(s, key)| coil_wasm::CStub { key, params: &s.params, variadic: s.variadic.as_deref(), ret: s.ret.as_ref() })
+        .collect();
+    let functions: Vec<coil_wasm::CFunction<'_>> = functions.iter().map(|(stem, symbol)| coil_wasm::CFunction { stem, symbol }).collect();
+    coil_wasm::add_c_calls(runner, &stubs, &functions)
+}
+
 /// The `coil-embed` for this target: `--runner`, else the kit's.
 pub fn find_runner(runner: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(r) = runner {
@@ -182,6 +298,10 @@ const CODE_SLOT_MAGIC_REVERSED: &[u8; 16] = b"1v:doc-msaw-lioc";
 /// `extern fn`s (`coil-embed`'s `EXPORTS`), reversed as the others are.
 const EXPORTS_SLOT_MAGIC_REVERSED: &[u8; 16] = b"1v:pxe-msaw-lioc";
 
+/// The magic of the runner's slot for the table of what packaging linked
+/// into it (`coil-embed`'s `LINK`, #3515), reversed as the others are.
+const LINK_SLOT_MAGIC_REVERSED: &[u8; 16] = b"1v:iff-msaw-lioc";
+
 /// What an unpatched slot holds after the magic: no package.
 const SLOT_EMPTY: [u8; 8] = [0x4c, 0x49, 0x4f, 0x43, 0xff, 0xff, 0xff, 0xff];
 
@@ -205,17 +325,25 @@ fn forwards(reversed: &[u8; 16]) -> [u8; 16] {
 /// memory, and the table of its compiled code `code` before it when there
 /// is any: the module to write as the packaged program. The table goes
 /// first, at the end of the runner's initial memory, where the compiled code
-/// that reads data in it expects it (`coil_wasm::code_table`).
-pub fn embed_package(runner: &[u8], package: &[u8], code: &[u8]) -> Result<Vec<u8>, String> {
-    // The package follows the table, 16-byte aligned.
+/// that reads data in it expects it (`coil_wasm::code_table`). The table of
+/// what packaging linked, `link` (`coil_wasm::add_c_calls`), follows the
+/// package when there is one.
+pub fn embed_package(runner: &[u8], package: &[u8], code: &[u8], link: &[u8]) -> Result<Vec<u8>, String> {
+    // The package follows the table, 16-byte aligned, and the link table
+    // the package.
     let package_off = code.len().next_multiple_of(16);
+    let link_off = (package_off + package.len()).next_multiple_of(16);
     let mut joined;
-    let payload = if code.is_empty() {
+    let payload = if code.is_empty() && link.is_empty() {
         package
     } else {
         joined = code.to_vec();
         joined.resize(package_off, 0);
         joined.extend_from_slice(package);
+        if !link.is_empty() {
+            joined.resize(link_off, 0);
+            joined.extend_from_slice(link);
+        }
         &joined[..]
     };
     if !runner.starts_with(WASM_MAGIC) {
@@ -282,6 +410,10 @@ pub fn embed_package(runner: &[u8], package: &[u8], code: &[u8]) -> Result<Vec<u
     } else {
         patch_slot(&mut out, &slot_magic(), at + package_off as u32, len)?;
         patch_slot(&mut out, &forwards(CODE_SLOT_MAGIC_REVERSED), at, code.len() as u32).map_err(|e| e.replace("payload slot", "code slot"))?;
+    }
+    if !link.is_empty() {
+        patch_slot(&mut out, &forwards(LINK_SLOT_MAGIC_REVERSED), at + link_off as u32, link.len() as u32)
+            .map_err(|_| "the runner cannot call C (use the `coil-embed.wasm` of this coil's release, or build it again from its sources)".to_string())?;
     }
     Ok(out)
 }
@@ -567,7 +699,7 @@ mod tests {
         let runner = module(&[1, 0, 17], Some(1));
         assert!(is_wasm_runner(&runner));
         let package = vec![7u8; 70000];
-        let out = embed_package(&runner, &package, &[]).unwrap();
+        let out = embed_package(&runner, &package, &[], &[]).unwrap();
         assert!(!is_wasm_runner(&out));
         let sections = read_sections(&out).unwrap();
         let mem = sections.iter().find(|s| s.id == SECTION_MEMORY).unwrap();
@@ -581,7 +713,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(out[i + 4..i + 8].try_into().unwrap()), 70000);
         assert!(out.ends_with(&package));
         // A packaged module is not a runner.
-        assert!(embed_package(&out, &package, &[]).is_err());
+        assert!(embed_package(&out, &package, &[], &[]).is_err());
     }
 
     #[test]
@@ -596,7 +728,7 @@ mod tests {
         write_section(&mut runner, 0, &custom);
         let package = vec![7u8; 100];
         let code = vec![9u8; 20];
-        let out = embed_package(&runner, &package, &code).unwrap();
+        let out = embed_package(&runner, &package, &code, &[]).unwrap();
         let slot = |magic: &[u8; 16]| {
             let i = out.windows(16).position(|w| w == magic).unwrap() + 16;
             (u32::from_le_bytes(out[i..i + 4].try_into().unwrap()), u32::from_le_bytes(out[i + 4..i + 8].try_into().unwrap()))
@@ -610,8 +742,8 @@ mod tests {
     #[test]
     fn a_memory_cap_too_small_is_refused() {
         let runner = module(&[1, 1, 17, 18], None);
-        assert!(embed_package(&runner, &[0; 10], &[]).is_ok());
-        assert!(embed_package(&runner, &vec![0; 70000], &[]).unwrap_err().contains("capped"));
+        assert!(embed_package(&runner, &[0; 10], &[], &[]).is_ok());
+        assert!(embed_package(&runner, &vec![0; 70000], &[], &[]).unwrap_err().contains("capped"));
     }
 
     #[test]

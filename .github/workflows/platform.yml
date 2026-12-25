@@ -404,6 +404,8 @@ jobs:
       - name: Build coil.wasm and coil-embed.wasm
         run: |
           cargo build --release --target wasm32-wasip1 -p coil -p coil-embed
+          # The runner as an object, for programs that link C (#3515).
+          python3 scripts/wasm/build_runner_object.py
           mkdir -p dist
           cp target/wasm32-wasip1/release/coil.wasm dist/coil-wasm32-wasip1.wasm
           cp target/wasm32-wasip1/release/coil-embed.wasm dist/coil-embed-wasm32-wasip1.wasm

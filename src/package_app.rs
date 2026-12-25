@@ -1566,17 +1566,11 @@ fn package_wasm(
     if !natives.is_empty() {
         fail_and_exit(pipeline, ErrorCode::IoError, refuse("`--ffi-native`"));
     }
-    if !link.statics.is_empty() {
-        fail_and_exit(pipeline, ErrorCode::IoError, refuse("`--link-static`"));
-    }
-    if !link.args.is_empty() {
-        fail_and_exit(pipeline, ErrorCode::IoError, refuse("`--link-arg`"));
-    }
     if link.emit != Emit::Exe {
         fail_and_exit(pipeline, ErrorCode::IoError, format!("`--emit` needs native code, which `--target {triple}` does not have"));
     }
-    if flags & PACKAGE_FLAG_USES_FFI != 0 {
-        eprintln!("note: this program uses FFI; on {triple} an FFI call fails (no native libraries)");
+    if flags & PACKAGE_FLAG_USES_FFI != 0 && link.statics.is_empty() && !pipeline.extern_symbols().iter().any(|(stem, _)| machine::is_libc_alias(stem) || stem == "m") {
+        eprintln!("note: this program uses FFI; on {triple} an FFI call fails unless `--link-static` links its library into the module");
     }
     let runner_path = match crate::package_wasm::find_runner(runner) {
         Ok(p) => p,
@@ -1585,6 +1579,30 @@ fn package_wasm(
     let runner_bytes = match crate::package_wasm::read_runner(&runner_path) {
         Ok(r) => r,
         Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
+    };
+    // C libraries (`--link-static`, `--link-arg`): the runner linked again
+    // with them, exporting each C function the program declares (#3515).
+    // The C library (`extern "c"`, `extern "m"`) is wasi-libc, which every
+    // link has.
+    let c_library = |stem: &str| machine::is_libc_alias(stem) || stem == "m";
+    let externs = pipeline.extern_symbols();
+    let linked = !(link.statics.is_empty() && link.args.is_empty()) || externs.iter().any(|(stem, _)| c_library(stem));
+    let mut c_functions: Vec<(String, String)> = Vec::new();
+    let runner_bytes = if !linked {
+        runner_bytes
+    } else {
+        let lld = match crate::target::find_lld() {
+            Ok(l) => l,
+            Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
+        };
+        let libraries: Vec<PathBuf> = link.statics.iter().map(|s| s.path.clone()).collect();
+        let linked: std::collections::BTreeSet<&str> = link.statics.iter().map(|s| s.stem.as_str()).collect();
+        c_functions = externs.iter().filter(|(stem, _)| linked.contains(stem.as_str()) || c_library(stem)).cloned().collect();
+        let symbols: Vec<String> = c_functions.iter().map(|(_, sym)| sym.clone()).collect();
+        match crate::package_wasm::link_runner(&runner_path, &runner_bytes, &lld, &libraries, &link.args, &symbols) {
+            Ok(r) => r,
+            Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
+        }
     };
     // Compiled code (`docs/internals/wasm.md`, "Compiled code"), the
     // default; `--no-aot` or `COIL_WASM_CODEGEN=0` packages the interpreter
@@ -1626,6 +1644,16 @@ fn package_wasm(
             Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, format!("runner `{}`: {e}", runner_path.display())),
         }
     };
+    // What C calls go through: a call stub per signature, and the linked
+    // functions in the table (#3515).
+    let (runner_bytes, link_table) = if linked {
+        match crate::package_wasm::add_c_calls(&runner_bytes, bodies, &pipeline.archived_struct_layouts(), &c_functions) {
+            Ok(r) => r,
+            Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
+        }
+    } else {
+        (runner_bytes, Vec::new())
+    };
     let archive = payload_bytes(pipeline, &program);
     let package = append_package_payload_with_natives(&[], &archive, None, flags, ARCHIVE_VERSION);
     let (runner_bytes, code) = if pipeline.memory() == common::MemoryStrategy::MarkSweep {
@@ -1633,7 +1661,7 @@ fn package_wasm(
     } else {
         (runner_bytes, code)
     };
-    let mut module = match crate::package_wasm::embed_package(&runner_bytes, &package, &code) {
+    let mut module = match crate::package_wasm::embed_package(&runner_bytes, &package, &code, &link_table) {
         Ok(m) => m,
         Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, format!("runner `{}`: {msg}", runner_path.display())),
     };
@@ -1701,7 +1729,7 @@ pub fn cmd_package(
             fail_and_exit(pipeline, ErrorCode::IoError, "`--emit shared` links the runtime written in Coil; it cannot be used with `--runtime rust`".to_string());
         }
     }
-    if !aot && !link.statics.is_empty() {
+    if !aot && !wasi && !link.statics.is_empty() {
         fail_and_exit(
             pipeline,
             ErrorCode::IoError,
