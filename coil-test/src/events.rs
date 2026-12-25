@@ -58,11 +58,47 @@ impl Event {
 
     /// Write the event as one line on stdout and flush it.
     pub fn emit(self) {
-        let line = self.finish();
+        let mut line = self.finish();
+        line.push('\n');
         let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{line}");
-        let _ = out.flush();
+        write_waiting(&mut out, line.as_bytes());
     }
+}
+
+/// Write all of `bytes`, waiting while the pipe is full. A test program
+/// that opens a stream on stdout makes the descriptor it shares with the
+/// harness non-blocking, and a write that fills a small pipe then stops
+/// short with `WouldBlock`: the rest of the event must wait for the reader,
+/// not go (#3650).
+fn write_waiting(out: &mut impl std::io::Write, mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        match out.write(bytes) {
+            Ok(0) => return,
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => wait_writable(),
+            Err(_) => return,
+        }
+    }
+    loop {
+        match out.flush() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => wait_writable(),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return,
+        }
+    }
+}
+
+/// Until stdout takes more.
+fn wait_writable() {
+    #[cfg(unix)]
+    {
+        let mut p = libc::pollfd { fd: 1, events: libc::POLLOUT, revents: 0 };
+        // SAFETY: one pollfd on the stack.
+        unsafe { libc::poll(&mut p, 1, 100) };
+    }
+    #[cfg(not(unix))]
+    std::thread::sleep(std::time::Duration::from_millis(1));
 }
 
 /// `[a,b,…]` from JSON texts.
@@ -95,5 +131,40 @@ mod tests {
             e,
             "{\"event\":\"file\",\"file\":\"tests/a \\\"b\\\".coil\",\"ok\":false,\"n\":3,\"message\":null,\"cases\":[{\"name\":\"t\"}]}"
         );
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::write_waiting;
+
+    /// Takes at most 3 bytes a call and refuses every other call, as a
+    /// full non-blocking pipe does.
+    struct Choppy {
+        got: Vec<u8>,
+        calls: usize,
+    }
+
+    impl std::io::Write for Choppy {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            if self.calls % 2 == 0 {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let n = b.len().min(3);
+            self.got.extend_from_slice(&b[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_full_pipe_waits_instead_of_cutting_the_event() {
+        let mut w = Choppy { got: Vec::new(), calls: 0 };
+        let line = b"{\"event\":\"summary\",\"passed\":12}\n";
+        write_waiting(&mut w, line);
+        assert_eq!(w.got, line);
     }
 }
