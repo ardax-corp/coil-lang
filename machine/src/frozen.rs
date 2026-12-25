@@ -20,7 +20,7 @@ use std::sync::{Mutex, OnceLock};
 use common::Value;
 
 use crate::memory::Heap;
-use crate::thread::{ThreadErrorTag, portable_to_value, value_to_portable};
+use crate::thread::{ThreadErrorTag, portable_to_value};
 
 /// The arena: allocated once, leaked, and only written under [`ARENA`]'s
 /// lock. Readers on any thread go through [`arena_ref`], which the slab's
@@ -56,7 +56,9 @@ pub fn freeze(src: &Heap, v: Value) -> Result<Value, ThreadErrorTag> {
     if contains(v.bits()) || src.find_object_by_addr(v.bits()).is_none() {
         return Ok(v);
     }
-    let portable = value_to_portable(src, v)?;
+    // A copy even when `src` shares objects with threads: the caller's own
+    // object, marked shared, is no frozen value (#3661).
+    let portable = crate::thread::value_to_portable_copy(src, v)?;
     let a = arena();
     let _write = a.write.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the one writer, under `write`.
