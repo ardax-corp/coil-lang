@@ -660,6 +660,12 @@ impl Heap {
     }
 
     #[inline(always)]
+    /// A type with a `drop` is registered (they register as the program
+    /// runs, after its first native frame read `NativeEnv::has_finalizers`).
+    pub(crate) fn any_finalizer_type(&self) -> bool {
+        !self.finalizer_types.is_empty()
+    }
+
     pub(crate) fn has_finalizer(&self, type_id: u32) -> bool {
         self.finalizer_types
             .get(type_id as usize / 64)
