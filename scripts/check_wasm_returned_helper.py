@@ -9,7 +9,7 @@ import tempfile
 
 def check(coil, runner, std, directory, level, mode):
     wasm = str(Path(directory) / "returned.wasm")
-    env = dict(os.environ, COIL_WASM_CODEGEN=str(mode), COIL_WASM_REFUSALS="1")
+    env = dict(os.environ, COIL_WASM_CODEGEN=str(mode), COIL_WASM_REFUSALS="1", COIL_WASM_WIDE_TWINS="1")
     source = Path("scripts/wasm_returned_helper.coil").read_text()
     path = Path(directory) / "case.coil"
 

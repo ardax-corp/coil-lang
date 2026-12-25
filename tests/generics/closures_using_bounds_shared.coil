@@ -1,6 +1,6 @@
 // A closure in a bounded generic function's shared body (past the clone
 // budget, E0804) reads the bound's dictionary it captured (#1526).
-// @flags --clone-budget 8
+// @flags --clone-budget 0
 use tests::assert;
 use string::format;
 

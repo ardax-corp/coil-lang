@@ -355,6 +355,13 @@ the interpreter;
   the file, or `COIL_WASM_CODEGEN=0`, interprets. The website's
   `run-coil.mjs` is such a host; it compiles the module synchronously,
   which browsers allow in a Web Worker.
+- **Call twins.** A wasm package leaves out the `$words` call twins
+  (`mir/wide_ret.rs`) that take and return small tuples as words: compiled
+  code calls only bodies with an entry id, and a twin has none, so each one
+  and every caller of it would run on the interpreter (99% of the bodies
+  refused over `tests/` before). MarkSweep packages keep them for the
+  managed pair returns below; `COIL_WASM_WIDE_TWINS=1` keeps them in any
+  package, for the scripts that test mixed packages.
 - **Managed pair returns.** In standalone MarkSweep packages a zero-argument
   function returning a boxed pair may have a direct-call `$words` twin.
   It receives a distinct package dispatch ID only when the original entry
@@ -448,6 +455,7 @@ the interpreter;
   cover scratch buffers, borrowed reads and repeated owners.
 - **Not compiled yet** (they run on the interpreter): generators that
   return two words, results of more than two words, other wide lane
-  operations, bodies with no entry id and their callers, and other explicit
-  `drop` calls. Across `examples/` and `examples/perf/`, 97% of bodies compile;
-  `COIL_WASM_REFUSALS=1` names the rest.
+  operations, bodies with no entry id and their callers (MarkSweep `$words`
+  twins), and other explicit `drop` calls. `COIL_WASM_REFUSALS=1` names
+  them, and `scripts/wasm_codegen_parity.py --max-refused N` fails a run
+  that refuses more.

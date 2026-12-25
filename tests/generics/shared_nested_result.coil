@@ -3,7 +3,7 @@
 // holds the boxed value there: the call reads each such item back
 // unboxed, so a scalar `T` is its own value, not the box's address
 // (#1549).
-// @flags --clone-budget 8
+// @flags --clone-budget 0
 use tests::assert;
 
 class A {
