@@ -436,6 +436,9 @@ impl Compiler {
             && let Some(dicts) = self.hir_mir_own_dicts(&own)
         {
             t.bound_call = Some(crate::mir::HirBoundCall { dict, method, boxed_ret, dicts, forward: None });
+            if !boxed_ret {
+                t.dict_pair_call = e.ty.clone().and_then(|ty| self.hir_unpair(&ty));
+            }
         }
         // A dictionary forwarder's one call (#2476).
         if let HirKind::Call { .. } = e.kind
@@ -451,6 +454,7 @@ impl Compiler {
             && let Some(HirBuiltin::Existential { slot }) = emit.plan.calls.get(&id.0).and_then(|c| c.builtin)
         {
             t.existential_call = Some(slot);
+            t.dict_pair_call = e.ty.clone().and_then(|ty| self.hir_unpair(&ty));
         }
         if let HirKind::Field { base, name } = &e.kind
             && self.hir_field_of_new(hir, *base, name).is_some()

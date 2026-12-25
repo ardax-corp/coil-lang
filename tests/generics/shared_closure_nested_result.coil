@@ -2,7 +2,7 @@
 // whose result holds its type parameter's value boxed inside an `Option`,
 // a `Result` or a tuple: the closure's adapter rebuilds that result in its
 // ground layout, as a direct call's is (#1593).
-// @flags --clone-budget 8
+// @flags --clone-budget 0
 use tests::assert;
 
 class A {

@@ -18,8 +18,9 @@ use crate::typechecking::subst::apply_ty_prune;
 /// Default backstop on the clones one module's plan (and, separately, a
 /// program's instance and foreign clones) make: `--clone-budget`. Real code
 /// stays far below it; what reaches it is fan-out through many generic
-/// functions at distinct types. Unbounded growth is cut earlier by the
-/// recursion guard in [`collect_transitive`].
+/// functions at distinct types, and reaching it stops the compile (E0804).
+/// Unbounded growth is cut earlier by the recursion guard in
+/// [`collect_transitive`].
 pub const MAX_TOTAL_SPECIALIZATIONS: usize = 4096;
 
 /// Interned type identity for monomorphize keys (not `Ty::to_string()`).

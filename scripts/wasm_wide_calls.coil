@@ -1,0 +1,24 @@
+// Small tuples cross direct calls as their words in native code (`$words`
+// call twins). A wasm package compiles every body of it instead, its
+// tuples made as objects (scripts/wasm_package_smoke.sh).
+use io::sync::println;
+use string::format;
+
+fn make3(int n) -> (int, int, int) {
+    return (n, n * 2, n * 3);
+}
+
+fn sum3((int, int, int) t) -> int {
+    let (a, b, c) = t;
+    return a + b + c;
+}
+
+fn main() {
+    let total = 0;
+    let i = 0;
+    while i < 10 {
+        total = total + sum3(make3(i));
+        i = i + 1;
+    }
+    let _ = println(format("%i", total));
+}

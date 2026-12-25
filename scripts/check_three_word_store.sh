@@ -2,6 +2,8 @@
 # Inspect every published value. The first child dies only after both
 # copies are displaced. Independent finalizers contribute in any order.
 set -euo pipefail
+# Keep `$words` call twins in wasm packages, as this check expects.
+export COIL_WASM_WIDE_TWINS=1
 root=${1:-.deps/coil-stdlib/src}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

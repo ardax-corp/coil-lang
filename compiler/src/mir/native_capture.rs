@@ -36,6 +36,18 @@ thread_local! {
     /// Whether the program links the runtime written in Coil
     /// ([`set_coil_runtime`]).
     static COIL_RUNTIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether [`take_native_capture`] gives bodies `$words` call twins
+    /// ([`set_wide_twins`]).
+    static WIDE_TWINS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether the captured bodies get `$words` call twins
+/// ([`super::wide_ret`]), on by default. A wasm package turns them off:
+/// its runner has no entry id for a twin, and a body with none (and
+/// every caller of one) would run on the interpreter instead of compiled
+/// code (docs/internals/wasm.md, "Compiled code").
+pub fn set_wide_twins(on: bool) {
+    WIDE_TWINS.with(|c| c.set(on));
 }
 
 /// The program is an AOT executable that links the runtime written in Coil
@@ -123,7 +135,9 @@ pub fn peek_native_capture() -> Vec<NativeBody> {
 /// counts only some objects no reuse.
 fn finished(mut bodies: Vec<NativeBody>, raw: bool, memory: common::MemoryStrategy) -> Vec<NativeBody> {
     if !raw {
-        super::wide_ret::wide_call_twins(&mut bodies);
+        if WIDE_TWINS.with(std::cell::Cell::get) {
+            super::wide_ret::wide_call_twins(&mut bodies);
+        }
         super::generator_protocol::specialize(&mut bodies);
     }
     // Frames own their words (reference counts plan step 4); a tail call

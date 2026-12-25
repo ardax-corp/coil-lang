@@ -45,8 +45,10 @@ pub struct HostGrants {
     pub dload_trusted: Vec<String>,
     /// Most per-type clones of generic code one compile makes
     /// (`--clone-budget`; `None` is [`crate::monomorphize::MAX_TOTAL_SPECIALIZATIONS`]).
-    /// Past it a ground call takes the shared generic body (E0804). A
-    /// compile limit, not a capability: [`Self::grant_all`] leaves it.
+    /// Past it the compile stops (E0804); `0` makes no clones at all, so
+    /// every ground call takes the shared generic body (how those bodies
+    /// are tested). A compile limit, not a capability:
+    /// [`Self::grant_all`] leaves it.
     pub clone_budget: Option<usize>,
     /// Limits for code the build runs at compile time (`--comptime-steps`,
     /// `--comptime-mem`). Not a capability: [`Self::grant_all`] leaves it.

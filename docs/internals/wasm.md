@@ -119,11 +119,21 @@ NAME=libNAME.a` names.
   it runs; a module cannot, so `coil_wasm::add_c_calls`
   (`coil-wasm/src/ccall.rs`) appends one per signature the program's
   `ExternCall`s have and puts each C function in the function table, whose
-  index is its address here. Their table (`CFF1`: each stub by
-  `StubSig::key`, each function by stem and symbol) goes after the package,
-  with its address in the runner's link slot (`coil-wasm-ffi:v1`);
-  `machine::install_wasm_link` installs both before the program starts.
-  Compiled and interpreted bodies call through the runtime alike.
+  index is its address here. Their table (`CFF2`: each stub by
+  `StubSig::key`, each function by stem and symbol, each callback thunk by
+  signature) goes after the package, with its address in the runner's link
+  slot (`coil-wasm-ffi:v1`); `machine::install_wasm_link` installs it
+  before the program starts. Compiled and interpreted bodies call through
+  the runtime alike.
+- **Callbacks.** A Coil function passed to C (a `fn` argument, with or
+  without a `userdata`) is a thunk: a C function of the callback's type
+  that hands its arguments as words to `machine::ffi::coil_ffi_thunk_entry`.
+  Native code makes one per function as it runs; packaging appends
+  `THUNKS_PER_SIGNATURE` (16) of each callback signature the program's
+  calls take, each calling the runner's `coil_wasm_thunk` with its slot, and
+  the runtime gives a slot to each function it passes (`wasm_thunk`). A
+  program that passes more different functions of one signature gets an
+  error from the call that needs one more.
 - **The wasm32 C ABI** (clang's): integers of 32 bits or less, pointers and
   `bool` as `i32`, 64-bit integers as `i64`, `float` and `double` as
   themselves; a struct of one scalar as that scalar, any other struct by a
@@ -131,12 +141,14 @@ NAME=libNAME.a` names.
   pointer passed first. Arguments after `...` go in a buffer on the shadow
   stack, each at its own size and alignment, whose address is the last
   argument: a Coil `int` is 64 bits, so `printf` takes it with `%lld`. A
-  call checks the C function's wasm type, so the `extern` declaration must
-  match C exactly: a C `int` is `int32`, a `size_t` `uint32`, where native
-  code would let `int` pass.
-- **Not yet:** C calling back into Coil (a `fn` argument), a struct after
-  `...`, and `extern struct` fields of type `ptr` or `string` (their layout
-  is the 64-bit one). Emscripten and the browser come next (#3515).
+  call checks the C function's wasm type exactly. Where the declaration has
+  a 64-bit integer for C's 32-bit one (`int` for a C `int`, or a
+  `userdata`, which Coil passes as the closure's word, for a `void *`),
+  packaging puts an adapter in the table that cuts the argument and widens
+  a result as signed; any other difference is a packaging error. A callback
+  takes and returns `int` as `int64_t`, as natively.
+- **Not yet:** a struct after `...`, and `extern struct` fields of type
+  `ptr` or `string` (their layout is the 64-bit one). Emscripten and the browser come next (#3515).
 
 ### Exported `extern fn`s
 
@@ -355,6 +367,13 @@ the interpreter;
   the file, or `COIL_WASM_CODEGEN=0`, interprets. The website's
   `run-coil.mjs` is such a host; it compiles the module synchronously,
   which browsers allow in a Web Worker.
+- **Call twins.** A wasm package leaves out the `$words` call twins
+  (`mir/wide_ret.rs`) that take and return small tuples as words: compiled
+  code calls only bodies with an entry id, and a twin has none, so each one
+  and every caller of it would run on the interpreter (99% of the bodies
+  refused over `tests/` before). MarkSweep packages keep them for the
+  managed pair returns below; `COIL_WASM_WIDE_TWINS=1` keeps them in any
+  package, for the scripts that test mixed packages.
 - **Managed pair returns.** In standalone MarkSweep packages a zero-argument
   function returning a boxed pair may have a direct-call `$words` twin.
   It receives a distinct package dispatch ID only when the original entry
@@ -448,6 +467,7 @@ the interpreter;
   cover scratch buffers, borrowed reads and repeated owners.
 - **Not compiled yet** (they run on the interpreter): generators that
   return two words, results of more than two words, other wide lane
-  operations, bodies with no entry id and their callers, and other explicit
-  `drop` calls. Across `examples/` and `examples/perf/`, 97% of bodies compile;
-  `COIL_WASM_REFUSALS=1` names the rest.
+  operations, bodies with no entry id and their callers (MarkSweep `$words`
+  twins), and other explicit `drop` calls. `COIL_WASM_REFUSALS=1` names
+  them, and `scripts/wasm_codegen_parity.py --max-refused N` fails a run
+  that refuses more.

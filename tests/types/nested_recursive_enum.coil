@@ -1,0 +1,34 @@
+// #3613: a generic enum whose recursive variant names the enum at a larger
+// type (`Nest<(T, T)>`, a nested data type) compiles: its payload is the
+// enum's object word whatever its arguments there.
+use tests::assert;
+
+enum Nest<T> {
+    Leaf(T),
+    More(Nest<(T, T)>),
+}
+
+fn leaf_sum(Nest<(int, int)> n) -> int {
+    return match n {
+        Nest::Leaf(p) => p[0] + p[1],
+        Nest::More(_) => -1,
+    };
+}
+
+test("a nested enum is built and matched") {
+    let n: Nest<int> = Nest::More(Nest::Leaf((1, 2)));
+    let got = match n {
+        Nest::Leaf(x) => x,
+        Nest::More(inner) => leaf_sum(inner),
+    };
+    assert!(got == 3);
+}
+
+test("a nested enum at its outer type is a leaf") {
+    let n: Nest<int> = Nest::Leaf(7);
+    let got = match n {
+        Nest::Leaf(x) => x,
+        Nest::More(_) => 0,
+    };
+    assert!(got == 7);
+}
