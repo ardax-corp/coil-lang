@@ -185,4 +185,20 @@ mod tests {
             assert_eq!(r.join().unwrap(), 4);
         }
     }
+
+    /// Once the heap shares objects with threads (after the first spawn),
+    /// `freeze` still copies into the arena: it does not hand back the
+    /// caller's own object marked shared (#3661).
+    #[test]
+    fn freeze_after_the_first_spawn_still_copies() {
+        let mut heap = Heap::default();
+        let _ = heap.publish_for_threads();
+        let s = heap.alloc_string("leaf".to_string());
+        let leaf = Value::from(s.as_ptr() as *mut u8 as u64);
+        let (arr, _) = heap.alloc(ObjArray::from_values(vec![leaf], &heap), Object::Array);
+        let frozen = freeze(&heap, Value::from(arr.addr())).expect("freeze");
+        assert_ne!(frozen.bits(), arr.addr());
+        assert!(contains(frozen.bits()));
+        assert_ne!(arr.rc_count(), crate::memory::COUNT_IMMORTAL);
+    }
 }
