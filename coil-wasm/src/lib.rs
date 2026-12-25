@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use compiler::native_mir::Label;
 use machine::native::NativeSite;
 
+mod ccall;
 mod cfg;
 #[cfg(not(target_family = "wasm"))]
 pub mod coil_rt;
@@ -27,6 +28,7 @@ mod module;
 mod park;
 mod standalone;
 
+pub use ccall::{CFunction, CStub, LINK_MAGIC, add_c_calls};
 pub use exports::{WasmExport, add_exports};
 pub use module::{FuncType, Runner};
 pub use standalone::{Standalone, compile_standalone};

@@ -13,6 +13,9 @@ docs/internals/link-kits.md):
     TRIPLE/libcoil.a         the runtime
     TRIPLE/libcoil_load.a    the JIT-loading embedding library
     TRIPLE/coil-embed[.exe]  the JIT runner (`--no-aot`)
+    (wasm32-wasip1: coil-embed.wasm, and coil-embed.o crt1-command.o libc.a
+    libcompiler_builtins.a beside it, which a program that calls C links
+    the runner again from)
     + the target's own link inputs:
       *-linux-musl    crt1.o crti.o crtbegin.o crtend.o crtn.o libc.a, from
                       Rust's self-contained musl set, and the runner gcc's
@@ -54,6 +57,11 @@ import urllib.request
 from pathlib import Path
 
 KIT_FORMAT = 1
+
+# What the wasm32-wasip1 kit holds beside its runner, for a program that
+# links C (#3515): the runner as an object, wasi-libc's start file and C
+# library, and compiler_builtins.
+WASM_LINK_INPUTS = ["coil-embed.o", "crt1-command.o", "libc.a", "libcompiler_builtins.a"]
 
 # The C library calls Cranelift may emit in a program's object on its own
 # (`ir::LibCall`): a program's object can import them even when the runtime
@@ -384,9 +392,16 @@ def main() -> None:
     kit = stage / a.triple
     kit.mkdir()
     if a.triple == "wasm32-wasip1":
-        # No link: `coil package --target wasm32-wasip1` appends the program
-        # to this runner (docs/internals/wasm.md).
+        # `coil package --target wasm32-wasip1` appends the program to this
+        # runner (docs/internals/wasm.md); a program that calls C links the
+        # runner again from its object with lld first ("Linking C"):
+        # scripts/wasm/build_runner_object.py writes those beside it.
         shutil.copy2(a.embed, kit / "coil-embed.wasm")
+        for name in WASM_LINK_INPUTS:
+            src = a.embed.parent / name
+            if not src.is_file():
+                sys.exit(f"error: no {src}: run scripts/wasm/build_runner_object.py after building coil-embed.wasm")
+            shutil.copy2(src, kit / name)
     elif not android:
         (kit / "libcoil.a").write_bytes(runtime)
         shutil.copystat(a.runtime, kit / "libcoil.a")

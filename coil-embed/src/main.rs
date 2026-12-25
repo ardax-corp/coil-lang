@@ -119,6 +119,12 @@ pub extern "C" fn coil_wasm_frame() -> i32 {
     }
 }
 
+/// The table of what packaging linked into the runner (#3515): call stubs
+/// and C functions (`coil_wasm::add_c_calls`), installed before the
+/// program starts. [`PAYLOAD_NONE`] when the program links no C.
+#[cfg(target_family = "wasm")]
+static LINK: PayloadSlot = PayloadSlot { magic: *b"coil-wasm-ffi:v1", at: PAYLOAD_NONE.0, len: PAYLOAD_NONE.1 };
+
 // Optional synchronous-drop proof. Two lengths within CODE, never an address.
 #[cfg(target_family = "wasm")]
 static PROOF: PayloadSlot = PayloadSlot { magic: *b"coil-wasm-npk:v1", at: PAYLOAD_NONE.0, len: PAYLOAD_NONE.1 };
@@ -208,6 +214,17 @@ fn main() {
             machine::native::wasm_layout()
         );
         exit(1);
+    }
+    std::hint::black_box(&LINK.magic);
+    // SAFETY: as for the payload slot.
+    let (link_at, link_len) = unsafe { (std::ptr::read_volatile(&LINK.at), std::ptr::read_volatile(&LINK.len)) };
+    if (link_at, link_len) != PAYLOAD_NONE {
+        // SAFETY: as for the package, which this table follows.
+        let link = unsafe { std::slice::from_raw_parts(link_at as usize as *const u8, link_len as usize) };
+        if let Err(e) = machine::install_wasm_link(link) {
+            eprintln!("coil-embed: the packaged program's link table is corrupt ({e})");
+            exit(1);
+        }
     }
     let install = move |bytes: &[u8], memory| {
         if let Some(rows) = proof {

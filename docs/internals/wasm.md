@@ -24,7 +24,7 @@ Release builds publish it as `coil-wasm32-wasip1.wasm` (edge and `v*` tags).
 |------|---------|
 | Engine | The MIR interpreter runs comptime, and programs and `coil test` unless the host loads compiled code ("Compiled code in the playground" below): no native code, and no fibers, so generators and tasks park their frames on the heap ([mir-interp.md](mir-interp.md), step 7). A `.ccoil` holds every body's MIR. |
 | `Value` | The word is a `u64`, not a pointer: wasm32 pointers are 32 bits, and ints and floats need all 64. `Value::bits()` reads the whole word on every target; build a `Value` from a `u64` with `Value::from(u64)`, never through `as *mut u8`. |
-| FFI | No dynamic libraries: `machine/src/ffi/nolib.rs` stands in for C calls and libloading. `extern` declarations compile; loading a library or calling through FFI fails with `FfiError::Unsupported`. |
+| FFI | No dynamic libraries (`machine/src/ffi/nolib.rs` stands in for libloading). A packaged program calls C linked into its module: the C library and `--link-static` libraries ("Linking C" below). Loading any other library fails. |
 | Threads | No OS threads (no `atomics` target feature). The reactor starts no workers (`reactor::NO_THREADS`): `join`, a `recv` on an empty channel and the end of `main` run queued `thread::spawn` jobs on the current thread. A spawned thread therefore runs when something waits for it, not at once; output interleaving differs from native. A wait nothing can satisfy fails (`JoinFailed`, `Disconnected`) instead of hanging. Auto-par runs sequentially. |
 | Tasks | Work as natively: tasks share one thread anyway. A task cannot wait under a native callback (an `extern` callback, say): it panics. |
 | Sockets | `io::net` calls fail with `IoError::Other` (WASI preview 1 has no sockets). |
@@ -60,8 +60,9 @@ compiled to wasm functions ("Compiled code" below; `--no-aot` or
 `COIL_WASM_CODEGEN=0` packages the interpreter alone). With `--runtime
 coil` the module is compiled code on the runtime written in Coil instead,
 with no runner ("On the runtime written in Coil" below).
-What differs from a native build is the table above (no FFI, sockets, child
-processes or OS threads; files only where the host preopens them).
+What differs from a native build is the table above (C only when linked
+into the module, no sockets, child processes or OS threads; files only
+where the host preopens them).
 
 - **Runner.** `cargo build --release --target wasm32-wasip1 -p coil-embed`
   (about 1.3 MB). On wasm `coil-embed` depends on `coil-mir-interp`, not
@@ -85,12 +86,59 @@ processes or OS threads; files only where the host preopens them).
   it is packaged (`-A`, `--allow-read`, ...), and the program's arguments are
   the host's (`wasmtime app.wasm a b`). The host decides which directories
   the program can reach (`wasmtime --dir .`).
-- `--ffi-native`, `--link-static`, `--link-arg` and `--emit obj|lib` are
-  refused for this target; a program that makes FFI calls packages with a note
-  and fails at the call.
+- `--ffi-native` and `--emit obj|lib` are refused for this target.
+  `--link-static` and `--link-arg` link C into the module ("Linking C"); a
+  program that calls any other library packages with a note and fails at
+  the call.
 - CI's `wasm` job packages a cross-section of `examples/` and compares each
   module's output under Node with native `coil`, once interpreted and once
   compiled (`scripts/wasm_package_smoke.sh`).
+
+### Linking C
+
+A program that calls C links the C into its module (#3515). The C library
+(`extern "c"`, `extern "m"`: wasi-libc) needs only `--allow-libc`; any
+other library is a static library built for `wasm32-wasip1`
+(`clang --target=wasm32-wasip1`, the WASI SDK) that `--link-static
+NAME=libNAME.a` names.
+
+- **The link.** Packaging cannot add C to a finished runner, so it links the
+  runner again: `src/package_wasm.rs` (`link_runner`) runs lld (`find_lld`:
+  `COIL_LLD`, the release's `targets/lld`, or one on `PATH`) with
+  `crt1-command.o`, `coil-embed.o` (the runner's Rust code as one
+  relocatable object), the program's libraries, `libc.a` and
+  `libcompiler_builtins.a`, exporting what the finished runner exports and
+  each C function the program declares. The result is a runner like any
+  other, and the program merges into it as usual. The four files come with
+  the wasm32-wasip1 kit, or beside `--runner`;
+  `scripts/wasm/build_runner_object.py` makes them from sources (`-C
+  save-temps` keeps the objects rustc links coil-embed from, and `lld
+  -flavor wasm -r` joins them). The lld must be at least as new as the Rust
+  toolchain's: a newer wasi-libc needs symbols an older lld does not define.
+- **Calls.** The runtime calls C as it does natively, through a call stub of
+  the signature (`machine::ffi::CallStub`), with its packing of strings,
+  arrays and structs (`machine/src/ffi/call.rs`). Native code makes stubs as
+  it runs; a module cannot, so `coil_wasm::add_c_calls`
+  (`coil-wasm/src/ccall.rs`) appends one per signature the program's
+  `ExternCall`s have and puts each C function in the function table, whose
+  index is its address here. Their table (`CFF1`: each stub by
+  `StubSig::key`, each function by stem and symbol) goes after the package,
+  with its address in the runner's link slot (`coil-wasm-ffi:v1`);
+  `machine::install_wasm_link` installs both before the program starts.
+  Compiled and interpreted bodies call through the runtime alike.
+- **The wasm32 C ABI** (clang's): integers of 32 bits or less, pointers and
+  `bool` as `i32`, 64-bit integers as `i64`, `float` and `double` as
+  themselves; a struct of one scalar as that scalar, any other struct by a
+  pointer to a copy, and a struct result of more than one scalar through a
+  pointer passed first. Arguments after `...` go in a buffer on the shadow
+  stack, each at its own size and alignment, whose address is the last
+  argument: a Coil `int` is 64 bits, so `printf` takes it with `%lld`. A
+  call checks the C function's wasm type, so the `extern` declaration must
+  match C exactly: a C `int` is `int32`, a `size_t` `uint32`, where native
+  code would let `int` pass.
+- **Not yet:** C calling back into Coil (a `fn` argument), a struct after
+  `...`, and `extern struct` fields of type `ptr` or `string` (their layout
+  is the 64-bit one). Emscripten and the browser come next (#3515).
 
 ### Exported `extern fn`s
 

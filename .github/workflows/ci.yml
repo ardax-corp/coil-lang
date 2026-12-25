@@ -516,6 +516,7 @@ jobs:
         run: |
           cargo build --release -p coil
           cargo build --release --target wasm32-wasip1 -p coil-embed
+          python3 scripts/wasm/build_runner_object.py
 
       # `coil package --target wasm32-wasip1`: examples packaged with the
       # wasm32-wasip1 coil-embed run under Node as they do natively.

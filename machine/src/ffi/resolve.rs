@@ -240,6 +240,11 @@ pub fn resolve_library(
     if super::static_library(name).is_some() {
         return this_process().map(Arc::new);
     }
+    // In a wasm module, the C library too when the program calls it.
+    #[cfg(target_family = "wasm")]
+    if super::static_library(name).is_some() {
+        return Ok(Arc::new(Library::linked()));
+    }
     // `extern "c"`: the C library the process already has. Compiling the
     // block took the grant (`--allow-libc`); there is no file to pin.
     #[cfg(not(target_family = "wasm"))]
