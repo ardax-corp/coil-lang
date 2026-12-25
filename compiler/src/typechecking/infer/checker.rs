@@ -17796,9 +17796,12 @@ impl Checker {
         }
         self.pre_register_overloads(children);
         for child in children {
-            let Expression::Function { name, is_coro, returns: None, type_params, where_constraints, args, .. } = child.1.as_ref()
+            let Expression::Function { name, is_coro, returns: None, type_params, args, .. } = child.1.as_ref()
                 else { continue };
-            if type_params.is_empty() || !where_constraints.is_empty() || type_params.iter().any(|p| !p.bounds.is_empty()) {
+            // A bound is a constraint on the public parameters, which every
+            // use instantiates as any call does: only the result is per use
+            // (#3638).
+            if type_params.is_empty() {
                 continue;
             }
             // A function's stub leaves an untyped parameter out (#3637).

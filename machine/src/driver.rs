@@ -67,7 +67,7 @@ pub(crate) fn link_restore() {
 /// Non-owning evidence from the actual resume operand. No frame words
 /// or permission to trace. The child identity expires when withdraw()
 /// takes the continuation, before close or resume can execute any code.
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
 pub(crate) struct Below {
     task: crate::task::TaskId,
     parent: u64,
@@ -86,7 +86,7 @@ pub(crate) type ParkedTasks = std::collections::HashMap<crate::task::TaskId, Par
 pub(crate) struct ParkedTask {
     // Bind the immutable activation to the actual scheduler operation,
     // even if a condition and a task happen to have the same number.
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     wait: Option<crate::task::Block>,
     call: crate::native::ParkedCall,
     /// Its op runs again on the wake, instead of taking it as its result.
@@ -391,7 +391,7 @@ pub(crate) struct DriverProgram {
 pub(crate) struct Driver<'a> {
     pub(crate) rt: &'a mut Runtime,
     program: DriverProgram,
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     pub(crate) standalone: bool,
     /// A panic was reported: the run stops.
     panicked: bool,
@@ -400,7 +400,7 @@ pub(crate) struct Driver<'a> {
     quiet: bool,
     /// A `drop` the collector ran panicked: no later finalizer runs.
     finalizer_aborted: bool,
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     sync_batch: bool,
     /// Native calls in progress (what a [`Runtime::native_roots`] entry
     /// records).
@@ -477,12 +477,12 @@ impl<'a> Driver<'a> {
         Self {
             rt,
             program,
-            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
             standalone: false,
             panicked: false,
             quiet: false,
             finalizer_aborted: false,
-            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
             sync_batch: false,
             depth: 0,
             #[cfg(not(target_family = "wasm"))]
@@ -1248,7 +1248,7 @@ impl<'a> Driver<'a> {
     /// A `drop` the collector or the program's end ran panicked: the
     /// program ends (under the test harness, only the job stops).
     fn abort_after_finalizer_panic(&mut self) {
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
         if self.sync_batch {
             self.finalizer_aborted = true;
             return;
@@ -1318,7 +1318,7 @@ impl<'a> Driver<'a> {
         if std::mem::take(&mut d.gen_waiting) {
             // SAFETY: the running call's context.
             unsafe { (*ctx).park = crate::native::PARK_BELOW };
-            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
             if d.rt.heap.memory() == common::MemoryStrategy::MarkSweep && d.gen_running.is_empty()
                 && let Some(s) = d.rt.sched.as_ref()
                 && s.current != crate::task::ROOT
@@ -1355,7 +1355,7 @@ impl<'a> Driver<'a> {
         // A task release or pending drop can reenter before tracing.
         // Discard the publication first. An extra compiled poll must
         // leave that work armed for the existing ordinary safepoint.
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
         if (d.rt.sched.is_some() || !d.parked_tasks.is_empty())
             && (d.rt.task_coros_released() || d.rt.heap.drops_due()
                 || d.rt.heap.get().slab_remote_frees_due() || crate::memory::orphans_due())
@@ -1381,7 +1381,7 @@ impl<'a> Driver<'a> {
     unsafe fn host_gc(raw: *mut c_void, ctx: *mut NativeCtx, panicked: &mut bool) -> u64 {
         // SAFETY: native code passes back the driver it was given.
         let d = unsafe { Self::from_raw(raw) };
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
         if d.rt.heap.drops_due() || d.rt.task_coros_released() || d.rt.gc_in_progress {
             crate::conservative::wasi::withdraw_chain(!d.rt.finalizer_by_type.is_empty());
         }
@@ -2190,7 +2190,7 @@ impl Driver<'_> {
         Some(())
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     fn waiting_child(&self, handle: u64) -> Option<(u64, usize)> {
         let crate::memory::Object::Coroutine(gc) = self.rt.heap.find_object_by_addr(handle)? else { return None };
         let c = gc.as_ref();
@@ -2205,7 +2205,7 @@ impl Driver<'_> {
 
     // Check both ends afresh. This proves only which suspended task
     // resumed which waiting generator, not the contents of either stack.
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     fn below_owner(&self, id: crate::task::TaskId) -> Option<(u64, u64)> {
         use crate::task::{Block, Cancel, TaskState};
         let s = self.rt.sched.as_ref()?;
@@ -2232,7 +2232,7 @@ impl Driver<'_> {
 
     // The single condition waiter has exactly two suspended calls.
     // Validate the complete set before borrowing either inventory.
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     fn wait_pair(
         &self, depth: usize, out: &mut Vec<u64>,
         attempt: Option<&crate::conservative::wasi::Attempt>,
@@ -2415,7 +2415,7 @@ impl Driver<'_> {
     // The scheduler owns the task handle. The ordinary root snapshot
     // enumerates it separately. Match every blocked record against its
     // queue, parked activation and a complete heap coroutine census.
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     fn wasi_blocked(&self, active: usize, words: &mut Vec<u64>) -> Option<()> {
         use crate::task::{Block, Cancel, ROOT, TaskState};
         use crate::memory::{CoroState, Object};
@@ -2502,7 +2502,7 @@ impl Driver<'_> {
     /// [`Self::run_task`] where tasks park.
     fn run_parked_task(&mut self, id: crate::task::TaskId, coro: crate::memory::RefCoroutine, input: TaskResume) -> Option<bool> {
         use crate::native::{RESUME_CANCEL, RESUME_RETRY, RESUME_VALUE};
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
         if crate::roots::reporting() && self.parked_tasks.get(&id).is_some_and(|p| p.call.kind == crate::native::PARK_BELOW) {
             let cancel = matches!(input, TaskResume::Cancel);
             let held = self.rt.sched.as_ref().and_then(|s| s.tasks.get(&id)).is_some_and(|r| r.below.is_some());
@@ -2549,7 +2549,7 @@ impl Driver<'_> {
         if let NativeOutcome::Parked(call, _) = out {
             let certified = call.certifies_wait() && !self.park_retry
                 && self.rt.heap.memory() == common::MemoryStrategy::Counting;
-            #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+            #[cfg(not(all(target_arch = "wasm32", target_family = "wasm")))]
             if self.program.native.mir_parks && self.rt.heap.memory() == common::MemoryStrategy::MarkSweep
                 && !self.park_retry
                 && let Some(generation) = call.wait_key().and_then(crate::conservative::parked_generation)
@@ -2574,25 +2574,25 @@ impl Driver<'_> {
             {
                 rec.mir_wait = Some(receipt);
             }
-            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
             let wait = if !self.park_retry && self.rt.heap.memory() == common::MemoryStrategy::MarkSweep {
                 call.wait_arg().and_then(|arg| self.rt.sched.as_mut()?.tasks.get_mut(&id)?.publish_traced_wait(arg))
             } else {
                 None
             };
             // A waiting generator alone cannot establish the relation.
-            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
             let observe = call.kind == crate::native::PARK_BELOW && crate::roots::reporting();
-            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
             if observe {
                 eprintln!("coil roots: below before task={id} owner={:?}", self.below_owner(id));
             }
             self.parked_tasks.insert(id, ParkedTask {
                 call, retry: self.park_retry,
-                #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
                 wait,
             });
-            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
             if observe {
                 eprintln!("coil roots: below parked task={id} owner={:?}", self.below_owner(id));
             }
@@ -3381,7 +3381,7 @@ impl GcHost for Driver<'_> {
         self.rt
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     fn wasi_words(&self, pressure: bool) -> Option<Vec<u64>> {
         // Only the main call of a fresh program has no embedding-owned
         // slots. Reject other contexts, unknown owners and any possible
@@ -3619,7 +3619,7 @@ impl GcHost for Driver<'_> {
         }
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     fn accepts_sync(&self, ty: u32, fields: usize) -> bool {
         !self.sync_batch
             && !self.finalizer_aborted
@@ -3630,7 +3630,7 @@ impl GcHost for Driver<'_> {
                 self.rt.finalizer_pcs.contains(&pc) && self.program.native.synchronous_drop(pc, self.rt.statics.len(), fields)
             })
     }
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     fn finish_sync(&mut self, due: &[u64]) {
         // Single-use publication was consumed in wasi_words. No second
         // sweep until the caller publishes again. Keep the whole batch

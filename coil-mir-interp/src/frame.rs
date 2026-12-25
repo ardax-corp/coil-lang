@@ -28,7 +28,7 @@ pub(crate) struct Frame {
     pub(crate) homes: *mut u64,
     /// Resolved apply PC and suspended caller position. Only a fully
     /// materialized, ordinary indirect call can carry this witness.
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     pub(crate) applied: Option<(usize, u32, u32)>,
     // The caller stays stopped at this same apply until its child
     // pops. Never restore this witness to the active collection path.
@@ -55,7 +55,7 @@ pub(crate) struct Activation {
     pub(crate) send: Option<u64>,
     /// Parked in compiled code the top frame called: that code's state.
     pub(crate) callee: Option<Callee>,
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     pub(crate) mixed: Option<Box<crate::wasi_chain::Handoff>>,
     pub(crate) site_record: [u64; 4],
     /// Where [`Self::link`] named `regs` and `scratch` for the collector.
@@ -74,7 +74,7 @@ impl Callee {
         Self { state, free }
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     pub(crate) fn identity(&self) -> usize {
         self.state as usize
     }
@@ -98,7 +98,7 @@ impl Activation {
     pub(crate) fn new(ctx: *mut NativeCtx) -> Self {
         let (frames, regs, scratch) = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
         Self {
-            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
             mixed: None,
             ctx, frames, regs, scratch, locals: Vec::new(), parked: false,
             rerun: false, rerun_op: false, send: None, callee: None,
@@ -106,7 +106,7 @@ impl Activation {
         }
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     /// Both explicit and pressure safepoints need the same complete
     /// activation. The caller additionally certifies its instruction
     /// boundary, including any parallel-move scratch.
@@ -118,7 +118,7 @@ impl Activation {
         unsafe { self.active_frames(ctx, body) && (&*body.program).bodies.iter().all(|b| b.native.is_none()) }
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     /// The current activation alone. No authority over parked owners or
     /// other engines follows from validating its physical frames.
     ///
@@ -128,7 +128,7 @@ impl Activation {
         unsafe { self.validate_frames(ctx, body, false) }
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     /// A resolved, all-interpreted active chain. Its depth never proves
     /// coverage of a separate task or suspended generator.
     pub(crate) unsafe fn applied_frames(&self, ctx: &NativeCtx, body: &Body) -> bool {
@@ -136,7 +136,7 @@ impl Activation {
             && unsafe { self.validate_frames(ctx, body, true) && (&*body.program).bodies.iter().all(|b| b.native.is_none()) }
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     /// # Safety
     /// Call only after applied_frames checked this live activation.
     pub(crate) unsafe fn transparent_apply(&self) -> bool {
@@ -147,7 +147,7 @@ impl Activation {
         })
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     unsafe fn validate_frames(&self, ctx: &NativeCtx, body: &Body, allow_apply: bool) -> bool {
         let Some(first) = self.frames.first() else { return false };
         // This is the activation's own contiguous storage. Walk every

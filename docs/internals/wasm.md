@@ -121,11 +121,21 @@ NAME=libNAME.a` names.
   it runs; a module cannot, so `coil_wasm::add_c_calls`
   (`coil-wasm/src/ccall.rs`) appends one per signature the program's
   `ExternCall`s have and puts each C function in the function table, whose
-  index is its address here. Their table (`CFF1`: each stub by
-  `StubSig::key`, each function by stem and symbol) goes after the package,
-  with its address in the runner's link slot (`coil-wasm-ffi:v1`);
-  `machine::install_wasm_link` installs both before the program starts.
-  Compiled and interpreted bodies call through the runtime alike.
+  index is its address here. Their table (`CFF2`: each stub by
+  `StubSig::key`, each function by stem and symbol, each callback thunk by
+  signature) goes after the package, with its address in the runner's link
+  slot (`coil-wasm-ffi:v1`); `machine::install_wasm_link` installs it
+  before the program starts. Compiled and interpreted bodies call through
+  the runtime alike.
+- **Callbacks.** A Coil function passed to C (a `fn` argument, with or
+  without a `userdata`) is a thunk: a C function of the callback's type
+  that hands its arguments as words to `machine::ffi::coil_ffi_thunk_entry`.
+  Native code makes one per function as it runs; packaging appends
+  `THUNKS_PER_SIGNATURE` (16) of each callback signature the program's
+  calls take, each calling the runner's `coil_wasm_thunk` with its slot, and
+  the runtime gives a slot to each function it passes (`wasm_thunk`). A
+  program that passes more different functions of one signature gets an
+  error from the call that needs one more.
 - **The wasm32 C ABI** (clang's): integers of 32 bits or less, pointers and
   `bool` as `i32`, 64-bit integers as `i64`, `float` and `double` as
   themselves; a struct of one scalar as that scalar, any other struct by a
@@ -133,12 +143,15 @@ NAME=libNAME.a` names.
   pointer passed first. Arguments after `...` go in a buffer on the shadow
   stack, each at its own size and alignment, whose address is the last
   argument: a Coil `int` is 64 bits, so `printf` takes it with `%lld`. A
-  call checks the C function's wasm type, so the `extern` declaration must
-  match C exactly: a C `int` is `int32`, a `size_t` `uint32`, where native
-  code would let `int` pass.
-- **Not yet:** C calling back into Coil (a `fn` argument), a struct after
-  `...`, and `extern struct` fields of type `ptr` or `string` (their layout
-  is the 64-bit one). Emscripten and the browser come next (#3515).
+  call checks the C function's wasm type exactly. Where the declaration has
+  a 64-bit integer for C's 32-bit one (`int` for a C `int`, or a
+  `userdata`, which Coil passes as the closure's word, for a `void *`),
+  packaging puts an adapter in the table that cuts the argument and widens
+  a result as signed; any other difference is a packaging error. A callback
+  takes and returns `int` as `int64_t`, as natively.
+- **Not yet:** a struct after `...`, and `extern struct` fields of type
+  `ptr` or `string` (their layout is the 64-bit one), and C on
+  `wasm32-unknown-emscripten` (next, #3515).
 
 ### Exported `extern fn`s
 
@@ -189,6 +202,48 @@ Without `coil_wasm_drive_frames` (wasmtime, a plain WASI host), and in
 every other runtime, `next_frame` yields as `task::yield_now` does and
 `main` runs to its end. `scripts/wasm/frames_host.mjs` drives
 `scripts/wasm/frames.coil` as a page would, in `scripts/wasm_package_smoke.sh`.
+
+### Emscripten
+
+`coil package --target wasm32-unknown-emscripten` packages a program for
+the browser (#3515). The runner is `coil-embed` built for that target
+(`cargo build --release --target wasm32-unknown-emscripten -p coil-embed`
+with emsdk on `PATH`), which emcc links: `coil_embed.wasm` and the script
+that loads it, `coil-embed.js`, beside it (in the target's kit,
+`coil-embed.wasm` and `coil-embed.js`). Packaging places the program in
+the runner's memory as for WASI and writes `APP.wasm` and `APP.js`, the
+runner's script pointed at `APP.wasm`; with `-o APP.html` (the default
+output) also a page that loads it, with a `<canvas id="canvas">` and
+the program's output in a `<pre>`. The page calls
+`coil_wasm_drive_frames()` before `main` and `coil_wasm_frame()` from
+`requestAnimationFrame` until it returns 0 or -1, so a frame loop runs
+as above, and `node APP.js` runs the program under Node.
+
+The runtime is the wasm one (`cfg(target_family = "wasm")`: one thread,
+parked tasks, no fibers); Emscripten's own libc and its JavaScript give
+the system calls. What differs from WASI:
+
+- emcc links the runner with `--stack-first` and WASI's 1 MiB stack
+  (Emscripten's 64 KiB is too little), keeps its export names whole
+  (`DECLARE_ASM_MODULE_EXPORTS=0`) and lets memory grow.
+- The runner's data statics are not exported, so packaging finds
+  `COIL_WASM_ABI` and `COIL_WASM_DIRECT` through `COIL_WASM_MARKS`, a
+  struct of their addresses after a magic, and reads memory across the
+  data segments Binaryen split.
+- Emscripten's `malloc` grows from the end of the data up through all of
+  memory, over the program packaging placed there: before the program
+  starts the runner allocates and keeps one block that covers it
+  (`reserve_package`).
+- A stdio stream uses descriptor 0, 1 or 2 itself, as on WASI: closing a
+  copy would write out the terminal's partial line. Emscripten prints
+  whole lines, so a last line without its newline gets one; the runner
+  writes it out when the program ends or returns to the page.
+- An `extern fn` is `Module._name` in the script.
+
+`scripts/wasm/emscripten_smoke.sh` packages examples both ways and runs
+them under Node against native `coil`, and drives `scripts/wasm/frames.coil`
+through `scripts/wasm/emscripten_frames.cjs`, which does what the page
+does; CI's `wasm codegen parity` job runs it with emsdk 7.0.5.
 
 ### Rebuilding MarkSweep packages
 
