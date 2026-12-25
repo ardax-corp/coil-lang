@@ -30,6 +30,7 @@ pub use mir::{BoxKind, BoxSite, start_box_capture, take_box_capture};
 pub mod native_mir {
     pub use crate::bodies::Label;
     pub use crate::mir::alloc_census;
+    pub use crate::mir::frame_slots;
     pub use crate::mir::archive;
     pub use crate::mir::coverage;
     pub use crate::mir::{
