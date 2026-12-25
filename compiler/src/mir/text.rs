@@ -357,6 +357,8 @@ fn write_inst(f: &mut std::fmt::Formatter<'_>, func: &MirFunc, inst: &MirInst) -
             write!(f, " = {op}{recv} {value}")
         }
         MirInst::DoneCoro { dest, handle } => write!(f, "{dest} = donecoro {handle}"),
+        MirInst::YieldWord { dest, idx, value } => write!(f, "{dest} = yieldword {idx}, {value}"),
+        MirInst::ResumeWord { dest, idx } => write!(f, "{dest} = resumeword {idx}"),
         MirInst::LoadStatic { dest, slot } => write!(f, "{dest} = loadstatic {slot}"),
         MirInst::StoreStatic { dest, slot, value } => write!(f, "{dest} = storestatic {slot}, {value}"),
         MirInst::HomeLoad { dest, home } => write!(f, "{dest} = homeload {home}"),
@@ -781,6 +783,18 @@ impl<'a> Parser<'a> {
                 from: op.starts_with("yieldfrom"),
                 receive,
             });
+        }
+        if op == "yieldword" {
+            let idx = self.uint()? as u8;
+            self.expect(',')?;
+            let value = self.value()?;
+            ensure_ty(types, dest, MirTy::Bool);
+            return Ok(MirInst::YieldWord { dest, idx, value });
+        }
+        if op == "resumeword" {
+            let idx = self.uint()? as u8;
+            ensure_ty(types, dest, MirTy::I64);
+            return Ok(MirInst::ResumeWord { dest, idx });
         }
         if op == "donecoro" {
             let handle = self.value()?;

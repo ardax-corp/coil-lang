@@ -1,0 +1,69 @@
+// C called from a program packaged for wasm32-wasip1 (#3515): the C
+// library (wasi-libc, linked with every program that calls it) and a
+// static library (`c_lib.c`, `--link-static geo=libgeo.a`), with scalars,
+// strings, the arguments after `...`, structs by value, and C calling
+// back into Coil.
+// scripts/wasm_package_smoke.sh packages and runs it.
+use io::sync::println;
+use string::format;
+
+extern struct Point {
+    x: int32,
+    y: int32,
+};
+
+extern struct Wrap {
+    v: float,
+};
+
+extern "c" {
+    fn abs(int32 x) -> int32;
+    fn strlen(string s) -> uint32;
+    fn printf(string fmt, ...) -> int32;
+    fn fflush(int32 stream) -> int32;
+}
+
+extern "geo" {
+    fn twice(int32 x) -> int32;
+    fn add(Point a, Point b) -> Point;
+    fn twice_wrap(Wrap w) -> Wrap;
+    fn apply(fn(int x) -> int cb, int x) -> int;
+    fn each(fn(int x, userdata ud) -> int cb, userdata ud, int n) -> int;
+    fn with_text(fn(string s, float f) -> int cb, float f) -> int;
+    fn halve(fn(float32 x) -> float32 cb, float32 x) -> float32;
+}
+
+fn triple(int x) -> int {
+    return x * 3;
+}
+
+fn square(int x) -> int {
+    return x * x;
+}
+
+fn text_len(string s, float f) -> int {
+    return s.len() + (f as int);
+}
+
+fn plus_one(float32 x) -> float32 {
+    return x + 1.0;
+}
+
+fn main() {
+    let _ = println(format("abs = %i", abs(-5)));
+    let _ = println(format("strlen = %i", strlen("hello")));
+    let _ = printf("printf %lld %s %.2f\n", 7, "seven", 7.25);
+    let _ = fflush(0);
+    let _ = println(format("twice = %i", twice(21)));
+    let a: Point = { x: 1, y: 2 };
+    let b: Point = { x: 10, y: 20 };
+    let p = add(a, b);
+    let _ = println(format("add = %i %i", p.x, p.y));
+    let w: Wrap = { v: 1.5 };
+    let _ = println(format("wrap = %f", twice_wrap(w).v));
+    let _ = println(format("apply = %i %i", apply(triple, 4), apply(square, 4)));
+    let k = 10;
+    let _ = println(format("each = %i", each(fn (int x) use (k) => x + k, 5)));
+    let _ = println(format("with_text = %i", with_text(text_len, 2.5)));
+    let _ = println(format("halve = %f", halve(plus_one, 3.0)));
+}

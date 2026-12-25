@@ -1,0 +1,33 @@
+// @expected E0134
+// A bounded generic instance's trait call on a value of type `T` runs the
+// impl of the type `T` is at the call: one that writes a static is not
+// pure, so a `const` that reaches it through `Box<int>` is refused (#3644).
+static let SEEN: int = 0;
+
+class Box<T> {
+    pub v: T,
+    pub n: int,
+}
+
+trait Weigh<S> {
+    fn weight(S x) -> int {}
+}
+
+impl Weigh for int {
+    pub fn weight(int x) -> int {
+        SEEN = SEEN + 1;
+        return x % 7;
+    }
+}
+
+impl Weigh for Box<T: Weigh> {
+    pub fn weight(Box<T> b) -> int {
+        return b.v.weight() + b.n;
+    }
+}
+
+const CK: int = new Box(9, 1).weight();
+
+fn main() {
+    let x = CK;
+}

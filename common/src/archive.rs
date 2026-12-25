@@ -16,7 +16,7 @@ use crate::debug::{DebugLine, ProgramDebug, SpanLoc};
 pub const ARCHIVE_MAJOR: u16 = 9;
 
 /// Archive minor. Bump on an additive change to the format.
-pub const ARCHIVE_MINOR: u16 = 2;
+pub const ARCHIVE_MINOR: u16 = 3;
 
 /// Packed `ARCHIVE_MAJOR.ARCHIVE_MINOR` stamped into new archives.
 pub const ARCHIVE_VERSION: u32 = pack_archive_version(ARCHIVE_MAJOR, ARCHIVE_MINOR);
@@ -208,6 +208,11 @@ pub type PackedKinds = u32;
 /// in its header's 24-bit `aux` field and the top byte beside its type id,
 /// an instance's first 12 only.
 pub const PACKED_KIND_WORDS: usize = 16;
+
+/// The words past the first a generator's yield carries in the running
+/// thread's yield area (MIR `YieldWord` / `ResumeWord`): a yielded tuple
+/// of up to [`PACKED_KIND_WORDS`] items goes as its words.
+pub const YIELD_MORE_WORDS: usize = PACKED_KIND_WORDS - 1;
 
 /// Kind of word `i` in packed kinds (see [`PACKED_KIND_WORDS`]).
 #[inline]

@@ -1,0 +1,39 @@
+// CPU: a `Result<Option<int>, E>` returned by a direct call, the shape of
+// a reader's "a value, the end, or an error". The `Result`, its `Option`
+// and the error enum cross the call as three words (the payload, the
+// `Option`'s tag where the error's sits, the `Result`'s tag), so no
+// object is built per call.
+use io::sync::print;
+use string::format;
+
+enum ReadError {
+    Closed,
+    Bad(int),
+}
+
+#[inline(never)]
+fn read(int i) -> Result<Option<int>, ReadError> {
+    if i % 97 == 0 {
+        return Err(ReadError::Bad(i & 3));
+    }
+    if i % 13 == 0 {
+        return Ok(None);
+    }
+    return Ok(Some(i & 1023));
+}
+
+fn main() {
+    let s = 0;
+    let i = 0;
+    while i < 10000000 {
+        s += match read(i) {
+            Ok(Some(v)) => v,
+            Ok(None) => 1,
+            Err(ReadError::Bad(n)) => n,
+            Err(ReadError::Closed) => 2,
+        };
+        s = s & 0xffffff;
+        i += 1;
+    }
+    let _ = print(format("%i\n", s));
+}

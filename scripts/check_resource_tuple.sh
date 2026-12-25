@@ -2,6 +2,8 @@
 # Use release coil and wasm32-wasip1 coil-embed built with
 # machine/push-route-check. Counting has its own check_three_word_store.sh.
 set -euo pipefail
+# Keep `$words` call twins in wasm packages, as this check expects.
+export COIL_WASM_WIDE_TWINS=1
 root=${1:-.deps/coil-stdlib/src}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

@@ -404,6 +404,8 @@ jobs:
       - name: Build coil.wasm and coil-embed.wasm
         run: |
           cargo build --release --target wasm32-wasip1 -p coil -p coil-embed
+          # The runner as an object, for programs that link C (#3515).
+          python3 scripts/wasm/build_runner_object.py
           mkdir -p dist
           cp target/wasm32-wasip1/release/coil.wasm dist/coil-wasm32-wasip1.wasm
           cp target/wasm32-wasip1/release/coil-embed.wasm dist/coil-embed-wasm32-wasip1.wasm
@@ -412,6 +414,24 @@ jobs:
           python3 scripts/build_target_kit.py --triple wasm32-wasip1 \
             --coil target/wasm32-wasip1/release/coil.wasm \
             --embed target/wasm32-wasip1/release/coil-embed.wasm --out dist
+
+      # The wasm32-unknown-emscripten kit (the browser; docs/internals/wasm.md,
+      # "Emscripten"): the runner emcc links and its script, stamped as above.
+      - name: Build the Emscripten runner
+        env:
+          EMSDK_VERSION: 7.0.5
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk ~/emsdk
+          ~/emsdk/emsdk install "$EMSDK_VERSION"
+          ~/emsdk/emsdk activate "$EMSDK_VERSION"
+          source ~/emsdk/emsdk_env.sh
+          rustup target add wasm32-unknown-emscripten
+          cargo build --release --target wasm32-unknown-emscripten -p coil-embed
+          # The runner as an object and its emcc flags, for programs that link C.
+          python3 scripts/wasm/build_runner_object.py --triple wasm32-unknown-emscripten
+          python3 scripts/build_target_kit.py --triple wasm32-unknown-emscripten \
+            --coil target/wasm32-wasip1/release/coil.wasm \
+            --embed target/wasm32-unknown-emscripten/release/coil_embed.wasm --out dist
           ls -la dist/
 
       - name: Upload binaries-wasm32-wasip1

@@ -184,6 +184,9 @@ impl MirInst {
             Self::HeapFieldStore { .. } | Self::StoreStatic { .. } | Self::HomeStore { .. } | Self::ClearWord { .. } | Self::KeepAlive { .. } | Self::Print { .. } | Self::Panic { .. } => {
                 OpProps { barrier: true, vector_barrier: true, ..P }
             }
+            // The yield area: each stays where it stands, beside its
+            // `Yield` or `ResumeCoro`.
+            Self::YieldWord { .. } | Self::ResumeWord { .. } => OpProps { barrier: true, vector_barrier: true, ..P },
             Self::FreeEarly { .. } => OpProps { barrier: true, allocates: true, vector_barrier: true, ..P },
             Self::VecLoop { kind, .. } => OpProps {
                 barrier: true,

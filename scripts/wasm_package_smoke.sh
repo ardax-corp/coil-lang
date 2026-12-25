@@ -5,8 +5,14 @@
 #
 #   scripts/wasm_package_smoke.sh COIL RUNNER_WASM STDLIB_ROOT
 #
+# The C calls need the runner's object beside RUNNER_WASM
+# (scripts/wasm/build_runner_object.py) and clang with the wasm32 target.
+#
 # CI's `wasm` job runs it (docs/internals/wasm.md, "Packaged programs").
 set -euo pipefail
+# The mixed-package cases below lean on `$words` call twins, which a wasm
+# package leaves out by default, to put bodies on the interpreter.
+export COIL_WASM_WIDE_TWINS=1
 
 coil=$(realpath "$1")
 runner=$(realpath "$2")
@@ -637,6 +643,63 @@ for codegen in 0 1; do
     echo "ok   frames (codegen $codegen)"
   fi
 done
+
+# Functions that pass small tuples as words in native code (`$words` call
+# twins): a wasm package compiles every body, none left to the interpreter.
+out="wide_calls"
+if ! COIL_WASM_WIDE_TWINS=0 COIL_WASM_REFUSALS=1 "$coil" package --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+    -o "$out.wasm" "$root/scripts/wasm_wide_calls.coil" 2> "$out.package.log"; then
+  echo "FAIL wide calls: packaging failed"; cat "$out.package.log"; failed=1
+elif ! grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"; then
+  echo "FAIL wide calls: bodies left to the interpreter:"; cat "$out.package.log"; failed=1
+elif [[ $(node_run "$out.wasm") != 270 ]]; then
+  echo "FAIL wide calls: wrong output"; failed=1
+else
+  echo "ok   wide calls compile"
+fi
+
+# Bodies that own their parameters in native code (`$own` call twins):
+# each one a call enters has an entry id, so none is left to the
+# interpreter, a task's two-word `join` included.
+out="own_twins"
+if ! COIL_WASM_REFUSALS=1 "$coil" package --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+    -o "$out.wasm" "$root/scripts/wasm_own_twins.coil" 2> "$out.package.log"; then
+  echo "FAIL own twins: packaging failed"; cat "$out.package.log"; failed=1
+elif ! grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"; then
+  echo "FAIL own twins: bodies left to the interpreter:"; cat "$out.package.log"; failed=1
+elif [[ $(node_run "$out.wasm") != "3 3 4 40" ]]; then
+  echo "FAIL own twins: wrong output"; failed=1
+else
+  echo "ok   own twins compile"
+fi
+
+# C linked into the module (#3515): the C library and a static library,
+# with the runner's object beside the runner
+# (scripts/wasm/build_runner_object.py) and an lld at least as new as the
+# Rust toolchain's (its own, unless COIL_LLD names one).
+if [[ -z ${COIL_LLD:-} ]]; then
+  host=$(rustc -vV | sed -n 's/^host: //p')
+  export COIL_LLD="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
+fi
+want_c=$'abs = 5\nstrlen = 5\nprintf 7 seven 7.25\ntwice = 42\nadd = 11 22\nwrap = 3.0\napply = 27 41\neach = 60\nwith_text = 8\nhalve = 2.0'
+if ! clang --target=wasm32-wasip1 -O2 -c "$root/scripts/wasm/c_lib.c" -o c_lib.o 2>c_lib.log; then
+  echo "FAIL c calls: clang cannot build for wasm32-wasip1"; cat c_lib.log; failed=1
+else
+  ar rcs libgeo.a c_lib.o
+  for codegen in 0 1; do
+    out="c_calls.$codegen"
+    if ! COIL_WASM_CODEGEN=$codegen "$coil" package --allow-libc --allow-dload geo --root "$stdlib" --target wasm32-wasip1 \
+      --runner "$runner" --link-static geo=libgeo.a -o "$out.wasm" "$root/scripts/wasm/c_calls.coil" 2>"$out.package.log"; then
+      echo "FAIL c calls (codegen $codegen): packaging failed"; cat "$out.package.log"; failed=1; continue
+    fi
+    got=$(node_run "$out.wasm" 2>&1) || true
+    if [[ $got != "$want_c" ]]; then
+      echo "FAIL c calls (codegen $codegen):"; echo "$got"; failed=1
+    else
+      echo "ok   c calls (codegen $codegen)"
+    fi
+  done
+fi
 
 # A runner that is not the wasm32-wasip1 coil-embed is refused.
 printf 'fn main() {\n}\n' > empty.coil

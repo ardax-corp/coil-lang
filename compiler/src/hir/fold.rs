@@ -9,6 +9,8 @@
 //! `1 < x` becomes `x > 1`), `!!b` becomes `b`, and `if` on a literal keeps
 //! only the branch it takes. Folds run bottom-up, so they cascade.
 
+use std::collections::HashSet;
+
 use common::int_arith;
 
 use super::{BinOp, HirBody, HirExpr, HirId, HirKind, HirPat, HirPatFields, Lit, MakeKind, UnOp};
@@ -19,13 +21,23 @@ use crate::typechecking::ty::{self, Ty};
 const ROUNDS: usize = 4;
 
 /// `body` with every fold applied, or `None` when nothing folds.
+#[cfg(test)]
 pub fn fold(body: &HirBody) -> Option<HirBody> {
+    fold_keeping(body, &HashSet::new())
+}
+
+/// [`fold`], keeping each of `packs` (the values packed as a trait object,
+/// which code emission finds by their node and span) in its place: a fold
+/// that would put an operand there whole (`x ** 1`, a `match` on a
+/// constructor) leaves it, as the operand's node and span name no pack
+/// (#3626). A fold that rewrites it in place keeps its span.
+pub fn fold_keeping(body: &HirBody, packs: &HashSet<u32>) -> Option<HirBody> {
     let root = body.root?;
     let mut out = body.clone();
     let mut hits = 0;
     for _ in 0..ROUNDS {
         let before = hits;
-        post(&mut out, root, &mut hits, false);
+        post(&mut out, root, &mut hits, false, packs);
         drop_unread(&mut out, root, &mut hits);
         // A match that folded can bind a constructor the next round's
         // `post` folds a match on.
@@ -256,21 +268,22 @@ fn drop_unread(body: &mut HirBody, root: HirId, hits: &mut usize) {
 
 /// Fold under `id`, then `id` itself; `based`: it is the base a field or
 /// index read takes its value from.
-fn post(body: &mut HirBody, id: HirId, hits: &mut usize, based: bool) {
+fn post(body: &mut HirBody, id: HirId, hits: &mut usize, based: bool, packs: &HashSet<u32>) {
     // Walks recurse through here once per level of the tree.
-    common::deep_stack(|| post_level(body, id, hits, based))
+    common::deep_stack(|| post_level(body, id, hits, based, packs))
 }
 
-fn post_level(body: &mut HirBody, id: HirId, hits: &mut usize, based: bool) {
+fn post_level(body: &mut HirBody, id: HirId, hits: &mut usize, based: bool, packs: &HashSet<u32>) {
     let base = match body.expr(id).kind {
         HirKind::Field { base, .. } | HirKind::Index { base, .. } => Some(base),
         _ => None,
     };
     for k in body.children(id).collect::<Vec<_>>() {
-        post(body, k, hits, base == Some(k));
+        post(body, k, hits, base == Some(k), packs);
     }
     merge_steps(body, id, hits);
-    if let Some(child) = stand_in(body, id).or_else(|| known_variant(body, id, based)) {
+    let whole = if packs.contains(&id.0) { None } else { stand_in(body, id).or_else(|| known_variant(body, id, based)) };
+    if let Some(child) = whole {
         // The operand takes the folded node's place whole: its node and
         // span, which a call's overload and facts are keyed by (#3141), and
         // its type (a branch that always leaves, `Never`). The operand
@@ -442,6 +455,10 @@ fn known_variant(body: &mut HirBody, id: HirId, based: bool) -> Option<HirId> {
         }
         stack.extend(body.children(k));
     }
+    // A read two parents share is reached once per path: rewrite it once
+    // (#3622).
+    reads.sort_unstable_by_key(|k| k.0);
+    reads.dedup();
     for k in reads {
         let HirKind::Local(l) = body.expr(k).kind else { unreachable!() };
         let e = &mut body.exprs[k.0 as usize];

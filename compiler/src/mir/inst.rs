@@ -665,6 +665,24 @@ pub enum MirInst {
         from: bool,
         receive: bool,
     },
+    /// Word `idx` (`1..=MAX_YIELD_MORE`) of a yield of more than one word
+    /// (a local generator's tuple, `generator_protocol`): put in the
+    /// running thread's yield area right before the [`Self::Yield`] that
+    /// gives word 0, with nothing between them. Dest is a `bool` unit
+    /// token. A side effect.
+    YieldWord {
+        dest: ValueId,
+        idx: u8,
+        value: ValueId,
+    },
+    /// Word `idx` of what the [`Self::ResumeCoro`] right before it took,
+    /// read from the yield area, which it leaves `0` (so a resume that
+    /// finds the generator done reads `0`). Dest is the word's type. A side
+    /// effect: never CSE'd, hoisted or dropped.
+    ResumeWord {
+        dest: ValueId,
+        idx: u8,
+    },
     /// `DoneCoro` (C2b). Dest is [`MirTy::Bool`].
     DoneCoro {
         dest: ValueId,
@@ -1178,6 +1196,10 @@ pub const MAX_RET_MORE: usize = common::PACKED_KIND_WORDS - 2;
 /// ([`common::PACKED_KIND_WORDS`]).
 pub const MAX_CALL_RET_MORE: usize = common::PACKED_KIND_WORDS - 2;
 
+/// The highest [`MirInst::YieldWord`] / [`MirInst::ResumeWord`] index: a
+/// yield carries word 0 and these.
+pub const MAX_YIELD_MORE: usize = common::YIELD_MORE_WORDS;
+
 /// The signature of an [`MirInst::ExternCall`]: the C symbol, the
 /// declared parameters' and the result's FFI type tags (each
 /// `encode_tag_operand(tag, aux)`) and, for a variadic function, the tags
@@ -1386,6 +1408,8 @@ impl MirInst {
             | Self::ResumeCoro { dest, .. }
             | Self::Yield { dest, .. }
             | Self::DoneCoro { dest, .. }
+            | Self::YieldWord { dest, .. }
+            | Self::ResumeWord { dest, .. }
             | Self::LoadStatic { dest, .. }
             | Self::StoreStatic { dest, .. }
             | Self::HomeLoad { dest, .. }
@@ -1444,6 +1468,8 @@ impl MirInst {
             | Self::ResumeCoro { dest, .. }
             | Self::Yield { dest, .. }
             | Self::DoneCoro { dest, .. }
+            | Self::YieldWord { dest, .. }
+            | Self::ResumeWord { dest, .. }
             | Self::LoadStatic { dest, .. }
             | Self::StoreStatic { dest, .. }
             | Self::HomeLoad { dest, .. }
@@ -1570,6 +1596,8 @@ impl MirInst {
             }
             Self::Yield { value, .. } => smallvec![*value],
             Self::DoneCoro { handle, .. } => smallvec![*handle],
+            Self::YieldWord { value, .. } => smallvec![*value],
+            Self::ResumeWord { .. } => smallvec![],
             Self::LoadStatic { .. } | Self::HomeLoad { .. } => SmallVec::new(),
             Self::StoreStatic { value, .. } | Self::HomeStore { value, .. } | Self::ClearWord { value, .. } | Self::KeepAlive { value, .. } => smallvec![*value],
             Self::ArrayPush { array, value, owned, .. } => [*array, *value].into_iter().chain(owned.filter(|o| o != value)).collect(),
@@ -1660,6 +1688,8 @@ impl MirInst {
             }
             Self::Yield { value, .. } => *value = map(*value),
             Self::DoneCoro { handle, .. } => *handle = map(*handle),
+            Self::YieldWord { value, .. } => *value = map(*value),
+            Self::ResumeWord { .. } => {}
             Self::LoadStatic { .. } | Self::HomeLoad { .. } => {}
             Self::StoreStatic { value, .. } | Self::HomeStore { value, .. } | Self::ClearWord { value, .. } | Self::KeepAlive { value, .. } => *value = map(*value),
             Self::ArrayPush { array, value, owned, .. } => {

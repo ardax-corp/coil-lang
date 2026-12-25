@@ -158,6 +158,26 @@ is assigned again, so `i < 0 || i >= n` is one compare.
 There is no clause the compiler trusts without checking: a wrong one would
 turn a range check into an out-of-bounds access.
 
+### Covered checks
+
+A checked clause is a branch in MIR, so what it holds decides the body's
+own tests of the same values: past `requires n >= 1`, `if n < 1 { … }`
+never holds and `n > 0` always does. MIR `cond_fold` ([mir.md](mir.md),
+"Compares") folds those, and so does a caller's test of what a callee
+ensures (`let p = pos(x); if p <= 0`), inlined or not. It folds only what
+a check actually in the code proves: at `--contracts=off` nothing is.
+
+The checker warns about such a test (E0157, "this check never holds" or
+"always holds", `typechecking/covered_checks.rs`) at every level, since
+the clause says the case cannot happen whether or not it is checked. The
+warning is narrow so that it never names a test that can go either way:
+`int` parameters and locals bound to a direct call of a function of the
+same module that returns `int` and is declared once; clauses and tests
+that compare one name with an integer literal (a clause's `&&` splits);
+only `if` conditions among the body's own statements, up to the first
+statement that may assign or rebind the name (a `match`, an `if let`, a
+nested function or a closure parameter counts as rebinding).
+
 ## Trait methods
 
 A trait method's `requires` and `ensures` hold for every impl of it.
@@ -189,10 +209,12 @@ clause, as it does for `#[`.
 `--contracts=all|requires|off` on `coil`, `coil test` and `coil dissect`
 sets `Pipeline::set_contracts`. `all` adds `ensures`, `old`, invariants and
 `decreases` to `requires`; a readonly class's invariants are checked at
-every level but `off` (see "Facts" above). With no flag, `-O0`, `-O1` and `-Og` check
-everything. `-O2` and above (the default) check only `requires`: cheap entry
-checks that protect a library from its callers. `coil test` checks
-everything unless told otherwise. The level reaches HIR build through
+every level but `off` (see "Facts" above). With no flag the build profile
+decides: `dev` (the default of `coil FILE`, `compile` and `test`) checks
+everything; `release` and `size` (`coil package`'s default) check only
+`requires`: cheap entry checks that protect a library from its callers.
+Under a raw `-O` level, `-O0` and `-O1` check everything and `-O2` and
+above only `requires`. The level reaches HIR build through
 `hir::set_contract_level`, set at the start of every compile.
 
 ## Generated tests

@@ -31,6 +31,26 @@ pub struct StubSig {
     pub ret: Option<CType>,
 }
 
+impl StubSig {
+    /// The text a wasm module's table of call stubs names this signature by
+    /// (`coil_wasm::add_c_calls`): the same in `coil` and in the runner.
+    pub fn key(&self) -> String {
+        format!("{self:?}")
+    }
+
+    /// The signature of a call of `args` (`variadic`: the types after
+    /// `...`, promoted) returning `ret`, with the program's struct
+    /// `layouts`.
+    pub fn of(args: &[FfiType], variadic: Option<&[FfiType]>, ret: FfiType, layouts: &[CStructLayout]) -> Result<Self, FfiError> {
+        let c = |t: &FfiType| c_type(*t, layouts);
+        Ok(StubSig {
+            params: args.iter().map(c).collect::<Result<_, _>>()?,
+            variadic: variadic.map(|v| v.iter().map(c).collect::<Result<_, _>>()).transpose()?,
+            ret: if ret == FfiType::Void { None } else { Some(c_type(ret, layouts)?) },
+        })
+    }
+}
+
 /// Makes (or finds) the stub for a signature.
 pub type StubMaker = fn(&StubSig) -> Result<CallStub, String>;
 
@@ -282,4 +302,122 @@ mod test_stubs {
         std::mem::forget(closure);
         Ok(code)
     }
+}
+
+/// A wasm module's call stubs, by [`StubSig::key`]: functions packaging
+/// appended (`coil_wasm::add_c_calls`), whose table indices are their
+/// addresses.
+#[cfg(target_family = "wasm")]
+static WASM_STUBS: OnceLock<std::collections::HashMap<String, usize>> = OnceLock::new();
+
+/// The stub packaging made for `sig`.
+#[cfg(target_family = "wasm")]
+fn wasm_stub(sig: &StubSig) -> Result<CallStub, String> {
+    let at = WASM_STUBS.get().and_then(|s| s.get(&sig.key()).copied());
+    let at = at.ok_or_else(|| format!("no call stub for the C signature {sig:?}: packaging makes one for each call the program declares"))?;
+    // SAFETY: on wasm a function pointer is its table index, and packaging
+    // put a function of `CallStub`'s type there.
+    Ok(unsafe { std::mem::transmute::<usize, CallStub>(at) })
+}
+
+/// A wasm module's callback thunks: functions packaging appended, a few of
+/// each callback signature the program passes, each calling
+/// [`coil_wasm_thunk`] with its slot.
+#[cfg(target_family = "wasm")]
+struct WasmThunks {
+    /// Each slot's thunk: its callback signature and table index.
+    slots: Vec<(u32, usize)>,
+    /// Each slot's [`ThunkState`], once [`wasm_thunk`] gave it out.
+    states: Vec<std::sync::atomic::AtomicU64>,
+}
+
+#[cfg(target_family = "wasm")]
+static WASM_THUNKS: OnceLock<WasmThunks> = OnceLock::new();
+
+/// A free thunk of signature `aux`, now calling `state`. Each state comes
+/// here once ([`callback_thunk`] keeps it), so a slot is taken for good.
+#[cfg(target_family = "wasm")]
+fn wasm_thunk(state: u64, aux: u32) -> Result<*const c_void, String> {
+    use std::sync::atomic::Ordering;
+    let t = WASM_THUNKS.get().ok_or("no callback thunks in this module")?;
+    let mut made = 0;
+    for (slot, &(a, at)) in t.slots.iter().enumerate() {
+        if a != aux {
+            continue;
+        }
+        made += 1;
+        if t.states[slot].compare_exchange(0, state, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            return Ok(at as *const c_void);
+        }
+    }
+    let sig = common::decode_callback_sig(aux);
+    Err(if made == 0 {
+        format!("no callback thunk of signature {sig:?}: packaging makes them for each callback type the program's extern calls take")
+    } else {
+        format!("more than {made} different functions passed to C as callbacks of signature {sig:?}, which is all a wasm module has")
+    })
+}
+
+/// What the callback thunk in `slot` calls: its state's body, on its `n`
+/// argument words at `words` ([`coil_ffi_thunk_entry`]).
+///
+/// # Safety
+/// `words` points at `n` words.
+#[cfg(target_family = "wasm")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_wasm_thunk(slot: u32, words: *const u64, n: u32) -> u64 {
+    use std::sync::atomic::Ordering;
+    let Some(t) = WASM_THUNKS.get() else { return 0 };
+    let (Some(&(aux, _)), Some(state)) = (t.slots.get(slot as usize), t.states.get(slot as usize)) else { return 0 };
+    let state = state.load(Ordering::Acquire);
+    if state == 0 {
+        return 0;
+    }
+    // SAFETY: the state is a live `ThunkState`; the words as the caller promises.
+    unsafe { coil_ffi_thunk_entry(state, u64::from(aux), words, u64::from(n)) }
+}
+
+/// Install what packaging linked into this wasm module (#3515): its call
+/// stubs, the C functions in its table and its callback thunks, from the
+/// table `coil_wasm::add_c_calls` wrote. `Err` when `blob` is not one.
+#[cfg(target_family = "wasm")]
+pub fn install_wasm_link(blob: &[u8]) -> Result<(), String> {
+    use std::collections::HashMap;
+    struct R<'a>(&'a [u8]);
+    impl R<'_> {
+        fn u32(&mut self) -> Result<u32, String> {
+            let (h, t) = self.0.split_first_chunk::<4>().ok_or("truncated link table")?;
+            self.0 = t;
+            Ok(u32::from_le_bytes(*h))
+        }
+        fn str(&mut self) -> Result<String, String> {
+            let n = self.u32()? as usize;
+            let s = self.0.get(..n).ok_or("truncated link table")?;
+            self.0 = &self.0[n..];
+            Ok(String::from_utf8_lossy(s).into_owned())
+        }
+    }
+    let mut r = R(blob.strip_prefix(b"CFF2").ok_or("not a link table")?);
+    let mut stubs = HashMap::new();
+    for _ in 0..r.u32()? {
+        let at = r.u32()? as usize;
+        stubs.insert(r.str()?, at);
+    }
+    let mut libs: HashMap<String, super::StaticLibrary> = HashMap::new();
+    for _ in 0..r.u32()? {
+        let at = r.u32()? as usize;
+        let stem = r.str()?;
+        libs.entry(stem).or_default().insert(r.str()?, at);
+    }
+    let mut slots = Vec::new();
+    for _ in 0..r.u32()? {
+        let at = r.u32()? as usize;
+        slots.push((r.u32()?, at));
+    }
+    let states = slots.iter().map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+    let _ = WASM_STUBS.set(stubs);
+    let _ = WASM_THUNKS.set(WasmThunks { slots, states });
+    super::static_libs::install_libraries(libs);
+    install_call_stubs(wasm_stub, wasm_thunk);
+    Ok(())
 }

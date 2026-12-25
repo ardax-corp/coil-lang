@@ -67,7 +67,7 @@ pub struct OptimizeOptions {
 
 mod opt_level;
 mod stats;
-pub use opt_level::{EarlyFree, HintFactors, OptLevel};
+pub use opt_level::{BuildProfile, EarlyFree, HintFactors, OptLevel};
 pub(crate) use stats::{note_comptime_consts, note_comptime_macros, note_hir_mir, note_hir_refused,
     note_hir_inline_refused, note_hir_inlined, note_hir_lowered,
 };

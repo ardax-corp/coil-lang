@@ -1,0 +1,56 @@
+// A `Vec` a function makes and changes is its own while it is returned
+// inside a variant, as while it is returned plainly: the push is no
+// `mutate`, so a `comptime` caller folds (#3611).
+use tests::assert;
+
+fn take() -> Result<Vec<int>, string> {
+    let w: Vec<int> = Vec::new();
+    w.push(1);
+    return Result::Ok(w);
+}
+
+fn maybe() -> Option<Option<Vec<int>>> {
+    let w: Vec<int> = [1, 2];
+    w.push(3);
+    return Option::Some(Option::Some(w));
+}
+
+fn refuse() -> Result<int, Vec<int>> {
+    let w: Vec<int> = Vec::new();
+    w.push(5);
+    w.push(6);
+    raise w;
+}
+
+fn len_of_take() -> int {
+    return match take() {
+        Result::Ok(v) => v.len(),
+        Result::Err(_) => -1,
+    };
+}
+
+fn len_of_maybe() -> int uses {} {
+    return match maybe() {
+        Option::Some(Option::Some(v)) => v.len(),
+        default => -1,
+    };
+}
+
+test("a comptime call folds a Vec returned in Ok") {
+    let k = comptime len_of_take();
+    assert!(k == 1);
+}
+
+test("a comptime call folds a Vec raised") {
+    let k = comptime match refuse() {
+        Result::Ok(n) => n,
+        Result::Err(w) => w.len(),
+    };
+    assert!(k == 2);
+}
+
+test("a uses {} caller takes a Vec returned in nested Some") {
+    let k = comptime len_of_maybe();
+    assert!(k == 3);
+    assert!(len_of_maybe() == 3);
+}

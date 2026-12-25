@@ -18,8 +18,9 @@ use crate::typechecking::subst::apply_ty_prune;
 /// Default backstop on the clones one module's plan (and, separately, a
 /// program's instance and foreign clones) make: `--clone-budget`. Real code
 /// stays far below it; what reaches it is fan-out through many generic
-/// functions at distinct types. Unbounded growth is cut earlier by the
-/// recursion guard in [`collect_transitive`].
+/// functions at distinct types, and reaching it stops the compile (E0804).
+/// Unbounded growth is cut earlier by the recursion guard in
+/// [`collect_transitive`].
 pub const MAX_TOTAL_SPECIALIZATIONS: usize = 4096;
 
 /// Interned type identity for monomorphize keys (not `Ty::to_string()`).
@@ -1090,16 +1091,20 @@ pub fn ground_ty(checker: &Checker, expr: &Output) -> Option<Ty> {
         _ => {}
     }
 
-    if let Some(ty) = checker.lookup_for_codegen_span(expr.0.start, expr.0.end)
-        && let Some(ty) = concrete_ty(&ty) {
-            return Some(ty);
-        }
+    let span_ty = checker.lookup_for_codegen_span(expr.0.start, expr.0.end);
+    if let Some(ty) = span_ty.as_ref().and_then(concrete_ty) {
+        return Some(ty);
+    }
 
     match expr.1.as_ref() {
         Expression::Integer(_) => Some(Ty::Con("int".into())),
         Expression::Float(_) => Some(Ty::Con("float".into())),
         Expression::String(_) => Some(Ty::Con("string".into())),
         Expression::Bool(_) => Some(Ty::Con("bool".into())),
+        // The type of a variable by its name alone is the last binding of
+        // that name anywhere: only when its use has no type of its own
+        // (another function's `a0` is not a generic body's `T a0`, #3627).
+        Expression::Identifier(_) if span_ty.is_some() => None,
         Expression::Identifier(name) => checker
             .codegen_var_type(name)
             .and_then(|ty| concrete_ty(&apply_ty_prune(checker.subst(), ty))),

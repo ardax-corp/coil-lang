@@ -501,7 +501,12 @@ of object:
   and the callee may read one: the path from its root pinned around the
   call. The other argument is then a copy made at the call, so
   `bump(c, c, out)` with `d` written reads the `c` from before the call
-  (`tests/codegen/licm_field_reads_past_element_stores.coil`).
+  (`tests/codegen/licm_field_reads_past_element_stores.coil`). The same
+  holds for the object read inside another argument that keeps it
+  (`h(x, new Box(x))`, `k(y, [y])`, `h(x, keep(x))`): that read is shared
+  under the pin, so the second name is a copy, made after the written
+  argument was made unique (#3617,
+  `tests/memory/arg_holder_made_by_later_arg.coil`).
 
 `Plan::check_borrows` adds a third (#2842 step 3):
 

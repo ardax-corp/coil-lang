@@ -60,11 +60,11 @@ pub struct Summary {
     /// Bit `i`: the body calls its parameter `i` (a function value), so a
     /// call also has the effects of the function passed there.
     pub latent: u64,
-    /// The trait methods the body calls on its parameters of a type
-    /// parameter's type (`w.write(..)` on `W w`), itself or through a
-    /// callee, as an interned set of `(parameter, method)` ([`Dispatch`]):
-    /// a call also has the effects of the impls of those methods for the
-    /// types passed there.
+    /// The trait methods the body calls on values of a type parameter's
+    /// type (`w.write(..)` on `W w`, `b.v.weight()` on `Box<T> b`), itself
+    /// or through a callee, as an interned set of [`DispatchCall`]s
+    /// ([`Dispatch`]): a call also has the effects of the impls of those
+    /// methods for the types passed there.
     pub dispatch: Dispatch,
     /// Bit `i`: the body may change what its parameter `i` reaches (a
     /// field, an element, a `Vec`), itself or through a callee. A
@@ -166,21 +166,38 @@ fn open_mode_summary(body: &HirBody, name: &str, args: &[HirId], s: Summary) -> 
 /// ([`Cx::dispatch_impl`]) before they are unknown.
 const DISPATCH_DEPTH: u32 = 4;
 
-/// An interned set of `(parameter, trait method)` calls a body makes on
-/// its parameters of a type parameter's type ([`Summary::dispatch`]).
-/// Interned so that [`Summary`] stays `Copy` and every lookup of a
-/// callee's summary carries the set along; the empty set is the default.
+/// An interned set of trait method calls a body makes on values of a type
+/// parameter's type ([`Summary::dispatch`]). Interned so that [`Summary`]
+/// stays `Copy` and every lookup of a callee's summary carries the set
+/// along; the empty set is the default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Dispatch(u32);
 
+/// One trait method call of a [`Dispatch`]: `.method()` on a value of a
+/// type parameter's type that parameter `param`'s type holds at `path`
+/// (indices into the type arguments of a generic type, the items of a
+/// tuple or the element of an array, [`ty_children`]). An empty path is
+/// the parameter itself (`w.write(..)` on `W w`), whose impl a call site's
+/// instances decide; another (`b.v.weight()` on `Box<T> b`, path `[0]`)
+/// is decided by `class`'s instance for the type the call site's argument
+/// holds there, through the instance's context (#3644).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DispatchCall {
+    pub param: u32,
+    pub path: Vec<u32>,
+    pub method: String,
+    /// The trait the call dispatched through, when the checker recorded it.
+    pub class: Option<String>,
+}
+
 /// The sets [`Dispatch`] ids name, the empty one first.
 struct DispatchSets {
-    sets: Vec<std::sync::Arc<[(u32, String)]>>,
-    ids: HashMap<std::sync::Arc<[(u32, String)]>, u32>,
+    sets: Vec<std::sync::Arc<[DispatchCall]>>,
+    ids: HashMap<std::sync::Arc<[DispatchCall]>, u32>,
 }
 
 static DISPATCH_SETS: std::sync::LazyLock<std::sync::Mutex<DispatchSets>> = std::sync::LazyLock::new(|| {
-    let empty: std::sync::Arc<[(u32, String)]> = std::sync::Arc::from(Vec::new());
+    let empty: std::sync::Arc<[DispatchCall]> = std::sync::Arc::from(Vec::new());
     std::sync::Mutex::new(DispatchSets {
         sets: vec![empty.clone()],
         ids: HashMap::from([(empty, 0)]),
@@ -192,16 +209,16 @@ impl Dispatch {
         self.0 == 0
     }
 
-    /// The `(parameter, method)` pairs, sorted.
-    pub fn calls(self) -> std::sync::Arc<[(u32, String)]> {
+    /// The calls, sorted.
+    pub fn calls(self) -> std::sync::Arc<[DispatchCall]> {
         let sets = DISPATCH_SETS.lock().unwrap_or_else(|e| e.into_inner());
         sets.sets[self.0 as usize].clone()
     }
 
-    fn intern(mut calls: Vec<(u32, String)>) -> Self {
+    fn intern(mut calls: Vec<DispatchCall>) -> Self {
         calls.sort_unstable();
         calls.dedup();
-        let calls: std::sync::Arc<[(u32, String)]> = calls.into();
+        let calls: std::sync::Arc<[DispatchCall]> = calls.into();
         let mut sets = DISPATCH_SETS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&id) = sets.ids.get(&calls) {
             return Self(id);
@@ -222,12 +239,12 @@ impl Dispatch {
         Self::intern(self.calls().iter().chain(other.calls().iter()).cloned().collect())
     }
 
-    fn with(self, param: u32, method: &str) -> Self {
+    fn with(self, call: DispatchCall) -> Self {
         let calls = self.calls();
-        if calls.iter().any(|(p, m)| *p == param && m == method) {
+        if calls.contains(&call) {
             return self;
         }
-        Self::intern(calls.iter().cloned().chain([(param, method.to_string())]).collect())
+        Self::intern(calls.iter().cloned().chain([call]).collect())
     }
 }
 
@@ -1353,9 +1370,9 @@ impl<'a> ModuleEffects<'a> {
                 parts.push(format!("calls parameter `{}`", body.local(*p).name));
             }
         }
-        for (i, m) in s.dispatch.calls().iter() {
-            if let Some(p) = body.params.get(*i as usize) {
-                parts.push(format!("calls `.{m}()` on parameter `{}`", body.local(*p).name));
+        for call in s.dispatch.calls().iter() {
+            if let Some(p) = body.params.get(call.param as usize) {
+                parts.push(format!("calls `.{}()` on parameter `{}`", call.method, body.local(*p).name));
             }
         }
         for (i, p) in body.params.iter().enumerate().take(64) {
@@ -1572,8 +1589,8 @@ impl<'a> ModuleEffects<'a> {
         if let Some(i) = (0..64).find(|i| s.latent & (1 << i) != 0) {
             return Some(format!("calls parameter `{}`", body.local(body.params[i]).name));
         }
-        let (i, m) = s.dispatch.calls().first().cloned()?;
-        Some(format!("calls `.{m}()` on parameter `{}`", body.local(*body.params.get(i as usize)?).name))
+        let call = s.dispatch.calls().first().cloned()?;
+        Some(format!("calls `.{}()` on parameter `{}`", call.method, body.local(*body.params.get(call.param as usize)?).name))
     }
 }
 
@@ -1630,6 +1647,14 @@ struct BodyFacts {
     /// Locals assigned after their binding: a parameter among them no
     /// longer holds what the caller passed.
     assigned: HashSet<LocalId>,
+    /// Those of `owned` whose fields and elements hold only objects of
+    /// their own too ([`deep_locals`]): a write through `x.f` / `x[i]` is
+    /// invisible to callers (#3645).
+    deep: HashSet<LocalId>,
+    /// `let w = x.f` / `x[i]` (a place rooted at local `x`) of a type that
+    /// may hold something mutable, never reassigned: `w` to `x`. Such a
+    /// `w` is owned while `x` is deep ([`deep_locals`]).
+    views: HashMap<LocalId, LocalId>,
 }
 
 impl BodyFacts {
@@ -1677,7 +1702,10 @@ impl BodyFacts {
         }
         fn_values.retain(|l, _| !assigned.contains(l));
         // Where a fresh local may appear: the base of `x.f` / `x[i]`, the
-        // receiver of a `Vec` method, and `return x`.
+        // receiver of a `Vec` method, and `return x`, also inside a new
+        // variant, tuple, array or record the return makes (`return
+        // Result::Ok(x)`, `raise x`): the caller gets that value only once
+        // the body is done with it (#3611).
         let mut allowed = HashSet::new();
         let mut escaped = assigned.clone();
         for e in &body.exprs {
@@ -1694,9 +1722,7 @@ impl BodyFacts {
                         allowed.insert(recv);
                     }
                 }
-                HirKind::Return(Some(v)) => {
-                    allowed.insert(*v);
-                }
+                HirKind::Return(Some(v)) => returned_parts(body, *v, &mut allowed),
                 HirKind::Lambda { body: inner } => {
                     escaped.extend(module.bodies[*inner].captures.iter().map(|(outer, _)| *outer));
                 }
@@ -1704,7 +1730,20 @@ impl BodyFacts {
                 _ => {}
             }
         }
-        let mut owned: HashSet<LocalId> = fresh.iter().copied().filter(|l| !escaped.contains(l)).collect();
+        // `let w = v1.v`: what `w` holds is `v1`'s own while `v1` is deep.
+        let mut views = HashMap::new();
+        for e in &body.exprs {
+            if let HirKind::Let { local, init: Some(init) } = &e.kind
+                && matches!(body.local(*local).kind, LocalKind::Let | LocalKind::Temp)
+                && matches!(body.expr(*init).kind, HirKind::Field { .. } | HirKind::Index { .. })
+                && !inert(body, *init)
+                && let Some(root) = place_root(body, *init)
+            {
+                views.insert(*local, root);
+            }
+        }
+        let mut owned: HashSet<LocalId> =
+            fresh.iter().chain(views.keys()).copied().filter(|l| !escaped.contains(l)).collect();
         for (i, e) in body.exprs.iter().enumerate() {
             if let HirKind::Local(l) = e.kind
                 && fresh.contains(&l)
@@ -1714,7 +1753,17 @@ impl BodyFacts {
             }
         }
         fresh.retain(|l| !escaped.contains(l));
-        owned_locals(body, &mut owned, &fresh_calls);
+        // A view is owned only while what it was read from is deep, and
+        // that is deep only while each of its views is (#3645).
+        let deep = loop {
+            owned_locals(body, &mut owned, &fresh_calls, &views);
+            let deep = deep_locals(body, &owned, &views);
+            let before = owned.len();
+            owned.retain(|l| views.get(l).is_none_or(|r| deep.contains(r)));
+            if owned.len() == before {
+                break deep;
+            }
+        };
         fresh_calls.retain(|l, _| fresh.contains(l) || owned.contains(l));
         let derived = derived_locals(body);
         Self {
@@ -1724,7 +1773,122 @@ impl BodyFacts {
             owned,
             fresh_calls,
             assigned,
+            deep,
+            views,
         }
+    }
+}
+
+/// The local a place `x.f.g` / `x[i]` reads or writes through.
+fn place_root(body: &HirBody, id: HirId) -> Option<LocalId> {
+    match &body.expr(id).kind {
+        HirKind::Local(l) => Some(*l),
+        HirKind::Field { base, .. } | HirKind::Index { base, .. } => place_root(body, *base),
+        _ => None,
+    }
+}
+
+/// Whether a value of `id`'s type holds nothing a write could change, or is
+/// a `readonly` view.
+fn holds_nothing_writable(body: &HirBody, id: HirId) -> bool {
+    let ty = body.expr(id).ty.as_ref();
+    !may_hold_mutable(ty) || matches!(ty, Some(Ty::Readonly(_)))
+}
+
+/// The owned locals whose fields and elements hold only objects this body
+/// made (#3645). An owned local was made of [`inert`] values and given
+/// only inert values since ([`owned_locals`]), so what its fields hold was
+/// made here too, as long as no object of its own reaches anything else:
+/// each place `x.f…` / `x[i]…` rooted at it that may hold something
+/// mutable appears only as
+/// - the place an assignment or an append writes;
+/// - the receiver of a `Vec` method given inert values;
+/// - an argument of a call whose other arguments are inert or owned and
+///   whose result holds nothing mutable or is `readonly`;
+/// - `return x.f` from a body that returns a `readonly` view;
+/// - the value of `let w = x.f`, a view ([`BodyFacts::views`]) that is
+///   owned and deep itself.
+fn deep_locals(body: &HirBody, owned: &HashSet<LocalId>, views: &HashMap<LocalId, LocalId>) -> HashSet<LocalId> {
+    let mut deep = owned.clone();
+    if deep.is_empty() {
+        return deep;
+    }
+    let readonly_ret = matches!(body.ret, Some(Ty::Readonly(_))) || !may_hold_mutable(body.ret.as_ref());
+    let mut parent: HashMap<HirId, HirId> = HashMap::new();
+    for i in 0..body.exprs.len() {
+        let id = HirId(i as u32);
+        for k in body.children(id) {
+            parent.insert(k, id);
+        }
+    }
+    for (i, e) in body.exprs.iter().enumerate() {
+        if !matches!(e.kind, HirKind::Field { .. } | HirKind::Index { .. }) {
+            continue;
+        }
+        let id = HirId(i as u32);
+        let Some(root) = place_root(body, id) else { continue };
+        if !deep.contains(&root) || holds_nothing_writable(body, id) {
+            continue;
+        }
+        let ok = parent.get(&id).is_none_or(|&p| match &body.expr(p).kind {
+            // An outer place: checked on its own.
+            HirKind::Field { base, .. } | HirKind::Index { base, .. } => *base == id,
+            HirKind::Assign { place, .. } => *place == id,
+            HirKind::Append { base, .. } => *base == id,
+            HirKind::Return(Some(_)) => readonly_ret,
+            HirKind::Let { local, .. } => views.contains_key(local) && owned.contains(local),
+            HirKind::Call { callee: Callee::Method { name }, args }
+                if args.first().is_some_and(|&r| is_vec(body.expr(r).ty.as_ref()))
+                    && (VEC_MUTATORS.contains(&name.as_str()) || matches!(name.as_str(), "len" | "capacity")) =>
+            {
+                args[0] == id && args[1..].iter().all(|a| inert(body, *a))
+            }
+            HirKind::Call {
+                callee: Callee::Named { .. } | Callee::Method { .. },
+                args,
+            } => {
+                holds_nothing_writable(body, p)
+                    && args.iter().all(|&a| {
+                        a == id || inert(body, a) || matches!(body.expr(a).kind, HirKind::Local(k) if owned.contains(&k))
+                    })
+            }
+            _ => false,
+        });
+        if !ok {
+            deep.remove(&root);
+        }
+    }
+    // A view and what it was read from are deep together.
+    loop {
+        let before = deep.len();
+        for (view, from) in views {
+            if deep.contains(from) != (owned.contains(view) && deep.contains(view)) {
+                deep.remove(from);
+                deep.remove(view);
+            }
+        }
+        if deep.len() == before {
+            return deep;
+        }
+    }
+}
+
+/// Add the returned value `id` to `allowed`, and the parts of a new
+/// variant, tuple, array or record it makes, as deep as such makes nest.
+/// A class's `new` is left out: its constructor may keep an argument.
+fn returned_parts(body: &HirBody, id: HirId, allowed: &mut HashSet<HirId>) {
+    allowed.insert(id);
+    match &body.expr(id).kind {
+        HirKind::Make {
+            kind: MakeKind::Variant { .. } | MakeKind::Tuple | MakeKind::Array | MakeKind::Record(_),
+            args,
+        } => {
+            for &a in args {
+                returned_parts(body, a, allowed);
+            }
+        }
+        HirKind::Named { value, .. } => returned_parts(body, *value, allowed),
+        _ => {}
     }
 }
 
@@ -1760,17 +1924,14 @@ fn inert(body: &HirBody, id: HirId) -> bool {
 /// - an argument of a call whose other arguments are inert or owned and
 ///   whose result holds nothing mutable or is `readonly`, so the callee
 ///   can neither hand back an alias nor store a shared value in it.
-fn owned_locals(body: &HirBody, owned: &mut HashSet<LocalId>, fresh_calls: &HashMap<LocalId, HirId>) {
+fn owned_locals(
+    body: &HirBody,
+    owned: &mut HashSet<LocalId>,
+    fresh_calls: &HashMap<LocalId, HirId>,
+    views: &HashMap<LocalId, LocalId>,
+) {
     if owned.is_empty() {
         return;
-    }
-    // The local a place `x.f.g` / `x[i]` writes into.
-    fn place_root(body: &HirBody, id: HirId) -> Option<LocalId> {
-        match &body.expr(id).kind {
-            HirKind::Local(l) => Some(*l),
-            HirKind::Field { base, .. } | HirKind::Index { base, .. } => place_root(body, *base),
-            _ => None,
-        }
     }
     let readonly_ret = matches!(body.ret, Some(Ty::Readonly(_))) || !may_hold_mutable(body.ret.as_ref());
     let mut parent: HashMap<HirId, HirId> = HashMap::new();
@@ -1783,7 +1944,10 @@ fn owned_locals(body: &HirBody, owned: &mut HashSet<LocalId>, fresh_calls: &Hash
     for e in &body.exprs {
         match &e.kind {
             HirKind::Let { local, init: Some(init) }
-                if owned.contains(local) && !inert(body, *init) && !fresh_calls.contains_key(local) =>
+                if owned.contains(local)
+                    && !inert(body, *init)
+                    && !fresh_calls.contains_key(local)
+                    && !views.contains_key(local) =>
             {
                 owned.remove(local);
             }
@@ -1847,6 +2011,74 @@ fn may_hold_mutable(ty: Option<&Ty>) -> bool {
         Some(t) if let Some(inner) = t.as_option() => may_hold_mutable(Some(inner)),
         Some(t) if let Some((ok, err)) = t.as_result() => may_hold_mutable(Some(ok)) || may_hold_mutable(Some(err)),
         _ => true,
+    }
+}
+
+/// The types a value of `ty` holds directly, by the index a
+/// [`DispatchCall`] path names them: a generic type's arguments, a tuple's
+/// items, an array's element. `readonly` is looked through.
+fn ty_children(ty: &Ty) -> &[Ty] {
+    match crate::typechecking::ty::strip_readonly(ty) {
+        Ty::App(_, args) => args,
+        Ty::Tuple(items) => items,
+        Ty::Array { element, .. } => std::slice::from_ref(&**element),
+        _ => &[],
+    }
+}
+
+/// Whether `ty` holds the type variable `v`, with `path` set to the
+/// [`ty_children`] indices that lead to it (the first such place).
+fn ty_path_to(ty: &Ty, v: crate::typechecking::ty::TyVarId, path: &mut Vec<u32>) -> bool {
+    if matches!(crate::typechecking::ty::strip_readonly(ty), Ty::Var(x) if *x == v) {
+        return true;
+    }
+    for (k, child) in ty_children(ty).iter().enumerate() {
+        path.push(k as u32);
+        if ty_path_to(child, v, path) {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
+/// The type `ty` holds at `path` ([`ty_path_to`]).
+fn ty_at_path<'t>(ty: &'t Ty, path: &[u32]) -> Option<&'t Ty> {
+    path.iter().try_fold(ty, |t, &k| ty_children(t).get(k as usize))
+}
+
+/// Whether no value of `ty` holds an object: a scalar, or a tuple,
+/// `Option`, `Result` or non-generic enum of such values, whose variants
+/// carry nothing else. `seen` holds the enums being checked, so a
+/// recursive one counts by its other payloads. Unknown types, classes,
+/// functions (a closure may hand back what it captured) and generic user
+/// enums count as holding one.
+fn holds_no_object(checker: &Checker, ty: Option<&Ty>, seen: &mut HashSet<String>) -> bool {
+    let Some(ty) = ty else { return false };
+    if let Some(inner) = ty.as_option() {
+        return holds_no_object(checker, Some(inner), seen);
+    }
+    if let Some((ok, err)) = ty.as_result() {
+        return holds_no_object(checker, Some(ok), seen) && holds_no_object(checker, Some(err), seen);
+    }
+    match ty {
+        Ty::Readonly(inner) => holds_no_object(checker, Some(inner), seen),
+        Ty::Tuple(items) => items.iter().all(|t| holds_no_object(checker, Some(t), seen)),
+        Ty::Constructor { owner, .. } => holds_no_object(checker, Some(owner), seen),
+        Ty::Sum { name, .. } | Ty::Con(name) => {
+            if crate::typechecking::ty::is_builtin_scalar(name) {
+                return true;
+            }
+            let Some(variants) = checker.enum_variants(name) else { return false };
+            if !seen.insert(name.clone()) {
+                return true;
+            }
+            variants
+                .iter()
+                .flat_map(|(_, _, payload)| payload)
+                .all(|t| crate::typechecking::ty::ftv_ty(t).is_empty() && holds_no_object(checker, Some(t), seen))
+        }
+        _ => false,
     }
 }
 
@@ -2014,11 +2246,13 @@ fn is_vec(ty: Option<&Ty>) -> bool {
     }
 }
 
-/// A class name for a method receiver's type.
+/// A class name for a method receiver's type: a class's or an enum's
+/// (`Sh::B(4)` has its variant's type), whose impls are keyed the same way
+/// (#3610).
 fn class_of(ty: Option<&Ty>) -> Option<&str> {
     match ty? {
-        Ty::Readonly(inner) => class_of(Some(inner)),
-        Ty::Con(n) => Some(n),
+        Ty::Readonly(inner) | Ty::Constructor { owner: inner, .. } => class_of(Some(inner)),
+        Ty::Con(n) | Ty::Sum { name: n, .. } => Some(n),
         Ty::App(head, _) => class_of(Some(head)),
         _ => None,
     }
@@ -2858,6 +3092,15 @@ impl Cx<'_> {
         let body = &self.module.bodies[w.index];
         match &body.expr(id).kind {
             HirKind::Local(l) => self.facts[w.index].owned.contains(l) && self.made_here(w, *l),
+            // A new object, array or `Vec` of inert values passed on as it
+            // is made (`f(Vec::new())`, `f([1])`, `f(new C(1))`), as a local
+            // bound to one is ([`BodyFacts::new`]): nothing else reaches it
+            // (#3640).
+            HirKind::Make {
+                kind: MakeKind::Array | MakeKind::Tuple | MakeKind::Class(_) | MakeKind::Record(_),
+                ..
+            } => inert(body, id),
+            HirKind::Call { callee: Callee::Named { name, .. }, .. } if is_vec_ctor(name) => inert(body, id),
             // A new object passed on as it is made (`s.lines().to_vec()`):
             // nothing else reaches it (#3110).
             HirKind::Call { args, .. } => args.iter().all(|a| inert(body, *a)) && self.fresh_call(w, id),
@@ -2868,7 +3111,16 @@ impl Cx<'_> {
     /// Whether local `l` holds an object this body made: bound to `new`
     /// or a literal, or to a call whose result is fresh (#3110).
     fn made_here(&self, w: &Walk<'_>, l: LocalId) -> bool {
-        self.facts[w.index].fresh_calls.get(&l).is_none_or(|&call| self.fresh_call(w, call))
+        let facts = &self.facts[w.index];
+        // A view's object was made where what it was read from was.
+        let mut l = l;
+        for _ in 0..=facts.views.len() {
+            match facts.views.get(&l) {
+                Some(&from) => l = from,
+                None => break,
+            }
+        }
+        facts.fresh_calls.get(&l).is_none_or(|&call| self.fresh_call(w, call))
     }
 
     /// Whether the call `call` returns an object only it made, or one that
@@ -3140,7 +3392,15 @@ impl Cx<'_> {
     fn is_private(&self, w: &Walk<'_>, base: HirId) -> bool {
         let body = &self.module.bodies[w.index];
         let facts = &self.facts[w.index];
-        matches!(body.expr(base).kind, HirKind::Local(l) if (facts.private.contains(&l) || facts.owned.contains(&l)) && self.made_here(w, l))
+        match body.expr(base).kind {
+            HirKind::Local(l) => (facts.private.contains(&l) || facts.owned.contains(&l)) && self.made_here(w, l),
+            // `v1.v.push(3)`, `v1.v[0] = 3`: into an object a deep local
+            // holds, made here as it was (#3645).
+            HirKind::Field { .. } | HirKind::Index { .. } => {
+                place_root(body, base).is_some_and(|l| facts.deep.contains(&l) && self.made_here(w, l))
+            }
+            _ => false,
+        }
     }
 
     fn call(&self, w: &mut Walk<'_>, at: HirId, callee: &Callee, args: &[HirId]) {
@@ -3148,12 +3408,24 @@ impl Cx<'_> {
         match callee {
             Callee::Named { name, def, overload } => {
                 let picked = self.overload(name, *overload);
-                let mut s = picked.map_or_else(|| self.named(w, name, *def), |i| w.summaries[i]);
-                let callee = picked.or_else(|| self.local_body(name, *def));
+                // `Trait::m(b.v)` on a value of a type parameter's type (in
+                // a bounded generic instance) runs the impl that type
+                // picks, never the trait's own declaration of `m` the name
+                // also finds (#3644).
+                let through_bound = picked.is_none() && args.first().is_some_and(|&a| self.trait_call_on_var(body, name, a));
+                let mut s = match picked {
+                    Some(i) => w.summaries[i],
+                    None if through_bound => Summary {
+                        mutates: name.rsplit_once("::").and_then(|(t, m)| self.trait_mutates(Some(t), m)).unwrap_or(u64::MAX),
+                        ..Summary::of(UNKNOWN)
+                    },
+                    None => self.named(w, name, *def),
+                };
+                let callee = picked.or_else(|| self.local_body(name, *def)).filter(|_| !through_bound);
                 if callee.is_none() {
                     s = open_mode_summary(body, name, args, s);
                 }
-                let host = callee.is_none() && self.known_named(w, name, *def).is_none();
+                let host = callee.is_none() && (through_bound || self.known_named(w, name, *def).is_none());
                 let trait_decl = host && self.is_trait_method(name);
                 let (owner, method) = name.rsplit_once("::").map_or((None, name.as_str()), |(o, m)| (Some(o), m));
                 // `Trait::m(p)` on a value of a type parameter's type costs
@@ -3173,14 +3445,21 @@ impl Cx<'_> {
                 if bound.is_none() {
                     (s, through) = self.bound_resolved(w, at, s);
                 }
-                // `Trait::m(p)` with an undeclared `m`, on a parameter of a
+                // `Trait::m(p)` with an undeclared `m`, on a value of a
                 // type parameter's type: as `p.m()`, the call site's impl.
                 let dispatch = args
                     .first()
                     .filter(|_| trait_decl && self.trait_method(owner, method).is_none())
                     .and_then(|&recv| self.dispatch_param(w, recv));
                 match dispatch {
-                    Some(i) => w.out.dispatch = w.out.dispatch.with(i, method),
+                    Some((param, path)) => {
+                        w.out.dispatch = w.out.dispatch.with(DispatchCall {
+                            param,
+                            path,
+                            method: method.to_string(),
+                            class: owner.map(str::to_string),
+                        })
+                    }
                     None => {
                         // `Trait::m(x)` on a concrete receiver costs what the
                         // impl the checker picked does, as `x.m()` (#3110).
@@ -3249,9 +3528,16 @@ impl Cx<'_> {
                     }
                     None => {
                         match self.dispatch_param(w, recv) {
-                            // On a parameter of a type parameter's type: the
+                            // On a value of a type parameter's type: the
                             // impl of the type a call site passes there.
-                            Some(i) => w.out.dispatch = w.out.dispatch.with(i, name),
+                            Some((param, path)) => {
+                                w.out.dispatch = w.out.dispatch.with(DispatchCall {
+                                    param,
+                                    path,
+                                    method: name.clone(),
+                                    class: self.bound_trait(w, at, recv).map(str::to_string),
+                                })
+                            }
                             // As the AST walk: an unresolved method is
                             // unknown code, but `len` / `capacity` cannot
                             // resize.
@@ -3378,8 +3664,8 @@ impl Cx<'_> {
         let (callee_cost, through) = self.owned_discharge(w, callee, args, positional);
         self.record(w, at, callee_cost, through, link, || format!("calls `{shown}`"));
         if !callee.dispatch.is_empty() {
-            for (i, m) in callee.dispatch.calls().iter() {
-                self.dispatch_call(w, at, shown, *i, m, args, positional);
+            for call in callee.dispatch.calls().iter() {
+                self.dispatch_call(w, at, shown, call, args, positional);
             }
         }
         if callee.latent == 0 {
@@ -3416,37 +3702,130 @@ impl Cx<'_> {
         }
     }
 
-    /// The parameter `recv` reads, when it is one of the walked body's
-    /// parameters of a type parameter's type: a trait method called on it
-    /// runs the impl of the type a call site passes there.
-    fn dispatch_param(&self, w: &Walk<'_>, recv: HirId) -> Option<u32> {
+    /// Where `recv`, a value of a type parameter's type, comes from among
+    /// the walked body's parameters ([`DispatchCall`]): the parameter it
+    /// reads (an empty path), or the first parameter whose type holds its
+    /// type, and where (`b.v` of `Box<T> b` is `[0]`). A trait method
+    /// called on it runs the impl of the type a call site passes there.
+    fn dispatch_param(&self, w: &Walk<'_>, recv: HirId) -> Option<(u32, Vec<u32>)> {
         let ty = self.module.bodies[w.index].expr(recv).ty.as_ref();
-        if !matches!(ty.map(crate::typechecking::ty::strip_readonly), Some(Ty::Var(_))) {
+        let Some(Ty::Var(v)) = ty.map(crate::typechecking::ty::strip_readonly) else {
             return None;
+        };
+        if let Some(i) = self.param_index(w.index, recv) {
+            return Some((i, Vec::new()));
         }
-        self.param_index(w.index, recv)
+        self.var_param(w.index, *v)
+    }
+
+    /// The first of `index`'s parameters (below 64) whose type holds the
+    /// type variable `v`, and the path to it there ([`ty_path_to`]).
+    fn var_param(&self, index: usize, v: crate::typechecking::ty::TyVarId) -> Option<(u32, Vec<u32>)> {
+        let body = &self.module.bodies[index];
+        body.params.iter().take(64).enumerate().find_map(|(i, p)| {
+            let mut path = Vec::new();
+            ty_path_to(body.local(*p).ty.as_ref()?, v, &mut path).then_some((i as u32, path))
+        })
     }
 
     /// Fold into `w` what the call `at` of `shown` costs through the trait
-    /// method `m` the callee calls on its parameter `i` ([`Summary::dispatch`]):
-    /// the impl for the type passed there, or this body's own dispatch when
-    /// that is its parameter of a type parameter's type again.
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_call(&self, w: &mut Walk<'_>, at: HirId, shown: &str, i: u32, m: &str, args: &[HirId], positional: bool) {
-        let Some(arg) = args.get(i as usize).copied().filter(|_| positional) else {
-            self.note(w, at, UNKNOWN.bits(), || format!("calls `{shown}`, whose `.{m}()` on what it is passed this analysis does not resolve"));
+    /// method the callee calls on a value of a type parameter's type in its
+    /// parameter `call.param` ([`Summary::dispatch`]): the impl for the type
+    /// passed there, or this body's own dispatch when that is a value of a
+    /// type parameter's type again.
+    fn dispatch_call(&self, w: &mut Walk<'_>, at: HirId, shown: &str, call: &DispatchCall, args: &[HirId], positional: bool) {
+        let m = call.method.as_str();
+        let unresolved =
+            |this: &Self, w: &mut Walk<'_>| this.note(w, at, UNKNOWN.bits(), || format!("calls `{shown}`, whose `.{m}()` on what it is passed this analysis does not resolve"));
+        let Some(arg) = args.get(call.param as usize).copied().filter(|_| positional) else {
+            unresolved(self, w);
             return;
         };
-        if let Some(j) = self.dispatch_param(w, arg) {
-            w.out.dispatch = w.out.dispatch.with(j, m);
+        if call.path.is_empty() {
+            if let Some((param, path)) = self.dispatch_param(w, arg) {
+                w.out.dispatch = w.out.dispatch.with(DispatchCall { param, path, ..call.clone() });
+                return;
+            }
+            match self.dispatch_impl(w, at, arg, m, 0) {
+                Some((s, called)) => self.record(w, at, s, 0, || Some(called), || format!("calls `{shown}`, which calls `.{m}()`")),
+                None => unresolved(self, w),
+            }
             return;
         }
-        match self.dispatch_impl(w, at, arg, m, 0) {
-            Some((s, called)) => self.record(w, at, s, 0, || Some(called), || format!("calls `{shown}`, which calls `.{m}()`")),
-            None => self.note(w, at, UNKNOWN.bits(), || {
-                format!("calls `{shown}`, whose `.{m}()` on what it is passed this analysis does not resolve")
-            }),
+        // A value the argument's type holds: the type there decides, or
+        // this body's own type parameter there passes the call on (#3644).
+        let body = &self.module.bodies[w.index];
+        let Some(held) = body.expr(arg).ty.as_ref().and_then(|t| ty_at_path(t, &call.path)) else {
+            unresolved(self, w);
+            return;
+        };
+        if let Ty::Var(v) = crate::typechecking::ty::strip_readonly(held) {
+            match self.var_param(w.index, *v) {
+                Some((param, path)) => w.out.dispatch = w.out.dispatch.with(DispatchCall { param, path, ..call.clone() }),
+                None => unresolved(self, w),
+            }
+            return;
         }
+        match call.class.as_deref().and_then(|class| self.held_impl(w, held, class, m, 0)) {
+            Some((s, called)) => self.record(w, at, s, 0, || Some(called), || format!("calls `{shown}`, which calls `.{m}()`")),
+            None => unresolved(self, w),
+        }
+    }
+
+    /// The summary of the body `fqn` names, an impl method of instance
+    /// `inst` or a trait's default method, and how a cause names it.
+    fn impl_body(&self, w: &Walk<'_>, inst: &crate::typechecking::generics::InstanceDef, fqn: &str, m: &str) -> Option<(Summary, Called)> {
+        let local = |i: usize| {
+            let name = &self.module.bodies[i].name;
+            let shown = local_name(self.module_path, name).unwrap_or(name).to_string();
+            (w.summaries[i], Called { name: shown, body: Some(i) })
+        };
+        if fqn.ends_with(&format!("__default__{m}")) {
+            // A default body is its trait's, in the trait's module.
+            return match self.module.default_fns.get(fqn) {
+                Some(&i) => Some(local(i)),
+                None => {
+                    let (name, s) = self.program.default_body(fqn)?;
+                    Some((s, Called { name: name.to_string(), body: None }))
+                }
+            };
+        }
+        if inst.defined_module == self.module_path {
+            return Some(local(*self.module.instance_fns.get(fqn)?));
+        }
+        let (name, s) = self.program.instance_body(&inst.defined_module, fqn)?;
+        Some((s, Called { name: name.to_string(), body: None }))
+    }
+
+    /// What `.m()` of trait `class` costs on a value of the concrete type
+    /// `ty`, and the impl body that says so: the method of `class`'s
+    /// instance for `ty`, its own trait method calls on its receiver (or
+    /// on what its receiver's type holds) resolved the same way, `depth`
+    /// levels so far. `None` (unknown) when `ty` has no instance with a
+    /// body for `m`, or the body's effects depend on what it is passed
+    /// other than its receiver, or on calls past [`DISPATCH_DEPTH`] levels.
+    fn held_impl(&self, w: &Walk<'_>, ty: &Ty, class: &str, m: &str, depth: u32) -> Option<(Summary, Called)> {
+        let ty = crate::typechecking::ty::nominal_enum(crate::typechecking::ty::strip_readonly(ty).clone());
+        if ty.has_var() || depth >= DISPATCH_DEPTH {
+            return None;
+        }
+        let generics = self.checker.generics();
+        let args = std::slice::from_ref(&ty);
+        let inst = generics.find_instance(class, args).or_else(|| generics.find_generic_instance(class, args))?;
+        let (mut s, called) = self.impl_body(w, inst, inst.method_fqns.get(m)?, m)?;
+        if s.latent != 0 {
+            return None;
+        }
+        for call in s.dispatch.calls().iter() {
+            if call.param != 0 {
+                return None;
+            }
+            let held = ty_at_path(&ty, &call.path)?;
+            let (r, _) = self.held_impl(w, held, call.class.as_deref()?, &call.method, depth + 1)?;
+            s = s.join(r);
+        }
+        s.dispatch = Dispatch::default();
+        Some((s, called))
     }
 
     /// What `.m()` costs on the value `arg` the call `at` passes, and the
@@ -3485,40 +3864,28 @@ impl Cx<'_> {
         let mut out: Option<(Summary, Called)> = None;
         for inst in of_owner {
             let Some(fqn) = inst.method_fqns.get(m) else { continue };
-            let local = |i: usize| {
-                let name = &self.module.bodies[i].name;
-                let shown = local_name(self.module_path, name).unwrap_or(name).to_string();
-                (w.summaries[i], Called { name: shown, body: Some(i) })
-            };
-            let (mut s, called) = if fqn.ends_with(&format!("__default__{m}")) {
-                // A default body is its trait's, in the trait's module.
-                match self.module.default_fns.get(fqn) {
-                    Some(&i) => local(i),
-                    None => {
-                        let (name, s) = self.program.default_body(fqn)?;
-                        (s, Called { name: name.to_string(), body: None })
-                    }
-                }
-            } else if inst.defined_module == self.module_path {
-                local(*self.module.instance_fns.get(fqn)?)
-            } else {
-                let (name, s) = self.program.instance_body(&inst.defined_module, fqn)?;
-                (s, Called { name: name.to_string(), body: None })
-            };
+            let (mut s, called) = self.impl_body(w, inst, fqn, m)?;
             if s.latent != 0 {
                 return None;
             }
             // A body generic in its receiver (a default) calls trait
-            // methods on it: those of the same instances, a few deep.
+            // methods on it: those of the same instances, a few deep. One
+            // on what its receiver's type holds (a bounded generic
+            // instance's) runs the impl for the type there (#3644).
             if !s.dispatch.is_empty() {
                 if depth >= DISPATCH_DEPTH {
                     return None;
                 }
-                for (p, m2) in s.dispatch.calls().iter() {
-                    if *p != 0 {
+                for call in s.dispatch.calls().iter() {
+                    if call.param != 0 {
                         return None;
                     }
-                    let (r, _) = self.dispatch_impl(w, at, arg, m2, depth + 1)?;
+                    let (r, _) = if call.path.is_empty() {
+                        self.dispatch_impl(w, at, arg, &call.method, depth + 1)?
+                    } else {
+                        let held = ty_at_path(body.expr(arg).ty.as_ref()?, &call.path)?;
+                        self.held_impl(w, held, call.class.as_deref()?, &call.method, depth + 1)?
+                    };
                     s = s.join(r);
                 }
                 s.dispatch = Dispatch::default();
@@ -3543,13 +3910,18 @@ impl Cx<'_> {
         if bits == 0 || callee.mutates == 0 || !positional {
             return (callee, 0);
         }
+        // A value made as it is passed is the callee's alone only while the
+        // call's other arguments give it nothing shared to reach, as for an
+        // owned local ([`owned_locals`]).
+        let body = &self.module.bodies[w.index];
+        let others_inert = || args.iter().all(|&a| self.inert_arg(w, a));
         let mut all_owned = true;
         for j in 0..64 {
             if callee.mutates & (1 << j) == 0 {
                 continue;
             }
             match args.get(j) {
-                Some(&a) if self.is_owned(w, a) => {}
+                Some(&a) if self.is_owned(w, a) && (matches!(body.expr(a).kind, HirKind::Local(_)) || others_inert()) => {}
                 Some(&a) if self.param_path(w, a) => all_owned = false,
                 _ => return (callee, 0),
             }
@@ -3564,6 +3936,31 @@ impl Cx<'_> {
             ..callee
         };
         (cost, 0)
+    }
+
+    /// Whether the argument `id` gives a callee nothing shared to reach:
+    /// [`inert`] or owned here, a value of a type that holds no object
+    /// ([`holds_no_object`]: `Sh::B(1)`, `(3, 9)`, `none()`), or a variant,
+    /// tuple or object made of such values (`Hold::H(new Cell(1))`), so a
+    /// value made as it is passed beside it stays the callee's alone
+    /// (#3640).
+    fn inert_arg(&self, w: &Walk<'_>, id: HirId) -> bool {
+        let body = &self.module.bodies[w.index];
+        if inert(body, id) || self.is_owned(w, id) {
+            return true;
+        }
+        let e = body.expr(id);
+        if holds_no_object(self.checker, e.ty.as_ref(), &mut HashSet::new()) {
+            return true;
+        }
+        match &e.kind {
+            HirKind::Named { value, .. } => self.inert_arg(w, *value),
+            HirKind::Make {
+                kind: MakeKind::Variant { .. } | MakeKind::Array | MakeKind::Tuple | MakeKind::Class(_) | MakeKind::Record(_),
+                args,
+            } => args.iter().all(|a| self.inert_arg(w, *a)),
+            _ => false,
+        }
     }
 
     /// The summary of the function value `id` evaluates to, when known.
@@ -3728,6 +4125,19 @@ impl Cx<'_> {
         self.trait_mutates(None, name).map(|m| (m, None))
     }
 
+    /// Whether the call `Trait::m(recv)` named `name` calls a method of
+    /// trait `Trait` on `recv`, a value of a type parameter's type.
+    fn trait_call_on_var(&self, body: &HirBody, name: &str, recv: HirId) -> bool {
+        let Some((owner, m)) = name.rsplit_once("::") else { return false };
+        matches!(body.expr(recv).ty.as_ref().map(crate::typechecking::ty::strip_readonly), Some(Ty::Var(_)))
+            && self
+                .checker
+                .generics()
+                .typeclasses
+                .iter()
+                .any(|(t, def)| short_name(t) == short_name(owner) && def.methods.iter().any(|d| d.name == m))
+    }
+
     /// Whether `name` (`m`, `Trait::m`) names a trait method.
     fn is_trait_method(&self, name: &str) -> bool {
         let (owner, m) = name.rsplit_once("::").map_or((None, name), |(o, m)| (Some(o), m));
@@ -3800,7 +4210,13 @@ impl Cx<'_> {
     /// neither how the impl spells the trait and the class nor another
     /// module's class of the same name comes into it (#2468). `None` when
     /// the call has no instance for `owner` (a bound receiver), or the
-    /// instance no body for `name` (a builtin's, a default method).
+    /// instance no body for `name` (a builtin's).
+    ///
+    /// A method the impl leaves to its trait runs the trait's default
+    /// body, in the trait's module. That body is generic in its receiver:
+    /// its trait method calls on it are its [`Summary::dispatch`], which
+    /// [`Self::apply`] resolves against the same call's instances, so the
+    /// receiver's own impls decide them (#3639).
     fn call_impl(&self, body: &HirBody, at: HirId, name: &str, owner: &str) -> Option<ImplBody<'_>> {
         let name = name.trim_start_matches('.').trim_end_matches("()");
         let (trait_name, method) = name.rsplit_once("::").map_or((None, name), |(t, m)| (Some(t), m));
@@ -3810,6 +4226,12 @@ impl Cx<'_> {
                 && class_of(inst.args.first()) == Some(owner);
             fits.then_some((inst, fqn))
         })?;
+        if fqn.ends_with(&format!("__default__{method}")) {
+            if let Some(&i) = self.module.default_fns.get(fqn) {
+                return Some(ImplBody::Local(i));
+            }
+            return self.program.default_body(fqn).map(|(name, s)| ImplBody::Program(name, s));
+        }
         if inst.defined_module == self.module_path {
             return self.module.instance_fns.get(fqn).map(|&i| ImplBody::Local(i));
         }

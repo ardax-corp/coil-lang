@@ -257,6 +257,9 @@ fn eval_in(
             _ => {
                 folded.push(None);
                 let _ = isolate.restore_output();
+                // What the call made before it stopped goes with the
+                // isolate: none of it is a leak (#3633).
+                isolate.heap_mut().rc_leaks_abandon();
                 isolate = restored_isolate(program, &snapshot, captured);
             }
         }
@@ -312,6 +315,8 @@ fn rebuild(
     let snapshot = capture(&old, consts, done, skipped);
     let mut old = old;
     let _ = old.restore_output();
+    // A silent item that failed part way: its objects go with the isolate.
+    old.heap_mut().rc_leaks_abandon();
     drop(old);
     Ok(restored_isolate(program, &snapshot?, captured))
 }

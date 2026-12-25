@@ -698,6 +698,8 @@ fn expr_key(inst: &MirInst, ty: &impl Fn(ValueId) -> MirTy) -> Option<ExprKey> {
         | MirInst::ResumeCoro { .. }
         | MirInst::Yield { .. }
         | MirInst::DoneCoro { .. }
+        | MirInst::YieldWord { .. }
+        | MirInst::ResumeWord { .. }
         | MirInst::LoadStatic { .. }
         | MirInst::StoreStatic { .. }
         | MirInst::HomeLoad { .. }

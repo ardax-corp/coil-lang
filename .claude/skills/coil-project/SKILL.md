@@ -67,6 +67,12 @@ entry or focused test. Source runs and compilation may reuse the build cache
 (`--no-build-cache` bypasses it). `run` executes the specified archive even
 if the source changed. Recompile to a fresh path after edits.
 
+Every build optimizes. The profile decides the rest: `dev` (the default)
+checks every contract clause and keeps full debug info, `--release` checks
+only `requires` and keeps lines for backtraces, `--profile size` trims code.
+`coil package` defaults to `release`. Measure performance with `--release`.
+`-O` is a hidden flag for compiler testing; don't use it to build programs.
+
 For diagnostics use `--log-lsp` (NDJSON) or `--log-json` (SARIF) on
 `compile`. Fix the earliest actionable error and repeat the same command.
 For capability errors, check the operation and `coil compile --help`. Pass

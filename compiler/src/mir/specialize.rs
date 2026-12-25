@@ -136,6 +136,12 @@ fn passes(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions, p: &mut Passes
             check_after(func, "range_fold");
         }
     }
+    // A compare a dominating branch decides (`if i < 1` past a checked
+    // `requires i >= 1`, an inlined callee's test of what its caller
+    // tested): its value, and a branch on it a jump.
+    if opts.mir_fold && crate::mir::cond_fold(func) > 0 {
+        check_after(func, "cond_fold");
+    }
     // A fresh tuple read item by item (a flat wide field's) is its items.
     if opts.mir_fold && p.run(func, "forward_tuple_loads", crate::mir::forward_tuple_loads) > 0 {
         check_after(func, "forward_tuple_loads");

@@ -1,0 +1,11 @@
+// @expected E0102 — `out` takes a `string`; its own body calls it with no
+// argument, which its signature rejects as any other call's (#3608).
+fn out(string s) {
+    if s.len() > 100 {
+        out();
+    }
+}
+
+fn main() {
+    out("hi");
+}

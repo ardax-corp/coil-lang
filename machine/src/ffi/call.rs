@@ -114,7 +114,7 @@ pub fn promote_variadic_arg_type(ty: FfiType) -> FfiType {
 
 pub fn prepare_call_for_symbol(
     sig: &FfiSignature,
-    library: &libloading::Library,
+    library: &super::Library,
     symbol: &str,
     layouts: &[CStructLayout],
 ) -> Result<PreparedCall, FfiError> {
@@ -123,6 +123,22 @@ pub fn prepare_call_for_symbol(
     Ok(prepared)
 }
 
+/// The address of a function the table of a wasm module's linked
+/// functions lacks: [`invoke_extern`] refuses a call to it.
+#[cfg(target_family = "wasm")]
+pub const MISSING_SYMBOL: u64 = u64::MAX;
+
+/// A function of a library linked into a wasm module that the table of
+/// linked functions lacks: one the program never calls (packaging linked
+/// only those on Emscripten, where an `extern` block over a whole library
+/// names many) or one no `extern` block that packaging saw names. Declaring
+/// it is fine; a call fails ([`MISSING_SYMBOL`]).
+#[cfg(target_family = "wasm")]
+pub fn resolve_symbol(_library: &super::Library, _symbol: &str) -> Result<u64, FfiError> {
+    Ok(MISSING_SYMBOL)
+}
+
+#[cfg(not(target_family = "wasm"))]
 pub fn resolve_symbol(library: &libloading::Library, symbol: &str) -> Result<u64, FfiError> {
     type FnPtr = unsafe extern "C" fn();
     let sym_bytes: &[u8] = symbol.as_bytes();
@@ -704,6 +720,10 @@ pub fn invoke_extern(
     ctx: &mut InvokeContext,
     _callback_closures: &mut Vec<*mut c_void>,
 ) -> Result<Option<Value>, FfiError> {
+    #[cfg(target_family = "wasm")]
+    if prepared.addr == MISSING_SYMBOL {
+        return Err(FfiError::SymbolNotFound { name: sig.name.clone() });
+    }
     ctx.heap().reset_ffi_strings();
     let _reset = FfiStringReset { heap: ctx.heap };
     let nfixed = sig.arity();

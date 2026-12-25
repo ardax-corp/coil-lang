@@ -24,7 +24,7 @@ Release builds publish it as `coil-wasm32-wasip1.wasm` (edge and `v*` tags).
 |------|---------|
 | Engine | The MIR interpreter runs comptime, and programs and `coil test` unless the host loads compiled code ("Compiled code in the playground" below): no native code, and no fibers, so generators and tasks park their frames on the heap ([mir-interp.md](mir-interp.md), step 7). A `.ccoil` holds every body's MIR. |
 | `Value` | The word is a `u64`, not a pointer: wasm32 pointers are 32 bits, and ints and floats need all 64. `Value::bits()` reads the whole word on every target; build a `Value` from a `u64` with `Value::from(u64)`, never through `as *mut u8`. |
-| FFI | No dynamic libraries: `machine/src/ffi/nolib.rs` stands in for C calls and libloading. `extern` declarations compile; loading a library or calling through FFI fails with `FfiError::Unsupported`. |
+| FFI | No dynamic libraries (`machine/src/ffi/nolib.rs` stands in for libloading). A packaged program calls C linked into its module: the C library and `--link-static` libraries ("Linking C" below). Loading any other library fails. |
 | Threads | No OS threads (no `atomics` target feature). The reactor starts no workers (`reactor::NO_THREADS`): `join`, a `recv` on an empty channel and the end of `main` run queued `thread::spawn` jobs on the current thread. A spawned thread therefore runs when something waits for it, not at once; output interleaving differs from native. A wait nothing can satisfy fails (`JoinFailed`, `Disconnected`) instead of hanging. Auto-par runs sequentially. |
 | Tasks | Work as natively: tasks share one thread anyway. A task cannot wait under a native callback (an `extern` callback, say): it panics. |
 | Sockets | `io::net` calls fail with `IoError::Other` (WASI preview 1 has no sockets). |
@@ -58,8 +58,9 @@ is `coil-embed` built for `wasm32-wasip1`, which runs the program's MIR on
 the interpreter, with the program inside it, and the program's bodies
 compiled to wasm functions ("Compiled code" below; `--no-aot` or
 `COIL_WASM_CODEGEN=0` packages the interpreter alone).
-What differs from a native build is the table above (no FFI, sockets, child
-processes or OS threads; files only where the host preopens them).
+What differs from a native build is the table above (C only when linked
+into the module, no sockets, child processes or OS threads; files only
+where the host preopens them).
 
 - **Runner.** `cargo build --release --target wasm32-wasip1 -p coil-embed`
   (about 1.3 MB). On wasm `coil-embed` depends on `coil-mir-interp`, not
@@ -83,12 +84,72 @@ processes or OS threads; files only where the host preopens them).
   it is packaged (`-A`, `--allow-read`, ...), and the program's arguments are
   the host's (`wasmtime app.wasm a b`). The host decides which directories
   the program can reach (`wasmtime --dir .`).
-- `--ffi-native`, `--link-static`, `--link-arg` and `--emit obj|lib` are
-  refused for this target; a program that makes FFI calls packages with a note
-  and fails at the call.
+- `--ffi-native` and `--emit obj|lib` are refused for this target.
+  `--link-static` and `--link-arg` link C into the module ("Linking C"); a
+  program that calls any other library packages with a note and fails at
+  the call.
 - CI's `wasm` job packages a cross-section of `examples/` and compares each
   module's output under Node with native `coil`, once interpreted and once
   compiled (`scripts/wasm_package_smoke.sh`).
+
+### Linking C
+
+A program that calls C links the C into its module (#3515). The C library
+(`extern "c"`, `extern "m"`: wasi-libc) needs only `--allow-libc`; any
+other library is a static library built for `wasm32-wasip1`
+(`clang --target=wasm32-wasip1`, the WASI SDK) that `--link-static
+NAME=libNAME.a` names.
+
+- **The link.** Packaging cannot add C to a finished runner, so it links the
+  runner again: `src/package_wasm.rs` (`link_runner`) runs lld (`find_lld`:
+  `COIL_LLD`, the release's `targets/lld`, or one on `PATH`) with
+  `crt1-command.o`, `coil-embed.o` (the runner's Rust code as one
+  relocatable object), the program's libraries, `libc.a` and
+  `libcompiler_builtins.a`, exporting what the finished runner exports and
+  each C function the program declares. The result is a runner like any
+  other, and the program merges into it as usual. The four files come with
+  the wasm32-wasip1 kit, or beside `--runner`;
+  `scripts/wasm/build_runner_object.py` makes them from sources (`-C
+  save-temps` keeps the objects rustc links coil-embed from, and `lld
+  -flavor wasm -r` joins them). The lld must be at least as new as the Rust
+  toolchain's: a newer wasi-libc needs symbols an older lld does not define.
+- **Calls.** The runtime calls C as it does natively, through a call stub of
+  the signature (`machine::ffi::CallStub`), with its packing of strings,
+  arrays and structs (`machine/src/ffi/call.rs`). Native code makes stubs as
+  it runs; a module cannot, so `coil_wasm::add_c_calls`
+  (`coil-wasm/src/ccall.rs`) appends one per signature the program's
+  `ExternCall`s have and puts each C function in the function table, whose
+  index is its address here. Their table (`CFF2`: each stub by
+  `StubSig::key`, each function by stem and symbol, each callback thunk by
+  signature) goes after the package, with its address in the runner's link
+  slot (`coil-wasm-ffi:v1`); `machine::install_wasm_link` installs it
+  before the program starts. Compiled and interpreted bodies call through
+  the runtime alike.
+- **Callbacks.** A Coil function passed to C (a `fn` argument, with or
+  without a `userdata`) is a thunk: a C function of the callback's type
+  that hands its arguments as words to `machine::ffi::coil_ffi_thunk_entry`.
+  Native code makes one per function as it runs; packaging appends
+  `THUNKS_PER_SIGNATURE` (16) of each callback signature the program's
+  calls take, each calling the runner's `coil_wasm_thunk` with its slot, and
+  the runtime gives a slot to each function it passes (`wasm_thunk`). A
+  program that passes more different functions of one signature gets an
+  error from the call that needs one more.
+- **The wasm32 C ABI** (clang's): integers of 32 bits or less, pointers and
+  `bool` as `i32`, 64-bit integers as `i64`, `float` and `double` as
+  themselves; a struct of one scalar as that scalar, any other struct by a
+  pointer to a copy, and a struct result of more than one scalar through a
+  pointer passed first. Arguments after `...` go in a buffer on the shadow
+  stack, each at its own size and alignment, whose address is the last
+  argument: a Coil `int` is 64 bits, so `printf` takes it with `%lld`. A
+  call checks the C function's wasm type exactly. Where the declaration has
+  a 64-bit integer for C's 32-bit one (`int` for a C `int`, or a
+  `userdata`, which Coil passes as the closure's word, for a `void *`),
+  packaging puts an adapter in the table that cuts the argument and widens
+  a result as signed; any other difference is a packaging error. A callback
+  takes and returns `int` as `int64_t`, as natively.
+- **Not yet:** a struct after `...`, and `extern struct` fields of type
+  `ptr` or `string` (their layout is the 64-bit one). C on
+  `wasm32-unknown-emscripten` is linked by emcc ("Emscripten" below).
 
 ### Exported `extern fn`s
 
@@ -139,6 +200,69 @@ Without `coil_wasm_drive_frames` (wasmtime, a plain WASI host), and in
 every other runtime, `next_frame` yields as `task::yield_now` does and
 `main` runs to its end. `scripts/wasm/frames_host.mjs` drives
 `scripts/wasm/frames.coil` as a page would, in `scripts/wasm_package_smoke.sh`.
+
+### Emscripten
+
+`coil package --target wasm32-unknown-emscripten` packages a program for
+the browser (#3515). The runner is `coil-embed` built for that target
+(`cargo build --release --target wasm32-unknown-emscripten -p coil-embed`
+with emsdk on `PATH`), which emcc links: `coil_embed.wasm` and the script
+that loads it, `coil-embed.js`, beside it (in the target's kit,
+`coil-embed.wasm` and `coil-embed.js`). Packaging places the program in
+the runner's memory as for WASI and writes `APP.wasm` and `APP.js`, the
+runner's script pointed at `APP.wasm`; with `-o APP.html` (the default
+output) also a page that loads it, with a `<canvas id="canvas">` and
+the program's output in a `<pre>`. The page calls
+`coil_wasm_drive_frames()` before `main` and `coil_wasm_frame()` from
+`requestAnimationFrame` until it returns 0 or -1, so a frame loop runs
+as above, and `node APP.js` runs the program under Node.
+
+The runtime is the wasm one (`cfg(target_family = "wasm")`: one thread,
+parked tasks, no fibers); Emscripten's own libc and its JavaScript give
+the system calls. What differs from WASI:
+
+- emcc links the runner with `--stack-first` and WASI's 1 MiB stack
+  (Emscripten's 64 KiB is too little), keeps its export names whole
+  (`DECLARE_ASM_MODULE_EXPORTS=0`) and lets memory grow.
+- The runner's data statics are not exported, so packaging finds
+  `COIL_WASM_ABI` and `COIL_WASM_DIRECT` through `COIL_WASM_MARKS`, a
+  struct of their addresses after a magic, and reads memory across the
+  data segments Binaryen split.
+- Emscripten's `malloc` grows from the end of the data up through all of
+  memory, over the program packaging placed there: before the program
+  starts the runner allocates and keeps one block that covers it
+  (`reserve_package`).
+- A stdio stream uses descriptor 0, 1 or 2 itself, as on WASI: closing a
+  copy would write out the terminal's partial line. Emscripten prints
+  whole lines, so a last line without its newline gets one; the runner
+  writes it out when the program ends or returns to the page.
+- An `extern fn` is `Module._name` in the script.
+
+A program that calls C (`--link-static`, `--link-arg`, or the C library)
+has the runner linked again by emcc, not lld: from `coil-embed.o` and
+`libcompiler_builtins.a` with the flags rustc gave emcc (`emcc-flags.txt`),
+all three written by `scripts/wasm/build_runner_object.py --triple
+wasm32-unknown-emscripten` and shipped in the kit. emcc is `COIL_EMCC`, else
+`emcc` on `PATH`; it brings Emscripten's C library, and its script replaces
+the runner's. A `--link-arg` can name a port (`--link-arg -sUSE_SDL=3`
+links SDL 3), so every C function the program calls is linked, whatever
+its `extern` block's library; each is exported through wasm-ld
+(`-Wl,--export=`), since in `EXPORTED_FUNCTIONS` a name Emscripten's own
+JavaScript libraries define (`SDL_Init`, of its SDL 1) would export that one
+instead. A function an `extern` block declares and the program never calls
+is left out; declaring it works, a call fails (`MISSING_SYMBOL`, `machine/src/ffi/call.rs`). Calls,
+stubs, callbacks and adapters are as above.
+
+```
+coil package --allow-dload SDL3 --root ../coil-sdl/src \
+    --target wasm32-unknown-emscripten --link-arg -sUSE_SDL=3 -o demo.html demo.coil
+```
+
+`scripts/wasm/emscripten_smoke.sh` packages examples both ways and runs
+them under Node against native `coil`, drives `scripts/wasm/frames.coil`
+through `scripts/wasm/emscripten_frames.cjs`, which does what the page
+does, and runs `scripts/wasm/c_calls.coil` with a library emcc builds; CI's
+`wasm codegen parity` job runs it with emsdk 7.0.5.
 
 ### Rebuilding MarkSweep packages
 
@@ -307,6 +431,19 @@ the interpreter;
   the file, or `COIL_WASM_CODEGEN=0`, interprets. The website's
   `run-coil.mjs` is such a host; it compiles the module synchronously,
   which browsers allow in a Web Worker.
+- **Call twins.** A wasm package leaves out the `$words` call twins
+  (`mir/wide_ret.rs`) that take and return small tuples as words: compiled
+  code calls only bodies with an entry id, and a twin has none, so each one
+  and every caller of it would run on the interpreter (99% of the bodies
+  refused over `tests/` before). MarkSweep packages keep them for the
+  managed pair returns below; `COIL_WASM_WIDE_TWINS=1` keeps them in any
+  package, for the scripts that test mixed packages. The `$own` twins
+  (`rc_insert::owning_tail_twins`: a body that owns its parameters, for a
+  call whose argument dies there) get an entry id of their own
+  (`package_wasm::twin_entries`, the twin's label + 1) when every call
+  enters them with the base's arity and result words, one or two; a twin
+  no call enters once counts are inserted is dropped
+  (`rc_insert::drop_unused_twins`).
 - **Managed pair returns.** In standalone MarkSweep packages a zero-argument
   function returning a boxed pair may have a direct-call `$words` twin.
   It receives a distinct package dispatch ID only when the original entry
@@ -400,6 +537,7 @@ the interpreter;
   cover scratch buffers, borrowed reads and repeated owners.
 - **Not compiled yet** (they run on the interpreter): generators that
   return two words, results of more than two words, other wide lane
-  operations, bodies with no entry id and their callers, and other explicit
-  `drop` calls. Across `examples/` and `examples/perf/`, 97% of bodies compile;
-  `COIL_WASM_REFUSALS=1` names the rest.
+  operations, bodies with no entry id and their callers (MarkSweep `$words`
+  twins), and other explicit `drop` calls. `COIL_WASM_REFUSALS=1` names
+  them, and `scripts/wasm_codegen_parity.py --max-refused N` fails a run
+  that refuses more.

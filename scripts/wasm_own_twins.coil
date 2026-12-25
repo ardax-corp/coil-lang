@@ -1,0 +1,41 @@
+// Bodies that own their parameters in native code (`$own` twins, for a
+// call whose argument dies there): a wasm package compiles every body of
+// them, none left to the interpreter (scripts/wasm_package_smoke.sh). A
+// twin no call enters is dropped; one whose result is two words (a
+// task's `join`) gets an entry id as one of a single word does.
+use io::sync::println;
+use string::format;
+use task::{scope, Scope};
+
+class Cell {
+    pub v: int,
+}
+
+// Keeps its parameter; every call below still uses its argument after.
+fn keep(Cell c) -> Cell {
+    return c;
+}
+
+// Takes its parameter apart: the call's argument dies there.
+fn bump(Cell c) -> Cell {
+    return new Cell(c.v + 1);
+}
+
+fn main() {
+    let a = new Cell(3);
+    let b = keep(a);
+    let c = bump(new Cell(b.v));
+    let n = c.v;
+    let got = scope(fn (Scope s) use (n) {
+        let t = s.spawn(fn () use (n) => n * 10);
+        match t.join() {
+            Result::Ok(v) => v,
+            Result::Err(_) => -1,
+        }
+    });
+    let shown = match got {
+        Result::Ok(v) => v,
+        Result::Err(_) => -2,
+    };
+    let _ = println(format("%i %i %i %i", a.v, b.v, n, shown));
+}

@@ -1,0 +1,47 @@
+// #3624: `if let Option::Some(Sh::A) = …` on a pointer-niche
+// `Option<Sh>`, with a loop in the `else`, was refused as a "nested match
+// type": a nested test on a niche word had no lowering.
+use tests::assert;
+
+enum Sh {
+    A,
+    B(int),
+    C(int, int),
+}
+
+fn is_a(Option<Sh> o) -> bool {
+    if let Option::Some(Sh::A) = o {
+        return true;
+    }
+    return false;
+}
+
+test("if-let with a loop in the else branch") {
+    let s = "";
+    if let Option::Some(Sh::A) = Option::Some(Sh::B(0)) {
+        s = "a";
+    } else {
+        let i = 0;
+        while i < 2 {
+            i += 1;
+        }
+        s = "b";
+    }
+    assert!(s == "b", "B is not A");
+}
+
+test("a niche Option scrutinee tests its payload") {
+    assert!(is_a(Option::Some(Sh::A)), "some A");
+    assert!(!is_a(Option::Some(Sh::B(1))), "some B");
+    assert!(!is_a(Option::None), "none");
+}
+
+test("a nested binding under Some") {
+    let o = Option::Some(Sh::C(2, 3));
+    let n = match o {
+        Option::Some(Sh::C(a, b)) => a * b,
+        Option::Some(Sh::B(a)) => a,
+        default => 0,
+    };
+    assert!(n == 6, "C binds both fields");
+}

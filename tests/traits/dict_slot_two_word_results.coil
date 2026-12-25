@@ -1,0 +1,122 @@
+// A trait method's two-word result (`(int, int)`, `Option<int>`,
+// `Result<int, string>`) read through a dictionary slot: on a trait
+// object and on a bound type parameter in a shared body. The slot's
+// adapter returns the two words to such a call (its twin), as a direct
+// call takes them.
+use tests::assert;
+
+trait Measure<T> {
+    fn span(T x) -> (int, int) {}
+    fn get(T x) -> Option<int> {}
+    fn check(T x, int limit) -> Result<int, string> {}
+    // A default body reaches its siblings through its dictionary.
+    fn width(T x) -> int {
+        let (a, b) = x.span();
+        let extra = match x.get() {
+            Some(v) => v,
+            None => 0,
+        };
+        return b - a + extra;
+    }
+}
+
+class A {
+    pub n: int,
+}
+
+class B {
+    pub m: int,
+}
+
+impl Measure for A {
+    fn span(A a) -> (int, int) {
+        return (a.n, a.n + 1);
+    }
+    fn get(A a) -> Option<int> {
+        return Some(a.n);
+    }
+    fn check(A a, int limit) -> Result<int, string> {
+        if a.n > limit {
+            return Err("too big");
+        }
+        return Ok(a.n * 2);
+    }
+}
+
+impl Measure for B {
+    fn span(B b) -> (int, int) {
+        return (b.m, 0);
+    }
+    fn get(B b) -> Option<int> {
+        return None;
+    }
+    fn check(B b, int limit) -> Result<int, string> {
+        return Err("never");
+    }
+}
+
+fn total(Vec<Measure> xs) -> int {
+    let t = 0;
+    for x in xs {
+        let (a, b) = x.span();
+        t = t + a + b;
+        t = t + match x.get() {
+            Some(v) => v,
+            None => 100,
+        };
+    }
+    return t;
+}
+
+fn checked(Vec<Measure> xs, int limit) -> int {
+    let out = 0;
+    for x in xs {
+        out = out + match x.check(limit) {
+            Ok(v) => v,
+            Err(e) => e.len() * 100,
+        };
+    }
+    return out;
+}
+
+// A recursive generic stays a shared body, which calls through its
+// dictionary.
+fn sum_spans<T: Measure>(Vec<T> xs, int i) -> int {
+    if i >= xs.len() {
+        return 0;
+    }
+    let (a, b) = xs[i].span();
+    let got = match xs[i].get() {
+        Some(v) => v,
+        None => -1,
+    };
+    return a + b + got + sum_spans(xs, i + 1);
+}
+
+test("trait object two-word results") {
+    let xs: Vec<Measure> = [new A(1), new B(2)];
+    // A: 1 + 2 + 1; B: 2 + 0 + 100.
+    assert!(total(xs) == 106);
+    assert!(checked(xs, 5) == 502);
+    let big: Vec<Measure> = [new A(9)];
+    assert!(checked(big, 5) == 700);
+}
+
+test("default body two-word results") {
+    assert!(new A(4).width() == 5);
+    assert!(new B(3).width() == -3);
+    let xs: Vec<Measure> = [new A(4), new B(3)];
+    let w = 0;
+    for x in xs {
+        w = w + x.width();
+    }
+    assert!(w == 2);
+}
+
+test("bound type parameter two-word results") {
+    let xs: Vec<A> = [new A(1), new A(3)];
+    // 1 + 2 + 1, 3 + 4 + 3.
+    assert!(sum_spans(xs, 0) == 14);
+    let ys: Vec<B> = [new B(5)];
+    assert!(sum_spans(ys, 0) == 4);
+}

@@ -1,0 +1,28 @@
+// @expected E0413
+// The impl for an enum writes a static, so a `uses {}` caller is refused
+// (#3610).
+trait Tick<S> {
+    fn tick(S x) -> int {}
+}
+
+enum Sh {
+    A,
+    B(int),
+}
+
+static let COUNT: int = 0;
+
+impl Tick for Sh {
+    pub fn tick(Sh s) -> int {
+        COUNT = COUNT + 1;
+        return COUNT;
+    }
+}
+
+fn quiet(Sh s) -> int uses {} {
+    return s.tick();
+}
+
+fn main() {
+    quiet(Sh::A);
+}

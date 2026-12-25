@@ -25,7 +25,30 @@ AST + types → HIR (inline, HIR passes) → layout plan → MIR (SSA) → MIR p
 
 Names, types and call meaning live in **DefIds**, the **typed sidecar** and HIR. Optimizations live in HIR and MIR ([mir.md](mir.md)). Host `Option` / `Result` values pack once at `HostInvoke` (`host_enum`).
 
+## Build profiles
+
+Users pick a [`BuildProfile`](../../compiler/src/opt/opt_level.rs), never a
+level: every profile optimizes. `coil-args`' `OptLevelFlags` turns the
+profile into a level, a contract level and a debug level; a flag given
+beside it (`--contracts`, `-g`) wins.
+
+| Profile | Flag | Level | Contracts | Debug info | Default for |
+|---|---|---|---|---|---|
+| dev | none, `--profile dev` | Standard | all | full | `coil FILE`, `compile`, `test`, `dissect` |
+| release | `--release`, `--profile release` | Standard | requires | lines (`-g1`) | `coil package` |
+| size | `--profile size` | Size | requires | lines | |
+
+`dev` and `release` run the same passes, so a program behaves the same in
+both but for the contract checks. `--mir` stays on raw MIR (`-O0`) unless
+a profile is named.
+
 ## Optimization levels
+
+The levels below are the compiler's own knob. `-O` / `--opt-level` is a
+hidden flag that replaces the profile (it conflicts with `--release` and
+`--profile`) for CI cells, the fuzzer and scripts; under it `--contracts`
+follows the level as it always did. `coil debug` compiles at None, macro
+bodies at Basic. `-Og` / `debug` is accepted as None.
 
 `Pipeline::set_opt_level` / CLI `-O` / `--opt-level` select an [`OptLevel`](../../compiler/src/opt/opt_level.rs) preset that fills `OptimizeOptions` (and typed-inlining budgets). Default is **Standard**. The switches gate HIR passes, HIR lowering and the MIR passes.
 
@@ -36,7 +59,6 @@ Names, types and call meaning live in **DefIds**, the **typed sidecar** and HIR.
 | Standard | `-O2`, `standard` (default) | fold, enum / tuple / readonly class scalar replacement, bounds proofs, unroll, `sink_return`, early-exit layout; cross-module inlining | folds + CSE, LICM, IV strength reduction, GVN/PRE and the loop rewrites (`mir_loop`) |
 | Aggressive | `-O3`, `aggressive` | Standard passes with a larger inline budget | as Standard |
 | Size | `-Os`, `size` | Standard without loop unroll or `sink_return`, smaller inline budget | as Standard |
-| Debug | `-Og`, `debug` | constant folding only (no scalar replacement, unroll or inlining) | `sroa`, `phi_sroa` |
 
 MIR passes run in `mir::specialize::optimize_mir` ([mir.md](mir.md#passes-by-level)). The interpreter's raw capture at `-O0` skips even `sroa` and `phi_sroa` ([mir-interp.md](mir-interp.md#the-reference-output)).
 

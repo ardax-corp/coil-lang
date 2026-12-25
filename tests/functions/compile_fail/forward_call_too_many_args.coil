@@ -1,0 +1,15 @@
+// @expected E0119 — `out`, declared further down, takes one argument; a
+// call to it, even in unreachable code, is checked against that (#3607).
+fn none() -> Option<int> {
+    return Option::None;
+    out("a", "b");
+}
+
+fn out(string s) {
+    let _ = s.len();
+}
+
+fn main() {
+    out("hi");
+    let _ = none();
+}

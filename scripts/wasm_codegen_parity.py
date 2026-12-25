@@ -9,6 +9,10 @@ refuse (FFI, sockets) is skipped. See docs/internals/wasm.md, "Compiled code".
 
     scripts/wasm_codegen_parity.py COIL RUNNER_WASM [--root DIR]... [PATH]...
 
+It also sums the bodies the wasm emitter refused (they run on the interpreter
+inside the package) and prints them grouped by reason; `--max-refused N` fails
+the run when there are more than N.
+
 PATH defaults to `tests/`. `// @skip wasm-codegen <why>` in a file's header
 skips it; `// @xfail wasm-codegen #issue` marks a filed difference (it must
 differ, and fails the run once it agrees).
@@ -56,6 +60,21 @@ def files(paths):
     return out
 
 
+NOTE = re.compile(r"^note: `(.*)` runs on the interpreter: (.*)$")
+
+
+def refusals(src, stderr):
+    """The bodies a compiled packaging left to the interpreter, by name and reason."""
+    return [m.groups() for m in map(NOTE.match, stderr.splitlines()) if m]
+
+
+def reason_kind(why):
+    """A refusal's reason without the names and numbers that vary."""
+    why = re.sub(r"`[^`]*`", "`…`", why)
+    why = re.sub(r"\b\d+\b", "N", why)
+    return why[:120]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("coil", type=Path)
@@ -65,6 +84,8 @@ def main():
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 2)
     ap.add_argument("--shard", help="I/N: every Nth file starting at I")
     ap.add_argument("--timeout", type=float, default=300, help="seconds per run")
+    ap.add_argument("--max-refused", type=int, help="fail when more bodies than this run on the interpreter")
+    ap.add_argument("--top", type=int, default=25, help="refusal reasons to list")
     args = ap.parse_args()
 
     todo = files(args.paths)
@@ -78,7 +99,7 @@ def main():
     def package(src, out, codegen):
         cmd = [str(args.coil), "package", "--include-tests", "-A", *roots, "--target", "wasm32-wasip1",
                "--runner", str(args.runner), "-o", str(out), str(src)]
-        e = dict(env, COIL_WASM_CODEGEN="1" if codegen else "0")
+        e = dict(env, COIL_WASM_CODEGEN="1" if codegen else "0", COIL_WASM_REFUSALS="1")
         p = subprocess.run(cmd, env=e, capture_output=True, text=True, timeout=args.timeout, cwd=ROOT)
         return p.returncode == 0, p.stderr
 
@@ -93,39 +114,53 @@ def main():
         index, src = index_src
         lines = header(src)
         if marked(lines, "skip"):
-            return "skip", src, ""
+            return "skip", src, "", []
         base = work / f"{index}"
         ok_c, err_c = package(src, base.with_suffix(".c.wasm"), True)
+        refused = refusals(src, err_c) if ok_c else []
         ok_i, err_i = package(src, base.with_suffix(".i.wasm"), False)
         if not ok_i and not ok_c:
-            return "skip", src, "packaging refused"
+            return "skip", src, "packaging refused", []
         if ok_i != ok_c:
-            return "fail", src, "packaging differs:\n" + (err_c if not ok_c else err_i)[-800:]
+            return "fail", src, "packaging differs:\n" + (err_c if not ok_c else err_i)[-800:], refused
         got = run(base.with_suffix(".c.wasm"))
         want = run(base.with_suffix(".i.wasm"))
         for f in base.parent.glob(f"{index}.*.wasm"):
             f.unlink()
         same = got == want
         if marked(lines, "xfail"):
-            return ("xfail", src, "") if not same else ("fail", src, "agrees, but is marked @xfail wasm-codegen")
+            return ("xfail", src, "", refused) if not same else ("fail", src, "agrees, but is marked @xfail wasm-codegen", refused)
         if same:
-            return "ok", src, ""
+            return "ok", src, "", refused
         detail = f"interpreted: exit {want[0]}, {want[1][-400:]!r}\ncompiled:    exit {got[0]}, {got[1][-400:]!r}"
-        return "fail", src, detail
+        return "fail", src, detail, refused
 
     counts = {}
     failed = []
+    reasons = {}
+    refused_total = 0
     with cf.ThreadPoolExecutor(args.jobs) as ex:
-        for status, src, detail in ex.map(check, enumerate(todo)):
+        for status, src, detail, refused in ex.map(check, enumerate(todo)):
             counts[status] = counts.get(status, 0) + 1
+            refused_total += len(refused)
+            for name, why in refused:
+                kind = reason_kind(why)
+                n, example = reasons.get(kind, (0, f"{os.path.relpath(src, ROOT)}: {name}"))
+                reasons[kind] = (n + 1, example)
             rel = os.path.relpath(src, ROOT)
             if status == "fail":
                 failed.append(rel)
                 print(f"FAIL {rel}\n  " + detail.replace("\n", "\n  "), flush=True)
     print(" ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    print(f"refused {refused_total} bodies (run on the interpreter)")
+    for kind, (n, example) in sorted(reasons.items(), key=lambda kv: -kv[1][0])[: args.top]:
+        print(f"  {n:6}  {kind}\n          e.g. {example}")
     if failed:
         print(f"{len(failed)} files differ:\n  " + "\n  ".join(failed))
-    sys.exit(1 if failed else 0)
+    over = args.max_refused is not None and refused_total > args.max_refused
+    if over:
+        print(f"{refused_total} refused bodies, more than --max-refused {args.max_refused}")
+    sys.exit(1 if failed or over else 0)
 
 
 if __name__ == "__main__":

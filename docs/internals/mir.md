@@ -63,7 +63,16 @@ known non-negative (a literal, a structural length or a value flagged
 an unsigned check a dominating signed edge decides: in a block that the edge
 `x < n` dominates, with `x` non-negative (a constant, an array length, a sum of
 such values or a φ counting up from one), `x >=u n` is `false` and `x <u n`
-`true`, so `for i in 0..b.len() { b.get(i) }` keeps only its loop test. Lane code has no unsigned compare: the vectorizers and the byte scan
+`true`, so `for i in 0..b.len() { b.get(i) }` keeps only its loop test.
+`cond_fold` (`mir_fold`, after `range_fold`) does the same for signed
+compares: each branch edge into a block with that one predecessor proves
+its compare there and in every block it dominates, a φ holds the hull of
+what each input held on its edge, and a direct call returns what every
+return of its callee held (`fold_call_results` in `native_capture.rs`,
+over the bodies captured so far). Past `x >= 1`, `x < 1` is `false` and
+`x != 0` `true`; a second branch on the same condition becomes a jump. A
+checked `requires` or `ensures` lowers to such an edge, so the tests it
+covers fold ([contracts.md](contracts.md), "Covered checks"). Lane code has no unsigned compare: the vectorizers and the byte scan
 refuse a loop that needs one.
 
 **Selects.** `Select` (text `v = select.i64 c, a, b`) is `a` when the

@@ -166,6 +166,7 @@ impl Checker {
             length_stability: Default::default(),
             program_finalizers_resize: None,
             program_signal_handlers: false,
+            result_bounds: HashMap::new(),
             current_module_id,
             host_grants: crate::HostGrants::deny_all(),
             arena_regions: HashSet::new(),
@@ -199,6 +200,8 @@ impl Checker {
             fn_param_names: std::collections::HashMap::new(),
             forward_free_fn_schemes: HashMap::new(),
             forward_generators: HashMap::new(),
+            forward_over_applications: Vec::new(),
+            forward_call_sites: HashMap::new(),
             adopted_fn_schemes: HashMap::new(),
             module_frame: 0,
             fn_has_rest: std::collections::HashMap::new(),
@@ -1846,6 +1849,8 @@ impl Checker {
         self.fn_param_names.clear();
         self.forward_free_fn_schemes.clear();
         self.forward_generators.clear();
+        self.forward_over_applications.clear();
+        self.forward_call_sites.clear();
         self.fn_has_rest.clear();
         self.fn_tuple_rest.clear();
         self.current_tuple_pack = None;
@@ -3150,6 +3155,7 @@ impl Checker {
                 // Classes (and the aliases they may name) first: a body
                 // above a class may name it (`new C`, `C::make()`), as it
                 // may call a function declared below (#3004).
+                self.result_bounds = crate::typechecking::covered_checks::result_bounds(children);
                 let hoisted = |c: &Output| crate::typechecking::hoisted_decl(Self::pre_pass_unwrap_stmt(c).1.as_ref());
                 for child in children.iter().filter(|c| hoisted(c)) {
                     self.infer(child);
@@ -3414,7 +3420,7 @@ impl Checker {
                     unit_ty()
                 } else {
                     let it = self.infer(iterable);
-                    self.unify(&it, &boolean(), &iterable.0.into_range(), "while condition");
+                    self.unify(&boolean(), &it, &iterable.0.into_range(), "while condition");
                     let _ = self.infer(body);
                     self.infer_loop_contracts(contracts);
                     let lookup = |name: &str| self.const_fold_env.get(name).copied();
@@ -9926,6 +9932,11 @@ impl Checker {
                         break;
                     }
                     Ty::Var(v) => {
+                        if i > 0
+                            && let Some(name) = name
+                        {
+                            self.note_forward_over_application(name, v, i, &range);
+                        }
                         let ret_ty = Ty::Var(self.counter.fresh());
                         let new_fun = Ty::Fun(Box::new(arg.clone()), Box::new(ret_ty.clone()));
                         self.unify(&Ty::Var(v), &new_fun, &range, "function type");
@@ -9986,7 +9997,134 @@ impl Checker {
                 ));
             }
         }
+        if let Some(name) = name {
+            self.note_forward_call(name, &range);
+        }
         current
+    }
+
+    /// A call of `name`, a function declared further down with no declared
+    /// result, through its forward stub: where a mismatch between the
+    /// result this call expects and the one the body infers is reported
+    /// (#3637). A generic stub's use takes the call; a stub whose calls
+    /// share its result variable keeps its first call.
+    fn note_forward_call(&mut self, name: &str, range: &Range<usize>) {
+        let Some(stub) = self.forward_free_fn_schemes.get(name) else { return };
+        if self.binds_in_this_module(name) {
+            return;
+        }
+        if let Some(pending) = stub.bounds.first().and_then(|id| self.forward_generators.get_mut(id)) {
+            if let Some(last) = pending.uses.last_mut()
+                && last.at.is_none()
+            {
+                last.at = Some(range.clone());
+            }
+            return;
+        }
+        let mut result = &stub.ty;
+        while let Ty::Fun(_, ret) = result {
+            result = ret;
+        }
+        if let Ty::Var(r) = result {
+            self.forward_call_sites.entry(*r).or_insert_with(|| range.clone());
+        }
+    }
+
+    /// Bind `stub_result`, the result variable the forward calls of `name`
+    /// share, to the result of `fun_ty`, the body's type with `arity`
+    /// parameters, now that the body is inferred: a call expecting another
+    /// type is E0102 there, as for a function declared before its caller
+    /// (#3637). A generic body's result that still holds a type variable is
+    /// left alone: each call would need its own.
+    pub(super) fn bind_forward_call_result(
+        &mut self,
+        stub_result: TyVarId,
+        stub_arity: usize,
+        fun_ty: &Ty,
+        arity: usize,
+        is_generic: bool,
+        range: &Range<usize>,
+    ) {
+        let at = self.forward_call_sites.remove(&stub_result).unwrap_or_else(|| range.clone());
+        // A function of no parameters takes `unit`.
+        if stub_arity != arity.max(1) {
+            return;
+        }
+        let mut result = apply_ty_prune(&self.subst, fun_ty);
+        for _ in 0..stub_arity {
+            let Ty::Fun(_, ret) = result else { return };
+            result = apply_ty_prune(&self.subst, &ret);
+        }
+        if is_generic && !crate::typechecking::ty::ftv_ty(&result).is_empty() {
+            return;
+        }
+        self.unify(&Ty::Var(stub_result), &result, &at, "forward call result");
+    }
+
+    /// A call that gives argument `index` to `result`, the result of the
+    /// forward stub of `name` (a function declared further down with no
+    /// declared result): the body may still return a function the call
+    /// applies, so the call is checked once it has (#3607).
+    fn note_forward_over_application(&mut self, name: &str, result: TyVarId, index: usize, range: &Range<usize>) {
+        let Some(stub) = self.forward_free_fn_schemes.get(name) else { return };
+        if !stub.bounds.is_empty() || self.binds_in_this_module(name) {
+            return;
+        }
+        let mut stub_result = &stub.ty;
+        let mut arity = 0;
+        while let Ty::Fun(_, ret) = stub_result {
+            stub_result = ret;
+            arity += 1;
+        }
+        if let Ty::Var(r) = stub_result
+            && arity == index
+            && apply_ty_prune(&self.subst, stub_result) == Ty::Var(result)
+        {
+            self.forward_over_applications.push((*r, range.clone()));
+        }
+    }
+
+    /// E0119 for each call [`Self::note_forward_over_application`] noted
+    /// on the stub result `stub_result` of `name`, now that `fun_ty`, the
+    /// body's type with `arity` parameters, shows its result is no
+    /// function. Whether it reported any.
+    pub(super) fn report_forward_over_applications(
+        &mut self,
+        name: &str,
+        stub_result: TyVarId,
+        fun_ty: &Ty,
+        arity: usize,
+    ) -> bool {
+        let calls: Vec<Range<usize>> = self
+            .forward_over_applications
+            .extract_if(.., |(r, _)| *r == stub_result)
+            .map(|(_, range)| range)
+            .collect();
+        if calls.is_empty() {
+            return false;
+        }
+        let mut result = apply_ty_prune(&self.subst, fun_ty);
+        // A function of no parameters takes `unit`.
+        for _ in 0..arity.max(1) {
+            let Ty::Fun(_, ret) = result else { return false };
+            result = apply_ty_prune(&self.subst, &ret);
+        }
+        if matches!(result, Ty::Fun(..) | Ty::Var(_) | Ty::Forall { .. }) {
+            return false;
+        }
+        for range in calls {
+            let _ = self.error_with_help(
+                ErrorCode::GenericTypeError,
+                format!(
+                    "Function `{name}` was called with too many arguments \
+                     (it accepts {arity}, but argument #{} was given)",
+                    arity + 1,
+                ),
+                range,
+                Some("check the function signature or the number of arguments".to_string()),
+            );
+        }
+        true
     }
 
     /// A call of the function or method `name` with fewer arguments than
@@ -14080,13 +14218,13 @@ impl Checker {
             // Preserve the public argument mapping for constraints and
             // specialization. Only this signature gets fresh result slots.
             let mut local = mapping.clone();
-            let slots = pending.slots.map(|_| self.counter.fresh());
-            for (slot, fresh) in pending.slots.into_iter().zip(slots) {
-                local.insert(slot, fresh);
+            let slots: Vec<TyVarId> = pending.slots.iter().map(|_| self.counter.fresh()).collect();
+            for (slot, fresh) in pending.slots.iter().zip(&slots) {
+                local.insert(*slot, *fresh);
             }
             let ty = substitute_vars(&scheme.ty, &local);
             let args = scheme.bounds.iter().map(|id| mapping[id]).collect();
-            pending.uses.push(ForwardGeneratorUse { args, slots, signature: ty.clone() });
+            pending.uses.push(ForwardGeneratorUse { args, slots, signature: ty.clone(), at: None });
             ty
         } else {
             substitute_vars(&scheme.ty, &mapping)
@@ -17181,6 +17319,13 @@ impl Checker {
         self.messages.truncate(msg_len);
     }
 
+    /// Whether a parameter list has a parameter with no written type (or a
+    /// bare tuple rest), which a forward stub's signature leaves out.
+    fn has_untyped_param(args: &Output) -> bool {
+        let Expression::Fragment(children) = args.1.as_ref() else { return false };
+        children.iter().any(|c| matches!(c.1.as_ref(), Expression::Argument { ty: None, .. }))
+    }
+
     fn syntactic_param_names(args: &Output) -> Vec<String> {
         let mut names = Vec::new();
         if let Expression::Fragment(children) = args.1.as_ref() {
@@ -17653,9 +17798,16 @@ impl Checker {
         }
         self.pre_register_overloads(children);
         for child in children {
-            let Expression::Function { name, is_coro: true, returns: None, type_params, where_constraints, .. } = child.1.as_ref()
+            let Expression::Function { name, is_coro, returns: None, type_params, args, .. } = child.1.as_ref()
                 else { continue };
-            if type_params.is_empty() || !where_constraints.is_empty() || type_params.iter().any(|p| !p.bounds.is_empty()) {
+            // A bound is a constraint on the public parameters, which every
+            // use instantiates as any call does: only the result is per use
+            // (#3638).
+            if type_params.is_empty() {
+                continue;
+            }
+            // A function's stub leaves an untyped parameter out (#3637).
+            if !is_coro && Self::has_untyped_param(args) {
                 continue;
             }
             let key = self.qualify_module_name(name);
@@ -17663,11 +17815,12 @@ impl Checker {
             if self.is_overloaded(&key) || stub.bounds.len() != type_params.len() { continue }
             let mut result = &stub.ty;
             while let Ty::Fun(_, next) = result { result = next }
-            if let Some((Ty::Var(y), Ty::Var(s), Ty::Var(r))) = Self::coroutine_parts(result) {
-                self.forward_generators.insert(stub.bounds[0], ForwardGenerator {
-                    slots: [y, s, r], uses: Vec::new(),
-                });
-            }
+            let slots = match (*is_coro, Self::coroutine_parts(result), result) {
+                (true, Some((Ty::Var(y), Ty::Var(s), Ty::Var(r))), _) => vec![y, s, r],
+                (false, _, Ty::Var(r)) => vec![*r],
+                _ => continue,
+            };
+            self.forward_generators.insert(stub.bounds[0], ForwardGenerator { slots, uses: Vec::new() });
         }
     }
 

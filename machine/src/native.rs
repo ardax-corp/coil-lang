@@ -134,6 +134,10 @@ pub struct NativeCtx {
     /// (docs/internals/coil-runtime-aot.md): its heap region, size classes
     /// and tables. Null under this runtime.
     pub rt: *mut u8,
+    /// The yield area: the words a local generator yields beside its
+    /// yield's own word (MIR `YieldWord`), which its resumer reads right
+    /// after the resume (`ResumeWord`), leaving zero.
+    pub yield_more: [u64; common::YIELD_MORE_WORDS],
 }
 
 /// Slots of [`NativeCtx::fn_cache`].
@@ -494,6 +498,18 @@ pub const NATIVE_CTX_RET_HI: i32 = std::mem::offset_of!(NativeCtx, ret_hi) as i3
 /// Byte offset of [`NativeCtx::bail`].
 pub const NATIVE_CTX_BAIL: i32 = 0;
 
+/// Byte offset of [`NativeCtx::yield_more`].
+pub const NATIVE_CTX_YIELD_MORE: i32 = std::mem::offset_of!(NativeCtx, yield_more) as i32;
+
+thread_local! {
+    /// The yield area between a generator and its resumer when they run
+    /// on contexts of their own: a yield copies its context's area here
+    /// and a resume copies it into the resumer's ([`coil_native_resume`]).
+    /// The MIR interpreter's `YieldWord` / `ResumeWord` use it directly.
+    pub static YIELD_MORE: std::cell::Cell<[u64; common::YIELD_MORE_WORDS]> =
+        const { std::cell::Cell::new([0; common::YIELD_MORE_WORDS]) };
+}
+
 /// Byte offset of [`NativeCtx::trap`].
 pub const NATIVE_CTX_TRAP: i32 = std::mem::offset_of!(NativeCtx, trap) as i32;
 
@@ -711,6 +727,24 @@ pub static COIL_WASM_DIRECT: [WasmDirect; WASM_DIRECT_LEN] = {
 #[cfg(target_family = "wasm")]
 #[unsafe(no_mangle)]
 pub static COIL_WASM_ABI: [u32; WASM_ABI.len()] = WASM_ABI;
+
+/// What starts [`COIL_WASM_MARKS`].
+pub const WASM_MARKS_MAGIC: &[u8; 16] = b"coil-wasm-marks1";
+
+/// Where [`COIL_WASM_ABI`] and [`COIL_WASM_DIRECT`] are, after
+/// [`WASM_MARKS_MAGIC`], for packaging to find in a runner whose link
+/// exports no data (Emscripten's: a WASI one exports both).
+#[cfg(target_family = "wasm")]
+#[repr(C)]
+pub struct WasmMarks {
+    pub magic: [u8; 16],
+    pub abi: &'static [u32; WASM_ABI.len()],
+    pub direct: &'static [WasmDirect; WASM_DIRECT_LEN],
+}
+
+/// The runner's [`WasmMarks`] (`coil-embed` keeps it).
+#[cfg(target_family = "wasm")]
+pub static COIL_WASM_MARKS: WasmMarks = WasmMarks { magic: *WASM_MARKS_MAGIC, abi: &COIL_WASM_ABI, direct: &COIL_WASM_DIRECT };
 /// Byte offset of [`NativeCtx::stack_limit`].
 pub const NATIVE_CTX_STACK_LIMIT: i32 = 8;
 
@@ -761,6 +795,7 @@ impl NativeCtx {
             fn_cache: [[0; 2]; FN_CACHE_SLOTS],
             hash_seed: crate::hash_seed::seed(),
             rt: std::ptr::null_mut(),
+            yield_more: [0; common::YIELD_MORE_WORDS],
         }
     }
 
@@ -1026,9 +1061,9 @@ pub struct NativeSite {
 /// (`Arc`) by every machine that runs the program.
 #[derive(Default)]
 pub struct NativeCode {
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     synchronous_drops: Vec<(NativeEntry, Vec<u32>, Option<u32>)>,
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     pub(crate) synchronous_birth: bool,
     /// `by_pc[pc]` is `index + 1` into `entries`, or `0`.
     by_pc: Vec<u32>,
@@ -1054,7 +1089,7 @@ pub struct NativeCode {
 }
 
 impl NativeCode {
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     /// # Safety
     /// The loader must verify each entry against the retained program, including
     /// its compiled slot, all direct callees and the complete list of static
@@ -1069,12 +1104,12 @@ impl NativeCode {
         self
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     pub(crate) fn reads_drop_fields(&self) -> bool {
         self.synchronous_drops.iter().any(|(_, _, last)| last.is_some())
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     pub(crate) fn synchronous_drop(&self, pc: u32, len: usize, fields: usize) -> bool {
         let Some(e) = self.entry_ref(pc as usize) else { return false };
         self.synchronous_drops.iter().any(|(b, slots, last)| {
@@ -1128,9 +1163,9 @@ impl NativeCode {
             }
         }
         Self {
-            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
             synchronous_drops: Vec::new(),
-            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
             synchronous_birth: false,
             by_pc, fast, entries: kept, sites, complete: true, mir_parks: false, keep: None, strategy,
             #[cfg(not(target_family = "wasm"))]
@@ -1332,9 +1367,9 @@ pub(crate) struct ParkedCall {
     // YieldHomes moves to the coroutine. Keep only its identity for
     // comparison, never a second view from which to read the frame.
     yield_receipt: Option<(std::num::NonZeroUsize, (u64, u64))>,
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     generation: u64,
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     roots: Option<Box<crate::conservative::wasi::YieldRoots>>,
     entry: NativeEntry,
     /// Why it parked (`PARK_*`).
@@ -1393,43 +1428,43 @@ impl ParkedCall {
         (self.kind == PARK_WAIT).then_some(self.state as usize)
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     pub(crate) fn park_id(&self, entry: &NativeEntry, kind: u64) -> Option<(u64, usize)> {
         (self.kind == kind && self.generation != 0 && !self.state.is_null()
             && self.entry.pc == entry.pc && self.entry.data == entry.data)
             .then_some((self.generation, self.state as usize))
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     pub(crate) fn inventory(&self, operand: u64) -> Option<(usize, &[u64])> {
         let r = self.roots.as_ref()?;
         if r.identity() != (self.generation, self.state as usize) { return None }
         r.inventory(self.kind, operand)
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     pub(crate) fn wait_arg(&self) -> Option<i64> {
         if self.kind != PARK_WAIT { return None }
         self.roots.as_ref()?.wait_arg
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     pub(crate) fn yield_identity(&self) -> Option<(u64, usize)> {
         let id = (self.generation, self.state as usize);
         (self.kind == PARK_YIELD && self.roots.as_ref()?.identity() == id).then_some(id)
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     pub(crate) fn delegation(&self) -> Option<crate::conservative::yields::Delegation> {
         self.roots.as_ref()?.delegation
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     pub(crate) fn mixed_yield(&self) -> bool {
         self.roots.as_ref().is_some_and(|r| r.mixed_yield)
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     pub(crate) fn append_park(
         &self, entry: &NativeEntry, view: (u64, u64), wait_arg: Option<i64>, active: usize,
         set: &mut crate::conservative::yields::YieldSet, words: &mut Vec<u64>,
@@ -1473,11 +1508,11 @@ impl ParkedCall {
     /// Go on, in the way `how` says (`RESUME_*`) with `word`.
     pub(crate) fn resume(mut self, word: u64, how: u64, env: &NativeEnv) -> NativeOutcome {
         let entry = self.entry;
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
         drop(self.roots.take());
         let state = std::mem::replace(&mut self.state, std::ptr::null_mut());
         run_call(&entry, &[], Some((state, word, how)), env,
-            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
             matches!(self.kind, PARK_WAIT | PARK_BELOW),
         )
     }
@@ -1520,7 +1555,7 @@ fn suspended_yield_requires_the_original_homes_and_live_publication() {
 
 impl Drop for ParkedCall {
     fn drop(&mut self) {
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
         drop(self.roots.take());
         if !self.state.is_null() {
             // SAFETY: it never runs again.
@@ -1552,16 +1587,16 @@ pub unsafe fn raise_cancel(ctx: *mut NativeCtx) {
 /// Run `entry` with `args`.
 pub(crate) fn call(entry: &NativeEntry, args: &[u64], env: &NativeEnv) -> NativeOutcome {
     run_call(entry, args, None, env,
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
         false,
     )
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+#[cfg(not(all(target_arch = "wasm32", target_family = "wasm")))]
 pub(crate) use call as call_task;
 
 /// The scheduler can park even a plain task body with no generator yield.
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
 pub(crate) fn call_task(entry: &NativeEntry, args: &[u64], env: &NativeEnv) -> NativeOutcome {
     run_call(entry, args, None, env, true)
 }
@@ -1570,7 +1605,7 @@ pub(crate) fn call_task(entry: &NativeEntry, args: &[u64], env: &NativeEnv) -> N
 #[inline(never)]
 fn run_call(
     entry: &NativeEntry, args: &[u64], resume: Option<(*mut std::ffi::c_void, u64, u64)>, env: &NativeEnv,
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))] task: bool,
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))] task: bool,
 ) -> NativeOutcome {
     let marker = 0u8;
     let sp = std::ptr::addr_of!(marker) as u64;
@@ -1615,9 +1650,9 @@ fn run_call(
     let cancel = crate::thread::CallGuard::enter(&raw mut ctx.stack_limit);
     // SAFETY: the backend compiled `entry` for exactly `arity` argument
     // words, which `args` holds; `ctx` outlives the call.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+    #[cfg(not(all(target_arch = "wasm32", target_family = "wasm")))]
     let out = unsafe { (entry.entry)(&mut ctx, args.as_ptr()) };
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     let (out, generation, roots) = {
         let ptr = &raw mut ctx;
         let invoke = || unsafe { (entry.entry)(ptr, args.as_ptr()) };
@@ -1646,9 +1681,9 @@ fn run_call(
             } else {
                 None
             },
-            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
             generation,
-            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
             roots,
             entry: *entry, kind: ctx.park_kind, state: ctx.parked, free, homes,
         };
@@ -2586,7 +2621,7 @@ unsafe fn note_alloc(ctx: *mut NativeCtx, heap: &crate::memory::Heap) {
 /// once the frame's counts after the op are settled.
 unsafe fn note_drops(ctx: *mut NativeCtx) {
     if let Some(heap) = unsafe { heap(ctx) }
-        && (heap.drops_due() || unsafe { (*ctx).has_finalizers } != 0 && !heap.counting.pending.borrow().is_empty())
+        && (heap.drops_due() || heap.any_finalizer_type() && !heap.counting.pending.borrow().is_empty())
     {
         unsafe { (*ctx).gc_due = 1 };
     }
@@ -3871,6 +3906,7 @@ pub unsafe extern "C" fn coil_native_resume(ctx: *mut NativeCtx, handle: u64, se
     // SAFETY: `machine` is the live machine `host` was made for.
     let out = unsafe { resume(machine, ctx, handle, send, &mut panicked) };
     let c = unsafe { &mut *ctx };
+    c.yield_more = YIELD_MORE.take();
     if panicked {
         c.trap = TRAP_PANICKED;
         return unsafe { bail(ctx) };
@@ -4076,6 +4112,8 @@ impl YieldHomes {
 /// `ctx` is the yielding generator's live [`NativeCtx`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_yield(ctx: *mut NativeCtx, value: u64) -> u64 {
+    // SAFETY: the caller's.
+    YIELD_MORE.set(std::mem::take(unsafe { &mut (*ctx).yield_more }));
     if parks() {
         let c = unsafe { &mut *ctx };
         c.park = PARK_YIELD;

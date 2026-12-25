@@ -171,7 +171,7 @@ pub fn offer(bytes: &[u8], table: &[u8]) -> Option<Vec<u8>> {
     Some(rows)
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
 pub fn install(
     bytes: &[u8],
     memory: common::MemoryStrategy,

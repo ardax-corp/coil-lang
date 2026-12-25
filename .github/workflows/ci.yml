@@ -493,6 +493,9 @@ jobs:
     name: wasm codegen parity
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      # The Emscripten release the browser runner is built with.
+      EMSDK_VERSION: 7.0.5
     steps:
       - uses: actions/checkout@v4
       - *pick-stdlib
@@ -516,6 +519,7 @@ jobs:
         run: |
           cargo build --release -p coil
           cargo build --release --target wasm32-wasip1 -p coil-embed
+          python3 scripts/wasm/build_runner_object.py
 
       # `coil package --target wasm32-wasip1`: examples packaged with the
       # wasm32-wasip1 coil-embed run under Node as they do natively.
@@ -530,6 +534,33 @@ jobs:
           python3 scripts/wasm_codegen_parity.py target/release/coil \
             target/wasm32-wasip1/release/coil-embed.wasm tests \
             --root examples/src --root .deps/coil-stdlib/src
+
+      # `coil package --target wasm32-unknown-emscripten`, for the browser
+      # (docs/internals/wasm.md, "Emscripten"): the runner linked by emcc,
+      # examples run under Node as they do natively, a frame loop driven as
+      # the packaged page drives it, and C linked in by emcc.
+      - name: Cache emsdk
+        if: ${{ !cancelled() }}
+        uses: actions/cache@v4
+        with:
+          path: ~/emsdk
+          key: emsdk-${{ env.EMSDK_VERSION }}
+
+      - name: Package for wasm32-unknown-emscripten
+        if: ${{ !cancelled() }}
+        run: |
+          if [ ! -x ~/emsdk/emsdk ]; then
+            git clone --depth 1 https://github.com/emscripten-core/emsdk ~/emsdk
+          fi
+          ~/emsdk/emsdk install "$EMSDK_VERSION"
+          ~/emsdk/emsdk activate "$EMSDK_VERSION"
+          source ~/emsdk/emsdk_env.sh
+          rustup target add wasm32-unknown-emscripten
+          cargo clippy --target wasm32-unknown-emscripten -p coil-embed -- -D warnings
+          cargo build --release --target wasm32-unknown-emscripten -p coil-embed
+          python3 scripts/wasm/build_runner_object.py --triple wasm32-unknown-emscripten
+          scripts/wasm/emscripten_smoke.sh target/release/coil \
+            target/wasm32-unknown-emscripten/release/coil_embed.wasm .deps/coil-stdlib/src
 
 
   # ────────────────────────────────── Windows ──────────────────────────────────

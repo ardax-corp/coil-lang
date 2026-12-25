@@ -1,0 +1,43 @@
+// @expected E0134
+// A default trait method whose receiver's impl prints is not pure at that
+// type, also through another default, so a `const` reaching it is refused
+// (#3639).
+use io::{stdout, write};
+use string::to_bytes;
+
+trait Weigh<S> {
+    fn weight(S x) -> int {}
+
+    fn heavy(S x) -> bool {
+        return x.weight() > 3;
+    }
+
+    fn level(S x) -> int {
+        if x.heavy() {
+            return 2;
+        }
+        return 1;
+    }
+}
+
+enum Sh {
+    A,
+    B(int),
+}
+
+impl Weigh for Sh {
+    pub fn weight(Sh s) -> int {
+        let _ = write(stdout(), to_bytes("weighing"));
+        return 1;
+    }
+}
+
+fn f0() -> int {
+    return Sh::B(4).level();
+}
+
+const CK: int = f0();
+
+fn main() {
+    let x = CK;
+}
