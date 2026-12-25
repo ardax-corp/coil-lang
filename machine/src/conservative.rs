@@ -405,12 +405,12 @@ fn spill_registers() -> [u64; 12] {
     regs
 }
 
-#[cfg(any(test, all(target_arch = "wasm32", target_os = "wasi")))]
+#[cfg(any(test, all(target_arch = "wasm32", target_family = "wasm")))]
 pub(crate) mod yields;
 
 // Finish all fallible storage acquisition before entering the collector.
 // This is host scratch only, never allocated through the managed heap.
-#[cfg(any(test, all(target_arch = "wasm32", target_os = "wasi")))]
+#[cfg(any(test, all(target_arch = "wasm32", target_family = "wasm")))]
 fn active_buffer(regs: usize, scratch: usize, limit: usize) -> Option<Vec<u64>> {
     let n = regs.checked_add(scratch)?;
     if n > limit { return None }
@@ -419,7 +419,7 @@ fn active_buffer(regs: usize, scratch: usize, limit: usize) -> Option<Vec<u64>> 
     Some(words)
 }
 
-#[cfg(any(test, all(target_arch = "wasm32", target_os = "wasi")))]
+#[cfg(any(test, all(target_arch = "wasm32", target_family = "wasm")))]
 fn copy_active(regs: &[u64], scratch: &[u64], limit: usize) -> Option<Vec<u64>> {
     let mut words = active_buffer(regs.len(), scratch.len(), limit)?;
     words.extend_from_slice(regs);
@@ -440,14 +440,14 @@ fn active_snapshot_is_all_or_nothing() {
 
 // A wide spill is written synchronously by generated Wasm, before any
 // host invocation. Never borrow this vector across that invocation.
-#[cfg(any(test, all(target_arch = "wasm32", target_os = "wasi")))]
+#[cfg(any(test, all(target_arch = "wasm32", target_family = "wasm")))]
 #[derive(Default)]
 struct WideSpill {
     words: Vec<u64>,
     pending: Option<(usize, u32)>,
 }
 
-#[cfg(any(test, all(target_arch = "wasm32", target_os = "wasi")))]
+#[cfg(any(test, all(target_arch = "wasm32", target_family = "wasm")))]
 impl WideSpill {
     fn reserve(&mut self, key: (usize, u32), n: usize, limit: usize) -> Option<*mut u64> {
         self.pending = None;
@@ -491,7 +491,7 @@ fn wide_spill_requires_the_exact_one_shot_loan() {
 
 /// One synchronous WASI collection at an approved boundary. Never expose
 /// borrowed storage across a host call or reuse it for a later safepoint.
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
 pub mod wasi {
     use crate::native::NativeCtx;
     use std::cell::Cell;

@@ -594,7 +594,7 @@ impl Heap {
         // Only opt a fully bound synchronous program into traced boxes.
         // Legacy code can drain counted boxes outside collection, but its
         // callback-free sweeps cannot release the equivalent traced boxes.
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
         let open = open && !(super::capabilities(self.memory).traces
             && self.slab_code().is_some_and(|code| {
                 code.synchronous_birth && (!code.reads_drop_fields() || self.scalar_drop_layouts())
@@ -691,7 +691,7 @@ impl Heap {
     // Field-reading bodies can be syntactically eligible on a class
     // with other managed fields. Keep its existing allocation route:
     // a non-leaf cannot be admitted by the synchronous sweep.
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     fn scalar_drop_layouts(&self) -> bool {
         !self.finalizer_types.is_empty() && self.finalizer_types.iter().enumerate().all(|(word, &bits)| {
             let mut rest = bits;
@@ -1571,7 +1571,7 @@ impl Heap {
     /// ([`crate::native::NativeCode::strategy`]) or the embedded Coil slab.
     pub fn set_strategy(&mut self, code: &std::sync::Arc<crate::native::NativeCode>) {
         self.slab.set_code(code);
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
         self.sync_inline_gate();
         let table = code.strategy();
         self.strategy = table;
@@ -2021,7 +2021,7 @@ impl Heap {
         self.class_plain_at = self.class_plain.as_ptr() as u64;
         self.class_plain_len = self.class_plain.len() as u64;
         // Both the registered type set and the class table refresh here.
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
         self.sync_inline_gate();
     }
 

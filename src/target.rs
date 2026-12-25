@@ -28,6 +28,9 @@ pub enum Os {
     Ios,
     /// WASI (`wasm32-wasip1`): no native code, the MIR interpreter.
     Wasi,
+    /// Emscripten (`wasm32-unknown-emscripten`): a WebAssembly module and
+    /// the JavaScript that loads it, for a browser or Node.
+    Emscripten,
 }
 
 /// A CPU architecture `coil package` can build for.
@@ -52,6 +55,8 @@ pub enum Env {
     Bionic,
     /// WASI preview 1.
     Wasi,
+    /// Emscripten's libc and JavaScript.
+    Emscripten,
 }
 
 /// How lld links a target: its driver (`-flavor`) and mode.
@@ -110,6 +115,7 @@ pub const TARGETS: &[Target] = &[
     Target { triple: "aarch64-apple-ios-sim", os: Os::Ios, arch: Arch::Aarch64, env: Env::AppleSim, cross: None },
     Target { triple: "x86_64-pc-windows-msvc", os: Os::Windows, arch: Arch::X86_64, env: Env::Msvc, cross: None },
     Target { triple: "wasm32-wasip1", os: Os::Wasi, arch: Arch::Wasm32, env: Env::Wasi, cross: None },
+    Target { triple: "wasm32-unknown-emscripten", os: Os::Emscripten, arch: Arch::Wasm32, env: Env::Emscripten, cross: None },
 ];
 
 /// The triple `coil` itself was built for.
@@ -200,6 +206,7 @@ impl Target {
             Os::Android => "android",
             Os::Ios => "ios",
             Os::Wasi => "wasi",
+            Os::Emscripten => "emscripten",
         }
     }
 
@@ -212,11 +219,17 @@ impl Target {
         }
     }
 
+    /// Whether a program for it is a WebAssembly module, which runs MIR on
+    /// the interpreter and code `coil_wasm` compiles, not native code.
+    pub fn is_wasm(self) -> bool {
+        self.arch == Arch::Wasm32
+    }
+
     /// What an executable's file name ends with.
     pub fn exe_suffix(self) -> &'static str {
         match self.os {
             Os::Windows => ".exe",
-            Os::Wasi => ".wasm",
+            Os::Wasi | Os::Emscripten => ".wasm",
             _ => "",
         }
     }
@@ -239,7 +252,7 @@ impl Target {
             Os::Windows => format!("{stem}.dll"),
             Os::Macos | Os::Ios => format!("lib{stem}.dylib"),
             Os::Linux | Os::Android => format!("lib{stem}.so"),
-            Os::Wasi => format!("{stem}.wasm"),
+            Os::Wasi | Os::Emscripten => format!("{stem}.wasm"),
         }
     }
 
@@ -671,13 +684,13 @@ fn target_state(target: Target) -> TargetState {
     if target.os == Os::Ios {
         return state(String::new(), true, "`--emit lib`: Xcode links the app");
     }
-    if target.cross.is_none() && target.os != Os::Wasi {
+    if target.cross.is_none() && !target.is_wasm() {
         return state(String::new(), false, "builds only on its own host");
     }
     let dirs = target.kit_dirs();
     let Some(dir) = dirs.iter().find(|d| d.join("kit.toml").is_file()) else {
-        // A WASI kit is its runner; `kit.toml` is optional there.
-        if target.os == Os::Wasi
+        // A wasm kit is its runner; `kit.toml` is optional there.
+        if target.is_wasm()
             && let Some(runner) = find_kit_file(target.triple, &target.runner())
         {
             return state(runner.parent().map(|d| d.display().to_string()).unwrap_or_default(), true, "");

@@ -434,9 +434,8 @@ fn env_of(r: &Runner, custom_strategy: bool) -> Result<emit::Env, String> {
         }
         helpers.insert(emit::WIDE_STORE, idx);
     }
-    let abi_global = r.global("COIL_WASM_ABI")?;
-    let abi_at = r.global_i32.get(abi_global as usize).copied().flatten().ok_or("the runner's `COIL_WASM_ABI` has no address")?;
-    let abi = r.memory_at(abi_at as u32, 4 * machine::native::WASM_ABI.len())?;
+    let abi_at = data_address(r, "COIL_WASM_ABI", 0)?;
+    let abi = r.memory_at(abi_at, 4 * machine::native::WASM_ABI.len())?;
     let abi: Vec<u32> = abi.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
     if abi[0] != machine::native::WASM_ABI_VERSION {
         return Err(format!("the runner's compiled-code ABI is version {}, this coil's {}", abi[0], machine::native::WASM_ABI_VERSION));
@@ -444,6 +443,19 @@ fn env_of(r: &Runner, custom_strategy: bool) -> Result<emit::Env, String> {
     let direct = direct_natives(r, abi[37] as usize)?;
     let data_at = u32::try_from(r.memory_pages * 65536 + u64::from(TABLE_DATA)).map_err(|_| "the runner's memory is too large")?;
     env_from_abi(&abi, helpers, direct, Globals { custom_strategy, fold_mul: r.next_func(), depth: r.n_globals, sp: r.global("__stack_pointer")?, data_at })
+}
+
+/// The address of the runner's data `name`: its export, else the `k`th
+/// address after `machine::native::WASM_MARKS_MAGIC` (a runner whose link
+/// exports no data: Emscripten's).
+fn data_address(r: &Runner, name: &str, k: u32) -> Result<u32, String> {
+    if let Ok(g) = r.global(name) {
+        return r.global_i32.get(g as usize).copied().flatten().map(|a| a as u32).ok_or_else(|| format!("the runner's `{name}` has no address"));
+    }
+    let magic = machine::native::WASM_MARKS_MAGIC;
+    let marks = r.find_data(magic).ok_or_else(|| format!("the runner does not export `{name}` (build it again from this coil's sources)"))?;
+    let at = r.memory_at(marks + magic.len() as u32 + 4 * k, 4)?;
+    Ok(u32::from_le_bytes(at.try_into().expect("four bytes")))
 }
 
 /// Where a module's own functions and globals are.
@@ -513,8 +525,7 @@ pub fn direct_ok(hosts: &[machine::native::DirectHost], id: usize) -> bool {
 /// words, count) -> word`).
 fn direct_natives(r: &Runner, n: usize) -> Result<HashMap<u16, u32>, String> {
     let mut out = HashMap::new();
-    let at = r.global("COIL_WASM_DIRECT")?;
-    let at = r.global_i32.get(at as usize).copied().flatten().ok_or("the runner's `COIL_WASM_DIRECT` has no address")? as u32;
+    let at = data_address(r, "COIL_WASM_DIRECT", 1)?;
     let table = r.memory_at(at, 12 * n)?;
     let word = |i: usize| u32::from_le_bytes(table[i * 4..i * 4 + 4].try_into().expect("four bytes"));
     let hosts = machine::native::direct_host_natives();

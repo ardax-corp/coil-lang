@@ -118,9 +118,14 @@ fn fold_branches(f: &mut MirFunc, folded: &HashMap<ValueId, bool>) {
             changed = true;
         }
     }
-    if !changed {
-        return;
+    if changed {
+        prune_unreachable(f);
     }
+}
+
+/// Drop the blocks no path from the entry reaches any more (a branch made
+/// a jump left them behind) and the φ inputs from them.
+pub(super) fn prune_unreachable(f: &mut MirFunc) {
     let mut reach = vec![false; f.blocks.len()];
     let mut stack = vec![f.entry];
     while let Some(b) = stack.pop() {

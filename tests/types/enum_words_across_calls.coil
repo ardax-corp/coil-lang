@@ -1,0 +1,171 @@
+// Enums with payloads crossing direct calls as their words: each
+// variant's payload words (overlaid where the variants agree on a word's
+// type) and a tag word, with no object made for the call. Covers tuple
+// and number variants, nested enums (`Result<Option<int>, E>`), payloads
+// of different word types, strings and class references in a variant,
+// three variants, an enum argument, and a value picked by a branch.
+use tests::assert;
+use string::format;
+
+enum E {
+    Bad(int),
+    Worse,
+}
+
+enum Two {
+    P(int, int),
+    N(int),
+}
+
+enum Mixed {
+    F(float),
+    I(int, int),
+    S(string),
+    Nothing,
+}
+
+class Cell {
+    pub v: int,
+}
+
+enum Held {
+    One(Cell),
+    Two(Cell, int),
+    Empty,
+}
+
+#[inline(never)]
+fn two(int i) -> Two {
+    if i < 0 {
+        return Two::N(i);
+    }
+    return Two::P(i, i + 1);
+}
+
+#[inline(never)]
+fn nested(int i) -> Result<Option<int>, E> {
+    if i < 0 {
+        return Err(E::Bad(i));
+    }
+    if i == 7 {
+        return Err(E::Worse);
+    }
+    if i % 3 == 0 {
+        return Ok(None);
+    }
+    return Ok(Some(i));
+}
+
+#[inline(never)]
+fn mixed(int i) -> Mixed {
+    if i % 4 == 0 {
+        return Mixed::F((i as float) / 2.0);
+    }
+    if i % 4 == 1 {
+        return Mixed::I(i, -i);
+    }
+    if i % 4 == 2 {
+        return Mixed::S(format("s%i", i));
+    }
+    return Mixed::Nothing;
+}
+
+#[inline(never)]
+fn held(int i) -> Held {
+    if i % 3 == 0 {
+        return Held::One(new Cell(i));
+    }
+    if i % 3 == 1 {
+        return Held::Two(new Cell(i), i * 2);
+    }
+    return Held::Empty;
+}
+
+#[inline(never)]
+fn picked(int i) -> Two {
+    let t = if i % 2 == 0 {
+        Two::P(i, 0)
+    } else {
+        Two::N(-i)
+    };
+    return t;
+}
+
+#[inline(never)]
+fn sum_two(Two t) -> int {
+    return match t {
+        Two::P(a, b) => a + b,
+        Two::N(n) => n,
+    };
+}
+
+#[inline(never)]
+fn describe(Mixed m) -> string {
+    return match m {
+        Mixed::F(x) => format("f%f", x),
+        Mixed::I(a, b) => format("i%i,%i", a, b),
+        Mixed::S(s) => s,
+        Mixed::Nothing => "none",
+    };
+}
+
+test("a tuple variant beside a number variant") {
+    let s = 0;
+    for i in -3..4 {
+        match two(i) {
+            Two::P(a, b) => {
+                s = s + a + b;
+            },
+            Two::N(n) => {
+                s = s + n * 10;
+            },
+        }
+    }
+    assert!(s == -60 + 16);
+}
+
+test("a nested enum in a result") {
+    let out = "";
+    for i in -1..9 {
+        let r = match nested(i) {
+            Ok(Some(v)) => format("some%i", v),
+            Ok(None) => "none",
+            Err(E::Bad(n)) => format("bad%i", n),
+            Err(E::Worse) => "worse",
+        };
+        out = out + r + " ";
+    }
+    assert!(out == "bad-1 none some1 some2 none some4 some5 none worse some8 ");
+}
+
+test("payloads of different word types") {
+    let out = "";
+    for i in 0..8 {
+        out = out + describe(mixed(i)) + " ";
+    }
+    assert!(out == "f0.0 i1,-1 s2 none f2.0 i5,-5 s6 none ");
+}
+
+test("class references in a variant") {
+    let s = 0;
+    for i in 0..9 {
+        match held(i) {
+            Held::One(c) => {
+                s = s + c.v;
+            },
+            Held::Two(c, k) => {
+                s = s + c.v + k;
+            },
+            Held::Empty => {},
+        }
+    }
+    assert!(s == 9 + 3 * 12);
+}
+
+test("an enum argument and a branch's enum") {
+    let s = 0;
+    for i in 0..6 {
+        s = s + sum_two(picked(i)) + sum_two(two(i - 3));
+    }
+    assert!(s == -3 - 6 + 9);
+}

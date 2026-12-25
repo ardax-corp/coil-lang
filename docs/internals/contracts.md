@@ -158,6 +158,26 @@ is assigned again, so `i < 0 || i >= n` is one compare.
 There is no clause the compiler trusts without checking: a wrong one would
 turn a range check into an out-of-bounds access.
 
+### Covered checks
+
+A checked clause is a branch in MIR, so what it holds decides the body's
+own tests of the same values: past `requires n >= 1`, `if n < 1 { … }`
+never holds and `n > 0` always does. MIR `cond_fold` ([mir.md](mir.md),
+"Compares") folds those, and so does a caller's test of what a callee
+ensures (`let p = pos(x); if p <= 0`), inlined or not. It folds only what
+a check actually in the code proves: at `--contracts=off` nothing is.
+
+The checker warns about such a test (E0157, "this check never holds" or
+"always holds", `typechecking/covered_checks.rs`) at every level, since
+the clause says the case cannot happen whether or not it is checked. The
+warning is narrow so that it never names a test that can go either way:
+`int` parameters and locals bound to a direct call of a function of the
+same module that returns `int` and is declared once; clauses and tests
+that compare one name with an integer literal (a clause's `&&` splits);
+only `if` conditions among the body's own statements, up to the first
+statement that may assign or rebind the name (a `match`, an `if let`, a
+nested function or a closure parameter counts as rebinding).
+
 ## Trait methods
 
 A trait method's `requires` and `ensures` hold for every impl of it.

@@ -21,7 +21,7 @@ use crate::{Body, reg};
 pub(crate) unsafe extern "C" fn entry(ctx: *mut NativeCtx, args: *const u64) -> u64 {
     // SAFETY: the ordinary entry has no caller handoff.
     unsafe {
-        enter(ctx, args, #[cfg(all(target_arch = "wasm32", target_os = "wasi"))] None)
+        enter(ctx, args, #[cfg(all(target_arch = "wasm32", target_family = "wasm"))] None)
     }
 }
 
@@ -29,7 +29,7 @@ pub(crate) unsafe extern "C" fn entry(ctx: *mut NativeCtx, args: *const u64) -> 
 // can supply a handoff, before any child instructions have executed.
 pub(crate) unsafe fn enter(
     ctx: *mut NativeCtx, args: *const u64,
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))] mixed: Option<Box<crate::wasi_chain::Handoff>>,
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))] mixed: Option<Box<crate::wasi_chain::Handoff>>,
 ) -> u64 {
     // SAFETY: as this function's.
     unsafe {
@@ -64,7 +64,7 @@ pub(crate) unsafe fn enter(
         // Another thread may poison the limit to cancel the call.
         let limit = std::sync::atomic::AtomicU64::from_ptr(&raw mut (*ctx).stack_limit).load(std::sync::atomic::Ordering::Relaxed);
         if (std::ptr::addr_of!(marker) as u64) < limit {
-            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
             drop(mixed);
             rt::coil_native_unwind(ctx, TRAP_STACK, u64::from(body.entry_site));
             return 0;
@@ -85,7 +85,7 @@ pub(crate) unsafe fn enter(
                     crate::debug::leave(&raw mut act);
                     out
                 } else {
-                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
                     {
                         act.mixed = mixed.or_else(|| crate::wasi_chain::Handoff::applied(&act, body, &*ctx));
                     }
@@ -93,7 +93,7 @@ pub(crate) unsafe fn enter(
                 }
             }
             false => {
-                #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
                 drop(mixed);
                 rt::coil_native_unwind(ctx, TRAP_STACK, u64::from(body.entry_site));
                 0
@@ -192,7 +192,7 @@ fn wait_mask_requires_the_whole_frame_in_the_shared_window() {
 unsafe fn parked_operand<'a>(
     a: &'a Activation, ctx: &NativeCtx, frames: impl Iterator<Item = &'a Frame>,
 ) -> Option<u64> {
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     if a.mixed.is_some() { return None }
     if !std::ptr::eq(a.ctx, ctx) || ctx.calls != 0 || a.site_record[0] != 0
         || !ctx.resume.is_null() || ctx.park != 0 || ctx.bail != 0
@@ -250,7 +250,7 @@ unsafe fn parked_operand<'a>(
 
 // SAFETY: finish just boxed this activation. Its compiled callee
 // belongs to that box and the enclosing direct caller is still live.
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
 unsafe fn offer_mir_wait(a: &Activation, c: &NativeCtx, record: u64) {
     let [frame] = a.frames.as_slice() else { return };
     let Some(child) = &a.callee else { return };
@@ -296,7 +296,7 @@ unsafe fn offer_mir_wait(a: &Activation, c: &NativeCtx, record: u64) {
 unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
     // SAFETY: the activation of the call `ctx` belongs to.
     unsafe {
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
         let record = (*ctx).calls;
         act.unlink();
         if act.parked {
@@ -322,7 +322,7 @@ unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
             }
             let parked = Box::into_raw(state);
             (*ctx).parked = parked.cast();
-            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
             if matches!((*ctx).park_kind, rt::PARK_YIELD | rt::PARK_WAIT) && machine::conservative::on() {
                 let a = &(*parked).act;
                 if let [frame] = a.frames.as_slice()
@@ -368,7 +368,7 @@ unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
                     }
                 }
             }
-            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
             if matches!((*ctx).park_kind, rt::PARK_WAIT | rt::PARK_BELOW)
                 && machine::conservative::on()
             {
@@ -522,7 +522,7 @@ thread_local! {
 /// of this sole frame in the package data, and its linked call record
 /// (null if the site has none). The caller has checked the Wasm budget
 /// and excluded mixed code before publishing a non-null spill.
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_wasi_collect_main_v1(
     ctx: *mut NativeCtx, pc: u64, layout: u64, words: *const u64, n: usize, record: *const u64,
@@ -535,7 +535,7 @@ pub unsafe extern "C" fn coil_wasi_collect_main_v1(
 /// As for coil_wasi_collect_main_v1, but outer is a dedicated two-word
 /// site record followed by n words. Only a direct main call to the
 /// verified leaf can link it. The leaf links record for its host call.
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_wasi_collect_pair_v1(
     ctx: *mut NativeCtx, pc: u64, layout: u64, outer: *const u64, n: usize, record: *const u64, leaf: u64,
@@ -544,7 +544,7 @@ pub unsafe extern "C" fn coil_wasi_collect_pair_v1(
     unsafe { collect_wasi(ctx, pc, layout, outer, n, record, Some(leaf)) }
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
 unsafe fn collect_wasi(
     ctx: *mut NativeCtx, pc: u64, layout: u64, words: *const u64, n: usize, record: *const u64, leaf: Option<u64>,
 ) -> u64 {
@@ -741,7 +741,7 @@ fn push(act: &mut Activation, body: &Body, homes: *mut u64) -> bool {
     let exec = body.exec();
     act.frames.push(Frame {
         body, base, block: exec.entry, ip: AT_BLOCK_START, homes,
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
         applied: None,
         parked_apply: None,
     });
@@ -843,7 +843,7 @@ enum Flow {
 unsafe fn unwind(act: *mut Activation, code: u64) -> u64 {
     // SAFETY: the running activation.
     unsafe {
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
         {
             (*act).mixed = None;
             let park = (*(*act).ctx).park != 0 && (*(*act).ctx).parked.is_null()
@@ -969,7 +969,7 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                     return unwind(act, TRAP_STACK);
                 }
                 if (*ctx).gc_due != 0 {
-                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
                     { (*act).mixed = None; }
                     rt::coil_native_collect(ctx);
                 }
@@ -1061,7 +1061,7 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                         // A `drop` this body's last owners left due runs
                         // before it returns, at the end of its scope (#3209).
                         if (*ctx).gc_due != 0 {
-                            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
                             { (*act).mixed = None; }
                             (*frame).ip = AT_BLOCK_START;
                             rt::coil_native_collect(ctx);
@@ -1153,7 +1153,7 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                     // Both the first incoming edge and later back edges
                     // poll here, after the identical move commit. Each
                     // consumes its own generation even on a runnable wait.
-                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
                     if let Some(mut ticket) = (*act).mixed.take()
                         && !DEBUG && machine::conservative::on()
                         && let Some((main, words, Some(depth))) = ticket.snapshot(&*act, body, &*ctx, true)
@@ -1168,7 +1168,7 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                         regs = (*act).regs.as_mut_ptr().add((*frame).base);
                         continue;
                     }
-                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
                     let _header = if e.back && !DEBUG && machine::conservative::on()
                         && (*ctx).has_finalizers == 0
                     {
@@ -1382,7 +1382,7 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
             {
                     let mut words = held.to_vec();
                     words.resize(cf.params.len().max(words.len()), 0);
-                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
                     let offer = if !args.is_empty() && args.len() == cf.params.len() && dest_hi.is_none() && dest_more.is_empty()
                         && machine::conservative::on()
                     {
@@ -1390,7 +1390,7 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                     } else {
                         None
                     };
-                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
                     let ancestor = if offer.is_none() && !args.is_empty() && args.len() == cf.params.len()
                         && dest_more.is_empty() && machine::conservative::on()
                     {
@@ -1399,7 +1399,7 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                     let saved = (*ctx).entry_data;
                     (*ctx).entry_data = 0;
                     let lo = entry(ctx, words.as_ptr());
-                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
                     drop((ancestor, offer));
                     (*ctx).entry_data = saved;
                     if (*ctx).bail != 0 {
@@ -1490,9 +1490,9 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                                 let (child, callers) = (*act).frames.split_last_mut().unwrap();
                                 let parent = callers.last().unwrap();
                                 let edge = Some((pc, parent.block, parent.ip));
-                                #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                                #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
                                 { child.applied = edge; }
-                                #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+                                #[cfg(not(all(target_arch = "wasm32", target_family = "wasm")))]
                                 { child.parked_apply = edge; }
                             }
                             return Flow::Entered;
@@ -1745,10 +1745,10 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
             MirInst::HostInvoke { dest, dest_hi, native_id, layout, args } => {
                 let argv = words!(args);
                 let invoke = || rt::coil_native_host(ctx, u64::from(*native_id), u64::from(*layout), argv, args.len() as u64);
-                #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
                 let collecting = args.is_empty() && machine::conservative::on()
                     && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id));
-                #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
                 let w = if collecting && let Some(mut ticket) = (*act).mixed.take() {
                     if let Some((main, words, depth)) = ticket.snapshot(&*act, body, &*ctx, false) {
                         if let Some(depth) = depth {
@@ -1799,7 +1799,7 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 } else {
                     invoke()
                 };
-                #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+                #[cfg(all(target_family = "wasm", not(target_family = "wasm")))]
                 let w = invoke();
                 #[cfg(not(target_family = "wasm"))]
                 let w = if args.is_empty() && rt::parks() && machine::conservative::on()
@@ -1937,9 +1937,9 @@ unsafe fn release_poll(act: *mut Activation, ctx: *mut NativeCtx) -> bool {
         if (*ctx).gc_due == 0 {
             return true;
         }
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
         { (*act).mixed = None; }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+        #[cfg(not(all(target_arch = "wasm32", target_family = "wasm")))]
         let _ = act;
         rt::coil_native_collect(ctx);
         (*ctx).bail == 0

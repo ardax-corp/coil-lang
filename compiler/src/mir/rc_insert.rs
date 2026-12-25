@@ -108,6 +108,28 @@ fn direct_wait_helpers(bodies: &[(Option<Label>, &mut MirFunc)], coros: &HashSet
     helpers
 }
 
+/// Drop the owning twins ([`owning_tail_twins`]) no call entered once
+/// counts were inserted (no caller's argument died there): nothing reaches
+/// them, and a wasm package would have to name each with an entry id.
+/// A twin that only calls itself is no more reached.
+pub fn drop_unused_twins(bodies: &mut Vec<super::native_capture::NativeBody>, owning: &HashMap<Label, Label>) {
+    let twins: HashSet<Label> = owning.values().copied().collect();
+    if twins.is_empty() {
+        return;
+    }
+    loop {
+        let mut used: HashSet<Label> = HashSet::new();
+        for b in bodies.iter() {
+            used.extend(b.mir.code_targets().into_iter().filter(|t| twins.contains(t) && Some(*t) != b.entry));
+        }
+        let before = bodies.len();
+        bodies.retain(|b| b.entry.is_none_or(|l| !twins.contains(&l) || used.contains(&l)));
+        if bodies.len() == before {
+            break;
+        }
+    }
+}
+
 /// A tail call hands its callee the frame, so the caller can release
 /// nothing after it: what it passes would leak. Each body a tail call
 /// targets that takes a parameter that may hold an object gets a twin

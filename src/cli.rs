@@ -820,7 +820,7 @@ impl RawCli {
                 target,
                 file,
             }) => {
-                let wasm = target.os == crate::target::Os::Wasi;
+                let wasm = target.is_wasm();
                 let filename = merge_entry(file, entry_flag.entry)?;
                 require_hy_entry(&filename)?;
                 if is_reserved(&filename) {
@@ -829,6 +829,7 @@ impl RawCli {
                 let out = output.unwrap_or_else(|| {
                     let stem = Path::new(&filename).file_stem().and_then(|s| s.to_str()).unwrap_or("a.out");
                     match emit {
+                        crate::package_app::Emit::Exe if target.os == crate::target::Os::Emscripten => format!("{stem}.html"),
                         crate::package_app::Emit::Exe if wasm => format!("{stem}.wasm"),
                         crate::package_app::Emit::Exe => stem.to_string(),
                         crate::package_app::Emit::Obj => format!("{stem}.o"),

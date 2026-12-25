@@ -769,10 +769,23 @@ branch), so an `Option` result goes as words only to callers that
 dissolve it. A `Result` is the same: an `Ok` of a fresh tuple, an `Err`
 (`payload | 1`), a call's or a parameter's words go in; its reads are an
 `Ok` item load, the tag test (`r & 1`, the flag's `not`) and the `Err`
-payload (`r ^ 1`, the shared word). A `Result` whose `Err` is a number
-is a boxed enum (`alloc.enum`, `jumpifmatch`), not a niche word, and
-stays an object. A switched tail call stays a tail call (the twin joins
-`tail_targets`).
+payload (`r ^ 1`, the shared word).
+
+Any other enum object (`alloc.enum`, read by `matchpayload` and
+`jumpifmatch`: a user enum with tuple variants, a `Result` whose `Err` is
+a number, `Result<Option<int>, E>`) goes as its variants' payload words
+and a tag word last (`Lay::variants`). A variant's payload words go from
+the first word where every variant's types agree (a number and a heap
+word share a `MaybeObj` word; a nested enum's or tuple's words keep their
+own types), else after the others; a word a variant leaves unused is `0`
+in it. A `jumpifmatch` compares the tag word with the variant's tag, and
+a payload read takes the words of the variant the `jumpifmatch` guarding
+it names (the one it feeds, or the arms on the one way into its block).
+So `enum Step { Move(int, int), Wait(int), Stop }` is three words and
+`Result<Option<int>, E>` with `enum E { Bad(int), Worse }` is three: the
+payload, the `Option`'s tag where `E`'s sits, the `Result`'s tag. An
+enum is never rebuilt from words either. A switched tail call stays a
+tail call (the twin joins `tail_targets`).
 
 Mono clones, method clones, raw trait instance methods and instance
 clones are ground bodies a direct `call` reaches, so they take and return
@@ -798,6 +811,7 @@ Hit benches: `examples/perf/wide_ret_option_tuple`,
 `examples/perf/wide_ret_kept`, `examples/perf/wide_generic_clone`,
 `examples/perf/wide_instance_args`, `examples/perf/wide_loop_carried`,
 `examples/perf/wide_heap_items`, `examples/perf/wide_option_param`,
+`examples/perf/wide_enum_variants`, `examples/perf/wide_nested_result`,
 `examples/perf/wide_nested`.
 
 ## Host calls

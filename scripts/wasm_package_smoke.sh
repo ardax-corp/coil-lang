@@ -658,6 +658,21 @@ else
   echo "ok   wide calls compile"
 fi
 
+# Bodies that own their parameters in native code (`$own` call twins):
+# each one a call enters has an entry id, so none is left to the
+# interpreter, a task's two-word `join` included.
+out="own_twins"
+if ! COIL_WASM_REFUSALS=1 "$coil" package --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+    -o "$out.wasm" "$root/scripts/wasm_own_twins.coil" 2> "$out.package.log"; then
+  echo "FAIL own twins: packaging failed"; cat "$out.package.log"; failed=1
+elif ! grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"; then
+  echo "FAIL own twins: bodies left to the interpreter:"; cat "$out.package.log"; failed=1
+elif [[ $(node_run "$out.wasm") != "3 3 4 40" ]]; then
+  echo "FAIL own twins: wrong output"; failed=1
+else
+  echo "ok   own twins compile"
+fi
+
 # C linked into the module (#3515): the C library and a static library,
 # with the runner's object beside the runner
 # (scripts/wasm/build_runner_object.py) and an lld at least as new as the

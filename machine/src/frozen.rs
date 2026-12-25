@@ -20,7 +20,7 @@ use std::sync::{Mutex, OnceLock};
 use common::Value;
 
 use crate::memory::Heap;
-use crate::thread::{ThreadErrorTag, portable_to_value, value_to_portable};
+use crate::thread::{ThreadErrorTag, portable_to_value};
 
 /// The arena: allocated once, leaked, and only written under [`ARENA`]'s
 /// lock. Readers on any thread go through [`arena_ref`], which the slab's
@@ -56,7 +56,9 @@ pub fn freeze(src: &Heap, v: Value) -> Result<Value, ThreadErrorTag> {
     if contains(v.bits()) || src.find_object_by_addr(v.bits()).is_none() {
         return Ok(v);
     }
-    let portable = value_to_portable(src, v)?;
+    // A copy even when `src` shares objects with threads: the caller's own
+    // object, marked shared, is no frozen value (#3661).
+    let portable = crate::thread::value_to_portable_copy(src, v)?;
     let a = arena();
     let _write = a.write.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the one writer, under `write`.
@@ -184,5 +186,21 @@ mod tests {
         for r in readers {
             assert_eq!(r.join().unwrap(), 4);
         }
+    }
+
+    /// Once the heap shares objects with threads (after the first spawn),
+    /// `freeze` still copies into the arena: it does not hand back the
+    /// caller's own object marked shared (#3661).
+    #[test]
+    fn freeze_after_the_first_spawn_still_copies() {
+        let mut heap = Heap::default();
+        let _ = heap.publish_for_threads();
+        let s = heap.alloc_string("leaf".to_string());
+        let leaf = Value::from(s.as_ptr() as *mut u8 as u64);
+        let (arr, _) = heap.alloc(ObjArray::from_values(vec![leaf], &heap), Object::Array);
+        let frozen = freeze(&heap, Value::from(arr.addr())).expect("freeze");
+        assert_ne!(frozen.bits(), arr.addr());
+        assert!(contains(frozen.bits()));
+        assert_ne!(arr.rc_count(), crate::memory::COUNT_IMMORTAL);
     }
 }

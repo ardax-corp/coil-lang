@@ -336,6 +336,9 @@ pub struct Checker {
     /// ([`crate::typechecking::control_flow::registers_signal_handlers`]):
     /// E0123 is not reported, since a stop runs those defers.
     pub(crate) program_signal_handlers: bool,
+    /// What each function of the file being checked ensures about its
+    /// `int` result ([`crate::typechecking::covered_checks::result_bounds`]).
+    pub(crate) result_bounds: HashMap<String, Vec<crate::typechecking::covered_checks::Bound>>,
     /// [`ModuleId`] for [`Self::current_module`].
     current_module_id: ModuleId,
 

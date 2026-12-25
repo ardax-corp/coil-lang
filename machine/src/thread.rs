@@ -1708,6 +1708,22 @@ pub fn value_to_portable(heap: &Heap, v: Value) -> Result<PortableValue, ThreadE
     encode_root(heap, v, false)
 }
 
+/// [`value_to_portable`] as a copy of the whole graph, never the shared
+/// word [`share_root`] would make of it: what `freeze` puts in the frozen
+/// arena (#3661). What is in the arena already still crosses as its word.
+pub(crate) fn value_to_portable_copy(heap: &Heap, v: Value) -> Result<PortableValue, ThreadErrorTag> {
+    if !is_immediate_value(heap, v) {
+        PORTABLE_ENCODE_COUNT.with(|c| {
+            c.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+    let mut cx = Encode {
+        visited: HashSet::default(),
+        statics: false,
+    };
+    encode_value(heap, v, &mut cx)
+}
+
 fn encode_root(heap: &Heap, v: Value, statics: bool) -> Result<PortableValue, ThreadErrorTag> {
     // A static stays each thread's own: copied.
     if !statics && let Some(w) = share_root(heap, v) {
