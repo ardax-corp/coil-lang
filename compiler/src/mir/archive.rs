@@ -48,7 +48,7 @@ const MAGIC: &[u8; 5] = common::MIR_SECTION_MAGIC;
 /// takes this format only: older sections' `kinds` words have one bit per
 /// type parameter. The older formats remain for tests of what their
 /// sections hold.
-const FORMAT: u8 = common::MIR_SECTION_YIELD_WORDS_FORMAT;
+const FORMAT: u8 = common::MIR_SECTION_SELECT_FORMAT;
 /// The format before two-bit `kinds` words (archive 8.4): `ExternCall`
 /// signatures carry struct layouts from it on.
 const FORMAT_STRUCTS: u8 = common::MIR_SECTION_EXTERN_STRUCT_FORMAT;
@@ -324,6 +324,8 @@ const I_VEC_LOOP_STOP: u8 = 66;
 const I_YIELD_SCALAR: u8 = 67;
 const I_YIELD_WORD: u8 = 68;
 const I_RESUME_WORD: u8 = 69;
+/// `Select` (archive 9.3, MIR section format 35): type, dest, cond, then, else.
+const I_SELECT: u8 = 70;
 
 const FFI_OPS: [MirFfiOp; 4] = [MirFfiOp::Load, MirFfiOp::Declare, MirFfiOp::Invoke, MirFfiOp::Addr];
 /// Deepest lane / vector expression tree a reader takes (a corrupt section
@@ -566,6 +568,14 @@ fn inst(w: &mut Writer, inst: &MirInst) {
             w.v(*dest);
             w.v(*lhs);
             w.v(*rhs);
+        }
+        MirInst::Select { dest, ty, cond, then, els } => {
+            w.u8(I_SELECT);
+            w.ty(*ty);
+            w.v(*dest);
+            w.v(*cond);
+            w.v(*then);
+            w.v(*els);
         }
         MirInst::Unary { dest, op, src } => {
             w.u8(I_UNARY);
@@ -1320,6 +1330,10 @@ fn read_inst(r: &mut Reader) -> Result<MirInst, String> {
             let ty = r.ty()?;
             MirInst::Cmp { op, ty, dest: r.v()?, lhs: r.v()?, rhs: r.v()? }
         }
+        I_SELECT => {
+            let ty = r.ty()?;
+            MirInst::Select { ty, dest: r.v()?, cond: r.v()?, then: r.v()?, els: r.v()? }
+        }
         I_UNARY => {
             let op = r.pick(&UNARY_OPS, "unary op")?;
             MirInst::Unary { op, dest: r.v()?, src: r.v()? }
@@ -1660,6 +1674,7 @@ mod tests {
             common::MIR_SECTION_COW_INDEX_FORMAT,
             common::MIR_SECTION_UNSIGNED_CMP_FORMAT,
             common::MIR_SECTION_NO_FORMAT_OP_FORMAT,
+            common::MIR_SECTION_REGION_ALLOCS_FORMAT,
         ] {
             let old = encode_as(std::slice::from_ref(&b), &HashMap::from([(b.name.clone(), 42)]), &scopes(), format);
             assert!(decode(&old).is_err(), "format {format}");

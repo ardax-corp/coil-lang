@@ -5,10 +5,15 @@ The current archive version is `ARCHIVE_MAJOR.ARCHIVE_MINOR` in
 additive change; any other change to the format bumps the major and resets the
 minor. A runtime loads an archive of its own major and a minor it knows, and no
 other: there are no legacy decoders. The format of the MIR section has a version of
-its own, `FORMAT` in `compiler/src/mir/archive.rs` (34 today; a reader takes
-34 only and refuses any other).
+its own, `FORMAT` in `compiler/src/mir/archive.rs` (35 today; a reader takes
+35 only and refuses any other).
 
 ## Major 9
+
+Minor 3 adds the MIR instruction `Select` (tag 70, MIR section format
+35): `then` when a `bool` holds, else `els`, one `int`, `float` or
+`bool` word. `form_selects` makes it of a small value-picking diamond.
+A reader refuses format 34.
 
 Minor 2 adds the yield area ops to the MIR section (`FORMAT` 34):
 `YieldWord` (tag 68) and `ResumeWord` (tag 69), with which a local

@@ -80,7 +80,9 @@ pub fn opaque_words(f: &MirFunc) -> Vec<ValueId> {
             | MirInst::Bin { dest, .. }
             | MirInst::Cmp { dest, .. }
             | MirInst::Unary { dest, .. }
-            | MirInst::ArrayLen { dest, .. } => Some(*dest),
+            | MirInst::ArrayLen { dest, .. }
+            // The index a scan stops at.
+            | MirInst::ByteScan { dest, .. } => Some(*dest),
             // A `float` or `bool` as its word (`SharedBuffer<float>::set`).
             MirInst::Cast { dest, kind: MirCastKind::Word, src, .. } if matches!(ty_of(f, *src), MirTy::F64 | MirTy::Bool) => Some(*dest),
             _ => None,

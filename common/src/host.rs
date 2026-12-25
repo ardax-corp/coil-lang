@@ -950,10 +950,28 @@ pub const DIRECT_HOST_NATIVES: &[&str] = &[
 /// numbers (the key index's table, hashes and live flags): it drops and
 /// stores no reference, so the counts need no look at its arguments and a
 /// borrowed load stays valid across it.
-/// Host natives whose result is always a number (a hash, a slot index):
-/// it never names an object, so a frame does not count it.
+/// Host natives whose result is always a number (a hash, a slot index, a
+/// byte, an order, the index a bulk copy stops at): it never names an
+/// object, so a frame does not count it.
 pub fn host_returns_number(id: u64) -> bool {
-    [HASH_STRING_ID, HASH_COMBINE_ID, KEY_INDEX_EQ_MODE_ID, KEY_INDEX_FIND_ID, MAP_FIND_ID, MAP_UPSERT_ID, MAP_PROBE_ID, MAP_ADD_ID, MAP_LEN_ID, MAP_PUT_ID, MAP_WORD_MODE_ID]
+    [
+        HASH_STRING_ID,
+        HASH_COMBINE_ID,
+        KEY_INDEX_EQ_MODE_ID,
+        KEY_INDEX_FIND_ID,
+        MAP_FIND_ID,
+        MAP_UPSERT_ID,
+        MAP_PROBE_ID,
+        MAP_ADD_ID,
+        MAP_LEN_ID,
+        MAP_PUT_ID,
+        MAP_WORD_MODE_ID,
+        STRING_BYTE_AT_ID,
+        STRING_COMPARE_ID,
+        VEC_EXTEND_RANGE_ID,
+        VEC_FILL_ID,
+        NUM_MUL_FITS_ID,
+    ]
         .iter()
         .any(|&k| u64::from(k) == id)
 }

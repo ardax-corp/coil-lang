@@ -2,11 +2,13 @@
 //! compile-time work, printed by `--opt-stats` / `--opt-stats-json`. A
 //! window opens per compile ([`begin_opt_stats`]).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt::{self, Write as _};
 
 thread_local! {
     static LAST_STATS: RefCell<Option<OptStats>> = const { RefCell::new(None) };
+    /// A window is open: the MIR passes time themselves ([`mir_pass_timing`]).
+    static MIR_TIMING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// How many times one reason was given.
@@ -16,7 +18,20 @@ pub struct ReasonCount {
     pub count: usize,
 }
 
-/// Counters from HIR lowering, typed inlining and compile-time code.
+/// One MIR pass's share of a compile ([`crate::mir::optimize_mir`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MirPassStat {
+    pub name: &'static str,
+    /// Wall time over every run, in nanoseconds.
+    pub ns: u64,
+    /// Times it ran (a pass may run more than once on a body).
+    pub runs: usize,
+    /// Bodies for which some run reported a change.
+    pub changed: usize,
+}
+
+/// Counters from HIR lowering, typed inlining, compile-time code and
+/// the MIR passes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OptStats {
     /// Function bodies HIR lowering planned.
@@ -46,6 +61,10 @@ pub struct OptStats {
     pub comptime_consts_cached: usize,
     pub comptime_folds: usize,
     pub comptime_const_us: u64,
+    /// Bodies the MIR passes ran on, and each pass's time and hits, in the
+    /// order they first ran.
+    pub mir_bodies: usize,
+    pub mir_passes: Vec<MirPassStat>,
 }
 
 /// `reasons`, most frequent first.
@@ -92,13 +111,28 @@ impl OptStats {
                 ms(self.comptime_const_us)
             );
         }
+        if self.mir_bodies > 0 {
+            let ms = |ns: u64| ns as f64 / 1e6;
+            let total: u64 = self.mir_passes.iter().map(|p| p.ns).sum();
+            let _ = writeln!(out, "  mir passes: {} bodies, {:.1} ms", self.mir_bodies, ms(total));
+            let mut slowest: Vec<&MirPassStat> = self.mir_passes.iter().collect();
+            slowest.sort_by(|a, b| b.ns.cmp(&a.ns).then(a.name.cmp(b.name)));
+            for p in slowest {
+                let _ = writeln!(out, "    {:<24} {:>8.2} ms  {:>6} runs  {:>6} bodies changed", p.name, ms(p.ns), p.runs, p.changed);
+            }
+        }
         out
     }
 
     /// Machine-readable report for `--opt-stats-json`.
     pub fn format_json(&self) -> String {
+        let passes: Vec<String> = self
+            .mir_passes
+            .iter()
+            .map(|p| format!("{{\"name\":\"{}\",\"us\":{},\"runs\":{},\"changed\":{}}}", p.name, p.ns / 1000, p.runs, p.changed))
+            .collect();
         format!(
-            "{{\"hir_lowered\":{},\"hir_refused\":{},\"hir_mir\":{},\"hir_inlined\":{},\"comptime_macro_runs\":{},\"comptime_macro_cached\":{},\"comptime_macro_us\":{},\"comptime_consts\":{},\"comptime_consts_cached\":{},\"comptime_folds\":{},\"comptime_const_us\":{}}}",
+            "{{\"hir_lowered\":{},\"hir_refused\":{},\"hir_mir\":{},\"hir_inlined\":{},\"comptime_macro_runs\":{},\"comptime_macro_cached\":{},\"comptime_macro_us\":{},\"comptime_consts\":{},\"comptime_consts_cached\":{},\"comptime_folds\":{},\"comptime_const_us\":{},\"mir_bodies\":{},\"mir_passes\":[{}]}}",
             self.hir_lowered,
             self.hir_refused,
             self.hir_mir,
@@ -110,6 +144,8 @@ impl OptStats {
             self.comptime_consts_cached,
             self.comptime_folds,
             self.comptime_const_us,
+            self.mir_bodies,
+            passes.join(","),
         )
     }
 }
@@ -123,6 +159,31 @@ impl fmt::Display for OptStats {
 /// Start a fresh collection window (one compile).
 pub fn begin_opt_stats() {
     LAST_STATS.with(|c| *c.borrow_mut() = Some(OptStats::default()));
+    MIR_TIMING.with(|t| t.set(true));
+}
+
+/// Whether the MIR passes time themselves for the open window. Off until
+/// [`begin_opt_stats`]: a compile without `--opt-stats` reads no clock.
+pub(crate) fn mir_pass_timing() -> bool {
+    MIR_TIMING.with(Cell::get)
+}
+
+/// Add one body's pass times ([`MirPassStat::changed`] is `0` or `1`
+/// each).
+pub(crate) fn note_mir_body(passes: &[MirPassStat]) {
+    with_stats(|s| {
+        s.mir_bodies += 1;
+        for p in passes {
+            match s.mir_passes.iter_mut().find(|q| q.name == p.name) {
+                Some(q) => {
+                    q.ns += p.ns;
+                    q.runs += p.runs;
+                    q.changed += p.changed;
+                }
+                None => s.mir_passes.push(p.clone()),
+            }
+        }
+    });
 }
 
 /// Snapshot of the current window, or zeros if collection is off.

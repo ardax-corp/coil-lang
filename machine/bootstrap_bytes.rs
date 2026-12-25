@@ -167,6 +167,7 @@ fn emit_entry(
                 MirInst::Phi { .. }
                 | MirInst::Const { .. }
                 | MirInst::Cmp { .. }
+                | MirInst::Select { .. }
                 | MirInst::Unary { .. }
                 | MirInst::Bin { .. } => {}
                 _ => panic!("unsupported system instruction {inst:?}"),

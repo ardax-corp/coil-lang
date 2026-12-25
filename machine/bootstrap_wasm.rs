@@ -174,6 +174,16 @@ fn function(f: &MirFunc) -> (Vec<u8>, Vec<usize>) {
                         });
                     dest
                 }
+                MirInst::Select {
+                    dest, cond, then, els, ..
+                } => {
+                    c.local_get(reg(then.index()))
+                        .local_get(reg(els.index()))
+                        .local_get(reg(cond.index()))
+                        .raw(I32_WRAP_I64)
+                        .raw(SELECT);
+                    dest
+                }
                 MirInst::Cmp {
                     dest, op, lhs, rhs, ..
                 } => {

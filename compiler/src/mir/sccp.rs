@@ -129,7 +129,7 @@ pub fn sccp(func: &mut MirFunc) -> usize {
 fn foldable(inst: &MirInst) -> bool {
     matches!(
         inst,
-        MirInst::Bin { .. } | MirInst::Cmp { .. } | MirInst::Unary { .. } | MirInst::Cast { .. } | MirInst::Phi { .. }
+        MirInst::Bin { .. } | MirInst::Cmp { .. } | MirInst::Select { .. } | MirInst::Unary { .. } | MirInst::Cast { .. } | MirInst::Phi { .. }
     )
 }
 
@@ -210,6 +210,13 @@ fn eval(inst: &MirInst, block: BlockId, vals: &[Lat], edges: &HashSet<(BlockId, 
             .iter()
             .filter(|(from, _)| edges.contains(&(*from, block)))
             .fold(Lat::Top, |acc, &(_, v)| meet(acc, get(v))),
+        // The word picked, or both words' meet while the test varies.
+        MirInst::Select { cond, then, els, .. } => match get(*cond) {
+            Lat::Top => Lat::Top,
+            Lat::Const(MirConst::Bool(true)) => get(*then),
+            Lat::Const(MirConst::Bool(false)) => get(*els),
+            _ => meet(get(*then), get(*els)),
+        },
         i if foldable(i) => {
             let ops = i.operands();
             if ops.iter().any(|&v| get(v) == Lat::Top) {

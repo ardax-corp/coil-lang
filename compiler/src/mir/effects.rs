@@ -130,7 +130,7 @@ impl MirInst {
         use super::inst::{MirBinOp, MirUnaryOp, VecLoopKind};
         const P: OpProps = OpProps::PURE;
         match self {
-            Self::Const { .. } | Self::Cmp { .. } | Self::Cast { .. } | Self::Phi { .. } | Self::ArrayLen { .. } | Self::DoneCoro { .. } | Self::ByteScan { .. } => P,
+            Self::Const { .. } | Self::Cmp { .. } | Self::Select { .. } | Self::Cast { .. } | Self::Phi { .. } | Self::ArrayLen { .. } | Self::DoneCoro { .. } | Self::ByteScan { .. } => P,
             // Int arithmetic traps on overflow, a zero divisor or a negative
             // exponent (#925); bit ops and floats never trap.
             Self::Bin { op, ty, .. } => OpProps {

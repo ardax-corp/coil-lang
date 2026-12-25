@@ -446,6 +446,11 @@ pub const MIR_SECTION_REGION_ALLOCS_FORMAT: u8 = 33;
 /// yields a tuple as its words (archive 9.2).
 pub const MIR_SECTION_YIELD_WORDS_FORMAT: u8 = 34;
 
+/// The first MIR section format with `Select` (archive 9.3): tag 70, a
+/// number word picked by a `bool`. A reader refuses format 34, which has
+/// no such tag.
+pub const MIR_SECTION_SELECT_FORMAT: u8 = 35;
+
 /// Append `scopes` as a MIR section stores them: a count, then per scope
 /// the callee's name (length, UTF-8), the call's file, start, end and
 /// scope and an `at_call` byte; little-endian `u32`s.

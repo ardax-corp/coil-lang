@@ -169,6 +169,12 @@ fn emit_body(m: &mut ObjectModule, f: &MirFunc, name: &str, linked: Option<&[&st
                         },
                     )
                 }
+                MirInst::Select {
+                    dest, cond, then, els, ..
+                } => {
+                    let (c, t, e) = (read!(cond), read!(then), read!(els));
+                    (dest, b.ins().select(c, t, e))
+                }
                 MirInst::Cmp {
                     dest, op, lhs, rhs, ..
                 } => {

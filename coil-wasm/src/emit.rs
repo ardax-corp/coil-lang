@@ -278,6 +278,7 @@ fn inst_refusal(f: &MirFunc, i: &MirInst) -> Option<String> {
     let name = match i {
         MirInst::Const { .. }
         | MirInst::Cmp { .. }
+        | MirInst::Select { .. }
         | MirInst::Unary { .. }
         | MirInst::Cast { .. }
         | MirInst::Phi { .. }
@@ -2114,6 +2115,14 @@ impl<'a> Lower<'a> {
                     (MirCmpOp::Ne, true) => enc::F64_NE,
                 };
                 self.c.raw(code).raw(enc::I64_EXTEND_I32_U);
+                self.set(*dest);
+            }
+            // Every word is an `i64` here, a float's bits included.
+            MirInst::Select { dest, cond, then, els, .. } => {
+                self.get(*then);
+                self.get(*els);
+                self.get(*cond);
+                self.c.raw(enc::I32_WRAP_I64).raw(enc::SELECT);
                 self.set(*dest);
             }
             MirInst::Unary { dest, op, src } => match (op, ty_of(f, *src)) {

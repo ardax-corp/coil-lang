@@ -786,6 +786,17 @@ impl MirFunc {
                     return Err(format!("{dest} binop dest type"));
                 }
             }
+            MirInst::Select { dest, ty, cond, then, els } => {
+                if !matches!(ty, MirTy::I64 | MirTy::F64 | MirTy::Bool) {
+                    return Err(format!("{dest} select on {ty}"));
+                }
+                if self.vty(*cond) != MirTy::Bool {
+                    return Err(format!("{dest} select condition is not bool"));
+                }
+                if self.vty(*dest) != *ty || self.vty(*then) != *ty || self.vty(*els) != *ty {
+                    return Err(format!("{dest} select operand type"));
+                }
+            }
             MirInst::Cmp {
                 dest, op, ty, lhs, rhs,
             } => {

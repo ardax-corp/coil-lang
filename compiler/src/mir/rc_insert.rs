@@ -465,7 +465,7 @@ fn number_words(func: &MirFunc, numbers: &HashSet<Label>, wide: &HashMap<Label, 
             MirInst::Call { target, dest_more, .. } if !dest_more.is_empty() => numbers.contains(target),
             // A hash or a slot index.
             MirInst::HostInvoke { native_id, dest_hi: None, .. } => common::host_returns_number(u64::from(*native_id)),
-            MirInst::Phi { .. } => true,
+            MirInst::Phi { .. } | MirInst::Select { .. } => true,
             _ => false,
         })
         .flat_map(MirInst::dests)
@@ -505,6 +505,10 @@ fn number_words(func: &MirFunc, numbers: &HashSet<Label>, wide: &HashMap<Label, 
                 MirInst::Phi { dest, args, .. } if out.contains(dest) && args.iter().any(|(_, a)| !out.contains(a)) => {
                     out.remove(dest);
                 }
+                // A pick of two numbers is a number, as a φ of them.
+                MirInst::Select { dest, then, els, .. } if out.contains(dest) && !(out.contains(then) && out.contains(els)) => {
+                    out.remove(dest);
+                }
                 MirInst::Bin { dest, op: MirBinOp::BitAnd | MirBinOp::BitOr | MirBinOp::Xor, lhs, rhs, .. } if out.contains(dest) && !(out.contains(lhs) && out.contains(rhs)) => {
                     out.remove(dest);
                 }
@@ -537,6 +541,7 @@ fn used_as_numbers(func: &MirFunc, returns_number: bool) -> HashSet<ValueId> {
                     | MirInst::MatchPayload { .. }
                     | MirInst::HostInvoke { dest_hi: None, .. }
                     | MirInst::Phi { .. }
+                    | MirInst::Select { .. }
             )
         })
         .flat_map(MirInst::dests)
@@ -551,6 +556,8 @@ fn used_as_numbers(func: &MirFunc, returns_number: bool) -> HashSet<ValueId> {
                 MirInst::Index { array, .. } | MirInst::LaneIndex { array, .. } | MirInst::CowIndex { array, .. } => *array != v,
                 MirInst::StoreIndex { array, value, .. } => *array != v && *value != v,
                 MirInst::Phi { dest, .. } => set.contains(dest),
+                // The test is a `bool`; a picked word is a number as the pick is.
+                MirInst::Select { dest, cond, .. } => *cond == v || set.contains(dest),
                 _ => false,
             };
             let bad: Vec<ValueId> = i.operands().into_iter().filter(|v| set.contains(v) && !ok(*v)).collect();
@@ -657,6 +664,7 @@ fn may_write_words(inst: &MirInst, pure: &HashSet<ValueId>) -> bool {
         MirInst::Const { .. }
         | MirInst::Bin { .. }
         | MirInst::Cmp { .. }
+        | MirInst::Select { .. }
         | MirInst::Unary { .. }
         | MirInst::Cast { .. }
         | MirInst::Phi { .. }
@@ -771,6 +779,7 @@ fn insert_rc_in(func: &mut MirFunc, pad: bool, facts: &Facts, own: Option<Label>
         n += release_object_homes(p, &object_homes);
     }
     n -= cancel_pairs(func, &homes);
+    n -= drop_immortal_counts(func);
     n += unwind_homes(func, &homes);
     // Require both exits for every acquisition. The pad must release
     // its home and the normal continuation must release the SSA owner.
@@ -927,6 +936,62 @@ fn unit_variants(func: &MirFunc) -> HashSet<ValueId> {
     units
 }
 
+/// Drop the count ops on words that name no counted object: a program
+/// string (interned immortal, `Heap::intern_program_string`), a constant
+/// (a `None` niche word, a tag: never an object's address), and the word
+/// casts and barriers of those. The runtime does nothing for them; the
+/// ownership the pass worked out (a static store releasing the old value,
+/// a φ owning its words) stays as it was. Returns how many it dropped.
+fn drop_immortal_counts(func: &mut MirFunc) -> usize {
+    let mut immortal = HashSet::new();
+    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+        match inst {
+            MirInst::String { dest, .. } | MirInst::Const { dest, .. } => {
+                immortal.insert(*dest);
+            }
+            MirInst::Cast { dest, kind: MirCastKind::Word, src, .. } | MirInst::GcBarrier { dest, object: src, .. } if immortal.contains(src) => {
+                immortal.insert(*dest);
+            }
+            _ => {}
+        }
+    }
+    if immortal.is_empty() {
+        return 0;
+    }
+    let mut used = HashSet::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            used.extend(inst.operands());
+        }
+        used.extend(b.term.iter().flat_map(Terminator::uses));
+    }
+    let mut n = 0;
+    for b in &mut func.blocks {
+        let before = b.insts.len();
+        b.insts.retain(|i| match i {
+            MirInst::RcInc { dest, src, .. } | MirInst::RcDec { dest, src, .. } => !immortal.contains(src) || used.contains(dest),
+            _ => true,
+        });
+        // A container takes an immortal word as it is: the owner it would
+        // have been handed (the frame's inc, its dec after the store) was
+        // a no-op, so the store counts nothing either.
+        for inst in &mut b.insts {
+            match inst {
+                MirInst::ArrayPush { value, owned: owned @ None, .. }
+                | MirInst::HeapFieldStore { value, scalar: false, owned: owned @ None, .. }
+                | MirInst::StoreIndex { value, scalar: false, owned: owned @ None, .. }
+                    if immortal.contains(value) =>
+                {
+                    *owned = Some(*value);
+                }
+                _ => {}
+            }
+        }
+        n += before - b.insts.len();
+    }
+    n
+}
+
 /// Cancel an `RcInc` of a word with a later `RcDec` of the same word in its
 /// block when nothing between them can decrement a count: the frame's own
 /// owner is not needed while no object can be released. Returns how many
@@ -955,46 +1020,8 @@ fn cancel_pairs(func: &mut MirFunc, homes: &HashMap<ValueId, u16>) -> usize {
         .collect();
     let mut removed = 0;
     for block in &mut func.blocks {
-        // Field stores into an object allocated earlier in the block, each
-        // slot's first: the old word is no word, so nothing is released.
-        let mut fresh: HashSet<ValueId> = HashSet::new();
-        let mut stored: HashSet<(ValueId, u32)> = HashSet::new();
-        let mut first_store = vec![false; block.insts.len()];
-        for (i, inst) in block.insts.iter().enumerate() {
-            match inst {
-                MirInst::Alloc { dest, .. } => {
-                    fresh.insert(*dest);
-                }
-                MirInst::HeapFieldStore { object, index, .. } => {
-                    first_store[i] = fresh.contains(object) && stored.insert((*object, *index));
-                }
-                _ => {}
-            }
-        }
-        let quiet = |i: usize, inst: &MirInst| match inst {
-            MirInst::Const { .. }
-            | MirInst::Bin { .. }
-            | MirInst::Unary { .. }
-            | MirInst::Cast { .. }
-            | MirInst::Cmp { .. }
-            | MirInst::ProductLoad { .. }
-            | MirInst::Index { .. }
-            | MirInst::LaneIndex { .. }
-            | MirInst::MatchPayload { .. }
-            | MirInst::LoadStatic { .. }
-            | MirInst::HomeLoad { .. }
-            | MirInst::GcBarrier { .. }
-            | MirInst::Alloc { .. }
-            | MirInst::String { .. }
-            | MirInst::ArrayPush { .. }
-            | MirInst::LanePush { .. }
-            | MirInst::RcInc { .. } => true,
-            MirInst::Cow { unique: false, field: None, .. } => true,
-            // A leaf native releases nothing ([`common::HostReach::Leaf`]).
-            MirInst::HostInvoke { native_id, .. } => common::host_is_leaf(u64::from(*native_id)),
-            MirInst::HeapFieldStore { .. } => first_store[i],
-            _ => false,
-        };
+        let first_store = first_field_stores(&block.insts);
+        let quiet = |i: usize, inst: &MirInst| quiet_op(inst, first_store[i]);
         // Another word's decrement in between moves after the pair's: an
         // owner kept longer frees nothing early.
         let mut gone = vec![false; block.insts.len()];
@@ -1046,6 +1073,137 @@ fn cancel_pairs(func: &mut MirFunc, homes: &HashMap<ValueId, u16>) -> usize {
                 }
             }
             block.insts = out;
+        }
+    }
+    removed + cancel_pairs_across(func, homes, &loaded)
+}
+
+/// Field stores into an object allocated earlier in the block, each
+/// slot's first: the old word is no word, so nothing is released.
+fn first_field_stores(insts: &[MirInst]) -> Vec<bool> {
+    let mut fresh: HashSet<ValueId> = HashSet::new();
+    let mut stored: HashSet<(ValueId, u32)> = HashSet::new();
+    let mut first_store = vec![false; insts.len()];
+    for (i, inst) in insts.iter().enumerate() {
+        match inst {
+            MirInst::Alloc { dest, .. } => {
+                fresh.insert(*dest);
+            }
+            MirInst::HeapFieldStore { object, index, .. } => {
+                first_store[i] = fresh.contains(object) && stored.insert((*object, *index));
+            }
+            _ => {}
+        }
+    }
+    first_store
+}
+
+/// An op between an inc and a dec of one word that can release no
+/// object ([`cancel_pairs`]); `first_store`: a field store that is its
+/// fresh object's slot's first ([`first_field_stores`]).
+fn quiet_op(inst: &MirInst, first_store: bool) -> bool {
+    match inst {
+        MirInst::Const { .. }
+        | MirInst::Bin { .. }
+        | MirInst::Unary { .. }
+        | MirInst::Cast { .. }
+        | MirInst::Cmp { .. }
+        | MirInst::Select { .. }
+        | MirInst::ProductLoad { .. }
+        | MirInst::Index { .. }
+        | MirInst::LaneIndex { .. }
+        | MirInst::MatchPayload { .. }
+        | MirInst::LoadStatic { .. }
+        | MirInst::HomeLoad { .. }
+        | MirInst::GcBarrier { .. }
+        | MirInst::Alloc { .. }
+        | MirInst::String { .. }
+        | MirInst::ArrayPush { .. }
+        | MirInst::LanePush { .. }
+        | MirInst::RcInc { .. } => true,
+        MirInst::Cow { unique: false, field: None, .. } => true,
+        // A leaf native releases nothing ([`common::HostReach::Leaf`]).
+        MirInst::HostInvoke { native_id, .. } => common::host_is_leaf(u64::from(*native_id)),
+        MirInst::HeapFieldStore { .. } => first_store,
+        _ => false,
+    }
+}
+
+/// [`cancel_pairs`] across a block's end: an `RcInc` with only quiet ops
+/// after it in its block, which ends in a `jump` or a two-way `brif` to
+/// blocks it is the one predecessor of, each of which decrements the word
+/// after quiet ops only. Every way on from the inc meets its dec with
+/// nothing between that can release an object, so the pair cancels on
+/// each. Another word's decrement between keeps the pair (no op moves
+/// across a block's end). Returns how many ops it removed.
+fn cancel_pairs_across(func: &mut MirFunc, homes: &HashMap<ValueId, u16>, loaded: &HashSet<ValueId>) -> usize {
+    let preds = func.preds();
+    let mut gone: Vec<Vec<bool>> = func.blocks.iter().map(|b| vec![false; b.insts.len()]).collect();
+    let mut removed = 0;
+    for bi in 0..func.blocks.len() {
+        let block = &func.blocks[bi];
+        let succs: Vec<BlockId> = match block.term {
+            Some(Terminator::Jump { dest }) => vec![dest],
+            Some(Terminator::Br { taken, not_taken, .. }) if taken != not_taken => vec![taken, not_taken],
+            _ => continue,
+        };
+        if succs.iter().any(|&s| s == block.id || s.index() >= func.blocks.len() || preds[s.index()].as_slice() != [block.id]) {
+            continue;
+        }
+        let first_store = first_field_stores(&block.insts);
+        for i in 0..block.insts.len() {
+            let MirInst::RcInc { src, guard: None, .. } = block.insts[i] else { continue };
+            if gone[bi][i] || homes.contains_key(&src) || !loaded.contains(&src) {
+                continue;
+            }
+            let rest_quiet = (i + 1..block.insts.len())
+                .all(|j| gone[bi][j] || !matches!(block.insts[j], MirInst::RcDec { .. }) && quiet_op(&block.insts[j], first_store[j]));
+            if !rest_quiet {
+                continue;
+            }
+            let mut decs = Vec::with_capacity(succs.len());
+            for &s in &succs {
+                let succ = func.block(s);
+                let first = first_field_stores(&succ.insts);
+                let mut dec = None;
+                for (j, inst) in succ.insts.iter().enumerate() {
+                    if gone[s.index()][j] {
+                        continue;
+                    }
+                    match inst {
+                        MirInst::Phi { .. } if !inst.operands().contains(&src) => {}
+                        MirInst::RcDec { src: d, guard: None, .. } if *d == src => {
+                            dec = Some(j);
+                            break;
+                        }
+                        MirInst::RcDec { .. } => break,
+                        inst if quiet_op(inst, first[j]) => {}
+                        _ => break,
+                    }
+                }
+                match dec {
+                    Some(j) => decs.push((s.index(), j)),
+                    None => break,
+                }
+            }
+            if decs.len() != succs.len() {
+                continue;
+            }
+            gone[bi][i] = true;
+            removed += 1;
+            for (s, j) in decs {
+                gone[s][j] = true;
+                removed += 1;
+            }
+        }
+    }
+    if removed > 0 {
+        for (block, gone) in func.blocks.iter_mut().zip(&gone) {
+            let mut at = 0;
+            block.insts.retain(|_| {
+                at += 1;
+                !gone[at - 1]
+            });
         }
     }
     removed
@@ -1242,6 +1400,15 @@ impl Pass {
                     && maybe(*dest)
                     && !counted.contains(dest)
                     && args.iter().any(|(_, a)| counted.contains(a))
+                {
+                    counted.insert(*dest);
+                    changed = true;
+                }
+                // A pick of a counted word is a copy of it: a root of its own.
+                if let MirInst::Select { dest, then, els, .. } = inst
+                    && maybe(*dest)
+                    && !counted.contains(dest)
+                    && (counted.contains(then) || counted.contains(els))
                 {
                     counted.insert(*dest);
                     changed = true;
@@ -2196,6 +2363,7 @@ fn may_unwind(inst: &MirInst) -> bool {
             | MirInst::Unary { .. }
             | MirInst::Cast { .. }
             | MirInst::Cmp { .. }
+            | MirInst::Select { .. }
             | MirInst::Phi { .. }
             | MirInst::ProductLoad { .. }
             | MirInst::MatchPayload { .. }
@@ -2432,6 +2600,30 @@ bb2:
         f.blocks[0].insts.iter().filter(|i| matches!(i, MirInst::RcInc { .. } | MirInst::RcDec { .. })).collect()
     }
 
+    /// A program string and a constant word (`None`) name no object a count
+    /// keeps: neither is counted, returned or released.
+    #[test]
+    fn program_strings_and_constant_words_are_not_counted() {
+        let source = r#"
+func @pick(v0: bool) -> niche_opt {
+bb0:
+    v1 = string 3
+    brif v0, bb1, bb2
+bb1:
+    v3 = iconst.i64 0
+    v4 = word.niche_opt.i64 v3
+    return v4
+bb2:
+    v5 = call.niche_opt 10 v1
+    return v5
+}
+"#;
+        let mut f = crate::mir::parse_func(source).expect(source);
+        insert_rc_all([(None, &mut f)], &HashMap::new());
+        let all: Vec<&MirInst> = f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, MirInst::RcInc { .. } | MirInst::RcDec { .. })).collect();
+        assert!(all.is_empty(), "{f}");
+    }
+
     /// An inc and a dec of one word with nothing between them that can
     /// release an object cancel; another word's dec between them moves
     /// after the pair's place; a call between them keeps both.
@@ -2552,5 +2744,54 @@ bb2:
         let mut f = crate::mir::parse_func(src).expect(src);
         assert_eq!(cancel_pairs(&mut f, &HashMap::new()), 0);
         assert_eq!(rc_ops(&f).len(), 2, "{f}");
+    }
+
+    /// An inc whose block jumps on to the one block that decrements the
+    /// word cancels with that dec, as in one block; a two-way branch
+    /// cancels only when both ways decrement it first.
+    #[test]
+    fn a_pair_across_a_one_predecessor_edge_cancels() {
+        let jump = "func @f(v0: heapref, v2: heapref, v9: bool) -> heapref {\nbb0:\n    v1 = productload v2, 0\n    v3 = rc.inc v1\n    jump bb1\nbb1:\n    v6 = productload v1, 0\n    v7 = rc.dec v1\n    return v0\n}\n";
+        let mut f = crate::mir::parse_func(jump).expect(jump);
+        f.types[1] = MirTy::HeapRef;
+        f.verify().unwrap();
+        assert_eq!(cancel_pairs(&mut f, &HashMap::new()), 2);
+        f.verify().unwrap();
+        assert_eq!(all_rc_ops(&f), 0, "{f}");
+        // A call before the dec may overwrite the field and free the word.
+        let call = jump.replace("v6 = productload v1, 0", "v6 = call.heapref 9 v1");
+        let mut g = crate::mir::parse_func(&call).expect(&call);
+        assert_eq!(cancel_pairs(&mut g, &HashMap::new()), 0);
+        assert_eq!(all_rc_ops(&g), 2, "{g}");
+        // Another word's dec between stays where it is, and so does the pair.
+        let other = jump.replace("v6 = productload v1, 0", "v6 = rc.dec v2");
+        let mut g = crate::mir::parse_func(&other).expect(&other);
+        assert_eq!(cancel_pairs(&mut g, &HashMap::new()), 0);
+        assert_eq!(all_rc_ops(&g), 3, "{g}");
+        // A word a fresh object owns: its dec is its release.
+        let fresh = jump.replace("v1 = productload v2, 0", "v1 = alloc.enum[1] 0, v2");
+        let mut g = crate::mir::parse_func(&fresh).expect(&fresh);
+        assert_eq!(cancel_pairs(&mut g, &HashMap::new()), 0);
+
+        let both = "func @f(v0: heapref, v2: heapref, v9: bool) -> heapref {\nbb0:\n    v1 = productload v2, 0\n    v3 = rc.inc v1\n    brif v9, bb1, bb2\nbb1:\n    v6 = productload v1, 0\n    v7 = rc.dec v1\n    return v0\nbb2:\n    v8 = rc.dec v1\n    return v2\n}\n";
+        let mut f = crate::mir::parse_func(both).expect(both);
+        f.types[1] = MirTy::HeapRef;
+        f.verify().unwrap();
+        assert_eq!(cancel_pairs(&mut f, &HashMap::new()), 3);
+        f.verify().unwrap();
+        assert_eq!(all_rc_ops(&f), 0, "{f}");
+        let one = both.replace("    v8 = rc.dec v1\n", "");
+        let mut g = crate::mir::parse_func(&one).expect(&one);
+        assert_eq!(cancel_pairs(&mut g, &HashMap::new()), 0);
+        assert_eq!(all_rc_ops(&g), 2, "{g}");
+    }
+
+    /// A block with another way in may be entered with no inc before it.
+    #[test]
+    fn a_pair_into_a_join_stays() {
+        let join = "func @f(v0: heapref, v2: heapref, v9: bool) -> heapref {\nbb0:\n    v1 = productload v2, 0\n    brif v9, bb1, bb2\nbb1:\n    v3 = rc.inc v1\n    jump bb2\nbb2:\n    v7 = rc.dec v1\n    return v0\n}\n";
+        let mut f = crate::mir::parse_func(join).expect(join);
+        assert_eq!(cancel_pairs(&mut f, &HashMap::new()), 0);
+        assert_eq!(all_rc_ops(&f), 2, "{f}");
     }
 }
