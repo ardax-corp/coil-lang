@@ -146,6 +146,7 @@ fn finished(mut bodies: Vec<NativeBody>, raw: bool, memory: common::MemoryStrate
     if policy.counts {
         let owning = super::rc_insert::owning_tail_twins(&mut bodies);
         super::rc_insert::insert_rc_all(bodies.iter_mut().map(|b| (b.entry, &mut b.mir)), &owning);
+        super::rc_insert::drop_unused_twins(&mut bodies, &owning);
     }
     // Read by the count insertion only, and not in the archive: a cleanup
     // pad's too.
