@@ -104,6 +104,44 @@ fn an_object_for_every_cross_target() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The number of sections the COFF object `bytes` declares.
+fn coff_sections(bytes: &[u8]) -> usize {
+    usize::from(u16::from_le_bytes([bytes[2], bytes[3]]))
+}
+
+/// A COFF header counts sections in 16 bits, so on Windows a program's
+/// constants share theirs: with one each, a program with more than 65535
+/// data objects got an object whose count had wrapped, and no linker read it.
+#[test]
+fn constants_take_no_coff_section_of_their_own() {
+    const TRIPLE: &str = "x86_64-pc-windows-gnu";
+    const STRINGS: usize = 300;
+    let dir = temp_dir("coff_sections");
+    let none = dir.join("no-kits");
+    let sections = |strings: usize| {
+        let mut src = String::from("use io::sync::println;\nfn main() {\n");
+        for i in 0..strings {
+            src.push_str(&format!("    let _ = println(\"constant number {i}\");\n"));
+        }
+        src.push_str("}\n");
+        let entry = dir.join(format!("strings_{strings}.coil"));
+        std::fs::write(&entry, src).unwrap();
+        let out = dir.join(format!("strings_{strings}.o"));
+        let mut cmd = isolated(&dir, &none);
+        cmd.arg("package");
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        cmd.arg(&entry).arg("-o").arg(&out).args(["--target", TRIPLE, "--emit", "obj"]);
+        let o = cmd.output().expect("spawn coil package");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        coff_sections(&std::fs::read(&out).unwrap())
+    };
+    let (few, many) = (sections(1), sections(STRINGS));
+    assert!(many < few + STRINGS / 2, "{STRINGS} constants took {} more sections ({few} to {many})", many - few);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `comptime if` decides for the package's `--target`, not for the host:
 /// each target compiles only its own branch (the others name nothing).
 #[test]
