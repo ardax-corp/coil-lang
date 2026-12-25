@@ -489,6 +489,7 @@ fn env_from_abi(abi: &[u32], helpers: HashMap<&'static str, u32>, direct: HashMa
         alloc: std::array::from_fn(|i| word(12 + i)),
         park: std::array::from_fn(|i| word(24 + i)),
         ctx_calls: word(31),
+        ctx_yield_more: word(38),
         layout: std::array::from_fn(|i| word(machine::native::WASM_ABI_HEAD + i)),
         depth: g.depth,
         data_at: g.data_at,

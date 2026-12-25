@@ -257,7 +257,7 @@ the interpreter;
   the stack budget. Context offsets come from the runner itself:
   `machine::native::WASM_ABI`, exported as `COIL_WASM_ABI`, which packaging
   reads from the runner's data, so they are the wasm32 build's
-  (`WASM_ABI_VERSION` 4).
+  (`WASM_ABI_VERSION` 5).
 - **Mixed with the interpreter.** A body the emitter refuses runs on the
   interpreter. Packaging writes a code table after the package (magic
   `CWC1`: each compiled body's entry id and table index, then the panic sites

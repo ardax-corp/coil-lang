@@ -540,8 +540,8 @@ zero. The area holds numbers only, so it is no root and needs no counts.
 Under the Rust runtime a generator runs on a context of its own: a yield
 moves the area to the thread's `YIELD_MORE` and the resume moves it into
 the resumer's context. The runtime written in Coil runs both on one
-context. A wasm package keeps the tuple (its compiled code has no yield
-area). See [`gen_yield_tuples.coil`](../../tests/tasks/gen_yield_tuples.coil).
+context; so does compiled wasm code, which reads the area's offset from
+the runner's `WASM_ABI`. See [`gen_yield_tuples.coil`](../../tests/tasks/gen_yield_tuples.coil).
 
 A `yield from` forwards each yielded word unchanged. The pass groups
 producers connected by delegation and checks every use before choosing

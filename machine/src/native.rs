@@ -525,7 +525,8 @@ pub const NATIVE_CTX_TRAP: i32 = std::mem::offset_of!(NativeCtx, trap) as i32;
 /// `gen_homes` and `gen_mask`); the context's `calls`; what in-place map
 /// ops read (the context's `hash_seed`, a header's kind byte, a string's
 /// kind, a string's hash word and its `HASH_SET` bit); the length of
-/// [`COIL_WASM_DIRECT`]; then [`WASM32_LAYOUT`].
+/// [`COIL_WASM_DIRECT`]; the context's yield area
+/// ([`NativeCtx::yield_more`]); then [`WASM32_LAYOUT`].
 /// `coil package --target wasm32-wasip1` reads it from the runner, so
 /// the offsets are the wasm32 build's, not the packaging host's
 /// (`docs/internals/wasm.md`, "Compiled code").
@@ -569,6 +570,7 @@ pub const WASM_ABI: [u32; WASM_ABI_HEAD + WASM_LAYOUT_LEN] = {
         crate::memory::STRING_HASH_OFFSET,
         crate::memory::STRING_HASH_SET_BIT,
         WASM_DIRECT_LEN as u32,
+        NATIVE_CTX_YIELD_MORE as u32,
     ];
     let mut out = [0; WASM_ABI_HEAD + WASM_LAYOUT_LEN];
     let mut i = 0;
@@ -619,7 +621,7 @@ pub fn wasm_layout() -> [u32; WASM_LAYOUT_LEN] {
 }
 
 /// Words of [`WASM_ABI`] before [`WASM32_LAYOUT`].
-pub const WASM_ABI_HEAD: usize = 38;
+pub const WASM_ABI_HEAD: usize = 39;
 
 /// Words of [`wasm_layout`].
 pub const WASM_LAYOUT_LEN: usize = 19;
@@ -633,7 +635,7 @@ pub const WASM32_LAYOUT: [u32; WASM_LAYOUT_LEN] = [0, 6, 8, 0, 12, 16, 20, 38, 0
 
 /// [`WASM_ABI`]'s first word: bumped when compiled wasm code and the
 /// runtime stop agreeing on anything it does not list.
-pub const WASM_ABI_VERSION: u32 = 4;
+pub const WASM_ABI_VERSION: u32 = 5;
 
 /// Image words [`coil_native_inline_image`] writes at most.
 pub const WASM_IMAGE_WORDS: usize = 8;

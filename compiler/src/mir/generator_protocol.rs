@@ -1,7 +1,7 @@
 //! A local generator can transfer a scalar or an owned reference in the resume word.
 //! The tag is the state at that particular suspension. Keep the original
 //! body for handles passed to other code and for first-class step values.
-//! With wide words on, a fresh tuple it yields goes as its items instead:
+//! A fresh tuple it yields goes as its items instead:
 //! one in the resume word and the rest in the yield area ([`split_tuples`]).
 
 use super::frame_words::ty_of;
@@ -23,7 +23,7 @@ struct Site {
 /// A coroutine entry can be reached from multiple allocations, including
 /// function-value wrappers. Change its convention only if every reference
 /// is a creation site whose handle and step uses we can account for.
-pub(super) fn specialize(bodies: &mut [NativeBody], words: bool) {
+pub(super) fn specialize(bodies: &mut [NativeBody]) {
     if !bodies.iter().any(|b| {
         b.mir.blocks.iter().flat_map(|b| &b.insts).any(|i| {
             matches!(
@@ -105,7 +105,7 @@ pub(super) fn specialize(bodies: &mut [NativeBody], words: bool) {
         specialize_sends(bodies, &sites, &group);
         for lane in [MirTy::I64, MirTy::HeapRef] {
             if specialize_group(bodies, &sites, &group, lane).is_some() {
-                if lane == MirTy::HeapRef && words {
+                if lane == MirTy::HeapRef {
                     split_tuples(bodies, &sites, &group);
                 }
                 break;
