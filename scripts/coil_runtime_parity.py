@@ -184,7 +184,9 @@ def observe(coil, file, head, extra, timeout, cross):
     with tempfile.TemporaryDirectory(prefix="coil-parity-") as tmp:
         base = [coil, "package", str(file), "--include-tests", "--contracts", "all", *flags, *extra]
         apps = []
-        sides = (("rust", ["--runtime", "rust"], None), ("coil", ["--runtime", "coil", *cross.flags], cross.env))
+        # The deprecation warning of `--runtime rust` is not this comparison's.
+        rust_env = {**os.environ, "COIL_JIT_RUNTIME": "rust"}
+        sides = (("rust", ["--runtime", "rust"], rust_env), ("coil", ["--runtime", "coil", *cross.flags], cross.env))
         if cross.jit:
             # The packaged executable on the Coil runtime, then the JIT on it.
             sides = (("package", ["--runtime", "coil"], None),)
