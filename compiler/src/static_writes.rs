@@ -7,14 +7,14 @@
 //! as written. Seeded from every AST before any module is emitted, like
 //! [`crate::typechecking::fn_value_escape`].
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use parser::ast::{Expression, Output};
 
 /// Union into `into` the names `ast` may write.
 pub fn collect_written_names(ast: &Output<'_>, into: &mut HashSet<String>) {
-    let mut aliases: HashMap<String, String> = HashMap::new();
-    let mut written = HashSet::new();
+    let mut aliases: HashMap<String, String> = HashMap::default();
+    let mut written = HashSet::default();
     walk(ast, &mut aliases, &mut written);
     for name in &written {
         if let Some(original) = aliases.get(name) {

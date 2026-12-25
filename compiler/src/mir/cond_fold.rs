@@ -17,7 +17,7 @@
 //! Only edges into a block with that one predecessor make facts, so a fact
 //! holds on every path into the blocks it covers.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use super::licm::Dominators;
 use super::range_fold::prune_unreachable;
@@ -40,14 +40,14 @@ enum Fact {
 /// Fold what dominating branches decide in `f`; the count of compares and
 /// branches folded.
 pub fn cond_fold(f: &mut MirFunc) -> usize {
-    cond_fold_with(f, &HashMap::new())
+    cond_fold_with(f, &HashMap::default())
 }
 
 /// [`cond_fold`], where a direct call to a function in `returns` gives a
 /// value in its `[lo, hi]`: what every return of that callee holds
 /// ([`return_range`]), such as a checked `ensures result >= 0`.
 pub fn cond_fold_with(f: &mut MirFunc, returns: &HashMap<Label, (i64, i64)>) -> usize {
-    let mut seeds: HashMap<ValueId, Range> = HashMap::new();
+    let mut seeds: HashMap<ValueId, Range> = HashMap::default();
     if !returns.is_empty() {
         for b in &f.blocks {
             for inst in &b.insts {
@@ -79,7 +79,7 @@ pub fn return_range(f: &MirFunc) -> Option<(i64, i64)> {
     if returns.is_empty() {
         return None;
     }
-    let a = Analysis::new(f, &HashMap::new());
+    let a = Analysis::new(f, &HashMap::default());
     let ranges = a.ranges();
     let mut hull: Option<Range> = None;
     for (at, v) in returns {
@@ -105,8 +105,8 @@ struct Analysis {
 
 impl Analysis {
     fn new(f: &MirFunc, seeds: &HashMap<ValueId, Range>) -> Analysis {
-        let mut consts: HashMap<ValueId, i64> = HashMap::new();
-        let mut cmps: HashMap<ValueId, (MirCmpOp, ValueId, ValueId)> = HashMap::new();
+        let mut consts: HashMap<ValueId, i64> = HashMap::default();
+        let mut cmps: HashMap<ValueId, (MirCmpOp, ValueId, ValueId)> = HashMap::default();
         for b in &f.blocks {
             for inst in &b.insts {
                 match inst {
@@ -124,7 +124,7 @@ impl Analysis {
         let mut facts: Vec<(BlockId, Fact)> = Vec::new();
         // What each branch edge proves, also into a join: a φ input arriving
         // on that edge.
-        let mut edges: HashMap<(BlockId, BlockId), Vec<Fact>> = HashMap::new();
+        let mut edges: HashMap<(BlockId, BlockId), Vec<Fact>> = HashMap::default();
         for b in &f.blocks {
             let Some(Terminator::Br { cond, taken, not_taken }) = &b.term else { continue };
             if taken == not_taken {
@@ -142,7 +142,7 @@ impl Analysis {
                 edges.insert((b.id, to), proved);
             }
         }
-        let mut phis: HashMap<ValueId, Phi> = HashMap::new();
+        let mut phis: HashMap<ValueId, Phi> = HashMap::default();
         for b in &f.blocks {
             for inst in &b.insts {
                 if let MirInst::Phi { dest, ty: MirTy::I64, args } = inst {
@@ -176,7 +176,7 @@ fn fold(f: &mut MirFunc, seeds: &HashMap<ValueId, Range>) -> usize {
     let ranges = a.ranges();
 
     // Compares: replaced by their value where it is decided.
-    let mut values: HashMap<ValueId, bool> = HashMap::new();
+    let mut values: HashMap<ValueId, bool> = HashMap::default();
     for b in &f.blocks {
         for inst in &b.insts {
             let MirInst::Cmp { dest, .. } = inst else { continue };

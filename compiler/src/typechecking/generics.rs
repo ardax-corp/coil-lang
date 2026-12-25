@@ -10,7 +10,7 @@ use super::subst::Subst;
 use super::ty::{Constraint, Ty, TyVarId};
 use super::unify::unify_with;
 use super::virtual_modules::{GC_MODULE, PRELUDE_MATH_MODULE, PRELUDE_MODULE, PRELUDE_OPS_MODULE};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::ops::Range;
 
 /// Legacy alias — builtin enums live under [`PRELUDE_MODULE`].
@@ -123,7 +123,7 @@ impl TypeClassDef {
 
     /// True when `name` is a transitive superclass of this class.
     pub fn has_superclass(&self, name: &str, generics: &Generics) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut stack: Vec<&str> = self.superclasses.iter().map(String::as_str).collect();
         while let Some(super_name) = stack.pop() {
             if !seen.insert(super_name.to_string()) {
@@ -149,7 +149,7 @@ impl TypeClassDef {
         generics: &'a Generics,
     ) -> Vec<(&'a str, &'a TypeClassMethodDef)> {
         let mut out = Vec::new();
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         Self::collect_flattened_methods(self, generics, &mut out, &mut visited);
         out
     }
@@ -508,7 +508,7 @@ pub struct Generics {
     /// Nominal type ownership: enum/class/alias name → defining module path.
     pub nominal_type_modules: HashMap<String, String>,
     /// Generic function names (have at least one type param).
-    pub generic_fns: std::collections::HashSet<String>,
+    pub generic_fns: rustc_hash::FxHashSet<String>,
 }
 
 impl Generics {
@@ -905,8 +905,8 @@ impl Generics {
                     defined_module: PRELUDE_OPS_MODULE.into(),
                     range: 0..0,
                     args: vec![Ty::Con(scalar.name.into()), to_ty],
-                    method_fqns: HashMap::from([("into".to_string(), format!("Into__{}__to_{}__into", scalar.name, to))]),
-                    assoc_tys: HashMap::new(),
+                    method_fqns: HashMap::from_iter([("into".to_string(), format!("Into__{}__to_{}__into", scalar.name, to))]),
+                    assoc_tys: HashMap::default(),
                     context: Vec::new(),
                 });
             }
@@ -928,7 +928,7 @@ impl Generics {
             range: 0..0,
             args: vec![ty],
             method_fqns,
-            assoc_tys: HashMap::new(),
+            assoc_tys: HashMap::default(),
             context: Vec::new(),
         });
     }
@@ -973,7 +973,7 @@ impl Generics {
             range: 0..0,
             args: vec![ty],
             method_fqns: methods.iter().map(|m| (m.to_string(), Self::builtin_instance_fqn(class, &ty_str, m))).collect(),
-            assoc_tys: HashMap::new(),
+            assoc_tys: HashMap::default(),
             context: Vec::new(),
         });
     }
@@ -996,7 +996,7 @@ impl Generics {
     /// traits, type constructors and owners they need that this one lacks:
     /// a clone compiled in an earlier module's context at such a type
     /// (`HashMap<Tag, V>::get`) meets its bounds with them (#3207).
-    pub fn adopt_instances_naming(&mut self, other: &Generics, names: &std::collections::HashSet<String>) {
+    pub fn adopt_instances_naming(&mut self, other: &Generics, names: &rustc_hash::FxHashSet<String>) {
         if names.is_empty() {
             return;
         }
@@ -1090,7 +1090,7 @@ impl Generics {
             range: 0..0,
             args: vec![head],
             method_fqns,
-            assoc_tys: HashMap::new(),
+            assoc_tys: HashMap::default(),
             context,
         });
     }
@@ -1265,8 +1265,8 @@ mod tests {
             defined_module: "test".to_string(),
             range: 0..0,
             args: vec![int()],
-            method_fqns: HashMap::new(),
-            assoc_tys: HashMap::new(),
+            method_fqns: HashMap::default(),
+            assoc_tys: HashMap::default(),
             context: Vec::new(),
         });
 
@@ -1284,8 +1284,8 @@ mod tests {
             defined_module: "test".to_string(),
             range: 0..0,
             args: vec![option_ty(int())],
-            method_fqns: HashMap::new(),
-            assoc_tys: HashMap::new(),
+            method_fqns: HashMap::default(),
+            assoc_tys: HashMap::default(),
             context: Vec::new(),
         });
 
@@ -1296,7 +1296,7 @@ mod tests {
 
     #[test]
     fn missing_required_methods_ignores_default_methods() {
-        let mut method_fqns = HashMap::new();
+        let mut method_fqns = HashMap::default();
         method_fqns.insert("zero".to_string(), "Num__int__zero".to_string());
 
         assert_eq!(
@@ -1314,7 +1314,7 @@ mod tests {
 
     #[test]
     fn fill_default_method_fqns_registers_omitted_defaults() {
-        let mut method_fqns = HashMap::new();
+        let mut method_fqns = HashMap::default();
         method_fqns.insert("add".to_string(), "Num__int__add".to_string());
 
         Generics::fill_default_method_fqns(&class_def(), &mut method_fqns);
@@ -1401,11 +1401,11 @@ mod tests {
             defined_module: "test".to_string(),
             range: 0..0,
             args: vec![int(), int()],
-            method_fqns: HashMap::from([(
+            method_fqns: HashMap::from_iter([(
                 "cast".to_string(),
                 "Convert__int_int__cast".to_string(),
             )]),
-            assoc_tys: HashMap::new(),
+            assoc_tys: HashMap::default(),
             context: Vec::new(),
         });
 
@@ -1424,8 +1424,8 @@ mod tests {
             defined_module: "test".to_string(),
             range: 0..0,
             args: vec![arg],
-            method_fqns: HashMap::from([("show".to_string(), fqn.to_string())]),
-            assoc_tys: HashMap::new(),
+            method_fqns: HashMap::from_iter([("show".to_string(), fqn.to_string())]),
+            assoc_tys: HashMap::default(),
             context: Vec::new(),
         }
     }
@@ -1454,7 +1454,7 @@ mod tests {
         // `A`'s instance becomes `C`'s, with another method name.
         generics.update_instance(a, |inst| {
             inst.args = vec![Ty::Con("C".into())];
-            inst.method_fqns = HashMap::from([("show".to_string(), "Show__C__show".to_string())]);
+            inst.method_fqns = HashMap::from_iter([("show".to_string(), "Show__C__show".to_string())]);
         });
         assert_eq!(positions(&generics, Some(&Ty::Con("A".into()))), vec![open]);
         assert_eq!(positions(&generics, Some(&Ty::Con("C".into()))), vec![a, open]);

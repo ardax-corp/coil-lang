@@ -17,7 +17,7 @@
 //! not marked: its stores keep views (the host natives that store map keys
 //! are not covered either).
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 use super::func::MirFunc;
 use super::inst::{MirInst, ValueId};

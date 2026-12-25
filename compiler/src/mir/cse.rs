@@ -6,7 +6,7 @@
 //! fully-anticipated fork PRE share expressions across blocks
 //! (`mir_gvn_divf`).
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::func::{MirFunc, resolve};
 use super::inst::{
@@ -24,7 +24,7 @@ use super::ty::MirTy;
 /// is the block before it: `if v[t] < x { x = v[t]; }` reads `v[t]` once
 /// (#3099).
 pub fn cse(func: &mut MirFunc) -> usize {
-    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut subst: HashMap<ValueId, ValueId> = HashMap::default();
     let pure_calls = std::mem::take(&mut func.pure_calls);
     let steady_calls = std::mem::take(&mut func.steady_calls);
     let calls = super::effects::CallFacts { pure: &pure_calls, steady: &steady_calls, lengths_steady: func.lengths_steady };
@@ -32,12 +32,12 @@ pub fn cse(func: &mut MirFunc) -> usize {
     let preds = func.preds();
     // The scalar reads each block ends with, for a successor it is the one
     // predecessor of (that block dominates it, and nothing runs between).
-    let mut reads_out: HashMap<BlockId, HashMap<ReadKey, ValueId>> = HashMap::new();
+    let mut reads_out: HashMap<BlockId, HashMap<ReadKey, ValueId>> = HashMap::default();
     for block in &mut func.blocks {
-        let mut avail: HashMap<ExprKey, ValueId> = HashMap::new();
+        let mut avail: HashMap<ExprKey, ValueId> = HashMap::default();
         let mut reads: HashMap<ReadKey, ValueId> = match preds.get(block.id.index()).map(|p| p.as_slice()) {
             Some(&[p]) if p != block.id => reads_out.get(&p).cloned().unwrap_or_default(),
-            _ => HashMap::new(),
+            _ => HashMap::default(),
         };
         for inst in &mut block.insts {
             inst.rewrite_values(|v| resolve(&subst, v));
@@ -111,11 +111,11 @@ pub fn cse(func: &mut MirFunc) -> usize {
 /// caller may read the field after the unwind). A counted store moves
 /// counts and stays. Returns how many stores it removed.
 pub fn dead_field_stores(func: &mut MirFunc) -> usize {
-    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut subst: HashMap<ValueId, ValueId> = HashMap::default();
     for bi in 0..func.blocks.len() {
-        let mut dead: HashSet<usize> = HashSet::new();
+        let mut dead: HashSet<usize> = HashSet::default();
         // The last store of each (object, slot) nothing has seen since.
-        let mut pending: HashMap<(ValueId, u32), usize> = HashMap::new();
+        let mut pending: HashMap<(ValueId, u32), usize> = HashMap::default();
         let block = &func.blocks[bi];
         for (i, inst) in block.insts.iter().enumerate() {
             match *inst {
@@ -248,15 +248,15 @@ fn gvn_dom(func: &mut MirFunc) -> usize {
     let order = rpo(func);
     let defined_in = def_blocks(func);
 
-    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
-    let mut avail_out: Vec<HashMap<ExprKey, ValueId>> = vec![HashMap::new(); n];
+    let mut subst: HashMap<ValueId, ValueId> = HashMap::default();
+    let mut avail_out: Vec<HashMap<ExprKey, ValueId>> = vec![HashMap::default(); n];
     let types = std::mem::take(&mut func.types);
     let ty = |v: ValueId| types.get(v.index()).copied().unwrap_or(MirTy::Value);
 
     for bid in order {
         let mut avail = match dom.idom(bid) {
             Some(p) => avail_out[p.index()].clone(),
-            None => HashMap::new(),
+            None => HashMap::default(),
         };
         let block = func.block_mut(bid);
         for inst in &mut block.insts {
@@ -357,7 +357,7 @@ fn anticipated_in(
     dom: &Dominators,
     def_at: &[Option<BlockId>],
 ) -> HashSet<ExprKey> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for inst in &func.block(succ).insts {
         if inst.is_phi() {
             continue;
@@ -528,7 +528,7 @@ fn rpo(func: &MirFunc) -> Vec<BlockId> {
 }
 
 pub(super) fn dce(func: &mut MirFunc) {
-    let mut live: HashSet<ValueId> = HashSet::new();
+    let mut live: HashSet<ValueId> = HashSet::default();
     for term in func.blocks.iter().filter_map(|b| b.term.as_ref()) {
         // A match's payloads keep the `MatchPayload`s that name them.
         live.extend(term.uses().chain(term.binds().iter().copied()));

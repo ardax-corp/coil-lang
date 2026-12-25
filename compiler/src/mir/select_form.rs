@@ -23,7 +23,7 @@
 //! as native code's own picks take one), and `J` must be entered only from
 //! the two arms. A debugger's body keeps its branches.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::effects::Effects;
 use super::func::MirFunc;

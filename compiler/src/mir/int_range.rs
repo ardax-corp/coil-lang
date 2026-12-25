@@ -17,7 +17,7 @@
 //! below the length of an object in memory, which is below [`MAX_LEN`]. So
 //! `a[q]` then `a[q + 1]` checks `q + 1` for overflow no more.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::licm::Dominators;
 use super::{BlockId, MirBinOp, MirCmpOp, MirConst, MirFunc, MirInst, MirTy, Terminator, ValueId};
@@ -39,10 +39,10 @@ struct Fact {
 /// The `iadd` / `isub` dests of `f` (`int`, one non-zero constant
 /// operand) that cannot overflow.
 pub fn in_range_steps(f: &MirFunc) -> HashSet<ValueId> {
-    let mut consts: HashMap<ValueId, i64> = HashMap::new();
-    let mut cmps: HashMap<ValueId, (MirCmpOp, ValueId, ValueId)> = HashMap::new();
+    let mut consts: HashMap<ValueId, i64> = HashMap::default();
+    let mut cmps: HashMap<ValueId, (MirCmpOp, ValueId, ValueId)> = HashMap::default();
     let mut steps: Vec<(BlockId, usize, ValueId, ValueId, i64)> = Vec::new();
-    let mut facts: HashMap<ValueId, Vec<Fact>> = HashMap::new();
+    let mut facts: HashMap<ValueId, Vec<Fact>> = HashMap::default();
     for b in &f.blocks {
         for inst in &b.insts {
             match inst {
@@ -81,7 +81,7 @@ pub fn in_range_steps(f: &MirFunc) -> HashSet<ValueId> {
         }
     }
     if steps.is_empty() {
-        return HashSet::new();
+        return HashSet::default();
     }
 
     let preds = f.preds();
@@ -118,7 +118,7 @@ pub fn in_range_steps(f: &MirFunc) -> HashSet<ValueId> {
         }
     }
     if facts.is_empty() {
-        return HashSet::new();
+        return HashSet::default();
     }
 
     let dom = Dominators::new(f, &preds);

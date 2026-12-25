@@ -8,7 +8,7 @@
 //! checking. The builtin keeps its key, its alias and `==`;
 //! [`display_names`] spells the renamed trait back in diagnostics.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 use parser::ast::{Expression, Output, TypeParam, WhereConstraint};
 use reporting::Message;
@@ -27,7 +27,7 @@ pub fn rename(ast: &mut Output<'_>) -> Vec<String> {
     let Expression::Program(children) = ast.1.as_ref() else {
         return Vec::new();
     };
-    let mut rebound = HashSet::new();
+    let mut rebound = HashSet::default();
     for child in children {
         collect_rebound(child, &mut rebound);
     }

@@ -43,7 +43,7 @@
 //! draws no diagnostic the body did not have (E0149 checks the borrow as
 //! for a written one).
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 use super::{borrow_field, cow_ty, host_short, named_value, owned, pack_site, CallLookup, Facts, Plan, Write};
 use crate::hir::{BinOp, Callee, HirBody, HirId, HirKind, HirLocal, IndexKind, Lit, LocalId, LocalKind, MakeKind};
@@ -476,7 +476,7 @@ impl Cx<'_, '_> {
     /// The locals `l` may have been read from, `l` included.
     fn sources(&self, l: LocalId) -> HashSet<LocalId> {
         let (body, f) = (self.body, self.f);
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut work = vec![l];
         while let Some(x) = work.pop() {
             if !seen.insert(x) {

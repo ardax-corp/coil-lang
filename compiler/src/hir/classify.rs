@@ -43,7 +43,7 @@ pub fn classify(checker: &Checker, ty: &Ty) -> Option<ValueClass> {
         return classify_in(checker, &ty, &mut Vec::new());
     }
     // The node table is made the first time `params_closed` is asked.
-    CLOSED.with(|c| c.borrow_mut().push(ClosedMemo { root: &ty as *const Ty, nodes: None, closed: std::collections::HashMap::new() }));
+    CLOSED.with(|c| c.borrow_mut().push(ClosedMemo { root: &ty as *const Ty, nodes: None, closed: rustc_hash::FxHashMap::default() }));
     let was = MEMO_ON.with(|m| m.replace(true));
     let class = classify_in(checker, &ty, &mut Vec::new());
     MEMO_ON.with(|m| m.set(was));
@@ -81,11 +81,11 @@ thread_local! {
 /// when first needed) and [`params_closed`] of those asked so far.
 struct ClosedMemo {
     root: *const Ty,
-    nodes: Option<std::collections::HashSet<usize>>,
-    closed: std::collections::HashMap<usize, bool>,
+    nodes: Option<rustc_hash::FxHashSet<usize>>,
+    closed: rustc_hash::FxHashMap<usize, bool>,
 }
 
-fn collect_nodes(ty: &Ty, nodes: &mut std::collections::HashSet<usize>) {
+fn collect_nodes(ty: &Ty, nodes: &mut rustc_hash::FxHashSet<usize>) {
     common::deep_stack(|| {
         nodes.insert(ty as *const Ty as usize);
         ty.for_each_child(|c| collect_nodes(c, nodes));
@@ -338,7 +338,7 @@ fn params_closed(ty: &Ty) -> bool {
         let mut stack = c.borrow_mut();
         let memo = stack.last_mut()?;
         let nodes = memo.nodes.get_or_insert_with(|| {
-            let mut nodes = std::collections::HashSet::new();
+            let mut nodes = rustc_hash::FxHashSet::default();
             // SAFETY: `root` is the type `classify` holds for as long as
             // its entry is on the stack, and nothing changes it.
             let root = unsafe { &*memo.root };

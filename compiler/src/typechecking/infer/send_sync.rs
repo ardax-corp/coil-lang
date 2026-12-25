@@ -21,7 +21,7 @@
 //! jobs are checked at the transfer site. Both ends of their channel
 //! can cross threads even though the function type itself is not `Send`.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 use std::ops::Range;
 
 use reporting::{ErrorCode, Label, Message};
@@ -109,7 +109,7 @@ impl Checker {
     /// with the property each must have for `ty` to have `prop` (`T` of a
     /// `Mutex<T>` is `Send` whatever the lock must be).
     pub(super) fn thread_safety_vars(&self, prop: ThreadProp, ty: &Ty) -> Result<Vec<(TyVarId, ThreadProp)>, NotThreadSafe> {
-        let mut walk = Walk { seen: HashSet::new(), vars: Vec::new() };
+        let mut walk = Walk { seen: HashSet::default(), vars: Vec::new() };
         self.thread_safety_in(prop, &apply_ty_prune(&self.subst, ty), &mut walk)?;
         Ok(walk.vars)
     }

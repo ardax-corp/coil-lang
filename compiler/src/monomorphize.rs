@@ -4,7 +4,8 @@
 //! are safe and small enough to specialize; `Compiler` owns the code
 //! emission for each accepted specialization.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+use rustc_hash::{FxHashMap as HashMap};
 
 use parser::{
     SimpleSpan,
@@ -258,7 +259,7 @@ struct MonoCandidate {
 /// Keys are [`DefId`] + interned [`Ty`] ids from checker subst, not Display.
 pub fn run_monomorphize_pass(module: &str, ast: &Output, checker: &Checker) -> MonoPlan {
     let mut intern = TyInterner::default();
-    let mut sigs = HashMap::new();
+    let mut sigs = HashMap::default();
     collect_generic_functions(module, ast, checker, &mut sigs);
 
     let mut escaped = BTreeSet::new();
@@ -291,7 +292,7 @@ pub fn run_monomorphize_pass(module: &str, ast: &Output, checker: &Checker) -> M
 /// bound to clone `spec`'s types; `None` if `sig` has no parameter types.
 fn spec_var_map(checker: &Checker, sig: &GenericFnSig, spec: &MonoSpecialization, intern: &TyInterner) -> Option<HashMap<TyVarId, Ty>> {
     let params = checker.fn_param_tys(&spec.fn_name)?;
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     for (param, tp) in params.iter().zip(&sig.param_type_params) {
         if let (Ty::Var(v), Some(i)) = (apply_ty_prune(checker.subst(), param), tp)
             && let Some(ty) = spec.key.subst.get(*i).and_then(|id| intern.get(*id))
@@ -780,7 +781,7 @@ fn candidate_for_value(
     if params.len() != arg_types.len() {
         return None;
     }
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     for (param, ty) in params.iter().zip(&arg_types) {
         crate::Compiler::bind_scheme_vars(param, ty, &mut map);
     }
@@ -982,7 +983,7 @@ fn bind_from_signature(
     if params.len() != arg_tys.len() {
         return;
     }
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     for (param, ty) in params.iter().zip(arg_tys) {
         if let Some(ty) = ty {
             crate::Compiler::bind_scheme_vars(param, ty, &mut map);
@@ -1576,7 +1577,7 @@ mod tests {
         let ast = Pratt::default().parse(src).expect("parse failed");
         let mut checker = Checker::new();
         let _ = checker.check_program(&ast);
-        let mut sigs = HashMap::new();
+        let mut sigs = HashMap::default();
         collect_generic_functions("", &ast, &checker, &mut sigs);
         mark_hot(&ast, &mut sigs);
         sigs.get(name).unwrap_or_else(|| panic!("no generic fn {name}")).hot

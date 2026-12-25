@@ -95,7 +95,7 @@ impl Compiler {
         // desugaring's part (`??`'s hit arm, an early free's bound call)
         // that the lookup by span also finds. The outermost one is the
         // value (#3626).
-        let mut inner = HashSet::new();
+        let mut inner = HashSet::default();
         for &id in reach {
             if emit.plan.par_loops.contains_key(&id.0) {
                 continue;
@@ -152,7 +152,7 @@ impl Compiler {
     /// generic field or payload stores that takes the unit adapter
     /// ([`Self::hir_unit_fn_slot`]), with the adapter's `MakeFn` entry.
     pub(super) fn hir_mir_unit_fns(&mut self, hir: &HirBody, reach: &[HirId]) -> HashMap<u32, (crate::bodies::Label, u32)> {
-        let mut out = HashMap::new();
+        let mut out = HashMap::default();
         for &id in reach {
             for (arg, decl, _) in self.hir_generic_slots(hir, id) {
                 if let Some(adapt) = self.hir_unit_fn_slot(hir, arg, &decl) {
@@ -166,7 +166,7 @@ impl Compiler {
     /// The locals emission binds in `hir`'s frame, from the HIR and the
     /// plan alone: direct MIR numbers them after the entry words.
     pub(super) fn hir_bound_locals(&self, hir: &HirBody, emit: &HirEmit) -> HashSet<u32> {
-        let mut bound = HashSet::new();
+        let mut bound = HashSet::default();
         // A lambda's body is emitted for its value ([`Self::hir_lambda_fn`]).
         if let Some(root) = hir.root {
             let value = hir.kind == crate::hir::BodyKind::Lambda;
@@ -916,7 +916,7 @@ impl Compiler {
     /// variables bound from `iterable`.
     fn hir_iter_ty_at(&self, fqn: &str, iterable: &Ty, declared: &Ty) -> Option<Ty> {
         let head = self.checker.generics().instance_of_method(fqn)?.args.clone();
-        let mut vars = HashMap::new();
+        let mut vars = HashMap::default();
         for h in &head {
             Self::bind_scheme_vars(h, iterable, &mut vars);
         }

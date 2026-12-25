@@ -21,7 +21,8 @@
 //! the operands of arithmetic and comparisons, call and constructor
 //! arguments.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::super::{BodyKind, Builtin, Callee, HirBody, HirFlags, HirId, HirKind, HirModule, HirPat, Lit, LocalId, LocalKind, MakeKind, UnOp, query};
 use super::loop_par::{source_op, unwrap_byte};
@@ -261,7 +262,7 @@ impl<'a> WorkEstimate<'a> {
         Self {
             sites,
             cap: DEFAULT_EXPR_GRAIN.saturating_add(1),
-            memo: HashMap::new(),
+            memo: HashMap::default(),
         }
     }
 
@@ -413,7 +414,7 @@ impl HirModule {
     /// One site per function: the first clear-path site found walking the
     /// body, preferring return-path sites without opaque guards.
     pub fn par_fork_sites(&self, checker: &Checker, pure_fns: &HashSet<String>) -> HashMap<String, ParForkSite> {
-        let mut out = HashMap::new();
+        let mut out = HashMap::default();
         for body in self.fork_bodies() {
             let name = bare(&body.name);
             // The set lists a body under its own name (`f`, `Owner::m`,
@@ -434,14 +435,14 @@ impl HirModule {
     /// (guards hold) with grain above its floor. Hops are depth on that
     /// worker, not extra demanded vectors.
     pub fn par_worker_fns(&self, checker: &Checker, sites: &HashMap<String, ParForkSite>) -> HashSet<String> {
-        let mut demanded: HashMap<String, BTreeSet<Vec<i64>>> = HashMap::new();
+        let mut demanded: HashMap<String, BTreeSet<Vec<i64>>> = HashMap::default();
         let mut work = WorkEstimate::new(sites);
         for body in self.fork_bodies() {
             let Some(root) = body.root else { continue };
             let calls = ConstCalls { module: self, checker, sites, enclosing_fork: sites.contains_key(bare(&body.name)) };
             calls.collect(body, root, &mut work, &mut demanded);
         }
-        let mut out = HashSet::new();
+        let mut out = HashSet::default();
         for (name, set) in demanded {
             let Some(site) = sites.get(&name) else { continue };
             if site.guards.iter().any(|g| matches!(g, ParGuard::Opaque)) {
@@ -1033,7 +1034,7 @@ fn resolve_arms(items: &[HirId], ctx: &FnCtx<'_>, lets: &[(LocalId, ParArm)]) ->
         HirKind::Local(l) => Some(l),
         _ => None,
     };
-    let mut used = HashSet::new();
+    let mut used = HashSet::default();
     let mut arms = Vec::with_capacity(items.len());
     for item in items {
         if let Some(l) = read(item)

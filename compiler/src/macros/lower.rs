@@ -16,7 +16,7 @@
 //! its fully qualified path (`json::JsonValue`), so expansions never depend
 //! on what the using module imports.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 use parser::ast::{Expression, Output, QuotePart};
 use parser::SimpleSpan;
@@ -46,7 +46,7 @@ pub fn lower_program(ast: &mut Output<'_>, module: &str) -> Lowered {
     let mut uses_quote = false;
     let mut uses_join = false;
     let own_items = if module.is_empty() || module == MACRO_MODULE {
-        HashSet::new()
+        HashSet::default()
     } else {
         module_item_names(children)
     };
@@ -78,7 +78,7 @@ struct Names<'n> {
 
 /// Top-level types, traits, functions and statics a module declares.
 fn module_item_names(children: &[Output<'_>]) -> HashSet<String> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for c in children {
         let name = match c.1.as_ref() {
             Expression::Class { name, .. }
@@ -344,7 +344,7 @@ fn is_model_type(ty: &str, name: &str) -> bool {
 }
 
 fn inject_macro_uses(children: &mut Vec<Output<'_>>, needed: &[&str]) {
-    let mut have: HashSet<String> = HashSet::new();
+    let mut have: HashSet<String> = HashSet::default();
     let mut glob = false;
     fn scan(node: &Output<'_>, have: &mut HashSet<String>, glob: &mut bool) {
         match node.1.as_ref() {
@@ -408,7 +408,7 @@ fn quote_bound_names(node: &Output<'_>) -> HashSet<String> {
         }
         node.1.for_each_child(&mut |c| walk(c, out));
     }
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     walk(node, &mut out);
     out
 }
@@ -576,7 +576,7 @@ mod tests {
 
     #[test]
     fn rename_skips_members_and_strings() {
-        let own = HashSet::new();
+        let own = HashSet::default();
         let names = Names {
             bound: ["obj".to_string()].into_iter().collect(),
             own_items: &own,
@@ -590,7 +590,7 @@ mod tests {
     fn own_items_become_qualified() {
         let own: HashSet<String> = ["Value".to_string(), "helper".to_string()].into_iter().collect();
         let names = Names {
-            bound: HashSet::new(),
+            bound: HashSet::default(),
             own_items: &own,
             module: "json",
         };

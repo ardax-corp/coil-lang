@@ -22,7 +22,7 @@
 //! Then the interchanged nest stores exactly what the original stored and
 //! cannot panic where the original would not.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::byte_scan::{relayout, retarget, Builder};
 use super::func::{MirBlock, MirFunc};
@@ -36,7 +36,7 @@ pub fn interchange_loops(func: &mut MirFunc) -> usize {
         return 0;
     }
     let mut runs: Vec<(BlockId, Vec<BlockId>)> = Vec::new();
-    let mut done: HashSet<BlockId> = HashSet::new();
+    let mut done: HashSet<BlockId> = HashSet::default();
     'again: for _ in 0..16 {
         for lp in &natural_loops(func) {
             if !done.insert(lp.header) {
@@ -258,13 +258,13 @@ fn body_shape(func: &MirFunc, body: BlockId, outer: &Counter, inner: &Counter, o
 /// Clone `blocks` with fresh blocks and values; entry edges from outside
 /// keep their sources. Returns the old → new block map.
 fn clone_blocks(func: &mut MirFunc, blocks: &[BlockId]) -> HashMap<BlockId, BlockId> {
-    let mut bmap = HashMap::new();
+    let mut bmap = HashMap::default();
     for &b in blocks {
         let id = BlockId(func.blocks.len() as u32);
         func.blocks.push(MirBlock::new(id));
         bmap.insert(b, id);
     }
-    let mut vmap: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut vmap: HashMap<ValueId, ValueId> = HashMap::default();
     for &b in blocks {
         for inst in &func.block(b).insts.clone() {
             for d in inst.dests() {

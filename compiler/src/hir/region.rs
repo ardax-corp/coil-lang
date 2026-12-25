@@ -26,7 +26,7 @@
 //! ([`mark_clone`]). Codegen calls the clone where it made one, and the
 //! callee itself anywhere else, whose objects are then the heap's.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 use super::escape::{CallLookup, Escape, Src};
 use super::{Builtin, HirBody, HirId, HirKind, HirModule};
@@ -315,7 +315,7 @@ fn regions(body: &HirBody) -> Vec<HashSet<HirId>> {
                 Some(Builtin::RegionEnter) => open = Some(k),
                 Some(Builtin::RegionExit) => {
                     if let Some(a) = open.take() {
-                        let mut nodes = HashSet::new();
+                        let mut nodes = HashSet::default();
                         for &t in &stmts[a + 1..k] {
                             body.visit_ids(t, &mut |i| {
                                 nodes.insert(i);

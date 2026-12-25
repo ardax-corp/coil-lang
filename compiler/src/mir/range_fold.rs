@@ -20,14 +20,14 @@
 //! A bound on `x + k` (`k >= 0`) bounds `x`: `j + 2 < len` decides the
 //! checks of both `j` and `j + 2`.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::licm::Dominators;
 use super::{BlockId, MirBinOp, MirCmpOp, MirConst, MirFunc, MirInst, MirTy, Terminator, ValueId};
 
 /// Fold the unsigned compares of `f` a dominating edge decides; the count.
 pub fn range_fold(f: &mut MirFunc) -> usize {
-    let mut defs: HashMap<ValueId, (BlockId, MirInst)> = HashMap::new();
+    let mut defs: HashMap<ValueId, (BlockId, MirInst)> = HashMap::default();
     let mut checks: Vec<(BlockId, ValueId, MirCmpOp, ValueId, ValueId)> = Vec::new();
     for b in &f.blocks {
         for inst in &b.insts {
@@ -70,8 +70,8 @@ pub fn range_fold(f: &mut MirFunc) -> usize {
         return 0;
     }
     let dom = Dominators::new(f, &preds);
-    let mut nonneg = NonNeg { defs: &defs, facts: &facts, dom: &dom, memo: HashMap::new() };
-    let mut folded: HashMap<ValueId, bool> = HashMap::new();
+    let mut nonneg = NonNeg { defs: &defs, facts: &facts, dom: &dom, memo: HashMap::default() };
+    let mut folded: HashMap<ValueId, bool> = HashMap::default();
     for (at, dest, op, x, n) in checks {
         // `x <u n` when `x < n`; `x <=u n` when `x <= n`. A bound on
         // `x + k` (`k >= 0`) bounds `x` too: an `int` add is exact.
@@ -186,7 +186,7 @@ struct NonNeg<'a> {
 impl NonNeg<'_> {
     /// `v >= 0` wherever block `at` uses it.
     fn of(&mut self, v: ValueId, at: BlockId) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         self.walk(v, at, &mut seen)
     }
 

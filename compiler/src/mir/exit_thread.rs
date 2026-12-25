@@ -25,7 +25,7 @@
 //! read must be in a block the exit dominates, every way into the exit must
 //! be from the loop, and no other header value may be read after the loop.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::func::MirFunc;
 use super::inst::{BlockId, MirBinOp, MirConst, MirInst, MirUnaryOp, Terminator, ValueId};
@@ -89,7 +89,7 @@ fn thread_one(func: &mut MirFunc) -> usize {
         // test blocks it runs through.
         let mut edges: Vec<Edge> = Vec::new();
         let mut leave: Option<(BlockId, BlockId)> = None;
-        let mut region: HashSet<BlockId> = HashSet::from([h]);
+        let mut region: HashSet<BlockId> = HashSet::from_iter([h]);
         for &x in &preds[h.index()] {
             if !l.blocks.contains(&x) || func.block(x).term != Some(Terminator::Jump { dest: h }) {
                 continue;
@@ -214,7 +214,7 @@ fn thread_one(func: &mut MirFunc) -> usize {
             }
         }
         // The exit's φs, and the reads after the loop renamed to them.
-        let mut subst = HashMap::new();
+        let mut subst = HashMap::default();
         let mut phis = Vec::new();
         for (v, mut args) in incoming {
             let ty = func.ty(v);
@@ -291,7 +291,7 @@ fn run_test(func: &MirFunc, body: &HashSet<BlockId>, h: BlockId, phi: &dyn Fn(Va
             _ => None,
         })
         .collect();
-    let mut known: HashMap<ValueId, bool> = HashMap::new();
+    let mut known: HashMap<ValueId, bool> = HashMap::default();
     let get = |known: &HashMap<ValueId, bool>, v: ValueId| known.get(&v).or_else(|| consts.get(&v)).copied();
     let (mut at, mut from) = (h, None);
     let mut seen = Vec::new();

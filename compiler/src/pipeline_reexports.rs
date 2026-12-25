@@ -11,7 +11,7 @@
 //! cache entry ([`crate::ast_cache::RenamedPaths`]), which also maps it back
 //! to the spelling as written, put back before each run.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::path::PathBuf;
 
 use parser::ast::{Contract, Expression, MatchArm, Output, Pattern, PatternOutput, PatternPayload, TypeParam};
@@ -30,7 +30,7 @@ impl Pipeline {
     /// files (see the module docs).
     pub(super) fn resolve_reexports(&mut self) {
         let files: Vec<PathBuf> = self.worklist.iter().map(|w| w.file.clone()).collect();
-        let mut exports: HashMap<PathBuf, Exports> = HashMap::new();
+        let mut exports: HashMap<PathBuf, Exports> = HashMap::default();
         let packages = self.qualified_path_lookup();
         for file in &files {
             let Some((ast, renamed)) = self.ast_cache.get_mut(file).and_then(|c| c.ast_and_renamed_paths_mut())
@@ -44,12 +44,12 @@ impl Pipeline {
             if let Some(lookup) = &packages
                 && crate::macros::embedded_module(file).is_none()
             {
-                let mut memo: HashMap<String, Option<String>> = HashMap::new();
+                let mut memo: HashMap<String, Option<String>> = HashMap::default();
                 rewrite_paths(ast, renamed, &mut |path| {
                     memo.entry(path.to_string()).or_insert_with(|| lookup.qualified_path(file, path)).clone()
                 });
             }
-            let mut out = Exports::new();
+            let mut out = Exports::default();
             collect_exports(ast, &mut out);
             if !out.is_empty() {
                 exports.insert(file.clone(), out);
@@ -111,7 +111,7 @@ impl Pipeline {
             .filter(|w| exports.contains_key(&w.file))
             .map(|w| w.namespace.as_deref().map(|ns| ns.split("::").next().unwrap_or(ns).to_string()))
             .collect();
-        let mut memo: HashMap<String, Option<String>> = HashMap::new();
+        let mut memo: HashMap<String, Option<String>> = HashMap::default();
         let mut canonical = |path: &str| -> Option<String> {
             let first = path.split("::").next()?;
             if firsts.as_ref().is_some_and(|f| !f.contains(first)) {

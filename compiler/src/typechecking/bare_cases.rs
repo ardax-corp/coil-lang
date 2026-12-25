@@ -8,7 +8,7 @@
 //! [`Checker::bare_cases`](crate::typechecking::infer::Checker::bare_cases).
 //! This is that record: later passes read it instead of deciding again.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 use std::sync::LazyLock;
 
 use parser::ast::{Pattern, PatternOutput, PatternPayload};

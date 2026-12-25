@@ -1,7 +1,7 @@
 //! Pipeline stage for user derive / attribute macros (after discovery,
 //! before typechecking). See [`crate::macros`] and `docs/internals/macros.md`.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use std::path::{Path, PathBuf};
 
 use parser::ast::{Expression, Output};
@@ -163,7 +163,7 @@ impl Pipeline {
         }
         // A module with macros pending this round may generate the macro an
         // importer needs (comptime step 10): the importer waits a round.
-        let busy: std::collections::HashSet<PathBuf> = files.iter().cloned().collect();
+        let busy: rustc_hash::FxHashSet<PathBuf> = files.iter().cloned().collect();
         let mut deferred: Vec<(PathBuf, PendingMacro)> = Vec::new();
         let mut jobs: Vec<Job> = Vec::new();
         for file in &files {
@@ -338,9 +338,9 @@ impl Pipeline {
         let results = self.run_expansions(&jobs);
         // Calls in expression / statement position are replaced in one walk
         // per file once every output is parsed.
-        let mut replacements: HashMap<PathBuf, CallReplacements> = HashMap::new();
+        let mut replacements: HashMap<PathBuf, CallReplacements> = HashMap::default();
         // A file's derive outputs go in together, before its other splices.
-        let mut derives: HashMap<PathBuf, Vec<StagedDerive>> = HashMap::new();
+        let mut derives: HashMap<PathBuf, Vec<StagedDerive>> = HashMap::default();
         for (job, result) in jobs.iter().zip(results) {
             let msgs = match result {
                 Ok(text) => self.splice(job, &text, &mut replacements, &mut derives),
@@ -951,8 +951,8 @@ impl Pipeline {
 
     /// Local names `file` imports with `use` that name a macro of the
     /// providing module (a macro is not a value: #1203).
-    pub(super) fn macro_import_names(&self, file: &Path) -> std::collections::HashSet<String> {
-        let mut out = std::collections::HashSet::new();
+    pub(super) fn macro_import_names(&self, file: &Path) -> rustc_hash::FxHashSet<String> {
+        let mut out = rustc_hash::FxHashSet::default();
         let Some(ast) = self.ast_cache.get(file).and_then(|c| c.ast()) else {
             return out;
         };
@@ -1845,7 +1845,7 @@ fn index_calls<'b, 'a>(node: &'b Output<'a>) -> HashMap<parser::SimpleSpan, &'b 
         }
         node.1.for_each_child(&mut |c| walk(c, out));
     }
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     walk(node, &mut out);
     out
 }
@@ -2037,14 +2037,14 @@ struct StagedDerive {
 /// outputs; else one at a time (#2690).
 fn splice_derives(children: &mut Vec<Output<'static>>, staged: Vec<StagedDerive>, file: &Path, derived: &mut HashMap<(PathBuf, parser::SimpleSpan), usize>) {
     let n = children.len();
-    let mut index: HashMap<parser::SimpleSpan, usize> = HashMap::with_capacity(n);
+    let mut index: HashMap<parser::SimpleSpan, usize> = HashMap::with_capacity_and_hasher(n, Default::default());
     for (i, c) in children.iter().enumerate() {
         index.entry(c.0).or_insert(i);
     }
     // Each target's place, and where its outputs go: after its earlier ones.
-    let mut at: HashMap<parser::SimpleSpan, (usize, usize)> = HashMap::new();
+    let mut at: HashMap<parser::SimpleSpan, (usize, usize)> = HashMap::default();
     let mut earlier = vec![false; n];
-    let mut dropped: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut dropped: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
     let mut whole = true;
     for job in &staged {
         let Some(&pos) = index.get(&job.target) else {
@@ -2062,7 +2062,7 @@ fn splice_derives(children: &mut Vec<Output<'static>>, staged: Vec<StagedDerive>
             slot.insert((pos, ins));
         }
     }
-    let mut places = std::collections::HashSet::new();
+    let mut places = rustc_hash::FxHashSet::default();
     whole &= at.values().all(|&(pos, ins)| !earlier[pos] && places.insert(ins));
     let drop: Vec<bool> = children.iter().map(|c| default_display_type(c).is_some_and(|t| dropped.contains(&t))).collect();
     whole &= drop.iter().zip(&earlier).all(|(d, e)| !(*d && *e));
@@ -2073,7 +2073,7 @@ fn splice_derives(children: &mut Vec<Output<'static>>, staged: Vec<StagedDerive>
         }
         return;
     }
-    let mut groups: HashMap<usize, Vec<Output<'static>>> = HashMap::new();
+    let mut groups: HashMap<usize, Vec<Output<'static>>> = HashMap::default();
     let mut added = 0;
     for job in staged {
         let Some(&(_, ins)) = at.get(&job.target) else {
@@ -2121,7 +2121,7 @@ type MemberAttrs = (Vec<String>, Vec<String>, std::ops::Range<usize>);
 
 /// Every field / variant attribute must be a helper of one of the type's derives.
 fn check_member_attrs(jobs: &[Job]) -> Vec<Message> {
-    let mut by_target: HashMap<parser::SimpleSpan, MemberAttrs> = HashMap::new();
+    let mut by_target: HashMap<parser::SimpleSpan, MemberAttrs> = HashMap::default();
     for job in jobs.iter().filter(|j| j.decl.kind == MacroKind::Derive) {
         let entry = by_target
             .entry(job.pending.target)
@@ -2188,7 +2188,7 @@ fn compiled_program_uncaptured(key: u64, ctx: SubProgram) -> Result<std::sync::A
         let Ok(mut map) = COMPILED.lock() else {
             return ctx.compile().map(std::sync::Arc::new);
         };
-        map.get_or_insert_with(HashMap::new).entry(key).or_default().clone()
+        map.get_or_insert_with(HashMap::default).entry(key).or_default().clone()
     };
     let Ok(mut slot) = slot.lock() else {
         return ctx.compile().map(std::sync::Arc::new);
@@ -2308,7 +2308,7 @@ impl SubProgram {
                 });
             }
         };
-        let mut offsets = HashMap::new();
+        let mut offsets = HashMap::default();
         for (i, entry) in self.entries.into_iter().enumerate() {
             let Some(o) = sub.function_offset(&format!("__coil_run_{i}")) else {
                 return Err(CompileFailure {
@@ -2400,7 +2400,7 @@ impl reporting::DiagnosticSink for EntrySink {
 
 fn remember_output(key: u64, text: &str, accesses: &[crate::macros::ComptimeAccess]) {
     if let Ok(mut cache) = EXPANSION_CACHE.lock() {
-        cache.get_or_insert_with(HashMap::new).insert(key, (text.to_string(), accesses.to_vec()));
+        cache.get_or_insert_with(HashMap::default).insert(key, (text.to_string(), accesses.to_vec()));
     }
 }
 
@@ -2458,7 +2458,7 @@ fn decode_program(bytes: &[u8]) -> Option<CompiledProgram> {
     };
     let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or_default());
     let count = word(take(8)?);
-    let mut offsets = HashMap::new();
+    let mut offsets = HashMap::default();
     for _ in 0..count {
         let len = usize::try_from(word(take(8)?)).ok()?;
         let name = String::from_utf8(take(len)?.to_vec()).ok()?;
@@ -2494,6 +2494,6 @@ fn program_mir(e: &crate::macros::CompiledExpansion) -> Vec<u8> {
     if e.mir.is_empty() {
         return Vec::new();
     }
-    let pcs: HashMap<String, u32> = e.program_debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
+    let pcs: std::collections::HashMap<String, u32> = e.program_debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
     crate::mir::archive::encode(&e.mir, &pcs, &e.program_debug.inline_scopes)
 }

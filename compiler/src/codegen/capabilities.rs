@@ -147,7 +147,7 @@ impl Compiler {
             chain
         };
         let mut found: Vec<CapViolation> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = rustc_hash::FxHashSet::default();
         let mut visit = |loc: DebugLoc, chain: Option<Vec<String>>| {
             let key = (loc.file, loc.start_byte, loc.end_byte);
             let Some(gated) = self.gated_host_calls.get(&key) else { return };
@@ -206,7 +206,7 @@ impl Compiler {
         by_label.extend(funcs.iter().filter_map(|f| Some((f.entry?.0, f.name.as_str()))));
         let bodies: HashMap<&str, &crate::mir::MirFunc> =
             funcs.iter().filter_map(|f| Some((f.name.as_str(), f.mir.as_deref()?))).collect();
-        let mut parent: HashMap<String, Option<String>> = HashMap::new();
+        let mut parent: HashMap<String, Option<String>> = HashMap::default();
         let mut work = std::collections::VecDeque::new();
         for name in roots {
             if self.functions.contains_key(&name) && parent.insert(name.clone(), None).is_none() {

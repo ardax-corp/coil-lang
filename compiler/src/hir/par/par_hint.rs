@@ -7,7 +7,8 @@
 //! written: a resource is named by the local or the callee at the call
 //! (`stdout`, `f`, `m`), and a host is classified by its short name.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::ops::Range;
 
 
@@ -135,7 +136,7 @@ impl HirModule {
         let impure = |name: &str| impure.get(name).copied().unwrap_or(false);
 
         let mut out = Vec::new();
-        let mut hinted = HashSet::new();
+        let mut hinted = HashSet::default();
         for name in sites.keys() {
             if !impure(name) {
                 continue;
@@ -265,7 +266,7 @@ impl<'a> Cx<'a> {
     fn named_escapes_in_fn(&self, fn_name: &str) -> Vec<NamedEscape> {
         let mut found = BTreeSet::new();
         let mut stack = vec![fn_name.to_string()];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(name) = stack.pop() {
             if !seen.insert(name.clone()) {
                 continue;

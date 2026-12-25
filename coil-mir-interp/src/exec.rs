@@ -667,7 +667,7 @@ fn fate_of(f: &MirFunc, dest: ValueId) -> compiler::native_mir::alloc_census::Fa
     use compiler::native_mir::alloc_census::{fates, Fate};
     use std::collections::HashMap;
     thread_local! {
-        static FATES: std::cell::RefCell<HashMap<usize, HashMap<ValueId, Fate>>> = std::cell::RefCell::new(HashMap::new());
+        static FATES: std::cell::RefCell<HashMap<usize, rustc_hash::FxHashMap<ValueId, Fate>>> = std::cell::RefCell::new(HashMap::new());
     }
     FATES.with(|c| {
         let mut c = c.borrow_mut();

@@ -8,7 +8,7 @@
 //! const (IEEE-exact while `|i*C|` stays in the mantissa). Non-const float
 //! factors stay — flagship `(x as float) * (2/size)` is not rewritten.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::cse::dce;
 use super::func::{Defs, MirFunc};
@@ -157,7 +157,7 @@ fn find_inductions(
     defined: &HashSet<ValueId>,
     defs: &Defs,
 ) -> HashMap<ValueId, Induction> {
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     let header = func.block(lp.header);
     for inst in &header.insts {
         let MirInst::Phi { dest, ty, args } = inst else {
@@ -241,7 +241,7 @@ fn apply_sr(func: &mut MirFunc, lp: &LoopInfo, cand: Candidate) -> bool {
         return false;
     };
     let mut incoming: Vec<(BlockId, ValueId)> = Vec::new();
-    let mut latch_next: HashMap<BlockId, ValueId> = HashMap::new();
+    let mut latch_next: HashMap<BlockId, ValueId> = HashMap::default();
 
     for (pred, val) in &iv.args {
         if lp.blocks.contains(pred) {
@@ -398,7 +398,7 @@ fn alloc(func: &mut MirFunc, ty: MirTy) -> ValueId {
 }
 
 fn values_defined_in(func: &MirFunc, blocks: &HashSet<BlockId>) -> HashSet<ValueId> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for b in &func.blocks {
         if !blocks.contains(&b.id) {
             continue;

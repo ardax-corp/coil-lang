@@ -10,7 +10,7 @@
 //! Known-finite folds apply only to values proven finite (finite const,
 //! `int→float`, `fneg` of those, φ of those).
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::cse::dce;
 use super::func::{MirFunc, resolve};
@@ -47,7 +47,7 @@ fn combine(func: &mut MirFunc, strength: bool) -> usize {
 
 /// The blocks the entry reaches.
 fn reachable(func: &MirFunc) -> HashSet<BlockId> {
-    let mut seen = HashSet::from([func.entry]);
+    let mut seen = HashSet::from_iter([func.entry]);
     let mut work = vec![func.entry];
     while let Some(b) = work.pop() {
         for s in func.block(b).term.as_ref().map(Terminator::succs).unwrap_or_default() {
@@ -84,11 +84,11 @@ fn drop_cut_blocks(func: &mut MirFunc, before: &HashSet<BlockId>) {
 }
 
 fn instcombine_once(func: &mut MirFunc, strength: bool) -> usize {
-    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut subst: HashMap<ValueId, ValueId> = HashMap::default();
     let mut hits = 0usize;
-    let mut drop: HashSet<ValueId> = HashSet::new();
+    let mut drop: HashSet<ValueId> = HashSet::default();
     // LICM parks Const in the preheader; look up by ValueId, not block.
-    let mut consts: HashMap<ValueId, MirConst> = HashMap::new();
+    let mut consts: HashMap<ValueId, MirConst> = HashMap::default();
     for block in &func.blocks {
         for inst in &block.insts {
             if let MirInst::Const { dest, c } = *inst {
@@ -152,7 +152,7 @@ fn instcombine_once(func: &mut MirFunc, strength: bool) -> usize {
         block.insts.retain(|i| !drop.contains(&i.dest()));
     }
 
-    let mut known: HashMap<ValueId, MirConst> = HashMap::new();
+    let mut known: HashMap<ValueId, MirConst> = HashMap::default();
     for block in &func.blocks {
         for inst in &block.insts {
             if let MirInst::Const { dest, c } = *inst {
@@ -264,7 +264,7 @@ pub(super) fn const_of(inst: &MirInst, consts: &HashMap<ValueId, MirConst>) -> O
         return Some(*c);
     }
     let mut copy = inst.clone();
-    match fold_inst(&mut copy, consts, &HashSet::new(), &HashSet::new(), &HashMap::new(), false) {
+    match fold_inst(&mut copy, consts, &HashSet::default(), &HashSet::default(), &HashMap::default(), false) {
         Fold::ToConst(c) => Some(c),
         _ => None,
     }
@@ -639,7 +639,7 @@ fn reassoc_int_consts(func: &mut MirFunc, consts: &mut HashMap<ValueId, MirConst
 }
 
 fn known_finite(func: &MirFunc, consts: &HashMap<ValueId, MirConst>) -> HashSet<ValueId> {
-    let mut finite = HashSet::new();
+    let mut finite = HashSet::default();
     for (&v, &c) in consts {
         match c {
             MirConst::F64(b) if f64::from_bits(b).is_finite() => {
@@ -683,7 +683,7 @@ fn known_finite(func: &MirFunc, consts: &HashMap<ValueId, MirConst>) -> HashSet<
 }
 
 fn known_nonzero(consts: &HashMap<ValueId, MirConst>) -> HashSet<ValueId> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for (&v, &c) in consts {
         match c {
             MirConst::F64(b) if f64::from_bits(b) != 0.0 => {
@@ -696,7 +696,7 @@ fn known_nonzero(consts: &HashMap<ValueId, MirConst>) -> HashSet<ValueId> {
 }
 
 fn neg_sources(func: &MirFunc) -> HashMap<ValueId, ValueId> {
-    let mut m = HashMap::new();
+    let mut m = HashMap::default();
     for block in &func.blocks {
         for inst in &block.insts {
             if let MirInst::Unary {

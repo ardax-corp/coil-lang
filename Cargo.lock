@@ -509,6 +509,7 @@ dependencies = [
  "common",
  "compiler",
  "machine",
+ "rustc-hash",
 ]
 
 [[package]]

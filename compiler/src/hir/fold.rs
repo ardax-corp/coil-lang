@@ -9,7 +9,7 @@
 //! `1 < x` becomes `x > 1`), `!!b` becomes `b`, and `if` on a literal keeps
 //! only the branch it takes. Folds run bottom-up, so they cascade.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 use common::int_arith;
 
@@ -23,7 +23,7 @@ const ROUNDS: usize = 4;
 /// `body` with every fold applied, or `None` when nothing folds.
 #[cfg(test)]
 pub fn fold(body: &HirBody) -> Option<HirBody> {
-    fold_keeping(body, &HashSet::new())
+    fold_keeping(body, &HashSet::default())
 }
 
 /// [`fold`], keeping each of `packs` (the values packed as a trait object,
@@ -62,13 +62,13 @@ pub fn fold_keeping(body: &HirBody, packs: &HashSet<u32>) -> Option<HirBody> {
 /// `match` reads it, so [`known_variant`] takes the arm. Returns how many
 /// reads it rewrote.
 fn propagate_lets(body: &mut HirBody, root: HirId, hits: &mut usize) -> usize {
-    use std::collections::HashMap;
-    let mut lets: HashMap<super::LocalId, Option<Lit>> = HashMap::new();
-    let mut variants: HashMap<super::LocalId, HirId> = HashMap::new();
-    let mut written = std::collections::HashSet::new();
-    let mut places = std::collections::HashSet::new();
-    let mut scrutinees = std::collections::HashSet::new();
-    let mut cleared = std::collections::HashSet::new();
+    use rustc_hash::FxHashMap as HashMap;
+    let mut lets: HashMap<super::LocalId, Option<Lit>> = HashMap::default();
+    let mut variants: HashMap<super::LocalId, HirId> = HashMap::default();
+    let mut written = rustc_hash::FxHashSet::default();
+    let mut places = rustc_hash::FxHashSet::default();
+    let mut scrutinees = rustc_hash::FxHashSet::default();
+    let mut cleared = rustc_hash::FxHashSet::default();
     let mut reads = Vec::new();
     let mut stack = vec![root];
     while let Some(k) = stack.pop() {
@@ -156,7 +156,7 @@ fn unit_variant(body: &HirBody, id: HirId) -> bool {
 
 /// No local the constructor `id` reads is written, so a copy of it read
 /// later builds the same value.
-fn variant_args_fixed(body: &HirBody, id: HirId, written: &std::collections::HashSet<super::LocalId>) -> bool {
+fn variant_args_fixed(body: &HirBody, id: HirId, written: &rustc_hash::FxHashSet<super::LocalId>) -> bool {
     let HirKind::Make { args, .. } = &body.expr(id).kind else { return false };
     args.iter().all(|&a| match body.expr(a).kind {
         HirKind::Local(l) => !written.contains(&l) && !body.local(l).captured,
@@ -189,9 +189,9 @@ fn is_empty_block(body: &HirBody, id: HirId) -> bool {
 /// to a local nothing reads (an unrolled counter's steps, say). Any other
 /// assignment to such a local keeps only its value, as a statement.
 fn drop_unread(body: &mut HirBody, root: HirId, hits: &mut usize) {
-    let mut places = std::collections::HashSet::new();
-    let mut read = std::collections::HashSet::new();
-    let mut stmts = std::collections::HashSet::new();
+    let mut places = rustc_hash::FxHashSet::default();
+    let mut read = rustc_hash::FxHashSet::default();
+    let mut stmts = rustc_hash::FxHashSet::default();
     let mut clears = Vec::new();
     let mut nodes = Vec::new();
     let mut stack = vec![root];
@@ -215,7 +215,7 @@ fn drop_unread(body: &mut HirBody, root: HirId, hits: &mut usize) {
         }
         stack.extend(body.children(k).rev());
     }
-    let mut dropped = std::collections::HashSet::new();
+    let mut dropped = rustc_hash::FxHashSet::default();
     // An `Option` / `Result` or unit-variant constructor of constant fields
     // builds a value no finalizer watches (a user enum's may have one).
     let pure = |body: &HirBody, v: HirId| {

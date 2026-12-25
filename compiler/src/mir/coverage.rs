@@ -5,7 +5,7 @@
 //! probe's id indexes the table [`instrument`] returns, which stands where a
 //! code program's PC to location table stands for the runtime's counts.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 use std::ops::Range;
 
 use common::DebugLoc;
@@ -41,7 +41,7 @@ fn instrument_body(func: &mut MirFunc, locs: &mut Vec<DebugLoc>) {
 }
 
 fn instrument_block(func: &mut MirFunc, block: &mut MirBlock, locs: &mut Vec<DebugLoc>) {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let insts = std::mem::take(&mut block.insts);
     let mut out = Vec::with_capacity(insts.len());
     for inst in insts {

@@ -62,7 +62,7 @@ pub fn start_box_capture() {
 /// order lowering met them.
 pub fn take_box_capture() -> Vec<BoxSite> {
     let sites = CAPTURE.with(|c| c.borrow_mut().take().unwrap_or_default());
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = rustc_hash::FxHashSet::default();
     sites.into_iter().filter(|s| seen.insert((s.func.clone(), s.kind, s.ty.clone(), s.site.clone()))).collect()
 }
 

@@ -20,7 +20,7 @@
 //! turn from forward to back (or back to forward) by leaving from `A`.
 //! The blocks left keep their order.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use super::func::{MirFunc, resolve};
 use super::inst::{BlockId, MirInst, Terminator, ValueId};
@@ -111,7 +111,7 @@ fn threadable(func: &MirFunc) -> bool {
 /// for `tidy` to drop. Returns how many blocks merged.
 fn merge_jumps(func: &mut MirFunc) -> usize {
     let mut preds = func.preds();
-    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut subst: HashMap<ValueId, ValueId> = HashMap::default();
     let mut merged = 0;
     for i in 0..func.blocks.len() {
         let a = func.blocks[i].id;

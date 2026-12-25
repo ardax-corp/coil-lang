@@ -15,7 +15,7 @@
 //! ([`super::instcombine::const_of`] does not fold it), so it stays and
 //! traps at run time.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::func::MirFunc;
 use super::inst::{BlockId, MirConst, MirInst, Terminator, ValueId};
@@ -46,7 +46,7 @@ pub fn sccp(func: &mut MirFunc) -> usize {
         return 0;
     };
     let mut hits = 0;
-    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut subst: HashMap<ValueId, ValueId> = HashMap::default();
     for block in &mut func.blocks {
         if !reached.contains(&block.id) {
             continue;
@@ -150,8 +150,8 @@ fn solve(func: &MirFunc) -> Option<Solution> {
             }
         }
     }
-    let mut reached: HashSet<BlockId> = HashSet::from([func.entry]);
-    let mut edges: HashSet<(BlockId, BlockId)> = HashSet::new();
+    let mut reached: HashSet<BlockId> = HashSet::from_iter([func.entry]);
+    let mut edges: HashSet<(BlockId, BlockId)> = HashSet::default();
     for _ in 0..MAX_SWEEPS {
         let mut changed = false;
         for block in &func.blocks {

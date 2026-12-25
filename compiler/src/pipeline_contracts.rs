@@ -7,7 +7,7 @@
 //! impl's. The impl may add `ensures` but not `requires`: a caller that only
 //! knows the trait cannot see a stronger precondition.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use std::path::PathBuf;
 
 use parser::ast::{ContractKind, Expression, Output};
@@ -29,7 +29,7 @@ impl Pipeline {
     /// Copy trait method clauses into the impls of every discovered file.
     pub(super) fn inherit_trait_contracts(&mut self) {
         let files: Vec<PathBuf> = self.processed.clone();
-        let mut traits: TraitContracts = HashMap::new();
+        let mut traits: TraitContracts = HashMap::default();
         for file in &files {
             let module = self.namespace_for(file);
             if let Some(ast) = self.ast_cache.get(file).and_then(|c| c.ast()) {
@@ -170,7 +170,7 @@ fn file_imports(ast: &Output<'_>) -> HashMap<String, (String, String)> {
             _ => {}
         }
     }
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     if let Expression::Program(items) = ast.1.as_ref() {
         items.iter().for_each(|i| walk(i, &mut out));
     }

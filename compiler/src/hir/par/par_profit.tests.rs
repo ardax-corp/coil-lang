@@ -880,7 +880,7 @@ fn main() {{ return; }}
     );
     let mut m = lower(&src);
 // As the effect summaries prove them: all pure.
-    m.pure = ["fib", "sq", "maybe", "checked", "f"].map(String::from).into();
+    m.pure = ["fib", "sq", "maybe", "checked", "f"].map(String::from).into_iter().collect();
     m.sites().remove("f")
 }
 

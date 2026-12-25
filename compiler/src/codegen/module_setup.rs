@@ -194,7 +194,7 @@ impl Compiler {
         let mut out = std::collections::BTreeSet::new();
         for class in self.checker.class_names() {
             let identity = self.checker.is_shared_class(&class) || self.checker.class_has_drop(&class);
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = rustc_hash::FxHashSet::default();
             let (back, wild) = self.type_reach_class(&class, &class, &mut seen);
             if wild || (identity && back) {
                 out.insert(class);
@@ -205,7 +205,7 @@ impl Compiler {
 
     /// Whether the fields of class `name` reach class `target`, and whether
     /// they reach a function, a coroutine or a type parameter.
-    fn type_reach_class(&self, name: &str, target: &str, seen: &mut std::collections::HashSet<String>) -> (bool, bool) {
+    fn type_reach_class(&self, name: &str, target: &str, seen: &mut rustc_hash::FxHashSet<String>) -> (bool, bool) {
         if !seen.insert(name.to_string()) {
             return (false, false);
         }
@@ -224,8 +224,8 @@ impl Compiler {
     }
 
     /// [`Self::type_reach_class`] of a type.
-    fn ty_reach_class(&self, ty: &Ty, target: &str, seen: &mut std::collections::HashSet<String>) -> (bool, bool) {
-        let all = |me: &Self, tys: &mut dyn Iterator<Item = &Ty>, seen: &mut std::collections::HashSet<String>| {
+    fn ty_reach_class(&self, ty: &Ty, target: &str, seen: &mut rustc_hash::FxHashSet<String>) -> (bool, bool) {
+        let all = |me: &Self, tys: &mut dyn Iterator<Item = &Ty>, seen: &mut rustc_hash::FxHashSet<String>| {
             tys.fold((false, false), |acc, t| {
                 let (b, w) = me.ty_reach_class(t, target, seen);
                 (acc.0 || b, acc.1 || w)

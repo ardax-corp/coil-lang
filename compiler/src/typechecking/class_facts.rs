@@ -15,7 +15,7 @@
 //! clauses are checked as before, only in the defining module and only
 //! where the contract level checks invariants.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 use parser::ast::{Contract, Expression, Output};
 
