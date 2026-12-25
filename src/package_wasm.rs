@@ -131,8 +131,12 @@ fn managed_pair(f: &compiler::native_mir::MirFunc) -> bool {
     returns
 }
 
-/// The target triple.
+/// The WASI target's triple, the one whose runner links C with lld.
 pub const TRIPLE: &str = "wasm32-wasip1";
+
+/// The Emscripten target's triple: a module and the JavaScript that loads
+/// it.
+pub const EMSCRIPTEN: &str = "wasm32-unknown-emscripten";
 
 /// The runner's file name in the target's kit directory.
 const RUNNER: &str = "coil-embed.wasm";
@@ -277,31 +281,162 @@ pub fn add_c_calls(runner: &[u8], bodies: &[compiler::native_mir::NativeBody], l
     coil_wasm::add_c_calls(runner, &stubs, &functions, &callbacks)
 }
 
-/// The `coil-embed` for this target: `--runner`, else the kit's.
-pub fn find_runner(runner: Option<&Path>) -> Result<PathBuf, String> {
+/// The `coil-embed` for `triple`: `--runner`, else the kit's.
+pub fn find_runner(triple: &str, runner: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(r) = runner {
         return Ok(r.to_path_buf());
     }
-    let dirs = kit_dirs(TRIPLE);
+    let dirs = kit_dirs(triple);
     if let Some(found) = dirs.iter().map(|d| d.join(RUNNER)).find(|p| p.is_file()) {
         return Ok(found);
     }
     let looked: Vec<String> = dirs.iter().map(|d| format!("  {}", d.join(RUNNER).display())).collect();
     Err(format!(
-        "no `{RUNNER}` for {TRIPLE}; install the {TRIPLE} target or pass `--runner PATH`. Looked in:\n{}",
+        "no `{RUNNER}` for {triple}; install the {triple} target or pass `--runner PATH`. Looked in:\n{}",
         looked.join("\n")
     ))
 }
 
 /// The runner at `runner_path`, checked to be an unpackaged `coil-embed`
-/// for this target.
-pub fn read_runner(runner_path: &Path) -> Result<Vec<u8>, String> {
+/// for `triple`: an Emscripten runner imports from its JavaScript, a WASI
+/// one does not.
+pub fn read_runner(triple: &str, runner_path: &Path) -> Result<Vec<u8>, String> {
     let shown = runner_path.display();
     let runner = std::fs::read(runner_path).map_err(|e| format!("cannot read runner `{shown}`: {e}"))?;
-    if !is_wasm_runner(&runner) {
-        return Err(format!("runner `{shown}` is not an unpackaged `coil-embed` built for {TRIPLE}"));
+    let emscripten = imports_from(&runner, EMSCRIPTEN_MODULE);
+    if !is_wasm_runner(&runner) || emscripten != (triple == EMSCRIPTEN) {
+        return Err(format!("runner `{shown}` is not an unpackaged `coil-embed` built for {triple}"));
     }
     Ok(runner)
+}
+
+/// The module an Emscripten runner's own imports come from (its
+/// JavaScript gives them); a WASI runner imports from WASI alone.
+const EMSCRIPTEN_MODULE: &[u8] = b"env";
+
+/// Whether `module` imports anything from the module named `from`.
+fn imports_from(module: &[u8], from: &[u8]) -> bool {
+    fn scan(module: &[u8], from: &[u8]) -> Result<bool, String> {
+        const SECTION_IMPORT: u8 = 2;
+        let sections = read_sections(module)?;
+        let Some(s) = sections.iter().find(|s| s.id == SECTION_IMPORT) else { return Ok(false) };
+        let mut r = Reader { bytes: &module[s.body.clone()], at: 0 };
+        let limits = |r: &mut Reader<'_>| -> Result<(), String> {
+            let flags = r.byte()?;
+            r.u32()?;
+            if flags & 1 != 0 {
+                r.u32()?;
+            }
+            Ok(())
+        };
+        for _ in 0..r.u32()? {
+            let len = r.u32()? as usize;
+            if r.bytes.get(r.at..r.at + len) == Some(from) {
+                return Ok(true);
+            }
+            r.at += len;
+            let len = r.u32()? as usize;
+            r.at += len;
+            match r.byte()? {
+                0 => {
+                    r.u32()?;
+                }
+                1 => {
+                    r.byte()?;
+                    limits(&mut r)?;
+                }
+                2 => limits(&mut r)?,
+                3 => {
+                    r.byte()?;
+                    r.byte()?;
+                }
+                4 => {
+                    r.byte()?;
+                    r.u32()?;
+                }
+                k => return Err(format!("import kind {k}")),
+            }
+        }
+        Ok(false)
+    }
+    scan(module, from).unwrap_or(false)
+}
+
+/// The JavaScript Emscripten wrote beside `runner` (`coil-embed.js`, or
+/// the runner's own stem's): it loads the module and gives it its
+/// imports.
+pub fn runner_script(runner: &Path) -> Result<PathBuf, String> {
+    let dir = runner.parent().unwrap_or(Path::new("."));
+    let stem = runner.file_stem().and_then(|s| s.to_str()).unwrap_or("coil-embed");
+    let names = [format!("{stem}.js"), stem.replace('_', "-") + ".js", "coil-embed.js".to_string()];
+    names.iter().map(|n| dir.join(n)).find(|p| p.is_file()).ok_or_else(|| {
+        format!("no `coil-embed.js` beside the {EMSCRIPTEN} runner `{}`: Emscripten writes it with the module (a coil release's kit has both)", runner.display())
+    })
+}
+
+/// The files an Emscripten package is: `output` names the page (`.html`),
+/// the script (`.js`) or the module (`.wasm`), and the other two sit beside
+/// it with its stem. The page is written only when `output` names one.
+pub struct EmscriptenFiles {
+    pub page: Option<PathBuf>,
+    pub script: PathBuf,
+    pub module: PathBuf,
+}
+
+impl EmscriptenFiles {
+    pub fn of(output: &Path) -> Self {
+        let page = output.extension().is_some_and(|e| e == "html").then(|| output.to_path_buf());
+        EmscriptenFiles { page, script: output.with_extension("js"), module: output.with_extension("wasm") }
+    }
+}
+
+/// The page an Emscripten package opens in a browser: a canvas (SDL and
+/// other graphics draw in `#canvas`), the program's output, and the frame
+/// loop. The page asks the runner to drive `main`'s frames
+/// (`coil_wasm_drive_frames`) before it starts, then runs one frame per
+/// `requestAnimationFrame` until `coil_wasm_frame` says `main` is done.
+pub fn page(title: &str, script: &str) -> String {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<style>
+body {{ margin: 0; background: #111; color: #ddd; font: 14px ui-monospace, monospace; }}
+canvas {{ display: block; margin: 0 auto; background: #000; }}
+canvas:not([width]) {{ display: none; }}
+#output {{ white-space: pre-wrap; padding: 8px 12px; margin: 0; }}
+</style>
+</head>
+<body>
+<canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
+<pre id="output"></pre>
+<script>
+var output = document.getElementById("output");
+function show(line) {{ output.textContent += line + "\n"; }}
+var Module = {{
+  canvas: document.getElementById("canvas"),
+  print: show,
+  printErr: show,
+  preRun: [function () {{ Module._coil_wasm_drive_frames(); }}],
+  postRun: [function () {{
+    function frame() {{
+      if (Module._coil_wasm_frame() > 0) requestAnimationFrame(frame);
+    }}
+    requestAnimationFrame(frame);
+  }}],
+}};
+</script>
+<script async src="{script}"></script>
+</body>
+</html>
+"#,
+        title = esc(title),
+        script = esc(script),
+    )
 }
 
 /// The start of `coil-embed`'s payload slot in its data: the magic, then the
@@ -460,7 +595,7 @@ fn patch_slot(module: &mut [u8], magic: &[u8; 16], at: u32, len: u32) -> Result<
     Ok(())
 }
 
-/// Whether `bytes` is a `coil-embed` for `wasm32-wasip1` with no program yet.
+/// Whether `bytes` is a `coil-embed` for wasm with no program yet.
 pub fn is_wasm_runner(bytes: &[u8]) -> bool {
     let magic = slot_magic();
     bytes.starts_with(WASM_MAGIC)

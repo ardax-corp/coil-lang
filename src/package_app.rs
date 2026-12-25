@@ -1549,10 +1549,13 @@ pub fn native_lock_from_ffi_natives(natives: &[FfiNative]) -> Result<NativeLock,
 }
 
 /// `coil package --target wasm32-wasip1`: `program` with its MIR in the
-/// `coil-embed` built for that target, as one `.wasm`.
+/// `coil-embed` built for that target, as one `.wasm`. For
+/// `wasm32-unknown-emscripten` the module comes with Emscripten's
+/// JavaScript, and a page when `output` names one.
 #[allow(clippy::too_many_arguments)]
 fn package_wasm(
     pipeline: &mut Pipeline,
+    target: crate::target::Target,
     mut program: ArchivedProgram,
     bodies: &[compiler::native_mir::NativeBody],
     flags: u32,
@@ -1561,7 +1564,8 @@ fn package_wasm(
     link: &LinkInputs,
     output: &str,
 ) {
-    let triple = crate::package_wasm::TRIPLE;
+    let triple = target.triple;
+    let emscripten = triple == crate::package_wasm::EMSCRIPTEN;
     let refuse = |what: &str| format!("{what} cannot be used with `--target {triple}`: a WebAssembly module loads no native libraries");
     if !natives.is_empty() {
         fail_and_exit(pipeline, ErrorCode::IoError, refuse("`--ffi-native`"));
@@ -1572,11 +1576,11 @@ fn package_wasm(
     if flags & PACKAGE_FLAG_USES_FFI != 0 && link.statics.is_empty() && !pipeline.extern_symbols().iter().any(|(stem, _)| machine::is_libc_alias(stem) || stem == "m") {
         eprintln!("note: this program uses FFI; on {triple} an FFI call fails unless `--link-static` links its library into the module");
     }
-    let runner_path = match crate::package_wasm::find_runner(runner) {
+    let runner_path = match crate::package_wasm::find_runner(triple, runner) {
         Ok(p) => p,
         Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
     };
-    let runner_bytes = match crate::package_wasm::read_runner(&runner_path) {
+    let runner_bytes = match crate::package_wasm::read_runner(triple, &runner_path) {
         Ok(r) => r,
         Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
     };
@@ -1587,6 +1591,17 @@ fn package_wasm(
     let c_library = |stem: &str| machine::is_libc_alias(stem) || stem == "m";
     let externs = pipeline.extern_symbols();
     let linked = !(link.statics.is_empty() && link.args.is_empty()) || externs.iter().any(|(stem, _)| c_library(stem));
+    if linked && emscripten {
+        fail_and_exit(pipeline, ErrorCode::IoError, format!("calling C on `--target {triple}` is not supported yet: use `--target wasm32-wasip1`"));
+    }
+    let script = if emscripten {
+        match crate::package_wasm::runner_script(&runner_path).and_then(|p| fs::read_to_string(&p).map_err(|e| format!("cannot read `{}`: {e}", p.display()))) {
+            Ok(s) => Some(s),
+            Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
+        }
+    } else {
+        None
+    };
     let mut c_functions: Vec<(String, String)> = Vec::new();
     let runner_bytes = if !linked {
         runner_bytes
@@ -1670,14 +1685,40 @@ fn package_wasm(
     {
         fail_and_exit(pipeline, ErrorCode::IoError, format!("runner `{}`: {msg}", runner_path.display()));
     }
-    if let Err(e) = fs::write(output, &module) {
-        fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot write packaged output `{output}`: {e}"));
+    let written = match &script {
+        None => fs::write(output, &module).map_err(|e| format!("cannot write packaged output `{output}`: {e}")),
+        Some(script) => write_emscripten(Path::new(output), &runner_path, script, &module),
+    };
+    if let Err(msg) = written {
+        fail_and_exit(pipeline, ErrorCode::IoError, msg);
     }
     if let Err(e) = pipeline.finish_reporting() {
         pipeline.emit_spanless_warning(ErrorCode::IoError, format!("failed to flush diagnostics: {e}"));
         let _ = pipeline.finish_reporting();
     }
     eprintln!("packaged `{output}` for {triple} ({} bytes; runner {})", module.len(), runner_path.display());
+}
+
+/// Write an Emscripten package for `output` (`EmscriptenFiles`): the module,
+/// the runner's `script` loading it by its new name, and the page.
+fn write_emscripten(output: &Path, runner: &Path, script: &str, module: &[u8]) -> Result<(), String> {
+    let files = crate::package_wasm::EmscriptenFiles::of(output);
+    let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+    // Emscripten's script names the module it was linked with.
+    let linked = format!("{}.wasm", runner.file_stem().and_then(|s| s.to_str()).unwrap_or("coil_embed"));
+    let linked = if script.contains(&linked) { linked } else { "coil_embed.wasm".to_string() };
+    if !script.contains(&linked) {
+        return Err(format!("the Emscripten script beside `{}` does not load `{linked}`", runner.display()));
+    }
+    let script = script.replace(&linked, &name(&files.module));
+    let write = |p: &Path, bytes: &[u8]| fs::write(p, bytes).map_err(|e| format!("cannot write packaged output `{}`: {e}", p.display()));
+    write(&files.module, module)?;
+    write(&files.script, script.as_bytes())?;
+    if let Some(page) = &files.page {
+        let title = output.file_stem().and_then(|s| s.to_str()).unwrap_or("coil");
+        write(page, crate::package_wasm::page(title, &name(&files.script)).as_bytes())?;
+    }
+    Ok(())
 }
 
 pub fn cmd_package(
@@ -1691,7 +1732,7 @@ pub fn cmd_package(
 ) {
     let aot = link.aot;
     let target = link.target;
-    let wasi = target.os == crate::target::Os::Wasi;
+    let wasi = target.is_wasm();
     // An object that holds its runtime needs only a C compiler to link.
     let own_runtime = aot && link.runtime == RuntimeKind::Coil;
     if target.os == crate::target::Os::Ios
@@ -1767,8 +1808,8 @@ pub fn cmd_package(
         flags |= PACKAGE_FLAG_USES_FFI;
     }
 
-    if target.os == crate::target::Os::Wasi {
-        package_wasm(pipeline, program, &bodies, flags, runner, natives, link, output);
+    if target.is_wasm() {
+        package_wasm(pipeline, target, program, &bodies, flags, runner, natives, link, output);
         return;
     }
 
