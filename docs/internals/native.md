@@ -529,10 +529,12 @@ This removes the step wrapper around a class, string or boxed tuple.
 The underlying object still exists, including a tuple used to transport
 a multiword value. A `for` checks completion before extracting an item.
 
-A tuple goes as its items instead (no tuple object) when the generator
-has no `yield from`, every yield builds a fresh tuple of the same shape
-(2 to 16 items: numbers, booleans and at most one reference) and every
-resumer only reads the step's items. The reference, or else the first
+A tuple goes as its items instead (no tuple object) when every yield of
+the group builds a fresh tuple of the same shape (2 to 16 items:
+numbers, booleans and at most one reference) and every resumer only
+reads the step's items, also through the word casts and phis a `match`
+lowers to. A `yield from` forwards the area with the word: the
+delegate's resume fills it and the delegator's own yield passes it on. The reference, or else the first
 item, travels in the resume word. Each other item goes into the
 context's yield area with `YieldWord` (`NativeCtx::yield_more`), and the
 resumer reads it back with `ResumeWord` right after its resume, leaving

@@ -187,92 +187,22 @@ fn specialize_group(bodies: &mut [NativeBody], sites: &HashMap<Label, Vec<Site>>
 /// the items instead: the reference (or the first item) in the resume
 /// word and the others as `YieldWord`s, which each resumer reads back
 /// with `ResumeWord`s right after its resume. Scalars only in the area:
-/// it is no root, and needs no counts.
+/// it is no root, and needs no counts. A `yield from` forwards the area
+/// with the word (the delegate's resume fills it, its own yield passes it
+/// on), so a group joined by delegation splits as one.
 fn split_tuples(bodies: &mut [NativeBody], sites: &HashMap<Label, Vec<Site>>, group: &[usize]) -> Option<()> {
-    let &[i] = group else { return None };
-    let callers = sites.get(&bodies[i].entry?)?;
-    if callers.iter().any(|s| !s.forwarded.is_empty()) {
-        return None;
-    }
-    let f = &bodies[i].mir;
-    let defs = f.defs();
     let mut shape: Option<Vec<MirTy>> = None;
-    let mut tuples: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
-    let mut objects = HashSet::new();
-    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
-        let MirInst::Yield { value, from, .. } = inst else { continue };
-        if *from {
-            return None;
-        }
-        let alloc = match defs.get(value)?.1 {
-            MirInst::GcBarrier { object, .. } => *object,
-            _ => *value,
-        };
-        let MirInst::Alloc {
-            kind: MirAllocKind::TUPLE,
-            elems,
-            ..
-        } = defs.get(&alloc)?.1
-        else {
-            return None;
-        };
-        if !(2..=1 + super::inst::MAX_YIELD_MORE).contains(&elems.len()) {
-            return None;
-        }
-        let tys: Vec<MirTy> = elems.iter().map(|e| ty_of(f, *e)).collect();
-        if tys.iter().any(|t| !scalar(*t) && *t != MirTy::HeapRef) || tys.iter().filter(|t| **t == MirTy::HeapRef).count() > 1 {
-            return None;
-        }
-        if shape.get_or_insert_with(|| tys.clone()) != &tys {
-            return None;
-        }
-        tuples.insert(*value, elems.clone());
-        objects.extend([*value, alloc]);
+    let mut plans = Vec::new();
+    for &i in group {
+        let plan = Producer::analyze(&bodies[i].mir, &mut shape)?;
+        plans.push((i, plan));
     }
     let shape = shape?;
-    // A completion carries nothing (its resumer reads no item from it).
-    let mut units = HashSet::new();
-    for b in &f.blocks {
-        if let Terminator::Return { lo: Some(v), .. } = b.term.as_ref()? {
-            let alloc = match defs.get(v)?.1 {
-                MirInst::GcBarrier { object, .. } => *object,
-                _ => *v,
-            };
-            if !matches!(defs.get(&alloc)?.1, MirInst::Alloc { kind: MirAllocKind::TUPLE, elems, .. } if elems.is_empty()) {
-                return None;
-            }
-            units.extend([*v, alloc]);
-        }
-    }
-    // The tuple is the yield's alone.
-    for b in &f.blocks {
-        for inst in &b.insts {
-            let own = match inst {
-                MirInst::Yield { .. } => true,
-                MirInst::GcBarrier { dest, object, .. } => objects.contains(dest) && objects.contains(object),
-                _ => false,
-            };
-            if !own && inst.operands().iter().any(|v| objects.contains(v)) {
-                return None;
-            }
-        }
-        if b.term.as_ref()?.uses().any(|v| objects.contains(&v)) {
-            return None;
-        }
-    }
     let main = shape.iter().position(|t| *t == MirTy::HeapRef).unwrap_or(0);
-    let lane = shape[main];
-    let lane = if lane == MirTy::HeapRef { lane } else { MirTy::I64 };
-    // Under a word lane the unit completion is a zero word.
-    if lane == MirTy::I64
-        && f.blocks.iter().any(|b| {
-            b.insts
-                .iter()
-                .filter(|i| !matches!(i, MirInst::GcBarrier { dest, .. } if units.contains(dest)))
-                .flat_map(MirInst::operands)
-                .any(|v| units.contains(&v))
-        })
-    {
+    let lane = if shape[main] == MirTy::HeapRef { MirTy::HeapRef } else { MirTy::I64 };
+    // Under a word lane the unit completion is a zero word: nothing may
+    // read it, neither the body nor a delegator.
+    if lane == MirTy::I64 && plans.iter().any(|(i, p)| p.reads_unit(&bodies[*i].mir)) {
         return None;
     }
     // The area word of each item but the main one.
@@ -287,104 +217,333 @@ fn split_tuples(bodies: &mut [NativeBody], sites: &HashMap<Label, Vec<Site>>, gr
             })
             .collect()
     };
-    // Every resumer reads the step's items and nothing else.
-    for site in callers {
-        let g = &bodies[site.caller].mir;
-        for b in &g.blocks {
+    let mut consumers = Vec::new();
+    for &i in group {
+        for site in sites.get(&bodies[i].entry?)? {
+            let g = &bodies[site.caller].mir;
+            if lane == MirTy::I64 && site.forwarded.iter().any(|d| used(g, *d)) {
+                return None;
+            }
+            let steps: HashSet<ValueId> = site.steps.difference(&site.forwarded).copied().collect();
+            consumers.push((site.caller, Items::analyze(g, steps, shape.len())?, site.forwarded.clone()));
+        }
+    }
+    for (i, plan) in plans {
+        let f = &mut bodies[i].mir;
+        plan.apply(f, lane, main, &slots);
+        super::specialize::check_after(f, "generator tuple producer");
+    }
+    for (caller, items, forwarded) in consumers {
+        let g = &mut bodies[caller].mir;
+        if lane == MirTy::I64 {
+            for d in forwarded {
+                g.types[d.index()] = MirTy::I64;
+                g.scalar_words.insert(d);
+            }
+        }
+        items.apply(g, lane, main, &slots);
+        super::specialize::check_after(g, "generator tuple consumer");
+    }
+    Some(())
+}
+
+/// Whether `v` has a use in `f`.
+fn used(f: &MirFunc, v: ValueId) -> bool {
+    f.blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| i.operands().contains(&v)) || b.term.iter().flat_map(Terminator::uses).any(|u| u == v))
+}
+
+/// A body's tuple yields and unit completions.
+struct Producer {
+    tuples: HashMap<ValueId, Vec<ValueId>>,
+    objects: HashSet<ValueId>,
+    units: HashSet<ValueId>,
+}
+
+impl Producer {
+    fn analyze(f: &MirFunc, shape: &mut Option<Vec<MirTy>>) -> Option<Self> {
+        let defs = f.defs();
+        let through = |v: &ValueId| -> Option<ValueId> {
+            Some(match defs.get(v)?.1 {
+                MirInst::GcBarrier { object, .. } => *object,
+                _ => *v,
+            })
+        };
+        let mut tuples = HashMap::new();
+        let mut objects = HashSet::new();
+        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+            let MirInst::Yield { value, from: false, .. } = inst else { continue };
+            let alloc = through(value)?;
+            let MirInst::Alloc {
+                kind: MirAllocKind::TUPLE,
+                elems,
+                ..
+            } = defs.get(&alloc)?.1
+            else {
+                return None;
+            };
+            if !(2..=1 + super::inst::MAX_YIELD_MORE).contains(&elems.len()) {
+                return None;
+            }
+            let tys: Vec<MirTy> = elems.iter().map(|e| ty_of(f, *e)).collect();
+            if tys.iter().any(|t| !scalar(*t) && *t != MirTy::HeapRef) || tys.iter().filter(|t| **t == MirTy::HeapRef).count() > 1 {
+                return None;
+            }
+            if shape.get_or_insert_with(|| tys.clone()) != &tys {
+                return None;
+            }
+            tuples.insert(*value, elems.clone());
+            objects.extend([*value, alloc]);
+        }
+        // A completion carries nothing (its resumer reads no item from it).
+        let mut units = HashSet::new();
+        for b in &f.blocks {
+            if let Terminator::Return { lo: Some(v), .. } = b.term.as_ref()? {
+                let alloc = through(v)?;
+                if !matches!(defs.get(&alloc)?.1, MirInst::Alloc { kind: MirAllocKind::TUPLE, elems, .. } if elems.is_empty()) {
+                    return None;
+                }
+                units.extend([*v, alloc]);
+            }
+        }
+        // The tuple is the yield's alone.
+        for b in &f.blocks {
             for inst in &b.insts {
-                match inst {
-                    MirInst::ProductLoad { object, slot, .. } if site.steps.contains(object) => {
-                        if *slot as usize >= shape.len() {
-                            return None;
-                        }
-                    }
-                    _ if inst.operands().iter().any(|v| site.steps.contains(v)) => return None,
-                    _ => {}
+                let own = match inst {
+                    MirInst::Yield { from: false, .. } => true,
+                    MirInst::GcBarrier { dest, object, .. } => objects.contains(dest) && objects.contains(object),
+                    _ => false,
+                };
+                if !own && inst.operands().iter().any(|v| objects.contains(v)) {
+                    return None;
                 }
             }
-            if b.term.as_ref()?.uses().any(|v| site.steps.contains(&v)) {
+            if b.term.as_ref()?.uses().any(|v| objects.contains(&v)) {
                 return None;
             }
         }
+        Some(Self { tuples, objects, units })
     }
-    let f = &mut bodies[i].mir;
-    f.ret_ty = Some(lane);
-    for b in 0..f.blocks.len() {
-        let mut out = Vec::new();
-        if lane == MirTy::I64
-            && let Some(Terminator::Return { lo: Some(v), .. }) = &mut f.blocks[b].term
-        {
-            let zero = ValueId(f.types.len() as u32);
-            f.types.push(MirTy::I64);
-            *v = zero;
-            f.blocks[b].insts.push(MirInst::Const { dest: zero, c: MirConst::I64(0) });
-        }
-        for inst in std::mem::take(&mut f.blocks[b].insts) {
-            let dest = inst.dest();
-            if objects.contains(&dest) || (lane == MirTy::I64 && units.contains(&dest)) {
-                continue;
-            }
-            if let MirInst::Yield { value, .. } = &inst
-                && let Some(elems) = tuples.get(value)
+
+    /// Whether anything but its barrier and the return reads a unit.
+    fn reads_unit(&self, f: &MirFunc) -> bool {
+        f.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .filter(|i| !matches!(i, MirInst::GcBarrier { dest, .. } if self.units.contains(dest)))
+                .flat_map(MirInst::operands)
+                .any(|v| self.units.contains(&v))
+        })
+    }
+
+    fn apply(self, f: &mut MirFunc, lane: MirTy, main: usize, slots: &[Option<u8>]) {
+        f.ret_ty = Some(lane);
+        for b in 0..f.blocks.len() {
+            let mut out = Vec::new();
+            if lane == MirTy::I64
+                && let Some(Terminator::Return { lo: Some(v), .. }) = &mut f.blocks[b].term
             {
-                for (s, &e) in elems.iter().enumerate() {
-                    let Some(idx) = slots[s] else { continue };
-                    let w = word(f, &mut out, e, MirTy::I64);
-                    let dest = fresh(f, MirTy::Bool);
-                    out.push(MirInst::YieldWord { dest, idx, value: w });
+                let zero = ValueId(f.types.len() as u32);
+                f.types.push(MirTy::I64);
+                *v = zero;
+                f.blocks[b].insts.push(MirInst::Const { dest: zero, c: MirConst::I64(0) });
+            }
+            for inst in std::mem::take(&mut f.blocks[b].insts) {
+                let dest = inst.dest();
+                if self.objects.contains(&dest) || (lane == MirTy::I64 && self.units.contains(&dest)) {
+                    continue;
                 }
-                let w = word(f, &mut out, elems[main], lane);
-                let mut inst = inst;
-                if let MirInst::Yield { value, .. } = &mut inst {
-                    *value = w;
+                if let MirInst::Yield { from: true, receive: true, .. } = &inst
+                    && lane == MirTy::I64
+                {
+                    f.types[dest.index()] = MirTy::I64;
+                    f.scalar_words.insert(dest);
+                }
+                if let MirInst::Yield { value, from: false, .. } = &inst
+                    && let Some(elems) = self.tuples.get(value)
+                {
+                    for (s, &e) in elems.iter().enumerate() {
+                        let Some(idx) = slots[s] else { continue };
+                        let w = word(f, &mut out, e, MirTy::I64);
+                        let dest = fresh(f, MirTy::Bool);
+                        out.push(MirInst::YieldWord { dest, idx, value: w });
+                    }
+                    let w = word(f, &mut out, elems[main], lane);
+                    let mut inst = inst;
+                    if let MirInst::Yield { value, .. } = &mut inst {
+                        *value = w;
+                    }
+                    out.push(inst);
+                    continue;
                 }
                 out.push(inst);
-                continue;
             }
-            out.push(inst);
+            f.blocks[b].insts = out;
         }
-        f.blocks[b].insts = out;
     }
-    super::specialize::check_after(f, "generator tuple producer");
-    for site in callers {
-        let g = &mut bodies[site.caller].mir;
-        let mut items: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+}
+
+/// A resumer's steps and the words that carry one on: word casts and
+/// phis of a step (the rest of their inputs constants), as a `match`
+/// lowers. Each is read only for items.
+struct Items {
+    steps: HashSet<ValueId>,
+    /// Steps and the values that carry one, in definition order.
+    carried: Vec<ValueId>,
+}
+
+impl Items {
+    fn analyze(f: &MirFunc, steps: HashSet<ValueId>, n: usize) -> Option<Self> {
+        let defs = f.defs();
+        let mut set = steps.clone();
+        loop {
+            let before = set.len();
+            for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+                match inst {
+                    MirInst::Cast { dest, kind: MirCastKind::Word, src, .. } if set.contains(src) => {
+                        set.insert(*dest);
+                    }
+                    MirInst::Phi { dest, args, .. } if args.iter().any(|(_, v)| set.contains(v)) => {
+                        set.insert(*dest);
+                    }
+                    _ => {}
+                }
+            }
+            if set.len() == before {
+                break;
+            }
+        }
+        for b in &f.blocks {
+            for inst in &b.insts {
+                match inst {
+                    MirInst::ProductLoad { object, slot, .. } if set.contains(object) => {
+                        if *slot as usize >= n {
+                            return None;
+                        }
+                    }
+                    MirInst::Cast { kind: MirCastKind::Word, src, .. } if set.contains(src) => {}
+                    MirInst::Phi { dest, args, .. } if set.contains(dest) => {
+                        // A phi's other inputs are constants (the arm that
+                        // carries no step).
+                        if args
+                            .iter()
+                            .any(|(_, v)| !set.contains(v) && !matches!(defs.get(v).map(|d| d.1), Some(MirInst::Const { .. })))
+                        {
+                            return None;
+                        }
+                    }
+                    _ if inst.operands().iter().any(|v| set.contains(v)) => return None,
+                    _ => {}
+                }
+            }
+            if b.term.as_ref()?.uses().any(|v| set.contains(&v)) {
+                return None;
+            }
+        }
+        let carried = f.blocks.iter().flat_map(|b| &b.insts).map(MirInst::dest).filter(|d| set.contains(d)).collect();
+        Some(Self { steps, carried })
+    }
+
+    fn apply(self, g: &mut MirFunc, lane: MirTy, main: usize, slots: &[Option<u8>]) {
+        // Each step's area words right after its resume.
+        let mut words: HashMap<(ValueId, usize), ValueId> = HashMap::new();
         for b in 0..g.blocks.len() {
             let mut out = Vec::new();
             for inst in std::mem::take(&mut g.blocks[b].insts) {
                 let dest = inst.dest();
                 out.push(inst);
-                if site.steps.contains(&dest) {
+                if self.steps.contains(&dest) {
                     g.types[dest.index()] = lane;
                     if lane == MirTy::I64 {
                         g.scalar_words.insert(dest);
                     }
-                    let words = slots
-                        .iter()
-                        .map(|slot| match slot {
-                            Some(idx) => {
-                                let w = fresh(g, MirTy::I64);
-                                g.scalar_words.insert(w);
-                                out.push(MirInst::ResumeWord { dest: w, idx: *idx });
-                                w
-                            }
-                            None => dest,
-                        })
-                        .collect();
-                    items.insert(dest, words);
+                    for (s, slot) in slots.iter().enumerate() {
+                        let Some(idx) = slot else { continue };
+                        let w = fresh(g, MirTy::I64);
+                        g.scalar_words.insert(w);
+                        out.push(MirInst::ResumeWord { dest: w, idx: *idx });
+                        words.insert((dest, s), w);
+                    }
                 }
             }
             g.blocks[b].insts = out;
         }
-        let mut uses = HashMap::new();
+        let carried: HashSet<ValueId> = self.carried.iter().copied().collect();
+        let defs: HashMap<ValueId, MirInst> = g.blocks.iter().flat_map(|b| &b.insts).filter(|i| carried.contains(&i.dest())).map(|i| (i.dest(), i.clone())).collect();
+        // A zero for the arms that carry no step.
+        let zero = fresh(g, MirTy::I64);
+        g.blocks[0].insts.insert(0, MirInst::Const { dest: zero, c: MirConst::I64(0) });
+        // Casts carry their source's words; a phi gets a phi per word.
+        let mut phis: Vec<(usize, MirInst)> = Vec::new();
+        for &v in &self.carried {
+            match &defs[&v] {
+                MirInst::Cast { src, .. } => {
+                    for s in 0..slots.len() {
+                        if let Some(&w) = words.get(&(*src, s)) {
+                            words.insert((v, s), w);
+                        }
+                    }
+                }
+                MirInst::Phi { .. } => {
+                    for (s, slot) in slots.iter().enumerate() {
+                        if slot.is_some() {
+                            let w = fresh(g, MirTy::I64);
+                            g.scalar_words.insert(w);
+                            words.insert((v, s), w);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &v in &self.carried {
+            let MirInst::Phi { args, .. } = &defs[&v] else { continue };
+            let b = g.blocks.iter().position(|b| b.insts.iter().any(|i| i.dest() == v)).expect("the phi's block");
+            for (s, slot) in slots.iter().enumerate() {
+                if slot.is_none() {
+                    continue;
+                }
+                let args = args.iter().map(|&(p, a)| (p, if carried.contains(&a) { words[&(a, s)] } else { zero })).collect();
+                phis.push((b, MirInst::Phi { dest: words[&(v, s)], ty: MirTy::I64, args }));
+            }
+        }
+        for (b, phi) in phis {
+            g.blocks[b].insts.insert(0, phi);
+        }
+        // Under a word lane every carrier is a word, and a cast of one
+        // is the word itself.
+        let mut alias = HashMap::new();
+        if lane == MirTy::I64 {
+            for &v in &self.carried {
+                g.types[v.index()] = MirTy::I64;
+                g.scalar_words.insert(v);
+            }
+            for b in &mut g.blocks {
+                b.insts.retain_mut(|inst| match inst {
+                    MirInst::Cast { dest, src, .. } if carried.contains(dest) => {
+                        alias.insert(*dest, *src);
+                        false
+                    }
+                    MirInst::Phi { dest, ty, .. } if carried.contains(dest) => {
+                        *ty = MirTy::I64;
+                        true
+                    }
+                    _ => true,
+                });
+            }
+        }
+        // Items: the main one is the carrier itself.
         for b in &mut g.blocks {
             b.insts.retain_mut(|inst| {
                 let MirInst::ProductLoad { dest, object, slot } = *inst else { return true };
-                let Some(words) = items.get(&object) else { return true };
-                let src = words[slot as usize];
+                if !carried.contains(&object) {
+                    return true;
+                }
+                let src = if slot as usize == main { object } else { words[&(object, slot as usize)] };
                 let to = g.types[dest.index()];
                 if to == g.types[src.index()] {
-                    uses.insert(dest, src);
+                    alias.insert(dest, src);
                     return false;
                 }
                 *inst = MirInst::Cast {
@@ -396,10 +555,18 @@ fn split_tuples(bodies: &mut [NativeBody], sites: &HashMap<Label, Vec<Site>>, gr
                 true
             });
         }
-        g.replace_uses(&uses);
-        super::specialize::check_after(g, "generator tuple consumer");
+        // Resolve chains of aliases before replacing.
+        let keys: Vec<ValueId> = alias.keys().copied().collect();
+        for k in keys {
+            let mut v = alias[&k];
+            while let Some(&n) = alias.get(&v) {
+                v = n;
+            }
+            alias.insert(k, v);
+        }
+        g.replace_uses(&alias);
     }
-    Some(())
+
 }
 
 fn fresh(f: &mut MirFunc, ty: MirTy) -> ValueId {
