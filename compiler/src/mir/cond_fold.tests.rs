@@ -159,3 +159,187 @@ bb4:
 }";
     assert_eq!(folded(text), (0, true));
 }
+
+#[test]
+fn a_join_holds_what_each_input_held_where_it_came_from() {
+    // `r = x > 0 ? x : 1` (an inlined `ensures result > 0`): `r <= 0` never.
+    let text = "func @f(v0: i64) -> i64 {
+bb0:
+    v1 = iconst.i64 0
+    v2 = iconst.i64 1
+    v9 = iconst.i64 99
+    v3 = icmp.sgt v0, v1
+    brif v3, bb1, bb2
+bb1:
+    jump bb3
+bb2:
+    jump bb3
+bb3:
+    v4 = phi.i64 [bb1: v0, bb2: v2]
+    v5 = icmp.sle v4, v1
+    brif v5, bb5, bb4
+bb4:
+    return v4
+bb5:
+    return v9
+}";
+    assert!(!folded(text).1);
+    // The branch straight into the join proves its input too.
+    let text = "func @f(v0: i64) -> i64 {
+bb0:
+    v1 = iconst.i64 0
+    v2 = iconst.i64 1
+    v9 = iconst.i64 99
+    v3 = icmp.sgt v0, v1
+    brif v3, bb2, bb1
+bb1:
+    jump bb2
+bb2:
+    v4 = phi.i64 [bb0: v0, bb1: v2]
+    v5 = icmp.sle v4, v1
+    brif v5, bb4, bb3
+bb3:
+    return v4
+bb4:
+    return v9
+}";
+    assert!(!folded(text).1);
+    // One input unbounded: the compare stays.
+    let text = "func @f(v0: i64, v6: i64) -> i64 {
+bb0:
+    v1 = iconst.i64 0
+    v9 = iconst.i64 99
+    v3 = icmp.sgt v0, v1
+    brif v3, bb1, bb2
+bb1:
+    jump bb3
+bb2:
+    jump bb3
+bb3:
+    v4 = phi.i64 [bb1: v0, bb2: v6]
+    v5 = icmp.sle v4, v1
+    brif v5, bb5, bb4
+bb4:
+    return v4
+bb5:
+    return v9
+}";
+    assert_eq!(folded(text), (0, true));
+}
+
+#[test]
+fn a_loop_counter_is_not_bounded_by_its_start() {
+    // `i` starts at 0 and only grows here, but nothing proves `i >= 0` at
+    // the back edge without a bound on the step: it stays.
+    let text = "func @f(v0: i64) -> i64 {
+bb0:
+    v1 = iconst.i64 0
+    v2 = iconst.i64 1
+    v9 = iconst.i64 99
+    jump bb1
+bb1:
+    v3 = phi.i64 [bb0: v1, bb2: v5]
+    v4 = icmp.slt v3, v1
+    brif v4, bb3, bb2
+bb2:
+    v5 = iadd v3, v0
+    jump bb1
+bb3:
+    return v9
+}";
+    assert_eq!(folded(text), (0, true));
+}
+
+#[test]
+fn a_callee_that_checks_its_result_bounds_its_calls() {
+    // `fn count() -> int ensures result >= 0`, its check as lowered.
+    let callee = parse_func(
+        "func @count(v0: i64) -> i64 {
+bb0:
+    v1 = iconst.i64 0
+    v2 = icmp.sge v0, v1
+    brif v2, bb1, bb2
+bb1:
+    return v0
+bb2:
+    unreachable
+}",
+    )
+    .unwrap();
+    assert_eq!(return_range(&callee), Some((0, i64::MAX)));
+    // `let n = count(x); if n < 0 { … }`.
+    let caller = "func @f(v0: i64) -> i64 {
+bb0:
+    v1 = iconst.i64 0
+    v9 = iconst.i64 99
+    v2 = call.i64 7 v0
+    v3 = icmp.slt v2, v1
+    brif v3, bb2, bb1
+bb1:
+    return v2
+bb2:
+    return v9
+}";
+    let mut f = parse_func(caller).unwrap();
+    let returns = HashMap::from([(crate::bodies::Label(7), (0, i64::MAX))]);
+    assert!(cond_fold_with(&mut f, &returns) > 0);
+    f.verify().unwrap();
+    assert!(!f.blocks.iter().any(|b| matches!(b.term, Some(Terminator::Return { lo: Some(ValueId(9)), .. }))), "{f}");
+    // Another callee's result says nothing.
+    let mut f = parse_func(caller).unwrap();
+    let returns = HashMap::from([(crate::bodies::Label(8), (0, i64::MAX))]);
+    assert_eq!(cond_fold_with(&mut f, &returns), 0);
+}
+
+#[test]
+fn a_callee_bounds_its_calls_only_by_what_each_return_holds() {
+    let callee = parse_func(
+        "func @g(v0: i64) -> i64 {
+bb0:
+    v1 = iconst.i64 0
+    v2 = icmp.sge v0, v1
+    brif v2, bb1, bb2
+bb1:
+    return v1
+bb2:
+    return v0
+}",
+    )
+    .unwrap();
+    // `0`, or `x` where `x < 0`.
+    assert_eq!(return_range(&callee), Some((i64::MIN, 0)));
+    let callee = parse_func(
+        "func @g(v0: i64) -> i64 {
+bb0:
+    v1 = iconst.i64 0
+    v2 = icmp.sge v0, v1
+    brif v2, bb1, bb2
+bb1:
+    return v1
+bb2:
+    jump bb3
+bb3:
+    v3 = phi.i64 [bb2: v0]
+    v4 = iadd v3, v3
+    return v4
+}",
+    )
+    .unwrap();
+    assert_eq!(return_range(&callee), None);
+    // Each return a constant: their hull.
+    let callee = parse_func(
+        "func @h(v0: i64) -> i64 {
+bb0:
+    v1 = iconst.i64 3
+    v2 = iconst.i64 -2
+    v3 = icmp.sge v0, v1
+    brif v3, bb1, bb2
+bb1:
+    return v1
+bb2:
+    return v2
+}",
+    )
+    .unwrap();
+    assert_eq!(return_range(&callee), Some((-2, 3)));
+}

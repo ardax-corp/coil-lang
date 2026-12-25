@@ -73,7 +73,7 @@ pub use int_range::in_range_steps;
 mod range_fold;
 pub use range_fold::range_fold;
 mod cond_fold;
-pub use cond_fold::cond_fold;
+pub use cond_fold::{cond_fold, cond_fold_with, return_range};
 mod native_alloc;
 pub use native_alloc::{AllocCall, alloc_call};
 mod native_capture;
