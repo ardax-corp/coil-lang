@@ -166,6 +166,7 @@ impl Checker {
             length_stability: Default::default(),
             program_finalizers_resize: None,
             program_signal_handlers: false,
+            result_bounds: HashMap::new(),
             current_module_id,
             host_grants: crate::HostGrants::deny_all(),
             arena_regions: HashSet::new(),
@@ -3154,6 +3155,7 @@ impl Checker {
                 // Classes (and the aliases they may name) first: a body
                 // above a class may name it (`new C`, `C::make()`), as it
                 // may call a function declared below (#3004).
+                self.result_bounds = crate::typechecking::covered_checks::result_bounds(children);
                 let hoisted = |c: &Output| crate::typechecking::hoisted_decl(Self::pre_pass_unwrap_stmt(c).1.as_ref());
                 for child in children.iter().filter(|c| hoisted(c)) {
                     self.infer(child);

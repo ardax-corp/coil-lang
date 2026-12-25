@@ -780,6 +780,14 @@ impl Checker {
         if !body_is_stub {
             let lookup = |name: &str| self.const_fold_env.get(name).copied();
             let cf = crate::typechecking::control_flow::analyze_fn_body(body, &lookup);
+            let int_params: Vec<&str> = arg_tys
+                .iter()
+                .filter(|(_, t)| matches!(apply_ty_prune(&self.subst, t), Ty::Con(n) if n == crate::typechecking::ty::INT))
+                .map(|(n, _)| n.as_str())
+                .collect();
+            let covered =
+                crate::typechecking::covered_checks::covered_checks(contracts, &int_params, body, &self.result_bounds);
+            self.messages.extend(covered);
             let handlers = self.program_signal_handlers;
             self.messages.extend(
                 cf.messages
