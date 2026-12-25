@@ -1,0 +1,38 @@
+// A trait object literal in code that never runs (a loop over an empty
+// range, the rest of a body after a `raise`) leaves no pack unbuilt: the
+// body still runs (#3625).
+use tests::assert;
+
+trait Weigh<S> {
+    fn weight(S x) -> int {}
+}
+
+impl Weigh for int {
+    pub fn weight(int x) -> int {
+        return x % 7;
+    }
+}
+
+fn in_empty_loop(int a) -> int {
+    for k in 0..0 {
+        let w: Vec<Weigh> = [a];
+    }
+    let v: Vec<Weigh> = [a];
+    return v.len() + v[0].weight();
+}
+
+fn after_raise() -> Result<int, string> {
+    if true {
+        raise "e2";
+    }
+    let v: Vec<Weigh> = [0];
+    return v.len();
+}
+
+test("a trait object literal in a loop that never runs") {
+    assert!(in_empty_loop(9) == 3);
+}
+
+test("a trait object literal after a raise") {
+    assert!(after_raise().unwrap_or(7) == 7);
+}

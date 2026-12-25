@@ -1,0 +1,16 @@
+// @expected E0102 — `f`, declared further down with no declared result,
+// returns `string`; a call to it at `int` is a mismatch (#3637).
+fn g() -> int {
+    let x: int = f(1);
+    return x + 1;
+}
+
+fn f(int a) {
+    return "s";
+}
+
+fn main() {
+    if g() == 7 {
+        let _ = 1 / 0;
+    }
+}

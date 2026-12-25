@@ -1,0 +1,23 @@
+// @expected E0413
+// A fresh `Vec` field given a parameter's object as an element holds the
+// caller's object: a write into that element changes it, which `uses {}`
+// does not cover (#3645).
+class Cell {
+    pub v: int,
+}
+
+class Box {
+    pub cells: Vec<Cell>,
+}
+
+fn keep(Cell c) -> int uses {} {
+    let b = new Box(Vec::new());
+    b.cells.push(c);
+    b.cells[0].v = 7;
+    return b.cells[0].v;
+}
+
+fn main() {
+    let c = new Cell(1);
+    let x = keep(c) + c.v;
+}

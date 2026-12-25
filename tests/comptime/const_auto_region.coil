@@ -1,0 +1,42 @@
+// A const whose initializer calls a function the compiler wraps in an
+// automatic region (`docs/internals/auto-regions.md`, step 4) is computed
+// while compiling: the region hooks run there too (#3646).
+use tests::assert;
+
+class Node {
+    pub left: Option<Node>,
+    pub right: Option<Node>,
+}
+
+fn build(int d) -> Node {
+    if d == 0 {
+        return new Node(Option::None, Option::None);
+    }
+    return new Node(Option::Some(build(d - 1)), Option::Some(build(d - 1)));
+}
+
+fn count(Node n) -> int {
+    let l = match n.left {
+        Option::Some(c) => count(c),
+        Option::None => 0,
+    };
+    let r = match n.right {
+        Option::Some(c) => count(c),
+        Option::None => 0,
+    };
+    return 1 + l + r;
+}
+
+fn f(int a) -> int {
+    let _ = build(a);
+    return a + 1;
+}
+
+const K: int = f(3);
+
+fn main() {
+    assert!(K == 4);
+    // At run time the same function still runs in its region.
+    assert!(f(5) == 6);
+    assert!(count(build(3)) == 15);
+}

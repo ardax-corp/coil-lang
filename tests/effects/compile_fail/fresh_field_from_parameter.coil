@@ -1,0 +1,20 @@
+// @expected E0413
+// A fresh object's field set from a parameter holds the caller's object:
+// a write into what the field holds changes the caller's `Vec`, so it is
+// `mutate`, which `uses {}` does not cover (#3645).
+class P {
+    pub a: int,
+    pub v: Vec<int>,
+}
+
+fn grow(Vec<int> xs) -> int uses {} {
+    let v1 = new P(1, xs);
+    v1.v.push(3);
+    return v1.v.len();
+}
+
+fn main() {
+    let xs: Vec<int> = [1];
+    let n = grow(xs);
+    let x = n + xs.len();
+}

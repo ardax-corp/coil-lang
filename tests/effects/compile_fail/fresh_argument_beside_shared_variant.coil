@@ -1,0 +1,39 @@
+// @expected E0134
+// A fresh argument is the callee's alone only while the call's other
+// arguments reach nothing shared: a variant holding an object the caller
+// does not own may hand it to the callee, which can store it in the fresh
+// `Vec` and change it through that (#3640).
+class Cell {
+    pub v: int,
+}
+
+enum Hold {
+    E,
+    H(Cell),
+}
+
+fn first(Vec<Cell> v) -> Cell {
+    return v[0];
+}
+
+fn keep(Hold h, Vec<Cell> a) -> int {
+    match h {
+        Hold::H(c) => {
+            a.push(c);
+        },
+        Hold::E => {},
+    }
+    a[0].v = 9;
+    return a.len();
+}
+
+fn run() -> int {
+    let c = first([new Cell(1)]);
+    return keep(Hold::H(c), Vec::new());
+}
+
+const CK: int = run();
+
+fn main() {
+    let x = CK;
+}

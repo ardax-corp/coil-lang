@@ -1,0 +1,32 @@
+// @expected E0134
+// A default trait method whose body writes a static is not pure at the
+// receiver's type, so a `const` that reaches it is refused (#3639).
+static let COUNT: int = 0;
+
+trait Weigh<S> {
+    fn weight(S x) -> int {}
+
+    fn heavy(S x) -> bool {
+        COUNT = COUNT + 1;
+        return x.weight() > 3;
+    }
+}
+
+impl Weigh for int {
+    pub fn weight(int x) -> int {
+        return x % 7;
+    }
+}
+
+fn f0(int a) -> int {
+    if (3).heavy() {
+        return 1;
+    }
+    return a;
+}
+
+const CK: int = f0(1);
+
+fn main() {
+    let x = CK;
+}

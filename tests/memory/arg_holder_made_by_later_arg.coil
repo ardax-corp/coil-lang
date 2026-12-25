@@ -1,0 +1,100 @@
+// An argument a call writes in place, while a later argument of the same
+// call makes a second name for it (`h(x, new Box(x))`, `k(y, [y])`): the
+// second name holds the value from before the call, as when it is made in a
+// `let` first (#3617).
+use tests::assert;
+
+class Box {
+    pub v: Vec<int>,
+}
+
+class Shelf {
+    pub b: Box,
+}
+
+fn push_then_box(Vec<int> p, Box b) -> int {
+    p.push(9);
+    return b.v.len();
+}
+
+fn push_then_rows(Vec<int> p, Vec<Vec<int>> rows) -> int {
+    p.push(9);
+    return rows[0].len();
+}
+
+fn push_then_shelf(Vec<int> p, Shelf s) -> int {
+    p.push(9);
+    return s.b.v.len();
+}
+
+fn push_then_opt(Vec<int> p, Option<Vec<int>> o) -> int {
+    p.push(9);
+    return match o {
+        Option::Some(v) => v.len(),
+        Option::None => 0,
+    };
+}
+
+fn keep(Vec<int> v) -> Box {
+    return new Box(v);
+}
+
+fn box_then_push(Box b, Vec<int> p) -> int {
+    p.push(9);
+    return b.v.len();
+}
+
+test("a constructor argument after the written argument keeps the old value") {
+    let x: Vec<int> = [1];
+    let n = push_then_box(x, new Box(x));
+    assert!(n == 1);
+    assert!(x.len() == 2);
+}
+
+test("an array literal argument keeps the old value") {
+    let y: Vec<int> = [1, 2];
+    let n = push_then_rows(y, [y]);
+    assert!(n == 2);
+    assert!(y.len() == 3);
+}
+
+test("a nested constructor argument keeps the old value") {
+    let x: Vec<int> = [1];
+    let n = push_then_shelf(x, new Shelf(new Box(x)));
+    assert!(n == 1);
+    assert!(x.len() == 2);
+}
+
+test("an option argument keeps the old value") {
+    let x: Vec<int> = [1];
+    let n = push_then_opt(x, Option::Some(x));
+    assert!(n == 1);
+    assert!(x.len() == 2);
+}
+
+test("a call that keeps its argument keeps the old value") {
+    let x: Vec<int> = [1];
+    let n = push_then_box(x, keep(x));
+    assert!(n == 1);
+    assert!(x.len() == 2);
+}
+
+test("a field path written while a later argument holds it") {
+    let b = new Box([1]);
+    let n = push_then_box(b.v, new Box(b.v));
+    assert!(n == 1);
+    assert!(b.v.len() == 2);
+}
+
+test("the holder made before the written argument keeps the old value") {
+    let x: Vec<int> = [1];
+    let n = box_then_push(new Box(x), x);
+    assert!(n == 1);
+    assert!(x.len() == 2);
+}
+
+test("the written argument is the last read of the local") {
+    let x: Vec<int> = [1];
+    let n = push_then_box(x, new Box(x));
+    assert!(n == 1);
+}

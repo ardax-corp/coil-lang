@@ -6,7 +6,7 @@ use parser::ast::{Expression, MatchArm, Output, Pattern, PatternOutput};
 use reporting::ErrorCode;
 
 use crate::typechecking::subst::apply_ty_prune;
-use crate::typechecking::ty::{Ty, int};
+use crate::typechecking::ty::{Ty, int, is_builtin_scalar, strip_readonly};
 
 use super::*;
 
@@ -339,6 +339,21 @@ impl Checker {
                 if !self.is_poly_enum(&enum_str)
                     && let Some(found) = self.scrutinee_enum_key(expected_ty)
                     && found != enum_str
+                {
+                    self.messages.push(Message::error(
+                        ErrorCode::TypeMismatch,
+                        format!(
+                            "Type mismatch: expected {}, found {} (pattern `{}::{}`)",
+                            found, enum_str, enum_str, variant_str
+                        ),
+                        pattern_range.clone(),
+                    ));
+                    self.bind_unchecked_payload(payload);
+                    return expected_ty.clone();
+                }
+                // Nor can one match a scalar or a string (#3632).
+                if let Ty::Con(found) = strip_readonly(&apply_ty_prune(&self.subst, expected_ty))
+                    && is_builtin_scalar(found)
                 {
                     self.messages.push(Message::error(
                         ErrorCode::TypeMismatch,

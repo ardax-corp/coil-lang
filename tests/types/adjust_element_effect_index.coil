@@ -56,3 +56,27 @@ test("an index into a field") {
     assert!(c.hits == 1);
     assert!(h.items[2] == 6);
 }
+
+fn same(int i) -> int {
+    return i;
+}
+
+// The compound assignment is the body's last statement (#3630).
+fn add_last(Vec<int> xs, int i) {
+    xs[same(i)] += 3;
+}
+
+fn add_nested_last(Vec<Vec<int>> grid, int i, int j) {
+    grid[same(i)][same(j)] += 3;
+}
+
+test("a compound assignment at call indexes ends a body") {
+    let xs: Vec<int> = [1, 2];
+    add_last(xs, 1);
+    assert!(xs[1] == 5);
+    let v: Vec<int> = [1, 2];
+    let grid: Vec<Vec<int>> = [v, v];
+    add_nested_last(grid, 0, 1);
+    assert!(grid[0][1] == 5);
+    assert!(grid[1][1] == 2);
+}

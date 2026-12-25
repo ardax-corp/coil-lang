@@ -1,0 +1,39 @@
+// A call to a function declared further down with no declared result has
+// the result the function's body gives, at each call (#3637).
+use tests::assert;
+
+fn twice_later() -> int {
+    let x = double(1);
+    return x + double(2);
+}
+
+fn double(int a) {
+    return a * 2;
+}
+
+fn both_later() -> int {
+    let x: int = same(1);
+    let y: string = same("ab");
+    return x + y.len();
+}
+
+fn same<T>(T a) {
+    return a;
+}
+
+fn name_later() -> string {
+    return greet("coil") + "!";
+}
+
+fn greet(string who) {
+    return "hi " + who;
+}
+
+test("a forward call has the callee's inferred result") {
+    assert!(twice_later() == 6);
+    assert!(name_later() == "hi coil!");
+}
+
+test("a forward generic call has its own result at each call") {
+    assert!(both_later() == 3);
+}

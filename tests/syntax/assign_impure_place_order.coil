@@ -49,3 +49,20 @@ test("call base for an index") {
     assert!(log[1] == 2);
     assert!(log[2] == 3);
 }
+
+fn grow(Vec<Vec<int>> rows) -> int {
+    rows.push([0]);
+    return 9;
+}
+
+// The element the place writes through is read after the value, at a
+// local index too (#3629): `grow` adds the row the place names.
+test("a nested place at a local index runs after the value") {
+    let rows: Vec<Vec<int>> = [[1]];
+    let i = 1;
+    rows[i][0] = grow(rows);
+    assert!(rows.len() == 2);
+    assert!(rows[1][0] == 9);
+    rows[1][0] = 4;
+    assert!(rows[1][0] == 4);
+}

@@ -2646,7 +2646,7 @@ impl Compiler {
             let body_u = unrolled.as_ref().unwrap_or(at);
             let tabled = self.opt_options.algebraic.then(|| self.hir_fold_tables(body_u)).flatten();
             let body_t = tabled.as_ref().unwrap_or(body_u);
-            let folded = self.opt_options.algebraic.then(|| crate::hir::fold::fold(body_t)).flatten();
+            let folded = self.opt_options.algebraic.then(|| crate::hir::fold::fold_keeping(body_t, &self.hir_pack_ids(body_t))).flatten();
             let body_f = folded.as_ref().unwrap_or(body_t);
             let bounds = (self.opt_options.loop_bounds && self.alloc_steady).then(|| crate::hir::bounds::prove(body_f, steady)).flatten();
             let body_b = bounds.as_ref().unwrap_or(body_f);
@@ -2972,7 +2972,7 @@ impl Compiler {
                 let bound = inline::bind_params(callee, &consts)?;
                 let unrolled = self.opt_options.loop_unroll.then(|| crate::hir::unroll::unroll(&bound, self.opt_options.loop_unroll_factor)).flatten();
                 let mut spec = unrolled.unwrap_or(bound);
-                if let Some(f) = crate::hir::fold::fold(&spec) {
+                if let Some(f) = crate::hir::fold::fold_keeping(&spec, &self.hir_pack_ids(&spec)) {
                     spec = f;
                 }
                 inline::blank_unreachable(&mut spec);
@@ -12040,6 +12040,12 @@ impl Compiler {
 
     /// The checker's existential pack recipe for `id`, when `id` is the
     /// packed value itself (a wrapper sharing its span has another type).
+    /// The expressions of `hir` packed as a trait object
+    /// ([`Self::hir_existential_pack`]).
+    fn hir_pack_ids(&self, hir: &HirBody) -> HashSet<u32> {
+        (0..hir.exprs.len() as u32).filter(|&i| self.hir_existential_pack(hir, HirId(i)).is_some()).collect()
+    }
+
     pub(super) fn hir_existential_pack(&self, hir: &HirBody, id: HirId) -> Option<crate::typechecking::infer::ExistentialPack> {
         let e = hir.expr(id);
         let pack = e

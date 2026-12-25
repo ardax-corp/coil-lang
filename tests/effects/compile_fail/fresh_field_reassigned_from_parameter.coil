@@ -1,0 +1,21 @@
+// @expected E0413
+// A fresh object's field made fresh but later given a parameter's object
+// holds the caller's object: an element write into it changes the caller's
+// `Vec`, which `uses {}` does not cover (#3645).
+class P {
+    pub a: int,
+    pub v: Vec<int>,
+}
+
+fn set(Vec<int> xs) -> int uses {} {
+    let v1 = new P(1, [1]);
+    v1.v.push(2);
+    v1.v = xs;
+    v1.v[0] = 3;
+    return v1.v[0];
+}
+
+fn main() {
+    let xs: Vec<int> = [1];
+    let x = set(xs) + xs[0];
+}

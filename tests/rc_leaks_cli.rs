@@ -304,3 +304,52 @@ fn stopped_child(notify: bool) {
     ids.sort();
     assert_eq!(ids, ["1", "10", "100"]);
 }
+
+/// A second name for an object a `mut` borrow writes in place is a copy the
+/// share makes (the borrow pins the object), and the frame owns that copy:
+/// one only read, or never read, is freed (#3618).
+#[test]
+fn a_share_of_a_pinned_object_frees_its_copy() {
+    let programs = [
+        (
+            "dead_names",
+            "fn main() {\n    let a: Vec<int> = [1, 2];\n    let b = mut a;\n    let c = a;\n    let d = b;\n}\n",
+        ),
+        (
+            "read_borrow",
+            "fn main() {\n    let a: Vec<int> = [1, 2];\n    let b = mut a;\n    let c = a;\n    let n = b.len();\n}\n",
+        ),
+        (
+            "read_copy",
+            "fn main() {\n    let a: Vec<int> = [1, 2];\n    let b = mut a;\n    let c = a;\n    let n = c.len();\n    b.push(3);\n}\n",
+        ),
+        (
+            "through_call",
+            "fn id(Vec<int> v) -> Vec<int> {\n    return v;\n}\n\n\
+             fn main() {\n    let a: Vec<int> = [1, 2];\n    let b = mut a;\n    let c = id(a);\n    let d = b;\n}\n",
+        ),
+    ];
+    for (name, source) in programs {
+        for flags in [&[][..], &["-O0"][..], &["--mir"][..]] {
+            let stderr = run_with_leak_report_flags(name, &[("main.coil", source)], flags, &[]);
+            assert!(!stderr.contains("coil rc-leaks"), "{name} {flags:?}: {stderr}");
+        }
+    }
+}
+
+/// A folded call that panics (here an overflow inside a generic call in a
+/// loop) is dropped with the compile-time isolate it ran on: what it made
+/// before it stopped is not a leak (#3633).
+#[test]
+fn a_folded_call_that_panics_leaves_nothing_counted() {
+    let source = "class P {\n    pub a: int,\n    pub v: Vec<int>,\n}\n\n\
+                  trait Weigh<S> {\n    fn weight(S x) -> int;\n}\n\n\
+                  impl Weigh for P {\n    pub fn weight(P p) -> int {\n        return p.a - 9223372036854775807;\n    }\n}\n\n\
+                  fn wmax<T: Weigh>(T a, T b) -> T {\n    if a.weight() >= b.weight() {\n        return a;\n    }\n    return b;\n}\n\n\
+                  fn f0() -> int {\n    let i = 0;\n    while i < 2 {\n        i += 1;\n        let _ = wmax(new P(-i, [0]), new P(0, [0]));\n    }\n    return 0;\n}\n\n\
+                  fn f2(Vec<int> a0) -> int {\n    return f0();\n}\n\n\
+                  fn main() {\n    for k in steps(0, 0) {\n        let v = f2([0]);\n    }\n}\n\n\
+                  gen fn steps(int lo, int n) {\n    let i = 0;\n    while i < n {\n        yield lo + i;\n        i += 1;\n    }\n}\n";
+    let stderr = run_with_leak_report("fold_panics", &[("main.coil", source)]);
+    assert!(!stderr.contains("coil rc-leaks"), "{stderr}");
+}

@@ -1153,10 +1153,15 @@ pub fn absolute_path(path: &Path) -> PathBuf {
 
 /// Host natives a macro may call: pure computation only (no IO, files,
 /// network, environment, clocks, threads or process control).
+/// `mem_region_enter` / `mem_region_exit` open and close a region of the
+/// isolate's own heap: the compiler puts them around a statement by itself
+/// (automatic regions, `docs/internals/auto-regions.md`), in code a const
+/// may call (#3646).
 pub fn native_allowed_at_compile_time(name: &str) -> bool {
     matches!(
         name,
         "from_bytes" | "from_bytes_take" | "to_bytes" | "ord" | "char" | "hash_string" | "hash_combine" | "result_unit_probe" | "simd_axpy_reduce" | "black_box"
+            | "mem_region_enter" | "mem_region_exit"
     ) || ["math_", "vec_", "packed_", "gc_", "string_"]
         .iter()
         .any(|p| name.starts_with(p))

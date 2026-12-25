@@ -1,0 +1,45 @@
+// @expected E0134
+// `Trait::m(b.v)` in a bounded generic instance runs the impl of the type
+// `T` is at the call, not the trait's default body: one that overrides
+// the default and writes a static keeps a `const` refused (#3644).
+static let SEEN: int = 0;
+
+class Box<T> {
+    pub v: T,
+    pub n: int,
+}
+
+trait Weigh<S> {
+    fn weight(S x) -> int {}
+
+    fn twice(S x) -> int {
+        return x.weight() * 2;
+    }
+}
+
+impl Weigh for int {
+    pub fn weight(int x) -> int {
+        return x % 7;
+    }
+
+    pub fn twice(int x) -> int {
+        SEEN = SEEN + 1;
+        return x * 2;
+    }
+}
+
+impl Weigh for Box<T: Weigh> {
+    pub fn weight(Box<T> b) -> int {
+        return b.n;
+    }
+
+    pub fn twice(Box<T> b) -> int {
+        return Weigh::twice(b.v) + b.n;
+    }
+}
+
+const CK: int = new Box(5, 1).twice();
+
+fn main() {
+    let x = CK;
+}
