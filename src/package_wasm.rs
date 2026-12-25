@@ -240,14 +240,33 @@ pub fn add_c_calls(runner: &[u8], bodies: &[compiler::native_mir::NativeBody], l
     };
     let layouts: Vec<machine::CStructLayout> = layouts.iter().map(machine::CStructLayout::from_archive).collect();
     let mut sigs: Vec<machine::StubSig> = Vec::new();
+    // Each callback signature an argument takes (`tag::CALLBACK`'s aux).
+    let mut callbacks: Vec<u32> = Vec::new();
+    // Each C function's stub, when the program calls it with one signature.
+    let mut used: std::collections::HashMap<&str, Option<usize>> = std::collections::HashMap::new();
     for b in bodies {
         for inst in b.mir.blocks.iter().flat_map(|b| &b.insts) {
             let MirInst::ExternCall { sig, .. } = inst else { continue };
+            for &w in sig.params.iter().chain(sig.variadic.iter().flatten()) {
+                let (t, aux) = common::decode_tag_operand(w);
+                if t == common::tag::CALLBACK && !callbacks.contains(&aux) {
+                    callbacks.push(aux);
+                }
+            }
             let fixed: Vec<machine::FfiType> = sig.params.iter().map(|&w| ty(w)).collect();
             let rest: Option<Vec<machine::FfiType>> = sig.variadic.as_ref().map(|all| all.iter().skip(fixed.len()).map(|&w| machine::promote_variadic_arg_type(ty(w))).collect());
             let s = machine::StubSig::of(&fixed, rest.as_deref(), ty(sig.ret), &layouts).map_err(|e| format!("calling C `{}` on {TRIPLE}: {e}", sig.symbol))?;
-            if !sigs.contains(&s) {
-                sigs.push(s);
+            let k = match sigs.iter().position(|t| *t == s) {
+                Some(k) => k,
+                None => {
+                    sigs.push(s);
+                    sigs.len() - 1
+                }
+            };
+            // `None` for a function called with more than one signature.
+            let one = used.entry(sig.symbol.as_str()).or_insert(Some(k));
+            if *one != Some(k) {
+                *one = None;
             }
         }
     }
@@ -257,8 +276,8 @@ pub fn add_c_calls(runner: &[u8], bodies: &[compiler::native_mir::NativeBody], l
         .zip(&keys)
         .map(|(s, key)| coil_wasm::CStub { key, params: &s.params, variadic: s.variadic.as_deref(), ret: s.ret.as_ref() })
         .collect();
-    let functions: Vec<coil_wasm::CFunction<'_>> = functions.iter().map(|(stem, symbol)| coil_wasm::CFunction { stem, symbol }).collect();
-    coil_wasm::add_c_calls(runner, &stubs, &functions)
+    let functions: Vec<coil_wasm::CFunction<'_>> = functions.iter().map(|(stem, symbol)| coil_wasm::CFunction { stem, symbol, stub: used.get(symbol.as_str()).copied().flatten() }).collect();
+    coil_wasm::add_c_calls(runner, &stubs, &functions, &callbacks)
 }
 
 /// The `coil-embed` for this target: `--runner`, else the kit's.

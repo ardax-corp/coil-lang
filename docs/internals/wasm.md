@@ -119,11 +119,21 @@ NAME=libNAME.a` names.
   it runs; a module cannot, so `coil_wasm::add_c_calls`
   (`coil-wasm/src/ccall.rs`) appends one per signature the program's
   `ExternCall`s have and puts each C function in the function table, whose
-  index is its address here. Their table (`CFF1`: each stub by
-  `StubSig::key`, each function by stem and symbol) goes after the package,
-  with its address in the runner's link slot (`coil-wasm-ffi:v1`);
-  `machine::install_wasm_link` installs both before the program starts.
-  Compiled and interpreted bodies call through the runtime alike.
+  index is its address here. Their table (`CFF2`: each stub by
+  `StubSig::key`, each function by stem and symbol, each callback thunk by
+  signature) goes after the package, with its address in the runner's link
+  slot (`coil-wasm-ffi:v1`); `machine::install_wasm_link` installs it
+  before the program starts. Compiled and interpreted bodies call through
+  the runtime alike.
+- **Callbacks.** A Coil function passed to C (a `fn` argument, with or
+  without a `userdata`) is a thunk: a C function of the callback's type
+  that hands its arguments as words to `machine::ffi::coil_ffi_thunk_entry`.
+  Native code makes one per function as it runs; packaging appends
+  `THUNKS_PER_SIGNATURE` (16) of each callback signature the program's
+  calls take, each calling the runner's `coil_wasm_thunk` with its slot, and
+  the runtime gives a slot to each function it passes (`wasm_thunk`). A
+  program that passes more different functions of one signature gets an
+  error from the call that needs one more.
 - **The wasm32 C ABI** (clang's): integers of 32 bits or less, pointers and
   `bool` as `i32`, 64-bit integers as `i64`, `float` and `double` as
   themselves; a struct of one scalar as that scalar, any other struct by a
@@ -131,12 +141,14 @@ NAME=libNAME.a` names.
   pointer passed first. Arguments after `...` go in a buffer on the shadow
   stack, each at its own size and alignment, whose address is the last
   argument: a Coil `int` is 64 bits, so `printf` takes it with `%lld`. A
-  call checks the C function's wasm type, so the `extern` declaration must
-  match C exactly: a C `int` is `int32`, a `size_t` `uint32`, where native
-  code would let `int` pass.
-- **Not yet:** C calling back into Coil (a `fn` argument), a struct after
-  `...`, and `extern struct` fields of type `ptr` or `string` (their layout
-  is the 64-bit one). Emscripten and the browser come next (#3515).
+  call checks the C function's wasm type exactly. Where the declaration has
+  a 64-bit integer for C's 32-bit one (`int` for a C `int`, or a
+  `userdata`, which Coil passes as the closure's word, for a `void *`),
+  packaging puts an adapter in the table that cuts the argument and widens
+  a result as signed; any other difference is a packaging error. A callback
+  takes and returns `int` as `int64_t`, as natively.
+- **Not yet:** a struct after `...`, and `extern struct` fields of type
+  `ptr` or `string` (their layout is the 64-bit one). Emscripten and the browser come next (#3515).
 
 ### Exported `extern fn`s
 
