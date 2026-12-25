@@ -537,8 +537,8 @@ jobs:
 
       # `coil package --target wasm32-unknown-emscripten`, for the browser
       # (docs/internals/wasm.md, "Emscripten"): the runner linked by emcc,
-      # examples run under Node as they do natively, and a frame loop driven
-      # as the packaged page drives it.
+      # examples run under Node as they do natively, a frame loop driven as
+      # the packaged page drives it, and C linked in by emcc.
       - name: Cache emsdk
         if: ${{ !cancelled() }}
         uses: actions/cache@v4
@@ -558,6 +558,7 @@ jobs:
           rustup target add wasm32-unknown-emscripten
           cargo clippy --target wasm32-unknown-emscripten -p coil-embed -- -D warnings
           cargo build --release --target wasm32-unknown-emscripten -p coil-embed
+          python3 scripts/wasm/build_runner_object.py --triple wasm32-unknown-emscripten
           scripts/wasm/emscripten_smoke.sh target/release/coil \
             target/wasm32-unknown-emscripten/release/coil_embed.wasm .deps/coil-stdlib/src
 
