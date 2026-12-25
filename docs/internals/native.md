@@ -529,6 +529,20 @@ This removes the step wrapper around a class, string or boxed tuple.
 The underlying object still exists, including a tuple used to transport
 a multiword value. A `for` checks completion before extracting an item.
 
+A tuple goes as its items instead (no tuple object) when the generator
+has no `yield from`, every yield builds a fresh tuple of the same shape
+(2 to 16 items: numbers, booleans and at most one reference) and every
+resumer only reads the step's items. The reference, or else the first
+item, travels in the resume word. Each other item goes into the
+context's yield area with `YieldWord` (`NativeCtx::yield_more`), and the
+resumer reads it back with `ResumeWord` right after its resume, leaving
+zero. The area holds numbers only, so it is no root and needs no counts.
+Under the Rust runtime a generator runs on a context of its own: a yield
+moves the area to the thread's `YIELD_MORE` and the resume moves it into
+the resumer's context. The runtime written in Coil runs both on one
+context. A wasm package keeps the tuple (its compiled code has no yield
+area). See [`gen_yield_tuples.coil`](../../tests/tasks/gen_yield_tuples.coil).
+
 A `yield from` forwards each yielded word unchanged. The pass groups
 producers connected by delegation and checks every use before choosing
 a common representation for the group. An unknown child or an escaping
