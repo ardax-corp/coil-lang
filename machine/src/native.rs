@@ -134,6 +134,10 @@ pub struct NativeCtx {
     /// (docs/internals/coil-runtime-aot.md): its heap region, size classes
     /// and tables. Null under this runtime.
     pub rt: *mut u8,
+    /// The yield area: the words a local generator yields beside its
+    /// yield's own word (MIR `YieldWord`), which its resumer reads right
+    /// after the resume (`ResumeWord`), leaving zero.
+    pub yield_more: [u64; common::YIELD_MORE_WORDS],
 }
 
 /// Slots of [`NativeCtx::fn_cache`].
@@ -494,6 +498,18 @@ pub const NATIVE_CTX_RET_HI: i32 = std::mem::offset_of!(NativeCtx, ret_hi) as i3
 /// Byte offset of [`NativeCtx::bail`].
 pub const NATIVE_CTX_BAIL: i32 = 0;
 
+/// Byte offset of [`NativeCtx::yield_more`].
+pub const NATIVE_CTX_YIELD_MORE: i32 = std::mem::offset_of!(NativeCtx, yield_more) as i32;
+
+thread_local! {
+    /// The yield area between a generator and its resumer when they run
+    /// on contexts of their own: a yield copies its context's area here
+    /// and a resume copies it into the resumer's ([`coil_native_resume`]).
+    /// The MIR interpreter's `YieldWord` / `ResumeWord` use it directly.
+    pub static YIELD_MORE: std::cell::Cell<[u64; common::YIELD_MORE_WORDS]> =
+        const { std::cell::Cell::new([0; common::YIELD_MORE_WORDS]) };
+}
+
 /// Byte offset of [`NativeCtx::trap`].
 pub const NATIVE_CTX_TRAP: i32 = std::mem::offset_of!(NativeCtx, trap) as i32;
 
@@ -761,6 +777,7 @@ impl NativeCtx {
             fn_cache: [[0; 2]; FN_CACHE_SLOTS],
             hash_seed: crate::hash_seed::seed(),
             rt: std::ptr::null_mut(),
+            yield_more: [0; common::YIELD_MORE_WORDS],
         }
     }
 
@@ -3871,6 +3888,7 @@ pub unsafe extern "C" fn coil_native_resume(ctx: *mut NativeCtx, handle: u64, se
     // SAFETY: `machine` is the live machine `host` was made for.
     let out = unsafe { resume(machine, ctx, handle, send, &mut panicked) };
     let c = unsafe { &mut *ctx };
+    c.yield_more = YIELD_MORE.take();
     if panicked {
         c.trap = TRAP_PANICKED;
         return unsafe { bail(ctx) };
@@ -4076,6 +4094,8 @@ impl YieldHomes {
 /// `ctx` is the yielding generator's live [`NativeCtx`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_yield(ctx: *mut NativeCtx, value: u64) -> u64 {
+    // SAFETY: the caller's.
+    YIELD_MORE.set(std::mem::take(unsafe { &mut (*ctx).yield_more }));
     if parks() {
         let c = unsafe { &mut *ctx };
         c.park = PARK_YIELD;

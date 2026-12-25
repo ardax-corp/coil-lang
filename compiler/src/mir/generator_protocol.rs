@@ -1,6 +1,8 @@
 //! A local generator can transfer a scalar or an owned reference in the resume word.
 //! The tag is the state at that particular suspension. Keep the original
 //! body for handles passed to other code and for first-class step values.
+//! With wide words on, a fresh tuple it yields goes as its items instead:
+//! one in the resume word and the rest in the yield area ([`split_tuples`]).
 
 use super::frame_words::ty_of;
 use super::func::MirFunc;
@@ -21,7 +23,7 @@ struct Site {
 /// A coroutine entry can be reached from multiple allocations, including
 /// function-value wrappers. Change its convention only if every reference
 /// is a creation site whose handle and step uses we can account for.
-pub(super) fn specialize(bodies: &mut [NativeBody]) {
+pub(super) fn specialize(bodies: &mut [NativeBody], words: bool) {
     if !bodies.iter().any(|b| {
         b.mir.blocks.iter().flat_map(|b| &b.insts).any(|i| {
             matches!(
@@ -103,6 +105,9 @@ pub(super) fn specialize(bodies: &mut [NativeBody]) {
         specialize_sends(bodies, &sites, &group);
         for lane in [MirTy::I64, MirTy::HeapRef] {
             if specialize_group(bodies, &sites, &group, lane).is_some() {
+                if lane == MirTy::HeapRef && words {
+                    split_tuples(bodies, &sites, &group);
+                }
                 break;
             }
         }
@@ -175,6 +180,247 @@ fn specialize_group(bodies: &mut [NativeBody], sites: &HashMap<Label, Vec<Site>>
         super::specialize::check_after(f, "generator consumer");
     }
     Some(())
+}
+
+/// A generator whose every yield is a fresh tuple of scalars and at most
+/// one reference, and whose resumers only read the tuple's items, yields
+/// the items instead: the reference (or the first item) in the resume
+/// word and the others as `YieldWord`s, which each resumer reads back
+/// with `ResumeWord`s right after its resume. Scalars only in the area:
+/// it is no root, and needs no counts.
+fn split_tuples(bodies: &mut [NativeBody], sites: &HashMap<Label, Vec<Site>>, group: &[usize]) -> Option<()> {
+    let &[i] = group else { return None };
+    let callers = sites.get(&bodies[i].entry?)?;
+    if callers.iter().any(|s| !s.forwarded.is_empty()) {
+        return None;
+    }
+    let f = &bodies[i].mir;
+    let defs = f.defs();
+    let mut shape: Option<Vec<MirTy>> = None;
+    let mut tuples: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    let mut objects = HashSet::new();
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        let MirInst::Yield { value, from, .. } = inst else { continue };
+        if *from {
+            return None;
+        }
+        let alloc = match defs.get(value)?.1 {
+            MirInst::GcBarrier { object, .. } => *object,
+            _ => *value,
+        };
+        let MirInst::Alloc {
+            kind: MirAllocKind::TUPLE,
+            elems,
+            ..
+        } = defs.get(&alloc)?.1
+        else {
+            return None;
+        };
+        if !(2..=1 + super::inst::MAX_YIELD_MORE).contains(&elems.len()) {
+            return None;
+        }
+        let tys: Vec<MirTy> = elems.iter().map(|e| ty_of(f, *e)).collect();
+        if tys.iter().any(|t| !scalar(*t) && *t != MirTy::HeapRef) || tys.iter().filter(|t| **t == MirTy::HeapRef).count() > 1 {
+            return None;
+        }
+        if shape.get_or_insert_with(|| tys.clone()) != &tys {
+            return None;
+        }
+        tuples.insert(*value, elems.clone());
+        objects.extend([*value, alloc]);
+    }
+    let shape = shape?;
+    // A completion carries nothing (its resumer reads no item from it).
+    let mut units = HashSet::new();
+    for b in &f.blocks {
+        if let Terminator::Return { lo: Some(v), .. } = b.term.as_ref()? {
+            let alloc = match defs.get(v)?.1 {
+                MirInst::GcBarrier { object, .. } => *object,
+                _ => *v,
+            };
+            if !matches!(defs.get(&alloc)?.1, MirInst::Alloc { kind: MirAllocKind::TUPLE, elems, .. } if elems.is_empty()) {
+                return None;
+            }
+            units.extend([*v, alloc]);
+        }
+    }
+    // The tuple is the yield's alone.
+    for b in &f.blocks {
+        for inst in &b.insts {
+            let own = match inst {
+                MirInst::Yield { .. } => true,
+                MirInst::GcBarrier { dest, object, .. } => objects.contains(dest) && objects.contains(object),
+                _ => false,
+            };
+            if !own && inst.operands().iter().any(|v| objects.contains(v)) {
+                return None;
+            }
+        }
+        if b.term.as_ref()?.uses().any(|v| objects.contains(&v)) {
+            return None;
+        }
+    }
+    let main = shape.iter().position(|t| *t == MirTy::HeapRef).unwrap_or(0);
+    let lane = shape[main];
+    let lane = if lane == MirTy::HeapRef { lane } else { MirTy::I64 };
+    // Under a word lane the unit completion is a zero word.
+    if lane == MirTy::I64
+        && f.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .filter(|i| !matches!(i, MirInst::GcBarrier { dest, .. } if units.contains(dest)))
+                .flat_map(MirInst::operands)
+                .any(|v| units.contains(&v))
+        })
+    {
+        return None;
+    }
+    // The area word of each item but the main one.
+    let slots: Vec<Option<u8>> = {
+        let mut next = 0u8;
+        (0..shape.len())
+            .map(|s| {
+                (s != main).then(|| {
+                    next += 1;
+                    next
+                })
+            })
+            .collect()
+    };
+    // Every resumer reads the step's items and nothing else.
+    for site in callers {
+        let g = &bodies[site.caller].mir;
+        for b in &g.blocks {
+            for inst in &b.insts {
+                match inst {
+                    MirInst::ProductLoad { object, slot, .. } if site.steps.contains(object) => {
+                        if *slot as usize >= shape.len() {
+                            return None;
+                        }
+                    }
+                    _ if inst.operands().iter().any(|v| site.steps.contains(v)) => return None,
+                    _ => {}
+                }
+            }
+            if b.term.as_ref()?.uses().any(|v| site.steps.contains(&v)) {
+                return None;
+            }
+        }
+    }
+    let f = &mut bodies[i].mir;
+    f.ret_ty = Some(lane);
+    for b in 0..f.blocks.len() {
+        let mut out = Vec::new();
+        if lane == MirTy::I64
+            && let Some(Terminator::Return { lo: Some(v), .. }) = &mut f.blocks[b].term
+        {
+            let zero = ValueId(f.types.len() as u32);
+            f.types.push(MirTy::I64);
+            *v = zero;
+            f.blocks[b].insts.push(MirInst::Const { dest: zero, c: MirConst::I64(0) });
+        }
+        for inst in std::mem::take(&mut f.blocks[b].insts) {
+            let dest = inst.dest();
+            if objects.contains(&dest) || (lane == MirTy::I64 && units.contains(&dest)) {
+                continue;
+            }
+            if let MirInst::Yield { value, .. } = &inst
+                && let Some(elems) = tuples.get(value)
+            {
+                for (s, &e) in elems.iter().enumerate() {
+                    let Some(idx) = slots[s] else { continue };
+                    let w = word(f, &mut out, e, MirTy::I64);
+                    let dest = fresh(f, MirTy::Bool);
+                    out.push(MirInst::YieldWord { dest, idx, value: w });
+                }
+                let w = word(f, &mut out, elems[main], lane);
+                let mut inst = inst;
+                if let MirInst::Yield { value, .. } = &mut inst {
+                    *value = w;
+                }
+                out.push(inst);
+                continue;
+            }
+            out.push(inst);
+        }
+        f.blocks[b].insts = out;
+    }
+    super::specialize::check_after(f, "generator tuple producer");
+    for site in callers {
+        let g = &mut bodies[site.caller].mir;
+        let mut items: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+        for b in 0..g.blocks.len() {
+            let mut out = Vec::new();
+            for inst in std::mem::take(&mut g.blocks[b].insts) {
+                let dest = inst.dest();
+                out.push(inst);
+                if site.steps.contains(&dest) {
+                    g.types[dest.index()] = lane;
+                    if lane == MirTy::I64 {
+                        g.scalar_words.insert(dest);
+                    }
+                    let words = slots
+                        .iter()
+                        .map(|slot| match slot {
+                            Some(idx) => {
+                                let w = fresh(g, MirTy::I64);
+                                g.scalar_words.insert(w);
+                                out.push(MirInst::ResumeWord { dest: w, idx: *idx });
+                                w
+                            }
+                            None => dest,
+                        })
+                        .collect();
+                    items.insert(dest, words);
+                }
+            }
+            g.blocks[b].insts = out;
+        }
+        let mut uses = HashMap::new();
+        for b in &mut g.blocks {
+            b.insts.retain_mut(|inst| {
+                let MirInst::ProductLoad { dest, object, slot } = *inst else { return true };
+                let Some(words) = items.get(&object) else { return true };
+                let src = words[slot as usize];
+                let to = g.types[dest.index()];
+                if to == g.types[src.index()] {
+                    uses.insert(dest, src);
+                    return false;
+                }
+                *inst = MirInst::Cast {
+                    dest,
+                    kind: MirCastKind::Word,
+                    to,
+                    src,
+                };
+                true
+            });
+        }
+        g.replace_uses(&uses);
+        super::specialize::check_after(g, "generator tuple consumer");
+    }
+    Some(())
+}
+
+fn fresh(f: &mut MirFunc, ty: MirTy) -> ValueId {
+    let v = ValueId(f.types.len() as u32);
+    f.types.push(ty);
+    v
+}
+
+/// `v` as a word of type `to` (`MirTy::I64` or the reference itself).
+fn word(f: &mut MirFunc, out: &mut Vec<MirInst>, v: ValueId, to: MirTy) -> ValueId {
+    if ty_of(f, v) == to {
+        return v;
+    }
+    let dest = fresh(f, to);
+    out.push(MirInst::Cast {
+        dest,
+        kind: MirCastKind::Word,
+        to,
+        src: v,
+    });
+    dest
 }
 
 fn scalar(ty: MirTy) -> bool {

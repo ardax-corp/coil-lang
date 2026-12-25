@@ -5,10 +5,14 @@ The current archive version is `ARCHIVE_MAJOR.ARCHIVE_MINOR` in
 additive change; any other change to the format bumps the major and resets the
 minor. A runtime loads an archive of its own major and a minor it knows, and no
 other: there are no legacy decoders. The format of the MIR section has a version of
-its own, `FORMAT` in `compiler/src/mir/archive.rs` (33 today; a reader takes
-33 only and refuses any other).
+its own, `FORMAT` in `compiler/src/mir/archive.rs` (34 today; a reader takes
+34 only and refuses any other).
 
 ## Major 9
+
+Minor 2 adds the yield area ops to the MIR section (`FORMAT` 34):
+`YieldWord` (tag 68) and `ResumeWord` (tag 69), with which a local
+generator yields a tuple as its words.
 
 Minor 1 adds host native 302, `task_next_frame` (`task::next_frame()`,
 #3516).

@@ -79,7 +79,7 @@ mod generator_protocol;
 pub mod coverage;
 pub use frame_words::{allocates, barrier_pairs, heap_word, is_generator, numeric, opaque_words, pointer_words, root_handles, scalar, ty_of, used_params, word_kind, maybe_obj_words};
 pub(crate) use native_capture::capture_open;
-pub use native_capture::{ComptimeCapture, ConstArg, ConstCall, ConstResult, NativeBody, VectorOp, ffi_use, capture_const_calls, replace_const_calls, capture_native_bodies, vector_op, peek_native_capture, start_native_capture, start_raw_capture, take_native_capture, without_native_capture, set_native_memory, native_memory, set_coil_runtime, set_wide_twins, coil_runtime};
+pub use native_capture::{ComptimeCapture, ConstArg, ConstCall, ConstResult, NativeBody, VectorOp, ffi_use, capture_const_calls, replace_const_calls, capture_native_bodies, vector_op, peek_native_capture, start_native_capture, start_raw_capture, take_native_capture, without_native_capture, set_native_memory, native_memory, set_coil_runtime, set_wide_twins, set_yield_words, coil_runtime};
 pub(crate) use native_capture::finish_for_check;
 pub use instcombine::{instcombine, };
 pub use licm::{licm, long_headers, mark_frozen_arrays, spin_headers};
