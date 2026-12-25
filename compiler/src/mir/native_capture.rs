@@ -39,17 +39,6 @@ thread_local! {
     /// Whether [`take_native_capture`] gives bodies `$words` call twins
     /// ([`set_wide_twins`]).
     static WIDE_TWINS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-    /// Whether a local generator may yield a tuple as its words
-    /// ([`set_yield_words`]).
-    static YIELD_WORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-}
-
-/// Whether a local generator that yields tuples yields their items as
-/// words (`YieldWord` / `ResumeWord`, [`super::generator_protocol`]), on
-/// by default with [`set_wide_twins`]. A wasm package turns it off: its
-/// compiled code has no yield area.
-pub fn set_yield_words(on: bool) {
-    YIELD_WORDS.with(|c| c.set(on));
 }
 
 
@@ -147,11 +136,10 @@ pub fn peek_native_capture() -> Vec<NativeBody> {
 /// counts only some objects no reuse.
 fn finished(mut bodies: Vec<NativeBody>, raw: bool, memory: common::MemoryStrategy) -> Vec<NativeBody> {
     if !raw {
-        let words = WIDE_TWINS.with(std::cell::Cell::get);
-        if words {
+        if WIDE_TWINS.with(std::cell::Cell::get) {
             super::wide_ret::wide_call_twins(&mut bodies);
         }
-        super::generator_protocol::specialize(&mut bodies, words && YIELD_WORDS.with(std::cell::Cell::get));
+        super::generator_protocol::specialize(&mut bodies);
     }
     // Frames own their words (reference counts plan step 4); a tail call
     // enters its callee's twin that owns its parameters.
