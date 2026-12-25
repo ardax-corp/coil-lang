@@ -503,6 +503,7 @@ jobs:
       - name: Package for wasm32-wasip1
         run: |
           cargo build --release --target wasm32-wasip1 -p coil-embed
+          python3 scripts/wasm/build_runner_object.py
           cargo build -p coil
           scripts/wasm_package_smoke.sh target/debug/coil \
             target/wasm32-wasip1/release/coil-embed.wasm .deps/coil-stdlib/src
