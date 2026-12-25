@@ -6,7 +6,34 @@
 //! the program is not appended but placed in its memory
 //! (`coil package --target wasm32-wasip1`, docs/internals/wasm.md).
 
+#[cfg(not(target_family = "wasm"))]
 use std::process::exit;
+
+/// Ends the program, with what it wrote out first: Emscripten's terminal
+/// holds a line until its newline, and nothing writes the last one out at
+/// exit (the runtime stays up for the page).
+#[cfg(target_family = "wasm")]
+fn exit(code: i32) -> ! {
+    flush_stdio();
+    std::process::exit(code)
+}
+
+/// Writes out a last line Emscripten's terminal still holds: when the
+/// program ends or returns to the page.
+#[cfg(target_family = "wasm")]
+fn flush_stdio() {
+    #[cfg(target_os = "emscripten")]
+    {
+        unsafe extern "C" {
+            fn fsync(fd: i32) -> i32;
+        }
+        // SAFETY: `fsync` of the standard descriptors; an error is ignored.
+        unsafe {
+            fsync(1);
+            fsync(2);
+        }
+    }
+}
 
 /// `coil package` refuses a runner without this marker (see
 /// `coil_cli::is_coil_embed_runner`).
@@ -111,12 +138,10 @@ pub extern "C" fn coil_wasm_frame() -> i32 {
     // on this, the only thread.
     let e = unsafe { &mut *e };
     if e.frame() {
-        1
-    } else if e.panicked() {
-        -1
-    } else {
-        0
+        return 1;
     }
+    flush_stdio();
+    if e.panicked() { -1 } else { 0 }
 }
 
 /// The table of what packaging linked into the runner (#3515): call stubs
@@ -157,12 +182,61 @@ fn compiled_code(table: &[u8]) -> Option<(std::collections::HashMap<u32, machine
     Some((entries, sites))
 }
 
+/// Keep Emscripten's heap off what packaging placed in memory. Its
+/// allocator grows from `__heap_base` through the whole memory (WASI's
+/// starts past the initial memory), so the package and its tables, which
+/// packaging put past the runner's initial memory, are in its way. One
+/// block that reaches past them, allocated now and never freed, keeps them:
+/// the allocator takes it from the top of its heap, below them, as nothing
+/// allocated that far before `main`. (Moving the break itself would not do:
+/// the allocator takes its heap to be one piece.)
+#[cfg(target_os = "emscripten")]
+fn reserve_package(slots: &[(u32, u32)]) {
+    unsafe extern "C" {
+        fn sbrk(increment: isize) -> *mut u8;
+        fn malloc(size: usize) -> *mut u8;
+        fn mallinfo() -> Mallinfo;
+    }
+    /// musl's `struct mallinfo`: ten `int`s, `keepcost` last.
+    #[repr(C)]
+    struct Mallinfo([i32; 10]);
+    // SAFETY: as for the payload slot.
+    let link = unsafe { (std::ptr::read_volatile(&LINK.at), std::ptr::read_volatile(&LINK.len)) };
+    let used: Vec<(usize, usize)> = slots
+        .iter()
+        .chain([&link])
+        .filter(|&&s| s != PAYLOAD_NONE)
+        .map(|&(at, len)| (at as usize, at as usize + len as usize))
+        .collect();
+    let (Some(start), Some(end)) = (used.iter().map(|u| u.0).min(), used.iter().map(|u| u.1).max()) else { return };
+    // SAFETY: `sbrk(0)` only reads the break.
+    let brk = unsafe { sbrk(0) } as usize;
+    if brk > start {
+        eprintln!("coil-embed: the heap reached the packaged program before it started");
+        exit(1);
+    }
+    // The block comes from the heap's free top, which ends at the break
+    // and is `keepcost` long: one that long from below its start reaches
+    // past the program. (One too short would leave the allocator's own
+    // words, the next chunk's header, inside the program.)
+    // SAFETY: `mallinfo` only reads the allocator's state.
+    let top = unsafe { mallinfo() }.0[9].max(0) as usize;
+    let n = end - brk.saturating_sub(top + 256) + 64;
+    // SAFETY: a plain allocation, kept for the process.
+    let p = unsafe { malloc(n) } as usize;
+    if p == 0 || p > start || p + n < end {
+        eprintln!("coil-embed: cannot keep the heap off the packaged program");
+        exit(1);
+    }
+}
+
 #[cfg(target_family = "wasm")]
 fn main() {
     std::hint::black_box(RUNNER_MARKER);
     std::hint::black_box(&PAYLOAD.magic);
     std::hint::black_box(&CODE.magic);
     std::hint::black_box(&EXPORTS.magic);
+    std::hint::black_box(&machine::native::COIL_WASM_MARKS);
     // Packaging changes these after the build: never fold them.
     let at = unsafe { std::ptr::read_volatile(&PAYLOAD.at) };
     let len = unsafe { std::ptr::read_volatile(&PAYLOAD.len) };
@@ -172,6 +246,8 @@ fn main() {
         eprintln!("coil-embed: not a packaged program (use `coil package --target wasm32-wasip1` to build one)");
         exit(1);
     }
+    #[cfg(target_os = "emscripten")]
+    reserve_package(&[(at, len), (code_at, code_len)]);
     // SAFETY: packaging placed `len` bytes at `at`, in a data segment past
     // the initial heap, which nothing else uses.
     let data = unsafe { std::slice::from_raw_parts(at as usize as *const u8, len as usize) };
@@ -249,6 +325,7 @@ fn main() {
                     exit(1);
                 }
                 machine::embed::attach(Box::into_raw(e));
+                flush_stdio();
                 return;
             }
             Ok(None) => {

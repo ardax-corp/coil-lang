@@ -140,7 +140,7 @@ pub(crate) struct MirWait {
 
 pub(crate) struct TaskRec {
     // Only an observation. Never authorizes wait_published or a root scan.
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     pub below: Option<Box<crate::driver::Below>>,
     pub mir_wait: Option<MirWait>,
     /// `None` for [`ROOT`].
@@ -191,7 +191,7 @@ impl TaskRec {
 
     // Counting still requires a condition home proof. Only WASI tracing
     // can also lend an entire suspended direct join activation.
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     pub(crate) fn publish_traced_wait(&mut self, arg: i64) -> Option<Block> {
         let block = self.block?;
         match block {
@@ -223,14 +223,14 @@ impl TaskRec {
         self.notified_wait = None;
         self.mir_wait = None;
         self.park_lends = false;
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
         { self.below = None; }
         self.state = TaskState::Ready;
     }
 
     pub(crate) fn new(coro: Option<RefCoroutine>, scope: ScopeId) -> Self {
         Self {
-            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
             below: None,
             coro,
             scope,
@@ -1516,7 +1516,7 @@ impl crate::runtime::Runtime {
                 rec.notified_wait = None;
                 rec.mir_wait = None;
                 rec.withdraw_wait();
-                #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
                 {
                     rec.below = None;
                 }

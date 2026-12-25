@@ -148,7 +148,8 @@ NAME=libNAME.a` names.
   a result as signed; any other difference is a packaging error. A callback
   takes and returns `int` as `int64_t`, as natively.
 - **Not yet:** a struct after `...`, and `extern struct` fields of type
-  `ptr` or `string` (their layout is the 64-bit one). Emscripten and the browser come next (#3515).
+  `ptr` or `string` (their layout is the 64-bit one), and C on
+  `wasm32-unknown-emscripten` (next, #3515).
 
 ### Exported `extern fn`s
 
@@ -199,6 +200,48 @@ Without `coil_wasm_drive_frames` (wasmtime, a plain WASI host), and in
 every other runtime, `next_frame` yields as `task::yield_now` does and
 `main` runs to its end. `scripts/wasm/frames_host.mjs` drives
 `scripts/wasm/frames.coil` as a page would, in `scripts/wasm_package_smoke.sh`.
+
+### Emscripten
+
+`coil package --target wasm32-unknown-emscripten` packages a program for
+the browser (#3515). The runner is `coil-embed` built for that target
+(`cargo build --release --target wasm32-unknown-emscripten -p coil-embed`
+with emsdk on `PATH`), which emcc links: `coil_embed.wasm` and the script
+that loads it, `coil-embed.js`, beside it (in the target's kit,
+`coil-embed.wasm` and `coil-embed.js`). Packaging places the program in
+the runner's memory as for WASI and writes `APP.wasm` and `APP.js`, the
+runner's script pointed at `APP.wasm`; with `-o APP.html` (the default
+output) also a page that loads it, with a `<canvas id="canvas">` and
+the program's output in a `<pre>`. The page calls
+`coil_wasm_drive_frames()` before `main` and `coil_wasm_frame()` from
+`requestAnimationFrame` until it returns 0 or -1, so a frame loop runs
+as above, and `node APP.js` runs the program under Node.
+
+The runtime is the wasm one (`cfg(target_family = "wasm")`: one thread,
+parked tasks, no fibers); Emscripten's own libc and its JavaScript give
+the system calls. What differs from WASI:
+
+- emcc links the runner with `--stack-first` and WASI's 1 MiB stack
+  (Emscripten's 64 KiB is too little), keeps its export names whole
+  (`DECLARE_ASM_MODULE_EXPORTS=0`) and lets memory grow.
+- The runner's data statics are not exported, so packaging finds
+  `COIL_WASM_ABI` and `COIL_WASM_DIRECT` through `COIL_WASM_MARKS`, a
+  struct of their addresses after a magic, and reads memory across the
+  data segments Binaryen split.
+- Emscripten's `malloc` grows from the end of the data up through all of
+  memory, over the program packaging placed there: before the program
+  starts the runner allocates and keeps one block that covers it
+  (`reserve_package`).
+- A stdio stream uses descriptor 0, 1 or 2 itself, as on WASI: closing a
+  copy would write out the terminal's partial line. Emscripten prints
+  whole lines, so a last line without its newline gets one; the runner
+  writes it out when the program ends or returns to the page.
+- An `extern fn` is `Module._name` in the script.
+
+`scripts/wasm/emscripten_smoke.sh` packages examples both ways and runs
+them under Node against native `coil`, and drives `scripts/wasm/frames.coil`
+through `scripts/wasm/emscripten_frames.cjs`, which does what the page
+does; CI's `wasm codegen parity` job runs it with emsdk 7.0.5.
 
 ### Rebuilding MarkSweep packages
 
