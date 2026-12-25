@@ -41,6 +41,12 @@ pub unsafe fn install_static_symbols(table: *const StaticSymbol, n: usize) {
     let _ = STATIC_LIBRARIES.set(libs);
 }
 
+/// Install `libs` as the linked libraries (once per process).
+#[cfg(target_family = "wasm")]
+pub(crate) fn install_libraries(libs: HashMap<String, StaticLibrary>) {
+    let _ = STATIC_LIBRARIES.set(libs);
+}
+
 /// The linked functions of the library `name` (`extern "NAME"`, by its
 /// stem), when the executable links it.
 pub fn static_library(name: &str) -> Option<&'static StaticLibrary> {

@@ -1161,6 +1161,46 @@ fn a_nested_struct_result_owns_its_inner_record() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_struct_result_with_a_string_field_copies_the_text() {
+    // #3533: a struct result's `string` field is C text, copied into a new
+    // string (a null one is empty, as with the Coil runtime): the text C
+    // was given back, a literal of its own, and a null. Both engines.
+    let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-struct-string", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let c = "#include <stdint.h>\n\
+        typedef struct { const char *name; int64_t k; } Txt;\n\
+        Txt txt(Txt t) { t.k++; return t; }\n\
+        Txt txt_named(int64_t k) { Txt t = { k ? \"lit\" : 0, k }; return t; }\n";
+    std::fs::write(dir.join("y.c"), c).expect("write C source");
+    let cc = Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(dir.join("liby.so")).arg(dir.join("y.c")).status();
+    if !cc.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no C compiler");
+        return;
+    }
+    let file = dir.join("ffi.coil");
+    std::fs::write(
+        &file,
+        format!(
+            "{HEADER}extern struct Txt {{\n    name: string,\n    k: int,\n}};\n\
+             extern \"y\" {{\n    fn txt(Txt t) -> Txt;\n    fn txt_named(int k) -> Txt;\n}}\n\
+             fn main() {{\n  let q = txt({{ name: \"abc\", k: 3 }});\n  let l = txt_named(5);\n  let z = txt_named(0);\n\
+               let _ = println(format(\"%i %s %i %s [%s] %i\", q.k, q.name, l.k, l.name, z.name, z.name.len()));\n}}\n"
+        ),
+    )
+    .expect("write source");
+    for engine in [&["--mir"][..], &[]] {
+        let mut cmd = Command::new(coil_bin());
+        cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "y", "--dload-trusted", "y", "--ffi-search-path"]).arg(&dir).args(engine);
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        let out = cmd.output().expect("spawn coil");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "4 abc 5 lit [] 0\n", "{engine:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_vec_of_extern_structs_passes_a_packed_c_array() {
     // #3271: a `Vec<Flag>` argument is a C `Flag *` of the records in C
     // layout (not their addresses), and the elements C changes come back

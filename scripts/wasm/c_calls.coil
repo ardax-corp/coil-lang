@@ -1,0 +1,43 @@
+// C called from a program packaged for wasm32-wasip1 (#3515): the C
+// library (wasi-libc, linked with every program that calls it) and a
+// static library (`c_lib.c`, `--link-static geo=libgeo.a`), with scalars,
+// strings, the arguments after `...`, and structs by value.
+// scripts/wasm_package_smoke.sh packages and runs it.
+use io::sync::println;
+use string::format;
+
+extern struct Point {
+    x: int32,
+    y: int32,
+};
+
+extern struct Wrap {
+    v: float,
+};
+
+extern "c" {
+    fn abs(int32 x) -> int32;
+    fn strlen(string s) -> uint32;
+    fn printf(string fmt, ...) -> int32;
+    fn fflush(int32 stream) -> int32;
+}
+
+extern "geo" {
+    fn twice(int32 x) -> int32;
+    fn add(Point a, Point b) -> Point;
+    fn twice_wrap(Wrap w) -> Wrap;
+}
+
+fn main() {
+    let _ = println(format("abs = %i", abs(-5)));
+    let _ = println(format("strlen = %i", strlen("hello")));
+    let _ = printf("printf %lld %s %.2f\n", 7, "seven", 7.25);
+    let _ = fflush(0);
+    let _ = println(format("twice = %i", twice(21)));
+    let a: Point = { x: 1, y: 2 };
+    let b: Point = { x: 10, y: 20 };
+    let p = add(a, b);
+    let _ = println(format("add = %i %i", p.x, p.y));
+    let w: Wrap = { v: 1.5 };
+    let _ = println(format("wrap = %f", twice_wrap(w).v));
+}

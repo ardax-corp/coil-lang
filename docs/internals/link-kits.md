@@ -113,8 +113,9 @@ failed, is skipped.
 pull requests that touch the kit scripts, the release workflows or
 `package_app.rs`, and on `workflow_dispatch`.
 
-Each platform publishes on its own. For `edge` (`edge.yml`, after a green CI
-run on main) and for `v*` tags, `platform.yml` puts a platform's files into
+Each platform publishes on its own. For `edge` (`edge.yml`, without waiting for
+CI: Linux x86-64 and wasm32-wasip1 on every push to main, every platform every
+six hours when main moved) and for `v*` tags, `platform.yml` puts a platform's files into
 the release as soon as they are built (`scripts/publish_release.py`), so a
 macOS runner that never comes holds back the macOS files only. A release can
 therefore hold platforms from different commits: the label of every asset and,
