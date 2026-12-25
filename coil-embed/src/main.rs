@@ -193,8 +193,8 @@ fn compiled_code(table: &[u8]) -> Option<(std::collections::HashMap<u32, machine
 #[cfg(target_os = "emscripten")]
 fn reserve_package(slots: &[(u32, u32)]) {
     unsafe extern "C" {
-        fn sbrk(increment: isize) -> *mut u8;
-        fn malloc(size: usize) -> *mut u8;
+        fn sbrk(increment: isize) -> *mut std::ffi::c_void;
+        fn malloc(size: usize) -> *mut std::ffi::c_void;
         fn mallinfo() -> Mallinfo;
     }
     /// musl's `struct mallinfo`: ten `int`s, `keepcost` last.
