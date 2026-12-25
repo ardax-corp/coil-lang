@@ -16,7 +16,8 @@ docs/internals/link-kits.md):
     (wasm32-wasip1: coil-embed.wasm, and coil-embed.o crt1-command.o libc.a
     libcompiler_builtins.a beside it, which a program that calls C links
     the runner again from; wasm32-unknown-emscripten: coil-embed.wasm and
-    the coil-embed.js emcc wrote with it)
+    the coil-embed.js emcc wrote with it, and coil-embed.o
+    libcompiler_builtins.a emcc-flags.txt, which emcc links it again from)
     + the target's own link inputs:
       *-linux-musl    crt1.o crti.o crtbegin.o crtend.o crtn.o libc.a, from
                       Rust's self-contained musl set, and the runner gcc's
@@ -63,6 +64,9 @@ KIT_FORMAT = 1
 # links C (#3515): the runner as an object, wasi-libc's start file and C
 # library, and compiler_builtins.
 WASM_LINK_INPUTS = ["coil-embed.o", "crt1-command.o", "libc.a", "libcompiler_builtins.a"]
+# The same for wasm32-unknown-emscripten, which emcc links with its own C
+# library, with the flags rustc gave it.
+EMSCRIPTEN_LINK_INPUTS = ["coil-embed.o", "libcompiler_builtins.a", "emcc-flags.txt"]
 
 # The C library calls Cranelift may emit in a program's object on its own
 # (`ir::LibCall`): a program's object can import them even when the runtime
@@ -413,6 +417,11 @@ def main() -> None:
         if not script.is_file():
             sys.exit(f"error: no {script} beside {a.embed}")
         shutil.copy2(script, kit / "coil-embed.js")
+        for name in EMSCRIPTEN_LINK_INPUTS:
+            src = a.embed.parent / name
+            if not src.is_file():
+                sys.exit(f"error: no {src}: run scripts/wasm/build_runner_object.py --triple wasm32-unknown-emscripten")
+            shutil.copy2(src, kit / name)
     elif not android:
         (kit / "libcoil.a").write_bytes(runtime)
         shutil.copystat(a.runtime, kit / "libcoil.a")

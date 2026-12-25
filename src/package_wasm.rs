@@ -229,6 +229,61 @@ pub fn link_runner(runner: &Path, runner_bytes: &[u8], lld: &Path, libraries: &[
     Ok(linked)
 }
 
+/// What `scripts/wasm/build_runner_object.py --triple
+/// wasm32-unknown-emscripten` writes beside the Emscripten runner: the
+/// flags rustc linked it with, one a line.
+const EMCC_FLAGS: &str = "emcc-flags.txt";
+
+/// The Emscripten runner at `runner` linked again by emcc with
+/// `libraries` (`--link-static` paths, then `--link-arg`s, where
+/// `-sUSE_SDL=3` and the like go), exporting each of `symbols` as well:
+/// the module and the script that loads it (#3515). emcc is `COIL_EMCC`,
+/// else `emcc` on `PATH`; it brings Emscripten's own C library.
+pub fn link_runner_emscripten(runner: &Path, libraries: &[PathBuf], args: &[String], symbols: &[String]) -> Result<(Vec<u8>, String), String> {
+    let has = |d: &Path| [RUNNER_OBJECT, BUILTINS, EMCC_FLAGS].iter().all(|f| d.join(f).is_file());
+    let Some(dir) = runner.parent().map(Path::to_path_buf).into_iter().chain(kit_dirs(EMSCRIPTEN)).find(|d| has(d)) else {
+        return Err(format!(
+            "linking C into a {EMSCRIPTEN} program needs the runner as an object: `{RUNNER_OBJECT}`, `{BUILTINS}` and `{EMCC_FLAGS}` beside `{}` or in the {EMSCRIPTEN} kit (from sources, run scripts/wasm/build_runner_object.py --triple {EMSCRIPTEN})",
+            runner.display()
+        ));
+    };
+    let flags = std::fs::read_to_string(dir.join(EMCC_FLAGS)).map_err(|e| format!("cannot read `{}`: {e}", dir.join(EMCC_FLAGS).display()))?;
+    let mut flags: Vec<String> = flags.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+    // The C functions join what the module exports. Through wasm-ld, not
+    // EXPORTED_FUNCTIONS: there a name Emscripten's own JavaScript
+    // libraries define (`SDL_Init`, of its SDL 1) would export that instead.
+    flags.extend(symbols.iter().map(|s| format!("-Wl,--export={s}")));
+    let emcc = std::env::var_os("COIL_EMCC").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "emcc.bat" } else { "emcc" }));
+    let work = std::env::temp_dir().join(format!("coil-emcc-link-{}", std::process::id()));
+    std::fs::create_dir_all(&work).map_err(|e| format!("cannot create `{}`: {e}", work.display()))?;
+    let script = work.join("coil_embed.js");
+    let result = std::process::Command::new(&emcc)
+        .args(&flags)
+        .arg(dir.join(RUNNER_OBJECT))
+        .args(libraries)
+        .arg(dir.join(BUILTINS))
+        .args(args)
+        .arg("-o")
+        .arg(&script)
+        .output()
+        .map_err(|e| format!("cannot run emcc `{}` (install emsdk and put it on PATH, or set COIL_EMCC): {e}", emcc.display()));
+    let linked = result.and_then(|o| {
+        if !o.status.success() {
+            return Err(format!("emcc failed linking the runner with the program's C libraries:\n{}", String::from_utf8_lossy(&o.stderr).trim_end()));
+        }
+        let read = |p: &Path| std::fs::read(p).map_err(|e| format!("cannot read `{}`: {e}", p.display()));
+        let module = read(&work.join("coil_embed.wasm"))?;
+        let script = String::from_utf8(read(&script)?).map_err(|_| "emcc wrote a script that is not UTF-8".to_string())?;
+        Ok((module, script))
+    });
+    let _ = std::fs::remove_dir_all(&work);
+    let (module, script) = linked?;
+    if !is_wasm_runner(&module) {
+        return Err(format!("the runner linked from `{}` is not a `coil-embed` (its object and module come from different builds?)", dir.join(RUNNER_OBJECT).display()));
+    }
+    Ok((module, script))
+}
+
 /// `runner` (linked with the program's C libraries) with a call stub for
 /// each C signature the program's `bodies` call with and each of
 /// `functions` (`(stem, symbol)`) in its table, and the table of both the
