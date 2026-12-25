@@ -1,0 +1,52 @@
+// A checked `ensures result > 0` bounds what a call returns, inlined or
+// not: the caller's `if p <= 0` can never be taken and folds. The result
+// must agree with the clause at its edges.
+use tests::assert;
+
+fn pos(int x) -> int
+    ensures result > 0
+{
+    if x > 0 {
+        return x;
+    }
+    return 1;
+}
+
+#[inline(never)]
+fn pos_call(int x) -> int
+    ensures result > 0
+{
+    if x > 0 {
+        return x;
+    }
+    return 1;
+}
+
+fn checked(int x) -> int {
+    let p = pos(x);
+    if p <= 0 {
+        return -1;
+    }
+    return p;
+}
+
+fn checked_call(int x) -> int {
+    let p = pos_call(x);
+    if p <= 0 {
+        return -1;
+    }
+    return p;
+}
+
+test("a caller's check of an ensured result agrees at the edges") {
+    let min = -9223372036854775807 - 1;
+    for x in [min, -1, 0, 1, 2, 9223372036854775807] {
+        let want = if x > 0 {
+            x
+        } else {
+            1
+        };
+        assert!(checked(x) == want);
+        assert!(checked_call(x) == want);
+    }
+}

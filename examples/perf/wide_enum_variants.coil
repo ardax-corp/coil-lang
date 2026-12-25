@@ -1,0 +1,43 @@
+// CPU: a user enum of a tuple variant, a number variant and a unit
+// variant, made by one direct call and matched by another. It crosses
+// both calls as its words (the variants' payloads overlaid, then a tag),
+// so no enum object is built per call.
+use io::sync::print;
+use string::format;
+
+enum Step {
+    Move(int, int),
+    Wait(int),
+    Stop,
+}
+
+#[inline(never)]
+fn next(int i) -> Step {
+    if i % 5 == 0 {
+        return Step::Wait(i & 7);
+    }
+    if i % 11 == 0 {
+        return Step::Stop;
+    }
+    return Step::Move(i & 255, i & 15);
+}
+
+#[inline(never)]
+fn cost(Step s) -> int {
+    return match s {
+        Step::Move(x, y) => x + y * 2,
+        Step::Wait(n) => n,
+        Step::Stop => 1,
+    };
+}
+
+fn main() {
+    let s = 0;
+    let i = 0;
+    while i < 10000000 {
+        s += cost(next(i));
+        s = s & 0xffffff;
+        i += 1;
+    }
+    let _ = print(format("%i\n", s));
+}

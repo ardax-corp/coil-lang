@@ -136,6 +136,7 @@ pub enum ErrorCode {
     /// decided from the build target's facts, or a `comptime if` where no
     /// item or statement may stand.
     TargetGate,
+    CoveredCheck,
 
     DuplicateEnum,
     DuplicateConstructor,
@@ -281,6 +282,7 @@ impl ErrorCode {
             Self::ImportCycle => "E0154",
             Self::JumpOutsideLoop => "E0155",
             Self::TargetGate => "E0156",
+            Self::CoveredCheck => "E0157",
             Self::DuplicateEnum => "E0200",
             Self::DuplicateConstructor => "E0201",
             Self::UnknownEnum => "E0202",
@@ -399,6 +401,7 @@ impl ErrorCode {
             Self::ImportCycle => "modules import each other",
             Self::JumpOutsideLoop => "`break` or `continue` outside a loop",
             Self::TargetGate => "`comptime if` cannot be decided for the target",
+            Self::CoveredCheck => "a contract already decides this check",
             Self::DuplicateEnum => "duplicate enum",
             Self::DuplicateConstructor => "duplicate constructor",
             Self::UnknownEnum => "unknown enum",
@@ -525,6 +528,7 @@ mod tests {
             | ImportCycle
             | JumpOutsideLoop
             | TargetGate
+            | CoveredCheck
             | DuplicateEnum
             | DuplicateConstructor
             | UnknownEnum
@@ -633,6 +637,7 @@ mod tests {
             ImportCycle,
             JumpOutsideLoop,
             TargetGate,
+            CoveredCheck,
             DuplicateEnum,
             DuplicateConstructor,
             UnknownEnum,

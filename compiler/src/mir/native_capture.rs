@@ -39,6 +39,17 @@ thread_local! {
     /// Whether [`take_native_capture`] gives bodies `$words` call twins
     /// ([`set_wide_twins`]).
     static WIDE_TWINS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Whether a local generator may yield a tuple as its words
+    /// ([`set_yield_words`]).
+    static YIELD_WORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether a local generator that yields tuples yields their items as
+/// words (`YieldWord` / `ResumeWord`, [`super::generator_protocol`]), on
+/// by default with [`set_wide_twins`]. A wasm package turns it off: its
+/// compiled code has no yield area.
+pub fn set_yield_words(on: bool) {
+    YIELD_WORDS.with(|c| c.set(on));
 }
 
 /// Whether the captured bodies get `$words` call twins
@@ -135,10 +146,11 @@ pub fn peek_native_capture() -> Vec<NativeBody> {
 /// counts only some objects no reuse.
 fn finished(mut bodies: Vec<NativeBody>, raw: bool, memory: common::MemoryStrategy) -> Vec<NativeBody> {
     if !raw {
-        if WIDE_TWINS.with(std::cell::Cell::get) {
+        let words = WIDE_TWINS.with(std::cell::Cell::get);
+        if words {
             super::wide_ret::wide_call_twins(&mut bodies);
         }
-        super::generator_protocol::specialize(&mut bodies);
+        super::generator_protocol::specialize(&mut bodies, words && YIELD_WORDS.with(std::cell::Cell::get));
     }
     // Frames own their words (reference counts plan step 4); a tail call
     // enters its callee's twin that owns its parameters.
@@ -146,6 +158,7 @@ fn finished(mut bodies: Vec<NativeBody>, raw: bool, memory: common::MemoryStrate
     if policy.counts {
         let owning = super::rc_insert::owning_tail_twins(&mut bodies);
         super::rc_insert::insert_rc_all(bodies.iter_mut().map(|b| (b.entry, &mut b.mir)), &owning);
+        super::rc_insert::drop_unused_twins(&mut bodies, &owning);
     }
     // Read by the count insertion only, and not in the archive: a cleanup
     // pad's too.
@@ -231,8 +244,32 @@ pub fn capture_native_bodies<'a>(bodies: impl Iterator<Item = (&'a str, Option<L
             if !raw && opts.mir_loop {
                 hoist_across_calls(&mut capture.bodies[first..]);
             }
+            if !raw && opts.mir_fold {
+                fold_call_results(&mut capture.bodies, first);
+            }
         }
     });
+}
+
+/// What a direct call returns, where every return of its callee is
+/// bounded (a checked `ensures result >= 0`, a constant on each path):
+/// the caller's compares of that result fold ([`super::cond_fold_with`]).
+/// Callees come from every body captured so far; only the new ones
+/// (`first..`) change. A body a debugger or a generator keeps as lowered
+/// stays as it is.
+fn fold_call_results(bodies: &mut [NativeBody], first: usize) {
+    let returns: HashMap<Label, (i64, i64)> = bodies
+        .iter()
+        .filter_map(|b| Some((b.entry?, super::return_range(&b.mir)?)))
+        .collect();
+    if returns.is_empty() {
+        return;
+    }
+    for body in &mut bodies[first..] {
+        if optimizable(&body.mir) && super::cond_fold_with(&mut body.mir, &returns) > 0 {
+            super::specialize::check_after(&body.mir, "cond_fold (call results)");
+        }
+    }
 }
 
 /// A field may stay unchanged even when its value is used by impure

@@ -1065,6 +1065,16 @@ impl MirFunc {
                     return Err(format!("{dest} Yield dest type"));
                 }
             }
+            MirInst::YieldWord { dest, idx, value } => {
+                if self.vty(*dest) != MirTy::Bool || !(1..=super::inst::MAX_YIELD_MORE).contains(&usize::from(*idx)) || !self.vty(*value).is_word_lane() {
+                    return Err(format!("{dest} YieldWord"));
+                }
+            }
+            MirInst::ResumeWord { dest, idx } => {
+                if !(1..=super::inst::MAX_YIELD_MORE).contains(&usize::from(*idx)) || !self.vty(*dest).is_word_lane() {
+                    return Err(format!("{dest} ResumeWord"));
+                }
+            }
             MirInst::DoneCoro { dest, handle } => {
                 if self.vty(*handle) != MirTy::HeapRef {
                     return Err(format!("{dest} DoneCoro handle is not heapref"));

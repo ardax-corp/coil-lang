@@ -1522,6 +1522,15 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 let w = rt::coil_native_coro_done(ctx, get!(*handle));
                 set_word(f, regs, *dest, w);
             }
+            // The context's yield area, as native code uses it.
+            MirInst::YieldWord { dest, idx, value } => {
+                (*ctx).yield_more[usize::from(*idx) - 1] = get!(*value);
+                set_word(f, regs, *dest, 0);
+            }
+            MirInst::ResumeWord { dest, idx } => {
+                let w = std::mem::take(&mut (*ctx).yield_more[usize::from(*idx) - 1]);
+                set_word(f, regs, *dest, w);
+            }
             MirInst::Yield { dest, value, from: true, receive, .. } => {
                 // `yield from h`: resume `h` (sending what this generator's
                 // resumer sent) and yield what it yields until it is done.

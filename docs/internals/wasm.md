@@ -439,7 +439,13 @@ the interpreter;
   and every caller of it would run on the interpreter (99% of the bodies
   refused over `tests/` before). MarkSweep packages keep them for the
   managed pair returns below; `COIL_WASM_WIDE_TWINS=1` keeps them in any
-  package, for the scripts that test mixed packages.
+  package, for the scripts that test mixed packages. The `$own` twins
+  (`rc_insert::owning_tail_twins`: a body that owns its parameters, for a
+  call whose argument dies there) get an entry id of their own
+  (`package_wasm::twin_entries`, the twin's label + 1) when every call
+  enters them with the base's arity and result words, one or two; a twin
+  no call enters once counts are inserted is dropped
+  (`rc_insert::drop_unused_twins`).
 - **Managed pair returns.** In standalone MarkSweep packages a zero-argument
   function returning a boxed pair may have a direct-call `$words` twin.
   It receives a distinct package dispatch ID only when the original entry

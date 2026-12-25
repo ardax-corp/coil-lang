@@ -54,9 +54,11 @@ pub(crate) fn twin_entries(bodies: &[compiler::native_mir::NativeBody], pcs: &mu
                 {
                     *checked += 1;
                 }
-                let arity = calls.entry(*target).or_insert(Some(args.len()));
-                if *arity != Some(args.len()) || dest_hi.is_some() || !dest_more.is_empty() {
-                    *arity = None;
+                // Each call's arity and whether it takes a second word.
+                let shape = Some((args.len(), dest_hi.is_some()));
+                let seen = calls.entry(*target).or_insert(shape);
+                if *seen != shape || !dest_more.is_empty() {
+                    *seen = None;
                 }
             }
         }
@@ -86,10 +88,11 @@ pub(crate) fn twin_entries(bodies: &[compiler::native_mir::NativeBody], pcs: &mu
             }
             continue;
         }
-        // Direct calls of the same single-result ABI. Layout-changing
+        // Direct calls of the same ABI, one result word or two (the
+        // stack fallback reads the second as the base's). Layout-changing
         // wrappers, generator frames and standalone pads stay ineligible.
-        if calls.get(&label) != Some(&Some(f.params.len())) || f.name != g.name || f.ret_ty != g.ret_ty || f.ret_layout != g.ret_layout
-            || f.ret_hi_ty.is_some() || g.ret_hi_ty.is_some() || !f.ret_more_tys.is_empty() || !g.ret_more_tys.is_empty()
+        if calls.get(&label) != Some(&Some((f.params.len(), f.ret_hi_ty.is_some()))) || f.name != g.name || f.ret_ty != g.ret_ty || f.ret_layout != g.ret_layout
+            || f.ret_hi_ty != g.ret_hi_ty || !f.ret_more_tys.is_empty() || !g.ret_more_tys.is_empty()
             || f.home_base.is_some() || f.pair_twin.is_some() || is_generator(f)
             || !f.params.iter().map(|&v| ty_of(f, v)).eq(g.params.iter().map(|&v| ty_of(g, v)))
         {
