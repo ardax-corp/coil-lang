@@ -200,10 +200,11 @@ test("a tuple payload beside another payload") {
     assert!(tagged(Tagged::Named(("abc", 2), 10)) == 15);
     assert!(tagged(Tagged::Wide((1, 2, 3), 4.5)) == 7);
     assert!(tagged(Tagged::None) == 0);
-    // Kept alive across collections.
+    // Kept alive across collections. The case checks a layout, not a
+    // volume: the rc-check cell checks the heap at each push (#3652).
     let all: Vec<Tagged> = Vec::new();
     let i = 0;
-    while i < 20000 {
+    while i < 3000 {
         all.push(Tagged::Named((format("n%v", i), i), 1));
         i = i + 1;
     }
@@ -211,5 +212,5 @@ test("a tuple payload beside another payload") {
     for t in all {
         sum = sum + tagged(t);
     }
-    assert!(sum == 199990000 + 20000 + 108890);
+    assert!(sum == 4498500 + 3000 + 13890);
 }

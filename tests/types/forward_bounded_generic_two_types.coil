@@ -1,0 +1,41 @@
+// @output 1 ab 2 cd
+// A bounded generic function declared after its callers, with no
+// declared result, gets a result of its own at each call: calling it at
+// two types is no type mismatch (#3638).
+
+use io::sync::print;
+use string::format;
+
+trait Weigh<S> {
+    fn weight(S x) -> int {}
+}
+
+impl Weigh for int {
+    pub fn weight(int x) -> int {
+        return x;
+    }
+}
+
+impl Weigh for string {
+    pub fn weight(string x) -> int {
+        return x.len();
+    }
+}
+
+fn main() {
+    let x: int = f(1);
+    let y: string = f("ab");
+    let z: int = g("x", 2);
+    let w: string = g(5, "cd");
+    let _ = print(format("%i %s %i %s", x, y, z, w));
+}
+
+fn f<T: Weigh>(T a) {
+    let w = a.weight();
+    return a;
+}
+
+fn g<T: Weigh, U>(T a, U b) {
+    let w = a.weight();
+    return b;
+}

@@ -4554,14 +4554,16 @@ impl Compiler {
     /// `key_index::word_mode` of a value of type `ty` (`common::WORD_MODE_*`):
     /// one plain word (`Layout::Word`) in a `Vec` of it and in a host call's
     /// argument, a number or a word that may name an object; anything else
-    /// (a pair, a niche word, a wide element, packed bytes, a type
+    /// (a pair, a niche word, a wide element, packed bytes or bools, a type
     /// parameter) is `WORD_MODE_OTHER`.
     fn map_word_mode(&self, ty: &Ty) -> i64 {
         use crate::layout::Layout;
-        use crate::typechecking::ty::{BYTE, ftv_ty, strip_readonly};
+        use crate::typechecking::ty::{BOOL, BYTE, ftv_ty, strip_readonly};
         let c = &self.checker;
+        // A `Vec` of `byte` or `bool` packs one byte per element
+        // (`array_elem_stamp`), not a word (#3656).
         if !ftv_ty(ty).is_empty()
-            || matches!(strip_readonly(ty), Ty::Con(n) if n == BYTE)
+            || matches!(strip_readonly(ty), Ty::Con(n) if n == BYTE || n == BOOL)
             || !matches!(crate::layout::of_resolved(c, ty), Layout::Word)
             || crate::layout::wide_field_shape(c, ty).is_some()
         {

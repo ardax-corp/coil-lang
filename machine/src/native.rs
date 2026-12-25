@@ -2604,7 +2604,7 @@ unsafe fn note_alloc(ctx: *mut NativeCtx, heap: &crate::memory::Heap) {
 /// once the frame's counts after the op are settled.
 unsafe fn note_drops(ctx: *mut NativeCtx) {
     if let Some(heap) = unsafe { heap(ctx) }
-        && (heap.drops_due() || unsafe { (*ctx).has_finalizers } != 0 && !heap.counting.pending.borrow().is_empty())
+        && (heap.drops_due() || heap.any_finalizer_type() && !heap.counting.pending.borrow().is_empty())
     {
         unsafe { (*ctx).gc_due = 1 };
     }
