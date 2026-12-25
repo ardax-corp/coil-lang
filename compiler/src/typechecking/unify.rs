@@ -28,6 +28,18 @@ impl std::fmt::Display for UnifyError {
 
 impl std::error::Error for UnifyError {}
 
+impl UnifyError {
+    /// A mismatch with `left` the first type given to [`unify_with`]: an
+    /// arm that matches either order reports its own pair `as_matched`
+    /// when that pair's left was the first type, else swapped (#3609).
+    fn oriented(self, as_matched: bool) -> Self {
+        match self {
+            UnifyError::Mismatch { left, right } if !as_matched => UnifyError::Mismatch { left: right, right: left },
+            other => other,
+        }
+    }
+}
+
 /// Structural equality of `forall` constraints after renaming `c2`'s bound
 /// vars. Display is not injective (`Existential("Show")` and `Con("Show")`
 /// both print as `Show`), so pretty-printed args must not decide unify.
@@ -77,6 +89,9 @@ pub fn unify_with(subst: &Subst, t1: &Ty, t2: &Ty) -> Result<Subst, UnifyError> 
     // always see the most recent bindings when decomposing.
     let t1 = apply_ty(subst, t1);
     let t2 = apply_ty(subst, t2);
+    // Which side an arm matching either order found first.
+    let first_is_ctor = matches!(t1, Ty::Constructor { .. });
+    let first_is_app = matches!(t1, Ty::App(..));
 
     match (t1, t2) {
         // Identical type variables: trivially equal (no occurs check).
@@ -127,13 +142,14 @@ pub fn unify_with(subst: &Subst, t1: &Ty, t2: &Ty) -> Result<Subst, UnifyError> 
                 return Err(UnifyError::Mismatch {
                     left: ctor,
                     right: Ty::Con(c_name),
-                });
+                }
+                .oriented(first_is_ctor));
             }
             let owner = match &ctor {
                 Ty::Constructor { owner, .. } => owner.as_ref().clone(),
                 _ => unreachable!(),
             };
-            unify_with(subst, &ctor, &owner)
+            unify_with(subst, &ctor, &owner).map_err(|e| e.oriented(first_is_ctor))
         }
 
         (Ty::Fun(a1, b1), Ty::Fun(a2, b2)) => {
@@ -214,7 +230,8 @@ pub fn unify_with(subst: &Subst, t1: &Ty, t2: &Ty) -> Result<Subst, UnifyError> 
         | (sum @ Ty::Sum { .. }, app @ Ty::App(_, _)) => Err(UnifyError::Mismatch {
             left: app,
             right: sum,
-        }),
+        }
+        .oriented(first_is_app)),
 
         // Constructor values unify with an App parent by unifying the
         // App against the constructor's owner (an App for a generic enum).
@@ -229,7 +246,8 @@ pub fn unify_with(subst: &Subst, t1: &Ty, t2: &Ty) -> Result<Subst, UnifyError> 
                 Err(_) => Err(UnifyError::Mismatch {
                     left: app,
                     right: ctor,
-                }),
+                }
+                .oriented(first_is_app)),
             }
         }
 
@@ -323,19 +341,21 @@ pub fn unify_with(subst: &Subst, t1: &Ty, t2: &Ty) -> Result<Subst, UnifyError> 
                     return Err(UnifyError::Mismatch {
                         left: ctor,
                         right: sum,
-                    });
+                    }
+                    .oriented(first_is_ctor));
                 }
             };
             if variant.1.field_count() != c_arity {
                 return Err(UnifyError::Mismatch {
                     left: ctor,
                     right: sum,
-                });
+                }
+                .oriented(first_is_ctor));
             }
             // The constructor's owner and the sum should be the
             // same type (modulo substitution). Unify to verify.
             let _ = s_name;
-            unify_with(subst, c_owner, &sum)
+            unify_with(subst, c_owner, &sum).map_err(|e| e.oriented(first_is_ctor))
         }
 
         // Two constructors: join at the owning enum. Same tag keeps the

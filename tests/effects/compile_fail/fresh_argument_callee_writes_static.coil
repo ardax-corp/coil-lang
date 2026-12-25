@@ -1,0 +1,15 @@
+// @expected E0134
+// A fresh argument discharges only the callee's writes to it: a callee
+// that also writes a static is still refused in a `const` (#3640).
+static let SEEN: int = 0;
+
+fn pop_or(Vec<int> a1) -> int {
+    SEEN = SEEN + 1;
+    return a1.pop() ?? 2;
+}
+
+const CK: int = pop_or(Vec::new());
+
+fn main() {
+    let x = CK;
+}

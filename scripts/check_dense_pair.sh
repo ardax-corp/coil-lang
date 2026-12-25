@@ -2,6 +2,8 @@
 # Run from the repository root. Require one Coil schedule per released
 # row, failing even if the generic walk produced the same checksum.
 set -euo pipefail
+# Keep `$words` call twins in wasm packages, as this check expects.
+export COIL_WASM_WIDE_TWINS=1
 root=${1:-.deps/coil-stdlib/src}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

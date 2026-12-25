@@ -1,0 +1,11 @@
+// @expected E0413 — pushing onto a `Vec` the function was passed is
+// `mutate`, also when it returns the `Vec` inside a variant (#3611).
+pure fn add(Vec<int> xs) -> Result<Vec<int>, string> {
+    xs.push(1);
+    return Result::Ok(xs);
+}
+
+fn main() {
+    let v: Vec<int> = Vec::new();
+    let _ = add(v);
+}

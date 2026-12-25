@@ -530,7 +530,9 @@ fn install_cached_code(key: Option<&str>) -> bool {
 }
 
 /// Hand `bodies` to the engine that runs them, keeping the code under `key`.
-/// The interpreter runs what native code refuses.
+/// Native code runs them unless `--mir` asks for the interpreter; a body it
+/// refuses stops the run. A wasm build runs `coil-wasm`'s code where the
+/// host loads it and interprets the rest.
 fn install_bodies(bodies: Vec<compiler::native_mir::NativeBody>, pcs: &std::collections::HashMap<String, u32>, key: Option<&str>, _custom_strategy: bool) {
     #[cfg(not(target_family = "wasm"))]
     if !interprets() && install_native_bodies(&bodies, pcs, key) {
@@ -588,26 +590,20 @@ fn body_ids(debug: &common::ProgramDebug) -> std::collections::HashMap<String, u
     debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect()
 }
 
-/// Native code that cannot run the whole program, for each `why`: a
-/// release build warns and the run goes to the interpreter; a debug build
-/// stops, so a backend gap fails a test instead of passing slowly.
+/// Native code that cannot run the whole program, for each `why`: the run
+/// stops, in every build, as `coil package` does, so a backend gap is an
+/// error instead of a slow run on the interpreter. `--mir` runs there.
 #[cfg(not(target_family = "wasm"))]
-fn native_fallback(why: &[String]) {
-    if cfg!(debug_assertions) {
-        for why in why {
-            eprintln!("error: {why}");
-        }
-        eprintln!("a debug build does not fall back to the interpreter; pass `--mir` to run on it");
-        exit(1);
-    }
+fn native_fallback(why: &[String]) -> ! {
     for why in why {
-        eprintln!("warning: {why}; running on the interpreter");
+        eprintln!("error: {why}");
     }
+    eprintln!("coil does not fall back to the interpreter; pass `--mir` to run on it");
+    exit(1);
 }
 
-/// JIT `bodies` and install them for the coming run: `false`, with nothing
-/// installed, when native code cannot run the whole program
-/// ([`native_fallback`]).
+/// JIT `bodies` and install them for the coming run. Native code that
+/// cannot run the whole program stops the run ([`native_fallback`]).
 #[cfg(not(target_family = "wasm"))]
 fn install_native_bodies(
     bodies: &[compiler::native_mir::NativeBody],
@@ -619,7 +615,6 @@ fn install_native_bodies(
         Ok(program) => program,
         Err(e) => {
             native_fallback(&[format!("native compile failed ({e})")]);
-            return false;
         }
     };
     if std::env::var_os("COIL_NATIVE_STATS").is_some() {
@@ -632,7 +627,6 @@ fn install_native_bodies(
     }
     if !program.refused.is_empty() {
         native_fallback(&program.refused.iter().map(|(name, why)| format!("`{name}` has no native code: {why}")).collect::<Vec<_>>());
-        return false;
     }
     if let (Some(key), Some(dir), Some(image)) = (key, code_cache::dir(), program.image.take()) {
         // A run that cannot keep its code still runs.

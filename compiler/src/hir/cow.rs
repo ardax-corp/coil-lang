@@ -1451,20 +1451,31 @@ impl Plan {
                 // the callee does not write: each takes a copy at the call
                 // (a share of the pinned path), as its parameter is a value
                 // of its own. One the callee writes too stays as it is.
+                // A place inside another argument that the argument keeps
+                // (`h(x, new Box(x))`, `k(y, [y])`, `h(x, keep(x))`) is a
+                // second name made during the call's argument evaluation,
+                // after `x` was made unique for the write (#3617): shared
+                // under the pin, it is a copy too.
+                let holds = |w: HirId, root: LocalId, steps: &[Option<String>]| {
+                    cow_ty(checker, body.expr(w).ty.as_ref()) && place_path(body, f, w).is_some_and(|(r, s)| r == root && prefix_of(&s, steps))
+                };
                 let holders: Vec<HirId> = match place_path(body, f, v) {
-                    Some((root, steps)) => args
-                        .iter()
-                        .enumerate()
-                        .filter(|&(k, &b)| {
-                            let w = named_value(body, b);
-                            k != j
-                                && k < 64
-                                && u.written & (1 << k) == 0
-                                && cow_ty(checker, body.expr(w).ty.as_ref())
-                                && place_path(body, f, w).is_some_and(|(r, s)| r == root && prefix_of(&s, &steps))
-                        })
-                        .map(|(_, &b)| named_value(body, b))
-                        .collect(),
+                    Some((root, steps)) => {
+                        let others: Vec<HirId> = args
+                            .iter()
+                            .enumerate()
+                            .filter(|&(k, _)| k != j && k < 64 && u.written & (1 << k) == 0)
+                            .map(|(_, &b)| named_value(body, b))
+                            .collect();
+                        let mut out: Vec<HirId> = others.iter().copied().filter(|&w| holds(w, root, &steps)).collect();
+                        let kept = self.share.iter().map(|&(x, _)| x).chain(self.stored.iter().copied());
+                        for e in kept {
+                            if !out.contains(&e) && others.iter().any(|&w| w != e && f.contains(w, e)) && holds(e, root, &steps) {
+                                out.push(e);
+                            }
+                        }
+                        out
+                    }
                     None => Vec::new(),
                 };
                 let reached = !holders.is_empty() || (matches!(body.expr(chain[0]).kind, HirKind::Global { .. }) && f.static_calls.contains(&c));
@@ -2660,6 +2671,9 @@ impl Plan {
         // value is the object as it was.
         let shared: HashSet<HirId> = self.share.iter().map(|&(v, _)| v).collect();
         let mut hoisted: HashSet<HirId> = HashSet::new();
+        // The hoisted values' `let`s, and the nodes inside those values.
+        let mut values: Vec<((HirId, HirId), HirId)> = Vec::new();
+        let mut in_value: HashSet<HirId> = HashSet::new();
         for &(w, at) in &self.unique {
             if hoisted.contains(&w.at) {
                 continue;
@@ -2670,21 +2684,35 @@ impl Plan {
                 continue;
             }
             hoisted.insert(w.at);
+            out.visit_ids(value, &mut |n| {
+                in_value.insert(n);
+            });
             let span = span_of(out, value);
             let (t, stmt) = bind_temp(out, "$cv", value, span);
-            before.add(at, stmt);
+            values.push((at, stmt));
             let read = out.push_new(HirKind::Local(t), out.local(t).ty.clone(), span);
             if let HirKind::Assign { value, .. } = &mut out.exprs[w.at.0 as usize].kind {
                 *value = read;
             }
         }
-        for &(w, at) in &self.unique {
-            let held = self.held.get(&(w.at, w.path)).copied().unwrap_or(0);
-            let walked = self.walked.contains(&(w.at, w.path));
-            for s in self.unique_path(out, checker, w.path, w.at, held, walked) {
-                before.add(at, s);
+        // A write inside a hoisted value runs with that value, so its path
+        // goes ahead of the value's `let`: a temp it binds for a call's
+        // result (`v[0] = id(new P(v)).level()`) is read in the value
+        // (#3642). The other writes' paths come after it.
+        let paths = |inner: bool, before: &mut Before, out: &mut HirBody| {
+            for &(w, at) in self.unique.iter().filter(|(w, _)| in_value.contains(&w.at) == inner) {
+                let held = self.held.get(&(w.at, w.path)).copied().unwrap_or(0);
+                let walked = self.walked.contains(&(w.at, w.path));
+                for s in self.unique_path(out, checker, w.path, w.at, held, walked) {
+                    before.add(at, s);
+                }
             }
+        };
+        paths(true, &mut before, out);
+        for (at, stmt) in values {
+            before.add(at, stmt);
         }
+        paths(false, &mut before, out);
         // A call's pinned path, after the uniques that make it the objects
         // the call writes: `let $pw = place; let $ps = pin($pw)` for each,
         // root first, and the unpins after the statement, last first.
@@ -2779,8 +2807,14 @@ impl Plan {
         before.apply(out);
         for &(v, eager) in &self.share {
             // Code emission finds an existential pack by the value's node
-            // or span, which a wrapper would share.
+            // or span, which a wrapper would share: the pack shares the
+            // value itself before it packs it (#3628).
             if pack_site(checker, out, v) {
+                let flags = &mut out.exprs[v.0 as usize].flags;
+                flags.insert(HirFlags::PACK_SHARE);
+                if eager {
+                    flags.insert(HirFlags::PACK_UNIQUE);
+                }
                 continue;
             }
             let inner = relocate(out, v);
@@ -2934,9 +2968,13 @@ impl Plan {
             _ => !(chain.len() == 1 && (fresh_ctor(out, chain[0]) || pack_site(checker, out, chain[0]) || !cow_ty(checker, out.expr(chain[0]).ty.as_ref()))),
         };
         let impure_index = chain[1..].iter().any(|&st| matches!(out.expr(st).kind, HirKind::Index { index, .. } if !pure_index(out, index)));
-        if (root_temp || impure_index)
+        // A unique of an element (`vv[i] = unique(vv[i])` before
+        // `vv[i][0] = g()`) reads it, and an index out of bounds traps
+        // there: the value runs first, as it does for any index (#3629).
+        let reads_element = chain[1..].iter().any(|&st| matches!(out.expr(st).kind, HirKind::Index { .. }));
+        if (root_temp || impure_index || reads_element)
             && let HirKind::Assign { value, .. } = out.expr(stmt).kind
-            && !pure_index(out, value)
+            && !(pure_index(out, value) && crate::hir::query::logic_eager(out, value))
             && chain.iter().all(|&st| twins_of(out, value, st).is_empty())
         {
             let t = out.temp("$cowv", out.expr(value).ty.clone());
@@ -2986,6 +3024,18 @@ impl Plan {
             }
             _ if chain.len() == 1 && (fresh_ctor(out, root) || pack_site(checker, out, root) || !cow_ty(checker, out.expr(root).ty.as_ref())) => {}
             _ => {
+                // The operands with an effect that run before the root run
+                // before it still, each into a temp ahead of the root's
+                // (#3631).
+                while let Some(op) = crate::hir::stage::effect_before(out, root) {
+                    let t = out.temp("$cowe", out.expr(op).ty.clone());
+                    let moved = relocate(out, op);
+                    stmts.push(out.push_new(HirKind::Let { local: t, init: Some(moved) }, Some(ty::unit()), span));
+                    let x = &mut out.exprs[op.0 as usize];
+                    x.kind = HirKind::Local(t);
+                    x.node = None;
+                    x.flags = HirFlags::default();
+                }
                 let ty = out.expr(root).ty.clone();
                 let t = out.temp("$cowt", ty.clone());
                 let mut moved = relocate(out, root);

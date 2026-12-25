@@ -23,10 +23,10 @@ coil run prog.ccoil                  # JITs the section, then runs
 `--cow-report` runs on the interpreter.
 
 `coil FILE`, `coil compile`, `coil run`, `coil test` and packages all run native
-code. When a body gets no native code (a refusal, or the JIT itself fails), a
-release `coil FILE` / `coil run` warns and runs the program on the interpreter; a
-debug build stops with the reason (exit 1) and points at `--mir`, so a backend gap
-fails a test instead of passing slowly. `coil test` and packages never fall back.
+code. When a body gets no native code (a refusal, or the JIT itself fails),
+`coil FILE` / `coil run` stops with the reason (exit 1) and points at `--mir`, in
+release and debug builds alike, so a backend gap is an error instead of a slow
+run. `coil test` and packages never fall back either.
 `COIL_NATIVE_REFUSE=a,b` makes the JIT refuse the named bodies, for testing that
 path. A wasm build has no Cranelift: it runs `coil-wasm`'s code where the host
 loads it and interprets the rest ([wasm.md](wasm.md)). Native code finds a panic's location

@@ -1978,7 +1978,25 @@ impl Compiler {
             && !self.is_hot_fn(fqn)
             && !self.fn_sig_split(fqn)
             && !self.fn_flat_split(fqn, lookup);
-        if past_budget || self.inst_clone_recursive(fqn) {
+        if past_budget {
+            // Going past the budget stops the compile: a clone never turns
+            // into the shared body silently.
+            // `--clone-budget 0` is the mode that tests the shared bodies:
+            // every call takes one, as the warning at the plan says.
+            if !self.inst_budget_reported && self.checker.host_grants().clone_budget() > 0 {
+                self.inst_budget_reported = true;
+                self.messages.push(Message::error(
+                    ErrorCode::MonomorphizeCap,
+                    format!(
+                        "monomorphization budget ({} clones) reached at `{fqn}`; raise `--clone-budget`",
+                        self.checker.host_grants().clone_budget()
+                    ),
+                    0..0,
+                ));
+            }
+            return None;
+        }
+        if self.inst_clone_recursive(fqn) {
             return None;
         }
         let chain = self.inst_clone_chain(fqn);
@@ -3047,86 +3065,109 @@ impl Compiler {
         // The raw method's own entry takes a two-word parameter as its
         // two words.
         let pairs = if raw { self.callee_param_pairs(fqn) } else { Vec::new() };
-        let mut b = Synth::new(&self.checker, &adapter, body_ret.clone());
-        let mut args = Vec::with_capacity(nparams + 1);
-        for slot in 0..nparams {
-            let open = open.get(slot).cloned().unwrap_or_else(crate::typechecking::ty::int);
-            let planned = sig.as_ref().and_then(|s| s.params.get(slot).copied().flatten());
-            let own = own_side(crate::typechecking::subst::apply_ty(&inst, &open), planned.and_then(|_| own_params.get(slot).cloned()));
-            let target = planned.filter(|&l| l != ValueLayout::Boxed);
-            let tag = unbox.get(slot).cloned().flatten().and_then(|ty| Some((Self::ty_to_value_tag(&ty)?, ty)));
-            // A dictionary passes an `Option` / `Result` boxed, and a bare
-            // type parameter as its word: each as the method takes it.
-            let arg = if target.is_some() {
-                let local = b.local(&format!("arg{slot}"), open.clone(), LocalKind::Param);
-                let word = b.read(local);
-                b.builtin(Builtin::Relayout, vec![word], own)
-            } else if let Some((tag, ty)) = tag {
-                // A `()` moves as the word it is.
-                let ty = if tag == ValueTag::Unit { crate::typechecking::ty::int() } else { ty };
-                let local = b.local(&format!("arg{slot}"), ty.clone(), LocalKind::Param);
-                let word = b.read(local);
-                b.builtin(Builtin::Retype, vec![word], ty)
-            } else {
-                // A two-word parameter of a raw method, its box read in the
-                // method's own type (the trait may spell it through an
-                // associated type), which the call splits.
-                let own = match own_params.get(slot) {
-                    Some(ty) if pairs.get(slot).is_some_and(Option::is_some) => ty.clone(),
-                    _ => own,
+        // A two-word result also gets a twin that returns the pair as its
+        // two words, which a two-word call through the dictionary enters
+        // (`CallIndirect` `pair`) instead of reading the box back.
+        let twin_kind = pair_ret.as_ref().and_then(|ty| crate::layout::two_word_kind(&self.checker, ty)).filter(|kind| self.hir_pair_kind(kind) && !matches!(kind, PairKind::Range { .. }));
+        let twin_name = format!("{adapter}$pair");
+        for twin in [false, true] {
+            if twin && twin_kind.is_none() {
+                break;
+            }
+            let (name, body_ret) = if twin { (twin_name.clone(), pair_ret.clone().expect("a pair result")) } else { (adapter.clone(), body_ret.clone()) };
+            let mut b = Synth::new(&self.checker, &name, body_ret.clone());
+            let mut args = Vec::with_capacity(nparams + 1);
+            for slot in 0..nparams {
+                let open = open.get(slot).cloned().unwrap_or_else(crate::typechecking::ty::int);
+                let planned = sig.as_ref().and_then(|s| s.params.get(slot).copied().flatten());
+                let own = own_side(crate::typechecking::subst::apply_ty(&inst, &open), planned.and_then(|_| own_params.get(slot).cloned()));
+                let target = planned.filter(|&l| l != ValueLayout::Boxed);
+                let tag = unbox.get(slot).cloned().flatten().and_then(|ty| Some((Self::ty_to_value_tag(&ty)?, ty)));
+                // A dictionary passes an `Option` / `Result` boxed, and a bare
+                // type parameter as its word: each as the method takes it.
+                let arg = if target.is_some() {
+                    let local = b.local(&format!("arg{slot}"), open.clone(), LocalKind::Param);
+                    let word = b.read(local);
+                    b.builtin(Builtin::Relayout, vec![word], own)
+                } else if let Some((tag, ty)) = tag {
+                    // A `()` moves as the word it is.
+                    let ty = if tag == ValueTag::Unit { crate::typechecking::ty::int() } else { ty };
+                    let local = b.local(&format!("arg{slot}"), ty.clone(), LocalKind::Param);
+                    let word = b.read(local);
+                    b.builtin(Builtin::Retype, vec![word], ty)
+                } else {
+                    // A two-word parameter of a raw method, its box read in the
+                    // method's own type (the trait may spell it through an
+                    // associated type), which the call splits.
+                    let own = match own_params.get(slot) {
+                        Some(ty) if pairs.get(slot).is_some_and(Option::is_some) => ty.clone(),
+                        _ => own,
+                    };
+                    let local = b.local(&format!("arg{slot}"), own, LocalKind::Param);
+                    b.read(local)
                 };
-                let local = b.local(&format!("arg{slot}"), own, LocalKind::Param);
-                b.read(local)
-            };
-            args.push(arg);
-        }
-        // A raw method has no context and is no default body: it never
-        // reads its dictionary, and a redirected direct call passes none.
-        // Any other takes the trailing one, a heap word it only moves, and
-        // after it the dictionaries of the method's own bounds (#1471; such
-        // a method is never raw).
-        // A method with type parameters of its own takes their `kinds`
-        // word after all of them (#2506), which the adapter passes on: to a
-        // shared entry after the dictionaries, to a clone, which takes no
-        // dictionary, after the arguments.
-        let own_kinds = self.own_kinds_vars(class, method).is_some();
-        let shared = self.trait_entry_shared(fqn);
-        if !raw || own_kinds {
-            let own = self.trait_method_own_bounds(class, method).len();
-            for i in 0..=own {
-                let name = if i == 0 { "dict".to_string() } else { format!("dict{i}") };
-                let local = b.local(&name, crate::typechecking::ty::array(crate::typechecking::ty::int()), LocalKind::Param);
-                let word = b.read(local);
-                if !raw && (shared || !own_kinds) {
-                    args.push(word);
+                args.push(arg);
+            }
+            // A raw method has no context and is no default body: it never
+            // reads its dictionary, and a redirected direct call passes none.
+            // Any other takes the trailing one, a heap word it only moves, and
+            // after it the dictionaries of the method's own bounds (#1471; such
+            // a method is never raw).
+            // A method with type parameters of its own takes their `kinds`
+            // word after all of them (#2506), which the adapter passes on: to a
+            // shared entry after the dictionaries, to a clone, which takes no
+            // dictionary, after the arguments.
+            let own_kinds = self.own_kinds_vars(class, method).is_some();
+            let shared = self.trait_entry_shared(fqn);
+            if !raw || own_kinds {
+                let own = self.trait_method_own_bounds(class, method).len();
+                for i in 0..=own {
+                    let name = if i == 0 { "dict".to_string() } else { format!("dict{i}") };
+                    let local = b.local(&name, crate::typechecking::ty::array(crate::typechecking::ty::int()), LocalKind::Param);
+                    let word = b.read(local);
+                    if !raw && (shared || !own_kinds) {
+                        args.push(word);
+                    }
+                }
+            }
+            if own_kinds {
+                let local = b.local("kinds", crate::typechecking::ty::int(), LocalKind::Param);
+                args.push(b.read(local));
+            }
+            let params = args.iter().map(|&a| self.value_layout(b.body.expr(a).ty.as_ref().expect("typed"))).collect();
+            let calls = HashMap::from([(fqn.to_string(), (params, self.value_layout(&ret)))]);
+            let mut value = b.call(fqn, args, pair_ret.clone().unwrap_or_else(|| ret.clone()));
+            if twin {
+                // The method's own two words, as they come.
+            } else if pair_ret.is_some() && matches!(body_ret, Ty::Var(_)) {
+                // A bare type parameter's result: the pair's box, as its word.
+                value = b.builtin(Builtin::Retype, vec![value], body_ret.clone());
+            } else if ret_from.is_some() {
+                value = b.builtin(Builtin::Relayout, vec![value], body_ret);
+            } else if ret_box.is_some() || unit_ret {
+                // A `()` result: the method's call for its effect, then the
+                // empty tuple object, the word of a `()` that is passed.
+                value = b.builtin(Builtin::Retype, vec![value], crate::typechecking::ty::int());
+            }
+            let ret = b.ret(value);
+            let root = b.block(vec![ret], None, crate::typechecking::ty::never());
+            let hir = Self::synth_generic(b.finish(root));
+            let pair = self.two_word_return_kind(fqn);
+            self.hir_synth_callees.insert(fqn.to_string(), SynthCallee { raw, pair, ..SynthCallee::default() });
+            // No `CALL` names it: dictionaries hold it.
+            let prev = twin.then(|| std::mem::replace(&mut self.compiling_two_word_enum, twin_kind.clone()));
+            if twin {
+                self.pin_two_word_return_kind(&name, twin_kind.clone());
+            }
+            self.emit_synth_fn(&name, &hir, calls);
+            self.hir_synth_callees.clear();
+            if let Some(prev) = prev {
+                self.compiling_two_word_enum = prev;
+                if let (Some(&entry), Some(&pair)) = (self.fn_entry_labels.get(&adapter), self.fn_entry_labels.get(&name)) {
+                    self.bodies.set_pair_twin(entry, pair);
                 }
             }
         }
-        if own_kinds {
-            let local = b.local("kinds", crate::typechecking::ty::int(), LocalKind::Param);
-            args.push(b.read(local));
-        }
-        let params = args.iter().map(|&a| self.value_layout(b.body.expr(a).ty.as_ref().expect("typed"))).collect();
-        let calls = HashMap::from([(fqn.to_string(), (params, self.value_layout(&ret)))]);
-        let mut value = b.call(fqn, args, pair_ret.clone().unwrap_or(ret));
-        if pair_ret.is_some() && matches!(body_ret, Ty::Var(_)) {
-            // A bare type parameter's result: the pair's box, as its word.
-            value = b.builtin(Builtin::Retype, vec![value], body_ret.clone());
-        } else if ret_from.is_some() {
-            value = b.builtin(Builtin::Relayout, vec![value], body_ret);
-        } else if ret_box.is_some() || unit_ret {
-            // A `()` result: the method's call for its effect, then the
-            // empty tuple object, the word of a `()` that is passed.
-            value = b.builtin(Builtin::Retype, vec![value], crate::typechecking::ty::int());
-        }
-        let ret = b.ret(value);
-        let root = b.block(vec![ret], None, crate::typechecking::ty::never());
-        let hir = Self::synth_generic(b.finish(root));
-        let pair = self.two_word_return_kind(fqn);
-        self.hir_synth_callees.insert(fqn.to_string(), SynthCallee { raw, pair, ..SynthCallee::default() });
-        // No `CALL` names it: dictionaries hold it.
-        self.emit_synth_fn(&adapter, &hir, calls);
-        self.hir_synth_callees.clear();
     }
 
     /// The parameter and result types of generic instance method
@@ -8379,11 +8420,24 @@ impl Compiler {
                 crate::monomorphize::MonoCapReason::Recursive => {
                     format!("`{}` instantiates itself at a growing type", hit.fn_name)
                 }
-                crate::monomorphize::MonoCapReason::Budget => format!(
-                    "monomorphization budget ({} clones) reached at `{}`",
-                    self.checker.host_grants().clone_budget(),
-                    hit.fn_name
-                ),
+                crate::monomorphize::MonoCapReason::Budget if self.checker.host_grants().clone_budget() == 0 => {
+                    format!("monomorphization budget (0 clones) reached at `{}`", hit.fn_name)
+                }
+                crate::monomorphize::MonoCapReason::Budget => {
+                    // Past the budget the compile stops rather than switch
+                    // the call to the shared body; `--clone-budget 0` (no
+                    // clones at all) is how the shared bodies are tested.
+                    self.messages.push(Message::error(
+                        ErrorCode::MonomorphizeCap,
+                        format!(
+                            "monomorphization budget ({} clones) reached at `{}`; raise `--clone-budget`",
+                            self.checker.host_grants().clone_budget(),
+                            hit.fn_name
+                        ),
+                        hit.call_span.start..hit.call_span.end,
+                    ));
+                    continue;
+                }
             };
             self.messages.push(Message::warn(
                 ErrorCode::MonomorphizeCap,

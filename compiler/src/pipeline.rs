@@ -2489,7 +2489,7 @@ impl Pipeline {
 
     pub fn contracts(&self) -> crate::ContractLevel {
         self.contracts.unwrap_or(match self.opt_level {
-            crate::OptLevel::None | crate::OptLevel::Basic | crate::OptLevel::Debug => crate::ContractLevel::All,
+            crate::OptLevel::None | crate::OptLevel::Basic => crate::ContractLevel::All,
             _ => crate::ContractLevel::Requires,
         })
     }
@@ -3062,7 +3062,6 @@ fn main() { add(1, 2); }
             OptLevel::Standard,
             OptLevel::Aggressive,
             OptLevel::Size,
-            OptLevel::Debug,
         ] {
             let mut pipeline = Pipeline::new();
             pipeline.set_opt_level(level);

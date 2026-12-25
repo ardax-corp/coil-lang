@@ -1,0 +1,12 @@
+// @expected E0102 — an enum variant pattern against an `int` scrutinee (#3632).
+enum Tr {
+    L(int),
+    W(bool),
+}
+
+fn main() {
+    let r = match 0 {
+        Tr::L(z) => 1,
+        default => 0,
+    };
+}

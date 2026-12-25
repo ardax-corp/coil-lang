@@ -152,7 +152,7 @@ def reduce_program(coil, prog, exp, configs, timeout, sig, budget=600):
             while i < len(lst):
                 s = lst[i]
                 bodies = []
-                if isinstance(s, gen.If):
+                if isinstance(s, (gen.If, gen.IfLet, gen.IfLetPat)):
                     bodies = [s.then, s.els]
                 elif isinstance(s, (gen.While, gen.ForRange, gen.ForVec)):
                     bodies = [s.body]

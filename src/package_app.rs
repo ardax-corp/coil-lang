@@ -1815,6 +1815,14 @@ pub fn cmd_package(
     {
         pipeline.set_runs_mir();
         compiler::native_mir::start_native_capture();
+        // A wasm package's compiled code calls only bodies with an entry
+        // id, which a `$words` twin has only as a MarkSweep managed pair
+        // (`package_wasm::twin_entries`): without twins every body there
+        // compiles, its tuples made as objects.
+        // `COIL_WASM_WIDE_TWINS=1` keeps them, for the scripts that test
+        // mixed packages (`scripts/wasm_package_smoke.sh`).
+        let keep = std::env::var_os("COIL_WASM_WIDE_TWINS").is_some_and(|v| v == "1");
+        compiler::native_mir::set_wide_twins(!wasi || keep || pipeline.memory() == common::MemoryStrategy::MarkSweep);
     }
     // A module on the runtime written in Coil has one thread: no loop is
     // split across workers.

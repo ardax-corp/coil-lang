@@ -400,9 +400,10 @@ fn assemble(parts: RunParts) -> Result<(ReportConfig, Box<TestOptions>), String>
                 project_root: std::env::current_dir().unwrap_or_default(),
             }),
             // The interpreter is the raw reference unless `-O` says otherwise.
-            opt_level: if parts.engine == Engine::Mir && parts.opt.opt_level.is_none() { compiler::OptLevel::None } else { parts.opt.level() },
-            debug_level: parts.debug,
-            contracts: parts.opt.contracts,
+            opt_level: if parts.engine == Engine::Mir && !parts.opt.is_set() { compiler::OptLevel::None } else { parts.opt.level() },
+            // Coverage needs the full spans, whatever the profile.
+            debug_level: if coverage { parts.debug } else { parts.opt.debug_level_or(parts.debug, compiler::BuildProfile::Dev) },
+            contracts: parts.opt.contracts_or(compiler::BuildProfile::Dev),
             fold_calls: parts.opt.fold_calls,
             early_free: parts.opt.early_free,
             auto_par: parts.opt.auto_par,
@@ -545,7 +546,13 @@ mod tests {
         let (_, o) = run(&["--opt-level", "aggressive"]);
         assert_eq!(o.opt_level, OptLevel::Aggressive);
         let (_, o) = run(&["--opt-level=g"]);
-        assert_eq!(o.opt_level, OptLevel::Debug);
+        assert_eq!(o.opt_level, OptLevel::None);
+        // Profiles: tests check every clause in `dev`, `requires` in release.
+        let (_, o) = run(&[]);
+        assert_eq!(o.contracts, Some(compiler::ContractLevel::All));
+        let (_, o) = run(&["--release"]);
+        assert_eq!((o.opt_level, o.contracts), (OptLevel::Standard, Some(compiler::ContractLevel::Requires)));
+        assert_eq!(o.debug_level, Some(compiler::DebugLevel::Lines));
     }
 
     #[test]

@@ -501,6 +501,8 @@ pub struct Compiler {
     inst_clone_srcs: HashMap<String, InstCloneSrc>,
     /// `(method fqn, ground instance types)` → its clone's name.
     inst_clones: HashMap<(String, Vec<Ty>), String>,
+    /// The instance-clone budget error was reported (once per compile).
+    inst_budget_reported: bool,
     /// A trait instance method's clone → its method fqn and ground
     /// instance types (the reverse of [`Self::inst_clones`]).
     inst_clone_of: HashMap<String, (String, Vec<Ty>)>,
@@ -907,6 +909,7 @@ impl Default for Compiler {
             raw_instance_call: false,
             inst_clone_srcs: HashMap::new(),
             inst_clones: HashMap::new(),
+            inst_budget_reported: false,
             inst_clone_of: HashMap::new(),
             inst_clone_queue: Default::default(),
             module_ctxs: HashMap::new(),

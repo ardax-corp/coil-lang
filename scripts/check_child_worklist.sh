@@ -3,6 +3,8 @@
 # Require the disposition itself after slot selection. A zero mask still
 # needs a Coil plan. A stream with no resolved children supplies no evidence.
 set -euo pipefail
+# Keep `$words` call twins in wasm packages, as this check expects.
+export COIL_WASM_WIDE_TWINS=1
 root=${1:-.deps/coil-stdlib/src}
 target=${CARGO_TARGET_DIR:-target}
 coil=$target/release/coil
