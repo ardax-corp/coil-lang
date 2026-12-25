@@ -348,6 +348,17 @@ pub fn install_section(bytes: &[u8], memory: common::MemoryStrategy) -> Result<(
 /// The [`machine::native::InlineShape`] of an `Alloc` of `kind` with `n`
 /// words and the helper's `extra` word, when native code may allocate it
 /// inline (`COIL_NATIVE_INLINE_ALLOC=0` turns that off, for A/B runs).
+/// Where an inline allocation puts its object.
+#[derive(Clone, Copy)]
+enum Place {
+    /// A fresh slot of the strategy's `alloc` hook.
+    Heap,
+    /// The open arena region's chunks ([`MirFunc::region_allocs`]).
+    Region,
+    /// A stack slot of the body ([`Plan::frame_allocs`]).
+    Frame(cranelift_codegen::ir::StackSlot),
+}
+
 fn inline_shape(kind: MirAllocKind, n: usize, extra: u64) -> Option<machine::native::InlineShape> {
     use machine::native::InlineShape;
     if std::env::var_os("COIL_NATIVE_INLINE_ALLOC").is_some_and(|v| v == "0") {
@@ -2177,6 +2188,58 @@ struct Plan {
     /// chunks, born immortal. `None` in a program with no region, or under
     /// the arena.
     region_alloc: Option<MirFunc>,
+    /// The allocations each body makes in its own frame (escape plan step
+    /// 6, [`frame_allocs_of`]): born immortal in a stack slot of the body,
+    /// never the heap's. None under the arena or the tracing collector.
+    frame_allocs: HashMap<usize, HashSet<ValueId>>,
+}
+
+/// [`Plan::frame_allocs`]: the allocations of each body in `compile` that
+/// may go in its frame ([`compiler::native_mir::frame_slots`]).
+/// `COIL_FRAME_SLOTS=0` turns them off; `COIL_FRAME_SLOTS=report` names
+/// each body's count on stderr.
+fn frame_allocs_of(
+    bodies: &[NativeBody],
+    compile: &[usize],
+    by_label: &HashMap<Label, usize>,
+    tail_sites: &HashMap<usize, HashSet<BlockId>>,
+) -> HashMap<usize, HashSet<ValueId>> {
+    use compiler::native_mir::frame_slots;
+    // A runtime that checks every store takes them all: a frame object
+    // must never reach it.
+    if std::env::var_os("COIL_FRAME_SLOTS").is_some_and(|v| v == "0") || !product_slots().inline_stores {
+        return HashMap::default();
+    }
+    let compiled: HashSet<usize> = compile.iter().copied().collect();
+    let funcs: Vec<Option<&MirFunc>> = bodies.iter().enumerate().map(|(i, b)| compiled.contains(&i).then_some(&b.mir)).collect();
+    let masks = frame_slots::borrowed_params(&funcs, &|t| by_label.get(&t).copied());
+    let borrowed = |t: Label, i: usize| i < 64 && by_label.get(&t).is_some_and(|&c| masks[c] & (1 << i) != 0);
+    let report = std::env::var_os("COIL_FRAME_SLOTS").is_some_and(|v| v == "report");
+    // A type with a `drop` stays in the heap, whose release runs it: none
+    // of an instance when a registration's type is not a constant.
+    let drops = registered_drops(bodies);
+    let plain = |f: &MirFunc, v: ValueId| {
+        let kind = f.blocks.iter().flat_map(|b| &b.insts).find_map(|inst| match inst {
+            MirInst::Alloc { dest, kind, .. } if *dest == v => Some(*kind),
+            _ => None,
+        });
+        match kind {
+            Some(MirAllocKind::Object { type_id, .. }) => drops.as_ref().is_some_and(|d| !d.contains(&type_id)),
+            _ => true,
+        }
+    };
+    compile
+        .iter()
+        .filter_map(|&i| {
+            let tail = |b: BlockId| tail_sites.get(&i).is_some_and(|s| s.contains(&b));
+            let f = &bodies[i].mir;
+            let set: HashSet<ValueId> = frame_slots::frame_allocs(f, &borrowed, &tail).into_iter().filter(|&v| plain(f, v)).collect();
+            if report && !set.is_empty() {
+                eprintln!("frame slots: {} in {}", set.len(), bodies[i].name);
+            }
+            (!set.is_empty()).then_some((i, set))
+        })
+        .collect()
 }
 
 /// What [`define_all`] made: the declared ids, the bodies defined, the
@@ -3219,6 +3282,9 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     // in it (step 4c): none under the arena, where every object is born
     // immortal already.
     let region_alloc = if arena { None } else { hook(compiler::macros::MEM_REGION_ALLOC) };
+    // A frame object is born with the immortal count, and only a counting
+    // program's objects are born without it.
+    let frame_allocs = if arena { HashMap::default() } else { frame_allocs_of(bodies, &compile, &by_label, &tail_sites) };
     let calls = |name: &str| {
         let id = common::host_native_id(name).map(|id| id as u16);
         bodies.iter().any(|b| b.mir.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::HostInvoke { native_id, .. } if Some(*native_id) == id)))
@@ -3235,7 +3301,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { embed: false, byte_hooks: false, coil_rt: false, wait_records: false, count_spills: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc }
+    Plan { embed: false, byte_hooks: false, coil_rt: false, wait_records: false, count_spills: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc, frame_allocs }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -3436,6 +3502,24 @@ fn may_cycle(bodies: &[NativeBody]) -> bool {
 }
 
 /// The ids of the types registered with a `drop`.
+/// The types the program registers a `drop` for, as
+/// [`types_with_drop`]; `None` when a registration names its type by a
+/// word that is not a constant.
+fn registered_drops(bodies: &[NativeBody]) -> Option<HashSet<u32>> {
+    let register = common::host_native_id("gc_register_finalizer").map(|id| id as u16);
+    let mut types = HashSet::default();
+    for b in bodies {
+        for inst in b.mir.blocks.iter().flat_map(|block| &block.insts) {
+            let MirInst::HostInvoke { native_id, args, .. } = inst else { continue };
+            if Some(*native_id) == register {
+                let word = args.first().and_then(|&a| const_i64(&b.mir, a))?;
+                types.insert(word as u32 & (common::EARLY_DROP_FLAG - 1));
+            }
+        }
+    }
+    Some(types)
+}
+
 fn types_with_drop(bodies: &[NativeBody]) -> HashSet<u32> {
     let register = common::host_native_id("gc_register_finalizer").map(|id| id as u16);
     let mut types = HashSet::default();
@@ -7170,6 +7254,9 @@ struct Lower<'a> {
     cb: Option<CbRefs>,
     /// This body's index into the plan's bodies.
     body_index: Option<usize>,
+    /// The stack slot each frame object this body made so far lives in
+    /// ([`Plan::frame_allocs`]).
+    frame_slots: HashMap<ValueId, cranelift_codegen::ir::StackSlot>,
     /// The body may run while an object is pinned ([`pin_reach`]): its
     /// inline share tests the pin.
     pins: bool,
@@ -7588,6 +7675,7 @@ impl<'a> Lower<'a> {
         va_call_p,
         cb_fn,
             body_index: None,
+            frame_slots: HashMap::default(),
             pins: false,
             is_pad: false,
             lanes_checked: false,
@@ -11567,7 +11655,30 @@ impl<'a> Lower<'a> {
                     // An arena region's object (step 4c), in a fresh slot of
                     // the region: never one a dead object left.
                     let region = reuse.is_none() && self.plan.region_alloc.is_some() && f.region_allocs.contains(dest);
-                    self.inline_alloc(f, &obj, *kind, words, extra, join, reuse, owned, born, region);
+                    // A frame object (escape plan step 6): in a stack slot
+                    // of this body, which the helper never sees.
+                    let frame = reuse.is_none() && !self.is_pad && self.body_index.is_some_and(|i| self.plan.frame_allocs.get(&i).is_some_and(|s| s.contains(dest)));
+                    let place = if frame {
+                        // One slot per allocation, however often its code is
+                        // emitted.
+                        let slot = match self.frame_slots.get(dest) {
+                            Some(&slot) => slot,
+                            None => {
+                                // The image fills the object's slot, which
+                                // may be longer than the object.
+                                let bytes = obj.slot.max(8 * obj.image.len() as u32);
+                                let slot = self.b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, bytes, 3));
+                                self.frame_slots.insert(*dest, slot);
+                                slot
+                            }
+                        };
+                        Place::Frame(slot)
+                    } else if region {
+                        Place::Region
+                    } else {
+                        Place::Heap
+                    };
+                    self.inline_alloc(f, &obj, *kind, words, extra, join, reuse, owned, born, place);
                     join
                 });
                 // The runtime's allocation takes the slot (or gives it back).
@@ -12174,6 +12285,18 @@ impl<'a> Lower<'a> {
                 self.set(f, *dest, w);
             }
             MirInst::FreeEarly { dest, value, deep } => {
+                // A frame object's slot is the frame's: a free gives back only
+                // an object the helper made in its place.
+                let frame_join = self.frame_slots.get(value).copied().map(|slot| {
+                    let v = self.get(f, *value);
+                    let v = self.coerce(v, types::I64);
+                    let at = self.b.ins().stack_addr(types::I64, slot, 0);
+                    let (heap, done) = (self.b.create_block(), self.b.create_block());
+                    let same = self.b.ins().icmp(IntCC::Equal, v, at);
+                    self.b.ins().brif(same, done, &[], heap, &[]);
+                    self.b.switch_to_block(heap);
+                    done
+                });
                 // With finalizers in the program the free may run `drop`s
                 // on the runtime (and collect): root this frame's words then.
                 let t = MemFlagsData::trusted();
@@ -12203,6 +12326,10 @@ impl<'a> Lower<'a> {
                 self.b.ins().jump(join, &[]);
                 self.b.switch_to_block(join);
                 self.bail_on_helper();
+                if let Some(done) = frame_join {
+                    self.b.ins().jump(done, &[]);
+                    self.b.switch_to_block(done);
+                }
                 if numeric(ty_of(f, *dest)) {
                     let zero = self.b.ins().iconst(types::I64, 0);
                     self.set(f, *dest, zero);
@@ -12846,7 +12973,9 @@ impl<'a> Lower<'a> {
     /// (memory strategies step 4c): the region's `alloc` hook gives the
     /// slot, and the object is born with the immortal count.
     #[allow(clippy::too_many_arguments)]
-    fn inline_alloc(&mut self, f: &MirFunc, obj: &machine::native::InlineObject, kind: MirAllocKind, words: &[ValueId], extra: u64, join: Block, reuse: Option<cranelift_codegen::ir::Value>, owned: u32, born: bool, region: bool) {
+    fn inline_alloc(&mut self, f: &MirFunc, obj: &machine::native::InlineObject, kind: MirAllocKind, words: &[ValueId], extra: u64, join: Block, reuse: Option<cranelift_codegen::ir::Value>, owned: u32, born: bool, place: Place) {
+        let region = matches!(place, Place::Region);
+        let frame = matches!(place, Place::Frame(_));
         use machine::native::{COUNTS_ALLOC_BYTES, COUNTS_FIN_LEN, COUNTS_FIN_WORDS, COUNTS_INLINE_GATE, NATIVE_CTX_ALLOC_COUNTS};
         let mem = MemFlagsData::trusted();
         let slow = self.b.create_block();
@@ -12902,8 +13031,15 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(fresh);
         }
         // A fresh slot: the strategy's `alloc` hook, which counts it
-        // allocated, or the helper.
-        self.b.ins().jump(bump, &[]);
+        // allocated, or the helper. A frame object's type with a `drop`
+        // goes to the helper, as with the gate shut.
+        if frame {
+            let cx = self.cx();
+            let counts = self.b.ins().load(types::I64, mem, cx, NATIVE_CTX_ALLOC_COUNTS);
+            young_ok(self, counts, bump, &[]);
+        } else {
+            self.b.ins().jump(bump, &[]);
+        }
         self.b.switch_to_block(bump);
         let type_id = match kind {
             MirAllocKind::Object { type_id, .. } => i64::from(type_id),
@@ -12914,16 +13050,21 @@ impl<'a> Lower<'a> {
             .map(|k| (self.b.ins().iconst(types::I64, k), Some(k)))
             .collect();
         let plan = self.plan;
-        let at = match region.then_some(plan.region_alloc.as_ref()).flatten() {
-            Some(hook) => self.emit_hook_body(hook, true, &hook_args, Some(slow)),
-            None => self.emit_hook_with(ALLOC, &hook_args, Some(slow)),
-        }
-        .expect("`alloc` returns the slot");
-        // A region's object is born with the immortal count: no count
-        // change touches it, and the region's end gives it back.
-        let born_count = if region { machine::COUNT_IMMORTAL } else { self.plan.born_count };
+        let at = match place {
+            Place::Frame(slot) => self.b.ins().stack_addr(types::I64, slot, 0),
+            Place::Region => match plan.region_alloc.as_ref() {
+                Some(hook) => self.emit_hook_body(hook, true, &hook_args, Some(slow)),
+                None => self.emit_hook_with(ALLOC, &hook_args, Some(slow)),
+            }
+            .expect("`alloc` returns the slot"),
+            Place::Heap => self.emit_hook_with(ALLOC, &hook_args, Some(slow)).expect("`alloc` returns the slot"),
+        };
+        // A region's or frame's object is born with the immortal count: no
+        // count change touches it, and the region's end or the frame's
+        // gives it back.
+        let born_count = if region || frame { machine::COUNT_IMMORTAL } else { self.plan.born_count };
         // A region's object is the region's to free, never the collector's.
-        let traced = !region && self.plan.born_traced;
+        let traced = !region && !frame && self.plan.born_traced;
         self.b.ins().jump(fast, &[at.into()]);
         self.b.switch_to_block(fast);
         let at = self.b.block_params(fast)[0];
@@ -12944,6 +13085,7 @@ impl<'a> Lower<'a> {
             self.b.ins().store(mem, x, at, (i * 8) as i32);
         }
         if !region
+            && !frame
             && let MirAllocKind::Object { type_id, .. } = kind
             && self.plan.owned_types.contains(&type_id)
         {
@@ -12954,8 +13096,9 @@ impl<'a> Lower<'a> {
         }
         // Each payload word that names an object gains an owner, as the
         // runtime's allocation counts them (an instance's fields are stored
-        // after it is made), but for one the frame's owner moves into.
-        if matches!(kind, MirAllocKind::Enum { .. }) {
+        // after it is made), but for one the frame's owner moves into. A
+        // frame object's words own nothing.
+        if !frame && matches!(kind, MirAllocKind::Enum { .. }) {
             let kinds = (extra >> 32) as u32;
             for (k, &v) in words.iter().enumerate() {
                 let word_kind = if k < 16 { ((kinds >> (2 * k)) & 3) as u8 } else { common::WORD_UNKNOWN };
