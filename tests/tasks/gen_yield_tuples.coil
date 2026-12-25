@@ -1,7 +1,8 @@
 // A local generator that yields tuples of numbers and at most one
 // reference yields their items as words: the values, their order and
 // float bits stay as they were, also with two handles at once, a reply
-// sent back, sixteen items, and tuples or steps that stay objects.
+// sent back, sixteen items, a `yield from`, a matched step, and tuples
+// or steps that stay objects.
 use tests::assert;
 
 gen fn pairs(int n) -> coroutine<(int, int)> {
@@ -171,4 +172,58 @@ gen fn shared() -> coroutine<(int, int)> {
 test("a step that escapes keeps its tuple") {
     let (x, y) = step_of(shared()).expect_yield();
     assert!(x == 7 && y == 8);
+}
+
+gen fn inner_pairs(int n) -> coroutine<(int, string)> {
+    let i = 0;
+    while i < n {
+        yield (i, "i" + i.show());
+        i += 1;
+    }
+}
+
+gen fn outer_pairs(int n) -> coroutine<(int, string)> {
+    yield (100, "first");
+    yield from inner_pairs(n);
+    yield (300, "last");
+}
+
+fn delegated() -> string {
+    let out = "";
+    let sum = 0;
+    for (k, s) in outer_pairs(2) {
+        out = out + s + " ";
+        sum += k;
+    }
+    return out + sum.show();
+}
+
+test("a delegate's tuples pass through `yield from`") {
+    assert!(delegated() == "first i0 i1 last 401");
+}
+
+gen fn float_pairs() -> coroutine<(float, float)> {
+    yield (0.5, -0.25);
+    yield (1.5, 2.75);
+}
+
+fn matched() -> float {
+    let h = float_pairs();
+    let total = 0.0;
+    while true {
+        match resume h {
+            GeneratorStep::Yielded(p) => {
+                let (x, y) = p;
+                total = total * 10.0 + x - y;
+            },
+            GeneratorStep::Returned(_) => {
+                break;
+            },
+        }
+    }
+    return total;
+}
+
+test("a matched step's floats") {
+    assert!(matched() == 6.25);
 }
