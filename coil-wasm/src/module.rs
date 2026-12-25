@@ -277,11 +277,11 @@ impl<'a> Runner<'a> {
         }
     }
 
-    /// `len` bytes of the module's initial memory at `addr`, from its
-    /// active data segments.
-    pub fn memory_at(&self, addr: u32, len: usize) -> Result<Vec<u8>, String> {
-        let (_, range) = self.sections.iter().find(|(id, _)| *id == SEC_DATA).ok_or("the runner has no data")?;
+    /// Each active data segment: its address and bytes.
+    fn segments(&self) -> Result<Vec<(u32, &[u8])>, String> {
+        let Some((_, range)) = self.sections.iter().find(|(id, _)| *id == SEC_DATA) else { return Ok(Vec::new()) };
         let mut r = Reader { b: &self.bytes[range.clone()], at: 0 };
+        let mut out = Vec::new();
         for _ in 0..r.u()? {
             let flags = r.u()?;
             let at = match flags {
@@ -297,14 +297,44 @@ impl<'a> Runner<'a> {
             let bytes = r.b.get(r.at..r.at + n).ok_or("truncated module")?;
             r.at += n;
             if let Some(at) = at {
-                let start = at as u32;
-                if addr >= start && (addr - start) as usize + len <= n {
-                    let off = (addr - start) as usize;
-                    return Ok(bytes[off..off + len].to_vec());
-                }
+                out.push((at as u32, bytes));
             }
         }
-        Err(format!("no data at {addr:#x}"))
+        Ok(out)
+    }
+
+    /// `len` bytes of the module's initial memory at `addr`, from its
+    /// active data segments: zero where none writes (an optimizer such as
+    /// Emscripten's drops runs of zeros, splitting a segment), and an error
+    /// when none writes any of them.
+    pub fn memory_at(&self, addr: u32, len: usize) -> Result<Vec<u8>, String> {
+        let mut out = vec![0u8; len];
+        let mut any = false;
+        let (lo, hi) = (u64::from(addr), u64::from(addr) + len as u64);
+        for (at, bytes) in self.segments()? {
+            let (start, end) = (u64::from(at), u64::from(at) + bytes.len() as u64);
+            let (from, to) = (start.max(lo), end.min(hi));
+            if from < to {
+                out[(from - lo) as usize..(to - lo) as usize].copy_from_slice(&bytes[(from - start) as usize..(to - start) as usize]);
+                any = true;
+            }
+        }
+        if any { Ok(out) } else { Err(format!("no data at {addr:#x}")) }
+    }
+
+    /// The address of `magic` in the module's initial memory, when one data
+    /// segment holds it once.
+    pub fn find_data(&self, magic: &[u8]) -> Option<u32> {
+        let mut found = None;
+        for (at, bytes) in self.segments().ok()? {
+            for (i, _) in bytes.windows(magic.len()).enumerate().filter(|(_, w)| *w == magic) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(at + i as u32);
+            }
+        }
+        found
     }
 
     /// The runner with `funcs` appended (each `(type, body)`), `table_funcs`
