@@ -34,7 +34,6 @@ each engine and level says something different:
 | Level | What the interpreter runs |
 |---|---|
 | `-O0` | Raw MIR |
-| `-Og` | HIR folds; `sroa`, `phi_sroa` |
 | `-O1` | HIR small inlining; SCCP, InstCombine, DestProp, `sroa`, `phi_sroa` |
 | `-O2`, `-O3`, `-Os` | The HIR passes of the level; every MIR pass |
 

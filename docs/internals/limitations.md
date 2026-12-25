@@ -104,7 +104,7 @@ The table summarizes optimization eligibility. A refused optimization can still 
 |-------|--------|
 | Loop full unroll — **decided: counted trip ≤ 8** (`hir::unroll`; break/call/closure refuse, inner loops that unroll first let the outer one follow; `LEQ` for **trip count** only, not an index in-bounds proof; COI-85 / COI-98) | COI-98 |
 | Two-word locals — [frames are not GC roots](memory.md#why-frames-are-no-roots). MIR reference counting tracks ownership across last uses and exits. A mixed payload word (`MaybeObj`) does not imply conservative stack scanning. Heap field layouts are described in [layout.md](layout.md). | — |
-| Optimization levels (`OptLevel`) — **implemented** (`-O0`…`-O3`, `-Os`, `-Og`; `Standard` default) | — |
+| Build profiles (`dev`, `--release`, `--profile size`) over the hidden levels (`-O0`…`-O3`, `-Os`) — **implemented** | — |
 | Iterative optimization — **removed** (re-running the pipeline is unsound: LICM is not idempotent) | COI-130 |
 | Optimization statistics — **default off** (`--opt-stats`) | COI-131 |
 | Named-local class scalar replacement — **Q2**: unique named `new C` field-SROA; an escape materializes one box, subject to copy-on-write. Field-only stays unboxed ([language-quirks.md](language-quirks.md)) | COI-320 / COI-84 / COI-324 |

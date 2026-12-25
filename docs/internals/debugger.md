@@ -34,7 +34,7 @@ Host grants are CLI / DAP-launch only. Ungranted
 gated calls fail typecheck (`E0406`–`E0411`). The compiled in-memory program is
 the grant at run time, same as other compile-and-run paths.
 
-`coil debug` does **not** take `-Og` / `--opt-level`. The session always sets
+`coil debug` does **not** take a profile or `--opt-level`. The session always sets
 `Pipeline::set_debugger_attached(true)`, compiles at `-O 0` and runs raw MIR.
 
 ## IDE debugging (DAP)
