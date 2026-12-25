@@ -1,8 +1,8 @@
 //! Wide direct calls: a small object of words (a tuple, an `Option` of a
 //! tuple, which is a niche word over the tuple object, a `Result` of a
-//! tuple whose `Err` is a heap word, also a niche word, a two-variant enum
-//! object such as a `Result` of a tuple whose `Err` is a number, or any
-//! nesting of those) crosses a direct call as its words when neither side
+//! tuple whose `Err` is a heap word, also a niche word, an enum object of
+//! any variants such as a `Result` of a tuple whose `Err` is a number or a
+//! `Result<Option<int>, E>`, or any nesting of those) crosses a direct call as its words when neither side
 //! needs the object, up to sixteen words once flattened (past the
 //! registers, on the stack).
 //!
@@ -17,10 +17,11 @@
 //! tuple the pass takes apart, that tuple's words in place; an `Option`
 //! of a tuple adds a `bool` word, `true` for `Some`, after its tuple's; a
 //! `Result` too (`true` for `Ok`), and its `Err` payload shares one of the
-//! `Ok` tuple's leaf words (`Lay::res`). A boxed two-variant enum (one
-//! variant's payload a tuple, the other's a number) has the same words: its
-//! tuple variant's, a flag `true` for that variant, the other's payload in
-//! a word it shares; a `jumpifmatch` on it branches on the flag.
+//! `Ok` tuple's leaf words (`Lay::res`). An enum object's words are its
+//! variants' payload words, overlaid from the first word where every
+//! variant's types agree (a word one variant leaves unused holds zero
+//! there), and a tag word last (`Lay::variants`); a `jumpifmatch` on it
+//! compares the tag word, and a payload read takes its variant's words.
 //! So `((int, int), int)`, `(string, int, int)` and
 //! `Option<((int, int), string)>` are three, three and four words. The
 //! only bound is the word budget (`MAX_WORDS`); a tuple whose nested words do not
@@ -44,12 +45,12 @@
 //! heap word among the words is counted as any other word of its type (a
 //! parameter borrowed, a call's result owned).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use super::cse::dce;
 use super::func::MirFunc;
-use super::inst::{BlockId, MirAllocKind, MirBinOp, MirCastKind, MirConst, MirInst, MirUnaryOp, Terminator, ValueId, MAX_CALL_RET_MORE};
+use super::inst::{BlockId, MirAllocKind, MirBinOp, MirCastKind, MirCmpOp, MirConst, MirInst, MirUnaryOp, Terminator, ValueId, MAX_CALL_RET_MORE};
 use super::native_capture::NativeBody;
 use super::ty::MirTy;
 use crate::bodies::Label;
@@ -158,12 +159,9 @@ enum Src {
     /// The `Err` payload of node `parent` (its niche word with bit 0
     /// cleared), an object word.
     ErrOf { parent: usize },
-    /// A boxed enum's variant `tag` of a number `payload`: the variant a
-    /// two-variant enum of words keeps in a word it shares (`Lay::res`).
-    Variant { tag: u32, payload: ValueId },
-    /// The tuple payload of node `parent`, a boxed enum (a `matchpayload`
-    /// of an object word): its item 0.
-    OkOf { parent: usize },
+    /// Payload `slot` of node `parent`, an enum object, an object word
+    /// itself (a `matchpayload`), read as variant `tag`.
+    VItem { parent: usize, tag: VTag, slot: usize },
     /// Anything else (another kind of tuple, a tuple of boxed values).
     Opaque,
 }
@@ -173,8 +171,30 @@ impl Src {
     fn item(&self) -> Option<(usize, usize)> {
         match *self {
             Src::Item { parent, slot } => Some((parent, slot)),
-            Src::OkOf { parent } => Some((parent, 0)),
             _ => None,
+        }
+    }
+}
+
+/// The variant a `matchpayload` reads: the one a `jumpifmatch` it feeds
+/// or that leads to its block tests (`Is`), or the one left once the
+/// `jumpifmatch`es that lead to its block ruled the others out (`Not`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VTag {
+    Is(u32),
+    Not(Vec<u32>),
+}
+
+impl VTag {
+    /// The variant among `tags` (an enum's, sorted) it names, if one.
+    fn among(&self, tags: &[u32]) -> Option<u32> {
+        match self {
+            VTag::Is(t) => tags.contains(t).then_some(*t),
+            VTag::Not(out) => {
+                let mut left = tags.iter().filter(|t| !out.contains(t));
+                let t = *left.next()?;
+                left.next().is_none().then_some(t)
+            }
         }
     }
 }
@@ -204,12 +224,15 @@ enum Use {
     /// is an `Err`.
     ErrBit { dest: ValueId },
     /// `ixor` of a `Result`'s niche word with `1` into `dest`: its `Err`
-    /// payload; or a `matchpayload` of a boxed enum's number payload.
+    /// payload.
     ErrPayload { dest: ValueId },
     /// The payload of node `parent`, an `Err`.
     ErrIn { parent: usize },
-    /// `matchpayload` of a boxed enum's tuple payload into `dest`.
-    Payload { dest: ValueId },
+    /// `matchpayload` of payload `slot` of an enum object into `dest`,
+    /// read as variant `tag`.
+    VLoad { dest: ValueId, tag: VTag, slot: usize },
+    /// Payload `slot` of node `parent`'s fresh enum of variant `tag`.
+    VWithin { parent: usize, tag: u32, slot: usize },
     /// The `jumpifmatch` of block `block` on variant `tag`.
     Match { block: usize, tag: u32 },
 }
@@ -281,6 +304,36 @@ fn object_word(t: MirTy) -> bool {
     matches!(t, MirTy::HeapRef | MirTy::NicheOpt | MirTy::NicheRes)
 }
 
+/// The variant `matchpayload` `dest` of node `node`'s enum reads
+/// ([`VTag`]): the `jumpifmatch` of its block it feeds, else the ones on
+/// the one way into its block.
+fn vtag(f: &MirFunc, preds: &[Vec<usize>], block_of: &HashMap<ValueId, usize>, member: &HashMap<ValueId, usize>, dest: ValueId, node: usize) -> VTag {
+    let on_node = |v: &ValueId| member.get(v) == Some(&node);
+    let Some(&mut_b) = block_of.get(&dest) else { return VTag::Not(Vec::new()) };
+    if let Some(Terminator::JumpIfMatch { scrutinee, tag, payloads, .. }) = &f.blocks[mut_b].term
+        && on_node(scrutinee)
+        && payloads.contains(&dest)
+    {
+        return VTag::Is(*tag);
+    }
+    let mut out = Vec::new();
+    let mut cur = mut_b;
+    for _ in 0..f.blocks.len() {
+        let [p] = preds[cur][..] else { break };
+        match &f.blocks[p].term {
+            Some(Terminator::JumpIfMatch { scrutinee, tag, taken, not_taken, .. }) if on_node(scrutinee) && taken != not_taken => {
+                if taken.index() == cur {
+                    return VTag::Is(*tag);
+                }
+                out.push(*tag);
+            }
+            _ => break,
+        }
+        cur = p;
+    }
+    VTag::Not(out)
+}
+
 fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body {
     let twin = twinnable(name, f);
     let defs = f.defs();
@@ -304,6 +357,13 @@ fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body 
         }
     };
     let used: HashSet<ValueId> = f.blocks.iter().flat_map(|b| b.insts.iter().flat_map(|i| i.operands()).chain(b.term.iter().flat_map(|t| t.uses().collect::<Vec<_>>()))).collect();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for s in b.term.iter().flat_map(|t| t.successors()) {
+            preds[s.index()].push(bi);
+        }
+    }
+    let block_of: HashMap<ValueId, usize> = f.blocks.iter().enumerate().flat_map(|(bi, b)| b.insts.iter().map(move |i| (i.dest(), bi))).collect();
     let mut nodes: Vec<Node> = Vec::new();
     let mut member: HashMap<ValueId, usize> = HashMap::new();
     let mut calls: Vec<CallSite> = Vec::new();
@@ -327,14 +387,12 @@ fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body 
                     let src = if words { Src::Alloc { items: elems.clone(), kind: *kind, kinds: *kinds } } else { Src::Opaque };
                     add(*dest, src, &mut nodes, &mut member);
                 }
-                // A variant of one payload word: a tuple variant (its item
-                // nests as a tuple's does) or a number one.
-                MirInst::Alloc { dest, kind: kind @ MirAllocKind::Enum { tag }, elems, kinds } if *kind != MirAllocKind::TUPLE && elems.len() == 1 => {
-                    let e = elems[0];
-                    if object_word(f.ty(e)) {
+                // A variant of an enum object: its payload words, an object
+                // one nesting as a tuple's item does.
+                MirInst::Alloc { dest, kind: kind @ MirAllocKind::Enum { .. }, elems, kinds } if *kind != MirAllocKind::TUPLE => {
+                    let words = elems.len() < common::PACKED_KIND_WORDS && elems.iter().all(|e| f.ty(*e).is_word_lane());
+                    if words {
                         add(*dest, Src::Alloc { items: elems.clone(), kind: *kind, kinds: *kinds }, &mut nodes, &mut member);
-                    } else if matches!(f.ty(e), MirTy::I64 | MirTy::F64 | MirTy::Bool) {
-                        add(*dest, Src::Variant { tag: *tag, payload: e }, &mut nodes, &mut member);
                     }
                 }
                 MirInst::Phi { dest, ty, args } if object_word(*ty) => {
@@ -377,9 +435,10 @@ fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body 
                     }
                     continue;
                 }
-                MirInst::MatchPayload { dest, scrutinee, index: 0 } if object_word(f.ty(*dest)) && !member.contains_key(dest) => {
+                MirInst::MatchPayload { dest, scrutinee, index } if object_word(f.ty(*dest)) && !member.contains_key(dest) => {
                     if let Some(&parent) = member.get(scrutinee) {
-                        add(*dest, Src::OkOf { parent }, &mut nodes, &mut member);
+                        let tag = vtag(f, &preds, &block_of, &member, *dest, parent);
+                        add(*dest, Src::VItem { parent, tag, slot: *index as usize }, &mut nodes, &mut member);
                         grew = true;
                     }
                     continue;
@@ -439,17 +498,20 @@ fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body 
                     nodes[member[object]].uses.push(Use::Load { dest: *dest, slot: *slot as usize });
                     continue;
                 }
-                MirInst::MatchPayload { dest, scrutinee, index: 0 } if member.contains_key(scrutinee) => {
-                    let u = if member.contains_key(dest) { Use::Payload { dest: *dest } } else { Use::ErrPayload { dest: *dest } };
-                    nodes[member[scrutinee]].uses.push(u);
+                MirInst::MatchPayload { dest, scrutinee, index } if member.contains_key(scrutinee) => {
+                    let parent = member[scrutinee];
+                    let tag = vtag(f, &preds, &block_of, &member, *dest, parent);
+                    nodes[parent].uses.push(Use::VLoad { dest: *dest, tag, slot: *index as usize });
                     continue;
                 }
-                MirInst::Alloc { dest, .. } if member.get(dest).is_some_and(|&n| matches!(nodes[n].src, Src::Variant { .. }) && nodes[n].members[0] == *dest) => continue,
-                MirInst::Alloc { dest, elems, .. } if member.get(dest).is_some_and(|&n| matches!(nodes[n].src, Src::Alloc { .. })) => {
+                MirInst::Alloc { dest, elems, kind, .. } if member.get(dest).is_some_and(|&n| matches!(nodes[n].src, Src::Alloc { .. })) => {
                     let parent = member[dest];
                     for (slot, e) in elems.iter().enumerate() {
                         if let Some(&n) = member.get(e) {
-                            nodes[n].uses.push(Use::Within { parent, slot });
+                            nodes[n].uses.push(match *kind {
+                                MirAllocKind::Enum { tag } if *kind != MirAllocKind::TUPLE => Use::VWithin { parent, tag, slot },
+                                _ => Use::Within { parent, slot },
+                            });
                         }
                     }
                     continue;
@@ -545,12 +607,12 @@ fn wanted(nodes: &[Node]) -> Vec<bool> {
         group[a] = b;
     };
     for (n, node) in nodes.iter().enumerate() {
-        if let Src::Item { parent, .. } | Src::ErrOf { parent } | Src::OkOf { parent } = node.src {
+        if let Src::Item { parent, .. } | Src::ErrOf { parent } | Src::VItem { parent, .. } = node.src {
             join(n, parent, &mut group);
         }
         for u in &node.uses {
             match *u {
-                Use::Phi(p) | Use::Within { parent: p, .. } | Use::ErrIn { parent: p } => join(n, p, &mut group),
+                Use::Phi(p) | Use::Within { parent: p, .. } | Use::VWithin { parent: p, .. } | Use::ErrIn { parent: p } => join(n, p, &mut group),
                 _ => {}
             }
         }
@@ -591,8 +653,8 @@ struct Class {
     res: Option<bool>,
     /// A `Result`'s `Err` payload: its class and its word type as a leaf.
     err: Option<(usize, MirTy)>,
-    /// A boxed enum's number variant (its payload is `err`).
-    err_tag: Option<u32>,
+    /// An enum object's variants: each one's payload, as a tuple's items.
+    variants: BTreeMap<u32, Tuple>,
     bad: bool,
     /// Some member stays an object (an item that is no node, a read the
     /// pass does not take): the class is never nested in another's words.
@@ -665,10 +727,29 @@ impl Classes {
             if let Some(r) = ca.res {
                 cb.set_res(r);
             }
-            match (ca.err_tag, cb.err_tag) {
-                (Some(t), None) => cb.err_tag = Some(t),
-                (Some(t), Some(u)) if t != u => cb.bad = true,
-                _ => {}
+            for (tag, t) in ca.variants {
+                match cb.variants.get_mut(&tag) {
+                    None => {
+                        cb.variants.insert(tag, t);
+                    }
+                    Some(u) => {
+                        if t.slots.len() != u.slots.len() {
+                            cb.bad = true;
+                            continue;
+                        }
+                        for (k, &(s, ty, kind)) in t.slots.iter().enumerate() {
+                            let (us, uty, ukind) = u.slots[k];
+                            match join_word(ty, uty) {
+                                Some(j) => u.slots[k] = (us, j, if kind == ukind { kind } else { common::WORD_UNKNOWN }),
+                                None => cb.bad = true,
+                            }
+                            work.push((s, us));
+                        }
+                    }
+                }
+            }
+            if cb.tuple.is_some() && !cb.variants.is_empty() {
+                cb.bad = true;
             }
             match (ca.err, &mut cb.err) {
                 (None, _) => {}
@@ -718,6 +799,16 @@ impl Classes {
         let s = self.data[c].tuple.as_ref()?.slots.get(slot)?.0;
         Some(self.find(s))
     }
+
+    /// The class of payload `slot` of class `c`'s variant `tag` names, when
+    /// it names one of `c`'s variants.
+    fn vslot(&mut self, c: usize, tag: &VTag, slot: usize) -> Option<usize> {
+        let c = self.find(c);
+        let tags: Vec<u32> = self.data[c].variants.keys().copied().collect();
+        let t = tag.among(&tags)?;
+        let s = self.data[c].variants.get(&t)?.slots.get(slot)?.0;
+        Some(self.find(s))
+    }
 }
 
 /// A class's words, flattened.
@@ -730,12 +821,11 @@ struct Lay {
     niche: bool,
     /// A `Result` of the tuple (its `Ok`): its last word is `Ok`'s flag,
     /// and its `Err` payload shares the word at `err` with an `Ok` leaf.
-    /// Also a boxed enum's (`boxed`).
     res: Option<usize>,
-    /// A boxed two-variant enum, its tuple variant's tag (`kind`) and its
-    /// number variant's: its one item is the tuple payload, its flag is
-    /// `true` for the tuple variant.
-    boxed: Option<(u32, u32)>,
+    /// An enum object: per variant, where its payload's words are (its
+    /// `slots`), over words the variants share where their types agree;
+    /// its last word is the variant's tag.
+    variants: Option<BTreeMap<u32, Vec<Slot>>>,
     kind: MirAllocKind,
     kinds: common::PackedKinds,
     /// It and every tuple nested in it can be built again from the words
@@ -768,23 +858,21 @@ fn layout(cls: &mut Classes, c: usize, memo: &mut HashMap<usize, Option<Rc<Lay>>
         if class.bad {
             return None;
         }
+        if !class.variants.is_empty() {
+            if class.niche == Some(true) || class.res == Some(true) {
+                return None;
+            }
+            return enum_layout(cls, &class.variants, memo, busy);
+        }
         let t = class.tuple?;
         let niche = class.niche == Some(true);
         let res = class.res == Some(true);
-        // A boxed enum's variants: the tuple one's, the number one's.
-        let boxed = match t.kind {
-            MirAllocKind::Enum { tag } if t.kind != MirAllocKind::TUPLE => match class.err_tag {
-                Some(e) if e != tag && t.slots.len() == 1 => Some((tag, e)),
-                _ => return None,
-            },
-            _ => None,
-        };
-        if niche && res || boxed.is_some() && (niche || res) {
+        if niche && res || t.kind != MirAllocKind::TUPLE {
             return None;
         }
         // An `Err` that is never made, or a `Result` with no `Err` payload
         // type, has no word to share.
-        let err = if res || boxed.is_some() { Some(class.err?.1) } else { None };
+        let err = if res { Some(class.err?.1) } else { None };
         let inner: Vec<Option<Rc<Lay>>> = t
             .slots
             .iter()
@@ -797,7 +885,7 @@ fn layout(cls: &mut Classes, c: usize, memo: &mut HashMap<usize, Option<Rc<Lay>>
         for nest in [true, false] {
             let mut words = Vec::new();
             let mut slots = Vec::new();
-            let mut rebuild = !niche && !res && boxed.is_none();
+            let mut rebuild = !niche && !res;
             for (k, &(_, ty, _)) in t.slots.iter().enumerate() {
                 match inner[k].as_ref().filter(|_| nest) {
                     Some(l) => {
@@ -843,7 +931,7 @@ fn layout(cls: &mut Classes, c: usize, memo: &mut HashMap<usize, Option<Rc<Lay>>
                 }
             }
             if (2..=MAX_WORDS).contains(&words.len()) {
-                return Some(Rc::new(Lay { words, slots, niche, res: res_at, boxed, kind: t.kind, kinds, rebuild }));
+                return Some(Rc::new(Lay { words, slots, niche, res: res_at, variants: None, kind: t.kind, kinds, rebuild }));
             }
             if !inner.iter().any(Option::is_some) {
                 break;
@@ -854,6 +942,99 @@ fn layout(cls: &mut Classes, c: usize, memo: &mut HashMap<usize, Option<Rc<Lay>>
     busy.remove(&c);
     memo.insert(c, out.clone());
     out
+}
+
+/// An enum class's words: each variant's payload words (an object payload
+/// nested in place when its class has words), laid over the words before
+/// where their types agree, after them where not; then the tag word. A
+/// word some variant leaves unused is zero then, so a heap word there is a
+/// maybe-object word.
+fn enum_layout(cls: &mut Classes, variants: &BTreeMap<u32, Tuple>, memo: &mut HashMap<usize, Option<Rc<Lay>>>, busy: &mut HashSet<usize>) -> Option<Rc<Lay>> {
+    for nest in [true, false] {
+        let mut words: Vec<MirTy> = Vec::new();
+        let mut used: Vec<usize> = Vec::new();
+        // A word of a nested payload's, whose type stays its own.
+        let mut pinned: Vec<bool> = Vec::new();
+        // The leaf types each word holds, in one variant or another.
+        let mut held: Vec<Vec<MirTy>> = Vec::new();
+        let mut placed = BTreeMap::new();
+        for (&tag, t) in variants {
+            let mut vw = Vec::new();
+            let mut vp = Vec::new();
+            let mut vs = Vec::new();
+            for &(sc, ty, _) in &t.slots {
+                let sc = cls.find(sc);
+                let inner = if nest && !cls.data[sc].fixed && (cls.data[sc].tuple.is_some() || !cls.data[sc].variants.is_empty()) { layout(cls, sc, memo, busy) } else { None };
+                match inner {
+                    Some(l) => {
+                        vs.push(Slot::Nested { at: vw.len(), lay: l.clone() });
+                        vw.extend(l.words.iter().copied());
+                        vp.extend(l.words.iter().map(|_| true));
+                    }
+                    None => {
+                        vs.push(Slot::Leaf(vw.len()));
+                        vw.push(ty);
+                        vp.push(false);
+                    }
+                }
+            }
+            // Over the words so far where every type agrees (each leaf a
+            // word holds still goes in it), else after them.
+            let over = vw.iter().enumerate().all(|(k, &w)| {
+                k >= words.len()
+                    || words[k] == w
+                    || !pinned[k] && !vp[k] && union_word(words[k], w).is_some_and(|u| fits(u, w) && held[k].iter().all(|&t| fits(u, t)))
+            });
+            let base = if over { 0 } else { words.len() };
+            for (k, &w) in vw.iter().enumerate() {
+                let at = base + k;
+                if at < words.len() {
+                    words[at] = union_word(words[at], w).expect("agreeing words");
+                    used[at] += 1;
+                    pinned[at] |= vp[k];
+                    held[at].push(w);
+                } else {
+                    words.push(w);
+                    used.push(1);
+                    pinned.push(vp[k]);
+                    held.push(vec![w]);
+                }
+            }
+            let shift = |s: &Slot| match s {
+                Slot::Leaf(at) => Slot::Leaf(base + at),
+                Slot::Nested { at, lay } => Slot::Nested { at: base + at, lay: lay.clone() },
+            };
+            placed.insert(tag, vs.iter().map(shift).collect::<Vec<_>>());
+        }
+        // A word not every variant fills holds zero in the others.
+        let mut ok = true;
+        for (k, w) in words.iter_mut().enumerate() {
+            if used[k] < variants.len() && !matches!(*w, MirTy::I64 | MirTy::F64 | MirTy::Bool | MirTy::MaybeObj | MirTy::NicheOpt) {
+                match union_word(*w, MirTy::I64) {
+                    Some(u) if !pinned[k] && held[k].iter().all(|&t| fits(u, t)) => *w = u,
+                    _ => ok = false,
+                }
+            }
+        }
+        // A nested payload's words keep its own types: its reads and
+        // φs are its words'.
+        ok &= placed.values().flatten().all(|s| match s {
+            Slot::Nested { at, lay } => words[*at..*at + lay.words.len()] == lay.words[..],
+            Slot::Leaf(_) => true,
+        });
+        words.push(MirTy::I64);
+        if ok && (2..=MAX_WORDS).contains(&words.len()) {
+            return Some(Rc::new(Lay { words, slots: Vec::new(), niche: false, res: None, variants: Some(placed), kind: MirAllocKind::TUPLE, kinds: 0, rebuild: false }));
+        }
+    }
+    None
+}
+
+/// Where payload `slot` of the variant `tag` names is in enum `lay`'s words.
+fn vslot_of<'l>(lay: &'l Lay, tag: &VTag, slot: usize) -> Option<&'l Slot> {
+    let vs = lay.variants.as_ref()?;
+    let tags: Vec<u32> = vs.keys().copied().collect();
+    vs.get(&tag.among(&tags)?)?.get(slot)
 }
 
 /// The leaf words of `lay`, its words from `base` on, at any depth (not a
@@ -947,7 +1128,11 @@ impl<'a> Program<'a> {
                                 (c, item_ty(f.ty(*e), word), word)
                             })
                             .collect();
-                        let t = cls.fresh(Class { tuple: Some(Tuple { slots, kind: *kind }), ..Class::default() });
+                        let t = Tuple { slots, kind: *kind };
+                        let t = match *kind {
+                            MirAllocKind::Enum { tag } if *kind != MirAllocKind::TUPLE => cls.fresh(Class { variants: BTreeMap::from([(tag, t)]), ..Class::default() }),
+                            _ => cls.fresh(Class { tuple: Some(t), ..Class::default() }),
+                        };
                         cls.unify(id, t);
                     }
                     Src::Opaque => {
@@ -958,11 +1143,6 @@ impl<'a> Program<'a> {
                     Src::Err { payload } => {
                         let e = cls.fresh(Class { fixed: true, ..Class::default() });
                         let r = cls.fresh(Class { res: Some(true), err: Some((e, f.ty(*payload))), ..Class::default() });
-                        cls.unify(id, r);
-                    }
-                    Src::Variant { tag, payload } => {
-                        let e = cls.fresh(Class { fixed: true, ..Class::default() });
-                        let r = cls.fresh(Class { err: Some((e, f.ty(*payload))), err_tag: Some(*tag), ..Class::default() });
                         cls.unify(id, r);
                     }
                     _ => {}
@@ -988,22 +1168,29 @@ impl<'a> Program<'a> {
         }
         // An item load's node is its parent's item, once the parent's
         // tuple is known (an item of an item waits for its parent's).
-        let mut pending: Vec<(usize, usize, usize, usize)> = Vec::new();
+        let mut pending: Vec<(usize, usize, usize, usize, Option<&VTag>)> = Vec::new();
         for (bi, b) in info.iter().enumerate() {
             for (n, node) in b.nodes.iter().enumerate() {
                 if let Some((parent, slot)) = node.src.item() {
-                    pending.push((bi, n, parent, slot));
+                    pending.push((bi, n, parent, slot, None));
+                }
+                if let Src::VItem { parent, ref tag, slot } = node.src {
+                    pending.push((bi, n, parent, slot, Some(tag)));
                 }
             }
         }
         loop {
             let before = pending.len();
-            pending.retain(|&(bi, n, parent, slot)| {
+            pending.retain(|&(bi, n, parent, slot, tag)| {
                 let p = cls.of(Key::Node(bi, parent));
-                if cls.data[p].tuple.is_none() {
+                if cls.data[p].tuple.is_none() && cls.data[p].variants.is_empty() {
                     return true;
                 }
-                match cls.slot(p, slot) {
+                let s = match tag {
+                    Some(tag) => cls.vslot(p, tag, slot),
+                    None => cls.slot(p, slot),
+                };
+                match s {
                     Some(s) => {
                         let k = cls.id(Key::Node(bi, n));
                         cls.unify(k, s);
@@ -1027,10 +1214,12 @@ impl<'a> Program<'a> {
                     cls.data[c].fixed = true;
                 }
                 for u in &node.uses {
-                    if let Use::Load { dest, slot } = *u
-                        && !b.member.contains_key(&dest)
-                        && let Some(s) = cls.slot(c, slot)
-                    {
+                    let s = match u {
+                        Use::Load { dest, slot } if !b.member.contains_key(dest) => cls.slot(c, *slot),
+                        Use::VLoad { dest, tag, slot } if !b.member.contains_key(dest) => cls.vslot(c, tag, *slot),
+                        _ => None,
+                    };
+                    if let Some(s) = s {
                         cls.data[s].fixed = true;
                     }
                 }
@@ -1073,6 +1262,12 @@ impl<'a> Program<'a> {
         self.lay[b][n].as_ref().is_some_and(|l| matches!(l.slots.get(slot), Some(Slot::Nested { .. })))
     }
 
+    /// Payload `slot` of variant `tag` of node `n` of body `b`, an enum, is
+    /// nested in its words.
+    fn vnested(&self, b: usize, n: usize, tag: &VTag, slot: usize) -> bool {
+        self.lay[b][n].as_ref().is_some_and(|l| matches!(vslot_of(l, tag, slot), Some(Slot::Nested { .. })))
+    }
+
     /// Whether node `n` of body `b` keeps no object when `b` runs as `ctx`.
     fn node_ok(&self, b: usize, ctx: usize, n: usize) -> bool {
         let node = &self.info[b].nodes[n];
@@ -1083,19 +1278,23 @@ impl<'a> Program<'a> {
         let body = &self.info[b];
         let f = &self.bodies[b].mir;
         let viable = |m: usize| self.viable[ctx][b][m];
+        let slot_ok = |s: &Slot, e: &ValueId| match s {
+            Slot::Leaf(at) => fits(lay.words[*at], f.ty(*e)),
+            Slot::Nested { .. } => body.member.get(e).is_some_and(|&m| viable(m)),
+        };
         let src = match node.src {
-            Src::Alloc { ref items, .. } => lay.slots.iter().zip(items).all(|(s, e)| match s {
-                Slot::Leaf(at) => fits(lay.words[*at], f.ty(*e)),
-                Slot::Nested { .. } => body.member.get(e).is_some_and(|&m| viable(m)),
-            }),
+            Src::Alloc { ref items, kind, .. } if kind != MirAllocKind::TUPLE => match (kind, lay.variants.as_ref()) {
+                (MirAllocKind::Enum { tag }, Some(vs)) => vs.get(&tag).is_some_and(|slots| slots.len() == items.len() && slots.iter().zip(items).all(|(s, e)| slot_ok(s, e))),
+                _ => false,
+            },
+            Src::Alloc { ref items, .. } => lay.variants.is_none() && lay.slots.iter().zip(items).all(|(s, e)| slot_ok(s, e)),
             Src::Param(j) => ctx == TWIN && self.param_w[b][j],
             Src::Call(c) => self.switch[ctx][b][c] && body.calls[c].callee.is_some_and(|t| self.ret_w[t]),
             Src::Phi(ref args) => args.iter().all(|(_, a)| body.member.get(a).is_some_and(|&m| viable(m))),
             Src::Item { parent, slot } => viable(parent) && self.nested(b, parent, slot),
             Src::None => lay.niche,
-            Src::Err { payload } => lay.boxed.is_none() && lay.res.is_some_and(|at| union_word(lay.words[at], f.ty(payload)) == Some(lay.words[at])),
-            Src::Variant { tag, payload } => lay.boxed.is_some_and(|(_, e)| e == tag) && lay.res.is_some_and(|at| union_word(lay.words[at], f.ty(payload)) == Some(lay.words[at])),
-            Src::OkOf { parent } => viable(parent) && self.lay[b][parent].as_ref().is_some_and(|l| l.boxed.is_some()) && self.nested(b, parent, 0),
+            Src::Err { payload } => lay.res.is_some_and(|at| union_word(lay.words[at], f.ty(payload)) == Some(lay.words[at])),
+            Src::VItem { parent, ref tag, slot } => viable(parent) && self.vnested(b, parent, tag, slot),
             Src::ErrOf { .. } | Src::Opaque => false,
         };
         // An item `slot` read into `dest`.
@@ -1104,13 +1303,19 @@ impl<'a> Program<'a> {
             Some(Slot::Nested { .. }) => body.member.get(&dest).is_some_and(|&m| viable(m)),
             None => false,
         };
+        // Payload `slot` of variant `tag` read into `dest`.
+        let vitem = |tag: &VTag, slot: usize, dest: ValueId| match vslot_of(lay, tag, slot) {
+            Some(Slot::Leaf(at)) => fits(lay.words[*at], f.ty(dest)),
+            Some(Slot::Nested { .. }) => body.member.get(&dest).is_some_and(|&m| viable(m)),
+            None => false,
+        };
         src && node.uses.iter().all(|u| match *u {
-            // A boxed enum's words are read by variant, not by item.
-            Use::Load { dest, slot } => lay.boxed.is_none() && item(slot, dest),
-            Use::Payload { dest } => lay.boxed.is_some() && item(0, dest),
-            Use::Match { tag, .. } => lay.boxed.is_some_and(|(ok, e)| tag == ok || tag == e),
+            // An enum's words are read by variant, a tuple's by item.
+            Use::Load { dest, slot } => lay.variants.is_none() && item(slot, dest),
+            Use::VLoad { dest, ref tag, slot } => vitem(tag, slot, dest),
+            Use::Match { tag, .. } => lay.variants.as_ref().is_some_and(|vs| vs.contains_key(&tag)),
             Use::Test => lay.niche,
-            Use::ErrBit { .. } => lay.boxed.is_none() && lay.res.is_some(),
+            Use::ErrBit { .. } => lay.res.is_some(),
             Use::ErrPayload { dest } => lay.res.is_some_and(|at| MirCastKind::Word.allows(lay.words[at], f.ty(dest)) || lay.words[at].word_class() == f.ty(dest).word_class()),
             // An `Err`'s payload is a word of its own, not taken apart.
             Use::ErrIn { .. } => false,
@@ -1118,6 +1323,7 @@ impl<'a> Program<'a> {
             Use::Ret => ctx == TWIN && self.ret_w[b],
             Use::Phi(p) => viable(p),
             Use::Within { parent, slot } => viable(parent) && self.nested(b, parent, slot),
+            Use::VWithin { parent, tag, slot } => viable(parent) && self.vnested(b, parent, &VTag::Is(tag), slot),
             Use::Drop { .. } => true,
         })
     }
@@ -1313,10 +1519,9 @@ impl<'a> Program<'a> {
                     }
                     node_words.insert(n, ws);
                 }
-                // An `Err` (a boxed enum's number variant): its payload in
-                // the word it shares, zeros in the `Ok`'s others, a `false`
-                // flag.
-                Src::Err { payload } | Src::Variant { payload, .. } => {
+                // An `Err`: its payload in the word it shares, zeros in the
+                // `Ok`'s others, a `false` flag.
+                Src::Err { payload } => {
                     let l = lay(n);
                     let share = l.res.expect("a Result's shared word");
                     let mut out = Vec::new();
@@ -1346,6 +1551,47 @@ impl<'a> Program<'a> {
                 }
                 let l = lay(n);
                 let ws = match &node.src {
+                    // A variant: its payload's words where it puts them,
+                    // zeros in the rest, its tag last.
+                    Src::Alloc { items, kind: MirAllocKind::Enum { tag }, .. } if l.variants.is_some() => {
+                        let slots = &l.variants.as_ref().expect("an enum's variants")[tag];
+                        let mut out = Vec::new();
+                        let mut ws: Vec<Option<ValueId>> = vec![None; l.words.len()];
+                        let mut ready = true;
+                        for (s, e) in slots.iter().zip(items) {
+                            match s {
+                                Slot::Leaf(k) => ws[*k] = Some(as_word(&mut f, *e, l.words[*k], &mut out)),
+                                Slot::Nested { at: off, .. } => match node_words.get(&info.member[e]) {
+                                    Some(inner) => {
+                                        for (k, &w) in inner.iter().enumerate() {
+                                            ws[off + k] = Some(w);
+                                        }
+                                    }
+                                    None => ready = false,
+                                },
+                            }
+                        }
+                        if !ready {
+                            continue;
+                        }
+                        let last = l.words.len() - 1;
+                        let ws: Vec<ValueId> = ws
+                            .into_iter()
+                            .enumerate()
+                            .map(|(k, w)| match w {
+                                Some(w) => w,
+                                None => {
+                                    let t = l.words[k];
+                                    let z = new_value(&mut f, t);
+                                    let c = if k == last { MirConst::I64(i64::from(*tag)) } else { zero(t) };
+                                    out.push(MirInst::Const { dest: z, c });
+                                    z
+                                }
+                            })
+                            .collect();
+                        at.entry(node.members[0]).or_default().extend(out);
+                        ws
+                    }
                     Src::Alloc { items, .. } => {
                         let mut ws = Vec::with_capacity(l.words.len());
                         let mut ready = true;
@@ -1378,7 +1624,14 @@ impl<'a> Program<'a> {
                         }
                         ws
                     }
-                    Src::Item { .. } | Src::OkOf { .. } => {
+                    Src::VItem { parent, tag, slot } => {
+                        let Some(pw) = node_words.get(parent) else { continue };
+                        let Some(Slot::Nested { at: off, lay: inner }) = vslot_of(&lay(*parent), tag, *slot).cloned() else {
+                            unreachable!("a dissolved payload is nested in its enum's words")
+                        };
+                        pw[off..off + inner.words.len()].to_vec()
+                    }
+                    Src::Item { .. } => {
                         let (parent, slot) = node.src.item().expect("an item");
                         let Some(pw) = node_words.get(&parent) else { continue };
                         let Some(Slot::Nested { at: off, lay: inner }) = lay(parent).slots.get(slot).cloned() else {
@@ -1403,13 +1656,13 @@ impl<'a> Program<'a> {
             let l = lay(n);
             for u in &node.uses {
                 match *u {
-                    Use::Load { .. } | Use::Payload { .. } => {
-                        let (dest, slot) = match *u {
-                            Use::Load { dest, slot } => (dest, slot),
-                            Use::Payload { dest } => (dest, 0),
+                    Use::Load { .. } | Use::VLoad { .. } => {
+                        let (dest, s) = match u {
+                            Use::Load { dest, slot } => (*dest, &l.slots[*slot]),
+                            Use::VLoad { dest, tag, slot } => (*dest, vslot_of(&l, tag, *slot).expect("a variant's payload")),
                             _ => unreachable!("an item read"),
                         };
-                        if let Slot::Leaf(i) = l.slots[slot] {
+                        if let Slot::Leaf(i) = *s {
                             let w = node_words[&n][i];
                             let to = f.ty(dest);
                             if f.ty(w).word_class() == to.word_class() {
@@ -1441,14 +1694,16 @@ impl<'a> Program<'a> {
                         }
                         gone.insert(dest);
                     }
-                    // A match on the variant: a branch on the flag, `true`
-                    // for the tuple variant.
+                    // A match on the variant: a branch on its tag word.
                     Use::Match { block, tag } => {
-                        let (ok, _) = l.boxed.expect("a boxed enum's variants");
-                        let flag = *node_words[&n].last().expect("a boxed enum's flag");
+                        let word = *node_words[&n].last().expect("an enum's tag word");
                         let Some(Terminator::JumpIfMatch { taken, not_taken, .. }) = f.blocks[block].term else { unreachable!("a match's terminator") };
-                        let (taken, not_taken) = if tag == ok { (taken, not_taken) } else { (not_taken, taken) };
-                        f.blocks[block].term = Some(Terminator::Br { cond: flag, taken, not_taken });
+                        let k = new_value(&mut f, MirTy::I64);
+                        let cond = new_value(&mut f, MirTy::Bool);
+                        let c = tail.entry(block).or_default();
+                        c.push(MirInst::Const { dest: k, c: MirConst::I64(i64::from(tag)) });
+                        c.push(MirInst::Cmp { dest: cond, op: MirCmpOp::Eq, ty: MirTy::I64, lhs: word, rhs: k });
+                        f.blocks[block].term = Some(Terminator::Br { cond, taken, not_taken });
                     }
                     Use::Drop { dest, keep } => {
                         gone.insert(dest);
@@ -1837,7 +2092,7 @@ mod tests {
         let r = m.ins_binop(MirBinOp::Add, r1, r2).unwrap();
         let mut bodies = vec![first, main_of(m, r)];
         assert_eq!(wide_call_twins(&mut bodies), 2);
-        // Three `Ok` words, one shared with the `Err` payload, and a flag.
+        // Three `Ok` words, one shared with the `Err` payload, and a tag.
         assert_eq!(params_of(&bodies, "first$words"), 4);
         assert_eq!(allocs(&bodies[1].mir), 0);
         let twin = bodies.iter().find(|b| b.name == "first$words").unwrap();
@@ -1846,7 +2101,7 @@ mod tests {
     }
 
     #[test]
-    fn a_boxed_result_with_a_number_err_goes_as_its_words_and_a_flag() {
+    fn a_boxed_result_with_a_number_err_goes_as_its_words_and_a_tag() {
         // total(r) = match r { Ok(t) => t.0 + t.1 + t.2, Err(e) => e },
         // called with an `Ok` of a fresh tuple and with an `Err` of a number.
         let mut b = MirBuilder::new("total");
@@ -1876,10 +2131,56 @@ mod tests {
         let r = m.ins_binop(MirBinOp::Add, r1, r2).unwrap();
         let mut bodies = vec![total, main_of(m, r)];
         assert_eq!(wide_call_twins(&mut bodies), 2);
-        // Three `Ok` words, one shared with the `Err` payload, and a flag.
+        // Three `Ok` words, one shared with the `Err` payload, and a tag.
         assert_eq!(params_of(&bodies, "total$words"), 4);
         assert_eq!(allocs(&bodies[1].mir), 0);
         let twin = bodies.iter().find(|b| b.name == "total$words").unwrap();
+        assert!(twin.mir.blocks.iter().all(|b| !matches!(b.term, Some(Terminator::JumpIfMatch { .. }))));
+        twin.mir.verify().unwrap();
+        bodies[1].mir.verify().unwrap();
+    }
+
+    #[test]
+    fn an_enum_of_three_variants_goes_as_its_overlaid_words_and_a_tag() {
+        // pick(e) = match e { A(x, y) => x + y, B(f) => 1, C => 0 }, called
+        // with each variant; `A`'s first word and `B`'s float share a word.
+        let mut b = MirBuilder::new("pick");
+        let e = b.add_param(MirTy::HeapRef).unwrap();
+        let (a, not_a, bb, c) = (b.create_block(), b.create_block(), b.create_block(), b.create_block());
+        let x = b.ins_match_payload(e, 0, MirTy::I64).unwrap();
+        let y = b.ins_match_payload(e, 1, MirTy::I64).unwrap();
+        b.jump_if_match(e, 0, vec![x, y], a, not_a).unwrap();
+        b.switch_to_block(not_a);
+        let f = b.ins_match_payload(e, 0, MirTy::F64).unwrap();
+        b.jump_if_match(e, 1, vec![f], bb, c).unwrap();
+        b.switch_to_block(bb);
+        let one = b.ins_const(MirConst::I64(1)).unwrap();
+        b.set_ret_ty(MirTy::I64);
+        b.ret(Some(one)).unwrap();
+        b.switch_to_block(c);
+        let zero = b.ins_const(MirConst::I64(0)).unwrap();
+        b.ret(Some(zero)).unwrap();
+        b.switch_to_block(a);
+        let s = b.ins_binop(MirBinOp::Add, x, y).unwrap();
+        b.ret(Some(s)).unwrap();
+        let pick = NativeBody { name: "pick".into(), entry: Some(Label(1)), mir: b.finish().unwrap() };
+        let mut m = MirBuilder::new("main");
+        let n = m.add_param(MirTy::I64).unwrap();
+        let fl = m.ins_const(MirConst::F64(1.5f64.to_bits())).unwrap();
+        let av = m.ins_alloc_kinds(MirAllocKind::Enum { tag: 0 }, vec![n, n], kinds(&[common::WORD_SCALAR, common::WORD_SCALAR])).unwrap();
+        let (r1, _) = m.ins_call(Label(1), vec![av], &word_abi(1, MirTy::I64)).unwrap();
+        let bv = m.ins_alloc_kinds(MirAllocKind::Enum { tag: 1 }, vec![fl], kinds(&[common::WORD_SCALAR])).unwrap();
+        let (r2, _) = m.ins_call(Label(1), vec![bv], &word_abi(1, MirTy::I64)).unwrap();
+        let cv = m.ins_alloc_kinds(MirAllocKind::Enum { tag: 2 }, vec![], kinds(&[])).unwrap();
+        let (r3, _) = m.ins_call(Label(1), vec![cv], &word_abi(1, MirTy::I64)).unwrap();
+        let r = m.ins_binop(MirBinOp::Add, r1, r2).unwrap();
+        let r = m.ins_binop(MirBinOp::Add, r, r3).unwrap();
+        let mut bodies = vec![pick, main_of(m, r)];
+        assert_eq!(wide_call_twins(&mut bodies), 3);
+        // `A`'s two words (the first shared with `B`'s) and a tag.
+        assert_eq!(params_of(&bodies, "pick$words"), 3);
+        assert_eq!(allocs(&bodies[1].mir), 0);
+        let twin = bodies.iter().find(|b| b.name == "pick$words").unwrap();
         assert!(twin.mir.blocks.iter().all(|b| !matches!(b.term, Some(Terminator::JumpIfMatch { .. }))));
         twin.mir.verify().unwrap();
         bodies[1].mir.verify().unwrap();
