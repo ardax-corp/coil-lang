@@ -257,3 +257,70 @@ fn corner_sum() -> int {
 test("a method's generator left early") {
     assert!(corner_sum() == 56);
 }
+
+gen fn spans(int n) -> coroutine<(int, float)> {
+    let i = 1;
+    while i <= n {
+        yield (i, (i as float) / 4.0);
+        i += 1;
+    }
+}
+
+fn spans_from(int n) -> coroutine<(int, float)> {
+    if n < 0 {
+        return spans(0);
+    }
+    return spans(n);
+}
+
+fn span_total(coroutine<(int, float)> g) -> float {
+    let total = 0.0;
+    for (i, x) in g {
+        total += (i as float) * x;
+    }
+    return total;
+}
+
+fn span_outer(coroutine<(int, float)> g) -> float {
+    return span_total(g) + 1.0;
+}
+
+fn handed() -> float {
+    return span_total(spans_from(3)) + span_outer(spans(2)) * 100.0;
+}
+
+test("a generator returned from a function and passed to others") {
+    assert!(handed() == 3.5 + 225.0);
+}
+
+gen fn odd_pairs(int n) -> coroutine<(int, int)> {
+    let i = 1;
+    while i < n {
+        yield (i, i * i);
+        i += 2;
+    }
+}
+
+gen fn tens(int n) -> coroutine<(int, int)> {
+    let i = 0;
+    while i < n {
+        yield (i, i * 10);
+        i += 1;
+    }
+}
+
+fn pair_count(coroutine<(int, int)> g) -> int {
+    let sum = 0;
+    for (a, b) in g {
+        sum += a + b;
+    }
+    return sum;
+}
+
+fn two_producers() -> int {
+    return pair_count(tens(3)) * 1000 + pair_count(odd_pairs(6));
+}
+
+test("one function resumes two generators") {
+    assert!(two_producers() == 33044);
+}
