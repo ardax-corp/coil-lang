@@ -13,6 +13,7 @@
 //! piece: `docs/internals/mir.md`.
 
 pub mod alloc_census;
+pub mod frame_slots;
 mod box_report;
 mod builder;
 mod bulk;
