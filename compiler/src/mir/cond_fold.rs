@@ -25,6 +25,9 @@ use crate::bodies::Label;
 
 use super::{BlockId, MirCmpOp, MirConst, MirFunc, MirInst, MirTy, Terminator, ValueId};
 
+/// An `int` φ: its block and its inputs (predecessor, value).
+type Phi = (BlockId, Vec<(BlockId, ValueId)>);
+
 /// What an edge proves.
 #[derive(Clone, Copy, Debug)]
 enum Fact {
@@ -95,7 +98,7 @@ struct Analysis {
     cmps: HashMap<ValueId, (MirCmpOp, ValueId, ValueId)>,
     facts: Vec<(BlockId, Fact)>,
     edges: HashMap<(BlockId, BlockId), Vec<Fact>>,
-    phis: HashMap<ValueId, (BlockId, Vec<(BlockId, ValueId)>)>,
+    phis: HashMap<ValueId, Phi>,
     seeds: HashMap<ValueId, Range>,
     dom: Dominators,
 }
@@ -139,7 +142,7 @@ impl Analysis {
                 edges.insert((b.id, to), proved);
             }
         }
-        let mut phis: HashMap<ValueId, (BlockId, Vec<(BlockId, ValueId)>)> = HashMap::new();
+        let mut phis: HashMap<ValueId, Phi> = HashMap::new();
         for b in &f.blocks {
             for inst in &b.insts {
                 if let MirInst::Phi { dest, ty: MirTy::I64, args } = inst {
@@ -328,7 +331,7 @@ const PHI_DEPTH: u32 = 3;
 struct Ranges<'a> {
     consts: &'a HashMap<ValueId, i64>,
     /// Each `int` φ: its block and inputs.
-    phis: &'a HashMap<ValueId, (BlockId, Vec<(BlockId, ValueId)>)>,
+    phis: &'a HashMap<ValueId, Phi>,
     edges: &'a HashMap<(BlockId, BlockId), Vec<Fact>>,
     facts: &'a [(BlockId, Fact)],
     /// What calls are known to return.
