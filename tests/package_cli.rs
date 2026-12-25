@@ -1489,6 +1489,30 @@ int main(void) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A Windows object keeps its constants in shared sections: a COFF
+    /// header counts sections in 16 bits, and a section for each string
+    /// wrapped that count in a large program (#3653). 300 more constants
+    /// add no section.
+    #[test]
+    fn a_coff_object_has_no_section_per_constant() {
+        let sections = |n: usize| {
+            let dir = temp_dir(&format!("coff_sections_{n}"));
+            let obj = dir.join("app.obj");
+            let mut src = String::from("use io::sync::println;\nfn main() {\n");
+            for i in 0..n {
+                src.push_str(&format!("    let _ = println(\"constant number {i}\");\n"));
+            }
+            src.push_str("}\n");
+            let o = package_to(&dir, &obj, &src, &["--target", "x86_64-pc-windows-gnu", "--emit", "obj"]);
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            let bytes = std::fs::read(&obj).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            u16::from_le_bytes([bytes[2], bytes[3]])
+        };
+        let (one, many) = (sections(1), sections(300));
+        assert!(many < one + 50, "{one} sections with 1 constant, {many} with 300");
+    }
+
     /// An executable that keeps its debug info describes each function's
     /// named locals with their types, so a native debugger prints them: an
     /// `int` as a number, a class instance as a pointer to its class
