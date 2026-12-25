@@ -232,8 +232,32 @@ pub fn capture_native_bodies<'a>(bodies: impl Iterator<Item = (&'a str, Option<L
             if !raw && opts.mir_loop {
                 hoist_across_calls(&mut capture.bodies[first..]);
             }
+            if !raw && opts.mir_fold {
+                fold_call_results(&mut capture.bodies, first);
+            }
         }
     });
+}
+
+/// What a direct call returns, where every return of its callee is
+/// bounded (a checked `ensures result >= 0`, a constant on each path):
+/// the caller's compares of that result fold ([`super::cond_fold_with`]).
+/// Callees come from every body captured so far; only the new ones
+/// (`first..`) change. A body a debugger or a generator keeps as lowered
+/// stays as it is.
+fn fold_call_results(bodies: &mut [NativeBody], first: usize) {
+    let returns: HashMap<Label, (i64, i64)> = bodies
+        .iter()
+        .filter_map(|b| Some((b.entry?, super::return_range(&b.mir)?)))
+        .collect();
+    if returns.is_empty() {
+        return;
+    }
+    for body in &mut bodies[first..] {
+        if optimizable(&body.mir) && super::cond_fold_with(&mut body.mir, &returns) > 0 {
+            super::specialize::check_after(&body.mir, "cond_fold (call results)");
+        }
+    }
 }
 
 /// A field may stay unchanged even when its value is used by impure

@@ -8,6 +8,7 @@ pub mod bare_cases;
 pub mod class_facts;
 pub mod const_eval;
 pub mod control_flow;
+pub mod covered_checks;
 pub mod def_id;
 pub mod env;
 pub mod fn_value_escape;
