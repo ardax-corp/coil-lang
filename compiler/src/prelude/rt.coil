@@ -25242,17 +25242,24 @@ fn sig_thread(int ctx) -> int {
 // 0, or why signal `sig` cannot be handled (`SIG_*`).
 #[no_alloc]
 fn sig_check(int sig) -> int {
-    if sig <= 0 || sig > 64 || sig_handler(sig) == -1 {
+    if sig <= 0 || sig > 64 {
         return SIG_UNSUPPORTED;
     }
-    if sig == 9 ||
-       sig == SIGNAL_STOP ||
-       sig == 11 ||
-       sig == SIGNAL_BUS ||
-       sig == 8 ||
-       sig == 4 ||
-       sig == 5 {
-        return SIG_FORBIDDEN;
+    // Before the system is asked: macOS's `sigaction` fails (`EINVAL`) for
+    // `SIGKILL` and `SIGSTOP` even when it only reads their action.
+    comptime if target::os() != "windows" {
+        if sig == 9 ||
+           sig == SIGNAL_STOP ||
+           sig == 11 ||
+           sig == SIGNAL_BUS ||
+           sig == 8 ||
+           sig == 4 ||
+           sig == 5 {
+            return SIG_FORBIDDEN;
+        }
+    }
+    if sig_handler(sig) == -1 {
+        return SIG_UNSUPPORTED;
     }
     return 0;
 }

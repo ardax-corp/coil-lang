@@ -1,0 +1,9 @@
+// A macro argument is source text, gated only once the macro's output is
+// parsed: a `target` call through a module alias must be resolved there too.
+use target as t;
+use tests::assert;
+
+test("alias inside a macro argument") {
+    assert!(t::arch() != "");
+    assert!(t::pointer_width() == 32 || t::pointer_width() == 64);
+}

@@ -535,18 +535,37 @@ fn fold_through(b: &mut HirBody, stmts: &[HirId], i: usize, tail: Option<HirId>,
     let s = stmts[i];
     push_into_branches(b, s)?;
     let rest = &stmts[i + 1..];
+    // Every branch that falls through after the first takes a copy of
+    // `rest` and `tail`. Take the copies now: folding the first branch
+    // rewrites the originals in place (a later guard gets the code after
+    // it), and a copy of that would run the code twice (#3621).
+    let branches: Vec<HirId> = match b.expr(s).kind.clone() {
+        HirKind::If { then, els, .. } => std::iter::once(then).chain(els).collect(),
+        HirKind::Match { arms, .. } => arms.iter().map(|a| a.body).collect(),
+        _ => return None,
+    };
+    let mut through = branches.iter().filter(|&&br| !exits(b, br)).count();
+    if matches!(b.expr(s).kind, HirKind::If { els: None, .. }) {
+        through += 1;
+    }
+    let mut copies: Vec<(Vec<HirId>, Option<HirId>)> = (1..through)
+        .map(|_| {
+            let r = rest.iter().map(|&x| deep_copy(b, x)).collect();
+            (r, tail.map(|t| deep_copy(b, t)))
+        })
+        .collect();
     let mut used = false;
     let kind = match b.expr(s).kind.clone() {
         HirKind::If { cond, then, els } => {
             if has_return(b, cond) {
                 return None;
             }
-            let then = fold_rest(b, then, rest, tail, &mut used, folded)?;
+            let then = fold_rest(b, then, rest, tail, &mut used, &mut copies, folded)?;
             let els = match els {
-                Some(e) => fold_rest(b, e, rest, tail, &mut used, folded)?,
+                Some(e) => fold_rest(b, e, rest, tail, &mut used, &mut copies, folded)?,
                 None => {
                     let empty = push_block(b, Vec::new(), None, Some(ty::unit()), span);
-                    fold_rest(b, empty, rest, tail, &mut used, folded)?
+                    fold_rest(b, empty, rest, tail, &mut used, &mut copies, folded)?
                 }
             };
             HirKind::If { cond, then, els: Some(els) }
@@ -556,7 +575,7 @@ fn fold_through(b: &mut HirBody, stmts: &[HirId], i: usize, tail: Option<HirId>,
                 return None;
             }
             for arm in &mut arms {
-                arm.body = fold_rest(b, arm.body, rest, tail, &mut used, folded)?;
+                arm.body = fold_rest(b, arm.body, rest, tail, &mut used, &mut copies, folded)?;
             }
             HirKind::Match { scrutinee, arms }
         }
@@ -570,8 +589,16 @@ fn fold_through(b: &mut HirBody, stmts: &[HirId], i: usize, tail: Option<HirId>,
 
 /// `branch`, then (unless it always exits) `rest` and `tail`, folded to the
 /// function's value. `used`: an earlier branch took the originals, so this
-/// one takes a copy.
-fn fold_rest(b: &mut HirBody, branch: HirId, rest: &[HirId], tail: Option<HirId>, used: &mut bool, folded: &mut usize) -> Option<HirId> {
+/// one takes one of `copies`, made before any branch folded.
+fn fold_rest(
+    b: &mut HirBody,
+    branch: HirId,
+    rest: &[HirId],
+    tail: Option<HirId>,
+    used: &mut bool,
+    copies: &mut Vec<(Vec<HirId>, Option<HirId>)>,
+    folded: &mut usize,
+) -> Option<HirId> {
     let mut all = match b.expr(branch).kind.clone() {
         HirKind::Block { stmts, tail: t } => stmts.into_iter().chain(t).collect(),
         _ => vec![branch],
@@ -579,8 +606,9 @@ fn fold_rest(b: &mut HirBody, branch: HirId, rest: &[HirId], tail: Option<HirId>
     let mut tail = tail;
     if !exits(b, branch) {
         if std::mem::replace(used, true) {
-            all.extend(rest.iter().map(|&x| deep_copy(b, x)));
-            tail = tail.map(|t| deep_copy(b, t));
+            let (r, t) = copies.pop()?;
+            all.extend(r);
+            tail = t;
         } else {
             all.extend_from_slice(rest);
         }

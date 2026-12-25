@@ -524,7 +524,9 @@ pub fn unpack_struct_into(heap: &mut Heap, record: Value, id: u32, layouts: &[CS
                     gc.as_mut().set_slot(slot, new);
                     heap.rc_drop(old);
                 }
-                // A field that lent data keeps it.
+                // A field that lent data keeps it, and so does a string:
+                // its C text was lent for the call.
+                FfiType::String => {}
                 fty if common::is_lend_field(fty.tag()) => {}
                 _ => {
                     let (v, _) = read_field_bytes(buf, at, *fty, heap, layouts).ok()?;
@@ -543,8 +545,17 @@ fn field_byte_size(fty: FfiType, layouts: &[CStructLayout]) -> Result<usize, Ffi
         FfiType::Int32 | FfiType::UInt32 | FfiType::Float32 => 4,
         FfiType::Int16 | FfiType::UInt16 => 2,
         FfiType::Int8 | FfiType::UInt8 | FfiType::Bool => 1,
-        // A field that lends data is a C pointer.
-        FfiType::StructRef(_) | FfiType::ConstStructs(_) | FfiType::Ints(_) | FfiType::ConstBytes | FfiType::Floats32 | FfiType::Strings => 8,
+        // A field that lends data, C text or an opaque pointer is a C
+        // pointer.
+        FfiType::StructRef(_)
+        | FfiType::ConstStructs(_)
+        | FfiType::Ints(_)
+        | FfiType::ConstBytes
+        | FfiType::Floats32
+        | FfiType::Strings
+        | FfiType::String
+        | FfiType::Ptr
+        | FfiType::Callback(_) => 8,
         FfiType::Struct(id) => {
             let layout = layouts
                 .get(id as usize)
@@ -593,6 +604,21 @@ fn read_field_bytes(
         FfiType::Int8 => Value::from(slice[0] as i8 as i64),
         FfiType::UInt8 => Value::from(slice[0] as i64),
         FfiType::Bool => Value::from(slice[0] != 0),
+        // C text, copied into a new string; a null one is empty, as the
+        // runtime written in Coil makes it (#3533).
+        FfiType::String => {
+            let p = u64::from_ne_bytes(slice.try_into().unwrap());
+            let text = if p == 0 {
+                std::borrow::Cow::Borrowed("")
+            } else {
+                // SAFETY: C put a NUL-terminated string in a `const char *`
+                // field.
+                unsafe { CStr::from_ptr(p as *const c_char) }.to_string_lossy()
+            };
+            let (obj, _gc) = heap.alloc(ObjString::from(text.as_ref()), Object::String);
+            Value::from(obj.addr())
+        }
+        FfiType::Ptr | FfiType::Callback(_) => Value::from(u64::from_ne_bytes(slice.try_into().unwrap())),
         FfiType::Struct(id) => {
             let sub = layouts
                 .get(id as usize)
@@ -632,9 +658,9 @@ fn unpack_struct(
             .get(i)
             .ok_or_else(|| FfiError::Unsupported("struct layout missing field offset".into()))?;
         let (val, _nbytes) = read_field_bytes(buf, off, *fty, heap, layouts)?;
-        // A nested record is a new object the record owns (reference
-        // counts); the allocation counted only its initial words.
-        if matches!(fty, FfiType::Struct(_) | FfiType::Array(..)) {
+        // A nested record or a string is a new object the record owns
+        // (reference counts); the allocation counted only its initial words.
+        if matches!(fty, FfiType::Struct(_) | FfiType::Array(..) | FfiType::String) {
             heap.rc_retain(val);
         }
         gc.as_mut().set_slot(struct_record_slot(layout, i), val);

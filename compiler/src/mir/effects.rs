@@ -275,6 +275,42 @@ impl MirInst {
         self.props().barrier
     }
 
+    /// May let go of an object's last owner, so a `drop` it owes comes
+    /// due: a decrement, a store of a reference over the word it replaces,
+    /// or a host native that may release what it is passed (`vec_clear`;
+    /// a leaf releases nothing, [`common::HostReach::Leaf`]). Engines run
+    /// such a `drop` right after the op, where the last owner went (#3524,
+    /// #3536).
+    pub fn may_release(&self) -> bool {
+        match self {
+            Self::RcDec { .. } | Self::RcReuse { .. } => true,
+            Self::StoreIndex { scalar, .. } | Self::HeapFieldStore { scalar, .. } => !*scalar,
+            Self::HostInvoke { native_id, .. } => {
+                !host_is_pure(*native_id) && !host_writes_nothing(*native_id) && !common::host_is_leaf(u64::from(*native_id))
+            }
+            _ => false,
+        }
+    }
+
+    /// Count bookkeeping that settles the ops before it: the poll a
+    /// [`Self::may_release`] op owes waits past it, so a word a host call
+    /// just returned has its owner (the `RcInc` after it) and a slot an
+    /// `RcReuse` kept reaches its `AllocAt` before any `drop` runs.
+    pub fn defers_release_poll(&self) -> bool {
+        matches!(
+            self,
+            Self::RcInc { .. }
+                | Self::RcDec { .. }
+                | Self::RcReuse { .. }
+                | Self::AllocAt { .. }
+                | Self::HomeStore { .. }
+                | Self::ClearWord { .. }
+                | Self::KeepAlive { .. }
+                | Self::Const { .. }
+                | Self::Cast { .. }
+        )
+    }
+
     /// Allocation or GC safepoint: specialize / native must not cross.
     pub fn is_gc_edge(&self) -> bool {
         self.props().gc_edge

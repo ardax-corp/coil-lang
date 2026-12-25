@@ -130,9 +130,44 @@ thread, held by a `Vec` made outside, a panic inside the region, a
 generator or task inside it. Gates: rc-check, the leak smoke, MIR verify,
 the memory-arena and memory-gc cells, both engines.
 
-### 6. Stack slots (after regions merge)
+### 6. Stack slots
 
 An object a callee only borrows (`Summary::escapes` / `keeps` clear for
 that argument) lives in its caller's frame. The runtime looks objects up by
 slab address in about 200 places, so it must recognise a frame object
 first; the census puts this at most 16% of json_walk's allocations.
+
+As built (*frame slots*): the runtime never sees a frame object, so it
+needs to recognise none. `mir::frame_slots` picks, after every MIR pass,
+the allocations native code may make in a stack slot of their body:
+
+- an instance or a payload variant whose words own nothing (numbers,
+  program strings, unit variants), of a type with no `drop`;
+- every use of it, and of each word it travels as (a φ, a cast, a
+  barrier's token), reads it in place: a field or payload read, a tag
+  test, a count change, a number or immortal word stored in a field native
+  code writes in place, its own early free, an unwind home only counted,
+  or an argument of a direct call (not a tail call) whose body only
+  *borrows* that parameter (`frame_slots::borrowed_params`: the same test
+  on the callee's parameter, recursive calls included, with no return);
+- none of those words is live where the allocation runs again, so a loop's
+  slot holds one object at a time;
+- its body has no `yield` and no debugger reads it.
+
+The MIR does not change. Native code writes the object's image into the
+slot with the immortal count (`Plan::frame_allocs`, `Place::Frame`), so
+every count op leaves it alone and its early free is skipped; when the
+inline allocation refuses (the gate shut) the helper makes it in the heap,
+and the same counts free it there. The interpreter and wasm keep it in the
+heap. A runtime that checks every store (debug, GC stress) gets none, nor
+do the arena and the tracing collector. `COIL_FRAME_SLOTS=0` turns them
+off; `COIL_FRAME_SLOTS=report` names each body's count.
+
+The census was right that real code has few: callgrind, AOT on the
+runtime in Coil, on against off, `json_walk` 83.8 million instructions
+down to 82.4 million (-1.6%, its `unwrap_or(JsonValue::null())`
+defaults); `csv_group`, `interp`, `json_decode`, `logparse`, `wordfreq`,
+`binary_trees`, `binary_trees_iter`, `enum_churn`, `enum_payload_walk`
+and `coro_objects` within 0.03%. The hit bench `examples/perf/frame_borrow`
+(two `Vec2`s and an enum per pass, read by `#[inline(never)]` callees):
+1.19 billion instructions down to 270 million, 81 ms to 24 ms.
