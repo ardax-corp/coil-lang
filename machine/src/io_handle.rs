@@ -139,10 +139,10 @@ impl NativeHandle {
     }
 }
 
-/// WASI cannot dup stdio, so a stdio stream owns descriptor 0, 1 or 2 itself
-/// (see `dup_stdio_file`). Closing the stream must not close the process's
-/// own stdio: swap in a descriptor that does not exist and forget the real one.
-#[cfg(target_os = "wasi")]
+/// On wasm a stdio stream owns descriptor 0, 1 or 2 itself (see
+/// `dup_stdio_file`). Closing the stream must not close the process's own
+/// stdio: swap in a descriptor that does not exist and forget the real one.
+#[cfg(target_family = "wasm")]
 impl Drop for NativeHandle {
     fn drop(&mut self) {
         use std::os::fd::{AsRawFd, FromRawFd};
@@ -377,7 +377,7 @@ fn set_file_nonblocking(file: &File, nb: bool) -> io::Result<()> {
 }
 
 fn dup_stdio_file(kind: StdioKind) -> io::Result<File> {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     {
         use std::os::fd::AsFd;
         let owned = match kind {
@@ -397,8 +397,9 @@ fn dup_stdio_file(kind: StdioKind) -> io::Result<File> {
         };
         Ok(File::from(owned))
     }
-    // WASI has no dup: the stream owns the process descriptor itself.
-    #[cfg(target_os = "wasi")]
+    // WASI has no dup: the stream owns the process descriptor itself. So does
+    // Emscripten's: a copy's close would flush a terminal's partial line.
+    #[cfg(target_family = "wasm")]
     {
         use std::os::fd::FromRawFd;
         let fd = match kind {

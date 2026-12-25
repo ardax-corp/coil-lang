@@ -37,13 +37,13 @@ pub(crate) struct HostRoot(pub(crate) u64, pub(crate) RootKind);
 pub(crate) trait GcHost {
     fn rt(&self) -> &Runtime;
     fn rt_mut(&mut self) -> &mut Runtime;
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     fn wasi_words(&self, _pressure: bool) -> Option<Vec<u64>> { None }
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     fn accepts_sync(&self, _ty: u32, _fields: usize) -> bool {
         false
     }
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     fn finish_sync(&mut self, _due: &[u64]) {
         unreachable!()
     }
@@ -236,7 +236,7 @@ pub(crate) fn cleanup_steps(rt: &Runtime, owners: usize, callbacks: usize) -> im
     })
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
 fn exact_cursor(rt: &Runtime, n: usize) -> bool {
     use CleanupStep::*;
     let mut cursor = cleanup_steps(rt, n, n);
@@ -343,7 +343,7 @@ fn trace<H: GcHost + ?Sized>(h: &mut H, _pressure: bool) {
     // A native coverage failure cannot borrow a WASI publication.
     let (scan_native, mut words) = match crate::conservative::coverage() {
         Ok(()) => (true, Vec::new()),
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
         Err("wasm") => match h.wasi_words(_pressure) {
             Some(words) => (false, words),
             None => {
@@ -378,9 +378,9 @@ fn trace<H: GcHost + ?Sized>(h: &mut H, _pressure: bool) {
         let hook = h.rt().heap.slab_code().and_then(|code| code.strategy().stack_words);
         crate::conservative::collect_words(rt..rt + std::mem::size_of::<Runtime>(), hook, &mut words);
     }
-    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+    #[cfg(not(all(target_arch = "wasm32", target_family = "wasm")))]
     h.rt_mut().heap.trace_and_sweep(&roots, &words);
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     let _reclaimed = if h.rt().finalizer_by_type.is_empty() {
         h.rt_mut().heap.trace_and_sweep(&roots, &words)
     } else {
@@ -415,7 +415,7 @@ fn trace<H: GcHost + ?Sized>(h: &mut H, _pressure: bool) {
         }
         n
     };
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     if _pressure && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
         eprintln!("coil roots: wasi pressure header words={} reclaimed={}", words.len(), _reclaimed);
     }

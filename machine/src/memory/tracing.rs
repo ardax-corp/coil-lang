@@ -15,13 +15,13 @@
 
 use super::{Heap, Object, counting::cycles::ReclaimMode};
 
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
 type SynchronousPlan = (Vec<(Object, bool)>, Vec<u64>);
 
 impl Heap {
     // Borrow the complete selected set without changing
     // the heap. Preserve the order of last edges, even across dead arrays.
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     pub(crate) fn synchronous_plan(
         &self,
         garbage: &[Object],
@@ -103,7 +103,7 @@ impl Heap {
         Some((ordered, due))
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     /// SAFETY: arguments must be the complete successful synchronous_plan
     /// on this heap, under the same uninterrupted exclusive collector turn.
     /// No managed mutation or callback is allowed between plan and commit.
@@ -255,7 +255,7 @@ impl Heap {
     /// drop. Even the last decrement cannot schedule a callback or
     /// cascade through another edge. Leave all decrements, including
     /// repeated aliases, to the normal release machinery.
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_family = "wasm"))]
     /// # Safety
     /// Pass only the unchanged result of trace_garbage on this heap.
     pub(crate) unsafe fn trace_without_callbacks(&mut self, garbage: Vec<Object>, counted: bool) -> Option<usize> {
