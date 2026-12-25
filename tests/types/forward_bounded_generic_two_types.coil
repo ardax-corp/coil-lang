@@ -3,7 +3,7 @@
 // declared result, gets a result of its own at each call: calling it at
 // two types is no type mismatch (#3638).
 
-use io::sync::println;
+use io::sync::print;
 use string::format;
 
 trait Weigh<S> {
@@ -27,7 +27,7 @@ fn main() {
     let y: string = f("ab");
     let z: int = g("x", 2);
     let w: string = g(5, "cd");
-    let _ = println(format("%i %s %i %s", x, y, z, w));
+    let _ = print(format("%i %s %i %s", x, y, z, w));
 }
 
 fn f<T: Weigh>(T a) {

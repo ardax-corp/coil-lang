@@ -3,7 +3,6 @@
 
 use std::fmt::Display;
 use std::fmt::Write as _;
-use std::io::Write as _;
 
 use crate::coverage::json_str;
 
