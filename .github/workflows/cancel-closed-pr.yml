@@ -1,29 +1,36 @@
 name: Cancel closed PR runs
 
-# When a pull request is merged or closed, cancel its CI runs still in
-# flight. This run joins ci.yml's concurrency group for the PR
-# (`CI-<number>`), and its second job ci-extended.yml's (`CI extended-<number>`):
-# `cancel-in-progress` there cancels whatever is running in each. Pushes to main use their own groups and are untouched.
+# When a pull request is merged or closed, cancel every run of it still
+# queued or in flight, whatever its workflow (CI, CI extended, Coil runtime,
+# cross-platform, ...). One small job: a closed PR's runs otherwise hold
+# runners of the shared pool for hours. Pushes to main are untouched (other
+# branch, other event).
 on:
   pull_request:
     types: [closed]
 
-concurrency:
-  group: CI-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
-permissions: {}
+permissions:
+  actions: write
 
 jobs:
   cancel:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - run: 'echo "Cancelled CI runs for PR #${{ github.event.pull_request.number }}"'
-
-  cancel-extended:
-    runs-on: ubuntu-latest
-    concurrency:
-      group: CI extended-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
-    steps:
-      - run: 'echo "Cancelled CI extended runs for PR #${{ github.event.pull_request.number }}"'
+      - name: Cancel the PR's runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          SELF: ${{ github.run_id }}
+        run: |
+          set -u
+          for status in queued in_progress waiting requested pending; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs?event=pull_request&status=$status&per_page=100" \
+              --paginate -q ".workflow_runs[] | select(.head_branch == env.HEAD_REF and .head_repository.full_name == env.HEAD_REPO and (.id | tostring) != env.SELF) | \"\(.id) \(.name)\""
+          done | sort -u | while read -r id name; do
+            echo "cancelling $id ($name)"
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/cancel" >/dev/null \
+              || gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/force-cancel" >/dev/null \
+              || echo "::warning::could not cancel run $id"
+          done
