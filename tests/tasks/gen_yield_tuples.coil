@@ -227,3 +227,33 @@ fn matched() -> float {
 test("a matched step's floats") {
     assert!(matched() == 6.25);
 }
+
+class Grid {
+    pub w: int,
+}
+
+impl Grid {
+    pub gen fn cells() -> coroutine<(int, int)> {
+        let i = 0;
+        while i < self.w * self.w {
+            yield (i / self.w, i % self.w);
+            i += 1;
+        }
+    }
+}
+
+fn corner_sum() -> int {
+    let g = new Grid(3);
+    let sum = 0;
+    for (x, y) in g.cells() {
+        if x == 2 && y == 1 {
+            break;
+        }
+        sum += x * 10 + y;
+    }
+    return sum;
+}
+
+test("a method's generator left early") {
+    assert!(corner_sum() == 56);
+}
