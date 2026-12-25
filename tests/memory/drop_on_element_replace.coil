@@ -1,6 +1,5 @@
 // @output d1R:d2E:d3c0d4!
 // @skip memory-gc `--runtime rust` MarkSweep runs these drops late (#3524)
-// @xfail coil-runtime #3662 `--runtime rust` still runs these drops late
 // A replaced element's `drop` runs at the store that lets go of it, and
 // `Vec::clear`'s `drop`s before `clear` returns, even when only host calls
 // (`write`) follow before the function's end: the runtime queued them for

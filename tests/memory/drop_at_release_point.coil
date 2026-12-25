@@ -1,5 +1,4 @@
 // @skip memory-gc `--runtime rust` MarkSweep runs these drops late (#3524)
-// @xfail coil-runtime #3662 `--runtime rust` still runs these drops late
 // A `drop` runs at the op that lets go of its object's last owner, so
 // code right after that op sees what the `drop` did: an element store,
 // a field store and `Vec::clear` (#3524, #3536). The `drop` grows a
