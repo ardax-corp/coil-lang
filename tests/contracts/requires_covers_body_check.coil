@@ -1,0 +1,63 @@
+// A checked `requires` decides the body checks it covers: `if n < 1`
+// after `requires n >= 1` can never be taken, and `n > 0` always is.
+// The folded body must agree with the clause at its edges, and a call
+// that breaks the clause still fails it rather than reaching the body.
+use tests::assert;
+use task::{scope, Scope, TaskError};
+
+fn halve(int n) -> int
+    requires n >= 1
+{
+    if n < 1 {
+        return -1;
+    }
+    if n > 0 {
+        return n / 2;
+    }
+    return -2;
+}
+
+// The same tests on both sides of a range: inside `0 <= i < 10`,
+// `i >= 10` and `i < 0` are never true.
+fn clamp_index(int i) -> int {
+    if i >= 0 && i < 10 {
+        if i >= 10 || i < 0 {
+            return -1;
+        }
+        return i;
+    }
+    return 0;
+}
+
+fn failed(Result<int, TaskError> r) -> bool {
+    return match r {
+        Result::Err(TaskError::Panicked(_)) => true,
+        default => false,
+    };
+}
+
+test("a covered check agrees with the clause at its edges") {
+    assert!(halve(1) == 0);
+    assert!(halve(2) == 1);
+    assert!(halve(9223372036854775807) == 4611686018427387903);
+}
+
+test("a call that breaks the clause fails it") {
+    assert!(
+        failed(
+            scope(fn (Scope s) {
+                let _ = s.spawn(fn () {
+                    halve(0)
+                });
+                0
+            }),
+        ),
+    );
+}
+
+test("nested range checks agree at the edges") {
+    assert!(clamp_index(-1) == 0);
+    assert!(clamp_index(0) == 0);
+    assert!(clamp_index(9) == 9);
+    assert!(clamp_index(10) == 0);
+}
