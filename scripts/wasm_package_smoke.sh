@@ -649,7 +649,7 @@ if [[ -z ${COIL_LLD:-} ]]; then
   host=$(rustc -vV | sed -n 's/^host: //p')
   export COIL_LLD="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
 fi
-want_c=$'abs = 5\nstrlen = 5\nprintf 7 seven 7.25\ntwice = 42\nadd = 11 22\nwrap = 3.0'
+want_c=$'abs = 5\nstrlen = 5\nprintf 7 seven 7.25\ntwice = 42\nadd = 11 22\nwrap = 3.0\napply = 27 41\neach = 60\nwith_text = 8\nhalve = 2.0'
 if ! clang --target=wasm32-wasip1 -O2 -c "$root/scripts/wasm/c_lib.c" -o c_lib.o 2>c_lib.log; then
   echo "FAIL c calls: clang cannot build for wasm32-wasip1"; cat c_lib.log; failed=1
 else
