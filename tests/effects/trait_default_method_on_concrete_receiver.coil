@@ -1,0 +1,110 @@
+// A trait default method an impl leaves to the trait costs what the
+// default body does at the receiver's type: its calls on the receiver run
+// that type's impl. A pure one folds in a `const` and a `comptime`, on an
+// int, an enum and a class receiver, in both call spellings, also when a
+// default calls another default (#3639).
+use tests::assert;
+
+trait Weigh<S> {
+    fn weight(S x) -> int {}
+
+    fn heavy(S x) -> bool {
+        return x.weight() > 3;
+    }
+
+    fn level(S x) -> int {
+        if x.heavy() {
+            return 2;
+        }
+        return 1;
+    }
+}
+
+impl Weigh for int {
+    pub fn weight(int x) -> int {
+        return x % 7;
+    }
+}
+
+enum Sh {
+    A,
+    B(int),
+}
+
+impl Weigh for Sh {
+    pub fn weight(Sh s) -> int {
+        return match s {
+            Sh::A => 0,
+            Sh::B(x) => x,
+        };
+    }
+}
+
+class Bag {
+    pub n: int,
+}
+
+impl Weigh for Bag {
+    pub fn weight(Bag b) -> int {
+        return b.n;
+    }
+
+    pub fn heavy(Bag b) -> bool {
+        return b.n > 10;
+    }
+}
+
+fn on_int(int a) -> int {
+    let r = a.heavy();
+    if r {
+        return 1;
+    }
+    return 0;
+}
+
+fn on_enum() -> int {
+    if Sh::B(4).heavy() {
+        return 1;
+    }
+    return 0;
+}
+
+fn by_trait() -> int {
+    if Weigh::heavy(Sh::A) {
+        return 1;
+    }
+    return 0;
+}
+
+fn levels() -> int {
+    return (5).level() * 100 + Sh::B(1).level() * 10 + (new Bag(11)).level();
+}
+
+fn pure_caller(int a) -> int uses {} {
+    return a.level();
+}
+
+const CK: int = on_int(4);
+
+const CE: int = on_enum();
+
+const CT: int = by_trait();
+
+const CL: int = levels();
+
+test("a const calls a pure default trait method") {
+    assert!(CK == 1);
+    assert!(CE == 1);
+    assert!(CT == 0);
+    assert!(CL == 212);
+}
+
+test("comptime calls a pure default trait method") {
+    let k = comptime on_int(2);
+    let l = comptime levels();
+    assert!(k == 0 && l == 212);
+}
+
+test("a uses {} caller calls a pure default trait method") {
+    assert!(pure_caller(6) == 2);
+}

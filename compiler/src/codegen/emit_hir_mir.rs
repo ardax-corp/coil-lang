@@ -91,6 +91,11 @@ impl Compiler {
     pub(super) fn hir_mir_packs(&mut self, hir: &HirBody, emit: &HirEmit, reach: &[HirId]) -> crate::mir::HirPacks {
         let mut packs = crate::mir::HirPacks::default();
         let lint = self.residue_lint.get();
+        // Nodes inside a pack that share its span: a pass's wrapper or a
+        // desugaring's part (`??`'s hit arm, an early free's bound call)
+        // that the lookup by span also finds. The outermost one is the
+        // value (#3626).
+        let mut inner = HashSet::new();
         for &id in reach {
             if emit.plan.par_loops.contains_key(&id.0) {
                 continue;
@@ -104,9 +109,20 @@ impl Compiler {
                 let source = self.hir_polyfn_source(hir, emit, *f);
                 let _ = self.hir_polyfn_args(hir, emit, source.as_deref(), *f, args);
             }
+            if inner.contains(&id.0) {
+                continue;
+            }
             let Some(pack) = self.hir_existential_pack(hir, id) else {
                 continue;
             };
+            let span = hir.expr(id).span;
+            let mut todo: Vec<HirId> = hir.children(id).collect();
+            while let Some(k) = todo.pop() {
+                if hir.expr(k).span == span {
+                    inner.insert(k.0);
+                }
+                todo.extend(hir.children(k));
+            }
             if let Some(ty) = Self::hir_ty(hir, id) {
                 let span = hir.expr(id).span;
                 self.note_box_residue(

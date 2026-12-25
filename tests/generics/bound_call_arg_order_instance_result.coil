@@ -1,0 +1,52 @@
+// The arguments of a bounded generic call run left to right when one is a
+// call's result at a generic class instance (#3631).
+// @output 1,2,0,3,4,|2,4
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+class Box<T> {
+    pub v: T,
+}
+
+trait Weigh<S> {
+    fn weight(S x) -> int {}
+}
+
+impl Weigh for int {
+    pub fn weight(int x) -> int {
+        return x;
+    }
+}
+
+impl Weigh for Box<T: Weigh> {
+    pub fn weight(Box<T> b) -> int {
+        return b.v.weight();
+    }
+}
+
+fn first<T: Weigh>(T a, T b) -> T {
+    if a.weight() >= b.weight() {
+        return a;
+    }
+    return b;
+}
+
+fn id(Box<int> b) -> Box<int> {
+    return b;
+}
+
+fn say(int n) -> int {
+    let _ = write(stdout(), to_bytes(format("%i,", n)));
+    return n;
+}
+
+fn plus(int a, Box<int> b) -> int {
+    return a + b.v;
+}
+
+fn main() {
+    let v = first(new Box(say(1)), id(new Box(say(2))));
+    // An outer call's earlier argument runs first too.
+    let n = plus(say(0), first(new Box(say(3)), id(new Box(say(4)))));
+    let _ = write(stdout(), to_bytes(format("|%i,%i", v.v, n)));
+}

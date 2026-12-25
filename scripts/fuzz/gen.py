@@ -14,6 +14,15 @@ value, `for x in v` walking the value `v` had when the loop began, `mut`
 borrows, `Option`, `Result` with `raise` / `?`, payload enums, classes with
 methods, tuples and first-class function values.
 
+Beyond those: generated generic functions (`fn fN<T>` and `<T: Weigh>`, called
+at several types, with `T` locals and `Vec<T>`), the generic class `Box<T>`
+with methods that write `self`, the trait `Weigh` with default methods, an
+override, a bounded instance for `Box<T: Weigh>`, both call spellings and
+`Vec<Weigh>` (trait objects), a class `Q` holding a `P` and a `Vec<P>`
+(nested copy-on-write), the enum `Tr` holding `Sh`, `Option<Sh>` and
+`Vec<Sh>`, `match` / `if let` with nested patterns, literals, `_` and
+`default`, and `Result<Vec<int>, string>`.
+
     python3 scripts/fuzz/gen.py --seed 7            # print a program
     python3 scripts/fuzz/gen.py --seed 7 --expect   # and what it prints
 """
@@ -111,7 +120,7 @@ class VecV:
         self.items = list(items)
 
     def copy(self):
-        return VecV([x.copy() if isinstance(x, VecV) else x for x in self.items])
+        return VecV([copy_val(x) for x in self.items])
 
     def __eq__(self, o):
         return isinstance(o, VecV) and self.items == o.items
@@ -135,6 +144,37 @@ class ObjV:
         return isinstance(o, ObjV) and (self.a, self.b, self.v) == (o.a, o.b, o.v)
 
 
+class QV:
+    """An instance of `Q { p: P, ps: Vec<P>, k: int }`: a class holding a
+    class and a `Vec` of classes."""
+
+    __slots__ = ("p", "ps", "k")
+
+    def __init__(self, p, ps, k):
+        self.p, self.ps, self.k = p, ps, k
+
+    def copy(self):
+        return QV(self.p.copy(), self.ps.copy(), self.k)
+
+    def __eq__(self, o):
+        return isinstance(o, QV) and (self.p, self.ps, self.k) == (o.p, o.ps, o.k)
+
+
+class BoxV:
+    """An instance of the generic `Box<T> { v: T, n: int }`."""
+
+    __slots__ = ("v", "n")
+
+    def __init__(self, v, n):
+        self.v, self.n = v, n
+
+    def copy(self):
+        return BoxV(copy_val(self.v), self.n)
+
+    def __eq__(self, o):
+        return isinstance(o, BoxV) and (self.v, self.n) == (o.v, o.n)
+
+
 class Closure:
     __slots__ = ("params", "body", "env")
 
@@ -143,9 +183,41 @@ class Closure:
 
 
 def copy_val(v):
-    if isinstance(v, (VecV, ObjV)):
+    if isinstance(v, (VecV, ObjV, QV, BoxV)):
         return v.copy()
     return v
+
+
+# The prelude trait `Weigh`: `weight` on every instance, `heavy` a default
+# that `P` overrides, `level` a default that calls `heavy`.
+
+
+def w_weight(x):
+    if isinstance(x, bool):
+        raise AssertionError("Weigh on a bool")
+    if isinstance(x, int):
+        return trem(x, 7)
+    if isinstance(x, ObjV):
+        return chk(x.b - x.a)
+    if isinstance(x, QV):
+        return chk(chk(x.k + len(x.ps.items)) + x.p.a)
+    if isinstance(x, BoxV):
+        return chk(w_weight(x.v) + x.n)
+    if x[0] == "A":
+        return 0
+    if x[0] == "B":
+        return x[1]
+    return chk(x[1] + x[2])
+
+
+def w_heavy(x):
+    if isinstance(x, ObjV):
+        return len(x.v.items) > 2
+    return w_weight(x) > 3
+
+
+def w_level(x):
+    return 2 if w_heavy(x) else 1
 
 
 def show_opt(o):
@@ -196,7 +268,15 @@ class Machine:
 
 INT, BOOL, VEC, OBJ, OPT, SH, TUP, RES = "int", "bool", "vec", "P", "opt", "sh", "tup", "res"
 STR, VV = "str", "vv"
-OBJECT_TYPES = (VEC, OBJ, VV)
+# Q: `Q { p: P, ps: Vec<P>, k: int }`; BOXI / BOXV: `Box<int>` / `Box<Vec<int>>`;
+# WV: `Vec<Weigh>` (trait objects); TR: the nested enum `Tr`; OSH:
+# `Option<Sh>`; SV: `Vec<Sh>`; TV / VT: a generic function's `T` / `Vec<T>`.
+Q, BOXI, BOXV, WV, TR, OSH, SV = "Q", "boxi", "boxv", "wv", "tr", "osh", "sv"
+TV, VT = "T", "vt"
+EX = "ex"  # a `Weigh` trait object in a local
+OBJECT_TYPES = (VEC, OBJ, VV, Q, BOXI, BOXV, WV, SV)
+# The instances of `Weigh`.
+WEIGH_TYPES = (INT, OBJ, SH, Q, BOXI)
 
 
 def tsrc(t):
@@ -215,6 +295,16 @@ def tsrc(t):
         RES: "Result<int, string>",
         STR: "string",
         VV: "Vec<Vec<int>>",
+        Q: "Q",
+        BOXI: "Box<int>",
+        BOXV: "Box<Vec<int>>",
+        WV: "Vec<Weigh>",
+        TR: "Tr",
+        OSH: "Option<Sh>",
+        SV: "Vec<Sh>",
+        TV: "T",
+        VT: "Vec<T>",
+        EX: "Weigh",
     }[t]
 
 
@@ -721,6 +811,23 @@ class MethodCall(Expr):
             p.a = chk(p.a + args[0])
             p.v.items.append(args[0])
             return p.a
+        if self.name == "add":  # Q
+            p.ps.items.append(copy_val(args[0]))
+            p.k = chk(p.k + 1)
+            return len(p.ps.items)
+        if self.name == "sum":  # Q
+            s = p.p.a
+            for x in p.ps.items:
+                m.tick()
+                s = chk(s + x.a)
+            return s
+        if self.name == "get":  # Box
+            return p.v
+        if self.name == "put":  # Box: the old value
+            o = p.v
+            p.v = copy_val(args[0])
+            p.n = chk(p.n + 1)
+            return o
         raise AssertionError(self.name)
 
 
@@ -776,7 +883,10 @@ class FnRef(Expr):
 
 
 class Try(Expr):
-    """`e?` inside a function that returns `Result<int, string>`."""
+    """`e?` inside a function that returns `Result<int, string>`. Always in
+    parentheses as an operand: `e?.len()` is optional chaining."""
+
+    prec = 50
 
     def __init__(self, a):
         self.a = a
@@ -919,6 +1029,234 @@ class ScoreE(Expr):
         return chk(r + 1) if self.form == 2 else r
 
 
+class NewQ(Expr):
+    prec = 0
+
+    def __init__(self, p, ps, k):
+        self.p, self.ps, self.k = p, ps, k
+
+    def src(self):
+        return "new Q(%s, %s, %s)" % (self.p.src(), self.ps.src(), self.k.src())
+
+    def ev(self, m, env):
+        m.tick()
+        p = copy_val(self.p.ev(m, env))
+        ps = copy_val(self.ps.ev(m, env))
+        return QV(p, ps, self.k.ev(m, env))
+
+
+class NewBox(Expr):
+    prec = 0
+
+    def __init__(self, v, n):
+        self.v, self.n = v, n
+
+    def src(self):
+        return "new Box(%s, %s)" % (self.v.src(), self.n.src())
+
+    def ev(self, m, env):
+        m.tick()
+        v = copy_val(self.v.ev(m, env))
+        return BoxV(v, self.n.ev(m, env))
+
+
+class WeighE(Expr):
+    """`x.weight()` / `Weigh::weight(x)` (also `level`, `heavy`)."""
+
+    def __init__(self, a, meth, form):
+        self.a, self.meth, self.form = a, meth, form
+
+    def src(self):
+        if self.form == 1:
+            return "Weigh::%s(%s)" % (self.meth, self.a.src())
+        # `3.weight()` would lex as a float.
+        recv = "(%s)" % self.a.src() if isinstance(self.a, Lit) else self.a.wrap(99)
+        return "%s.%s()" % (recv, self.meth)
+
+    def ev(self, m, env):
+        m.tick()
+        x = self.a.ev(m, env)
+        if self.meth == "weight":
+            return w_weight(x)
+        if self.meth == "heavy":
+            return w_heavy(x)
+        return w_level(x)
+
+
+class WMax(Expr):
+    """The prelude's bounded generic `wmax<T: Weigh>(T, T) -> T`."""
+
+    def __init__(self, a, b):
+        self.a, self.b = a, b
+
+    def src(self):
+        return "wmax(%s, %s)" % (self.a.src(), self.b.src())
+
+    def ev(self, m, env):
+        m.tick()
+        x = self.a.ev(m, env)
+        y = self.b.ev(m, env)
+        return x if w_weight(x) >= w_weight(y) else y
+
+
+class WSum(Expr):
+    """`wsum(ws)` over a `Vec<Weigh>`: dynamic dispatch per element."""
+
+    def __init__(self, a):
+        self.a = a
+
+    def src(self):
+        return "wsum(%s)" % self.a.src()
+
+    def ev(self, m, env):
+        m.tick()
+        s = 0
+        for x in self.a.ev(m, env).items:
+            m.tick()
+            s = chk(s + chk(w_weight(x) + w_level(x)))
+        return s
+
+
+class TakeE(Expr):
+    """`take(v, n)`: a `Result<Vec<int>, string>`, the first `n` items."""
+
+    def __init__(self, v, n):
+        self.v, self.n = v, n
+
+    def src(self):
+        return "take(%s, %s)" % (self.v.src(), self.n.src())
+
+    def ev(self, m, env):
+        m.tick()
+        v = self.v.ev(m, env)
+        n = self.n.ev(m, env)
+        if n < 0 or n > len(v.items):
+            return ("Err", "short")
+        m.tick(n)
+        return ("Ok", VecV(v.items[:n]))
+
+
+TR_PAYLOAD = {"L": [INT], "N": [SH, SH], "W": [OSH], "V": [SV]}
+SH_PAYLOAD = {"A": [], "B": [INT], "C": [INT, INT]}
+
+
+class TrE(Expr):
+    def __init__(self, case, args):
+        self.case, self.args = case, args
+
+    def src(self):
+        return "Tr::%s(%s)" % (self.case, ", ".join(a.src() for a in self.args))
+
+    def ev(self, m, env):
+        m.tick()
+        return (self.case,) + tuple(copy_val(a.ev(m, env)) for a in self.args)
+
+
+class NoneSh(Expr):
+    """`Option::None` where the expected type says `Option<Sh>`."""
+
+    def src(self):
+        return "Option::None"
+
+    def ev(self, m, env):
+        return ("N",)
+
+
+# Patterns: ("bind", name) | ("wild",) | ("lit", n) | ("case", enum, case, [subpatterns]).
+# Values: Sh and Tr are (case, payload…), Option is ("S", x) or ("N",).
+
+
+def pat_src(p):
+    if p[0] == "bind":
+        return p[1]
+    if p[0] == "wild":
+        return "_"
+    if p[0] == "lit":
+        return str(p[1])
+    _, enum, case, subs = p
+    if enum == "Option":
+        case = "Some" if case == "S" else "None"
+    s = "%s::%s" % (enum, case)
+    if subs:
+        s += "(" + ", ".join(pat_src(q) for q in subs) + ")"
+    return s
+
+
+def pat_match(p, v, binds):
+    k = p[0]
+    if k == "bind":
+        binds.append((p[1], v))
+        return True
+    if k == "wild":
+        return True
+    if k == "lit":
+        return v == p[1]
+    _, enum, case, subs = p
+    if v[0] != case:
+        return False
+    return all(pat_match(q, x, binds) for q, x in zip(subs, v[1:]))
+
+
+def pat_lits(p, out):
+    if p[0] == "lit":
+        out.add(p[1])
+    elif p[0] == "case":
+        for q in p[3]:
+            pat_lits(q, out)
+    return out
+
+
+def shapes(t, ints):
+    """Every value of type `t` up to the depth patterns can tell apart, with
+    `ints` standing for the integers."""
+    if t == INT:
+        return list(ints)
+    if t == SV:
+        return [VecV([])]
+    if t == SH:
+        return [("A",)] + [("B", i) for i in ints] + [("C", i, j) for i in ints for j in ints]
+    if t == OSH:
+        return [("N",)] + [("S", s) for s in shapes(SH, ints)]
+    out = [("L", i) for i in ints]
+    sh = shapes(SH, ints)
+    out += [("N", a, b) for a in sh for b in sh]
+    out += [("W", o) for o in shapes(OSH, ints)]
+    out.append(("V", VecV([])))
+    return out
+
+
+class MatchPat(Expr):
+    """`match` with nested patterns over `Tr`, `Option<Sh>` or `Sh`:
+    literals, `_`, bindings at any depth, and `default` when the arms do not
+    cover every value."""
+
+    prec = 0
+
+    def __init__(self, a, arms, default):
+        # arms: [pattern, None, expr]
+        self.a, self.arms, self.default = a, arms, default
+
+    def src(self):
+        parts = ["%s => %s" % (pat_src(p), e.src()) for p, _, e in self.arms]
+        if self.default is not None:
+            parts.append("default => %s" % self.default.src())
+        return "match %s { %s }" % (self.a.src(), ", ".join(parts))
+
+    def ev(self, m, env):
+        m.tick()
+        v = self.a.ev(m, env)
+        for p, _, e in self.arms:
+            binds = []
+            if pat_match(p, v, binds):
+                inner = Env(env)
+                for n, x in binds:
+                    inner.define(n, Cell(x))
+                return e.ev(m, inner)
+        if self.default is None:
+            raise AssertionError("match fell through")
+        return self.default.ev(m, env)
+
+
 # ---------------------------------------------------------------- statements
 
 
@@ -954,8 +1292,24 @@ class Assign(Stmt):
         # place first, then the right side.
         m.tick()
         p = self.place
+        nested = not isinstance(p, Var) and not isinstance(p.a, Var)
+        if nested:
+            # The container of a nested place (`vv[i][j]`, `q.ps[i].a`):
+            # whether it is read (and bounds-checked) before or after the
+            # right side depends on the index expressions, so a program
+            # where that read panics, or where the right side changes the
+            # root variable, is not modelled. Its indexes have no side
+            # effects, so reading it twice is harmless.
+            root = env.lookup(root_var(p))
+            before = snap(root.v)
+            try:
+                p.a.ev(m, env)
+            except Panic:
+                raise Unmodelled()
         if self.op == "=":
             x = copy_val(self.e.ev(m, env))
+            if nested and snap(root.v) != before:
+                raise Unmodelled()
             if isinstance(p, Var):
                 env.lookup(p.name).v = x
             elif isinstance(p, Index):
@@ -979,17 +1333,41 @@ class Assign(Stmt):
             old = vec.items[i]
             n = len(vec.items)
             x = self.e.ev(m, env)
-            if len(vec.items) != n:
+            if len(vec.items) != n or nested and snap(root.v) != before:
                 raise Unmodelled()
             vec.items[i] = compound(self.op, old, x)
         else:
             obj = p.a.ev(m, env)
             old = getattr(obj, p.f)
-            setattr(obj, p.f, compound(self.op, old, self.e.ev(m, env)))
+            x = self.e.ev(m, env)
+            if nested and snap(root.v) != before:
+                raise Unmodelled()
+            setattr(obj, p.f, compound(self.op, old, x))
 
 
 def compound(op, a, b):
     return apply(op[:-1], a, b)
+
+
+def root_var(e):
+    while not isinstance(e, Var):
+        e = e.a
+    return e.name
+
+
+def snap(v):
+    """A deep, comparable picture of a value."""
+    if isinstance(v, VecV):
+        return ("V",) + tuple(snap(x) for x in v.items)
+    if isinstance(v, ObjV):
+        return ("P", v.a, v.b, snap(v.v))
+    if isinstance(v, QV):
+        return ("Q", snap(v.p), snap(v.ps), v.k)
+    if isinstance(v, BoxV):
+        return ("Box", snap(v.v), v.n)
+    if isinstance(v, tuple):
+        return tuple(snap(x) for x in v)
+    return v
 
 
 class Push(Stmt):
@@ -1141,7 +1519,9 @@ class ForVec(Stmt):
         return out
 
     def run(self, m, env):
-        items = list(self.vec.ev(m, env).items)
+        # A deep copy: a write to an element object in the body does not
+        # show in the loop variable either.
+        items = [copy_val(x) for x in self.vec.ev(m, env).items]
         for x in items:
             m.tick()
             e = Env(env)
@@ -1271,6 +1651,40 @@ class IfLet(Stmt):
             run_block(m, e, self.els)
 
 
+class IfLetPat(Stmt):
+    """`if let PATTERN = e { … } else { … }` with a nested pattern."""
+
+    def __init__(self, pat, a, then, els):
+        self.pat, self.a, self.then, self.els = pat, a, then, els
+
+    def lines(self, ind):
+        a = self.a.src()
+        if isinstance(self.a, ShE) and not self.a.args:
+            # `if let P = Sh::A {}` reads `Sh::A {}` as a record variant.
+            a = "(" + a + ")"
+        out = [ind + "if let %s = %s {" % (pat_src(self.pat), a)]
+        for s in self.then:
+            out += s.lines(ind + "    ")
+        if self.els:
+            out.append(ind + "} else {")
+            for s in self.els:
+                out += s.lines(ind + "    ")
+        out.append(ind + "}")
+        return out
+
+    def run(self, m, env):
+        m.tick()
+        v = self.a.ev(m, env)
+        binds = []
+        e = Env(env)
+        if pat_match(self.pat, v, binds):
+            for n, x in binds:
+                e.define(n, Cell(x))
+            run_block(m, e, self.then)
+        else:
+            run_block(m, e, self.els)
+
+
 class WhileLetPop(Stmt):
     """`while let Option::Some(x) = v.pop() { … }`: drains `v`."""
 
@@ -1344,12 +1758,19 @@ def run_block(m, env, stmts):
 
 
 class Fn:
-    def __init__(self, name, params, ret, body):
+    # generic: None, or the bound of its one type parameter `T` ("" for none)
+    generic = None
+
+    def __init__(self, name, params, ret, body, generic=None):
         self.name, self.params, self.ret, self.body = name, params, ret, body
+        self.generic = generic
 
     def lines(self):
         ps = ", ".join("%s %s" % (tsrc(t), n) for n, t in self.params)
-        out = ["fn %s(%s) -> %s {" % (self.name, ps, tsrc(self.ret))]
+        tp = ""
+        if self.generic is not None:
+            tp = "<T: %s>" % self.generic if self.generic else "<T>"
+        out = ["fn %s%s(%s) -> %s {" % (self.name, tp, ps, tsrc(self.ret))]
         for s in self.body:
             out += s.lines("    ")
         out.append("}")
@@ -1440,6 +1861,134 @@ fn scored<T: Score>(T x) -> int {
     return x.score() + 1;
 }
 
+class Q {
+    pub p: P,
+    pub ps: Vec<P>,
+    pub k: int,
+}
+
+impl Q {
+    pub fn add(P x) -> int {
+        self.ps.push(x);
+        self.k += 1;
+        return self.ps.len();
+    }
+
+    pub fn sum() -> int {
+        let s = self.p.a;
+        for x in self.ps {
+            s += x.a;
+        }
+        return s;
+    }
+}
+
+class Box<T> {
+    pub v: T,
+    pub n: int,
+}
+
+impl Box<T> {
+    pub fn get() -> T {
+        return self.v;
+    }
+
+    pub fn put(T x) -> T {
+        let o = self.v;
+        self.v = x;
+        self.n += 1;
+        return o;
+    }
+}
+
+trait Weigh<S> {
+    fn weight(S x) -> int;
+
+    fn heavy(S x) -> bool {
+        return x.weight() > 3;
+    }
+
+    fn level(S x) -> int {
+        if x.heavy() {
+            return 2;
+        }
+        return 1;
+    }
+}
+
+impl Weigh for int {
+    pub fn weight(int x) -> int {
+        return x % 7;
+    }
+}
+
+impl Weigh for P {
+    pub fn weight(P p) -> int {
+        return p.b - p.a;
+    }
+
+    pub fn heavy(P p) -> bool {
+        return p.v.len() > 2;
+    }
+}
+
+impl Weigh for Sh {
+    pub fn weight(Sh s) -> int {
+        return match s {
+            Sh::A => 0,
+            Sh::B(x) => x,
+            Sh::C(x, y) => x + y,
+        };
+    }
+}
+
+impl Weigh for Q {
+    pub fn weight(Q q) -> int {
+        return q.k + q.ps.len() + q.p.a;
+    }
+}
+
+impl Weigh for Box<T: Weigh> {
+    pub fn weight(Box<T> b) -> int {
+        return b.v.weight() + b.n;
+    }
+}
+
+fn wmax<T: Weigh>(T a, T b) -> T {
+    if a.weight() >= b.weight() {
+        return a;
+    }
+    return b;
+}
+
+fn wsum(Vec<Weigh> xs) -> int {
+    let s = 0;
+    for x in xs {
+        s += x.weight() + x.level();
+    }
+    return s;
+}
+
+enum Tr {
+    L(int),
+    N(Sh, Sh),
+    W(Option<Sh>),
+    V(Vec<Sh>),
+}
+
+fn take(Vec<int> v, int n) -> Result<Vec<int>, string> {
+    if n < 0 || n > v.len() {
+        raise "short";
+    }
+    let w: Vec<int> = Vec::new();
+    let i = 0;
+    while i < n {
+        w.push(v[i]);
+        i += 1;
+    }
+    return w;
+}
+
 gen fn steps(int lo, int n, int step) {
     let i = 0;
     while i < n {
@@ -1509,6 +2058,9 @@ class Gen:
         self.ret_res = False  # in a Result-returning function
         self.loop_depth = 0
         self.stmt_budget = 0
+        self.gfns = []  # generic Fn objects (callable from later functions)
+        # In a generic body: the bound of `T` ("" for none); None elsewhere.
+        self.tv_bound = None
 
     def fresh(self, prefix="v"):
         self.counter += 1
@@ -1548,6 +2100,9 @@ class Gen:
             vs = self.vars_of(scope, OBJ)
             if vs and self.chance(0.5):
                 return Var(self.r.choice(vs))
+            alt = self.obj_alt(scope, d)
+            if alt is not None:
+                return alt
             return NewP(self.int_expr(scope, d - 1), self.int_expr(scope, d - 1), self.vec_expr(scope, d - 1))
         if t == OPT:
             return self.opt_expr(scope, d)
@@ -1555,12 +2110,19 @@ class Gen:
             vs = self.vars_of(scope, SH)
             if vs and self.chance(0.4):
                 return Var(self.r.choice(vs))
+            alt = self.sh_alt(scope, d)
+            if alt is not None:
+                return alt
             c = self.r.choice("ABC")
             return ShE(c, [self.int_expr(scope, d - 1) for _ in range({"A": 0, "B": 1, "C": 2}[c])])
         if t == TUP:
             vs = self.vars_of(scope, TUP)
             if vs and self.chance(0.4):
                 return Var(self.r.choice(vs))
+            if d > 0 and self.chance(0.08):
+                g = self.gcall(scope, TUP, d - 1)
+                if g is not None:
+                    return g
             return TupLit(self.int_expr(scope, d - 1), self.int_expr(scope, d - 1))
         if t == RES:
             return self.res_call(scope, d)
@@ -1573,7 +2135,346 @@ class Gen:
             return VecLit([])
         if isinstance(t, tuple):
             return self.fn_value(scope, t, d)
+        if t in (Q, BOXI, BOXV, WV, TR, OSH, SV, VT, EX):
+            return self.new_expr(scope, t, d)
+        if t == TV:
+            return self.tv_expr(scope, d)
         raise AssertionError(t)
+
+    # ---- the generic, trait, class and nested-enum constructs
+
+    def atom(self, scope):
+        """An int with no side effect: a variable or a literal."""
+        ints = self.vars_of(scope, INT)
+        if ints and self.chance(0.6):
+            return Var(self.r.choice(ints))
+        return Lit(self.small())
+
+    def idx(self, scope):
+        return Lit(self.r.randint(0, 2)) if self.chance(0.8) else self.atom(scope)
+
+    def obj_alt(self, scope, d):
+        """A `P` from a `Q` (`q.p`, `q.ps[i]`), `wmax` or a generic call."""
+        r = self.r
+        if d <= 0 or not self.chance(0.25):
+            return None
+        qs = self.vars_of(scope, Q)
+        k = r.randint(0, 3)
+        if k == 0 and qs:
+            return Field(Var(r.choice(qs)), "p")
+        if k == 1 and qs:
+            return Index(Field(Var(r.choice(qs)), "ps"), self.idx(scope))
+        if k == 2:
+            return WMax(self.expr(scope, OBJ, d - 1), self.expr(scope, OBJ, d - 1))
+        return self.gcall(scope, OBJ, d - 1)
+
+    def sh_alt(self, scope, d):
+        r = self.r
+        if d <= 0 or not self.chance(0.25):
+            return None
+        svs = self.vars_of(scope, SV)
+        k = r.randint(0, 2)
+        if k == 0 and svs:
+            return Index(Var(r.choice(svs)), self.idx(scope))
+        if k == 1:
+            return WMax(self.expr(scope, SH, d - 1), self.expr(scope, SH, d - 1))
+        return self.gcall(scope, SH, d - 1)
+
+    def vec_nonlit(self, scope, d):
+        """A `Vec<int>` that is not a `[…]` literal (a fixed array where no
+        type says `Vec`), or `Vec::new()`."""
+        v = self.vec_expr(scope, d)
+        if isinstance(v, VecLit):
+            vs = self.vars_of(scope, VEC)
+            return Var(self.r.choice(vs)) if vs else VecLit([])
+        return v
+
+    def new_expr(self, scope, t, d):
+        r = self.r
+        vs = self.vars_of(scope, t)
+        if vs and (d <= 0 or self.chance(0.5)):
+            return Var(r.choice(vs))
+        if t == Q:
+            if d > 0 and self.chance(0.1):
+                g = self.gcall(scope, Q, d - 1)
+                if g is not None:
+                    return g
+            ps = VecLit([self.expr(scope, OBJ, d - 2) for _ in range(r.randint(0, 2))])
+            return NewQ(self.expr(scope, OBJ, d - 1), ps, self.int_expr(scope, d - 1))
+        if t == BOXI:
+            if d > 0 and self.chance(0.1):
+                g = self.gcall(scope, BOXI, d - 1)
+                if g is not None:
+                    return g
+            return NewBox(self.int_expr(scope, d - 1), self.int_expr(scope, d - 1))
+        if t == BOXV:
+            # Only where a `Box<Vec<int>>` annotation fixes the type.
+            return NewBox(self.vec_nonlit(scope, d - 1), self.int_expr(scope, d - 1))
+        if t == WV:
+            return VecLit([self.expr(scope, self.weigh_type(scope, tv=False), d - 1)
+                           for _ in range(r.choice([0, 0, 1, 2, 3]))])
+        if t == SV:
+            return VecLit([self.expr(scope, SH, d - 1) for _ in range(r.choice([0, 1, 2, 3]))])
+        if t == VT:
+            return VecLit([])
+        if t == EX:
+            # Packs a value of any instance, often a variable's: a copy, so
+            # later writes to the variable do not show through it.
+            objs = [v for v in self.vars_of(scope, OBJ) + self.vars_of(scope, Q) + self.vars_of(scope, BOXI)]
+            if objs and self.chance(0.6):
+                return Var(r.choice(objs))
+            return self.expr(scope, self.weigh_type(scope, tv=False, ex=False), d)
+        if t == OSH:
+            if self.chance(0.3):
+                return NoneSh()
+            return SomeE(self.expr(scope, SH, d - 1))
+        # TR
+        if d > 0 and self.chance(0.1):
+            g = self.gcall(scope, TR, d - 1)
+            if g is not None:
+                return g
+        c = r.choice("LNWV")
+        return TrE(c, [self.expr(scope, pt, d - 1) for pt in TR_PAYLOAD[c]])
+
+    def scrutinee(self, scope, t, d):
+        e = self.expr(scope, t, d)
+        if isinstance(e, NoneSh):  # no type to infer from
+            e = SomeE(self.expr(scope, SH, d - 1))
+        return e
+
+    def has_tv(self, scope):
+        return self.tv_bound is not None and bool(self.vars_of(scope, TV))
+
+    def weigh_type(self, scope, tv=True, ex=True):
+        ch = [(INT, 3), (OBJ, 2), (SH, 2), (Q, 1), (BOXI, 1)]
+        if ex and self.vars_of(scope, EX):
+            ch.append((EX, 3))
+        if tv and self.tv_bound == "Weigh" and self.has_tv(scope):
+            ch.append((TV, 4))
+        return weighted(self.r, ch)
+
+    def weigh_expr(self, scope, d, meth=None):
+        r = self.r
+        t = self.weigh_type(scope)
+        a = self.expr(scope, t, d - 1)
+        if self.chance(0.2) and t != EX:  # a trait object is no `T: Weigh`
+            a = WMax(a, self.expr(scope, t, d - 1))
+        if meth is None:
+            meth = r.choice(["weight", "weight", "level"])
+        return WeighE(a, meth, r.randint(0, 1))
+
+    def pattern(self, t, binds, top=False):
+        r = self.r
+        x = r.random()
+        if t == INT:
+            if x < 0.5:
+                n = self.fresh("z")
+                binds.append((n, INT))
+                return ("bind", n)
+            if x < 0.75:
+                return ("wild",)
+            return ("lit", r.choice([-1, 0, 1, 2, 3]))
+        if t == SV or (not top and x < 0.3):
+            if t != SV and x < 0.15 or t == SV and x < 0.6:
+                n = self.fresh("z")
+                binds.append((n, t))
+                return ("bind", n)
+            return ("wild",)
+        if t == SH:
+            c = r.choice("ABC")
+            return ("case", "Sh", c, [self.pattern(pt, binds) for pt in SH_PAYLOAD[c]])
+        if t == OSH:
+            if r.random() < 0.3:
+                return ("case", "Option", "N", [])
+            return ("case", "Option", "S", [self.pattern(SH, binds)])
+        c = r.choice("LNWV")
+        return ("case", "Tr", c, [self.pattern(pt, binds) for pt in TR_PAYLOAD[c]])
+
+    def arms(self, t, n):
+        """Up to `n` reachable patterns of type `t` with their bindings, and
+        whether they cover every value (an unreachable arm is E0210)."""
+        pats = []
+        for _ in range(n):
+            for _ in range(4):
+                binds = []
+                p = self.pattern(t, binds, top=True)
+                ints = set()
+                for q, _ in pats + [(p, binds)]:
+                    pat_lits(q, ints)
+                ints.add(max(ints | {0}) + 1)
+                sh = shapes(t, sorted(ints))
+                if any(pat_match(p, v, []) and not any(pat_match(q, v, []) for q, _ in pats) for v in sh):
+                    pats.append((p, binds))
+                    break
+        ints = set()
+        for q, _ in pats:
+            pat_lits(q, ints)
+        ints.add(max(ints | {0}) + 1)
+        full = all(any(pat_match(q, v, []) for q, _ in pats) for v in shapes(t, sorted(ints)))
+        return pats, full
+
+    def match_pat(self, scope, d):
+        t = weighted(self.r, [(TR, 3), (OSH, 2), (SH, 1)])
+        a = self.scrutinee(scope, t, d - 1)
+        pats, full = self.arms(t, self.r.randint(1, 4))
+        arms = []
+        for p, binds in pats:
+            inner = Scope(scope)
+            for n, bt in binds:
+                inner.vars.append((n, bt, ("ro",)))
+            arms.append([p, None, self.int_expr(inner, d - 1)])
+        default = None if full and self.chance(0.6) else self.int_expr(scope, d - 1)
+        return MatchPat(a, arms, default)
+
+    def inst_types(self, g, scope):
+        """The types a call can give the type parameter of `g`."""
+        if g.generic == "Weigh":
+            out = list(WEIGH_TYPES)
+            if self.tv_bound == "Weigh" and self.has_tv(scope):
+                out.append(TV)
+            return out
+        out = [INT, BOOL, VEC, OBJ, SH, STR, OPT, TUP, Q, TR, BOXI]
+        if self.has_tv(scope):
+            out.append(TV)
+        return out
+
+    def targ(self, scope, t, d):
+        if t == VEC:
+            # `g([1], v)` fixes `T` to `[int; 1]` from the first argument.
+            v = self.vec_expr(scope, d)
+            if isinstance(v, VecLit):
+                vs = self.vars_of(scope, VEC)
+                return Var(self.r.choice(vs)) if vs else None
+            return v
+        return self.expr(scope, t, d)
+
+    def gcall(self, scope, want, d):
+        """A call of a generated generic function whose result has type
+        `want`, or None."""
+        r = self.r
+        opts = []
+        for g in self.gfns:
+            if g.ret == TV and want in self.inst_types(g, scope):
+                opts.append((g, want))
+            elif g.ret == INT and want == INT:
+                opts.append((g, r.choice(self.inst_types(g, scope))))
+        if not opts:
+            return None
+        g, t = r.choice(opts)
+        args = []
+        used = set()
+        for _, pt in g.params:
+            if pt == VT:
+                a = self.vt_arg(scope, t, used)
+            elif pt == TV:
+                a = self.targ(scope, t, d)
+            else:
+                a = self.int_expr(scope, d)
+            if a is None:
+                return None
+            args.append(a)
+        return Call(g.name, args)
+
+    def vt_arg(self, scope, t, used):
+        """A `Vec<t>` for a `Vec<T>` parameter, which the callee may write:
+        a variable (never one twice in a call) or a fresh literal."""
+        r = self.r
+        vt = {INT: VEC, SH: SV, VEC: VV, TV: VT}.get(t)
+        if vt is None:
+            return None
+        vs = [v for v in self.vars_of(scope, vt, writable=True) if v not in used]
+        if vs and (r.random() < 0.7 or t in (VEC, TV)):
+            v = r.choice(vs)
+            used.add(v)
+            return Var(v)
+        if t == INT:
+            return VecLit([self.atom(scope) for _ in range(r.randint(0, 3))])
+        if t == SH:
+            return VecLit([self.expr(scope, SH, 1) for _ in range(r.randint(0, 3))])
+        return None
+
+    def tv_expr(self, scope, d):
+        r = self.r
+        vs = self.vars_of(scope, TV)
+        if d <= 0 or self.chance(0.4):
+            return Var(r.choice(vs))
+        k = r.randint(0, 4)
+        if k == 0:
+            return IfE(self.bool_expr(scope, d - 1), self.tv_expr(scope, d - 1), self.tv_expr(scope, d - 1))
+        if k == 1:
+            return Pick(self.bool_expr(scope, d - 1), self.tv_expr(scope, d - 1), self.tv_expr(scope, d - 1))
+        if k == 2:
+            g = self.gcall(scope, TV, d - 1)
+            if g is not None:
+                return g
+        if k == 3 and self.tv_bound == "Weigh":
+            return WMax(self.tv_expr(scope, d - 1), self.tv_expr(scope, d - 1))
+        vts = self.vars_of(scope, VT)
+        if k == 4 and vts:
+            return Index(Var(r.choice(vts)), self.idx(scope))
+        return Var(r.choice(vs))
+
+    def q_int(self, scope, d):
+        r = self.r
+        qs = self.vars_of(scope, Q)
+        qw = self.vars_of(scope, Q, writable=True)
+        q = Var(r.choice(qs))
+        k = r.choice([0, 1, 2, 3, 4, 5, 5, 6, 7, 7, 8])
+        if k in (4, 6, 7) and not qw:
+            k = 0
+        if k == 0:
+            return Field(Field(q, "p"), r.choice("ab"))
+        if k == 1:
+            return Field(q, "k")
+        if k == 2:
+            return Len(Field(q, "ps"))
+        if k == 3:
+            return MethodCall(q, "sum", [])
+        if k == 4:
+            return MethodCall(Var(r.choice(qw)), "add", [self.expr(scope, OBJ, d - 1)])
+        if k == 5:
+            return Field(Index(Field(q, "ps"), self.idx(scope)), r.choice("ab"))
+        if k == 6:
+            # A nested receiver takes arguments with no side effects.
+            return MethodCall(Field(Var(r.choice(qw)), "p"), "bump", [self.atom(scope)])
+        if k == 7:
+            return MethodCall(Index(Field(Var(r.choice(qw)), "ps"), self.idx(scope)), "bump", [self.atom(scope)])
+        return MethodCall(Field(q, "p"), "total", [])
+
+    def box_int(self, scope, d):
+        r = self.r
+        bs = [(n, t) for n, t, _ in scope.all() if t in (BOXI, BOXV)]
+        bw = [(n, t) for n, t, fl in scope.all() if t in (BOXI, BOXV) and "ro" not in fl]
+        n, t = r.choice(bs)
+        k = r.randint(0, 3)
+        if k == 3 and not bw:
+            k = 0
+        if k == 3:
+            n, t = r.choice(bw)
+        b = Var(n)
+        if k == 0:
+            return Field(b, "n")
+        if t == BOXI:
+            if k == 1:
+                return MethodCall(b, "get", [])
+            if k == 2:
+                return Field(b, "v")
+            return MethodCall(b, "put", [self.int_expr(scope, d - 1)])
+        if k == 1:
+            return Len(MethodCall(b, "get", []))
+        if k == 2:
+            return Len(Field(b, "v"))
+        return Len(MethodCall(b, "put", [self.vec_expr(scope, d - 1)]))
+
+    def wv_int(self, scope, d):
+        r = self.r
+        w = Var(r.choice(self.vars_of(scope, WV)))
+        k = r.randint(0, 2)
+        if k == 0:
+            return WSum(w)
+        if k == 1:
+            return Len(w)
+        return WeighE(Index(w, self.idx(scope)), r.choice(["weight", "level"]), r.randint(0, 1))
 
     def int_expr(self, scope, d):
         r = self.r
@@ -1588,8 +2489,40 @@ class Gen:
             ("opt", 5), ("res", 4), ("sh", 5), ("tup", 3), ("field", 4), ("method", 3),
             ("call", 8), ("lambda", 4), ("pop", 2), ("strlen", 3), ("score", 3), ("pick", 2),
             ("vvidx", 3), ("vvlen", 2),
+            ("q", 6 if self.vars_of(scope, Q) else 0),
+            ("box", 3 if any(t in (BOXI, BOXV) for _, t, _ in scope.all()) else 0),
+            ("wv", 3 if self.vars_of(scope, WV) else 0),
+            ("weigh", 5), ("take", 2), ("pmatch", 5), ("gcall", 5 if self.gfns else 0),
+            ("vtlen", 2 if self.vars_of(scope, VT) else 0), ("svlen", 1 if self.vars_of(scope, SV) else 0),
         ]
         k = weighted(r, choices)
+        if k == "q":
+            return self.q_int(scope, d)
+        if k == "box":
+            return self.box_int(scope, d)
+        if k == "wv":
+            return self.wv_int(scope, d)
+        if k == "weigh":
+            if self.chance(0.15):
+                return WMax(self.int_expr(scope, d - 1), self.int_expr(scope, d - 1))
+            return self.weigh_expr(scope, d)
+        if k == "take":
+            n = Lit(r.randint(-1, 4)) if self.chance(0.7) else self.int_expr(scope, d - 1)
+            rc = TakeE(self.vec_expr(scope, d - 1), n)
+            if self.ret_res and self.chance(0.4):
+                return Len(Try(rc))
+            name = self.fresh("x")
+            inner = Scope(scope)
+            inner.vars.append((name, VEC, ("ro",)))
+            return MatchRes(rc, name, self.int_expr(inner, d - 1), self.int_expr(scope, d - 1))
+        if k == "pmatch":
+            return self.match_pat(scope, d)
+        if k == "gcall":
+            return self.gcall(scope, INT, d - 1) or Lit(self.small())
+        if k == "vtlen":
+            return Len(Var(r.choice(self.vars_of(scope, VT))))
+        if k == "svlen":
+            return Len(Var(r.choice(self.vars_of(scope, SV))))
         if k == "bin":
             op = r.choice(["+", "+", "-", "-", "*", "&", "|", "^", "%", "/"])
             return Bin(op, self.int_expr(scope, d - 1), self.int_expr(scope, d - 1))
@@ -1736,7 +2669,15 @@ class Gen:
             if bs and r.random() < 0.6:
                 return Var(r.choice(bs))
             return Lit(r.random() < 0.5)
-        k = weighted(r, [("cmp", 10), ("logic", 4), ("not", 1), ("some", 2), ("veq", 2), ("streq", 1)])
+        k = weighted(r, [("cmp", 10), ("logic", 4), ("not", 1), ("some", 2), ("veq", 2), ("streq", 1),
+                         ("heavy", 2), ("gcall", 1 if self.gfns else 0)])
+        if k == "heavy":
+            return self.weigh_expr(scope, d, "heavy")
+        if k == "gcall":
+            g = self.gcall(scope, BOOL, d - 1)
+            if g is not None:
+                return g
+            k = "cmp"
         if k == "cmp":
             return Bin(r.choice(["==", "!=", "<", "<=", ">", ">="]), self.int_expr(scope, d - 1),
                        self.int_expr(scope, d - 1))
@@ -1772,6 +2713,20 @@ class Gen:
                 return el
         if vs and d > 0 and r.random() < 0.08:
             return Pick(self.bool_expr(scope, d - 1), Var(r.choice(vs)), Var(r.choice(vs)))
+        if d > 0 and r.random() < 0.15:
+            qs = self.vars_of(scope, Q)
+            bvs = self.vars_of(scope, BOXV)
+            k = r.randint(0, 3)
+            if k == 0 and qs:
+                return Field(Field(Var(r.choice(qs)), "p"), "v")
+            if k == 1 and qs:
+                return Field(Index(Field(Var(r.choice(qs)), "ps"), self.idx(scope)), "v")
+            if k == 2 and bvs:
+                return Field(Var(r.choice(bvs)), "v") if r.random() < 0.5 else MethodCall(Var(r.choice(bvs)), "get", [])
+            if k == 3:
+                g = self.gcall(scope, VEC, d - 1)
+                if g is not None:
+                    return g
         fns = [f for f in self.fns if f.ret == VEC]
         if fns and d > 0 and r.random() < 0.25:
             f = r.choice(fns)
@@ -1786,6 +2741,10 @@ class Gen:
         vs = self.vars_of(scope, OPT)
         if vs and (d <= 0 or r.random() < 0.4):
             return Var(r.choice(vs))
+        if d > 0 and r.random() < 0.06:
+            g = self.gcall(scope, OPT, d - 1)
+            if g is not None:
+                return g
         k = r.randint(0, 3)
         if k == 0:
             return NoneE()
@@ -1811,6 +2770,10 @@ class Gen:
             return Var(r.choice(vs))
         if d <= 0:
             return StrLit(r.choice(["", "a", "bc", "x-y", "hello"]))
+        if r.random() < 0.06:
+            g = self.gcall(scope, STR, d - 1)
+            if g is not None:
+                return g
         k = r.randint(0, 3)
         if k == 0:
             return StrLit(r.choice(["", "a", "bc", "x-y", "hello"]))
@@ -1855,8 +2818,9 @@ class Gen:
             inner.vars.append((p, INT, ("ro",)))
         saved, self.fns = self.fns, [f for f in self.fns if f.ret == INT and all(pt == INT for _, pt in f.params)]
         saved_res, self.ret_res = self.ret_res, False
+        saved_g, self.gfns = self.gfns, []
         body = self.int_expr(inner, min(d, 2))
-        self.fns, self.ret_res = saved, saved_res
+        self.fns, self.ret_res, self.gfns = saved, saved_res, saved_g
         return Lambda(params, caps, body)
 
     def call_args(self, scope, f, d):
@@ -1874,6 +2838,11 @@ class Gen:
                     continue
                 if t == VEC:
                     args.append(VecLit([self.int_expr(scope, 0) for _ in range(self.r.randint(0, 3))]))
+                elif t == Q:
+                    args.append(NewQ(NewP(Lit(self.small()), Lit(self.small()), VecLit([])), VecLit([]),
+                                     Lit(self.small())))
+                elif t == BOXI:
+                    args.append(NewBox(Lit(self.small()), Lit(0)))
                 else:
                     args.append(NewP(Lit(self.small()), Lit(self.small()), VecLit([])))
                 continue
@@ -1898,16 +2867,25 @@ class Gen:
                    ("forvec", 3 if d > 0 else 0), ("match", 3 if d > 0 else 0), ("field_set", 3),
                    ("copy", 4), ("borrow", 2), ("call", 4), ("jump", 3 if self.loop_depth else 0),
                    ("panic", 1), ("lambda", 2), ("vvpush", 3), ("vvset", 2), ("lettup", 2),
-                   ("iflet", 3 if d > 0 else 0), ("whilelet", 2 if d > 0 else 0), ("forgen", 2 if d > 0 else 0)]
+                   ("iflet", 3 if d > 0 else 0), ("whilelet", 2 if d > 0 else 0), ("forgen", 2 if d > 0 else 0),
+                   ("qset", 4 if self.vars_of(scope, Q, writable=True) else 0),
+                   ("boxset", 2 if any(t in (BOXI, BOXV) and "ro" not in fl for _, t, fl in scope.all()) else 0),
+                   ("wpush", 2 if self.vars_of(scope, WV, writable=True) else 0),
+                   ("svset", 2 if self.vars_of(scope, SV, writable=True) else 0),
+                   ("ifletpat", 2 if d > 0 else 0)]
+        if self.has_tv(scope):
+            vtw = self.vars_of(scope, VT, writable=True)
+            choices += [("tlet", 5), ("tassign", 3 if self.vars_of(scope, TV, writable=True) else 0),
+                        ("tvec", 3), ("tpush", 5 if vtw else 0), ("tset", 2 if vtw else 0)]
         k = weighted(r, choices)
         ed = 3
         if k == "let":
             t = weighted(r, [(INT, 10), (BOOL, 2), (VEC, 4), (OBJ, 2), (OPT, 2), (SH, 2), (TUP, 1), (STR, 2),
-                             (VV, 2)])
+                             (VV, 2), (Q, 2), (BOXI, 1), (BOXV, 1), (WV, 1), (TR, 1), (OSH, 1), (SV, 1), (EX, 1)])
             name = self.fresh()
             e = self.expr(scope, t, ed)
             # A `[…]` literal is a fixed array: a `Vec` binding names its type.
-            ann = t in (VEC, VV) or isinstance(e, NoneE) or r.random() < 0.15
+            ann = t in (VEC, VV, BOXV, WV, OSH, SV, EX) or isinstance(e, NoneE) or r.random() < 0.15
             if ann and isinstance(e, NoneE):
                 e.bare = True
             st = Let(name, t, e, annotate=ann)
@@ -1961,7 +2939,7 @@ class Gen:
             return Print(e, t)
         if k == "copy":
             # `let w = v;` then a write to `w` must not show in `v`.
-            t = r.choice([VEC, OBJ])
+            t = r.choice([VEC, OBJ, VEC, OBJ, Q, Q, BOXI, BOXV, WV, SV, EX])
             vs = self.vars_of(scope, t)
             if not vs:
                 return self.stmt(scope, d)
@@ -1969,7 +2947,7 @@ class Gen:
             scope.vars.append((name, t, ()))
             return Let(name, t, Var(r.choice(vs)))
         if k == "borrow":
-            t = r.choice([VEC, OBJ])
+            t = r.choice([VEC, OBJ, VEC, OBJ, Q, BOXV])
             vs = self.vars_of(scope, t, writable=True)
             if not vs:
                 return self.stmt(scope, d)
@@ -2017,16 +2995,20 @@ class Gen:
             self.loop_depth -= 1
             return ForRange(var, lo, hi, r.random() < 0.3, body)
         if k == "forvec":
-            vs = self.vars_of(scope, VEC)
-            if not vs:
+            srcs = [(Var(v), INT) for v in self.vars_of(scope, VEC)] * 3
+            srcs += [(Var(v), SH) for v in self.vars_of(scope, SV)]
+            srcs += [(Var(v), TV) for v in self.vars_of(scope, VT)]
+            srcs += [(Field(Var(v), "ps"), OBJ) for v in self.vars_of(scope, Q)]
+            if not srcs:
                 return self.stmt(scope, d)
+            src, et = r.choice(srcs)
             var = self.fresh("e")
             inner = Scope(scope)
-            inner.vars.append((var, INT, ("ro",)))
+            inner.vars.append((var, et, ("ro",)))
             self.loop_depth += 1
             body = self.block(inner, r.randint(1, 4), d - 1)
             self.loop_depth -= 1
-            return ForVec(var, Var(r.choice(vs)), body)
+            return ForVec(var, src, body)
         if k == "match":
             s = self.expr(scope, SH, 2)
             arms = []
@@ -2054,6 +3036,9 @@ class Gen:
             el = self.vv_elem(scope, ed)
             if el is None or "ro" in dict((n, f) for n, _, f in scope.all()).get(el.a.name, ()):
                 return self.stmt(scope, d)
+            # The container `vv[i]` of a nested place is read twice by the
+            # model (see `Assign`): an index with no side effects.
+            el.i = self.idx(scope)
             return Assign(Index(el, Lit(r.randint(0, 2))), r.choice(["=", "+="]), self.int_expr(scope, ed))
         if k == "lettup":
             a, b = self.fresh(), self.fresh()
@@ -2092,6 +3077,75 @@ class Gen:
             self.loop_depth -= 1
             step = Lit(self.small()) if r.random() < 0.8 else self.int_expr(scope, 1)
             return ForGen(var, self.int_expr(scope, 1), Lit(r.randint(0, 5)), step, body)
+        if k == "qset":
+            q = Var(r.choice(self.vars_of(scope, Q, writable=True)))
+            j = r.choice([0, 1, 2, 2, 3, 3, 4, 5, 6, 6])
+            op = r.choice(["=", "=", "+=", "-="])
+            # A compound write to a nested place reads the place first: its
+            # right side has no side effects there.
+            rhs = self.int_expr(scope, ed) if op == "=" else self.atom(scope)
+            if j == 0:
+                return Assign(Field(Field(q, "p"), r.choice("ab")), op, rhs)
+            if j == 1:
+                return Push(Field(Field(q, "p"), "v"), self.atom(scope))
+            if j == 2:
+                return Assign(Field(Index(Field(q, "ps"), self.idx(scope)), r.choice("ab")), op, rhs)
+            if j == 3:
+                objs = self.vars_of(scope, OBJ)
+                x = Var(r.choice(objs)) if objs and self.chance(0.6) else \
+                    NewP(self.atom(scope), self.atom(scope), VecLit([]))
+                return Push(Field(q, "ps"), x)
+            if j == 4:
+                return Assign(Field(q, "p"), "=", self.expr(scope, OBJ, 2))
+            if j == 5:
+                return Assign(Field(q, "k"), op, self.int_expr(scope, ed))
+            return Push(Field(Index(Field(q, "ps"), self.idx(scope)), "v"), self.atom(scope))
+        if k == "boxset":
+            n, t = r.choice([(n, t) for n, t, fl in scope.all() if t in (BOXI, BOXV) and "ro" not in fl])
+            b = Var(n)
+            j = r.randint(0, 2)
+            if j == 0:
+                return Assign(Field(b, "n"), r.choice(["=", "+="]), self.int_expr(scope, ed))
+            if t == BOXI:
+                return Assign(Field(b, "v"), r.choice(["=", "+=", "-="]), self.int_expr(scope, ed))
+            if j == 1:
+                return Push(Field(b, "v"), self.atom(scope))
+            return Assign(Field(b, "v"), "=", self.vec_expr(scope, 2))
+        if k == "wpush":
+            w = Var(r.choice(self.vars_of(scope, WV, writable=True)))
+            return Push(w, self.expr(scope, self.weigh_type(scope, tv=False), ed))
+        if k == "svset":
+            sv = Var(r.choice(self.vars_of(scope, SV, writable=True)))
+            if self.chance(0.5):
+                return Push(sv, self.expr(scope, SH, ed))
+            return Assign(Index(sv, self.idx(scope)), "=", self.expr(scope, SH, ed))
+        if k == "ifletpat":
+            t = weighted(r, [(TR, 3), (OSH, 2), (SH, 1)])
+            a = self.scrutinee(scope, t, 2)
+            binds = []
+            pat = self.pattern(t, binds, top=True)
+            inner = Scope(scope)
+            for n, bt in binds:
+                inner.vars.append((n, bt, ("ro",)))
+            then = self.block(inner, r.randint(1, 3), d - 1)
+            els = self.block(Scope(scope), r.randint(0, 2), d - 1)
+            return IfLetPat(pat, a, then, els)
+        if k == "tlet":
+            name = self.fresh("t")
+            st = Let(name, TV, self.tv_expr(scope, ed), annotate=r.random() < 0.3)
+            scope.vars.append((name, TV, ()))
+            return st
+        if k == "tassign":
+            return Assign(Var(r.choice(self.vars_of(scope, TV, writable=True))), "=", self.tv_expr(scope, ed))
+        if k == "tvec":
+            name = self.fresh("ts")
+            scope.vars.append((name, VT, ()))
+            return Let(name, VT, VecLit([]), annotate=True)
+        if k == "tpush":
+            return Push(Var(r.choice(self.vars_of(scope, VT, writable=True))), self.tv_expr(scope, ed))
+        if k == "tset":
+            v = Var(r.choice(self.vars_of(scope, VT, writable=True)))
+            return Assign(Index(v, self.idx(scope)), "=", self.tv_expr(scope, ed))
         if k == "panic":
             return PanicStmt(Bin("==", self.int_expr(scope, 2), Lit(self.r.randint(-50, 50) * 7919)), "boom")
         raise AssertionError(k)
@@ -2105,7 +3159,8 @@ class Gen:
         nparams = r.randint(0, 4)
         params = []
         for j in range(nparams):
-            t = weighted(r, [(INT, 10), (BOOL, 2), (VEC, 4), (OBJ, 2), (OPT, 2), (SH, 2), (TUP, 1)])
+            t = weighted(r, [(INT, 10), (BOOL, 2), (VEC, 4), (OBJ, 2), (OPT, 2), (SH, 2), (TUP, 1), (Q, 1),
+                             (BOXI, 1), (TR, 1)])
             params.append(("a%d" % j, t))
         pscope = Scope()
         for n, t in params:
@@ -2129,6 +3184,32 @@ class Gen:
         self.ret_res = False
         return Fn(name, params, ret, body)
 
+    def generic_function(self, idx):
+        """`fn fN<T>(…) -> T` (or `<T: Weigh>`, or `-> int`): its body moves
+        `T` values around (locals, `Vec<T>`, `pick`, other generic calls)
+        and, under the bound, calls `Weigh` methods on them."""
+        r = self.r
+        name = "f%d" % idx
+        bound = "Weigh" if self.chance(0.4) else ""
+        kinds = [TV] * r.randint(1, 3) + [INT] * r.randint(0, 2) + [VT] * (r.random() < 0.3)
+        r.shuffle(kinds)
+        params = [("a%d" % j, t) for j, t in enumerate(kinds)]
+        ret = TV if self.chance(0.75) else INT
+        scope = Scope()
+        for n, t in params:
+            # A `Vec<T>` parameter can be written: the caller sees it.
+            scope.vars.append((n, t, ("noassign",) if t == VT else ("ro",)))
+        self.tv_bound = bound
+        self.ret_res = False
+        self.loop_depth = 0
+        self.stmt_budget = int(r.randint(2, 8) * self.size)
+        body = self.block(scope, self.stmt_budget, 2)
+        if r.random() < 0.3:
+            body.append(Return(self.ret_expr(scope, ret), self.bool_expr(scope, 2)))
+        body.append(Return(self.ret_expr(scope, ret)))
+        self.tv_bound = None
+        return Fn(name, params, ret, body, generic=bound)
+
     def ret_expr(self, scope, ret):
         if ret == RES:
             return self.int_expr(scope, 3)
@@ -2141,6 +3222,11 @@ class Gen:
         nfns = self.r.randint(0, int(6 * self.size) + 1)
         fns = []
         for i in range(nfns):
+            if self.r.random() < 0.3:
+                f = self.generic_function(i)
+                fns.append(f)
+                self.gfns.append(f)
+                continue
             f = self.function(i)
             fns.append(f)
             self.fns.append(f)
@@ -2155,6 +3241,23 @@ class Gen:
             elif t == OBJ:
                 main.append(Print(Field(Var(name), "a"), INT))
                 main.append(Print(Field(Var(name), "v"), VEC))
+            elif t == Q:
+                main.append(Print(Field(Var(name), "k"), INT))
+                main.append(Print(Field(Field(Var(name), "p"), "v"), VEC))
+                main.append(Print(Len(Field(Var(name), "ps")), INT))
+            elif t == BOXI:
+                main.append(Print(Field(Var(name), "n"), INT))
+                main.append(Print(MethodCall(Var(name), "get", []), INT))
+            elif t == BOXV:
+                main.append(Print(Field(Var(name), "n"), INT))
+                main.append(Print(Field(Var(name), "v"), VEC))
+            elif t == WV:
+                main.append(Print(Len(Var(name)), INT))
+                main.append(Print(WSum(Var(name)), INT))
+            elif t == SV:
+                main.append(Print(Len(Var(name)), INT))
+            elif t == EX:
+                main.append(Print(WeighE(Var(name), "weight", 0), INT))
         return Program(fns, main)
 
 

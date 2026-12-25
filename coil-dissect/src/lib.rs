@@ -117,7 +117,7 @@ fn parse_args(args: &[String]) -> Result<Option<(ReportConfig, DissectArgs)>, St
             show_boxes: cli.boxes,
             show_spills: cli.spills,
             opt_level: cli.opt.level(),
-            contracts: cli.opt.contracts,
+            contracts: cli.opt.contracts_or(compiler::BuildProfile::Dev),
             fold_calls: cli.opt.fold_calls,
             early_free: cli.opt.early_free,
             auto_par: cli.opt.auto_par,

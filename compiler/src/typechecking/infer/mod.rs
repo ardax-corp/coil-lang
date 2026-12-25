@@ -188,19 +188,23 @@ struct GenericAliasDef {
     body: Ty,
 }
 
-/// A generic generator declared later in the same file. Its inferred
-/// slots are private to each use, not extra public type parameters.
+/// A generic generator, or a generic function with no declared result,
+/// declared later in the same file. Its inferred slots (a generator's
+/// yield, send and completion, a function's result) are private to each
+/// use, not extra public type parameters.
 #[derive(Clone)]
 struct ForwardGenerator {
-    slots: [TyVarId; 3],
+    slots: Vec<TyVarId>,
     uses: Vec<ForwardGeneratorUse>,
 }
 
 #[derive(Clone)]
 struct ForwardGeneratorUse {
     args: Vec<TyVarId>,
-    slots: [TyVarId; 3],
+    slots: Vec<TyVarId>,
     signature: Ty,
+    /// The call, once one applies this use (#3637).
+    at: Option<Range<usize>>,
 }
 
 /// The typechecker. Owns the environment, the fresh-variable counter, the
@@ -445,6 +449,15 @@ pub struct Checker {
     forward_free_fn_schemes: std::collections::HashMap<String, Scheme>,
     // The first quantified variable uniquely identifies a provisional scheme.
     forward_generators: HashMap<TyVarId, ForwardGenerator>,
+    /// Calls that pass a monomorphic forward stub more arguments than its
+    /// parameters (#3607), by the stub's result variable: the call's
+    /// range. Allowed when the body's result is a function, E0119 once
+    /// the body shows it is not.
+    forward_over_applications: Vec<(TyVarId, Range<usize>)>,
+    /// The first call of each forward stub whose result variable all its
+    /// calls share, by that variable: where a mismatch with the result the
+    /// body infers is reported (#3637).
+    forward_call_sites: HashMap<TyVarId, Range<usize>>,
     /// Schemes of a later module's methods and instance methods this
     /// checker took with that module's types ([`Checker::adopt_later_types`],
     /// #3207): the last place [`Checker::lookup_fn_scheme`] looks.

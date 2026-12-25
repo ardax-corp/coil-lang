@@ -32,7 +32,7 @@ fn stdout(out: &Output) -> String {
 fn every_shell_gets_coils_commands_and_flags() {
     for shell in ["bash", "zsh", "fish", "powershell", "pwsh", "elvish", "nushell", "nu", "clink", "cmd"] {
         let script = stdout(&coil(&["completions", shell], None));
-        for word in ["compile", "package", "completions", "opt-level"] {
+        for word in ["compile", "package", "completions", "release"] {
             assert!(script.contains(word), "{shell} script has no `{word}`");
         }
     }

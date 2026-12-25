@@ -1,0 +1,37 @@
+// A generic call inside a generic body is not planned at the type another
+// function's parameter of the same name has: `f1`'s `a0` is a `T`, not
+// `f2`'s `Vec<int>` (#3627).
+use tests::assert;
+
+trait Weigh<S> {
+    fn weight(S x) -> int {}
+}
+
+impl Weigh for int {
+    pub fn weight(int x) -> int {
+        return x % 7;
+    }
+}
+
+fn wmax<T: Weigh>(T a, T b) -> T {
+    if a.weight() >= b.weight() {
+        return a;
+    }
+    return b;
+}
+
+fn f1<T: Weigh>(T a0, int a1) -> T {
+    if wmax(a0, a0).weight() > 3 {
+        return a0;
+    }
+    return a0;
+}
+
+fn f2(Vec<int> a0, Option<int> a1) -> int {
+    return a0.len();
+}
+
+test("a generic body's call keeps its own parameter's type") {
+    assert!(wmax(3, 6) == 6);
+    assert!(f2([1, 2], Option::None) == 2);
+}

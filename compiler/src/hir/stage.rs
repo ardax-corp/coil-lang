@@ -75,6 +75,13 @@ fn stage_level(body: &HirBody, target: HirId) -> Option<HirBody> {
     Some(b)
 }
 
+/// The first operand with an effect that always runs before `target` in
+/// its statement: a pass that moves `target` ahead of the statement moves
+/// such an operand ahead of it first, or `target` would run before it.
+pub(crate) fn effect_before(body: &HirBody, target: HirId) -> Option<HirId> {
+    statement_of(body, target).err().flatten()
+}
+
 /// The block (by node index) and the position in it of the statement whose
 /// evaluation reaches `target` with only pure reads before it.
 /// `Err(Some(op))` when `target` is reached only past `op`, an operand
@@ -255,8 +262,10 @@ fn stage_place_indices(body: &HirBody, target: HirId) -> Option<HirBody> {
     if repeatable(body, place) {
         return None;
     }
+    // The block's tail too (a body's last statement, #3630): the temps go
+    // after its statements.
     let (block, mut at) = body.exprs.iter().enumerate().find_map(|(i, b)| match &b.kind {
-        HirKind::Block { stmts, .. } => stmts.iter().position(|&s| s == target).map(|at| (i, at)),
+        HirKind::Block { stmts, tail } => stmts.iter().chain(tail).position(|&s| s == target).map(|at| (i, at)),
         _ => None,
     })?;
     let mut b = body.clone();

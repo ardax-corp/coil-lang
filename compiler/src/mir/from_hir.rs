@@ -1440,8 +1440,12 @@ struct Lower<'a> {
     pins: HashMap<u32, (LocalId, MirTy)>,
     /// The homes a `defer`'s cleanup pad reads, when it gets one.
     pad: Option<PadHomes>,
-    /// Existential packs built so far, by expression.
+    /// Existential packs built so far, by expression, and those whose
+    /// value never exists (`Val::Never`).
     packed: HashSet<u32>,
+    /// The expressions lowered for their value or effect: a pack with
+    /// nothing of it lowered is code lowering left out as dead (#3625).
+    entered: HashSet<u32>,
     /// The body's dictionary parameters, by frame slot.
     dict_params: HashMap<u32, ValueId>,
     /// A shared generic body's `kinds` word (#2506), or the one a lambda
@@ -1503,6 +1507,7 @@ impl<'a> Lower<'a> {
             pins: HashMap::new(),
             pad: None,
             packed: HashSet::new(),
+            entered: HashSet::new(),
             dict_params: HashMap::new(),
             kinds: None,
             kinds_load: None,
@@ -2052,7 +2057,10 @@ fn lower_in(hir: &HirBody, cx: &dyn LowerCx, frame: &LocalFrame, sites: &Sites) 
     let next_temp = lower.next_temp;
     let boxed: HashSet<u32> = lower.boxes.keys().copied().collect();
     let packs = cx.packs();
-    let unpacked = packs.programs.keys().any(|k| !lower.packed.contains(k));
+    // A pack lowering passed by: it, or code inside it, was lowered
+    // without the pack. One with nothing of it lowered is dead code (after
+    // a `raise`, a loop that never runs) and needs no program (#3625).
+    let unpacked = packs.programs.keys().any(|&k| !lower.packed.contains(&k) && lower.reached(HirId(k)));
     let kinds_load = lower.kinds_load;
     let mut func = lower.b.finish().map_err(mir)?;
     super::string_keep::insert(&mut func);
@@ -3856,6 +3864,7 @@ impl Lower<'_> {
     /// Lower `id` for its value, packed as a bare-class existential where
     /// HIR emission packs it.
     fn value(&mut self, id: HirId) -> Result<Val, Refusal> {
+        self.entered.insert(id.0);
         // Walks recurse through here once per level of the tree.
         common::deep_stack(|| {
             // An object an arena region makes: its allocation (and only
@@ -3871,6 +3880,18 @@ impl Lower<'_> {
             self.b.region_call = outer_call;
             out
         })
+    }
+
+    /// Whether lowering lowered `id` or any expression inside it.
+    fn reached(&self, id: HirId) -> bool {
+        let mut todo = vec![id];
+        while let Some(n) = todo.pop() {
+            if self.entered.contains(&n.0) {
+                return true;
+            }
+            todo.extend(self.hir.children(n));
+        }
+        false
     }
 
     fn value_level(&mut self, id: HirId) -> Result<Val, Refusal> {
@@ -3925,7 +3946,10 @@ impl Lower<'_> {
         };
         let v = match val {
             Val::V(v) => v,
-            Val::Never => return Ok(Val::Never),
+            Val::Never => {
+                self.packed.insert(id.0);
+                return Ok(Val::Never);
+            }
             // A two-word enum packs its boxed form, as the instance's
             // methods take it.
             Val::Pair(lo, hi) => {
@@ -3936,6 +3960,23 @@ impl Lower<'_> {
                 }
             }
             _ => return Err("existential pack value".into()),
+        };
+        // A value the copy-on-write plan shares where it packs: the
+        // trait object holds the value's object, shared as a copy's is, so
+        // a later write to either copies it (#3628).
+        let flags = self.hir.expr(id).flags;
+        let v = if flags.contains(crate::hir::HirFlags::PACK_SHARE) && self.b.value_ty(v) == MirTy::HeapRef && !matches!(val, Val::Pair(..)) {
+            let mut out = v;
+            for unique in [false, true] {
+                if unique && !flags.contains(crate::hir::HirFlags::PACK_UNIQUE) {
+                    break;
+                }
+                out = self.at_expr(id, |l| l.b.ins_cow(out, unique).map_err(mir))?;
+                out = self.b.ins_gc_barrier(MirGcKind::Safepoint, out).map_err(mir)?;
+            }
+            out
+        } else {
+            v
         };
         // The packed value's kind is its static type's.
         let kind = match self.b.value_ty(v) {
@@ -10161,16 +10202,31 @@ impl Lower<'_> {
     /// checker proved the match exhaustive.
     fn match_nested(&mut self, scrutinee: HirId, arms: &[HirArm], tail: bool) -> Result<Val, Refusal> {
         let ty = self.expr_ty(scrutinee).ok_or("match scrutinee")?.clone();
-        if self.cx.boxed_view(&ty, None).is_none() {
-            return Err("nested match type".into());
-        }
-        let Some(obj) = self.boxed_word(scrutinee)? else {
-            return Ok(Val::Never);
+        // A pointer-niche scrutinee is its word: each arm tests it by its
+        // layout (`nested_test`), with no box or tag to group on.
+        let niche = self.cx.niche(&ty);
+        let obj = if let Some(niche) = niche {
+            let Some(w) = self.word(scrutinee)? else {
+                return Ok(Val::Never);
+            };
+            if self.b.value_ty(w) != niche {
+                return Err("nested match scrutinee".into());
+            }
+            w
+        } else {
+            if self.cx.boxed_view(&ty, None).is_none() {
+                return Err("nested match type".into());
+            }
+            let Some(obj) = self.boxed_word(scrutinee)? else {
+                return Ok(Val::Never);
+            };
+            if self.b.value_ty(obj) != MirTy::HeapRef {
+                return Err("nested match scrutinee".into());
+            }
+            obj
         };
-        if self.b.value_ty(obj) != MirTy::HeapRef {
-            return Err("nested match scrutinee".into());
-        }
-        if let Some(tree) = crate::hir::match_tree::outer_groups(arms)
+        if niche.is_none()
+            && let Some(tree) = crate::hir::match_tree::outer_groups(arms)
             && tree.groups.iter().all(|g| self.cx.scalar_variant(g.enum_name, g.variant).is_none())
         {
             return self.match_grouped(&tree, obj, &ty, tail);
@@ -10246,9 +10302,6 @@ impl Lower<'_> {
                 }
                 for ((sub, &w), t) in subs.iter().zip(&words).zip(&field_tys) {
                     if let Some(sub) = sub {
-                        if matches!(sub, HirPat::Variant { .. }) && self.cx.niche(t).is_some() {
-                            return Err("nested niche pattern".into());
-                        }
                         self.nested_test(sub, w, t, miss)?;
                     }
                 }
@@ -10312,6 +10365,9 @@ impl Lower<'_> {
                 Ok(())
             }
             HirPat::Variant { enum_name, variant, tag, fields } => {
+                if let Some(niche) = self.cx.niche(ty) {
+                    return self.niche_test(enum_name, variant, fields, v, ty, niche, miss);
+                }
                 if let Some(lit) = self.cx.scalar_variant(enum_name, variant) {
                     let Some(miss) = miss else {
                         return Ok(());
@@ -10350,11 +10406,6 @@ impl Lower<'_> {
                 }
                 for ((sub, w), t) in subs.iter().zip(words).zip(&field_tys) {
                     if let Some(sub) = sub {
-                        // A niche-word payload tests as its own layout; only
-                        // boxed and scalar payloads are tested here.
-                        if matches!(sub, HirPat::Variant { .. }) && self.cx.niche(t).is_some() {
-                            return Err("nested niche pattern".into());
-                        }
                         self.nested_test(sub, w, t, miss)?;
                     }
                 }
@@ -10362,6 +10413,83 @@ impl Lower<'_> {
             }
             _ => Err("match arm pattern".into()),
         }
+    }
+
+    /// [`Self::nested_test`] of a variant pattern against a pointer-niche
+    /// word `v` of type `ty`, tested by its layout as [`Self::match_niche`]
+    /// does: the zero word (or the `Err` bit) picks the side, then the
+    /// payload, read back as its heap word, tests its own sub-pattern.
+    #[allow(clippy::too_many_arguments)]
+    fn niche_test(
+        &mut self,
+        enum_name: &str,
+        variant: &str,
+        fields: &HirPatFields,
+        v: ValueId,
+        ty: &Ty,
+        niche: MirTy,
+        miss: Option<BlockId>,
+    ) -> Result<(), Refusal> {
+        if self.b.value_ty(v) != niche {
+            return Err("nested niche word".into());
+        }
+        let ty = strip_readonly(ty);
+        let option = crate::typechecking::ty::is_option_ty(ty);
+        let payload_side = match niche {
+            MirTy::NicheRes => "Ok",
+            _ if option => "Some",
+            _ => "Err",
+        };
+        // `Err` of a niche `Result` is its pointer with the low bit set.
+        let untag = niche == MirTy::NicheRes && variant == "Err";
+        if let Some(miss) = miss {
+            let other = if niche == MirTy::NicheRes {
+                let one = self.b.ins_const(MirConst::I64(1)).map_err(mir)?;
+                let bit = self.b.ins_binop(MirBinOp::BitAnd, v, one).map_err(mir)?;
+                let zero = self.b.ins_const(MirConst::I64(0)).map_err(mir)?;
+                self.b.ins_cmp(MirCmpOp::Ne, bit, zero).map_err(mir)?
+            } else {
+                self.b.ins_not(v).map_err(mir)?
+            };
+            let next = self.b.create_block();
+            if variant == payload_side {
+                self.b.branch(other, miss, next).map_err(mir)?;
+            } else {
+                self.b.branch(other, next, miss).map_err(mir)?;
+            }
+            self.switch(next);
+        }
+        let subs = self.sub_patterns(enum_name, variant, fields);
+        let carries = variant == payload_side || untag;
+        let sub = match subs.as_slice() {
+            [] | [None] | [Some(HirPat::Wild)] => return Ok(()),
+            // The zero side's payload is `()`: a binding reads nothing.
+            [Some(HirPat::Bind(_))] if !carries => return Ok(()),
+            [Some(sub)] if carries => *sub,
+            _ => return Err("payload pattern".into()),
+        };
+        let inner = if option {
+            crate::typechecking::ty::option_inner(ty)
+        } else {
+            crate::typechecking::ty::result_ok_err(ty).map(|(ok, err)| if variant == "Ok" { ok } else { err })
+        }
+        .ok_or("niche payload type")?;
+        if is_unit(&inner) {
+            return Ok(());
+        }
+        let payload = if untag {
+            let one = self.b.ins_const(MirConst::I64(1)).map_err(mir)?;
+            let x = self.b.ins_binop(MirBinOp::Xor, v, one).map_err(mir)?;
+            self.spec.extend([one, x]);
+            x
+        } else {
+            v
+        };
+        let cast = self.b.ins_cast(MirCastKind::Word, MirTy::HeapRef, payload).map_err(mir)?;
+        self.word_src.insert(cast, payload);
+        self.spec.insert(cast);
+        self.unniche.insert(cast, (v, untag));
+        self.nested_test(sub, cast, &inner, miss)
     }
 
     /// The variant a pointer-niche word carries as its payload, and the

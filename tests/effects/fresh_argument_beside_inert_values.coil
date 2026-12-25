@@ -1,0 +1,117 @@
+// A value made right where it is passed is the callee's alone while the
+// call's other arguments give it nothing shared to reach (#3640). An enum,
+// tuple or `Option` whose type holds no object, a unit variant, a variant
+// made of fresh values, or a call returning such a type gives it nothing,
+// so a callee that changes only the fresh value costs the caller no
+// `mutate`, and a `const` or `comptime` folds the call.
+use tests::assert;
+
+enum Sh {
+    A,
+    B(int),
+    C(int, int),
+}
+
+enum Nest {
+    Leaf(Sh, string),
+    Pair((Sh, bool), Option<Sh>),
+}
+
+class Cell {
+    pub v: int,
+}
+
+enum Hold {
+    E,
+    H(Cell),
+}
+
+fn f3(Sh s, Vec<int> a1) -> int {
+    return a1.pop() ?? 2;
+}
+
+fn none() -> Option<int> {
+    return None;
+}
+
+fn pick() -> Sh {
+    return Sh::C(1, 2);
+}
+
+fn g(Option<int> o, (int, int) t, int i, Vec<int> a) -> int {
+    a.push(i);
+    return a.len();
+}
+
+fn nest(Nest n, Vec<int> a) -> int {
+    a.push(1);
+    return a.len();
+}
+
+fn held(Hold h, Vec<int> a) -> int {
+    a.push(7);
+    return a.pop() ?? 0;
+}
+
+fn from_variant() -> int {
+    return f3(Sh::B(6), Vec::new());
+}
+
+fn from_unit_variant() -> int {
+    return f3(Sh::A, Vec::new()) + f3(Sh::A, [1]);
+}
+
+fn from_call() -> int {
+    return f3(pick(), [5]);
+}
+
+fn from_values() -> int {
+    return g(none(), (3, 9), 4, [4]);
+}
+
+fn from_nested() -> int {
+    return nest(Nest::Leaf(Sh::B(1), "x"), Vec::new()) +
+           nest(Nest::Pair((Sh::A, true), Some(Sh::B(2))), [3]);
+}
+
+fn from_fresh_payload() -> int {
+    return held(Hold::E, Vec::new()) + held(Hold::H(new Cell(1)), [2]);
+}
+
+fn pure_caller(int k) -> int uses {} {
+    return f3(Sh::C(k, k), Vec::new()) + g(Some(k), (k, k), k, [k]);
+}
+
+const CV: int = from_variant();
+
+const CU: int = from_unit_variant();
+
+const CC: int = from_call();
+
+const CS: int = from_values();
+
+const CN: int = from_nested();
+
+const CH: int = from_fresh_payload();
+
+const CD: int = f3(Sh::B(6), Vec::new());
+
+test("a const passes a fresh value beside values that hold no object") {
+    assert!(CV == 2);
+    assert!(CU == 3);
+    assert!(CC == 5);
+    assert!(CS == 2);
+    assert!(CN == 3);
+    assert!(CH == 14);
+    assert!(CD == 2);
+}
+
+test("comptime passes a fresh value beside values that hold no object") {
+    let k = comptime from_values();
+    let c = comptime f3(Sh::A, [8]);
+    assert!(k == 2 && c == 8);
+}
+
+test("a uses {} caller passes a fresh value beside an enum and a tuple") {
+    assert!(pure_caller(3) == 4);
+}

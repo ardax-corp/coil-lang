@@ -1,0 +1,33 @@
+// #3622: an `if let` on a constant binds `x`, and a nested `match` on a
+// constant `Option<Sh>` falls to `default => x`. Folding the known variant
+// substituted each read of `x` once per path that reached it, and a read
+// shared by two paths hit an `unreachable!` in `hir/fold.rs`.
+use tests::assert;
+
+enum Sh {
+    A,
+    B(int),
+    C(int, int),
+}
+
+test("an if-let binding read in a constant match's default arm") {
+    let r = 0;
+    if let Option::Some(x) = Option::Some(5) {
+        r = match Option::Some(Sh::C(0, 0)) {
+            Option::Some(Sh::B(z)) => z,
+            default => x,
+        };
+    }
+    assert!(r == 5, "the default arm reads x");
+}
+
+test("the same binding read on the matching path") {
+    let r = 0;
+    if let Option::Some(x) = Option::Some(7) {
+        r = match Option::Some(Sh::B(2)) {
+            Option::Some(Sh::B(z)) => z + x,
+            default => x,
+        };
+    }
+    assert!(r == 9, "the B arm reads z and x");
+}

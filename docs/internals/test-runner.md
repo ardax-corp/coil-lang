@@ -319,7 +319,7 @@ every name's `// @skip` lines apply, and the first name a file's
 | Cell | Flags (after `scripts/test_corpora.py --release --`) | What it reaches |
 |------|-------------------------------------------------------|-----------------|
 | `clone-budget-0` | `--engine native --clone-budget 0 --cell clone-budget-0 …`, then `--engine mir` | shared generic bodies: no per-type clone is made, so every generic call passes dictionaries and boxed words |
-| `mir-verify` | `COIL_MIR_VERIFY=1` with `--engine native --cell mir-verify …`, then `--engine mir` (and on the `mir-opt` cell's `-O 1 2 3 s g` runs) | the MIR verifier on every body as lowered and after each pass, in a release build |
+| `mir-verify` | `COIL_MIR_VERIFY=1` with `--engine native --cell mir-verify …`, then `--engine mir` (and on the `mir-opt` cell's `-O 1 2 3 s` runs) | the MIR verifier on every body as lowered and after each pass, in a release build |
 | `leak-smoke` | `MALLOC_ARENA_MAX=1 COIL_NO_FIBERS=1`, `-j 1 --limit-as-kb <code size + 320 MiB> -- --engine mir --cell leak-smoke …` | a leak or runaway growth hits the address-space cap; a file that needs more on purpose says `// @skip leak-smoke <why>` |
 | `auto-par` | `scripts/auto_par_diff.py --release -- …` (its own script, not `coil test`) | auto-par on against off: every program with a `main`, both ways, on 8 workers |
 | `rc-check` | the `rc-check` build of `coil-test` (`--harness`), `--engine native --cell rc-check …`, then `-O 0`, a code image, `--engine mir` and parked frames | the cycle collector at every safepoint, after `Heap::rc_check`: no heap word names a freed object, no count is below the heap words that own it |
@@ -503,8 +503,8 @@ coverage: lcov written to target/coverage/lcov.info
   a tree-shake root, so an unused function is emitted and reports as uncovered
   instead of vanishing. Generic functions never instantiated have no code and
   do not appear.
-- **Opt level.** Coverage runs at the tests' `-O` (default Standard). Rewrites (HIR inlining) can still move a few lines: on the repo suite -O2 reports 8 of
-  1326 lines uncovered that `-Og` covers.
+- **Opt level.** Coverage runs at the tests' profile (default `dev`, Standard) with full debug info whatever the profile. Rewrites (HIR inlining) can still move a few lines: on the repo suite -O2 reports 8 of
+  1326 lines uncovered that `-O0` covers.
 
 ## Mutation testing
 

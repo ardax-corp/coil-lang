@@ -1,0 +1,41 @@
+// @expected E0134
+// Through a bounded generic instance nested in another, the innermost
+// type's impl decides: one that writes a static keeps a `const` that
+// reaches it refused (#3644).
+static let SEEN: int = 0;
+
+class Box<T> {
+    pub v: T,
+    pub n: int,
+}
+
+class Bag {
+    pub n: int,
+}
+
+trait Weigh<S> {
+    fn weight(S x) -> int {}
+}
+
+impl Weigh for Bag {
+    pub fn weight(Bag s) -> int {
+        SEEN = SEEN + 1;
+        return 1;
+    }
+}
+
+impl Weigh for Box<T: Weigh> {
+    pub fn weight(Box<T> b) -> int {
+        return Weigh::weight(b.v) + b.n;
+    }
+}
+
+fn nested(int a) -> int {
+    return Weigh::weight(new Box(new Box(new Bag(1), a), 1));
+}
+
+const CK: int = nested(2);
+
+fn main() {
+    let x = CK;
+}

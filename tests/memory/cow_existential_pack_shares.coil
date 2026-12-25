@@ -1,0 +1,63 @@
+// A trait object made from a class value is a copy of it: a later write
+// to the class leaves the trait object as it was, and a write through
+// the trait object leaves the class alone (#3628).
+use tests::assert;
+
+trait Cell<S> {
+    fn get(S s) -> int {}
+    fn put(S s, int v) {}
+}
+
+class P {
+    pub a: int,
+}
+
+impl Cell for P {
+    pub fn get(P p) -> int {
+        return p.a;
+    }
+
+    pub fn put(P p, int v) {
+        p.a = v;
+    }
+}
+
+class H {
+    pub c: Cell,
+}
+
+test("a let of the trait object type") {
+    let p = new P(1);
+    let x: Cell = p;
+    p.a = 2;
+    assert!(x.get() == 1, x.get().show());
+    assert!(p.a == 2);
+    x.put(5);
+    assert!(p.a == 2, p.a.show());
+    assert!(x.get() == 5);
+}
+
+test("a push to a Vec of the trait object type") {
+    let q = new P(1);
+    let ws: Vec<Cell> = Vec::new();
+    ws.push(q);
+    q.a = 3;
+    assert!(ws[0].get() == 1, ws[0].get().show());
+    assert!(q.a == 3);
+}
+
+test("a Vec literal and a field of the trait object type") {
+    let p = new P(1);
+    let ws: Vec<Cell> = [p];
+    let h = new H(p);
+    p.a = 4;
+    assert!(ws[0].get() == 1, ws[0].get().show());
+    assert!(h.c.get() == 1, h.c.get().show());
+    assert!(p.a == 4);
+}
+
+test("the class not written again") {
+    let p = new P(6);
+    let x: Cell = p;
+    assert!(x.get() == 6 && p.a == 6);
+}

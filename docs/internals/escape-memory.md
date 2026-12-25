@@ -179,7 +179,7 @@ and a call whose result is a function may be a partial application whose
 closure keeps the arguments, so it is treated as an unknown callee.
 
 Switches: early frees follow the opt level, on at `-O1` and above and off
-at `-O0` and `-Og` (frames should match the source there). `--early-free
+at `-O0` (frames should match the source there). `--early-free
 on|off` overrides the level. `--early-free check` compiles them, and a run
 in the same process (`coil FILE`, `coil test`) frees nothing and at the next
 collection marks again from the roots that are certainly live (the

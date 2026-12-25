@@ -513,6 +513,13 @@ impl HirFlags {
     /// escape facts show nothing reaches the object once the region closes
     /// (`hir::region`).
     pub const REGION: Self = Self(1024);
+    /// An existential pack site the copy-on-write plan shares (`hir::cow`):
+    /// the value's object is shared before it is packed, as a
+    /// `Builtin::Cow` around it would share it, which the pack's lookup by
+    /// node and span cannot take (#3628).
+    pub const PACK_SHARE: Self = Self(2048);
+    /// With `PACK_SHARE`: made unique right after (an eager share).
+    pub const PACK_UNIQUE: Self = Self(4096);
 
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

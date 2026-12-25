@@ -1,0 +1,83 @@
+// An element of a trait object literal that is not a plain value (an
+// operator, a `match`, an `if`, a `??`, a method call's result) packs as
+// a plain value does (#3626).
+use tests::assert;
+use string::format;
+
+trait Weigh<S> {
+    fn weight(S x) -> int {}
+}
+
+impl Weigh for int {
+    pub fn weight(int x) -> int {
+        return x % 7;
+    }
+}
+
+fn none() -> Option<int> {
+    return Option::None;
+}
+
+fn total(Vec<Weigh> v) -> int {
+    let n = 0;
+    for w in v {
+        n += w.weight();
+    }
+    return n;
+}
+
+test("an operator element") {
+    let a = 2;
+    let v: Vec<Weigh> = [a ** 1, 0];
+    assert!(v.len() == 2 && total(v) == 2);
+}
+
+test("a match element") {
+    let a = 3;
+    let v: Vec<Weigh> = [
+        match Option::Some(a) {
+            Option::Some(z) => z,
+            default => 0,
+        },
+    ];
+    assert!(v.len() == 1 && total(v) == 3);
+}
+
+test("an if element") {
+    let a = 4;
+    let v: Vec<Weigh> = [if a > 1 {
+        a
+    } else {
+        0
+    }, 1];
+    assert!(total(v) == 5);
+}
+
+test("a coalesce element") {
+    let n = 5;
+    let v: Vec<Weigh> = [none() ?? n];
+    assert!(v.len() == 1 && total(v) == 5);
+}
+
+test("a method call element") {
+    let v: Vec<Weigh> = [format("%i", 10).len(), 0];
+    assert!(v.len() == 2 && total(v) == 2);
+}
+
+fn take(Weigh w) -> int {
+    return w.weight();
+}
+
+test("a folded value packed at a let, an argument and a push") {
+    let a = 3;
+    let x: Weigh = a ** 1;
+    assert!(x.weight() == 3);
+    assert!(take(a ** 1) == 3);
+    let ws: Vec<Weigh> = Vec::new();
+    ws.push(a ** 1);
+    ws.push(match Option::Some(a + 1) {
+        Option::Some(z) => z,
+        default => 0,
+    });
+    assert!(total(ws) == 7);
+}

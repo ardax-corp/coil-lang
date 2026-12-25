@@ -1,0 +1,124 @@
+// A trait method of a bounded generic instance (`Weigh for Box<T: Weigh>`)
+// costs what its body does at the call's types: its own trait calls on
+// values of type `T` (`b.v.weight()`) run the impl of the type `T` is
+// there, through the instance's context. A pure one folds in a `const`
+// and a `comptime`, in both call spellings, nested, with two bounds, on a
+// default method, and from a generic function (#3644).
+use tests::assert;
+
+class Box<T> {
+    pub v: T,
+    pub n: int,
+}
+
+class Pair<A, B> {
+    pub a: A,
+    pub b: B,
+}
+
+trait Weigh<S> {
+    fn weight(S x) -> int {}
+
+    fn twice(S x) -> int {
+        return x.weight() * 2;
+    }
+}
+
+impl Weigh for int {
+    pub fn weight(int x) -> int {
+        return x % 7;
+    }
+}
+
+enum Sh {
+    A,
+    B(int),
+}
+
+impl Weigh for Sh {
+    pub fn weight(Sh s) -> int {
+        return match s {
+            Sh::A => 0,
+            Sh::B(x) => x,
+        };
+    }
+}
+
+impl Weigh for Box<T: Weigh> {
+    pub fn weight(Box<T> b) -> int {
+        return b.v.weight() + b.n;
+    }
+
+    pub fn twice(Box<T> b) -> int {
+        return Weigh::twice(b.v) + b.n;
+    }
+}
+
+impl Weigh for Pair<A: Weigh, B: Weigh> {
+    pub fn weight(Pair<A, B> p) -> int {
+        return p.a.weight() * 10 + p.b.weight();
+    }
+}
+
+fn by_trait(int a) -> int {
+    return Weigh::weight(new Box(9, a));
+}
+
+fn by_method(int a) -> int {
+    return new Box(9, a).weight();
+}
+
+fn nested(int a) -> int {
+    return new Box(new Box(4, a), 1).weight();
+}
+
+fn two_bounds() -> int {
+    return new Pair(3, new Box(Sh::B(2), 1)).weight();
+}
+
+fn defaults() -> int {
+    return new Box(5, 1).twice();
+}
+
+fn held<T: Weigh>(Box<T> b) -> int {
+    return b.v.weight() + 100;
+}
+
+fn from_generic() -> int {
+    return held(new Box(Sh::B(5), 0));
+}
+
+fn pure_caller(int a) -> int uses {} {
+    return by_trait(a) + nested(a);
+}
+
+const CT: int = by_trait(1);
+
+const CM: int = by_method(1);
+
+const CN: int = nested(2);
+
+const CP: int = two_bounds();
+
+const CD: int = defaults();
+
+const CG: int = from_generic();
+
+test("a const reaches a trait method of a bounded generic instance") {
+    assert!(CT == 3);
+    assert!(CM == 3);
+    assert!(CN == 7);
+    assert!(CP == 33);
+    assert!(CD == 11);
+    assert!(CG == 105);
+}
+
+test("comptime reaches a trait method of a bounded generic instance") {
+    let k = comptime nested(3);
+    let d = comptime defaults();
+    assert!(k == 8 && d == 11);
+}
+
+test("a uses {} caller reaches a trait method of a bounded generic instance") {
+    assert!(pure_caller(1) == 9);
+}

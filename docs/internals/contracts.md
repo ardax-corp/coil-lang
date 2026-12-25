@@ -189,10 +189,12 @@ clause, as it does for `#[`.
 `--contracts=all|requires|off` on `coil`, `coil test` and `coil dissect`
 sets `Pipeline::set_contracts`. `all` adds `ensures`, `old`, invariants and
 `decreases` to `requires`; a readonly class's invariants are checked at
-every level but `off` (see "Facts" above). With no flag, `-O0`, `-O1` and `-Og` check
-everything. `-O2` and above (the default) check only `requires`: cheap entry
-checks that protect a library from its callers. `coil test` checks
-everything unless told otherwise. The level reaches HIR build through
+every level but `off` (see "Facts" above). With no flag the build profile
+decides: `dev` (the default of `coil FILE`, `compile` and `test`) checks
+everything; `release` and `size` (`coil package`'s default) check only
+`requires`: cheap entry checks that protect a library from its callers.
+Under a raw `-O` level, `-O0` and `-O1` check everything and `-O2` and
+above only `requires`. The level reaches HIR build through
 `hir::set_contract_level`, set at the start of every compile.
 
 ## Generated tests
