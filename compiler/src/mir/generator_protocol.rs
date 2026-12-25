@@ -1,6 +1,7 @@
 //! A local generator can transfer a scalar or an owned reference in the resume word.
-//! The tag is the state at that particular suspension. Keep the original
-//! body for handles passed to other code and for first-class step values.
+//! The tag is the state at that particular suspension. Handles are
+//! followed through direct calls and returns ([`Trace`]); keep the original
+//! body for handles that reach other code and for first-class step values.
 //! A fresh tuple it yields goes as its items instead:
 //! one in the resume word and the rest in the yield area ([`split_tuples`]).
 
@@ -40,45 +41,73 @@ pub(super) fn specialize(bodies: &mut [NativeBody]) {
     }) {
         return;
     }
-    let mut sites: HashMap<Label, Vec<Site>> = HashMap::new();
-    let mut edges: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut unknown = HashSet::new();
-    let mut refs = HashMap::new();
     let entries: HashMap<_, _> = bodies.iter().enumerate().filter_map(|(i, b)| Some((b.entry?, i))).collect();
+    let mut refs = HashMap::new();
+    let mut calls: HashMap<Label, Vec<(usize, ValueId, bool)>> = HashMap::new();
+    let mut allocs: HashMap<Label, Vec<(usize, ValueId)>> = HashMap::new();
     for (i, body) in bodies.iter().enumerate() {
         let f = &body.mir;
         for target in f.code_targets() {
             *refs.entry(target).or_insert(0usize) += 1;
         }
-        let mut delegates = HashSet::new();
         for inst in f.blocks.iter().flat_map(|b| &b.insts) {
-            if let MirInst::Alloc {
-                dest,
-                kind: MirAllocKind::Coro { target },
-                ..
-            } = inst
-                && !f.debug_keep
-                && let Some(&child) = entries.get(target)
-                && let Some(site) = local_site(f, i, *dest)
-            {
-                if !site.forwarded.is_empty() {
-                    edges.entry(i).or_default().push(child);
-                    edges.entry(child).or_default().push(i);
-                    delegates.extend(site.forwarded.iter().copied());
+            match inst {
+                MirInst::Call { dest, dest_hi, target, .. } => {
+                    calls.entry(*target).or_default().push((i, *dest, dest_hi.is_none()));
                 }
-                sites.entry(*target).or_default().push(site);
+                MirInst::Alloc {
+                    dest,
+                    kind: MirAllocKind::Coro { target },
+                    ..
+                } => allocs.entry(*target).or_default().push((i, *dest)),
+                _ => {}
             }
         }
-        // An unknown child may still pass boxed steps straight through.
-        if f.blocks
+    }
+    let mut sites: HashMap<Label, Vec<Site>> = HashMap::new();
+    let mut edges: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut delegates: HashMap<usize, HashSet<ValueId>> = HashMap::new();
+    for (target, made) in &allocs {
+        let Some(&child) = entries.get(target) else { continue };
+        if made.len() != refs[target] {
+            continue;
+        }
+        let mut t = Trace {
+            bodies,
+            entries: &entries,
+            calls: &calls,
+            seen: HashSet::new(),
+            parts: Vec::new(),
+            held: HashMap::new(),
+            claims: HashMap::new(),
+            returns: HashSet::new(),
+        };
+        if made.iter().any(|&(i, h)| t.trace(i, h).is_none()) || !t.accounted(&refs) {
+            continue;
+        }
+        for site in &t.parts {
+            if !site.forwarded.is_empty() {
+                edges.entry(site.caller).or_default().push(child);
+                edges.entry(child).or_default().push(site.caller);
+                delegates.entry(site.caller).or_default().extend(site.forwarded.iter().copied());
+            }
+        }
+        sites.insert(*target, t.parts);
+    }
+    // An unknown child may still pass boxed steps straight through.
+    let mut unknown = HashSet::new();
+    for (i, body) in bodies.iter().enumerate() {
+        let known = delegates.get(&i);
+        if body
+            .mir
+            .blocks
             .iter()
             .flat_map(|b| &b.insts)
-            .any(|i| matches!(i, MirInst::Yield { from: true, dest, .. } if !delegates.contains(dest)))
+            .any(|inst| matches!(inst, MirInst::Yield { from: true, dest, .. } if !known.is_some_and(|d| d.contains(dest))))
         {
             unknown.insert(i);
         }
     }
-    sites.retain(|target, uses| uses.len() == refs[target]);
     // yield from forwards the actual word unchanged. Plan the entire
     // connected component before changing any one producer or consumer.
     let mut visited = HashSet::new();
@@ -717,7 +746,78 @@ struct Consumer {
     matched: HashSet<ValueId>,
 }
 
-fn local_site(f: &MirFunc, caller: usize, h: ValueId) -> Option<Site> {
+/// Follows one coroutine's handles across direct calls: into a callee
+/// parameter that only ever receives this coroutine's handles, and back
+/// out of a function whose every return is one of them.
+struct Trace<'a> {
+    bodies: &'a [NativeBody],
+    entries: &'a HashMap<Label, usize>,
+    calls: &'a HashMap<Label, Vec<(usize, ValueId, bool)>>,
+    seen: HashSet<(usize, ValueId)>,
+    /// The bodies that resume or delegate to a handle.
+    parts: Vec<Site>,
+    /// Every handle copy per body.
+    held: HashMap<usize, HashSet<ValueId>>,
+    /// Calls that pass a handle as argument `k` of a function.
+    claims: HashMap<(Label, usize), usize>,
+    /// Bodies that return a handle.
+    returns: HashSet<usize>,
+}
+
+impl Trace<'_> {
+    fn trace(&mut self, i: usize, h: ValueId) -> Option<()> {
+        if !self.seen.insert((i, h)) {
+            return Some(());
+        }
+        let f = &self.bodies[i].mir;
+        if f.debug_keep {
+            return None;
+        }
+        let (site, passed, returned) = local_site(f, i, h)?;
+        self.held.entry(i).or_default().extend(site.handles.iter().copied());
+        if !site.steps.is_empty() || !site.forwarded.is_empty() {
+            self.parts.push(site);
+        }
+        for (target, k) in passed {
+            let &j = self.entries.get(&target)?;
+            let p = *self.bodies[j].mir.params.get(k)?;
+            *self.claims.entry((target, k)).or_default() += 1;
+            self.trace(j, p)?;
+        }
+        if returned && self.returns.insert(i) {
+            let label = self.bodies[i].entry?;
+            for &(c, dest, one) in self.calls.get(&label).into_iter().flatten() {
+                if !one {
+                    return None;
+                }
+                self.trace(c, dest)?;
+            }
+        }
+        Some(())
+    }
+
+    /// Every call of a function that takes or returns a handle passes or
+    /// receives one of this coroutine's, and nothing else reaches it.
+    fn accounted(&self, refs: &HashMap<Label, usize>) -> bool {
+        let direct = |l: &Label| self.calls.get(l).map_or(0, Vec::len);
+        self.claims.iter().all(|((l, _), n)| *n == direct(l) && refs.get(l) == Some(n))
+            && self.returns.iter().all(|&i| {
+                let Some(l) = self.bodies[i].entry else { return false };
+                let held = &self.held[&i];
+                refs.get(&l).copied().unwrap_or(0) == direct(&l)
+                    && self.bodies[i].mir.blocks.iter().all(|b| match &b.term {
+                        Some(Terminator::Return { lo, hi: None, more }) => more.is_empty() && lo.is_some_and(|v| held.contains(&v)),
+                        _ => true,
+                    })
+            })
+    }
+}
+
+/// The handle's uses in one body, the functions it is passed to (callee,
+/// argument) and whether the body returns it.
+type Reach = (Site, Vec<(Label, usize)>, bool);
+
+fn local_site(f: &MirFunc, caller: usize, h: ValueId) -> Option<Reach> {
     let mut forwarded = HashSet::new();
     let mut handles = HashSet::from([h]);
     loop {
@@ -743,6 +843,8 @@ fn local_site(f: &MirFunc, caller: usize, h: ValueId) -> Option<Site> {
         }
     }
     let mut steps = HashSet::new();
+    let mut passed = Vec::new();
+    let mut returned = false;
     for b in &f.blocks {
         for i in &b.insts {
             match i {
@@ -774,24 +876,33 @@ fn local_site(f: &MirFunc, caller: usize, h: ValueId) -> Option<Site> {
                     steps.insert(*dest);
                 }
                 MirInst::DoneCoro { .. } | MirInst::KeepAlive { .. } | MirInst::FreeEarly { .. } | MirInst::ClearWord { .. } => {}
+                MirInst::Call { target, args, .. } => {
+                    passed.extend(args.iter().enumerate().filter(|(_, a)| handles.contains(a)).map(|(k, _)| (*target, k)));
+                }
                 _ if i.operands().iter().any(|v| handles.contains(v)) => return None,
                 _ => {}
             }
         }
-        if b.term.as_ref()?.uses().any(|v| handles.contains(&v)) {
-            return None;
+        match b.term.as_ref()? {
+            Terminator::Return { lo: Some(v), hi: None, more } if handles.contains(v) && more.is_empty() => returned = true,
+            t if t.uses().any(|v| handles.contains(&v)) => return None,
+            _ => {}
         }
     }
-    if steps.is_empty() && forwarded.is_empty() {
+    if steps.is_empty() && forwarded.is_empty() && passed.is_empty() && !returned {
         return None;
     }
-    Some(Site {
-        caller,
-        handle: h,
-        handles,
-        steps,
-        forwarded,
-    })
+    Some((
+        Site {
+            caller,
+            handle: h,
+            handles,
+            steps,
+            forwarded,
+        },
+        passed,
+        returned,
+    ))
 }
 
 impl Consumer {

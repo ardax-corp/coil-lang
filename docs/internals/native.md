@@ -547,8 +547,14 @@ the runner's `WASM_ABI`. See [`gen_yield_tuples.coil`](../../tests/tasks/gen_yie
 
 A `yield from` forwards each yielded word unchanged. The pass groups
 producers connected by delegation and checks every use before choosing
-a common representation for the group. An unknown child or an escaping
-handle keeps the general convention. Mixing scalar and reference
+a common representation for the group. A handle may be shared, closed
+by a `break`, passed to a function or returned from one: the pass
+follows it into a callee's parameter when every call of that function
+passes this generator's handles there, and out to the callers of a
+function whose every return is one of them. An unknown child or a
+handle that escapes otherwise (stored, passed to a function that also
+takes another generator, or called through a function value) keeps
+the general convention. Mixing scalar and reference
 payloads also keeps the step wrapper. A delegated completion transfers
 one owner when it carries an object. Even an ignored completion gets
 a destination so count insertion can release it.
