@@ -7,8 +7,10 @@
 #   scripts/wasm/emscripten_smoke.sh COIL RUNNER_WASM STDLIB_ROOT
 #
 # RUNNER_WASM is target/wasm32-unknown-emscripten/release/coil_embed.wasm,
-# with the coil-embed.js emcc wrote beside it. CI's `wasm codegen parity` job
-# runs it (docs/internals/wasm.md, "Emscripten").
+# with the coil-embed.js emcc wrote beside it, and for the C calls the
+# runner's object (scripts/wasm/build_runner_object.py --triple
+# wasm32-unknown-emscripten) and emcc on PATH. CI's `wasm codegen parity`
+# job runs it (docs/internals/wasm.md, "Emscripten").
 set -euo pipefail
 
 coil=$(realpath "$1")
@@ -71,5 +73,27 @@ for codegen in 0 1; do
     echo "ok   frames (codegen $codegen)"
   fi
 done
+
+# C called from Coil (#3515): Emscripten's C library and a static library
+# emcc builds, linked into the runner again by emcc.
+want_c=$'abs = 5\nstrlen = 5\nprintf 7 seven 7.25\ntwice = 42\nadd = 11 22\nwrap = 3.0\napply = 27 41\neach = 60\nwith_text = 8\nhalve = 2.0'
+if ! emcc -O2 -c "$root/scripts/wasm/c_lib.c" -o c_lib.o 2>c_lib.log || ! emar rcs libgeo.a c_lib.o 2>>c_lib.log; then
+  echo "FAIL c calls: emcc cannot build the library"; cat c_lib.log; failed=1
+else
+  for codegen in 0 1; do
+    out="c_calls.$codegen"
+    if ! COIL_WASM_CODEGEN=$codegen "$coil" package --allow-libc --allow-dload geo --root "$stdlib" \
+      --target wasm32-unknown-emscripten --runner "$runner" --link-static geo=libgeo.a \
+      -o "$out.js" "$root/scripts/wasm/c_calls.coil" 2>"$out.package.log"; then
+      echo "FAIL c calls (codegen $codegen): packaging failed"; cat "$out.package.log"; failed=1; continue
+    fi
+    got=$(node "$out.js" 2>&1) || true
+    if [[ $got != "$want_c" ]]; then
+      echo "FAIL c calls (codegen $codegen):"; echo "$got"; failed=1
+    else
+      echo "ok   c calls (codegen $codegen)"
+    fi
+  done
+fi
 
 exit $failed

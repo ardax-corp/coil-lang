@@ -1627,8 +1627,8 @@ fn package_wasm(
     if link.emit != Emit::Exe {
         fail_and_exit(pipeline, ErrorCode::IoError, format!("`--emit` needs native code, which `--target {triple}` does not have"));
     }
-    if flags & PACKAGE_FLAG_USES_FFI != 0 && link.statics.is_empty() && !pipeline.extern_symbols().iter().any(|(stem, _)| machine::is_libc_alias(stem) || stem == "m") {
-        eprintln!("note: this program uses FFI; on {triple} an FFI call fails unless `--link-static` links its library into the module");
+    if flags & PACKAGE_FLAG_USES_FFI != 0 && link.statics.is_empty() && (link.args.is_empty() || triple != crate::package_wasm::EMSCRIPTEN) && !pipeline.extern_symbols().iter().any(|(stem, _)| machine::is_libc_alias(stem) || stem == "m") {
+        eprintln!("note: this program uses FFI; on {triple} an FFI call fails unless `--link-static` links its library into the module{}", if triple == crate::package_wasm::EMSCRIPTEN { " (or a `--link-arg` names an Emscripten port, such as `-sUSE_SDL=3`)" } else { "" });
     }
     #[cfg(not(target_family = "wasm"))]
     if link.wasm_coil {
@@ -1665,10 +1665,7 @@ fn package_wasm(
     let c_library = |stem: &str| machine::is_libc_alias(stem) || stem == "m";
     let externs = pipeline.extern_symbols();
     let linked = !(link.statics.is_empty() && link.args.is_empty()) || externs.iter().any(|(stem, _)| c_library(stem));
-    if linked && emscripten {
-        fail_and_exit(pipeline, ErrorCode::IoError, format!("calling C on `--target {triple}` is not supported yet: use `--target wasm32-wasip1`"));
-    }
-    let script = if emscripten {
+    let mut script = if emscripten {
         match crate::package_wasm::runner_script(&runner_path).and_then(|p| fs::read_to_string(&p).map_err(|e| format!("cannot read `{}`: {e}", p.display()))) {
             Ok(s) => Some(s),
             Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
@@ -1680,17 +1677,42 @@ fn package_wasm(
     let runner_bytes = if !linked {
         runner_bytes
     } else {
-        let lld = match crate::target::find_lld() {
-            Ok(l) => l,
-            Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
-        };
         let libraries: Vec<PathBuf> = link.statics.iter().map(|s| s.path.clone()).collect();
         let linked: std::collections::BTreeSet<&str> = link.statics.iter().map(|s| s.stem.as_str()).collect();
-        c_functions = externs.iter().filter(|(stem, _)| linked.contains(stem.as_str()) || c_library(stem)).cloned().collect();
+        // On Emscripten a library can come from a `--link-arg` too (a port:
+        // `-sUSE_SDL=3`), so each C function the program calls is linked.
+        let called: std::collections::BTreeSet<&str> = if emscripten {
+            bodies
+                .iter()
+                .flat_map(|b| b.mir.blocks.iter().flat_map(|b| &b.insts))
+                .filter_map(|i| match i {
+                    compiler::native_mir::MirInst::ExternCall { sig, .. } => Some(sig.symbol.as_str()),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Default::default()
+        };
+        c_functions = externs.iter().filter(|(stem, sym)| linked.contains(stem.as_str()) || c_library(stem) || called.contains(sym.as_str())).cloned().collect();
         let symbols: Vec<String> = c_functions.iter().map(|(_, sym)| sym.clone()).collect();
-        match crate::package_wasm::link_runner(&runner_path, &runner_bytes, &lld, &libraries, &link.args, &symbols) {
-            Ok(r) => r,
-            Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
+        if emscripten {
+            // emcc links Emscripten's C library and its script with it.
+            match crate::package_wasm::link_runner_emscripten(&runner_path, &libraries, &link.args, &symbols) {
+                Ok((module, linked_script)) => {
+                    script = Some(linked_script);
+                    module
+                }
+                Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
+            }
+        } else {
+            let lld = match crate::target::find_lld() {
+                Ok(l) => l,
+                Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
+            };
+            match crate::package_wasm::link_runner(&runner_path, &runner_bytes, &lld, &libraries, &link.args, &symbols) {
+                Ok(r) => r,
+                Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
+            }
         }
     };
     // Compiled code (`docs/internals/wasm.md`, "Compiled code"), the
