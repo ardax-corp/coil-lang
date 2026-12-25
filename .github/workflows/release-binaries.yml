@@ -3,8 +3,8 @@ name: release-binaries
 # The packaging runner, the full CLI toolkit archive and the link kit of every
 # platform (platform.yml, once each). Artifacts on workflow_dispatch; into the
 # GitHub Release of the tag on v* tags. The rolling `edge` pre-release
-# (edge.yml) calls this workflow after every green CI run on main, so main is
-# not built here on push.
+# (edge.yml) calls this workflow for main, so main is not built here on push;
+# it may ask for some platforms only (`triples`).
 #
 # With a release to publish into, each platform goes there as soon as it is
 # built. None waits for another, and one that fails (or whose runner never
@@ -24,6 +24,10 @@ on:
         description: Release (tag) to publish into; empty = artifacts only
         type: string
         default: ""
+      triples:
+        description: JSON list of the triples to build; empty = every platform
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -33,18 +37,11 @@ jobs:
     name: ${{ matrix.triple }}
     strategy:
       fail-fast: false
+      # Every platform, unless the caller names some. wasm32-wasip1 is coil
+      # for WASI: the website playground, and the runner of programs packaged
+      # for it.
       matrix:
-        triple:
-          - x86_64-unknown-linux-gnu
-          - aarch64-unknown-linux-gnu
-          - x86_64-unknown-linux-musl
-          - aarch64-unknown-linux-musl
-          - x86_64-pc-windows-gnu
-          - aarch64-apple-darwin
-          - x86_64-apple-darwin
-          # coil for WASI: the website playground, and the runner of programs
-          # packaged for it.
-          - wasm32-wasip1
+        triple: ${{ fromJSON(inputs.triples || '["x86_64-unknown-linux-gnu","aarch64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-musl","x86_64-pc-windows-gnu","aarch64-apple-darwin","x86_64-apple-darwin","wasm32-wasip1"]') }}
     # One build of a platform at a time per ref, each platform on its own: a
     # starved macOS build does not hold up the next Linux one. A build for
     # `edge` is never cancelled once it runs (that would starve edge whenever

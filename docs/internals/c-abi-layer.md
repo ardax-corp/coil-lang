@@ -258,7 +258,7 @@ Answered 2026-12-15: **Cranelift everywhere** (compiled code direct, the
 interpreter on JIT-compiled stubs and thunks), no asm trampoline, no libffi.
 
 1. **AArch64 Linux in CI.** *Answered 2026-12-15:* a CI job (`c abi
-   (aarch64-linux, qemu)`, part of `linux ok`) runs `c_abi_cc` with
+   (aarch64-linux, qemu)`, part of `ci ok`) runs `c_abi_cc` with
    `aarch64-linux-gnu-gcc` under `qemu-aarch64` from this PR on; later steps
    add the FFI tests from an `aarch64-unknown-linux-musl` cross build under
    qemu. (Intel Mac is x86-64 System V, the Linux x86-64 run; Apple Silicon is
