@@ -5992,8 +5992,11 @@ fn init(int ctx, int argc, int argv) -> int {
     store64(wrapping_add(rt, RT_ARGV), argv);
     store64(wrapping_add(rt, RT_NUMBER), 1);
     comptime if target::os() == "windows" {
-        // `main`'s are not in UTF-8.
-        if load64(wrapping_add(rt, RT_EMBED)) == 0 {
+        // `main`'s are not in UTF-8. The JIT's are, and `coil`'s command line
+        // is not the program's: it passes the count's complement.
+        if argc < 0 {
+            store64(wrapping_add(rt, RT_ARGC), wrapping_sub(-1, argc));
+        } else if load64(wrapping_add(rt, RT_EMBED)) == 0 {
             let bytes = calloc(1, 8);
             let n = win_args(wrapping_add(rt, RT_ARGV), bytes);
             store64(wrapping_add(rt, RT_ARGC), n);
