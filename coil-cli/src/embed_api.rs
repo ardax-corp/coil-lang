@@ -1,5 +1,5 @@
 //! The part of the embedding C API (`coil.h`, docs/internals/embedding.md)
-//! every runtime library offers, linked (`coil-rt`) or loading (`coil-load`).
+//! the Rust runtime library (`coil-rt`) offers.
 
 /// Define the shared embedding C functions in the calling crate, a static
 /// library whose crate graph has `machine`: defined there, they are that

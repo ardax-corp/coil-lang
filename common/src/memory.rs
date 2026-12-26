@@ -712,6 +712,13 @@ pub const RUNTIME_EMBED_ENTRIES: &[(&str, &str, usize)] = &[
     ("coil_signal_stop_status", "coil_rt::em_signal_stop_status", 0),
 ];
 
+/// What the loader of host programs (`coil-load`) calls besides, on the
+/// code of one program: as [`RUNTIME_EMBED_ENTRIES`], and no part of `coil.h`.
+pub const RUNTIME_LOADER_ENTRIES: &[(&str, &str, usize)] = &[
+    ("coil_module_init", "coil_rt::em_module_init", 2),
+    ("coil_module_end", "coil_rt::em_module_end", 0),
+];
+
 /// The body `coil_runtime_new` calls.
 pub const RUNTIME_EMBED_NEW: &str = "coil_rt::em_new";
 

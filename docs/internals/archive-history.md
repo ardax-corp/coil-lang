@@ -8,6 +8,12 @@ other: there are no legacy decoders. The format of the MIR section has a version
 its own, `FORMAT` in `compiler/src/mir/archive.rs` (35 today; a reader takes
 35 only and refuses any other).
 
+## Major 10
+
+Minor 0 adds `host_code` to the archive's record: the code of a program
+with `extern fn`s and of its runtime, which `coil_runtime_load` maps
+([embedding.md](embedding.md), phase 4).
+
 ## Major 9
 
 Minor 3 adds the MIR instruction `Select` (tag 70, MIR section format

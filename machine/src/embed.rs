@@ -19,10 +19,6 @@ use crate::runtime::Runtime;
 use crate::start::NativeStart;
 use crate::thread::ThreadProgram;
 
-/// The code a host makes for a program it loads: the code, and each
-/// `extern fn`'s name and C entry ([`Embedded::load`]).
-pub type LoadedCode = (Arc<crate::native::NativeCode>, Vec<(String, usize)>);
-
 /// A runtime's numbers for its host (`coil_stats` in `coil.h`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -268,19 +264,6 @@ impl Embedded {
         self.rt.frames.is_some() && !self.panicked
     }
 
-    /// Start a program the host loaded (phase 4): as [`Self::start`], on
-    /// `code`, which was made for it alone and lives as long as the
-    /// runtime, with its `extern fn`s' C entries `exports`.
-    pub fn load(program: Arc<ThreadProgram>, start: NativeStart, code: Arc<crate::native::NativeCode>, exports: Vec<(String, usize)>) -> Option<Box<Self>> {
-        crate::native::install_shared_for_next_run(code);
-        crate::signals::set_hosted();
-        let (rt, program) = crate::start::prepare(program, start)?;
-        let id = new_runtime_id()?;
-        let mut e = Box::new(Self { id, rt, program, panicked: false, busy: false, parked: Default::default(), exports });
-        e.on_driver(|d| d.run_program());
-        Some(e)
-    }
-
     /// Its `extern fn`s' C entries, for [`Self::export`] (a linked
     /// program's come from the link).
     pub fn set_exports(&mut self, exports: Vec<(String, usize)>) {
@@ -290,17 +273,6 @@ impl Embedded {
     /// The C entry of the program's `extern fn` `name`.
     pub fn export(&self, name: &str) -> Option<usize> {
         self.exports.iter().find(|(n, _)| n == name).map(|&(_, f)| f)
-    }
-
-    /// Put `next` in this runtime's place, keeping its address (a reload):
-    /// this one shuts down first, as [`Self::shutdown`], so its handles and
-    /// the C entries of its `extern fn`s name nothing any more. `next` keeps
-    /// this one's heap limit.
-    pub fn replace_with(&mut self, mut next: Box<Self>) {
-        let cap = self.rt.heap_cap;
-        next.set_heap_limit((cap != usize::MAX).then_some(cap));
-        let old = std::mem::replace(self, *next);
-        Box::new(old).shutdown();
     }
 
     /// Bytes its heap may hold before a call panics with "heap limit

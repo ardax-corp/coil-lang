@@ -143,8 +143,9 @@ pub(crate) fn aot_inputs(pipeline: &Pipeline, bodies: &[compiler::native_mir::Na
         }
     }
     // DWARF goes where a native debugger can read it: the object or library
-    // a host links (`--emit`), or an executable that keeps its debug info.
-    let dwarf = link.aot && (link.emit != Emit::Exe || link.strip == StripSymbols::None);
+    // a host links (`--emit`) or loads, or an executable that keeps its
+    // debug info.
+    let dwarf = link.emit != Emit::Exe || (link.aot && link.strip == StripSymbols::None);
     let entry = coil_native::AotEntryPoints {
         main: pipeline.main_offset().is_some(),
         exports: pipeline.exports(),
@@ -202,23 +203,52 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
 fn runner_image(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, flags: u32, program: &ArchivedProgram) -> Vec<u8> {
     let (bodies, data) = with_native_start(pipeline, bodies, program);
     note_unused_hooks(pipeline);
-    let image = with_coil_runtime(&bodies, link, pipeline.memory(), pipeline.strategy_overrides()).and_then(|all| {
-        let AotInputs { pcs, linked, all_linked, opened, entry } = aot_inputs(pipeline, &all, link, &data)?;
-        let package = linked_package(&[], None, flags, ARCHIVE_VERSION);
-        let image = coil_native::coil_image(&all, &pcs, &linked, all_linked, &opened, &package, &entry).map_err(|e| format!("native code for the package failed ({e})"))?;
-        match gap_report(&image.surface, &image.host_calls, &image.refused) {
-            Some(gaps) => Err(gaps),
-            None => Ok(image),
-        }
-    });
-    match image {
-        Ok(image) => image.bytes,
+    match compiled_image(pipeline, &bodies, link, flags, &data) {
+        Ok(image) => image,
         Err(e) => {
             eprintln!("error: {e}");
             eprintln!("  help: {USE_RUST}");
             exit(1);
         }
     }
+}
+
+/// `bodies`, with their start, and the runtime written in Coil compiled for
+/// another process to map. `Err`: why that runtime cannot run them.
+#[cfg(not(target_family = "wasm"))]
+fn compiled_image(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, flags: u32, data: &ArchivedProgram) -> Result<Vec<u8>, String> {
+    let all = with_coil_runtime(bodies, link, pipeline.memory(), pipeline.strategy_overrides())?;
+    let AotInputs { pcs, linked, all_linked, opened, mut entry } = aot_inputs(pipeline, &all, link, data)?;
+    // A library's host has the `main`.
+    entry.main &= link.emit == Emit::Exe;
+    let package = linked_package(&[], None, flags, ARCHIVE_VERSION);
+    let image = coil_native::coil_image(&all, &pcs, &linked, all_linked, &opened, &package, &entry).map_err(|e| format!("native code for the program failed ({e})"))?;
+    match gap_report(&image.surface, &image.host_calls, &image.refused) {
+        Some(gaps) => Err(gaps),
+        None => Ok(image.bytes),
+    }
+}
+
+/// The code of `program`, which has `extern fn`s, for a host application
+/// to load (`coil compile`, docs/internals/embedding.md, phase 4); empty,
+/// after a note, when the runtime written in Coil cannot run it.
+#[cfg(not(target_family = "wasm"))]
+pub fn host_code(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::NativeBody], program: &ArchivedProgram) -> Vec<u8> {
+    let link = LinkInputs { emit: Emit::Lib, target_cpu: common::TargetCpu::Baseline, ..jit::in_process() };
+    let (bodies, data) = with_native_start(pipeline, bodies, program);
+    let (uses_ffi, _) = compiler::native_mir::ffi_use(&bodies, &program.strings);
+    match compiled_image(pipeline, &bodies, &link, if uses_ffi { PACKAGE_FLAG_USES_FFI } else { 0 }, &data) {
+        Ok(image) => image,
+        Err(e) => {
+            eprintln!("note: a host application cannot load this archive: {e}");
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+pub fn host_code(_: &mut Pipeline, _: &[compiler::native_mir::NativeBody], _: &ArchivedProgram) -> Vec<u8> {
+    Vec::new()
 }
 
 #[cfg(target_family = "wasm")]

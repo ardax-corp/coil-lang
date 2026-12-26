@@ -38,7 +38,7 @@ pub const FALLBACK_ENV: &str = "COIL_JIT_FALLBACK";
 const USE_RUST: &str = "run it without `--runtime coil` to use the Rust runtime";
 
 /// The link of a program run in this process: the host, no library.
-fn in_process() -> LinkInputs {
+pub(super) fn in_process() -> LinkInputs {
     LinkInputs {
         aot: false,
         no_aot: false,
@@ -252,7 +252,8 @@ fn run(pipeline: &mut Pipeline, filename: &str, bodies: &[NativeBody], inputs: A
     }
     let (uses_ffi, _) = compiler::native_mir::ffi_use(bodies, strings);
     let package = linked_package(&[], None, if uses_ffi { PACKAGE_FLAG_USES_FFI } else { 0 }, ARCHIVE_VERSION);
-    let mut jit = match coil_native::jit_coil(bodies, &pcs, &linked, all_linked, &opened, &package, &entry, key.is_some(), &mut opener(pipeline, filename)) {
+    let made = coil_native::jit_coil(bodies, &pcs, &linked, all_linked, &opened, &package, &entry, key.is_some(), &mut opener(pipeline, filename));
+    let mut jit = match made {
         Ok(jit) => jit,
         Err(e) => refuse(pipeline, &format!("native code for the program failed ({e})")),
     };

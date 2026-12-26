@@ -127,8 +127,11 @@ fn repeat_report(report: &[u8]) {
 }
 
 fn compile_to_archive(pipeline: &mut Pipeline, filename: &str, output: &str, cache: Option<BuildCache>) {
+    // An archive another command stored has no code for a host.
+    let whole = |archive: &[u8]| load_archive_bytes(archive).is_ok_and(|a| a.exports.is_empty() || !a.host_code.is_empty());
     if let Some(cache) = &cache
         && let Some(hit) = cache.load()
+        && whole(&hit.archive)
     {
         repeat_report(&hit.report);
         write_archive(pipeline, output, &hit.archive);
@@ -144,7 +147,11 @@ fn compile_to_archive(pipeline: &mut Pipeline, filename: &str, output: &str, cac
     };
     // `coil compile`: keep the MIR the program runs from.
     let bodies = compiler::native_mir::take_native_capture();
-    let bytes = archive_bytes(pipeline, constants, &bodies);
+    let mut program = program_archive(pipeline, constants, &bodies);
+    if !program.exports.is_empty() {
+        program.host_code = package_app::host_code(pipeline, &bodies, &program);
+    }
+    let bytes = to_bytes(pipeline, &program);
     write_archive(pipeline, output, &bytes);
     if let Some(cache) = &cache {
         cache.store(pipeline, filename, &bytes);
@@ -164,15 +171,22 @@ fn write_archive(pipeline: &mut Pipeline, output: &str, bytes: &[u8]) {
 /// The `.ccoil` bytes of the program `pipeline` just compiled, with a native
 /// MIR section when it has `bodies`.
 fn archive_bytes(pipeline: &mut Pipeline, constants: Vec<u64>, bodies: &[compiler::native_mir::NativeBody]) -> Vec<u8> {
-    let program = pipeline.archive(constants, |full| {
+    let program = program_archive(pipeline, constants, bodies);
+    to_bytes(pipeline, &program)
+}
+
+fn program_archive(pipeline: &mut Pipeline, constants: Vec<u64>, bodies: &[compiler::native_mir::NativeBody]) -> common::ArchivedProgram {
+    pipeline.archive(constants, |full| {
         if bodies.is_empty() {
             Vec::new()
         } else {
             compiler::native_mir::archive::encode(bodies, &body_ids(full), &full.inline_scopes)
         }
-    });
+    })
+}
 
-    match rkyv::to_bytes::<Error>(&program) {
+fn to_bytes(pipeline: &mut Pipeline, program: &common::ArchivedProgram) -> Vec<u8> {
+    match rkyv::to_bytes::<Error>(program) {
         Ok(b) => b.to_vec(),
         Err(e) => fail_and_exit(
             pipeline,
