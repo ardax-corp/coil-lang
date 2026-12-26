@@ -15,3 +15,13 @@ long long each(long long (*cb)(long long, void *), void *ud, long long n) {
 }
 long long with_text(long long (*cb)(const char *, double), double f) { return cb("eleven", f); }
 float halve(float (*cb)(float), float x) { return cb(x) / 2; }
+
+/* Pointer fields take the target's width: 4 bytes on wasm32. */
+typedef struct { int tag; const char *name; int *count; double weight; } Item;
+static int seven = 7;
+int *counter(void) { return &seven; }
+long long item_sum(const Item *it) {
+    long long n = 0;
+    while (it->name[n]) n++;
+    return it->tag + n + *it->count + (long long)it->weight;
+}
