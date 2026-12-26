@@ -2,7 +2,7 @@
 //! program runs in process on the runtime written in Coil, compiled with it
 //! as `coil package` links them. Output, status and panic reports are the
 //! packaged executable's.
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -210,7 +210,6 @@ fn what_it_cannot_run_is_refused() {
 /// runtime after a note that says why, and its warnings show once. (The
 /// Rust runtime then refuses to load the library, which is not pinned: its
 /// panic shows the run got there.)
-#[cfg(unix)]
 #[test]
 fn a_refused_program_falls_back_with_a_note() {
     let text = "use io::{stdout, write};\nuse string::to_bytes;\n\nextern \"m_nowhere\" {\n    fn nowhere(int x) -> int;\n}\n\n\
@@ -227,7 +226,6 @@ fn a_refused_program_falls_back_with_a_note() {
 
 /// The Coil runtime is the default; `--runtime rust` warns that the Rust
 /// runtime is deprecated.
-#[cfg(unix)]
 #[test]
 fn the_coil_runtime_is_the_default() {
     let (dir, file) = source("default", "use io::sync::println;\n\nfn main() {\n    let _ = println(\"hi\");\n}\n");
