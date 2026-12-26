@@ -6498,7 +6498,10 @@ fn init(int ctx, int argc, int argv) -> int {
         side = wrapping_sub(side, wrapping_mul(lo >> 16, 8));
     }
     // Without one the program runs on the stack `main` has.
-    store64(wrapping_add(rt, RT_MAIN_STACK), stack_make(DEEP_STACK_BYTES));
+    // (A wasm module's code runs on the host's.)
+    comptime if target::os() != "wasi" {
+        store64(wrapping_add(rt, RT_MAIN_STACK), stack_make(DEEP_STACK_BYTES));
+    }
     store64(wrapping_add(rt, RT_LO), lo);
     store64(wrapping_add(rt, RT_HI), wrapping_add(lo, span));
     store64(wrapping_add(rt, RT_NEXT), next);
