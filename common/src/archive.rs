@@ -345,17 +345,20 @@ fn align_up(n: u32, align: u32) -> u32 {
     }
 }
 
-fn c_scalar_size_align(tag: u32) -> Option<(u32, u32)> {
+/// The size in bytes of a C pointer on the target this code runs on: the
+/// pointer width layouts take unless a caller names a target's.
+pub const HOST_PTR_BYTES: u32 = std::mem::size_of::<*const ()>() as u32;
+
+fn c_scalar_size_align(tag: u32, ptr: u32) -> Option<(u32, u32)> {
     use crate::ffi::tag as t;
-    let ptr = std::mem::size_of::<*const ()>() as u32;
     match tag {
         x if x == t::BOOL || x == t::INT8 || x == t::UINT8 => Some((1, 1)),
         x if x == t::INT16 || x == t::UINT16 => Some((2, 2)),
         x if x == t::INT32 || x == t::UINT32 || x == t::FLOAT32 => Some((4, 4)),
-        x if x == t::INT
-            || x == t::UINT64
-            || x == t::FLOAT
-            || x == t::PTR
+        // 64-bit numbers keep 8-byte alignment on wasm32 too.
+        x if x == t::INT || x == t::UINT64 || x == t::FLOAT => Some((8, 8)),
+        // A C pointer takes the target's width: 4 bytes on wasm32.
+        x if x == t::PTR
             || x == t::STRING
             || x == t::CALLBACK
             || crate::ffi::is_lend_field(x) =>
@@ -366,7 +369,7 @@ fn c_scalar_size_align(tag: u32) -> Option<(u32, u32)> {
     }
 }
 
-fn field_size_align(enc: u32, prior: &[CStructLayout]) -> Result<(u32, u32), String> {
+fn field_size_align(enc: u32, prior: &[CStructLayout], ptr: u32) -> Result<(u32, u32), String> {
     let (tag, aux) = crate::ffi::decode_tag_operand(enc);
     if tag == crate::ffi::tag::STRUCT {
         let nested = prior
@@ -376,25 +379,37 @@ fn field_size_align(enc: u32, prior: &[CStructLayout]) -> Result<(u32, u32), Str
     }
     if tag == crate::ffi::tag::ARRAY {
         let (elem, len) = crate::ffi::decode_array_aux(aux);
-        let (size, align) = c_scalar_size_align(elem)
+        let (size, align) = c_scalar_size_align(elem, ptr)
             .filter(|_| crate::ffi::is_c_array_elem(elem))
             .ok_or_else(|| format!("FFI tag {elem} cannot be a C array element"))?;
         return Ok((size * len, align));
     }
-    c_scalar_size_align(tag).ok_or_else(|| format!("FFI tag {tag} cannot be a C struct field"))
+    c_scalar_size_align(tag, ptr).ok_or_else(|| format!("FFI tag {tag} cannot be a C struct field"))
 }
 
-/// Compute C align/pad for `fields` against already-computed `prior` layouts.
+/// Compute C align/pad for `fields` against already-computed `prior` layouts,
+/// for the target this code runs on.
 pub fn compute_c_struct_layout(
     name: String,
     fields: Vec<(String, u32)>,
     prior: &[CStructLayout],
 ) -> Result<CStructLayout, String> {
+    compute_c_struct_layout_for(name, fields, prior, HOST_PTR_BYTES)
+}
+
+/// [`compute_c_struct_layout`] for a target whose C pointers are
+/// `ptr_bytes` wide (4 on wasm32, 8 on the 64-bit targets).
+pub fn compute_c_struct_layout_for(
+    name: String,
+    fields: Vec<(String, u32)>,
+    prior: &[CStructLayout],
+    ptr_bytes: u32,
+) -> Result<CStructLayout, String> {
     let mut offsets = Vec::with_capacity(fields.len());
     let mut off = 0u32;
     let mut max_align = 1u32;
     for (_, enc) in &fields {
-        let (sz, al) = field_size_align(*enc, prior)?;
+        let (sz, al) = field_size_align(*enc, prior, ptr_bytes)?;
         max_align = max_align.max(al);
         off = align_up(off, al);
         offsets.push(off);
@@ -426,7 +441,7 @@ pub fn flat_c_struct_fields(layouts: &[CStructLayout], id: u32) -> Option<Vec<(u
             } else if tag == crate::ffi::tag::ARRAY {
                 // A C array passes as its elements, one field each.
                 let (elem, len) = crate::ffi::decode_array_aux(aux);
-                let (size, _) = c_scalar_size_align(elem)?;
+                let (size, _) = c_scalar_size_align(elem, HOST_PTR_BYTES)?;
                 out.extend((0..len).map(|i| (base + off + i * size, elem)));
             } else {
                 out.push((base + off, tag));
@@ -440,13 +455,23 @@ pub fn flat_c_struct_fields(layouts: &[CStructLayout], id: u32) -> Option<Vec<(u
     Some(out)
 }
 
-/// Compute layouts for a sequence of `extern struct` defs (declaration order).
+/// Compute layouts for a sequence of `extern struct` defs (declaration
+/// order), for the target this code runs on.
 pub fn compute_c_struct_layouts(
     defs: impl IntoIterator<Item = (String, Vec<(String, u32)>)>,
 ) -> Result<Vec<CStructLayout>, String> {
+    compute_c_struct_layouts_for(defs, HOST_PTR_BYTES)
+}
+
+/// [`compute_c_struct_layouts`] for a target whose C pointers are
+/// `ptr_bytes` wide.
+pub fn compute_c_struct_layouts_for(
+    defs: impl IntoIterator<Item = (String, Vec<(String, u32)>)>,
+    ptr_bytes: u32,
+) -> Result<Vec<CStructLayout>, String> {
     let mut out = Vec::new();
     for (name, fields) in defs {
-        let layout = compute_c_struct_layout(name, fields, &out)?;
+        let layout = compute_c_struct_layout_for(name, fields, &out, ptr_bytes)?;
         out.push(layout);
     }
     Ok(out)
@@ -588,6 +613,19 @@ mod tests {
             flat,
             vec![(0, tag::UINT8), (1, tag::UINT8), (2, tag::UINT8), (4, tag::INT32), (8, tag::FLOAT), (16, tag::FLOAT)]
         );
+    }
+
+    #[test]
+    fn pointer_fields_take_the_target_width() {
+        use crate::ffi::tag;
+        // `struct { int32_t tag; const char *name; int32_t *count; double weight; }`
+        let fields = || vec![("tag".into(), tag::INT32), ("name".into(), tag::STRING), ("count".into(), tag::PTR), ("weight".into(), tag::FLOAT)];
+        let wasm32 = compute_c_struct_layouts_for([("Item".to_string(), fields())], 4).unwrap();
+        assert_eq!(wasm32[0].offsets, vec![0, 4, 8, 16]);
+        assert_eq!((wasm32[0].size, wasm32[0].align), (24, 8));
+        let wide = compute_c_struct_layouts_for([("Item".to_string(), fields())], 8).unwrap();
+        assert_eq!(wide[0].offsets, vec![0, 8, 16, 24]);
+        assert_eq!((wide[0].size, wide[0].align), (32, 8));
     }
 
     #[test]

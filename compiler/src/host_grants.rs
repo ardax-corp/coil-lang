@@ -217,6 +217,15 @@ impl HostGrants {
         facts
     }
 
+    /// The size in bytes of a C pointer on the target: what `extern
+    /// struct` layouts give a `ptr`, `ptr<T>` or `string` field.
+    pub fn target_ptr_bytes(&self) -> u32 {
+        match &self.target {
+            Some(triple) => (crate::target_gate::TargetFacts::for_triple(triple, Default::default()).pointer_width / 8) as u32,
+            None => common::HOST_PTR_BYTES,
+        }
+    }
+
     /// All capabilities denied; empty dload allow and search paths.
     pub fn deny_all() -> Self {
         Self::default()
