@@ -281,13 +281,13 @@ bb2:
     return v9
 }";
     let mut f = parse_func(caller).unwrap();
-    let returns = HashMap::from([(crate::bodies::Label(7), (0, i64::MAX))]);
+    let returns = HashMap::from_iter([(crate::bodies::Label(7), (0, i64::MAX))]);
     assert!(cond_fold_with(&mut f, &returns) > 0);
     f.verify().unwrap();
     assert!(!f.blocks.iter().any(|b| matches!(b.term, Some(Terminator::Return { lo: Some(ValueId(9)), .. }))), "{f}");
     // Another callee's result says nothing.
     let mut f = parse_func(caller).unwrap();
-    let returns = HashMap::from([(crate::bodies::Label(8), (0, i64::MAX))]);
+    let returns = HashMap::from_iter([(crate::bodies::Label(8), (0, i64::MAX))]);
     assert_eq!(cond_fold_with(&mut f, &returns), 0);
 }
 

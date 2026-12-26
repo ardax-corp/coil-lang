@@ -1,10 +1,11 @@
 use std::{
     borrow::Borrow,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::VecDeque,
     io::Write,
     path::{Path, PathBuf},
 };
 
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use common::ProgramDebug;
 use parser::{ast::Expression, SimpleSpan};
 use reporting::{
@@ -368,7 +369,7 @@ impl Pipeline {
         let mut results = Vec::new();
         // Discovery drops files that fail to parse from the worklist; still
         // report their parse error against the file itself.
-        let mut broken = HashSet::new();
+        let mut broken = HashSet::default();
         for file in &self.processed {
             if let Some(err) = self.ast_cache.get(file).and_then(|c| c.parse_error()) {
                 results.push((file.clone(), vec![err.clone()]));
@@ -675,17 +676,17 @@ impl Pipeline {
             project_root: cwd,
             roots: default_module_roots(),
             packages: crate::packages::cli_packages(),
-            package_errors: HashMap::new(),
+            package_errors: HashMap::default(),
             processed: Vec::new(),
             worklist: VecDeque::new(),
-            module_deps: HashMap::new(),
-            module_dep_spans: HashMap::new(),
+            module_deps: HashMap::default(),
+            module_dep_spans: HashMap::default(),
             entry_file: None,
             source_interner: common::Interner::default(),
             source_cache: Vec::new(),
-            overlays: HashMap::new(),
+            overlays: HashMap::default(),
             ast_cache: crate::ast_cache::AstCache::default(),
-            program_files: HashMap::new(),
+            program_files: HashMap::default(),
             include_tests: false,
             contract_runs: 0,
             contract_sources: Vec::new(),
@@ -721,7 +722,7 @@ impl Pipeline {
             expansion_program: false,
             generated_ranges: Vec::new(),
             parse_memo: None,
-            derived_items: HashMap::new(),
+            derived_items: HashMap::default(),
         };
         pipeline.register_standard_host_natives();
         pipeline
@@ -789,7 +790,7 @@ impl Pipeline {
         let mut errors: Vec<(PathBuf, Message)> = Vec::new();
         // This registry belongs to one compilation, including every module
         // reached from the entry. Never share names across test files.
-        let mut registry = HashMap::new();
+        let mut registry = HashMap::default();
         let mut attr = None;
         self.registered_strategy = None;
         self.allocator_hooks.clear();
@@ -1201,7 +1202,7 @@ impl Pipeline {
             out
         };
         // 1: on the search path, 2: done (no cycle through it).
-        let mut state: HashMap<&PathBuf, u8> = HashMap::new();
+        let mut state: HashMap<&PathBuf, u8> = HashMap::default();
         for &root in &files {
             if state.contains_key(root) {
                 continue;
@@ -1304,10 +1305,10 @@ impl Pipeline {
         if items.len() <= 1 {
             return items;
         }
-        let path_set: std::collections::HashSet<PathBuf> =
+        let path_set: rustc_hash::FxHashSet<PathBuf> =
             items.iter().map(|i| i.file.clone()).collect();
-        let mut remaining: HashMap<PathBuf, usize> = HashMap::new();
-        let mut dependents: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        let mut remaining: HashMap<PathBuf, usize> = HashMap::default();
+        let mut dependents: HashMap<PathBuf, Vec<PathBuf>> = HashMap::default();
         for item in &items {
             let deps: Vec<PathBuf> = self
                 .module_deps
@@ -1465,10 +1466,10 @@ impl Pipeline {
     /// chosen for a function whose address is taken in another file of this
     /// compile.
     fn seed_fn_value_escapes(&mut self) {
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         // A finalizer in any file runs at every file's allocation safepoints.
         let mut finalizers_resize = false;
-        let mut written = HashSet::new();
+        let mut written = HashSet::default();
         let mut signal_handlers = false;
         for (path, cached) in self.ast_cache.iter() {
             if let Some(ast) = cached.ast() {
@@ -1924,7 +1925,7 @@ impl Pipeline {
         let kinds = self.static_word_kinds();
         // Each module's grants once.
         let mut io: Vec<crate::macros::ComptimeIo> = Vec::new();
-        let mut io_of: HashMap<&str, u32> = HashMap::new();
+        let mut io_of: HashMap<&str, u32> = HashMap::default();
         let mut evals: Vec<crate::macros::ConstEval> = consts
             .iter()
             .map(|c| crate::macros::ConstEval {
@@ -1956,7 +1957,7 @@ impl Pipeline {
         let limits = self.host_grants.comptime;
         // One evaluation per distinct call.
         let mut folds: Vec<crate::macros::FoldCall> = Vec::new();
-        let mut index: HashMap<crate::macros::FoldCall, usize> = HashMap::new();
+        let mut index: HashMap<crate::macros::FoldCall, usize> = HashMap::default();
         let site_calls: Vec<usize> = sites
             .iter()
             .map(|(_, call)| {
@@ -2148,7 +2149,7 @@ impl Pipeline {
             return;
         }
         let files = self.compiler_lazy().source_files_list();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for ((site, _), call) in sites.iter().zip(site_calls) {
             let Some(&(_, micros)) = over.iter().find(|(i, _)| i == call) else { continue };
             let loc = site.loc;
@@ -2618,7 +2619,7 @@ impl Pipeline {
         // list in `generated_ranges` order: a byte's page lists every
         // range that holds it.
         const PAGE: u32 = 12;
-        let mut by_page: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut by_page: HashMap<usize, Vec<usize>> = HashMap::default();
         for (i, g) in self.generated_ranges.iter().enumerate() {
             if g.range.is_empty() {
                 continue;

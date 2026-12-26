@@ -6,7 +6,7 @@
 //! the analyses agree on beyond them: the effects of a host or
 //! virtual-module callee by name, and the length facts the loop proofs read.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::OnceLock;
 
 use common::EffectFlags;
@@ -72,7 +72,7 @@ const UNKNOWN_CALLEE: EffectFlags = EffectFlags::from_bits(
 fn host_effect_table() -> &'static HashMap<&'static str, EffectFlags> {
     static TABLE: OnceLock<HashMap<&'static str, EffectFlags>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut table: HashMap<&'static str, EffectFlags> = HashMap::new();
+        let mut table: HashMap<&'static str, EffectFlags> = HashMap::default();
         for row in common::HOST_NATIVES {
             table.insert(row.name, row.effects);
         }

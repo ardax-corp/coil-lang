@@ -6,7 +6,8 @@
 //! [`Checker`] owns the substitution, accumulates diagnostics with error
 //! recovery, and caches inferred types keyed by pre-walk [`NodeId`]s.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::ops::Range;
 
 use parser::ast::{Expression, Output, Visibility};
@@ -224,7 +225,7 @@ pub struct Checker {
     unknown_type_names: Vec<(String, std::ops::Range<usize>)>,
     /// Every type parameter name brought into scope while checking the
     /// module: a pre-pass parses `Tree<T>` before `T` is in scope.
-    type_param_names_seen: std::collections::HashSet<String>,
+    type_param_names_seen: rustc_hash::FxHashSet<String>,
 
     /// Type that the enclosing function expects to return, if any.
     /// `None` outside of a function body. Set when entering a function
@@ -275,7 +276,7 @@ pub struct Checker {
     /// of kind `Type`, collected with [`Self::module_class_names`]: an enum
     /// payload, parsed before traits are registered, names one as its
     /// bare-class existential (#2744).
-    module_trait_names: std::collections::HashSet<String>,
+    module_trait_names: rustc_hash::FxHashSet<String>,
     /// Local names bound by disk-module `use` (e.g. `io::sync::write_all`).
     /// Like virtual imports and module-visible named `fn`s, these are
     /// file-level globals — not lambda/defer captures — and must be rebound
@@ -358,29 +359,29 @@ pub struct Checker {
     current_match_lhs: Option<Ty>,
 
     /// Class declarations: name → list of (visibility, field name, type).
-    classes: std::collections::HashMap<String, Vec<(Visibility, String, Ty)>>,
+    classes: rustc_hash::FxHashMap<String, Vec<(Visibility, String, Ty)>>,
     /// Compile-time type ids for class instances (`InitTyped`). Never 0.
-    class_type_ids: std::collections::HashMap<String, u32>,
+    class_type_ids: rustc_hash::FxHashMap<String, u32>,
     next_class_type_id: u32,
     /// Slotted record shapes (fields sorted by name, with their word
     /// kinds): their `InitTyped` type id, from the class ids' counter.
-    record_type_ids: std::collections::HashMap<(Vec<String>, Vec<u8>), u32>,
+    record_type_ids: rustc_hash::FxHashMap<(Vec<String>, Vec<u8>), u32>,
     /// Classes that declared inherent `fn drop(self)`.
-    classes_with_drop: std::collections::HashSet<String>,
+    classes_with_drop: rustc_hash::FxHashSet<String>,
     /// Subset of [`Self::classes_with_drop`] whose owner is an enum.
-    enums_with_drop: std::collections::HashSet<String>,
+    enums_with_drop: rustc_hash::FxHashSet<String>,
 
     /// Method declarations: owner class → method name →
     /// (visibility, scheme). Methods are stored here so they can be
     /// resolved by member-access expressions in a future phase; for
     /// now we only register them.
     methods:
-        std::collections::HashMap<String, std::collections::HashMap<String, (Visibility, Scheme)>>,
+        rustc_hash::FxHashMap<String, rustc_hash::FxHashMap<String, (Visibility, Scheme)>>,
 
     /// Inherent `static fn` methods: owner → set of method names.
     /// Used to type `Class::method(...)` Construct sites and to reject
     /// `obj.static_method()` instance calls.
-    static_methods: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    static_methods: rustc_hash::FxHashMap<String, rustc_hash::FxHashSet<String>>,
 
     /// Pre-walk IDs consumed in lockstep by [`infer`](Self::infer).
     ids: IdTable,
@@ -399,7 +400,7 @@ pub struct Checker {
     too_deep: Option<usize>,
 
     /// Span-indexed inferred types for codegen ([`lookup_at`](Self::lookup_at)).
-    cache: std::collections::HashMap<NodeId, Ty>,
+    cache: rustc_hash::FxHashMap<NodeId, Ty>,
 
     /// Source-span fallback for codegen when pre-walk IDs are misaligned.
     codegen_types_by_span: HashMap<(usize, usize), Ty>,
@@ -420,36 +421,36 @@ pub struct Checker {
     rank_n_deferred: Vec<(Constraint, Range<usize>)>,
 
     /// Variable types for codegen when infer cache is misaligned in function bodies.
-    codegen_var_types: std::collections::HashMap<String, Ty>,
+    codegen_var_types: rustc_hash::FxHashMap<String, Ty>,
 
     /// Let/const binding spans whose bound type had open type-parameter
     /// arguments (or was `forall`) at the binding site. Keyed by the
     /// `Variable`/`Constant` span — not the binder name — so an inner
     /// `{ let f = capture_show(0); }` cannot poison an outer `f`.
     /// Codegen seeds `polyfn_vars` from this when emitting the matching let.
-    polyfn_binding_spans: std::collections::HashSet<(usize, usize)>,
+    polyfn_binding_spans: rustc_hash::FxHashSet<(usize, usize)>,
 
     /// Per-scope save of prior [`codegen_var_types`] entries for names
     /// overwritten in that scope. On pop, shadowed names are restored so
     /// Access after a block sees the outer type again. Newly introduced
     /// names stay in the flat map (codegen runs after check_program).
-    codegen_var_types_scopes: Vec<std::collections::HashMap<String, Option<Ty>>>,
+    codegen_var_types_scopes: Vec<rustc_hash::FxHashMap<String, Option<Ty>>>,
 
     /// Names bound as parameters (or `self`) in the current function.
     /// Block overlays restore these on pop even when no outer *block*
     /// introduced them — without treating flat-map leftovers from other
     /// functions as restore-worthy (PolyFn `let f = id`).
-    fn_codegen_baselines: Vec<std::collections::HashSet<String>>,
+    fn_codegen_baselines: Vec<rustc_hash::FxHashSet<String>>,
 
     /// Declaration-order parameter names for each function, keyed by the
     /// same name used at call resolution (simple name for free functions,
     /// `Owner::method` for inherent methods). Used to reorder named
     /// call-site arguments (Phase P2).
-    fn_param_names: std::collections::HashMap<String, Vec<String>>,
+    fn_param_names: rustc_hash::FxHashMap<String, Vec<String>>,
     /// Forward-declared module `fn` schemes for calls from earlier `impl`
     /// bodies (COI-109). Kept out of `env` so stubbing cannot perturb
     /// unrelated programs' codegen.
-    forward_free_fn_schemes: std::collections::HashMap<String, Scheme>,
+    forward_free_fn_schemes: rustc_hash::FxHashMap<String, Scheme>,
     // The first quantified variable uniquely identifies a provisional scheme.
     forward_generators: HashMap<TyVarId, ForwardGenerator>,
     /// Calls that pass a monomorphic forward stub more arguments than its
@@ -464,18 +465,18 @@ pub struct Checker {
     /// Schemes of a later module's methods and instance methods this
     /// checker took with that module's types ([`Checker::adopt_later_types`],
     /// #3207): the last place [`Checker::lookup_fn_scheme`] looks.
-    adopted_fn_schemes: std::collections::HashMap<String, Scheme>,
+    adopted_fn_schemes: rustc_hash::FxHashMap<String, Scheme>,
     /// Env index of the frame `check_program` pushed for this module. The
     /// frames between the natives (0) and it are earlier modules' leftovers.
     module_frame: usize,
 
     /// Whether the last parameter of `fn_name` is a rest pack (`T... name`).
     /// When true, call sites pack trailing args into a single `Vec<T>` (P4).
-    fn_has_rest: std::collections::HashMap<String, bool>,
+    fn_has_rest: rustc_hash::FxHashMap<String, bool>,
 
     /// When the last parameter is bare `... name`, trailing args pack into a
     /// heterogeneous tuple instead of `[T]`.
-    fn_tuple_rest: std::collections::HashMap<String, bool>,
+    fn_tuple_rest: rustc_hash::FxHashMap<String, bool>,
 
     /// Variadic `... xs` templates and their per-pack instances (#1281).
     variadic: checker::variadic::VariadicState,
@@ -488,14 +489,14 @@ pub struct Checker {
 
 
     /// Tuple bases expanded by [`flatten_spread_call_args`] (by span).
-    spread_expanded_bases: std::collections::HashSet<(usize, usize)>,
+    spread_expanded_bases: rustc_hash::FxHashSet<(usize, usize)>,
 
     /// Whether the call being flattened takes a `T... xs` rest, which a
     /// trailing `...vec` fills whole.
     vec_rest_spread: bool,
 
     /// `Vec`s spread whole into a rest parameter (by span).
-    vec_rest_spreads: std::collections::HashSet<(usize, usize)>,
+    vec_rest_spreads: rustc_hash::FxHashSet<(usize, usize)>,
 
     /// All overload candidates for each function name.
     ///
@@ -503,7 +504,7 @@ pub struct Checker {
     /// exactly one candidate this is functionally equivalent to the legacy
     /// `fn_param_names` / `fn_has_rest` path; when there are multiple
     /// candidates, call-site resolution uses [`Checker::select_overload_for_args`].
-    overload_sets: std::collections::HashMap<String, Vec<OverloadCandidate>>,
+    overload_sets: rustc_hash::FxHashMap<String, Vec<OverloadCandidate>>,
 
     /// Call-site overload selections: `(fixed_arity, is_rest,
     /// candidate_id)`. Populated during inference; consumed by codegen for
@@ -512,7 +513,7 @@ pub struct Checker {
 
     /// Declaration span → `(candidate_id, fixed_arity, is_rest)` for
     /// overloaded functions so codegen can mangle each body uniquely.
-    pub overload_decl_by_span: std::collections::HashMap<(usize, usize), (u32, usize, bool)>,
+    pub overload_decl_by_span: rustc_hash::FxHashMap<(usize, usize), (u32, usize, bool)>,
 
     /// Concrete trait dictionaries selected at each generic call site.
     call_site_dicts: SideTable<Vec<InstanceDef>>,
@@ -603,7 +604,7 @@ pub struct Checker {
     static_slot_types: HashMap<String, Ty>,
     /// Compiler-allocated statics (FFI library / fn-id handles): their
     /// declared type does not describe the word, so their kind stays unknown.
-    synthetic_statics: std::collections::HashSet<String>,
+    synthetic_statics: rustc_hash::FxHashSet<String>,
     next_static_slot: u32,
     /// The tail slot of each `static let` of a closed two-word type, which
     /// holds its second word ([`Checker::finalize_static_tails`]).
@@ -897,32 +898,32 @@ pub struct Checker {
     /// When inside a lambda body: names that exist in the outer env but were
     /// not listed in `use (…)`. Looking them up yields a capture diagnostic
     /// instead of a generic "Cannot find value".
-    lambda_uncaptured_outer: Option<std::collections::HashSet<String>>,
+    lambda_uncaptured_outer: Option<rustc_hash::FxHashSet<String>>,
 
     /// When inside a lambda body: module `static let`s rebound as bare
     /// names (#1177). A read of one is the static, not a capture.
-    lambda_rebound_statics: std::collections::HashSet<String>,
+    lambda_rebound_statics: rustc_hash::FxHashSet<String>,
 
     /// Call sites that under-applied a fixed-arity (or rest) function and
     /// produced a residual `Fun` / partial. Value is the bitmask of filled
     /// fixed-parameter slots (bit i ⇒ param i bound). Used by codegen for
     /// `MakeFn` partials (positional and named holes).
-    pub partial_fills_by_span: std::collections::HashMap<(usize, usize), u32>,
+    pub partial_fills_by_span: rustc_hash::FxHashMap<(usize, usize), u32>,
 
     /// Calls and constructors with named arguments, by span: where each
     /// argument goes. The one place named arguments are matched to
     /// parameters or fields; later stages read this instead.
-    named_arg_slots_by_span: std::collections::HashMap<(usize, usize), NamedArgSlots>,
+    named_arg_slots_by_span: rustc_hash::FxHashMap<(usize, usize), NamedArgSlots>,
 
     /// The `Vec<T>` a call packs its rest arguments into (`T... xs`), by
     /// the call's span (#2537): an empty pack has no item to type it, and
     /// its element is the callee's `T` as the call bound it.
-    rest_pack_tys_by_span: std::collections::HashMap<(usize, usize), Ty>,
+    rest_pack_tys_by_span: rustc_hash::FxHashMap<(usize, usize), Ty>,
 
     /// Per-slot types for [`partial_fills_by_span`] entries (slot index, ty).
     /// Needed when named holes are non-prefix (`add(b: 2)`) so typing does
     /// not feed args into `apply_function` in the wrong order.
-    partial_filled_tys_by_span: std::collections::HashMap<(usize, usize), Vec<(usize, Ty)>>,
+    partial_filled_tys_by_span: rustc_hash::FxHashMap<(usize, usize), Vec<(usize, Ty)>>,
 
     /// Projections encountered while building a scheme. Each is quantified
     /// alongside the method/function binders and later pinned from the selected

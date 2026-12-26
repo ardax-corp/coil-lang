@@ -1,6 +1,6 @@
 //! Compile-time scalar constant evaluation for codegen optimizations.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use common::int_arith;
 
@@ -266,7 +266,7 @@ pub fn lift_startup_consts(ast: &mut Output<'_>) {
     let Expression::Program(children) = ast.1.as_mut() else {
         return;
     };
-    let mut env = HashMap::new();
+    let mut env = HashMap::default();
     for child in children.iter_mut() {
         lift_startup_const(child, &mut env);
     }
@@ -405,7 +405,7 @@ mod tests {
             e = (SimpleSpan::from(0..1), Box::new(Expression::Add(e, rhs)));
         }
         let start = std::time::Instant::now();
-        assert_eq!(eval_expr(&e, &HashMap::new()), None);
+        assert_eq!(eval_expr(&e, &HashMap::default()), None);
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn fold_float_unary_neg() {
-        let env = HashMap::new();
+        let env = HashMap::default();
         let neg = (
             SimpleSpan::from(0..4),
             Box::new(Expression::Negate(float_expr(0.55))),
@@ -425,7 +425,7 @@ mod tests {
 
     #[test]
     fn fold_add_and_cmp() {
-        let env = HashMap::new();
+        let env = HashMap::default();
         let add = (
             SimpleSpan::from(0..3),
             Box::new(Expression::Add(int_expr(5), int_expr(5))),
@@ -441,7 +441,7 @@ mod tests {
     /// `Expression::Le` is `<` (not `<=`). Equality must stay false.
     #[test]
     fn le_is_strict_less_than_not_leq() {
-        let env = HashMap::new();
+        let env = HashMap::default();
         let eq_boundary = (
             SimpleSpan::from(0..3),
             Box::new(Expression::Le(int_expr(5), int_expr(5))),
@@ -464,7 +464,7 @@ mod tests {
 
     #[test]
     fn fold_strict_lt_boundary() {
-        let env = HashMap::new();
+        let env = HashMap::default();
         let cmp = (
             SimpleSpan::from(0..3),
             Box::new(Expression::Le(int_expr(5), int_expr(5))),
@@ -474,7 +474,7 @@ mod tests {
 
     #[test]
     fn const_ident_in_env() {
-        let mut env = HashMap::new();
+        let mut env = HashMap::default();
         env.insert("x".into(), ConstValue::Int(5));
         let id: Output = (
             SimpleSpan::from(0..1),
@@ -489,7 +489,7 @@ mod tests {
 
     #[test]
     fn div_and_mod_by_zero_do_not_fold() {
-        let env = HashMap::new();
+        let env = HashMap::default();
         let div0 = (
             SimpleSpan::from(0..3),
             Box::new(Expression::Div(int_expr(10), int_expr(0))),
@@ -523,7 +523,7 @@ mod tests {
 
     #[test]
     fn eval_bitand_const() {
-        let env = HashMap::new();
+        let env = HashMap::default();
         let and = (
             SimpleSpan::from(0..3),
             Box::new(Expression::BitAnd(int_expr(0xFF), int_expr(3))),
@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn string_add_folds_concatenation() {
-        let env = HashMap::new();
+        let env = HashMap::default();
         let lhs = (SimpleSpan::from(0..1), Box::new(Expression::String("he")));
         let rhs = (SimpleSpan::from(0..1), Box::new(Expression::String("llo")));
         let add = (SimpleSpan::from(0..1), Box::new(Expression::Add(lhs, rhs)));
@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn string_literal_decodes_every_escape() {
-        let env = HashMap::new();
+        let env = HashMap::default();
         let lit = |raw: &'static str| (SimpleSpan::from(0..1), Box::new(Expression::String(raw)));
         assert_eq!(eval_expr(&lit(r#"a\"b\\c"#), &env), Some(ConstValue::Str("a\"b\\c".into())));
         assert_eq!(eval_expr(&lit(r"\\n"), &env), Some(ConstValue::Str("\\n".into())));
@@ -551,7 +551,7 @@ mod tests {
 
     #[test]
     fn len_folds_string_array_tuple_literals() {
-        let env = HashMap::new();
+        let env = HashMap::default();
         let call = |arg: Output<'static>| -> Output<'static> {
             (
                 SimpleSpan::from(0..8),
@@ -605,7 +605,7 @@ mod tests {
                 }),
             )
         };
-        let env = HashMap::new();
+        let env = HashMap::default();
         let dict = (
             SimpleSpan::from(0..9),
             Box::new(Expression::Dict(vec![
@@ -642,7 +642,7 @@ mod tests {
         );
         assert_eq!(eval_expr(&call(grouped), &env), Some(ConstValue::Int(2)));
 
-        let mut env = HashMap::new();
+        let mut env = HashMap::default();
         env.insert("s".into(), ConstValue::Str("xyz".into()));
         assert_eq!(
             eval_expr(&call(id_expr("s")), &env),

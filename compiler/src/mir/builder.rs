@@ -3,7 +3,7 @@
 //! Locals are frame slots. Sealing a block completes incomplete φs. This is
 //! construction only.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use common::DebugLoc;
 
@@ -84,25 +84,25 @@ impl MirBuilder {
         Self {
             func: MirFunc::new(name),
             current: Some(BlockId(0)),
-            current_def: vec![HashMap::new()],
+            current_def: vec![HashMap::default()],
             sealed: vec![false],
             preds: vec![Vec::new()],
             incomplete_phis: vec![Vec::new()],
-            var_phis: HashSet::new(),
-            subst: HashMap::new(),
+            var_phis: HashSet::default(),
+            subst: HashMap::default(),
             finished: false,
             allow_effects: false,
             region: false,
             region_call: false,
             allow_host_edges: false,
             pending_loc: DebugLoc::unknown(),
-            homed: HashMap::new(),
+            homed: HashMap::default(),
             bound: Vec::new(),
             phi_locals: Vec::new(),
             unbound: Vec::new(),
             def_count: 0,
-            def_gen: HashMap::new(),
-            origins: HashMap::new(),
+            def_gen: HashMap::default(),
+            origins: HashMap::default(),
         }
     }
 
@@ -281,7 +281,7 @@ impl MirBuilder {
     pub fn create_block(&mut self) -> BlockId {
         let id = BlockId(self.func.blocks.len() as u32);
         self.func.blocks.push(MirBlock::new(id));
-        self.current_def.push(HashMap::new());
+        self.current_def.push(HashMap::default());
         self.sealed.push(false);
         self.preds.push(Vec::new());
         self.incomplete_phis.push(Vec::new());
@@ -1556,8 +1556,8 @@ impl MirBuilder {
         Ok(self.func)
     }
 
-    fn snapshot_debug_slots(&self) -> std::collections::HashMap<LocalId, ValueId> {
-        let mut out = std::collections::HashMap::new();
+    fn snapshot_debug_slots(&self) -> rustc_hash::FxHashMap<LocalId, ValueId> {
+        let mut out = rustc_hash::FxHashMap::default();
         let ret_blocks: Vec<BlockId> = self
             .func
             .blocks

@@ -622,7 +622,7 @@ fn fold_rest(
 fn deep_copy(b: &mut HirBody, id: HirId) -> HirId {
     // Walks recurse through here once per level of the tree.
     common::deep_stack(|| {
-        let mut map = std::collections::HashMap::new();
+        let mut map = rustc_hash::FxHashMap::default();
         for k in b.children(id).collect::<Vec<_>>() {
             map.insert(k, deep_copy(b, k));
         }
@@ -1692,8 +1692,8 @@ fn map_pat(pat: &HirPat, lf: &dyn Fn(LocalId) -> LocalId) -> HirPat {
 /// `let`s outside every loop, that nothing assigns. A pure call whose
 /// arguments are these (or literals) computes the same value on every trip
 /// of a loop, so LICM hoists it.
-pub fn invariant_locals(body: &HirBody) -> std::collections::HashSet<LocalId> {
-    let mut varying = std::collections::HashSet::new();
+pub fn invariant_locals(body: &HirBody) -> rustc_hash::FxHashSet<LocalId> {
+    let mut varying = rustc_hash::FxHashSet::default();
     let mut lets = Vec::new();
     let mut todo: Vec<(HirId, bool)> = body.root.into_iter().map(|r| (r, false)).collect();
     while let Some((id, in_loop)) = todo.pop() {
@@ -1725,7 +1725,7 @@ pub fn invariant_locals(body: &HirBody) -> std::collections::HashSet<LocalId> {
 
 /// `id` computes one value for the whole body: literals and
 /// [`invariant_locals`] under operators.
-pub fn invariant_expr(body: &HirBody, id: HirId, invariant: &std::collections::HashSet<LocalId>) -> bool {
+pub fn invariant_expr(body: &HirBody, id: HirId, invariant: &rustc_hash::FxHashSet<LocalId>) -> bool {
     match &body.expr(id).kind {
         HirKind::Lit(_) => true,
         HirKind::Local(l) => invariant.contains(l),

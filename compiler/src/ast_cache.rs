@@ -4,7 +4,7 @@
 //! the expanded AST for the rest of the session so `parse → expand → check`
 //! is one function for both compile and `typecheck_project`.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use std::pin::Pin;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -315,9 +315,9 @@ impl CachedAst {
 #[derive(Default)]
 pub struct RenamedPaths {
     /// (written string's address and length, replacement) -> its text.
-    texts: std::collections::HashMap<(usize, usize, Box<str>), Pin<Box<str>>>,
+    texts: rustc_hash::FxHashMap<(usize, usize, Box<str>), Pin<Box<str>>>,
     /// A replacement's address -> the string as written.
-    written: std::collections::HashMap<usize, &'static str>,
+    written: rustc_hash::FxHashMap<usize, &'static str>,
     /// Texts with no spelling to go back to ([`Self::own`]); held so the
     /// AST may borrow them.
     #[allow(dead_code)]
@@ -364,7 +364,7 @@ impl RenamedPaths {
 /// Session cache keyed by normalized path.
 #[derive(Default)]
 pub struct AstCache {
-    files: std::collections::HashMap<PathBuf, CachedAst>,
+    files: rustc_hash::FxHashMap<PathBuf, CachedAst>,
 }
 
 impl AstCache {

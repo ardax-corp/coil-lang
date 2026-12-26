@@ -32,7 +32,7 @@
 //! only from changing what its parameters reach, and a caller passing
 //! there only objects it owns ([`BodyFacts::owned`]) does not pay it.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use common::EffectFlags;
 
@@ -200,7 +200,7 @@ static DISPATCH_SETS: std::sync::LazyLock<std::sync::Mutex<DispatchSets>> = std:
     let empty: std::sync::Arc<[DispatchCall]> = std::sync::Arc::from(Vec::new());
     std::sync::Mutex::new(DispatchSets {
         sets: vec![empty.clone()],
-        ids: HashMap::from([(empty, 0)]),
+        ids: HashMap::from_iter([(empty, 0)]),
     })
 });
 
@@ -273,7 +273,7 @@ static BOUND_WRITE_SETS: std::sync::LazyLock<std::sync::Mutex<BoundWriteSets>> =
     let empty: std::sync::Arc<[BoundWrite]> = std::sync::Arc::from(Vec::new());
     std::sync::Mutex::new(BoundWriteSets {
         sets: vec![empty.clone()],
-        ids: HashMap::from([(empty, 0)]),
+        ids: HashMap::from_iter([(empty, 0)]),
     })
 });
 
@@ -757,7 +757,7 @@ impl ProgramEffects {
         }
         // The overloads of a name share it and its def: a later module's
         // call may run any of them.
-        let mut named: HashMap<&str, Summary> = HashMap::new();
+        let mut named: HashMap<&str, Summary> = HashMap::default();
         for (body, &s) in module.bodies.iter().zip(summaries) {
             if !matches!(body.kind, BodyKind::Function | BodyKind::Method) {
                 continue;
@@ -795,7 +795,7 @@ pub fn steady_names(module: &HirModule, module_path: &str, summaries: &[Summary]
 /// `module`'s functions and methods is impure: the names and verdicts the
 /// E0805 hints go by ([`HirModule::par_escape_hints`]).
 pub fn impure_short_names(module: &HirModule, summaries: &[Summary]) -> HashMap<String, bool> {
-    let mut out: HashMap<String, bool> = HashMap::new();
+    let mut out: HashMap<String, bool> = HashMap::default();
     for (body, s) in module.bodies.iter().zip(summaries) {
         if matches!(body.kind, BodyKind::Function | BodyKind::Method) {
             *out.entry(short_name(&body.name).to_string()).or_default() |= !s.is_pure();
@@ -846,7 +846,7 @@ fn name_shape(kind: BodyKind, local: &str) -> Option<(NameShape, &str)> {
 
 fn names_where(module: &HirModule, module_path: &str, summaries: &[Summary], ok: impl Fn(Summary) -> bool) -> HashSet<String> {
     // Every body of a name has to qualify: the overloads of `f` share it.
-    let mut by_name: HashMap<&str, bool> = HashMap::new();
+    let mut by_name: HashMap<&str, bool> = HashMap::default();
     for (body, s) in module.bodies.iter().zip(summaries) {
         let Some(local) = local_name(module_path, &body.name) else { continue };
         if name_shape(body.kind, local).is_none() {
@@ -1079,7 +1079,7 @@ pub(crate) fn auto_par_explanations(module: &HirModule, module_path: &str, fx: &
 /// `owner` inside `span`.
 fn impure_callees(fx: &ModuleEffects<'_>, owner: &HirBody, span: super::Span, pure: &HashSet<String>) -> Vec<String> {
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     for e in &owner.exprs {
         let HirKind::Call { callee: Callee::Named { name, .. }, .. } = &e.kind else { continue };
         if e.span.0 < span.0 || span.1 < e.span.1 || pure.contains(name) || !seen.insert(name.clone()) {
@@ -1143,9 +1143,9 @@ pub struct ModuleEffects<'a> {
 
 impl<'a> ModuleEffects<'a> {
     pub fn solve(module: &'a HirModule, checker: &'a Checker, module_path: &'a str, program: &'a ProgramEffects) -> Self {
-        let mut by_def = HashMap::new();
-        let mut by_name: HashMap<&str, Option<usize>> = HashMap::new();
-        let mut overloads: HashMap<&str, Vec<(Option<u32>, usize)>> = HashMap::new();
+        let mut by_def = HashMap::default();
+        let mut by_name: HashMap<&str, Option<usize>> = HashMap::default();
+        let mut overloads: HashMap<&str, Vec<(Option<u32>, usize)>> = HashMap::default();
         for (i, body) in module.bodies.iter().enumerate() {
             if !matches!(body.kind, BodyKind::Function | BodyKind::Method) {
                 continue;
@@ -1173,7 +1173,7 @@ impl<'a> ModuleEffects<'a> {
             }
         }
         let facts: Vec<BodyFacts> = module.bodies.iter().map(|b| BodyFacts::new(module, b)).collect();
-        let mut instances: HashMap<(String, String), Vec<InstanceBody>> = HashMap::new();
+        let mut instances: HashMap<(String, String), Vec<InstanceBody>> = HashMap::default();
         for (name, &s) in &program.by_name {
             if let Some(key) = instance_key(name) {
                 instances.entry(key).or_default().push(InstanceBody::Program(s));
@@ -1215,7 +1215,7 @@ impl<'a> ModuleEffects<'a> {
 
     /// Why each function and method mutates each parameter it mutates.
     pub fn mutations(&self) -> Mutations {
-        let mut out = Mutations::new();
+        let mut out = Mutations::default();
         for (i, body) in self.cx.module.bodies.iter().enumerate() {
             let m = self.summaries[i].mutates;
             if m == 0 || !matches!(body.kind, BodyKind::Function | BodyKind::Method) {
@@ -1241,7 +1241,7 @@ impl<'a> ModuleEffects<'a> {
     pub fn readonly_messages(&self) -> Vec<reporting::Message> {
         use reporting::{ErrorCode, Message};
         let mut out = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for i in 0..self.cx.module.bodies.len() {
             let w = self.cx.walk_mutations(i, &self.summaries);
             for hit in w.ro_hits.unwrap_or_default() {
@@ -1359,7 +1359,7 @@ impl<'a> ModuleEffects<'a> {
         }
         let body = &self.cx.module.bodies[index];
         let mut parts: Vec<String> = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for cause in self.explain(index) {
             if !cause.visible.is_pure() && seen.insert(cause.what.clone()) {
                 parts.push(format!("{} ({})", cause.what, uses_names(cause.visible).join(", ")));
@@ -1554,7 +1554,7 @@ impl<'a> ModuleEffects<'a> {
             local_name(self.cx.module_path, n).unwrap_or(n).to_string()
         };
         let mut names = vec![name(index)];
-        let mut seen = HashSet::from([index]);
+        let mut seen = HashSet::from_iter([index]);
         let mut i = index;
         loop {
             let found = self
@@ -1659,10 +1659,10 @@ struct BodyFacts {
 
 impl BodyFacts {
     fn new(module: &HirModule, body: &HirBody) -> Self {
-        let mut fresh = HashSet::new();
-        let mut fresh_calls = HashMap::new();
-        let mut fn_values = HashMap::new();
-        let mut assigned = HashSet::new();
+        let mut fresh = HashSet::default();
+        let mut fresh_calls = HashMap::default();
+        let mut fn_values = HashMap::default();
+        let mut assigned = HashSet::default();
         for e in &body.exprs {
             match &e.kind {
                 // A desugaring's temp too: a `for` binds a new iterator so (#3110).
@@ -1706,7 +1706,7 @@ impl BodyFacts {
         // variant, tuple, array or record the return makes (`return
         // Result::Ok(x)`, `raise x`): the caller gets that value only once
         // the body is done with it (#3611).
-        let mut allowed = HashSet::new();
+        let mut allowed = HashSet::default();
         let mut escaped = assigned.clone();
         for e in &body.exprs {
             match &e.kind {
@@ -1731,7 +1731,7 @@ impl BodyFacts {
             }
         }
         // `let w = v1.v`: what `w` holds is `v1`'s own while `v1` is deep.
-        let mut views = HashMap::new();
+        let mut views = HashMap::default();
         for e in &body.exprs {
             if let HirKind::Let { local, init: Some(init) } = &e.kind
                 && matches!(body.local(*local).kind, LocalKind::Let | LocalKind::Temp)
@@ -1814,7 +1814,7 @@ fn deep_locals(body: &HirBody, owned: &HashSet<LocalId>, views: &HashMap<LocalId
         return deep;
     }
     let readonly_ret = matches!(body.ret, Some(Ty::Readonly(_))) || !may_hold_mutable(body.ret.as_ref());
-    let mut parent: HashMap<HirId, HirId> = HashMap::new();
+    let mut parent: HashMap<HirId, HirId> = HashMap::default();
     for i in 0..body.exprs.len() {
         let id = HirId(i as u32);
         for k in body.children(id) {
@@ -1934,7 +1934,7 @@ fn owned_locals(
         return;
     }
     let readonly_ret = matches!(body.ret, Some(Ty::Readonly(_))) || !may_hold_mutable(body.ret.as_ref());
-    let mut parent: HashMap<HirId, HirId> = HashMap::new();
+    let mut parent: HashMap<HirId, HirId> = HashMap::default();
     for i in 0..body.exprs.len() {
         let id = HirId(i as u32);
         for k in body.children(id) {
@@ -2136,7 +2136,7 @@ fn local_roots(body: &HirBody, derived: &HashMap<LocalId, u64>, l: LocalId) -> u
 /// [`BodyFacts::derived`]: what each local may reach of the parameters,
 /// through `let`, assignment, pattern bindings and `for` variables.
 fn derived_locals(body: &HirBody) -> HashMap<LocalId, u64> {
-    let mut derived: HashMap<LocalId, u64> = HashMap::new();
+    let mut derived: HashMap<LocalId, u64> = HashMap::default();
     if body.params.is_empty() && body.captures.is_empty() {
         return derived;
     }
@@ -2310,7 +2310,7 @@ fn bound_write_at(
         (false, false) => {}
     }
     let traits = &checker.generics().typeclasses;
-    let mut seen: HashSet<&str> = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::default();
     let mut stack: Vec<&str> = dicts.iter().map(|inst| inst.class.as_str()).collect();
     while let Some(t) = stack.pop() {
         if !seen.insert(short_name(t)) {
@@ -3024,7 +3024,7 @@ impl Cx<'_> {
     /// Why body `index` mutates its parameter `j`, following calls in this
     /// module: "writes field `x`", "calls `inner`, which writes field `x`".
     fn mutation_reason(&self, index: usize, j: u32, summaries: &[Summary]) -> String {
-        let mut seen = HashSet::from([(index, j)]);
+        let mut seen = HashSet::from_iter([(index, j)]);
         let mut parts: Vec<String> = Vec::new();
         let (mut i, mut j) = (index, j);
         loop {
@@ -3847,7 +3847,7 @@ impl Cx<'_> {
         // `m` must have its instance here: the callee's `.m()` may be any
         // of theirs.
         let traits = &self.checker.generics().typeclasses;
-        let mut seen: HashSet<&str> = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::default();
         let mut stack: Vec<&str> = of_owner.iter().map(|inst| inst.class.as_str()).collect();
         while let Some(t) = stack.pop() {
             if !seen.insert(short_name(t)) {
@@ -3950,7 +3950,7 @@ impl Cx<'_> {
             return true;
         }
         let e = body.expr(id);
-        if holds_no_object(self.checker, e.ty.as_ref(), &mut HashSet::new()) {
+        if holds_no_object(self.checker, e.ty.as_ref(), &mut HashSet::default()) {
             return true;
         }
         match &e.kind {

@@ -14,7 +14,7 @@
 //! may resize, a finalizer can run at any allocation, and only a pure call
 //! is length-stable then.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use parser::ast::{EnumConstructPayload, Expression, LetPattern, Output, PatternOutput};
 
@@ -87,7 +87,7 @@ fn static_names(ast: &Output<'_>, out: &mut HashSet<String>) {
 /// may have changed it, and auto-par workers have no statics), writing one
 /// is `HEAP_MUT` (coil-lang#793).
 fn settle_statics(facts: &mut HashMap<String, FnFacts>, ast: &Output<'_>) {
-    let mut statics = HashSet::new();
+    let mut statics = HashSet::default();
     static_names(ast, &mut statics);
     if statics.is_empty() {
         return;
@@ -172,7 +172,7 @@ pub(super) fn collect_binders(ast: &Output<'_>, cases: &BareCases, out: &mut Has
 
 /// Call `f` once per binding site in `ast` (see [`collect_binders`]).
 fn each_binder(ast: &Output<'_>, cases: &BareCases, f: &mut dyn FnMut(&str)) {
-    let mut here: HashSet<String> = HashSet::new();
+    let mut here: HashSet<String> = HashSet::default();
     let out = &mut here;
     match ast.1.as_ref() {
         Expression::Variable(n, _) | Expression::Argument { name: n, .. } => {
@@ -267,7 +267,7 @@ fn fn_facts(args: &Output<'_>, body: &Output<'_>, cases: &BareCases) -> FnFacts 
 
 /// Collect per-function callee sets (and local impurity) for call-graph analyses.
 fn collect_fn_facts(ast: &Output<'_>, cases: &BareCases) -> HashMap<String, FnFacts> {
-    let mut facts: HashMap<String, FnFacts> = HashMap::new();
+    let mut facts: HashMap<String, FnFacts> = HashMap::default();
     collect_fns(ast, &mut facts, false, cases);
     settle_method_calls(&mut facts, &|_, _| None);
     settle_statics(&mut facts, ast);
@@ -329,7 +329,7 @@ fn effect_closure_with(
     resolve: &dyn Fn(&str) -> Option<EffectFlags>,
 ) -> HashMap<String, EffectFlags> {
     let user_fns: HashSet<&String> = facts.keys().collect();
-    let mut out: HashMap<String, EffectFlags> = HashMap::new();
+    let mut out: HashMap<String, EffectFlags> = HashMap::default();
     for (name, f) in facts {
         let mut flags = f.local;
         for c in &f.callees {
@@ -811,16 +811,16 @@ fn writes_shared_heap(lhs: &Output<'_>, private: &HashSet<String>) -> bool {
 /// Only writes directly through `x` count: `x[i][j] = v` writes into an
 /// element, which may be shared.
 fn private_locals(args: &Output<'_>, body: &Output<'_>, cases: &BareCases) -> HashSet<String> {
-    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut counts: HashMap<String, usize> = HashMap::default();
     each_binder(args, cases, &mut |n| *counts.entry(n.to_string()).or_default() += 1);
     each_binder(body, cases, &mut |n| *counts.entry(n.to_string()).or_default() += 1);
-    let mut fresh = HashSet::new();
+    let mut fresh = HashSet::default();
     fresh_lets(body, &mut fresh);
     fresh.retain(|n: &String| counts.get(n) == Some(&1));
     if fresh.is_empty() {
         return fresh;
     }
-    let mut escaped = HashSet::new();
+    let mut escaped = HashSet::default();
     private_uses(body, &fresh, &mut escaped);
     fresh.retain(|n| !escaped.contains(n));
     fresh
@@ -922,7 +922,7 @@ fn checked_fn_effects(checker: &super::infer::Checker, ast: &Output<'_>) -> Hash
         })?;
         checker.program_fn_effects.get(&id).copied()
     };
-    let mut facts = HashMap::new();
+    let mut facts = HashMap::default();
     collect_fns(ast, &mut facts, true, checker.bare_cases());
     let target = |span: (usize, usize), m: &str| {
         let owner = checker.class_owner_at_span(span)?;

@@ -464,8 +464,8 @@ impl Checker {
                         // order. Each declared field must be
                         // present exactly once; the codegen binds
                         // in slot order (= declaration order).
-                        let mut pattern_site: std::collections::HashMap<&str, &PatternOutput> =
-                            std::collections::HashMap::with_capacity(fields.len());
+                        let mut pattern_site: rustc_hash::FxHashMap<&str, &PatternOutput> =
+                            rustc_hash::FxHashMap::with_capacity_and_hasher(fields.len(), Default::default());
                         for pf in fields {
                             if pattern_site.insert(pf.name, &pf.pattern).is_some() {
                                 self.bind_unchecked_payload(payload);

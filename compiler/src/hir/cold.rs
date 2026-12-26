@@ -3,7 +3,7 @@
 //! Nothing here guesses at a workload: code is cold only where it is rare
 //! in every program.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::{Builtin, Callee, HirBody, HirId, HirKind, HirModule};
 
@@ -48,7 +48,7 @@ pub fn diverging_bodies(module: &HirModule, known: &dyn Fn(&str) -> bool) -> Has
         .filter(|(_, b)| matches!(b.kind, BodyKind::Function | BodyKind::Method))
         .map(|(i, b)| (b.name.as_str(), i))
         .collect();
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     loop {
         let before = out.len();
         for (&_, &i) in &by_name {

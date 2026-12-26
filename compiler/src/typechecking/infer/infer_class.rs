@@ -144,7 +144,7 @@ impl Checker {
         // Build method schemes with trait parameters in scope.
         // Applied associated types are recorded as explicit projection
         // variables and quantified with the method scheme.
-        let mut param_frame = HashMap::new();
+        let mut param_frame = HashMap::default();
         let mut param_vars = Vec::new();
         let mut class_kinds = Vec::new();
         for (i, type_param) in type_params.iter().enumerate() {
@@ -182,7 +182,7 @@ impl Checker {
                     ));
                 }
                 // Method-level type params (e.g. `fn first<A>(F<A>) -> A`).
-                let mut method_frame = HashMap::new();
+                let mut method_frame = HashMap::default();
                 let mut method_vars = Vec::new();
                 let mut method_kinds = Vec::new();
                 for mp in method_params {
@@ -587,9 +587,9 @@ impl Checker {
                 self.messages.push(msg);
             }
         // Build method_fqns, assoc_tys, and register instance.
-        let mut method_fqns = HashMap::new();
+        let mut method_fqns = HashMap::default();
         let mut method_names = Vec::new();
-        let mut assoc_tys: HashMap<String, AssocTypeValue> = HashMap::new();
+        let mut assoc_tys: HashMap<String, AssocTypeValue> = HashMap::default();
         let mut assoc_names: Vec<String> = Vec::new();
         let mut invalid_assoc_defs = false;
 
@@ -599,7 +599,7 @@ impl Checker {
         // onto the stub as they are collected (before methods
         // run), so projections stay valid during body infer.
         let args_pretty_for_fqn = Checker::instance_head_fqn_part(&arg_tys, &head_params);
-        let mut stub_fqns = HashMap::new();
+        let mut stub_fqns = HashMap::default();
         for m in methods {
             let mname = match m.1.as_ref() {
                 Expression::Function { name, .. } => Some(*name),
@@ -625,7 +625,7 @@ impl Checker {
                 range: range.clone(),
                 args: arg_tys.clone(),
                 method_fqns: stub_fqns,
-                assoc_tys: HashMap::new(),
+                assoc_tys: HashMap::default(),
                 context: context.clone(),
             }))
         } else {
@@ -676,7 +676,7 @@ impl Checker {
                     // Consume the AssocTypeDef wrapper NodeId, then the RHS.
                     let wrapper_id = self.next_walk_id(m);
                     self.cache.insert(wrapper_id, unit_ty());
-                    let mut assoc_frame = HashMap::new();
+                    let mut assoc_frame = HashMap::default();
                     let mut assoc_param_vars = Vec::new();
                     let mut assoc_param_kinds = Vec::new();
                     for tp in assoc_params {
@@ -921,7 +921,7 @@ impl Checker {
             // Superclass instances must already exist for the same args.
             // `impl Ordered<int>` requires `Equal<int>`, transitively.
             let mut missing_supers = Vec::new();
-            let mut seen_super = HashSet::new();
+            let mut seen_super = HashSet::default();
             let mut stack: Vec<String> = class_def.superclasses.clone();
             while let Some(super_name) = stack.pop() {
                 if !seen_super.insert(super_name.clone()) {

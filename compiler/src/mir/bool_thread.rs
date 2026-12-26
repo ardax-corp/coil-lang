@@ -20,7 +20,7 @@
 //! would give a predecessor two edges into one block, or when `J` heads a
 //! loop (threading into the body would give the loop a second entry).
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::func::MirFunc;
 use super::inst::{BlockId, MirConst, MirInst, Terminator, ValueId};
@@ -177,7 +177,7 @@ fn uses(func: &MirFunc, v: ValueId) -> usize {
 }
 
 fn reachable(func: &MirFunc) -> HashSet<BlockId> {
-    let mut seen = HashSet::from([func.entry]);
+    let mut seen = HashSet::from_iter([func.entry]);
     let mut work = vec![func.entry];
     while let Some(b) = work.pop() {
         for s in func.block(b).term.as_ref().map(Terminator::succs).unwrap_or_default() {

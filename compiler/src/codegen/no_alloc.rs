@@ -189,7 +189,7 @@ impl Compiler {
             let consts = constants(f);
             let shown = super::capabilities::shown_fn(&b.name);
             // One report per kind of event and place.
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             for inst in f.blocks.iter().flat_map(|bl| &bl.insts) {
                 let text = match inst {
                     MirInst::Call { target, .. } => match index.get(target).map(|&j| (j, why[j].as_ref())) {

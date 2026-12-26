@@ -1,6 +1,7 @@
 //! MIR function / block containers and SSA verification.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use common::DebugLoc;
 
@@ -183,7 +184,7 @@ pub fn resolve(subst: &HashMap<ValueId, ValueId>, start: ValueId) -> ValueId {
 
 #[cold]
 fn resolve_cycle(subst: &HashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     while let Some(&n) = subst.get(&v) {
         if n == v || !seen.insert(v) {
             break;
@@ -233,7 +234,7 @@ impl MirFunc {
     /// [`Self::counted_homes`] of the body whose cleanup pad is `pad`.
     pub fn counted_homes_of(pad: Option<&MirFunc>) -> Option<u64> {
         let Some(pad) = pad else { return Some(0) };
-        let mut loaded: HashMap<ValueId, u16> = HashMap::new();
+        let mut loaded: HashMap<ValueId, u16> = HashMap::default();
         let mut mask = 0u64;
         for inst in pad.blocks.iter().flat_map(|b| &b.insts) {
             match inst {
@@ -364,10 +365,10 @@ impl MirFunc {
             entry: BlockId(0),
             blocks: vec![MirBlock::new(BlockId(0))],
             types: Vec::new(),
-            value_locs: HashMap::new(),
-            op_locs: HashMap::new(),
-            term_locs: HashMap::new(),
-            debug_slots: HashMap::new(),
+            value_locs: HashMap::default(),
+            op_locs: HashMap::default(),
+            term_locs: HashMap::default(),
+            debug_slots: HashMap::default(),
             debug_keep: false,
             keep_lines: false,
             heap_slots: BTreeSet::new(),
@@ -377,20 +378,20 @@ impl MirFunc {
             homes: Vec::new(),
             home_base: None,
             cleanup: None,
-            tail_targets: HashSet::new(),
-            pure_calls: HashSet::new(),
-            invariant_loads: HashSet::new(),
-            byte_loads: HashSet::new(),
-            prefetch_loads: HashSet::new(),
-            region_allocs: HashSet::new(),
-            region_calls: HashSet::new(),
-            steady_calls: HashSet::new(),
+            tail_targets: HashSet::default(),
+            pure_calls: HashSet::default(),
+            invariant_loads: HashSet::default(),
+            byte_loads: HashSet::default(),
+            prefetch_loads: HashSet::default(),
+            region_allocs: HashSet::default(),
+            region_calls: HashSet::default(),
+            steady_calls: HashSet::default(),
             lengths_steady: true,
-            bound_words: HashSet::new(),
+            bound_words: HashSet::default(),
             local_binds: Vec::new(),
-            scalar_words: HashSet::new(),
+            scalar_words: HashSet::default(),
             wait_owners: None,
-            string_words: HashSet::new(),
+            string_words: HashSet::default(),
             pair_twin: None,
         }
     }

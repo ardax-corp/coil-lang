@@ -257,7 +257,7 @@ pub(super) fn match_if_store_on(func: &MirFunc, lp: &super::licm::LoopInfo) -> O
         return None;
     }
 
-    let mut sel = Selects::new();
+    let mut sel = Selects::default();
     for inst in &func.block(latch).insts {
         if let MirInst::Phi { dest, args, .. } = inst {
             let from = |e: BlockId| args.iter().find(|(b, _)| *b == e).map(|(_, v)| *v);
@@ -380,7 +380,7 @@ pub(super) fn match_if_store_on(func: &MirFunc, lp: &super::licm::LoopInfo) -> O
 /// `+` / `-` of a ranged value and an invariant whose range the guard
 /// checks (`(c as int) + delta` with `delta` a parameter), added to
 /// `bounds`.
-fn arm_ok(func: &MirFunc, inst: &MirInst, loop_blocks: &std::collections::HashSet<BlockId>, bounds: &mut Bounds) -> bool {
+fn arm_ok(func: &MirFunc, inst: &MirInst, loop_blocks: &rustc_hash::FxHashSet<BlockId>, bounds: &mut Bounds) -> bool {
     if cannot_trap(func, inst) {
         return true;
     }
@@ -790,7 +790,7 @@ fn traps_in_store_order(func: &MirFunc, body: BlockId, term: ValueId, acc_next: 
         })
         .collect();
     segments.push(vec![term, acc_next]);
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = rustc_hash::FxHashSet::default();
     for (seg, roots) in segments.iter().enumerate() {
         let mut stack = roots.clone();
         while let Some(v) = stack.pop() {
@@ -856,20 +856,20 @@ fn classify(
     func: &MirFunc,
     v: ValueId,
     iv: ValueId,
-    loop_blocks: &std::collections::HashSet<BlockId>,
+    loop_blocks: &rustc_hash::FxHashSet<BlockId>,
 ) -> Option<VOp> {
-    classify_with(func, v, iv, loop_blocks, &Selects::new())
+    classify_with(func, v, iv, loop_blocks, &Selects::default())
 }
 
 /// The φs of an if-converted body, each `cond ? from_then : from_else`.
-type Selects = std::collections::HashMap<ValueId, (ValueId, ValueId, ValueId)>;
+type Selects = rustc_hash::FxHashMap<ValueId, (ValueId, ValueId, ValueId)>;
 
 /// [`classify`], reading the φs in `sel` as selects.
 fn classify_with(
     func: &MirFunc,
     v: ValueId,
     iv: ValueId,
-    loop_blocks: &std::collections::HashSet<BlockId>,
+    loop_blocks: &rustc_hash::FxHashSet<BlockId>,
     sel: &Selects,
 ) -> Option<VOp> {
     if v == iv {
@@ -1234,7 +1234,7 @@ fn string_byte_at_id() -> Option<u16> {
 /// puts every lane it reads in range, so in the lanes it runs no read
 /// answers `-1` and no panic branch is taken; [`reads_covered`] checks
 /// each read is one of those lanes.
-fn string_reads(func: &MirFunc, from: BlockId, loop_blocks: &std::collections::HashSet<BlockId>) -> (BlockId, Vec<(BlockId, ValueId)>) {
+fn string_reads(func: &MirFunc, from: BlockId, loop_blocks: &rustc_hash::FxHashSet<BlockId>) -> (BlockId, Vec<(BlockId, ValueId)>) {
     let mut at = from;
     let mut reads = Vec::new();
     let Some(byte_at) = string_byte_at_id() else {
@@ -1291,7 +1291,7 @@ fn reads_covered<'a>(
     func: &MirFunc,
     reads: &[(BlockId, ValueId)],
     iv: ValueId,
-    loop_blocks: &std::collections::HashSet<BlockId>,
+    loop_blocks: &rustc_hash::FxHashSet<BlockId>,
     ops: impl Iterator<Item = &'a VOp> + Clone,
 ) -> bool {
     fn has(op: &VOp, s: ValueId, at: Off) -> bool {
@@ -1355,7 +1355,7 @@ fn index_offset(
     func: &MirFunc,
     index: ValueId,
     iv: ValueId,
-    loop_blocks: &std::collections::HashSet<BlockId>,
+    loop_blocks: &rustc_hash::FxHashSet<BlockId>,
 ) -> Option<Off> {
     if index == iv {
         return Some(Off::K(0));
@@ -1395,7 +1395,7 @@ fn defined_in(func: &MirFunc, v: ValueId) -> Option<BlockId> {
 fn is_invariant(
     func: &MirFunc,
     v: ValueId,
-    loop_blocks: &std::collections::HashSet<BlockId>,
+    loop_blocks: &rustc_hash::FxHashSet<BlockId>,
 ) -> bool {
     if func.params.contains(&v) {
         return true;

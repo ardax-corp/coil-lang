@@ -13,7 +13,7 @@
 //! conditions among the body's own statements, up to the first statement
 //! that may change the name.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use std::ops::Range;
 
 use parser::ast::{Contract, ContractKind, Expression, LetPattern, Output};
@@ -59,8 +59,8 @@ pub struct Bound {
 /// entry per name the module declares once, with a `-> int` return and at
 /// least one `ensures result op k`.
 pub fn result_bounds(items: &[Output<'_>]) -> HashMap<String, Vec<Bound>> {
-    let mut seen: HashMap<&str, usize> = HashMap::new();
-    let mut found: HashMap<String, Vec<Bound>> = HashMap::new();
+    let mut seen: HashMap<&str, usize> = HashMap::default();
+    let mut found: HashMap<String, Vec<Bound>> = HashMap::default();
     for item in items {
         let Expression::Function { name, is_coro, returns, contracts, body: Some(_), .. } = peel_stmt(item).1.as_ref() else {
             continue;
@@ -95,7 +95,7 @@ pub fn covered_checks(
     body: &Output<'_>,
     results: &HashMap<String, Vec<Bound>>,
 ) -> Vec<Message> {
-    let mut facts: HashMap<String, Vec<Bound>> = HashMap::new();
+    let mut facts: HashMap<String, Vec<Bound>> = HashMap::default();
     for c in contracts.iter().filter(|c| c.kind == ContractKind::Requires) {
         for (who, op, k) in compares(&c.expr) {
             if int_params.contains(&who) {

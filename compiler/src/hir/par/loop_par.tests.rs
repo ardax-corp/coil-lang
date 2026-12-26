@@ -844,7 +844,7 @@ fn main() { return; }
     let _ = checker.check_program(&ast);
     let sidecar = checker.typed_sidecar();
     let module = build_module(&checker, &sidecar, "", &ast);
-    let pure = ["weigh", "weigh2"].map(String::from).into();
+    let pure = ["weigh", "weigh2"].map(String::from).into_iter().collect();
     let sites: Vec<LoopParSite> = module.loop_par_sites(&checker, "", &pure).into_values().collect();
     assert_eq!(sites.iter().map(|s| s.end).collect::<Vec<_>>(), [50]);
 }

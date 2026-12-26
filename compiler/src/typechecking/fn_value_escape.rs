@@ -13,7 +13,7 @@
 //! *before* any module is emitted. A per-file walk alone cannot see
 //! `file A` take `&f` while `file B` defines `f` with a two-slot RETURN.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use parser::ast::{EnumConstructPayload, Expression, Output};
 
@@ -36,7 +36,7 @@ pub fn analyze_fn_value_escape(checker: &mut Checker, ast: &Output<'_>) {
 /// those nodes are not the `name` of a [`Expression::Call`]. `use` aliases
 /// (`use m::{f as g}`) map a poisoned local back to the imported stem/FQN.
 pub fn collect_fn_value_escaped(ast: &Output<'_>, into: &mut HashSet<String>) {
-    let mut aliases: HashMap<String, Vec<String>> = HashMap::new();
+    let mut aliases: HashMap<String, Vec<String>> = HashMap::default();
     collect_use_aliases(ast, &mut aliases);
     walk(ast, false, into, &aliases);
 }
@@ -338,12 +338,12 @@ fn visit_children(ast: &Output<'_>, f: &mut dyn FnMut(&Output<'_>)) {
 mod tests {
     use super::*;
     use parser::Pratt;
-    use std::collections::HashSet;
+    use rustc_hash::FxHashSet as HashSet;
 
     fn escaped(src: &str) -> HashSet<String> {
         let owned = Box::leak(src.to_string().into_boxed_str());
         let ast = Pratt::default().parse(owned).expect("parse");
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         collect_fn_value_escaped(&ast, &mut names);
         names
     }
@@ -471,7 +471,7 @@ fn main() {
     let _ = f(10, 2);
 }
 "#;
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         let def_src = Box::leak(def.to_string().into_boxed_str());
         let take_src = Box::leak(take.to_string().into_boxed_str());
         collect_fn_value_escaped(&Pratt::default().parse(def_src).unwrap(), &mut names);

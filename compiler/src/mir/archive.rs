@@ -19,7 +19,8 @@
 //! entry label, then the function. Labels are the compile's own `Label`
 //! numbers; a call names its callee by label.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
+use rustc_hash::FxHashSet as HashSet;
 
 use common::DebugLoc;
 

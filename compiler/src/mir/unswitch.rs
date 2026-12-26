@@ -24,7 +24,7 @@
 //! less than twice its own size, and SCCP runs after each copy so the
 //! next one copies what is left.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::func::{MirBlock, MirFunc};
 use super::inst::{BlockId, MirConst, MirInst, Terminator, ValueId};
@@ -168,7 +168,7 @@ fn apply(func: &mut MirFunc, plan: &Plan) {
     }
     // A read after the loop of a value it defines reads, where the paths
     // from the two copies meet, a φ of the value and its copy.
-    let mut ssa = Repair { preds: func.preds(), in_loop: &in_loop, copies: &copies, vmap: &vmap, memo: HashMap::new(), walking: HashSet::new(), pending: HashMap::new() };
+    let mut ssa = Repair { preds: func.preds(), in_loop: &in_loop, copies: &copies, vmap: &vmap, memo: HashMap::default(), walking: HashSet::default(), pending: HashMap::default() };
     for bi in 0..func.blocks.len() {
         let id = func.blocks[bi].id;
         if !outside(id) {
@@ -305,13 +305,13 @@ fn new_value(func: &mut MirFunc, ty: MirTy) -> ValueId {
 /// records about a value (its locs, the sets it is in, the local it binds)
 /// holds for its clone too. Returns the old → new block and value maps.
 pub(super) fn clone_region(func: &mut MirFunc, blocks: &[BlockId]) -> (HashMap<BlockId, BlockId>, HashMap<ValueId, ValueId>) {
-    let mut bmap = HashMap::new();
+    let mut bmap = HashMap::default();
     for &b in blocks {
         let id = BlockId(func.blocks.len() as u32);
         func.blocks.push(MirBlock::new(id));
         bmap.insert(b, id);
     }
-    let mut vmap: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut vmap: HashMap<ValueId, ValueId> = HashMap::default();
     for &b in blocks {
         for inst in &func.block(b).insts.clone() {
             for d in inst.dests() {

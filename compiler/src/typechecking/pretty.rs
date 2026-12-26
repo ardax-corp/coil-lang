@@ -1,6 +1,6 @@
 //! Pretty-printing for [`Ty`] and [`Scheme`] (diagnostics and tests).
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use std::fmt;
 
 use super::subst::{Subst, apply_ty_prune};
@@ -12,7 +12,7 @@ use super::ty::{ArrayLength, EnumVariantPayloadTy, Scheme, Ty, TyVarId, ftv_ty};
 /// type variables to `a`, `b`, `c`, … so messages never show raw
 /// counters like `` `t43` ``.
 pub fn format_ty_for_diag(subst: &Subst, ty: &Ty) -> String {
-    format_ty_for_diag_named(subst, ty, &HashMap::new())
+    format_ty_for_diag_named(subst, ty, &HashMap::default())
 }
 
 /// Like [`format_ty_for_diag`], printing the variables in `names` (the type
@@ -505,7 +505,7 @@ mod tests {
 
     #[test]
     fn diag_types_in_one_message_share_one_naming() {
-        let names = HashMap::from([(TyVarId(7), "T".to_string())]);
+        let names = HashMap::from_iter([(TyVarId(7), "T".to_string())]);
         let tys = [&Ty::Var(TyVarId(3)), &Ty::Var(TyVarId(7)), &Ty::Var(TyVarId(5))];
         let shown = format_tys_for_diag_named(&Subst::empty(), &tys, &names);
         assert_eq!(shown, ["a", "T", "b"]);
@@ -703,7 +703,7 @@ mod tests {
 
     #[test]
     fn format_ty_fqn_primitives_and_option() {
-        let modules = HashMap::from([(
+        let modules = HashMap::from_iter([(
             common::BUILTIN_OPTION_ENUM.to_string(),
             "prelude".to_string(),
         )]);
@@ -732,7 +732,7 @@ mod tests {
     fn format_ty_fqn_aggregates_result_and_nominal_modules() {
         use crate::typechecking::ty::{array, array_fixed, record, result_ty, tuple};
 
-        let modules = HashMap::from([
+        let modules = HashMap::from_iter([
             (
                 common::BUILTIN_RESULT_ENUM.to_string(),
                 "prelude".to_string(),

@@ -9,7 +9,7 @@
 //! held on that trip, followed by `i = start + trips` so `i` ends where the
 //! loop left it.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use super::inline::map_ids;
 use super::{BinOp, HirBody, HirId, HirKind, Lit, LocalId};
@@ -260,7 +260,7 @@ fn copy(body: &mut HirBody, id: HirId, i: LocalId, v: i64) -> HirId {
     if matches!(body.expr(id).kind, HirKind::Local(l) if l == i) {
         return lit(body, id, v);
     }
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     for k in body.children(id).collect::<Vec<_>>() {
         map.insert(k, copy(body, k, i, v));
     }

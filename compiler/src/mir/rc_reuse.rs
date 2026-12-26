@@ -17,7 +17,7 @@
 //! fills it; one kept across an op that may unwind waits in a home, so
 //! the cleanup pad frees it ([`home_slots`]).
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::func::MirFunc;
 use super::inst::{BlockId, MirAllocKind, MirCastKind, MirInst, Terminator, ValueId};
@@ -146,7 +146,7 @@ fn pair_all(f: &mut MirFunc) -> usize {
     // objects may keep a slot. Only a boxed word names its own slot (a
     // niche word names its payload's). A tuple read the same way keeps
     // none: the runtime tells.
-    let mut enums: HashSet<ValueId> = HashSet::new();
+    let mut enums: HashSet<ValueId> = HashSet::default();
     for b in &f.blocks {
         for inst in &b.insts {
             if let MirInst::MatchPayload { scrutinee, .. } | MirInst::ProductLoad { object: scrutinee, .. } = inst {
@@ -161,7 +161,7 @@ fn pair_all(f: &mut MirFunc) -> usize {
     if enums.is_empty() {
         return 0;
     }
-    let mut read_from: HashSet<(ValueId, ValueId)> = HashSet::new();
+    let mut read_from: HashSet<(ValueId, ValueId)> = HashSet::default();
     for b in &f.blocks {
         for inst in &b.insts {
             match inst {
@@ -252,8 +252,8 @@ fn pair_block(f: &mut MirFunc, bi: usize, enums: &HashSet<ValueId>, read_from: &
     }
     let n = pairs.len();
     // Each decrement's slot value, and the allocation it goes to.
-    let mut slot_at: HashMap<usize, ValueId> = HashMap::new();
-    let mut alloc_slot: HashMap<usize, ValueId> = HashMap::new();
+    let mut slot_at: HashMap<usize, ValueId> = HashMap::default();
+    let mut alloc_slot: HashMap<usize, ValueId> = HashMap::default();
     for &(i, j) in &pairs {
         let slot = ValueId(f.types.len() as u32);
         f.types.push(MirTy::I64);
@@ -263,7 +263,7 @@ fn pair_block(f: &mut MirFunc, bi: usize, enums: &HashSet<ValueId>, read_from: &
     // A decrement after its allocation moves up to it.
     let moved_up: HashMap<usize, usize> = pairs.iter().filter(|&&(i, j)| i > j).map(|&(i, j)| (j, i)).collect();
     let old = std::mem::take(&mut f.blocks[bi].insts);
-    let mut decs: HashMap<usize, MirInst> = HashMap::new();
+    let mut decs: HashMap<usize, MirInst> = HashMap::default();
     for (&j, &i) in &moved_up {
         let MirInst::RcDec { src, .. } = old[i] else { unreachable!() };
         decs.insert(j, MirInst::RcReuse { dest: slot_at[&i], src, moved: 0 });
@@ -273,8 +273,8 @@ fn pair_block(f: &mut MirFunc, bi: usize, enums: &HashSet<ValueId>, read_from: &
     // owner to them when it keeps the slot (no increment, and no decrement
     // of them at the free).
     let payload_of = payloads(&old);
-    let mut dropped: HashSet<usize> = HashSet::new();
-    let mut moved_of: HashMap<usize, u32> = HashMap::new();
+    let mut dropped: HashSet<usize> = HashSet::default();
+    let mut moved_of: HashMap<usize, u32> = HashMap::default();
     for &(i, j) in &pairs {
         if i > j {
             continue;
@@ -322,7 +322,7 @@ fn take_owned(f: &mut MirFunc, bi: usize) {
     let insts = &f.blocks[bi].insts;
     // (allocation index, owned mask, decrements that go)
     let mut found: Vec<(usize, u32, Vec<usize>)> = Vec::new();
-    let mut gone: HashSet<usize> = HashSet::new();
+    let mut gone: HashSet<usize> = HashSet::default();
     for (j, inst) in insts.iter().enumerate() {
         let (dest, elems, kinds) = match inst {
             MirInst::Alloc { dest, kind: MirAllocKind::Enum { .. }, elems, kinds } | MirInst::AllocAt { dest, kind: MirAllocKind::Enum { .. }, elems, kinds, .. } => (*dest, elems, *kinds),
@@ -545,7 +545,7 @@ fn unit_entries(f: &MirFunc) -> HashSet<(BlockId, ValueId)> {
 /// which every way out uses once.
 fn pair_across(f: &mut MirFunc, enums: &HashSet<ValueId>, unit: &HashSet<(BlockId, ValueId)>) -> usize {
     let index: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    let mut preds: HashMap<BlockId, usize> = HashMap::new();
+    let mut preds: HashMap<BlockId, usize> = HashMap::default();
     for b in &f.blocks {
         for s in b.term.as_ref().map(|t| t.succs()).unwrap_or_default() {
             *preds.entry(s).or_default() += 1;
@@ -577,7 +577,7 @@ fn pair_across(f: &mut MirFunc, enums: &HashSet<ValueId>, unit: &HashSet<(BlockI
         }
         true
     }
-    let mut taken: HashSet<(usize, usize)> = HashSet::new();
+    let mut taken: HashSet<(usize, usize)> = HashSet::default();
     let mut n = 0;
     for bi in 0..f.blocks.len() {
         let id = f.blocks[bi].id;

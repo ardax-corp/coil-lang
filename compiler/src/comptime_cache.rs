@@ -19,7 +19,7 @@
 //! Paths in keys and entries are relative to the working directory when
 //! under it, so a committed cache works from another checkout.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -498,14 +498,14 @@ mod tests {
             objects: vec![common::SnapObject::Instance { type_id: 4, kinds: 0, words: vec![common::SnapWord::Raw(1)] }],
             statics: vec![(0, common::SnapWord::Ref { index: 0, err_bit: false })],
         };
-        let keys = HashMap::from([(4, "class P".to_string())]);
+        let keys = HashMap::from_iter([(4, "class P".to_string())]);
         let table = type_table(&snapshot, &keys).unwrap();
         assert_eq!(table, vec![(4, "class P".to_string())]);
-        assert_eq!(type_table(&snapshot, &HashMap::new()), None);
-        let ids = HashMap::from([("class P".to_string(), 9)]);
-        assert!(!remap(&mut snapshot.clone(), &table, &ids, &HashMap::from([(9, 2)])), "field count changed");
-        assert!(!remap(&mut snapshot.clone(), &table, &HashMap::new(), &HashMap::new()), "type gone");
-        assert!(remap(&mut snapshot, &table, &ids, &HashMap::from([(9, 1)])));
+        assert_eq!(type_table(&snapshot, &HashMap::default()), None);
+        let ids = HashMap::from_iter([("class P".to_string(), 9)]);
+        assert!(!remap(&mut snapshot.clone(), &table, &ids, &HashMap::from_iter([(9, 2)])), "field count changed");
+        assert!(!remap(&mut snapshot.clone(), &table, &HashMap::default(), &HashMap::default()), "type gone");
+        assert!(remap(&mut snapshot, &table, &ids, &HashMap::from_iter([(9, 1)])));
         assert!(matches!(snapshot.objects[0], common::SnapObject::Instance { type_id: 9, .. }));
     }
 }

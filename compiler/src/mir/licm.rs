@@ -14,7 +14,7 @@
 //! leave, behind a copy of the header's cheap test so a loop that runs no
 //! iteration computes nothing. Float divide is IEEE and moves freely.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 use crate::bodies::Label;
 
 use super::cse::dce;
@@ -24,7 +24,7 @@ use super::ty::MirTy;
 
 /// Hoist loop-invariant instructions. Returns how many moved.
 pub fn licm(func: &mut MirFunc) -> usize {
-    licm_with_callees(func, &HashSet::new())
+    licm_with_callees(func, &HashSet::default())
 }
 
 /// Calls in `preserve_fields` can still write elements, change lengths
@@ -62,7 +62,7 @@ pub(super) fn licm_with_callees(func: &mut MirFunc, preserve_fields: &HashSet<La
 /// values already marked as such an array (a local table built once), a
 /// φ of only those, and every element read and length of one of them.
 pub fn mark_frozen_arrays(func: &mut MirFunc, slots: &HashSet<u32>) {
-    let mut frozen: HashSet<ValueId> = HashSet::new();
+    let mut frozen: HashSet<ValueId> = HashSet::default();
     for inst in func.blocks.iter().flat_map(|b| &b.insts) {
         match inst {
             MirInst::LoadStatic { dest, slot } if slots.contains(slot) => {
@@ -136,7 +136,7 @@ pub(super) fn loop_analysis(func: &MirFunc) -> Option<LoopAnalysis> {
     let n = func.blocks.len();
     let preds = func.preds();
     let dom = Dominators::new(func, &preds);
-    let mut by_header: Vec<HashSet<BlockId>> = vec![HashSet::new(); n];
+    let mut by_header: Vec<HashSet<BlockId>> = vec![HashSet::default(); n];
     for b in &func.blocks {
         let Some(term) = &b.term else {
             continue;
@@ -359,10 +359,10 @@ impl Dominators {
 /// `k = k + p` with `p` from 2 up).
 pub fn spin_headers(func: &MirFunc) -> HashSet<BlockId> {
     let Some(LoopAnalysis { loops, preds, dom }) = loop_analysis(func) else {
-        return HashSet::new();
+        return HashSet::default();
     };
     let defs = func.defs();
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for lp in &loops {
         let calls = lp.blocks.iter().any(|b| {
             func.block(*b).insts.iter().any(|i| matches!(i, MirInst::Call { .. } | MirInst::CallIndirect { .. }))
@@ -379,7 +379,7 @@ pub fn spin_headers(func: &MirFunc) -> HashSet<BlockId> {
 /// polls there for a collector on another thread that waits for this one.
 pub fn long_headers(func: &MirFunc) -> HashSet<BlockId> {
     let Some(LoopAnalysis { loops, preds, dom }) = loop_analysis(func) else {
-        return HashSet::new();
+        return HashSet::default();
     };
     let defs = func.defs();
     loops
@@ -500,7 +500,7 @@ fn counted(func: &MirFunc, lp: &LoopInfo, loops: &[LoopInfo], preds: &[Vec<Block
 }
 
 fn loop_body(preds: &[Vec<BlockId>], latch: BlockId, header: BlockId) -> HashSet<BlockId> {
-    let mut body = HashSet::from([header, latch]);
+    let mut body = HashSet::from_iter([header, latch]);
     let mut work = vec![latch];
     while let Some(x) = work.pop() {
         if x == header {
@@ -544,7 +544,7 @@ impl LoopEffects {
 }
 
 fn loop_effects(func: &MirFunc, lp: &LoopInfo, preserve_fields: &HashSet<Label>) -> LoopEffects {
-    let mut fx = LoopEffects { elements: false, object_elements: false, fields: false, field_slots: Some(HashSet::new()), lengths: false };
+    let mut fx = LoopEffects { elements: false, object_elements: false, fields: false, field_slots: Some(HashSet::default()), lengths: false };
     let calls = func.call_facts();
     for b in &func.blocks {
         if !lp.blocks.contains(&b.id) {
@@ -612,14 +612,14 @@ fn cheap_test(func: &MirFunc, inst: &MirInst) -> bool {
 /// Blocks every iteration that enters the body runs before it can leave
 /// the loop or reach the header again.
 pub(super) fn every_iteration(func: &MirFunc, lp: &LoopInfo, body: BlockId) -> HashSet<BlockId> {
-    let mut every = HashSet::from([lp.header]);
+    let mut every = HashSet::from_iter([lp.header]);
     for &x in &lp.blocks {
         if x == lp.header {
             continue;
         }
         // From the body's first block without passing `x`: may an
         // iteration end?
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut work = vec![body];
         let mut escapes = false;
         while let Some(b) = work.pop() {
@@ -651,7 +651,7 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, preserve_fields: &HashSet<Label
     // it): what may panic stays behind those stores, in the loop.
     let pad_stores = func.cleanup.is_some()
         && func.blocks.iter().filter(|b| lp.blocks.contains(&b.id)).flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::HomeStore { .. }));
-    let consts: std::collections::HashMap<ValueId, i64> = func
+    let consts: rustc_hash::FxHashMap<ValueId, i64> = func
         .blocks
         .iter()
         .flat_map(|b| &b.insts)
@@ -661,7 +661,7 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, preserve_fields: &HashSet<Label
         })
         .collect();
     let defined = values_defined_in(func, &lp.blocks);
-    let mut invariant: HashSet<ValueId> = HashSet::new();
+    let mut invariant: HashSet<ValueId> = HashSet::default();
     for i in 0..func.types.len() {
         let v = ValueId(i as u32);
         if !defined.contains(&v) {
@@ -671,8 +671,8 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, preserve_fields: &HashSet<Label
     // A compare or unary op on what the loop reads as is stays when only
     // branches test it: it fuses with them.
     let reads = invariant.clone();
-    let mut tested: HashSet<ValueId> = HashSet::new();
-    let mut read_elsewhere: HashSet<ValueId> = HashSet::new();
+    let mut tested: HashSet<ValueId> = HashSet::default();
+    let mut read_elsewhere: HashSet<ValueId> = HashSet::default();
     for b in &func.blocks {
         b.insts.iter().for_each(|i| read_elsewhere.extend(i.operands()));
         match &b.term {
@@ -800,7 +800,7 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, preserve_fields: &HashSet<Label
 /// The object φs a guard made ([`guard_hoisted`]): an object word on one
 /// side, on another the dummy zero, which no load may read through.
 fn guard_dummy_phis(func: &MirFunc) -> HashSet<ValueId> {
-    let mut zero: HashSet<ValueId> = HashSet::new();
+    let mut zero: HashSet<ValueId> = HashSet::default();
     for inst in func.blocks.iter().flat_map(|b| &b.insts) {
         match inst {
             MirInst::Const { dest, c: super::inst::MirConst::I64(0) } => {
@@ -853,7 +853,7 @@ pub(super) fn guard_hoisted(func: &mut MirFunc, header: BlockId, pre: BlockId, g
     let then = BlockId(func.blocks.len() as u32);
     let join = BlockId(then.0 + 1);
     // The header's test on the values the loop is entered with.
-    let mut map: std::collections::HashMap<ValueId, ValueId> = std::collections::HashMap::new();
+    let mut map: rustc_hash::FxHashMap<ValueId, ValueId> = rustc_hash::FxHashMap::default();
     let mut copies = Vec::new();
     for inst in func.block(header).insts.clone() {
         match inst {
@@ -878,7 +878,7 @@ pub(super) fn guard_hoisted(func: &mut MirFunc, header: BlockId, pre: BlockId, g
     };
     let test = map.get(&cond).copied().unwrap_or(cond);
     // A dummy per type, and a φ per moved value read outside the moved code.
-    let mut read: HashSet<ValueId> = HashSet::new();
+    let mut read: HashSet<ValueId> = HashSet::default();
     for block in &func.blocks {
         for inst in &block.insts {
             read.extend(inst.operands());
@@ -890,7 +890,7 @@ pub(super) fn guard_hoisted(func: &mut MirFunc, header: BlockId, pre: BlockId, g
     read.extend(func.debug_slots.values().copied());
     let mut zeros: Vec<(super::ty::MirTy, ValueId)> = Vec::new();
     let mut phis = Vec::new();
-    let mut rename: std::collections::HashMap<ValueId, ValueId> = std::collections::HashMap::new();
+    let mut rename: rustc_hash::FxHashMap<ValueId, ValueId> = rustc_hash::FxHashMap::default();
     for inst in &behind {
         let v = inst.dest();
         if !read.contains(&v) {
@@ -971,7 +971,7 @@ fn motion(
     func: &MirFunc,
     inst: &MirInst,
     fx: &LoopEffects,
-    consts: &std::collections::HashMap<ValueId, i64>,
+    consts: &rustc_hash::FxHashMap<ValueId, i64>,
 ) -> Option<Motion> {
     let free = |ok: bool| ok.then_some(Motion::Free);
     match inst {
@@ -1083,7 +1083,7 @@ fn first_iteration_clean(func: &MirFunc, lp: &LoopInfo, body: BlockId, target: B
     if !nothing_observable_before(func, &func.block(target).insts[..idx]) {
         return false;
     }
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut work = vec![body];
     while let Some(b) = work.pop() {
         if b == target || b == lp.header || !lp.blocks.contains(&b) || !seen.insert(b) {
@@ -1101,7 +1101,7 @@ fn first_iteration_clean(func: &MirFunc, lp: &LoopInfo, body: BlockId, target: B
 }
 
 fn values_defined_in(func: &MirFunc, blocks: &HashSet<BlockId>) -> HashSet<ValueId> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for b in &func.blocks {
         if !blocks.contains(&b.id) {
             continue;
@@ -1995,7 +1995,7 @@ bb5:
         let n = func.blocks.len();
         let all: HashSet<BlockId> = (0..n).map(|i| BlockId(i as u32)).collect();
         let mut dom = vec![all; n];
-        dom[func.entry.index()] = HashSet::from([func.entry]);
+        dom[func.entry.index()] = HashSet::from_iter([func.entry]);
         let mut changed = true;
         while changed {
             changed = false;

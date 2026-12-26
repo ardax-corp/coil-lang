@@ -26,7 +26,7 @@
 //! The rewrite runs once per module, after the effects fixed point and
 //! before typed inlining, so spliced callees carry their ops.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::escape::CallLookup;
 use super::{is_vec, Summary, VEC_MUTATORS};
@@ -234,7 +234,7 @@ fn closure_life(body: &HirBody, f: &Facts<'_>, lambda: HirId) -> Result<ClosureL
     let start = f.order(lambda);
     let mut end = f.end[lambda.0 as usize].saturating_sub(1).max(start);
     let mut first: Option<LocalId> = None;
-    let mut holders: HashSet<LocalId> = HashSet::new();
+    let mut holders: HashSet<LocalId> = HashSet::default();
     let results: HashSet<HirId> = body.root.map(|r| super::escape::result_exprs(body, r)).unwrap_or_default().into_iter().collect();
     let mut work = vec![lambda];
     while let Some(v) = work.pop() {
@@ -323,23 +323,23 @@ impl<'b> Facts<'b> {
             body,
             order: vec![u32::MAX; n],
             end: vec![0; n],
-            parent: HashMap::new(),
-            calls: HashMap::new(),
-            fresh_calls: HashSet::new(),
+            parent: HashMap::default(),
+            calls: HashMap::default(),
+            fresh_calls: HashSet::default(),
             writes: Vec::new(),
-            written_roots: HashSet::new(),
-            reads: HashMap::new(),
-            inits: HashMap::new(),
-            bound: HashMap::new(),
-            captured: HashSet::new(),
-            capture_lists: HashMap::new(),
-            borrow_captures: HashSet::new(),
-            loose_captures: HashSet::new(),
-            reassigned: HashSet::new(),
+            written_roots: HashSet::default(),
+            reads: HashMap::default(),
+            inits: HashMap::default(),
+            bound: HashMap::default(),
+            captured: HashSet::default(),
+            capture_lists: HashMap::default(),
+            borrow_captures: HashSet::default(),
+            loose_captures: HashSet::default(),
+            reassigned: HashSet::default(),
             capture_assigns: Vec::new(),
-            borrow_args: HashSet::new(),
-            kept_walks: HashSet::new(),
-            static_calls: HashSet::new(),
+            borrow_args: HashSet::default(),
+            kept_walks: HashSet::default(),
+            static_calls: HashSet::default(),
         };
         // Evaluation order: children in the order `children` lists them.
         let mut next = 0u32;
@@ -641,7 +641,7 @@ fn keeps_of(module: &HirModule, body: &HirBody, lookup: &CallLookup<'_>, seeds: 
     }
     let Some(root) = body.root else { return (0, 0, 0, 0) };
     // What each local may hold of the parameters, through `let x = p`.
-    let mut holds: HashMap<LocalId, u64> = HashMap::new();
+    let mut holds: HashMap<LocalId, u64> = HashMap::default();
     for (i, &p) in seeds.iter().enumerate().take(64) {
         holds.insert(p, 1 << i);
     }
@@ -1061,9 +1061,9 @@ impl Plan {
         // Bindings from a place: shared unless the binding is a read-only
         // borrow (nothing writes through it, and nothing writes through its
         // source's root while it lives).
-        let mut borrowed: HashSet<LocalId> = HashSet::new();
+        let mut borrowed: HashSet<LocalId> = HashSet::default();
         // Bindings shared with the place they were read from.
-        let mut copied_from: HashMap<LocalId, HirId> = HashMap::new();
+        let mut copied_from: HashMap<LocalId, HirId> = HashMap::default();
         let place_root = |v: HirId| -> Option<HirId> {
             match &body.expr(v).kind {
                 HirKind::Local(_) | HirKind::Field { .. } | HirKind::Index { .. } | HirKind::Global { .. } => f.root_of(v),
@@ -1342,7 +1342,7 @@ impl Plan {
         // hold the object the body writes in place (#2826; a walk that keeps
         // its iterable stores it, which copies it already). After
         // `fresh_locals`: past the loop its other holder is dead.
-        let mut holding = HashSet::new();
+        let mut holding = HashSet::default();
         for i in 0..body.exprs.len() {
             let id = HirId(i as u32);
             if f.order[i] == u32::MAX || !walk_written(body, f, id) {
@@ -1553,7 +1553,7 @@ impl Plan {
         let mut borrows: Vec<Borrow> = Vec::new();
         let mut add = |name: &str, local: LocalId, src: HirId, span: (u32, u32), within: Option<HirId>, pin: Option<BorrowPin>| {
             if let (Some((root, path)), Some(text)) = (place_path(body, f, src), place_text(body, src)) {
-                borrows.push(Borrow { name: name.to_string(), root, path, text, span, within, capture: false, local: Some(local), holders: HashSet::new(), pin });
+                borrows.push(Borrow { name: name.to_string(), root, path, text, span, within, capture: false, local: Some(local), holders: HashSet::default(), pin });
             }
         };
         for (&l, inits) in &f.inits {
@@ -1662,7 +1662,7 @@ impl Plan {
                         within: None,
                         capture: false,
                         local: None,
-                        holders: HashSet::new(),
+                        holders: HashSet::default(),
                         pin: None,
                     });
                 }
@@ -1708,7 +1708,7 @@ impl Plan {
             .collect();
         walks.sort_by_key(|&id| f.order(id));
         for b in &borrows {
-            let mut seen: HashSet<(HirId, String)> = HashSet::new();
+            let mut seen: HashSet<(HirId, String)> = HashSet::default();
             // Second names this borrow meets: pinned where it can be, E0149
             // where not (a view).
             let mut hits: Vec<Message> = Vec::new();
@@ -1990,7 +1990,7 @@ impl Plan {
         if borrows.is_empty() {
             return;
         }
-        let mut held = HashMap::new();
+        let mut held = HashMap::default();
         for &(w, _) in &self.unique {
             let Some((root, steps)) = write_steps(body, w.path) else { continue };
             if f.order(w.at) == u32::MAX || in_iterator_loop(body, f, w.at) {
@@ -2031,7 +2031,7 @@ impl Plan {
             ));
             self.notes.push(m);
         }
-        let mut firsts: HashMap<LocalId, Write> = HashMap::new();
+        let mut firsts: HashMap<LocalId, Write> = HashMap::default();
         for &w in &f.writes {
             let Some(r) = f.root_of(w.path) else { continue };
             if let HirKind::Local(l) = body.expr(r).kind
@@ -2083,7 +2083,7 @@ impl Plan {
         }
         // A write through a copied capture copies it on every call: the
         // closure's own object never changes.
-        let mut captured: HashMap<LocalId, Write> = HashMap::new();
+        let mut captured: HashMap<LocalId, Write> = HashMap::default();
         for &w in &f.writes {
             let Some(r) = f.root_of(w.path) else { continue };
             if let HirKind::Local(l) = body.expr(r).kind
@@ -2585,7 +2585,7 @@ fn prefix_of(a: &[Option<String>], b: &[Option<String>]) -> bool {
 /// Whether `x` is bound from a place rooted at `root` (directly or
 /// through other such bindings).
 fn aliases(f: &Facts<'_>, body: &HirBody, x: LocalId, root: LocalId) -> bool {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut work = vec![x];
     while let Some(l) = work.pop() {
         if !seen.insert(l) {
@@ -2670,10 +2670,10 @@ impl Plan {
         // so the unique below sees the share and copies, and the stored
         // value is the object as it was.
         let shared: HashSet<HirId> = self.share.iter().map(|&(v, _)| v).collect();
-        let mut hoisted: HashSet<HirId> = HashSet::new();
+        let mut hoisted: HashSet<HirId> = HashSet::default();
         // The hoisted values' `let`s, and the nodes inside those values.
         let mut values: Vec<((HirId, HirId), HirId)> = Vec::new();
-        let mut in_value: HashSet<HirId> = HashSet::new();
+        let mut in_value: HashSet<HirId> = HashSet::default();
         for &(w, at) in &self.unique {
             if hoisted.contains(&w.at) {
                 continue;
@@ -2740,7 +2740,7 @@ impl Plan {
         self.pin_borrows(out);
         // Pattern-bound and captured locals: a share statement. A `let`
         // pattern binding more than one shares each after it (#2744).
-        let mut let_pats: HashSet<HirId> = HashSet::new();
+        let mut let_pats: HashSet<HirId> = HashSet::default();
         for &(binder, l) in &self.share_after {
             let span = span_of(out, binder);
             let stmt = share_local(out, l, span);

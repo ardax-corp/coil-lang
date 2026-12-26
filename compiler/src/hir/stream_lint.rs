@@ -10,7 +10,7 @@
 //! lambda hands it on, and the pass stays quiet. A `close(s)` anywhere in
 //! the body, a `defer` one included, counts: the pass does not follow paths.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use reporting::{ErrorCode, Message};
 
@@ -89,10 +89,10 @@ fn use_of(checker: &Checker, body: &HirBody, parent: Option<HirId>, node: HirId)
 /// E0148 warnings for `body`.
 pub(crate) fn check(checker: &Checker, module: &crate::hir::HirModule, body: &HirBody) -> Vec<Message> {
     let Some(root) = body.root else { return Vec::new() };
-    let mut parent: HashMap<HirId, HirId> = HashMap::new();
+    let mut parent: HashMap<HirId, HirId> = HashMap::default();
     let mut lets: Vec<(LocalId, HirId, HirId)> = Vec::new();
-    let mut reads: HashMap<LocalId, Vec<HirId>> = HashMap::new();
-    let mut lambda_captured: HashSet<LocalId> = HashSet::new();
+    let mut reads: HashMap<LocalId, Vec<HirId>> = HashMap::default();
+    let mut lambda_captured: HashSet<LocalId> = HashSet::default();
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
         match &body.expr(id).kind {
@@ -123,7 +123,7 @@ pub(crate) fn check(checker: &Checker, module: &crate::hir::HirModule, body: &Hi
         }
         // Follow the stream through aliases; stop at a close or a hand-off.
         let mut names = vec![l];
-        let mut seen: HashSet<LocalId> = HashSet::new();
+        let mut seen: HashSet<LocalId> = HashSet::default();
         let mut settled = false;
         while let Some(n) = names.pop() {
             if !seen.insert(n) {

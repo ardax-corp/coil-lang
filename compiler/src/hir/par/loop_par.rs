@@ -28,7 +28,8 @@
 //! chunking gains nothing; a site it cannot build is a bug on one side,
 //! which the corpus test reports (`compiler/tests/hir_corpus.rs`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::super::{BinOp, BodyKind, HirBody, HirFlags, HirId, HirKind, HirModule, HirPat, IndexKind, Lit, LocalId, LocalKind, MakeKind, UnOp, query};
 use crate::typechecking::infer::Checker;
@@ -266,8 +267,8 @@ impl HirModule {
 
     /// The sites, and the loops only the sign rule refuses.
     fn loop_par_scan(&self, checker: &Checker, module_path: &str, pure_fns: &HashSet<String>) -> (LoopParSites, LoopParSites) {
-        let mut out = LoopParSites::new();
-        let mut unsigned = LoopParSites::new();
+        let mut out = LoopParSites::default();
+        let mut unsigned = LoopParSites::default();
         let signs = Signs::new(self, checker, module_path);
         let fns: HashMap<&str, &HirBody> = self.fork_bodies().into_iter().map(|b| (super::par_profit::bare(&b.name), b)).collect();
         for body in &self.bodies {
@@ -289,10 +290,10 @@ impl HirModule {
                 .filter(|&p| matches!(&body.local(p).ty, Some(Ty::Con(n)) if n == coil_ty::INT || n == coil_ty::BYTE))
                 .map(|p| (p, Some(Interval::of_type(body.local(p).ty.as_ref()))))
                 .collect();
-            let mut written = HashSet::new();
+            let mut written = HashSet::default();
             assigned_in(self, body, root, &mut written);
             let mut scan = Scan { module: self, checker, body, pure_fns, fns: &fns, signs: &signs, written, out: &mut out, unsigned: &mut unsigned };
-            scan.walk(root, &mut ConstLocals::new(), &mut ints);
+            scan.walk(root, &mut ConstLocals::default(), &mut ints);
         }
         (out, unsigned)
     }
@@ -613,7 +614,7 @@ impl Scan<'_> {
             return None;
         }
         let mut scan = LoopScan { index, acc, consts, ints, captures: BTreeSet::new(), live: BTreeMap::new() };
-        if !self.forms_independent(&forms, &mut HashSet::new(), &mut scan) {
+        if !self.forms_independent(&forms, &mut HashSet::default(), &mut scan) {
             return None;
         }
         // A chunk worker runs the loop's checks with its body, so they
@@ -726,7 +727,7 @@ impl Scan<'_> {
         }
         let vars = &vars[..vars.len().min(GUARD_VARS)];
         let mut tries = GUARD_TRIES;
-        let mut seen: HashMap<Vec<(LocalId, bool, i64)>, bool> = HashMap::new();
+        let mut seen: HashMap<Vec<(LocalId, bool, i64)>, bool> = HashMap::default();
         let mut under = |tests: &[(LocalId, bool, i64)]| -> bool {
             if let Some(&known) = seen.get(tests) {
                 return known;
@@ -1002,7 +1003,7 @@ impl Scan<'_> {
                 let HirKind::Un { op: UnOp::Not, operand } = body.expr(cond).kind else { return false };
                 let mut reads = false;
                 body.visit(then, &mut |e| reads |= matches!(e.kind, HirKind::Local(_)));
-                !reads && self.independent(operand, &HashSet::new(), scan)
+                !reads && self.independent(operand, &HashSet::default(), scan)
             }
             _ => false,
         }
@@ -1143,7 +1144,7 @@ impl Scan<'_> {
     /// The locals written anywhere inside `id`, a lambda's writes of its
     /// captures included.
     fn assigned(&self, id: HirId) -> HashSet<LocalId> {
-        let mut out = HashSet::new();
+        let mut out = HashSet::default();
         assigned_in(self.module, self.body, id, &mut out);
         out
     }
@@ -1159,7 +1160,7 @@ pub(super) fn assigned_in(module: &HirModule, body: &HirBody, id: HirId, out: &m
         HirKind::Lambda { body: index } => {
             let Some(lambda) = module.bodies.get(*index) else { return };
             let Some(root) = lambda.root else { return };
-            let mut inner = HashSet::new();
+            let mut inner = HashSet::default();
             assigned_in(module, lambda, root, &mut inner);
             out.extend(lambda.captures.iter().filter(|(_, own)| inner.contains(own)).map(|(outer, _)| *outer));
         }

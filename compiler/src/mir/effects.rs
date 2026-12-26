@@ -6,7 +6,7 @@
 
 use common::EffectFlags;
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 use super::inst::{MirInst, ValueId};
 

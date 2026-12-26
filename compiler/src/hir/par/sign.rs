@@ -31,7 +31,7 @@
 //! ([`super::loop_par::SignTest`]).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::super::{BinOp, BodyKind, Callee, HirBody, HirFlags, HirId, HirKind, HirModule, HirPat, IndexKind, Lit, LocalId, LocalKind, MakeKind, UnOp, classify, cold, query};
 use crate::typechecking::infer::Checker;
@@ -303,12 +303,12 @@ impl<'a> Signs<'a> {
             module,
             checker,
             module_path,
-            results: RefCell::new(HashMap::new()),
+            results: RefCell::new(HashMap::default()),
             stack: RefCell::new(Vec::new()),
             evaluated: Cell::new(0),
-            recursed: RefCell::new(HashSet::new()),
-            solving: RefCell::new(HashMap::new()),
-            consts: RefCell::new(HashMap::new()),
+            recursed: RefCell::new(HashSet::default()),
+            solving: RefCell::new(HashMap::default()),
+            consts: RefCell::new(HashMap::default()),
         }
     }
 
@@ -430,7 +430,7 @@ impl<'a> Signs<'a> {
             return Some(floor);
         }
         let mut eval = Eval::new(self, body, true);
-        let mut env = Env::new();
+        let mut env = Env::default();
         if args.len() == body.params.len() {
             for (&p, &arg) in body.params.iter().zip(args) {
                 if eval.steady(p) {
@@ -472,7 +472,7 @@ impl<'a> Signs<'a> {
         let Some((top, init)) = self.const_init(name) else { return Some(Interval::FULL) };
         self.stack.borrow_mut().push(key.clone());
         let mut eval = Eval::new(self, top, false);
-        let held = if elements { eval.elements(init, &Env::new()) } else { eval.run(init, &mut Env::new()) };
+        let held = if elements { eval.elements(init, &Env::default()) } else { eval.run(init, &mut Env::default()) };
         self.stack.borrow_mut().pop();
         // A `const` set at startup is a slot, which reads as `0` in code
         // that runs ahead of its initializer (another `const`'s, through
@@ -509,8 +509,8 @@ impl<'a, 'm> Eval<'a, 'm> {
     /// and followed. Otherwise the caller hands over expressions that
     /// write nothing and an `env` that holds while they run.
     fn new(signs: &'a Signs<'m>, body: &'a HirBody, statements: bool) -> Self {
-        let mut written = HashSet::new();
-        let mut tracked = HashMap::new();
+        let mut written = HashSet::default();
+        let mut tracked = HashMap::default();
         if statements && let Some(root) = body.root {
             super::loop_par::assigned_in(signs.module, body, root, &mut written);
             for &l in &written {
@@ -520,7 +520,7 @@ impl<'a, 'm> Eval<'a, 'm> {
                 }
             }
         }
-        Self { signs, body, written, tracked, writes: HashMap::new(), returned: None }
+        Self { signs, body, written, tracked, writes: HashMap::default(), returned: None }
     }
 
     /// The range of everything the body returns: its `return`s, and its

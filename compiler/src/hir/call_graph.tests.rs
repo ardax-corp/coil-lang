@@ -1,6 +1,6 @@
 //! Which functions of a small program sit on a call cycle.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 use crate::hir::build_module;
 use crate::typechecking::infer::Checker;

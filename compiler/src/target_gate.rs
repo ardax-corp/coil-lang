@@ -24,7 +24,8 @@
 //! [`crate::HostGrants`]: the compiler's own host unless `coil package
 //! --target` names another, plus each `--define name[=value]`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Mutex;
 
 use parser::SimpleSpan;
@@ -179,7 +180,7 @@ const FUNCTIONS: &[&str] = &["os", "arch", "family", "env", "pointer_width", "en
 fn intern(text: &str) -> &'static str {
     static TEXTS: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
     let mut guard = TEXTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let set = guard.get_or_insert_with(HashSet::new);
+    let set = guard.get_or_insert_with(HashSet::default);
     if let Some(found) = set.get(text) {
         return found;
     }
@@ -223,7 +224,7 @@ pub struct TargetNames {
 
 impl TargetNames {
     fn new() -> Self {
-        Self { imported: HashMap::new(), module_names: HashSet::from(["target".to_string()]) }
+        Self { imported: HashMap::default(), module_names: HashSet::from_iter(["target".to_string()]) }
     }
 }
 

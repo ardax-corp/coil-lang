@@ -192,7 +192,7 @@ impl Compiler {
         }
         // The scheme may or may not list `self`.
         let skip = hir.params.len().saturating_sub(params.len());
-        let mut map = HashMap::new();
+        let mut map = HashMap::default();
         for (p, &local) in params.iter().zip(&hir.params[skip..]) {
             if let Some(ty) = hir.local(local).ty.as_ref() {
                 Self::bind_scheme_vars(p, &apply_ty_prune(self.checker.subst(), ty), &mut map);
@@ -264,7 +264,7 @@ impl Compiler {
         let frame = self.hir_body_frame.as_ref().and_then(|f| f.kinds.as_ref());
         // A result that is a function type is no parameter (#2898: `fn lam<T>() -> fn(T) -> T`).
         let (params, ret) = Self::fun_param_and_ret_tys_n(fun_ty, arg_tys.len());
-        let mut vars = HashMap::new();
+        let mut vars = HashMap::default();
         // A method's receiver may be typed by its class alone (`self` in
         // the class's own body): the caller's scheme type of it binds the
         // class's parameters.
@@ -330,7 +330,7 @@ impl Compiler {
             _ => (scheme.bounds.clone(), scheme.ty.clone()),
         };
         let order = value_kinds_order(&binders, &body);
-        let (mut vars, mut seen) = (HashMap::new(), HashMap::new());
+        let (mut vars, mut seen) = (HashMap::default(), HashMap::default());
         if let Some(t) = &ty {
             Self::bind_scheme_vars(&scheme.ty, t, &mut vars);
             Self::bind_scheme_vars(t, &body, &mut seen);
@@ -372,7 +372,7 @@ impl Compiler {
             _ => (&scheme.bounds, &scheme.ty, &scheme.constraints),
         };
         let order = value_constraint_order(binders, body, constraints);
-        let (mut vars, mut seen) = (HashMap::new(), HashMap::new());
+        let (mut vars, mut seen) = (HashMap::default(), HashMap::default());
         if let Some(t) = &ty {
             Self::bind_scheme_vars(&scheme.ty, t, &mut vars);
             Self::bind_scheme_vars(t, body, &mut seen);
@@ -429,7 +429,7 @@ impl Compiler {
     /// [`DICT_BITS`] wide. `None` when they do not fit.
     pub(super) fn dict_kinds_steps(&self, head: &[Ty], lookup: &[Ty]) -> Option<Vec<DictStep>> {
         let frame = self.hir_body_frame.as_ref().and_then(|f| f.kinds.as_ref());
-        let mut vars = HashMap::new();
+        let mut vars = HashMap::default();
         for (have, want) in head.iter().zip(lookup) {
             Self::bind_scheme_vars(have, want, &mut vars);
         }

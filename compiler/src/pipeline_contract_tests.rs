@@ -10,7 +10,7 @@
 //! effects beyond reads and mutation (`Compiler::contract_cases`): random
 //! arguments must not write files or open sockets.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use parser::ast::{ContractKind, Expression, Output};
 
@@ -44,7 +44,7 @@ impl Pipeline {
         let Some(entry) = self.entry_file.clone() else { return };
         let files: Vec<_> = self.processed.clone();
         let mut arbitrary: HashSet<String> = PRIMITIVES.iter().map(|p| p.to_string()).collect();
-        let mut shown: HashSet<String> = HashSet::new();
+        let mut shown: HashSet<String> = HashSet::default();
         for file in &files {
             if let Some(ast) = self.ast_cache.get(file).and_then(|c| c.ast()) {
                 collect_instances(ast, &mut arbitrary, &mut shown);
