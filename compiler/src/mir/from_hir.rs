@@ -4315,10 +4315,13 @@ impl Lower<'_> {
                 };
                 Ok(Val::V(out.map_err(mir)?))
             }
-            // A `ptr` as a C function pointer type or back (#3272): its word.
+            // A `ptr` as a C function pointer type or back (#3272), or a typed
+            // pointer's address as an `int` and back: its word.
             HirKind::Cast { value }
                 if self.expr_ty(*value).is_some_and(crate::typechecking::ty::is_c_pointer_word)
-                    && self.expr_ty(id).is_some_and(crate::typechecking::ty::is_c_pointer_word) =>
+                    && self.expr_ty(id).is_some_and(|t| crate::typechecking::ty::is_c_pointer_word(t) || crate::typechecking::ty::is_int_ty(t))
+                    || self.expr_ty(*value).is_some_and(crate::typechecking::ty::is_int_ty)
+                        && self.expr_ty(id).is_some_and(crate::typechecking::ty::is_c_pointer_word) =>
             {
                 self.value(*value)
             }

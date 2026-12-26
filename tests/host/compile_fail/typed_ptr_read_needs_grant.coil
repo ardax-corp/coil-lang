@@ -1,0 +1,8 @@
+// @expected E0414 — reading through a C pointer needs a C grant.
+fn first(ptr<int32> p) -> int {
+    return p.read();
+}
+
+fn main() {
+    let _ = first;
+}

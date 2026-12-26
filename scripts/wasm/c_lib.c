@@ -25,3 +25,7 @@ long long item_sum(const Item *it) {
     while (it->name[n]) n++;
     return it->tag + n + *it->count + (long long)it->weight;
 }
+
+/* Pointers C returns, read and written from Coil. */
+static Point corner = { 3, 4 };
+Point *origin(void) { return &corner; }

@@ -679,10 +679,13 @@ impl Walk<'_> {
             {
                 self.value(*value)
             }
-            // Between C pointer words (`ptr as extern fn(...)`, #3272).
+            // Between C pointer words (`ptr as extern fn(...)`, #3272), or a
+            // typed pointer's address as an `int` and back.
             HirKind::Cast { value }
                 if self.ty(*value).is_some_and(crate::typechecking::ty::is_c_pointer_word)
-                    && self.ty(id).is_some_and(crate::typechecking::ty::is_c_pointer_word) =>
+                    && self.ty(id).is_some_and(|t| crate::typechecking::ty::is_c_pointer_word(t) || crate::typechecking::ty::is_int_ty(t))
+                    || self.ty(*value).is_some_and(crate::typechecking::ty::is_int_ty)
+                        && self.ty(id).is_some_and(crate::typechecking::ty::is_c_pointer_word) =>
             {
                 self.value(*value)
             }

@@ -1,0 +1,14 @@
+// @expected E0403 — a struct with a `string` field cannot be read through a pointer.
+// @flags --allow-libc
+extern struct Named {
+    id: int32,
+    name: string,
+};
+
+fn id_of(ptr<Named> p) -> int {
+    return p.read().id;
+}
+
+fn main() {
+    let _ = id_of;
+}

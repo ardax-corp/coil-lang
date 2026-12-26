@@ -76,7 +76,7 @@ done
 
 # C called from Coil (#3515): Emscripten's C library and a static library
 # emcc builds, linked into the runner again by emcc.
-want_c=$'abs = 5\nstrlen = 5\nprintf 7 seven 7.25\ntwice = 42\nadd = 11 22\nwrap = 3.0\napply = 27 41\neach = 60\nwith_text = 8\nhalve = 2.0\nitem = 15'
+want_c=$'abs = 5\nstrlen = 5\nprintf 7 seven 7.25\ntwice = 42\nadd = 11 22\nwrap = 3.0\napply = 27 41\neach = 60\nwith_text = 8\nhalve = 2.0\nitem = 15\npointers = 8 30 5'
 if ! emcc -O2 -c "$root/scripts/wasm/c_lib.c" -o c_lib.o 2>c_lib.log || ! emar rcs libgeo.a c_lib.o 2>>c_lib.log; then
   echo "FAIL c calls: emcc cannot build the library"; cat c_lib.log; failed=1
 else
