@@ -5317,13 +5317,25 @@ impl Checker {
         self.current_expected = prev_expected;
         let src_ty = apply_ty_prune(&self.subst, &src_ty);
         let range = expr.0.into_range();
-        // A `ptr` as a C function pointer type and back (#3272): the same
-        // address word.
+        // A `ptr` as a C function pointer type and back (#3272), or as a
+        // typed `ptr<T>` and back: the same address word. Two typed
+        // pointers convert only through `ptr`, as C's `void *`.
         if crate::typechecking::ty::is_c_pointer_word(&src_ty)
             && crate::typechecking::ty::is_c_pointer_word(&dst_ty)
-            && (self.extern_fn_sig(&src_ty).is_some() || self.extern_fn_sig(&dst_ty).is_some())
+            && (self.extern_fn_sig(&src_ty).is_some()
+                || self.extern_fn_sig(&dst_ty).is_some()
+                || Self::is_void_ptr(&src_ty) && crate::typechecking::ty::ptr_pointee(&dst_ty).is_some()
+                || Self::is_void_ptr(&dst_ty) && crate::typechecking::ty::ptr_pointee(&src_ty).is_some())
         {
             return dst_ty;
+        }
+        if crate::typechecking::ty::ptr_pointee(&src_ty).is_some() && crate::typechecking::ty::ptr_pointee(&dst_ty).is_some() {
+            return self.error_with_help(
+                ErrorCode::TypeMismatch,
+                format!("cannot cast `{}` to `{}`", self.diag_ty(&src_ty), self.diag_ty(&dst_ty)),
+                range,
+                Some(format!("two typed pointers convert only through `ptr`, as C's `void *`: `p as ptr as {}`", self.diag_ty(&dst_ty))),
+            );
         }
         if Self::is_byte_array_ty(&dst_ty).is_some() {
             if Self::byte_array_tys_compatible(&src_ty, &dst_ty) {
@@ -10300,6 +10312,11 @@ impl Checker {
         ret
     }
 
+    /// Whether `ty` is the untyped C pointer `ptr` (`void *`).
+    fn is_void_ptr(ty: &Ty) -> bool {
+        matches!(strip_readonly(ty), Ty::Con(n) if n == crate::typechecking::ty::FFI_PTR)
+    }
+
     fn fun_arity(ty: &Ty) -> usize {
         let mut n = 0;
         let mut cur = ty;
@@ -10316,8 +10333,7 @@ impl Checker {
                 let n = n.to_ascii_lowercase();
                 crate::typechecking::ty::is_builtin_scalar(&n) && n != UNIT
                     || n == "void"
-                    || n == crate::typechecking::ty::FFI_PTR
-                    || n.starts_with(crate::typechecking::ty::EXTERN_FN_PREFIX)
+                    || crate::typechecking::ty::is_c_pointer_name(&n)
                     || crate::typechecking::ty::FFI_INTS.contains(&n.as_str())
             }
             Ty::Array { .. } | Ty::Tuple(_) | Ty::Record { .. } => true,
@@ -10342,7 +10358,7 @@ impl Checker {
                 "uint32" => (tag::UINT32, 0),
                 "uint64" => (tag::UINT64, 0),
                 "ptr" => (tag::PTR, 0),
-                n if n.starts_with(crate::typechecking::ty::EXTERN_FN_PREFIX) => (tag::PTR, 0),
+                n if crate::typechecking::ty::is_c_pointer_name(n) => (tag::PTR, 0),
                 "void" => (tag::VOID, 0),
                 _ => (tag::INT, 0),
             },
@@ -13590,6 +13606,14 @@ impl Checker {
             return self.expand_generic_alias(&def, &arg_tys);
         }
 
+        // A typed C pointer `ptr<T>`: an opaque word named by its pointee.
+        if name == crate::typechecking::ty::FFI_PTR
+            && self.resolve_class_key(name).is_none()
+            && !self.generics.generic_type_ctors.contains_key(name)
+        {
+            return self.ptr_to_ty(args, range);
+        }
+
         // Omitted send and completion types default to unit.
         if name == "coroutine"
             && self.resolve_class_key(name).is_none()
@@ -13652,6 +13676,68 @@ impl Checker {
 
     fn parse_type_name_str(&mut self, name: &str) -> Ty {
         self.parse_type_name_str_with_range(name, None)
+    }
+
+    /// `ptr<T>`: the typed C pointer to `T` (see
+    /// [`crate::typechecking::ty::PTR_TO_PREFIX`]). An error, and an untyped
+    /// `ptr`, when `args` is not one type a C pointer can point at.
+    fn ptr_to_ty(&mut self, args: &[Output], range: Range<usize>) -> Ty {
+        let pointee = match args {
+            [arg] => self.ptr_pointee_name(arg),
+            _ => None,
+        };
+        match pointee {
+            Some(pointee) => crate::typechecking::ty::ptr_to(&pointee),
+            None => {
+                let _ = self.error_with_help(
+                    ErrorCode::InvalidFfiType,
+                    "`ptr<T>` points at a C type".to_string(),
+                    range,
+                    Some("`T` is a sized integer (`int32`, `uint8`, ...), `int`, `float`, `float32`, `bool`, `byte`, an `extern struct`, `ptr` or another `ptr<T>`; plain `ptr` is `void *`".to_string()),
+                );
+                Ty::Con(crate::typechecking::ty::FFI_PTR.into())
+            }
+        }
+    }
+
+    /// The canonical name of the type a `ptr<T>`'s `T` names: a numeric
+    /// FFI type by its canonical name, an `extern struct` by its
+    /// module-qualified key (so every module names the same pointer type),
+    /// `ptr` or a nested `ptr<..>`. `None` for anything else.
+    fn ptr_pointee_name(&mut self, arg: &Output) -> Option<String> {
+        use common::tag;
+        match arg.1.as_ref() {
+            Expression::Type(n) | Expression::Identifier(n) => {
+                if let Some(id) = self.c_struct_id(n) {
+                    return Some(self.c_structs[id as usize].key.clone());
+                }
+                if *n == "byte" {
+                    return Some("byte".into());
+                }
+                let canonical = match common::tag_from_type_name(n)? {
+                    tag::INT => "int",
+                    tag::FLOAT => "float",
+                    tag::FLOAT32 => "float32",
+                    tag::BOOL => "bool",
+                    tag::INT8 => "int8",
+                    tag::INT16 => "int16",
+                    tag::INT32 => "int32",
+                    tag::UINT8 => "uint8",
+                    tag::UINT16 => "uint16",
+                    tag::UINT32 => "uint32",
+                    tag::UINT64 => "uint64",
+                    tag::PTR => crate::typechecking::ty::FFI_PTR,
+                    _ => return None,
+                };
+                // Only the lowercase spellings: `Int` names a user type.
+                n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()).then(|| canonical.to_string())
+            }
+            Expression::TypeApp { name, args } if *name == crate::typechecking::ty::FFI_PTR && args.len() == 1 => {
+                let inner = self.ptr_pointee_name(&args[0])?;
+                Some(format!("{}{inner}>", crate::typechecking::ty::PTR_TO_PREFIX))
+            }
+            _ => None,
+        }
     }
 
     fn parse_type_name_str_with_range(&mut self, name: &str, range: Option<Range<usize>>) -> Ty {
@@ -14707,6 +14793,9 @@ impl Checker {
             }
             // `Vec<T>` is the same heap array a `[T; N]` passes (#890).
             Expression::TypeApp { name, args } if *name == "Vec" && args.len() == 1 => Some((tag::PTR, 0)),
+            // A typed C pointer `ptr<T>`: the address word a `ptr` passes;
+            // the pointee is the type checker's alone.
+            Expression::TypeApp { name, args } if *name == crate::typechecking::ty::FFI_PTR && args.len() == 1 => Some((tag::PTR, 0)),
             Expression::Tuple(_) => Some((tag::PTR, 0)),
             // A C function pointer (#3272): its address word.
             Expression::TypeFn { spelling: parser::ast::FnTypeSpelling::Extern, .. } => Some((tag::PTR, 0)),
@@ -14881,6 +14970,8 @@ impl Checker {
                     tag::CONST_BYTES => readonly_ty(crate::typechecking::ty::vec_app_ty(crate::typechecking::ty::byte())),
                     tag::FLOATS32 => readonly_ty(crate::typechecking::ty::vec_app_ty(crate::typechecking::ty::float32())),
                     tag::STRINGS => readonly_ty(crate::typechecking::ty::vec_app_ty(string())),
+                    // A `ptr<T>` field: the typed pointer.
+                    tag::PTR if let Some((_, ty)) = def.typed_pointers.iter().find(|(n, _)| n == name) => ty.clone(),
                     // int / int32 / ptr / …, treat as int at the
                     // language level (narrow C widths are ABI-only).
                     _ => int(),
@@ -17705,8 +17796,30 @@ impl Checker {
                 span.clone(),
             ));
         } else {
+            // Known before its fields, so a field can point at the struct
+            // itself (`next: ptr<Node>`).
+            if !self.c_structs.iter().any(|d| d.key == key) {
+                self.c_structs.push(CStructDef {
+                    name: decl.name.to_string(),
+                    key: key.clone(),
+                    fields: Vec::new(),
+                    typed_pointers: Vec::new(),
+                });
+            }
             let mut fields = Vec::new();
+            let mut typed_pointers = Vec::new();
             for (fname, fty) in &decl.fields {
+                // A `ptr<T>` field: a C pointer word, typed in its record.
+                if let Expression::TypeApp { name, .. } = fty.1.as_ref()
+                    && *name == crate::typechecking::ty::FFI_PTR
+                {
+                    let ty = self.parse_type_name(fty);
+                    if crate::typechecking::ty::ptr_pointee(&ty).is_some() {
+                        typed_pointers.push((fname.clone(), ty));
+                    }
+                    fields.push((fname.clone(), encode_tag_operand(common::tag::PTR, 0)));
+                    continue;
+                }
                 if let Some(enc) = self.extern_struct_array_field(fty) {
                     fields.push((fname.clone(), enc));
                     self.walk_declared_ty(fty);
@@ -17743,6 +17856,7 @@ impl Checker {
                 name: decl.name.to_string(),
                 key: key.clone(),
                 fields,
+                typed_pointers,
             };
             // A later check of the same module (comptime, a re-check)
             // redeclares it in place, so its id stays.

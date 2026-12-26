@@ -960,6 +960,9 @@ pub struct CStructDef {
     /// another module names the struct through it (`use geom::{Vec2}`).
     pub key: String,
     pub fields: Vec<(String, u32)>,
+    /// The `ptr<T>` fields' types by field name: C sees a plain pointer
+    /// ([`common::tag::PTR`]), the record field the typed one.
+    pub typed_pointers: Vec<(String, crate::typechecking::ty::Ty)>,
 }
 
 /// An array literal of differently typed elements, checked once its

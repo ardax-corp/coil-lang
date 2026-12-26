@@ -1,0 +1,9 @@
+// @expected E0403 — `ptr<T>` points at a C type, and a `string` is not one.
+// @flags --allow-libc
+extern "c" {
+    fn getenv(string name) -> ptr<string>;
+}
+
+fn main() {
+    let _ = getenv("HOME");
+}
