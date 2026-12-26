@@ -274,6 +274,44 @@ fn a_second_run_takes_the_cached_module() {
     assert!(stderr(&fresh).contains("functions compiled on the Coil runtime"), "{}", stderr(&fresh));
 }
 
+/// A program coil has not seen takes the functions it shares with an
+/// earlier one from the cache: the runtime's, and after an edit its own.
+/// What they run and report is as compiled, also when the cache is damaged.
+#[test]
+fn a_new_program_takes_the_functions_of_earlier_ones() {
+    let text = |says: &str| {
+        format!(
+            "use io::sync::println;\nuse string::format;\n\n#[inline(never)]\nfn half(int n) -> int {{\n    return 100 / n;\n}}\n\n\
+             fn main() {{\n    let _ = println(\"{says}\");\n    let v: Vec<int> = [5, 4, 0];\n    for n in v {{\n        let _ = println(format(\"%i\", half(n)));\n    }}\n}}\n"
+        )
+    };
+    let (dir, _) = source("function_cache", "fn main() {}\n");
+    let cache = dir.join("cache");
+    let go = |name: &str, says: &str| {
+        let file = dir.join(name);
+        std::fs::write(&file, text(says)).unwrap();
+        let out = roots(coil().arg(&file)).args(["--runtime", "coil"]).env("XDG_CACHE_HOME", &cache).env("COIL_BACKTRACE", "1").env("COIL_NATIVE_STATS", "1").current_dir(&dir).output().expect("run coil");
+        let said = stderr(&out);
+        assert_eq!(stdout(&out), format!("{says}\n20\n25\n"), "{said}");
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        assert!(said.contains("panic: division by zero") && said.contains(&format!("in half at {name}:6:")) && said.contains(&format!("in main at {name}:13:")), "{said}");
+        let counts = said.lines().find_map(|l| l.strip_prefix("native: ")?.strip_suffix(" new")).unwrap_or_else(|| panic!("no counts: {said}"));
+        let (kept, made) = counts.split_once(" functions from the function cache, ").expect("counts");
+        (kept.parse::<usize>().unwrap(), made.parse::<usize>().unwrap())
+    };
+    let (kept, all) = go("one.coil", "one");
+    assert_eq!(kept, 0);
+    let (kept, made) = go("other.coil", "another");
+    assert!(kept > made * 10, "{kept} kept, {made} compiled");
+    let file = std::fs::read_dir(cache.join("coil/code")).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().is_some_and(|x| x == "funcs")).expect("the function cache");
+    let mut bytes = std::fs::read(&file).unwrap();
+    let at = bytes.len() / 2;
+    bytes[at] ^= 1;
+    std::fs::write(&file, bytes).unwrap();
+    assert_eq!(go("third.coil", "a third"), (0, all));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `coil test --runtime coil` runs each case as a program on the Coil
 /// runtime: the report (passes, an `Err`'s text, a panic, the output shown)
 /// is the Rust runtime's.
