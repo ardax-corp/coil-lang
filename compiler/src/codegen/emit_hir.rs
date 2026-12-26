@@ -1347,8 +1347,12 @@ impl Compiler {
 
     /// The body of the lambda `local` of `hir` holds, as typed inlining
     /// splices it at a call of `local`: `local` is bound once, by a `let`
-    /// of a lambda that captures nothing, and never reassigned.
-    fn hir_lambda_callee(&self, module: &crate::hir::HirModule, hir: &HirBody, local: LocalId) -> Option<HirBody> {
+    /// of a lambda, and never reassigned. With the lambda's captures
+    /// `(inner, outer)`, which the splice reads from `hir`'s own locals: each
+    /// a scalar the caller binds once and never writes, and the lambda
+    /// never writes its copy of, so it holds at the call the value the
+    /// lambda copied (`fn (float c) use (amount) => c + amount`, #3682).
+    fn hir_lambda_callee(&self, module: &crate::hir::HirModule, hir: &HirBody, local: LocalId) -> Option<(HirBody, Vec<(LocalId, LocalId)>)> {
         use crate::hir::BodyKind;
         if hir.local(local).captured {
             return None;
@@ -1365,11 +1369,25 @@ impl Compiler {
             return None;
         };
         let lambda = module.bodies.get(body)?;
-        if lambda.kind != BodyKind::Lambda || !lambda.captures.is_empty() || lambda.is_coro || lambda.result_mode {
+        if lambda.kind != BodyKind::Lambda || lambda.is_coro || lambda.result_mode {
             return None;
         }
+        let bound_once = |l: LocalId| {
+            let lets = hir.exprs.iter().filter(|e| matches!(e.kind, HirKind::Let { local, .. } if local == l)).count();
+            (lets == 1 || (lets == 0 && hir.params.contains(&l))) && !crate::hir::inline::rebinds(hir, l)
+        };
+        let scalar = |t: &Option<Ty>| {
+            t.as_ref().is_some_and(|t| matches!(classify::classify(&self.checker, &apply_ty_prune(self.checker.subst(), t)), Some(ValueClass::Scalar)))
+        };
+        for &(outer, inner) in &lambda.captures {
+            if !scalar(&hir.local(outer).ty) || hir.local(outer).borrow || !bound_once(outer) || crate::hir::inline::rebinds(lambda, inner) {
+                return None;
+            }
+        }
+        let outer: Vec<(LocalId, LocalId)> = lambda.captures.iter().map(|&(outer, inner)| (inner, outer)).collect();
         // Its body, as a function body's block.
         let mut out = lambda.clone();
+        out.captures.clear();
         let root = out.root?;
         if !matches!(out.expr(root).kind, HirKind::Block { .. }) {
             let id = HirId(out.exprs.len() as u32);
@@ -1392,7 +1410,7 @@ impl Compiler {
         if out.exprs.iter().any(|e| open(&e.ty)) || out.locals.iter().any(|l| open(&l.ty)) || open(&out.ret) {
             return None;
         }
-        Some(out)
+        Some((out, outer))
     }
 
     /// How the lambda body `lambda` splices at `call` in `hir`: scalar
@@ -2982,10 +3000,10 @@ impl Compiler {
                 inline::inlinable(&spec, budget).is_ok_and(|s| !s.looping()).then_some((id, spec))
             })
             .collect();
-        // Calls of a local bound once to a lambda that captures nothing
-        // (`let f = fn (x) => ..; f(v)`, as an inlined `map(f)` leaves
-        // them), as the lambda's body.
-        let lambda_calls: HashMap<u32, crate::hir::HirBody> = hir
+        // Calls of a local bound once to a lambda (`let f = fn (x) => ..;
+        // f(v)`, as an inlined `map(f)` or `and_modify(f)` leaves them),
+        // as the lambda's body and the captures it reads from this body.
+        let lambda_calls: HashMap<u32, (crate::hir::HirBody, Vec<(LocalId, LocalId)>)> = hir
             .exprs
             .iter()
             .enumerate()
@@ -3114,8 +3132,8 @@ impl Compiler {
             Ok(())
         };
         let callee_for = |id: HirId| -> Result<(&crate::hir::HirBody, inline::Shape), String> {
-            if let Some(lambda) = lambda_calls.get(&id.0) {
-                return self.hir_lambda_shape(hir, id, lambda, budget).map(|shape| (lambda, shape));
+            if let Some((lambda, outer)) = lambda_calls.get(&id.0) {
+                return self.hir_lambda_shape(hir, id, lambda, budget).map(|shape| (lambda, shape.with_outer(outer.clone())));
             }
             let Some(call) = emit.plan.calls.get(&id.0) else {
                 return Err("not-planned".to_string());
