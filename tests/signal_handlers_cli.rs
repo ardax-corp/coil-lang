@@ -403,10 +403,11 @@ fn a_stop_wakes_reads_receives_child_waits_and_tasks() {
             defer {
                 let _ = println(\"defer\");
             }
+            // The task starts only once the scope's body waits (#3694).
+            let _ = println(\"ready\");
             sleep_ms(30000);
             1
         });
-        let _ = println(\"ready\");
         sleep_ms(30000);
         0
     });
