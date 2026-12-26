@@ -71,9 +71,12 @@ The runtime compiles as a program of its own
 (`src/package_app/coil_runtime.rs`), always optimized, and its MIR joins the
 program's when the object is made. None of the program's flags reaches it,
 so its MIR is kept in `~/.cache/coil/runtime`, named by the compiler build,
-the runtime's source and the target. The first package for a target compiles
-it (about 5 s); later ones read it, and spend most of their time on the
-program.
+the constants its strategy turns on and the target. The first package for a
+target compiles it (about 5 s); later ones read it, and spend most of their
+time on the program. A release's `coil` carries the one its host's programs
+take (`coil targets --write-runtime`, `scripts/embed_runtime.py`), so its
+first run compiles none. `coil FILE` reads it on a thread of its own while the
+front end runs.
 
 The parity script (below) counts the programs the Coil runtime
 refuses and what they need. Its `--target`, `--cc` and `--runner` options

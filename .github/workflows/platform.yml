@@ -215,6 +215,7 @@ jobs:
               # The link kit, and its check: hello world linked with the
               # kit and lld alone (Rust`s self-contained musl set is here).
               r=target-musl/release
+              $r/coil targets --write-runtime $r/runtime.mir
               python3 scripts/build_target_kit.py --triple "$TRIPLE" --coil $r/coil \
                 --runtime $r/libcoil.a --load $r/libcoil_load.a --embed $r/coil-embed --out dist
               sh scripts/check_target_kit.sh "$TRIPLE" $r/coil lld-bin/lld
@@ -317,8 +318,16 @@ jobs:
             exit 1
           fi
           cp "$src" "staging/coil-${triple}/libcoil.a"
+          # And the one written in Coil, compiled: else the first run of
+          # every new `coil` compiles it, for seconds.
+          carried="target/release/runtime.mir"
+          if [[ "${{ env.LIBC }}" == "musl" ]]; then
+            carried="target-musl/release/runtime.mir"
+          else
+            "target/release/coil${ext}" targets --write-runtime "$carried"
+          fi
           python="$(command -v python3 || command -v python)"
-          "$python" scripts/embed_runtime.py "staging/coil-${triple}/coil${ext}" "$src"
+          "$python" scripts/embed_runtime.py "staging/coil-${triple}/coil${ext}" "$src" "$carried"
 
           # Standalone packaging runner (same download name as before).
           cp "target/release/coil-embed${ext}" "dist/coil-embed-${triple}${ext}"

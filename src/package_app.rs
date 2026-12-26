@@ -20,6 +20,8 @@ use sha2::{Digest, Sha256};
 #[cfg(not(target_family = "wasm"))]
 mod coil_runtime;
 #[cfg(not(target_family = "wasm"))]
+pub use coil_runtime::write_carried as write_carried_runtime;
+#[cfg(not(target_family = "wasm"))]
 pub mod jit;
 #[cfg(not(target_family = "wasm"))]
 mod wasm_coil;

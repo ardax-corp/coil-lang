@@ -946,8 +946,20 @@ fn main() {
         print_version();
         exit(0);
     }
-    if let Command::Targets { json, build_id } = cli.command {
-        exit(target::cmd_targets(json, build_id));
+    if let Command::Targets { json, build_id, write_runtime } = &cli.command {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(out) = write_runtime {
+            exit(match package_app::write_carried_runtime(out) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            });
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = write_runtime;
+        exit(target::cmd_targets(*json, *build_id));
     }
     if let Command::Completions { shell, spec } = &cli.command {
         exit(completions::cmd_completions(*shell, spec.as_deref()));
