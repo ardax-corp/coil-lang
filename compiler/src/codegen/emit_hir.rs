@@ -1384,6 +1384,27 @@ impl Compiler {
                 return None;
             }
         }
+        // A capturing lambda is an object the local keeps alive until its
+        // last read: one also passed on as a value (to C, which keeps it)
+        // stays a call, so that read still comes after (#3682).
+        if !lambda.captures.is_empty() {
+            let callees: HashSet<HirId> = hir
+                .exprs
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    HirKind::Call { callee: Callee::Value(v), .. } => Some(*v),
+                    _ => None,
+                })
+                .collect();
+            let escapes = hir
+                .exprs
+                .iter()
+                .enumerate()
+                .any(|(i, e)| matches!(e.kind, HirKind::Local(l) if l == local) && !callees.contains(&HirId(i as u32)));
+            if escapes {
+                return None;
+            }
+        }
         let outer: Vec<(LocalId, LocalId)> = lambda.captures.iter().map(|&(outer, inner)| (inner, outer)).collect();
         // Its body, as a function body's block.
         let mut out = lambda.clone();
