@@ -1,0 +1,61 @@
+// #3678: an ignored `Result<(), E>` whose method passes another on with `?`
+// under nested `if`s. Spliced into the caller, a `return;` meets the
+// forwarded result: both are the same word.
+// @output 5\nerr negative\n5\nok\n5\n
+use io::sync::println;
+use string::format;
+
+shared class Inner {
+    pub sum: int,
+}
+
+impl Inner {
+    pub fn add(int k) -> Result<(), string> {
+        if k < 0 {
+            return Result::Err("negative");
+        }
+        self.sum += k;
+        return;
+    }
+}
+
+shared class Outer {
+    pub inner: Option<Inner>,
+    pub up: bool,
+}
+
+impl Outer {
+    pub fn add(int k) -> Result<(), string> {
+        if let Option::Some(c) = self.inner {
+            if self.up {
+                c.add(k)?;
+            }
+        }
+        return;
+    }
+}
+
+fn say(Result<(), string> r) {
+    match r {
+        Result::Ok(_) => {
+            let _ = println("ok");
+        },
+        Result::Err(e) => {
+            let _ = println("err " + e);
+        },
+    }
+}
+
+fn main() {
+    let inner = new Inner(0);
+    let o = new Outer(Option::Some(inner), true);
+    let _ = o.add(5);
+    let _ = o.add(-1);
+    let _ = println(format("%i", inner.sum));
+    say(o.add(-1));
+    let _ = println(format("%i", inner.sum));
+    o.up = false;
+    let _ = o.add(7);
+    say(o.add(-1));
+    let _ = println(format("%i", inner.sum));
+}

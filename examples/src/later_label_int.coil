@@ -1,0 +1,35 @@
+// Imports from a module with a private `label` too, and calls its own from
+// closures above it.
+use later_label_text::LaterLabelItem;
+
+fn show_int() -> string {
+    let f = fn () => label(1);
+    return f();
+}
+
+fn show_block() -> string {
+    let f = fn () {
+        let g = fn (int n) => label(n);
+        return g(2);
+    };
+    return f();
+}
+
+fn show_value() -> string {
+    let f = label;
+    return f(3);
+}
+
+// The closure's own parameter of that name, not the function.
+fn show_param() -> string {
+    let f = fn (int -> string label) => label(4);
+    return f(fn (int n) => "param");
+}
+
+fn label(int n) -> string {
+    return match n {
+        1 => "one",
+        2 => "two",
+        default => "many",
+    };
+}
