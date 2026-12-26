@@ -294,11 +294,13 @@ pub fn strings_arg(heap: &mut Heap, val: &Value, lends: &mut Lends) -> Result<u6
     };
     let mut ptrs = Vec::with_capacity(elements.len());
     for e in &elements {
-        ptrs.push(intern_string_arg(heap, e)? as u64);
+        ptrs.push(intern_string_arg(heap, e)? as usize);
     }
-    let block = lends.block(ptrs.len() * 8);
+    // Each `char *` is the target's pointer width (4 bytes on wasm32).
+    const W: usize = std::mem::size_of::<usize>();
+    let block = lends.block(ptrs.len() * W);
     for (k, p) in ptrs.iter().enumerate() {
-        block[k * 8..(k + 1) * 8].copy_from_slice(&p.to_ne_bytes());
+        block[k * W..(k + 1) * W].copy_from_slice(&p.to_ne_bytes());
     }
     Ok(block.as_ptr() as u64)
 }
@@ -314,8 +316,10 @@ fn write_field_at(
 ) -> Result<(), FfiError> {
     match fty {
         FfiType::StructRef(_) | FfiType::ConstStructs(_) | FfiType::Ints(_) | FfiType::ConstBytes | FfiType::Floats32 | FfiType::Strings => {
+            // A C pointer field is the target's pointer width (4 bytes on
+            // wasm32), as the layout made it.
             let p = lend_field(heap, val, fty, layouts, lends)?;
-            put_bytes(buf, offset, &p.to_ne_bytes())
+            put_bytes(buf, offset, &(p as usize).to_ne_bytes())
         }
         FfiType::Int => put_bytes(buf, offset, &val.as_int().to_ne_bytes()),
         FfiType::Int8 => put_bytes(buf, offset, &[val.as_int() as i8 as u8]),
@@ -329,10 +333,10 @@ fn write_field_at(
         FfiType::Float32 => put_bytes(buf, offset, &(val.as_float() as f32).to_ne_bytes()),
         FfiType::Bool => put_bytes(buf, offset, &[if val.as_bool() { 1 } else { 0 }]),
         FfiType::Ptr | FfiType::Callback(_) => {
-            put_bytes(buf, offset, &(val.bits()).to_ne_bytes())
+            put_bytes(buf, offset, &(val.bits() as usize).to_ne_bytes())
         }
         FfiType::String => {
-            let p = intern_string_arg(heap, val)? as usize as u64;
+            let p = intern_string_arg(heap, val)? as usize;
             put_bytes(buf, offset, &p.to_ne_bytes())
         }
         FfiType::Struct(id) => {
@@ -571,7 +575,7 @@ fn field_byte_size(fty: FfiType, layouts: &[CStructLayout]) -> Result<usize, Ffi
         | FfiType::Strings
         | FfiType::String
         | FfiType::Ptr
-        | FfiType::Callback(_) => 8,
+        | FfiType::Callback(_) => std::mem::size_of::<usize>(),
         FfiType::Struct(id) => {
             let layout = layouts
                 .get(id as usize)
@@ -623,7 +627,7 @@ fn read_field_bytes(
         // C text, copied into a new string; a null one is empty, as the
         // runtime written in Coil makes it (#3533).
         FfiType::String => {
-            let p = u64::from_ne_bytes(slice.try_into().unwrap());
+            let p = usize::from_ne_bytes(slice.try_into().unwrap());
             let text = if p == 0 {
                 std::borrow::Cow::Borrowed("")
             } else {
@@ -634,7 +638,7 @@ fn read_field_bytes(
             let (obj, _gc) = heap.alloc(ObjString::from(text.as_ref()), Object::String);
             Value::from(obj.addr())
         }
-        FfiType::Ptr | FfiType::Callback(_) => Value::from(u64::from_ne_bytes(slice.try_into().unwrap())),
+        FfiType::Ptr | FfiType::Callback(_) => Value::from(usize::from_ne_bytes(slice.try_into().unwrap()) as u64),
         FfiType::Struct(id) => {
             let sub = layouts
                 .get(id as usize)

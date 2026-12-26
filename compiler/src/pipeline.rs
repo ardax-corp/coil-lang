@@ -633,12 +633,13 @@ impl Pipeline {
         self.host_grants.dload_trusted.clone()
     }
 
-    /// Compute C align/pad once for every `extern struct` (declaration order).
+    /// Compute C align/pad once for every `extern struct` (declaration
+    /// order), with the target's pointer width.
     pub fn archived_struct_layouts(&self) -> Vec<common::CStructLayout> {
         let defs = self.compiler_lazy().c_structs().iter().map(|d| {
             (d.name.clone(), d.fields.clone())
         });
-        common::compute_c_struct_layouts(defs).unwrap_or_default()
+        common::compute_c_struct_layouts_for(defs, self.host_grants.target_ptr_bytes()).unwrap_or_default()
     }
 
     pub fn ffi_search_path_bufs(&self) -> Vec<std::path::PathBuf> {

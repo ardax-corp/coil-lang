@@ -6697,7 +6697,8 @@ impl Compiler {
             return Vec::new();
         }
         let defs = self.checker.c_structs().iter().map(|d| (d.name.clone(), d.fields.clone()));
-        let Ok(layouts) = common::compute_c_struct_layouts(defs) else { return Vec::new() };
+        let ptr_bytes = self.checker.host_grants().target_ptr_bytes();
+        let Ok(layouts) = common::compute_c_struct_layouts_for(defs, ptr_bytes) else { return Vec::new() };
         ids.into_iter()
             .filter_map(|id| {
                 let layout = layouts.get(id as usize)?;
