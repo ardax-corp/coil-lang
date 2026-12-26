@@ -6,6 +6,7 @@
 //! fails, and when the runtime was not named ([`FALLBACK`]) it runs on the
 //! Rust runtime, after a note that says why.
 use std::process::exit;
+use std::sync::Arc;
 
 use compiler::Pipeline;
 use compiler::native_mir::NativeBody;
@@ -113,6 +114,7 @@ fn fall_back(why: &str) -> ! {
 /// that archive's key ([`run_cached`]).
 pub fn run_source(pipeline: &mut Pipeline, filename: &str, argv: &[String], store: Option<Store>, code: bool) -> ! {
     count_check();
+    super::coil_runtime::start_reading(in_process().target);
     pipeline.set_runs_mir();
     compiler::native_mir::start_native_capture();
     let program = compile_program(pipeline, filename);
@@ -252,13 +254,23 @@ fn run(pipeline: &mut Pipeline, filename: &str, bodies: &[NativeBody], inputs: A
     }
     let (uses_ffi, _) = compiler::native_mir::ffi_use(bodies, strings);
     let package = linked_package(&[], None, if uses_ffi { PACKAGE_FLAG_USES_FFI } else { 0 }, ARCHIVE_VERSION);
-    let made = coil_native::jit_coil(bodies, &pcs, &linked, all_linked, &opened, &package, &entry, key.is_some(), &mut opener(pipeline, filename));
+    // The functions of earlier programs are as good as this one's code: kept
+    // only with it.
+    let functions = key.as_ref().and_then(|_| crate::code_cache::dir()).map(|dir| Arc::new(crate::code_cache::load_functions(&dir)));
+    let made = coil_native::jit_coil(bodies, &pcs, &linked, all_linked, &opened, &package, &entry, key.is_some(), functions.as_ref(), &mut opener(pipeline, filename));
     let mut jit = match made {
         Ok(jit) => jit,
         Err(e) => refuse(pipeline, &format!("native code for the program failed ({e})")),
     };
     if std::env::var_os("COIL_NATIVE_STATS").is_some() {
         eprintln!("native: {} functions compiled on the Coil runtime", jit.compiled.len());
+        if let Some(functions) = &functions {
+            let (kept, made) = functions.counts();
+            eprintln!("native: {kept} functions from the function cache, {made} new");
+        }
+    }
+    if let (Some(functions), Some(dir)) = (&functions, crate::code_cache::dir()) {
+        let _ = crate::code_cache::store_functions(&dir, functions);
     }
     let image = jit.image.take();
     let runs = jit.unbound.is_empty() && jit.unopened.is_empty() && jit.refused.is_empty() && gap_report(&Default::default(), &jit.host_calls, &[]).is_none();

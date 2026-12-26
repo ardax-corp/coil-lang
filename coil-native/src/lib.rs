@@ -12,6 +12,7 @@
 #![cfg(not(target_family = "wasm"))]
 
 mod dwarf;
+mod func_cache;
 mod gdb_jit;
 mod image;
 mod packed;
@@ -22,7 +23,9 @@ pub mod runtime_surface;
 pub mod section;
 
 pub use image::load as load_image;
-pub use coil_jit::{process_function, BindExtern, CoilImage, CoilJit, coil_image, is_coil_image, jit_coil, load_coil};
+pub use coil_jit::{BindExtern, CoilImage, CoilJit, coil_image, is_coil_image, jit_coil, load_coil, process_function};
+pub use func_cache::FuncCache;
+use func_cache::Kept;
 
 use std::any::Any;
 use std::collections::HashMap as StdHashMap;
@@ -2307,6 +2310,8 @@ struct Plan {
     /// ([`Ids::rt_pending`]): a module in memory compiles only what it
     /// reaches, where a link would drop the rest.
     defer_rt: bool,
+    /// Compiled functions of earlier programs to take, and to add to.
+    func_cache: Option<Arc<FuncCache>>,
     /// The allocations each body makes in its own frame (escape plan step
     /// 6, [`frame_allocs_of`]): born immortal in a stack slot of the body,
     /// never the heap's. None under the arena or the tracing collector.
@@ -2401,7 +2406,7 @@ fn define_all<M: Module>(
     let mut failed: Vec<(usize, String)> = Vec::new();
     // Lowering declares what it calls in the module, so it runs in order;
     // each function compiles on its own as soon as it is lowered.
-    let ((), done) = compile_while(isa, compile_threads(plan.compile.len() * 2), |submit| {
+    let ((), done) = compile_while(isa, compile_threads(plan.compile.len() * 2), plan.func_cache.as_deref().map(|cache| Kept { cache, named: None }), |submit| {
         let count_spills = plan.count_spills;
         let submit = &mut |mut job: Job| {
             job.count_spills = count_spills;
@@ -2434,7 +2439,7 @@ fn define_all<M: Module>(
             };
             let lowered = lowered.and_then(|locs| quiet_cold_calls(module, &mut ctx.func, &ids).map(|()| locs));
             let lowered = lowered.and_then(|locs| match plan.rt_inline {
-                true => inline_runtime_calls(&mut ctx, &ids, None, RT_INLINE_GROWTH).map(|()| locs),
+                true => inline_runtime_calls(isa, &mut ctx, &ids, None, RT_INLINE_GROWTH).map(|()| locs),
                 false => Ok(locs),
             });
             let locs = match lowered {
@@ -2656,7 +2661,7 @@ struct Job {
     plain: bool,
     /// The runtime's small bodies to take in place first, and how much it
     /// may grow ([`inline_bodies`]), on the thread that compiles it.
-    inline: Option<(Arc<HashMap<FuncId, cranelift_codegen::ir::Function>>, usize)>,
+    inline: Option<(Arc<RtBodies>, usize)>,
 }
 
 impl Job {
@@ -3135,11 +3140,23 @@ fn rmw_segments(f: &MirFunc, blk: &compiler::native_mir::MirBlock, singles: &Sin
 /// A compiled function; or the body that did not compile.
 type Done = Result<image::Func, (usize, String)>;
 
-fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_codegen::Context, scratch: &mut ParamScratch, job: Job) -> Done {
+fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_codegen::Context, scratch: &mut ParamScratch, cache: Option<Kept<'_>>, job: Job) -> Done {
     ctx.clear();
     ctx.func = job.func;
+    // Its key covers what it takes in place, which a hit need not.
+    let named = match (cache, &job.inline) {
+        (Some(Kept { cache, named: Some((decls, target)) }), Some((bodies, budget))) if job.plain && !job.count_spills => {
+            func_cache::runtime_key(&ctx.func, bodies, *budget, target, decls).map(|key| (cache, decls, key))
+        }
+        _ => None,
+    };
+    if let Some((cache, decls, key)) = &named
+        && let Some(func) = cache.get_named(key, job.id, decls)
+    {
+        return Ok(func);
+    }
     if let Some((bodies, budget)) = &job.inline {
-        if let Err(why) = inline_bodies(ctx, bodies, Some(job.id), *budget) {
+        if let Err(why) = inline_bodies(isa, ctx, bodies, Some(job.id), *budget) {
             return Err((job.owner, why));
         }
         drop_unused_slots(&mut ctx.func);
@@ -3153,10 +3170,18 @@ fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_
             remove_trivial_params(&mut ctx.func, scratch);
         }
     }
-    if let Err(e) = ctx.compile(isa, &mut plane) {
+    // What is kept has no listing to count spills in.
+    let made = match cache.map(|c| c.cache).filter(|_| named.is_none() && !job.count_spills) {
+        Some(mut kept) => ctx.compile_with_cache(isa, &mut kept, &mut plane).map(|_| ()),
+        None => ctx.compile(isa, &mut plane).map(|_| ()),
+    };
+    if let Err(e) = made {
         return Err((job.owner, format!("cranelift{}: {:?}", job.part, e.inner)));
     }
     let mut func = image::Func::of(job.id, ctx).ok_or((job.owner, "cranelift: no code".to_string()))?;
+    if let Some((cache, decls, key)) = &named {
+        cache.insert_named(key, &func, decls);
+    }
     if job.count_spills
         && let Some(disasm) = ctx.compiled_code().and_then(|c| c.vcode.as_deref())
     {
@@ -3215,13 +3240,13 @@ fn compile_threads(jobs: usize) -> usize {
 /// Run `produce`, compiling each job it submits: each is independent of the
 /// rest, so `threads` work beside it. The results are in submission order, so
 /// the code is the same on one thread or many.
-fn compile_while<R>(isa: &dyn cranelift_codegen::isa::TargetIsa, threads: usize, produce: impl FnOnce(&mut dyn FnMut(Job)) -> R) -> (R, Vec<Done>) {
+fn compile_while<R>(isa: &dyn cranelift_codegen::isa::TargetIsa, threads: usize, cache: Option<Kept<'_>>, produce: impl FnOnce(&mut dyn FnMut(Job)) -> R) -> (R, Vec<Done>) {
     use std::sync::{Mutex, PoisonError, mpsc};
     if threads == 1 {
         let mut ctx = cranelift_codegen::Context::new();
         let mut scratch = ParamScratch::default();
         let mut done = Vec::new();
-        let out = produce(&mut |job| done.push(compile_job(isa, &mut ctx, &mut scratch, job)));
+        let out = produce(&mut |job| done.push(compile_job(isa, &mut ctx, &mut scratch, cache, job)));
         return (out, done);
     }
     let (tx, rx) = mpsc::channel::<(usize, Job)>();
@@ -3234,7 +3259,7 @@ fn compile_while<R>(isa: &dyn cranelift_codegen::isa::TargetIsa, threads: usize,
             // The lock is released before the job runs.
             let next = rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
             let Ok((at, job)) = next else { return };
-            let out = compile_job(isa, &mut ctx, &mut scratch, job);
+            let out = compile_job(isa, &mut ctx, &mut scratch, cache, job);
             finished.lock().unwrap_or_else(PoisonError::into_inner).push((at, out));
         }
     };
@@ -3438,7 +3463,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { embed: false, byte_hooks: false, coil_rt: false, rt_inline: false, wait_records: false, count_spills: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc, defer_rt: false, frame_allocs }
+    Plan { embed: false, byte_hooks: false, coil_rt: false, rt_inline: false, wait_records: false, count_spills: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc, defer_rt: false, func_cache: None, frame_allocs }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -5231,7 +5256,7 @@ struct Ids {
     rt_pending: std::cell::RefCell<Vec<Job>>,
     /// The runtime's small bodies a program's call takes in place
     /// ([`inline_runtime_calls`]), as lowered, by function.
-    rt_inline: std::cell::RefCell<Arc<HashMap<FuncId, cranelift_codegen::ir::Function>>>,
+    rt_inline: std::cell::RefCell<Arc<RtBodies>>,
     /// The runtime helpers a cold call in a loop may take through a
     /// wrapper that clobbers no register ([`quiet_cold_calls`]).
     quietable: HashSet<FuncId>,
@@ -6769,16 +6794,15 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, isa: &dyn c
             lower.b.seal_all_blocks();
             lower.b.finalize(fcfg);
         }
-        if plan.rt_inline
-            && let Some(body) = rt_inline_body(module.isa(), &f.mir, &ctx.func)
-        {
-            Arc::make_mut(&mut ids.rt_inline.borrow_mut()).insert(id, body);
+        if plan.rt_inline && rt_may_inline(&f.mir) {
+            let body = RtBody { func: ctx.func.clone(), inline: Default::default(), callee: Default::default() };
+            Arc::get_mut(&mut ids.rt_inline.borrow_mut()).expect("no function took them yet").insert(id, body);
         }
         lowered.push((id, k, std::mem::replace(&mut ctx.func, cranelift_codegen::ir::Function::new())));
     }
     // Each takes the small bodies in place on the thread that compiles it.
     let inline = plan.rt_inline.then(|| (ids.rt_inline.borrow().clone(), RT_INLINE_GROWTH / 4));
-    let ((), done) = compile_while(isa, compile_threads(lowered.len()), |submit| {
+    let ((), done) = compile_while(isa, compile_threads(lowered.len()), plan.func_cache.as_deref().map(|cache| Kept { cache, named: None }), |submit| {
         for (id, k, func) in lowered {
             let mut ctx = cranelift_codegen::Context::for_function(func);
             if inline.is_none() {
@@ -6828,25 +6852,42 @@ const RT_INLINE_LEAF_INSTS: usize = 72;
 /// of it to one of the runtime's).
 const RT_INLINE_GROWTH: usize = 2048;
 
-/// Runtime body `mir`, lowered to `func`, optimized as a program's call
-/// takes it in place ([`inline_runtime_calls`]), or `None` when a call
-/// keeps it: a large body, a loop, or one that reads where its own frame
-/// stands (`coil_rt_save`, the fibers' stack switches, the frame or stack
-/// pointer), which an inlined copy would read of its caller's.
-fn rt_inline_body(isa: &dyn cranelift_codegen::isa::TargetIsa, mir: &MirFunc, func: &cranelift_codegen::ir::Function) -> Option<cranelift_codegen::ir::Function> {
-    use cranelift_codegen::ir::Opcode;
+/// The runtime's bodies a call may take in place ([`rt_may_inline`]).
+type RtBodies = HashMap<FuncId, RtBody>;
+
+/// One of [`RtBodies`].
+struct RtBody {
+    /// As lowered.
+    func: cranelift_codegen::ir::Function,
+    /// [`rt_inline_body`] of it, once a call asks.
+    inline: std::sync::OnceLock<Option<cranelift_codegen::ir::Function>>,
+    /// What it is, once a function that names it asks
+    /// ([`func_cache::runtime_key`]).
+    callee: std::sync::OnceLock<func_cache::Callee>,
+}
+
+/// Whether a call may take runtime body `mir` in place, as far as its MIR
+/// tells: not a large body, nor one that saves registers or switches
+/// stacks (`coil_rt_save`, `coil_rt_fiber_*`), which an inlined copy would
+/// do for its caller.
+fn rt_may_inline(mir: &MirFunc) -> bool {
     let stacks = |sym: &str| sym == "coil_rt_save" || sym.starts_with("coil_rt_fiber_");
     // A body that asks the C library for memory (a list that grows) is a
     // slow path: the allocation outweighs the call, and in place its call
     // would have the caller save registers on every way.
     let allocates = |sym: &str| matches!(sym, "malloc" | "calloc" | "realloc");
     if mir.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::ExternCall { sig, .. } if stacks(&sig.symbol) || allocates(&sig.symbol))) {
-        return None;
+        return false;
     }
     let ops: usize = mir.blocks.iter().map(|b| b.insts.len() + 1).sum();
-    if ops > 2 * RT_INLINE_LEAF_INSTS {
-        return None;
-    }
+    ops <= 2 * RT_INLINE_LEAF_INSTS
+}
+
+/// Runtime body `func` ([`rt_may_inline`]) optimized as a call takes it in
+/// place ([`inline_runtime_calls`]), or `None` when a call keeps it: too
+/// large yet, a loop, or one that reads the frame or stack pointer.
+fn rt_inline_body(isa: &dyn cranelift_codegen::isa::TargetIsa, func: &cranelift_codegen::ir::Function) -> Option<cranelift_codegen::ir::Function> {
+    use cranelift_codegen::ir::Opcode;
     let mut ctx = cranelift_codegen::Context::for_function(func.clone());
     ctx.optimize(isa, &mut Default::default()).ok()?;
     let func = ctx.func;
@@ -6892,16 +6933,17 @@ fn drop_unused_slots(func: &mut cranelift_codegen::ir::Function) {
 /// `budget` instructions are added: on the runtime written in Coil, the
 /// runtime's bodies and the program's are compiled into one object
 /// (docs/internals/coil-runtime-aot.md, "Runtime bodies in place").
-fn inline_runtime_calls(ctx: &mut cranelift_codegen::Context, ids: &Ids, own: Option<FuncId>, budget: usize) -> Result<(), String> {
-    inline_bodies(ctx, &ids.rt_inline.borrow(), own, budget)
+fn inline_runtime_calls(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_codegen::Context, ids: &Ids, own: Option<FuncId>, budget: usize) -> Result<(), String> {
+    inline_bodies(isa, ctx, &ids.rt_inline.borrow(), own, budget)
 }
 
 /// [`inline_runtime_calls`] with the runtime's small bodies `bodies`.
-fn inline_bodies(ctx: &mut cranelift_codegen::Context, bodies: &HashMap<FuncId, cranelift_codegen::ir::Function>, own: Option<FuncId>, budget: usize) -> Result<(), String> {
+fn inline_bodies(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_codegen::Context, bodies: &RtBodies, own: Option<FuncId>, budget: usize) -> Result<(), String> {
     use cranelift_codegen::inline::{Inline, InlineCommand};
     use cranelift_codegen::ir::{ExternalName, Function, Inst, Opcode, Value};
     struct Inliner<'a> {
-        bodies: &'a HashMap<FuncId, Function>,
+        isa: &'a dyn cranelift_codegen::isa::TargetIsa,
+        bodies: &'a RtBodies,
         own: Option<FuncId>,
         budget: usize,
     }
@@ -6918,6 +6960,7 @@ fn inline_bodies(ctx: &mut cranelift_codegen::Context, bodies: &HashMap<FuncId, 
             }
             let id = FuncId::from_u32(name.index);
             let Some(body) = self.bodies.get(&id).filter(|_| self.own != Some(id)) else { return InlineCommand::KeepCall };
+            let Some(body) = body.inline.get_or_init(|| rt_inline_body(self.isa, &body.func)) else { return InlineCommand::KeepCall };
             let size = body.dfg.num_insts();
             if size > self.budget {
                 return InlineCommand::KeepCall;
@@ -6930,7 +6973,7 @@ fn inline_bodies(ctx: &mut cranelift_codegen::Context, bodies: &HashMap<FuncId, 
     if bodies.is_empty() {
         return Ok(());
     }
-    ctx.inline(Inliner { bodies, own, budget }).map_err(|e| format!("cranelift: inlining the runtime: {e:?}"))?;
+    ctx.inline(Inliner { isa, bodies, own, budget }).map_err(|e| format!("cranelift: inlining the runtime: {e:?}"))?;
     Ok(())
 }
 

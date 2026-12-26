@@ -163,10 +163,17 @@ fi
 check "AOT executable from the runtime beside coil" "$work/shipped-aot$ext"
 coil="$release_coil"
 
-# A `coil` copied on its own: the runtime inside it, with none beside it.
+# A `coil` copied on its own: the runtime inside it, with none beside it,
+# and the one written in Coil compiled in it too.
 mkdir "$work/release"
 cp "$coil" "$work/release/coil$ext"
-"$(command -v python3 || command -v python)" scripts/embed_runtime.py "$work/release/coil$ext" "$bin/libcoil.a"
+"$coil" targets --write-runtime "$work/release/runtime.mir"
+"$(command -v python3 || command -v python)" scripts/embed_runtime.py "$work/release/coil$ext" "$bin/libcoil.a" "$work/release/runtime.mir"
 coil="$work/release/coil$ext"
 aot "$work/embedded$ext" "XDG_CACHE_HOME=$work/cache"
 check "AOT executable from the embedded runtime" "$work/embedded$ext"
+XDG_CACHE_HOME="$work/carried-cache" "$coil" --root "$stdlib" "$work/app.coil"
+if compgen -G "$work/carried-cache/coil/runtime/*.mir" > /dev/null; then
+    echo "::error::coil compiled the runtime it carries again"
+    exit 1
+fi

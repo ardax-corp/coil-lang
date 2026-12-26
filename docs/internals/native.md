@@ -1023,7 +1023,8 @@ triple, and a link with lld and that target's kit instead of `cc`
    (what a release archive ships, and a cargo build's `target/<profile>/`), else the copy
    embedded at the end of `coil` (`scripts/embed_runtime.py`, which the release workflow
    also runs, so a `coil` copied on its own still links: the library, its length,
-   `COILRT\0\1`), written once to `<cache>/runtime/<sha256 prefix>/`
+   `COILRT\0\1`; before it the runtime written in Coil as MIR, which a first run would
+   compile, `COILMIR\1`), written once to `<cache>/runtime/<sha256 prefix>/`
    (`package_app::embedded_runtime`), else a `libcoil_rt.a` beside `coil`, the name
    before the rename, which comes after the embedded copy so a stale one does not shadow
    it. `--strip-symbols` (`debug` by default, `none`, `all`)
@@ -1111,6 +1112,12 @@ repeat run loads it: 482 ms becomes 9 ms there. `--no-build-cache` skips it. Nei
   and the run compiles. Machine code is not checked otherwise, so the directory is
   `0700` and a hit trusts its owner, as running their own binaries does.
 - **Size:** at most 256 entries, least recently used first, as the build cache.
+- **Functions:** a program with no entry (new, or edited) still finds single functions in
+  one file beside them (`coil_native::FuncCache`), on the runtime written in Coil. A
+  function's key is a digest of its Cranelift IR and the target's flags, with the names it
+  calls left out, so the runtime's few hundred functions are compiled once per build of coil,
+  and an edit compiles what it changed. The front end and lowering still run. The file keeps
+  what the last runs used, up to 24 MB. `COIL_NATIVE_STATS=1` says how many were found.
 
 `COIL_CODE_IMAGE_CHECK=1` sends every JIT through an image and runs the copy, and fails
 if the code does not fit one. CI's `native` cell runs the corpus so, and the rc-check cell runs

@@ -8,18 +8,30 @@
 //! host's target and CPU features, and every `COIL_*` variable, so a hit is
 //! exactly the code a compile would make here. Entries are written to a
 //! temporary file and renamed, so a concurrent run sees a whole entry or none.
+//!
+//! Beside the entries, one file holds single functions
+//! ([`coil_native::FuncCache`]): a program with no entry of its own still
+//! finds the runtime's there, and what an edit left as it was. Two runs that
+//! write it at once keep one's additions; the other's are compiled again.
 
 use std::path::{Path, PathBuf};
 
+use coil_native::FuncCache;
 use compiler::comptime_cache::user_cache_root;
 use sha2::{Digest, Sha256};
 
-use crate::build_cache::{hex, keep_newest};
+use crate::build_cache::{MAX_ENTRIES, hex, keep_newest};
 
 /// Bump when what a key covers changes.
 const FORMAT: u64 = 1;
 
 const EXT: &str = "code";
+
+/// The files of single functions, one for each compiler build and host.
+const FUNCS_EXT: &str = "funcs";
+
+/// How many of those stay: each can be some megabytes.
+const FUNCS_KEPT: usize = 3;
 
 /// `code` in the user cache root.
 pub fn dir() -> Option<PathBuf> {
@@ -77,29 +89,57 @@ pub fn remove(dir: &Path, key: &str) {
     let _ = std::fs::remove_file(dir.join(format!("{key}.{EXT}")));
 }
 
-/// Keep `image` for `key`. The directory is the user's alone: what is in it
-/// runs as machine code.
+fn funcs_path(dir: &Path) -> Option<PathBuf> {
+    let mut h = Sha256::new();
+    h.update(FORMAT.to_le_bytes());
+    h.update(coil_build_id::BUILD_ID.as_bytes());
+    h.update(coil_native::image_fingerprint().ok()?.as_bytes());
+    Some(dir.join(format!("{}.{FUNCS_EXT}", hex(&h.finalize()))))
+}
+
+/// The functions kept for this build of coil and this host.
+pub fn load_functions(dir: &Path) -> FuncCache {
+    let bytes = funcs_path(dir).and_then(|path| std::fs::read(path).ok());
+    bytes.map(FuncCache::decode).unwrap_or_default()
+}
+
+/// Keep what a compile added to `functions`.
+pub fn store_functions(dir: &Path, functions: &FuncCache) -> std::io::Result<()> {
+    let (Some(path), Some(bytes)) = (funcs_path(dir), functions.encode()) else { return Ok(()) };
+    write(dir, &path, &bytes)?;
+    prune(dir, FUNCS_EXT, FUNCS_KEPT);
+    Ok(())
+}
+
+/// Keep `image` for `key`.
 pub fn store(dir: &Path, key: &str, image: &[u8]) -> std::io::Result<()> {
+    write(dir, &dir.join(format!("{key}.{EXT}")), image)?;
+    prune(dir, EXT, MAX_ENTRIES);
+    Ok(())
+}
+
+/// Put `bytes` in `path`, a file of `dir`, at once. The directory is the
+/// user's alone: what is in it runs as machine code.
+fn write(dir: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    let tmp = dir.join(format!(".{key}.{}", std::process::id()));
-    std::fs::write(&tmp, image)?;
-    std::fs::rename(&tmp, dir.join(format!("{key}.{EXT}")))?;
-    prune(dir);
-    Ok(())
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
 }
 
-fn prune(dir: &Path) {
+fn prune(dir: &Path, ext: &str, keep: usize) {
     let Ok(read) = std::fs::read_dir(dir) else { return };
     let entries = read
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == EXT))
+        .filter(|p| p.extension().is_some_and(|x| x == ext))
         .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
         .collect();
-    keep_newest(entries);
+    keep_newest(entries, keep);
 }

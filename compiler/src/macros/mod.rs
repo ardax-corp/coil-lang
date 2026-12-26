@@ -263,9 +263,14 @@ pub const RT_MODULE: &str = "coil_rt";
 /// `MSG_<name>` written as the index of its text
 /// ([`common::RUNTIME_TEXTS`]).
 pub fn rt_source() -> &'static str {
-    if let Some(hooked) = RT_HOOKED.get() {
-        return hooked;
+    if let Some(flags) = RT_FLAGS.with_borrow(|f| (!f.is_empty()).then(|| f.clone())) {
+        return hooked_source(&flags);
     }
+    plain_source()
+}
+
+/// [`rt_source`] with no flag on.
+fn plain_source() -> &'static str {
     static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         let mut src = with_layout(include_str!("../prelude/rt.coil"));
         let mut names: Vec<(usize, &str)> = common::RUNTIME_TEXTS.iter().map(|(n, _)| *n).enumerate().collect();
@@ -306,7 +311,7 @@ pub const RT_HOOKS: [(&str, &str); 11] = [
 
 std::thread_local! {
     /// [`rt_source`] with the program's constants set ([`set_rt_strategy`]).
-    static RT_HOOKED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static RT_FLAGS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 static RT_COUNT_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -342,18 +347,32 @@ pub fn set_rt_strategy(memory: common::MemoryStrategy, hooks: &[&str], library: 
     if library {
         on.push("HOST_CHUNKS");
     }
-    RT_HOOKED.set(None);
-    if on.is_empty() {
-        return;
+    RT_FLAGS.set(on);
+}
+
+/// The constants [`set_rt_strategy`] turned on, which with the build of the
+/// compiler say what [`rt_source`] is.
+pub fn rt_flags() -> Vec<&'static str> {
+    RT_FLAGS.with_borrow(Clone::clone)
+}
+
+/// [`rt_source`] with `flags` on.
+fn hooked_source(flags: &[&'static str]) -> &'static str {
+    /// One package has one strategy, and a test a few.
+    static MADE: std::sync::Mutex<Vec<(Vec<&'static str>, &'static str)>> = std::sync::Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, src)) = made.iter().find(|(f, _)| f == flags) {
+        return src;
     }
-    let mut src = rt_source().to_string();
-    for flag in on {
+    let mut src = plain_source().to_string();
+    for flag in flags {
         let off = format!("const {flag} = false;");
         assert!(src.contains(&off), "`coil_rt` has no `{flag}`");
         src = src.replacen(&off, &format!("const {flag} = true;"), 1);
     }
-    // One package has one strategy.
-    RT_HOOKED.set(Some(Box::leak(src.into_boxed_str())));
+    let src: &'static str = Box::leak(src.into_boxed_str());
+    made.push((flags.to_vec(), src));
+    src
 }
 
 /// Pseudo path of the embedded [`RT_MODULE`].

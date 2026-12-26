@@ -86,6 +86,7 @@ pub(crate) enum Command {
     Targets {
         json: bool,
         build_id: bool,
+        write_runtime: Option<PathBuf>,
     },
 }
 
@@ -348,6 +349,10 @@ enum RawCommand {
         /// Print only this coil's build id (what a kit's `coil_build_id` must be)
         #[arg(long = "build-id", conflicts_with = "json")]
         build_id: bool,
+        /// Write the compiled runtime a release's `coil` carries
+        /// (`scripts/embed_runtime.py`) to FILE
+        #[arg(long = "write-runtime", value_name = "FILE", hide = true)]
+        write_runtime: Option<PathBuf>,
     },
     /// In-memory compile and dump filtered MIR / HIR / AST
     Dissect {
@@ -691,8 +696,8 @@ impl RawCli {
                 };
                 CliArgs { opt_level: mir_level.unwrap_or(cli.opt_level), ..cli }
             }
-            Some(RawCommand::Targets { json, build_id }) => cli_from(
-                Command::Targets { json, build_id },
+            Some(RawCommand::Targets { json, build_id, write_runtime }) => cli_from(
+                Command::Targets { json, build_id, write_runtime },
                 LogFlags::default(),
                 false,
                 BuildProfile::Dev,

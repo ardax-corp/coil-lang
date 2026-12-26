@@ -22,7 +22,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, Init, FuncId, FuncOrDataId, Linkage, Module, ModuleDeclarations, ModuleReloc, ModuleRelocTarget, ModuleResult, default_libcall_names};
 
 use crate::image::{Reader, Writer};
-use crate::{AotEntryPoints, Code, HashMap, Job, StdHashMap, compile_threads, compile_while, define_linked, dwarf, image, jit_isa, jit_reserve, linked_plan, runtime_surface};
+use crate::{AotEntryPoints, Code, FuncCache, Kept, HashMap, Job, StdHashMap, compile_threads, compile_while, define_linked, dwarf, func_cache, image, jit_isa, jit_reserve, linked_plan, runtime_surface};
 
 /// The C `main` [`define_coil_main`](crate::define_coil_main) defines.
 type CMain = unsafe extern "C" fn(i32, *const *const c_char) -> i32;
@@ -363,7 +363,8 @@ struct Built {
 }
 
 /// Compile `bodies` for `isa` ([`jit_coil`]).
-fn build(isa: Arc<dyn TargetIsa>, bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &[(String, String)], all_linked: bool, package: &[u8], entry: &AotEntryPoints) -> Result<Built, String> {
+#[allow(clippy::too_many_arguments)]
+fn build(isa: Arc<dyn TargetIsa>, bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &[(String, String)], all_linked: bool, package: &[u8], entry: &AotEntryPoints, cache: Option<&Arc<FuncCache>>) -> Result<Built, String> {
     if !entry.coil_runtime {
         return Err("this compiles a program on the runtime written in Coil".to_string());
     }
@@ -371,6 +372,7 @@ fn build(isa: Arc<dyn TargetIsa>, bodies: &[NativeBody], body_ids: &StdHashMap<S
     loop {
         let mut plan = linked_plan(bodies, &excluded, body_ids, entry, &isa.triple().to_string());
         plan.defer_rt = true;
+        plan.func_cache = cache.cloned();
         let refused = plan.refused.clone();
         let reserve = jit_reserve(bodies, &plan);
         let (mut module, symbols) = coil_module(isa.clone(), reserve);
@@ -385,7 +387,9 @@ fn build(isa: Arc<dyn TargetIsa>, bodies: &[NativeBody], body_ids: &StdHashMap<S
         let pending = std::mem::take(&mut *ids.rt_pending.borrow_mut());
         let reached = reached_runtime(&rec, &pending);
         let jobs: Vec<Job> = pending.into_iter().zip(reached).filter_map(|(job, r)| r.then_some(job)).collect();
-        let ((), done) = compile_while(&*isa, compile_threads(jobs.len()), |submit| jobs.into_iter().for_each(submit));
+        let target = func_cache::target_digest(&*isa);
+        let kept = cache.map(|cache| Kept { cache, named: Some((rec.declarations(), &target)) });
+        let ((), done) = compile_while(&*isa, compile_threads(jobs.len()), kept, |submit| jobs.into_iter().for_each(submit));
         for done in done {
             let func = done.map_err(|(k, why)| format!("runtime function `{}`: {why}", plan.rt_funcs[k].name))?;
             rec.define_function_bytes(func.id, func.align, &func.bytes, &func.relocs).map_err(|e| format!("cranelift: {e:?}"))?;
@@ -409,6 +413,7 @@ fn build(isa: Arc<dyn TargetIsa>, bodies: &[NativeBody], body_ids: &StdHashMap<S
 /// `opened` are the functions among `statics` whose library `bind` opens;
 /// the others are the process's.
 /// With `keep_image`, [`CoilJit::image`] holds the module for the code cache.
+/// Functions `cache` has are not compiled again.
 #[allow(clippy::too_many_arguments)]
 pub fn jit_coil(
     bodies: &[NativeBody],
@@ -419,9 +424,10 @@ pub fn jit_coil(
     package: &[u8],
     entry: &AotEntryPoints,
     keep_image: bool,
+    cache: Option<&Arc<FuncCache>>,
     bind: BindExtern<'_>,
 ) -> Result<CoilJit, String> {
-    let built = build(jit_isa()?, bodies, body_ids, statics, all_linked, package, entry)?;
+    let built = build(jit_isa()?, bodies, body_ids, statics, all_linked, package, entry, cache)?;
     let image = keep_image.then(|| encode(&built, opened)).flatten();
     let Built { mut module, symbols, compiled, refused, host_calls, debug, .. } = built;
     let unopened = bind_externs(&module, &symbols, opened, bind);
@@ -448,7 +454,7 @@ pub struct CoilImage {
 /// and into bytes that [`load_coil`] maps in another process.
 pub fn coil_image(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &[(String, String)], all_linked: bool, opened: &[(String, String)], package: &[u8], entry: &AotEntryPoints) -> Result<CoilImage, String> {
     let isa = crate::image_isa(&entry.target_cpu, entry.target.as_deref())?;
-    let built = build(isa, bodies, body_ids, statics, all_linked, package, entry)?;
+    let built = build(isa, bodies, body_ids, statics, all_linked, package, entry, None)?;
     let bytes = encode(&built, opened).ok_or("the compiled program has a relocation the package format cannot hold")?;
     let surface = missing_runtime(&built, bodies);
     let Built { compiled, refused, host_calls, .. } = built;

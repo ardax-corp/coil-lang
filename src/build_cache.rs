@@ -23,7 +23,7 @@ const FORMAT: u64 = 1;
 const MAGIC: &[u8; 8] = b"COILBLD2";
 
 /// Entries kept; the least recently used go first.
-const MAX_ENTRIES: usize = 256;
+pub(crate) const MAX_ENTRIES: usize = 256;
 
 /// `build` in the user cache root.
 pub fn dir() -> Option<PathBuf> {
@@ -198,16 +198,16 @@ fn prune(dir: &Path) {
             _ => {}
         }
     }
-    keep_newest(entries);
+    keep_newest(entries, MAX_ENTRIES);
 }
 
-/// Remove all but the newest [`MAX_ENTRIES`] of `entries`.
-pub(crate) fn keep_newest(mut entries: Vec<(std::time::SystemTime, PathBuf)>) {
-    if entries.len() <= MAX_ENTRIES {
+/// Remove all but the newest `keep` of `entries`.
+pub(crate) fn keep_newest(mut entries: Vec<(std::time::SystemTime, PathBuf)>, keep: usize) {
+    if entries.len() <= keep {
         return;
     }
     entries.sort();
-    for (_, p) in &entries[..entries.len() - MAX_ENTRIES] {
+    for (_, p) in &entries[..entries.len() - keep] {
         let _ = std::fs::remove_file(p);
     }
 }
