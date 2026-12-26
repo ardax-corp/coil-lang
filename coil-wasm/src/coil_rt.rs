@@ -1111,6 +1111,14 @@ impl<'a> RtLower<'a> {
                 self.c.i64_const(0);
                 self.set(*dest);
             }
+            // Every word is an `i64`, as in program bodies (`emit.rs`).
+            MirInst::Select { dest, cond, then, els, .. } => {
+                self.get(*then);
+                self.get(*els);
+                self.get(*cond);
+                self.c.raw(enc::I32_WRAP_I64).raw(enc::SELECT);
+                self.set(*dest);
+            }
             other => return Err(format!("{other:?} is not a runtime body's")),
         }
         let _ = f;
