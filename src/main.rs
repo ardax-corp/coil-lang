@@ -748,7 +748,7 @@ fn cmd_run(pipeline: &mut Pipeline, archive: &str, coil_argv: Option<Vec<String>
     if let Some(argv) = coil_argv {
         let key = code_cache_on().then(|| std::fs::read(archive).ok().and_then(|bytes| code_cache::coil_key(&bytes))).flatten();
         if let Some(key) = &key {
-            package_app::jit::run_cached(pipeline, key, &argv, &[]);
+            package_app::jit::run_cached(pipeline, "", key, &argv, &[]);
         }
         package_app::jit::run_archive(pipeline, &loaded, decoded.0, decoded.1, &argv, key);
     }
@@ -1036,7 +1036,7 @@ fn main() {
                             && let Some(hit) = cache.as_ref().and_then(BuildCache::load)
                             && let Some(key) = code_cache::coil_key(&hit.archive)
                         {
-                            package_app::jit::run_cached(&mut pipeline, &key, &argv, &hit.report);
+                            package_app::jit::run_cached(&mut pipeline, &filename, &key, &argv, &hit.report);
                         }
                         let store = |pipeline: &Pipeline, archive: &[u8]| {
                             if let Some(cache) = &cache {

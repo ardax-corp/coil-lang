@@ -74,7 +74,7 @@ pub fn runtime_imports(bytes: &[u8], names: &[&str]) -> Result<Surface, String> 
     Ok(surface)
 }
 
-fn body_of(symbol: &str, names: &[&str]) -> String {
+pub(crate) fn body_of(symbol: &str, names: &[&str]) -> String {
     for prefix in ["coil_impl_", "coil_entry_", "coil_pad_"] {
         if let Some(i) = symbol.strip_prefix(prefix).and_then(|i| i.parse::<usize>().ok())
             && let Some(name) = names.get(i)

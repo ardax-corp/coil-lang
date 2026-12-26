@@ -40,7 +40,7 @@ const USE_RUST: &str = "run it without `--runtime coil` to use the Rust runtime"
 /// The link of a program run in this process: the host, no library.
 fn in_process() -> LinkInputs {
     LinkInputs {
-        aot: true,
+        aot: false,
         no_aot: false,
         runtime: RuntimeKind::Coil,
         wasm_coil: false,
@@ -64,6 +64,14 @@ fn refuse(pipeline: &mut Pipeline, why: &str) -> ! {
     eprintln!("error: {why}");
     eprintln!("  help: {USE_RUST}");
     exit(1);
+}
+
+/// Opens the libraries of the program in `filename` for its code to call,
+/// as the grants on the command line allow.
+fn opener<'a>(pipeline: &'a Pipeline, filename: &'a str) -> impl FnMut(&str, &str) -> Result<usize, String> + 'a {
+    let base = std::path::Path::new(filename).parent().filter(|p| !p.as_os_str().is_empty()).map(std::path::Path::to_path_buf);
+    let mut libraries = machine::OpenLibraries::new(super::library_gate(pipeline), base, pipeline.ffi_search_path_bufs());
+    move |library, symbol| libraries.symbol(library, symbol)
 }
 
 /// What keeps a program's archive in the build cache.
@@ -133,17 +141,17 @@ pub fn run_source(pipeline: &mut Pipeline, filename: &str, argv: &[String], stor
         Ok(inputs) => inputs,
         Err(e) => refuse(pipeline, &e),
     };
-    run(pipeline, &all, inputs, &program.strings, argv, key)
+    run(pipeline, filename, &all, inputs, &program.strings, argv, key)
 }
 
 /// Run the module the code cache keeps under `key` with `argv`, first
 /// repeating `report`, the warnings of the compile it stands for. `false`
 /// when there is none that loads (a damaged entry goes): the caller
 /// compiles.
-pub fn run_cached(pipeline: &mut Pipeline, key: &str, argv: &[String], report: &[u8]) -> bool {
+pub fn run_cached(pipeline: &mut Pipeline, filename: &str, key: &str, argv: &[String], report: &[u8]) -> bool {
     let Some(dir) = crate::code_cache::dir() else { return false };
     let Some(image) = crate::code_cache::load(&dir, key) else { return false };
-    let jit = match coil_native::load_coil(&image) {
+    let jit = match coil_native::load_coil(&image, &mut opener(pipeline, filename)) {
         Ok(jit) => jit,
         Err(e) => {
             eprintln!("warning: cached code for this program does not load ({e}); compiling it again");
@@ -230,21 +238,21 @@ pub fn run_archive(pipeline: &mut Pipeline, loaded: &coil_cli::LoadedArchive, bo
         // small bodies in place, as an optimized package does.
         inline_runtime: true,
     };
-    run(pipeline, &all, AotInputs { pcs, linked, all_linked: true, entry }, &loaded.strings, argv, key)
+    run(pipeline, "", &all, AotInputs { pcs, linked, all_linked: true, opened: Vec::new(), entry }, &loaded.strings, argv, key)
 }
 
 /// Compile `bodies` (the program's, its start and the runtime's) with
 /// `inputs` in memory and run its `main` (`strings`: the program's string
 /// table): the process ends with the program's status. A module that runs
-/// goes to the code cache under `key`.
-fn run(pipeline: &mut Pipeline, bodies: &[NativeBody], inputs: AotInputs, strings: &[String], argv: &[String], key: Option<String>) -> ! {
-    let AotInputs { pcs, linked, all_linked, entry } = inputs;
+/// goes to the code cache under `key`. `filename`: the program's source.
+fn run(pipeline: &mut Pipeline, filename: &str, bodies: &[NativeBody], inputs: AotInputs, strings: &[String], argv: &[String], key: Option<String>) -> ! {
+    let AotInputs { pcs, linked, all_linked, opened, entry } = inputs;
     if !entry.main {
         refuse(pipeline, "the program has no `main` to run");
     }
     let (uses_ffi, _) = compiler::native_mir::ffi_use(bodies, strings);
     let package = linked_package(&[], None, if uses_ffi { PACKAGE_FLAG_USES_FFI } else { 0 }, ARCHIVE_VERSION);
-    let mut jit = match coil_native::jit_coil(bodies, &pcs, &linked, all_linked, &package, &entry, key.is_some()) {
+    let mut jit = match coil_native::jit_coil(bodies, &pcs, &linked, all_linked, &opened, &package, &entry, key.is_some(), &mut opener(pipeline, filename)) {
         Ok(jit) => jit,
         Err(e) => refuse(pipeline, &format!("native code for the program failed ({e})")),
     };
@@ -252,7 +260,7 @@ fn run(pipeline: &mut Pipeline, bodies: &[NativeBody], inputs: AotInputs, string
         eprintln!("native: {} functions compiled on the Coil runtime", jit.compiled.len());
     }
     let image = jit.image.take();
-    let runs = jit.unbound.is_empty() && jit.refused.is_empty() && gap_report(&Default::default(), &jit.host_calls, &[]).is_none();
+    let runs = jit.unbound.is_empty() && jit.unopened.is_empty() && jit.refused.is_empty() && gap_report(&Default::default(), &jit.host_calls, &[]).is_none();
     if let (true, Some(key), Some(dir), Some(image)) = (runs, key, crate::code_cache::dir(), image) {
         // A run that cannot keep its code still runs.
         let _ = crate::code_cache::store(&dir, &key, &image);
@@ -272,6 +280,9 @@ fn start(pipeline: &mut Pipeline, jit: coil_native::CoilJit, argv: &[String]) ->
     if !c.is_empty() {
         let names: Vec<&str> = c.iter().map(|s| s.as_str()).collect();
         refuse(pipeline, &format!("the program calls C functions this process does not have: {}", names.join(", ")));
+    }
+    if !jit.unopened.is_empty() {
+        refuse(pipeline, &jit.unopened.join("; "));
     }
     if let Some(&k) = TEST_CASE.get()
         && let Err(e) = jit.select_case(k)

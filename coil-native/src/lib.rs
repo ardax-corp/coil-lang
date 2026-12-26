@@ -22,7 +22,7 @@ pub mod runtime_surface;
 pub mod section;
 
 pub use image::load as load_image;
-pub use coil_jit::{CoilJit, jit_coil, load_coil};
+pub use coil_jit::{BindExtern, CoilImage, CoilJit, coil_image, is_coil_image, jit_coil, load_coil};
 
 use std::any::Any;
 use std::collections::HashMap as StdHashMap;
@@ -2039,6 +2039,17 @@ fn baseline_cpu(triple: &target_lexicon::Triple) -> &'static [&'static str] {
 /// The ISA native code is compiled for here: what a code image is only good
 /// for, along with the build that made it.
 fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+    mapped_isa(&cranelift_native::builder().map_err(|e| e.to_string())?)
+}
+
+/// The ISA of a program another process maps ([`coil_image`]): what
+/// [`aot_isa`] compiles for, as code the JIT's loader places.
+fn image_isa(cpu: &TargetCpu, target: Option<&str>) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+    mapped_isa(&aot_isa_builder(cpu, target)?)
+}
+
+/// `builder`'s ISA for code a [`JITModule`] places in memory.
+fn mapped_isa(builder: &cranelift_codegen::isa::Builder) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     let mut flags = settings::builder();
     flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
     flags.set("enable_verifier", VERIFY_CLIF).map_err(|e| e.to_string())?;
@@ -2047,7 +2058,7 @@ fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     flags.set("enable_pinned_reg", "true").map_err(|e| e.to_string())?;
     stack_probes(&mut flags)?;
     wide_returns(&mut flags)?;
-    aligned_isa(&cranelift_native::builder().map_err(|e| e.to_string())?, flags)
+    aligned_isa(builder, flags)
 }
 
 /// The ISA `builder` makes with `flags`, which starts every function on a

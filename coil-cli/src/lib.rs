@@ -220,6 +220,49 @@ pub fn run_linked_package(package: &[u8], ffi: Option<&FfiLink>) -> Option<bool>
     run_package(package, exe, machine::native::aot_host_natives(), ffi, |_, _| Ok(()))
 }
 
+/// A program on the runtime written in Coil that `coil package --no-aot`
+/// appended to this executable.
+#[cfg(not(target_family = "wasm"))]
+pub struct EmbeddedImage {
+    /// Its compiled code.
+    pub code: Vec<u8>,
+    /// The C libraries its native lock pins, from the natives cache, beside
+    /// the executable or in its `lib/`.
+    pub libraries: machine::OpenLibraries,
+}
+
+/// The compiled program appended to this executable (`is_code` tells one
+/// from an archive). `Ok(None)`: there is none; `Err`: it cannot start.
+#[cfg(not(target_family = "wasm"))]
+pub fn embedded_image(is_code: impl FnOnce(&[u8]) -> bool) -> Result<Option<EmbeddedImage>, String> {
+    let Some(exe) = std::env::current_exe().ok() else { return Ok(None) };
+    let Some(data) = std::fs::read(&exe).ok() else { return Ok(None) };
+    let Some(trailer) = read_package_trailer(&data) else { return Ok(None) };
+    let Some(code) = embedded_archive_slice(&data, trailer).filter(|code| is_code(code)) else { return Ok(None) };
+    check_package_version(trailer)?;
+    let mut search = Vec::new();
+    let gate = native_lock_start(&data, trailer, &mut search).unwrap_or_else(DloadGate::deny_all);
+    search.extend(beside(&exe));
+    Ok(Some(EmbeddedImage { code: code.to_vec(), libraries: machine::OpenLibraries::new(gate, None, search) }))
+}
+
+/// Where a packaged executable finds libraries that ship with it.
+fn beside(exe: &Path) -> Vec<PathBuf> {
+    exe.parent().map_or_else(Vec::new, |dir| vec![dir.to_path_buf(), dir.join("lib")])
+}
+
+/// Whether this runner reads packages of `trailer`'s version.
+fn check_package_version(trailer: PackageTrailer) -> Result<(), String> {
+    if archive_version_compatible(trailer.archive_version, ARCHIVE_VERSION) {
+        return Ok(());
+    }
+    Err(format!(
+        "embedded archive version {} does not match this runner ({}); rebuild with `coil package`",
+        format_archive_version(trailer.archive_version),
+        format_archive_version(ARCHIVE_VERSION)
+    ))
+}
+
 /// If this process is a packaged JIT runner, run the program appended to it,
 /// `Some(panicked)`. It makes its native code at start:
 /// `prepare` takes the archive's MIR and resolved policy and installs code for the
@@ -323,14 +366,7 @@ fn package_start(
     let Some(trailer) = read_package_trailer(data) else { return Ok(None) };
     let Some(archive) = embedded_archive_slice(data, trailer) else { return Ok(None) };
 
-    if !archive_version_compatible(trailer.archive_version, ARCHIVE_VERSION) {
-        return Err(format!(
-            "embedded archive version {} does not match this runner ({}); rebuild with `coil package`",
-            format_archive_version(trailer.archive_version),
-            format_archive_version(ARCHIVE_VERSION)
-        ));
-    }
-
+    check_package_version(trailer)?;
     let loaded = match load_archive_bytes(archive) {
         Ok(ok) => ok,
         Err(LoadErr::Version(v)) => {
@@ -354,10 +390,7 @@ fn package_start(
     };
 
     // Prefer cache dirs, then $ORIGIN and $ORIGIN/lib.
-    if let Some(parent) = exe.parent() {
-        ffi_search_paths.push(parent.to_path_buf());
-        ffi_search_paths.push(parent.join("lib"));
-    }
+    ffi_search_paths.extend(beside(exe));
 
     prepare(&loaded.native_mir, loaded.memory).map_err(|msg| format!("error: {msg}"))?;
     Ok(Some(program_start(&loaded, Some(exe), ffi_search_paths, dload_gate, host_natives, ffi.map(|f| f.hook))))
@@ -527,7 +560,7 @@ pub fn resolve_default_runner() -> Result<PathBuf, String> {
 /// Marker `coil-embed` keeps in its image so `coil package` can tell a real
 /// runner from any other binary. Stored reversed here so this crate's own
 /// rodata never contains it: only `coil-embed` holds it forwards.
-const RUNNER_MARKER_REVERSED: &[u8] = b"1v:rennur-debme-lioc";
+const RUNNER_MARKER_REVERSED: &[u8] = b"2v:rennur-debme-lioc";
 
 /// Whether `bytes` is a `coil-embed` image (it carries [`RUNNER_MARKER_REVERSED`] forwards).
 pub fn is_coil_embed_runner(bytes: &[u8]) -> bool {
