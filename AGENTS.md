@@ -61,7 +61,7 @@ Codegen / match: `.claude/skills/coil-contributor/reference.md`.
 
 ## Binaries
 
-`cargo build` builds `coil` + `coil-debug` / `coil-dissect` / `coil-doc` / `coil-fmt` / `coil-lsp` / `coil-test` / `coil-verify` / `coil-embed`, and the static libraries `libcoil.a` (`coil-rt`, the Rust runtime `coil package --runtime rust` links) and `coil-load` (a host application that loads `.ccoil` on the JIT, `docs/internals/embedding.md`). `coil doc` re-execs `coil-doc` (docs/internals/coil-doc.md). `coil test` re-execs `coil-test` and `coil mutate` re-execs `coil-test mutate` (test-only features live there, never in `coil`). `coil-embed` is the JIT runner for packaged apps (`coil package --no-aot`).
+`cargo build` builds `coil` + `coil-debug` / `coil-dissect` / `coil-doc` / `coil-fmt` / `coil-lsp` / `coil-test` / `coil-verify` / `coil-embed`, and the static libraries `libcoil.a` (`coil-rt`, the Rust runtime `coil package --runtime rust` links) and `coil-load` (a host application that loads a `.ccoil`'s compiled code, `docs/internals/embedding.md`). `coil doc` re-execs `coil-doc` (docs/internals/coil-doc.md). `coil test` re-execs `coil-test` and `coil mutate` re-execs `coil-test mutate` (test-only features live there, never in `coil`). `coil-embed` is the runner for packaged apps (`coil package --no-aot`).
 
 ## Commands (reference; CI runs these)
 

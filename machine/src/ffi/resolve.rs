@@ -295,6 +295,37 @@ pub fn resolve_library(
     })
 }
 
+/// The C libraries of a program whose code this process maps, opened as its
+/// functions are bound and open for the rest of the process.
+#[cfg(not(target_family = "wasm"))]
+pub struct OpenLibraries {
+    gate: DloadGate,
+    base_dir: Option<PathBuf>,
+    search_paths: Vec<PathBuf>,
+    open: std::collections::HashMap<String, Result<&'static Library, String>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl OpenLibraries {
+    /// Libraries `gate` lets this process open, looked for as
+    /// [`resolve_library`] does.
+    pub fn new(gate: DloadGate, base_dir: Option<PathBuf>, search_paths: Vec<PathBuf>) -> Self {
+        Self { gate, base_dir, search_paths, open: std::collections::HashMap::new() }
+    }
+
+    /// The address of `symbol` in `library` (as its `extern` block names it).
+    pub fn symbol(&mut self, library: &str, symbol: &str) -> Result<usize, String> {
+        let (gate, base, search) = (&self.gate, self.base_dir.as_deref(), &self.search_paths);
+        let opened = self.open.entry(library.to_string()).or_insert_with(|| {
+            let lib = resolve_library(library, base, search, gate).map_err(|e| e.to_string())?;
+            // Mapped code calls into it until the process ends.
+            Ok(&**Box::leak(Box::new(lib)))
+        });
+        let lib = (*opened).as_ref().map_err(String::clone)?;
+        super::resolve_symbol(lib, symbol).map(|at| at as usize).map_err(|e| format!("library `{library}`: {e}"))
+    }
+}
+
 /// The C library the process runs on: on Unix the process itself (its
 /// global symbols include libc's), on Windows the C runtime DLL.
 #[cfg(not(target_family = "wasm"))]

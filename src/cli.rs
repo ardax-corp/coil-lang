@@ -284,17 +284,18 @@ enum RawCommand {
         /// Fail if required shared libraries are missing
         #[arg(long)]
         check_native: bool,
-        /// Package the JIT runner with the program instead of linking native
-        /// code for it (the default links an AOT executable with `cc`); with
-        /// `--target wasm32-wasip1`, leave every body on the interpreter
+        /// Append the compiled program to the `coil-embed` runner, which
+        /// maps it at start, instead of linking an executable (the default
+        /// links one with `cc`); with `--target wasm32-wasip1`, leave every
+        /// body on the interpreter
         #[arg(long)]
         no_aot: bool,
-        /// The runtime the AOT code links: `coil` (default) the one written
+        /// The runtime the program runs on: `coil` (default) the one written
         /// in Coil, in the same object, or `rust` the runtime library
         /// (`libcoil.a`), which can also open C libraries at run time
         /// For `--target wasm32-wasip1` the default is the wasm runner;
         /// `--runtime coil` makes a module of compiled code alone
-        #[arg(long, value_name = "RUNTIME", value_enum, conflicts_with_all = ["runner", "no_aot"])]
+        #[arg(long, value_name = "RUNTIME", value_enum)]
         runtime: Option<crate::package_app::RuntimeKind>,
         /// What to write: `exe` (default) an executable, `obj` a relocatable
         /// object holding the program, `lib` a static library holding the
@@ -886,6 +887,9 @@ impl RawCli {
                 });
                 if target.os == crate::target::Os::Emscripten && runtime == Some(crate::package_app::RuntimeKind::Coil) {
                     return Err("`--runtime coil` builds a WASI module; for wasm32-unknown-emscripten leave it out to package the wasm runner".into());
+                }
+                if wasm && runtime.is_some() && (no_aot || runner.is_some()) {
+                    return Err("`--runtime` cannot be used with `--no-aot` or `--runner` for a wasm target: they package the wasm runner".into());
                 }
                 if runtime == Some(crate::package_app::RuntimeKind::Rust) {
                     warn_rust_runtime();

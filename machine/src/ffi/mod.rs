@@ -47,6 +47,8 @@ pub use resolve::{
     DLOAD_PRODUCTION_STEMS, dload_request_stem, is_libc_alias, is_production_dload_stem,
     library_candidates, platform_shared_lib_filename, resolve_library,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use resolve::OpenLibraries;
 pub use stub::{CallStub, StubMaker, StubSig, ThunkMaker, ThunkState, coil_ffi_thunk_entry, install_call_stubs};
 #[cfg(target_family = "wasm")]
 pub use stub::install_wasm_link;

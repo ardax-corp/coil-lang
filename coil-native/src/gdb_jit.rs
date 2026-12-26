@@ -1,6 +1,6 @@
 //! The GDB JIT interface (docs/internals/embedding.md, phase 6): a program
 //! a host loads registers an in-memory object with its DWARF
-//! ([`crate::dwarf::jit_image`]), so gdb, and lldb where its JIT loader is
+//! ([`crate::dwarf::DebugImage`]), so gdb, and lldb where its JIT loader is
 //! on, show Coil function names and source lines in loaded code, and drop
 //! them when a reload frees the code.
 //!

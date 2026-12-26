@@ -996,7 +996,7 @@ checked add.
 ## AOT `coil package`
 
 `coil package` links a native executable by default (`--no-aot` or `--runner` package
-the [JIT runner](#jit-runner) instead):
+the [runner](#runner) instead):
 
 This is a build for the host. `--target TRIPLE` builds for another one: the ISA from the
 triple, and a link with lld and that target's kit instead of `cc`
@@ -1116,18 +1116,19 @@ repeat run loads it: 482 ms becomes 9 ms there. `--no-build-cache` skips it. Nei
 if the code does not fit one. CI's `native` cell runs the corpus so, and the rc-check cell runs
 `memory` so: any program a cache hit would break fails there.
 
-### JIT runner
+### Runner
 
-`coil-embed` is the runtime and Cranelift, with no parser or linker. `coil package
---no-aot` appends the program with its MIR section after the runner's image, and the
-runner JITs it at start (`coil_native::install_section`, through
-`coil_cli::try_run_embedded_with`) and runs it
-on the driver. Nothing about it needs `cc`, so it is what a host that cannot link gets.
-`coil package` compiles the MIR once itself, so a body that does not compile fails
-there and not on the target. An AOT package has no section: its code is in the
-executable.
+`coil-embed` maps code and runs it. `coil package --no-aot` compiles the program with
+the runtime written in Coil, as `coil FILE` does but for the target and the CPUs of
+`--target-cpu`, and appends the module (`coil_native::coil_image`) after the runner's
+image. At start the runner maps it (`coil_cli::embedded_image`, `coil_native::load_coil`),
+opens the libraries the package's native lock names, and calls its `main`; nothing is
+compiled. Nothing about it needs `cc`, so it is what a host that cannot link gets. A body
+that does not compile fails the package. An AOT package has its code in the executable.
 
-A program pays the JIT at every start (a few ms for a small one).
+With `--runtime rust` (deprecated) the runner carries the program's MIR instead and JITs it
+at every start, on the Rust runtime (`coil_native::install_section`,
+`coil_cli::try_run_embedded_with`).
 
 ### Size and speed
 

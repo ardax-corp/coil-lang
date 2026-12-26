@@ -389,7 +389,7 @@ memory natives (`st_service`).
   look in the executable's `lib/`.
   A program that names a system library
   of another system is refused, where the Rust runtime panics at start.
-- `coil_runtime_load` belongs to the JIT and is not in such a library.
+- `coil_runtime_load` is `coil-load`'s and not in such a library.
 - Of the variables the Rust runtime reads it knows `COIL_HASH_SEED`,
   `COIL_BACKTRACE` and `COIL_MAX_WORKER_THREADS`. The rest report on or check that runtime
   (`COIL_NATIVE_STATS`, `COIL_RC_LEAKS`, `COIL_ROOT_PARITY`): package with
@@ -404,15 +404,12 @@ memory natives (`st_service`).
 - AArch64 Linux has run under qemu only. On Windows only the MinGW target is
   tested.
 - The JIT runs on this runtime by default
-  ([On the JIT](#on-the-jit)): it calls no C library but the process's
-  (a program that needs another goes to the Rust runtime after a note),
-  compiles the runtime functions the program reaches at a cold start (about
-  0.3 to 0.4 s on top of the program; a cached module starts at once) and
-  runs one program per process. `coil-embed` (`--no-aot`) and `coil-load`
-  stay on the Rust runtime: building this module needs the runtime's MIR and
-  the module-building code of `coil` (`src/package_app`) in their crates, and
-  their C API (`coil_cli::embed_api!`) dispatches on `machine::Embedded`, where
-  each module here has its own `coil_runtime_*` functions. The MIR
+  ([On the JIT](#on-the-jit)): it compiles the runtime functions the program
+  reaches at a cold start (about 0.3 to 0.4 s on top of the program; a cached
+  module starts at once) and runs one program per process. `coil package
+  --no-aot` and `coil compile` keep that module in the package and the
+  archive ([Runner](native.md#runner), [embedding.md](embedding.md), phase 4),
+  where `coil-embed` and `coil-load` map it. The MIR
   interpreter keeps the Rust runtime; `coil test` takes this one with
   `--runtime coil` ([coil test](#coil-test)).
 - Object layouts are shared: a layout change is a separate, archive-versioned

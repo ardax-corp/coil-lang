@@ -22,7 +22,7 @@ pub mod runtime_surface;
 pub mod section;
 
 pub use image::load as load_image;
-pub use coil_jit::{CoilJit, jit_coil, load_coil};
+pub use coil_jit::{process_function, BindExtern, CoilImage, CoilJit, coil_image, is_coil_image, jit_coil, load_coil};
 
 use std::any::Any;
 use std::collections::HashMap as StdHashMap;
@@ -103,8 +103,6 @@ impl NativeProgram {
 /// dropped from here on, which is why it may cross threads.
 struct Code {
     module: ManuallyDrop<JITModule>,
-    /// The code's debug info, registered with a debugger until the code goes.
-    debug: Option<gdb_jit::Registration>,
 }
 
 // SAFETY: nothing reads the module after it is built; `drop` has it alone.
@@ -114,18 +112,12 @@ unsafe impl Sync for Code {}
 
 impl Code {
     fn keep(module: JITModule) -> Arc<dyn Any + Send + Sync> {
-        Self::keep_with(module, None)
-    }
-
-    fn keep_with(module: JITModule, debug: Option<gdb_jit::Registration>) -> Arc<dyn Any + Send + Sync> {
-        Arc::new(Self { module: ManuallyDrop::new(module), debug })
+        Arc::new(Self { module: ManuallyDrop::new(module) })
     }
 }
 
 impl Drop for Code {
     fn drop(&mut self) {
-        // The debugger lets go of the code before it goes.
-        drop(self.debug.take());
         // SAFETY: this was the last handle, so no runtime can enter the code,
         // and `module` is not used again.
         unsafe { ManuallyDrop::take(&mut self.module).free_memory() };
@@ -148,7 +140,7 @@ pub fn jit(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>) -> Result<
             None => Err("the code did not fit a code image".to_string()),
         };
     }
-    jit_with(bodies, body_ids, &[], false, None, false).map(|(p, _)| p)
+    jit_with(bodies, body_ids, false, false)
 }
 
 /// [`jit`], counting each compiled function's spills and reloads into
@@ -157,7 +149,7 @@ pub fn jit(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>) -> Result<
 /// function to find them. On a target [`spills_counted`] rejects, nothing is
 /// counted.
 pub fn jit_counting_spills(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>) -> Result<NativeProgram, String> {
-    jit_with(bodies, body_ids, &[], false, None, spills_counted()).map(|(p, _)| p)
+    jit_with(bodies, body_ids, false, spills_counted())
 }
 
 /// Whether [`jit_counting_spills`] counts on this host: x86-64 with the
@@ -261,7 +253,7 @@ fn forced_refusals(bodies: &[NativeBody]) -> HashMap<usize, String> {
 /// [`jit`], with [`NativeProgram::image`] for [`load_image`] when every body
 /// compiled and the code fits an image.
 pub fn jit_keeping_image(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>) -> Result<NativeProgram, String> {
-    jit_with(bodies, body_ids, &[], true, None, false).map(|(p, _)| p)
+    jit_with(bodies, body_ids, true, false)
 }
 
 /// The strategy's runtime entries for an engine that interprets `bodies`
@@ -282,7 +274,7 @@ pub fn strategy_entries(bodies: &[NativeBody]) -> Vec<NativeEntry> {
     if let Some((_, entry)) = entries.iter().find(|(k, _)| *k == key) {
         return entry.clone();
     }
-    let entry = jit_with(&hooks, &StdHashMap::new(), &[], false, None, false).ok().map(|(program, _)| {
+    let entry = jit_with(&hooks, &StdHashMap::new(), false, false).ok().map(|program| {
         let entry = program.entries.into_iter().filter(|e| machine::native::STRATEGY_PCS.contains(&e.pc)).collect::<Vec<_>>();
         // Its code runs for the rest of the process.
         std::mem::forget(program.keep);
@@ -292,45 +284,18 @@ pub fn strategy_entries(bodies: &[NativeBody]) -> Vec<NativeEntry> {
     entry
 }
 
-/// [`jit`] with C entries for `exports`: each one's name and address. With
-/// `debug`, the code's DWARF goes to a debugger ([`gdb_jit`]).
-fn jit_with(
-    bodies: &[NativeBody],
-    body_ids: &StdHashMap<String, u32>,
-    exports: &[common::ExportedFn],
-    keep_image: bool,
-    debug: Option<&common::ProgramDebug>,
-    count_spills: bool,
-) -> Result<(NativeProgram, Vec<(String, usize)>), String> {
+/// [`jit`], with the code image and the spill counts when asked for.
+fn jit_with(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, keep_image: bool, count_spills: bool) -> Result<NativeProgram, String> {
     // A body `plan` admits may still fail to lower; its callers already
     // name it, so leave it out and build the module again. Each attempt
     // reports every body that failed, so the attempts are few (#3180).
     let mut excluded = forced_refusals(bodies);
     loop {
-        match jit_once(bodies, body_ids, &excluded, exports, keep_image, debug, count_spills)? {
-            Attempt::Done(program, entries) => return Ok((program, entries)),
+        match jit_once(bodies, body_ids, &excluded, keep_image, count_spills)? {
+            Attempt::Done(program) => return Ok(program),
             Attempt::Without(failed) => excluded.extend(failed),
         }
     }
-}
-
-/// A program a host application loads (`.ccoil`, docs/internals/embedding.md,
-/// phase 4): its code, which every body of the archive's native MIR
-/// `section` compiles to and which lives as long as the last runtime on it,
-/// and the C entry of each of its `exports`, by name. The code's function
-/// names and source lines (from `debug`) go to a debugger for as long as the
-/// code lives (phase 6).
-pub fn jit_loaded(section: &[u8], memory: common::MemoryStrategy, exports: &[common::ExportedFn], debug: &common::ProgramDebug) -> Result<machine::embed::LoadedCode, String> {
-    if section.is_empty() {
-        return Err("the archive carries no native MIR, rebuild it".to_string());
-    }
-    let (bodies, pcs) = compiler::native_mir::archive::decode_executable(section, memory)?;
-    let (program, entries) = jit_with(&bodies, &pcs, exports, false, Some(debug), false)?;
-    if let Some((name, why)) = program.refused.first() {
-        return Err(format!("`{name}` cannot compile to native code: {why}"));
-    }
-    let code = machine::native::NativeCode::new(program.entries, program.sites).with_complete(true).with_keep(program.keep);
-    Ok((Arc::new(code), entries))
 }
 
 /// JIT an archive's native MIR section for the coming run, for a host with
@@ -430,13 +395,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
         let mut product = module.finish();
         pad_text(&mut product.object);
         if let Some(debug) = &entry.debug {
-            let names = debug_names(bodies, &ids);
-            let mut funcs: Vec<dwarf::DebugFunc<_>> = ids
-                .lines
-                .take()
-                .into_iter()
-                .filter_map(|f| Some(dwarf::DebugFunc { at: product.function_symbol(f.id), name: names.get(&f.id)?.clone(), len: f.len, lines: f.lines, frame: f.frame, locals: debug_func_locals(bodies, &ids, f.id, f.labels, debug) }))
-                .collect();
+            let mut funcs: Vec<_> = debug_funcs(bodies, &ids, debug).into_iter().map(|f| f.placed(|id| product.function_symbol(FuncId::from_u32(id)))).collect();
             funcs.sort_by(|a, b| a.name.cmp(&b.name));
             dwarf::write(&mut product.object, &funcs, debug, cie)?;
         }
@@ -683,6 +642,16 @@ const TEXT_LINE: u64 = 64;
 fn pad_text(object: &mut cranelift_object::object::write::Object<'_>) {
     let text = object.section_id(cranelift_object::object::write::StandardSection::Text);
     object.append_section_data(text, &[], TEXT_LINE);
+}
+
+/// What a debugger is told of each compiled function of `bodies`, by the
+/// number of its id.
+fn debug_funcs(bodies: &[NativeBody], ids: &Ids, debug: &common::ProgramDebug) -> Vec<dwarf::DebugFunc<u32>> {
+    let names = debug_names(bodies, ids);
+    let funcs = ids.lines.take().into_iter();
+    funcs
+        .filter_map(|f| Some(dwarf::DebugFunc { at: f.id.as_u32(), name: names.get(&f.id)?.clone(), len: f.len, lines: f.lines, frame: f.frame, locals: debug_func_locals(bodies, ids, f.id, f.labels, debug) }))
+        .collect()
 }
 
 /// The named locals of function `id` (a body's own code; none for its pad
@@ -1640,13 +1609,14 @@ fn declare_export_call<M: Module>(module: &mut M) -> Result<FuncId, String> {
 }
 
 /// The C functions a host calls on the runtime written in Coil
-/// ([`common::RUNTIME_EMBED_ENTRIES`]): each calls its body on its words.
+/// ([`common::RUNTIME_EMBED_ENTRIES`]) and those of the loader of programs:
+/// each calls its body on its words.
 fn define_embed_api<M: Module>(module: &mut M, ids: &Ids) -> Result<(), String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
-    for &(symbol, body, n) in common::RUNTIME_EMBED_ENTRIES {
+    for &(symbol, body, n) in common::RUNTIME_EMBED_ENTRIES.iter().chain(common::RUNTIME_LOADER_ENTRIES) {
         let id = ids.rt_ids.borrow().get(body).copied().ok_or_else(|| format!("the runtime written in Coil has no `{body}`"))?;
         let mut sig = module.make_signature();
         sig.params.extend((0..n).map(|_| AbiParam::new(types::I64)));
@@ -1681,6 +1651,10 @@ fn define_exports<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &
         let pc = *body_ids.get(&x.function).ok_or_else(|| format!("`extern fn {}` has no body", x.symbol))?;
         let word = x.sig.encode().ok_or_else(|| format!("`extern fn {}` has no C signature", x.symbol))?;
         let sig = export_signature(module, &x.sig);
+        // Defined here, it would take the calls meant for the other one.
+        if module.get_name(&x.symbol).is_some() {
+            return Err(format!("`extern fn {0}` has the name of a C function the program or its runtime calls: rename it", x.symbol));
+        }
         let id = module.declare_function(&x.symbol, Linkage::Export, &sig).map_err(e)?;
         ctx.func.signature = sig;
         let callee = module.declare_func_in_func(export_call, &mut ctx.func);
@@ -1932,8 +1906,8 @@ fn static_symbol_table<M: Module>(module: &mut M, statics: &[(String, String)]) 
 }
 
 enum Attempt {
-    /// The program and its exports' C entries.
-    Done(NativeProgram, Vec<(String, usize)>),
+    /// The program.
+    Done(NativeProgram),
     /// These bodies do not lower: try again without them.
     Without(Vec<(usize, String)>),
 }
@@ -2043,6 +2017,17 @@ fn baseline_cpu(triple: &target_lexicon::Triple) -> &'static [&'static str] {
 /// The ISA native code is compiled for here: what a code image is only good
 /// for, along with the build that made it.
 fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+    mapped_isa(&cranelift_native::builder().map_err(|e| e.to_string())?)
+}
+
+/// The ISA of a program another process maps ([`coil_image`]): what
+/// [`aot_isa`] compiles for, as code the JIT's loader places.
+fn image_isa(cpu: &TargetCpu, target: Option<&str>) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+    mapped_isa(&aot_isa_builder(cpu, target)?)
+}
+
+/// `builder`'s ISA for code a [`JITModule`] places in memory.
+fn mapped_isa(builder: &cranelift_codegen::isa::Builder) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     let mut flags = settings::builder();
     flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
     flags.set("enable_verifier", VERIFY_CLIF).map_err(|e| e.to_string())?;
@@ -2051,7 +2036,7 @@ fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     flags.set("enable_pinned_reg", "true").map_err(|e| e.to_string())?;
     stack_probes(&mut flags)?;
     wide_returns(&mut flags)?;
-    aligned_isa(&cranelift_native::builder().map_err(|e| e.to_string())?, flags)
+    aligned_isa(builder, flags)
 }
 
 /// The ISA `builder` makes with `flags`, which starts every function on a
@@ -2117,25 +2102,20 @@ fn jit_once(
     bodies: &[NativeBody],
     body_ids: &StdHashMap<String, u32>,
     excluded: &HashMap<usize, String>,
-    exports: &[common::ExportedFn],
     keep_image: bool,
-    debug: Option<&common::ProgramDebug>,
     count_spills: bool,
 ) -> Result<Attempt, String> {
     let mut plan = plan_without(bodies, excluded, body_ids);
     plan.count_spills = count_spills;
     // The extended call record is private to this JIT and runtime.
-    // Never bake it into an image, object file or embedded export.
-    plan.wait_records = !keep_image && exports.is_empty() && debug.is_none();
-    // As for an AOT library: the host may call an export from inside any C
-    // call Coil makes.
-    plan.ffi_callbacks |= !exports.is_empty();
+    // Never bake it into an image or object file.
+    plan.wait_records = !keep_image;
     let refused = plan.refused.clone();
     // With no body to compile, the strategy's entries still compile when
     // the program carries its hooks ([`strategy_entries`]).
     if plan.compile.is_empty() && !bodies.iter().any(|b| compiler::macros::is_memory_hook(&b.name)) {
         let program = NativeProgram { entries: Vec::new(), compiled: Vec::new(), refused, sites: Vec::new(), image: None, spills: Vec::new(), keep: Arc::new(()) };
-        return Ok(Attempt::Done(program, Vec::new()));
+        return Ok(Attempt::Done(program));
     }
 
     let reserve = jit_reserve(bodies, &plan);
@@ -2143,17 +2123,11 @@ fn jit_once(
     let isa = jit_isa()?;
     let mut recorder = keep_image.then(image::Recorder::default);
 
-    let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*isa, recorder.as_mut(), &debug_locals(debug))? {
+    let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*isa, recorder.as_mut(), &DebugLocals::default())? {
         Ok(done) => done,
         Err(failed) => return Ok(Attempt::Without(failed)),
     };
-    let mut export_ids = Vec::new();
-    if !exports.is_empty() {
-        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, target_cpu: TargetCpu::Native, target: None, coil_runtime: false, byte_hooks: false, memory_options: Default::default(), report_debug: None, strings: Vec::new(), constants: Vec::new(), structs: Vec::new(), class_kinds: Vec::new(), inline_runtime: false };
-        define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
-    }
     module.finalize_definitions().map_err(|e| e.to_string())?;
-    let export_entries = export_ids.into_iter().map(|(name, id)| (name, module.get_finalized_function(id) as usize)).collect();
 
     let mut entries = Vec::new();
     let mut entry_funcs = Vec::new();
@@ -2186,22 +2160,8 @@ fn jit_once(
     let image = recorder.filter(|_| refused.is_empty()).and_then(|recorder| {
         image::encode(image::Parts { module: &module, reserve, recorder, entries: &entry_funcs, sites: &sites, compiled: &compiled })
     });
-    // The image is ELF, which gdb reads on the platforms whose objects are.
-    let registration = match debug.filter(|_| cfg!(all(unix, not(target_vendor = "apple")))) {
-        Some(debug) => {
-            let names = debug_names(bodies, &ids);
-            let funcs: Vec<dwarf::DebugFunc<u64>> = ids
-                .lines
-                .take()
-                .into_iter()
-                .filter_map(|f| Some(dwarf::DebugFunc { at: module.get_finalized_function(f.id) as u64, name: names.get(&f.id)?.clone(), len: f.len, lines: f.lines, frame: f.frame, locals: debug_func_locals(bodies, &ids, f.id, f.labels, debug) }))
-                .collect();
-            dwarf::jit_image(&funcs, debug, isa.create_systemv_cie())?.map(gdb_jit::register)
-        }
-        None => None,
-    };
     let spills = ids.spills.take().into_iter().map(|(i, part, spills, reloads)| SpillCount { name: bodies[i].name.clone(), part, spills, reloads }).collect();
-    Ok(Attempt::Done(NativeProgram { entries, compiled, refused, sites, image, spills, keep: Code::keep_with(module, registration) }, export_entries))
+    Ok(Attempt::Done(NativeProgram { entries, compiled, refused, sites, image, spills, keep: Code::keep(module) }))
 }
 
 /// [`NativeEntry::twin`] of body `i`: one past its two-word twin's entry
@@ -18801,8 +18761,8 @@ mod tests {
         let mut n = 0;
         loop {
             n += 1;
-            match jit_once(bodies, pcs, &excluded, &[], false, None, false).expect("jit") {
-                Attempt::Done(p, _) => {
+            match jit_once(bodies, pcs, &excluded, false, false).expect("jit") {
+                Attempt::Done(p) => {
                     assert_eq!(p.refused.len(), 4, "refused: {:?}", p.refused);
                     return n;
                 }

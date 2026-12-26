@@ -25,6 +25,14 @@ pub(crate) struct DebugFunc<At> {
     pub(crate) locals: Vec<(common::DebugLocal, VarRanges)>,
 }
 
+impl<At> DebugFunc<At> {
+    /// The same, with its code at `at` of where it was.
+    pub(crate) fn placed<To>(self, at: impl FnOnce(At) -> To) -> DebugFunc<To> {
+        let Self { at: was, name, len, lines, frame, locals } = self;
+        DebugFunc { at: at(was), name, len, lines, frame, locals }
+    }
+}
+
 /// Where a local's value is over a range of code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VarAt {
@@ -258,73 +266,113 @@ pub(crate) fn write(obj: &mut Object, funcs: &[DebugFunc<SymbolId>], debug: &com
     Ok(())
 }
 
-/// An in-memory ELF object describing JIT code for a debugger
-/// ([`crate::gdb_jit`]): the DWARF for `funcs`, each function's code at its
-/// address, and a `.text` section (no bytes, at the code's address) over
-/// all of it. `None` when no function has a line.
-///
-/// GDB reads it as LLVM's JIT registers its objects: a relocatable file
-/// whose sections sit at their load addresses, so the DWARF's addresses are
-/// the code's own and nothing needs relocating.
-pub(crate) fn jit_image(funcs: &[DebugFunc<u64>], debug: &common::ProgramDebug, cie: Option<CommonInformationEntry>) -> Result<Option<Vec<u8>>, String> {
-    use cranelift_object::object::write::{Symbol, SymbolSection};
-    use cranelift_object::object::{SymbolFlags, SymbolKind, SymbolScope};
+/// The DWARF of a program compiled for a process to map
+/// ([`crate::coil_jit`]), before its code has an address: that process makes
+/// the object a debugger reads of it ([`DebugImage::object`]).
+pub(crate) struct DebugImage {
+    /// Each function described: which it is in the program's module, its
+    /// name and code size.
+    pub(crate) funcs: Vec<(u32, String, u32)>,
+    pub(crate) sections: Vec<DebugSection>,
+}
+
+/// One section of a [`DebugImage`].
+pub(crate) struct DebugSection {
+    pub(crate) name: String,
+    pub(crate) data: Vec<u8>,
+    /// Where an address goes in `data`: the function (an index in
+    /// [`DebugImage::funcs`]) and the offset in it.
+    pub(crate) addresses: Vec<(u32, u32, u64)>,
+}
+
+/// The DWARF for `funcs`, each function known by its number. `None` when no
+/// function has a line.
+pub(crate) fn debug_image(funcs: &[DebugFunc<u32>], debug: &common::ProgramDebug, cie: Option<CommonInformationEntry>) -> Result<Option<DebugImage>, String> {
     let funcs = described(funcs, debug);
     if funcs.is_empty() {
         return Ok(None);
     }
-    let sections = build(&funcs, debug, cie, |_, f| Address::Constant(f.at))?;
-    let (arch, endian) = host_arch()?;
-    let mut obj = Object::new(BinaryFormat::Elf, arch, endian);
-    let lo = funcs.iter().map(|f| f.at).min().unwrap_or(0);
-    let hi = funcs.iter().map(|f| f.at + u64::from(f.len)).max().unwrap_or(0);
-    // No bytes: a `NOBITS` section with `.text`'s flags (`append_bss` is
-    // only for uninitialized sections).
-    let text = obj.add_section(Vec::new(), b".text".to_vec(), SectionKind::UninitializedData);
-    let section = obj.section_mut(text);
-    section.append_bss(hi - lo, 16);
-    {
-        use cranelift_object::object::elf::{SHF_ALLOC, SHF_EXECINSTR, SHT_NOBITS};
-        section.flags = cranelift_object::object::SectionFlags::Elf { sh_type: SHT_NOBITS, sh_flags: SHF_ALLOC | SHF_EXECINSTR };
-    }
-    for f in &funcs {
-        obj.add_symbol(Symbol {
-            name: f.name.clone().into_bytes(),
-            value: f.at - lo,
-            size: u64::from(f.len),
-            kind: SymbolKind::Text,
-            scope: SymbolScope::Compilation,
-            weak: false,
-            section: SymbolSection::Section(text),
-            flags: SymbolFlags::None,
-        });
-    }
-    sections.for_each(|id, s| -> Result<(), String> {
+    let mut sections = Vec::new();
+    build(&funcs, debug, cie, |k, _| Address::Symbol { symbol: k, addend: 0 })?.for_each(|id, s| -> Result<(), String> {
         if s.data.slice().is_empty() {
             return Ok(());
         }
-        // A section's offsets are its own: with every section at 0 in the
-        // file's address space, an offset into one is the plain number.
         let mut data = s.data.slice().to_vec();
+        let mut addresses = Vec::new();
         for r in &s.relocs {
-            if let RelocationTarget::Section(_) = r.target {
-                let bytes = (r.addend as u64).to_le_bytes();
-                let n = usize::from(r.size);
-                data[r.offset..r.offset + n].copy_from_slice(&bytes[..n]);
-            } else {
-                return Err(format!("DWARF: {} has a symbol relocation", id.name()));
+            match r.target {
+                // A section's offsets are its own: with every section at 0
+                // in the file's address space, an offset into one is the
+                // plain number.
+                RelocationTarget::Section(_) => {
+                    let bytes = (r.addend as u64).to_le_bytes();
+                    let n = usize::from(r.size);
+                    data[r.offset..r.offset + n].copy_from_slice(&bytes[..n]);
+                }
+                RelocationTarget::Symbol(k) if r.size == 8 => addresses.push((r.offset as u32, k as u32, r.addend as u64)),
+                RelocationTarget::Symbol(_) => return Err(format!("DWARF: {} has an address of {} bytes", id.name(), r.size)),
             }
         }
-        let sid = obj.add_section(Vec::new(), id.name().as_bytes().to_vec(), SectionKind::Debug);
-        obj.set_section_data(sid, data, 1);
+        sections.push(DebugSection { name: id.name().to_string(), data, addresses });
         Ok(())
     })?;
-    let mut bytes = obj.write().map_err(|e| format!("DWARF: {e}"))?;
-    place_nobits(&mut bytes, b".text", lo)?;
-    Ok(Some(bytes))
+    Ok(Some(DebugImage { funcs: funcs.iter().map(|f| (f.at, f.name.clone(), f.len)).collect(), sections }))
 }
 
-/// The host's architecture and byte order, for [`jit_image`].
+impl DebugImage {
+    /// An in-memory ELF object describing the code for a debugger
+    /// ([`crate::gdb_jit`]), with each function at `at` of its number: the
+    /// DWARF, and a `.text` section (no bytes, at the code's address) over
+    /// all of it.
+    ///
+    /// GDB reads it as LLVM's JIT registers its objects: a relocatable file
+    /// whose sections sit at their load addresses, so the DWARF's addresses
+    /// are the code's own and nothing needs relocating.
+    pub(crate) fn object(self, at: impl Fn(u32) -> u64) -> Result<Vec<u8>, String> {
+        use cranelift_object::object::write::{Symbol, SymbolSection};
+        use cranelift_object::object::{SymbolFlags, SymbolKind, SymbolScope};
+        let at: Vec<u64> = self.funcs.iter().map(|f| at(f.0)).collect();
+        let (arch, endian) = host_arch()?;
+        let mut obj = Object::new(BinaryFormat::Elf, arch, endian);
+        let lo = at.iter().copied().min().unwrap_or(0);
+        let hi = at.iter().zip(&self.funcs).map(|(at, f)| at + u64::from(f.2)).max().unwrap_or(0);
+        // No bytes: a `NOBITS` section with `.text`'s flags (`append_bss` is
+        // only for uninitialized sections).
+        let text = obj.add_section(Vec::new(), b".text".to_vec(), SectionKind::UninitializedData);
+        let section = obj.section_mut(text);
+        section.append_bss(hi - lo, 16);
+        {
+            use cranelift_object::object::elf::{SHF_ALLOC, SHF_EXECINSTR, SHT_NOBITS};
+            section.flags = cranelift_object::object::SectionFlags::Elf { sh_type: SHT_NOBITS, sh_flags: SHF_ALLOC | SHF_EXECINSTR };
+        }
+        for (at, (_, name, len)) in at.iter().zip(&self.funcs) {
+            obj.add_symbol(Symbol {
+                name: name.clone().into_bytes(),
+                value: at - lo,
+                size: u64::from(*len),
+                kind: SymbolKind::Text,
+                scope: SymbolScope::Compilation,
+                weak: false,
+                section: SymbolSection::Section(text),
+                flags: SymbolFlags::None,
+            });
+        }
+        for mut s in self.sections {
+            for (offset, k, addend) in s.addresses {
+                let f = at.get(k as usize).ok_or("DWARF: an address of no function")?;
+                let offset = offset as usize;
+                s.data.get_mut(offset..offset + 8).ok_or("DWARF: an address past its section")?.copy_from_slice(&(f + addend).to_le_bytes());
+            }
+            let sid = obj.add_section(Vec::new(), s.name.into_bytes(), SectionKind::Debug);
+            obj.set_section_data(sid, s.data, 1);
+        }
+        let mut bytes = obj.write().map_err(|e| format!("DWARF: {e}"))?;
+        place_nobits(&mut bytes, b".text", lo)?;
+        Ok(bytes)
+    }
+}
+
+/// The host's architecture and byte order, for [`DebugImage::object`].
 fn host_arch() -> Result<(cranelift_object::object::Architecture, cranelift_object::object::Endianness), String> {
     use cranelift_object::object::{Architecture, Endianness};
     let arch = if cfg!(target_arch = "x86_64") {

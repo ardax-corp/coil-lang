@@ -228,6 +228,7 @@ comptime if target::os() != "windows" {
         fn pthread_sigmask(int how, int set, int old) -> int;
         fn pthread_attr_setstacksize(int attr, int n) -> int;
         fn pthread_key_create(int key, int drop) -> int;
+        fn pthread_key_delete(int key) -> int;
         fn pthread_getspecific(int key) -> int;
         fn pthread_setspecific(int key, int value) -> int;
         fn pthread_join(int thread, int out) -> int;
@@ -589,6 +590,7 @@ comptime if target::os() == "macos" || target::os() == "ios" {
         fn WakeConditionVariable(int c);
         fn WakeAllConditionVariable(int c);
         fn FlsAlloc(int drop) -> int;
+        fn FlsFree(int key) -> int;
         fn FlsGetValue(int key) -> int;
         fn FlsSetValue(int key, int value) -> int;
         fn GetConsoleMode(int h, int to) -> int;
@@ -2114,6 +2116,12 @@ comptime if target::os() == "macos" || target::os() == "ios" {
     }
 
     #[no_alloc]
+    fn pthread_key_delete(int key) -> int {
+        let _ = FlsFree(key);
+        return 0;
+    }
+
+    #[no_alloc]
     fn pthread_getspecific(int key) -> int {
         return FlsGetValue(key);
     }
@@ -3427,6 +3435,20 @@ const G_STILL = 976;
 
 // Held while the list of `gc::Weak` handles is looked at.
 const G_WEAK_LOCK = 984;
+
+// Of code a host loaded: whether it has to stay when its runtime is gone
+// (bit 0: something may still call it; bit 1: a thread just left it), the
+// function of the host's loader (`em_module_init`), and the number its
+// runtime has there.
+const G_PINNED = 992;
+
+const G_LOADER = 1000;
+
+const G_LOADED_ID = 1008;
+
+const PIN_STAYS = 1;
+
+const PIN_LEFT = 2;
 
 const GI_RESTORE = 1;
 
@@ -23350,10 +23372,23 @@ fn tty_winch(int sig) -> int {
     return 0;
 }
 
+// The code stays mapped when a host that loaded it lets it go, for `why`
+// (`PIN_*`).
+#[no_alloc]
+fn pin(int why) -> int {
+    let at = wrapping_add(coil_rt_global(), G_PINNED);
+    let was = load64(at);
+    while cas64(at, was, was | why) != was {
+        was = load64(at);
+    }
+    return 0;
+}
+
 // Without `SA_RESTART`, so a `read_timeout` that waits returns at once.
 #[no_alloc]
 fn tty_watch() -> int {
     if g_once(GI_WINCH) {
+        let _ = pin(PIN_STAYS);
         let h = sig_handler(28);
         if h == 0 || h == 1 {
             let _ = sig_set(28, coil_rt_code_tty_winch(), 0);
@@ -23369,6 +23404,7 @@ fn tty_guard() -> int {
     if !g_once(GI_RESTORE) {
         return 0;
     }
+    let _ = pin(PIN_STAYS);
     let _ = atexit(coil_rt_code_tty_exit());
     let i = 0;
     while i < 4 {
@@ -23835,6 +23871,7 @@ fn child_leave(int c) -> int {
     let _ = pthread_attr_init(a);
     let _ = pthread_attr_setstacksize(a, 131072);
     let _ = pthread_attr_setdetachstate(a, THREAD_DETACHED);
+    let _ = pin(PIN_STAYS);
     // Refused: the system reaps it when this process ends.
     let _ = pthread_create(wrapping_add(a, 96), a, coil_rt_code_reap_main(), c);
     let _ = pthread_attr_destroy(a);
@@ -24070,6 +24107,7 @@ fn child_note(int c, int e, int flags) -> int {
     }
     let _ = g_lock(0);
     if e == 0 && (flags >> 8) & 1 != 0 && g_once(GI_TIED) {
+        let _ = pin(PIN_STAYS);
         let _ = atexit(coil_rt_code_tied_exit());
     }
     return id;
@@ -25246,6 +25284,7 @@ fn sig_thread(int ctx) -> int {
     // The write end never blocks the handler.
     set_nonblocking(ctx, into);
     store64(wrapping_add(g, G_PIPE_READ), out);
+    let _ = pin(PIN_STAYS);
     if th_launch(ctx, coil_rt_code_sig_main(), 0) == 0 {
         close(out);
         close(into);
@@ -25709,6 +25748,7 @@ fn lookup_wait(int ctx, int c, int port, int deadline) -> int {
         let _ = pthread_attr_setstacksize(a, 262144);
         let _ = pthread_attr_setdetachstate(a, THREAD_DETACHED);
         let on = -1;
+        let _ = pin(PIN_STAYS);
         if load64(wrapping_add(coil_rt_global(), G_STARTER)) != 0 {
             on = host_start(ctx, coil_rt_code_lookup_main(), l, 0);
         } else {
@@ -27544,6 +27584,7 @@ fn cb_abort(int m) -> int {
 #[no_alloc]
 fn cb_context(int from) -> int {
     let g = coil_rt_global();
+    let _ = pin(PIN_STAYS);
     let c = th_context(from);
     let rt = state(c);
     let _ = types_from(c, state(from));
@@ -27910,11 +27951,34 @@ fn em_text(int m) -> int {
     return load64(wrapping_add(coil_rt_messages(), wrapping_mul(m, 8)));
 }
 
-// The thread's last error is the text `m`; 0, a failed call's result.
+// The thread's last error is the C string `t`, which the loader keeps for
+// it when this code was loaded: 0.
+#[no_alloc]
+fn em_error(int t) -> int {
+    store64(wrapping_add(em_block(), TB_ERROR), t);
+    let loader = load64(wrapping_add(coil_rt_global(), G_LOADER));
+    if loader != 0 {
+        let _ = coil_rt_call2(loader, t, 0);
+    }
+    return 0;
+}
+
+// The runtime attached to this thread, or 0. The loader of this code knows
+// it: a thread attaches to one of several programs' runtimes there.
+#[no_alloc]
+fn em_attached() -> int {
+    let g = coil_rt_global();
+    let loader = load64(wrapping_add(g, G_LOADER));
+    if loader != 0 {
+        return coil_rt_call2(loader, 0, load64(wrapping_add(g, G_LOADED_ID)));
+    }
+    return load64(em_block());
+}
+
+// Its last error is the text `m`; 0, a failed call's result.
 #[no_alloc]
 fn em_fail(int m) -> int {
-    store64(wrapping_add(em_block(), TB_ERROR), em_text(m));
-    return 0;
+    return em_error(em_text(m));
 }
 
 // Its last error is that `h` is no live handle.
@@ -27933,8 +27997,7 @@ fn em_fail_handle(int h) -> int {
     }
     k = text_str(t, k, em_text(MSG_EM_NOT_LIVE));
     store8(wrapping_add(t, k), 0);
-    store64(wrapping_add(b, TB_ERROR), t);
-    return 0;
+    return em_error(t);
 }
 
 // Whether a host started a runtime: its process is not the program's to
@@ -28311,7 +28374,7 @@ fn export(int pc, int sig, int words, int n) -> int {
         }
         return r;
     }
-    ctx = load64(em_block());
+    ctx = em_attached();
     if ctx == 0 {
         return em_fail(MSG_EM_NO_RUNTIME);
     }
@@ -28715,7 +28778,7 @@ fn em_handle_release(int h) -> int {
     if done == 0 {
         return em_fail_handle(h);
     }
-    let ctx = load64(em_block());
+    let ctx = em_attached();
     if em_free_now(ctx) && load64(wrapping_add(em_of(ctx), wrapping_add(EM_RELEASED, 8))) != 0 {
         let _ = em_call(ctx, EO_RELEASE);
     }
@@ -29203,6 +29266,8 @@ fn em_threads_end(int ctx) -> int {
             while fetch_add64(wrapping_add(rt, RT_EXITED), 0) == 0 {
                 let _ = poll(0, 0, 1);
             }
+            // It still returns from the code that said so.
+            let _ = pin(PIN_LEFT);
         }
         c = load64(wrapping_add(rt, RT_NEXT_CTX));
     }
@@ -29255,7 +29320,56 @@ fn em_free_runtime(int ctx) -> int {
     let _ = g_lock(0);
     if ended == 0 {
         // What still runs keeps its memory.
-        return 0;
+        return pin(PIN_STAYS);
     }
     return em_gone(ctx);
+}
+
+// ---------------------------------------------------------------------
+// Code a host loaded (`coil-load`): it has one runtime, and another
+// program's code has a runtime written in Coil of its own.
+
+// Before the first runtime, after the process's settings: the id it takes,
+// which no other program's has, and the loader's function: `f(text, 0)`
+// keeps an error of this thread, `f(0, id)` is the context attached to it
+// when that is runtime `id`'s, else 0.
+#[no_alloc]
+fn em_module_init(int id, int f) -> int {
+    let g = coil_rt_global();
+    store64(wrapping_add(g, G_LOADER), f);
+    store64(wrapping_add(g, G_LOADED_ID), id);
+    store64(wrapping_add(g, G_EM_NEXT), id);
+    return 0;
+}
+
+// Give back what outlives a runtime, once this code's is gone: whether the
+// code may go too (0: never, 1: now, 2: in a moment, when threads that
+// ended have left it).
+#[no_alloc]
+fn em_module_end() -> int {
+    let g = coil_rt_global();
+    let pinned = load64(wrapping_add(g, G_PINNED));
+    if pinned & PIN_STAYS != 0 {
+        return 0;
+    }
+    // A key's function is this code's: none may run it later.
+    let key = load64(wrapping_add(g, G_EM_KEY));
+    if key != 0 {
+        let b = pthread_getspecific(wrapping_sub(key, 1));
+        if b != 0 {
+            let _ = pthread_setspecific(wrapping_sub(key, 1), 0);
+            let _ = em_leave(b);
+        }
+        let _ = pthread_key_delete(wrapping_sub(key, 1));
+    }
+    key = load64(wrapping_add(g, G_CB_KEY));
+    if key != 0 {
+        let _ = pthread_key_delete(wrapping_sub(key, 1));
+    }
+    let _ = clib_free(load64(wrapping_add(g, G_EM_TABLE)));
+    free(load64(wrapping_add(g, G_SAVED)));
+    if pinned != 0 {
+        return 2;
+    }
+    return 1;
 }

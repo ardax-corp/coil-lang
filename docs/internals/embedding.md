@@ -204,7 +204,7 @@ coil_runtime_free(a);                        /* a's handles released, drops run 
   process and lives until exit, so a runtime's shared values outlive
   `coil_runtime_free`.
 
-## Phase 4: loading a `.ccoil` on the JIT, reload in place
+## Phase 4: loading a `.ccoil`, reload in place
 
 ```c
 coil_runtime *rt = coil_runtime_load("game.ccoil");     /* coil compile game.coil -o game.ccoil */
@@ -213,17 +213,22 @@ add(1);
 coil_runtime_reload(rt, "game.ccoil");                   /* after a rebuild: look the entries up again */
 ```
 
-- **Library.** `coil-load` is a second runtime library (`libcoil_load.a`):
-  the runtime, Cranelift and the JIT, no compiler. It defines
-  `coil_runtime_load`, `coil_runtime_reload` and a `coil_export_lookup`
-  that searches the attached runtime. The rest of the C API is shared with
-  `coil-rt` through `coil_cli::embed_api!`, which defines the functions in
-  each library's own crate, so they are its exported symbols. A host links
-  one of the two.
-- **Archive.** 8.27 keeps the program's exports (`ArchivedExport`: C name,
-  function key, `ExportSig` word, struct layout ids), which `coil compile`
-  writes from `Pipeline::exports`. A program without `main` compiles as a
-  library does.
+- **Library.** `coil-load` (`libcoil_load.a`) maps and starts a program:
+  it holds no runtime for it and compiles nothing. Each program brings its
+  own runtime, the one written in Coil, in its code, with the `coil_runtime_*`
+  functions a linked library has. `coil-load` defines the same C API in
+  front of them, and `coil_runtime_load` and `coil_runtime_reload`. A host
+  links it or a linked program's library, not both.
+- **Archive.** `coil compile` writes the program's exports
+  (`ArchivedExport`: C name, function key, `ExportSig` word, struct layout
+  ids) and, when there is one, the code a host maps (`host_code`, archive
+  10.0): the image `coil package --no-aot` appends to its runner
+  (`coil_native::coil_image`), made as a library (`coil_runtime_new` in place
+  of `main`) for the baseline CPU of the compiling system. The load fails on
+  another architecture or system, naming both: compile the `.ccoil` where it
+  is loaded. A program the runtime written in Coil cannot run gets no such
+  code, and `coil compile` notes why. A program without `main` compiles as a
+  library does; the start of one with a `main` runs it.
 - **Memory strategy.** Executable MIR must contain one complete family of
   memory hooks matching the archive's resolved policy. Counting and NoFree
   share the RC family. A custom allocator keeps the reserved names of its
@@ -232,34 +237,43 @@ coil_runtime_reload(rt, "game.ccoil");                   /* after a rebuild: loo
   archives that carry multiple families. This check assumes trusted
   compiler output. Linked AOT packages carry data only and use the hooks
   compiled into the linked object.
-- **Code.** `coil_native::jit_loaded` JITs the archive's native MIR with
-  `jit_with(.., exports, ..)`: as `aot` does for a library, every extern call
-  goes through the callback trampolines (`Plan::ffi_callbacks`) and
-  `define_exports` makes each export's C entry, which calls
-  `coil_native_export` (now a JIT helper symbol). The code is a
-  `NativeCode` of its own with the module as its keep, so it is freed with
-  the last runtime on it, not leaked as `NativeProgram::install` does.
-- **Start.** `coil_cli::start_loaded_archive` reads and checks the archive
-  and starts it with `Embedded::load`, which installs that code for the run
-  (`install_shared_for_next_run`) instead of the process's linked code. Each
-  loaded runtime has its own code, so a process may load different programs,
-  or one program several times. `coil_runtime_lookup(rt, name)` (shared:
-  a linked runtime's entries come from `coil_aot_exports`) returns an
-  export's entry.
+- **Code.** `coil_native::load_coil` maps the image and relocates it for the
+  process; the C functions it calls are looked up there. As in a library,
+  every extern call goes through the callback trampolines
+  (`Plan::ffi_callbacks`), so host code Coil calls may call an export back.
+- **Start.** Each load is a module with data of its own, so a process may
+  load different programs, or one program several times. Before a program's
+  `coil_runtime_new`, `coil-load` gives it the process's settings (allocators,
+  thread starter, worker count, forwarded signals) and calls
+  `coil_module_init` with a runtime id no other live program has, which its
+  handles carry on top (so `coil_handle_release` finds their program), and
+  one function to call back. The runtime tells that function each error, for
+  the one `coil_last_error`, and asks it for the runtime attached to the
+  thread, which only `coil-load` knows.
+- **Letting code go.** After `coil_runtime_free`, `coil_module_end` gives back
+  what outlives a runtime (its thread-local keys) and says whether the code
+  can be unmapped: at once; after two seconds, when a thread the host started
+  (or, on Windows, any) said it ended but may still be returning; or never,
+  when something may call it later: a signal handler was registered, a child
+  process or a name lookup was left running, a terminal or a tied stream is
+  put back at exit, C called back on a thread of its own, or a thread still
+  runs (`pin` in `rt.coil`). A program that did one of these leaves its code
+  mapped, about a megabyte a reload.
 - **Reload.** `coil_runtime_reload(rt, path)` loads the new build first; on
   failure `rt` runs the old one still and the call returns 0.
-  `Embedded::replace_with` then moves the new runtime into `rt`'s place (the
-  host's pointer and the thread's attachment stay valid) and shuts the old
-  one down as `coil_runtime_free` would: its finalizers run, its handles and
-  entries name nothing, and its code is freed. The heap limit carries over.
+  The new runtime then takes `rt`'s place (the host's pointer and every
+  thread's attachment stay valid) and the old one shuts down as
+  `coil_runtime_free` would: its finalizers run, its handles and entries name
+  nothing, and its code is let go. The heap limit carries over.
   State does not: the host moves what it keeps through `extern fn`s of its
   own (save before, restore after), as the plan's handoff.
-- **Not yet.** A loaded program's FFI loads no library (its dload gate denies
-  all) and imports from the host by table are not there; the interpreter
-  fallback for hosts that forbid JIT; a header of its own for a `.ccoil`
-  (the host declares the entries itself, or includes the header `coil
-  package --emit lib` writes for the same program with `COIL_LOAD`
-  defined, which declares the loader's two functions); the code cache.
+- **Not yet.** A loaded program opens no library: a function its `extern`
+  blocks name must be in the process already (the host's own, or a library it
+  linked), or the load fails and says which one is not. Imports from the host by
+  table; a way for hosts that forbid making memory executable; a header of its
+  own for a `.ccoil` (the host declares the entries itself, or includes the
+  header `coil package --emit lib` writes for the same program with
+  `COIL_LOAD` defined, which declares the loader's two functions).
 
 ## Phase 5: the host's threads, allocator and collection
 
@@ -413,15 +427,15 @@ runtime all of it goes back.
   (an entry stub is described too, as `name (entry)`, with no lines).
 - **Loaded programs.** A program a host loads (`coil_runtime_load` /
   `coil_runtime_reload`) registers the same DWARF with the GDB JIT
-  interface (`coil_native::gdb_jit`): `jit_loaded` builds it from the
-  archive's `ProgramDebug` once the code is placed, with each function's
-  address as a constant, in an in-memory ELF object whose `.text` is a
-  `SHT_NOBITS` section at the code's address (`dwarf::jit_image`, as LLVM's
+  interface (`coil_native::gdb_jit`): `coil compile` builds the DWARF
+  sections and notes where a function's address goes in them
+  (`dwarf::debug_image`), and once the code is placed the loader fills the
+  addresses in and makes an in-memory ELF object whose `.text` is a
+  `SHT_NOBITS` section at the code's address (`DebugImage::object`, as LLVM's
   JIT registers its objects; offsets between debug sections are plain
-  numbers, so nothing needs relocating). The registration lives in the
-  code's keep (`Code`) and is dropped, which unregisters it, before the code
-  is freed: a reload swaps the old program's entry for the new one's, and
-  `coil_runtime_free` of the last runtime on it removes it. gdb stops at
+  numbers, so nothing needs relocating). The registration goes before the
+  runtime shuts down: a reload swaps the old program's entry for the new one's, and
+  `coil_runtime_free` removes it. gdb stops at
   `file.coil:line` in loaded code, including a pending breakpoint set
   before the load. ELF platforms only (not macOS or Windows). The
   interface's two symbols, `__jit_debug_descriptor` and

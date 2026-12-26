@@ -92,6 +92,10 @@ pub(crate) struct AotInputs {
     pub linked: Vec<(String, String)>,
     /// They are every one the program declares.
     pub all_linked: bool,
+    /// The ones among them whose library the process that maps the code
+    /// opens, by the library's name in the program: none in an executable
+    /// `coil package` links ([`LinkInputs::aot`]).
+    pub opened: Vec<(String, String)>,
     pub entry: coil_native::AotEntryPoints,
 }
 
@@ -114,6 +118,14 @@ pub(crate) fn aot_inputs(pipeline: &Pipeline, bodies: &[compiler::native_mir::Na
     }
     let externs = pipeline.extern_symbols();
     let declared = externs.len();
+    let library = |lib: &str| common::system_library(lib).or_else(|| common::system_library(&machine::dload_request_stem(lib)));
+    // Code that a process maps calls into libraries that process opens.
+    let opens = |lib: &str| !link.aot && match library(lib) {
+        Some(common::SystemLibrary::C) => false,
+        Some(_) => links_system_library(link.target, lib),
+        None => true,
+    };
+    let opened: Vec<(String, String)> = externs.iter().filter(|(lib, _)| opens(lib)).cloned().collect();
     let linked: Vec<(String, String)> = externs
         .into_iter()
         .filter_map(|(lib, sym)| {
@@ -122,7 +134,7 @@ pub(crate) fn aot_inputs(pipeline: &Pipeline, bodies: &[compiler::native_mir::Na
             // linker binds its functions like a linked library's; so are
             // the system libraries it links for the target.
             let system = links_system_library(link.target, &lib);
-            (system || link.statics.iter().any(|s| s.stem == stem) || link.shared.iter().any(|s| s.stem == stem)).then_some((stem, sym))
+            (system || opens(&lib) || link.statics.iter().any(|s| s.stem == stem) || link.shared.iter().any(|s| s.stem == stem)).then_some((stem, sym))
         })
         .collect();
     for s in &link.statics {
@@ -131,8 +143,9 @@ pub(crate) fn aot_inputs(pipeline: &Pipeline, bodies: &[compiler::native_mir::Na
         }
     }
     // DWARF goes where a native debugger can read it: the object or library
-    // a host links (`--emit`), or an executable that keeps its debug info.
-    let dwarf = link.emit != Emit::Exe || link.strip == StripSymbols::None;
+    // a host links (`--emit`) or loads, or an executable that keeps its
+    // debug info.
+    let dwarf = link.emit != Emit::Exe || (link.aot && link.strip == StripSymbols::None);
     let entry = coil_native::AotEntryPoints {
         main: pipeline.main_offset().is_some(),
         exports: pipeline.exports(),
@@ -160,7 +173,7 @@ pub(crate) fn aot_inputs(pipeline: &Pipeline, bodies: &[compiler::native_mir::Na
         }),
     };
     let all_linked = linked.len() == declared;
-    Ok(AotInputs { pcs, linked, all_linked, entry })
+    Ok(AotInputs { pcs, linked, all_linked, opened, entry })
 }
 
 /// Link an AOT executable for the program just compiled: its MIR through
@@ -170,7 +183,7 @@ pub(crate) fn aot_inputs(pipeline: &Pipeline, bodies: &[compiler::native_mir::Na
 /// `strings` is the program's string table, which an executable on the
 /// runtime written in Coil carries as objects.
 fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], program: &ArchivedProgram) -> Result<coil_native::AotObject, String> {
-    let AotInputs { pcs, linked, all_linked, entry } = aot_inputs(pipeline, bodies, link, program)?;
+    let AotInputs { pcs, linked, all_linked, entry, .. } = aot_inputs(pipeline, bodies, link, program)?;
     let object = coil_native::aot(bodies, &pcs, &linked, all_linked, package, &entry).map_err(|e| format!("native code for the package failed ({e})"))?;
     if std::env::var_os("COIL_NATIVE_STATS").is_some_and(|v| v == "2") {
         for (name, why) in &object.refused {
@@ -181,6 +194,78 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
         refused_exit(&object.refused);
     }
     Ok(object)
+}
+
+/// The program for the runner to map (`--no-aot`): its code and the runtime
+/// written in Coil, compiled. A program that runtime cannot run fails to
+/// package.
+#[cfg(not(target_family = "wasm"))]
+fn runner_image(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, flags: u32, program: &ArchivedProgram) -> Vec<u8> {
+    let (bodies, data) = with_native_start(pipeline, bodies, program);
+    note_unused_hooks(pipeline);
+    match compiled_image(pipeline, &bodies, link, flags, &data) {
+        Ok(image) => image,
+        Err(e) => {
+            eprintln!("error: {e}");
+            eprintln!("  help: {USE_RUST}");
+            exit(1);
+        }
+    }
+}
+
+/// `bodies`, with their start, and the runtime written in Coil compiled for
+/// another process to map. `Err`: why that runtime cannot run them.
+#[cfg(not(target_family = "wasm"))]
+fn compiled_image(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, flags: u32, data: &ArchivedProgram) -> Result<Vec<u8>, String> {
+    let all = with_coil_runtime(bodies, link, pipeline.memory(), pipeline.strategy_overrides())?;
+    let AotInputs { pcs, linked, all_linked, opened, mut entry } = aot_inputs(pipeline, &all, link, data)?;
+    // A library's host has the `main`.
+    entry.main &= link.emit == Emit::Exe;
+    let package = linked_package(&[], None, flags, ARCHIVE_VERSION);
+    let image = coil_native::coil_image(&all, &pcs, &linked, all_linked, &opened, &package, &entry).map_err(|e| format!("native code for the program failed ({e})"))?;
+    match gap_report(&image.surface, &image.host_calls, &image.refused) {
+        Some(gaps) => Err(gaps),
+        None => Ok(image.bytes),
+    }
+}
+
+/// The code of `program`, which has `extern fn`s, for a host application
+/// to load (`coil compile`, docs/internals/embedding.md, phase 4); empty,
+/// after a note, when the runtime written in Coil cannot run it.
+#[cfg(not(target_family = "wasm"))]
+pub fn host_code(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::NativeBody], program: &ArchivedProgram) -> Vec<u8> {
+    let link = LinkInputs { emit: Emit::Lib, target_cpu: common::TargetCpu::Baseline, ..jit::in_process() };
+    let (bodies, data) = with_native_start(pipeline, bodies, program);
+    let (uses_ffi, _) = compiler::native_mir::ffi_use(&bodies, &program.strings);
+    match compiled_image(pipeline, &bodies, &link, if uses_ffi { PACKAGE_FLAG_USES_FFI } else { 0 }, &data) {
+        Ok(image) => image,
+        Err(e) => {
+            eprintln!("note: a host application cannot load this archive: {e}");
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+pub fn host_code(_: &mut Pipeline, _: &[compiler::native_mir::NativeBody], _: &ArchivedProgram) -> Vec<u8> {
+    Vec::new()
+}
+
+#[cfg(target_family = "wasm")]
+fn runner_image(pipeline: &mut Pipeline, _: &[compiler::native_mir::NativeBody], _: &LinkInputs, _: u32, _: &ArchivedProgram) -> Vec<u8> {
+    fail_and_exit(pipeline, ErrorCode::IoError, "`--no-aot` needs a native host".to_string())
+}
+
+/// What the grants on the command line let this process open.
+pub(crate) fn library_gate(pipeline: &Pipeline) -> machine::DloadGate {
+    let mut gate = machine::DloadGate::from_consumer_trusted(&pipeline.dload_native_pins(), pipeline.dload_trusted_stems());
+    for stem in pipeline.extra_dload_stems() {
+        gate.grant_stem(stem);
+    }
+    for (stem, path) in pipeline.extra_dload_grants() {
+        let _ = gate.grant_file(stem, path);
+    }
+    gate
 }
 
 /// Whether an executable for `target` links the system library an
@@ -830,12 +915,13 @@ fn write_linkable(pipeline: &mut Pipeline, _: &[compiler::native_mir::NativeBody
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LinkInputs {
     /// Link native code for the program (an AOT executable); `false` with
-    /// `--no-aot` or `--runner`: the JIT runner runs it.
+    /// `--no-aot` or `--runner` (the runner maps the program's code), and
+    /// for a program this process runs.
     pub aot: bool,
     /// `--no-aot` itself: for `--target wasm32-wasip1`, a package with no
     /// compiled code (every body on the interpreter).
     pub no_aot: bool,
-    /// The runtime an AOT executable links (`--runtime`).
+    /// The runtime the package runs on (`--runtime`).
     pub runtime: RuntimeKind,
     /// `--target wasm32-wasip1 --runtime coil`: a module of compiled code on
     /// the runtime written in Coil, not the wasm runner.
@@ -1842,11 +1928,11 @@ pub fn cmd_package(
     if link.emit != Emit::Exe && !aot {
         fail_and_exit(pipeline, ErrorCode::IoError, "`--emit` needs native code; it cannot be used with `--no-aot` or `--runner`".to_string());
     }
-    if !aot && link.target_cpu != common::TargetCpu::Baseline {
+    if !aot && (wasi || link.runtime == RuntimeKind::Rust) && link.target_cpu != common::TargetCpu::Baseline {
         fail_and_exit(
             pipeline,
             ErrorCode::IoError,
-            "`--target-cpu` sets the CPU of AOT native code; the JIT runner of `--no-aot` and `--runner` compiles for the CPU it runs on".to_string(),
+            "`--target-cpu` sets the CPU of code compiled here; the runner of `--no-aot --runtime rust` compiles for the CPU it runs on".to_string(),
         );
     }
     #[cfg(not(target_family = "wasm"))]
@@ -1962,16 +2048,7 @@ pub fn cmd_package(
         eprintln!("note: `--check-native` looks for libraries on this machine; skipped for `{target}`");
     } else if check_native && uses_ffi {
         let libs = libraries;
-    let mut gate = machine::DloadGate::from_consumer_trusted(
-        &pipeline.dload_native_pins(),
-        pipeline.dload_trusted_stems(),
-    );
-        for stem in pipeline.extra_dload_stems() {
-            gate.grant_stem(stem);
-        }
-        for (stem, path) in pipeline.extra_dload_grants() {
-            let _ = gate.grant_file(stem, path);
-        }
+        let gate = library_gate(pipeline);
         let search = pipeline.ffi_search_path_bufs();
         // A library linked statically has no file to find on the target.
         let linked = |name: &str| link.statics.iter().any(|l| l.stem == machine::dload_request_stem(name));
@@ -2059,8 +2136,15 @@ pub fn cmd_package(
         );
     }
 
-    add_native_mir(pipeline, &mut program, &bodies, false);
-    let archive_bytes = payload_bytes(pipeline, &program);
+    // On the runtime written in Coil the runner maps code compiled here;
+    // the Rust runtime's compiles the program's MIR when it starts.
+    let archive_bytes = match link.runtime {
+        RuntimeKind::Coil => runner_image(pipeline, &bodies, link, flags, &program),
+        RuntimeKind::Rust => {
+            add_native_mir(pipeline, &mut program, &bodies, false);
+            payload_bytes(pipeline, &program)
+        }
+    };
     let lock_json = if native_lock.entries.is_empty() {
         None
     } else {

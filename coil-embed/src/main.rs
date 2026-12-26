@@ -1,6 +1,7 @@
-//! Packaged-app runner: the runtime and Cranelift, no interpreter, parser or linker.
-//! `coil package` appends the program with its MIR, which this JITs at start.
-//! It is what `--no-aot` packages, and what a failed link falls back to.
+//! Packaged-app runner: no interpreter, parser or linker. `coil package
+//! --no-aot` appends the program, compiled with the runtime written in Coil,
+//! and this maps its code and runs it. With `--runtime rust` (deprecated) it
+//! appends the program's MIR, which this JITs at start on its own runtime.
 //!
 //! Built for `wasm32-wasip1` it runs the MIR on the interpreter instead, and
 //! the program is not appended but placed in its memory
@@ -37,13 +38,13 @@ fn flush_stdio() {
 
 /// `coil package` refuses a runner without this marker (see
 /// `coil_cli::is_coil_embed_runner`).
-static RUNNER_MARKER: &[u8] = b"coil-embed-runner:v1";
+static RUNNER_MARKER: &[u8] = b"coil-embed-runner:v2";
 
 #[cfg(not(target_family = "wasm"))]
 fn main() {
     // Keep the marker in the image through LTO and section GC.
     std::hint::black_box(RUNNER_MARKER);
-    #[cfg(not(target_family = "wasm"))]
+    run_image();
     coil_native::install_call_stubs();
     if let Some(panicked) = coil_cli::try_run_embedded_with(coil_native::install_section) {
         // Q5: language `panic` aborts (exit 1). Uncaught `raise` is Result.Err, exit 0.
@@ -51,6 +52,41 @@ fn main() {
     }
     eprintln!("coil-embed: not a packaged executable (use `coil package` to build one)");
     exit(1);
+}
+
+/// Run the compiled program appended to this executable and exit with its
+/// status; returns when there is none.
+#[cfg(not(target_family = "wasm"))]
+fn run_image() {
+    let fail = |why: String| -> ! {
+        eprintln!("error: {why}");
+        exit(1)
+    };
+    let mut package = match coil_cli::embedded_image(coil_native::is_coil_image) {
+        Ok(Some(package)) => package,
+        Ok(None) => return,
+        Err(why) => fail(why),
+    };
+    let program = match coil_native::load_coil(&package.code, &mut |library, symbol| package.libraries.symbol(library, symbol)) {
+        Ok(program) => program,
+        Err(why) => fail(format!("the packaged program does not load ({why})")),
+    };
+    drop(package);
+    if !program.unopened.is_empty() {
+        fail(program.unopened.join("; "));
+    }
+    if !program.unbound.is_empty() {
+        fail(format!("the program calls C functions this system does not have: {}", program.unbound.join(", ")));
+    }
+    let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    // SAFETY: the one run of this module in the process.
+    let status = unsafe { program.run_main(&args) };
+    // A thread the program left may still run its code until the exit.
+    program.leak();
+    match status {
+        Ok(code) => exit(code),
+        Err(why) => fail(why),
+    }
 }
 
 /// Where `coil package --target wasm32-wasip1` says the program is: this

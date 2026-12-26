@@ -13,10 +13,10 @@ use rkyv::{Archive, Deserialize, Serialize};
 use crate::debug::{DebugLine, ProgramDebug, SpanLoc};
 
 /// Archive ABI major. Bump (and reset minor to 0) on incompatible layout/opcode changes.
-pub const ARCHIVE_MAJOR: u16 = 9;
+pub const ARCHIVE_MAJOR: u16 = 10;
 
 /// Archive minor. Bump on an additive change to the format.
-pub const ARCHIVE_MINOR: u16 = 3;
+pub const ARCHIVE_MINOR: u16 = 0;
 
 /// Packed `ARCHIVE_MAJOR.ARCHIVE_MINOR` stamped into new archives.
 pub const ARCHIVE_VERSION: u32 = pack_archive_version(ARCHIVE_MAJOR, ARCHIVE_MINOR);
@@ -523,6 +523,11 @@ pub struct ArchivedProgram {
     pub memory_options: crate::MemoryOptions,
     /// Selected Coil type. The entry module has an empty namespace.
     pub strategy_type: String,
+    /// A program with `extern fn`s: its code and its runtime's, compiled for
+    /// a host application on the compiling system to load
+    /// (docs/internals/embedding.md, phase 4). The bytes are
+    /// `coil_native::coil_image`'s, opaque to this crate. Empty: none.
+    pub host_code: Vec<u8>,
 }
 
 /// An `extern fn` as an archive keeps it ([`crate::ExportedFn`]).
@@ -701,6 +706,7 @@ mod tests {
             memory: 0,
             memory_options: Default::default(),
             strategy_type: "mem::Counting".into(),
+            host_code: Vec::new(),
         };
         rkyv::to_bytes::<rkyv::rancor::Error>(&p).unwrap().to_vec()
     }
