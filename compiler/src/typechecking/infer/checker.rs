@@ -5814,10 +5814,9 @@ impl Checker {
         // A top-level `fn` declared further down is a value here too, as a
         // call of it is (#3183).
         let scheme = self
-            .env
-            .lookup(name)
-            .cloned()
-            .or_else(|| self.forward_free_fn_schemes.get(name).cloned());
+            .later_fn_scheme(name)
+            .or_else(|| self.env.lookup(name))
+            .cloned();
         match scheme {
             Some(s) => {
                 self.instantiate_ty(&s)
@@ -5896,6 +5895,15 @@ impl Checker {
             .is_some_and(|f| f == 0 || f >= self.module_frame)
     }
 
+    /// The declared scheme of `name`, a top-level `fn` further down in this
+    /// module, where no local, import or def of this module binds it: an
+    /// earlier module's binding of the name does not hide it (#3677).
+    fn later_fn_scheme(&self, name: &str) -> Option<&Scheme> {
+        self.forward_free_fn_schemes
+            .get(name)
+            .filter(|_| self.env.lookup(name).is_none() || self.bound_by_other_module_frame(name))
+    }
+
     #[inline(never)]
     fn lookup_fn_scheme(&self, ident: &str) -> Option<Scheme> {
         // Proof path: interned free functions resolve by DefId, not the
@@ -5904,10 +5912,7 @@ impl Checker {
         // A later `fn` of this module wins over the bare name an earlier
         // module's frame still binds (`text::starts_with` while checking
         // `bytes`).
-        let env_scheme = match self.forward_free_fn_schemes.get(ident) {
-            Some(fwd) if !self.binds_in_this_module(ident) => Some(fwd.clone()),
-            fwd => self.env.lookup(ident).cloned().or_else(|| fwd.cloned()),
-        };
+        let env_scheme = self.later_fn_scheme(ident).or_else(|| self.env.lookup(ident)).cloned();
         if let Some(&id) = self.local_defs.get(ident)
             && let Some(def_scheme) = self.schemes_by_def.get(&id)
         {
@@ -7090,6 +7095,13 @@ impl Checker {
             })
             .collect();
         for (name, is_static) in names {
+            // A `fn` declared further down has no binding of its own yet:
+            // what the name finds is an earlier module's, and the closure
+            // calls this module's through its forward stub (#3677).
+            if self.later_fn_scheme(&name).is_some() {
+                uncaptured.remove(&name);
+                continue;
+            }
             let Some(env_scheme) = self.env.lookup(&name).cloned() else {
                 continue;
             };
