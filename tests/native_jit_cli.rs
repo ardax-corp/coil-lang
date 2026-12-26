@@ -2319,7 +2319,7 @@ fn derives_at_the_same_offset_of_two_modules_stay_apart() {
 /// that only call it: the tests that reach it fail (#3676).
 #[test]
 fn coil_test_names_a_refused_body() {
-    let src = "#[inline(never)]\nfn twice(int n) -> int { return n * 2; }\ntest \"twice\" { if twice(21) != 42 { panic \"wrong\"; } }\n";
+    let src = "use tests::assert;\n\n#[inline(never)]\nfn twice(int n) -> int { return n * 2; }\ntest(\"twice\") { assert!(twice(21) == 42); }\n";
     let dir = std::env::temp_dir().join(format!("coil-native-{}-test-refused", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join("refused.coil");

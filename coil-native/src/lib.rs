@@ -3340,7 +3340,7 @@ fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_
         }
     }
     // `Context::compile`, with a pass between the optimizer and the backend.
-    let compiled = ctx.verify_if(isa).map_err(Into::into).and_then(|()| ctx.optimize(isa, &mut plane)).and_then(|()| {
+    let compiled = ctx.verify_if(isa).and_then(|()| ctx.optimize(isa, &mut plane)).and_then(|()| {
         if !job.plain {
             rematerialize_constants(&mut ctx.func);
         }
