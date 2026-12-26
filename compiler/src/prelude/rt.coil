@@ -4031,6 +4031,11 @@ comptime if target::os() == "wasi" {
 
     #[no_alloc]
     fn wasi_write(int fd, int buf, int n) -> int {
+        // A closed stream's: `EBADF`, whatever the host says of a number
+        // that is no descriptor (Node: an invalid argument).
+        if fd < 0 {
+            return wasi_errno(8);
+        }
         let v = wasi_io(buf, n);
         let e = wasi_fd_write(fd, v, 1, wrapping_add(v, 8));
         if e != 0 {
@@ -4041,6 +4046,9 @@ comptime if target::os() == "wasi" {
 
     #[no_alloc]
     fn wasi_read(int fd, int buf, int n) -> int {
+        if fd < 0 {
+            return wasi_errno(8);
+        }
         let v = wasi_io(buf, n);
         let e = wasi_fd_read(fd, v, 1, wrapping_add(v, 8));
         if e != 0 {
