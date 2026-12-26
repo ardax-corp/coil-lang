@@ -1,0 +1,10 @@
+// @expected E0102 — two typed pointers convert only through `ptr`.
+// @flags --allow-libc
+extern "c" {
+    fn calloc(int count, int size) -> ptr<uint8>;
+}
+
+fn main() {
+    let bytes = calloc(4, 1);
+    let _ = bytes as ptr<int32>;
+}
