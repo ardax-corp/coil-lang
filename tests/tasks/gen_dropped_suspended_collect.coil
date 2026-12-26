@@ -20,11 +20,15 @@ fn interleaved() -> int {
     let turn = 0;
     while turn < 3 {
         match resume a {
-            GeneratorStep::Yielded(p) => { out = out * 100 + p; },
+            GeneratorStep::Yielded(p) => {
+                out = out * 100 + p;
+            },
             GeneratorStep::Returned(_) => {},
         }
         match resume b {
-            GeneratorStep::Yielded(p) => { out = out * 100 + p; },
+            GeneratorStep::Yielded(p) => {
+                out = out * 100 + p;
+            },
             GeneratorStep::Returned(_) => {},
         }
         turn += 1;
@@ -36,12 +40,16 @@ fn first_two_of_held() -> int {
     let held = counted(5);
     let total = 0;
     match resume held {
-        GeneratorStep::Yielded(p) => { total += p; },
+        GeneratorStep::Yielded(p) => {
+            total += p;
+        },
         GeneratorStep::Returned(_) => {},
     }
     collect();
     match resume held {
-        GeneratorStep::Yielded(p) => { total += p; },
+        GeneratorStep::Yielded(p) => {
+            total += p;
+        },
         GeneratorStep::Returned(_) => {},
     }
     return total;
