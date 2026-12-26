@@ -4255,19 +4255,28 @@ comptime if target::os() == "wasi" {
         return n;
     }
 
-    // A wait on the monotonic clock (`poll_oneoff`, one subscription).
+    // A wait on the monotonic clock (`poll_oneoff`, one subscription). A
+    // host may end one a little early (Node's timer counts milliseconds):
+    // the clock says whether some of it is left to wait.
     #[no_alloc]
     fn wasi_nanosleep(int ts, int left) -> int {
         let sub = ws(WS_SCRATCH);
         let _ = coil_wasm_fill(sub, 0, 96);
         store8(wrapping_add(sub, 8), 0);
         store32(wrapping_add(sub, 16), 1);
-        store64(
-            wrapping_add(sub, 24),
-            wrapping_add(wrapping_mul(load64(ts), 1000000000), load64(wrapping_add(ts, 8))),
-        );
+        let rest = wrapping_add(wrapping_mul(load64(ts), 1000000000), load64(wrapping_add(ts, 8)));
         let ev = wrapping_add(sub, 48);
-        let e = wasi_poll_oneoff(sub, ev, 1, wrapping_add(sub, 88));
+        let now = wrapping_add(sub, 96);
+        let e = wasi_clock_time_get(1, 1, now);
+        let until = wrapping_add(load64(now), rest);
+        while e == 0 && rest > 0 {
+            store64(wrapping_add(sub, 24), rest);
+            e = wasi_poll_oneoff(sub, ev, 1, wrapping_add(sub, 88));
+            if e == 0 {
+                e = wasi_clock_time_get(1, 1, now);
+                rest = wrapping_sub(until, load64(now));
+            }
+        }
         if e != 0 {
             return wasi_errno(e);
         }
