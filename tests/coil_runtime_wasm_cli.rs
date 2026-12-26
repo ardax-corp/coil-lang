@@ -581,6 +581,39 @@ fn sleeps_are_not_cut_short() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The module's memory holds no stack for code to run on: its code runs on
+/// the host's.
+#[test]
+fn no_memory_goes_to_stacks() {
+    let Some(node) = node() else { return };
+    let dir = scratch("memory");
+    let file = dir.join("app.coil");
+    std::fs::write(&file, "use io::sync::print;\n\nfn main() {\n    let _ = print(\"hi\\n\");\n}\n").unwrap();
+    let module = dir.join("app.wasm");
+    let host = dir.join("size.mjs");
+    std::fs::write(
+        &host,
+        r#"import { readFileSync } from "node:fs";
+import { WASI } from "node:wasi";
+const wasi = new WASI({ version: "preview1", returnOnExit: true });
+const { instance } = await WebAssembly.instantiate(readFileSync(process.argv[2]), wasi.getImportObject());
+wasi.start(instance);
+console.log(instance.exports.memory.buffer.byteLength);
+"#,
+    )
+    .unwrap();
+    for flags in [&[][..], &["--memory", "gc"]] {
+        let made = package_with(&file, &module, flags);
+        assert!(made.status.success(), "{}", text(&made.stderr));
+        let got = Command::new(&node).args(["--no-warnings", "--no-turbo-fast-api-calls"]).arg(&host).arg(&module).output().expect("run node");
+        let out = text(&got.stdout);
+        let bytes: u64 = out.strip_prefix("hi\n").and_then(|n| n.trim().parse().ok()).unwrap_or_else(|| panic!("{}: {out}{}", got.status, text(&got.stderr)));
+        // The heap's region is 1 GiB of address space at most.
+        assert!(bytes < (1 << 30) + (32 << 20), "{bytes} bytes");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the module cannot run stops the package, with the list: nothing
 /// falls back to an interpreter it does not have.
 #[test]
