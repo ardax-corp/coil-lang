@@ -199,7 +199,15 @@ pub(crate) fn forget(base: usize) {
     if !on() {
         return;
     }
-    SUSPENDED.lock().retain(|&(b, _)| b != base);
+    // Taken in a collection's order, and held together: none sees the
+    // stack gone with its buffers still named.
+    let mut suspended = SUSPENDED.lock();
+    suspended.retain(|&(b, _)| b != base);
+    // The activations that ran on it are gone with it. One on a fiber
+    // dropped suspended never unlinks, and once the stack's next fiber
+    // suspends, a collection would read its buffers from words that
+    // fiber overwrote (#3679).
+    WORDS.lock().retain(|&(b, _)| b != base);
 }
 
 /// Name the word buffer `words` (the interpreter's registers): its words
