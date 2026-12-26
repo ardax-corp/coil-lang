@@ -2991,9 +2991,11 @@ int main(void) {
     fn emit_refuses_what_it_cannot_do() {
         let dir = temp_dir("emit_refuses");
         let obj = dir.join("app.o");
-        let named = package_to(&dir, &obj, "extern fn read(int a) -> int {\n    return a;\n}\n", &["--emit", "obj"]);
+        // A function the runtime calls on this host.
+        let taken = if cfg!(windows) { "WriteFile" } else { "read" };
+        let named = package_to(&dir, &obj, &format!("extern fn {taken}(int a) -> int {{\n    return a;\n}}\n"), &["--emit", "obj"]);
         let said = String::from_utf8_lossy(&named.stderr);
-        assert!(!named.status.success() && said.contains("`extern fn read` has the name of a C function"), "{said}");
+        assert!(!named.status.success() && said.contains(&format!("`extern fn {taken}` has the name of a C function")), "{said}");
         for (args, says) in [
             (&["--emit", "obj", "--no-aot"][..], "--emit` needs native code"),
             (&["--emit", "lib", "--link-arg", "-lm"][..], "--link-arg"),
