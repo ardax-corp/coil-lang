@@ -199,7 +199,15 @@ pub(crate) fn forget(base: usize) {
     if !on() {
         return;
     }
-    SUSPENDED.lock().retain(|&(b, _)| b != base);
+    // Taken in a collection's order, and held together: none sees the
+    // stack gone with its buffers still named.
+    let mut suspended = SUSPENDED.lock();
+    suspended.retain(|&(b, _)| b != base);
+    // The activations that ran on it are gone with it. One on a fiber
+    // dropped suspended never unlinks, and once the stack's next fiber
+    // suspends, a collection would read its buffers from words that
+    // fiber overwrote (#3679).
+    WORDS.lock().retain(|&(b, _)| b != base);
 }
 
 /// Name the word buffer `words` (the interpreter's registers): its words
@@ -1513,6 +1521,23 @@ mod tests {
         let seen = found.contains(&token);
         assert!(seen);
         std::hint::black_box(&token);
+    }
+
+    #[test]
+    fn a_forgotten_stack_takes_its_buffers_with_it() {
+        // #3679: an activation on a generator fiber dropped while
+        // suspended never unlinks. Once the stack's next fiber suspends,
+        // a collection must not read buffers the new fiber overwrote.
+        turn_on();
+        let base = 0x7a00_0000_0000usize;
+        let words = vec![1u64, 0xfeed_f1b3];
+        enter(base);
+        register_words(&words);
+        leave();
+        forget(base);
+        let left = WORDS.lock().iter().any(|&(b, _)| b == base);
+        unregister_words(&words);
+        assert!(!left);
     }
 
     #[test]
