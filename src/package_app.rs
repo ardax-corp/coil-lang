@@ -1886,7 +1886,6 @@ pub fn cmd_package(
         // mixed packages (`scripts/wasm_package_smoke.sh`).
         let keep = std::env::var_os("COIL_WASM_WIDE_TWINS").is_some_and(|v| v == "1");
         compiler::native_mir::set_wide_twins(!wasi || keep || pipeline.memory() == common::MemoryStrategy::MarkSweep);
-        compiler::native_mir::set_yield_words(!wasi);
     }
     // A module on the runtime written in Coil has one thread: no loop is
     // split across workers.

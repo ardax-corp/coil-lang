@@ -194,6 +194,8 @@ pub struct Env {
     /// `NativeCtx::calls`: the chain of call sites the runtime reads for a
     /// backtrace and a contract's blame.
     pub ctx_calls: u32,
+    /// `NativeCtx::yield_more`: the words a yield carries beside its own.
+    pub ctx_yield_more: u32,
     /// `NativeCtx::hash_seed`.
     pub hash_seed: u32,
     /// What in-place map ops read of a string ([`string_at`]): a header's
@@ -357,6 +359,8 @@ fn inst_refusal(f: &MirFunc, i: &MirInst) -> Option<String> {
         | MirInst::ResumeCoro { .. }
         | MirInst::Yield { .. }
         | MirInst::DoneCoro { .. }
+        | MirInst::YieldWord { .. }
+        | MirInst::ResumeWord { .. }
         | MirInst::LanesToWords { .. } => return None,
         MirInst::ByteScan { .. } | MirInst::VecLoop { .. } => {
             return compiler::native_mir::vector_op(i).is_none().then(|| "a vector op the runtime's encoding cannot hold".to_string());
@@ -2910,6 +2914,24 @@ impl<'a> Lower<'a> {
                 self.get(*handle);
                 self.call_helper("coil_native_coro_done");
                 self.set_word(*dest);
+            }
+            // The context's yield area, as native code uses it.
+            MirInst::YieldWord { dest, idx, value } => {
+                let at = self.env.ctx_yield_more + 8 * (u32::from(*idx) - 1);
+                self.ctx();
+                self.get(*value);
+                self.c.i64_store(at);
+                self.c.i64_const(0);
+                self.set_word(*dest);
+            }
+            MirInst::ResumeWord { dest, idx } => {
+                let at = self.env.ctx_yield_more + 8 * (u32::from(*idx) - 1);
+                self.ctx();
+                self.c.i64_load(at);
+                self.set_word(*dest);
+                self.ctx();
+                self.c.i64_const(0);
+                self.c.i64_store(at);
             }
             MirInst::LaneIndex { dest, dest_hi, dest_more, array, index, shape } if !dest_more.is_empty() => {
                 let [last] = dest_more.as_slice() else { return Err("unsupported wide lane index width".into()) };
