@@ -408,6 +408,10 @@ def main() -> None:
             if not src.is_file():
                 sys.exit(f"error: no {src}: run scripts/wasm/build_runner_object.py after building coil-embed.wasm")
             shutil.copy2(src, kit / name)
+    elif a.triple == "wasm32-wasip1-threads":
+        # WASI with threads (#3519): the runner alone; C is not linked into
+        # this target yet.
+        shutil.copy2(a.embed, kit / "coil-embed.wasm")
     elif a.triple == "wasm32-unknown-emscripten":
         # emcc writes the runner (coil_embed.wasm) and the script that loads
         # it (coil-embed.js); packaging copies the script beside the program

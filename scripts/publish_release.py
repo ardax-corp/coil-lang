@@ -47,7 +47,7 @@ PLATFORMS = [
 # Link kits of targets no runner builds on, packed by another platform's job.
 KITS_FOR = {
     "x86_64-unknown-linux-gnu": ["aarch64-linux-android", "x86_64-linux-android"],
-    "wasm32-wasip1": ["wasm32-unknown-emscripten"],
+    "wasm32-wasip1": ["wasm32-unknown-emscripten", "wasm32-wasip1-threads"],
 }
 NOTES = """\
 Rolling pre-release of coil, rebuilt from main after every green CI run. Each platform is replaced as soon as its build is done, so they can be from different commits:
@@ -55,7 +55,7 @@ Rolling pre-release of coil, rebuilt from main after every green CI run. Each pl
 {table}
 
 Not a stable release: the binaries and this tag are replaced on every build. A toolkit and a link kit work together only when they are from the same commit.
-`coil-<triple>.tar.gz` (on Windows also as `.zip`) holds the whole toolkit (coil, coil-test, coil-fmt, coil-doc, coil-lsp, coil-debug, coil-dissect, coil-embed, and libcoil.a, the runtime `coil package --runtime rust` links native executables with, which coil also carries inside it, and `targets/lld/lld`, the linker `coil package --target` runs) under one directory; `coil-target-<triple>.tar.gz` is the kit for building that target from any host (`spool target add <triple>`, or unpack it into `targets/` beside coil; the wasm32-wasip1 one holds the runner coil-embed.wasm and what a program that calls C links it again from, the wasm32-unknown-emscripten one (for the browser) comes with the wasm32-wasip1 build, and the Android ones with the x86_64-unknown-linux-gnu build); `coil-embed-<triple>` is the standalone packaging runner. `coil-wasm32-wasip1.wasm` is coil for WASI (the website playground). `coil-embed-wasm32-wasip1.wasm` is the runner `coil package --target wasm32-wasip1` uses (the same file as in its kit). `SHA256SUMS` lists their checksums."""
+`coil-<triple>.tar.gz` (on Windows also as `.zip`) holds the whole toolkit (coil, coil-test, coil-fmt, coil-doc, coil-lsp, coil-debug, coil-dissect, coil-embed, and libcoil.a, the runtime `coil package --runtime rust` links native executables with, which coil also carries inside it, and `targets/lld/lld`, the linker `coil package --target` runs) under one directory; `coil-target-<triple>.tar.gz` is the kit for building that target from any host (`spool target add <triple>`, or unpack it into `targets/` beside coil; the wasm32-wasip1 one holds the runner coil-embed.wasm and what a program that calls C links it again from, the wasm32-unknown-emscripten one (for the browser) and the wasm32-wasip1-threads one (WASI hosts with wasi-threads) come with the wasm32-wasip1 build, and the Android ones with the x86_64-unknown-linux-gnu build); `coil-embed-<triple>` is the standalone packaging runner. `coil-wasm32-wasip1.wasm` is coil for WASI (the website playground). `coil-embed-wasm32-wasip1.wasm` is the runner `coil package --target wasm32-wasip1` uses (the same file as in its kit). `SHA256SUMS` lists their checksums."""
 
 
 class GitHub:

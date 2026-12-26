@@ -415,6 +415,16 @@ jobs:
             --coil target/wasm32-wasip1/release/coil.wasm \
             --embed target/wasm32-wasip1/release/coil-embed.wasm --out dist
 
+      # The wasm32-wasip1-threads kit (WASI hosts with wasi-threads, #3519):
+      # its runner runs `thread::spawn` jobs on worker threads.
+      - name: Build the threaded WASI runner
+        run: |
+          rustup target add wasm32-wasip1-threads
+          cargo build --release --target wasm32-wasip1-threads -p coil-embed
+          python3 scripts/build_target_kit.py --triple wasm32-wasip1-threads \
+            --coil target/wasm32-wasip1/release/coil.wasm \
+            --embed target/wasm32-wasip1-threads/release/coil-embed.wasm --out dist
+
       # The wasm32-unknown-emscripten kit (the browser; docs/internals/wasm.md,
       # "Emscripten"): the runner emcc links and its script, stamped as above.
       - name: Build the Emscripten runner
