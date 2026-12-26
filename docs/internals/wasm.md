@@ -647,7 +647,7 @@ for this one. A hello world is about 250 kB (100 kB gzipped), against about
 - **Fail closed.** What the module cannot have stops the package with the
   list (as `coil_runtime_gaps` does natively): a C function with no wasi
   body, a helper with no body, a body the emitter refuses (results of more
-  than two words, some wide lane shapes, FFI), signals and a strategy of the
+  than two words, FFI), signals and a strategy of the
   program's own (its hooks are bodies the native backend compiles into each
   allocation, count and slab operation; nothing here does).
   `COIL_WASM_REACH=1` names the chain of runtime bodies that reaches a

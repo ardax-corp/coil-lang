@@ -260,6 +260,12 @@ pub fn ret_words(f: &MirFunc) -> usize {
 
 /// Why `f` gets no wasm code, if it does not.
 pub fn refusal(f: &MirFunc) -> Option<String> {
+    refused(f, false)
+}
+
+/// [`refusal`], where `any_lane`s of a wide tuple compile, not only the
+/// shape the runner's helpers are bound to ([`three_word_lane`]).
+fn refused(f: &MirFunc, any_lane: bool) -> Option<String> {
     if let Some(why) = f.emit_refusal {
         return Some(why.to_string());
     }
@@ -274,7 +280,7 @@ pub fn refusal(f: &MirFunc) -> Option<String> {
     }
     for b in &f.blocks {
         for i in &b.insts {
-            if let Some(why) = inst_refusal(f, i) {
+            if let Some(why) = inst_refusal(f, i, any_lane) {
                 return Some(why);
             }
         }
@@ -301,14 +307,19 @@ pub fn coil_rt_refusal(f: &MirFunc) -> Option<String> {
         }
         let mut f = f.clone();
         f.home_base = None;
-        return refusal(&f);
+        return refused(&f, true);
     }
-    refusal(f)
+    refused(f, true)
 }
 
 /// A cleanup pad on the runtime written in Coil ([`coil_rt_refusal`]).
 fn coil_rt_pad(env: &Env, f: &MirFunc) -> bool {
     env.coil_rt && f.home_base.is_some()
+}
+
+/// The words of a wide lane element, in order.
+fn wide(lo: ValueId, hi: ValueId, more: &[ValueId]) -> Vec<ValueId> {
+    [lo, hi].iter().chain(more).copied().collect()
 }
 
 // The mask is by lane for a wide tuple. Bind the same flat shape on
@@ -320,7 +331,7 @@ fn three_word_lane(f: &MirFunc, shape: &compiler::native_mir::MirLaneShape, arra
         && ty_of(f, *last) == MirTy::I64
 }
 
-fn inst_refusal(f: &MirFunc, i: &MirInst) -> Option<String> {
+fn inst_refusal(f: &MirFunc, i: &MirInst, any_lane: bool) -> Option<String> {
     let name = match i {
         MirInst::Const { .. }
         | MirInst::Cmp { .. }
@@ -377,22 +388,22 @@ fn inst_refusal(f: &MirFunc, i: &MirInst) -> Option<String> {
             if more.is_empty() {
                 return None;
             }
-            let supported = ty_of(f, *dest) == MirTy::HeapRef && three_word_lane(f, shape, *array, *lo, *hi, more);
+            let supported = any_lane || (ty_of(f, *dest) == MirTy::HeapRef && three_word_lane(f, shape, *array, *lo, *hi, more));
             return (!supported).then(|| "unsupported wide lane push shape".to_string());
         }
         MirInst::LaneIndex { dest, dest_hi, dest_more, array, index, shape } => {
             if dest_more.is_empty() {
                 return None;
             }
-            let supported = ty_of(f, *index) == MirTy::I64 && three_word_lane(f, shape, *array, *dest, *dest_hi, dest_more);
+            let supported = any_lane || (ty_of(f, *index) == MirTy::I64 && three_word_lane(f, shape, *array, *dest, *dest_hi, dest_more));
             return (!supported).then(|| "unsupported wide lane index shape".to_string());
         }
         MirInst::LaneStore { dest, array, index, lo, hi, more, shape } => {
             if more.is_empty() {
                 return None;
             }
-            let supported = ty_of(f, *dest) == MirTy::Bool && ty_of(f, *index) == MirTy::I64
-                && three_word_lane(f, shape, *array, *lo, *hi, more);
+            let supported = any_lane || (ty_of(f, *dest) == MirTy::Bool && ty_of(f, *index) == MirTy::I64
+                && three_word_lane(f, shape, *array, *lo, *hi, more));
             return (!supported).then(|| "unsupported wide lane store shape".to_string());
         }
         MirInst::Call { dest_more, .. } => {
@@ -2990,9 +3001,8 @@ impl<'a> Lower<'a> {
                 self.c.i64_store(at);
             }
             MirInst::LaneIndex { dest, dest_hi, dest_more, array, index, shape } if !dest_more.is_empty() => {
-                let [last] = dest_more.as_slice() else { return Err("unsupported wide lane index width".into()) };
                 let site = self.site(loc);
-                self.index_three(*array, *index, [*dest, *dest_hi, *last], shape, site)?;
+                self.index_wide(*array, *index, &wide(*dest, *dest_hi, dest_more), shape, site)?;
             }
             MirInst::LaneIndex { dest, dest_hi, array, index, .. } => {
                 let site = self.site(loc);
@@ -3009,9 +3019,8 @@ impl<'a> Lower<'a> {
                 self.set_word(*dest_hi);
             }
             MirInst::LaneStore { dest, array, index, lo, hi, more, shape } if !more.is_empty() => {
-                let [last] = more.as_slice() else { return Err("unsupported wide lane store width".into()) };
                 let site = self.site(loc);
-                self.write_three(*array, Some(*index), [*lo, *hi, *last], shape, site)?;
+                self.write_wide(*array, Some(*index), &wide(*lo, *hi, more), shape, site)?;
                 self.c.i64_eqz().if_();
                 self.bail(TRAP_HELPER, site);
                 self.c.end();
@@ -3042,8 +3051,7 @@ impl<'a> Lower<'a> {
                     self.shape(shape);
                     self.call_helper("coil_native_lane_push");
                 } else {
-                    let [last] = more.as_slice() else { return Err("unsupported wide lane push width".into()) };
-                    self.write_three(*array, None, [*lo, *hi, *last], shape, site)?;
+                    self.write_wide(*array, None, &wide(*lo, *hi, more), shape, site)?;
                 }
                 self.c.local_set(self.t0);
                 self.check(site);
@@ -3237,15 +3245,15 @@ impl<'a> Lower<'a> {
     }
 
     /// A shaped wide read starts with the shape in the output buffer.
-    /// Only a successful call replaces it with three borrowed words.
-    fn index_three(&mut self, array: ValueId, index: ValueId, dest: [ValueId; 3], shape: &compiler::native_mir::MirLaneShape, site: u64) -> Result<(), String> {
+    /// Only a successful call replaces it with the element's borrowed words.
+    fn index_wide(&mut self, array: ValueId, index: ValueId, dest: &[ValueId], shape: &compiler::native_mir::MirLaneShape, site: u64) -> Result<(), String> {
         if !self.env.helpers.contains_key(WIDE_INDEX) {
             return Err("runner has no wide index helper".into());
         }
-        let mut out = [0; 3];
-        let k = machine::native::wide_lane_k(3, shape.tag_mask, shape.payload_mask, shape.unit_mask, &mut out, 0);
-        self.check_lane_scratch(32, site);
-        if machine::native::PUSH_ROUTE_CHECK {
+        let mut out = vec![0; dest.len()];
+        let k = machine::native::wide_lane_k(dest.len(), shape.tag_mask, shape.payload_mask, shape.unit_mask, &mut out, 0);
+        self.check_lane_scratch((8 * out.len()).next_multiple_of(16) as i32, site);
+        if machine::native::PUSH_ROUTE_CHECK && dest.len() == 3 {
             self.ctx();
             self.c.i64_const(machine::native::THREE_INDEX_ROUTE);
             self.call_helper("coil_native_probe");
@@ -3256,7 +3264,6 @@ impl<'a> Lower<'a> {
         self.get(index);
         self.c.i64_const(k as i64);
         let bytes = self.words(&[], &out);
-        debug_assert_eq!(bytes, 32);
         self.call_helper(WIDE_INDEX);
         // LaneIndex is synchronous. Release scratch before unwinding the
         // frame, and never consume the shape as output on a failed read.
@@ -3266,7 +3273,7 @@ impl<'a> Lower<'a> {
         self.release(bytes);
         self.bail(TRAP_HELPER, site);
         self.c.end();
-        for (i, d) in dest.into_iter().enumerate() {
+        for (i, &d) in dest.iter().enumerate() {
             self.c.local_get(self.spt).i64_load(8 * i as u32);
             self.set_word(d);
         }
@@ -3274,9 +3281,9 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// One synchronous helper call. The buffer holds three element words
+    /// One synchronous helper call. The buffer holds the element's words
     /// and the three-word trailer that wide_lane_k writes for this shape.
-    fn write_three(&mut self, array: ValueId, index: Option<ValueId>, values: [ValueId; 3], shape: &compiler::native_mir::MirLaneShape, site: u64) -> Result<(), String> {
+    fn write_wide(&mut self, array: ValueId, index: Option<ValueId>, values: &[ValueId], shape: &compiler::native_mir::MirLaneShape, site: u64) -> Result<(), String> {
         let (helper, route) = match index {
             Some(_) => (WIDE_STORE, machine::native::THREE_STORE_ROUTE),
             None => (WIDE_PUSH, machine::native::THREE_PUSH_ROUTE),
@@ -3285,9 +3292,9 @@ impl<'a> Lower<'a> {
             return Err(format!("runner has no {helper} helper"));
         }
         let mut trailer = [0; 3];
-        let k = machine::native::wide_lane_k(3, shape.tag_mask, shape.payload_mask, shape.unit_mask, &mut trailer, 0);
-        self.check_lane_scratch(48, site);
-        if machine::native::PUSH_ROUTE_CHECK {
+        let k = machine::native::wide_lane_k(values.len(), shape.tag_mask, shape.payload_mask, shape.unit_mask, &mut trailer, 0);
+        self.check_lane_scratch((8 * (values.len() + trailer.len())).next_multiple_of(16) as i32, site);
+        if machine::native::PUSH_ROUTE_CHECK && values.len() == 3 {
             self.ctx();
             self.c.i64_const(route);
             self.call_helper("coil_native_probe");
@@ -3298,8 +3305,7 @@ impl<'a> Lower<'a> {
         if let Some(i) = index {
             self.get(i);
         }
-        let bytes = self.words(&values.map(Some), &trailer);
-        debug_assert_eq!(bytes, 48);
+        let bytes = self.words(&values.iter().map(|v| Some(*v)).collect::<Vec<_>>(), &trailer);
         self.c.i64_const(k as i64);
         self.call_helper(helper);
         // Restore even when the caller's subsequent bail check unwinds.
