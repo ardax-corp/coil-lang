@@ -115,6 +115,9 @@ pub const TARGETS: &[Target] = &[
     Target { triple: "aarch64-apple-ios-sim", os: Os::Ios, arch: Arch::Aarch64, env: Env::AppleSim, cross: None },
     Target { triple: "x86_64-pc-windows-msvc", os: Os::Windows, arch: Arch::X86_64, env: Env::Msvc, cross: None },
     Target { triple: "wasm32-wasip1", os: Os::Wasi, arch: Arch::Wasm32, env: Env::Wasi, cross: None },
+    // WASI with threads (wasi-threads): shared memory, `thread::spawn` on
+    // the host's threads. Hosts without them take `wasm32-wasip1`.
+    Target { triple: "wasm32-wasip1-threads", os: Os::Wasi, arch: Arch::Wasm32, env: Env::Wasi, cross: None },
     Target { triple: "wasm32-unknown-emscripten", os: Os::Emscripten, arch: Arch::Wasm32, env: Env::Emscripten, cross: None },
 ];
 

@@ -141,6 +141,11 @@ pub const TRIPLE: &str = "wasm32-wasip1";
 /// it.
 pub const EMSCRIPTEN: &str = "wasm32-unknown-emscripten";
 
+/// WASI with threads (wasi-threads, #3519): the runner imports a shared
+/// memory and `wasi.thread-spawn`, and each thread is an instance of the
+/// module on that memory.
+pub const THREADS: &str = "wasm32-wasip1-threads";
+
 /// The runner's file name in the target's kit directory.
 const RUNNER: &str = "coil-embed.wasm";
 
@@ -361,8 +366,9 @@ pub fn find_runner(triple: &str, runner: Option<&Path>) -> Result<PathBuf, Strin
 pub fn read_runner(triple: &str, runner_path: &Path) -> Result<Vec<u8>, String> {
     let shown = runner_path.display();
     let runner = std::fs::read(runner_path).map_err(|e| format!("cannot read runner `{shown}`: {e}"))?;
-    let emscripten = imports_from(&runner, EMSCRIPTEN_MODULE);
-    if !is_wasm_runner(&runner) || emscripten != (triple == EMSCRIPTEN) {
+    let threads = imports_from(&runner, THREADS_MODULE);
+    let emscripten = !threads && imports_from(&runner, EMSCRIPTEN_MODULE);
+    if !is_wasm_runner(&runner) || emscripten != (triple == EMSCRIPTEN) || threads != (triple == THREADS) {
         return Err(format!("runner `{shown}` is not an unpackaged `coil-embed` built for {triple}"));
     }
     Ok(runner)
@@ -371,6 +377,10 @@ pub fn read_runner(triple: &str, runner_path: &Path) -> Result<Vec<u8>, String> 
 /// The module an Emscripten runner's own imports come from (its
 /// JavaScript gives them); a WASI runner imports from WASI alone.
 const EMSCRIPTEN_MODULE: &[u8] = b"env";
+
+/// The module a threaded WASI runner imports `thread-spawn` from; a
+/// runner without threads imports nothing from it.
+const THREADS_MODULE: &[u8] = b"wasi";
 
 /// Whether `module` imports anything from the module named `from`.
 fn imports_from(module: &[u8], from: &[u8]) -> bool {
@@ -519,7 +529,13 @@ const SLOT_EMPTY: [u8; 8] = [0x4c, 0x49, 0x4f, 0x43, 0xff, 0xff, 0xff, 0xff];
 
 const WASM_MAGIC: &[u8; 8] = b"\0asm\x01\0\0\0";
 const PAGE: u64 = 65536;
+const SECTION_TYPE: u8 = 1;
+const SECTION_IMPORT: u8 = 2;
+const SECTION_FUNCTION: u8 = 3;
 const SECTION_MEMORY: u8 = 5;
+const SECTION_START: u8 = 8;
+const SECTION_ELEM: u8 = 9;
+const SECTION_CODE: u8 = 10;
 const SECTION_DATA: u8 = 11;
 const SECTION_DATA_COUNT: u8 = 12;
 
@@ -562,13 +578,21 @@ pub fn embed_package(runner: &[u8], package: &[u8], code: &[u8], link: &[u8]) ->
         return Err("not a WebAssembly module (version 1)".to_string());
     }
     let sections = read_sections(runner)?;
-    let memory = sections.iter().find(|s| s.id == SECTION_MEMORY).ok_or("the module has no memory section")?;
-    let mut limits = read_memory(&runner[memory.body.clone()])?;
+    // A runner with threads imports its memory, shared between the
+    // module's instances (one per thread), instead of defining it.
+    let imports = sections.iter().find(|s| s.id == SECTION_IMPORT).map(|s| read_imports(&runner[s.body.clone()])).transpose()?;
+    let mut limits = match sections.iter().find(|s| s.id == SECTION_MEMORY) {
+        Some(memory) => read_memory(&runner[memory.body.clone()])?,
+        None => imports.as_ref().and_then(|i| i.memory.as_ref()).map(|m| m.limits).ok_or("the module has no memory")?,
+    };
     // The package sits at the end of the initial memory, on a fresh page:
     // the allocator's heap ends where that memory ended at link time
     // (`__heap_end`), and grows past the new minimum with `memory.grow`.
+    // A shared memory keeps one more word there: the flag that says the
+    // package was copied in (each instance runs the start function).
     let at = limits.min.checked_mul(PAGE).ok_or("memory too large")?;
-    let pages = (payload.len() as u64).div_ceil(PAGE).max(1);
+    let flag_word = if limits.shared { 4 } else { 0 };
+    let pages = (payload.len() as u64 + flag_word).div_ceil(PAGE).max(1);
     limits.min += pages;
     if limits.min * PAGE > u64::from(u32::MAX) + 1 {
         return Err("the program does not fit in a 4 GiB wasm32 memory".to_string());
@@ -580,27 +604,90 @@ pub fn embed_package(runner: &[u8], package: &[u8], code: &[u8], link: &[u8]) ->
     }
     let at = u32::try_from(at).map_err(|_| "memory too large")?;
     let len = u32::try_from(package.len()).map_err(|_| "the program is larger than 4 GiB")?;
-    u32::try_from(payload.len()).map_err(|_| "the program is larger than 4 GiB")?;
+    let payload_len = u32::try_from(payload.len()).map_err(|_| "the program is larger than 4 GiB")?;
+    let flag_at = u32::try_from(limits.min * PAGE - 4).map_err(|_| "memory too large")?;
+
+    // In a shared memory the package is a passive segment that a new start
+    // function copies in once, then the runner's own start function (its
+    // `__wasm_init_memory`, which guards its own segments the same way).
+    let count_in = |id: u8| -> Result<u32, String> { sections.iter().find(|s| s.id == id).map_or(Ok(0), |s| Reader { bytes: &runner[s.body.clone()], at: 0 }.u32()) };
+    let data_segments = count_in(SECTION_DATA)?;
+    let init_type = count_in(SECTION_TYPE)?;
+    let init_fn = imports.as_ref().map_or(0, |i| i.functions) + count_in(SECTION_FUNCTION)?;
+    let old_start = sections.iter().find(|s| s.id == SECTION_START).map(|s| Reader { bytes: &runner[s.body.clone()], at: 0 }.u32()).transpose()?;
 
     let mut out = Vec::with_capacity(runner.len() + payload.len() + 64);
     out.extend_from_slice(WASM_MAGIC);
     let mut wrote_data = false;
+    let mut wrote_start = false;
+    let mut wrote_code = false;
     for s in &sections {
         let body = &runner[s.body.clone()];
+        // Each section is written in its place; a start section the runner
+        // lacks goes before the first section that follows it.
+        if limits.shared && !wrote_start && matches!(s.id, SECTION_ELEM | SECTION_DATA_COUNT | SECTION_CODE | SECTION_DATA) {
+            let mut new = Vec::new();
+            leb_u32(&mut new, init_fn);
+            write_section(&mut out, SECTION_START, &new);
+            wrote_start = true;
+        }
         match s.id {
             SECTION_MEMORY => write_section(&mut out, s.id, &write_memory(&limits)),
+            SECTION_IMPORT if limits.shared => {
+                let imports = imports.as_ref().ok_or("the module has no imports")?;
+                let memory = imports.memory.as_ref().ok_or("the module imports no memory")?;
+                let mut new = body[..memory.limits_at.start].to_vec();
+                new.extend_from_slice(&write_limits(&limits));
+                new.extend_from_slice(&body[memory.limits_at.end..]);
+                write_section(&mut out, s.id, &new);
+            }
+            SECTION_TYPE if limits.shared => {
+                let mut new = Vec::new();
+                leb_u32(&mut new, init_type + 1);
+                new.extend_from_slice(&body[Reader { bytes: body, at: 0 }.after_u32()?..]);
+                new.extend_from_slice(&[0x60, 0, 0]);
+                write_section(&mut out, s.id, &new);
+            }
+            SECTION_FUNCTION if limits.shared => {
+                let mut new = Vec::new();
+                leb_u32(&mut new, count_in(SECTION_FUNCTION)? + 1);
+                new.extend_from_slice(&body[Reader { bytes: body, at: 0 }.after_u32()?..]);
+                leb_u32(&mut new, init_type);
+                write_section(&mut out, s.id, &new);
+            }
+            SECTION_START if limits.shared => {
+                let mut new = Vec::new();
+                leb_u32(&mut new, init_fn);
+                write_section(&mut out, s.id, &new);
+                wrote_start = true;
+            }
+            SECTION_CODE if limits.shared => {
+                let mut new = Vec::new();
+                leb_u32(&mut new, count_in(SECTION_CODE)? + 1);
+                new.extend_from_slice(&body[Reader { bytes: body, at: 0 }.after_u32()?..]);
+                let f = init_memory(flag_at, at, payload_len, data_segments, old_start);
+                leb_u32(&mut new, f.len() as u32);
+                new.extend_from_slice(&f);
+                write_section(&mut out, s.id, &new);
+                wrote_code = true;
+            }
             SECTION_DATA => {
                 let mut r = Reader { bytes: body, at: 0 };
                 let count = r.u32()?;
                 let mut new = Vec::with_capacity(body.len() + payload.len() + 16);
                 leb_u32(&mut new, count + 1);
                 new.extend_from_slice(&body[r.at..]);
-                // Active, memory 0, at `i32.const at`.
-                new.push(0);
-                new.push(0x41);
-                leb_i32(&mut new, at as i32);
-                new.push(0x0b);
-                leb_u32(&mut new, payload.len() as u32);
+                if limits.shared {
+                    // Passive.
+                    new.push(1);
+                } else {
+                    // Active, memory 0, at `i32.const at`.
+                    new.push(0);
+                    new.push(0x41);
+                    leb_i32(&mut new, at as i32);
+                    new.push(0x0b);
+                }
+                leb_u32(&mut new, payload_len);
                 new.extend_from_slice(payload);
                 write_section(&mut out, s.id, &new);
                 wrote_data = true;
@@ -613,6 +700,9 @@ pub fn embed_package(runner: &[u8], package: &[u8], code: &[u8], link: &[u8]) ->
             }
             _ => write_section(&mut out, s.id, body),
         }
+    }
+    if limits.shared && !(wrote_code && sections.iter().any(|s| s.id == SECTION_DATA_COUNT)) {
+        return Err("the module has no code or data count section (not a `coil-embed` runner)".to_string());
     }
     if !wrote_data {
         return Err("the module has no data section (not a `coil-embed` runner)".to_string());
@@ -679,9 +769,111 @@ fn read_sections(module: &[u8]) -> Result<Vec<Section>, String> {
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
 struct Limits {
     min: u64,
     max: Option<u64>,
+    /// A shared memory (threads); always has a `max`.
+    shared: bool,
+}
+
+/// What packaging needs from a module's imports: how many functions it
+/// imports (the module's own are numbered after them), and its memory
+/// when it imports one, with where that import's limits are in the
+/// section's body.
+struct Imports {
+    functions: u32,
+    memory: Option<ImportedMemory>,
+}
+
+struct ImportedMemory {
+    limits: Limits,
+    limits_at: std::ops::Range<usize>,
+}
+
+fn read_imports(body: &[u8]) -> Result<Imports, String> {
+    let mut r = Reader { bytes: body, at: 0 };
+    let mut out = Imports { functions: 0, memory: None };
+    for _ in 0..r.u32()? {
+        for _ in 0..2 {
+            let len = r.u32()? as usize;
+            r.at += len;
+        }
+        match r.byte()? {
+            0 => {
+                r.u32()?;
+                out.functions += 1;
+            }
+            1 => {
+                r.byte()?;
+                read_limits(&mut r)?;
+            }
+            2 => {
+                let start = r.at;
+                let limits = read_limits(&mut r)?;
+                out.memory = Some(ImportedMemory { limits, limits_at: start..r.at });
+            }
+            3 => {
+                r.byte()?;
+                r.byte()?;
+            }
+            4 => {
+                r.byte()?;
+                r.u32()?;
+            }
+            k => return Err(format!("unsupported import kind {k}")),
+        }
+    }
+    Ok(out)
+}
+
+fn read_limits(r: &mut Reader<'_>) -> Result<Limits, String> {
+    let flags = r.byte()?;
+    if flags & !3 != 0 {
+        return Err(format!("unsupported memory (flags {flags:#x}: 64-bit)"));
+    }
+    let min = u64::from(r.u32()?);
+    let max = if flags & 1 != 0 { Some(u64::from(r.u32()?)) } else { None };
+    Ok(Limits { min, max, shared: flags & 2 != 0 })
+}
+
+fn write_limits(limits: &Limits) -> Vec<u8> {
+    let mut out = vec![u8::from(limits.max.is_some()) | (u8::from(limits.shared) << 1)];
+    leb_u32(&mut out, limits.min as u32);
+    if let Some(max) = limits.max {
+        leb_u32(&mut out, max as u32);
+    }
+    out
+}
+
+/// The body of the start function of a module with a shared memory: the
+/// first instance to run it copies the package in (data segment `segment`,
+/// `len` bytes to `at`), as the flag word at `flag_at` records; then the
+/// runner's own start function `then`.
+fn init_memory(flag_at: u32, at: u32, len: u32, segment: u32, then: Option<u32>) -> Vec<u8> {
+    let mut f = vec![0];
+    let i32_const = |f: &mut Vec<u8>, v: u32| {
+        f.push(0x41);
+        leb_i32(f, v as i32);
+    };
+    i32_const(&mut f, flag_at);
+    i32_const(&mut f, 0);
+    i32_const(&mut f, 1);
+    // i32.atomic.rmw.cmpxchg align=4 offset=0; i32.eqz; if
+    f.extend_from_slice(&[0xfe, 0x48, 2, 0, 0x45, 0x04, 0x40]);
+    i32_const(&mut f, at);
+    i32_const(&mut f, 0);
+    i32_const(&mut f, len);
+    // memory.init segment 0; end
+    f.extend_from_slice(&[0xfc, 8]);
+    leb_u32(&mut f, segment);
+    f.extend_from_slice(&[0, 0x0b]);
+    if let Some(then) = then {
+        f.push(0x10);
+        leb_u32(&mut f, then);
+    }
+    f.push(0x0b);
+    f
 }
 
 fn read_memory(body: &[u8]) -> Result<Limits, String> {
@@ -689,21 +881,16 @@ fn read_memory(body: &[u8]) -> Result<Limits, String> {
     if r.u32()? != 1 {
         return Err("the module does not have exactly one memory".to_string());
     }
-    let flags = r.byte()?;
-    if flags & !1 != 0 {
-        return Err(format!("unsupported memory (flags {flags:#x}: shared or 64-bit)"));
+    let limits = read_limits(&mut r)?;
+    if limits.shared {
+        return Err("unsupported memory: a shared memory the module defines".to_string());
     }
-    let min = u64::from(r.u32()?);
-    let max = if flags & 1 != 0 { Some(u64::from(r.u32()?)) } else { None };
-    Ok(Limits { min, max })
+    Ok(limits)
 }
 
 fn write_memory(limits: &Limits) -> Vec<u8> {
-    let mut out = vec![1, u8::from(limits.max.is_some())];
-    leb_u32(&mut out, limits.min as u32);
-    if let Some(max) = limits.max {
-        leb_u32(&mut out, max as u32);
-    }
+    let mut out = vec![1];
+    out.extend_from_slice(&write_limits(limits));
     out
 }
 
@@ -759,6 +946,12 @@ impl Reader<'_> {
             }
         }
         Err("bad LEB128".to_string())
+    }
+
+    /// Where what follows the LEB128 count at the start is.
+    fn after_u32(mut self) -> Result<usize, String> {
+        self.u32()?;
+        Ok(self.at)
     }
 }
 
@@ -926,6 +1119,90 @@ mod tests {
         assert!(out.ends_with(&package));
         // A packaged module is not a runner.
         assert!(embed_package(&out, &package, &[], &[]).is_err());
+    }
+
+    /// A runner with threads, as rustc writes one for wasm32-wasip1-threads:
+    /// a shared memory it imports, `wasi.thread-spawn`, and a start function
+    /// that copies its passive data in.
+    fn threads_module() -> Vec<u8> {
+        let mut m = WASM_MAGIC.to_vec();
+        // Type 0: () -> (); type 1: (i32) -> i32.
+        write_section(&mut m, SECTION_TYPE, &[2, 0x60, 0, 0, 0x60, 1, 0x7f, 1, 0x7f]);
+        let mut imports = vec![2];
+        for (module, name) in [("wasi", "thread-spawn"), ("env", "memory")] {
+            imports.push(module.len() as u8);
+            imports.extend_from_slice(module.as_bytes());
+            imports.push(name.len() as u8);
+            imports.extend_from_slice(name.as_bytes());
+            if name == "memory" {
+                // Shared, min 17, max 100.
+                imports.extend_from_slice(&[2, 3, 17, 100]);
+            } else {
+                imports.extend_from_slice(&[0, 1]);
+            }
+        }
+        write_section(&mut m, SECTION_IMPORT, &imports);
+        write_section(&mut m, SECTION_FUNCTION, &[1, 0]);
+        write_section(&mut m, SECTION_START, &[1]);
+        write_section(&mut m, SECTION_DATA_COUNT, &[1]);
+        write_section(&mut m, SECTION_CODE, &[1, 2, 0, 0x0b]);
+        let mut slot = slot_magic().to_vec();
+        slot.extend_from_slice(&SLOT_EMPTY);
+        let mut data = vec![1, 1, slot.len() as u8];
+        data.extend_from_slice(&slot);
+        write_section(&mut m, SECTION_DATA, &data);
+        m
+    }
+
+    #[test]
+    fn a_shared_memory_gets_the_package_once_from_a_new_start_function() {
+        let runner = threads_module();
+        assert!(read_runner_bytes(&runner, THREADS));
+        assert!(!read_runner_bytes(&runner, TRIPLE));
+        let package = vec![7u8; 100];
+        let out = embed_package(&runner, &package, &[], &[]).unwrap();
+        let sections = read_sections(&out).unwrap();
+        let body = |id: u8| &out[sections.iter().find(|s| s.id == id).unwrap().body.clone()];
+        // The memory grew one page, stays shared, keeps its cap.
+        let imports = read_imports(body(SECTION_IMPORT)).unwrap();
+        let memory = imports.memory.unwrap().limits;
+        assert_eq!((memory.min, memory.max, memory.shared, imports.functions), (18, Some(100), true, 1));
+        // A () -> () type and a function of it, which the start section names.
+        assert!(body(SECTION_TYPE).ends_with(&[0x60, 0, 0]));
+        assert_eq!(body(SECTION_TYPE)[0], 3);
+        assert_eq!(body(SECTION_FUNCTION), &[2, 0, 2]);
+        assert_eq!(body(SECTION_START), &[2]);
+        assert_eq!(body(SECTION_DATA_COUNT), &[2]);
+        // It copies segment 1 (the package) to 17 pages once, guarded by the
+        // last word of the new page, then calls the runner's start (fn 1).
+        let code = body(SECTION_CODE);
+        assert_eq!(code[0], 2);
+        let f = init_memory(18 * 65536 - 4, 17 * 65536, 100, 1, Some(1));
+        assert!(code.ends_with(&f));
+        // The package is a passive segment.
+        let data = body(SECTION_DATA);
+        let mut tail = vec![1];
+        leb_u32(&mut tail, 100);
+        tail.extend_from_slice(&package);
+        assert!(data.ends_with(&tail));
+        let magic = slot_magic();
+        let i = out.windows(16).position(|w| w == magic).unwrap() + 16;
+        assert_eq!(u32::from_le_bytes(out[i..i + 4].try_into().unwrap()), 17 * 65536);
+    }
+
+    fn read_runner_bytes(runner: &[u8], triple: &str) -> bool {
+        let dir = tempfile_dir();
+        let path = dir.join("runner.wasm");
+        std::fs::write(&path, runner).unwrap();
+        let ok = read_runner(triple, &path).is_ok();
+        let _ = std::fs::remove_dir_all(&dir);
+        ok
+    }
+
+    fn tempfile_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("coil-threads-runner-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
