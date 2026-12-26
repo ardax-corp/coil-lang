@@ -47,8 +47,13 @@ fn scratch(name: &str) -> PathBuf {
 
 /// `coil package` of `file` as a module on the runtime written in Coil.
 fn package(file: &Path, out: &Path) -> Output {
+    package_with(file, out, &[])
+}
+
+/// [`package`] with more flags.
+fn package_with(file: &Path, out: &Path, flags: &[&str]) -> Output {
     let mut cmd = Command::new(coil());
-    cmd.arg("package").arg(file).args(["--target", "wasm32-wasip1", "--runtime", "coil", "-o"]).arg(out);
+    cmd.arg("package").arg(file).args(["--target", "wasm32-wasip1", "--runtime", "coil", "-o"]).arg(out).args(flags);
     roots(&mut cmd).output().expect("spawn coil package")
 }
 
@@ -239,6 +244,320 @@ fn a_closed_stream_is_already_closed() {
     assert!(made.status.success(), "{}", text(&made.stderr));
     let got = run_module(&node, &module, &dir);
     assert_eq!(text(&got.stdout), "open\nclosed\nclosed\nclosed\n", "{}", text(&got.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Doubles' powers, the C library's `pow` in Coil: within one unit in the
+/// last place of this machine's (whose algorithm it is, but for the fused
+/// multiply it may use), and the special cases exactly.
+#[test]
+fn powers_of_floats() {
+    let Some(node) = node() else { return };
+    let dir = scratch("pow");
+    let file = dir.join("app.coil");
+    std::fs::write(
+        &file,
+        r#"
+use io::sync::print;
+use prelude::num::{wrapping_add, wrapping_mul};
+use string::format;
+
+fn next(int s) -> int {
+    return wrapping_add(wrapping_mul(s, 6364136223846793005), 1442695040888963407);
+}
+
+// 2^e, exactly.
+fn two(int e) -> float {
+    let x = 1.0;
+    let i = 0;
+    while i < e {
+        x = x * 2.0;
+        i += 1;
+    }
+    while i > e {
+        x = x * 0.5;
+        i -= 1;
+    }
+    return x;
+}
+
+// A double with an exponent from `lo` to `hi`.
+fn pick(int r, int q, int lo, int hi) -> float {
+    let m = (r >> 11) & 4503599627370495 | 4503599627370496;
+    let e = lo + ((q >> 33) & 1048575) % (hi - lo + 1);
+    let x = (m as float) * two(e - 52);
+    if (q >> 20) & 7 == 0 {
+        return -x;
+    }
+    return x;
+}
+
+#[inline(never)]
+fn show(float x, float y) {
+    let _ = print(format("%f %f %f\n", x, y, x ** y));
+}
+
+fn main() {
+    let inf = two(1023) * 2.0;
+    let nan = inf - inf;
+    let most = two(970) * 9007199254740991.0;
+    let edge = [
+        0.0, -0.0, 1.0, -1.0, 2.0, -2.0, 0.5, -0.5, 3.0, -3.0, 1.5, -1.5, inf, -inf, nan, two(-1074), -two(-1074),
+        two(-1022), two(-1023), most, -most, 9007199254740991.0, -9007199254740991.0, 9007199254740992.0,
+        4503599627370497.5, 4503599627370497.0, 1.0000000000000002, 0.9999999999999999, two(63), two(64), two(-65),
+        two(-66), 1023.0, 1024.0, -1022.0, -1074.0, -1075.0, -1074.5, 10.0, 0.1, 308.0, -323.0, -324.0,
+    ];
+    for x in edge {
+        for y in edge {
+            show(x, y);
+        }
+    }
+    let s = 88172645463325252;
+    let k = 0;
+    while k < 6000 {
+        let a = next(s);
+        let b = next(a);
+        let c = next(b);
+        s = next(c);
+        if k % 4 == 0 {
+            show(pick(a, b, -1074, 1023), pick(c, s, -70, 66));
+        } else if k % 4 == 1 {
+            show(1.0 + pick(a, b, -40, -2), pick(c, s, 0, 45));
+        } else if k % 4 == 2 {
+            show(pick(a, b, -30, 30), pick(c, s, -10, 6));
+        } else {
+            // Results at both ends of the range.
+            show(pick(a, b, 1, 40), pick(c, s, 4, 9));
+        }
+        k += 1;
+    }
+}
+"#,
+    )
+    .unwrap();
+    let module = dir.join("app.wasm");
+    let made = package(&file, &module);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let got = run_module(&node, &module, &dir);
+    assert_eq!(got.status.code(), Some(0), "{}", text(&got.stderr));
+    let out = text(&got.stdout);
+    assert_eq!(out.lines().count(), 43 * 43 + 6000);
+    for line in out.lines() {
+        let words: Vec<f64> = line.split(' ').map(|w| w.parse().unwrap()).collect();
+        let [x, y, r] = words[..] else { panic!("{line}") };
+        let want = x.powf(y);
+        let near = r.to_bits().abs_diff(want.to_bits()) <= 1 && want.is_finite() && want != 0.0;
+        assert!(near || r.to_bits() == want.to_bits() || (r.is_nan() && want.is_nan()), "{x:e} ** {y:e} is {r:e}, not {want:e}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What [`sockets_fail_and_descriptors_are_ready`] prints, as the Rust
+/// runner's package of it does.
+const NET_OUTPUT: &str = "127.0.0.1 80
+connect Other
+connect_timeout Other
+listen Other
+bind Other
+udp connect Other
+127.0.0.1 -1
+connect InvalidInput
+connect_timeout InvalidInput
+listen InvalidInput
+bind InvalidInput
+udp connect InvalidInput
+::1 80
+connect Other
+connect_timeout Other
+listen Other
+bind Other
+udp connect Other
+::1 -1
+connect InvalidInput
+connect_timeout InvalidInput
+listen InvalidInput
+bind InvalidInput
+udp connect InvalidInput
+localhost 80
+connect Other
+connect_timeout Other
+listen Other
+bind Other
+udp connect Other
+localhost -1
+connect InvalidInput
+connect_timeout InvalidInput
+listen InvalidInput
+bind InvalidInput
+udp connect InvalidInput
+ 80
+connect Other
+connect_timeout Other
+listen Other
+bind Other
+udp connect Other
+ -1
+connect InvalidInput
+connect_timeout InvalidInput
+listen InvalidInput
+bind InvalidInput
+udp connect InvalidInput
+file
+peer_addr InvalidInput
+local_addr InvalidInput
+set_nodelay InvalidInput
+shutdown InvalidInput
+accept InvalidInput
+local_port AlreadyClosed
+send_to v4 AlreadyClosed
+send_to v6 AlreadyClosed
+send_to name Other
+send_to bad v4 Other
+send_to bad v6 Other
+send_to bad port InvalidInput
+recv_from AlreadyClosed
+wait_readable ok
+wait_writable ok
+closed
+peer_addr AlreadyClosed
+local_addr AlreadyClosed
+set_nodelay AlreadyClosed
+shutdown AlreadyClosed
+accept AlreadyClosed
+local_port AlreadyClosed
+send_to v4 AlreadyClosed
+send_to v6 AlreadyClosed
+send_to name Other
+send_to bad v4 Other
+send_to bad v6 Other
+send_to bad port InvalidInput
+recv_from AlreadyClosed
+wait_readable AlreadyClosed
+wait_writable AlreadyClosed
+stdout ok
+wait_fd 0 ok
+wait_fd -1 InvalidInput
+task connect Other
+task connect name Other
+task listen Other
+task wait_fd ok
+task stdin ok
+";
+
+/// WASI preview 1 opens no socket: a program that asks for one packages,
+/// and reads the errors the Rust runner's package reads (`Other`, once the
+/// host, the port and the stream are looked at). The host's descriptors
+/// are ready at once.
+#[test]
+fn sockets_fail_and_descriptors_are_ready() {
+    let Some(node) = node() else { return };
+    let dir = scratch("net");
+    let file = dir.join("app.coil");
+    std::fs::write(
+        &file,
+        r#"
+use io::{close, open, stdin, stdout, wait_fd, wait_readable, wait_writable, IoError, Stream};
+use io::net::tcp::{accept, connect, connect_timeout, listen, local_addr, peer_addr, set_nodelay, shutdown};
+use io::net::udp::{bind, connect as udp_connect, local_port, recv_from, send_to};
+use io::sync::print;
+use string::{format, to_bytes};
+use task::{scope, Scope};
+
+fn told<T>(string what, Result<T, IoError> r) {
+    let _ = print(format("%s %s\n", what, match r {
+        Result::Ok(_) => "ok",
+        Result::Err(e) => format("%v", e),
+    }));
+}
+
+fn on(string what, Stream s) {
+    let z: byte = 0;
+    let _ = print(what + "\n");
+    told("peer_addr", peer_addr(s));
+    told("local_addr", local_addr(s));
+    told("set_nodelay", set_nodelay(s, true));
+    told("shutdown", shutdown(s, 1));
+    told("accept", accept(s));
+    told("local_port", local_port(s));
+    told("send_to v4", send_to(s, to_bytes("hi"), "127.0.0.1", 9));
+    told("send_to v6", send_to(s, to_bytes("hi"), "2001:db8::1:192.0.2.1", 9));
+    told("send_to name", send_to(s, to_bytes("hi"), "localhost", 9));
+    told("send_to bad v4", send_to(s, to_bytes("hi"), "127.0.0.01", 9));
+    told("send_to bad v6", send_to(s, to_bytes("hi"), "1::2::3", 9));
+    told("send_to bad port", send_to(s, to_bytes("hi"), "127.0.0.1", 70000));
+    told("recv_from", recv_from(s, Vec::from([z, z])));
+}
+
+fn main() {
+    for host in ["127.0.0.1", "::1", "localhost", ""] {
+        for port in [80, -1] {
+            let _ = print(format("%s %i\n", host, port));
+            told("connect", connect(host, port));
+            told("connect_timeout", connect_timeout(host, port, 20));
+            told("listen", listen(host, port));
+            told("bind", bind(host, port));
+            told("udp connect", udp_connect(host, port));
+        }
+    }
+    match open("net.txt", "w") {
+        Result::Ok(s) => {
+            on("file", s);
+            told("wait_readable", wait_readable(s));
+            told("wait_writable", wait_writable(s));
+            let _ = close(s);
+            on("closed", s);
+            told("wait_readable", wait_readable(s));
+            told("wait_writable", wait_writable(s));
+        },
+        Result::Err(e) => told("open", Result::Err(e)),
+    }
+    told("stdout", wait_writable(stdout()));
+    told("wait_fd 0", wait_fd(0, 10));
+    told("wait_fd -1", wait_fd(-1, 10));
+    let _ = scope(fn (Scope s) {
+        let t = s.spawn(fn () {
+            told("task connect", connect("127.0.0.1", 80));
+            told("task connect name", connect("localhost", 80));
+            told("task listen", listen("127.0.0.1", 0));
+            told("task wait_fd", wait_fd(0, 10));
+            told("task stdin", wait_readable(stdin()));
+            0
+        });
+        let _ = t.join();
+        0
+    });
+}
+"#,
+    )
+    .unwrap();
+    let module = dir.join("app.wasm");
+    let made = package(&file, &module);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let got = run_module(&node, &module, &dir);
+    assert_eq!(got.status.code(), Some(0), "{}", text(&got.stderr));
+    assert_eq!(text(&got.stdout), NET_OUTPUT);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--memory gc`: the collector finds what only frames, closures, a
+/// suspended generator, parked tasks and a thread's body hold, and frees
+/// what nothing holds.
+#[test]
+fn the_tracing_collector_finds_its_roots() {
+    let Some(node) = node() else { return };
+    let dir = scratch("traced");
+    let file = dir.join("app.coil");
+    std::fs::copy(root().join("tests/coil_runtime/programs/traced_roots.coil.in"), &file).unwrap();
+    let module = dir.join("app.wasm");
+    let made = package_with(&file, &module, &["--memory", "gc"]);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let got = run_module(&node, &module, &dir);
+    assert_eq!(text(&got.stdout), "499500 9900\nbounded\nword 39 of 4950\n500835\n1225\n", "{}", text(&got.stderr));
+    // The collector's own tests, run as the package's `main`.
+    let made = package_with(&root().join("tests/mem/marksweep_collect.coil"), &module, &["--memory", "gc", "--include-tests"]);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let got = run_module(&node, &module, &dir);
+    assert!(got.status.success(), "{}{}", text(&got.stdout), text(&got.stderr));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
