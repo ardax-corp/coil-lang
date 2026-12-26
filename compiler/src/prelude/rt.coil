@@ -3736,6 +3736,8 @@ comptime if target::os() == "wasi" {
         // The offset of the context's field that compiled parking reads
         // (`PK_*`), a constant.
         fn coil_wasm_park_at(int field) -> int;
+        // The shadow stack pointer.
+        fn coil_wasm_sp() -> int;
         // The tables of `wasi_pow` (`coil-wasm/src/pow_data.rs`).
         fn coil_wasm_pow_tables() -> int;
         #[symbol("coil_wasi_fd_write")]
@@ -3809,6 +3811,10 @@ comptime if target::os() == "wasi" {
     const WS_CLASSES = 40;
 
     const WS_SCRATCH = 1024;
+
+    // The shadow stack is the memory below this (`coil-wasm`'s
+    // `STACK_TOP`).
+    const WS_STACK_TOP = 1048576;
 
     // A block of the C heap: its size class, then the bytes.
     const WS_HEAD = 16;
@@ -4229,7 +4235,11 @@ comptime if target::os() == "wasi" {
         // queued `thread::spawn` jobs here, one after another
         // (`run_queued`), as the runner's reactor does.
         store64(wrapping_add(coil_rt_global(), G_WORKERS), 1);
-        return init(ctx, argc, argv);
+        let ok = init(ctx, argc, argv);
+        if traces() {
+            let _ = stack_note(0, WS_STACK_TOP);
+        }
+        return ok;
     }
 
     // Readiness: WASI's descriptors block, so each is ready now.
@@ -4382,9 +4392,15 @@ comptime if target::os() == "wasi" {
         return wasi_stuck(em_text(MSG_WASI_FIBERS));
     }
 
-    // No registers hold words: every value lives in the module's memory.
+    // Where this thread stands, for the tracing collector. No registers to
+    // save: what a wasm function's locals name is in its frame on the
+    // shadow stack (`coil-wasm/src/roots.rs`), and each stack the module's
+    // code runs on is that one.
     #[no_alloc]
     fn wasi_coil_rt_save(int at) -> int {
+        if traces() {
+            store64(at, coil_wasm_sp());
+        }
         return 0;
     }
 
@@ -22468,22 +22484,9 @@ fn stack_place(int at) -> int {
     return lo;
 }
 
-// A stack of `n` bytes (`stack_new`), which the collector knows.
+// The collector knows stack `s` of `n` bytes from here on.
 #[no_alloc]
-fn stack_make(int n) -> int {
-    let s = 0;
-    if HOOK_STACK {
-        // The hook adds the page of its guard to the bytes asked for.
-        s = coil_strategy_stack(coil_rt_code_st_service(), wrapping_sub(n, sysconf(SC_PAGE)), 0);
-        if s != 0 {
-            stack_ready(s, n);
-        }
-    } else {
-        s = stack_new(n);
-    }
-    if s == 0 || !traces() {
-        return s;
-    }
+fn stack_note(int s, int n) -> int {
     let g = coil_rt_global();
     let _ = gc_lock(1);
     let count = load64(wrapping_add(g, G_NSTACKS));
@@ -22506,6 +22509,25 @@ fn stack_make(int n) -> int {
     store64(wrapping_add(g, G_NSTACKS), wrapping_add(count, 1));
     let _ = gc_lock(0);
     return s;
+}
+
+// A stack of `n` bytes (`stack_new`), which the collector knows.
+#[no_alloc]
+fn stack_make(int n) -> int {
+    let s = 0;
+    if HOOK_STACK {
+        // The hook adds the page of its guard to the bytes asked for.
+        s = coil_strategy_stack(coil_rt_code_st_service(), wrapping_sub(n, sysconf(SC_PAGE)), 0);
+        if s != 0 {
+            stack_ready(s, n);
+        }
+    } else {
+        s = stack_new(n);
+    }
+    if s == 0 || !traces() {
+        return s;
+    }
+    return stack_note(s, n);
 }
 
 // Give stack `s` of `n` bytes back.

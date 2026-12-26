@@ -16,6 +16,7 @@ use machine::native::{NO_SITE, NOT_AN_ENUM, NativeSite, TRAP_HELPER, TRAP_OVERFL
 use crate::cfg::{self, Cfg};
 use crate::enc::{self, Code};
 use crate::module::FuncType;
+use crate::roots;
 
 mod lanes;
 mod maps;
@@ -166,6 +167,10 @@ pub struct Env {
     /// (`crate::coil_rt`): no interpreter to fall back on and no parking,
     /// and an entry takes its context and words as `i64`s.
     pub coil_rt: bool,
+    /// The program's objects are the tracing collector's (`MarkSweep` on
+    /// the runtime written in Coil): each body keeps the words an object
+    /// may be in a frame on the shadow stack ([`crate::roots`]).
+    pub traces: bool,
     /// The helpers the code calls, by name ([`Env::helper`]).
     pub used: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// The host natives the code calls through `coil_native_host`.
@@ -441,6 +446,9 @@ pub struct Lower<'a> {
     /// The `i32` local with the address of the body's homes on the shadow
     /// stack, and their bytes there, when it has any.
     homes: Option<(u32, u32)>,
+    /// The `i32` local with the address of the frame the tracing collector
+    /// reads, and its slots ([`Env::traces`]).
+    roots: Option<(u32, roots::Slots)>,
     pub sites: &'a mut Vec<NativeSite>,
     /// The code table's data (`crate::TABLE_DATA`).
     data: &'a mut Vec<u64>,
@@ -683,6 +691,10 @@ impl<'a> Lower<'a> {
             true => Some((alloc(enc::I32, &mut locals), 0)),
             false => (!f.homes.is_empty()).then(|| (alloc(enc::I32, &mut locals), (f.homes.len() * 8).next_multiple_of(16) as u32)),
         };
+        let roots = match env.traces {
+            true => Some(roots::Slots::of(f, &pos_of, &cfg)).filter(|s| s.bytes() > 0).map(|s| (alloc(enc::I32, &mut locals), s)),
+            false => None,
+        };
         let park = park_sites.map(|ps| Park {
             rp: alloc(enc::I32, &mut locals),
             rec: alloc(enc::I32, &mut locals),
@@ -707,7 +719,7 @@ impl<'a> Lower<'a> {
                 && callees.iter().any(|c| c.func.is_none()) && explicit_collect(f))
                 .then(|| (alloc(enc::I64, &mut locals), start, finish, cancel))
         });
-        Ok(Self { reverse, env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, cost: 32 + 8 * (1 + f.params.len() + locals.len()) as u32, words: ret_words(f), site_pc, pc, homes, sites, data, main_scratch: None, c: Code::default(), ctx: Vec::new(), park, park_site: None, locals, maps: None })
+        Ok(Self { reverse, env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, cost: 32 + 8 * (1 + f.params.len() + locals.len()) as u32, words: ret_words(f), site_pc, pc, homes, roots, sites, data, main_scratch: None, c: Code::default(), ctx: Vec::new(), park, park_site: None, locals, maps: None })
     }
 
     fn l(&self, v: ValueId) -> u32 {
@@ -871,9 +883,33 @@ impl<'a> Lower<'a> {
         if let Some((_, bytes)) = self.homes {
             self.release(bytes);
         }
+        if let Some((_, slots)) = &self.roots {
+            let bytes = slots.bytes();
+            self.release(bytes);
+        }
         if self.park.is_some() {
             self.release(16);
         }
+    }
+
+    /// Write `v`'s local to its slot of the collector's frame, if it has
+    /// one ([`Self::roots`]): after each op that sets it.
+    fn keep(&mut self, v: ValueId) {
+        if let Some((fp, slots)) = &self.roots
+            && let Some(at) = slots.at(v)
+        {
+            let l = self.l(v);
+            self.c.local_get(*fp).local_get(l).i64_store(at);
+        }
+    }
+
+    /// At a loop's back edge, when this thread allocated its room: collect,
+    /// as native code's safepoints do. Every live word is in its slot.
+    fn loop_poll(&mut self, from: BlockId) {
+        if !self.env.traces {
+            return;
+        }
+        self.release_poll(Some(self.f.term_loc(from)));
     }
 
     /// Before a call at a park site: link this frame's call site into
@@ -1214,6 +1250,10 @@ impl<'a> Lower<'a> {
             let l = self.loc[i];
             self.c.local_get(rec).i64_load(Self::park_off(i)).local_set(l);
         }
+        // Their slots again (the record goes below).
+        for i in 0..self.f.types.len() {
+            self.keep(ValueId(i as u32));
+        }
         if let Some((hp, _)) = self.homes {
             self.c.local_get(hp).local_get(rec).i32_const(Self::park_off(self.f.types.len()) as i32).i32_add();
             self.c.i32_const((self.f.homes.len() * 8) as i32).memory_copy();
@@ -1391,6 +1431,15 @@ impl<'a> Lower<'a> {
                 self.c.local_get(hp).i64_const(0).i64_store((i * 8) as u32);
             }
         }
+        if let Some((fp, bytes)) = self.roots.as_ref().map(|(fp, s)| (*fp, s.bytes())) {
+            let sp = self.env.sp;
+            self.c.global_get(sp).i32_const(bytes as i32).i32_sub().local_tee(fp).global_set(sp);
+            // No word an older call left may keep an object.
+            self.c.local_get(fp).i32_const(0).i32_const(bytes as i32).fc(11).raw(0);
+            for &p in &self.f.params {
+                self.keep(p);
+            }
+        }
         if let Some(cs) = self.park.as_ref().map(|p| p.calls) {
             let sp = self.env.sp;
             self.c.global_get(sp).i32_const(16).i32_sub().local_tee(cs).global_set(sp);
@@ -1496,6 +1545,9 @@ impl<'a> Lower<'a> {
                 self.release_poll(Some(f.op_loc(inst.dest())));
             }
             self.inst(x, k, inst)?;
+            for d in inst.dests() {
+                self.keep(d);
+            }
             owed |= polls && inst.may_release();
         }
         if owed {
@@ -1563,6 +1615,7 @@ impl<'a> Lower<'a> {
                     if niche {
                         self.c.local_get(s);
                         self.set_word(*p);
+                        self.keep(*p);
                     } else {
                         // In the enum's view when the tag was read in place.
                         self.c.local_get(self.u0).if_();
@@ -1575,6 +1628,7 @@ impl<'a> Lower<'a> {
                         self.set_word(*p);
                         self.check(site);
                         self.c.end();
+                        self.keep(*p);
                     }
                 }
                 self.branch(x, *taken)?;
@@ -1680,9 +1734,11 @@ impl<'a> Lower<'a> {
         for (k, (d, _)) in moves.iter().enumerate() {
             self.c.local_get(self.phi_tmp[k]);
             self.set(*d);
+            self.keep(*d);
         }
         let back = self.cfg.rpo[to] <= self.cfg.rpo[from];
         if back {
+            self.loop_poll(from_id);
             // All phi destinations now own their values. No operation
             // scratch, call operand or temporary is live across this jump.
             self.poll_main(from_id);
