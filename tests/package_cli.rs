@@ -1818,6 +1818,85 @@ int main(void) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two programs loaded side by side keep their runtimes apart: calls run
+    /// on the runtime the thread is attached to, a handle is found in the
+    /// one that made it and dies with it at a reload, and an error of either
+    /// is the thread's last one. Then more reloads than leave a
+    /// process thread-local keys, each with a thread of its own: what a
+    /// program took goes when it does.
+    #[test]
+    fn loaded_programs_keep_apart_and_let_go() {
+        let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+        let load = build_matching_coil_load(Path::new(&bin));
+        let dir = temp_dir("embed_load_apart");
+        let src = "use thread::{join, spawn};\n\nclass Cell {\n    pub at: int,\n}\n\nstatic let total: int = 0;\n\n\
+                   fn work(int n) -> int {\n    return n * SCALE;\n}\n\n\
+                   extern fn cell(int n) -> Cell {\n    return new Cell(n * SCALE);\n}\n\n\
+                   extern fn value(Cell c) -> int {\n    return c.at;\n}\n\n\
+                   extern fn add(int n) -> int {\n    total = total + (match spawn(work, n) {\n        Result::Ok(t) => match join(t) {\n            Result::Ok(v) => v,\n            Result::Err(_) => -1,\n        },\n        Result::Err(_) => -2,\n    });\n    return total;\n}\n\n\
+                   extern fn fails(int n) -> int {\n    if n >= 0 {\n        panic \"it fails\";\n    }\n    return n;\n}\n";
+        for (name, scale) in [("one", "1"), ("ten", "10")] {
+            let entry = dir.join(format!("{name}.coil"));
+            std::fs::write(&entry, src.replace("SCALE", scale)).unwrap();
+            let o = Command::new(&bin).arg("compile").arg(&entry).arg("-o").arg(dir.join(format!("{name}.ccoil"))).output().expect("spawn coil compile");
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        }
+        let plain = dir.join("plain.coil");
+        std::fs::write(&plain, "fn main() {}\n").unwrap();
+        assert!(Command::new(&bin).arg("compile").arg(&plain).arg("-o").arg(dir.join("plain.ccoil")).status().expect("spawn coil compile").success());
+        let c = dir.join("host.c");
+        std::fs::write(
+            &c,
+            "#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n\
+             typedef struct coil_runtime coil_runtime;\n\
+             coil_runtime *coil_runtime_load(const char *path);\n\
+             int coil_runtime_reload(coil_runtime *rt, const char *path);\n\
+             const void *coil_runtime_lookup(coil_runtime *rt, const char *name);\n\
+             void coil_thread_attach(coil_runtime *rt);\n\
+             void coil_runtime_free(coil_runtime *rt);\n\
+             int coil_runtime_panicked(coil_runtime *rt);\n\
+             int coil_handle_release(uint64_t h);\n\
+             int coil_set_worker_threads(unsigned n);\n\
+             const char *coil_last_error(void);\n\
+             typedef int64_t (*int_fn)(int64_t);\ntypedef uint64_t (*cell_fn)(int64_t);\ntypedef int64_t (*read_fn)(uint64_t);\n\
+             #define FN(rt, type, name) ((type)coil_runtime_lookup(rt, name))\n\
+             static int maps(void) {\n    FILE *f = fopen(\"/proc/self/maps\", \"r\");\n    int n = 0, c;\n    if (!f) return 0;\n    while ((c = fgetc(f)) != EOF) n += c == '\\n';\n    fclose(f);\n    return n;\n}\n\
+             int main(int argc, char **argv) {\n    (void)argc;\n    setvbuf(stdout, NULL, _IONBF, 0);\n    coil_set_worker_threads(2);\n\
+                 int none = coil_runtime_load(argv[3]) == NULL;\n    printf(\"plain %d %d\\n\", none, strstr(coil_last_error(), \"no `extern fn`\") != NULL);\n\
+                 coil_runtime *a = coil_runtime_load(argv[1]), *b = coil_runtime_load(argv[2]);\n    if (!a || !b) { printf(\"load: %s\\n\", coil_last_error()); return 1; }\n\
+                 long long on_b = FN(b, int_fn, \"add\")(3);\n    uint64_t of_b = FN(b, cell_fn, \"cell\")(4);\n\
+                 coil_thread_attach(a);\n    long long on_a = FN(a, int_fn, \"add\")(3);\n    uint64_t of_a = FN(a, cell_fn, \"cell\")(4);\n\
+                 printf(\"add %lld %lld cells %lld\", on_a, on_b, (long long)FN(a, read_fn, \"value\")(of_a));\n\
+                 coil_thread_attach(b);\n    printf(\" %lld\\n\", (long long)FN(b, read_fn, \"value\")(of_b));\n\
+                 FN(b, int_fn, \"fails\")(1);\n    printf(\"panicked %d %d %s\\n\", coil_runtime_panicked(a), coil_runtime_panicked(b), coil_last_error());\n\
+                 printf(\"release %d\", coil_handle_release(of_a));\n    printf(\" again %d\", coil_handle_release(of_a));\n\
+                 printf(\" reload %d\", coil_runtime_reload(b, argv[1]));\n    printf(\" stale %d\\n\", coil_handle_release(of_b));\n\
+                 printf(\"after %lld\\n\", (long long)FN(b, int_fn, \"add\")(3));\n\
+                 int before = 0;\n\
+                 for (int i = 0; i < 600; i++) {\n        if (i == 50) before = maps();\n\
+                     if (!coil_runtime_reload(b, argv[1 + i % 2])) { printf(\"reload %d: %s\\n\", i, coil_last_error()); return 1; }\n\
+                     if (FN(b, int_fn, \"add\")(1) != (i % 2 ? 10 : 1)) { printf(\"wrong sum at %d\\n\", i); return 1; }\n    }\n\
+                 printf(\"grows %d\\n\", maps() - before > 100);\n\
+                 coil_runtime_free(b);\n    coil_thread_attach(a);\n    printf(\"a still %lld\\n\", (long long)FN(a, int_fn, \"add\")(1));\n    coil_runtime_free(a);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &load], &exe);
+        let mut cmd = Command::new(&exe);
+        cmd.arg(dir.join("one.ccoil")).arg(dir.join("ten.ccoil")).arg(dir.join("plain.ccoil"));
+        let run = run_command_with_timeout(cmd, RUN_SECS);
+        assert_eq!(
+            c_stdout(&run),
+            "plain 1 1\nadd 3 30 cells 4 40\npanicked 0 1 a Coil call panicked\nrelease 1 again 0 reload 1 stale 0\nafter 3\ngrows 0\na still 4\n",
+            "stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A loaded program's DWARF goes to a debugger through the GDB JIT
     /// interface while its code lives: the host reads the list a debugger
     /// reads, which holds one object naming the program's source file and
@@ -2912,6 +2991,9 @@ int main(void) {
     fn emit_refuses_what_it_cannot_do() {
         let dir = temp_dir("emit_refuses");
         let obj = dir.join("app.o");
+        let named = package_to(&dir, &obj, "extern fn read(int a) -> int {\n    return a;\n}\n", &["--emit", "obj"]);
+        let said = String::from_utf8_lossy(&named.stderr);
+        assert!(!named.status.success() && said.contains("`extern fn read` has the name of a C function"), "{said}");
         for (args, says) in [
             (&["--emit", "obj", "--no-aot"][..], "--emit` needs native code"),
             (&["--emit", "lib", "--link-arg", "-lm"][..], "--link-arg"),
