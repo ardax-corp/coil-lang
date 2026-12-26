@@ -868,11 +868,10 @@ fn run_dissect_in_process() -> ! {
 /// The runtime `coil FILE` and `coil run` run the program on: the one
 /// written in Coil unless `--runtime rust` names the deprecated Rust
 /// runtime, a flag only the Rust runtime serves is given (`--mir`,
-/// `--cow-report`, `--opt-stats`, `--early-free check`), the platform has
-/// no Coil runtime on the JIT (Windows), or the Coil runtime refused the
-/// program and this is the run on the Rust runtime (`fallen_back`). With
-/// the runtime not named, a program it refuses goes to the Rust runtime
-/// after a note (`package_app::jit::FALLBACK`). `COIL_JIT_RUNTIME=rust`
+/// `--cow-report`, `--opt-stats`, `--early-free check`), or the Coil runtime
+/// refused the program and this is the run on the Rust runtime
+/// (`fallen_back`). With the runtime not named, a program it refuses goes to
+/// the Rust runtime after a note (`package_app::jit::FALLBACK`). `COIL_JIT_RUNTIME=rust`
 /// ([`cli::rust_runtime_by_env`]) makes the Rust runtime the default, with
 /// no warning: for the tests of the Rust JIT itself.
 #[cfg(not(target_family = "wasm"))]
@@ -886,7 +885,7 @@ fn jit_runtime(cli: &CliArgs, fallen_back: bool) -> package_app::RuntimeKind {
             RuntimeKind::Rust
         }
         Some(RuntimeKind::Coil) => RuntimeKind::Coil,
-        None if fallen_back || cli::rust_runtime_by_env() || cli.mir || cli.cow_report || cli.opt_stats || cli.opt_stats_json || cli.early_free == Some(compiler::EarlyFree::Check) || cfg!(not(unix)) => RuntimeKind::Rust,
+        None if fallen_back || cli::rust_runtime_by_env() || cli.mir || cli.cow_report || cli.opt_stats || cli.opt_stats_json || cli.early_free == Some(compiler::EarlyFree::Check) => RuntimeKind::Rust,
         None => {
             package_app::jit::FALLBACK.store(true, std::sync::atomic::Ordering::Relaxed);
             RuntimeKind::Coil

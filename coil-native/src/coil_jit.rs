@@ -74,10 +74,15 @@ impl CoilJit {
         let args: Vec<CString> = args.iter().map(|a| CString::new(a.as_bytes()).map_err(|_| format!("argument `{a}` holds a NUL byte"))).collect::<Result<_, _>>()?;
         let mut argv: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
         argv.push(std::ptr::null());
+        let argc = argv.len() as i32 - 1;
+        // The runtime reads the process's command line on Windows, `coil`'s
+        // here: the count's complement says `argv` is the program's, in UTF-8
+        // (`init` in `rt.coil`).
+        let argc = if cfg!(windows) { !argc } else { argc };
         // SAFETY: `define_coil_main` gave `main` the C signature of `CMain`,
         // and `argv` is NUL-terminated and outlives the call.
         let main: CMain = unsafe { std::mem::transmute::<*const u8, CMain>(main) };
-        Ok(unsafe { main(argv.len() as i32 - 1, argv.as_ptr()) })
+        Ok(unsafe { main(argc, argv.as_ptr()) })
     }
 
     /// Make [`Self::run_main`] run test case `k` (its body `__zs_test_<k>`)
@@ -118,15 +123,71 @@ fn process_symbol(name: &str) -> Option<*const u8> {
     (!at.is_null()).then_some(at as *const u8).or_else(|| linked_c_symbol(name))
 }
 
-#[cfg(not(unix))]
-fn process_symbol(_: &str) -> Option<*const u8> {
-    None
+/// A C symbol of the process: from the C library this executable links, then
+/// from the system's DLLs the runtime calls (those `coil package` links with),
+/// then from the older C library, which also exports what the newer one has
+/// inline (`printf`).
+#[cfg(windows)]
+fn process_symbol(name: &str) -> Option<*const u8> {
+    use std::ffi::c_void;
+    unsafe extern "system" {
+        fn LoadLibraryExA(name: *const c_char, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *const u8;
+    }
+    /// `LOAD_LIBRARY_SEARCH_SYSTEM32`.
+    const SYSTEM32: u32 = 0x800;
+    static MODULES: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    // One of the process's own first: its state (`errno`, streams, `exit`'s
+    // functions) is that library's.
+    if let Some(at) = linked_c_symbol(name) {
+        return Some(at);
+    }
+    let modules = MODULES.get_or_init(|| {
+        let c = if links_ucrt() { c"ucrtbase.dll" } else { c"msvcrt.dll" };
+        [c, c"kernel32.dll", c"ws2_32.dll", c"bcrypt.dll", c"advapi32.dll", c"ntdll.dll", c"msvcrt.dll"]
+            .into_iter()
+            // SAFETY: a system DLL, by its name, from the system's directory.
+            .map(|dll| unsafe { LoadLibraryExA(dll.as_ptr(), std::ptr::null_mut(), SYSTEM32) } as usize)
+            .filter(|&m| m != 0)
+            .collect()
+    });
+    let c = CString::new(name).ok()?;
+    // SAFETY: the modules stay loaded; `c` is a C string.
+    modules.iter().map(|&m| unsafe { GetProcAddress(m as *mut c_void, c.as_ptr()) }).find(|at| !at.is_null())
+}
+
+/// Whether this executable's C library is the universal one (`ucrtbase`,
+/// named by its API sets), and not `msvcrt`: read from its import table. A
+/// process may hold both.
+#[cfg(windows)]
+fn links_ucrt() -> bool {
+    unsafe extern "system" {
+        fn GetModuleHandleA(name: *const c_char) -> *const u8;
+    }
+    // SAFETY: the loaded image of this executable: its headers and its import
+    // table, which ends with an empty descriptor, are mapped and readable.
+    unsafe {
+        let base = GetModuleHandleA(std::ptr::null());
+        let u32_at = |at: usize| base.add(at).cast::<u32>().read_unaligned() as usize;
+        // `IMAGE_DOS_HEADER::e_lfanew`, then the second data directory of the
+        // 64-bit optional header.
+        let imports = u32_at(u32_at(0x3c) + 24 + 112 + 8);
+        if imports == 0 {
+            return false;
+        }
+        (0..)
+            .map(|k| u32_at(imports + 20 * k + 12))
+            .take_while(|&name| name != 0)
+            .any(|name| {
+                let dll = std::ffi::CStr::from_ptr(base.add(name).cast()).to_bytes().to_ascii_lowercase();
+                dll.starts_with(b"api-ms-win-crt-") || dll.starts_with(b"ucrtbase")
+            })
+    }
 }
 
 /// A C library function the system's loader does not export, which an
 /// executable gets from the C library's static part, as this process did:
-/// glibc's `atexit` (`libc_nonshared.a`).
-#[cfg(unix)]
+/// `atexit` (glibc's `libc_nonshared.a`, MinGW's startup code).
 fn linked_c_symbol(name: &str) -> Option<*const u8> {
     unsafe extern "C" {
         fn atexit(f: extern "C" fn()) -> std::ffi::c_int;
@@ -297,11 +358,7 @@ fn coil_module(isa: Arc<dyn TargetIsa>, reserve: usize) -> (JITModule, Arc<Mutex
         if runtime_surface::is_runtime_symbol(name) {
             return unbound(name);
         }
-        match cfg!(unix) {
-            true => process_symbol(name).or_else(|| unbound(name)),
-            // The system's lookup, which the builder tries next.
-            false => None,
-        }
+        process_symbol(name).or_else(|| unbound(name))
     }));
     // One reservation, as for the JIT on the Rust runtime ([`jit_module`]).
     if let Ok(arena) = cranelift_jit::ArenaMemoryProvider::new_with_size(reserve) {

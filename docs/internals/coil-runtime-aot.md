@@ -214,10 +214,11 @@ written in Coil (`src/package_app/jit.rs`), the default; `--runtime coil`
 names it. `--runtime rust` takes the Rust runtime and warns that it is
 deprecated. The Rust runtime also runs the program, with no warning, under
 a flag only it serves (`--mir`, `--cow-report`, `--opt-stats`,
-`--early-free check`) and on Windows (below). When the runtime was not named
+`--early-free check`). When the runtime was not named
 and the Coil runtime refuses the program (the cases below), `coil` prints
 `note: running on the Rust runtime: <why>` and runs itself again on the Rust
-runtime (`jit::fall_back`, an `exec` of the same command line with
+runtime (`jit::fall_back`, an `exec` of the same command line, a child process
+on Windows, with
 `COIL_JIT_FALLBACK` set). Nothing of the program ran before, and the second
 run shows no diagnostics (the first did) and neither reads nor fills the
 build cache. With `--runtime coil` a refusal is an error. `COIL_JIT_RUNTIME=rust` in
@@ -250,9 +251,12 @@ From an archive the C functions are named without their library, so each is
 looked up in the process; an archive whose strategy has hooks of its own, or
 that has `extern fn`s, is refused (its source runs).
 
-On Windows the runtime takes its arguments from the process's command line,
-`coil`'s here, so the JIT refuses `--runtime coil` there for now, and the
-Rust runtime stays the default there.
+On Windows the C functions come from the C library `coil` itself links
+(`ucrtbase` or `msvcrt`, read from its import table), then from the DLLs a
+package links with (`kernel32`, `ws2_32`, `bcrypt`, `advapi32`, `ntdll`). A
+packaged program reads its arguments from the process's command line, which on
+the JIT is `coil`'s: `run_main` passes the program's own, in UTF-8, with the
+complement of their count (`init` in `rt.coil`).
 
 Only the runtime functions the module reaches are compiled: the runtime's
 bodies are lowered first and held (`Plan::defer_rt`), the rest of the module
@@ -399,7 +403,7 @@ memory natives (`st_service`).
   512 KiB (and half of what lives).
 - AArch64 Linux has run under qemu only. On Windows only the MinGW target is
   tested.
-- The JIT runs on this runtime by default, except on Windows
+- The JIT runs on this runtime by default
   ([On the JIT](#on-the-jit)): it calls no C library but the process's
   (a program that needs another goes to the Rust runtime after a note),
   compiles the runtime functions the program reaches at a cold start (about
@@ -420,7 +424,7 @@ memory natives (`st_service`).
   on every system. `tests/signal_handlers_cli.rs`, `tests/hir_ffi_cli.rs` and
   the embedding tests of `tests/package_cli.rs` run their programs on both
   runtimes. `tests/coil_runtime_jit_cli.rs` runs programs on the JIT on the
-  Coil runtime (Linux and macOS), a second run from the code cache and
+  Coil runtime, a second run from the code cache and
   `coil test --runtime coil`.
 - `scripts/coil_runtime_parity.py`: packages programs on both and compares
   stdout, stderr, the exit status and the files left.
