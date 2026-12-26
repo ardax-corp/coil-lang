@@ -1,0 +1,9 @@
+// @expected E0119 — a typed pointer has `read`, `write`, `at` and `is_null` only.
+// @flags --allow-libc
+fn first(ptr<int32> p) -> int {
+    return p.get(0);
+}
+
+fn main() {
+    let _ = first;
+}

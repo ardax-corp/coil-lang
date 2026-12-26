@@ -673,6 +673,11 @@ pub fn is_c_pointer_word(ty: &Ty) -> bool {
     matches!(strip_readonly(ty), Ty::Con(n) if is_c_pointer_name(n))
 }
 
+/// Whether `ty` is `int`.
+pub fn is_int_ty(ty: &Ty) -> bool {
+    matches!(strip_readonly(ty), Ty::Con(n) if n == INT)
+}
+
 /// Whether `name` is a builtin scalar type ([`BUILTIN_SCALARS`]).
 pub fn is_builtin_scalar(name: &str) -> bool {
     BuiltinScalar::named(name).is_some()

@@ -5965,6 +5965,10 @@ impl Checker {
 
         let recv_ty = self.infer(recv);
         let resolved = apply_ty_prune(&self.subst, &recv_ty);
+        if let Some(pointee) = crate::typechecking::ty::ptr_pointee(&resolved) {
+            let pointee = pointee.to_string();
+            return self.infer_ptr_method(&resolved, &pointee, method, method_args, range);
+        }
         // `x.len()` on arrays, tuples, records and strings is the structural
         // length read (`Vec` types through its own `len` method).
         if *method == "len"
@@ -6290,6 +6294,13 @@ impl Checker {
         // Method call: `recv.method(args)`, Access callee.
         if let Expression::Access(recv, method) = name.1.as_ref() {
             return self.infer_method_call_expr(recv, method, args, id, range);
+        }
+        // `ptr::null()`: C's `NULL`, a `ptr`; `as ptr<T>` types it.
+        if Self::is_ptr_null_call(name) && self.resolve_class_key(crate::typechecking::ty::FFI_PTR).is_none() {
+            if args.as_deref().is_some_and(|a| !a.is_empty()) {
+                let _ = self.error_with_help(ErrorCode::GenericTypeError, "`ptr::null()` takes no arguments".to_string(), range.clone(), None);
+            }
+            return Ty::Con(crate::typechecking::ty::FFI_PTR.into());
         }
 
         // First-class callee (`lambda(...)`, nested fn value, etc.).
@@ -10310,6 +10321,124 @@ impl Checker {
         self.variadic_call_arg_tags
             .insert((range.start, range.end), tags);
         ret
+    }
+
+    /// `p.read()`, `p.write(v)`, `p.at(i)` and `p.is_null()` on a typed C
+    /// pointer `p: ptr<T>`. Reading, writing and moving a pointer reach any
+    /// memory, so they take a C grant (`--allow-libc`, an `--allow-dload`)
+    /// or `--allow-memory`.
+    fn infer_ptr_method(&mut self, ptr_ty: &Ty, pointee: &str, method: &str, args: &[Output], range: Range<usize>) -> Ty {
+        let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer(a)).collect();
+        let arity = |this: &mut Self, n: usize| {
+            if arg_tys.len() != n {
+                let _ = this.error_with_help(
+                    ErrorCode::GenericTypeError,
+                    format!("`{method}` on a `{}` takes {n} argument{}", this.diag_ty(ptr_ty), if n == 1 { "" } else { "s" }),
+                    range.clone(),
+                    None,
+                );
+            }
+        };
+        match method {
+            "is_null" => {
+                arity(self, 0);
+                boolean()
+            }
+            "at" => {
+                arity(self, 1);
+                self.gate_c_memory(&range);
+                if let Some(t) = arg_tys.first() {
+                    let _ = self.coerce_or_unify(&int(), t, args.first(), &range, "pointer offset");
+                }
+                ptr_ty.clone()
+            }
+            "read" | "write" => {
+                arity(self, usize::from(method == "write"));
+                self.gate_c_memory(&range);
+                let value = self.ptr_pointee_ty(pointee, &range);
+                if method == "read" {
+                    return value;
+                }
+                if let Some(t) = arg_tys.first() {
+                    let _ = self.coerce_or_unify(&value, t, args.first(), &range, "value written through a pointer");
+                }
+                unit_ty()
+            }
+            _ => self.error_with_help(
+                ErrorCode::GenericTypeError,
+                format!("a `{}` has no method `{method}`", self.diag_ty(ptr_ty)),
+                range,
+                Some("a typed pointer has `read()`, `write(v)`, `at(i)` and `is_null()`".to_string()),
+            ),
+        }
+    }
+
+    /// Code that reads or writes through a C pointer must hold a C grant
+    /// (`--allow-libc` or an `--allow-dload`) or `--allow-memory`.
+    fn gate_c_memory(&mut self, range: &Range<usize>) {
+        let module = self.current_module().to_string();
+        if self.host_grants().allow_libc
+            || self.host_grants().allows_memory(&module)
+            || self.host_grants().has_dload_grant()
+            || !self.dload_host_stems.is_empty()
+        {
+            return;
+        }
+        let _ = self.error_with_help(
+            ErrorCode::HostCapDenied,
+            "reading or writing through a C pointer requires a C grant".to_string(),
+            range.clone(),
+            Some("pass `--allow-libc` or the `--allow-dload` of the library that gave you the pointer (or `--allow-memory`)".to_string()),
+        );
+    }
+
+    /// The Coil type of what a `ptr<pointee>` points at: an `int` for a
+    /// sized integer, the record of an `extern struct` (whose fields must
+    /// be numbers, bools, pointers or such structs), the pointer type for
+    /// a pointer.
+    fn ptr_pointee_ty(&mut self, pointee: &str, range: &Range<usize>) -> Ty {
+        match pointee {
+            "float" => float(),
+            "float32" => crate::typechecking::ty::float32(),
+            "bool" => boolean(),
+            "byte" => crate::typechecking::ty::byte(),
+            "int" | "int8" | "int16" | "int32" | "uint8" | "uint16" | "uint32" | "uint64" => int(),
+            n if n == crate::typechecking::ty::FFI_PTR || n.starts_with(crate::typechecking::ty::PTR_TO_PREFIX) => Ty::Con(n.to_string()),
+            key => {
+                let Some(id) = self.c_structs.iter().position(|d| d.key == key) else { return int() };
+                if !self.c_struct_plain(id as u32, 0) {
+                    let _ = self.error_with_help(
+                        ErrorCode::InvalidFfiType,
+                        format!("`{key}` cannot be read or written through a pointer"),
+                        range.clone(),
+                        Some("its fields must be numbers, bools, pointers or such structs; read a `string` field's `char *` as a `ptr<byte>`".to_string()),
+                    );
+                }
+                self.c_struct_record_ty(id as u32, 0)
+            }
+        }
+    }
+
+    /// The record type of `extern struct` `id`.
+    pub(crate) fn c_struct_record(&self, id: u32) -> Ty {
+        self.c_struct_record_ty(id, 0)
+    }
+
+    /// Whether `extern struct` `id` holds only numbers, bools, pointers and
+    /// such nested structs: what a pointer can read and write field by field.
+    fn c_struct_plain(&self, id: u32, depth: u32) -> bool {
+        use common::tag;
+        let Some(def) = self.c_structs.get(id as usize).filter(|_| depth < 64) else { return false };
+        def.fields.iter().all(|&(_, enc)| match common::decode_tag_operand(enc) {
+            (tag::STRUCT, sub) => self.c_struct_plain(sub, depth + 1),
+            (t, _) => common::sized_int_bytes(t).is_some() || matches!(t, tag::INT | tag::FLOAT | tag::FLOAT32 | tag::BOOL | tag::PTR),
+        })
+    }
+
+    /// Whether callee `name` is `ptr::null`.
+    pub(crate) fn is_ptr_null_call(name: &Output) -> bool {
+        matches!(name.1.as_ref(), Expression::QualifiedAccess { owner, member } if *owner == crate::typechecking::ty::FFI_PTR && *member == "null")
+            || matches!(name.1.as_ref(), Expression::Identifier(n) if *n == "ptr::null")
     }
 
     /// Whether `ty` is the untyped C pointer `ptr` (`void *`).

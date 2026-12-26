@@ -311,6 +311,11 @@ impl HostGrants {
             .any(|s| common::dload_request_stem(s) == key)
     }
 
+    /// Whether any library is granted to `dload` (`--allow-dload`).
+    pub fn has_dload_grant(&self) -> bool {
+        !self.allow_dload.is_empty()
+    }
+
     /// Whether code in `module` may name `mem::raw` (`--allow-memory`).
     pub fn allows_memory(&self, module: &str) -> bool {
         self.allow_memory.iter().any(|m| {

@@ -40,6 +40,7 @@ extern "geo" {
     fn halve(fn(float32 x) -> float32 cb, float32 x) -> float32;
     fn counter() -> ptr<int32>;
     fn item_sum(readonly Item it) -> int;
+    fn origin() -> ptr<Point>;
 }
 
 fn triple(int x) -> int {
@@ -77,4 +78,11 @@ fn main() {
     let _ = println(format("halve = %f", halve(plus_one, 3.0)));
     let item: Item = { tag: 1, name: "three", count: counter(), weight: 2.0 };
     let _ = println(format("item = %i", item_sum(item)));
+    let count = counter();
+    count.write(count.read() + 1);
+    let corner = origin();
+    corner.write({ x: corner.read().x * 10, y: 5 });
+    let _ = println(
+        format("pointers = %i %i %i", counter().read(), origin().read().x, origin().read().y),
+    );
 }

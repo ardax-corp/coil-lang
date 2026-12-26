@@ -37,3 +37,73 @@ test("a struct field holds a typed pointer") {
     let back = raw as ptr<Node>;
     release(back);
 }
+
+extern struct Pair {
+    a: int32,
+    b: float,
+    flag: bool,
+    next: ptr<Pair>,
+};
+
+extern "c" {
+    #[symbol("calloc")]
+    fn calloc_pair(int count, int size) -> ptr<Pair>;
+    #[symbol("calloc")]
+    fn calloc_f32(int count, int size) -> ptr<float32>;
+    #[symbol("calloc")]
+    fn calloc_u8(int count, int size) -> ptr<uint8>;
+}
+
+test("read and write through a typed pointer") {
+    let p = calloc(4, 4);
+    assert!(!p.is_null());
+    p.write(-5);
+    p.at(1).write(7);
+    assert!(p.read() == -5);
+    assert!(p.at(1).read() == 7);
+    assert!(p.at(2).read() == 0);
+    free(p as ptr);
+}
+
+test("narrow integers wrap and sign-extend as C's do") {
+    let p = calloc_u8(2, 1);
+    p.write(300);
+    assert!(p.read() == 44);
+    let q = calloc(1, 4);
+    q.write(4294967295);
+    assert!(q.read() == -1);
+    free(p as ptr);
+    free(q as ptr);
+}
+
+test("a float32 element") {
+    let f = calloc_f32(2, 4);
+    f.at(1).write(1.5);
+    assert!(f.at(1).read() == 1.5);
+    assert!(f.read() == 0.0);
+    free(f as ptr);
+}
+
+test("a struct reads and writes as its record") {
+    let q = calloc_pair(2, 32);
+    q.write({ a: -3, b: 2.25, flag: true, next: q.at(1) });
+    let r = q.read();
+    assert!(r.a == -3);
+    assert!(r.b == 2.25);
+    assert!(r.flag);
+    let second = r.next.read();
+    assert!(second.a == 0);
+    assert!(second.next.is_null());
+    free(q as ptr);
+}
+
+test("ptr::null() is NULL, typed with as") {
+    let none = ptr::null() as ptr<int32>;
+    assert!(none.is_null());
+    let one = calloc(1, 4);
+    assert!(!one.is_null());
+    free(one as ptr);
+    let q = calloc_pair(1, 32);
+    assert!(q.read().next.is_null());
+    free(q as ptr);
+}
