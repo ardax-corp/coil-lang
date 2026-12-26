@@ -1,0 +1,135 @@
+// Small joins that only pick a number (`if x > n { x = n }`, `if c { a } else { b }`)
+// compute both arms and pick with a select: the picks keep their values.
+use tests::assert;
+
+fn clamp(int x, int lo, int hi) -> int {
+    let y = x;
+    if y < lo {
+        y = lo;
+    }
+    if y > hi {
+        y = hi;
+    }
+    return y;
+}
+
+fn min_of(int a, int b) -> int {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+fn max_of(int a, int b) -> int {
+    return if a > b {
+        a
+    } else {
+        b
+    };
+}
+
+fn fmin(float a, float b) -> float {
+    return if a < b {
+        a
+    } else {
+        b
+    };
+}
+
+fn fmax(float a, float b) -> float {
+    let m = b;
+    if a > b {
+        m = a;
+    }
+    return m;
+}
+
+fn sign(int x) -> int {
+    return if x < 0 {
+        -1
+    } else if x > 0 {
+        1
+    } else {
+        0
+    };
+}
+
+fn pick_flag(int x, bool a, bool b) -> bool {
+    return if x % 2 == 0 {
+        a
+    } else {
+        b
+    };
+}
+
+fn scaled(float x, bool double) -> float {
+    return if double {
+        x * 2.0
+    } else {
+        x + 0.5
+    };
+}
+
+test("an int clamp keeps each side") {
+    assert!(clamp(5, 0, 10) == 5);
+    assert!(clamp(-3, 0, 10) == 0);
+    assert!(clamp(42, 0, 10) == 10);
+    assert!(clamp(0, 0, 10) == 0);
+    assert!(clamp(10, 0, 10) == 10);
+    let total = 0;
+    for i in -20..20 {
+        total = total + clamp(i, -5, 7);
+    }
+    // -5 * 15 + (-5..=7 summed: 13) + 7 * 12
+    assert!(total == -75 + 13 + 84);
+}
+
+test("min and max both ways") {
+    assert!(min_of(3, 9) == 3);
+    assert!(min_of(9, 3) == 3);
+    assert!(min_of(4, 4) == 4);
+    assert!(max_of(3, 9) == 9);
+    assert!(max_of(9, 3) == 9);
+    assert!(max_of(-1, -1) == -1);
+    let lo = 1000;
+    let hi = -1000;
+    for i in 0..50 {
+        let v = (i * 37) % 101 - 50;
+        lo = min_of(lo, v);
+        hi = max_of(hi, v);
+    }
+    assert!(lo == -50);
+    assert!(hi == 50);
+}
+
+test("float min and max both ways") {
+    assert!(fmin(1.5, 2.5) == 1.5);
+    assert!(fmin(2.5, 1.5) == 1.5);
+    assert!(fmax(1.5, 2.5) == 2.5);
+    assert!(fmax(2.5, 1.5) == 2.5);
+    assert!(fmax(-0.5, -0.25) == -0.25);
+    let acc = 0.0;
+    for i in 0..10 {
+        let x = (i as float) - 4.5;
+        acc = acc + fmax(x, 0.0) - fmin(x, 0.0);
+    }
+    assert!(acc == 25.0);
+}
+
+test("a sign picks among constants") {
+    assert!(sign(-7) == -1);
+    assert!(sign(0) == 0);
+    assert!(sign(12) == 1);
+    let s = 0;
+    for i in -3..5 {
+        s = s + sign(i);
+    }
+    assert!(s == 1);
+}
+
+test("bool and float picks") {
+    assert!(pick_flag(2, true, false));
+    assert!(!pick_flag(3, true, false));
+    assert!(scaled(1.5, true) == 3.0);
+    assert!(scaled(1.5, false) == 2.0);
+}

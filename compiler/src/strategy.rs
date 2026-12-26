@@ -37,7 +37,7 @@ fn capability(method: &Output<'_>) -> Result<(&'static str, bool), String> {
 type Profile = (MemoryStrategy, MemoryCapabilities);
 
 fn policy(methods: &[Output<'_>]) -> Result<Profile, String> {
-    let mut caps = std::collections::HashMap::new();
+    let mut caps = rustc_hash::FxHashMap::default();
     for method in methods {
         let (cap, value) = capability(method)?;
         if caps.insert(cap, value).is_some() {
@@ -85,7 +85,7 @@ fn selected(ast: &Output<'_>, name: &str, embedded: bool) -> Option<Result<Profi
 }
 
 use parser::ast::{AttrArgs, AttrLit, FieldModifier};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 /// Class fields belong to the allocator. Only unbound names configure
 /// the underlying heap. The attribute grammar admits only literal values.
@@ -98,7 +98,7 @@ pub(crate) struct Config<'a> {
 impl<'a> Config<'a> {
     pub fn apply(&mut self, args: &AttrArgs<'a>, policy: MemoryStrategy, fields: &[Output<'_>]) -> Result<(), String> {
         let AttrArgs::Named(_, pairs) = args else { return Ok(()) };
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for &(key, ref value) in pairs {
             let field = fields.iter().find_map(|(_, f)| match f.as_ref() {
                 E::Field { name, modifier, ty, .. } if name.1.to_string() == key => Some((modifier, ty)),
@@ -436,7 +436,7 @@ pub(crate) fn check_hook(f: &crate::mir::MirFunc, target: &str) -> Result<(), St
     let stack = crate::macros::STACK_HOOKS.contains(&target);
     let bytes = target.ends_with("_bytes");
     let alloc = target.ends_with("::alloc") || target.ends_with("::refill");
-    let mut constants = HashSet::new();
+    let mut constants = HashSet::default();
     if f.types.len() > 512 {
         return Err(format!("allocator hook {} exceeds 512 registers", f.name));
     }

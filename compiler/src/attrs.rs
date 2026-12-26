@@ -997,11 +997,11 @@ fn path_leaf(path: &str) -> &str {
 /// (last segment of the trait, the head's name): module-qualified heads
 /// (`impl json::Serialize for m::Point`) match on their last segment.
 /// Kept in step as [`expand_decls`] inserts items.
-struct ImplHeads<'a>(std::collections::HashSet<(&'a str, &'a str)>);
+struct ImplHeads<'a>(rustc_hash::FxHashSet<(&'a str, &'a str)>);
 
 impl<'a> ImplHeads<'a> {
     fn of(decls: &[Output<'a>]) -> Self {
-        let mut heads = Self(std::collections::HashSet::new());
+        let mut heads = Self(rustc_hash::FxHashSet::default());
         for d in decls {
             heads.add(d);
         }

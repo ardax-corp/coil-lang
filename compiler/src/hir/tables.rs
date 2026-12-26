@@ -8,7 +8,7 @@
 //! `T.len()` as the element count. A local table nothing reads any more
 //! goes, with its array.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::typechecking::ty::{self, Ty};
 
@@ -31,7 +31,7 @@ struct LocalTable {
 
 /// The `let`s of `body` inside a loop.
 pub fn lets_in_loops(body: &HirBody) -> HashSet<HirId> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     let Some(root) = body.root else {
         return out;
     };
@@ -68,7 +68,7 @@ pub fn local_table(body: &HirBody, id: HirId) -> Option<(LocalId, Vec<HirId>)> {
 /// type and reads as `readonly`). `is_readonly`: whether a type is
 /// (after the checker's substitution).
 pub fn sealed_locals(body: &HirBody, is_readonly: &dyn Fn(&Ty) -> bool) -> HashSet<LocalId> {
-    let mut reads: HashMap<LocalId, bool> = HashMap::new();
+    let mut reads: HashMap<LocalId, bool> = HashMap::default();
     for e in &body.exprs {
         if let HirKind::Local(l) = e.kind {
             let sealed = e.ty.as_ref().is_some_and(is_readonly);
@@ -86,8 +86,8 @@ pub fn sealed_locals(body: &HirBody, is_readonly: &dyn Fn(&Ty) -> bool) -> HashS
 /// never written.
 pub fn fold_tables(body: &HirBody, globals: &dyn GlobalTables, frozen: &dyn Fn(LocalId) -> bool) -> Option<HirBody> {
     let root = body.root?;
-    let mut locals: HashMap<LocalId, LocalTable> = HashMap::new();
-    let mut places = HashSet::new();
+    let mut locals: HashMap<LocalId, LocalTable> = HashMap::default();
+    let mut places = HashSet::default();
     let mut nodes = Vec::new();
     let mut stack = vec![root];
     while let Some(k) = stack.pop() {
@@ -111,7 +111,7 @@ pub fn fold_tables(body: &HirBody, globals: &dyn GlobalTables, frozen: &dyn Fn(L
     };
     let mut out = body.clone();
     let mut hits = 0;
-    let mut folded_reads: HashMap<LocalId, usize> = HashMap::new();
+    let mut folded_reads: HashMap<LocalId, usize> = HashMap::default();
     for &k in &nodes {
         let e = body.expr(k);
         let lit = match &e.kind {

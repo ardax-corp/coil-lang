@@ -822,7 +822,7 @@ impl Compiler {
     /// a region the compiler opens by itself.
     fn heavy_clone(&self, key: &str, body: &HirBody, emit: &HirEmit) -> bool {
         use crate::hir::HirFlags;
-        let mut looped = HashSet::new();
+        let mut looped = HashSet::default();
         for e in &body.exprs {
             if let HirKind::Loop { body: inner } | HirKind::ForIn { body: inner, .. } = e.kind {
                 body.visit_ids(inner, &mut |i| {
@@ -1523,7 +1523,7 @@ impl Compiler {
             };
             subst = unify_with(&subst, &want, &got).ok()?;
         }
-        let mut vars = HashSet::new();
+        let mut vars = HashSet::default();
         for l in &generic.locals {
             if let Some(t) = &l.ty {
                 vars.extend(crate::typechecking::ty::ftv_ty(t));
@@ -2199,7 +2199,7 @@ impl Compiler {
         use crate::debug_vars::{DebugTy, DebugVarLoc};
         let params: HashSet<u32> = hir.params.iter().map(|l| l.0).collect();
         // The name's span: its first whole-word occurrence in its `let`.
-        let mut lets: HashMap<u32, (usize, usize)> = HashMap::new();
+        let mut lets: HashMap<u32, (usize, usize)> = HashMap::default();
         for e in &hir.exprs {
             if let HirKind::Let { local, .. } = e.kind {
                 lets.entry(local.0).or_insert(e.span);
@@ -2329,7 +2329,7 @@ impl Compiler {
         lane_calls: &HashMap<u32, crate::mir::HirLaneCall>,
     ) -> HashSet<u32> {
         if lanes.is_empty() {
-            return HashSet::new();
+            return HashSet::default();
         }
         let parent = hir.parents();
         let ret_lanes = hir.ret.as_ref().is_some_and(|t| self.hir_lane_elem(t).is_some());
@@ -2394,9 +2394,9 @@ impl Compiler {
     fn hir_lane_calls(hir: &HirBody, emit: &HirEmit, lanes: &HashMap<u32, crate::mir::HirLaneElem>) -> HashMap<u32, crate::mir::HirLaneCall> {
         use crate::mir::HirLaneCall;
         if lanes.is_empty() {
-            return HashMap::new();
+            return HashMap::default();
         }
-        let mut out = HashMap::new();
+        let mut out = HashMap::default();
         // The `Vec` natives a thunk inlined into this body calls.
         let natives: HashMap<usize, &str> = [
             ("vec_pop", "pop"),
@@ -3068,7 +3068,7 @@ impl Compiler {
         });
         // Calls in a loop auto-par lists: a chunk worker runs the loop's
         // body, which cannot hold a loop of its own.
-        let mut par_calls = HashSet::new();
+        let mut par_calls = HashSet::default();
         if !self.loop_par_sites.is_empty() {
             let mut todo: Vec<(HirId, bool)> = hir.root.map(|r| (r, false)).into_iter().collect();
             while let Some((id, in_par)) = todo.pop() {
@@ -3545,7 +3545,7 @@ impl Compiler {
         let Some(root) = body.root else {
             return;
         };
-        let mut read = HashSet::new();
+        let mut read = HashSet::default();
         let mut todo = vec![root];
         while let Some(e) = todo.pop() {
             if let HirKind::Local(l) = &body.expr(e).kind {
@@ -3576,7 +3576,7 @@ impl Compiler {
                 _ => None,
             })
             .collect();
-        let mut forward: HashMap<LocalId, LocalId> = HashMap::new();
+        let mut forward: HashMap<LocalId, LocalId> = HashMap::default();
         for e in &body.exprs {
             let HirKind::Let { local, init: Some(init) } = e.kind else {
                 continue;
@@ -3685,11 +3685,11 @@ impl Compiler {
             })
             .chain(copies.iter().copied())
             .collect();
-        let mut dissolve: HashMap<LocalId, (usize, HashMap<String, HirKind>)> = HashMap::new();
+        let mut dissolve: HashMap<LocalId, (usize, HashMap<String, HirKind>)> = HashMap::default();
         // A view's one scalar argument that is not a local or a literal (a
         // spliced `new Entry(mut self, k, self.find(k))`): computed once
         // into a new local where the view was bound, by view.
-        let mut spilled: HashMap<LocalId, (HirId, LocalId)> = HashMap::new();
+        let mut spilled: HashMap<LocalId, (HirId, LocalId)> = HashMap::default();
         let mut fresh = body.locals.len();
         'lets: for (i, e) in body.exprs.iter().enumerate() {
             let HirKind::Let { local, init: Some(init) } = e.kind else {
@@ -3706,7 +3706,7 @@ impl Compiler {
                 continue;
             }
             let fields = checker.class_fields(&key).unwrap_or_default();
-            let mut values = HashMap::new();
+            let mut values = HashMap::default();
             let mut spill = None;
             let mut next = 0usize;
             for &a in args {
@@ -3900,7 +3900,7 @@ impl Compiler {
         let Some(root) = body.root else {
             return;
         };
-        let mut read = HashSet::new();
+        let mut read = HashSet::default();
         let mut todo = vec![root];
         while let Some(e) = todo.pop() {
             match &body.expr(e).kind {
@@ -5000,27 +5000,27 @@ impl Compiler {
     fn hir_resolve(&self, hir: &HirBody, ret: Rep) -> Result<HirEmit, &'static str> {
         let mut emit = HirEmit {
             plan: HirPlan {
-                calls: HashMap::new(),
-                tail_calls: HashSet::new(),
+                calls: HashMap::default(),
+                tail_calls: HashSet::default(),
                 ret,
-                pair_locals: HashMap::new(),
-                sroa: HashMap::new(),
-                consts: HashMap::new(),
-                fn_refs: HashMap::new(),
-                polyfns: HashMap::new(),
-                coro_values: HashMap::new(),
-                lambdas: HashMap::new(),
-                statics: HashMap::new(),
-                lens: HashMap::new(),
-                ops: HashMap::new(),
-                stacks: HashMap::new(),
-                box_at: HashMap::new(),
+                pair_locals: HashMap::default(),
+                sroa: HashMap::default(),
+                consts: HashMap::default(),
+                fn_refs: HashMap::default(),
+                polyfns: HashMap::default(),
+                coro_values: HashMap::default(),
+                lambdas: HashMap::default(),
+                statics: HashMap::default(),
+                lens: HashMap::default(),
+                ops: HashMap::default(),
+                stacks: HashMap::default(),
+                box_at: HashMap::default(),
                 cold_ok: false,
-                par_loops: HashMap::new(),
-                params: HashMap::new(),
+                par_loops: HashMap::default(),
+                params: HashMap::default(),
             },
             slots: vec![None; hir.locals.len()],
-            tag_slots: HashMap::new(),
+            tag_slots: HashMap::default(),
             par_tail: Vec::new(),
         };
         // A lambda's two-word captures: two-slot parameters from the start,
@@ -6158,7 +6158,7 @@ impl Compiler {
             && let Some((params, ret)) = self.checker.fn_call_sig(lookup, arg_tys.len())
             && params.len() == arg_tys.len()
         {
-            let mut map = HashMap::new();
+            let mut map = HashMap::default();
             for (param, arg) in params.iter().zip(&arg_tys) {
                 Self::bind_scheme_vars(param, arg, &mut map);
             }
@@ -6247,7 +6247,7 @@ impl Compiler {
         if param_tys.len() != arg_tys.len() {
             return Err("callee-signature");
         }
-        let mut map = HashMap::new();
+        let mut map = HashMap::default();
         for (param, arg) in param_tys.iter().zip(&arg_tys) {
             Self::bind_scheme_vars(param, arg, &mut map);
         }
@@ -6403,7 +6403,7 @@ impl Compiler {
         if param_tys.len() != args.len() || param_tys.len() != shared.params.len() {
             return None;
         }
-        let mut map = HashMap::new();
+        let mut map = HashMap::default();
         for (param, arg) in param_tys.iter().zip(&arg_tys) {
             Self::bind_scheme_vars(param, arg, &mut map);
         }
@@ -6642,7 +6642,7 @@ impl Compiler {
             // The context `emit_instance_clones` compiles the clone in: its
             // type parameters' names at `req`'s types, an inherent method
             // in its class's namespace.
-            let mut names = HashMap::new();
+            let mut names = HashMap::default();
             for (name, want) in src.trait_params.iter().flatten().zip(&req.lookup) {
                 names.insert(name.clone(), want.clone());
             }
@@ -6659,7 +6659,7 @@ impl Compiler {
                 )
             });
             let prev_mono = std::mem::replace(&mut self.compiling_mono_clone, true);
-            self.mono_codegen_var_types.push(HashMap::new());
+            self.mono_codegen_var_types.push(HashMap::default());
             self.mono_type_param_tys.push(names);
             self.mono_var_tys.push(vars);
             self.planning_for_clones = true;
@@ -6777,7 +6777,7 @@ impl Compiler {
             })
             .collect();
         let shared_ret = if unbox.is_some() { ValueLayout::Boxed } else { plan.shared_ret };
-        let calls = HashMap::from([(plan.shared.clone(), (shared_params, shared_ret))]);
+        let calls = HashMap::from_iter([(plan.shared.clone(), (shared_params, shared_ret))]);
         // A function argument is wrapped as the call site would wrap it for
         // the shared body (#2182).
         let adapt = plan.generic.as_ref().map(|g| g.adapt.clone()).unwrap_or_default();
@@ -7330,7 +7330,7 @@ impl Compiler {
         let vars = scheme.bounds.get(..n)?;
         let (params, ret) = Self::fun_param_and_ret_tys(&scheme.ty);
         let ty = apply_ty_prune(self.checker.subst(), Self::hir_ty(hir, call)?);
-        let mut map = HashMap::new();
+        let mut map = HashMap::default();
         Self::bind_scheme_vars(&ret, &ty, &mut map);
         if params.len() == args.len() {
             for (param, &arg) in params.iter().zip(args) {
@@ -8299,7 +8299,7 @@ impl Compiler {
         ret_parts.push(part);
         // A type the call never boxes or unboxes passes as the word its
         // expression already is, even with a variable nothing pinned
-        // (`HashMap::new()` never given a value).
+        // (`HashMap::default()` never given a value).
         let loose = |id: HirId| {
             let ty = apply_ty_prune(self.checker.subst(), Self::hir_ty(hir, id)?);
             classify::classify(&self.checker, &ty).is_some().then_some(ty)
@@ -8336,7 +8336,7 @@ impl Compiler {
         }
         // Every constraint needs a ground instance (else the call passes
         // fewer dictionaries than the body unpacks).
-        let mut vars = HashMap::new();
+        let mut vars = HashMap::default();
         for (param, ty) in params.iter().zip(&arg_tys) {
             Self::bind_scheme_vars(param, ty, &mut vars);
         }
@@ -8394,7 +8394,7 @@ impl Compiler {
         let ret_adapt = self.hir_closure_adapt(cur, &ret_ty, &params, &scheme.bounds, receivers);
         // A bare type parameter the call boxes, whose ground value the
         // shared body may hold boxed inside its result (#1549).
-        let mut boxed_vars = HashMap::new();
+        let mut boxed_vars = HashMap::default();
         for (i, b) in boxed[receivers..].iter().enumerate() {
             // A heap enum or class instance boxes to itself (#2138,
             // #2149): nothing to unbox.
@@ -8520,7 +8520,7 @@ impl Compiler {
     /// `call`'s types.
     fn hir_sig_split(&self, hir: &HirBody, call: HirId, args: &[HirId], params: &[Ty], ret: &Ty) -> bool {
         let ret = ret.clone();
-        let mut vars = HashMap::new();
+        let mut vars = HashMap::default();
         for (param, &arg) in params.iter().zip(args) {
             if let Some(ty) = Self::hir_ty(hir, arg) {
                 Self::bind_scheme_vars(param, &apply_ty_prune(self.checker.subst(), ty), &mut vars);
@@ -8838,7 +8838,7 @@ impl Compiler {
             return Err("callee-trait");
         }
         let subst = self.checker.subst();
-        let mut vars = HashMap::new();
+        let mut vars = HashMap::default();
         for (param, &arg) in params.iter().zip(args) {
             let ty = Self::hir_ty(hir, arg).ok_or("callee-signature")?;
             Self::bind_scheme_vars(param, &apply_ty_prune(subst, ty), &mut vars);
@@ -9071,9 +9071,9 @@ impl Compiler {
         bounds: &[crate::typechecking::ty::TyVarId],
     ) -> Result<crate::mir::HirRetItems, &'static str> {
         use crate::typechecking::ty::ftv_ty;
-        let mut vars = HashMap::new();
+        let mut vars = HashMap::default();
         Self::bind_scheme_vars(scheme, ground, &mut vars);
-        let mut boxed = HashMap::new();
+        let mut boxed = HashMap::default();
         for v in ftv_ty(scheme).into_iter().filter(|v| bounds.contains(v)) {
             let ty = apply_ty_prune(self.checker.subst(), vars.get(&v).ok_or("callee-generic")?);
             match self.hir_adapt_conv(&Ty::Var(v), &ty, bounds)? {
@@ -9105,7 +9105,7 @@ impl Compiler {
             return Ok(HirAdaptConv::Same);
         }
         if !matches!(scheme, Ty::Var(_)) {
-            let mut vars = HashMap::new();
+            let mut vars = HashMap::default();
             Self::bind_scheme_vars(scheme, ground, &mut vars);
             return quantified
                 .iter()
@@ -9348,7 +9348,7 @@ impl Compiler {
                 let Some(ground) = Self::hir_ty(hir, arg).map(|t| apply_ty_prune(self.checker.subst(), t)) else {
                     continue;
                 };
-                let mut vars = HashMap::new();
+                let mut vars = HashMap::default();
                 Self::bind_scheme_vars(&decl, &ground, &mut vars);
                 let mut unit = |v: &Ty| matches!(v, Ty::Var(var) if vars.get(var).is_some_and(crate::layout::is_unit));
                 if crate::layout::nested_fn_var_result(&decl, true, &mut unit) {
@@ -9558,7 +9558,7 @@ impl Compiler {
         self.fn_arities.insert(name.clone(), (1, false));
         // Its result is the two words.
         let prev = std::mem::replace(&mut self.compiling_two_word_enum, crate::layout::two_word_kind(&self.checker, &ty));
-        self.emit_synth_fn(&name, &hir, HashMap::new());
+        self.emit_synth_fn(&name, &hir, HashMap::default());
         self.compiling_two_word_enum = prev;
     }
 
@@ -10631,7 +10631,7 @@ impl Compiler {
         if self.hir_sig_split(hir, call, args, &params, &ret) {
             return Err("callee-value");
         }
-        let mut vars = HashMap::new();
+        let mut vars = HashMap::default();
         for (param, &arg) in params.iter().zip(args) {
             let ty = Self::hir_ty(hir, arg).ok_or("callee-value")?;
             Self::bind_scheme_vars(param, &apply_ty_prune(self.checker.subst(), ty), &mut vars);
@@ -10677,7 +10677,7 @@ impl Compiler {
     /// inside a loop (a callee's, spliced into the caller's loop) keeps
     /// its array, which LICM moves to the loop's preheader.
     fn hir_frozen_arrays(&mut self, hir: &HirBody) -> HashMap<u32, u32> {
-        let mut out = HashMap::new();
+        let mut out = HashMap::default();
         let sealed = crate::hir::tables::sealed_locals(hir, &|t| self.hir_ty_is_readonly(t));
         let looped = crate::hir::tables::lets_in_loops(hir);
         for i in 0..hir.exprs.len() {
@@ -12143,7 +12143,7 @@ impl Compiler {
         };
         // The enclosing body's locals the loop reads, by name, as the site
         // names them: one local each.
-        let mut outer: HashMap<String, LocalId> = HashMap::new();
+        let mut outer: HashMap<String, LocalId> = HashMap::default();
         let mut ok = true;
         let note = |l: LocalId, outer: &mut HashMap<String, LocalId>, ok: &mut bool| {
             // The body's own locals bind in the worker's frame.
@@ -12170,7 +12170,7 @@ impl Compiler {
             }
         });
         let heads = outer.clone();
-        let mut in_body = HashMap::new();
+        let mut in_body = HashMap::default();
         hir.visit(body, &mut |x| match x.kind {
             HirKind::Local(l) => note(l, &mut in_body, &mut ok),
             HirKind::Lambda { .. }
@@ -12505,7 +12505,7 @@ impl Compiler {
         let hir = b.finish(root);
         let prev = self.compiling_two_word_enum.take();
         self.pin_two_word_return_kind(adapter, None);
-        self.emit_synth_fn(adapter, &hir, HashMap::new());
+        self.emit_synth_fn(adapter, &hir, HashMap::default());
         self.compiling_two_word_enum = prev;
         self.fn_arities.insert(adapter.to_string(), (params.len() as u32, false));
     }
@@ -12557,9 +12557,9 @@ impl Compiler {
         let calls = if receiver {
             let pair = self.two_word_return_kind(name);
             self.hir_synth_callees.insert(name.to_string(), compiler::SynthCallee { pair, ..compiler::SynthCallee::default() });
-            HashMap::from([(name.to_string(), (params.iter().map(|t| self.value_layout(t)).collect(), self.value_layout(&ret)))])
+            HashMap::from_iter([(name.to_string(), (params.iter().map(|t| self.value_layout(t)).collect(), self.value_layout(&ret)))])
         } else {
-            HashMap::new()
+            HashMap::default()
         };
         let mut b = Synth::new(&self.checker, adapter, ret.clone());
         let args = params
@@ -12731,7 +12731,7 @@ impl Compiler {
         let words = hir.params.len() as u32;
         let arity = 3 + site.live_captures.len();
         self.fn_arities.insert(driver.to_string(), (words, false));
-        let calls = HashMap::from([(worker.to_string(), (vec![ValueLayout::Boxed; arity], ValueLayout::Boxed))]);
+        let calls = HashMap::from_iter([(worker.to_string(), (vec![ValueLayout::Boxed; arity], ValueLayout::Boxed))]);
         let bind = driver.to_string();
         let lowered = self.lower_synth_hir(&hir, calls, move |c: &mut Self| {
             c.bind_function_entry(bind);
@@ -13452,7 +13452,7 @@ impl<'a> HirLowerCx<'a> {
             || hir.exprs.iter().any(|e| e.ty.as_ref().is_some_and(holds_var));
         let frame = c.hir_body_frame.clone().expect("the frame of the body being lowered");
         let mut reach = vec![false; hir.exprs.len()];
-        let mut bound_values = HashSet::new();
+        let mut bound_values = HashSet::default();
         for &id in body.reach {
             reach[id.0 as usize] = true;
             if let HirKind::Let { init: Some(value), .. } | HirKind::Assign { value, .. } = hir.expr(id).kind {
@@ -14023,7 +14023,7 @@ impl crate::mir::LowerCx for HirLowerCx<'_> {
     fn check_frame(&self, slots: &[Option<u32>]) -> Result<(), String> {
         let (c, hir, emit) = (self.c(), self.hir, self.emit);
         let slot = |local: u32| slots.get(local as usize).copied().flatten();
-        let mut outlined = HashSet::new();
+        let mut outlined = HashSet::default();
         for par in emit.plan.par_loops.values() {
             hir.visit(par.tail.body, &mut |x| match x.kind {
                 HirKind::Local(l) | HirKind::Let { local: l, .. } if slot(l.0).is_none() => {

@@ -24,7 +24,7 @@
 //! bounds last␉210␉222
 //! ```
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 use std::path::{Path, PathBuf};
 
 use super::{FnCheck, encode::BOUNDS};

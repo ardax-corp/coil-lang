@@ -19,8 +19,8 @@ pub(crate) fn vec_loop_body(kind: &super::inst::VecLoopKind, regs: &[u8], d: u8,
         p: u8,
         /// [`Ctx::shared`]'s registers by node, the readers each node has
         /// left, and the registers free again.
-        memo: std::collections::HashMap<VecExpr, u8>,
-        uses: std::collections::HashMap<VecExpr, usize>,
+        memo: rustc_hash::FxHashMap<VecExpr, u8>,
+        uses: rustc_hash::FxHashMap<VecExpr, usize>,
         free: Vec<u8>,
     }
 
@@ -238,8 +238,8 @@ pub(crate) fn vec_loop_body(kind: &super::inst::VecLoopKind, regs: &[u8], d: u8,
         next: 0,
         regs,
         p,
-        memo: std::collections::HashMap::new(),
-        uses: std::collections::HashMap::new(),
+        memo: rustc_hash::FxHashMap::default(),
+        uses: rustc_hash::FxHashMap::default(),
         free: Vec::new(),
     };
     match kind {

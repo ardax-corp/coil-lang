@@ -45,7 +45,8 @@
 //! heap word among the words is counted as any other word of its type (a
 //! parameter borrowed, a call's result owned).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::rc::Rc;
 
 use super::cse::dce;
@@ -365,9 +366,9 @@ fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body 
     }
     let block_of: HashMap<ValueId, usize> = f.blocks.iter().enumerate().flat_map(|(bi, b)| b.insts.iter().map(move |i| (i.dest(), bi))).collect();
     let mut nodes: Vec<Node> = Vec::new();
-    let mut member: HashMap<ValueId, usize> = HashMap::new();
+    let mut member: HashMap<ValueId, usize> = HashMap::default();
     let mut calls: Vec<CallSite> = Vec::new();
-    let mut call_of: HashMap<ValueId, usize> = HashMap::new();
+    let mut call_of: HashMap<ValueId, usize> = HashMap::default();
     let mut params = vec![None; f.params.len()];
     let add = |root: ValueId, src: Src, nodes: &mut Vec<Node>, member: &mut HashMap<ValueId, usize>| {
         member.insert(root, nodes.len());
@@ -1088,7 +1089,7 @@ impl<'a> Program<'a> {
         let info: Vec<Body> = bodies.iter().map(|b| read_body(&b.name, &b.mir, &by_label)).collect();
         // Shapes: unify every edge words could cross, and each fresh
         // tuple's items with what they are made of.
-        let mut cls = Classes { parent: Vec::new(), data: Vec::new(), index: HashMap::new() };
+        let mut cls = Classes { parent: Vec::new(), data: Vec::new(), index: HashMap::default() };
         for (bi, b) in info.iter().enumerate() {
             let f = &bodies[bi].mir;
             for (n, node) in b.nodes.iter().enumerate() {
@@ -1225,8 +1226,8 @@ impl<'a> Program<'a> {
                 }
             }
         }
-        let mut memo = HashMap::new();
-        let mut busy = HashSet::new();
+        let mut memo = HashMap::default();
+        let mut busy = HashSet::default();
         let mut lay_of = |k: Key, cls: &mut Classes| -> Option<Rc<Lay>> {
             let c = cls.of(k);
             layout(cls, c, &mut memo, &mut busy)
@@ -1421,7 +1422,7 @@ impl<'a> Program<'a> {
     /// then those of the twins they reach.
     fn twins(&self) -> Vec<usize> {
         let mut need: Vec<usize> = Vec::new();
-        let mut seen: HashSet<usize> = HashSet::new();
+        let mut seen: HashSet<usize> = HashSet::default();
         let mut work: Vec<(usize, usize)> = (0..self.info.len()).map(|b| (b, ORIG)).collect();
         while let Some((b, ctx)) = work.pop() {
             for (c, call) in self.info[b].calls.iter().enumerate() {
@@ -1451,12 +1452,12 @@ impl<'a> Program<'a> {
         let viable = &self.viable[ctx][b];
         // Constants a rewrite adds: in place of a dissolved tuple, and at
         // the end of a block.
-        let mut at: HashMap<ValueId, Vec<MirInst>> = HashMap::new();
-        let mut tail: HashMap<usize, Vec<MirInst>> = HashMap::new();
+        let mut at: HashMap<ValueId, Vec<MirInst>> = HashMap::default();
+        let mut tail: HashMap<usize, Vec<MirInst>> = HashMap::default();
         // Each dissolved node's words.
-        let mut node_words: HashMap<usize, Vec<ValueId>> = HashMap::new();
-        let mut gone: HashSet<ValueId> = HashSet::new();
-        let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+        let mut node_words: HashMap<usize, Vec<ValueId>> = HashMap::default();
+        let mut gone: HashSet<ValueId> = HashSet::default();
+        let mut subst: HashMap<ValueId, ValueId> = HashMap::default();
         let lay = |n: usize| self.lay[b][n].clone().expect("a dissolved node's words");
         if ctx == TWIN {
             let mut params = Vec::new();
@@ -1473,7 +1474,7 @@ impl<'a> Program<'a> {
             f.params = params;
         }
         // Switched calls: their result words.
-        let mut call_words: HashMap<usize, Vec<ValueId>> = HashMap::new();
+        let mut call_words: HashMap<usize, Vec<ValueId>> = HashMap::default();
         for (c, call) in info.calls.iter().enumerate() {
             if !self.switch[ctx][b][c] {
                 continue;

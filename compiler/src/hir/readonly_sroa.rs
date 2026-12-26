@@ -17,7 +17,7 @@
 //! different arms of an `if` or a `match`. A reassignment `p = new P(..)`
 //! stores the fields; any other value stored to `p` keeps it an object.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 use super::tuple_sroa::{fresh, mentions, set, set_block, staged};
 use super::{HirBody, HirFlags, HirId, HirKind, LocalId, LocalKind, MakeKind};

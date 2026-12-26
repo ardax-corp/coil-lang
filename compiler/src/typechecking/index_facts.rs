@@ -11,7 +11,7 @@
 //! and a fact the body (or a `continue`) breaks is gone at its top. After
 //! the loop, only what held at every test and every `break` holds.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use parser::ast::{AdjustOp, AssignOp, EnumConstructPayload, Expression, Output};
 
@@ -147,7 +147,7 @@ pub fn analyze_index_facts(checker: &mut Checker, ast: &Output<'_>) {
     // A call only poisons lengths when it can change one; pure is too strict.
     let pure = checker.length_stability.fns.clone();
     let mut calls: Vec<CallSite> = Vec::new();
-    let mut used_as_value: HashSet<String> = HashSet::new();
+    let mut used_as_value: HashSet<String> = HashSet::default();
     collect_value_uses(ast, &mut used_as_value);
 
     let mut shapes: Vec<FnShape> = Vec::new();
@@ -157,7 +157,7 @@ pub fn analyze_index_facts(checker: &mut Checker, ast: &Output<'_>) {
 
     // Looking each function's body and calls up by a walk of the whole
     // program made this quadratic in the number of functions (#1857).
-    let mut bodies = HashMap::new();
+    let mut bodies = HashMap::default();
     fn_bodies(ast, &mut bodies);
     apply_interproc(checker, &bodies, &shapes, &calls, &used_as_value);
     pin_callee_proven_params(checker, &bodies, &shapes);
@@ -350,11 +350,11 @@ fn nonneg_call(checker: &Checker, env: &Env, init: &Output<'_>) -> bool {
 fn nonneg_result_fns(checker: &Checker, ast: &Output<'_>) -> HashSet<String> {
     let level = crate::hir::contract_level();
     if !level.checks_requires() {
-        return HashSet::new();
+        return HashSet::default();
     }
     let entry = checker.current_module().is_empty();
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    let mut found: HashSet<String> = HashSet::new();
+    let mut seen: HashMap<String, usize> = HashMap::default();
+    let mut found: HashSet<String> = HashSet::default();
     fn walk<'a>(
         ast: &'a Output<'a>,
         top: bool,
@@ -473,7 +473,7 @@ fn walk_tree_level(
         | Expression::Lambda { args, body, .. } => {
             let mut inner = Env::default();
             // A lambda also sees what its function binds.
-            let mut bound = if matches!(ast.1.as_ref(), Expression::Lambda { .. }) { (*env.bound).clone() } else { HashSet::new() };
+            let mut bound = if matches!(ast.1.as_ref(), Expression::Lambda { .. }) { (*env.bound).clone() } else { HashSet::default() };
             super::purity::collect_binders(args, checker.bare_cases(), &mut bound);
             super::purity::collect_binders(body, checker.bare_cases(), &mut bound);
             inner.bound = std::rc::Rc::new(bound);
@@ -483,7 +483,7 @@ fn walk_tree_level(
         }
         Expression::TestCase { body, .. } => {
             let mut inner = Env::default();
-            let mut bound = HashSet::new();
+            let mut bound = HashSet::default();
             super::purity::collect_binders(body, checker.bare_cases(), &mut bound);
             inner.bound = std::rc::Rc::new(bound);
             walk_tree(checker, body, pure, &mut inner, calls);
@@ -961,7 +961,7 @@ fn loop_invariant(
         }
         kept.put(&mut top);
     }
-    let none = Facts { nonneg: HashSet::new(), lt_len: HashSet::new() };
+    let none = Facts { nonneg: HashSet::default(), lt_len: HashSet::default() };
     none.clone().put(&mut top);
     (top, none)
 }
@@ -1008,7 +1008,7 @@ fn note_call(
         return;
     };
     let arg_names: Vec<Option<String>> = args.unwrap_or(&[]).iter().map(ident_name).collect();
-    let mut arr_ok = HashSet::new();
+    let mut arr_ok = HashSet::default();
     for a in arg_names.iter().flatten() {
         if env.arr_ok(a) {
             arr_ok.insert(a.clone());
@@ -1080,7 +1080,7 @@ fn apply_interproc(
     calls: &[CallSite],
     used_as_value: &HashSet<String>,
 ) {
-    let mut by_callee: HashMap<&str, Vec<&CallSite>> = HashMap::new();
+    let mut by_callee: HashMap<&str, Vec<&CallSite>> = HashMap::default();
     for c in calls {
         by_callee.entry(c.callee.as_str()).or_default().push(c);
     }

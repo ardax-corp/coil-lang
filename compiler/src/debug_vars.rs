@@ -12,7 +12,7 @@
 //! a pass removed them. The debugger shows a value only where the list says
 //! it is live, and `<optimized out>` elsewhere.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 
 use crate::typechecking::ty::Ty;

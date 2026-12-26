@@ -4,7 +4,7 @@
 //! monomorphic unless syntax declares type parameters. `generalize` is
 //! test-only.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 #[cfg(test)]
 use super::ty::ftv_ty;
@@ -234,7 +234,7 @@ impl Env {
 
     /// Collect every binding name visible in this env (all frames).
     pub fn all_names(&self) -> HashSet<String> {
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         for frame in &self.frames {
             for (n, ..) in &frame.bindings {
                 names.insert(n.clone());
@@ -326,7 +326,7 @@ impl Env {
     /// Free type variables of every scheme in the environment,
     /// excluding each scheme's quantified variables.
     pub fn ftv(&self) -> HashSet<TyVarId> {
-        let mut acc = HashSet::new();
+        let mut acc = HashSet::default();
         for frame in &self.frames {
             for (_, scheme, ..) in &frame.bindings {
                 acc.extend(ftv_scheme(scheme));
@@ -390,7 +390,7 @@ pub fn instantiate_with_kinds(
     HashMap<TyVarId, super::kind::Kind>,
 ) {
     use super::ty::Constraint;
-    let mut fresh_kinds = HashMap::new();
+    let mut fresh_kinds = HashMap::default();
     let mapping: HashMap<TyVarId, TyVarId> = scheme
         .bounds
         .iter()
@@ -624,7 +624,7 @@ mod tests {
             },
         );
         let ftv = env.ftv();
-        assert_eq!(ftv, HashSet::from([TyVarId(1)]));
+        assert_eq!(ftv, HashSet::from_iter([TyVarId(1)]));
     }
 
     #[test]
@@ -637,7 +637,7 @@ mod tests {
         env.push();
         env.insert_top("c", Scheme::mono(v(2)));
         let ftv = env.ftv();
-        assert_eq!(ftv, HashSet::from([TyVarId(0), TyVarId(1), TyVarId(2)]));
+        assert_eq!(ftv, HashSet::from_iter([TyVarId(0), TyVarId(1), TyVarId(2)]));
     }
 
     #[test]

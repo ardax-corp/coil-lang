@@ -1,6 +1,6 @@
 //! [`SideTable`]: a checker fact per expression, by [`NodeId`] and by span.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use crate::typechecking::id::NodeId;
 
@@ -16,7 +16,7 @@ pub(crate) struct SideTable<T> {
 
 impl<T> Default for SideTable<T> {
     fn default() -> Self {
-        Self { by_id: HashMap::new(), by_span: HashMap::new() }
+        Self { by_id: HashMap::default(), by_span: HashMap::default() }
     }
 }
 

@@ -46,7 +46,7 @@ impl UnifyError {
 fn forall_constraints_eq(
     c1: &[Constraint],
     c2: &[Constraint],
-    mapping: &std::collections::HashMap<TyVarId, TyVarId>,
+    mapping: &rustc_hash::FxHashMap<TyVarId, TyVarId>,
 ) -> bool {
     if c1.len() != c2.len() {
         return false;

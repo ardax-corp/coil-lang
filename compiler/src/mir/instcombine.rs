@@ -10,7 +10,7 @@
 //! Known-finite folds apply only to values proven finite (finite const,
 //! `int→float`, `fneg` of those, φ of those).
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::cse::dce;
 use super::func::{MirFunc, resolve};
@@ -47,7 +47,7 @@ fn combine(func: &mut MirFunc, strength: bool) -> usize {
 
 /// The blocks the entry reaches.
 fn reachable(func: &MirFunc) -> HashSet<BlockId> {
-    let mut seen = HashSet::from([func.entry]);
+    let mut seen = HashSet::from_iter([func.entry]);
     let mut work = vec![func.entry];
     while let Some(b) = work.pop() {
         for s in func.block(b).term.as_ref().map(Terminator::succs).unwrap_or_default() {
@@ -84,11 +84,11 @@ fn drop_cut_blocks(func: &mut MirFunc, before: &HashSet<BlockId>) {
 }
 
 fn instcombine_once(func: &mut MirFunc, strength: bool) -> usize {
-    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut subst: HashMap<ValueId, ValueId> = HashMap::default();
     let mut hits = 0usize;
-    let mut drop: HashSet<ValueId> = HashSet::new();
+    let mut drop: HashSet<ValueId> = HashSet::default();
     // LICM parks Const in the preheader; look up by ValueId, not block.
-    let mut consts: HashMap<ValueId, MirConst> = HashMap::new();
+    let mut consts: HashMap<ValueId, MirConst> = HashMap::default();
     for block in &func.blocks {
         for inst in &block.insts {
             if let MirInst::Const { dest, c } = *inst {
@@ -99,6 +99,7 @@ fn instcombine_once(func: &mut MirFunc, strength: bool) -> usize {
     if strength {
         hits += exact_recip_divs(func, &mut consts);
     }
+    hits += reassoc_int_consts(func, &mut consts);
 
     let finite = known_finite(func, &consts);
     let nonzero = known_nonzero(&consts);
@@ -151,12 +152,31 @@ fn instcombine_once(func: &mut MirFunc, strength: bool) -> usize {
         block.insts.retain(|i| !drop.contains(&i.dest()));
     }
 
-    let mut known: HashMap<ValueId, MirConst> = HashMap::new();
+    let mut known: HashMap<ValueId, MirConst> = HashMap::default();
     for block in &func.blocks {
         for inst in &block.insts {
             if let MirInst::Const { dest, c } = *inst {
                 known.insert(dest, c);
             }
+        }
+    }
+    // A branch on `!c` branches on `c` with its arms swapped.
+    let nots: HashMap<ValueId, ValueId> = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| match *i {
+            MirInst::Unary { dest, op: MirUnaryOp::Not, src } if func.ty(src) == MirTy::Bool => Some((dest, src)),
+            _ => None,
+        })
+        .collect();
+    for block in &mut func.blocks {
+        if let Some(Terminator::Br { cond, taken, not_taken }) = &mut block.term
+            && let Some(&src) = nots.get(cond)
+        {
+            *cond = src;
+            std::mem::swap(taken, not_taken);
+            hits += 1;
         }
     }
     // Each folded branch's (block, successor it no longer reaches).
@@ -244,7 +264,7 @@ pub(super) fn const_of(inst: &MirInst, consts: &HashMap<ValueId, MirConst>) -> O
         return Some(*c);
     }
     let mut copy = inst.clone();
-    match fold_inst(&mut copy, consts, &HashSet::new(), &HashSet::new(), &HashMap::new(), false) {
+    match fold_inst(&mut copy, consts, &HashSet::default(), &HashSet::default(), &HashMap::default(), false) {
         Fold::ToConst(c) => Some(c),
         _ => None,
     }
@@ -293,12 +313,28 @@ fn fold_inst(
             rhs,
             dest: _,
         } => {
+            if let Some(c) = cmp_identity(*op, *ty, *lhs, *rhs, consts) {
+                return Fold::ToConst(MirConst::Bool(c));
+            }
             let (Some(a), Some(b)) = (consts.get(lhs).copied(), consts.get(rhs).copied()) else {
                 return Fold::None;
             };
             match eval_cmp(*op, *ty, a, b) {
                 Some(c) => Fold::ToConst(MirConst::Bool(c)),
                 None => Fold::None,
+            }
+        }
+        // A known pick, or two picks of one word, is that word.
+        MirInst::Select { cond, then, els, .. } => {
+            let pick = match consts.get(cond) {
+                Some(MirConst::Bool(true)) => *then,
+                Some(MirConst::Bool(false)) => *els,
+                _ if then == els => *then,
+                _ => return Fold::None,
+            };
+            match consts.get(&pick) {
+                Some(&c) => Fold::ToConst(c),
+                None => Fold::Subst(pick),
             }
         }
         MirInst::Unary { op, src, dest: _ } => match *op {
@@ -331,6 +367,26 @@ fn fold_inst(
             }
         }
         _ => Fold::None,
+    }
+}
+
+/// A compare its operands decide without their values: a word against
+/// itself (not a `float`, which may be NaN), and an unsigned compare with
+/// `0` (no word is below it).
+fn cmp_identity(op: MirCmpOp, ty: MirTy, lhs: ValueId, rhs: ValueId, consts: &HashMap<ValueId, MirConst>) -> Option<bool> {
+    if lhs == rhs && ty != MirTy::F64 {
+        return Some(matches!(op, MirCmpOp::Eq | MirCmpOp::Le | MirCmpOp::Ge | MirCmpOp::ULe | MirCmpOp::UGe));
+    }
+    if ty != MirTy::I64 {
+        return None;
+    }
+    let zero = |v: ValueId| consts.get(&v) == Some(&MirConst::I64(0));
+    match op {
+        MirCmpOp::ULt if zero(rhs) => Some(false),
+        MirCmpOp::UGe if zero(rhs) => Some(true),
+        MirCmpOp::UGt if zero(lhs) => Some(false),
+        MirCmpOp::ULe if zero(lhs) => Some(true),
+        _ => None,
     }
 }
 
@@ -524,8 +580,66 @@ fn exact_recip_divs(func: &mut MirFunc, consts: &mut HashMap<ValueId, MirConst>)
     hits
 }
 
+/// `(x + a) + b` → `x + (a + b)` on `int` when `a` and `b` have one sign
+/// (a `-` of a constant counts as `+` of its negation): the sum traps
+/// exactly when the two steps would, as each step moves `x` the same way.
+/// The inner add stays where anything else reads it.
+fn reassoc_int_consts(func: &mut MirFunc, consts: &mut HashMap<ValueId, MirConst>) -> usize {
+    // `x + k` (or `x - k`) as `(x, k)`.
+    let step = |inst: &MirInst, consts: &HashMap<ValueId, MirConst>| -> Option<(ValueId, i64)> {
+        let MirInst::Bin { op, ty: MirTy::I64, lhs, rhs, .. } = *inst else {
+            return None;
+        };
+        let Some(MirConst::I64(k)) = consts.get(&rhs).copied() else {
+            return None;
+        };
+        match op {
+            MirBinOp::Add => Some((lhs, k)),
+            MirBinOp::Sub => Some((lhs, k.checked_neg()?)),
+            _ => None,
+        }
+    };
+    let steps: HashMap<ValueId, (ValueId, i64)> = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| step(i, consts).map(|s| (i.dest(), s)))
+        .collect();
+    let mut hits = 0;
+    for bi in 0..func.blocks.len() {
+        let mut i = 0;
+        while i < func.blocks[bi].insts.len() {
+            let Some((inner, b)) = step(&func.blocks[bi].insts[i], consts) else {
+                i += 1;
+                continue;
+            };
+            let Some(&(x, a)) = steps.get(&inner) else {
+                i += 1;
+                continue;
+            };
+            let Some(k) = a.checked_add(b).filter(|_| (a >= 0) == (b >= 0) && a != 0 && b != 0) else {
+                i += 1;
+                continue;
+            };
+            let dest = ValueId(func.types.len() as u32);
+            func.types.push(MirTy::I64);
+            consts.insert(dest, MirConst::I64(k));
+            let block = &mut func.blocks[bi];
+            if let MirInst::Bin { op, lhs, rhs, .. } = &mut block.insts[i] {
+                *op = MirBinOp::Add;
+                *lhs = x;
+                *rhs = dest;
+            }
+            block.insts.insert(i, MirInst::Const { dest, c: MirConst::I64(k) });
+            hits += 1;
+            i += 2;
+        }
+    }
+    hits
+}
+
 fn known_finite(func: &MirFunc, consts: &HashMap<ValueId, MirConst>) -> HashSet<ValueId> {
-    let mut finite = HashSet::new();
+    let mut finite = HashSet::default();
     for (&v, &c) in consts {
         match c {
             MirConst::F64(b) if f64::from_bits(b).is_finite() => {
@@ -569,7 +683,7 @@ fn known_finite(func: &MirFunc, consts: &HashMap<ValueId, MirConst>) -> HashSet<
 }
 
 fn known_nonzero(consts: &HashMap<ValueId, MirConst>) -> HashSet<ValueId> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for (&v, &c) in consts {
         match c {
             MirConst::F64(b) if f64::from_bits(b) != 0.0 => {
@@ -582,7 +696,7 @@ fn known_nonzero(consts: &HashMap<ValueId, MirConst>) -> HashSet<ValueId> {
 }
 
 fn neg_sources(func: &MirFunc) -> HashMap<ValueId, ValueId> {
-    let mut m = HashMap::new();
+    let mut m = HashMap::default();
     for block in &func.blocks {
         for inst in &block.insts {
             if let MirInst::Unary {
@@ -1163,5 +1277,96 @@ bb2:
         instcombine(&mut f);
         f.verify().unwrap();
         assert_eq!(count_round(&f), 1, "{f}");
+    }
+
+    fn combined(text: &str) -> MirFunc {
+        let mut f = crate::mir::parse_func(text).expect(text);
+        f.verify().unwrap();
+        instcombine(&mut f);
+        f.verify().unwrap_or_else(|e| panic!("{e}\n{f}"));
+        f
+    }
+
+    #[test]
+    fn a_word_compared_with_itself_or_an_unsigned_zero_is_known() {
+        // `n <= n` and `i >=u 0` hold, `i <u 0` does not: the branches go.
+        let f = combined(
+            "func @f(v0: i64, v1: i64) -> i64 {
+bb0:
+    v2 = iconst.i64 0
+    v3 = icmp.sle v1, v1
+    v4 = icmp.uge v0, v2
+    v5 = iand v3, v4
+    brif v5, bb1, bb2
+bb1:
+    v6 = icmp.ult v0, v2
+    brif v6, bb2, bb3
+bb2:
+    return v2
+bb3:
+    return v0
+}",
+        );
+        assert!(f.blocks.iter().all(|b| !matches!(b.term, Some(Terminator::Br { .. }))), "{f}");
+        assert!(!f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::Cmp { .. })), "{f}");
+    }
+
+    #[test]
+    fn a_float_compared_with_itself_stays() {
+        // NaN is not equal to itself.
+        let f = combined("func @f(v0: f64) -> bool {\nbb0:\n    v1 = fcmp.oeq v0, v0\n    return v1\n}\n");
+        assert!(f.blocks[0].insts.iter().any(|i| matches!(i, MirInst::Cmp { .. })), "{f}");
+    }
+
+    #[test]
+    fn a_branch_on_a_not_swaps_its_arms() {
+        let f = combined(
+            "func @f(v0: bool, v1: i64, v2: i64) -> i64 {
+bb0:
+    v3 = lnot v0
+    brif v3, bb1, bb2
+bb1:
+    return v1
+bb2:
+    return v2
+}",
+        );
+        assert!(matches!(f.blocks[0].term, Some(Terminator::Br { cond: ValueId(0), taken: BlockId(2), not_taken: BlockId(1) })), "{f}");
+    }
+
+    #[test]
+    fn constant_steps_of_one_sign_add_up() {
+        // `(x + 2) + 3` is `x + 5`, `(x - 2) - 3` is `x - 5`; `(x + 2) - 3`
+        // stays, as `x + 2` may trap where `x - 1` does not.
+        let f = combined(
+            "func @f(v0: i64) -> i64 {
+bb0:
+    v1 = iconst.i64 2
+    v2 = iconst.i64 3
+    v3 = iadd v0, v1
+    v4 = iadd v3, v2
+    v5 = isub v0, v1
+    v6 = isub v5, v2
+    v7 = isub v3, v2
+    v8 = iadd v4, v6
+    v9 = iadd v8, v7
+    return v9
+}",
+        );
+        let consts: HashMap<ValueId, i64> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(|i| match *i {
+                MirInst::Const { dest, c: MirConst::I64(k) } => Some((dest, k)),
+                _ => None,
+            })
+            .collect();
+        let add_of_x = |k: i64| {
+            f.blocks[0].insts.iter().any(|i| matches!(*i, MirInst::Bin { op: MirBinOp::Add, lhs: ValueId(0), rhs, .. } if consts.get(&rhs) == Some(&k)))
+        };
+        assert!(add_of_x(5), "{f}");
+        assert!(add_of_x(-5), "{f}");
+        assert!(f.blocks[0].insts.iter().any(|i| matches!(*i, MirInst::Bin { op: MirBinOp::Sub, lhs: ValueId(3), .. })), "{f}");
     }
 }

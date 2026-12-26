@@ -20,7 +20,7 @@
 //! read is behind it (`k >= S`), so a block never reads a lane an earlier
 //! iteration would have written after it.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use common::{dense, simd};
 
@@ -36,7 +36,7 @@ pub fn vec_loops(func: &mut MirFunc) -> usize {
     if func.debug_keep {
         return 0;
     }
-    let mut done: HashSet<BlockId> = HashSet::new();
+    let mut done: HashSet<BlockId> = HashSet::default();
     let mut runs: Vec<(BlockId, Vec<BlockId>)> = Vec::new();
     'outer: for _ in 0..16 {
         for lp in &natural_loops(func) {
@@ -400,7 +400,7 @@ fn apply(func: &mut MirFunc, lp: &LoopInfo, plan: Plan) -> Vec<BlockId> {
     for &o in &outside {
         retarget(b.func, o, h, pre);
     }
-    let mut init = HashMap::new();
+    let mut init = HashMap::default();
     for (p, ty, args) in &phis {
         let ins: PhiArgs = args.iter().copied().filter(|(from, _)| outside.contains(from)).collect();
         let v = if let [(_, v)] = ins[..] {
@@ -412,7 +412,7 @@ fn apply(func: &mut MirFunc, lp: &LoopInfo, plan: Plan) -> Vec<BlockId> {
         init.insert(*p, v);
     }
     let i0 = init.get(&plan.iv).copied().unwrap_or(plan.init);
-    let mut at = Place { b, lp, at: pre, done: HashMap::new(), konsts: HashMap::new() };
+    let mut at = Place { b, lp, at: pre, done: HashMap::default(), konsts: HashMap::default() };
     let n = at.value(plan.n);
     let kind = match &plan.shape {
         Shape::Reduce { acc, ty, fold, term, stores } => VecLoopKind::Reduce {
@@ -461,10 +461,10 @@ fn apply(func: &mut MirFunc, lp: &LoopInfo, plan: Plan) -> Vec<BlockId> {
         let both = at.bin(MirBinOp::BitAnd, MirTy::Bool, ge, le);
         ok = at.bin(MirBinOp::BitAnd, MirTy::Bool, ok, both);
     }
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     reads.retain(|r| seen.insert(*r));
     // One length per array; the bound's own when it is one (`i < a.len()`).
-    let mut lens: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut lens: HashMap<ValueId, ValueId> = HashMap::default();
     if let Some(MirInst::ArrayLen { array, .. }) = at.b.func.blocks.iter().flat_map(|b| &b.insts).find(|i| i.dest() == n) {
         lens.insert(*array, n);
     }

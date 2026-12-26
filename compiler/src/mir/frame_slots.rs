@@ -26,7 +26,7 @@
 //! runs the same counts. A frame object is born with the immortal count,
 //! so those counts never touch it, and the runtime never sees it.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::func::MirFunc;
 use super::inst::{BlockId, MirAllocKind, MirInst, Terminator, ValueId};
@@ -41,7 +41,7 @@ pub const MAX_WORDS: usize = 16;
 type Uses = HashMap<ValueId, Vec<(usize, Option<usize>)>>;
 
 fn uses_of(f: &MirFunc) -> Uses {
-    let mut uses: Uses = HashMap::new();
+    let mut uses: Uses = HashMap::default();
     for (b, block) in f.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             for v in inst.operands() {
@@ -58,7 +58,7 @@ fn uses_of(f: &MirFunc) -> Uses {
 }
 
 fn defs_of(f: &MirFunc) -> HashMap<ValueId, &MirInst> {
-    let mut defs = HashMap::new();
+    let mut defs = HashMap::default();
     for block in &f.blocks {
         for inst in &block.insts {
             for d in inst.dests() {
@@ -118,7 +118,7 @@ fn aliases(
     borrowed: &dyn Fn(Label, usize) -> bool,
     tail: &dyn Fn(BlockId) -> bool,
 ) -> Option<HashSet<ValueId>> {
-    let mut seen = HashSet::from([root]);
+    let mut seen = HashSet::from_iter([root]);
     let mut work = vec![root];
     while let Some(v) = work.pop() {
         for &(b, at) in uses.get(&v).map_or(&[][..], Vec::as_slice) {
@@ -221,7 +221,7 @@ pub fn borrowed_params(funcs: &[Option<&MirFunc>], by_label: &dyn Fn(Label) -> O
 /// ends in a tail call.
 #[must_use]
 pub fn frame_allocs(f: &MirFunc, borrowed: &dyn Fn(Label, usize) -> bool, tail: &dyn Fn(BlockId) -> bool) -> HashSet<ValueId> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     if !plain(f) {
         return out;
     }
@@ -277,7 +277,7 @@ impl Liveness {
     fn new(f: &MirFunc) -> Self {
         let index: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
         let n = f.blocks.len();
-        let mut gen_kill = vec![(HashSet::new(), HashSet::new()); n];
+        let mut gen_kill = vec![(HashSet::default(), HashSet::default()); n];
         let mut succs = vec![Vec::new(); n];
         for (bi, block) in f.blocks.iter().enumerate() {
             if let Some(t) = &block.term {
@@ -322,7 +322,7 @@ impl Liveness {
                 }
             }
         }
-        Self { gen_kill, succs, index, live_out: vec![HashSet::new(); n], solved: false }
+        Self { gen_kill, succs, index, live_out: vec![HashSet::default(); n], solved: false }
     }
 
     fn solve(&mut self) {
@@ -335,7 +335,7 @@ impl Liveness {
         loop {
             let mut changed = false;
             for b in (0..n).rev() {
-                let mut out = HashSet::new();
+                let mut out = HashSet::default();
                 for &s in &self.succs[b] {
                     out.extend(live_in[s].iter().copied());
                 }

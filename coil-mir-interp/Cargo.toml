@@ -8,3 +8,4 @@ description = "Runs Coil's MIR directly: the engine for hosts with no machine co
 compiler = { path = "../compiler", default-features = false }
 common = { path = "../common" }
 machine = { path = "../machine", default-features = false }
+rustc-hash = "2"

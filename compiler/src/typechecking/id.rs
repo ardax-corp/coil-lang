@@ -6,7 +6,7 @@
 //! clones of a recorded node ([`IdTable::walk_id`]), since rules that skip or
 //! revisit children make it drift.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use parser::ast::{EnumConstructPayload, EnumVariantPayload, Output};
 
@@ -554,7 +554,7 @@ mod tests {
         let mut table = IdTable::new();
         pre_walk(&ast, &mut table);
         assert!(table.len() >= 3);
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = rustc_hash::FxHashSet::default();
         for id in table.ids() {
             assert!(seen.insert(*id), "duplicate ID: {:?}", id);
         }

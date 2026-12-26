@@ -1714,7 +1714,7 @@ impl Compiler {
         if open.len() != own.len() {
             return None;
         }
-        let mut map = HashMap::new();
+        let mut map = HashMap::default();
         for (o, t) in open.iter().zip(&own) {
             Self::bind_scheme_vars(o, t, &mut map);
         }
@@ -2230,7 +2230,7 @@ impl Compiler {
     /// The instance head's type variables bound to `lookup` (with their
     /// representatives), when it binds every one.
     fn inst_clone_vars(&self, head: &[Ty], lookup: &[Ty]) -> Option<HashMap<crate::typechecking::ty::TyVarId, Ty>> {
-        let mut vars = HashMap::new();
+        let mut vars = HashMap::default();
         for (have, want) in head.iter().zip(lookup) {
             Self::bind_scheme_vars(have, want, &mut vars);
         }
@@ -2297,7 +2297,7 @@ impl Compiler {
                         .unwrap_or_default();
                     self.ensure_clone_structural(&context, &vars);
                     // The instance's type parameter names (`T::m(..)`).
-                    let mut names = HashMap::new();
+                    let mut names = HashMap::default();
                     for ((arg, have), want) in head_args.iter().zip(&src.head).zip(&req.lookup) {
                         Self::bind_head_names(&self.codegen_instance_head_ty(arg), have, want, &mut names);
                     }
@@ -2334,7 +2334,7 @@ impl Compiler {
                     let prev_mono = std::mem::replace(&mut self.compiling_mono_clone, true);
                     let prev_ctx = self.pending_instance_ctx.take();
                     let prev_own = self.pending_own_dicts.take();
-                    self.mono_codegen_var_types.push(HashMap::new());
+                    self.mono_codegen_var_types.push(HashMap::default());
                     self.mono_type_param_tys.push(names);
                     self.mono_var_tys.push(vars);
                     self.inst_clone_fallback = Some((src.clone(), req.clone()));
@@ -2410,7 +2410,7 @@ impl Compiler {
     /// declared twice.
     #[allow(clippy::type_complexity)]
     fn impl_method_fns<'a, 'b>(&self, children: &'b [Output<'a>]) -> HashMap<String, (&'b Output<'a>, &'b [Output<'a>])> {
-        let mut fns = HashMap::new();
+        let mut fns = HashMap::default();
         let mut add = |fqn: String, found: (&'b Output<'a>, &'b [Output<'a>])| {
             fns.entry(fqn).or_insert(found);
         };
@@ -2536,7 +2536,7 @@ impl Compiler {
     /// each): once every module is compiled, foreign clones included,
     /// nothing reads them.
     pub fn release_module_ctxs(&mut self) {
-        self.module_ctxs = HashMap::new();
+        self.module_ctxs = HashMap::default();
     }
 
     /// Compile the queued clones of other modules' methods, each from its
@@ -2553,9 +2553,9 @@ impl Compiler {
     /// so a cycle compiles as it did; waiting clones go last, in queue
     /// order.
     pub fn emit_foreign_clones(&mut self, asts: &[(usize, &Output<'_>)]) {
-        let mut waits: HashMap<String, usize> = HashMap::new();
+        let mut waits: HashMap<String, usize> = HashMap::default();
         // Each clone's callees, resolved once.
-        let mut calls: HashMap<String, Vec<String>> = HashMap::new();
+        let mut calls: HashMap<String, Vec<String>> = HashMap::default();
         while !self.foreign_clone_queue.is_empty() {
             let queue = std::mem::take(&mut self.foreign_clone_queue);
             let mut by_program: Vec<((usize, bool), Vec<InstClone>)> = Vec::new();
@@ -2903,7 +2903,7 @@ impl Compiler {
             .map(|(i, (t, &l))| own.get(i).is_some_and(|o| relayout(self, o, t, l)))
             .collect();
         let convert_ret = relayout(self, &own_ret, &ret, ret_layout);
-        let calls = HashMap::from([(req.src.clone(), (layouts, ret_layout))]);
+        let calls = HashMap::from_iter([(req.src.clone(), (layouts, ret_layout))]);
         let body_ret = if convert_ret { own_ret } else { ret.clone() };
         // A two-word parameter the clone takes as its two words, read in
         // its own type; the call boxes it for the shared entry.
@@ -3135,7 +3135,7 @@ impl Compiler {
                 args.push(b.read(local));
             }
             let params = args.iter().map(|&a| self.value_layout(b.body.expr(a).ty.as_ref().expect("typed"))).collect();
-            let calls = HashMap::from([(fqn.to_string(), (params, self.value_layout(&ret)))]);
+            let calls = HashMap::from_iter([(fqn.to_string(), (params, self.value_layout(&ret)))]);
             let mut value = b.call(fqn, args, pair_ret.clone().unwrap_or_else(|| ret.clone()));
             if twin {
                 // The method's own two words, as they come.
@@ -3350,7 +3350,7 @@ impl Compiler {
         };
         let params = self.checker.generics().generic_type_ctors.get(name)?.clone();
         let decl = self.checker.enum_variants(name)?;
-        let mut bound: HashMap<String, Ty> = HashMap::new();
+        let mut bound: HashMap<String, Ty> = HashMap::default();
         for (vname, payload) in variants {
             let Some((_, _, decl_tys)) = decl.iter().find(|(n, _, _)| n == vname) else {
                 continue;
@@ -3603,7 +3603,7 @@ impl Compiler {
         if lookup.iter().any(Ty::has_var) {
             return false;
         }
-        let mut vars = HashMap::new();
+        let mut vars = HashMap::default();
         for (h, t) in head.iter().zip(lookup) {
             Self::bind_scheme_vars(h, t, &mut vars);
         }
@@ -3767,7 +3767,7 @@ impl Compiler {
             // context dictionaries after the method pointers, instantiated for
             // this goal (`Show<int>` for `Show<Box<int>>`). The instance's
             // methods unpack them into `__dict1..` (#551).
-            let mut vars = HashMap::new();
+            let mut vars = HashMap::default();
             for (have, want) in instance.args.iter().zip(lookup) {
                 Self::bind_scheme_vars(have, want, &mut vars);
             }
@@ -3801,7 +3801,7 @@ impl Compiler {
         let mut unbuilt = None;
         let mut forwarded: Vec<usize> = Vec::new();
         // The superclasses whose entry dictionary this one carries.
-        let mut entry_supers: HashSet<String> = HashSet::new();
+        let mut entry_supers: HashSet<String> = HashSet::default();
         let fqns: Vec<String> = if open {
             forwarded.extend(super_reads.iter().map(|(slot, ..)| *slot));
             fqns
@@ -4033,7 +4033,7 @@ impl Compiler {
             own += 1;
         }
         let params = args.iter().map(|&a| self.value_layout(b.body.expr(a).ty.as_ref().expect("typed"))).collect();
-        let calls = HashMap::from([(CALLEE.to_string(), (params, self.value_layout(&ret)))]);
+        let calls = HashMap::from_iter([(CALLEE.to_string(), (params, self.value_layout(&ret)))]);
         let value = b.call(CALLEE, args, ret);
         let ret = b.ret(value);
         let root = b.block(vec![ret], None, crate::typechecking::ty::never());
@@ -4149,7 +4149,7 @@ impl Compiler {
         type_params: &[parser::ast::TypeParam<'_>],
         by_name: &HashMap<String, Ty>,
     ) -> HashMap<crate::typechecking::ty::TyVarId, Ty> {
-        let mut out = HashMap::new();
+        let mut out = HashMap::default();
         let scheme = self
             .checker
             .env()
@@ -4456,7 +4456,7 @@ impl Compiler {
 
         // Bind quantified vars by matching curried fn type to args; do not apply global subst (vars reused).
         let mut var_to_ty: HashMap<crate::typechecking::ty::TyVarId, crate::typechecking::Ty> =
-            HashMap::new();
+            HashMap::default();
         let mut fun = fun_ty;
         let mut arg_idx = 0usize;
         while let Ty::Fun(param, ret) = fun {
@@ -4554,7 +4554,7 @@ impl Compiler {
         let Some(instance) = self.checker.generics().find_generic_instance(class, lookup) else {
             return false;
         };
-        let mut vars = HashMap::new();
+        let mut vars = HashMap::default();
         for (have, want) in instance.args.iter().zip(lookup) {
             Self::bind_scheme_vars(have, want, &mut vars);
         }
@@ -4610,7 +4610,7 @@ impl Compiler {
 
         let scheme = self.checker.env().lookup(fn_name).cloned();
         let mut var_to_ty: HashMap<crate::typechecking::ty::TyVarId, crate::typechecking::Ty> =
-            HashMap::new();
+            HashMap::default();
         if let (Some(scheme), Some(escape_ty)) = (scheme.as_ref(), escape_ty) {
             // Bind scheme vars from the escape site's instantiated type so
             // ground specializations can synthesize instance dictionaries.
@@ -4724,7 +4724,7 @@ impl Compiler {
         self.insert_function(worker_name.clone(), self.bodies.position());
         self.fn_arities.insert(worker_name.clone(), (n as u32 + 1, false));
         let prev_fn_table_key = self.current_function_table_key.replace(worker_name.clone());
-        let calls = HashMap::from([(worker_name.clone(), (vec![ValueLayout::Boxed; n + 1], ValueLayout::Boxed))]);
+        let calls = HashMap::from_iter([(worker_name.clone(), (vec![ValueLayout::Boxed; n + 1], ValueLayout::Boxed))]);
         let bind = worker_name.clone();
         let lowered = self.lower_synth_hir(&hir, calls, move |c: &mut Self| {
             c.bind_function_entry(bind);
@@ -5622,7 +5622,7 @@ impl Compiler {
             return;
         }
         let hir = crate::hir::synth::builtin_entry(&self.checker, fqn, params, ret, word_ret, op);
-        self.emit_synth_fn(fqn, &hir, HashMap::new());
+        self.emit_synth_fn(fqn, &hir, HashMap::default());
     }
 
     /// Thunk for `Vec::{name}` stamped with element kind `stamp`
@@ -5797,7 +5797,7 @@ impl Compiler {
             let call = b.call(native, args, ret);
             let root = b.ret(call);
             let hir = b.finish(root);
-            self.emit_synth_fn(&fqn, &hir, HashMap::new());
+            self.emit_synth_fn(&fqn, &hir, HashMap::default());
         }
     }
 
@@ -5824,7 +5824,7 @@ impl Compiler {
             return;
         }
         let hir = crate::hir::synth::range_to_vec(&self.checker, &fqn, inclusive, float);
-        self.emit_synth_fn(&fqn, &hir, HashMap::new());
+        self.emit_synth_fn(&fqn, &hir, HashMap::default());
     }
 
     /// Emit compiler-made body `hir` ([`crate::hir::synth`]) as function
@@ -6364,7 +6364,7 @@ impl Compiler {
         let Some(scheme) = self.checker.env().lookup(name) else {
             return false;
         };
-        let mut top_level_vars = std::collections::HashSet::new();
+        let mut top_level_vars = HashSet::default();
         let mut current = &scheme.ty;
         while let Ty::Fun(param, ret) = current {
             if let Ty::Var(v) = param.as_ref() {
@@ -6583,7 +6583,7 @@ impl Compiler {
         type_params: &[parser::ast::TypeParam<'_>],
         key: &MonoKey,
     ) -> HashMap<String, Ty> {
-        let mut type_param_tys = HashMap::new();
+        let mut type_param_tys = HashMap::default();
         for (idx, tp) in type_params.iter().enumerate() {
             if let Some(&ty_id) = key.subst.get(idx)
                 && let Some(ty) = self.mono_plan.intern.get(ty_id)
@@ -6624,7 +6624,7 @@ impl Compiler {
         let var_tys = self.mono_var_tys_for(source_name, qualified, type_params, &type_param_tys);
         let param_tys = self.checker.fn_param_tys(source_name).unwrap_or_default();
 
-        let mut overrides = HashMap::new();
+        let mut overrides = HashMap::default();
         if let Expression::Fragment(children) = args.1.as_ref() {
             let formals = children.iter().filter(|c| matches!(c.1.as_ref(), Expression::Argument { .. }));
             for (child, param) in formals.zip(param_tys.iter().map(Some).chain(std::iter::repeat(None))) {
@@ -7057,7 +7057,7 @@ impl Compiler {
             Ty::App(_, args) => args.clone(),
             _ => return Some(fty),
         };
-        let mut map = std::collections::HashMap::new();
+        let mut map = HashMap::default();
         for (p, a) in params.iter().zip(args.iter()) {
             map.insert(p.clone(), a.clone());
         }
@@ -8144,7 +8144,7 @@ impl Compiler {
 
         self.codegen_depth = 0;
         self.const_env_stack.clear();
-        self.const_env_stack.push(HashMap::new());
+        self.const_env_stack.push(HashMap::default());
         self.static_const_values.clear();
         self.current_function_qualified = None;
         self.current_function_table_key = None;
@@ -8218,7 +8218,7 @@ impl Compiler {
         self.startup_consts.clear();
         self.fold_bodies.clear();
         let mut cow_mutates = None;
-        let mut hint_effects = HashMap::new();
+        let mut hint_effects = HashMap::default();
         // E1: the HIR summaries say which functions are pure and which
         // never change an array's length.
         if let Some(hir) = self.hir_module.as_ref() {
@@ -8253,7 +8253,7 @@ impl Compiler {
         }
         // E0148: local streams a body opens and never closes or hands on.
         if let Some(hir) = self.hir_module.as_ref() {
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             for b in &hir.bodies {
                 // E0150: a `mut` that borrows nothing.
                 for (span, scalar) in &b.stray_muts {
@@ -8549,7 +8549,7 @@ impl Compiler {
         self.hir_synth_callees.insert("format".to_string(), SynthCallee { format: true, ..SynthCallee::default() });
         for (fqn, enum_name, variants) in due {
             let hir = crate::hir::synth::builtin_enum_show(&self.checker, &fqn, enum_name, variants);
-            self.emit_synth_fn(&fqn, &hir, HashMap::new());
+            self.emit_synth_fn(&fqn, &hir, HashMap::default());
         }
     }
 
@@ -8777,7 +8777,7 @@ impl Compiler {
         } else {
             self.synth_show_dicts = vars.into_iter().enumerate().map(|(i, v)| (v, i + 1)).collect();
         }
-        self.emit_synth_fn(fqn, &hir, HashMap::new());
+        self.emit_synth_fn(fqn, &hir, HashMap::default());
         self.synth_entry_dicts = None;
         self.synth_show_dicts.clear();
         self.synth_eq_dicts.clear();
@@ -8809,7 +8809,7 @@ impl Compiler {
         // After the methods and the `kinds` word (#2506).
         let base = self.checker.generics().typeclass("Hash").map_or(1, |def| def.flattened_methods(self.checker.generics()).len()) + 1;
         let dict_ty = crate::typechecking::ty::array(int.clone());
-        let mut calls = HashMap::new();
+        let mut calls = HashMap::default();
         let mut targets = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
             let target = format!("$hash_context{i}");
@@ -8865,7 +8865,7 @@ impl Compiler {
         }
         let target = |sym: &str, i: usize| format!("$order_context{i}{sym}");
         let (boolean, dict_ty) = (crate::typechecking::ty::boolean(), crate::typechecking::ty::array(crate::typechecking::ty::int()));
-        let mut calls = HashMap::new();
+        let mut calls = HashMap::default();
         let mut targets = Vec::new();
         for (i, item) in items.iter().enumerate() {
             for &(sym, at) in &ops {
@@ -8920,7 +8920,7 @@ impl Compiler {
         let ret = b.ret(shown);
         let root = b.block(vec![ret], None, crate::typechecking::ty::never());
         let hir = b.finish(root);
-        self.emit_synth_fn(name, &hir, HashMap::new());
+        self.emit_synth_fn(name, &hir, HashMap::default());
     }
 
     /// `Some(x)` / `None` / `Ok(x)` / `Err(e)` of `Option` / `Result`
@@ -8976,7 +8976,7 @@ impl Compiler {
                 None => return,
             },
         };
-        let mut calls = HashMap::new();
+        let mut calls = HashMap::default();
         let mut targets = Vec::with_capacity(items.len());
         let mut relayout = Vec::with_capacity(items.len());
         for item in &items {
@@ -9407,7 +9407,7 @@ impl Compiler {
             return Vec::new();
         }
         let label_of = |name: &str| self.fn_entry_labels.get(name).map(|l| l.0);
-        let mut targets: HashMap<u32, (u32, bool, bool)> = HashMap::new();
+        let mut targets: HashMap<u32, (u32, bool, bool)> = HashMap::default();
         for (name, &text) in &self.fold_fns {
             if let (Some(label), Some(entry)) = (label_of(name), self.function_offset(name)) {
                 targets.insert(label, (entry as u32, text, false));
@@ -9513,7 +9513,7 @@ fn const_effect_messages(
     fx: &crate::hir::effects::ModuleEffects,
 ) -> (Vec<Message>, HashSet<String>) {
     let mut out = Vec::new();
-    let mut startup = HashSet::new();
+    let mut startup = HashSet::default();
     for (i, body) in hir.bodies.iter().enumerate() {
         if body.kind != crate::hir::BodyKind::Static {
             continue;

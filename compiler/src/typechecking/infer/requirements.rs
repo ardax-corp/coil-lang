@@ -23,7 +23,7 @@
 //! [`weak_check`]: super::weak_check
 //! [`send_sync`]: super::send_sync
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::ops::Range;
 
 use crate::typechecking::subst::apply_ty_prune;
@@ -373,7 +373,7 @@ impl Checker {
         }
 
         let insts = std::mem::take(&mut self.param_reqs.insts);
-        let mut reported: HashSet<(usize, usize, Prop)> = HashSet::new();
+        let mut reported: HashSet<(usize, usize, Prop)> = HashSet::default();
         let mut changed = true;
         while changed {
             changed = false;

@@ -6,7 +6,7 @@
 //! current AST and alias imported names to DefIds minted when the
 //! defining module was resolved (dependency order).
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use parser::ast::{Expression, Output};
 
@@ -160,7 +160,7 @@ fn bind_uses(
 /// Every name a module's top level declares, of any kind: what a `use` of
 /// it may import (#1851). Includes the locals its own `pub use`s bind, which
 /// re-export them (#2864).
-pub fn item_names(ast: &Output, out: &mut std::collections::HashSet<String>) {
+pub fn item_names(ast: &Output, out: &mut rustc_hash::FxHashSet<String>) {
     let ast = unwrap(ast);
     let name: &str = match ast.1.as_ref() {
         Expression::Program(children) | Expression::Fragment(children) | Expression::Block(children) => {
@@ -198,7 +198,7 @@ pub fn item_names(ast: &Output, out: &mut std::collections::HashSet<String>) {
 /// The locals a module's top-level plain (not `pub`) `use`s bind, with the
 /// module each imports from: names a `use` of the module cannot import, as
 /// it does not re-export them (#2864).
-pub fn private_import_names(ast: &Output, out: &mut std::collections::HashMap<String, String>) {
+pub fn private_import_names(ast: &Output, out: &mut rustc_hash::FxHashMap<String, String>) {
     let ast = unwrap(ast);
     match ast.1.as_ref() {
         Expression::Program(children) | Expression::Fragment(children) | Expression::Block(children) => {
@@ -252,7 +252,7 @@ mod tests {
         let ast = parse("fn foo() {}\nfn bar() {}\n");
         let mut intern = DefInterner::new();
         let m = intern.intern_module("");
-        let mut local = HashMap::new();
+        let mut local = HashMap::default();
         resolve(&mut intern, m, &ast, &VirtualModules::new(), &mut local);
         let foo = *local.get("foo").expect("foo interned");
         let bar = *local.get("bar").expect("bar interned");
@@ -264,10 +264,10 @@ mod tests {
         let ast = parse("fn foo() {}\n");
         let mut intern = DefInterner::new();
         let m = intern.intern_module("");
-        let mut local = HashMap::new();
+        let mut local = HashMap::default();
         resolve(&mut intern, m, &ast, &VirtualModules::new(), &mut local);
         let first = *local.get("foo").unwrap();
-        let mut local2 = HashMap::new();
+        let mut local2 = HashMap::default();
         resolve(&mut intern, m, &ast, &VirtualModules::new(), &mut local2);
         assert_eq!(*local2.get("foo").unwrap(), first);
     }
@@ -279,7 +279,7 @@ mod tests {
         let mut intern = DefInterner::new();
         let math = intern.intern_module("math");
         let entry = intern.intern_module("");
-        let mut math_locals = HashMap::new();
+        let mut math_locals = HashMap::default();
         resolve(
             &mut intern,
             math,
@@ -288,7 +288,7 @@ mod tests {
             &mut math_locals,
         );
         let defined = *math_locals.get("add").expect("defining add");
-        let mut entry_locals = HashMap::new();
+        let mut entry_locals = HashMap::default();
         resolve(
             &mut intern,
             entry,
@@ -307,7 +307,7 @@ mod tests {
         let mut intern = DefInterner::new();
         let file_mod = intern.intern_module("foo::sadge");
         let entry = intern.intern_module("");
-        let mut def_locals = HashMap::new();
+        let mut def_locals = HashMap::default();
         resolve(
             &mut intern,
             file_mod,
@@ -316,7 +316,7 @@ mod tests {
             &mut def_locals,
         );
         let defined = *def_locals.get("sadge").expect("defining sadge");
-        let mut entry_locals = HashMap::new();
+        let mut entry_locals = HashMap::default();
         resolve(
             &mut intern,
             entry,
@@ -335,7 +335,7 @@ mod tests {
         let mut intern = DefInterner::new();
         let file_mod = intern.intern_module("foo::sadge");
         let entry = intern.intern_module("");
-        let mut def_locals = HashMap::new();
+        let mut def_locals = HashMap::default();
         resolve(
             &mut intern,
             file_mod,
@@ -344,7 +344,7 @@ mod tests {
             &mut def_locals,
         );
         let defined = *def_locals.get("sadge").expect("defining sadge");
-        let mut entry_locals = HashMap::new();
+        let mut entry_locals = HashMap::default();
         resolve(
             &mut intern,
             entry,
@@ -364,7 +364,7 @@ mod tests {
         let mut intern = DefInterner::new();
         let file_mod = intern.intern_module("lib::io::read");
         let entry = intern.intern_module("");
-        let mut def_locals = HashMap::new();
+        let mut def_locals = HashMap::default();
         resolve(
             &mut intern,
             file_mod,
@@ -373,7 +373,7 @@ mod tests {
             &mut def_locals,
         );
         let defined = *def_locals.get("read").expect("defining read");
-        let mut entry_locals = HashMap::new();
+        let mut entry_locals = HashMap::default();
         resolve(
             &mut intern,
             entry,
@@ -390,7 +390,7 @@ mod tests {
         let ast = parse("extern \"c\" {\n    fn strlen(string s) -> int;\n}\nfn run() {}\n");
         let mut intern = DefInterner::new();
         let m = intern.intern_module("ffi_mod::sys");
-        let mut local = HashMap::new();
+        let mut local = HashMap::default();
         resolve(&mut intern, m, &ast, &VirtualModules::new(), &mut local);
         let strlen = *local.get("strlen").expect("extern strlen interned");
         let run = *local.get("run").expect("run interned");

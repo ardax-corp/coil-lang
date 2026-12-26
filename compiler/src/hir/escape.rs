@@ -20,7 +20,7 @@
 //! to it, and a value derived from another (a field, an element, a
 //! pattern binding) may reach whatever its source reaches.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use super::{Builtin, BinOp, Callee, Cx, HirBody, HirId, HirKind, HirModule, HirPat, LocalId, LocalKind, MakeKind, Summary, Walk};
 use super::{is_vec, VEC_MUTATORS};
@@ -154,9 +154,9 @@ impl<'c, 'a> Escape<'c, 'a> {
             module,
             lookup,
             body,
-            sites: HashMap::new(),
-            locals: HashMap::new(),
-            contained: HashMap::new(),
+            sites: HashMap::default(),
+            locals: HashMap::default(),
+            contained: HashMap::default(),
         }
     }
 

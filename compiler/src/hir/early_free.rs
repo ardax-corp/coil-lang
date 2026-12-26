@@ -32,7 +32,7 @@
 //! like any other (RAII step 7). The tracing GC
 //! stays the backstop for everything else.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::escape::{leaf, no_heap, result_exprs, CallLookup, Escape, Src};
 use super::{is_vec, BinOp, Builtin, Callee, HirBody, HirId, HirKind, HirModule, LocalId, LocalKind, VEC_MUTATORS};
@@ -153,9 +153,9 @@ pub(super) fn rewrite(
 fn byte_views(body: &HirBody, host: &dyn Fn(HirId) -> Option<usize>) -> Option<HirBody> {
     let to_bytes = common::host_native_id("to_bytes")?;
     let parents = parents(body);
-    let mut lets: HashMap<LocalId, Vec<HirId>> = HashMap::new();
-    let mut reads: HashMap<LocalId, Vec<HirId>> = HashMap::new();
-    let mut set = std::collections::HashSet::new();
+    let mut lets: HashMap<LocalId, Vec<HirId>> = HashMap::default();
+    let mut reads: HashMap<LocalId, Vec<HirId>> = HashMap::default();
+    let mut set = rustc_hash::FxHashSet::default();
     for (i, x) in body.exprs.iter().enumerate() {
         match &x.kind {
             HirKind::Let { local, .. } => lets.entry(*local).or_default().push(HirId(i as u32)),
@@ -233,7 +233,7 @@ fn take_calls(body: &HirBody, e: &mut Escape<'_, '_>, parents: &HashMap<HirId, H
     let Some(from_bytes) = common::host_native_id("from_bytes") else {
         return Vec::new();
     };
-    let mut reads: HashMap<LocalId, Vec<HirId>> = HashMap::new();
+    let mut reads: HashMap<LocalId, Vec<HirId>> = HashMap::default();
     for (i, x) in body.exprs.iter().enumerate() {
         if let HirKind::Local(l) = x.kind {
             reads.entry(l).or_default().push(HirId(i as u32));
@@ -371,9 +371,9 @@ fn vec_mutator(body: &HirBody, callee: &Callee, args: &[HirId]) -> bool {
 fn block_locals(checker: &Checker, body: &HirBody, e: &mut Escape<'_, '_>, kept: Src, linear: &HashMap<LocalId, (Src, bool)>) -> Vec<(HirId, LocalId)> {
     let parents = parents(body);
     // Each local's `let`s, and every node that names it.
-    let mut lets: HashMap<LocalId, Vec<HirId>> = HashMap::new();
-    let mut uses: HashMap<LocalId, Vec<HirId>> = HashMap::new();
-    let mut bases = std::collections::HashSet::new();
+    let mut lets: HashMap<LocalId, Vec<HirId>> = HashMap::default();
+    let mut uses: HashMap<LocalId, Vec<HirId>> = HashMap::default();
+    let mut bases = rustc_hash::FxHashSet::default();
     for (i, x) in body.exprs.iter().enumerate() {
         match &x.kind {
             HirKind::Field { base, .. } => {
@@ -592,11 +592,11 @@ fn cleared_after(body: &HirBody, parents: &HashMap<HirId, HirId>, v: HirId, m: L
 /// values holds nothing, and any other value is read only by callees that
 /// leave it as it was (a fresh graph stays fresh).
 fn linear_locals(body: &HirBody, e: &mut Escape<'_, '_>, parents: &HashMap<HirId, HirId>, stored: Src) -> HashMap<LocalId, (Src, bool)> {
-    let mut lets: HashMap<LocalId, Vec<HirId>> = HashMap::new();
-    let mut defs: HashMap<LocalId, Vec<HirId>> = HashMap::new();
-    let mut reads: HashMap<LocalId, Vec<HirId>> = HashMap::new();
-    let mut places = std::collections::HashSet::new();
-    let mut bad = std::collections::HashSet::new();
+    let mut lets: HashMap<LocalId, Vec<HirId>> = HashMap::default();
+    let mut defs: HashMap<LocalId, Vec<HirId>> = HashMap::default();
+    let mut reads: HashMap<LocalId, Vec<HirId>> = HashMap::default();
+    let mut places = rustc_hash::FxHashSet::default();
+    let mut bad = rustc_hash::FxHashSet::default();
     for (i, x) in body.exprs.iter().enumerate() {
         match &x.kind {
             HirKind::Let { local, init } => {
@@ -621,7 +621,7 @@ fn linear_locals(body: &HirBody, e: &mut Escape<'_, '_>, parents: &HashMap<HirId
             _ => {}
         }
     }
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for (i, local) in body.locals.iter().enumerate() {
         let l = LocalId(i as u32);
         let flat = leaf(local.ty.as_ref());
@@ -722,7 +722,7 @@ fn free_on_reassign(body: &mut HirBody, assign: HirId, deep: bool) {
 /// (`match step(i) { Ok(n) => n.v, … }`). Locals declared inside the
 /// scrutinee are dead once it is computed.
 fn match_temps(body: &HirBody, e: &mut Escape<'_, '_>, parents: &HashMap<HirId, HirId>, kept: Src) -> Vec<HirId> {
-    let mut lets: HashMap<LocalId, Vec<HirId>> = HashMap::new();
+    let mut lets: HashMap<LocalId, Vec<HirId>> = HashMap::default();
     for (i, x) in body.exprs.iter().enumerate() {
         if let HirKind::Let { local, .. } = &x.kind {
             lets.entry(*local).or_default().push(HirId(i as u32));
@@ -975,7 +975,7 @@ fn free_temp(body: &mut HirBody, call: HirId, arg: usize, deep: bool) {
 /// (a type variable may): its free runs that `drop`, which waits for the
 /// end of its scope.
 fn may_drop(checker: &Checker, t: &Ty) -> bool {
-    may_drop_in(checker, t, false, &mut HashSet::new())
+    may_drop_in(checker, t, false, &mut HashSet::default())
 }
 
 /// [`may_drop`] for `t`, seen as a field's or payload's type when

@@ -3077,6 +3077,7 @@ fn guard_step(f: &MirFunc, singles: &SingleValues, inst: &MirInst) -> GuardStep 
         MirInst::Const { .. }
         | MirInst::Bin { .. }
         | MirInst::Cmp { .. }
+        | MirInst::Select { .. }
         | MirInst::Unary { .. }
         | MirInst::Cast { .. }
         | MirInst::Phi { .. }
@@ -3871,6 +3872,7 @@ fn may_drop_views(inst: &MirInst) -> bool {
         MirInst::Const { .. }
             | MirInst::Bin { .. }
             | MirInst::Cmp { .. }
+            | MirInst::Select { .. }
             | MirInst::Unary { .. }
             | MirInst::Cast { .. }
             | MirInst::Phi { .. }
@@ -4766,6 +4768,12 @@ fn eligible_in(f: &MirFunc, by_label: &HashMap<Label, usize>, pad: bool) -> Resu
                         need_scalar(dest)?;
                         need(lhs)?;
                         need(rhs)?;
+                    }
+                    MirInst::Select { dest, cond, then, els, .. } => {
+                        need_scalar(dest)?;
+                        need_scalar(cond)?;
+                        need_scalar(then)?;
+                        need_scalar(els)?;
                     }
                     // Native code roots every heap word it holds across a
                     // call that may collect: nothing to keep.
@@ -11076,6 +11084,15 @@ impl<'a> Lower<'a> {
                 let x = self.b.ins().uextend(types::I64, t);
                 self.set(f, *dest, x);
             }
+            // A conditional move: both words are computed already.
+            MirInst::Select { dest, cond, then, els, .. } => {
+                let c = self.get(f, *cond);
+                let t = self.get(f, *then);
+                let e = self.get(f, *els);
+                let e = self.coerce(e, self.b.func.dfg.value_type(t));
+                let x = self.b.ins().select(c, t, e);
+                self.set(f, *dest, x);
+            }
             MirInst::Unary { dest, op, src } => {
                 let a = self.get(f, *src);
                 let x = match (op, ty_of(f, *src)) {
@@ -16636,6 +16653,16 @@ impl<'a> Lower<'a> {
                         flags.insert(*dest, (c, false));
                         (*dest, self.b.ins().uextend(types::I64, c))
                     }
+                    MirInst::Select { dest, cond, then, els, .. } => match known.get(cond) {
+                        Some(&k) => {
+                            let pick = if k != 0 { then } else { els };
+                            if let Some(&w) = known.get(pick) {
+                                known.insert(*dest, w);
+                            }
+                            (*dest, v(pick))
+                        }
+                        None => (*dest, self.b.ins().select(v(cond), v(then), v(els))),
+                    },
                     MirInst::Unary { dest, op: MirUnaryOp::Not, src } => {
                         if let Some(&k) = known.get(src) {
                             known.insert(*dest, i64::from(k == 0));

@@ -13,7 +13,7 @@
 //!   built from `mut self` or a trait method's `mut` receiver, `self` in a
 //!   view's own method, or another such call on `self`).
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 use reporting::{ErrorCode, Message};
 
@@ -169,7 +169,7 @@ fn returnable(checker: &Checker, body: &HirBody, v: HirId) -> bool {
 /// E0151 errors for `body`.
 pub(crate) fn check(checker: &Checker, body: &HirBody) -> Vec<Message> {
     let mut out = Vec::new();
-    let mut seen: HashSet<(usize, usize)> = HashSet::new();
+    let mut seen: HashSet<(usize, usize)> = HashSet::default();
     let mut push = |out: &mut Vec<Message>, span: (usize, usize), msg: String, help: &str| {
         if seen.insert(span) {
             let mut m = Message::error(ErrorCode::ViewEscape, msg, span.0..span.1);

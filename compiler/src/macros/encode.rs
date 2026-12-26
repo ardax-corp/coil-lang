@@ -518,7 +518,7 @@ pub fn expr_value(e: &Output<'_>) -> (&'static str, String, i64) {
     if let Expression::String(s) = inner.1.as_ref() {
         return ("string", crate::codegen::unescape_coil_string(s), 0);
     }
-    match crate::const_fold::eval_expr(inner, &std::collections::HashMap::new()) {
+    match crate::const_fold::eval_expr(inner, &rustc_hash::FxHashMap::default()) {
         Some(ConstValue::Int(n)) => ("int", n.to_string(), 0),
         Some(ConstValue::Bool(b)) => ("bool", if b { "1" } else { "0" }.to_string(), 0),
         Some(ConstValue::Float(f)) => match float_parts(f) {

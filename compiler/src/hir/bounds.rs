@@ -9,7 +9,7 @@
 //! unchecked index. The checker proves the same on source code; this pass
 //! sees the shapes inlining and unrolling leave.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::{BinOp, Callee, HirBody, HirFlags, HirId, HirKind, HirPat, IndexKind, Lit, LocalId, MakeKind, UnOp};
 use crate::effects::operator_runs_user_code;
@@ -353,7 +353,7 @@ impl<S: Fn(&str) -> bool> Cx<'_, S> {
     /// Locals `id` writes, and whether it leaves every length alone.
     fn writes(&self, id: HirId) -> Writes {
         let body = self.body;
-        let mut w = Writes { locals: HashSet::new(), steady: true };
+        let mut w = Writes { locals: HashSet::default(), steady: true };
         body.visit_ids(id, &mut |k| match &body.expr(k).kind {
             HirKind::Let { local, .. } => {
                 w.locals.insert(*local);

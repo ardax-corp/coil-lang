@@ -5,7 +5,7 @@
 //! after `StoreIndex` (dest is the stored *value*). runtime mutates in place, so
 //! later `Index` must read that object — not a fresh `[0, 0, 0]`.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use super::cse::dce;
 use super::func::MirFunc;
@@ -14,9 +14,9 @@ use super::inst::{MirAllocKind, MirInst, ValueId};
 /// Rewrite rematerialized `Alloc` after `StoreIndex` to the mutated array.
 /// Returns how many instructions were removed by the follow-up DCE.
 pub fn sroa(func: &mut MirFunc) -> usize {
-    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut subst: HashMap<ValueId, ValueId> = HashMap::default();
     for block in &func.blocks {
-        let mut alloc_of: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+        let mut alloc_of: HashMap<ValueId, Vec<ValueId>> = HashMap::default();
         // Reconstruct may Alloc the same elems immediately after StoreIndex.
         // A later sibling zip with the same recipe must stay a fresh object.
         let mut pending_reuse: Option<(Vec<ValueId>, ValueId)> = None;
@@ -107,7 +107,7 @@ pub fn sroa(func: &mut MirFunc) -> usize {
 /// such a tuple, which a destructuring then reads item by item.
 /// Returns how many loads it forwarded.
 pub fn forward_tuple_loads(func: &mut MirFunc) -> usize {
-    let mut items: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    let mut items: HashMap<ValueId, Vec<ValueId>> = HashMap::default();
     for inst in func.blocks.iter().flat_map(|b| &b.insts) {
         match inst {
             MirInst::Alloc { dest, kind: MirAllocKind::TUPLE, elems, .. } => {
@@ -124,7 +124,7 @@ pub fn forward_tuple_loads(func: &mut MirFunc) -> usize {
         return 0;
     }
     // Anything that may write into an object keeps its loads as they are.
-    let written: std::collections::HashSet<ValueId> = func
+    let written: rustc_hash::FxHashSet<ValueId> = func
         .blocks
         .iter()
         .flat_map(|b| &b.insts)
@@ -135,7 +135,7 @@ pub fn forward_tuple_loads(func: &mut MirFunc) -> usize {
             _ => None,
         })
         .collect();
-    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut subst: HashMap<ValueId, ValueId> = HashMap::default();
     // A load of a forwarded load reads the item that load forwards to (a
     // nested tuple's item, `t[0][1]`), to a fixed point.
     loop {
@@ -195,8 +195,8 @@ pub fn forward_tuple_loads(func: &mut MirFunc) -> usize {
     n
 }
 
-fn used_values(func: &MirFunc) -> std::collections::HashSet<ValueId> {
-    let mut used = std::collections::HashSet::new();
+fn used_values(func: &MirFunc) -> rustc_hash::FxHashSet<ValueId> {
+    let mut used = rustc_hash::FxHashSet::default();
     for block in &func.blocks {
         for inst in &block.insts {
             for o in inst.operands() {

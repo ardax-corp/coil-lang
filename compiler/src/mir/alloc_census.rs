@@ -14,7 +14,7 @@
 //! - [`Fate::Escapes`]: stored into another object or a static, passed to
 //!   the runtime, yielded, or anything else.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use super::func::MirFunc;
 use super::inst::{MirInst, Terminator, ValueId};
@@ -49,7 +49,7 @@ impl Fate {
 pub fn fates(f: &MirFunc) -> HashMap<ValueId, Fate> {
     // Every use of each value: (block, inst index or `None` for the
     // terminator).
-    let mut uses: HashMap<ValueId, Vec<(usize, Option<usize>)>> = HashMap::new();
+    let mut uses: HashMap<ValueId, Vec<(usize, Option<usize>)>> = HashMap::default();
     for (b, block) in f.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             for v in inst.operands() {
@@ -62,7 +62,7 @@ pub fn fates(f: &MirFunc) -> HashMap<ValueId, Fate> {
             }
         }
     }
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for block in &f.blocks {
         for inst in &block.insts {
             if let MirInst::Alloc { dest, .. } | MirInst::AllocAt { dest, .. } | MirInst::Call { dest, .. } = inst {
@@ -144,7 +144,7 @@ fn fate(f: &MirFunc, uses: &HashMap<ValueId, Vec<(usize, Option<usize>)>>, root:
 
 thread_local! {
     /// `COIL_ALLOC_CENSUS_WHY`: the use that made each escaping value escape.
-    pub static WHY: std::cell::RefCell<HashMap<(String, ValueId), String>> = std::cell::RefCell::new(HashMap::new());
+    pub static WHY: std::cell::RefCell<HashMap<(String, ValueId), String>> = std::cell::RefCell::new(HashMap::default());
 }
 
 /// Dynamic counts by fate, which `COIL_ALLOC_CENSUS` engines add to and

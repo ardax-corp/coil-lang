@@ -25,7 +25,7 @@
 //! loop at `i'` reads `src[i']` again and leaves through its own `break`,
 //! with its values as written.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use common::VEC_EXTEND_RANGE_ID;
 
@@ -43,7 +43,7 @@ pub fn copy_until(func: &mut MirFunc) -> usize {
     let Some(byte_at) = super::host_allow::host_edge_spec_by_name("string_byte_at").map(|s| s.id) else {
         return 0;
     };
-    let mut done: HashSet<BlockId> = HashSet::new();
+    let mut done: HashSet<BlockId> = HashSet::default();
     let mut runs: Vec<(BlockId, Vec<BlockId>)> = Vec::new();
     'outer: for _ in 0..16 {
         for lp in &natural_loops(func) {
@@ -216,7 +216,7 @@ fn apply(func: &mut MirFunc, lp: &LoopInfo, plan: &Plan) -> Vec<BlockId> {
     for &o in &outside {
         retarget(b.func, o, h, pre);
     }
-    let mut init = HashMap::new();
+    let mut init = HashMap::default();
     for (p, ty, args) in &phis {
         let ins: PhiArgs = args.iter().copied().filter(|(from, _)| outside.contains(from)).collect();
         let v = if let [(_, v)] = ins[..] {
@@ -256,7 +256,7 @@ fn apply(func: &mut MirFunc, lp: &LoopInfo, plan: &Plan) -> Vec<BlockId> {
     b.push(sh, MirInst::Cmp { dest: more, op: MirCmpOp::Lt, ty: MirTy::I64, lhs: j, rhs: n });
     let bmap: HashMap<BlockId, BlockId> = plan.mid.iter().map(|&m| (m, b.block())).collect();
     b.func.block_mut(sh).term = Some(Terminator::Br { cond: more, taken: bmap[&plan.mid[0]], not_taken: sx });
-    let mut vmap: HashMap<ValueId, ValueId> = HashMap::from([(plan.iv, j)]);
+    let mut vmap: HashMap<ValueId, ValueId> = HashMap::from_iter([(plan.iv, j)]);
     for &m in &plan.mid {
         for inst in &b.func.block(m).insts.clone() {
             let d = inst.dest();

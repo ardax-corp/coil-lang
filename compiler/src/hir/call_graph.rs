@@ -1,6 +1,6 @@
 //! The call graph among a module's functions, from the calls HIR resolved.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::effects::{def_of, local_name};
 use super::{BodyKind, Callee, HirKind, HirModule};
@@ -16,8 +16,8 @@ impl HirModule {
     /// call that names several counts for each.
     pub fn recursive_fns(&self, checker: &Checker, module_path: &str) -> HashSet<String> {
         let current = checker.current_module_name() == module_path;
-        let mut by_def: HashMap<_, Vec<usize>> = HashMap::new();
-        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut by_def: HashMap<_, Vec<usize>> = HashMap::default();
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::default();
         for (i, body) in self.bodies.iter().enumerate() {
             if body.kind != BodyKind::Function {
                 continue;
@@ -44,7 +44,7 @@ impl HirModule {
                 edges[i].extend(found.into_iter().flatten().copied());
             }
         }
-        let mut out = HashSet::new();
+        let mut out = HashSet::default();
         for scc in sccs(&edges) {
             if scc.len() > 1 || edges[scc[0]].contains(&scc[0]) {
                 for i in scc {

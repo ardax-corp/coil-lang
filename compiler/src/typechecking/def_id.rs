@@ -5,7 +5,7 @@
 //! the intern key is `(ModuleId, name)` so they share the smaller table
 //! rather than a second namespace.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 /// Interned module identity. Stable for a compilation session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

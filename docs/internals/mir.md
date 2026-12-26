@@ -75,6 +75,21 @@ checked `requires` or `ensures` lowers to such an edge, so the tests it
 covers fold ([contracts.md](contracts.md), "Covered checks"). Lane code has no unsigned compare: the vectorizers and the byte scan
 refuse a loop that needs one.
 
+**Selects.** `Select` (text `v = select.i64 c, a, b`) is `a` when the
+`bool` `c` holds, else `b`: one `int`, `float` or `bool` word, never a word
+that may hold an object. It is pure and never traps; native code emits a
+Cranelift `select` (a conditional move), wasm its `select`. The
+`form_selects` pass (`select_form.rs`, `mir_fold`, after the loop
+rewrites in `optimize_mir`, so they still see the branches they match) makes it of a
+branch whose arms hold at most three cheap ops that cannot trap (constants,
+compares, bit ops, float math, casts) and meet at a join entered only from
+them: `if x > n { x = n }` and `if c { 1 } else { 2 }` move the arms into
+the branch's block and pick each φ of the join with a select. An `int` φ
+becomes one only when both words are numbers by their definition
+(constants, arithmetic, ground number words, a ground body's parameters),
+so reference counting never counts a select. Tests: `select_form.tests.rs`
+and `tests/codegen/select_joins.coil`.
+
 **Allocation and collection.** `Alloc`, `ArrayPush`, `Stringify` and
 `Cow` are the ops that make or grow objects. A `GcBarrier` follows each as its
 safepoint and names the word that op made (`GcBarrier.object`, which also keeps
@@ -88,7 +103,7 @@ reaches `optimize_mir`. Two switches gate the passes:
 
 | Switch | On at | Passes |
 |--------|-------|--------|
-| `mir_fold` | `-O1` and up, `-Os` | SCCP, InstCombine, DestProp, `thread_bool_phis` |
+| `mir_fold` | `-O1` and up, `-Os` | SCCP, InstCombine, DestProp, `thread_bool_phis`, `form_selects` |
 | `mir_loop` | `-O2`, `-O3`, `-Os` | `thread_loop_exits`, `loop_opts` (CSE, DestProp, LICM, CSE), `interchange_loops`, `unswitch_loops`, strength reduction, CSE, GVN/PRE, `copy_until`, `byte_scan`, `bulk_push`, `vec_loops`, `mark_prefetch_scans` |
 
 `sroa` and `phi_sroa` run at every level. Debug builds verify the MIR after each pass
@@ -108,7 +123,7 @@ blocks nothing jumps to) miss.
 Each value proven constant then becomes a `Const`, a branch on one a
 jump, φ edges from blocks that never run go, the blocks nothing reaches
 are dropped and DCE runs. Only pure scalar ops fold (`Bin`, `Cmp`,
-`Unary`, `Cast`, `Phi`); an op that would trap is never constant
+`Select`, `Unary`, `Cast`, `Phi`); an op that would trap is never constant
 (`instcombine::const_of` refuses it), so it stays and traps at run time.
 A body that has not settled after `MAX_SWEEPS` (64) sweeps is left as it
 was. Tests: `sccp.tests.rs`.
