@@ -2421,6 +2421,11 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
     }
 
     fn call(&mut self, b: &mut BodyBuilder, node: &Output<'_>, name: &Output<'_>, args: &[Output<'_>]) -> HirId {
+        // `ptr::null()`: the address 0.
+        if Checker::is_ptr_null_call(name) && args.is_empty() {
+            let zero = self.synth(b, span_of(node), HirKind::Lit(Lit::Int(0)), Some(coil_ty::int()));
+            return self.emit(b, node, HirKind::Cast { value: zero });
+        }
         use Expression as E;
         if let Some(&local) = b.olds.get(&(std::ptr::from_ref(node) as usize)) {
             let ty = b.body.locals[local.0 as usize].ty.clone();
@@ -2567,6 +2572,15 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             // typed it (#2472), and takes the last arm.
             E::Access(recv, method) if matches!(name.1.as_ref(), E::Access(..)) => {
                 let mut recv = self.expr(b, recv);
+                // A typed C pointer's `read`, `write`, `at` and `is_null`:
+                // raw loads and stores at its address.
+                if let Some(ptr_ty) = self.ty_at(b, recv).map(|t| crate::typechecking::subst::apply_ty_prune(self.checker.subst(), &t))
+                    && let Some(pointee) = coil_ty::ptr_pointee(&ptr_ty).map(str::to_string)
+                    && matches!(*method, "read" | "write" | "at" | "is_null")
+                {
+                    let args = self.exprs(b, args);
+                    return self.ptr_method(b, node, recv, &ptr_ty, &pointee, method, args);
+                }
                 // Expose an immediate step projection to the same lowering
                 // as an explicit match. A shared generic method would need
                 // to reconstruct the enum just to take it apart again.
@@ -2778,6 +2792,246 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
     }
 
     /// `call` run after `stmts` (the source-order argument temps).
+    /// `p.read()`, `p.write(v)`, `p.at(i)`, `p.is_null()` on `p: ptr<T>`
+    /// (`ptr_ty`, pointing at `pointee`): the address as an `int`, then
+    /// `mem::raw` loads and stores of `T`'s C layout, which every engine
+    /// lowers to its own loads and stores.
+    #[allow(clippy::too_many_arguments)]
+    fn ptr_method(&mut self, b: &mut BodyBuilder, node: &Output<'_>, recv: HirId, ptr_ty: &Ty, pointee: &str, method: &str, args: Vec<HirId>) -> HirId {
+        let span = span_of(node);
+        let int = coil_ty::int();
+        let addr = self.synth(b, span, HirKind::Cast { value: recv }, Some(int.clone()));
+        let t = b.temp("addr", Some(int.clone()));
+        let mut stmts = Vec::new();
+        let at = |this: &mut Self, b: &mut BodyBuilder| this.synth(b, span, HirKind::Local(t), Some(coil_ty::int()));
+        let value = match method {
+            "is_null" => {
+                let a = at(self, b);
+                let zero = self.synth(b, span, HirKind::Lit(Lit::Int(0)), Some(int.clone()));
+                self.synth(b, span, HirKind::Bin { op: BinOp::Eq, lhs: a, rhs: zero }, Some(coil_ty::boolean()))
+            }
+            "at" => {
+                let size = self.c_size_of(pointee);
+                let a = at(self, b);
+                let i = args.first().copied().unwrap_or_else(|| self.synth(b, span, HirKind::Lit(Lit::Int(0)), Some(coil_ty::int())));
+                let n = self.synth(b, span, HirKind::Lit(Lit::Int(size)), Some(int.clone()));
+                let off = self.synth(b, span, HirKind::Bin { op: BinOp::IntMul, lhs: i, rhs: n }, Some(int.clone()));
+                let sum = self.synth(b, span, HirKind::Bin { op: BinOp::IntAdd, lhs: a, rhs: off }, Some(int.clone()));
+                self.synth(b, span, HirKind::Cast { value: sum }, Some(ptr_ty.clone()))
+            }
+            "read" => self.ptr_load(b, span, t, 0, pointee),
+            _ => {
+                let v = args.first().copied().unwrap_or_else(|| self.synth(b, span, HirKind::Lit(Lit::Unit), Some(coil_ty::unit())));
+                let vty = self.ty_at(b, v);
+                let vt = b.temp("value", vty);
+                stmts.push(self.synth(b, span, HirKind::Let { local: vt, init: Some(v) }, Some(coil_ty::unit())));
+                self.ptr_store(b, span, t, 0, pointee, vt, &mut stmts);
+                self.synth(b, span, HirKind::Make { kind: MakeKind::Tuple, args: Vec::new() }, Some(coil_ty::unit()))
+            }
+        };
+        let ty = self.ty_at(b, value);
+        let body = if stmts.is_empty() { value } else { self.synth(b, span, HirKind::Block { stmts, tail: Some(value) }, ty.clone()) };
+        // The address bound once, as a `match` binds its scrutinee: the
+        // value is the node's own, which a field read can take apart.
+        let arms = vec![HirArm { pat: HirPat::Bind(t), body }];
+        let id = self.emit(b, node, HirKind::Match { scrutinee: addr, arms });
+        if b.body.exprs[id.0 as usize].ty.is_none() {
+            b.body.exprs[id.0 as usize].ty = ty;
+        }
+        id
+    }
+
+    /// The target's C layouts of the `extern struct`s.
+    fn c_layouts(&self) -> Vec<common::CStructLayout> {
+        let defs = self.checker.c_structs().iter().map(|d| (d.name.clone(), d.fields.clone()));
+        common::compute_c_struct_layouts_for(defs, self.checker.host_grants().target_ptr_bytes()).unwrap_or_default()
+    }
+
+    /// The C size in bytes of a pointer's pointee.
+    fn c_size_of(&self, pointee: &str) -> i64 {
+        let ptr = i64::from(self.checker.host_grants().target_ptr_bytes());
+        match pointee {
+            "int8" | "uint8" | "bool" | "byte" => 1,
+            "int16" | "uint16" => 2,
+            "int32" | "uint32" | "float32" => 4,
+            "int" | "uint64" | "float" => 8,
+            n if n == coil_ty::FFI_PTR || n.starts_with(coil_ty::PTR_TO_PREFIX) => ptr,
+            key => self
+                .checker
+                .c_structs()
+                .iter()
+                .position(|d| d.key == key)
+                .and_then(|id| self.c_layouts().get(id).map(|l| i64::from(l.size)))
+                .unwrap_or(ptr),
+        }
+    }
+
+    /// A call of host native `name` (a `mem::raw` or `prelude::ffi` one).
+    fn native_call(&mut self, b: &mut BodyBuilder, span: Span, name: &str, args: Vec<HirId>, ty: Ty) -> HirId {
+        let callee = Callee::Named { name: name.to_string(), def: None, overload: None };
+        self.synth(b, span, HirKind::Call { callee, args }, Some(ty))
+    }
+
+    /// `addr + off` as an `int`, `addr` the local holding the address.
+    fn ptr_offset(&mut self, b: &mut BodyBuilder, span: Span, addr: LocalId, off: i64) -> HirId {
+        let a = self.synth(b, span, HirKind::Local(addr), Some(coil_ty::int()));
+        if off == 0 {
+            return a;
+        }
+        let n = self.synth(b, span, HirKind::Lit(Lit::Int(off)), Some(coil_ty::int()));
+        self.synth(b, span, HirKind::Bin { op: BinOp::IntAdd, lhs: a, rhs: n }, Some(coil_ty::int()))
+    }
+
+    /// The `(load, store, bytes)` natives of an integer word of `bytes`.
+    fn raw_width(bytes: i64) -> (&'static str, &'static str) {
+        match bytes {
+            1 => ("mem_load8", "mem_store8"),
+            2 => ("mem_load16", "mem_store16"),
+            4 => ("mem_load32", "mem_store32"),
+            _ => ("mem_load64", "mem_store64"),
+        }
+    }
+
+    /// Read a `pointee` at `addr + off` as its Coil value.
+    fn ptr_load(&mut self, b: &mut BodyBuilder, span: Span, addr: LocalId, off: i64, pointee: &str) -> HirId {
+        let int = coil_ty::int();
+        let lit = |this: &mut Self, b: &mut BodyBuilder, n: i64| this.synth(b, span, HirKind::Lit(Lit::Int(n)), Some(coil_ty::int()));
+        let size = self.c_size_of(pointee);
+        let at = self.ptr_offset(b, span, addr, off);
+        let (load, _) = Self::raw_width(size);
+        match pointee {
+            // The struct's record, field by field.
+            key if self.checker.c_structs().iter().any(|d| d.key == key) => {
+                let id = self.checker.c_structs().iter().position(|d| d.key == key).unwrap_or(0);
+                let layouts = self.c_layouts();
+                let Some(layout) = layouts.get(id) else { return lit(self, b, 0) };
+                let def = self.checker.c_structs()[id].clone();
+                let mut fields: Vec<(String, HirId)> = Vec::new();
+                for ((name, enc), &foff) in layout.fields.iter().zip(&layout.offsets) {
+                    let field_pointee = self.field_pointee(&def, name, *enc);
+                    let v = self.ptr_load(b, span, addr, off + i64::from(foff), &field_pointee);
+                    fields.push((name.clone(), v));
+                }
+                fields.sort_by(|x, y| x.0.cmp(&y.0));
+                let ty = self.checker.c_struct_record(id as u32);
+                let (names, args): (Vec<String>, Vec<HirId>) = fields.into_iter().unzip();
+                self.synth(b, span, HirKind::Make { kind: MakeKind::Record(names), args }, Some(ty))
+            }
+            "float" => {
+                let bits = self.native_call(b, span, load, vec![at], int);
+                self.synth(b, span, HirKind::Builtin { op: Builtin::Retype, args: vec![bits] }, Some(coil_ty::float()))
+            }
+            "float32" => {
+                let bits = self.native_call(b, span, load, vec![at], int);
+                let wide = self.native_call(b, span, "ffi_f32_from_bits", vec![bits], coil_ty::float());
+                self.synth(b, span, HirKind::Cast { value: wide }, Some(coil_ty::float32()))
+            }
+            "bool" => {
+                let v = self.native_call(b, span, load, vec![at], int);
+                let zero = lit(self, b, 0);
+                self.synth(b, span, HirKind::Bin { op: BinOp::Ne, lhs: v, rhs: zero }, Some(coil_ty::boolean()))
+            }
+            "byte" => {
+                let v = self.native_call(b, span, load, vec![at], int);
+                self.synth(b, span, HirKind::Cast { value: v }, Some(coil_ty::byte()))
+            }
+            // A signed C integer: sign-extended from its width.
+            "int8" | "int16" | "int32" => {
+                let v = self.native_call(b, span, load, vec![at], int.clone());
+                let shift = 64 - 8 * size;
+                let n = lit(self, b, shift);
+                let up = self.synth(b, span, HirKind::Bin { op: BinOp::Shl, lhs: v, rhs: n }, Some(int.clone()));
+                let n = lit(self, b, shift);
+                self.synth(b, span, HirKind::Bin { op: BinOp::Shr, lhs: up, rhs: n }, Some(int))
+            }
+            n if n == coil_ty::FFI_PTR || n.starts_with(coil_ty::PTR_TO_PREFIX) => {
+                let v = self.native_call(b, span, load, vec![at], int);
+                self.synth(b, span, HirKind::Cast { value: v }, Some(Ty::Con(n.to_string())))
+            }
+            _ => self.native_call(b, span, load, vec![at], int),
+        }
+    }
+
+    /// The pointee name of `def`'s field `name` (encoded tag `enc`), as
+    /// [`Self::ptr_load`] and [`Self::ptr_store`] take it.
+    fn field_pointee(&self, def: &crate::typechecking::infer::CStructDef, name: &str, enc: u32) -> String {
+        use common::tag;
+        let (t, aux) = common::decode_tag_operand(enc);
+        let named = match t {
+            tag::STRUCT => return self.checker.c_structs().get(aux as usize).map_or_else(String::new, |d| d.key.clone()),
+            tag::PTR => {
+                return def
+                    .typed_pointers
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .and_then(|(_, ty)| match ty {
+                        Ty::Con(n) => Some(n.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| coil_ty::FFI_PTR.to_string());
+            }
+            tag::INT => "int",
+            tag::FLOAT => "float",
+            tag::FLOAT32 => "float32",
+            tag::BOOL => "bool",
+            tag::INT8 => "int8",
+            tag::INT16 => "int16",
+            tag::INT32 => "int32",
+            tag::UINT8 => "uint8",
+            tag::UINT16 => "uint16",
+            tag::UINT32 => "uint32",
+            _ => "uint64",
+        };
+        named.to_string()
+    }
+
+    /// Store local `value`, a `pointee`, at `addr + off` in its C layout.
+    #[allow(clippy::too_many_arguments)]
+    fn ptr_store(&mut self, b: &mut BodyBuilder, span: Span, addr: LocalId, off: i64, pointee: &str, value: LocalId, stmts: &mut Vec<HirId>) {
+        let int = coil_ty::int();
+        let vty = b.body.locals.get(value.0 as usize).and_then(|l| l.ty.clone());
+        let v = self.synth(b, span, HirKind::Local(value), vty);
+        self.ptr_store_value(b, span, addr, off, pointee, v, stmts, &int);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ptr_store_value(&mut self, b: &mut BodyBuilder, span: Span, addr: LocalId, off: i64, pointee: &str, v: HirId, stmts: &mut Vec<HirId>, int: &Ty) {
+        let size = self.c_size_of(pointee);
+        let (_, store) = Self::raw_width(size);
+        if let Some(id) = self.checker.c_structs().iter().position(|d| d.key == pointee) {
+            let layouts = self.c_layouts();
+            let Some(layout) = layouts.get(id) else { return };
+            let def = self.checker.c_structs()[id].clone();
+            let rec_ty = self.ty_at(b, v);
+            let rt = b.temp("record", rec_ty);
+            stmts.push(self.synth(b, span, HirKind::Let { local: rt, init: Some(v) }, Some(coil_ty::unit())));
+            let record = self.checker.c_struct_record(id as u32);
+            for ((name, enc), &foff) in layout.fields.iter().zip(&layout.offsets) {
+                let field_pointee = self.field_pointee(&def, name, *enc);
+                let base = self.synth(b, span, HirKind::Local(rt), Some(record.clone()));
+                let fty = match &record {
+                    Ty::Record { fields } => fields.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone()),
+                    _ => None,
+                };
+                let fv = self.synth(b, span, HirKind::Field { base, name: name.clone() }, fty);
+                self.ptr_store_value(b, span, addr, off + i64::from(foff), &field_pointee, fv, stmts, int);
+            }
+            return;
+        }
+        let word = match pointee {
+            "float" => self.synth(b, span, HirKind::Builtin { op: Builtin::Retype, args: vec![v] }, Some(int.clone())),
+            "float32" => {
+                let wide = self.synth(b, span, HirKind::Cast { value: v }, Some(coil_ty::float()));
+                self.native_call(b, span, "ffi_f32_bits", vec![wide], int.clone())
+            }
+            "bool" | "byte" => self.synth(b, span, HirKind::Cast { value: v }, Some(int.clone())),
+            n if n == coil_ty::FFI_PTR || n.starts_with(coil_ty::PTR_TO_PREFIX) => self.synth(b, span, HirKind::Cast { value: v }, Some(int.clone())),
+            _ => v,
+        };
+        let at = self.ptr_offset(b, span, addr, off);
+        stmts.push(self.native_call(b, span, store, vec![at, word], coil_ty::unit()));
+    }
+
     fn after(&mut self, b: &mut BodyBuilder, span: Span, stmts: Vec<HirId>, call: HirId) -> HirId {
         if stmts.is_empty() {
             return call;
