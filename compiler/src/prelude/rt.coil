@@ -4702,9 +4702,144 @@ comptime if target::os() == "wasi" {
         return 0;
     }
 
+    // The value of the hexadecimal digit `c`, or -1.
+    #[no_alloc]
+    fn wasi_hex(int c) -> int {
+        if c >= 48 && c <= 57 {
+            return wrapping_sub(c, 48);
+        }
+        c = c | 32;
+        if c >= 97 && c <= 102 {
+            return wrapping_sub(c, 87);
+        }
+        return -1;
+    }
+
+    // The dotted IPv4 address that is the rest of the text at `p`: its four
+    // bytes go to `to`. A number has no zeros before it.
+    #[no_alloc]
+    fn wasi_pton4(int p, int to) -> int {
+        let k = 0;
+        while k < 4 {
+            let n = 0;
+            let digits = 0;
+            let c = load8(p);
+            while c >= 48 && c <= 57 {
+                if digits == 3 || (digits != 0 && n == 0) {
+                    return 0;
+                }
+                n = wrapping_add(wrapping_mul(n, 10), wrapping_sub(c, 48));
+                digits = wrapping_add(digits, 1);
+                p = wrapping_add(p, 1);
+                c = load8(p);
+            }
+            if digits == 0 || n > 255 {
+                return 0;
+            }
+            store8(wrapping_add(to, k), n);
+            k = wrapping_add(k, 1);
+            if k < 4 {
+                if c != 46 {
+                    return 0;
+                }
+                p = wrapping_add(p, 1);
+            }
+        }
+        if load8(p) != 0 {
+            return 0;
+        }
+        return 1;
+    }
+
+    // The IPv6 address in the text at `p`: 16 bytes at `to`.
+    #[no_alloc]
+    fn wasi_pton6(int p, int to) -> int {
+        // The bytes so far, and how many of them come before the `::`.
+        let n = 0;
+        let gap = -1;
+        if load8(p) == 58 {
+            p = wrapping_add(p, 1);
+            if load8(p) != 58 {
+                return 0;
+            }
+            p = wrapping_add(p, 1);
+            gap = 0;
+        }
+        let more = load8(p) != 0 || gap < 0;
+        while more {
+            let from = p;
+            let v = 0;
+            let d = wasi_hex(load8(p));
+            while d >= 0 && wrapping_sub(p, from) < 4 {
+                v = v << 4 | d;
+                p = wrapping_add(p, 1);
+                d = wasi_hex(load8(p));
+            }
+            let c = load8(p);
+            if c == 46 {
+                // The last four bytes as an IPv4 address.
+                if n > 12 || wasi_pton4(from, wrapping_add(to, n)) == 0 {
+                    return 0;
+                }
+                n = wrapping_add(n, 4);
+                more = false;
+            } else {
+                if p == from || n > 14 {
+                    return 0;
+                }
+                store8(wrapping_add(to, n), v >> 8);
+                store8(wrapping_add(to, wrapping_add(n, 1)), v & 255);
+                n = wrapping_add(n, 2);
+                if c == 0 {
+                    more = false;
+                } else if c != 58 {
+                    return 0;
+                } else {
+                    p = wrapping_add(p, 1);
+                    c = load8(p);
+                    if c == 58 {
+                        if gap >= 0 {
+                            return 0;
+                        }
+                        gap = n;
+                        p = wrapping_add(p, 1);
+                        more = load8(p) != 0;
+                    } else if c == 0 {
+                        return 0;
+                    }
+                }
+            }
+        }
+        if gap < 0 {
+            if n != 16 {
+                return 0;
+            }
+            return 1;
+        }
+        // `::` stands for one group or more.
+        if n > 14 {
+            return 0;
+        }
+        let i = 15;
+        let tail = wrapping_sub(n, gap);
+        while i >= gap {
+            let b = 0;
+            if tail > 0 {
+                tail = wrapping_sub(tail, 1);
+                b = load8(wrapping_add(to, wrapping_add(gap, tail)));
+            }
+            store8(wrapping_add(to, i), b);
+            i = wrapping_sub(i, 1);
+        }
+        return 1;
+    }
+
     #[no_alloc]
     fn wasi_inet_pton(int family, int text, int to) -> int {
-        return 0;
+        if family == 2 {
+            return wasi_pton4(text, to);
+        }
+        return wasi_pton6(text, to);
     }
 
     #[no_alloc]
