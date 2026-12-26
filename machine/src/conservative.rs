@@ -1516,6 +1516,23 @@ mod tests {
     }
 
     #[test]
+    fn a_forgotten_stack_takes_its_buffers_with_it() {
+        // #3679: an activation on a generator fiber dropped while
+        // suspended never unlinks. Once the stack's next fiber suspends,
+        // a collection must not read buffers the new fiber overwrote.
+        turn_on();
+        let base = 0x7a00_0000_0000usize;
+        let words = vec![1u64, 0xfeed_f1b3];
+        enter(base);
+        register_words(&words);
+        leave();
+        forget(base);
+        let left = WORDS.lock().iter().any(|&(b, _)| b == base);
+        unregister_words(&words);
+        assert!(!left);
+    }
+
+    #[test]
     fn a_registered_buffer_is_scanned() {
         turn_on();
         let words = vec![1u64, 0xabcd_ef01];

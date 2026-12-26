@@ -1,0 +1,62 @@
+// #3679: an interpreted activation on a generator fiber dropped while
+// suspended stayed registered, and a later collection read its buffers
+// from a stack another fiber had reused. Under `--memory gc` beside the
+// other task tests this aborted ("memory allocation of ... failed").
+use tests::assert;
+use gc::collect;
+
+gen fn counted(int n) -> coroutine<int> {
+    let i = 0;
+    while i < n {
+        yield i * 11;
+        i += 1;
+    }
+}
+
+fn interleaved() -> int {
+    let a = counted(3);
+    let b = counted(3);
+    let out = 0;
+    let turn = 0;
+    while turn < 3 {
+        match resume a {
+            GeneratorStep::Yielded(p) => { out = out * 100 + p; },
+            GeneratorStep::Returned(_) => {},
+        }
+        match resume b {
+            GeneratorStep::Yielded(p) => { out = out * 100 + p; },
+            GeneratorStep::Returned(_) => {},
+        }
+        turn += 1;
+    }
+    return out;
+}
+
+fn first_two_of_held() -> int {
+    let held = counted(5);
+    let total = 0;
+    match resume held {
+        GeneratorStep::Yielded(p) => { total += p; },
+        GeneratorStep::Returned(_) => {},
+    }
+    collect();
+    match resume held {
+        GeneratorStep::Yielded(p) => { total += p; },
+        GeneratorStep::Returned(_) => {},
+    }
+    return total;
+}
+
+test("two int generators left suspended") {
+    assert!(interleaved() == 11112222);
+}
+
+test("generators dropped suspended leave nothing for later collections") {
+    let round = 0;
+    while round < 50 {
+        assert!(interleaved() == 11112222);
+        assert!(first_two_of_held() == 11);
+        collect();
+        round += 1;
+    }
+}
