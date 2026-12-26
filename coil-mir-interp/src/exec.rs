@@ -667,7 +667,7 @@ fn fate_of(f: &MirFunc, dest: ValueId) -> compiler::native_mir::alloc_census::Fa
     use compiler::native_mir::alloc_census::{fates, Fate};
     use std::collections::HashMap;
     thread_local! {
-        static FATES: std::cell::RefCell<HashMap<usize, HashMap<ValueId, Fate>>> = std::cell::RefCell::new(HashMap::new());
+        static FATES: std::cell::RefCell<HashMap<usize, rustc_hash::FxHashMap<ValueId, Fate>>> = std::cell::RefCell::new(HashMap::new());
     }
     FATES.with(|c| {
         let mut c = c.borrow_mut();
@@ -1303,6 +1303,10 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 let (a, b) = (get!(*lhs), get!(*rhs));
                 let t = if *ty == MirTy::F64 { fcmp(*op, f64::from_bits(a), f64::from_bits(b)) } else { icmp(*op, a as i64, b as i64) };
                 set!(*dest, u64::from(t));
+            }
+            MirInst::Select { dest, cond, then, els, .. } => {
+                let w = if get!(*cond) != 0 { get!(*then) } else { get!(*els) };
+                set!(*dest, w);
             }
             MirInst::Unary { dest, op, src } => {
                 let a = get!(*src);

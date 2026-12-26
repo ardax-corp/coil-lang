@@ -8,7 +8,7 @@
 //! allocated. Fields must be scalars (`int` / `float` / `bool` / `byte`),
 //! and every pattern a variant with plain bindings or `_`, or a bare `_`.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::{HirArm, HirBody, HirFlags, HirId, HirKind, HirLocal, HirPat, HirPatFields, Lit, LocalId, LocalKind, MakeKind};
 use crate::typechecking::ty::{self, Ty};
@@ -168,7 +168,7 @@ fn field(t: &Ty) -> bool {
 /// argument, else from a pattern's binding. `None` when a field's type
 /// is not known or two builds disagree.
 fn plan(body: &mut HirBody, local: LocalId) -> Option<Split> {
-    let mut tys: HashMap<u32, Vec<Option<Ty>>> = HashMap::new();
+    let mut tys: HashMap<u32, Vec<Option<Ty>>> = HashMap::default();
     let mut note = |tag: u32, i: usize, n: usize, t: Option<Ty>| -> bool {
         let row = tys.entry(tag).or_insert_with(|| vec![None; n]);
         if row.len() != n {
@@ -206,7 +206,7 @@ fn plan(body: &mut HirBody, local: LocalId) -> Option<Split> {
             _ => None,
         })
         .collect();
-    let mut names: HashMap<u32, Vec<String>> = HashMap::new();
+    let mut names: HashMap<u32, Vec<String>> = HashMap::default();
     for &v in &builds {
         if let HirKind::Make {
             kind: MakeKind::Variant { tag: Some(tag), fields: Some(fs), .. },
@@ -277,7 +277,7 @@ fn plan(body: &mut HirBody, local: LocalId) -> Option<Split> {
     let tag = fresh(body, "tag".into(), ty::int());
     // Variants share a field local by position and type.
     let mut shared: Vec<((usize, Ty), LocalId)> = Vec::new();
-    let mut fields = HashMap::new();
+    let mut fields = HashMap::default();
     for (t, row) in tags {
         let mut ids = Vec::with_capacity(row.len());
         for (i, ty) in row.into_iter().enumerate() {

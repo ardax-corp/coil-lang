@@ -23,7 +23,7 @@
 //! block: `string_byte_at` and the branch to its panic): the call copies
 //! its bytes.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 use common::{VEC_EXTEND_RANGE_ID, VEC_FILL_ID};
 
@@ -38,7 +38,7 @@ pub fn bulk_push(func: &mut MirFunc) -> usize {
     if func.debug_keep {
         return 0;
     }
-    let mut done: HashSet<BlockId> = HashSet::new();
+    let mut done: HashSet<BlockId> = HashSet::default();
     let mut runs: Vec<(BlockId, Vec<BlockId>)> = Vec::new();
     'outer: for _ in 0..16 {
         for lp in &natural_loops(func) {
@@ -243,7 +243,7 @@ fn apply(func: &mut MirFunc, lp: &LoopInfo, plan: &Plan) -> Vec<BlockId> {
         retarget(b.func, o, h, pre);
     }
     // The entry values (a φ when several edges enter).
-    let mut init = std::collections::HashMap::new();
+    let mut init = rustc_hash::FxHashMap::default();
     for (p, ty, args) in &phis {
         let ins: Vec<(BlockId, ValueId)> = args.iter().copied().filter(|(from, _)| outside.contains(from)).collect();
         let v = if let [(_, v)] = ins[..] {

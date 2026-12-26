@@ -25,7 +25,7 @@ bb0:
 
 #[test]
 fn an_object_a_callee_borrows_goes_in_the_frame() {
-    assert_eq!(frame(BORROWED), HashSet::from([ValueId(1)]));
+    assert_eq!(frame(BORROWED), HashSet::from_iter([ValueId(1)]));
 }
 
 #[test]
@@ -114,7 +114,7 @@ bb1:
 bb2:
     return v5
 }";
-    assert_eq!(frame(text), HashSet::from([ValueId(2)]));
+    assert_eq!(frame(text), HashSet::from_iter([ValueId(2)]));
 }
 
 #[test]
@@ -174,5 +174,5 @@ bb1:
 }";
     assert!(frame(text).is_empty());
     // A `float` word is a number whatever the field.
-    assert_eq!(frame(&text.replace("v0: i64", "v0: f64")), HashSet::from([ValueId(1)]));
+    assert_eq!(frame(&text.replace("v0: i64", "v0: f64")), HashSet::from_iter([ValueId(1)]));
 }

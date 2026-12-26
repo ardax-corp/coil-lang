@@ -10,7 +10,7 @@
 //! re-checked with that instance added as a top-level `fn` (see
 //! `crate::variadic`), until every call has its instance.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::ops::Range;
 
 use parser::ast::{Expression, Output};

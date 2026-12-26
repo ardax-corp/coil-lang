@@ -15,7 +15,7 @@
 //! ([`super::instcombine::const_of`] does not fold it), so it stays and
 //! traps at run time.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::func::MirFunc;
 use super::inst::{BlockId, MirConst, MirInst, Terminator, ValueId};
@@ -46,7 +46,7 @@ pub fn sccp(func: &mut MirFunc) -> usize {
         return 0;
     };
     let mut hits = 0;
-    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut subst: HashMap<ValueId, ValueId> = HashMap::default();
     for block in &mut func.blocks {
         if !reached.contains(&block.id) {
             continue;
@@ -129,7 +129,7 @@ pub fn sccp(func: &mut MirFunc) -> usize {
 fn foldable(inst: &MirInst) -> bool {
     matches!(
         inst,
-        MirInst::Bin { .. } | MirInst::Cmp { .. } | MirInst::Unary { .. } | MirInst::Cast { .. } | MirInst::Phi { .. }
+        MirInst::Bin { .. } | MirInst::Cmp { .. } | MirInst::Select { .. } | MirInst::Unary { .. } | MirInst::Cast { .. } | MirInst::Phi { .. }
     )
 }
 
@@ -150,8 +150,8 @@ fn solve(func: &MirFunc) -> Option<Solution> {
             }
         }
     }
-    let mut reached: HashSet<BlockId> = HashSet::from([func.entry]);
-    let mut edges: HashSet<(BlockId, BlockId)> = HashSet::new();
+    let mut reached: HashSet<BlockId> = HashSet::from_iter([func.entry]);
+    let mut edges: HashSet<(BlockId, BlockId)> = HashSet::default();
     for _ in 0..MAX_SWEEPS {
         let mut changed = false;
         for block in &func.blocks {
@@ -210,6 +210,13 @@ fn eval(inst: &MirInst, block: BlockId, vals: &[Lat], edges: &HashSet<(BlockId, 
             .iter()
             .filter(|(from, _)| edges.contains(&(*from, block)))
             .fold(Lat::Top, |acc, &(_, v)| meet(acc, get(v))),
+        // The word picked, or both words' meet while the test varies.
+        MirInst::Select { cond, then, els, .. } => match get(*cond) {
+            Lat::Top => Lat::Top,
+            Lat::Const(MirConst::Bool(true)) => get(*then),
+            Lat::Const(MirConst::Bool(false)) => get(*els),
+            _ => meet(get(*then), get(*els)),
+        },
         i if foldable(i) => {
             let ops = i.operands();
             if ops.iter().any(|&v| get(v) == Lat::Top) {

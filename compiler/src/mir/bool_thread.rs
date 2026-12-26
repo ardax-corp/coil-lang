@@ -20,7 +20,7 @@
 //! would give a predecessor two edges into one block, or when `J` heads a
 //! loop (threading into the body would give the loop a second entry).
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::func::MirFunc;
 use super::inst::{BlockId, MirConst, MirInst, Terminator, ValueId};
@@ -44,6 +44,7 @@ pub fn thread_bool_phis(func: &mut MirFunc) -> usize {
         })
         .collect();
     let mut moved = 0;
+    let mut splits: Vec<(BlockId, BlockId)> = Vec::new();
     for bi in 0..func.blocks.len() {
         let j = func.blocks[bi].id;
         if j == func.entry || headers.contains(&j) {
@@ -70,40 +71,55 @@ pub fn thread_bool_phis(func: &mut MirFunc) -> usize {
             let has_phis = |f: &MirFunc, t: BlockId| f.block(t).insts.iter().any(MirInst::is_phi);
             let known = consts.get(&v).copied();
             let term = func.block(p).term.clone();
-            let (new_term, targets) = match (known, term) {
+            // Each new edge: the block it leaves from (`p`, or the block
+            // that splits a branch's edge into a φ block) and its target.
+            let (new_term, edges) = match (known, term) {
                 (Some(k), Some(Terminator::Jump { dest })) if dest == j => {
                     let t = if k { taken } else { not_taken };
-                    (Terminator::Jump { dest: t }, vec![t])
+                    (Terminator::Jump { dest: t }, vec![(p, t)])
                 }
                 (Some(k), Some(Terminator::Br { cond: c, taken: t1, not_taken: t2 })) if (t1 == j) != (t2 == j) => {
                     let t = if k { taken } else { not_taken };
                     let other = if t1 == j { t2 } else { t1 };
-                    if other == t || has_phis(func, t) {
+                    if other == t {
                         continue;
                     }
-                    let (t1, t2) = if t1 == j { (t, t2) } else { (t1, t) };
-                    (Terminator::Br { cond: c, taken: t1, not_taken: t2 }, vec![t])
+                    // A branch straight into a φ block would put the φ
+                    // copies on a critical edge: a block of its own splits
+                    // it, as lowering's `tidy` keeps one.
+                    let via = if has_phis(func, t) {
+                        let s = BlockId(func.blocks.len() as u32);
+                        let mut block = super::func::MirBlock::new(s);
+                        block.term = Some(Terminator::Jump { dest: t });
+                        func.blocks.push(block);
+                        splits.push((p, s));
+                        s
+                    } else {
+                        t
+                    };
+                    let (t1, t2) = if t1 == j { (via, t2) } else { (t1, via) };
+                    (Terminator::Br { cond: c, taken: t1, not_taken: t2 }, vec![(if via == t { p } else { via }, t)])
                 }
                 (None, Some(Terminator::Jump { dest })) if dest == j => {
                     if has_phis(func, taken) || has_phis(func, not_taken) {
                         continue;
                     }
-                    (Terminator::Br { cond: v, taken, not_taken }, vec![taken, not_taken])
+                    (Terminator::Br { cond: v, taken, not_taken }, vec![(p, taken), (p, not_taken)])
                 }
                 _ => continue,
             };
             func.block_mut(p).term = Some(new_term);
-            if targets.len() == 2 {
+            if edges.len() == 2 {
                 func.term_locs.insert(p, loc);
             }
-            for t in targets {
-                // `t`'s φs get `p` as one more way in, with `j`'s value.
+            for (from, t) in edges {
+                // `t`'s φs get `from` as one more way in, with `j`'s value.
                 for inst in &mut func.block_mut(t).insts {
                     if let MirInst::Phi { args, .. } = inst
-                        && let Some(&(_, x)) = args.iter().find(|(from, _)| *from == j)
+                        && let Some(&(_, x)) = args.iter().find(|(f, _)| *f == j)
                     {
-                        args.push((p, x));
-                        args.sort_by_key(|(from, _)| *from);
+                        args.push((from, x));
+                        args.sort_by_key(|(f, _)| *f);
                     }
                 }
             }
@@ -128,7 +144,16 @@ pub fn thread_bool_phis(func: &mut MirFunc) -> usize {
     }
     if moved > 0 {
         let reached = reachable(func);
-        let order: Vec<BlockId> = func.blocks.iter().map(|b| b.id).filter(|b| reached.contains(b)).collect();
+        // A split block goes right after the branch it splits.
+        let split_ids: HashSet<BlockId> = splits.iter().map(|&(_, s)| s).collect();
+        let order: Vec<BlockId> = func
+            .blocks
+            .iter()
+            .map(|b| b.id)
+            .filter(|b| !split_ids.contains(b))
+            .flat_map(|b| std::iter::once(b).chain(splits.iter().filter(move |(p, _)| *p == b).map(|&(_, s)| s)))
+            .filter(|b| reached.contains(b))
+            .collect();
         super::from_hir::tidy(func, &order);
     }
     moved
@@ -152,7 +177,7 @@ fn uses(func: &MirFunc, v: ValueId) -> usize {
 }
 
 fn reachable(func: &MirFunc) -> HashSet<BlockId> {
-    let mut seen = HashSet::from([func.entry]);
+    let mut seen = HashSet::from_iter([func.entry]);
     let mut work = vec![func.entry];
     while let Some(b) = work.pop() {
         for s in func.block(b).term.as_ref().map(Terminator::succs).unwrap_or_default() {

@@ -8,7 +8,7 @@
 //! inside any operand.
 
 use super::{BinOp, BodyKind, Builtin, Callee, HirArm, HirBody, HirFlags, HirId, HirKind, HirPat, IndexKind, Lit, LocalId, LocalKind, MakeKind, UnOp};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use crate::codegen::is_primitive_cast;
 use crate::typechecking::infer::{Checker, ForInCounted, ForInKind};
 use crate::typechecking::subst::apply_ty_prune;
@@ -271,9 +271,9 @@ pub fn refusal_at(body: &HirBody, checker: &Checker) -> Option<(&'static str, Op
         body,
         checker,
         loops: 0,
-        stack: HashMap::new(),
-        box_at: HashMap::new(),
-        class_boxed: std::collections::HashSet::new(),
+        stack: HashMap::default(),
+        box_at: HashMap::default(),
+        class_boxed: rustc_hash::FxHashSet::default(),
         stage_at: None,
     };
     walk.class_boxed = class_boxes(body, checker).into_values().flatten().collect();
@@ -298,7 +298,7 @@ struct Walk<'b> {
     /// Block statements an escaping stack array is boxed before.
     box_at: HashMap<u32, Vec<u32>>,
     /// Frame-slot class locals boxed at their escape ([`class_boxes`]).
-    class_boxed: std::collections::HashSet<u32>,
+    class_boxed: rustc_hash::FxHashSet<u32>,
 }
 
 impl Walk<'_> {

@@ -3,7 +3,7 @@
 //! Type variables are minted by [`Checker`](super::infer::Checker) and valid
 //! only for that checker's lifetime.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 /// Identifier for a type variable.
 ///
@@ -1030,7 +1030,7 @@ pub fn record(fields: Vec<(String, Ty)>) -> Ty {
 ///
 /// Used by polymorphic enum construct/match to freshen schema payloads
 /// stored with `Con(param)` markers into site-local type variables.
-pub fn subst_ty_params(ty: &Ty, params: &std::collections::HashMap<String, Ty>) -> Ty {
+pub fn subst_ty_params(ty: &Ty, params: &rustc_hash::FxHashMap<String, Ty>) -> Ty {
     match ty {
         Ty::Con(name) => params.get(name).cloned().unwrap_or_else(|| ty.clone()),
         _ => ty.map_children(|t| subst_ty_params(t, params)),
@@ -1039,13 +1039,13 @@ pub fn subst_ty_params(ty: &Ty, params: &std::collections::HashMap<String, Ty>) 
 
 /// Rewrite in-scope type-parameter variables to `Ty::Con(name)` schema
 /// markers for storage in the enum payload registry.
-pub fn schemaize_ty(ty: &Ty, var_to_name: &std::collections::HashMap<TyVarId, String>) -> Ty {
+pub fn schemaize_ty(ty: &Ty, var_to_name: &rustc_hash::FxHashMap<TyVarId, String>) -> Ty {
     ty.subst_vars(&|v| var_to_name.get(&v).map(|n| Ty::Con(n.clone())))
 }
 
 /// Free type variables of a `Ty`: a `forall`'s own variables are bound.
 pub fn ftv_ty(ty: &Ty) -> HashSet<TyVarId> {
-    let mut acc = HashSet::new();
+    let mut acc = HashSet::default();
     collect_free_vars(ty, &mut acc);
     acc
 }
@@ -1056,7 +1056,7 @@ fn collect_free_vars(ty: &Ty, acc: &mut HashSet<TyVarId>) {
             acc.insert(*v);
         }
         Ty::Forall { bounds, .. } => {
-            let mut inner = HashSet::new();
+            let mut inner = HashSet::default();
             ty.for_each_child(|child| collect_free_vars(child, &mut inner));
             acc.extend(inner.into_iter().filter(|v| !bounds.contains(v)));
         }
@@ -1131,11 +1131,11 @@ mod tests {
         let ty = forall(1, Ty::Fun(Box::new(v(1)), Box::new(v(0))));
         assert!(ty.has_var());
         assert!(ty.has_free_var());
-        assert_eq!(ftv_ty(&ty), HashSet::from([TyVarId(0)]));
+        assert_eq!(ftv_ty(&ty), HashSet::from_iter([TyVarId(0)]));
         assert!(!forall(1, v(1)).has_free_var());
         // A variable free outside the `forall` stays free.
         let outer = Ty::Tuple(vec![v(1), forall(1, v(1))]);
-        assert_eq!(ftv_ty(&outer), HashSet::from([TyVarId(1)]));
+        assert_eq!(ftv_ty(&outer), HashSet::from_iter([TyVarId(1)]));
     }
 
     #[test]
@@ -1147,7 +1147,7 @@ mod tests {
 
     #[test]
     fn ftv_of_var_is_just_that_var() {
-        assert_eq!(ftv_ty(&v(0)), HashSet::from([TyVarId(0)]));
+        assert_eq!(ftv_ty(&v(0)), HashSet::from_iter([TyVarId(0)]));
     }
 
     #[test]
@@ -1159,19 +1159,19 @@ mod tests {
     #[test]
     fn ftv_of_fun_is_union_of_args() {
         let ty = Ty::Fun(Box::new(v(0)), Box::new(v(1)));
-        assert_eq!(ftv_ty(&ty), HashSet::from([TyVarId(0), TyVarId(1)]));
+        assert_eq!(ftv_ty(&ty), HashSet::from_iter([TyVarId(0), TyVarId(1)]));
     }
 
     #[test]
     fn ftv_of_app_walks_args() {
         let ty = Ty::App(Box::new(Ty::Con("Foo".into())), vec![v(0), v(2)]);
-        assert_eq!(ftv_ty(&ty), HashSet::from([TyVarId(0), TyVarId(2)]));
+        assert_eq!(ftv_ty(&ty), HashSet::from_iter([TyVarId(0), TyVarId(2)]));
     }
 
     #[test]
     fn ftv_of_array_walks_inner() {
         let ty = array(v(3));
-        assert_eq!(ftv_ty(&ty), HashSet::from([TyVarId(3)]));
+        assert_eq!(ftv_ty(&ty), HashSet::from_iter([TyVarId(3)]));
     }
 
     #[test]
@@ -1180,7 +1180,7 @@ mod tests {
             Box::new(v(0)),
             Box::new(Ty::Fun(Box::new(v(0)), Box::new(v(1)))),
         );
-        assert_eq!(ftv_ty(&ty), HashSet::from([TyVarId(0), TyVarId(1)]));
+        assert_eq!(ftv_ty(&ty), HashSet::from_iter([TyVarId(0), TyVarId(1)]));
     }
 
     #[test]
@@ -1204,7 +1204,7 @@ mod tests {
             assoc_projections: vec![],
             ty: Ty::Fun(Box::new(v(0)), Box::new(v(1))),
         };
-        assert_eq!(ftv_scheme(&scheme), HashSet::from([TyVarId(1)]));
+        assert_eq!(ftv_scheme(&scheme), HashSet::from_iter([TyVarId(1)]));
     }
 
     #[test]
@@ -1226,7 +1226,7 @@ mod tests {
                 ("B".into(), EnumVariantPayloadTy::Tuple(vec![string()])),
             ],
         };
-        assert_eq!(ftv_ty(&sum), HashSet::from([TyVarId(0)]));
+        assert_eq!(ftv_ty(&sum), HashSet::from_iter([TyVarId(0)]));
     }
 
     #[test]
@@ -1242,7 +1242,7 @@ mod tests {
             tag: 0,
             arity: 2,
         };
-        assert_eq!(ftv_ty(&ctor), HashSet::from([TyVarId(1), TyVarId(2)]));
+        assert_eq!(ftv_ty(&ctor), HashSet::from_iter([TyVarId(1), TyVarId(2)]));
     }
 
     #[test]

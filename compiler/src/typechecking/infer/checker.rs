@@ -1,5 +1,6 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::ops::Range;
 
 use parser::ast::{
@@ -136,89 +137,89 @@ impl Checker {
             current_return_ty: None,
             current_module: String::new(),
             virtual_modules: VirtualModules::new(),
-            scope_bindings: HashMap::new(),
-            used_bindings: HashSet::new(),
-            disk_imports: HashSet::new(),
-            unresolved_imports: HashMap::new(),
-            module_item_names: HashMap::new(),
-            module_private_imports: HashMap::new(),
-            import_locals: HashMap::new(),
-            imported_enum_keys: HashMap::new(),
-            imported_class_keys: HashMap::new(),
-            module_class_names: HashMap::new(),
+            scope_bindings: HashMap::default(),
+            used_bindings: HashSet::default(),
+            disk_imports: HashSet::default(),
+            unresolved_imports: HashMap::default(),
+            module_item_names: HashMap::default(),
+            module_private_imports: HashMap::default(),
+            import_locals: HashMap::default(),
+            imported_enum_keys: HashMap::default(),
+            imported_class_keys: HashMap::default(),
+            module_class_names: HashMap::default(),
             module_trait_names: Default::default(),
             def_interner,
-            schemes_by_def: HashMap::new(),
-            local_defs: HashMap::new(),
-            module_locals: HashMap::new(),
-            def_ids_by_node: HashMap::new(),
-            fn_value_escaped: HashSet::new(),
-            in_bounds_index: HashSet::new(),
-            nonneg_expr: HashSet::new(),
-            nonneg_result_fns: HashSet::new(),
-            pin_params: HashSet::new(),
-            for_in_pin: HashSet::new(),
-            for_in_pin_spans: HashSet::new(),
-            program_fn_effects: HashMap::new(),
-            program_fn_params: HashMap::new(),
-            program_typed_rest: HashMap::new(),
-            program_method_effects: HashMap::new(),
+            schemes_by_def: HashMap::default(),
+            local_defs: HashMap::default(),
+            module_locals: HashMap::default(),
+            def_ids_by_node: HashMap::default(),
+            fn_value_escaped: HashSet::default(),
+            in_bounds_index: HashSet::default(),
+            nonneg_expr: HashSet::default(),
+            nonneg_result_fns: HashSet::default(),
+            pin_params: HashSet::default(),
+            for_in_pin: HashSet::default(),
+            for_in_pin_spans: HashSet::default(),
+            program_fn_effects: HashMap::default(),
+            program_fn_params: HashMap::default(),
+            program_typed_rest: HashMap::default(),
+            program_method_effects: HashMap::default(),
             length_stability: Default::default(),
             program_finalizers_resize: None,
             program_signal_handlers: false,
-            result_bounds: HashMap::new(),
+            result_bounds: HashMap::default(),
             current_module_id,
             host_grants: crate::HostGrants::deny_all(),
-            arena_regions: HashSet::new(),
+            arena_regions: HashSet::default(),
             dload_host_stems: Vec::new(),
-            ffi_exec_names: HashSet::new(),
+            ffi_exec_names: HashSet::default(),
             current_match_lhs: None,
-            classes: std::collections::HashMap::new(),
-            class_type_ids: std::collections::HashMap::new(),
+            classes: HashMap::default(),
+            class_type_ids: HashMap::default(),
             next_class_type_id: 1,
-            record_type_ids: std::collections::HashMap::new(),
-            classes_with_drop: std::collections::HashSet::new(),
-            enums_with_drop: std::collections::HashSet::new(),
-            methods: std::collections::HashMap::new(),
-            static_methods: std::collections::HashMap::new(),
+            record_type_ids: HashMap::default(),
+            classes_with_drop: HashSet::default(),
+            enums_with_drop: HashSet::default(),
+            methods: HashMap::default(),
+            static_methods: HashMap::default(),
             ids: IdTable::new(),
             next_id_idx: 0,
             in_ensures: false,
             infer_depth: 0,
             too_deep: None,
-            cache: std::collections::HashMap::new(),
-            codegen_types_by_span: HashMap::new(),
-            ident_binding_frames: HashMap::new(),
-            static_decl_frames: HashMap::new(),
-            node_ids_by_span: HashMap::new(),
-            rank_n_args: HashMap::new(),
+            cache: HashMap::default(),
+            codegen_types_by_span: HashMap::default(),
+            ident_binding_frames: HashMap::default(),
+            static_decl_frames: HashMap::default(),
+            node_ids_by_span: HashMap::default(),
+            rank_n_args: HashMap::default(),
             rank_n_deferred: Vec::new(),
-            codegen_var_types: std::collections::HashMap::new(),
-            polyfn_binding_spans: std::collections::HashSet::new(),
+            codegen_var_types: HashMap::default(),
+            polyfn_binding_spans: HashSet::default(),
             codegen_var_types_scopes: Vec::new(),
             fn_codegen_baselines: Vec::new(),
-            fn_param_names: std::collections::HashMap::new(),
-            forward_free_fn_schemes: HashMap::new(),
-            forward_generators: HashMap::new(),
+            fn_param_names: HashMap::default(),
+            forward_free_fn_schemes: HashMap::default(),
+            forward_generators: HashMap::default(),
             forward_over_applications: Vec::new(),
-            forward_call_sites: HashMap::new(),
-            adopted_fn_schemes: HashMap::new(),
+            forward_call_sites: HashMap::default(),
+            adopted_fn_schemes: HashMap::default(),
             module_frame: 0,
-            fn_has_rest: std::collections::HashMap::new(),
-            fn_tuple_rest: std::collections::HashMap::new(),
+            fn_has_rest: HashMap::default(),
+            fn_tuple_rest: HashMap::default(),
             variadic: Default::default(),
             variadic_exports: Default::default(),
             current_tuple_pack: None,
-            spread_expanded_bases: std::collections::HashSet::new(),
+            spread_expanded_bases: HashSet::default(),
             vec_rest_spread: false,
-            vec_rest_spreads: std::collections::HashSet::new(),
-            overload_sets: std::collections::HashMap::new(),
+            vec_rest_spreads: HashSet::default(),
+            overload_sets: HashMap::default(),
             selected_overloads: SideTable::default(),
-            overload_decl_by_span: std::collections::HashMap::new(),
+            overload_decl_by_span: HashMap::default(),
             call_site_dicts: SideTable::default(),
             call_site_forward_dicts: SideTable::default(),
             call_site_forward_classes: SideTable::default(),
-            trait_body_dicts: std::collections::HashMap::new(),
+            trait_body_dicts: HashMap::default(),
             last_body_dicts: Vec::new(),
             bound_method_calls: SideTable::default(),
             bound_operator_calls: SideTable::default(),
@@ -228,48 +229,48 @@ impl Checker {
             existential_packs: SideTable::default(),
             existential_method_calls: SideTable::default(),
             for_in_infos: SideTable::default(),
-            typeclass_method_schemes: HashMap::new(),
-            trait_readonly_params: HashMap::new(),
+            typeclass_method_schemes: HashMap::default(),
+            trait_readonly_params: HashMap::default(),
             current_expected: None,
             expected_here: None,
-            type_aliases: vec![HashMap::new()],
-            generic_aliases: HashMap::new(),
-            qualified_type_aliases: HashMap::new(),
-            qualified_generic_aliases: HashMap::new(),
-            const_fold_env: HashMap::new(),
-            static_slots: HashMap::new(),
-            static_slot_types: HashMap::new(),
-            synthetic_statics: std::collections::HashSet::new(),
+            type_aliases: vec![HashMap::default()],
+            generic_aliases: HashMap::default(),
+            qualified_type_aliases: HashMap::default(),
+            qualified_generic_aliases: HashMap::default(),
+            const_fold_env: HashMap::default(),
+            static_slots: HashMap::default(),
+            static_slot_types: HashMap::default(),
+            synthetic_statics: HashSet::default(),
             next_static_slot: 0,
-            static_tails: HashMap::new(),
-            const_class_fields: HashMap::new(),
-            readonly_classes: HashSet::new(),
-            class_facts: HashMap::new(),
-            shared_classes: HashSet::new(),
-            view_classes: HashSet::new(),
-            borrow_fields: HashMap::new(),
+            static_tails: HashMap::default(),
+            const_class_fields: HashMap::default(),
+            readonly_classes: HashSet::default(),
+            class_facts: HashMap::default(),
+            shared_classes: HashSet::default(),
+            view_classes: HashSet::default(),
+            borrow_fields: HashMap::default(),
             impl_owner: None,
             enums: BTreeMap::new(),
             enum_tags: BTreeMap::new(),
-            enum_tag_leaves: HashMap::new(),
+            enum_tag_leaves: HashMap::default(),
             enum_payloads: BTreeMap::new(),
             enum_arities: BTreeMap::new(),
             enum_scalar: BTreeMap::new(),
-            bare_constructs_by_span: HashMap::new(),
-            qualified_trait_calls_by_span: HashMap::new(),
-            qualified_value_calls_by_span: HashMap::new(),
-            field_value_calls_by_span: HashMap::new(),
-            static_method_values_by_span: HashMap::new(),
-            bare_patterns_by_span: HashMap::new(),
-            const_patterns_by_span: HashMap::new(),
-            impl_stubs: HashMap::new(),
-            bare_cases_by_module: HashMap::new(),
+            bare_constructs_by_span: HashMap::default(),
+            qualified_trait_calls_by_span: HashMap::default(),
+            qualified_value_calls_by_span: HashMap::default(),
+            field_value_calls_by_span: HashMap::default(),
+            static_method_values_by_span: HashMap::default(),
+            bare_patterns_by_span: HashMap::default(),
+            const_patterns_by_span: HashMap::default(),
+            impl_stubs: HashMap::default(),
+            bare_cases_by_module: HashMap::default(),
             pending_exhaustive: Vec::new(),
             open_operands: Vec::new(),
             open_empty_arrays: Vec::new(),
             open_shown: Vec::new(),
-            class_param_bounds: HashMap::new(),
-            class_marker_bounds: HashMap::new(),
+            class_param_bounds: HashMap::default(),
+            class_marker_bounds: HashMap::default(),
             deferred_goals: Vec::new(),
             retrying_deferred_goals: false,
             defer_empty_array: false,
@@ -285,50 +286,50 @@ impl Checker {
             yield_receives_used: false,
             c_structs: Vec::new(),
             pre_registered_c_structs: Vec::new(),
-            c_structs_this_module: HashSet::new(),
-            imported_c_structs: HashMap::new(),
-            extern_fns: HashSet::new(),
-            extern_variadic: HashSet::new(),
-            extern_variadic_nfixed: HashMap::new(),
-            extern_const_bytes: HashMap::new(),
-            extern_mut_params: HashMap::new(),
-            extern_mut_params_by_key: HashMap::new(),
-            imported_extern_mut_params: HashMap::new(),
-            extern_fn_types: HashMap::new(),
-            extern_callbacks: HashMap::new(),
-            module_extern_callbacks: HashMap::new(),
-            variadic_call_arg_tags: HashMap::new(),
+            c_structs_this_module: HashSet::default(),
+            imported_c_structs: HashMap::default(),
+            extern_fns: HashSet::default(),
+            extern_variadic: HashSet::default(),
+            extern_variadic_nfixed: HashMap::default(),
+            extern_const_bytes: HashMap::default(),
+            extern_mut_params: HashMap::default(),
+            extern_mut_params_by_key: HashMap::default(),
+            imported_extern_mut_params: HashMap::default(),
+            extern_fn_types: HashMap::default(),
+            extern_callbacks: HashMap::default(),
+            module_extern_callbacks: HashMap::default(),
+            variadic_call_arg_tags: HashMap::default(),
             fn_result_mode: None,
             in_test_case: false,
             open_unused_results: Vec::new(),
-            module_consts: HashMap::new(),
-            macro_imports: HashSet::new(),
-            test_try_sites: HashMap::new(),
-            try_into_sites: HashMap::new(),
+            module_consts: HashMap::default(),
+            macro_imports: HashSet::default(),
+            test_try_sites: HashMap::default(),
+            try_into_sites: HashMap::default(),
             fn_option_mode: None,
-            result_mode_fns: HashSet::new(),
-            result_mode_ok_is_result: HashSet::new(),
-            whole_result_returns: HashSet::new(),
+            result_mode_fns: HashSet::default(),
+            result_mode_ok_is_result: HashSet::default(),
+            whole_result_returns: HashSet::default(),
             test_case_names: Vec::new(),
             main_decl_span: None,
             type_params_in_scope: Vec::new(),
             active_constraints: Vec::new(),
             abstract_constraint_bindings: Vec::new(),
-            var_kinds: HashMap::new(),
+            var_kinds: HashMap::default(),
             generics: crate::typechecking::generics::Generics::new(),
-            generic_fns: HashSet::new(),
-            fn_dict_arity: HashMap::new(),
+            generic_fns: HashSet::default(),
+            fn_dict_arity: HashMap::default(),
             current_typeclass: None,
             current_instance_method: None,
             registering_overloadable_fn: false,
             lambda_uncaptured_outer: None,
-            lambda_rebound_statics: HashSet::new(),
-            partial_fills_by_span: std::collections::HashMap::new(),
-            named_arg_slots_by_span: std::collections::HashMap::new(),
-            partial_filled_tys_by_span: std::collections::HashMap::new(),
-            rest_pack_tys_by_span: std::collections::HashMap::new(),
+            lambda_rebound_statics: HashSet::default(),
+            partial_fills_by_span: HashMap::default(),
+            named_arg_slots_by_span: HashMap::default(),
+            partial_filled_tys_by_span: HashMap::default(),
+            rest_pack_tys_by_span: HashMap::default(),
             current_assoc_projections: None,
-            open_assoc_projections: HashMap::new(),
+            open_assoc_projections: HashMap::default(),
         };
         checker.register_builtin_enums();
         checker.register_builtin_vec();
@@ -1893,7 +1894,7 @@ impl Checker {
         self.current_expected = None;
         self.expected_here = None;
         self.type_aliases.clear();
-        self.type_aliases.push(HashMap::new());
+        self.type_aliases.push(HashMap::default());
         self.generic_aliases.clear();
         self.abstract_constraint_bindings.clear();
         self.enums.retain(|k, _| k.contains("::"));
@@ -2187,7 +2188,7 @@ impl Checker {
 
     fn push_scope(&mut self) {
         self.env.push();
-        self.type_aliases.push(HashMap::new());
+        self.type_aliases.push(HashMap::default());
     }
 
     fn pop_scope(&mut self) {
@@ -2197,7 +2198,7 @@ impl Checker {
         } else if let Some(frame) = self.type_aliases.last_mut() {
             frame.clear();
         } else {
-            self.type_aliases.push(HashMap::new());
+            self.type_aliases.push(HashMap::default());
         }
     }
 
@@ -2206,7 +2207,7 @@ impl Checker {
     /// would revive an earlier function's parameter type over a later
     /// `let` of the same name (breaks escaped PolyFn typing).
     fn push_block_codegen_scope(&mut self) {
-        self.codegen_var_types_scopes.push(HashMap::new());
+        self.codegen_var_types_scopes.push(HashMap::default());
     }
 
     fn pop_block_codegen_scope(&mut self) {
@@ -2294,7 +2295,7 @@ impl Checker {
 
     fn register_type_alias(&mut self, name: &str, alias_ty: Ty, range: Range<usize>) {
         if self.type_aliases.is_empty() {
-            self.type_aliases.push(HashMap::new());
+            self.type_aliases.push(HashMap::default());
         }
 
         let duplicate = self
@@ -2564,7 +2565,7 @@ impl Checker {
         if type_params.is_empty() {
             return false;
         }
-        let mut frame = HashMap::new();
+        let mut frame = HashMap::default();
         for tp in type_params {
             frame.insert(tp.name.to_string(), self.counter.fresh());
         }
@@ -3727,7 +3728,7 @@ impl Checker {
                 // Check for duplicate field names, diagnostic
                 // is raised BEFORE we proceed (recovery: keep
                 // all fields, but emit once).
-                let mut seen: HashMap<String, ()> = HashMap::new();
+                let mut seen: HashMap<String, ()> = HashMap::default();
                 for f in fields {
                     if seen.insert(f.name.to_string(), ()).is_some() {
                         let _ = self.error_with_help(
@@ -5004,7 +5005,7 @@ impl Checker {
                     Ty::Con(class_name.clone()),
                 )
             } else {
-                let mut map = HashMap::new();
+                let mut map = HashMap::default();
                 let mut app_args = Vec::with_capacity(param_names.len());
                 for p in &param_names {
                     let v = Ty::Var(self.counter.fresh());
@@ -11449,7 +11450,7 @@ impl Checker {
     where
         F: FnOnce(&mut Self) -> Ty,
     {
-        let mut frame = HashMap::new();
+        let mut frame = HashMap::default();
         let mut bounds = Vec::new();
         let mut kinds = Vec::new();
         for tp in params {
@@ -12801,7 +12802,7 @@ impl Checker {
         }
         // A rigid parameter may only meet itself or a flexible variable,
         // and two of them must stay apart.
-        let mut images = HashSet::new();
+        let mut images = HashSet::default();
         rigid.iter().all(|v| match apply_ty_prune(&trial, &Ty::Var(*v)) {
             Ty::Var(u) => (u == *v || !rigid.contains(&u)) && images.insert(u),
             _ => false,
@@ -14201,7 +14202,7 @@ impl Checker {
         scheme: &Scheme,
     ) -> (Ty, Vec<Constraint>, HashMap<TyVarId, TyVarId>) {
         use crate::typechecking::env::substitute_vars;
-        let mut fresh_kinds = HashMap::new();
+        let mut fresh_kinds = HashMap::default();
         let mapping: HashMap<TyVarId, TyVarId> = scheme
             .bounds
             .iter()
@@ -15115,7 +15116,7 @@ impl Checker {
         if params.is_empty() {
             return fty;
         }
-        let mut map = HashMap::new();
+        let mut map = HashMap::default();
         if args.is_empty() {
             for p in &params {
                 map.insert(p.clone(), Ty::Var(self.counter.fresh()));
@@ -15313,7 +15314,7 @@ impl Checker {
         let sig = crate::typechecking::pretty::format_tys_for_diag_named(
             &Subst::empty(),
             &params.iter().collect::<Vec<_>>(),
-            &HashMap::new(),
+            &HashMap::default(),
         )
         .join(", ");
         if c.is_rest {
@@ -16489,12 +16490,12 @@ impl Checker {
         };
         let saved_idx = self.next_id_idx;
         let msg_len = self.messages.len();
-        let mut local_types = HashSet::new();
+        let mut local_types = HashSet::default();
         for child in children {
             Self::collect_local_type_names(child, &mut local_types);
         }
         // How many impls of each trait and span this run has seen.
-        let mut seen: HashMap<(String, String, usize, usize), usize> = HashMap::new();
+        let mut seen: HashMap<(String, String, usize, usize), usize> = HashMap::default();
         for child in children {
             let stmt = Self::pre_pass_unwrap_stmt(child);
             let Expression::TypeClassImpl {
@@ -16553,9 +16554,9 @@ impl Checker {
             {
                 continue;
             }
-            let mut method_fqns = HashMap::new();
+            let mut method_fqns = HashMap::default();
             let args_pretty = Self::instance_head_fqn_part(&arg_tys, &head_params);
-            let mut assoc_tys: HashMap<String, AssocTypeValue> = HashMap::new();
+            let mut assoc_tys: HashMap<String, AssocTypeValue> = HashMap::default();
             for m in methods {
                 match m.1.as_ref() {
                     Expression::Function { name, .. } => {
@@ -16616,7 +16617,7 @@ impl Checker {
     /// Shape-only instance head for the trait-impl pre-pass (no ID consumption).
     /// Built-in spellings follow [`Self::canonical_ctor_name`].
     fn ast_instance_head_ty(&self, arg: &Output, local_types: &HashSet<&str>) -> Ty {
-        self.ast_instance_head_ty_with(arg, &HashMap::new(), local_types)
+        self.ast_instance_head_ty_with(arg, &HashMap::default(), local_types)
     }
 
     /// A second top-level `class` of a name already declared in this module
@@ -16637,7 +16638,7 @@ impl Checker {
                 _ => {}
             }
         }
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut dups = Vec::new();
         walk(ast, &mut seen, &mut dups);
         for (name, range) in dups {
@@ -16671,7 +16672,7 @@ impl Checker {
             }
         }
         let mut uses = Vec::new();
-        let mut items = HashSet::new();
+        let mut items = HashSet::default();
         walk(ast, &mut uses, &mut items);
         for (local, fqn, range) in uses {
             if !items.contains(&local) {
@@ -16721,7 +16722,7 @@ impl Checker {
                 }
             }
         }
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut dups = Vec::new();
         walk(ast, &mut seen, &mut dups);
         for (name, range) in dups {
@@ -16832,7 +16833,7 @@ impl Checker {
     /// (`A(E, E)`, `Cons(T, L<T>)`) is parsed before that enum is registered
     /// (#2039).
     fn collect_module_class_names(&mut self, ast: &Output) {
-        fn walk(node: &Output, out: &mut HashMap<String, usize>, traits: &mut std::collections::HashSet<String>) {
+        fn walk(node: &Output, out: &mut HashMap<String, usize>, traits: &mut rustc_hash::FxHashSet<String>) {
             match Checker::pre_pass_unwrap_stmt(node).1.as_ref() {
                 Expression::Class { name, type_params, .. }
                 | Expression::EnumDecl { name, type_params, .. } => {
@@ -16851,8 +16852,8 @@ impl Checker {
                 _ => {}
             }
         }
-        let mut names = HashMap::new();
-        let mut traits = std::collections::HashSet::new();
+        let mut names = HashMap::default();
+        let mut traits = HashSet::default();
         walk(ast, &mut names, &mut traits);
         self.module_class_names = names;
         self.module_trait_names = traits;
@@ -17370,7 +17371,7 @@ impl Checker {
                 let local = alias.clone().unwrap_or_else(|| name.clone());
                 if let Some(ty) = self.qualified_type_aliases.get(&fqn).cloned() {
                     if self.type_aliases.is_empty() {
-                        self.type_aliases.push(HashMap::new());
+                        self.type_aliases.push(HashMap::default());
                     }
                     self.type_aliases[0].insert(local, ty);
                 } else if let Some(def) = self.qualified_generic_aliases.get(&fqn).cloned() {
@@ -17560,7 +17561,7 @@ impl Checker {
         let is_generic = !type_params.is_empty();
         let mut param_vars: Vec<TyVarId> = Vec::new();
         let mut param_kinds: Vec<Kind> = Vec::new();
-        let mut param_frame: HashMap<String, TyVarId> = HashMap::new();
+        let mut param_frame: HashMap<String, TyVarId> = HashMap::default();
         for tp in type_params {
             let var = self.counter.fresh();
             let kind = self.resolve_type_param_kind(tp);
@@ -17830,7 +17831,7 @@ impl Checker {
     /// candidate's scheme with the inferred one. A family with an untyped or
     /// rest parameter is left to the main walk.
     fn pre_register_overloads(&mut self, children: &[Output]) {
-        let mut decls: HashMap<&str, Vec<&Output>> = HashMap::new();
+        let mut decls: HashMap<&str, Vec<&Output>> = HashMap::default();
         let mut order: Vec<&str> = Vec::new();
         for child in children {
             if let Expression::Function { name, .. } = child.1.as_ref() {
@@ -18251,7 +18252,7 @@ impl Checker {
                 // The same case name on another enum is allowed (`Status::Ok`
                 // next to prelude `Result::Ok`); bare use is then ambiguous.
                 {
-                    let mut seen = HashSet::new();
+                    let mut seen = HashSet::default();
                     for vn in &variant_names {
                         if !seen.insert(vn) {
                             let mut msg = Message::error(
@@ -19152,8 +19153,8 @@ impl Checker {
                 }
             }
             EnumConstructPayload::Record(parts) => {
-                let mut call_site: std::collections::HashMap<&str, &Output> =
-                    std::collections::HashMap::with_capacity(parts.len());
+                let mut call_site: rustc_hash::FxHashMap<&str, &Output> =
+                    HashMap::with_capacity_and_hasher(parts.len(), Default::default());
                 for p in parts {
                     if call_site.insert(p.name, &p.value).is_some() {
                         return self.error_with_help(
@@ -19295,7 +19296,7 @@ impl Checker {
             .get(enum_name)
             .cloned()
             .unwrap_or_default();
-        let mut map = HashMap::new();
+        let mut map = HashMap::default();
         let mut args = Vec::with_capacity(params.len());
         for p in &params {
             let v = Ty::Var(self.counter.fresh());
@@ -19424,7 +19425,7 @@ impl Checker {
                 if param_names.len() != args.len() {
                     return None;
                 }
-                let mut map = HashMap::new();
+                let mut map = HashMap::default();
                 for (p, a) in param_names.iter().zip(args.iter()) {
                     map.insert(p.clone(), a.clone());
                 }
@@ -19446,7 +19447,7 @@ impl Checker {
     ) -> Ty {
         // Reject `let (x, x) = …` / nested duplicate binders up front.
         {
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = HashSet::default();
             if let Some(dup) = Self::first_duplicate_let_binder(pattern, &mut seen) {
                 return self.error_with_help(
                     ErrorCode::VariableRedeclaration,
@@ -19461,7 +19462,7 @@ impl Checker {
 
     fn first_duplicate_let_binder<'a>(
         pattern: &'a parser::ast::LetPattern<'a>,
-        seen: &mut std::collections::HashSet<&'a str>,
+        seen: &mut rustc_hash::FxHashSet<&'a str>,
     ) -> Option<&'a str> {
         use parser::ast::LetPattern;
         match pattern {
@@ -19554,7 +19555,7 @@ impl Checker {
                     Ty::Var(_) => {
                         // Synthesize a record type from the pattern field names.
                         let mut synth = Vec::with_capacity(fields.len());
-                        let mut seen = std::collections::HashSet::new();
+                        let mut seen = HashSet::default();
                         for pf in fields {
                             if !seen.insert(pf.name) {
                                 return self.error_with_help(
@@ -19582,8 +19583,8 @@ impl Checker {
                         );
                     }
                 };
-                let mut pattern_site: std::collections::HashMap<&str, &LetPattern> =
-                    std::collections::HashMap::with_capacity(fields.len());
+                let mut pattern_site: rustc_hash::FxHashMap<&str, &LetPattern> =
+                    HashMap::with_capacity_and_hasher(fields.len(), Default::default());
                 for pf in fields {
                     if pattern_site.insert(pf.name, &pf.pattern).is_some() {
                         return self.error_with_help(
@@ -19853,7 +19854,7 @@ impl Checker {
                 if param_names.len() != args.len() {
                     return None;
                 }
-                let mut map = HashMap::new();
+                let mut map = HashMap::default();
                 for (p, a) in param_names.iter().zip(args.iter()) {
                     map.insert(p.clone(), a.clone());
                 }
@@ -21528,7 +21529,7 @@ impl Checker {
     /// knows, rather than calling its shared body (#3207). Only names this
     /// checker lacks are added, so its own types keep their meaning.
     pub fn adopt_later_types(&mut self, other: &Checker) {
-        let mut names: HashSet<String> = HashSet::new();
+        let mut names: HashSet<String> = HashSet::default();
         for name in other.classes.keys() {
             if !self.classes.contains_key(name) {
                 names.insert(name.clone());
@@ -22476,7 +22477,7 @@ impl Checker {
     }
 
     /// Enum name → variant names in tag order (debug type tables).
-    pub fn enum_variant_names(&self) -> std::collections::HashMap<String, Vec<String>> {
+    pub fn enum_variant_names(&self) -> rustc_hash::FxHashMap<String, Vec<String>> {
         self.enums.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 

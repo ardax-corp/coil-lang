@@ -12,7 +12,7 @@ use super::native_capture::NativeBody;
 use super::ty::MirTy;
 use crate::bodies::Label;
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 struct Site {
     caller: usize,
@@ -42,9 +42,9 @@ pub(super) fn specialize(bodies: &mut [NativeBody]) {
         return;
     }
     let entries: HashMap<_, _> = bodies.iter().enumerate().filter_map(|(i, b)| Some((b.entry?, i))).collect();
-    let mut refs = HashMap::new();
-    let mut calls: HashMap<Label, Vec<(usize, ValueId, bool)>> = HashMap::new();
-    let mut allocs: HashMap<Label, Vec<(usize, ValueId)>> = HashMap::new();
+    let mut refs = HashMap::default();
+    let mut calls: HashMap<Label, Vec<(usize, ValueId, bool)>> = HashMap::default();
+    let mut allocs: HashMap<Label, Vec<(usize, ValueId)>> = HashMap::default();
     for (i, body) in bodies.iter().enumerate() {
         let f = &body.mir;
         for target in f.code_targets() {
@@ -64,9 +64,9 @@ pub(super) fn specialize(bodies: &mut [NativeBody]) {
             }
         }
     }
-    let mut sites: HashMap<Label, Vec<Site>> = HashMap::new();
-    let mut edges: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut delegates: HashMap<usize, HashSet<ValueId>> = HashMap::new();
+    let mut sites: HashMap<Label, Vec<Site>> = HashMap::default();
+    let mut edges: HashMap<usize, Vec<usize>> = HashMap::default();
+    let mut delegates: HashMap<usize, HashSet<ValueId>> = HashMap::default();
     for (target, made) in &allocs {
         let Some(&child) = entries.get(target) else { continue };
         if made.len() != refs[target] {
@@ -76,11 +76,11 @@ pub(super) fn specialize(bodies: &mut [NativeBody]) {
             bodies,
             entries: &entries,
             calls: &calls,
-            seen: HashSet::new(),
+            seen: HashSet::default(),
             parts: Vec::new(),
-            held: HashMap::new(),
-            claims: HashMap::new(),
-            returns: HashSet::new(),
+            held: HashMap::default(),
+            claims: HashMap::default(),
+            returns: HashSet::default(),
         };
         if made.iter().any(|&(i, h)| t.trace(i, h).is_none()) || !t.accounted(&refs) {
             continue;
@@ -95,7 +95,7 @@ pub(super) fn specialize(bodies: &mut [NativeBody]) {
         sites.insert(*target, t.parts);
     }
     // An unknown child may still pass boxed steps straight through.
-    let mut unknown = HashSet::new();
+    let mut unknown = HashSet::default();
     for (i, body) in bodies.iter().enumerate() {
         let known = delegates.get(&i);
         if body
@@ -110,7 +110,7 @@ pub(super) fn specialize(bodies: &mut [NativeBody]) {
     }
     // yield from forwards the actual word unchanged. Plan the entire
     // connected component before changing any one producer or consumer.
-    let mut visited = HashSet::new();
+    let mut visited = HashSet::default();
     for i in 0..bodies.len() {
         if !bodies[i].entry.is_some_and(|l| sites.contains_key(&l)) || !visited.insert(i) {
             continue;
@@ -302,8 +302,8 @@ impl Producer {
                 _ => *v,
             })
         };
-        let mut tuples = HashMap::new();
-        let mut objects = HashSet::new();
+        let mut tuples = HashMap::default();
+        let mut objects = HashSet::default();
         for inst in f.blocks.iter().flat_map(|b| &b.insts) {
             let MirInst::Yield { value, from: false, .. } = inst else { continue };
             let alloc = through(value)?;
@@ -329,7 +329,7 @@ impl Producer {
             objects.extend([*value, alloc]);
         }
         // A completion carries nothing (its resumer reads no item from it).
-        let mut units = HashSet::new();
+        let mut units = HashSet::default();
         for b in &f.blocks {
             if let Terminator::Return { lo: Some(v), .. } = b.term.as_ref()? {
                 let alloc = through(v)?;
@@ -479,7 +479,7 @@ impl Items {
 
     fn apply(self, g: &mut MirFunc, lane: MirTy, main: usize, slots: &[Option<u8>]) {
         // Each step's area words right after its resume.
-        let mut words: HashMap<(ValueId, usize), ValueId> = HashMap::new();
+        let mut words: HashMap<(ValueId, usize), ValueId> = HashMap::default();
         for b in 0..g.blocks.len() {
             let mut out = Vec::new();
             for inst in std::mem::take(&mut g.blocks[b].insts) {
@@ -545,7 +545,7 @@ impl Items {
         }
         // Under a word lane every carrier is a word, and a cast of one
         // is the word itself.
-        let mut alias = HashMap::new();
+        let mut alias = HashMap::default();
         if lane == MirTy::I64 {
             for &v in &self.carried {
                 g.types[v.index()] = MirTy::I64;
@@ -631,9 +631,9 @@ fn producer(f: &MirFunc, lane: MirTy) -> Option<MirFunc> {
         return None;
     }
     let defs = f.defs();
-    let mut remove = HashSet::new();
-    let mut payloads = HashMap::new();
-    let mut units = HashSet::new();
+    let mut remove = HashSet::default();
+    let mut payloads = HashMap::default();
+    let mut units = HashSet::default();
     let mut yields = false;
     for block in &f.blocks {
         let mut steps = vec![];
@@ -818,8 +818,8 @@ impl Trace<'_> {
 type Reach = (Site, Vec<(Label, usize)>, bool);
 
 fn local_site(f: &MirFunc, caller: usize, h: ValueId) -> Option<Reach> {
-    let mut forwarded = HashSet::new();
-    let mut handles = HashSet::from([h]);
+    let mut forwarded = HashSet::default();
+    let mut handles = HashSet::from_iter([h]);
     loop {
         let before = handles.len();
         for inst in f.blocks.iter().flat_map(|b| &b.insts) {
@@ -842,7 +842,7 @@ fn local_site(f: &MirFunc, caller: usize, h: ValueId) -> Option<Reach> {
             break;
         }
     }
-    let mut steps = HashSet::new();
+    let mut steps = HashSet::default();
     let mut passed = Vec::new();
     let mut returned = false;
     for b in &f.blocks {
@@ -907,8 +907,8 @@ fn local_site(f: &MirFunc, caller: usize, h: ValueId) -> Option<Reach> {
 
 impl Consumer {
     fn analyze(f: &MirFunc, steps: HashSet<ValueId>, lane: MirTy) -> Option<Self> {
-        let mut payloads = HashMap::new();
-        let mut matched = HashSet::new();
+        let mut payloads = HashMap::default();
+        let mut matched = HashSet::default();
         for b in &f.blocks {
             for i in &b.insts {
                 match i {
@@ -938,7 +938,7 @@ impl Consumer {
     }
 
     fn apply(self, f: &mut MirFunc, h: ValueId, lane: MirTy) {
-        let mut tags = HashMap::new();
+        let mut tags = HashMap::default();
         for b in &mut f.blocks {
             let mut out = Vec::with_capacity(b.insts.len());
             for i in std::mem::take(&mut b.insts) {
@@ -1002,7 +1002,7 @@ impl Consumer {
 /// a nested option's pointer is never treated as scalar data.
 fn sends(f: &MirFunc, h: &HashSet<ValueId>) -> Option<HashMap<ValueId, ValueId>> {
     let defs = f.defs();
-    let mut plan = HashMap::new();
+    let mut plan = HashMap::default();
     for inst in f.blocks.iter().flat_map(|b| &b.insts) {
         if let MirInst::ResumeCoro { handle, send: Some(v), .. } = inst
             && h.contains(handle)
@@ -1047,10 +1047,10 @@ fn receiver(f: &MirFunc) -> Option<MirFunc> {
         return None;
     }
     let defs = f.defs();
-    let mut flags = HashMap::new();
-    let mut replies = HashMap::new();
-    let mut removed = HashSet::new();
-    let mut private = HashSet::new();
+    let mut flags = HashMap::default();
+    let mut replies = HashMap::default();
+    let mut removed = HashSet::default();
+    let mut private = HashSet::default();
     for b in &f.blocks {
         for inst in &b.insts {
             let MirInst::Yield { dest, from, receive, .. } = inst else { continue };

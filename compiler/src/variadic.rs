@@ -12,7 +12,7 @@
 //! [`SPAN_REGION`]): span-keyed checker facts of two copies never collide,
 //! and [`original_span`] maps a diagnostic back to the template's source.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use std::ops::Range;
 
 use parser::SimpleSpan;

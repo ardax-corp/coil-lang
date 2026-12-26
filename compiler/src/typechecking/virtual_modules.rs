@@ -4,7 +4,7 @@
 //! registry before falling back to search-root path
 //! discovery, and every file gets an implicit prelude import.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 /// Canonical module path for Option / Result.
 pub const PRELUDE_MODULE: &str = "prelude";
@@ -661,7 +661,7 @@ impl Default for VirtualModules {
 
 impl VirtualModules {
     pub fn new() -> Self {
-        let mut modules: HashMap<&'static str, Vec<BuiltinExport>> = HashMap::new();
+        let mut modules: HashMap<&'static str, Vec<BuiltinExport>> = HashMap::default();
 
         modules.insert(
             PRELUDE_MODULE,

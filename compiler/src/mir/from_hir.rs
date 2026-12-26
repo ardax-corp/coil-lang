@@ -16,7 +16,7 @@
 //! sidecars keyed by slot (debug locals) read the same numbers.
 
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use common::DebugLoc;
 
@@ -701,7 +701,7 @@ impl Lower<'_> {
     fn stack_lens(&self, id: HirId) -> HashMap<u32, usize> {
         match self.hir.expr(id).kind {
             HirKind::Local(local) => self.stack(local.0).map(|(_, n, _)| (local.0, n)).into_iter().collect(),
-            _ => HashMap::new(),
+            _ => HashMap::default(),
         }
     }
 
@@ -1485,33 +1485,33 @@ impl<'a> Lower<'a> {
             ret_hir: Ty::Tuple(Vec::new()),
             order: vec![cur],
             cold: Vec::new(),
-            aliases: HashMap::new(),
+            aliases: HashMap::default(),
             ret_tail: false,
-            stmt_matches: HashSet::new(),
-            unread: HashSet::new(),
-            discard_arms: HashSet::new(),
-            arm_tys: HashMap::new(),
+            stmt_matches: HashSet::default(),
+            unread: HashSet::default(),
+            discard_arms: HashSet::default(),
+            arm_tys: HashMap::default(),
             next_temp: TEMP_BASE,
-            boxes: HashMap::new(),
+            boxes: HashMap::default(),
             pair_boxes: Vec::new(),
-            unniche: HashMap::new(),
-            spec: HashSet::new(),
-            word_src: HashMap::new(),
-            known_niche: HashMap::new(),
+            unniche: HashMap::default(),
+            spec: HashSet::default(),
+            word_src: HashMap::default(),
+            known_niche: HashMap::default(),
             raw_host: false,
-            defer_flags: HashMap::new(),
+            defer_flags: HashMap::default(),
             defers: Vec::new(),
             lowered_defers: Vec::new(),
-            defer_locals: HashMap::new(),
-            defer_tags: HashMap::new(),
-            pins: HashMap::new(),
+            defer_locals: HashMap::default(),
+            defer_tags: HashMap::default(),
+            pins: HashMap::default(),
             pad: None,
-            packed: HashSet::new(),
-            entered: HashSet::new(),
-            dict_params: HashMap::new(),
+            packed: HashSet::default(),
+            entered: HashSet::default(),
+            dict_params: HashMap::default(),
             kinds: None,
             kinds_load: None,
-            preset: HashMap::new(),
+            preset: HashMap::default(),
             adjust_store: None,
             scopes: vec![None; hir.inline_scopes.len()],
         }
@@ -1892,7 +1892,7 @@ fn lower_in(hir: &HirBody, cx: &dyn LowerCx, frame: &LocalFrame, sites: &Sites) 
     let takes_dicts = cx.dict_params();
     let dict_slots: HashSet<u32> = entry.dicts.values().copied().filter(|&slot| takes_dicts && slot < entry.entry_sp).collect();
     let mut next = 0;
-    let mut dict_params = HashMap::new();
+    let mut dict_params = HashMap::default();
     // A shared generic entry's `kinds` word follows its dictionaries; a
     // lambda's follows the ones it captures.
     let kinds_slot = entry.kinds.as_ref().and_then(|k| k.slot);
@@ -2208,7 +2208,7 @@ fn lower_pad(hir: &HirBody, cx: &dyn LowerCx, frame: &LocalFrame, sites: &Sites,
 /// Drop the values in `spec` nothing uses.
 fn prune(func: &mut MirFunc, spec: &HashSet<ValueId>) {
     loop {
-        let mut used = HashSet::new();
+        let mut used = HashSet::default();
         for block in &func.blocks {
             for inst in &block.insts {
                 used.extend(inst.operands());
@@ -2535,7 +2535,7 @@ impl Lower<'_> {
                     _ => None,
                 })
                 .collect(),
-            _ => HashSet::new(),
+            _ => HashSet::default(),
         };
         for (i, local) in self.hir.locals.iter().enumerate() {
             let id = HirLocal(i as u32);
@@ -6818,7 +6818,7 @@ impl Lower<'_> {
     /// captures' words, then its dictionaries.
     fn alloc_fn_value(&mut self, f: &HirFnValue) -> Result<ValueId, Refusal> {
         // The captures made here first, before any other word is read.
-        let mut remade = HashMap::new();
+        let mut remade = HashMap::default();
         for (at, value) in &f.remade {
             remade.insert(*at, self.alloc_fn_value(value)?);
         }

@@ -49,7 +49,14 @@ interpreter's reference capture runs no pass. A body with a `defer` takes them
 | SROA, `phi_sroa` | `mir/sroa.rs`, `mir/phi_sroa.rs` | always |
 | `thread_bool_phis` | `mir/bool_thread.rs` | `mir_fold` |
 | `copy_until`, `byte_scan`, `bulk_push`, `vec_loops` | `mir/copy_until.rs`, `mir/byte_scan.rs`, `mir/bulk.rs`, `mir/vec_loop.rs` | `mir_loop` |
+| `form_selects` (small value-picking joins as `Select`) | `mir/select_form.rs` | `mir_fold` |
 | `mark_prefetch_scans` | `mir/prefetch.rs` | `mir_loop` |
+| `cfg_simplify`: merge a block into its one predecessor's `jump`, `brif c, X, X` to `jump X`, thread empty forwarders (`from_hir::tidy`) | `mir/cfg_simplify.rs` | `mir_fold` |
+
+`cfg_simplify` keeps the block order: a merged block takes its
+predecessor's place, only through a forward `jump`, and not when one of its
+edges would change direction in block order (native code finds loops by
+edges back in block order).
 
 `mir_fold` is on from `-O1` except at `-Og`; `mir_loop` is on at `-O2`, `-O3`
 and `-Os`. IV strength reduction is
@@ -74,7 +81,7 @@ default). This is what ships, not a textbook pass list.
 | **`loop_bounds`** | Proven sites lower to an unchecked `Index` / `StoreIndex`. The checker's `index_facts` sidecar proves them on source; `hir::bounds` proves the shapes inlining and unrolling leave; `mir/licm.rs` hoists `a.len()` | **`<=` / `>=` headers are not length proofs** (COI-85 / COI-98). Unproven, yield, growing-array and resizing-call loops stay checked. |
 | **`loop_unroll`** (`hir/unroll.rs`) | Full unroll of counted loops, trip ≤ 8, after inlining; each copy reads the counter as a literal, then `hir::fold` folds the copies (merging `x = x + a; x = x + b`) | Calls, exits, closures and inner loops that do not unroll themselves refuse; nests flatten over up to 3 rounds; ≤ 512 added nodes per loop. `<=` accepted for **trip count** only, separate from bounds proofs (COI-98). |
 | **`escape_analysis`** | The option gates HIR enum, tuple and readonly-class scalar replacement | Off at `-O0`, `-O1`, `-Og`, and in a debugger build. |
-| **`--opt-stats`** | HIR lowering, inlining and compile-time counters to stderr / JSON | **Default off** (COI-131). |
+| **`--opt-stats`** | HIR lowering, inlining and compile-time counters, and each MIR pass's time, runs and bodies changed, to stderr / JSON | **Default off** (COI-131). |
 | **Branch layout** | Heuristic: MIR block layout puts early exits after the body (`HirPlan::cold_ok`) | Default **on** from `-O2` (COI-128 / COI-129). |
 
 **PGO is gone** ([#301](https://github.com/ardax-corp/coil-lang/pull/301)): no

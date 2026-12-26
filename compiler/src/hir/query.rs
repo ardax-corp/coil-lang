@@ -3,7 +3,7 @@
 //! aggregates, staging, `match` shapes, function values and FFI tags.
 
 use super::{BinOp, Builtin, Callee, HirArm, HirBody, HirFlags, HirId, HirKind, HirPat, HirPatFields, IndexKind, Lit, LocalId, LocalKind, MakeKind, UnOp};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use crate::typechecking::infer::Checker;
 use crate::typechecking::subst::apply_ty_prune;
 use crate::typechecking::ty::{self as coil_ty, Ty, strip_readonly};
@@ -39,7 +39,7 @@ pub fn sroa_class(body: &HirBody, checker: &Checker, init: HirId) -> Option<Stri
 /// Whether `local` is only ever the base of a field read or write (so its
 /// fields can live in frame slots with no object behind them).
 pub fn only_field_base(body: &HirBody, local: LocalId) -> bool {
-    let bases: std::collections::HashSet<u32> = body
+    let bases: rustc_hash::FxHashSet<u32> = body
         .exprs
         .iter()
         .filter_map(|e| match e.kind {
@@ -79,7 +79,7 @@ pub struct StackArrays {
 /// `a = [..]` of that many items store into the slots; a stack array that
 /// takes part in a copy or such a store never escapes.
 pub fn stack_arrays(body: &HirBody, checker: &Checker) -> StackArrays {
-    use std::collections::HashSet;
+    use rustc_hash::FxHashSet as HashSet;
     // `a.len()` of a fixed-length array folds to a constant (`hir_len_call`),
     // so its receiver reads no slots.
     let folded_len: HashSet<u32> = body
@@ -122,7 +122,7 @@ pub fn stack_arrays(body: &HirBody, checker: &Checker) -> StackArrays {
     // packed path, which
     // needs the array object: a static length of at least 8, for `+ - * /`
     // and negation. The value is that minimum length, or 0 for any.
-    let mut slot_reads: HashMap<u32, usize> = HashMap::new();
+    let mut slot_reads: HashMap<u32, usize> = HashMap::default();
     for e in &body.exprs {
         match e.kind {
             HirKind::Bin {
@@ -146,8 +146,8 @@ pub fn stack_arrays(body: &HirBody, checker: &Checker) -> StackArrays {
         Literal(usize),
         Copy(LocalId, HirId),
     }
-    let mut cands: HashMap<u32, Init> = HashMap::new();
-    let mut aliased: HashSet<u32> = HashSet::new();
+    let mut cands: HashMap<u32, Init> = HashMap::default();
+    let mut aliased: HashSet<u32> = HashSet::default();
     for e in &body.exprs {
         let HirKind::Block { stmts, .. } = &e.kind else {
             continue;
@@ -199,7 +199,7 @@ pub fn stack_arrays(body: &HirBody, checker: &Checker) -> StackArrays {
     });
     // Stores into a local: `dst = value`.
     let mut stores: Vec<(u32, HirId, HirId)> = Vec::new();
-    let mut refused: HashSet<u32> = HashSet::new();
+    let mut refused: HashSet<u32> = HashSet::default();
     for (i, e) in body.exprs.iter().enumerate() {
         match e.kind {
             HirKind::Assign { place, value } => {
@@ -242,8 +242,8 @@ pub fn stack_arrays(body: &HirBody, checker: &Checker) -> StackArrays {
         }
     }
     // Reads of each local that are not an index base or element-wise operand.
-    let mut reads: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut slot_uses: HashMap<u32, Vec<(u32, usize)>> = HashMap::new();
+    let mut reads: HashMap<u32, Vec<u32>> = HashMap::default();
+    let mut slot_uses: HashMap<u32, Vec<(u32, usize)>> = HashMap::default();
     for (i, e) in body.exprs.iter().enumerate() {
         match e.kind {
             HirKind::Local(local) if slot_reads.contains_key(&(i as u32)) => {
@@ -298,8 +298,8 @@ pub fn stack_arrays(body: &HirBody, checker: &Checker) -> StackArrays {
             }
         }
         // The reads a copy or store consumes are not escapes.
-        let mut linked: HashSet<u32> = HashSet::new();
-        let mut link_ids: HashSet<u32> = HashSet::new();
+        let mut linked: HashSet<u32> = HashSet::default();
+        let mut link_ids: HashSet<u32> = HashSet::default();
         for (&local, init) in &cands {
             if let Init::Copy(src, id) = init
                 && len.contains_key(&local)
@@ -331,7 +331,7 @@ pub fn stack_arrays(body: &HirBody, checker: &Checker) -> StackArrays {
         }
     }
     // Reads consumed by a surviving copy or store.
-    let mut link_ids: HashSet<u32> = HashSet::new();
+    let mut link_ids: HashSet<u32> = HashSet::default();
     for (&local, init) in &cands {
         if let Init::Copy(_, id) = init
             && len.contains_key(&local)
@@ -387,7 +387,7 @@ pub fn stack_arrays(body: &HirBody, checker: &Checker) -> StackArrays {
 /// box) and is that object from there on. Maps the statement to
 /// the locals boxed before it.
 pub fn class_boxes(body: &HirBody, checker: &Checker) -> HashMap<u32, Vec<u32>> {
-    let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut out: HashMap<u32, Vec<u32>> = HashMap::default();
     for e in &body.exprs {
         let HirKind::Block { stmts, tail } = &e.kind else {
             continue;
@@ -432,7 +432,7 @@ pub(super) fn reassigned(body: &HirBody, local: LocalId) -> bool {
 
 /// Whether `let local = init` keeps its fields in frame slots: a
 /// [`sroa_class`] that is only a field base, or one [`class_boxes`] boxes.
-pub fn sroa_local(body: &HirBody, checker: &Checker, boxed: &std::collections::HashSet<u32>, local: LocalId, init: HirId) -> bool {
+pub fn sroa_local(body: &HirBody, checker: &Checker, boxed: &rustc_hash::FxHashSet<u32>, local: LocalId, init: HirId) -> bool {
     !body.local(local).captured
         // A local of a bare trait type holds its init's pack, which no
         // field slot does (#2744).

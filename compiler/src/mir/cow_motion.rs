@@ -21,7 +21,7 @@
 //! a check made unique is a child of its holder only, which the write path
 //! made unique before it, so no copy reaches it.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::func::MirFunc;
 use super::inst::{BlockId, MirInst, ValueId};
@@ -62,6 +62,7 @@ fn may_reshare(inst: &MirInst) -> bool {
         MirInst::Const { .. }
         | MirInst::Bin { .. }
         | MirInst::Cmp { .. }
+        | MirInst::Select { .. }
         | MirInst::Unary { .. }
         | MirInst::Cast { .. }
         | MirInst::Phi { .. }
@@ -98,11 +99,11 @@ fn may_reshare(inst: &MirInst) -> bool {
 /// or the object a field check checked in, or the word a unique made.
 /// Returns how many went.
 pub fn dedup_cow_checks(func: &mut MirFunc) -> usize {
-    let mut rename: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut rename: HashMap<ValueId, ValueId> = HashMap::default();
     let mut dropped = 0;
     for block in &mut func.blocks {
         // Each slot checked, and what its check's dest reads as.
-        let mut seen: HashMap<Slot, ValueId> = HashMap::new();
+        let mut seen: HashMap<Slot, ValueId> = HashMap::default();
         let mut keep = vec![true; block.insts.len()];
         let mut i = 0;
         while i < block.insts.len() {
@@ -203,7 +204,7 @@ pub fn hoist_cow_checks(func: &mut MirFunc) -> usize {
 }
 
 fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo) -> usize {
-    let mut defined: HashSet<ValueId> = HashSet::new();
+    let mut defined: HashSet<ValueId> = HashSet::default();
     let mut checks: Vec<(BlockId, usize)> = Vec::new();
     for b in func.blocks.iter().filter(|b| lp.blocks.contains(&b.id)) {
         for (i, inst) in b.insts.iter().enumerate() {
@@ -238,7 +239,7 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo) -> usize {
     // Each check and its barrier, in block order; what read a field
     // check's dests reads the object it checked in. An element check's
     // dest is the element, which the moved code defines.
-    let mut rename: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut rename: HashMap<ValueId, ValueId> = HashMap::default();
     let mut moved: Vec<MirInst> = Vec::new();
     {
         let b = checks[0].0;
@@ -299,9 +300,9 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo) -> usize {
 /// of them is a name with checks of its own. Returns how many it dropped.
 pub fn drop_read_only_uniques(func: &mut MirFunc) -> usize {
     use super::ty::MirTy;
-    let mut uses: HashMap<ValueId, Vec<(usize, usize)>> = HashMap::new();
-    let mut term_uses: HashSet<ValueId> = HashSet::new();
-    let mut def_at: HashMap<ValueId, (usize, usize)> = HashMap::new();
+    let mut uses: HashMap<ValueId, Vec<(usize, usize)>> = HashMap::default();
+    let mut term_uses: HashSet<ValueId> = HashSet::default();
+    let mut def_at: HashMap<ValueId, (usize, usize)> = HashMap::default();
     for (bi, b) in func.blocks.iter().enumerate() {
         for (ii, inst) in b.insts.iter().enumerate() {
             def_at.insert(inst.dest(), (bi, ii));
@@ -318,7 +319,7 @@ pub fn drop_read_only_uniques(func: &mut MirFunc) -> usize {
     // read out of it, only reads; the barriers of `barrier_of` found.
     let only_read = |start: ValueId, skip: &HashSet<(usize, usize)>, barrier_of: Option<ValueId>, barriers: &mut Vec<ValueId>| -> bool {
         let mut work = vec![start];
-        let mut seen: HashSet<ValueId> = HashSet::from([start]);
+        let mut seen: HashSet<ValueId> = HashSet::from_iter([start]);
         while let Some(v) = work.pop() {
             if term_uses.contains(&v) {
                 return false;
@@ -365,12 +366,12 @@ pub fn drop_read_only_uniques(func: &mut MirFunc) -> usize {
         for (ii, inst) in b.insts.iter().enumerate() {
             let MirInst::Cow { dest, src, unique: true, field: None } = *inst else { continue };
             let mut barriers = Vec::new();
-            if !only_read(dest, &HashSet::new(), Some(dest), &mut barriers) {
+            if !only_read(dest, &HashSet::default(), Some(dest), &mut barriers) {
                 continue;
             }
             // The source's names, back to where it was made or loaded:
             // each link's definition is no use of the name before it.
-            let mut skip: HashSet<(usize, usize)> = HashSet::from([(bi, ii)]);
+            let mut skip: HashSet<(usize, usize)> = HashSet::from_iter([(bi, ii)]);
             let mut chain = vec![src];
             let mut v = src;
             while let Some(&at) = def_at.get(&v) {
@@ -392,8 +393,8 @@ pub fn drop_read_only_uniques(func: &mut MirFunc) -> usize {
     if drop.is_empty() {
         return 0;
     }
-    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
-    let mut gone: HashSet<ValueId> = HashSet::new();
+    let mut subst: HashMap<ValueId, ValueId> = HashMap::default();
+    let mut gone: HashSet<ValueId> = HashSet::default();
     for (dest, src, barriers) in &drop {
         subst.insert(*dest, *src);
         gone.insert(*dest);

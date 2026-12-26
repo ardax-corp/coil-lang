@@ -484,7 +484,7 @@ impl Checker {
         // Set up type parameter environment.
         let is_generic = !type_params.is_empty();
         let mut param_vars: Vec<TyVarId> = Vec::new();
-        let mut param_frame: HashMap<String, TyVarId> = HashMap::new();
+        let mut param_frame: HashMap<String, TyVarId> = HashMap::default();
 
         let mut param_kinds: Vec<Kind> = Vec::new();
         for tp in type_params {
@@ -520,7 +520,7 @@ impl Checker {
         let prev_constraints_len = self.active_constraints.len();
         self.active_constraints
             .extend(param_constraints.iter().cloned());
-        self.abstract_constraint_bindings.push(HashMap::new());
+        self.abstract_constraint_bindings.push(HashMap::default());
 
         let collect_fn_assoc = is_generic && self.current_assoc_projections.is_none();
         let prev_fn_assoc = if collect_fn_assoc {
@@ -736,7 +736,7 @@ impl Checker {
         }
 
         self.push_scope();
-        let mut baseline = std::collections::HashSet::new();
+        let mut baseline = rustc_hash::FxHashSet::default();
         if let Some(self_ty) = self_ty {
             // Method receiver — env binding for the body + side-table for
             // codegen Access/Call. Static methods pass `None` and must not

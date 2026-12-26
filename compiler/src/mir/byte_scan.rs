@@ -26,7 +26,7 @@
 //! store), so each scan reads it as it is then, and an array bound's
 //! length is taken again at every scan.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::func::{const_i64, Defs, MirBlock, MirFunc};
 use super::inst::{
@@ -48,7 +48,7 @@ pub fn byte_scan(func: &mut MirFunc) -> usize {
     let Some(byte_at) = super::host_allow::host_edge_spec_by_name("string_byte_at").map(|s| s.id) else {
         return 0;
     };
-    let mut done: HashSet<BlockId> = HashSet::new();
+    let mut done: HashSet<BlockId> = HashSet::default();
     let mut runs: Vec<(BlockId, Vec<BlockId>)> = Vec::new();
     'outer: for _ in 0..16 {
         let mut loops = natural_loops(func);
@@ -406,7 +406,7 @@ fn plan_loop(func: &MirFunc, lp: &LoopInfo, byte_at: u16) -> Option<Plan> {
             return None;
         }
     }
-    let mut walk = Walk { func, defs, lp, iv, byte_at, lanes: HashMap::new(), streams: Vec::new(), scalars: Vec::new() };
+    let mut walk = Walk { func, defs, lp, iv, byte_at, lanes: HashMap::default(), streams: Vec::new(), scalars: Vec::new() };
     if func.ty(bound) != MirTy::I64 {
         return None;
     }
@@ -425,13 +425,13 @@ fn plan_loop(func: &MirFunc, lp: &LoopInfo, byte_at: u16) -> Option<Plan> {
 
     // Blocks the walk may enter, in reverse postorder from `start`.
     let order = region_order(func, lp, start, latch)?;
-    let mut reach: HashMap<BlockId, LaneExpr> = HashMap::new();
-    let mut edges: HashMap<(BlockId, BlockId), LaneExpr> = HashMap::new();
+    let mut reach: HashMap<BlockId, LaneExpr> = HashMap::default();
+    let mut edges: HashMap<(BlockId, BlockId), LaneExpr> = HashMap::default();
     reach.insert(start, LaneExpr::Const(true));
     edges.insert((h, start), LaneExpr::Const(true));
     edges.insert((h, other), LaneExpr::Const(false));
     let mut skip = LaneExpr::Const(false);
-    let mut seen: HashSet<BlockId> = HashSet::new();
+    let mut seen: HashSet<BlockId> = HashSet::default();
     'blocks: for b in order {
         seen.insert(b);
         let Some(here) = reach.get(&b).cloned() else {
@@ -550,7 +550,7 @@ fn plan_loop(func: &MirFunc, lp: &LoopInfo, byte_at: u16) -> Option<Plan> {
 /// (an inner loop): lanes taking one are not counted as skipped.
 fn region_order(func: &MirFunc, lp: &LoopInfo, start: BlockId, latch: BlockId) -> Option<Vec<BlockId>> {
     let mut post = Vec::new();
-    let mut state: HashMap<BlockId, bool> = HashMap::new();
+    let mut state: HashMap<BlockId, bool> = HashMap::default();
     let mut stack = vec![(start, false)];
     while let Some((b, leaving)) = stack.pop() {
         if leaving {
@@ -676,7 +676,7 @@ fn apply(func: &mut MirFunc, lp: &LoopInfo, plan: Plan) -> Vec<BlockId> {
         retarget(b.func, o, h, pre);
     }
     // The entry values (a φ when several edges enter).
-    let mut init: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut init: HashMap<ValueId, ValueId> = HashMap::default();
     for (p, ty, args) in &header_phis {
         let ins: Vec<(BlockId, ValueId)> = args.iter().copied().filter(|(from, _)| outside.contains(from)).collect();
         let v = if let [(_, v)] = ins[..] {
@@ -702,7 +702,7 @@ fn apply(func: &mut MirFunc, lp: &LoopInfo, plan: Plan) -> Vec<BlockId> {
     b.func.block_mut(at).term = Some(Terminator::Jump { dest: g });
 
     // G: twin φs, then the scan.
-    let mut twin: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut twin: HashMap<ValueId, ValueId> = HashMap::default();
     for (p, ty, _) in &header_phis {
         twin.insert(*p, b.value(*ty));
     }

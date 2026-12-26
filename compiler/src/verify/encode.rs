@@ -17,7 +17,7 @@
 //! from there. Each path back to the head then has to re-establish the
 //! checks. A loop with no invariant still works; it only knows less.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::{FnCheck, Goal, Param, ParamShape, Query};
 use crate::hir::{
@@ -39,7 +39,7 @@ const MAX_CALL_DEPTH: u32 = 3;
 /// `readonly_class` tells whether a class name was declared `readonly
 /// class`: its instances' fields never change after `new` (#1560).
 pub fn verify_module(module: &HirModule, readonly_class: &dyn Fn(&str) -> bool) -> Vec<FnCheck> {
-    let mut by_name: HashMap<&str, usize> = HashMap::new();
+    let mut by_name: HashMap<&str, usize> = HashMap::default();
     for (i, b) in module.bodies.iter().enumerate() {
         if eligible(b) {
             by_name.entry(b.name.as_str()).or_insert(i);
@@ -168,17 +168,17 @@ impl<'m> Enc<'m> {
             depth: 0,
             next_seq: 0,
             obj_joins: Vec::new(),
-            tags: HashMap::new(),
-            lazy: HashMap::new(),
+            tags: HashMap::default(),
+            lazy: HashMap::default(),
             next_heap: 0,
             readonly_class,
-            frozen: HashSet::new(),
+            frozen: HashSet::default(),
         }
     }
 
     fn function(&mut self, body: &'m HirBody) -> Option<FnCheck> {
         let root = body.root?;
-        let mut st = St { env: HashMap::new(), guard: "true".into(), fields: HashMap::new(), heap: 0 };
+        let mut st = St { env: HashMap::default(), guard: "true".into(), fields: HashMap::default(), heap: 0 };
         let mut params = Vec::new();
         for &p in &body.params {
             let local = body.local(p);
@@ -202,7 +202,7 @@ impl<'m> Enc<'m> {
 
     fn goals(&mut self, body: &HirBody) -> Vec<Goal> {
         let mut goals: Vec<Goal> = Vec::new();
-        let mut index: HashMap<(Span, String, Option<String>), usize> = HashMap::new();
+        let mut index: HashMap<(Span, String, Option<String>), usize> = HashMap::default();
         let shown: Vec<String> = body
             .params
             .iter()
@@ -388,7 +388,7 @@ impl<'m> Enc<'m> {
         } else {
             self.def("Bool", format!("(or {} {})", sa.guard, sb.guard))
         };
-        let mut env = HashMap::new();
+        let mut env = HashMap::default();
         for (k, x) in &sa.env {
             match sb.env.get(k) {
                 Some(y) => {
@@ -404,7 +404,7 @@ impl<'m> Enc<'m> {
             env.entry(*k).or_insert_with(|| y.clone());
         }
         let v = self.merge(&c, &va, &vb);
-        let mut fields = HashMap::new();
+        let mut fields = HashMap::default();
         for (k, x) in &sa.fields {
             if let Some(y) = sb.fields.get(k) {
                 let m = self.merge(&c, x, y);
@@ -1122,7 +1122,7 @@ impl<'m> Enc<'m> {
                 _ => None,
             })
             .collect();
-        let mut fresh: HashMap<u32, V> = HashMap::new();
+        let mut fresh: HashMap<u32, V> = HashMap::default();
         for (k, other) in seqs {
             let v = if other == id {
                 new.clone()
@@ -1174,7 +1174,7 @@ impl<'m> Enc<'m> {
             })
             .collect();
         // One fresh object per id, so aliases stay aliases.
-        let mut fresh: HashMap<u32, V> = HashMap::new();
+        let mut fresh: HashMap<u32, V> = HashMap::default();
         for (k, id) in seqs {
             let v = match fresh.get(&id) {
                 Some(v) => v.clone(),
@@ -1249,7 +1249,7 @@ impl<'m> Enc<'m> {
         };
         self.depth += 1;
         let frame = Frame { body: callee, own: false };
-        let mut env = HashMap::new();
+        let mut env = HashMap::default();
         for (&p, v) in callee.params.iter().zip(args) {
             env.insert(p, v.clone());
         }
@@ -1381,7 +1381,7 @@ impl<'m> Enc<'m> {
     /// Every local the loop may change gets a fresh value.
     fn cut(&mut self, f: &Frame<'m>, body: HirId, st: &St) -> St {
         let b = f.body;
-        let mut assigned = HashSet::new();
+        let mut assigned = HashSet::default();
         let mut heap = false;
         b.visit_ids(body, &mut |e| match &b.expr(e).kind {
             HirKind::Assign { place, .. } => match b.expr(*place).kind {

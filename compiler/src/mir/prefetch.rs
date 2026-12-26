@@ -9,7 +9,7 @@
 //! the prefetch flag on them and the runtime issues the hint.
 //! A hint changes no result, so a wrong guess costs time only.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::func::MirFunc;
 use super::inst::{MirBinOp, MirConst, MirInst, ValueId};
@@ -28,7 +28,7 @@ pub fn mark_prefetch_scans(func: &mut MirFunc) -> usize {
             _ => None,
         })
         .collect();
-    let mut marked = HashSet::new();
+    let mut marked = HashSet::default();
     for lp in natural_loops(func) {
         let defined: HashSet<ValueId> = lp
             .blocks

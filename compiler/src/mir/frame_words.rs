@@ -3,7 +3,7 @@
 //! its parameters. Cranelift (`coil-native`) and the MIR interpreter
 //! (`coil-mir-interp`) both read these; nothing here depends on either.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::{MirCastKind, MirFunc, MirInst, MirTy, Terminator, ValueId};
 
@@ -13,7 +13,7 @@ use super::{MirCastKind, MirFunc, MirInst, MirTy, Terminator, ValueId};
 /// the unread ones and drops the extra words, as the runtime's frame ignores
 /// them.
 pub fn used_params(f: &MirFunc) -> usize {
-    let mut used: HashSet<ValueId> = HashSet::new();
+    let mut used: HashSet<ValueId> = HashSet::default();
     for b in &f.blocks {
         for inst in &b.insts {
             used.extend(inst.operands());
@@ -80,7 +80,9 @@ pub fn opaque_words(f: &MirFunc) -> Vec<ValueId> {
             | MirInst::Bin { dest, .. }
             | MirInst::Cmp { dest, .. }
             | MirInst::Unary { dest, .. }
-            | MirInst::ArrayLen { dest, .. } => Some(*dest),
+            | MirInst::ArrayLen { dest, .. }
+            // The index a scan stops at.
+            | MirInst::ByteScan { dest, .. } => Some(*dest),
             // A `float` or `bool` as its word (`SharedBuffer<float>::set`).
             MirInst::Cast { dest, kind: MirCastKind::Word, src, .. } if matches!(ty_of(f, *src), MirTy::F64 | MirTy::Bool) => Some(*dest),
             _ => None,
@@ -112,7 +114,7 @@ pub fn word_kind(t: MirTy) -> u8 {
 /// word moved into an `int` value (an enum payload's word,
 /// `Holder::One(n)`), and the φs merging only such words.
 pub fn pointer_words(f: &MirFunc) -> HashSet<ValueId> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     let mut changed = true;
     while changed {
         changed = false;
@@ -143,7 +145,7 @@ pub fn maybe_obj_words(f: &MirFunc) -> impl Iterator<Item = ValueId> + '_ {
 /// before it in its block, as the runtime's emission pairs them. Native code
 /// never collects during a call, so the barrier only names that word.
 pub fn barrier_pairs(f: &MirFunc) -> HashMap<ValueId, ValueId> {
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for b in &f.blocks {
         let mut pending = None;
         for inst in &b.insts {

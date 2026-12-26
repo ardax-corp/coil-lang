@@ -12,7 +12,7 @@
 //! `unique` before a mutating call) or borrows keeps the arm in place,
 //! since a parameter is only a share of it.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::inline::map_ids;
 use super::query::plain;
@@ -107,7 +107,7 @@ fn cold_arm(body: &HirBody, arm: HirId, cold_call: &dyn Fn(HirId) -> bool, diver
 fn cut(body: &HirBody, out: &mut HirBody, arm: HirId, name: &str) -> Option<(Helper, HirId)> {
     // The arm's nodes in order, and the locals it binds.
     let mut nodes = Vec::new();
-    let mut bound = HashSet::new();
+    let mut bound = HashSet::default();
     body.visit(arm, &mut |e| match &e.kind {
         HirKind::Let { local, .. } => {
             bound.insert(*local);
@@ -123,8 +123,8 @@ fn cut(body: &HirBody, out: &mut HirBody, arm: HirId, name: &str) -> Option<(Hel
     }
     // Free locals in order of first use, and the ones the arm writes.
     let mut free: Vec<LocalId> = Vec::new();
-    let mut assigned: HashSet<LocalId> = HashSet::new();
-    let mut through: HashSet<LocalId> = HashSet::new();
+    let mut assigned: HashSet<LocalId> = HashSet::default();
+    let mut through: HashSet<LocalId> = HashSet::default();
     for &id in &nodes {
         match &body.expr(id).kind {
             HirKind::Local(l) if !bound.contains(l) && !free.contains(l) => free.push(*l),
@@ -178,7 +178,7 @@ fn cut(body: &HirBody, out: &mut HirBody, arm: HirId, name: &str) -> Option<(Hel
     helper.result_mode = false;
     helper.declared = None;
     helper.stated_escape = None;
-    let mut locals: HashMap<LocalId, LocalId> = HashMap::new();
+    let mut locals: HashMap<LocalId, LocalId> = HashMap::default();
     for &l in &free {
         let id = LocalId(helper.locals.len() as u32);
         helper.locals.push(HirLocal { kind: LocalKind::Param, ..body.local(l).clone() });

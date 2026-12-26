@@ -1,7 +1,7 @@
 //! The bodies of a compile: what each function lowered to, and how the rest
 //! of the compiler names it.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 /// A body's entry, as MIR calls name it. A label can be reserved before its
 /// body compiles, so a method can call one defined later in its `impl`.
@@ -34,7 +34,7 @@ pub struct BodyTable {
 
 impl Default for BodyTable {
     fn default() -> Self {
-        Self { position: Self::START, next_label: 0, entry_at: HashMap::new(), bodies: Vec::new() }
+        Self { position: Self::START, next_label: 0, entry_at: HashMap::default(), bodies: Vec::new() }
     }
 }
 

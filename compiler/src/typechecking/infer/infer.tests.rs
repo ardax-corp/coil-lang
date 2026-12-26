@@ -1140,7 +1140,7 @@ fn pre_walk_mints_distinct_ids_for_nodes_sharing_a_span() {
     let msgs = c.take_messages();
     assert!(msgs.is_empty(), "{:?}", msgs);
     let ids = c.id_table().ids();
-    let unique: std::collections::HashSet<_> = ids.iter().copied().collect();
+    let unique: rustc_hash::FxHashSet<_> = ids.iter().copied().collect();
     assert_eq!(unique.len(), ids.len(), "IDs must be unique per AST node");
     assert!(ids.len() >= 3);
 }
@@ -1521,8 +1521,8 @@ fn ambiguous_instance_discharge_reports_error() {
         defined_module: "a".to_string(),
         range: 0..1,
         args: vec![Ty::Var(TyVarId(999))],
-        method_fqns: HashMap::new(),
-        assoc_tys: HashMap::new(),
+        method_fqns: HashMap::default(),
+        assoc_tys: HashMap::default(),
         context: Vec::new(),
     });
     c.generics.push_instance(InstanceDef {
@@ -1530,8 +1530,8 @@ fn ambiguous_instance_discharge_reports_error() {
         defined_module: "b".to_string(),
         range: 1..2,
         args: vec![int()],
-        method_fqns: HashMap::new(),
-        assoc_tys: HashMap::new(),
+        method_fqns: HashMap::default(),
+        assoc_tys: HashMap::default(),
         context: Vec::new(),
     });
 

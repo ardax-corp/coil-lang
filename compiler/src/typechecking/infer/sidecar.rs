@@ -4,7 +4,7 @@
 //! ForInKind, FFI tags) prefers this table over span/`String` maps. Span
 //! fallbacks remain on [`Checker`] until their tests move.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::typechecking::def_id::DefId;
 use crate::typechecking::generics::InstanceDef;
@@ -132,12 +132,12 @@ impl Checker {
     /// Snapshot NodeId / DefId facts after [`Checker::check_program`].
     pub fn typed_sidecar(&self) -> TypedSidecar {
         let subst = &self.subst;
-        let mut tys = HashMap::with_capacity(self.cache.len());
+        let mut tys = HashMap::with_capacity_and_hasher(self.cache.len(), Default::default());
         for (id, ty) in &self.cache {
             tys.insert(*id, apply_ty_prune(subst, ty));
         }
 
-        let mut overloads = HashMap::with_capacity(self.selected_overloads.by_id().len());
+        let mut overloads = HashMap::with_capacity_and_hasher(self.selected_overloads.by_id().len(), Default::default());
         for (id, &(fixed_arity, is_rest, candidate_id)) in self.selected_overloads.by_id() {
             overloads.insert(
                 *id,
@@ -149,7 +149,7 @@ impl Checker {
             );
         }
 
-        let mut tys_by_span = HashMap::with_capacity(self.codegen_types_by_span.len());
+        let mut tys_by_span = HashMap::with_capacity_and_hasher(self.codegen_types_by_span.len(), Default::default());
         for (&span, ty) in &self.codegen_types_by_span {
             tys_by_span.insert(span, apply_ty_prune(subst, ty));
         }

@@ -206,7 +206,7 @@ impl ProjectIndex {
 
     fn locals_for_file(&self, path: &Path) -> Option<HashMap<String, DefId>> {
         let mid = self.module_id_of(path)?;
-        self.checker().module_locals(mid).cloned()
+        self.checker().module_locals(mid).map(|m| m.clone().into_iter().collect())
     }
 
     /// Bare unit case patterns (`None`, `Red`) the last typecheck found in

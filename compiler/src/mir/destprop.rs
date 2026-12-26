@@ -8,7 +8,7 @@
 //! at emit (COI-383 S6); [`sink_phi_incomings`] schedules those defs late so
 //! overwrite is legal.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::cse::dce;
 use super::func::{MirFunc, resolve};
@@ -31,7 +31,7 @@ pub fn destprop(func: &mut MirFunc) -> usize {
 }
 
 fn destprop_once(func: &mut MirFunc) -> usize {
-    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut subst: HashMap<ValueId, ValueId> = HashMap::default();
     loop {
         let mut progressed = false;
         for block in &func.blocks {

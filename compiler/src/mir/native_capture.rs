@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::MirFunc;
 use crate::bodies::Label;
@@ -273,7 +273,7 @@ fn hoist_across_calls(bodies: &mut [NativeBody]) {
         return;
     }
     let mut preserves: HashSet<_> = bodies.iter().filter_map(|b| b.entry).collect();
-    let mut callers: HashMap<Label, Vec<Label>> = HashMap::new();
+    let mut callers: HashMap<Label, Vec<Label>> = HashMap::default();
     let mut writes = Vec::new();
     for body in bodies.iter() {
         let Some(entry) = body.entry else { continue };
@@ -394,7 +394,7 @@ pub fn ffi_use(bodies: &[NativeBody], strings: &[String]) -> (bool, Vec<String>)
     // The runtime written in Coil calls the C library, no library of the
     // program's.
     for b in bodies.iter().filter(|b| !common::is_runtime_body(&b.name)) {
-        let literals: std::collections::HashMap<super::ValueId, u32> = b
+        let literals: rustc_hash::FxHashMap<super::ValueId, u32> = b
             .mir
             .blocks
             .iter()

@@ -22,7 +22,7 @@
 //! allocation. The passes run before the deopt sites are drawn from the
 //! slot environments, which lose the values that go.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::cse::dce;
 use super::func::{Defs, MirFunc};
@@ -54,7 +54,7 @@ fn forget(func: &mut MirFunc, gone: &HashSet<ValueId>) {
 
 /// Every block that reads `v` (in an instruction or its terminator).
 fn user_blocks(func: &MirFunc, v: ValueId) -> HashSet<BlockId> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for b in &func.blocks {
         let in_insts = b.insts.iter().any(|i| i.operands().contains(&v));
         let in_term = b.term.as_ref().is_some_and(|t| term_reads(t, v));
@@ -165,7 +165,7 @@ fn thread_one(func: &mut MirFunc) -> bool {
                 local = false;
             }
         }
-        if !local || user_blocks(func, test) != HashSet::from([b]) {
+        if !local || user_blocks(func, test) != HashSet::from_iter([b]) {
             continue;
         }
         let maps: Vec<(BlockId, BlockId, HashMap<ValueId, ValueId>)> = [(none_from, taken), (some_from, not_taken)]
@@ -207,7 +207,7 @@ fn thread_one(func: &mut MirFunc) -> bool {
 }
 
 fn reachable(func: &MirFunc) -> HashSet<BlockId> {
-    let mut seen = HashSet::from([func.entry]);
+    let mut seen = HashSet::from_iter([func.entry]);
     let mut work = vec![func.entry];
     while let Some(b) = work.pop() {
         for s in func.block(b).term.as_ref().map(Terminator::succs).unwrap_or_default() {
@@ -222,7 +222,7 @@ fn reachable(func: &MirFunc) -> HashSet<BlockId> {
 /// `Word` casts heap → niche → heap read the heap word itself.
 fn forward_word_round_trips(func: &mut MirFunc) {
     let d = func.defs();
-    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut subst: HashMap<ValueId, ValueId> = HashMap::default();
     for (&v, (_, inst)) in &d {
         if let MirInst::Cast { kind: MirCastKind::Word, to: MirTy::HeapRef, src, .. } = inst
             && let Some((_, MirInst::Cast { kind: MirCastKind::Word, to: MirTy::NicheOpt, src: heap, .. })) = d.get(src)
@@ -359,7 +359,7 @@ fn split_object_phis(func: &mut MirFunc) -> usize {
             v.dedup();
             v
         };
-        let mut field_phis: HashMap<u32, (ValueId, Vec<(BlockId, ValueId)>)> = HashMap::new();
+        let mut field_phis: HashMap<u32, (ValueId, Vec<(BlockId, ValueId)>)> = HashMap::default();
         for &index in &indices {
             let ty = func.ty(loads.iter().find(|&&(_, i)| i == index).unwrap().0);
             let incoming: Option<Vec<(BlockId, ValueId)>> = fresh

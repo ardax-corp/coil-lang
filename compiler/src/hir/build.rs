@@ -15,7 +15,7 @@
 //! A construct the builder does not cover yet becomes
 //! [`HirKind::Unsupported`]; [`super::check::problems`] reports them.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use parser::ast::{
     AdjustOp, AssignOp, Contract, ContractKind, EnumConstructPayload, Expression, LetPattern, MatchArm,
@@ -41,7 +41,7 @@ use crate::typechecking::ty::{
 /// entry file); it prefixes body names and finds the checker's schemes.
 pub fn build_module<'a>(checker: &Checker, sidecar: &TypedSidecar, module_path: &str, ast: &'a Output<'a>) -> HirModule {
     let mut module = HirModule::default();
-    let mut invariants = HashMap::new();
+    let mut invariants = HashMap::default();
     class_invariants(ast, &mut invariants);
     let mut cx = Cx {
         checker,
@@ -305,12 +305,12 @@ impl BodyBuilder {
                 stray_muts: Vec::new(),
                 inline_scopes: Vec::new(),
             },
-            scopes: vec![HashMap::new()],
+            scopes: vec![HashMap::default()],
             outer: Vec::new(),
             ok_is_result: false,
             type_params: Vec::new(),
-            olds: HashMap::new(),
-            mut_marks: HashSet::new(),
+            olds: HashMap::default(),
+            mut_marks: HashSet::default(),
             key_name: None,
             generic: false,
         }
@@ -393,7 +393,7 @@ impl BodyBuilder {
                     _ => {}
                 }
             }
-            let mut consumed: HashSet<HirId> = HashSet::new();
+            let mut consumed: HashSet<HirId> = HashSet::default();
             for e in &self.body.exprs {
                 match &e.kind {
                     HirKind::Let { init: Some(v), .. } if self.mut_marks.contains(v) => {
@@ -475,7 +475,7 @@ impl BodyBuilder {
 /// an `Option` around a boxed `T`. Only when `g` is never assigned and every
 /// read of it is a call's callee.
 fn alias_generic_fn_calls(body: &mut HirBody, checker: &Checker) {
-    let mut aliases: HashMap<LocalId, HirId> = HashMap::new();
+    let mut aliases: HashMap<LocalId, HirId> = HashMap::default();
     for e in &body.exprs {
         if let HirKind::Let { local, init: Some(init) } = &e.kind
             && let HirKind::Global { name, .. } = &body.expr(*init).kind
@@ -488,7 +488,7 @@ fn alias_generic_fn_calls(body: &mut HirBody, checker: &Checker) {
     if aliases.is_empty() {
         return;
     }
-    let mut callees: HashMap<HirId, LocalId> = HashMap::new();
+    let mut callees: HashMap<HirId, LocalId> = HashMap::default();
     for e in &body.exprs {
         if let HirKind::Call { callee: Callee::Value(f), .. } = &e.kind
             && let HirKind::Local(l) = body.expr(*f).kind
@@ -1076,7 +1076,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
     /// built from `facts`, so any module can check them.
     fn checked_new(&mut self, b: &mut BodyBuilder, span: Span, made: HirId, facts: &ClassFacts, fname: &str) -> HirId {
         let ty = b.body.exprs[made.0 as usize].ty.clone();
-        b.scopes.push(HashMap::new());
+        b.scopes.push(HashMap::default());
         let this = b.local("self", ty.clone(), LocalKind::Let);
         let mut stmts = vec![self.synth(b, span, HirKind::Let { local: this, init: Some(made) }, Some(coil_ty::unit()))];
         for clause in &facts.clauses {
@@ -1323,7 +1323,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             Some(v) => v,
             None => self.synth(b, span, HirKind::Lit(Lit::Unit), Some(coil_ty::unit())),
         };
-        b.scopes.push(HashMap::new());
+        b.scopes.push(HashMap::default());
         let result = b.local("result", ret.clone(), LocalKind::Let);
         let mut stmts = vec![self.synth(b, span, HirKind::Let { local: result, init: Some(value) }, Some(coil_ty::unit()))];
         for c in ensures {
@@ -1741,7 +1741,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
                 b.body.contract_spans.extend(invariants.iter().map(|c| (c.span.start, c.span.end)));
                 let span = span_of(node);
                 let ty = b.body.exprs[made.0 as usize].ty.clone();
-                b.scopes.push(HashMap::new());
+                b.scopes.push(HashMap::default());
                 let this = b.local("self", ty.clone(), LocalKind::Let);
                 let mut stmts = vec![self.synth(b, span, HirKind::Let { local: this, init: Some(made) }, Some(coil_ty::unit()))];
                 for c in &invariants {
@@ -2067,7 +2067,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
 
     fn block(&mut self, b: &mut BodyBuilder, node: &Output<'_>, items: &[Output<'_>], scoped: bool) -> HirId {
         if scoped {
-            b.scopes.push(HashMap::new());
+            b.scopes.push(HashMap::default());
         }
         let mut stmts = Vec::with_capacity(items.len());
         for item in items {
@@ -2879,7 +2879,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         for (i, branch) in branches.iter().enumerate().rev() {
             match branch.1.as_ref() {
                 Expression::Branch(Some(cond), body) => {
-                    b.scopes.push(HashMap::new());
+                    b.scopes.push(HashMap::default());
                     let cond = self.expr(b, cond);
                     let cond = self.backing(b, cond);
                     let then = self.expr(b, body);
@@ -2915,7 +2915,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             // `while cond { body }` is `loop { if cond { body } else { break } }`.
             let cond = self.expr(b, iterable);
             let cond = self.backing(b, cond);
-            b.scopes.push(HashMap::new());
+            b.scopes.push(HashMap::default());
             let then = self.expr(b, body);
             b.scopes.pop();
             let brk = self.synth(b, span, HirKind::Break, Some(coil_ty::never()));
@@ -2931,7 +2931,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             .and_then(|id| self.sidecar.for_in(id).cloned())
             .or_else(|| self.checker.for_in_info_for_span(node.0.start, node.0.end).cloned());
         let item_ty = info.as_ref().map(|i| i.item_ty.clone());
-        b.scopes.push(HashMap::new());
+        b.scopes.push(HashMap::default());
         let pat = match (identifier, pattern) {
             (_, Some(p)) => self.let_pattern(b, p, item_ty.as_ref()),
             (Some(ident), None) => match peel(ident).1.as_ref() {
@@ -3323,7 +3323,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         let sty = self.ty_at(b, scrutinee);
         let mut out = Vec::with_capacity(arms.len());
         for arm in arms {
-            b.scopes.push(HashMap::new());
+            b.scopes.push(HashMap::default());
             let pat = self.pattern(b, &arm.pattern, sty.as_ref());
             let body = self.expr(b, &arm.body);
             b.scopes.pop();
@@ -3797,7 +3797,7 @@ fn runtime_types(body: &mut HirBody, checker: &Checker) {
             *ty = Some(erase_matrix_ty(&pruned));
         }
     };
-    let mut named: HashSet<HirId> = HashSet::new();
+    let mut named: HashSet<HirId> = HashSet::default();
     for e in &body.exprs {
         if let HirKind::Builtin { op: Builtin::TypeOf, args } = &e.kind {
             named.extend(args.iter().copied());

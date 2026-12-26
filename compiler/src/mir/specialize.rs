@@ -4,67 +4,126 @@ use crate::opt::OptimizeOptions;
 
 /// The MIR passes run on a body at `opts`' level: the folds, loop passes,
 /// SROA and the loop rewrites (`copy_until`, `byte_scan`, `bulk_push`,
-/// `vec_loops`). Both engines take this MIR (`native_capture`).
+/// `vec_loops`), then a CFG cleanup ([`crate::mir::cfg_simplify`]). Both
+/// engines take this MIR (`native_capture`).
+///
+/// Under `--opt-stats` each pass's time and hits go to the window's
+/// [`crate::OptStats::mir_passes`]; without it no clock is read.
 pub fn optimize_mir(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions) {
+    let mut p = Passes::new();
+    passes(func, opts, &mut p);
+    // Last, over what every pass left: one block for each run of
+    // single-entry jumps, no forwarding blocks, no `brif c, X, X`.
+    if opts.mir_fold && p.run(func, "cfg_simplify", crate::mir::cfg_simplify) > 0 {
+        check_after(func, "cfg_simplify");
+    }
+    p.finish();
+}
+
+/// What each MIR pass of one body cost, kept only under `--opt-stats`.
+struct Passes {
+    tally: Option<Vec<crate::opt::MirPassStat>>,
+}
+
+impl Passes {
+    fn new() -> Self {
+        Self { tally: crate::opt::mir_pass_timing().then(Vec::new) }
+    }
+
+    /// Run `pass` on `func`, timed when stats are on; its count.
+    fn run(&mut self, func: &mut crate::mir::MirFunc, name: &'static str, pass: fn(&mut crate::mir::MirFunc) -> usize) -> usize {
+        let Some(tally) = &mut self.tally else {
+            return pass(func);
+        };
+        let start = std::time::Instant::now();
+        let hits = pass(func);
+        let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let at = match tally.iter().position(|t| t.name == name) {
+            Some(at) => at,
+            None => {
+                tally.push(crate::opt::MirPassStat { name, ..Default::default() });
+                tally.len() - 1
+            }
+        };
+        let t = &mut tally[at];
+        t.ns += ns;
+        t.runs += 1;
+        t.changed = t.changed.max(usize::from(hits > 0));
+        hits
+    }
+
+    fn finish(self) {
+        if let Some(tally) = self.tally {
+            crate::opt::note_mir_body(&tally);
+        }
+    }
+}
+
+fn passes(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions, p: &mut Passes) {
     // `-O0` / `-Og` run none of these; `-O1` only the folds.
     if opts.mir_fold {
-        crate::mir::sccp(func);
+        p.run(func, "sccp", crate::mir::sccp);
         check_after(func, "sccp");
     }
     // A back edge that sets a flag the loop's test reads (`ended = true`)
     // leaves the loop there; SCCP then folds the flag out of the test.
-    if opts.mir_loop && crate::mir::thread_loop_exits(func) > 0 {
+    if opts.mir_loop && p.run(func, "thread_loop_exits", crate::mir::thread_loop_exits) > 0 {
         check_after(func, "thread_loop_exits");
-        crate::mir::sccp(func);
+        p.run(func, "sccp", crate::mir::sccp);
         check_after(func, "sccp");
     }
     if opts.mir_loop {
-        loop_opts(func);
+        loop_opts(func, p);
         // A nest walking memory across its rows walks along them instead;
         // the inner loop's row base is then invariant: hoist it.
-        if crate::mir::interchange_loops(func) > 0 {
+        if p.run(func, "interchange_loops", crate::mir::interchange_loops) > 0 {
             check_after(func, "interchange_loops");
-            loop_opts(func);
+            loop_opts(func, p);
         }
         // A branch on a flag the loop does not change picks one of two
         // copies of the loop, ahead of it; in each the flag is a constant.
-        if crate::mir::unswitch_loops(func) > 0 {
+        if p.run(func, "unswitch_loops", crate::mir::unswitch_loops) > 0 {
             check_after(func, "unswitch_loops");
-            loop_opts(func);
+            loop_opts(func, p);
         }
     }
     // A slot's copy-on-write check made twice in a block runs once, and a
     // loop's checks on what it does not change run ahead of it.
     // A unique check whose result is only read (a payload an inlined
     // lambda reads) is its source.
-    if opts.mir_fold && crate::mir::drop_read_only_uniques(func) > 0 {
+    if opts.mir_fold && p.run(func, "drop_read_only_uniques", crate::mir::drop_read_only_uniques) > 0 {
         check_after(func, "drop_read_only_uniques");
     }
     if opts.mir_loop {
-        let dropped = crate::mir::dedup_cow_checks(func);
+        let dropped = p.run(func, "dedup_cow_checks", crate::mir::dedup_cow_checks);
         check_after(func, "dedup_cow_checks");
-        if crate::mir::hoist_cow_checks(func) + dropped > 0 {
+        if p.run(func, "hoist_cow_checks", crate::mir::hoist_cow_checks) + dropped > 0 {
             check_after(func, "hoist_cow_checks");
-            loop_opts(func);
+            loop_opts(func, p);
         }
     }
     if opts.mir_fold {
-        crate::mir::instcombine(func);
+        p.run(func, "instcombine", crate::mir::instcombine);
         check_after(func, "instcombine");
-        crate::mir::destprop(func);
+        p.run(func, "destprop", crate::mir::destprop);
         check_after(func, "destprop");
     }
     if opts.mir_loop {
-        crate::mir::strength_reduce(func);
+        p.run(func, "strength_reduce", crate::mir::strength_reduce);
         check_after(func, "strength_reduce");
-        crate::mir::cse(func);
+        p.run(func, "cse", crate::mir::cse);
         check_after(func, "cse");
+        // `self.n = a; ...; self.n = b` in one block: the first store is
+        // never read.
+        if crate::mir::dead_field_stores(func) > 0 {
+            check_after(func, "dead_field_stores");
+        }
         // Values GVN shares across blocks make reads equal that were not
         // (`v[t + 1]` with `t + 1` computed again in a branch): a second
         // CSE shares those (#3099).
-        if crate::mir::gvn(func) > 0 {
+        if p.run(func, "gvn", crate::mir::gvn) > 0 {
             check_after(func, "gvn");
-            crate::mir::cse(func);
+            p.run(func, "cse", crate::mir::cse);
             check_after(func, "cse");
         } else {
             check_after(func, "gvn");
@@ -73,7 +132,7 @@ pub fn optimize_mir(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions) {
         // around `b.get(i)`, `if j + 2 < len` around `get(j)` and
         // `get(j + 2)`): its branch a jump. After CSE / GVN, which make the
         // test's `j + 2` and `len` the check's.
-        if crate::mir::range_fold(func) > 0 {
+        if p.run(func, "range_fold", crate::mir::range_fold) > 0 {
             check_after(func, "range_fold");
         }
     }
@@ -84,58 +143,100 @@ pub fn optimize_mir(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions) {
         check_after(func, "cond_fold");
     }
     // A fresh tuple read item by item (a flat wide field's) is its items.
-    if opts.mir_fold && crate::mir::forward_tuple_loads(func) > 0 {
+    if opts.mir_fold && p.run(func, "forward_tuple_loads", crate::mir::forward_tuple_loads) > 0 {
         check_after(func, "forward_tuple_loads");
     }
     // S2f: reuse the mutated array after StoreIndex (drop rematerialized Alloc).
-    crate::mir::sroa(func);
+    p.run(func, "sroa", crate::mir::sroa);
     check_after(func, "sroa");
     // An object made on each path into a φ and only read field by field
     // after it (`find_in(..) ?? new Span(..)`) is its fields' φs.
-    crate::mir::phi_sroa(func);
+    p.run(func, "phi_sroa", crate::mir::phi_sroa);
     check_after(func, "phi_sroa");
     // `a && b` joins on a `bool` φ: each way in branches for itself.
-    if opts.mir_fold && crate::mir::thread_bool_phis(func) > 0 {
+    if opts.mir_fold && p.run(func, "thread_bool_phis", crate::mir::thread_bool_phis) > 0 {
         check_after(func, "thread_bool_phis");
     }
     // A loop that pushes each byte until one stops it: a scan for the
     // stop (which `byte_scan` takes next) and one copy of the run.
-    if opts.mir_loop && crate::mir::copy_until(func) > 0 {
-        check_after(func, "copy_until");
+    let mut rewrote = 0;
+    if opts.mir_loop {
+        rewrote += p.run(func, "copy_until", crate::mir::copy_until);
+        if rewrote > 0 {
+            check_after(func, "copy_until");
+        }
     }
     // Early-exit byte loops skip 64 no-op iterations at a time. Their
     // range setup is invariant in any outer loop: hoist it.
-    if opts.mir_loop && crate::mir::byte_scan(func) > 0 {
-        loop_opts(func);
-        check_after(func, "byte_scan");
+    if opts.mir_loop {
+        let scans = p.run(func, "byte_scan", crate::mir::byte_scan);
+        if scans > 0 {
+            loop_opts(func, p);
+            check_after(func, "byte_scan");
+        }
+        rewrote += scans;
     }
     // Counted copy and fill loops run as one call.
-    if opts.mir_loop && crate::mir::bulk_push(func) > 0 {
-        check_after(func, "bulk_push");
+    if opts.mir_loop {
+        let bulk = p.run(func, "bulk_push", crate::mir::bulk_push);
+        if bulk > 0 {
+            check_after(func, "bulk_push");
+        }
+        rewrote += bulk;
     }
     // Counted map and reduce loops run 8 lanes at a time in one op.
-    if opts.mir_loop && crate::mir::vec_loops(func) > 0 {
-        check_after(func, "vec_loops");
+    if opts.mir_loop {
+        let vec = p.run(func, "vec_loops", crate::mir::vec_loops);
+        if vec > 0 {
+            check_after(func, "vec_loops");
+        }
+        rewrote += vec;
+    }
+    // The loop rewrites guard their fast paths with range tests on what
+    // they know (`0 >= 0`, `n <= n - 0`) and leave new preheaders between
+    // a `bool` join and the loop it enters: fold those and thread the
+    // joins again.
+    if rewrote > 0 && opts.mir_fold {
+        late_cleanup(func, p);
+    }
+    // A small join that only picks a number (`if x > n { x = n }`) computes
+    // both arms and picks with a select, which native code emits as a
+    // conditional move. Last, so the loop rewrites above still see the
+    // branches they match.
+    if opts.mir_fold && p.run(func, "form_selects", crate::mir::form_selects) > 0 {
+        check_after(func, "form_selects");
     }
     // Hints only: forward scans of pointer arrays prefetch ahead.
     if opts.mir_loop {
-        crate::mir::mark_prefetch_scans(func);
+        p.run(func, "mark_prefetch_scans", crate::mir::mark_prefetch_scans);
         check_after(func, "mark_prefetch_scans");
+    }
+}
+
+/// What a rewrite late in [`optimize_mir`] leaves to fold: constant
+/// compares and the branches on them, identities, and `bool` joins.
+fn late_cleanup(func: &mut crate::mir::MirFunc, p: &mut Passes) {
+    p.run(func, "sccp", crate::mir::sccp);
+    check_after(func, "sccp");
+    p.run(func, "instcombine", crate::mir::instcombine);
+    check_after(func, "instcombine");
+    if p.run(func, "thread_bool_phis", crate::mir::thread_bool_phis) > 0 {
+        check_after(func, "thread_bool_phis");
     }
 }
 
 /// The initial scalar passes: local CSE, trivial-φ copy
 /// forwarding (a loop-carried copy of an invariant reads as invariant),
 /// loop-invariant code motion, then CSE again over what moved together.
-fn loop_opts(func: &mut crate::mir::MirFunc) {
-    let removed = crate::mir::cse(func);
+fn loop_opts(func: &mut crate::mir::MirFunc, p: &mut Passes) {
+    let removed = p.run(func, "cse", crate::mir::cse);
     check_after(func, "cse");
-    let forwarded = crate::mir::destprop(func);
+    let forwarded = p.run(func, "destprop", crate::mir::destprop);
     check_after(func, "destprop");
-    let moved = crate::mir::licm(func);
+    let moved = p.run(func, "licm", crate::mir::licm);
     check_after(func, "licm");
     if removed > 0 || forwarded > 0 || moved > 0 {
-        crate::mir::cse(func);
+        p.run(func, "cse", crate::mir::cse);
         check_after(func, "cse");
     }
 }
