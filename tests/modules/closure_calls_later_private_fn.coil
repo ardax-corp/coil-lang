@@ -1,0 +1,15 @@
+// #3677: a closure that calls a private function declared further down in its
+// module is checked against that one, not one of the same name in a module
+// checked before.
+// @output a\none\ntwo\nmany\nparam\n
+use io::sync::println;
+use later_label_int::{show_block, show_int, show_param, show_value};
+use later_label_text::show_text;
+
+fn main() {
+    let _ = println(show_text());
+    let _ = println(show_int());
+    let _ = println(show_block());
+    let _ = println(show_value());
+    let _ = println(show_param());
+}

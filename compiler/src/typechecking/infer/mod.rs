@@ -832,6 +832,9 @@ pub struct Checker {
     /// Local names this module's `use`s import that name a macro of the
     /// providing module: no value binding is made up for them (#1203).
     macro_imports: HashSet<String>,
+    /// Built-in module -> the program's own file of that name, which no
+    /// `use` reaches (#3691).
+    hidden_modules: HashMap<String, std::path::PathBuf>,
     /// Test-body `?` sites that fail the case themselves, by operand span.
     test_try_sites: HashMap<(usize, usize), TestTry>,
     /// `?` sites whose error converts to the function's error type through

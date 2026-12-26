@@ -230,6 +230,10 @@ fn stackslots_size(func: &cranelift_codegen::ir::Function) -> u32 {
     end.div_ceil(8) * 8
 }
 
+/// Why a body that calls a refused one is refused: the callee's own reason
+/// is the one to report.
+pub const CALLS_REFUSED: &str = "calls a body native code cannot call";
+
 /// Bodies `COIL_NATIVE_REFUSE` (comma-separated names) leaves out, so a
 /// test can reach what a refusal does.
 fn forced_refusals(bodies: &[NativeBody]) -> HashMap<usize, String> {
@@ -2699,6 +2703,7 @@ fn fold_constant_branches(func: &mut cranelift_codegen::ir::Function) {
 struct ParamScratch {
     incoming: Vec<Incoming>,
     work: Vec<Block>,
+    regalloc: regalloc2::Ctx,
 }
 
 #[derive(Default)]
@@ -2723,7 +2728,7 @@ fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function, scratch: &m
     // Reachable blocks, and the edges into each block: (branch, which
     // destination). A block any other kind of branch reaches keeps its
     // parameters.
-    let ParamScratch { incoming, work } = scratch;
+    let ParamScratch { incoming, work, .. } = scratch;
     let n = func.dfg.num_blocks();
     if incoming.len() < n {
         incoming.resize_with(n, Incoming::default);
@@ -2803,17 +2808,7 @@ fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function, scratch: &m
                     continue;
                 };
                 for &(inst, ix) in edges {
-                    let mut call = match &func.dfg.insts[inst] {
-                        InstructionData::Jump { destination, .. } => *destination,
-                        InstructionData::Brif { blocks, .. } => blocks[ix],
-                        _ => unreachable!(),
-                    };
-                    call.remove(num, &mut func.dfg.value_lists);
-                    match &mut func.dfg.insts[inst] {
-                        InstructionData::Jump { destination, .. } => *destination = call,
-                        InstructionData::Brif { blocks, .. } => blocks[ix] = call,
-                        _ => unreachable!(),
-                    }
+                    remove_edge_arg(func, inst, ix, num);
                 }
                 func.dfg.remove_block_param(param);
                 func.dfg.change_to_alias(param, value);
@@ -2823,6 +2818,154 @@ fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function, scratch: &m
         if !changed {
             break;
         }
+    }
+}
+
+/// Remove each block parameter nothing reads but the parameters it is
+/// passed on to, with the ops that only compute one from another: lowering
+/// carries an array's view kind around every loop for a slow path that may
+/// change it, and where no later op asks for the kind the loop would keep
+/// it in a register, or spill and reload it every trip (#3688). It also
+/// kept a nested loop from rotating ([`rotate_loops`]): its exit read the
+/// header's parameter.
+///
+/// `scratch` holds the edges [`remove_trivial_params`] just found.
+fn remove_dead_params(func: &mut cranelift_codegen::ir::Function, scratch: &ParamScratch) {
+    use cranelift_codegen::ir::{BlockArg, InstructionData, Value, ValueDef};
+    let incoming = &scratch.incoming[..func.dfg.num_blocks()];
+    let removable = |b: Block| !incoming[b.as_u32() as usize].fixed;
+    if !func.layout.blocks().any(|b| removable(b) && func.dfg.num_block_params(b) != 0) {
+        return;
+    }
+    func.dfg.resolve_all_aliases();
+    let mut live = vec![false; func.dfg.num_values()];
+    let mut work: Vec<Value> = Vec::new();
+    fn mark(v: Value, live: &mut [bool], work: &mut Vec<Value>) {
+        if !std::mem::replace(&mut live[v.as_u32() as usize], true) {
+            work.push(v);
+        }
+    }
+    let pure = |func: &cranelift_codegen::ir::Function, i: cranelift_codegen::ir::Inst| {
+        let op = func.dfg.insts[i].opcode();
+        !(op.is_branch() || op.is_terminator() || op.is_call() || op.can_trap() || op.can_load() || op.can_store() || op.other_side_effects())
+    };
+    // What an op with an effect reads. A branch reads its condition; what
+    // it passes counts once the parameter does.
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            match &func.dfg.insts[i] {
+                InstructionData::Jump { .. } => {}
+                InstructionData::Brif { arg, .. } => mark(*arg, &mut live, &mut work),
+                _ if pure(func, i) => {}
+                _ => func.dfg.inst_values(i).for_each(|v| mark(v, &mut live, &mut work)),
+            }
+        }
+        if !removable(b) {
+            for &p in func.dfg.block_params(b) {
+                mark(p, &mut live, &mut work);
+            }
+        }
+    }
+    while let Some(v) = work.pop() {
+        match func.dfg.value_def(v) {
+            ValueDef::Result(i, _) if pure(func, i) => func.dfg.inst_values(i).for_each(|v| mark(v, &mut live, &mut work)),
+            ValueDef::Param(b, num) => {
+                for &(inst, ix) in &incoming[b.as_u32() as usize].edges {
+                    let dest = func.dfg.insts[inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)[ix];
+                    if let Some(BlockArg::Value(a)) = dest.args(&func.dfg.value_lists).nth(num) {
+                        mark(a, &mut live, &mut work);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let blocks: Vec<Block> = func.layout.blocks().collect();
+    let mut any = false;
+    for &b in blocks.iter().filter(|b| removable(**b)) {
+        for num in (0..func.dfg.num_block_params(b)).rev() {
+            let param = func.dfg.block_params(b)[num];
+            if live[param.as_u32() as usize] {
+                continue;
+            }
+            for &(inst, ix) in &incoming[b.as_u32() as usize].edges {
+                remove_edge_arg(func, inst, ix, num);
+            }
+            func.dfg.remove_block_param(param);
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    // The ops that read a parameter that went: nothing reads them.
+    for b in blocks {
+        let dead: Vec<_> = func.layout.block_insts(b).filter(|&i| pure(func, i) && func.dfg.inst_results(i).iter().all(|r| !live[r.as_u32() as usize])).collect();
+        for i in dead {
+            func.layout.remove_inst(i);
+        }
+    }
+}
+
+/// Give each block its own copy of the small integer constants it reads.
+/// The optimizer means to ([its rematerialization rule]), but a constant it
+/// has placed once and needs again somewhere the first does not reach is a
+/// copy that rule no longer knows: it stays in a register around the whole
+/// loop it was placed before, or on the stack, for a panic's exit alone
+/// (#3688).
+///
+/// [its rematerialization rule]: https://github.com/bytecodealliance/wasmtime/blob/main/cranelift/codegen/src/opts/remat.isle
+fn rematerialize_constants(func: &mut cranelift_codegen::ir::Function) {
+    use cranelift_codegen::cursor::{Cursor, FuncCursor};
+    use cranelift_codegen::ir::{InstructionData, Opcode, Value};
+    let mut args: Vec<Value> = Vec::new();
+    // Copies in the block at hand.
+    let mut copies: Vec<(Value, Value)> = Vec::new();
+    let mut pos = FuncCursor::new(func);
+    while let Some(block) = pos.next_block() {
+        copies.clear();
+        while let Some(inst) = pos.next_inst() {
+            args.clear();
+            args.extend(pos.func.dfg.inst_values(inst));
+            let mut changed = false;
+            for arg in &mut args {
+                let Some(def) = pos.func.dfg.value_def(*arg).inst() else { continue };
+                let small = matches!(pos.func.dfg.insts[def], InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } if i32::try_from(imm.bits()).is_ok());
+                if !small || pos.func.layout.inst_block(def) == Some(block) {
+                    continue;
+                }
+                *arg = match copies.iter().find(|(of, _)| of == arg) {
+                    Some(&(_, copy)) => copy,
+                    None => {
+                        let new = pos.func.dfg.clone_inst(def);
+                        pos.func.layout.insert_inst(new, inst);
+                        let copy = pos.func.dfg.first_result(new);
+                        copies.push((*arg, copy));
+                        copy
+                    }
+                };
+                changed = true;
+            }
+            if changed {
+                pos.func.dfg.overwrite_inst_values(inst, args.drain(..));
+            }
+        }
+    }
+}
+
+/// Take argument `num` off destination `ix` of the `jump` or `brif` `inst`.
+fn remove_edge_arg(func: &mut cranelift_codegen::ir::Function, inst: cranelift_codegen::ir::Inst, ix: usize, num: usize) {
+    use cranelift_codegen::ir::InstructionData;
+    let mut call = match &func.dfg.insts[inst] {
+        InstructionData::Jump { destination, .. } => *destination,
+        InstructionData::Brif { blocks, .. } => blocks[ix],
+        _ => unreachable!(),
+    };
+    call.remove(num, &mut func.dfg.value_lists);
+    match &mut func.dfg.insts[inst] {
+        InstructionData::Jump { destination, .. } => *destination = call,
+        InstructionData::Brif { blocks, .. } => blocks[ix] = call,
+        _ => unreachable!(),
     }
 }
 
@@ -3149,23 +3292,32 @@ fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_
     if !job.plain {
         fold_constant_branches(&mut ctx.func);
         remove_trivial_params(&mut ctx.func, scratch);
+        if !job.labels {
+            remove_dead_params(&mut ctx.func, scratch);
+        }
         if rotate_loops(&mut ctx.func) {
             remove_trivial_params(&mut ctx.func, scratch);
         }
     }
-    if let Err(e) = ctx.compile(isa, &mut plane) {
-        return Err((job.owner, format!("cranelift{}: {:?}", job.part, e.inner)));
-    }
-    let mut func = image::Func::of(job.id, ctx).ok_or((job.owner, "cranelift: no code".to_string()))?;
+    // `Context::compile`, with a pass between the optimizer and the backend.
+    let compiled = ctx.verify_if(isa).and_then(|()| ctx.optimize(isa, &mut plane)).and_then(|()| {
+        if !job.plain {
+            rematerialize_constants(&mut ctx.func);
+        }
+        isa.compile_function(&ctx.func, &ctx.domtree, &mut scratch.regalloc, ctx.want_disasm, &mut plane)
+    });
+    let code = match compiled {
+        Ok(code) => code.apply_params(&ctx.func.params),
+        Err(e) => return Err((job.owner, format!("cranelift{}: {e:?}", job.part))),
+    };
+    let mut func = image::Func::compiled(job.id, &ctx.func, &code);
     if job.count_spills
-        && let Some(disasm) = ctx.compiled_code().and_then(|c| c.vcode.as_deref())
+        && let Some(disasm) = code.vcode.as_deref()
     {
         let (spills, reloads) = count_spill_moves(disasm, stackslots_size(&ctx.func));
         func.spills = Some((job.owner, job.part, spills, reloads));
     }
-    if !job.locs.is_empty()
-        && let Some(code) = ctx.compiled_code()
-    {
+    if !job.locs.is_empty() {
         let base = ctx.func.params.base_srcloc();
         func.lines = code
             .buffer
@@ -3180,14 +3332,10 @@ fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_
             })
             .collect();
     }
-    if let Some(code) = ctx.compiled_code()
-        && let Ok(Some(cranelift_codegen::isa::unwind::UnwindInfo::SystemV(frame))) = code.create_unwind_info(isa)
-    {
+    if let Ok(Some(cranelift_codegen::isa::unwind::UnwindInfo::SystemV(frame))) = code.create_unwind_info(isa) {
         func.frame = Some(frame);
     }
-    if job.labels
-        && let Some(code) = ctx.compiled_code()
-    {
+    if job.labels {
         func.labels = label_ranges(isa, &code.value_labels_ranges);
     }
     Ok(func)
@@ -3293,7 +3441,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
         }
         for i in bad {
             ok.remove(&i);
-            refused.push((bodies[i].name.clone(), "calls a body native code cannot call".to_string()));
+            refused.push((bodies[i].name.clone(), CALLS_REFUSED.to_string()));
         }
     }
     let drop_polls = drop_polls(bodies, &ok);
@@ -17891,6 +18039,74 @@ mod tests {
         let lines = "  movq %rax, <offset:1>+8(%rsp)\n  movq %rax, <offset:1>+0x10(%rsp)\n  movq <offset:1>+0x18(%rsp), %rcx\n  leaq <offset:1>+0x20(%rsp), %rax\n  movq <offset:1>+(%rsp), %rdx\n";
         assert_eq!(count_spill_moves(lines, 16), (1, 1));
         assert_eq!(count_spill_moves(lines, 0), (2, 2));
+    }
+
+    /// A loop parameter only the next trip reads goes, with the op that
+    /// steps it; one the loop's result reads stays, and so does one a trap
+    /// depends on.
+    #[test]
+    fn a_loop_drops_a_parameter_nothing_reads() {
+        use cranelift_codegen::ir::{AbiParam, InstBuilder, TrapCode, condcodes::IntCC, types::I64};
+        let isa = jit_isa().unwrap();
+        let mut func = cranelift_codegen::ir::Function::new();
+        func.signature.params = vec![AbiParam::new(I64)];
+        func.signature.returns = vec![AbiParam::new(I64)];
+        let mut fbc = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut func, &mut fbc);
+        let (entry, head, body, out) = (b.create_block(), b.create_block(), b.create_block(), b.create_block());
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let n = b.block_params(entry)[0];
+        let zero = b.ins().iconst(I64, 0);
+        // Counter, sum, unused, divisor.
+        b.ins().jump(head, &[zero.into(), zero.into(), zero.into(), n.into()]);
+        b.switch_to_block(head);
+        let p: Vec<_> = (0..4).map(|_| b.append_block_param(head, I64)).collect();
+        let more = b.ins().icmp(IntCC::SignedLessThan, p[0], n);
+        b.ins().brif(more, body, &[], out, &[]);
+        b.switch_to_block(body);
+        let i = b.ins().iadd_imm_s(p[0], 1);
+        let sum = b.ins().iadd(p[1], i);
+        let unused = b.ins().iadd_imm_s(p[2], 3);
+        b.ins().trapz(p[3], TrapCode::unwrap_user(1));
+        let divisor = b.ins().iadd_imm_s(p[3], 1);
+        b.ins().jump(head, &[i.into(), sum.into(), unused.into(), divisor.into()]);
+        b.switch_to_block(out);
+        b.ins().return_(&[p[1]]);
+        b.seal_all_blocks();
+        b.finalize(isa.frontend_config());
+        let mut scratch = ParamScratch::default();
+        remove_trivial_params(&mut func, &mut scratch);
+        remove_dead_params(&mut func, &scratch);
+        cranelift_codegen::verify_function(&func, &*isa).unwrap();
+        assert_eq!(func.dfg.block_params(head), [p[0], p[1], p[3]]);
+        assert!(func.layout.block_insts(body).all(|i| func.dfg.inst_results(i) != [unused]));
+    }
+
+    /// A block reads its own copy of a small constant another block made,
+    /// one copy however often; a wide one stays shared.
+    #[test]
+    fn a_block_gets_its_own_copy_of_a_small_constant() {
+        use cranelift_codegen::ir::{AbiParam, InstBuilder, types::I64};
+        let isa = jit_isa().unwrap();
+        let mut func = cranelift_codegen::ir::Function::new();
+        func.signature.returns = vec![AbiParam::new(I64); 3];
+        let mut fbc = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut func, &mut fbc);
+        let (entry, next) = (b.create_block(), b.create_block());
+        b.switch_to_block(entry);
+        let small = b.ins().iconst(I64, 1);
+        let wide = b.ins().iconst(I64, 1 << 40);
+        b.ins().jump(next, &[]);
+        b.switch_to_block(next);
+        let ret = b.ins().return_(&[small, wide, small]);
+        b.seal_all_blocks();
+        b.finalize(isa.frontend_config());
+        rematerialize_constants(&mut func);
+        cranelift_codegen::verify_function(&func, &*isa).unwrap();
+        let read: Vec<_> = func.dfg.inst_values(ret).collect();
+        let home = |v| func.layout.inst_block(func.dfg.value_def(v).unwrap_inst());
+        assert_eq!((home(read[0]), read[1], read[2]), (Some(next), wide, read[0]));
     }
 
     /// [`COIL_RT_UNITS`] and [`COIL_RT_UNITS_LEN`] name the table

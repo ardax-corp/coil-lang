@@ -246,6 +246,10 @@ fn jitted_code(bodies: &[compiler::native_mir::NativeBody], pcs: &std::collectio
             }
         }
     }
+    // A test that reaches one fails with no reason of its own (#3676).
+    for (name, why) in program.refused.iter().filter(|(_, why)| why != coil_native::CALLS_REFUSED) {
+        eprintln!("error: {file}: `{name}` has no native code: {why}");
+    }
     if let Some(path) = report {
         report_spills(&path, file, &program.spills);
     }

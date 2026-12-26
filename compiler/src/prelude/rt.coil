@@ -4053,6 +4053,11 @@ comptime if target::os() == "wasi" {
 
     #[no_alloc]
     fn wasi_write(int fd, int buf, int n) -> int {
+        // A closed stream's: `EBADF`, whatever the host says of a number
+        // that is no descriptor (Node: an invalid argument).
+        if fd < 0 {
+            return wasi_errno(8);
+        }
         let v = wasi_io(buf, n);
         let e = wasi_fd_write(fd, v, 1, wrapping_add(v, 8));
         if e != 0 {
@@ -4063,6 +4068,9 @@ comptime if target::os() == "wasi" {
 
     #[no_alloc]
     fn wasi_read(int fd, int buf, int n) -> int {
+        if fd < 0 {
+            return wasi_errno(8);
+        }
         let v = wasi_io(buf, n);
         let e = wasi_fd_read(fd, v, 1, wrapping_add(v, 8));
         if e != 0 {
@@ -18432,7 +18440,8 @@ fn x_failed(int ctx) -> bool {
 // A thread's own copy of `w`, with an owner. Strings, handles and what
 // other threads name already are taken by pointer. `mode` 1: one of the
 // spawner's statics, whose streams the copy opens again (a standard one)
-// or leaves unusable. `mode` 2: a `thread::Shared`'s value, all of it
+// or leaves unusable, and whose `drop`s stay the spawner's to run: the
+// copy never does. `mode` 2: a `thread::Shared`'s value, all of it
 // copied and never freed. What goes with this thread's job is copied,
 // whatever it is.
 #[no_alloc]
@@ -18534,6 +18543,10 @@ fn x_copy(int ctx, int w, int mode, int depth) -> int {
         store8(f, load8(f) | LAYOUT_FLAG_FINALIZED);
         rc(ctx, c, 1);
         return 0;
+    }
+    if mode == 1 && (k == KIND_INSTANCE || k == KIND_ENUM) {
+        let f = wrapping_add(c, LAYOUT_HEADER_FLAGS);
+        store8(f, load8(f) | LAYOUT_FLAG_FINALIZED);
     }
     if mode == 2 {
         let _ = frozen(c);

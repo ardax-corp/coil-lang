@@ -222,6 +222,26 @@ fn tasks_take_turns() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A closed standard stream answers `AlreadyClosed` as it does natively,
+/// here and in a job whose static is a copy of it (#3689).
+#[test]
+fn a_closed_stream_is_already_closed() {
+    let Some(node) = node() else { return };
+    let dir = scratch("closed");
+    let file = dir.join("app.coil");
+    std::fs::write(
+        &file,
+        "use io::sync::println;\nuse io::{close, read, stdin, stdout, write, IoError, Stream};\nuse string::to_bytes;\nuse thread::{join, spawn};\n\nstatic let SHUT: Stream = stdout();\n\nfn kind<T>(Result<T, IoError> r) -> string {\n    return match r {\n        Result::Ok(_) => \"open\",\n        Result::Err(IoError::AlreadyClosed) => \"closed\",\n        Result::Err(_) => \"other\",\n    };\n}\n\nfn job() -> string {\n    return kind(write(SHUT, to_bytes(\"\")));\n}\n\nfn in_job() -> string {\n    return match spawn(job) {\n        Result::Ok(t) => match join(t) {\n            Result::Ok(s) => s,\n            Result::Err(_) => \"join failed\",\n        },\n        Result::Err(_) => \"spawn failed\",\n    };\n}\n\nfn main() {\n    let _ = println(in_job());\n    let _ = close(SHUT);\n    let _ = println(job());\n    let _ = println(in_job());\n    let from = stdin();\n    let _ = close(from);\n    let _ = println(kind(read(from, to_bytes(\"1234\"))));\n}\n",
+    )
+    .unwrap();
+    let module = dir.join("app.wasm");
+    let made = package(&file, &module);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let got = run_module(&node, &module, &dir);
+    assert_eq!(text(&got.stdout), "open\nclosed\nclosed\nclosed\n", "{}", text(&got.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the module cannot run stops the package, with the list: nothing
 /// falls back to an interpreter it does not have.
 #[test]

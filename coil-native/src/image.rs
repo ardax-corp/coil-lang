@@ -62,9 +62,13 @@ pub(crate) struct Func {
 impl Func {
     /// Function `id`, which `ctx` just compiled.
     pub(crate) fn of(id: FuncId, ctx: &cranelift_codegen::Context) -> Option<Self> {
-        let code = ctx.compiled_code()?;
-        let relocs = code.buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, id)).collect();
-        Some(Self::raw(id, u64::from(code.buffer.min_alignment), code.code_buffer().to_vec(), relocs))
+        Some(Self::compiled(id, &ctx.func, ctx.compiled_code()?))
+    }
+
+    /// Function `id`: `func`, compiled to `code`.
+    pub(crate) fn compiled(id: FuncId, func: &cranelift_codegen::ir::Function, code: &cranelift_codegen::CompiledCode) -> Self {
+        let relocs = code.buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, func, id)).collect();
+        Self::raw(id, u64::from(code.buffer.min_alignment), code.code_buffer().to_vec(), relocs)
     }
 
     /// Function `id`: `bytes` at `align`, with `relocs`.
