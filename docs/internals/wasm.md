@@ -25,7 +25,7 @@ Release builds publish it as `coil-wasm32-wasip1.wasm` (edge and `v*` tags).
 | Engine | The MIR interpreter runs comptime, and programs and `coil test` unless the host loads compiled code ("Compiled code in the playground" below): no native code, and no fibers, so generators and tasks park their frames on the heap ([mir-interp.md](mir-interp.md), step 7). A `.ccoil` holds every body's MIR. |
 | `Value` | The word is a `u64`, not a pointer: wasm32 pointers are 32 bits, and ints and floats need all 64. `Value::bits()` reads the whole word on every target; build a `Value` from a `u64` with `Value::from(u64)`, never through `as *mut u8`. |
 | FFI | No dynamic libraries (`machine/src/ffi/nolib.rs` stands in for libloading). A packaged program calls C linked into its module: the C library and `--link-static` libraries ("Linking C" below). Loading any other library fails. |
-| Threads | No OS threads (no `atomics` target feature). The reactor starts no workers (`reactor::NO_THREADS`): `join`, a `recv` on an empty channel and the end of `main` run queued `thread::spawn` jobs on the current thread. A spawned thread therefore runs when something waits for it, not at once; output interleaving differs from native. A wait nothing can satisfy fails (`JoinFailed`, `Disconnected`) instead of hanging. Auto-par runs sequentially. |
+| Threads | No OS threads, except in a program packaged for `wasm32-wasip1-threads` ("Threads" below). The reactor starts no workers (`host_threads::TARGET_NO_THREADS`): `join`, a `recv` on an empty channel and the end of `main` run queued `thread::spawn` jobs on the current thread. A spawned thread therefore runs when something waits for it, not at once; output interleaving differs from native. A wait nothing can satisfy fails (`JoinFailed`, `Disconnected`) instead of hanging. Auto-par runs sequentially. |
 | Tasks | Work as natively: tasks share one thread anyway. A task cannot wait under a native callback (an `extern` callback, say): it panics. |
 | Sockets | `io::net` calls fail with `IoError::Other` (WASI preview 1 has no sockets). |
 | Files | Work against whatever the WASI host preopens. Symlinks are not supported. |
@@ -202,6 +202,34 @@ Without `coil_wasm_drive_frames` (wasmtime, a plain WASI host), and in
 every other runtime, `next_frame` yields as `task::yield_now` does and
 `main` runs to its end. `scripts/wasm/frames_host.mjs` drives
 `scripts/wasm/frames.coil` as a page would, in `scripts/wasm_package_smoke.sh`.
+
+### Threads
+
+`coil package --target wasm32-wasip1-threads` (#3519) packages for WASI
+hosts that run wasi-threads: each thread is a new instance of the module on
+one shared memory, started through `wasi.thread-spawn`. Its runner is
+`coil-embed` built for that triple (the `wasm32-wasip1-threads` kit). The
+runner imports a shared memory and its stack and thread-local block are per
+instance, as rustc's target sets them up; wasm globals are per instance too,
+so compiled code's globals need nothing more. `machine/build.rs` sets
+`cfg(coil_wasm_threads)` for the triple (stable rustc reports no
+`target_feature = "atomics"` there), and with it the reactor starts its
+workers as natively. Without `COIL_MAX_WORKER_THREADS` the pool has 2
+workers, since WASI reports one core.
+
+Packaging can't add an active data segment to a shared memory, since every
+new instance would copy it again over live data. The package goes in as a
+passive segment, and a new start function copies it in once, guarded by a
+word past it (an atomic compare-exchange), then calls the runner's own start
+function (its `__wasm_init_memory`). The code generator reads the runner's
+data from its passive segments through where that function copies them
+(`Runner::passive_addresses`).
+
+Not yet on this target: linking C (`--link-static`, `extern "c"`) and
+`--runtime coil`, both refused. wasmtime runs it with `-W threads=y
+-S threads=y` up to version 39; the command line of 51 refuses `-S threads`.
+`scripts/wasm/threads_parity.py` (CI's `wasm codegen parity` job) runs the
+tests that use threads on it against the build without threads.
 
 ### Emscripten
 
