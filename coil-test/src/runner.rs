@@ -126,6 +126,9 @@ pub enum Engine {
     Native,
     /// The MIR interpreter (`docs/internals/mir-interp.md`).
     Mir,
+    /// Native code on the runtime written in Coil, each case a process of
+    /// its own (`--runtime coil`, [`crate::coil_runtime`]).
+    Coil,
 }
 
 impl Engine {
@@ -1108,8 +1111,35 @@ fn note_compiler_panics() {
     });
 }
 
+/// A file's cases on the runtime written in Coil ([`crate::coil_runtime`]):
+/// `cases` in run order, each by its entry; `main`: the program has one.
+#[cfg(not(target_family = "wasm"))]
+fn coil_prepared(pipeline: &Pipeline, constants: Vec<u64>, bodies: &[compiler::native_mir::NativeBody], display: &str, cases: Vec<(String, u32)>, main: bool) -> Compiled {
+    if cases.is_empty() && !main {
+        return Compiled::Decided(false, Some(format!("> Test \"{display}\" failed (no `main` to start on the Coil runtime)")));
+    }
+    let archive = match crate::coil_runtime::archive(pipeline, constants, bodies) {
+        Ok(a) => a,
+        Err(why) => return Compiled::Decided(false, Some(format!("> Test \"{display}\" failed ({why})"))),
+    };
+    // A case's wrapper has the number of its body, `__zs_test_<n>`.
+    let debug = pipeline.program_debug_full();
+    let number = |entry: u32| {
+        let name = debug.fn_symbols.iter().find(|f| f.body_id == entry)?.name.as_str();
+        name.strip_prefix(compiler::TEST_CASE_BODY)?.parse::<usize>().ok()
+    };
+    let (cases, expect_ok_result) = match cases.is_empty() {
+        true => (vec![(display.to_string(), None)], false),
+        false => (cases.into_iter().map(|(name, entry)| (name, number(entry))).collect(), true),
+    };
+    Compiled::Coil(Box::new(crate::coil_runtime::CoilPrepared { archive, cases, expect_ok_result }))
+}
+
 /// A test file's compile result.
 pub(crate) enum Compiled {
+    /// Its cases, to run on the runtime written in Coil.
+    #[cfg(not(target_family = "wasm"))]
+    Coil(Box<crate::coil_runtime::CoilPrepared>),
     /// The file's verdict is its compile (`compile_fail/`, errors, a file
     /// without cases or `main` run from the top): `(ok, message)`.
     Decided(bool, Option<String>),
@@ -1185,6 +1215,7 @@ pub(crate) fn compile_test_file(
         }
     }
     pipeline.set_include_tests(true);
+    pipeline.set_test_wrappers(options.engine == Engine::Coil);
     pipeline.set_contract_runs(options.contract_runs);
     if let Some(cov) = &options.coverage {
         // Keep never-called project functions so they report as uncovered.
@@ -1213,7 +1244,12 @@ pub(crate) fn compile_test_file(
         pipeline.compile_src_from_file(&display)
     }));
     COMPILING.with(|c| *c.borrow_mut() = None);
+    let mut coil_bodies = None;
     let native = match &compiled {
+        Ok(Ok(_)) if native && options.engine == Engine::Coil => {
+            coil_bodies = Some(compiler::native_mir::take_native_capture());
+            (None, None)
+        }
         Ok(Ok(_)) if native => native_code(&pipeline, &display, options.engine, options.coverage.is_some()),
         _ => {
             let _ = compiler::native_mir::take_native_capture();
@@ -1270,6 +1306,13 @@ pub(crate) fn compile_test_file(
         return Compiled::Nothing;
     }
     let main = pipeline.main_offset();
+
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(bodies) = coil_bodies {
+        return coil_prepared(&pipeline, constants, &bodies, &display, cases, main.is_some());
+    }
+    #[cfg(target_family = "wasm")]
+    let _ = coil_bodies;
 
     if cases.is_empty() && main.is_none() {
         let strings = pipeline.strings().to_vec();
@@ -1450,7 +1493,8 @@ fn start_file(run: &Run<'_>, dispatch: Dispatch, target: &Target) -> PendingFile
             expected_output: None,
         }
     };
-    if target.docs && !is_compile_fail(path) {
+    // Doc examples run on the Rust runtime's harness only.
+    if target.docs && !is_compile_fail(path) && run.options.engine != Engine::Coil {
         file.cases.extend(doc_cases(run, dispatch, path, !target.compile));
     }
     file
@@ -1483,6 +1527,8 @@ fn compile_and_start(run: &Run<'_>, dispatch: Dispatch, path: &Path) -> PendingF
                 expected_output: None,
             };
         }
+        #[cfg(not(target_family = "wasm"))]
+        Compiled::Coil(prepared) => return coil_file(run, path, diagnostics, &prepared),
         Compiled::Ready(prepared) => prepared,
     };
     let lines = run.coverage.map(|cov| {
@@ -1511,6 +1557,39 @@ fn compile_and_start(run: &Run<'_>, dispatch: Dispatch, path: &Path) -> PendingF
         cases,
         lines,
         expected_output,
+    }
+}
+
+/// A file's cases run on the runtime written in Coil, one process each.
+#[cfg(not(target_family = "wasm"))]
+fn coil_file(run: &Run<'_>, path: &Path, diagnostics: Captured, prepared: &crate::coil_runtime::CoilPrepared) -> PendingFile {
+    let runs = crate::coil_runtime::run_cases(prepared, run.options.wall_timeout);
+    let cases = prepared
+        .cases
+        .iter()
+        .zip(runs)
+        .map(|((name, _), r)| {
+            let mut output = r.stdout.clone();
+            output.extend_from_slice(&r.stderr);
+            PendingCase {
+                name: name.clone(),
+                state: CaseState::Done(TestReport { passed: r.passed, reason: r.reason, hits: None, steps: 0, timed_out: r.timed_out }),
+                output: Arc::new(Mutex::new(output)),
+                stdout: Arc::new(Mutex::new(r.stdout)),
+                stderr: Arc::new(Mutex::new(r.stderr)),
+                kind: CaseKind::Test,
+                watch: None,
+            }
+        })
+        .collect();
+    PendingFile {
+        path: path.to_path_buf(),
+        display: path.display().to_string(),
+        diagnostics,
+        verdict: None,
+        cases,
+        lines: None,
+        expected_output: std::fs::read_to_string(path).ok().and_then(|src| declared_output(&src)),
     }
 }
 

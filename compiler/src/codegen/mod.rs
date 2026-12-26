@@ -442,6 +442,8 @@ pub struct Compiler {
     /// are stripped before typecheck/codegen. Set true for `coil test`
     /// or `compile --include-tests`.
     include_tests: bool,
+    /// See [`Compiler::set_test_wrappers`].
+    test_wrappers: bool,
     /// Generated contract test cases (`Pipeline::set_contract_runs`): case
     /// name to the function it calls, for the effect gate at `TestCase`.
     contract_cases: HashMap<String, String>,
@@ -886,6 +888,7 @@ impl Default for Compiler {
             test_cases: Vec::new(),
             user_main_defined: false,
             include_tests: false,
+            test_wrappers: false,
             contract_cases: HashMap::default(),
             skipped_contract_cases: HashSet::default(),
             keep_fns_in: None,

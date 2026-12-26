@@ -61,7 +61,19 @@ pub struct Plan {
 
 /// The body `f` split at its park sites, or `None` when it has none.
 pub fn plan(f: &MirFunc, callees: &[Callee], by_label: &HashMap<Label, usize>) -> Option<Plan> {
-    if !f.blocks.iter().flat_map(|b| &b.insts).any(|x| parks_at(x, callees, by_label)) {
+    plan_at(f, |x| parks_at(x, callees, by_label))
+}
+
+/// A generator's body split at its yields, the only ops that park on the
+/// runtime written in Coil: a resume there is a call, which returns when
+/// the generator yields.
+pub fn plan_yields(f: &MirFunc) -> Option<Plan> {
+    plan_at(f, |x| matches!(x, MirInst::Yield { .. }))
+}
+
+/// The body `f` split at the ops `parks_at` names.
+fn plan_at(f: &MirFunc, parks_at: impl Fn(&MirInst) -> bool) -> Option<Plan> {
+    if !f.blocks.iter().flat_map(|b| &b.insts).any(&parks_at) {
         return None;
     }
     let mut g = f.clone();
@@ -71,7 +83,7 @@ pub fn plan(f: &MirFunc, callees: &[Callee], by_label: &HashMap<Label, usize>) -
     // Each block that became more: its id, and its last part's.
     let mut renamed: HashMap<BlockId, BlockId> = HashMap::new();
     for b in std::mem::take(&mut g.blocks) {
-        let ks: Vec<usize> = b.insts.iter().enumerate().filter(|(_, x)| parks_at(x, callees, by_label)).map(|(k, _)| k).collect();
+        let ks: Vec<usize> = b.insts.iter().enumerate().filter(|(_, x)| parks_at(x)).map(|(k, _)| k).collect();
         if ks.is_empty() {
             blocks.push(b);
             continue;

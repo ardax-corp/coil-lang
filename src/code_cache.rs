@@ -28,12 +28,27 @@ pub fn dir() -> Option<PathBuf> {
 
 /// The key of the code for `section`, a program's MIR section.
 pub fn key(section: &[u8]) -> Option<String> {
+    key_of(b"", section)
+}
+
+/// The key of the module that runs the archive `archive` on the runtime
+/// written in Coil, in this process (`--runtime coil`): the runtime's source
+/// is part of the compiler build, the memory strategy and its hooks part of
+/// the archive.
+pub fn coil_key(archive: &[u8]) -> Option<String> {
+    key_of(b"coil-runtime", archive)
+}
+
+fn key_of(kind: &[u8], section: &[u8]) -> Option<String> {
     let mut h = Sha256::new();
     let mut part = |bytes: &[u8]| {
         h.update((bytes.len() as u64).to_le_bytes());
         h.update(bytes);
     };
     part(&FORMAT.to_le_bytes());
+    if !kind.is_empty() {
+        part(kind);
+    }
     part(coil_build_id::BUILD_ID.as_bytes());
     part(coil_native::image_fingerprint().ok()?.as_bytes());
     part(section);

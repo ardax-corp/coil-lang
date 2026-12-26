@@ -274,12 +274,13 @@ pub fn rt_source() -> &'static str {
             src = src.replace(&format!("MSG_{name}"), &k.to_string());
         }
         // `layout(which)` is a constant of the build, so an entry read by a
-        // number only the program knows takes a function of them all.
+        // number only the program knows takes a function of them all; an
+        // unknown one is -1, as `machine::layout_value` says.
         src.push_str("\n#[no_alloc]\nfn layout_value(int i) -> int {\n");
         for k in 0..common::memory_layout::ENTRIES {
             src.push_str(&format!("    if i == {k} {{ return layout({k}); }}\n"));
         }
-        src.push_str("    return 0;\n}\n");
+        src.push_str("    return -1;\n}\n");
         src
     });
     SOURCE.as_str()
@@ -308,6 +309,15 @@ std::thread_local! {
     static RT_HOOKED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
+static RT_COUNT_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Compile the runtime written in Coil with its check of the counts at the
+/// program's end (`COUNT_CHECK` in `rt.coil`), from the next
+/// [`set_rt_strategy`] on.
+pub fn set_rt_count_check(on: bool) {
+    RT_COUNT_CHECK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The runtime this thread compiles next is for a program under `memory`
 /// and calls its strategy's `hooks` (their qualified names, [`RT_HOOKS`]).
 /// A `library`'s heap may be the host's memory.
@@ -315,6 +325,9 @@ pub fn set_rt_strategy(memory: common::MemoryStrategy, hooks: &[&str], library: 
     let policy = crate::bootstrap_memory_capabilities(memory);
     let mut on: Vec<&str> = RT_HOOKS.iter().filter(|(name, _)| hooks.iter().any(|h| h.rsplit("::").next() == Some(name))).map(|(_, flag)| *flag).collect();
     on.dedup();
+    if RT_COUNT_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
+        on.push("COUNT_CHECK");
+    }
     if !policy.counts {
         on.push("KEEPS_ALL");
     }

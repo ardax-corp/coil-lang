@@ -359,6 +359,9 @@ fn main() {
 /// Native code makes an arena region's objects in the region's chunks,
 /// from source and from an archive (which records the region's
 /// allocations in its MIR section, step 4c).
+/// The cursors are the Rust runtime's: the runtime written in Coil makes a
+/// region's objects in its own chunks (`region_slot` in `rt.coil`) and
+/// leaves the heap's cursors spent, so this runs on the Rust runtime.
 #[test]
 fn native_code_bumps_a_regions_objects_into_its_chunks() {
     let dir = std::env::temp_dir().join(format!("coil-memory-{}-region", std::process::id()));
@@ -366,12 +369,12 @@ fn native_code_bumps_a_regions_objects_into_its_chunks() {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join("region.coil");
     std::fs::write(&file, REGION_CURSORS).expect("write source");
-    let out = ok(coil(&["--allow-memory".as_ref(), file.as_os_str()]), "run");
+    let out = ok(coil(&["--allow-memory".as_ref(), "--runtime".as_ref(), "rust".as_ref(), file.as_os_str()]), "run");
     assert_eq!(out.trim(), "4950 true 0");
     let archive = file.with_extension("ccoil");
     let compile: [&std::ffi::OsStr; 5] = ["compile".as_ref(), "--allow-memory".as_ref(), file.as_os_str(), "-o".as_ref(), archive.as_os_str()];
     ok(coil(&compile), "compile");
-    let run = Command::new(coil_bin()).arg("run").arg(&archive).output().expect("spawn coil run");
+    let run = Command::new(coil_bin()).arg("run").arg(&archive).args(["--runtime", "rust"]).output().expect("spawn coil run");
     assert_eq!(ok(run, "run").trim(), "4950 true 0");
 }
 

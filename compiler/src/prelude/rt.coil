@@ -125,6 +125,20 @@ const HOOK_KEEP = false;
 
 const HOOK_WALK = false;
 
+// A check of the counts at the program's end, for `coil test --runtime coil`
+// in the rc-check cells (`compiler::macros::set_rt_count_check`): a live
+// object whose count is 0 or past its range is reported, and the program
+// fails.
+const COUNT_CHECK = false;
+
+// What `run_owed` runs: object `o`'s `drop`, the close of generator `o`,
+// or what generator `o` owes as its last owner lets go (`coro_free`).
+const OWED_DROP = 0;
+
+const OWED_CLOSE = 1;
+
+const OWED_FREE = 2;
+
 // The strategy counts nothing and frees nothing (`none`), and whether what
 // a thread's job makes goes when the job ends (also under the arena).
 const KEEPS_ALL = false;
@@ -3192,6 +3206,9 @@ const RT_REGION_MASK = 3488;
 
 const RT_REGION_SPARE = 3496;
 
+// `COUNT_CHECK`: 1 once a panic was reported (`finish`).
+const RT_PANICKED = 3504;
+
 // The number of this thread (`HEADER_OWNER`; 0: one past the last), and how
 // many the heap's threads took (`main`'s state).
 const RT_NUMBER = 3472;
@@ -3671,6 +3688,1712 @@ const FN_INLINE_WORDS = 27;
 const FN_REST = 256;
 
 const FN_POLY = 512;
+
+// ---------------------------------------------------------------------
+// WebAssembly under WASI (`coil package --target wasm32-wasip1 --runtime
+// coil`, docs/internals/wasm.md): the module has no C library, so the C
+// functions the POSIX parts above call are the `wasi_<symbol>` bodies
+// here, which the backend calls in their place (Linux's shapes of
+// records and flags, which the parts above take). They run on the WASI
+// imports (`coil_wasi_<name>`) and on what the backend does in place
+// (`coil_wasm_*`). The heap grows with `memory.grow`; nothing is
+// reserved. One thread, and no stacks to switch: no threads or fibers.
+// The helpers compiled wasm code calls that native code does not are
+// the `wasm_<name>` bodies.
+comptime if target::os() == "wasi" {
+    extern "c" {
+        // `memory.grow` by `pages` of 64 KiB: the old size, or -1.
+        fn coil_wasm_grow(int pages) -> int;
+        fn coil_wasm_pages() -> int;
+        fn coil_wasm_copy(int to, int from, int n) -> int;
+        fn coil_wasm_fill(int to, int byte, int n) -> int;
+        // The block of this section's state (`WS_*`), zero at the start
+        // but for where the C heap starts.
+        fn coil_wasm_state() -> int;
+        fn coil_wasm_trap() -> int;
+        // The offset of the context's field that compiled parking reads
+        // (`PK_*`), a constant.
+        fn coil_wasm_park_at(int field) -> int;
+        #[symbol("coil_wasi_fd_write")]
+        fn wasi_fd_write(int fd, int iovs, int n, int out) -> int;
+        #[symbol("coil_wasi_fd_read")]
+        fn wasi_fd_read(int fd, int iovs, int n, int out) -> int;
+        #[symbol("coil_wasi_fd_close")]
+        fn wasi_fd_close(int fd) -> int;
+        #[symbol("coil_wasi_fd_fdstat_get")]
+        fn wasi_fd_fdstat_get(int fd, int out) -> int;
+        #[symbol("coil_wasi_proc_exit")]
+        fn wasi_proc_exit(int code) -> int;
+        #[symbol("coil_wasi_args_sizes_get")]
+        fn wasi_args_sizes_get(int n, int bytes) -> int;
+        #[symbol("coil_wasi_args_get")]
+        fn wasi_args_get(int argv, int buf) -> int;
+        #[symbol("coil_wasi_environ_sizes_get")]
+        fn wasi_environ_sizes_get(int n, int bytes) -> int;
+        #[symbol("coil_wasi_environ_get")]
+        fn wasi_environ_get(int env, int buf) -> int;
+        #[symbol("coil_wasi_clock_time_get")]
+        fn wasi_clock_time_get(int id, int precision, int out) -> int;
+        #[symbol("coil_wasi_random_get")]
+        fn wasi_random_get(int buf, int n) -> int;
+        #[symbol("coil_wasi_poll_oneoff")]
+        fn wasi_poll_oneoff(int subs, int events, int n, int out) -> int;
+        #[symbol("coil_wasi_fd_prestat_get")]
+        fn wasi_fd_prestat_get(int fd, int out) -> int;
+        #[symbol("coil_wasi_fd_prestat_dir_name")]
+        fn wasi_fd_prestat_dir_name(int fd, int path, int n) -> int;
+        #[symbol("coil_wasi_path_create_directory")]
+        fn wasi_path_create_directory(int fd, int path, int n) -> int;
+        #[symbol("coil_wasi_path_remove_directory")]
+        fn wasi_path_remove_directory(int fd, int path, int n) -> int;
+        #[symbol("coil_wasi_path_unlink_file")]
+        fn wasi_path_unlink_file(int fd, int path, int n) -> int;
+        #[symbol("coil_wasi_path_rename")]
+        fn wasi_path_rename(int fd, int path, int n, int to_fd, int to, int to_n) -> int;
+        #[symbol("coil_wasi_path_symlink")]
+        fn wasi_path_symlink(int target, int n, int fd, int path, int path_n) -> int;
+        #[symbol("coil_wasi_path_readlink")]
+        fn wasi_path_readlink(int fd, int path, int n, int buf, int room, int out) -> int;
+        #[symbol("coil_wasi_path_filestat_get")]
+        fn wasi_path_filestat_get(int fd, int follow, int path, int n, int out) -> int;
+        #[symbol("coil_wasi_fd_filestat_get")]
+        fn wasi_fd_filestat_get(int fd, int out) -> int;
+        #[symbol("coil_wasi_fd_readdir")]
+        fn wasi_fd_readdir(int fd, int buf, int room, int cookie, int out) -> int;
+        #[symbol("coil_wasi_path_open")]
+        fn wasi_path_open(
+            int fd,
+            int follow,
+            int path,
+            int n,
+            int oflags,
+            int base,
+            int inheriting,
+            int fdflags,
+            int out,
+        ) -> int;
+    }
+
+    // The state: the C heap's end, `errno`, the free lists of the C
+    // heap's size classes, then a scratch block for WASI's records.
+    const WS_BRK = 0;
+
+    const WS_ERRNO = 8;
+
+    const WS_FREE = 16;
+
+    const WS_CLASSES = 40;
+
+    const WS_SCRATCH = 1024;
+
+    // A block of the C heap: its size class, then the bytes.
+    const WS_HEAD = 16;
+
+    // The largest block `mmap` gives at once: the heap's region is this.
+    const WS_MAP_MOST = 1073807360;
+
+    #[no_alloc]
+    fn ws(int at) -> int {
+        return wrapping_add(coil_wasm_state(), at);
+    }
+
+    // `n` more bytes past the C heap's end (64 KiB pages grown as needed),
+    // or 0.
+    #[no_alloc]
+    fn wasi_sbrk(int n, int align) -> int {
+        let at = wrapping_add(load64(ws(WS_BRK)), wrapping_sub(align, 1)) & wrapping_neg(align);
+        let end = wrapping_add(at, n);
+        if n < 0 || end > 4294901760 {
+            return 0;
+        }
+        let have = coil_wasm_pages() << 16;
+        if end > have {
+            let pages = wrapping_sub(end, have);
+            pages = wrapping_add(pages, 65535) >> 16;
+            if coil_wasm_grow(pages) < 0 {
+                return 0;
+            }
+        }
+        store64(ws(WS_BRK), end);
+        return at;
+    }
+
+    // C's allocator: blocks of `16 << k` bytes with the class `k` in a
+    // head, each class with a list of the freed ones.
+    #[no_alloc]
+    fn wasi_malloc(int n) -> int {
+        if n < 0 || n > 2147483648 {
+            return 0;
+        }
+        let k = 0;
+        while (16 << k) < wrapping_add(n, WS_HEAD) {
+            k = wrapping_add(k, 1);
+        }
+        let list = ws(wrapping_add(WS_FREE, wrapping_mul(k, 8)));
+        let b = load64(list);
+        if b != 0 {
+            store64(list, load64(b));
+        } else {
+            b = wasi_sbrk(16 << k, 16);
+            if b == 0 {
+                return 0;
+            }
+        }
+        store64(b, k);
+        return wrapping_add(b, WS_HEAD);
+    }
+
+    #[no_alloc]
+    fn wasi_free(int p) -> int {
+        if p == 0 {
+            return 0;
+        }
+        let b = wrapping_sub(p, WS_HEAD);
+        let list = ws(wrapping_add(WS_FREE, wrapping_mul(load64(b), 8)));
+        store64(b, load64(list));
+        store64(list, b);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_calloc(int n, int size) -> int {
+        if !mul_fits(n, size) {
+            return 0;
+        }
+        let bytes = wrapping_mul(n, size);
+        let p = wasi_malloc(bytes);
+        if p != 0 {
+            let _ = coil_wasm_fill(p, 0, bytes);
+        }
+        return p;
+    }
+
+    #[no_alloc]
+    fn wasi_realloc(int p, int n) -> int {
+        if p == 0 {
+            return wasi_malloc(n);
+        }
+        let room = wrapping_sub(16 << load64(wrapping_sub(p, WS_HEAD)), WS_HEAD);
+        if n <= room {
+            return p;
+        }
+        let q = wasi_malloc(n);
+        if q != 0 {
+            let _ = coil_wasm_copy(q, p, room);
+            let _ = wasi_free(p);
+        }
+        return q;
+    }
+
+    #[no_alloc]
+    fn wasi_memcpy(int to, int from, int n) -> int {
+        let _ = coil_wasm_copy(to, from, n);
+        return to;
+    }
+
+    #[no_alloc]
+    fn wasi_memmove(int to, int from, int n) -> int {
+        let _ = coil_wasm_copy(to, from, n);
+        return to;
+    }
+
+    #[no_alloc]
+    fn wasi_memset(int to, int c, int n) -> int {
+        let _ = coil_wasm_fill(to, c & 255, n);
+        return to;
+    }
+
+    #[no_alloc]
+    fn wasi_memcmp(int a, int b, int n) -> int {
+        let i = 0;
+        while i < n {
+            let x = load8(wrapping_add(a, i));
+            let y = load8(wrapping_add(b, i));
+            if x != y {
+                return wrapping_sub(x, y);
+            }
+            i = wrapping_add(i, 1);
+        }
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_strcmp(int a, int b) -> int {
+        let i = 0;
+        while true {
+            let x = load8(wrapping_add(a, i));
+            let y = load8(wrapping_add(b, i));
+            if x != y || x == 0 {
+                return wrapping_sub(x, y);
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+
+    #[no_alloc]
+    fn wasi_memmem(int at, int n, int what, int k) -> int {
+        if k == 0 {
+            return at;
+        }
+        let i = 0;
+        while wrapping_add(i, k) <= n {
+            if wasi_memcmp(wrapping_add(at, i), what, k) == 0 {
+                return wrapping_add(at, i);
+            }
+            i = wrapping_add(i, 1);
+        }
+        return 0;
+    }
+
+    // Memory for the heap's region, stacks and tables: fresh pages, zero
+    // as `memory.grow` gives them. Nothing is given back.
+    #[no_alloc]
+    fn wasi_mmap(int addr, int len, int prot, int flags, int fd, int off) -> int {
+        if len <= 0 || len > WS_MAP_MOST {
+            store32(ws(WS_ERRNO), 12);
+            return -1;
+        }
+        let at = wasi_sbrk(wrapping_add(len, 65535) & -65536, 65536);
+        if at == 0 {
+            store32(ws(WS_ERRNO), 12);
+            return -1;
+        }
+        return at;
+    }
+
+    #[no_alloc]
+    fn wasi_munmap(int addr, int len) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_madvise(int addr, int len, int advice) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_mprotect(int addr, int len, int prot) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi___errno_location() -> int {
+        return ws(WS_ERRNO);
+    }
+
+    // `errno` from a WASI error: their numbers differ.
+    #[no_alloc]
+    fn wasi_errno(int e) -> int {
+        let n = 5;
+        if e == 8 {
+            n = 9;
+        } else if e == 44 {
+            n = 2;
+        } else if e == 2 {
+            n = 13;
+        } else if e == 20 {
+            n = 17;
+        } else if e == 54 {
+            n = 20;
+        } else if e == 31 {
+            n = 21;
+        } else if e == 28 {
+            n = 22;
+        } else if e == 55 {
+            n = 39;
+        } else if e == 6 {
+            n = 11;
+        } else if e == 27 {
+            n = 4;
+        } else if e == 52 {
+            n = 38;
+        } else if e == 63 {
+            n = 1;
+        } else if e == 76 {
+            n = 95;
+        } else if e == 64 {
+            n = 32;
+        }
+        store32(ws(WS_ERRNO), n);
+        return -1;
+    }
+
+    // One buffer as WASI's I/O vector (two 32-bit words) in the scratch
+    // block, and the count after it.
+    #[no_alloc]
+    fn wasi_io(int buf, int n) -> int {
+        let v = ws(WS_SCRATCH);
+        store32(v, buf);
+        store32(wrapping_add(v, 4), n);
+        store32(wrapping_add(v, 8), 0);
+        return v;
+    }
+
+    #[no_alloc]
+    fn wasi_write(int fd, int buf, int n) -> int {
+        let v = wasi_io(buf, n);
+        let e = wasi_fd_write(fd, v, 1, wrapping_add(v, 8));
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        return load32(wrapping_add(v, 8));
+    }
+
+    #[no_alloc]
+    fn wasi_read(int fd, int buf, int n) -> int {
+        let v = wasi_io(buf, n);
+        let e = wasi_fd_read(fd, v, 1, wrapping_add(v, 8));
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        return load32(wrapping_add(v, 8));
+    }
+
+    #[no_alloc]
+    fn wasi_close(int fd) -> int {
+        let e = wasi_fd_close(fd);
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        return 0;
+    }
+
+    // A terminal is a character device.
+    #[no_alloc]
+    fn wasi_isatty(int fd) -> int {
+        let st = ws(WS_SCRATCH);
+        if wasi_fd_fdstat_get(fd, st) != 0 {
+            return 0;
+        }
+        if load8(st) == 2 {
+            return 1;
+        }
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_getentropy(int buf, int n) -> int {
+        if wasi_random_get(buf, n) != 0 {
+            return -1;
+        }
+        return 0;
+    }
+
+    // `clock_gettime` to a `struct timespec`: the realtime and monotonic
+    // clocks have the same numbers on both.
+    #[no_alloc]
+    fn wasi_clock_gettime(int clock, int ts) -> int {
+        let out = ws(WS_SCRATCH);
+        let e = wasi_clock_time_get(clock, 1, out);
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        let ns = load64(out);
+        store64(ts, coil_rt_udiv(ns, 1000000000));
+        store64(wrapping_add(ts, 8), coil_rt_urem(ns, 1000000000));
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_sysconf(int name) -> int {
+        if name == SC_PAGE {
+            return 65536;
+        }
+        return 1;
+    }
+
+    #[no_alloc]
+    fn wasi_sched_yield() -> int {
+        return 0;
+    }
+
+    // What runs at the exit is the runtime's own end: nothing is kept.
+    #[no_alloc]
+    fn wasi_atexit(int code) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_exit(int code) -> int {
+        return wasi_proc_exit(code & 255);
+    }
+
+    #[no_alloc]
+    fn wasi_abort() -> int {
+        return wasi_proc_exit(134);
+    }
+
+    // The variable `name` names in the environment, or 0.
+    #[no_alloc]
+    fn wasi_getenv(int name) -> int {
+        let envp = load64(environ_at());
+        if envp == 0 {
+            return 0;
+        }
+        let n = 0;
+        while load8(wrapping_add(name, n)) != 0 {
+            n = wrapping_add(n, 1);
+        }
+        let i = 0;
+        while load64(wrapping_add(envp, wrapping_mul(i, 8))) != 0 {
+            let e = load64(wrapping_add(envp, wrapping_mul(i, 8)));
+            if wasi_memcmp(e, name, n) == 0 && load8(wrapping_add(e, n)) == 61 {
+                return wrapping_add(e, wrapping_add(n, 1));
+            }
+            i = wrapping_add(i, 1);
+        }
+        return 0;
+    }
+
+    // WASI's list of `n` strings in a block of `bytes`, as C's: a block of
+    // `n + 1` addresses, the last 0. `get` fills WASI's.
+    #[no_alloc]
+    fn wasi_list(int n, int bytes, bool env) -> int {
+        let list = wasi_calloc(wrapping_add(n, 1), 8);
+        let at = wasi_calloc(wrapping_add(n, 1), 4);
+        let buf = wasi_malloc(wrapping_add(bytes, 1));
+        if list == 0 || at == 0 || buf == 0 {
+            out_of_memory();
+        }
+        let e = 0;
+        if env {
+            e = wasi_environ_get(at, buf);
+        } else {
+            e = wasi_args_get(at, buf);
+        }
+        if e != 0 {
+            n = 0;
+        }
+        let i = 0;
+        while i < n {
+            store64(
+                wrapping_add(list, wrapping_mul(i, 8)),
+                load32(wrapping_add(at, wrapping_mul(i, 4))),
+            );
+            i = wrapping_add(i, 1);
+        }
+        let _ = wasi_free(at);
+        return list;
+    }
+
+    // The module's start: the arguments and the environment as C has
+    // them, then the heap's setup (`init`).
+    #[no_alloc]
+    fn wasi_start(int ctx) -> int {
+        let s = ws(WS_SCRATCH);
+        let argc = 0;
+        let argv = 0;
+        if wasi_args_sizes_get(s, wrapping_add(s, 4)) == 0 {
+            argc = load32(s);
+            argv = wasi_list(argc, load32(wrapping_add(s, 4)), false);
+        } else {
+            argv = wasi_calloc(1, 8);
+        }
+        if wasi_environ_sizes_get(s, wrapping_add(s, 4)) == 0 {
+            store64(environ_at(), wasi_list(load32(s), load32(wrapping_add(s, 4)), true));
+        }
+        let _ = wasi_preopens();
+        // No worker threads (`em_set_worker_threads(0)`): a wait runs the
+        // queued `thread::spawn` jobs here, one after another
+        // (`run_queued`), as the runner's reactor does.
+        store64(wrapping_add(coil_rt_global(), G_WORKERS), 1);
+        return init(ctx, argc, argv);
+    }
+
+    // Readiness: WASI's descriptors block, so each is ready now.
+    #[no_alloc]
+    fn wasi_poll(int fds, int n, int ms) -> int {
+        let i = 0;
+        while i < n {
+            let p = wrapping_add(fds, wrapping_mul(i, 8));
+            store8(wrapping_add(p, 6), load8(wrapping_add(p, 4)));
+            store8(wrapping_add(p, 7), load8(wrapping_add(p, 5)));
+            i = wrapping_add(i, 1);
+        }
+        return n;
+    }
+
+    // A wait on the monotonic clock (`poll_oneoff`, one subscription).
+    #[no_alloc]
+    fn wasi_nanosleep(int ts, int left) -> int {
+        let sub = ws(WS_SCRATCH);
+        let _ = coil_wasm_fill(sub, 0, 96);
+        store8(wrapping_add(sub, 8), 0);
+        store32(wrapping_add(sub, 16), 1);
+        store64(
+            wrapping_add(sub, 24),
+            wrapping_add(wrapping_mul(load64(ts), 1000000000), load64(wrapping_add(ts, 8))),
+        );
+        let ev = wrapping_add(sub, 48);
+        let e = wasi_poll_oneoff(sub, ev, 1, wrapping_add(sub, 88));
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        return 0;
+    }
+
+    // Flags of a descriptor: WASI's block, so there are none to set.
+    #[no_alloc]
+    fn wasi_fcntl(int fd, int cmd, int arg) -> int {
+        return 0;
+    }
+
+    // No sockets: WASI preview 1 opens none.
+    #[no_alloc]
+    fn wasi_send(int fd, int p, int n, int flags) -> int {
+        store32(ws(WS_ERRNO), 88);
+        return -1;
+    }
+
+    // One thread: a lock is always free, and nothing else may signal.
+    #[no_alloc]
+    fn wasi_pthread_mutex_init(int m, int attr) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_mutex_lock(int m) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_mutex_unlock(int m) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_cond_init(int c, int attr) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_cond_signal(int c) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_cond_broadcast(int c) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_mutex_destroy(int m) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_cond_destroy(int c) -> int {
+        return 0;
+    }
+
+    // A wait no other thread can end: the queued jobs, which a wait runs
+    // first (`run_queued`), did not.
+    #[no_alloc]
+    fn wasi_pthread_cond_wait(int c, int m) -> int {
+        return wasi_stuck(em_text(MSG_WASI_THREADS));
+    }
+
+    // Nothing ends it but the time: it is up (`ETIMEDOUT`), and the
+    // caller looks again.
+    #[no_alloc]
+    fn wasi_pthread_cond_timedwait(int c, int m, int until) -> int {
+        return 110;
+    }
+
+    // One thread: the callback's context `run_queued` looks for is never
+    // set.
+    #[no_alloc]
+    fn wasi_pthread_getspecific(int key) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_setspecific(int key, int v) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_attr_init(int a) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_attr_destroy(int a) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_attr_setdetachstate(int a, int s) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_attr_setstack(int a, int at, int n) -> int {
+        return 0;
+    }
+
+    // No threads: the caller reports a thread it could not start.
+    #[no_alloc]
+    fn wasi_pthread_create(int id, int attr, int start, int arg) -> int {
+        return 11;
+    }
+
+    // No stacks to switch: generators and tasks park their frames
+    // (`wasm_gen_run`, `wasm_task_run`), so these are never reached.
+    #[no_alloc]
+    fn wasi_coil_rt_fiber_start(int rec, int top, int code, int ctx, int words) -> int {
+        return wasi_stuck(em_text(MSG_WASI_FIBERS));
+    }
+
+    #[no_alloc]
+    fn wasi_coil_rt_fiber_switch(int slot, int sp) -> int {
+        return wasi_stuck(em_text(MSG_WASI_FIBERS));
+    }
+
+    // No registers hold words: every value lives in the module's memory.
+    #[no_alloc]
+    fn wasi_coil_rt_save(int at) -> int {
+        return 0;
+    }
+
+    // Say `text` (a C string) and end with status 134, as `abort` does.
+    #[no_alloc]
+    fn wasi_stuck(int text) -> int {
+        let n = 0;
+        while load8(wrapping_add(text, n)) != 0 {
+            n = wrapping_add(n, 1);
+        }
+        let _ = wasi_write(2, text, n);
+        return wasi_proc_exit(134);
+    }
+
+    // No current directory: WASI names paths by the directories it gives.
+    #[no_alloc]
+    fn wasi_getcwd(int buf, int n) -> int {
+        store32(ws(WS_ERRNO), 38);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_chdir(int path) -> int {
+        store32(ws(WS_ERRNO), 38);
+        return -1;
+    }
+
+    #[no_alloc]
+    fn wasi_strlen(int p) -> int {
+        let n = 0;
+        while load8(wrapping_add(p, n)) != 0 {
+            n = wrapping_add(n, 1);
+        }
+        return n;
+    }
+
+    // The index of variable `name` in the environment, or its length.
+    #[no_alloc]
+    fn wasi_env_index(int envp, int name) -> int {
+        let n = wasi_strlen(name);
+        let i = 0;
+        while load64(wrapping_add(envp, wrapping_mul(i, 8))) != 0 {
+            let e = load64(wrapping_add(envp, wrapping_mul(i, 8)));
+            if wasi_memcmp(e, name, n) == 0 && load8(wrapping_add(e, n)) == 61 {
+                return i;
+            }
+            i = wrapping_add(i, 1);
+        }
+        return i;
+    }
+
+    // The environment is this module's own list (`wasi_start`'s), which
+    // these change in place.
+    #[no_alloc]
+    fn wasi_setenv(int name, int value, int over) -> int {
+        let envp = load64(environ_at());
+        if envp == 0 {
+            envp = wasi_calloc(1, 8);
+        }
+        let i = wasi_env_index(envp, name);
+        let at = wrapping_add(envp, wrapping_mul(i, 8));
+        if load64(at) != 0 && over == 0 {
+            return 0;
+        }
+        let n = wasi_strlen(name);
+        let m = wasi_strlen(value);
+        let e = wasi_malloc(wrapping_add(wrapping_add(n, m), 2));
+        if e == 0 {
+            store32(ws(WS_ERRNO), 12);
+            return -1;
+        }
+        let _ = coil_wasm_copy(e, name, n);
+        store8(wrapping_add(e, n), 61);
+        let _ = coil_wasm_copy(wrapping_add(e, wrapping_add(n, 1)), value, wrapping_add(m, 1));
+        if load64(at) == 0 {
+            envp = wasi_realloc(envp, wrapping_mul(wrapping_add(i, 2), 8));
+            if envp == 0 {
+                store32(ws(WS_ERRNO), 12);
+                return -1;
+            }
+            store64(wrapping_add(envp, wrapping_mul(wrapping_add(i, 1), 8)), 0);
+            at = wrapping_add(envp, wrapping_mul(i, 8));
+        }
+        store64(at, e);
+        store64(environ_at(), envp);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_unsetenv(int name) -> int {
+        let envp = load64(environ_at());
+        if envp == 0 {
+            return 0;
+        }
+        let i = wasi_env_index(envp, name);
+        while load64(wrapping_add(envp, wrapping_mul(i, 8))) != 0 {
+            let next = wrapping_add(envp, wrapping_mul(wrapping_add(i, 1), 8));
+            store64(wrapping_add(envp, wrapping_mul(i, 8)), load64(next));
+            i = wrapping_add(i, 1);
+        }
+        return 0;
+    }
+
+    // The directories the host gives (`fd_prestat_*`): their descriptor,
+    // name and its length, from `WS_PRE`.
+    const WS_PRE = 512;
+
+    const WS_PRE_MOST = 16;
+
+    #[no_alloc]
+    fn wasi_preopens() -> int {
+        let s = ws(WS_SCRATCH);
+        let fd = 3;
+        let n = 0;
+        while n < WS_PRE_MOST {
+            if wasi_fd_prestat_get(fd, s) != 0 {
+                break;
+            }
+            if load8(s) == 0 {
+                let len = load32(wrapping_add(s, 4));
+                let name = wasi_malloc(wrapping_add(len, 1));
+                if name == 0 || wasi_fd_prestat_dir_name(fd, name, len) != 0 {
+                    break;
+                }
+                store8(wrapping_add(name, len), 0);
+                let e = ws(wrapping_add(wrapping_add(WS_PRE, 8), wrapping_mul(n, 24)));
+                store64(e, fd);
+                store64(wrapping_add(e, 8), name);
+                store64(wrapping_add(e, 16), len);
+                n = wrapping_add(n, 1);
+            }
+            fd = wrapping_add(fd, 1);
+        }
+        store64(ws(WS_PRE), n);
+        return n;
+    }
+
+    // The preopened directory `path` is under, its length of `path` in the
+    // scratch word after the entry, or 0.
+    #[no_alloc]
+    fn wasi_dir_of(int path) -> int {
+        let best = 0;
+        let best_len = -1;
+        let i = 0;
+        while i < load64(ws(WS_PRE)) {
+            let e = ws(wrapping_add(wrapping_add(WS_PRE, 8), wrapping_mul(i, 24)));
+            let name = load64(wrapping_add(e, 8));
+            let len = load64(wrapping_add(e, 16));
+            while len > 1 && load8(wrapping_add(name, wrapping_sub(len, 1))) == 47 {
+                len = wrapping_sub(len, 1);
+            }
+            let m = -1;
+            if load8(path) != 47 {
+                // A relative path: under the one named `.`.
+                if len == 1 && load8(name) == 46 {
+                    m = 0;
+                }
+            } else if wasi_memcmp(name, path, len) == 0 {
+                let c = load8(wrapping_add(path, len));
+                if c == 0 || c == 47 || (len == 1 && load8(name) == 47) {
+                    m = len;
+                }
+            }
+            if m > best_len {
+                best = e;
+                best_len = m;
+            }
+            i = wrapping_add(i, 1);
+        }
+        store64(ws(wrapping_add(WS_SCRATCH, 8)), best_len);
+        return best;
+    }
+
+    // `open` with Linux's flags, under a preopened directory.
+    #[no_alloc]
+    fn wasi_open(int path, int flags, int mode) -> int {
+        let dir = wasi_dir_of(path);
+        if dir == 0 {
+            store32(ws(WS_ERRNO), 2);
+            return -1;
+        }
+        let rel = wrapping_add(path, load64(ws(wrapping_add(WS_SCRATCH, 8))));
+        while load8(rel) == 47 {
+            rel = wrapping_add(rel, 1);
+        }
+        let n = 0;
+        while load8(wrapping_add(rel, n)) != 0 {
+            n = wrapping_add(n, 1);
+        }
+        if n == 0 {
+            rel = em_text(MSG_WASI_DOT);
+            n = 1;
+        }
+        let fd = load64(dir);
+        let st = ws(WS_SCRATCH);
+        if wasi_fd_fdstat_get(fd, st) != 0 {
+            store32(ws(WS_ERRNO), 13);
+            return -1;
+        }
+        let rights = load64(wrapping_add(st, 16));
+        let base = rights;
+        let access = flags & 3;
+        if access == 0 {
+            // Not the rights to write: the host opens it for reading.
+            base = base & wrapping_neg(1 + 64 + 256 + 4194304 + 1);
+        } else if access == 1 {
+            base = base & wrapping_neg(2 + 16384 + 1);
+        }
+        let o = 0;
+        if flags & 64 != 0 {
+            o = o | 1;
+        }
+        if flags & 65536 != 0 {
+            o = o | 2;
+        }
+        if flags & 128 != 0 {
+            o = o | 4;
+        }
+        if flags & 512 != 0 {
+            o = o | 8;
+        }
+        let fdflags = 0;
+        if flags & 1024 != 0 {
+            fdflags = 1;
+        }
+        let follow = 1;
+        if flags & 131072 != 0 {
+            follow = 0;
+        }
+        let out = wrapping_add(st, 64);
+        let e = wasi_path_open(fd, follow, rel, n, o, base, rights, fdflags, out);
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        return load32(out);
+    }
+
+    // No sockets and no processes in WASI preview 1: each call fails with
+    // `ENOSYS`, which the program sees as an I/O error.
+    #[no_alloc]
+    fn wasi_nosys() -> int {
+        store32(ws(WS_ERRNO), 38);
+        return -1;
+    }
+
+    #[no_alloc]
+    fn wasi_socket(int family, int kind, int protocol) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_connect(int fd, int a, int n) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_bind(int fd, int a, int n) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_listen(int fd, int backlog) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_accept(int fd, int a, int n) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_shutdown(int fd, int how) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_sendto(int fd, int p, int n, int flags, int a, int len) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_recvfrom(int fd, int p, int n, int flags, int a, int len) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_setsockopt(int fd, int level, int name, int p, int n) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_getsockopt(int fd, int level, int name, int p, int n) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_getsockname(int fd, int a, int n) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_getpeername(int fd, int a, int n) -> int {
+        return wasi_nosys();
+    }
+
+    // `EAI_SYSTEM`, with `errno` set.
+    #[no_alloc]
+    fn wasi_getaddrinfo(int name, int service, int hints, int out) -> int {
+        let _ = wasi_nosys();
+        return -11;
+    }
+
+    #[no_alloc]
+    fn wasi_freeaddrinfo(int list) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_inet_pton(int family, int text, int to) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_inet_ntop(int family, int a, int to, int n) -> int {
+        let _ = wasi_nosys();
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pipe(int fds) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_kill(int pid, int sig) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_waitpid(int pid, int status, int flags) -> int {
+        return wasi_nosys();
+    }
+
+    #[no_alloc]
+    fn wasi_waitid(int which, int id, int info, int flags) -> int {
+        return wasi_nosys();
+    }
+
+    // `posix_spawn` returns the error itself.
+    #[no_alloc]
+    fn wasi_posix_spawn(int pid, int path, int actions, int attr, int argv, int envp) -> int {
+        return 38;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawn_file_actions_init(int a) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawn_file_actions_destroy(int a) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawn_file_actions_adddup2(int a, int fd, int to) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawn_file_actions_addopen(int a, int fd, int path, int flags, int mode) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawn_file_actions_addchdir_np(int a, int path) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawnattr_init(int a) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawnattr_destroy(int a) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawnattr_setflags(int a, int flags) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawnattr_setpgroup(int a, int group) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawnattr_setsigdefault(int a, int set) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_posix_spawnattr_setsigmask(int a, int set) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_attr_setstacksize(int a, int n) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_store16(int at, int v) {
+        store8(at, v & 255);
+        store8(wrapping_add(at, 1), (v >> 8) & 255);
+    }
+
+    // No permission bits in WASI.
+    #[no_alloc]
+    fn wasi_fchmod(int fd, int mode) -> int {
+        return 0;
+    }
+
+    // The two paths a call names: where each one's relative part and its
+    // length are, from `WS_REL`.
+    const WS_REL = 912;
+
+    // The preopened directory `path` is under, with its part under it at
+    // `WS_REL + 16 * slot`; -1 with `errno` when none holds it.
+    #[no_alloc]
+    fn wasi_at(int path, int slot) -> int {
+        let dir = wasi_dir_of(path);
+        if dir == 0 {
+            store32(ws(WS_ERRNO), 2);
+            return -1;
+        }
+        let rel = wrapping_add(path, load64(ws(wrapping_add(WS_SCRATCH, 8))));
+        while load8(rel) == 47 {
+            rel = wrapping_add(rel, 1);
+        }
+        let n = wasi_strlen(rel);
+        if n == 0 {
+            rel = em_text(MSG_WASI_DOT);
+            n = 1;
+        }
+        let at = ws(wrapping_add(WS_REL, wrapping_mul(slot, 16)));
+        store64(at, rel);
+        store64(wrapping_add(at, 8), n);
+        return load64(dir);
+    }
+
+    #[no_alloc]
+    fn wasi_rel(int slot) -> int {
+        return load64(ws(wrapping_add(WS_REL, wrapping_mul(slot, 16))));
+    }
+
+    #[no_alloc]
+    fn wasi_rel_len(int slot) -> int {
+        return load64(ws(wrapping_add(WS_REL, wrapping_add(wrapping_mul(slot, 16), 8))));
+    }
+
+    // 0, or -1 with `errno` of WASI's error `e`.
+    #[no_alloc]
+    fn wasi_done(int e) -> int {
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_mkdir(int path, int mode) -> int {
+        let fd = wasi_at(path, 0);
+        if fd < 0 {
+            return -1;
+        }
+        return wasi_done(wasi_path_create_directory(fd, wasi_rel(0), wasi_rel_len(0)));
+    }
+
+    #[no_alloc]
+    fn wasi_rmdir(int path) -> int {
+        let fd = wasi_at(path, 0);
+        if fd < 0 {
+            return -1;
+        }
+        return wasi_done(wasi_path_remove_directory(fd, wasi_rel(0), wasi_rel_len(0)));
+    }
+
+    #[no_alloc]
+    fn wasi_unlink(int path) -> int {
+        let fd = wasi_at(path, 0);
+        if fd < 0 {
+            return -1;
+        }
+        return wasi_done(wasi_path_unlink_file(fd, wasi_rel(0), wasi_rel_len(0)));
+    }
+
+    #[no_alloc]
+    fn wasi_rename(int from, int to) -> int {
+        let a = wasi_at(from, 0);
+        if a < 0 {
+            return -1;
+        }
+        let b = wasi_at(to, 1);
+        if b < 0 {
+            return -1;
+        }
+        return wasi_done(
+            wasi_path_rename(a, wasi_rel(0), wasi_rel_len(0), b, wasi_rel(1), wasi_rel_len(1)),
+        );
+    }
+
+    #[no_alloc]
+    fn wasi_symlink(int target, int link) -> int {
+        let fd = wasi_at(link, 0);
+        if fd < 0 {
+            return -1;
+        }
+        return wasi_done(
+            wasi_path_symlink(target, wasi_strlen(target), fd, wasi_rel(0), wasi_rel_len(0)),
+        );
+    }
+
+    #[no_alloc]
+    fn wasi_readlink(int path, int buf, int n) -> int {
+        let fd = wasi_at(path, 0);
+        if fd < 0 {
+            return -1;
+        }
+        let out = ws(WS_SCRATCH);
+        let e = wasi_path_readlink(fd, wasi_rel(0), wasi_rel_len(0), buf, n, out);
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        return load32(out);
+    }
+
+    // No resolving: WASI hands out no absolute names.
+    #[no_alloc]
+    fn wasi_realpath(int path, int buf) -> int {
+        let _ = wasi_nosys();
+        return 0;
+    }
+
+    // WASI's `filestat` as Linux's `struct statx`: the kind, the size, the
+    // modification time, the inode and the device. No permission bits: a
+    // directory is 0755, anything else 0644.
+    #[no_alloc]
+    fn wasi_statx_of(int fs, int st) -> int {
+        let _ = coil_wasm_fill(st, 0, 256);
+        let t = load8(wrapping_add(fs, 16));
+        let mode = 33188;
+        if t == 3 {
+            mode = 16877;
+        } else if t == 7 {
+            mode = 41471;
+        } else if t == 2 {
+            mode = 8612;
+        } else if t == 1 {
+            mode = 25012;
+        } else if t == 5 || t == 6 {
+            mode = 49572;
+        }
+        store32(st, 2047);
+        store32(wrapping_add(st, 16), load32(wrapping_add(fs, 24)));
+        wasi_store16(wrapping_add(st, 28), mode);
+        store64(wrapping_add(st, 32), load64(wrapping_add(fs, 8)));
+        store64(wrapping_add(st, 40), load64(wrapping_add(fs, 32)));
+        let times = 0;
+        while times < 4 {
+            // `atime`, `btime` (the change time), `ctime`, `mtime`.
+            let ns = load64(wrapping_add(fs, wrapping_add(40, wrapping_mul(times, 8))));
+            if times == 1 {
+                ns = load64(wrapping_add(fs, 56));
+            } else if times == 3 {
+                ns = load64(wrapping_add(fs, 48));
+            } else if times == 2 {
+                ns = load64(wrapping_add(fs, 56));
+            }
+            let at = wrapping_add(st, wrapping_add(64, wrapping_mul(times, 16)));
+            store64(at, coil_rt_udiv(ns, 1000000000));
+            store32(wrapping_add(at, 8), coil_rt_urem(ns, 1000000000));
+            times = wrapping_add(times, 1);
+        }
+        store64(wrapping_add(st, 136), load64(fs));
+        return 0;
+    }
+
+    // `statx` of a path under a preopened directory (`AT_FDCWD`), or of a
+    // descriptor (`AT_EMPTY_PATH`).
+    #[no_alloc]
+    fn wasi_statx(int dir, int path, int flags, int mask, int st) -> int {
+        let fs = wrapping_add(ws(WS_SCRATCH), 32);
+        let e = 0;
+        if flags & 4096 != 0 {
+            e = wasi_fd_filestat_get(dir, fs);
+        } else {
+            let fd = wasi_at(path, 0);
+            if fd < 0 {
+                return -1;
+            }
+            let follow = 1;
+            if flags & 256 != 0 {
+                follow = 0;
+            }
+            e = wasi_path_filestat_get(fd, follow, wasi_rel(0), wasi_rel_len(0), fs);
+        }
+        if e != 0 {
+            return wasi_errno(e);
+        }
+        return wasi_statx_of(fs, st);
+    }
+
+    // A directory being read: its descriptor, the next entry's cookie, the
+    // buffer's bytes and where in them, the entry handed out (Linux's
+    // `struct dirent`, its name at `DIRENT_NAME`), then the buffer.
+    const WD_FD = 0;
+
+    const WD_COOKIE = 8;
+
+    const WD_USED = 16;
+
+    const WD_POS = 24;
+
+    const WD_ENTRY = 32;
+
+    const WD_BUF = 320;
+
+    const WD_ROOM = 4096;
+
+    #[no_alloc]
+    fn wasi_opendir(int path) -> int {
+        let fd = wasi_open(path, 65536, 0);
+        if fd < 0 {
+            return 0;
+        }
+        let d = wasi_calloc(1, wrapping_add(WD_BUF, WD_ROOM));
+        if d == 0 {
+            let _ = wasi_fd_close(fd);
+            store32(ws(WS_ERRNO), 12);
+            return 0;
+        }
+        store64(d, fd);
+        store64(wrapping_add(d, WD_POS), WD_ROOM);
+        store64(wrapping_add(d, WD_USED), WD_ROOM);
+        return d;
+    }
+
+    #[no_alloc]
+    fn wasi_readdir(int d) -> int {
+        let buf = wrapping_add(d, WD_BUF);
+        while true {
+            let pos = load64(wrapping_add(d, WD_POS));
+            let used = load64(wrapping_add(d, WD_USED));
+            let whole = false;
+            if wrapping_add(pos, 24) <= used {
+                let n = load32(wrapping_add(buf, wrapping_add(pos, 16)));
+                whole = wrapping_add(wrapping_add(pos, 24), n) <= used;
+            }
+            if !whole {
+                // A short read was the last.
+                if used < WD_ROOM {
+                    return 0;
+                }
+                let out = ws(WS_SCRATCH);
+                let e = wasi_fd_readdir(
+                    load64(d),
+                    buf,
+                    WD_ROOM,
+                    load64(wrapping_add(d, WD_COOKIE)),
+                    out,
+                );
+                if e != 0 {
+                    let _ = wasi_errno(e);
+                    return 0;
+                }
+                store64(wrapping_add(d, WD_USED), load32(out));
+                store64(wrapping_add(d, WD_POS), 0);
+                if load32(out) == 0 {
+                    return 0;
+                }
+                let n = load32(wrapping_add(buf, 16));
+                if wrapping_add(24, n) > load32(out) {
+                    // A name longer than the buffer.
+                    store32(ws(WS_ERRNO), 36);
+                    return 0;
+                }
+            } else {
+                let at = wrapping_add(buf, pos);
+                let n = load32(wrapping_add(at, 16));
+                store64(wrapping_add(d, WD_COOKIE), load64(at));
+                store64(wrapping_add(d, WD_POS), wrapping_add(wrapping_add(pos, 24), n));
+                let entry = wrapping_add(d, WD_ENTRY);
+                if n > 255 {
+                    n = 255;
+                }
+                store64(entry, load64(wrapping_add(at, 8)));
+                store64(wrapping_add(entry, 8), load64(at));
+                wasi_store16(
+                    wrapping_add(entry, 16),
+                    wrapping_add(DIRENT_NAME, wrapping_add(n, 1)),
+                );
+                store8(wrapping_add(entry, 18), 0);
+                let _ = coil_wasm_copy(wrapping_add(entry, DIRENT_NAME), wrapping_add(at, 24), n);
+                store8(wrapping_add(entry, wrapping_add(DIRENT_NAME, n)), 0);
+                return entry;
+            }
+        }
+    }
+
+    #[no_alloc]
+    fn wasi_closedir(int d) -> int {
+        let e = wasi_fd_close(load64(d));
+        let _ = wasi_free(d);
+        return wasi_done(e);
+    }
+
+    // Math the C library does.
+
+    // `fmod(x, y)` on the bits: the remainder of `x / y` with the
+    // quotient truncated, exact (musl's long division on the
+    // significands).
+    #[no_alloc]
+    fn wasi_fmod(int x, int y) -> int {
+        let magnitude = 9223372036854775807;
+        let ax = x & magnitude;
+        let ay = y & magnitude;
+        let ex = (x >> 52) & 2047;
+        let ey = (y >> 52) & 2047;
+        // `y` zero or NaN, or `x` infinite or NaN: NaN.
+        if ay == 0 || ay > 9218868437227405312 || ex == 2047 {
+            let p = coil_rt_fmul(x, y);
+            return coil_rt_fdiv(p, p);
+        }
+        if ax <= ay {
+            if ax == ay {
+                return coil_rt_fmul(0, x);
+            }
+            return x;
+        }
+        let one = 4503599627370496;
+        let mx = x & 4503599627370495;
+        let my = y & 4503599627370495;
+        if ex == 0 {
+            ex = 1;
+            while mx < one {
+                mx = mx << 1;
+                ex = wrapping_sub(ex, 1);
+            }
+        } else {
+            mx = mx | one;
+        }
+        if ey == 0 {
+            ey = 1;
+            while my < one {
+                my = my << 1;
+                ey = wrapping_sub(ey, 1);
+            }
+        } else {
+            my = my | one;
+        }
+        while ex > ey {
+            let i = wrapping_sub(mx, my);
+            if i >= 0 {
+                if i == 0 {
+                    return coil_rt_fmul(0, x);
+                }
+                mx = i;
+            }
+            mx = mx << 1;
+            ex = wrapping_sub(ex, 1);
+        }
+        let i = wrapping_sub(mx, my);
+        if i >= 0 {
+            if i == 0 {
+                return coil_rt_fmul(0, x);
+            }
+            mx = i;
+        }
+        while mx < one {
+            mx = mx << 1;
+            ex = wrapping_sub(ex, 1);
+        }
+        if ex > 0 {
+            mx = wrapping_sub(mx, one) | (ex << 52);
+        } else {
+            mx = mx >> wrapping_sub(1, ex);
+        }
+        return mx | wrapping_sub(x, ax);
+    }
+
+    // Generators on parked frames (`coil-wasm/src/park.rs`). With no
+    // stacks to switch, a generator's body yields by parking its frame: it
+    // stores its words in a park record and returns, and a resume calls
+    // its entry again, which reloads them and goes on at the yield. A
+    // resume is a call that returns when the body yields, so nothing but
+    // the body's own frame ever parks. The fiber record keeps the park
+    // record in the word that native code keeps the fiber's stack pointer
+    // in.
+
+    // The context's fields compiled parking reads (`NativeCtx::park`,
+    // `parked`, `resume`, `resume_word`, `resume_how`), by their index in
+    // `coil_wasm_park_at`.
+    const PK_PARK = 0;
+
+    const PK_PARKED = 1;
+
+    const PK_RESUME = 2;
+
+    const PK_WORD = 3;
+
+    const PK_HOW = 4;
+
+    // `machine::native`'s `BAIL_PARKED`, `RESUME_VALUE`, `RESUME_CLOSE`,
+    // `PARK_MAGIC` and `PARK_HEAD`'s words of a park record: the magic, its
+    // count of words, the park site, the body's entry id, a callee's
+    // state and the function that frees it.
+    const PK_BAILED = 3;
+
+    const PK_VALUE = 1;
+
+    const PK_CLOSE = 3;
+
+    const PK_CANCEL = 4;
+
+    const PK_MAGIC = 5427472314067930947;
+
+    const PK_HEAD = 48;
+
+    // `coil_native_park_new(words)`: a zeroed park record for `words`
+    // words of a frame.
+    #[no_alloc]
+    fn wasm_park_new(int words) -> int {
+        let rec = calloc(1, wrapping_add(PK_HEAD, wrapping_mul(words, 8)));
+        if rec == 0 {
+            out_of_memory();
+        }
+        store64(rec, PK_MAGIC);
+        store64(wrapping_add(rec, 8), words);
+        return rec;
+    }
+
+    // `coil_native_park_drop(rec)`.
+    #[no_alloc]
+    fn wasm_park_drop(int rec) -> int {
+        free(rec);
+        return 0;
+    }
+
+    // `coil_native_park_frame(ctx, rec, words, site, pc)`: the frame of
+    // body `pc` parks at `site` in `rec` (0: a new record), which takes
+    // the record of the callee that parked, if any, and which the context
+    // names until the resumer takes it.
+    #[no_alloc]
+    fn wasm_park_frame(int ctx, int rec, int words, int site, int pc) -> int {
+        if rec == 0 {
+            rec = wasm_park_new(words);
+        }
+        let parked = wrapping_add(ctx, coil_wasm_park_at(PK_PARKED));
+        store64(wrapping_add(rec, 16), site);
+        store64(wrapping_add(rec, 24), pc);
+        store64(wrapping_add(rec, 32), load32(parked));
+        store64(wrapping_add(rec, 40), 0);
+        store32(parked, rec);
+        store64(wrapping_add(ctx, coil_wasm_park_at(PK_PARK)), 0);
+        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), PK_BAILED);
+        return rec;
+    }
+
+    // `coil_native_park_take(ctx, pc)`: at the entry of body `pc`, the
+    // park record its resume goes on from; its callee's record is the
+    // next to resume.
+    #[no_alloc]
+    fn wasm_park_take(int ctx, int pc) -> int {
+        let at = wrapping_add(ctx, coil_wasm_park_at(PK_RESUME));
+        let rec = load32(at);
+        if rec == 0 || load64(rec) != PK_MAGIC {
+            return 0;
+        }
+        if load64(wrapping_add(rec, 24)) != pc {
+            return bail(ctx);
+        }
+        store32(at, load64(wrapping_add(rec, 32)));
+        store64(wrapping_add(rec, 32), 0);
+        return rec;
+    }
+
+    // Free the park records of a frame and of the callees that parked
+    // with it, which will not run again.
+    #[no_alloc]
+    fn wasm_park_chain_free(int rec) -> int {
+        while rec != 0 {
+            let next = load64(wrapping_add(rec, 32));
+            free(rec);
+            rec = next;
+        }
+        return 0;
+    }
+
+    // `coil_native_park_how(ctx)`: how a resumed frame goes on at the op
+    // it parked at; a close or a cancel unwinds from there.
+    #[no_alloc]
+    fn wasm_park_how(int ctx) -> int {
+        let how = load64(wrapping_add(ctx, coil_wasm_park_at(PK_HOW)));
+        if how == PK_CLOSE || how == PK_CANCEL {
+            store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
+            store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
+        }
+        return how;
+    }
+
+    // The helpers compiled wasm code calls where native code does the
+    // work itself.
+
+    // `coil_native_call_pc(ctx, pc, words, n)`: call body `pc` on `n`
+    // words.
+    #[no_alloc]
+    fn wasm_call_pc(int ctx, int pc, int words, int n) -> int {
+        return call_value(ctx, pc, words, n, 0);
+    }
+
+    // `coil_native_call_apply(ctx, callee, args, n, dicts)`: a call of a
+    // function value, as `call_value`.
+    #[no_alloc]
+    fn wasm_call_apply(int ctx, int callee, int args, int n, int dicts) -> int {
+        return call_value(ctx, callee, args, n, dicts);
+    }
+
+    // `coil_native_int_op(ctx, op, a, b)`: `*`, `/`, `%`, `<<`, `>>` and
+    // `**` that may trap (`machine::native::WASM_INT_*`), with the codes of
+    // `TRAP_OVERFLOW`, `TRAP_DIV_ZERO` and a shift's.
+    #[no_alloc]
+    fn wasm_int_op(int ctx, int op, int a, int b) -> int {
+        let trap = 0;
+        let r = 0;
+        if op == 0 {
+            if mul_fits(a, b) {
+                r = wrapping_mul(a, b);
+            } else {
+                trap = 1;
+            }
+        } else if op == 1 || op == 2 {
+            if b == 0 {
+                trap = 2;
+            } else if b == -1 {
+                if op == 1 {
+                    if a == -9223372036854775807 - 1 {
+                        trap = 1;
+                    } else {
+                        r = wrapping_neg(a);
+                    }
+                }
+            } else if op == 1 {
+                r = coil_rt_sdiv(a, b);
+            } else {
+                r = coil_rt_srem(a, b);
+            }
+        } else if op == 3 || op == 4 {
+            if b < 0 || b > 63 {
+                trap = 4;
+            } else if op == 3 {
+                r = a << b;
+            } else {
+                r = a >> b;
+            }
+        } else {
+            let out = ws(WS_SCRATCH);
+            trap = int_pow(a, b, out);
+            r = load64(out);
+        }
+        if trap != 0 {
+            unwind(ctx, trap, LAYOUT_NO_SITE);
+            return 0;
+        }
+        return r;
+    }
+
+    // `coil_native_probe`: route checks of a test build; none here.
+    #[no_alloc]
+    fn wasm_probe(int ctx, int id) -> int {
+        return 0;
+    }
+
+    // `CowPin`: pin an instance or an array while a body writes through a
+    // view of it, as native code does in place. 1 when it was pinned.
+    #[no_alloc]
+    fn wasm_cow_pin(int ctx, int word) -> int {
+        let o = word & -2;
+        if o == 0 {
+            return 0;
+        }
+        let k = load8(o);
+        if k != KIND_INSTANCE && k != KIND_ARRAY {
+            return 0;
+        }
+        let at = wrapping_add(o, LAYOUT_HEADER_FLAGS);
+        let bits = load8(at);
+        store8(at, bits | LAYOUT_FLAG_PINNED);
+        if bits & LAYOUT_FLAG_PINNED != 0 {
+            return 1;
+        }
+        return 0;
+    }
+
+    // `CowUnpin`: unpin unless the `CowPin` found it pinned (`saved`).
+    #[no_alloc]
+    fn wasm_cow_unpin(int ctx, int word, int saved) -> int {
+        let o = word & -2;
+        if saved != 0 || o == 0 {
+            return 0;
+        }
+        let k = load8(o);
+        if k == KIND_INSTANCE || k == KIND_ARRAY {
+            let at = wrapping_add(o, LAYOUT_HEADER_FLAGS);
+            store8(at, load8(at) & wrapping_sub(255, LAYOUT_FLAG_PINNED));
+        }
+        return 0;
+    }
+
+    // A field or payload word compiled code could not read in place: the
+    // word is no instance or enum with that slot.
+    #[no_alloc]
+    fn wasm_product_load(int ctx, int addr, int slot) -> int {
+        unwind(ctx, 5, LAYOUT_NO_SITE);
+        return 0;
+    }
+
+    // Copy-on-write reports are the Rust runtime's (`COIL_COW_REPORT`).
+    #[no_alloc]
+    fn wasm_cow_mark(int ctx) -> int {
+        return -1;
+    }
+
+    #[no_alloc]
+    fn wasm_cow_note(int ctx, int mark, int site) -> int {
+        return 0;
+    }
+}
 
 // ---------------------------------------------------------------------
 // Stopping (`machine::thread::stop_calls`): once a `signal` handler ends
@@ -4748,51 +6471,90 @@ fn weaks_clear(int rt, int o) {
 #[no_alloc]
 fn free_slot(int ctx, int o) {
     let rt = state(ctx);
+    // What calls out is off the common way, which then saves no register.
+    if load64(wrapping_add(rt, RT_REALTIME)) != 0 {
+        free_slot_noted(ctx, o);
+        return;
+    }
+    if load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & FLAG_WEAK_TARGET != 0 {
+        free_slot_noted(ctx, o);
+        return;
+    }
+    slot_give(ctx, rt, o);
+}
+
+// `free_slot` of a `#[realtime]` count or a `gc::Weak` target.
+#[no_alloc]
+fn free_slot_noted(int ctx, int o) {
+    let rt = state(ctx);
     if load64(wrapping_add(rt, RT_REALTIME)) != 0 {
         store64(wrapping_add(rt, RT_FREES), wrapping_add(load64(wrapping_add(rt, RT_FREES)), 1));
     }
     if load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & FLAG_WEAK_TARGET != 0 {
         weaks_clear(rt, o);
     }
+    slot_give(ctx, rt, o);
+}
+
+// The slot of `o` joins its class's freed slots. Inlined, so no `return`
+// in it.
+#[inline(always)]
+#[no_alloc]
+fn slot_give(int ctx, int rt, int o) {
     let entry = chunk_entry(rt, o);
     if entry & CHUNK_MIXED == 0 && load64(wrapping_add(rt, RT_HOME)) != 0 {
         store64(chunk_cell(rt, o), entry | CHUNK_MIXED);
     }
     let class = (entry >> 16) & 255;
     let cursors = load64(wrapping_add(ctx, LAYOUT_CTX_ALLOC_BUMPS));
+    // A slot of a job's heap after its job: it goes with its chunk.
+    let kept = false;
     if JOB_HEAPS {
         // The slot goes back to the heap it is of.
         let h = load64(wrapping_add(rt, RT_JOB_HEAP));
         if entry & CHUNK_JOB == 0 && h != 0 {
             cursors = load64(wrapping_add(h, JH_THREADS));
         } else if entry & CHUNK_JOB != 0 && job_heap(rt) == 0 {
-            store64(o, 0);
-            return;
+            kept = true;
         }
     }
     let cursor = wrapping_add(cursors, wrapping_mul(class, LAYOUT_BUMP_BYTES));
     store64(o, 0);
-    if HOOK_GIVE {
+    if !kept && HOOK_GIVE {
         let _ = coil_strategy_free_young(0, wrapping_add(cursor, LAYOUT_BUMP_FREE), o);
-        return;
+    } else if !kept {
+        store64(
+            wrapping_add(o, LAYOUT_BUMP_FREE_LINK),
+            load64(wrapping_add(cursor, LAYOUT_BUMP_FREE)),
+        );
+        store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), o);
     }
-    store64(wrapping_add(o, LAYOUT_BUMP_FREE_LINK), load64(wrapping_add(cursor, LAYOUT_BUMP_FREE)));
-    store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), o);
 }
 
 // `object_of` in the heap state `rt`, in its caller's code.
 #[inline(always)]
 #[no_alloc]
 fn find_object(int rt, int w) -> int {
+    // A test a branch: every count and release asks this.
+    if w & 6 != 0 {
+        return 0;
+    }
     let o = w & -2;
-    let lo = load64(wrapping_add(rt, RT_LO));
-    if w & 6 != 0 || o < lo || o >= load64(wrapping_add(rt, RT_HI)) {
+    if o < load64(wrapping_add(rt, RT_LO)) {
+        return 0;
+    }
+    if o >= load64(wrapping_add(rt, RT_HI)) {
         return 0;
     }
     let e = chunk_entry(rt, o);
+    if e == 0 {
+        return 0;
+    }
     let off = o & 65535;
-    let index = wrapping_mul(off, e >> 32) >> 32;
-    if e == 0 || wrapping_mul(index, e & 65535) != off || load8(o) == 0 {
+    if wrapping_mul(wrapping_mul(off, e >> 32) >> 32, e & 65535) != off {
+        return 0;
+    }
+    if load8(o) == 0 {
         return 0;
     }
     return o;
@@ -4892,17 +6654,28 @@ fn generic_class(int ctx, int n) -> int {
 #[no_alloc]
 fn list_push(int list, int o) {
     let top = load64(wrapping_add(list, 8));
-    let cap = load64(wrapping_add(list, 16));
-    if top == cap {
-        let grown = wrapping_mul(wrapping_add(cap, 32), 2);
-        let buf = realloc(load64(list), wrapping_mul(grown, 8));
-        if buf == 0 {
-            out_of_memory();
-        }
-        store64(list, buf);
-        store64(wrapping_add(list, 16), grown);
+    // The growth is off the common way, which then saves no register.
+    if top == load64(wrapping_add(list, 16)) {
+        list_grow_push(list, o);
+        return;
     }
     store64(wrapping_add(load64(list), wrapping_mul(top, 8)), o);
+    store64(wrapping_add(list, 8), wrapping_add(top, 1));
+}
+
+// `list_push` on a full list.
+#[no_alloc]
+fn list_grow_push(int list, int o) {
+    let top = load64(wrapping_add(list, 8));
+    let cap = load64(wrapping_add(list, 16));
+    let grown = wrapping_mul(wrapping_add(cap, 32), 2);
+    let buf = realloc(load64(list), wrapping_mul(grown, 8));
+    if buf == 0 {
+        out_of_memory();
+    }
+    store64(list, buf);
+    store64(wrapping_add(list, 16), grown);
+    store64(wrapping_add(buf, wrapping_mul(top, 8)), o);
     store64(wrapping_add(list, 8), wrapping_add(top, 1));
 }
 
@@ -5100,7 +6873,19 @@ fn drop_word(int ctx, int w) {
         store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_sub(c, 1));
         return;
     }
+    // A string owns no object: it goes now, not through the work list.
+    if load8(o) == KIND_STRING {
+        free_leaf_string(ctx, o);
+        return;
+    }
     work_push(state(ctx), o);
+}
+
+// String `o`, whose last owner let go, goes.
+#[no_alloc]
+fn free_leaf_string(int ctx, int o) {
+    free_string(o);
+    free_slot(ctx, o);
 }
 
 // The `n` words at `at` lose their owner, by their packed kinds `kinds`
@@ -5150,23 +6935,32 @@ fn drop_elements(int ctx, int at, int n) {
     let rt = state(ctx);
     let lo = load64(wrapping_add(rt, RT_LO));
     let hi = load64(wrapping_add(rt, RT_HI));
-    let i = 0;
-    while i < n {
-        let w = load64(wrapping_add(at, wrapping_mul(i, 8)));
-        i = wrapping_add(i, 1);
-        if w >= lo && w < hi {
-            let from = i;
-            while i < n && load64(wrapping_add(at, wrapping_mul(i, 8))) == w {
-                i = wrapping_add(i, 1);
-            }
-            // Of equal words, all but the last leave the object an owner.
-            let more = wrapping_sub(i, from);
-            if more > 0 {
-                more = wrapping_sub(more, drop_owners(ctx, w, more));
-            }
-            while more >= 0 {
+    let end = wrapping_add(at, wrapping_mul(n, 8));
+    let p = at;
+    // A test a branch: each element asks these.
+    while p < end {
+        let w = load64(p);
+        p = wrapping_add(p, 8);
+        if w >= lo {
+            if w < hi {
+                let more = 0;
+                while p < end {
+                    if load64(p) != w {
+                        break;
+                    }
+                    more = wrapping_add(more, 1);
+                    p = wrapping_add(p, 8);
+                }
+                // Of equal words, all but the last leave the object an
+                // owner.
+                if more > 0 {
+                    more = wrapping_sub(more, drop_owners(ctx, w, more));
+                }
                 drop_word(ctx, w);
-                more = wrapping_sub(more, 1);
+                while more > 0 {
+                    drop_word(ctx, w);
+                    more = wrapping_sub(more, 1);
+                }
             }
         }
     }
@@ -5190,6 +6984,7 @@ fn retain_words(int ctx, int at, int n, int kinds) {
 }
 
 // Where function value `o`'s words are.
+#[inline(always)]
 #[no_alloc]
 fn fn_words(int o) -> int {
     if load32(wrapping_add(o, FN_COUNT)) > FN_INLINE_WORDS {
@@ -5258,8 +7053,19 @@ fn drop_array(int ctx, int o) {
 #[no_alloc]
 fn free_one(int ctx, int o) {
     let kind = load8(o);
+    // Strings and arrays, the most freed, first.
+    if kind == KIND_STRING {
+        free_string(o);
+        free_slot(ctx, o);
+        return;
+    }
+    if kind == KIND_ARRAY {
+        free_array(ctx, o);
+        free_slot(ctx, o);
+        return;
+    }
     if kind == KIND_CORO {
-        let _ = coro_free(ctx, o);
+        let _ = run_owed(ctx, o, OWED_FREE);
     }
     if kind == KIND_STREAM && load64(wrapping_add(o, STREAM_FD)) > 2 {
         close(load64(wrapping_add(o, STREAM_FD)));
@@ -5279,19 +7085,7 @@ fn free_one(int ctx, int o) {
     if kind == KIND_WEAK {
         weak_gone(ctx, o);
     }
-    if kind == KIND_STRING {
-        let tag = load8(wrapping_add(o, LAYOUT_STRING_TAG_AT));
-        if tag == LAYOUT_STRING_OWNED_TAG {
-            if load64(wrapping_add(o, LAYOUT_STRING_OWNED_CAP_AT)) != 0 {
-                free(load64(wrapping_add(o, LAYOUT_STRING_OWNED_PTR_AT)));
-            }
-        } else if tag == LAYOUT_STRING_SHARED_TAG {
-            let buf = load64(wrapping_add(o, LAYOUT_STRING_BUF_AT));
-            if fetch_add64(wrapping_add(buf, LAYOUT_STRING_REFS_AT), -1) == 1 {
-                free(buf);
-            }
-        }
-    } else if kind == KIND_ENUM || kind == KIND_INSTANCE {
+    if kind == KIND_ENUM || kind == KIND_INSTANCE {
         let tag = load8(wrapping_add(o, LAYOUT_STORE_TAG_AT));
         if tag == LAYOUT_STORE_INLINE_TAG {
             drop_words(
@@ -5312,28 +7106,6 @@ fn free_one(int ctx, int o) {
                 free(ptr);
             }
         }
-    } else if kind == KIND_ARRAY {
-        let tag = load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT));
-        let ptr = 0;
-        let cap = 0;
-        if tag == LAYOUT_ARRAY_WORDS_TAG {
-            ptr = load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT));
-            cap = load64(wrapping_add(o, LAYOUT_ARRAY_CAP_AT));
-            drop_array(ctx, o);
-        } else if tag == LAYOUT_ARRAY_LANES_TAG {
-            ptr = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT));
-            cap = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_CAP_AT));
-            drop_array(ctx, o);
-        } else if tag == LAYOUT_ARRAY_BYTES_TAG {
-            ptr = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT));
-            cap = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_CAP_AT));
-        } else {
-            ptr = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT));
-            cap = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_CAP_AT));
-        }
-        if cap != 0 {
-            free(ptr);
-        }
     } else if kind == KIND_FN {
         drop_words(
             ctx,
@@ -5346,6 +7118,50 @@ fn free_one(int ctx, int o) {
         }
     }
     free_slot(ctx, o);
+}
+
+// The bytes string `o` holds go.
+#[inline(always)]
+#[no_alloc]
+fn free_string(int o) {
+    let tag = load8(wrapping_add(o, LAYOUT_STRING_TAG_AT));
+    if tag == LAYOUT_STRING_OWNED_TAG {
+        if load64(wrapping_add(o, LAYOUT_STRING_OWNED_CAP_AT)) != 0 {
+            free(load64(wrapping_add(o, LAYOUT_STRING_OWNED_PTR_AT)));
+        }
+    } else if tag == LAYOUT_STRING_SHARED_TAG {
+        let buf = load64(wrapping_add(o, LAYOUT_STRING_BUF_AT));
+        if fetch_add64(wrapping_add(buf, LAYOUT_STRING_REFS_AT), -1) == 1 {
+            free(buf);
+        }
+    }
+}
+
+// The elements array `o` owns lose their owner, and its buffer goes.
+#[inline(always)]
+#[no_alloc]
+fn free_array(int ctx, int o) {
+    let tag = load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT));
+    let ptr = 0;
+    let cap = 0;
+    if tag == LAYOUT_ARRAY_WORDS_TAG {
+        ptr = load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT));
+        cap = load64(wrapping_add(o, LAYOUT_ARRAY_CAP_AT));
+        drop_array(ctx, o);
+    } else if tag == LAYOUT_ARRAY_LANES_TAG {
+        ptr = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT));
+        cap = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_CAP_AT));
+        drop_array(ctx, o);
+    } else if tag == LAYOUT_ARRAY_BYTES_TAG {
+        ptr = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_PTR_AT));
+        cap = load64(wrapping_add(o, LAYOUT_ARRAY_BYTES_CAP_AT));
+    } else {
+        ptr = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_PTR_AT));
+        cap = load64(wrapping_add(o, LAYOUT_ARRAY_SINGLES_CAP_AT));
+    }
+    if cap != 0 {
+        free(ptr);
+    }
 }
 
 // Free what the worklist holds past `base`, and run the `drop`s left due.
@@ -8284,28 +10100,62 @@ fn call_words(int ctx, int callee, int args, int n, int out) -> int {
 // body is entered by a resume.
 #[no_alloc]
 fn direct_entry(int ctx, int callee, int args, int n, int out) -> int {
-    if callee < 0 || callee >= load64(wrapping_add(state(ctx), RT_NPC)) {
-        let f = object_of(ctx, callee);
-        if f == 0 || load8(f) != KIND_FN || load64(wrapping_add(f, FN_MASK)) != 0 {
-            return 0;
+    // Each call of a closure asks this: a test a branch, and no call on
+    // the way of a function value.
+    let rt = state(ctx);
+    let npc = load64(wrapping_add(rt, RT_NPC));
+    if callee >= 0 {
+        if callee < npc {
+            return direct_code(ctx, callee, args, n, out);
         }
-        let caps = load32(wrapping_add(f, FN_CAPTURES));
-        let len = wrapping_add(caps, n);
-        // Any flag of the arity makes it another number.
-        if load32(wrapping_add(f, FN_ARITY)) != n || len > FN_ENTRY_WORDS {
-            return 0;
+    }
+    let f = find_object(rt, callee);
+    if f == 0 {
+        return 0;
+    }
+    if load8(f) != KIND_FN {
+        return 0;
+    }
+    if load64(wrapping_add(f, FN_MASK)) != 0 {
+        return 0;
+    }
+    // Any flag of the arity makes it another number.
+    if load32(wrapping_add(f, FN_ARITY)) != n {
+        return 0;
+    }
+    let caps = load32(wrapping_add(f, FN_CAPTURES));
+    let len = wrapping_add(caps, n);
+    if len > FN_ENTRY_WORDS {
+        return 0;
+    }
+    let pc = load32(wrapping_add(f, FN_ENTRY));
+    if pc >= npc {
+        return 0;
+    }
+    let e = load64(wrapping_add(load64(wrapping_add(rt, RT_BY_PC)), wrapping_mul(pc, 8)));
+    if e == 0 {
+        return 0;
+    }
+    if load8(wrapping_add(e, ENTRY_GENERATOR)) != 0 {
+        return 0;
+    }
+    let takes = load32(wrapping_add(e, ENTRY_ARITY));
+    if len < (takes >> 16) {
+        return 0;
+    }
+    let words = takes & 65535;
+    if words > FN_ENTRY_WORDS {
+        return 0;
+    }
+    if caps == 0 {
+        if load32(wrapping_add(f, LAYOUT_HEADER_COUNT)) == LAYOUT_COUNT_IMMORTAL {
+            let _ = cache_fn(ctx, f, e, n);
         }
-        let e = entry_of(ctx, load32(wrapping_add(f, FN_ENTRY)));
-        if e == 0 || load8(wrapping_add(e, ENTRY_GENERATOR)) != 0 {
-            return 0;
-        }
-        let takes = load32(wrapping_add(e, ENTRY_ARITY));
-        if len < (takes >> 16) || takes & 65535 > FN_ENTRY_WORDS {
-            return 0;
-        }
-        // Word by word: a call passes few.
+    }
+    // Word by word: a call passes few.
+    let i = 0;
+    if caps > 0 {
         let from = fn_words(f);
-        let i = 0;
         while i < caps {
             store64(
                 wrapping_add(out, wrapping_mul(i, 8)),
@@ -8313,19 +10163,27 @@ fn direct_entry(int ctx, int callee, int args, int n, int out) -> int {
             );
             i = wrapping_add(i, 1);
         }
-        while i < len {
-            store64(
-                wrapping_add(out, wrapping_mul(i, 8)),
-                load64(wrapping_add(args, wrapping_mul(wrapping_sub(i, caps), 8))),
-            );
-            i = wrapping_add(i, 1);
-        }
-        while i < takes & 65535 {
-            store64(wrapping_add(out, wrapping_mul(i, 8)), 0);
-            i = wrapping_add(i, 1);
-        }
-        return e;
     }
+    let to = wrapping_add(out, wrapping_mul(caps, 8));
+    let j = 0;
+    while j < n {
+        store64(
+            wrapping_add(to, wrapping_mul(j, 8)),
+            load64(wrapping_add(args, wrapping_mul(j, 8))),
+        );
+        j = wrapping_add(j, 1);
+    }
+    i = len;
+    while i < words {
+        store64(wrapping_add(out, wrapping_mul(i, 8)), 0);
+        i = wrapping_add(i, 1);
+    }
+    return e;
+}
+
+// `direct_entry` of code offset `callee`.
+#[no_alloc]
+fn direct_code(int ctx, int callee, int args, int n, int out) -> int {
     let e = call_words(ctx, callee, args, n, out);
     if e == 0 || load8(wrapping_add(e, ENTRY_GENERATOR)) != 0 {
         return 0;
@@ -8342,6 +10200,50 @@ fn fn_entry(int ctx, int callee, int args, int n, int out) -> int {
         return 0;
     }
     return load64(wrapping_add(e, ENTRY_CODE));
+}
+
+// Slots of the context's cache of function values, and where a cached
+// word keeps its arity (`machine::native::FN_CACHE_SLOTS`,
+// `FAST_ARITY_SHIFT`).
+const FN_CACHE_SLOTS = 16;
+
+const FAST_ARITY_SHIFT = 56;
+
+// Function value `f`, which captures nothing and lives as long as the
+// program, entered on the `n` words given at body `e`, goes in the
+// context's cache when its body takes exactly those words: native code
+// then enters it with no runtime call, as it does under the Rust runtime.
+#[no_alloc]
+fn cache_fn(int ctx, int f, int e, int n) -> int {
+    // The arena's and the tracing collector's slots may be reused
+    // (`loose`, here with no call).
+    let born = load64(wrapping_add(state(ctx), RT_BORN));
+    if born == BORN_IMMORTAL {
+        return 0;
+    }
+    if born == BORN_TRACED {
+        if load8(wrapping_add(f, HEADER_TRACED)) != 0 {
+            return 0;
+        }
+    }
+    let takes = load32(wrapping_add(e, ENTRY_ARITY));
+    if takes & 65535 != n {
+        return 0;
+    }
+    if (takes >> 16) > n {
+        return 0;
+    }
+    let code = load64(wrapping_add(e, ENTRY_CODE));
+    if code >> FAST_ARITY_SHIFT != 0 {
+        return 0;
+    }
+    let at = wrapping_add(
+        wrapping_add(ctx, LAYOUT_CTX_FN_CACHE),
+        wrapping_mul((f >> 4) & wrapping_sub(FN_CACHE_SLOTS, 1), 16),
+    );
+    store64(at, f);
+    store64(wrapping_add(at, 8), code | (n << FAST_ARITY_SHIFT));
+    return 0;
 }
 
 // `coil_native_fn_entry_pair(ctx, callee, args, n, out)`: `fn_entry` for a
@@ -8682,6 +10584,9 @@ fn report_alone(int ctx, int table) -> int {
 #[no_alloc]
 fn finish(int ctx, int table) -> int {
     let rt = state(ctx);
+    if COUNT_CHECK {
+        store64(wrapping_add(rt, RT_PANICKED), 1);
+    }
     if load64(wrapping_add(rt, RT_HOME)) == 0 && load64(wrapping_add(rt, RT_POOL)) != 0 {
         // Threads that wait for a message stop waiting.
         store64(wrapping_add(load64(wrapping_add(rt, RT_POOL)), P_PANICKED), 1);
@@ -9404,6 +11309,54 @@ fn call_drop(int ctx, int o) -> int {
     return 1;
 }
 
+// Run what object `o` owes as a release or the collector does (`what`,
+// `OWED_*`), with the caller's unwind state set aside. A panic in it ends
+// the program at once: it is reported and no `defer` runs (the Rust
+// runtime's `abort_after_finalizer_panic`). Under an embedding host the
+// panic stays for the caller, as before.
+#[no_alloc]
+fn run_owed(int ctx, int o, int what) -> int {
+    let rt = state(ctx);
+    let bail_was = load64(wrapping_add(ctx, LAYOUT_CTX_BAIL));
+    let trap_was = load64(wrapping_add(ctx, LAYOUT_CTX_TRAP));
+    let message_was = load64(wrapping_add(rt, RT_MESSAGE));
+    let placed_was = load64(wrapping_add(rt, RT_PLACED));
+    let trace = load64(wrapping_add(ctx, LAYOUT_CTX_TRACE));
+    let sites_was = 0;
+    if trace != 0 {
+        sites_was = load32(trace);
+    }
+    let _ = clear_panic(ctx);
+    let r = 0;
+    if what == OWED_DROP {
+        r = call_drop(ctx, o);
+    } else if what == OWED_CLOSE {
+        r = coro_close(ctx, o);
+    } else {
+        r = coro_free(ctx, o);
+    }
+    if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == LAYOUT_BAIL_PANIC {
+        if load64(wrapping_add(rt, RT_EMBED)) != 0 {
+            return r;
+        }
+        if COUNT_CHECK {
+            store64(wrapping_add(rt, RT_PANICKED), 1);
+        }
+        if load64(wrapping_add(ctx, LAYOUT_CTX_TRAP)) != TRAP_CANCEL {
+            let _ = report_alone(ctx, load64(wrapping_add(rt, RT_REPORT)));
+        }
+        exit(1);
+    }
+    store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), bail_was);
+    store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), trap_was);
+    store64(wrapping_add(rt, RT_MESSAGE), message_was);
+    store64(wrapping_add(rt, RT_PLACED), placed_was);
+    if trace != 0 {
+        store32(trace, sites_was);
+    }
+    return r;
+}
+
 // Whether object `o` owes its type's `drop` (one that has not run).
 #[no_alloc]
 fn owes_drop(int ctx, int o) -> bool {
@@ -9426,7 +11379,7 @@ fn run_due(int ctx) {
         let o = load64(wrapping_add(load64(list), wrapping_mul(i, 8)));
         i = wrapping_add(i, 1);
         store32(wrapping_add(o, LAYOUT_HEADER_COUNT), 0);
-        call_drop(ctx, o);
+        let _ = run_owed(ctx, o, OWED_DROP);
         let c = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
         if c == 0 {
             store32(wrapping_add(o, LAYOUT_HEADER_COUNT), 1);
@@ -12139,6 +14092,11 @@ fn io_wait(int ctx, int fd, int events, int ms) -> int {
             return IW_TIMED_OUT;
         }
         let s = sched(ctx);
+        comptime if target::os() == "wasi" {
+            // A task's frames park only at the scheduler's own waits: on
+            // wasm an I/O wait blocks.
+            s = 0;
+        }
         if s != 0 {
             let t = sched_current(s);
             store64(wrapping_add(t, T_EVENTS), events);
@@ -12424,15 +14382,18 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     // `from_bytes_take(v)`: the string takes the bytes, the array is left
     // empty; on bytes that are not UTF-8 it keeps them.
     if id == 176 {
-        let r = from_bytes(ctx, how, a0);
-        if arr_tag(a0) == LAYOUT_ARRAY_BYTES_TAG &&
-           is_utf8(
-            load64(wrapping_add(a0, LAYOUT_ARRAY_BYTES_PTR_AT)),
-            load64(wrapping_add(a0, LAYOUT_ARRAY_BYTES_LEN_AT)),
-        ) {
-            store64(wrapping_add(a0, LAYOUT_ARRAY_BYTES_LEN_AT), 0);
+        if arr_tag(a0) != LAYOUT_ARRAY_BYTES_TAG {
+            return from_bytes(ctx, how, a0);
         }
-        return r;
+        // The bytes are read once.
+        let p = load64(wrapping_add(a0, LAYOUT_ARRAY_BYTES_PTR_AT));
+        let n = load64(wrapping_add(a0, LAYOUT_ARRAY_BYTES_LEN_AT));
+        if !is_utf8(p, n) {
+            return host_enum(ctx, how, 1, unit_enum(ctx, 0), 1);
+        }
+        let s = decoded(ctx, p, n);
+        store64(wrapping_add(a0, LAYOUT_ARRAY_BYTES_LEN_AT), 0);
+        return host_enum(ctx, how, 0, s, 1);
     }
     // `hash_combine(acc, h)` (`machine::hash_seed::combine`).
     if id == 246 {
@@ -13215,7 +15176,125 @@ fn fiber_free(int ctx, int f) -> int {
             let _ = stack_drop(s, GEN_STACK_BYTES);
         }
     }
+    let _ = fiber_park_free(f);
     free(f);
+    return 0;
+}
+
+comptime if target::os() == "wasi" {
+    // A yield of the generator of fiber record `f`: the body parks its
+    // frame at it (`wasm_gen_run` takes the record), and the record's
+    // first word, native code's resumer stack pointer, says it yielded.
+    #[no_alloc]
+    fn wasm_gen_park(int ctx, int f) -> int {
+        store64(f, 1);
+        store64(wrapping_add(ctx, coil_wasm_park_at(PK_PARK)), 1);
+        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), PK_BAILED);
+        return 0;
+    }
+
+    // Run generator `o`'s body (`fiber_run`) from its start, or from the
+    // yield its record `f` parked at, until it yields or returns.
+    #[no_alloc]
+    fn wasm_gen_run(int ctx, int o, int f) -> int {
+        let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
+        let how = PK_VALUE;
+        if load64(wrapping_add(f, FIBER_CLOSING)) != 0 {
+            how = PK_CLOSE;
+        }
+        store32(wrapping_add(ctx, coil_wasm_park_at(PK_RESUME)), load64(wrapping_add(f, 8)));
+        store64(wrapping_add(f, 8), 0);
+        store64(wrapping_add(ctx, coil_wasm_park_at(PK_WORD)), load64(wrapping_add(f, FIBER_SEND)));
+        store64(wrapping_add(ctx, coil_wasm_park_at(PK_HOW)), how);
+        store64(wrapping_add(ctx, LAYOUT_CTX_RET_HI), load64(wrapping_add(f, FIBER_MISSING)));
+        store64(f, 0);
+        let v = coil_rt_call2(
+            load64(wrapping_add(e, ENTRY_CODE)),
+            ctx,
+            wrapping_add(f, FIBER_WORDS),
+        );
+        store32(wrapping_add(ctx, coil_wasm_park_at(PK_RESUME)), 0);
+        let parked = wrapping_add(ctx, coil_wasm_park_at(PK_PARKED));
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
+            if load64(f) == 0 {
+                // It waits on a task: only a task's own frames park, and
+                // its resumer's call would have to.
+                return wasi_stuck(em_text(MSG_WASI_FIBERS));
+            }
+            store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
+            store64(wrapping_add(f, 8), load32(parked));
+            store32(parked, 0);
+        } else {
+            store64(wrapping_add(f, FIBER_VALUE), v);
+            store64(wrapping_add(f, FIBER_DONE), 1);
+        }
+        return 0;
+    }
+
+    // Run task `t` (`task_run`) from its body's start, or from the wait
+    // its frames parked at, until it waits again or its body is done.
+    #[no_alloc]
+    fn wasm_task_run(int ctx, int s, int t) -> int {
+        let rt = state(ctx);
+        let gen = load64(wrapping_add(rt, RT_GEN));
+        let how = PK_VALUE;
+        let word = 0;
+        if load64(wrapping_add(t, T_CODE)) == 0 {
+            // The body owns its generator's words from here on.
+            let o = load64(wrapping_add(t, T_CORO));
+            let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
+            coro_take_words(o, wrapping_add(t, T_WORDS));
+            store64(wrapping_add(t, T_CODE), load64(wrapping_add(e, ENTRY_CODE)));
+            store64(wrapping_add(rt, RT_GEN), 0);
+        } else {
+            // What `sched_block` gives its waiter.
+            store64(wrapping_add(rt, RT_GEN), load64(wrapping_add(t, T_GEN)));
+            if load64(wrapping_add(t, T_DELIVER)) != 0 {
+                store64(wrapping_add(t, T_DELIVER), 0);
+                how = PK_CANCEL;
+            } else if !stop_due(ctx) {
+                word = load64(wrapping_add(t, T_WAKE));
+            }
+        }
+        store32(wrapping_add(ctx, coil_wasm_park_at(PK_RESUME)), load64(wrapping_add(t, 8)));
+        store64(wrapping_add(t, 8), 0);
+        store64(wrapping_add(ctx, coil_wasm_park_at(PK_WORD)), word);
+        store64(wrapping_add(ctx, coil_wasm_park_at(PK_HOW)), how);
+        let r = coil_rt_call2(load64(wrapping_add(t, T_CODE)), ctx, wrapping_add(t, T_WORDS));
+        store32(wrapping_add(ctx, coil_wasm_park_at(PK_RESUME)), 0);
+        let parked = wrapping_add(ctx, coil_wasm_park_at(PK_PARKED));
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
+            store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
+            store64(wrapping_add(t, 8), load32(parked));
+            store32(parked, 0);
+        } else {
+            store64(wrapping_add(t, FIBER_VALUE), task_ended(ctx, t, r));
+            store64(wrapping_add(t, FIBER_DONE), 1);
+        }
+        store64(wrapping_add(rt, RT_GEN), gen);
+        let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
+        store64(epoch, wrapping_add(load64(epoch), 1));
+        return 0;
+    }
+
+    // A task waits (`sched_block`): its frames park, back to the
+    // scheduler's loop (`wasm_task_run` takes their records).
+    #[no_alloc]
+    fn wasm_task_park(int ctx, int t) -> int {
+        store64(wrapping_add(t, T_GEN), load64(wrapping_add(state(ctx), RT_GEN)));
+        store64(wrapping_add(ctx, coil_wasm_park_at(PK_PARK)), 1);
+        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), PK_BAILED);
+        return 0;
+    }
+}
+
+// The park record of a fiber record `f` on wasm, where its body's frame
+// waits (`wasm_gen_run`).
+#[no_alloc]
+fn fiber_park_free(int f) -> int {
+    comptime if target::os() == "wasi" {
+        let _ = wasm_park_chain_free(load64(wrapping_add(f, 8)));
+    }
     return 0;
 }
 
@@ -13232,23 +15311,27 @@ fn fiber_run(int ctx, int o, int f, int first) -> int {
     store64(wrapping_add(f, FIBER_PREV), load64(wrapping_add(rt, RT_GEN)));
     store64(wrapping_add(rt, RT_GEN), f);
     coro_set(o, CORO_RUNNING);
-    let base = load64(wrapping_add(f, FIBER_STACK));
-    let own = wrapping_add(base, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
-    let _ = limit_set(ctx, own, own, was);
-    if first != 0 {
-        let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
-        coil_rt_fiber_start(
-            f,
-            wrapping_add(base, GEN_STACK_BYTES),
-            load64(wrapping_add(e, ENTRY_CODE)),
-            ctx,
-            wrapping_add(f, FIBER_WORDS),
-        );
+    comptime if target::os() == "wasi" {
+        let _ = wasm_gen_run(ctx, o, f);
     } else {
-        coil_rt_fiber_switch(f, load64(wrapping_add(f, 8)));
+        let base = load64(wrapping_add(f, FIBER_STACK));
+        let own = wrapping_add(base, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
+        let _ = limit_set(ctx, own, own, was);
+        if first != 0 {
+            let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
+            coil_rt_fiber_start(
+                f,
+                wrapping_add(base, GEN_STACK_BYTES),
+                load64(wrapping_add(e, ENTRY_CODE)),
+                ctx,
+                wrapping_add(f, FIBER_WORDS),
+            );
+        } else {
+            coil_rt_fiber_switch(f, load64(wrapping_add(f, 8)));
+        }
+        store64(f, 0);
+        let _ = limit_set(ctx, limit, real, was);
     }
-    store64(f, 0);
-    let _ = limit_set(ctx, limit, real, was);
     let job = load64(wrapping_add(rt, RT_JOB));
     if job != 0 && fetch_add64(wrapping_add(job, J_CANCEL), 0) != 0 {
         // The job was stopped meanwhile (`job_cancel`).
@@ -13290,9 +15373,12 @@ fn resume(int ctx, int handle, int send, int has_send) -> int {
         if e == 0 || n < (load32(wrapping_add(e, ENTRY_ARITY)) >> 16) {
             return bail(ctx);
         }
-        let s = gen_stack(ctx);
-        if s == 0 {
-            return bail(ctx);
+        let s = 0;
+        comptime if target::os() != "wasi" {
+            s = gen_stack(ctx);
+            if s == 0 {
+                return bail(ctx);
+            }
         }
         let f = calloc(1, wrapping_add(FIBER_BYTES, coro_extra(o, e)));
         if f == 0 {
@@ -13350,14 +15436,20 @@ fn gen_yield(int ctx, int value) -> int {
     store64(wrapping_add(f, FIBER_MASK), load64(wrapping_add(ctx, LAYOUT_CTX_GEN_MASK)));
     store64(wrapping_add(ctx, LAYOUT_CTX_GEN_HOMES), 0);
     store64(wrapping_add(ctx, LAYOUT_CTX_GEN_MASK), 0);
-    coil_rt_fiber_switch(wrapping_add(f, 8), load64(f));
-    if load64(wrapping_add(f, FIBER_CLOSING)) != 0 {
-        store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
-        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
-        return 0;
+    comptime if target::os() == "wasi" {
+        // The frame parks; its resume takes the word at the yield
+        // (`coil_native_park_how`).
+        return wasm_gen_park(ctx, f);
+    } else {
+        coil_rt_fiber_switch(wrapping_add(f, 8), load64(f));
+        if load64(wrapping_add(f, FIBER_CLOSING)) != 0 {
+            store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
+            store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
+            return 0;
+        }
+        store64(wrapping_add(ctx, LAYOUT_CTX_RET_HI), load64(wrapping_add(f, FIBER_MISSING)));
+        return load64(wrapping_add(f, FIBER_SEND));
     }
-    store64(wrapping_add(ctx, LAYOUT_CTX_RET_HI), load64(wrapping_add(f, FIBER_MISSING)));
-    return load64(wrapping_add(f, FIBER_SEND));
 }
 
 // Take the cleanup pads recorded after `mark` (the list's end before; 0:
@@ -13393,6 +15485,13 @@ fn run_pads_after(int ctx, int mark) -> int {
         store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
         store64(wrapping_add(rt, RT_MESSAGE), 0);
         let _ = coil_rt_call2(load64(wrapping_add(pad, 8)), ctx, wrapping_add(pad, 24));
+        comptime if target::os() == "wasi" {
+            if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
+                // The `defer` waited on a task: no frame of a task's own
+                // to park with.
+                return wasi_stuck(em_text(MSG_WASI_FIBERS));
+            }
+        }
         if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == LAYOUT_BAIL_PANIC {
             panicked = 1;
             trap = load64(wrapping_add(ctx, LAYOUT_CTX_TRAP));
@@ -13608,7 +15707,53 @@ fn cleanup_run(int ctx, int list) -> int {
 // is still live.
 #[no_alloc]
 fn shutdown(int ctx) -> int {
-    return cleanup_rest(ctx, 0);
+    let r = cleanup_rest(ctx, 0);
+    if COUNT_CHECK {
+        count_check(ctx);
+    }
+    return r;
+}
+
+// `COUNT_CHECK`: each object still in a chunk at the end has a count of 1
+// or more (what reached 0 was freed), or is immortal. A strategy that
+// counts nothing is not checked, nor a program that panicked: what the
+// unwind passed by keeps its counts.
+#[no_alloc]
+fn count_check(int ctx) {
+    let rt = state(ctx);
+    if KEEPS_ALL || load64(wrapping_add(rt, RT_PANICKED)) != 0 {
+        return;
+    }
+    let bad = 0;
+    let k = chunk_count(rt);
+    while k > 0 {
+        k = wrapping_sub(k, 1);
+        let chunk = chunk_at(rt, k);
+        let size = chunk_entry(rt, chunk) & 65535;
+        let o = chunk;
+        if size != 0 {
+            o = wrapping_add(chunk, wrapping_mul(coil_rt_udiv(CHUNK, size), size));
+        }
+        while o > chunk {
+            o = wrapping_sub(o, size);
+            let c = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+            if load8(o) != 0 && c != LAYOUT_COUNT_IMMORTAL && (c == 0 || c >= 2147483648) {
+                bad = wrapping_add(bad, 1);
+            }
+        }
+    }
+    if bad == 0 {
+        return;
+    }
+    let t = malloc(NUM_TEXT_MAX);
+    if t == 0 {
+        exit(1);
+    }
+    let n = text_int(t, 0, bad);
+    put(em_text(MSG_COUNT_CHECK));
+    put_bytes(t, n);
+    put(em_text(MSG_NEWLINE_TEXT));
+    exit(1);
 }
 
 // `coil_native_print(ctx, word)`: `print` of string `word` to stdout.
@@ -14240,6 +16385,7 @@ fn task_free(int ctx, int s, int t) -> int {
     let _ = run_unlink(s, t);
     let _ = drop_wait(s, t);
     let _ = stack_free(ctx, load64(wrapping_add(t, T_STACK)));
+    let _ = fiber_park_free(t);
     let _ = rc(ctx, load64(wrapping_add(t, T_CORO)), 1);
     let _ = rc(ctx, load64(wrapping_add(t, T_PANIC)), 1);
     free(t);
@@ -14567,6 +16713,12 @@ fn clear_panic(int ctx) -> int {
 #[no_alloc]
 fn task_main(int ctx, int t) -> int {
     let r = coil_rt_call2(load64(wrapping_add(t, T_CODE)), ctx, wrapping_add(t, T_WORDS));
+    return task_ended(ctx, t, r);
+}
+
+// Task `t`'s body returned `r`, or unwound: 0, or 1 when it failed.
+#[no_alloc]
+fn task_ended(int ctx, int t, int r) -> int {
     if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == 0 {
         let _ = rc(ctx, r, 1);
         return 0;
@@ -14595,48 +16747,52 @@ fn task_main(int ctx, int t) -> int {
 // follow it, and the views native code keeps go stale.
 #[no_alloc]
 fn task_run(int ctx, int s, int t) -> int {
-    let rt = state(ctx);
-    let gen = load64(wrapping_add(rt, RT_GEN));
-    let limit = load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT));
-    let real = limit_real(ctx);
-    let was = load64(wrapping_add(rt, RT_STOPPED));
-    if load64(wrapping_add(t, T_STACK)) == 0 {
-        let st = deep_stack(ctx);
-        if st == 0 {
-            out_of_memory();
-        }
-        store64(wrapping_add(t, T_STACK), st);
-        // The body owns its generator's words from here on.
-        let o = load64(wrapping_add(t, T_CORO));
-        let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
-        coro_take_words(o, wrapping_add(t, T_WORDS));
-        store64(wrapping_add(t, T_CODE), load64(wrapping_add(e, ENTRY_CODE)));
-        store64(wrapping_add(rt, RT_GEN), 0);
-        let own = wrapping_add(st, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
-        let _ = limit_set(ctx, own, own, was);
-        coil_rt_fiber_start(
-            t,
-            wrapping_add(st, DEEP_STACK_BYTES),
-            load64(wrapping_add(rt, RT_TASK_MAIN)),
-            ctx,
-            t,
-        );
+    comptime if target::os() == "wasi" {
+        return wasm_task_run(ctx, s, t);
     } else {
-        store64(wrapping_add(rt, RT_GEN), load64(wrapping_add(t, T_GEN)));
-        let _ = limit_set(
-            ctx,
-            load64(wrapping_add(t, T_LIMIT)),
-            load64(wrapping_add(t, T_REAL)),
-            load64(wrapping_add(t, T_STOPPED)),
-        );
-        coil_rt_fiber_switch(t, load64(wrapping_add(t, 8)));
+        let rt = state(ctx);
+        let gen = load64(wrapping_add(rt, RT_GEN));
+        let limit = load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT));
+        let real = limit_real(ctx);
+        let was = load64(wrapping_add(rt, RT_STOPPED));
+        if load64(wrapping_add(t, T_STACK)) == 0 {
+            let st = deep_stack(ctx);
+            if st == 0 {
+                out_of_memory();
+            }
+            store64(wrapping_add(t, T_STACK), st);
+            // The body owns its generator's words from here on.
+            let o = load64(wrapping_add(t, T_CORO));
+            let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
+            coro_take_words(o, wrapping_add(t, T_WORDS));
+            store64(wrapping_add(t, T_CODE), load64(wrapping_add(e, ENTRY_CODE)));
+            store64(wrapping_add(rt, RT_GEN), 0);
+            let own = wrapping_add(st, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
+            let _ = limit_set(ctx, own, own, was);
+            coil_rt_fiber_start(
+                t,
+                wrapping_add(st, DEEP_STACK_BYTES),
+                load64(wrapping_add(rt, RT_TASK_MAIN)),
+                ctx,
+                t,
+            );
+        } else {
+            store64(wrapping_add(rt, RT_GEN), load64(wrapping_add(t, T_GEN)));
+            let _ = limit_set(
+                ctx,
+                load64(wrapping_add(t, T_LIMIT)),
+                load64(wrapping_add(t, T_REAL)),
+                load64(wrapping_add(t, T_STOPPED)),
+            );
+            coil_rt_fiber_switch(t, load64(wrapping_add(t, 8)));
+        }
+        store64(t, 0);
+        store64(wrapping_add(rt, RT_GEN), gen);
+        let _ = limit_set(ctx, limit, real, was);
+        let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
+        store64(epoch, wrapping_add(load64(epoch), 1));
+        return 0;
     }
-    store64(t, 0);
-    store64(wrapping_add(rt, RT_GEN), gen);
-    let _ = limit_set(ctx, limit, real, was);
-    let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
-    store64(epoch, wrapping_add(load64(epoch), 1));
-    return 0;
 }
 
 // Milliseconds of `ns` nanoseconds for `poll`, rounded up.
@@ -14853,24 +17009,30 @@ fn sched_block(int ctx, int s, int kind, int arg) -> int {
         }
         return wake;
     }
-    let rt = state(ctx);
-    store64(wrapping_add(t, T_GEN), load64(wrapping_add(rt, RT_GEN)));
-    store64(wrapping_add(t, T_LIMIT), load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT)));
-    store64(wrapping_add(t, T_REAL), limit_real(ctx));
-    store64(wrapping_add(t, T_STOPPED), load64(wrapping_add(rt, RT_STOPPED)));
-    coil_rt_fiber_switch(wrapping_add(t, 8), load64(t));
-    let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
-    store64(epoch, wrapping_add(load64(epoch), 1));
-    if load64(wrapping_add(t, T_DELIVER)) != 0 {
-        store64(wrapping_add(t, T_DELIVER), 0);
-        store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
-        store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
-        return 0;
+    comptime if target::os() == "wasi" {
+        // Its frames park; `wasm_task_run` gives the waiting op what
+        // follows here.
+        return wasm_task_park(ctx, t);
+    } else {
+        let rt = state(ctx);
+        store64(wrapping_add(t, T_GEN), load64(wrapping_add(rt, RT_GEN)));
+        store64(wrapping_add(t, T_LIMIT), load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT)));
+        store64(wrapping_add(t, T_REAL), limit_real(ctx));
+        store64(wrapping_add(t, T_STOPPED), load64(wrapping_add(rt, RT_STOPPED)));
+        coil_rt_fiber_switch(wrapping_add(t, 8), load64(t));
+        let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
+        store64(epoch, wrapping_add(load64(epoch), 1));
+        if load64(wrapping_add(t, T_DELIVER)) != 0 {
+            store64(wrapping_add(t, T_DELIVER), 0);
+            store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
+            store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
+            return 0;
+        }
+        if stop_due(ctx) {
+            return 0;
+        }
+        return load64(wrapping_add(t, T_WAKE));
     }
-    if stop_due(ctx) {
-        return 0;
-    }
-    return load64(wrapping_add(t, T_WAKE));
 }
 
 // A panic with the runtime's text `m`.
@@ -15862,51 +18024,57 @@ fn th_start(int ctx) -> int {
 // its workers (`worker` 1) at its end, and starts them as the host says.
 #[no_alloc]
 fn th_launch(int ctx, int code, int worker) -> int {
-    let from = state(ctx);
-    let embed = worker != 0 && load64(wrapping_add(home(from), RT_EMBED)) != 0;
-    let s = stack_make(DEEP_STACK_BYTES);
-    if s == 0 {
+    comptime if target::os() == "wasi" {
+        // One thread: the jobs run where they are waited for
+        // (`run_queued`).
+        return 0;
+    } else {
+        let from = state(ctx);
+        let embed = worker != 0 && load64(wrapping_add(home(from), RT_EMBED)) != 0;
+        let s = stack_make(DEEP_STACK_BYTES);
+        if s == 0 {
+            return 0;
+        }
+        let c = th_context(ctx);
+        let limit = wrapping_add(s, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
+        store64(wrapping_add(load64(wrapping_add(c, LAYOUT_CTX_RT)), RT_LIMIT), limit);
+        store64(wrapping_add(load64(wrapping_add(c, LAYOUT_CTX_RT)), RT_STACK), s);
+        // The thread's attributes take at most 64 bytes, its id 8.
+        let a = calloc(1, 128);
+        if a == 0 {
+            out_of_memory();
+        }
+        let r = 0;
+        if embed && host_starts(ctx) {
+            store64(wrapping_add(state(c), RT_THREAD), code);
+            r = host_start(ctx, coil_rt_code_em_thread(), c, 1);
+        } else {
+            let _ = pthread_attr_init(a);
+            let _ = pthread_attr_setstack(a, s, DEEP_STACK_BYTES);
+            if !embed || THREADS_MOVE {
+                let _ = pthread_attr_setdetachstate(a, THREAD_DETACHED);
+            }
+            if THREADS_MOVE {
+                store64(wrapping_add(state(c), RT_THREAD), code);
+                code = coil_rt_code_em_thread();
+            }
+            r = c_int(pthread_create(wrapping_add(a, 96), a, code, c));
+            let _ = pthread_attr_destroy(a);
+            if r == 0 && embed && !THREADS_MOVE {
+                store64(wrapping_add(state(c), RT_THREAD), load64(wrapping_add(a, 96)));
+            }
+        }
+        free(a);
+        if r == 0 {
+            return c;
+        }
+        let crt = load64(wrapping_add(c, LAYOUT_CTX_RT));
+        free(load64(wrapping_add(crt, RT_LANES)));
+        free(load64(wrapping_add(crt, RT_NUMS)));
+        free(c);
+        let _ = stack_drop(s, DEEP_STACK_BYTES);
         return 0;
     }
-    let c = th_context(ctx);
-    let limit = wrapping_add(s, wrapping_add(GEN_GUARD, GEN_STACK_ROOM));
-    store64(wrapping_add(load64(wrapping_add(c, LAYOUT_CTX_RT)), RT_LIMIT), limit);
-    store64(wrapping_add(load64(wrapping_add(c, LAYOUT_CTX_RT)), RT_STACK), s);
-    // The thread's attributes take at most 64 bytes, its id 8.
-    let a = calloc(1, 128);
-    if a == 0 {
-        out_of_memory();
-    }
-    let r = 0;
-    if embed && host_starts(ctx) {
-        store64(wrapping_add(state(c), RT_THREAD), code);
-        r = host_start(ctx, coil_rt_code_em_thread(), c, 1);
-    } else {
-        let _ = pthread_attr_init(a);
-        let _ = pthread_attr_setstack(a, s, DEEP_STACK_BYTES);
-        if !embed || THREADS_MOVE {
-            let _ = pthread_attr_setdetachstate(a, THREAD_DETACHED);
-        }
-        if THREADS_MOVE {
-            store64(wrapping_add(state(c), RT_THREAD), code);
-            code = coil_rt_code_em_thread();
-        }
-        r = c_int(pthread_create(wrapping_add(a, 96), a, code, c));
-        let _ = pthread_attr_destroy(a);
-        if r == 0 && embed && !THREADS_MOVE {
-            store64(wrapping_add(state(c), RT_THREAD), load64(wrapping_add(a, 96)));
-        }
-    }
-    free(a);
-    if r == 0 {
-        return c;
-    }
-    let crt = load64(wrapping_add(c, LAYOUT_CTX_RT));
-    free(load64(wrapping_add(crt, RT_LANES)));
-    free(load64(wrapping_add(crt, RT_NUMS)));
-    free(c);
-    let _ = stack_drop(s, DEEP_STACK_BYTES);
-    return 0;
 }
 
 // While another thread collects, wait: the caller, which holds the pool's
@@ -15958,7 +18126,13 @@ fn w_wait(int ctx, int w, int ns) -> int {
     if stop_due(ctx) {
         return 0;
     }
-    if sched(ctx) != 0 {
+    let tasks = sched(ctx) != 0;
+    comptime if target::os() == "wasi" {
+        // No other thread writes a task's pipe: the queued jobs run here
+        // (`run_queued`, below).
+        tasks = false;
+    }
+    if tasks {
         let t = load64(wrapping_add(rt, RT_PIPES));
         if t != 0 {
             store64(wrapping_add(rt, RT_PIPES), load64(wrapping_add(t, TW_NEXT)));
@@ -19662,10 +21836,10 @@ fn cycles(int ctx, int ask) -> int {
                 let o = load64(wrapping_add(all, wrapping_mul(i, 8)));
                 let k = load8(o);
                 if k == KIND_INSTANCE || k == KIND_ENUM {
-                    let _ = call_drop(ctx, o);
+                    let _ = run_owed(ctx, o, OWED_DROP);
                 } else if k == KIND_CORO {
                     // Its frame's words lose their owner as it unwinds.
-                    let _ = coro_close(ctx, o);
+                    let _ = run_owed(ctx, o, OWED_CLOSE);
                 }
                 i = wrapping_add(i, 1);
             }
@@ -26886,7 +29060,10 @@ fn obj_gone(int o) -> int {
         }
         let f = load64(wrapping_add(o, CORO_FIBER));
         if f != 0 {
-            let _ = stack_drop(load64(wrapping_add(f, FIBER_STACK)), GEN_STACK_BYTES);
+            if load64(wrapping_add(f, FIBER_STACK)) != 0 {
+                let _ = stack_drop(load64(wrapping_add(f, FIBER_STACK)), GEN_STACK_BYTES);
+            }
+            let _ = fiber_park_free(f);
             free(f);
         }
         return 0;

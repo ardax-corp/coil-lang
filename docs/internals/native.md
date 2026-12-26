@@ -433,6 +433,10 @@ data, at most `FN_ENTRY_WORDS` words), and native code reads it inline for a cod
 offset. A lambda with nothing captured is an immortal shared `ObjFn` (#2251), so its
 address is never reused: `fn_entry` records it with its fast word in
 `NativeCtx::fn_cache` (16 slots by `(addr >> 4) % 16`), which native code probes next.
+The runtime written in Coil fills the same cache (`rt.coil` `cache_fn`, the context's
+offset from the layout entry `CTX_FN_CACHE`), for a value it froze that its arena or
+tracing collector does not own; its `fast` table stays empty, so a code offset goes
+through `fn_entry` there.
 
 A `gen fn`'s body runs only on its coroutine, so a value of one never names the body
 (#2747): the call through it must make the coroutine as a direct call's `MakeCoro`

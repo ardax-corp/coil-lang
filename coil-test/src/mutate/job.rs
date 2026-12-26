@@ -62,6 +62,8 @@ pub fn run_job(
             // The mutated source no longer type-checks (or compiles), or
             // its contract tests are gone (it gained an effect).
             Compiled::Decided(..) | Compiled::Nothing => return (Status::Unviable, None),
+            #[cfg(not(target_family = "wasm"))]
+            Compiled::Coil(_) => return (Status::Unviable, None),
         };
         for (name, budget) in cases {
             for (_, entry) in prepared.cases.iter().filter(|(n, _)| n == name) {

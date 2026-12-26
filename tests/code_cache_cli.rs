@@ -6,9 +6,13 @@ use std::process::{Command, Output};
 
 const HEADER: &str = "use io::sync::println;\nuse string::format;\n";
 
+/// `coil` with its caches under `cache`, running programs on the Rust
+/// runtime's JIT, whose code cache these tests are about
+/// (`COIL_JIT_RUNTIME=rust`; the runtime written in Coil keeps its module
+/// in the same cache, `tests/coil_runtime_jit_cli.rs`).
 fn coil(cache: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_coil"));
-    cmd.env("XDG_CACHE_HOME", cache).env("COIL_NATIVE_STATS", "1");
+    cmd.env("XDG_CACHE_HOME", cache).env("COIL_NATIVE_STATS", "1").env("COIL_JIT_RUNTIME", "rust");
     cmd
 }
 

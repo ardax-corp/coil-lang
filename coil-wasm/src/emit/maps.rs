@@ -255,7 +255,7 @@ impl Lower<'_> {
     fn hash_bytes(&mut self, s: u32, m: Locals) {
         let sp = self.env.sp;
         self.c.global_get(sp).i32_const(16).i32_sub().local_tee(self.spt).global_set(sp);
-        self.c.local_get(s).local_get(self.spt).call(self.env.helpers["coil_native_str_view"]).drop_();
+        self.c.local_get(s).local_get(self.spt).call(self.env.helper("coil_native_str_view")).drop_();
         self.c.local_get(self.spt).i64_load(0).raw(enc::I32_WRAP_I64).local_set(m.kp);
         self.c.local_get(self.spt).i64_load(8).local_set(m.klen);
         self.release(16);
@@ -463,7 +463,7 @@ impl Lower<'_> {
         self.c.i64_load(0).local_tee(m.kw).local_get(m.k).raw(enc::I64_NE);
         if string {
             self.c.if_();
-            self.c.local_get(m.kw).local_get(m.k).call(self.env.helpers["coil_native_map_str_eq"]).i64_eqz().br_if(1);
+            self.c.local_get(m.kw).local_get(m.k).call(self.env.helper("coil_native_map_str_eq")).i64_eqz().br_if(1);
             self.c.end();
         } else {
             self.c.br_if(0);
@@ -579,6 +579,7 @@ impl Lower<'_> {
             self.drop_views();
             self.c.else_();
         }
+        self.env.hosts.borrow_mut().insert(native_id);
         self.ctx();
         self.c.i64_const(i64::from(native_id)).i64_const(i64::from(layout));
         let bytes = self.words(&ws, &[]);
