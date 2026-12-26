@@ -50,6 +50,9 @@ pub struct Shape {
     looping: bool,
     /// The callee is a scan ([`Shape::small_loop`]).
     scan: bool,
+    /// A lambda's captures, as the caller's locals it reads in their place:
+    /// each inner local, then the caller's ([`Shape::with_outer`]).
+    outer: Vec<(LocalId, LocalId)>,
 }
 
 impl Shape {
@@ -97,6 +100,14 @@ impl Shape {
 
     pub fn with_loop_inert(mut self, inert: bool) -> Self {
         self.loop_inert = inert;
+        self
+    }
+
+    /// The callee is a lambda whose captures `(inner, outer)` hold the
+    /// values the caller's locals still hold at the call: its reads of
+    /// `inner` read `outer`.
+    pub fn with_outer(mut self, outer: Vec<(LocalId, LocalId)>) -> Self {
+        self.outer = outer;
         self
     }
 }
@@ -206,6 +217,7 @@ pub fn inlinable(callee: &HirBody, budget: usize) -> Result<Shape, &'static str>
         looping,
         loop_inert: false,
         scan: cost <= SMALL_LOOP_COST && calls_len_only && exits_early(callee),
+        outer: Vec::new(),
     })
 }
 
@@ -1026,14 +1038,16 @@ impl Inliner<'_> {
                     {
                         *value
                     }
-                    // `a[i] = v` stores the value first, then checks the
-                    // index (`stack_store`, `heap_store`): with a local
-                    // array and a local or literal index nothing in the
-                    // place runs ahead of `v`'s calls (#3186).
+                    // `a[i] = v` stores the value first, then reads the
+                    // array and checks the index (`stack_store`,
+                    // `heap_store`): with an array and an index that only
+                    // read locals and their fields (`self.vals[self.slot]`,
+                    // as a spliced method leaves them), nothing in the place
+                    // runs ahead of `v`'s calls (#3186, #3682).
                     HirKind::Index { base, index, kind: IndexKind::Array }
                         if !compound
-                            && matches!(b.expr(*base).kind, HirKind::Local(_))
-                            && matches!(b.expr(*index).kind, HirKind::Local(_) | HirKind::Lit(_)) =>
+                            && local_path(b, *base)
+                            && (local_path(b, *index) || matches!(b.expr(*index).kind, HirKind::Lit(_))) =>
                     {
                         *value
                     }
@@ -1388,7 +1402,10 @@ impl Inliner<'_> {
             let kind = match &e.kind {
                 HirKind::Local(l) => match param_of(*l).and_then(|k| subst[k].clone()) {
                     Some(arg) => arg,
-                    None => HirKind::Local(LocalId(l.0 + loff)),
+                    None => match shape.outer.iter().find(|(inner, _)| inner == l) {
+                        Some(&(_, outer)) => HirKind::Local(outer),
+                        None => HirKind::Local(LocalId(l.0 + loff)),
+                    },
                 },
                 k => remap(k, off, loff),
             };
@@ -1537,6 +1554,18 @@ pub fn rebinds(callee: &HirBody, p: LocalId) -> bool {
         HirKind::Assign { place, .. } | HirKind::Append { base: place, .. } => rooted(*place),
         _ => false,
     })
+}
+
+/// `e` reads a local, or a field of a local's object (`self.map.vals`):
+/// no effect and no trap.
+fn local_path(b: &HirBody, mut e: HirId) -> bool {
+    loop {
+        match &b.expr(e).kind {
+            HirKind::Local(_) => return true,
+            HirKind::Field { base, .. } => e = *base,
+            _ => return false,
+        }
+    }
 }
 
 /// `kind` with every child id shifted by `off` and local by `loff`.
