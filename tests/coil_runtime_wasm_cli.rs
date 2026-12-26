@@ -614,6 +614,59 @@ console.log(instance.exports.memory.buffer.byteLength);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Recursion through a function value, which the runtime's own functions are
+/// part of, ends in the stack overflow panic too, not in the host's error.
+#[test]
+fn recursion_through_the_runtime_overflows_as_a_panic() {
+    let Some(node) = node() else { return };
+    let dir = scratch("deep");
+    let file = dir.join("app.coil");
+    std::fs::write(
+        &file,
+        r#"use io::sync::print;
+use string::format;
+
+shared class F {
+    pub f: Option<fn(F, int, int) -> int>,
+}
+
+#[inline(never)]
+fn down(F s, int n, int end) -> int {
+    if n == end {
+        return 0;
+    }
+    let v = Vec::from([n]);
+    let r = match s.f {
+        Option::Some(g) => g(s, n + 1, end),
+        Option::None => 0,
+    };
+    return r + v[0];
+}
+
+fn main() {
+    let s = new F(Option::None);
+    s.f = Option::Some(fn (F t, int n, int end) {
+        down(t, n, end)
+    });
+    let _ = print(format("%i\n", down(s, 0, 100)));
+    let _ = print(format("%i\n", down(s, 0, -1)));
+}
+"#,
+    )
+    .unwrap();
+    let module = dir.join("app.wasm");
+    for flags in [&[][..], &["--memory", "gc"]] {
+        let made = package_with(&file, &module, flags);
+        assert!(made.status.success(), "{}", text(&made.stderr));
+        let got = run_module(&node, &module, &dir);
+        let err = text(&got.stderr);
+        assert_eq!(text(&got.stdout), "4950\n", "{err}");
+        assert!(err.starts_with("panic: stack overflow") && !err.contains("RangeError"), "{err}");
+        assert_eq!(got.status.code(), Some(1), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the module cannot run stops the package, with the list: nothing
 /// falls back to an interpreter it does not have.
 #[test]
