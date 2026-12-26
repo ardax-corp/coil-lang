@@ -6335,3 +6335,55 @@ fn explicit_finalizer_calls_keep_their_claim_boundary() {
         assert_eq!(calls.count(), 2, "{level:?}");
     }
 }
+
+/// A lambda passed to a spliced method inlines: also where the method
+/// stores the call's result into an element of a field's array, and when
+/// the lambda captures a scalar the caller never writes (#3682).
+#[test]
+fn lambda_through_spliced_method_inlines() {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+class Slots {
+    pub vals: Vec<int>,
+    pub at: int,
+}
+impl Slots {
+    pub fn update(int -> int f) -> Slots {
+        if self.at >= 0 {
+            self.vals[self.at] = f(self.vals[self.at]);
+        }
+        return self;
+    }
+}
+fn counts(int n) -> int {
+    let s = new Slots([0, 0, 0], 0);
+    for i in 0..n {
+        s.at = i % 3;
+        let _ = s.update(fn (int c) => c + 1);
+    }
+    return s.vals[0];
+}
+fn scaled(int n) -> int {
+    let s = new Slots([0, 0], 0);
+    for i in 0..n {
+        let step = i + 10;
+        s.at = i % 2;
+        let _ = s.update(fn (int c) use (step) => c + step);
+    }
+    return s.vals[1];
+}
+fn main() {
+    let _ = write(stdout(), to_bytes(format("%i %i", counts(7), scaled(4))));
+}
+"#;
+    assert_eq!(run_example_src(src), "3 24");
+    let mut pipeline = test_pipeline();
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    for f in ["counts", "scaled"] {
+        assert!(
+            !compiled.insts(f).any(|i| matches!(i, MirInst::CallIndirect { .. })),
+            "`{f}` calls the lambda through its value"
+        );
+    }
+}
