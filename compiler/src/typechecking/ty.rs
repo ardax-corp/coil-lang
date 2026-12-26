@@ -640,9 +640,37 @@ pub const FFI_PTR: &str = "ptr";
 /// (#3272): one word, an address, like a [`FFI_PTR`].
 pub const EXTERN_FN_PREFIX: &str = "extern fn(";
 
-/// Whether `ty` is a C pointer word: a `ptr` or an `extern fn(...)` type.
+/// The name of every typed C pointer `ptr<T>` begins so: an opaque `Con`
+/// named by its pointee (`ptr<int32>`, `ptr<geom::Vec2>`,
+/// `ptr<ptr<uint8>>`), one word like a [`FFI_PTR`]. Two pointer types
+/// unify only when they point at the same type.
+pub const PTR_TO_PREFIX: &str = "ptr<";
+
+/// The typed C pointer `ptr<pointee>`, `pointee` the canonical name of
+/// its target (see [`PTR_TO_PREFIX`]).
+pub fn ptr_to(pointee: &str) -> Ty {
+    Ty::Con(format!("{PTR_TO_PREFIX}{pointee}>"))
+}
+
+/// The canonical name of what a `ptr<T>` points at, `None` for any
+/// other type (plain `ptr` included).
+pub fn ptr_pointee(ty: &Ty) -> Option<&str> {
+    match strip_readonly(ty) {
+        Ty::Con(n) => n.strip_prefix(PTR_TO_PREFIX).and_then(|rest| rest.strip_suffix('>')),
+        _ => None,
+    }
+}
+
+/// Whether `name` is a C pointer word's type name: `ptr`, `ptr<T>` or an
+/// `extern fn(...)` type.
+pub fn is_c_pointer_name(name: &str) -> bool {
+    name == FFI_PTR || name.starts_with(PTR_TO_PREFIX) || name.starts_with(EXTERN_FN_PREFIX)
+}
+
+/// Whether `ty` is a C pointer word: a `ptr`, a `ptr<T>` or an
+/// `extern fn(...)` type.
 pub fn is_c_pointer_word(ty: &Ty) -> bool {
-    matches!(strip_readonly(ty), Ty::Con(n) if n == FFI_PTR || n.starts_with(EXTERN_FN_PREFIX))
+    matches!(strip_readonly(ty), Ty::Con(n) if is_c_pointer_name(n))
 }
 
 /// Whether `name` is a builtin scalar type ([`BUILTIN_SCALARS`]).
