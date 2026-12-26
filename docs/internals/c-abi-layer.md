@@ -31,6 +31,25 @@ Callbacks the runtime's call passes are the engine's thunks
 (`make_callback`); compiled code passes the thunks it compiled with the
 program, or one `coil_native_cb_fn` makes at run time.
 
+## Typed pointers (`ptr<T>`)
+
+`ptr<T>` is a `Ty::Con` named by its pointee (`ptr<int32>`,
+`ptr<geom::Node>`, `ptr<ptr<uint8>>`; `typechecking::ty::PTR_TO_PREFIX`),
+classified `Opaque` like `ptr`, and passed with `tag::PTR`: the pointee is
+the type checker's alone, so no FFI tag or archive format carries it. An
+`extern struct`'s `ptr<T>` field keeps its type in `CStructDef::typed_pointers`.
+
+`p.read()`, `p.write(v)`, `p.at(i)` and `p.is_null()` are rewritten by HIR
+build (`ptr_method`) into `mem::raw` load and store natives at the address
+(bound once through a `match`, whose value a field read can take apart),
+with the target's C layout (`HostGrants::target_ptr_bytes`), so every engine
+lowers them as it lowers `mem::raw`. The address converts between the
+pointer and an `int` word only there (`HirKind::Cast` between a C pointer
+word and `int`). `ptr::null()` is the cast of `0`.
+
+`extern struct` layouts take the target's pointer width
+(`common::compute_c_struct_layouts_for`): 4 bytes on wasm32.
+
 ## Where extern calls went before this work
 
 `MirInst::ExternCall` carries the declared signature (`MirExternSig`: tags,
