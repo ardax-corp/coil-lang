@@ -1,0 +1,81 @@
+// A lambda passed to a method inlines once the method is spliced, also
+// when the method stores its result into an element of a field's array
+// (`self.vals[self.at] = f(..)`) and when the lambda captures scalars the
+// caller never writes (#3682). What runs, and in which order, stays the
+// same.
+use tests::assert;
+
+class Slots {
+    pub vals: Vec<int>,
+    pub at: int,
+}
+
+impl Slots {
+    pub fn update(int -> int f) -> Slots {
+        if self.at >= 0 {
+            self.vals[self.at] = f(self.vals[self.at]);
+        }
+        return self;
+    }
+
+    pub fn moved() -> int {
+        self.at = 1;
+        return 9;
+    }
+
+    pub fn store_moved() {
+        self.vals[self.at] = self.moved();
+    }
+}
+
+fn counts(int n) -> Vec<int> {
+    let s = new Slots([0, 0, 0], 0);
+    for i in 0..n {
+        s.at = i % 3;
+        let _ = s.update(fn (int c) => c + 1);
+    }
+    return s.vals;
+}
+
+fn scaled(int n, int k) -> Vec<int> {
+    let s = new Slots([0, 0], 0);
+    for i in 0..n {
+        let step = i + k;
+        s.at = i % 2;
+        let _ = s.update(fn (int c) use (step) => c + step);
+    }
+    return s.vals;
+}
+
+test("a lambda stored into a field's array element") {
+    let v = counts(7);
+    assert!(v[0] == 3 && v[1] == 2 && v[2] == 2);
+}
+
+test("a lambda that captures a scalar") {
+    let v = scaled(4, 10);
+    assert!(v[0] == 10 + 12);
+    assert!(v[1] == 11 + 13);
+}
+
+test("a capture keeps the value it had when the lambda was made") {
+    let k = 1;
+    let f = fn (int c) use (k) => c + k;
+    k = 100;
+    assert!(f(1) == 2);
+    let s = new Slots([5], 0);
+    let _ = s.update(f);
+    assert!(s.vals[0] == 6);
+}
+
+test("the stored value runs before the place is read") {
+    let s = new Slots([0, 0], 0);
+    s.store_moved();
+    assert!(s.vals[0] == 0 && s.vals[1] == 9);
+}
+
+test("a lambda the method does not call does not run") {
+    let s = new Slots([4], -1);
+    let _ = s.update(fn (int c) => c / 0);
+    assert!(s.vals[0] == 4);
+}
