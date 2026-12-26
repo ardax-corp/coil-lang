@@ -11072,15 +11072,20 @@ impl Lower<'_> {
         let mut arms = self.unbox_arms(arms)?;
         // A unit arm (a spliced callee's `return;`) meeting arms that give a
         // word (the forwarded call's result): the unit is the word `0`, as
-        // `ret_unit` returns it (#3117).
+        // `ret_unit` returns it (#3117). Met by a niche `Result<(), E>`, it
+        // is that type's `Ok(())`, the same word (#3678).
         if arms.iter().any(|(_, v)| matches!(v, Val::Unit))
             && arms.iter().any(|(_, v)| matches!(v, Val::V(_)))
             && !arms.iter().any(|(_, v)| matches!(v, Val::Pair(..)))
         {
+            let niche = arms.iter().any(|(_, v)| matches!(v, Val::V(v) if self.b.value_ty(*v) == MirTy::NicheOpt));
             for (block, val) in &mut arms {
                 if matches!(val, Val::Unit) {
                     self.b.switch_to_block(*block);
-                    let zero = self.b.ins_const(MirConst::I64(0)).map_err(mir)?;
+                    let mut zero = self.b.ins_const(MirConst::I64(0)).map_err(mir)?;
+                    if niche {
+                        zero = self.b.ins_cast(MirCastKind::Word, MirTy::NicheOpt, zero).map_err(mir)?;
+                    }
                     *val = Val::V(zero);
                 }
             }
