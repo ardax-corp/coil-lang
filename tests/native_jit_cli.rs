@@ -9,12 +9,21 @@ fn coil_bin() -> String {
     std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)")
 }
 
+/// `coil`, running programs on the Rust runtime's JIT, which these tests
+/// are about (`COIL_JIT_RUNTIME=rust`; the default is the runtime written
+/// in Coil).
+fn rust_jit() -> Command {
+    let mut cmd = Command::new(coil_bin());
+    cmd.env("COIL_JIT_RUNTIME", "rust");
+    cmd
+}
+
 fn run(name: &str, src: &str, native: bool) -> Output {
     let dir = std::env::temp_dir().join(format!("coil-native-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join(format!("{name}.coil"));
     std::fs::write(&file, src).expect("write source");
-    let mut cmd = Command::new(coil_bin());
+    let mut cmd = rust_jit();
     cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off"]);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
@@ -374,7 +383,7 @@ fn compile(name: &str, src: &str) -> PathBuf {
     let file = dir.join(format!("{name}.coil"));
     std::fs::write(&file, src).expect("write source");
     let out = dir.join(format!("{name}.ccoil"));
-    let mut cmd = Command::new(coil_bin());
+    let mut cmd = rust_jit();
     cmd.args(["compile", "--no-build-cache", "--fold-calls", "off", "-o"]).arg(&out).arg(&file);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
@@ -385,7 +394,7 @@ fn compile(name: &str, src: &str) -> PathBuf {
 }
 
 fn run_archive(archive: &PathBuf, extra: &[&str]) -> Output {
-    Command::new(coil_bin())
+    rust_jit()
         .arg("run")
         .args(extra)
         .arg(archive)
@@ -914,7 +923,7 @@ fn ffi_calls_run_from_native_code() {
     )
     .expect("write source");
     let run = |jit: bool| {
-        let mut cmd = Command::new(coil_bin());
+        let mut cmd = rust_jit();
         cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -961,7 +970,7 @@ fn many_externs_compile_in_bounded_memory() {
         format!("{HEADER}extern \"many\" {{\n{decls}}}\nfn main() {{ let _ = println(format(\"%i\", f1() + f{}())); }}\n", EXTERNS - 1),
     )
     .expect("write source");
-    let mut cmd = Command::new(coil_bin());
+    let mut cmd = rust_jit();
     cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "many", "--dload-trusted", "many", "--ffi-search-path"]).arg(&dir);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
@@ -1018,7 +1027,7 @@ fn a_struct_passed_on_the_stack_while_heap_words_are_live() {
         ),
     )
     .expect("write source");
-    let mut cmd = Command::new(coil_bin());
+    let mut cmd = rust_jit();
     cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
@@ -1103,7 +1112,7 @@ fn calls_placed_word_by_word_from_the_plan() {
     // 1 - 2 + 3 - .. - 40 (83 words: past the old 64-word limit).
     let want = "39828\n432128.0\n9 5 6\n36836\n87075.0\n304\n-20\n";
     for native in [true, false] {
-        let mut cmd = Command::new(coil_bin());
+        let mut cmd = rust_jit();
         cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off", "--allow-dload", "calls", "--dload-trusted", "calls", "--ffi-search-path"]).arg(&dir);
         if !native {
             cmd.args(["--mir", "-O", "2"]);
@@ -1149,7 +1158,7 @@ fn a_nested_struct_result_owns_its_inner_record() {
     )
     .expect("write source");
     for engine in [&["--mir"][..], &[]] {
-        let mut cmd = Command::new(coil_bin());
+        let mut cmd = rust_jit();
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1230,7 +1239,7 @@ fn a_vec_of_extern_structs_passes_a_packed_c_array() {
     )
     .expect("write source");
     for engine in [&["--mir"][..], &[]] {
-        let mut cmd = Command::new(coil_bin());
+        let mut cmd = rust_jit();
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1270,7 +1279,7 @@ fn extern_structs_pass_by_pointer() {
     )
     .expect("write source");
     for engine in [&["--mir"][..], &[]] {
-        let mut cmd = Command::new(coil_bin());
+        let mut cmd = rust_jit();
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1320,7 +1329,7 @@ fn extern_structs_are_named_from_another_module() {
     )
     .expect("write source");
     for engine in [&["--mir"][..], &[]] {
-        let mut cmd = Command::new(coil_bin());
+        let mut cmd = rust_jit();
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).arg("--root").arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1354,7 +1363,7 @@ fn callbacks_in_runtime_extern_calls_run_on_the_callers_driver() {
     )
     .expect("write source");
     for engine in [&["--mir"][..], &[]] {
-        let mut cmd = Command::new(coil_bin());
+        let mut cmd = rust_jit();
         cmd.arg(&file).args(["--no-build-cache", "--allow-libc"]).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1392,7 +1401,7 @@ fn sized_int_vecs_pass_as_packed_c_arrays() {
     )
     .expect("write source");
     for engine in [&["--mir"][..], &[]] {
-        let mut cmd = Command::new(coil_bin());
+        let mut cmd = rust_jit();
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1436,7 +1445,7 @@ fn readonly_struct_fields_lend_data_for_the_call() {
     )
     .expect("write source");
     for engine in [&["--mir"][..], &[]] {
-        let mut cmd = Command::new(coil_bin());
+        let mut cmd = rust_jit();
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1485,7 +1494,7 @@ fn c_function_pointers_are_called() {
     )
     .expect("write source");
     for engine in [&["--mir"][..], &[]] {
-        let mut cmd = Command::new(coil_bin());
+        let mut cmd = rust_jit();
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1586,7 +1595,7 @@ fn run_with(name: &str, src: &str, args: &[&str]) -> (String, String) {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join(format!("{name}.coil"));
     std::fs::write(&file, src).expect("write source");
-    let mut cmd = Command::new(coil_bin());
+    let mut cmd = rust_jit();
     cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off"]).args(args);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
@@ -1847,7 +1856,7 @@ fn a_lines_only_archive_locates_native_panics() {
     let file = dir.join("g1.coil");
     std::fs::write(&file, src).expect("write source");
     let out = dir.join("g1.ccoil");
-    let made = Command::new(coil_bin())
+    let made = rust_jit()
         .args(["compile", "--no-build-cache", "-g1", "-o"])
         .arg(&out)
         .arg(&file)
@@ -1939,7 +1948,7 @@ fn a_run_comes_from_the_build_cache() {
     let src = format!("{HEADER}#[inline(never)]\nfn work(int n) -> int {{ return n * 2; }}\nfn main() {{ let _ = println(format(\"%i\", work(21))); }}\n");
     std::fs::write(&file, src).expect("write source");
     let run = || {
-        let mut cmd = Command::new(coil_bin());
+        let mut cmd = rust_jit();
         cmd.arg(&file).args(["--fold-calls", "off"]).env("XDG_CACHE_HOME", dir.join("cache")).env("COIL_NATIVE_STATS", "2");
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1970,7 +1979,7 @@ fn a_cached_run_repeats_the_compiles_warnings() {
     let src = format!("{HEADER}class Item {{\n    pub n: int,\n}}\nfn main() {{\n    let a = new Item(1);\n    let b = a;\n    b.n = 2;\n    let _ = println(format(\"%i\", a.n + b.n));\n}}\n");
     std::fs::write(&file, src).expect("write source");
     let run = || {
-        let mut cmd = Command::new(coil_bin());
+        let mut cmd = rust_jit();
         cmd.arg(&file).env("XDG_CACHE_HOME", dir.join("cache")).current_dir(&dir);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -2027,7 +2036,7 @@ fn a_capability_error_in_a_variadic_copy_names_its_line() {
 fn archives_cold_and_warm(dir: &std::path::Path, file: &std::path::Path, roots: &[PathBuf]) -> (Vec<u8>, Vec<u8>) {
     let compile = |name: &str| {
         let out_path = dir.join(name);
-        let mut cmd = Command::new(coil_bin());
+        let mut cmd = rust_jit();
         cmd.arg("compile").arg(file).arg("--no-build-cache").arg("-o").arg(&out_path).env("XDG_CACHE_HOME", dir.join("cache"));
         for root in compiler::Pipeline::workspace_language_extra_roots().into_iter().chain(roots.iter().cloned()) {
             cmd.arg("--root").arg(root);
@@ -2077,7 +2086,7 @@ fn native_test_refusals(name: &str, src: &str) -> Vec<String> {
     std::fs::create_dir_all(&tests).expect("temp dir");
     std::fs::write(tests.join(format!("{name}.coil")), src).expect("write source");
     let inventory = dir.join("inventory.tsv");
-    let mut cmd = Command::new(coil_bin());
+    let mut cmd = rust_jit();
     cmd.arg("test").arg(&tests).args(["--engine", "native"]);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
@@ -2296,7 +2305,7 @@ fn derives_at_the_same_offset_of_two_modules_stay_apart() {
     }
     let main = format!("{HEADER}use a::Aa;\nuse b::Bb;\nfn main() {{\n    let x = new Aa(1);\n    let y = new Bb(2);\n    let _ = println(format(\"%i\", x.n + y.n));\n}}\n");
     std::fs::write(dir.join("main.coil"), main).expect("write source");
-    let mut cmd = Command::new(coil_bin());
+    let mut cmd = rust_jit();
     cmd.arg("--no-build-cache").arg("--root").arg("src").current_dir(&dir);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
@@ -2316,7 +2325,7 @@ fn a_refused_body_fails_the_run() {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join("refused.coil");
     std::fs::write(&file, &src).expect("write source");
-    let mut cmd = Command::new(coil_bin());
+    let mut cmd = rust_jit();
     cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off"]).env("COIL_NATIVE_REFUSE", "twice");
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
@@ -2403,7 +2412,7 @@ fn main() {
 "#;
     std::fs::write(&file, src).unwrap();
     for mir in [false, true] {
-        let mut cmd = Command::new(coil_bin());
+        let mut cmd = rust_jit();
         if mir {
             cmd.arg("--mir");
         }

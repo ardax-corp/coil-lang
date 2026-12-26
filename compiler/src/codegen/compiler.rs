@@ -419,6 +419,12 @@ impl Compiler {
         self.include_tests = include;
     }
 
+    /// Emit a body per test case that runs it as a program's `main` would
+    /// ([`Self::emit_case_wrappers`]).
+    pub fn set_test_wrappers(&mut self, on: bool) {
+        self.test_wrappers = on;
+    }
+
     /// Host capability grants for typecheck (deny-all until set).
     pub fn set_host_grants(&mut self, grants: crate::HostGrants, extra_dload_stems: Vec<String>) {
         self.checker.set_host_grants(grants, extra_dload_stems);
@@ -7289,6 +7295,51 @@ impl Compiler {
         });
     }
 
+    /// For a run that starts one test case as a program's `main` (`coil
+    /// test --runtime coil`): a body per case, `__coil_case_<n>` for its
+    /// body `__zs_test_<n>`
+    /// ([`crate::TEST_CASE_WRAPPER`]), that calls it and prints how it
+    /// ended last on stdout: [`crate::TEST_CASE_OK`], or
+    /// [`crate::TEST_CASE_ERR`] and the case's `Err` text.
+    fn emit_case_wrappers(&mut self) {
+        use crate::hir::synth::Synth;
+        use crate::hir::{Builtin, HirPat, LocalKind};
+        use crate::typechecking::ty as coil_ty;
+        let result = coil_ty::result_ty(coil_ty::unit(), coil_ty::string());
+        // Each by the number of its case's body, `__zs_test_<n>`.
+        for case in self.test_body_names() {
+            let Some(index) = case.strip_prefix(crate::TEST_CASE_BODY) else { continue };
+            let name = format!("{}{index}", crate::TEST_CASE_WRAPPER);
+            let mut b = Synth::new(&self.checker, &name, coil_ty::unit());
+            let text = b.local("text", coil_ty::string(), LocalKind::Let);
+            let call = b.call(&case, Vec::new(), result.clone());
+            let marker = b.str(crate::TEST_CASE_ERR);
+            let print_marker = b.builtin(Builtin::Print, vec![marker], coil_ty::unit());
+            let why = b.read(text);
+            let print_why = b.builtin(Builtin::Print, vec![why], coil_ty::unit());
+            let on_err = b.block(vec![print_marker, print_why], None, coil_ty::unit());
+            let ok = b.str(crate::TEST_CASE_OK);
+            let print_ok = b.builtin(Builtin::Print, vec![ok], coil_ty::unit());
+            let on_ok = b.block(vec![print_ok], None, coil_ty::unit());
+            let err = b.result_pat(false, HirPat::Bind(text));
+            let matched = b.match_(call, vec![(err, on_err), (HirPat::Wild, on_ok)], coil_ty::unit());
+            let unit = b.unit();
+            let ret = b.ret(unit);
+            let root = b.block(vec![matched, ret], None, coil_ty::never());
+            let hir = b.finish(root);
+            let frame = BodyState { table_key: Some(name.clone()), ..self.current_body_frame() };
+            let calls = std::iter::once((case, (Vec::new(), ValueLayout::Boxed))).collect();
+            self.with_body_frame(&name, frame, |c| {
+                if !c.lower_synth_hir(&hir, calls, |c: &mut Self| {
+                    c.bind_function_entry(name.clone());
+                }) {
+                    c.report_unlowered(&SimpleSpan::from(0..0), &name);
+                    c.bind_function_entry(name.clone());
+                }
+            });
+        }
+    }
+
     fn do_compile<'compiler>(&mut self, ast: &(SimpleSpan, Box<Expression<'compiler>>)) {
         if self.codegen_too_deep {
             return;
@@ -7481,6 +7532,9 @@ impl Compiler {
                 self.emit_instance_clones(children);
                 if !self.test_cases.is_empty() && !self.user_main_defined {
                     self.emit_virtual_test_main();
+                }
+                if self.test_wrappers {
+                    self.emit_case_wrappers();
                 }
             }
             // A module-level `const` folds into the const env that function
@@ -9056,6 +9110,10 @@ impl Compiler {
                 // code defines under their C symbols (`--runtime coil`).
                 roots.extend(common::runtime_entries().map(|(_, body)| body.to_string()).filter(|h| self.functions.contains_key(h)));
                 roots.extend(common::RUNTIME_BODIES.iter().chain(&common::RUNTIME_THREAD_BODIES).chain(common::RUNTIME_CODE_BODIES).map(|body| body.to_string()).filter(|h| self.functions.contains_key(h)));
+                // And, on wasm32-wasip1, its wasi block's: the C functions it
+                // calls and the helpers wasm code calls (`coil-wasm`'s
+                // `coil_rt`), which no body names.
+                roots.extend(self.functions.keys().filter(|n| n.starts_with("coil_rt::wasi_") || n.starts_with("coil_rt::wasm_")).cloned());
                 let embed = common::RUNTIME_EMBED_ENTRIES.iter().map(|&(_, body, _)| body).chain(common::RUNTIME_EMBED_ALLOC.iter().chain(&common::RUNTIME_TRACE_ALLOC).map(|&(_, body)| body)).chain([common::RUNTIME_EMBED_NEW]);
                 roots.extend(embed.filter(|h| self.functions.contains_key(*h)).map(str::to_owned));
                 roots
@@ -9064,6 +9122,9 @@ impl Compiler {
             };
             if self.include_tests {
                 roots.extend(self.test_body_names());
+            }
+            if self.test_wrappers {
+                roots.extend(self.functions.keys().filter(|name| name.starts_with(crate::TEST_CASE_WRAPPER)).cloned());
             }
             let live = self.reachable_bodies(roots);
             let dead: Vec<String> = self.functions.keys().filter(|name| !live.contains_key(*name)).cloned().collect();

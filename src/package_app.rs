@@ -19,6 +19,10 @@ use sha2::{Digest, Sha256};
 
 #[cfg(not(target_family = "wasm"))]
 mod coil_runtime;
+#[cfg(not(target_family = "wasm"))]
+pub mod jit;
+#[cfg(not(target_family = "wasm"))]
+mod wasm_coil;
 
 use crate::fail_and_exit;
 use crate::target::Target;
@@ -78,13 +82,22 @@ fn refused_exit(refused: &[(String, String)]) -> ! {
     exit(1);
 }
 
-/// Link an AOT executable for the program just compiled: its MIR through
-/// The object for the program: native code, its tables and `package`.
-/// `Err` when the backend fails; a body it refuses ends the run.
+/// What [`coil_native::aot`] takes for the program besides its bodies and
+/// package ([`aot_inputs`]).
 #[cfg(not(target_family = "wasm"))]
-/// `strings` is the program's string table, which an executable on the
-/// runtime written in Coil carries as objects.
-fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], program: &ArchivedProgram) -> Result<coil_native::AotObject, String> {
+pub(crate) struct AotInputs {
+    /// Function name to body id, with the native start's.
+    pub pcs: std::collections::HashMap<String, u32>,
+    /// The `extern` functions the executable links, as `(stem, symbol)`.
+    pub linked: Vec<(String, String)>,
+    /// They are every one the program declares.
+    pub all_linked: bool,
+    pub entry: coil_native::AotEntryPoints,
+}
+
+/// The [`AotInputs`] of the program `pipeline` compiled, for `link`.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn aot_inputs(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, program: &ArchivedProgram) -> Result<AotInputs, String> {
     // The linked package carries only data. Check the code against its
     // selected strategy here, while the hook bodies are still available.
     let mut expected = compiler::macros::memory_hooks(pipeline.memory());
@@ -133,16 +146,32 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
         structs: if link.runtime == RuntimeKind::Coil { pipeline.archived_struct_layouts() } else { Vec::new() },
         class_kinds: if link.runtime == RuntimeKind::Coil { pipeline.class_word_kinds() } else { Vec::new() },
         constants: if link.runtime == RuntimeKind::Coil { program.constants.clone() } else { Vec::new() },
+        // `-O size` keeps every call; `-O 0` and `-O 1` keep code as written.
+        inline_runtime: matches!(pipeline.opt_level(), compiler::OptLevel::Standard | compiler::OptLevel::Aggressive),
         report_debug: (link.runtime == RuntimeKind::Coil).then(|| {
-            // The native start is a function of its own, no program's.
-            let mut debug = debug.clone();
+            // What `-g` keeps (`-g0` nothing: a panic names no place and
+            // no function, as on the Rust runtime). The native start is a
+            // function of its own, no program's.
+            let mut debug = debug.clone().with_level(pipeline.debug_level());
             if let Some(&id) = pcs.get(coil_native::START_NAME) {
                 debug.fn_symbols.push(common::FnDebugSym { name: coil_native::START_NAME.to_string(), body_id: id });
             }
             debug
         }),
     };
-    let object = coil_native::aot(bodies, &pcs, &linked, linked.len() == declared, package, &entry).map_err(|e| format!("native code for the package failed ({e})"))?;
+    let all_linked = linked.len() == declared;
+    Ok(AotInputs { pcs, linked, all_linked, entry })
+}
+
+/// Link an AOT executable for the program just compiled: its MIR through
+/// The object for the program: native code, its tables and `package`.
+/// `Err` when the backend fails; a body it refuses ends the run.
+#[cfg(not(target_family = "wasm"))]
+/// `strings` is the program's string table, which an executable on the
+/// runtime written in Coil carries as objects.
+fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], program: &ArchivedProgram) -> Result<coil_native::AotObject, String> {
+    let AotInputs { pcs, linked, all_linked, entry } = aot_inputs(pipeline, bodies, link, program)?;
+    let object = coil_native::aot(bodies, &pcs, &linked, all_linked, package, &entry).map_err(|e| format!("native code for the package failed ({e})"))?;
     if std::env::var_os("COIL_NATIVE_STATS").is_some_and(|v| v == "2") {
         for (name, why) in &object.refused {
             eprintln!("  refused: {name}: {why}");
@@ -298,20 +327,34 @@ fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
 /// why the program cannot have it.
 #[cfg(not(target_family = "wasm"))]
 fn coil_runtime_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], program: &ArchivedProgram) -> Result<coil_native::AotObject, String> {
-    let hooks = pipeline.strategy_overrides();
-    let none: Vec<String> = hooks.iter().filter(|h| !compiler::macros::RT_HOOKS.iter().any(|(name, _)| h.rsplit("::").next() == Some(name))).map(|h| format!("`{h}`")).collect();
-    if !none.is_empty() {
-        eprintln!("note: the Coil runtime never calls the strategy's {}: its heap has no old space and gives no pages back", none.join(", "));
-    }
-    let mut all = bodies.to_vec();
-    // Past the program's labels, and its start's id ([`start_id`]).
-    all.extend(coil_runtime::bodies(link.target, start_id(bodies) + 1, pipeline.memory(), hooks, link.emit != Emit::Exe)?);
+    note_unused_hooks(pipeline);
+    let all = with_coil_runtime(bodies, link, pipeline.memory(), pipeline.strategy_overrides())?;
     let bodies = &all[..];
     let object = aot_object(pipeline, bodies, link, package, program)?;
     if let Some(gaps) = coil_runtime_gaps(bodies, &object) {
         return Err(gaps);
     }
     Ok(object)
+}
+
+/// Say which of the strategy's hooks the runtime written in Coil never calls.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn note_unused_hooks(pipeline: &Pipeline) {
+    let hooks = pipeline.strategy_overrides();
+    let none: Vec<String> = hooks.iter().filter(|h| !compiler::macros::RT_HOOKS.iter().any(|(name, _)| h.rsplit("::").next() == Some(name))).map(|h| format!("`{h}`")).collect();
+    if !none.is_empty() {
+        eprintln!("note: the Coil runtime never calls the strategy's {}: its heap has no old space and gives no pages back", none.join(", "));
+    }
+}
+
+/// `bodies` with the runtime written in Coil's.
+#[cfg(not(target_family = "wasm"))]
+/// They run under `memory` and call its strategy's `hooks`.
+pub(crate) fn with_coil_runtime(bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, memory: common::MemoryStrategy, hooks: &[&str]) -> Result<Vec<compiler::native_mir::NativeBody>, String> {
+    let mut all = bodies.to_vec();
+    // Past the program's labels, and its start's id ([`start_id`]).
+    all.extend(coil_runtime::bodies(link.target, start_id(bodies) + 1, memory, hooks, link.emit != Emit::Exe)?);
+    Ok(all)
 }
 
 /// Why `target` has no kit.
@@ -380,16 +423,24 @@ fn coil_runtime_gaps(bodies: &[compiler::native_mir::NativeBody], object: &coil_
         Ok(s) => s,
         Err(e) => return Some(e),
     };
+    gap_report(&surface, &object.host_calls, &object.refused)
+}
+
+/// The error that stops a program on the runtime written in Coil, from the
+/// runtime symbols its code names with no Coil body (`surface`), the host
+/// natives it calls (`host_calls`, the ones with no body count) and the
+/// bodies native code refused. `None`: nothing stops it.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn gap_report(surface: &coil_native::runtime_surface::Surface, host_calls: &[(u16, String)], refused: &[(String, String)]) -> Option<String> {
     let names_of: std::collections::HashMap<usize, &str> = common::host_native_ids().map(|(n, id)| (id, n)).collect();
-    let hosts: Vec<(&str, &str)> = object
-        .host_calls
+    let hosts: Vec<(&str, &str)> = host_calls
         .iter()
         .filter_map(|(id, body)| {
             let name = names_of.get(&usize::from(*id)).copied().unwrap_or("?");
             common::runtime_host_entry(name).is_none().then_some((name, body.as_str()))
         })
         .collect();
-    if surface.is_empty() && object.refused.is_empty() && hosts.is_empty() {
+    if surface.is_empty() && refused.is_empty() && hosts.is_empty() {
         return None;
     }
     let mut why = format!(
@@ -397,15 +448,15 @@ fn coil_runtime_gaps(bodies: &[compiler::native_mir::NativeBody], object: &coil_
         surface.len(),
         hosts.len()
     );
-    if !object.refused.is_empty() {
-        why += &format!(" and {} functions have no native code", object.refused.len());
+    if !refused.is_empty() {
+        why += &format!(" and {} functions have no native code", refused.len());
     }
     why += ":\n";
-    why += &coil_native::runtime_surface::report(&surface, 4);
+    why += &coil_native::runtime_surface::report(surface, 4);
     for (name, body) in &hosts {
         why += &format!("  host native `{name}` (in {body})\n");
     }
-    for (name, reason) in &object.refused {
+    for (name, reason) in refused {
         why += &format!("  {name}: {reason}\n");
     }
     Some(why.trim_end().to_string())
@@ -786,6 +837,9 @@ pub struct LinkInputs {
     pub no_aot: bool,
     /// The runtime an AOT executable links (`--runtime`).
     pub runtime: RuntimeKind,
+    /// `--target wasm32-wasip1 --runtime coil`: a module of compiled code on
+    /// the runtime written in Coil, not the wasm runner.
+    pub wasm_coil: bool,
     /// What to write (`--emit`).
     pub emit: Emit,
     /// Static libraries for `extern` blocks (`--link-static`).
@@ -1576,6 +1630,26 @@ fn package_wasm(
     if flags & PACKAGE_FLAG_USES_FFI != 0 && link.statics.is_empty() && (link.args.is_empty() || triple != crate::package_wasm::EMSCRIPTEN) && !pipeline.extern_symbols().iter().any(|(stem, _)| machine::is_libc_alias(stem) || stem == "m") {
         eprintln!("note: this program uses FFI; on {triple} an FFI call fails unless `--link-static` links its library into the module{}", if triple == crate::package_wasm::EMSCRIPTEN { " (or a `--link-arg` names an Emscripten port, such as `-sUSE_SDL=3`)" } else { "" });
     }
+    #[cfg(not(target_family = "wasm"))]
+    if link.wasm_coil {
+        let (module, compiled, runtime) = match wasm_coil::module(pipeline, bodies, &program, link) {
+            Ok(m) => m,
+            Err(gaps) => {
+                eprintln!("error: the program cannot run on the runtime written in Coil for {triple}; it needs:");
+                for gap in gaps.lines() {
+                    eprintln!("  {gap}");
+                }
+                eprintln!("  help: leave out `--runtime coil` to package the wasm runner");
+                exit(1);
+            }
+        };
+        if let Err(e) = fs::write(output, &module) {
+            fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot write packaged output `{output}`: {e}"));
+        }
+        let _ = pipeline.finish_reporting();
+        eprintln!("packaged `{output}` for {triple} on the runtime written in Coil ({} bytes; {compiled} program and {runtime} runtime functions)", module.len());
+        return;
+    }
     let runner_path = match crate::package_wasm::find_runner(triple, runner) {
         Ok(p) => p,
         Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
@@ -1812,6 +1886,11 @@ pub fn cmd_package(
         // mixed packages (`scripts/wasm_package_smoke.sh`).
         let keep = std::env::var_os("COIL_WASM_WIDE_TWINS").is_some_and(|v| v == "1");
         compiler::native_mir::set_wide_twins(!wasi || keep || pipeline.memory() == common::MemoryStrategy::MarkSweep);
+    }
+    // A module on the runtime written in Coil has one thread: no loop is
+    // split across workers.
+    if link.wasm_coil {
+        pipeline.set_auto_par(false);
     }
     let program = compile_program(pipeline, filename);
     // Notes below and errors go to a clean line.

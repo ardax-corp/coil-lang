@@ -26,6 +26,8 @@ comptime = { path = "../comptime" }
 coil-native = { path = "../coil-native" }
 coil-mir-interp = { path = "../coil-mir-interp" }
 clap = { version = "4.5", features = ["derive"] }
+# The archive `--runtime coil` runs each case from.
+rkyv = "0.8.12"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 coil-wasm = { path = "../coil-wasm" }

@@ -436,7 +436,10 @@ pub mod layout {
     /// Byte offset in a chunk's record of its slot size's reciprocal
     /// `ceil(2^64 / slot_size)` (`mem::slab::slot_owner`).
     pub const CHUNK_SLOT_MAGIC: i64 = 146;
-    pub const ENTRIES: i64 = 147;
+    /// Byte offset in native code's context of its cache of function
+    /// values native code enters with no runtime call (`fn_cache`).
+    pub const CTX_FN_CACHE: i64 = 147;
+    pub const ENTRIES: i64 = 148;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -587,6 +590,7 @@ pub mod layout {
         "CHUNK_STATE",
         "CHUNK_REGION",
         "CHUNK_SLOT_MAGIC",
+        "CTX_FN_CACHE",
     ];
 }
 
@@ -942,6 +946,12 @@ pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
     ("EM_SPARE_NAME", "coil-reactor-spare"),
     ("EM_RESOLVER_NAME", "coil-resolve"),
     ("EM_CMDLINE", "/proc/self/cmdline"),
+    // wasm32-wasip1 (rt.coil's wasi block).
+    ("WASI_THREADS", "coil: a wait no other thread can end (no threads on wasm32-wasip1)\n"),
+    ("WASI_FIBERS", "coil: a wait outside a task's own frames (in a generator's body or a `defer`) on the runtime written in Coil for wasm32-wasip1\n"),
+    ("WASI_DOT", "."),
+    ("COUNT_CHECK", "coil: rc-check: live objects at the program's end with a count of 0 or past its range: "),
+    ("NEWLINE_TEXT", "\n"),
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated

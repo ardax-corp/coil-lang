@@ -1,0 +1,66 @@
+// Function values with nothing captured, which native code enters from its
+// context's cache once the runtime has entered them (docs/internals/native.md):
+// more of them than the cache has slots, called in turn so their slots are
+// taken over, and one called again and again, beside values that capture
+// and partial applications, which never go in it.
+use io::sync::println;
+use string::format;
+
+#[inline(never)]
+fn apply(fn(int) -> int f, int x) -> int {
+    return f(x);
+}
+
+#[inline(never)]
+fn apply2(fn(int, int) -> int f, int x, int y) -> int {
+    return f(x, y);
+}
+
+fn add(int a, int b) -> int {
+    return a + b;
+}
+
+fn main() {
+    let fs: Vec<fn(int) -> int> = Vec::new();
+    fs.push(fn (int x) => x + 1);
+    fs.push(fn (int x) => x + 2);
+    fs.push(fn (int x) => x * 3);
+    fs.push(fn (int x) => x - 4);
+    fs.push(fn (int x) => x * x);
+    fs.push(fn (int x) => x / 2);
+    fs.push(fn (int x) => x % 7);
+    fs.push(fn (int x) => 0 - x);
+    fs.push(fn (int x) => x + 9);
+    fs.push(fn (int x) => x * 10);
+    fs.push(fn (int x) => x + 11);
+    fs.push(fn (int x) => x - 12);
+    fs.push(fn (int x) => x * 13);
+    fs.push(fn (int x) => x + 14);
+    fs.push(fn (int x) => x % 15);
+    fs.push(fn (int x) => x + 16);
+    fs.push(fn (int x) => x * 17);
+    fs.push(fn (int x) => x - 18);
+    fs.push(fn (int x) => x + 19);
+    fs.push(fn (int x) => x * 20);
+    let k = 5;
+    fs.push(fn (int x) use (k) => x + k);
+    fs.push(add(100));
+    let total = 0;
+    for round in 0..300 {
+        for i in 0..fs.len() {
+            total = total + apply(fs[i], round + i);
+        }
+        total = total + apply2(fn (int a, int b) => a * b - 1, round, 3);
+        total = total + apply2(add, round, i_of(round));
+    }
+    // One value called again and again: its later calls take the cache.
+    let twice = fn (int x) => x * 2;
+    for j in 0..1000 {
+        total = total + apply(twice, j);
+    }
+    let _ = println(format("total %i", total));
+}
+
+fn i_of(int round) -> int {
+    return round % 11;
+}

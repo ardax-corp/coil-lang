@@ -14427,7 +14427,7 @@ impl Checker {
 
     /// Synthetic function name for the `n`-th harness test case.
     pub fn test_case_fn_name(index: usize) -> String {
-        format!("__zs_test_{index}")
+        format!("{}{index}", crate::TEST_CASE_BODY)
     }
 
     /// Return the resolved result type of a registered function.

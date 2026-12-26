@@ -57,7 +57,9 @@ module that runs the program under any WASI preview 1 host
 is `coil-embed` built for `wasm32-wasip1`, which runs the program's MIR on
 the interpreter, with the program inside it, and the program's bodies
 compiled to wasm functions ("Compiled code" below; `--no-aot` or
-`COIL_WASM_CODEGEN=0` packages the interpreter alone).
+`COIL_WASM_CODEGEN=0` packages the interpreter alone). With `--runtime
+coil` the module is compiled code on the runtime written in Coil instead,
+with no runner ("On the runtime written in Coil" below).
 What differs from a native build is the table above (C only when linked
 into the module, no sockets, child processes or OS threads; files only
 where the host preopens them).
@@ -541,3 +543,90 @@ the interpreter;
   twins), and other explicit `drop` calls. `COIL_WASM_REFUSALS=1` names
   them, and `scripts/wasm_codegen_parity.py --max-refused N` fails a run
   that refuses more.
+
+## On the runtime written in Coil
+
+`coil package --target wasm32-wasip1 --runtime coil app.coil` writes a
+module with no Rust code and no interpreter in it: the program's bodies and
+the bodies of the runtime written in Coil (`compiler/src/prelude/rt.coil`,
+[coil-runtime-aot.md](coil-runtime-aot.md)) that they reach, compiled to wasm
+functions in one module that has its own memory and imports WASI preview 1
+alone. The runner stays the default for this target; `--runtime coil` asks
+for this one. A hello world is about 250 kB (100 kB gzipped), against about
+2 MB for the runner's package.
+
+- **Building it** (`coil-wasm/src/coil_rt.rs`). The program's bodies lower
+  as for the runner (`emit.rs`, with `Env::coil_rt` set), with the packaging
+  host's context and object offsets, which are the ones `rt.coil` reads. Each
+  `coil_native_*` helper they call is a thunk to the runtime's body for it
+  (`RUNTIME_ENTRIES`), or to a `coil_rt::wasm_<name>` body where native code
+  does the work in place (`wasm_int_op`, `wasm_cow_pin`, ...); a host native
+  is its family's body. The runtime's bodies (`#[no_alloc]` functions of
+  whole words) lower in the same file, from the bodies `coil_rt::wasm_*`,
+  the families, `init`, `finish` and `shutdown` reach. An entry is
+  `(i64, i64) -> i64`, as the runtime calls a function value through
+  `coil_rt_callN`. A `defer` pad is a function of its own that reads the
+  homes the runtime recorded (`coil_rt::defer`), whose address its entry
+  passes in `ret_hi`.
+- **Data.** One memory: the shadow stack below 1 MiB, then the context, the
+  runtime's state, the heap's state and class tables, the program's strings
+  as objects, its constants, statics, the panic sites and the entry table,
+  laid out as `define_coil_main` lays them out natively; each stretch that
+  is not zeros is a data segment. `_start` runs `coil_rt::wasi_start` (the
+  arguments, the environment and the preopened directories, then `init`),
+  the program, `finish` after a panic, `shutdown`, and `proc_exit` with the
+  status.
+- **The C library is Coil** (the wasi block of `rt.coil`, `comptime if
+  target::os() == "wasi"`). What the POSIX parts of the runtime call in C is
+  a `coil_rt::wasi_<symbol>` body with Linux's records and flags: a C heap of
+  power-of-two classes on `memory.grow`, `mmap` as fresh pages (nothing is
+  given back), `write`/`read` on `fd_write`/`fd_read`, clocks, entropy,
+  `getenv`/`setenv` on the module's own environment, and `open`, `statx`,
+  directories, `rename`, `unlink`, symlinks under the directory the host
+  preopened that holds the path (`.` for a relative one). Sockets, child
+  processes and the current directory fail with `ENOSYS`, so the program
+  sees an I/O error. Locks are no-ops on one thread. A WASI import is an
+  `extern` named `coil_wasi_<name>`; what the module does in place is
+  `coil_wasm_*` (`memory.grow`, `memory.copy`, the state block).
+- **Generators and tasks park their frames.** With no stacks to switch, a
+  generator's body parks at each yield as compiled code parks for the
+  runner (`coil-wasm/src/park.rs`, `park::plan_yields`): it stores its words
+  in a park record and returns, and a resume calls its entry again, which
+  reloads them and goes on at the yield (`coil_rt::wasm_gen_run`, in
+  `fiber_run`). The helpers are `coil_rt::wasm_park_*`; the context's park
+  fields are named by `coil_wasm_park_at`. A program that spawns tasks parks
+  every frame that may wait, as for the runner (`park::plan`): a task's wait
+  (`sched_block`) parks its frames back to the scheduler's loop, and
+  `wasm_task_run` calls the task's entry again with the chain of records
+  (each record holds the record of the callee that parked with it) and
+  gives the waiting op its wake, or a cancel to unwind. The root runs the
+  loop in place, as natively. An I/O wait in a task blocks. A wait in a
+  generator's body or in a `defer` has no task frames to park with: it
+  stops the program with a message.
+- **Threads run where they are waited for**, as the runner's reactor runs
+  them: the module starts no worker (`G_WORKERS` 1, as
+  `em_set_worker_threads(0)`), so a join, a `recv` on an empty channel and
+  the end of `main` run the queued `thread::spawn` jobs one after another
+  on a context of their own (`run_queued`). A wait nothing queued can end
+  stops with a message. Threads that must run at the same time (a task
+  that goes on while a thread blocks, say) do not.
+- **Memory.** Counting (with the cycle collector, `coil_rt::cycles`, in the
+  table when a type can close a cycle), Arena and NoFree. MarkSweep needs a
+  stack to scan for roots and is refused.
+- **Fail closed.** What the module cannot have stops the package with the
+  list (as `coil_runtime_gaps` does natively): a C function with no wasi
+  body, a helper with no body, a body the emitter refuses (results of more
+  than two words, some wide lane shapes, FFI), signals, MarkSweep and a
+  strategy of the program's own. `COIL_WASM_REACH=1` names the chain of
+  runtime bodies that reaches a missing C function. Nothing falls back to
+  an interpreter.
+- **Not there yet.** `pow` of floats (`fmod` is musl's, exact), FFI,
+  signals, and recursion past compiled code's stack budget (no interpreter
+  to continue on: it panics with a stack overflow). Auto-par is off for
+  this package.
+- **Tests.** `tests/coil_runtime_wasm_cli.rs` packages examples, runs them
+  under Node (`COIL_TEST_NODE`, or `node` on `PATH`; without one it passes
+  with a note) and compares stdout and status with `coil`, generators and
+  threads among them; it also checks that the module imports WASI alone,
+  that rings of objects are collected, that tasks take turns and that what
+  it lacks stops the package.

@@ -121,6 +121,19 @@ fn an_unoptimized_program_runs_the_same() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Closure calls and frees, whose runtime bodies an optimized program
+/// takes in place and `-O size` calls, give the same output either way.
+#[test]
+fn inlined_runtime_bodies_run_the_same() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/coil_runtime/programs/closure_free.coil.in");
+    let want = "calls 14050995\nfreed 8000\nalive 1 of weak\n";
+    for (name, flags) in [("inline_aggressive", &["-O", "aggressive"][..]), ("inline_size", &["-O", "size"][..])] {
+        let run = run_flags(name, &file, flags, |app| Command::new(app));
+        assert!(run.status.success(), "{name}: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(stdout(&run), want, "{name}");
+    }
+}
+
 /// The runtime's MIR is kept between packages; an entry that does not read
 /// is compiled again.
 #[test]
@@ -138,7 +151,8 @@ fn the_compiled_runtime_is_cached() {
         assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
         let run = Command::new(&app).output().expect("run the packaged program");
         assert!(String::from_utf8_lossy(&run.stderr).starts_with("panic: hi"));
-        let entries: Vec<PathBuf> = std::fs::read_dir(dir.join("cache/coil/runtime")).unwrap().map(|e| e.unwrap().path()).collect();
+        // Beside the entry is the lock its compile took.
+        let entries: Vec<PathBuf> = std::fs::read_dir(dir.join("cache/coil/runtime")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "mir")).collect();
         assert_eq!(entries.len(), 1, "{entries:?}");
         entries[0].clone()
     };

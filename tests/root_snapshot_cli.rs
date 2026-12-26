@@ -25,7 +25,9 @@ fn run(program: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
-    cmd.env("COIL_ROOT_PARITY", "report");
+    // The snapshot is the Rust runtime's (`COIL_JIT_RUNTIME=rust`; the
+    // runtime written in Coil scans its own roots).
+    cmd.env("COIL_ROOT_PARITY", "report").env("COIL_JIT_RUNTIME", "rust");
     for (k, v) in env {
         cmd.env(k, v);
     }
