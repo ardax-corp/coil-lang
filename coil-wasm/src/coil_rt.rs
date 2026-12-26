@@ -24,12 +24,18 @@ use machine::native::NativeSite;
 
 use crate::cfg::{self, Cfg};
 use crate::enc::{self, Code, uleb};
-use crate::roots::Slots;
+use crate::roots::{self, Slots};
 use crate::{FuncType, Globals, emit, env_from_abi, lower_all};
 
 /// Where the shadow stack's top is: it grows down from here, and the data
 /// starts here.
 const STACK_TOP: u32 = 1 << 20;
+
+/// The bytes of the host's stack the program's frames and those of the
+/// runtime's bodies between them may take, as each is estimated: a call
+/// past it panics. Below wasmtime's default 512 KiB, and more than the
+/// runner's ([`crate::STACK_BUDGET`]), whose Rust frames none counts.
+const STACK_BUDGET: i32 = 384 * 1024;
 
 /// The bytes of the WASI state block (`coil_wasm_state()`, rt.coil's
 /// `WS_*`); its first word is where the C allocator's memory starts.
@@ -583,15 +589,12 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let mut types = Types::default();
     let wasi_types: Vec<u32> = WASI.iter().map(|&(_, p, errno)| types.of(p.to_vec(), if errno { vec![enc::I32] } else { vec![] })).collect();
     let addrs = Addrs { global, state, environ, exports, messages, pow, ctx };
-    let collecting = match traces {
-        true => collecting(input.runtime, &reached, &runtime, &rt_label),
-        false => HashSet::new(),
-    };
-    let rt_env = RtEnv { runtime_idx: &runtime, rt_label: &rt_label, rt_func: &rt_func, code_index: &code_index, addrs, hash_func, umulh_func, sp: 0, park: env.park, traces, collecting: &collecting };
+    let calls_out = calls_out(input.runtime, &reached, &runtime, &rt_label, traces);
+    let rt_env = RtEnv { runtime_idx: &runtime, rt_label: &rt_label, rt_func: &rt_func, code_index: &code_index, addrs, hash_func, umulh_func, sp: 0, depth: env.depth, park: env.park, traces, calls_out: &calls_out };
     let mut rt_code: Vec<(u32, Vec<u8>)> = Vec::new();
     for &i in &reached {
         let b = &input.runtime[i];
-        let code = RtLower::new(&rt_env, &b.mir, &mut types).and_then(RtLower::lower).map_err(|e| format!("runtime body `{}`: {e}", b.name))?;
+        let code = RtLower::new(&rt_env, i, &b.mir, &mut types).and_then(RtLower::lower).map_err(|e| format!("runtime body `{}`: {e}", b.name))?;
         rt_code.push((types.words(b.mir.params.len()), code));
     }
 
@@ -873,24 +876,28 @@ struct RtEnv<'a> {
     hash_func: u32,
     umulh_func: u32,
     sp: u32,
+    /// The global with the stack budget left.
+    depth: u32,
     /// The context's offsets compiled parking reads ([`emit::Env::park`]).
     park: [u32; 7],
     /// The program's strategy is the tracing collector ([`crate::roots`]).
     traces: bool,
-    /// The bodies a collection may run in ([`collecting`]).
-    collecting: &'a HashSet<usize>,
+    /// The bodies the program's code may run under ([`calls_out`]).
+    calls_out: &'a HashSet<usize>,
 }
 
-/// The runtime's bodies that may run a collection, by index: the ones a
-/// call through the table is in (the collector's own, a function value, a
-/// `drop`, a task's or a thread's body), and those that call one of them.
-fn collecting(bodies: &[NativeBody], reached: &[usize], runtime: &HashMap<&str, usize>, rt_label: &HashMap<Label, usize>) -> HashSet<usize> {
+/// The runtime's bodies the program's code may run under, by index: the
+/// ones a call through the table is in (a function value, a `drop`, a
+/// task's or a thread's body, the collector), and those that call one of
+/// them. So recursion may go through them, and a collection may find them
+/// on the stack.
+fn calls_out(bodies: &[NativeBody], reached: &[usize], runtime: &HashMap<&str, usize>, rt_label: &HashMap<Label, usize>, traces: bool) -> HashSet<usize> {
     let mut out: HashSet<usize> = HashSet::new();
     loop {
         let n = out.len();
         for &i in reached {
             let f = &bodies[i].mir;
-            if !out.contains(&i) && f.blocks.iter().flat_map(|b| &b.insts).any(|x| may_collect(f, x, runtime, rt_label, &out)) {
+            if !out.contains(&i) && f.blocks.iter().flat_map(|b| &b.insts).any(|x| may_call_out(f, x, runtime, rt_label, traces, &out)) {
                 out.insert(i);
             }
         }
@@ -900,13 +907,13 @@ fn collecting(bodies: &[NativeBody], reached: &[usize], runtime: &HashMap<&str, 
     }
 }
 
-/// Whether op `i` of runtime body `f` may run a collection, `known` the
-/// bodies found so far that may ([`collecting`]).
-fn may_collect(f: &MirFunc, i: &MirInst, runtime: &HashMap<&str, usize>, rt_label: &HashMap<Label, usize>, known: &HashSet<usize>) -> bool {
+/// Whether the program's code may run under op `i` of runtime body `f`,
+/// `known` the bodies found so far it may ([`calls_out`]).
+fn may_call_out(f: &MirFunc, i: &MirInst, runtime: &HashMap<&str, usize>, rt_label: &HashMap<Label, usize>, traces: bool, known: &HashSet<usize>) -> bool {
     let body = |name: &str| runtime.get(name).is_some_and(|j| known.contains(j));
     match i {
         MirInst::Call { target, .. } => rt_label.get(target).is_some_and(|j| known.contains(j)),
-        MirInst::ExternCall { sig, .. } => match extern_kind(&f.name, &sig.symbol, runtime, true) {
+        MirInst::ExternCall { sig, .. } => match extern_kind(&f.name, &sig.symbol, runtime, traces) {
             Extern::Shim(j) => known.contains(&j),
             Extern::Own => sig.symbol.starts_with("coil_rt_call"),
             _ => false,
@@ -939,17 +946,24 @@ struct RtLower<'a> {
     /// The constants values hold, as far as they are known.
     known: HashMap<ValueId, i64>,
     n_params: u32,
+    /// Each value's local past the parameters ([`roots::share_locals`]).
+    shared: Vec<u32>,
     phi_tmp: Vec<u32>,
     t0: u32,
     u0: u32,
     /// The words a collection must find, in a frame whose address is the
     /// `i32` local `u0 + 1` ([`crate::roots`]).
     roots: Option<Slots>,
+    /// What a frame of this body takes of the stack budget, when the
+    /// program's code may run under it: as a program body's does
+    /// (`emit::Lower::frame_cost`), so recursion through the runtime comes to
+    /// the check too, which the next program body makes.
+    cost: Option<i32>,
     n_locals: u32,
 }
 
 impl<'a> RtLower<'a> {
-    fn new(env: &'a RtEnv<'a>, f: &'a MirFunc, types: &'a mut Types) -> Result<Self, String> {
+    fn new(env: &'a RtEnv<'a>, body: usize, f: &'a MirFunc, types: &'a mut Types) -> Result<Self, String> {
         let max_id = f.blocks.iter().map(|b| b.id.0 as usize + 1).max().unwrap_or(0);
         let mut pos_of = vec![usize::MAX; max_id.max(f.entry.0 as usize + 1)];
         for (i, b) in f.blocks.iter().enumerate() {
@@ -957,7 +971,7 @@ impl<'a> RtLower<'a> {
         }
         let cfg = cfg::analyze(f, &pos_of, &[])?;
         let n_params = f.params.len() as u32;
-        let values = f.types.len() as u32;
+        let (shared, values) = roots::share_locals(f, &pos_of, &cfg);
         let max_phis = f.blocks.iter().map(|b| b.insts.iter().filter(|i| matches!(i, MirInst::Phi { .. })).count()).max().unwrap_or(0) as u32;
         let base = n_params + values;
         let phi_tmp = (base..base + max_phis).collect();
@@ -979,17 +993,19 @@ impl<'a> RtLower<'a> {
             }
         }
         let roots = match env.traces {
-            true => Slots::of_runtime(f, &pos_of, |i| may_collect(f, i, env.runtime_idx, env.rt_label, env.collecting)),
+            true => Slots::of_runtime(f, &pos_of, |i| may_call_out(f, i, env.runtime_idx, env.rt_label, true, env.calls_out)),
             false => None,
         };
-        Ok(RtLower { roots, env, f, types, pos_of, cfg, c: Code::default(), ctx: Vec::new(), known, n_params, phi_tmp, t0, u0: t0 + 2, n_locals: t0 + 2 })
+        let cost = env.calls_out.contains(&body).then_some(32 + 8 * (1 + t0 as i32 + 2));
+        Ok(RtLower { roots, cost, env, f, types, pos_of, cfg, c: Code::default(), ctx: Vec::new(), known, n_params, shared, phi_tmp, t0, u0: t0 + 2, n_locals: t0 + 2 })
     }
 
-    /// The local of value `v`: a parameter's own, else one past them.
+    /// The local of value `v`: a parameter's own, else one past them that
+    /// values which do not live at once share.
     fn l(&self, v: ValueId) -> u32 {
         match self.f.params.iter().position(|p| *p == v) {
             Some(k) => k as u32,
-            None => self.n_params + v.0,
+            None => self.n_params + self.shared[v.index()],
         }
     }
 
@@ -1020,6 +1036,10 @@ impl<'a> RtLower<'a> {
 
     fn lower(mut self) -> Result<Vec<u8>, String> {
         // Parameters that are not the body's own words stay zero.
+        if let Some(cost) = self.cost {
+            let d = self.env.depth;
+            self.c.global_get(d).i32_const(cost).i32_sub().global_set(d);
+        }
         if let Some(bytes) = self.roots.as_ref().map(Slots::bytes) {
             let sp = self.env.sp;
             self.c.global_get(sp).i32_const(bytes as i32).i32_sub().local_tee(self.u0 + 1).global_set(sp);
@@ -1094,6 +1114,10 @@ impl<'a> RtLower<'a> {
                 }
             },
             Terminator::Return { lo, .. } => {
+                if let Some(cost) = self.cost {
+                    let d = self.env.depth;
+                    self.c.global_get(d).i32_const(cost).i32_add().global_set(d);
+                }
                 if let Some(bytes) = self.roots.as_ref().map(Slots::bytes) {
                     let sp = self.env.sp;
                     self.c.global_get(sp).i32_const(bytes as i32).i32_add().global_set(sp);
@@ -1708,7 +1732,7 @@ fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: 
     let mut b = vec![2, enc::I32, 1, 0x41];
     enc::sleb(&mut b, i64::from(STACK_TOP));
     b.extend_from_slice(&[0x0b, enc::I32, 1, 0x41]);
-    enc::sleb(&mut b, i64::from(crate::STACK_BUDGET));
+    enc::sleb(&mut b, i64::from(STACK_BUDGET));
     b.push(0x0b);
     enc::section(&mut out, 6, &b);
     let mut b = Vec::new();

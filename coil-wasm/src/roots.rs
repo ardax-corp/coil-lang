@@ -215,6 +215,56 @@ impl Bits {
     }
 }
 
+/// A local for each value of runtime body `f`, by index, and how many there
+/// are: values that never live at once share one, so a frame of the body
+/// takes no more of the host's stack than it needs. Each op reads its
+/// operands before it sets its result, so the two may share. In the
+/// dominator tree's order each value takes the first local none that lives
+/// there has.
+#[cfg(not(target_family = "wasm"))]
+pub fn share_locals(f: &MirFunc, pos_of: &[usize], cfg: &Cfg) -> (Vec<u32>, u32) {
+    fn take(at: &mut [u32], count: &mut u32, live: &Bits, v: usize) {
+        let mut taken = vec![false; *count as usize];
+        live.each(|o| {
+            if o != v && let Some(t) = taken.get_mut(at[o] as usize) {
+                *t = true;
+            }
+        });
+        at[v] = taken.iter().position(|t| !t).map_or(*count, |c| c as u32);
+        *count = (*count).max(at[v] + 1);
+    }
+    let live_in = live_in(f, pos_of);
+    let mut at = vec![u32::MAX; f.types.len()];
+    let mut count = 0;
+    let mut work = vec![pos_of[f.entry.0 as usize]];
+    while let Some(x) = work.pop() {
+        let insts = &f.blocks[x].insts;
+        // Every edge in sets all the φs, the unused ones too.
+        let mut start = live_in[x].clone();
+        for i in insts.iter().filter(|i| matches!(i, MirInst::Phi { .. })) {
+            i.dests().for_each(|d| {
+                take(&mut at, &mut count, &start, d.index());
+                start.set(d.index());
+            });
+        }
+        let mut live = live_out(f, pos_of, &live_in, x);
+        f.blocks[x].term.iter().flat_map(|t| t.uses()).for_each(|v| live.set(v.index()));
+        let mut after = Vec::with_capacity(insts.len());
+        for i in insts.iter().rev() {
+            after.push(live.clone());
+            i.dests().for_each(|d| live.clear(d.index()));
+            if !matches!(i, MirInst::Phi { .. }) {
+                i.operands().iter().for_each(|v| live.set(v.index()));
+            }
+        }
+        for (i, live) in insts.iter().zip(after.iter().rev()).filter(|(i, _)| !matches!(i, MirInst::Phi { .. })) {
+            i.dests().for_each(|d| take(&mut at, &mut count, live, d.index()));
+        }
+        work.extend(&cfg.children[x]);
+    }
+    (at, count)
+}
+
 /// What lives as block `x` ends: what its successors start with, a φ's
 /// argument in place of the φ.
 fn live_out(f: &MirFunc, pos_of: &[usize], live_in: &[Bits], x: usize) -> Bits {
@@ -287,5 +337,25 @@ mod tests {
         let has: Vec<bool> = (0..5).map(|v| s.at(ValueId(v)).is_some()).collect();
         assert_eq!(has, [true, false, true, false, false]);
         assert_eq!(s.bytes(), 16);
+    }
+
+    /// `f(o)`: `a = 1; b = 2; c = a + b; d = 3; return c + d`: `c` takes the
+    /// local of an operand it ends, `d` another than `c`'s.
+    #[test]
+    fn values_that_never_live_at_once_share_a_local() {
+        use compiler::native_mir::MirBinOp;
+        let k = |dest: u32| MirInst::Const { dest: ValueId(dest), c: MirConst::I64(1) };
+        let add = |dest: u32, lhs: u32, rhs: u32| MirInst::Bin { dest: ValueId(dest), op: MirBinOp::BitOr, ty: MirTy::I64, lhs: ValueId(lhs), rhs: ValueId(rhs) };
+        let mut f = MirFunc::new("t");
+        f.types = vec![MirTy::I64; 6];
+        f.params = vec![ValueId(0)];
+        let mut b = MirBlock::new(BlockId(0));
+        b.insts = vec![k(1), k(2), add(3, 1, 2), k(4), add(5, 3, 4)];
+        b.term = Some(Terminator::Return { lo: Some(ValueId(5)), hi: None, more: Vec::new() });
+        f.blocks = vec![b];
+        f.entry = BlockId(0);
+        let cfg = cfg::analyze(&f, &[0], &[]).unwrap();
+        let (at, count) = share_locals(&f, &[0], &cfg);
+        assert_eq!((&at[1..], count), (&[0, 1, 0, 1, 0][..], 2));
     }
 }

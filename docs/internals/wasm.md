@@ -610,6 +610,13 @@ for this one. A hello world is about 250 kB (100 kB gzipped), against about
   loop in place, as natively. An I/O wait in a task blocks. A wait in a
   generator's body or in a `defer` has no task frames to park with: it
   stops the program with a message.
+- **The stack budget** is the runner's (`emit::Lower::frame_cost`), 384 KiB
+  here. The runtime's bodies that the program's code may run under
+  (`coil_rt::calls_out`: a call of a function value, a `drop`, a task) take
+  theirs from it too, so recursion through a function value ends in the
+  stack overflow panic and not in the host's error. A runtime body's values
+  share locals where they do not live at once (`roots::share_locals`), which
+  keeps those frames small.
 - **Threads run where they are waited for**, as the runner's reactor runs
   them: the module starts no worker (`G_WORKERS` 1, as
   `em_set_worker_threads(0)`), so a join, a `recv` on an empty channel and
