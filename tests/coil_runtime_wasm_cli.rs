@@ -667,6 +667,32 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Vectors of tuples of three words and more: read, written and grown in
+/// lanes, and as boxed tuples.
+#[test]
+fn vectors_of_wide_tuples_run() {
+    let Some(node) = node() else { return };
+    let dir = scratch("wide");
+    let module = dir.join("app.wasm");
+    // The tests that count when a tuple's object is dropped need Counting.
+    let programs = [
+        ("memory/wide_lanes", &["rc", "gc"][..]),
+        ("memory/wide_heap_lanes", &["rc"]),
+        ("memory/wide_nested", &["rc"]),
+        ("memory/rc_tuple_store", &["rc"]),
+        ("collections/map_table", &["rc", "gc"]),
+    ];
+    for (name, memories) in programs {
+        for memory in memories {
+            let made = package_with(&root().join(format!("tests/{name}.coil")), &module, &["--memory", memory, "--include-tests"]);
+            assert!(made.status.success(), "{name}: {}", text(&made.stderr));
+            let got = run_module(&node, &module, &dir);
+            assert!(got.status.success(), "{name}, {memory}: {}{}", text(&got.stdout), text(&got.stderr));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the module cannot run stops the package, with the list: nothing
 /// falls back to an interpreter it does not have.
 #[test]
