@@ -562,6 +562,24 @@ jobs:
           scripts/wasm/emscripten_smoke.sh target/release/coil \
             target/wasm32-unknown-emscripten/release/coil_embed.wasm .deps/coil-stdlib/src
 
+      # `coil package --target wasm32-wasip1-threads` (#3519): the tests that
+      # use threads, run on worker threads, against the build without them.
+      # wasmtime 39 runs wasi-threads (the command line of 51 refuses `-S threads`).
+      - name: Threads (wasm32-wasip1-threads)
+        if: ${{ !cancelled() }}
+        env:
+          WASMTIME_VERSION: v39.0.1
+        run: |
+          rustup target add wasm32-wasip1-threads
+          cargo clippy --target wasm32-wasip1-threads -p coil-embed -- -D warnings
+          cargo build --release --target wasm32-wasip1-threads -p coil-embed
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/$WASMTIME_VERSION/wasmtime-$WASMTIME_VERSION-x86_64-linux.tar.xz" | tar xJ -C "$RUNNER_TEMP"
+          python3 scripts/wasm/threads_parity.py target/release/coil \
+            target/wasm32-wasip1-threads/release/coil-embed.wasm \
+            target/wasm32-wasip1/release/coil-embed.wasm \
+            "$RUNNER_TEMP/wasmtime-$WASMTIME_VERSION-x86_64-linux/wasmtime" tests \
+            --root examples/src --root .deps/coil-stdlib/src
+
 
   # ────────────────────────────────── Windows ──────────────────────────────────
   #
