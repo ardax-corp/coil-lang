@@ -61,20 +61,24 @@ fn interleaved() -> int {
     let b = counted(3);
     let out = 0;
     let turn = 0;
-    while turn < 3 {
+    while turn < 4 {
         match resume a {
             GeneratorStep::Yielded(p) => {
                 let (x, y) = p;
                 out = out * 100 + x * 10 + y / 10;
             },
-            GeneratorStep::Returned(_) => {},
+            GeneratorStep::Returned(_) => {
+                out = out * 10 + 9;
+            },
         }
         match resume b {
             GeneratorStep::Yielded(p) => {
                 let (x, y) = p;
                 out = out * 100 + x * 10 + y / 10;
             },
-            GeneratorStep::Returned(_) => {},
+            GeneratorStep::Returned(_) => {
+                out = out * 10 + 9;
+            },
         }
         turn += 1;
     }
@@ -82,7 +86,7 @@ fn interleaved() -> int {
 }
 
 test("two handles of one generator interleaved") {
-    assert!(interleaved() == 11112222);
+    assert!(interleaved() == 1111222299);
 }
 
 fn nested() -> int {
