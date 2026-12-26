@@ -105,7 +105,8 @@ fn classify_in(checker: &Checker, ty: &Ty, seen: &mut Vec<String>) -> Option<Val
         // A foreign pointer: one word, only moved and passed to `extern`s.
         Ty::Con(n) if n == "ptr" && !checker.is_class(n) && checker.enum_variants(n).is_none() => Some(ValueClass::Opaque),
         // A C function pointer (`extern fn(...)`, #3272): its address word.
-        Ty::Con(n) if n.starts_with(coil_ty::EXTERN_FN_PREFIX) => Some(ValueClass::Opaque),
+        // A typed C pointer (`ptr<T>`) is the same word.
+        Ty::Con(n) if n.starts_with(coil_ty::EXTERN_FN_PREFIX) || n.starts_with(coil_ty::PTR_TO_PREFIX) => Some(ValueClass::Opaque),
         // Host handles (`io` streams, threads, channels, locks): one word.
         Ty::Con(n) if n == coil_ty::STREAM && !checker.is_class(n) && checker.enum_variants(n).is_none() => {
             Some(ValueClass::Opaque)

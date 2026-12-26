@@ -1,0 +1,39 @@
+// @needs ffi
+// @flags --allow-libc
+// `ptr<T>` is a C pointer to `T`: the same word as `ptr` (`void *`) at the
+// call, typed in Coil so a `ptr<int32>` goes only where one is expected.
+use tests::assert;
+
+extern struct Node {
+    value: int32,
+    next: ptr<Node>,
+};
+
+extern "c" {
+    fn calloc(int count, int size) -> ptr<int32>;
+    #[symbol("calloc")]
+    fn calloc_node(int count, int size) -> ptr<Node>;
+    fn memcmp(ptr<int32> a, ptr<int32> b, int size) -> int32;
+    fn free(ptr p);
+}
+
+fn release(ptr<Node> node) {
+    free(node as ptr);
+}
+
+test("typed pointers pass as C pointers") {
+    let a = calloc(4, 4);
+    let b = calloc(4, 4);
+    assert!(memcmp(a, b, 16) == 0);
+    free(a as ptr);
+    free(b as ptr);
+}
+
+test("a struct field holds a typed pointer") {
+    let tail = calloc_node(1, 16);
+    let head: Node = { value: 1, next: tail };
+    let again: ptr<Node> = head.next;
+    let raw = again as ptr;
+    let back = raw as ptr<Node>;
+    release(back);
+}

@@ -1,0 +1,11 @@
+// @expected E0102 — a `ptr<uint8>` is not a `ptr<int32>`.
+// @flags --allow-libc
+extern "c" {
+    fn calloc(int count, int size) -> ptr<uint8>;
+    fn memcmp(ptr<int32> a, ptr<int32> b, int size) -> int32;
+}
+
+fn main() {
+    let a = calloc(4, 4);
+    let _ = memcmp(a, a, 4);
+}
