@@ -561,6 +561,26 @@ fn the_tracing_collector_finds_its_roots() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A sleep lasts at least what it was asked for, though the host's wait may
+/// end a little before it.
+#[test]
+fn sleeps_are_not_cut_short() {
+    let Some(node) = node() else { return };
+    let dir = scratch("sleep");
+    let file = dir.join("app.coil");
+    std::fs::write(
+        &file,
+        "use clock::{mono_nanos, sleep_ms};\nuse io::sync::print;\nuse string::format;\n\nfn main() {\n    let short = 0;\n    let i = 0;\n    while i < 300 {\n        let ms = 1 + i % 5;\n        let from = mono_nanos();\n        sleep_ms(ms);\n        if mono_nanos() - from < ms * 1000000 {\n            short += 1;\n        }\n        i += 1;\n    }\n    let _ = print(format(\"%i short\\n\", short));\n}\n",
+    )
+    .unwrap();
+    let module = dir.join("app.wasm");
+    let made = package(&file, &module);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let got = run_module(&node, &module, &dir);
+    assert_eq!(text(&got.stdout), "0 short\n", "{}", text(&got.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the module cannot run stops the package, with the list: nothing
 /// falls back to an interpreter it does not have.
 #[test]
