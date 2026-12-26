@@ -11,15 +11,15 @@
 //! the symbols it names, and what is kept names symbols
 //! ([`FuncCache::get_named`]).
 
-use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::{Mutex, PoisonError};
 
-use cranelift_codegen::incremental_cache::CacheKvStore;
+use cranelift_codegen::incremental_cache::{compute_cache_key, serialize_compiled, try_finish_recompile};
 use cranelift_codegen::ir::instructions::CallInfo;
 use cranelift_codegen::ir::{ExternalName, Function};
 use cranelift_codegen::isa::TargetIsa;
+use cranelift_codegen::{CompiledCode, CompiledCodeStencil};
 use cranelift_module::{FuncId, FuncOrDataId, ModuleDeclarations, ModuleReloc, ModuleRelocTarget};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use sha2::{Digest, Sha256};
@@ -115,6 +115,16 @@ pub(crate) fn target_digest(isa: &dyn TargetIsa) -> Key {
     Sha256::digest(&feed.0).into()
 }
 
+/// The key of `func` as it comes to the optimizer. One that is not `plain`
+/// has a pass of this crate's after that, which the key says too.
+pub(crate) fn key(isa: &dyn TargetIsa, func: &Function, plain: bool) -> Key {
+    let mut h = Sha256::new();
+    h.update([u8::from(plain)]);
+    // Its bytes are only to be had as text.
+    h.update(compute_cache_key(isa, func).to_string());
+    h.finalize().into()
+}
+
 /// The symbol of function or data object `index`.
 fn symbol(decls: &ModuleDeclarations, namespace: u32, index: u32) -> Option<&str> {
     match namespace {
@@ -196,7 +206,7 @@ impl FuncCache {
     /// The function kept under `key` ([`runtime_key`]), as `id` of the
     /// module with `decls`. `None` too when that lacks a symbol it names.
     pub(crate) fn get_named(&self, key: &Key, id: FuncId, decls: &ModuleDeclarations) -> Option<Func> {
-        let code = self.bytes.get(self.kept.get(key)?.clone())?;
+        let code = self.get(key)?;
         let mut r = Reader { bytes: code, at: 0 };
         let names = (0..r.len().ok()?).map(|_| decls.get_name(&r.text().ok()?)).collect::<Option<Vec<_>>>()?;
         let align = r.u64().ok()?;
@@ -217,15 +227,13 @@ impl FuncCache {
             };
             relocs.push(reloc);
         }
-        self.run.lock().unwrap_or_else(PoisonError::into_inner).used.insert(*key);
         Some(Func::raw(id, align, bytes, relocs))
     }
 
     /// Keep `func` under `key`, unless it names what no symbol says.
     pub(crate) fn insert_named(&self, key: &Key, func: &Func, decls: &ModuleDeclarations) {
         if let Some(code) = encode_named(func, decls) {
-            let mut store = self;
-            store.insert(key, code);
+            self.insert(key, code);
         }
     }
 }
@@ -281,20 +289,32 @@ fn index(bytes: &[u8]) -> Option<Index> {
     Some((order, kept))
 }
 
-impl CacheKvStore for &FuncCache {
-    fn get(&self, key: &[u8]) -> Option<Cow<'_, [u8]>> {
-        let key: Key = key.try_into().ok()?;
-        let code = self.bytes.get(self.kept.get(&key)?.clone())?;
-        self.run.lock().unwrap_or_else(PoisonError::into_inner).used.insert(key);
-        Some(Cow::Borrowed(code))
+impl FuncCache {
+    /// The code kept under `key` ([`key`]), for `func`.
+    pub(crate) fn get_code(&self, key: &Key, func: &Function) -> Option<CompiledCode> {
+        try_finish_recompile(func, self.get(key)?).ok()
+    }
+
+    /// Keep `code` under `key` ([`key`]), and hand it back.
+    pub(crate) fn insert_code(&self, key: &Key, code: CompiledCodeStencil) -> CompiledCodeStencil {
+        let (code, bytes) = serialize_compiled(code);
+        if let Ok(bytes) = bytes {
+            self.insert(key, bytes);
+        }
+        code
+    }
+
+    fn get(&self, key: &Key) -> Option<&[u8]> {
+        let code = self.bytes.get(self.kept.get(key)?.clone())?;
+        self.run.lock().unwrap_or_else(PoisonError::into_inner).used.insert(*key);
+        Some(code)
     }
 
     /// Also after a kept one that did not read back: the new one stands.
-    fn insert(&mut self, key: &[u8], code: Vec<u8>) {
-        let Ok(key) = Key::try_from(key) else { return };
+    fn insert(&self, key: &Key, code: Vec<u8>) {
         let mut run = self.run.lock().unwrap_or_else(PoisonError::into_inner);
-        run.used.remove(&key);
-        run.made.insert(key, code);
+        run.used.remove(key);
+        run.made.insert(*key, code);
     }
 }
 
@@ -303,9 +323,8 @@ mod tests {
     use super::*;
 
     fn cache(entries: &[(u8, &[u8])], from: &FuncCache) -> FuncCache {
-        let mut store = from;
         for &(k, code) in entries {
-            store.insert(&[k; KEY], code.to_vec());
+            from.insert(&[k; KEY], code.to_vec());
         }
         FuncCache::decode(from.encode().expect("new functions"))
     }
@@ -313,9 +332,9 @@ mod tests {
     #[test]
     fn keeps_what_it_was_given() {
         let kept = cache(&[(1, b"one"), (2, b"")], &FuncCache::default());
-        assert_eq!((&kept).get(&[1; KEY]).as_deref(), Some(&b"one"[..]));
-        assert_eq!((&kept).get(&[2; KEY]).as_deref(), Some(&b""[..]));
-        assert_eq!((&kept).get(&[3; KEY]), None);
+        assert_eq!(kept.get(&[1; KEY]), Some(&b"one"[..]));
+        assert_eq!(kept.get(&[2; KEY]), Some(&b""[..]));
+        assert_eq!(kept.get(&[3; KEY]), None);
         assert_eq!(kept.counts(), (2, 0));
         assert_eq!(kept.encode(), None, "nothing new to write");
     }
@@ -323,22 +342,22 @@ mod tests {
     #[test]
     fn a_new_one_replaces_one_that_does_not_read_back() {
         let kept = cache(&[(1, b"bad"), (2, b"two")], &FuncCache::default());
-        assert!((&kept).get(&[1; KEY]).is_some());
+        assert!(kept.get(&[1; KEY]).is_some());
         let kept = cache(&[(1, b"good")], &kept);
-        assert_eq!((&kept).get(&[1; KEY]).as_deref(), Some(&b"good"[..]));
-        assert_eq!((&kept).get(&[2; KEY]).as_deref(), Some(&b"two"[..]));
+        assert_eq!(kept.get(&[1; KEY]), Some(&b"good"[..]));
+        assert_eq!(kept.get(&[2; KEY]), Some(&b"two"[..]));
     }
 
     #[test]
     fn the_least_recently_used_go_first() {
         let big = vec![7; MAX_BYTES / 2 - 100];
         let kept = cache(&[(1, &big), (2, &big)], &FuncCache::default());
-        assert!((&kept).get(&[2; KEY]).is_some());
+        assert!(kept.get(&[2; KEY]).is_some());
         let kept = cache(&[(3, b"new")], &kept);
-        assert!((&kept).get(&[2; KEY]).is_some() && (&kept).get(&[3; KEY]).is_some());
+        assert!(kept.get(&[2; KEY]).is_some() && kept.get(&[3; KEY]).is_some());
         let kept = cache(&[(4, &big)], &kept);
-        assert!((&kept).get(&[1; KEY]).is_none(), "no room for it");
-        assert!((&kept).get(&[4; KEY]).is_some());
+        assert!(kept.get(&[1; KEY]).is_none(), "no room for it");
+        assert!(kept.get(&[4; KEY]).is_some());
     }
 
     #[test]
@@ -347,7 +366,7 @@ mod tests {
         let mut changed = good.clone();
         *changed.last_mut().unwrap() ^= 1;
         for bad in [&changed, &good[..good.len() - 1], &good[..MAGIC.len() + 5], b"", b"something else"] {
-            assert_eq!((&FuncCache::decode(bad.to_vec())).get(&[1; KEY]), None);
+            assert_eq!(FuncCache::decode(bad.to_vec()).get(&[1; KEY]), None);
         }
     }
 }

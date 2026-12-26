@@ -18,6 +18,9 @@ rustc-hash = "2"
 # x86-64 and aarch64 always, whatever the host: `coil package --target`
 # builds for either from any host.
 cranelift-codegen = { version = "0.138", features = ["x86", "arm64", "incremental-cache"] }
+# The register allocator cranelift-codegen uses, for the state it reuses
+# from function to function: the version must be the one it asks for.
+regalloc2 = "0.15"
 target-lexicon = "0.13"
 cranelift-frontend = "0.138"
 cranelift-jit = "0.138"

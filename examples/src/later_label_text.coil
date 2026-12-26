@@ -1,0 +1,12 @@
+// A private `label` of its own type: see `tests/modules/closure_calls_later_private_fn.coil`.
+class LaterLabelItem {
+    pub n: int,
+}
+
+fn show_text() -> string {
+    return label("a");
+}
+
+fn label(string s) -> string {
+    return s;
+}

@@ -2315,6 +2315,25 @@ fn derives_at_the_same_offset_of_two_modules_stay_apart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `coil test` names the body native code refuses and why, not the ones
+/// that only call it: the tests that reach it fail (#3676).
+#[test]
+fn coil_test_names_a_refused_body() {
+    let src = "use tests::assert;\n\n#[inline(never)]\nfn twice(int n) -> int { return n * 2; }\ntest(\"twice\") { assert!(twice(21) == 42); }\n";
+    let dir = std::env::temp_dir().join(format!("coil-native-{}-test-refused", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("refused.coil");
+    std::fs::write(&file, src).expect("write source");
+    let mut cmd = Command::new(std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil"));
+    cmd.arg("test").arg(&file).args(["--fold-calls", "off"]).env("COIL_NATIVE_REFUSE", "twice");
+    let out = cmd.output().expect("spawn coil");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "stderr: {stderr}");
+    assert!(stderr.contains("`twice` has no native code: refused by COIL_NATIVE_REFUSE"), "stderr: {stderr}");
+    assert!(!stderr.contains("calls a body native code cannot call"), "stderr: {stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A body native code refuses: the run stops with the reason and points
 /// at `--mir`, in a release build as in a debug one; `--mir` runs the
 /// program.

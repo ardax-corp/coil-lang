@@ -304,6 +304,7 @@ impl Checker {
             open_unused_results: Vec::new(),
             module_consts: HashMap::default(),
             macro_imports: HashSet::default(),
+            hidden_modules: HashMap::default(),
             test_try_sites: HashMap::default(),
             try_into_sites: HashMap::default(),
             fn_option_mode: None,
@@ -4937,7 +4938,13 @@ impl Checker {
                 Some(from) => format!(
                     "`{module_ns}` imports `{name}` from `{from}` without re-exporting it: import it from `{from}`, or write `pub use` in `{module_ns}` to re-export it"
                 ),
-                None => format!("`{module_ns}` declares nothing named `{name}`; check the spelling"),
+                None => match self.hidden_modules.get(&module_ns) {
+                    Some(file) => format!(
+                        "`{module_ns}` is a built-in module, so `use` never reads `{}`: give that module another name",
+                        file.display()
+                    ),
+                    None => format!("`{module_ns}` declares nothing named `{name}`; check the spelling"),
+                },
             };
             return self.error_with_help(
                 ErrorCode::UnknownValue,
@@ -5814,10 +5821,9 @@ impl Checker {
         // A top-level `fn` declared further down is a value here too, as a
         // call of it is (#3183).
         let scheme = self
-            .env
-            .lookup(name)
-            .cloned()
-            .or_else(|| self.forward_free_fn_schemes.get(name).cloned());
+            .later_fn_scheme(name)
+            .or_else(|| self.env.lookup(name))
+            .cloned();
         match scheme {
             Some(s) => {
                 self.instantiate_ty(&s)
@@ -5896,6 +5902,15 @@ impl Checker {
             .is_some_and(|f| f == 0 || f >= self.module_frame)
     }
 
+    /// The declared scheme of `name`, a top-level `fn` further down in this
+    /// module, where no local, import or def of this module binds it: an
+    /// earlier module's binding of the name does not hide it (#3677).
+    fn later_fn_scheme(&self, name: &str) -> Option<&Scheme> {
+        self.forward_free_fn_schemes
+            .get(name)
+            .filter(|_| self.env.lookup(name).is_none() || self.bound_by_other_module_frame(name))
+    }
+
     #[inline(never)]
     fn lookup_fn_scheme(&self, ident: &str) -> Option<Scheme> {
         // Proof path: interned free functions resolve by DefId, not the
@@ -5904,10 +5919,7 @@ impl Checker {
         // A later `fn` of this module wins over the bare name an earlier
         // module's frame still binds (`text::starts_with` while checking
         // `bytes`).
-        let env_scheme = match self.forward_free_fn_schemes.get(ident) {
-            Some(fwd) if !self.binds_in_this_module(ident) => Some(fwd.clone()),
-            fwd => self.env.lookup(ident).cloned().or_else(|| fwd.cloned()),
-        };
+        let env_scheme = self.later_fn_scheme(ident).or_else(|| self.env.lookup(ident)).cloned();
         if let Some(&id) = self.local_defs.get(ident)
             && let Some(def_scheme) = self.schemes_by_def.get(&id)
         {
@@ -7090,6 +7102,13 @@ impl Checker {
             })
             .collect();
         for (name, is_static) in names {
+            // A `fn` declared further down has no binding of its own yet:
+            // what the name finds is an earlier module's, and the closure
+            // calls this module's through its forward stub (#3677).
+            if self.later_fn_scheme(&name).is_some() {
+                uncaptured.remove(&name);
+                continue;
+            }
             let Some(env_scheme) = self.env.lookup(&name).cloned() else {
                 continue;
             };
@@ -23538,6 +23557,12 @@ impl Checker {
     /// `macro_imports`).
     pub fn set_macro_imports(&mut self, names: HashSet<String>) {
         self.macro_imports = names;
+    }
+
+    /// Set the program's files whose module name is a built-in module's (see
+    /// `hidden_modules`).
+    pub fn set_hidden_modules(&mut self, files: HashMap<String, std::path::PathBuf>) {
+        self.hidden_modules = files;
     }
 
     /// A value use of `name` bound by a `use` of something the module does

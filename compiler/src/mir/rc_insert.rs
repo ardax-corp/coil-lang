@@ -1286,8 +1286,9 @@ struct Pass {
 /// The value an alias-defining instruction names the same object as.
 fn alias_source(inst: &MirInst, counted: &dyn Fn(ValueId) -> bool) -> Option<ValueId> {
     match inst {
-        MirInst::Cast { kind: MirCastKind::Word, src, .. } | MirInst::Unary { src, .. } => counted(*src).then_some(*src),
-        MirInst::Cast { src, .. } => counted(*src).then_some(*src),
+        // A conversion or a negation makes a number (#3676): only the same
+        // word retyped still names the object.
+        MirInst::Cast { kind: MirCastKind::Word, src, .. } => counted(*src).then_some(*src),
         // A tag bit set or cleared keeps the object; arithmetic makes a number.
         MirInst::Bin { op: MirBinOp::BitAnd | MirBinOp::BitOr | MirBinOp::Xor, lhs, rhs, .. } => [*lhs, *rhs].into_iter().find(|v| counted(*v)),
         MirInst::HeapFieldStore { value, .. } | MirInst::StoreIndex { value, .. } => counted(*value).then_some(*value),

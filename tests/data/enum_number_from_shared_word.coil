@@ -1,0 +1,70 @@
+// #3676: an enum crosses a call as its words, and the word its `int`, `string`
+// and class payloads share is only a number once converted or negated: no
+// count is kept on the result.
+// @output 0.4 3.0 2.0 0.0 0.0\n-3 0\nwithin\n
+use io::sync::println;
+use string::format;
+
+shared class Items {
+    pub items: Vec<Value>,
+}
+
+enum Value {
+    Nil,
+    Int(int),
+    Float(float),
+    Str(string),
+    List(Items),
+}
+
+impl Value {
+    pub fn at(int i) -> Value {
+        return match self {
+            Value::List(l) => l.items[i],
+            default => Value::Nil,
+        };
+    }
+
+    pub fn f() -> float {
+        return match self {
+            Value::Int(n) => n as float,
+            Value::Float(x) => x,
+            Value::Str(s) => s.len() as float,
+            default => 0.0,
+        };
+    }
+
+    pub fn negated() -> int {
+        return match self {
+            Value::Int(n) => -n,
+            Value::Str(s) => -s.len(),
+            default => 0,
+        };
+    }
+}
+
+fn within(Value h, float tod) -> bool {
+    return tod >= h.at(0).f() && tod <= h.at(1).f();
+}
+
+fn main() {
+    let row = Value::List(
+        new Items([Value::Float(0.4), Value::Int(3), Value::Str("ab"), Value::Nil]),
+    );
+    let _ = println(
+        format(
+            "%v %v %v %v %v",
+            row.at(0).f(),
+            row.at(1).f(),
+            row.at(2).f(),
+            row.at(3).f(),
+            row.f(),
+        ),
+    );
+    let _ = println(format("%i %i", row.at(1).negated(), row.at(3).negated()));
+    let _ = println(if within(row, 0.5) {
+        "within"
+    } else {
+        "outside"
+    });
+}

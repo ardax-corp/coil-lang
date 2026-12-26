@@ -340,3 +340,13 @@ fn coil_test_reports_as_on_the_rust_runtime() {
     assert!(stderr(&coil).contains("failed: Assertion: 'add(1, 2) == 4' failed"), "{}", stderr(&coil));
     assert!(stderr(&coil).contains("test result: FAILED. 2 passed; 2 failed; 4 total"), "{}", stderr(&coil));
 }
+
+/// A thread's copy of the statics runs no `drop` of the spawner's objects,
+/// whose `drop` would close a handle the spawner still uses (#3681); what
+/// the thread itself makes and puts there does.
+#[test]
+fn a_thread_does_not_drop_the_spawners_statics() {
+    let out = run("thread_statics", "use io::sync::println;\nuse string::format;\nuse thread::{join, spawn};\n\nclass Res {\n    pub id: int,\n}\n\nimpl Res {\n    fn drop() {\n        let _ = println(format(\"drop %i\", self.id));\n    }\n}\n\nenum Held {\n    Empty,\n    One(Res),\n}\n\nstatic let held: Vec<Res> = Vec::new();\n\nstatic let own: Vec<Held> = Vec::new();\n\nfn job(int n) -> int {\n    own.push(Held::One(new Res(n)));\n    return own.len();\n}\n\nfn main() {\n    held.push(new Res(7));\n    match spawn(job, 2) {\n        Result::Ok(t) => {\n            let _ = join(t);\n        },\n        Result::Err(_) => {},\n    }\n    let _ = println(\"thread ended\");\n}\n", &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "drop 2\nthread ended\ndrop 7\n");
+}
