@@ -26,6 +26,7 @@ mod exports;
 pub mod loader;
 mod module;
 mod park;
+mod pow_data;
 mod standalone;
 
 pub use ccall::{CFunction, CStub, LINK_MAGIC, add_c_calls};

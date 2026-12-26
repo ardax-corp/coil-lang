@@ -456,6 +456,12 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let environ = d.zeros(8, 8);
     let exports = d.zeros(8, 8);
     let messages = d.text_table(common::RUNTIME_TEXTS.iter().map(|(_, t)| Some(*t)));
+    // `pow`'s tables, when a body reached reads them.
+    let calls = |i: &usize, name: &str| input.runtime[*i].mir.blocks.iter().flat_map(|b| &b.insts).any(|x| matches!(x, MirInst::ExternCall { sig, .. } if sig.symbol == name));
+    let pow = match reached.iter().any(|i| calls(i, "coil_wasm_pow_tables")) {
+        true => d.put(8, &crate::pow_data::POW_TABLES.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()),
+        false => 0,
+    };
     // The program's strings as objects, and the table of their addresses.
     let mut string_addrs = Vec::with_capacity(input.strings.len());
     for text in input.strings {
@@ -559,7 +565,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
     // The runtime's bodies.
     let mut types = Types::default();
     let wasi_types: Vec<u32> = WASI.iter().map(|&(_, p, errno)| types.of(p.to_vec(), if errno { vec![enc::I32] } else { vec![] })).collect();
-    let addrs = Addrs { global, state, environ, exports, messages, ctx };
+    let addrs = Addrs { global, state, environ, exports, messages, pow, ctx };
     let rt_env = RtEnv { runtime_idx: &runtime, rt_label: &rt_label, rt_func: &rt_func, code_index: &code_index, addrs, hash_func, umulh_func, sp: 0, park: env.park };
     let mut rt_code: Vec<(u32, Vec<u8>)> = Vec::new();
     for &i in &reached {
@@ -781,7 +787,7 @@ const RT_OPS: &[&str] = &[
     "coil_rt_sdiv", "coil_rt_srem", "coil_rt_udiv", "coil_rt_urem", "coil_rt_umulh", "coil_rt_fadd", "coil_rt_fsub", "coil_rt_fmul", "coil_rt_fdiv", "coil_rt_fneg", "coil_rt_fcmp", "coil_rt_i2f",
     "coil_rt_f2i", "coil_rt_round32", "coil_rt_widen32", "coil_rt_narrow32", "coil_rt_hash_bytes", "coil_rt_global", "coil_rt_environ", "coil_rt_exports", "coil_rt_messages",
     "coil_wasm_grow", "coil_wasm_pages", "coil_wasm_copy", "coil_wasm_fill", "coil_wasm_state", "coil_wasm_trap",
-    "coil_wasm_park_at",
+    "coil_wasm_park_at", "coil_wasm_pow_tables",
 ];
 
 fn extern_kind(symbol: &str, runtime: &HashMap<&str, usize>) -> Extern {
@@ -817,6 +823,8 @@ struct Addrs {
     environ: u32,
     exports: u32,
     messages: u32,
+    /// `pow`'s tables (0: the module has no `pow`).
+    pow: u32,
     #[allow(dead_code)]
     ctx: u32,
 }
@@ -1357,6 +1365,9 @@ impl<'a> RtLower<'a> {
                     let k = self.known.get(&args[0]).copied().ok_or("coil_wasm_park_at of a value not known")?;
                     let at = self.env.park.get(k as usize).ok_or("coil_wasm_park_at past the fields")?;
                     self.c.i64_const(i64::from(*at));
+                }
+                "coil_wasm_pow_tables" => {
+                    self.c.i64_const(i64::from(a.pow));
                 }
                 "coil_wasm_trap" => {
                     self.c.unreachable();
