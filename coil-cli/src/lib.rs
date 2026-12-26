@@ -46,6 +46,8 @@ pub struct LoadedArchive {
     pub memory_options: common::MemoryOptions,
     /// The qualified strategy type selected at compile time.
     pub strategy_type: String,
+    /// The program compiled for a host to load ([`host_code`]).
+    pub host_code: Vec<u8>,
 }
 
 /// Deserialize an `ArchivedProgram` blob (from `.ccoil` or an embedded slice).
@@ -71,6 +73,7 @@ fn decode_archive(buffer: &[u8]) -> Result<LoadedArchive, LoadErr> {
     let debug = program.debug_bundle();
     Ok(LoadedArchive {
         strategy_type: program.strategy_type,
+        host_code: program.host_code,
         memory_options: program.memory_options,
         memory,
         constants: program.constants,
@@ -220,6 +223,49 @@ pub fn run_linked_package(package: &[u8], ffi: Option<&FfiLink>) -> Option<bool>
     run_package(package, exe, machine::native::aot_host_natives(), ffi, |_, _| Ok(()))
 }
 
+/// A program on the runtime written in Coil that `coil package --no-aot`
+/// appended to this executable.
+#[cfg(not(target_family = "wasm"))]
+pub struct EmbeddedImage {
+    /// Its compiled code.
+    pub code: Vec<u8>,
+    /// The C libraries its native lock pins, from the natives cache, beside
+    /// the executable or in its `lib/`.
+    pub libraries: machine::OpenLibraries,
+}
+
+/// The compiled program appended to this executable (`is_code` tells one
+/// from an archive). `Ok(None)`: there is none; `Err`: it cannot start.
+#[cfg(not(target_family = "wasm"))]
+pub fn embedded_image(is_code: impl FnOnce(&[u8]) -> bool) -> Result<Option<EmbeddedImage>, String> {
+    let Some(exe) = std::env::current_exe().ok() else { return Ok(None) };
+    let Some(data) = std::fs::read(&exe).ok() else { return Ok(None) };
+    let Some(trailer) = read_package_trailer(&data) else { return Ok(None) };
+    let Some(code) = embedded_archive_slice(&data, trailer).filter(|code| is_code(code)) else { return Ok(None) };
+    check_package_version(trailer)?;
+    let mut search = Vec::new();
+    let gate = native_lock_start(&data, trailer, &mut search).unwrap_or_else(DloadGate::deny_all);
+    search.extend(beside(&exe));
+    Ok(Some(EmbeddedImage { code: code.to_vec(), libraries: machine::OpenLibraries::new(gate, None, search) }))
+}
+
+/// Where a packaged executable finds libraries that ship with it.
+fn beside(exe: &Path) -> Vec<PathBuf> {
+    exe.parent().map_or_else(Vec::new, |dir| vec![dir.to_path_buf(), dir.join("lib")])
+}
+
+/// Whether this runner reads packages of `trailer`'s version.
+fn check_package_version(trailer: PackageTrailer) -> Result<(), String> {
+    if archive_version_compatible(trailer.archive_version, ARCHIVE_VERSION) {
+        return Ok(());
+    }
+    Err(format!(
+        "embedded archive version {} does not match this runner ({}); rebuild with `coil package`",
+        format_archive_version(trailer.archive_version),
+        format_archive_version(ARCHIVE_VERSION)
+    ))
+}
+
 /// If this process is a packaged JIT runner, run the program appended to it,
 /// `Some(panicked)`. It makes its native code at start:
 /// `prepare` takes the archive's MIR and resolved policy and installs code for the
@@ -285,30 +331,22 @@ pub fn start_linked_package(package: &[u8], ffi: Option<&FfiLink>) -> Result<Box
     machine::Embedded::start(program, start).ok_or_else(|| "the linked native code does not cover the Coil program".to_string())
 }
 
-/// Start the `.ccoil` at `path` for a host application that loads it
-/// (docs/internals/embedding.md, phase 4): `jit` makes its code. Its FFI
-/// loads no library (a deny-all dload gate) for now.
-pub fn start_loaded_archive(path: &Path, jit: impl FnOnce(&[u8], common::MemoryStrategy, &[common::ExportedFn], &ProgramDebug) -> Result<machine::embed::LoadedCode, String>) -> Result<Box<machine::Embedded>, String> {
+/// The code in the `.ccoil` at `path` for a host application that loads it
+/// (docs/internals/embedding.md, phase 4).
+pub fn host_code(path: &Path) -> Result<Vec<u8>, String> {
     let shown = path.display();
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read `{shown}`: {e}"))?;
-    let loaded = match load_archive_bytes(&bytes) {
-        Ok(ok) => ok,
-        Err(LoadErr::Version(v)) => {
-            return Err(format!(
-                "`{shown}` is archive version {}, which this runtime ({}) does not load: rebuild it",
-                format_archive_version(v),
-                format_archive_version(ARCHIVE_VERSION)
-            ));
-        }
-        Err(_) => return Err(format!("`{shown}` is not a Coil archive, or is from an older coil: rebuild it")),
-    };
-    let mut exports = Vec::with_capacity(loaded.exports.len());
-    for x in &loaded.exports {
-        exports.push(x.exported().ok_or_else(|| format!("`{shown}`: `extern fn {}` has a signature this runtime cannot read", x.symbol))?);
+    match load_archive_bytes(&bytes) {
+        Ok(loaded) if !loaded.host_code.is_empty() => Ok(loaded.host_code),
+        Ok(loaded) if loaded.exports.is_empty() => Err(format!("`{shown}` has no `extern fn` for a host to call")),
+        Ok(_) => Err(format!("`{shown}` has no code for a host to load: rebuild it with `coil compile`, which says why it cannot")),
+        Err(LoadErr::Version(v)) => Err(format!(
+            "`{shown}` is archive version {}, which this runtime ({}) does not load: rebuild it",
+            format_archive_version(v),
+            format_archive_version(ARCHIVE_VERSION)
+        )),
+        Err(_) => Err(format!("`{shown}` is not a Coil archive, or is from an older coil: rebuild it")),
     }
-    let (code, entries) = jit(&loaded.native_mir, loaded.memory, &exports, &loaded.debug).map_err(|e| format!("`{shown}`: {e}"))?;
-    let (program, start) = program_start(&loaded, Some(path), Vec::new(), Some(DloadGate::deny_all()), machine::standard_host_natives(), Some(FFI_LINK.hook));
-    machine::Embedded::load(program, start, code, entries).ok_or_else(|| format!("`{shown}`: its native code does not cover the program"))
 }
 
 /// The program that ends `data` and how it starts; `Ok(None)` when `data`
@@ -323,14 +361,7 @@ fn package_start(
     let Some(trailer) = read_package_trailer(data) else { return Ok(None) };
     let Some(archive) = embedded_archive_slice(data, trailer) else { return Ok(None) };
 
-    if !archive_version_compatible(trailer.archive_version, ARCHIVE_VERSION) {
-        return Err(format!(
-            "embedded archive version {} does not match this runner ({}); rebuild with `coil package`",
-            format_archive_version(trailer.archive_version),
-            format_archive_version(ARCHIVE_VERSION)
-        ));
-    }
-
+    check_package_version(trailer)?;
     let loaded = match load_archive_bytes(archive) {
         Ok(ok) => ok,
         Err(LoadErr::Version(v)) => {
@@ -354,10 +385,7 @@ fn package_start(
     };
 
     // Prefer cache dirs, then $ORIGIN and $ORIGIN/lib.
-    if let Some(parent) = exe.parent() {
-        ffi_search_paths.push(parent.to_path_buf());
-        ffi_search_paths.push(parent.join("lib"));
-    }
+    ffi_search_paths.extend(beside(exe));
 
     prepare(&loaded.native_mir, loaded.memory).map_err(|msg| format!("error: {msg}"))?;
     Ok(Some(program_start(&loaded, Some(exe), ffi_search_paths, dload_gate, host_natives, ffi.map(|f| f.hook))))
@@ -527,7 +555,7 @@ pub fn resolve_default_runner() -> Result<PathBuf, String> {
 /// Marker `coil-embed` keeps in its image so `coil package` can tell a real
 /// runner from any other binary. Stored reversed here so this crate's own
 /// rodata never contains it: only `coil-embed` holds it forwards.
-const RUNNER_MARKER_REVERSED: &[u8] = b"1v:rennur-debme-lioc";
+const RUNNER_MARKER_REVERSED: &[u8] = b"2v:rennur-debme-lioc";
 
 /// Whether `bytes` is a `coil-embed` image (it carries [`RUNNER_MARKER_REVERSED`] forwards).
 pub fn is_coil_embed_runner(bytes: &[u8]) -> bool {

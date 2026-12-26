@@ -2560,6 +2560,7 @@ impl Pipeline {
             memory: self.memory.code(),
             memory_options: self.memory_options,
             strategy_type: self.registered_strategy.as_ref().map(|(ty, _)| ty.clone()).unwrap_or_else(|| format!("mem::{}", self.memory.type_name())),
+            host_code: Vec::new(),
         };
         program.set_debug(debug, self.debug_level());
         program

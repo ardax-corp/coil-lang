@@ -2,7 +2,7 @@
 name = "coil-load"
 version = "0.1.0"
 edition = "2024"
-description = "Runtime library for a host application that loads Coil programs (`.ccoil`) and runs them on the JIT"
+description = "Runtime library for a host application that loads and runs compiled Coil programs (`.ccoil`)"
 
 [lib]
 path = "src/lib.rs"
@@ -11,4 +11,6 @@ crate-type = ["staticlib"]
 [dependencies]
 coil-cli = { path = "../coil-cli", default-features = false }
 coil-native = { path = "../coil-native" }
-machine = { path = "../machine", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

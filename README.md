@@ -63,7 +63,7 @@ coil/
 ├── coil-native/     # MIR → Cranelift: JIT and AOT executables
 ├── coil-mir-interp/ # MIR interpreter (comptime, macros, debugger, wasm)
 ├── coil-rt/         # Runtime library AOT executables link
-├── coil-*/          # CLI helpers (debug, dissect, fmt, lsp, test) and coil-embed (JIT runner for packaged apps)
+├── coil-*/          # CLI helpers (debug, dissect, fmt, lsp, test) and coil-embed (runner for packaged apps)
 ├── examples/   # Runnable demos
 ├── tests/      # Integration tests (`coil test`)
 └── docs/       # Contributor internals
