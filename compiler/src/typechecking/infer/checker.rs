@@ -304,6 +304,7 @@ impl Checker {
             open_unused_results: Vec::new(),
             module_consts: HashMap::default(),
             macro_imports: HashSet::default(),
+            hidden_modules: HashMap::default(),
             test_try_sites: HashMap::default(),
             try_into_sites: HashMap::default(),
             fn_option_mode: None,
@@ -4937,7 +4938,13 @@ impl Checker {
                 Some(from) => format!(
                     "`{module_ns}` imports `{name}` from `{from}` without re-exporting it: import it from `{from}`, or write `pub use` in `{module_ns}` to re-export it"
                 ),
-                None => format!("`{module_ns}` declares nothing named `{name}`; check the spelling"),
+                None => match self.hidden_modules.get(&module_ns) {
+                    Some(file) => format!(
+                        "`{module_ns}` is a built-in module, so `use` never reads `{}`: give that module another name",
+                        file.display()
+                    ),
+                    None => format!("`{module_ns}` declares nothing named `{name}`; check the spelling"),
+                },
             };
             return self.error_with_help(
                 ErrorCode::UnknownValue,
@@ -23550,6 +23557,12 @@ impl Checker {
     /// `macro_imports`).
     pub fn set_macro_imports(&mut self, names: HashSet<String>) {
         self.macro_imports = names;
+    }
+
+    /// Set the program's files whose module name is a built-in module's (see
+    /// `hidden_modules`).
+    pub fn set_hidden_modules(&mut self, files: HashMap<String, std::path::PathBuf>) {
+        self.hidden_modules = files;
     }
 
     /// A value use of `name` bound by a `use` of something the module does

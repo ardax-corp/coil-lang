@@ -67,3 +67,17 @@ fn a_break_in_a_lambda_is_reported_where_it_is_written() {
     assert!(err.contains("[E0155]"), "{err}");
     assert!(err.contains("main.coil:5:13"), "the report names the `break`:\n{err}");
 }
+
+/// A project module named like a built-in one cannot be imported: the
+/// error says which file is hidden (#3691).
+#[test]
+fn a_module_hidden_by_a_built_in_one_is_named() {
+    let root = std::env::temp_dir().join(format!("coil-diag-hidden-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("simd.coil"), "fn answer() -> int {\n    return 42;\n}\n").unwrap();
+    let src = "use simd::answer;\n\nfn main() {\n    let _ = answer();\n}\n";
+    let (_, err) = reject("hidden", src, &["--root", root.to_str().unwrap()]);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(err.contains("module `simd` has no item `answer`"), "{err}");
+    assert!(err.contains("`simd` is a built-in module") && err.contains("simd.coil"), "{err}");
+}

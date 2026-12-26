@@ -147,6 +147,9 @@ pub struct Pipeline {
     /// The span of the first `use` / `mod` of each edge in [`Self::module_deps`]
     /// (`(from, on)`), for an import cycle's diagnostic.
     module_dep_spans: HashMap<(PathBuf, PathBuf), std::ops::Range<usize>>,
+    /// Built-in modules the program uses, each with the program's own file
+    /// of that name ([`Self::note_hidden_module`]).
+    hidden_modules: HashMap<&'static str, Option<PathBuf>>,
     /// The entry file (the file passed to `compile`).
     /// This file is special: it's the program root and
     /// lives in the top-level namespace (no prefix),
@@ -685,6 +688,7 @@ impl Pipeline {
             worklist: VecDeque::new(),
             module_deps: HashMap::default(),
             module_dep_spans: HashMap::default(),
+            hidden_modules: HashMap::default(),
             entry_file: None,
             source_interner: common::Interner::default(),
             source_cache: Vec::new(),
@@ -1034,7 +1038,8 @@ impl Pipeline {
         match ast.1.borrow() {
             Expression::Use { path, name, .. } => {
                 // The embedded `macro` model is coil source shipped in the compiler.
-                if let Some((file, _)) = crate::macros::embedded_use(path, name) {
+                if let Some((file, module)) = crate::macros::embedded_use(path, name) {
+                    self.note_hidden_module(module);
                     self.record_use_dep(parent_file, &file, use_range.clone());
                     self.enqueue_file(file);
                     return;
@@ -1171,6 +1176,18 @@ impl Pipeline {
             self.record_module_dep(from, &rt);
             self.enqueue_file(rt);
         }
+    }
+
+    /// Remember the program's own file for the built-in `module` that is
+    /// used instead of it: an error about an item only the file has says so
+    /// (#3691).
+    fn note_hidden_module(&mut self, module: &'static str) {
+        if self.hidden_modules.contains_key(module) {
+            return;
+        }
+        let mut path: Vec<String> = module.split("::").map(str::to_string).collect();
+        let file = path.pop().and_then(|last| self.resolve_use(&path, &last));
+        self.hidden_modules.insert(module, file);
     }
 
     /// [`Self::record_module_dep`] of a `use` / `mod` at `range` in `from`.
@@ -1455,6 +1472,7 @@ impl Pipeline {
         self.worklist.clear();
         self.module_deps.clear();
         self.module_dep_spans.clear();
+        self.hidden_modules.clear();
         self.ast_cache.clear();
         self.generated_ranges.clear();
         self.derived_items.clear();
@@ -1632,9 +1650,11 @@ impl Pipeline {
             .values()
             .flat_map(|c| c.variadic_templates().iter().cloned())
             .collect();
+        let hidden = self.hidden_modules.iter().filter_map(|(m, f)| Some((m.to_string(), f.clone()?))).collect();
         let _ = self.compiler_lazy_mut();
         let compiler = self.compiler.get_mut().expect("compiler initialized");
         compiler.checker_mut().set_macro_imports(macro_imports);
+        compiler.checker_mut().set_hidden_modules(hidden);
         let cached = self.ast_cache.get_mut(file).expect("filled");
         if strip_tests && let Some(ast) = cached.ast_mut() {
             crate::strip_tests::strip_test_declarations(ast);
