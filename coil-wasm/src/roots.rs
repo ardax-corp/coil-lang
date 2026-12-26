@@ -35,6 +35,7 @@ impl Slots {
 
     /// The frame of runtime body `f`, whose words have no types: `collects`
     /// says which of its ops may collect. `None` when none does.
+    #[cfg(not(target_family = "wasm"))]
     pub fn of_runtime(f: &MirFunc, pos_of: &[usize], collects: impl Fn(&MirInst) -> bool) -> Option<Slots> {
         if !f.blocks.iter().flat_map(|b| &b.insts).any(&collects) {
             return None;

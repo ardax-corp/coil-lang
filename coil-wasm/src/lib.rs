@@ -26,6 +26,7 @@ mod exports;
 pub mod loader;
 mod module;
 mod park;
+#[cfg(not(target_family = "wasm"))]
 mod pow_data;
 mod roots;
 mod standalone;
