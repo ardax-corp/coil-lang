@@ -115,14 +115,17 @@ fn a_target_file_builds_what_the_built_in_target_does() {
     let kit = dir.join("kits").join("my-linux-arm64");
     std::fs::create_dir_all(&kit).unwrap();
     std::fs::write(kit.join("target.toml"), file).unwrap();
-    for emit in ["obj", "lib"] {
+    // A library of a foreign target takes `llvm-ar`, which a CI runner may
+    // not have; a Linux host's `ar` writes the same ELF archive.
+    let (emits, env): (&[&str], &[(&str, &str)]) = if cfg!(target_os = "linux") { (&["obj", "lib"], &[("AR", "ar")]) } else { (&["obj"], &[]) };
+    for &emit in emits {
         let built_in = dir.join(format!("built-in.{emit}"));
-        let o = package(&dir, &none, &built_in, &["--target", "aarch64-unknown-linux-gnu", "--emit", emit]);
+        let o = package_with(&dir, &none, &built_in, &["--target", "aarch64-unknown-linux-gnu", "--emit", emit], env);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let board = dir.join("board.toml");
         for (spec, targets) in [(board.to_str().unwrap(), none.as_path()), ("my-linux-arm64", dir.join("kits").as_path())] {
             let out = dir.join(format!("described.{emit}"));
-            let o = package(&dir, targets, &out, &["--target", spec, "--emit", emit]);
+            let o = package_with(&dir, targets, &out, &["--target", spec, "--emit", emit], env);
             let stderr = String::from_utf8_lossy(&o.stderr);
             assert!(o.status.success(), "{spec}: {stderr}");
             assert!(stderr.contains("for my-linux-arm64") && stderr.contains("platform's own tools"), "{stderr}");
