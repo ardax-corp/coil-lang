@@ -18,7 +18,8 @@ a `coil_platform_*` function or one of the C basics the header names.
     scripts/platform/freestanding.py COIL [--root DIR]... [PATH]...
 
 A file that uses what the table leaves out (files, sockets, processes,
-signals, the terminal: `@flags` grants, or `fs::`, `net::`, `process::`)
+signals, the terminal: `@flags` grants, `open(`, or `fs::`, `net::`,
+`process::`)
 is skipped. `// @skip platform <why>` in a file's header skips it too.
 """
 
@@ -40,7 +41,7 @@ C_BASICS = {
     "malloc", "calloc", "realloc", "free", "memcpy", "memmove", "memset", "memcmp", "strcmp",
     "fmod", "pow", "abort", "exit", "atexit",
 }
-OUTSIDE = re.compile(r"\b(fs|net|process|signal|tty|terminal|dir|file)::|\bstdin\(|^// @(flags|needs|run)\b", re.M)
+OUTSIDE = re.compile(r"\b(fs|net|process|signal|tty|terminal|dir|file)::|\b(stdin|open)\(|^// @(flags|needs|run)\b", re.M)
 TARGET = """format = 1
 name = "x86_64-freestanding"
 arch = "x86_64"
@@ -139,6 +140,11 @@ def main():
             return "fail", src, "linking failed:\n" + p.stderr[-2000:]
         try:
             want = run([str(host)], cwd=d)
+        except subprocess.TimeoutExpired:
+            # A packaged program runs without contract checks: a loop
+            # whose `decreases` stops it runs on.
+            return "skip", src, "the host build does not finish"
+        try:
             got = run([str(exe)], cwd=d)
         except subprocess.TimeoutExpired:
             return "fail", src, "timed out"
