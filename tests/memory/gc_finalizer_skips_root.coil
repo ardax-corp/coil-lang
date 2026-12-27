@@ -1,4 +1,5 @@
 // @output 0
+// @skip leak-smoke a root nothing unroots
 use gc::{collect, root};
 use io::{stdout, write};
 use string::{format, to_bytes};

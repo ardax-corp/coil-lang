@@ -960,6 +960,18 @@ pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
     ("WASI_DEADLOCK", "task deadlock: every task is waiting on another task"),
     ("COUNT_CHECK", "coil: rc-check: live objects at the program's end with a count of 0 or past its range: "),
     ("NEWLINE_TEXT", "\n"),
+    ("LEAK_OF", "coil rc-leaks: "),
+    ("LEAK_OBJECTS", " objects, "),
+    ("LEAK_BYTES", " bytes ("),
+    ("LEAK_END", ")\n"),
+    ("LEAK_STRING", "string "),
+    ("LEAK_INSTANCE", "instance "),
+    ("LEAK_ENUM", "enum "),
+    ("LEAK_ARRAY", "array "),
+    ("LEAK_FN", "function "),
+    ("LEAK_CORO", "generator "),
+    ("LEAK_OTHER", "other "),
+    ("LEAK_COMMA", ", "),
 ];
 
 /// Bodies of the embedded `coil_rt` module that an executable's generated
