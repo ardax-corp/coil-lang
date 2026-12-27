@@ -1472,25 +1472,7 @@ impl Pass {
                 if counted.contains(&dest) {
                     base.insert(dest, dest);
                     match inst {
-                        MirInst::Call { dest_hi, dest_more, .. } => {
-                            owned_at_def.insert(dest);
-                            for h in dest_hi.iter().chain(dest_more) {
-                                if counted.contains(h) {
-                                    base.insert(*h, *h);
-                                    owned_at_def.insert(*h);
-                                }
-                            }
-                        }
-                        MirInst::CallIndirect { pair, .. } => {
-                            owned_at_def.insert(dest);
-                            if let Some((h, _)) = pair
-                                && counted.contains(h)
-                            {
-                                base.insert(*h, *h);
-                                owned_at_def.insert(*h);
-                            }
-                        }
-                        MirInst::Phi { .. } => {
+                        MirInst::Call { .. } | MirInst::CallIndirect { .. } | MirInst::Phi { .. } => {
                             owned_at_def.insert(dest);
                         }
                         // `string_keep` takes an owner of its word and
@@ -1507,10 +1489,16 @@ impl Pass {
                     }
                 }
                 // A second word some ops define (a host call's pair tag, a
-                // lane element's second word) is a root of its own.
+                // lane element's second word) is a root of its own. A call
+                // hands each of its words over with an owner, also when the
+                // first is a number.
+                let call = matches!(inst, MirInst::Call { .. } | MirInst::CallIndirect { .. });
                 for d in inst.dests().skip(1) {
                     if counted.contains(&d) && !base.contains_key(&d) {
                         base.insert(d, d);
+                        if call {
+                            owned_at_def.insert(d);
+                        }
                     }
                 }
             }
@@ -1895,7 +1883,9 @@ impl Pass {
     }
 
     fn run(&self, func: &mut MirFunc, unwinds: bool, wait: Option<(bool, &HashSet<Label>)>) -> (usize, HashMap<ValueId, u16>) {
-        if self.base.is_empty() {
+        // A static store of a literal alone releases what it replaces.
+        let stores_heap = |i: &MirInst| matches!(i, MirInst::StoreStatic { value, .. } if heap_word(ty_of(func, *value)));
+        if self.base.is_empty() && !func.blocks.iter().flat_map(|b| &b.insts).any(stores_heap) {
             return (0, HashMap::default());
         }
         let transfers = FrameTransfers::get();
@@ -2121,15 +2111,18 @@ impl Pass {
                 // A static, or a `defer` home that holds an object, owns its
                 // word: a store reads the old one first and releases it
                 // after (a home starts at zero).
-                if let MirInst::StoreStatic { value, .. } = inst
-                    && (self.root(*value).is_some() || self.maybe_object(func, *value))
-                {
-                    ops.insert(0, MirInst::RcInc { dest: tok(&mut new_types), src: *value, guard: None });
-                    if let MirInst::StoreStatic { slot, value, .. } = inst {
+                // An immortal (a unit variant, a literal) has no count to
+                // take, but the word it replaces still has one.
+                if let MirInst::StoreStatic { slot, value, .. } = inst {
+                    let counted = self.root(*value).is_some() || self.maybe_object(func, *value);
+                    if counted || heap_word(ty_of(func, *value)) {
                         let old = tok(&mut new_types);
                         *new_types.last_mut().expect("the token's type") = ty_of(func, *value);
                         before[bi].insert(ii, vec![MirInst::LoadStatic { dest: old, slot: *slot }]);
-                        ops.insert(1, MirInst::RcDec { dest: tok(&mut new_types), src: old, guard: None });
+                        ops.insert(0, MirInst::RcDec { dest: tok(&mut new_types), src: old, guard: None });
+                    }
+                    if counted {
+                        ops.insert(0, MirInst::RcInc { dest: tok(&mut new_types), src: *value, guard: None });
                     }
                 }
                 // A yield hands its word to the resumer with an owner of its

@@ -492,6 +492,12 @@ impl MirBuilder {
         if !kind.allows(from, to) {
             return Err(MirError::msg(format!("illegal cast {from} -> {to}")));
         }
+        // A word read as an object is no number, whatever its type said:
+        // the tuple a generic call hands back in one word.
+        if kind == MirCastKind::Word && to == MirTy::HeapRef {
+            let src = self.resolve(src);
+            self.func.scalar_words.remove(&src);
+        }
         let dest = self.alloc(to);
         self.push(MirInst::Cast {
             dest,

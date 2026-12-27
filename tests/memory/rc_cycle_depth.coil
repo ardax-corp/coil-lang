@@ -1,6 +1,7 @@
 // @output 0
 // @skip memory-arena This uses Counting's trial-deletion limit.
 // @skip memory-gc This uses Counting's trial-deletion limit.
+// @skip leak-smoke its collector is limited to one step
 // At depth one, the option payload is a frontier. Its edge back into
 // the candidate set must keep the ring alive even after repeated passes.
 use gc::collect;

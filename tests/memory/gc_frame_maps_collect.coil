@@ -1,3 +1,4 @@
+// @skip leak-smoke a root nothing unroots
 // Heap values held in a frame survive a `collect` in that frame or below:
 // array params and locals, a class local, `Vec` literals built from calls,
 // a growing `Vec` (sieve), and a `Root` keeping a weak's referent alive.

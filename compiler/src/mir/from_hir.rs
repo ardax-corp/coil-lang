@@ -7844,6 +7844,13 @@ impl Lower<'_> {
             if self.b.value_ty(lo) != lo_ty || self.b.value_ty(hi) != hi_ty {
                 return Err("assign pair static type".into());
             }
+            // The slot may hold an object from an earlier store, which a
+            // number replaces: the store releases it.
+            let lo = if self.b.value_ty(lo) == MirTy::I64 && self.heap_pair(place) {
+                self.b.ins_cast(MirCastKind::Word, MirTy::MaybeObj, lo).map_err(mir)?
+            } else {
+                lo
+            };
             self.b.ins_store_static(slot, lo).map_err(mir)?;
             self.b.ins_store_static(tail, hi).map_err(mir)?;
             return Ok(Val::Unit);

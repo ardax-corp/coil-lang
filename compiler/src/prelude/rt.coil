@@ -127,8 +127,12 @@ const HOOK_WALK = false;
 // A check of the counts at the program's end, for `coil test`
 // in the rc-check cells (`compiler::macros::set_rt_count_check`): a live
 // object whose count is 0 or past its range is reported, and the program
-// fails.
+// fails. Cycles are collected often (`CHECK_ROOM`).
 const COUNT_CHECK = false;
+
+// `COIL_RC_LEAKS=1` (`compiler::macros::set_rt_leak_check`): the program
+// says on stderr what the counts left in its heap at the end.
+const LEAK_CHECK = false;
 
 // What `run_owed` runs: object `o`'s `drop`, the close of generator `o`,
 // or what generator `o` owes as its last owner lets go (`coro_free`).
@@ -7522,7 +7526,7 @@ fn report(int ctx, int table) -> int {
     if code < traps {
         put(load64(wrapping_add(table, wrapping_add(72, wrapping_mul(code, 8)))));
     }
-    let msg = load64(wrapping_add(state(ctx), RT_MESSAGE));
+    let msg = load64(wrapping_add(state(ctx), RT_MESSAGE)) & -2;
     if msg != 0 && (code == 7 || code == 9) {
         put_bytes(string_bytes(msg), string_len(msg));
     }
@@ -9006,11 +9010,18 @@ fn under_cap(int ctx, int cap) -> int {
     return 0;
 }
 
+// `COUNT_CHECK`: cycles are collected this often, so that a count that is
+// too low shows.
+const CHECK_ROOM = 65536;
+
 // The bytes this thread may allocate before a collection when the heap
 // holds `live`: what lets it grow by the program's factor, and no less than
 // its least (`mem::slab::next_threshold`).
 #[no_alloc]
 fn gc_room(int ctx, int live) -> int {
+    if COUNT_CHECK {
+        return CHECK_ROOM;
+    }
     let from = home(state(ctx));
     let least = load64(wrapping_add(from, RT_GC_LEAST));
     let cap = load64(wrapping_add(from, RT_CAPACITY));
@@ -10871,12 +10882,31 @@ fn msg_string(int ctx, int m) -> int {
     return new_string(ctx, c, c_len(c));
 }
 
+// The panic's message, a string or 0.
+#[no_alloc]
+fn message_of(int ctx) -> int {
+    return load64(wrapping_add(state(ctx), RT_MESSAGE)) & -2;
+}
+
+// The panic is over: its message goes, when it is the panic's own.
+#[no_alloc]
+fn message_drop(int ctx) {
+    let at = wrapping_add(state(ctx), RT_MESSAGE);
+    let m = load64(at);
+    store64(at, 0);
+    if m & 1 != 0 {
+        free_leaf_string(ctx, m & -2);
+    }
+}
+
 // Panic with the string `m`, as `coil_native_panic` of it (the builtin
-// `panic` takes that name here).
+// `panic` takes that name here). No frame owns a string the runtime made:
+// the panic does (bit 0 of `RT_MESSAGE`, `message_drop`).
 #[no_alloc]
 fn fail_string(int ctx, int m) -> int {
     store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 7);
-    store64(wrapping_add(state(ctx), RT_MESSAGE), m);
+    message_drop(ctx);
+    store64(wrapping_add(state(ctx), RT_MESSAGE), m | 1);
     return bail(ctx);
 }
 
@@ -12261,7 +12291,7 @@ fn finish(int ctx, int table) -> int {
         }
         store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
         store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
-        store64(wrapping_add(rt, RT_MESSAGE), 0);
+        message_drop(ctx);
         store32(trace, 0);
         let _ = limit_lift(ctx);
         let _ = coil_rt_call2(load64(wrapping_add(pad, 8)), ctx, wrapping_add(pad, 24));
@@ -12979,6 +13009,7 @@ fn run_owed(int ctx, int o, int what) -> int {
     let trap_was = load64(wrapping_add(ctx, LAYOUT_CTX_TRAP));
     let message_was = load64(wrapping_add(rt, RT_MESSAGE));
     let placed_was = load64(wrapping_add(rt, RT_PLACED));
+    store64(wrapping_add(rt, RT_MESSAGE), 0);
     let trace = load64(wrapping_add(ctx, LAYOUT_CTX_TRACE));
     let sites_was = 0;
     if trace != 0 {
@@ -13007,6 +13038,7 @@ fn run_owed(int ctx, int o, int what) -> int {
     }
     store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), bail_was);
     store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), trap_was);
+    message_drop(ctx);
     store64(wrapping_add(rt, RT_MESSAGE), message_was);
     store64(wrapping_add(rt, RT_PLACED), placed_was);
     if trace != 0 {
@@ -13850,8 +13882,39 @@ fn elements_of(int o, int out) -> int {
     return arr_unit(tag);
 }
 
-// `vec_drain(o, from, to)`: take elements `from..to` out, which the caller
-// has let go or taken.
+// Elements `from..to` of array `o` lose the owner it was.
+#[no_alloc]
+fn drop_range(int ctx, int o, int from, int to) -> int {
+    let tag = load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT));
+    if owns_elements(o, tag) {
+        drop_elements(
+            ctx,
+            wrapping_add(load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(from, 8)),
+            wrapping_sub(to, from),
+        );
+        return 0;
+    }
+    if tag != LAYOUT_ARRAY_LANES_TAG {
+        return 0;
+    }
+    let mask = load64(wrapping_add(o, LAYOUT_ARRAY_TAG_MASK_AT));
+    if mask == 0 {
+        return 0;
+    }
+    let ptr = load64(wrapping_add(o, LAYOUT_ARRAY_LANES_PTR_AT));
+    let k = lanes_k(o);
+    let i = wrapping_mul(from, k);
+    while i < wrapping_mul(to, k) {
+        if lane_is_ref(ptr, k, mask, i) {
+            drop_word(ctx, wd(ptr, i));
+        }
+        i = wrapping_add(i, 1);
+    }
+    return 0;
+}
+
+// `vec_drain(o, from, to)`: take elements `from..to` out. What the caller
+// keeps of them it owns itself.
 #[no_alloc]
 fn vec_drain(int ctx, int o, int from, int to) -> int {
     let pair = wrapping_add(state(ctx), RT_PAIR);
@@ -13866,6 +13929,8 @@ fn vec_drain(int ctx, int o, int from, int to) -> int {
     if unit == 0 || from >= to {
         return 0;
     }
+    let base = load64(wrapping_add(state(ctx), RT_WORK_LEN));
+    let _ = drop_range(ctx, o, from, to);
     let p = load64(pair);
     memmove(
         wrapping_add(p, wrapping_mul(from, unit)),
@@ -13878,6 +13943,7 @@ fn vec_drain(int ctx, int o, int from, int to) -> int {
     } else {
         store64(wrapping_add(o, arr_len_at(arr_tag(o))), n);
     }
+    drain_work(ctx, base);
     return 0;
 }
 
@@ -17141,7 +17207,7 @@ fn run_pads_after(int ctx, int mark) -> int {
         let _ = limit_lift(ctx);
         store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
         store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
-        store64(wrapping_add(rt, RT_MESSAGE), 0);
+        message_drop(ctx);
         let _ = coil_rt_call2(load64(wrapping_add(pad, 8)), ctx, wrapping_add(pad, 24));
         comptime if target::os() == "wasi" {
             if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
@@ -17153,7 +17219,10 @@ fn run_pads_after(int ctx, int mark) -> int {
         if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == LAYOUT_BAIL_PANIC {
             panicked = 1;
             trap = load64(wrapping_add(ctx, LAYOUT_CTX_TRAP));
-            message = load64(wrapping_add(rt, RT_MESSAGE));
+            let last_message = load64(wrapping_add(rt, RT_MESSAGE));
+            store64(wrapping_add(rt, RT_MESSAGE), message);
+            message_drop(ctx);
+            message = last_message;
             // Off the list at once: a later pad may switch tasks.
             let last = pad;
             while load64(last) != 0 {
@@ -17205,6 +17274,7 @@ fn coro_close(int ctx, int o) -> int {
     let bail_was = load64(wrapping_add(ctx, LAYOUT_CTX_BAIL));
     let trap_was = load64(wrapping_add(ctx, LAYOUT_CTX_TRAP));
     let message_was = load64(wrapping_add(rt, RT_MESSAGE));
+    store64(wrapping_add(rt, RT_MESSAGE), 0);
     let trace = load64(wrapping_add(ctx, LAYOUT_CTX_TRACE));
     let sites_was = 0;
     if trace != 0 {
@@ -17217,10 +17287,15 @@ fn coro_close(int ctx, int o) -> int {
     if panicked == 0 {
         store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), bail_was);
         store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), trap_was);
+        message_drop(ctx);
         store64(wrapping_add(rt, RT_MESSAGE), message_was);
         if trace != 0 {
             store32(trace, sites_was);
         }
+    }
+    if panicked != 0 && message_was & 1 != 0 {
+        // The new panic took its place.
+        free_leaf_string(ctx, message_was & -2);
     }
     return panicked;
 }
@@ -17368,6 +17443,9 @@ fn shutdown(int ctx) -> int {
     let r = cleanup_rest(ctx, 0);
     if COUNT_CHECK {
         count_check(ctx);
+    }
+    if LEAK_CHECK && load64(wrapping_add(state(ctx), RT_POOL)) == 0 {
+        let _ = leak_check(ctx);
     }
     return r;
 }
@@ -18347,7 +18425,7 @@ fn task_message(int ctx, int code) -> int {
         }
         return not_counted(ctx, new_string(ctx, t, k));
     }
-    return not_counted(ctx, string_copy(ctx, load64(wrapping_add(rt, RT_MESSAGE))));
+    return not_counted(ctx, string_copy(ctx, message_of(ctx)));
 }
 
 // Clear the context's panic: its flag, trap, message and trace.
@@ -18355,7 +18433,7 @@ fn task_message(int ctx, int code) -> int {
 fn clear_panic(int ctx) -> int {
     store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
     store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
-    store64(wrapping_add(state(ctx), RT_MESSAGE), 0);
+    message_drop(ctx);
     store64(wrapping_add(state(ctx), RT_PLACED), 0);
     let trace = load64(wrapping_add(ctx, LAYOUT_CTX_TRACE));
     if trace != 0 {
@@ -20997,6 +21075,9 @@ fn thread_exit(int ctx) -> int {
     }
     let _ = pthread_mutex_unlock(p);
     let _ = cleanup_rest(ctx, 1);
+    if LEAK_CHECK {
+        let _ = leak_check(ctx);
+    }
     if stop_asked() && !hosted() {
         // A handler stopped the program: it ends as the handler said.
         let g = coil_rt_global();
@@ -23129,6 +23210,142 @@ fn cy_statics(int ctx, int w, int c) -> int {
             let _ = cy_live(w, wrapping_sub(load32(cy_cell(ctx, w, o)), 1));
         }
         i = wrapping_add(i, 1);
+    }
+    return 0;
+}
+
+// `LEAK_CHECK`: the kinds the report names, and one for the rest.
+const LEAK_KINDS = 7;
+
+// The line of the report kind `k` is counted in.
+#[no_alloc]
+fn leak_line(int k) -> int {
+    if k == KIND_STRING {
+        return 0;
+    }
+    if k == KIND_INSTANCE {
+        return 1;
+    }
+    if k == KIND_ENUM {
+        return 2;
+    }
+    if k == KIND_ARRAY {
+        return 3;
+    }
+    if k == KIND_FN {
+        return 4;
+    }
+    if k == KIND_CORO {
+        return 5;
+    }
+    return 6;
+}
+
+// Write `n` to stderr.
+#[no_alloc]
+fn put_int(int n) -> int {
+    let t = malloc(NUM_TEXT_MAX);
+    if t == 0 {
+        exit(1);
+    }
+    put_bytes(t, text_int(t, 0, n));
+    free(t);
+    return 0;
+}
+
+// `LEAK_CHECK`: the objects still in the heap at the program's end that no
+// static and no immortal object reaches, by kind, on one line of stderr.
+// Rings the collector had not come to yet are not leaks: it goes first.
+#[no_alloc]
+fn leak_check(int ctx) -> int {
+    let _ = gc_collect(ctx);
+    let rt = state(ctx);
+    let chunks = chunk_count(rt);
+    let w = calloc(1, CY_BYTES);
+    let table = calloc(wrapping_add(chunks, 1), 8);
+    let lines = calloc(LEAK_KINDS, 8);
+    if w == 0 || table == 0 || lines == 0 {
+        out_of_memory();
+    }
+    store64(wrapping_add(w, CY_TABLE), table);
+    let i = 0;
+    while i < load64(wrapping_add(ctx, LAYOUT_CTX_STATICS_LEN)) {
+        let statics = load64(wrapping_add(ctx, LAYOUT_CTX_STATICS));
+        let o = object_of(ctx, load64(wrapping_add(statics, wrapping_mul(i, 8))));
+        if o != 0 && chunk_entry(rt, o) & 65535 != 0 {
+            let _ = cy_place(ctx, w, o);
+        }
+        i = wrapping_add(i, 1);
+    }
+    // Twice: what lives on, with all it reaches, then the rest.
+    let pass = 0;
+    let bytes = 0;
+    let total = 0;
+    while pass < 2 {
+        let k = 0;
+        while k < chunks {
+            let chunk = chunk_at(rt, k);
+            let size = chunk_entry(rt, chunk) & 65535;
+            let left = 0;
+            if size != 0 {
+                left = coil_rt_udiv(CHUNK, size);
+            }
+            let o = chunk;
+            while left > 0 {
+                let kind = load8(o);
+                let count = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+                if kind != 0 && pass == 0 && count == LAYOUT_COUNT_IMMORTAL {
+                    let _ = cy_place(ctx, w, o);
+                }
+                if kind != 0 && pass == 1 && load32(cy_cell(ctx, w, o)) == 0 {
+                    let line = wrapping_add(lines, wrapping_mul(leak_line(kind), 8));
+                    store64(line, wrapping_add(load64(line), 1));
+                    total = wrapping_add(total, 1);
+                    bytes = wrapping_add(bytes, size);
+                }
+                o = wrapping_add(o, size);
+                left = wrapping_sub(left, 1);
+            }
+            k = wrapping_add(k, 1);
+        }
+        i = 0;
+        while pass == 0 && i < load64(wrapping_add(w, 8)) {
+            let o = load64(wrapping_add(load64(w), wrapping_mul(i, 8)));
+            let at = cy_words(ctx, o);
+            let n = load64(wrapping_add(rt, RT_XCOUNT));
+            let j = 0;
+            while j < n {
+                let c = cy_child(ctx, o, at, j);
+                if c != 0 {
+                    let _ = cy_place(ctx, w, c);
+                }
+                j = wrapping_add(j, 1);
+            }
+            i = wrapping_add(i, 1);
+        }
+        pass = wrapping_add(pass, 1);
+    }
+    if total != 0 {
+        put(em_text(MSG_LEAK_OF));
+        let _ = put_int(total);
+        put(em_text(MSG_LEAK_OBJECTS));
+        let _ = put_int(bytes);
+        put(em_text(MSG_LEAK_BYTES));
+        let first = true;
+        i = 0;
+        while i < LEAK_KINDS {
+            let n = load64(wrapping_add(lines, wrapping_mul(i, 8)));
+            if n != 0 {
+                if !first {
+                    put(em_text(MSG_LEAK_COMMA));
+                }
+                first = false;
+                put(em_text(wrapping_add(MSG_LEAK_STRING, i)));
+                let _ = put_int(n);
+            }
+            i = wrapping_add(i, 1);
+        }
+        put(em_text(MSG_LEAK_END));
     }
     return 0;
 }
