@@ -5,9 +5,8 @@
 //! The same module [`aot`](crate::aot) writes to an object: the program's
 //! bodies with the runtime's, the data tables and the generated `main`,
 //! here in a [`JITModule`]. The C functions the runtime and the program call
-//! come from the process (the system loader's lookup). No Rust runtime
-//! helper is bound: a runtime symbol without a body in the module is
-//! recorded, and the program does not run ([`CoilJit::unbound`]).
+//! come from the process (the system loader's lookup). A
+//! runtime symbol without a body in the module is recorded, and the program does not run ([`CoilJit::unbound`]).
 use std::any::Any;
 use std::mem::ManuallyDrop;
 use std::collections::BTreeSet;

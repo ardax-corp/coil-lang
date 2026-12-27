@@ -907,8 +907,8 @@ pub struct CompiledExpansion {
     pub runnable: std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
-/// Runs a compiled expansion program. Implemented by the `comptime` crate on
-/// top of the runtime so the compiler itself does not depend on `machine`.
+/// Runs a compiled expansion program. Implemented by the `comptime` crate, on
+/// an engine the compiler itself does not depend on.
 pub trait MacroHost: Send + Sync {
     /// Id of the compiler and runtime this host was built with, which keys the
     /// on-disk cache of compiled expansion programs; empty keeps none.

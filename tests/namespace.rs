@@ -124,7 +124,6 @@ fn run_project_with_extra(project_root: &Path, entry: &Path, extra: &[PathBuf]) 
     })
 }
 
-/// Run `compiled` on the MIR interpreter and return what it printed.
 /// What `compiled` prints under `coil run`.
 fn run_compiled(compiled: Compiled, pipeline: &Pipeline) -> String {
     use std::sync::atomic::{AtomicUsize, Ordering};

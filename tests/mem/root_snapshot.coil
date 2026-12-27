@@ -4,10 +4,8 @@
 // optional), generators whose fibers run now (nested, through `yield from`),
 // a task waiting on a channel and its generator while another collects,
 // objects a `drop` batch holds while its callback collects, and a garbage
-// cycle whose nodes have drops (two collector passes). Debug builds (and
-// `COIL_ROOT_PARITY=1`) compare the root snapshot Coil enumerates with the
-// collector's roots at each of these collections (docs/internals/memory.md,
-// "Root snapshots"); the output must not change under any strategy.
+// cycle whose nodes have drops (two collector passes; docs/internals/memory.md,
+// "Root snapshots"). The output must not change under any strategy.
 use gc::collect;
 use io::sync::println;
 use string::format;

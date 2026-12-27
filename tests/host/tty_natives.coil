@@ -1,6 +1,6 @@
 // `io::tty` on streams that are not terminals: files and, under the test
-// harness, the standard streams. Raw-mode behaviour on a real terminal is
-// covered by the Rust pty tests in `machine/src/tty.rs`.
+// harness, the standard streams. `tests/coil_runtime_cli.rs`
+// covers raw mode on a real terminal.
 use io::IoError;
 use io::capture_begin;
 use io::capture_end;

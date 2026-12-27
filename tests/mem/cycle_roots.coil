@@ -6,9 +6,7 @@
 // (docs/internals/memory.md, "Root snapshots"). A ring that only a task's
 // suspended generator names survives the collects another task runs while
 // that task waits; once no one names it, and a second ring, a collect runs
-// their drops. With the snapshot cut short (`COIL_ROOT_SNAPSHOT_MAX=0`,
-// tests/root_snapshot_cli.rs) every pass keeps every object: the output
-// reads `drops 0`.
+// their drops.
 use gc::collect;
 use io::sync::println;
 use string::format;

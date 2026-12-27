@@ -919,23 +919,7 @@ fn main() { let _ = a; }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `coil-embed` is a runner with no interpreter, and a stripped binary cannot show it:
-/// its own build resolves `machine` without the feature. A workspace build
-/// unifies it back, so releases build it alone.
-#[test]
-fn coil_embed_resolves_no_vm() {
-    let out = Command::new("cargo")
-        .args(["tree", "--offline", "-p", "coil-embed", "-e", "features", "-i", "machine"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .expect("spawn cargo tree");
-    let tree = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(tree.contains("coil-embed"), "{tree}");
-    assert!(!tree.contains("feature \"vm\""), "{tree}");
-}
-
-/// More parameters than registers need no interpreter: both kinds of executable run
+/// More parameters than registers: both kinds of executable run
 /// such a body.
 #[test]
 fn a_package_runs_a_body_of_many_parameters() {

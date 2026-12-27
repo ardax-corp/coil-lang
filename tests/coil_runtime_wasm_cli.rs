@@ -1,5 +1,5 @@
-//! `coil package --target wasm32-wasip1 --runtime coil`: one standalone
-//! module on the runtime written in Coil, with no Rust runtime and no
+//! `coil package --target wasm32-wasip1`: one standalone
+//! module on the runtime written in Coil, with no
 //! interpreter in it (docs/internals/wasm.md, "On the runtime written in
 //! Coil"). Each program runs under Node's WASI as it runs natively; what
 //! the module cannot have stops the package.

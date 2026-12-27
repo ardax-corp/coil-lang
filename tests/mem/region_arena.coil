@@ -4,8 +4,7 @@
 // `#[memory(Arena)] region { }` makes in chunks of its own the objects
 // nothing reaches once it ends, born immortal, and gives them all back at
 // its `}`. What it hands out (an outer variable it sets, an outer object
-// it stores into) is counted in the heap as anywhere else. An engine that
-// makes every object in the heap (the MIR interpreter) runs the same.
+// it stores into) is counted in the heap as anywhere else.
 // `tests/memory_strategy_cli.rs` checks that native code bumps the region's
 // objects into its chunks.
 use tests::assert;

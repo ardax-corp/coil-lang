@@ -1,4 +1,4 @@
-// Each action of the cancellation state machine (`machine/coil/task_cancel.coil`)
+// Each action of the cancellation state machine (`rt.coil`)
 // as a program sees it: a task that never started is dropped without
 // running, a finished one keeps its result, a shielded one finishes its
 // shield first, and a task waiting on a task channel or on another OS

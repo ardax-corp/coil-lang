@@ -1,7 +1,7 @@
 //! What an engine that runs MIR needs to know about a body's frame words:
 //! their kinds, which of them the collector must see, and how a body reads
-//! its parameters. Cranelift (`coil-native`) and the MIR interpreter
-//! (`coil-mir-interp`) both read these; nothing here depends on either.
+//! its parameters. Native code (`coil-native`) and WebAssembly
+//! (`coil-wasm`) both read these; nothing here depends on either.
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 

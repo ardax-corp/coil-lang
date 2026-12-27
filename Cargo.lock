@@ -528,7 +528,6 @@ name = "compiler"
 version = "0.1.0"
 dependencies = [
  "coil-host",
- "coil-native",
  "common",
  "comptime",
  "libc",

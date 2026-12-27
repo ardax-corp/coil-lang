@@ -6483,8 +6483,7 @@ fn put_count(int digits, int n) {
     }
 }
 
-// The `count` repeats of the frame line before, as the Rust runtime
-// reports them.
+// The `count` repeats of the frame line before.
 #[no_alloc]
 fn put_repeats(int table, int count) {
     if count == 0 {
@@ -6608,8 +6607,8 @@ fn bt_frame(int table, int bt, int text, int of, int cold) -> int {
 }
 
 // A panic unwound out of the program's start (`ctx`'s trace holds its
-// native frames' sites, innermost first): report it on standard error as
-// the Rust runtime does, `panic: message at path:line:col`, then a line
+// native frames' sites, innermost first): report it on standard error,
+// `panic: message at path:line:col`, then a line
 // per frame. An explicit `panic` shows its frames only under
 // `COIL_BACKTRACE`. `table`, which the packager writes, holds the texts:
 // words 0-4 the fixed pieces (`panic: `, ` at `, a newline, `  ... repeated
@@ -6699,8 +6698,8 @@ fn report(int ctx, int table) -> int {
 }
 
 // ---------------------------------------------------------------------
-// The heap (docs/internals/coil-runtime-aot.md, step 2). Objects keep the
-// Rust runtime's layouts, which native code reads in place. Every object
+// The heap (docs/internals/coil-runtime-aot.md, step 2). Native code reads
+// objects in place, in the layouts of `common::rt_layout`. Every object
 // lives in one reserved region, carved into chunks of one size class
 // each; a class's nursery cursor (`ctx.alloc_bumps`) is the one native
 // code's inline allocation bumps, so both allocate from the same chunks.
@@ -11012,7 +11011,7 @@ const FAST_ARITY_SHIFT = 56;
 // Function value `f`, which captures nothing and lives as long as the
 // program, entered on the `n` words given at body `e`, goes in the
 // context's cache when its body takes exactly those words: native code
-// then enters it with no runtime call, as it does under the Rust runtime.
+// then enters it with no runtime call.
 #[no_alloc]
 fn cache_fn(int ctx, int f, int e, int n) -> int {
     // The arena's and the tracing collector's slots may be reused
@@ -11418,8 +11417,7 @@ fn finish(int ctx, int table) -> int {
 
 // ---------------------------------------------------------------------
 // Host natives (`coil_native_host`): what the program calls through the
-// virtual modules, as the Rust runtime's host groups do. A result enum is
-// made in the call's layout (`common::HOST_ENUM_LAYOUT_*`).
+// virtual modules. A result enum is made in the call's layout (`common::HOST_ENUM_LAYOUT_*`).
 
 // Variant `tag` (0: `Ok` / `None`, 1: `Err` / `Some`) of a host result
 // with payload `word` (`has` 0: none), in `how`; `option` for an
@@ -12730,8 +12728,8 @@ fn vec_capacity(int ctx, int o) -> int {
     return load64(wrapping_add(o, arr_cap_at(tag)));
 }
 
-// `v.clear()`: the elements go, the buffer stays (as `machine`'s, which
-// leaves their counts to the collector, no `drop` runs here).
+// `v.clear()`: the elements go, the buffer stays (their counts are
+// left to the collector: no `drop` runs here).
 #[no_alloc]
 fn vec_clear(int ctx, int o) -> int {
     let base = load64(wrapping_add(state(ctx), RT_WORK_LEN));
