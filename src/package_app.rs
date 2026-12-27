@@ -458,6 +458,26 @@ fn ios_refusal(emit: Emit, aot: bool) -> Option<String> {
     None
 }
 
+/// Why `coil package` cannot make what `emit` asks for a target described
+/// in a file, if it cannot: it writes objects and static libraries, which
+/// the platform's own tools link.
+fn custom_refusal(custom: &crate::target::Custom, emit: Emit, aot: bool, os: crate::target::Os) -> Option<String> {
+    let file = custom.path.display();
+    if !aot {
+        return Some(format!("`{file}` describes a target coil builds native code for: `--no-aot` and `--runner` cannot be used with it"));
+    }
+    if !matches!(emit, Emit::Lib | Emit::Obj) {
+        return Some(format!("`{file}` has `link = \"none\"`: use `--emit obj` or `--emit lib`, and link with the platform's own tools"));
+    }
+    if os == crate::target::Os::Other {
+        return Some(format!(
+            "the runtime written in Coil has no system layer for `os_name = \"{}\"` (`{file}`) yet (#3518): give `os_name` an OS the runtime knows (linux, macos, windows, android, ios)",
+            custom.os_name
+        ));
+    }
+    None
+}
+
 /// What links an object for `target`, which holds its runtime: the target's
 /// kit, or a C compiler (`None`: the host's
 /// `cc`, or the one `CC` names for a target with no kit here).
@@ -543,8 +563,8 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
     // linked: without one, say where it comes from.
     let mut kit_missing = None;
     let ios = link.target.os == crate::target::Os::Ios;
-    // Xcode links it.
-    let kit = if ios { Ok(None) } else { coil_runtime_kit(link.target) };
+    // Xcode, or the platform's own tools, link it.
+    let kit = if ios || link.target.custom.is_some() { Ok(None) } else { coil_runtime_kit(link.target) };
     let kit = kit.unwrap_or_else(|e| {
         kit_missing = Some(e);
         None
@@ -592,6 +612,10 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
             "note: add `{output}` and `{}` to the Xcode project (Link Binary With Libraries), or pack the device and simulator libraries with `xcodebuild -create-xcframework -library LIB -headers DIR ...`",
             header.display()
         );
+        return;
+    }
+    if link.target.custom.is_some() {
+        eprintln!("note: link `{output}` and `{}` with the platform's own tools", header.display());
         return;
     }
     if let Some(why) = kit_missing {
@@ -1727,6 +1751,11 @@ pub fn cmd_package(
     let wasi = target.is_wasm();
     if target.os == crate::target::Os::Ios
         && let Some(why) = ios_refusal(link.emit, aot)
+    {
+        fail_and_exit(pipeline, ErrorCode::IoError, why);
+    }
+    if let Some(custom) = target.custom
+        && let Some(why) = custom_refusal(custom, link.emit, aot, target.os)
     {
         fail_and_exit(pipeline, ErrorCode::IoError, why);
     }

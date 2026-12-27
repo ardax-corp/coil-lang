@@ -1747,9 +1747,11 @@ fn aot_isa_builder(cpu: &TargetCpu, target: Option<&str>) -> Result<cranelift_co
         Some(triple) if !host => cranelift_codegen::isa::lookup_by_name(&versioned_triple(triple)).map_err(|e| format!("target `{triple}`: {e}"))?,
         _ => cranelift_native::builder_with_options(false).map_err(|e| e.to_string())?,
     };
-    let names: &[&str] = match cpu {
-        TargetCpu::Named(name) => &[name.as_str()],
-        _ => baseline_cpu(builder.triple()),
+    // A list of names (`has_lse,has_fp16`, from a target file's `cpu`)
+    // enables each.
+    let names: Vec<&str> = match cpu {
+        TargetCpu::Named(name) => name.split(',').map(str::trim).collect(),
+        _ => baseline_cpu(builder.triple()).to_vec(),
     };
     for name in names {
         let arch = builder.triple().architecture;
