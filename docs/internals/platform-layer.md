@@ -63,8 +63,10 @@ Linux's sizes (a lock or a condition: 64 bytes; a thread's attributes).
   `MADV_DONTNEED` zeroes the range, the other advice does nothing.
 - **Threads**: the `pthread_*` names keep the attribute record the
   runtime allocates (stack, size, detached) and call `thread_start`.
-- **Arguments**: none (`/proc` is not there); the environment is what
-  `environ` gives, and `getenv` searches it.
+- **Arguments**: none (`/proc` is not there). The environment is what
+  `coil_platform_environ` gives: `getenv` searches it, and `setenv` and
+  `unsetenv` put a new array in its place (the old one stays, as another
+  thread may be reading it).
 
 ## Test
 
@@ -73,5 +75,8 @@ Linux's sizes (a lock or a condition: 64 bytes; a thread's attributes).
 (`scripts/platform/linux_platform.c`), and runs each corpus file without
 files, sockets or processes both ways: packaged for the host as usual, and
 for the target file, linked with `cc`. Stdout and the exit code must agree.
+Over `tests/` that is about 2,180 files; a file whose host build does not
+finish (a `decreases` loop, with no contract checks in a package) is
+skipped.
 CI's `harness native` cell runs it over `tests/tasks` and `tests/memory`.
 `// @skip platform <why>` in a file's header leaves it out.
