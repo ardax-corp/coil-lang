@@ -3,7 +3,7 @@
 //! runtime and no interpreter in it (`docs/internals/wasm.md`, "On the
 //! runtime written in Coil"). What the program needs that the module
 //! cannot have stops the package with the list; nothing falls back.
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use compiler::Pipeline;
 use compiler::native_mir::NativeBody;
@@ -11,8 +11,17 @@ use common::ArchivedProgram;
 
 use super::{LinkInputs, coil_runtime, start_id, with_native_start};
 
+/// A packaged program: its module, Emscripten's script that loads it, and
+/// how many bodies of the program and the runtime it has.
+pub(super) struct Packaged {
+    pub module: Vec<u8>,
+    pub script: Option<String>,
+    pub compiled: usize,
+    pub runtime: usize,
+}
+
 /// The module for the program just compiled, or what it lacks.
-pub(super) fn module(pipeline: &mut Pipeline, bodies: &[NativeBody], program: &ArchivedProgram, link: &LinkInputs) -> Result<(Vec<u8>, usize, usize), String> {
+pub(super) fn module(pipeline: &mut Pipeline, bodies: &[NativeBody], program: &ArchivedProgram, link: &LinkInputs) -> Result<Packaged, String> {
     let (all, _data) = with_native_start(pipeline, bodies, program);
     let hooks = pipeline.strategy_overrides();
     let runtime = coil_runtime::bodies(link.target, start_id(bodies) + 1, pipeline.memory(), hooks, false)?;
@@ -42,9 +51,27 @@ pub(super) fn module(pipeline: &mut Pipeline, bodies: &[NativeBody], program: &A
     // and those of the libraries `--link-static` names.
     let externs = pipeline.extern_symbols();
     let statics: Vec<&str> = link.statics.iter().map(|s| s.stem.as_str()).collect();
-    let functions: Vec<(String, String)> = externs.into_iter().filter(|(stem, _)| statics.contains(&stem.as_str()) || machine::is_libc_alias(stem) || stem == "m").collect();
+    let web = link.target.os == crate::target::Os::Emscripten;
+    // On Emscripten a library can come from a `--link-arg` too (a port:
+    // `-sUSE_SDL=3`), so each C function the program calls is linked.
+    let called: BTreeSet<&str> = bodies
+        .iter()
+        .flat_map(|b| b.mir.blocks.iter().flat_map(|b| &b.insts))
+        .filter_map(|i| if let compiler::native_mir::MirInst::ExternCall { sig, .. } = i { Some(sig.symbol.as_str()) } else { None })
+        .collect();
+    let (functions, others): (Vec<(String, String)>, Vec<_>) = externs
+        .into_iter()
+        .partition(|(stem, symbol)| statics.contains(&stem.as_str()) || machine::is_libc_alias(stem) || stem == "m" || web && called.contains(symbol.as_str()));
+    let mut script = None;
     // A library none of whose functions it calls adds nothing.
-    let c_module = if functions.is_empty() {
+    let c_module = if web {
+        // Emscripten's own is always there.
+        let symbols: Vec<String> = functions.iter().map(|f| f.1.clone()).collect();
+        let libraries: Vec<std::path::PathBuf> = link.statics.iter().map(|s| s.path.clone()).collect();
+        let (module, js) = crate::package_wasm::web_module(&libraries, &link.args, &symbols)?;
+        script = Some(js);
+        Some(module)
+    } else if functions.is_empty() {
         None
     } else {
         let mut names = coil_wasm::coil_rt::c_exports();
@@ -67,9 +94,9 @@ pub(super) fn module(pipeline: &mut Pipeline, bodies: &[NativeBody], program: &A
         cycles: coil_native::may_cycle(&all),
         exports: &pipeline.exports(),
         structs: &pipeline.archived_struct_layouts(),
-        c: c_module.as_ref().map(|module| coil_wasm::coil_rt::C { module, functions: &functions }),
+        c: c_module.as_ref().map(|module| coil_wasm::coil_rt::C { module, web, functions: &functions, uncalled: if web { &others } else { &[] } }),
         layout,
     };
     let out = coil_wasm::coil_rt::build(&input)?;
-    Ok((out.module, out.program, out.runtime))
+    Ok(Packaged { module: out.module, script, compiled: out.program, runtime: out.runtime })
 }

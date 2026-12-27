@@ -1525,9 +1525,13 @@ fn package_wasm(
     #[cfg(not(target_family = "wasm"))]
     if link.wasm_coil {
         match wasm_coil::module(pipeline, bodies, &program, link) {
-            Ok((module, compiled, runtime)) => {
-                if let Err(e) = fs::write(output, &module) {
-                    fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot write packaged output `{output}`: {e}"));
+            Ok(wasm_coil::Packaged { module, script, compiled, runtime }) => {
+                let written = match &script {
+                    None => fs::write(output, &module).map_err(|e| format!("cannot write packaged output `{output}`: {e}")),
+                    Some(script) => write_emscripten(Path::new(output), script, &module),
+                };
+                if let Err(msg) = written {
+                    fail_and_exit(pipeline, ErrorCode::IoError, msg);
                 }
                 let _ = pipeline.finish_reporting();
                 eprintln!("packaged `{output}` for {triple} on the runtime written in Coil ({} bytes; {compiled} program and {runtime} runtime functions)", module.len());
@@ -1686,7 +1690,7 @@ fn package_wasm(
     }
     let written = match &script {
         None => fs::write(output, &module).map_err(|e| format!("cannot write packaged output `{output}`: {e}")),
-        Some(script) => write_emscripten(Path::new(output), &runner_path, script, &module),
+        Some(script) => write_emscripten(Path::new(output), script, &module),
     };
     if let Err(msg) = written {
         fail_and_exit(pipeline, ErrorCode::IoError, msg);
@@ -1699,17 +1703,15 @@ fn package_wasm(
 }
 
 /// Write an Emscripten package for `output` (`EmscriptenFiles`): the module,
-/// the runner's `script` loading it by its new name, and the page.
-fn write_emscripten(output: &Path, runner: &Path, script: &str, module: &[u8]) -> Result<(), String> {
+/// the `script` emcc wrote loading it by its new name, and the page.
+fn write_emscripten(output: &Path, script: &str, module: &[u8]) -> Result<(), String> {
     let files = crate::package_wasm::EmscriptenFiles::of(output);
     let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
     // Emscripten's script names the module it was linked with.
-    let linked = format!("{}.wasm", runner.file_stem().and_then(|s| s.to_str()).unwrap_or("coil_embed"));
-    let linked = if script.contains(&linked) { linked } else { "coil_embed.wasm".to_string() };
-    if !script.contains(&linked) {
-        return Err(format!("the Emscripten script beside `{}` does not load `{linked}`", runner.display()));
-    }
-    let script = script.replace(&linked, &name(&files.module));
+    let Some(linked) = ["coil_embed.wasm", "coil-embed.wasm", "coil-embed-threads.wasm", "coil-web.wasm"].into_iter().find(|l| script.contains(l)) else {
+        return Err("the Emscripten script does not load its module by a name `coil` knows".to_string());
+    };
+    let script = script.replace(linked, &name(&files.module));
     // A threaded runner's script makes the shared memory the module
     // imports (#3519): at least as large as packaging made it.
     let script = crate::package_wasm::fit_script_memory(&script, module)?;

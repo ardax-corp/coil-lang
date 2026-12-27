@@ -888,9 +888,6 @@ impl RawCli {
                         crate::package_app::Emit::Shared => target.shared_lib_filename(stem),
                     }
                 });
-                if target.os == crate::target::Os::Emscripten && runtime.is_some() {
-                    return Err("`--runtime coil` builds a WASI module; for wasm32-unknown-emscripten leave it out to package the wasm runner".into());
-                }
                 if wasm && runtime.is_some() && (no_aot || runner.is_some()) {
                     return Err("`--runtime` cannot be used with `--no-aot` or `--runner` for a wasm target: they package the wasm runner".into());
                 }
@@ -909,11 +906,11 @@ impl RawCli {
                 } else {
                     runner
                 };
-                // A WASI module is on the runtime written in Coil unless it
-                // takes the wasm runner by name or links C.
+                // A module is on the runtime written in Coil unless it takes
+                // the wasm runner by name or runs threads.
                 let wasm_coil = wasm
                     && (runtime.is_some()
-                        || target.triple == crate::package_wasm::TRIPLE && aot && link_static.is_empty() && link_arg.is_empty() && std::env::var_os("COIL_WASM_CODEGEN").is_none_or(|v| v != "0"));
+                        || matches!(target.triple, crate::package_wasm::TRIPLE | crate::package_wasm::EMSCRIPTEN) && aot && !threads && std::env::var_os("COIL_WASM_CODEGEN").is_none_or(|v| v != "0"));
                 let mut cli = CliArgs {
                     debug_level: opt.debug_level_or(debug.level(), BuildProfile::Release),
                     ..cli_from(

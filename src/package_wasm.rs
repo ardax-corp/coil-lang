@@ -268,6 +268,33 @@ pub fn link_c(libraries: &[PathBuf], args: &[String], names: &[String]) -> Resul
     linked
 }
 
+/// What `scripts/wasm/build_web_base.sh` puts in the Emscripten kit: the
+/// module a program on the runtime written in Coil is added to
+/// (scripts/wasm/web_base.c) with the script that loads it, and the same as
+/// an object for emcc to link with a program's C libraries.
+const WEB_MODULE: &str = "coil-web.wasm";
+const WEB_SCRIPT: &str = "coil-web.js";
+const WEB_OBJECT: &str = "coil-web.o";
+const WEB_FLAGS: &str = "coil-web-flags.txt";
+
+/// The module for a program on the runtime written in Coil on Emscripten,
+/// and its script: the kit's, or one emcc links with `libraries`
+/// (`--link-static` paths, then `--link-arg`s) that exports each of
+/// `symbols`, the C functions the program calls.
+pub fn web_module(libraries: &[PathBuf], args: &[String], symbols: &[String]) -> Result<(Vec<u8>, String), String> {
+    let plain = libraries.is_empty() && args.is_empty() && symbols.is_empty();
+    let needed: &[&str] = if plain { &[WEB_MODULE, WEB_SCRIPT] } else { &[WEB_OBJECT, WEB_FLAGS] };
+    let Some(dir) = kit_dirs(EMSCRIPTEN).into_iter().find(|d| needed.iter().all(|f| d.join(f).is_file())) else {
+        return Err(format!("`{}` and `{}` of the {EMSCRIPTEN} kit (a coil release's kit has them; from sources, run scripts/wasm/build_web_base.sh)", needed[0], needed[1]));
+    };
+    if !plain {
+        return emcc_link(&dir, WEB_FLAGS, &[WEB_OBJECT], libraries, args, symbols);
+    }
+    let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("cannot read `{}`: {e}", dir.join(name).display()));
+    let script = String::from_utf8(read(WEB_SCRIPT)?).map_err(|_| format!("`{}` is not UTF-8", dir.join(WEB_SCRIPT).display()))?;
+    Ok((read(WEB_MODULE)?, script))
+}
+
 /// What `scripts/wasm/build_runner_object.py --triple
 /// wasm32-unknown-emscripten` writes beside the Emscripten runner: the
 /// flags rustc linked it with, one a line.
@@ -286,7 +313,20 @@ pub fn link_runner_emscripten(runner: &Path, libraries: &[PathBuf], args: &[Stri
             runner.display()
         ));
     };
-    let flags = std::fs::read_to_string(dir.join(EMCC_FLAGS)).map_err(|e| format!("cannot read `{}`: {e}", dir.join(EMCC_FLAGS).display()))?;
+    let (module, script) = emcc_link(&dir, EMCC_FLAGS, &[RUNNER_OBJECT, BUILTINS], libraries, args, symbols)?;
+    if !is_wasm_runner(&module) {
+        return Err(format!("the runner linked from `{}` is not a `coil-embed` (its object and module come from different builds?)", dir.join(RUNNER_OBJECT).display()));
+    }
+    Ok((module, script))
+}
+
+/// `objects` of the kit in `dir` linked by emcc with the flags in `flags`
+/// there and a
+/// program's C (as [`link_runner_emscripten`] says): the module and the
+/// script that loads it as `coil_embed.wasm`.
+fn emcc_link(dir: &Path, flags: &str, objects: &[&str], libraries: &[PathBuf], args: &[String], symbols: &[String]) -> Result<(Vec<u8>, String), String> {
+    let flags = dir.join(flags);
+    let flags = std::fs::read_to_string(&flags).map_err(|e| format!("cannot read `{}`: {e}", flags.display()))?;
     let mut flags: Vec<String> = flags.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
     // The C functions join what the module exports. Through wasm-ld, not
     // EXPORTED_FUNCTIONS: there a name Emscripten's own JavaScript
@@ -298,9 +338,9 @@ pub fn link_runner_emscripten(runner: &Path, libraries: &[PathBuf], args: &[Stri
     let script = work.join("coil_embed.js");
     let result = std::process::Command::new(&emcc)
         .args(&flags)
-        .arg(dir.join(RUNNER_OBJECT))
+        .arg(dir.join(objects[0]))
         .args(libraries)
-        .arg(dir.join(BUILTINS))
+        .args(objects[1..].iter().map(|o| dir.join(o)))
         .args(args)
         .arg("-o")
         .arg(&script)
@@ -308,7 +348,7 @@ pub fn link_runner_emscripten(runner: &Path, libraries: &[PathBuf], args: &[Stri
         .map_err(|e| format!("cannot run emcc `{}` (install emsdk and put it on PATH, or set COIL_EMCC): {e}", emcc.display()));
     let linked = result.and_then(|o| {
         if !o.status.success() {
-            return Err(format!("emcc failed linking the runner with the program's C libraries:\n{}", String::from_utf8_lossy(&o.stderr).trim_end()));
+            return Err(format!("emcc failed linking the program's C libraries:\n{}", String::from_utf8_lossy(&o.stderr).trim_end()));
         }
         let read = |p: &Path| std::fs::read(p).map_err(|e| format!("cannot read `{}`: {e}", p.display()));
         let module = read(&work.join("coil_embed.wasm"))?;
@@ -316,11 +356,7 @@ pub fn link_runner_emscripten(runner: &Path, libraries: &[PathBuf], args: &[Stri
         Ok((module, script))
     });
     let _ = std::fs::remove_dir_all(&work);
-    let (module, script) = linked?;
-    if !is_wasm_runner(&module) {
-        return Err(format!("the runner linked from `{}` is not a `coil-embed` (its object and module come from different builds?)", dir.join(RUNNER_OBJECT).display()));
-    }
-    Ok((module, script))
+    linked
 }
 
 /// `runner` (linked with the program's C libraries) with a call stub for

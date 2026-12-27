@@ -115,8 +115,15 @@ pub fn c_exports() -> Vec<String> {
 /// (`package_wasm::link_c`): the module the program is added to.
 pub struct C<'a> {
     pub module: &'a [u8],
+    /// Whether it is Emscripten's (scripts/wasm/web_base.c): it has the WASI
+    /// functions as `coil_wasi_*`, takes memory for the runtime with
+    /// `coil_web_pages`, and JavaScript runs its constructors and `main`.
+    pub web: bool,
     /// The C functions the program calls: each one's library and name.
     pub functions: &'a [(String, String)],
+    /// Those it declares and never calls, which need not be in the module:
+    /// the program looks its declarations up as it starts.
+    pub uncalled: &'a [(String, String)],
 }
 
 /// What [`build`] made.
@@ -317,8 +324,10 @@ pub fn build(input: &Input) -> Result<Output, String> {
 
     // The C module's functions, types, table and memory come first.
     let c_module = input.c.as_ref().map(|c| Runner::parse(c.module)).transpose()?;
+    let web = input.c.as_ref().is_some_and(|c| c.web);
     let wasi_func: Vec<u32> = match &c_module {
         None => (0..WASI.len() as u32).collect(),
+        Some(m) if web => WASI.iter().map(|(name, ..)| m.func(&format!("{WASI_PREFIX}{name}")).map(|f| f.0)).collect::<Result<_, _>>()?,
         Some(m) => WASI
             .iter()
             .map(|(name, ..)| m.imports.iter().find(|(from, n, _)| from == "wasi_snapshot_preview1" && n == name).map(|i| i.2).ok_or_else(|| format!("the linked C library does not import WASI's `{name}`")))
@@ -574,7 +583,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
     // declaration has other types, and a C function per callback.
     let mut adapters: Vec<(FuncType, Vec<u8>)> = Vec::new();
     let mut linked: Vec<(&str, &str, u32)> = Vec::new();
-    let extra = host_func + host_side.count(input);
+    let extra = host_func + host_side.count(input) + if web { 2 } else { 0 };
     for (stem, symbol) in input.c.iter().flat_map(|c| c.functions) {
         let m = c_module.as_ref().expect("its module");
         let (index, actual) = m.func(symbol).map_err(|_| format!("the C function `{symbol}` of `{stem}` is not in the linked module (is it in the library `--link-static` names?)"))?;
@@ -589,6 +598,8 @@ pub fn build(input: &Input) -> Result<Output, String> {
         linked.push((stem, symbol, table_base + elems.len() as u32));
         elems.push(f);
     }
+    // Slot 0 holds no function: a call would trap.
+    linked.extend(input.c.iter().flat_map(|c| c.uncalled).map(|(stem, symbol)| (stem.as_str(), symbol.as_str(), 0)));
     let mut thunks_of: Vec<(u32, u32, u32)> = Vec::new();
     for &aux in &callbacks {
         for pc in callback_functions(program, &pcs, aux) {
@@ -877,6 +888,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
     // panic, what is owed at the end, and the exit.
     let mut c = Code::default();
     if let Some(m) = &c_module
+        && !web
         && let Ok((f, _)) = m.func("__wasm_call_ctors")
     {
         c.call(f);
@@ -944,8 +956,19 @@ pub fn build(input: &Input) -> Result<Output, String> {
     funcs.push((umulh_ty, umulh_body()));
     funcs.push((start_ty, start_code));
     let mut names: Vec<(String, u32)> = vec![("_start".to_string(), start_func)];
-    for (name, ty, code) in host_side.functions(ctx, &rt_func).into_iter().chain(program_exports(input, &pcs, ctx, host_side.export.map(|e| rt_func[&e]))?) {
-        if names.iter().any(|(n, _)| *n == name) || name == "memory" {
+    let flush = match &c_module {
+        Some(m) if web => Some(m.func("coil_web_flush")?.0),
+        _ => None,
+    };
+    let mut host_functions = host_side.functions(ctx, &rt_func, flush);
+    if let (Some(m), Some(flush)) = (&c_module, flush) {
+        host_functions.extend(web_start(m, pages, start_func, flush)?);
+    }
+    // What JavaScript calls of Emscripten's own stays.
+    let keep = |n: &str| if web { !n.starts_with("coil_") && !matches!(n, "main" | WEB_MAIN | CTORS) } else { n == "memory" };
+    let taken = |n: &str| n == "memory" || c_module.as_ref().is_some_and(|m| keep(n) && m.exports.contains_key(n));
+    for (name, ty, code) in host_functions.into_iter().chain(program_exports(input, &pcs, ctx, host_side.export.map(|e| rt_func[&e]))?) {
+        if names.iter().any(|(n, _)| *n == name) || taken(&name) {
             return Err(format!("`extern fn {name}` has the name of one of the module's own exports; rename it"));
         }
         names.push((name, host_func + names.len() as u32 - 1));
@@ -958,13 +981,17 @@ pub fn build(input: &Input) -> Result<Output, String> {
         funcs.push((types.of(ty.params, ty.results), code));
     }
 
+    if web {
+        // `main` is the start here.
+        names.remove(0);
+    }
     let module = match &c_module {
         None => assemble(&types, &wasi_types, &funcs, &elems, pages, &d, &names),
         Some(m) => {
             let funcs: Vec<(u32, Vec<u8>)> = funcs.into_iter().map(|(t, c)| (t - types.base, c)).collect();
             let runs = d.runs();
             let data: Vec<(u32, &[u8])> = runs.iter().map(|&(s, e)| (d.base + s as u32, &d.bytes[s..e])).collect();
-            m.absorb(&Absorb { types: &types.list, funcs: &funcs, table: &elems, globals: &[STACK_BUDGET], exports: &names, data: &data, pages }, |n| n == "memory")?
+            m.absorb(&Absorb { types: &types.list, funcs: &funcs, table: &elems, globals: &[STACK_BUDGET], exports: &names, data: &data, pages }, keep)?
         }
     };
     Ok(Output { module, program: compiled, runtime: reached.len() })
@@ -996,7 +1023,8 @@ impl HostSide {
     }
 
     /// The exports with the C types the runner's have.
-    fn functions(&self, ctx: u32, rt_func: &HashMap<usize, u32>) -> Vec<(String, FuncType, Vec<u8>)> {
+    /// `flush` writes out what Emscripten's JavaScript holds of a last line.
+    fn functions(&self, ctx: u32, rt_func: &HashMap<usize, u32>, flush: Option<u32>) -> Vec<(String, FuncType, Vec<u8>)> {
         use enc::{I32, I64};
         let mut out = Vec::new();
         let mut add = |name: &str, params: &[u8], results: &[u8], build: &dyn Fn(&mut Code)| {
@@ -1031,6 +1059,9 @@ impl HostSide {
         add("coil_wasm_frame", &[], &[I32], &|c| match self.frame {
             Some(f) => {
                 c.i64_const(ctx).call(rt_func[&f]).raw(enc::I32_WRAP_I64);
+                if let Some(flush) = flush {
+                    c.call(flush);
+                }
             }
             None => {
                 c.i32_const(0);
@@ -1038,6 +1069,27 @@ impl HostSide {
         });
         out
     }
+}
+
+/// What Emscripten's JavaScript calls first and then: the C library's
+/// constructors, and `main`.
+const CTORS: &str = "__wasm_call_ctors";
+const WEB_MAIN: &str = "__main_argc_argv";
+
+/// Those two of a program added to Emscripten's module `m` with `pages` of
+/// initial memory: the constructors run once the C library's heap starts
+/// past the program's data, and `main` is `start` with its arguments.
+fn web_start(m: &Runner, pages: u64, start: u32, flush: u32) -> Result<Vec<(String, FuncType, Vec<u8>)>, String> {
+    let mut ctors = Code::default();
+    let end = u32::try_from(pages * 65536).map_err(|_| "the program does not fit in wasm32's memory")?;
+    ctors.i32_const(end as i32).call(m.func("coil_web_reserve")?.0).call(m.func(CTORS)?.0).end();
+    let mut main = Code::default();
+    main.local_get(0).local_get(1).call(m.func("coil_web_args")?.0).call(start).call(flush).i32_const(0).end();
+    let body = |c: Code| [&[0u8], c.b.as_slice()].concat();
+    Ok(vec![
+        (CTORS.to_string(), FuncType { params: vec![], results: vec![] }, body(ctors)),
+        (WEB_MAIN.to_string(), FuncType { params: vec![enc::I32; 2], results: vec![enc::I32] }, body(main)),
+    ])
 }
 
 /// Each `extern fn` of the program as a function of its C type that runs its

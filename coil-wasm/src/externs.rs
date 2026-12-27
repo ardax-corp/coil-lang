@@ -422,7 +422,15 @@ pub fn own_body(name: &str, f: &dyn Fn(&str) -> Option<u32>) -> Option<Vec<u8>> 
         }
         "coil_rt::wasi_exit" => {
             ptr(&mut b, 0);
-            b.call(f("exit")?).i64_const(0);
+            b.call(f("coil_web_exit").or_else(|| f("exit"))?).i64_const(0);
+        }
+        // Emscripten's memory grows where its JavaScript learns of it.
+        "coil_rt::wasi_sbrk" => {
+            let pages = f("coil_web_pages")?;
+            b.local_get(0).i64_const(0x7fff_0000).raw(enc::I64_GT_U).if_().i64_const(0).ret().end();
+            ptr(&mut b, 0);
+            ptr(&mut b, 1);
+            b.call(pages).raw(enc::I64_EXTEND_I32_U);
         }
         _ => return None,
     }
