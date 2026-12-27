@@ -3818,6 +3818,33 @@ comptime if target::os() == "wasi" {
 
     const WS_FAILED = 400;
 
+    // Where the pages this heap took end (`coil-wasm`'s `STATE_END`), and
+    // the context C calls back into.
+    const WS_END = 408;
+
+    const WS_KEY = 416;
+
+    // How many calls of the runtime's (a `defer`, a `drop`, C) are between
+    // the running task's own frames and here: with any, a wait cannot park
+    // them (`sched_block`). Then whether something woke what tasks wait on
+    // (`w_wait`), and whether the I/O wait to come may run its op again.
+    const WS_NO_PARK = 424;
+
+    const WS_WOKE = 432;
+
+    const WS_AGAIN = 440;
+
+    // Whether the wait that parks, or goes on, is a generator's under the
+    // frames here (`wasm_gen_run`): 1, then 2 for its `resume`.
+    const WS_GEN = 448;
+
+    // A call the frames below which cannot park starts (`by` 1) or ends (-1).
+    #[no_alloc]
+    fn no_park(int by) -> int {
+        store64(ws(WS_NO_PARK), wrapping_add(load64(ws(WS_NO_PARK)), by));
+        return 0;
+    }
+
     const WS_SCRATCH = 1024;
 
     // The shadow stack is the memory below this (`coil-wasm`'s
@@ -3844,13 +3871,25 @@ comptime if target::os() == "wasi" {
         if n < 0 || end > 4294901760 {
             return 0;
         }
-        let have = coil_wasm_pages() << 16;
+        let have = load64(ws(WS_END));
         if end > have {
+            // The C library a program links takes pages of its own: past
+            // them this goes on in new ones.
+            let top = coil_wasm_pages() << 16;
+            if top != have {
+                at = wrapping_add(top, wrapping_sub(align, 1)) & wrapping_neg(align);
+                end = wrapping_add(at, n);
+                if end > 4294901760 {
+                    return 0;
+                }
+                have = top;
+            }
             let pages = wrapping_sub(end, have);
             pages = wrapping_add(pages, 65535) >> 16;
             if coil_wasm_grow(pages) < 0 {
                 return 0;
             }
+            store64(ws(WS_END), wrapping_add(have, pages << 16));
         }
         store64(ws(WS_BRK), end);
         return at;
@@ -4359,15 +4398,43 @@ comptime if target::os() == "wasi" {
         return 110;
     }
 
-    // One thread: the callback's context `run_queued` looks for is never
-    // set.
     #[no_alloc]
-    fn wasi_pthread_getspecific(int key) -> int {
+    fn wasi_pthread_self() -> int {
+        return 1;
+    }
+
+    // `own_stack` is asked of a thread of C's, which there is none of.
+    #[no_alloc]
+    fn wasi_pthread_getattr_np(int thread, int a) -> int {
+        return 1;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_attr_getstack(int a, int at, int n) -> int {
+        return 1;
+    }
+
+    // One thread and one key: the context C calls back into.
+    #[no_alloc]
+    fn wasi_pthread_key_create(int key, int drop) -> int {
+        store32(key, 0);
         return 0;
     }
 
     #[no_alloc]
+    fn wasi_pthread_key_delete(int key) -> int {
+        store64(ws(WS_KEY), 0);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_getspecific(int key) -> int {
+        return load64(ws(WS_KEY));
+    }
+
+    #[no_alloc]
     fn wasi_pthread_setspecific(int key, int v) -> int {
+        store64(ws(WS_KEY), v);
         return 0;
     }
 
@@ -4432,11 +4499,18 @@ comptime if target::os() == "wasi" {
         return wasi_proc_exit(134);
     }
 
-    // No current directory: WASI names paths by the directories it gives.
+    // WASI names paths by the directories it gives and has no current one:
+    // as with wasi-libc that is `/`, which a path the host gives no other
+    // directory for takes from the one named `.` (`wasi_dir_of`).
     #[no_alloc]
     fn wasi_getcwd(int buf, int n) -> int {
-        store32(ws(WS_ERRNO), 38);
-        return 0;
+        if n < 2 {
+            store32(ws(WS_ERRNO), 34);
+            return 0;
+        }
+        store8(buf, 47);
+        store8(wrapping_add(buf, 1), 0);
+        return buf;
     }
 
     #[no_alloc]
@@ -4570,12 +4644,10 @@ comptime if target::os() == "wasi" {
                 len = wrapping_sub(len, 1);
             }
             let m = -1;
-            if load8(path) != 47 {
-                // A relative path: under the one named `.`.
-                if len == 1 && load8(name) == 46 {
-                    m = 0;
-                }
-            } else if wasi_memcmp(name, path, len) == 0 {
+            if len == 1 && load8(name) == 46 {
+                // What no other one holds.
+                m = 0;
+            } else if load8(path) == 47 && wasi_memcmp(name, path, len) == 0 {
                 let c = load8(wrapping_add(path, len));
                 if c == 0 || c == 47 || (len == 1 && load8(name) == 47) {
                     m = len;
@@ -5637,13 +5709,16 @@ comptime if target::os() == "wasi" {
 
     const PK_HOW = 4;
 
-    // `machine::native`'s `BAIL_PARKED`, `RESUME_VALUE`, `RESUME_CLOSE`,
+    // `machine::native`'s `BAIL_PARKED`, `RESUME_VALUE`, `RESUME_RETRY`,
+    // `RESUME_CLOSE`, `RESUME_CANCEL`,
     // `PARK_MAGIC` and `PARK_HEAD`'s words of a park record: the magic, its
     // count of words, the park site, the body's entry id, a callee's
     // state and the function that frees it.
     const PK_BAILED = 3;
 
     const PK_VALUE = 1;
+
+    const PK_RETRY = 2;
 
     const PK_CLOSE = 3;
 
@@ -5727,6 +5802,11 @@ comptime if target::os() == "wasi" {
     // it parked at; a close or a cancel unwinds from there.
     #[no_alloc]
     fn wasm_park_how(int ctx) -> int {
+        if load64(ws(WS_GEN)) == 1 {
+            // The wait is a generator's, which this frame resumes again.
+            store64(ws(WS_GEN), 2);
+            return PK_RETRY;
+        }
         let how = load64(wrapping_add(ctx, coil_wasm_park_at(PK_HOW)));
         if how == PK_CLOSE || how == PK_CANCEL {
             store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
@@ -11780,7 +11860,16 @@ fn call_drop(int ctx, int o) -> int {
     store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_add(c, 1));
     let words = stack_words(ctx);
     store64(words, o);
+    comptime if target::os() == "wasi" {
+        let _ = no_park(1);
+    }
     let _ = coil_rt_call2(load64(wrapping_add(e, ENTRY_CODE)), ctx, words);
+    comptime if target::os() == "wasi" {
+        let _ = no_park(-1);
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
+            return wasi_stuck(em_text(MSG_WASI_FIBERS));
+        }
+    }
     free(words);
     store32(
         wrapping_add(o, LAYOUT_HEADER_COUNT),
@@ -14171,7 +14260,19 @@ const T_TIMER = 200;
 
 const T_GEN = 208;
 
+// On wasm `T_GEN` is whether it waits in a generator (`WS_GEN`), and this
+// what a wait on the wasm stack is (`sched_block`).
+const T_HELD = 280;
+
+const TH_WAITS = 1;
+
+const TH_READY = 2;
+
 const T_LIMIT = 216;
+
+// On wasm, which has no such limit: a wait's op is to run again once the
+// task goes on (1; 2 for an I/O wait, 3 once that one timed out).
+const T_RETRY = 272;
 
 const T_CODE = 224;
 
@@ -14188,9 +14289,9 @@ const T_REAL = 256;
 
 const T_STOPPED = 264;
 
-const T_WORDS = 272;
+const T_WORDS = 288;
 
-const T_BYTES = 400;
+const T_BYTES = 416;
 
 // A task's state (`machine::task::TaskState`, as the state machine codes
 // it).
@@ -14229,6 +14330,9 @@ const TB_SLEEP = 4;
 const TB_CANCEL = 5;
 
 const TB_COND = 6;
+
+// On wasm: what another thread would end (`w_wait`).
+const TB_WAIT = 7;
 
 // The status words the scheduler natives return (`task::status_*`).
 const ST_OK = 0;
@@ -14297,7 +14401,10 @@ const S_TURNS = 136;
 // Whether a `signal` stop cancelled the tasks.
 const S_STOPPED = 144;
 
-const S_BYTES = 152;
+// On wasm: the tasks on `TB_WAIT`.
+const S_WAITS = 152;
+
+const S_BYTES = 160;
 
 // `IoError` variants (`machine::io::IoErrorTag`).
 const IO_ALREADY_CLOSED = 3;
@@ -14577,11 +14684,28 @@ fn io_wait(int ctx, int fd, int events, int ms) -> int {
         }
         let s = sched(ctx);
         comptime if target::os() == "wasi" {
-            // A task's frames park only at the scheduler's own waits: on
-            // wasm an I/O wait blocks.
-            s = 0;
+            if s != 0 {
+                // A task's frames park where the op may run again after:
+                // any other I/O wait blocks.
+                let t = sched_current(s);
+                if load64(wrapping_add(t, T_RETRY)) == 3 {
+                    store64(wrapping_add(t, T_RETRY), 0);
+                    return IW_TIMED_OUT;
+                }
+                if t != load64(wrapping_add(s, S_ROOT)) && load64(ws(WS_NO_PARK)) == 0 {
+                    if load64(ws(WS_AGAIN)) == 0 {
+                        s = 0;
+                    } else {
+                        store64(wrapping_add(t, T_RETRY), 2);
+                    }
+                }
+            }
         }
         if s != 0 {
+            comptime if target::os() == "wasi" {
+                // This op's alone: the others run meanwhile.
+                store64(ws(WS_AGAIN), 0);
+            }
             let t = sched_current(s);
             store64(wrapping_add(t, T_EVENTS), events);
             store64(wrapping_add(t, T_UNTIL), deadline);
@@ -14602,6 +14726,19 @@ fn io_wait(int ctx, int fd, int events, int ms) -> int {
         if stop_armed() && (limit < 0 || limit > STOP_MILLIS) {
             limit = STOP_MILLIS;
         }
+    }
+}
+
+// `io_wait` for an op that did nothing before it and may run again.
+#[no_alloc]
+fn io_wait_again(int ctx, int fd, int events, int ms) -> int {
+    comptime if target::os() == "wasi" {
+        store64(ws(WS_AGAIN), 1);
+        let end = io_wait(ctx, fd, events, ms);
+        store64(ws(WS_AGAIN), 0);
+        return end;
+    } else {
+        return io_wait(ctx, fd, events, ms);
     }
 }
 
@@ -14634,7 +14771,7 @@ fn host_await(int ctx, int how, int s, int events) -> int {
     if fd < 0 {
         return host_enum(ctx, how, 1, unit_enum(ctx, IO_ALREADY_CLOSED), 1);
     }
-    return io_waited(ctx, how, io_wait(ctx, fd, events, -1));
+    return io_waited(ctx, how, io_wait_again(ctx, fd, events, -1));
 }
 
 // Panic when native `id` is one on a stream and `s` is another thread's
@@ -14733,7 +14870,7 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
         if a0 < 0 || a0 > 2147483647 {
             return host_enum(ctx, how, 1, unit_enum(ctx, IO_INVALID_INPUT), 1);
         }
-        return io_waited(ctx, how, io_wait(ctx, a0, 1, a1));
+        return io_waited(ctx, how, io_wait_again(ctx, a0, 1, a1));
     }
     if id == 11 {
         return to_bytes(ctx, a0);
@@ -15528,6 +15665,12 @@ const FIBER_MISSING = 48;
 
 const FIBER_CLOSING = 56;
 
+// On wasm, with it: the generator's own frames wait on a task, or those of
+// a generator it resumed.
+const GEN_WAITS = 2;
+
+const GEN_INNER = 4;
+
 const FIBER_PREV = 64;
 
 const FIBER_CLEANUP = 72;
@@ -15682,15 +15825,29 @@ comptime if target::os() == "wasi" {
     #[no_alloc]
     fn wasm_gen_run(int ctx, int o, int f) -> int {
         let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
-        let how = PK_VALUE;
-        if load64(wrapping_add(f, FIBER_CLOSING)) != 0 {
-            how = PK_CLOSE;
-        }
         store32(wrapping_add(ctx, coil_wasm_park_at(PK_RESUME)), load64(wrapping_add(f, 8)));
         store64(wrapping_add(f, 8), 0);
-        store64(wrapping_add(ctx, coil_wasm_park_at(PK_WORD)), load64(wrapping_add(f, FIBER_SEND)));
-        store64(wrapping_add(ctx, coil_wasm_park_at(PK_HOW)), how);
-        store64(wrapping_add(ctx, LAYOUT_CTX_RET_HI), load64(wrapping_add(f, FIBER_MISSING)));
+        let mode = load64(wrapping_add(f, FIBER_CLOSING));
+        if mode & (GEN_WAITS | GEN_INNER) != 0 {
+            // Its task goes on: at a wait of its own, or of a generator it
+            // resumed, how is `wasm_task_run`'s to say.
+            store64(wrapping_add(f, FIBER_CLOSING), mode & 1);
+            store64(ws(WS_GEN), 0);
+            if mode & GEN_INNER != 0 {
+                store64(ws(WS_GEN), 1);
+            }
+        } else {
+            let how = PK_VALUE;
+            if mode != 0 {
+                how = PK_CLOSE;
+            }
+            store64(
+                wrapping_add(ctx, coil_wasm_park_at(PK_WORD)),
+                load64(wrapping_add(f, FIBER_SEND)),
+            );
+            store64(wrapping_add(ctx, coil_wasm_park_at(PK_HOW)), how);
+            store64(wrapping_add(ctx, LAYOUT_CTX_RET_HI), load64(wrapping_add(f, FIBER_MISSING)));
+        }
         store64(f, 0);
         let v = coil_rt_call2(
             load64(wrapping_add(e, ENTRY_CODE)),
@@ -15700,14 +15857,21 @@ comptime if target::os() == "wasi" {
         store32(wrapping_add(ctx, coil_wasm_park_at(PK_RESUME)), 0);
         let parked = wrapping_add(ctx, coil_wasm_park_at(PK_PARKED));
         if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
-            if load64(f) == 0 {
-                // It waits on a task: only a task's own frames park, and
-                // its resumer's call would have to.
-                return wasi_stuck(em_text(MSG_WASI_FIBERS));
-            }
-            store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
             store64(wrapping_add(f, 8), load32(parked));
             store32(parked, 0);
+            if load64(f) != 0 {
+                store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
+                return 0;
+            }
+            // It waits on a task: its resumer's frames park too, and the
+            // resume runs again once the task goes on.
+            mode = GEN_WAITS;
+            if load64(ws(WS_GEN)) != 0 {
+                mode = GEN_INNER;
+            }
+            store64(wrapping_add(f, FIBER_CLOSING), load64(wrapping_add(f, FIBER_CLOSING)) | mode);
+            store64(ws(WS_GEN), 1);
+            store64(wrapping_add(ctx, coil_wasm_park_at(PK_PARK)), 1);
         } else {
             store64(wrapping_add(f, FIBER_VALUE), v);
             store64(wrapping_add(f, FIBER_DONE), 1);
@@ -15732,27 +15896,43 @@ comptime if target::os() == "wasi" {
             store64(wrapping_add(rt, RT_GEN), 0);
         } else {
             // What `sched_block` gives its waiter.
-            store64(wrapping_add(rt, RT_GEN), load64(wrapping_add(t, T_GEN)));
+            store64(wrapping_add(rt, RT_GEN), 0);
+            store64(ws(WS_GEN), load64(wrapping_add(t, T_GEN)));
             if load64(wrapping_add(t, T_DELIVER)) != 0 {
                 store64(wrapping_add(t, T_DELIVER), 0);
                 how = PK_CANCEL;
+                store64(wrapping_add(t, T_RETRY), 0);
             } else if !stop_due(ctx) {
                 word = load64(wrapping_add(t, T_WAKE));
+                let again = load64(wrapping_add(t, T_RETRY));
+                if again != 0 {
+                    how = PK_RETRY;
+                    store64(wrapping_add(t, T_RETRY), 0);
+                    if again == 2 && word == IW_TIMED_OUT {
+                        store64(wrapping_add(t, T_RETRY), 3);
+                    }
+                }
             }
         }
+        let outer = load64(ws(WS_NO_PARK));
+        store64(ws(WS_NO_PARK), 0);
         store32(wrapping_add(ctx, coil_wasm_park_at(PK_RESUME)), load64(wrapping_add(t, 8)));
         store64(wrapping_add(t, 8), 0);
         store64(wrapping_add(ctx, coil_wasm_park_at(PK_WORD)), word);
         store64(wrapping_add(ctx, coil_wasm_park_at(PK_HOW)), how);
         let r = coil_rt_call2(load64(wrapping_add(t, T_CODE)), ctx, wrapping_add(t, T_WORDS));
+        store64(ws(WS_NO_PARK), outer);
         store32(wrapping_add(ctx, coil_wasm_park_at(PK_RESUME)), 0);
         let parked = wrapping_add(ctx, coil_wasm_park_at(PK_PARKED));
         if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
             store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
             store64(wrapping_add(t, 8), load32(parked));
             store32(parked, 0);
+            store64(wrapping_add(t, T_GEN), load64(ws(WS_GEN)));
+            store64(ws(WS_GEN), 0);
         } else {
-            if load64(wrapping_add(t, T_CORO)) == 0 && load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
+            if load64(wrapping_add(t, T_CORO)) == 0 &&
+               load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
                 // The program's `main` (`wasi_drive`): its panic is the
                 // program's.
                 let _ = finish(ctx, load64(wrapping_add(rt, RT_REPORT)));
@@ -15773,7 +15953,7 @@ comptime if target::os() == "wasi" {
     // scheduler's loop (`wasm_task_run` takes their records).
     #[no_alloc]
     fn wasm_task_park(int ctx, int t) -> int {
-        store64(wrapping_add(t, T_GEN), load64(wrapping_add(state(ctx), RT_GEN)));
+        store64(ws(WS_GEN), 0);
         store64(wrapping_add(ctx, coil_wasm_park_at(PK_PARK)), 1);
         store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), PK_BAILED);
         return 0;
@@ -15832,6 +16012,12 @@ fn fiber_run(int ctx, int o, int f, int first) -> int {
     store64(wrapping_add(rt, RT_GEN), load64(wrapping_add(f, FIBER_PREV)));
     let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
     store64(epoch, wrapping_add(load64(epoch), 1));
+    comptime if target::os() == "wasi" {
+        if load64(wrapping_add(f, FIBER_CLOSING)) > 1 {
+            // It waits on a task, and still runs.
+            return 0;
+        }
+    }
     let v = load64(wrapping_add(f, FIBER_VALUE));
     if load64(wrapping_add(f, FIBER_DONE)) != 0 {
         coro_set(o, CORO_DONE);
@@ -15849,6 +16035,12 @@ fn fiber_run(int ctx, int o, int f, int first) -> int {
 #[no_alloc]
 fn resume(int ctx, int handle, int send, int has_send) -> int {
     let o = coro_of(ctx, handle);
+    comptime if target::os() == "wasi" {
+        if o != 0 && load64(ws(WS_GEN)) == 2 {
+            // Its task went on (`wasm_park_how`), and it with it.
+            return fiber_run(ctx, o, load64(wrapping_add(o, CORO_FIBER)), 0);
+        }
+    }
     if o == 0 || load32(wrapping_add(o, CORO_STATE)) == CORO_RUNNING {
         return fail_msg(ctx, MSG_BAD_HANDLE);
     }
@@ -15976,8 +16168,12 @@ fn run_pads_after(int ctx, int mark) -> int {
         store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
         store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
         store64(wrapping_add(rt, RT_MESSAGE), 0);
+        comptime if target::os() == "wasi" {
+            let _ = no_park(1);
+        }
         let _ = coil_rt_call2(load64(wrapping_add(pad, 8)), ctx, wrapping_add(pad, 24));
         comptime if target::os() == "wasi" {
+            let _ = no_park(-1);
             if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
                 // The `defer` waited on a task: no frame of a task's own
                 // to park with.
@@ -16046,7 +16242,13 @@ fn coro_close(int ctx, int o) -> int {
     }
     let mark = load64(wrapping_add(rt, RT_PADS_END));
     store64(wrapping_add(f, FIBER_CLOSING), 1);
+    comptime if target::os() == "wasi" {
+        let _ = no_park(1);
+    }
     let _ = fiber_run(ctx, o, f, 0);
+    comptime if target::os() == "wasi" {
+        let _ = no_park(-1);
+    }
     let panicked = run_pads_after(ctx, mark);
     if panicked == 0 {
         store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), bail_was);
@@ -17429,18 +17631,70 @@ comptime if target::os() == "wasi" {
     }
 }
 
+comptime if target::os() == "wasi" {
+    // The tasks that wait on what another thread would end (`TB_WAIT`) look
+    // again, when something was woken since they last did or a queued job
+    // ran here: 0 when neither.
+    #[no_alloc]
+    fn wasm_waits(int ctx, int s) -> int {
+        if load64(wrapping_add(s, S_WAITS)) == 0 {
+            return 0;
+        }
+        if load64(ws(WS_WOKE)) == 0 && run_queued(ctx) == 0 {
+            return 0;
+        }
+        store64(ws(WS_WOKE), 0);
+        while load64(wrapping_add(s, S_WAITS)) != 0 {
+            let _ = make_ready(s, load64(wrapping_add(s, S_WAITS)), ST_OK);
+        }
+        return 1;
+    }
+}
+
 // The root task waits: run the others until it is ready again; its wake.
 #[no_alloc]
 fn sched_loop(int ctx, int s) -> int {
     let root = load64(wrapping_add(s, S_ROOT));
+    let me = root;
+    let gen = load64(wrapping_add(state(ctx), RT_GEN));
+    comptime if target::os() == "wasi" {
+        me = sched_current(s);
+        store64(wrapping_add(me, T_HELD), TH_WAITS);
+    }
     while true {
         // Tasks that keep yielding do not hold up timers and I/O.
         let turns = wrapping_add(load64(wrapping_add(s, S_TURNS)), 1);
         store64(wrapping_add(s, S_TURNS), turns);
         if turns & 31 == 0 {
             let _ = sched_events(ctx, s, false);
+            comptime if target::os() == "wasi" {
+                let _ = wasm_waits(ctx, s);
+            }
         }
         let t = run_pop(s);
+        comptime if target::os() == "wasi" {
+            if t == 0 && wasm_waits(ctx, s) != 0 {
+                t = run_pop(s);
+            }
+            // One that waits below on the wasm stack goes on once what is
+            // above it has.
+            if t != 0 && load64(wrapping_add(t, T_HELD)) != 0 {
+                store64(wrapping_add(t, T_HELD), TH_READY);
+            }
+            if load64(wrapping_add(me, T_HELD)) == TH_READY {
+                if t != 0 && load64(wrapping_add(t, T_HELD)) == 0 {
+                    let _ = run_push(s, t, true);
+                }
+                store64(wrapping_add(me, T_HELD), 0);
+                store64(wrapping_add(state(ctx), RT_GEN), gen);
+                store64(wrapping_add(s, S_CURRENT), me);
+                store64(wrapping_add(me, T_STATE), TS_RUNNING);
+                return load64(wrapping_add(me, T_WAKE));
+            }
+            if t != 0 && load64(wrapping_add(t, T_HELD)) != 0 {
+                continue;
+            }
+        }
         if t == 0 {
             let frame = false;
             comptime if target::os() == "wasi" {
@@ -17454,6 +17708,11 @@ fn sched_loop(int ctx, int s) -> int {
                 }
             } else if sched_events(ctx, s, true) == 0 {
                 // Every task waits on another: the root's wait reports it.
+                comptime if target::os() == "wasi" {
+                    if me != root {
+                        return wasi_stuck(em_text(MSG_WASI_FIBERS));
+                    }
+                }
                 let _ = make_ready(s, root, ST_DEADLOCK);
             }
         } else if t == root {
@@ -17469,7 +17728,7 @@ fn sched_loop(int ctx, int s) -> int {
                 store64(wrapping_add(t, T_DELIVER), 1);
             }
             let _ = task_run(ctx, s, t);
-            store64(wrapping_add(s, S_CURRENT), root);
+            store64(wrapping_add(s, S_CURRENT), me);
             if load64(wrapping_add(t, FIBER_DONE)) != 0 {
                 // Its body returned, or unwound a panic or a cancel.
                 let _ = stack_free(ctx, load64(wrapping_add(t, T_STACK)));
@@ -17518,6 +17777,8 @@ fn sched_block(int ctx, int s, int kind, int arg) -> int {
             let _ = wait_append(wrapping_add(sched_entry(s, S_TASKS, arg), T_JOINERS), t);
         } else if kind == TB_COND {
             let _ = wait_append(wrapping_add(s, S_CONDS), t);
+        } else if kind == TB_WAIT {
+            let _ = wait_append(wrapping_add(s, S_WAITS), t);
         } else if kind == TB_SLEEP {
             let _ = timer_add(s, t, arg);
         } else if kind == TB_IO {
@@ -17535,9 +17796,24 @@ fn sched_block(int ctx, int s, int kind, int arg) -> int {
         return wake;
     }
     comptime if target::os() == "wasi" {
-        // Its frames park; `wasm_task_run` gives the waiting op what
-        // follows here.
-        return wasm_task_park(ctx, t);
+        if load64(ws(WS_NO_PARK)) == 0 {
+            // Its frames park; `wasm_task_run` gives the waiting op what
+            // follows here.
+            return wasm_task_park(ctx, t);
+        }
+        // Its frames stay on the wasm stack, and the others run above.
+        store64(wrapping_add(t, T_RETRY), 0);
+        let wake = sched_loop(ctx, s);
+        if cancel_due(t) {
+            store64(wrapping_add(t, T_CANCEL), TC_UNWINDING);
+            store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
+            store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
+            return 0;
+        }
+        if stop_due(ctx) {
+            return 0;
+        }
+        return wake;
     } else {
         let rt = state(ctx);
         store64(wrapping_add(t, T_GEN), load64(wrapping_add(rt, RT_GEN)));
@@ -17716,7 +17992,9 @@ fn host_task(int ctx, int id, int how, int args, int n) -> int {
     // (#3516).
     if id == 302 {
         comptime if target::os() == "wasi" {
-            if load64(ws(WS_FRAMES)) != 0 && s != 0 && load64(wrapping_add(s, S_LIVE)) > 0 &&
+            if load64(ws(WS_FRAMES)) != 0 &&
+               s != 0 &&
+               load64(wrapping_add(s, S_LIVE)) > 0 &&
                sched_current(s) != load64(wrapping_add(s, S_ROOT)) {
                 let _ = sched_block(ctx, s, TB_COND, 0);
                 return 0;
@@ -18339,6 +18617,9 @@ fn w_wake(int w, int all) -> int {
     } else {
         let _ = pthread_cond_signal(wrapping_add(w, W_COND));
     }
+    comptime if target::os() == "wasi" {
+        store64(ws(WS_WOKE), 1);
+    }
     let t = load64(wrapping_add(w, W_TASKS));
     while t != 0 {
         if load64(wrapping_add(t, TW_WOKEN)) == 0 {
@@ -18348,6 +18629,18 @@ fn w_wake(int w, int all) -> int {
         t = load64(wrapping_add(t, TW_NEXT));
     }
     return 0;
+}
+
+// `w_wake` by one that gave up its wait on `w` (`w_wait` 0): on wasm not one
+// whose frames park, which looks again itself.
+#[no_alloc]
+fn w_pass(int ctx, int w, int all) -> int {
+    comptime if target::os() == "wasi" {
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
+            return 0;
+        }
+    }
+    return w_wake(w, all);
 }
 
 // The pool block (`P_*`), made on first use, which `main`'s thread is the
@@ -18675,8 +18968,22 @@ fn w_wait(int ctx, int w, int ns) -> int {
     }
     let tasks = sched(ctx) != 0;
     comptime if target::os() == "wasi" {
-        // No other thread writes a task's pipe: the queued jobs run here
-        // (`run_queued`, below).
+        // No other thread writes a task's pipe: the scheduler runs the
+        // other tasks, then the queued jobs, until something is woken
+        // (`wasm_waits`), and this op again. Where the task's frames cannot
+        // park only the jobs run (`run_queued`, below).
+        let s = sched(ctx);
+        if tasks {
+            store64(wrapping_add(sched_current(s), T_RETRY), 1);
+            let wake = sched_block(ctx, s, TB_WAIT, w);
+            if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
+                return 0;
+            }
+            if wake == ST_DEADLOCK {
+                return wasi_stuck(em_text(MSG_WASI_THREADS));
+            }
+            return 1;
+        }
         tasks = false;
     }
     if tasks {
@@ -20123,7 +20430,7 @@ fn mutex_lock(int ctx, int m) -> int {
         if seen == 2 || cas64(at, 1, 2) == 1 {
             if w_wait(ctx, m, 0) == 0 {
                 // A wake it took is another's.
-                let _ = w_wake(m, 0);
+                let _ = w_pass(ctx, m, 0);
                 let _ = pthread_mutex_unlock(m);
                 return 0;
             }
@@ -20218,7 +20525,7 @@ fn rw_take(int ctx, int x, int exclusive, int wait) -> int {
             store64(writer, 1);
         } else {
             // The readers it held up.
-            let _ = w_wake(x, 1);
+            let _ = w_pass(ctx, x, 1);
         }
     } else {
         store64(readers, wrapping_add(load64(readers), got));
@@ -27308,14 +27615,15 @@ fn ffi_strings(int ctx, int word) -> int {
         return 0;
     }
     let n = len(o);
-    let p = ffi_keep(ctx, FB_NONE, 0, n, 8, ffi_room(wrapping_mul(n, 8)), 0);
+    let size = ffi_int_size(FT_STRING);
+    let p = ffi_keep(ctx, FB_NONE, 0, n, size, ffi_room(wrapping_mul(n, size)), 0);
     let i = 0;
     while i < n {
         let text = ffi_text(ctx, array_get(o, i));
         if text == 0 {
             return -1;
         }
-        store64(wrapping_add(p, wrapping_mul(i, 8)), text);
+        let _ = ffi_put(wrapping_add(p, wrapping_mul(i, size)), size, text);
         i = wrapping_add(i, 1);
     }
     return p;
@@ -27496,7 +27804,7 @@ fn ffi_value(int ctx, int tag, int aux, int at) -> int {
         return ffi_record(ctx, aux, at);
     }
     if tag == FT_STRING {
-        let c = load64(at);
+        let c = ffi_take(FT_STRING, at);
         if c == 0 {
             c = wrapping_add(state(ctx), RT_ZERO);
         }
@@ -28066,12 +28374,22 @@ fn cb_run(int ctx, int pc, int aux, int words, int n) -> int {
     store64(wrapping_add(rt, RT_FFI), 0);
     let r = 0;
     let e = entry_of(ctx, pc);
+    comptime if target::os() == "wasi" {
+        let _ = no_park(1);
+    }
     if e != 0 &&
        load32(wrapping_add(e, ENTRY_ARITY)) & 65535 == given &&
        load8(wrapping_add(e, ENTRY_GENERATOR)) == 0 {
         r = coil_rt_call2(load64(wrapping_add(e, ENTRY_CODE)), ctx, words);
     } else {
         r = call_value(ctx, pc, words, given, 0);
+    }
+    comptime if target::os() == "wasi" {
+        let _ = no_park(-1);
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
+            // It waits on a task: C's frames cannot park with it.
+            return wasi_stuck(em_text(MSG_WASI_FIBERS));
+        }
     }
     if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
         // No frame of C unwinds: it goes on once C returned.
@@ -29477,7 +29795,14 @@ fn run_queued(int ctx) -> int {
     coil_rt_save(wrapping_add(state(ctx), RT_SAVED));
     let _ = pool_blocked(ctx, 1);
     let _ = pool_blocked(c, 0);
-    let _ = job_run(c, j);
+    comptime if target::os() == "wasi" {
+        let outer = load64(ws(WS_NO_PARK));
+        store64(ws(WS_NO_PARK), 0);
+        let _ = job_run(c, j);
+        store64(ws(WS_NO_PARK), outer);
+    } else {
+        let _ = job_run(c, j);
+    }
     let _ = pthread_mutex_lock(p);
     let _ = job_uncount(p, j);
     store64(inflight, wrapping_sub(load64(inflight), 1));

@@ -1,3 +1,4 @@
+// @skip wasm-coil recurses deeper than a wasm package's stack
 // A tail call to a body with more stack arguments moves that body's frame, so
 // it no longer starts at its caller's stack pointer. The caller's heap words
 // must still be found: under GC stress every allocation below moves them.
