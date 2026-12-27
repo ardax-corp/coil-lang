@@ -63,7 +63,7 @@ pub type Store<'a> = &'a dyn Fn(&Pipeline, &[u8]);
 /// (its path, then its arguments). `store` keeps the program's archive in
 /// the build cache; with `code`, the module goes to the code cache under
 /// that archive's key ([`run_cached`]).
-pub fn run_source(pipeline: &mut Pipeline, filename: &str, argv: &[String], store: Option<Store>, code: bool) -> ! {
+pub fn run_source(pipeline: &mut Pipeline, filename: &str, argv: &[String], store: Option<Store>, code: bool, (opt_stats, opt_stats_json): (bool, bool)) -> ! {
     count_check();
     super::coil_runtime::start_reading(in_process().target);
     pipeline.set_runs_mir();
@@ -74,6 +74,7 @@ pub fn run_source(pipeline: &mut Pipeline, filename: &str, argv: &[String], stor
         let _ = pipeline.finish_reporting();
         exit(1);
     };
+    crate::print_opt_stats(opt_stats, opt_stats_json);
     let bodies = compiler::native_mir::take_native_capture();
     let mut key = None;
     if store.is_some() || code {
@@ -81,7 +82,7 @@ pub fn run_source(pipeline: &mut Pipeline, filename: &str, argv: &[String], stor
         if let Some(store) = store {
             store(pipeline, &archive);
         }
-        key = code.then(|| crate::code_cache::coil_key(&archive)).flatten();
+        key = code.then(|| crate::code_cache::key(&archive)).flatten();
     }
     let link = in_process();
     let (bodies, _) = with_native_start(pipeline, &bodies, &program);
@@ -199,6 +200,11 @@ fn run(pipeline: &mut Pipeline, filename: &str, bodies: &[NativeBody], inputs: A
     };
     if std::env::var_os("COIL_NATIVE_STATS").is_some() {
         eprintln!("native: {} functions compiled on the Coil runtime", jit.compiled.len());
+        if std::env::var_os("COIL_NATIVE_STATS").is_some_and(|v| v == "2") {
+            for name in &jit.compiled {
+                eprintln!("  native: {name}");
+            }
+        }
         if let Some(functions) = &functions {
             let (kept, made) = functions.counts();
             eprintln!("native: {kept} functions from the function cache, {made} new");

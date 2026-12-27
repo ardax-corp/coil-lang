@@ -507,6 +507,10 @@ pub(crate) fn gap_report(surface: &coil_native::runtime_surface::Surface, host_c
     if surface.is_empty() && refused.is_empty() && hosts.is_empty() {
         return None;
     }
+    if surface.is_empty() && hosts.is_empty() {
+        let lines: Vec<String> = refused.iter().map(|(name, reason)| format!("`{name}` has no native code: {reason}")).collect();
+        return Some(lines.join("\nerror: "));
+    }
     let mut why = format!(
         "the program needs {} runtime entries and {} host natives the Coil runtime does not have",
         surface.len(),

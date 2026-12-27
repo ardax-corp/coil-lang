@@ -634,12 +634,6 @@ fn require_hy_entry(filename: &str) -> Result<(), String> {
     }
 }
 
-/// `COIL_JIT_RUNTIME=rust`: the tests of the native JIT of the in-process
-/// engines (`coil test --engine native`) run `coil FILE` on it.
-pub(crate) fn rust_runtime_by_env() -> bool {
-    std::env::var_os("COIL_JIT_RUNTIME").is_some_and(|v| v == "rust")
-}
-
 /// `coil package --runtime coil`, the one runtime there is.
 #[derive(Debug, Clone, Copy)]
 struct CoilRuntime;

@@ -9,21 +9,12 @@ fn coil_bin() -> String {
     std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)")
 }
 
-/// `coil`, running programs on the Rust runtime's JIT, which these tests
-/// are about (`COIL_JIT_RUNTIME=rust`; the default is the runtime written
-/// in Coil).
-fn rust_jit() -> Command {
-    let mut cmd = Command::new(coil_bin());
-    cmd.env("COIL_JIT_RUNTIME", "rust");
-    cmd
-}
-
 fn run(name: &str, src: &str, native: bool) -> Output {
     let dir = std::env::temp_dir().join(format!("coil-native-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join(format!("{name}.coil"));
     std::fs::write(&file, src).expect("write source");
-    let mut cmd = rust_jit();
+    let mut cmd = Command::new(coil_bin());
     cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off"]);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
@@ -85,7 +76,6 @@ fn pure_recursion_runs_natively() {
     );
     let stats = same_as_mir("fib", &src);
     assert!(compiled(&stats, "fib"), "stats: {stats}");
-    assert!(stats.contains("calls ran natively"), "stats: {stats}");
 }
 
 #[test]
@@ -179,7 +169,6 @@ fn heap_reads_run_natively() {
            let _ = println(format(\"%i\", at(a, 9)));\n}}\n"
     );
     let stats = same_as_mir("heap", &src);
-    assert!(stats.contains("calls ran natively"), "stats: {stats}");
     for f in ["vsum", "px", "at", "flag"] {
         assert!(compiled(&stats, f), "{f}: {stats}");
     }
@@ -200,7 +189,6 @@ fn heap_stores_stay_when_native_code_panics() {
     );
     let stats = same_as_mir("stores", &src);
     assert!(compiled(&stats, "fill") && compiled(&stats, "bump"), "stats: {stats}");
-    assert!(stats.contains("calls ran natively"), "stats: {stats}");
     let src = format!(
         "{HEADER}#[inline(never)]\nfn fill(Vec<int> a, int n) -> int {{ let i = 0; while i < n {{ a[i] = i + 7; i = i + 1; }} return a[n]; }}\n\
          fn main() {{ let a: Vec<int> = [0, 0, 0]; let _ = println(format(\"%i\", fill(a, 3))); }}\n"
@@ -226,7 +214,6 @@ fn copy_on_write_keeps_value_semantics_natively() {
            let _ = println(format(\"%f %f %f\", s, ps[3].x, keep[3].x));\n}}\n"
     );
     let stats = same_as_mir("cow", &src);
-    assert!(stats.contains("calls ran natively"), "stats: {stats}");
     assert!(compiled(&stats, "step"), "stats: {stats}");
 }
 
@@ -283,7 +270,6 @@ fn matches_on_option_result_and_enums_run_natively() {
     let mir = run("matches_archive", &src, false);
     assert_eq!(jit.stdout, mir.stdout);
     assert_eq!(program_stderr(&jit), program_stderr(&mir));
-    assert!(String::from_utf8_lossy(&jit.stderr).contains("calls ran natively"));
 }
 
 #[test]
@@ -308,7 +294,6 @@ fn two_word_returns_run_natively() {
     let mir = run("two_words_archive", &src, false);
     assert_eq!(String::from_utf8_lossy(&jit.stdout), "20 11 -2 9 4\n");
     assert_eq!(jit.stdout, mir.stdout);
-    assert!(String::from_utf8_lossy(&jit.stderr).contains("calls ran natively"));
 }
 
 #[test]
@@ -383,7 +368,7 @@ fn compile(name: &str, src: &str) -> PathBuf {
     let file = dir.join(format!("{name}.coil"));
     std::fs::write(&file, src).expect("write source");
     let out = dir.join(format!("{name}.ccoil"));
-    let mut cmd = rust_jit();
+    let mut cmd = Command::new(coil_bin());
     cmd.args(["compile", "--no-build-cache", "--fold-calls", "off", "-o"]).arg(&out).arg(&file);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
@@ -394,7 +379,7 @@ fn compile(name: &str, src: &str) -> PathBuf {
 }
 
 fn run_archive(archive: &PathBuf, extra: &[&str]) -> Output {
-    rust_jit()
+    Command::new(coil_bin())
         .arg("run")
         .args(extra)
         .arg(archive)
@@ -418,7 +403,6 @@ fn compiled_archive_carries_mir_and_runs_natively() {
     assert_eq!(program_stderr(&jit), program_stderr(&mir));
     assert_eq!(jit.status.code(), mir.status.code());
     let stats = String::from_utf8_lossy(&jit.stderr);
-    assert!(stats.contains("calls ran natively"), "stats: {stats}");
 }
 
 #[test]
@@ -453,7 +437,6 @@ fn native_code_calls_bodies_and_collects() {
     );
     let stats = same_as_mir("calls_and_gc", &src);
     assert!(compiled(&stats, "run") && compiled(&stats, "churn"), "stats: {stats}");
-    assert!(stats.contains("calls ran natively"), "stats: {stats}");
 }
 
 #[test]
@@ -596,7 +579,6 @@ fn an_archive_carries_closures_defers_and_drops() {
     assert_eq!(program_stderr(&jit), program_stderr(&mir));
     assert_eq!(jit.status.code(), mir.status.code());
     let stats = String::from_utf8_lossy(&jit.stderr);
-    assert!(stats.contains("calls ran natively"), "stats: {stats}");
 }
 
 #[test]
@@ -686,12 +668,6 @@ fn trait_methods_with_unread_parameters_run_natively() {
     assert!(compiled(&stats, "first"), "stats: {stats}");
 }
 
-/// Whether a JIT run's stats say the driver ran the program: native code
-/// all the way, with no interpreter.
-fn ran_on_driver(stats: &str) -> bool {
-    stats.lines().any(|l| l == "native: the driver ran the program")
-}
-
 #[test]
 fn bodies_that_cannot_suspend_run_natively_inside_tasks() {
     // `work` reaches no interpreted code, so no suspension point: tasks run it
@@ -708,7 +684,6 @@ fn bodies_that_cannot_suspend_run_natively_inside_tasks() {
     );
     let stats = same_as_mir("no_suspend_in_tasks", &src);
     assert!(compiled(&stats, "work"), "stats: {stats}");
-    assert!(ran_on_driver(&stats), "stats: {stats}");
 }
 
 /// Tasks that suspend under native frames, for the fiber tests: `nap`
@@ -737,7 +712,6 @@ fn bodies_that_suspend_run_natively_on_task_stacks() {
     );
     let stats = same_as_mir("suspend_on_fibers", &src);
     assert!(compiled(&stats, "put"), "stats: {stats}");
-    assert!(ran_on_driver(&stats), "stats: {stats}");
 }
 
 #[test]
@@ -755,7 +729,6 @@ fn tasks_cancelled_under_native_frames_unwind_them() {
     );
     let stats = same_as_mir("cancel_on_fibers", &src);
     assert!(compiled(&stats, "sleeper"), "stats: {stats}");
-    assert!(ran_on_driver(&stats), "stats: {stats}");
 }
 
 #[test]
@@ -775,7 +748,6 @@ fn timeouts_panics_and_joins_under_native_frames_match_the_interpreter() {
     );
     let stats = same_as_mir("timeout_on_fibers", &src);
     assert!(compiled(&stats, "sleeper") && compiled(&stats, "waits"), "stats: {stats}");
-    assert!(ran_on_driver(&stats), "stats: {stats}");
 }
 
 #[test]
@@ -834,7 +806,6 @@ fn host_calls_on_the_machine_run_from_native_code() {
     assert!(compiled_generic(&stats, "io::sync::write_all"), "stats: {stats}");
     assert!(compiled(&stats, "emit"), "stats: {stats}");
     // `main` enters natively and calls `emit` natively in turn.
-    assert!(ran_on_driver(&stats), "stats: {stats}");
 }
 
 #[test]
@@ -923,7 +894,7 @@ fn ffi_calls_run_from_native_code() {
     )
     .expect("write source");
     let run = |jit: bool| {
-        let mut cmd = rust_jit();
+        let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -970,7 +941,7 @@ fn many_externs_compile_in_bounded_memory() {
         format!("{HEADER}extern \"many\" {{\n{decls}}}\nfn main() {{ let _ = println(format(\"%i\", f1() + f{}())); }}\n", EXTERNS - 1),
     )
     .expect("write source");
-    let mut cmd = rust_jit();
+    let mut cmd = Command::new(coil_bin());
     cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "many", "--dload-trusted", "many", "--ffi-search-path"]).arg(&dir);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
@@ -1027,7 +998,7 @@ fn a_struct_passed_on_the_stack_while_heap_words_are_live() {
         ),
     )
     .expect("write source");
-    let mut cmd = rust_jit();
+    let mut cmd = Command::new(coil_bin());
     cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
@@ -1112,7 +1083,7 @@ fn calls_placed_word_by_word_from_the_plan() {
     // 1 - 2 + 3 - .. - 40 (83 words: past the old 64-word limit).
     let want = "39828\n432128.0\n9 5 6\n36836\n87075.0\n304\n-20\n";
     for native in [true, false] {
-        let mut cmd = rust_jit();
+        let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off", "--allow-dload", "calls", "--dload-trusted", "calls", "--ffi-search-path"]).arg(&dir);
         if !native {
             cmd.args(["--mir", "-O", "2"]);
@@ -1158,7 +1129,7 @@ fn a_nested_struct_result_owns_its_inner_record() {
     )
     .expect("write source");
     for engine in [&["--mir"][..], &[]] {
-        let mut cmd = rust_jit();
+        let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1239,7 +1210,7 @@ fn a_vec_of_extern_structs_passes_a_packed_c_array() {
     )
     .expect("write source");
     for engine in [&["--mir"][..], &[]] {
-        let mut cmd = rust_jit();
+        let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1279,7 +1250,7 @@ fn extern_structs_pass_by_pointer() {
     )
     .expect("write source");
     for engine in [&["--mir"][..], &[]] {
-        let mut cmd = rust_jit();
+        let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1329,7 +1300,7 @@ fn extern_structs_are_named_from_another_module() {
     )
     .expect("write source");
     for engine in [&["--mir"][..], &[]] {
-        let mut cmd = rust_jit();
+        let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).arg("--root").arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1363,7 +1334,7 @@ fn callbacks_in_runtime_extern_calls_run_on_the_callers_driver() {
     )
     .expect("write source");
     for engine in [&["--mir"][..], &[]] {
-        let mut cmd = rust_jit();
+        let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--allow-libc"]).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1401,7 +1372,7 @@ fn sized_int_vecs_pass_as_packed_c_arrays() {
     )
     .expect("write source");
     for engine in [&["--mir"][..], &[]] {
-        let mut cmd = rust_jit();
+        let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1445,7 +1416,7 @@ fn readonly_struct_fields_lend_data_for_the_call() {
     )
     .expect("write source");
     for engine in [&["--mir"][..], &[]] {
-        let mut cmd = rust_jit();
+        let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1494,7 +1465,7 @@ fn c_function_pointers_are_called() {
     )
     .expect("write source");
     for engine in [&["--mir"][..], &[]] {
-        let mut cmd = rust_jit();
+        let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1526,14 +1497,6 @@ fn yield_from_runs_in_native_generator_bodies() {
     }
 }
 
-/// The `native: N vector ops ran natively` count (0 when absent).
-fn vector_ops(stats: &str) -> u64 {
-    stats
-        .lines()
-        .find_map(|l| l.strip_prefix("native: ")?.strip_suffix(" vector ops ran natively")?.parse().ok())
-        .unwrap_or(0)
-}
-
 #[test]
 fn vector_loops_and_byte_scans_run_from_native_code() {
     // `sum` and `dot` are counted reduce loops (`VecLoop`), `scale` a map
@@ -1554,7 +1517,6 @@ fn vector_loops_and_byte_scans_run_from_native_code() {
     }
     // The reduces and `scale` (a store loop) compile to native loops, and
     // `find` (a scan on bytes) runs in place to its end.
-    assert_eq!(vector_ops(&stats), 0, "stats: {stats}");
 }
 
 #[test]
@@ -1595,7 +1557,7 @@ fn run_with(name: &str, src: &str, args: &[&str]) -> (String, String) {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join(format!("{name}.coil"));
     std::fs::write(&file, src).expect("write source");
-    let mut cmd = rust_jit();
+    let mut cmd = Command::new(coil_bin());
     cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off"]).args(args);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
@@ -1661,7 +1623,6 @@ fn an_archive_carries_generators_and_vector_loops() {
     assert_eq!(program_stderr(&jit), program_stderr(&mir));
     assert_eq!(jit.status.code(), mir.status.code());
     let stats = String::from_utf8_lossy(&jit.stderr);
-    assert!(stats.contains("calls ran natively"), "stats: {stats}");
 }
 
 #[test]
@@ -1682,7 +1643,6 @@ fn reduce_loops_compile_to_native_loops() {
     for f in ["row", "dot", "vmax", "xor", "fmax"] {
         assert!(compiled(&stats, f), "{f}: {stats}");
     }
-    assert_eq!(vector_ops(&stats), 0, "stats: {stats}");
 }
 
 #[test]
@@ -1745,7 +1705,6 @@ fn a_call_that_allocates_past_the_cap_collects_natively() {
     );
     let stats = same_as_mir("alloc_cap", &src);
     assert!(compiled(&stats, "build"), "stats: {stats}");
-    assert!(stats.contains("calls ran natively"), "stats: {stats}");
 }
 
 #[test]
@@ -1815,11 +1774,6 @@ fn generators_with_defers_run_natively_and_close() {
     }
 }
 
-/// The `N` of `native: N calls ran natively`.
-fn native_hits(stats: &str) -> Option<u64> {
-    stats.lines().find_map(|l| l.strip_prefix("native: ")?.split_once(" calls ran natively")?.0.parse().ok())
-}
-
 #[test]
 fn main_itself_runs_natively() {
     // The prologue enters `main` by a jump after a `CALL` with no target:
@@ -1828,7 +1782,6 @@ fn main_itself_runs_natively() {
     let src = "fn main() { let t = 1; let n = 0; while t < 100000 { t = t * 2 + n; n = n + 1; } if t < 100000 { panic \"wrong\"; } }\n";
     let stats = same_as_mir("native_main", src);
     assert!(compiled(&stats, "main"), "stats: {stats}");
-    assert_eq!(native_hits(&stats), Some(1), "stats: {stats}");
 }
 
 #[test]
@@ -1856,7 +1809,7 @@ fn a_lines_only_archive_locates_native_panics() {
     let file = dir.join("g1.coil");
     std::fs::write(&file, src).expect("write source");
     let out = dir.join("g1.ccoil");
-    let made = rust_jit()
+    let made = Command::new(coil_bin())
         .args(["compile", "--no-build-cache", "-g1", "-o"])
         .arg(&out)
         .arg(&file)
@@ -1948,7 +1901,7 @@ fn a_run_comes_from_the_build_cache() {
     let src = format!("{HEADER}#[inline(never)]\nfn work(int n) -> int {{ return n * 2; }}\nfn main() {{ let _ = println(format(\"%i\", work(21))); }}\n");
     std::fs::write(&file, src).expect("write source");
     let run = || {
-        let mut cmd = rust_jit();
+        let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--fold-calls", "off"]).env("XDG_CACHE_HOME", dir.join("cache")).env("COIL_NATIVE_STATS", "2");
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1979,7 +1932,7 @@ fn a_cached_run_repeats_the_compiles_warnings() {
     let src = format!("{HEADER}class Item {{\n    pub n: int,\n}}\nfn main() {{\n    let a = new Item(1);\n    let b = a;\n    b.n = 2;\n    let _ = println(format(\"%i\", a.n + b.n));\n}}\n");
     std::fs::write(&file, src).expect("write source");
     let run = || {
-        let mut cmd = rust_jit();
+        let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).env("XDG_CACHE_HOME", dir.join("cache")).current_dir(&dir);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -2036,7 +1989,7 @@ fn a_capability_error_in_a_variadic_copy_names_its_line() {
 fn archives_cold_and_warm(dir: &std::path::Path, file: &std::path::Path, roots: &[PathBuf]) -> (Vec<u8>, Vec<u8>) {
     let compile = |name: &str| {
         let out_path = dir.join(name);
-        let mut cmd = rust_jit();
+        let mut cmd = Command::new(coil_bin());
         cmd.arg("compile").arg(file).arg("--no-build-cache").arg("-o").arg(&out_path).env("XDG_CACHE_HOME", dir.join("cache"));
         for root in compiler::Pipeline::workspace_language_extra_roots().into_iter().chain(roots.iter().cloned()) {
             cmd.arg("--root").arg(root);
@@ -2077,29 +2030,23 @@ fn a_cold_macro_cache_keeps_the_archives_debug_positions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `coil test --engine native` over a directory holding `src` as
-/// `name.coil`, with a cold cache: the bodies native code refused.
-fn native_test_refusals(name: &str, src: &str) -> Vec<String> {
+/// `coil test` over a directory holding `src` as `name.coil`, with a cold
+/// cache, passes: a body native code refuses would fail it.
+fn native_test(name: &str, src: &str) {
     let dir = std::env::temp_dir().join(format!("coil-native-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let tests = dir.join("tests");
     std::fs::create_dir_all(&tests).expect("temp dir");
     std::fs::write(tests.join(format!("{name}.coil")), src).expect("write source");
-    let inventory = dir.join("inventory.tsv");
-    let mut cmd = rust_jit();
-    cmd.arg("test").arg(&tests).args(["--engine", "native"]);
+    let mut cmd = Command::new(coil_bin());
+    cmd.arg("test").arg(&tests);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
     // A cold cache: a cached expansion program is loaded, not compiled.
-    let out = cmd
-        .env("COIL_NATIVE_INVENTORY", &inventory)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
-        .output()
-        .expect("spawn coil test");
+    let out = cmd.env("XDG_CACHE_HOME", dir.join("cache")).output().expect("spawn coil test");
+    let _ = std::fs::remove_dir_all(&dir);
     assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
-    let lines = std::fs::read_to_string(&inventory).expect("inventory");
-    lines.lines().filter(|l| l.starts_with("refused\t")).map(str::to_owned).collect()
 }
 
 #[test]
@@ -2108,21 +2055,20 @@ fn a_macro_expansion_program_leaves_the_native_bodies_alone() {
     // test file's compile: its bodies have labels of their own, which once
     // named the wrong callee (`Gen::below` calling `Gen::resize` for
     // `Gen::bits`) and refused the bodies that call through them.
-    let refused = native_test_refusals(
+    native_test(
         "macro_capture",
         "use tests::assert;\nuse arbitrary::{Arbitrary, Gen, any};\n\
          #[derive(Arbitrary)]\nclass Point { pub x: int, pub y: int }\n\
          test(\"points\") {\n  let g = Gen::new(7);\n  let i = 0;\n\
            while i < 50 { let p: Point = any(g); assert!(g.below(9) < 9 && p.x == p.x); i = i + 1; }\n}\n",
     );
-    assert!(refused.is_empty(), "refused: {refused:#?}");
 }
 
 #[test]
 fn a_generic_body_with_an_int_defer_home_compiles() {
     // `future::__group_run` defers `g.__finished(idx)`: a shared generic
     // body, whose `int` words may be objects, with an `int` home.
-    let refused = native_test_refusals(
+    native_test(
         "generic_defer",
         "use tests::assert;\nuse future::all;\n\
          test(\"all\") {\n  let bodies: Vec<unit -> int> = Vec::new();\n\
@@ -2130,7 +2076,6 @@ fn a_generic_body_with_an_int_defer_home_compiles() {
            let d: Vec<int> = Vec::new();\n  let out = all(bodies).unwrap_or(d);\n\
            assert!(out.len() == 2 && out[0] + out[1] == 3);\n}\n",
     );
-    assert!(refused.is_empty(), "refused: {refused:#?}");
 }
 
 #[test]
@@ -2305,7 +2250,7 @@ fn derives_at_the_same_offset_of_two_modules_stay_apart() {
     }
     let main = format!("{HEADER}use a::Aa;\nuse b::Bb;\nfn main() {{\n    let x = new Aa(1);\n    let y = new Bb(2);\n    let _ = println(format(\"%i\", x.n + y.n));\n}}\n");
     std::fs::write(dir.join("main.coil"), main).expect("write source");
-    let mut cmd = rust_jit();
+    let mut cmd = Command::new(coil_bin());
     cmd.arg("--no-build-cache").arg("--root").arg("src").current_dir(&dir);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
@@ -2315,7 +2260,7 @@ fn derives_at_the_same_offset_of_two_modules_stay_apart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `coil test --engine native` names the body native code refuses and why, not the ones
+/// `coil test` names the body native code refuses and why, not the ones
 /// that only call it: the tests that reach it fail (#3676).
 #[test]
 fn coil_test_names_a_refused_body() {
@@ -2325,7 +2270,7 @@ fn coil_test_names_a_refused_body() {
     let file = dir.join("refused.coil");
     std::fs::write(&file, src).expect("write source");
     let mut cmd = Command::new(std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil"));
-    cmd.arg("test").arg(&file).args(["--engine", "native", "--fold-calls", "off"]).env("COIL_NATIVE_REFUSE", "twice");
+    cmd.arg("test").arg(&file).args(["--fold-calls", "off"]).env("COIL_NATIVE_REFUSE", "twice");
     let out = cmd.output().expect("spawn coil");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "stderr: {stderr}");
@@ -2344,7 +2289,7 @@ fn a_refused_body_fails_the_run() {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join("refused.coil");
     std::fs::write(&file, &src).expect("write source");
-    let mut cmd = rust_jit();
+    let mut cmd = Command::new(coil_bin());
     cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off"]).env("COIL_NATIVE_REFUSE", "twice");
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
@@ -2353,7 +2298,6 @@ fn a_refused_body_fails_the_run() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
     assert!(stderr.contains("error: `twice` has no native code: refused by COIL_NATIVE_REFUSE"), "stderr: {stderr}");
-    assert!(stderr.contains("pass `--mir`"), "stderr: {stderr}");
     assert!(out.stdout.is_empty(), "nothing runs");
     let mir = run("refused_mir", &src, false);
     assert!(mir.status.success(), "stderr: {}", String::from_utf8_lossy(&mir.stderr));
@@ -2431,7 +2375,7 @@ fn main() {
 "#;
     std::fs::write(&file, src).unwrap();
     for mir in [false, true] {
-        let mut cmd = rust_jit();
+        let mut cmd = Command::new(coil_bin());
         if mir {
             cmd.arg("--mir");
         }

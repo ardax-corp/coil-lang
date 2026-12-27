@@ -402,7 +402,7 @@ struct Built {
 /// Compile `bodies` for `isa` ([`jit_coil`]).
 #[allow(clippy::too_many_arguments)]
 fn build(isa: Arc<dyn TargetIsa>, bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &[(String, String)], all_linked: bool, package: &[u8], entry: &AotEntryPoints, cache: Option<&Arc<FuncCache>>) -> Result<Built, String> {
-    let mut excluded = HashMap::default();
+    let mut excluded = forced_refusals(bodies);
     loop {
         let mut plan = linked_plan(bodies, &excluded, body_ids, entry, &isa.triple().to_string());
         plan.defer_rt = true;
