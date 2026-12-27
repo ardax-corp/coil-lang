@@ -104,6 +104,40 @@ fn an_object_for_every_cross_target() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A target described in a file (#3517) builds what its built-in twin
+/// does, byte for byte: Linux on arm64, in a file and in a kit directory.
+#[test]
+fn a_target_file_builds_what_the_built_in_target_does() {
+    let dir = temp_dir("target_file");
+    let none = dir.join("no-kits");
+    let file = "format = 1\nname = \"my-linux-arm64\"\narch = \"aarch64\"\nobject = \"elf\"\nc_abi = \"aapcs64\"\nos_name = \"linux\"\nenv = \"gnu\"\n";
+    std::fs::write(dir.join("board.toml"), file).unwrap();
+    let kit = dir.join("kits").join("my-linux-arm64");
+    std::fs::create_dir_all(&kit).unwrap();
+    std::fs::write(kit.join("target.toml"), file).unwrap();
+    // A library of a foreign target takes `llvm-ar`, which a CI runner may
+    // not have; a Linux host's `ar` writes the same ELF archive.
+    let (emits, env): (&[&str], &[(&str, &str)]) = if cfg!(target_os = "linux") { (&["obj", "lib"], &[("AR", "ar")]) } else { (&["obj"], &[]) };
+    for &emit in emits {
+        let built_in = dir.join(format!("built-in.{emit}"));
+        let o = package_with(&dir, &none, &built_in, &["--target", "aarch64-unknown-linux-gnu", "--emit", emit], env);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let board = dir.join("board.toml");
+        for (spec, targets) in [(board.to_str().unwrap(), none.as_path()), ("my-linux-arm64", dir.join("kits").as_path())] {
+            let out = dir.join(format!("described.{emit}"));
+            let o = package_with(&dir, targets, &out, &["--target", spec, "--emit", emit], env);
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            assert!(o.status.success(), "{spec}: {stderr}");
+            assert!(stderr.contains("for my-linux-arm64") && stderr.contains("platform's own tools"), "{stderr}");
+            assert!(std::fs::read(&built_in).unwrap() == std::fs::read(&out).unwrap(), "{spec} --emit {emit}: not the built-in target's bytes");
+        }
+    }
+    // It writes nothing coil would have to link.
+    let o = package(&dir, &none, &dir.join("app"), &["--target", dir.join("board.toml").to_str().unwrap()]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("`--emit obj` or `--emit lib`"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The number of sections the COFF object `bytes` declares.
 fn coff_sections(bytes: &[u8]) -> usize {
     usize::from(u16::from_le_bytes([bytes[2], bytes[3]]))

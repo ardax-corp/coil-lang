@@ -96,6 +96,19 @@ test("a symlink reads back and resolves") {
     remove_dir_all(root)?;
 }
 
+test("a symlink to a directory goes, the directory stays") {
+    let root = fresh("coil_host_fs_dir_link")?;
+    create_dir(root + "/dir")?;
+    write_text(root + "/dir/kept.txt", "k")?;
+    symlink("dir", root + "/link")?;
+    assert!(read_text(root + "/link/kept.txt")? == "k");
+    remove_file(root + "/link")?;
+    assert!(!exists(root + "/link")?);
+    assert!(exists(root + "/dir/kept.txt")?);
+    assert!(remove_file(root + "/dir").is_err());
+    remove_dir_all(root)?;
+}
+
 test("errors for missing and duplicate paths") {
     let root = fresh("coil_host_fs_errs")?;
     assert!(err_name(metadata(root + "/nope")) == "NotFound");
