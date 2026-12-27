@@ -98,6 +98,37 @@ int main(void) {
   them. Package-start errors come back from `coil_runtime_new` as null and a
   message rather than `exit`.
 
+### A platform's entry point
+
+Some frameworks own `main` and call the program by a name of theirs:
+SDL3's `SDL_main`, Android's `android_main` in a native activity, a
+console SDK's entry. The program defines that entry as an `extern fn`,
+behind `comptime if` where it differs by platform, and no `main`:
+
+```coil
+fn run() {}
+
+comptime if target::os() == "android" {
+    extern fn android_main(ptr app) {
+        run();
+    }
+} else {
+    extern fn SDL_main(int argc, ptr argv) -> int {
+        run();
+        return 0;
+    }
+}
+```
+
+`coil package --emit lib|obj` builds it like any library. A framework
+does not call `coil_runtime_new()`, so the first call of an `extern fn` in
+a process where no runtime was made yet (and no loader runs the program)
+makes one itself, as `coil_runtime_new()` would, and attaches it to the
+calling thread (`em_first` in `rt.coil`'s `export`). Later calls use it;
+a call from another thread that has none attached still fails with
+`coil_last_error()` saying so. Test:
+`package_cli::linked::the_first_call_of_a_platform_entry_starts_the_runtime`.
+
 ## Phase 2a: handles, strings, more parameters, lookup by name
 
 ```c
