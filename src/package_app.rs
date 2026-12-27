@@ -813,6 +813,7 @@ fn shared_library(object: &[u8], kit: Option<&Kit>, link: &LinkInputs, name: &st
 
 /// What the runtime written in Coil needs from a system it has no layer of
 /// its own for (`target::family() == "platform"`).
+#[cfg(not(target_family = "wasm"))]
 const PLATFORM_HEADER: &str = include_str!("coil_platform.h");
 
 /// Where `--emit` writes the header for `output`: beside it, named after it
