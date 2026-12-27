@@ -7297,7 +7297,7 @@ impl Compiler {
     }
 
     /// For a run that starts one test case as a program's `main` (`coil
-    /// test --runtime coil`): a body per case, `__coil_case_<n>` for its
+    /// test`): a body per case, `__coil_case_<n>` for its
     /// body `__zs_test_<n>`
     /// ([`crate::TEST_CASE_WRAPPER`]), that calls it and prints how it
     /// ended last on stdout: [`crate::TEST_CASE_OK`], or
@@ -9108,7 +9108,7 @@ impl Compiler {
                 // compiles as an entry the runtime calls (step 9a).
                 roots.extend(crate::macros::SLAB_HOOKS.into_iter().filter(|h| self.functions.contains_key(*h)).map(str::to_owned));
                 // And the runtime written in Coil's entries, which native
-                // code defines under their C symbols (`--runtime coil`).
+                // code defines under their C symbols.
                 roots.extend(common::runtime_entries().map(|(_, body)| body.to_string()).filter(|h| self.functions.contains_key(h)));
                 roots.extend(common::RUNTIME_BODIES.iter().chain(&common::RUNTIME_THREAD_BODIES).chain(common::RUNTIME_CODE_BODIES).map(|body| body.to_string()).filter(|h| self.functions.contains_key(h)));
                 // And, on wasm32-wasip1, its wasi block's: the C functions it

@@ -8,11 +8,10 @@ accumulators packed across iterations and beat the Rust wrapper.
 ## Reproduce
 
 From the repository root, with the matching coil-stdlib checkout next door,
-a release compiler and its host link kit:
+a release compiler:
 
 ```sh
 cargo build --release --bin coil
-cargo build --release -p coil-rt
 python3 scripts/bench_simd/run.py --json /tmp/simd-samples.json
 ```
 

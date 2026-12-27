@@ -1,7 +1,6 @@
 //! Packaged-app runner: no interpreter, parser or linker. `coil package
 //! --no-aot` appends the program, compiled with the runtime written in Coil,
-//! and this maps its code and runs it. With `--runtime rust` (deprecated) it
-//! appends the program's MIR, which this JITs at start on its own runtime.
+//! and this maps its code and runs it.
 //!
 //! Built for `wasm32-wasip1` it runs the MIR on the interpreter instead, and
 //! the program is not appended but placed in its memory
@@ -45,11 +44,6 @@ fn main() {
     // Keep the marker in the image through LTO and section GC.
     std::hint::black_box(RUNNER_MARKER);
     run_image();
-    coil_native::install_call_stubs();
-    if let Some(panicked) = coil_cli::try_run_embedded_with(coil_native::install_section) {
-        // Q5: language `panic` aborts (exit 1). Uncaught `raise` is Result.Err, exit 0.
-        exit(if panicked { 1 } else { 0 });
-    }
     eprintln!("coil-embed: not a packaged executable (use `coil package` to build one)");
     exit(1);
 }

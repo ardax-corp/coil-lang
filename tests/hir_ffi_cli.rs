@@ -56,7 +56,7 @@ fn check(bin: &str, tmp: &Path, src: &Path) {
         );
     }
     let run = run_coil_runtime(bin, tmp, src, "sum");
-    assert!(run.status.success(), "--runtime coil failed: {}", String::from_utf8_lossy(&run.stderr));
+    assert!(run.status.success(), "the package failed: {}", String::from_utf8_lossy(&run.stderr));
 }
 
 /// `src` packaged on the runtime written in Coil, with the C library of
@@ -76,13 +76,13 @@ fn run_coil_runtime(bin: &str, tmp: &Path, src: &Path, library: &str) -> std::pr
     let out = Command::new(bin)
         .arg("package")
         .arg(src)
-        .args(["--runtime", "coil", "--allow-dload", library, "--link-static"])
+        .args(["--allow-dload", library, "--link-static"])
         .arg(&archive)
         .arg("-o")
         .arg(&app)
         .output()
         .expect("coil package");
-    assert!(out.status.success(), "coil package --runtime coil: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "coil package: {}", String::from_utf8_lossy(&out.stderr));
     Command::new(&app).output().expect("the packaged program")
 }
 
@@ -1144,7 +1144,7 @@ fn main() {
     }
 
     let out = run_coil_runtime(&bin, &tmp, &ok, "fthread");
-    assert!(out.status.success(), "--runtime coil failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "the package failed: {}", String::from_utf8_lossy(&out.stderr));
 
     let bad = tmp.join("foreign_panic.coil");
     std::fs::write(

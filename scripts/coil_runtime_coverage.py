@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""How far `coil package --runtime coil` gets over a set of programs.
+"""How far `coil package` gets over a set of programs.
 
 Usage: coil_runtime_coverage.py <coil> <stdlib src> [files or dirs...]
-(default: examples/). Packages each program with `--runtime coil`, which
-fails naming every runtime entry the program still needs from Rust, and
+(default: examples/). Packages each program, which
+fails naming every runtime entry `rt.coil` has no body for, and
 prints how many programs need each entry and how many need none
 (docs/internals/coil-runtime-aot.md, step 0).
 """
@@ -31,12 +31,12 @@ def programs(paths):
 
 
 def check(coil, stdlib, src, tmp):
-    """What packaging `src` with `--runtime coil` still needs: a set of
+    """What packaging `src` still needs: a set of
     names, None when nothing, or "failed" when it did not compile."""
     out = Path(tmp) / src.stem / "app"
     out.parent.mkdir(parents=True, exist_ok=True)
     p = subprocess.run(
-        [coil, "package", "--runtime", "coil", "--no-build-cache", "-A", "--root", stdlib, src, "-o", out],
+        [coil, "package", "--no-build-cache", "-A", "--root", stdlib, src, "-o", out],
         capture_output=True, text=True, timeout=600)
     lines = p.stderr.splitlines()
     if p.returncode == 0:

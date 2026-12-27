@@ -51,8 +51,8 @@ pub fn set_wide_twins(on: bool) {
     WIDE_TWINS.with(|c| c.set(on));
 }
 
-/// The program is an AOT executable that links the runtime written in Coil
-/// (`coil package --runtime coil`, docs/internals/coil-runtime-aot.md): the
+/// The program carries the runtime written in Coil
+/// (docs/internals/coil-runtime-aot.md): the
 /// pipeline takes in its module ([`crate::macros::RT_MODULE`]) and keeps
 /// the bodies of its entries ([`common::RUNTIME_ENTRIES`]).
 pub fn set_coil_runtime(on: bool) {
@@ -96,7 +96,7 @@ pub fn start_raw_capture() {
 pub fn without_native_capture<R>(f: impl FnOnce() -> R) -> R {
     // A nested compiler (for example a user macro) chooses its own
     // strategy. Restore both parts of the parent even on unwind.
-    // It runs on the Rust runtime.
+    // It runs on `machine`.
     struct Restore(Option<Capture>, common::MemoryStrategy, bool);
     impl Drop for Restore {
         fn drop(&mut self) {

@@ -7,7 +7,7 @@ name: CI extended
 #              count at each safepoint, `Heap::rc_check`; rc-check-gc and
 #              rc-check-arena under those strategies), auto-par, mir-opt,
 #              mir-verify, mir-parked, clone-budget-0, memory-arena, memory-gc,
-#              coil-runtime (`--runtime coil` against `--runtime rust`), and the
+#              coil-runtime (packaged programs against the interpreter), and the
 #              debug O0 and leak-smoke cells. Windows: the corpus-wide tests
 #              (HIR and the `coil fmt` round trip). macOS: rc-check (only with `macos`).
 #   macos      macOS (aarch64): the workspace suite with the corpus-wide
@@ -110,7 +110,7 @@ jobs:
     runs-on: ubuntu-latest
     # rc-check walks the heap at every safepoint: its cases get a 1200 s
     # wall limit instead of 600 s.
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

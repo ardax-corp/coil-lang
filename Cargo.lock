@@ -490,6 +490,7 @@ dependencies = [
 name = "coil-load"
 version = "0.1.0"
 dependencies = [
+ "coil-build-id",
  "coil-cli",
  "coil-native",
  "libc",
@@ -541,15 +542,6 @@ dependencies = [
  "rustc-hash",
  "sha2",
  "target-lexicon",
-]
-
-[[package]]
-name = "coil-rt"
-version = "0.1.0"
-dependencies = [
- "coil-build-id",
- "coil-cli",
- "machine",
 ]
 
 [[package]]

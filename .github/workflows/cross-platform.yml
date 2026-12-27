@@ -13,7 +13,6 @@ on:
       - scripts/kit_link.py
       - scripts/kit_hello.coil
       - scripts/build_lld.sh
-      - scripts/build_runtime.sh
       - scripts/android/**
       - scripts/ios/**
       - src/target.rs

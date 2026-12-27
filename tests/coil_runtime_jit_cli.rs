@@ -1,4 +1,4 @@
-//! `coil FILE --runtime coil` and `coil run X.ccoil --runtime coil`: the
+//! `coil FILE` and `coil run X.ccoil`: the
 //! program runs in process on the runtime written in Coil, compiled with it
 //! as `coil package` links them. Output, status and panic reports are the
 //! packaged executable's.
@@ -29,7 +29,7 @@ fn source(name: &str, source: &str) -> (PathBuf, PathBuf) {
     (dir, file)
 }
 
-/// `coil FILE --runtime coil -- args` of `text`.
+/// `coil FILE -- args` of `text`.
 fn run(name: &str, text: &str, args: &[&str]) -> Output {
     run_flags(name, text, &[], args)
 }
@@ -37,7 +37,7 @@ fn run(name: &str, text: &str, args: &[&str]) -> Output {
 /// [`run`], compiled with `flags` too.
 fn run_flags(name: &str, text: &str, flags: &[&str], args: &[&str]) -> Output {
     let (dir, file) = source(name, text);
-    let out = roots(coil().arg(&file)).args(["-A", "--runtime", "coil"]).args(flags).arg("--").args(args).current_dir(&dir).output().expect("run coil");
+    let out = roots(coil().arg(&file)).args(["-A"]).args(flags).arg("--").args(args).current_dir(&dir).output().expect("run coil");
     let _ = std::fs::remove_dir_all(&dir);
     out
 }
@@ -57,8 +57,7 @@ fn hello_runs() {
     assert_eq!(stdout(&out), "hello, world\n");
 }
 
-/// A panic in a `drop` that a release runs ends the program at once, as on
-/// the Rust runtime: it is reported, the status is 1, and neither the code
+/// A panic in a `drop` that a release runs ends the program at once: it is reported, the status is 1, and neither the code
 /// after it nor a `defer` runs.
 #[test]
 fn a_panic_in_a_drop_ends_the_program() {
@@ -72,15 +71,14 @@ fn a_panic_in_a_drop_ends_the_program() {
     assert!(stderr(&out).contains("panic: drop failed"), "{}", stderr(&out));
 }
 
-/// `-g0` keeps no locations and no names: a panic reads as on the Rust
-/// runtime, with neither.
+/// `-g0` keeps no locations and no names: a panic reads with neither.
 #[test]
 fn a_panic_under_g0_has_no_locations() {
     let text = "fn inner(int x) -> int {\n    if x > 2 {\n        panic(\"boom: x too large\");\n    }\n    return x;\n}\n\n\
                 fn outer(int x) -> int {\n    return inner(x + 1) * 2;\n}\n\n\
                 fn main() {\n    let v: Vec<int> = [1, 2, 3];\n    let i = outer(v[2]);\n}\n";
     let (dir, file) = source("g0", text);
-    let go = |g: &str| roots(coil().arg(&file)).args(["-A", "--runtime", "coil", "-O", "0", g]).env("COIL_BACKTRACE", "1").current_dir(&dir).output().expect("run coil");
+    let go = |g: &str| roots(coil().arg(&file)).args(["-A", "-O", "0", g]).env("COIL_BACKTRACE", "1").current_dir(&dir).output().expect("run coil");
     let (g0, g1) = (go("-g0"), go("-g1"));
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(g0.status.code(), Some(1), "{}", stderr(&g0));
@@ -187,16 +185,14 @@ fn an_archive_runs() {
     let archive = dir.join("app.ccoil");
     let built = roots(coil().arg("compile").arg(&file)).arg("-o").arg(&archive).output().expect("run coil compile");
     assert!(built.status.success(), "{}", stderr(&built));
-    let out = coil().arg("run").arg(&archive).args(["--runtime", "coil"]).output().expect("run coil run");
+    let out = coil().arg("run").arg(&archive).output().expect("run coil run");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert_eq!(stdout(&out), "from the archive\n");
     assert!(stderr(&out).starts_with("panic: done at "), "{}", stderr(&out));
 }
 
-/// `text` compiled to an archive with `flags`, and `coil run` of it (no
-/// `--runtime`) with `run`, twice: compiled, then from the code cache. Both
-/// on the Coil runtime.
+/// `text` compiled to an archive with `flags`, and `coil run` of it with `run`, twice: compiled, then from the code cache.
 fn run_compiled(dir: &std::path::Path, file: &std::path::Path, flags: &[&str], run: &[&str]) -> String {
     let archive = dir.join("app.ccoil");
     let built = roots(coil().arg("compile").arg(file)).args(["-A", "-o"]).arg(&archive).args(flags).output().expect("run coil compile");
@@ -206,7 +202,6 @@ fn run_compiled(dir: &std::path::Path, file: &std::path::Path, flags: &[&str], r
     let go = || {
         let out = coil().arg("run").arg(&archive).args(run).env("XDG_CACHE_HOME", dir.join("cache")).env("COIL_NATIVE_STATS", "1").output().expect("run coil run");
         assert!(out.status.success(), "{}", stderr(&out));
-        assert!(!stderr(&out).contains("on the Rust runtime"), "{}", stderr(&out));
         out
     };
     let (first, second) = (go(), go());
@@ -264,59 +259,18 @@ fn an_archive_with_a_strategy_of_its_own_runs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// What the Coil runtime cannot run stops before it starts, and says how to
-/// run it: a C library it would have to open.
+/// A program that calls a C library the grants do not open, or that is
+/// nowhere, stops before it starts, and says which.
 #[test]
-fn what_it_cannot_run_is_refused() {
-    let text = "extern \"m_nowhere\" {\n    fn nowhere(int x) -> int;\n}\n\nfn main() {\n    let _ = nowhere(1);\n}\n";
-    let out = run_flags("refused", text, &["--allow-dload", "m_nowhere"], &[]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(stdout(&out).is_empty());
-    let err = stderr(&out);
-    assert!(err.contains("without `--runtime coil`"), "{err}");
-}
-
-/// Without `--runtime`, a program the Coil runtime refuses runs on the Rust
-/// runtime after a note that says why, and its warnings show once. (The
-/// Rust runtime then refuses to load the library, which is not pinned: its
-/// panic shows the run got there.)
-#[test]
-fn a_refused_program_falls_back_with_a_note() {
-    let text = "use io::{stdout, write};\nuse string::to_bytes;\n\nextern \"m_nowhere\" {\n    fn nowhere(int x) -> int;\n}\n\n\
-                fn main() {\n    write(stdout(), to_bytes(\"ran\\n\"));\n    if false {\n        let _ = nowhere(1);\n    }\n}\n";
-    let (dir, file) = source("fallback", text);
-    let out = roots(coil().arg(&file)).args(["-A", "--allow-dload", "m_nowhere", "--no-build-cache"]).current_dir(&dir).output().expect("run coil");
-    let _ = std::fs::remove_dir_all(&dir);
-    let err = stderr(&out);
-    assert_eq!(out.status.code(), Some(1), "{err}");
-    assert!(err.contains("note: running on the Rust runtime: "), "{err}");
-    assert!(err.contains("FFI library `m_nowhere`"), "{err}");
-    assert_eq!(err.matches("unused `Result` value").count(), 1, "{err}");
-}
-
-/// The Coil runtime is the default; `--runtime rust` warns that the Rust
-/// runtime is deprecated.
-#[test]
-fn the_coil_runtime_is_the_default() {
-    let (dir, file) = source("default", "use io::sync::println;\n\nfn main() {\n    let _ = println(\"hi\");\n}\n");
-    let go = |flags: &[&str]| roots(coil().arg(&file)).arg("--no-build-cache").args(flags).env("COIL_NATIVE_STATS", "1").current_dir(&dir).output().expect("run coil");
-    let default = go(&[]);
-    let rust = go(&["--runtime", "rust"]);
-    let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!((stdout(&default), stdout(&rust)), ("hi\n".to_string(), "hi\n".to_string()));
-    assert!(stderr(&default).contains("functions compiled on the Coil runtime"), "{}", stderr(&default));
-    assert!(!stderr(&default).contains("deprecated"), "{}", stderr(&default));
-    assert!(stderr(&rust).contains("`--runtime rust` is deprecated"), "{}", stderr(&rust));
-    assert!(!stderr(&rust).contains("on the Coil runtime"), "{}", stderr(&rust));
-}
-
-/// The flag is for native code: the interpreter has no runtime to pick.
-#[test]
-fn the_interpreter_takes_no_runtime() {
-    let (dir, file) = source("mir", "fn main() {}\n");
-    let out = roots(coil().arg(&file)).args(["--mir", "--runtime", "coil"]).output().expect("run coil");
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(!out.status.success());
+fn a_missing_c_library_stops_the_start() {
+    let text = "use io::sync::println;\n\nextern \"m_nowhere\" {\n    fn nowhere(int x) -> int;\n}\n\nfn main() {\n    let _ = println(\"ran\");\n    let _ = nowhere(1);\n}\n";
+    for flags in [&["--allow-dload", "m_nowhere"][..], &["--dload-trusted", "m_nowhere", "--allow-dload", "m_nowhere"]] {
+        let out = run_flags("refused", text, flags, &[]);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(stdout(&out).is_empty());
+        assert!(err.starts_with("error: ") && err.contains("m_nowhere"), "{err}");
+    }
 }
 
 /// A second run of the same source takes the module from the code cache,
@@ -328,7 +282,7 @@ fn a_second_run_takes_the_cached_module() {
     let cache = dir.join("cache");
     let go = |extra: &[&str], last: &str| {
         let mut cmd = coil();
-        roots(cmd.arg(&file)).args(["-A", "--runtime", "coil"]).args(extra).args(["--", last]);
+        roots(cmd.arg(&file)).args(["-A"]).args(extra).args(["--", last]);
         cmd.env("XDG_CACHE_HOME", &cache).env("COIL_NATIVE_STATS", "1").current_dir(&dir).output().expect("run coil")
     };
     let first = go(&[], "one");
@@ -360,7 +314,7 @@ fn a_new_program_takes_the_functions_of_earlier_ones() {
     let go = |name: &str, says: &str| {
         let file = dir.join(name);
         std::fs::write(&file, text(says)).unwrap();
-        let out = roots(coil().arg(&file)).args(["--runtime", "coil"]).env("XDG_CACHE_HOME", &cache).env("COIL_BACKTRACE", "1").env("COIL_NATIVE_STATS", "1").current_dir(&dir).output().expect("run coil");
+        let out = roots(coil().arg(&file)).env("XDG_CACHE_HOME", &cache).env("COIL_BACKTRACE", "1").env("COIL_NATIVE_STATS", "1").current_dir(&dir).output().expect("run coil");
         let said = stderr(&out);
         assert_eq!(stdout(&out), format!("{says}\n20\n25\n"), "{said}");
         assert_eq!(out.status.code(), Some(1), "{said}");
@@ -382,11 +336,11 @@ fn a_new_program_takes_the_functions_of_earlier_ones() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `coil test` runs each case as a program on the Coil
-/// runtime: the report (passes, an `Err`'s text, a panic, the output shown)
-/// is the Rust runtime's.
+/// `coil test` runs each case as a program of its own: the report has the
+/// passes, an `Err`'s text, a panic and the output shown, and a file that
+/// cannot start fails its cases with the reason.
 #[test]
-fn coil_test_reports_as_on_the_rust_runtime() {
+fn coil_test_reports_each_case() {
     let text = "use io::sync::println;\nuse tests::assert;\n\nstatic let seen: Vec<int> = Vec::new();\n\n\
                 fn add(int a, int b) -> int {\n    return a + b;\n}\n\n\
                 test(\"adds\") {\n    seen.push(1);\n    assert!(add(1, 2) == 3);\n    let _ = println(\"adds ran\");\n}\n\n\
@@ -394,21 +348,26 @@ fn coil_test_reports_as_on_the_rust_runtime() {
                 test(\"panics\") {\n    let v: Vec<int> = Vec::new();\n    let _ = println(\"before\");\n    let _ = v[3];\n}\n\n\
                 test(\"own statics\") {\n    assert!(seen.len() <= 1);\n}\n";
     let (dir, file) = source("coil_test", text);
-    let go = |runtime: &[&str]| {
+    let go = |file: &std::path::Path, flags: &[&str]| {
         let mut cmd = coil();
         cmd.arg("test");
-        roots(&mut cmd).arg(&file).args(["--seed", "7", "--show-output"]).args(runtime);
+        roots(&mut cmd).arg(file).args(["--seed", "7", "--show-output"]).args(flags);
         cmd.current_dir(&dir).output().expect("run coil test")
     };
-    let rust = go(&["--runtime", "rust"]);
-    let coil = go(&[]);
+    let out = go(&file, &[]);
+    let nowhere = dir.join("nowhere.coil");
+    std::fs::write(&nowhere, "extern \"m_nowhere\" {\n    fn nowhere(int x) -> int;\n}\n\ntest(\"calls C\") {\n    let _ = nowhere(1);\n}\n").unwrap();
+    let refused = go(&nowhere, &["--allow-dload", "m_nowhere", "--dload-trusted", "m_nowhere"]);
     let _ = std::fs::remove_dir_all(&dir);
-    // `coil test` reports on stderr; the time a run took is its own.
-    let report = |out: &Output| stderr(out).lines().filter(|l| !l.starts_with("test result")).map(str::to_owned).collect::<Vec<_>>().join("\n");
-    assert_eq!(coil.status.code(), Some(1), "{}", stderr(&coil));
-    assert_eq!(report(&coil), report(&rust));
-    assert!(stderr(&coil).contains("failed: Assertion: 'add(1, 2) == 4' failed"), "{}", stderr(&coil));
-    assert!(stderr(&coil).contains("test result: FAILED. 2 passed; 2 failed; 4 total"), "{}", stderr(&coil));
+    // `coil test` reports on stderr.
+    let said = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    for part in ["failed: Assertion: 'add(1, 2) == 4' failed", "adds ran", "before", "panic: index out of bounds", "test result: FAILED. 2 passed; 2 failed; 4 total"] {
+        assert!(said.contains(part), "no `{part}` in: {said}");
+    }
+    let said = stderr(&refused);
+    assert_eq!(refused.status.code(), Some(1), "{said}");
+    assert!(said.contains("the Coil runtime cannot run it: ") && said.contains("m_nowhere"), "{said}");
 }
 
 /// `coil test --coverage` counts the lines a case runs, also of a case that

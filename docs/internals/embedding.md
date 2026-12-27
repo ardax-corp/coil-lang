@@ -72,7 +72,7 @@ int main(void) {
   tuple, an enum or a function has no C form here. The signature is a
   `common::ExportSig`, packed into one word the C entry passes.
 - **Code.** `coil_native::aot` takes `AotEntryPoints`: `main` (the object
-  defines `main`, calling `coil_rt_main`, only when the program has one) and
+  defines `main` only when the program has one) and
   the exports. Each export is a C function of its name whose body is the
   callback thunk's (`thunk_body`) calling `coil_native_export` with the
   `ExportSig` word instead of `coil_native_callback`. The object also
@@ -87,10 +87,8 @@ int main(void) {
   `Driver::export_call`. With
   no runtime attached, or while that runtime runs another call, it returns 0
   and records why (`coil_last_error`); it never aborts.
-- **Lifecycle** (`coil-rt`): `coil_runtime_new` installs the linked code
-  (once per process; later runtimes share it, phase 3), starts the package without
-  running a `main` (`coil_cli::start_linked_package`, `Embedded::start`: the
-  start body runs only the startup in a library) and attaches the runtime to
+- **Lifecycle** (`rt.coil`): `coil_runtime_new` starts the program without
+  running a `main` (the start body runs only the startup in a library) and attaches the runtime to
   the calling thread. `coil_thread_attach` / `coil_thread_detach` move it;
   the host keeps one thread in it at a time. `coil_runtime_free` runs the
   remaining finalizers, joins the program's threads and stops the workers.
@@ -171,10 +169,7 @@ coil_thread_attach(b);  add(1);              /* b's own */
 coil_runtime_free(a);                        /* a's handles released, drops run */
 ```
 
-- **Several runtimes.** `coil_runtime_new` may run any number of times. The
-  linked code installs once (`INSTALLED` in `coil-rt`); the first runtime
-  keeps the native code (`embed::LINKED_CODE`) and later ones start on the
-  same (`native::install_shared_for_next_run`). Each has its own heap,
+- **Several runtimes.** `coil_runtime_new` may run any number of times. Each has its own heap,
   statics, finalizers and handles. A runtime's calls run on the thread it is
   attached to; the host keeps one thread in a runtime at a time.
 - **Handles per runtime.** `embed::RUNTIMES` holds each runtime's table by
@@ -392,12 +387,11 @@ those buffers keep their existing allocation paths. Use
 Guarded stacks require OS protection. Neither interface replaces the
 collectors or the compiler's ownership rules.
 
-### The two runtimes
+### The runtime in the library
 
 The library holds the runtime written in Coil
-([coil-runtime-aot.md](coil-runtime-aot.md)); `--runtime rust` puts a copy of
-`libcoil.a` in it instead. The header and the behaviour are the same. Of a host's chunk allocator the Coil runtime asks for 17 times 64 KiB at a
-time, which holds 16 aligned chunks wherever it starts; at the end of the
+([coil-runtime-aot.md](coil-runtime-aot.md)). Of a host's chunk allocator it
+asks for 17 times 64 KiB at a time, which holds 16 aligned chunks wherever it starts; at the end of the
 runtime all of it goes back.
 
 ## Phase 6: building for a host, and native debuggers

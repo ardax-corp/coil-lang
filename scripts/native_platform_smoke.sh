@@ -105,7 +105,7 @@ want="$("$coil" --no-build-cache --mir --root "$stdlib" "$work/app.coil")"
 aot() {
     local out="$1" said
     shift
-    said="$(env "$@" "$coil" package --runtime "$runtime" --root "$stdlib" "$work/app.coil" -o "$out" 2>&1)"
+    said="$(env "$@" "$coil" package --root "$stdlib" "$work/app.coil" -o "$out" 2>&1)"
     echo "$said"
     if [[ "$said" == *"packaging the JIT runner"* ]]; then
         echo "::error::coil package fell back to the JIT runner"
@@ -113,12 +113,8 @@ aot() {
     fi
 }
 
-runtime=coil
 aot "$work/aot$ext"
 check "AOT executable" "$work/aot$ext"
-runtime=rust
-aot "$work/aot-rust$ext" "COIL_RT_LIB=$bin/libcoil.a"
-check "AOT executable on the Rust runtime" "$work/aot-rust$ext"
 
 # What ships must run where no toolchain is installed: every test above has
 # MSYS2's or Homebrew's libraries in reach.
@@ -141,37 +137,20 @@ standalone() {
     fi
 }
 standalone "$work/aot$ext"
-standalone "$work/aot-rust$ext"
 standalone "$work/runner$ext"
 standalone "$coil"
 if [[ -n "$ext" ]]; then
     check "AOT executable with only Windows on PATH" env PATH="$(cygpath -u "$WINDIR")/System32" "$work/aot$ext"
 fi
 
-# As a release archive ships it: `libcoil.a` beside `coil`, no COIL_RT_LIB.
-mkdir "$work/shipped"
-cp "$coil" "$work/shipped/coil$ext"
-cp "$bin/libcoil.a" "$work/shipped/libcoil.a"
-release_coil="$coil"
-coil="$work/shipped/coil$ext"
-said="$(env -u COIL_RT_LIB "$coil" package --runtime rust --root "$stdlib" "$work/app.coil" -o "$work/shipped-aot$ext" 2>&1)"
-echo "$said"
-if [[ "$said" != *shipped*libcoil.a* ]]; then
-    echo "::error::coil package did not link the libcoil.a beside it"
-    exit 1
-fi
-check "AOT executable from the runtime beside coil" "$work/shipped-aot$ext"
-coil="$release_coil"
-
-# A `coil` copied on its own: the runtime inside it, with none beside it,
-# and the one written in Coil compiled in it too.
+# As a release ships it: `coil` with the runtime compiled in it.
 mkdir "$work/release"
 cp "$coil" "$work/release/coil$ext"
 "$coil" targets --write-runtime "$work/release/runtime.mir"
-"$(command -v python3 || command -v python)" scripts/embed_runtime.py "$work/release/coil$ext" "$bin/libcoil.a" "$work/release/runtime.mir"
+"$(command -v python3 || command -v python)" scripts/embed_runtime.py "$work/release/coil$ext" "$work/release/runtime.mir"
 coil="$work/release/coil$ext"
 aot "$work/embedded$ext" "XDG_CACHE_HOME=$work/cache"
-check "AOT executable from the embedded runtime" "$work/embedded$ext"
+check "AOT executable from the carried runtime" "$work/embedded$ext"
 XDG_CACHE_HOME="$work/carried-cache" "$coil" --root "$stdlib" "$work/app.coil"
 if compgen -G "$work/carried-cache/coil/runtime/*.mir" > /dev/null; then
     echo "::error::coil compiled the runtime it carries again"

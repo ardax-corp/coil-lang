@@ -12,7 +12,7 @@ hand-written call trampoline, no libffi.
 
 Goal: every call an `extern` block (or an `extern fn(...)` value) makes, in
 every engine that can make one, goes through Coil's own C calling-convention
-code, so `machine` (and with it `coil-rt` / `libcoil.a`) no longer depends on
+code, so `machine` no longer depends on
 libffi. The `coil-ffi` package (its own `coilffi.c` shim with libffi and
 `dlopen`, for signatures built at run time) stays as it is: it is a separate
 library a program opts into, not part of the runtime.
@@ -118,8 +118,7 @@ the runtime has (besides the link itself).
   against 905 KB on that path, libffi part of the difference). The windows-gnu
   trap-stub machinery (#2907) goes too.
 - **Build and cross targets.** `libffi-sys` compiles C with the target's C
-  compiler for every runtime library we ship (`libcoil.a`, the `targets/`
-  kits). Without it the runtime builds with `cargo build --target` alone.
+  compiler for every build of `coil` we ship. Without it the runtime builds with `cargo build --target` alone.
 - **No libffi closures.** Callbacks become Cranelift thunks, as compiled code
   already has them.
 

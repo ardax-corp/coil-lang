@@ -84,16 +84,15 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 |-------|------|
 | `parser` | Pratt parser and AST |
 | `compiler` | HM typechecker, HIR (optimizations, layout plan), MIR (HIR → SSA, passes, archive format), pipeline |
-| `machine` | Runtime: driver, heap (counts, cycle collector), tasks, reactor, FFI (calls through the native engine's Cranelift stubs), host natives, the native ABI |
+| `machine` | The Rust runtime, of the MIR interpreter, `coil test --engine` and the wasm runner (programs run on `compiler/src/prelude/rt.coil`, [coil-runtime-aot.md](coil-runtime-aot.md)): driver, heap (counts, cycle collector), tasks, reactor, FFI (calls through the native engine's Cranelift stubs), host natives, the native ABI |
 | `coil-native` | MIR to Cranelift, JIT and AOT objects |
 | `coil-mir-interp` | The MIR interpreter |
-| `coil-rt` | The Rust runtime `coil package --runtime rust` links (`libcoil.a`); the default one is `compiler/src/prelude/rt.coil` |
 | `common` | Values, archive format, host native table, startup ops, debug tables |
 | `coil-simd` | Stable SIMD helpers (`std::arch`) for numeric / byte kernels |
-| `coil-cli` | Shared CLI helpers: archive load, execute, git-style dispatch (`run_linked_package`, `try_run_embedded_with` for packaged apps) |
+| `coil-cli` | Shared CLI helpers: archive load, execute, git-style dispatch (`embedded_image` for packaged apps) |
 | `coil-args` | Shared clap flag groups (host grants, module roots, opt level) for `coil` and its helper binaries |
 | `reporting` | Diagnostics rendering (ariadne) |
-| `coil-embed` | Runner for packaged apps (`coil package --no-aot`): maps the compiled program after it and runs it (`--runtime rust`: JITs its MIR). Not an embedding library. |
+| `coil-embed` | Runner for packaged apps (`coil package --no-aot`): maps the compiled program after it and runs it. Not an embedding library. |
 
 `coil package` links an AOT executable by default, with the archive in its object; `--emit obj|lib` stops before that link; `--no-aot` appends the compiled program to the `coil-embed` runner. A host application links `--emit lib`'s library or loads a `.ccoil` with `coil-load` ([embedding.md](embedding.md)).
 

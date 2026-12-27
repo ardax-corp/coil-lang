@@ -26,8 +26,6 @@ own), or a C host opens it with `dlopen`.
   `liblog.so` naming what bionic exports at API 28, made by
   `scripts/build_target_kit.py` from bionic's symbol maps (pinned to an
   Android release, by hash) and lld. The device's own libraries are loaded.
-- **The Rust runtime is not built for Android**: `--runtime rust` has no
-  library in the kit.
 
 ## How the runtime differs on bionic
 

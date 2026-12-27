@@ -1,3 +1,4 @@
+// @skip coil-runtime prints which slots its lists took, and the interpreter's own objects take some too
 // Run with --allow-memory and --memory bump or --memory recycle.
 // Layout IDs from common/src/memory.rs name next (12), end (13), free (14),
 // cursor stride (15), free link (16) and the instance size class (42).

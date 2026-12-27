@@ -261,6 +261,18 @@ fn package_fib_embedded_run_prints_55() {
     let _ = std::fs::remove_file(&out);
 }
 
+#[test]
+fn an_executable_needs_a_main() {
+    let dir = std::env::temp_dir().join(format!("coil_pack_no_main_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("shapes.coil");
+    std::fs::write(&file, "fn side() -> int {\n    return 4;\n}\n").expect("write source");
+    let out = Command::new(env!("CARGO_BIN_EXE_coil")).arg("package").arg(&file).arg("-o").arg(dir.join("app")).output().expect("spawn coil");
+    let _ = std::fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("has no `main`"), "{err}");
+}
+
 /// Only `coil-embed` can run a package: the full `coil` never reads an
 /// embedded program, so packaging with it as the runner must fail.
 #[test]
@@ -593,41 +605,6 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Build `libcoil.a` in the same private target directory and profile
-/// as [`build_matching_coil_embed`], for AOT packages (`COIL_RT_LIB`). Built
-/// once per test process, like the runner (#2303).
-fn build_matching_coil_rt(coil_bin: &Path) -> PathBuf {
-    static RT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    RT.get_or_init(|| build_coil_rt_once(coil_bin)).clone()
-}
-
-fn build_coil_rt_once(coil_bin: &Path) -> PathBuf {
-    let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/package-cli-embed");
-    let profile_dir = coil_profile_dir(coil_bin);
-    let mut args = coil_embed_build_args(&target_dir, &profile_dir);
-    let at = args.iter().position(|a| a == "coil-embed").expect("package arg");
-    args[at] = "coil-rt".into();
-    let mut cargo = Command::new("cargo");
-    cargo.args(&args);
-    // A section per function, as `scripts/build_runtime.sh` builds it there:
-    // the windows-gnu target has none.
-    let mut output = target_dir;
-    if cfg!(all(windows, target_env = "gnu")) {
-        // An explicit target keeps RUSTFLAGS off host build scripts. The
-        // compiler linked into machine's slab builder overflows MinGW
-        // relocations when every function gets its own section.
-        let host = Command::new("rustc").args(["--print", "host-tuple"]).output().expect("rustc host");
-        assert!(host.status.success());
-        let triple = std::str::from_utf8(&host.stdout).unwrap().trim();
-        cargo.args(["--target", triple]).env("RUSTC_BOOTSTRAP", "1").env("RUSTFLAGS", "-Zfunction-sections=yes");
-        output.push(triple);
-    }
-    let status = cargo.status().expect("spawn cargo build -p coil-rt");
-    let lib = output.join(&profile_dir).join("libcoil.a");
-    assert!(status.success() && lib.is_file(), "libcoil.a missing at {}", lib.display());
-    lib
-}
-
 /// `libcoil_load.a` built for the profile `coil_bin` was built with: the
 /// runtime library of a host that loads `.ccoil` programs.
 fn build_matching_coil_load(coil_bin: &Path) -> PathBuf {
@@ -661,7 +638,6 @@ fn assert_linked_native_code(package: &std::process::Output) {
 fn aot_package_matches_the_jit_runner() {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
     let embed = build_matching_coil_embed(Path::new(&bin));
-    let rt = build_matching_coil_rt(Path::new(&bin));
     let dir = std::env::temp_dir().join(format!("coil_aot_pack_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -694,7 +670,7 @@ fn main() {
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
         }
-        cmd.arg(&entry).arg("-o").arg(out).args(extra).env("COIL_RT_LIB", &rt);
+        cmd.arg(&entry).arg("-o").arg(out).args(extra);
         let o = cmd.output().expect("spawn coil package");
         assert!(o.status.success(), "package failed: {}", String::from_utf8_lossy(&o.stderr));
         String::from_utf8_lossy(&o.stderr).into_owned()
@@ -710,14 +686,6 @@ fn main() {
     assert_eq!(String::from_utf8_lossy(&jit_run.stderr), String::from_utf8_lossy(&aot_run.stderr));
     assert_eq!(jit_run.status.code(), aot_run.status.code());
     assert!(String::from_utf8_lossy(&aot_run.stderr).contains("index out of bounds"));
-    // The Rust runtime does the same, and tells of the native code it ran.
-    let _ = package(&aot, &["--runtime", "rust"]);
-    let mut stats = Command::new(&aot);
-    stats.env("COIL_NATIVE_STATS", "1");
-    let stats = run_command_with_timeout(stats, RUN_SECS);
-    let err = String::from_utf8_lossy(&stats.stderr);
-    // Every body compiled: the driver runs the whole program.
-    assert!(err.lines().any(|l| l == "native: the driver ran the program"), "stats: {err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -728,7 +696,6 @@ fn main() {
 #[test]
 fn aot_package_runs_task_cancellation() {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
-    let rt = build_matching_coil_rt(Path::new(&bin));
     let dir = std::env::temp_dir().join(format!("coil_aot_cancel_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -745,7 +712,7 @@ fn aot_package_runs_task_cancellation() {
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
-    let package = cmd.arg(&entry).arg("-o").arg(&exe).env("COIL_RT_LIB", &rt).output().expect("spawn coil package");
+    let package = cmd.arg(&entry).arg("-o").arg(&exe).output().expect("spawn coil package");
     assert_linked_native_code(&package);
     let run = run_with_timeout(&exe, RUN_SECS);
     assert!(run.status.success(), "stderr: {}", String::from_utf8_lossy(&run.stderr));
@@ -763,7 +730,6 @@ fn aot_package_runs_task_cancellation() {
 fn aot_package_runs_signal_handlers() {
     use std::io::{BufRead, BufReader, Read};
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
-    let rt = build_matching_coil_rt(Path::new(&bin));
     let dir = std::env::temp_dir().join(format!("coil_aot_signals_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -797,7 +763,7 @@ fn main() {
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
-    cmd.arg(&entry).arg("-o").arg(&exe).env("COIL_RT_LIB", &rt);
+    cmd.arg(&entry).arg("-o").arg(&exe);
     let package = cmd.output().expect("spawn coil package");
     assert_linked_native_code(&package);
     let mut child = Command::new(&exe)
@@ -842,7 +808,6 @@ fn main() {
 #[test]
 fn aot_package_is_the_same_on_every_compile() {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
-    let rt = build_matching_coil_rt(Path::new(&bin));
     let dir = std::env::temp_dir().join(format!("coil_aot_same_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -857,7 +822,7 @@ fn aot_package_is_the_same_on_every_compile() {
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
         }
-        cmd.arg(&entry).arg("-o").arg(&out).env("COIL_RT_LIB", &rt);
+        cmd.arg(&entry).arg("-o").arg(&out);
         let o = cmd.output().expect("spawn coil package");
         assert_linked_native_code(&o);
         without_link_time_stamp(std::fs::read(&out).unwrap())
@@ -891,7 +856,6 @@ fn without_link_time_stamp(mut image: Vec<u8>) -> Vec<u8> {
 fn aot_package_starts_as_the_jit_runner_does() {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
     let embed = build_matching_coil_embed(Path::new(&bin));
-    let rt = build_matching_coil_rt(Path::new(&bin));
     let dir = std::env::temp_dir().join(format!("coil_aot_start_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -928,7 +892,7 @@ fn main() { let _ = a; }
             for root in compiler::Pipeline::workspace_language_extra_roots() {
                 cmd.arg("--root").arg(root);
             }
-            cmd.arg(&entry).arg("-o").arg(out).args(extra).env("COIL_RT_LIB", &rt);
+            cmd.arg(&entry).arg("-o").arg(out).args(extra);
             let o = cmd.output().expect("spawn coil package");
             assert!(o.status.success(), "{name}: package failed: {}", String::from_utf8_lossy(&o.stderr));
             String::from_utf8_lossy(&o.stderr).into_owned()
@@ -977,7 +941,6 @@ fn coil_embed_resolves_no_vm() {
 fn a_package_runs_a_body_of_many_parameters() {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
     let embed = build_matching_coil_embed(Path::new(&bin));
-    let rt = build_matching_coil_rt(Path::new(&bin));
     let dir = std::env::temp_dir().join(format!("coil_many_params_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -999,7 +962,7 @@ fn a_package_runs_a_body_of_many_parameters() {
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
         }
-        let made = cmd.arg(&entry).arg("-o").arg(&out).args(extra).env("COIL_RT_LIB", &rt).output().expect("spawn coil package");
+        let made = cmd.arg(&entry).arg("-o").arg(&out).args(extra).output().expect("spawn coil package");
         assert!(made.status.success(), "{extra:?}: {}", String::from_utf8_lossy(&made.stderr));
         let run = run_with_timeout(&out, RUN_SECS);
         assert_eq!(String::from_utf8_lossy(&run.stdout), "153\n", "{extra:?}");
@@ -1013,7 +976,6 @@ fn a_package_runs_a_body_of_many_parameters() {
 #[test]
 fn aot_package_sees_its_arguments() {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
-    let rt = build_matching_coil_rt(Path::new(&bin));
     let dir = std::env::temp_dir().join(format!("coil_aot_argv_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1029,7 +991,7 @@ fn aot_package_sees_its_arguments() {
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
-    cmd.arg(&entry).arg("-o").arg(&out).env("COIL_RT_LIB", &rt);
+    cmd.arg(&entry).arg("-o").arg(&out);
     let o = cmd.output().expect("spawn coil package");
     assert_linked_native_code(&o);
     let mut run = Command::new(&out);
@@ -1045,7 +1007,6 @@ fn aot_package_sees_its_arguments() {
 #[test]
 fn aot_package_strips_symbols_as_asked() {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
-    let rt = build_matching_coil_rt(Path::new(&bin));
     let dir = std::env::temp_dir().join(format!("coil_aot_strip_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1059,7 +1020,7 @@ fn aot_package_strips_symbols_as_asked() {
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
         }
-        cmd.arg(&entry).arg("-o").arg(&out).args(extra).env("COIL_RT_LIB", &rt);
+        cmd.arg(&entry).arg("-o").arg(&out).args(extra);
         let o = cmd.output().expect("spawn coil package");
         assert_linked_native_code(&o);
         let run = run_with_timeout(&out, RUN_SECS);
@@ -1078,7 +1039,6 @@ fn aot_package_strips_symbols_as_asked() {
 #[test]
 fn aot_package_takes_a_target_cpu() {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
-    let rt = build_matching_coil_rt(Path::new(&bin));
     let dir = std::env::temp_dir().join(format!("coil_aot_target_cpu_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1094,7 +1054,7 @@ fn aot_package_takes_a_target_cpu() {
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
         }
-        cmd.arg(&entry).arg("-o").arg(out).args(extra).env("COIL_RT_LIB", &rt);
+        cmd.arg(&entry).arg("-o").arg(out).args(extra);
         cmd.output().expect("spawn coil package")
     };
     for extra in [&[][..], &["--target-cpu", "baseline"], &["--target-cpu", "native"]] {
@@ -1111,37 +1071,6 @@ fn aot_package_takes_a_target_cpu() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A program with no FFI call links none of the Rust runtime's FFI code: the
-/// link drops the functions nothing reaches. On windows-gnu that takes lld
-/// and a runtime built with a section per function (`--gc-sections` under
-/// GNU ld keeps every function there: it keeps every `.pdata` entry).
-#[test]
-fn aot_package_drops_unreached_runtime_code() {
-    let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
-    let rt = build_matching_coil_rt(Path::new(&bin));
-    let dir = std::env::temp_dir().join(format!("coil_aot_gc_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let entry = dir.join("app.coil");
-    std::fs::write(&entry, "use io::sync::println;\nfn main() {\n    let _ = println(\"no ffi\");\n}\n").unwrap();
-    let out = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
-    let mut cmd = Command::new(&bin);
-    cmd.arg("package");
-    for root in compiler::Pipeline::workspace_language_extra_roots() {
-        cmd.arg("--root").arg(root);
-    }
-    // The default keeps the symbol table, which names every function the
-    // executable keeps, and drops the debug info, which names the rest too.
-    cmd.arg(&entry).arg("-o").arg(&out).args(["--runtime", "rust"]).env("COIL_RT_LIB", &rt);
-    assert_linked_native_code(&cmd.output().expect("spawn coil package"));
-    let run = run_with_timeout(&out, RUN_SECS);
-    assert_eq!(String::from_utf8_lossy(&run.stdout), "no ffi\n");
-    let image = std::fs::read(&out).unwrap();
-    // `machine::ffi::call::prepare_cif`: reached only through `coil_ffi_link`.
-    assert!(!image.windows(11).any(|w| w == b"prepare_cif"), "a program with no FFI call links the runtime's FFI code");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// `--link-static` links an `extern` block's library into the AOT
 /// executable: it runs with no shared library anywhere, and the interpreter runner
 /// cannot take one. Every library linked and every call direct (a
@@ -1150,7 +1079,6 @@ fn aot_package_drops_unreached_runtime_code() {
 #[test]
 fn aot_package_links_extern_libraries_statically() {
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
-    let rt = build_matching_coil_rt(Path::new(&bin));
     let dir = std::env::temp_dir().join(format!("coil_aot_static_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1177,7 +1105,7 @@ fn aot_package_links_extern_libraries_statically() {
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
         }
-        cmd.arg(&entry).arg("-o").arg(out).args(["--allow-dload", "sum", "--dload-trusted", "sum"]).args(extra).env("COIL_RT_LIB", &rt);
+        cmd.arg(&entry).arg("-o").arg(out).args(["--allow-dload", "sum", "--dload-trusted", "sum"]).args(extra);
         cmd.output().expect("spawn coil package")
     };
     let exe = dir.join("app");
@@ -1206,7 +1134,6 @@ mod linked {
     /// `coil package` of `src` with `args`, for the tests of what it writes.
     fn package_to(dir: &Path, out: &Path, src: &str, args: &[&str]) -> std::process::Output {
         let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
-        let rt = build_matching_coil_rt(Path::new(&bin));
         let entry = dir.join("app.coil");
         std::fs::write(&entry, src).unwrap();
         let mut cmd = Command::new(&bin);
@@ -1214,15 +1141,8 @@ mod linked {
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
         }
-        cmd.arg(&entry).arg("-o").arg(out).args(args).env("COIL_RT_LIB", &rt);
+        cmd.arg(&entry).arg("-o").arg(out).args(args);
         cmd.output().expect("spawn coil package")
-    }
-
-    /// Run `test` with the flags of each runtime a program links: the one
-    /// written in Coil, which is the default, and the Rust one.
-    fn on_each_runtime(test: fn(&[&str])) {
-        test(&[]);
-        test(&["--runtime", "rust"]);
     }
 
     /// The C host of a loaded `.ccoil`, for the same program linked in.
@@ -1263,10 +1183,6 @@ mod linked {
 
     #[test]
     fn counted_library_releases_rows_between_host_calls() {
-        on_each_runtime(counted_library_releases_rows_between_host_calls_on);
-    }
-
-    fn counted_library_releases_rows_between_host_calls_on(runtime: &[&str]) {
         let dir = temp_dir("embed_counted_rows");
         let lib = dir.join("librows.a");
         let src = r#"
@@ -1295,7 +1211,7 @@ extern fn survivors() -> int {
     return count;
 }
 "#;
-        let o = package_to(&dir, &lib, src, &[&["--emit", "lib", "--memory", "rc", "-O2"], runtime].concat());
+        let o = package_to(&dir, &lib, src, &["--emit", "lib", "--memory", "rc", "-O2"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let c = dir.join("host.c");
         std::fs::write(&c, r#"
@@ -1346,13 +1262,6 @@ int main(void) {
     fn a_package_is_found_inside_an_aot_executable() {
         let dir = temp_dir("aot_find");
         let exe = dir.join("app");
-        let o = package_to(&dir, &exe, HELLO, &["--runtime", "rust"]);
-        assert_linked_native_code(&o);
-        let data = std::fs::read(&exe).unwrap();
-        let package = common::find_linked_package(&data).expect("a linked package");
-        let trailer = common::read_package_trailer(package).expect("its trailer");
-        assert!(trailer.is_linked());
-        assert!(common::embedded_archive_slice(package, trailer).is_some_and(|a| !a.is_empty()));
         // The runtime written in Coil runs without the archive, so the
         // executable has only what `coil natives dump` reads.
         let o = package_to(&dir, &exe, HELLO, &[]);
@@ -1367,25 +1276,14 @@ int main(void) {
 
     #[test]
     fn an_object_links_with_the_runtime_into_a_program() {
-        on_each_runtime(an_object_links_with_the_runtime_into_a_program_on);
-    }
-
-    fn an_object_links_with_the_runtime_into_a_program_on(runtime: &[&str]) {
         let dir = temp_dir("emit_obj");
         let obj = dir.join("app.o");
-        let o = package_to(&dir, &obj, HELLO, &[&["--emit", "obj"], runtime].concat());
+        let o = package_to(&dir, &obj, HELLO, &["--emit", "obj"]);
         let said = String::from_utf8_lossy(&o.stderr);
         assert!(o.status.success(), "{said}");
         assert!(said.contains("link it with: cc"), "{said}");
-        let bin = std::env::var("CARGO_BIN_EXE_coil").unwrap();
-        let rt = build_matching_coil_rt(Path::new(&bin));
         let exe = dir.join("app");
-        // The runtime written in Coil is in the object.
-        if runtime.contains(&"rust") {
-            link(&[&obj, &rt], &exe);
-        } else {
-            link(&[&obj], &exe);
-        }
+        link(&[&obj], &exe);
         let run = run_with_timeout(&exe, RUN_SECS);
         assert_eq!(String::from_utf8_lossy(&run.stdout), "hello\n", "{}", String::from_utf8_lossy(&run.stderr));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1434,17 +1332,13 @@ int main(void) {
     /// desktop runs `main`, a host calls the export (#3512).
     #[test]
     fn an_object_defines_main_and_extern_fns() {
-        on_each_runtime(an_object_defines_main_and_extern_fns_on);
-    }
-
-    fn an_object_defines_main_and_extern_fns_on(runtime: &[&str]) {
         let dir = temp_dir("emit_obj_main_export");
         let obj = dir.join("app.o");
         let src = "use io::sync::println;\nuse string::format;\n\
                    extern fn frame(int n) -> int {\n    return n + 1;\n}\n\
                    extern fn unused(int n) -> int {\n    return n * 3;\n}\n\
                    fn main() {\n    let _ = println(format(\"frame %i\", frame(1)));\n}\n";
-        let o = package_to(&dir, &obj, src, &[&["--emit", "obj"], runtime].concat());
+        let o = package_to(&dir, &obj, src, &["--emit", "obj"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         if cfg!(unix) {
             let nm = Command::new("nm").arg("-g").arg("--defined-only").arg(&obj).output().expect("spawn nm");
@@ -1454,14 +1348,8 @@ int main(void) {
                 assert!(syms.lines().any(|l| l.split_whitespace().last() == Some(mangled.as_str())), "`{want}` not defined in:\n{syms}");
             }
         }
-        let bin = std::env::var("CARGO_BIN_EXE_coil").unwrap();
-        let rt = build_matching_coil_rt(Path::new(&bin));
         let exe = dir.join("app");
-        if runtime.contains(&"rust") {
-            link(&[&obj, &rt], &exe);
-        } else {
-            link(&[&obj], &exe);
-        }
+        link(&[&obj], &exe);
         let run = run_with_timeout(&exe, RUN_SECS);
         assert_eq!(c_stdout(&run), "frame 2\n", "{}", String::from_utf8_lossy(&run.stderr));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1529,13 +1417,9 @@ int main(void) {
 
     #[test]
     fn a_static_library_links_alone_into_a_program() {
-        on_each_runtime(a_static_library_links_alone_into_a_program_on);
-    }
-
-    fn a_static_library_links_alone_into_a_program_on(runtime: &[&str]) {
         let dir = temp_dir("emit_lib");
         let lib = dir.join("libapp.a");
-        let o = package_to(&dir, &lib, HELLO, &[&["--emit", "lib"], runtime].concat());
+        let o = package_to(&dir, &lib, HELLO, &["--emit", "lib"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let exe = dir.join("app");
         link(&[&lib], &exe);
@@ -1550,17 +1434,13 @@ int main(void) {
     /// `--emit` writes declares it all.
     #[test]
     fn a_host_main_calls_extern_fns() {
-        on_each_runtime(a_host_main_calls_extern_fns_on);
-    }
-
-    fn a_host_main_calls_extern_fns_on(runtime: &[&str]) {
         let dir = temp_dir("embed_host");
         let lib = dir.join("libgame.a");
         let src = "use io::sync::println;\nuse string::format;\nstatic let total: int = 0;\n\
                    extern fn update(float dt, int frame) -> int {\n    total = total + frame;\n    return total;\n}\n\
                    extern fn greet(string name) {\n    let _ = println(format(\"hello, %s\", name));\n}\n\
                    extern fn boom(int x) -> int {\n    if x > 2 {\n        panic \"boom\";\n    }\n    return x;\n}\n";
-        let o = package_to(&dir, &lib, src, &[&["--emit", "lib"], runtime].concat());
+        let o = package_to(&dir, &lib, src, &["--emit", "lib"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let header = std::fs::read_to_string(dir.join("game.h")).expect("game.h beside libgame.a");
         for decl in ["coil_runtime *coil_runtime_new(void);", "int64_t update(double, int64_t);", "void greet(const char *);", "int64_t boom(int64_t);"] {
@@ -1598,10 +1478,6 @@ int main(void) {
     /// and the host finds one by name (docs/internals/embedding.md, phase 2).
     #[test]
     fn extern_fns_pass_objects_as_handles_and_return_strings() {
-        on_each_runtime(extern_fns_pass_objects_as_handles_and_return_strings_on);
-    }
-
-    fn extern_fns_pass_objects_as_handles_and_return_strings_on(runtime: &[&str]) {
         let dir = temp_dir("embed_handles");
         let lib = dir.join("libgame.a");
         let src = "use io::sync::println;\nuse string::format;\n\
@@ -1612,7 +1488,7 @@ int main(void) {
                    extern fn describe(Player p) -> string {\n    return format(\"%s has %i hp\", p.name, p.hp);\n}\n\
                    extern fn mix(int a, float b, int c, float d, int e, float f, int g, float h, int i, bool j) -> float {\n\
                        let n = a + c + e + g + i;\n    if j {\n        n = n + 1;\n    }\n    return (n as float) + b + d + f + h;\n}\n";
-        let o = package_to(&dir, &lib, src, &[&["--emit", "lib"], runtime].concat());
+        let o = package_to(&dir, &lib, src, &["--emit", "lib"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let header = std::fs::read_to_string(dir.join("game.h")).expect("game.h beside libgame.a");
         for decl in [
@@ -1662,10 +1538,6 @@ int main(void) {
     /// struct out as the runtime does (docs/internals/embedding.md, phase 2b).
     #[test]
     fn extern_fns_take_and_return_extern_structs_by_pointer() {
-        on_each_runtime(extern_fns_take_and_return_extern_structs_by_pointer_on);
-    }
-
-    fn extern_fns_take_and_return_extern_structs_by_pointer_on(runtime: &[&str]) {
         let dir = temp_dir("embed_structs");
         let lib = dir.join("libgame.a");
         let src = "extern struct Vec2 {\n    x: float,\n    y: float,\n};\n\
@@ -1673,7 +1545,7 @@ int main(void) {
                    extern fn step(Body b, float dt) -> Body {\n\
                        return { at: { x: b.at.x + dt, y: b.at.y * 2.0 }, mass: b.mass + 1, alive: !b.alive, w: b.w * 2.0, m: [b.m[3], b.m[2], b.m[1], b.m[0]] };\n}\n\
                    extern fn mass(Body b) -> int {\n    return b.mass;\n}\n";
-        let o = package_to(&dir, &lib, src, &[&["--emit", "lib"], runtime].concat());
+        let o = package_to(&dir, &lib, src, &["--emit", "lib"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let header = std::fs::read_to_string(dir.join("game.h")).expect("game.h beside libgame.a");
         for decl in ["typedef struct Vec2 {", "    Vec2 at;", "    int32_t mass;", "    float w;", "    float m[4];", "void step(const Body *, double, Body *out);", "int64_t mass(const Body *);"] {
@@ -1707,10 +1579,6 @@ int main(void) {
     /// phase 3).
     #[test]
     fn several_runtimes_keep_their_own_state() {
-        on_each_runtime(several_runtimes_keep_their_own_state_on);
-    }
-
-    fn several_runtimes_keep_their_own_state_on(runtime: &[&str]) {
         let dir = temp_dir("embed_runtimes");
         let lib = dir.join("libgame.a");
         let src = "use io::sync::println;\nuse string::format;\nstatic let total: int = 0;\n\
@@ -1721,7 +1589,7 @@ int main(void) {
                    extern fn name(Tag t) -> string {\n    return t.name;\n}\n\
                    extern fn hog(int n) -> int {\n    let v = Vec::new();\n    let i = 0;\n    while i < n {\n\
                            v.push(format(\"item %i of many many many\", i));\n        i += 1;\n    }\n    return v.len();\n}\n";
-        let o = package_to(&dir, &lib, src, &[&["--emit", "lib"], runtime].concat());
+        let o = package_to(&dir, &lib, src, &["--emit", "lib"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let c = dir.join("host.c");
         std::fs::write(
@@ -2246,13 +2114,9 @@ int main(void) {
 
     #[test]
     fn a_linked_program_takes_the_worker_count_by_precedence() {
-        on_each_runtime(a_linked_program_takes_the_worker_count_by_precedence_on);
-    }
-
-    fn a_linked_program_takes_the_worker_count_by_precedence_on(runtime: &[&str]) {
         let dir = temp_dir("embed_worker_count_linked");
         let lib = dir.join("libcount.a");
-        let o = package_to(&dir, &lib, WORKER_COUNT_PROGRAM, &[&["--emit", "lib"], runtime].concat());
+        let o = package_to(&dir, &lib, WORKER_COUNT_PROGRAM, &["--emit", "lib"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let c = dir.join("host.c");
         std::fs::write(&c, worker_count_host_c(false)).unwrap();
@@ -2323,13 +2187,9 @@ int main(void) {
 
     #[test]
     fn a_linked_program_runs_its_left_threads_at_free_without_workers() {
-        on_each_runtime(a_linked_program_runs_its_left_threads_at_free_without_workers_on);
-    }
-
-    fn a_linked_program_runs_its_left_threads_at_free_without_workers_on(runtime: &[&str]) {
         let dir = temp_dir("embed_left_thread_linked");
         let lib = dir.join("libleft.a");
-        let o = package_to(&dir, &lib, LEFT_THREAD_PROGRAM, &[&["--emit", "lib"], runtime].concat());
+        let o = package_to(&dir, &lib, LEFT_THREAD_PROGRAM, &["--emit", "lib"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let c = dir.join("host.c");
         std::fs::write(&c, left_thread_host_c(false)).unwrap();
@@ -2367,13 +2227,9 @@ int main(void) {
 
     #[test]
     fn a_linked_program_keeps_the_spawn_join_contract_without_workers() {
-        on_each_runtime(a_linked_program_keeps_the_spawn_join_contract_without_workers_on);
-    }
-
-    fn a_linked_program_keeps_the_spawn_join_contract_without_workers_on(runtime: &[&str]) {
         let dir = temp_dir("embed_no_worker_contract_linked");
         let lib = dir.join("libcontract.a");
-        let o = package_to(&dir, &lib, NO_WORKER_CONTRACT, &[&["--emit", "lib"], runtime].concat());
+        let o = package_to(&dir, &lib, NO_WORKER_CONTRACT, &["--emit", "lib"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let c = dir.join("host.c");
         std::fs::write(&c, no_worker_host_c(false)).unwrap();
@@ -2469,14 +2325,9 @@ int main(void) {
     #[cfg(unix)]
     #[test]
     fn a_host_forwards_its_signals_to_a_linked_program() {
-        on_each_runtime(a_host_forwards_its_signals_to_a_linked_program_on);
-    }
-
-    #[cfg(unix)]
-    fn a_host_forwards_its_signals_to_a_linked_program_on(runtime: &[&str]) {
         let dir = temp_dir("embed_signals_linked");
         let lib = dir.join("libsig.a");
-        let o = package_to(&dir, &lib, SIGNAL_PROGRAM, &[&["--emit", "lib"], runtime].concat());
+        let o = package_to(&dir, &lib, SIGNAL_PROGRAM, &["--emit", "lib"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let c = dir.join("host.c");
         std::fs::write(&c, linked_host(SIGNAL_HOST_C)).unwrap();
@@ -2490,10 +2341,6 @@ int main(void) {
 
     #[test]
     fn host_byte_allocator_handles_growth_and_failed_resize() {
-        on_each_runtime(host_byte_allocator_handles_growth_and_failed_resize_on);
-    }
-
-    fn host_byte_allocator_handles_growth_and_failed_resize_on(runtime: &[&str]) {
         let dir = temp_dir("embed_buffers");
         let lib = dir.join("libgame.a");
         let src = r#"use mem::host::{alloc, resize, free};
@@ -2548,7 +2395,7 @@ extern fn grow(int n) -> int {
     return xs[n - 1];
 }
 "#;
-        let o = package_to(&dir, &lib, src, &[&["--emit", "lib", "--allow-memory"], runtime].concat());
+        let o = package_to(&dir, &lib, src, &["--emit", "lib", "--allow-memory"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let host = dir.join("host.c");
         std::fs::write(&host, r#"#include <stdlib.h>
@@ -2665,13 +2512,9 @@ int main(void) {
 
     #[test]
     fn a_host_reads_the_stats_of_a_linked_program_and_collects() {
-        on_each_runtime(a_host_reads_the_stats_of_a_linked_program_and_collects_on);
-    }
-
-    fn a_host_reads_the_stats_of_a_linked_program_and_collects_on(runtime: &[&str]) {
         let dir = temp_dir("embed_stats_linked");
         let lib = dir.join("libring.a");
-        let o = package_to(&dir, &lib, RING_PROGRAM, &[&["--emit", "lib"], runtime].concat());
+        let o = package_to(&dir, &lib, RING_PROGRAM, &["--emit", "lib"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let c = dir.join("host.c");
         std::fs::write(&c, linked_host(RING_HOST_C)).unwrap();
@@ -2692,10 +2535,6 @@ int main(void) {
     /// over, and a runtime that ends gives chunks back.
     #[test]
     fn a_heap_of_host_chunks_grows_is_collected_and_given_back() {
-        on_each_runtime(a_heap_of_host_chunks_grows_is_collected_and_given_back_on);
-    }
-
-    fn a_heap_of_host_chunks_grows_is_collected_and_given_back_on(runtime: &[&str]) {
         let dir = temp_dir("embed_chunks");
         let lib = dir.join("libheap.a");
         let src = r#"use mem::os::{map, protect, release, unmap};
@@ -2756,7 +2595,7 @@ extern fn pages() -> int {
     return zero;
 }
 "#;
-        let o = package_to(&dir, &lib, src, &[&["--emit", "lib", "--allow-memory"], runtime].concat());
+        let o = package_to(&dir, &lib, src, &["--emit", "lib", "--allow-memory"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let host = dir.join("host.c");
         std::fs::write(&host, r#"#include <stdio.h>
@@ -2808,9 +2647,8 @@ int main(void) {
         let run = run_with_timeout(&exe, RUN_SECS);
         assert!(run.status.success(), "{run:?}");
         assert_eq!(c_stdout(&run), "2280000 20000 12280000 20000 1 1 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
-        // The Rust runtime keeps some for the next one.
         let err = String::from_utf8_lossy(&run.stderr);
-        assert!(runtime.contains(&"rust") || err.contains(" 0 bytes held"), "{err}");
+        assert!(err.contains(" 0 bytes held"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2818,10 +2656,6 @@ int main(void) {
     /// the call Coil is in, as a C callback does.
     #[test]
     fn host_code_coil_calls_may_call_an_extern_fn() {
-        on_each_runtime(host_code_coil_calls_may_call_an_extern_fn_on);
-    }
-
-    fn host_code_coil_calls_may_call_an_extern_fn_on(runtime: &[&str]) {
         let dir = temp_dir("embed_reenter");
         let c = dir.join("engine.c");
         std::fs::write(&c, "long long twice(long long x);\nlong long engine_step(long long x) { return twice(x) + 1; }\n").unwrap();
@@ -2836,7 +2670,7 @@ int main(void) {
                    extern fn run(int x) -> int {\n    return engine_step(x) * 10;\n}\n";
         let lib = dir.join("libgame.a");
         let flag = format!("engine={}", engine.display());
-        let o = package_to(&dir, &lib, src, &[&["--emit", "lib", "--link-static", &flag, "--allow-dload", "engine", "--dload-trusted", "engine"], runtime].concat());
+        let o = package_to(&dir, &lib, src, &["--emit", "lib", "--link-static", &flag, "--allow-dload", "engine", "--dload-trusted", "engine"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let host = dir.join("host.c");
         std::fs::write(
@@ -2859,13 +2693,9 @@ int main(void) {
     /// says why, instead of ending the process.
     #[test]
     fn an_extern_fn_with_no_runtime_returns_zero() {
-        on_each_runtime(an_extern_fn_with_no_runtime_returns_zero_on);
-    }
-
-    fn an_extern_fn_with_no_runtime_returns_zero_on(runtime: &[&str]) {
         let dir = temp_dir("embed_detached");
         let lib = dir.join("libgame.a");
-        let o = package_to(&dir, &lib, "extern fn one() -> int {\n    return 1;\n}\n", &[&["--emit", "lib"], runtime].concat());
+        let o = package_to(&dir, &lib, "extern fn one() -> int {\n    return 1;\n}\n", &["--emit", "lib"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let host = dir.join("host.c");
         std::fs::write(
@@ -2903,10 +2733,8 @@ int main(void) {
         let flag = format!("sum={}", lib.display());
         let o = package_to(&dir, &obj, src, &["--emit", "obj", "--link-static", &flag, "--allow-dload", "sum", "--dload-trusted", "sum"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        let bin = std::env::var("CARGO_BIN_EXE_coil").unwrap();
-        let rt = build_matching_coil_rt(Path::new(&bin));
         let exe = dir.join("app");
-        link(&[&obj, &lib, &rt], &exe);
+        link(&[&obj, &lib], &exe);
         let run = run_with_timeout(&exe, RUN_SECS);
         assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n", "{}", String::from_utf8_lossy(&run.stderr));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3072,29 +2900,21 @@ fn main() {
 #[test]
 fn aot_package_keeps_live_owners_and_claims_each_drop_once() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_coil"));
-    let rt = build_matching_coil_rt(&bin);
     let dir = std::env::temp_dir().join(format!("coil_aot_lifetime_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("app.coil");
     std::fs::write(&entry, include_str!("aot_lifetime.coil.in")).unwrap();
     let exe = dir.join("app");
     let mut cmd = Command::new(bin);
-    // `COIL_ROOT_PARITY` is the Rust runtime's.
-    cmd.args(["package", "--runtime", "rust"]);
+    cmd.args(["package", "--memory", "rc"]);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
-    let package = cmd.arg(&entry).arg("-o").arg(&exe).env("COIL_RT_LIB", rt).output().unwrap();
+    let package = cmd.arg(&entry).arg("-o").arg(&exe).output().unwrap();
     assert_linked_native_code(&package);
-    let mut run = Command::new(&exe);
-    run.env("COIL_ROOT_PARITY", "report");
-    let output = run_command_with_timeout(run, RUN_SECS);
+    let output = run_command_with_timeout(Command::new(&exe), RUN_SECS);
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{err}");
-    assert!(err.contains("parity=ok") && !err.contains("retain-all"), "{err}");
-    let captures: Vec<_> = err.lines().filter_map(|line| line.strip_prefix("coil lifetime: active=")).collect();
-    assert!(captures.iter().any(|line| !line.starts_with("0 ")), "{err}");
-    assert!(captures.iter().any(|line| line.ends_with(" blocked=1")), "{err}");
     assert_eq!(output.stdout, b"ring:ring377:2\n");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -3103,7 +2923,6 @@ fn aot_package_keeps_live_owners_and_claims_each_drop_once() {
 #[test]
 fn aot_package_retires_blocked_and_notified_children_after_root_panic() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_coil"));
-    let rt = build_matching_coil_rt(&bin);
     let dir = std::env::temp_dir().join(format!("coil_aot_stopped_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for notify in [false, true] {
@@ -3112,24 +2931,17 @@ fn aot_package_retires_blocked_and_notified_children_after_root_panic() {
         std::fs::write(&entry, include_str!("stopped_child.coil.in").replace("// SIGNAL", signal)).unwrap();
         let exe = dir.join(format!("app_{notify}"));
         let mut cmd = Command::new(&bin);
-        // `COIL_ROOT_PARITY` and `COIL_RC_LEAKS` are the Rust runtime's.
-        cmd.args(["package", "--runtime", "rust", "--memory", "rc"]);
+        cmd.args(["package", "--memory", "rc"]);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
         }
-        let package = cmd.arg(&entry).arg("-o").arg(&exe).env("COIL_RT_LIB", &rt).output().unwrap();
+        let package = cmd.arg(&entry).arg("-o").arg(&exe).output().unwrap();
         assert_linked_native_code(&package);
         let mut run = Command::new(&exe);
-        run.env("COIL_ROOT_PARITY", "report").env("COIL_RC_LEAKS", "1").env("COIL_MAX_WORKER_THREADS", "1");
+        run.env("COIL_MAX_WORKER_THREADS", "1");
         let output = run_command_with_timeout(run, RUN_SECS);
         let err = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success() && err.contains("panic: main stopped"), "{err}");
-        assert!(!err.contains("coil rc-leaks") && !err.contains("retain-all"), "{err}");
-        assert!(err.contains("parity=ok") && err.contains(" blocked=3"), "{err}");
-        if notify {
-            let (_, after) = err.split_once(" blocked=3").unwrap();
-            assert!(after.contains(" blocked=0"), "{err}");
-        }
         let stdout = String::from_utf8(output.stdout).unwrap();
         let mut ids = stdout.lines().collect::<Vec<_>>();
         ids.sort();
@@ -3142,25 +2954,21 @@ fn aot_package_retires_blocked_and_notified_children_after_root_panic() {
 #[test]
 fn aot_package_rechecks_a_child_claim_and_closes_an_abandoned_generator_once() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_coil"));
-    let rt = build_matching_coil_rt(&bin);
     let dir = std::env::temp_dir().join(format!("coil_aot_pending_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("pending.coil");
     std::fs::write(&entry, include_str!("aot_pending.coil.in")).unwrap();
     let exe = dir.join("app");
     let mut cmd = Command::new(bin);
-    // `COIL_RC_LEAKS` is the Rust runtime's.
-    cmd.args(["package", "--runtime", "rust", "--memory", "rc"]);
+    cmd.args(["package", "--memory", "rc"]);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
-    let package = cmd.arg(&entry).arg("-o").arg(&exe).env("COIL_RT_LIB", rt).output().unwrap();
+    let package = cmd.arg(&entry).arg("-o").arg(&exe).output().unwrap();
     assert_linked_native_code(&package);
-    let mut run = Command::new(&exe);
-    run.env("COIL_RC_LEAKS", "1");
-    let output = run_command_with_timeout(run, RUN_SECS);
+    let output = run_command_with_timeout(Command::new(&exe), RUN_SECS);
     let err = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success() && !err.contains("coil rc-leaks"), "{err}");
+    assert!(output.status.success(), "{err}");
     assert_eq!(output.stdout, b"1234/2\n");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -3175,7 +2983,6 @@ fn aot_package_rechecks_a_child_claim_and_closes_an_abandoned_generator_once() {
 fn aot_package_stacks_take_no_huge_pages() {
     use std::io::{BufRead, BufReader};
     let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
-    let rt = build_matching_coil_rt(Path::new(&bin));
     let dir = std::env::temp_dir().join(format!("coil_aot_no_huge_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -3201,47 +3008,45 @@ fn main() {
 "#;
     let entry = dir.join("idle.coil");
     std::fs::write(&entry, src).unwrap();
-    for runtime in ["coil", "rust"] {
-        let exe = dir.join(format!("idle_{runtime}"));
-        let mut cmd = Command::new(&bin);
-        cmd.arg("package");
-        for root in compiler::Pipeline::workspace_language_extra_roots() {
-            cmd.arg("--root").arg(root);
-        }
-        cmd.arg(&entry).arg("-o").arg(&exe).args(["--runtime", runtime, "--auto-par", "off"]).env("COIL_RT_LIB", &rt);
-        let package = cmd.output().expect("spawn coil package");
-        assert!(package.status.success(), "package ({runtime}): {}", String::from_utf8_lossy(&package.stderr));
-        let mut child = Command::new(&exe).stdout(Stdio::piped()).spawn().expect("run the package");
-        let mut first = String::new();
-        BufReader::new(child.stdout.take().unwrap()).read_line(&mut first).unwrap();
-        let smaps = std::fs::read_to_string(format!("/proc/{}/smaps", child.id()));
-        let _ = child.kill();
-        let _ = child.wait();
-        assert_eq!(first.trim(), "ready 1000", "{runtime}: the program did not start");
-        let smaps = smaps.expect("read smaps");
-        // Anonymous writable mappings of 4 MiB to 1 GiB: stacks and the side
-        // table. The heap's reservation is larger and keeps huge pages.
-        let mut big = Vec::new();
-        let mut current: Option<(String, bool)> = None;
-        for line in smaps.lines() {
-            let mut words = line.split_whitespace();
-            let first = words.next().unwrap_or("");
-            if let Some((lo, hi)) = first.split_once('-')
-                && let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
-            {
-                let perms = words.next().unwrap_or("");
-                let named = words.nth(3).is_some();
-                let len = hi - lo;
-                current = (perms == "rw-p" && !named && (4 << 20..=1 << 30).contains(&len)).then(|| (line.to_string(), false));
-            } else if let Some(flags) = line.strip_prefix("VmFlags:")
-                && let Some((head, _)) = current.take()
-            {
-                big.push((head, flags.split_whitespace().any(|f| f == "nh")));
-            }
-        }
-        assert!(!big.is_empty(), "{runtime}: no stack-sized mapping found:\n{smaps}");
-        let huge: Vec<_> = big.iter().filter(|(_, nh)| !nh).map(|(head, _)| head.as_str()).collect();
-        assert!(huge.is_empty(), "{runtime}: mappings that may take huge pages: {huge:#?}");
+    let exe = dir.join("idle");
+    let mut cmd = Command::new(&bin);
+    cmd.arg("package");
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
     }
+    cmd.arg(&entry).arg("-o").arg(&exe).args(["--auto-par", "off"]);
+    let package = cmd.output().expect("spawn coil package");
+    assert!(package.status.success(), "package: {}", String::from_utf8_lossy(&package.stderr));
+    let mut child = Command::new(&exe).stdout(Stdio::piped()).spawn().expect("run the package");
+    let mut first = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut first).unwrap();
+    let smaps = std::fs::read_to_string(format!("/proc/{}/smaps", child.id()));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(first.trim(), "ready 1000", "the program did not start");
+    let smaps = smaps.expect("read smaps");
+    // Anonymous writable mappings of 4 MiB to 1 GiB: stacks and the side
+    // table. The heap's reservation is larger and keeps huge pages.
+    let mut big = Vec::new();
+    let mut current: Option<(String, bool)> = None;
+    for line in smaps.lines() {
+        let mut words = line.split_whitespace();
+        let first = words.next().unwrap_or("");
+        if let Some((lo, hi)) = first.split_once('-')
+            && let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+        {
+            let perms = words.next().unwrap_or("");
+            let named = words.nth(3).is_some();
+            let len = hi - lo;
+            current = (perms == "rw-p" && !named && (4 << 20..=1 << 30).contains(&len)).then(|| (line.to_string(), false));
+        } else if let Some(flags) = line.strip_prefix("VmFlags:")
+            && let Some((head, _)) = current.take()
+        {
+            big.push((head, flags.split_whitespace().any(|f| f == "nh")));
+        }
+    }
+    assert!(!big.is_empty(), "no stack-sized mapping found:\n{smaps}");
+    let huge: Vec<_> = big.iter().filter(|(_, nh)| !nh).map(|(head, _)| head.as_str()).collect();
+    assert!(huge.is_empty(), "mappings that may take huge pages: {huge:#?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

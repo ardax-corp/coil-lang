@@ -24,20 +24,16 @@ kit="$work/$triple"
 cat "$kit/kit.toml"
 
 want="hello from coil: fib(20)=6765 words=2 f=7.25"
-# On both runtimes: the one in the program's object and the kit's `libcoil.a`.
-for runtime in coil rust; do
-  hello="$work/hello-$runtime"
-  "$coil" package --runtime "$runtime" --root .deps/coil-stdlib/src \
-    scripts/kit_hello.coil --emit obj -o "$hello.o"
-  "$py" scripts/kit_link.py --kit "$kit" --lld "$lld" -o "$hello$ext" "$hello.o"
-  ls -l "$hello$ext"
+hello="$work/hello"
+"$coil" package --root .deps/coil-stdlib/src scripts/kit_hello.coil --emit obj -o "$hello.o"
+"$py" scripts/kit_link.py --kit "$kit" --lld "$lld" -o "$hello$ext" "$hello.o"
+ls -l "$hello$ext"
 
-  got="$("$hello$ext" | tr -d '\r')"
-  if [ "$got" != "$want" ]; then
-    echo "error: the kit's hello world ($runtime runtime) printed:" >&2
-    echo "$got" >&2
-    echo "expected: $want" >&2
-    exit 1
-  fi
-done
+got="$("$hello$ext" | tr -d '\r')"
+if [ "$got" != "$want" ]; then
+  echo "error: the kit's hello world printed:" >&2
+  echo "$got" >&2
+  echo "expected: $want" >&2
+  exit 1
+fi
 echo "kit $triple: linked with lld alone and ran"

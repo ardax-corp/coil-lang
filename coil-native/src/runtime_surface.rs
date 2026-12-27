@@ -1,9 +1,9 @@
-//! What an AOT object still needs from the Rust runtime (`coil package
-//! --runtime coil`, docs/internals/coil-runtime-aot.md).
+//! What an AOT object still needs from a runtime (`coil package`,
+//! docs/internals/coil-runtime-aot.md): what `rt.coil` has no body for.
 //!
 //! The object names each runtime entry it calls as an undefined symbol in
 //! the runtime's namespace (`coil_native_*` helpers, `coil_host_group_*`
-//! host tables, `coil_rt_main`). Every helper is declared in every object,
+//! host tables). Every helper is declared in every object,
 //! so only symbols a relocation reaches count. Each one is attributed to
 //! the body whose code holds the relocation.
 use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget, SymbolKind};
@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// outside any body, `<host table>` for a data section's reference).
 pub type Surface = BTreeMap<String, BTreeSet<String>>;
 
-/// The Rust runtime's namespace. A Coil definition with the same name
+/// The runtime's namespace. A Coil definition with the same name
 /// in the object is not an import and never shows here.
 pub fn is_runtime_symbol(name: &str) -> bool {
     name.starts_with("coil_native_") || name.starts_with("coil_host_group_") || name.starts_with("coil_rt_")

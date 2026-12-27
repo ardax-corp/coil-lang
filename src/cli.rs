@@ -122,10 +122,6 @@ pub(crate) struct CliArgs {
     /// Arguments after `--` for `coil FILE` / `coil run ARCHIVE`: the
     /// program's `env::args()` after its name.
     pub program_args: Vec<String>,
-    /// `--runtime` for `coil FILE` / `coil run ARCHIVE`: `None` the one
-    /// written in Coil, falling back to the Rust runtime for what it
-    /// refuses (`jit_runtime` in `main.rs`).
-    pub runtime: Option<crate::package_app::RuntimeKind>,
     /// `coil run --test-case K` and its kin (hidden, for `coil test`).
     pub test: TestRunFlags,
 }
@@ -135,15 +131,15 @@ pub(crate) struct CliArgs {
 #[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct TestRunFlags {
     /// Run the archive's test case K (from 0) in place of `main`
-    #[arg(long, value_name = "K", hide = true, requires = "runtime")]
+    #[arg(long, value_name = "K", hide = true)]
     pub test_case: Option<usize>,
     /// The source the archive was compiled from: its C libraries are looked
     /// for next to it, not next to the archive
-    #[arg(long, value_name = "FILE", hide = true, requires = "runtime")]
+    #[arg(long, value_name = "FILE", hide = true)]
     pub test_source: Option<PathBuf>,
     /// Write what the case does to FILE, in 32-bit words: 1 once it starts,
     /// then the hits of each of the archive's coverage probes
-    #[arg(long, value_name = "FILE", hide = true, requires = "runtime")]
+    #[arg(long, value_name = "FILE", hide = true)]
     pub test_state: Option<PathBuf>,
 }
 
@@ -185,13 +181,6 @@ struct RawCli {
     /// Compile harness tests into the archive (default: omit)
     #[arg(long)]
     include_tests: bool,
-    /// The runtime the program runs on: `coil` (default) the one written in
-    /// Coil, compiled with the program as `coil package` links it, or
-    /// `rust` the deprecated runtime library in this process. Without it, a
-    /// program the Coil runtime refuses runs on the Rust runtime after a
-    /// note
-    #[arg(long, value_name = "RUNTIME", value_enum, conflicts_with = "mir")]
-    runtime: Option<crate::package_app::RuntimeKind>,
     /// Compile this `.coil` file in memory and run it (or `--entry`)
     #[arg(value_name = "FILE")]
     file: Option<String>,
@@ -237,10 +226,6 @@ enum RawCommand {
         /// Compile the archive's code even when the code cache holds it
         #[arg(long)]
         no_build_cache: bool,
-        /// The runtime the program runs on: `coil` (default) or `rust`
-        /// (deprecated), as for `coil FILE`
-        #[arg(long, value_name = "RUNTIME", value_enum, conflicts_with = "mir")]
-        runtime: Option<crate::package_app::RuntimeKind>,
         #[command(flatten)]
         test: TestRunFlags,
         /// Archive path
@@ -312,13 +297,11 @@ enum RawCommand {
         /// body on the interpreter
         #[arg(long)]
         no_aot: bool,
-        /// The runtime the program runs on: `coil` (default) the one written
-        /// in Coil, in the same object, or `rust` the runtime library
-        /// (`libcoil.a`), which can also open C libraries at run time
-        /// For `--target wasm32-wasip1` the default is the wasm runner;
-        /// `--runtime coil` makes a module of compiled code alone
-        #[arg(long, value_name = "RUNTIME", value_enum)]
-        runtime: Option<crate::package_app::RuntimeKind>,
+        /// For `--target wasm32-wasip1`: `coil` makes a module of compiled
+        /// code alone, on the runtime written in Coil, in place of the wasm
+        /// runner. Every other package is on that runtime anyway
+        #[arg(long, value_name = "RUNTIME", value_parser = parse_runtime)]
+        runtime: Option<CoilRuntime>,
         /// What to write: `exe` (default) an executable, `obj` a relocatable
         /// object holding the program, `lib` a static library holding the
         /// program and the runtime, `shared` a shared library (`.so`, Linux
@@ -563,7 +546,6 @@ fn parse_coil_args(args: &[String]) -> Result<CliArgs, String> {
             host_grants: HostGrants::deny_all(),
             module_roots: Vec::new(),
             program_args: Vec::new(),
-            runtime: None,
             test: TestRunFlags::default(),
         });
     }
@@ -636,7 +618,6 @@ fn cli_from(
         host_grants: grants.into_grants(),
         module_roots: roots,
         program_args: Vec::new(),
-        runtime: None,
         test: TestRunFlags::default(),
     }
 }
@@ -655,17 +636,22 @@ fn require_hy_entry(filename: &str) -> Result<(), String> {
     }
 }
 
-/// `COIL_JIT_RUNTIME=rust`: the tests of the Rust runtime and its JIT run on
-/// it with no `--runtime rust` and no warning that it is deprecated.
+/// `COIL_JIT_RUNTIME=rust`: the tests of the native JIT of the in-process
+/// engines (`coil test --engine native`) run `coil FILE` on it.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn rust_runtime_by_env() -> bool {
     std::env::var_os("COIL_JIT_RUNTIME").is_some_and(|v| v == "rust")
 }
 
-/// `--runtime rust` was given: the Rust runtime is deprecated (no warning
-/// under [`rust_runtime_by_env`]).
-pub(crate) fn warn_rust_runtime() {
-    if !rust_runtime_by_env() {
-        eprintln!("warning: `--runtime rust` is deprecated and will be removed; the runtime written in Coil is the default (docs/internals/coil-runtime-aot.md)");
+/// `coil package --runtime coil`, the one runtime there is.
+#[derive(Debug, Clone, Copy)]
+struct CoilRuntime;
+
+fn parse_runtime(name: &str) -> Result<CoilRuntime, String> {
+    match name {
+        "coil" => Ok(CoilRuntime),
+        "rust" => Err("the Rust runtime was removed: leave `--runtime` out for the runtime written in Coil".into()),
+        _ => Err("the runtime is `coil`".into()),
     }
 }
 
@@ -678,7 +664,6 @@ impl RawCli {
             || self.debug.is_set()
             || self.profile.is_set()
             || self.include_tests
-            || self.runtime.is_some()
             || self.file.is_some()
             || self.grants.is_set()
             || self.roots.is_set()
@@ -705,7 +690,6 @@ impl RawCli {
                     debug_level: self.opt.debug_level_or(self.debug.level(), BuildProfile::Dev),
                     cow_report: self.run.cow_report,
                     mir: self.run.mir,
-                    runtime: self.runtime,
                     ..cli_from(
                         Command::BuildAndRun { filename },
                         self.log,
@@ -853,13 +837,11 @@ impl RawCli {
                 grants,
                 run,
                 no_build_cache,
-                runtime,
                 test,
                 archive,
             }) => CliArgs {
                 cow_report: run.cow_report,
                 mir: run.mir,
-                runtime,
                 test,
                 build_cache: !no_build_cache,
                 ..cli_from(
@@ -914,14 +896,11 @@ impl RawCli {
                         crate::package_app::Emit::Shared => target.shared_lib_filename(stem),
                     }
                 });
-                if target.os == crate::target::Os::Emscripten && runtime == Some(crate::package_app::RuntimeKind::Coil) {
+                if target.os == crate::target::Os::Emscripten && runtime.is_some() {
                     return Err("`--runtime coil` builds a WASI module; for wasm32-unknown-emscripten leave it out to package the wasm runner".into());
                 }
                 if wasm && runtime.is_some() && (no_aot || runner.is_some()) {
                     return Err("`--runtime` cannot be used with `--no-aot` or `--runner` for a wasm target: they package the wasm runner".into());
-                }
-                if runtime == Some(crate::package_app::RuntimeKind::Rust) {
-                    warn_rust_runtime();
                 }
                 let aot = !no_aot && runner.is_none();
                 // A target file's `cpu`, unless `--target-cpu` names one.
@@ -949,7 +928,7 @@ impl RawCli {
                         Command::Package {
                             filename,
                             output: out,
-                            link: LinkInputs { aot, no_aot, runtime: runtime.unwrap_or_default(), wasm_coil: wasm && runtime == Some(crate::package_app::RuntimeKind::Coil), emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
+                            link: LinkInputs { aot, no_aot, wasm_coil: wasm && runtime.is_some(), emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
                             runner,
                             natives: ffi_native,
                             check_native,

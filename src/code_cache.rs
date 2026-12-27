@@ -44,7 +44,7 @@ pub fn key(section: &[u8]) -> Option<String> {
 }
 
 /// The key of the module that runs the archive `archive` on the runtime
-/// written in Coil, in this process (`--runtime coil`): the runtime's source
+/// written in Coil, in this process: the runtime's source
 /// is part of the compiler build, the memory strategy and its hooks part of
 /// the archive.
 pub fn coil_key(archive: &[u8]) -> Option<String> {

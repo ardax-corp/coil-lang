@@ -40,9 +40,6 @@ jobs:
       - name: Build
         run: |
           cargo build -p coil -p coil-embed -p coil-test
-          cargo build -p coil-rt
-      - name: What the runtime links
-        run: cargo rustc -p coil-rt -- --print native-static-libs
       - name: Every way to run
         run: bash scripts/native_platform_smoke.sh target/debug .deps/coil-stdlib/src
       - name: Package and JIT tests
@@ -88,13 +85,6 @@ jobs:
           # /usr/bin: GNU make + cmp for vendored libffi-sys ./configure.
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
           cargo build -p coil -p coil-embed -p coil-test
-          cargo build -p coil-rt
-      - name: What the runtime links
-        shell: msys2 {0}
-        run: |
-          cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
-          export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
-          cargo rustc -p coil-rt -- --print native-static-libs
       - name: Every way to run
         shell: msys2 {0}
         run: |

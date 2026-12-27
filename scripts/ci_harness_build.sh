@@ -3,7 +3,7 @@
 # them in harness-bin/:
 #
 #   scripts/ci_harness_build.sh debug     coil + coil-test, `ci-debug` profile
-#   scripts/ci_harness_build.sh release   coil + coil-test + libcoil.a, release
+#   scripts/ci_harness_build.sh release   coil + coil-test, release
 #   scripts/ci_harness_build.sh rc-check  release coil-test with the count check
 #                                         (harness-bin/rc-check/coil-test)
 #
@@ -24,11 +24,7 @@ case "$mode" in
     cp target/ci-debug/coil target/ci-debug/coil-test harness-bin/ ;;
   release)
     cargo build --release "${names[@]}" --bin coil --bin coil-test
-    # The runtime `coil package` links native executables with: the native
-    # cell packages one. As the release ships it: std trimmed for size.
-    rustup component add rust-src
-    scripts/build_runtime.sh
-    cp target/release/coil target/release/coil-test target/release/libcoil.a harness-bin/ ;;
+    cp target/release/coil target/release/coil-test harness-bin/ ;;
   rc-check)
     # `coil test` re-execs `coil-test`; the rc-check cell runs this harness
     # directly.

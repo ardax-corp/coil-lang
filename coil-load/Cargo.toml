@@ -9,6 +9,7 @@ path = "src/lib.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
+coil-build-id = { path = "../coil-build-id" }
 coil-cli = { path = "../coil-cli", default-features = false }
 coil-native = { path = "../coil-native" }
 

@@ -868,8 +868,8 @@ Both sides use 64-bit words and the
 target C calling convention for the synchronous cleanup callback.
 This check is independent of the byte and page provider selection.
 Run `scripts/check_aot_lifetime.sh TRIPLE COIL STDLIB_ROOT [RUNNER]`
-with a matching musl link kit or the target’s own GNU CLI and runtime
-to check admission and conservative deferral.
+with a matching musl link kit or the target’s own GNU CLI to check that a
+packaged program does not collect what a parked task or generator holds.
 
 Cranelift allocates the registers and lays out the explicit stack slots.
 The backend uses `stack_addr` for the home array in `push_record`,

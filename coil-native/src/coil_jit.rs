@@ -1,5 +1,5 @@
 //! A program and the runtime written in Coil, compiled in memory
-//! (`coil FILE --runtime coil`, docs/internals/coil-runtime-aot.md, "On the
+//! (`coil FILE`, docs/internals/coil-runtime-aot.md, "On the
 //! JIT").
 //!
 //! The same module [`aot`](crate::aot) writes to an object: the program's
@@ -150,8 +150,30 @@ fn process_symbol(name: &str) -> Option<*const u8> {
     let default = if cfg!(target_vendor = "apple") { -2isize as *mut std::ffi::c_void } else { std::ptr::null_mut() };
     let c = CString::new(name).ok()?;
     // SAFETY: `c` is a C string; `dlsym` only reads it.
-    let at = unsafe { dlsym(default, c.as_ptr()) };
-    (!at.is_null()).then_some(at as *const u8).or_else(|| linked_c_symbol(name))
+    let find = |handle| Some(unsafe { dlsym(handle, c.as_ptr()) } as *const u8).filter(|at| !at.is_null());
+    find(default).or_else(|| linked_c_symbol(name)).or_else(|| find(math_library()?))
+}
+
+/// The C library's math functions, where they are a library of their own:
+/// an executable that calls none of them itself (the packaged-app runner)
+/// is linked without it, and the program may still call them.
+#[cfg(unix)]
+fn math_library() -> Option<*mut std::ffi::c_void> {
+    #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "android"))]
+    {
+        unsafe extern "C" {
+            fn dlopen(name: *const c_char, flags: std::ffi::c_int) -> *mut std::ffi::c_void;
+        }
+        /// `RTLD_NOW`.
+        const NOW: std::ffi::c_int = 2;
+        static HANDLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let name = if cfg!(target_os = "android") { c"libm.so" } else { c"libm.so.6" };
+        // SAFETY: the system's own library, by its name; it stays open.
+        let handle = *HANDLE.get_or_init(|| unsafe { dlopen(name.as_ptr(), NOW) } as usize);
+        (handle != 0).then_some(handle as *mut std::ffi::c_void)
+    }
+    #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "android")))]
+    None
 }
 
 /// A C symbol of the process: from the C library this executable links, then
@@ -380,9 +402,6 @@ struct Built {
 /// Compile `bodies` for `isa` ([`jit_coil`]).
 #[allow(clippy::too_many_arguments)]
 fn build(isa: Arc<dyn TargetIsa>, bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &[(String, String)], all_linked: bool, package: &[u8], entry: &AotEntryPoints, cache: Option<&Arc<FuncCache>>) -> Result<Built, String> {
-    if !entry.coil_runtime {
-        return Err("this compiles a program on the runtime written in Coil".to_string());
-    }
     let mut excluded = HashMap::default();
     loop {
         let mut plan = linked_plan(bodies, &excluded, body_ids, entry, &isa.triple().to_string());
@@ -390,7 +409,7 @@ fn build(isa: Arc<dyn TargetIsa>, bodies: &[NativeBody], body_ids: &StdHashMap<S
         plan.func_cache = cache.cloned();
         let refused = plan.refused.clone();
         let reserve = jit_reserve(bodies, &plan);
-        let (mut module, symbols) = coil_module(isa.clone(), reserve);
+        let (mut module, symbols) = coil_module(isa.clone(), reserve)?;
         let mut rec = Recording { inner: &mut module, funcs: Vec::new(), data: Vec::new() };
         let (ids, compiled) = match define_linked(&mut rec, bodies, body_ids, statics, all_linked, package, entry, &plan, &*isa)? {
             Ok(done) => done,
@@ -423,7 +442,7 @@ fn build(isa: Arc<dyn TargetIsa>, bodies: &[NativeBody], body_ids: &StdHashMap<S
 /// Compile `bodies`, which hold the runtime's (`coil_rt::*`), with the
 /// program's data and `main` as [`aot`](crate::aot) would for an executable
 /// on the runtime written in Coil, into memory. `entry` is what
-/// `coil package` passes; its `coil_runtime` must be set. Of the runtime,
+/// `coil package` passes. Of the runtime,
 /// only the functions the program reaches are compiled.
 /// `opened` are the functions among `statics` whose library `bind` opens;
 /// the others are the process's.
@@ -512,9 +531,12 @@ fn missing_runtime(built: &Built, bodies: &[NativeBody]) -> runtime_surface::Sur
     surface
 }
 
+/// The smallest reservation [`coil_module`] tries for a larger `reserve`.
+const LEAST_RESERVE: usize = 64 << 20;
+
 /// A module for code on the runtime written in Coil, and what its symbols
 /// resolve to.
-fn coil_module(isa: Arc<dyn TargetIsa>, reserve: usize) -> (JITModule, Arc<Mutex<Symbols>>) {
+fn coil_module(isa: Arc<dyn TargetIsa>, reserve: usize) -> Result<(JITModule, Arc<Mutex<Symbols>>), String> {
     let symbols = Arc::new(Mutex::new(Symbols::default()));
     let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
     let seen = symbols.clone();
@@ -530,11 +552,16 @@ fn coil_module(isa: Arc<dyn TargetIsa>, reserve: usize) -> (JITModule, Arc<Mutex
             Some(unbound_symbol as *const u8)
         })
     }));
-    // One reservation, as for the JIT on the Rust runtime ([`jit_module`]).
-    if let Ok(arena) = cranelift_jit::ArenaMemoryProvider::new_with_size(reserve) {
-        jb.memory_provider(Box::new(arena));
-    }
-    (JITModule::new(jb), symbols)
+    // One reservation: the code addresses its data and calls its functions
+    // with 32-bit offsets, which separate allocations may be too far apart
+    // for. Windows refuses one that does not fit the memory it has left; the
+    // code takes far less than `reserve`.
+    let least = reserve.min(LEAST_RESERVE);
+    let arena = std::iter::successors(Some(reserve), |r| (*r > least).then(|| (r / 2).max(least)))
+        .find_map(|r| cranelift_jit::ArenaMemoryProvider::new_with_size(r).ok())
+        .ok_or_else(|| format!("no {} MiB of memory in one piece for the program's code", least.div_ceil(1 << 20)))?;
+    jb.memory_provider(Box::new(arena));
+    Ok((JITModule::new(jb), symbols))
 }
 
 /// The [`CoilJit`] of `module`, finalized.
@@ -604,6 +631,20 @@ pub fn is_coil_image(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC)
 }
 
+/// The address space a load of `built`'s image reserves: what its functions
+/// and data take, each at the start of a page, with room for the stubs and
+/// table entries of each relocation. Windows counts a reservation as used
+/// memory, so the first compile's generous one ([`jit_reserve`]) is not for
+/// every load.
+fn image_reserve(built: &Built) -> usize {
+    const PAGE: usize = 16 << 10;
+    const PER_RELOC: usize = 32;
+    let whole = |size: usize, align: u64, relocs: usize| (size + relocs * PER_RELOC + align as usize).next_multiple_of(PAGE);
+    let funcs: usize = built.funcs.iter().map(|f| whole(f.bytes.len(), f.align, f.relocs.len())).sum();
+    let data: usize = built.data.iter().map(|(_, d)| whole(d.init.size(), d.align.unwrap_or(0), d.function_relocs.len() + d.data_relocs.len())).sum();
+    (funcs + data + PAGE).min(built.reserve)
+}
+
 /// The image of the module `built`: every declaration in id order, so that a
 /// new module gives each the same id, then what each function and data
 /// object holds, the functions to open (`opened`) and the debug info.
@@ -611,7 +652,7 @@ pub fn is_coil_image(bytes: &[u8]) -> bool {
 fn encode(built: &Built, opened: &[(String, String)]) -> Option<Vec<u8>> {
     let mut w = Writer::default();
     w.bytes(built.module.isa().triple().to_string().as_bytes());
-    w.u64(built.reserve as u64);
+    w.u64(image_reserve(built) as u64);
     let decls = built.module.declarations();
     let funcs: Vec<_> = decls.get_functions().collect();
     w.len(funcs.len());
@@ -741,7 +782,7 @@ pub fn load_coil(image: &[u8], bind: BindExtern<'_>) -> Result<CoilJit, String> 
         return Err(format!("its code is for {target}, not for {}", target_lexicon::Triple::host()));
     }
     let reserve = r.u64()? as usize;
-    let (mut module, symbols) = coil_module(jit_isa()?, reserve);
+    let (mut module, symbols) = coil_module(jit_isa()?, reserve)?;
     let sig = module.make_signature();
     for k in 0..r.len()? {
         let name = read_name(&mut r)?;

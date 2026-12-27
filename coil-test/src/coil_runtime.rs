@@ -1,9 +1,9 @@
 //! `coil test` on the runtime written in Coil (`compiler/src/prelude/rt.coil`),
 //! the default: each case runs as a program of its own.
 //!
-//! A file is compiled here as for the Rust runtime, with a body per case that
+//! A file is compiled here as for the other engines, with a body per case that
 //! runs it as a program's `main` would (`compiler::TEST_CASE_WRAPPER`). Its
-//! archive goes to a temporary file, and `coil run ARCHIVE --runtime coil
+//! archive goes to a temporary file, and `coil run ARCHIVE
 //! --test-case K` runs case `K` in a process of its own: the module (program
 //! and runtime) is compiled once, by the first case, and the others take it
 //! from the code cache. A case's output is the process's; how it ended is
@@ -11,8 +11,7 @@
 //! `TEST_CASE_ERR` and its `Err` text), and a panic is the process's report
 //! and status. With `--coverage` the case counts its probes in a file both
 //! processes have (`--test-state`), so a case that crashes still counts.
-//! Nothing falls back to the Rust runtime: a program the Coil runtime cannot
-//! run fails, with what it lacks as the reason.
+//! A program that cannot start fails, with what it lacks as the reason.
 //! `docs/internals/coil-runtime-aot.md`, "coil test".
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -129,7 +128,7 @@ fn failed(why: String) -> CaseRun {
 fn run_case(archive: &Path, prepared: &CoilPrepared, case: Option<usize>, timeout: Option<Duration>) -> CaseRun {
     let expect_ok_result = prepared.expect_ok_result;
     let mut cmd = Command::new(coil());
-    cmd.arg("run").arg(archive).args(["--runtime", "coil", "--test-source"]).arg(&prepared.source).args(&prepared.libraries);
+    cmd.arg("run").arg(archive).args(["--test-source"]).arg(&prepared.source).args(&prepared.libraries);
     if let Some(k) = case {
         cmd.arg("--test-case").arg(k.to_string());
     }
@@ -156,11 +155,11 @@ fn run_case(archive: &Path, prepared: &CoilPrepared, case: Option<usize>, timeou
     };
     let mut stdout = output.stdout;
     let stderr = output.stderr;
-    if String::from_utf8_lossy(&stderr).contains("without `--runtime coil`") {
-        let why = String::from_utf8_lossy(&stderr).lines().find_map(|l| l.strip_prefix("error: ")).unwrap_or("the Coil runtime cannot run it").to_string();
-        return CaseRun { stdout, stderr, timed_out, ..failed(format!("the Coil runtime cannot run it: {why}")) };
-    }
     let status = output.status.code();
+    if !timed_out && status == Some(1) && !has_started(&state.0) {
+        let why = String::from_utf8_lossy(&stderr).lines().find_map(|l| l.strip_prefix("error: ")).unwrap_or("it did not start").to_string();
+        return CaseRun { stdout, stderr, ..failed(format!("the Coil runtime cannot run it: {why}")) };
+    }
     let err = compiler::TEST_CASE_ERR.as_bytes();
     let ok = compiler::TEST_CASE_OK.as_bytes();
     let mut reason = None;

@@ -1,4 +1,4 @@
-//! The bodies of the runtime written in Coil, for `--runtime coil`
+//! The bodies of the runtime written in Coil
 //! (docs/internals/coil-runtime-aot.md, "The runtime's own compile").
 //!
 //! They are the same for every program, and compiling them costs more than
@@ -85,25 +85,17 @@ pub fn write_carried(out: &Path) -> Result<(), String> {
     std::fs::write(out, bytes).map_err(|e| format!("cannot write `{}`: {e}", out.display()))
 }
 
-/// The entry `name` at the end of `exe`, before the Rust runtime there
-/// ([`super::RUNTIME_MAGIC`]) when it has that too.
+/// The entry `name` at the end of `exe`.
 fn carried(exe: &Path, name: &str) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(exe).ok()?;
-    let mut end = f.metadata().ok()?.len();
-    // Where what ends at `end` with `magic` starts, and its length.
-    let mut part = |end: u64, magic: &[u8; 8]| -> Option<(u64, u64)> {
-        let mut tail = [0u8; 16];
-        f.seek(SeekFrom::Start(end.checked_sub(16)?)).ok()?;
-        f.read_exact(&mut tail).ok()?;
-        let len = u64::from_le_bytes(tail[..8].try_into().ok()?);
-        (tail[8..] == *magic).then_some(())?;
-        Some(((end - 16).checked_sub(len)?, len))
-    };
-    if let Some((start, _)) = part(end, super::RUNTIME_MAGIC) {
-        end = start;
-    }
-    let (start, len) = part(end, CARRIED_MAGIC)?;
+    let end = f.metadata().ok()?.len();
+    let mut tail = [0u8; 16];
+    f.seek(SeekFrom::Start(end.checked_sub(16)?)).ok()?;
+    f.read_exact(&mut tail).ok()?;
+    (tail[8..] == *CARRIED_MAGIC).then_some(())?;
+    let len = u64::from_le_bytes(tail[..8].try_into().ok()?);
+    let start = (end - 16).checked_sub(len)?;
     let mut bytes = vec![0; usize::try_from(len).ok()?];
     f.seek(SeekFrom::Start(start)).ok()?;
     f.read_exact(&mut bytes).ok()?;
@@ -225,8 +217,7 @@ fn store(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    /// A `coil` carries the runtime with and without the Rust one after it,
-    /// and gives it out by its name only.
+    /// A `coil` gives out the runtime it carries by its name only.
     #[test]
     fn a_carried_runtime_is_found_by_name() {
         let exe = std::env::temp_dir().join(format!("coil_carried_{}", std::process::id()));
@@ -237,12 +228,9 @@ mod tests {
         };
         let plain = b"the compiler, itself".to_vec();
         let with = [plain.clone(), part(b"name1234mir", CARRIED_MAGIC)].concat();
-        let both = [with.clone(), part(b"objects", super::super::RUNTIME_MAGIC)].concat();
-        let rust = [plain.clone(), part(b"objects", super::super::RUNTIME_MAGIC)].concat();
         assert_eq!(find(&with, "name1234").as_deref(), Some(&b"mir"[..]));
-        assert_eq!(find(&both, "name1234").as_deref(), Some(&b"mir"[..]));
-        assert_eq!(find(&both, "name9999"), None);
-        for none in [&plain, &rust, &with[with.len() - 20..].to_vec(), &Vec::new()] {
+        assert_eq!(find(&with, "name9999"), None);
+        for none in [&plain, &with[with.len() - 20..].to_vec(), &Vec::new()] {
             assert_eq!(find(none, "name1234"), None);
         }
         let _ = std::fs::remove_file(&exe);

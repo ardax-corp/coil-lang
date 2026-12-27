@@ -22,6 +22,11 @@ use coil_native::CoilJit;
 
 mod signals;
 
+/// Which build of `coil` this library is of: scripts/build_target_kit.py
+/// looks for it in the archive, whose link drops what nothing uses.
+#[used]
+static BUILD_ID: &str = coil_build_id::BUILD_ID;
+
 /// A program's code, with its runtime's functions. They take and return
 /// words.
 struct Program {

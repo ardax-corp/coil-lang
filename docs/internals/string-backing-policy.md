@@ -107,9 +107,8 @@ include the following.
 
 ## Audit
 
-Build with `cargo build --release -p coil -p coil-rt --features machine/string-audit`.
-Use the matching runtime library for packages. Build `coil-embed` with
-the same feature for WASI. Run `machine/tests/strings/backing.coil` with
+Build with `cargo build --release -p coil --features machine/string-audit`.
+Build `coil-embed` with the same feature for WASI. Run `machine/tests/strings/backing.coil` with
 `--fold-calls off --no-build-cache` and the stdlib root. Capture stderr and
 run `python3 machine/tests/strings/check_audit.py rc <log>` with the actual
 mode in place of rc. Check successful exit and compare stdout against the

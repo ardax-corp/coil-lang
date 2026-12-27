@@ -276,13 +276,6 @@ impl Target {
         }
     }
 
-    /// What `rustc` names `coil-rt`'s static library (`[lib] name = "coil"`)
-    /// for this target: MSVC has its own; the GNU one, which releases build,
-    /// is named as on Unix.
-    pub fn runtime_lib(self) -> &'static str {
-        if self.env == Env::Msvc { "coil.lib" } else { "libcoil.a" }
-    }
-
     /// The JIT runner's file name (`--no-aot`).
     pub fn runner(self) -> String {
         format!("coil-embed{}", self.exe_suffix())
@@ -300,14 +293,11 @@ impl Target {
 
     /// Whether an AOT executable links a library an `extern` block names by
     /// name, for the OS loader to bind at start: ELF `DT_NEEDED` with a run
-    /// path. On macOS (`@rpath`) and Windows (the import table) only the
-    /// runtime written in Coil does: the Rust one opens it at start. A
-    /// static musl executable loads no shared library at all.
-    pub fn links_shared_libraries(self, coil_runtime: bool) -> bool {
+    /// path, macOS's `@rpath`, Windows's import table. A static musl executable loads no shared library at all.
+    pub fn links_shared_libraries(self) -> bool {
         match self.os {
             Os::Linux => self.env != Env::Musl,
-            Os::Android => true,
-            Os::Macos | Os::Ios | Os::Windows => coil_runtime,
+            Os::Android | Os::Macos | Os::Ios | Os::Windows => true,
             _ => false,
         }
     }
@@ -677,11 +667,6 @@ impl Kit {
     fn file(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
-
-    /// The runtime library in the kit, if it lists one.
-    pub fn runtime(&self, target: Target) -> Option<PathBuf> {
-        self.libs.iter().find(|l| Path::new(l.as_str()).file_name().is_some_and(|f| f == target.runtime_lib())).map(|l| self.file(l))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1002,8 +987,7 @@ mod tests {
     /// A host link on windows-gnu names what the link kits import: a static
     /// native built with Rust's `ring` (coil-tls's libtls.a) calls
     /// `BCryptGenRandom`, and its standard library's locks `WaitOnAddress`.
-    /// Its `.a` carries neither import library, and only the ordinary
-    /// runtime brings the second along.
+    /// Its `.a` carries neither import library.
     #[test]
     fn windows_host_link_names_what_a_rust_static_imports() {
         let win = Target::parse("x86_64-pc-windows-gnu").unwrap();
@@ -1035,8 +1019,7 @@ mod tests {
         assert_eq!(win.shared_lib_filename("tls"), "tls.dll");
         assert_eq!(mac.shared_lib_filename("tls"), "libtls.dylib");
         assert_eq!(musl.shared_lib_filename("tls"), "libtls.so");
-        assert!(!musl.links_shared_libraries(true));
-        assert_eq!(Target::find("x86_64-pc-windows-msvc").unwrap().runtime_lib(), "coil.lib");
+        assert!(!musl.links_shared_libraries());
         assert_eq!(Target::find("x86_64-pc-windows-msvc").unwrap().cross, None);
         assert_eq!(Target::find("x86_64-unknown-linux-gnu").unwrap().cross, None);
     }
@@ -1044,7 +1027,7 @@ mod tests {
     fn kit_text(triple: &str, flavor: &str, build: &str) -> String {
         format!(
             "# a kit\nformat = 1\ntriple = \"{triple}\"\ncoil_build_id = \"{build}\"\nlld_flavor = \"{flavor}\"\n\
-             pre = [\"crt1.o\", \"crti.o\"]\nlibs = [\n  \"libcoil.a\", # the runtime\n  \"libc.a\",\n]\npost = [\"crtn.o\"]\nsystem = []\n"
+             pre = [\"crt1.o\", \"crti.o\"]\nlibs = [\n  \"libm.a\", # maths\n  \"libc.a\",\n]\npost = [\"crtn.o\"]\nsystem = []\n"
         )
     }
 
@@ -1055,11 +1038,9 @@ mod tests {
         let wasm = Kit::parse(Path::new("/k"), "format = 1\ntriple = \"wasm32-wasip1\"\ncoil_build_id = \"b\"\nlld_flavor = \"none\"\n").unwrap();
         assert_eq!(wasm.flavor, None);
         assert_eq!(kit.pre, ["crt1.o", "crti.o"]);
-        assert_eq!(kit.libs, ["libcoil.a", "libc.a"]);
+        assert_eq!(kit.libs, ["libm.a", "libc.a"]);
         assert_eq!(kit.post, ["crtn.o"]);
         assert!(kit.system.is_empty());
-        let musl = Target::find("x86_64-unknown-linux-musl").unwrap();
-        assert_eq!(kit.runtime(musl), Some(PathBuf::from("/k/libcoil.a")));
 
         assert!(Kit::parse(Path::new("/k"), &kit_text("t", "coff", "b")).unwrap_err().contains("lld_flavor"));
         assert!(Kit::parse(Path::new("/k"), "format = 2\n").unwrap_err().contains("format 2"));
@@ -1072,7 +1053,7 @@ mod tests {
     fn a_kit_from_another_build_or_target_is_refused() {
         let dir = std::env::temp_dir().join(format!("coil-kit-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for f in ["crt1.o", "crti.o", "crtn.o", "libcoil.a", "libc.a"] {
+        for f in ["crt1.o", "crti.o", "crtn.o", "libm.a", "libc.a"] {
             std::fs::write(dir.join(f), b"").unwrap();
         }
         let musl = Target::find("x86_64-unknown-linux-musl").unwrap();
@@ -1099,7 +1080,7 @@ mod tests {
         assert!(at("-flavor") < at("-static"));
         assert!(at("/k/crti.o") < at("/t/program.o"));
         assert!(at("/t/program.o") < at("--start-group"));
-        assert!(at("--start-group") < at("/k/libcoil.a") && at("/k/libc.a") < at("--end-group"));
+        assert!(at("--start-group") < at("/k/libm.a") && at("/k/libc.a") < at("--end-group"));
         assert!(at("--end-group") < at("/k/crtn.o"));
         assert!(args.contains(&"--strip-debug".to_string()));
 

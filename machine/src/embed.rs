@@ -1,7 +1,7 @@
 //! A program a host application starts and calls: its runtime, which the
 //! program's `extern fn`s run on (docs/internals/embedding.md).
 //!
-//! The host starts one with `coil_runtime_new` (in `coil-rt`), which runs
+//! The host starts one with `coil_runtime_new` (on wasm), which runs
 //! the program's startup and attaches the runtime to the calling thread. An
 //! `extern fn`'s C entry calls [`crate::native::coil_native_export`]: inside
 //! a C call Coil made (the host called back), the call runs on that call's

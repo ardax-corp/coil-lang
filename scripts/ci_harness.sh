@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One `.coil` harness cell of CI: every corpus under one compiler / engine
 # setting (`scripts/test_corpora.py`), with the binaries a `harness build`
-# job left in harness-bin/ (coil, coil-test, libcoil.a; rc-check/coil-test
+# job left in harness-bin/ (coil, coil-test; rc-check/coil-test
 # for the count check).
 #
 #   scripts/ci_harness.sh VARIANT
@@ -112,11 +112,10 @@ cell() {
     # program whose output depends on time or scheduling, and
     # `// @xfail auto-par #issue` lists a known difference.
     auto-par) python3 scripts/auto_par_diff.py --bin harness-bin -- $FLAGS ;;
-    # Every program, packaged on both runtimes and run: the one written in
-    # Coil (the default, docs/internals/coil-runtime-aot.md) must do what
-    # the Rust one (`--runtime rust`) does. `// @skip coil-runtime <why>` and
-    # `// @xfail coil-runtime #issue` as for the cells above. In quarters, as
-    # each program is linked twice.
+    # Every program, packaged on the runtime written in Coil
+    # (docs/internals/coil-runtime-aot.md) and run: it must do what the MIR
+    # interpreter does. `// @skip coil-runtime <why>` and
+    # `// @xfail coil-runtime #issue` as for the cells above. In quarters.
     coil-runtime-[1-4])
       python3 scripts/coil_runtime_parity.py harness-bin/coil tests examples \
         --shard "${variant##*-}/4" --max-refused 0 -- -A --allow-libc --allow-memory $FLAGS ;;
@@ -154,11 +153,8 @@ status=$?
 if [ "$variant" = native ]; then
   mkdir -p target/native-hello
   printf 'use io::sync::println;\nfn main() {\n    let _ = println("hello");\n}\n' > target/native-hello/hello.coil
-  for runtime in coil rust; do
-    COIL_RT_LIB=harness-bin/libcoil.a harness-bin/coil package --runtime "$runtime" --root .deps/coil-stdlib/src \
-      target/native-hello/hello.coil -o "target/native-hello/hello-$runtime" || status=1
-    ls -l "target/native-hello/hello-$runtime" || status=1
-  done
+  harness-bin/coil package --root .deps/coil-stdlib/src target/native-hello/hello.coil -o target/native-hello/hello || status=1
+  ls -l target/native-hello/hello || status=1
   python3 scripts/native_inventory.py target/native-inventory.tsv --max refused=0 --max failed=0 || status=1
   # Every C function the runtime written in Coil imports is in a group of
   # scripts/platform/runtime_imports.txt (#3518).

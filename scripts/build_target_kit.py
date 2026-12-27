@@ -3,14 +3,13 @@
 an executable with, on any host, through lld and no C compiler.
 
     scripts/build_target_kit.py --triple TRIPLE --coil BIN_DIR/coil \
-        --runtime libcoil.a --load libcoil_load.a --embed coil-embed \
+        --load libcoil_load.a --embed coil-embed \
         --out dist
 
 Writes dist/coil-target-TRIPLE.tar.gz, rooted at TRIPLE/ (the layout is the
 docs/internals/link-kits.md):
 
     TRIPLE/kit.toml          triple, coil build id, lld flavour, link inputs
-    TRIPLE/libcoil.a         the runtime
     TRIPLE/libcoil_load.a    the JIT-loading embedding library
     TRIPLE/coil-embed[.exe]  the JIT runner (`--no-aot`)
     (wasm32-wasip1: coil-embed.wasm, and coil-embed.o crt1-command.o libc.a
@@ -21,24 +20,23 @@ docs/internals/link-kits.md):
     + the target's own link inputs:
       *-linux-musl    crt1.o crti.o crtbegin.o crtend.o crtn.o libc.a, from
                       Rust's self-contained musl set, and the runner gcc's
-                      libgcc.a (for libffi's C code; the runtime is built
-                      panic = "abort" with std rebuilt: it needs no unwinder)
+                      libgcc.a (for the C code of a static library)
       *-windows-gnu   crt2.o crtbegin.o crtend.o and every library the
                       MinGW gcc of this runner links a program with (its
                       `-v` link line): the MinGW CRT, UCRT, libgcc and
                       libgcc_eh (the unwinder), the import libraries
-      *-apple-darwin  libSystem.tbd: a text stub that names the symbols the
-                      runtime imports and the C functions the runtime written
-                      in Coil declares, plus Cranelift's libcalls and
-                      dyld_stub_binder, regenerated from this runtime (no
-                      Apple file is copied)
+      *-apple-darwin  libSystem.tbd: a text stub that names the C functions the
+                      runtime declares and the symbols libcoil_load.a
+                      imports (Rust's standard library's, for a static
+                      library written in Rust), plus Cranelift's libcalls
+                      and dyld_stub_binder (no Apple file is copied)
       *-linux-android libc.so libm.so libdl.so liblog.so: stub shared
                       libraries lld links a `--emit shared` library against,
                       naming what bionic exports at API level 28 and below,
                       read from bionic's symbol maps (Apache 2.0, pinned
                       below) and linked here with lld (no NDK file is
-                      copied). An Android kit has no Rust runtime and no
-                      JIT runner: `--runtime coil` and `--emit shared` only.
+                      copied). An Android kit has no JIT runner:
+                      `--emit shared` only.
 
 Runs on the runner that built the runtime for TRIPLE (the release matrix);
 an Android kit on any host with lld (`--lld`).
@@ -109,21 +107,20 @@ def musl_inputs(triple: str, kit: Path) -> dict:
     sc = rust_self_contained(triple)
     for f in ["crt1.o", "crti.o", "crtbegin.o", "crtend.o", "crtn.o", "libc.a"]:
         shutil.copy2(sc / f, kit / f)
-    # The C code in the runtime (libffi, built by the runner's gcc) calls
-    # libgcc's helpers: on aarch64 the outline atomics (__aarch64_swp4_sync...).
+    # C code in a static library the program links calls libgcc's helpers: on aarch64 the outline atomics (__aarch64_swp4_sync...).
     libgcc = Path(run(["gcc", "-print-libgcc-file-name"]).strip())
     shutil.copy2(libgcc, kit / "libgcc.a")
     return {
         "lld_flavor": "elf",
         "pre": ["crt1.o", "crti.o", "crtbegin.o"],
-        "libs": ["libcoil.a", "libgcc.a", "libc.a"],
+        "libs": ["libgcc.a", "libc.a"],
         "post": ["crtend.o", "crtn.o"],
         "system": [],
     }
 
 
 # The libraries `coil package` names on windows-gnu (package_app.rs,
-# system_libs) and the ones the runtime's dependencies import; gcc adds its
+# system_libs) and the ones Rust's standard library imports; gcc adds its
 # own CRT set after them.
 MINGW_LIBS = ["kernel32", "ntdll", "userenv", "ws2_32", "dbghelp", "advapi32", "bcrypt", "shell32", "user32", "ole32", "oleaut32"]
 
@@ -175,7 +172,7 @@ def mingw_inputs(kit: Path, cc: str) -> dict:
         sys.exit(f"error: -l{name} not found in {', '.join(map(str, search))}")
 
     pre: list[str] = []
-    libs: list[str] = ["libcoil.a"]
+    libs: list[str] = []
     post: list[str] = []
     seen_lib = False
     for f in files:
@@ -247,10 +244,10 @@ def coil_runtime_externs() -> set[str]:
 
 
 def darwin_inputs(kit: Path) -> dict:
-    syms = set(undefined_symbols(kit / "libcoil.a"))
+    syms = set(undefined_symbols(kit / "libcoil_load.a"))
     syms.update("_" + s for s in coil_runtime_externs())
     syms.update("_" + s for s in CRANELIFT_LIBCALLS)
-    # libiconv is its own dylib; everything else the runtime imports is in
+    # libiconv is its own dylib; everything else is in
     # libSystem (libc, libm, pthread, libunwind, dyld, libdispatch).
     iconv = sorted(s for s in syms if s.startswith(("_iconv", "_libiconv")))
     system = sorted(syms - set(iconv)) + ["dyld_stub_binder"]
@@ -259,7 +256,7 @@ def darwin_inputs(kit: Path) -> dict:
     if iconv:
         (kit / "libiconv.tbd").write_text(tbd("/usr/lib/libiconv.2.dylib", iconv))
         names.append("iconv")
-    return {"lld_flavor": "macho", "pre": [], "libs": ["libcoil.a"], "post": [], "system": names}
+    return {"lld_flavor": "macho", "pre": [], "libs": [], "post": [], "system": names}
 
 
 # The Android API level the kits link for: the oldest system whose C library
@@ -384,7 +381,6 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--triple", required=True)
     ap.add_argument("--coil", required=True, type=Path, help="the coil binary these were built with")
-    ap.add_argument("--runtime", type=Path, help="libcoil.a (not for wasm)")
     ap.add_argument("--load", type=Path, help="libcoil_load.a (not for wasm)")
     ap.add_argument("--embed-threads", type=Path, help="wasm32-unknown-emscripten: the runner with threads, coil-embed-threads.wasm")
     ap.add_argument("--embed", type=Path, help="the JIT runner (not for Android)")
@@ -400,17 +396,12 @@ def main() -> None:
     if not android and a.embed is None:
         sys.exit("error: --embed is needed for this kit")
     if not wasm and not android:
-        if a.runtime is None or a.load is None:
-            sys.exit("error: --runtime and --load are needed for a native kit")
-        runtime = a.runtime.read_bytes()
-        if b"coil-rt profile: release;" not in runtime:
-            sys.exit(f"error: {a.runtime} is not a release build of the runtime")
-        # Only these archives carry coil-rt's DESKTOP_BUILD_ID. Kit::load
-        # checks the manifest, so verify its ID against the bytes we pack.
-        if a.triple in ("aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-gnu"):
-            if bid.encode() not in runtime:
-                sys.exit(f"error: {a.runtime} lacks the CLI build ID {bid}; "
-                         "rebuild coil and coil-rt from the same sources with matching COIL_DESKTOP_MEMORY")
+        if a.load is None:
+            sys.exit("error: --load is needed for a native kit")
+        # `Kit::load` checks the manifest's build id: it must be this
+        # library's too.
+        if bid.encode() not in a.load.read_bytes():
+            sys.exit(f"error: {a.load} is not of the build of {a.coil} ({bid})")
 
     stage = Path(tempfile.mkdtemp())
     kit = stage / a.triple
@@ -453,9 +444,6 @@ def main() -> None:
             shutil.copy2(a.embed_threads, kit / "coil-embed-threads.wasm")
             shutil.copy2(script, kit / "coil-embed-threads.js")
     elif not android:
-        (kit / "libcoil.a").write_bytes(runtime)
-        shutil.copystat(a.runtime, kit / "libcoil.a")
-        del runtime
         shutil.copy2(a.load, kit / "libcoil_load.a")
         exe = ".exe" if "windows" in a.triple else ""
         shutil.copy2(a.embed, kit / f"coil-embed{exe}")

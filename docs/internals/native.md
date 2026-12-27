@@ -1010,31 +1010,17 @@ triple, and a link with lld and that target's kit instead of `cc`
    it (#3156); `x86-64-v2` or `x86-64` reach older and Atom-class x86 CPUs; `native` the packaging CPU's every feature (what the JIT and code images
    always take); or a Cranelift CPU or level such as `x86-64-v3`, with the features it
    implies that Cranelift's presets leave out (AVX under AVX2, which VEX encodings and FMA
-   need). The object defines `coil_aot_entries` / `coil_aot_entry_count`
-   (one `AotEntry` per compiled body, the function address relocated in),
-   `coil_aot_sites` / `coil_aot_site_count` (call-site words) and
-   `coil_aot_refused_count` (bodies left out), `coil_aot_package` /
-   `coil_aot_package_len` (the program's data, below), and imports the runtime helpers
-   by name (`machine::native::helper_symbols()`, all `#[unsafe(no_mangle)]`).
-2. The runtime. By default it is the one written in Coil, compiled into `program.o`
-   itself ([coil-runtime-aot.md](coil-runtime-aot.md)), and `cc` links that object with
-   the C library alone. With `--runtime rust`, `cc` links it with `libcoil.a` (the `coil-rt` staticlib, `[lib] name =
-   "coil"`; `package_app::find_runtime`): `COIL_RT_LIB`, else `libcoil.a` beside `coil`
-   (what a release archive ships, and a cargo build's `target/<profile>/`), else the copy
-   embedded at the end of `coil` (`scripts/embed_runtime.py`, which the release workflow
-   also runs, so a `coil` copied on its own still links: the library, its length,
-   `COILRT\0\1`; before it the runtime written in Coil as MIR, which a first run would
-   compile, `COILMIR\1`), written once to `<cache>/runtime/<sha256 prefix>/`
-   (`package_app::embedded_runtime`), else a `libcoil_rt.a` beside `coil`, the name
-   before the rename, which comes after the embedded copy so a stale one does not shadow
-   it. `--strip-symbols` (`debug` by default, `none`, `all`)
-   sets what the linker strips: the DWARF (the Rust runtime's, and the program's, which
-   `none` keeps for a native debugger: embedding.md, phase 6), then the symbol table.
-   Coil's backtraces read the program's own line table (`-g`), so stripping keeps them. The object
-   defines `main` when the program has one; on the Rust runtime it calls `coil-rt`'s `coil_rt_main`, which
-   calls `machine::native::install_aot` with those symbols, then hands
-   `coil_aot_package` to `coil_cli::run_linked_package`, and the driver runs it
-   (`machine::run_natively`). The executable does not read its own file.
+    need). The object defines `coil_aot_package` / `coil_aot_package_len` (the program's
+   data, below).
+2. The runtime is the one written in Coil, compiled into `program.o` itself
+   ([coil-runtime-aot.md](coil-runtime-aot.md)); `cc` links that object with the C
+   library alone. A release's `coil` also carries that runtime as MIR
+   (`scripts/embed_runtime.py`), which its first run would compile otherwise.
+   `--strip-symbols` (`debug` by default, `none`, `all`) sets what the linker strips:
+   the program's DWARF (which `none` keeps for a native debugger: embedding.md, phase 6),
+   then the symbol table. Coil's backtraces read the program's own line table (`-g`), so
+   stripping keeps them. The object defines `main` when the program has one. The
+   executable does not read its own file.
 
 `coil_aot_package` is `common::linked_package`: the archive, the native lock and a
 trailer with `PACKAGE_FLAG_LINKED`, whose `archive_offset` counts back from the trailer.
@@ -1052,9 +1038,8 @@ its `startup` is empty and its `main` is `__start`, so the driver calls one body
 nothing. A panic's backtrace leaves `__start`'s frame out (`Locator::native_site_line`).
 The JIT runner and `coil FILE` keep the startup list.
 
-`--emit` stops before the link. `--emit obj` writes the object: `cc app.o` (and `libcoil.a`
-with `--runtime rust`) makes the program, with your own objects beside it. `--emit lib`
-puts the object in an archive with `ar` (`AR`), on the Rust runtime a copy of its library:
+`--emit` stops before the link. `--emit obj` writes the object: `cc app.o` makes the program, with your own objects beside it. `--emit lib`
+puts the object in an archive with `ar` (`AR`):
 one input for the link. A program with a `main`
 makes a Coil program, as before. One without is a library for a host application whose own
 `main` starts the runtime (`coil_runtime_new`) and calls the program's `extern fn`s; each
@@ -1067,18 +1052,13 @@ symbols for that link. `coil package` prints the link line.
 A body native code refuses is an error naming it and why, at package time on both kinds
 of executable. No source program reaches one today: parameters, captures, generator
 arguments and live words have no limit in native code, and the corpus reports no
-refusal. If the object or the link fails (no `cc`, or with `--runtime rust` no `libcoil.a`) the package fails
+refusal. If the object or the link fails (no `cc`) the package fails
 and says so: the runner is several times larger, so it is packaged only with `--no-aot`.
-On Windows `cc` is a mingw toolchain's. A runtime library built in debug carries
-`coil-rt profile: debug;` (`PROFILE_MARK` in `coil-rt`), and `coil package` warns when it
-links one. On Linux and Windows the link uses lld when `cc -fuse-ld=lld` works, else
+On Windows `cc` is a mingw toolchain's. On Linux and Windows the link uses lld when `cc -fuse-ld=lld` works, else
 the default linker; a `--link-arg` naming `-fuse-ld` picks it instead. On Linux lld is
 about 40 KB smaller. On windows-gnu it is what drops unreached code at all: GNU ld's PE
 script keeps every `.pdata` entry, each names a function, so `--gc-sections` keeps every
-function; and the windows-gnu target puts a crate's functions in one section, so
-`scripts/build_runtime.sh` builds the runtime there with `-Zfunction-sections=yes`
-(the release runtime linked with no FFI: 1.55 MB -> 0.73 MB stripped, cross-linked).
-MSYS2 has lld as `mingw-w64-ucrt-x86_64-lld`.
+function. MSYS2 has lld as `mingw-w64-ucrt-x86_64-lld`.
 `.github/workflows/native-platforms.yml` runs every way a program starts on macOS and
 Windows.
 
@@ -1133,56 +1113,6 @@ opens the libraries the package's native lock names, and calls its `main`; nothi
 compiled. Nothing about it needs `cc`, so it is what a host that cannot link gets. A body
 that does not compile fails the package. An AOT package has its code in the executable.
 
-With `--runtime rust` (deprecated) the runner carries the program's MIR instead and JITs it
-at every start, on the Rust runtime (`coil_native::install_section`,
-`coil_cli::try_run_embedded_with`).
-
-### Size and speed
-
-Measured on feature/native 544b4ba (2026-11-05, x86_64 Linux, release `coil` and
-`coil-rt`). A packaged hello world was 1.58 MB with `--strip-symbols all` (1.85 MB by
-default). What remained was the runtime the host-native table reached (heap, driver, host
-natives, FFI, threads, reactor, archive reader): `--gc-sections` cannot drop a native
-the table names. The executable now links a per-program table (below): 1.09 MB stripped
-on feature/native 7e00bc9 (2026-11-08), from 1.53 MB, and its start runs 0.83M
-instructions instead of 2.33M (callgrind), as it builds ~25 natives instead of 213 (twice:
-the runtime's table and native code's).
-
-On feature/native 6e9943a (2026-11-20) a hello world was 1,107 KB with `--strip-symbols
-all`. Two changes take it to 675 KB (-39%) with the same instruction counts:
-
-- **FFI link gate** (-131 KB): `Driver::HOST.ffi` reaches the FFI hook only through
-  `NativeStart::ffi` (`machine::FFI_HOOK`), and `run_package` reads the native lock and
-  builds the `dload` gate only through `coil_cli::FfiLink`. `coil-rt` exports the full
-  link as `coil_ffi_link`, and the AOT object's `coil_aot_ffi` holds its address when a
-  body has a `MirInst::Ffi`, else null (`coil_native::ffi_link_table`). Without that
-  reference the link drops `libloading`, the FFI registry, the `dload` gate and
-  `sha2`. Every other start (`coil FILE`, `coil run`, the JIT runner, `coil debug`)
-  passes the hook. A program with no FFI op whose package still says it uses FFI exits
-  with "linked without FFI"; `coil package` makes neither. When every library the
-  program's `extern` blocks name is linked into the executable (`--link-static`, or a
-  shared library on ELF), `coil_aot_ffi` holds
-  `coil_ffi_link_linked` instead (`coil_cli::FFI_LINK_LINKED`,
-  `machine::FFI_LINKED_HOOK`): module setup's load, declare and address ops read the
-  executable's `coil_static_syms` table, and there is no native lock, gate or `dload`
-  (`examples/ffi_sum.coil`: 1,045 KB -> 905 KB with `--strip-symbols all`, then with
-  libffi). A direct call makes its own argument copies (`machine::ffi::DirectCopies`,
-  through `coil_native_ffi_arg` / `coil_native_ffi_done`) and panics on an argument it
-  cannot pass. No AOT executable makes an extern call through the runtime: it has no
-  code generator for the runtime's call stubs, so `coil package` refuses a program
-  that would (an argument tuple, or a signature native code cannot place) and points at
-  `--no-aot` (docs/internals/c-abi-layer.md). No runtime links libffi, so the
-  windows-gnu libffi symbol stubs (#2907) are gone.
-- **Size-trimmed std** (-300 KB, `--runtime rust`): `scripts/build_runtime.sh` builds the release
-  `libcoil.a` on Linux with std rebuilt (`-Zbuild-std`, `RUSTC_BOOTSTRAP=1`
-  on stable, needs `rust-src`): without std's backtrace symbolizer (`gimli`,
-  `addr2line`, demangling; Coil backtraces come from the program's line table), std
-  optimized for size, and `-C force-unwind-tables=no` (the runtime is
-  `panic = "abort"`). A Rust-level panic in the runtime prints its message without a
-  Rust backtrace, and `perf` / `gdb` unwind runtime frames by frame pointer only.
-  macOS and Windows keep a plain build until it is measured there. `COIL_RT_PLAIN=1`
-  skips it.
-
 ### Code alignment
 
 Every native function, AOT or JIT, starts on a 64-byte cache line (`aligned_isa`:
@@ -1210,45 +1140,6 @@ no block, so a change inside a function, or one that inlines into it, still move
 loops, and one function can sit in a slow place for good. Compare instruction counts
 (callgrind) when a change moves the function being measured.
 
-### Per-program host natives
-
-`machine::host_natives` builds the host table from groups (`STANDARD_HOST_GROUPS`, in id
-order): a group is a `HostPush` that pushes consecutive ids, one per `push_*` of the
-table, and one per `io` native (`push_io_kind::<K>`, a constant kind, so each keeps
-its own closure). `host_groups!` also exports each group as a symbol,
-`coil_host_group_K`, that holds its `HostPush`.
-
-- `coil_native::aot` lists the groups the program's `HostInvoke`s name, with the
-  groups every runtime calls (`core_host_groups`: `unwind_resume`, the collector's and
-  `region`'s hooks), as
-  `coil_aot_host_groups` (`machine::AotHostGroup`: the symbol's address, first id,
-  count) and `coil_aot_host_group_count`. The link keeps those groups and drops the
-  rest.
-- `coil-rt`'s start (`coil_rt_main`, `coil_runtime_new`) installs them (`machine::native::install_aot_host_groups`) and
-  `run_linked_package` starts on `aot_host_natives`: their natives at their ids and an
-  absent native (`NativeFn::is_absent`, no name) at every other id.
-- The start names no default table: `NativeStart::host_natives` is the table, and each
-  host passes `machine::standard_host_natives()` (built once per process) or the AOT
-  one. A default would name every group, and the link would keep them all.
-- Pushing a group links the runtime part its natives run on, so a table without them
-  leaves it out: the task natives, `contract_fail` and `coro_close` link the scheduler
-  (`driver::link_tasks`: `HostOp::Task` and `HostEnv::park` go through `TASKS`),
-  building a job links the job runner (`worker::link_jobs`, called by
-  `reactor::job_from_spawn_context`, which a thread spawn, an auto-par fork, a
-  `signal` handler's call and a harness case all go through: the reactor runs a job
-  through `job_runner`, and refuses it with none; #3281 was a `signal` handler
-  refused when only the thread groups linked it), and `startup_restore` links the
-  snapshot restore (`driver::link_restore`). The standard table pushes every group,
-  so every other start links them all. On a hello world this leaves out about 110 KB.
-- Native code calls a host native through the runtime's table (`Natives::host_call`,
-  a `HostCall` per id), not a process-wide one, so an absent id bails as an unknown
-  one did. `direct_host_natives` (the standard table, by name) is what `coil-native`
-  plans calls with.
-
-Across the 18 cross-language benches, an AOT executable took 0.37x the wall time of the
-`--no-aot` runner as it was then, the bytecode VM's since deleted (geomean, best of 5),
-and 2.7x Rust's (Go: 1.4-1.5x).
-
 ### Static `extern` libraries
 
 `coil package --link-static [STEM=]PATH` (repeatable) links a static archive for the
@@ -1260,18 +1151,10 @@ archive is the build tool's job (spool); the compiler takes paths only.
 - The compiler lists each `extern` function as `(library, symbol)`
   (`Pipeline::extern_symbols`); `link_aot_executable` keeps those whose library stem is
   linked and hands them to `coil_native::aot`.
-- The object imports each symbol and defines `coil_static_syms` (one
-  `machine::StaticSymbol` per function: stem, symbol, address) and
-  `coil_static_sym_count`; `cc` links `program.o`, the archives, `libcoil.a` (with `--runtime rust`), then
-  the link arguments.
-- `coil-rt`'s start installs the table (`machine::install_static_symbols`).
-  `resolve_library` answers a linked stem with the executable itself, before the dload
-  gate (no file to open, pin or grant at run time; compiling the `extern` block took
-  `--allow-dload`), and an FFI load marks the library object
-  (`ObjLibrary::static_symbols`), so a declare takes each function's address from the
-  table. Calls go as for a shared library: direct.
+- The object imports each symbol and calls it directly; `cc` links `program.o`, the
+  archives, then the link arguments. There is no file to open, pin or grant at run time
+  (compiling the `extern` block took `--allow-dload`).
 - The native lock and `--check-native` skip linked stems.
-- A declare of a symbol the table does not hold looks it up in the process.
 
 ### Shared `extern` libraries
 
@@ -1280,22 +1163,19 @@ library an `extern` block names that has an `--ffi-native` row (not a system lib
 not `--link-static`) at link time:
 `package_app::shared_links` picks them and checks each file's sha256
 (the native lock's) against its `--dload-pin`, failing the package on a mismatch.
-Their functions go into `coil_static_syms`
-like a static archive's, so at start the loader binds them, the runtime opens no file and
-checks no pin for them (trusted by name), and the natives cache is not searched. The
+Their functions are
+imports like a static archive's, so at start the loader binds them, nothing checks a pin
+for them (trusted by name), and the natives cache is not searched. The
 lock keeps their rows, for `coil natives dump` and the tools that ship the files.
 
 - **ELF** (not musl): `cc` gets `-L DIR -l:FILE` (so `DT_NEEDED` is the soname, or the
   file name when there is none) and the run path `$ORIGIN:$ORIGIN/lib`.
-- **macOS**, with the Coil runtime: the link takes a text stub (`macos_stub`) in the
+- **macOS**: the link takes a text stub (`macos_stub`) in the
   library's place, which names it `@rpath/FILE`, and the run paths `@executable_path` and
   `@executable_path/lib`. A dylib names itself with the path it was built for, and the
   linker would copy that. The stub needs no Apple tool, so cross links work the same way.
-- **Windows**, with the Coil runtime: the linker makes the imports from the DLL itself.
+- **Windows**: the linker makes the imports from the DLL itself.
   The loader looks beside the executable and on `PATH`, not in `lib/`.
-
-The Rust runtime on macOS and Windows keeps opening them at start through the `dload`
-gate.
 
 ## Where the pieces are
 
@@ -1307,11 +1187,11 @@ gate.
 | Engine choice | `--mir` in `coil-args` (`NurseryFlag`), `--engine` in `coil-test`, `src/main.rs` `install_bodies` |
 | Archive section | `coil-native/src/section.rs`, `compiler/src/mir/archive.rs`, `ArchivedProgram::native_mir` |
 | AOT object | `coil_native::aot` (`coil-native/src/lib.rs`), `src/package_app.rs` `link_aot_executable` |
-| AOT runtime | `coil-rt/` (staticlib with `main`), `machine::native::install_aot` |
+| AOT runtime | `compiler/src/prelude/rt.coil`, `src/package_app/coil_runtime.rs` |
 | Module setup | `compiler/src/codegen/module_setup.rs` |
 | Driver, start | `machine/src/driver.rs`, `machine/src/start.rs` (`run_natively`), `machine/src/worker.rs` |
 | Machine stacks | `machine/src/stacks.rs` |
 | Count ops, safepoints | `compiler/src/mir/rc_insert.rs`, `coil-native` (`emit_hook` over `mem_rc`, `epoch_mark` / `epoch_check`), `machine/src/memory/rc.rs`, `machine/src/collect.rs` |
 | Inline allocation | `machine/src/memory/inline.rs` (`inline_object`, `layout_fingerprint`), `HeapCounts` |
-| Static and shared `extern` libraries | `--link-static` in `src/cli.rs`, `src/package_app.rs` (`LinkInputs`, `shared_links`), `coil-native` `static_symbol_table`, `machine/src/ffi/static_libs.rs` |
+| Static and shared `extern` libraries | `--link-static` in `src/cli.rs`, `src/package_app.rs` (`LinkInputs`, `shared_links`), `machine/src/ffi/static_libs.rs` (wasm) |
 | Tests | `tests/native_jit_cli.rs`, `tests/package_cli.rs` (`aot_package_links_extern_libraries_statically`) |
