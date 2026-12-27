@@ -71,7 +71,9 @@ def session(app, build, stdlib):
         manifest = work / "app/coil.toml"
         if manifest.exists():
             text = manifest.read_text(encoding="utf-8")
-            text = re.sub(r"(?m)^stdlib\s*=.*$", lambda _: f'stdlib = {{ path = "{stdlib.as_posix()}" }}', text)
+            # By a relative path: Spool takes `D:/...` for one (ardax-corp/spool#105).
+            shutil.copytree(stdlib, work / "stdlib", ignore=shutil.ignore_patterns(".git"))
+            text = re.sub(r"(?m)^stdlib\s*=.*$", 'stdlib = { path = "../stdlib" }', text)
             manifest.write_text(text, encoding="utf-8")
         for args, want in STEPS:
             step(work / "app", args, want)

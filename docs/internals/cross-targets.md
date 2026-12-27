@@ -106,6 +106,52 @@ and the import libraries the runtime calls (kernel32, ntdll, userenv, ws2_32,
 dbghelp, advapi32, bcrypt, synchronization); for macOS a generated
 `libSystem.tbd` listing the symbols the runtime imports.
 
+## Targets described in a file (`target.toml`)
+
+A platform that cannot be a row of `TARGETS`, because its SDK is under a
+non-disclosure agreement or it is an in-house board or a new OS, is
+described in a file (#3517). `--target` takes its path
+(`--target ./board.toml`), or a name whose kit directory holds it
+(`targets/<name>/target.toml`, searched as kits are):
+
+```toml
+format = 1
+name = "my-board"       # stands for the triple: output names, kit lookup
+arch = "aarch64"        # aarch64 | x86_64
+object = "elf"          # elf | macho | coff
+c_abi = "aapcs64"       # aapcs64 | apple-arm64 | sysv64 | win64
+cpu = ["has_lse"]       # Cranelift features or levels; empty: coil's default
+os_name = "myos"        # what target::os() gives the program
+env = ""                # what target::env() gives it (optional)
+link = "none"           # the only value: coil links nothing
+```
+
+Unknown keys are refused, so a typo does not pass silently.
+
+- **Code.** The architecture, object format and calling convention pick
+  the triple the backend builds for (`Custom::backend_triple`): aarch64 takes
+  elf with aapcs64 or macho with apple-arm64; x86_64 takes elf or macho with
+  sysv64, or coff with win64. Other pairs are refused. `cpu` stands in for
+  `--target-cpu` unless that is given. C struct layout follows the backend
+  triple: Coil's `extern` types have fixed widths, so no `long` rule is
+  needed.
+- **What the program sees.** `comptime if` and `target::` read
+  `arch-unknown-<os_name>[-<env>]` (`Target::facts_triple`): `target::os()`
+  is `os_name`, `target::family()` is `windows` for `os_name = "windows"`,
+  `unix` for an OS the runtime written in Coil knows (linux, android, macos,
+  ios, freebsd) and `platform` for any other. Names are lowercase letters,
+  digits and `_`.
+- **Output.** `--emit obj` and `--emit lib` only; the platform's own tools
+  link them, with the header written beside. An `os_name` the runtime knows
+  uses its system layer, in the object. Any other reaches the system through
+  the C functions of `coil_platform.h`, written beside the output too, which
+  the port implements ([platform-layer.md](platform-layer.md)).
+- **Test.** `tests/cross_target_cli.rs` describes Linux on arm64 in a file
+  and checks that its object and library are byte for byte those of
+  `aarch64-unknown-linux-gnu`.
+
+The docs' examples describe public platforms only.
+
 ## `coil targets`
 
 Lists every triple: the host, each kit found (and why one is refused), and

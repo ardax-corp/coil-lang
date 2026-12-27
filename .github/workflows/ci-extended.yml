@@ -110,7 +110,7 @@ jobs:
     runs-on: ubuntu-latest
     # rc-check walks the heap at every safepoint: its cases get a 1200 s
     # wall limit instead of 600 s.
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
