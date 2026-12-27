@@ -492,7 +492,9 @@ jobs:
   wasm-codegen:
     name: wasm codegen parity
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # The corpus both ways, the Emscripten package and the threads build
+    # take about an hour on a slow runner.
+    timeout-minutes: 90
     env:
       # The Emscripten release the browser runner is built with.
       EMSDK_VERSION: 7.0.5
