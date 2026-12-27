@@ -72,10 +72,12 @@ const INVAL: u16 = 28;
 const IO: u16 = 29;
 const NOTDIR: u16 = 54;
 const NOTSUP: u16 = 58;
+const TIMEDOUT: u16 = 73;
 
 type Done = Result<(), u16>;
 
-fn errno(e: &io::Error) -> u16 {
+/// WASI's number of a system's error.
+pub fn errno(e: &io::Error) -> u16 {
     match e.kind() {
         ErrorKind::PermissionDenied => 2,
         ErrorKind::AddrInUse => 3,
@@ -98,10 +100,16 @@ fn errno(e: &io::Error) -> u16 {
         ErrorKind::Unsupported => NOTSUP,
         ErrorKind::BrokenPipe => 64,
         ErrorKind::ReadOnlyFilesystem => 69,
-        ErrorKind::TimedOut => 73,
+        ErrorKind::TimedOut => TIMEDOUT,
         ErrorKind::CrossesDevices => 75,
         _ => other_errno(e),
     }
+}
+
+/// A stream's: it always waits, so one that would block ran into its limit
+/// ([`TcpStream::set_read_timeout`]).
+fn tcp_errno(e: &io::Error) -> u16 {
+    if e.kind() == ErrorKind::WouldBlock { TIMEDOUT } else { errno(e) }
 }
 
 /// What the standard library has no stable kind for.
@@ -312,7 +320,7 @@ impl Wasi {
             Fd::Stdout => sink(&mut self.stdout, &mut io::stdout()),
             Fd::Stderr => sink(&mut self.stderr, &mut io::stderr()),
             Fd::File(f, _) => return f.write(b).map_err(|e| errno(&e)),
-            Fd::Tcp(s) => return s.write(b).map_err(|e| errno(&e)),
+            Fd::Tcp(s) => return s.write(b).map_err(|e| tcp_errno(&e)),
             _ => return Err(BADF),
         }
         .map(|()| b.len())
@@ -324,7 +332,7 @@ impl Wasi {
             Fd::Stdin if self.stdin => io::stdin().read(b),
             Fd::Stdin => Ok(0),
             Fd::File(f, _) => f.read(b),
-            Fd::Tcp(s) => s.read(b),
+            Fd::Tcp(s) => return s.read(b).map_err(|e| tcp_errno(&e)),
             Fd::Dir(..) => return Err(31),
             _ => return Err(BADF),
         }

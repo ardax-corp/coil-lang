@@ -16,7 +16,7 @@ pub mod wasi;
 pub use memory::Memory;
 pub use module::{FuncTy, Import, Module, PAGE, Ty, Watch};
 pub use run::{Enter, Host, Instance, Saved, Trap};
-pub use wasi::Wasi;
+pub use wasi::{Wasi, errno};
 
 impl Host for Wasi {
     fn call(&mut self, memory: &mut Memory, index: u32, args: &[u64]) -> Result<u64, Trap> {

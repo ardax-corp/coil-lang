@@ -7,6 +7,11 @@ pub const COIL_RT_TRACE_SITES: u32 = 256;
 /// The bytes of the runtime's one global (`coil_rt_global`).
 pub const RT_GLOBAL_BYTES: usize = 1088;
 
+/// Where the runtime's state keeps the end of its heap's region, and the
+/// end of what of it was ever used (`RT_HI`, `RT_NEXT`).
+pub const COIL_RT_HI: usize = 8;
+pub const COIL_RT_NEXT: usize = 16;
+
 /// Where the runtime written in Coil keeps its size classes' slot sizes
 /// in its state (`RT_CLASSES` in `compiler/src/prelude/rt.coil`), and how
 /// many there may be.

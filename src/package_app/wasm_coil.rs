@@ -69,7 +69,8 @@ pub(super) fn module(pipeline: &mut Pipeline, bodies: &[NativeBody], program: &A
     let input = coil_wasm::coil_rt::Input {
         program: &all,
         pcs: &pcs,
-        start: common::NATIVE_START_NAME,
+        start: Some(common::NATIVE_START_NAME),
+        static_slots: 0,
         runtime: &runtime,
         strings: &program.strings,
         constants: &program.constants,

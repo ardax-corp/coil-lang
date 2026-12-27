@@ -10,7 +10,7 @@
 //! (`compiler::macros::set_rt_strategy`), so it has an entry of its own, and
 //! so does a library.
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use compiler::native_mir::{self, MirInst, NativeBody, archive};
 use sha2::{Digest, Sha256};
@@ -124,17 +124,42 @@ pub fn start_reading(target: Target) {
 
 /// What [`start_reading`] read, when that was `entry`.
 fn read_ahead(entry: Option<&Path>) -> Option<Vec<NativeBody>> {
-    let (path, thread) = READING.lock().unwrap_or_else(|e| e.into_inner()).take()?;
-    if Some(path.as_path()) != entry {
+    let mut reading = READING.lock().unwrap_or_else(|e| e.into_inner());
+    if reading.as_ref().map(|(path, _)| path.as_path()) != entry {
         return None;
     }
+    let (_, thread) = reading.take()?;
+    drop(reading);
     thread.join().ok()?
 }
+
+/// The runtime for code the compiler runs itself, in the WebAssembly engine:
+/// once per process. Its labels are past any program's.
+pub fn inside() -> Result<&'static [NativeBody], String> {
+    static BODIES: OnceLock<Result<Vec<NativeBody>, String>> = OnceLock::new();
+    let load = || {
+        let target = Target { triple: "wasm32-wasip1", host: false };
+        bodies(target, 1 << 30, common::MemoryStrategy::Counting, &[], false)
+    };
+    // On a thread of its own: this one is in the middle of a compile, whose
+    // settings are the thread's.
+    let on_thread = || match std::thread::Builder::new().name("coil-runtime".into()).stack_size(STACK).spawn(load) {
+        Ok(thread) => thread.join().unwrap_or_else(|_| Err("the runtime written in Coil does not compile".to_string())),
+        Err(e) => Err(format!("cannot start a thread: {e}")),
+    };
+    BODIES.get_or_init(on_thread).as_deref().map_err(Clone::clone)
+}
+
+/// The stack of a thread that compiles.
+const STACK: usize = 256 << 20;
 
 /// Compile the runtime with an empty program, always optimized.
 fn compile(target: Target) -> Result<Vec<NativeBody>, String> {
     native_mir::without_native_capture(|| {
         let mut pipeline = compiler::Pipeline::new();
+        // Nothing of it is computed while compiling: what computes needs
+        // the runtime first.
+        pipeline.set_macro_host(None);
         let mut grants = compiler::HostGrants::deny_all();
         grants.target = (!target.host).then(|| target.triple.to_string());
         pipeline.set_host_grants(grants);

@@ -40,7 +40,7 @@ use std::sync::Arc;
 pub use common::TargetCpu;
 
 use coil_runtime::layout::*;
-use coil_runtime::{may_cycle, start_body};
+use coil_runtime::{may_cycle, named_labels, start_body};
 use compiler::native_mir::{
     AllocCall, BlockId, Label, MirAllocKind, alloc_call, MirBinOp, MirCastKind, MirCmpOp, MirConst, MirFunc, MirInst, MirTy, MirUnaryOp,
     NativeBody, Terminator, ValueId, allocates, barrier_pairs, heap_word, is_generator, numeric, scalar,
@@ -3288,18 +3288,6 @@ fn may_share(bodies: &[NativeBody]) -> bool {
         .iter()
         .flat_map(|b| b.mir.blocks.iter().flat_map(|bb| &bb.insts))
         .any(|x| matches!(x, MirInst::HostInvoke { native_id, .. } if *native_id == common::THREAD_SPAWN_ID || *native_id == common::THREAD_SPAWN_SHARED_ID))
-}
-
-/// The labels `inst` names: a call's target, a function value's or code
-/// pointer's code, a two-word call's `unpair`.
-fn named_labels(inst: &MirInst) -> Vec<Label> {
-    use compiler::native_mir::MirAllocKind as K;
-    match inst {
-        MirInst::Call { target, .. } | MirInst::CodePtr { target, .. } => vec![*target],
-        MirInst::CallIndirect { pair, .. } => pair.iter().map(|&(_, l)| l).collect(),
-        MirInst::Alloc { kind: K::Fn { target, .. } | K::PolyFn { target } | K::PolyFnCapture { target, .. } | K::Coro { target }, .. } => vec![*target],
-        _ => Vec::new(),
-    }
 }
 
 /// The bodies a speculative auto-par job may run (#2442): only those need
@@ -17633,6 +17621,7 @@ mod tests {
         };
         assert_eq!(constant("RT_BYTES"), COIL_RT_CLASSES + 4 * COIL_RT_MAX_CLASSES + COIL_RT_TAIL);
         assert_eq!(constant("RT_CLASSES"), COIL_RT_CLASSES);
+        assert_eq!((constant("RT_HI"), constant("RT_NEXT")), (COIL_RT_HI, COIL_RT_NEXT));
         assert_eq!(constant("RT_NUMBER"), COIL_RT_NUMBER as usize);
         assert_eq!(constant("RT_TASK_MAIN"), COIL_RT_TASK_MAIN as usize);
     }

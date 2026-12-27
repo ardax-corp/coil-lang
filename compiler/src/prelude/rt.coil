@@ -3752,6 +3752,9 @@ comptime if target::os() == "wasi" {
         fn coil_wasm_spawn(int b) -> int;
         // The tables of `wasi_pow` (`coil-wasm/src/pow_data.rs`).
         fn coil_wasm_pow_tables() -> int;
+        // `wasi_tcp_dial`, called as C is: it is a function of its own,
+        // which a host that has sockets stands in for (`comptime`).
+        fn tcp_dial(int at, int n, int port, int ms) -> int;
         #[symbol("coil_wasi_fd_write")]
         fn wasi_fd_write(int fd, int iovs, int n, int out) -> int;
         #[symbol("coil_wasi_fd_read")]
@@ -3866,6 +3869,10 @@ comptime if target::os() == "wasi" {
     const WS_WAKES = 488;
 
     const WS_SEEN = 496;
+
+    // The largest block `mmap` gives (0: `WS_MAP_MOST`), which a host that
+    // runs the module itself may set (`coil-wasm`'s `STATE_MOST`).
+    const WS_MOST = 896;
 
     // A thread's block: the state, then its shadow stack.
     const WS_BYTES = 4096;
@@ -4112,7 +4119,11 @@ comptime if target::os() == "wasi" {
     // as `memory.grow` gives them. Nothing is given back.
     #[no_alloc]
     fn wasi_mmap(int addr, int len, int prot, int flags, int fd, int off) -> int {
-        if len <= 0 || len > WS_MAP_MOST {
+        let most = load64(ws(WS_MOST));
+        if most == 0 {
+            most = WS_MAP_MOST;
+        }
+        if len <= 0 || len > most {
             store32(ws(WS_ERRNO), 12);
             return -1;
         }
@@ -4178,6 +4189,8 @@ comptime if target::os() == "wasi" {
             n = 95;
         } else if e == 64 {
             n = 32;
+        } else if e == 73 {
+            n = 110;
         }
         store32(ws(WS_ERRNO), n);
         return -1;
@@ -4928,6 +4941,13 @@ comptime if target::os() == "wasi" {
     #[no_alloc]
     fn wasi_socket(int family, int kind, int protocol) -> int {
         return wasi_nosys();
+    }
+
+    // A connection to the host whose name is the `n` bytes at `at`: its
+    // descriptor, or -1 - WASI's error.
+    #[no_alloc]
+    fn wasi_tcp_dial(int at, int n, int port, int ms) -> int {
+        return -53;
     }
 
     #[no_alloc]
@@ -18565,18 +18585,10 @@ fn snap_fill(int ctx, int objs, int p, int o) -> int {
     return 0;
 }
 
-// `startup_restore(at)`: rebuild the snapshot at pool index `at` and store
-// its roots in their static slots.
+// Rebuild the snapshot at address `p` and store its roots in their static
+// slots.
 #[no_alloc]
-fn snap_restore(int ctx, int at) -> int {
-    let rt = state(ctx);
-    if at < 0 || at >= load64(wrapping_add(rt, RT_NCONSTANTS)) {
-        return bail(ctx);
-    }
-    let p = wrapping_add(load64(wrapping_add(rt, RT_CONSTANTS)), wrapping_mul(at, 8));
-    if load64(p) != SNAP_MAGIC {
-        return bail(ctx);
-    }
+fn snap_restore_at(int ctx, int p) -> int {
     let count = load64(wrapping_add(p, 16));
     let nstatics = load64(wrapping_add(p, 24));
     let slots = wrapping_add(p, 32);
@@ -18617,6 +18629,21 @@ fn snap_restore(int ctx, int at) -> int {
     }
     free(objs);
     return 0;
+}
+
+// `startup_restore(at)`: rebuild the snapshot at pool index `at` and store
+// its roots in their static slots.
+#[no_alloc]
+fn snap_restore(int ctx, int at) -> int {
+    let rt = state(ctx);
+    if at < 0 || at >= load64(wrapping_add(rt, RT_NCONSTANTS)) {
+        return bail(ctx);
+    }
+    let p = wrapping_add(load64(wrapping_add(rt, RT_CONSTANTS)), wrapping_mul(at, 8));
+    if load64(p) != SNAP_MAGIC {
+        return bail(ctx);
+    }
+    return snap_restore_at(ctx, p);
 }
 
 // ---------------------------------------------------------------------
@@ -27046,6 +27073,21 @@ fn net_connect(int ctx, int a, int deadline) -> int {
 // deadline.
 #[no_alloc]
 fn tcp_connect(int ctx, int how, int host, int port, int ms) -> int {
+    comptime if target::os() == "wasi" {
+        let dialed = tcp_dial(string_bytes(host), string_len(host), port, ms);
+        if dialed < 0 {
+            let _ = wasi_errno(wrapping_sub(-1, dialed));
+            return net_errno(ctx, how);
+        }
+        return net_stream(ctx, how, dialed, SOCK_TCP);
+    } else {
+        return tcp_connect_each(ctx, how, host, port, ms);
+    }
+}
+
+// `tcp_connect` on the system's sockets.
+#[no_alloc]
+fn tcp_connect_each(int ctx, int how, int host, int port, int ms) -> int {
     let deadline = 0;
     if ms > 0 && ms < 9000000000000 {
         deadline = wrapping_add(clock_nanos(ctx, 1), wrapping_mul(ms, 1000000));

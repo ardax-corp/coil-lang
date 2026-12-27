@@ -2603,6 +2603,11 @@ impl Pipeline {
         }
     }
 
+    /// Compute with `host` while compiling, or (`None`) compute nothing.
+    pub fn set_macro_host(&mut self, host: Option<std::sync::Arc<dyn crate::macros::MacroHost>>) {
+        self.macro_host = host;
+    }
+
     /// The program runs on an engine that runs MIR, or an archive carries
     /// MIR for one: see [`Self::debug_level`].
     pub fn set_runs_mir(&mut self) {

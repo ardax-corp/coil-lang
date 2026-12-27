@@ -114,6 +114,9 @@ pub struct Env {
     pub coil_rt: bool,
     /// The module runs threads on a shared memory.
     pub threads: bool,
+    /// The heap has a limit, which a loop looks at (`coil_rt::under_cap`):
+    /// a call's return and a release do anyway.
+    pub capped: bool,
     /// The program's objects are the tracing collector's (`MarkSweep` on
     /// the runtime written in Coil): each body keeps the words an object
     /// may be in a frame on the shadow stack ([`crate::roots`]).
@@ -855,9 +858,10 @@ impl<'a> Lower<'a> {
     }
 
     /// At a loop's back edge, when this thread allocated its room: collect,
-    /// as native code's safepoints do. Every live word is in its slot.
+    /// as native code's safepoints do, or see whether the heap holds too
+    /// much. Every live word a tracing collector reads is in its slot.
     fn loop_poll(&mut self, from: BlockId) {
-        if !self.env.traces {
+        if !self.env.traces && !self.env.capped {
             return;
         }
         self.release_poll(Some(self.f.term_loc(from)));

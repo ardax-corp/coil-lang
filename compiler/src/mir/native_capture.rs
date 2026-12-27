@@ -121,12 +121,21 @@ pub fn take_native_capture() -> Vec<NativeBody> {
     finished(bodies, raw, native_memory())
 }
 
-/// The bodies captured so far, as [`take_native_capture`] would return
-/// them, with the capture left open: compile-time evaluation runs in the
-/// middle of a compile.
+/// The bodies captured so far, with the capture left open: compile-time
+/// evaluation runs in the middle of a compile.
 pub fn peek_native_capture() -> Vec<NativeBody> {
     let (bodies, raw) = NATIVE_CAPTURE.with(|c| c.borrow().as_ref().map(|c| (c.bodies.clone(), c.raw))).unwrap_or_default();
-    finished(bodies, raw, common::MemoryStrategy::Counting)
+    for_evaluation(bodies, raw)
+}
+
+/// `bodies` as compile-time evaluation runs them, whatever the program is
+/// compiled for: counted, and without `$words` twins, which its engine
+/// (WebAssembly) has no place for.
+fn for_evaluation(bodies: Vec<NativeBody>, raw: bool) -> Vec<NativeBody> {
+    let twins = WIDE_TWINS.with(|t| t.replace(false));
+    let bodies = finished(bodies, raw, common::MemoryStrategy::Counting);
+    set_wide_twins(twins);
+    bodies
 }
 
 /// `bodies` as an engine runs them. A raw capture keeps every call's
@@ -192,12 +201,11 @@ impl ComptimeCapture {
         Self { owner }
     }
 
-    /// End the capture and return its bodies, counted: compile-time
-    /// evaluation runs on the compiler's heap, which counts.
+    /// End the capture and return its bodies as evaluation runs them.
     pub fn take(mut self) -> Vec<NativeBody> {
         self.owner = false;
         let (bodies, raw) = NATIVE_CAPTURE.with(|c| c.borrow_mut().take()).map(|c| (c.bodies, c.raw)).unwrap_or_default();
-        finished(bodies, raw, common::MemoryStrategy::Counting)
+        for_evaluation(bodies, raw)
     }
 }
 

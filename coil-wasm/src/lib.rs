@@ -156,6 +156,7 @@ fn env_from_abi(abi: &[u32], helpers: HashMap<&'static str, u32>, direct: HashMa
         custom_strategy: g.custom_strategy,
         coil_rt: false,
         threads: false,
+        capped: false,
         traces: false,
         used: Default::default(),
         hosts: Default::default(),

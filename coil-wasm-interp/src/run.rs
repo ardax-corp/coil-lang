@@ -146,6 +146,11 @@ impl Instance {
         self.table.clone_from(&s.table);
     }
 
+    /// Make its globals those of `s`: after a trap, to look at what is there.
+    pub fn restore_globals(&mut self, s: &Saved) {
+        self.globals.clone_from(&s.globals);
+    }
+
     /// The function at `i` of the table.
     pub fn table(&self, i: u32) -> Option<u32> {
         self.table.get(i as usize).copied().filter(|f| *f != NO_FUNC)

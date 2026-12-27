@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use compiler::native_mir::{BlockId, MirBlock, MirConst, MirFunc, MirInst, MirTy, NativeBody, Terminator, ValueId};
+use compiler::native_mir::{BlockId, Label, MirBlock, MirConst, MirFunc, MirInst, MirTy, NativeBody, Terminator, ValueId};
 
 /// An AOT executable's start as a body (`__start`): the program's startup
 /// in order (each `Init`'s word stored in its static, each `Call` made,
@@ -63,6 +63,38 @@ pub fn may_cycle(bodies: &[NativeBody]) -> bool {
         matches!(inst, MirInst::HostInvoke { native_id, args, .. } if Some(native_id) == register.as_ref()
             && args.first().and_then(|&a| const_i64(&b.mir, a)).is_none_or(|w| w & i64::from(common::CYCLIC_TYPE_FLAG) != 0))
     }))
+}
+
+/// Those of `bodies` that running the ones of `entries` can reach: what
+/// they call, and the code of the function values they make.
+pub fn reached(bodies: &[NativeBody], entries: impl Iterator<Item = usize>) -> Vec<NativeBody> {
+    let by_label: HashMap<Label, usize> = bodies.iter().enumerate().filter_map(|(i, b)| Some((b.entry?, i))).collect();
+    let mut seen = vec![false; bodies.len()];
+    let mut work: Vec<usize> = entries.collect();
+    while let Some(i) = work.pop() {
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        let mut f = Some(&bodies[i].mir);
+        while let Some(g) = f {
+            let named = g.blocks.iter().flat_map(|b| &b.insts).flat_map(named_labels);
+            work.extend(named.chain(g.tail_targets.iter().copied()).chain(g.pair_twin).filter_map(|l| by_label.get(&l).copied()));
+            f = g.cleanup.as_deref();
+        }
+    }
+    bodies.iter().zip(seen).filter(|(_, seen)| *seen).map(|(b, _)| b.clone()).collect()
+}
+
+/// The labels `inst` names: a call's target, a function value's or code
+/// pointer's code, a two-word call's `unpair`.
+pub fn named_labels(inst: &MirInst) -> Vec<Label> {
+    use compiler::native_mir::MirAllocKind as K;
+    match inst {
+        MirInst::Call { target, .. } | MirInst::CodePtr { target, .. } => vec![*target],
+        MirInst::CallIndirect { pair, .. } => pair.iter().map(|&(_, l)| l).collect(),
+        MirInst::Alloc { kind: K::Fn { target, .. } | K::PolyFn { target } | K::PolyFnCapture { target, .. } | K::Coro { target }, .. } => vec![*target],
+        _ => Vec::new(),
+    }
 }
 
 /// The constant `v` holds, when a `Const` defines it.

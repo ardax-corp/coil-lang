@@ -37,8 +37,13 @@ impl Memory {
     /// Grow to `len` bytes; false when the system has none.
     pub(crate) fn grow(&mut self, len: usize) -> bool {
         if len > self.room {
-            let Ok(mut new) = Memory::new(len, len) else { return false };
-            new[..self.len].copy_from_slice(self);
+            let Ok(mut new) = Memory::new(len, len.saturating_add(len / 2)) else { return false };
+            // What was never written stays so.
+            for (to, from) in new.chunks_mut(4096).zip(self.chunks(4096)) {
+                if from.iter().any(|b| *b != 0) {
+                    to[..from.len()].copy_from_slice(from);
+                }
+            }
             *self = new;
         }
         self.len = len;

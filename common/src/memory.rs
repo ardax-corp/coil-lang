@@ -992,6 +992,22 @@ pub const RUNTIME_CODE_BODIES: &[&str] = &[
     "coil_rt::st_service",
 ];
 
+/// Bodies the compiler calls when it runs a program's code itself, on the
+/// runtime compiled to WebAssembly (`coil-wasm`'s `coil_rt::Inside`).
+pub const RUNTIME_INSIDE_BODIES: &[&str] = &[
+    "coil_rt::wasi_start",
+    "coil_rt::finish",
+    "coil_rt::new_string",
+    "coil_rt::string_len",
+    "coil_rt::string_bytes",
+    "coil_rt::object_of",
+    "coil_rt::wasi_malloc",
+    "coil_rt::wasi_free",
+    "coil_rt::em_set_heap_limit",
+    "coil_rt::snap_restore_at",
+    "coil_rt::rc",
+];
+
 /// Whether `name` is a body of the embedded `coil_rt` module: native code
 /// compiles each as a plain C function of its own (an entry's under the
 /// entry's symbol), never as a program body.

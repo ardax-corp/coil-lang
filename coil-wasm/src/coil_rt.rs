@@ -53,6 +53,9 @@ const STATE_END: u32 = 408;
 /// module's first thread.
 const DATA_IN: u32 = 504;
 
+/// The largest block the runtime's `mmap` gives, in the state (`WS_MOST`).
+pub const STATE_MOST: u32 = 896;
+
 /// A thread's block (rt.coil's `WS_THREAD`).
 const THREAD_BLOCK: i32 = 1048560;
 
@@ -62,8 +65,11 @@ pub struct Input<'a> {
     pub program: &'a [NativeBody],
     /// Their entry ids.
     pub pcs: &'a HashMap<String, u32>,
-    /// The start's name (`common::NATIVE_START_NAME`).
-    pub start: &'a str,
+    /// The start's name (`common::NATIVE_START_NAME`). `None` in a module
+    /// whose host calls its bodies itself ([`Output::inside`]).
+    pub start: Option<&'a str>,
+    /// Static slots there are besides those the program names.
+    pub static_slots: usize,
     /// The runtime's bodies, compiled for this target.
     pub runtime: &'a [NativeBody],
     pub strings: &'a [String],
@@ -117,6 +123,73 @@ pub struct Output {
     /// Program bodies compiled, and runtime bodies the module carries.
     pub program: usize,
     pub runtime: usize,
+    /// What a host needs that calls the program's bodies itself.
+    pub inside: Option<Inside>,
+}
+
+/// Where things are in a module without a start.
+pub struct Inside {
+    /// The context, the program's statics, the runtime's state and the texts
+    /// of a panic's report, which `coil_rt::finish` takes.
+    pub ctx: u32,
+    pub statics: u32,
+    pub rt: u32,
+    pub texts: u32,
+    /// The WASI block's state ([`STATE_MOST`]).
+    pub state: u32,
+    /// The function that calls the body of each entry id: `(ctx, args)`
+    /// to its result, with the arguments' words at `args`.
+    pub entries: HashMap<u32, u32>,
+    /// The function of each runtime body the module has: those of
+    /// [`common::RUNTIME_INSIDE_BODIES`] always.
+    pub runtime: HashMap<String, u32>,
+    /// The functions of the program's own code.
+    pub program: Vec<u32>,
+    /// The one through which they call the host natives: `(ctx, native,
+    /// layout, args, count)`.
+    pub host: u32,
+    /// The bodies with no code, and why: such a one calls [`REFUSED`] with
+    /// its index here.
+    pub refused: Vec<String>,
+}
+
+/// The host native a body without code calls ([`Inside::refused`]): no
+/// native has this id.
+pub const REFUSED: u16 = u16::MAX;
+
+/// A body with `f`'s signature that says it is refused as `index`.
+fn refused_body(f: &MirFunc, index: usize) -> MirFunc {
+    use compiler::native_mir::MirBlock;
+    let mut out = MirFunc::new(&f.name);
+    out.params = f.params.clone();
+    out.types = f.params.iter().map(|&p| f.types[p.0 as usize]).collect();
+    for (i, p) in out.params.iter_mut().enumerate() {
+        *p = ValueId(i as u32);
+    }
+    out.ret_ty = f.ret_ty;
+    out.ret_hi_ty = f.ret_hi_ty;
+    let mut b = MirBlock::new(BlockId(0));
+    let mut word = |b: &mut MirBlock, c: MirConst, ty: MirTy| {
+        out.types.push(ty);
+        let dest = ValueId(out.types.len() as u32 - 1);
+        b.insts.push(MirInst::Const { dest, c });
+        dest
+    };
+    let index = word(&mut b, MirConst::I64(index as i64), MirTy::I64);
+    let mut result = |ty: Option<MirTy>, b: &mut MirBlock| {
+        ty.map(|ty| match ty {
+            MirTy::F64 => word(b, MirConst::F64(0), ty),
+            MirTy::Bool => word(b, MirConst::Bool(false), ty),
+            _ => word(b, MirConst::I64(0), ty),
+        })
+    };
+    let (lo, hi) = (result(f.ret_ty, &mut b), result(f.ret_hi_ty, &mut b));
+    out.types.push(MirTy::I64);
+    let dest = ValueId(out.types.len() as u32 - 1);
+    b.insts.push(MirInst::HostInvoke { dest, dest_hi: None, native_id: REFUSED, layout: 0, args: vec![index] });
+    b.term = Some(Terminator::Return { lo, hi, more: Vec::new() });
+    out.blocks = vec![b];
+    out
 }
 
 /// The WASI preview 1 functions the wasi block may import, as
@@ -279,6 +352,7 @@ impl Types {
 /// Build the module, or say what it lacks.
 pub fn build(input: &Input) -> Result<Output, String> {
     let mut gaps: BTreeSet<String> = BTreeSet::new();
+    let inside = input.start.is_none();
     // Each `defer` pad a body of its own, after the program's: the
     // runtime calls it through the table (`coil_rt::defer`).
     let mut all: Vec<NativeBody> = input.program.to_vec();
@@ -292,11 +366,10 @@ pub fn build(input: &Input) -> Result<Output, String> {
             all.push(NativeBody { name: format!("{} pad", b.name), entry: None, mir });
         }
     }
-    let program = &all[..];
     // Every body needs an entry id here: there is no interpreter to name.
     let mut pcs = input.pcs.clone();
     let mut next_pc = pcs.values().copied().max().map_or(0, |m| m + 1);
-    for b in program {
+    for b in &all {
         if !pcs.contains_key(&b.name) {
             pcs.insert(b.name.clone(), next_pc);
             next_pc += 1;
@@ -341,10 +414,21 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let data_base = c_module.as_ref().map_or(STACK_TOP, |m| (m.memory_pages * 65536) as u32);
     let table_base = c_module.as_ref().map_or(1, Linked::table_base);
 
+    let mut refused: Vec<String> = Vec::new();
+    if inside {
+        // No C is there.
+        for b in &mut all {
+            if b.mir.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::ExternCall { .. } | MirInst::Ffi { .. })) {
+                b.mir = refused_body(&b.mir, refused.len());
+                refused.push("no C function can be called".to_string());
+            }
+        }
+    }
+    let program = &all[..];
     // The C signatures the program calls with, each a function.
     let mut c_calls: Vec<(compiler::native_mir::MirExternSig, Call)> = Vec::new();
     // Each C function's type, when every call of it has the same.
-    let mut c_types: HashMap<&str, Option<FuncType>> = HashMap::new();
+    let mut c_types: HashMap<String, Option<FuncType>> = HashMap::new();
     for sig in program.iter().flat_map(|b| &b.mir.blocks).flat_map(|b| &b.insts).filter_map(|i| if let MirInst::ExternCall { sig, .. } = i { Some(sig) } else { None }) {
         let key = emit::extern_key(sig);
         let k = match c_calls.iter().position(|(s, _)| *s == key) {
@@ -361,7 +445,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
             },
         };
         let ty = c_calls[k].1.c_type()?.0;
-        let one = c_types.entry(sig.symbol.as_str()).or_insert_with(|| Some(ty.clone()));
+        let one = c_types.entry(sig.symbol.clone()).or_insert_with(|| Some(ty.clone()));
         if one.as_ref() != Some(&ty) {
             *one = None;
         }
@@ -385,12 +469,25 @@ pub fn build(input: &Input) -> Result<Output, String> {
     env.threads = input.threads;
     let traces = input.memory.traces();
     env.traces = traces;
+    env.capped = inside;
     let blocks: Blocks = match traces {
         true => &common::RUNTIME_TRACE_ALLOC,
         false if runtime.contains_key("coil_rt::hook_alloc_bytes") => &common::RUNTIME_EMBED_ALLOC,
         false => &[],
     };
-    let l = lower_all(&mut env, program, &pcs);
+    let mut l = lower_all(&mut env, program, &pcs);
+    if inside && l.refused.iter().any(Option::is_some) {
+        for (i, why) in l.refused.iter().enumerate() {
+            if let Some(why) = why {
+                all[i].mir = refused_body(&all[i].mir, refused.len());
+                refused.push(why.clone());
+            }
+        }
+        env.used.borrow_mut().clear();
+        env.hosts.borrow_mut().clear();
+        l = lower_all(&mut env, &all, &pcs);
+    }
+    let program = &all[..];
     for (b, why) in program.iter().zip(&l.refused) {
         if let Some(why) = why {
             gaps.insert(format!("`{}`: {why}", b.name));
@@ -416,6 +513,8 @@ pub fn build(input: &Input) -> Result<Output, String> {
                     thunks.insert(h.0, i);
                     roots.push(i);
                 }
+                // Where it is called it traps.
+                None if inside => {}
                 None => {
                     gaps.insert(format!("helper `{n}`"));
                 }
@@ -435,6 +534,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
                 families.entry(i).or_default().push(id);
                 roots.push(i);
             }
+            None if inside => {}
             None => {
                 gaps.insert(format!("host native `{name}`"));
             }
@@ -475,6 +575,11 @@ pub fn build(input: &Input) -> Result<Output, String> {
         frame: when(frames, "coil_rt::wasi_frame", &mut gaps),
     };
     roots.extend(host_side.all());
+    if inside {
+        for body in common::RUNTIME_INSIDE_BODIES {
+            roots.extend(named(body, &mut gaps));
+        }
+    }
     // The cycle collector, in a program whose types can close a cycle, or
     // the tracing one: the runtime calls it through the table (`RT_CYCLES`).
     let cycles = match traces {
@@ -639,7 +744,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let mut trace = vec![0u8; 8 + 4 * layout::COIL_RT_TRACE_SITES as usize];
     trace[4..8].copy_from_slice(&layout::COIL_RT_TRACE_SITES.to_le_bytes());
     let trace = d.put(16, &trace);
-    let statics_n = static_slots(program);
+    let statics_n = static_slots(program).max(input.static_slots);
     let statics = d.zeros(16, 8 * statics_n.max(1));
     let mut rt = vec![0u8; layout::COIL_RT_CLASSES + 4 * layout::COIL_RT_MAX_CLASSES + layout::COIL_RT_TAIL];
     for (i, size) in layout::class_slots().iter().enumerate() {
@@ -909,6 +1014,11 @@ pub fn build(input: &Input) -> Result<Output, String> {
     // `_start`: the C library's setup, the runtime's, the program's start, the report of a
     // panic, what is owed at the end, and the exit.
     let mut c = Code::default();
+    let start = match input.start {
+        Some(start) => Some(program.iter().position(|b| b.name == start).ok_or("the program has no native start")?),
+        None => None,
+    };
+    if let Some(start) = start {
     if let Some(m) = &c_module
         && !web
         && let Ok((f, _)) = m.func("__wasm_call_ctors")
@@ -918,7 +1028,6 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let (ws, we) = (rt_func[&wasi_start.expect("checked")], rt_func[&wasi_exit.expect("checked")]);
     c.i64_const(i64::from(ctx)).call(ws).i64_eqz().if_();
     c.i64_const(1).call(we).drop_().end();
-    let start = program.iter().position(|b| b.name == input.start).ok_or("the program has no native start")?;
     let start_entry = l.callees[start].func.ok_or("the program's start did not compile")? + 1;
     let driven = rt_func[&host_side.driven.expect("checked")];
     if let Some(drive) = host_side.drive {
@@ -949,7 +1058,9 @@ pub fn build(input: &Input) -> Result<Output, String> {
     }
     // The page that drives a program without frames calls on.
     c.local_get(0).i32_eqz().call(driven).i64_eqz().i32_eqz().raw(enc::I32_AND).if_().ret().end();
-    c.local_get(0).raw(enc::I64_EXTEND_I32_U).call(we).drop_().end();
+    c.local_get(0).raw(enc::I64_EXTEND_I32_U).call(we).drop_();
+    }
+    c.end();
     let mut start_code = vec![1, 1, enc::I32];
     start_code.extend_from_slice(&c.b);
     let start_ty = types.of(vec![], vec![]);
@@ -957,6 +1068,8 @@ pub fn build(input: &Input) -> Result<Output, String> {
     // The program's functions' types.
     let entry_ty = types.words(2);
     let fold_ty = types.of(vec![enc::I64, enc::I64], vec![enc::I64]);
+    let mut entries: HashMap<u32, u32> = HashMap::new();
+    let mut own: Vec<u32> = Vec::new();
     let mut prog_code: Vec<(u32, Vec<u8>)> = vec![(fold_ty, emit::fold_mul_body())];
     let mut compiled = 0;
     for (i, code) in l.funcs {
@@ -967,6 +1080,8 @@ pub fn build(input: &Input) -> Result<Output, String> {
         prog_code.push((types.of(bt.params, bt.results), code));
         prog_code.push((entry_ty, emit::entry_body(&env, &b.mir, func)));
         compiled += 1;
+        own.push(func);
+        entries.extend(cal.pc.map(|pc| (pc, func + 1)));
     }
     let hash_ty = types.words(3);
     let umulh_ty = types.of(vec![enc::I64, enc::I64], vec![enc::I64]);
@@ -1067,7 +1182,19 @@ pub fn build(input: &Input) -> Result<Output, String> {
             m.absorb(&Absorb { types: &types.list, funcs: &funcs, table: &elems, globals: &[STACK_BUDGET, state as i32], exports: &names, data: &data, passive: input.threads, pages }, keep)?
         }
     };
-    Ok(Output { module, program: compiled, runtime: reached.len() })
+    let inside = inside.then(|| Inside {
+        ctx,
+        statics,
+        rt,
+        texts,
+        state,
+        entries,
+        runtime: rt_func.iter().map(|(&i, &f)| (bodies[i].name.clone(), f)).collect(),
+        program: own,
+        host: helper_idx["coil_native_host"],
+        refused,
+    });
+    Ok(Output { module, program: compiled, runtime: reached.len(), inside })
 }
 
 /// The runtime's bodies behind what the host calls besides `_start`
