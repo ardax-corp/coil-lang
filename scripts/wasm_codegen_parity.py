@@ -16,6 +16,7 @@ natively (`coil --include-tests FILE`). A file whose `// @needs` names
 something WASI lacks is skipped, as `// @skip wasm-coil <why>` skips one;
 `// @xfail wasm-coil #issue` marks a filed difference. What packaging
 refuses is listed by reason, and counts for `--max-refused`.
+`--target wasm32-unknown-emscripten` packages for Emscripten.
 
 It also sums the bodies the wasm emitter refused (they run on the interpreter
 inside the package) and prints them grouped by reason; `--max-refused N` fails
@@ -38,6 +39,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 NODE = ["node", "--no-warnings", "--no-turbo-fast-api-calls", str(ROOT / "scripts" / "wasi_coil.mjs")]
 CELL = "wasm-codegen"
+EMSCRIPTEN = "wasm32-unknown-emscripten"
 
 
 def header(path):
@@ -96,6 +98,7 @@ def main():
     ap.add_argument("coil", type=Path)
     ap.add_argument("runner", type=Path)
     ap.add_argument("paths", nargs="*", default=[str(ROOT / "tests")])
+    ap.add_argument("--target", default="wasm32-wasip1", choices=["wasm32-wasip1", EMSCRIPTEN], help="with `native`: the target to package for")
     ap.add_argument("--root", action="append", default=[], help="module root (repeatable)")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 2)
     ap.add_argument("--shard", help="I/N: every Nth file starting at I")
@@ -120,8 +123,9 @@ def main():
         return p.returncode == 0, p.stderr
 
     def run(module):
+        cmd = ["node", "--no-warnings"] if module.suffix == ".js" else NODE
         try:
-            p = subprocess.run(NODE + [str(module)], env=env, capture_output=True, timeout=args.timeout, cwd=ROOT)
+            p = subprocess.run(cmd + [str(module)], env=env, capture_output=True, timeout=args.timeout, cwd=ROOT)
             return p.returncode, p.stdout
         except subprocess.TimeoutExpired:
             return "timeout", b""
@@ -156,11 +160,12 @@ def main():
         lines = header(src)
         if marked(lines, "skip", "wasm-coil") or needs(lines) & LACKS:
             return "skip", src, "", []
-        module = work / f"{index}.wasm"
+        script = args.target == EMSCRIPTEN
+        module = work / (f"{index}.js" if script else f"{index}.wasm")
         memory = next((["--memory", m.group(1)] for line in lines if (m := re.match(r"^// @memory (\w+)", line))), [])
         flags = ["--include-tests", "-A", *memory, *roots]
         try:
-            p = subprocess.run([str(args.coil), "package", *flags, "--profile", "dev", "--target", "wasm32-wasip1", "--runtime", "coil", "-o", str(module), str(src)],
+            p = subprocess.run([str(args.coil), "package", *flags, "--profile", "dev", "--target", args.target, "--runtime", "coil", "-o", str(module), str(src)],
                                env=env, capture_output=True, text=True, timeout=args.timeout, cwd=ROOT)
             if p.returncode != 0:
                 gaps = [l.strip() for l in p.stderr.splitlines() if l.startswith("  ") and "help:" not in l]
@@ -172,8 +177,12 @@ def main():
         except subprocess.TimeoutExpired as e:
             return "fail", src, f"timed out: {e.cmd[:2]}", []
         want = (n.returncode, n.stdout)
+        # Emscripten prints whole lines: a last one without its newline gets one.
+        if script and want[1] and not want[1].endswith(b"\n"):
+            want = (want[0], want[1] + b"\n")
         got = run(module)
-        module.unlink()
+        for f in {module, module.with_suffix(".wasm")}:
+            f.unlink()
         if marked(lines, "xfail", "wasm-coil"):
             return ("xfail", src, "", []) if got != want else ("fail", src, "agrees, but is marked @xfail wasm-coil", [])
         if got == want:

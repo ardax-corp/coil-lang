@@ -554,7 +554,9 @@ jobs:
           # The runner with threads (#3519, `coil package --threads`): built
           # on nightly with atomics, run through the same smoke test.
           scripts/wasm/build_emscripten_threads.sh
-          scripts/wasm/emscripten_smoke.sh target/release/coil \
+          # What a program on the runtime written in Coil is added to.
+          scripts/wasm/build_web_base.sh targets/wasm32-unknown-emscripten
+          COIL_TARGETS_DIR=$PWD/targets scripts/wasm/emscripten_smoke.sh target/release/coil \
             target/wasm32-unknown-emscripten/release/coil_embed.wasm .deps/coil-stdlib/src \
             target/emthreads/coil-embed-threads.wasm
 

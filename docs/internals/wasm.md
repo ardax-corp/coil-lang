@@ -64,8 +64,8 @@ program's MIR on the interpreter, with the program inside it, and the
 program's bodies compiled to wasm functions ("Compiled code" below).
 `--runner PATH`, `--no-aot` and
 `COIL_WASM_CODEGEN=0` (the interpreter alone) ask for the runner; `--runtime
-coil` makes a missing part an error. The other wasm targets (threads,
-Emscripten) are the runner's.
+coil` makes a missing part an error. Emscripten packages are built the same
+way ("Emscripten" below); the targets with threads are the runner's.
 What differs from a native build is the table above (C only when linked
 into the module, no sockets, child processes or OS threads; files only
 where the host preopens them).
@@ -258,20 +258,47 @@ the frame loop under Node.
 ### Emscripten
 
 `coil package --target wasm32-unknown-emscripten` packages a program for
-the browser (#3515). The runner is `coil-embed` built for that target
+the browser (#3515). It writes `APP.wasm` and `APP.js`, the script that
+loads it; with `-o APP.html` (the default output) also a page that loads
+that, with a `<canvas id="canvas">` and the program's output in a `<pre>`.
+The page calls `coil_wasm_drive_frames()` before `main` and
+`coil_wasm_frame()` from `requestAnimationFrame` until it returns 0 or -1,
+so a frame loop runs as above, and `node APP.js` runs the program under
+Node. An `extern fn` is `Module._name` in the script. emcc is needed only
+for a program that calls C.
+
+The program and the runtime written in Coil are compiled as for WASI and
+added to a small C module emcc linked, `coil-web.wasm`
+(`scripts/wasm/web_base.c`, built by `scripts/wasm/build_web_base.sh` and
+shipped in the target's kit with its script, `coil-web.js`), the way a WASI
+program is added to its C libraries:
+
+- The module exports a `coil_wasi_NAME` for each WASI function the runtime
+  calls, over Emscripten's C library and file system: descriptor 3 is `/`
+  and 4 is the working directory. The compiled runtime calls those where a
+  WASI module calls its imports.
+- Emscripten's allocator hands out memory from the end of its data up, and
+  the program's data follows that end. `__wasm_call_ctors`, which the script
+  calls first, is replaced by a function that moves the end past the program
+  (`coil_web_reserve`) and then calls the original. From then on both share
+  memory through `sbrk`: the runtime takes its pages with `coil_web_pages`.
+- `main` (`__main_argc_argv`) is replaced by one that hands over the
+  arguments, runs the program and writes out a last line without a newline
+  (`coil_web_flush`), since Emscripten prints whole lines.
+- The stack is WASI's, 1 MiB at the bottom of memory (`--stack-first`;
+  Emscripten's 64 KiB is too little), the export names stay whole
+  (`DECLARE_ASM_MODULE_EXPORTS=0`), and memory grows.
+
+A program that calls C (`--link-static`, `--link-arg`, or the C library)
+has that module linked again by emcc, from `coil-web.o` with the flags in
+`coil-web-flags.txt`, both in the kit too.
+
+What needs the runner (above) gets `coil-embed` built for the target
 (`cargo build --release --target wasm32-unknown-emscripten -p coil-embed`
 with emsdk on `PATH`), which emcc links: `coil_embed.wasm` and the script
 that loads it, `coil-embed.js`, beside it (in the target's kit,
 `coil-embed.wasm` and `coil-embed.js`). Packaging places the program in
-the runner's memory as for WASI and writes `APP.wasm` and `APP.js`, the
-runner's script pointed at `APP.wasm`; with `-o APP.html` (the default
-output) also a page that loads it, with a `<canvas id="canvas">` and
-the program's output in a `<pre>`. The page calls
-`coil_wasm_drive_frames()` before `main` and `coil_wasm_frame()` from
-`requestAnimationFrame` until it returns 0 or -1, so a frame loop runs
-as above, and `node APP.js` runs the program under Node.
-
-The runtime is the wasm one (`cfg(target_family = "wasm")`: one thread,
+the runner's memory as for WASI. Its runtime is the wasm one (`cfg(target_family = "wasm")`: one thread,
 parked tasks, no fibers); Emscripten's own libc and its JavaScript give
 the system calls. What differs from WASI:
 
@@ -290,15 +317,14 @@ the system calls. What differs from WASI:
   copy would write out the terminal's partial line. Emscripten prints
   whole lines, so a last line without its newline gets one; the runner
   writes it out when the program ends or returns to the page.
-- An `extern fn` is `Module._name` in the script.
 
-A program that calls C (`--link-static`, `--link-arg`, or the C library)
-has the runner linked again by emcc, not lld: from `coil-embed.o` and
+For a program that calls C the runner is linked again by emcc, not lld: from `coil-embed.o` and
 `libcompiler_builtins.a` with the flags rustc gave emcc (`emcc-flags.txt`),
 all three written by `scripts/wasm/build_runner_object.py --triple
-wasm32-unknown-emscripten` and shipped in the kit. emcc is `COIL_EMCC`, else
-`emcc` on `PATH`; it brings Emscripten's C library, and its script replaces
-the runner's. A `--link-arg` can name a port (`--link-arg -sUSE_SDL=3`
+wasm32-unknown-emscripten` and shipped in the kit.
+
+Either way emcc is `COIL_EMCC`, else `emcc` on `PATH`; it brings
+Emscripten's C library, and its script replaces the kit's. A `--link-arg` can name a port (`--link-arg -sUSE_SDL=3`
 links SDL 3), so every C function the program calls is linked, whatever
 its `extern` block's library; each is exported through wasm-ld
 (`-Wl,--export=`), since in `EXPORTED_FUNCTIONS` a name Emscripten's own
@@ -312,7 +338,7 @@ coil package --allow-dload SDL3 --root ../coil-sdl/src \
     --target wasm32-unknown-emscripten --link-arg -sUSE_SDL=3 -o demo.html demo.coil
 ```
 
-`scripts/wasm/emscripten_smoke.sh` packages examples both ways and runs
+`scripts/wasm/emscripten_smoke.sh` packages examples each way and runs
 them under Node against native `coil`, drives `scripts/wasm/frames.coil`
 through `scripts/wasm/emscripten_frames.cjs`, which does what the page
 does, and runs `scripts/wasm/c_calls.coil` with a library emcc builds; CI's

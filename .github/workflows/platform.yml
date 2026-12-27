@@ -424,6 +424,8 @@ jobs:
           python3 scripts/wasm/build_runner_object.py --triple wasm32-unknown-emscripten
           # The runner with threads (#3519, `coil package --threads`).
           scripts/wasm/build_emscripten_threads.sh
+          # What programs on the runtime written in Coil are added to.
+          scripts/wasm/build_web_base.sh
           python3 scripts/build_target_kit.py --triple wasm32-unknown-emscripten \
             --coil target/wasm32-wasip1/release/coil.wasm \
             --embed target/wasm32-unknown-emscripten/release/coil_embed.wasm \

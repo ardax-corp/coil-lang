@@ -66,6 +66,10 @@ WASM_LINK_INPUTS = ["coil-embed.o", "crt1-command.o", "libc.a", "libcompiler_bui
 # The same for wasm32-unknown-emscripten, which emcc links with its own C
 # library, with the flags rustc gave it.
 EMSCRIPTEN_LINK_INPUTS = ["coil-embed.o", "libcompiler_builtins.a", "emcc-flags.txt"]
+# What scripts/wasm/build_web_base.sh writes: the module and script a program
+# on the runtime written in Coil is added to for the browser, and the same as
+# an object with its emcc flags.
+EMSCRIPTEN_BASE = ["coil-web.wasm", "coil-web.js", "coil-web.o", "coil-web-flags.txt"]
 
 # The C library calls Cranelift may emit in a program's object on its own
 # (`ir::LibCall`): a program's object can import them even when the runtime
@@ -434,6 +438,11 @@ def main() -> None:
             src = a.embed.parent / name
             if not src.is_file():
                 sys.exit(f"error: no {src}: run scripts/wasm/build_runner_object.py --triple wasm32-unknown-emscripten")
+            shutil.copy2(src, kit / name)
+        for name in EMSCRIPTEN_BASE:
+            src = a.embed.parent.parent / "web" / name
+            if not src.is_file():
+                sys.exit(f"error: no {src}: run scripts/wasm/build_web_base.sh")
             shutil.copy2(src, kit / name)
         # The runner with threads (`coil package --threads`, #3519) and its
         # script, when built (scripts/wasm/build_emscripten_threads.sh).

@@ -11,7 +11,8 @@
 # tests that need threads at the same time and the frame loop again on it.
 #
 # RUNNER_WASM is target/wasm32-unknown-emscripten/release/coil_embed.wasm,
-# with the coil-embed.js emcc wrote beside it, and for the C calls the
+# with the coil-embed.js emcc wrote beside it, COIL_TARGETS_DIR has the files
+# of scripts/wasm/build_web_base.sh for the target, and for the C calls the
 # runner's object (scripts/wasm/build_runner_object.py --triple
 # wasm32-unknown-emscripten) and emcc on PATH. CI's `wasm codegen parity`
 # job runs it (docs/internals/wasm.md, "Emscripten").
@@ -30,15 +31,30 @@ trap 'rm -rf "$work"' EXIT
 # deeper than compiled code's stack budget.
 examples=(fib vec tree collections_map coro_gen coro_send thread_join thread_channel string_fmt option result raise_try panic wasm_deep_recursion)
 
+# The three ways to package: `0` and `1` on the runner (its interpreter, the
+# program's bodies compiled) and `coil` on the runtime written in Coil, added
+# to the kit's coil-web.wasm (scripts/wasm/build_web_base.sh, in
+# COIL_TARGETS_DIR).
+packaging() {
+  if [[ $1 == coil ]]; then
+    unset COIL_WASM_CODEGEN
+    runtime=(--runtime coil)
+  else
+    export COIL_WASM_CODEGEN=$1
+    runtime=(--runner "$runner")
+  fi
+}
+
 failed=0
 cd "$work"
-for codegen in 0 1; do
+for mode in 0 1 coil; do
   for name in "${examples[@]}"; do
     src="$root/examples/$name.coil"
-    out="$name.$codegen"
-    COIL_WASM_CODEGEN=$codegen "$coil" package -A --root "$stdlib" --target wasm32-unknown-emscripten \
-      --runner "$runner" -o "$out.js" "$src" 2> "$out.package.log" || {
-      echo "FAIL $name (codegen $codegen): packaging failed"; cat "$out.package.log"; failed=1; continue
+    out="$name.$mode"
+    packaging "$mode"
+    "$coil" package -A --root "$stdlib" --target wasm32-unknown-emscripten \
+      "${runtime[@]}" -o "$out.js" "$src" 2> "$out.package.log" || {
+      echo "FAIL $name ($mode): packaging failed"; cat "$out.package.log"; failed=1; continue
     }
     set +e
     "$coil" -A --root "$stdlib" "$src" > "$name.want" 2> /dev/null
@@ -49,12 +65,12 @@ for codegen in 0 1; do
     got=$?
     set -e
     if [[ $want != "$got" ]] || ! cmp -s "$name.want" "$out.got"; then
-      echo "FAIL $name (codegen $codegen): exit $got (native $want)"
+      echo "FAIL $name ($mode): exit $got (native $want)"
       diff "$name.want" "$out.got" | head -20 || true
       head -20 "$out.err"
       failed=1
     else
-      echo "ok   $name (codegen $codegen, $(stat -c %s "$out.wasm") bytes, exit $got)"
+      echo "ok   $name ($mode, $(stat -c %s "$out.wasm") bytes, exit $got)"
     fi
   done
 done
@@ -62,20 +78,21 @@ done
 # A `main` loop the page drives frame by frame (#3516), with an exported
 # `extern fn` the page calls between frames; `-o X.html` writes the page.
 want_frames=$'started\nturn 1\nhelper 0\npage: started\nturn 2\nhelper 1\npage: frame 1 -> 1 (turns 2)\nturn 3\npage: frame 2 -> 1 (turns 3)\ndone\npage: frame 3 -> 0 (turns 3)'
-for codegen in 0 1; do
-  out="frames.$codegen"
-  if ! COIL_WASM_CODEGEN=$codegen "$coil" package --root "$stdlib" --target wasm32-unknown-emscripten \
-      --runner "$runner" -o "$out.html" "$root/scripts/wasm/frames.coil" 2> "$out.package.log"; then
-    echo "FAIL frames (codegen $codegen): packaging failed"; cat "$out.package.log"; failed=1; continue
+for mode in 0 1 coil; do
+  out="frames.$mode"
+  packaging "$mode"
+  if ! "$coil" package --root "$stdlib" --target wasm32-unknown-emscripten \
+      "${runtime[@]}" -o "$out.html" "$root/scripts/wasm/frames.coil" 2> "$out.package.log"; then
+    echo "FAIL frames ($mode): packaging failed"; cat "$out.package.log"; failed=1; continue
   fi
   if ! grep -q "src=\"$out.js\"" "$out.html" || [[ ! -f $out.wasm ]]; then
-    echo "FAIL frames (codegen $codegen): no page loading $out.js beside $out.wasm"; failed=1; continue
+    echo "FAIL frames ($mode): no page loading $out.js beside $out.wasm"; failed=1; continue
   fi
   got=$(node "$root/scripts/wasm/emscripten_frames.cjs" "$out.js" 2>&1) || true
   if [[ $got != "$want_frames" ]]; then
-    echo "FAIL frames (codegen $codegen):"; echo "$got"; failed=1
+    echo "FAIL frames ($mode):"; echo "$got"; failed=1
   else
-    echo "ok   frames (codegen $codegen)"
+    echo "ok   frames ($mode)"
   fi
 done
 
@@ -85,25 +102,51 @@ want_c=$'abs = 5\nstrlen = 5\nprintf 7 seven 7.25\ntwice = 42\nadd = 11 22\nwrap
 if ! emcc -O2 -c "$root/scripts/wasm/c_lib.c" -o c_lib.o 2>c_lib.log || ! emar rcs libgeo.a c_lib.o 2>>c_lib.log; then
   echo "FAIL c calls: emcc cannot build the library"; cat c_lib.log; failed=1
 else
-  for codegen in 0 1; do
-    out="c_calls.$codegen"
-    if ! COIL_WASM_CODEGEN=$codegen "$coil" package --allow-libc --allow-dload geo --root "$stdlib" \
-      --target wasm32-unknown-emscripten --runner "$runner" --link-static geo=libgeo.a \
+  for mode in 0 1 coil; do
+    out="c_calls.$mode"
+    packaging "$mode"
+    if ! "$coil" package --allow-libc --allow-dload geo --root "$stdlib" \
+      --target wasm32-unknown-emscripten "${runtime[@]}" --link-static geo=libgeo.a \
       -o "$out.js" "$root/scripts/wasm/c_calls.coil" 2>"$out.package.log"; then
-      echo "FAIL c calls (codegen $codegen): packaging failed"; cat "$out.package.log"; failed=1; continue
+      echo "FAIL c calls ($mode): packaging failed"; cat "$out.package.log"; failed=1; continue
     fi
     got=$(node "$out.js" 2>&1) || true
     if [[ $got != "$want_c" ]]; then
-      echo "FAIL c calls (codegen $codegen):"; echo "$got"; failed=1
+      echo "FAIL c calls ($mode):"; echo "$got"; failed=1
     else
-      echo "ok   c calls (codegen $codegen)"
+      echo "ok   c calls ($mode)"
     fi
   done
+fi
+
+# A C function a program declares and never calls need not be linked.
+cat > uncalled.coil <<'COIL'
+use io::sync::println;
+
+extern "missing" {
+    fn missing_thing(int x) -> int;
+}
+
+fn unused() -> int {
+    return missing_thing(1);
+}
+
+fn main() {
+    println("up");
+}
+COIL
+packaging coil
+if ! "$coil" package --allow-dload missing --root "$stdlib" --target wasm32-unknown-emscripten "${runtime[@]}" \
+    --link-arg -sASSERTIONS=0 -o uncalled.js uncalled.coil 2>uncalled.log || [[ $(node uncalled.js 2>&1) != up ]]; then
+  echo "FAIL uncalled C function"; cat uncalled.log; node uncalled.js || true; failed=1
+else
+  echo "ok   uncalled C function (coil)"
 fi
 
 # The runner with threads (#3519): the same examples (threads on web
 # workers now), the tests that need threads running at the same time, and
 # the frame loop.
+unset COIL_WASM_CODEGEN
 if [[ -n $threads_runner ]]; then
   for name in "${examples[@]}"; do
     src="$root/examples/$name.coil"
