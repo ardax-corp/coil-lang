@@ -13,8 +13,9 @@ use std::ffi::{c_char, c_void, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-/// No OS threads on this target (wasm without the atomics feature).
-const TARGET_NO_THREADS: bool = cfg!(all(target_family = "wasm", not(target_feature = "atomics")));
+/// No OS threads on this target: wasm without threads (only
+/// wasm32-wasip1-threads has them, `coil_wasm_threads` from build.rs).
+const TARGET_NO_THREADS: bool = cfg!(all(target_family = "wasm", not(coil_wasm_threads)));
 
 /// The host asked for no worker threads ([`set_worker_threads`] with 0).
 static HOST_NO_THREADS: AtomicBool = AtomicBool::new(false);

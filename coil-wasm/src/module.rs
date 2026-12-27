@@ -18,6 +18,7 @@ const SEC_TABLE: u8 = 4;
 const SEC_MEMORY: u8 = 5;
 const SEC_GLOBAL: u8 = 6;
 const SEC_EXPORT: u8 = 7;
+const SEC_START: u8 = 8;
 const SEC_ELEMENT: u8 = 9;
 const SEC_CODE: u8 = 10;
 const SEC_DATA: u8 = 11;
@@ -197,8 +198,11 @@ impl<'a> Runner<'a> {
                                 r.limits()?;
                                 tables += 1;
                             }
+                            // A memory the runner imports (shared, with
+                            // threads): the code table goes past its minimum
+                            // as past a memory it defines.
                             2 => {
-                                r.limits()?;
+                                m.memory_pages = r.limits()?.0;
                             }
                             3 => {
                                 r.byte()?;
@@ -282,11 +286,19 @@ impl<'a> Runner<'a> {
         let Some((_, range)) = self.sections.iter().find(|(id, _)| *id == SEC_DATA) else { return Ok(Vec::new()) };
         let mut r = Reader { b: &self.bytes[range.clone()], at: 0 };
         let mut out = Vec::new();
-        for _ in 0..r.u()? {
+        let mut passive = None;
+        for segment in 0..r.u()? {
             let flags = r.u()?;
             let at = match flags {
                 0 => r.const_expr()?,
-                1 => None,
+                // A passive segment (a shared memory's): where the start
+                // function copies it.
+                1 => {
+                    if passive.is_none() {
+                        passive = Some(self.passive_addresses()?);
+                    }
+                    passive.as_ref().and_then(|p| p.get(&(segment as u32))).copied()
+                }
                 2 => {
                     r.u()?;
                     r.const_expr()?
@@ -298,6 +310,42 @@ impl<'a> Runner<'a> {
             r.at += n;
             if let Some(at) = at {
                 out.push((at as u32, bytes));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Where the start function (a shared memory's `__wasm_init_memory`)
+    /// copies each passive data segment: each `i32.const at, i32.const 0,
+    /// i32.const len, memory.init segment` in its body.
+    fn passive_addresses(&self) -> Result<HashMap<u32, i32>, String> {
+        let mut out = HashMap::new();
+        let Some((_, start)) = self.sections.iter().find(|(id, _)| *id == SEC_START) else { return Ok(out) };
+        let f = Reader { b: &self.bytes[start.clone()], at: 0 }.u32()?;
+        let Some(defined) = f.checked_sub(self.n_func_imports) else { return Ok(out) };
+        let Some((_, code)) = self.sections.iter().find(|(id, _)| *id == SEC_CODE) else { return Ok(out) };
+        let mut r = Reader { b: &self.bytes[code.clone()], at: 0 };
+        r.u()?;
+        for _ in 0..defined {
+            let n = r.u()? as usize;
+            r.at += n;
+        }
+        let n = r.u()? as usize;
+        let body = self.bytes.get(code.start + r.at..code.start + r.at + n).ok_or("truncated module")?;
+        let mut b = Reader { b: body, at: 0 };
+        let mut consts: Vec<i64> = Vec::new();
+        while b.at < body.len() {
+            match b.byte()? {
+                0x41 => consts.push(b.s()?),
+                0xfc if b.b.get(b.at) == Some(&8) => {
+                    b.at += 1;
+                    let segment = b.u32()?;
+                    if let [.., at, 0, _] = consts[..] {
+                        out.insert(segment, at as i32);
+                    }
+                    consts.clear();
+                }
+                _ => consts.clear(),
             }
         }
         Ok(out)

@@ -1718,6 +1718,10 @@ fn package_wasm(
     if flags & PACKAGE_FLAG_USES_FFI != 0 && link.statics.is_empty() && (link.args.is_empty() || triple != crate::package_wasm::EMSCRIPTEN) && !pipeline.extern_symbols().iter().any(|(stem, _)| machine::is_libc_alias(stem) || stem == "m") {
         eprintln!("note: this program uses FFI; on {triple} an FFI call fails unless `--link-static` links its library into the module{}", if triple == crate::package_wasm::EMSCRIPTEN { " (or a `--link-arg` names an Emscripten port, such as `-sUSE_SDL=3`)" } else { "" });
     }
+    let threads = triple == crate::package_wasm::THREADS;
+    if threads && link.wasm_coil {
+        fail_and_exit(pipeline, ErrorCode::IoError, format!("`--runtime coil` cannot be used with `--target {triple}` yet: leave it out to package the wasm runner"));
+    }
     #[cfg(not(target_family = "wasm"))]
     if link.wasm_coil {
         let (module, compiled, runtime) = match wasm_coil::module(pipeline, bodies, &program, link) {
@@ -1761,6 +1765,9 @@ fn package_wasm(
     } else {
         None
     };
+    if threads && linked {
+        fail_and_exit(pipeline, ErrorCode::IoError, format!("C libraries cannot be linked into a `--target {triple}` program yet (#3519): package it for wasm32-wasip1"));
+    }
     let mut c_functions: Vec<(String, String)> = Vec::new();
     let runner_bytes = if !linked {
         runner_bytes
