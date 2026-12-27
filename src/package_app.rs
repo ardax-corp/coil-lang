@@ -1753,10 +1753,8 @@ pub fn cmd_package(
     if matches!(link.emit, Emit::Obj | Emit::Lib) && !link.args.is_empty() {
         fail_and_exit(pipeline, ErrorCode::IoError, "`--link-arg` goes to the link of an executable or a shared library; `--emit obj` and `lib` leave that link to you".to_string());
     }
-    if link.emit == Emit::Shared {
-        if !matches!(target.os, crate::target::Os::Linux | crate::target::Os::Android) {
-            fail_and_exit(pipeline, ErrorCode::IoError, format!("`--emit shared` links an ELF shared library, for Linux and Android; for `{target}` use `--emit lib` and link it yourself"));
-        }
+    if link.emit == Emit::Shared && !matches!(target.os, crate::target::Os::Linux | crate::target::Os::Android) {
+        fail_and_exit(pipeline, ErrorCode::IoError, format!("`--emit shared` links an ELF shared library, for Linux and Android; for `{target}` use `--emit lib` and link it yourself"));
     }
     if !aot && !wasi && !link.statics.is_empty() {
         fail_and_exit(
