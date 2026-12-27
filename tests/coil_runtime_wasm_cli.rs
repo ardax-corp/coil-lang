@@ -849,17 +849,54 @@ fn a_page_drives_the_frames() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// What the module cannot run stops the package, with the list: nothing
-/// falls back to an interpreter it does not have.
+/// WASI has no signals: a program that would handle one is told so.
 #[test]
-fn what_it_lacks_stops_the_package() {
+fn signals_are_unsupported() {
+    let Some(node) = node() else { return };
     let dir = scratch("signal");
     let file = dir.join("app.coil");
-    std::fs::write(&file, "use signal::{ignore, Signal};\n\nfn main() {\n    let _ = ignore(Signal::Terminate);\n}\n").unwrap();
-    let made = package(&file, &dir.join("app.wasm"));
+    let source = "use io::sync::println;\nuse signal::{ignore, on, stopping, Action, Signal};\nuse string::format;\n\nfn main() {\n    \
+        let _ = println(format(\"%v\", on(Signal::Interrupt, fn (Signal s) => Action::Continue).is_ok()));\n    \
+        let _ = println(format(\"%v %i %v\", ignore(Signal::Terminate), Signal::Terminate.number(), stopping()));\n}\n";
+    std::fs::write(&file, source).unwrap();
+    let out = dir.join("app.wasm");
+    let made = package(&file, &out);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let ran = run_module(&node, &out, &dir);
+    assert_eq!(text(&ran.stdout), "false\nErr(SignalError::Unsupported) -1 false\n", "{}", text(&ran.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A strategy of the program's own: the runtime calls its hooks for the
+/// objects' slots, buffers and the cycle pass, and their memory natives
+/// answer.
+#[test]
+fn a_program_s_own_strategy_runs() {
+    let Some(node) = node() else { return };
+    let dir = scratch("strategy");
+    for (file, flags) in [("own_hooks", &["--memory", "own_hooks"][..]), ("custom_bytes", &[]), ("strategy_natives", &[]), ("host_allocator", &[])] {
+        let out = dir.join(format!("{file}.wasm"));
+        let made = package_with(&root().join(format!("tests/mem/{file}.coil")), &out, &[&["--include-tests", "--allow-memory"], flags].concat());
+        assert!(made.status.success(), "{file}: {}", text(&made.stderr));
+        let ran = run_module(&node, &out, &dir);
+        assert!(ran.status.success(), "{file}: {}{}", text(&ran.stdout), text(&ran.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the module cannot have stops the package, with the list: nothing
+/// falls back to an interpreter.
+#[test]
+fn what_it_lacks_stops_the_package() {
+    let dir = scratch("gap");
+    let file = dir.join("app.coil");
+    std::fs::write(&file, "extern \"c\" {\n    fn abs(int32 x) -> int32;\n}\n\nfn main() {\n    let _ = abs(-1);\n}\n").unwrap();
+    let out = dir.join("app.wasm");
+    let mut cmd = Command::new(coil());
+    let made = roots(cmd.args(["package", "--allow-libc", "--target", "wasm32-wasip1-threads", "--runtime", "coil", "-o"]).arg(&out)).arg(&file).output().expect("run coil");
     assert!(!made.status.success(), "packaged");
     let err = text(&made.stderr);
-    assert!(err.contains("cannot run on the runtime written in Coil") && err.contains("signal_disposition"), "{err}");
-    assert!(!dir.join("app.wasm").exists());
+    assert!(err.contains("cannot run on the runtime written in Coil") && err.contains("C libraries"), "{err}");
+    assert!(!out.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
