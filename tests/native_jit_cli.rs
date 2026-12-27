@@ -2315,7 +2315,7 @@ fn derives_at_the_same_offset_of_two_modules_stay_apart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `coil test` names the body native code refuses and why, not the ones
+/// `coil test --engine native` names the body native code refuses and why, not the ones
 /// that only call it: the tests that reach it fail (#3676).
 #[test]
 fn coil_test_names_a_refused_body() {
@@ -2325,7 +2325,7 @@ fn coil_test_names_a_refused_body() {
     let file = dir.join("refused.coil");
     std::fs::write(&file, src).expect("write source");
     let mut cmd = Command::new(std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil"));
-    cmd.arg("test").arg(&file).args(["--fold-calls", "off"]).env("COIL_NATIVE_REFUSE", "twice");
+    cmd.arg("test").arg(&file).args(["--engine", "native", "--fold-calls", "off"]).env("COIL_NATIVE_REFUSE", "twice");
     let out = cmd.output().expect("spawn coil");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "stderr: {stderr}");
