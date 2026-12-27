@@ -54,9 +54,7 @@ pub struct OptLevelFlags {
     /// (default) or off
     #[arg(long, value_name = "on|off", value_parser = parse_fold_calls, action = clap::ArgAction::Set)]
     pub fold_calls: Option<bool>,
-    /// Free objects the compiler proves dead: on (default), off, or check
-    /// (compile the frees; a run frees nothing and aborts if a freed
-    /// object was still in use)
+    /// Free objects the compiler proves dead: on (default) or off
     #[arg(long, value_name = "on|off", value_parser = parse_early_free, action = clap::ArgAction::Set)]
     pub early_free: Option<bool>,
     /// Automatic fork-join of pure recursive calls and counted loops: on
